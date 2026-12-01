@@ -11,7 +11,6 @@
 //! values of earlier columns.
 
 use crate::engine::{Driver, Event, InputSpec, Sink};
-use crate::procs::Procs;
 use crate::publish::{Flushed, Writer};
 use crate::stamp;
 use arrow_array::{RecordBatch, UInt32Array};
@@ -70,6 +69,7 @@ impl Shared {
         mut first: Option<(Probed, Turn)>,
     ) -> Result<Vec<Computed>> {
         let (mut stages, mut failed) = (vec![], BTreeMap::<&str, BTreeSet<usize>>::new());
+        let mut known = stamp::Known::new(); // hits left unread so far: later stages key from them
         let mut fresh = BTreeMap::<&str, BTreeSet<usize>>::new();
         for c in &self.columns {
             let mut reads = vec![];
@@ -78,13 +78,15 @@ impl Shared {
                 reads.iter().flat_map(|r| m.get(r.0)).flatten().copied().collect()
             };
             let (skip, new) = (of(&failed), of(&fresh));
-            let done = match first.take() {
-                Some((p, turn)) => {
-                    let early = |c: Computed| self.cells(0, &c); // the first stage's cells
-                    c.computed(batch, &skip, p, (Some(turn), Some(&early))).await?
-                }
-                None => c.compute(batch, (&skip, &new)).await?,
+            let (p, turn) = match first.take() {
+                Some((p, turn)) => (p, Some(turn)),
+                None => (c.probe(&batch, &new, &known).await?, None),
             };
+            batch = crate::stages::fill((&self.columns, c), (&p, &skip), &mut known, batch).await?;
+            crate::stages::unread(c, &p, &mut known);
+            let early = |c: Computed| self.cells(0, &c); // the first stage's cells
+            let early: Option<&crate::column::Early<'_>> = turn.is_some().then_some(&early);
+            let done = c.computed(batch, &skip, p, (turn, early)).await?;
             fresh.insert(&c.stage.column, done.computed.iter().map(|r| *r as usize).chain(new).collect());
             let own = done.cells.iter().filter(|cell| cell.2).map(|cell| cell.0);
             failed.insert(&c.stage.column, own.chain(skip).collect());
@@ -153,28 +155,28 @@ pub(crate) struct Cell {
     table: TableId,
     shared: Option<Arc<Shared>>,
     order: Ordered,
-    procs: Option<Arc<Procs>>,
 }
 
 impl Cell {
-    /// Drives `columns`, in order; their workers go back to `procs` when the lease ends well.
-    pub(crate) fn new(table: TableId, columns: Vec<Column<'static>>, procs: Option<Arc<Procs>>) -> Cell {
+    /// Drives `columns`, in order.
+    pub(crate) fn new(table: TableId, columns: Vec<Column<'static>>) -> Cell {
         let writer = |c: &Column| match c.stage.store {
             ir::Store::Stored => Some(Writer::new(&c.stage.column, c.stage.op.op_key)),
             ir::Store::Unstored => None,
         };
         let out = Out { writers: columns.iter().map(writer).collect(), ..Out::default() };
-        // A stored column no later stage reads: its hits are written as references and never read,
-        // unless a driver of the lease reads the table (`event`).
+        // A stored column's hits are references, unread unless a later stage reads a field of them
+        // (a whole value keys from its stored value key; a call that misses reads it, `fill`) or a
+        // driver of the lease reads the table (`event`).
         for (i, c) in columns.iter().enumerate() {
             let mut leaves = vec![];
             columns[i + 1..].iter().for_each(|l| stamp::leaves(&l.stage.params, &mut leaves));
-            let read = leaves.iter().any(|l| l.0 == c.stage.column);
+            let read = leaves.iter().any(|l| l.0 == c.stage.column && !l.1.is_empty());
             c.read_hits.store(read || matches!(c.stage.store, ir::Store::Unstored), Relaxed);
         }
         let in_flight = columns.iter().map(|c| c.limit.max()).max().unwrap_or(1).max(IN_FLIGHT);
         let shared = Some(Arc::new(Shared { columns, out: Mutex::new(out) }));
-        Cell { table, shared, order: Ordered::new(in_flight), procs }
+        Cell { table, shared, order: Ordered::new(in_flight) }
     }
 
     /// Room for one more slice in flight, flushing rounds that come due meanwhile.
@@ -352,12 +354,7 @@ impl Driver for Cell {
             self.order.reap(true).await?;
             self.drain(sink, true).await?;
             for c in self.shared.take().iter().flat_map(|s| &s.columns) {
-                for (w, up) in c.slots.release().await {
-                    match (&self.procs, up) {
-                        (Some(procs), true) => procs.give(w),
-                        _ => w.kill().await,
-                    }
-                }
+                c.slots.give_back().await;
             }
             Ok(())
         })

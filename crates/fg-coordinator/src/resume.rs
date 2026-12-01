@@ -12,9 +12,12 @@ use arrow_array::cast::AsArray;
 use fg_logic::chain::Change;
 use fg_logic::decide::{self, Decision};
 use fg_logic::ir::{GraphSpec, LeaseIr, Name, Node};
+use fg_model::fleet::Op;
 use fg_model::fleet::{Chain, LinkRow};
+use fg_model::formats::Loc;
 use fg_model::ids::{Key, Pos, RowAddr, TableId};
 use fg_model::lease::{ChainStart, Lease};
+use fg_model::part::ChainRecord;
 use fg_model::part::LinkRecord;
 use fg_model::record::{ChainKind, Query};
 use fg_model::wire::Work;
@@ -26,10 +29,10 @@ use fg_store::catalog::Catalog;
 /// replaces a stream's or source's output, so its old rows go when the new code writes (in rank
 /// 0 of a group).
 pub(crate) async fn stale(
-    s: &crate::Shared,
+    s: &Shared,
     lease: &Lease,
     op_keys: &[Key],
-) -> Result<Vec<(fg_model::part::ChainRecord, Vec<fg_model::formats::Loc>)>> {
+) -> Result<Vec<(ChainRecord, Vec<Loc>)>> {
     let ids = crate::facts::writes(lease).iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(", ");
     if op_keys.is_empty() || lease.region.rank.is_some_and(|r| r.0 > 0) {
         return Ok(vec![]);
@@ -40,7 +43,7 @@ pub(crate) async fn stale(
         ..Query::default()
     };
     let chains = format!("SELECT op_key FROM chains WHERE table_id IN ({ids}) AND links > 0");
-    let ops = s.catalog.rows::<fg_model::fleet::Op>(q(format!("op_key IN ({chains})"), vec![])).await?;
+    let ops = s.catalog.rows::<Op>(q(format!("op_key IN ({chains})"), vec![])).await?;
     let kept = lease.state.keeps.iter().flat_map(|k| &k.1);
     let current: Vec<Key> = op_keys.iter().chain(kept).copied().collect();
     // The names of the ops it runs, from its graph: a new op's row is recorded after its leases.
@@ -58,16 +61,13 @@ pub(crate) async fn stale(
             s.catalog.rows::<LinkRow>(q("call_key = ?".into(), vec![c.call_key.to_string().into()])).await?;
         let mut rows = vec![];
         for l in links {
-            let loc: Vec<fg_model::formats::Loc> =
+            let loc: Vec<Loc> =
                 serde_json::from_str(&l.rows).map_err(|e| Error::Corrupt(format!("links row: {e}")))?;
             rows.extend(loc);
         }
         let (call_key, op_key, block, kind, status) = (c.call_key, c.op_key, c.block, c.kind, c.status);
         let seed = c.seed as u64;
-        out.push((
-            fg_model::part::ChainRecord { call_key, op_key, block, kind, status, links: 0, seed },
-            rows,
-        ));
+        out.push((ChainRecord { call_key, op_key, block, kind, status, links: 0, seed }, rows));
     }
     Ok(out)
 }
@@ -229,9 +229,7 @@ pub(crate) async fn streamed_by(catalog: &Catalog, graph: &GraphSpec) -> Result<
         let chains = format!("SELECT op_key FROM chains WHERE table_id = {} AND links > 0", t.0);
         let filter = format!("op_key <> ? AND op_key IN ({chains})");
         let binds = vec![op.op_key.to_string().into()];
-        let ops = catalog
-            .rows::<fg_model::fleet::Op>(Query { filter: Some(filter), binds, ..Query::default() })
-            .await?;
+        let ops = catalog.rows::<Op>(Query { filter: Some(filter), binds, ..Query::default() }).await?;
         out.extend(ops.last().map(|o| (name.clone(), o.op_key)));
     }
     Ok(out)

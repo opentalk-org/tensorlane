@@ -8,11 +8,14 @@
 use crate::Shared;
 use crate::intake::{Pending, StreamId};
 use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
 use arrow_schema::DataType;
+use fg_model::fleet::Writer;
 use fg_model::ids::{FileId, JobId, TableId};
 use fg_model::record::{File, TableKind};
 use fg_model::{Error, Result};
 use fg_store::index;
+use fg_store::schema::field_of;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -94,9 +97,7 @@ impl Shared {
         for (id, c) in cells {
             let Some(table) = tables.iter().find(|x| x.id == id.1) else { continue };
             let index: Vec<String> = serde_json::from_str(&table.index_cols).unwrap_or_default();
-            let Some(t) =
-                index.contains(&c.column).then(|| fg_store::schema::field_of(&c.column, Some(&c.value_type)))
-            else {
+            let Some(t) = index.contains(&c.column).then(|| field_of(&c.column, Some(&c.value_type))) else {
                 continue;
             };
             let t = t.map(|f| f.data_type().clone()).unwrap_or(DataType::Null);
@@ -119,7 +120,7 @@ impl Shared {
             out.extend(stored.fields().iter().map(|f| (f.name().clone(), Some(f.data_type().clone()))));
             for f in self.catalog.files(t, head).await? {
                 let Some(c) = f.column_name else { continue };
-                let typed = fg_store::schema::field_of(&c, f.value_type.as_deref()).ok();
+                let typed = field_of(&c, f.value_type.as_deref()).ok();
                 out.insert(c, typed.map(|f| f.data_type().clone()).filter(|t| *t != DataType::Null));
             }
         }
@@ -158,35 +159,23 @@ pub(crate) async fn define_writer(
     column: Option<String>,
 ) -> Result<()> {
     if source == table {
-        return Err(fg_model::Error::Invalid(format!("table {table} copies itself through its writers")));
+        return Err(Error::Invalid(format!("table {table} copies itself through its writers")));
     }
     let t = match catalog.tables().await?.into_iter().find(|x| x.name == table) {
-        Some(x) if x.kind == fg_model::record::TableKind::Editable && catalog.head(x.id).await?.is_some() => {
-            return Err(fg_model::Error::Invalid(format!(
-                "table {table} holds literal rows; it takes no writer"
-            )));
+        Some(x) if x.kind == TableKind::Editable && catalog.head(x.id).await?.is_some() => {
+            return Err(Error::Invalid(format!("table {table} holds literal rows; it takes no writer")));
         }
         // Declared by name only: its writers make it an op output.
-        Some(x) if x.kind == fg_model::record::TableKind::Editable => {
-            catalog
-                .put(&[fg_model::record::Table { kind: fg_model::record::TableKind::Op, ..x.clone() }])
-                .await?;
+        Some(x) if x.kind == TableKind::Editable => {
+            catalog.put(&[fg_model::record::Table { kind: TableKind::Op, ..x.clone() }]).await?;
             x.id
         }
         Some(x) => x.id,
-        None => catalog.table(table, fg_model::record::TableKind::Op).await?,
+        None => catalog.table(table, TableKind::Op).await?,
     };
     let rank = catalog.rank(t, &source).await?;
     let (name, defined) = (source.clone(), crate::jobs::now());
-    let w = fg_model::fleet::Writer {
-        table_id: t,
-        name,
-        rank,
-        source,
-        column_name: column,
-        defined,
-        dropped: None,
-    };
+    let w = Writer { table_id: t, name, rank, source, column_name: column, defined, dropped: None };
     catalog.put(&[w]).await
 }
 
@@ -199,19 +188,17 @@ pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Re
         binds: vec![source.into()],
         ..Default::default()
     };
-    for mut w in cx.catalog.rows::<fg_model::fleet::Writer>(q).await? {
+    for mut w in cx.catalog.rows::<Writer>(q).await? {
         let mut deletes = vec![];
         let mut rows = fg_store::tables::addressed(cx.store, cx.catalog, w.table_id).await?;
         while let Some(b) = rows.try_next().await? {
             let (Some(a), Some(p)) = (b.column_by_name("_rowaddr"), b.column_by_name("_pos")) else {
                 continue;
             };
-            let pos = fg_model::ids::Pos::from_arrow(arrow_array::cast::AsArray::as_list::<i32>(p))?;
-            let a = arrow_array::cast::AsArray::as_primitive::<arrow_array::types::UInt64Type>(a);
+            let pos = fg_model::ids::Pos::from_arrow(AsArray::as_list::<i32>(p))?;
+            let a = AsArray::as_primitive::<arrow_array::types::UInt64Type>(a);
             let ours = pos.iter().zip(a.values()).filter(|(p, _)| p.0.first() == Some(&w.rank));
-            deletes.extend(
-                ours.map(|(_, a)| fg_model::ids::RowAddr::new(fg_model::ids::FileId(a >> 32), *a as u32)),
-            );
+            deletes.extend(ours.map(|(_, a)| fg_model::ids::RowAddr::new(FileId(a >> 32), *a as u32)));
         }
         let change = fg_store::tables::Change { table: w.table_id, files: vec![], deletes, job: None };
         let t = [change.table].into();

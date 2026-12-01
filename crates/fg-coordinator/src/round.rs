@@ -3,7 +3,7 @@
 //! bytes fill an outbox window.
 //!
 //! 1. Take: each stream's longest seq prefix whose deps are committed or provided by taken parts
-//!    (`fg_logic::commit::closure`, a greatest fixed point, so cycles commit together). The taken
+//!    (`commit::closure`, a greatest fixed point, so cycles commit together). The taken
 //!    tables and files are in flight until the round ends.
 //! 2. Validate before any PUT (`validate`). Parts of failed jobs are dropped; deferred parts go
 //!    back to the front of their streams.

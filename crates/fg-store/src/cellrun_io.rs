@@ -12,7 +12,7 @@ use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array, UInt6
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use bytes::Bytes;
-use fg_model::formats::{self, CELLRUN_META, CellRun, Loc};
+use fg_model::formats::{self, CELLRUN_META, CellRun};
 use fg_model::ids::{FileId, Key, RowAddr, TableId};
 use fg_model::record::{Coverage, File};
 use fg_model::{Error, Result};
@@ -194,12 +194,12 @@ pub async fn write_with_refs(
         let columns = batch.columns().iter().cloned().chain(added).collect();
         batch = RecordBatch::try_new(Arc::new(schema), columns)?;
     }
-    let mut entries = fg_logic::commit::entries(run, id);
-    entries.retain(|(_, loc)| refs.binary_search_by_key(&(loc.row as usize), |r| r.0).is_err());
+    let mut entries = fg_logic::commit::entries(run, id)?;
+    entries.retain(|(_, c)| refs.binary_search_by_key(&(c.at.row as usize), |r| r.0).is_err());
     let tail = formats::encode(&entries)?;
     let path = file_path(store, t, &format!("c{}", id.0));
     let (range, size) = write_lance(store, path.clone(), &batch, &tail).await?;
-    crate::keymap::remember::<Loc>(store, &path, range.start, &tail)?;
+    crate::keymap::remember::<fg_logic::commit::CellLoc>(store, &path, range.start, &tail)?;
     let tail = range;
     let (fragment, column, op_key) = (run.fragment, run.column.clone(), run.op_key);
     let kind = FileKind::Cells { fragment, column, op_key, failed: run.failed.len() as u64 };

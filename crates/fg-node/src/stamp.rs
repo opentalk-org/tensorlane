@@ -59,6 +59,10 @@ pub(crate) fn leaves<'a>(params: &'a [(String, Param)], out: &mut Vec<(&'a str, 
     params.iter().for_each(|(_, p)| walk(p, out));
 }
 
+/// The rows whose values are not read, by column: the hits an earlier stage of the lease left as
+/// references, each with its value key and where the value is.
+pub(crate) type Known = HashMap<String, std::collections::BTreeMap<usize, fg_logic::commit::CellLoc>>;
+
 /// The cell key of each row of `batch`: the op key, the call-site constants and the hash of each
 /// leaf value.
 pub(crate) fn cell_keys(
@@ -67,9 +71,30 @@ pub(crate) fn cell_keys(
     params: &[(String, Param)],
     batch: &RecordBatch,
 ) -> Result<Vec<Key>> {
+    cell_keys_known(op_key, constants, params, batch, &Known::new())
+}
+
+/// `cell_keys`, where a whole-column leaf takes a row's value key from `known`; a field of a value
+/// not read is an error, never the hash of the null that stands in for it.
+pub(crate) fn cell_keys_known(
+    op_key: &Key,
+    constants: &[u8],
+    params: &[(String, Param)],
+    batch: &RecordBatch,
+    known: &Known,
+) -> Result<Vec<Key>> {
     let mut read = vec![];
     leaves(params, &mut read);
-    let args = read.into_iter().map(|(c, f)| keys::value_keys(leaf(batch, c, f)?.1.as_ref()));
+    let args = read.into_iter().map(|(c, f)| {
+        let mut keys = keys::value_keys(leaf(batch, c, f)?.1.as_ref())?;
+        for (r, k) in known.get(c).into_iter().flatten() {
+            match f.is_empty() {
+                true => keys[*r] = k.value,
+                false => return Err(Error::Invalid(format!("{c}.{}: row {r} was not read", f.join(".")))),
+            }
+        }
+        Ok(keys)
+    });
     let args: Vec<Vec<Key>> = args.collect::<Result<_>>()?;
     let row = |r: usize| args.iter().map(|a| a[r]).collect::<Vec<Key>>();
     Ok((0..batch.num_rows()).map(|r| keys::cell_key(op_key, constants, &row(r))).collect())
@@ -174,7 +199,7 @@ pub(crate) fn init(op: &fg_logic::ir::OpSpec) -> Result<Option<fg_model::wire::I
     let one = arrow_array::RecordBatchOptions::new().with_row_count(Some(1));
     let row = RecordBatch::try_new_with_options(Arc::new(arrow_schema::Schema::empty()), vec![], &one)?;
     let (instance, entry, seed) = (op.op_key, op.entry.clone(), keys::seed(&op.op_key));
-    Ok(Some(fg_model::wire::Init { instance, entry, seed, body: args(&params, &row, &[0])? }))
+    Ok(Some(fg_model::wire::Init { instance, entry, seed, body: args(&params, &row, &[0])?, bundle: None }))
 }
 
 /// The call of `op` over `args`, keyed and seeded by `key`.
@@ -195,6 +220,7 @@ pub(crate) fn call(op: &fg_logic::ir::OpSpec, key: Key, args: RecordBatch) -> fg
         streams,
         tmpdir,
         batch,
+        bundle: None, // the slots set it
     }
 }
 
@@ -306,6 +332,22 @@ pub(crate) fn records(body: RecordBatch) -> Result<RecordBatch> {
         (1, Some(true)) => Ok(RecordBatch::from(body.column(0).as_struct().clone())),
         _ => Ok(body),
     }
+}
+
+/// `args` with `__fg_seed`: each row's seed from its cell key, so a row op's call over several
+/// rows seeds each row as a call of its own would.
+pub(crate) fn seeded(args: RecordBatch, keys: impl Iterator<Item = Key>) -> Result<RecordBatch> {
+    let seeds: ArrayRef = std::sync::Arc::new(arrow_array::UInt64Array::from_iter_values(
+        keys.map(|k| fg_logic::keys::seed(&k)),
+    ));
+    let mut fields = args.schema().fields().to_vec();
+    fields.push(std::sync::Arc::new(arrow_schema::Field::new(
+        "__fg_seed",
+        arrow_schema::DataType::UInt64,
+        false,
+    )));
+    let columns = args.columns().iter().cloned().chain([seeds]).collect();
+    Ok(RecordBatch::try_new(std::sync::Arc::new(arrow_schema::Schema::new(fields)), columns)?)
 }
 
 #[cfg(test)]

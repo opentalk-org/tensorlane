@@ -105,7 +105,9 @@ async fn commit_registers_tail_runs() -> Result<()> {
     assert_eq!(runs[0], Run::from(&change.files[1]), "cell runs and fragments, newest first");
     // A fresh store, as on another node, reads the footers from the tails.
     let fresh = Store::new(Arc::new(s.faults.clone()), &s.url)?;
-    let hit = lookup::<Loc>(&fresh, &runs, &[key(1), key(3)]).await?;
+    // A cell run's entries carry value keys (`CellLoc`); a fragment's 1→N run, rows (`Loc`).
+    let cell = lookup::<fg_logic::commit::CellLoc>(&fresh, &runs[..1], &[key(1)]).await?;
+    let hit = [cell[0].map(|c| c.at), lookup::<Loc>(&fresh, &runs[1..], &[key(3)]).await?[0]];
     let got: Vec<_> = hit.iter().map(|h| h.map(|l| (l.file, l.row, l.n))).collect();
     assert_eq!(got, [Some((FileId(17), 0, 1)), Some((FileId(16), 0, 2))]);
     let files = catalog.cell_runs(&[key(0)]).await?;

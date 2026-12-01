@@ -13,12 +13,14 @@ use crate::jobs::ControlError;
 use arrow_schema::{Schema, SchemaRef};
 use fg_logic::ir::{GraphSpec, Name, Node, Selection};
 use fg_logic::refuse::{self, Facts, Recorded};
+use fg_model::fleet::Op;
 use fg_model::ids::{FileId, JobId, Key, TableId};
 use fg_model::record::{Coverage, File, Job, JobState, Recipe};
 use fg_model::rpc::{Submit, WorkerDef};
 use fg_model::wire::{Env, Lease, LeaseState, LiveInput, RunRef, Work};
 use fg_model::{Error, Result};
 use fg_store::catalog::Catalog;
+use fg_store::sql::Params;
 use fg_store::tables::Change;
 use fg_store::{objstore::Store, sql};
 use lance::deps::datafusion::prelude::SessionContext;
@@ -58,8 +60,8 @@ pub async fn plan(
                 }
             }
             (Name::View(v), Node::View { sql, params }) => {
-                *sql = fg_store::sql::canonical(sql, &fg_store::sql::Params::from_json(params)?)?; // its identity
-                let reads = fg_store::classify::view_reads(sql, &fg_store::sql::Params::None, &ctx)?;
+                *sql = sql::canonical(sql, &Params::from_json(params)?)?; // its identity
+                let reads = fg_store::classify::view_reads(sql, &Params::None, &ctx)?;
                 names.extend(reads.iter().cloned());
                 facts.view_reads.insert(v.clone(), reads);
             }
@@ -72,7 +74,7 @@ pub async fn plan(
         let (table, pin) = name.split_once('@').map_or((&name[..], None), |(t, v)| (t, Some(v)));
         let Some(t) = catalog.table_id(table).await? else { continue };
         let head = match pin {
-            Some(v) => Some(fg_store::sql::version(catalog, t, table, v).await?),
+            Some(v) => Some(sql::version(catalog, t, table, v).await?),
             None => catalog.head(t).await?,
         };
         heads.insert(name.clone(), (t, head));
@@ -159,7 +161,7 @@ impl HeadCache {
         head: Option<u64>,
     ) -> Result<SchemaRef> {
         let table = ctx
-            .table_provider(fg_store::sql::table_ref(name))
+            .table_provider(sql::table_ref(name))
             .await
             .map_err(|e| Error::Failed(format!("table {name}: {e}")))?;
         if let Some(v) = head {
@@ -190,7 +192,7 @@ impl HeadCache {
 }
 
 /// The columns and recipe keys a lease writes, if it writes only computed columns.
-pub fn columns_of(graph: &fg_logic::ir::GraphSpec, names: &[Name]) -> Option<Vec<(String, Key)>> {
+pub fn columns_of(graph: &GraphSpec, names: &[Name]) -> Option<Vec<(String, Key)>> {
     let column = |n: &Name| match (n, graph.nodes.get(n)?) {
         (Name::Column { column, .. }, Node::Column { op, constants, params, .. }) => {
             let binding = fg_logic::keys::binding(params.values());
@@ -225,7 +227,7 @@ pub async fn lance(
 }
 
 /// The op keys of the columns and rows a lease writes: cell runs and stored chains are found by op key.
-pub fn op_keys(graph: &fg_logic::ir::GraphSpec, names: &[Name]) -> Vec<Key> {
+pub fn op_keys(graph: &GraphSpec, names: &[Name]) -> Vec<Key> {
     let op = |n: &Name| match graph.nodes.get(n)? {
         Node::Column { op, .. } | Node::Rows { op, .. } => Some(op.op_key),
         _ => None,
@@ -294,12 +296,8 @@ pub async fn lease_state(
     Ok(state)
 }
 /// The `fg.ops` rows of the ops `submit` runs, as its client walked them, defined now by `job`.
-pub fn ops(submit: &Submit, job: JobId) -> Vec<fg_model::fleet::Op> {
-    let row = |o: &fg_model::fleet::Op| fg_model::fleet::Op {
-        defined_in_job: Some(job),
-        defined: crate::jobs::now(),
-        ..o.clone()
-    };
+pub fn ops(submit: &Submit, job: JobId) -> Vec<Op> {
+    let row = |o: &Op| Op { defined_in_job: Some(job), defined: crate::jobs::now(), ..o.clone() };
     submit.meta.ops.iter().map(row).collect()
 }
 
@@ -385,7 +383,7 @@ pub fn writes(lease: &Lease) -> Vec<TableId> {
 }
 
 /// A lease's environment: the job's bundle and lock, and the workers that list one of its ops.
-pub fn env(graph: &fg_logic::ir::GraphSpec, names: &[Name], submit: &Submit) -> Env {
+pub fn env(graph: &GraphSpec, names: &[Name], submit: &Submit) -> Env {
     let op = |n: &Name| match graph.nodes.get(n)? {
         Node::Column { op, .. } | Node::Value { op, .. } | Node::Rows { op, .. } | Node::Actor { op, .. } => {
             Some(op.name.as_str())

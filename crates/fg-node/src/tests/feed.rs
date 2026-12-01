@@ -55,7 +55,7 @@ async fn cell_feed() -> (fg_testkit::TempStore, Store, Lease, Vec<Box<dyn Driver
     let (s, store, lease) = committed(&["t"]).await;
     let op = OpSpec::new("f", Key([7; 16]), "t", "f");
     let column = crate::engine::tests::column(Stage::new("y", op, vec!["x".into()]), vec![], store.clone());
-    let drivers: Vec<Box<dyn Driver>> = vec![Box::new(Cell::new(lease.table, vec![column], None))];
+    let drivers: Vec<Box<dyn Driver>> = vec![Box::new(Cell::new(lease.table, vec![column]))];
     (s, store, lease, drivers)
 }
 
@@ -301,4 +301,35 @@ async fn a_read_row_takes_a_cell_its_writer_found_in_a_cache_run() {
         }
     }
     assert_eq!(seen, [Some(1), Some(42)], "the hit's value, read from its run");
+}
+
+#[tokio::test]
+async fn a_writer_voiding_read_rows_sends_them_again_after_its_void() {
+    let (_s, store, lease, drivers) = cell_feed().await;
+    let (live, input) = mpsc::channel(8);
+    let (mut events, _) = feed(store, &lease, &drivers, (input, false, None), _s.dir.path()).unwrap();
+    // Writer 5 re-copies its rows: it voids 1 and 2 (read committed), then sends them anew.
+    let void = fg_model::ids::PosRange { lo: Pos(vec![1]), hi: Some(Pos(vec![3])) };
+    live.send((GenId(5), Some(lease.table), Msg::Void(vec![void]))).await.unwrap();
+    let again = with_x(&["a", "b"], &[1, 2], vec![Some(10), Some(20)]);
+    live.send((GenId(5), Some(lease.table), Msg::Rows { batch: again, file: FileId(17) })).await.unwrap();
+    live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::End))).await.unwrap();
+    let mut seen = vec![];
+    while let Some(ev) = events.recv().await {
+        match ev.unwrap().msg {
+            Msg::Rows { batch, .. } => {
+                let x = batch["x"].as_primitive::<arrow_array::types::Int64Type>().iter();
+                seen.extend(
+                    pos_values(batch["_pos"].as_ref()).into_iter().zip(x).map(|(p, x)| format!("{p}={x:?}")),
+                );
+            }
+            Msg::Void(_) => seen.push("void".into()),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen,
+        ["void", "1=Some(10)", "2=Some(20)"],
+        "the void, then the rows sent again; no voided row"
+    );
 }

@@ -135,6 +135,9 @@ async fn column_and_table_renames_drops_and_deletes() {
     assert!(ask(rename("y", "_id")).await.is_err(), "a system column");
     ask(rename("y", "z")).await.unwrap();
     assert_eq!(s.catalog.recipes(t).await.unwrap()[0].column_name, "z");
+    ask(rename("x", "w")).await.unwrap(); // an input column: its Lance field, in place
+    let stored = fg_store::schema::fragment_schema(&s.store, &s.catalog, t).await.unwrap().unwrap();
+    assert!(stored.field_with_name("w").is_ok() && stored.field_with_name("x").is_err(), "{stored:?}");
     ask(Rpc::DeleteRecipe { table: "t".into(), column: "z".into() }).await.unwrap();
     assert!(s.catalog.recipes(t).await.unwrap().is_empty());
     s.claims.lock().unwrap().insert((t, "w".into()), (JobId(9), fg_model::ids::Key([1; 16])));

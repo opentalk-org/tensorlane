@@ -43,7 +43,7 @@ def _name(name, what: str = "name") -> str:
 
 
 def _placement(store, index, doc) -> None:
-    if isinstance(index, str) or not isinstance(store, bool | str | None):
+    if isinstance(index, str) or not isinstance(index, Sequence) or not isinstance(store, bool | str | None):
         raise TypeError("index is a sequence of column names; store is None, True or a URI")
     if store is False or store == "" or len(set(index)) != len(index) or "" in index:
         raise ValueError("store is not False or empty; index names are distinct and nonempty")
@@ -96,7 +96,8 @@ class Project:
     ) -> Table:
         _name(name, "table name")
         _placement(store, index, doc)
-        if isinstance(source, Value) or not isinstance(disk_cache, bool | None):
+        kinds = isinstance(source, Iterable | Table | Column | None) and isinstance(disk_cache, bool | None)
+        if isinstance(source, Value) or not kinds:
             raise TypeError("a table source is rows, a Table, a Column or None; disk_cache is a bool")
         t = self._tables.get(name)
         if t is None or not (t._writers and (source is None or isinstance(source, Table | Column))):
@@ -261,7 +262,7 @@ class Project:
         self._rt.drop(name)
 
     def rename(self, old: str, new: str) -> Table:
-        self._rt.rename(old, _name(new, "table name"))
+        self._rt.rename(old, _name(new, "new table name"))
         return Table(self._conn, name=new, existing=True)
 
     def gc(self, target: str | None = None) -> dict:
@@ -285,7 +286,7 @@ class Project:
 
     def get(self, ref: Value | Column | str) -> Any:
         if not isinstance(ref, Value | Column | str):
-            raise TypeError("p.get takes a Value, a Column or a blob hash")
+            raise TypeError(f"p.get takes a ref: a Value, a Column or a blob hash, not {type(ref).__name__}")
         if isinstance(ref, str):
             return self._conn._blob(ref, self._rt.get_blob(ref)[0])
         if isinstance(ref, Value):

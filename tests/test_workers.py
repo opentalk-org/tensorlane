@@ -29,6 +29,27 @@ def numbers(n: int) -> list[dict]:
     return [{"id": str(i), "x": i} for i in range(n)]
 
 
+def pid_kids(x: int):
+    yield {"pid": os.getpid()}
+
+
+def pid_again(x: int) -> int:
+    return os.getpid() + 0
+
+
+def test_consecutive_jobs_share_their_workers(p):
+    t = p.table("t", numbers(4))
+    t["a"] = fg.op(pid)(t.x)
+    assert p.run(t.a).wait(30).status == "succeeded"
+    o = p.table("o", fg.op(pid_kids)(t.x))
+    assert p.run(o).wait(30).status == "succeeded"
+    t["b"] = fg.op(pid_again)(t.x)
+    assert p.run(t.b).wait(30).status == "succeeded"
+    first, kids = set(p.get(t.a)), {r["pid"] for r in p.sql("SELECT pid FROM o").to_pylist()}
+    assert kids <= first, "an expand job reuses the workers of the job before"
+    assert set(p.get(t.b)) <= first, "another op's job reuses them too"
+
+
 def env_dir(root: Path, extra: str = "") -> Path:
     """A uv project with a lock: what a worker `env=` names."""
     root.mkdir(parents=True, exist_ok=True)

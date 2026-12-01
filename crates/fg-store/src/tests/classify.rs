@@ -92,7 +92,7 @@ async fn a_view_over_one_not_yet_stored_plans_after_it() {
         ("v0", "SELECT _id, g FROM t", "null", false),
         ("bad", "SELECT nope FROM t", "null", false),
     ];
-    let failed = stand_in(&ctx, views).await.unwrap();
+    let failed = stand_in(&ctx, None, views).await.unwrap();
     assert_eq!(failed.iter().map(|f| f.0).collect::<Vec<_>>(), ["bad"], "only the view with a missing field");
     let v1 = ctx.table_provider("v1").await.unwrap().schema();
     let names: Vec<&str> = v1.fields().iter().map(|f| f.name().as_str()).collect();

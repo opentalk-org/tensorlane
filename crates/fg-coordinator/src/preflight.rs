@@ -10,9 +10,13 @@
 //! Admission, before any stream of a TCP link: its token (`admit`).
 
 use crate::placement::{Offer, Procs, admits, fits, need};
+use fg_link::Link;
 use fg_logic::ir::{GraphSpec, Node, Param};
+use fg_model::Result;
 use fg_model::rpc::WorkerDef;
+use fg_store::auth::Grant;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Finding {
@@ -60,7 +64,7 @@ fn used(graph: &GraphSpec) -> BTreeSet<&str> {
 
 impl crate::Shared {
     /// The values of the secrets `graph` takes, for its leases (`LeaseState.secrets`).
-    pub(crate) async fn lease_secrets(&self, graph: &GraphSpec) -> fg_model::Result<Vec<(String, String)>> {
+    pub(crate) async fn lease_secrets(&self, graph: &GraphSpec) -> Result<Vec<(String, String)>> {
         let used = used(graph);
         if used.is_empty() {
             return Ok(vec![]);
@@ -133,11 +137,7 @@ fn short(nodes: &[Offer], w: &WorkerDef, version: &str) -> Option<String> {
 }
 
 /// Records each waiting worker in `fg.workers`, then the failures of `findings` as an error.
-pub(crate) async fn settle(
-    s: &crate::Shared,
-    findings: &[Finding],
-    workers: &[WorkerDef],
-) -> fg_model::Result<()> {
+pub(crate) async fn settle(s: &crate::Shared, findings: &[Finding], workers: &[WorkerDef]) -> Result<()> {
     let row = |name: &str, why: &str| {
         let def = workers.iter().find(|w| w.name == name)?;
         let ops: Vec<&str> = def.ops.iter().map(|o| o.op.as_str()).collect();
@@ -179,38 +179,75 @@ pub fn failures(findings: &[Finding]) -> Option<String> {
     (!fails.is_empty()).then(|| format!("preflight: {}", fails.join("; ")))
 }
 
-/// A TCP link's token check: any link while the cluster has no tokens; else a live token, and a
-/// node token for a node. Links inside this machine (no peer address) need none.
-pub(crate) async fn admit(
-    s: &std::sync::Arc<crate::Shared>,
-    link: &fg_link::Link,
-    node: bool,
-) -> std::result::Result<Option<fg_store::auth::Grant>, String> {
-    let peer = link.peer();
-    let tokens =
-        s.catalog.rows::<fg_model::fleet::Token>(Default::default()).await.map_err(|e| e.to_string())?;
-    if peer.addr.is_empty() || tokens.is_empty() {
-        return Ok(None);
+impl crate::Coordinator {
+    /// Serves one client link: `rpc/*` and `notice` streams, until the client is gone; as
+    /// `grant` when given (a cluster router checked its token), else as its token grants here.
+    pub async fn serve_client(&self, link: Link, grant: Option<Grant>) -> Result<()> {
+        let link = Arc::new(link);
+        let grant = Arc::new(match grant {
+            Some(g) => g,
+            None => match self.admit(&link, false).await {
+                Ok(g) => g.unwrap_or_else(|| crate::server::LOCAL.clone()),
+                Err(why) => return Self::refuse(&link, &why).await,
+            },
+        });
+        while let Some(stream) = link.accept().await {
+            let (s, grant) = (self.0.clone(), grant.clone());
+            tokio::spawn(async move { crate::server::route(&s, stream, &grant).await });
+        }
+        Ok(())
     }
-    let secret = peer.token.ok_or("this cluster needs a token: set FG_TOKEN")?;
-    let id = fg_store::auth::token_id(&secret).ok_or("a token is <id>.<secret>")?;
-    let row = tokens.iter().find(|t| t.id == id).ok_or_else(|| format!("unknown token {id}"))?;
-    let grant = fg_store::auth::open(row, &secret).map_err(|e| e.to_string())?;
-    match node && grant.kind != fg_model::rpc::TokenKind::Node {
-        true => Err(format!("token {id} is not a node token: a node joins with a node token")),
-        false => Ok(Some(grant)),
-    }
-}
 
-/// Answers every stream the refused peer opens with `Denied` and why.
-pub(crate) async fn refuse(link: &fg_link::Link, why: &str) -> fg_model::Result<()> {
-    use fg_model::wire::{ErrorKind, Failure, Msg};
-    while let Some(stream) = link.accept().await {
-        let failure = Failure { kind: ErrorKind::Denied, message: format!("permission denied: {why}") };
-        let _ = stream.send(Msg::Failed(failure)).await;
-        stream.close().await;
+    /// Serves one node link: `node`, `publish/*` and `notice` streams; leases go out on it.
+    pub async fn serve_node(&self, link: Link) -> Result<()> {
+        let (s, link) = (&self.0, Arc::new(link));
+        if let Err(why) = self.admit(&link, true).await {
+            return Self::refuse(&link, &why).await;
+        }
+        let node = s.fleet.lock().unwrap().join(link.clone());
+        s.place_waiting().await;
+        while let Some(stream) = link.accept().await {
+            let s = s.clone();
+            tokio::spawn(async move {
+                match stream.name() {
+                    "node" => crate::server::hello(&s, node, stream).await,
+                    _ => crate::server::route(&s, stream, &crate::server::LOCAL).await,
+                }
+            });
+        }
+        s.node_lost(node).await;
+        Ok(())
     }
-    Ok(())
+    /// A TCP link's token check: its grant, `None` when the cluster has no tokens or the link is
+    /// inside this machine (no peer address); else a live token, and a node token for a node. A
+    /// refused link has every stream answered with why (`refuse`).
+    pub async fn admit(&self, link: &Link, node: bool) -> std::result::Result<Option<Grant>, String> {
+        let (s, peer) = (&self.0, link.peer());
+        let tokens =
+            s.catalog.rows::<fg_model::fleet::Token>(Default::default()).await.map_err(|e| e.to_string())?;
+        if peer.addr.is_empty() || tokens.is_empty() {
+            return Ok(None);
+        }
+        let secret = peer.token.ok_or("this cluster needs a token: set FG_TOKEN")?;
+        let id = fg_store::auth::token_id(&secret).ok_or("a token is <id>.<secret>")?;
+        let row = tokens.iter().find(|t| t.id == id).ok_or_else(|| format!("unknown token {id}"))?;
+        let grant = fg_store::auth::open(row, &secret).map_err(|e| e.to_string())?;
+        match node && grant.kind != fg_model::rpc::TokenKind::Node {
+            true => Err(format!("token {id} is not a node token: a node joins with a node token")),
+            false => Ok(Some(grant)),
+        }
+    }
+
+    /// Answers every stream the refused peer opens with `Denied` and why.
+    pub async fn refuse(link: &Link, why: &str) -> Result<()> {
+        use fg_model::wire::{ErrorKind, Failure, Msg};
+        while let Some(stream) = link.accept().await {
+            let failure = Failure { kind: ErrorKind::Denied, message: format!("permission denied: {why}") };
+            let _ = stream.send(Msg::Failed(failure)).await;
+            stream.close().await;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -225,7 +262,7 @@ fn free_bytes(dir: &std::path::Path) -> Option<u64> {
 }
 
 /// `f`, failed when it takes over 5 s (a store that does not answer).
-async fn within<T>(f: impl std::future::Future<Output = fg_model::Result<T>>) -> fg_model::Result<T> {
+async fn within<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     let late = || fg_model::Error::Failed("no answer in 5 s".into());
     tokio::time::timeout(std::time::Duration::from_secs(5), f).await.map_err(|_| late())?
 }

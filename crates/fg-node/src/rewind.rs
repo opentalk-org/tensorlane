@@ -159,6 +159,25 @@ impl Range {
         Ok(())
     }
 
+    /// A live input's event besides its rows: an edit (`edited`), or its writers' merged frontier.
+    pub(crate) fn edge(&mut self, input: u32, msg: Msg) -> Result<()> {
+        match msg {
+            Msg::Void(gone) => self.edited(input, &gone),
+            Msg::Mark(Mark::Advanced(p)) => {
+                self.frontier.insert(input, p);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether every edited input ended, or its writers' frontier passed its edited ranges.
+    fn passed(&self, gone: &BTreeMap<u32, Vec<PosRange>>) -> bool {
+        let past =
+            |i: &u32, r: &PosRange| r.hi.as_ref().zip(self.frontier.get(i)).is_some_and(|(hi, f)| f >= hi);
+        gone.iter().all(|(i, ranges)| self.ended.contains(i) || ranges.iter().all(|r| past(i, r)))
+    }
+
     /// An edit voided rows of `input` (`gone`): those the open link read leave its held rows,
     /// and the call restarts once the edit's rows are in (`rewind`): from the last link, or from
     /// the first closed link that read an edited row (`reopen`). Past the hold the lease fails.
@@ -204,6 +223,11 @@ impl Range {
     /// edit's own rows among them, in their own column order) in `_pos` order.
     pub(crate) async fn rewind(&mut self, sink: &mut dyn Sink) -> Result<()> {
         if let Some((k, gone)) = self.back.take() {
+            // The reopen reads the edit's rows: it waits until every writer passed the edited rows.
+            if !self.passed(&gone) {
+                self.back = Some((k, gone));
+                return Ok(());
+            }
             self.edits.clear();
             return self.reopen(k, gone, sink).await;
         }

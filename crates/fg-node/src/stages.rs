@@ -6,7 +6,7 @@ use crate::engine::Lease;
 use crate::expand::Spec;
 use arrow_array::{Array, ArrayRef, new_null_array};
 use arrow_schema::Field;
-use fg_logic::commit::{Decision, per_row};
+use fg_logic::commit::{CellLoc, Decision, per_row};
 use fg_logic::ir::{self, LeaseIr, Name, Node, OpSpec, Param};
 use fg_logic::keys;
 use fg_model::formats::{CellRun, Loc};
@@ -196,10 +196,10 @@ impl Hits {
     }
 
     /// Where each key's value is, if a run holds it.
-    pub(crate) async fn probe(&self, store: &Store, keys: &[Key]) -> Result<Vec<Option<Loc>>> {
+    pub(crate) async fn probe(&self, store: &Store, keys: &[Key]) -> Result<Vec<Option<CellLoc>>> {
         match self.runs.is_empty() || keys.is_empty() {
             true => Ok(vec![None; keys.len()]),
-            false => keymap::lookup::<Loc>(store, &self.runs, keys).await,
+            false => keymap::lookup::<CellLoc>(store, &self.runs, keys).await,
         }
     }
 
@@ -249,6 +249,54 @@ impl Hits {
         }
         Ok(out)
     }
+}
+
+/// Records in `known` the hits of `c` (probed `p`) that it leaves as references, unread.
+pub(crate) fn unread(c: &crate::cell::Column<'_>, p: &crate::cell::Probed, known: &mut crate::stamp::Known) {
+    if !c.read_hits.load(std::sync::atomic::Ordering::Relaxed) {
+        let rows = p.open.iter().zip(&p.hits).filter_map(|(r, h)| Some((*r, (*h)?)));
+        known.insert(c.stage.column.clone(), rows.collect());
+    }
+}
+
+/// `batch` with the unread values (`known`) that the misses of `c` (probed `p`, but rows in
+/// `skip`) pass to its calls: read from the runs that hold them, they leave `known`.
+pub(crate) async fn fill(
+    (columns, c): (&[crate::cell::Column<'_>], &crate::cell::Column<'_>),
+    (p, skip): (&crate::cell::Probed, &BTreeSet<usize>),
+    known: &mut crate::stamp::Known,
+    mut batch: arrow_array::RecordBatch,
+) -> Result<arrow_array::RecordBatch> {
+    let missed = |r: &usize| !skip.contains(r);
+    let misses: Vec<usize> =
+        p.open.iter().zip(&p.hits).filter(|h| h.1.is_none()).map(|h| *h.0).filter(missed).collect();
+    let mut leaves = vec![];
+    crate::stamp::leaves(&c.stage.params, &mut leaves);
+    for (column, _) in leaves {
+        let Some(rows) = known.get_mut(column) else { continue };
+        let want: Vec<(usize, CellLoc)> = misses.iter().filter_map(|r| Some((*r, rows.remove(r)?))).collect();
+        let Some(from) = columns.iter().find(|x| x.stage.column == column).filter(|_| !want.is_empty())
+        else {
+            continue;
+        };
+        let locs: Vec<Loc> = want.iter().map(|w| w.1.at).collect();
+        let values = from.hits.values(&from.store, &locs, true).await?;
+        let i = batch.schema().index_of(column)?;
+        let old = batch.column(i).clone();
+        let mut arrays = vec![old.clone()];
+        for v in values {
+            arrays.push(fg_store::schema::cast(column, &v.0, old.data_type())?);
+        }
+        let mut at: Vec<(usize, usize)> = (0..batch.num_rows()).map(|r| (0, r)).collect();
+        want.iter().enumerate().for_each(|(j, w)| at[w.0] = (j + 1, 0));
+        let mut columns_ = batch.columns().to_vec();
+        columns_[i] = lance::deps::datafusion::arrow::compute::interleave(
+            &arrays.iter().map(|a| a.as_ref()).collect::<Vec<_>>(),
+            &at,
+        )?;
+        batch = arrow_array::RecordBatch::try_new(batch.schema(), columns_)?;
+    }
+    Ok(batch)
 }
 
 #[cfg(test)]

@@ -30,6 +30,25 @@ if TYPE_CHECKING:
     from fieldgraph.project import Project
 
 
+class _Named:
+    """A native object whose argument errors name their parameter in the message (errors.md)."""
+
+    def __init__(self, native):
+        self._native = native
+
+    def __getattr__(self, attr: str):
+        return functools.partial(_named_call, getattr(self._native, attr))
+
+
+def _named_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except TypeError as e:
+        if noted := [n.removeprefix("while processing ").strip("'") for n in getattr(e, "__notes__", ())]:
+            raise TypeError(f"{', '.join(noted)}: {e}") from None
+        raise
+
+
 @functools.cache
 def _close_at_exit(native) -> None:
     """Stops the stores this process hosts (workers, sockets, temp entries) at interpreter exit,
@@ -56,12 +75,13 @@ class Conn:
         from fieldgraph import _native
 
         _close_at_exit(_native)
+        native = _Named(_native)
         if self._cluster:
             ca = os.environ.get("FG_CA") or str(pathlib.Path.home() / ".fieldgraph" / "ca.pem")
             if not os.path.exists(ca):
-                raise FileNotFoundError(f"cluster CA {ca} (FG_CA or ~/.fieldgraph/ca.pem)")
-            return _native.Client(self.name, self._cluster, self._store)
-        return _native.Runtime(self.name, self._store)
+                raise ValueError(f"cluster {self._cluster!r}: no CA at {ca} (FG_CA or ~/.fieldgraph/ca.pem)")
+            return _Named(native.Client(self.name, self._cluster, self._store))
+        return _Named(native.Runtime(self.name, self._store))
 
     def _edit(self, kind: str, table, *args) -> None:
         """`append(rows)`, `update(id, values)` or `delete(id)`, encoded here."""

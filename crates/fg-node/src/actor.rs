@@ -238,7 +238,7 @@ impl Actor {
     pub(crate) async fn open(&self) -> Result<Box<dyn Reply>> {
         let body = crate::range::resumed(&self.init, &*self.host, self.chain.state.as_deref()).await?;
         let (instance, entry, seed) = (self.chain.call_key, self.op.entry.clone(), self.chain.seed());
-        self.host.actor(Init { instance, entry, seed, body }).await
+        self.host.actor(Init { instance, entry, seed, body, bundle: None }).await
     }
 
     /// Holds one log row at `[block, seq]`, `_id` `<call key>/<block>.<seq>` like a chain yield's: method,

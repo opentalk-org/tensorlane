@@ -61,8 +61,8 @@ pub(crate) struct Fleet {
     pub(crate) waiting: VecDeque<Vec<Lease>>,
     /// The gens of each rank group with a placed lease.
     pub(crate) groups: Vec<Vec<GenId>>,
-    /// Gens asked to `Steal` that have not answered: never asked twice.
-    pub(crate) stealing: BTreeSet<GenId>,
+    /// Gens asked to `Steal` that have not answered, with the asking task: never asked twice.
+    pub(crate) stealing: BTreeMap<GenId, tokio::task::AbortHandle>,
     publish: HashMap<StreamId, Arc<Stream>>,
     /// Lost gens waiting for a relet, with the latest round started when they were fenced.
     pub(crate) relets: Vec<(GenId, u64)>,
@@ -321,7 +321,7 @@ impl Shared {
     }
 
     /// Acks stream `(g, t)` up to `seq`, with a new id block when `ids` is not empty.
-    pub(crate) async fn ack(&self, g: GenId, t: fg_model::ids::TableId, seq: u64, ids: std::ops::Range<u64>) {
+    pub(crate) async fn ack(&self, g: GenId, t: TableId, seq: u64, ids: std::ops::Range<u64>) {
         let stream = self.fleet.lock().unwrap().publish.get(&(g, t)).cloned();
         if let Some(stream) = stream {
             let _ = stream.send(Msg::Ack { seq, ids, blocks: 0..0 }).await;

@@ -309,7 +309,8 @@ async fn worker_slots(node: &Node, lease: &Lease, op: &OpSpec, n: usize) -> Resu
     let name = def.map(|d| d.name.clone()).or_else(|| op.exec.profile.as_ref().map(|_| op.name.clone()));
     let (host, client, ranks) = (node.host.clone(), node.procs.interpreter(&op.lang), ranks(&lease.region));
     let env = (node.store.clone(), lease.env.clone(), op.clone(), client, ranks);
-    let at: Arc<Launched> = Arc::new((host.clone(), env, tokio::sync::OnceCell::new()));
+    let bundle: Arc<std::sync::OnceLock<String>> = Arc::default();
+    let at: Arc<Launched> = Arc::new((host.clone(), env, tokio::sync::OnceCell::new(), bundle.clone()));
     if !lazy {
         launched(&at).await?;
     }
@@ -321,6 +322,7 @@ async fn worker_slots(node: &Node, lease: &Lease, op: &OpSpec, n: usize) -> Resu
     let new = if lazy { Slots::lazy } else { Slots::starting };
     let slots = new(n.max(1), start).depth(op.exec.concurrency.max(1) * 4);
     let slots = slots.blobs(node.store.clone(), node.puts.clone()).tmp(host.tmp.clone());
+    let slots = slots.pooled(node.procs.clone(), bundle);
     Ok(slots.gate(host.gate.clone()).scaled(node.procs.shared.clone(), name))
 }
 
@@ -329,12 +331,14 @@ type Launched = (
     Arc<Host>,
     (Store, Env, OpSpec, String, Vec<(String, String)>),
     tokio::sync::OnceCell<(Launch, Vec<Held>)>,
+    Arc<std::sync::OnceLock<String>>,
 );
 
-async fn launched((host, (store, env, op, client, ranks), once): &Launched) -> Result<Launch> {
+async fn launched((host, (store, env, op, client, ranks), once, bundle): &Launched) -> Result<Launch> {
     let launch = || async {
-        let (mut launch, held) = host.launch(store, env, op, client).await?;
+        let (mut launch, held, bundled) = host.launch(store, env, op, client).await?;
         launch.vars.extend(ranks.iter().cloned());
+        bundled.map(|b| bundle.set(b));
         Ok::<_, Error>((launch, held))
     };
     Ok(once.get_or_try_init(launch).await?.0.clone())

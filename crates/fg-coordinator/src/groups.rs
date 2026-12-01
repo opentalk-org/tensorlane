@@ -87,6 +87,9 @@ impl Shared {
     }
 
     async fn take_stolen(self: &Arc<Self>, s: Stolen) {
+        if self.intake.lock().unwrap().fenced(s.generation) {
+            return; // its relet, or its cancel, covers the whole region
+        }
         let old = {
             let mut fleet = self.fleet.lock().unwrap();
             let held = fleet.leases.get_mut(&s.generation).filter(|_| !nothing(&s.gave));
@@ -141,23 +144,23 @@ impl Shared {
     }
 
     /// Node `to` takes half of the largest fragment-partitioned lease of another node whose
-    /// workers fit what `to` has free, whatever leases it holds (core-model §6: leases spread by steal).
-    pub(crate) async fn spread(&self, to: u64) {
-        let take = {
-            let mut fleet = self.fleet.lock().unwrap();
-            let Some((_, (offer, _))) = fleet.offers().into_iter().find(|o| o.0 == to) else { return };
-            let size = |h: &&Held| h.lease.region.fragments.as_ref().map_or(0, Vec::len);
-            let fits =
-                |h: &Held| crate::placement::fits(&offer, &h.lease.env.workers, Procs::of(&h.lease), VERSION);
-            let free = fleet.leases.values().filter(|h| h.node != to && fits(h));
-            let free = free.filter(|h| !fleet.stealing.contains(&h.lease.generation));
-            let largest = free.max_by_key(size);
-            let take = largest.and_then(|h| Some((h.lease.generation, half(&h.lease.region)?)));
-            take.inspect(|(g, _)| _ = fleet.stealing.insert(*g))
+    /// workers fit what `to` has free, whatever leases it holds (core-model §6: leases spread by
+    /// steal). The ask runs in its own task, so a held lease stream never stalls the caller.
+    pub(crate) fn spread(self: &Arc<Self>, to: u64) {
+        let mut fleet = self.fleet.lock().unwrap();
+        let Some((_, (offer, _))) = fleet.offers().into_iter().find(|o| o.0 == to) else { return };
+        let size = |h: &&Held| h.lease.region.fragments.as_ref().map_or(0, Vec::len);
+        let fits =
+            |h: &Held| crate::placement::fits(&offer, &h.lease.env.workers, Procs::of(&h.lease), VERSION);
+        let free = fleet.leases.values().filter(|h| h.node != to && fits(h));
+        let free = free.filter(|h| !fleet.stealing.contains_key(&h.lease.generation));
+        let largest = free.max_by_key(size);
+        let Some((g, take)) = largest.and_then(|h| Some((h.lease.generation, half(&h.lease.region)?))) else {
+            return;
         };
-        if let Some((g, take)) = take {
-            self.steal(g, take).await;
-        }
+        let this = self.clone();
+        let ask = tokio::spawn(async move { this.steal(g, take).await });
+        fleet.stealing.insert(g, ask.abort_handle());
     }
 
     /// `fg cluster rm NODE`: no new leases go to it, and each of its leases is stolen whole.

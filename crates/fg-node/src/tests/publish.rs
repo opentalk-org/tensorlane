@@ -45,6 +45,7 @@ async fn parts_carry_refs_voids_records_and_open_deps() {
     p.fail(errors.clone());
     p.write_errors(&store()).await.unwrap();
     assert_eq!(p.publish(Round::Interval).await.unwrap(), 1);
+    p.send_ready(true).await.unwrap(); // an Interval part goes out once its PUTs land
     let part = next(&coordinator.accept().await.unwrap()).await;
     assert_eq!((part.generation, part.table, part.seq), (GenId(1), TableId(3), 1));
     assert_eq!(part.round, Round::Now, "a gen's first part asks for a round at once");
@@ -97,6 +98,7 @@ async fn new_rows_are_files_and_their_ids_go_before_the_part() {
     let k: ArrayRef = Arc::new(StringArray::from(vec!["x", "y", "x"]));
     let rows = RecordBatch::try_from_iter([("_id", id), ("_pos", pos), ("k", k)]).unwrap();
     let (f, _) = (p.rows(&store(), &rows).await.unwrap(), p.publish(Round::Interval).await.unwrap());
+    p.send_ready(true).await.unwrap(); // an Interval part goes out once its PUTs land
     let s = coordinator.accept().await.unwrap();
     let Some(Msg::Ids(ids)) = s.recv().await.unwrap() else { panic!("ids first") };
     let part = next(&s).await;
@@ -126,6 +128,7 @@ async fn parts_are_identified_by_gen_table_seq_only() {
         let (mut p, coordinator, _node) = publisher().await;
         p.write(&store(), run(&[0, 1, 2], cuts), &[], Key([2; 16])).await.unwrap();
         p.publish(Round::Interval).await.unwrap();
+        p.send_ready(true).await.unwrap(); // an Interval part goes out once its PUTs land
         parts.push(next(&coordinator.accept().await.unwrap()).await);
     }
     assert_eq!(parts[0], parts[1], "batch boundaries do not enter a part");
@@ -194,9 +197,27 @@ async fn the_files_of_one_part_upload_in_parallel_and_join_it_at_publish() {
     assert!(!p.is_idle() && p.provides().len() == 4, "files whose PUT runs wait for the next part");
     s.faults.clear("");
     p.publish(Round::Interval).await.unwrap();
+    p.send_ready(true).await.unwrap(); // an Interval part goes out once its PUTs land
     let stream = coordinator.accept().await.unwrap();
     let Some(Msg::Ids(_)) = stream.recv().await.unwrap() else { panic!("ids first") };
     let part = next(&stream).await;
     assert_eq!(part.files.iter().map(|f| f.id).collect::<Vec<_>>(), ids, "in write order");
     assert_eq!((part.cells.len(), part.errors.len()), (1, 1));
+}
+
+#[tokio::test]
+async fn an_interval_publish_returns_while_its_puts_run_and_its_part_follows_them() {
+    let (mut p, coordinator, _node) = publisher().await;
+    let s = Box::leak(Box::new(fg_testkit::TempStore::default()));
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    s.faults.inject(fg_testkit::Op::Put, "", fg_testkit::Action::Block);
+    p.write(&store, run(&[0, 1, 2], &[]), &[], Key([2; 16])).await.unwrap();
+    let wait = std::time::Duration::from_secs(2);
+    let published = tokio::time::timeout(wait, p.publish(Round::Interval)).await;
+    assert!(published.is_ok_and(|s| s.unwrap() == 1), "the lease goes on while its part's PUTs run");
+    s.faults.clear("");
+    tokio::time::timeout(wait, p.landed_next()).await.expect("its PUT lands");
+    p.send_ready(false).await.unwrap();
+    let part = next(&coordinator.accept().await.unwrap()).await;
+    assert_eq!((part.seq, part.cells.len()), (1, 1), "the part goes out once its file landed");
 }

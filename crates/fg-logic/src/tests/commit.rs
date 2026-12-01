@@ -224,9 +224,11 @@ fn per_row_decisions() {
         values: Arc::new(Int64Array::from(vec![Some(1), Some(2), None, Some(2)])),
         value_meta: Default::default(),
     };
-    let entries = entries(&run, FileId(8));
-    assert_eq!(entries, [(k(1), cell(1)), (k(2), cell(0))], "sorted; the first of equal keys");
-    let probe = |key| entries.iter().find(|e| e.0 == key).map(|e| e.1);
+    let (entries, v) =
+        (entries(&run, FileId(8)).unwrap(), crate::keys::value_keys(run.values.as_ref()).unwrap());
+    let at = |row: u32, value| CellLoc { at: cell(row), value };
+    assert_eq!(entries, [(k(1), at(1, v[1])), (k(2), at(0, v[0]))], "sorted; the first of equal keys");
+    let probe = |key| entries.iter().find(|e| e.0 == key).map(|e| e.1.at);
     assert_eq!(per_row(None, &read, &keys, probe(k(3))), Decision::New);
     assert_eq!(per_row(None, &read, &keys, probe(k(2))), Decision::Hit(cell(0)));
 }

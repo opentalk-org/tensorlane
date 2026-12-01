@@ -17,12 +17,12 @@ use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use fg_link::Stream;
+use fg_model::Result;
 use fg_model::formats::CellRun;
 use fg_model::ids::{FileId, GenId, JobId, Key, Pos, TableId};
 use fg_model::wire::{
     CellFile, ChainRecord, Ids, LinkRecord, Msg, ParentRecord, Part, Refused, Round, ValueRecord,
 };
-use fg_model::{Error, Result};
 use fg_store::cellrun_io::{CellWriter, Ref};
 use fg_store::objstore::Store;
 use fg_store::tables::{FileKind, FileRef};
@@ -50,6 +50,8 @@ pub struct Publisher {
     pub(crate) probe: Option<crate::sink::Probe>,
     pub(crate) next: Part,
     writing: Vec<(FileId, tokio::task::JoinHandle<Result<Entry>>)>,
+    /// Parts published whose PUTs still run: each goes out, in seq order, once they land.
+    queued: VecDeque<packs::Queued>,
     /// The part's `_id` hashes with their rows, and its fragments' batches to name a duplicate.
     ids: (Vec<crate::sink::Id>, Vec<(FileId, RecordBatch)>),
     held: Vec<Held>,
@@ -93,6 +95,7 @@ impl Publisher {
             }
         });
         let (ids, held, errors, read, committed, unacked, landing, writing) = Default::default();
+        let queued = VecDeque::new();
         let (packed, store, stale) = Default::default();
         let (seq, probed, next) = (0, 0, Part::default());
         Publisher {
@@ -105,6 +108,7 @@ impl Publisher {
             probe: None,
             next,
             writing,
+            queued,
             ids,
             held,
             errors,
@@ -268,20 +272,17 @@ impl Publisher {
         self.next.values.push(r);
     }
 
-    /// Sends the next part, even an empty one, after its `Ids` when it has new rows; returns its
-    /// seq. The first part asks for a round now.
+    /// Publishes the next part, even an empty one, after its `Ids` when it has new rows; returns
+    /// its seq. It goes out once its PUTs land (`send_ready`); a `Now` publish sends every part
+    /// before it returns. The first part asks for a round now.
     pub async fn publish(&mut self, round: Round) -> Result<u64> {
         while let Ok(r) = self.refused.try_recv() {
             self.refusal(r).await?;
         }
-        for (_, put) in std::mem::take(&mut self.writing) {
-            match put.await.map_err(|e| Error::Failed(e.to_string()))?? {
-                Entry::File(f) => self.next.files.push(f),
-                Entry::Cell(c) => self.next.cells.push(c),
-                Entry::Record(f) => self.next.errors.push(f),
-            }
-        }
-        self.seq += 1;
+        let writes =
+            std::mem::take(&mut self.writing).into_iter().map(|w| Box::pin(futures::future::maybe_done(w.1)));
+        let writes = writes.collect();
+        let (now, _) = (round == Round::Now, self.seq += 1); // a caller's `Now` sends at once
         let round = match (self.seq, self.outbox.round()) {
             (1, _) | (_, Round::Now) => Round::Now,
             (_, Round::Interval) => round,
@@ -301,13 +302,9 @@ impl Publisher {
             }),
         };
         self.outbox.sent(self.seq, std::mem::take(&mut self.held));
-        let acked = self.outbox.acked();
-        self.unacked.retain(|p| p.1.seq > acked);
-        self.unacked.push_back((ids.clone(), part.clone()));
         self.landing.iter_mut().filter(|l| l.0 == 0).for_each(|l| l.0 = self.seq);
-        self.send(ids, part).await?;
-        self.land_each();
-        self.land(false).await?;
+        self.queued.push_back((ids, part, writes));
+        self.send_ready(now).await?;
         Ok(self.seq)
     }
 
@@ -323,8 +320,9 @@ impl Publisher {
         self.seq
     }
 
-    /// Waits until every checkpoint PUT landed and every sent part is committed.
+    /// Waits until every checkpoint PUT landed and every part is sent and committed.
     pub async fn settled(&mut self) -> Result<()> {
+        self.send_ready(true).await?;
         self.land(true).await?;
         let (outbox, seq) = (self.outbox.clone(), self.seq);
         self.awaiting(async move { outbox.settled(seq).await }).await

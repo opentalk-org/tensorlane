@@ -4,6 +4,7 @@ Assigning, renaming or deleting a column changes only this handle; `ir.py` turns
 """
 
 import dataclasses
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 from fieldgraph import codec
@@ -168,12 +169,14 @@ class Table(_Ref):
 
     def of(self, type_: type) -> "Table":
         if not isinstance(type_, type):
-            raise TypeError("Table.of takes a type")
+            raise TypeError(f"Table.of takes a type_, not {type(type_).__name__}")
         t = Table(self._project)
         t._set(_of=(self, codec.type_tag(type_)))
         return t
 
     def append(self, rows) -> None:
+        if not isinstance(rows, Iterable):
+            raise TypeError(f"append takes rows, an iterable of rows, not {type(rows).__name__}")
         self._project._edit("append", self, list(rows))
 
     def update(self, row_id: str, **values: Any) -> None:

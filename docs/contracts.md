@@ -290,7 +290,7 @@ pub struct ActorCall { seq: u64, method: String }       // [add] M4 body: args
 
 `Stats` comes last, before `Mark::End`.
 
-**Process contract.** Environment `FG_WORKER_LINK` `[have]`, `FG_BUNDLE` (unpacked bundle dir, M2); `count=N` ranks add `RANK`, `WORLD_SIZE`, `LOCAL_RANK`, `PEERS`, `MASTER_ADDR`, `MASTER_PORT` (M4). Capture marks `\x1ffg <call_key> start|end\n` on fds 1 and 2 `[have]` attribute log lines (fg.logs, M3). Seeds from `Call.seed` / `Init.seed` (§6) `[have]`.
+**Process contract.** Environment `FG_WORKER_LINK` `[have]`; `count=N` ranks add `RANK`, `WORLD_SIZE`, `LOCAL_RANK`, `PEERS`, `MASTER_ADDR`, `MASTER_PORT` (M4). Capture marks `\x1ffg <call_key> start|end\n` on fds 1 and 2 `[have]` attribute log lines (fg.logs, M3). Seeds from `Call.seed` / `Init.seed` (§6) `[have]`.
 
 **Device refs** (M5): a tensor column holds `uint64` ref ids (field metadata `fg.device=1`); one `Device(DeviceRef)` per id precedes the batch on the same stream; the reader sends `Release(id)` when done, and closing the stream releases every ref.
 
@@ -641,7 +641,7 @@ Native code raises `fieldgraph.project.RecipeConflict`, `VersionGone` and `Permi
 | manifest properties | `fg.job`, `fg.round`, `fg.tables` on every Lance manifest; `fg.catalog` (the round's catalog edits of the table, §8 decision 16), for reconcile | `lancefile.rs` `put_manifest` | `reconcile.rs` | add M2 |
 | PlanError texts | golden | `refuse.rs` | `plan_errors.txt` | have |
 
-**Bundle** `[add]` M2 (`blob.bundle`, `test_bundle.py`). The job's code is one blob: a tar of the project modules the job's op keys reached, the project modules those import, their packages' `__init__.py`, and the nearest `uv.lock` (as `uv.lock`). The tar is canonical (sorted paths, mtime 0, uid/gid 0, mode 0644) and zstd-compressed. Paths are module paths (`a/b.py`, `a/__init__.py`), and a `__main__` script is `__fg_main__.py`. Its BLAKE3 hex hash goes in `JobMeta.bundle` (`fg.jobs.bundle`), and the client uploads it through `run(..., blobs={hash: path})`. The node fetches it once per hash to `<dir>/bundles/<hash>.tar.zst` and sets `FG_BUNDLE` to that file. The worker unpacks it once into `<dir>/bundles/<hash>/`, staging in `.<hash>.<pid>/` and renaming (a loser of the rename drops its copy). It refuses absolute, `..` and non-file members, puts the directory first on `sys.path`, and loads `__main__:` entries from `__fg_main__`.
+**Bundle** `[add]` M2 (`blob.bundle`, `test_bundle.py`). The job's code is one blob: a tar of the project modules the job's op keys reached, the project modules those import, their packages' `__init__.py`, and the nearest `uv.lock` (as `uv.lock`). The tar is canonical (sorted paths, mtime 0, uid/gid 0, mode 0644) and zstd-compressed. Paths are module paths (`a/b.py`, `a/__init__.py`), and a `__main__` script is `__fg_main__.py`. Its BLAKE3 hex hash goes in `JobMeta.bundle` (`fg.jobs.bundle`), and the client uploads it through `run(..., blobs={hash: path})`. The node fetches it once per hash to `<dir>/bundles/<hash>.tar.zst`, and each call's first message (`Call.bundle` or `Init.bundle`) names that file, so a pooled worker serves the jobs of any bundle: a worker that served another bundle first drops that bundle's modules, loaded ops and instances. The worker unpacks it once into `<dir>/bundles/<hash>/`, staging in `.<hash>.<pid>/` and renaming (a loser of the rename drops its copy). It refuses absolute, `..` and non-file members, puts the directory first on `sys.path`, and loads `__main__:` entries from `__fg_main__`.
 
 ## 7. Ownership and work packages
 
@@ -798,7 +798,7 @@ Every mechanism of core-model §1.1 has one owner. The files are in §7.1.
 - **A lease running only values writes no rows (M3),** so its table is no live output of the job: other leases read it committed.
 - **A stream chain started after its stored returning link calls nothing (M3, `Range::new`):** an unchanged rerun is a hit, not a new call over the whole input.
 - **A call never holds the lease on an input it has not started (M3, `range.rs` `Run.waiting`):** rows of a stream whose pass the worker has not opened queue in the call up to `HOLD` bytes (past that it takes them in turn), so the lease's other drivers (a writer of the stream it reads first) go on.
-- **An edit of rows a closed link read reopens the chain at the first such link (M3, `rewind.rs` `reopen`),** from the checkpoint before it: the rows read since come again in `_pos` order (held over the store's, edited ones out), and stored links from there on hit when they read the same rows. A lease's `ChainStart.links` carry every stored link for it.
+- **An edit of rows a closed link read reopens the chain at the first such link (M3, `rewind.rs` `reopen`),** from the checkpoint before it: the rows read since come again in `_pos` order (held over the store's, edited ones out), and stored links from there on hit when they read the same rows. The reopen waits until the input ended or its writers' merged `Advanced` frontier passed the edited ranges (`Driver::takes_marks`: a stream call takes its live inputs' marks). A writer's void of rows a reader read committed drops them from the hold, and its rows sent after the void go on live though at or below the read's cursor (a re-run copy writer). A lease's `ChainStart.links` carry every stored link for it.
 
 ## 9. Pending (contract change requests)
 

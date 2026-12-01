@@ -10,7 +10,8 @@
 
 use crate::budget::Watched;
 use crate::env::Launch;
-pub(crate) use crate::slots::{CallStream, Slots, Start};
+pub(crate) use crate::slots::{Slots, Start};
+pub(crate) use crate::tmpdir::CallStream;
 use crate::tmpdir::{WorkerOut, capture};
 use fg_link::{Carrier, Link, Listener};
 use fg_model::wire::WorkerState;
@@ -59,6 +60,8 @@ pub(crate) struct Tag {
     pub(crate) name: String,
     pub(crate) lang: String,
     launch: Launch,
+    /// The op it serves now (`fg.workers.ops`): an idle process goes to any op of the same launch.
+    serving: Mutex<Option<String>>,
     pub(crate) pid: u32,
     seq: u64,
     /// `memory=` in bytes; 0 for none.
@@ -170,6 +173,8 @@ pub(crate) struct Shared {
     pub(crate) watched: Mutex<Watched>,
     /// Live scaling targets by worker name (`fg worker scale`): slots grow to them.
     pub(crate) scales: Mutex<std::collections::HashMap<String, usize>>,
+    /// A worker started: the node beats at once, so `fg.workers` lists it (`host::beat`).
+    pub(crate) started: tokio::sync::Notify,
 }
 
 impl Procs {
@@ -207,7 +212,7 @@ impl Procs {
             process: t.pid,
             alive: true,
             status: state(&t).into(),
-            ops: t.launch.op.iter().cloned().collect(),
+            ops: t.serving.lock().unwrap().iter().cloned().collect(),
         })
         .collect()
     }
@@ -254,9 +259,13 @@ impl Procs {
     pub(crate) async fn take_in(&self, lang: &str, launch: &Launch) -> Result<Worker> {
         let reused = {
             let mut pool = self.pool.lock().unwrap();
-            let same = |w: &Worker| w.tag.lang == lang && w.tag.launch == *launch;
+            let bare = |l: &Launch| Launch { op: None, ..l.clone() };
+            let same = |w: &Worker| w.tag.lang == lang && bare(&w.tag.launch) == bare(launch);
             pool.iter().position(|(_, w)| same(w)).map(|i| pool.swap_remove(i).1)
         };
+        if let Some(w) = &reused {
+            *w.tag.serving.lock().unwrap() = launch.op.clone();
+        }
         match reused {
             Some(w) => Ok(w),
             None => self.spawn(lang, launch).await,
@@ -319,9 +328,11 @@ impl Procs {
         let limit = launch.memory.into();
         let (oom, draining, killed, foreign) = Default::default();
         let exit = exited.get_ref().try_clone().map_err(|e| failed(&e))?;
+        let serving = Mutex::new(launch.op.clone());
         let tag = Arc::new(Tag {
             name,
             lang,
+            serving,
             launch,
             pid,
             seq,
@@ -335,6 +346,7 @@ impl Procs {
             reaped: Mutex::new(false),
         });
         self.shared.tags.lock().unwrap().push(Arc::downgrade(&tag));
+        self.shared.started.notify_one();
         Ok(Worker { child, exited, link: Arc::new(link?), tag })
     }
 }

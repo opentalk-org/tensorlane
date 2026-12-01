@@ -44,10 +44,9 @@ def planning_error(message: str) -> Exception:
 
 class Batch:
     def __init__(self, *, max_items: int = 32, max_cost=None, cost=None, max_wait_ms: int = 50) -> None:
-        if not isinstance(max_items, int) or (
-            cost is not None and not (isinstance(cost, str) or callable(cost))
-        ):
-            raise TypeError("max_items is an int; cost is a column name or a callable")
+        kinds = ((max_items, int), (max_wait_ms, int), (max_cost, int | float | None))
+        if not all(isinstance(v, t) for v, t in [*kinds, (cost, str | Callable | None)]):
+            raise TypeError("max_items, max_wait_ms are ints, max_cost a number, cost a column or callable")
         if max_items < 1 or max_wait_ms < 0 or (max_cost is not None and (max_cost <= 0 or cost is None)):
             raise ValueError("max_items >= 1, max_wait_ms >= 0, and max_cost > 0 needs cost")
         self.max_items, self.max_cost, self.cost, self.max_wait_ms = max_items, max_cost, cost, max_wait_ms
@@ -80,9 +79,9 @@ class Op:
     def __init__(
         self, fn, *, name, init, batch, by, key, stream, concurrency, retries, timeout, resume, profile
     ):
-        if not callable(fn) or (name is not None and not isinstance(name, str)):
-            raise TypeError("fg.op wraps a callable; name is a str")
-        if isinstance(stream, str) or (batch is not None and not isinstance(batch, Batch)):
+        if not callable(fn) or not isinstance(name, str | None) or not isinstance(resume, str | None):
+            raise TypeError("fg.op wraps a callable fn; name and resume are str")
+        if isinstance(stream, str) or not isinstance(stream, Sequence) or not isinstance(batch, Batch | None):
             raise TypeError("stream is a sequence of names, not a str; batch is a fg.Batch")
         is_class = isinstance(fn, type)
         target = fn.__call__ if is_class else fn
@@ -97,9 +96,9 @@ class Op:
         owner = inspect.signature(fn).parameters if is_class else names
         for k, v in (("retries", retries), ("concurrency", concurrency)):
             if isinstance(v, bool) or not isinstance(v, int):
-                raise TypeError(f"{k} is an int, not {v!r}")
+                raise TypeError(f"{k} is an int, not {type(v).__name__}")
         if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, int | float)):
-            raise TypeError(f"timeout is seconds as a number, not {timeout!r}")
+            raise TypeError(f"timeout is seconds as a number, not {type(timeout).__name__}")
         checks = [
             (name == "", "the name is non-empty; name=None uses the function's"),
             (init is not None and not is_class, "init is for classes only"),

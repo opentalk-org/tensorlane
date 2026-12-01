@@ -2,7 +2,7 @@ use super::*;
 use crate::engine::tests::{cache, column, double, store, worker};
 use arrow_array::{ArrayRef, Int64Array, StringArray, UInt64Array, cast::AsArray, types::Int64Type};
 use fg_link::Faults;
-use fg_logic::ir::OpSpec;
+use fg_logic::ir::{OpSpec, Param};
 use fg_model::formats::CellRun;
 use fg_model::ids::{FileId, Pos, RowAddr};
 use fg_model::record::Coverage;
@@ -283,11 +283,63 @@ async fn a_plain_row_op_grows_its_calls_to_1024_rows() {
 }
 
 #[tokio::test]
-async fn only_hits_a_later_stage_reads_are_read() {
+async fn only_hits_a_later_stage_reads_a_field_of_are_read() {
     let ((y, _), store) = (rows(&[(5, 0, 1)]), store());
     let z = Stage::new("z", OpSpec::new("g", Key([8; 16]), "t", "g"), vec!["y".into()]);
+    let mut a = Stage::new("a", OpSpec::new("h", Key([9; 16]), "t", "h"), vec![]);
+    a.params = vec![("p".into(), Param::Column { column: "z".into(), fields: vec!["f".into()] })];
     let w = |st| async { column(st, vec![worker(&Faults::default(), double).await], store.clone()) };
-    let cell = Cell::new(TableId(1), vec![w(y).await, w(z).await], None);
+    let cell = Cell::new(TableId(1), vec![w(y).await, w(z).await, w(a).await]);
     let read: Vec<bool> = cell.shared().columns.iter().map(|c| c.read_hits.load(Relaxed)).collect();
-    assert_eq!(read, [true, false], "z reads y; nothing reads z");
+    assert_eq!(read, [false, true, false], "z keys from y's value keys; a reads a field of z");
+}
+
+#[tokio::test]
+async fn a_later_stage_keys_from_stored_value_keys_and_reads_values_only_to_call() {
+    let ((mut y, input), store) = (rows(&[(5, 0, 1)]), store());
+    let keys = crate::stamp::cell_keys(&y.op.op_key, &y.constants, &y.params, &input).unwrap();
+    let mut w = CellWriter::new("y", y.op.op_key);
+    w.push(FileId(4), &[0], &keys, &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
+    let run = w.round().unwrap().pop().unwrap();
+    let f = cellrun_io::write(&store, TableId(1), FileId(40), &run).await.unwrap();
+    let mut file = cache(f.tail.clone(), run.op_key);
+    let typed = arrow_schema::Field::new("y", arrow_schema::DataType::Int64, true);
+    (file.value_type, file.size) = (Some(serde_json::to_string(&typed).unwrap()), f.size);
+    y.cache.push(file);
+    let z = Stage::new("z", OpSpec::new("g", Key([8; 16]), "t", "g"), vec!["y".into()]);
+    let y = column(y, vec![worker(&Faults::default(), |_| panic!("y is a hit")).await], store.clone());
+    let z = column(z, vec![worker(&Faults::default(), double).await], store);
+    let cell = Cell::new(TableId(1), vec![y, z]);
+    let done = cell.shared().compute(input, None).await.unwrap();
+    let z = done[1].batch.column_by_name("z").unwrap().as_primitive::<Int64Type>().values().to_vec();
+    assert_eq!(z, [4], "z's miss called on y's stored value, read for the call");
+    // z's key is the one a run that computed y would give it.
+    let real = done[1].batch.clone();
+    let st = &cell.shared().columns[1].stage;
+    let again = crate::stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, &real).unwrap();
+    assert_eq!(done[1].cells[0].1, again[0], "value keys stored equal value keys hashed");
+    // With z cached too, nothing is read: z keys from y's stored value key and hits.
+    let mut w = CellWriter::new("z", Key([8; 16]));
+    w.push(FileId(4), &[0], &again, &[], Arc::new(Int64Array::from(vec![4]))).unwrap();
+    let run = w.round().unwrap().pop().unwrap();
+    let f = cellrun_io::write(&store_of(&cell), TableId(1), FileId(41), &run).await.unwrap();
+    let (mut y, mut z) =
+        (rows(&[(5, 0, 1)]).0, Stage::new("z", OpSpec::new("g", Key([8; 16]), "t", "g"), vec!["y".into()]));
+    y.cache = cell.shared().columns[0].stage.cache.clone();
+    let mut file = cache(f.tail.clone(), run.op_key);
+    (file.id, file.value_type, file.size) =
+        (FileId(41), Some(serde_json::to_string(&typed).unwrap()), f.size);
+    z.cache.push(file);
+    let s = store_of(&cell);
+    let no = |n: &'static str| async move {
+        vec![worker(&Faults::default(), move |_| panic!("{n} is a hit")).await]
+    };
+    let cell = Cell::new(TableId(1), vec![column(y, no("y").await, s.clone()), column(z, no("z").await, s)]);
+    let done = cell.shared().compute(rows(&[(5, 0, 1)]).1, None).await.unwrap();
+    assert!(done[1].cells[0].3.is_some(), "z is a hit");
+    assert!(cell.shared().columns.iter().all(|c| c.hits.read.lock().unwrap().is_empty()), "nothing read");
+}
+
+fn store_of(cell: &Cell) -> fg_store::objstore::Store {
+    cell.shared().columns[0].store.clone()
 }

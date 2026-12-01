@@ -4,14 +4,20 @@
 //! (no call is alive then), and `sweep` (`fg cache gc`) removes what no live call holds, such as
 //! the files of a worker that died while its node ran on. A worker's stdout and stderr are
 //! captured here too, line by line, attributed to the call its marks bracket them in, and held
-//! for the lease whose stage holds the worker (`fg.logs`).
+//! for the lease whose stage holds the worker (`fg.logs`). A call's stream (`CallStream`) holds
+//! its directory.
 
+use crate::procs::Tag;
+use fg_link::Stream;
+use fg_model::wire::{Mark, Msg};
 use fg_model::{Error, Result};
+use fg_store::objstore::Store;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use tokio::sync::OwnedSemaphorePermit;
 
 /// A longer worker output line is split.
 const LINE_MAX: u64 = 64 << 10;
@@ -246,5 +252,77 @@ pub(crate) async fn capture(
         }
         let time = crate::records::micros();
         out.line(LogLine { call: open.last().cloned(), worker: worker.clone(), process, time, stream, line });
+    }
+}
+
+/// One call's stream (K2). `recv` gives the reply messages and `None` after `Mark::End` or a
+/// single `Error`. Dropping it closes the stream, which cancels an unfinished call, frees its
+/// slot room and removes its `TMPDIR`.
+pub(crate) struct CallStream {
+    pub(crate) stream: Stream,
+    pub(crate) lost: Arc<AtomicBool>,
+    pub(crate) tag: Option<Arc<Tag>>,
+    pub(crate) done: AtomicBool,
+    /// An actor stream: only `Mark::End` or a close ends it.
+    pub(crate) actor: bool,
+    pub(crate) blobs: Option<(Store, crate::serve::Puts)>,
+    pub(crate) _permit: OwnedSemaphorePermit,
+    pub(crate) _dir: Option<CallDir>,
+}
+
+impl CallStream {
+    pub(crate) async fn send(&self, m: Msg) -> Result<()> {
+        match self.stream.send(m).await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.lose(e).await),
+        }
+    }
+
+    pub(crate) async fn recv(&self) -> Result<Option<Msg>> {
+        if self.done.load(Relaxed) {
+            return Ok(None);
+        }
+        let gone = Error::Transient("the worker closed the call stream before its end".into());
+        match crate::serve::past_blobs(&self.stream, self.blobs.as_ref()).await {
+            Ok(Some(Msg::Mark(Mark::End))) => (self.done.store(true, Relaxed), Ok(None)).1,
+            Ok(Some(m @ Msg::Error { .. })) if !self.actor => (self.done.store(true, Relaxed), Ok(Some(m))).1,
+            Ok(Some(m)) => Ok(Some(m)),
+            Ok(None) => Err(self.lose(gone).await),
+            Err(e) => Err(self.lose(e).await),
+        }
+    }
+
+    /// Completes once an actor stream's process exited, whether or not the stream noticed.
+    pub(crate) async fn exited(&self) {
+        match self.tag.as_ref().filter(|_| self.actor) {
+            Some(tag) => tag.exited().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Gives up on an unfinished call, as at its timeout: the slot replaces its worker before its
+    /// next call, since a sync worker stuck in the call would hold up every later one. The other
+    /// calls open on that worker fail as transient.
+    pub(crate) fn abandon(self) {
+        if !self.done.load(Relaxed) {
+            self.lost.store(true, Relaxed);
+        }
+    }
+
+    /// Marks the slot's worker lost; the error is `Oom` when the memory monitor, the kernel or the
+    /// cgroup killed it.
+    async fn lose(&self, e: Error) -> Error {
+        self.lost.store(true, Relaxed);
+        let oom = match &self.tag {
+            Some(t) => t.oom.load(Relaxed) || t.killed_elsewhere().await,
+            None => false,
+        };
+        match oom {
+            true => Error::Oom(format!("the worker went over its memory limit: {e}")),
+            false => Error::Transient(format!(
+                "the worker is lost: {e}{}",
+                self.tag.as_ref().map(|t| t.tail()).unwrap_or_default()
+            )),
+        }
     }
 }

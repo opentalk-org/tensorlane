@@ -8,7 +8,7 @@
 use crate::engine::{Driver, Event, InputSpec, Lease, Sink};
 use arrow_array::cast::AsArray;
 use arrow_array::{BooleanArray, RecordBatch};
-use fg_model::ids::{FileId, Pos, TableId};
+use fg_model::ids::{FileId, Pos, PosRange, TableId};
 use fg_model::part::EdgeTime;
 use fg_model::record::File;
 use fg_model::wire::Notice;
@@ -275,7 +275,7 @@ pub(crate) fn feed(
     let queue = reads[0].1.1.clone();
     let reads: Vec<_> = reads.into_iter().map(|(t, (rows, _))| (t, rows)).collect();
     // Each input with a live edge: its writers' messages, spooled, merged and held (`live`).
-    let marks = drivers.iter().all(|d| d.advances());
+    let marks = drivers.iter().all(|d| d.takes_marks());
     let edged: Vec<(&Input, &fg_model::lease::LiveInput)> =
         inputs.iter().filter_map(|i| Some((i, lease.inputs.iter().find(|l| l.table == i.table)?))).collect();
     let tables: Vec<TableId> = edged.iter().map(|e| e.0.table).collect();
@@ -355,10 +355,12 @@ fn high(batch: &RecordBatch, cursor: &mut Option<Pos>) -> Result<()> {
     Ok(())
 }
 
-/// The rows of `batch` above `cursor`.
-fn above(batch: &RecordBatch, cursor: &Pos) -> Result<RecordBatch> {
+/// The rows of `batch` above `cursor` or in a `voided` range.
+fn above(batch: &RecordBatch, cursor: &Pos, voided: &[PosRange]) -> Result<RecordBatch> {
     let Some(positions) = positions(batch)? else { return Ok(batch.clone()) };
-    let keep = BooleanArray::from_iter(positions.iter().map(|p| Some(p > cursor)));
+    let keep = BooleanArray::from_iter(
+        positions.iter().map(|p| Some(p > cursor || voided.iter().any(|r| r.contains(p)))),
+    );
     Ok(filter_record_batch(batch, &keep)?)
 }
 

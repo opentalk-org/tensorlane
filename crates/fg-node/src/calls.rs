@@ -94,7 +94,7 @@ pub(crate) async fn build(
         columns.push(column);
     }
     if !columns.is_empty() {
-        drivers.push(Box::new(Cell::new(lease.table, columns, Some(node.procs.clone()))));
+        drivers.push(Box::new(Cell::new(lease.table, columns)));
     }
     match drivers.is_empty() {
         true => Err(Error::Invalid("the lease runs no op this node drives".into())),

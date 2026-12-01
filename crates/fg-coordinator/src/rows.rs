@@ -112,7 +112,7 @@ impl crate::Shared {
             crate::blocks::defer(self, vec![(PROJECT, CatalogEdit::Pack(row))]).await
         };
         if let Err(e) = put.await {
-            self.forget_blob(&hash);
+            self.blobs.lock().unwrap().remove(&hash);
             return Err(format!("blob {hash}: {e}"));
         }
         self.remember_blob(&hash, blob_at(Span { pack: id, off: 0, len }));

@@ -61,12 +61,6 @@ pub struct IdGrant {
 }
 
 impl IdGrant {
-    /// The size of the next block: 16, doubling up to 1,024.
-    pub fn next_size(&self) -> u64 {
-        let last = self.blocks.last().map_or(FIRST_IDS / 2, |b| b.end - b.start);
-        (last * 2).min(MAX_IDS)
-    }
-
     /// Records a granted block.
     pub fn push(&mut self, ids: Range<u64>) {
         self.blocks.push(ids);
@@ -197,7 +191,9 @@ impl Blocks {
 
     /// The next id block of a generation, recorded in `grant`.
     pub async fn ids(&self, grant: &mut IdGrant) -> Result<Range<u64>> {
-        let ids = self.files(grant.next_size()).await?;
+        // The next block's size: 16, doubling up to 1,024.
+        let last = grant.blocks.last().map_or(FIRST_IDS / 2, |b| b.end - b.start);
+        let ids = self.files((last * 2).min(MAX_IDS)).await?;
         grant.push(ids.clone());
         Ok(ids)
     }

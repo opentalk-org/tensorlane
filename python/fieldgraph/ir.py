@@ -28,7 +28,7 @@ def graph(fn: Callable) -> Callable:
     """`fg.graph`: each call is one group, `<qualname>#<k>` for the k-th call; tables passed in
     are read-only while the wiring function runs (api-consistency §2)."""
     if not callable(fn):
-        raise TypeError("fg.graph wraps a callable")
+        raise TypeError(f"fg.graph wraps a callable fn, not {type(fn).__name__}")
     calls = itertools.count(1)
 
     @functools.wraps(fn)

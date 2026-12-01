@@ -8,6 +8,7 @@ use crate::catalog::Catalog;
 use crate::objstore::Store;
 use crate::tables::{FileRef, file_path};
 use bytes::Bytes;
+use fg_logic::commit::CellLoc;
 use fg_model::formats::{Encoder, Footer, Loc, PAGE, Payload, decode_page};
 use fg_model::ids::Key;
 use fg_model::part::{MapKind, TailRun};
@@ -189,11 +190,12 @@ pub async fn lookup<P: Payload>(store: &Store, runs: &[Run], keys: &[Key]) -> Re
 
 /// Cell-cache probe: where each cell key's value is stored.
 pub async fn probe(store: &Store, runs: &[&FileRef], keys: &[Key]) -> Result<Vec<Option<Loc>>> {
-    lookup::<Loc>(store, &runs.iter().map(|f| Run::from(*f)).collect::<Vec<_>>(), keys).await
+    let runs: Vec<Run> = runs.iter().map(|f| Run::from(*f)).collect();
+    Ok(lookup::<CellLoc>(store, &runs, keys).await?.into_iter().map(|c| c.map(|c| c.at)).collect())
 }
 
-/// The committed cache runs under `op_keys`, newest first: cell runs and the 1→N runs in fragment
-/// tails, wherever they are.
+/// The committed cache runs under `op_keys`, newest first: cell runs (`CellLoc` entries) and the
+/// 1→N runs in fragment tails (`Loc` entries), wherever they are.
 pub async fn cache_runs(store: &Store, catalog: &Catalog, op_keys: &[Key]) -> Result<Vec<Run>> {
     Ok(catalog.cell_runs(op_keys).await?.iter().filter_map(|f| cache_run(store, f, op_keys)).collect())
 }

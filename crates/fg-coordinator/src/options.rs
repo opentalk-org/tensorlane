@@ -3,18 +3,24 @@
 //! and what 1→N ops expanded: `coverage(input, fragment, <Rows name>)` with `files_read =
 //! v<Lance version>`, so an unchanged rerun of an expansion makes no lease.
 
+use arrow_array::cast::AsArray;
+use fg_logic::ir::OpSpec;
 use fg_logic::ir::{GraphSpec, Name, Node};
 use fg_model::Result;
+use fg_model::fleet::ValueRow;
 use fg_model::ids::{FileId, JobId, Key, TableId};
+use fg_model::part::ValueAt;
 use fg_model::record::{Coverage, TableKind};
+use fg_model::rpc::RunOptions;
 use fg_model::rpc::SliceRows;
+use fg_model::rpc::Submit;
 use fg_store::catalog::Catalog;
 use fg_store::objstore::Store;
 
 /// The options of a lease running `names` on `t`: the run's `follow` and `limit`, its slices, the
 /// op keys it refreshes, and `t`'s `index=` columns and `disk_cache=`.
 pub(crate) async fn lease_options(
-    (store, catalog, t, run): (&Store, &Catalog, TableId, &fg_model::rpc::RunOptions),
+    (store, catalog, t, run): (&Store, &Catalog, TableId, &RunOptions),
     graph: &GraphSpec,
     names: &[Name],
 ) -> Result<fg_model::lease::LeaseOptions> {
@@ -25,8 +31,7 @@ pub(crate) async fn lease_options(
     let disk_cache = table.as_ref().is_some_and(|x| x.disk_cache);
     let index = table.map(|x| serde_json::from_str(&x.index_cols).unwrap_or_default()).unwrap_or_default();
     let (follow, limit) = (run.follow, run.limit);
-    let only =
-        |o: &&fg_logic::ir::OpSpec| run.slices.iter().any(|s| s.op == o.name && s.rows == SliceRows::Only);
+    let only = |o: &&OpSpec| run.slices.iter().any(|s| s.op == o.name && s.rows == SliceRows::Only);
     let only = names.iter().filter_map(|n| match graph.nodes.get(n) {
         Some(Node::Column { op, .. }) => Some(op).filter(only).map(|op| op.op_key),
         _ => None,
@@ -50,7 +55,7 @@ pub(crate) async fn keep(
     catalog: &Catalog,
     graph: &GraphSpec,
     selection: &fg_logic::ir::Selection,
-    opts: &fg_model::rpc::RunOptions,
+    opts: &RunOptions,
     outputs: &std::collections::BTreeMap<Name, Key>,
 ) -> Result<()> {
     for name in &selection.run {
@@ -88,9 +93,7 @@ async fn slices(
                     b.column(0),
                     &arrow_schema::DataType::Utf8,
                 )?;
-                values.extend(
-                    arrow_array::cast::AsArray::as_string::<i32>(&text).iter().flatten().map(String::from),
-                );
+                values.extend(AsArray::as_string::<i32>(&text).iter().flatten().map(String::from));
             }
             out.push((op.op_key, values));
         }
@@ -99,8 +102,8 @@ async fn slices(
 }
 
 /// The coverage rows of what a 1→N lease expanded whole.
-pub(crate) fn expanded(e: &fg_model::part::Expanded) -> Vec<fg_model::record::Coverage> {
-    let row = |&fragment| fg_model::record::Coverage {
+pub(crate) fn expanded(e: &fg_model::part::Expanded) -> Vec<Coverage> {
+    let row = |&fragment| Coverage {
         table_id: e.table,
         fragment,
         column_name: e.name.clone(),
@@ -118,7 +121,7 @@ pub(crate) async fn unchanged(
     catalog: &Catalog,
     graph: &GraphSpec,
     (t, names): (TableId, &[Name]),
-    run: &fg_model::rpc::RunOptions,
+    run: &RunOptions,
 ) -> Result<bool> {
     let (mut columns, mut rows_ops) = (vec![], 0);
     for name in names {
@@ -179,8 +182,7 @@ pub(crate) async fn sampled(
 ) -> Result<bool> {
     let (Some(job), Some(head)) = (r.job, head) else { return Ok(false) };
     let options = catalog.job(job).await?.map(|j| j.options).unwrap_or_default();
-    let limited =
-        serde_json::from_str::<fg_model::rpc::RunOptions>(&options).is_ok_and(|o| o.limit.is_some());
+    let limited = serde_json::from_str::<RunOptions>(&options).is_ok_and(|o| o.limit.is_some());
     if !limited {
         return Ok(false);
     }
@@ -207,7 +209,7 @@ pub(crate) async fn expanded_by(catalog: &Catalog, graph: &GraphSpec) -> Result<
 }
 
 /// The op of node `n`, if it runs one.
-pub(crate) fn op_of<'g>(graph: &'g GraphSpec, n: &Name) -> Option<&'g fg_logic::ir::OpSpec> {
+pub(crate) fn op_of<'g>(graph: &'g GraphSpec, n: &Name) -> Option<&'g OpSpec> {
     match graph.nodes.get(n) {
         Some(Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) => Some(op),
         _ => None,
@@ -215,7 +217,7 @@ pub(crate) fn op_of<'g>(graph: &'g GraphSpec, n: &Name) -> Option<&'g fg_logic::
 }
 
 /// Whether `refresh=` (whole or sliced) names an op among `names`: its lease runs although covered.
-pub(crate) fn refreshes(graph: &GraphSpec, names: &[Name], run: &fg_model::rpc::RunOptions) -> bool {
+pub(crate) fn refreshes(graph: &GraphSpec, names: &[Name], run: &RunOptions) -> bool {
     let op = |n: &Name| op_of(graph, n).map(|o| o.name.as_str());
     let named = |o: &str| run.refresh.iter().any(|r| r == o) || run.slices.iter().any(|s| s.op == o);
     names.iter().filter_map(op).any(named)
@@ -224,10 +226,7 @@ pub(crate) fn refreshes(graph: &GraphSpec, names: &[Name], run: &fg_model::rpc::
 /// `submit` with each target column it names but does not define (reopened from another process)
 /// filled with its current recipe's node from the defining job's IR, and that job's bundle. A run
 /// whose ops come from two bundles (its own and a stored recipe's) is refused naming the column.
-pub(crate) async fn stored_recipes(
-    catalog: &Catalog,
-    submit: &fg_model::rpc::Submit,
-) -> Result<Option<fg_model::rpc::Submit>> {
+pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result<Option<Submit>> {
     use fg_logic::ir::Target;
     let mut graph = GraphSpec::decode(&submit.ir)?;
     let mut missing = vec![];
@@ -333,13 +332,13 @@ pub(crate) async fn value(
     name: &str,
     fields: &[String],
 ) -> Result<arrow_array::RecordBatch> {
-    use arrow_array::cast::AsArray;
+    use AsArray;
     let q = fg_model::record::Query {
         filter: Some("name = ?".into()),
         binds: vec![name.into()],
         ..Default::default()
     };
-    let rows = s.catalog.rows::<fg_model::fleet::ValueRow>(q).await?;
+    let rows = s.catalog.rows::<ValueRow>(q).await?;
     let row = rows.into_iter().next().ok_or_else(|| fg_model::Error::NotFound(format!("value {name}")))?;
     let bytes = match (row.inline, &row.blob) {
         (Some(inline), _) => fg_deps_dylib::fg_deps::bytes::Bytes::from(inline),
@@ -364,17 +363,14 @@ pub(crate) async fn value(
 }
 
 /// The catalog row of value record `v` a part of `job` names.
-pub(crate) fn value_row(
-    v: &fg_model::part::ValueRecord,
-    job: fg_model::ids::JobId,
-) -> fg_model::fleet::ValueRow {
+pub(crate) fn value_row(v: &fg_model::part::ValueRecord, job: JobId) -> ValueRow {
     let (name, op_key, call_key) = (v.name.clone(), v.op_key, v.call_key);
     let (blob, inline) = match &v.value {
-        fg_model::part::ValueAt::Blob(hash) => (Some(hash.clone()), None),
-        fg_model::part::ValueAt::Inline(bytes) => (None, Some(bytes.0.clone())),
+        ValueAt::Blob(hash) => (Some(hash.clone()), None),
+        ValueAt::Inline(bytes) => (None, Some(bytes.0.clone())),
     };
     let committed = crate::jobs::now();
-    fg_model::fleet::ValueRow { project_id: 1, name, op_key, call_key, blob, inline, job, committed }
+    ValueRow { project_id: 1, name, op_key, call_key, blob, inline, job, committed }
 }
 
 impl crate::Shared {
@@ -384,7 +380,7 @@ impl crate::Shared {
         plan: &crate::facts::Plan,
         (t, names): (TableId, &[Name]),
         heads: &[(String, TableId, Option<u64>)],
-        run: &fg_model::rpc::RunOptions,
+        run: &RunOptions,
     ) -> Result<bool> {
         if unchanged(&self.catalog, &plan.graph, (t, names), run).await? {
             return Ok(true);

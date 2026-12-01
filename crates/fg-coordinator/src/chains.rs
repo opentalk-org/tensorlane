@@ -99,10 +99,6 @@ impl Shared {
         Ok(self.blobs_in(&[hash], Packs::Client).await?.pop().flatten())
     }
 
-    pub(crate) fn forget_blob(&self, hash: &str) {
-        self.blobs.lock().unwrap().remove(hash);
-    }
-
     pub(crate) fn remember_blob(&self, hash: &str, at: [u8; 16]) {
         let mut known = self.blobs.lock().unwrap();
         if known.len() >= BLOBS {
@@ -137,8 +133,7 @@ impl Shared {
                     None => at.append_null(),
                 }
             }
-            let parts: Vec<arrow_array::ArrayRef> =
-                vec![s.column(0).clone(), s.column(1).clone(), Arc::new(at.finish())];
+            let parts: Vec<ArrayRef> = vec![s.column(0).clone(), s.column(1).clone(), Arc::new(at.finish())];
             *c = Arc::new(arrow_array::StructArray::try_new(s.fields().clone(), parts, s.nulls().cloned())?);
         }
         Ok(RecordBatch::try_new(rows.schema(), columns)?)
@@ -230,7 +225,7 @@ impl Shared {
     /// serves `actor/` streams.
     /// One handle drives an actor: while its session runs, another open is refused.
     pub(crate) async fn open_actor(
-        self: &std::sync::Arc<Self>,
+        self: &Arc<Self>,
         name: &str,
         ir: &[u8],
         bundle: Option<String>,

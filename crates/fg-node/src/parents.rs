@@ -224,7 +224,7 @@ async fn call(
     };
     let mut args = stamp::args(&spec.params, &rows, &(0..group.len()).collect::<Vec<_>>())?;
     if group.len() > 1 {
-        args = crate::column::seeded(args, group.iter().map(|p| p.head.call))?;
+        args = crate::stamp::seeded(args, group.iter().map(|p| p.head.call))?;
     }
     let (key, at, mut stats, mut out) = (group[0].head.call, crate::records::micros(), None, 0);
     let got = call_of(parents, group, run, (&mut stats, &mut out), args).await;

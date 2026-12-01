@@ -297,12 +297,6 @@ impl Intake {
         dropped
     }
 
-    /// Bytes of uncommitted files of `g_id`.
-    pub fn pending_bytes(&self, g_id: GenId) -> u64 {
-        let Some(g) = self.gens.get(&g_id) else { return 0 };
-        g.streams.values().flat_map(|s| &s.pending).map(|p| part_bytes(&p.part)).sum()
-    }
-
     /// The last seq received on each stream of `g_id`.
     pub(crate) fn received(&self, g_id: GenId) -> BTreeMap<TableId, u64> {
         let streams = self.gens.get(&g_id).into_iter().flat_map(|g| &g.streams);
@@ -363,7 +357,9 @@ impl crate::Shared {
     /// Takes a part from a writer; the ack follows the round that commits it.
     pub(crate) fn publish(&self, part: Pending) -> Result<Answer, Refusal> {
         let mut intake = self.intake.lock().unwrap();
-        let pending = intake.pending_bytes(part.part.generation) + part_bytes(&part.part);
+        let streams = intake.gens.get(&part.part.generation).into_iter().flat_map(|g| g.streams.values());
+        let pending = streams.flat_map(|s| &s.pending).map(|p| part_bytes(&p.part)).sum::<u64>();
+        let pending = pending + part_bytes(&part.part); // the generation's uncommitted bytes
         let ask = crate::round::trigger(&part.part, pending, self.config.window);
         let answer = intake.accept(part)?;
         drop(intake);

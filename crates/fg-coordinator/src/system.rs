@@ -12,10 +12,12 @@ use crate::{Run, Shared, blocks::IdGrant, facts, jobs::now};
 use arrow_array::RecordBatch;
 use fg_model::fleet::LinkRow;
 use fg_model::ids::JobId;
+use fg_model::ids::RowAddr;
 use fg_model::ids::{FileId, TableId};
 use fg_model::lease::{Lease, SystemOp, Work};
 use fg_model::record::{File, Job, JobState, Query, VersionKind};
 use fg_model::rpc::Rpc;
+use fg_model::wire::Reply;
 use fg_model::{Error, Result};
 use fg_store::catalog::{Advance, RoundRecord};
 use fg_store::{compact, index};
@@ -53,7 +55,7 @@ impl Shared {
         let free: Vec<File> = files.iter().filter(|f| !held.contains(&f.fragment)).cloned().collect();
         let Some(table) = self.catalog.tables().await?.into_iter().find(|x| x.id == t) else { return Ok(()) };
         // A failed compaction is not tried again on its own: it stays failed in `fg.jobs`, once.
-        let q = fg_model::record::Query {
+        let q = Query {
             filter: Some("name = ?".into()),
             binds: vec![format!("compact {}", table.name).into()],
             order: Some("submitted DESC".into()),
@@ -236,8 +238,8 @@ impl Shared {
     pub(crate) async fn compactions(
         &self,
         kept: &[(crate::intake::StreamId, Vec<crate::intake::Pending>)],
-        deletes: &BTreeMap<TableId, Vec<fg_model::ids::RowAddr>>,
-    ) -> Result<(Vec<(TableId, FileId)>, BTreeMap<TableId, Vec<fg_model::ids::RowAddr>>, Vec<LinkRow>)> {
+        deletes: &BTreeMap<TableId, Vec<RowAddr>>,
+    ) -> Result<(Vec<(TableId, FileId)>, BTreeMap<TableId, Vec<RowAddr>>, Vec<LinkRow>)> {
         let (mut retired, mut deletes, mut compacting, mut links) = (vec![], deletes.clone(), vec![], vec![]);
         {
             let fleet = self.fleet.lock().unwrap();
@@ -276,15 +278,10 @@ impl Shared {
     }
 
     /// `Project.view(store=False)`: records unstored view `name` once its SQL plans (definitions.md).
-    pub(crate) async fn define_view(
-        &self,
-        name: &str,
-        sql: &str,
-        params: &str,
-    ) -> Result<fg_model::wire::Reply> {
+    pub(crate) async fn define_view(&self, name: &str, sql: &str, params: &str) -> Result<Reply> {
         let edit = fg_store::sql::define_view(&self.store, &self.catalog, name, sql, params).await?;
         crate::blocks::edit(self, vec![edit]).await?;
-        Ok(fg_model::wire::Reply::Done)
+        Ok(Reply::Done)
     }
 
     /// Records stored view `name`'s SQL as its table's definition until its first commit, so a
@@ -292,7 +289,7 @@ impl Shared {
     pub(crate) async fn stored_view(&self, t: TableId, name: &str, sql: &str, params: &str) -> Result<()> {
         let (sql, params) = (sql.to_owned(), params.to_owned());
         let definition = serde_json::to_string(&fg_store::classify::StoredView { sql, params });
-        let definition = definition.map_err(|e| fg_model::Error::Invalid(e.to_string()))?;
+        let definition = definition.map_err(|e| Error::Invalid(e.to_string()))?;
         let current = self.catalog.tables().await?.into_iter().find(|x| x.id == t).and_then(|x| x.definition);
         if self.catalog.head(t).await?.is_some() || current.as_ref() == Some(&definition) {
             return Ok(());
@@ -303,7 +300,7 @@ impl Shared {
 
     /// `drop cache:<op>` (a name or an op key): retires the live cell runs of each of its keys at a
     /// new version of their table, with their columns' coverage, so the next reader computes.
-    pub(crate) async fn drop_cache(&self, op: &str) -> Result<fg_model::wire::Reply> {
+    pub(crate) async fn drop_cache(&self, op: &str) -> Result<Reply> {
         let q = Query {
             filter: Some("name = ? OR op_key = ?".into()),
             binds: vec![op.into(), op.into()],
@@ -346,7 +343,7 @@ impl Shared {
             self.catalog.commit(&RoundRecord { advances, retired, ..RoundRecord::default() }).await?;
             self.edited(t).await;
         }
-        Ok(fg_model::wire::Reply::Done)
+        Ok(Reply::Done)
     }
 }
 

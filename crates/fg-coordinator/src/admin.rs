@@ -5,7 +5,7 @@
 //!   too). Snapshots never hold it: losing the file loses every sealed secret and store key.
 //! - `secret set` and `store set --secret-key-stdin` seal their one-row body (column `value`).
 //! - A token's hosts and policy belong to node tokens, an owner token has no organization, and a
-//!   policy must parse: `fg_store::auth` reads an unparseable one as no policy.
+//!   policy must parse: `auth` reads an unparseable one as no policy.
 //! - `gc` keeps the latest versions, pinned jobs' versions, what leases read, and (with no target)
 //!   everything younger than `FG_RETENTION`.
 //! - `fg retry` resubmits a job from its record: its IR, options, workers and code. With
@@ -23,6 +23,7 @@ use fg_model::record::Query;
 use fg_model::rpc::{JobMeta, RunOptions, Slice, StoreOptions, Submit, TokenKind, WorkerDef};
 use fg_model::{Error, Result};
 use fg_store::auth;
+use fg_store::reconcile::{CatalogEdit, PROJECT};
 use fg_store::seal::{seal, unseal};
 use std::time::Duration;
 
@@ -141,11 +142,7 @@ impl Shared {
         };
         let version = self.catalog.rows::<Secret>(q).await?.first().map_or(1, |s| s.version + 1);
         let row = Secret { org, name: name.into(), sealed, version, created: crate::jobs::now() };
-        crate::blocks::edit(
-            self,
-            vec![(fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Secret(row))],
-        )
-        .await
+        crate::blocks::edit(self, vec![(PROJECT, CatalogEdit::Secret(row))]).await
     }
 
     pub(crate) async fn set_store(
@@ -171,11 +168,7 @@ impl Shared {
             allow_http,
             is_default: default,
         };
-        crate::blocks::edit(
-            self,
-            vec![(fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Store(row))],
-        )
-        .await
+        crate::blocks::edit(self, vec![(PROJECT, CatalogEdit::Store(row))]).await
     }
 
     /// The stores of `org` (every org when `None`) as JSON, without their sealed keys.
@@ -207,11 +200,7 @@ impl Shared {
         token_rules(kind, org, hosts, policy)?;
         let (token, secret) = auth::mint(kind, org, hosts, policy);
         let id = token.id.clone();
-        crate::blocks::edit(
-            self,
-            vec![(fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Token(token))],
-        )
-        .await?;
+        crate::blocks::edit(self, vec![(PROJECT, CatalogEdit::Token(token))]).await?;
         Ok((id, secret))
     }
 
@@ -223,11 +212,7 @@ impl Shared {
             return Err(Error::Invalid(format!("token {id:?} is already revoked")));
         }
         let revoked = Token { revoked: Some(crate::jobs::now()), ..token };
-        crate::blocks::edit(
-            self,
-            vec![(fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Token(revoked))],
-        )
-        .await
+        crate::blocks::edit(self, vec![(PROJECT, CatalogEdit::Token(revoked))]).await
     }
 
     /// Collects what retention, pins and readers allow: of `target`, or of everything.

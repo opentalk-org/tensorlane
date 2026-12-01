@@ -135,7 +135,17 @@ fn a_view_is_its_canonical_statement() {
 
 #[tokio::test]
 async fn an_ordered_scan_reads_its_fragments_concurrently() {
-    // A scan in `_pos` order paid a round trip per fragment: a 64 MiB literal is 3 fragments.
+    // 2 MiB that do not compress.
+    let noise = |seed: usize| {
+        let mut x = seed as u64 * 2654435761 + 1;
+        (0..1 << 21)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (x >> 56) as u8
+            })
+            .collect::<Vec<u8>>()
+    };
+    // A scan in `_pos` order must not pay a round trip per fragment: a 64 MiB literal is 3.
     let s = fg_testkit::TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
     let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
@@ -146,7 +156,7 @@ async fn an_ordered_scan_reads_its_fragments_concurrently() {
             (from..from + n).map(|i| fg_model::ids::Pos(vec![0, i as i64])).collect();
         let pos: arrow_array::ArrayRef = Arc::new(fg_model::ids::Pos::to_arrow(&pos));
         let b: arrow_array::ArrayRef =
-            Arc::new(arrow_array::BinaryArray::from_iter_values((0..n).map(|_| vec![7u8; 1 << 16])));
+            Arc::new(arrow_array::BinaryArray::from_iter_values((0..n).map(|r| noise(from + r))));
         RecordBatch::try_from_iter([("_id", id), ("_pos", pos), ("b", b)]).unwrap()
     };
     for (name, parts) in [("one", vec![(0, 24)]), ("three", vec![(0, 8), (8, 8), (16, 8)])] {
@@ -168,6 +178,13 @@ async fn an_ordered_scan_reads_its_fragments_concurrently() {
         let got = query(&node, &catalog, &format!("SELECT b FROM {name} ORDER BY _pos")).await.unwrap();
         assert_eq!(got.iter().map(RecordBatch::num_rows).sum::<usize>(), 24);
         serial.push((start.elapsed().as_millis() + rtt.as_millis() / 2) / rtt.as_millis());
+        let log = s.faults.take_requests();
+        eprintln!(
+            "{name}: {:?}",
+            log.iter()
+                .map(|r| (r.op, r.path.rsplit('/').next().unwrap().to_owned(), r.range.clone()))
+                .collect::<Vec<_>>()
+        );
     }
     assert!(serial[1] <= serial[0], "round trips in a row, 1 fragment vs 3: {serial:?}");
 }

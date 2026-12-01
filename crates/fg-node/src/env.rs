@@ -5,7 +5,7 @@
 //! renamed into place, and concurrent requests for one digest share one build. `env=None` runs the
 //! launcher's own interpreter (the client lock). `docker://` envs are refused: Docker only packages
 //! `fg node` itself. A job's bundle (contracts §6) is read from the store once per hash into
-//! `<dir>/bundles/<hash>.tar.zst`, which `FG_BUNDLE` names; the worker unpacks it once into
+//! `<dir>/bundles/<hash>.tar.zst`, which each call names (`Call.bundle`); the worker unpacks it once into
 //! `<dir>/bundles/<hash>/`. `gc` removes bundles and envs nothing holds, never a live process's
 //! staging entry (`.<name>.<pid>`).
 

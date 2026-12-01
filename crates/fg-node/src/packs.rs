@@ -1,4 +1,6 @@
-//! Checkpoint packs of a publisher: each checkpoint is a pack of its own, named by its part as
+//! A publisher's sends and checkpoint packs. A published part waits in `queued` while its files'
+//! PUTs run, so the lease goes on meanwhile; parts go out in seq order once their PUTs land.
+//! Checkpoint packs: each checkpoint is a pack of its own, named by its part as
 //! pending while its PUT runs, then `Landed` (O-R9). This lease's chain hosts read them back by
 //! hash (`Packed`), before or after they land. When a round names a pack a GC sweep marked, the
 //! coordinator refuses that part and every later one (`Refused { Transient }`): the publisher
@@ -22,6 +24,10 @@ use futures::future::{BoxFuture, Shared};
 use lance::deps::datafusion::arrow::compute::concat_batches;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+
+/// A published part with its `Ids`, waiting for its files' PUTs (`Publisher::send_ready`).
+pub(crate) type Queued = (Option<fg_model::wire::Ids>, Part, Vec<std::pin::Pin<Box<Write>>>);
+type Write = futures::future::MaybeDone<tokio::task::JoinHandle<Result<Entry>>>;
 
 /// A checkpoint pack's PUT; its error as text, as the result is shared.
 pub(crate) type Put = Shared<BoxFuture<'static, std::result::Result<PackFile, String>>>;
@@ -116,8 +122,55 @@ impl Publisher {
 
     /// Sends each `Landed` of the part just sent as its PUT finishes, not with the next part: the
     /// round that commits the part waits for it (O-R9). `land` still reports a failed PUT.
-    pub(super) fn land_each(&self) {
-        for (seq, id, put) in self.landing.iter().filter(|l| l.0 == self.seq).cloned() {
+    /// Sends the queued parts in seq order: those whose PUTs landed, or every one with `all`.
+    pub async fn send_ready(&mut self, all: bool) -> Result<()> {
+        while let Some(front) = self.queued.front_mut() {
+            if !all && !front.2.iter_mut().all(|w| w.as_mut().now_or_never().is_some()) {
+                return Ok(());
+            }
+            let (ids, mut part, writes) = self.queued.pop_front().expect("a front part");
+            for mut w in writes {
+                w.as_mut().await;
+                match w.as_mut().take_output().expect("done").map_err(|e| Error::Failed(e.to_string()))?? {
+                    Entry::File(f) => part.files.push(f),
+                    Entry::Cell(c) => part.cells.push(c),
+                    Entry::Record(f) => part.errors.push(f),
+                }
+            }
+            let (acked, seq) = (self.outbox.acked(), part.seq);
+            self.unacked.retain(|p| p.1.seq > acked);
+            self.unacked.push_back((ids.clone(), part.clone()));
+            self.send(ids, part).await?;
+            self.land_each(seq);
+            self.land(false).await?;
+        }
+        Ok(())
+    }
+
+    /// The end of the next commit interval of `tick` (`true`), or a queued part's PUTs landing.
+    pub async fn due_or_landed(&mut self, tick: &mut tokio::time::Interval) -> bool {
+        tokio::select! { _ = tick.tick() => true, _ = self.landed_next() => false }
+    }
+
+    /// `send_ready(false)` of this publisher and its siblings.
+    pub async fn send_landed(&mut self) -> Result<()> {
+        self.send_ready(false).await?;
+        for p in &mut self.siblings {
+            p.send_ready(false).await?;
+        }
+        Ok(())
+    }
+
+    /// Resolves once the next queued part's PUTs landed; never while none is queued.
+    pub async fn landed_next(&mut self) {
+        match self.queued.front_mut() {
+            Some(front) => futures::future::join_all(front.2.iter_mut().map(|w| w.as_mut())).await,
+            None => std::future::pending().await,
+        };
+    }
+
+    pub(super) fn land_each(&self, sent: u64) {
+        for (seq, id, put) in self.landing.iter().filter(|l| l.0 == sent).cloned() {
             let (stream, landed) =
                 (self.stream.clone(), fg_model::wire::Msg::Landed(Landed { seq, files: vec![id] }));
             tokio::spawn(async move {

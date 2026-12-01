@@ -44,7 +44,7 @@ enum Source {
 /// One stage of the Cell driver: its op's cache, coverage and workers.
 pub(crate) struct Column<'a> {
     pub(crate) stage: Stage,
-    store: Store,
+    pub(crate) store: Store,
     pub(crate) slots: Slots<'a>,
     pub(crate) covered: BTreeSet<FileId>,
     pub(crate) hits: crate::stages::Hits,
@@ -93,7 +93,7 @@ impl<'a> Column<'a> {
         batch: RecordBatch,
         (skip, fresh): (&BTreeSet<usize>, &BTreeSet<usize>),
     ) -> Result<Computed> {
-        let probed = self.probe(&batch, fresh).await?;
+        let probed = self.probe(&batch, fresh, &Default::default()).await?;
         self.computed(batch, skip, probed, (None, None)).await
     }
 
@@ -113,7 +113,7 @@ impl<'a> Column<'a> {
         let (mut sources, st) =
             ((0..batch.num_rows()).map(|_| Source::Covered).collect::<Vec<_>>(), &self.stage);
         let (hit, misses): (Vec<_>, Vec<_>) = open.iter().zip(&probed).partition(|(_, h)| h.is_some());
-        let locs: Vec<Loc> = hit.iter().filter_map(|p| *p.1).collect();
+        let locs: Vec<Loc> = hit.iter().filter_map(|p| p.1.map(|c| c.at)).collect();
         let values = self.hits.values(&self.store, &locs, self.read_hits.load(Relaxed)).await?;
         hit.iter().zip(values).for_each(|(p, v)| sources[*p.0] = Source::Hit(v));
         let misses: Vec<usize> = misses.into_iter().map(|(r, _)| *r).collect();
@@ -162,7 +162,7 @@ impl<'a> Column<'a> {
                     let lost = |e: Error| batcher::Fault::Lost(e.to_string());
                     let mut args = stamp::args(&st.params, batch, &picked).map_err(lost)?;
                     if st.op.exec.batch.is_none() {
-                        args = seeded(args, picked.iter().map(|r| keys[*r])).map_err(lost)?;
+                        args = stamp::seeded(args, picked.iter().map(|r| keys[*r])).map_err(lost)?;
                     }
                     let call = stamp::call(&st.op, key, args);
                     let timeout = self.policy.timeout.map(|t| t * picked.len() as u32); // per row
@@ -248,7 +248,12 @@ impl<'a> Column<'a> {
 
     /// The rows of `batch` that are not covered, every row's cell key, and the cache hit of each
     /// open row (none for a row `refresh=` calls again).
-    async fn probe(&self, batch: &RecordBatch, fresh: &BTreeSet<usize>) -> Result<Probed> {
+    pub(crate) async fn probe(
+        &self,
+        batch: &RecordBatch,
+        fresh: &BTreeSet<usize>,
+        known: &stamp::Known,
+    ) -> Result<Probed> {
         let addrs =
             batch.column_by_name(ADDR).ok_or_else(|| Error::Invalid("rows without _rowaddr".into()))?;
         let addrs = addrs.as_primitive::<UInt64Type>();
@@ -264,7 +269,7 @@ impl<'a> Column<'a> {
         let (open, st): (Vec<usize>, _) = ((0..n).filter(|r| !covered(*r)).collect(), &self.stage);
         let keys = match open.is_empty() {
             true => vec![],
-            false => stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, batch)?,
+            false => stamp::cell_keys_known(&st.op.op_key, &st.constants, &st.params, batch, known)?,
         };
         let probed: Vec<Key> = open.iter().map(|r| keys[*r]).collect();
         let hits = self.hits.probe(&self.store, &probed).await?;
@@ -284,7 +289,7 @@ impl<'a> Column<'a> {
 
     /// `batch` probed once, to cut into slices (`Probed::cut`).
     pub(crate) async fn probed(&self, batch: &RecordBatch) -> Result<Probed> {
-        self.probe(batch, &BTreeSet::new()).await
+        self.probe(batch, &BTreeSet::new(), &Default::default()).await
     }
 
     /// Sets the stage's column from `sources` and gathers the failure records.
@@ -352,28 +357,12 @@ pub(crate) fn rows(rows: &[usize]) -> UInt32Array {
     UInt32Array::from_iter_values(rows.iter().map(|r| *r as u32))
 }
 
-/// `args` with `__fg_seed`: each row's seed from its cell key, so a row op's call over several
-/// rows seeds each row as a call of its own would.
-pub(crate) fn seeded(args: RecordBatch, keys: impl Iterator<Item = Key>) -> Result<RecordBatch> {
-    let seeds: ArrayRef = std::sync::Arc::new(arrow_array::UInt64Array::from_iter_values(
-        keys.map(|k| fg_logic::keys::seed(&k)),
-    ));
-    let mut fields = args.schema().fields().to_vec();
-    fields.push(std::sync::Arc::new(arrow_schema::Field::new(
-        "__fg_seed",
-        arrow_schema::DataType::UInt64,
-        false,
-    )));
-    let columns = args.columns().iter().cloned().chain([seeds]).collect();
-    Ok(RecordBatch::try_new(std::sync::Arc::new(arrow_schema::Schema::new(fields)), columns)?)
-}
-
 /// A batch's probe (`Column::probe`): its open rows, their cell keys and their cache hits.
 #[derive(Debug)]
 pub(crate) struct Probed {
     pub(crate) open: Vec<usize>,
     keys: Vec<Key>,
-    pub(crate) hits: Vec<Option<Loc>>,
+    pub(crate) hits: Vec<Option<fg_logic::commit::CellLoc>>,
 }
 
 impl Probed {

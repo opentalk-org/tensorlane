@@ -93,6 +93,11 @@ pub(crate) trait Driver: Send {
     fn advances(&self) -> bool {
         false
     }
+    /// Whether its live inputs' merged `Advanced` marks reach it: those that keep positions, and
+    /// a stream call (it rewinds an edit once every writer passed it).
+    fn takes_marks(&self) -> bool {
+        self.advances()
+    }
 }
 
 /// The node role: its store, process table and upload window.
@@ -327,7 +332,9 @@ async fn stages(
                 }
                 None => open = false,
             },
-            _ = sink.due() => {
+            due = sink.publisher.due_or_landed(&mut sink.tick) => if !due {
+                sink.publisher.send_landed().await?; // parts go out as their PUTs land
+            } else {
                 for i in (0..drivers.len()).filter(|&i| !finished[i]) {
                     sink.target(drivers[i].writes());
                     drivers[i].round(sink).await?;

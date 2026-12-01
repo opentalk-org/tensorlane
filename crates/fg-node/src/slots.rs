@@ -1,20 +1,21 @@
 //! Worker calls (contracts §5.3, K2): a stage's `Slots` and one `CallStream` per call, each with
 //! its temporary directory (`tmpdir`). Live scaling (`fg worker scale`) grows a stage's slots to
-//! the node's target for its worker on the next call, and drains the newest beyond it.
+//! the node's target for its worker on the next call, and drains the newest beyond it. When the
+//! slots drop, their idle workers go back to the node's pool for the next lease of the same env.
 
 use crate::budget::Gate;
-use crate::procs::{Shared, Tag, Worker};
-use crate::tmpdir::{CallDir, Tmp};
-use fg_link::{Link, Stream};
+use crate::procs::{CallStream, Procs, Shared, Worker};
+use crate::tmpdir::Tmp;
+use fg_link::Link;
 use fg_model::ids::Key;
-use fg_model::wire::{Call, Init, Mark, Msg};
+use fg_model::wire::{Call, Init, Msg};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
 use futures::future::BoxFuture;
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Open calls per slot unless `depth` says otherwise: concurrency 1 × 4 (K2).
@@ -56,6 +57,10 @@ pub(crate) struct Slots<'a> {
     instances: Mutex<BTreeMap<Key, Init>>,
     /// Where its workers' output goes while it holds them, and the op it runs.
     logs: Option<crate::tmpdir::Owner>,
+    /// The node's pool its idle workers go back to, and the job's bundle its calls carry, known
+    /// once a worker started (`Host::launch`).
+    pool: Option<Arc<Procs>>,
+    bundle: Arc<OnceLock<String>>,
     _borrow: PhantomData<&'a ()>,
 }
 
@@ -108,7 +113,9 @@ impl<'a> Slots<'a> {
     fn of(slots: impl Iterator<Item = Slot>, spawn: Option<Start>) -> Slots<'a> {
         let slot = |s| Arc::new((Arc::new(Semaphore::new(IN_FLIGHT)), tokio::sync::Mutex::new(s)));
         let slots = RwLock::new(slots.map(slot).collect());
-        Slots { slots, spawn, depth: IN_FLIGHT as u32, ..Slots::default() }
+        let mut s = Slots::default();
+        (s.slots, s.spawn, s.depth) = (slots, spawn, IN_FLIGHT as u32);
+        s
     }
 
     /// Its workers' output lines go to the running lease's logs (`tmpdir::lease_logs`) as `op`'s.
@@ -167,6 +174,12 @@ impl<'a> Slots<'a> {
     /// Answers its calls' blob requests (`serve::past_blobs`) from `store`, keeping puts in `puts`.
     pub(crate) fn blobs(mut self, store: Store, puts: crate::serve::Puts) -> Slots<'a> {
         self.blobs = Some((store, puts));
+        self
+    }
+
+    /// Gives its idle workers back to `procs` when it drops; its calls carry `bundle`.
+    pub(crate) fn pooled(mut self, procs: Arc<Procs>, bundle: Arc<OnceLock<String>>) -> Slots<'a> {
+        (self.pool, self.bundle) = (Some(procs), bundle);
         self
     }
 
@@ -247,7 +260,13 @@ impl<'a> Slots<'a> {
         let lose =
             |e: Error| (lost.store(true, Relaxed), Error::Transient(format!("the worker is lost: {e}"))).1;
         let stream = link.open(&format!("call/{}", CALLS.fetch_add(1, Relaxed))).await.map_err(lose)?;
-        for m in init.map(|i| Msg::Init(i.1)).into_iter().chain(call) {
+        let bundle = self.bundle.get().cloned();
+        for mut m in init.map(|i| Msg::Init(i.1)).into_iter().chain(call) {
+            match &mut m {
+                Msg::Init(i) => i.bundle.clone_from(&bundle),
+                Msg::Call(c) => c.bundle.clone_from(&bundle),
+                _ => {}
+            }
             stream.send(m).await.map_err(lose)?;
         }
         if let Some(s) = sent {
@@ -320,76 +339,38 @@ impl<'a> Slots<'a> {
         }
         out
     }
+
+    /// Gives the idle workers that work back to the pool now, rather than when the last holder of
+    /// the slots drops them; the others are killed.
+    pub(crate) async fn give_back(&self) {
+        for (w, up) in self.release().await {
+            match (&self.pool, up) {
+                (Some(procs), true) => procs.give(w),
+                _ => w.kill().await,
+            }
+        }
+    }
 }
 
-/// One call's stream (K2). `recv` gives the reply messages and `None` after `Mark::End` or a
-/// single `Error`. Dropping it closes the stream, which cancels an unfinished call, frees its
-/// slot room and removes its `TMPDIR`.
-pub(crate) struct CallStream {
-    stream: Stream,
-    lost: Arc<AtomicBool>,
-    tag: Option<Arc<Tag>>,
-    done: AtomicBool,
-    /// An actor stream: only `Mark::End` or a close ends it.
-    actor: bool,
-    blobs: Option<(Store, crate::serve::Puts)>,
-    _permit: OwnedSemaphorePermit,
-    _dir: Option<CallDir>,
-}
-
-impl CallStream {
-    pub(crate) async fn send(&self, m: Msg) -> Result<()> {
-        match self.stream.send(m).await {
-            Ok(()) => Ok(()),
-            Err(e) => Err(self.lose(e).await),
-        }
-    }
-
-    pub(crate) async fn recv(&self) -> Result<Option<Msg>> {
-        if self.done.load(Relaxed) {
-            return Ok(None);
-        }
-        let gone = Error::Transient("the worker closed the call stream before its end".into());
-        match crate::serve::past_blobs(&self.stream, self.blobs.as_ref()).await {
-            Ok(Some(Msg::Mark(Mark::End))) => (self.done.store(true, Relaxed), Ok(None)).1,
-            Ok(Some(m @ Msg::Error { .. })) if !self.actor => (self.done.store(true, Relaxed), Ok(Some(m))).1,
-            Ok(Some(m)) => Ok(Some(m)),
-            Ok(None) => Err(self.lose(gone).await),
-            Err(e) => Err(self.lose(e).await),
-        }
-    }
-
-    /// Completes once an actor stream's process exited, whether or not the stream noticed.
-    pub(crate) async fn exited(&self) {
-        match self.tag.as_ref().filter(|_| self.actor) {
-            Some(tag) => tag.exited().await,
-            None => std::future::pending().await,
-        }
-    }
-
-    /// Gives up on an unfinished call, as at its timeout: the slot replaces its worker before its
-    /// next call, since a sync worker stuck in the call would hold up every later one. The other
-    /// calls open on that worker fail as transient.
-    pub(crate) fn abandon(self) {
-        if !self.done.load(Relaxed) {
-            self.lost.store(true, Relaxed);
-        }
-    }
-
-    /// Marks the slot's worker lost; the error is `Oom` when the memory monitor, the kernel or the
-    /// cgroup killed it.
-    async fn lose(&self, e: Error) -> Error {
-        self.lost.store(true, Relaxed);
-        let oom = match &self.tag {
-            Some(t) => t.oom.load(Relaxed) || t.killed_elsewhere().await,
-            None => false,
-        };
-        match oom {
-            true => Error::Oom(format!("the worker went over its memory limit: {e}")),
-            false => Error::Transient(format!(
-                "the worker is lost: {e}{}",
-                self.tag.as_ref().map(|t| t.tail()).unwrap_or_default()
-            )),
+impl Drop for Slots<'_> {
+    /// Idle workers that work go back to the pool; the others are killed.
+    fn drop(&mut self) {
+        let (Some(procs), Ok(rt)) = (self.pool.take(), tokio::runtime::Handle::try_current()) else { return };
+        for cell in self.slots.get_mut().unwrap().drain(..) {
+            let (open, slot) = &*cell;
+            let Ok(mut s) = slot.try_lock() else { continue };
+            let up =
+                !s.lost.load(Relaxed) && s.down.is_none() && open.available_permits() == self.depth as usize;
+            let (procs, started) = (procs.clone(), s.starting.take());
+            match (s.worker.take(), up) {
+                (Some(w), true) => procs.give(w),
+                (Some(w), false) => drop(rt.spawn(w.kill())),
+                (None, _) => drop(rt.spawn(async move {
+                    if let Some(Ok(Ok(w))) = futures::future::OptionFuture::from(started).await {
+                        procs.give(w); // a worker still starting when the lease ended
+                    }
+                })),
+            }
         }
     }
 }

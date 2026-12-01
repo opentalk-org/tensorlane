@@ -112,7 +112,7 @@ pub(crate) async fn reinsert(
 }
 
 /// Editable `table`'s id: rows are appended, updated and deleted on editable tables only.
-async fn editable(catalog: &fg_store::catalog::Catalog, table: &str) -> Result<TableId> {
+async fn editable(catalog: &Catalog, table: &str) -> Result<TableId> {
     let t = catalog.table_id(table).await?.ok_or_else(|| Error::NotFound(format!("table {table:?}")))?;
     match catalog.table_row(t).await?.kind {
         TableKind::Editable => Ok(t),

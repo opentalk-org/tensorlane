@@ -10,7 +10,7 @@
 
 use crate::intake::{Answer, Pending};
 use crate::{Shared, control::Query, literal::REQUEST_BYTES, validate::id_rows};
-use fg_link::{Link, Listener, Stream};
+use fg_link::{Listener, Stream};
 use fg_model::ids::{GenId, JobId, TableId};
 use fg_model::wire::{Committed, ErrorKind, Failure, Mark, Msg, Notice, Refused, Reply, Subscribe, Welcome};
 use fg_model::{Error, Result};
@@ -28,45 +28,8 @@ pub(crate) static LOCAL: std::sync::LazyLock<Grant> = std::sync::LazyLock::new(|
     policy: None,
 });
 
-/// Serves a client link as `grant`, else as what its token grants here.
-pub(crate) async fn serve_client(s: &Arc<Shared>, link: Link, grant: Option<Grant>) -> Result<()> {
-    let link = Arc::new(link);
-    let grant = Arc::new(match grant {
-        Some(g) => g,
-        None => match crate::preflight::admit(s, &link, false).await {
-            Ok(g) => g.unwrap_or_else(|| LOCAL.clone()),
-            Err(why) => return crate::preflight::refuse(&link, &why).await,
-        },
-    });
-    while let Some(stream) = link.accept().await {
-        let (s, grant) = (s.clone(), grant.clone());
-        tokio::spawn(async move { route(&s, stream, &grant).await });
-    }
-    Ok(())
-}
-
-pub(crate) async fn serve_node(s: &Arc<Shared>, link: Link) -> Result<()> {
-    let link = Arc::new(link);
-    if let Err(why) = crate::preflight::admit(s, &link, true).await {
-        return crate::preflight::refuse(&link, &why).await;
-    }
-    let node = s.fleet.lock().unwrap().join(link.clone());
-    s.place_waiting().await;
-    while let Some(stream) = link.accept().await {
-        let s = s.clone();
-        tokio::spawn(async move {
-            match stream.name() {
-                "node" => hello(&s, node, stream).await,
-                _ => route(&s, stream, &LOCAL).await,
-            }
-        });
-    }
-    s.node_lost(node).await;
-    Ok(())
-}
-
-/// `fg server`: one task per link, until a listener fails.
-pub(crate) async fn serve(c: crate::Coordinator, clients: Listener, nodes: Listener) -> Result<()> {
+/// `fg server`: serves client and node links, one task per link, until a listener fails.
+pub async fn serve(c: crate::Coordinator, clients: Listener, nodes: Listener) -> Result<()> {
     let node_side = c.clone();
     let nodes = tokio::spawn(async move {
         while let Ok(link) = nodes.accept().await {
@@ -87,7 +50,7 @@ pub(crate) async fn serve(c: crate::Coordinator, clients: Listener, nodes: Liste
 }
 
 /// Streams any peer may open.
-async fn route(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
+pub(crate) async fn route(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
     let name = stream.name().to_owned();
     match name.split('/').collect::<Vec<_>>()[..] {
         ["rpc", _] => rpc(s, stream, grant).await,
@@ -215,7 +178,7 @@ async fn serve_query(s: &Shared, stream: &Stream, q: Result<Query>, grant: &Gran
 }
 
 /// A node's `node` stream: `Hello` → `Welcome`, then beats.
-async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
+pub(crate) async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
     let stream = Arc::new(stream);
     while let Ok(Some(msg)) = stream.recv().await {
         match msg {
@@ -241,7 +204,7 @@ async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
                     return;
                 }
                 s.place_waiting().await;
-                s.spread(node).await;
+                s.spread(node);
             }
             Msg::Reply(Reply::Json(removed)) => {
                 s.node_gcs.lock().unwrap().remove(&node).map(|tx| tx.send(removed));
@@ -264,9 +227,9 @@ async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
                     let mut f = s.fleet.lock().unwrap();
                     f.nodes.get_mut(&node).into_iter().for_each(|n| n.workers = beat.workers.clone());
                 }
-                // A node with free worker capacity takes work from the largest lease that fits.
+                // A node with free workers takes work from the largest lease.
                 if open {
-                    s.spread(node).await;
+                    s.spread(node);
                 }
             }
             _ => return stream.fail("the node stream carries Hello and Beat").await,

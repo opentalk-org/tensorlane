@@ -8,11 +8,11 @@
 use super::inbox::Writers;
 use crate::engine::Event;
 use crate::stored::untyped;
-use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array};
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, FieldRef, Schema};
-use datafusion::arrow::compute::{interleave, take, take_record_batch};
+use datafusion::arrow::compute::{filter_record_batch, interleave, take, take_record_batch};
 use fg_model::Result;
-use fg_model::ids::{GenId, Pos, TableId};
+use fg_model::ids::{GenId, Pos, PosRange, TableId};
 use fg_model::wire::{Hits, Mark, Msg};
 use fg_store::{objstore::Store, schema};
 use lance::deps::datafusion;
@@ -70,11 +70,18 @@ impl Edge {
                 learn(&mut self.types, f.name(), f.data_type())?;
             }
         }
-        let at: HashMap<&Pos, usize> = pos.iter().enumerate().map(|(i, p)| (p, i)).collect();
+        let mut at: HashMap<&Pos, usize> = pos.iter().enumerate().map(|(i, p)| (p, i)).collect();
         let (mut batch, mut rest) = (typed(batch, &self.types)?, VecDeque::new());
         for msg in std::mem::take(&mut self.pending) {
             let (live, file) = match msg {
                 Msg::Rows { batch, file } => (batch, file),
+                // A writer voided read rows (it copies them again): they go, and rows it sends
+                // there after the void go on as live rows.
+                Msg::Void(gone) => {
+                    at.retain(|p, _| !gone.iter().any(|r| r.contains(p)));
+                    rest.push_back(Msg::Void(gone));
+                    continue;
+                }
                 Msg::Mark(Mark::Hits(h)) => {
                     // A row this batch does not hold waits for its own (fragments may hold a
                     // re-inserted row out of order); past the committed read it goes no further.
@@ -112,7 +119,8 @@ impl Edge {
             }
         }
         self.pending = rest;
-        Ok(batch)
+        let kept = BooleanArray::from_iter((0..pos.len()).map(|i| Some(at.contains_key(&pos[i]))));
+        Ok(if at.len() < pos.len() { filter_record_batch(&batch, &kept)? } else { batch })
     }
 }
 
@@ -190,18 +198,23 @@ fn set(held: &RecordBatch, live: &RecordBatch, pairs: &[(usize, usize)]) -> Resu
 pub(crate) async fn forward(t: TableId, cursor: Option<Pos>, edge: Edge, tx: mpsc::Sender<Result<Event>>) {
     let Edge { mut rx, mut writers, columns, pending, .. } = edge;
     writers.advanced = writers.advanced.take().max(cursor.clone());
-    let past = |msg: Msg| -> Result<Option<Msg>> {
+    // Rows a writer voided since the read come again past its void, at or below the cursor too.
+    let mut voided: Vec<PosRange> = vec![];
+    let mut past = |msg: Msg| -> Result<Option<Msg>> {
+        if let Msg::Void(gone) = &msg {
+            voided.extend(gone.iter().cloned());
+        }
         let Some(c) = &cursor else { return Ok(Some(msg)) };
         Ok(match msg {
-            Msg::Rows { batch, file } => Some(super::above(&batch, c)?)
+            // A notice of hits serves only the hold: rows past the read come whole from their writer.
+            Msg::Mark(Mark::Hits(_)) => None,
+            Msg::Rows { batch, file } => Some(super::above(&batch, c, &voided)?)
                 .filter(|b| b.num_rows() > 0)
                 .map(|batch| Msg::Rows { batch, file }),
             Msg::Mark(Mark::Advanced(p)) if p <= *c => None,
             msg => Some(msg),
         })
     };
-    // A notice of hits serves only the hold: rows past the read come whole from their writer.
-    let past = |msg: Msg| if matches!(msg, Msg::Mark(Mark::Hits(_))) { Ok(None) } else { past(msg) };
     let mut out: Vec<Result<Msg>> = pending.into_iter().filter_map(|m| past(m).transpose()).collect();
     let mut failed = out.iter().any(Result::is_err);
     loop {
@@ -217,7 +230,7 @@ pub(crate) async fn forward(t: TableId, cursor: Option<Pos>, edge: Edge, tx: mps
         let Some(next) = rx.recv().await else { return };
         // Rows past the read come merged; at or below it, the committed read had them.
         let msg = next.and_then(|(w, msg)| match msg {
-            Msg::Rows { .. } | Msg::Mark(Mark::Hits(_)) => Ok(past(msg)?.map(|m| (w, m))),
+            Msg::Rows { .. } | Msg::Void(_) | Msg::Mark(Mark::Hits(_)) => Ok(past(msg)?.map(|m| (w, m))),
             msg => Ok(Some((w, msg))),
         });
         match msg.and_then(|m| m.map_or(Ok(vec![]), |(w, m)| writers.take(w, m, &columns))) {

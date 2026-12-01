@@ -79,6 +79,8 @@ pub(crate) struct Range {
     /// the link to reopen and each input's edited ranges (`rewind`).
     past: Vec<LinkRecord>,
     back: Option<(u64, BTreeMap<u32, Vec<PosRange>>)>,
+    /// Per live input: its writers' merged frontier (`Advanced`).
+    frontier: BTreeMap<u32, Pos>,
     /// Woken on each worker reply, so the engine handles it before the next round.
     pub(crate) wake: Option<Arc<Notify>>,
 }
@@ -111,6 +113,7 @@ impl Range {
             mark: BTreeMap::new(),
             past,
             back: None,
+            frontier: BTreeMap::new(),
             wake: None,
         }
     }
@@ -198,8 +201,20 @@ impl Range {
             (self.chain.call_key, self.chain.seed(), op.lang.clone(), op.entry.clone());
         let (instance, method, tmpdir) = (None, None, String::new());
         let (op_key, batch) = (op.op_key, false);
-        let call =
-            Call { op_key, call_key, seed, lang, entry, args, instance, method, streams, tmpdir, batch };
+        let call = Call {
+            op_key,
+            call_key,
+            seed,
+            lang,
+            entry,
+            args,
+            instance,
+            method,
+            streams,
+            tmpdir,
+            batch,
+            bundle: None,
+        };
         let call: Arc<dyn Reply> = self.host.call(call).await?.into();
         self.chain.started = Some(crate::records::micros());
         let (tx, replies) = mpsc::channel(64);

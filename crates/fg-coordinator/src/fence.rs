@@ -86,6 +86,8 @@ impl Shared {
     async fn fence_one(&self, g: GenId, why: Why) {
         let Some(received) = self.intake.lock().unwrap().fence(g) else { return };
         let fence = message(g, why, received);
+        // Its in-flight steal is cancelled: an answer is ignored, and the relet takes the whole region.
+        self.fleet.lock().unwrap().stealing.remove(&g).inspect(tokio::task::AbortHandle::abort);
         if why == Why::Lost {
             let at = self.started.load(std::sync::atomic::Ordering::Relaxed);
             self.fleet.lock().unwrap().relets.push((g, at));
@@ -208,11 +210,11 @@ impl Shared {
     }
 
     /// The op lease `g` runs, when it runs one: a failed lease's failure is that op's.
-    fn lease_op(&self, g: fg_model::ids::GenId) -> Option<String> {
+    fn lease_op(&self, g: GenId) -> Option<String> {
         use fg_logic::ir::{Name, Node};
         let fleet = self.fleet.lock().unwrap();
         let ir = match fleet.leases.get(&g).map(|h| &h.lease.work) {
-            Some(fg_model::wire::Work::Graph(ir)) => fg_logic::ir::LeaseIr::decode(ir).ok()?,
+            Some(Work::Graph(ir)) => LeaseIr::decode(ir).ok()?,
             _ => return None,
         };
         let op = |n: &Name| match ir.graph.nodes.get(n)? {
@@ -227,7 +229,7 @@ impl Shared {
     }
 
     /// Fails the job by its gen `g`'s failure, naming the op of `g`'s lease.
-    pub(crate) async fn fail_gen(&self, job: JobId, g: fg_model::ids::GenId, message: &str) {
+    pub(crate) async fn fail_gen(&self, job: JobId, g: GenId, message: &str) {
         let op = self.lease_op(g);
         self.fail_by(job, format!("gen {}: {message}", g.0), op).await
     }
@@ -292,12 +294,12 @@ impl Shared {
     pub(crate) async fn record_failure(&self, job: JobId, why: &str, op: Option<&str>) -> Result<()> {
         use arrow_array::{ArrayRef, RecordBatch, StringArray};
         let t = fg_store::system::errors_table(&self.catalog).await?;
-        let text = |v: &str| std::sync::Arc::new(StringArray::from(vec![v.to_owned()])) as ArrayRef;
+        let text = |v: &str| Arc::new(StringArray::from(vec![v.to_owned()])) as ArrayRef;
         let records = [
             ("_id", text(&job.to_string())),
             ("error_type", text("JobFailed")),
             ("message", text(&fg_model::user_text(why))),
-            ("op", std::sync::Arc::new(StringArray::from(vec![op])) as ArrayRef),
+            ("op", Arc::new(StringArray::from(vec![op])) as ArrayRef),
         ];
         let block = self.blocks.block(t).await?;
         let rows = fg_store::system::error_rows(&RecordBatch::try_from_iter(records)?, job, (block, 0))?;
@@ -332,7 +334,7 @@ pub(crate) fn tally(counts: &mut BTreeMap<String, crate::jobs::Count>, c: &fg_mo
     count.done
 }
 
-impl crate::Shared {
+impl Shared {
     /// The terminal records of the jobs `kept` ends: they ride the round's manifest, so a job's
     /// outputs and its end become durable together (contracts §8.16).
     pub(crate) fn ending(

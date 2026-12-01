@@ -334,8 +334,10 @@ def test_reads_match_the_schema_oracle(p, shape, tmp_path):
         names = {c["name"] for c in oracle[0]["columns"]}
         assert sorted(cols) == sorted({"_id"} | names), (table, sorted(names))
     if not isinstance(out, Calls):
-        column = out.table[out.col]
-        assert bag(p.get(column.b.c)) == bag(inputs(shape, range(N)))
+        column, name = out.table[out.col], out.table.name
+        got = p.sql(f"SELECT \"{out.col}\"['b']['c'] AS c FROM \"{name}\"").to_pylist()
+        assert bag([r["c"] for r in got]) == bag(inputs(shape, range(N)))
+        assert "b.c" in str(raises(lambda: p.get(column.b.c))), "p.get refuses a field, naming it"
         assert raises(lambda: p.get(column.nope)) is not None, "p.get of a missing field"
     assert raises(lambda: p.get(t.k.foo)) is not None, "p.get of a field of a string column"
     for v in (2**63 - 1, -(2**63)):

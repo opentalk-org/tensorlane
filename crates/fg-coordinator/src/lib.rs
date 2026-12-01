@@ -34,6 +34,7 @@ mod resume;
 pub mod round;
 mod rows;
 mod server;
+pub use server::serve;
 mod system;
 pub mod validate;
 
@@ -197,30 +198,9 @@ impl Coordinator {
         Ok(self.0.status(job, control::Wait::End).await?.0)
     }
 
-    /// Serves one client link: `rpc/*` and `notice` streams, until the client is gone; as
-    /// `grant` when given (a cluster router checked its token), else as its token grants here.
-    pub async fn serve_client(
-        &self,
-        link: fg_link::Link,
-        grant: Option<fg_store::auth::Grant>,
-    ) -> Result<()> {
-        server::serve_client(&self.0, link, grant).await
-    }
-
     /// The cluster's projects, which this project's SQL may name (once, as it opens).
     pub fn set_projects(&self, projects: Arc<dyn fg_store::serve::Fleet>) {
         let _ = self.0.projects.set(projects);
-    }
-
-    /// A TCP link's token check against this coordinator's tokens (`preflight::admit`): its
-    /// grant, `None` when the cluster has no tokens or the link is local. A refused link has every
-    /// stream answered with why (`refuse`).
-    pub async fn admit(
-        &self,
-        link: &fg_link::Link,
-        node: bool,
-    ) -> std::result::Result<Option<fg_store::auth::Grant>, String> {
-        preflight::admit(&self.0, link, node).await
     }
 
     /// Waits until `n` nodes have said hello, or `deadline`.
@@ -234,15 +214,6 @@ impl Coordinator {
                 return;
             }
         }
-    }
-
-    pub async fn refuse(link: &fg_link::Link, why: &str) -> Result<()> {
-        preflight::refuse(link, why).await
-    }
-
-    /// Serves one node link: `node`, `publish/*` and `notice` streams; leases go out on it.
-    pub async fn serve_node(&self, link: fg_link::Link) -> Result<()> {
-        server::serve_node(&self.0, link).await
     }
 
     /// Stops starting rounds, and fences every lease (no frontier).
@@ -262,11 +233,6 @@ impl Coordinator {
     pub async fn cancel(&self, job: JobId) {
         self.0.stop(job, Event::Cancel).await;
     }
-}
-
-/// `fg server`: serves client and node links until the listeners close.
-pub async fn serve(c: Coordinator, clients: fg_link::Listener, nodes: fg_link::Listener) -> Result<()> {
-    server::serve(c, clients, nodes).await
 }
 
 /// Runs rounds while the coordinator lives.

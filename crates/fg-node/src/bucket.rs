@@ -10,20 +10,17 @@
 
 use crate::chain::{Start, column};
 use crate::engine::{self, Driver, InputSpec};
-use crate::procs::CallStream;
-use crate::range::Range;
+use crate::{procs::CallStream, range::Range};
 use arrow_array::{Array, ArrayRef, LargeBinaryArray, RecordBatch, UInt32Array, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema};
 use fg_logic::ir::OpSpec;
 use fg_logic::keys::{bucket_key, value_keys};
 use fg_logic::loops::bucket_of;
-use fg_model::Error;
-use fg_model::Result;
-use fg_model::formats::Loc;
 use fg_model::ids::{FileId, Key, TableId};
 use fg_model::part::{ChainRecord, LinkRecord, ValueRecord};
 use fg_model::record::{ChainKind, ChainStatus};
 use fg_model::wire::{Call, Init, Mark, Msg};
+use fg_model::{Error, Result, formats::Loc};
 use futures::future::BoxFuture;
 use futures::stream::{BoxStream, StreamExt};
 use lance::deps::datafusion::arrow::compute::take_record_batch;
@@ -260,7 +257,9 @@ impl Driver for Range {
     fn event<'a>(&'a mut self, ev: engine::Event, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
         let input = self.spec.streams.iter().position(|s| s.id == ev.table);
         match (&ev.msg, input) {
-            (Msg::Void(gone), Some(i)) => Box::pin(std::future::ready(self.edited(i as u32, gone))),
+            (Msg::Void(_) | Msg::Mark(Mark::Advanced(_)), Some(i)) => {
+                Box::pin(std::future::ready(self.edge(i as u32, ev.msg.clone())))
+            }
             _ => match event(&self.spec, ev) {
                 Some(ev) => Box::pin(self.feed(ev, sink)),
                 None => Box::pin(std::future::ready(Ok(()))),
@@ -280,6 +279,9 @@ impl Driver for Range {
     }
     fn stealable(&self) -> bool {
         false
+    }
+    fn takes_marks(&self) -> bool {
+        true
     }
     fn done(&self) -> bool {
         self.status != ChainStatus::Open

@@ -214,16 +214,36 @@ pub fn per_row(
     }
 }
 
-/// The cache entries of a cell run stored as `file`, sorted: each successful cell's key and row.
-/// Failures are never cached; of equal keys the first row is kept.
-pub fn entries(run: &CellRun, file: FileId) -> Vec<(Key, Loc)> {
+/// A cell-cache entry: where the cell's value is, and the value's key (`keys::value_keys`), so a
+/// stage reading the cell keys its rows without reading the value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CellLoc {
+    pub at: Loc,
+    pub value: Key,
+}
+
+impl Payload for CellLoc {
+    const WIDTH: usize = Loc::WIDTH + 16;
+    fn put(self, out: &mut Vec<u8>) {
+        self.at.put(out);
+        out.extend(self.value.0);
+    }
+    fn get(b: &[u8]) -> CellLoc {
+        CellLoc { at: Loc::get(b), value: Key(b[Loc::WIDTH..Self::WIDTH].try_into().expect("16 bytes")) }
+    }
+}
+
+/// The cache entries of a cell run stored as `file`, sorted: each successful cell's key, row and
+/// value key. Failures are never cached; of equal keys the first row is kept.
+pub fn entries(run: &CellRun, file: FileId) -> Result<Vec<(Key, CellLoc)>> {
+    let values = crate::keys::value_keys(run.values.as_ref())?;
     let cells = run.offsets.iter().zip(&run.keys).enumerate();
     let ok = cells.filter(|(_, (o, _))| run.failed.binary_search(o).is_err());
-    let loc = |row: usize| Loc { file, row: row as u32, n: 1 };
-    let mut out: Vec<(Key, Loc)> = ok.map(|(row, (_, k))| (*k, loc(row))).collect();
+    let loc = |row: usize| CellLoc { at: Loc { file, row: row as u32, n: 1 }, value: values[row] };
+    let mut out: Vec<(Key, CellLoc)> = ok.map(|(row, (_, k))| (*k, loc(row))).collect();
     out.sort_by_key(|e| e.0);
     out.dedup_by_key(|e| e.0);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

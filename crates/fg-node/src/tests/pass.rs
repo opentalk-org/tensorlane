@@ -107,7 +107,7 @@ async fn a_small_value_rides_its_record_with_no_blob() {
 #[tokio::test]
 async fn an_edit_of_a_row_a_closed_link_read_reopens_the_chain_at_that_link() {
     // Rows 1..4 close links 0 (rows 1, 2) and 1 (rows 3, 4). An edit replaces row 1 (x = 7):
-    // the chain reopens at link 0 and reads 7, then 2..4 again from the store.
+    // once its writers passed row 1, the chain reopens at link 0 and reads 7, then 2..4 again.
     let (w, mut s) = (Arc::new(Worker::default()), Sunk::default());
     let mut r = Range::new(spec(0, false), w.clone(), Start::default());
     let end = Instant::now() + Duration::from_secs(5);
@@ -124,11 +124,14 @@ async fn an_edit_of_a_row_a_closed_link_read_reopens_the_chain_at_that_link() {
     assert_eq!(s.links().len(), 2, "two closed links");
     let one = fg_model::ids::PosRange { lo: Pos(vec![0, 1]), hi: Pos(vec![0, 1]).successor() };
     r.edited(0, &[one]).unwrap();
+    r.round(&mut s).await.unwrap(); // the edit's row has not come: no reopen yet
+    assert_eq!(w.0.lock().unwrap().len(), 1, "the reopen waits for the writers' mark");
     let (seven, at) = (rows(&[7]), rows(&[1]));
     let cols =
         [("x", seven.column(0).clone()), ("_pos", at.column(1).clone()), ("__fg_h", seven.column(2).clone())];
     let edited = RecordBatch::try_from_iter(cols).unwrap();
     r.feed(Event::Rows { input: 0, batch: edited, file: FileId(300) }, &mut s).await.unwrap();
+    r.edge(0, fg_model::wire::Msg::Mark(fg_model::wire::Mark::Advanced(Pos(vec![0, 2])))).unwrap();
     r.round(&mut s).await.unwrap();
     r.finish(&mut s).await.unwrap();
     let ys: Vec<i64> = s.0.iter().map(|b| b["y"].as_primitive::<Int64Type>().value(0)).collect();

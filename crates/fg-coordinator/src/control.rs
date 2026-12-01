@@ -194,15 +194,29 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         Rpc::RenameColumn { table, old, new } => {
             let t = s.idle(&table).await?;
             if old != new {
-                s.computed(t, &table, &old).await?;
-                let heads = s.catalog.head(t).await?;
+                let computed = s.computed(t, &table, &old).await;
                 let ctx = sql::context(&s.store, &s.catalog).await?;
-                let taken = s.facts.columns(&ctx, t, &table, heads).await?.contains(&new)
+                let columns = s.facts.columns(&ctx, t, &table, s.catalog.head(t).await?).await?;
+                let taken = columns.contains(&new)
                     || s.catalog.recipes(t).await?.iter().any(|r| r.column_name == new);
                 if taken || new.starts_with('_') {
                     return Err(Error::Invalid(format!("column {table}.{new} exists or is reserved")).into());
                 }
-                crate::blocks::edit(s, vec![(t, CatalogEdit::RenameColumn { old, new })]).await?;
+                match computed {
+                    // An input column: its Lance field, renamed in place at t's next version.
+                    Err(Error::NotFound(_)) if columns.contains(&old) => {
+                        let _lock = s.locks.lock([t]).await;
+                        let rename = async |lance| {
+                            fg_store::tables::rename_field(&s.store, t, lance, &old, Some(&new)).await
+                        };
+                        crate::edits::schema_edit(&s.catalog, t, rename).await?;
+                        s.edited(t).await;
+                    }
+                    computed => {
+                        computed?;
+                        crate::blocks::edit(s, vec![(t, CatalogEdit::RenameColumn { old, new })]).await?;
+                    }
+                }
                 s.facts.forget(t);
             }
             reply(Reply::Done)
