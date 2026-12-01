@@ -60,7 +60,6 @@ pub(crate) struct Range {
     cutoff: Option<Cutoff>,
     attempts: u32,
     ooms: u32,
-    /// Restarts so far.
     pub(crate) restarts: u32,
     pub(crate) status: ChainStatus,
     /// Bytes held for a replay (`HOLD`).
@@ -215,14 +214,12 @@ impl Range {
         let (tx, replies) = mpsc::channel(64);
         let (reader, weak, wake) = (call.clone(), tx.downgrade(), self.wake.clone());
         tokio::spawn(async move {
-            loop {
+            let mut end = false;
+            while !end {
                 let msg = reader.recv().await;
-                let end = !matches!(msg, Ok(Some(ref m)) if !matches!(m, Msg::Error { .. }));
-                let gone = tx.send(msg).await.is_err();
+                end = !matches!(msg, Ok(Some(ref m)) if !matches!(m, Msg::Error { .. }));
+                end |= tx.send(msg).await.is_err();
                 wake.iter().for_each(|w| w.notify_one()); // the end too: `Ranks::finish` waits on it
-                if gone || end {
-                    break;
-                }
             }
         });
         let (sent, taken, read, tasks) = (VecDeque::new(), BTreeMap::new(), vec![], vec![]);
@@ -302,9 +299,8 @@ impl Range {
                 return self.failed(Error::Oom(message), sink).await;
             }
             Ok(Some(Msg::Error { type_name, message, traceback })) => {
-                return self
-                    .failed(Error::Failed(format!("{type_name}\n{message}\n{traceback}")), sink)
-                    .await;
+                let e = Error::Failed(format!("{type_name}\n{message}\n{traceback}"));
+                return self.failed(e, sink).await;
             }
             Ok(Some(_)) => {}
             Err(e) => return self.failed(e, sink).await,
@@ -329,8 +325,7 @@ impl Range {
         }
         let closed = self.chain.close(None);
         self.closed(closed, sink).await?;
-        self.done(ChainStatus::Returned, sink)?;
-        Ok(())
+        self.done(ChainStatus::Returned, sink)
     }
 
     /// A broken call or an error: restart after the last link, or fail the call.
@@ -340,7 +335,8 @@ impl Range {
         if self.spec.kind == ChainKind::Group || self.spec.kind == ChainKind::Loop && lost {
             if self.spec.kind == ChainKind::Loop {
                 let open = self.chain.reopen(); // its closed links commit: the relet starts after them
-                (self.void(open, sink), sink.commit().await?);
+                self.void(open, sink);
+                sink.commit().await?;
             }
             // Restarts whole, relet by the coordinator up to the op's retries (`groups::rank_failed`).
             return Err(Error::Transient(format!("a member of the group failed: {e}")));
@@ -353,8 +349,7 @@ impl Range {
         sink.put(Out::Error(error_row(&self.chain.call_key.to_string(), &self.spec.op.name, &e)?));
         let open = self.chain.reopen();
         self.void(open, sink);
-        self.done(ChainStatus::Failed, sink)?;
-        Ok(())
+        self.done(ChainStatus::Failed, sink)
     }
 
     /// The call starts by the first round, before any input (a loop member yields first); then

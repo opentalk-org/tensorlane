@@ -157,12 +157,12 @@ impl<'a> Column<'a> {
                     // Rows reported so far (the worker sends them in order), their type and
                     // the ones that raised.
                     let (mut answered, mut typed, mut raised) = (0, None, vec![]);
-                    let mut seen = |m: Option<&fg_model::wire::Msg>| match (m, &run) {
-                        (None, Some(r)) => r.started(),
-                        (Some(fg_model::wire::Msg::Batch(b)), _) => {
+                    let mut seen = |m: &fg_model::wire::Msg| match (m, &run) {
+                        (fg_model::wire::Msg::Gave(k), Some(r)) => drop(r.gave(*k as usize)),
+                        (fg_model::wire::Msg::Batch(b), _) => {
                             let from = answered;
                             answered += b.num_rows();
-                            let live = run.as_ref().map_or(picked.len(), |r| (r.claim(answered), r.live()).1);
+                            let live = run.as_ref().map_or(picked.len(), |r| r.live());
                             let msg = vec![fg_model::wire::Msg::Batch(b.clone())];
                             if let Ok(((meta, a), bad)) = batcher::values(msg, b.num_rows()) {
                                 typed = Some((meta.clone(), a.data_type().clone()));
@@ -187,7 +187,7 @@ impl<'a> Column<'a> {
                             if fault.timed_out() {
                                 self.limit.restart();
                             }
-                            let n = r.cut(answered);
+                            let n = r.gave(answered + 1);
                             raised.retain(|f| f.0 < n);
                             raised.extend((answered < n).then_some((answered, fault)));
                             return Ok(((meta, new_null_array(&ty, n)), raised));
@@ -197,9 +197,7 @@ impl<'a> Column<'a> {
                         .iter()
                         .rev()
                         .find_map(|m| if let fg_model::wire::Msg::Stats(s) = m { Some(*s) } else { None });
-                    let live = run.as_ref().map_or(picked.len(), |r| r.end());
-                    let ((meta, a), bad) = batcher::values(replies, picked.len())?;
-                    Ok(((meta, a.slice(0, live)), bad.into_iter().filter(|f| f.0 < live).collect::<Vec<_>>()))
+                    batcher::values(replies, run.as_ref().map_or(picked.len(), |r| r.end()))
                 };
                 let got = got.await;
                 let (mut log, ok) = (log.lock().unwrap(), got.is_ok());

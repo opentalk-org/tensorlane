@@ -79,11 +79,11 @@ pub fn stream_key_at(table: TableId, column: Option<&str>, version: u64) -> Key 
 /// none while one has none.
 pub fn streams_at<'a>(
     params: impl IntoIterator<Item = &'a Param>,
-    at: impl Fn(&str) -> Option<(TableId, u64)>,
+    at: impl Fn(&str) -> Option<(TableId, Option<u64>)>,
 ) -> Option<Vec<Key>> {
     let key = |p: &Param| match p {
         Param::Stream { table, column, .. } => {
-            Some(at(table).map(|(t, v)| stream_key_at(t, column.as_deref(), v)))
+            Some(at(table).map(|(t, v)| stream_key_at(t, column.as_deref(), v.unwrap_or(0))))
         }
         _ => None,
     };

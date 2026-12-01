@@ -281,7 +281,7 @@ async fn several_yields_before_each_checkpoint_close_one_link_per_checkpoint() {
     tokio::time::timeout(Duration::from_secs(5), r.finish(&mut s)).await.expect("it returns").unwrap();
     let shape: Vec<_> = s.links().iter().map(|l| (l.k, l.rows.len())).collect();
     assert_eq!(shape, [(0, 2), (1, 2), (2, 2), (3, 0)]);
-    assert!(s.outs("Chain")[0].contains("Returned"));
+    assert!(s.outs("Chain").last().unwrap().contains("Returned"));
 }
 #[tokio::test]
 async fn range_driver_closes_links_and_restarts_after_one() {
@@ -315,7 +315,7 @@ async fn range_driver_closes_links_and_restarts_after_one() {
         assert_eq!((again.links().len(), w.0.lock().unwrap().len()), (refresh as usize, refresh as usize));
         // On refresh stored link 0's rows go, and so do link 1's recomputed ones (the stored link hits).
         assert_eq!(again.outs("Void").len(), refresh as usize * 4, "stored link 0's rows go only on refresh");
-        assert!(again.outs("Chain")[0].contains("Returned"));
+        assert!(again.outs("Chain").last().unwrap().contains("Returned"));
         assert_eq!(again.outs("Calls").len(), refresh as usize, "no call ran, so no fg.calls record");
     }
     // A run after the returning link (the coordinator's hit) calls nothing and voids nothing.
@@ -335,7 +335,7 @@ async fn retry_policy_by_split() {
     let w = Arc::new(Worker(Mutex::default(), Some(3), 9, false));
     let s = run(&w, Start::default(), 3, (1, HOLD, false)).await;
     assert_eq!((s.links().len(), w.0.lock().unwrap().len(), s.outs("Error").len()), (1, 2, 1));
-    assert!(s.outs("Chain")[0].contains("Failed"));
+    assert!(s.outs("Chain").last().unwrap().contains("Failed"));
 }
 #[tokio::test]
 async fn recomputed_links_that_read_other_rows_run_in_one_call() {

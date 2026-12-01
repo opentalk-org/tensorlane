@@ -268,12 +268,14 @@ async fn a_rounds_yields_append_to_one_fragment() {
             .unwrap()
     };
     let (f, first) = p.append(&store(), &rows(&["a", "b"], 1)).await.unwrap();
+    let (g, _) = p.append(&store(), &rows(&["x"], 0)).await.unwrap(); // another bucket, below a and b
+    assert_ne!(g, f, "a fragment stays in _pos order: rows below its last open another");
     assert_eq!(p.append(&store(), &rows(&["c"], 2)).await.unwrap(), (f, 2), "the same file, after a and b");
     p.publish(Round::Interval).await.unwrap();
     let s = coordinator.accept().await.unwrap();
     let Some(Msg::Ids(_)) = s.recv().await.unwrap() else { panic!("ids first") };
-    let [file] = &next(&s).await.files[..] else { panic!("one fragment per table per round, not per yield") };
-    assert_eq!((first, file.id, file.rows), (0, f, 3));
+    let files = next(&s).await.files.iter().map(|f| (f.id, f.rows)).collect::<Vec<_>>();
+    assert_eq!((first, files), (0, vec![(f, 3), (g, 1)]), "one fragment per chain and round, not per yield");
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 //! Work in flight (core-model §5 "Attempts"): calls over rows attempted, split and retried
-//! (`attempt`), the row of a call that runs too long handing the rows after it to calls of their
-//! own (`Running`), and slices released in arrival order (`Ordered`).
+//! (`attempt`), the rows a worker gave up after a slow row going to calls of their own
+//! (`Running`), and slices released in arrival order (`Ordered`).
 //!
 //! See `batcher` for packing and the attempt rules.
 
@@ -30,8 +30,7 @@ pub(crate) type Done<'a, T> = dyn Fn(&[usize], &Result<T, Failure>, &[usize]) + 
 
 /// How a stage's calls are attempted: `call` under `limit` per `policy`; `done` hears each row's
 /// last outcome as soon as it is known (with the rows of a value that raised, which go again);
-/// with `handoff`, a call of several rows whose running row passes `SLOW` hands the rows after
-/// it to calls of their own.
+/// with `handoff`, a call of several rows hands the rows its worker gave up to calls of their own.
 pub(crate) struct Tries<'a, T> {
     pub(crate) policy: &'a Policy,
     pub(crate) limit: &'a Limit,
@@ -145,91 +144,57 @@ fn again<'a, T: Send + 'a>(
     })
 }
 
-/// A row (parent) of a call running this long hands the rows after it to calls of their own.
-pub(crate) const SLOW: std::time::Duration = std::time::Duration::from_millis(200);
-
-/// `at`, `live`, since when `at` runs, ended, rows `cut` hands.
-type State = (usize, usize, Option<tokio::time::Instant>, bool, Range<usize>);
-
-/// Which row (parent) of a call runs (`at`, since when, once the worker took the call), how many
-/// are still the call's (`live`), and whether it ended. The call claims a row as the worker starts
-/// it; `handed` gives away the rows after a slow one, under the same lock, so no row is ever both's.
+/// How many rows (parents) of a call are still its own (`live`), whether it ended, and the rows
+/// it handed to calls of their own. Only the worker knows which rows it started, so rows are
+/// handed only when it gave them up (`Msg::Gave`, after a slow row) or the call failed (`cut`).
 pub(crate) struct Running {
-    state: std::sync::Mutex<State>,
+    state: std::sync::Mutex<(usize, bool, Range<usize>)>,
     moved: tokio::sync::Notify,
 }
 
 impl Running {
     pub(crate) fn new(n: usize) -> Running {
-        let state = std::sync::Mutex::new((0, n, None, false, 0..0));
-        Running { state, moved: tokio::sync::Notify::new() }
+        Running { state: std::sync::Mutex::new((n, false, 0..0)), moved: tokio::sync::Notify::new() }
     }
 
-    /// The worker took the call: its first row runs from now.
-    pub(crate) fn started(&self) {
-        self.state.lock().unwrap().2 = Some(tokio::time::Instant::now());
-        self.moved.notify_one();
-    }
-
-    /// Row `row` answers: whether it is still the call's; a later one runs from now.
+    /// Whether row `row` is still the call's.
     pub(crate) fn claim(&self, row: usize) -> bool {
-        let mut s = self.state.lock().unwrap();
-        if row >= s.1 {
-            return false;
-        }
-        if row > s.0 {
-            (s.0, s.2) = (row, Some(tokio::time::Instant::now()));
-            self.moved.notify_one();
-        }
-        true
+        row < self.live()
     }
 
     /// How many rows are still the call's.
     pub(crate) fn live(&self) -> usize {
-        self.state.lock().unwrap().1
+        self.state.lock().unwrap().0
     }
 
-    /// The call failed while row `at` ran: the rows after it are handed; how many stay its own.
-    pub(crate) fn cut(&self, at: usize) -> usize {
+    /// The rows from `from` on leave the call (the worker gave them up, or the call failed while
+    /// row `from - 1` ran); how many stay its own.
+    pub(crate) fn gave(&self, from: usize) -> usize {
         let mut s = self.state.lock().unwrap();
-        if at + 1 < s.1 {
-            (s.4, s.1) = (at + 1..s.1, at + 1);
+        if from < s.0 && !s.1 {
+            (s.2, s.0) = (from..s.0, from);
             self.moved.notify_one();
         }
-        s.1
+        s.0
     }
 
     /// The call ended: how many rows were still its own.
     pub(crate) fn end(&self) -> usize {
         let mut s = self.state.lock().unwrap();
-        s.3 = true;
+        s.1 = true;
         self.moved.notify_one();
-        s.1
+        s.0
     }
 
-    /// The rows (parents) after one that ran past `SLOW` before the call ended: no longer the
-    /// call's, to go to calls of their own, or the rows `cut` hands; none once the call ended.
+    /// The rows the call handed, once it handed them; none once it ended.
     pub(crate) async fn handed(&self) -> Range<usize> {
         loop {
             let moved = self.moved.notified();
-            let (at, live, since, ended, cut) = self.state.lock().unwrap().clone();
-            if !cut.is_empty() || ended {
-                return cut;
+            let (_, ended, handed) = self.state.lock().unwrap().clone();
+            if !handed.is_empty() || ended {
+                return handed;
             }
-            let Some(since) = since.filter(|_| at + 1 < live) else {
-                moved.await;
-                continue;
-            };
-            tokio::select! {
-                () = moved => {}
-                () = tokio::time::sleep_until(since + SLOW) => {
-                    let mut s = self.state.lock().unwrap();
-                    if (s.0, s.3) == (at, false) {
-                        s.1 = at + 1;
-                        return at + 1..live;
-                    }
-                }
-            }
+            moved.await;
         }
     }
 }

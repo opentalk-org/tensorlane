@@ -206,23 +206,22 @@ fn a_chained_rounds_rows_the_catalog_already_holds_are_validated_once() {
 
 #[tokio::test]
 async fn a_round_whose_store_stays_unavailable_fails_instead_of_refusing_forever() {
-    // The store answers every manifest PUT "unavailable" (its client's retries spent): a refusal
-    // would have the writer send the part again, round after round, so the part fails for good.
+    // The store answers every manifest PUT "unavailable" (its client's retries spent): a transient
+    // refusal would have the writer send the part again, round after round; it is refused for good.
     let r = Writer::new().await;
-    let faults = &r.store.faults;
     let manifests = format!("tables/{}/_versions", r.t.0);
-    faults.inject(fg_testkit::Op::Put, &manifests, fg_testkit::Action::Unavailable);
+    r.store.faults.inject(fg_testkit::Op::Put, &manifests, fg_testkit::Action::Unavailable);
     r.send(2).await;
-    let got = tokio::time::timeout(Duration::from_secs(60), async {
+    let refused = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             match r.publish.recv().await {
-                Ok(Some(m @ (fg_model::wire::Msg::Refused(_) | fg_model::wire::Msg::Failed(_)))) => return m,
+                Ok(Some(fg_model::wire::Msg::Refused(f))) => return f,
                 Ok(Some(_)) => {}
                 other => panic!("the publish stream ended: {other:?}"),
             }
         }
     });
-    let got = got.await.expect("an answer within 60 s");
-    faults.clear(&manifests);
-    assert!(matches!(got, fg_model::wire::Msg::Failed(_)), "{got:?}");
+    let refused = refused.await.expect("an answer within 60 s");
+    r.store.faults.clear(&manifests);
+    assert_ne!(refused.kind, fg_model::wire::ErrorKind::Transient, "{refused:?}");
 }

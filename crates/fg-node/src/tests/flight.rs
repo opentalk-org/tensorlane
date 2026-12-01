@@ -141,9 +141,7 @@ async fn a_call_failing_mid_way_keeps_its_answered_rows_and_hands_the_rest() {
         calls.lock().unwrap().push(rows.clone());
         Box::pin(async move {
             let Some(r) = run else { return Ok((1, vec![])) };
-            r.started();
-            r.claim(1);
-            let n = r.cut(1);
+            let n = r.gave(2);
             Ok((n, vec![(1, timed_out(Duration::from_secs(1)))]))
         })
     };
@@ -184,4 +182,69 @@ async fn a_row_op_retries_failed_rows_together_and_never_splits_a_raised_call() 
         .chain(std::iter::repeat_n((100..108).collect(), 3))
         .collect();
     assert_eq!(seen, want, "3 attempts of each call, the failed rows together");
+}
+
+/// A worker link serving calls of several rows like the Python worker: it runs each row of its
+/// call in order and answers it at once; the row with x = 1 takes 400 ms. With `gives`, it gives
+/// up the rows after that one (`Msg::Gave`) 200 ms in. `ran` hears each call's rows as it runs them.
+async fn rows_worker(ran: Arc<Mutex<Vec<Vec<i64>>>>, gives: bool) -> fg_link::Link {
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch, cast::AsArray, types::Int64Type};
+    use fg_model::wire::Msg;
+    let (node, w) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await.unwrap();
+    tokio::spawn(async move {
+        while let Some(s) = w.accept().await {
+            let ran = ran.clone();
+            tokio::spawn(async move {
+                let Ok(Some(Msg::Call(c))) = s.recv().await else { return };
+                let at = ran.lock().unwrap().len();
+                ran.lock().unwrap().push(vec![]);
+                let xs = c.args.column(0).as_primitive::<Int64Type>().values().to_vec();
+                for (i, &x) in xs.iter().enumerate() {
+                    let slow = x == 1 && i + 1 < xs.len();
+                    if slow {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        if gives {
+                            drop(s.send(Msg::Gave(i as u64 + 1)).await);
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    ran.lock().unwrap()[at].push(x);
+                    let y: ArrayRef = Arc::new(Int64Array::from(vec![2 * x]));
+                    drop(s.send(Msg::Batch(RecordBatch::try_from_iter([("value", y)]).unwrap())).await);
+                    if slow && gives {
+                        break;
+                    }
+                }
+                drop(s.send(Msg::Mark(fg_model::wire::Mark::End)).await);
+            });
+        }
+    });
+    node
+}
+
+/// The calls `rows_worker` ran over x = 1, 2, 4 (x = 1 slow) in calls of up to 4 rows, sorted.
+async fn ran_calls(gives: bool) -> Vec<Vec<i64>> {
+    use arrow_array::cast::AsArray;
+    let ran = Arc::new(Mutex::new(vec![]));
+    let (st, input) = crate::cell::tests::rows(&[(5, 0, 1), (5, 1, 2), (5, 2, 4)]);
+    let store = crate::engine::tests::store();
+    let d = crate::engine::tests::column(st, vec![rows_worker(ran.clone(), gives).await], store);
+    (0..2).for_each(|_| d.limit.timed(4, Duration::ZERO)); // calls of 4 rows
+    let done = d.compute(input, (&Default::default(), &Default::default())).await.unwrap();
+    let y = done.batch.column_by_name("y").unwrap().as_primitive::<arrow_array::types::Int64Type>();
+    assert_eq!(y.values(), &[2, 4, 8], "every row has its value");
+    let mut ran = ran.lock().unwrap().clone();
+    ran.sort();
+    ran
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_row_never_makes_the_rows_after_it_run_twice() {
+    // The worker runs every row of its call it never gave up: the node hands none on its own.
+    assert_eq!(ran_calls(false).await, [vec![1, 2, 4]], "each row runs once, in its call");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rows_a_worker_gave_up_behind_a_slow_row_go_to_calls_of_their_own() {
+    assert_eq!(ran_calls(true).await, [vec![1], vec![2], vec![4]], "each row runs once");
 }

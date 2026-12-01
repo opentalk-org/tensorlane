@@ -289,6 +289,7 @@ impl Shared {
     pub(crate) async fn send_followers(&self, tables: &BTreeSet<TableId>) {
         let sends = self.fleet.lock().unwrap().refollow(tables);
         for (stream, followers) in sends {
+            eprintln!("PROBE followers to {}", stream.name());
             let _ = stream.send(Msg::Followers(followers)).await;
         }
     }
@@ -338,6 +339,7 @@ impl Shared {
 
     /// A drained gen gives its lease back: its streams close.
     pub(crate) async fn release(self: &Arc<Self>, g: GenId) {
+        eprintln!("PROBE release {g:?}");
         let (held, publish) = {
             let mut fleet = self.fleet.lock().unwrap();
             let held = fleet.leases.remove(&g);
@@ -354,11 +356,13 @@ impl Shared {
         };
         let read: BTreeSet<TableId> = held.iter().flat_map(|h| &h.lease.inputs).map(|i| i.table).collect();
         self.send_followers(&read).await;
+        eprintln!("PROBE release {g:?} followers sent");
         // Its followers wait for every writer's end: one whose edge never opened ends here.
         let writes = held.as_ref().map(|h| crate::facts::writes(&h.lease)).unwrap_or_default();
         for f in self.readers(&writes) {
             let ended = Ended { generation: g, last: vec![], outcome: Outcome::Done };
             let _ = f.send(Msg::Ended(ended)).await;
+            eprintln!("PROBE release {g:?} ended sent to a reader");
         }
         // A silent node's streams may hold no credit: their close waits a beat at most.
         let close =
@@ -366,7 +370,16 @@ impl Shared {
         for s in held.and_then(|h| h.stream).into_iter().chain(publish) {
             close(s).await;
         }
+        eprintln!("PROBE release {g:?} closed");
         self.place_waiting().await; // its node's capacity is free
+        eprintln!("PROBE release {g:?} done");
+    }
+
+    /// The lease and publish streams of gen `g`.
+    pub(crate) fn streams_of(&self, g: GenId) -> Vec<Arc<Stream>> {
+        let fleet = self.fleet.lock().unwrap();
+        let publish = fleet.publish.iter().filter(|(id, _)| id.0 == g).map(|(_, s)| s.clone());
+        fleet.leases.get(&g).and_then(|h| h.stream.clone()).into_iter().chain(publish).collect()
     }
 
     /// The stream of gen `g`'s lease, while it is held.

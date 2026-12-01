@@ -27,12 +27,14 @@ pub(crate) struct Core {
     faults: Faults,
 }
 
-/// One stream end: its sending credit and seq, and its inbox.
+/// One stream end: its sending credit and seq, and its inbox. Its credit closes, and `stop`
+/// wakes a send waiting on a hold, when the stream fails or the link is lost.
 pub(crate) struct Half {
     credit: Semaphore,
     tx: tokio::sync::Mutex<Tx>,
     inbox: Mutex<Inbox>,
     ready: Notify,
+    stop: Notify,
 }
 
 enum Tx {
@@ -183,6 +185,7 @@ impl Inlet {
         core.credit.close();
         for half in core.halves.lock().unwrap().values() {
             half.credit.close();
+            half.stop.notify_waiters();
             half.inbox.lock().unwrap().lost = Some(reason.to_owned());
             half.ready.notify_waiters();
         }
@@ -247,6 +250,7 @@ impl Stream {
             tx: tokio::sync::Mutex::new(Tx::Open(0)),
             inbox: Mutex::default(),
             ready: Notify::new(),
+            stop: Notify::new(),
         });
         core.halves.lock().unwrap().insert(id, half.clone());
         Stream { id, name, half, core }
@@ -270,18 +274,28 @@ impl Stream {
         if matches!(self.core.out, Out::Mem(_)) {
             self.core.faults.count(&msg);
         }
-        if let Err(e) = self.core.faults.gate(&self.name).await {
-            self.end(&mut tx, End::Failed(e.to_string())).await;
-            return Err(e);
+        let (stop, gone) = (self.half.stop.notified(), || lost("the peer is gone"));
+        if self.half.credit.is_closed() {
+            return Err(gone()); // failed while this send waited its turn
         }
-        let packed = self.core.out.pack(msg)?;
-        let n = permits(packed.cost());
-        let gone = |_| lost("the peer is gone");
-        let stream = self.half.credit.acquire_many(n).await.map_err(gone)?;
-        let link = self.core.credit.acquire_many(n).await.map_err(gone)?;
-        stream.forget();
-        link.forget();
-        self.core.out.data(self.id, seq, packed).await?;
+        let ready = async {
+            if let Err(e) = self.core.faults.gate(&self.name).await {
+                return Ok(Err(e));
+            }
+            let packed = self.core.out.pack(msg)?;
+            let n = permits(packed.cost());
+            self.half.credit.acquire_many(n).await.map_err(|_| gone())?.forget();
+            self.core.credit.acquire_many(n).await.map_err(|_| gone())?.forget();
+            Ok::<_, Error>(Ok(packed))
+        };
+        let packed = tokio::select! {
+            packed = ready => packed?,
+            () = stop => return Err(gone()),
+        };
+        if let Err(e) = &packed {
+            self.end(&mut tx, End::Failed(e.to_string())).await; // a cut fails the peer's reader too
+        }
+        self.core.out.data(self.id, seq, packed?).await?;
         *tx = Tx::Open(seq + 1);
         Ok(())
     }
@@ -337,7 +351,10 @@ impl Stream {
         self.end(&mut *self.half.tx.lock().await, End::Closed).await;
     }
 
+    /// Fails this side: a send still waiting for credit or on a hold fails at once.
     pub async fn fail(&self, reason: &str) {
+        self.half.credit.close();
+        self.half.stop.notify_waiters();
         let end = End::Failed(reason.to_owned());
         self.end(&mut *self.half.tx.lock().await, end).await;
     }

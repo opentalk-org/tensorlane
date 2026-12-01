@@ -177,3 +177,19 @@ def test_cells_committed_over_several_rounds_cover_their_fragment(p):
     assert p.run(*ys).wait(60).status == "succeeded"
     p.worker("nowhere", ops=["staggered"], hosts="no-such-node")
     assert p.run(*ys).wait(30).status == "succeeded"
+
+
+def slow_on_30(x: int, log: str) -> int:
+    note(log, str(x))
+    if x == 30:
+        time.sleep(0.6)  # past the 200 ms after which the rows behind it go to calls of their own
+    return x
+
+
+def test_a_slow_row_and_the_rows_it_hands_off_each_run_once(p, tmp_path):
+    log = tmp_path / "calls.log"
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(40)])
+    t["y"] = fg.op(slow_on_30)(t.x, str(log))
+    assert p.run(t).wait(30).status == "succeeded"
+    assert {x: n for x, n in counts(log).items() if n > 1} == {}, "a row's code runs once"
+    assert column(p, "SELECT y FROM t ORDER BY _pos") == list(range(40))

@@ -136,14 +136,24 @@ impl Moves {
 }
 
 /// The Lance file at `path` of `size` bytes (0: unknown, which costs a HEAD), opened for reading.
+/// One of at most `WHOLE` bytes is read whole in one GET: Lance would GET its tail, then each page.
 pub(crate) async fn open(store: &Store, path: &Path, size: u64) -> Result<FileReader> {
-    let lance = store.lance().clone();
+    let lance = match size {
+        1..=WHOLE => {
+            let (memory, lance) = memory();
+            memory.put(path, store.get(path, 0..size).await?.into()).await.map_err(store_error)?;
+            Arc::new(lance)
+        }
+        _ => store.lance().clone(),
+    };
     let config = SchedulerConfig::max_bandwidth(&lance);
     let (scheduler, size) = (ScanScheduler::new(lance, config), CachedFileSize::new(size));
     let file = scheduler.open_file(path, &size).await.ctx("read")?;
     let (options, cache) = (FileReaderOptions::default(), LanceCache::no_cache());
     FileReader::try_open(file, None, Arc::default(), &cache, options).await.ctx("read")
 }
+
+const WHOLE: u64 = 64 << 10;
 
 /// An immutable file a store keeps decoded (`Store::runs`).
 #[derive(Clone)]

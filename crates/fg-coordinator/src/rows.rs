@@ -154,10 +154,13 @@ impl crate::Shared {
         Ok(())
     }
 
-    /// Lease `g` committed the bundle pack it owed.
-    pub(crate) fn bundle_stored(&self, g: GenId) {
-        let mut carried = self.carried.lock().unwrap();
-        carried.iter_mut().filter(|c| c.3 == Pack::Owed(Some(g))).for_each(|c| c.3 = Pack::Stored);
+    /// Lease `g` committed the bundle pack it owed, `pack`, which holds the bundle alone: a rerun
+    /// finds it there with no store read.
+    pub(crate) fn bundle_stored(&self, g: GenId, pack: FileId) {
+        for c in self.carried.lock().unwrap().iter_mut().filter(|c| c.3 == Pack::Owed(Some(g))) {
+            c.3 = Pack::Stored;
+            self.remember_blob(&c.0, blob_at(Span { pack, off: 0, len: c.1.len() as u64 }));
+        }
     }
 }
 

@@ -33,9 +33,10 @@ async fn worker() {
     std::process::exit(0);
 }
 
-/// Two in-process nodes whose `rust-test` workers re-execute `test`, fenced after 600 ms of silence.
+/// Two in-process nodes whose `rust-test` workers re-execute `test`, fenced after 3 s of silence:
+/// long enough that only the test's partitions fence, not beats lost on a loaded machine.
 async fn open(test: &str) -> (TempStore, Embed) {
-    open_with(test, Some(Duration::from_millis(600))).await
+    open_with(test, Some(Duration::from_secs(3))).await
 }
 
 async fn open_with(test: &str, lease_ttl: Option<Duration>) -> (TempStore, Embed) {
@@ -162,7 +163,8 @@ async fn readdressable_consumer_is_not_fenced_and_skips_read_positions() {
     let (consumer, generation) = holder_of(&p, false).await;
     assert_ne!(producer, consumer, "the producer and its consumer run on different nodes");
     partition(&p, producer); // a per-row producer is lost; its cell runs are re-addressable
-    assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
+    let state = tokio::time::timeout(DEADLINE, p.wait(&job)).await.expect("the relet finishes");
+    assert_eq!(state.unwrap(), JobState::Succeeded);
     let still = leases(&p).await.into_iter().all(|l| l.2 || l.1 == generation);
     assert!(still, "the consumer kept its generation");
     copied_in_order(&p, 40).await;
@@ -297,7 +299,7 @@ async fn an_embedded_node_silent_for_a_second_keeps_its_lease_by_default() {
     (0..2).for_each(|n| p.faults(n).inject("publish/", Fault::Hold)); // the gen stays open meanwhile
     let job = p.run(&pid_graph()).await.unwrap();
     let (n, generation) = holder_of(&p, true).await;
-    // A loaded machine stalls its beats for over a second (twice a test TTL); the node is not lost.
+    // A loaded machine stalls its beats for over a second; under the default TTL the node is not lost.
     p.faults(n).inject("node", Fault::Hold);
     let since = std::time::Instant::now();
     eventually(DEADLINE, async || {

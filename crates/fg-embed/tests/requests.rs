@@ -44,15 +44,18 @@ fn graph(shape: &str) -> GraphSpec {
     }
     g
 }
-/// Requests, transactions and `M` (Link messages: Lease, Part, Ack, Notice, Fence) by kind.
-type Tally = ([u32; 6], [u64; 5]);
+/// Requests, transactions and `M` (Link messages: Lease, Part, Ack, Notice, Fence) by kind, and
+/// each request, for the owner of a row above its target.
+type Tally = ([u32; 6], [u64; 5], Vec<String>);
 fn tally(c: Counts) -> [u32; 6] {
     [c.get, c.put, c.head, c.list, c.delete, c.tx]
 }
 /// The state counted: store requests since the last take, catalog transactions, Link messages.
 fn state(s: &TempStore, db: &std::path::Path, p: &Embed) -> Tally {
-    let m = ["Lease", "Part", "Ack", "Notice", "Fence"].map(|k| p.links().sent(k));
-    (tally(Counts { tx: transactions(db), ..Counts::of(&s.faults.take_requests()) }), m)
+    let (m, r) =
+        (["Lease", "Part", "Ack", "Notice", "Fence"].map(|k| p.links().sent(k)), s.faults.take_requests());
+    let seen = r.iter().map(|r| format!("{:?} {} {:?}", r.op, r.path, r.range)).collect();
+    (tally(Counts { tx: transactions(db), ..Counts::of(&r) }), m, seen)
 }
 /// The SQLite catalog's write transactions so far.
 fn transactions(db: &std::path::Path) -> u32 {
@@ -78,7 +81,10 @@ const BEFORE_Y: &str = "open table.create run.submit run.cold run.first run.chai
 async fn local_requests_match_requests_md() {
     worker().await;
     let exe = std::env::current_exe().unwrap().display().to_string();
-    let argv = vec![exe, "--exact".into(), "local_requests_match_requests_md".into(), "--nocapture".into()];
+    // The worker is this test binary: its harness banner is not the fixture's, so it goes nowhere,
+    // or `fg.logs` would hold it.
+    let quiet = format!("exec {exe} --exact local_requests_match_requests_md --nocapture >/dev/null 2>&1");
+    let argv = vec!["/bin/sh".into(), "-c".into(), quiet];
     let (deadline, data, mut over) = (Duration::from_secs(10), "tables/1/data/", vec![]);
     for row in ROWS.split_whitespace() {
         let (s, append) = (TempStore::default(), Rpc::Append { table: "t".into() });
@@ -105,7 +111,7 @@ async fn local_requests_match_requests_md() {
         }
         let (mut before, mut after) = (state(&s, &db, &p), None);
         match row {
-            "open" => (before, after) = ((before.0.map(|_| 0), before.1), Some(opened)),
+            "open" => (before, after) = ((before.0.map(|_| 0), before.1, vec![]), Some(opened)),
             "table.create" => rpc(define("u"), rows(0..100)).await,
             "edit.append" => rpc(append, rows(100..101)).await,
             "edit.update" => rpc(Rpc::Update { table: "t".into(), id: "k5".into() }, rows(5..6)).await,
@@ -138,14 +144,14 @@ async fn local_requests_match_requests_md() {
             }
             _ => drop(run(&y).await),
         }
-        let (got, m) = after.unwrap_or_else(|| state(&s, &db, &p));
+        let (got, m, seen) = after.unwrap_or_else(|| state(&s, &db, &p));
         let kinds: Vec<u64> = m.iter().zip(before.1).map(|(a, b)| a - b).collect();
         let mut got = [&got[..], &[kinds.iter().sum::<u64>() as u32]].concat();
         got[5] -= before.0[5]; // requests are since the last take, transactions since the start
         let (id, want) = (format!("{row}.local"), target(&format!("{row}.local")));
         let text = format!("{id}: G P H L D tx M {got:?} (M {kinds:?}), target {want:?}");
         if got.iter().zip(&want).any(|(g, w)| g > w) {
-            over.push(text);
+            over.push(text + &seen.iter().map(|r| format!("\n      {r}")).collect::<String>());
         } else if got != want {
             eprintln!("below target: {text}");
         }

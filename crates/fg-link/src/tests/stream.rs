@@ -78,3 +78,23 @@ async fn close_and_error_reach_the_peer() {
     assert!(stuck.await.is_err() && error(&held).await.contains("link"));
     assert!(b.accept().await.is_none());
 }
+#[tokio::test]
+async fn failing_a_stream_ends_a_send_waiting_on_a_silent_peer() {
+    let faults = Faults::default();
+    let (a, _b) = pair(Carrier::Mem(faults.clone())).await.unwrap();
+    // A peer gone silent: one send waits on a hold, another for credit it never grants back.
+    let (held, starved) = (Arc::new(a.open("h").await.unwrap()), Arc::new(a.open("s").await.unwrap()));
+    faults.inject("h", Fault::Hold);
+    let big = batch(0..4 << 20);
+    starved.send(big.clone()).await.unwrap();
+    let sends = [(held.clone(), batch([1])), (starved.clone(), big)]
+        .map(|(s, m)| tokio::spawn(async move { s.send(m).await }));
+    fg_testkit::eventually(std::time::Duration::from_secs(5), async || faults.held("h") == 1).await;
+    for s in [held, starved] {
+        let fail = tokio::time::timeout(std::time::Duration::from_secs(5), s.fail("fenced"));
+        fail.await.expect("the fail does not wait behind the send");
+    }
+    for send in sends {
+        assert!(send.await.unwrap().is_err(), "the waiting send fails at once");
+    }
+}

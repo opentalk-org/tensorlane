@@ -190,3 +190,15 @@ async fn hits_reference_their_values_in_any_tables_run() -> Result<()> {
     assert_eq!(files, [Some(31), Some(20)], "a hit key stays served by the run that holds its value");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_small_file_of_known_size_is_read_whole_in_one_get() -> Result<()> {
+    let e = Env::new().await?;
+    let f = e.cells(20, 1, &(0..500).collect::<Vec<u32>>(), &[]).await?; // over 4 KiB, under 64 KiB
+    e.0.faults.take_requests();
+    let all = lance_io::ReadBatchParams::RangeFull;
+    assert_eq!(crate::tables::read_file(&e.1, &f.path, f.size, all).await?.num_rows(), 500);
+    let gets: Vec<_> = e.0.faults.take_requests().into_iter().map(|r| r.range).collect();
+    assert_eq!(gets, [0..f.size], "Lance alone GETs the tail, then each column's pages");
+    Ok(())
+}

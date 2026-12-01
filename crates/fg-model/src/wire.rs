@@ -93,6 +93,9 @@ pub enum Msg {
     Ids(Ids),
     /// On `node`: run `fg cache gc` (temp dirs, env dirs and bundles nothing holds).
     Gc,
+    /// Worker to node, in a call of several rows: the rows from this one on are not the call's,
+    /// the worker never starts them (it gave them up behind a slow row).
+    Gave(u64),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

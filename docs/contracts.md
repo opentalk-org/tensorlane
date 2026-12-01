@@ -46,7 +46,7 @@ Every stream is bidirectional: the opener's messages are marked →, the peer's 
 | `publish/<gen>/<table>` | node or writing client, coordinator | → `Part`*, `Landed`*; ← `Ack`*, `Refused` | M1 (`Landed` M3) |
 | `edge/<writer gen>/<table>/<follower gen>` | writer (node or client), follower's node (O-D5) | → `Push`, `Rows`*, `Void`*, `Mark`*; ← nothing (credit only) | M2 (M1: in-process) |
 | `feed/<producer gen>/<table>/<consumer gen>` | consumer after a relet, producer's node | → `Feed`; ← `Rows`, `Void`, `Mark` (replay from `after`) | M2 |
-| `call/<node-local n>` | node, worker | → `Init`* (instances the process lacks, body: init row), then `Call` or `ActorCall`*, `Input`*, `Device`*; ← `Batch`/`Yield`/`Checkpoint`/`Return`/`Pass`/`Stats`/`Device`* then `Mark::End`, or `Error` | M1 |
+| `call/<node-local n>` | node, worker | → `Init`* (instances the process lacks, body: init row), then `Call` or `ActorCall`*, `Input`*, `Device`*; ← `Batch`/`Yield`/`Checkpoint`/`Return`/`Pass`/`Gave`/`Stats`/`Device`* then `Mark::End`, or `Error` | M1 |
 | `blob/<n>` | client/worker, node | → `BlobGet`/`BlobPut` (+ `Batch`*); ← `BlobInfo`, `Batch`*, `Mark::End` | M2 |
 | `actor/<name>/<seq>/<ticket>` | client, node (relay: coordinator) | → `ActorCall` (body); ← `Batch` or `Error`. `ticket` is `ActorRoute.ticket`; the node refuses a stream whose ticket is not its actor lease's `Region.session` | M4 |
 
@@ -74,6 +74,7 @@ pub enum Msg {
     Push(Push), Followers(Followers),                             // [add] M2 O-D5 peer-to-peer rows
     Landed(Landed),                                               // [add] M3 O-R9
     Ids(Ids),                                                     // [add] M1 body: sorted `_id` hashes of part `seq`
+    Gave(u64),                                                    // [add] M3 worker → node: rows from this one on left the call
 }
 pub enum Mark { Advanced(Pos), End, Settled(u64), Hits(Hits) } // [have]; Hits: §8.34
 pub struct DeviceRef { id: u64, device: [u8; 16], handle: Vec<u8>, offset: u64, len: u64,
@@ -289,7 +290,7 @@ pub struct ActorCall { seq: u64, method: String }       // [add] M4 body: args
 | A generator's or reduce's return value | `Return` |
 | Stream params | read with `Pass` / `Input` |
 
-`Stats` comes last, before `Mark::End`.
+`Stats` comes last, before `Mark::End`. In a call of several rows (parents) a row running past 200 ms makes the worker give up the rows after it, which it never starts: `Gave(k)`, sent once; the node calls rows `k..` elsewhere and the call's reply covers rows `..k`. The node never hands a row on its own, so each row runs once.
 
 **Process contract.** Environment `FG_WORKER_LINK` `[have]`; `count=N` ranks add `RANK`, `WORLD_SIZE`, `LOCAL_RANK`, `PEERS`, `MASTER_ADDR`, `MASTER_PORT` (M4). Capture marks `\x1ffg <call_key> start|end\n` on fds 1 and 2 `[have]` attribute log lines (fg.logs, M3). Seeds from `Call.seed` / `Init.seed` (§6) `[have]`.
 
@@ -755,7 +756,7 @@ Every mechanism of core-model §1.1 has one owner. The files are in §7.1.
 38. (M4) A value reading no table (`fg.op(const)(n)`) runs in its op's hidden table `_<op_key>`, created on first use like an unnamed source op's (`jobs::targets`, `options::output`); it was refused as `reads no table`. The worker answers a call of constants only with `Return` (its value), as a stream call's (`worker._call`).
 39. (M4) A named view read by an op enters the graph with its SQL (`ir.table`), as a writer's table enters with its writer: an unrun view read in a job (a loop closed through SQL) is defined by that job instead of failing `the lease has no head of <view>`.
 40. (M4) `keep=` reaches by=, rank-group and loop chains: a kept call key counts as stored when its buckets' or ranks' chains are (`calls::calls`), and a returned loop or stream counts as unchanged under a kept op key (`options::unchanged`).
-41. (M4) A chain's yields of one round go to one fragment per table (`Publisher::append`, written at publish; `Loc` = that file and the running row), not a file per yield: `by=` buckets and a loop's back-and-forth share it. Other row writers keep a fragment per call (`Publisher::rows`). The dead R26 loop-chain module (fg-node `loops.rs`) is deleted: a loop runs as its members' chains in one lease (#37).
+41. (M4) A chain's yields of one round go to one fragment per chain and table (`Publisher::append`, written at publish; `Loc` = that file and the running row), not a file per yield. A fragment stays in `_pos` order: rows join the open fragment whose last row is the highest below their first, else open another, so `by=` buckets, whose positions interleave, take a fragment each, and a loop's back-and-forth shares one. Other row writers keep a fragment per call (`Publisher::rows`). The dead R26 loop-chain module (fg-node `loops.rs`) is deleted: a loop runs as its members' chains in one lease (#37).
 42. (M4) A `by=` input's end reaches every bucket with stored links, not only those that got rows: a group that left the input restarts and voids its rows.
 43. (M4) A driver takes a table from the feed only when no driver of the lease routes it to it (`feed::routed`, one rule for which inputs the feed reads and which feed events a driver gets): a loop member never takes the feed's scan of a sibling's table.
 44. (M4) A loop component's lease takes its column target's table as the lease table (its Cell computes there), and a loop member takes a sibling's table from the sibling alone: never a column's rows of it again. A round of several tables seals and starts every table's PUT before waiting on any.

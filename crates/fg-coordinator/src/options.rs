@@ -6,6 +6,7 @@
 use crate::jobs::{ControlError, Target};
 use arrow_array::{RecordBatch, cast::AsArray};
 use fg_logic::ir::{GraphSpec, Name, Node, OpSpec};
+use fg_logic::keys;
 use fg_model::fleet::ValueRow;
 use fg_model::ids::{FileId, JobId, Key, TableId};
 use fg_model::lease::LeaseOptions;
@@ -86,18 +87,14 @@ async fn slices(
     Ok(out)
 }
 
-/// The columns `names` write, each recipe as read (K19 `recipe_at`): with the streams it reads at
-/// their planned heads; none while one is not stored.
+/// `columns_of`, each recipe as read at the planned heads (K19 `recipe_at`); none while a stream is unstored.
 fn read_at(plan: &crate::facts::Plan, names: &[Name]) -> Option<Vec<(String, Key)>> {
     let read = |((c, r), n): ((String, Key), &Name)| {
-        let streams = fg_logic::keys::streams_at(plan.graph.nodes[n].params().values(), heads(plan))?;
-        Some((c, fg_logic::keys::recipe_at(r, &streams)))
+        let streams =
+            keys::streams_at(plan.graph.nodes[n].params().values(), |t| plan.heads.get(t).copied())?;
+        Some((c, keys::recipe_at(r, &streams)))
     };
     crate::facts::columns_of(&plan.graph, names)?.into_iter().zip(names).map(read).collect()
-}
-
-fn heads(plan: &crate::facts::Plan) -> impl Fn(&str) -> Option<(TableId, u64)> + '_ {
-    |t| plan.heads.get(t).map(|h| (h.0, h.1.unwrap_or(0)))
 }
 
 /// The coverage rows of what a 1→N lease expanded whole.
@@ -163,12 +160,9 @@ pub(crate) async fn unchanged(
         let Some(&(_, lance)) = lance.first() else { return Ok(false) };
         let kept = catalog.keeps(op.op_key).await?;
         let binding = fg_logic::keys::binding(params.values());
-        let Some(streams) = fg_logic::keys::streams_at(params.values(), heads(plan)) else {
-            return Ok(false);
-        };
-        let recipe = |k: &Key| {
-            fg_logic::keys::recipe_at(fg_logic::keys::recipe_key(k, &constants.0, &binding), &streams)
-        };
+        let streams = keys::streams_at(params.values(), |t| plan.heads.get(t).copied());
+        let Some(streams) = streams else { return Ok(false) };
+        let recipe = |k: &Key| keys::recipe_at(keys::recipe_key(k, &constants.0, &binding), &streams);
         let accepted: Vec<Key> = std::iter::once(&op.op_key).chain(&kept).map(recipe).collect();
         let (coverage, at) = (catalog.coverage(input).await?, format!("v{lance}"));
         let done = |f: &FileId| {

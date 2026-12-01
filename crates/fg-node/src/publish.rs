@@ -50,8 +50,8 @@ pub struct Publisher {
     pub(crate) probe: Option<crate::sink::Probe>,
     pub(crate) next: Part,
     writing: Vec<(FileId, tokio::task::JoinHandle<Result<Entry>>)>,
-    /// The round's one fragment of chain yields (`append`): its id, rows so far and batches.
-    open: Option<(FileId, u32, Vec<RecordBatch>)>,
+    /// The round's open fragments of chain yields (`append`), each in `_pos` order: id, rows, batches.
+    open: Vec<(FileId, u32, Vec<RecordBatch>)>,
     /// The part's `_id` hashes with their rows, and its fragments' batches to name a duplicate.
     ids: (Vec<crate::sink::Id>, Vec<(FileId, RecordBatch)>),
     held: Vec<Held>,
@@ -142,7 +142,7 @@ impl Publisher {
     /// The files the next part provides: a sibling part of the same publish depends on them.
     pub fn provides(&self) -> Vec<FileId> {
         let files = self.next.files.iter().map(|f| f.id).chain(self.writing.iter().map(|w| w.0));
-        let files = files.chain(self.open.as_ref().map(|o| o.0));
+        let files = files.chain(self.open.iter().map(|o| o.0));
         self.next.cells.iter().map(|c| c.id).chain(files).collect()
     }
 
@@ -158,7 +158,7 @@ impl Publisher {
             p.links.is_empty() && p.chains.is_empty() && p.parents.is_empty() && p.values.is_empty();
         let files = p.cells.is_empty() && p.files.is_empty() && p.packs.is_empty() && p.voids.is_empty();
         let own =
-            self.errors.is_empty() && self.read.is_empty() && self.writing.is_empty() && self.open.is_none();
+            self.errors.is_empty() && self.read.is_empty() && self.writing.is_empty() && self.open.is_empty();
         records && files && own && p.expanded.is_empty() && p.errors.is_empty()
     }
 
@@ -177,10 +177,10 @@ impl Publisher {
     /// window is full, the pending part is sent first, asking for a round now (which seals the
     /// open fragment); when the id block is used up, so is it.
     async fn room(&mut self, bytes: u64) -> Result<FileId> {
-        Ok(self.space(bytes, false).await?.expect("an id"))
+        Ok(self.space(bytes, None).await?.expect("an id"))
     }
 
-    async fn space(&mut self, bytes: u64, joins: bool) -> Result<Option<FileId>> {
+    async fn space(&mut self, bytes: u64, joins: Option<&Option<Pos>>) -> Result<Option<FileId>> {
         let (outbox, ids) = (self.outbox.clone(), self.outbox.clone());
         let held = match self.outbox.try_hold(bytes) {
             Some(held) => held,
@@ -190,7 +190,7 @@ impl Publisher {
             }
         };
         self.held.push(held);
-        if joins && self.open.is_some() {
+        if joins.is_some_and(|first| self.fit(first).is_some()) {
             return Ok(None);
         }
         match self.outbox.try_id() {
@@ -210,28 +210,42 @@ impl Publisher {
         Ok(id)
     }
 
-    /// Appends a chain's yielded `rows` to the round's one open fragment, which `publish` writes:
-    /// one PUT per table and round, not per yield. Where they land: the file and its first row.
+    /// Appends a chain's yielded `rows` to an open fragment of the round, which `publish` writes:
+    /// one PUT per chain, table and round, not per yield. A fragment stays in `_pos` order, so rows
+    /// go to the one whose last row is the highest below their first (by= buckets interleave), or
+    /// open another. Where they land: the file and its first row.
     pub async fn append(&mut self, store: &Store, rows: &RecordBatch) -> Result<(FileId, u32)> {
         let rows = crate::stored::cast_up(&mut self.types, rows)?;
         self.store.get_or_insert_with(|| store.clone()); // `recast` reads its files back
-        let last = self.open.as_ref().map(|o| &o.2[0]).or(self.ids.1.last().map(|i| &i.1));
+        let last = self.open.first().map(|o| &o.2[0]).or(self.ids.1.last().map(|i| &i.1));
         if last.is_some_and(|b| b.schema() != rows.schema()) {
             self.publish_all(Round::Now).await?; // one type per part: the round widens between them
         }
-        if let Some(id) = self.space(rows.get_array_memory_size() as u64, true).await? {
-            self.open = Some((id, 0, vec![]));
-        }
-        let open = self.open.as_mut().expect("opened");
+        let first = pos_at(&rows, false);
+        let i = match self.space(rows.get_array_memory_size() as u64, Some(&first)).await? {
+            Some(id) => (self.open.push((id, 0, vec![])), self.open.len() - 1).1,
+            None => self.fit(&first).expect("fits"),
+        };
+        let open = &mut self.open[i];
         let first = open.1;
         open.1 += rows.num_rows() as u32;
         open.2.push(rows);
         Ok((open.0, first))
     }
 
-    /// Writes the open fragment (`append`), `_id` run in the tail, hashes to the part's `Ids`.
+    /// The open fragment rows starting at `first` keep in `_pos` order (`append`).
+    fn fit(&self, first: &Option<Pos>) -> Option<usize> {
+        let last = |o: &(FileId, u32, Vec<RecordBatch>)| o.2.last().and_then(|b| pos_at(b, true));
+        let fits = self.open.iter().map(last).enumerate().filter(|(_, l)| first.is_none() || l < first);
+        fits.max_by(|a, b| a.1.cmp(&b.1)).map(|(i, _)| i)
+    }
+
+    /// Writes the open fragments (`append`), `_id` run in the tail, hashes to the part's `Ids`.
     pub(crate) fn seal(&mut self) -> Result<()> {
-        let Some((id, _, batches)) = self.open.take() else { return Ok(()) };
+        std::mem::take(&mut self.open).into_iter().try_for_each(|(id, _, batches)| self.sealed(id, batches))
+    }
+
+    fn sealed(&mut self, id: FileId, batches: Vec<RecordBatch>) -> Result<()> {
         let rows = lance::deps::datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
         let (store, t, index) =
             (self.store.clone().expect("`append` keeps it"), self.table, self.index.clone());
@@ -337,14 +351,8 @@ impl Publisher {
         if let Some(probe) = &mut self.probe {
             probe.hits(&self.ids, &part.voids).await?;
         }
-        let ids = match self.ids.0.is_empty() {
-            true => None,
-            false => Some(Ids {
-                seq: self.seq,
-                probed: self.probed,
-                body: crate::sink::ids(std::mem::take(&mut self.ids))?,
-            }),
-        };
+        let body = (!self.ids.0.is_empty()).then(|| crate::sink::ids(std::mem::take(&mut self.ids)));
+        let ids = body.transpose()?.map(|body| Ids { seq: self.seq, probed: self.probed, body });
         self.outbox.sent(self.seq, std::mem::take(&mut self.held));
         self.landing.iter_mut().filter(|l| l.0 == 0).for_each(|l| l.0 = self.seq);
         let landing = self.landing.iter().filter(|l| l.0 == self.seq).cloned().collect();
@@ -379,3 +387,10 @@ use packs::{Put, data_file};
 #[cfg(test)]
 #[path = "tests/publish.rs"]
 mod tests;
+
+/// `rows`' first or last `_pos`; none without one.
+fn pos_at(rows: &RecordBatch, last: bool) -> Option<Pos> {
+    let i = if last { rows.num_rows().checked_sub(1)? } else { (rows.num_rows() > 0).then_some(0)? };
+    let list = rows.column_by_name("_pos")?.as_any().downcast_ref::<arrow_array::ListArray>()?;
+    Pos::from_arrow(&list.slice(i, 1)).ok()?.pop()
+}

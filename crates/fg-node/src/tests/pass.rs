@@ -21,7 +21,7 @@ async fn second_passes_and_restarts_past_the_hold_read_the_store_again() {
     let s = run(&Arc::new(Worker(Mutex::default(), Some(9), 1, true)), Start::default(), 1, (1, HOLD, false))
         .await;
     assert_eq!(ys(&s), [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6].map(|x| 10 * x), "pass 1 from the store");
-    assert!(s.outs("Chain")[0].contains("Returned"));
+    assert!(s.outs("Chain").last().unwrap().contains("Returned"));
     // Holding nothing, the restart after link 0 reads rows 3.. from the store, and live rows it
     // already sent are not sent twice.
     let w = Arc::new(Worker(Mutex::default(), Some(3), 1, false));
@@ -55,7 +55,7 @@ async fn unreported_live_rows_keep_only_their_hashes() {
         tokio::task::yield_now().await;
         r.replies(s, None).await.unwrap();
     }
-    assert!(s.outs("Chain")[0].contains("Returned"));
+    assert!(s.outs("Chain").last().unwrap().contains("Returned"));
     assert_eq!(
         w.1.load(std::sync::atomic::Ordering::SeqCst),
         0,
@@ -82,7 +82,7 @@ async fn unreported_reads_past_the_hold_are_hashed_from_the_store() {
             tokio::task::yield_now().await;
             r.replies(s, None).await.unwrap();
         }
-        assert!(s.outs("Chain")[0].contains("Returned"));
+        assert!(s.outs("Chain").last().unwrap().contains("Returned"));
         seen.push((s.links()[0].input_digest, w.1.load(std::sync::atomic::Ordering::SeqCst)));
     }
     assert_eq!(seen[0].0, seen[1].0, "the same input digest");

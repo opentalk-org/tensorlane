@@ -320,7 +320,8 @@ async fn many_parents_share_calls_and_each_keeps_its_children_order_and_retry() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_parent_hands_the_parents_after_it_to_calls_of_their_own() {
-    // One call over parents x = 1, 2, 3; parent 2 holds until `go`, so parent 3 goes alone.
+    // One call over parents x = 1, 2, 3; parent 2 holds until `go`, and the worker gives up
+    // parent 3 (`Gave`), so parent 3 goes alone.
     let (node, w) = pair(Carrier::Mem(Faults::default())).await.unwrap();
     let (go, seen) = (Arc::new(tokio::sync::Notify::new()), mpsc::unbounded_channel());
     let (gate, tell) = (go.clone(), seen.0);
@@ -333,10 +334,14 @@ async fn a_slow_parent_hands_the_parents_after_it_to_calls_of_their_own() {
                 tell.send(xs.clone()).unwrap();
                 for (row, x) in xs.into_iter().enumerate() {
                     if x == 2 {
+                        drop(s.send(Msg::Gave(row as u64 + 1)).await);
                         gate.notified().await;
                     }
                     let body = n(1);
                     drop(s.send(Msg::Yield(Yield { row: row as u32, read: vec![], body })).await);
+                    if x == 2 {
+                        break;
+                    }
                 }
                 drop(s.send(Msg::Mark(Mark::End)).await);
             });

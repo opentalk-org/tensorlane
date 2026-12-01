@@ -135,8 +135,10 @@ fn chain_calls_key_by_their_streams_and_constants() {
     let (name, memory, hosts, env) = (String::new(), String::new(), vec![], None);
     let w = fg_model::rpc::WorkerDef { name, ops, env, cpu: 1.0, gpu: 0.0, memory, count: 2, hosts };
     (lease.env.workers, ir.run) = (vec![w], vec![rows]);
+    lease.heads.push(("out".into(), TableId(2), None));
     let [(spec, key, Split::Ranks(2), _)] = &calls(&lease, &ir).unwrap()[..] else { panic!("2 ranks") };
     assert_eq!((*key, spec.kind), (fg_logic::keys::group_key(&call, 2), ChainKind::Group));
+    assert_eq!(spec.value.as_deref(), Some("out"), "a group's return (rank 0's) is its table's .result");
     // `keep=` old code: the group continues under the old key its ranks' chains are stored by.
     let old = fg_logic::keys::cell_key(&Key([5; 16]), &[4; 16], &[stream_key]);
     let rank1 = fg_logic::keys::bucket_key(&fg_logic::keys::group_key(&old, 2), 1);

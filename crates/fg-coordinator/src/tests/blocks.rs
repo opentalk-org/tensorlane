@@ -104,7 +104,19 @@ async fn a_run_bundle_no_pack_holds_is_put_by_the_lease_it_rides_not_by_the_run(
     );
     c.0.fleet.lock().unwrap().leases.insert(GenId(1), crate::leases::Held { node: 1, stream: None, lease });
     assert!(matches!(c.0.carried(&hash, 1, GenId(4), false), Some(Carried::Read(_))), "no location yet");
-    c.0.bundle_stored(GenId(1));
+    c.0.bundle_stored(GenId(1), fg_model::ids::FileId(9));
+    store.faults.take_requests();
+    let at = fg_model::formats::blob_at(fg_model::formats::Span {
+        pack: fg_model::ids::FileId(9),
+        off: 0,
+        len: 10,
+    });
+    assert_eq!(
+        c.0.blob_at(&hash).await.unwrap(),
+        Some(at),
+        "a stored bundle is found where its lease put it"
+    );
+    assert!(store.faults.take_requests().is_empty(), "with no store read");
     assert!(matches!(c.0.carried(&hash, 2, GenId(2), true), Some(Carried::Read(_))), "stored: read only");
     assert!(c.0.carried(&hash, 2, GenId(3), true).is_none(), "located: once per node");
 }

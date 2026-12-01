@@ -146,9 +146,9 @@ impl Parent {
 
 /// Calls a group of parents in one worker call, as many as `limit` says (it grows while calls are
 /// quick and shrinks when slow). The worker runs them one by one, each seeded from its call key,
-/// and tags each yield with its parent; a parent ends when the next one starts. A parent running
-/// past `SLOW` hands the parents after it, not started yet, to calls of their own, so a slow or
-/// endless parent holds back no other. If the call fails, the parents it had not ended go again
+/// and tags each yield with its parent; a parent ends when the next one starts. The parents the
+/// worker gave up behind a slow one (`Msg::Gave`) go to calls of their own, so a slow or endless
+/// parent holds back no other. If the call fails, the parents it had not ended go again
 /// alone, as halves would each wait out a failure again; a call of several parents costs no
 /// parent an attempt.
 pub(crate) async fn group(parents: &Parents, mut group: Vec<Parent>, limit: &batcher::Limit) -> Result<()> {
@@ -246,7 +246,6 @@ async fn call_of(
         Err(Error::Oom(m)) => return Ok(Some((0, Fault::Oom(Oom::Killed, m)))),
         Err(e) => return Ok(Some((0, Fault::Lost(e.to_string())))),
     };
-    run.inspect(|r| r.started());
     let (mut at, mut listed) = (0, 0); // the parent running; values of a function's call so far
     let ours = |row: usize| run.is_none_or(|r| r.claim(row));
     let ended = |group: &mut Vec<Parent>| group.truncate(run.map_or(group.len(), Running::end));
@@ -292,6 +291,7 @@ async fn call_of(
                 listed += b.num_rows();
             }
             Ok(Ok(Some(Msg::Stats(s)))) => *stats = Some(s),
+            Ok(Ok(Some(Msg::Gave(k)))) => drop(run.map(|r| r.gave(k as usize))),
             Ok(Ok(Some(_))) => continue,
         }
     };

@@ -76,6 +76,18 @@ pub fn closure(intake: &Intake, flight: &Flight) -> Vec<(StreamId, usize)> {
         .collect();
     let met = |d: &FileId| !flight.files.contains(d) && !uploading.contains(d) && intake.is_committed(*d);
     let take = commit::closure(&slices, met);
+    for ((id, parts), n) in streams.iter().zip(&take) {
+        if *n < parts.len() {
+            let unmet: Vec<_> = parts[*n].deps.iter().filter(|d| !met(d)).collect();
+            eprintln!(
+                "PROBE cut {id:?} at {n}/{} unmet {unmet:?} flight {} upl {} committed {}",
+                parts.len(),
+                unmet.iter().any(|d| flight.files.contains(d)),
+                unmet.iter().any(|d| uploading.contains(d)),
+                unmet.iter().all(|d| intake.is_committed(**d))
+            );
+        }
+    }
     streams.into_iter().zip(take).filter(|(_, n)| *n > 0).map(|((id, _), n)| (id, n)).collect()
 }
 
@@ -147,6 +159,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         return s.relet_ready(n).await;
     }
     let settle: Vec<StreamId> = taken.iter().map(|(id, _)| *id).collect();
+    eprintln!("PROBE r{n} took {settle:?}");
     let in_flight: Vec<(TableId, Vec<FileId>)> =
         taken.iter().map(|(id, ps)| (id.1, ps.iter().flat_map(|p| provides(&p.part)).collect())).collect();
     let jobs: HashMap<StreamId, JobId> = {
@@ -159,6 +172,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     let held: BTreeSet<TableId> = taken.iter().map(|(id, _)| id.1).collect();
     let own: Vec<TableId> = held.iter().copied().filter(|t| !tickets.has(*t)).collect();
     let mut guards: BTreeMap<TableId, _> = own.iter().copied().zip(s.locks.lock(own.clone()).await).collect();
+    eprintln!("PROBE r{n} locked");
     let facts = async {
         Ok::<_, fg_model::Error>((
             validate::hits(&s.store, &s.catalog, &taken).await?.0,
@@ -222,6 +236,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         }
         s.facts.forget(*t);
     }
+    eprintln!("PROBE r{n} committed {}", result.is_ok());
     drop(guards);
     {
         let mut flight = s.flight.lock().unwrap();
@@ -242,6 +257,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         Ok(heads) => {
             let advanced: BTreeSet<TableId> = heads.keys().copied().collect();
             committed(s, &kept, &jobs, heads).await;
+            eprintln!("PROBE r{n} acked");
             s.links.finish(std::mem::take(&mut tickets), true);
             s.maintain(advanced.into_iter().chain(s.due()).collect()).await;
             // Streams skipped while their tables were in flight, and deferred parts, get the next round.
@@ -269,6 +285,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         let mut intake = s.intake.lock().unwrap();
         settle.into_iter().for_each(|id| intake.settle(id));
     }
+    eprintln!("PROBE r{n} settled");
     s.end_drained().await;
     s.relet_ready(n).await;
 }
@@ -349,8 +366,8 @@ async fn commit_parts(
     let round = crate::pipeline::commit(s, round, staged, (tickets, bases), guards).await?;
     s.recorded(ending);
     kept.iter()
-        .filter(|(_, ps)| ps.iter().any(|p| p.part.bundle.is_some()))
-        .for_each(|(id, _)| s.bundle_stored(id.0));
+        .flat_map(|(id, ps)| ps.iter().filter_map(|p| Some((id.0, p.part.bundle?))))
+        .for_each(|(g, pack)| s.bundle_stored(g, pack));
     s.catalog.put(&coverage).await?;
     s.round.fetch_max(round, std::sync::atomic::Ordering::Relaxed);
     let mut heads = BTreeMap::new();
@@ -389,7 +406,9 @@ async fn committed(
             false => 0..0,
         };
         // A node gone before its ack learns the committed seq on resend.
+        eprintln!("PROBE ack {g:?} {t:?}");
         s.ack(g, t, ack.seq, ids).await;
+        eprintln!("PROBE ack sent {g:?} {t:?}");
     }
     s.notify_round(heads, streams.into_iter().flatten().collect()).await;
     s.end_drained().await;

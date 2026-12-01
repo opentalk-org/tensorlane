@@ -261,11 +261,14 @@ impl Node {
         sink.supersede(&lease.state.stale);
         let control = tokio::spawn(answer(control, at.0, queue, replies, (followers, notices)));
         let done = drive(drivers, feed, sink, (&outbox, self.deadline)).await;
+        eprintln!("PROBE node {:?} drive done ok {}", at.0, done.is_ok());
         control.abort();
         for push in pushes {
             drop(push.await);
         }
+        eprintln!("PROBE node {:?} pushes done", at.0);
         self.procs.reap().await;
+        eprintln!("PROBE node {:?} reaped", at.0);
         done
     }
 }
@@ -306,6 +309,7 @@ async fn stages(
     let wake = Arc::new(tokio::sync::Notify::new());
     let woken: Vec<usize> = (0..drivers.len()).filter(|&i| drivers[i].wake_on(wake.clone())).collect();
     wake.notify_one(); // a first round at once: a call that yields before input (a loop member's) starts
+    let mut last = String::new();
     while finished.contains(&false) {
         let waiting = std::time::Instant::now();
         tokio::select! {
@@ -347,8 +351,21 @@ async fn stages(
                 crate::feed::route(drivers, &reads, sink, i).await?;
             }
         }
+        let state = format!(
+            "open {open} finished {finished:?} idle {:?} done {:?} waits {:?}",
+            drivers.iter().map(|d| d.idle()).collect::<Vec<_>>(),
+            drivers.iter().map(|d| d.done()).collect::<Vec<_>>(),
+            (0..drivers.len()).map(|i| waits(i, &finished, &reads)).collect::<Vec<_>>()
+        );
+        if state != last {
+            eprintln!("PROBE stages {:?} {state}", sink.out.0);
+            last = state;
+        }
     }
-    sink.settle_all().await
+    eprintln!("PROBE stages {:?} settling", sink.out.0);
+    let r = sink.settle_all().await;
+    eprintln!("PROBE stages {:?} settled {}", sink.out.0, r.is_ok());
+    r
 }
 
 pub(crate) use crate::sink::Sink;

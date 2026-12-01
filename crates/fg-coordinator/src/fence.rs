@@ -94,6 +94,7 @@ impl Shared {
     /// Fences one gen once; later calls do nothing.
     async fn fence_one(&self, g: GenId, why: Why) {
         let Some(received) = self.intake.lock().unwrap().fence(g) else { return };
+        eprintln!("PROBE fence {g:?} {why:?}");
         let fence = message(g, why, received);
         // Its in-flight steal is cancelled: an answer is ignored, and the relet takes the whole region.
         // It is never asked again: a silent node's stream would hold the ask, and the release after it.
@@ -101,13 +102,16 @@ impl Shared {
             ask.abort();
         }
         // Its readers drop its edges (core-model §3.5.5), so a partitioned zombie never holds them;
-        // they are read now, before a relet may release the gen.
+        // they and its streams are read now, before a relet may release the gen.
         let writes = self.fleet.lock().unwrap().leases.get(&g).map(|h| facts::writes(&h.lease));
         let readers = self.readers(&writes.unwrap_or_default());
+        let streams = if why == Why::Lost { self.streams_of(g) } else { vec![] };
+        eprintln!("PROBE fence {g:?} readers {}", readers.len());
         if why == Why::Lost {
             let at = self.started.load(std::sync::atomic::Ordering::Relaxed);
             self.fleet.lock().unwrap().relets.push((g, at));
         }
+        eprintln!("PROBE fence {g:?} sending");
         if let Some(stream) = self.lease_stream(g) {
             // A silent node may hold no credit: the notice carries the fence too.
             let send = stream.send(Msg::Fence(fence.clone()));
@@ -115,6 +119,12 @@ impl Shared {
         }
         for reader in readers {
             let _ = tokio::time::timeout(self.config.beat, reader.send(Msg::Fence(fence.clone()))).await;
+        }
+        // Sends its silent node holds (an ack, followers, a writer's end) fail now, not never.
+        for s in streams {
+            eprintln!("PROBE failing {}", s.name());
+            s.fail("its generation is fenced").await;
+            eprintln!("PROBE failed {}", s.name());
         }
         self.notify(Notice { fences: vec![fence], ..Notice::default() });
     }
