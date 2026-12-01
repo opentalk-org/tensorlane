@@ -1502,7 +1502,7 @@ Opt-in (`benches/speed`), run on a quiet machine. Each check prints its percenta
 - `speed_source_memory_bounded` — source op: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
 - `speed_source_copies` — source op: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
 - `speed_source_150ms` — source op across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
-- `speed_actor_throughput` — actor calls: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_actor_throughput` — actor calls of a running session (one call answered before the timing starts): rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
 - `speed_actor_memory_bounded` — actor calls: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
 - `speed_actor_copies` — actor calls: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
 - `speed_actor_150ms` — actor calls across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.

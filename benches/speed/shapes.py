@@ -123,6 +123,7 @@ def define(shape: str, p, n: int, tmp: Path):
     run = lambda *targets: lambda: p.run(*targets).wait()
     if shape == "actor":
         a = p.actor("acc", fg.op(Acc))
+        a.add(0).result()  # calls/s of a running session; starting one is `first_row_cold`'s
         return lambda: [c.result() for c in list(map(a.add, [1] * n))]
     if shape == "follow":
         t["y"] = fg.op(one)(t.x)
