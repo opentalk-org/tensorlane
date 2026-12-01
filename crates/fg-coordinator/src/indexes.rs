@@ -284,10 +284,11 @@ impl Shared {
         done
     }
 
-    /// Whether a follow lease, on node `on` when named, reads table `t`.
+    /// Whether a lease, on node `on` when named, reads table `t` live: it follows, or lists `t`.
     pub(crate) fn follows(&self, t: TableId, on: Option<u64>) -> bool {
         let fleet = self.fleet.lock().unwrap();
-        let on = |h: &&crate::leases::Held| h.lease.options.follow && on.is_none_or(|n| h.node == n);
+        let live = |h: &crate::leases::Held| h.lease.options.follow || h.lease.options.live.contains(&t);
+        let on = |h: &&crate::leases::Held| live(h) && on.is_none_or(|n| h.node == n);
         fleet.leases.values().filter(on).any(|h| h.lease.heads.iter().any(|i| i.1 == t))
     }
 }

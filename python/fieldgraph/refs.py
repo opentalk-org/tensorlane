@@ -136,14 +136,8 @@ class Table(_Ref):
         named = any(c._node is value._node for c in self._columns.values())
         if _reads(value._node, self, column):
             raise ValueError(f"{column!r}: a column cannot be computed from itself")
-        if (
-            not column
-            or column.startswith("_")
-            or value._fields
-            or value._node is None
-            or value._table is not self
-            or named
-        ):
+        bad = not column or column.startswith("_") or value._fields or value._node is None
+        if bad or value._table is not self or named:
             raise ValueError(
                 f"{column!r}: name a direct row-op Column of this table, once, without a leading _"
             )

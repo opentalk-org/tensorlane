@@ -328,10 +328,10 @@ async fn retry_selection_and_doctor_checks() {
     };
     let (mine, other) =
         (records(vec!["r1", "r2"], vec!["x is 3", "boom"]), records(vec!["r8", "r9"], vec!["x is 4", "x"]));
-    let t = fg_store::system::errors_table(&c.0.catalog).await.unwrap();
+    let t = fg_store::system::system_table(&c.0.catalog, fg_store::system::ERRORS).await.unwrap();
     let mut files = vec![];
     for (i, (job, records)) in [(job, &mine), (JobId(99), &other)].into_iter().enumerate() {
-        let rows = fg_store::system::error_rows(records, job, (1, 2 * i as i64)).unwrap();
+        let rows = fg_store::system::dataset_rows("fg.errors", records, job, (1, 2 * i as i64)).unwrap();
         files.push(
             fg_store::tables::write_fragment(&c.0.store, t, FileId(90 + i as u64), &rows).await.unwrap(),
         );

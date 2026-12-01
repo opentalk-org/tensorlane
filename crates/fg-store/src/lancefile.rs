@@ -45,19 +45,21 @@ async fn head(store: &Store, catalog: &crate::catalog::Catalog, t: TableId) -> R
 }
 
 /// The rows of `files` deleted at the head of `t` (their `_id` runs still name them).
+/// A fragment not in the head (a round wrote and wholly voided it, so never added it) has none.
 pub async fn deleted(
     store: &Store,
     catalog: &crate::catalog::Catalog,
     t: TableId,
     files: &std::collections::BTreeSet<FileId>,
-) -> Result<std::collections::BTreeSet<RowAddr>> {
-    let mut out = std::collections::BTreeSet::new();
-    let head = if files.is_empty() { return Ok(out) } else { head(store, catalog, t).await? };
-    for f in head.fragments.iter().filter(|f| files.contains(&FileId(f.id))) {
-        let gone = deletions(store, t, f).await?.into_iter().flat_map(|d| d.into_sorted_iter());
-        out.extend(gone.map(|r| RowAddr::new(FileId(f.id), r)));
+) -> Result<impl Fn(RowAddr) -> bool + use<>> {
+    let (mut rows, mut absent) = (std::collections::BTreeSet::new(), files.clone());
+    if !files.is_empty() {
+        for f in head(store, catalog, t).await?.fragments.iter().filter(|f| absent.remove(&FileId(f.id))) {
+            let gone = deletions(store, t, f).await?.into_iter().flat_map(|d| d.into_sorted_iter());
+            rows.extend(gone.map(|r| RowAddr::new(FileId(f.id), r)));
+        }
     }
-    Ok(out)
+    Ok(move |a: RowAddr| absent.contains(&a.file()) || rows.contains(&a))
 }
 
 /// The rows a compaction (`moves`) wrote that deletes committed since it read void (an edit, a

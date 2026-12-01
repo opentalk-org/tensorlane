@@ -361,3 +361,14 @@ async fn a_value_call_that_hit_ends_no_edge_of_the_lease_table() {
     Driver::finish(&mut r, &mut sink).await.unwrap();
     assert!(edge.try_recv().is_err(), "a value call writes no rows of the lease's table");
 }
+
+#[test]
+fn rows_a_driver_hands_on_keep_their_codec_tags() {
+    let tag = std::collections::HashMap::from([("fg".to_owned(), "blob".to_owned())]);
+    let field = arrow_schema::Field::new("audio", arrow_schema::DataType::Int64, true);
+    let field = field.with_metadata(tag.clone());
+    let one = Arc::new(Int64Array::from(vec![1])) as ArrayRef;
+    let rows = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(vec![field])), vec![one]).unwrap();
+    let out = crate::sink::addressed((FileId(3), 0), &rows).unwrap();
+    assert_eq!(out.schema().field_with_name("audio").unwrap().metadata(), &tag, "a Path column stays a blob");
+}

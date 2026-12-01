@@ -88,8 +88,7 @@ impl Tables {
 
 /// Version `v` of table `t` (`versions::named`), called `name` in errors.
 pub async fn version(catalog: &Catalog, t: TableId, name: &str, v: &str) -> Result<u64> {
-    let versions = catalog.versions(t).await?;
-    crate::versions::named(catalog, &versions, name, v).await?.map_err(|gone| match gone {
+    crate::versions::named(catalog, t, name, v).await?.map_err(|gone| match gone {
         true => Error::Gone(format!("version {v} of table {name} was collected")),
         false => Error::NotFound(format!("version {v} of table {name}")),
     })
@@ -111,10 +110,7 @@ pub async fn view_pins(catalog: &Catalog) -> Result<Vec<(TableId, u64)>> {
                 crate::sqltext::pinned(&sql, &crate::sqltext::Params::from_json(&params)?)?
             {
                 let Some(t) = catalog.table_id(&table).await?.filter(|_| v == view.name) else { continue };
-                let versions = catalog.versions(t).await?;
-                pins.extend(
-                    crate::versions::named(catalog, &versions, &table, &version).await?.ok().map(|n| (t, n)),
-                );
+                pins.extend(crate::versions::named(catalog, t, &table, &version).await?.ok().map(|n| (t, n)));
             }
         }
     }

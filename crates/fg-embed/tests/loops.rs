@@ -58,11 +58,13 @@ async fn run_loop(test: &str, interval: Duration, view: Option<&str>) -> (Embed,
         g.nodes.insert(Name::View("recent".into()), Node::View { sql: sql.into(), params: "null".into() });
     }
     let samples = if view.is_some() { "recent" } else { "samples" };
-    for (out, entry, reads) in [("policy", "trainer", samples), ("samples", "actor", "policy")] {
+    for (out, entry, param, reads) in
+        [("policy", "trainer", "samples", samples), ("samples", "actor", "policy", "policy")]
+    {
         let op = OpSpec::new(entry, Key([entry.len() as u8; 16]), "rust-test", entry);
         let read = Param::Stream { table: reads.into(), column: None, fields: vec![] };
         let (params, constants, id_field) =
-            (BTreeMap::from([(reads.into(), read)]), Key::default(), String::new());
+            (BTreeMap::from([(param.into(), read)]), Key::default(), String::new());
         let node = Node::Rows { op, params, constants, over: None, id_field, by: None };
         g.nodes.insert(Name::Rows(out.into()), node);
     }
@@ -107,5 +109,5 @@ async fn arrival_order_link_records_one_range_per_producer() {
 }
 #[tokio::test]
 async fn a_loop_closed_through_sql_by_name_ends() {
-    run_loop("a_loop_closed_through_sql_by_name_ends", MS50, Some("SELECT s FROM samples")).await;
+    run_loop("a_loop_closed_through_sql_by_name_ends", MS50, Some("SELECT s, _id FROM samples")).await;
 }

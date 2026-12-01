@@ -165,7 +165,7 @@ async fn a_failed_start_records_its_failure_or_says_it_could_not() {
         let meta = fg_model::rpc::JobMeta { bundle, ..Default::default() };
         Rpc::Run(Box::new(fg_model::rpc::Submit { ir: g.encode(), meta, ..Default::default() }))
     };
-    let t = fg_store::system::errors_table(&c.0.catalog).await.unwrap();
+    let t = fg_store::system::system_table(&c.0.catalog, fg_store::system::ERRORS).await.unwrap();
     let errors = format!("tables/{}/", t.0);
     s.faults.inject(Op::Put, &errors, Action::Deny);
     let e = c.control(unsent(), vec![]).await.unwrap_err().to_string();

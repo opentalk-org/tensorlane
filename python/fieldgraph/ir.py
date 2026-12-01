@@ -83,15 +83,10 @@ Locks = Callable[[_Node], tuple[dict[str, str] | None, int]] | None
 
 class _Graph:
     def __init__(self, lock: Locks):
-        self.lock, self.nodes, self.targets, self.groups, self.wired, self.ops = (
-            lock,
-            {},
-            set(),
-            {},
-            set(),
-            {},
-        )
+        self.lock, self.nodes, self.targets = lock, {}, set()
+        self.groups, self.wired, self.ops = {}, set(), {}
         self.unstored: dict[tuple[str, int], str] = {}  # (table, node id) → derived name: each is walked once
+        self.deep = False  # whether `column` adds a chain's columns deepest first
 
     def add(self, name: tuple, body: dict, groups: tuple[refs.Group, ...]) -> None:
         """A node; one an `fg.graph` defined brings its group's other members along (not run)."""
@@ -171,7 +166,13 @@ class _Graph:
 
     def column(self, table: str, c: Column) -> str:
         """The column an argument names, with this handle's definition of it (the planner reads it as
-        stored, or refuses it as changed upstream); an unnamed one is an unstored prerequisite."""
+        stored, or refuses it as changed upstream); an unnamed one is an unstored prerequisite.
+        Its chain enters deepest first, so a long one never recurses its length (a 500-step graph)."""
+        if not self.deep:  # a failed graph is dropped, so no `finally`
+            self.deep = True
+            for d in reversed(_chain(c)):
+                self.column(table, d)
+            self.deep = False
         if c._name is not None:
             own = c._table._columns.get(c._name)
             if own is not None and ("Column", table, c._name) not in self.nodes:
@@ -252,6 +253,19 @@ class _Graph:
             groups = sorted(self.groups.items())
             out["groups"] = [[k, list(itertools.starmap(_tagged, sorted(v, key=_order)))] for k, v in groups]
         return _json(out)
+
+
+def _chain(c: Column) -> list[Column]:
+    """The columns `c` reads through its ops' arguments, transitively, `c` first."""
+    out, todo = {}, [c]
+    while todo:
+        if isinstance(v := todo.pop(), list | tuple | dict):
+            todo += v.values() if isinstance(v, dict) else v
+        elif isinstance(v, Column) and id(v) not in out:
+            out[id(v)] = v
+            own = v._table._columns.get(v._name, v)._node  # a named one: this handle's definition
+            todo += [*own.params.values(), own.cost] if own is not None else []
+    return list(out.values())
 
 
 def graph_ir(targets: list, lock: Locks, ops: list[tuple[Op, bytes]] | None = None) -> bytes:

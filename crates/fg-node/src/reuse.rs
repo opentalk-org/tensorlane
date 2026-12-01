@@ -166,11 +166,12 @@ impl Reuse {
         Ok(any)
     }
 
-    /// What the lease expanded whole, unless a parent failed.
+    /// What the lease expanded whole, unless a parent failed; at version 0 when its input had none
+    /// at the lease (made in the same job: the coordinator takes the job's last).
     pub(crate) fn expanded(&self, spec: &Spec) -> Option<Expanded> {
         let (table, name, op_key, recipe) = (spec.over, spec.name.clone(), spec.op.op_key, self.recipe);
         let fragments = self.seen.iter().copied().collect();
-        let version = self.version.filter(|_| !self.failed)?;
+        let version = (!self.failed).then_some(self.version.unwrap_or(0))?;
         Some(Expanded { table, version, name, op_key, recipe, fragments })
     }
 }

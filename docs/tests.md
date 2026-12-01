@@ -98,7 +98,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `stored_tables_open_without_fieldgraph` — plain `lance.dataset` opens every dataset under `tables/<stable id>/`; the one holding `t`'s columns reads the same rows as SQL, and its Lance versions are versions of `t` in `fg.versions`.
 - `disk_cache_setting_persists_and_serves_reads` — `disk_cache=True` survives reopening; a second job reads the outputs from node disk with no store GET; without it, outputs leave the node once uploaded.
 
-`tests/test_ops.py` — **250 lines**
+`tests/test_ops.py` — **253 lines**
 - `row_op_fills_its_column_in_table_order` — a 1→1 op over 1,000 rows gives one value per row in `_pos` order.
 - `class_op_loads_once_per_process_with_resolved_init` — `__init__` runs once per worker process, with `init` values resolved there.
 - `async_op_keeps_concurrency_calls_in_flight` — `concurrency=4` keeps exactly four calls in flight per process.
@@ -108,7 +108,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `unix_socket_link_when_shared_memory_is_off` — with memfd disabled, the same job runs over a plain unix socket.
 - `tensors_flow_between_ops_and_out_to_sql` — numpy and CPU torch outputs reach the next op as read-only views of the shared arena, with no copy counted, and read back through SQL.
 - `seeded_draws_repeat_and_ignore_other_ops` — a 1→1 op drawing from `random`, `numpy.random` and `torch` draws the same numbers after `drop cache:<op>` and a rerun, different numbers per row, and the same numbers when another op draws first or runs in the same worker.
-- `closures_and_lambdas_ship_to_workers` — a closure a module-level name holds runs by name; a closure and an inline lambda with no such name run pickled; a closure over a lock fails at `fg.op` naming `lock`; a `__main__` script's dataclass output reads back in the script (contracts §8 #28).
+- `closures_and_lambdas_ship_to_workers` — a closure a module-level name holds runs by name; a closure and an inline lambda with no such name run pickled; a closure over a lock fails at `fg.op` naming `lock`; a `__main__` script's dataclass output reads back in the script (contracts §8 #28), and its unguarded top level that no op reads (a lookup only `__main__` passes, like `sys.argv[1]`) never runs in a worker.
 
 `tests/test_cache.py` — **195 lines**
 - `rerun_executes_nothing_and_stores_no_copy` — the second run calls no user code, and the store's byte count does not grow.
@@ -387,12 +387,13 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_failed_round_leaves_the_round_before_it_to_record` — round 2 fails while round 1's manifest PUT is held: round 1 still records and its part is acked; only round 2's part is refused.
 - `a_chained_rounds_rows_the_catalog_already_holds_are_validated_once` — the `_id` rows of a chained round that recorded before the next round's probe are not added again (no "written twice").
 
-`crates/fg-coordinator/src/tests/round.rs` — **312 lines**
+`crates/fg-coordinator/src/tests/round.rs` — **337 lines**
 - `a_part_wider_than_its_column_waits_for_the_column_to_widen` — a float part over an int column waits while the round widens the column; in a round of ints and floats the ints commit first, whatever the order; a part narrower than the stored type is refused for its writer to cast up (`Plan::recast`).
 - `round_triggers` — table: interval, job end, a part asking `now`, a full outbox.
 - `parallel_round_only_when_disjoint` — a second round runs only on disjoint tables (or, through `pipeline`, on a staged round's) with no deps in flight.
 - `a_rounds_id_probe_reads_only_the_versions_its_ids_hit` — on a table of 51 versions, a round whose 3 ids match 2 rows reads 2 version rows, not all of them (`hits` returns the count).
 - `a_rounds_id_probe_reads_pages_only_on_a_bloom_hit` — over 5 rounds of 4,000-row appends, a round's 200 new `_id`s read the new run's Bloom block and a page only per false positive; earlier runs' filters stay in memory.
+- `a_rounds_id_probe_skips_rows_a_committed_delete_removed` — an `_id` run still names rows a committed delete removed (a restarted call's void), in a fragment kept with a deletion vector or never added (wholly voided): the probe skips both, so a rewrite is no `_id written twice`.
 - `work_per_round_stays_flat_as_files_grow` — a round's `_id` probe costs GETs only for the runs committed since the last round (≤ 2 per round with 2 new fragments each), however many fragments the table holds.
 - `a_compaction_keeps_a_job_void_committed_after_it_read` — a job's void of a row a compaction read, committed before the compaction's round, stays void after the rewrite commits.
 - `a_part_with_an_uploading_pack_commits_only_after_its_landed` (O-R9) — a part naming a pending pack, and a part reading that pack, are taken only after `Landed` names it.
@@ -725,7 +726,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `test_children_read_a_column_computed_in_the_same_run` — an expand over a column another lease of its run computes follows it live and reads its values, not NULL.
 - `appended_parents_read_their_computed_column_beside_an_n_to_1` — after an append, an expand over a computed column, beside an N→1 over the same table in both runs, reads the new parents' values, not NULL (test_properties incremental_equals_fresh).
 - `parents_read_their_computed_column_beside_an_n_to_1_that_hits` — the same when the N→1's chain is a hit in the lease that computes the column.
-- `children_read_a_column_beside_an_expansion_that_hits` — an expansion that hits ends before a slow column of its children in the same run; a 1→N over that column still reads every child's value.
+- `children_read_a_column_beside_an_expansion_that_hits` — an expansion that hits ends before a slow column of its children in the same run; a 1→N over that column still reads every child's value (its first call starts before the second child's value is computed, so it reads over the live edge, not after a commit).
 - `test_calls_are_recorded_like_row_ops` — expand calls land in `fg.calls` with `rows_in` parents and `rows_out` children; parents share calls.
 - `test_parents_whose_values_changed_expand_again` — a literal sync that changes parents' values under the same ids leaves no child of an old value.
 
@@ -824,8 +825,8 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 
 ### MVP 3 · Integration, Rust — 390 lines, 8 tests
 
-`crates/fg-embed/tests/streams.rs` — **283 lines**
-- `a_worker_killed_mid_call_restarts_and_rewrites_its_rows` — a stream call with no resume, like Python's `running` with resume unset: user-keyed rows `y<x>` and, after every 2 rows, a typed `Seen` record row (`fg.type`); its worker exits at row d, after a, b and c committed in two rounds, restarts in the node and rewrites them: the output is a fresh run's, records in place, with no `_id written twice`.
+`crates/fg-embed/tests/streams.rs` — **322 lines**
+- `a_worker_killed_mid_call_restarts_and_rewrites_its_rows` — a stream call with no resume, sent as Python's worker sends `running` with resume unset (into a hidden table keyed by `id`, copied into `o`): user-keyed dicts and, every 2 rows, a `Seen` record, yields of one type held together until the type changes; its worker exits at row 4 at once and restarts in the node: the output is a fresh run's, records in place, with no `_id written twice`.
 - `parent_call_key_change_aborts_expansion_only_then` (§4 #6) — with `t` listed (a listed editable input is live, execution.md), relabelling a parent mid-expansion keeps going; changing an argument column drops unsent chunks and voids after the sent ones.
 - `refresh_voids_are_deletes_and_cascade` (§4 #40) — refresh voids flow as table deltas to every reader.
 - `restart_voids_after_the_restart_link_then_appends` (§4 #10) — a call restarted after link k voids `[block, >k]` and writes later links under higher k; no row is replaced in place.

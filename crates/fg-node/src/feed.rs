@@ -78,9 +78,12 @@ pub(crate) async fn deliver(
     for i in (0..drivers.len()).filter(|&i| reads[i].contains(&ev.table) && from != Some(i)) {
         // A loop member takes a sibling's table from the sibling only: not a column's rows of it.
         let member = drivers[i].writes().is_some() && drivers.iter().any(|o| o.writes() == Some(ev.table));
+        // A relayed table's maker hands its rows to the Cell extending it only: it sends them on.
+        let ext = drivers[i].emits() && drivers[i].writes().unwrap_or(sink.out.0) == ev.table;
+        let made = |f: usize| sink.internal.1.contains(&ev.table) && !reads[f].contains(&ev.table) && !ext;
         if match from {
             None => routed(drivers, drivers[i].as_ref(), ev.table, sink.out.0),
-            Some(f) => member && drivers[f].writes() != Some(ev.table),
+            Some(f) => (member && drivers[f].writes() != Some(ev.table)) || made(f),
         } {
             continue;
         }
@@ -89,8 +92,7 @@ pub(crate) async fn deliver(
         drivers[i].event(ev.clone(), sink).await?;
         sink.target(drivers[i].writes());
         let rows = if let Msg::Rows { batch, .. } = &ev.msg { batch.num_rows() as u64 } else { 0 };
-        let held = sink.held - blocked;
-        let e = clock(sink, ev.table);
+        let (held, e) = (sink.held - blocked, clock(sink, ev.table));
         (e.rows_in, e.read) = (e.rows_in + rows, e.read + if from.is_none() { rows } else { 0 });
         e.saturated_us += micros(at.elapsed().saturating_sub(held));
         e.blocked_us += micros(held);
@@ -110,10 +112,8 @@ fn routed(drivers: &[Box<dyn Driver>], d: &dyn Driver, table: TableId, lease: Ta
 /// The current publisher's account of its input edge from `upstream`, in its next part.
 pub(crate) fn clock(sink: &mut Sink, upstream: TableId) -> &mut EdgeTime {
     let edges = &mut sink.publisher.next.edges;
-    let i = edges.iter().position(|e| e.upstream == upstream).unwrap_or_else(|| {
-        edges.push(EdgeTime::new(upstream));
-        edges.len() - 1
-    });
+    let i = edges.iter().position(|e| e.upstream == upstream);
+    let i = i.unwrap_or_else(|| (edges.push(EdgeTime::new(upstream)), edges.len() - 1).1);
     &mut edges[i]
 }
 
@@ -304,6 +304,7 @@ pub(crate) fn feed(
     // An input nothing follows ends after its rows (a call reads them in turn), the first too.
     let (closed, first_ends) =
         (edges.is_empty() && watch.is_none(), !edges.contains_key(&first) && !followed.contains(&first));
+    let follow = lease.options.follow; // a live input of a finite lease ends too, edits coming after
     tokio::spawn(async move {
         let mut cursor: Option<Pos> = None;
         for (t, mut rows) in reads {
@@ -334,7 +335,7 @@ pub(crate) fn feed(
                     }
                 }
             }
-            let end = edge.is_none() && !followed.contains(&t) && !owned.contains(&t);
+            let end = edge.is_none() && (!follow || !followed.contains(&t)) && !owned.contains(&t);
             if end && tx.send(Ok(Event { table: t, msg: Msg::Mark(Mark::End) })).await.is_err() {
                 return;
             }

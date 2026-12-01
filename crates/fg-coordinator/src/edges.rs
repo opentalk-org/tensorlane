@@ -219,6 +219,21 @@ pub(crate) fn later(
     }
 }
 
+/// Unsettles each settled 1→N target over a table another target of the job runs: what it expanded
+/// is covered, but its input grows in the job.
+pub(crate) fn unsettle(plan: &Plan, targets: &[Target], settled: &mut [bool]) {
+    use fg_logic::ir::Node;
+    let over = |n: &_| match plan.graph.nodes.get(n) {
+        Some(Node::Rows { over: Some(o), .. }) => Some(o),
+        _ => None,
+    };
+    let running = |s: &[bool], o: &String| targets.iter().zip(s).any(|(t, s)| !s && &t.table == o);
+    let reads = |s: &[bool], t: &Target| t.names.iter().filter_map(over).any(|o| running(s, o));
+    while let Some(i) = (0..targets.len()).find(|&i| settled[i] && reads(settled, &targets[i])) {
+        settled[i] = false;
+    }
+}
+
 /// Whether each target takes a value another target computes: it is granted once that value
 /// committed (`later`), and its recipes are recorded then, from the value read.
 pub(crate) fn waiting(plan: &Plan, targets: &[Target]) -> Vec<bool> {

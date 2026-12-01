@@ -309,10 +309,12 @@ pub(crate) fn addressed((file, first): (FileId, u32), rows: &RecordBatch) -> Res
     let n = first + rows.num_rows() as u32;
     let addr =
         UInt64Array::from_iter_values((first..n).map(|o| u64::from(fg_model::ids::RowAddr::new(file, o))));
-    let names = rows.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
-    let columns = names.into_iter().zip(rows.columns().to_vec()).filter(|c| c.0 != crate::cell::ADDR);
-    let addr = (crate::cell::ADDR.to_owned(), Arc::new(addr) as ArrayRef);
-    Ok(RecordBatch::try_from_iter(std::iter::once(addr).chain(columns))?)
+    let (schema, at) = (rows.schema(), crate::cell::ADDR);
+    let kept = schema.fields().iter().cloned().zip(rows.columns().to_vec()).filter(|c| c.0.name() != at);
+    let addr = (Arc::new(arrow_schema::Field::new(at, DataType::UInt64, true)), Arc::new(addr) as ArrayRef);
+    let (fields, columns): (Vec<_>, Vec<_>) = std::iter::once(addr).chain(kept).unzip(); // codec tags kept
+    let schema = arrow_schema::Schema::new_with_metadata(fields, schema.metadata().clone());
+    Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
 }
 
 /// Row `r`'s `_id` and where it is (`by parent P`, or its position), for a duplicate's reason.

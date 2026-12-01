@@ -255,7 +255,8 @@ async fn parent_call_key_change_aborts_expansion_only_then() {
     })
     .await;
     e.p.update("t", "p", t(3, "relabelled")).await.unwrap();
-    assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded);
+    let state = tokio::time::timeout(DEADLINE, e.p.wait(&job)).await.map(Result::unwrap);
+    assert_eq!(state, Ok(JobState::Succeeded), "x = 3 ends the endless parent; o has {} rows", n().await);
     let children = e.sql("SELECT CAST(c AS VARCHAR) FROM o ORDER BY _pos").await;
     assert_eq!(children, ["300", "301", "302"], "unsent chunks dropped, sent ones voided");
 }

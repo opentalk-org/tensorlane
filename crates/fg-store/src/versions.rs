@@ -8,7 +8,6 @@ use crate::objstore::Store;
 use crate::overlay::{OverlayTable, PLAIN};
 use arrow_array::{BooleanArray, RecordBatch, cast::AsArray};
 use fg_model::ids::{FileId, JobId, Pos, RowAddr, TableId};
-use fg_model::record::Version;
 use fg_model::{Error, Result};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -37,12 +36,8 @@ pub(crate) async fn lance_version(catalog: &Catalog, t: TableId, v: u64) -> Resu
 /// call read (`call-<job>-<call key>-<started>-<attempt>`, `system::dataset_rows`): its job's input
 /// (`fg.jobs.inputs`), the last committed by the call's start, as a follow job reads several.
 /// `Err(gone)` when it names none: `gone` when it was collected (its job dropped, for a job or call).
-pub(crate) async fn named(
-    catalog: &Catalog,
-    versions: &[Version],
-    name: &str,
-    v: &str,
-) -> Result<Result<u64, bool>> {
+pub(crate) async fn named(catalog: &Catalog, t: TableId, name: &str, v: &str) -> Result<Result<u64, bool>> {
+    let versions = catalog.versions(t).await?;
     let at = |n: u64| versions.iter().any(|r| r.version == n).then_some(n);
     let latest = versions.last().map_or(0, |r| r.version);
     let mut call = v.strip_prefix("call-").unwrap_or_default().split('-');

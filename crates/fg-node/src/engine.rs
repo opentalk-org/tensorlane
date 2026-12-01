@@ -67,13 +67,11 @@ pub(crate) trait Driver: Send {
     fn done(&self) -> bool {
         false
     }
-    /// Whether it reads a followed input's edits as weighted rows (−1 old, +1 new), as views do,
-    /// rather than voids and new rows.
+    /// Whether it reads a followed input's edits as weighted rows (−1 old, +1 new), as views do.
     fn weighted(&self) -> bool {
         false
     }
-    /// The table it writes, when a lease writes several (a loop component's member); `None`: the
-    /// lease's table.
+    /// The table it writes when a lease writes several (a loop member's); `None`: the lease's table.
     fn writes(&self) -> Option<TableId> {
         None
     }
@@ -93,8 +91,7 @@ pub(crate) trait Driver: Send {
     fn advances(&self) -> bool {
         false
     }
-    /// Whether its live inputs' merged `Advanced` marks reach it: those that keep positions, and
-    /// a stream call (it rewinds an edit once every writer passed it).
+    /// Whether its live inputs' merged `Advanced` marks reach it: position keepers, stream calls.
     fn takes_marks(&self) -> bool {
         self.advances()
     }
@@ -306,7 +303,8 @@ async fn stages(
     let mut reads: Vec<Vec<TableId>> =
         drivers.iter().map(|d| d.inputs().into_iter().map(|i| i.table).collect()).collect();
     let outs = crate::calls::outs(drivers, sink.out.0);
-    let (mut open, mut finished) = (true, vec![false; drivers.len()]);
+    // Inputs that ended: a driver reading only those finishes once idle (`LeaseOptions::live`).
+    let (mut open, mut finished, mut ends) = (true, vec![false; drivers.len()], BTreeSet::new());
     // A driver reading rows another one of the lease writes waits for it to finish.
     let waits = |i: usize, finished: &[bool], reads: &[Vec<TableId>]| {
         (0..outs.len()).any(|j| j != i && !finished[j] && outs[j].is_some_and(|o| reads[i].contains(&o)))
@@ -327,11 +325,12 @@ async fn stages(
             ev = feed.recv(), if open => match ev {
                 Some(ev) => {
                     let ev = ev?;
+                    _ = matches!(ev.msg, Msg::Mark(fg_model::wire::Mark::End)) && ends.insert(ev.table);
                     crate::feed::starved(drivers, &reads, sink, ev.table, waiting.elapsed());
                     sink.starting = sink.started(&ev);
                     let fed = sink.internal.1.remove(&ev.table).then_some(ev.table);
                     crate::feed::deliver(drivers, &reads, sink, (ev, None)).await?;
-                    drop(fed.map(|t| sink.internal.1.insert(t)));
+                    sink.internal.1.extend(fed);
                     if let Some(q) = sink.starting.take() {
                         q.started();
                     }
@@ -348,7 +347,8 @@ async fn stages(
             }
         }
         for i in 0..drivers.len() {
-            let ended = !open && drivers[i].idle() && !waits(i, &finished, &reads);
+            let fed = !open || (!reads[i].is_empty() && reads[i].iter().all(|t| ends.contains(t)));
+            let ended = fed && drivers[i].idle() && !waits(i, &finished, &reads);
             if !finished[i] && (drivers[i].done() || ended) {
                 sink.target(drivers[i].writes());
                 drivers[i].finish(sink).await?;

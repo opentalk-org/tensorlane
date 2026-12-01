@@ -217,8 +217,11 @@ async fn a_deleted_parent_voids_its_children_running_ended_or_committed() {
         e.open.push_back(Open { pos, call, at, rx, task, chunks: vec![(0, FileId(file), 0, 3)] });
     }
     e.ended.insert(Pos(vec![3]), vec![(0, FileId(32), 0, 2)]);
-    e.void(&[PosRange { lo: Pos(vec![2]), hi: Some(Pos(vec![4])) }], &mut sink).await.unwrap();
+    e.void(vec![PosRange { lo: Pos(vec![2]), hi: Some(Pos(vec![4])) }], &mut sink).await.unwrap();
     assert_eq!(e.open.iter().map(|o| o.pos.0[0]).collect::<Vec<_>>(), [1]);
+    // A void of one running parent's position waits for the row's next version (a relabel goes on).
+    e.voided(vec![PosRange { lo: Pos(vec![1]), hi: Pos(vec![1]).successor() }], &mut sink).await.unwrap();
+    assert_eq!((e.open.len(), e.vet.0.len()), (1, 1), "parent 1 still runs, vetted");
     tokio::spawn(async move { sink.publish(Round::Now).await });
     let voids = part(&coordinator).await.voids;
     assert_eq!(voids, [(FileId(31), vec![0, 1, 2]), (FileId(32), vec![0, 1]), (FileId(16), vec![1, 2])]);

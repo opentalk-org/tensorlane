@@ -107,8 +107,10 @@ const TABLES: &[(&str, &str, &str)] = &[
 ];
 
 fn data_type(name: &str) -> DataType {
-    let utf8 = || Arc::new(Field::new_list_field(DataType::Utf8, true));
     let field = |n: &str, t: DataType, null: bool| Field::new(n, t, null);
+    let structs = |f: &[Field]| {
+        DataType::List(Arc::new(Field::new_list_field(DataType::Struct(f.to_vec().into()), true)))
+    };
     match name {
         "utf8" => DataType::Utf8,
         "i64" => DataType::Int64,
@@ -122,30 +124,15 @@ fn data_type(name: &str) -> DataType {
                 Fields::from(vec![field("key", DataType::Utf8, false), field("value", DataType::Utf8, true)]);
             DataType::Map(Arc::new(Field::new("entries", DataType::Struct(entries), false)), false)
         }
-        "list" => DataType::List(utf8()),
-        "columns" => {
-            let names = ["name", "type", "op", "doc"].map(|n| field(n, DataType::Utf8, n != "name"));
-            DataType::List(Arc::new(Field::new_list_field(
-                DataType::Struct(Fields::from(names.to_vec())),
-                true,
-            )))
-        }
-        "inputs" => {
-            let parts = ["node", "table", "version", "value"];
-            let parts =
-                parts.map(|n| field(n, if n == "version" { DataType::UInt64 } else { DataType::Utf8 }, true));
-            DataType::List(Arc::new(Field::new_list_field(
-                DataType::Struct(Fields::from(parts.to_vec())),
-                true,
-            )))
-        }
+        "list" => DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true))),
+        "columns" => structs(&["name", "type", "op", "doc"].map(|n| field(n, DataType::Utf8, n != "name"))),
+        "inputs" => structs(
+            &["node", "table", "version", "value"]
+                .map(|n| field(n, if n == "version" { DataType::UInt64 } else { DataType::Utf8 }, true)),
+        ),
         "leases" => {
-            let set = ["set", "lo", "hi"]
-                .map(|n| field(n, if n == "set" { DataType::Utf8 } else { DataType::UInt32 }, false));
-            let sets = DataType::List(Arc::new(Field::new_list_field(
-                DataType::Struct(Fields::from(set.to_vec())),
-                true,
-            )));
+            let set = |n| field(n, if n == "set" { DataType::Utf8 } else { DataType::UInt32 }, false);
+            let sets = structs(&["set", "lo", "hi"].map(set));
             let lease = [
                 ("org", DataType::Utf8, false),
                 ("project", DataType::Utf8, false),
@@ -154,10 +141,7 @@ fn data_type(name: &str) -> DataType {
                 ("sets", sets, true),
             ];
             let lease = lease.map(|(n, t, null)| field(n, t, null));
-            DataType::List(Arc::new(Field::new_list_field(
-                DataType::Struct(Fields::from(lease.to_vec())),
-                true,
-            )))
+            structs(&lease)
         }
         t => unreachable!("system column type {t}"),
     }
@@ -252,7 +236,7 @@ async fn rows_as(
 }
 
 /// The system datasets: call records committed in rounds like any table's files (core-model §2
-/// "Call records"), never user tables. Nodes write them (`error_rows` for failure records) as fragments
+/// "Call records"), never user tables. Nodes write them (`dataset_rows`) as fragments
 /// on the publish stream of the table they compute (contracts K9).
 pub const ERRORS: &str = "fg.errors";
 pub const CALLS: &str = "fg.calls";
@@ -302,15 +286,6 @@ pub fn full(name: &str, stored: Arc<dyn TableProvider>) -> Result<Arc<dyn TableP
 pub async fn system_table(catalog: &Catalog, name: &str) -> Result<TableId> {
     columns(name);
     catalog.table(name, TableKind::System).await
-}
-
-pub async fn errors_table(catalog: &Catalog) -> Result<TableId> {
-    system_table(catalog, ERRORS).await
-}
-
-/// Rows of `fg.errors` from the failure records of job `job`; see `dataset_rows`.
-pub fn error_rows(records: &RecordBatch, job: JobId, at: (i64, i64)) -> Result<RecordBatch> {
-    dataset_rows(ERRORS, records, job, at)
 }
 
 /// Rows of system dataset `name` from records of job `job`: each stored column `records` holds (cast

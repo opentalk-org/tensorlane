@@ -304,7 +304,7 @@ async fn commit_parts(
     let errors: Vec<(JobId, &DataFile)> =
         by_table.values().flatten().flat_map(|(j, p)| p.errors.iter().map(move |f| (*j, f))).collect();
     if let Some((job, _)) = errors.first() {
-        let t = fg_store::system::errors_table(&s.catalog).await?;
+        let t = fg_store::system::system_table(&s.catalog, fg_store::system::ERRORS).await?;
         let files = errors.iter().map(|(_, f)| fragment(s, t, f)).collect::<Result<_>>()?;
         changes.push(Change { table: t, files, deletes: vec![], job: Some(*job) });
     }

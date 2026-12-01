@@ -314,21 +314,24 @@ async fn a_rounds_id_probe_reads_pages_only_on_a_bloom_hit() {
 #[tokio::test]
 async fn a_rounds_id_probe_skips_rows_a_committed_delete_removed() {
     // A restarted call's void of its open link's row committed (here, as a delete); its rewrite in
-    // a later round hit the deleted row: `_id written twice`.
+    // a later round hit the deleted row: `_id written twice`. A fragment wholly deleted is not in
+    // the head at all, while its `_id` run stays.
     let (c, _s) = crate::leases::tests::coordinator().await;
     let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
-    let id: arrow_array::ArrayRef = Arc::new(arrow_array::StringArray::from(vec!["r1", "r2"]));
-    let x: arrow_array::ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![1, 2]));
-    let rows = arrow_array::RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
-    c.control(fg_model::rpc::Rpc::Append { table: "t".into() }, vec![rows]).await.unwrap();
-    c.control(fg_model::rpc::Rpc::Delete { table: "t".into(), ids: vec!["r1".into()] }, vec![])
-        .await
-        .unwrap();
-    let ids = ["r1", "r2"]
+    for (ids, gone) in [(vec!["r1", "r2"], "r1"), (vec!["r3"], "r3")] {
+        let x: arrow_array::ArrayRef =
+            Arc::new(arrow_array::Int64Array::from_iter_values(0..ids.len() as i64));
+        let id: arrow_array::ArrayRef = Arc::new(arrow_array::StringArray::from(ids));
+        let rows = arrow_array::RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
+        c.control(fg_model::rpc::Rpc::Append { table: "t".into() }, vec![rows]).await.unwrap();
+        let delete = fg_model::rpc::Rpc::Delete { table: "t".into(), ids: vec![gone.into()] };
+        c.control(delete, vec![]).await.unwrap();
+    }
+    let ids = ["r1", "r2", "r3"]
         .map(|id| (fg_logic::keys::id_hash(id), (Pos::default(), Row { file: FileId(1), row: 0 })));
     let part = Part { generation: GenId(1), table: t, seq: 1, ..Part::default() };
     let taken = vec![((GenId(1), t), vec![Pending { part, ids: ids.to_vec(), probed: 0 }])];
     let (hits, _) = crate::validate::hits(&c.0.store, &c.0.catalog, &taken, &[]).await.unwrap();
     let hit: Vec<Key> = hits[&t].iter().flat_map(|(_, side)| side.iter().map(|h| h.0)).collect();
-    assert_eq!(hit, [fg_logic::keys::id_hash("r2")], "r1 is deleted");
+    assert_eq!(hit, [fg_logic::keys::id_hash("r2")], "r1 and r3 are deleted");
 }

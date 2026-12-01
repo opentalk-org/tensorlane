@@ -309,21 +309,21 @@ impl Shared {
     /// lease failed when there is one, in a round of its own.
     pub(crate) async fn record_failure(&self, job: JobId, why: &str, op: Option<&str>) -> Result<()> {
         use arrow_array::{ArrayRef, RecordBatch, StringArray};
-        let t = fg_store::system::errors_table(&self.catalog).await?;
+        use fg_store::{system::ERRORS, tables::Change};
+        let t = fg_store::system::system_table(&self.catalog, ERRORS).await?;
         let text = |v: &str| Arc::new(StringArray::from(vec![v.to_owned()])) as ArrayRef;
-        let records = [
+        let records = RecordBatch::try_from_iter([
             ("_id", text(&job.to_string())),
             ("error_type", text("JobFailed")),
             ("message", text(&fg_model::user_text(why))),
             ("op", Arc::new(StringArray::from(vec![op])) as ArrayRef),
-        ];
+        ])?;
         let block = self.blocks.block(t).await?;
-        let rows = fg_store::system::error_rows(&RecordBatch::try_from_iter(records)?, job, (block, 0))?;
+        let rows = fg_store::system::dataset_rows(ERRORS, &records, job, (block, 0))?;
         let id = fg_model::ids::FileId(self.blocks.files(1).await?.start);
         let file = fg_store::tables::write_fragment(&self.store, t, id, &rows).await?;
         let _lock = self.locks.lock([t]).await;
-        let change =
-            fg_store::tables::Change { table: t, files: vec![file], deletes: vec![], job: Some(job) };
+        let change = Change { table: t, files: vec![file], deletes: vec![], job: Some(job) };
         crate::pipeline::commit_tables(self, &[change], Default::default(), &[t].into()).await.map(drop)
     }
 }

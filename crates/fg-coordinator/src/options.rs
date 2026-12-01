@@ -109,6 +109,9 @@ pub(crate) async fn expanded(catalog: &Catalog, done: &[(JobId, &Expanded)]) -> 
     for (job, e) in done {
         let later = catalog.versions(e.table).await?.into_iter().filter(|v| v.lance > e.version);
         let lance = later.take_while(|v| v.job == Some(*job)).last().map_or(e.version, |v| v.lance);
+        if lance == 0 {
+            continue; // nothing of its input committed yet
+        }
         let row = |&fragment| Coverage {
             table_id: e.table,
             fragment,

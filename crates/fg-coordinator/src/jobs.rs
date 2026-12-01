@@ -328,10 +328,13 @@ impl Shared {
             at.for_each(|h| h.2 = h.2.and(head));
         }
         // A settled target gets no lease; readers read it, or a values-only lease's table, committed.
-        let mut runs = vec![];
-        for (target, waits) in targets.into_iter().zip(waits) {
-            let settled =
-                !waits && self.settled(plan, (target.t, &target.names), &heads, &submit.options).await?;
+        let (mut runs, mut settled) = (vec![], vec![]);
+        for (target, waits) in targets.iter().zip(waits) {
+            let at = (target.t, &target.names[..]);
+            settled.push(!waits && self.settled(plan, at, &heads, &submit.options).await?);
+        }
+        crate::edges::unsettle(plan, &targets, &mut settled);
+        for (target, settled) in targets.into_iter().zip(settled) {
             if settled || target.names.iter().all(|n| matches!(n, Name::Value(_))) {
                 outputs.remove(&target.table);
             }

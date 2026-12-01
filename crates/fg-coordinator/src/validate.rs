@@ -145,9 +145,9 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Lo
         let mut found = keymap::lookup::<Row>(store, &runs, &keys).await?;
         let version: BTreeMap<FileId, u64> = newer.iter().map(|f| (f.id, f.version)).collect();
         let files = found.iter().flatten().map(|r| r.file).collect(); // `_id` runs name deleted rows too
-        let mut gone = tables::deleted(store, catalog, t, &files).await?;
-        gone.extend(voided.iter().filter(|v| v.0 == t).map(|v| v.1));
-        found.iter_mut().for_each(|r| *r = r.take().filter(|r| !gone.contains(&RowAddr::new(r.file, r.row))));
+        let (del, at) =
+            (tables::deleted(store, catalog, t, &files).await?, |r: &Row| RowAddr::new(r.file, r.row));
+        found.iter_mut().for_each(|r| *r = r.take().filter(|r| !del(at(r)) && !voided.contains(&(t, at(r)))));
         let hit: Vec<(Key, Row)> = keys.into_iter().zip(found).filter_map(|(k, r)| Some((k, r?))).collect();
         // The versions of the hit rows only: reading all of a table's versions grows with its age.
         let versions: BTreeSet<u64> = hit.iter().filter_map(|(_, r)| version.get(&r.file).copied()).collect();

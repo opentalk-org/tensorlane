@@ -142,8 +142,8 @@ async fn failure_records_are_the_errors_dataset() -> Result<()> {
         ("traceback", strings(&["tb", "tb"])),
         ("op", strings(&["y_op", "y_op"])),
     ])?;
-    let t = errors_table(&catalog).await?;
-    let rows = error_rows(&records, fg_model::ids::JobId(7), (1, 4))?;
+    let t = system_table(&catalog, ERRORS).await?;
+    let rows = dataset_rows(ERRORS, &records, fg_model::ids::JobId(7), (1, 4))?;
     let f = crate::tables::write_fragment(&store, t, FileId(16), &rows).await?;
     let change = Change { table: t, files: vec![f], deletes: vec![], job: Some(fg_model::ids::JobId(7)) };
     commit(&store, &catalog, &[change]).await?;
