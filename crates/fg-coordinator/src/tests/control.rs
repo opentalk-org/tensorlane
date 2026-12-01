@@ -64,7 +64,7 @@ async fn warm_rerun_makes_no_lease_and_no_store_request() {
     let (c, store) = coordinator().await;
     let (client, link) = pair(Carrier::Mem(Faults::default())).await.unwrap();
     let served = c.clone();
-    tokio::spawn(async move { served.serve_client(client).await });
+    tokio::spawn(async move { served.serve_client(client, None).await });
     let notices = link.open("notice").await.unwrap();
     notices.send(Msg::Subscribe(Subscribe::default())).await.unwrap();
     cover(&c.0).await;
@@ -193,6 +193,30 @@ async fn drop_cache_retires_the_ops_cells_so_the_next_reader_computes() {
 }
 
 #[tokio::test]
+async fn a_client_locates_a_blob_and_reads_a_range_of_it() {
+    use arrow_array::cast::AsArray;
+    use fg_model::wire::BlobGet;
+    let (c, _store) = coordinator().await;
+    let (client, link) = pair(Carrier::Mem(Faults::default())).await.unwrap();
+    let served = c.clone();
+    tokio::spawn(async move { served.serve_client(client, None).await });
+    let bytes = crate::leases::tests::BUNDLE;
+    c.0.put_blobs(&[crate::leases::tests::blob_rows(bytes)]).await.unwrap();
+    let hash = fg_store::blobs::hash(bytes);
+    let got = c.control(Rpc::GetBlob { hash: hash.clone() }, vec![]).await.unwrap().reply;
+    let Reply::Blob(info) = got else { panic!("{got:?}") };
+    assert_eq!((info.hash.as_str(), info.len), (hash.as_str(), bytes.len() as u64));
+    let s = link.open("blob/0").await.unwrap();
+    s.send(Msg::BlobGet(BlobGet { hash: hash.clone(), at: Some(info.at), range: 2..5 })).await.unwrap();
+    assert!(matches!(s.recv().await.unwrap(), Some(Msg::BlobInfo(i)) if i == info));
+    let Some(Msg::Batch(b)) = s.recv().await.unwrap() else { panic!("a piece") };
+    assert_eq!(b.column(0).as_binary::<i32>().value(0), &bytes[2..5], "only the range");
+    assert!(matches!(s.recv().await.unwrap(), Some(Msg::Mark(Mark::End))));
+    let missing = c.control(Rpc::GetBlob { hash: "00".repeat(32) }, vec![]).await;
+    assert!(matches!(missing, Err(ControlError::Fault(Error::NotFound(_)))), "no pack holds it");
+}
+
+#[tokio::test]
 async fn client_append_by_write_grant() {
     let (c, _store) = coordinator().await;
     let Reply::Write(w) = c.control(Rpc::Append { table: "t".into() }, vec![]).await.unwrap().reply else {
@@ -205,7 +229,7 @@ async fn client_append_by_write_grant() {
     );
     let (client, link) = pair(Carrier::Mem(Faults::default())).await.unwrap();
     let served = c.clone();
-    tokio::spawn(async move { served.serve_client(client).await });
+    tokio::spawn(async move { served.serve_client(client, None).await });
     let publish = link.open(&format!("publish/{}/{}", w.generation.0, w.table.0)).await.unwrap();
     let (generation, table) = (w.generation, w.table);
     let part =

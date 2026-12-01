@@ -7,8 +7,8 @@
 //! Its deps are the files read live since the last part that no notice has shown committed. Its
 //! files hold their bytes of the upload window until the ack (`upload`). A part with new rows is
 //! preceded by `Msg::Ids`: their `_id` hashes, sorted and deduplicated. The gen's first part asks
-//! for a round at once (O-D4). A checkpoint's pack is named pending by its part while its PUT
-//! runs, and `Landed` follows (O-R9). Acks arrive on the same stream and are applied by a reader task.
+//! for a round at once (O-D4). A checkpoint's pack is named pending by its part while its PUT runs,
+//! and `Landed` follows (O-R9). A reader task applies the acks that arrive on the same stream.
 
 use crate::cell::{ADDR, Computed};
 use crate::upload::{Held, Outbox};
@@ -16,19 +16,17 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, UInt32Array, UInt64Array};
 use fg_link::Stream;
-use fg_model::Result;
 use fg_model::formats::{CellRun, ids_schema};
 use fg_model::ids::{FileId, GenId, JobId, Key, Pos, TableId};
 use fg_model::wire::{
     CellFile, ChainRecord, Ids, LinkRecord, Msg, ParentRecord, Part, Refused, Round, ValueRecord,
 };
-use fg_store::cellrun_io::CellWriter;
-use fg_store::cellrun_io::Ref;
+use fg_model::{Error, Result};
+use fg_store::cellrun_io::{CellWriter, Ref};
 use fg_store::objstore::Store;
 use fg_store::tables::{FileKind, FileRef};
 use lance::deps::datafusion::arrow::compute::take;
-use std::collections::BTreeMap;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -40,8 +38,9 @@ pub struct Publisher {
     seq: u64,
     /// The version of the `_id` runs the lease probed.
     probed: u64,
-    /// The next part.
+    /// The next part, and its fragments whose PUTs run (they join it when it is published).
     next: Part,
+    writing: Vec<(FileId, tokio::task::JoinHandle<Result<FileRef>>)>,
     ids: Vec<(Key, Pos, FileId, u32)>,
     held: Vec<Held>,
     errors: Vec<RecordBatch>,
@@ -83,7 +82,7 @@ impl Publisher {
                 }
             }
         });
-        let (ids, held, errors, read, committed, unacked, landing) = Default::default();
+        let (ids, held, errors, read, committed, unacked, landing, writing) = Default::default();
         let (packed, store, stale) = Default::default();
         let (seq, probed, next) = (0, 0, Part::default());
         Publisher {
@@ -94,6 +93,7 @@ impl Publisher {
             seq,
             probed,
             next,
+            writing,
             ids,
             held,
             errors,
@@ -118,7 +118,8 @@ impl Publisher {
 
     /// The files the next part provides: a sibling part of the same publish depends on them.
     pub fn provides(&self) -> Vec<FileId> {
-        self.next.cells.iter().map(|c| c.id).chain(self.next.files.iter().map(|f| f.id)).collect()
+        let files = self.next.files.iter().map(|f| f.id).chain(self.writing.iter().map(|w| w.0));
+        self.next.cells.iter().map(|c| c.id).chain(files).collect()
     }
 
     /// The lease probed the `_id` runs of its table at version `v`.
@@ -142,6 +143,7 @@ impl Publisher {
             && p.errors.is_empty()
             && self.errors.is_empty()
             && self.read.is_empty()
+            && self.writing.is_empty()
     }
 
     /// Rows of `files` were read live.
@@ -176,11 +178,13 @@ impl Publisher {
         }
     }
 
-    /// Writes `rows` (`_id`, `_pos`, …, in `_pos` order) as a fragment of the next part, with its
-    /// `_id` run in the tail; their `_id` hashes go to the part's `Ids`.
+    /// Writes `rows` (`_id`, `_pos`, …, in `_pos` order) as a fragment of the next part, `_id` run in
+    /// the tail, hashes to the part's `Ids`. Its PUT runs on, in parallel, until `publish` takes it.
     pub async fn rows(&mut self, store: &Store, rows: &RecordBatch) -> Result<FileId> {
         let id = self.room(rows.get_array_memory_size() as u64).await?;
-        let f = fg_store::tables::write_indexed(store, self.table, id, rows, &self.index).await?;
+        let (store, t, put, index) = (store.clone(), self.table, rows.clone(), self.index.clone());
+        let write = async move { fg_store::tables::write_indexed(&store, t, id, &put, &index).await };
+        self.writing.push((id, tokio::spawn(write)));
         let keys = rows.column_by_name("_id").map(|c| fg_store::tables::id_keys(c)).transpose()?;
         let list = rows.column_by_name("_pos").and_then(|p| p.as_any().downcast_ref());
         let positions = list.map(Pos::from_arrow).transpose()?;
@@ -188,7 +192,6 @@ impl Publisher {
             let at = (0..).map(|row| (id, row));
             self.ids.extend(keys.into_iter().zip(positions).zip(at).map(|((k, p), (f, r))| (k, p, f, r)));
         }
-        self.next.files.push(data_file(id, f));
         Ok(id)
     }
 
@@ -255,6 +258,9 @@ impl Publisher {
     pub async fn publish(&mut self, round: Round) -> Result<u64> {
         while let Ok(r) = self.refused.try_recv() {
             self.refusal(r).await?;
+        }
+        for (id, put) in std::mem::take(&mut self.writing) {
+            self.next.files.push(data_file(id, put.await.map_err(|e| Error::Failed(e.to_string()))??));
         }
         self.seq += 1;
         let round = match (self.seq, self.outbox.round()) {

@@ -42,7 +42,7 @@ pub fn pieces(len: usize) -> Vec<Range<usize>> {
     }
 }
 
-fn store_error(e: object_store::Error) -> Error {
+pub(crate) fn store_error(e: object_store::Error) -> Error {
     match e {
         object_store::Error::NotFound { path, .. } => Error::NotFound(path),
         object_store::Error::Generic { .. } => Error::Transient(e.to_string()),

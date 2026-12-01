@@ -1,6 +1,7 @@
 two different ops are named "clash"; give one of them another name
 t.d was stored by other code than op double here; list it in run() to recompute it
 t.d has no recorded code or stored output; list it in run() to compute it
+t.d was computed on a limit= sample only, an incomplete input here; list it in run() to compute it in full
 t.e reads t.d, which is neither an input column nor computed
 table t is listed, but nothing listed reads it
 v reads live table t directly and through m, which is not listed; list m in run()

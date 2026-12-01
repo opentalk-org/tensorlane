@@ -14,6 +14,7 @@ import pytest
 
 import fieldgraph as fg
 from fieldgraph import codec, worker
+from fieldgraph.blob import Blob
 
 
 def fake():
@@ -93,3 +94,18 @@ def test_worker_unpacks_the_bundle_once_and_loads_a_main_script_from_it(tmp_path
     monkeypatch.setenv("FG_BUNDLE", str(_tar_zst(tmp_path / "b/h2.tar.zst", {"../evil.py": ""})))
     pytest.raises(ValueError, worker.bundle_path).match("outside")
     assert sorted(os.listdir(tmp_path / "b")) == ["h1", "h1.tar.zst", "h2.tar.zst"], "no member escapes; no staging left"  # fmt: skip
+
+
+def test_a_directory_blob_is_a_canonical_tar_that_unpacks_on_use(tmp_path):
+    d = tmp_path / "d"
+    (d / "sub").mkdir(parents=True)
+    (d / "a.txt").write_text("in a dir")
+    (d / "sub" / "b.bin").write_bytes(b"\x00\x01")
+    blobs = {}
+    [cell] = codec.encode({"f": [d]}, blobs).column(0).to_pylist()
+    os.utime(d / "a.txt", (0, 12345))  # a canonical tar keeps no times: the same tree, the same hash
+    assert codec.encode({"f": [d]}).column(0).to_pylist() == [cell]
+    data = blobs[cell["hash"]].read_bytes()
+    got = Blob.at(str(tmp_path / "cache"), cell["hash"], None, lambda h, at, s, e: (data[s:e], len(data)))
+    assert (got / "a.txt").read_text() == "in a dir" and (got / "sub" / "b.bin").read_bytes() == b"\x00\x01"
+    assert sorted(p.name for p in pathlib.Path(got).iterdir()) == ["a.txt", "sub"]

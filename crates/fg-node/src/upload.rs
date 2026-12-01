@@ -303,12 +303,13 @@ fn fits(edge: &Stream, msg: &Msg) -> bool {
     edge.credit() >= bytes + (64 << 10)
 }
 
-/// Dials a peer's data address: a unix socket path. TCP peers need the node's TLS (N-host).
+/// Dials a peer's data address: a unix socket path, else `host:port` over TCP+TLS trusting the
+/// cluster's CA (`Link::dial_trusted`).
 pub(crate) fn dial(addr: String) -> BoxFuture<'static, Result<Link>> {
     Box::pin(async move {
         match addr.strip_prefix("unix:").unwrap_or(&addr) {
             path if path.starts_with('/') => Link::dial(std::path::Path::new(path)).await,
-            _ => Err(Error::Invalid(format!("peer {addr}: TCP peers need the node's TLS config"))),
+            tcp => Link::dial_trusted(tcp).await,
         }
     })
 }

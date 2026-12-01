@@ -16,6 +16,9 @@ def double(x): return x * 2
 def explode(x): yield from range(x)
 def total(xs: typing.Iterator[int]): return sum(xs)
 def fail(x): raise ValueError(f"x is {x}")
+def picky(x):
+    if x == 2: raise ValueError("two")
+    return random.random()
 class Odd(Exception):
     def __init__(self, a, b): super().__init__(a, b)
     __str__ = None
@@ -37,7 +40,7 @@ def serve(m, *calls, seed=1):
     sent = [[] for _ in calls]
     streams = iter([(lambda c=c: next(c), lambda m, b=None, s=s: s.append((m, b))) for c, s in zip(msgs, sent, strict=True)])  # fmt: skip
     asyncio.run(worker.serve(lambda: next(streams, None)))
-    replies = [[(m, b and [r.get("value", r) for r in codec.decode(b)]) for m, b in s] for s in sent]  # fmt: skip
+    replies = [[(m, b and [r if "__fg_error" in r else r.get("value", r) for r in codec.decode(b)]) for m, b in s] for s in sent]  # fmt: skip
     assert all("Error" in r[-1][0] or (r[-1] == END and "Stats" in r[-2][0]) for r in replies)
     return [[x for x in r if "Stats" not in x[0]] for r in replies]
 
@@ -82,3 +85,11 @@ def test_worker_seeds_generators_from_the_call_seed(module, tmp_path, monkeypatc
     m = module(SRC)
     ((_, values), _) = serve(m, (m.draw.entry.split(":")[1], {"x": [1, 2, 3]}), seed=seed)[0]
     assert values == [random.Random(seed).random()] * 3, "a Batch call takes its first row's seed"
+
+
+def test_a_call_over_rows_seeds_each_row_and_fails_rows_alone(module):
+    ((batch, rows), end) = serve(module(SRC), ("picky", {"x": [1, 2, 1], "__fg_seed": [5, 6, 5]}))[0]
+    assert (batch, end) == ("Batch", END)
+    assert rows[0]["value"] == rows[2]["value"] == random.Random(5).random(), "each row seeded on its own"
+    assert rows[1]["value"] is None and json.loads(rows[1]["__fg_error"])["message"] == "two"
+    assert (rows[0]["__fg_error"], rows[2]["__fg_error"]) == (None, None)

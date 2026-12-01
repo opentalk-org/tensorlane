@@ -102,6 +102,12 @@ pub type Hits = BTreeMap<TableId, Vec<(JobId, Vec<(Key, At)>)>>;
 /// version its parts probed. Tables whose parts carry no `_id`s cost nothing.
 pub async fn hits(store: &Store, catalog: &Catalog, taken: &[(StreamId, Vec<Pending>)]) -> Result<Hits> {
     let mut by_table: BTreeMap<TableId, (u64, Vec<Key>)> = BTreeMap::new();
+    // A row the round's parts void (a view's −1 row) is gone when they rewrite its `_id`.
+    let voided: BTreeSet<(TableId, FileId, u32)> = taken
+        .iter()
+        .flat_map(|((_, t), ps)| ps.iter().flat_map(|p| &p.part.voids).map(move |v| (*t, v)))
+        .flat_map(|(t, (f, rows))| rows.iter().map(move |r| (t, *f, *r)))
+        .collect();
     for ((_, t), ps) in taken {
         for p in ps.iter().filter(|p| !p.ids.is_empty()) {
             let e = by_table.entry(*t).or_insert((u64::MAX, vec![]));
@@ -131,7 +137,7 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &[(StreamId, Vec<Pend
             catalog.versions(t).await?.into_iter().filter_map(|v| Some((v.version, v.job?))).collect();
         let mut sides: BTreeMap<JobId, Vec<(Key, At)>> = BTreeMap::new();
         for (k, row) in keys.into_iter().zip(found) {
-            let Some(row) = row else { continue };
+            let Some(row) = row.filter(|r| !voided.contains(&(t, r.file, r.row))) else { continue };
             let job = version.get(&row.file).and_then(|v| jobs.get(v)).copied().unwrap_or(JobId(0));
             sides.entry(job).or_default().push((k, (Pos::default(), row)));
         }

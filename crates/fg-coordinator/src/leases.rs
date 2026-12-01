@@ -16,7 +16,7 @@ use crate::intake::StreamId;
 use fg_link::{Link, Stream};
 use fg_model::ids::{GenId, TableId};
 use fg_model::rpc::WorkerDef;
-use fg_model::wire::{Follower, Followers, Hello, Lease, Msg, NodeLoad};
+use fg_model::wire::{Ended, Follower, Followers, Hello, Lease, Msg, NodeLoad, Outcome};
 use fg_store::serve::{LeaseSet, NodeLease};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -265,8 +265,11 @@ impl Fleet {
 
 impl Shared {
     /// Sends a placed lease on a new `lease/<gen>` stream of its node's link.
-    pub(crate) async fn send_lease(self: &Arc<Self>, link: Arc<Link>, lease: Lease) {
+    /// Every lease names the placed tables (`store=`), so its node reads and writes them there.
+    pub(crate) async fn send_lease(self: &Arc<Self>, link: Arc<Link>, mut lease: Lease) {
         let g = lease.generation;
+        let Ok(tables) = self.catalog.tables().await else { return }; // unsent: the lease expires and is relet
+        lease.state.stores = tables.into_iter().filter_map(|t| Some((t.id, t.store?))).collect();
         let opened = match link.open(&format!("lease/{}", g.0)).await {
             Ok(stream) => stream.send(Msg::Lease(Box::new(lease))).await.map(|_| Arc::new(stream)),
             Err(e) => Err(e),
@@ -321,6 +324,17 @@ impl Shared {
         };
         let read: BTreeSet<TableId> = held.iter().flat_map(|h| &h.lease.inputs).map(|i| i.table).collect();
         self.send_followers(&read).await;
+        // Its followers wait for every writer's end: one whose edge never opened ends here.
+        let writes = held.as_ref().map(|h| crate::facts::writes(&h.lease)).unwrap_or_default();
+        let followers: Vec<Arc<Stream>> = {
+            let fleet = self.fleet.lock().unwrap();
+            let reads = |h: &&Held| h.lease.inputs.iter().any(|i| writes.contains(&i.table));
+            fleet.leases.values().filter(reads).filter_map(|h| h.stream.clone()).collect()
+        };
+        for f in followers {
+            let ended = Ended { generation: g, last: vec![], outcome: Outcome::Done };
+            let _ = f.send(Msg::Ended(ended)).await;
+        }
         if let Some(stream) = held.and_then(|h| h.stream) {
             stream.close().await;
         }

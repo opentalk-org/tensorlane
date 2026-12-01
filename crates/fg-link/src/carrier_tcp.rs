@@ -38,6 +38,15 @@ pub struct Tls {
     pub token: Option<String>,
 }
 
+impl Tls {
+    /// The cluster's CA certificate (PEM): `FG_CA`, else `~/.fieldgraph/ca.pem`.
+    pub fn cluster_ca() -> Result<Vec<u8>> {
+        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let ca = std::env::var("FG_CA").map_or_else(|_| home.join(".fieldgraph/ca.pem"), Into::into);
+        std::fs::read(&ca).map_err(|e| Error::Invalid(format!("CA {}: {e}", ca.display())))
+    }
+}
+
 /// Who is on the other end of a link.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Peer {
@@ -99,10 +108,7 @@ impl Link {
     /// A link to a cluster process at `addr`, trusting `FG_CA`, else `~/.fieldgraph/ca.pem`; the
     /// hello carries `FG_TOKEN`.
     pub async fn dial_trusted(addr: &str) -> Result<Link> {
-        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
-        let ca = std::env::var("FG_CA").map_or_else(|_| home.join(".fieldgraph/ca.pem"), Into::into);
-        let ca = std::fs::read(&ca).map_err(|e| Error::Invalid(format!("CA {}: {e}", ca.display())))?;
-        let token = std::env::var("FG_TOKEN").ok();
+        let (ca, token) = (Tls::cluster_ca()?, std::env::var("FG_TOKEN").ok());
         Link::dial_tcp(addr, Tls { ca, cert: vec![], key: vec![], stripes: 4, remote: true, token }).await
     }
 

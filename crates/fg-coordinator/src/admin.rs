@@ -181,7 +181,7 @@ impl Shared {
 
     /// Where blob `hash` sits among the client packs (no table), newest first.
     pub(crate) async fn blob_at(&self, hash: &str) -> Result<Option<[u8; 16]>> {
-        Ok(self.blobs_in(&[hash], None).await?.pop().flatten())
+        Ok(self.blobs_in(&[hash], crate::chains::Packs::Client).await?.pop().flatten())
     }
 
     pub(crate) fn remember_blob(&self, hash: &str, at: [u8; 16]) {

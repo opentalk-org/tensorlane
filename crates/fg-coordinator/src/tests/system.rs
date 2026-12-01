@@ -2,6 +2,7 @@ use super::*;
 use crate::leases::tests::coordinator;
 use arrow_array::{ArrayRef, Int64Array, ListArray, StringArray};
 use fg_model::rpc::{Rpc, TableOptions};
+use fg_model::ids::GenId;
 
 fn rows(from: i64) -> RecordBatch {
     let id: ArrayRef = Arc::new(StringArray::from_iter_values([format!("r{from}")]));
@@ -42,15 +43,16 @@ fn system_leases(c: &crate::Coordinator) -> Vec<Lease> {
 async fn small_fragments_get_one_compaction_and_a_failed_one_is_not_retried() {
     let (c, _store) = coordinator().await;
     for i in 0..8 {
-        c.control(Rpc::Append { table: "t".into() }, vec![rows(10 + i)]).await.unwrap();
+        // The plain control path: no edit schedules on its own, so only `maintain` below does.
+        crate::control::control(&c.0, Rpc::Append { table: "t".into() }, vec![rows(10 + i)]).await.unwrap();
     }
     let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
-    // The append that makes the 8th fragment leases it; later checks add no second one.
-    c.0.maintain([t].into()).await;
+    // Two concurrent checks lease it once.
+    tokio::join!(c.0.maintain([t].into()), c.0.maintain([t].into()));
     let leases = system_leases(&c);
     let [lease] = &leases[..] else { panic!("one compaction: {leases:?}") };
     let Work::System(SystemOp::Compact { fragments }) = &lease.work else { panic!() };
-    assert_eq!(fragments.len(), AT, "leased by the edit that made {AT} fragments");
+    assert!(fragments.len() >= AT, "one group of every small fragment: {fragments:?}");
     assert!(lease.env.workers.is_empty(), "no workers: it takes no user capacity");
     // That compaction failed: the table gets no other on its own.
     c.0.fleet.lock().unwrap().waiting.clear();
@@ -59,4 +61,34 @@ async fn small_fragments_get_one_compaction_and_a_failed_one_is_not_retried() {
     c.0.catalog.put_job(&job).await.unwrap();
     c.0.maintain([t].into()).await;
     assert!(system_leases(&c).is_empty(), "a failed compaction is not retried every round");
+}
+
+#[tokio::test]
+async fn a_compaction_yields_to_a_user_lease_granted_over_its_fragments() {
+    use crate::leases::tests::{hello, lease, node};
+    let (c, _store) = coordinator().await;
+    for i in 0..8 {
+        crate::control::control(&c.0, Rpc::Append { table: "t".into() }, vec![rows(10 + i)]).await.unwrap();
+    }
+    let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
+    let n = node(&c).await;
+    let _beat = hello(&n, "a", true).await;
+    c.0.maintain([t].into()).await;
+    let (_s, compaction) = lease(&n).await;
+    let Work::System(SystemOp::Compact { fragments }) = &compaction.work else { panic!("{compaction:?}") };
+    let gens = [(compaction.generation, t)];
+    assert!(c.0.yields(&gens).await.unwrap().is_empty(), "alone, it commits");
+    // A user lease over one of its fragments, granted while it runs.
+    let mut user = Lease::new(JobId(99), GenId(999), t, Work::Graph(vec![]), 0..0);
+    user.region.fragments = Some(vec![fragments[0]]);
+    c.0.grant_group(vec![user]).await;
+    let _user = lease(&n).await;
+    assert_eq!(c.0.yields(&gens).await.unwrap(), [compaction.job], "it yields: its parts are dropped");
+    // Cancelled, not failed: once the user lease ends, the table is compacted again.
+    c.0.stop(compaction.job, crate::jobs::Event::Cancel).await;
+    c.0.release(compaction.generation).await;
+    c.0.release(GenId(999)).await;
+    c.0.maintain([t].into()).await;
+    let (_s, again) = lease(&n).await;
+    assert!(matches!(again.work, Work::System(_)) && again.job != compaction.job, "{again:?}");
 }

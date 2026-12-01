@@ -211,6 +211,20 @@ pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Re
     Ok(())
 }
 
+/// Commits catalog-only `edits` as a round, under the edited tables' locks: each table with data
+/// records them in a metadata-only version's manifest, so recovery replays them.
+pub(crate) async fn edit(
+    s: &crate::Shared,
+    edits: Vec<(TableId, fg_store::reconcile::CatalogEdit)>,
+) -> Result<()> {
+    let _lock = s.locks.lock(edits.iter().map(|e| e.0)).await;
+    let tables: std::collections::BTreeSet<TableId> = edits.iter().map(|e| e.0).collect();
+    let record = fg_store::catalog::RoundRecord { edits, ..Default::default() };
+    crate::round::commit_round(&s.store, &s.catalog, &s.blocks, &[], record).await?;
+    tables.into_iter().for_each(|t| s.facts.forget(t)); // a new (metadata) version
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "tests/blocks.rs"]
 mod tests;

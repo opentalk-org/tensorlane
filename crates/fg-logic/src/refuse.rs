@@ -14,6 +14,10 @@ pub enum PlanError {
     ChangedUpstream { column: String, op: String },
     #[error("{column} has no recorded code or stored output; list it in run() to compute it")]
     NoRecordedCode { column: String },
+    #[error(
+        "{column} was computed on a limit= sample only, an incomplete input here; list it in run() to compute it in full"
+    )]
+    Sampled { column: String },
     #[error("{by} reads {column}, which is neither an input column nor computed")]
     MissingInput { column: String, by: String },
     #[error("table {table} is listed, but nothing listed reads it")]
@@ -60,6 +64,8 @@ pub enum Recorded {
     Input,
     /// Computed under its current recipe's op key.
     Computed(Key),
+    /// Computed under that op key by a `limit=` run only: some rows have no cell.
+    Sampled(Key),
 }
 
 /// The facts refusals read, fetched for the graph's names only.
@@ -119,7 +125,10 @@ pub fn check(g: &GraphSpec, sel: &Selection, facts: &Facts) -> Result<(), PlanEr
         };
         match facts.columns.get(&(table.clone(), column.clone())) {
             Some(Recorded::Computed(k)) if *k == op.op_key => {}
-            Some(Recorded::Computed(_)) => {
+            Some(Recorded::Sampled(k)) if *k == op.op_key => {
+                return Err(PlanError::Sampled { column: label(name) });
+            }
+            Some(Recorded::Computed(_) | Recorded::Sampled(_)) => {
                 return Err(PlanError::ChangedUpstream { column: label(name), op: op.name.clone() });
             }
             _ => {

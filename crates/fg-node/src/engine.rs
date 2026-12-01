@@ -80,6 +80,11 @@ pub(crate) trait Driver: Send {
     fn wake_on(&mut self, _: Arc<tokio::sync::Notify>) -> bool {
         false
     }
+    /// Whether its output rows keep their input rows' positions and it passes input marks on in
+    /// order, after the rows before them: a lease of such drivers sends `Advanced` marks.
+    fn advances(&self) -> bool {
+        false
+    }
 }
 
 /// The node role: its store, process table and upload window.
@@ -88,6 +93,8 @@ pub struct Node {
     pub(crate) procs: Arc<Procs>,
     pub(crate) host: Arc<Host>,
     pub(crate) window: Window,
+    /// Blobs its workers put, until a cell run naming them is published.
+    pub(crate) puts: crate::serve::Puts,
     /// The commit interval and the lease deadline, in ms.
     interval: AtomicU64,
     deadline: AtomicU64,
@@ -102,7 +109,8 @@ impl Node {
         let procs = Arc::new(Procs::new(config.launchers, IDLE)?);
         let ms = |d: Duration| AtomicU64::new(d.as_millis() as u64);
         let (interval, deadline) = (ms(env.commit_interval), ms(env.lease_deadline));
-        Ok(Node { store: config.store, procs, host, window, interval, deadline })
+        let puts = Default::default();
+        Ok(Node { store: config.store, procs, host, window, puts, interval, deadline })
     }
 
     /// One part per `d`: the coordinator's commit interval.
@@ -152,11 +160,14 @@ impl Node {
     pub(crate) async fn run_replying(
         &self,
         lease: Lease,
-        input: mpsc::Receiver<Msg>,
+        input: mpsc::Receiver<(GenId, Msg)>,
         (control, replies): (mpsc::Receiver<Msg>, Option<mpsc::Sender<Msg>>),
         link: &fg_link::Link,
         out: mpsc::Sender<Msg>,
     ) -> Result<Vec<(TableId, u64)>> {
+        for (t, location) in &lease.state.stores {
+            fg_store::placement::route(&self.store, *t, location).await?;
+        }
         let generation = lease.generation;
         let publish = async |t: TableId| link.open(&format!("publish/{}/{}", generation.0, t.0)).await;
         let bytes = match &lease.work {
@@ -174,7 +185,7 @@ impl Node {
         let ms = |a: &AtomicU64| Duration::from_millis(a.load(Relaxed));
         if let Some((mut actor, asks)) = crate::calls::actor(self, &lease, &ir, &p.packed).await? {
             let mut sink = Sink::new(self.store.clone(), p, out, ms(&self.interval));
-            sink.puts = self.host.puts.clone();
+            sink.puts = self.puts.clone();
             actor.serve(asks, &mut sink).await?;
             sink.publish(Round::Now).await?;
             sink.publisher.settled().await?;
@@ -203,7 +214,7 @@ impl Node {
         let read = drivers.iter().filter(|d| d.writes().is_some()).flat_map(|d| d.inputs());
         let internal = read.map(|i| i.table).filter(|t| writes.contains(t)).collect();
         let mut sink = Sink::new(self.store.clone(), p, rows, ms(&self.interval));
-        sink.puts = self.host.puts.clone();
+        sink.puts = self.puts.clone();
         sink.tables(others, internal);
         sink.fragments = gated.then(|| (first, queue.clone(), None));
         let control = tokio::spawn(answer(control, at, queue, replies, (followers, notices)));

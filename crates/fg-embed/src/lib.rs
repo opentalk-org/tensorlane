@@ -190,7 +190,7 @@ impl Embed {
         }
         let (client, served) = fg_link::pair(Carrier::Mem(Faults::default())).await?;
         let c2 = c.clone();
-        host.spawn(async move { c2.serve_client(served).await });
+        host.spawn(async move { c2.serve_client(served, None).await });
         if let Some((path, lock)) = socket {
             let _ = std::fs::remove_file(&path);
             let listener = Listener::bind(&path, Carrier::Memfd).await?;
@@ -236,7 +236,7 @@ async fn accept(c: Coordinator, listener: Listener) -> Result<()> {
     loop {
         let link = listener.accept().await?;
         let c = c.clone();
-        tokio::spawn(async move { c.serve_client(link).await });
+        tokio::spawn(async move { c.serve_client(link, None).await });
     }
 }
 

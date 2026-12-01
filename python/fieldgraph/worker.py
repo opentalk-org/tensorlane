@@ -5,7 +5,9 @@ framed by the native `CallStream`); the native Link carries them.
 
 One call stream each: optional `Init`s (an instance for later calls: a class op or an actor),
 then a `Call` or `ActorCall`s. The reply, ending with `Stats` and `Mark::End`, or one `Error`:
-- a function, or a `Batch` call over lists: `Batch` of a `value` column (≤1,024 rows each);
+- a function, or a `Batch` call over lists: `Batch` of a `value` column (≤1,024 rows each); a
+  function's call over several rows seeds each row (`__fg_seed`) and runs it alone: a row that
+  raises gets a null value and its `Error` fields as JSON in an `__fg_error` column;
 - a non-generator with stream parameters: `Return{row}` per argument row;
 - a generator: `Yield{row, read}` batches of consecutive records of one type (schema metadata `fg.type`,
   K13), and after a yield of the `resume=` type `Checkpoint{row, read}` with its codec bytes
@@ -28,6 +30,7 @@ import functools
 import importlib
 import importlib.abc
 import inspect
+import json
 import os
 import random
 import shutil
@@ -110,9 +113,8 @@ def remote_error(type_name: str, message: str, traceback: str) -> BaseException:
     RuntimeError with the recorded text."""
     module, _, qualname = type_name.rpartition(".")
     try:
-        err = functools.reduce(getattr, qualname.split("."), importlib.import_module(module or "builtins"))(
-            message
-        )
+        cls = functools.reduce(getattr, qualname.split("."), importlib.import_module(module or "builtins"))
+        err = cls(message)
     except Exception:  # noqa: BLE001 (the type may not take a message)
         err = None
     return err if isinstance(err, BaseException) else RuntimeError(f"{type_name}: {message}\n{traceback}")
@@ -131,11 +133,8 @@ def _resume_type(o: Op):
         return None
     hint = typing.get_type_hints(o.fn.__init__ if o.is_class else o.fn)[o.resume]
     union = typing.get_origin(hint) in (typing.Union, types.UnionType)  # `T | None`: the state is a T
-    return tuple(
-        typing.get_origin(a) or a
-        for a in (typing.get_args(hint) if union else (hint,))
-        if a is not type(None)
-    )
+    args = typing.get_args(hint) if union else (hint,)
+    return tuple(typing.get_origin(a) or a for a in args if a is not type(None))
 
 
 class _Yields:
@@ -207,14 +206,13 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
     fn = _instance(inbox, call, o) if o.is_class else o.fn
     seed_all(call["seed"])
     columns, resume = inbox.columns(args), _resume_type(o)
-    columns.pop("__fg_rank", None)
-    states = columns.pop("__fg_resume", None)
+    states, seeds, _ = (columns.pop(k, None) for k in ("__fg_resume", "__fg_seed", "__fg_rank"))
     inbox.streams = list(call.get("streams", o.streams))
     streams = {s: Stream(inbox, s) for s in inbox.streams}
+    errors = []
     if call.get("batch"):  # one call over the columns, seeded from the first row; constants once
-        once = (
-            {f.name for f in args.schema if b"fg.constant" in (f.metadata or {})} if args is not None else ()
-        )
+        named = args.schema if args is not None else ()
+        once = {f.name for f in named if b"fg.constant" in (f.metadata or {})}
         kwargs = {k: v[0] if k in once else v for k, v in columns.items() if v}
         if states:
             kwargs[o.resume] = [None if x is None else state_value(x) for x in states]
@@ -226,17 +224,27 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
                 r[o.resume] = state_value(state)
         values = []
         for i, r in enumerate(rows):
+            if seeds:  # a call of several rows seeds each as a call of its own
+                seed_all(seeds[i])
             yields = _Yields(inbox, i, resume, call["call_key"])
-            value = await _invoke(fn, {**r, **streams}, yields)
-            yields.flush()
             if o.yields or streams:
+                value = await _invoke(fn, {**r, **streams}, yields)
+                yields.flush()
                 if value is not None or not o.yields:
                     inbox.reply({"Return": {"row": i}}, {"value": [value]})
-            else:
-                values.append(value)
+                continue
+            try:  # a row that raises fails alone; an out-of-memory fails the call, which halves
+                value, error = await _invoke(fn, r, yields), None
+            except Exception as e:  # the node retries the row alone
+                if len(rows) == 1 or isinstance(e, MemoryError):
+                    raise
+                value, error = None, json.dumps(_error(e)["Error"])
+            values.append(value), errors.append(error)
     if not (o.yields or streams):
         for i in range(0, max(len(values), 1), CHUNK):
-            inbox.reply("Batch", {"value": values[i : i + CHUNK]}, declared={"value": o.returns})
+            out, failed = {"value": values[i : i + CHUNK]}, errors[i : i + CHUNK]
+            out |= {"__fg_error": failed} if any(failed) else {}
+            inbox.reply("Batch", out, declared={"value": o.returns})
 
 
 async def _actor(inbox: Inbox, o: Op, inst, meta, body, call_key: str) -> None:
@@ -278,11 +286,8 @@ async def _serve(inbox: Inbox) -> None:
         return await _actor(inbox, o, inst, meta, body, init["instance"])
     if not (isinstance(meta, dict) and "Call" in meta):
         return
-    call, tmpdir, saved = (
-        meta["Call"],
-        meta["Call"].get("tmpdir"),
-        (os.environ.get("TMPDIR"), tempfile.tempdir),
-    )
+    call, saved = meta["Call"], (os.environ.get("TMPDIR"), tempfile.tempdir)
+    tmpdir = call.get("tmpdir")
     if tmpdir:
         os.environ["TMPDIR"] = tempfile.tempdir = inbox.tmp = tmpdir
     _mark(call["call_key"], "start")
@@ -342,8 +347,7 @@ async def serve(accept) -> None:
 
 
 def detach_stdin() -> None:
-    fd = os.open(os.devnull, os.O_RDONLY)
-    os.dup2(fd, 0)
+    os.dup2(fd := os.open(os.devnull, os.O_RDONLY), 0)
     os.close(fd)
 
 
@@ -372,11 +376,8 @@ def bundle_path() -> None:
 
 def _member(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo:
     """A bundle holds regular files at relative paths; anything else is refused."""
-    if (
-        os.path.isabs(member.name)
-        or ".." in member.name.split("/")
-        or not (member.isfile() or member.isdir())
-    ):
+    outside = os.path.isabs(member.name) or ".." in member.name.split("/")
+    if outside or not (member.isfile() or member.isdir()):
         raise ValueError(f"bundle member {member.name!r} is outside the bundle or not a file")
     return tarfile.data_filter(member, dest)
 

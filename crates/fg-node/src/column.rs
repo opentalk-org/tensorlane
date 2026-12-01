@@ -16,6 +16,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array, new_null_array};
 use arrow_schema::DataType;
+use fg_model::formats::Loc;
 use fg_model::ids::{FileId, Key};
 use fg_model::{Error, Result};
 use fg_store::cellrun_io::Ref;
@@ -52,7 +53,7 @@ pub(crate) struct Column<'a> {
 pub(crate) struct Computed {
     /// The input with the stage's column set.
     pub batch: RecordBatch,
-    /// Failure records, see `batcher::records`.
+    /// Failure records, see `records::records`.
     pub errors: Option<RecordBatch>,
     /// Call records (`fg.calls`), see `records::calls`.
     pub calls: Option<RecordBatch>,
@@ -77,47 +78,42 @@ impl<'a> Column<'a> {
     /// Computes the stage over `batch` but rows in `skip`, whose inputs failed: they get no
     /// call, no cell and no failure record.
     pub(crate) async fn compute(&self, batch: RecordBatch, skip: &BTreeSet<usize>) -> Result<Computed> {
-        let addrs =
-            batch.column_by_name(ADDR).ok_or_else(|| Error::Invalid("rows without _rowaddr".into()))?;
-        let addrs = addrs.as_primitive::<UInt64Type>();
-        let (n, ids) = (batch.num_rows(), batch.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()));
-        let sliced = |r: usize| ids.is_some_and(|ids| self.sliced.contains(ids.value(r)));
-        let covered = |r: usize| self.covered.contains(&FileId(addrs.value(r) >> 32)) && !sliced(r);
-        let open: Vec<usize> = (0..n).filter(|r| !skip.contains(r) && !covered(*r)).collect();
-        let (mut sources, st) = ((0..n).map(|_| Source::Covered).collect::<Vec<_>>(), &self.stage);
-        let keys = match open.is_empty() {
-            true => vec![],
-            false => stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, &batch)?,
-        };
-        let probed: Vec<Key> = open.iter().map(|r| keys[*r]).collect();
+        let (open, keys, probed) = self.probe(&batch, skip).await?;
+        let (mut sources, st) =
+            ((0..batch.num_rows()).map(|_| Source::Covered).collect::<Vec<_>>(), &self.stage);
         let mut misses = vec![];
-        for (&r, hit) in open.iter().zip(self.hits.probe(&self.store, &probed).await?) {
+        for (&r, hit) in open.iter().zip(probed) {
             match hit {
-                Some(loc) if !sliced(r) => sources[r] = Source::Hit(self.hits.get(&self.store, loc).await?),
-                _ => misses.push(r),
+                Some(loc) => sources[r] = Source::Hit(self.hits.get(&self.store, loc).await?),
+                None => misses.push(r),
             }
         }
         let cost = st.op.exec.batch.as_ref().and_then(|b| b.cost.as_deref());
         let cost = cost.and_then(|c| batch.column_by_name(c));
         let costs = cost.map(|c| batcher::costs(&take(c, &rows(&misses), None)?)).transpose()?;
-        let groups = batcher::pack(misses.len(), costs.as_deref(), st.op.exec.batch.as_ref());
+        let groups =
+            batcher::pack(misses.len(), self.limit.rows(), costs.as_deref(), st.op.exec.batch.as_ref());
         let log = std::sync::Mutex::new(vec![]);
-        let call = |group: Vec<usize>| -> BoxFuture<'_, Result<(Meta, ArrayRef), batcher::Fault>> {
+        type Got = ((Meta, ArrayRef), Vec<(usize, batcher::Fault)>);
+        let call = |group: Vec<usize>| -> BoxFuture<'_, Result<Got, batcher::Fault>> {
             let picked: Vec<usize> = group.iter().map(|i| misses[*i]).collect();
-            let (batch, key, log) = (&batch, keys[picked[0]], &log);
+            let (batch, key, log, keys) = (&batch, keys[picked[0]], &log, &keys);
             Box::pin(async move {
                 let started = records::micros();
                 let got = async {
                     let lost = |e: Error| batcher::Fault::Lost(e.to_string());
-                    let args = stamp::args(&st.params, batch, &picked).map_err(lost)?;
+                    let mut args = stamp::args(&st.params, batch, &picked).map_err(lost)?;
+                    if st.op.exec.batch.is_none() {
+                        args = seeded(args, picked.iter().map(|r| keys[*r])).map_err(lost)?;
+                    }
                     let call = stamp::call(&st.op, key, args);
-                    let replies = batcher::exchange(&self.slots, call, self.policy.timeout).await?;
-                    batcher::values(replies, picked.len())
+                    let timeout = self.policy.timeout.map(|t| t * picked.len() as u32); // per row
+                    batcher::values(batcher::exchange(&self.slots, call, timeout).await?, picked.len())
                 };
                 let got = got.await;
                 let (mut log, ok) = (log.lock().unwrap(), got.is_ok());
                 let attempt = 1 + log.iter().filter(|c: &&CallRecord| c.key == key).count() as u32;
-                let rows = (picked.len(), got.as_ref().map_or(0, |(_, a)| a.len()));
+                let rows = (picked.len(), got.as_ref().map_or(0, |((_, a), bad)| a.len() - bad.len()));
                 log.push(CallRecord { key, attempt, rows, at: (started, records::micros()), ok });
                 got
             })
@@ -138,6 +134,48 @@ impl<'a> Column<'a> {
         let computed =
             self.assemble(batch, sources, open.iter().map(|r| (*r, keys[*r])).collect(), replies, failed);
         Ok(Computed { calls, ..computed? })
+    }
+
+    /// The rows of `batch` but `skip` and covered ones, every row's cell key, and the cache hit of
+    /// each open row (none for a row `refresh=` calls again).
+    async fn probe(
+        &self,
+        batch: &RecordBatch,
+        skip: &BTreeSet<usize>,
+    ) -> Result<(Vec<usize>, Vec<Key>, Vec<Option<Loc>>)> {
+        let addrs =
+            batch.column_by_name(ADDR).ok_or_else(|| Error::Invalid("rows without _rowaddr".into()))?;
+        let addrs = addrs.as_primitive::<UInt64Type>();
+        let (n, ids) = (batch.num_rows(), batch.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()));
+        let sliced = |r: usize| ids.is_some_and(|ids| self.sliced.contains(ids.value(r)));
+        let covered = |r: usize| self.covered.contains(&FileId(addrs.value(r) >> 32)) && !sliced(r);
+        let open: Vec<usize> = (0..n).filter(|r| !skip.contains(r) && !covered(*r)).collect();
+        let st = &self.stage;
+        let keys = match open.is_empty() {
+            true => vec![],
+            false => stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, batch)?,
+        };
+        let probed: Vec<Key> = open.iter().map(|r| keys[*r]).collect();
+        let hits = self.hits.probe(&self.store, &probed).await?;
+        let hits = open.iter().zip(hits).map(|(r, h)| h.filter(|_| !sliced(*r))).collect();
+        Ok((open, keys, hits))
+    }
+
+    /// `batch` cut into slices of at most one call's rows that miss (`Limit::rows` for a row op,
+    /// `max_items` for a `Batch` op): hits and covered rows cost no call, so they never cut, and a
+    /// batch of hits is one slice.
+    pub(crate) async fn cuts(&self, batch: &RecordBatch) -> Result<Vec<std::ops::Range<usize>>> {
+        let per =
+            self.stage.op.exec.batch.as_ref().map_or(self.limit.rows(), |b| b.max_items.max(1) as usize);
+        if batch.num_rows() <= per {
+            return Ok(vec![0..batch.num_rows()]);
+        }
+        let (open, _, hits) = self.probe(batch, &BTreeSet::new()).await?;
+        let misses = open.iter().zip(hits).filter(|(_, h)| h.is_none()).map(|(r, _)| *r);
+        let mut starts: Vec<usize> = misses.step_by(per).skip(1).collect();
+        starts.insert(0, 0);
+        starts.push(batch.num_rows());
+        Ok(starts.windows(2).map(|w| w[0]..w[1]).filter(|r| !r.is_empty()).collect())
     }
 
     /// Sets the stage's column from `sources` and gathers the failure records.
@@ -194,7 +232,7 @@ impl<'a> Column<'a> {
         let batch = stamp::with_column(&batch, &column, meta, values)?;
         let records: Vec<(usize, String, &Failure)> =
             failed.iter().map(|f| (f.0, f.1.clone(), &f.2)).collect();
-        let errors = batcher::records(&batch, &column, &self.stage.op.name, &records)?;
+        let errors = crate::records::records(&batch, &column, &self.stage.op.name, &records)?;
         let failed_row = |r: usize| failed.iter().any(|f| f.0 == r);
         let cells = keys.into_iter().map(|(r, k)| (r, k, failed_row(r), refs.get(&r).copied())).collect();
         Ok(Computed { batch, errors, calls: None, computed, cells, column })
@@ -203,4 +241,20 @@ impl<'a> Column<'a> {
 
 pub(crate) fn rows(rows: &[usize]) -> UInt32Array {
     UInt32Array::from_iter_values(rows.iter().map(|r| *r as u32))
+}
+
+/// `args` with `__fg_seed`: each row's seed from its cell key, so a row op's call over several
+/// rows seeds each row as a call of its own would.
+pub(crate) fn seeded(args: RecordBatch, keys: impl Iterator<Item = Key>) -> Result<RecordBatch> {
+    let seeds: ArrayRef = std::sync::Arc::new(arrow_array::UInt64Array::from_iter_values(
+        keys.map(|k| fg_logic::keys::seed(&k)),
+    ));
+    let mut fields = args.schema().fields().to_vec();
+    fields.push(std::sync::Arc::new(arrow_schema::Field::new(
+        "__fg_seed",
+        arrow_schema::DataType::UInt64,
+        false,
+    )));
+    let columns = args.columns().iter().cloned().chain([seeds]).collect();
+    Ok(RecordBatch::try_new(std::sync::Arc::new(arrow_schema::Schema::new(fields)), columns)?)
 }

@@ -3,6 +3,7 @@
 //! resolve through the overlay provider, so SQL and `get` see the same recipe visibility; `fg.*`
 //! resolves through the system provider. Only queries run; `functions` adds what DataFusion lacks.
 //! Results stream batch by batch (`stream`); `query` collects them for callers that want all.
+//! Clients read a blob column as its content hash (`blob_hashes`, applied by `serve`).
 
 use crate::catalog::Catalog;
 use crate::objstore::Store;
@@ -170,6 +171,35 @@ pub(crate) async fn stream_as(
     Ok(once.filter_map(futures::future::ready).boxed())
 }
 
+/// `batch` with each blob column (field tag `fg` = `blob`) as its content hash: `p.get(hash)` opens
+/// it, and its pack location stays internal.
+pub(crate) fn blob_hashes(batch: RecordBatch) -> Result<RecordBatch> {
+    use arrow_array::{Array, cast::AsArray};
+    let blob = |f: &arrow_schema::Field| {
+        f.metadata().get("fg").is_some_and(|t| t == "blob")
+            && matches!(f.data_type(), arrow_schema::DataType::Struct(_))
+    };
+    if !batch.schema().fields().iter().any(|f| blob(f)) {
+        return Ok(batch);
+    }
+    let (mut fields, mut columns) = (vec![], vec![]);
+    for (f, c) in batch.schema().fields().iter().zip(batch.columns()) {
+        if !blob(f) {
+            (fields.push(f.clone()), columns.push(c.clone()));
+            continue;
+        }
+        let s = c.as_struct();
+        let hash =
+            s.column_by_name("hash").ok_or_else(|| Error::Corrupt(format!("blob column {}", f.name())))?;
+        let nulls = arrow_buffer::NullBuffer::union(s.nulls(), hash.nulls());
+        let hash = arrow_array::make_array(hash.to_data().into_builder().nulls(nulls).build()?);
+        fields.push(Arc::new(arrow_schema::Field::new(f.name(), hash.data_type().clone(), true)));
+        columns.push(hash);
+    }
+    let schema = arrow_schema::Schema::new_with_metadata(fields, batch.schema().metadata().clone());
+    Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
+}
+
 /// The planned query; only queries plan.
 pub(crate) async fn plan(
     store: &Store,
@@ -185,12 +215,68 @@ pub(crate) async fn plan(
     let state = ctx.state();
     let dialect = state.config().options().sql_parser.dialect;
     let mut statement = state.sql_to_statement(&rewrite(q, params)?, &dialect).map_err(invalid)?;
+    if let Some(fleet) = &session.fleet {
+        let named = state.resolve_table_references(&statement).map_err(invalid)?;
+        attach(&ctx, catalog, session, fleet.as_ref(), &named).await?;
+    }
     if let Some(s) = gate(&mut statement)? {
         hide_system(&ctx, s).await;
     }
     let plan = state.statement_to_plan(statement).await.map_err(invalid)?;
     only_queries.verify_plan(&plan).map_err(|e| read_only(&e))?;
     ctx.execute_logical_plan(plan).await.map_err(invalid)
+}
+
+/// Registers the other projects of the cluster that `named` reaches: `project.t` in this
+/// project's organization, `org.project.t` in any; each project as a schema of its organization's
+/// catalog (and of the default one for this organization). A session of one organization naming
+/// another's project is refused.
+async fn attach(
+    ctx: &SessionContext,
+    catalog: &Catalog,
+    session: &Session,
+    fleet: &dyn crate::serve::Fleet,
+    named: &[datafusion::common::TableReference],
+) -> Result<()> {
+    use datafusion::catalog::{CatalogProvider, MemoryCatalogProvider};
+    use datafusion::common::TableReference as R;
+    let own = crate::serve::org(catalog).await?;
+    for r in named {
+        let (org, project) = match r {
+            R::Partial { schema, .. } if !["public", "fg"].contains(&schema.as_ref()) => {
+                (own.as_str(), schema)
+            }
+            R::Full { catalog, schema, .. } => (catalog.as_ref(), schema),
+            _ => continue,
+        };
+        if session.org.as_deref().is_some_and(|o| o != org) {
+            return Err(Error::Denied(format!("this token's organization may not read {org}.{project}")));
+        }
+        let Some((store, cat)) = fleet.project(org, project).await? else { continue };
+        let names = cat.tables().await?.into_iter().filter(|t| t.kind != TableKind::System).map(|t| t.name);
+        let tables = Tables {
+            store,
+            catalog: cat,
+            names: names.collect(),
+            pending: vec![],
+            opened: Default::default(),
+        };
+        let tables: Arc<dyn SchemaProvider> = Arc::new(tables);
+        let in_org = match ctx.catalog(org) {
+            Some(c) => c,
+            None => {
+                let c: Arc<dyn CatalogProvider> = Arc::new(MemoryCatalogProvider::new());
+                ctx.register_catalog(org, c.clone());
+                c
+            }
+        };
+        in_org.register_schema(project, tables.clone()).ctx("sql")?;
+        if org == own {
+            let default = ctx.catalog("datafusion").expect("the default catalog exists");
+            default.register_schema(project, tables).ctx("sql")?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -149,3 +149,51 @@ pub(crate) async fn unchanged(
     let files = catalog.files(t, head).await?;
     Ok(crate::facts::covered(&files, &catalog.coverage(t).await?, &columns, &catalog.recipes(t).await?))
 }
+
+/// Whether column `r` (of a table at `head`) was computed by `limit=` runs only: its recipe's job
+/// ran with a limit, and some live fragment lacks the column's coverage.
+pub(crate) async fn sampled(
+    catalog: &Catalog,
+    r: &fg_model::record::Recipe,
+    head: Option<u64>,
+) -> Result<bool> {
+    let (Some(job), Some(head)) = (r.job, head) else { return Ok(false) };
+    let options = catalog.job(job).await?.map(|j| j.options).unwrap_or_default();
+    let limited =
+        serde_json::from_str::<fg_model::rpc::RunOptions>(&options).is_ok_and(|o| o.limit.is_some());
+    if !limited {
+        return Ok(false);
+    }
+    let files = catalog.files(r.table_id, head).await?;
+    let (coverage, recipes) = (catalog.coverage(r.table_id).await?, catalog.recipes(r.table_id).await?);
+    Ok(!crate::facts::covered(&files, &coverage, &[(r.column_name.clone(), r.recipe)], &recipes))
+}
+
+/// The op key that last expanded each 1→N op's input (`Rows` name → key), from the coverage it
+/// recorded: what `keep=` keeps.
+pub(crate) async fn expanded_by(catalog: &Catalog, graph: &GraphSpec) -> Result<Vec<(Name, Key)>> {
+    let mut out = vec![];
+    for name in graph.nodes.keys() {
+        let (Name::Rows(rows), Some(Node::Rows { over: Some(over), .. })) = (name, graph.nodes.get(name))
+        else {
+            continue;
+        };
+        let Some(t) = catalog.table_id(over).await? else { continue };
+        let coverage = catalog.coverage(t).await?;
+        let last = coverage.iter().filter(|c| &c.column_name == rows).max_by_key(|c| c.fragment);
+        out.extend(last.map(|c| (name.clone(), c.op_key)));
+    }
+    Ok(out)
+}
+
+/// Whether `refresh=` (whole or sliced) names an op among `names`: its lease runs although covered.
+pub(crate) fn refreshes(graph: &GraphSpec, names: &[Name], run: &fg_model::rpc::RunOptions) -> bool {
+    let op = |n: &Name| match graph.nodes.get(n) {
+        Some(Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) => {
+            Some(op.name.as_str())
+        }
+        _ => None,
+    };
+    let named = |o: &str| run.refresh.iter().any(|r| r == o) || run.slices.iter().any(|s| s.op == o);
+    names.iter().filter_map(op).any(named)
+}

@@ -170,7 +170,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         rpc @ (Rpc::Sql { .. } | Rpc::Get { .. }) => {
             let q = query_of(&rpc).expect("a query")?;
-            rows(s.serve_query(&q).await?.try_collect().await?)
+            rows(s.serve_query(&q, &crate::server::LOCAL).await?.try_collect().await?)
         }
         // K15: local mode has one project.
         Rpc::Open { project, .. } => {
@@ -190,7 +190,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
                 found => {
                     found?;
                     let edit = CatalogEdit::RemoveRecipe { column, at: crate::jobs::now() };
-                    crate::round::edit(s, vec![(t, edit)]).await?
+                    crate::blocks::edit(s, vec![(t, edit)]).await?
                 }
             }
             s.facts.forget(t);
@@ -207,14 +207,14 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
                 if taken || new.starts_with('_') {
                     return Err(Error::Invalid(format!("column {table}.{new} exists or is reserved")).into());
                 }
-                crate::round::edit(s, vec![(t, CatalogEdit::RenameColumn { old, new })]).await?;
+                crate::blocks::edit(s, vec![(t, CatalogEdit::RenameColumn { old, new })]).await?;
                 s.facts.forget(t);
             }
             reply(Reply::Done)
         }
         Rpc::Rename { old, new } => {
             let t = s.idle(&old).await?;
-            crate::round::edit(s, vec![s.catalog.renamed(&old, &new).await?]).await?;
+            crate::blocks::edit(s, vec![s.catalog.renamed(&old, &new).await?]).await?;
             s.facts.forget(t);
             reply(Reply::Done)
         }
@@ -223,7 +223,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         Rpc::Drop { name } => {
             let t = s.idle(&name).await?;
             crate::blocks::drop_writers(&cx, &name).await?;
-            crate::round::edit(s, vec![s.catalog.dropped(&name).await?]).await?;
+            crate::blocks::edit(s, vec![s.catalog.dropped(&name).await?]).await?;
             s.facts.forget(t);
             reply(Reply::Done)
         }
@@ -234,7 +234,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         Rpc::DefineView { .. } => later("stored views", 3),
         Rpc::GetValue { .. } | Rpc::Logs { .. } => later("values and logs", 3),
-        Rpc::GetBlob { .. } => later("blobs", 2),
+        Rpc::GetBlob { hash } => reply(Reply::Blob(s.blob_info(&hash).await?)),
         Rpc::ActorOpen { name, ir, bundle, .. } => {
             s.put_blobs(&batches).await?;
             reply(Reply::Actor(s.open_actor(&name, &ir, bundle).await?))
@@ -299,15 +299,19 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
 }
 
 impl Shared {
-    /// A client query through the serve layer, authorized and scoped by the link's grant, as a
-    /// stream. Links carry no token yet, so every link is the local owner.
-    pub(crate) async fn serve_query(&self, q: &Query) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-        let grant =
-            Grant { id: "local".into(), kind: TokenKind::Owner, org: None, hosts: vec![], policy: None };
+    /// A client query through the serve layer, authorized and scoped by the link's `grant`, as a
+    /// stream; other projects of the cluster resolve through `Coordinator::set_projects`.
+    pub(crate) async fn serve_query(
+        &self,
+        q: &Query,
+        grant: &Grant,
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let org = fg_store::serve::org(&self.catalog).await?;
         let leases = self.fleet.lock().unwrap().node_leases(&org, "local");
         let pending = pending(&self.catalog, q.ir.as_deref()).await?;
-        fg_store::serve::serve_sql(&self.store, &self.catalog, &grant, &q.sql, &q.p, &leases, &pending).await
+        let (sql, projects) = (&q.sql, self.projects.get());
+        fg_store::serve::serve_sql(&self.store, &self.catalog, grant, sql, &q.p, &leases, &pending, projects)
+            .await
     }
 
     pub(crate) async fn table(&self, name: &str) -> Result<TableId> {
@@ -335,10 +339,10 @@ impl Shared {
         }
     }
 
-    /// `fg progress` rows of a running job, one per op; none once it ended.
+    /// `fg progress` rows of a running job, one per op; no rows once it ended.
     fn progress(&self, job: JobId) -> Option<RecordBatch> {
         let runs = self.runs.lock().unwrap();
-        let run = runs.get(&job)?;
+        let Some(run) = runs.get(&job) else { return Some(crate::metrics::rows(Default::default(), &[])) };
         let (now, idle) = (run.since.elapsed(), crate::metrics::Meter::default());
         let ops = run.ops.iter().map(|(column, op)| {
             let (count, meter) =

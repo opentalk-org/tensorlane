@@ -23,7 +23,7 @@ use std::sync::{Arc, RwLock};
 #[derive(Clone, Debug)]
 pub(crate) struct Router {
     pub(crate) home: Arc<dyn ObjectStore>,
-    routes: Arc<RwLock<BTreeMap<u64, Arc<dyn ObjectStore>>>>,
+    routes: Arc<RwLock<BTreeMap<u64, (String, Arc<dyn ObjectStore>)>>>,
 }
 
 impl Router {
@@ -38,12 +38,12 @@ impl Router {
             (Some(a), Some(b)) if a.as_ref() == "tables" => b.as_ref().parse::<u64>().ok(),
             _ => None,
         };
-        let routed = table.and_then(|t| self.routes.read().unwrap().get(&t).cloned());
+        let routed = table.and_then(|t| Some(self.routes.read().unwrap().get(&t)?.1.clone()));
         routed.unwrap_or_else(|| self.home.clone())
     }
 
-    fn set(&self, t: TableId, to: Arc<dyn ObjectStore>) {
-        self.routes.write().unwrap().insert(t.0, to);
+    fn set(&self, t: TableId, location: &str, to: Arc<dyn ObjectStore>) {
+        self.routes.write().unwrap().insert(t.0, (location.to_owned(), to));
     }
 }
 
@@ -144,7 +144,7 @@ pub async fn place(store: &Store, catalog: &Catalog, t: TableId, location: &str)
             .map_err(|e| Error::Failed(format!("store {location}: {e}")))?;
         moved.push(Ok(meta.location));
     }
-    store.router.set(t, to);
+    store.router.set(t, location, to);
     catalog.set_store(t, Some(location)).await?;
     let gone = from.delete_stream(futures::stream::iter(moved).boxed());
     drop(gone.collect::<Vec<_>>().await); // an old copy left behind is only bytes
@@ -155,8 +155,17 @@ pub async fn place(store: &Store, catalog: &Catalog, t: TableId, location: &str)
 pub async fn load(store: &Store, catalog: &Catalog) -> Result<()> {
     for table in catalog.tables().await? {
         if let Some(location) = &table.store {
-            store.router.set(table.id, open(location).await?);
+            route(store, table.id, location).await?;
         }
+    }
+    Ok(())
+}
+
+/// Routes table `t` to the store at `location`, as a node does for the placed tables a lease names.
+pub async fn route(store: &Store, t: TableId, location: &str) -> Result<()> {
+    let known = store.router.routes.read().unwrap().get(&t.0).is_some_and(|r| r.0 == location);
+    if !known {
+        store.router.set(t, location, open(location).await?);
     }
     Ok(())
 }

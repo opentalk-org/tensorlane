@@ -82,6 +82,16 @@ def test_tensor_columns_of_one_shape_and_of_many_decode_to_read_only_views():
             assert all(b is None or not b.flags.writeable for b in back)
 
 
+def test_lists_of_mixed_items_round_trip_by_position():
+    values = [[True, 5, "bytes"], None, [False, 1, "x"]]
+    batch = codec.encode({"v": values})
+    assert batch.schema.field("v").type == pa.struct(
+        [("0", pa.bool_()), ("1", pa.int64()), ("2", pa.string())]
+    )
+    assert codec.decode_columns(batch)["v"] == values
+    pytest.raises(TypeError, codec.encode, {"v": [[True, 5], [1]]}).match("int in v")  # ragged: no positions
+
+
 def test_cell_key_ignores_encoding_path_and_layout():
     rows = np.arange(24, dtype=np.float32).reshape(4, 6)
     wide = np.zeros((4, 12), np.float32)

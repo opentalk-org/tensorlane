@@ -41,10 +41,10 @@ async fn feed_reads_committed_then_live_dropping_at_or_below_cursor() {
     let (live, input) = mpsc::channel(8);
     let (mut events, _) = feed(store.clone(), &lease, &drivers, (input, false, None)).unwrap();
     // Live rows at positions 2 (read already, committed) and 3 race the committed read.
-    live.send(Msg::Rows { batch: rows(&["b", "c"], &[2, 3]), file: FileId(17) }).await.unwrap();
-    live.send(Msg::Mark(Mark::End)).await.unwrap();
+    live.send((GenId(5), Msg::Rows { batch: rows(&["b", "c"], &[2, 3]), file: FileId(17) })).await.unwrap();
+    live.send((GenId(5), Msg::Mark(Mark::End))).await.unwrap();
     drop(live);
-    let mut seen = vec![];
+    let (mut seen, mut marks) = (vec![], vec![]);
     while let Some(ev) = events.recv().await {
         let ev = ev.unwrap();
         assert_eq!(ev.table, t);
@@ -58,10 +58,12 @@ async fn feed_reads_committed_then_live_dropping_at_or_below_cursor() {
                         .map(|p| (p, file.0)),
                 );
             }
-            msg => assert_eq!(msg, Msg::Mark(Mark::End)),
+            msg => marks.push(msg),
         }
     }
     assert_eq!(seen, [(1, 16), (2, 16), (3, 17)], "no position is read twice across the switch");
+    let advanced = |p| Msg::Mark(Mark::Advanced(Pos(vec![p])));
+    assert_eq!(marks, [advanced(2), advanced(3), Msg::Mark(Mark::End)], "a Cell lease passes positions on");
     let spec = InputSpec { table: t, ordered: true, columns: vec!["x".into()] };
     assert!(
         listed(&spec).is_some_and(|c| c.contains("__fg_h")),
@@ -196,4 +198,53 @@ async fn ordered_reads_merge_fragments_by_position() {
         read.iter().flat_map(|(f, b)| pos_values(b["_pos"].as_ref()).into_iter().map(|p| (p, f.0))).collect();
     assert_eq!(seen, [(1, 16), (2, 16), (3, 17), (4, 16), (5, 17), (6, 16)]);
     assert_eq!(read.len(), 5, "runs below the other fragment's next position go as one slice");
+}
+
+/// The positions of the next events of a live merge, up to a quiet `ms`, and whether it ended.
+async fn released(events: &mut mpsc::Receiver<Result<Event>>, ms: u64) -> (Vec<i64>, bool) {
+    let mut seen = vec![];
+    while let Ok(ev) = tokio::time::timeout(std::time::Duration::from_millis(ms), events.recv()).await {
+        match ev.expect("the merge never stops before its writers end").unwrap().msg {
+            Msg::Rows { batch, .. } => seen.extend(pos_values(batch["_pos"].as_ref())),
+            Msg::Mark(Mark::End) => return (seen, true),
+            _ => {}
+        }
+    }
+    (seen, false)
+}
+
+#[tokio::test]
+async fn live_rows_of_several_writers_merge_by_pos_and_end_after_every_writer() {
+    let ((tx, rx), (out, mut events)) = (mpsc::channel(16), mpsc::channel(16));
+    let live = merge::Live { rx, writers: vec![GenId(1), GenId(2)], ordered: true, marks: true };
+    tokio::spawn(merge::follow(TableId(1), None, live, out, None, None));
+    let batch = |p: &[i64]| Msg::Rows { batch: rows(&vec!["r"; p.len()], p), file: FileId(9) };
+    tx.send((GenId(1), batch(&[1, 3]))).await.unwrap();
+    tx.send((GenId(2), batch(&[2, 4]))).await.unwrap();
+    assert_eq!(
+        released(&mut events, 100).await,
+        (vec![1, 2, 3], false),
+        "4 waits: writer 1 may still send it"
+    );
+    tx.send((GenId(1), Msg::Mark(Mark::Advanced(Pos(vec![5]))))).await.unwrap();
+    assert_eq!(released(&mut events, 100).await, (vec![4], false), "writer 1 sends nothing below 5");
+    tx.send((GenId(1), Msg::Mark(Mark::End))).await.unwrap();
+    assert_eq!(released(&mut events, 100).await, (vec![], false), "writer 2 has not ended");
+    tx.send((GenId(2), Msg::Mark(Mark::End))).await.unwrap();
+    assert_eq!(released(&mut events, 2000).await, (vec![], true), "every writer ended");
+}
+
+#[tokio::test]
+async fn an_arrival_order_input_ends_after_every_writer() {
+    let ((tx, rx), (out, mut events)) = (mpsc::channel(16), mpsc::channel(16));
+    let live = merge::Live { rx, writers: vec![GenId(1)], ordered: false, marks: false };
+    tokio::spawn(merge::follow(TableId(1), None, live, out, None, None));
+    let batch = |p: &[i64]| Msg::Rows { batch: rows(&vec!["r"; p.len()], p), file: FileId(9) };
+    tx.send((GenId(1), batch(&[5]))).await.unwrap();
+    // A writer the lease did not list joins on its first message.
+    tx.send((GenId(3), batch(&[1]))).await.unwrap();
+    tx.send((GenId(1), Msg::Mark(Mark::End))).await.unwrap();
+    assert_eq!(released(&mut events, 100).await, (vec![5, 1], false), "arrival order; writer 3 is open");
+    tx.send((GenId(3), Msg::Mark(Mark::End))).await.unwrap();
+    assert_eq!(released(&mut events, 2000).await, (vec![], true));
 }

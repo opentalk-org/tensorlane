@@ -15,6 +15,8 @@ use fg_testkit::{Action, Op, TempStore, eventually};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 const DEADLINE: Duration = Duration::from_secs(30);
+/// Fragments a compaction waits for (`fg_coordinator` `system::AT`).
+const AT: i64 = 8;
 
 /// Serves `double` (`2x`); with a `gate=<path>` argument, each call first waits for that file.
 async fn worker() {
@@ -111,17 +113,22 @@ async fn files(e: &Env, t: TableId) -> Vec<File> {
     all
 }
 
-/// Waits for a version of `table` that merges fragments (retires two or more): a compaction, not
-/// an `index=` rewrite of one. Returns its number.
+/// The last version of `t` that merges fragments (retires two or more): a compaction, not an
+/// `index=` rewrite of one. 0 when none has.
+async fn merges(e: &Env, t: TableId) -> u64 {
+    let mut merged = std::collections::BTreeMap::<i64, usize>::new();
+    for f in files(e, t).await.into_iter().filter(|f| f.id == f.fragment) {
+        f.retired.into_iter().for_each(|v| *merged.entry(v).or_default() += 1);
+    }
+    merged.into_iter().filter(|(_, n)| *n >= 2).map(|(v, _)| v as u64).max().unwrap_or(0)
+}
+
+/// Waits for a version of `table` that merges fragments; returns its number.
 async fn compacted(e: &Env, table: &str) -> u64 {
     let t = e.cat.table_id(table).await.unwrap().unwrap();
     let mut at = 0;
     eventually(DEADLINE, async || {
-        let mut merged = std::collections::BTreeMap::<i64, usize>::new();
-        for f in files(e, t).await.into_iter().filter(|f| f.id == f.fragment) {
-            f.retired.into_iter().for_each(|v| *merged.entry(v).or_default() += 1);
-        }
-        at = merged.into_iter().filter(|(_, n)| *n >= 2).map(|(v, _)| v as u64).max().unwrap_or(0);
+        at = merges(e, t).await;
         at > 0
     })
     .await;
@@ -191,17 +198,20 @@ async fn compaction_never_touches_a_fragment_under_an_open_lease() {
 #[tokio::test]
 async fn system_ops_do_not_delay_user_leases() {
     let e = open("system_ops_do_not_delay_user_leases").await;
-    // Compaction of `t` stalls on its uploads; a user job on `u` still runs to the end.
+    std::fs::write(&e.gate, "").unwrap(); // no call waits here
     table(&e, "u", 1000, 1).await;
-    table(&e, "t", 0, 12).await;
+    table(&e, "t", 0, AT - 1).await; // one short of a compaction
+    // Reads of t's data stall, so the system op the next fragment brings stays in flight.
     let t = e.cat.table_id("t").await.unwrap().unwrap();
-    e.s.faults.inject(Op::Put, &format!("tables/{}/data", t.0), Action::Block);
+    let data = format!("tables/{}/data", t.0);
+    e.s.faults.inject(Op::Get, &data, Action::Block);
+    e.p.rpc(Rpc::Append { table: "t".into() }, vec![rows(4 * AT, 4)]).await.unwrap();
     eventually(DEADLINE, async || e.s.faults.blocked() > 0).await;
-    std::fs::write(&e.gate, "").unwrap();
+    // A user job on `u` runs to the end meanwhile: the system lease holds no user slot.
     let job = e.p.run(&double("u")).await.unwrap();
     let done = tokio::time::timeout(DEADLINE, e.p.wait(&job)).await;
-    assert_eq!(done.expect("a stalled system op holds no user slot").unwrap(), JobState::Succeeded);
-    // And a full user slot never holds up compaction: it uses its own budget.
-    e.s.faults.clear(&format!("tables/{}/data", t.0));
+    assert_eq!(done.expect("a stalled system op delays no user lease").unwrap(), JobState::Succeeded);
+    assert_eq!(merges(&e, t).await, 0, "t's compaction was still stalled while the user job ran");
+    e.s.faults.clear(&data);
     compacted(&e, "t").await;
 }

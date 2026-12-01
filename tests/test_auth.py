@@ -41,10 +41,11 @@ def listening(pid: int) -> list[int]:
     """The TCP ports process `pid` listens on."""
     inodes = {os.readlink(f"/proc/{pid}/fd/{fd}") for fd in os.listdir(f"/proc/{pid}/fd")}
     ports = []
-    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
-        f = line.split()
-        if f[3] == "0A" and f"socket:[{f[9]}]" in inodes:
-            ports.append(int(f[1].split(":")[1], 16))
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for line in Path(table).read_text().splitlines()[1:]:
+            f = line.split()
+            if f[3] == "0A" and f"socket:[{f[9]}]" in inodes:
+                ports.append(int(f[1].rsplit(":", 1)[1], 16))
     return ports
 
 
@@ -95,7 +96,7 @@ def test_table_write_token_owns_the_table(cluster, monkeypatch):
     assert again.sql("SELECT count(*) AS n FROM t").to_pylist() == [{"n": 3}]
 
 
-def test_node_policy_decides_hosts_variables_and_op_versions(cluster, monkeypatch, tmp_path):
+def test_node_policy_decides_hosts_variables_and_op_versions(cluster, monkeypatch, tmp_path, capsys):
     policy = tmp_path / "policy.toml"
     policy.write_text(json.dumps({"ops": ["env_var"], "env": ["ALLOWED"]}))
     cluster.signal("node-b", 9)
@@ -114,8 +115,7 @@ def test_node_policy_decides_hosts_variables_and_op_versions(cluster, monkeypatc
     job = p.run(t.v, t.c).wait(60)
     assert p.get(t.v) == ["yes|"]
     assert job.status == "failed"
-    errors = p.sql(f"SELECT message FROM fg.errors WHERE job = '{job.id}'").to_pylist()
-    assert any("policy" in e["message"] for e in errors), errors
+    assert "policy" in capsys.readouterr().err  # Job.wait prints why the job failed
 
 
 def test_data_port_answers_an_unauthenticated_peer_with_an_error_only(cluster):
@@ -177,6 +177,5 @@ def test_secrets_resolve_on_workers_and_stay_sealed(p, cluster):
 def test_unset_secret_fails_naming_it(p):
     t = p.table("t", [{"id": "1", "x": 1}])
     t["s"] = fg.op(sealed)(t.x, fg.secret("api"))
-    job = p.run(t.s).wait(60)
-    assert job.status in ("failed", "partial")
-    assert any("api" in e["message"] for e in p.sql("SELECT message FROM fg.errors").to_pylist())
+    with pytest.raises(ValueError, match='secret "api" is not set'):  # the run's preflight
+        p.run(t.s)

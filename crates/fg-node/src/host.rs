@@ -15,7 +15,7 @@ use fg_logic::ir::OpSpec;
 use fg_model::Result;
 use fg_model::config::{Backoff, Config};
 use fg_model::ids::GenId;
-use fg_model::wire::{Beat, Ended, Env, Hello, LeaseLoad, Msg, NodeLoad, Notice, Outcome, Subscribe};
+use fg_model::wire::{Beat, Ended, Env, Hello, Lease, LeaseLoad, Msg, NodeLoad, Notice, Outcome, Subscribe};
 use fg_store::objstore::Store;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -62,13 +62,13 @@ pub(crate) struct Host {
     pub(crate) tmp: Arc<Tmp>,
     pub(crate) gate: Gate,
     pub(crate) actors: crate::serve::Actors,
-    pub(crate) puts: crate::serve::Puts,
     /// The temporary disk the gate reads.
     pub(crate) disk: Disk,
     /// The data endpoint peers dial, once `serve_data` listens.
     pub(crate) data: Mutex<String>,
-    /// Running gens and the sender of their live edge events (`serve_data` routes `edge/`).
-    pub(crate) gens: Mutex<BTreeMap<GenId, Option<mpsc::Sender<Msg>>>>,
+    /// Running gens and the sender of their live edge events, each with its writer gen
+    /// (`serve_data` routes `edge/`).
+    pub(crate) gens: Mutex<BTreeMap<GenId, Option<mpsc::Sender<(GenId, Msg)>>>>,
     pub(crate) envs: Arc<Envs>,
     /// Set by `Drain`: take no new lease, and end `serve` once the running ones ended.
     pub(crate) stop: watch::Sender<bool>,
@@ -92,7 +92,6 @@ impl Host {
             tmp,
             gate: Gate::default(),
             actors: Default::default(),
-            puts: Default::default(),
             disk,
             data: Mutex::default(),
             gens: Mutex::default(),
@@ -211,20 +210,14 @@ impl Node {
 }
 
 impl Node {
-    /// `n` worker slots for `op` under the lease's `env` and extra `vars` (a rank's): processes
+    /// `n` worker slots for `op` under the lease's `env` (and rank, `drivers::ranks`): processes
     /// started as `Host::launch` says, at most `concurrency` × 4 open calls each, a `TMPDIR` per
     /// call, new calls held while the node is over its budget, and a lost worker replaced.
-    pub(crate) async fn worker_slots(
-        &self,
-        env: &Env,
-        vars: &[(String, String)],
-        op: &OpSpec,
-        n: usize,
-    ) -> Result<Slots<'static>> {
+    pub(crate) async fn worker_slots(&self, lease: &Lease, op: &OpSpec, n: usize) -> Result<Slots<'static>> {
         let host = self.host.clone();
         let client = self.procs.interpreter(&op.lang);
-        let (mut launch, held) = host.launch(&self.store, env, op, &client).await?;
-        launch.vars.extend_from_slice(vars);
+        let (mut launch, held) = host.launch(&self.store, &lease.env, op, &client).await?;
+        launch.vars.extend(crate::drivers::ranks(&lease.region));
         let (procs, lang, held) = (self.procs.clone(), op.lang.clone(), Arc::new(held));
         let start: Start = Box::new(move || {
             let (procs, lang, launch, _held) = (procs.clone(), lang.clone(), launch.clone(), held.clone());
@@ -235,7 +228,7 @@ impl Node {
             workers.push(start().await?); // a failed start drops (kills) the ones started
         }
         let depth = op.exec.concurrency.max(1) * 4;
-        let slots = Slots::start(workers, start).depth(depth).blobs(self.store.clone(), host.puts.clone());
+        let slots = Slots::start(workers, start).depth(depth).blobs(self.store.clone(), self.puts.clone());
         Ok(slots.tmp(host.tmp.clone()).gate(host.gate.clone()))
     }
 }
@@ -301,7 +294,7 @@ async fn lease(
     let generation = lease.generation;
     let (input, events) = mpsc::channel(QUEUE);
     let live = (!lease.inputs.is_empty()).then_some(input);
-    host.gens.lock().unwrap().insert(generation, live);
+    host.gens.lock().unwrap().insert(generation, live.clone());
     let (out, mut computed) = mpsc::channel(QUEUE);
     tokio::spawn(async move { while computed.recv().await.is_some() {} });
     let ((control, orders), (replies, answers)) = (mpsc::channel(QUEUE), mpsc::channel(QUEUE));
@@ -311,7 +304,7 @@ async fn lease(
             Ok(last) => Some((last, Outcome::Done)),
             Err(e) => Some((vec![], Outcome::Failed(e.failure()))),
         },
-        () = listen(&stream, generation, notices, (control, answers)) => None,
+        () = listen(&stream, (generation, live), notices, (control, answers)) => None,
     };
     host.gens.lock().unwrap().remove(&generation);
     host.actors.close(generation);
@@ -322,10 +315,11 @@ async fn lease(
 
 /// Passes the gen's `Followers` and `Steal` and every notice to the run, and its `Stolen` answers
 /// back; returns once the gen is fenced or its lease stream is gone. A notice is dropped when the
-/// run is behind: notices only ever prune work early.
+/// run is behind: notices only ever prune work early. An `Ended` of a writer of its live input
+/// (the coordinator released it) ends that writer's edge.
 async fn listen(
     stream: &Stream,
-    generation: GenId,
+    (generation, live): (GenId, Option<mpsc::Sender<(GenId, Msg)>>),
     notices: broadcast::Receiver<Notice>,
     (control, mut answers): (mpsc::Sender<Msg>, mpsc::Receiver<Msg>),
 ) {
@@ -341,6 +335,11 @@ async fn listen(
             msg = stream.recv() => match msg {
                 Ok(Some(Msg::Fence(f))) if f.generation == generation => return,
                 Ok(Some(m @ (Msg::Followers(_) | Msg::Steal(_)))) => drop(control.send(m).await),
+                Ok(Some(Msg::Ended(e))) => {
+                    if let Some(live) = &live {
+                        drop(live.send((e.generation, Msg::Mark(fg_model::wire::Mark::End))).await);
+                    }
+                }
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => return,
             },

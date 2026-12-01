@@ -1,20 +1,24 @@
-"""Blob arguments in workers: a `Path` that keeps its content hash and reads lazily.
+"""Blobs: a `Path` that keeps its content hash and reads lazily, in workers and the client.
 
 `open()` and `read_bytes()` read through ranged fetches with a 256 KiB read-ahead; `os.fspath`
-(what libraries open) first fills the local file once, under the call's TMPDIR. A blob
-returned untouched keeps its hash and pack location, so it is never read or uploaded again.
-A path derived from it (`parent`, `/`) is a plain Path.
+(what libraries open) first fills the local file once, under the call's TMPDIR (the client's
+cache). A blob returned untouched keeps its hash and pack location, so it is never read or
+uploaded again. A path derived from it (`parent`, `/`) is a plain Path. A directory is stored as a
+canonical tar (K21: sorted paths, mtime 0, uid/gid 0) whose first member is `./`; `os.fspath`
+unpacks it, so `blob / "a.txt"` reads a member.
 """
 
 import ast
 import io
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import types
+import uuid
 from collections.abc import Callable
 
 import blake3
@@ -66,7 +70,8 @@ class Blob(_Base):
         return b
 
     def with_segments(self, *segments) -> pathlib.Path:
-        return pathlib.Path(*segments)
+        # `blob / name` starts from the blob itself: fill (or unpack) it first.
+        return pathlib.Path(*(os.fspath(s) if s is self else s for s in segments))
 
     def _read(self, start: int, end: int) -> bytes:
         data, self.size = self._fetch(self.hash, self.pack, start, end)
@@ -88,14 +93,49 @@ class Blob(_Base):
 
     def __fspath__(self) -> str:
         path = self._local
-        if not self._filled:
+        if not self._filled and not os.path.exists(path):
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            with self.open("rb") as src, open(path + ".part", "wb") as dst:
+            part = f"{path}.{os.getpid()}.part"
+            with self.open("rb") as src, open(part, "wb") as dst:
                 while chunk := src.read(8 << 20):
                     dst.write(chunk)
-            os.replace(path + ".part", path)
-            self._filled = True
+            if _is_dir_tar(part):
+                with tarfile.open(part) as tar:
+                    tar.extractall(part + ".d", filter="data")
+                os.remove(part)
+                part += ".d"
+            try:
+                os.replace(part, path)
+            except OSError:  # another reader filled it first
+                shutil.rmtree(part) if os.path.isdir(part) else os.remove(part)
+        self._filled = True
         return path
+
+
+def _is_dir_tar(path: str) -> bool:
+    with open(path, "rb") as f:
+        head = f.read(512)
+    return len(head) == 512 and head[:100].rstrip(b"\0") == b"./" and head[257:262] == b"ustar"
+
+
+def tar_dir(root: pathlib.Path) -> pathlib.Path:
+    """Directory `root` as a canonical tar file (K21), its first member `./`; files and directories only."""
+    out = pathlib.Path(tempfile.gettempdir()) / "fieldgraph-dirs" / f"{uuid.uuid4().hex}.tar"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(out, "w", format=tarfile.USTAR_FORMAT) as tar:
+        for p in [root, *sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix())]:
+            info = tar.gettarinfo(p, "./" + p.relative_to(root).as_posix() if p != root else "./")
+            if not (p.is_file() or p.is_dir()):
+                raise ValueError(f"cannot store {p} in a directory blob: only files and directories")
+            info.mtime, info.uid, info.gid, info.uname, info.gname = 0, 0, 0, "", ""
+            info.mode, info.type = (0o755, tarfile.DIRTYPE) if p.is_dir() else (0o644, tarfile.REGTYPE)
+            info.size, info.linkname = (p.stat().st_size if p.is_file() else 0), ""
+            if p.is_dir():
+                tar.addfile(info)
+                continue
+            with open(p, "rb") as f:
+                tar.addfile(info, f)
+    return out
 
 
 def bundle(ops) -> tuple[str, pathlib.Path]:

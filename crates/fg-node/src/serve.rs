@@ -52,11 +52,12 @@ async fn peer(node: Arc<Node>, host: Arc<Host>, link: Link) {
     }
 }
 
-/// The follower gen of an `edge/<writer>/<table>/<follower>` stream.
-fn follower(name: &str) -> Result<GenId> {
+/// The writer and follower gens of an `edge/<writer>/<table>/<follower>` stream.
+fn gens(name: &str) -> Result<(GenId, GenId)> {
     let parts: Vec<&str> = name.split('/').collect();
+    let id = |g: &str| g.parse().map(GenId).map_err(|_| bad(name));
     match parts[..] {
-        ["edge", _, _, follower] => follower.parse().map(GenId).map_err(|_| bad(name)),
+        ["edge", writer, _, follower] => Ok((id(writer)?, id(follower)?)),
         _ => Err(bad(name)),
     }
 }
@@ -67,7 +68,7 @@ fn bad(name: &str) -> Error {
 
 /// Forwards one writer's pushes into the follower gen's input until the writer closes.
 async fn edge(host: &Host, stream: &Stream) -> Result<()> {
-    let generation = follower(stream.name())?;
+    let (writer, generation) = gens(stream.name())?;
     let Some(Msg::Push(_)) = stream.recv().await? else {
         return Err(Error::Invalid(format!("stream {}: the first message is not Push", stream.name())));
     };
@@ -79,7 +80,7 @@ async fn edge(host: &Host, stream: &Stream) -> Result<()> {
         if !edge_event {
             return Err(Error::Invalid(format!("stream {}: not an edge event", stream.name())));
         }
-        if input.send(msg).await.is_err() {
+        if input.send((writer, msg)).await.is_err() {
             return Ok(()); // the gen ended or was fenced; the writer's later rows are moot
         }
     }

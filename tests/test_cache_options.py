@@ -165,7 +165,7 @@ def test_keep_maps_new_code_to_old_cells(p, tmp_path):
     op2 = fg.op(v2, name="f")
     t["y"] = op2(t.x, log)
     ok(p.run(t.y, keep=[op2]))
-    assert lines(log) == [f"v1:{i}" for i in range(5)], "kept cells run no code"
+    assert sorted(lines(log)) == [f"v1:{i}" for i in range(5)], "kept cells run no code"
     ok(p.run(t.y))
     assert len(lines(log)) == 5, "the kept mapping persists into later runs"
     t["y"] = (op3 := fg.op(v3, name="f"))(t.x, log)
@@ -268,10 +268,10 @@ def test_sliced_refresh_recomputes_only_its_rows_and_their_readers(p, tmp_path):
     op = fg.op(drawn)
     t["y"] = op(t.x, log)
     t["z"] = fg.op(plus_one)(t.y)
-    ok(p.run(t.z))
+    ok(p.run(t.y, t.z))
     y0, z0 = p.get(t.y), p.get(t.z)
     some = p.view("some", "SELECT _id FROM t WHERE x IN (1, 4)")
-    ok(p.run(t.z, refresh={op: some}))
+    ok(p.run(t.y, t.z, refresh={op: some}))
     assert sorted(lines(log)[6:]) == ["1", "4"], "only the selected rows recompute"
     y1, z1 = p.get(t.y), p.get(t.z)
     assert [i for i in range(6) if y1[i] != y0[i]] == [1, 4]

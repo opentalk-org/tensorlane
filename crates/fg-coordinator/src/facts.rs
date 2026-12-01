@@ -75,7 +75,9 @@ pub async fn plan(
         for r in catalog.recipes(t).await? {
             let column = Name::Column { table: name.clone(), column: r.column_name.clone() };
             facts.outputs.insert(column, r.op_key);
-            facts.columns.insert((name.clone(), r.column_name), Recorded::Computed(r.op_key));
+            let sampled = crate::options::sampled(catalog, &r, head).await?;
+            let recorded = if sampled { Recorded::Sampled(r.op_key) } else { Recorded::Computed(r.op_key) };
+            facts.columns.insert((name.clone(), r.column_name), recorded);
         }
         let schema = cache.schema(&ctx, t, &name, head).await?;
         let types = schema.fields().iter().map(|f| (f.name().clone(), f.data_type().to_string()));
@@ -91,6 +93,7 @@ pub async fn plan(
             *rank = Some(catalog.rank(*t, source).await?);
         }
     }
+    facts.outputs.extend(crate::options::expanded_by(catalog, &graph).await?);
     refuse::check(&graph, &selection, &facts)?;
     fg_logic::shape::check(&graph, &selection, opts, &facts)?;
     crate::options::keep(catalog, &graph, &selection, opts, &facts.outputs).await?;

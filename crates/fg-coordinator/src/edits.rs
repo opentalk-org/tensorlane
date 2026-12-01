@@ -347,7 +347,7 @@ impl crate::Shared {
             removed,
         };
         let edits = op.map(CatalogEdit::Op).into_iter().chain([CatalogEdit::Recipe(row)]);
-        crate::round::edit(self, edits.map(|e| (t, e)).collect()).await
+        crate::blocks::edit(self, edits.map(|e| (t, e)).collect()).await
     }
 
     /// A client writer's grant. If no publish stream opens within the lease TTL, the writer's gen

@@ -5,8 +5,12 @@
 //!   `region.session` ticket the client's `actor/` streams present.
 //! - F4 here is per input table, not per position: a chain whose input heads moved since its last
 //!   link's read version restarts from link 0 in its stored block (correct, not minimal).
+//! - Blobs are found in packs (`blobs_in`), which also serves a client's `GetBlob` and `blob/` streams
+//!   (`serve_blobs`), answered as a node answers its peers.
 
 use crate::Shared;
+use arrow_array::{ArrayRef, BinaryArray, RecordBatch};
+use fg_link::Stream;
 use fg_logic::decide::{self, Decision};
 use fg_logic::ir::{GraphSpec, Name, Target};
 use fg_model::fleet::{Chain, LinkRow};
@@ -15,8 +19,10 @@ use fg_model::lease::{ChainStart, Lease};
 use fg_model::part::{LinkRecord, Part};
 use fg_model::record::{ChainKind, Query, Time};
 use fg_model::rpc::{ActorRoute, JobMeta, Submit};
+use fg_model::wire::{BlobGet, BlobInfo, Mark, Msg};
 use fg_model::{Error, Result};
 use fg_store::records::pos_key;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The catalog rows of the chains and links `part` (of table `t`, for `job`) closes.
@@ -75,14 +81,19 @@ fn record(l: LinkRow) -> Result<LinkRecord> {
     })
 }
 
+/// Which packs `Shared::blobs_in` searches.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Packs {
+    /// The client's (no table), as a run's bundle.
+    Client,
+    Of(TableId),
+    Any,
+}
+
 impl Shared {
-    /// Where each of `hashes` sits among the packs of `table` (client packs: `None`), newest
-    /// first: one pack scan and one lookup for those not remembered.
-    pub(crate) async fn blobs_in(
-        &self,
-        hashes: &[&str],
-        table: Option<TableId>,
-    ) -> Result<Vec<Option<[u8; 16]>>> {
+    /// Where each of `hashes` sits among `packs`, newest first: one pack scan and one lookup for
+    /// those not remembered.
+    pub(crate) async fn blobs_in(&self, hashes: &[&str], packs: Packs) -> Result<Vec<Option<[u8; 16]>>> {
         let known: Vec<Option<[u8; 16]>> =
             hashes.iter().map(|h| self.blobs.lock().unwrap().get(*h).copied()).collect();
         let missing: Vec<&str> =
@@ -90,11 +101,12 @@ impl Shared {
         if missing.is_empty() {
             return Ok(known);
         }
-        let q = Query {
-            filter: Some(table.map_or("table_id IS NULL".into(), |t| format!("table_id = {}", t.0))),
-            order: Some("id DESC".into()),
-            ..Query::default()
+        let filter = match packs {
+            Packs::Client => Some("table_id IS NULL".into()),
+            Packs::Of(t) => Some(format!("table_id = {}", t.0)),
+            Packs::Any => None,
         };
+        let q = Query { filter, order: Some("id DESC".into()), ..Query::default() };
         let packs = self.catalog.rows::<fg_model::fleet::Pack>(q).await?;
         let run = |p: &fg_model::fleet::Pack| {
             fg_store::blobs::run(&fg_model::part::PackFile {
@@ -117,6 +129,45 @@ impl Shared {
             })
         };
         Ok(known.into_iter().map(fill).collect())
+    }
+
+    /// `GetBlob`: where blob `hash` sits in any pack, and its length.
+    pub(crate) async fn blob_info(&self, hash: &str) -> Result<BlobInfo> {
+        let at = self.blobs_in(&[hash], Packs::Any).await?.pop().flatten();
+        let at = at.ok_or_else(|| Error::NotFound(format!("blob {hash}")))?;
+        Ok(BlobInfo { hash: hash.into(), at, len: fg_model::formats::blob_span(&at).len })
+    }
+}
+
+/// A client's `blob/<n>` stream: each `BlobGet` gets `BlobInfo`, the range in `Batch [data]`
+/// pieces of at most 1 MiB, then `Mark::End`; a failure ends the stream with `Failed`.
+pub(crate) async fn serve_blobs(s: &Shared, stream: &Stream) {
+    let piece = |b: &[u8]| {
+        RecordBatch::try_from_iter([("data", Arc::new(BinaryArray::from_vec(vec![b])) as ArrayRef)])
+    };
+    let serve = async |get: BlobGet| -> Result<()> {
+        let at = match get.at {
+            Some(at) => at,
+            None => s.blob_info(&get.hash).await?.at,
+        };
+        let span = fg_model::formats::blob_span(&at);
+        stream.send(Msg::BlobInfo(BlobInfo { hash: get.hash, at, len: span.len })).await?;
+        let (mut from, end) = (get.range.start.min(span.len), get.range.end.min(span.len));
+        while from < end {
+            let to = (from + (1 << 20)).min(end);
+            stream.send(Msg::Batch(piece(&fg_store::blobs::read(&s.store, span, from..to).await?)?)).await?;
+            from = to;
+        }
+        stream.send(Msg::Mark(Mark::End)).await
+    };
+    while let Ok(Some(msg)) = stream.recv().await {
+        let done = match msg {
+            Msg::BlobGet(get) => serve(get).await,
+            _ => Err(Error::Invalid("blob streams take BlobGet".into())),
+        };
+        if let Err(e) = done {
+            return drop(stream.send(Msg::Failed(e.failure())).await);
+        }
     }
 }
 
@@ -158,7 +209,7 @@ pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result
         };
         let links: Vec<LinkRecord> = mine.into_iter().filter(|l| l.k + 1 >= from).collect();
         let hashes: Vec<&str> = links.iter().filter_map(|l| l.state.as_deref()).collect();
-        let mut at = s.blobs_in(&hashes, Some(c.table_id)).await?.into_iter();
+        let mut at = s.blobs_in(&hashes, Packs::Of(c.table_id)).await?.into_iter();
         let state_at = links.iter().map(|l| l.state.as_ref().and_then(|_| at.next().flatten())).collect();
         out.push(ChainStart { call_key: c.call_key, block: c.block, from, links, state_at });
     }

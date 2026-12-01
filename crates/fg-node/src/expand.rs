@@ -3,8 +3,8 @@
 //! Each parent row is one call, seeded from its call key. Its yields are cut into chunks of at most
 //! `CHUNK_ROWS` rows or `CHUNK_BYTES` bytes; each chunk is written as a fragment of the output
 //! table as soon as it closes, sent downstream, and recorded as `partial(c)` of its parent, so a
-//! large parent streams in bounded memory. Up to `PARENTS` parents run at once, each with its own
-//! queue of `AHEAD` chunks; chunks are taken in parent order, so the output stays in `_pos` order
+//! large parent streams in bounded memory. Up to `in_flight` parents (workers × `concurrency=`)
+//! run at once, each with its own queue of `AHEAD` chunks; chunks are taken in parent order, so the output stays in `_pos` order
 //! (an ordered reader's cursor never passes a parent still running). The last chunk records
 //! `done(n)`. An input `Void` of a parent voids its children and passes downstream (its ranges
 //! hold the children's positions too): a running parent stops, a parent that ended in the lease
@@ -39,8 +39,6 @@ use std::sync::Arc;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
 
-/// Parents in flight per lease.
-const PARENTS: usize = 8;
 /// Chunks a parent may run ahead of the parents before it.
 const AHEAD: usize = 2;
 
@@ -108,7 +106,7 @@ async fn front(open: &mut VecDeque<Open>) -> Option<Out> {
 impl Expand {
     pub(crate) fn new(
         spec: Spec,
-        slots: Slots<'static>,
+        (slots, in_flight): (Slots<'static>, usize),
         output: Option<(TableId, u64)>,
         reuse: Reuse,
     ) -> Expand {
@@ -118,7 +116,8 @@ impl Expand {
             backoff: Default::default(),
         };
         let parents = Arc::new(Parents { spec, slots, policy });
-        let (permits, tasks, open) = (Arc::new(Semaphore::new(PARENTS)), JoinSet::new(), VecDeque::new());
+        let (permits, tasks, open) =
+            (Arc::new(Semaphore::new(in_flight.max(1))), JoinSet::new(), VecDeque::new());
         Expand { parents, permits, tasks, open, ended: vec![], output, reuse, fill: Fill::default() }
     }
 

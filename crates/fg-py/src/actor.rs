@@ -104,8 +104,10 @@ impl Sessions {
             Some(session) => session,
             None => {
                 let bundle = blobs.and_then(|b| b.keys().iter().next()).map(|k| k.extract()).transpose()?;
-                let (rpc, rows) =
-                    (Rpc::ActorOpen { name: name.into(), ir, idle_s, bundle }, crate::blob_rows(blobs)?);
+                let (rpc, rows) = (
+                    Rpc::ActorOpen { name: name.into(), ir, idle_s, bundle },
+                    crate::blobs::blob_rows(blobs)?,
+                );
                 let session = block(py, async {
                     match client.rpc(rpc, rows).await?.0 {
                         Reply::Actor(route) => Session::open(name, route).await,

@@ -10,7 +10,7 @@ use fg_model::record::JobState;
 use fg_model::rpc::Submit;
 use fg_model::wire::{Reply, Rpc};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList};
 use std::collections::VecDeque;
 
 #[pyclass(subclass, frozen)]
@@ -80,7 +80,7 @@ impl Runtime {
         blobs: &Bound<PyDict>,
         options: &Bound<PyDict>,
     ) -> PyResult<()> {
-        let rows = [vec![rows.0], crate::blob_rows(Some(blobs))?].concat();
+        let rows = [vec![rows.0], crate::blobs::blob_rows(Some(blobs))?].concat();
         self.done(py, Rpc::Define { table: name, options: table_options(options)? }, rows)
     }
 
@@ -107,7 +107,7 @@ impl Runtime {
         rows: PyArrowType<RecordBatch>,
         blobs: &Bound<PyDict>,
     ) -> PyResult<()> {
-        let rows = [vec![rows.0], crate::blob_rows(Some(blobs))?].concat();
+        let rows = [vec![rows.0], crate::blobs::blob_rows(Some(blobs))?].concat();
         self.done(py, Rpc::Append { table: name }, rows)
     }
 
@@ -119,7 +119,7 @@ impl Runtime {
         row: PyArrowType<RecordBatch>,
         blobs: &Bound<PyDict>,
     ) -> PyResult<()> {
-        let rows = [vec![row.0], crate::blob_rows(Some(blobs))?].concat();
+        let rows = [vec![row.0], crate::blobs::blob_rows(Some(blobs))?].concat();
         self.done(py, Rpc::Update { table: name, id: row_id }, rows)
     }
 
@@ -156,7 +156,7 @@ impl Runtime {
     ) -> PyResult<String> {
         let workers = workers.iter().map(|w| worker(w.cast()?)).collect::<PyResult<_>>()?;
         let submit = Submit { ir, options: run_options(options)?, workers, meta: job_meta(meta)? };
-        let rows = crate::blob_rows(blobs)?;
+        let rows = crate::blobs::blob_rows(blobs)?;
         match block(py, self.client().rpc(Rpc::Run(Box::new(submit)), rows)).py()?.0 {
             Reply::Job(job) => Ok(job.to_string()),
             other => Err(unexpected(&other)).py(),
@@ -269,12 +269,24 @@ impl Runtime {
         first.ok_or_else(|| FieldgraphError::new_err(format!("value {name}: no rows")))?.to_pyarrow(py)
     }
 
-    fn get_blob(&self, hash: &str) -> PyResult<String> {
-        Err(FieldgraphError::new_err(format!("blob {hash}: blob reads land with MVP 2")))
+    /// Where blob `hash` is stored (`at`) and its length.
+    fn get_blob<'py>(&self, py: Python<'py>, hash: String) -> PyResult<(Bound<'py, PyBytes>, u64)> {
+        let (at, len) = block(py, crate::blobs::locate(self.client(), hash)).py()?;
+        Ok((PyBytes::new(py, &at), len))
     }
 
-    fn blob_open(&self, hash: &str) -> PyResult<()> {
-        Err(FieldgraphError::new_err(format!("blob {hash}: blob reads land with MVP 2")))
+    /// Bytes `range` of blob `hash` (stored at `at`, or located first) and its length.
+    fn blob_read<'py>(
+        &self,
+        py: Python<'py>,
+        hash: String,
+        at: Option<Vec<u8>>,
+        range: (u64, u64),
+    ) -> PyResult<(Bound<'py, PyBytes>, u64)> {
+        let at = at.map(|a| <[u8; 16]>::try_from(a.as_slice())).transpose();
+        let at = at.map_err(|_| FieldgraphError::new_err("a blob location is 16 bytes"))?;
+        let (data, len) = block(py, crate::blobs::read(self.client(), hash, at, range.0..range.1)).py()?;
+        Ok((PyBytes::new(py, &data), len))
     }
 
     #[pyo3(signature = (name, ir, method, args, idle_s=None, blobs=None))]

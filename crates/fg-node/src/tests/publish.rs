@@ -138,3 +138,25 @@ async fn a_checkpoint_publishes_before_its_put_lands() {
     stream.send(Msg::Ack { seq: 2, ids: 0..0, blocks: 0..0 }).await.unwrap();
     settled.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn fragments_of_one_part_upload_in_parallel_and_join_it_at_publish() {
+    let ((mut p, coordinator, _node), s) = (publisher().await, fg_testkit::TempStore::default());
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    s.faults.inject(fg_testkit::Op::Put, "", fg_testkit::Action::Block);
+    let mut ids = vec![];
+    for i in 0..3 {
+        let id: ArrayRef = Arc::new(StringArray::from(vec![format!("r{i}")]));
+        let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![i])]));
+        let rows = RecordBatch::try_from_iter([("_id", id), ("_pos", pos)]).unwrap();
+        let write = tokio::time::timeout(std::time::Duration::from_secs(5), p.rows(&store, &rows));
+        ids.push(write.await.expect("a PUT runs on while the next is written").unwrap());
+    }
+    fg_testkit::eventually(std::time::Duration::from_secs(5), async || s.faults.blocked() == 3).await;
+    assert!(!p.is_idle() && p.provides() == ids, "files whose PUT runs still wait for the next part");
+    s.faults.clear("");
+    p.publish(Round::Interval).await.unwrap();
+    let stream = coordinator.accept().await.unwrap();
+    let Some(Msg::Ids(_)) = stream.recv().await.unwrap() else { panic!("ids first") };
+    assert_eq!(next(&stream).await.files.iter().map(|f| f.id).collect::<Vec<_>>(), ids, "in write order");
+}

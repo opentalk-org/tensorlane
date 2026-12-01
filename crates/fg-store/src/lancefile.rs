@@ -1,16 +1,16 @@
 //! Reads of Lance datasets at a version, of single Lance files (fragments, cell runs) without a
 //! dataset, and of deletion files. A dataset opened on a head manifest this store holds costs no
-//! request. Also the one manifest writer (`put_manifest`) and the `fg.*` keys it records.
+//! request; any other costs one GET of its manifest. Also the one manifest writer (`put_manifest`)
+//! and the `fg.*` keys it records.
 
 use crate::Ctx;
-use crate::objstore::Store;
+use crate::objstore::{Store, store_error};
 use crate::tables::VERSION;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use fg_model::Result;
 use fg_model::ids::TableId;
 use futures::TryStreamExt;
-use lance::dataset::builder::DatasetBuilder;
 use lance::deps::datafusion::arrow::compute::concat_batches;
 use lance::table::format::Fragment;
 use lance::table::format::{IndexMetadata, Manifest, Transaction};
@@ -25,6 +25,7 @@ use lance_io::utils::CachedFileSize;
 use lance_table::io::commit::{CommitError, CommitHandler, ConditionalPutCommitHandler};
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme, ManifestWriter};
 use lance_table::io::deletion::read_deletion_file;
+use object_store::ObjectStore;
 use object_store::path::Path;
 use std::sync::Arc;
 
@@ -54,13 +55,9 @@ pub(crate) async fn dataset(
     known: Option<Arc<Manifest>>,
 ) -> Result<Dataset> {
     let base = Path::from(url.path().trim_start_matches('/'));
-    let Some(m) = known else {
-        let handler = Arc::new(ConditionalPutCommitHandler);
-        #[allow(deprecated)]
-        let builder =
-            DatasetBuilder::from_uri(url.as_str()).with_object_store(store.inner.clone(), url, handler);
-        let builder = builder.with_session(session.clone()).with_version(version);
-        return builder.load().await.ctx("open table");
+    let m = match known {
+        Some(m) => m,
+        None => Arc::new(read_manifest(store, &base, version).await?),
     };
     let (uri, lance) = (url.to_string(), store.lance().clone());
     let manifest = Some(m.as_ref().clone());
@@ -78,6 +75,19 @@ pub(crate) async fn dataset(
         None,
     );
     ds.await.ctx("open table")
+}
+
+/// The manifest of the table at `base` at Lance `version`, by one GET: Lance's own reader parses it
+/// from memory, where reading it from the store would first ask for its size (a HEAD).
+async fn read_manifest(store: &Store, base: &Path, version: u64) -> Result<Manifest> {
+    let path = ManifestNamingScheme::V2.manifest_path(base, version);
+    let got = store.inner.get(&path).await.map_err(store_error)?;
+    let bytes = got.bytes().await.map_err(store_error)?;
+    let (size, memory) = (bytes.len() as u64, Arc::new(object_store::memory::InMemory::new()));
+    memory.put(&path, bytes.into()).await.map_err(store_error)?;
+    let url = url::Url::parse("memory:///").expect("a url");
+    let lance = lance::io::ObjectStore::new(memory, url, None, None, false, true, 64, 3, None);
+    lance_table::io::manifest::read_manifest(&lance, &path, Some(size)).await.ctx("manifest")
 }
 
 /// Commits as Lance's conditional PUTs do; locates a version by its V2 manifest path with no

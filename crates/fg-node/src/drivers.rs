@@ -213,7 +213,7 @@ pub(crate) fn under(rank: i64, r: PosRange) -> PosRange {
 }
 
 /// Writer `name` copying table `source`: each row at `[rank] ++ its source _pos`, with the
-/// source's columns but `_rowaddr` and the `__fg_*` fields, `_id` qualified as `name/_id`,
+/// source's columns but `_rowaddr` and the `__fg_*` fields but its row stamp `__fg_h`, `_id` qualified as `name/_id`,
 /// `_parent` the source `_id`, and `_source = name`. A source void voids the copies under
 /// `[rank]`: those sent in this lease (rows committed before it were voided at its start).
 struct Writer {
@@ -298,7 +298,8 @@ impl Writer {
     /// `_source`.
     fn ranked(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         let schema = batch.schema();
-        let skip = |n: &str| n == ADDR || n.starts_with("__fg_") || n == "_source" || n == "_parent";
+        let fg = |n: &str| n.starts_with("__fg_") && n != "__fg_h"; // a copy keeps its source's row stamp
+        let skip = |n: &str| n == ADDR || fg(n) || n == "_source" || n == "_parent";
         let mut fields: Vec<Arc<Field>> = vec![];
         let mut columns: Vec<ArrayRef> = vec![];
         for (f, c) in schema.fields().iter().zip(batch.columns()).filter(|(f, _)| !skip(f.name())) {
@@ -352,7 +353,7 @@ pub(crate) async fn slots(
     op: &fg_logic::ir::OpSpec,
     n: usize,
 ) -> Result<crate::procs::Slots<'static>> {
-    let slots = node.worker_slots(&lease.env, &ranks(&lease.region), op, n).await?;
+    let slots = node.worker_slots(lease, op, n).await?;
     if let Some(init) = crate::stamp::init(op)? {
         slots.instance(init.instance, init);
     }

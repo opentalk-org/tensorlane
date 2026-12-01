@@ -21,6 +21,7 @@ import datetime as dt
 import decimal
 import functools
 import importlib
+import os
 import pathlib
 import types
 import typing
@@ -31,7 +32,7 @@ import blake3
 import numpy as np
 import pyarrow as pa
 
-from fieldgraph import tensor
+from fieldgraph import blob, tensor
 from fieldgraph.blob import MAIN, Blob
 
 TAG, DEVICE = b"fg", b"fg.device"
@@ -174,7 +175,13 @@ def _field(name: str, values: list, path: str) -> pa.Field:
     if kind == "path":
         return pa.field(name, BLOB, metadata={TAG: b"blob"})
     if kind == "list":
-        return pa.field(name, pa.list_(_field("item", [x for v in present for x in v], f"{path}[]")))
+        try:
+            return pa.field(name, pa.list_(_field("item", [x for v in present for x in v], f"{path}[]")))
+        except TypeError:  # items of several kinds: positional fields, as a List template (K10)
+            if len({len(v) for v in present}) != 1:
+                raise
+            items = [_field(str(i), [v[i] for v in present], f"{path}[{i}]") for i in range(len(first))]
+            return pa.field(name, pa.struct([f.with_metadata({**(f.metadata or {}), b"fg.template": b"list"}) for f in items]))  # fmt: skip
     if kind is dict:
         keys = _field("key", [k for v in present for k in v], f"{path}.key")
         items = _field("value", [x for v in present for x in v.values()], f"{path}[]")
@@ -221,7 +228,8 @@ def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
     if tag == "blob":
         return pa.array([None if v is None else _blob(v, blobs) for v in values], BLOB)
     if pa.types.is_struct(t):
-        children = [_build([None if v is None else getattr(v, f.name) for v in values], f, blobs) for f in t]
+        get = (lambda v, n: v[int(n)]) if _template(t) else getattr
+        children = [_build([None if v is None else get(v, f.name) for v in values], f, blobs) for f in t]
         return pa.StructArray.from_arrays(children, fields=list(t), mask=mask)
     if pa.types.is_map(t):
         keys = _build([k for v in present for k in v], t.key_field, blobs)
@@ -239,6 +247,8 @@ def _blob(path, blobs: dict | None) -> dict:
     """A blob cell; a blob read in untouched keeps its hash and location without being read."""
     if isinstance(path, Blob):
         return {"hash": path.hash, "at": path.pack}
+    if os.path.isdir(path):  # a canonical tar (K21), under its own hash
+        path = blob.tar_dir(pathlib.Path(path))
     digest = blake3.blake3(max_threads=blake3.blake3.AUTO).update_mmap(path)  # 3.7x a chunked read
     if blobs is not None:
         blobs[digest.hexdigest()] = pathlib.Path(path)
@@ -270,6 +280,11 @@ def _split(values: list, arr: pa.Array) -> list:
     return [None if n else values[cuts[i] : cuts[i + 1]] for i, n in enumerate(arr.is_null().to_pylist())]
 
 
+def _template(t: pa.StructType) -> bool:
+    """A struct holding a list's items by position (K10): the node's List argument, or mixed items."""
+    return next(((f.metadata or {}).get(b"fg.template") for f in t), None) == b"list"
+
+
 def _plain(field: pa.Field) -> bool:
     """A field Arrow's `to_pylist` decodes as the codec does: untagged, and no struct or map inside."""
     t = field.type
@@ -298,8 +313,7 @@ def _decode(arr: pa.Array, field: pa.Field, blob, device=None) -> list:
         children = [_decode(c, f, blob) for c, f in zip(arr.flatten(), t, strict=True)]
         make = _record(tag) if tag.startswith("record:") else dict
         # A List/Map argument (K10): the node marks each field of its struct column.
-        template = next(((f.metadata or {}).get(b"fg.template") for f in t), None)
-        if template == b"list":
+        if _template(t):
             return [None if n else [c[i] for c in children] for i, n in enumerate(nulls)]
         return [
             None if n else make(**{f.name: c[i] for f, c in zip(t, children)}) for i, n in enumerate(nulls)

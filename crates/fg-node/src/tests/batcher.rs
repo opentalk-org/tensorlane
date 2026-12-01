@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 fn spec(max_items: u32, max_cost: Option<f64>) -> BatchSpec {
     BatchSpec { max_items, max_cost, cost: None, max_wait_ms: 0 }
@@ -11,11 +12,11 @@ fn policy(retries: u32) -> Policy {
 
 #[test]
 fn packs_by_items_cost_and_wait() {
-    assert_eq!(pack(3, None, None), [vec![0], vec![1], vec![2]], "no Batch: a row per call");
-    assert_eq!(pack(5, None, Some(&spec(2, None))), [vec![0, 1], vec![2, 3], vec![4]]);
+    assert_eq!(pack(5, 2, None, None), [vec![0, 1], vec![2, 3], vec![4]], "a row op: rows per call");
+    assert_eq!(pack(5, 1, None, Some(&spec(2, None))), [vec![0, 1], vec![2, 3], vec![4]]);
     // Cheapest first; a call closes before it would pass max_cost (4 fits); a costly row goes alone.
     let cost = [5.0, 1.0, 9.0, 2.0, 1.0];
-    let packed = pack(5, Some(&cost), Some(&spec(10, Some(4.0))));
+    let packed = pack(5, 1, Some(&cost), Some(&spec(10, Some(4.0))));
     assert_eq!(packed, [vec![1, 3, 4], vec![0], vec![2]]);
     let column = arrow_array::Int64Array::from(vec![Some(3), None]);
     assert_eq!(costs(&column).unwrap(), [3.0, 1.0], "a null costs 1");
@@ -30,12 +31,12 @@ async fn oom_halves_and_keeps_siblings() {
     // Calls of more than two rows run out of memory; row 3 fails alone.
     let calls = Mutex::new(vec![]);
     let limit = Limit::new(4);
-    let call = |rows: Vec<usize>| -> BoxFuture<'_, Result<usize, Fault>> {
+    let call = |rows: Vec<usize>| -> BoxFuture<'_, Result<(usize, Vec<(usize, Fault)>), Fault>> {
         calls.lock().unwrap().push(rows.clone());
         Box::pin(async move {
             match rows.len() > 2 || rows.contains(&3) {
                 true => Err(oom()),
-                false => Ok(rows.len()),
+                false => Ok((rows.len(), vec![])),
             }
         })
     };
@@ -48,13 +49,26 @@ async fn oom_halves_and_keeps_siblings() {
         got.iter().filter_map(|g| g.1.as_ref().err().map(|e| (g.0.clone(), e.clone()))).collect();
     assert_eq!(failed, [(vec![3], Failure { fault: oom(), attempts: 1 })], "a row that cannot fit alone");
     // An all-failed batch splits too, down to single rows that use up their attempts.
-    let always = |_: Vec<usize>| -> BoxFuture<'_, Result<usize, Fault>> {
+    let always = |_: Vec<usize>| -> BoxFuture<'_, Result<(usize, Vec<(usize, Fault)>), Fault>> {
         Box::pin(async { Err(Fault::Lost("x".into())) })
     };
     let got = attempt(vec![vec![0, 1]], &p, &limit, &always).await;
     let attempts: Vec<(Vec<usize>, u32)> =
         got.into_iter().map(|g| (g.0, g.1.unwrap_err().attempts)).collect();
     assert_eq!(attempts, [(vec![0], 3), (vec![1], 3)]);
+}
+
+#[tokio::test]
+async fn a_row_failing_inside_a_call_is_retried_alone() {
+    // Row 1 raises in the 3-row call and on its own; its siblings keep the call's values.
+    let user = || Fault::User { type_name: "E".into(), message: "m".into(), traceback: String::new() };
+    let call = |rows: Vec<usize>| -> BoxFuture<'_, Result<(Vec<usize>, Vec<(usize, Fault)>), Fault>> {
+        let bad = rows.iter().position(|r| *r == 1).map(|i| (i, user()));
+        Box::pin(async move { Ok((rows, bad.into_iter().collect())) })
+    };
+    let got = attempt(vec![vec![0, 1, 2]], &policy(2), &Limit::new(4), &call).await;
+    let got: Vec<_> = got.into_iter().map(|g| (g.0, g.1.map_err(|f| f.attempts))).collect();
+    assert_eq!(got, [(vec![0, 1, 2], Ok(vec![0, 1, 2])), (vec![1], Err(2))], "later entries win");
 }
 
 #[tokio::test]

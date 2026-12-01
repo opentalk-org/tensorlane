@@ -15,19 +15,35 @@ use fg_link::{Link, Listener, Stream};
 use fg_model::ids::{GenId, TableId};
 use fg_model::wire::{Committed, ErrorKind, Failure, Mark, Msg, Notice, Refused, Reply, Subscribe, Welcome};
 use fg_model::{Error, Result};
+use fg_store::auth::Grant;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use tokio::sync::broadcast::error::RecvError;
 
-pub(crate) async fn serve_client(s: &Arc<Shared>, link: Link) -> Result<()> {
+/// The grant of a link with no token: a local or tokenless peer is the owner.
+pub(crate) static LOCAL: std::sync::LazyLock<Grant> = std::sync::LazyLock::new(|| Grant {
+    id: "local".into(),
+    kind: fg_model::rpc::TokenKind::Owner,
+    org: None,
+    hosts: vec![],
+    policy: None,
+});
+
+/// Serves a client link as `grant`, else as what its token grants here.
+pub(crate) async fn serve_client(s: &Arc<Shared>, link: Link, grant: Option<Grant>) -> Result<()> {
     let link = Arc::new(link);
-    if let Err(why) = crate::preflight::admit(s, &link, false).await {
-        return crate::preflight::refuse(&link, &why).await;
-    }
+    let grant = match grant {
+        Some(g) => g,
+        None => match crate::preflight::admit(s, &link, false).await {
+            Ok(g) => g.unwrap_or_else(|| LOCAL.clone()),
+            Err(why) => return crate::preflight::refuse(&link, &why).await,
+        },
+    };
+    let grant = Arc::new(grant);
     while let Some(stream) = link.accept().await {
-        let s = s.clone();
-        tokio::spawn(async move { route(&s, stream).await });
+        let (s, grant) = (s.clone(), grant.clone());
+        tokio::spawn(async move { route(&s, stream, &grant).await });
     }
     Ok(())
 }
@@ -44,7 +60,7 @@ pub(crate) async fn serve_node(s: &Arc<Shared>, link: Link) -> Result<()> {
         tokio::spawn(async move {
             match stream.name() {
                 "node" => hello(&s, node, stream).await,
-                _ => route(&s, stream).await,
+                _ => route(&s, stream, &LOCAL).await,
             }
         });
     }
@@ -68,7 +84,7 @@ pub(crate) async fn serve(c: crate::Coordinator, clients: Listener, nodes: Liste
         loop {
             let link = clients.accept().await?;
             let c = c.clone();
-            tokio::spawn(async move { c.serve_client(link).await });
+            tokio::spawn(async move { c.serve_client(link, None).await });
         }
     };
     let out: Result<()> = served.await;
@@ -77,11 +93,12 @@ pub(crate) async fn serve(c: crate::Coordinator, clients: Listener, nodes: Liste
 }
 
 /// Streams any peer may open.
-async fn route(s: &Arc<Shared>, stream: Stream) {
+async fn route(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
     let name = stream.name().to_owned();
     match name.split('/').collect::<Vec<_>>()[..] {
-        ["rpc", _] => rpc(s, stream).await,
+        ["rpc", _] => rpc(s, stream, grant).await,
         ["notice"] => notices(s, stream).await,
+        ["blob", _] => crate::chains::serve_blobs(s, &stream).await,
         ["publish", g, t] => match (g.parse(), t.parse()) {
             (Ok(g), Ok(t)) => publish(s, (GenId(g), TableId(t)), stream).await,
             _ => stream.fail(&format!("bad stream name {name}")).await,
@@ -90,7 +107,7 @@ async fn route(s: &Arc<Shared>, stream: Stream) {
     }
 }
 
-async fn rpc(s: &Arc<Shared>, stream: Stream) {
+async fn rpc(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
     let Ok(Some(Msg::Rpc(rpc))) = stream.recv().await else {
         return stream.fail("an rpc stream starts with Rpc").await;
     };
@@ -104,7 +121,7 @@ async fn rpc(s: &Arc<Shared>, stream: Stream) {
         }
     }
     if let Some(query) = crate::control::query_of(&rpc) {
-        return serve_query(s, &stream, query).await;
+        return serve_query(s, &stream, query, grant).await;
     }
     let answer: futures::future::BoxFuture<_> = Box::pin(crate::system::control(s, rpc, rows));
     let answer = answer.await;
@@ -136,10 +153,10 @@ async fn rpc(s: &Arc<Shared>, stream: Stream) {
 
 /// A client query: `Reply::Done`, then each batch as the serve layer yields it, then the end;
 /// or one `Failed`.
-async fn serve_query(s: &Arc<Shared>, stream: &Stream, query: Result<crate::control::Query>) {
+async fn serve_query(s: &Arc<Shared>, stream: &Stream, query: Result<crate::control::Query>, grant: &Grant) {
     use futures::StreamExt;
     let batches = match query {
-        Ok(q) => s.serve_query(&q).await,
+        Ok(q) => s.serve_query(&q, grant).await,
         Err(e) => Err(e),
     };
     let sent = async {
@@ -326,9 +343,6 @@ async fn publish(s: &Arc<Shared>, id: (GenId, TableId), stream: Stream) {
             Some((Err(e), _)) => Err(e.to_string()),
         };
         let answer = pending.and_then(|p| s.publish(p).map_err(|r| r.to_string()));
-        if let Err(w) = &answer {
-            eprintln!("DBGR publish {w}");
-        }
         let sent = match answer {
             Ok(Answer::Queued) => Ok(()),
             Ok(Answer::Committed(seq)) => stream.send(Msg::Ack { seq, ids: 0..0, blocks: 0..0 }).await,
@@ -390,8 +404,7 @@ impl Shared {
     pub(crate) async fn edited(&self, t: TableId) {
         self.facts.forget(t);
         if let Ok(Some(head)) = self.catalog.head_row(t).await {
-            let lance = vec![(t, head.lance)];
-            self.notify(Notice { heads: vec![(t, head.version)], lance, ..Notice::default() });
+            self.notify_round([(t, head.version)].into(), vec![]).await;
         }
     }
 }

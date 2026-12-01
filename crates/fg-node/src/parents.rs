@@ -199,8 +199,12 @@ pub(crate) async fn parent(
         let last = matches!(fault, Fault::Oom(_)) || tried >= parents.policy.retries;
         if last {
             let failure = Failure { fault, attempts: tried };
-            let records =
-                batcher::records(&row, &spec.op.name, &spec.op.name, &[(0, call.to_string(), &failure)])?;
+            let records = crate::records::records(
+                &row,
+                &spec.op.name,
+                &spec.op.name,
+                &[(0, call.to_string(), &failure)],
+            )?;
             drop(tx.send(Out::Failed(records.expect("one failed row"))).await);
             return Ok(());
         }

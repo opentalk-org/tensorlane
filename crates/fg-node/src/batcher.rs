@@ -1,13 +1,16 @@
 //! Calls of per-row work (core-model §5 "Attempts"): packing rows into calls, attempts, OOM
 //! splits and the concurrency limit.
 //!
-//! - **Packing.** Rows go into calls of at most `max_items` rows and, with a cost column, at most
-//!   `max_cost` total cost, cheapest first; a row costing more than `max_cost` goes alone.
+//! - **Packing.** A `Batch` op's rows go into calls of at most `max_items` rows and, with a cost
+//!   column, at most `max_cost` total cost, cheapest first; a row costing more goes alone. A row
+//!   op's rows go into calls of `Limit::rows` rows, which the worker runs one by one, each with
+//!   its own seed (dynamic batching: it doubles while calls are quick and halves when slow).
 //! - **Attempts.** A failed call of several rows (an OOM, or any failure of a `Batch` call) is
 //!   halved and each half called again, so successful siblings keep their values and a bad row is
-//!   isolated. A failed single row is called again up to `retries` attempts in all, after the
-//!   backoff of `fg_model::config::Backoff`; an OOM of a single row is final: it cannot fit alone.
-//!   A timeout is a failed attempt.
+//!   isolated. A row a row op's call reports failed is called again alone; a failed single row is
+//!   called again up to `retries` attempts in all, after the backoff of
+//!   `fg_model::config::Backoff`; an OOM of a single row is final: it cannot fit alone. A timeout
+//!   (per row of the call) is a failed attempt.
 //! - **Order.** `Ordered` runs work concurrently and releases it in arrival order.
 //! - **Concurrency.** Calls in flight are limited; an OOM halves the limit and each success grows
 //!   it by one, up to the op's maximum.
@@ -15,20 +18,18 @@
 use crate::procs::Slots;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float64Type;
-use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, TimestampMicrosecondArray, UInt32Array};
+use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::DataType;
 use fg_logic::ir::BatchSpec;
 use fg_model::config::Backoff;
 use fg_model::wire::{Call, Msg};
 use fg_model::{Error, Result};
 use futures::future::BoxFuture;
-use lance::deps::datafusion::arrow::compute::{cast, take};
-use std::collections::VecDeque;
-use std::future::Future;
-use std::sync::{Arc, Mutex};
+use lance::deps::datafusion::arrow::compute::cast;
+use std::sync::Mutex;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
-use tokio::task::JoinHandle;
+use tokio::sync::Notify;
 
 /// Why an attempt failed.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,7 +59,7 @@ pub(crate) struct Failure {
 }
 
 impl Failure {
-    fn texts(&self) -> (&str, &str, &str) {
+    pub(crate) fn texts(&self) -> (&str, &str, &str) {
         match &self.fault {
             Fault::User { type_name, message, traceback } => (type_name, message, traceback),
             Fault::Oom(m) => ("MemoryError", m, ""),
@@ -121,13 +122,18 @@ pub(crate) fn timed_out(t: Duration) -> Fault {
 /// A value field's metadata: the codec tag of what a worker replied.
 pub(crate) type Meta = std::collections::HashMap<String, String>;
 
-pub(crate) fn values(replies: Vec<Msg>, rows: usize) -> Result<(Meta, ArrayRef), Fault> {
-    let (mut arrays, mut meta) = (vec![], Meta::new());
+pub(crate) fn values(
+    replies: Vec<Msg>,
+    rows: usize,
+) -> Result<((Meta, ArrayRef), Vec<(usize, Fault)>), Fault> {
+    let (mut arrays, mut meta, mut bad) = (vec![], Meta::new(), vec![]);
     for m in replies {
         match m {
             Msg::Batch(b) if b.num_columns() > 0 => {
                 let at = b.schema().index_of("value").unwrap_or(0);
                 meta.extend(b.schema().field(at).metadata().clone());
+                let done: usize = arrays.iter().map(|a: &ArrayRef| a.len()).sum();
+                bad.extend(row_errors(&b)?.into_iter().map(|(i, f)| (done + i, f)));
                 arrays.push(b.column(at).clone())
             }
             Msg::Batch(_) | Msg::Stats(_) => {}
@@ -142,9 +148,23 @@ pub(crate) fn values(replies: Vec<Msg>, rows: usize) -> Result<(Meta, ArrayRef),
         }
     };
     match all.len() == rows {
-        true => Ok((meta, all)),
+        true => Ok(((meta, all), bad)),
         false => Err(Fault::Lost(format!("{} values replied to a call of {rows} rows", all.len()))),
     }
+}
+
+/// The rows of a reply batch whose user code raised: its `__fg_error` column holds the `Error`
+/// fields as JSON, null for a row that returned.
+fn row_errors(b: &RecordBatch) -> Result<Vec<(usize, Fault)>, Fault> {
+    let Some(errors) = b.column_by_name("__fg_error").and_then(|c| c.as_string_opt::<i32>()) else {
+        return Ok(vec![]);
+    };
+    let parse = |(i, e): (usize, Option<&str>)| {
+        let e: serde_json::Value = serde_json::from_str(e?).ok()?;
+        let text = |k: &str| e[k].as_str().unwrap_or_default().to_owned();
+        Some((i, raised(text("type_name"), text("message"), text("traceback"))))
+    };
+    Ok(errors.iter().enumerate().filter_map(parse).collect())
 }
 
 /// How a stage's calls are packed and attempted.
@@ -157,9 +177,16 @@ pub(crate) struct Policy {
 }
 
 /// The calls over `n` rows: packed by `max_items` and, with `costs`, by `max_cost`, cheapest
-/// first. Without a `Batch` spec each row is its own call.
-pub(crate) fn pack(n: usize, costs: Option<&[f64]>, spec: Option<&BatchSpec>) -> Vec<Vec<usize>> {
-    let Some(spec) = spec else { return (0..n).map(|r| vec![r]).collect() };
+/// first. Without a `Batch` spec, calls of `per_call` rows.
+pub(crate) fn pack(
+    n: usize,
+    per_call: usize,
+    costs: Option<&[f64]>,
+    spec: Option<&BatchSpec>,
+) -> Vec<Vec<usize>> {
+    let Some(spec) = spec else {
+        return (0..n).collect::<Vec<_>>().chunks(per_call.max(1)).map(<[_]>::to_vec).collect();
+    };
     let mut order: Vec<usize> = (0..n).collect();
     let cost = |r: usize| costs.map_or(0.0, |c| c[r]);
     if costs.is_some() {
@@ -192,6 +219,8 @@ pub(crate) struct Limit {
     max: usize,
     state: Mutex<(usize, usize)>,
     freed: Notify,
+    /// A row op's rows per call (dynamic batching).
+    rows: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) struct Permit<'a>(&'a Limit);
@@ -206,7 +235,7 @@ impl Drop for Permit<'_> {
 impl Limit {
     pub(crate) fn new(max: usize) -> Limit {
         let max = max.max(1);
-        Limit { max, state: Mutex::new((max, 0)), freed: Notify::new() }
+        Limit { max, state: Mutex::new((max, 0)), freed: Notify::new(), rows: 1.into() }
     }
 
     /// Calls in flight at most.
@@ -236,6 +265,24 @@ impl Limit {
     pub(crate) fn oom(&self) {
         let mut s = self.state.lock().unwrap();
         s.0 = (s.0 / 2).max(1);
+        self.rows.store((self.rows() / 2).max(1), Relaxed);
+    }
+
+    /// A row op's rows per call now.
+    pub(crate) fn rows(&self) -> usize {
+        self.rows.load(Relaxed)
+    }
+
+    /// A call of `rows` rows took `took`: a full quick call doubles the rows per call, a slow one
+    /// halves them.
+    fn timed(&self, rows: usize, took: Duration) {
+        let now = self.rows();
+        let next = match took {
+            t if t < QUICK && rows >= now => (now * 2).min(MAX_ROWS),
+            t if t > 8 * QUICK => (now / 2).max(1),
+            _ => now,
+        };
+        self.rows.store(next, Relaxed);
     }
 
     pub(crate) fn success(&self) {
@@ -246,6 +293,10 @@ impl Limit {
     }
 }
 
+/// A call this quick grows the rows per call; one 8 times as slow shrinks them.
+const QUICK: Duration = Duration::from_millis(25);
+const MAX_ROWS: usize = 1024;
+
 /// What a call over some rows gave.
 pub(crate) type Called<T> = Vec<(Vec<usize>, Result<T, Failure>)>;
 
@@ -254,7 +305,7 @@ pub(crate) async fn attempt<'a, T: Send + 'a>(
     groups: Vec<Vec<usize>>,
     policy: &'a Policy,
     limit: &'a Limit,
-    call: &'a (dyn Fn(Vec<usize>) -> BoxFuture<'a, Result<T, Fault>> + Sync),
+    call: &'a Attempt<'a, T>,
 ) -> Called<T> {
     let runs = groups.into_iter().map(|rows| one(rows, 0, policy, limit, call));
     futures::future::join_all(runs).await.into_iter().flatten().collect()
@@ -265,130 +316,69 @@ fn one<'a, T: Send + 'a>(
     tried: u32,
     policy: &'a Policy,
     limit: &'a Limit,
-    call: &'a (dyn Fn(Vec<usize>) -> BoxFuture<'a, Result<T, Fault>> + Sync),
+    call: &'a Attempt<'a, T>,
 ) -> BoxFuture<'a, Called<T>> {
     Box::pin(async move {
-        let permit = limit.acquire().await;
+        let (permit, started) = (limit.acquire().await, std::time::Instant::now());
         let got = call(rows.clone()).await;
         drop(permit);
         let fault = match got {
-            Ok(t) => {
+            Ok((_, mut bad)) if rows.len() == 1 && !bad.is_empty() => bad.swap_remove(0).1,
+            Ok((t, bad)) => {
                 limit.success();
-                return vec![(rows, Ok(t))];
+                limit.timed(rows.len(), started.elapsed());
+                // Rows that raised go again alone; their entries come later, so they win.
+                let alone = bad
+                    .into_iter()
+                    .map(|(i, f)| again(rows[i], tried, f, rows.len() > 1, policy, limit, call));
+                let alone = futures::future::join_all(alone).await.into_iter().flatten();
+                return std::iter::once((rows, Ok(t))).chain(alone).collect();
             }
             Err(fault) => fault,
         };
-        let oom = matches!(fault, Fault::Oom(_));
-        if oom {
-            limit.oom();
-        }
         if rows.len() > 1 {
+            if matches!(fault, Fault::Oom(_)) {
+                limit.oom();
+            }
             let (a, b) = rows.split_at(rows.len() / 2);
             let halves =
                 [one(a.to_vec(), tried, policy, limit, call), one(b.to_vec(), tried, policy, limit, call)];
             return futures::future::join_all(halves).await.into_iter().flatten().collect();
         }
-        let tried = tried + 1;
-        match (oom, tried < policy.retries) {
-            (false, true) => {
-                let wait = policy.backoff.wait(tried - 1, Duration::ZERO).unwrap_or_default();
-                tokio::time::sleep(wait).await;
-                one(rows, tried, policy, limit, call).await
-            }
-            _ => vec![(rows, Err(Failure { fault, attempts: tried }))],
-        }
+        again(rows[0], tried, fault, false, policy, limit, call).await
     })
 }
 
-/// One failure record per failed row: `_id`, `column`, `error_type`, `message`, `traceback`,
-/// `op`, `call` (the call key), `attempts` and `time`.
-pub(crate) fn records(
-    batch: &RecordBatch,
-    column: &str,
-    op: &str,
-    failed: &[(usize, String, &Failure)],
-) -> Result<Option<RecordBatch>> {
-    if failed.is_empty() {
-        return Ok(None);
-    }
-    let ids = batch.column_by_name("_id").ok_or_else(|| Error::Invalid("rows without _id".into()))?;
-    let ids = take(ids, &UInt32Array::from_iter_values(failed.iter().map(|f| f.0 as u32)), None)?;
-    let text = |f: &dyn Fn(&(usize, String, &Failure)) -> String| -> ArrayRef {
-        Arc::new(StringArray::from_iter_values(failed.iter().map(f)))
-    };
-    let micros = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let time =
-        TimestampMicrosecondArray::from(vec![micros.as_micros() as i64; failed.len()]).with_timezone("UTC");
-    Ok(Some(RecordBatch::try_from_iter([
-        ("_id", ids),
-        ("column", text(&|_| column.to_owned())),
-        ("error_type", text(&|f| f.2.texts().0.to_owned())),
-        ("message", text(&|f| f.2.texts().1.to_owned())),
-        ("traceback", text(&|f| f.2.texts().2.to_owned())),
-        ("op", text(&|_| op.to_owned())),
-        ("call", text(&|f| f.1.clone())),
-        ("attempts", Arc::new(UInt32Array::from_iter_values(failed.iter().map(|f| f.2.attempts)))),
-        ("time", Arc::new(time)),
-    ])?))
-}
+/// A call over some rows: its value and the rows (by index in the call) whose code raised.
+pub(crate) type Attempt<'a, T> =
+    dyn Fn(Vec<usize>) -> BoxFuture<'a, Result<(T, Vec<(usize, Fault)>), Fault>> + Sync + 'a;
 
-/// Work released in arrival order: tasks run concurrently, at most `n` at once, and each one's
-/// release step runs after the one before it released.
-pub(crate) struct Ordered {
-    permits: Arc<Semaphore>,
-    tail: Option<oneshot::Receiver<()>>,
-    tasks: VecDeque<JoinHandle<Result<()>>>,
-}
-
-impl Ordered {
-    pub(crate) fn new(n: usize) -> Ordered {
-        Ordered { permits: Arc::new(Semaphore::new(n)), tail: None, tasks: VecDeque::new() }
-    }
-
-    /// Room for one more task.
-    pub(crate) fn permit(&self) -> impl Future<Output = OwnedSemaphorePermit> + Send + 'static {
-        let permits = self.permits.clone();
-        async move { permits.acquire_owned().await.expect("the permits never close") }
-    }
-
-    /// Runs `work`, then `release` on its output once every earlier task released.
-    pub(crate) fn spawn<T: Send + 'static>(
-        &mut self,
-        permit: OwnedSemaphorePermit,
-        work: impl Future<Output = Result<T>> + Send + 'static,
-        release: impl FnOnce(T) -> BoxFuture<'static, Result<()>> + Send + 'static,
-    ) {
-        let (done, next) = oneshot::channel();
-        let before = self.tail.replace(next);
-        self.tasks.push_back(tokio::spawn(async move {
-            let out = work.await;
-            if let Some(before) = before {
-                drop(before.await);
-            }
-            let released = match out {
-                Ok(t) => release(t).await,
-                Err(e) => Err(e),
-            };
-            drop((done.send(()), permit));
-            released
-        }));
-    }
-
-    /// Takes the released tasks from the front, or waits for all of them when `all`; the first
-    /// error fails the lease.
-    pub(crate) async fn reap(&mut self, all: bool) -> Result<()> {
-        while self.tasks.front().is_some_and(|t| all || t.is_finished()) {
-            let task = self.tasks.pop_front().expect("a front task");
-            task.await.map_err(|e| Error::Failed(format!("a stage task failed: {e}")))??;
+/// After `row` failed with `fault`: called again alone while attempts remain. An OOM in a call of
+/// several rows (`shared`) may fit alone, so it costs no attempt; alone it is final.
+fn again<'a, T: Send + 'a>(
+    row: usize,
+    tried: u32,
+    fault: Fault,
+    shared: bool,
+    policy: &'a Policy,
+    limit: &'a Limit,
+    call: &'a Attempt<'a, T>,
+) -> BoxFuture<'a, Called<T>> {
+    Box::pin(async move {
+        let oom = matches!(fault, Fault::Oom(_));
+        if oom {
+            limit.oom();
         }
-        Ok(())
-    }
-}
-
-impl Drop for Ordered {
-    fn drop(&mut self) {
-        self.tasks.iter().for_each(JoinHandle::abort);
-    }
+        let tried = tried + u32::from(!(oom && shared));
+        match (oom && !shared, tried < policy.retries) {
+            (false, true) => {
+                let wait = policy.backoff.wait(tried.saturating_sub(1), Duration::ZERO).unwrap_or_default();
+                tokio::time::sleep(wait).await;
+                one(vec![row], tried, policy, limit, call).await
+            }
+            _ => vec![(vec![row], Err(Failure { fault, attempts: tried.max(1) }))],
+        }
+    })
 }
 
 #[cfg(test)]

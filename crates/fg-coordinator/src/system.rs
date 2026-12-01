@@ -40,6 +40,8 @@ impl Shared {
     }
 
     async fn compact(self: &Arc<Self>, t: TableId) -> Result<()> {
+        // Under t's lock: two checks never both lease, and no round commits between read and lease.
+        let _t = self.locks.lock([t]).await;
         let Some(held) = self.held(t) else { return Ok(()) };
         let Some(head) = self.catalog.head(t).await? else { return Ok(()) };
         let files = self.catalog.files(t, head).await?;
@@ -229,6 +231,11 @@ impl Shared {
 
     /// The files the system leases among `gens` replace, each with its table: the compacted
     /// fragments and every cell run on them, at the table's head.
+    /// The compactions among `gens` that must yield: STUB (red).
+    pub(crate) async fn yields(&self, _gens: &[(fg_model::ids::GenId, TableId)]) -> Result<Vec<JobId>> {
+        Ok(vec![])
+    }
+
     pub(crate) async fn retired(
         &self,
         gens: &[(fg_model::ids::GenId, TableId)],
@@ -312,10 +319,14 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, rows: Vec<RecordBatch>) -
         _ => None,
     };
     let answer = crate::control::control(s, rpc, rows).await;
+    // Off the reply's path: an edit never waits on scheduling.
     if let Some(t) = edited.filter(|_| answer.is_ok()) {
-        if let Ok(Some(t)) = s.catalog.table_id(&t).await {
-            s.maintain([t].into()).await;
-        }
+        let s = s.clone();
+        tokio::spawn(async move {
+            if let Ok(Some(t)) = s.catalog.table_id(&t).await {
+                s.maintain([t].into()).await;
+            }
+        });
     }
     answer
 }

@@ -143,7 +143,11 @@ pub(crate) fn rpc(variant: &str, m: &ArgMatches) -> Result<Rpc> {
                 (true, true) => return Err(Error::Invalid("--node and --owner conflict".into())),
             };
             let hosts = s(m, "hosts").map(|h| h.split(',').map(str::to_owned).collect()).unwrap_or_default();
-            Rpc::TokenCreate { kind, org: s(m, "org"), hosts, policy: s(m, "policy") }
+            // `--policy FILE`, as `fg node --policy` reads it.
+            let read = |f: String| {
+                std::fs::read_to_string(&f).map_err(|e| Error::Invalid(format!("--policy {f}: {e}")))
+            };
+            Rpc::TokenCreate { kind, org: s(m, "org"), hosts, policy: s(m, "policy").map(read).transpose()? }
         }
         "TokenRevoke" => Rpc::TokenRevoke { id: req(m, "id")? },
         "SecretSet" => Rpc::SecretSet { name: req(m, "name")? },

@@ -66,16 +66,23 @@ def lose_the_host(cluster, *flags: str, clean: bool = False) -> None:
     for f in Path(cluster.store).glob("**/_catalog/catalog.sqlite*"):  # the cluster's and each project's
         f.unlink()
     cluster.server(*flags)
+    cluster.rejoin()
     restored = Path(cluster.store, "_catalog", "catalog.sqlite")
     assert sqlite3.connect(restored).execute("PRAGMA quick_check").fetchone() == ("ok",)
 
 
 def owner_token(cluster) -> str:
+    """Creates the cluster's first tokens: the owner's (returned) and the nodes' (`node_token`)."""
     env = {k: v for k, v in cluster.env("owner").items() if k != "FG_STORE"}  # `--cluster` names it
-    out = subprocess.run([FG, "token", "create", "--owner", "--cluster", cluster.clients, "--json"], check=False,
-                         env=env, capture_output=True, text=True, timeout=30)  # fmt: skip
+    create = lambda kind, env: subprocess.run([FG, "token", "create", kind, "--cluster", cluster.clients, "--json"],
+                                              check=False, env=env, capture_output=True, text=True, timeout=30)  # fmt: skip
+    out = create("--owner", env)
     assert out.returncode == 0, out.stderr
-    return json.loads(out.stdout)["secret"]
+    owner = json.loads(out.stdout)["secret"]
+    out = create("--node", {**env, "FG_TOKEN": owner})
+    assert out.returncode == 0, out.stderr
+    cluster.node_token = json.loads(out.stdout)["secret"]
+    return owner
 
 
 def test_second_coordinator_is_refused_with_the_holders_identity(cluster, tmp_path):

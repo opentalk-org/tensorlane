@@ -135,3 +135,18 @@ async fn an_all_null_output_column_takes_the_computed_type() {
     let done = d.compute(input, &Default::default()).await.unwrap();
     assert_eq!(done.batch.column_by_name("y").unwrap().as_primitive::<Int64Type>().value(0), 2);
 }
+
+#[tokio::test]
+async fn hits_never_cut_a_slice() {
+    // Rows 1 and 2 hit; a row op starts at one row per call, so each miss ends a slice.
+    let ((mut st, input), store) = (rows(&[(5, 0, 1), (5, 1, 2), (5, 2, 3), (5, 3, 4)]), store());
+    let keys = crate::stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, &input).unwrap();
+    let mut w = CellWriter::new("y", st.op.op_key);
+    w.push(FileId(4), &[0, 1], &keys[..2], &[], Arc::new(Int64Array::from(vec![2, 4]))).unwrap();
+    let run = w.round().unwrap().pop().unwrap();
+    let f = cellrun_io::write(&store, TableId(1), FileId(40), &run).await.unwrap();
+    st.cache.push(cache(f.tail.clone(), run.op_key));
+    let d = column(st, vec![worker(&Faults::default(), |_| panic!("no call")).await], store);
+    assert_eq!(d.cuts(&input).await.unwrap(), [0..3, 3..4], "a slice per miss; hits ride along");
+    assert_eq!(d.cuts(&input.slice(0, 2)).await.unwrap(), [0..2], "a batch of hits is one slice");
+}

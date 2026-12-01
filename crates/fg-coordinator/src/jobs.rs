@@ -327,12 +327,14 @@ impl Shared {
             let mut fragments = None;
             if let (Some(columns), Some(head)) = (&columns, head) {
                 let files = self.catalog.files(t, head).await?;
-                if facts::covered(
-                    &files,
-                    &self.catalog.coverage(t).await?,
-                    columns,
-                    &self.catalog.recipes(t).await?,
-                ) {
+                if !crate::options::refreshes(&plan.graph, &names, &submit.options)
+                    && facts::covered(
+                        &files,
+                        &self.catalog.coverage(t).await?,
+                        columns,
+                        &self.catalog.recipes(t).await?,
+                    )
+                {
                     continue;
                 }
                 // A per-row lease names its fragments, so an idle node can steal some.

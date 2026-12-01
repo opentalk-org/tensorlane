@@ -1,27 +1,30 @@
 //! The Cell driver for 1→1 ops (core-model §5: PerRow / Cell / Cells / Worker); its stages are
 //! `column::Column`s.
 //!
-//! Input batches are cut into slices of as many rows as a stage's calls in flight hold (`slice`).
-//! Slices run concurrently, at most `IN_FLIGHT`, and release in arrival order: each slice's cells
+//! Input batches are cut into slices of one call's misses (`Column::cuts`): hits cost no call, so
+//! a batch of hits is one slice, and each call's rows commit as it returns, so a slow row holds
+//! back only its slice. Slices run concurrently, at least `IN_FLIGHT` and as many as the stages'
+//! calls in flight, and release in arrival order: each slice's cells
 //! and computed rows (never hits or covered rows: they are stored already) go out after the batch
 //! before it, so a void or mark arriving behind a batch leaves behind it. Input rows carry
 //! `_rowaddr` (Lance's `fragment << 32 | offset`), `_id`, the argument columns and the committed
 //! values of earlier columns.
 
-use crate::batcher::Ordered;
 use crate::engine::{Driver, Event, InputSpec, Sink};
 use crate::procs::Procs;
 use crate::publish::{Flushed, Writer};
 use crate::stamp;
 use arrow_array::{RecordBatch, UInt32Array};
 use fg_logic::ir;
-use fg_model::Result;
 use fg_model::ids::{Key, TableId};
 use fg_model::wire::{Msg, Round};
+use fg_model::{Error, Result};
 use futures::future::BoxFuture;
 use lance::deps::datafusion::arrow::compute::take_record_batch;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::task::JoinHandle;
 
 /// Input batches in flight per lease.
 const IN_FLIGHT: usize = 8;
@@ -90,9 +93,6 @@ pub(crate) struct Cell {
     shared: Option<Arc<Shared>>,
     order: Ordered,
     procs: Option<Arc<Procs>>,
-    /// Input rows per slice: as many as the stages' calls in flight hold, so a slow row holds
-    /// back only its slice, and the slices before it commit.
-    slice: usize,
 }
 
 impl Cell {
@@ -103,10 +103,9 @@ impl Cell {
             ir::Store::Unstored => None,
         };
         let out = Out { writers: columns.iter().map(writer).collect(), ..Out::default() };
-        let per_call = |c: &Column| c.stage.op.exec.batch.as_ref().map_or(1, |b| b.max_items.max(1) as usize);
-        let slice = columns.iter().map(|c| c.limit.max() * per_call(c)).min().unwrap_or(1);
+        let in_flight = columns.iter().map(|c| c.limit.max()).max().unwrap_or(1).max(IN_FLIGHT);
         let shared = Some(Arc::new(Shared { columns, out: Mutex::new(out) }));
-        Cell { table, shared, order: Ordered::new(IN_FLIGHT), procs, slice }
+        Cell { table, shared, order: Ordered::new(in_flight), procs }
     }
 
     /// Room for one more slice in flight, flushing rounds that come due meanwhile.
@@ -170,8 +169,9 @@ impl Driver for Cell {
                 Msg::Rows { batch, file } => {
                     sink.read(&[file]);
                     let mut start = sink.starting.take();
-                    for at in (0..batch.num_rows()).step_by(self.slice) {
-                        let rows = batch.slice(at, self.slice.min(batch.num_rows() - at));
+                    let first = &shared.columns[0];
+                    for cut in first.cuts(&batch).await? {
+                        let rows = batch.slice(cut.start, cut.len());
                         let (shared, edge, start) = (shared.clone(), edge.clone(), start.take());
                         let work = (shared.clone(), rows);
                         let work = async move { work.0.compute(work.1).await };
@@ -206,6 +206,10 @@ impl Driver for Cell {
         Box::pin(self.drain(sink, true))
     }
 
+    fn advances(&self) -> bool {
+        true
+    }
+
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.order.reap(true).await?;
@@ -220,6 +224,65 @@ impl Driver for Cell {
             }
             Ok(())
         })
+    }
+}
+
+/// Work released in arrival order: tasks run concurrently, at most `n` at once, and each one's
+/// release step runs after the one before it released.
+pub(crate) struct Ordered {
+    permits: Arc<Semaphore>,
+    tail: Option<oneshot::Receiver<()>>,
+    tasks: VecDeque<JoinHandle<Result<()>>>,
+}
+
+impl Ordered {
+    pub(crate) fn new(n: usize) -> Ordered {
+        Ordered { permits: Arc::new(Semaphore::new(n)), tail: None, tasks: VecDeque::new() }
+    }
+
+    /// Room for one more task.
+    pub(crate) fn permit(&self) -> impl Future<Output = OwnedSemaphorePermit> + Send + 'static {
+        let permits = self.permits.clone();
+        async move { permits.acquire_owned().await.expect("the permits never close") }
+    }
+
+    /// Runs `work`, then `release` on its output once every earlier task released.
+    pub(crate) fn spawn<T: Send + 'static>(
+        &mut self,
+        permit: OwnedSemaphorePermit,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+        release: impl FnOnce(T) -> BoxFuture<'static, Result<()>> + Send + 'static,
+    ) {
+        let (done, next) = oneshot::channel();
+        let before = self.tail.replace(next);
+        self.tasks.push_back(tokio::spawn(async move {
+            let out = work.await;
+            if let Some(before) = before {
+                drop(before.await);
+            }
+            let released = match out {
+                Ok(t) => release(t).await,
+                Err(e) => Err(e),
+            };
+            drop((done.send(()), permit));
+            released
+        }));
+    }
+
+    /// Takes the released tasks from the front, or waits for all of them when `all`; the first
+    /// error fails the lease.
+    pub(crate) async fn reap(&mut self, all: bool) -> Result<()> {
+        while self.tasks.front().is_some_and(|t| all || t.is_finished()) {
+            let task = self.tasks.pop_front().expect("a front task");
+            task.await.map_err(|e| Error::Failed(format!("a stage task failed: {e}")))??;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Ordered {
+    fn drop(&mut self) {
+        self.tasks.iter().for_each(JoinHandle::abort);
     }
 }
 

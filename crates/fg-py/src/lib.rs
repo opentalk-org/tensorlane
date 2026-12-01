@@ -3,6 +3,7 @@
 //! `bytes` or JSON-able values; every call releases the GIL while it waits on the runtime.
 
 mod actor;
+mod blobs;
 mod errors;
 mod runtime;
 
@@ -29,27 +30,6 @@ pub(crate) fn rt() -> &'static tokio::runtime::Runtime {
 /// Runs `f` on the runtime with the GIL released.
 pub(crate) fn block<T: Send>(py: Python<'_>, f: impl Future<Output = T> + Send) -> T {
     py.detach(|| rt().block_on(f))
-}
-
-/// `{hash: path}` as a run's blob rows (`hash` utf8, `bytes` large_binary), each file read once.
-pub(crate) fn blob_rows(
-    blobs: Option<&Bound<pyo3::types::PyDict>>,
-) -> PyResult<Vec<arrow_array::RecordBatch>> {
-    use arrow_array::{ArrayRef, LargeBinaryArray, RecordBatch, StringArray};
-    use fg_model::rpc::BLOBS;
-    let Some(blobs) = blobs.filter(|b| !b.is_empty()) else { return Ok(vec![]) };
-    let (mut hashes, mut bytes) = (vec![], vec![]);
-    for (hash, path) in blobs.iter() {
-        hashes.push(hash.extract::<String>()?);
-        bytes.push(std::fs::read(path.str()?.to_str()?)?);
-    }
-    let hash: ArrayRef = std::sync::Arc::new(StringArray::from(hashes));
-    let bytes: ArrayRef = std::sync::Arc::new(LargeBinaryArray::from_iter_values(bytes));
-    let rows = RecordBatch::try_from_iter([("hash", hash), ("bytes", bytes)]).and_then(|b| {
-        let marked = b.schema().as_ref().clone().with_metadata([(BLOBS.into(), String::new())].into());
-        b.with_schema(std::sync::Arc::new(marked))
-    });
-    Ok(vec![rows.map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?])
 }
 
 /// The worker's link to its node; each accepted stream is one call.

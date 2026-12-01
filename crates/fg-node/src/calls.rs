@@ -98,10 +98,13 @@ pub(crate) async fn build(
 ) -> Result<Vec<Box<dyn Driver>>> {
     let mut drivers: Vec<Box<dyn Driver>> = vec![];
     if let Some(spec) = crate::feed::expansion(lease, ir)? {
-        let slots = crate::drivers::slots(node, lease, &spec.op, 1).await?;
+        let worker = lease.env.workers.iter().find(|w| w.ops.iter().any(|l| l.op == spec.op.name));
+        let workers = worker.map_or(1, |w| w.count.max(1) as usize);
+        let slots = crate::drivers::slots(node, lease, &spec.op, workers).await?;
         let v = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
-        let reuse = crate::parents::Reuse::of(lease, &spec);
-        drivers.push(Box::new(crate::expand::Expand::new(spec, slots, v, reuse)));
+        let (reuse, in_flight) =
+            (crate::parents::Reuse::of(lease, &spec), workers * spec.op.exec.concurrency.max(1) as usize);
+        drivers.push(Box::new(crate::expand::Expand::new(spec, (slots, in_flight), v, reuse)));
     }
     drivers.extend(chains(node, lease, ir, packed).await?);
     drivers.extend(crate::drivers::view(node, lease, ir, dir).await?);

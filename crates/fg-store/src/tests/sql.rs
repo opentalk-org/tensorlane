@@ -51,3 +51,28 @@ async fn rewrite_versions_and_params() {
         assert_eq!(fields.join(","), want, "{q}");
     }
 }
+
+#[test]
+fn a_blob_column_reads_as_its_hash() {
+    use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, Int64Array, StringArray, StructArray};
+    use arrow_schema::{DataType, Field, Fields, Schema};
+    use std::sync::Arc;
+    let fields = Fields::from(vec![
+        Field::new("hash", DataType::Utf8, true),
+        Field::new("at", DataType::FixedSizeBinary(16), true),
+    ]);
+    let at = FixedSizeBinaryArray::try_from_sparse_iter_with_size([Some([1u8; 16]), None].into_iter(), 16)
+        .unwrap();
+    let hashes: ArrayRef = Arc::new(StringArray::from(vec![Some("ab"), None]));
+    let blob =
+        StructArray::new(fields.clone(), vec![hashes.clone(), Arc::new(at)], Some(vec![true, false].into()));
+    let tag = std::collections::HashMap::from([("fg".to_owned(), "blob".to_owned())]);
+    let f = Field::new("f", DataType::Struct(fields), true).with_metadata(tag);
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true), f]));
+    let x: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+    let batch = RecordBatch::try_new(schema, vec![x.clone(), Arc::new(blob)]).unwrap();
+    let out = blob_hashes(batch).unwrap();
+    assert_eq!(out.schema().field(1), &Field::new("f", DataType::Utf8, true), "no struct, no tag");
+    assert_eq!((out.column(0), out.column(1).is_null(1)), (&x, true));
+    assert_eq!(out.column(1).as_any().downcast_ref::<StringArray>().unwrap().value(0), "ab");
+}

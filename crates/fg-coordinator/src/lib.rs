@@ -103,6 +103,8 @@ pub(crate) struct Shared {
     wake: Arc<Notify>,
     /// Woken when a node says hello.
     hellos: Notify,
+    /// The cluster's other projects, for SQL (`set_projects`).
+    projects: std::sync::OnceLock<Arc<dyn fg_store::serve::Fleet>>,
     closed: AtomicBool,
     /// Rounds started, for relets.
     started: AtomicU64,
@@ -147,6 +149,7 @@ impl Coordinator {
             asked: Mutex::default(),
             wake: Arc::default(),
             hellos: Notify::new(),
+            projects: std::sync::OnceLock::new(),
             closed: AtomicBool::new(false),
             started: AtomicU64::new(0),
             round: AtomicU64::new(0),
@@ -169,9 +172,19 @@ impl Coordinator {
         Ok(self.0.status(job, control::Wait::End).await?.0)
     }
 
-    /// Serves one client link: `rpc/*` and `notice` streams, until the client is gone.
-    pub async fn serve_client(&self, link: fg_link::Link) -> Result<()> {
-        server::serve_client(&self.0, link).await
+    /// Serves one client link: `rpc/*` and `notice` streams, until the client is gone; as
+    /// `grant` when given (a cluster router checked its token), else as its token grants here.
+    pub async fn serve_client(
+        &self,
+        link: fg_link::Link,
+        grant: Option<fg_store::auth::Grant>,
+    ) -> Result<()> {
+        server::serve_client(&self.0, link, grant).await
+    }
+
+    /// The cluster's projects, which this project's SQL may name (once, as it opens).
+    pub fn set_projects(&self, projects: Arc<dyn fg_store::serve::Fleet>) {
+        let _ = self.0.projects.set(projects);
     }
 
     /// A TCP link's token check against this coordinator's tokens (`preflight::admit`): its

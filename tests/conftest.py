@@ -94,7 +94,11 @@ class Cluster:
         self, root: Path, nodes=("node-a", "node-b"), store: str | None = None, env: dict | None = None
     ):
         self.root, self.procs, self.homes, self.name = root, {}, {}, f"p{uuid.uuid4().hex[:8]}"
-        self.owner, self.extra = {}, env or {}
+        self.owner, self.extra, self.node_token = (
+            {},
+            env or {},
+            None,
+        )  # node_token: how nodes join once tokens exist
         self.store = store or str(root / "store")
         self.spawned: list[subprocess.Popen] = []  # every process, replaced or not, for close()
         try:
@@ -132,7 +136,10 @@ class Cluster:
         threading.Thread(target=proc.stderr.read, daemon=True).start()
 
     def start(self, name: str) -> subprocess.Popen:
-        return self.spawn(name, [FG, "node", "--connect", self.nodes], self.env(name, FG_STORE=self.store))
+        token = {"FG_TOKEN": self.node_token} if self.node_token else {}
+        return self.spawn(
+            name, [FG, "node", "--connect", self.nodes], self.env(name, FG_STORE=self.store, **token)
+        )
 
     def signal(self, name: str, sig: int) -> None:
         os.kill(self.procs[name].pid, sig)
@@ -141,7 +148,18 @@ class Cluster:
 
     def restart(self, name: str, *flags: str) -> None:
         self.signal(name, signal.SIGKILL)
-        self.server(*flags) if name == "server" else self.start(name)
+        if name != "server":
+            return self.start(name)
+        self.server(*flags)
+        self.rejoin()
+
+    def rejoin(self) -> None:
+        """Restarts the nodes on a new server's node address (a server binds free ports)."""
+        nodes = [n for n in self.procs if n != "server"]
+        for n in nodes:
+            self.signal(n, signal.SIGKILL)
+            self.start(n)
+        wait_until(lambda: self.sql_nodes() >= len(nodes), deadline=20)
 
     def project(self, name: str | None = None) -> "fg.Project":
         return fg.project(name or self.name, cluster=self.clients)

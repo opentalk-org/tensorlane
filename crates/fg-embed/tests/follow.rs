@@ -70,14 +70,5 @@ async fn follow_turns_commits_into_void_events() {
     eventually(DEADLINE, async || texts(&p, n).await == ["1:2", "2:1"]).await;
     let delete = Rpc::Delete { table: "t".into(), ids: vec!["a".into(), "c".into()] };
     p.rpc(delete, vec![]).await.unwrap();
-    for _ in 0..5 {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        eprintln!(
-            "DBG {:?} {:?} {:?}",
-            texts(&p, n).await,
-            texts(&p, "SELECT CAST(\"version\" AS VARCHAR) FROM fg.versions WHERE table_name = 'v'").await,
-            texts(&p, "SELECT concat(_id, CAST(n AS VARCHAR)) FROM v").await
-        );
-    }
     eventually(DEADLINE, async || texts(&p, n).await == ["1:1"]).await;
 }

@@ -1,12 +1,15 @@
-//! Call records (`fg.calls`): one per attempt of a worker call, which the node writes as rows
-//! of `fg.calls` in the part of the cells they describe (contracts K9, §8 decision 15). A
-//! stage's call-site constants are decoded once, as text, for every record's `args`.
+//! Call and failure records. Call records (`fg.calls`): one per attempt of a worker call, which
+//! the node writes as rows of `fg.calls` in the part of the cells they describe (contracts K9, §8
+//! decision 15); a stage's call-site constants are decoded once, as text, for every record's
+//! `args`. Failure records (`records`): one per failed row, written to `fg.errors`.
 
+use crate::batcher::Failure;
 use arrow_array::builder::{MapBuilder, StringBuilder};
 use arrow_array::{ArrayRef, RecordBatch, StringArray, TimestampMicrosecondArray, UInt32Array, UInt64Array};
 use fg_logic::ir::{OpSpec, Param};
-use fg_model::Result;
 use fg_model::ids::Key;
+use fg_model::{Error, Result};
+use lance::deps::datafusion::arrow::compute::take;
 use lance::deps::datafusion::arrow::util::display::array_value_to_string;
 use std::sync::Arc;
 
@@ -82,3 +85,35 @@ pub(crate) fn calls(op: &OpSpec, args: &CallArgs, calls: &[CallRecord]) -> Resul
 #[cfg(test)]
 #[path = "tests/records.rs"]
 mod tests;
+
+/// One failure record per failed row: `_id`, `column`, `error_type`, `message`, `traceback`,
+/// `op`, `call` (the call key), `attempts` and `time`.
+pub(crate) fn records(
+    batch: &RecordBatch,
+    column: &str,
+    op: &str,
+    failed: &[(usize, String, &Failure)],
+) -> Result<Option<RecordBatch>> {
+    if failed.is_empty() {
+        return Ok(None);
+    }
+    let ids = batch.column_by_name("_id").ok_or_else(|| Error::Invalid("rows without _id".into()))?;
+    let ids = take(ids, &UInt32Array::from_iter_values(failed.iter().map(|f| f.0 as u32)), None)?;
+    let text = |f: &dyn Fn(&(usize, String, &Failure)) -> String| -> ArrayRef {
+        Arc::new(StringArray::from_iter_values(failed.iter().map(f)))
+    };
+    let micros = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let time =
+        TimestampMicrosecondArray::from(vec![micros.as_micros() as i64; failed.len()]).with_timezone("UTC");
+    Ok(Some(RecordBatch::try_from_iter([
+        ("_id", ids),
+        ("column", text(&|_| column.to_owned())),
+        ("error_type", text(&|f| f.2.texts().0.to_owned())),
+        ("message", text(&|f| f.2.texts().1.to_owned())),
+        ("traceback", text(&|f| f.2.texts().2.to_owned())),
+        ("op", text(&|_| op.to_owned())),
+        ("call", text(&|f| f.1.clone())),
+        ("attempts", Arc::new(UInt32Array::from_iter_values(failed.iter().map(|f| f.2.attempts)))),
+        ("time", Arc::new(time)),
+    ])?))
+}

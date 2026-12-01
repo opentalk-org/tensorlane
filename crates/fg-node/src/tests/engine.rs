@@ -54,13 +54,26 @@ type Started =
 /// Drives stages over their worker links in the background: the input, the output edge, the
 /// coordinator's end of the publish link and the lease's outcome.
 pub(crate) async fn start(stages: Vec<(Stage, Vec<Link>)>, store: Store) -> Started {
+    start_with(stages, store, false).await
+}
+
+/// `start`, its live edge sending the merged `Advanced` marks on when `marks`.
+async fn start_with(stages: Vec<(Stage, Vec<Link>)>, store: Store, marks: bool) -> Started {
     let (node, coordinator) = pair(Carrier::Mem(Faults::default())).await.unwrap();
     let outbox = Outbox::new(Window::new(1 << 20), 1..99);
     let p = Publisher::new(GenId(1), TableId(1), node.open("publish").await.unwrap(), outbox.clone());
     let columns = stages.into_iter().map(|(st, links)| column(st, links, store.clone())).collect();
     let drivers: Vec<Box<dyn Driver>> = vec![Box::new(Cell::new(TableId(1), columns, None))];
     let ((tx, input), (out, rx), (events, feed)) = (mpsc::channel(8), mpsc::channel(8), mpsc::channel(8));
-    tokio::spawn(crate::feed::merge::follow(TableId(1), None, input, events, None, None));
+    let (tagged, from) = mpsc::channel(8);
+    let mut input: mpsc::Receiver<Msg> = input;
+    tokio::spawn(async move {
+        while let Some(msg) = input.recv().await {
+            drop(tagged.send((GenId(1), msg)).await);
+        }
+    });
+    let live = crate::feed::merge::Live { rx: from, writers: vec![GenId(1)], ordered: true, marks };
+    tokio::spawn(crate::feed::merge::follow(TableId(1), None, live, events, None, None));
     let sink = Sink::new(store, p, out, Duration::from_secs(3600));
     let done = tokio::spawn(async move {
         let _node = node;
@@ -221,7 +234,7 @@ async fn a_lease_ends_once_its_drivers_are_done_though_its_input_is_open() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_row_holds_back_only_its_slice() {
-    // Two calls in flight make slices of two rows; row 4 holds its call until `go`.
+    // A slice per call (a row op starts at one row per call); row 4 holds its call until `go`.
     let ((mut st, batch), (go, gate)) =
         (rows(&[(5, 0, 1), (5, 1, 2), (5, 2, 4), (5, 3, 5)]), std::sync::mpsc::channel());
     let gate = Arc::new(std::sync::Mutex::new(gate));
@@ -230,10 +243,11 @@ async fn a_slow_row_holds_back_only_its_slice() {
     let links = vec![worker(&Faults::default(), f.clone()).await, worker(&Faults::default(), f).await];
     let (tx, mut out, _c, _) = start(vec![(st, links)], store()).await;
     tx.send(Msg::Rows { batch, file: FileId(5) }).await.unwrap();
-    let first = tokio::time::timeout(Duration::from_secs(5), next(&mut out)).await;
-    assert_eq!(first.expect("the slice ahead of a slow row goes out"), [1, 2]);
+    let ahead =
+        tokio::time::timeout(Duration::from_secs(5), async { [next(&mut out).await, next(&mut out).await] });
+    assert_eq!(ahead.await.expect("the slices ahead of a slow row go out"), [[1], [2]]);
     go.send(()).unwrap();
-    assert_eq!(next(&mut out).await, [4, 5]);
+    assert_eq!([next(&mut out).await, next(&mut out).await], [[4], [5]]);
 }
 
 /// A loop member writing table `.0`: on its first round (no input) or on rows of `.1`, one row.
@@ -312,4 +326,25 @@ async fn a_lease_writing_two_tables_routes_rows_and_publishes_their_parts_togeth
     let [(a, fa, da), (b, fb, db)] = &parts[..] else { panic!("one part with rows per table: {parts:?}") };
     assert_eq!((*a, *b), (t1, t2), "member 2 wrote on member 1's routed row");
     assert!(fb.iter().all(|f| da.contains(f)) && fa.iter().all(|f| db.contains(f)), "{parts:?}");
+}
+
+#[tokio::test]
+async fn a_cell_lease_passes_advanced_on_after_the_rows_before_it() {
+    let ((st, b1), held) = (rows(&[(5, 0, 1)]), Faults::default());
+    held.inject("", Fault::Hold);
+    let (tx, mut out, _c, _) = start_with(vec![(st, vec![worker(&held, double).await])], store(), true).await;
+    tx.send(Msg::Rows { batch: b1, file: FileId(5) }).await.unwrap();
+    tx.send(Msg::Mark(Mark::Advanced(fg_model::ids::Pos(vec![3])))).await.unwrap();
+    fg_testkit::eventually(Duration::from_secs(5), async || tx.capacity() == 8).await;
+    held.clear("");
+    let mut seen = vec![];
+    while seen.len() < 3 {
+        let msg = tokio::time::timeout(DEADLINE * 25, out.recv()).await.expect("the marks come").unwrap();
+        seen.push(match msg {
+            Msg::Rows { batch, .. } => format!("rows {:?}", batch.column(0).len()),
+            Msg::Mark(Mark::Advanced(p)) => format!("advanced {:?}", p.0),
+            other => format!("{other:?}"),
+        });
+    }
+    assert_eq!(seen, ["rows 1", "advanced [1]", "advanced [3]"], "no mark overtakes a row in flight");
 }

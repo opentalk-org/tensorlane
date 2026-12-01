@@ -14,8 +14,12 @@
 use fg_coordinator::Coordinator;
 use fg_embed::Config;
 use fg_link::{Link, Listener, Stream};
+use fg_model::fleet::Project;
+use fg_model::record::Query;
 use fg_model::wire::{Msg, Reply};
 use fg_model::{Error, Result};
+use fg_store::catalog::Catalog;
+use fg_store::serve::LOCAL_ORG;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,6 +31,8 @@ const NEWS: usize = 64;
 
 pub(crate) struct Projects {
     root: String,
+    /// The cluster's catalog: tokens, stores and the `projects` rows.
+    catalog: Catalog,
     config: fg_coordinator::Config,
     /// The cluster's own coordinator: tokens and stores.
     pub(crate) cluster: Coordinator,
@@ -34,33 +40,63 @@ pub(crate) struct Projects {
     news: broadcast::Sender<String>,
     /// Nodes listening for news: a new project waits for them to join before it answers.
     listening: AtomicUsize,
+    ca: crate::tls::Ca,
 }
 
 impl Projects {
-    pub(crate) fn new(root: &str, config: fg_coordinator::Config, cluster: Coordinator) -> Arc<Projects> {
+    pub(crate) fn new(
+        (root, catalog): (&str, Catalog),
+        config: fg_coordinator::Config,
+        cluster: Coordinator,
+        ca: crate::tls::Ca,
+    ) -> Arc<Projects> {
         let (news, _) = broadcast::channel(NEWS);
-        let (root, open) = (root.trim_end_matches('/').to_owned(), Default::default());
-        Arc::new(Projects { root, config, cluster, open, news, listening: AtomicUsize::new(0) })
+        let (root, open, listening) =
+            (root.trim_end_matches('/').to_owned(), Default::default(), AtomicUsize::new(0));
+        Arc::new(Projects { root, catalog, config, cluster, open, news, listening, ca })
     }
 
     /// Project `key`'s coordinator (`key_of`), opened (its catalog restored, then snapshot) on first use. A
     /// new project answers once every listening node has joined it, or after a lease TTL: a run's
     /// preflight then sees the whole fleet.
-    async fn get(&self, key: &str) -> Result<Coordinator> {
+    async fn get(self: &Arc<Self>, key: &str) -> Result<Coordinator> {
         let mut open = self.open.lock().await;
         if let Some((c, _)) = open.get(key) {
             return Ok(c.clone());
         }
-        let mut config = Config::at(&root_of(&self.root, key)?).await?;
+        let root = root_of(&self.root, key)?;
+        let mut config = Config::at(&root).await?;
         config.catalog = fg_store::snapshot::recover(config.catalog, &config.store).await?;
+        self.list(key, &root, &config.catalog).await?;
         let (store, catalog) = (config.store.clone(), config.catalog.clone());
         let c = Coordinator::open(store.clone(), catalog.clone(), self.config.clone()).await?;
+        c.set_projects(self.clone());
         open.insert(key.to_owned(), (c.clone(), config));
         drop(open);
         crate::snapshots(vec![(catalog, store)]).await; // a catalog snapshots as it opens
         let _ = self.news.send(key.to_owned());
         c.hellos(self.listening.load(Relaxed), tokio::time::Instant::now() + self.config.lease_ttl).await;
         Ok(c)
+    }
+
+    /// Records project `key` at `root` in the cluster's catalog (`fg.projects`) and its organization
+    /// in its own (`fg_store::serve::org`), once.
+    async fn list(&self, key: &str, root: &str, own: &Catalog) -> Result<()> {
+        let (org, name) = key.split_once('/').unwrap_or((LOCAL_ORG, key));
+        let (filter, binds) = (Some("org = ? AND name = ?".to_owned()), vec![org.into(), name.into()]);
+        let listed = self.catalog.rows::<Project>(Query { filter, binds, ..Default::default() }).await?;
+        let row = match listed.into_iter().next() {
+            Some(row) => row,
+            None => {
+                let id = self.catalog.reserve("projects", 1).await?.start as i64;
+                let created = fg_coordinator::jobs::now();
+                let (org, name, store) = (org.into(), name.into(), root.into());
+                let row = Project { id, org, name, store, created, opened: None };
+                self.catalog.put(std::slice::from_ref(&row)).await?;
+                row
+            }
+        };
+        own.put(&[row]).await
     }
 
     /// The catalogs and stores of the open projects, for snapshots.
@@ -100,7 +136,8 @@ impl Projects {
         let Some(first) = link.accept().await else { return Ok(()) };
         let name = first.name().to_owned();
         if node && name == "projects" {
-            return self.announce(first).await;
+            let ip = link.peer().addr.rsplit_once(':').map(|a| a.0.trim_matches(['[', ']']).to_owned());
+            return self.announce(first, ip.unwrap_or_default()).await;
         }
         let Some(project) = name.strip_prefix("project/") else {
             first.fail(&format!("a cluster link starts with project/<name>, not {name}")).await;
@@ -111,7 +148,7 @@ impl Projects {
             let e = Error::Invalid(format!("project name {project:?}"));
             return Ok(first.send(Msg::Failed(e.failure())).await?);
         }
-        let org = grant.and_then(|g| g.org).filter(|_| !node);
+        let org = grant.as_ref().and_then(|g| g.org.clone()).filter(|_| !node);
         let key = org.map_or_else(|| project.to_owned(), |org| format!("{org}/{project}"));
         let c = match project.is_empty() {
             true => self.cluster.clone(),
@@ -123,12 +160,14 @@ impl Projects {
         first.send(Msg::Reply(Reply::Done)).await?;
         match node {
             true => c.serve_node(link).await,
-            false => c.serve_client(link).await,
+            false => c.serve_client(link, Some(grant.unwrap_or_else(local))).await,
         }
     }
 
-    /// The open projects, then each new one, to a node.
-    async fn announce(&self, stream: Stream) -> Result<()> {
+    /// The node's data port identity at `ip`, then the open projects and each new one, to a node.
+    async fn announce(&self, stream: Stream, ip: String) -> Result<()> {
+        let (cert, key) = self.ca.issue(vec![ip.clone()])?;
+        stream.send(Msg::Reply(Reply::Json(crate::tls::Identity { ip, cert, key }.to_json()))).await?;
         struct Listening<'a>(&'a AtomicUsize);
         impl Drop for Listening<'_> {
             fn drop(&mut self) {
@@ -154,6 +193,42 @@ impl Projects {
     }
 }
 
+/// The grant of a link to a cluster with no tokens: everything, as a local project.
+fn local() -> fg_store::auth::Grant {
+    let owner = fg_model::rpc::TokenKind::Owner;
+    fg_store::auth::Grant { id: "local".into(), kind: owner, org: None, hosts: vec![], policy: None }
+}
+
+impl std::fmt::Debug for Projects {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Projects").field("root", &self.root).finish()
+    }
+}
+
+impl fg_store::serve::Fleet for Projects {
+    fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    fn project<'a>(
+        &'a self,
+        org: &'a str,
+        name: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<Option<(fg_store::objstore::Store, Catalog)>>> {
+        Box::pin(async move {
+            let (filter, binds) = (Some("org = ? AND name = ?".to_owned()), vec![org.into(), name.into()]);
+            let q = Query { filter, binds, ..Default::default() };
+            let Some(row) = self.catalog.rows::<Project>(q).await?.pop() else { return Ok(None) };
+            let key = if org == LOCAL_ORG { name.to_owned() } else { format!("{org}/{name}") };
+            if let Some((_, c)) = self.open.lock().await.get(&key) {
+                return Ok(Some((c.store.clone(), c.catalog.clone())));
+            }
+            let config = Config::at(&row.store).await?;
+            Ok(Some((config.store, config.catalog)))
+        })
+    }
+}
+
 /// The store root of project `key` under the cluster's `store`: `<store>/<project>` for a project
 /// of no organization, `<store>/_org/<org>/<project>` for `<org>/<project>`.
 fn root_of(store: &str, key: &str) -> Result<String> {
@@ -172,17 +247,27 @@ fn root_of(store: &str, key: &str) -> Result<String> {
 pub(crate) async fn node(addr: &str, store: &str, dir: PathBuf, policy: Option<String>) -> Result<()> {
     let runtime = fg_model::Config::from_env(fg_model::Mode::Normal, |k| std::env::var(k).ok())?;
     let (_link, projects) = Link::dial_cluster(addr, "projects").await?;
+    let identity = match projects.recv().await? {
+        Some(Msg::Reply(Reply::Json(text))) => crate::tls::Identity::from_json(&text)?,
+        Some(Msg::Failed(f)) => return Err(f.into()),
+        other => return Err(Error::Failed(format!("cluster {addr}: no node identity, got {other:?}"))),
+    };
+    let data = (format!("{}:0", identity.ip), identity.tls()?);
     let mut served = tokio::task::JoinSet::new();
     let join = |served: &mut tokio::task::JoinSet<(String, Result<()>)>, name: String| {
         let (addr, root) = (addr.to_owned(), root_of(store, &name));
-        let (dir, policy, runtime) = (dir.join(&name), policy.clone(), runtime.clone());
+        let (dir, policy, runtime, data) = (dir.join(&name), policy.clone(), runtime.clone(), data.clone());
         served.spawn(async move {
             let serve = async {
                 let config = Config::at(&root?).await?;
                 let mut node = fg_node::NodeConfig::new(config.store, config.launchers, dir, runtime);
                 node.guard = fg_node::Guard::node(policy.as_deref())?;
                 let node = Arc::new(fg_node::Node::new(node)?);
-                node.serve(fg_embed::dial_cluster(&addr, Some(&name)).await?).await
+                // Peers reach this project's node on a data port of its own.
+                let peers = tokio::spawn(node.clone().serve_data(Listener::bind_tcp(&data.0, data.1).await?));
+                let served = node.serve(fg_embed::dial_cluster(&addr, Some(&name)).await?).await;
+                peers.abort();
+                served
             };
             let out = serve.await;
             (name, out)

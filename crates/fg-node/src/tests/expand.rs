@@ -126,7 +126,7 @@ async fn parents_stream_chunks_in_order_and_a_retry_rewrites_nothing_it_sent() {
         rank: None,
     };
     let drivers: Vec<Box<dyn Driver>> =
-        vec![Box::new(Expand::new(spec, Slots::over(vec![expander(1100, 1000).await]), None, fresh()))];
+        vec![Box::new(Expand::new(spec, (Slots::over(vec![expander(1100, 1000).await]), 8), None, fresh()))];
     let ((sink, coordinator, mut downstream, (outbox, _node)), (events, feed)) =
         (sink(store()).await, mpsc::channel(8));
     let rows = Msg::Rows { batch: input, file: FileId(5) };
@@ -167,7 +167,7 @@ async fn a_deleted_parent_voids_its_children_running_ended_or_committed() {
     let spec =
         Spec { name: "_o".into(), op, params, constants: vec![], id_field, over: TableId(1), rank: None };
     let (mut sink, coordinator, _downstream, _outbox) = sink(store).await;
-    let mut e = Expand::new(spec, Slots::over(vec![]), Some((t, v)), fresh());
+    let mut e = Expand::new(spec, (Slots::over(vec![]), 8), Some((t, v)), fresh());
     for (p, file) in [(1, 30), (2, 31)] {
         let (_tx, rx) = mpsc::channel(1);
         let task = e.tasks.spawn(std::future::pending());
@@ -189,7 +189,7 @@ async fn small_parents_share_one_fragment_and_each_is_done_after_it_lands() {
     let (op, params, id_field) = (st.op, st.params, "id".into());
     let spec =
         Spec { name: "_o".into(), op, params, constants: vec![], id_field, over: TableId(1), rank: None };
-    let expand = Expand::new(spec, Slots::over(vec![expander(1100, 1).await]), None, fresh());
+    let expand = Expand::new(spec, (Slots::over(vec![expander(1100, 1).await]), 8), None, fresh());
     let ((sink, coordinator, mut downstream, (outbox, _node)), (events, feed)) =
         (sink(store()).await, mpsc::channel(8));
     events
@@ -199,10 +199,14 @@ async fn small_parents_share_one_fragment_and_each_is_done_after_it_lands() {
     drop(events);
     let drivers: Vec<Box<dyn Driver>> = vec![Box::new(expand)];
     tokio::spawn(async move { drive(drivers, feed, sink, (&outbox, Duration::from_secs(5))).await });
-    let part = part(&coordinator).await;
-    assert_eq!(part.files.iter().map(|f| f.rows).collect::<Vec<_>>(), [55], "one fragment, not ten");
-    let done: Vec<_> = part.parents.iter().filter(|p| matches!(p.status, ParentStatus::Done(_))).collect();
-    assert_eq!(done.len(), 10);
+    let (s, mut files, mut done) = (coordinator.accept().await.unwrap(), vec![], 0);
+    while done < 10 {
+        if let Some(Msg::Part(p)) = s.recv().await.unwrap() {
+            files.extend(p.files.iter().map(|f| f.rows));
+            done += p.parents.iter().filter(|p| matches!(p.status, ParentStatus::Done(_))).count();
+        }
+    }
+    assert_eq!(files, [55], "one fragment, not ten");
     let Some(Msg::Rows { batch, .. }) = downstream.recv().await else { panic!("rows downstream") };
     let pos = Pos::from_arrow(batch.column_by_name("_pos").unwrap().as_list::<i32>()).unwrap();
     assert!(pos.len() == 55 && pos.is_sorted(), "in _pos order, at their offsets in the fragment");

@@ -131,6 +131,9 @@ pub struct LeaseState {
     pub keeps: Vec<(Key, Vec<Key>)>,
     /// Where each stored chain restarts; a call absent here starts fresh under a `Lease.blocks` block.
     pub chains: Vec<ChainStart>,
+    /// The tables placed in a store of their own (`store=`), with its location.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stores: Vec<(TableId, String)>,
 }
 
 /// A chain's restart point: decide's `From(from)`; `links` are its stored links `k >= from - 1`.

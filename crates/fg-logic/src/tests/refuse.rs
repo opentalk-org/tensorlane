@@ -24,13 +24,17 @@ fn arg(g: &mut GraphSpec, c: &str, arg: Param) {
 
 #[test]
 fn core_refusal_rules() {
-    let cases: [(Change, &str); 9] = [
+    let cases: [(Change, &str); 10] = [
         (|_, _| {}, ""),
         (
             |_, f| _ = f.columns.insert(t("d"), Recorded::Computed(Key([9; 16]))),
             "t.d was stored by other code than op double",
         ),
         (|_, f| _ = f.columns.remove(&t("d")), "t.d has no recorded code or stored output"),
+        (
+            |_, f| _ = f.columns.insert(t("d"), Recorded::Sampled(Key([1; 16]))),
+            "t.d was computed on a limit= sample only",
+        ),
         (|g, _| g.column("t", "z", &op("z", 3), &["nope"]), "t.z reads t.nope, which is neither"),
         (
             |g, _| _ = g.targets.insert(Target::Table("s".into())),
@@ -82,6 +86,7 @@ fn plan_error_texts_are_golden() {
         PlanError::NameClash { name: s("clash") },
         PlanError::ChangedUpstream { column: s("t.d"), op: s("double") },
         PlanError::NoRecordedCode { column: s("t.d") },
+        PlanError::Sampled { column: s("t.d") },
         PlanError::MissingInput { column: s("t.d"), by: s("t.e") },
         PlanError::UnreadTable { table: s("t") },
         PlanError::Diamond { consumer: s("v"), table: s("t"), via: s("m") },

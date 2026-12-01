@@ -1941,6 +1941,7 @@ dependencies = [
  "fg-model",
  "fg-node",
  "fg-store",
+ "futures",
  "rcgen",
  "serde_json",
  "tokio",

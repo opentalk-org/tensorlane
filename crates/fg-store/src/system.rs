@@ -199,7 +199,12 @@ async fn rows_as(
     };
     let schema = Arc::new(schema(columns));
     let mut objects = vec![];
-    for row in catalog.json_rows(sql).await? {
+    // A cluster's projects are listed in its own catalog.
+    let listing = match (&session.fleet, name) {
+        (Some(fleet), "projects") => fleet.catalog(),
+        _ => catalog,
+    };
+    for row in listing.json_rows(sql).await? {
         let mut object = Map::new();
         for (value, field) in row.into_iter().zip(schema.fields()) {
             let value = match (value, field.data_type()) {

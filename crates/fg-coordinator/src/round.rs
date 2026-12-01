@@ -248,7 +248,6 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         }
         // Store faults were retried below; what reaches here is permanent.
         Err(e) => {
-            eprintln!("DBGR round {e}");
             let failed: BTreeSet<JobId> = kept.iter().map(|(id, _)| jobs[id]).collect();
             for job in failed {
                 s.fail(job, format!("commit: {e}")).await;
@@ -276,14 +275,6 @@ pub(crate) async fn commit_round(
     let record = fg_store::catalog::RoundRecord { round, ..record };
     tables::commit_with(store, catalog, changes, record).await?;
     Ok(round)
-}
-
-/// Commits catalog-only `edits` as a round, under the edited tables' locks: each table with data
-/// records them in a metadata-only version's manifest, so recovery replays them.
-pub(crate) async fn edit(s: &Shared, edits: Vec<(TableId, fg_store::reconcile::CatalogEdit)>) -> Result<()> {
-    let _lock = s.locks.lock(edits.iter().map(|e| e.0)).await;
-    let record = fg_store::catalog::RoundRecord { edits, ..Default::default() };
-    commit_round(&s.store, &s.catalog, &s.blocks, &[], record).await.map(drop)
 }
 
 /// Commits the kept parts and the round's failure records in one commit; returns the tables.

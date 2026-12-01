@@ -2,10 +2,11 @@
 
 mod cli;
 mod projects;
+mod tls;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use fg_embed::{Client, Config, Embed};
-use fg_link::{Listener, Tls};
+use fg_link::Listener;
 use fg_model::{Error, Result};
 use std::io::Read;
 use std::path::PathBuf;
@@ -120,7 +121,8 @@ async fn server(m: &ArgMatches) -> Result<()> {
     let store = m.get_one::<String>("store").expect("required");
     let every = interval(m.get_one::<String>("snapshot-interval").expect("defaulted"))?;
     let mut config = Config::at(store).await?;
-    let tls = server_tls()?;
+    let ca = tls::Ca::open(&home().join(".fieldgraph").join("server"))?;
+    let tls = ca.tls.clone();
     let listen = std::env::var("FG_LISTEN").unwrap_or_else(|_| LISTEN.into());
     let (host, port) =
         listen.rsplit_once(':').ok_or_else(|| Error::Invalid(format!("FG_LISTEN {listen}")))?;
@@ -146,7 +148,7 @@ async fn server(m: &ArgMatches) -> Result<()> {
         lease_ttl: beat * 3,
     };
     let c = fg_coordinator::Coordinator::open(config.store, config.catalog, c_config.clone()).await?;
-    let projects = projects::Projects::new(store, c_config, c);
+    let projects = projects::Projects::new((store, cat.clone()), c_config, c, ca);
     let (every_project, last) = (projects.clone(), projects.clone());
     let all = move |p: std::sync::Arc<projects::Projects>| {
         let (cat, owned) = (cat.clone(), owned.clone());
@@ -231,31 +233,6 @@ async fn node(m: &ArgMatches) -> Result<()> {
 
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default())
-}
-
-/// The server's certificate, signed by its CA; both are made once and kept.
-fn server_tls() -> Result<Tls> {
-    let dir = home().join(".fieldgraph").join("server");
-    let io = |e: std::io::Error| Error::Failed(format!("{}: {e}", dir.display()));
-    let bad = |e: rcgen::Error| Error::Failed(format!("certificates: {e}"));
-    let (ca_pem, cert_pem, key_pem) = (dir.join("ca.pem"), dir.join("cert.pem"), dir.join("key.pem"));
-    if !cert_pem.exists() {
-        std::fs::create_dir_all(&dir).map_err(io)?;
-        let mut ca = rcgen::CertificateParams::new(vec![]).map_err(bad)?;
-        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca =
-            rcgen::CertifiedIssuer::self_signed(ca, rcgen::KeyPair::generate().map_err(bad)?).map_err(bad)?;
-        let host = std::env::var("FG_HOST").unwrap_or_else(|_| "localhost".into());
-        let params = rcgen::CertificateParams::new(vec![host, "127.0.0.1".into()]).map_err(bad)?;
-        let key = rcgen::KeyPair::generate().map_err(bad)?;
-        let cert = params.signed_by(&key, &ca).map_err(bad)?;
-        std::fs::write(&ca_pem, ca.pem()).map_err(io)?;
-        std::fs::write(&cert_pem, cert.pem()).map_err(io)?;
-        std::fs::write(&key_pem, key.serialize_pem()).map_err(io)?;
-    }
-    let read = |p: &PathBuf| std::fs::read(p).map_err(io);
-    let (ca, cert, key) = (read(&ca_pem)?, read(&cert_pem)?, read(&key_pem)?);
-    Ok(Tls { ca, cert, key, stripes: 4, remote: true, token: None })
 }
 
 /// A secret read from stdin, as the one-row body of its request.

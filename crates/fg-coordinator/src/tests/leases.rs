@@ -199,12 +199,16 @@ async fn followers_reach_every_writer() {
     c.0.grant_group(l(100, 5, None)).await;
     let (writer, _) = lease(&n).await;
     c.0.grant_group(l(101, 6, Some(5))).await;
-    let (_reader, r) = lease(&n).await;
+    let (reader, r) = lease(&n).await;
     assert_eq!(r.inputs[0].producers.iter().map(|p| p.0).collect::<Vec<_>>(), [GenId(100)], "its writers");
     let Ok(Some(Msg::Followers(f))) = writer.recv().await else { panic!("followers") };
     assert_eq!((f.table, f.followers[0].generation), (TableId(5), GenId(101)));
     c.0.grant_group(l(102, 5, None)).await;
     assert_eq!(lease(&n).await.1.followers[0].generation, GenId(101), "a later writer's lease has them");
+    c.0.release(GenId(102)).await;
+    let end = tokio::time::timeout(std::time::Duration::from_secs(5), reader.recv()).await;
+    let Ok(Ok(Some(Msg::Ended(e)))) = end else { panic!("the writer's end: {end:?}") };
+    assert_eq!(e.generation, GenId(102), "a released writer ends at its followers' edges");
     c.0.release(GenId(101)).await;
     let Ok(Some(Msg::Followers(f))) = writer.recv().await else { panic!("followers") };
     assert!(f.followers.is_empty(), "a released follower is gone");
@@ -233,7 +237,7 @@ async fn leases_hold_heads_of_every_table_their_ops_read() {
     };
     let fleet = c.0.fleet.lock().unwrap();
     let leases: Vec<_> = fleet.waiting.iter().flatten().filter(|l| l.job == job).collect();
-    assert_eq!(leases.len(), 3);
+    assert_eq!(leases.len(), 2, "one lease for the loop component (policy, samples), one for o");
     for l in leases {
         let heads: Vec<&str> = l.heads.iter().map(|h| h.0.as_str()).collect();
         for t in ["policy", "samples", "t"] {

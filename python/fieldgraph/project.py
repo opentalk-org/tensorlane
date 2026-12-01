@@ -91,8 +91,14 @@ class Project:
         elif kind == "delete":
             self._rt.delete(table.name, args[0])
 
+    def _blob(self, hash: str, at: bytes | None) -> blob.Blob:
+        """A stored blob, read lazily through ranged fetches; a directory unpacks on first use."""
+        cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+        fetch = lambda h, at, start, end: self._rt.blob_read(h, at, (start, end))
+        return blob.Blob.at(os.path.join(cache, "fieldgraph"), hash, at, fetch)
+
     def _decode(self, batch: pa.RecordBatch) -> list[dict]:
-        return codec.decode(batch, lambda h, at: pathlib.Path(self._rt.get_blob(h)))
+        return codec.decode(batch, self._blob)
 
     def table(self, name: str, source: Iterable[Mapping | Any] | Table | Column | None = None, *,
               store: bool | str | None = None, index: Sequence[str] = (), doc: str | None = None,
@@ -242,7 +248,7 @@ class Project:
         if not isinstance(ref, Value | Column | str):
             raise TypeError("p.get takes a Value, a Column or a blob hash")
         if isinstance(ref, str):
-            return pathlib.Path(self._rt.get_blob(ref))
+            return self._blob(ref, self._rt.get_blob(ref)[0])
         if isinstance(ref, Value):
             name = ir.source(ref._table)[0] if ref._table is not None else ref._node.op.name
             return self._decode(self._rt.get_value(name, list(ref._fields)))[0]["value"]

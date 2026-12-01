@@ -12,7 +12,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::{BooleanArray, RecordBatch};
 use fg_logic::ir::{self, LeaseIr, Name, Node, OpSpec, Param};
 use fg_logic::keys;
-use fg_model::ids::{FileId, Key, Pos, TableId};
+use fg_model::ids::{FileId, GenId, Key, Pos, TableId};
 use fg_model::record::{Coverage, File};
 use fg_model::wire::Notice;
 use fg_model::wire::{Mark, Msg, RunRef};
@@ -290,28 +290,7 @@ fn committed(
     (rows, queue)
 }
 
-/// A pass over one input from its start, for drivers that read it again (`iter()` per pass): its
-/// committed rows at the lease version in `_pos` order, then `Mark::End`. Rows committed after the
-/// lease version reach a pass through the live edge only, once. `region`: the lease's region applies.
-pub(crate) struct Rescan {
-    store: Store,
-    lease: Arc<Lease>,
-    input: Input,
-    region: bool,
-}
-
-impl Rescan {
-    pub(crate) fn new(store: Store, lease: Arc<Lease>, spec: &InputSpec, region: bool) -> Rescan {
-        let columns = listed(spec);
-        Rescan { store, lease, input: Input { table: spec.table, ordered: true, columns }, region }
-    }
-
-    pub(crate) fn pass(&self) -> BoxStream<'static, Result<Msg>> {
-        let rows = committed(self.store.clone(), &self.lease, &self.input, (self.region, false)).0;
-        let rows = rows.map(|r| r.map(|(file, batch)| Msg::Rows { batch, file }));
-        rows.chain(futures::stream::once(async { Ok(Msg::Mark(Mark::End)) })).boxed()
-    }
-}
+pub(crate) use merge::Rescan;
 
 /// The feed of the drivers' inputs: the committed rows of each input table at the lease version,
 /// then `live` (the edge of the first input). An input with no live edge ends after its committed
@@ -320,7 +299,7 @@ pub(crate) fn feed(
     store: Store,
     lease: &Lease,
     drivers: &[Box<dyn Driver>],
-    (live, gated, notices): (mpsc::Receiver<Msg>, bool, Option<mpsc::Receiver<Notice>>),
+    (live, gated, notices): (mpsc::Receiver<(GenId, Msg)>, bool, Option<mpsc::Receiver<Notice>>),
 ) -> Result<(Events, (TableId, Queue))> {
     let inputs = inputs(drivers);
     let Some(first) = inputs.first().map(|i| i.table) else {
@@ -338,16 +317,25 @@ pub(crate) fn feed(
     let reads: Vec<_> = inputs.iter().map(read).collect();
     let queue = reads[0].1.1.clone();
     let reads: Vec<_> = reads.into_iter().map(|(t, (rows, _))| (t, rows)).collect();
+    let edge = lease.inputs.iter().find(|i| i.table == first);
+    let writers = edge.map_or(vec![], |i| i.producers.iter().map(|p| p.0).collect());
+    let ordered = inputs[0].ordered && edge.is_none_or(|i| i.ordered);
+    let marks = drivers.iter().all(|d| d.advances());
+    let live = merge::Live { rx: live, writers, ordered, marks };
+    let marks = live.marks && live.ordered;
     let columns = inputs.into_iter().next().and_then(|i| i.columns);
-    let (tx, rx) = mpsc::channel(AHEAD);
+    let ((tx, rx), limit) = (mpsc::channel(AHEAD), lease.options.limit.map_or(usize::MAX, |n| n as usize));
     tokio::spawn(async move {
         let mut cursor: Option<Pos> = None;
         for (t, mut rows) in reads {
-            while let Some(read) = rows.next().await {
+            let mut left = limit; // `limit=` caps the rows read of each stored input
+            while left > 0
+                && let Some(read) = rows.next().await
+            {
                 let read = read.and_then(|(f, b)| {
-                    if t == first {
-                        high(&b, &mut cursor)?;
-                    }
+                    let b = b.slice(0, b.num_rows().min(left));
+                    left -= b.num_rows();
+                    (t == first).then(|| high(&b, &mut cursor)).transpose()?;
                     Ok((f, b))
                 });
                 let ev = read.map(|(file, batch)| Event { table: t, msg: Msg::Rows { batch, file } });
@@ -359,6 +347,16 @@ pub(crate) fn feed(
             if end && tx.send(Ok(Event { table: t, msg: Msg::Mark(Mark::End) })).await.is_err() {
                 return;
             }
+        }
+        // Nothing at or below the committed read comes live: drivers that keep positions say so.
+        let advanced = cursor
+            .clone()
+            .filter(|_| marks)
+            .map(|c| Event { table: first, msg: Msg::Mark(Mark::Advanced(c)) });
+        if let Some(ev) = advanced
+            && tx.send(Ok(ev)).await.is_err()
+        {
+            return;
         }
         merge::follow(first, cursor, live, tx, columns, watch).await
     });
@@ -374,9 +372,7 @@ fn positions(batch: &RecordBatch) -> Result<Option<Vec<Pos>>> {
 
 /// Raises `cursor` to the highest position of `batch`.
 fn high(batch: &RecordBatch, cursor: &mut Option<Pos>) -> Result<()> {
-    if let Some(top) = positions(batch)?.and_then(|p| p.into_iter().max()) {
-        *cursor = cursor.take().max(Some(top));
-    }
+    *cursor = cursor.take().max(positions(batch)?.and_then(|p| p.into_iter().max()));
     Ok(())
 }
 
