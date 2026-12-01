@@ -12,6 +12,7 @@
 
 use crate::range::{Host, Out, Reply, Sink};
 use crate::{chain::Chain, chain::Start, records::hold};
+use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, Int64Array, RecordBatch, StringArray, StructArray};
 use fg_logic::ir::OpSpec;
 use fg_logic::keys::row_stamp;
@@ -44,8 +45,8 @@ pub(crate) type Asks = tokio::sync::mpsc::Receiver<(ActorCall, oneshot::Sender<M
 pub(crate) struct Session {
     resume: bool,
     seq: u64,
-    /// Unanswered calls in order: seq, method, argument bytes, where the answer goes.
-    pending: VecDeque<(u64, String, usize, Answer)>,
+    /// Unanswered asks in order: first seq, calls (rows), method, argument bytes, where the answer goes.
+    pending: VecDeque<(u64, usize, String, usize, Answer)>,
     bytes: usize,
     /// The last checkpoint, and the calls answered since it.
     state: Option<String>,
@@ -84,17 +85,27 @@ impl Session {
 
     /// Records a sent call; its answer arrives on the receiver.
     pub fn send(&mut self, method: &str, bytes: usize) -> oneshot::Receiver<Result<RecordBatch>> {
+        self.send_rows(method, bytes, 1)
+    }
+
+    /// Records `rows` calls of `method` sent as one ask (seqs `seq..seq + rows`), answered together.
+    pub fn send_rows(
+        &mut self,
+        method: &str,
+        bytes: usize,
+        rows: usize,
+    ) -> oneshot::Receiver<Result<RecordBatch>> {
         let (tx, rx) = oneshot::channel();
-        self.pending.push_back((self.seq, method.to_owned(), bytes, tx));
-        (self.seq, self.bytes) = (self.seq + 1, self.bytes + bytes);
+        self.pending.push_back((self.seq, rows, method.to_owned(), bytes, tx));
+        (self.seq, self.bytes) = (self.seq + rows as u64, self.bytes + bytes);
         rx
     }
 
     /// Answers the oldest call.
     pub fn answered(&mut self, reply: Result<RecordBatch>) {
-        let Some((seq, method, bytes, tx)) = self.pending.pop_front() else { return };
+        let Some((seq, rows, method, bytes, tx)) = self.pending.pop_front() else { return };
         (self.bytes, self.sent) = (self.bytes - bytes, self.sent.saturating_sub(1));
-        self.since.push((seq, method));
+        self.since.extend((seq..seq + rows as u64).map(|s| (s, method.clone())));
         drop(tx.send(reply));
     }
 
@@ -109,7 +120,7 @@ impl Session {
     }
 
     pub(crate) fn fail(&mut self, why: &str) {
-        for (seq, method, _, tx) in self.pending.drain(..) {
+        for (seq, _, method, _, tx) in self.pending.drain(..) {
             drop(tx.send(Err(Error::Failed(format!("{why} during call {seq} ({method})")))));
         }
         (self.bytes, self.sent) = (0, 0);
@@ -166,7 +177,7 @@ impl Actor {
     /// row. Returns whether it checkpointed. A dead process fails every pending call, and the next
     /// call opens a new generation from the last checkpoint.
     pub async fn next(&mut self, args: Vec<RecordBatch>, sink: &mut dyn Sink) -> Result<bool> {
-        let Some((seq, method)) = self.session.pending.front().map(|p| (p.0, p.1.clone())) else {
+        let Some((seq, n, method)) = self.session.pending.front().map(|p| (p.0, p.1, p.2.clone())) else {
             return Ok(false);
         };
         let (started, first) = (crate::records::micros(), args[0].clone());
@@ -181,7 +192,15 @@ impl Actor {
         };
         let error = reply.as_ref().err().map(|e| e.to_string());
         let (key, at, ok) = (self.chain.call_key, (started, crate::records::micros()), error.is_none());
-        let call = crate::records::CallRecord { key, attempt, rows: (1, 1), at, ok, stats: None, cached: 0 };
+        let call = crate::records::CallRecord {
+            key,
+            attempt,
+            rows: (n as _, n as _),
+            at,
+            ok,
+            stats: None,
+            cached: 0,
+        };
         let calls = crate::records::calls(&self.op, &crate::records::CallArgs::of(&[]), &[call])?;
         calls.into_iter().for_each(|c| sink.put(Out::Calls(c)));
         self.log(seq, &method, &first, reply.as_ref().ok(), error)?;
@@ -201,7 +220,7 @@ impl Actor {
         let stream = self.stream.clone().expect("an open actor stream");
         let unsent = self.session.pending.iter().zip(args).skip(self.session.sent);
         let calls: Vec<_> =
-            unsent.map(|(p, body)| ActorCall { seq: p.0, method: p.1.clone(), body }).collect();
+            unsent.map(|(p, body)| ActorCall { seq: p.0, method: p.2.clone(), body }).collect();
         for call in calls {
             stream.send(Msg::ActorCall(call)).await?;
             self.session.sent += 1;
@@ -254,18 +273,32 @@ impl Actor {
         reply: Option<&RecordBatch>,
         error: Option<String>,
     ) -> Result<()> {
-        let (pos, stamp) = (Pos(vec![self.chain.block, seq as i64]), row_stamp(self.chain.block, seq).0);
-        let text = |s: Option<String>| Arc::new(StringArray::from(vec![s])) as ArrayRef;
-        let shown = |a: Option<ArrayRef>| a.filter(|a| !a.is_empty()).map(|a| array_value_to_string(&a, 0));
+        let (n, block, key) = (args.num_rows().max(1), self.chain.block, &self.chain.call_key);
+        let seqs: Vec<u64> = (seq..seq + n as u64).collect();
+        let text = |v: Vec<Option<String>>| Arc::new(StringArray::from(v)) as ArrayRef;
+        let shown = |a: Option<ArrayRef>| -> Result<Vec<Option<String>>> {
+            let Some(a) = a.filter(|a| !a.is_empty()) else { return Ok(vec![None; n]) };
+            (0..n).map(|i| Ok(Some(array_value_to_string(&a, i)?))).collect()
+        };
+        let pos: Vec<Pos> = seqs.iter().map(|&q| Pos(vec![block, q as i64])).collect();
+        let stamps = seqs.iter().map(|&q| row_stamp(block, q).0);
         let cols = [
-            ("_id", text(Some(format!("{}/{}.{seq}", self.chain.call_key, self.chain.block)))),
-            ("seq", Arc::new(Int64Array::from(vec![seq as i64])) as ArrayRef),
-            ("method", text(Some(method.to_owned()))),
-            ("args", text(shown(Some(Arc::new(StructArray::from(args.clone())) as ArrayRef)).transpose()?)),
-            ("reply", text(shown(reply.and_then(|r| r.columns().first().cloned())).transpose()?)),
-            ("error", text(error)),
-            ("_pos", Arc::new(Pos::to_arrow(&[pos]))),
-            ("__fg_h", Arc::new(FixedSizeBinaryArray::try_from_iter(std::iter::once(stamp))?)),
+            ("_id", text(seqs.iter().map(|q| Some(format!("{key}/{block}.{q}"))).collect())),
+            ("seq", Arc::new(Int64Array::from_iter_values(seqs.iter().map(|&q| q as i64))) as ArrayRef),
+            ("method", text(vec![Some(method.to_owned()); n])),
+            ("args", text(shown(Some(Arc::new(StructArray::from(args.clone())) as ArrayRef))?)),
+            ("reply", text(shown(reply.and_then(|r| r.columns().first().cloned()))?)),
+            (
+                "error",
+                text(match reply.and_then(|r| r.column_by_name("error")) {
+                    Some(e) => e
+                        .as_string_opt::<i32>()
+                        .map_or(vec![error; n], |e| e.iter().map(|e| e.map(str::to_owned)).collect()),
+                    None => vec![error; n],
+                }),
+            ),
+            ("_pos", Arc::new(Pos::to_arrow(&pos))),
+            ("__fg_h", Arc::new(FixedSizeBinaryArray::try_from_iter(stamps)?)),
         ];
         // Nullable throughout, so the round's rows concatenate whichever of them hold nulls.
         hold(&mut self.logs, RecordBatch::try_from_iter_with_nullable(cols.map(|(n, a)| (n, a, true)))?);
@@ -336,7 +369,8 @@ impl Actor {
 
     /// Records a routed call as sent: its arguments, its answer and where the answer goes.
     fn take(&mut self, (call, tx): (ActorCall, oneshot::Sender<Msg>)) -> Taken {
-        let reply = self.session.send(&call.method, call.body.get_array_memory_size());
+        let (bytes, rows) = (call.body.get_array_memory_size(), call.body.num_rows().max(1));
+        let reply = self.session.send_rows(&call.method, bytes, rows);
         (call.body, reply, tx)
     }
 

@@ -12,8 +12,9 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 from fieldgraph import blob, codec, ir
+from fieldgraph.actors import Actor
 from fieldgraph.bind import Op
-from fieldgraph.handles import Actor, Conn, Job, Result, paths, sql_params, typed, worker_defs
+from fieldgraph.handles import Conn, Job, Result, paths, sql_params, typed, worker_defs
 from fieldgraph.refs import Column, Table, Value
 
 _DOCKER = re.compile(r"docker://[^@\s]+@sha256:[0-9a-f]{64}")

@@ -1057,7 +1057,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `more_ranks_than_rows_still_gives_rank_zero_a_row` — and `Table.result` is rank 0's return.
 - `a_group_no_node_holds_spans_nodes_and_commits_once` (cluster) — ranks that each take a node's CPUs run on two nodes, meet in one all-reduce, and get rows `j mod N` from one reader; rank 1 ends 3 s later, and `o` still gets one version.
 
-`tests/test_actors.py` — **354 lines**
+`tests/test_actors.py` — **366 lines**
 - `test_calls_in_flight_take_no_thread_each` — a handle waits for an idle actor's calls with one thread, however many are sent.
 - `test_a_handle_keeps_only_the_calls_stop_still_needs` — after 300 answered calls a handle holds at most two; with `resume=` it holds the calls since the last answered checkpoint, which `stop` still names.
 - `actor_is_lazy` — `p.actor` starts nothing until the first call. Conformance "Actor laziness".
@@ -1066,7 +1066,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `actor_name_of_another_table_is_refused` — and so is a second local handle with that name.
 - `calls_run_in_order_and_futures_decode` — replies decode with blobs as `Path`s; a raised method re-raises its type or `RuntimeError`, and the state stays; `result(timeout)` raises `TimeoutError` and the call continues.
 - `call_log_is_a_table_at_its_committed_version` — another job reads the log `[block, seq]` with method, args and reply, which SQL reads as text (`{k: 1}`, `1`); history is in `fg.calls`.
-- `at_most_64_unanswered_calls_and_64_mib_of_arguments` — the 65th call blocks until a reply; one oversized call proceeds alone.
+- `at_most_64_unanswered_sends_and_64_mib_of_arguments` — the 65th send (a batch of calls of one method, or a call alone) blocks until a reply; 10,000 calls of one method go in batches; one oversized call proceeds alone.
 - `attempts_follow_retries` — with `retries=2`, a call that always fails records two attempts. Conformance "Attempt count".
 - `actor_crash_raises_in_flight_calls_and_restarts_from_its_last_link` (§4 #19) — after a process or node kill, every call in flight raises `FieldgraphError` at once; the actor restarts by itself from its last checkpoint (fresh without `resume=`), so state changes since then are lost; later calls work and none raises for the crash; no log id repeats. Conformance "Actor crash" (approved: no replay, no delayed error).
 - `a_stopped_actor_starts_again_from_its_last_checkpoint` — after `stop()`, the next call starts the actor from its last checkpoint, not from init; each session logs in its own block, so no log id repeats.

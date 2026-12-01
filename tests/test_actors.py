@@ -158,16 +158,18 @@ def test_call_log_is_a_table_at_its_committed_version(p):
     assert p.run(other).wait(30).status == "succeeded" and p.get(other) == 3
 
 
-def test_at_most_64_unanswered_calls_and_64_mib_of_arguments(p, tmp_path):
+def test_at_most_64_unanswered_sends_and_64_mib_of_arguments(p, tmp_path):
     a, flag = counter(p), tmp_path / "flag"
     first = a.wait(str(flag))
-    for _ in range(63):
-        a.add(1)
+    for i in range(63):  # alternating methods: each call is a send of its own
+        (a.pid if i % 2 else lambda: a.add(1))()
     blocked = threading.Event()
-    threading.Thread(target=lambda: (a.add(1), blocked.set()), daemon=True).start()
-    assert not blocked.wait(1), "the 65th call blocks until a reply"
+    threading.Thread(target=lambda: (a.pid(), blocked.set()), daemon=True).start()
+    assert not blocked.wait(1), "the 65th send blocks until a reply"
     flag.touch()
     assert first.result(30) == 0 and blocked.wait(30)
+    many = [a.add(1) for _ in range(10_000)]  # one method: batches of calls, far fewer sends
+    assert many[-1].result(60) == many[0].result(60) + 9_999
     assert a.size(b"x" * (80 << 20)).result(60) == 80 << 20, "one oversized call proceeds alone"
 
 

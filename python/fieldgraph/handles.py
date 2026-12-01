@@ -10,20 +10,17 @@ lost; the next call starts the actor again from its log.
 """
 
 import atexit
-import contextlib
 import functools
-import inspect
 import json
 import math
 import os
 import pathlib
-import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 
-from fieldgraph import blob, codec, ir, walker
+from fieldgraph import blob, codec, walker
 from fieldgraph.bind import Op
 
 if TYPE_CHECKING:
@@ -212,137 +209,6 @@ class Result:
 
     def to_pylist(self) -> list[dict]:
         return self.to_arrow().to_pylist()
-
-
-class Actor:
-    def __init__(self, project, name: str, op: Op, idle: float | None):
-        self._project, self._name, self._op, self._idle = project, name, op, idle
-        self._sent: list[Future] = []  # since the last stop
-        self._bundle: tuple[str, Any] | None = None
-        self._open: tuple | None = None
-        self._lock, self._called, self._watching = threading.RLock(), threading.Event(), False
-
-    def __getattr__(self, method: str) -> Callable[..., "Future"]:
-        if method.startswith("_") or not callable(getattr(self._op.fn, method, None)):
-            raise AttributeError(method)
-        static = inspect.getattr_static(self._op.fn, method)
-        sig = inspect.signature(getattr(self._op.fn, method))
-        if not isinstance(static, staticmethod | classmethod):  # an instance method: no self
-            sig = sig.replace(parameters=list(sig.parameters.values())[1:])
-
-        def call(*args, **kwargs) -> Future:
-            bound = sig.bind(*args, **kwargs)
-            bound.apply_defaults()
-            row = codec.encode({k: [v] for k, v in bound.arguments.items()})
-            with self._lock:
-                if self._open is None:  # what `ActorOpen` sends, built once per session
-                    self._bundle = self._bundle or blob.bundle([self._op])
-                    graph = ir.actor_ir(self._name, self._op, self._project._lock)
-                    workers = worker_defs(self._project._workers)  # as `run` sends them
-                    self._open = graph, {self._bundle[0]: str(self._bundle[1])}, workers
-                graph, blobs, workers = self._open
-                reply = self._project._rt.actor_call(
-                    self._name, graph, method, row, self._idle, blobs, workers
-                )
-                self._sent.append(Future(self._project, reply, method))
-                self._prune()
-                self._idle_after()
-                return self._sent[-1]
-
-        return call
-
-    def stop(self) -> None:
-        with self._lock:
-            if unsaved := self._unsaved():
-                names = ", ".join(f._method for f in unsaved)
-                raise RuntimeError(
-                    f"actor {self._name}: calls after the last checkpoint would be lost: {names}"
-                )
-            self._stop()
-
-    def _unsaved(self) -> list["Future"]:
-        """Waits for the calls sent; with `resume=`, those after the last checkpoint reply."""
-        for f in self._sent:
-            with contextlib.suppress(Exception):  # a raised call is answered too
-                f.result()
-        if self._op.resume is None:
-            return []
-        from fieldgraph.worker import _resume_type
-
-        state = _resume_type(self._op)
-        done = [i for i, f in enumerate(self._sent) if f._done and isinstance(f._done[0], state)]
-        return self._sent[done[-1] + 1 if done else 0 :]
-
-    def _prune(self) -> None:
-        """Drops answered calls `stop` no longer needs: all but the last, or before the last checkpoint."""
-        from fieldgraph.worker import _resume_type
-
-        state, cut = self._op.resume and _resume_type(self._op), 0
-        for i, f in enumerate(self._sent[:-1]):
-            try:
-                f.result(0)
-            except TimeoutError:
-                break
-            except Exception:  # noqa: BLE001, S110 (a raised call is answered too)
-                pass
-            if not state or (f._done and isinstance(f._done[0], state)):
-                cut = i + (not state)
-        del self._sent[:cut]
-
-    def _stop(self) -> None:
-        if self._sent:
-            self._project._rt.actor_stop(self._name)
-            self._sent, self._open = [], None
-
-    def _idle_after(self) -> None:
-        """Stops the actor `idle` s after its last call is answered; one thread watches meanwhile."""
-        if self._idle is None:
-            return
-        self._called.set()
-        if self._watching:
-            return
-        self._watching = True
-
-        def watch() -> None:
-            while True:
-                with self._lock:
-                    last, _ = self._sent[-1] if self._sent else None, self._called.clear()
-                with contextlib.suppress(Exception):  # a raised call is answered too
-                    last is None or last.result()
-                if self._called.wait(self._idle):
-                    continue  # a call came within `idle`
-                with self._lock:
-                    if self._called.is_set():
-                        continue
-                    if self._sent[-1:] in ([], [last]) and not self._unsaved():
-                        self._stop()
-                    self._watching = False
-                    return
-
-        threading.Thread(target=watch, daemon=True).start()
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.stop()
-
-
-class Future:
-    def __init__(self, project, reply: Any, method: str):
-        self._project, self._reply, self._method, self._done = project, reply, method, ()
-
-    def result(self, timeout: float | None = None) -> Any:
-        """The decoded reply; a remote exception is raised again (`worker.remote_error`)."""
-        typed(timeout=(timeout, int | float | None))
-        if not self._done:
-            row = self._project._decode(self._reply.result(timeout))[0]
-            if "type_name" in row:
-                from fieldgraph.worker import remote_error
-
-                raise remote_error(row["type_name"], row["message"], row["traceback"])
-            self._done = (row["value"],)
-        return self._done[0]
 
 
 def worker_defs(workers: dict) -> list[dict]:

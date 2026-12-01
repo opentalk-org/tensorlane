@@ -209,6 +209,10 @@ async def _actor(inbox: Inbox, o: Op, inst, meta, body, call_key: str) -> None:
     attempts while it raises; the node sends the next calls meanwhile."""
     resume = _resume_type(o)
     while meta is not None and meta != END:
+        if resume is None:  # a batch of calls; with `resume=` each call comes alone
+            await _actor_rows(inbox, o, getattr(inst, meta["ActorCall"]["method"]), body, call_key)
+            meta, body = inbox.take()
+            continue
         for attempt in range(1, o.retries + 1):
             start, replied = time.perf_counter(), False
             try:
@@ -228,6 +232,29 @@ async def _actor(inbox: Inbox, o: Op, inst, meta, body, call_key: str) -> None:
                 inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": 0.0}})
             break
         meta, body = inbox.take()
+
+
+async def _actor_rows(inbox: Inbox, o: Op, fn, body, call_key: str) -> None:
+    """Runs a batch of calls of one method in order, each up to `retries` attempts while it raises;
+    one `Return` holds every row's value, or its error (`type_name` message traceback) where it raised."""
+    start, columns = time.perf_counter(), inbox.columns(body)
+    rows = zip(*columns.values(), strict=True) if columns else [()]  # a call without arguments
+    values, errors = [], []
+    with _marked(call_key):
+        for row in rows:
+            for attempt in range(1, o.retries + 1):
+                try:
+                    out = fn(*row)
+                    if type(out) not in _PLAIN and inspect.isawaitable(out):
+                        out = await out
+                    values.append(out), errors.append(None)
+                    break
+                except Exception as e:  # noqa: BLE001 (a raised call answers with its error)
+                    if attempt == o.retries:
+                        err = _error(e)["Error"]
+                        values.append(None), errors.append("\n".join(err.values()))
+    inbox.reply({"Return": {"row": 0}}, {"value": values, "error": errors})
+    inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": 0.0}})
 
 
 def _mark(call_key: str, event: str) -> None:

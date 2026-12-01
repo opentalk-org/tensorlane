@@ -210,3 +210,54 @@ async fn the_log_rows_of_a_round_are_one_fragment() {
     a.serve(queue, sink).await.unwrap();
     assert_eq!(sink.0.iter().map(|b| b.num_rows()).collect::<Vec<_>>(), [3], "one batch of three log rows");
 }
+/// An actor that answers each `ActorCall` with one `Return` of `value = 10 + i` per row, then
+/// `Stats`; the row counts of the calls it got.
+#[derive(Default)]
+struct Rows(Worker, Arc<Mutex<Vec<usize>>>);
+impl Host for Rows {
+    fn call(&self, c: Call) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
+        self.0.call(c)
+    }
+    fn actor(&self, _: Init) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
+        let got = self.1.clone();
+        Box::pin(std::future::ready(fake(vec![], move |m| {
+            let Msg::ActorCall(c) = m else { return vec![] };
+            got.lock().unwrap().push(c.body.num_rows());
+            let body =
+                one("value", Int64Array::from_iter_values((0..c.body.num_rows() as i64).map(|i| 10 + i)));
+            vec![Ok(Some(Msg::Return(Return { row: 0, read: vec![0], body }))), stats()]
+        })))
+    }
+    fn blob<'a>(&'a self, h: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+        self.0.blob(h)
+    }
+    fn rescan(&self, t: TableId) -> futures::stream::BoxStream<'static, Result<Msg>> {
+        self.0.rescan(t)
+    }
+}
+#[tokio::test]
+async fn a_batch_of_calls_is_one_worker_message_one_calls_record_and_a_log_row_per_call() {
+    let op = OpSpec::new("A", Key([4; 16]), "test", "A");
+    let (host, sink) = (Arc::new(Rows::default()), &mut Sunk::default());
+    let got = host.1.clone();
+    let mut a =
+        crate::actor::Actor::new(op, one("k", Int64Array::from(vec![1])), false, host, Start::default());
+    let ((asks, queue), (tx, reply)) = (mpsc::channel(1), tokio::sync::oneshot::channel());
+    let call = ActorCall { seq: 0, method: "m".into(), body: one("x", Int64Array::from(vec![1, 2, 3])) };
+    asks.send((call, tx)).await.unwrap();
+    drop(asks);
+    a.serve(queue, sink).await.unwrap();
+    assert_eq!(*got.lock().unwrap(), [3], "three calls reach the worker as one message");
+    let Msg::Return(r) = reply.await.unwrap() else { panic!("a batch is answered by one Return") };
+    assert_eq!(r.body["value"].as_primitive::<arrow_array::types::Int64Type>().values(), &[10, 11, 12]);
+    let seqs: Vec<i64> = sink
+        .0
+        .iter()
+        .flat_map(|b| b["seq"].as_primitive::<arrow_array::types::Int64Type>().values().to_vec())
+        .collect();
+    assert_eq!(seqs, [0, 1, 2], "one log row per call, in order");
+    let calls: Vec<_> =
+        sink.1.iter().filter_map(|o| if let Out::Calls(b) = o { Some(b.num_rows()) } else { None }).collect();
+    assert_eq!(calls, [1], "one fg.calls record for the batch");
+    assert_eq!(a.session.seq(), 3, "the next call is seq 3");
+}
