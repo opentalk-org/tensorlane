@@ -321,7 +321,9 @@ def test_unchanged_rerun_reads_no_rows(p, tmp_path):
     job = ok(p.run(o))
     assert len(lines(log)) == 3, "no parent runs again"
     read = job.progress().to_pylist()
-    assert sum(r["done"] + r["cached"] + r["failed"] for r in read) == 0, f"nothing is read: {read}"
+    assert sum(r["done"] + r["failed"] for r in read) == 0, f"nothing is computed: {read}"
+    calls = rows(p, f"SELECT op, status, rows_in, rows_cached FROM fg.calls WHERE job = '{job.id}'")
+    assert calls == [], f"nothing is read, not even as cache hits: {calls}"
     assert [r["w"] for r in rows(p, "SELECT w FROM o ORDER BY _pos")] == [40, 42, 20, 60, 62, 64]
 
 
