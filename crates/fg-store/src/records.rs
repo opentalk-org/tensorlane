@@ -269,9 +269,6 @@ impl Catalog {
     /// A generic delete: `DELETE FROM <R> WHERE <filter>`; the number of rows deleted. A query
     /// without a filter deletes nothing (refused), so a missing filter never empties a table.
     pub async fn delete<R: Row>(&self, q: fg_model::record::Query) -> Result<u64> {
-        if std::env::var_os("FG_DBG_TX").is_some() {
-            eprintln!("DBGTX delete {}", std::any::type_name::<Self>());
-        } // DBGTMP
         let Some(f) = &q.filter else { return Err(fg_model::Error::Invalid("delete needs a filter".into())) };
         let sql = format!("DELETE FROM \"{}\" WHERE {}", R::TABLE, numbered(f));
         let values: Vec<V> = q.binds.iter().map(json_v).collect();
@@ -282,9 +279,6 @@ impl Catalog {
 
     /// Upserts `rows` by their key, in one transaction.
     pub async fn put<R: Row>(&self, rows: &[R]) -> Result<()> {
-        if std::env::var_os("FG_DBG_TX").is_some() {
-            eprintln!("DBGTX put {} {}", std::any::type_name::<R>(), rows.len());
-        } // DBGTMP
         on!(self, p => {
             let mut tx = p.begin().await.ctx("catalog")?;
             for r in rows {

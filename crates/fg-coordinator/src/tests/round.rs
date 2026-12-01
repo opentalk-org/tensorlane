@@ -115,6 +115,24 @@ fn a_part_wider_than_its_column_waits_for_the_column_to_widen() {
 }
 
 #[test]
+fn a_row_its_round_voids_is_not_a_duplicate_of_its_rewrite() {
+    // A stream call restarted before its first link voids the rows it yielded and yields them again:
+    // the voided row and its rewrite are in the same round, in one part or two.
+    use crate::validate::{Hits, Stored, plan};
+    let at = |file: u64| (Key([1; 16]), (Pos(vec![1, 0, 2]), Row { file: FileId(file), row: 0 }));
+    let part = |seq: u64, ids, voids| {
+        let part = Part { table: TableId(1), seq, voids, ..Default::default() };
+        crate::intake::Pending { part, ids, probed: 0 }
+    };
+    let one = [((GenId(1), TableId(1)), vec![part(1, vec![at(5), at(6)], vec![(FileId(5), vec![0])])])];
+    let two = vec![part(1, vec![at(5)], vec![]), part(2, vec![at(6)], vec![(FileId(5), vec![0])])];
+    for taken in [one.to_vec(), vec![((GenId(1), TableId(1)), two)]] {
+        let p = plan(&taken, |_| JobId(1), &Hits::new(), &Stored::new());
+        assert_eq!(p.failed, vec![], "the voided row is gone");
+    }
+}
+
+#[test]
 fn id_join_fails_same_job_duplicates_and_upserts_across_jobs() {
     use crate::validate::{At, Ids, ids};
     let row = |file: u64| Row { file: FileId(file), row: 0 };

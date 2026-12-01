@@ -84,11 +84,15 @@ impl Publisher {
     /// Publishes on `stream` and applies the acks that come back on it to `outbox`.
     pub fn new(generation: GenId, table: TableId, stream: Stream, outbox: Arc<Outbox>) -> Publisher {
         let stream = Arc::new(stream);
+        outbox.join(table);
         let (acks, ackd, (refusals, refused)) = (stream.clone(), outbox.clone(), mpsc::channel(64));
         tokio::spawn(async move {
             while let Ok(Some(msg)) = acks.recv().await {
                 match msg {
-                    Msg::Ack { seq, ids, .. } => ackd.ack(seq, ids),
+                    Msg::Ack { seq, ids, siblings, .. } => {
+                        ackd.ack(seq, ids);
+                        ackd.siblings_acked(&siblings);
+                    }
                     Msg::Refused(r) => {
                         if refusals.send(r).await.is_err() {
                             break;

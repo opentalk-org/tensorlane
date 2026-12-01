@@ -335,3 +335,29 @@ impl crate::Run {
 #[cfg(test)]
 #[path = "tests/metrics.rs"]
 mod tests;
+
+impl crate::leases::Fleet {
+    /// The live leases, as `fg.nodes.leases` lists them: each region's rank, bucket and fragment
+    /// range.
+    pub(crate) fn node_leases(&self, org: &str, project: &str) -> Vec<fg_store::serve::NodeLease> {
+        let lease = |h: &crate::leases::Held| {
+            let r = &h.lease.region;
+            let set =
+                |name: &str, (lo, hi): (u32, u32)| fg_store::serve::LeaseSet { set: name.into(), lo, hi };
+            let ids = r.fragments.iter().flatten().map(|i| i.0 as u32);
+            let range = ids.clone().min().zip(ids.max());
+            let sets = [("rank", r.rank), ("bucket", r.bucket), ("fragments", range)];
+            let sets = sets.into_iter().filter_map(|(name, x)| Some(set(name, x?))).collect();
+            let (node, org, project) = (self.addr(h.node).0, org.to_owned(), project.to_owned());
+            fg_store::serve::NodeLease {
+                node,
+                org,
+                project,
+                job: h.lease.job,
+                generation: h.lease.generation.0,
+                sets,
+            }
+        };
+        self.leases.values().map(lease).collect()
+    }
+}

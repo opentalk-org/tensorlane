@@ -39,7 +39,7 @@ A worker sits on its node's unix Link, at 0 RTT. The catalog is local to the coo
 - `round.multi` commits k = 3 tables. `restore` has k = 2 tables (`t`, `fg.calls`) and m = 1 round newer than the snapshot, holding 2 files. `gc` has 10 dead files. `sql.stream` reads S = 64 MiB in F = 8 fragments.
 - A target cell holds only the fixture's counts. Formulas over N, F, R, C, k, m and S are in the minimum or gap cell.
 
-**Records.** A job's round writes a `fg.calls` fragment and the `fg.calls` manifest: `+2 P` per round, shared by every table in it (core-model §2 "Call records"). Every `run.*` row counts them. Edits write none.
+**Records.** A job's round writes a `fg.calls` fragment and the `fg.calls` manifest: `+2 P` per round, shared by every table in it (core-model §2 "Call records"). Every `run.*` row counts them. Their rows are one more Part of the lease (K9: a Part per table, contracts.md §8.19), so `+1 M`; the round's one Ack covers all of a lease's Parts. Edits write none.
 
 **Columns.**
 - *plain* gives the plain script's requests · sequential RTT.
@@ -85,18 +85,18 @@ That is 5 RTT. `p.run` returns the job id after 1 RTT. In local mode only steps 
 | --- | --- | --- | --- | --- | --- | --- |
 | `run.submit.local` | 0 · 0 | plan from the catalog and head cache; tx (job, recipes, generation, blocks, ids) | tx1 M1 | 0 / 0 | — | none |
 | `run.submit.cluster` | 0 · 0 | submit 1 | tx1 M1 | 1 / 1 | — | +1 vs plain: the coordinator holds the plan |
-| `run.cold.local` | G1 P1 · 2 | read 1 → f → cell-run PUT 1 → records ‖ manifest 1 | G1 P4 tx2 M3 | 3 / 3 | — | +1 RTT vs plain: durable versioned commit |
-| `run.cold.cluster` | G1 P1 · 3 | steps 1–8 | G1 P4 tx2 M3 | 5 / 5 | — | +2 vs plain: placement and one commit point |
+| `run.cold.local` | G1 P1 · 2 | read 1 → f → cell-run PUT 1 → records ‖ manifest 1 | G1 P4 tx2 M4 | 3 / 3 | — | +1 RTT vs plain: durable versioned commit |
+| `run.cold.cluster` | G1 P1 · 3 | steps 1–8 | G1 P4 tx2 M4 | 5 / 5 | — | +2 vs plain: placement and one commit point |
 | `run.warm.local` | 0 · 0 | coverage decides at the coordinator; no lease | tx1 | 0 / 0 | — | none |
 | `run.warm.cluster` | 0 · 1 | submit 1, whose reply carries the terminal state | tx1 | 1 / 1 | — | none |
-| `run.1pct.local` | G1 P1 · 2 | coverage skips `f1`; read `f2` 1 → probe R runs 0 → f → PUT 1 → round 1 | G1 P4 tx2 M3 | 3 / 3 | +1 · G R | plain rereads and rehashes all N rows (same RTT, N× bytes) |
-| `run.1pct.cluster` | G1 P1 · 4 | steps 1–8 + probe | G1 P3 tx2 M3 | 5 / 5 | +1 · G R | plain probes its cache table (+1); a rerun of unchanged code ships no bundle (stored once, at `run.cold`) |
-| `run.chain.local` | G1 P1 · 2 | read 1 → f → g in one lease → 2 runs ‖ 1 → round 1 | G1 P5 tx2 M3 | 3 / 3 | — | as `run.cold`; a cross-node edge adds ½ and no round |
-| `run.chain.cluster` | G1 P1 · 3 | steps 1–8 | G1 P4 tx2 M3 | 5 / 5 | — | as above; `g` lives in the module `run.cold` shipped, so its bundle is stored |
-| `run.fanin.local` | G2 P1 · 2 | read `a` ‖ `b` 1 → f → fragment PUT 1 → round 1 | G2 P4 tx2 M3 | 3 / 3 | — | none beyond `run.cold` |
-| `run.fanin.cluster` | G2 P1 · 3 | steps 1–8 | G2 P4 tx2 M3 | 5 / 5 | — | as above |
-| `run.first.local` | G1 P1 · 2 | read first page 1 → batch → PUT 1 → round 1 | G1 P4 tx2 M3 | 3 / 3 + interval | +1 · G R | the first part waits for the interval; min has none (flag D4) |
-| `run.first.cluster` | G1 P1 · 3 | steps 1–8 | G1 P4 tx2 M3 | 5 / 5 + interval | +1 · G R | as above |
+| `run.1pct.local` | G1 P1 · 2 | coverage skips `f1`; read `f2` 1 → probe R runs 0 → f → PUT 1 → round 1 | G1 P4 tx2 M4 | 3 / 3 | +1 · G R | plain rereads and rehashes all N rows (same RTT, N× bytes) |
+| `run.1pct.cluster` | G1 P1 · 4 | steps 1–8 + probe | G1 P3 tx2 M4 | 5 / 5 | +1 · G R | plain probes its cache table (+1); a rerun of unchanged code ships no bundle (stored once, at `run.cold`) |
+| `run.chain.local` | G1 P1 · 2 | read 1 → f → g in one lease → 2 runs ‖ 1 → round 1 | G1 P5 tx2 M4 | 3 / 3 | — | as `run.cold`; a cross-node edge adds ½ and no round |
+| `run.chain.cluster` | G1 P1 · 3 | steps 1–8 | G1 P4 tx2 M4 | 5 / 5 | — | as above; `g` lives in the module `run.cold` shipped, so its bundle is stored |
+| `run.fanin.local` | G2 P1 · 2 | read `a` ‖ `b` 1 → f → fragment PUT 1 → round 1 | G2 P4 tx2 M4 | 3 / 3 | — | none beyond `run.cold` |
+| `run.fanin.cluster` | G2 P1 · 3 | steps 1–8 | G2 P4 tx2 M4 | 5 / 5 | — | as above |
+| `run.first.local` | G1 P1 · 2 | read first page 1 → batch → PUT 1 → round 1 | G1 P4 tx2 M4 | 3 / 3 + interval | +1 · G R | the first part waits for the interval; min has none (flag D4) |
+| `run.first.cluster` | G1 P1 · 3 | steps 1–8 | G1 P4 tx2 M4 | 5 / 5 + interval | +1 · G R | as above |
 | `job.wait.local` | 0 · 0 | in process | — | 0 / 0 | — | none |
 | `job.wait.cluster` | 0 · 0 | ½ after the last commit, or 1 after the job ended | — | 1 / 1 | — | +1 vs a synchronous script |
 | `job.progress.local` | 0 · 0 | counters in coordinator memory | — | 0 / 0 | — | none |
@@ -126,25 +126,25 @@ The fixtures are:
 
 | id | plain | minimum (hops) | target | RTT | cold | gap |
 | --- | --- | --- | --- | --- | --- | --- |
-| `expand.cold.local` | G1 P1 · 2 | read 1 → f → child fragment 1 → round 1 | G1 P4 tx2 M3 | 3 / 3 | — | as `run.cold` |
-| `expand.cold.cluster` | G1 P1 · 3 | steps 1–8 | G1 P4 tx2 M3 | 5 / 5 | — | as `run.cold` |
-| `expand.archive.local` | G1 P1 · 2 | blob location 0 → range GET 1 → chunk → pack ‖ fragment 1 → round 1 | G1 P5 tx2 M3 | 3 / 3 + chunk | +1 · G 2 | the chunk bound keeps parts bounded; a zip adds +1 (central directory) on both sides |
-| `expand.archive.cluster` | G1 P1 · 3 | steps 1–8 | G1 P5 tx2 M3 | 5 / 5 + chunk | +1 · G 2 | as above |
+| `expand.cold.local` | G1 P1 · 2 | read 1 → f → child fragment 1 → round 1 | G1 P4 tx2 M4 | 3 / 3 | — | as `run.cold` |
+| `expand.cold.cluster` | G1 P1 · 3 | steps 1–8 | G1 P4 tx2 M4 | 5 / 5 | — | as `run.cold` |
+| `expand.archive.local` | G1 P1 · 2 | blob location 0 → range GET 1 → chunk → pack ‖ fragment 1 → round 1 | G1 P5 tx2 M4 | 3 / 3 + chunk | +1 · G 2 | the chunk bound keeps parts bounded; a zip adds +1 (central directory) on both sides |
+| `expand.archive.cluster` | G1 P1 · 3 | steps 1–8 | G1 P5 tx2 M4 | 5 / 5 + chunk | +1 · G 2 | as above |
 | `resume.rerun.local` | 0 · 0 | F3 and F4 from the catalog: every link hits | tx1 | 0 / 0 | — | none |
 | `resume.rerun.cluster` | 0 · 1 | submit 1 | tx1 | 1 / 1 | — | none |
-| `resume.append.local` | G2 P2 · 2 | checkpoint GET ‖ new rows 1 → yields ‖ checkpoint pack 1 → round 1 | G2 P5 tx2 M3 | 3 / 3 | — | +1 vs plain: durable link record |
-| `resume.append.cluster` | G2 P2 · 3 | steps 1–8 | G2 P5 tx2 M3 | 5 / 5 | — | as above |
-| `resume.edit.local` | G2 P2 · 2 | F4 takes the deleted `_pos` 1 → checkpoint ‖ input from link j 1 → PUT 1 → round (voids inline) 1 | G3 P5 tx2 M3 | 4 / 4 | — | +1 vs plain: positions of deleted rows; the script keeps chunk hashes per row range |
-| `resume.edit.cluster` | G2 P2 · 4 | submit ½ → take 1 → steps 2–8 | G3 P5 tx2 M3 | 6 / 6 | — | as above |
+| `resume.append.local` | G2 P2 · 2 | checkpoint GET ‖ new rows 1 → yields ‖ checkpoint pack 1 → round 1 | G2 P5 tx2 M4 | 3 / 3 | — | +1 vs plain: durable link record |
+| `resume.append.cluster` | G2 P2 · 3 | steps 1–8 | G2 P5 tx2 M4 | 5 / 5 | — | as above |
+| `resume.edit.local` | G2 P2 · 2 | F4 takes the deleted `_pos` 1 → checkpoint ‖ input from link j 1 → PUT 1 → round (voids inline) 1 | G3 P5 tx2 M4 | 4 / 4 | — | +1 vs plain: positions of deleted rows; the script keeps chunk hashes per row range |
+| `resume.edit.cluster` | G2 P2 · 4 | submit ½ → take 1 → steps 2–8 | G3 P5 tx2 M4 | 6 / 6 | — | as above |
 
 ## Live paths, blobs and actors
 
 | id | plain | minimum (hops) | target | RTT | cold | gap |
 | --- | --- | --- | --- | --- | --- | --- |
-| `follow.append.local` | P2 · 2 | append PUTs 1 → node reads `f2` 1 → f → PUT 1 → round 1 | G1 P6 tx2 M3 | 3 / 4 + interval | — | +1: notices carry refs, not the rows the coordinator just wrote (flag D5) |
-| `follow.append.cluster` | P2 · 5.5 | ½ → 1 → notice ½ → 1 → PUT 1 → publish ½ → round 1 → notice ½ | G1 P6 tx2 M3 | 5 / 6 + interval | — | as above |
-| `follow.views5.local` | G1 P5 · 2 | as `follow.append`; Z-set deltas pass 5 views in memory; one round commits all 5 | G1 P14 tx2 M3 | 3 / 4 + interval | — | as above; a cross-node hop adds ½ |
-| `follow.views5.cluster` | G1 P5 · 5.5 | as `follow.append` | G1 P14 tx2 M3 | 5 / 6 + interval | — | as above |
+| `follow.append.local` | P2 · 2 | append PUTs 1 → node reads `f2` 1 → f → PUT 1 → round 1 | G1 P6 tx2 M4 | 3 / 4 + interval | — | +1: notices carry refs, not the rows the coordinator just wrote (flag D5) |
+| `follow.append.cluster` | P2 · 5.5 | ½ → 1 → notice ½ → 1 → PUT 1 → publish ½ → round 1 → notice ½ | G1 P6 tx2 M4 | 5 / 6 + interval | — | as above |
+| `follow.views5.local` | G1 P5 · 2 | as `follow.append`; Z-set deltas pass 5 views in memory; one round commits all 5 | G1 P14 tx2 M7 | 3 / 4 + interval | — | as above; a cross-node hop adds ½ |
+| `follow.views5.cluster` | G1 P5 · 5.5 | as `follow.append` | G1 P14 tx2 M7 | 5 / 6 + interval | — | as above |
 | `blob.cached.local` | 0 · 0 | worker → node disk cache | — | 0 / 0 (< 1 ms) | — | none |
 | `blob.cached.cluster` | 0 · 0 | as local | — | 0 / 0 (< 1 ms) | — | none |
 | `blob.peer.cluster` | G1 · 1 | node → announcing node 1 | — | 1 / 1 | — | none |
@@ -200,7 +200,7 @@ One row per op shape, for `tests/test_requests_matrix.py` (docs/tests.md "Reques
 | `shape.live_join` | G2 P1 · 2 | read `t` ‖ `s` 1 → join → fragment 1 → manifest 1 | C2 G2 P2 | 3 / 5 | +1 vs plain: a manifest |
 | `shape.follow` | P2 · 2 | `append`: fragment 1 → manifest ‖ node reads the new fragment 1 → f → cell run 1 → records 1 | C1 G1 P5 | 4 / 5 | rows never pass the coordinator, so the node rereads the appended fragment (D5 refused). The minimum has the node read it once it lands, during the append's manifest PUT, which requires its derived part to commit only after the append does. |
 | `shape.by` | G1 P1 · 2 | read `t` 1 → 3 buckets in one process → fragment 1 → manifest ‖ records 1 | C2 G1 P4 | 3 / 5 | 100 rows fill one fragment, so buckets on a second node would add a fragment |
-| `shape.ranks` | G2 P2 · 2 | read `t` 1 → 2 ranks in one lease → fragment 1 → manifest ‖ records 1 | C2 G1 P4 | 3 / 5 | the group's node reads `t` once, deals rows `j mod N`, and publishes the ranks' rows as one fragment |
+| `shape.ranks` | G2 P2 · 2 | read `t` 1 → 2 ranks in one lease → a fragment per rank ‖ 1 → manifest ‖ records 1 | C2 G1 P5 | 3 / 5 | the group's node reads `t` once and deals rows `j mod N`; each rank is a writer and a fragment keeps its writer's `_pos` order (contracts.md #41), so N ranks write N fragments |
 | `shape.batch` | G1 P1 · 2 | as `shape.row`; the OOM split happens in the worker at 0 requests | C2 G1 P4 | 3 / 5 | as `shape.row` |
 | `shape.blobs` | G4 P1 · 3 | read `b` 1 → 3 blob range GETs (256 KiB read-ahead) ‖ 1 → f → cell run 1 → records 1; embed: the blobs this process stored are in its disk cache, so no range GETs | C2 G1 P4 / C2 G4 P4 | 3 / 6 | `b` holds three 1 MiB `Path` blobs. Locations are in the row, so there is no probe (D3) |
 

@@ -261,8 +261,8 @@ pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result
 }
 
 impl crate::Shared {
-    /// The editable tables among `targets` with their heads at `plan`: edits to them while the
-    /// job runs reach its outputs (`groups::caught_up`).
+    /// The editable tables the job lists (a selected column does not list its table), with their
+    /// heads at `plan`: edits to them while the job runs reach its outputs (`groups::caught_up`).
     pub(crate) async fn editable(
         &self,
         plan: &crate::facts::Plan,
@@ -270,7 +270,9 @@ impl crate::Shared {
     ) -> Result<Vec<(TableId, u64)>> {
         let tables = self.catalog.tables().await?;
         let editable = |t: TableId| tables.iter().any(|x| x.id == t && x.kind == TableKind::Editable);
-        let heads = targets.iter().filter_map(|x| plan.heads.get(&x.table).and_then(|h| Some((h.0, h.1?))));
+        let listed = |x: &&Target| plan.graph.targets.contains(&fg_logic::ir::Target::Table(x.table.clone()));
+        let heads = targets.iter().filter(listed);
+        let heads = heads.filter_map(|x| plan.heads.get(&x.table).and_then(|h| Some((h.0, h.1?))));
         Ok(heads.filter(|h| editable(h.0)).collect())
     }
 

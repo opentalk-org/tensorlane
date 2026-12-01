@@ -147,7 +147,6 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         return s.relet_ready(n).await;
     }
     let settle: Vec<StreamId> = taken.iter().map(|(id, _)| *id).collect();
-    eprintln!("PROBE r{n} took {settle:?}");
     let in_flight: Vec<(TableId, Vec<FileId>)> =
         taken.iter().map(|(id, ps)| (id.1, ps.iter().flat_map(|p| provides(&p.part)).collect())).collect();
     let jobs: HashMap<StreamId, JobId> = {
@@ -160,7 +159,6 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     let held: BTreeSet<TableId> = taken.iter().map(|(id, _)| id.1).collect();
     let own: Vec<TableId> = held.iter().copied().filter(|t| !tickets.has(*t)).collect();
     let mut guards: BTreeMap<TableId, _> = own.iter().copied().zip(s.locks.lock(own.clone()).await).collect();
-    eprintln!("PROBE r{n} locked");
     let facts = async {
         Ok::<_, fg_model::Error>((
             validate::hits(&s.store, &s.catalog, &taken).await?.0,
@@ -244,7 +242,6 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         Ok(heads) => {
             let advanced: BTreeSet<TableId> = heads.keys().copied().collect();
             committed(s, &kept, &jobs, heads).await;
-            eprintln!("PROBE r{n} acked");
             s.links.finish(std::mem::take(&mut tickets), true);
             s.maintain(advanced.into_iter().chain(s.due()).collect()).await;
             // Streams skipped while their tables were in flight, and deferred parts, get the next round.
@@ -272,7 +269,6 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         let mut intake = s.intake.lock().unwrap();
         settle.into_iter().for_each(|id| intake.settle(id));
     }
-    eprintln!("PROBE r{n} settled");
     s.end_drained().await;
     s.relet_ready(n).await;
 }
@@ -373,7 +369,7 @@ async fn committed(
     heads: BTreeMap<TableId, u64>,
 ) {
     let system = crate::metrics::system_tables(s, kept.iter().map(|((g, _), _)| g));
-    let (mut acks, mut streams) = (vec![], vec![]);
+    let (mut acks, mut streams) = (BTreeMap::<_, (Vec<(TableId, u64)>, bool)>::new(), vec![]);
     {
         let mut intake = s.intake.lock().unwrap();
         let mut runs = s.runs.lock().unwrap();
@@ -381,19 +377,19 @@ async fn committed(
             let files: Vec<FileId> =
                 parts.iter().flat_map(|p| provides(&p.part).chain(landed(&p.part))).collect();
             let seq = parts.last().expect("kept parts").part.seq;
-            acks.push(((*g, *t), intake.committed(*g, *t, seq, &files)));
+            let (ack, gen_ack) = (intake.committed(*g, *t, seq, &files), acks.entry(*g).or_default());
+            (gen_ack.0.push((*t, ack.seq)), gen_ack.1 |= ack.refill);
             streams.push(intake.state(*g, *t));
             let Some(run) = runs.get_mut(&jobs[&(*g, *t)]) else { continue };
             run.tally(parts.iter().map(|p| &p.part), *t, &system);
         }
     }
-    for ((g, t), ack) in acks {
-        let ids = match ack.refill {
-            true => s.refill(g).await,
-            false => 0..0,
-        };
-        // A node gone before its ack learns the committed seq on resend.
-        s.ack(g, t, ack.seq, ids).await;
+    // One Ack per lease names every stream of it the round committed. A node gone before its
+    // ack learns the committed seq on resend.
+    for (g, (mut seqs, refill)) in acks {
+        let ids = if refill { s.refill(g).await } else { 0..0 };
+        let (t, seq) = seqs.remove(0);
+        s.ack(g, t, seq, ids, seqs).await;
     }
     s.notify_round(heads, streams.into_iter().flatten().collect()).await;
     s.end_drained().await;

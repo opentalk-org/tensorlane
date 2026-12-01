@@ -3,8 +3,10 @@
 //! memory; `count` is the worker's total over the matching hosts, so a count no one node holds
 //! is spread (`shares`) over leases of its own, each with a part of the fragments (`cut`).
 
+use crate::leases::{Held, NodeRef, VERSION};
 use fg_model::rpc::WorkerDef;
-use fg_model::wire::{Lease, Region};
+use fg_model::{ids::GenId, wire::Hello, wire::Lease, wire::Region};
+use std::collections::HashMap;
 
 /// What a node offers: free cpu, gpu and memory bytes, labels and version.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -178,6 +180,27 @@ pub(crate) fn peers(
         Some((0, _)) => ranked.iter().map(|(r, h)| format!("{h}:{}", at(block) + r)).collect(),
         _ => vec![],
     }
+}
+
+/// What a node offers now: its Hello less the workers of the leases it holds.
+pub(crate) fn offer(n: &NodeRef, leases: &HashMap<GenId, Held>) -> Offer {
+    let Some(h) = &n.hello else {
+        // A node that has not said Hello yet (local mode) offers what any lease asks.
+        let version = VERSION.to_owned();
+        return Offer { cpu: f64::MAX, gpu: f64::MAX, memory: u64::MAX, labels: vec![], version };
+    };
+    let held = n.leases.iter().filter_map(|g| leases.get(g)).map(|l| &l.lease);
+    let (mut cpu, mut gpu, mut memory) = (h.cpu, h.gpu, h.memory);
+    for (c, g, m) in held.map(|l| need(&l.env.workers, Procs::of(l).most())) {
+        (cpu, gpu, memory) = (cpu - c, gpu - g, memory.saturating_sub(m.unwrap_or(0)));
+    }
+    Offer { cpu, gpu, memory, ..whole(h) }
+}
+
+/// A node's whole capacity, from its Hello; `hosts=` patterns match its id, host and labels.
+pub(crate) fn whole(h: &Hello) -> Offer {
+    let labels = [&[h.node.clone(), h.host.clone()][..], &h.labels].concat();
+    Offer { cpu: h.cpu, gpu: h.gpu, memory: h.memory, labels, version: h.version.clone() }
 }
 
 #[cfg(test)]

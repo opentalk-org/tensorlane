@@ -248,3 +248,22 @@ async fn a_follow_join_over_a_column_takes_appended_rows() {
     let failed = e.sql("SELECT CAST(count(*) AS VARCHAR) FROM fg.errors").await;
     assert_eq!(failed, ["0"], "the join takes the appended row with its cell");
 }
+
+#[tokio::test]
+async fn a_follow_view_over_a_column_drops_a_deleted_row() {
+    use fg_model::{rpc::RunOptions, rpc::Submit, wire::Rpc};
+    let e = open("a_follow_view_over_a_column_drops_a_deleted_row", ROUND).await;
+    e.define("t", &[("a", 1), ("b", 2)]).await;
+    let mut g = stamp("t");
+    g.view("v", "SELECT _id, y FROM t");
+    let options = RunOptions { follow: true, ..Default::default() };
+    let submit = Submit { ir: g.encode(), options, ..Default::default() };
+    e.p.rpc(Rpc::Run(Box::new(submit)), vec![]).await.unwrap();
+    let ids = async || e.sql("SELECT _id FROM v WHERE y IS NOT NULL ORDER BY _id").await;
+    eventually(DEADLINE, async || ids().await == ["a", "b"]).await;
+    e.p.rpc(Rpc::Delete { table: "t".into(), ids: vec!["a".into()] }, vec![]).await.unwrap();
+    let gone = async || ids().await == ["b"] || e.sql("SELECT message FROM fg.errors").await.len() > 0;
+    eventually(DEADLINE, gone).await;
+    assert_eq!(e.sql("SELECT message FROM fg.errors").await, Vec::<String>::new());
+    assert_eq!(ids().await, ["b"]);
+}

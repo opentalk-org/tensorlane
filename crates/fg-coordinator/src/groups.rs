@@ -95,6 +95,7 @@ impl Shared {
     }
 
     async fn take_stolen(self: &Arc<Self>, s: Stolen) {
+        eprintln!("REQPROBE stolen {:?} gave {:?}", s.generation, s.gave);
         if self.intake.lock().unwrap().fenced(s.generation) {
             return; // its relet, or its cancel, covers the whole region
         }
@@ -268,8 +269,11 @@ impl Shared {
         Ok(ranks.into_iter().map(|r| r.0).collect())
     }
 
-    /// Places every lease of a group and sends them, or queues the whole group.
+    /// Places every lease of a group and sends them in order on a task of its own, or queues the group.
     pub(crate) async fn grant_group(self: &Arc<Self>, leases: Vec<Lease>) {
+        leases
+            .iter()
+            .for_each(|l| eprintln!("REQPROBE grant {:?} job {:?} heads {:?}", l.generation, l.job, l.heads));
         let job = leases[0].job;
         let mut leases = match self.split(leases).await {
             Ok(split) => split,
@@ -305,9 +309,9 @@ impl Shared {
         self.intake.lock().unwrap().group(&dealt);
         let read: BTreeSet<TableId> = leases.iter().flat_map(|l| &l.inputs).map(|i| i.table).collect();
         let granted: Vec<_> = leases.iter().map(|l| (l.generation, crate::facts::writes(l))).collect();
-        // At once: a node slow to take its lease holds back no other node's.
-        futures::future::join_all(links.into_iter().zip(leases).map(|(l, lease)| self.send_lease(l, lease)))
-            .await;
+        let sends: Vec<_> =
+            links.into_iter().zip(leases).map(|(k, l)| self.clone().send_lease(k, l)).collect();
+        tokio::spawn(futures::StreamExt::for_each(futures::stream::iter(sends), |send| send));
         self.send_followers(&read).await;
         self.announce(&granted).await;
         for part in parts {

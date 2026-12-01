@@ -135,11 +135,13 @@ impl Sink {
     }
 
     /// Voids the rows of stored chains whose code the lease replaced, and records them emptied.
-    pub(crate) fn supersede(&mut self, stale: &[(ChainRecord, Vec<fg_model::formats::Loc>)]) {
-        for (chain, rows) in stale {
+    pub(crate) fn supersede(&mut self, stale: &[(TableId, ChainRecord, Vec<fg_model::formats::Loc>)]) {
+        for (table, chain, rows) in stale {
+            self.target(Some(*table));
             rows.iter().for_each(|l| self.void(l.file, (l.row..l.row + l.n).collect()));
             self.chain(ChainRecord { links: 0, ..chain.clone() });
         }
+        self.target(None);
     }
 
     pub(crate) fn chain(&mut self, r: ChainRecord) {

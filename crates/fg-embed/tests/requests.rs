@@ -110,7 +110,6 @@ async fn local_requests_match_requests_md() {
             rpc(append.clone(), rows(100..101)).await;
         }
         let (mut before, mut after) = (state(&s, &db, &p), None);
-        eprintln!("DBGROW {row}"); // DBGTMP
         match row {
             "open" => (before, after) = ((before.0.map(|_| 0), before.1, vec![]), Some(opened)),
             "table.create" => rpc(define("u"), rows(0..100)).await,
@@ -146,7 +145,6 @@ async fn local_requests_match_requests_md() {
             _ => drop(run(&y).await),
         }
         let (got, m, seen) = after.unwrap_or_else(|| state(&s, &db, &p));
-        eprintln!("DBGEND"); // DBGTMP
         let kinds: Vec<u64> = m.iter().zip(before.1).map(|(a, b)| a - b).collect();
         let mut got = [&got[..], &[kinds.iter().sum::<u64>() as u32]].concat();
         got[5] -= before.0[5]; // requests are since the last take, transactions since the start

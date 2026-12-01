@@ -129,10 +129,12 @@ async fn a_warm_rerun_of_a_returned_stream_makes_no_lease() {
     assert_eq!(s.faults.take_requests(), [], "no store request");
     let limited = submit(Some(3)).await;
     assert!(leased(limited), "the chain ran without limit=: limit=3 runs it");
-    // From link 0: a sample's links do not hold for the full input (test_limit_caps_root_reads).
+    // Afresh: a sample's links do not hold for the full input, nor its first links, which a start
+    // at link 0 would cut off (test_limit_caps_root_reads). Its rows go.
     let fleet = c.0.fleet.lock().unwrap();
     let lease = fleet.waiting.iter().flatten().find(|l| l.job == limited).unwrap();
-    assert_eq!(lease.state.chains.iter().map(|s| s.from).collect::<Vec<_>>(), [0]);
+    assert!(lease.state.chains.is_empty(), "nothing resumes: {:?}", lease.state.chains);
+    assert_eq!(lease.state.stale.iter().map(|s| s.1.call_key).collect::<Vec<_>>(), [call_key]);
 }
 
 #[tokio::test]
@@ -197,7 +199,9 @@ async fn a_code_change_supersedes_the_old_keys_chains_rank_groups_too() {
     let changed = submit(graph(new)).await;
     let fleet = c.0.fleet.lock().unwrap();
     let lease = fleet.waiting.iter().flatten().find(|l| l.job == changed).expect("a lease");
-    let [(stale, rows)] = &lease.state.stale[..] else { panic!("one stale chain: {:?}", lease.state.stale) };
+    let [(_, stale, rows)] = &lease.state.stale[..] else {
+        panic!("one stale chain: {:?}", lease.state.stale)
+    };
     assert_eq!((stale.call_key, rows.len(), rows[0].n), (call_key, 1, 2));
 }
 
@@ -259,8 +263,61 @@ async fn a_code_change_in_one_loop_member_restarts_every_member() {
     let changed = submit(graph(new)).await;
     let fleet = c.0.fleet.lock().unwrap();
     let lease = fleet.waiting.iter().flatten().find(|l| l.job == changed).expect("a lease");
-    let mut stale: Vec<Key> = lease.state.stale.iter().map(|s| s.0.call_key).collect();
+    let (p, o) = (c.0.catalog.table_id("p").await.unwrap(), c.0.catalog.table_id("o").await.unwrap());
+    let mut stale: Vec<_> = lease.state.stale.iter().map(|s| (s.1.call_key, Some(s.0))).collect();
     stale.sort();
-    assert_eq!(stale, [Key([4; 16]), Key([5; 16])], "both members' old rows go");
+    assert_eq!(
+        stale,
+        [(Key([4; 16]), p), (Key([5; 16]), o)],
+        "both members' old rows go, each from its table"
+    );
     assert!(lease.state.chains.is_empty(), "no member resumes: {:?}", lease.state.chains);
+}
+
+#[tokio::test]
+async fn a_value_streams_lease_carries_its_stored_chain() {
+    // test_streams early_stopped_stream_hits_after_an_append: a value's call over a stream is a
+    // chain too, so its rerun decides from its links like a stream's; else it calls again.
+    use fg_logic::ir::{GraphSpec, Name, Node, OpSpec, Param, Target};
+    use fg_model::rpc::{Reply, Rpc, Submit};
+    let (c, _s) = coordinator().await;
+    let (op_key, call_key, job) = (Key([3; 16]), Key([4; 16]), fg_model::ids::JobId(1));
+    let mut g = GraphSpec::default();
+    let xs = Param::Stream { table: "t".into(), column: Some("x".into()), fields: vec![] };
+    let op = OpSpec::new("first3", op_key, "python", "m:first3");
+    let node = Node::Value { op, params: [("xs".to_owned(), xs)].into(), constants: Key::default() };
+    g.nodes.insert(Name::Value("v".into()), node);
+    g.targets.insert(Target::Value("v".into()));
+    let submit = async || {
+        let run = Rpc::Run(Box::new(Submit { ir: g.encode(), ..Default::default() }));
+        let Reply::Job(job) = c.control(run, vec![]).await.unwrap().reply else { panic!("a job") };
+        job
+    };
+    c.cancel(submit().await).await;
+    let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
+    let (kind, status, block, links, seed) = (ChainKind::Stream, ChainStatus::Returned, 1, 1, 0);
+    let chain =
+        fg_model::fleet::Chain { call_key, table_id: t, op_key, block, kind, status, links, job, seed };
+    c.0.catalog.put(&[chain]).await.unwrap();
+    let none = Key::default();
+    let link = fg_model::fleet::LinkRow {
+        call_key,
+        k: 0,
+        key: Key([5; 16]),
+        prev_state: none,
+        state: None,
+        input_digest: none,
+        read_version: c.0.catalog.head(t).await.unwrap().unwrap(),
+        read_end: String::new(),
+        reads: "[]".into(),
+        rows: "[]".into(),
+        job,
+        committed: crate::jobs::now(),
+    };
+    c.0.catalog.put(&[link]).await.unwrap();
+    let again = submit().await;
+    let fleet = c.0.fleet.lock().unwrap();
+    let lease = fleet.waiting.iter().flatten().find(|l| l.job == again).expect("a lease");
+    let starts: Vec<_> = lease.state.chains.iter().map(|s| (s.call_key, s.from)).collect();
+    assert_eq!(starts, [(call_key, 1)], "it returned and nothing it read changed: a hit");
 }

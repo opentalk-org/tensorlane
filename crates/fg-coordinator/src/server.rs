@@ -266,7 +266,9 @@ async fn publish(s: &Arc<Shared>, id: (GenId, TableId), stream: Stream) {
         let answer = pending.and_then(|p| s.publish(p).map_err(|r| r.to_string()));
         let sent = match answer {
             Ok(Answer::Queued) => Ok(()),
-            Ok(Answer::Committed(seq)) => stream.send(Msg::Ack { seq, ids: 0..0, blocks: 0..0 }).await,
+            Ok(Answer::Committed(seq)) => {
+                stream.send(Msg::Ack { seq, ids: 0..0, blocks: 0..0, siblings: vec![] }).await
+            }
             Err(why) => {
                 stream.send(Msg::Refused(Refused { seq, kind: ErrorKind::Invalid, why, cast: vec![] })).await
             }

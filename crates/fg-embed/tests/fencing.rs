@@ -165,8 +165,8 @@ async fn readdressable_consumer_is_not_fenced_and_skips_read_positions() {
     partition(&p, producer); // a per-row producer is lost; its cell runs are re-addressable
     let state = tokio::time::timeout(DEADLINE, p.wait(&job)).await.expect("the relet finishes");
     assert_eq!(state.unwrap(), JobState::Succeeded);
-    let still = leases(&p).await.into_iter().all(|l| l.2 || l.1 == generation);
-    assert!(still, "the consumer kept its generation");
+    let left = leases(&p).await;
+    assert!(left.iter().all(|l| l.2 || l.1 == generation), "the consumer kept its generation: {left:?}");
     copied_in_order(&p, 40).await;
     let zs = texts(&p, "SELECT CAST(z AS VARCHAR) FROM u").await;
     assert!(zs.len() == 40 && zs.iter().all(|z| z != "-"), "the relet filled its address deps: {zs:?}");

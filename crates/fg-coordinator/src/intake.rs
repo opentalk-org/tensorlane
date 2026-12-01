@@ -358,19 +358,6 @@ impl Intake {
             let committed = |(t, seq): (&TableId, &u64)| g.streams.get(t).map_or(0, |s| s.committed) >= *seq;
             g.in_round == 0 && g.last.as_ref().is_some_and(|last| last.iter().all(committed))
         };
-        for (id, g) in &self.gens {
-            eprintln!(
-                "PROBE gen {id:?} fenced {} in_round {} last {:?} finals {:?} streams {:?}",
-                g.fenced,
-                g.in_round,
-                g.last,
-                g.finals,
-                g.streams
-                    .iter()
-                    .map(|(t, s)| (t.0, s.committed, s.received, s.last, s.pending.len()))
-                    .collect::<Vec<_>>()
-            );
-        }
         let ids: Vec<GenId> = self.gens.iter().filter(|(_, g)| done(g)).map(|(id, _)| *id).collect();
         let close = |id: GenId, g: Gen| (id, g.job, g.streams.into_keys().collect());
         ids.into_iter().map(|id| close(id, self.gens.remove(&id).expect("listed"))).collect()

@@ -175,7 +175,7 @@ fn placement_fits() {
     // `hosts=` patterns match a node's id and host as well as its labels.
     let h =
         Hello { node: "node-b".into(), host: "box-1".into(), labels: vec!["gpu-a1".into()], ..hello_of("x") };
-    let named = offer(1 << 40, whole(&h).labels, VERSION);
+    let named = offer(1 << 40, crate::placement::whole(&h).labels, VERSION);
     for (hosts, fit) in [("node-b", true), ("box-*", true), ("gpu-a1", true), ("node-a", false)] {
         assert_eq!(fits(&named, &[w(1.0, 0.0, "", &[hosts])], Procs::One, VERSION), fit, "{hosts}");
     }

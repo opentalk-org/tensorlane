@@ -54,11 +54,14 @@ pub enum Msg {
     /// A publish part, node to coordinator; its failure records are the body.
     Part(Box<Part>),
     /// Coordinator to writer: the stream's parts up to `seq` are committed; `ids` and `blocks`
-    /// refill the gen's file-id and position blocks (empty for none).
+    /// refill the gen's file-id and position blocks (empty for none). One Ack per round and lease:
+    /// `siblings` are the lease's other streams the round committed, each up to its seq.
     Ack {
         seq: u64,
         ids: Range<u64>,
         blocks: Range<i64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        siblings: Vec<(TableId, u64)>,
     },
     Lease(Box<Lease>),
     Ended(Ended),

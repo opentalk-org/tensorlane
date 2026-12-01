@@ -152,7 +152,7 @@ pub struct LeaseState {
     /// Stored chains of its ops' names under code it no longer runs, with their rows: the lease
     /// voids those rows and records each chain emptied, so a code change replaces a stateful output.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub stale: Vec<(crate::part::ChainRecord, Vec<crate::formats::Loc>)>,
+    pub stale: Vec<(TableId, crate::part::ChainRecord, Vec<crate::formats::Loc>)>,
     /// The tables placed in a store of their own (`store=`), with its location.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stores: Vec<(TableId, String)>,

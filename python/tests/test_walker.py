@@ -134,6 +134,9 @@ def test_placement_options_stay_out_of_the_key(module):
         "def f(x):\n    return x\nasync def g(x):\n    return x\n"
     )
     key = fg.op(m.f).key(None)
+    assert fg.op(m.f, name="f").key(None) != key != fg.op(m.f, name="f2").key(None), (
+        "an explicit name is identity"
+    )
     assert fg.op(m.f, batch=fg.Batch(max_items=4, cost="x"), retries=5, timeout=9.0).key(None) == key
     assert fg.op(m.g, concurrency=4).key(None) == fg.op(m.g).key(None)
     p = fg.Project("p", None)

@@ -94,7 +94,10 @@ pub(crate) async fn follow(
     tx: mpsc::Sender<Result<Event>>,
     watch: Option<(Watch, mpsc::Receiver<Notice>)>,
 ) {
-    let all = edges.into_iter().map(|(t, cursor, edge)| forward(t, cursor, edge, tx.clone()));
+    let deletes = |t: TableId| {
+        watch.as_ref().is_some_and(|w| w.0.tables.iter().any(|w| (w.0, w.2) == (t, Reads::Deletes)))
+    };
+    let all = edges.into_iter().map(|(t, cursor, edge)| forward(t, cursor, edge, tx.clone(), deletes(t)));
     let all = futures::future::join_all(all);
     let Some((mut watch, mut notices)) = watch else { return drop(all.await) };
     let mut forwarding = std::pin::pin!(all);
@@ -128,9 +131,9 @@ pub(crate) async fn follow(
 pub(crate) struct Watch {
     store: Store,
     lease: Lease,
-    /// Each watched input: its table, the Lance version read, whether its readers take weighted
-    /// deltas, and its columns (`None`: all).
-    tables: Vec<(TableId, u64, bool, Option<BTreeSet<String>>)>,
+    /// Each watched input: its table, the Lance version read, how its readers take edits, and its
+    /// columns (`None`: all).
+    tables: Vec<(TableId, u64, Reads, Option<BTreeSet<String>>)>,
     /// The versions read, whose manifests the next diff opens (`Store::release_manifests`).
     pins: BTreeMap<TableId, fg_store::objstore::Pins>,
     /// Appended fragments read once accepted (`Notice::accepted`), skipped when they commit.
@@ -141,7 +144,7 @@ impl Watch {
     pub(crate) fn new(
         store: Store,
         lease: &Lease,
-        inputs: Vec<(TableId, bool, Option<BTreeSet<String>>)>,
+        inputs: Vec<(TableId, Reads, Option<BTreeSet<String>>)>,
     ) -> Watch {
         // A table with no Lance version in the lease had no rows yet: every commit is new.
         let read = |t: TableId| lease.lance.iter().find(|l| l.0 == t).map_or(0, |l| l.1);
@@ -158,7 +161,7 @@ impl Watch {
     /// The events of the commits `n` names, per watched input.
     pub(crate) async fn edits(&mut self, n: &Notice) -> Result<Vec<Event>> {
         let mut out = vec![];
-        for (table, read, weighted, columns) in &mut self.tables {
+        for (table, read, reads, columns) in &mut self.tables {
             let t = *table;
             let state = &self.lease.state;
             let files: Vec<_> = state.files.iter().filter(|f| f.table_id == t).cloned().collect();
@@ -167,7 +170,9 @@ impl Watch {
             // An append's fragments are read while it commits: a part that read them waits for that
             // commit, and is dropped if it fails (`Notice::accepted`). Weighted readers wait for it.
             let at = ((*read > 0).then_some(*read), files.clone(), recipes.clone());
-            for &(f, size) in n.accepted.iter().filter(|a| a.0 == t && !*weighted).flat_map(|a| &a.1) {
+            for &(f, size) in
+                n.accepted.iter().filter(|a| a.0 == t && *reads == Reads::Plain).flat_map(|a| &a.1)
+            {
                 let Some(names) = &names else { break };
                 if let Ok(batch) =
                     fg_store::tables::accepted(&self.store, (t, f, size), at.clone(), names).await
@@ -181,9 +186,15 @@ impl Watch {
             let diff = fg_store::tables::version_diff(&self.store, t, *read, new).await?;
             let file = diff.added.first().copied().or(diff.deleted.first().map(|d| d.0.file()));
             let named: Vec<&str> = columns.iter().flatten().map(String::as_str).collect();
-            if *weighted {
+            if *reads == Reads::Weighted {
                 let delta = edits(&self.store, &version(*read), &version(new), &[], &named).await?;
                 if let (Some(batch), Some(file)) = (delta, file) {
+                    out.push(Event { table: t, msg: Msg::Rows { batch, file } });
+                }
+            } else if *reads == Reads::Deletes {
+                let old = olds(&self.store, &version(*read), &diff.deleted, &[], &named).await?;
+                if let (Some(file), Some(first)) = (file, old.first()) {
+                    let batch = concat_batches(&first.schema(), &old)?;
                     out.push(Event { table: t, msg: Msg::Rows { batch, file } });
                 }
             } else {
@@ -203,6 +214,18 @@ impl Watch {
         }
         Ok(out)
     }
+}
+
+/// How the drivers reading a followed input take its edits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Reads {
+    /// As voids of the deleted positions, then the added rows.
+    Plain,
+    /// As one weighted delta (views).
+    Weighted,
+    /// A view reading it over a column's edge: the deleted rows as −1 rows (the edge's voids carry
+    /// none); the added rows come over the edge.
+    Deletes,
 }
 
 /// A pass over one input from its start, for drivers that read it again (`iter()` per pass): its
@@ -267,9 +290,30 @@ pub(crate) async fn edits(
     columns: &[&str],
 ) -> Result<Option<RecordBatch>> {
     let diff = tables::version_diff(store, old.table, old.lance, new.lance).await?;
-    let gone: HashSet<u64> = diff.deleted.iter().map(|d| u64::from(d.0)).collect();
-    let mut from_old: Vec<FileId> =
-        diff.deleted.iter().map(|d| d.0.file()).chain(cells.iter().copied()).collect();
+    let mut parts = olds(store, old, &diff.deleted, cells, columns).await?;
+    for f in diff.added.iter().chain(cells.iter().filter(|f| !diff.added.contains(f))) {
+        for b in new.fragment(store, *f, columns).await? {
+            parts.push(weighted(
+                &b.project(&(0..b.num_columns() - 1).collect::<Vec<_>>())?,
+                &vec![1; b.num_rows()],
+            )?);
+        }
+    }
+    let Some(first) = parts.first() else { return Ok(None) };
+    let delta = consolidate(&concat_batches(&first.schema(), &parts)?)?;
+    Ok(Some(delta).filter(|d| d.num_rows() > 0))
+}
+
+/// The rows of `old` at the `deleted` addresses, and every row of its `cells` files, weighted −1.
+async fn olds(
+    store: &Store,
+    old: &Version,
+    deleted: &[(fg_model::ids::RowAddr, Pos)],
+    cells: &[FileId],
+    columns: &[&str],
+) -> Result<Vec<RecordBatch>> {
+    let gone: HashSet<u64> = deleted.iter().map(|d| u64::from(d.0)).collect();
+    let mut from_old: Vec<FileId> = deleted.iter().map(|d| d.0.file()).chain(cells.iter().copied()).collect();
     from_old.sort();
     from_old.dedup();
     let mut parts = vec![];
@@ -287,17 +331,7 @@ pub(crate) async fn edits(
             )?);
         }
     }
-    for f in diff.added.iter().chain(cells.iter().filter(|f| !diff.added.contains(f))) {
-        for b in new.fragment(store, *f, columns).await? {
-            parts.push(weighted(
-                &b.project(&(0..b.num_columns() - 1).collect::<Vec<_>>())?,
-                &vec![1; b.num_rows()],
-            )?);
-        }
-    }
-    let Some(first) = parts.first() else { return Ok(None) };
-    let delta = consolidate(&concat_batches(&first.schema(), &parts)?)?;
-    Ok(Some(delta).filter(|d| d.num_rows() > 0))
+    Ok(parts)
 }
 
 #[allow(dead_code)] // N-cell's follow feed calls it (requests/N-cell.md)

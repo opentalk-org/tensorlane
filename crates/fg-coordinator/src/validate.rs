@@ -20,6 +20,7 @@ use fg_model::wire::{Ids as IdsMsg, Part};
 use fg_model::{Error, Result};
 use fg_store::keymap::{self, Run};
 use fg_store::{catalog::Catalog, objstore::Store, tables};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Where an `_id` row is: its position (evidence; empty for a committed row) and its address.
@@ -341,7 +342,17 @@ pub fn plan(taken: &Taken, job: impl Fn(StreamId) -> JobId, hits: &Hits, stored:
         for (t, ps) in &parts {
             let committed: Vec<(JobId, &[(Key, At)])> =
                 hits.get(t).into_iter().flatten().map(|(j, ids)| (*j, &ids[..])).collect();
-            let mine: Vec<(JobId, &[(Key, At)])> = ps.iter().map(|p| (p.2, &p.3.ids[..])).collect();
+            // A row the round's parts void (a restarted call's open link) is gone before its rewrite.
+            let voids = ps.iter().flat_map(|p| &p.3.part.voids);
+            let gone: BTreeSet<(FileId, u32)> = voids.flat_map(|(f, r)| r.iter().map(|r| (*f, *r))).collect();
+            let kept = |p: &Pending| {
+                p.ids.iter().filter(|i| !gone.contains(&(i.1.1.file, i.1.1.row))).cloned().collect()
+            };
+            let live = ps
+                .iter()
+                .map(|p| if gone.is_empty() { Cow::Borrowed(&p.3.ids[..]) } else { Cow::Owned(kept(p.3)) });
+            let live: Vec<Cow<[(Key, At)]>> = live.collect();
+            let mine: Vec<(JobId, &[(Key, At)])> = ps.iter().zip(&live).map(|(p, l)| (p.2, &l[..])).collect();
             let v = ids(&committed, &mine);
             fail.extend(v.failed);
             defer.extend(v.defer.iter().map(|&k| (ps[k].0, ps[k].1)));

@@ -267,8 +267,14 @@ pub(crate) fn feed(
     let edge = |t: TableId| lease.inputs.iter().any(|i| i.table == t);
     let weighted =
         |t: TableId| drivers.iter().filter(|d| d.inputs().iter().any(|i| i.table == t)).all(|d| d.weighted());
-    let watched =
-        inputs.iter().filter(|i| !edge(i.table)).map(|i| (i.table, weighted(i.table), i.columns.clone()));
+    // A view reading a column's edge takes the deletions from the watch: the edge's voids lack rows.
+    let reads = |i: &Input| match (edge(i.table), weighted(i.table)) {
+        (true, true) => Some(merge::Reads::Deletes),
+        (true, false) => None,
+        (false, true) => Some(merge::Reads::Weighted),
+        (false, false) => Some(merge::Reads::Plain),
+    };
+    let watched = inputs.iter().filter_map(|i| Some((i.table, reads(i)?, i.columns.clone())));
     let watch = notices.map(|n| (merge::Watch::new(store.clone(), lease, watched.collect()), n));
     let followed: Vec<TableId> = watch.iter().flat_map(|w| w.0.tables()).collect();
     let read = |i: &Input| (i.table, committed(store.clone(), lease, i, (i.table == first, gated)));

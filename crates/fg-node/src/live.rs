@@ -203,7 +203,14 @@ fn set(held: &RecordBatch, live: &RecordBatch, pairs: &[(usize, usize)]) -> Resu
 /// The live edge past the committed read: what the hold released (rows at or below `cursor`
 /// had their committed row and go no further), then its writers' events, merged, up to every
 /// writer's `Mark::End`.
-pub(crate) async fn forward(t: TableId, cursor: Option<Pos>, edge: Edge, tx: mpsc::Sender<Result<Event>>) {
+/// `drop_voids`: the follow watch sends the deleted rows instead (`merge::Reads::Deletes`).
+pub(crate) async fn forward(
+    t: TableId,
+    cursor: Option<Pos>,
+    edge: Edge,
+    tx: mpsc::Sender<Result<Event>>,
+    drop_voids: bool,
+) {
     let Edge { mut rx, mut writers, columns, pending, .. } = edge;
     writers.advanced = writers.advanced.take().max(cursor.clone());
     // Rows a writer voided since the read come again past its void, at or below the cursor too.
@@ -211,6 +218,9 @@ pub(crate) async fn forward(t: TableId, cursor: Option<Pos>, edge: Edge, tx: mps
     let mut past = |msg: Msg| -> Result<Option<Msg>> {
         if let Msg::Void(gone) = &msg {
             voided.extend(gone.iter().cloned());
+        }
+        if drop_voids && matches!(msg, Msg::Void(_)) {
+            return Ok(None);
         }
         let Some(c) = &cursor else { return Ok(Some(msg)) };
         Ok(match msg {

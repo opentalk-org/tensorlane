@@ -56,6 +56,7 @@ impl Shared {
     /// readers of its files beyond its frontier. The group, and the job's own gens under a cancel,
     /// share `why`; other readers are lost and relet.
     pub(crate) async fn fence(&self, g: GenId, why: Why) {
+        eprintln!("REQPROBE fence {g:?} {why:?}");
         let (reached, lost) = self.cascade(g, why);
         self.intake.lock().unwrap().unread(&lost); // they are fenced with the cascade
         for (h, why) in reached {
@@ -95,7 +96,6 @@ impl Shared {
     async fn fence_one(&self, g: GenId, why: Why) {
         let Some(received) = self.intake.lock().unwrap().fence(g) else { return };
         let fence = message(g, why, received);
-        eprintln!("PROBE fence {g:?} {why:?}");
         // Its in-flight steal is cancelled: an answer is ignored, and the relet takes the whole region.
         // It is never asked again: a silent node's stream would hold the ask, and the release after it.
         if let Some(Stealing::Asking(ask)) = self.fleet.lock().unwrap().stealing.insert(g, Stealing::Fenced) {
@@ -104,7 +104,8 @@ impl Shared {
         // Its readers drop its edges (core-model §3.5.5), so a partitioned zombie never holds them;
         // they and its streams are read now, before a relet may release the gen.
         let writes = self.fleet.lock().unwrap().leases.get(&g).map(|h| facts::writes(&h.lease));
-        let readers = self.readers(&writes.unwrap_or_default());
+        let writes = writes.unwrap_or_default();
+        let readers = self.fleet.lock().unwrap().readers(&writes, g, &Msg::Fence(fence.clone()));
         let streams = if why == Why::Lost { self.streams_of(g) } else { vec![] };
         if why == Why::Lost {
             let at = self.started.load(std::sync::atomic::Ordering::Relaxed);
@@ -115,12 +116,11 @@ impl Shared {
             let send = stream.send(Msg::Fence(fence.clone()));
             let _ = tokio::time::timeout(self.config.beat, send).await;
         }
-        for reader in readers {
-            let _ = tokio::time::timeout(self.config.beat, reader.send(Msg::Fence(fence.clone()))).await;
+        for (reader, msg) in readers {
+            let _ = tokio::time::timeout(self.config.beat, reader.send(msg)).await;
         }
-        // Sends its silent node holds (an ack, followers, a writer's end) fail now, not never.
         for s in streams {
-            s.fail("its generation is fenced").await;
+            s.fail("its generation is fenced").await; // a send its silent node holds fails now, not never
         }
         self.notify(Notice { fences: vec![fence], ..Notice::default() });
     }
@@ -162,7 +162,14 @@ impl Shared {
             };
             let open = |j: &JobId| self.runs.lock().unwrap().get_mut(j).map(|r| r.open += 1).is_some();
             let Some(job) = job.filter(open) else { continue };
-            let Some(lease) = lease else { continue };
+            let Some(mut lease) = lease else { continue };
+            // A live input none of its job's leases writes any more is read whole from the store: its
+            // writers ended, and every part of theirs committed before they were released.
+            lease.inputs.retain(|i| {
+                let fleet = self.fleet.lock().unwrap();
+                let mut all = fleet.leases.values().map(|h| &h.lease).chain(fleet.waiting.iter().flatten());
+                all.any(|l| l.job == lease.job && facts::writes(l).contains(&i.table))
+            });
             match self.relet(lease).await {
                 Ok(new) => fresh.push((g, new)),
                 Err(e) => self.fail(job, format!("relet of gen {}: {e}", g.0)).await,
@@ -185,13 +192,6 @@ impl Shared {
     /// `old`'s work under a new gen at the current heads, its intake open, ready to grant.
     pub(crate) async fn relet(&self, old: Lease) -> Result<Lease> {
         let mut lease = old;
-        // A live input none of its job's leases writes any more is read whole from the store: its
-        // writers ended, and every part of theirs committed before they were released.
-        lease.inputs.retain(|i| {
-            let fleet = self.fleet.lock().unwrap();
-            let mut leases = fleet.leases.values().map(|h| &h.lease).chain(fleet.waiting.iter().flatten());
-            leases.any(|l| l.job == lease.job && facts::writes(l).contains(&i.table))
-        });
         let ids = self.regen(&mut lease).await?;
         for (_, t, v) in &mut lease.heads {
             *v = self.catalog.head(*t).await?;

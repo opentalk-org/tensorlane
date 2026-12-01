@@ -104,9 +104,14 @@ pub struct VersionDiff {
     pub moved: Vec<(FileId, String)>,
 }
 
+/// `from` 0: the table had no version yet, so every fragment of `to` is added.
 pub async fn version_diff(store: &Store, t: TableId, from: u64, to: u64) -> Result<VersionDiff> {
-    let (old, new) = futures::try_join!(store.dataset(t, from), store.dataset(t, to))?;
     let ids = |ds: &lance::Dataset| ds.fragments().iter().map(|f| f.id).collect::<Vec<_>>();
+    if from == 0 {
+        let added = ids(&store.dataset(t, to).await?).into_iter().map(FileId).collect();
+        return Ok(VersionDiff { added, ..Default::default() });
+    }
+    let (old, new) = futures::try_join!(store.dataset(t, from), store.dataset(t, to))?;
     let (before, now) = (ids(&old), ids(&new));
     let added = now.iter().filter(|f| !before.contains(f)).map(|f| FileId(*f)).collect();
     let deleted = |dv: Option<Arc<DeletionVector>>| {

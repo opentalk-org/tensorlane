@@ -20,7 +20,7 @@ use futures::future::BoxFuture;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::Instant;
@@ -69,6 +69,8 @@ pub struct Outbox {
     state: Mutex<State>,
     acked: Notify,
     ids: Arc<(Mutex<VecDeque<Range<u64>>>, Notify)>,
+    /// The gen's streams by table, so an ack on one applies the seqs it names for the others.
+    siblings: Arc<Mutex<BTreeMap<TableId, Weak<Outbox>>>>,
 }
 
 #[derive(Default)]
@@ -98,13 +100,26 @@ impl Drop for Wait<'_> {
 impl Outbox {
     pub fn new(window: Window, ids: Range<u64>) -> Arc<Outbox> {
         let ids = Arc::new((Mutex::new(VecDeque::from([ids])), Notify::new()));
-        Arc::new(Outbox { window, state: Mutex::default(), acked: Notify::new(), ids })
+        let (state, siblings) = Default::default();
+        Arc::new(Outbox { window, state, acked: Notify::new(), ids, siblings })
     }
 
     /// The outbox of another stream of the same gen: its own acks, the same file ids.
     pub fn sibling(&self) -> Arc<Outbox> {
-        let (window, ids) = (self.window.clone(), self.ids.clone());
-        Arc::new(Outbox { window, state: Mutex::default(), acked: Notify::new(), ids })
+        let (window, ids, siblings) = (self.window.clone(), self.ids.clone(), self.siblings.clone());
+        Arc::new(Outbox { window, state: Mutex::default(), acked: Notify::new(), ids, siblings })
+    }
+
+    /// This outbox is table `t`'s stream: acks on the gen's other streams can name it.
+    pub fn join(self: &Arc<Self>, t: TableId) {
+        self.siblings.lock().unwrap().insert(t, Arc::downgrade(self));
+    }
+
+    /// An ack named other streams of the gen, each committed up to its seq.
+    pub fn siblings_acked(&self, seqs: &[(TableId, u64)]) {
+        let siblings = self.siblings.lock().unwrap();
+        let found = seqs.iter().filter_map(|(t, s)| Some((siblings.get(t)?.upgrade()?, *s)));
+        found.for_each(|(o, seq)| o.ack(seq, 0..0));
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -162,10 +177,7 @@ impl Outbox {
 
     /// When the next part wants its round.
     pub fn round(&self) -> Round {
-        match self.state().full {
-            true => Round::Now,
-            false => Round::Interval,
-        }
+        if self.state().full { Round::Now } else { Round::Interval }
     }
 
     /// Part `seq` was sent holding `held`.

@@ -130,5 +130,8 @@ fn a_calls_failure_row_names_its_op() -> Result<()> {
         (text("op"), text("error_type"), text("message")),
         ("explode".into(), "KeyError".into(), "'x'".into())
     );
+    let oom = error_row("k", "oom", &Error::Oom("too big".into()))?; // twice in one link
+    let text = |c: &str| array_value_to_string(oom.column_by_name(c).unwrap(), 0).unwrap();
+    assert_eq!((text("error_type"), text("message")), ("MemoryError".into(), "too big".into()));
     Ok(())
 }

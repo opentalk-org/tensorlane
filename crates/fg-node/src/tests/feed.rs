@@ -369,7 +369,8 @@ async fn a_followed_append_is_read_once_when_accepted_and_skipped_at_its_commit(
     let lance = async || catalog.head_row(t).await.unwrap().map_or(0, |h| h.lance);
     lease.lance = vec![(t, lance().await)];
     let names: std::collections::BTreeSet<String> = ["_id", "_pos", "x"].map(String::from).into();
-    let watch = || merge::Watch::new(store.clone(), &lease, vec![(t, false, Some(names.clone()))]);
+    let watch =
+        || merge::Watch::new(store.clone(), &lease, vec![(t, merge::Reads::Plain, Some(names.clone()))]);
     let (mut early, mut late) = (watch(), watch());
     let c = with_x(&["c"], &[3], vec![Some(7)]);
     let f = fg_store::tables::write_fragment(&store, t, FileId(40), &c).await.unwrap();

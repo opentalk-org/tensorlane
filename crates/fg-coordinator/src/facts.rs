@@ -203,13 +203,9 @@ pub async fn lance(
     Ok(out)
 }
 
-/// The op keys of the columns and rows a lease writes: cell runs and stored chains are found by op key.
+/// The op keys of the columns, rows and values a lease computes: cell runs and chains are found by them.
 pub fn op_keys(graph: &GraphSpec, names: &[Name]) -> Vec<Key> {
-    let op = |n: &Name| match graph.nodes.get(n)? {
-        Node::Column { op, .. } | Node::Rows { op, .. } => Some(op.op_key),
-        _ => None,
-    };
-    names.iter().filter_map(op).collect()
+    names.iter().filter_map(|n| crate::options::op_of(graph, n)).map(|o| o.op_key).collect()
 }
 
 /// Whether every live fragment of a table has coverage of each `(column, recipe key)`, computed

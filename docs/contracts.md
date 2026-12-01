@@ -616,7 +616,7 @@ Native code raises `fieldgraph.project.RecipeConflict`, `VersionGone` and `Permi
 | Key | first 16 B of BLAKE3(tag, parts), each framed u32 LE len | `ids.rs`, `walker.derive` | `keys.jsonl` | have |
 | Domains | `fg-op`, `fg-cell`, `fg-id`, `fg-stamp`; + `fg-link`, `fg-input`, `fg-index` | `ids.rs` | `keys.jsonl` | have / add M3 |
 | `op_key` | derive(Op, [code digest, lock bytes, shape bytes]) | `keys.rs`, `walker.op_key` | `keys.jsonl` | have |
-| shape bytes | `[class ]row\|expand[ key=K][ stream=a,b][ resume=r]`, + ` by=<col>` **K18** (by changes results) | `bind.py` | `test_bind.py` | have / add M4 |
+| shape bytes | `[class ]row\|expand[ key=K][ stream=a,b][ resume=r]`, + ` by=<col>` **K18** (by changes results), + ` name=<name>` for an explicit `name=` (an op's identity in `fg.ops`; `name=None` is the qualname the code walk covers), so two named ops of one function are two calls with their own seeds | `bind.py` | `test_walker.py`, `keys.jsonl` | have / add M4 / add M3 |
 | lock bytes | sorted `name==version\n` of reached packages, from the worker lock | `walker.lock_bytes` | `test_walker.py` | have |
 | constants | `walker.value_hash([(param, marker)…])`, domain `fg-value` | `bind.py` | `test_bind.py` | have |
 | argument hash | `value_keys` (logical value; module doc of `keys.rs`) | `keys.rs`, `codec.value_keys` | `keys.jsonl` `value` | have |

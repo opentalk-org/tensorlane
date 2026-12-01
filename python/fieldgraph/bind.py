@@ -128,7 +128,7 @@ class Op:
             _shippable(fn)
         form = ["class"] * is_class + ["expand" if yields else "row"] + [f"key={key}"] * yields
         form += [f"stream={','.join(streams)}"] * bool(streams) + [f"resume={resume}"] * (resume is not None)
-        form += [f"by={by}"] * (by is not None)
+        form += [f"by={by}"] * (by is not None) + [f"name={name}"] * (name is not None)  # identity (fg.ops)
         self.form = " ".join(form).encode()
 
     @functools.cached_property

@@ -43,6 +43,15 @@ async fn ids_come_from_the_block_and_refill_on_acks() {
     assert_eq!(next.await, FileId(7));
 }
 
+#[tokio::test]
+async fn one_ack_names_the_sibling_streams_the_round_committed() {
+    let outbox = Outbox::new(Window::new(100), 1..3);
+    let sibling = outbox.sibling();
+    sibling.join(TableId(7));
+    outbox.siblings_acked(&[(TableId(7), 3), (TableId(8), 5)]);
+    assert_eq!((sibling.acked(), outbox.acked()), (3, 0), "only the named stream's outbox");
+}
+
 type Pushing = (mpsc::Sender<Msg>, mpsc::Sender<Vec<Follower>>, mpsc::Receiver<Msg>, Stream);
 
 /// A push from gen 1 of table 2 with follower gen 7 on its edge.

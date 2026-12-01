@@ -132,9 +132,6 @@ impl Catalog {
 
     /// A new editable table; names are unique.
     pub async fn create_table(&self, name: &str) -> Result<TableId> {
-        if std::env::var_os("FG_DBG_TX").is_some() {
-            eprintln!("DBGTX create_table {}", std::any::type_name::<Self>());
-        } // DBGTMP
         if self.table_id(name).await?.is_some() {
             return Err(Error::Invalid(format!("table {name:?} exists")));
         }
@@ -148,9 +145,6 @@ impl Catalog {
 
     /// Tables `names` of `kind`, the missing ones created in one transaction.
     pub async fn tables_of(&self, names: &[&str], kind: TableKind) -> Result<Vec<TableId>> {
-        if std::env::var_os("FG_DBG_TX").is_some() {
-            eprintln!("DBGTX tables_of {}", std::any::type_name::<Self>());
-        } // DBGTMP
         let mut ids = vec![];
         for name in names {
             let sql = "SELECT * FROM tables WHERE name = $1 AND dropped IS NULL";
@@ -227,9 +221,6 @@ impl Catalog {
     /// Makes `op_key` the current recipe of `column`, reading the columns `args`. Definitions
     /// order strictly, even within one clock tick.
     pub async fn set_recipe(&self, t: TableId, column: &str, op_key: Key, args: &Args) -> Result<()> {
-        if std::env::var_os("FG_DBG_TX").is_some() {
-            eprintln!("DBGTX set_recipe {}", std::any::type_name::<Self>());
-        } // DBGTMP
         let sql = "INSERT INTO recipes (table_id, column_name, op_key, job, defined, args, recipe)
             VALUES ($1, $2, $3, NULL, $4, $5, $3) ON CONFLICT (table_id, column_name, op_key)
             DO UPDATE SET defined = excluded.defined, args = excluded.args, removed = NULL";
@@ -294,9 +285,6 @@ impl Catalog {
     /// One transaction: every head moves from its `from`, with the round's rows, or nothing
     /// changes.
     pub async fn commit(&self, round: &RoundRecord) -> Result<()> {
-        if std::env::var_os("FG_DBG_TX").is_some() {
-            eprintln!("DBGTX commit {}", std::any::type_name::<Self>());
-        } // DBGTMP
         let committed = now();
         let r = i(round.round);
         on!(self, p => {
@@ -361,9 +349,6 @@ impl Catalog {
 
     /// Fails every queued or running job: its run ended with the process that hosted it.
     pub async fn fail_unfinished(&self) -> Result<()> {
-        if std::env::var_os("FG_DBG_TX").is_some() {
-            eprintln!("DBGTX fail_unfinished {}", std::any::type_name::<Self>());
-        } // DBGTMP
         let sql = "UPDATE jobs SET status = 'failed', finished = $1 WHERE status IN ('queued', 'running')";
         on!(self, p => query(sql).bind(now()).execute(p).await.map(drop)).ctx("catalog")
     }
@@ -371,9 +356,6 @@ impl Catalog {
     /// Reserves the next `n` values of counter `name`, which starts at 1: the reservation is
     /// durable before it returns, so no value is handed out twice.
     pub async fn reserve(&self, name: &str, n: u64) -> Result<std::ops::Range<u64>> {
-        if std::env::var_os("FG_DBG_TX").is_some() {
-            eprintln!("DBGTX reserve {}", std::any::type_name::<Self>());
-        } // DBGTMP
         let (end,) = on!(self, p => query_as::<_, (i64,)>(COUNTER).bind(name).bind(i(n)).fetch_one(p).await)
             .ctx("catalog")?;
         let end = end as u64;
@@ -382,9 +364,6 @@ impl Catalog {
 
     /// `reserve` of several counters in one transaction, in the order given.
     pub async fn reserve_many(&self, counters: &[(String, u64)]) -> Result<Vec<std::ops::Range<u64>>> {
-        if std::env::var_os("FG_DBG_TX").is_some() {
-            eprintln!("DBGTX reserve_many {}", std::any::type_name::<Self>());
-        } // DBGTMP
         on!(self, p => {
             let mut tx = p.begin().await.ctx("catalog")?;
             let mut out = vec![];
@@ -405,9 +384,6 @@ impl Catalog {
 
     /// Drops coverage of `column` (its recipe changed or the column was dropped).
     pub async fn drop_coverage(&self, t: TableId, column: &str) -> Result<()> {
-        if std::env::var_os("FG_DBG_TX").is_some() {
-            eprintln!("DBGTX drop_coverage {}", std::any::type_name::<Self>());
-        } // DBGTMP
         let sql = "DELETE FROM coverage WHERE table_id = $1 AND column_name = $2";
         on!(self, p => query(sql).bind(t).bind(column).execute(p).await.map(drop)).ctx("catalog")
     }

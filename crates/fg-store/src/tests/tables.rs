@@ -96,6 +96,8 @@ async fn version_diff_deletes_carry_address_and_position() -> Result<()> {
     let e = Env::new().await;
     e.put(16, &["a", "b", "c"], &[&[1, 0], &[1, 1], &[1, 2]]).await?;
     let from = e.2.head(e.3).await?.unwrap();
+    let first = version_diff(&e.1, e.3, 0, from).await?; // 0: the table had no version yet
+    assert_eq!((first.deleted, first.added), (vec![], vec![FileId(16)]));
     let at = |offset| RowAddr::new(FileId(16), offset);
     e.commit(vec![], vec![at(2), at(0)]).await?;
     let to = e.2.head(e.3).await?.unwrap();

@@ -168,7 +168,7 @@ pub(crate) fn logs(lines: Vec<crate::tmpdir::OpLine>, dropped: u64) -> Result<Op
 /// The failure record of call `id` of op `op` (also its `column`): the error's type, message and
 /// traceback.
 pub(crate) fn error_row(id: &str, op: &str, e: &Error) -> Result<RecordBatch> {
-    let text = e.to_string();
+    let text = if let Error::Oom(m) = e { format!("MemoryError\n{m}") } else { e.to_string() };
     let mut text = text.splitn(3, '\n').map(str::to_owned).collect::<Vec<_>>();
     text.resize(3, String::new());
     let col = |s: &str| Arc::new(StringArray::from(vec![s])) as ArrayRef;

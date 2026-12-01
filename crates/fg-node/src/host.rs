@@ -279,10 +279,6 @@ async fn lease(
     let _pins = node.store.pin_manifests(&lease.lance);
     drop(fg_store::tables::hold_manifests(&node.store, &lease.state.manifests).await); // else it GETs them
     let generation = lease.generation;
-    eprintln!(
-        "PROBE node got lease {generation:?} inputs {:?}",
-        lease.inputs.iter().map(|i| (i.table, i.producers.clone())).collect::<Vec<_>>()
-    );
     let (input, events) = mpsc::channel(QUEUE);
     let live = (!lease.inputs.is_empty() || crate::ranks::dealt(&lease)).then_some(input);
     host.gens.lock().unwrap().insert(generation, live.clone());
@@ -298,7 +294,6 @@ async fn lease(
         },
         () = listen(&stream, (generation, live), notices, (control, answers)) => None,
     };
-    eprintln!("PROBE node run of {generation:?} returned {:?}", outcome.as_ref().map(|o| &o.1));
     host.gens.lock().unwrap().remove(&generation);
     host.actors.close(generation);
     if let Some((last, outcome)) = outcome {

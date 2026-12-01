@@ -262,7 +262,6 @@ impl Node {
         sink.supersede(&lease.state.stale);
         let control = tokio::spawn(answer(control, at.0, queue, replies, (followers, notices)));
         let done = drive(drivers, feed, sink, (&outbox, self.deadline)).await;
-        eprintln!("PROBE node {:?} drive done ok {}", at.0, done.is_ok());
         control.abort();
         for push in pushes {
             drop(push.await);
@@ -350,10 +349,7 @@ async fn stages(
             }
         }
     }
-    eprintln!("PROBE stages {:?} settling", sink.out.0);
-    let r = sink.settle_all().await;
-    eprintln!("PROBE stages {:?} settled {}", sink.out.0, r.is_ok());
-    r
+    sink.settle_all().await
 }
 
 pub(crate) use crate::sink::Sink;

@@ -33,7 +33,7 @@ pub(crate) async fn stale(
     s: &Shared,
     lease: &Lease,
     op_keys: &[Key],
-) -> Result<Vec<(ChainRecord, Vec<Loc>)>> {
+) -> Result<Vec<(TableId, ChainRecord, Vec<Loc>)>> {
     let ids = crate::facts::writes(lease).iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(", ");
     if op_keys.is_empty() || lease.region.rank.is_some_and(|r| r.0 > 0) {
         return Ok(vec![]);
@@ -58,7 +58,13 @@ pub(crate) async fn stale(
     let mut out = vec![];
     let all = s.catalog.rows::<Chain>(q(format!("table_id IN ({ids}) AND links > 0"), vec![])).await?;
     let reset = crate::facts::writes(lease).len() > 1 && all.iter().any(|c| old(&c.op_key));
-    for c in all.into_iter().filter(|c| old(&c.op_key) || reset && current.contains(&c.op_key)) {
+    // A chain run under another `limit=` read another input: no link of it holds, not even by cutoff.
+    let mut limits = std::collections::BTreeMap::new();
+    for c in all.iter().filter(|c| current.contains(&c.op_key)) {
+        limits.insert(c.job, limit(&s.catalog, c.job).await?);
+    }
+    let resets = |c: &Chain| current.contains(&c.op_key) && (reset || limits[&c.job] != lease.options.limit);
+    for c in all.into_iter().filter(|c| old(&c.op_key) || resets(c)) {
         let links =
             s.catalog.rows::<LinkRow>(q("call_key = ?".into(), vec![c.call_key.to_string().into()])).await?;
         let mut rows = vec![];
@@ -69,7 +75,7 @@ pub(crate) async fn stale(
         }
         let (call_key, op_key, block, kind, status) = (c.call_key, c.op_key, c.block, c.kind, c.status);
         let seed = c.seed as u64;
-        out.push((ChainRecord { call_key, op_key, block, kind, status, links: 0, seed }, rows));
+        out.push((c.table_id, ChainRecord { call_key, op_key, block, kind, status, links: 0, seed }, rows));
     }
     Ok(out)
 }
@@ -88,7 +94,7 @@ pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result
     let chains = s.catalog.rows::<Chain>(by_table(format!("table_id IN ({ids})"), "call_key")).await?;
     // A kept key's chain continues under the key that keeps it (`keep=`).
     let kept: Vec<Key> = lease.state.keeps.iter().flat_map(|k| k.1.iter().copied()).collect();
-    let stale = |c: &Chain| lease.state.stale.iter().any(|s| s.0.call_key == c.call_key);
+    let stale = |c: &Chain| lease.state.stale.iter().any(|s| s.1.call_key == c.call_key);
     let ours = |c: &Chain| (op_keys.contains(&c.op_key) || kept.contains(&c.op_key)) && !stale(c);
     let chains: Vec<Chain> = chains.into_iter().filter(ours).collect();
     if chains.is_empty() {
@@ -100,18 +106,13 @@ pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result
         Work::Graph(ir) => LeaseIr::decode(ir)?,
         Work::System(_) => return Ok(vec![]),
     };
-    let (mut out, mut limits) = (vec![], std::collections::BTreeMap::new());
+    let mut out = vec![];
     for c in chains {
-        if let std::collections::btree_map::Entry::Vacant(e) = limits.entry(c.job) {
-            e.insert(limit(&s.catalog, c.job).await?);
-        }
         let split = links.partition_point(|l| l.call_key <= c.call_key);
         let mine = links.drain(..split).filter(|l| l.call_key == c.call_key).map(crate::chains::record);
         let mine: Vec<LinkRecord> = mine.collect::<Result<_>>()?;
         let read = mine.last().map_or(0, |l| l.read_version);
-        // A chain run under another `limit=` read another input: it restarts at link 0.
         let changes = match c.kind {
-            _ if limits[&c.job] != lease.options.limit => None,
             ChainKind::Source => Some(vec![]),
             _ => changes(s, lease, &streams(&ir, lease, c.op_key), read).await?,
         };

@@ -205,7 +205,7 @@ async fn a_checkpoint_publishes_before_its_put_lands() {
     let (new, span) = (one.packs[0].id, packed.lock().unwrap()[&hash].0);
     assert_eq!((one.seq, two.seq, one.pending.len(), span.pack, new != pack), (1, 2, 0, new, true));
     assert_eq!(&fg_store::blobs::read(&store, span, 0..9).await.unwrap()[..], b"state");
-    stream.send(Msg::Ack { seq: 2, ids: 0..0, blocks: 0..0 }).await.unwrap();
+    stream.send(Msg::Ack { seq: 2, ids: 0..0, blocks: 0..0, siblings: vec![] }).await.unwrap();
     settled.await.unwrap().unwrap();
 }
 
@@ -374,7 +374,7 @@ async fn a_lease_writing_two_tables_routes_rows_and_publishes_their_parts_togeth
                 if !files.is_empty() {
                     parts.lock().unwrap().push((p.table, files, p.deps.clone()));
                 }
-                drop(s.send(Msg::Ack { seq: p.seq, ids: 0..0, blocks: 0..0 }).await);
+                drop(s.send(Msg::Ack { seq: p.seq, ids: 0..0, blocks: 0..0, siblings: vec![] }).await);
             }
         });
     }
