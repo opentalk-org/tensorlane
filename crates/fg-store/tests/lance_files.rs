@@ -97,7 +97,7 @@ async fn index_runs_answer_eq_and_in() -> fg_model::Result<()> {
         let (ids, x): (ArrayRef, ArrayRef) =
             (Arc::new(StringArray::from(ids.to_vec())), Arc::new(Int64Array::from(x)));
         let rows = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos), ("x", x)]).unwrap();
-        tables::write_indexed(&e.store, t, FileId(id), &rows, index)
+        tables::write_indexed(&e.store, t, FileId(id), &rows, (index, &[]))
     };
     let indexed = rows(16, &["a", "b", "c", "d"], vec![5, 7, 5, 9], &["x".into()]).await?;
     let plain = rows(17, &["e", "f"], vec![5, 6], &[]).await?; // written before `index=`: scanned whole

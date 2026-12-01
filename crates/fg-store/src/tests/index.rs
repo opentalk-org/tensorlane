@@ -26,7 +26,7 @@ async fn a_run_finds_the_rows_of_each_value() -> Result<()> {
     let s = TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url)?;
     let col = Int64Array::from(vec![Some(5), Some(7), Some(5), None, Some(9), Some(5)]);
-    let (tail, start) = encode(&col, FileId(3))?;
+    let (tail, start) = encode(&[(&col, &[0, 1, 2, 3, 4, 5])], FileId(3))?;
     let path = Path::from("f3.lance");
     store.put(&path, [b"rows".as_slice(), &tail].concat().into()).await?;
     let run = Run { path, tail: 4 + start as u64..4 + tail.len() as u64 };

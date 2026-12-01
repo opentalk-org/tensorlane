@@ -254,7 +254,7 @@ impl Publisher {
         let (store, t, index) =
             (self.store.clone().expect("`append` keeps it"), self.table, self.index.clone());
         let put = rows.clone();
-        let write = async move { fg_store::tables::write_indexed(&store, t, id, &put, &index).await };
+        let write = async move { fg_store::tables::write_indexed(&store, t, id, &put, (&index, &[])).await };
         self.writing.push((id, tokio::spawn(async move { Ok(Entry::File(data_file(id, write.await?))) })));
         let keys = rows.column_by_name("_id").map(|c| fg_store::tables::id_keys(c)).transpose()?;
         let list = rows.column_by_name("_pos").and_then(|p| p.as_any().downcast_ref());

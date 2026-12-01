@@ -94,7 +94,8 @@ async fn a_row_the_new_key_misses_hits_the_cell_of_a_kept_key() {
     w.push(FileId(4), &[0], &kept.unwrap()[..1], &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
     let f = cellrun_io::write(&store, TableId(1), FileId(40), &run).await.unwrap();
-    (st.keys.push(old), st.cache.push(cache(f.tail.clone(), old)));
+    st.keys.push(old);
+    st.cache.push(cache(f.tail.clone(), old));
     let d = column(st, vec![worker(&Faults::default(), double).await], store);
     let done = d.compute(input, (&Default::default(), &Default::default())).await.unwrap();
     let mut w = Writer::new("y", Key([7; 16]), Default::default());

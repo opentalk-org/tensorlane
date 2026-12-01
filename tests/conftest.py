@@ -174,7 +174,9 @@ class Cluster:
 
     def create_token(self, *flags: str) -> dict:
         cmd = [FG, "token", "create", *flags, "--cluster", self.clients, "--json"]
-        out = subprocess.run(cmd, env=self.env("owner"), capture_output=True, text=True, timeout=30)
+        out = subprocess.run(
+            cmd, env=self.env("owner"), capture_output=True, text=True, timeout=30, check=False
+        )
         assert out.returncode == 0, out.stderr
         return json.loads(out.stdout)
 

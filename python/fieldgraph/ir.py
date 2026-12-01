@@ -84,9 +84,8 @@ Locks = Callable[[_Node], tuple[dict[str, str] | None, int]] | None
 class _Graph:
     def __init__(self, lock: Locks):
         self.lock, self.nodes, self.targets = lock, {}, set()
-        self.groups, self.wired, self.ops = {}, set(), {}
+        self.groups, self.wired, self.ops, self.deep = {}, set(), {}, False  # `deep`: see `column`
         self.unstored: dict[tuple[str, int], str] = {}  # (table, node id) → derived name: each is walked once
-        self.deep = False  # whether `column` adds a chain's columns deepest first
 
     def add(self, name: tuple, body: dict, groups: tuple[refs.Group, ...]) -> None:
         """A node; one an `fg.graph` defined brings its group's other members along (not run)."""

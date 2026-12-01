@@ -269,7 +269,7 @@ impl Driver for Cell {
         Box::pin(async move {
             let (shared, edge) = (self.shared(), sink.edge());
             let (routes, relay) = (&sink.internal.0, &sink.internal.1);
-            let (routes, relay) = (routes.contains(&self.table), relay.contains(&self.table));
+            let (routes, relay) = (routes.contains(&self.table), relay.contains_key(&self.table));
             shared.columns.iter().filter(|_| routes).for_each(|c| c.read_hits.store(true, Relaxed));
             match ev.msg {
                 Msg::Rows { batch, file } => {
@@ -313,7 +313,9 @@ impl Driver for Cell {
                     let (permit, tee) = (self.permit(sink).await?, routes.then(|| shared.clone()));
                     self.order.spawn(permit, async { Ok(()) }, move |()| {
                         Box::pin(async move {
-                            tee.filter(|_| matches!(msg, Msg::Void(_))).inspect(|s| s.routed(msg.clone()));
+                            // Relayed, the maker's marks reach the lease's readers from it, after its rows.
+                            let ours = relay || matches!(msg, Msg::Void(_));
+                            tee.filter(|_| ours).inspect(|s| s.routed(msg.clone()));
                             drop(edge.send(msg).await);
                             Ok(())
                         })

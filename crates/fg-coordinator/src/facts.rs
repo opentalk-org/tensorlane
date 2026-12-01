@@ -336,9 +336,10 @@ pub(crate) fn fold_loops(plan: &Plan, targets: &mut Vec<crate::jobs::Target>) {
         let tables: BTreeSet<&str> = members.iter().filter_map(Name::table).collect();
         let at: Vec<usize> =
             (0..targets.len()).filter(|&i| tables.contains(targets[i].table.as_str())).collect();
-        // The lease's table is its columns' table: its Cell driver computes on the lease's table.
-        let column = |i: &&usize| targets[**i].names.iter().any(|n| matches!(n, Name::Column { .. }));
-        at.iter().find(column).into_iter().for_each(|&i| targets.swap(at[0], i));
+        // The lease's table is the one its Cell or view driver computes on: a column's, else a view's.
+        let on = |m: fn(&Name) -> bool| at.iter().copied().find(|&i| targets[i].names.iter().any(m));
+        let first = on(|n| matches!(n, Name::Column { .. })).or_else(|| on(|n| matches!(n, Name::View(_))));
+        first.into_iter().for_each(|i| targets.swap(at[0], i));
         for &i in at.iter().skip(1).rev() {
             let mut t = targets.remove(i);
             targets[at[0]].names.append(&mut t.names);

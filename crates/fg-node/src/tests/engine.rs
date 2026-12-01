@@ -79,7 +79,7 @@ async fn start_with(stages: Vec<(Stage, Vec<Link>)>, store: Store, marks: bool) 
     let sink = Sink::new(store, p, out, Duration::from_secs(3600));
     let done = tokio::spawn(async move {
         let _node = node;
-        drive(drivers, feed, sink, (&outbox, DEADLINE)).await
+        drive(drivers, (feed, &[]), sink, (&outbox, DEADLINE)).await
     });
     (tx, rx, coordinator, done)
 }
@@ -248,7 +248,7 @@ async fn a_lease_ends_once_its_drivers_are_done_though_its_input_is_open() {
     feed.send(Ok(Event { table: TableId(1), msg: Msg::Rows { batch, file } })).await.unwrap();
     let ended = tokio::time::timeout(
         DEADLINE * 10,
-        drive(vec![Box::new(Once(false))], events, sink, (&outbox, DEADLINE)),
+        drive(vec![Box::new(Once(false))], (events, &[]), sink, (&outbox, DEADLINE)),
     );
     assert!(
         ended.await.is_ok(),

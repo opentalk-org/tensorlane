@@ -128,7 +128,7 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Lo
         }
     }
     let (mut out, mut read) = (Hits::new(), 0);
-    for (t, (probed, mut keys)) in by_table {
+    for (t, (probed, keys)) in by_table {
         let Some(head) = catalog.head(t).await? else { continue };
         let files = catalog.files(t, head).await?;
         let new = |f: &&File| (f.version > probed || owned.contains(&f.id)) && f.column_name.is_none();
@@ -136,7 +136,7 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Lo
         if newer.is_empty() {
             continue;
         }
-        (keys.sort(), keys.dedup());
+        let keys: Vec<_> = BTreeSet::from_iter(keys).into_iter().collect(); // sorted, once each
         let run = |f: &&File| Run {
             path: tables::file_path(store, t, &format!("f{}", f.id.0)),
             tail: f.tail_start..f.tail_end,

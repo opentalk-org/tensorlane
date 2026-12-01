@@ -374,7 +374,8 @@ async fn committed(
                 parts.iter().flat_map(|p| provides(&p.part).chain(landed(&p.part))).collect();
             let seq = parts.last().expect("kept parts").part.seq;
             let (ack, gen_ack) = (intake.committed(*g, *t, seq, &files), acks.entry(*g).or_default());
-            (gen_ack.0.push((*t, ack.seq)), gen_ack.1 |= ack.refill);
+            gen_ack.0.push((*t, ack.seq));
+            gen_ack.1 |= ack.refill;
             streams.push(intake.state(*g, *t));
             let Some(run) = runs.get_mut(&jobs[&(*g, *t)]) else { continue };
             run.tally(parts.iter().map(|p| &p.part), *t, &system);

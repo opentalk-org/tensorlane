@@ -77,6 +77,28 @@ def test_diagram_draws_without_running(p, tmp_path):
     assert time.monotonic() - start < 1.0
 
 
+def test_a_long_chain_checks_only_assignments_that_read_outside_it(p, tmp_path, monkeypatch):
+    checks, rt = [], p._conn._rt
+
+    class Counted:
+        def __getattr__(self, name):
+            return getattr(rt, name)
+
+        def check(self, ir):
+            checks.append(ir)
+            return rt.check(ir)
+
+    monkeypatch.setitem(vars(p._conn), "_rt", Counted())
+    big, start = p.table("big", [{"id": "0", "x": 0}]), time.monotonic()
+    prev = big.x
+    for i in range(500):
+        big[f"c{i}"] = prev = fg.op(stage, name=f"s{i}")(prev, str(tmp_path / "log"))
+    assert len(checks) == 1, "only c0 reads a column the handle does not define (big.x)"
+    assert time.monotonic() - start < 5.0  # a generous bound: each assignment is O(1), not O(chain)
+    with pytest.raises(ValueError, match="neither an input column nor computed"):
+        big["late"] = fg.op(stage, name="late")(big.missing, "log")
+
+
 def sized(x: int) -> int:
     return x
 

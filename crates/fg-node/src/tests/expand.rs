@@ -147,7 +147,7 @@ async fn partial_parent_is_not_a_hit() {
         (sink(store()).await, mpsc::channel(8));
     let rows = Msg::Rows { batch: input, file: FileId(5) };
     (events.send(Ok(Event { table: TableId(1), msg: rows })).await.unwrap(), drop(events));
-    tokio::spawn(async move { drive(drivers, feed, sink, (&outbox, Duration::from_secs(5))).await });
+    tokio::spawn(async move { drive(drivers, (feed, &[]), sink, (&outbox, Duration::from_secs(5))).await });
     let (s, mut parents, mut expanded) = (coordinator.accept().await.unwrap(), vec![], vec![]);
     let mut last = None;
     while last.is_none() {
@@ -175,7 +175,7 @@ async fn parents_stream_chunks_in_order_and_a_retry_rewrites_nothing_it_sent() {
     let rows = Msg::Rows { batch: input, file: FileId(5) };
     events.send(Ok(Event { table: TableId(1), msg: rows })).await.unwrap();
     drop(events);
-    tokio::spawn(async move { drive(drivers, feed, sink, (&outbox, Duration::from_secs(5))).await });
+    tokio::spawn(async move { drive(drivers, (feed, &[]), sink, (&outbox, Duration::from_secs(5))).await });
     let part = part(&coordinator).await;
     let rows: Vec<u64> = part.files.iter().map(|f| f.rows).collect();
     assert!(rows.len() <= 2 && rows.iter().sum::<u64>() == 3000, "fragments of CHUNK_ROWS: {rows:?}");
@@ -242,7 +242,7 @@ async fn small_parents_share_one_fragment_and_each_is_done_after_it_lands() {
         .unwrap();
     drop(events);
     let drivers: Vec<Box<dyn Driver>> = vec![Box::new(expand)];
-    tokio::spawn(async move { drive(drivers, feed, sink, (&outbox, Duration::from_secs(5))).await });
+    tokio::spawn(async move { drive(drivers, (feed, &[]), sink, (&outbox, Duration::from_secs(5))).await });
     let (s, mut files, mut done) = (coordinator.accept().await.unwrap(), vec![], 0);
     while done < 10 {
         if let Some(Msg::Part(p)) = s.recv().await.unwrap() {
@@ -285,7 +285,7 @@ async fn many_parents_share_calls_and_each_keeps_its_children_order_and_retry() 
     events.send(Ok(Event { table: TableId(1), msg: rows })).await.unwrap();
     drop(events);
     let drivers: Vec<Box<dyn Driver>> = vec![Box::new(expand)];
-    tokio::spawn(async move { drive(drivers, feed, sink, (&outbox, Duration::from_secs(5))).await });
+    tokio::spawn(async move { drive(drivers, (feed, &[]), sink, (&outbox, Duration::from_secs(5))).await });
     let (s, mut done, mut voids) = (coordinator.accept().await.unwrap(), vec![], 0);
     while done.len() < n as usize {
         let Ok(got) = tokio::time::timeout(Duration::from_secs(3), s.recv()).await else {
@@ -362,7 +362,7 @@ async fn a_slow_parent_hands_the_parents_after_it_to_calls_of_their_own() {
         .await
         .unwrap();
     let drivers: Vec<Box<dyn Driver>> = vec![Box::new(expand)];
-    tokio::spawn(async move { drive(drivers, feed, sink, (&outbox, Duration::from_secs(5))).await });
+    tokio::spawn(async move { drive(drivers, (feed, &[]), sink, (&outbox, Duration::from_secs(5))).await });
     let mut seen = seen.1;
     assert_eq!(seen.recv().await.unwrap(), [1, 2, 3], "one call for the three parents");
     let alone = tokio::time::timeout(Duration::from_secs(3), seen.recv()).await;

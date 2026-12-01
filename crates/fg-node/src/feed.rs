@@ -80,10 +80,10 @@ pub(crate) async fn deliver(
         let member = drivers[i].writes().is_some() && drivers.iter().any(|o| o.writes() == Some(ev.table));
         // A relayed table's maker hands its rows to the Cell extending it only: it sends them on.
         let ext = drivers[i].emits() && drivers[i].writes().unwrap_or(sink.out.0) == ev.table;
-        let made = |f: usize| sink.internal.1.contains(&ev.table) && !reads[f].contains(&ev.table) && !ext;
+        let made = from.is_some() && sink.internal.1.get(&ev.table) == from.as_ref() && !ext;
         if match from {
             None => routed(drivers, drivers[i].as_ref(), ev.table, sink.out.0),
-            Some(f) => (member && drivers[f].writes() != Some(ev.table)) || made(f),
+            Some(f) => (member && drivers[f].writes() != Some(ev.table)) || made,
         } {
             continue;
         }
@@ -272,8 +272,8 @@ pub(crate) fn feed(
         (false, false) => Some(merge::Reads::Plain),
     };
     // Rows a lease driver makes reach its readers from it, not the watch; its committed end ends nothing.
-    let makes = |d: &Box<dyn Driver>, t| d.emits() && d.inputs().iter().all(|i| i.table != t);
-    let own = |t: TableId| drivers.iter().any(|d| d.writes().unwrap_or(lease.table) == t && makes(d, t));
+    let makes = |d: &dyn Driver, t| d.emits() && d.inputs().iter().all(|i| i.table != t);
+    let own = |t: TableId| drivers.iter().any(|d| d.writes().unwrap_or(lease.table) == t && makes(&**d, t));
     let owned: Vec<TableId> = inputs.iter().map(|i| i.table).filter(|t| own(*t)).collect();
     let watch_it = |t: TableId| lease.options.follow || lease.options.live.contains(&t); // else fixed
     let watched = inputs.iter().filter(|i| !own(i.table) && watch_it(i.table));

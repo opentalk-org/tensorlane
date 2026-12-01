@@ -319,9 +319,9 @@ pub(crate) async fn drawn(
             b.insert("state".into(), "new".into());
             continue;
         };
-        if !stored.contains_key(&t) {
+        if let std::collections::btree_map::Entry::Vacant(e) = stored.entry(t) {
             let (recipes, files) = (s.catalog.recipes(t).await?, s.catalog.files(t, head).await?);
-            stored.insert(t, (recipes, files, s.catalog.coverage(t).await?));
+            e.insert((recipes, files, s.catalog.coverage(t).await?));
         }
         let (recipes, files, coverage) = &stored[&t];
         let state = match recipes.iter().find(|r| &r.column_name == c && r.removed.is_none()) {

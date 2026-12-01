@@ -90,7 +90,7 @@ def test_set_view_applies_deletes_and_updates_as_deltas(p, tmp_path):
     t = p.table("t", nums(9))
     t["y"] = fg.op(gated)(t.x, str(gate))
     agg = p.view("agg", "SELECT g AS _id, sum(x) AS s, count(*) AS n FROM t GROUP BY g")
-    job = p.run(t.y, agg)
+    job = p.run(t, t.y, agg)  # listed, so the edits below are live (execution.md:17)
     t.update("r1", x=100)
     t.delete("r2")
     gate.touch()

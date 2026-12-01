@@ -15,7 +15,7 @@ pub use crate::{
 };
 use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use fg_model::formats::{self, Loc, Row};
+use fg_model::formats::{self, CellRun, Loc, Row};
 use fg_model::ids::{Domain, FileId, Key, TableId, pos_type};
 use fg_model::part::{MapKind, TailRun};
 use fg_model::record::{File, Recipe, Table, TableKind};
@@ -139,16 +139,17 @@ pub fn write_fragment(
     id: FileId,
     rows: &RecordBatch,
 ) -> impl Future<Output = Result<FileRef>> + use<> {
-    write_children(store, t, id, rows, &[], Key::default(), &[])
+    write_children(store, t, id, rows, (&[], &[]), Key::default(), &[])
 }
 
-/// `write_fragment`, with an `index:` run per column of `index` (the table's `index=`).
+/// `write_fragment`, with an `index:` run per column of `index.0` (the table's `index=`); a
+/// computed one's values are the cells of `index.1` (runs on fragment `id`).
 pub fn write_indexed(
     store: &Store,
     t: TableId,
     id: FileId,
     rows: &RecordBatch,
-    index: &[String],
+    index: (&[String], &[CellRun]),
 ) -> impl Future<Output = Result<FileRef>> + use<> {
     write_children(store, t, id, rows, index, Key::default(), &[])
 }
@@ -161,11 +162,12 @@ pub fn write_children(
     t: TableId,
     id: FileId,
     rows: &RecordBatch,
-    index: &[String],
+    (index, cells): (&[String], &[CellRun]),
     op_key: Key,
     calls: &[(Key, u32, u32)],
 ) -> impl Future<Output = Result<FileRef>> + use<> {
     let (store, rows, index) = (store.clone(), rows.clone(), index.to_vec());
+    let cells: Vec<CellRun> = cells.iter().filter(|r| index.contains(&r.column)).cloned().collect();
     let mut cache: Vec<(Key, Loc)> = calls.iter().map(|&(k, row, n)| (k, Loc { file: id, row, n })).collect();
     cache.sort_by_key(|e| e.0);
     cache.dedup_by_key(|e| e.0);
@@ -185,7 +187,13 @@ pub fn write_children(
         // Each index run: its column and its bytes in `tail`; postings come before it.
         let mut runs = vec![];
         for c in &index {
-            let (bytes, start) = crate::index::encode(column(c)?, id)?;
+            let all: Vec<u32> = (0..rows.num_rows() as u32).collect();
+            let mut parts: Vec<(&dyn Array, &[u32])> = vec![];
+            cells.iter().filter(|r| &r.column == c).for_each(|r| parts.push((r.values.as_ref(), &r.offsets)));
+            if parts.is_empty() || rows.column_by_name(c).is_some() {
+                parts.push((column(c)?.as_ref(), &all));
+            }
+            let (bytes, start) = crate::index::encode(&parts, id)?;
             runs.push((c.clone(), tail.len() + start..tail.len() + bytes.len()));
             tail.extend(bytes);
         }

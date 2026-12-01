@@ -354,7 +354,7 @@ async fn a_lease_writing_two_tables_routes_rows_and_publishes_their_parts_togeth
     sink.tables(vec![(p2, out2)], BTreeSet::from([t1]));
     let done = tokio::spawn(async move {
         let _node = node;
-        drive(drivers, feed, sink, (&outbox, DEADLINE * 10)).await
+        drive(drivers, (feed, &[]), sink, (&outbox, DEADLINE * 10)).await
     });
     // Each table's followers get its rows live, before any part is acked.
     for (t, live) in [(t1, &mut live1), (t2, &mut live2)] {

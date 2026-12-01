@@ -340,8 +340,6 @@ class Yields:
 
 def checkpoint(inbox: Inbox, row: int, state, call_key: str) -> None:
     data = state_bytes(state)
-    inbox.send(
-        {"Checkpoint": {"row": row, "read": inbox.read()}},
-        pa.record_batch({"state": pa.array([data], pa.large_binary())}),
-    )
+    batch = pa.record_batch({"state": pa.array([data], pa.large_binary())})
+    inbox.send({"Checkpoint": {"row": row, "read": inbox.read()}}, batch)
     seed_all(link_seed(call_key, data))

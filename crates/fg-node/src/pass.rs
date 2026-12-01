@@ -220,11 +220,13 @@ pub(crate) struct Feeds {
     pub(crate) lease: Arc<crate::engine::Lease>,
 }
 
+type Read = Result<Option<Msg>>;
+
 /// One call's feeds: the passes the worker opened per parameter, its pass tasks, their read errors.
 pub(crate) struct Fed {
     feeds: Arc<Feeds>,
     passes: std::sync::Mutex<(BTreeMap<String, u32>, Vec<AbortHandle>)>,
-    errors: (mpsc::Sender<Result<Option<Msg>>>, tokio::sync::Mutex<mpsc::Receiver<Result<Option<Msg>>>>),
+    errors: (mpsc::Sender<Read>, tokio::sync::Mutex<mpsc::Receiver<Read>>),
 }
 
 impl Fed {

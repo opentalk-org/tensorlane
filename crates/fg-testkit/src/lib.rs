@@ -189,6 +189,8 @@ pub struct Counts {
     pub delete: u32,
     pub head: u32,
     pub tx: u32,
+    /// Link messages between coordinator and node (Lease, Part, Ack, Notice, Fence).
+    pub m: u32,
 }
 impl Counts {
     pub fn of(log: &[Request]) -> Counts {
@@ -212,12 +214,37 @@ impl Counts {
                 "D" => &mut c.delete,
                 "H" => &mut c.head,
                 "tx" => &mut c.tx,
+                "M" => &mut c.m,
                 _ => continue,
             };
             *slot = n.parse().unwrap_or(0);
         }
         c
     }
+    /// G P H L D tx M.
+    pub fn row(&self) -> [u32; 7] {
+        [self.get, self.put, self.head, self.list, self.delete, self.tx, self.m]
+    }
+    /// The report of row `id` when a count is above its target, with each request `seen`; a row
+    /// below its target is printed.
+    pub fn over(self, id: &str, seen: &[String]) -> Option<String> {
+        let (got, want) = (self.row(), Counts::target(id).row());
+        let text = format!("{id}: G P H L D tx M {got:?}, target {want:?}");
+        if got.iter().zip(&want).any(|(g, w)| g > w) {
+            return Some(text + &seen.iter().map(|r| format!("\n      {r}")).collect::<String>());
+        }
+        (got != want).then(|| eprintln!("below target: {text}"));
+        None
+    }
+}
+
+/// The write transactions an SQLite catalog at `db` committed so far, from its WAL.
+pub fn transactions(db: &std::path::Path) -> u32 {
+    let wal = std::fs::read(db.with_extension("sqlite-wal")).unwrap_or_default();
+    let be = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap());
+    // WAL frame header: page, database size after a commit (else 0), the WAL header's salts.
+    let frames = wal.get(32..).unwrap_or_default().chunks_exact(24 + be(&wal[8..12]) as usize);
+    frames.take_while(|f| f[8..16] == wal[16..24]).filter(|f| be(&f[4..8]) != 0).count() as u32
 }
 /// A local store root (`file://` `url`) in a temp `dir` that also holds the catalog.
 pub struct TempStore {

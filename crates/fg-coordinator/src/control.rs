@@ -140,7 +140,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             let (state, error) = s.status(job, Wait::Now).await?;
             Ok(ControlAnswer { reply: Reply::Status { state, error }, rows: vec![s.status_rows(job)] })
         }
-        Rpc::Cancel { job } => done(Ok(s.stop(job, crate::jobs::Event::Cancel).await)),
+        Rpc::Cancel { job } => (s.stop(job, crate::jobs::Event::Cancel).await, reply(Reply::Done)).1,
         Rpc::Pin { job } => {
             let mut record = s.catalog.job(job).await?.ok_or_else(|| Error::NotFound(format!("{job}")))?;
             record.pinned = true;

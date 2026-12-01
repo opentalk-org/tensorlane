@@ -261,9 +261,9 @@ async fn a_code_change_in_one_loop_member_restarts_every_member() {
         c.0.catalog.put(&[link]).await.unwrap();
     }
     let changed = submit(graph(new)).await;
+    let (p, o) = (c.0.catalog.table_id("p").await.unwrap(), c.0.catalog.table_id("o").await.unwrap());
     let fleet = c.0.fleet.lock().unwrap();
     let lease = fleet.waiting.iter().flatten().find(|l| l.job == changed).expect("a lease");
-    let (p, o) = (c.0.catalog.table_id("p").await.unwrap(), c.0.catalog.table_id("o").await.unwrap());
     let mut stale: Vec<_> = lease.state.stale.iter().map(|s| (s.1.call_key, Some(s.0))).collect();
     stale.sort();
     assert_eq!(
@@ -314,7 +314,7 @@ async fn a_value_streams_lease_carries_its_stored_chain() {
         job,
         committed: crate::jobs::now(),
     };
-    c.0.catalog.put(&[link.clone()]).await.unwrap();
+    c.0.catalog.put(std::slice::from_ref(&link)).await.unwrap();
     let starts = async || {
         let job = submit().await;
         let fleet = c.0.fleet.lock().unwrap();

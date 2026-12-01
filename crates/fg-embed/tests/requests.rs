@@ -8,7 +8,7 @@ use fg_link::{Fault, Link};
 use fg_logic::ir::{BatchSpec, GraphSpec, OpSpec};
 use fg_model::{ids::Key, wire::Mark, wire::Msg, wire::Rpc};
 use fg_store::{catalog::Catalog, objstore::Store};
-use fg_testkit::{Action, Counts, Op, TempStore, eventually};
+use fg_testkit::{Action, Counts, Op, TempStore, eventually, transactions};
 use std::{sync::Arc, time::Duration};
 
 /// Serves `y = x` and exits, when re-executed as a worker.
@@ -44,33 +44,14 @@ fn graph(shape: &str) -> GraphSpec {
     }
     g
 }
-/// Requests, transactions and `M` (Link messages: Lease, Part, Ack, Notice, Fence) by kind, and
-/// each request, for the owner of a row above its target.
-type Tally = ([u32; 6], [u64; 5], Vec<String>);
-fn tally(c: Counts) -> [u32; 6] {
-    [c.get, c.put, c.head, c.list, c.delete, c.tx]
-}
-/// The state counted: store requests since the last take, catalog transactions, Link messages.
+/// Requests and transactions so far (`M` 0), each request since the last take, and Link messages
+/// (Lease, Part, Ack, Notice, Fence) by kind.
+type Tally = (Counts, [u64; 5], Vec<String>);
 fn state(s: &TempStore, db: &std::path::Path, p: &Embed) -> Tally {
     let (m, r) =
         (["Lease", "Part", "Ack", "Notice", "Fence"].map(|k| p.links().sent(k)), s.faults.take_requests());
     let seen = r.iter().map(|r| format!("{:?} {} {:?}", r.op, r.path, r.range)).collect();
-    (tally(Counts { tx: transactions(db), ..Counts::of(&r) }), m, seen)
-}
-/// The SQLite catalog's write transactions so far.
-fn transactions(db: &std::path::Path) -> u32 {
-    let wal = std::fs::read(db.with_extension("sqlite-wal")).unwrap_or_default();
-    let be = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap());
-    // WAL frame header: page, database size after a commit (else 0), the WAL header's salts.
-    let frames = wal.get(32..).unwrap_or_default().chunks_exact(24 + be(&wal[8..12]) as usize);
-    frames.take_while(|f| f[8..16] == wal[16..24]).filter(|f| be(&f[4..8]) != 0).count() as u32
-}
-/// Row `id`'s target, `M` last.
-fn target(id: &str) -> Vec<u32> {
-    let line =
-        include_str!("../../../docs/requests.md").lines().find(|l| l.starts_with(&format!("| `{id}` |")));
-    let m = line.unwrap().split('|').nth(4).unwrap().split_whitespace().find_map(|w| w.strip_prefix('M'));
-    tally(Counts::target(id)).into_iter().chain([m.map_or(0, |m| m.parse().unwrap())]).collect()
+    (Counts { tx: transactions(db), ..Counts::of(&r) }, m, seen)
 }
 const ROWS: &str = "open table.create edit.append edit.update edit.delete table.sync table.same run.submit
     run.cold run.first run.warm run.1pct run.chain job.wait job.progress sql.small sql.id get round.multi";
@@ -95,7 +76,7 @@ async fn local_requests_match_requests_md() {
         config.commit_interval = Duration::from_secs(3600);
         let (tx, p, y) = (transactions(&db), Embed::open(config).await.unwrap(), graph("y"));
         let mut opened = state(&s, &db, &p);
-        opened.0[5] -= tx;
+        opened.0.tx -= tx;
         let run = async |g| p.wait(&p.run(g).await.unwrap()).await.unwrap();
         let rpc = async |r, b| drop(p.rpc(r, b).await.unwrap());
         let define = |table: &str| Rpc::Define { table: table.into(), options: Default::default() };
@@ -111,7 +92,7 @@ async fn local_requests_match_requests_md() {
         }
         let (mut before, mut after) = (state(&s, &db, &p), None);
         match row {
-            "open" => (before, after) = ((before.0.map(|_| 0), before.1, vec![]), Some(opened)),
+            "open" => (before, after) = ((Counts::default(), before.1, vec![]), Some(opened)),
             "table.create" => rpc(define("u"), rows(0..100)).await,
             "edit.append" => rpc(append, rows(100..101)).await,
             "edit.update" => rpc(Rpc::Update { table: "t".into(), id: "k5".into() }, rows(5..6)).await,
@@ -146,15 +127,9 @@ async fn local_requests_match_requests_md() {
         }
         let (got, m, seen) = after.unwrap_or_else(|| state(&s, &db, &p));
         let kinds: Vec<u64> = m.iter().zip(before.1).map(|(a, b)| a - b).collect();
-        let mut got = [&got[..], &[kinds.iter().sum::<u64>() as u32]].concat();
-        got[5] -= before.0[5]; // requests are since the last take, transactions since the start
-        let (id, want) = (format!("{row}.local"), target(&format!("{row}.local")));
-        let text = format!("{id}: G P H L D tx M {got:?} (M {kinds:?}), target {want:?}");
-        if got.iter().zip(&want).any(|(g, w)| g > w) {
-            over.push(text + &seen.iter().map(|r| format!("\n      {r}")).collect::<String>());
-        } else if got != want {
-            eprintln!("below target: {text}");
-        }
+        // Requests are since the last take, transactions since the start.
+        let got = Counts { tx: got.tx - before.0.tx, m: kinds.iter().sum::<u64>() as u32, ..got };
+        over.extend(got.over(&format!("{row}.local"), &[&[format!("M {kinds:?}")], &seen[..]].concat()));
     }
     assert!(over.is_empty(), "rows above their requests.md target:\n{}", over.join("\n"));
 }

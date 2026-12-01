@@ -199,6 +199,7 @@ async fn a_small_file_of_known_size_is_read_whole_in_one_get() -> Result<()> {
     let all = lance_io::ReadBatchParams::RangeFull;
     assert_eq!(crate::tables::read_file(&e.1, &f.path, f.size, all).await?.num_rows(), 500);
     let gets: Vec<_> = e.0.faults.take_requests().into_iter().map(|r| r.range).collect();
-    assert_eq!(gets, [0..f.size], "Lance alone GETs the tail, then each column's pages");
+    let all = std::ops::Range { start: 0, end: f.size }; // one GET: `[0..n]` reads as a mistake to clippy
+    assert_eq!(gets, [all], "Lance alone GETs the tail, then each column's pages");
     Ok(())
 }

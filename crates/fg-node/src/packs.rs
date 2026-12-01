@@ -299,7 +299,7 @@ impl Publisher {
             let rows = crate::stored::cast_up(&mut self.types, &rows)?;
             *f = super::data_file(
                 f.id,
-                fg_store::tables::write_indexed(&store, self.table, f.id, &rows, &self.index).await?,
+                fg_store::tables::write_indexed(&store, self.table, f.id, &rows, (&self.index, &[])).await?,
             );
         }
         Ok(())

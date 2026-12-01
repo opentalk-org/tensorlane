@@ -109,7 +109,8 @@ async fn commit_registers_tail_runs() -> Result<()> {
     let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![0]), Pos(vec![1])]));
     let rows = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos)])?;
     // Fragment 16 holds the 2 children of call key(3) of op key(0): a 1→N cache run in its tail.
-    let data = crate::tables::write_children(&store, t, FileId(16), &rows, &[], key(0), &[(key(3), 0, 2)]);
+    let calls = [(key(3), 0, 2)];
+    let data = crate::tables::write_children(&store, t, FileId(16), &rows, (&[], &[]), key(0), &calls);
     let change =
         Change { table: t, files: vec![data.await?, cells(&store, t, 2).await?], deletes: vec![], job: None };
     assert!(cache_runs(&store, &catalog, &[key(0)]).await?.is_empty(), "not before the round");

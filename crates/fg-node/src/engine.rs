@@ -247,10 +247,10 @@ impl Node {
         let reads = reads.flat_map(|(i, d)| d.inputs().into_iter().map(move |r| (i, Some(r.table))));
         let by_other = |(i, t): &(usize, _)| outs.iter().enumerate().any(|(j, o)| j != *i && o == t);
         let internal = reads.filter(by_other).filter_map(|r| r.1).collect();
-        let relayed: BTreeSet<TableId> = {
-            let extends = |i: usize| outs[i].filter(|o| drivers[i].inputs().iter().any(|r| r.table == *o));
-            let made = |t: &TableId| (0..outs.len()).any(|j| outs[j] == Some(*t) && extends(j).is_none());
-            (0..drivers.len()).filter_map(extends).filter(made).collect()
+        let relayed: BTreeMap<TableId, usize> = {
+            let ext = |i: usize| outs[i].filter(|o| drivers[i].inputs().iter().any(|r| r.table == *o));
+            let maker = |t| (0..outs.len()).find(|&j| outs[j] == Some(t) && ext(j).is_none()).map(|j| (t, j));
+            (0..drivers.len()).filter_map(ext).filter_map(maker).collect()
         };
         let mut sink = Sink::new(self.store.clone(), p, rows, self.interval);
         sink.puts = self.puts.clone();
@@ -265,7 +265,7 @@ impl Node {
         sink.fragments = gated.then(|| (first, queue.clone(), None));
         sink.supersede(&lease.state.stale);
         let control = tokio::spawn(answer(control, at.0, queue, replies, (followers, notices)));
-        let done = drive(drivers, feed, sink, (&outbox, self.deadline)).await;
+        let done = drive(drivers, (feed, &lease.options.live), sink, (&outbox, self.deadline)).await;
         control.abort();
         for push in pushes {
             drop(push.await);
@@ -279,7 +279,7 @@ impl Node {
 /// is committed. It fails once a wait on the coordinator goes `stall.1` without an answer.
 pub(crate) async fn drive(
     mut drivers: Vec<Box<dyn Driver>>,
-    feed: mpsc::Receiver<Result<Event>>,
+    feed: (mpsc::Receiver<Result<Event>>, &[TableId]),
     mut sink: Sink,
     stall: (&Outbox, Duration),
 ) -> Result<Vec<(TableId, u64)>> {
@@ -292,18 +292,17 @@ pub(crate) async fn drive(
     }
 }
 
-/// A driver finishes once it is done, or once the feed closed and every other driver writing a
-/// table it reads finished (a column of a 1→N op's children waits for the expansion); a loop
-/// member reads its sibling's rows until the sibling finishes and ends them.
+/// A driver finishes once done, or once the feed closed (a reader of a live input: its inputs ended)
+/// and every other driver writing a table it reads finished (a 1→N op's children's column waits
+/// for the expansion); a loop member reads its sibling's rows until the sibling ends them.
 async fn stages(
     drivers: &mut [Box<dyn Driver>],
-    mut feed: mpsc::Receiver<Result<Event>>,
+    (mut feed, live): (mpsc::Receiver<Result<Event>>, &[TableId]),
     sink: &mut Sink,
 ) -> Result<Vec<(TableId, u64)>> {
     let mut reads: Vec<Vec<TableId>> =
         drivers.iter().map(|d| d.inputs().into_iter().map(|i| i.table).collect()).collect();
     let outs = crate::calls::outs(drivers, sink.out.0);
-    // Inputs that ended: a driver reading only those finishes once idle (`LeaseOptions::live`).
     let (mut open, mut finished, mut ends) = (true, vec![false; drivers.len()], BTreeSet::new());
     // A driver reading rows another one of the lease writes waits for it to finish.
     let waits = |i: usize, finished: &[bool], reads: &[Vec<TableId>]| {
@@ -328,7 +327,7 @@ async fn stages(
                     _ = matches!(ev.msg, Msg::Mark(fg_model::wire::Mark::End)) && ends.insert(ev.table);
                     crate::feed::starved(drivers, &reads, sink, ev.table, waiting.elapsed());
                     sink.starting = sink.started(&ev);
-                    let fed = sink.internal.1.remove(&ev.table).then_some(ev.table);
+                    let fed = sink.internal.1.remove_entry(&ev.table);
                     crate::feed::deliver(drivers, &reads, sink, (ev, None)).await?;
                     sink.internal.1.extend(fed);
                     if let Some(q) = sink.starting.take() {
@@ -347,7 +346,8 @@ async fn stages(
             }
         }
         for i in 0..drivers.len() {
-            let fed = !open || (!reads[i].is_empty() && reads[i].iter().all(|t| ends.contains(t)));
+            let livened = reads[i].iter().any(|t| live.contains(t));
+            let fed = !open || (livened && reads[i].iter().all(|t| ends.contains(t)));
             let ended = fed && drivers[i].idle() && !waits(i, &finished, &reads);
             if !finished[i] && (drivers[i].done() || ended) {
                 sink.target(drivers[i].writes());

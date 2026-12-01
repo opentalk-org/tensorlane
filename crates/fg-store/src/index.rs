@@ -87,13 +87,16 @@ pub fn index_keys(col: &dyn Array) -> Result<Vec<Option<Key>>> {
     Ok(prefixes(col)?.into_iter().zip(hashes).map(key).collect())
 }
 
-/// The tail bytes of column `col`'s run on fragment `file`: postings, then the run, which starts at
-/// the returned offset.
-pub fn encode(col: &dyn Array, file: FileId) -> Result<(Vec<u8>, usize)> {
+/// The tail bytes of a column's run on fragment `file`, from `parts` (values and the row of each;
+/// a computed column's cells per op key): postings, then the run, which starts at the returned offset.
+pub fn encode(parts: &[(&dyn Array, &[u32])], file: FileId) -> Result<(Vec<u8>, usize)> {
     let mut rows: BTreeMap<Key, Vec<u32>> = BTreeMap::new();
-    for (row, key) in (0..).zip(index_keys(col)?) {
-        key.into_iter().for_each(|k| rows.entry(k).or_default().push(row));
+    for (col, at) in parts {
+        for (row, key) in at.iter().zip(index_keys(*col)?) {
+            key.into_iter().for_each(|k| rows.entry(k).or_default().push(*row));
+        }
     }
+    rows.values_mut().for_each(|r| (r.sort(), r.dedup()).1);
     let mut postings: Vec<u8> = vec![];
     let mut entries = Vec::with_capacity(rows.len());
     for (key, rows) in &rows {

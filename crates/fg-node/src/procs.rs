@@ -105,7 +105,7 @@ impl Tag {
     /// The worker's last stderr lines, for an error message.
     pub(crate) fn tail(&self) -> String {
         let tail = Vec::from(self.out.tail.lock().unwrap().clone()).join("\n");
-        (!tail.is_empty()).then(|| format!("; its stderr ended:\n{tail}")).unwrap_or_default()
+        if tail.is_empty() { tail } else { format!("; its stderr ended:\n{tail}") }
     }
 
     /// Completes once the process exited (its pidfd turns readable), reaped or not.

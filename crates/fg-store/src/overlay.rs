@@ -115,11 +115,14 @@ impl OverlayTable {
         version: Option<u64>,
         pending: &[(String, Key)],
     ) -> Result<OverlayTable> {
-        let with = |current| crate::keep::pending(current, t, pending);
-        let Some(v) = (if version.is_some() { version } else { catalog.head(t).await? }) else {
-            let recipes = with(catalog.recipes(t).await?);
-            let (keeps, declared) =
-                (catalog.keep_map(&recipes).await?, crate::keep::declared(catalog, &recipes).await?);
+        let head = async { if version.is_some() { Ok(version) } else { catalog.head(t).await } };
+        let (version, recipes) = futures::try_join!(head, catalog.recipes(t))?;
+        let recipes = crate::keep::pending(recipes, t, pending);
+        let known = async {
+            Ok((catalog.keep_map(&recipes).await?, crate::keep::declared(catalog, &recipes).await?))
+        };
+        let Some(v) = version else {
+            let (keeps, declared) = known.await?;
             let mut empty = OverlayTable::new(store, t, None, vec![], recipes, (&keeps, &declared)).await?;
             // A writers' table shows the columns its first commit brings: its sources' (a view
             // over it plans in the run that first writes it), `_parent` and `_source`.
@@ -138,11 +141,8 @@ impl OverlayTable {
             }
             return Ok(empty);
         };
-        let ((lance, jobs), files, recipes) =
-            futures::try_join!(lance_version(catalog, t, v), catalog.files(t, v), catalog.recipes(t))?;
-        let recipes = with(recipes);
-        let (keeps, declared) =
-            (catalog.keep_map(&recipes).await?, crate::keep::declared(catalog, &recipes).await?);
+        let ((lance, jobs), files, (keeps, declared)) =
+            futures::try_join!(lance_version(catalog, t, v), catalog.files(t, v), known)?;
         Ok(OverlayTable {
             jobs,
             ..OverlayTable::new(store, t, Some(lance), files, recipes, (&keeps, &declared)).await?

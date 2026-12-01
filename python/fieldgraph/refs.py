@@ -40,18 +40,24 @@ class _Node:
     groups: tuple[Group, ...] = ()
 
 
-def _reads(node: "_Node | None", table, column: str) -> bool:
-    """Whether `node` reads `table`'s column `column`, itself or through unnamed prerequisites."""
-    stack = [] if node is None else list(node.args.values())
+def _reads(table: "Table", node: "_Node", column: str, ops: dict) -> tuple[bool, bool]:
+    """Whether `node` reads `table`'s `column` (through unnamed prerequisites too); and whether only
+    columns the handle defines (`ops` by node id; checked when named) and no clashing op name."""
+    stack, mine, local = [(v, False) for v in (node.cost, *node.args.values())], {node.op.name: node.op}, True
     while stack:
-        v = stack.pop()
+        v, named = stack.pop()
         if isinstance(v, list | tuple | dict):
-            stack.extend(v.values() if isinstance(v, dict) else v)
+            stack += [(x, named) for x in (v.values() if isinstance(v, dict) else v)]
         elif isinstance(v, Column) and v._table is table and v._name == column:
-            return True
+            return True, False
         elif isinstance(v, Column) and v._name is None and v._node is not None:
-            stack.extend(v._node.args.values())
-    return False
+            named |= id(v._node) in ops
+            stack += [(x, named) for x in (v._node.cost, *v._node.args.values())]
+            mine |= {} if named else {v._node.op.name: v._node.op}
+            local &= named or v._table is table
+        elif isinstance(v, _Ref):
+            local &= named or isinstance(v, Column) and id(v._node) in ops
+    return False, local and all(mine.get(o.name, o) is o for o in ops.values())
 
 
 def _dunder(name: str) -> None:
@@ -133,11 +139,12 @@ class Table(_Ref):
         if not isinstance(column, str) or not isinstance(value, Column):
             raise TypeError("t[name] = a Column of a row op")
         self._change()
-        named = any(c._node is value._node for c in self._columns.values())
-        if _reads(value._node, self, column):
-            raise ValueError(f"{column!r}: a column cannot be computed from itself")
         bad = not column or column.startswith("_") or value._fields or value._node is None
-        if bad or value._table is not self or named:
+        ops = {id(c._node): c._node.op for c in self._columns.values()}
+        itself, local = (False, False) if bad else _reads(self, value._node, column, ops)
+        if itself:
+            raise ValueError(f"{column!r}: a column cannot be computed from itself")
+        if bad or value._table is not self or id(value._node) in ops:
             raise ValueError(
                 f"{column!r}: name a direct row-op Column of this table, once, without a leading _"
             )
@@ -145,7 +152,8 @@ class Table(_Ref):
 
         self._columns[column] = Column(self, column, value._node)
         try:  # refused now, as a table op is (a missing input), never first at run
-            self._project._rt.check(ir.source(self._columns[column])[2])
+            if not local:  # else what it reads was checked when it was named
+                self._project._rt.check(ir.source(self._columns[column])[2])
         except BaseException:
             del self._columns[column]
             raise

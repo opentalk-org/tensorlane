@@ -80,7 +80,7 @@ impl LazyView {
             _ => None,
         };
         let mut driver = ViewDriver::new(view, self.tables.clone(), &p.spill, before);
-        driver.ordered = ordered;
+        (driver.ordered, driver.stamps) = (ordered, (p.block, 0));
         driver.alone = self.tables.is_empty().then(|| (p.ctx.clone(), p.sql.clone(), p.block));
         self.built = Some(driver);
         Ok(p.held.0)
@@ -223,12 +223,15 @@ pub(crate) struct ViewDriver {
     ordered: Option<Ordered>,
     /// A view with no live input: its SQL, run whole at its end over the fixed sides in `ctx`.
     alone: Option<(lance::deps::datafusion::prelude::SessionContext, String, i64)>,
+    /// The lease's block and the next row's index: a written row's stamp `row_stamp(block, i)`.
+    pub(crate) stamps: (i64, u64),
 }
 
 impl ViewDriver {
     pub(crate) fn new(view: View, tables: Vec<TableId>, spill: &Spill, before: Option<Before>) -> ViewDriver {
         let (written, empty) = (Keyed::new(spill, "written"), before.is_none());
-        ViewDriver { view, tables, written, placed: vec![], empty, before, ordered: None, alone: None }
+        let (ordered, alone, stamps) = (None, None, (0, 0));
+        ViewDriver { view, tables, written, placed: vec![], empty, before, ordered, alone, stamps }
     }
 
     pub(crate) async fn on(&mut self, ev: Event, sink: &mut Sink) -> Result<()> {
@@ -292,6 +295,12 @@ impl ViewDriver {
             return Ok(None);
         }
         self.once(&plus).await?;
+        // Each written row gets its stamp, as an appended row does (core-model §2 "Row stamps").
+        let i = self.stamps.1..self.stamps.1 + plus.num_rows() as u64;
+        self.stamps.1 = i.end;
+        let h = i.map(|i| fg_logic::keys::row_stamp(self.stamps.0, i).0);
+        let h = arrow_array::FixedSizeBinaryArray::try_from_iter(h)?;
+        let plus = crate::stamp::with_column(&plus, "__fg_h", Default::default(), Arc::new(h))?;
         let data: Vec<usize> =
             (0..plus.num_columns()).filter(|&i| plus.schema().field(i).name() != WEIGHT).collect();
         let mut stored = plus.project(&data)?;

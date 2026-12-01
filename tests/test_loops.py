@@ -93,6 +93,7 @@ def test_loop_closed_through_sql_by_name_has_the_same_key(p, tmp_path, store):
     q.table("policy", fg.op(trainer, resume="w")(view, log))
     q.table("samples", fg.op(actor)(q.table("policy"), log))
     ok(q.run(q.table("policy")))
+    assert ws(q, "policy") == ws(p, "policy"), "the loop through the view ran to the trainer's end"
     key = "SELECT call_key FROM fg.calls WHERE op = 'trainer' ORDER BY call_key"
     assert p.sql(key).to_pylist() == q.sql(key).to_pylist()
 

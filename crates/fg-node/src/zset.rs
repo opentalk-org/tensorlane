@@ -261,7 +261,7 @@ impl Linear {
         // Arms run one after another: in `_pos` order, as a fragment keeps (a view's rows merge).
         let pos = all.column_by_name(POS).ok_or_else(|| df("a view row with no _pos"))?;
         let keys = RowConverter::new(vec![SortField::new(pos.data_type().clone())])?
-            .convert_columns(&[pos.clone()])?;
+            .convert_columns(std::slice::from_ref(pos))?;
         let mut order: Vec<u32> = (0..all.num_rows() as u32).collect();
         order.sort_by_key(|&i| keys.row(i as usize));
         Ok(Some(take_record_batch(&all, &UInt32Array::from(order))?))

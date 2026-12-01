@@ -17,7 +17,7 @@ use fg_model::{Error, Result};
 use fg_store::keymap::Run;
 use fg_store::objstore::Store;
 use fg_store::tables::{FileKind, FileRef};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -27,10 +27,10 @@ pub(crate) struct Sink {
     pub(crate) store: Store,
     /// The publisher of the current driver's table; its siblings publish the lease's other tables.
     /// Rows of a table another driver of the lease reads (`internal.0`) go to it (`routed`); the
-    /// followers of a table a driver makes rows of and a Cell extends (`.1`) take each from the Cell
-    /// (rows the driver made; the feed's committed rows they read themselves).
+    /// readers of a table a driver (`.1`: by table) makes rows of and a Cell extends take each from the
+    /// Cell (rows the driver made; the feed's committed rows they read themselves).
     pub(crate) publisher: Publisher,
-    pub(crate) internal: (BTreeSet<TableId>, BTreeSet<TableId>),
+    pub(crate) internal: (BTreeSet<TableId>, BTreeMap<TableId, usize>),
     pub(crate) routed: VecDeque<Event>,
     /// The followers' edge of the lease's table, and of each other table it writes.
     pub(crate) out: (TableId, mpsc::Sender<Msg>),
@@ -198,7 +198,7 @@ impl Sink {
     /// Sends `msg` to the lease's readers and the followers of the current table (gone ones: fine).
     pub(crate) async fn downstream(&mut self, msg: Msg) {
         self.route(msg.clone());
-        if self.internal.1.contains(&self.publisher.table()) {
+        if self.internal.1.contains_key(&self.publisher.table()) {
             return;
         }
         let at = std::time::Instant::now();

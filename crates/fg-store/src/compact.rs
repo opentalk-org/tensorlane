@@ -140,8 +140,12 @@ async fn rewrite(
             }
         }
     }
-    let written =
-        chunks.iter().map(|(f, r)| write_indexed(store, t, *f, &data.slice(r.start, r.len()), index));
+    let on = |f: FileId| cells.iter().filter(|c| c.1.fragment == f).map(|c| c.1.clone()).collect::<Vec<_>>();
+    let ons: Vec<Vec<CellRun>> = chunks.iter().map(|(f, _)| on(*f)).collect();
+    let written = chunks
+        .iter()
+        .zip(&ons)
+        .map(|((f, r), on)| write_indexed(store, t, *f, &data.slice(r.start, r.len()), (index, on)));
     let folded = cells.iter().map(|(id, run)| cellrun_io::write(store, t, *id, run));
     let (written, folded) = futures::try_join!(try_join_all(written), try_join_all(folded))?;
     let written = written.into_iter().chain(folded).collect();
@@ -375,7 +379,7 @@ pub async fn reinsert_files(store: &Store, catalog: &Catalog, e: Reinsert) -> Re
         }
     }
     let read: Vec<(&str, CellRun)> = try_join_all(reads).await?;
-    let mut writes = vec![];
+    let mut gathered = vec![];
     for (column, mut carry) in columns {
         let runs: Vec<CellRun> = read.iter().filter(|r| r.0 == column).map(|r| r.1.clone()).collect();
         let op_key = runs.first().map(|r| r.op_key);
@@ -383,12 +387,12 @@ pub async fn reinsert_files(store: &Store, catalog: &Catalog, e: Reinsert) -> Re
         let picked = carry.iter().filter_map(|c| Some((c.to, cellrun_io::cell(&runs, c.from, op_key?)?)));
         let picked: Vec<_> = picked.collect();
         if let (Some(op_key), false) = (op_key, picked.is_empty()) {
-            let run = cellrun_io::gather(fragment, column, op_key, &runs, &picked)?;
-            let id = next()?;
-            writes.push(async move { cellrun_io::write(store, t, id, &run).await });
+            gathered.push((next()?, cellrun_io::gather(fragment, column, op_key, &runs, &picked)?));
         }
     }
-    let (data, runs) =
-        futures::try_join!(write_indexed(store, t, fragment, &e.rows, &e.index), try_join_all(writes))?;
+    let writes = gathered.iter().map(|(id, run)| cellrun_io::write(store, t, *id, run));
+    let cells: Vec<CellRun> = gathered.iter().map(|g| g.1.clone()).collect();
+    let data = write_indexed(store, t, fragment, &e.rows, (&e.index, &cells));
+    let (data, runs) = futures::try_join!(data, try_join_all(writes))?;
     Ok(std::iter::once(data).chain(runs).collect())
 }
