@@ -212,10 +212,11 @@ def _dumps(values) -> bytes:
     return dump(values) if found else data
 
 
-def git_state() -> tuple[str | None, str | None]:
-    """The working directory's Git commit, and a hash of what is uncommitted (diff against HEAD
-    plus untracked files' names and contents; None when clean). Outside a repository: None, None.
-    Its four git calls run at once: a run waits for one, not four in a row."""
+def git_state() -> Callable[[], tuple[str | None, str | None]]:
+    """Starts the four git calls at once and returns what collects their answer: the working
+    directory's Git commit, and a hash of what is uncommitted (diff against HEAD plus untracked
+    files' names and contents; None when clean). Outside a repository: None, None. A run builds
+    its graph and bundle while they run."""
     calls = ["rev-parse HEAD", "status --porcelain --untracked-files=all", "diff HEAD --binary"]
     calls.append("ls-files -z --others --exclude-standard")
     try:
@@ -224,7 +225,11 @@ def git_state() -> tuple[str | None, str | None]:
             for c in calls
         ]
     except OSError:
-        return None, None
+        return lambda: (None, None)
+    return lambda: _git_answer(procs)
+
+
+def _git_answer(procs: list[subprocess.Popen]) -> tuple[str | None, str | None]:
     commit, status, diff, others = (p.communicate()[0] for p in procs)
     if any(p.returncode for p in procs):
         return None, None

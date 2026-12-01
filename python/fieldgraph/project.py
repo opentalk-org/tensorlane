@@ -210,12 +210,13 @@ class Project:
         options = {"follow": follow, "slices": slices, "keep": [o.name for o in keep], "limit": limit}
         options |= {"name": name, "refresh": [] if sliced else [o.name for o in refresh]}
         meta = {"targets": [repr(t) for t in targets], "client_host": socket.gethostname()}
+        git = blob.git_state()  # its processes run while the graph and bundle build
         graph = ir.graph_ir([*targets, *self._yields(targets)], self._conn._lock, ops := [])
         blobs = dict([blob.bundle([o for o, _ in ops])]) if ops else {}  # SQL runs ship no code
         try:
             meta["bundle"] = next(iter(blobs), None)
             meta["ops"] = list({(key, o.name): _op_row(o, key) for o, key in ops}.values())
-            meta["git_commit"], meta["git_dirty_hash"] = blob.git_state()
+            meta["git_commit"], meta["git_dirty_hash"] = git()
             for node, _ in json.loads(graph)["nodes"]:  # what this run submits is no longer pending
                 col = node.get("Column", {})
                 t = self._tables.get(col.get("table"))
