@@ -221,6 +221,15 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         true => Ok(BTreeMap::new()),
         false => commit_parts(s, &kept, &jobs, &plan.deletes, &held).await,
     };
+    for (job, t, f) in &plan.widen {
+        let ids = async { s.blocks.files(tables::widen_ids(&s.catalog, *t).await?).await };
+        let widened =
+            async { tables::widen(&s.store, &s.catalog, *t, f.name(), f.data_type(), ids.await?).await };
+        s.facts.forget(*t);
+        if let Err(e) = widened.await {
+            s.fail(*job, format!("widen {}: {e}", f.name())).await;
+        }
+    }
     drop(guards);
     {
         let mut flight = s.flight.lock().unwrap();

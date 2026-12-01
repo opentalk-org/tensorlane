@@ -269,7 +269,7 @@ impl Shared {
         defs.iter_mut().for_each(|w| w.count = workers.unwrap_or(w.count));
         if only_errors || filter.is_some() {
             let graph = fg_logic::ir::GraphSpec::decode(ir.as_bytes())?;
-            let ops = graph.nodes.values().filter_map(|n| Some(crate::facts::op_spec(n)?.name.clone()));
+            let ops = graph.nodes.values().filter_map(|n| Some(crate::op_spec(n)?.name.clone()));
             let ops: std::collections::BTreeSet<String> = ops.collect(); // sorted, each once
             let more = filter.map(|f| format!(" AND ({f})")).unwrap_or_default();
             let slice = |op: String| {

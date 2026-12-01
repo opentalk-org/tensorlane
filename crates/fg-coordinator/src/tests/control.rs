@@ -2,7 +2,8 @@ use super::*;
 use crate::admin::retention;
 use crate::leases::tests::{coordinator, run};
 use fg_link::{Carrier, Faults, pair};
-use fg_model::ids::FileId;
+use fg_logic::ir::{GraphSpec, OpSpec};
+use fg_model::ids::{FileId, Key};
 use fg_model::record::{Coverage, File, VersionKind};
 use fg_model::wire::{ErrorKind, Mark, Msg, Subscribe};
 use fg_model::{fleet::Token, record::Query, rpc::TokenKind};
@@ -16,7 +17,7 @@ async fn cover(s: &Shared) {
     s.facts.columns(&ctx, t, "t", Some(v)).await.unwrap();
     let first = s.catalog.files(t, v).await.unwrap().remove(0);
     let fragment = first.id;
-    let (column_name, op_key) = ("y".to_owned(), fg_model::ids::Key([7; 16]));
+    let (column_name, op_key) = ("y".to_owned(), Key([7; 16]));
     let (column, key) = (Some(column_name.clone()), Some(op_key));
     let (id, version, files_read) = (FileId(900), v + 1, format!("f{}", fragment.0));
     let file = File { id, column_name: column, op_key: key, version, retired: None, ..first };
@@ -78,10 +79,10 @@ async fn warm_rerun_makes_no_lease_and_no_store_request() {
     );
     assert!(r.targets.contains("t.y") && r.inputs.contains("\"t\"") && r.ir.is_some(), "{r:?}");
     // The same op under other constants is another recipe: the coverage does not hold for it.
-    let mut g = fg_logic::ir::GraphSpec::default();
-    g.column("t", "y", &fg_logic::ir::OpSpec::new("f", fg_model::ids::Key([7; 16]), "python", "m:f"), &["x"]);
+    let mut g = GraphSpec::default();
+    g.column("t", "y", &OpSpec::new("f", Key([7; 16]), "python", "m:f"), &["x"]);
     let Some(fg_logic::ir::Node::Column { constants, .. }) = g.nodes.values_mut().next() else { panic!() };
-    *constants = fg_model::ids::Key([1; 16]);
+    *constants = Key([1; 16]);
     let submit = fg_model::rpc::Submit { ir: g.encode(), ..Default::default() };
     let Reply::Job(other) = c.control(Rpc::Run(Box::new(submit)), vec![]).await.unwrap().reply else {
         panic!()
@@ -114,7 +115,7 @@ async fn warm_rerun_makes_no_lease_and_no_store_request() {
     let ok = matches!(&got[..], [r, Msg::Batch(b), Msg::Mark(Mark::End)] if *r == done && b.num_rows() == 0);
     assert!(ok, "{got:?}");
     // A handle's pending definition is a column of its query only, null until it has cells.
-    g.column("t", "z", &fg_logic::ir::OpSpec::new("g", fg_model::ids::Key([9; 16]), "python", "m:g"), &["x"]);
+    g.column("t", "z", &OpSpec::new("g", Key([9; 16]), "python", "m:g"), &["x"]);
     let query = "SELECT count(*) AS n, count(z) AS z FROM t".into();
     let got = ask(4, Rpc::Sql { query, params: "[]".into(), ir: Some(g.encode()) }).await;
     let [Msg::Reply(Reply::Done), Msg::Batch(b), Msg::Mark(Mark::End)] = &got[..] else { panic!("{got:?}") };
@@ -127,7 +128,7 @@ async fn column_and_table_renames_drops_and_deletes() {
     let (c, _store) = coordinator().await;
     let (s, t) = (&c.0, c.0.table("t").await.unwrap());
     let args = fg_model::record::Args(vec!["x".into()]);
-    s.catalog.set_recipe(t, "y", fg_model::ids::Key([7; 16]), &args).await.unwrap();
+    s.catalog.set_recipe(t, "y", Key([7; 16]), &args).await.unwrap();
     let ask = async |rpc| c.control(rpc, vec![]).await.map(|a| a.reply);
     let rename =
         |old: &str, new: &str| Rpc::RenameColumn { table: "t".into(), old: old.into(), new: new.into() };
@@ -140,7 +141,7 @@ async fn column_and_table_renames_drops_and_deletes() {
     assert!(stored.field_with_name("w").is_ok() && stored.field_with_name("x").is_err(), "{stored:?}");
     ask(Rpc::DeleteRecipe { table: "t".into(), column: "z".into() }).await.unwrap();
     assert!(s.catalog.recipes(t).await.unwrap().is_empty());
-    s.claims.lock().unwrap().insert((t, "w".into()), (JobId(9), fg_model::ids::Key([1; 16])));
+    s.claims.lock().unwrap().insert((t, "w".into()), (JobId(9), Key([1; 16])));
     let busy = ask(Rpc::Rename { old: "t".into(), new: "u".into() }).await;
     assert!(matches!(busy, Err(ControlError::Fault(Error::Conflict(_)))), "a running job writes t");
     s.claims.lock().unwrap().clear();
@@ -152,7 +153,7 @@ async fn column_and_table_renames_drops_and_deletes() {
 #[tokio::test]
 async fn drop_cache_retires_the_ops_cells_so_the_next_reader_computes() {
     let (c, _store) = coordinator().await;
-    let (s, t, key) = (&c.0, c.0.table("t").await.unwrap(), fg_model::ids::Key([7; 16]));
+    let (s, t, key) = (&c.0, c.0.table("t").await.unwrap(), Key([7; 16]));
     cover(s).await;
     let op = |op_key, name: &str| fg_model::fleet::Op {
         op_key,
@@ -167,7 +168,7 @@ async fn drop_cache_retires_the_ops_cells_so_the_next_reader_computes() {
         returns: None,
         defined: fg_model::record::Time(0),
     };
-    s.catalog.put(&[op(key, "f"), op(fg_model::ids::Key([8; 16]), "g")]).await.unwrap();
+    s.catalog.put(&[op(key, "f"), op(Key([8; 16]), "g")]).await.unwrap();
     let head = s.catalog.head(t).await.unwrap();
     let ask = async |name: &str| c.control(Rpc::Drop { name: name.into() }, vec![]).await.map(|a| a.reply);
     assert!(matches!(ask("cache:nope").await, Err(ControlError::Fault(Error::NotFound(_)))));
@@ -204,6 +205,12 @@ async fn a_client_locates_a_blob_and_reads_a_range_of_it() {
     assert!(matches!(s.recv().await.unwrap(), Some(Msg::BlobInfo(i)) if i == info));
     let Some(Msg::Batch(b)) = s.recv().await.unwrap() else { panic!("a piece") };
     assert_eq!(b.column(0).as_binary::<i32>().value(0), &bytes[2..5], "only the range");
+    assert!(matches!(s.recv().await.unwrap(), Some(Msg::Mark(Mark::End))));
+    let past = BlobGet { hash: hash.clone(), at: Some(info.at), range: bytes.len() as u64 - 2..1 << 40 };
+    s.send(Msg::BlobGet(past)).await.unwrap();
+    assert!(matches!(s.recv().await.unwrap(), Some(Msg::BlobInfo(_))));
+    let Some(Msg::Batch(b)) = s.recv().await.unwrap() else { panic!("a piece") };
+    assert_eq!(b.column(0).as_binary::<i32>().value(0), &bytes[bytes.len() - 2..], "clipped to the blob");
     assert!(matches!(s.recv().await.unwrap(), Some(Msg::Mark(Mark::End))));
     let missing = c.control(Rpc::GetBlob { hash: "00".repeat(32) }, vec![]).await;
     assert!(matches!(missing, Err(ControlError::Fault(Error::NotFound(_)))), "no pack holds it");
@@ -273,6 +280,24 @@ async fn tokens_are_checked_minted_and_revoked() {
 }
 
 #[tokio::test]
+async fn a_writer_over_a_missing_input_column_is_refused_before_its_table_exists() {
+    let (c, _store) = coordinator().await;
+    let define = |reads: &str| {
+        let (mut g, f) = (GraphSpec::default(), OpSpec::new("f", Key([7; 16]), "python", "m:f"));
+        g.column("t", "y", &f, &[reads]);
+        let (table, source, column, ir) = ("o".into(), "t".into(), Some("y".into()), g.encode());
+        Rpc::DefineWriter { table, source, column, options: Default::default(), ir }
+    };
+    let refused = c.control(define("nope"), vec![]).await.is_err();
+    assert!(
+        refused && c.0.catalog.table_id("o").await.unwrap().is_none(),
+        "t has no nope: nothing is created"
+    );
+    c.control(define("x"), vec![]).await.unwrap(); // y is defined, not yet computed: definable
+    assert!(c.0.catalog.table_id("o").await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn diagram_gc_and_retention() {
     let secs = |text| retention(text).map(|d| d.as_secs()).ok();
     assert_eq!(
@@ -280,8 +305,8 @@ async fn diagram_gc_and_retention() {
         [Some(604_800), Some(5_400), Some(0), None]
     );
     let (c, _store) = coordinator().await;
-    let mut g = fg_logic::ir::GraphSpec::default();
-    g.column("t", "y", &fg_logic::ir::OpSpec::new("f", fg_model::ids::Key([7; 16]), "python", "m:f"), &["x"]);
+    let mut g = GraphSpec::default();
+    g.column("t", "y", &OpSpec::new("f", Key([7; 16]), "python", "m:f"), &["x"]);
     let ask = async |rpc| c.control(rpc, vec![]).await.unwrap().reply;
     let Reply::Diagram(d) = ask(Rpc::Diagram { ir: g.encode() }).await else { panic!() };
     assert!(d.contains("\"t\"") || d.contains("t.y"), "{d}");
@@ -325,11 +350,7 @@ async fn retry_selection_and_doctor_checks() {
         let fleet = c.0.fleet.lock().unwrap();
         fleet.waiting.iter().flatten().find(|l| l.job == again).unwrap().options.slice.clone()
     };
-    assert_eq!(
-        slice,
-        [(fg_model::ids::Key([7; 16]), vec!["r1".to_owned()])],
-        "the job's failed rows the filter keeps"
-    );
+    assert_eq!(slice, [(Key([7; 16]), vec!["r1".to_owned()])], "the job's failed rows the filter keeps");
     let Reply::Doctor(checks) = c.control(Rpc::Doctor, vec![]).await.unwrap().reply else { panic!("checks") };
     let ok = |name: &str| checks.iter().find(|c| c.name == name).map(|c| c.ok);
     let names =

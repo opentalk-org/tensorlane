@@ -126,7 +126,7 @@ CREATE TABLE IF NOT EXISTS ops (
     doc TEXT,
     returns TEXT,
     defined BIGINT NOT NULL,
-    PRIMARY KEY (op_key)
+    PRIMARY KEY (op_key, name)
 );
 
 CREATE TABLE IF NOT EXISTS keeps (

@@ -217,7 +217,7 @@ impl Shared {
             Some(Work::Graph(ir)) => LeaseIr::decode(ir).ok()?,
             _ => return None,
         };
-        let op = |n: &Name| Some(facts::op_spec(ir.graph.nodes.get(n)?)?.name.clone());
+        let op = |n: &Name| Some(crate::op_spec(ir.graph.nodes.get(n)?)?.name.clone());
         let mut ops: std::collections::BTreeSet<String> = ir.run.iter().filter_map(op).collect();
         ops.pop_first().filter(|_| ops.is_empty())
     }

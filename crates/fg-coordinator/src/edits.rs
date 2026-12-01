@@ -26,6 +26,7 @@ use fg_store::objstore::Store;
 use fg_store::reconcile::CatalogEdit;
 use fg_store::tables::{self, Carry, Change, Reinsert};
 use lance::deps::datafusion::arrow::compute::take_record_batch;
+use lance::deps::datafusion::{arrow::util::display::array_value_to_string, common::TableReference as Named};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -173,7 +174,7 @@ pub(crate) async fn ordered(
 /// Appends `rows`; an `_id` that is stored already fails the append, naming it.
 pub async fn append(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {
     let t = editable(cx.catalog, table).await?;
-    let rows = &crate::validate::typed(cx, (t, table), &keyed(rows)?).await?;
+    let rows = &crate::edits::typed(cx, (t, table), &keyed(rows)?).await?;
     let block = cx.blocks.block(t).await?;
     let new = positioned(rows, block, 0)?;
     let old = read(cx, t, &ids(rows)?).await?;
@@ -191,7 +192,7 @@ pub async fn update(cx: &Ctx<'_>, table: &str, id: &str, row: &RecordBatch) -> R
     unreserved(&row.project(&(0..row.num_columns()).filter(|i| !own(i)).collect::<Vec<_>>())?)?;
     let old = read(cx, t, &[id]).await?;
     found(&[id.to_owned()], &old)?;
-    let row = crate::validate::typed(cx, (t, table), row).await?;
+    let row = crate::edits::typed(cx, (t, table), row).await?;
     if let (Some(a), Some(b)) = (old.column_by_name("id"), row.column_by_name("id"))
         && !same(a, 0, b, 0)
     {
@@ -296,6 +297,91 @@ impl crate::Shared {
         }
         self.end_drained().await;
     }
+}
+
+/// `rows` with each column the table stores cast to its stored type (none before its first rows). A column whose type does
+/// not widen to it (the rule job outputs follow), or widens past it (a fragment column keeps its
+/// type), fails naming the column. An all-null stored column takes the rows' type first (`retype_nulls`).
+pub(crate) async fn typed(
+    cx: &crate::edits::Ctx<'_>,
+    (t, table): (TableId, &str),
+    rows: &RecordBatch,
+) -> Result<RecordBatch> {
+    let (store, catalog) = (cx.store, cx.catalog);
+    if catalog.head(t).await?.is_none() {
+        return Ok(rows.clone());
+    }
+    let schema = async || {
+        let ctx = fg_store::sql::context(store, catalog).await?;
+        let named = if table.starts_with("fg.") { Named::from(table) } else { Named::bare(table) }; // as written
+        let provider =
+            ctx.table_provider(named).await.map_err(|e| Error::Failed(format!("table {table}: {e}")));
+        Ok::<_, Error>(provider?.schema())
+    };
+    let mut stored = schema().await?;
+    if retype_nulls(store, catalog, t, &stored, &rows.schema()).await? | widen(cx, t, &stored, rows).await? {
+        stored = schema().await?;
+    }
+    let (mut fields, mut columns) = (vec![], vec![]);
+    for (f, c) in rows.schema().fields().iter().zip(rows.columns()) {
+        let (n, t, name) = (f.name(), f.data_type(), fg_store::schema::type_name);
+        let have = match stored.field_with_name(n) {
+            Ok(have) if name(have.data_type()) != name(t) => have.data_type(),
+            _ => {
+                fields.push(f.clone());
+                columns.push(c.clone());
+                continue;
+            }
+        };
+        if fg_store::schema::widen(n, have, t).ok().as_ref() != Some(have) {
+            let value = (0..c.len()).find(|i| c.is_valid(*i)).map(|i| array_value_to_string(c, i));
+            let (have, t) = (have.to_string().to_lowercase(), t.to_string().to_lowercase());
+            let value = value.transpose()?.unwrap_or_default();
+            return Err(Error::Invalid(format!("column {n} holds {have}; {t} value {value:?} does not fit")));
+        }
+        columns.push(fg_store::schema::cast(n, c, have)?);
+        fields.push(std::sync::Arc::new(f.as_ref().clone().with_data_type(have.clone())));
+    }
+    let schema = Schema::new_with_metadata(fields, rows.schema().metadata().clone());
+    Ok(RecordBatch::try_new(std::sync::Arc::new(schema), columns)?)
+}
+
+/// Gives each all-null stored column that `rows` bring values for their type (with its metadata, such
+/// as a codec tag), as one Edit version; whether it did.
+async fn retype_nulls(
+    store: &Store,
+    catalog: &Catalog,
+    t: TableId,
+    stored: &Schema,
+    rows: &Schema,
+) -> Result<bool> {
+    use arrow_schema::DataType::Null;
+    let null = |n: &str| stored.field_with_name(n).is_ok_and(|h| h.data_type() == &Null);
+    let new: Vec<_> = rows.fields().iter().filter(|f| f.data_type() != &Null && null(f.name())).collect();
+    let retype = async |mut lance| {
+        for f in &new {
+            lance = tables::retype(store, t, lance, f.name(), f).await?;
+        }
+        Ok(lance)
+    };
+    Ok(!new.is_empty() && crate::edits::schema_edit(catalog, t, retype).await?)
+}
+
+/// Widens each stored column that `rows` bring a wider type for (an int column given a float), one
+/// version each; whether it did.
+async fn widen(cx: &crate::edits::Ctx<'_>, t: TableId, stored: &Schema, rows: &RecordBatch) -> Result<bool> {
+    let mut done = false;
+    for f in rows.schema().fields() {
+        let Ok(have) = stored.field_with_name(f.name()) else { continue };
+        let (have, to) = (have.data_type(), f.data_type());
+        let wider = fg_store::schema::widen(f.name(), have, to).ok().as_ref() == Some(to);
+        if have != to && have != &arrow_schema::DataType::Null && wider {
+            let ids = cx.blocks.files(tables::widen_ids(cx.catalog, t).await?).await?;
+            tables::widen(cx.store, cx.catalog, t, f.name(), to, ids).await?;
+            done = true;
+        }
+    }
+    Ok(done)
 }
 
 #[cfg(test)]

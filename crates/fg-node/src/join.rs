@@ -230,14 +230,10 @@ impl Joined {
                     for b in held[from.input].iter().chain((from.input == k).then_some(&delta)) {
                         let (found, _) =
                             Self::keys(ctx, from, n, from.input, &(b.clone(), weights(b)?)).await?;
-                        keys.extend(
-                            found.into_iter().flatten().filter(|key| probed[e][s].insert(*key)).map(Some),
-                        );
+                        let new = found.into_iter().flatten().filter(|key| probed[e][s].insert(*key));
+                        keys.extend(new.map(Some));
                     }
-                    let found = match keys.is_empty() {
-                        true => None,
-                        false => to.rows.probe(&keys).await?,
-                    };
+                    let found = if keys.is_empty() { None } else { to.rows.probe(&keys).await? };
                     if let Some(fresh) = found.map(|f| fresh(&f, &mut seen[to.input])).transpose()?.flatten()
                     {
                         held[to.input].push(fresh);

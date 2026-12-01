@@ -173,6 +173,7 @@ async fn late_round_orders_by_position() {
             source: source.into(),
             column: None,
             options: Default::default(),
+            ir: GraphSpec::default().encode(),
         };
         e.p.rpc(define, vec![]).await.unwrap();
     }

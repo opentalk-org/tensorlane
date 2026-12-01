@@ -229,7 +229,8 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             s.facts.forget(t);
             reply(Reply::Done)
         }
-        Rpc::DefineWriter { table, source, column, options } => {
+        Rpc::DefineWriter { table, source, column, options, ir } => {
+            crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir, None).await?;
             crate::indexes::define_writer(&s.catalog, &table, source, column).await?;
             s.place(&table, options.store.as_deref()).await?;
             reply(Reply::Done)
@@ -259,7 +260,8 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         Rpc::Upgrade { version } => reply(Reply::Json(fleet(s)?.update(&version).await?)),
         Rpc::Progress { job } => rows(vec![s.progress(job).await]),
         Rpc::Diagram { ir } => {
-            let plan = crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir, &Default::default()).await?;
+            let plan =
+                crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir, Some(&Default::default())).await?;
             let tables = s.catalog.tables().await?.into_iter().map(|t| t.name).collect();
             let groups = Default::default();
             let d = fg_logic::diagram::diagram(&plan.graph, &plan.selection, &plan.views, &tables, &groups);

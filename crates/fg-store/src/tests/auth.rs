@@ -2,7 +2,7 @@ use super::*;
 use fg_model::Error;
 
 fn grant(kind: TokenKind, org: Option<&str>) -> Grant {
-    let policy = Some(r#"{"ops": ["train"], "env": ["HF_TOKEN"]}"#.to_owned());
+    let policy = Some(r#"{"ops": ["train"]}"#.to_owned());
     let policy = (kind == TokenKind::Node).then_some(policy).flatten();
     Grant { id: "t1".into(), kind, org: org.map(str::to_owned), hosts: vec!["gpu-*".into()], policy }
 }
@@ -20,7 +20,6 @@ fn grant_matrix() {
         (Client, Some("c"), Sql { org: "a", shared: &public }, true),
         (Client, Some("a"), Job { org: "a" }, true),
         (Client, Some("a"), Job { org: "b" }, false),
-        (Client, Some("a"), Blob { org: "b", shared: none }, false),
         (Client, Some("a"), Actor { org: "a" }, true),
         (Client, Some("a"), Write { org: "a", owner: None }, true),
         (Client, Some("a"), Write { org: "a", owner: Some("t1") }, true),
@@ -31,7 +30,6 @@ fn grant_matrix() {
         (Node, Some("a"), Run { org: "a", op: "train" }, true),
         (Node, Some("a"), Run { org: "a", op: "eval" }, false),
         (Node, Some("a"), Run { org: "b", op: "train" }, false),
-        (Node, None, Blob { org: "b", shared: none }, true),
         (Node, None, Sql { org: "b", shared: none }, false),
         (Node, None, Write { org: "b", owner: None }, false),
         (Owner, None, Sql { org: "b", shared: none }, true),
@@ -43,8 +41,6 @@ fn grant_matrix() {
         assert_eq!(got.is_ok(), *allowed, "{kind:?} {org:?} {access:?}: {got:?}");
         assert!(got.is_ok() || matches!(got, Err(Error::Denied(_))));
     }
-    assert!(env_allowed(&grant(Node, None), "HF_TOKEN") && !env_allowed(&grant(Node, None), "AWS_SECRET"));
-    assert!(env_allowed(&grant(Owner, None), "AWS_SECRET"), "no policy passes every variable");
 }
 
 #[test]

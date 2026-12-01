@@ -56,6 +56,28 @@ async fn scan_in_pos_order_across_fragments() -> Result<()> {
 }
 
 #[tokio::test]
+async fn an_all_null_column_reads_null_beside_a_typed_one_in_one_round() -> Result<()> {
+    for typed_first in [true, false] {
+        let e = Env::new().await;
+        let null: ArrayRef = Arc::new(arrow_array::NullArray::new(1));
+        let (int, mut files): (ArrayRef, _) = (Arc::new(Int64Array::from(vec![7])), vec![]);
+        for (i, v) in [(1, null), (2, int)].into_iter().cycle().skip(typed_first as usize).take(2) {
+            let (id, pos): (ArrayRef, _) = (Arc::new(StringArray::from(vec![format!("r{i}")])), [p_(&[i])]);
+            let rows = [("_id", id), ("_pos", Arc::new(Pos::to_arrow(&pos)) as ArrayRef), ("v", v)];
+            let rows = RecordBatch::try_from_iter_with_nullable(rows.map(|(n, c)| (n, c, true)))?;
+            files.push(write_fragment(&e.1, e.3, FileId(10 + i as u64), &rows).await?);
+        }
+        e.commit(files, vec![]).await?;
+        let batches: Vec<RecordBatch> = scan(&e.1, &e.2, e.3).await?.try_collect().await?;
+        let all = concat_batches(&batches[0].schema(), &batches)?;
+        let v: Vec<_> =
+            (0..2).map(|r| array_value_to_string(all.column_by_name("v").unwrap(), r).unwrap()).collect();
+        assert_eq!(v, ["", "7"], "typed first: {typed_first}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn version_diff_deletes_carry_address_and_position() -> Result<()> {
     let e = Env::new().await;
     e.put(16, &["a", "b", "c"], &[&[1, 0], &[1, 1], &[1, 2]]).await?;
@@ -86,6 +108,10 @@ async fn a_fragment_with_every_row_deleted_leaves_the_live_files() -> Result<()>
     e.commit(vec![], vec![RowAddr::new(FileId(16), 0)]).await?;
     let live = e.2.files(e.3, e.2.head(e.3).await?.unwrap()).await?;
     assert_eq!(live.iter().map(|f| f.id).collect::<Vec<_>>(), [FileId(17)], "Lance removed fragment 16");
+    // Written and deleted in one round (a view's row it replaced at once): never a live file.
+    e.commit(vec![e.write(e.3, 18, &["c"], &[&[3]]).await?], vec![RowAddr::new(FileId(18), 0)]).await?;
+    let live = e.2.files(e.3, e.2.head(e.3).await?.unwrap()).await?;
+    assert_eq!(live.iter().map(|f| f.id).collect::<Vec<_>>(), [FileId(17)], "fragment 18 is gone too");
     Ok(())
 }
 

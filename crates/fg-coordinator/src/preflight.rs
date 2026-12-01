@@ -47,7 +47,7 @@ fn secrets<'a>(p: &'a Param, out: &mut BTreeSet<&'a str>) {
 fn used(graph: &GraphSpec) -> BTreeSet<&str> {
     let mut out = BTreeSet::new();
     for n in graph.nodes.values() {
-        let init = crate::facts::op_spec(n).map(|op| &op.init);
+        let init = crate::op_spec(n).map(|op| &op.init);
         n.params()
             .values()
             .chain(init.into_iter().flat_map(|i| i.values()))

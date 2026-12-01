@@ -12,6 +12,9 @@ use std::ops::Range;
 /// the files a run's bundle or an edit's `Path` values name, sent apart from the edit's rows.
 pub const BLOBS: &str = "fg.blobs";
 
+/// An encoded `GraphSpec` (`DefineWriter`: the graph that makes its source, checked first).
+pub type Ir = Vec<u8>;
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Rpc {
     Define { table: String, options: TableOptions },
@@ -24,7 +27,7 @@ pub enum Rpc {
     Get { table: String, column: String, ir: Option<Vec<u8>> },
     Open { project: String, store: Option<String> },
     Declare { table: String, options: TableOptions },
-    DefineWriter { table: String, source: String, column: Option<String>, options: TableOptions },
+    DefineWriter { table: String, source: String, column: Option<String>, options: TableOptions, ir: Ir },
     DefineView { name: String, sql: String, params: String },
     DeleteRecipe { table: String, column: String },
     RenameColumn { table: String, old: String, new: String },

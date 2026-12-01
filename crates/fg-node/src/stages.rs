@@ -17,7 +17,7 @@ use fg_model::{Error, Result};
 use fg_store::cellrun_io::{self, Ref};
 use fg_store::keymap::{self, Run};
 use fg_store::objstore::Store;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 type Meta = crate::batcher::Meta;
 
@@ -210,9 +210,10 @@ impl Hits {
             |id| file(id).ok_or_else(|| Error::Corrupt(format!("cache entry in unknown file c{}", id.0)));
         let typed = |f: &File| f.value_type.as_deref().and_then(|t| serde_json::from_str::<Field>(t).ok());
         let held = |id: FileId| self.read.lock().unwrap().iter().any(|r| r.0 == id);
-        let mut wanted = locs.iter().map(|l| file(l.file)).collect::<Result<Vec<&File>>>()?;
-        wanted.retain(|f| (read || typed(f).is_none()) && !held(f.id));
-        (wanted.sort_by_key(|f| f.id), wanted.dedup_by_key(|f| f.id));
+        let wanted: BTreeMap<FileId, &File> =
+            locs.iter().map(|l| Ok((l.file, file(l.file)?))).collect::<Result<_>>()?;
+        let wanted: Vec<&File> =
+            wanted.into_values().filter(|f| (read || typed(f).is_none()) && !held(f.id)).collect();
         let got =
             futures::future::try_join_all(wanted.iter().map(|f| cellrun_io::read_own(store, f))).await?;
         let mut held = self.read.lock().unwrap();

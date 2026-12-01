@@ -162,13 +162,11 @@ impl Range {
     /// A live input's event besides its rows: an edit (`edited`), or its writers' merged frontier.
     pub(crate) fn edge(&mut self, input: u32, msg: Msg) -> Result<()> {
         match msg {
-            Msg::Void(gone) => self.edited(input, &gone),
-            Msg::Mark(Mark::Advanced(p)) => {
-                self.frontier.insert(input, p);
-                Ok(())
-            }
-            _ => Ok(()),
+            Msg::Void(gone) => return self.edited(input, &gone),
+            Msg::Mark(Mark::Advanced(p)) => drop(self.frontier.insert(input, p)),
+            _ => {}
         }
+        Ok(())
     }
 
     /// Whether every edited input ended, or its writers' frontier passed its edited ranges.
@@ -222,14 +220,13 @@ impl Range {
     /// Restarts the call from the last link after an edit, each edited input's held rows (the
     /// edit's own rows among them, in their own column order) in `_pos` order.
     pub(crate) async fn rewind(&mut self, sink: &mut dyn Sink) -> Result<()> {
-        if let Some((k, gone)) = self.back.take() {
-            // The reopen reads the edit's rows: it waits until every writer passed the edited rows.
-            if !self.passed(&gone) {
-                self.back = Some((k, gone));
-                return Ok(());
-            }
+        // The reopen reads the edit's rows: it waits until every writer passed the edited rows.
+        let ready = self.back.as_ref().map(|b| self.passed(&b.1));
+        if let Some((k, gone)) = self.back.take_if(|_| ready == Some(true)) {
             self.edits.clear();
             return self.reopen(k, gone, sink).await;
+        } else if ready.is_some() {
+            return Ok(());
         }
         let Some((held, _)) = self.held.as_mut().filter(|_| !self.edits.is_empty()) else { return Ok(()) };
         for input in std::mem::take(&mut self.edits) {

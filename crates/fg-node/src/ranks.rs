@@ -147,9 +147,9 @@ impl Host for Once {
     }
     fn actor(&self, init: Init) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
         match self.1.swap(true, Relaxed) {
-            false => Box::pin(async move {
-                Ok(Box::new(Group::new(vec![self.0.actor(init).await?])) as Box<dyn Reply>)
-            }),
+            false => {
+                Box::pin(async move { Ok(Box::new(Group::new(self.0.actor(init).await?)) as Box<dyn Reply>) })
+            }
             true => Box::pin(std::future::ready(Err(Error::Transient("a rank of the actor died".into())))),
         }
     }
@@ -181,60 +181,47 @@ impl bucket::Sink for Quiet<'_> {
     }
 }
 
-/// A rank's actor stream, read by a task so a break is seen while idle (`Reply::broken`): a
-/// send goes to all its streams, the first one's messages are the replies, the others' are
-/// drained, and the first to end or break marks it dead.
+/// A rank's actor stream, read by a task so its end, break or process exit is seen while idle
+/// (`Reply::broken`).
 struct Group {
-    ranks: Vec<Arc<dyn Reply>>,
+    rank: Arc<dyn Reply>,
     replies: tokio::sync::Mutex<mpsc::Receiver<Result<Option<Msg>>>>,
     dead: Arc<watch::Sender<bool>>,
-    readers: Vec<JoinHandle<()>>,
+    reader: JoinHandle<()>,
 }
 
 impl Group {
-    fn new(opened: Vec<Box<dyn Reply>>) -> Group {
-        let ranks: Vec<Arc<dyn Reply>> = opened.into_iter().map(Arc::from).collect();
-        let (tx, replies) = mpsc::channel(crate::actor::CALLS);
-        let dead = Arc::new(watch::Sender::new(false));
-        let read = |(r, rank): (usize, &Arc<dyn Reply>)| {
-            let (rank, tx, dead) = (rank.clone(), (r == 0).then(|| tx.clone()), dead.clone());
-            tokio::spawn(async move {
-                loop {
-                    let m = tokio::select! {
-                        m = rank.recv() => m,
-                        () = rank.exited() => Err(Error::Transient("a rank's process exited".into())),
-                    };
-                    let alive = matches!(m, Ok(Some(_)));
-                    if let Some(tx) = &tx {
-                        drop(tx.send(m).await);
-                    }
-                    if !alive {
-                        dead.send_replace(true);
-                        return;
-                    }
+    fn new(opened: Box<dyn Reply>) -> Group {
+        let (rank, (tx, replies)) = (Arc::<dyn Reply>::from(opened), mpsc::channel(crate::actor::CALLS));
+        let (read, dead) = (rank.clone(), Arc::new(watch::Sender::new(false)));
+        let gone = dead.clone();
+        let reader = tokio::spawn(async move {
+            loop {
+                let m = tokio::select! {
+                    m = read.recv() => m,
+                    () = read.exited() => Err(Error::Transient("a rank's process exited".into())),
+                };
+                let alive = matches!(m, Ok(Some(_)));
+                drop(tx.send(m).await);
+                if !alive {
+                    return gone.send_modify(|d| *d = true);
                 }
-            })
-        };
-        let readers = ranks.iter().enumerate().map(read).collect();
-        Group { ranks, replies: replies.into(), dead, readers }
+            }
+        });
+        Group { rank, replies: replies.into(), dead, reader }
     }
 }
 
 impl Reply for Group {
     fn send(&self, m: Msg) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            for rank in &self.ranks {
-                rank.send(m.clone()).await?;
-            }
-            Ok(())
-        })
+        self.rank.send(m)
     }
     fn recv(&self) -> BoxFuture<'_, Result<Option<Msg>>> {
         Box::pin(async move {
             let mut replies = self.replies.lock().await;
             tokio::select! {
                 biased;
-                m = replies.recv() => m.unwrap_or_else(|| Err(Error::Transient("rank 0's stream ended".into()))),
+                m = replies.recv() => m.unwrap_or_else(|| Err(Error::Transient("the rank's stream ended".into()))),
                 () = self.broken() => Err(Error::Transient("a rank of the actor died".into())),
             }
         })
@@ -247,7 +234,7 @@ impl Reply for Group {
 
 impl Drop for Group {
     fn drop(&mut self) {
-        self.readers.iter().for_each(JoinHandle::abort);
+        self.reader.abort();
     }
 }
 

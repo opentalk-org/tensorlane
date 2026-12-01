@@ -171,15 +171,10 @@ fn typed(held: RecordBatch, types: &HashMap<String, Field>) -> Result<RecordBatc
     }
     let (mut fields, mut columns) = (vec![], vec![]);
     for (f, c) in schema.fields().iter().zip(held.columns()) {
-        let field = match to(f) {
-            Some(t) => {
-                f.as_ref().clone().with_data_type(t.data_type().clone()).with_metadata(t.metadata().clone())
-            }
-            None => f.as_ref().clone(),
-        };
-        let ty = field.data_type();
-        columns.push(if ty == f.data_type() { c.clone() } else { schema::cast(f.name(), c, ty)? });
-        fields.push(Arc::new(field));
+        let to = to(f).map_or(f.as_ref().clone(), |t| t.clone().with_nullable(true));
+        let same = to.data_type() == f.data_type();
+        columns.push(if same { c.clone() } else { schema::cast(f.name(), c, to.data_type())? });
+        fields.push(Arc::new(to));
     }
     Ok(RecordBatch::try_new(Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())), columns)?)
 }

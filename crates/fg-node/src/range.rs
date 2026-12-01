@@ -15,7 +15,7 @@ pub(crate) use crate::chain::{Event, Out, Sink, Spec, ipc, state};
 use crate::{chain::Chain, chain::Start, records::error_row};
 use fg_model::part::{LinkRecord, ValueAt, ValueRecord};
 use fg_model::record::{ChainKind, ChainStatus};
-use fg_model::{Error, Result, formats::Loc, ids::Pos, ids::PosRange, wire::Call, wire::Input, wire::Msg};
+use fg_model::{Error, Result, ids::Pos, ids::PosRange, wire::Call, wire::Input, wire::Msg};
 use std::{collections::BTreeMap, collections::BTreeSet, collections::VecDeque, sync::Arc};
 use tokio::sync::{Notify, mpsc};
 use {arrow_array::RecordBatch, arrow_schema::Schema, pass::size, rewind::Cutoff};

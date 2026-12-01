@@ -97,8 +97,8 @@ class Project:
         if isinstance(source, Table | Column):
             if isinstance(source, Table) and source._node is not None and source._dest is None:
                 source._set(_dest=name)  # the op output is named by the table it writes (ir.derived)
-            src, column = ir.source(source)
-            self._conn._rt.define_writer(name, src, column, options)
+            src, column, graph = ir.source(source)
+            self._conn._rt.define_writer(name, src, column, options, graph)
             t._writers[src] = (source, column)
         elif source is None:
             self._conn._rt.declare(name, options)
@@ -213,7 +213,7 @@ class Project:
         blobs = dict([blob.bundle([o for o, _ in ops])]) if ops else {}  # SQL runs ship no code
         try:
             meta["bundle"] = next(iter(blobs), None)
-            meta["ops"] = list({key: _op_row(o, key) for o, key in ops}.values())
+            meta["ops"] = list({(key, o.name): _op_row(o, key) for o, key in ops}.values())
             meta["git_commit"], meta["git_dirty_hash"] = blob.git_state()
             for node, _ in json.loads(graph)["nodes"]:  # what this run submits is no longer pending
                 col = node.get("Column", {})

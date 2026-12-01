@@ -11,7 +11,6 @@
 
 use crate::catalog::Catalog;
 use arrow_schema::{DataType, Field, Schema};
-use fg_model::ids::{Domain, Key};
 use fg_model::record::{Table, TableKind};
 use fg_model::{Error, Result};
 use lance::deps::datafusion::catalog::{Session, TableProvider};
@@ -20,8 +19,6 @@ use lance::deps::datafusion::common::{DataFusionError, TableReference};
 use lance::deps::datafusion::datasource::{MemTable, TableType, ViewTable};
 use lance::deps::datafusion::logical_expr::{Distinct, Expr, JoinType, LogicalPlan, Projection};
 use lance::deps::datafusion::prelude::SessionContext;
-use lance::deps::datafusion::sql::sqlparser::dialect::GenericDialect;
-use lance::deps::datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -345,31 +342,6 @@ pub fn reads_itself(name: &str, sql: &str, params: &str) -> Result<bool> {
     let ctx = SessionContext::new_with_config(config);
     let reads = view_reads(sql, &crate::sqltext::Params::from_json(params)?, &ctx)?;
     Ok(reads.iter().any(|r| r.split('@').next() == Some(name)))
-}
-
-/// `v` with object keys sorted at every level, whatever order `serde_json` keeps.
-fn canonical(v: &serde_json::Value) -> serde_json::Value {
-    use serde_json::Value;
-    match v {
-        Value::Object(m) => {
-            let mut fields: Vec<_> = m.iter().collect();
-            fields.sort_by(|a, b| a.0.cmp(b.0));
-            Value::Object(fields.into_iter().map(|(k, v)| (k.clone(), canonical(v))).collect())
-        }
-        Value::Array(a) => Value::Array(a.iter().map(canonical).collect()),
-        v => v.clone(),
-    }
-}
-
-/// The key of a view: its SQL tokens without whitespace or comments, and its params as canonical
-/// JSON (keys sorted).
-pub fn view_key(sql: &str, params: &serde_json::Value) -> Result<Key> {
-    let tokens =
-        Tokenizer::new(&GenericDialect {}, sql).tokenize().map_err(|e| Error::Invalid(e.to_string()))?;
-    let solid = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_)));
-    let text: Vec<String> = solid.map(|t| t.to_string()).collect();
-    let params = canonical(params).to_string();
-    Ok(Key::derive(Domain::Op, &[b"view", text.join(" ").as_bytes(), params.as_bytes()]))
 }
 
 #[cfg(test)]

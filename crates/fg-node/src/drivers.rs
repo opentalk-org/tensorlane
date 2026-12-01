@@ -193,7 +193,7 @@ impl Writer {
                 self.void(&ranges, sink).await?;
                 sink.downstream(Msg::Void(ranges)).await;
             }
-            msg => sink.downstream(msg).await,
+            _ => {} // its source's marks: positions not under `[rank]`; the lease's edge ends it
         }
         Ok(())
     }

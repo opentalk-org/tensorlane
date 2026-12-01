@@ -389,12 +389,6 @@ impl Catalog {
     }
 }
 
-/// `FileId`s as written in coverage rows.
-pub fn file_list(files: &[FileId]) -> String {
-    let names = files.iter().map(|f| format!("f{}", f.0));
-    names.collect::<Vec<_>>().join(",")
-}
-
 #[cfg(test)]
 #[path = "tests/catalog.rs"]
 mod tests;

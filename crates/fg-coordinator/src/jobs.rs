@@ -248,7 +248,8 @@ impl Shared {
         &self,
         submit: &Submit,
     ) -> Result<(facts::Plan, Vec<Target>, BTreeMap<String, String>), ControlError> {
-        let plan = facts::plan(&self.store, &self.catalog, &self.facts, &submit.ir, &submit.options).await?;
+        let plan =
+            facts::plan(&self.store, &self.catalog, &self.facts, &submit.ir, Some(&submit.options)).await?;
         let mut outputs: BTreeMap<String, Vec<Name>> = BTreeMap::new();
         for name in &plan.selection.run {
             // A value (N→1) runs in the lease of the table it reads.

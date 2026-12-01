@@ -118,7 +118,7 @@ async fn retired_packs(catalog: &Catalog, record: &RoundRecord) -> Result<()> {
 
 /// Applies the deletes of `c` that name fragments it adds (a writer voiding rows it wrote earlier
 /// in the same part) to their deletion vectors, read at Lance version `read`; returns the others.
-async fn void_new(store: &Store, c: &Change, read: u64, new: &mut [Fragment]) -> Result<Vec<RowAddr>> {
+async fn void_new(store: &Store, c: &Change, read: u64, new: &mut Vec<Fragment>) -> Result<Vec<RowAddr>> {
     let (mut own, mut rest): (BTreeMap<u64, Vec<u32>>, Vec<RowAddr>) = (BTreeMap::new(), vec![]);
     for a in &c.deletes {
         match new.iter().any(|f| f.id == a.file().0) {
@@ -133,6 +133,8 @@ async fn void_new(store: &Store, c: &Change, read: u64, new: &mut [Fragment]) ->
         let file = write_deletion_file(&base, f.id, read, &dv, store.lance(), INLINE_DELETIONS).await;
         f.deletion_file = file.ctx("deletions")?;
     }
+    // One the round writes and wholly deletes (a view's row replaced at once) is never added.
+    new.retain(|f| f.deletion_file.as_ref().and_then(|d| d.num_deleted_rows) != f.physical_rows);
     Ok(rest)
 }
 
@@ -297,10 +299,12 @@ async fn step(
     };
     let (from, lance) = (head.map(|h| h.version), manifest.as_ref().map(|m| m.version));
     let advance = Advance { table: c.table, from, to, lance, kind, rows, job: c.job, files, coverage };
-    // A fragment whose every row is deleted leaves the Lance version, so it leaves the live files.
+    // A fragment whose every row is deleted leaves the Lance version, so it leaves the live files:
+    // an older one, or one this round writes and deletes.
     let kept = |id: &u64| manifest.as_ref().is_none_or(|m| m.fragments.iter().any(|f| f.id == *id));
     let old_ids = old.iter().flat_map(|o| o.fragments.iter().map(|f| f.id));
-    let gone = old_ids.filter(|id| !kept(id)).map(FileId).filter(|id| !replaced.contains(id)).collect();
+    let ids = old_ids.chain(fragments.iter().map(|f| f.id.0));
+    let gone = ids.filter(|id| !kept(id)).map(FileId).filter(|id| !replaced.contains(id)).collect();
     Ok((advance, manifest, gone))
 }
 
@@ -366,13 +370,18 @@ async fn widened(
 }
 
 fn data_file(table: &Schema, f: &FileRef) -> Result<Fragment> {
-    // The file's own columns, in its order: a fragment may hold a subset of the table's (the
-    // others read null, as Lance reads a field no data file covers).
-    let names: Vec<&str> = f.schema.fields().iter().map(|c| c.name().as_str()).collect();
-    let mut table = table.project(&names).ctx("schema")?;
-    table.fields.sort_by_key(|c| names.iter().position(|n| *n == c.name));
-    let table = &table;
-    let (fields, columns) = lance_file::versions::data_file_columns(VERSION, table);
+    // The file's own columns, in its order, under the table's field ids: a fragment may hold a
+    // subset of the table's (the others read null, as Lance reads a field no data file covers),
+    // and a column it holds untyped (all null) maps to no field, so it reads null in any type.
+    let mut own = Schema::try_from(f.schema.as_ref()).ctx("schema")?;
+    for c in &mut own.fields {
+        let t = table.field(&c.name).ok_or_else(|| Error::Invalid(format!("no field {}", c.name)))?;
+        match c.data_type() {
+            arrow_schema::DataType::Null => c.id = -2,
+            _ => crate::schema::keep_ids(c, t, &mut 0),
+        }
+    }
+    let (fields, columns) = lance_file::versions::data_file_columns(VERSION, &own);
     let name = f.path.filename().expect("file paths have names");
     let data = DataFile::new(name, fields, columns, VERSION, NonZero::new(f.size), None);
     let mut fragment = Fragment::new(f.id.0);

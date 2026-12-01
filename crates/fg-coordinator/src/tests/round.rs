@@ -82,6 +82,33 @@ fn stream_state_is_low_water_plus_window() {
 }
 
 #[test]
+fn a_part_wider_than_its_column_waits_for_the_column_to_widen() {
+    use crate::validate::{Hits, Stored, plan};
+    use arrow_schema::{DataType, DataType::*, Field, Schema};
+    let frag = |seq: u64, ty: DataType| {
+        let columns = vec![("v".to_string(), serde_json::to_string(&Field::new("v", ty, true)).unwrap())];
+        let files =
+            vec![fg_model::wire::DataFile { id: FileId(seq), rows: 1, columns, ..Default::default() }];
+        let part = Part { table: TableId(1), seq, files, ..Default::default() };
+        crate::intake::Pending { part, ids: vec![], probed: 0 }
+    };
+    let stored = |ty| Stored::from([(TableId(1), Arc::new(Schema::new(vec![Field::new("v", ty, true)])))]);
+    let taken = [((GenId(1), TableId(1)), vec![frag(1, Int64), frag(2, Float64)])];
+    let wide = plan(&taken, |_| JobId(1), &Hits::new(), &stored(Int64));
+    assert_eq!((wide.keep, wide.failed), (vec![1], vec![]), "the float part waits for the widen");
+    assert_eq!(wide.widen, [(JobId(1), TableId(1), Field::new("v", Float64, true))]);
+    let first = plan(&taken, |_| JobId(1), &Hits::new(), &Stored::new());
+    assert!(first.keep == [1] && first.widen.is_empty(), "wider than its round: the next round widens");
+    let two =
+        [((GenId(1), TableId(1)), vec![frag(1, Float64)]), ((GenId(2), TableId(1)), vec![frag(2, Int64)])];
+    let mixed = plan(&two, |_| JobId(1), &Hits::new(), &Stored::new());
+    assert_eq!((mixed.keep, mixed.failed), (vec![0, 1], vec![]), "the ints commit first, whatever the order");
+    let narrow = [((GenId(1), TableId(1)), vec![frag(1, Int64)])];
+    let late = plan(&narrow, |_| JobId(1), &Hits::new(), &stored(Float64));
+    assert!(late.failed[0].1.contains("column v is Float64; the part writes Int64"), "{:?}", late.failed);
+}
+
+#[test]
 fn id_join_fails_same_job_duplicates_and_upserts_across_jobs() {
     use crate::validate::{At, Ids, ids};
     let row = |file: u64| Row { file: FileId(file), row: 0 };

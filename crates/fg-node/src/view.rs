@@ -167,7 +167,20 @@ impl View {
                 *f = Arc::new(f.as_ref().clone().with_data_type(ty).with_metadata(tag));
             }
         }
-        if fields.iter().zip(had.fields()).all(|(a, b)| a == b) {
+        // A column a later record type brings (one generator's yields): only a row-local view over one
+        // live input plans again with it; another view does not see it.
+        let new = rows
+            .fields()
+            .iter()
+            .filter(|f| !f.name().starts_with('_') && had.field_with_name(f.name()).is_err());
+        if self.row_local() && self.live == 1 {
+            fields.extend(new.map(|f| Arc::new(f.as_ref().clone().with_nullable(true))));
+            for f in fields.iter_mut().filter(|f| !f.is_nullable() && rows.field_with_name(f.name()).is_err())
+            {
+                *f = Arc::new(f.as_ref().clone().with_nullable(true)); // a lacking column reads as nulls
+            }
+        }
+        if fields.len() == had.fields().len() && fields.iter().zip(had.fields()).all(|(a, b)| a == b) {
             return Ok(());
         }
         let live = vec![(
@@ -235,13 +248,19 @@ fn conform(delta: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     weighted(&RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?, &weights(delta)?)
 }
 
-/// Live rows with each all-null column (a computed column with no cell yet) at its declared type.
+/// Live rows with each all-null column (a computed column with no cell yet) at its declared type,
+/// and an input column they lack (another record type's) as nulls.
 fn typed(rows: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     let null = |f: &Arc<Field>| crate::stored::untyped(f.data_type());
-    if !rows.schema().fields().iter().any(null) {
+    let lacks = |f: &&Arc<Field>| rows.column_by_name(f.name()).is_none();
+    if !rows.schema().fields().iter().any(null) && !schema.fields().iter().any(|f| lacks(&f)) {
         return Ok(rows.clone());
     }
     let (mut fields, mut columns) = (vec![], vec![]);
+    for f in schema.fields().iter().filter(lacks) {
+        fields.push(Arc::new(f.as_ref().clone().with_nullable(true)));
+        columns.push(arrow_array::new_null_array(f.data_type(), rows.num_rows()));
+    }
     for (f, c) in rows.schema().fields().iter().zip(rows.columns()) {
         let to = schema.field_with_name(f.name()).ok().filter(|_| null(f));
         fields.push(to.map_or(f.clone(), |to| {

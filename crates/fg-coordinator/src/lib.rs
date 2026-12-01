@@ -363,3 +363,14 @@ impl Shared {
         fg_store::placement::place(&self.store, &self.catalog, t, location).await
     }
 }
+
+/// The op a node runs, if it runs one.
+pub(crate) fn op_spec(n: &fg_logic::ir::Node) -> Option<&fg_logic::ir::OpSpec> {
+    use fg_logic::ir::Node;
+    match n {
+        Node::Column { op, .. } | Node::Value { op, .. } | Node::Rows { op, .. } | Node::Actor { op, .. } => {
+            Some(op)
+        }
+        Node::Writer { .. } | Node::View { .. } => None,
+    }
+}

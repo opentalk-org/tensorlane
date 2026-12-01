@@ -316,7 +316,7 @@ async fn a_later_stage_keys_from_stored_value_keys_and_reads_values_only_to_call
     // z's key is the one a run that computed y would give it.
     let real = done[1].batch.clone();
     let st = &cell.shared().columns[1].stage;
-    let again = keys_of(&st, &real);
+    let again = keys_of(st, &real);
     assert_eq!(done[1].cells[0].1, again[0], "value keys stored equal value keys hashed");
     // With z cached too, nothing is read: z keys from y's stored value key and hits.
     let mut w = CellWriter::new("z", Key([8; 16]));

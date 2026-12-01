@@ -26,7 +26,7 @@ pub struct Grant {
     pub org: Option<String>,
     /// Host patterns (`*` matches any run of characters) a node token may serve from.
     pub hosts: Vec<String>,
-    /// A node policy: JSON `{"ops": [name or name@op_key, …], "env": [variable, …]}`.
+    /// A node policy: JSON `{"ops": [name or name@op_key, …]}`.
     pub policy: Option<String>,
 }
 
@@ -45,10 +45,6 @@ pub enum Access<'a> {
     },
     Job {
         org: &'a str,
-    },
-    Blob {
-        org: &'a str,
-        shared: &'a [String],
     },
     Actor {
         org: &'a str,
@@ -71,8 +67,6 @@ pub enum Access<'a> {
 struct Policy {
     #[serde(default)]
     ops: Option<Vec<String>>,
-    #[serde(default)]
-    env: Option<Vec<String>>,
 }
 
 fn policy(grant: &Grant) -> Policy {
@@ -113,14 +107,11 @@ pub fn authorize(grant: &Grant, req: &Access) -> Result<()> {
             kind != TokenKind::Node || grant.hosts.is_empty() || grant.hosts.iter().any(|p| matches(p, host))
         }
         (_, TokenKind::Owner) => true,
-        (Access::Sql { org, shared } | Access::Blob { org, shared }, TokenKind::Client) => {
-            reader(org, shared)
-        }
+        (Access::Sql { org, shared }, TokenKind::Client) => reader(org, shared),
         (Access::Job { org } | Access::Actor { org }, TokenKind::Client) => member(org),
         (Access::Write { org, owner }, TokenKind::Client) => {
             member(org) && owner.is_none_or(|o| o == grant.id || grant.org.as_deref() == Some(o))
         }
-        (Access::Blob { org, .. }, TokenKind::Node) => member(org),
         (Access::Run { org, op }, TokenKind::Node) => {
             let ops = policy(grant).ops;
             member(org)
@@ -129,11 +120,6 @@ pub fn authorize(grant: &Grant, req: &Access) -> Result<()> {
         _ => false,
     };
     if ok { Ok(()) } else { Err(denied(grant, format!("{req:?}"))) }
-}
-
-/// Whether a node under `grant` passes environment variable `var` to workers.
-pub fn env_allowed(grant: &Grant, var: &str) -> bool {
-    policy(grant).env.is_none_or(|env| env.iter().any(|v| v == var))
 }
 
 fn digest(secret: &str) -> String {

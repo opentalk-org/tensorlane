@@ -376,3 +376,14 @@ async fn a_view_of_fixed_sides_alone_runs_whole() {
     let shown: Vec<String> = rows.into_iter().flat_map(|b| show(Some(b))).collect();
     assert_eq!(shown, ["g,G:1@[7, 0]", "h,H:1@[7, 1]"]);
 }
+
+#[tokio::test]
+async fn a_later_record_type_brings_its_columns_and_lacks_the_others() {
+    let (mut v, _s) = view("SELECT * FROM t WHERE g = 'w'", &[("t", "g")]).await;
+    assert_eq!(show(v.rows(0, &edge("g", &[("a", "m", 1, 1, &[0])])).await.unwrap()), Vec::<String>::new());
+    let mut later = edge("g", &[("b", "w", 0, 1, &[1])]);
+    later.remove_column(2); // no `x`, a `w` instead
+    let w: ArrayRef = Arc::new(Int64Array::from(vec![6]));
+    let later = crate::stamp::with_column(&later, "w", Default::default(), w).unwrap();
+    assert_eq!(show(v.rows(0, &later).await.unwrap()), vec!["b,w,,6:1@[1]"]);
+}

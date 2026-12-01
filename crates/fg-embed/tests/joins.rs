@@ -35,6 +35,7 @@ async fn write(p: &Embed, g: &mut GraphSpec, table: &str, source: &str) {
         source: source.clone(),
         column: None,
         options: Default::default(),
+        ir: GraphSpec::default().encode(),
     };
     p.rpc(define, vec![]).await.unwrap();
     g.write(&table, &source);

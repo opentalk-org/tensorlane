@@ -8,9 +8,7 @@ use crate::catalog::{Catalog, i, now, on};
 use fg_model::Result;
 use fg_model::fleet::*;
 use fg_model::ids::{FileId, JobId, Key, Pos, TableId};
-use fg_model::part::ReadSpan;
 use fg_model::record::*;
-use futures::TryStreamExt;
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::sqlite::SqliteRow;
@@ -200,12 +198,6 @@ pub fn pos_key(pos: &Pos) -> String {
     parts.join(".")
 }
 
-/// The span of `reads` (JSON) for `producer`, when it read `pos` or ran to its end before it.
-fn holds(reads: &str, producer: u32, pos: &Pos) -> Result<bool> {
-    let spans: Vec<ReadSpan> = serde_json::from_str(reads).ctx("links.reads")?;
-    Ok(spans.iter().any(|s| s.producer == producer && (s.end || s.hi.as_ref().is_some_and(|hi| hi >= pos))))
-}
-
 /// One row as JSON scalars, by the SQL type of each value.
 fn json_row<R: sqlx::Row>(row: &R) -> Result<Vec<Value>>
 where
@@ -308,32 +300,6 @@ impl Catalog {
             q.fetch_all(p).await
         })
         .ctx("catalog")
-    }
-
-    /// F4: the first link of chain `call` whose read of `producer` holds `pos`: its span reaches
-    /// `pos`, or it read the producer to its end. Links stream in `k` order from the first whose
-    /// `read_end` (`pos_key`) is at or past `pos`.
-    pub async fn link_at(&self, call: Key, producer: u32, pos: &Pos) -> Result<Option<LinkRow>> {
-        let from = "SELECT * FROM links WHERE call_key = $1 AND read_end >= $2 ORDER BY k";
-        let last = "SELECT * FROM links WHERE call_key = $1 ORDER BY k DESC LIMIT 1";
-        let found = on!(self, p => {
-            let mut links = query_as::<_, LinkRow>(from).bind(call).bind(pos_key(pos)).fetch(p);
-            let mut found = None;
-            while let Some(l) = links.try_next().await.ctx("catalog")? {
-                if holds(&l.reads, producer, pos)? {
-                    found = Some(l);
-                    break;
-                }
-            }
-            match found {
-                Some(l) => Some(l),
-                None => query_as::<_, LinkRow>(last).bind(call).fetch_optional(p).await.ctx("catalog")?,
-            }
-        });
-        match found {
-            Some(l) if holds(&l.reads, producer, pos)? => Ok(Some(l)),
-            _ => Ok(None),
-        }
     }
 
     /// The keys each recipe's op key keeps (`keep=`), for the overlay mask; one query.

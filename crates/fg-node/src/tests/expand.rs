@@ -358,3 +358,30 @@ async fn a_slow_parent_hands_the_parents_after_it_to_calls_of_their_own() {
     assert_eq!(alone.expect("parent 3 is not held back by parent 2").unwrap(), [3]);
     go.notify_one();
 }
+
+#[tokio::test]
+async fn a_copy_writer_never_ends_its_table_edge_at_its_source_end() {
+    use fg_logic::ir::{GraphSpec, LeaseIr, Name, Node};
+    let s = fg_testkit::TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    // Table `m` (2) copies `a` (10) and `b` (11): two writers in one lease.
+    let mut graph = GraphSpec::default();
+    for (source, rank) in [("a", 1), ("b", 2)] {
+        let name = Name::Writer { table: "m".into(), source: source.into() };
+        graph.nodes.insert(name, Node::Writer { column: None, rank: Some(rank) });
+    }
+    let run: Vec<Name> = graph.nodes.keys().cloned().collect();
+    let ir = LeaseIr { graph, run, read: vec![] };
+    use fg_model::{
+        ids::JobId,
+        wire::{Lease, Work},
+    };
+    let mut lease = Lease::new(JobId(1), GenId(1), TableId(2), Work::Graph(ir.encode()), 0..9);
+    lease.heads = vec![("a".into(), TableId(10), Some(1)), ("b".into(), TableId(11), Some(1))];
+    let mut writers = crate::drivers::writers(&lease, &ir).unwrap();
+    let (mut sink, _coordinator, mut downstream, _keep) = sink(store).await;
+    let end = |t| crate::engine::Event { table: TableId(t), msg: Msg::Mark(Mark::End) };
+    writers[0].event(end(10), &mut sink).await.unwrap();
+    drop(sink);
+    assert!(downstream.recv().await.is_none(), "a's end does not end m's edge while b still copies");
+}

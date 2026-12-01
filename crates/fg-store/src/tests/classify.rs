@@ -59,30 +59,6 @@ async fn classifier_table() {
     assert!(!reads_itself("Sv", "SELECT _id FROM sv", "").unwrap(), "names match as written");
 }
 
-#[test]
-fn view_key_normalizes_formatting() {
-    let p = serde_json::json!({"n": 1});
-    let key = view_key("SELECT x FROM t WHERE n = :n", &p).unwrap();
-    let spaced = "SELECT   x\n  FROM t -- the input\n WHERE /* only */ n = :n";
-    assert_eq!(view_key(spaced, &p).unwrap(), key, "whitespace and comments");
-    assert_ne!(
-        view_key("SELECT x FROM t WHERE n = :n", &serde_json::json!({"n": 2})).unwrap(),
-        key,
-        "params"
-    );
-    assert_ne!(view_key("SELECT y FROM t WHERE n = :n", &p).unwrap(), key, "text");
-    let (ab, ba) = (
-        serde_json::json!({"a": 1, "b": {"c": 2, "d": 3}}),
-        serde_json::json!({"b": {"d": 3, "c": 2}, "a": 1}),
-    );
-    assert_eq!(view_key("SELECT 1", &ab).unwrap(), view_key("SELECT 1", &ba).unwrap(), "param key order");
-    assert_ne!(
-        view_key("SELECT 'a  b'", &p).unwrap(),
-        view_key("SELECT 'a b'", &p).unwrap(),
-        "string literals"
-    );
-}
-
 #[tokio::test]
 async fn a_view_over_one_not_yet_stored_plans_after_it() {
     let ctx = context();

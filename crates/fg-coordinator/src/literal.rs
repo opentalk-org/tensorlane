@@ -113,7 +113,7 @@ pub(crate) async fn sync(cx: &Ctx<'_>, table: &str, mut rows: Frames<'_>) -> Res
     let (mut writes, mut files) = (FuturesOrdered::new(), vec![]);
     let mut frame = Some(first);
     while let Some(c) = frame {
-        let c = if c.num_rows() > 0 { crate::validate::typed(cx, (t, table), &keyed(&c)?).await? } else { c };
+        let c = if c.num_rows() > 0 { crate::edits::typed(cx, (t, table), &keyed(&c)?).await? } else { c };
         if let Some((tail, from)) = sync.frame(&c).await?.filter(|(tail, _)| tail.num_rows() > 0) {
             let b = match block {
                 Some(b) => b,

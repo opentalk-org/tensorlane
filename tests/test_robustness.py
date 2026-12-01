@@ -272,6 +272,7 @@ def test_invalid_definitions_fail_at_definition(p, shape, tmp_path):
         "empty op name": lambda: fg.op(m.g, name=""),
         "empty output name": lambda: m.build(p, t, ""),
         "reserved output name": lambda: m.build(p, t, "_r"),
+        "missing input column": lambda: p.table("miss", fg.op(m.g, name="miss")(t.nope)),
     }
     for i, options in enumerate(BAD_OPTIONS):
         definitions[f"options {options}"] = lambda i=i, options=options: m.build(p, t, f"b{i}", **options)
@@ -279,6 +280,7 @@ def test_invalid_definitions_fail_at_definition(p, shape, tmp_path):
         if not isinstance(raises(define), ValueError | TypeError):
             bad.append(f"{label}: no ValueError or TypeError at definition")
     assert bad == []
+    assert "miss" not in {r["name"] for r in p.sql("SELECT name FROM fg.tables").to_pylist()}
     assert [r["x"] for r in rows_of(p, "t")] == list(range(N))  # nothing poisoned
     out = m.build(p, p.table("t"))
     assert out.run().status == "succeeded", out.why()

@@ -272,7 +272,9 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
             _ => continue,
         };
         let head = |t: &str| lease.heads.iter().find(|h| h.0 == t);
-        let writes = name.table().filter(|_| value.is_none()).and_then(head).map(|h| h.1);
+        // A loop member's rows go to its own table: an unnamed output's is its writer's.
+        let table = fg_logic::loops::output_table(&ir.graph, name).filter(|_| value.is_none());
+        let writes = table.and_then(head).map(|h| h.1);
         let (mut streams, mut others, mut keys) = (vec![], vec![], vec![]);
         for (param, p) in params {
             let Param::Stream { table, column, .. } = p else {

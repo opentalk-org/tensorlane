@@ -45,9 +45,9 @@ def rows(n: int) -> list[dict]:
 
 
 def calls(p, op: str) -> int:
-    return p.sql(
-        "SELECT count(*) AS n FROM fg.calls WHERE op = ? AND status = 'succeeded'", [op]
-    ).to_pylist()[0]["n"]
+    """Rows `op` computed: a call can carry several rows (system-tables.md fg.calls `rows_in`)."""
+    q = "SELECT coalesce(sum(rows_in), 0) AS n FROM fg.calls WHERE op = ? AND status = 'succeeded'"
+    return p.sql(q, [op]).to_pylist()[0]["n"]
 
 
 @fg.graph

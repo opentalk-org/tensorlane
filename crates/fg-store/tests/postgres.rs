@@ -57,10 +57,8 @@ async fn exercise(c: &Catalog) -> Result<String> {
     assert_eq!((c.delete::<Secret>(z.clone()).await?, c.delete::<Secret>(z).await?), (1, 0), "secret rm");
     let filter = Some("org = ? AND name <> '?'".into());
     let q = Query { filter, binds: vec!["o".into()], ..Default::default() };
-    let at = async |hi| c.link_at(k1, 0, &Pos(vec![0, hi])).await.unwrap().map(|l| l.k);
     let ranks = (c.rank(t, "w1").await?, c.rank(t, "w2").await?, c.rank(t, "w1").await?);
-    let reads =
-        (c.chains(&[k1, k2]).await?, at(3).await, at(10).await, at(40).await, ranks, c.keeps(k1).await?);
+    let reads = (c.chains(&[k1, k2]).await?, ranks, c.keeps(k1).await?);
     let names = ["versions", "recipes", "tables", "jobs", "ops", "workers", "edges", "projects", "nodes"];
     let system = try_join_all(names.map(|n| fg_store::system::rows(c, n))).await?;
     let system: Vec<_> = system.into_iter().flatten().map(content).collect();
@@ -71,12 +69,7 @@ async fn exercise(c: &Catalog) -> Result<String> {
 async fn both_backends_answer_records_alike() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let lite = exercise(&Catalog::connect(&format!("sqlite://{}/c", dir.path().display())).await?).await?;
-    assert!(
-        lite.contains("[0, 255]")
-            && !lite.contains("\"z\"")
-            && lite.contains("Some(0), Some(1), Some(1), (1, 2, 1), []"),
-        "{lite}"
-    );
+    assert!(lite.contains("[0, 255]") && !lite.contains("\"z\"") && lite.contains("(1, 2, 1), []"), "{lite}");
     let Some(pg) = postgres().await else { return Ok(()) };
     assert_eq!(exercise(&pg).await?, lite);
     Ok(())

@@ -43,7 +43,7 @@ pub async fn plan(
     catalog: &Catalog,
     cache: &HeadCache,
     ir: &[u8],
-    opts: &fg_model::rpc::RunOptions,
+    opts: Option<&fg_model::rpc::RunOptions>, // None: a definition's check, where every node would run
 ) -> Result<Plan, ControlError> {
     let mut graph = GraphSpec::decode(ir)?;
     let ctx = sql::context(store, catalog).await?;
@@ -92,6 +92,11 @@ pub async fn plan(
             facts.columns.entry((name.clone(), f.name().clone())).or_insert(Recorded::Input);
         }
     }
+    let Some(opts) = opts else {
+        let selection = Selection { run: graph.nodes.keys().cloned().collect(), ..Selection::default() };
+        refuse::check(&graph, &selection, &facts)?;
+        return Ok(Plan { graph, selection, heads, views: facts.view_reads });
+    };
     for (name, node) in graph.nodes.iter_mut() {
         if let (Name::Writer { table, source }, Node::Writer { rank, .. }) = (name, node)
             && let Some((t, _)) = heads.get(table)
@@ -214,12 +219,10 @@ pub async fn lance(
         let Some(v) = *v else { continue };
         let lance = match catalog.head_row(*t).await? {
             Some(h) if h.version == v => Some(h.lance),
-            _ => catalog
-                .versions_after(*t, v.saturating_sub(1))
-                .await?
-                .into_iter()
-                .find(|r| r.version == v)
-                .map(|r| r.lance),
+            _ => {
+                let after = catalog.versions_after(*t, v.saturating_sub(1)).await?;
+                after.into_iter().find(|r| r.version == v).map(|r| r.lance)
+            }
         };
         out.extend(lance.map(|l| (*t, l)));
     }
@@ -227,16 +230,6 @@ pub async fn lance(
 }
 
 /// The op keys of the columns and rows a lease writes: cell runs and stored chains are found by op key.
-/// The op a node runs, if it runs one.
-pub(crate) fn op_spec(n: &Node) -> Option<&fg_logic::ir::OpSpec> {
-    match n {
-        Node::Column { op, .. } | Node::Value { op, .. } | Node::Rows { op, .. } | Node::Actor { op, .. } => {
-            Some(op)
-        }
-        Node::Writer { .. } | Node::View { .. } => None,
-    }
-}
-
 pub fn op_keys(graph: &GraphSpec, names: &[Name]) -> Vec<Key> {
     let op = |n: &Name| match graph.nodes.get(n)? {
         Node::Column { op, .. } | Node::Rows { op, .. } => Some(op.op_key),
@@ -380,18 +373,17 @@ pub(crate) fn fold_loops(plan: &Plan, targets: &mut Vec<crate::jobs::Target>) {
 /// The tables `lease` writes: its table, and the other member tables of a loop component's lease.
 pub fn writes(lease: &Lease) -> Vec<TableId> {
     let Work::Graph(ir) = &lease.work else { return vec![lease.table] };
-    let names = fg_logic::ir::LeaseIr::decode(ir).map(|ir| ir.run).unwrap_or_default();
-    let named = |h: &&(String, TableId, Option<u64>)| names.iter().any(|n| n.table() == Some(h.0.as_str()));
-    let mut out: Vec<TableId> = lease.heads.iter().filter(named).map(|h| h.1).collect();
-    out.push(lease.table);
-    out.sort();
-    out.dedup();
-    out
+    let Ok(ir) = fg_logic::ir::LeaseIr::decode(ir) else { return vec![lease.table] };
+    let tables: Vec<&str> =
+        ir.run.iter().filter_map(|n| fg_logic::loops::output_table(&ir.graph, n)).collect();
+    let named = |h: &&(String, TableId, Option<u64>)| tables.contains(&h.0.as_str());
+    let out = lease.heads.iter().filter(named).map(|h| h.1).chain([lease.table]);
+    out.collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 /// A lease's environment: the job's bundle and lock, and the workers that list one of its ops.
 pub fn env(graph: &GraphSpec, names: &[Name], submit: &Submit) -> Env {
-    let op = |n: &Name| Some(op_spec(graph.nodes.get(n)?)?.name.as_str());
+    let op = |n: &Name| Some(crate::op_spec(graph.nodes.get(n)?)?.name.as_str());
     let ops: Vec<&str> = names.iter().filter_map(op).collect();
     let runs = |w: &&WorkerDef| w.ops.iter().any(|l| ops.contains(&l.op.as_str()));
     let workers = submit.workers.iter().filter(runs).cloned().collect();

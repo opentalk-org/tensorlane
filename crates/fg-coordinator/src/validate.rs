@@ -10,9 +10,9 @@
 //! leaves the later part and its stream's rest for the next round.
 
 use crate::intake::{Pending, StreamId, Taken};
+use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt32Type, UInt64Type};
-use arrow_array::{RecordBatch, cast::AsArray};
-use arrow_schema::{Field, Schema};
+use arrow_schema::{DataType, Field, Schema};
 use fg_logic::commit::{self, Fail, Side, Verdict};
 use fg_model::formats::Row;
 use fg_model::ids::{FileId, JobId, Key, Pos, RowAddr, TableId};
@@ -20,7 +20,6 @@ use fg_model::wire::{Ids as IdsMsg, Part};
 use fg_model::{Error, Result};
 use fg_store::keymap::{self, Run};
 use fg_store::{catalog::Catalog, objstore::Store, tables};
-use lance::deps::datafusion::{arrow::util::display::array_value_to_string, common::TableReference as Named};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Where an `_id` row is: its position (evidence; empty for a committed row) and its address.
@@ -135,10 +134,6 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken) -> Result<(Hi
         let version: BTreeMap<FileId, u64> = newer.iter().map(|f| (f.id, f.version)).collect();
         let live =
             |(k, row): (Key, Option<Row>)| Some((k, row.filter(|r| !voided.contains(&(t, r.file, r.row)))?));
-        if std::env::var_os("FG_VALDBG").is_some() {
-            let f: Vec<_> = keys.iter().zip(&found).filter_map(|(k, r)| Some((k.0[0], (*r)?))).collect();
-            eprintln!("VALDBG t {t:?} voided {voided:?} found {f:?}");
-        }
         let hit: Vec<(Key, Row)> = keys.into_iter().zip(found).filter_map(live).collect();
         // The versions of the hit rows only: reading all of a table's versions grows with its age.
         let versions: BTreeSet<u64> = hit.iter().filter_map(|(_, r)| version.get(&r.file).copied()).collect();
@@ -159,20 +154,53 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken) -> Result<(Hi
 }
 
 /// The jobs failed by type validation, with the evidence; a `Null` (in `[]`) takes the other type.
-fn types(parts: &[(JobId, &Part)], stored: &Stored) -> Vec<(JobId, String)> {
+fn types<'a>(
+    parts: &[(usize, usize, JobId, &'a Part)],
+    stored: &Stored,
+) -> (Vec<(JobId, String)>, Vec<(usize, usize)>, Widen) {
     let mut seen: BTreeMap<TableId, Schema> = BTreeMap::new();
-    let mut failed = vec![];
-    for (job, p) in parts {
-        // A written fragment keeps its types: each stored column must be written as stored.
-        let name = fg_store::schema::type_name;
-        let stored = p.files.iter().flat_map(|f| &f.columns).filter_map(|(n, t)| {
-            let have = stored.get(&p.table)?.field_with_name(n).ok()?.data_type();
-            let t = value_type(n, t).ok()?.data_type().clone();
-            let differ = name(have) != name(&t) && commit::filled(have, &t).is_none();
-            differ.then(|| format!("column {n} is {have}; the part writes {t}"))
-        });
-        if let Some(why) = stored.into_iter().next() {
-            failed.push((*job, why));
+    let (mut failed, mut defer, mut widen) = (vec![], vec![], vec![]);
+    let name = fg_store::schema::type_name;
+    let wider = |h: Option<&DataType>, f: &Field| {
+        let t = f.data_type();
+        h.is_some_and(|h| {
+            ![&DataType::Null, t].contains(&h)
+                && fg_store::schema::widen(f.name(), h, t).ok().as_ref() == Some(t)
+        })
+    };
+    let fragments =
+        |p: &'a Part| p.files.iter().flat_map(|f| &f.columns).filter_map(|(n, t)| value_type(n, t).ok());
+    // Each fragment column's narrowest type this round: wider parts wait for the next round.
+    let mut low: BTreeMap<(TableId, String), DataType> = BTreeMap::new();
+    for (_, _, _, p) in parts {
+        for f in fragments(p) {
+            let low = low.entry((p.table, f.name().clone())).or_insert_with(|| f.data_type().clone());
+            if wider(Some(f.data_type()), &f.clone().with_data_type(low.clone())) {
+                *low = f.data_type().clone();
+            }
+        }
+    }
+    for &(s, i, job, p) in parts {
+        let (mut late, mut why) = (false, None);
+        for f in fragments(p) {
+            let have =
+                stored.get(&p.table).and_then(|s| s.field_with_name(f.name()).ok()).map(|h| h.data_type());
+            late |= wider(low.get(&(p.table, f.name().clone())), &f);
+            if wider(have, &f) {
+                late = true;
+                widen.push((job, p.table, f.clone()));
+            } else if let Some(h) =
+                have.filter(|h| name(h) != name(f.data_type()) && commit::filled(h, f.data_type()).is_none())
+            {
+                why = Some(format!("column {} is {h}; the part writes {}", f.name(), f.data_type()));
+            }
+        }
+        if let Some(why) = why {
+            failed.push((job, why));
+            continue;
+        }
+        if late {
+            defer.push((s, i));
             continue;
         }
         let cells = p.cells.iter().map(|c| (&c.column, &c.value_type));
@@ -181,7 +209,7 @@ fn types(parts: &[(JobId, &Part)], stored: &Stored) -> Vec<(JobId, String)> {
         let schema = match fields {
             Ok(f) => Schema::new(f),
             Err(e) => {
-                failed.push((*job, e.to_string()));
+                failed.push((job, e.to_string()));
                 continue;
             }
         };
@@ -189,95 +217,10 @@ fn types(parts: &[(JobId, &Part)], stored: &Stored) -> Vec<(JobId, String)> {
         let before = seen.entry(p.table).or_insert_with(Schema::empty);
         match fg_store::schema::merged(before, &schema, &files) {
             Ok(merged) => *before = merged,
-            Err(why) => failed.push((*job, why)),
+            Err(why) => failed.push((job, why)),
         }
     }
-    failed
-}
-
-/// `rows` with each column the table stores cast to its stored type (none before its first rows). A column whose type does
-/// not widen to it (the rule job outputs follow), or widens past it (a fragment column keeps its
-/// type), fails naming the column. An all-null stored column takes the rows' type first (`retype_nulls`).
-pub(crate) async fn typed(
-    cx: &crate::edits::Ctx<'_>,
-    (t, table): (TableId, &str),
-    rows: &RecordBatch,
-) -> Result<RecordBatch> {
-    let (store, catalog) = (cx.store, cx.catalog);
-    if catalog.head(t).await?.is_none() {
-        return Ok(rows.clone());
-    }
-    let schema = async || {
-        let ctx = fg_store::sql::context(store, catalog).await?;
-        let named = if table.starts_with("fg.") { Named::from(table) } else { Named::bare(table) }; // as written
-        let provider =
-            ctx.table_provider(named).await.map_err(|e| Error::Failed(format!("table {table}: {e}")));
-        Ok::<_, Error>(provider?.schema())
-    };
-    let mut stored = schema().await?;
-    if retype_nulls(store, catalog, t, &stored, &rows.schema()).await? | widen(cx, t, &stored, rows).await? {
-        stored = schema().await?;
-    }
-    let (mut fields, mut columns) = (vec![], vec![]);
-    for (f, c) in rows.schema().fields().iter().zip(rows.columns()) {
-        let (n, t, name) = (f.name(), f.data_type(), fg_store::schema::type_name);
-        let have = match stored.field_with_name(n) {
-            Ok(have) if name(have.data_type()) != name(t) => have.data_type(),
-            _ => {
-                fields.push(f.clone());
-                columns.push(c.clone());
-                continue;
-            }
-        };
-        if fg_store::schema::widen(n, have, t).ok().as_ref() != Some(have) {
-            let value = (0..c.len()).find(|i| c.is_valid(*i)).map(|i| array_value_to_string(c, i));
-            let (have, t) = (have.to_string().to_lowercase(), t.to_string().to_lowercase());
-            let value = value.transpose()?.unwrap_or_default();
-            return Err(Error::Invalid(format!("column {n} holds {have}; {t} value {value:?} does not fit")));
-        }
-        columns.push(fg_store::schema::cast(n, c, have)?);
-        fields.push(std::sync::Arc::new(f.as_ref().clone().with_data_type(have.clone())));
-    }
-    let schema = Schema::new_with_metadata(fields, rows.schema().metadata().clone());
-    Ok(RecordBatch::try_new(std::sync::Arc::new(schema), columns)?)
-}
-
-/// Gives each all-null stored column that `rows` bring values for their type (with its metadata, such
-/// as a codec tag), as one Edit version; whether it did.
-async fn retype_nulls(
-    store: &Store,
-    catalog: &Catalog,
-    t: TableId,
-    stored: &Schema,
-    rows: &Schema,
-) -> Result<bool> {
-    use arrow_schema::DataType::Null;
-    let null = |n: &str| stored.field_with_name(n).is_ok_and(|h| h.data_type() == &Null);
-    let new: Vec<_> = rows.fields().iter().filter(|f| f.data_type() != &Null && null(f.name())).collect();
-    let retype = async |mut lance| {
-        for f in &new {
-            lance = tables::retype(store, t, lance, f.name(), f).await?;
-        }
-        Ok(lance)
-    };
-    Ok(!new.is_empty() && crate::edits::schema_edit(catalog, t, retype).await?)
-}
-
-/// Widens each stored column that `rows` bring a wider type for (an int column given a float), one
-/// version each; whether it did.
-async fn widen(cx: &crate::edits::Ctx<'_>, t: TableId, stored: &Schema, rows: &RecordBatch) -> Result<bool> {
-    let mut done = false;
-    for f in rows.schema().fields() {
-        let Ok(have) = stored.field_with_name(f.name()) else { continue };
-        let (have, to) = (have.data_type(), f.data_type());
-        let wider = fg_store::schema::widen(f.name(), have, to).ok().as_ref() == Some(to);
-        if have != to && have != &arrow_schema::DataType::Null && wider {
-            let ids = cx.blocks.files(tables::widen_ids(cx.catalog, t).await?).await?;
-            tables::widen(cx.store, cx.catalog, t, f.name(), to, ids).await?;
-            done = true;
-        }
-    }
-    Ok(done)
+    (failed, defer, widen)
 }
 
 /// Column `name`'s type as `DataFile.columns`, `CellFile.value_type` and `files.value_type` hold it: its
@@ -305,7 +248,12 @@ pub struct Plan {
     pub keep: Vec<usize>,
     pub failed: Vec<(JobId, String)>,
     pub deletes: BTreeMap<TableId, Vec<RowAddr>>,
+    /// Stored columns widened after the commit (`compact::widen`), for parts that wait on them.
+    pub widen: Widen,
 }
+
+/// Stored columns a round widens: `(job, table, field)`.
+pub type Widen = Vec<(JobId, TableId, Field)>;
 
 /// The stored schemas of the tables a round writes fragments to.
 pub type Stored = BTreeMap<TableId, arrow_schema::SchemaRef>;
@@ -329,7 +277,7 @@ pub(crate) async fn stored(s: &crate::Shared, taken: &Taken) -> Result<Stored> {
 /// Deps outside the taken parts were committed when they were taken.
 pub fn plan(taken: &Taken, job: impl Fn(StreamId) -> JobId, hits: &Hits, stored: &Stored) -> Plan {
     let mut limits: Vec<usize> = taken.iter().map(|(_, ps)| ps.len()).collect();
-    let mut failed: Vec<(JobId, String)> = vec![];
+    let (mut failed, mut widen): (Vec<(JobId, String)>, Widen) = (vec![], vec![]);
     let all: BTreeSet<FileId> =
         taken.iter().flat_map(|(_, ps)| ps.iter().flat_map(|p| provides(&p.part))).collect();
     loop {
@@ -352,8 +300,13 @@ pub fn plan(taken: &Taken, job: impl Fn(StreamId) -> JobId, hits: &Hits, stored:
                 parts.entry(id.1).or_default().push((s, i, job(*id), p));
             }
         }
-        let flat: Vec<(JobId, &Part)> = parts.values().flatten().map(|p| (p.2, &p.3.part)).collect();
-        let (mut fail, mut defer, mut deletes) = (types(&flat, stored), vec![], BTreeMap::new());
+        let flat: Vec<_> = parts.values().flatten().map(|p| (p.0, p.1, p.2, &p.3.part)).collect();
+        let ((mut fail, mut defer, wide), mut deletes) = (types(&flat, stored), BTreeMap::new());
+        for w in wide {
+            if !widen.iter().any(|v| (v.1, v.2.name()) == (w.1, w.2.name())) {
+                widen.push(w);
+            }
+        }
         for (t, ps) in &parts {
             let committed: Vec<(JobId, &[(Key, At)])> =
                 hits.get(t).into_iter().flatten().map(|(j, ids)| (*j, &ids[..])).collect();
@@ -364,7 +317,7 @@ pub fn plan(taken: &Taken, job: impl Fn(StreamId) -> JobId, hits: &Hits, stored:
             deletes.insert(*t, v.deletes);
         }
         if fail.is_empty() && defer.is_empty() {
-            return Plan { keep, failed, deletes };
+            return Plan { keep, failed, deletes, widen };
         }
         for (j, why) in fail {
             for (s, (id, _)) in taken.iter().enumerate() {

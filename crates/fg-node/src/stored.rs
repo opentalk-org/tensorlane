@@ -253,10 +253,6 @@ impl ViewDriver {
                 .iter()
                 .zip(rows.values())
                 .for_each(|(f, r)| by_file.entry(*f).or_default().push(*r));
-            if std::env::var_os("FG_VALDBG").is_some() {
-                let ids = lance::deps::datafusion::arrow::util::pretty::pretty_format_batches(&[out.clone()]);
-                eprintln!("VIEWDBG void {by_file:?} out {}", ids.map(|d| d.to_string()).unwrap_or_default());
-            }
             by_file.into_iter().for_each(|(f, offsets)| sink.void(FileId(f), offsets));
             self.written
                 .insert(&keys_of(at.column(0).as_ref())?, &weighted(&at, &vec![-1; at.num_rows()])?)
@@ -279,10 +275,6 @@ impl ViewDriver {
             return Ok(None);
         }
         let file = sink.rows(&stored).await?;
-        if std::env::var_os("FG_VALDBG").is_some() {
-            let d = lance::deps::datafusion::arrow::util::pretty::pretty_format_batches(&[stored.clone()]);
-            eprintln!("VIEWDBG wrote {file:?} {}", d.map(|d| d.to_string()).unwrap_or_default());
-        }
         self.empty = false;
         let ids = stored.column_by_name("_id").expect("selected").clone();
         let n = stored.num_rows();

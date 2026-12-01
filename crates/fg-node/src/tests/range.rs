@@ -4,9 +4,9 @@ use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, Int64Array, LargeBinary
 use arrow_array::{cast::AsArray, types::Int64Type};
 use fg_logic::ir::OpSpec;
 use fg_model::ids::{FileId, Key, Pos, PosRange, TableId};
-use fg_model::part::LinkRecord;
 use fg_model::record::ChainKind;
 use fg_model::wire::{CallStats, Checkpoint, Init, Mark, Pass, Return, Yield};
+use fg_model::{formats::Loc, part::LinkRecord};
 use futures::future::BoxFuture;
 use std::{sync::Mutex, time::Duration, time::Instant};
 

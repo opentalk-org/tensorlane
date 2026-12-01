@@ -217,7 +217,7 @@ pub struct Meta {
 
 records! {
     Project: "projects" ["id"];
-    Op: "ops" ["op_key"];
+    Op: "ops" ["op_key", "name"];
     Keep: "keeps" ["op_key", "kept_key"];
     Writer: "writers" ["table_id", "name"];
     Chain: "chains" ["call_key"];

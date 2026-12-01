@@ -211,7 +211,7 @@ fn lance_err(e: impl std::fmt::Display) -> Error {
 }
 
 /// `new` with `old`'s field ids where their shapes agree, and fresh ids from `next` elsewhere.
-fn keep_ids(new: &mut lance::datatypes::Field, old: &lance::datatypes::Field, next: &mut i32) {
+pub(crate) fn keep_ids(new: &mut lance::datatypes::Field, old: &lance::datatypes::Field, next: &mut i32) {
     (new.id, new.parent_id) = (old.id, old.parent_id);
     for (i, child) in new.children.iter_mut().enumerate() {
         match old.children.get(i).filter(|o| o.name == child.name) {

@@ -1,6 +1,6 @@
 use super::*;
 use arrow_array::cast::AsArray;
-use fg_model::{Error, formats::Span, ids::FileId, rpc::TokenKind};
+use fg_model::{Error, rpc::TokenKind};
 use futures::TryStreamExt;
 
 fn grant(kind: TokenKind, org: &str) -> Grant {
@@ -8,7 +8,7 @@ fn grant(kind: TokenKind, org: &str) -> Grant {
 }
 
 #[tokio::test]
-async fn serve_streams_arrow_and_bytes_after_auth() -> Result<()> {
+async fn serve_streams_sql_after_auth() -> Result<()> {
     let s = fg_testkit::TempStore::default();
     let store = Store::new(std::sync::Arc::new(s.faults.clone()), &s.url)?;
     let cat = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await?;
@@ -26,17 +26,6 @@ async fn serve_streams_arrow_and_bytes_after_auth() -> Result<()> {
             .try_collect()
             .await?;
     assert_eq!(none[0].schema().field(0).name(), "x", "an empty result keeps its schema");
-    let bytes: Vec<u8> = (0..=255).cycle().take(1 << 20).collect();
-    let span = Span { pack: FileId(5), off: 1000, len: 600_000 };
-    store.put(&pack_path(span.pack), bytes.clone().into()).await?;
-    let read = async |g: Grant, r: Range<u64>| {
-        let chunks: Vec<Bytes> = serve_blob(&store, &g, LOCAL_ORG, span, r).await?.try_collect().await?;
-        Ok::<_, Error>((chunks.len(), chunks.concat()))
-    };
-    let (n, got) = read(ok.clone(), 10..600_000).await?;
-    assert_eq!((n > 1, &got[..]), (true, &bytes[1010..601_000]), "ranges stream in pieces");
-    assert_eq!(read(ok.clone(), 599_990..700_000).await?.1, &bytes[600_990..601_000], "clipped to the blob");
-    assert!(matches!(read(other, 0..10).await, Err(Error::Denied(_))));
     let node = grant(TokenKind::Node, LOCAL_ORG);
     assert!(
         serve_sql((&store, &cat), &node, q, &Params::None, &[], &[], None).await.is_err(),
