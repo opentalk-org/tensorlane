@@ -36,7 +36,8 @@ pub(crate) const P: u32 = 64;
 /// The buckets of one `by=` call; a bucket starts on its first row.
 pub(crate) struct Buckets {
     spec: Spec,
-    host: Arc<dyn Host>,
+    /// Bucket b's calls run on process b mod their number (core-model §5).
+    hosts: Vec<Arc<dyn Host>>,
     call_key: Key,
     by: String,
     block: i64,
@@ -50,7 +51,7 @@ impl Buckets {
     /// `starts` are the decisions of buckets with stored links; the others start fresh in `block`.
     pub fn new(
         spec: Spec,
-        host: Arc<dyn Host>,
+        hosts: Vec<Arc<dyn Host>>,
         call_key: Key,
         by: &str,
         block: i64,
@@ -60,7 +61,7 @@ impl Buckets {
         let (by, ranges) = (by.to_owned(), BTreeMap::new());
         Buckets {
             spec: Spec { kind: ChainKind::Bucket, ..spec },
-            host,
+            hosts,
             call_key,
             by,
             block,
@@ -78,7 +79,8 @@ impl Buckets {
                 block: self.block,
                 ..Start::default()
             });
-            let mut r = Range::new(self.spec.clone(), self.host.clone(), start);
+            let host = self.hosts[b as usize % self.hosts.len()].clone();
+            let mut r = Range::new(self.spec.clone(), host, start);
             (r.chain.bucket, r.wake) = (Some(b), self.wake.clone());
             r
         })

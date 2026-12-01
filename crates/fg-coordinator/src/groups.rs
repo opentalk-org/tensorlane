@@ -24,7 +24,8 @@ use crate::leases::{Held, NodeRef, Offer, bytes, place};
 use fg_logic::ir::{GraphSpec, Name, Node};
 use fg_model::ids::TableId;
 use fg_model::ids::{GenId, JobId};
-use fg_model::rpc::WorkerDef;
+use fg_model::record::VersionKind;
+use fg_model::rpc::{Submit, WorkerDef};
 use fg_model::wire::Lease;
 use fg_model::wire::{Msg, Region, Steal, Stolen};
 use fg_model::{Error, Result};
@@ -148,10 +149,15 @@ impl Shared {
                 .ok_or_else(|| Error::NotFound(format!("node {name:?}")))?;
             node.draining = true;
             let (control, gens) = (node.control.clone(), node.leases.iter().copied().collect::<Vec<GenId>>());
+            let cert = node.link.peer().cert;
             let leases =
                 gens.into_iter().filter_map(|g| Some((g, fleet.leases.get(&g)?.lease.region.clone())));
-            (control, leases.collect::<Vec<_>>())
+            (control, leases.collect::<Vec<_>>(), cert)
         };
+        // It may not join again: its certificate and the token it joined with stop admitting it.
+        if let (Some(fleet), Some(cert)) = (self.projects.get(), &leases.2) {
+            fleet.forget(cert).await?;
+        }
         for (g, region) in leases.1 {
             self.steal(g, region).await;
         }
@@ -330,3 +336,49 @@ fn peers(
 #[cfg(test)]
 #[path = "tests/groups.rs"]
 mod tests;
+
+impl Shared {
+    /// Once its leases drained, a job whose editable target tables were edited since it read them
+    /// runs again over what the edits changed, in more leases of the same job (execution.md: a
+    /// listed editable input is live); whether it did.
+    pub(crate) async fn caught_up(self: &Arc<Self>, job: JobId) -> bool {
+        let again = self.runs.lock().unwrap().get(&job).and_then(|r| r.again.clone());
+        let Some((submit, read)) = again else { return false };
+        match self.again(job, &submit, &read).await {
+            Ok(started) => started,
+            Err(e) => (self.fail(job, format!("catching up with edits: {e}")).await, true).1,
+        }
+    }
+
+    async fn again(self: &Arc<Self>, job: JobId, submit: &Submit, read: &[(TableId, u64)]) -> Result<bool> {
+        let mut edited = false;
+        for &(t, v) in read {
+            let after = self.catalog.versions_after(t, v).await?;
+            edited |= after.iter().any(|v| matches!(v.kind, VersionKind::Edit | VersionKind::Restore));
+        }
+        let planned = match edited {
+            true => self.targets(submit).await.map_err(|e| Error::Invalid(e.to_string()))?,
+            false => return Ok(false),
+        };
+        let (plan, targets, _) = planned;
+        let heads = self.editable(&plan, &targets).await?;
+        let Some(mut record) = self.runs.lock().unwrap().get(&job).map(|r| r.record.clone()) else {
+            return Ok(false);
+        };
+        let grants = self.start(&mut record, &plan, targets, submit).await?;
+        if let Some(run) = self.runs.lock().unwrap().get_mut(&job) {
+            run.open += grants.iter().map(Vec::len).sum::<usize>();
+            run.again = Some((Arc::new(submit.clone()), heads));
+        }
+        for group in grants.iter() {
+            group
+                .iter()
+                .for_each(|(l, ids)| self.intake.lock().unwrap().lease(l.generation, job, ids.clone()));
+        }
+        let started = !grants.is_empty();
+        for group in grants {
+            self.grant_group(group.into_iter().map(|g| g.0).collect()).await;
+        }
+        Ok(started)
+    }
+}

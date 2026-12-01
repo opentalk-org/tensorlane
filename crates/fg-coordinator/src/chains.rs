@@ -29,6 +29,57 @@ use fg_store::records::pos_key;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The stored chains on the tables `lease` writes whose op has the name of one it runs under
+/// another key, not kept, with the rows of their links (`LeaseState::stale`): a code change
+/// replaces a stream's or source's output, so its old rows go when the new code writes.
+pub(crate) async fn stale(
+    s: &crate::Shared,
+    lease: &Lease,
+    op_keys: &[Key],
+) -> Result<Vec<(fg_model::part::ChainRecord, Vec<fg_model::formats::Loc>)>> {
+    let ids = crate::facts::writes(lease).iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(", ");
+    if op_keys.is_empty() {
+        return Ok(vec![]);
+    }
+    let q = |filter: String, binds: Vec<serde_json::Value>| Query {
+        filter: Some(filter),
+        binds,
+        ..Query::default()
+    };
+    let chains = format!("SELECT op_key FROM chains WHERE table_id IN ({ids}) AND links > 0");
+    let marks = vec!["?"; op_keys.len()].join(", ");
+    let keys = op_keys.iter().map(|k| k.to_string().into()).collect();
+    let ops = s
+        .catalog
+        .rows::<fg_model::fleet::Op>(q(format!("op_key IN ({chains}) OR op_key IN ({marks})"), keys))
+        .await?;
+    let kept = lease.state.keeps.iter().flat_map(|k| &k.1);
+    let current: Vec<Key> = op_keys.iter().chain(kept).copied().collect();
+    let names: std::collections::BTreeSet<&str> =
+        ops.iter().filter(|o| op_keys.contains(&o.op_key)).map(|o| o.name.as_str()).collect();
+    let old =
+        |k: &Key| !current.contains(k) && ops.iter().any(|o| o.op_key == *k && names.contains(&*o.name));
+    let mut out = vec![];
+    let all = s.catalog.rows::<Chain>(q(format!("table_id IN ({ids}) AND links > 0"), vec![])).await?;
+    for c in all.into_iter().filter(|c| old(&c.op_key) && c.kind != ChainKind::Group) {
+        let links =
+            s.catalog.rows::<LinkRow>(q("call_key = ?".into(), vec![c.call_key.to_string().into()])).await?;
+        let mut rows = vec![];
+        for l in links {
+            let loc: Vec<fg_model::formats::Loc> =
+                serde_json::from_str(&l.rows).map_err(|e| Error::Corrupt(format!("links row: {e}")))?;
+            rows.extend(loc);
+        }
+        let (call_key, op_key, block, kind, status) = (c.call_key, c.op_key, c.block, c.kind, c.status);
+        let seed = c.seed as u64;
+        out.push((
+            fg_model::part::ChainRecord { call_key, op_key, block, kind, status, links: 0, seed },
+            rows,
+        ));
+    }
+    Ok(out)
+}
+
 /// The catalog rows of the chains and links `part` (of table `t`, for `job`) closes.
 pub(crate) fn rows(t: TableId, job: JobId, part: &Part, now: Time) -> Result<(Vec<Chain>, Vec<LinkRow>)> {
     let chain = |c: &fg_model::part::ChainRecord| Chain {

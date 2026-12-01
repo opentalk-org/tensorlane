@@ -263,6 +263,11 @@ async fn tokens_are_checked_minted_and_revoked() {
     assert!(auth::open(&stored().await, &secret).is_ok());
     c.control(Rpc::TokenRevoke { id }, vec![]).await.unwrap();
     assert!(auth::open(&stored().await, &secret).is_err(), "revoked");
+    let update = async |v: &str| c.control(Rpc::Upgrade { version: v.into() }, vec![]).await.map(|a| a.reply);
+    let Ok(Reply::Json(now)) = update("latest").await else { panic!("the cluster's version") };
+    let now: serde_json::Value = serde_json::from_str(&now).unwrap();
+    assert_eq!(now["version"], crate::leases::VERSION, "the newest installed is the running one");
+    assert!(update("0.0.0-never").await.is_err(), "a version that is not installed fails");
 }
 
 #[tokio::test]

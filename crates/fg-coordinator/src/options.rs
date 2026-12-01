@@ -6,7 +6,8 @@
 use fg_logic::ir::{GraphSpec, Name, Node};
 use fg_model::Result;
 use fg_model::ids::{FileId, JobId, Key, TableId};
-use fg_model::record::Coverage;
+use fg_model::record::{Coverage, TableKind};
+use fg_model::rpc::SliceRows;
 use fg_store::catalog::Catalog;
 use fg_store::objstore::Store;
 
@@ -18,19 +19,24 @@ pub(crate) async fn lease_options(
     names: &[Name],
 ) -> Result<fg_model::lease::LeaseOptions> {
     let slice = slices(store, catalog, &run.slices, graph, names).await?;
-    let refresh = names.iter().filter_map(|n| match graph.nodes.get(n) {
-        Some(Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) => Some(op),
-        _ => None,
-    });
+    let refresh = names.iter().filter_map(|n| op_of(graph, n));
     let refresh = refresh.filter(|op| run.refresh.contains(&op.name)).map(|op| op.op_key).collect();
     let table = catalog.tables().await?.into_iter().find(|x| x.id == t);
     let disk_cache = table.as_ref().is_some_and(|x| x.disk_cache);
     let index = table.map(|x| serde_json::from_str(&x.index_cols).unwrap_or_default()).unwrap_or_default();
     let (follow, limit) = (run.follow, run.limit);
+    let only =
+        |o: &&fg_logic::ir::OpSpec| run.slices.iter().any(|s| s.op == o.name && s.rows == SliceRows::Only);
+    let only = names.iter().filter_map(|n| match graph.nodes.get(n) {
+        Some(Node::Column { op, .. }) => Some(op).filter(only).map(|op| op.op_key),
+        _ => None,
+    });
+    let only = only.collect();
     Ok(fg_model::lease::LeaseOptions {
         follow,
         limit,
         slice,
+        only,
         index,
         refresh,
         disk_cache,
@@ -47,12 +53,8 @@ pub(crate) async fn keep(
     opts: &fg_model::rpc::RunOptions,
     outputs: &std::collections::BTreeMap<Name, Key>,
 ) -> Result<()> {
-    use fg_logic::ir::Node;
     for name in &selection.run {
-        let op = match graph.nodes.get(name) {
-            Some(Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) => op,
-            _ => continue,
-        };
+        let Some(op) = op_of(graph, name) else { continue };
         let Some(&old) = outputs.get(name).filter(|k| **k != op.op_key && opts.keep.contains(&op.name))
         else {
             continue;
@@ -76,10 +78,7 @@ async fn slices(
 ) -> Result<Vec<(Key, Vec<String>)>> {
     let mut out = vec![];
     for name in names {
-        let op = match graph.nodes.get(name) {
-            Some(Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) => op,
-            _ => continue,
-        };
+        let Some(op) = op_of(graph, name) else { continue };
         for slice in slices.iter().filter(|s| s.op == op.name) {
             let params = crate::control::params(&slice.params)?;
             let batches = fg_store::sql::query_with(store, catalog, &slice.sql, &params).await?;
@@ -199,14 +198,17 @@ pub(crate) async fn expanded_by(catalog: &Catalog, graph: &GraphSpec) -> Result<
     Ok(out)
 }
 
+/// The op of node `n`, if it runs one.
+fn op_of<'g>(graph: &'g GraphSpec, n: &Name) -> Option<&'g fg_logic::ir::OpSpec> {
+    match graph.nodes.get(n) {
+        Some(Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) => Some(op),
+        _ => None,
+    }
+}
+
 /// Whether `refresh=` (whole or sliced) names an op among `names`: its lease runs although covered.
 pub(crate) fn refreshes(graph: &GraphSpec, names: &[Name], run: &fg_model::rpc::RunOptions) -> bool {
-    let op = |n: &Name| match graph.nodes.get(n) {
-        Some(Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) => {
-            Some(op.name.as_str())
-        }
-        _ => None,
-    };
+    let op = |n: &Name| op_of(graph, n).map(|o| o.name.as_str());
     let named = |o: &str| run.refresh.iter().any(|r| r == o) || run.slices.iter().any(|s| s.op == o);
     names.iter().filter_map(op).any(named)
 }
@@ -261,6 +263,35 @@ pub(crate) async fn stored_recipes(
 }
 
 impl crate::Shared {
+    /// The editable tables among `targets` with their heads at `plan`: edits to them while the
+    /// job runs reach its outputs (`groups::caught_up`).
+    pub(crate) async fn editable(
+        &self,
+        plan: &crate::facts::Plan,
+        targets: &[crate::jobs::Target],
+    ) -> Result<Vec<(TableId, u64)>> {
+        let tables = self.catalog.tables().await?;
+        let editable = |t: TableId| tables.iter().any(|x| x.id == t && x.kind == TableKind::Editable);
+        let heads = targets.iter().filter_map(|x| plan.heads.get(&x.table).and_then(|h| Some((h.0, h.1?))));
+        Ok(heads.filter(|h| editable(h.0)).collect())
+    }
+
+    /// The output table of `names`: a view's or writers' is created on first use; a column's or a
+    /// value's input exists.
+    pub(crate) async fn output(&self, table: &str, names: &[Name]) -> Result<TableId> {
+        match names.iter().find(|n| !matches!(n, Name::Column { .. } | Name::Value(_))) {
+            Some(Name::View(_)) => self.catalog.table(table, TableKind::View).await,
+            Some(_) => self.catalog.table(table, TableKind::Op).await,
+            None => self
+                .catalog
+                .table_id(table)
+                .await?
+                .ok_or_else(|| fg_model::Error::NotFound(format!("table {table:?}"))),
+        }
+    }
+}
+
+impl crate::Shared {
     /// Claims the columns `job` defines; a running job defining one with other code refuses it.
     pub(crate) fn claim(
         &self,
@@ -286,56 +317,6 @@ impl crate::Shared {
         }
         Ok(())
     }
-}
-
-/// The stored chains on the tables `lease` writes whose op has the name of one it runs under
-/// another key, not kept, with the rows of their links (`LeaseState::stale`): a code change
-/// replaces a stream's or source's output, so its old rows go when the new code writes.
-pub(crate) async fn stale(
-    s: &crate::Shared,
-    lease: &fg_model::lease::Lease,
-    op_keys: &[Key],
-) -> Result<Vec<(fg_model::part::ChainRecord, Vec<fg_model::formats::Loc>)>> {
-    use fg_model::fleet::{Chain, LinkRow, Op};
-    use fg_model::record::{ChainKind, Query};
-    let ids = crate::facts::writes(lease).iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(", ");
-    if op_keys.is_empty() {
-        return Ok(vec![]);
-    }
-    let q = |filter: String, binds: Vec<serde_json::Value>| Query {
-        filter: Some(filter),
-        binds,
-        ..Query::default()
-    };
-    let chains = format!("SELECT op_key FROM chains WHERE table_id IN ({ids}) AND links > 0");
-    let marks = vec!["?"; op_keys.len()].join(", ");
-    let keys = op_keys.iter().map(|k| k.to_string().into()).collect();
-    let ops = s.catalog.rows::<Op>(q(format!("op_key IN ({chains}) OR op_key IN ({marks})"), keys)).await?;
-    let kept = lease.state.keeps.iter().flat_map(|k| &k.1);
-    let current: Vec<Key> = op_keys.iter().chain(kept).copied().collect();
-    let names: std::collections::BTreeSet<&str> =
-        ops.iter().filter(|o| op_keys.contains(&o.op_key)).map(|o| o.name.as_str()).collect();
-    let old =
-        |k: &Key| !current.contains(k) && ops.iter().any(|o| o.op_key == *k && names.contains(&*o.name));
-    let mut out = vec![];
-    let all = s.catalog.rows::<Chain>(q(format!("table_id IN ({ids}) AND links > 0"), vec![])).await?;
-    for c in all.into_iter().filter(|c| old(&c.op_key) && c.kind != ChainKind::Group) {
-        let links =
-            s.catalog.rows::<LinkRow>(q("call_key = ?".into(), vec![c.call_key.to_string().into()])).await?;
-        let mut rows = vec![];
-        for l in links {
-            let loc: Vec<fg_model::formats::Loc> = serde_json::from_str(&l.rows)
-                .map_err(|e| fg_model::Error::Corrupt(format!("links row: {e}")))?;
-            rows.extend(loc);
-        }
-        let (call_key, op_key, block, kind, status) = (c.call_key, c.op_key, c.block, c.kind, c.status);
-        let seed = c.seed as u64;
-        out.push((
-            fg_model::part::ChainRecord { call_key, op_key, block, kind, status, links: 0, seed },
-            rows,
-        ));
-    }
-    Ok(out)
 }
 
 /// The stored value `name` (its last committed call), or the struct field `fields` selects in

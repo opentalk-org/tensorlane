@@ -10,10 +10,9 @@
 //!   in-flight cell lands on the deleted address and is never visible.
 //! - Literal sync keeps the supplied order: it deletes and re-inserts the suffix from the first
 //!   row that differs. An unchanged literal, and an edit naming a missing `_id`, make no version.
-//! - Rows are found through the `_id` key map, one page per run, and only they are read (a delete
-//!   reads none: it needs only their addresses). Literal
-//!   sync streams the table in `_pos` order against the literal, holding no more old rows than
-//!   the literal has (`suffix`).
+//! - Rows are found through the `_id` key map, one page per run, and only they are read; a delete
+//!   reads none, needing only their addresses. Literal sync streams the table in `_pos` order
+//!   against the literal, holding no more old rows than the literal has (`suffix`).
 
 use crate::blocks::{Blocks, IdGrant};
 use arrow_array::cast::AsArray;
@@ -360,7 +359,7 @@ impl crate::Shared {
     }
 
     /// A client writer's publish stream closed: its gen ends at the last part it sent.
-    pub(crate) async fn writer_closed(&self, g: GenId) {
+    pub(crate) async fn writer_closed(self: &Arc<Self>, g: GenId) {
         if self.writers.lock().unwrap().remove(&g).is_none() {
             return;
         }

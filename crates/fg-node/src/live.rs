@@ -7,13 +7,15 @@
 
 use super::merge::Head;
 use crate::engine::Event;
-use arrow_array::{Array, ArrayRef, RecordBatch};
+use arrow_array::{Array, ArrayRef, RecordBatch, new_null_array};
+use arrow_schema::{DataType, FieldRef, Schema};
 use datafusion::arrow::compute::{cast, interleave};
 use fg_model::ids::{GenId, Pos, TableId};
 use fg_model::wire::{Mark, Msg};
 use fg_model::{Error, Result};
 use lance::deps::datafusion;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 /// A lease's live edge: each message with its writer gen, the writers its lease lists (others
@@ -33,14 +35,17 @@ pub(crate) struct Edge {
     writers: Writers,
     columns: Option<BTreeSet<String>>,
     pending: VecDeque<Msg>,
-    /// Whether committed rows wait for the writers: an ordered edge with writers listed.
+    /// Whether committed rows wait for the writers: an ordered live edge.
     holds: bool,
+    /// The types live rows gave the columns read untyped (no cell committed yet).
+    types: HashMap<String, DataType>,
 }
 
 impl Edge {
-    pub(crate) fn new(live: Live, columns: Option<BTreeSet<String>>) -> Edge {
-        let (writers, holds) = (Writers::new(&live), live.ordered && !live.writers.is_empty());
-        Edge { rx: live.rx, writers, columns, pending: VecDeque::new(), holds }
+    /// The edge `live`; `holds`: committed rows wait for its writers, listed or announced later.
+    pub(crate) fn new(live: Live, columns: Option<BTreeSet<String>>, holds: bool) -> Edge {
+        let writers = Writers::new(&live);
+        Edge { rx: live.rx, writers, columns, pending: VecDeque::new(), holds, types: HashMap::new() }
     }
 
     /// `batch`, read committed, once every writer has passed its positions, with the non-NULL
@@ -52,8 +57,14 @@ impl Edge {
             let Some((w, msg)) = self.rx.recv().await else { break };
             self.pending.extend(self.writers.take(w, msg, &self.columns)?);
         }
+        for msg in &self.pending {
+            let Msg::Rows { batch: live, .. } = msg else { continue };
+            for f in live.schema().fields().iter().filter(|f| *f.data_type() != DataType::Null) {
+                self.types.entry(f.name().clone()).or_insert_with(|| f.data_type().clone());
+            }
+        }
         let at: HashMap<&Pos, usize> = pos.iter().enumerate().map(|(i, p)| (p, i)).collect();
-        let (mut batch, mut rest) = (batch, VecDeque::new());
+        let (mut batch, mut rest) = (typed(batch, &self.types)?, VecDeque::new());
         for msg in std::mem::take(&mut self.pending) {
             let Msg::Rows { batch: live, file } = msg else {
                 rest.push_back(msg);
@@ -72,8 +83,24 @@ impl Edge {
     }
 }
 
+/// `held` with its untyped (all-NULL) columns that live rows gave a type in that type.
+fn typed(held: RecordBatch, types: &HashMap<String, DataType>) -> Result<RecordBatch> {
+    let schema = held.schema();
+    let untyped = |f: &FieldRef| (*f.data_type() == DataType::Null).then(|| types.get(f.name())).flatten();
+    if !schema.fields().iter().any(|f| untyped(f).is_some()) {
+        return Ok(held);
+    }
+    let (mut fields, mut columns) = (vec![], vec![]);
+    for (f, c) in schema.fields().iter().zip(held.columns()) {
+        let ty = untyped(f).unwrap_or(f.data_type());
+        fields.push(Arc::new(f.as_ref().clone().with_data_type(ty.clone())));
+        columns.push(if ty == f.data_type() { c.clone() } else { new_null_array(ty, held.num_rows()) });
+    }
+    Ok(RecordBatch::try_new(Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())), columns)?)
+}
+
 /// `held` with the non-NULL values of `live`'s row `j` in its row `i`, for each pair, in the
-/// columns both have but `_pos` and `_id`.
+/// user columns both have.
 fn set(held: &RecordBatch, live: &RecordBatch, pairs: &[(usize, usize)]) -> Result<RecordBatch> {
     if pairs.is_empty() {
         return Ok(held.clone());
@@ -81,8 +108,8 @@ fn set(held: &RecordBatch, live: &RecordBatch, pairs: &[(usize, usize)]) -> Resu
     let mut columns = held.columns().to_vec();
     for (field, values) in live.schema().fields().iter().zip(live.columns()) {
         let Ok(c) = held.schema().index_of(field.name()) else { continue };
-        if matches!(field.name().as_str(), "_pos" | "_id") {
-            continue;
+        if field.name().starts_with('_') {
+            continue; // system columns (`_pos`, `_id`, `_rowaddr`, `__fg_*`) are the reader's own
         }
         let values = cast(values, columns[c].data_type())?;
         let mut take: Vec<(usize, usize)> = (0..held.num_rows()).map(|i| (0, i)).collect();
@@ -272,16 +299,18 @@ impl Writers {
         out
     }
 
-    /// Whether no writer can still send a row at or below `p`.
+    /// Whether no writer can still send a row at or below `p`; a live edge has at least one, so
+    /// none heard yet (all granted after the reader, announced by `Push`) passed nothing.
     fn passed(&self, p: &Pos) -> bool {
-        self.all.values().all(|x| {
-            let sent = match &x.frontier {
-                Frontier::Any => false,
-                Frontier::Above(q) => q >= p,
-                Frontier::Ended => true,
-            };
-            sent && x.head().is_none_or(|h| h > p)
-        })
+        !self.all.is_empty()
+            && self.all.values().all(|x| {
+                let sent = match &x.frontier {
+                    Frontier::Any => false,
+                    Frontier::Above(q) => q >= p,
+                    Frontier::Ended => true,
+                };
+                sent && x.head().is_none_or(|h| h > p)
+            })
     }
 
     /// Every writer ended and nothing is held.

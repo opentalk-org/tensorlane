@@ -16,6 +16,8 @@ import json
 import random
 import sys
 import tempfile
+import threading
+import time
 
 import blake3
 import pyarrow as pa
@@ -24,6 +26,8 @@ from fieldgraph import codec, tensor, walker
 from fieldgraph.blob import Blob
 
 PUT = 8 << 20
+CHUNK = 1024  # values per reply batch
+QUICK = 0.025  # a row of a call running this long sends the rows its call finished before it
 END = {"Mark": "End"}
 _current = [0]
 
@@ -203,3 +207,39 @@ def link_seed(call_key: str, state: bytes) -> int:
     """The seed after a checkpoint: derive(fg-link, [call key, state digest]), the state digest
     being the first 16 bytes of the checkpoint blob's hash. A restart after it gets this seed."""
     return walker.seed(walker.derive(b"fg-link", bytes.fromhex(call_key), blake3.blake3(state).digest()[:16]))
+
+
+class Finished:
+    """A function's values over the rows of its call, sent in order as `Batch`es: at the end, or,
+    while `watch`ed, once a row runs past `QUICK` the rows before it go ahead (the node commits
+    them and hands the rows after it to calls of their own). One lock orders the replies."""
+
+    def __init__(self, inbox: Inbox, returns):
+        self.inbox, self.returns, self.values, self.errors = inbox, returns, [], []
+        self.sent, self.lock, self.stop = 0, threading.Lock(), threading.Event()
+        self.started = time.perf_counter()  # when the running row started
+
+    def watch(self, on: bool) -> None:
+        def run() -> None:
+            while not self.stop.wait(QUICK):
+                if time.perf_counter() - self.started >= QUICK and len(self.values) > self.sent:
+                    self.send()
+
+        if on:
+            threading.Thread(target=run, daemon=True).start()
+
+    def add(self, value, error) -> None:
+        with self.lock:
+            self.values.append(value), self.errors.append(error)
+
+    def send(self) -> None:
+        with self.lock:
+            end = len(self.values)
+            for i in range(self.sent, max(end, 1), CHUNK):
+                out, failed = (
+                    {"value": self.values[i : min(i + CHUNK, end)]},
+                    self.errors[i : min(i + CHUNK, end)],
+                )
+                out |= {"__fg_error": failed} if any(failed) else {}
+                self.inbox.reply("Batch", out, declared={"value": self.returns})
+            self.sent = max(end, 1)

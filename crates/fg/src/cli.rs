@@ -63,7 +63,7 @@ pub(crate) const ARGS: &[(&str, &[A])] = {
 };
 
 /// Location flags every client command takes.
-fn located(c: Command) -> Command {
+pub(crate) fn located(c: Command) -> Command {
     let opt = |n: &'static str, env: &'static str| Arg::new(n).long(n).env(env).global(true);
     c.arg(opt("project", "FG_PROJECT"))
         .arg(opt("store", "FG_STORE").conflicts_with("cluster"))

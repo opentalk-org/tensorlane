@@ -47,6 +47,8 @@ pub(crate) struct Column<'a> {
     pub(crate) limit: Limit,
     /// `refresh={op: view}`: the `_id`s called again, covered or hits.
     pub(crate) sliced: BTreeSet<String>,
+    /// `fg retry`: `sliced` holds the only rows to call; the rest stay as they are.
+    pub(crate) only: bool,
     args: crate::records::CallArgs,
 }
 
@@ -73,7 +75,8 @@ impl<'a> Column<'a> {
         let (policy, limit) =
             (stage.policy(), Limit::new(stage.slots * stage.op.exec.concurrency.max(1) as usize));
         let args = crate::records::CallArgs::of(&stage.params);
-        Column { stage, store, slots, covered, hits, policy, limit, sliced: BTreeSet::new(), args }
+        let (sliced, only) = (BTreeSet::new(), false);
+        Column { stage, store, slots, covered, hits, policy, limit, sliced, only, args }
     }
 
     /// Computes the stage over `batch` but rows in `skip`, whose inputs failed: they get no
@@ -88,13 +91,13 @@ impl<'a> Column<'a> {
         self.computed(batch, skip, probed, None).await
     }
 
-    /// `compute` over rows probed already (`probed`); `sent` hears once its first call is sent.
+    /// `compute` over rows probed already (`probed`); `turn` hears its first call's turn.
     pub(crate) async fn computed(
         &self,
         batch: RecordBatch,
         skip: &BTreeSet<usize>,
         p: Probed,
-        sent: Option<tokio::sync::oneshot::Sender<()>>,
+        turn: Option<crate::slots::Turn>,
     ) -> Result<Computed> {
         let Probed { open, keys, hits } = p;
         let (open, probed): (Vec<usize>, Vec<_>) =
@@ -116,11 +119,11 @@ impl<'a> Column<'a> {
         let costs = cost.map(|c| batcher::costs(&take(c, &rows(&misses), None)?)).transpose()?;
         let groups =
             batcher::pack(misses.len(), self.limit.rows(), costs.as_deref(), st.op.exec.batch.as_ref());
-        let (log, sent) = (std::sync::Mutex::new(vec![]), std::sync::Mutex::new(sent));
-        let call = |group: Vec<usize>| -> BoxFuture<'_, batcher::Answer<(Meta, ArrayRef)>> {
+        let (log, turn) = (std::sync::Mutex::new(vec![]), std::sync::Mutex::new(turn));
+        let call = |group: Vec<usize>| -> BoxFuture<'_, crate::flight::Answer<(Meta, ArrayRef)>> {
             let picked: Vec<usize> = group.iter().map(|i| misses[*i]).collect();
             let (batch, key, log, keys) = (&batch, keys[picked[0]], &log, &keys);
-            let sent = sent.lock().unwrap().take();
+            let turn = turn.lock().unwrap().take();
             Box::pin(async move {
                 let (started, mut stats) = (records::micros(), None);
                 let got = async {
@@ -131,7 +134,7 @@ impl<'a> Column<'a> {
                     }
                     let call = stamp::call(&st.op, key, args);
                     let timeout = self.policy.timeout.map(|t| t * picked.len() as u32); // per row
-                    let replies = batcher::exchange(&self.slots, call, timeout, sent).await?;
+                    let replies = batcher::exchange(&self.slots, call, timeout, turn).await?;
                     stats = replies
                         .iter()
                         .rev()
@@ -146,7 +149,7 @@ impl<'a> Column<'a> {
                 got
             })
         };
-        let called = batcher::attempt(groups, &self.policy, &self.limit, &call).await;
+        let called = crate::flight::attempt(groups, &self.policy, &self.limit, &call).await;
         let calls = records::calls(&st.op, &self.args, &log.into_inner().unwrap())?;
         let mut failed = vec![];
         let mut replies = vec![];
@@ -173,7 +176,12 @@ impl<'a> Column<'a> {
         let (n, ids) = (batch.num_rows(), batch.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()));
         let sliced = |r: usize| ids.is_some_and(|ids| self.sliced.contains(ids.value(r)));
         let open = |r: usize| sliced(r) || fresh.contains(&r);
-        let covered = |r: usize| self.covered.contains(&FileId(addrs.value(r) >> 32)) && !open(r);
+        let stored = |r: usize| self.covered.contains(&FileId(addrs.value(r) >> 32));
+        // `fg retry`: only sliced rows run, and they hit what an earlier retry stored.
+        let covered = |r: usize| match self.only {
+            true => !fresh.contains(&r) && (!sliced(r) || stored(r)),
+            false => stored(r) && !open(r),
+        };
         let (open, st): (Vec<usize>, _) = ((0..n).filter(|r| !covered(*r)).collect(), &self.stage);
         let keys = match open.is_empty() {
             true => vec![],
@@ -181,7 +189,7 @@ impl<'a> Column<'a> {
         };
         let probed: Vec<Key> = open.iter().map(|r| keys[*r]).collect();
         let hits = self.hits.probe(&self.store, &probed).await?;
-        let hits = open.iter().zip(hits).map(|(r, h)| h.filter(|_| !sliced(*r))).collect();
+        let hits = open.iter().zip(hits).map(|(r, h)| h.filter(|_| self.only || !sliced(*r))).collect();
         Ok(Probed { open, keys, hits })
     }
 

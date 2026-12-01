@@ -4,6 +4,7 @@
 use crate::batcher::{self, Failure, Fault, Oom, Policy};
 use crate::engine::Sink;
 use crate::expand::{Out, Spec};
+use crate::flight::Running;
 use crate::procs::Slots;
 use crate::stamp::{self, Chunker, Head, mismatch, records};
 use arrow_array::RecordBatch;
@@ -129,12 +130,14 @@ pub(crate) async fn group(parents: &Parents, mut group: Vec<Parent>, limit: &bat
     let started = std::time::Instant::now();
     if group.len() == 1 {
         parent(parents, group.pop().expect("one parent")).await?;
-        return Ok(limit.timed(1, started.elapsed()));
+        limit.timed(1, started.elapsed());
+        return Ok(());
     }
     let run = Running::new(group.len());
-    let fresh: Vec<_> = group.iter().map(|p| (p.row.clone(), p.head.clone(), p.tx.clone())).collect();
+    let mut fresh: Vec<_> = group.iter().map(|p| (p.row.clone(), p.head.clone(), p.tx.clone())).collect();
     let rest = async {
-        let alone = run.handed(fresh).await.into_iter().map(|p| parent(parents, p));
+        let handed = fresh.drain(run.handed().await).map(|(row, head, tx)| Parent::new(row, head, tx));
+        let alone = handed.collect::<Vec<_>>().into_iter().map(|p| parent(parents, p));
         futures::future::try_join_all(alone).await.map(drop)
     };
     let called = async {
@@ -144,7 +147,10 @@ pub(crate) async fn group(parents: &Parents, mut group: Vec<Parent>, limit: &bat
     let (got, rest) = tokio::join!(called, rest);
     rest?;
     let (at, fault) = match got? {
-        None => return Ok(limit.timed(group.len(), started.elapsed())),
+        None => {
+            limit.timed(group.len(), started.elapsed());
+            return Ok(());
+        }
         Some(failed) => failed,
     };
     match &fault {
@@ -175,76 +181,6 @@ async fn parent(parents: &Parents, p: Parent) -> Result<()> {
         p.again();
         tokio::time::sleep(parents.policy.backoff.wait(tried - 1, Default::default()).unwrap_or_default())
             .await;
-    }
-}
-
-/// A parent running this long hands the parents after it in its call to calls of their own.
-const SLOW: std::time::Duration = std::time::Duration::from_millis(200);
-
-/// Which parent of a call runs (`at`, since when, once the worker took the call), how many are
-/// still the call's (`live`), and whether it ended. The call claims a parent as the worker starts it; `handed` gives away the
-/// ones after a slow parent, under the same lock, so no parent is ever both's.
-struct Running {
-    state: std::sync::Mutex<(usize, usize, Option<tokio::time::Instant>, bool)>,
-    moved: tokio::sync::Notify,
-}
-
-impl Running {
-    fn new(n: usize) -> Running {
-        let state = std::sync::Mutex::new((0, n, None, false));
-        Running { state, moved: tokio::sync::Notify::new() }
-    }
-
-    /// The worker took the call: its first parent runs from now.
-    fn started(&self) {
-        self.state.lock().unwrap().2 = Some(tokio::time::Instant::now());
-        self.moved.notify_one();
-    }
-
-    /// Parent `row` yields: whether it is still the call's; a new one runs from now.
-    fn claim(&self, row: usize) -> bool {
-        let mut s = self.state.lock().unwrap();
-        if row >= s.1 {
-            return false;
-        }
-        if row > s.0 {
-            (s.0, s.2) = (row, Some(tokio::time::Instant::now()));
-            self.moved.notify_one();
-        }
-        true
-    }
-
-    /// The call ended: how many parents were still its own.
-    fn end(&self) -> usize {
-        let mut s = self.state.lock().unwrap();
-        s.3 = true;
-        self.moved.notify_one();
-        s.1
-    }
-
-    /// Fresh parents for those after one that ran past `SLOW` before the call ended.
-    async fn handed(&self, mut fresh: Vec<(RecordBatch, Head, Tx)>) -> Vec<Parent> {
-        loop {
-            let moved = self.moved.notified();
-            let (at, live, since, ended) = *self.state.lock().unwrap();
-            if ended {
-                return vec![];
-            }
-            let Some(since) = since.filter(|_| at + 1 < live) else {
-                moved.await;
-                continue;
-            };
-            tokio::select! {
-                () = moved => {}
-                () = tokio::time::sleep_until(since + SLOW) => {
-                    let mut s = self.state.lock().unwrap();
-                    if (s.0, s.3) == (at, false) {
-                        s.1 = at + 1;
-                        return fresh.drain(at + 1..live).map(|(row, head, tx)| Parent::new(row, head, tx)).collect();
-                    }
-                }
-            }
-        }
     }
 }
 

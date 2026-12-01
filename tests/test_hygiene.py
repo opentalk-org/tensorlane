@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 import pytest
+from conftest import run_script
 
 import fieldgraph as fg
 from fieldgraph import _native
@@ -221,6 +222,75 @@ def test_nothing_leaks_after_any_test(p, mode, tmp_path):
     assert len(rows) > 20, "the suites ran under the leak check"
     found = [f"{r['test']}: {r['leaks']}" for r in rows if r["leaks"]]
     assert not found, f"{len(found)} of {len(rows)} tests leak:\n" + "\n".join(found[:20])
+
+
+USER_SCRIPT = """
+import gc, json, os, re, tempfile, time
+import fieldgraph as fg
+
+def double(x: int) -> int:
+    return 2 * x
+
+def state():
+    fds = []
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            fds.append(re.sub(r"\\[\\d+\\]", "", os.readlink(f"/proc/self/fd/{fd}")))
+        except OSError:
+            continue
+    kids = []
+    for d in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if open(f"/proc/{d}/stat").read().rsplit(")", 1)[1].split()[1] == str(os.getpid()):
+                kids.append(d)
+        except OSError:
+            continue
+    return {
+        "descriptors": sorted(f for f in fds if not f.startswith("/proc")),
+        "threads": sorted(os.listdir("/proc/self/task")),
+        "processes": kids,
+        "tmp": sorted(os.listdir(tempfile.gettempdir())),
+    }
+
+def left(before):
+    now = state()
+    out = {}
+    for k, had in before.items():
+        extra = list(now[k])
+        for x in had:
+            if x in extra:
+                extra.remove(x)
+        if extra:
+            out[k] = extra
+    return out
+
+gc.disable()
+before = state()
+p = fg.project("u", store=STORE)
+t = p.table("t", [{"id": i, "x": i} for i in range(3)])
+t["y"] = fg.op(double)(t.x)
+assert p.run(t.y).wait(60).status == "succeeded"
+del p, t
+end, found = time.monotonic() + 10, left(before)
+while found and time.monotonic() < end:
+    time.sleep(0.05)
+    found = left(before)
+print(json.dumps(found))
+"""
+
+
+def test_a_user_script_leaves_nothing_once_it_drops_its_project(tmp_path):
+    """What a script sees without the `p` fixture's teardown: `del p` with the cycle collector off
+    stops the store's host, its workers and the native runtime's threads and descriptors."""
+    tmp = Path(tempfile.mkdtemp(prefix="fgu"))  # short: socket paths under it stay below SUN_LEN
+    try:
+        env = {"TMPDIR": str(tmp), "HOME": str(tmp_path), "FG_COMMIT_INTERVAL_MS": "200"}
+        out = run_script(
+            USER_SCRIPT.replace("STORE", repr(str(tmp_path / "store"))), tmp_path, env, timeout=90
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    assert json.loads(out.strip().splitlines()[-1]) == {}
 
 
 def test_error_text_is_actionable_everywhere(p, mode, tmp_path):

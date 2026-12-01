@@ -7,7 +7,7 @@
 
 use crate::catalog::Catalog;
 use crate::commit::{Change, commit};
-pub use crate::lancefile::rebased;
+pub use crate::lancefile::{Moves, moved, rebased};
 use crate::objstore::Store;
 use crate::overlay::{Columns, OverlayTable};
 use crate::tables::{FileRef, write_indexed};

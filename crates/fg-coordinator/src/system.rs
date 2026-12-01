@@ -10,6 +10,7 @@
 
 use crate::{Run, Shared, blocks::IdGrant, facts, jobs::now};
 use arrow_array::RecordBatch;
+use fg_model::fleet::LinkRow;
 use fg_model::ids::JobId;
 use fg_model::ids::{FileId, TableId};
 use fg_model::lease::{Lease, SystemOp, Work};
@@ -119,7 +120,7 @@ impl Shared {
         self.runs
             .lock()
             .unwrap()
-            .insert(job, Run { record, counts, open: 1, ops, since, meters, restarts: 0 });
+            .insert(job, Run { record, counts, open: 1, ops, since, meters, restarts: 0, again: None });
         self.intake.lock().unwrap().lease(generation, job, ids);
         self.grant_group(vec![lease]).await;
         Ok(())
@@ -246,27 +247,51 @@ impl Shared {
         false
     }
 
-    pub(crate) async fn retired(
+    /// Per compaction among `kept`: the files it retires (those on its fragments at the head), and
+    /// `deletes` plus the rows of its rewrite that voids committed since it read (a job's
+    /// retraction or refresh) void, so they stay void (`compact::rebased`), and the stored links
+    /// whose rows it moved, with their new rows. Only its own fragments map: a user part of the
+    /// same round writes others.
+    pub(crate) async fn compactions(
         &self,
-        gens: &[(fg_model::ids::GenId, TableId)],
-    ) -> Result<Vec<(TableId, FileId)>> {
-        let compacting: Vec<(TableId, Vec<FileId>)> = {
+        kept: &[(crate::intake::StreamId, Vec<crate::intake::Pending>)],
+        deletes: &BTreeMap<TableId, Vec<fg_model::ids::RowAddr>>,
+    ) -> Result<(Vec<(TableId, FileId)>, BTreeMap<TableId, Vec<fg_model::ids::RowAddr>>, Vec<LinkRow>)> {
+        let (mut retired, mut deletes, mut compacting, mut links) = (vec![], deletes.clone(), vec![], vec![]);
+        {
             let fleet = self.fleet.lock().unwrap();
-            let lease = |g| fleet.leases.get(g).map(|h| &h.lease);
-            let work = gens.iter().filter_map(|(g, _)| lease(g)).map(|l| (l.table, &l.work));
-            let compact = work.filter_map(|(t, w)| match w {
-                Work::System(SystemOp::Compact { fragments }) => Some((t, fragments.clone())),
-                _ => None,
-            });
-            compact.collect()
-        };
-        let mut out = vec![];
-        for (t, fragments) in compacting {
-            let head = self.catalog.head(t).await?.unwrap_or(0);
-            let files = self.catalog.files(t, head).await?;
-            out.extend(files.iter().filter(|f| fragments.contains(&f.fragment)).map(|f| (t, f.id)));
+            for (id, parts) in kept {
+                let Some(l) = fleet.leases.get(&id.0).map(|h| &h.lease) else { continue };
+                let Work::System(SystemOp::Compact { fragments }) = &l.work else { continue };
+                let read = l.lance.iter().find(|(t, _)| *t == l.table).map(|x| x.1);
+                let files = parts.iter().flat_map(|p| &p.part.files);
+                let written =
+                    files.map(|f| crate::round::fragment(self, l.table, f)).collect::<Result<Vec<_>>>()?;
+                compacting.push((l.table, read, fragments.clone(), written));
+            }
         }
-        Ok(out)
+        for (t, read, replaced, written) in compacting {
+            let files = self.catalog.files(t, self.catalog.head(t).await?.unwrap_or(0)).await?;
+            retired.extend(files.iter().filter(|f| replaced.contains(&f.fragment)).map(|f| (t, f.id)));
+            let Some(read) = read else { continue };
+            let moves = compact::moved(&self.store, t, read, &replaced, &written).await?;
+            deletes
+                .entry(t)
+                .or_default()
+                .extend(compact::rebased(&self.store, &self.catalog, t, &moves).await?);
+            let of_t = format!("call_key IN (SELECT call_key FROM chains WHERE table_id = {})", t.0);
+            let q = Query { filter: Some(of_t), ..Query::default() };
+            for mut l in self.catalog.rows::<LinkRow>(q).await? {
+                let json = |e: serde_json::Error| Error::Corrupt(format!("links row: {e}"));
+                let rows: Vec<fg_model::formats::Loc> = serde_json::from_str(&l.rows).map_err(json)?;
+                let moved = moves.locs(&rows);
+                if moved != rows {
+                    l.rows = serde_json::to_string(&moved).map_err(json)?;
+                    links.push(l);
+                }
+            }
+        }
+        Ok((retired, deletes, links))
     }
 
     /// `drop cache:<op>` (a name or an op key): retires the live cell runs of each of its keys at a

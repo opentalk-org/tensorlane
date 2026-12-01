@@ -74,8 +74,7 @@ pub(crate) struct Range {
     pub(crate) status: ChainStatus,
     /// Bytes held for a replay (`HOLD`).
     pub(crate) hold: usize,
-    /// Per input: the last position fed, whether it ended, and the pass and rows read in it at
-    /// the last link.
+    /// Per input: the last position fed, whether it ended, and the pass and rows read at the last link.
     seen: BTreeMap<u32, Pos>,
     replayed: BTreeSet<u32>,
     ended: BTreeSet<u32>,
@@ -189,7 +188,7 @@ impl Range {
         let Ok(next) = self.chain.check(&c) else { return self.restart(sink).await };
         (self.cutoff, self.held) = (next, Some((VecDeque::new(), 0)));
         if c.state.is_none() {
-            self.done(ChainStatus::Returned, sink);
+            self.done(ChainStatus::Returned, sink)?;
         }
         while self.cutoff.is_some() && self.spec.streams.is_empty() {
             Box::pin(self.decide(sink)).await?;
@@ -208,6 +207,7 @@ impl Range {
         let call =
             Call { op_key, call_key, seed, lang, entry, args, instance, method, streams, tmpdir, batch };
         let call: Arc<dyn Reply> = self.host.call(call).await?.into();
+        self.chain.started = Some(crate::records::micros());
         let (tx, replies) = mpsc::channel(64);
         let (reader, weak, wake) = (call.clone(), tx.downgrade(), self.wake.clone());
         tokio::spawn(async move {
@@ -304,7 +304,7 @@ impl Range {
         }
         let closed = self.chain.close(None);
         self.closed(closed, sink).await?;
-        self.done(ChainStatus::Returned, sink);
+        self.done(ChainStatus::Returned, sink)?;
         Ok(())
     }
 
@@ -324,7 +324,7 @@ impl Range {
         sink.put(Out::Error(error_row(&self.chain.call_key.to_string(), &self.spec.op.name, &e)?));
         let open = self.chain.reopen();
         self.void(open, sink);
-        self.done(ChainStatus::Failed, sink);
+        self.done(ChainStatus::Failed, sink)?;
         Ok(())
     }
 
@@ -351,11 +351,12 @@ impl Range {
         Ok(())
     }
 
-    fn done(&mut self, status: ChainStatus, sink: &mut dyn Sink) {
+    fn done(&mut self, status: ChainStatus, sink: &mut dyn Sink) -> Result<()> {
         let stale = self.chain.finish();
         self.void(stale, sink);
         self.status = status;
-        sink.put(Out::Chain(self.chain.record(status)));
+        self.chain.ended(&self.spec.op, self.attempts, status)?.into_iter().for_each(|o| sink.put(o));
+        Ok(())
     }
 
     fn void(&self, rows: Vec<Loc>, sink: &mut dyn Sink) {

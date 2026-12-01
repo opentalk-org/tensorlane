@@ -296,7 +296,8 @@ impl Shared {
             let more = filter.map(|f| format!(" AND ({f})")).unwrap_or_default();
             let slice = |op: String| {
                 let sql = format!("SELECT _id FROM fg.errors WHERE job = $1 AND op = $2{more}");
-                Slice { params: serde_json::json!([job.to_string(), op]).to_string(), op, sql }
+                let params = serde_json::json!([job.to_string(), op]).to_string();
+                Slice { params, op, sql, rows: fg_model::rpc::SliceRows::Only }
             };
             options.slices = ops.into_iter().map(slice).collect();
         }
@@ -360,5 +361,16 @@ impl Shared {
         }
         fleet.remove(&own.org, &own.name).await?;
         Ok(fg_model::wire::Reply::Done)
+    }
+}
+
+/// `fg update VERSION`: the cluster's version and its coordinator's. The newest installed version
+/// is the running one, so `latest` and that version keep the cluster as it is; any other is
+/// refused (contracts.md §8: installing another version is not built).
+pub(crate) fn upgrade(version: &str) -> Result<String> {
+    let running = crate::leases::VERSION;
+    match version == "latest" || version == running {
+        true => Ok(serde_json::json!({"version": running, "coordinator": running}).to_string()),
+        false => Err(Error::Invalid(format!("fg {version} is not installed: the cluster runs {running}"))),
     }
 }

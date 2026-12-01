@@ -217,7 +217,8 @@ async fn an_edit_of_a_row_the_open_link_read_restarts_the_call_with_the_edited_r
     let end = Instant::now() + Duration::from_secs(5);
     while ys(&s).is_empty() {
         assert!(Instant::now() < end, "row 1 not answered");
-        (r.replies(&mut s, None).await.unwrap(), tokio::task::yield_now().await);
+        r.replies(&mut s, None).await.unwrap();
+        tokio::task::yield_now().await;
     }
     let gone = [PosRange { lo: Pos(vec![0, 1]), hi: Pos(vec![0, 1]).successor() }];
     r.edited(0, &[PosRange { lo: Pos(vec![0, 5]), hi: None }]).unwrap(); // not read yet: nothing
@@ -309,6 +310,7 @@ async fn range_driver_closes_links_and_restarts_after_one() {
     let shape: Vec<_> = links.iter().map(|l| (l.k, l.rows.len())).collect();
     assert_eq!(shape, [(0, 2), (1, 2), (2, 2), (3, 0)]);
     assert_eq!(s.outs("Void"), ["Void(FileId(5), [0])"], "the open link's first yield is voided");
+    assert_eq!(s.outs("Calls").len(), 1, "fg.calls records the call once it ended");
     let pos: Vec<_> =
         s.0.iter().map(|b| Pos::from_arrow(b["_pos"].as_list()).unwrap()[0].0.clone()).collect();
     assert_eq!(pos[3..], [[7, 1, 1], [7, 2, 0], [7, 2, 0], [7, 2, 1]].map(Vec::from), "link 2 again");
@@ -329,6 +331,7 @@ async fn range_driver_closes_links_and_restarts_after_one() {
         assert_eq!((again.links().len(), w.0.lock().unwrap().len()), (refresh as usize, refresh as usize));
         assert_eq!(again.outs("Void").len(), refresh as usize * 2, "stored link 0's rows go only on refresh");
         assert!(again.outs("Chain")[0].contains("Returned"));
+        assert_eq!(again.outs("Calls").len(), refresh as usize, "no call ran, so no fg.calls record");
     }
 }
 #[tokio::test]

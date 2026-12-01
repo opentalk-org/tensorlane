@@ -13,7 +13,7 @@ pytestmark = pytest.mark.mvp(4)
 
 @dataclasses.dataclass
 class Sums:
-    by_key: dict[str, int]  # a map: its keys vary from row to row
+    by_key: dict
 
 
 FRESH = Sums({})
@@ -138,6 +138,7 @@ def test_thousand_keys_run_and_continue_and_a_hot_key_is_one_process(p, tmp_path
     assert vals(p, "SELECT count(DISTINCT k) FROM o") == [(1001,)]
     hot = {ln.split(":")[0] for ln in lines(log) if int(ln.split(":")[1]) % 2}
     assert len(hot) == 1, "a hot key stays on one process"
+    assert len({ln.split(":")[0] for ln in lines(log)}) == 4, "bucket b runs on process b mod count"
     t.append([{"id": "2000", "k": "hot", "x": 1}])
     ok(p.run(o))
     assert vals(p, "SELECT max(s) FROM o WHERE k = 'hot'") == [(1001,)]

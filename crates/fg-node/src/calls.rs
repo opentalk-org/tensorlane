@@ -120,6 +120,7 @@ pub(crate) async fn build(
         let key = stage.op.op_key;
         let mut column = crate::cell::Column::new(stage, node.store.clone(), slots);
         column.sliced = lease.options.slice.iter().filter(|s| s.0 == key).flat_map(|s| s.1.clone()).collect();
+        column.only = lease.options.only.contains(&key);
         columns.push(column);
     }
     if !columns.is_empty() {
@@ -142,18 +143,24 @@ pub(crate) async fn chains(
 ) -> Result<Vec<Box<dyn Driver>>> {
     let mut drivers: Vec<Box<dyn Driver>> = vec![];
     for (spec, call_key, split, writes) in calls(lease, ir)? {
-        // Every bucket of a `by=` call holds an open call on the one process for its whole life.
-        let open = if matches!(split, Split::By(_)) { bucket::P } else { 1 };
+        // Each bucket of a `by=` call holds an open call on its process for its whole life.
+        let (processes, open) = match split {
+            Split::By(_, n) => (n, bucket::P.div_ceil(n)),
+            _ => (1, 1),
+        };
         let value = spec.value.is_some();
-        let inputs = bucket::inputs(&spec);
-        let host: Arc<dyn bucket::Host> =
-            Arc::new(calls_on(node, lease, &spec.op, (packed, inputs), open).await?);
+        let mut hosts: Vec<Arc<dyn bucket::Host>> = vec![];
+        for _ in 0..processes {
+            let inputs = bucket::inputs(&spec);
+            hosts.push(Arc::new(calls_on(node, lease, &spec.op, (packed, inputs), open).await?));
+        }
+        let host = hosts[0].clone();
         let range = |spec| Range::new(spec, host.clone(), start(lease, call_key));
         let starts = || lease.state.chains.iter().cloned().map(Into::into).collect();
         let driver: Box<dyn Driver> = match split {
             Split::One => Box::new(range(spec)),
-            Split::By(by) => {
-                Box::new(Buckets::new(spec, host.clone(), call_key, &by, lease.blocks.start, starts()))
+            Split::By(by, _) => {
+                Box::new(Buckets::new(spec, hosts, call_key, &by, lease.blocks.start, starts()))
             }
             Split::Rank(r, n) => Box::new(Rank { range: range(spec), r, n, next: 0 }),
         };
@@ -230,8 +237,8 @@ pub(crate) fn start(lease: &Lease, call_key: Key) -> Start {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Split {
     One,
-    /// `by=` buckets on the column.
-    By(String),
+    /// `by=` buckets on the column, bucket b on process b mod the worker's count.
+    By(String, u32),
     /// Rank r of a `count=N` group (r, N).
     Rank(u32, u32),
 }
@@ -273,9 +280,9 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
             &[0],
         )?;
         let mut call_key = keys::cell_key(&op.op_key, &constants.0, &keys);
-        let mut split = by.cloned().map_or(Split::One, Split::By);
         let lists = |w: &&WorkerDef| w.ops.iter().any(|l| l.op == op.name);
         let n = lease.env.workers.iter().filter(lists).map(|w| w.count).max().unwrap_or(1);
+        let mut split = by.cloned().map_or(Split::One, |by| Split::By(by, n.max(1)));
         if n > 1 && split == Split::One && !streams.is_empty() && value.is_none() {
             let (r, of) =
                 lease.region.rank.ok_or_else(|| Error::Invalid("a count=N lease has no rank".into()))?;

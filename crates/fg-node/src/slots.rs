@@ -23,6 +23,12 @@ const IN_FLIGHT: usize = 4;
 /// Starts a worker for a slot (K2).
 pub(crate) type Start = Box<dyn Fn() -> BoxFuture<'static, Result<Worker>> + Send + Sync>;
 
+/// What a caller hears of its call's turn: once it holds a slot (`roomed`), then once it is sent.
+pub(crate) struct Turn {
+    pub(crate) roomed: tokio::sync::oneshot::Sender<()>,
+    pub(crate) sent: tokio::sync::oneshot::Sender<()>,
+}
+
 /// Node-local call stream numbers (`call/<n>`).
 static CALLS: AtomicU64 = AtomicU64::new(0);
 
@@ -173,7 +179,12 @@ impl<'a> Slots<'a> {
 
     /// Opens `call`'s stream on the next slot with room and sends it, after the `Init` of its
     /// instance when the slot's process does not hold that yet.
-    pub(crate) async fn call(&self, mut call: Call) -> Result<CallStream> {
+    pub(crate) async fn call(&self, call: Call) -> Result<CallStream> {
+        self.call_in_turn(call, None).await
+    }
+
+    /// `call`, telling `turn` once it holds a slot and once it is sent.
+    pub(crate) async fn call_in_turn(&self, mut call: Call, turn: Option<Turn>) -> Result<CallStream> {
         futures::future::OptionFuture::from(self.gate.as_ref().map(|g| g.admit())).await;
         let dir = self.tmp.as_ref().map(|t| t.call()).transpose()?;
         call.tmpdir = dir.as_ref().map(|d| d.path().display().to_string()).unwrap_or_default();
@@ -181,7 +192,7 @@ impl<'a> Slots<'a> {
             fg_store::blobs::ahead(store, &call.args);
         }
         let init = call.instance.and_then(|k| Some((k, self.instances.lock().unwrap().get(&k)?.clone())));
-        let mut stream = self.open(init, Some(Msg::Call(Box::new(call)))).await?;
+        let mut stream = self.open(init, Some(Msg::Call(Box::new(call))), turn).await?;
         stream._dir = dir;
         Ok(stream)
     }
@@ -189,13 +200,19 @@ impl<'a> Slots<'a> {
     /// Opens an actor's stream and sends its `Init`; its `ActorCall`s follow on it, and a raised
     /// method call does not end it.
     pub(crate) async fn actor(&self, init: Init) -> Result<CallStream> {
-        let mut stream = self.open(Some((init.instance, init)), None).await?;
+        let mut stream = self.open(Some((init.instance, init)), None, None).await?;
         stream.actor = true;
         Ok(stream)
     }
 
-    async fn open(&self, init: Option<(Key, Init)>, call: Option<Msg>) -> Result<CallStream> {
+    async fn open(
+        &self,
+        init: Option<(Key, Init)>,
+        call: Option<Msg>,
+        turn: Option<Turn>,
+    ) -> Result<CallStream> {
         let (i, permit) = self.room().await?;
+        let sent = turn.map(|t| (t.roomed.send(()).ok(), t.sent).1);
         let (link, lost, tag, held) = {
             let cell = self.slot(i);
             let mut slot = cell.1.lock().await;
@@ -218,6 +235,9 @@ impl<'a> Slots<'a> {
         let stream = link.open(&format!("call/{}", CALLS.fetch_add(1, Relaxed))).await.map_err(lose)?;
         for m in init.map(|i| Msg::Init(i.1)).into_iter().chain(call) {
             stream.send(m).await.map_err(lose)?;
+        }
+        if let Some(s) = sent {
+            s.send(()).ok();
         }
         let done = AtomicBool::new(false);
         let blobs = self.blobs.clone();

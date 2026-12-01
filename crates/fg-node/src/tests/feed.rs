@@ -158,7 +158,7 @@ async fn released(events: &mut mpsc::Receiver<Result<Event>>, ms: u64) -> (Vec<i
 async fn live_rows_of_several_writers_merge_by_pos_and_end_after_every_writer() {
     let ((tx, rx), (out, mut events)) = (mpsc::channel(16), mpsc::channel(16));
     let live = live::Live { rx, writers: vec![GenId(1), GenId(2)], ordered: true, marks: true };
-    tokio::spawn(merge::follow(TableId(1), None, live::Edge::new(live, None), out, None));
+    tokio::spawn(merge::follow(TableId(1), None, live::Edge::new(live, None, false), out, None));
     let batch = |p: &[i64]| Msg::Rows { batch: rows(&vec!["r"; p.len()], p), file: FileId(9) };
     tx.send((GenId(1), batch(&[1, 3]))).await.unwrap();
     tx.send((GenId(2), batch(&[2, 4]))).await.unwrap();
@@ -179,7 +179,7 @@ async fn live_rows_of_several_writers_merge_by_pos_and_end_after_every_writer() 
 async fn an_arrival_order_input_ends_after_every_writer() {
     let ((tx, rx), (out, mut events)) = (mpsc::channel(16), mpsc::channel(16));
     let live = live::Live { rx, writers: vec![GenId(1)], ordered: false, marks: false };
-    tokio::spawn(merge::follow(TableId(1), None, live::Edge::new(live, None), out, None));
+    tokio::spawn(merge::follow(TableId(1), None, live::Edge::new(live, None, false), out, None));
     let batch = |p: &[i64]| Msg::Rows { batch: rows(&vec!["r"; p.len()], p), file: FileId(9) };
     tx.send((GenId(1), batch(&[5]))).await.unwrap();
     // A writer the lease did not list joins on its first message.
@@ -194,7 +194,7 @@ async fn an_arrival_order_input_ends_after_every_writer() {
 async fn a_live_edge_waits_for_announced_writers_and_ends_opened_ones_by_their_own_end() {
     let ((tx, rx), (out, mut events)) = (mpsc::channel(16), mpsc::channel(16));
     let live = live::Live { rx, writers: vec![GenId(1)], ordered: true, marks: false };
-    tokio::spawn(merge::follow(TableId(1), None, live::Edge::new(live, None), out, None));
+    tokio::spawn(merge::follow(TableId(1), None, live::Edge::new(live, None, false), out, None));
     let batch = |p: &[i64]| Msg::Rows { batch: rows(&vec!["r"; p.len()], p), file: FileId(9) };
     let push = |w: u64| Msg::Push(fg_model::wire::Push { table: TableId(1), writer: GenId(w) });
     let ended = |w: u64| {
@@ -230,5 +230,18 @@ async fn a_read_row_waits_until_its_writers_pass_it() {
         .unwrap();
     live.send((GenId(5), Msg::Mark(Mark::End))).await.unwrap();
     // A NULL a writer sends (a failed call) leaves the read value; the batch goes whole.
+    assert_eq!(released(&mut events, 2000).await, (vec![1, 2], true));
+}
+
+#[tokio::test]
+async fn a_read_row_waits_for_a_writer_granted_after_the_reader() {
+    let (_s, store, mut lease, drivers) = cell_feed(GenId(5)).await;
+    lease.inputs[0].producers.clear(); // the reader was granted first: its writer comes by `Push`
+    let (live, input) = mpsc::channel(8);
+    let (mut events, _) = feed(store, &lease, &drivers, (input, false, None)).unwrap();
+    assert_eq!(released(&mut events, 200).await, (vec![], false), "a live edge has a writer to come");
+    let push = fg_model::wire::Push { table: lease.table, writer: GenId(5) };
+    live.send((GenId(5), Msg::Push(push))).await.unwrap();
+    live.send((GenId(5), Msg::Mark(Mark::End))).await.unwrap();
     assert_eq!(released(&mut events, 2000).await, (vec![1, 2], true));
 }

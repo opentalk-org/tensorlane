@@ -8,9 +8,10 @@ use crate::objstore::{Store, store_error};
 use crate::tables::VERSION;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
-use fg_model::Result;
-use fg_model::ids::TableId;
+use fg_model::formats::Loc;
+use fg_model::ids::{FileId, RowAddr, TableId};
 use fg_model::lease::Base64;
+use fg_model::{Error, Result};
 use futures::TryStreamExt;
 use lance::dataset::builder::DatasetBuilder;
 use lance::deps::datafusion::arrow::compute::concat_batches;
@@ -38,59 +39,100 @@ pub(crate) async fn deletions(store: &Store, t: TableId, f: &Fragment) -> Result
     Ok(Some(read_deletion_file(f.id, file, &base, store.lance()).await.ctx("deletions")?))
 }
 
-/// The rows of `written`, a compaction of fragments `replaced` read at Lance version `read`, that
-/// deletes committed since then void (an edit, a job's retraction): the round that commits the
-/// compaction deletes them too, so no voided row comes back. The rewrite holds the live rows of
-/// the fragments in id order, in its fragments in id order.
+/// The rows a compaction (`moves`) wrote that deletes committed since it read void (an edit, a
+/// job's retraction): the round that commits it deletes them too, so no voided row comes back.
 pub async fn rebased(
     store: &Store,
     catalog: &crate::catalog::Catalog,
     t: TableId,
-    read: u64,
-    replaced: &[fg_model::ids::FileId],
-    written: &[crate::tables::FileRef],
-) -> Result<Vec<fg_model::ids::RowAddr>> {
-    let head =
-        catalog.head_row(t).await?.ok_or_else(|| fg_model::Error::NotFound(format!("table {}", t.0)))?;
-    let now = if head.lance == 0 { head.version } else { head.lance };
-    let (then, now) = futures::try_join!(store.manifest(t, read), store.manifest(t, now))?;
-    let mut olds: Vec<_> =
-        then.fragments.iter().filter(|f| replaced.contains(&fg_model::ids::FileId(f.id))).collect();
-    olds.sort_by_key(|f| f.id);
-    let mut new: Vec<(fg_model::ids::FileId, u64)> = written
-        .iter()
-        .filter(|f| f.kind == crate::tables::FileKind::Fragment)
-        .map(|f| (f.id, f.rows))
-        .collect();
-    new.sort_by_key(|f| f.0);
-    let locate = |mut at: u64| {
-        for (id, rows) in &new {
-            if at < *rows {
-                return Ok(fg_model::ids::RowAddr::new(*id, at as u32));
-            }
-            at -= rows;
-        }
-        Err(fg_model::Error::Invalid(format!("a compaction of {replaced:?} wrote fewer rows than it read")))
-    };
-    let (mut out, mut at) = (vec![], 0);
-    for f in olds {
-        let current = now.fragments.iter().find(|g| g.id == f.id);
-        let gone = deletions(store, t, f).await?;
-        let gone_now = match current {
-            Some(g) => deletions(store, t, g).await?,
-            None => None,
+    moves: &Moves,
+) -> Result<Vec<RowAddr>> {
+    let head = catalog.head_row(t).await?.ok_or_else(|| Error::NotFound(format!("table {}", t.0)))?;
+    let now = store.manifest(t, if head.lance == 0 { head.version } else { head.lance }).await?;
+    let mut out = vec![];
+    for (id, _, rows, gone) in &moves.olds {
+        let Some(current) = now.fragments.iter().find(|g| g.id == id.0) else {
+            out.extend((0..*rows).filter_map(|o| moves.get(RowAddr::new(*id, o))));
+            continue;
         };
-        for o in 0..f.physical_rows.unwrap_or(0) as u32 {
-            if gone.as_ref().is_some_and(|d| d.contains(o)) {
-                continue;
-            }
-            if current.is_none() || gone_now.as_ref().is_some_and(|d| d.contains(o)) {
-                out.push(locate(at)?);
-            }
-            at += 1;
-        }
+        let Some(gone_now) = deletions(store, t, current).await? else { continue };
+        let fresh = gone_now.to_sorted_iter().filter(|o| gone.binary_search(o).is_err());
+        out.extend(fresh.filter_map(|o| moves.get(RowAddr::new(*id, o))));
     }
     Ok(out)
+}
+
+/// Where a compaction put the rows it read. It holds the live rows of the fragments in id order,
+/// in its fragments in id order.
+pub struct Moves {
+    /// Per old fragment: its id, the rewrite's index of its first live row, its rows and the
+    /// sorted rows deleted when it read.
+    olds: Vec<(FileId, u64, u32, Vec<u32>)>,
+    new: Vec<(FileId, u64)>,
+}
+
+/// The `Moves` of `written`, a compaction of fragments `replaced` read at Lance version `read`.
+pub async fn moved(
+    store: &Store,
+    t: TableId,
+    read: u64,
+    replaced: &[FileId],
+    written: &[crate::tables::FileRef],
+) -> Result<Moves> {
+    let then = store.manifest(t, read).await?;
+    let mut fragments: Vec<_> = then.fragments.iter().filter(|f| replaced.contains(&FileId(f.id))).collect();
+    fragments.sort_by_key(|f| f.id);
+    let (mut olds, mut at) = (vec![], 0);
+    for f in fragments {
+        let gone: Vec<u32> = deletions(store, t, f).await?.map_or(vec![], |d| d.into_sorted_iter().collect());
+        let rows = f.physical_rows.unwrap_or(0) as u32;
+        olds.push((FileId(f.id), at, rows, gone));
+        at += u64::from(rows) - olds.last().map_or(0, |o| o.3.len() as u64);
+    }
+    let kind = |f: &&crate::tables::FileRef| f.kind == crate::tables::FileKind::Fragment;
+    let mut new: Vec<(FileId, u64)> = written.iter().filter(kind).map(|f| (f.id, f.rows)).collect();
+    new.sort_by_key(|f| f.0);
+    match new.iter().map(|f| f.1).sum::<u64>() < at {
+        true => Err(Error::Invalid(format!("a compaction of {replaced:?} wrote fewer rows than it read"))),
+        false => Ok(Moves { olds, new }),
+    }
+}
+
+impl Moves {
+    /// Where row `a` went: `None` when the compaction did not read it (deleted, or not its row).
+    pub fn get(&self, a: RowAddr) -> Option<RowAddr> {
+        let (_, first, rows, gone) = self.olds.iter().find(|o| o.0 == a.file())?;
+        if a.offset() >= *rows || gone.binary_search(&a.offset()).is_ok() {
+            return None;
+        }
+        let mut at = first + u64::from(a.offset()) - gone.partition_point(|g| *g < a.offset()) as u64;
+        for (id, n) in &self.new {
+            if at < *n {
+                return Some(RowAddr::new(*id, at as u32));
+            }
+            at -= n;
+        }
+        None
+    }
+
+    /// `locs` with the rows the compaction moved at their new places, runs kept whole where they
+    /// stay contiguous; rows it did not read and never kept (deleted) drop out.
+    pub fn locs(&self, locs: &[Loc]) -> Vec<Loc> {
+        let mut out: Vec<Loc> = vec![];
+        for l in locs {
+            if !self.olds.iter().any(|o| o.0 == l.file) {
+                out.push(*l);
+                continue;
+            }
+            for a in (l.row..l.row + l.n).filter_map(|o| self.get(RowAddr::new(l.file, o))) {
+                match out.last_mut() {
+                    Some(p) if p.file == a.file() && p.row + p.n == a.offset() => p.n += 1,
+                    _ => out.push(Loc { file: a.file(), row: a.offset(), n: 1 }),
+                }
+            }
+        }
+        out
+    }
 }
 
 /// The Lance file at `path` of `size` bytes (0: unknown, which costs a HEAD), opened for reading.

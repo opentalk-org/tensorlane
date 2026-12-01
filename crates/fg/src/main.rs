@@ -3,6 +3,7 @@
 mod cli;
 mod projects;
 mod tls;
+mod views;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use fg_embed::{Client, Config, Embed};
@@ -26,13 +27,20 @@ fn root() -> Command {
         .arg(Arg::new("runtime").long("runtime"))
         .arg(Arg::new("policy").long("policy"))
         .arg(Arg::new("memory").long("memory"))
-        .arg(Arg::new("check").long("check").action(ArgAction::SetTrue));
+        .arg(Arg::new("check").long("check").action(ArgAction::SetTrue))
+        .subcommand(
+            Command::new("join")
+                .about("Join the cluster a join URI names")
+                .arg(Arg::new("uri").required(true)),
+        );
     let start = Command::new("start")
         .about("Start a worker by hand: a node that runs only NAME's ops, until `fg worker stop NAME`")
         .arg(Arg::new("name").required(true))
         .arg(Arg::new("connect").long("connect").env("FG_CLUSTER").required(true));
     let fg = Command::new("fg").version(env!("CARGO_PKG_VERSION")).subcommand_required(true);
-    cli::commands(fg.subcommand(server).subcommand(node)).mut_subcommand("worker", |w| w.subcommand(start))
+    let fg = cli::commands(fg.subcommand(server).subcommand(node))
+        .mut_subcommand("worker", |w| w.subcommand(start));
+    views::commands(fg, cli::located)
 }
 
 fn main() {
@@ -67,6 +75,9 @@ async fn run(m: &ArgMatches) -> Result<i32> {
 
 /// One client command: its request, the reply printed, and the answer rows.
 async fn client(m: &ArgMatches) -> Result<i32> {
+    if let Some(view) = views::matched(m) {
+        return view_of(view?).await;
+    }
     let (variant, leaf) = cli::variant(m).ok_or_else(|| Error::Invalid("unknown command".into()))?;
     let rpc = cli::rpc(variant, leaf)?;
     let format = cli::Format::from_env(std::env::var("FG_SQL_FORMAT").ok().as_deref())?;
@@ -84,6 +95,14 @@ async fn client(m: &ArgMatches) -> Result<i32> {
         }
         _ => cli::print(&rpc, &reply),
     };
+    if leaf.get_flag("json") && matches!(reply, fg_model::rpc::Reply::Status { .. }) {
+        // One JSON object: the job's state and its ops' rows (total, rates, ETA, stall).
+        let mut status: serde_json::Value = serde_json::from_str(&text).expect("status is JSON");
+        let ops = views::array(&cli::rows(cli::Format::Json, &rows)?);
+        status["ops"] = serde_json::from_str(&ops).map_err(|e| Error::Failed(format!("rows: {e}")))?;
+        println!("{status}");
+        return Ok(code);
+    }
     if !text.is_empty() {
         println!("{text}");
     }
@@ -92,6 +111,25 @@ async fn client(m: &ArgMatches) -> Result<i32> {
         println!("{text}");
     }
     Ok(code)
+}
+
+/// A view command (views.rs): its query's rows; `fg top` on a terminal again every 2 s.
+async fn view_of((name, query, leaf): (&str, String, &ArgMatches)) -> Result<i32> {
+    use std::io::IsTerminal;
+    let json = leaf.get_flag("json");
+    let conn = connect(leaf, false).await?;
+    loop {
+        let rpc = fg_model::rpc::Rpc::Sql { query: query.clone(), params: "null".into(), ir: None };
+        let (_, rows) = conn.rpc(rpc, vec![]).await?;
+        match json {
+            true => println!("{}", views::array(&cli::rows(cli::Format::Json, &rows)?)),
+            false => println!("{}", cli::rows(cli::Format::Table, &rows)?),
+        }
+        if name != "top" || json || !std::io::stdout().is_terminal() {
+            return Ok(0);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
 }
 
 /// The client of `--cluster`, or of the local store of `--project` (`--store`, or
@@ -161,7 +199,9 @@ async fn server(m: &ArgMatches) -> Result<()> {
         lease_ttl: beat * 3,
     };
     let c = fg_coordinator::Coordinator::open(config.store, config.catalog, c_config.clone()).await?;
-    let projects = projects::Projects::new((store, cat.clone()), c_config, c, ca);
+    let joins = advertised(&nodes.addr());
+    let projects = projects::Projects::new((store, cat.clone()), c_config, c, (ca, joins));
+    projects.cluster.set_projects(projects.clone()); // `fg cluster token` without a project
     let (every_project, last) = (projects.clone(), projects.clone());
     let all = move |p: std::sync::Arc<projects::Projects>| {
         let (cat, owned) = (cat.clone(), owned.clone());
@@ -191,6 +231,17 @@ async fn server(m: &ArgMatches) -> Result<()> {
         lease.release().await?;
     }
     Ok(())
+}
+
+/// The node address a join URI names: the listener's, or `FG_HOST` at its port when it listens
+/// on every interface.
+fn advertised(addr: &str) -> String {
+    let (host, port) = addr.rsplit_once(':').unwrap_or((addr, ""));
+    let any = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_unspecified());
+    match any {
+        true => format!("{}:{port}", std::env::var("FG_HOST").unwrap_or_else(|_| "localhost".into())),
+        false => addr.to_owned(),
+    }
 }
 
 /// Snapshots each catalog of `all` (failures are printed: the next tick tries again).
@@ -229,8 +280,16 @@ fn interval(text: &str) -> Result<std::time::Duration> {
 /// `fg node`: serves the projects of the cluster at `--connect`, reading their data under
 /// `FG_STORE`, else where the server keeps them; `fg worker start NAME` (`hand`) runs one serving only worker NAME.
 async fn node(m: &ArgMatches, hand: Option<String>) -> Result<()> {
-    let addr =
-        m.get_one::<String>("connect").ok_or_else(|| Error::Invalid("--connect is required".into()))?;
+    let (addr, cluster) = match m.subcommand_matches("join") {
+        Some(j) => joined(j.get_one::<String>("uri").expect("required")).await?,
+        None => {
+            let addr = m
+                .get_one::<String>("connect")
+                .ok_or_else(|| Error::Invalid("--connect is required".into()))?;
+            let (ca, token) = (fg_link::Tls::cluster_ca()?, std::env::var("FG_TOKEN").ok());
+            (addr.clone(), fg_link::Tls { ca, cert: vec![], key: vec![], stripes: 4, remote: true, token })
+        }
+    };
     let dir = home().join(".cache").join("fieldgraph").join("node");
     let policy = match m.try_get_one::<String>("policy").ok().flatten() {
         Some(f) => {
@@ -239,7 +298,25 @@ async fn node(m: &ArgMatches, hand: Option<String>) -> Result<()> {
         None => None,
     };
     fg_node::Guard::node(policy.as_deref())?; // a bad policy fails before the node joins
-    projects::node(addr, std::env::var("FG_STORE").ok(), dir, policy, hand).await
+    projects::node((&addr, cluster), std::env::var("FG_STORE").ok(), dir, policy, hand).await
+}
+
+/// `fg node join URI`: the cluster's address, and the TLS that trusts the CA the URI pins and
+/// presents its token. The CA is kept as `~/.fieldgraph/ca.pem`, where dials to peers find it.
+async fn joined(uri: &str) -> Result<(String, fg_link::Tls)> {
+    let join = tls::Join::parse(uri)?;
+    let probe = join.clone();
+    let ca = tokio::task::spawn_blocking(move || probe.fetch_ca())
+        .await
+        .map_err(|e| Error::Failed(e.to_string()))??;
+    let dir = home().join(".fieldgraph");
+    let io = |e: std::io::Error| Error::Failed(format!("{}: {e}", dir.display()));
+    std::fs::create_dir_all(&dir).map_err(io)?;
+    std::fs::write(dir.join("ca.pem"), &ca).map_err(io)?;
+    Ok((
+        join.addr,
+        fg_link::Tls { ca, cert: vec![], key: vec![], stripes: 4, remote: true, token: join.token },
+    ))
 }
 
 fn home() -> PathBuf {

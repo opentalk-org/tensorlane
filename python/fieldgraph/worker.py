@@ -7,7 +7,8 @@ One call stream each: optional `Init`s (an instance for later calls: a class op 
 then a `Call` or `ActorCall`s. The reply, ending with `Stats` and `Mark::End`, or one `Error`:
 - a function, or a `Batch` call over lists: `Batch` of a `value` column (≤1,024 rows each); a
   function's call over several rows seeds each row (`__fg_seed`) and runs it alone: a row that
-  raises gets a null value and its `Error` fields as JSON in an `__fg_error` column;
+  raises gets a null value and its `Error` fields as JSON in an `__fg_error` column; once a row
+  runs past 25 ms, the rows finished before it go ahead in a `Batch` of their own;
 - a non-generator with stream parameters: `Return{row}` per argument row;
 - a generator: `Yield{row, read}` batches of consecutive records of one type (schema metadata `fg.type`,
   K13), and after a yield of the `resume=` type `Checkpoint{row, read}` with its codec bytes
@@ -46,9 +47,20 @@ import pyarrow as pa
 
 from fieldgraph import bind, blob, codec, tensor
 from fieldgraph.bind import Op
-from fieldgraph.link import END, Inbox, Stream, link_seed, native, seed_all, state_bytes, state_value
+from fieldgraph.link import (
+    CHUNK,
+    END,
+    Finished,
+    Inbox,
+    Stream,
+    link_seed,
+    native,
+    seed_all,
+    state_bytes,
+    state_value,
+)
 
-CHUNK = 1024
+HELD_S = 0.05  # the longest a yield waits for more of its batch
 _TMPDIR: contextvars.ContextVar[str | None] = contextvars.ContextVar("fg_tmpdir", default=None)
 _gettempdir = tempfile.gettempdir
 
@@ -97,7 +109,8 @@ def _resume_type(o: Op):
 
 class _Yields:
     """A generator's yields for one argument row, sent in batches of consecutive records of one
-    type, flushed before each checkpoint."""
+    type, flushed before each checkpoint, before a stream waits for input, and at the next yield
+    once the first was held `HELD_S` (a slow source's rows reach live readers one yield late)."""
 
     def __init__(self, inbox: Inbox, row: int, resume, call_key: str):
         self.inbox, self.row, self.resume, self.call_key, self.kind, self.items = (
@@ -108,10 +121,13 @@ class _Yields:
             None,
             [],
         )
+        self.since = 0.0
 
     def __call__(self, v) -> None:
-        if self.items and (type(v) is not self.kind or len(self.items) >= CHUNK):
+        held = time.monotonic() - self.since > HELD_S
+        if self.items and (type(v) is not self.kind or len(self.items) >= CHUNK or held):
             self.flush()
+        self.since = self.since if self.items else time.monotonic()
         self.kind = type(v)
         self.items.append(v)
         if self.resume is not None and isinstance(v, self.resume):
@@ -181,20 +197,21 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
     states, seeds, _ = (columns.pop(k, None) for k in ("__fg_resume", "__fg_seed", "__fg_rank"))
     inbox.streams = list(call.get("streams", o.streams))
     streams = {s: Stream(inbox, s) for s in inbox.streams}
-    errors = []
+    finished = Finished(inbox, o.returns)
     if call.get("batch"):  # one call over the columns, seeded from the first row; constants once
         named = args.schema if args is not None else ()
         once = {f.name for f in named if b"fg.constant" in (f.metadata or {})}
         kwargs = {k: v[0] if k in once else v for k, v in columns.items() if v}
         if states:
             kwargs[o.resume] = [None if x is None else state_value(x) for x in states]
-        values = _batch_values(o, await _invoke(fn, kwargs, None), len(next(iter(columns.values()), [None])))
+        n = len(next(iter(columns.values()), [None]))
+        finished.values = _batch_values(o, await _invoke(fn, kwargs, None), n)
     else:
         rows = [dict(zip(columns, row, strict=True)) for row in zip(*columns.values(), strict=True)] or [{}]
         for r, state in zip(rows, states or (), strict=False):
             if state is not None:
                 r[o.resume] = state_value(state)
-        values = []
+        finished.watch(len(rows) > 1 and not (o.yields or streams))
         for i, r in enumerate(rows):
             if seeds:  # a call of several rows seeds each as a call of its own
                 seed_all(seeds[i])
@@ -206,18 +223,18 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
                 if value is not None or not o.yields:
                     inbox.reply({"Return": {"row": i}}, {"value": [value]})
                 continue
+            finished.started = time.perf_counter()
             try:  # a row that raises fails alone; an out-of-memory fails the call, which halves
                 value, error = await _invoke(fn, r, yields), None
             except Exception as e:  # the node retries the row alone
                 if len(rows) == 1 or isinstance(e, MemoryError):
+                    finished.stop.set()
                     raise
                 value, error = None, json.dumps(_error(e)["Error"])
-            values.append(value), errors.append(error)
+            finished.add(value, error)
     if not (o.yields or streams):
-        for i in range(0, max(len(values), 1), CHUNK):
-            out, failed = {"value": values[i : i + CHUNK]}, errors[i : i + CHUNK]
-            out |= {"__fg_error": failed} if any(failed) else {}
-            inbox.reply("Batch", out, declared={"value": o.returns})
+        finished.stop.set()
+        finished.send()
 
 
 def _batch_values(o: Op, values, rows: int):

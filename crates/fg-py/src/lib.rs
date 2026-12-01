@@ -8,41 +8,115 @@ mod errors;
 mod runtime;
 
 use arrow_array::{ArrayRef, BinaryArray, RecordBatch};
-use arrow_pyarrow::PyArrowType;
+use arrow_pyarrow::{FromPyArrow, PyArrowType, ToPyArrow};
 use errors::Raise;
+use fg_embed::Answer;
 use fg_link::{Link, Stream};
 use fg_model::wire::Msg;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, Weak};
 
-/// The process's async runtime; every native call blocks on it with the GIL released.
-pub(crate) fn rt() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| {
+/// The process's async runtime while a native object holds a `Hold` of it: the last one to go
+/// stops it, so a process with no project open keeps no runtime threads or descriptors.
+static RT: Mutex<Weak<Shared>> = Mutex::new(Weak::new());
+
+struct Shared(Option<tokio::runtime::Runtime>);
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background(); // joins nothing: a runtime thread may be waiting for the GIL
+        }
+    }
+}
+
+/// A share of the runtime, held (as the last field) by each object whose sockets and tasks live
+/// on it.
+#[derive(Clone)]
+pub(crate) struct Hold(Arc<Shared>);
+
+impl Hold {
+    pub(crate) fn new() -> Hold {
+        let mut held = RT.lock().unwrap();
+        if let Some(shared) = held.upgrade() {
+            return Hold(shared);
+        }
         let mut b = tokio::runtime::Builder::new_multi_thread();
-        b.enable_all().thread_name("fg").build().expect("a tokio runtime")
-    })
+        let rt = b.enable_all().thread_name("fg").build().expect("a tokio runtime");
+        let shared = Arc::new(Shared(Some(rt)));
+        *held = Arc::downgrade(&shared);
+        Hold(shared)
+    }
 }
 
 /// Runs `f` on the runtime with the GIL released.
 pub(crate) fn block<T: Send>(py: Python<'_>, f: impl Future<Output = T> + Send) -> T {
-    py.detach(|| rt().block_on(f))
+    let hold = Hold::new();
+    py.detach(|| hold.0.0.as_ref().expect("a runtime until its last Hold goes").block_on(f))
+}
+
+/// Answer rows as `pyarrow.RecordBatch`es, read with credit.
+#[pyclass(frozen)]
+pub(crate) struct Batches {
+    pub(crate) answer: tokio::sync::Mutex<Answer>,
+    pub(crate) _hold: Hold,
+}
+
+#[pymethods]
+impl Batches {
+    fn __iter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let next = block(py, async { self.answer.lock().await.next().await }).py()?;
+        next.map(|b| b.to_pyarrow(py)).transpose()
+    }
+}
+
+/// Log lines: the `line` column of the answer rows.
+#[pyclass]
+pub(crate) struct Lines {
+    rows: Batches,
+    lines: VecDeque<String>,
+}
+
+#[pymethods]
+impl Lines {
+    fn __iter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<String>> {
+        while self.lines.is_empty() {
+            let Some(batch) = self.rows.__next__(py)? else { return Ok(None) };
+            let batch = RecordBatch::from_pyarrow_bound(&batch)?;
+            let column = batch
+                .column_by_name("line")
+                .ok_or_else(|| errors::FieldgraphError::new_err("logs: no line column"))?;
+            let column = arrow_array::cast::AsArray::as_string_opt::<i32>(column.as_ref());
+            let column = column.ok_or_else(|| errors::FieldgraphError::new_err("logs: line is not utf8"))?;
+            self.lines.extend(column.iter().map(|l| l.unwrap_or_default().to_owned()));
+        }
+        Ok(self.lines.pop_front())
+    }
 }
 
 /// The worker's link to its node; each accepted stream is one call.
 #[pyclass(frozen)]
 struct WorkerLink {
     link: Link,
+    hold: Hold,
 }
 
 #[pymethods]
 impl WorkerLink {
     /// The next call stream, or `None` once the node is gone.
     fn accept(&self, py: Python<'_>) -> Option<CallStream> {
-        block(py, self.link.accept()).map(|stream| CallStream { stream })
+        block(py, self.link.accept()).map(|stream| CallStream { stream, _hold: self.hold.clone() })
     }
 }
 
@@ -50,6 +124,7 @@ impl WorkerLink {
 #[pyclass(frozen)]
 struct CallStream {
     stream: Stream,
+    _hold: Hold,
 }
 
 type Message = (String, Option<PyArrowType<RecordBatch>>);
@@ -115,8 +190,9 @@ fn worker_link(py: Python<'_>) -> PyResult<WorkerLink> {
     let path = std::env::var(fg_link::WORKER_ENV).map_err(|_| {
         errors::FieldgraphError::new_err(format!("{} is not set: not a worker", fg_link::WORKER_ENV))
     })?;
+    let hold = Hold::new();
     let link = block(py, Link::dial(path.as_ref())).py()?;
-    Ok(WorkerLink { link })
+    Ok(WorkerLink { link, hold })
 }
 
 /// Bytes this process's Link carriers have copied so far (the speed suite's copy count).
@@ -143,8 +219,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("FieldgraphError", m.py().get_type::<errors::FieldgraphError>())?;
     m.add_class::<runtime::Runtime>()?;
     m.add_class::<runtime::Client>()?;
-    m.add_class::<runtime::Batches>()?;
-    m.add_class::<runtime::Lines>()?;
+    m.add_class::<Batches>()?;
+    m.add_class::<Lines>()?;
     m.add_class::<actor::ActorReply>()?;
     m.add_class::<WorkerLink>()?;
     m.add_class::<CallStream>()?;

@@ -112,7 +112,7 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
 }
 
 /// The commit entry of fragment `f` of `table`.
-fn fragment(s: &Shared, table: TableId, f: &DataFile) -> Result<FileRef> {
+pub(crate) fn fragment(s: &Shared, table: TableId, f: &DataFile) -> Result<FileRef> {
     let fields = f.columns.iter().map(|(n, t)| value_type(n, t));
     let schema = Arc::new(Schema::new(fields.collect::<Result<Vec<_>>>()?));
     let (id, kind, path, tail) = (
@@ -292,7 +292,8 @@ async fn commit_parts(
     deletes: &BTreeMap<TableId, Vec<RowAddr>>,
     held: &BTreeSet<TableId>,
 ) -> Result<BTreeMap<TableId, u64>> {
-    let mut by_table: BTreeMap<TableId, Vec<(JobId, &Part)>> = BTreeMap::new();
+    let (mut by_table, (retired, deletes, links)) =
+        (BTreeMap::<TableId, Vec<(JobId, &Part)>>::new(), s.compactions(kept, deletes).await?);
     for (id, parts) in kept {
         by_table.entry(id.1).or_default().extend(parts.iter().map(|p| (jobs[id], &p.part)));
     }
@@ -321,12 +322,15 @@ async fn commit_parts(
         tail_end: f.tail.end,
         version: 0,
     };
-    let retired = s.retired(&kept.iter().map(|(id, _)| *id).collect::<Vec<_>>()).await?;
     let packs = kept
         .iter()
         .flat_map(|(id, ps)| ps.iter().flat_map(move |p| p.part.packs.iter().map(move |f| (id.1, f))));
-    let mut record =
-        fg_store::catalog::RoundRecord { packs: packs.map(pack).collect(), retired, ..Default::default() };
+    let mut record = fg_store::catalog::RoundRecord {
+        packs: packs.map(pack).collect(),
+        retired,
+        links,
+        ..Default::default()
+    };
     for (id, ps) in kept {
         for p in ps {
             let (chains, links) = crate::chains::rows(id.1, jobs[id], &p.part, crate::jobs::now())?;
@@ -360,13 +364,13 @@ async fn commit_parts(
 
 /// Acks the committed streams, counts each job's cells, notifies, and ends drained jobs.
 async fn committed(
-    s: &Shared,
+    s: &Arc<Shared>,
     kept: &[(StreamId, Vec<Pending>)],
     jobs: &HashMap<StreamId, JobId>,
     heads: BTreeMap<TableId, u64>,
 ) {
-    let mut acks = vec![];
-    let mut streams = vec![];
+    let system = crate::metrics::system_tables(s, kept.iter().map(|((g, _), _)| g));
+    let (mut acks, mut streams) = (vec![], vec![]);
     {
         let mut intake = s.intake.lock().unwrap();
         let mut runs = s.runs.lock().unwrap();
@@ -377,10 +381,7 @@ async fn committed(
             acks.push(((*g, *t), intake.committed(*g, *t, seq, &files)));
             streams.push(intake.state(*g, *t));
             let Some(run) = runs.get_mut(&jobs[&(*g, *t)]) else { continue };
-            for c in parts.iter().flat_map(|p| &p.part.cells) {
-                let (done, now) = (crate::fence::tally(&mut run.counts, c), run.since.elapsed());
-                run.meters.entry(c.column.clone()).or_default().sample(now, done);
-            }
+            run.tally(parts.iter().map(|p| &p.part), *t, &system);
         }
     }
     for ((g, t), ack) in acks {

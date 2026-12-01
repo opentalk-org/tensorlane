@@ -99,6 +99,18 @@ pub struct Slice {
     pub op: String,
     pub sql: String,
     pub params: String,
+    /// Whether the slice's rows are all its op runs (`fg retry`) or run again besides the rest.
+    #[serde(default)]
+    pub rows: SliceRows,
+}
+
+/// What a `Slice` selects: rows run again besides the job's other work (`refresh={op: view}`), or
+/// the only rows its op runs (`fg retry --only-errors` and `--filter`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum SliceRows {
+    #[default]
+    Also,
+    Only,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]

@@ -86,6 +86,9 @@ pub struct LeaseOptions {
     pub keep: Vec<(Key, Vec<Key>)>,
     pub refresh: Vec<Key>,
     pub slice: Vec<(Key, Vec<String>)>,
+    /// Ops whose `slice` is all they run (`SliceRows::Only`).
+    #[serde(default)]
+    pub only: Vec<Key>,
     pub sample: Option<String>,
     pub index: Vec<String>,
     /// The leased table's `disk_cache=`: the node keeps its uploads of it on disk.

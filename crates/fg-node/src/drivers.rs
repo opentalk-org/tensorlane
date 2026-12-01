@@ -164,8 +164,8 @@ fn ids() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new("_id", DataType::Utf8, true), Field::new("_pos", pos_type(), true)]))
 }
 
-/// The schema of table `t` as the feed reads it: its first live fragment's, from the manifest, so
-/// the feed is the only read of its rows; `None` while it has none.
+/// The schema of `t` as the feed reads it (its first live fragment's, from the manifest); `None`
+/// while it has none or a column with no cell yet, whose type the first rows give.
 async fn schema(
     store: &Store,
     t: TableId,
@@ -175,7 +175,8 @@ async fn schema(
 ) -> Result<Option<SchemaRef>> {
     let first = files.iter().find(|f| f.id == f.fragment && f.retired.is_none()).map(|f| f.id);
     let (Some(v), Some(first)) = (lance, first) else { return Ok(None) };
-    Ok(Some(fg_store::tables::fragment_schema(store, t, v, first, files, r).await?))
+    let s = fg_store::tables::fragment_schema(store, t, v, first, files, r).await?;
+    Ok(Some(s).filter(|s| s.fields().iter().all(|f| f.data_type() != &DataType::Null)))
 }
 
 /// The copying writers a lease runs: each copies the rows of its source table into the lease's

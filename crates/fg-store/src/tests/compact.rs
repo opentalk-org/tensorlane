@@ -112,8 +112,13 @@ async fn a_compaction_keeps_deletes_made_after_it_read() -> Result<()> {
     let done = compact(&store, t, head.lance, &catalog.files(t, head.version).await?, 100..110, &[]).await?;
     // An edit voids c after the compaction read: the rewrite must not bring it back.
     commit(&store, &catalog, &change(vec![], vec![RowAddr::new(FileId(16), 2)])).await?;
-    let voided = rebased(&store, &catalog, t, head.lance, &done.replaced, &done.written).await?;
+    let moves = moved(&store, t, head.lance, &done.replaced, &done.written).await?;
+    let voided = rebased(&store, &catalog, t, &moves).await?;
     assert_eq!(voided, [RowAddr::new(FileId(100), 1)], "c is row 1 of b, c, d");
+    // A stored link's rows follow the rewrite (a went before it read); another fragment's stay.
+    let loc = |f, row, n| fg_model::formats::Loc { file: FileId(f), row, n };
+    assert_eq!(moves.locs(&[loc(16, 0, 4), loc(9, 2, 1)]), [loc(100, 0, 3), loc(9, 2, 1)]);
+    assert_eq!(moves.locs(&[loc(16, 0, 1), loc(16, 3, 1)]), [loc(100, 2, 1)]);
     let record =
         RoundRecord { retired: done.replaced.iter().map(|f| (t, *f)).collect(), ..Default::default() };
     commit_with(&store, &catalog, &change(done.written, voided), record).await?;

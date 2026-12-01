@@ -77,6 +77,10 @@ pub trait Fleet: Send + Sync + std::fmt::Debug {
     fn project<'a>(&'a self, org: &'a str, name: &'a str) -> BoxFuture<'a, Result<Option<(Store, Catalog)>>>;
     /// Removes project `name` of `org`: its row, its coordinator and every object of its store.
     fn remove<'a>(&'a self, org: &'a str, name: &'a str) -> BoxFuture<'a, Result<()>>;
+    /// A join URI a new node joins the cluster with (`fg cluster token`).
+    fn join(&self) -> BoxFuture<'_, Result<String>>;
+    /// Stops admitting the node whose certificate's common name is `cert` (`fg cluster rm`).
+    fn forget<'a>(&'a self, cert: &'a str) -> BoxFuture<'a, Result<()>>;
 }
 
 /// Runs `q` for `grant`, streaming its batches; `leases` are the coordinator's live ones. A

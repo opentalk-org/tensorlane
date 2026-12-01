@@ -1,5 +1,5 @@
 """Link throughput against this machine's floors: the shared-memory Link a second local process
-dials, and the TCP+TLS Link of a cluster client at 150 ms against raw TCP through the same proxy."""
+dials, and the TCP+TLS Link of a cluster client at 150 ms (netem) against raw TCP on the same link."""
 
 import json
 import os
@@ -65,29 +65,44 @@ def test_shared_memory_link_reaches_memcpy_floor(tmp_path, monkeypatch):
     assert pct >= 80
 
 
-def test_link_reaches_line_rate_at_150ms(tmp_path, monkeypatch):
-    """A cluster client reads a 64 MiB column from `fg server` through the 150 ms proxy; the floor is
-    one RTT plus the bytes at raw TCP's rate through the same proxy. 1% loss needs netem (root)."""
+def netem(home: str) -> dict:
+    """Runs inside `unshare -rn` (root in a user and network namespace): a cluster on its own `lo`,
+    then per loss rate a cluster client's read of 16 MiB and raw TCP of the same bytes, both
+    through netem at 75 ms each way. Returns seconds per case."""
     sys.path.insert(0, str(Path(__file__).parents[2] / "tests"))
     from conftest import Cluster
 
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("FG_CA", str(tmp_path / "cluster/server/.fieldgraph/server/ca.pem"))
-    check, data, c = "TCP+TLS Link at 150 ms", os.urandom(ROWS * CELL), None
+    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+    os.environ["FG_CA"] = f"{home}/cluster/server/.fieldgraph/server/ca.pem"
+    c, data, out = Cluster(Path(home) / "cluster", nodes=()), os.urandom(64 * CELL), {}
     try:
-        c = Cluster(tmp_path / "cluster")
-        c.project().table("t", [{"id": i, "b": data[i * CELL : (i + 1) * CELL]} for i in range(ROWS)])
-        proxy, sink = Proxy(int(c.clients.rsplit(":", 1)[1])), Proxy(discard())
-        proxy.delay = sink.delay = RTT / 2
-        q = fg.project(c.name, cluster=f"127.0.0.1:{proxy.port}")
-        took = timed(lambda: q.get(q.table("t").b), repeat=2)
-    except Exception as e:
-        record(check, 0, 1, error=repr(e)[:300])
-        raise
+        c.project().table("t", [{"id": i, "b": data[i * CELL : (i + 1) * CELL]} for i in range(64)])
+        for loss in ("0%", "0.5%"):  # 0.5% each way: about 1% of round trips lose a packet
+            tc = f"tc qdisc replace dev lo root netem delay {int(RTT * 500)}ms loss {loss}"
+            subprocess.run(tc.split(), check=True)
+            q = fg.project(c.name, cluster=c.clients)
+            out[loss] = {"link": timed(lambda q=q: q.get(q.table("t").b), repeat=2)}
+            out[loss]["tcp"] = len(data) / tcp_floor(discard(), n=len(data))
+            subprocess.run(["tc", "qdisc", "del", "dev", "lo", "root"], check=True)
     finally:
-        _ = c and c.close()
-    pct = record(check, RTT + len(data) / tcp_floor(sink.port), took, unit="s, floor / Link", link_s=took)
-    record(
-        f"{check}, 1% loss", 0, 1, error="netem needs CAP_NET_ADMIN; a userspace proxy cannot drop packets"
-    )
-    assert pct >= 80, f"{check}: {pct:.0f}% of raw TCP; 1% loss not measured"
+        c.close()
+    return out
+
+
+def test_link_reaches_line_rate_at_150ms(tmp_path):
+    """TCP+TLS Link at 150 ms (netem, in a user namespace) at 0% and 1% loss vs raw TCP on the same
+    link. The old `Pipe` figure is not available here: raw TCP is the floor."""
+    cmd = ["unshare", "-rn", sys.executable, __file__, str(tmp_path)]
+    run = subprocess.run(cmd, capture_output=True, text=True, timeout=100, check=False)
+    lines = [x for x in run.stdout.splitlines() if x.startswith("{")]
+    if run.returncode or not lines:
+        record("TCP+TLS Link at 150 ms", 0, 1, error=run.stderr[-300:])
+    pcts = [
+        record(f"TCP+TLS Link at 150 ms, {k} loss", v["tcp"], v["link"], unit="s, raw TCP / Link", **v)
+        for k, v in (json.loads(lines[-1]).items() if lines else [])
+    ]
+    assert len(pcts) == 2 and min(pcts) >= 80, (pcts, run.stderr[-500:])
+
+
+if __name__ == "__main__":
+    print(json.dumps(netem(sys.argv[1])))

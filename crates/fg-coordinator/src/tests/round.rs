@@ -118,3 +118,58 @@ async fn a_round_validates_only_while_it_holds_its_tables() {
     assert_eq!(committed(), Some(0), "nothing commits while the edit holds t");
     drop(edit);
 }
+
+#[tokio::test]
+async fn a_compaction_keeps_a_job_void_committed_after_it_read() {
+    // A job's void of a row the compaction read, committed before the compaction's round: the
+    // rewrite brought the row back.
+    use fg_store::tables::{Change, FileKind};
+    let (c, _s) = crate::leases::tests::coordinator().await; // t: a, b
+    let (s, x) = (&c.0, Arc::new(arrow_array::Int64Array::from(vec![3, 4])) as arrow_array::ArrayRef);
+    let id = Arc::new(arrow_array::StringArray::from(vec!["c", "d"])) as arrow_array::ArrayRef;
+    let more = arrow_array::RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
+    c.control(fg_model::rpc::Rpc::Append { table: "t".into() }, vec![more]).await.unwrap();
+    let t = s.catalog.table_id("t").await.unwrap().unwrap();
+    let head = s.catalog.head(t).await.unwrap().unwrap();
+    let (files, read) =
+        (s.catalog.files(t, head).await.unwrap(), s.catalog.lance_version(t, head).await.unwrap());
+    let fragments: Vec<FileId> = files.iter().filter(|f| f.id == f.fragment).map(|f| f.id).collect();
+    let ids = 1 << 40..(1 << 40) + 8;
+    let done =
+        fg_store::compact::compact(&s.store, t, read.unwrap(), &files, ids.clone(), &[]).await.unwrap();
+    let void =
+        Change { table: t, files: vec![], deletes: vec![RowAddr::new(fragments[0], 0)], job: Some(JobId(7)) };
+    commit_round(&s.store, &s.catalog, &s.blocks, &[void], Default::default()).await.unwrap();
+    // The compaction's lease and its part, as its node sends them.
+    let (generation, job) = (GenId(1 << 40), JobId(8));
+    let compact = fg_model::lease::Work::System(fg_model::lease::SystemOp::Compact { fragments });
+    let mut lease = fg_model::lease::Lease::new(job, generation, t, compact, ids);
+    lease.lance = vec![(t, read.unwrap())];
+    s.fleet.lock().unwrap().leases.insert(generation, crate::leases::Held { node: 0, stream: None, lease });
+    let data = done.written.into_iter().filter(|f| f.kind == FileKind::Fragment).map(|f| {
+        let columns = f.schema.fields().iter().map(|c| (c.name().clone(), fg_store::schema::field_text(c)));
+        DataFile {
+            id: f.id,
+            rows: f.rows,
+            size: f.size,
+            tail: f.tail,
+            columns: columns.collect(),
+            extra: f.extra,
+        }
+    });
+    let part = Part { generation, table: t, seq: 1, files: data.collect(), ..Part::default() };
+    let kept = vec![((generation, t), vec![Pending { part, ids: vec![], probed: 0 }])];
+    let jobs = HashMap::from([((generation, t), job)]);
+    commit_parts(s, &kept, &jobs, &BTreeMap::new(), &BTreeSet::from([t])).await.unwrap();
+    let query = "SELECT _id FROM t ORDER BY _id".into();
+    let sql = fg_model::rpc::Rpc::Sql { query, params: "[]".into(), ir: None };
+    let rows = c.control(sql, vec![]).await.unwrap().rows;
+    let ids: Vec<String> = rows
+        .iter()
+        .flat_map(|b| {
+            let col = b.column(0).as_any().downcast_ref::<arrow_array::StringArray>().unwrap();
+            col.iter().map(|v| v.unwrap_or_default().to_owned()).collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(ids, ["b", "c", "d"], "a stays void");
+}

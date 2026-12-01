@@ -53,6 +53,8 @@ pub enum CatalogEdit {
     Store(fg_model::fleet::StoreRow),
     /// A client pack (blobs) or a pack of a table.
     Pack(fg_model::fleet::Pack),
+    /// A job's edge with its counters (`fg.edges`), at each round and at the job's end.
+    Edge(fg_model::fleet::Edge),
     /// Column `old` renamed in recipes, coverage and cell runs.
     RenameColumn {
         old: String,
@@ -75,6 +77,7 @@ macro_rules! apply_edits {
                 E::Secret(r) => Some(bind_values!(upsert::<fg_model::fleet::Secret, _>(), r.values())),
                 E::Store(r) => Some(bind_values!(upsert::<fg_model::fleet::StoreRow, _>(), r.values())),
                 E::Pack(r) => Some(bind_values!(upsert::<fg_model::fleet::Pack, _>(), r.values())),
+                E::Edge(r) => Some(bind_values!(upsert::<fg_model::fleet::Edge, _>(), r.values())),
                 _ => None,
             };
             if let Some(q) = row {
@@ -145,15 +148,12 @@ impl Catalog {
         Ok((t, CatalogEdit::Table(Table { name: new.to_owned(), ..self.table_row(t).await? })))
     }
 
-    /// The edit dropping table `name` (commit it): its row stays as a tombstone, so ids and
-    /// history remain.
+    /// The edit dropping table `name` (commit it): its row stays a tombstone, keeping ids and history.
     pub async fn dropped(&self, name: &str) -> Result<(TableId, CatalogEdit)> {
         let t =
             self.table_id(name).await?.ok_or_else(|| fg_model::Error::NotFound(format!("table {name:?}")))?;
-        Ok((
-            t,
-            CatalogEdit::Table(Table { dropped: Some(crate::catalog::now()), ..self.table_row(t).await? }),
-        ))
+        let row = Table { dropped: Some(crate::catalog::now()), ..self.table_row(t).await? };
+        Ok((t, CatalogEdit::Table(row)))
     }
 }
 

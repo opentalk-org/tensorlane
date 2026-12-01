@@ -1,22 +1,22 @@
 //! `Runtime` (a local store, hosted here or by the first process that opened it) and `Client` (a
 //! cluster). Each method is one `Rpc`; option dicts arrive in the JSON shapes of `fg_model::rpc`.
 
-use crate::block;
 use crate::errors::{FieldgraphError, Raise, job, job_meta, json, run_options, table_options, worker};
+use crate::{Batches, Hold, Lines, block};
 use arrow_array::RecordBatch;
-use arrow_pyarrow::{FromPyArrow, PyArrowType, ToPyArrow};
-use fg_embed::{Answer, Client as Rpcs, Config, Embed, unexpected};
+use arrow_pyarrow::{PyArrowType, ToPyArrow};
+use fg_embed::{Client as Rpcs, Config, Embed, unexpected};
 use fg_model::record::JobState;
 use fg_model::rpc::Submit;
 use fg_model::wire::{Reply, Rpc};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
-use std::collections::VecDeque;
 
 #[pyclass(subclass, frozen)]
 pub(crate) struct Runtime {
     conn: Conn,
     actors: crate::actor::Sessions,
+    hold: Hold, // last: the host and sessions above go while the runtime still runs
 }
 
 /// This process's own store, or a link to a cluster's coordinator.
@@ -39,6 +39,7 @@ impl Client {
         cluster: String,
         store: Option<String>,
     ) -> PyResult<PyClassInitializer<Client>> {
+        let hold = Hold::new();
         let client = block(py, async {
             let client = Rpcs::new(fg_embed::dial_cluster(&cluster, Some(&name)).await?);
             client.rpc(Rpc::Open { project: name, store }, vec![]).await?;
@@ -47,6 +48,7 @@ impl Client {
         Ok(PyClassInitializer::from(Runtime {
             conn: Conn::Cluster(client.py()?),
             actors: Default::default(),
+            hold,
         })
         .add_subclass(Client))
     }
@@ -58,6 +60,7 @@ impl Runtime {
     #[pyo3(signature = (name, store=None))]
     fn new(py: Python<'_>, name: String, store: Option<String>) -> PyResult<Runtime> {
         let python: String = py.import("sys")?.getattr("executable")?.extract()?;
+        let hold = Hold::new();
         let local = block(py, async {
             let mut config = Config::project(&name, store.as_deref()).await?;
             config.launchers = vec![fg_embed::Launcher::python(&python)];
@@ -65,7 +68,7 @@ impl Runtime {
             local.rpc(Rpc::Open { project: name, store }, vec![]).await?;
             Ok(local)
         });
-        Ok(Runtime { conn: Conn::Local(local.py()?), actors: Default::default() })
+        Ok(Runtime { conn: Conn::Local(local.py()?), actors: Default::default(), hold })
     }
 
     fn declare(&self, py: Python<'_>, name: String, options: &Bound<PyDict>) -> PyResult<()> {
@@ -351,50 +354,6 @@ impl Runtime {
 
     fn batches(&self, py: Python<'_>, rpc: Rpc) -> PyResult<Batches> {
         let (_, answer) = block(py, self.client().request(rpc, vec![])).py()?;
-        Ok(Batches(tokio::sync::Mutex::new(answer)))
-    }
-}
-
-/// Answer rows as `pyarrow.RecordBatch`es, read with credit.
-#[pyclass(frozen)]
-pub(crate) struct Batches(tokio::sync::Mutex<Answer>);
-
-#[pymethods]
-impl Batches {
-    fn __iter__(slf: Py<Self>) -> Py<Self> {
-        slf
-    }
-
-    fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
-        let next = block(py, async { self.0.lock().await.next().await }).py()?;
-        next.map(|b| b.to_pyarrow(py)).transpose()
-    }
-}
-
-/// Log lines: the `line` column of the answer rows.
-#[pyclass]
-pub(crate) struct Lines {
-    rows: Batches,
-    lines: VecDeque<String>,
-}
-
-#[pymethods]
-impl Lines {
-    fn __iter__(slf: Py<Self>) -> Py<Self> {
-        slf
-    }
-
-    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<String>> {
-        while self.lines.is_empty() {
-            let Some(batch) = self.rows.__next__(py)? else { return Ok(None) };
-            let batch = RecordBatch::from_pyarrow_bound(&batch)?;
-            let column = batch
-                .column_by_name("line")
-                .ok_or_else(|| FieldgraphError::new_err("logs: no line column"))?;
-            let column = arrow_array::cast::AsArray::as_string_opt::<i32>(column.as_ref());
-            let column = column.ok_or_else(|| FieldgraphError::new_err("logs: line is not utf8"))?;
-            self.lines.extend(column.iter().map(|l| l.unwrap_or_default().to_owned()));
-        }
-        Ok(self.lines.pop_front())
+        Ok(Batches { answer: tokio::sync::Mutex::new(answer), _hold: self.hold.clone() })
     }
 }

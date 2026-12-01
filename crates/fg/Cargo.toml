@@ -22,11 +22,14 @@ base64.workspace = true
 clap.workspace = true
 futures.workspace = true
 rcgen.workspace = true
+rustls.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 arrow-array.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

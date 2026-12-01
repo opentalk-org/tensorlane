@@ -242,7 +242,7 @@ Rows marked **chain** changed in v4.2. Each case still holds except C-B11 (row 1
   - The **Range driver** runs everything that owns positions: sources, streams, `by=` buckets, `count=N` ranks, actor sessions, set-based views and system ops. It reads a feed, yields, closes links, restarts after a link and voids what it replaces.
 - One stage loop with no per-shape branches: read → coverage → probe → batch → exec → `Sink` → upload window. It completes calls in seq order.
 - Edges carry `Rows{batch, file stamp}`, `Void{pos ranges}` and `Mark{Advanced(pos) | Settled(v)}` as Arc'd Arrow batches, so nothing is copied. One k-way merge serves every input; arrival order is a per-input flag.
-- **One feed by read position.** A feed reads committed fragments up to the lease version, then the live edge, dropping positions at or below its read position. After a relet, or under `follow=True`, it follows notices. Hits are never re-emitted by producers.
+- **One feed by read position.** A feed reads committed fragments up to the lease version, then the live edge. A committed row waits until the edge's writers have passed its position and takes the values they send for it; later live rows at or below the read position go no further. After a relet, or under `follow=True`, it follows notices. Hits are never re-emitted by producers.
 - **Attempts follow one policy**: the backoff schedule in `fg-model` (backoff, deadline), which uploads, Link redial and catalog transactions also use.
   - Per-row: retry failed rows up to `retries`. A typed `Error::Oom` (worker `MemoryError` or CUDA OOM, the RSS monitor, a foreign SIGKILL) halves the batch, keeping successful siblings.
   - Stream: restart after the last committed link; OOM twice in the same link fails the call.

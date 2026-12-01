@@ -34,7 +34,14 @@ fn shape_refusal_rules() {
         (|_, o, f| (o.keep, f.outputs) = (vec!["double".into()], [].into()), "op double has no earlier"),
         (|_, o, _| o.refresh = vec!["nope".into()], "refresh names op nope"),
         (
-            |_, o, _| o.slices = vec![Slice { op: "double".into(), sql: "".into(), params: "".into() }],
+            |_, o, _| {
+                o.slices = vec![Slice {
+                    op: "double".into(),
+                    sql: "".into(),
+                    params: "".into(),
+                    rows: Default::default(),
+                }]
+            },
             "op double",
         ),
         (|g, _, _| rows(g, "y", None, None, None), ""),

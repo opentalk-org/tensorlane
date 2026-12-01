@@ -16,18 +16,20 @@ use crate::publish::{Flushed, Writer};
 use crate::stamp;
 use arrow_array::{RecordBatch, UInt32Array};
 use fg_logic::ir;
+use fg_model::Result;
 use fg_model::ids::{FileId, Key, TableId};
 use fg_model::wire::{Msg, Round};
-use fg_model::{Error, Result};
 use futures::future::BoxFuture;
 
-/// Hears once a slice sent its first call.
-type Sent = oneshot::Sender<()>;
+use crate::flight::{Ordered, Permit};
+use crate::slots::Turn;
+
+/// What the cell hears of a slice's turn.
+type Heard = oneshot::Receiver<()>;
 use lance::deps::datafusion::arrow::compute::take_record_batch;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
-use tokio::task::JoinHandle;
+use tokio::sync::oneshot;
 
 /// Input batches in flight per lease.
 const IN_FLIGHT: usize = 8;
@@ -59,12 +61,12 @@ impl Shared {
         self.out.lock().unwrap().routed.push(msg);
     }
 
-    /// Computes the columns over `batch`, the first over its probe; `sent` hears once its first
-    /// call is sent.
+    /// Computes the columns over `batch`, the first over its probe; `turn` hears its first call's
+    /// turn.
     async fn compute(
         &self,
         mut batch: RecordBatch,
-        mut first: Option<(Probed, Sent)>,
+        mut first: Option<(Probed, Turn)>,
     ) -> Result<Vec<Computed>> {
         let (mut stages, mut failed) = (vec![], BTreeMap::<&str, BTreeSet<usize>>::new());
         let mut fresh = BTreeMap::<&str, BTreeSet<usize>>::new();
@@ -76,7 +78,7 @@ impl Shared {
             };
             let (skip, new) = (of(&failed), of(&fresh));
             let done = match first.take() {
-                Some((p, sent)) => c.computed(batch, &skip, p, Some(sent)).await?,
+                Some((p, turn)) => c.computed(batch, &skip, p, Some(turn)).await?,
                 None => c.compute(batch, (&skip, &new)).await?,
             };
             fresh.insert(&c.stage.column, done.computed.iter().map(|r| *r as usize).chain(new).collect());
@@ -145,15 +147,25 @@ impl Cell {
         }
     }
 
-    /// Waits until a slice sent its first call, or needs none, or a quick call's time passed (a
-    /// stuck link holds back no other worker); what was computed meanwhile commits.
-    async fn sent(&mut self, mut heard: oneshot::Receiver<()>, sink: &mut Sink) -> Result<()> {
-        let stuck = tokio::time::sleep(crate::batcher::QUICK);
-        tokio::pin!(stuck);
+    /// Waits until a slice's first call holds a slot (or it needs none), then until it is sent,
+    /// at most a quick call's time (a stuck link holds back no other worker); what was computed
+    /// meanwhile commits.
+    async fn sent(&mut self, (mut roomed, mut sent): (Heard, Heard), sink: &mut Sink) -> Result<()> {
+        let mut stuck = None;
         loop {
+            let deadline = async {
+                match stuck {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
-                _ = &mut heard => return Ok(()),
-                () = &mut stuck => return Ok(()),
+                got = &mut roomed, if stuck.is_none() => match got {
+                    Ok(()) => stuck = Some(tokio::time::Instant::now() + crate::batcher::QUICK),
+                    Err(_) => return Ok(()),
+                },
+                _ = &mut sent => return Ok(()),
+                () = deadline => return Ok(()),
                 _ = sink.due() => {
                     self.drain(sink, true).await?;
                     sink.publish(Round::Interval).await?;
@@ -207,15 +219,14 @@ impl Driver for Cell {
         vec![InputSpec { table: self.table, ordered: true, columns }]
     }
 
-    /// The fragments every stage covers (requests.md `run.1pct`: coverage skips them unread),
-    /// unless `refresh=` slices rows that may be in them.
+    /// The fragments every stage covers (requests.md `run.1pct`), unless `refresh=` slices rows.
     fn skips(&self, table: TableId) -> BTreeSet<FileId> {
-        let shared = self.shared();
-        let mut stages = shared.columns.iter().filter(|_| table == self.table);
-        let Some(first) = stages.next().filter(|_| shared.columns.iter().all(|c| c.sliced.is_empty())) else {
-            return BTreeSet::new();
-        };
-        stages.fold(first.covered.clone(), |all, c| all.intersection(&c.covered).copied().collect())
+        let (shared, mut all) = (self.shared(), None::<BTreeSet<FileId>>);
+        for c in shared.columns.iter().filter(|_| table == self.table) {
+            let covered = if c.sliced.is_empty() { c.covered.clone() } else { BTreeSet::new() };
+            all = Some(all.map_or(covered.clone(), |a| a.intersection(&covered).copied().collect()));
+        }
+        all.unwrap_or_default()
     }
 
     fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
@@ -237,8 +248,8 @@ impl Driver for Cell {
                         at = cut.end;
                         let rows = batch.slice(cut.start, cut.len());
                         let (edge, start, tee) = (edge.clone(), start.take(), routes.then(|| shared.clone()));
-                        let (sent, heard) = oneshot::channel();
-                        let work = (shared.clone(), rows, (probed, sent));
+                        let ((roomed, has_room), (sent, was_sent)) = (oneshot::channel(), oneshot::channel());
+                        let work = (shared.clone(), rows, (probed, Turn { roomed, sent }));
                         // Its cells commit as soon as computed; its rows go downstream in order.
                         let work = async move { work.0.release(work.0.compute(work.1, Some(work.2)).await?) };
                         self.order.spawn(permit, work, move |batch| {
@@ -251,7 +262,7 @@ impl Driver for Cell {
                                 Ok(())
                             })
                         });
-                        self.sent(heard, sink).await?;
+                        self.sent((has_room, was_sent), sink).await?;
                     }
                 }
                 msg => {
@@ -301,86 +312,6 @@ impl Driver for Cell {
             }
             Ok(())
         })
-    }
-}
-
-/// Work released in arrival order: tasks run concurrently, at most `n` at once, and each one's
-/// release step runs after the one before it released.
-pub(crate) struct Ordered {
-    /// `n` tasks working, and `AHEAD × n` not yet released.
-    permits: (Arc<Semaphore>, Arc<Semaphore>),
-    n: u32,
-    tail: Option<oneshot::Receiver<()>>,
-    tasks: VecDeque<JoinHandle<Result<()>>>,
-}
-
-/// Tasks not yet released, per task working: a slow task holds back the release, not the work,
-/// of this many behind it.
-const AHEAD: u32 = 8;
-
-/// A task's room to work (freed when its work ends) and to wait for its release.
-pub(crate) type Permit = (OwnedSemaphorePermit, OwnedSemaphorePermit);
-
-impl Ordered {
-    pub(crate) fn new(n: usize) -> Ordered {
-        let n = n as u32;
-        let permits = (Arc::new(Semaphore::new(n as usize)), Arc::new(Semaphore::new((AHEAD * n) as usize)));
-        Ordered { permits, n, tail: None, tasks: VecDeque::new() }
-    }
-
-    /// Ends when no task runs or waits (each holds its permit to its release); cancel-safe.
-    pub(crate) fn idle(&self) -> impl Future<Output = ()> + Send + 'static {
-        let (permits, n) = (self.permits.1.clone(), AHEAD * self.n);
-        async move { drop(permits.acquire_many_owned(n).await.expect("the permits never close")) }
-    }
-
-    /// Room for one more task.
-    pub(crate) fn permit(&self) -> impl Future<Output = Permit> + Send + 'static {
-        let (work, held) = self.permits.clone();
-        async move {
-            let held = held.acquire_owned().await.expect("the permits never close");
-            (work.acquire_owned().await.expect("the permits never close"), held)
-        }
-    }
-
-    /// Runs `work`, then `release` on its output once every earlier task released.
-    pub(crate) fn spawn<T: Send + 'static>(
-        &mut self,
-        (permit, held): Permit,
-        work: impl Future<Output = Result<T>> + Send + 'static,
-        release: impl FnOnce(T) -> BoxFuture<'static, Result<()>> + Send + 'static,
-    ) {
-        let (done, next) = oneshot::channel();
-        let before = self.tail.replace(next);
-        self.tasks.push_back(tokio::spawn(async move {
-            let out = work.await;
-            drop(permit);
-            if let Some(before) = before {
-                drop(before.await);
-            }
-            let released = match out {
-                Ok(t) => release(t).await,
-                Err(e) => Err(e),
-            };
-            drop((done.send(()), held));
-            released
-        }));
-    }
-
-    /// Takes the released tasks from the front, or waits for all of them when `all`; the first
-    /// error fails the lease.
-    pub(crate) async fn reap(&mut self, all: bool) -> Result<()> {
-        while self.tasks.front().is_some_and(|t| all || t.is_finished()) {
-            let task = self.tasks.pop_front().expect("a front task");
-            task.await.map_err(|e| Error::Failed(format!("a stage task failed: {e}")))??;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Ordered {
-    fn drop(&mut self) {
-        self.tasks.iter().for_each(JoinHandle::abort);
     }
 }
 

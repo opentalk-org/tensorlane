@@ -141,8 +141,12 @@ def rtts(proxy: Proxy, fn, setup=lambda: None) -> float:
     for delay in (0.0, RTT / 2):
         proxy.delay = delay
         times.append(timed(fn, 2, setup))
-    proxy.delay = 0.0
-    return (times[1] - times[0]) / RTT
+    proxy.delay, extra = 0.0, (times[1] - times[0]) / RTT
+    if extra < -0.1:  # the 0 ms baseline ran slower than the 150 ms run: noise, not a measurement
+        raise RuntimeError(
+            f"negative reading: {extra:.2f} RTT (0 ms {times[0]:.3f} s, 150 ms {times[1]:.3f} s)"
+        )
+    return max(extra, 0.0)
 
 
 def memcpy_floor(n: int = 256 * MiB) -> float:

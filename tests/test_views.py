@@ -61,9 +61,10 @@ def test_row_local_view_streams_and_inherits_positions(p, tmp_path):
     assert job.wait(10).status == "succeeded"
     got = rows(p, "SELECT _id, _pos FROM both ORDER BY _pos")
     base = {r["_id"]: r["_pos"] for r in rows(p, "SELECT _id, _pos FROM t")}
-    assert got == [
-        {"_id": i + s, "_pos": base[i] + [k]} for i in ("r0", "r1") for k, s in ((0, ""), (1, "!"))
-    ]
+    want = []
+    for i in ("r0", "r1"):
+        want += [{"_id": i, "_pos": base[i] + [0]}, {"_id": i + "!", "_pos": base[i] + [1]}]
+    assert got == want
 
 
 def test_order_by_view_positions_follow_query_order(p):
@@ -207,8 +208,7 @@ def test_an_empty_view_keeps_its_columns(p):
 
 
 def test_a_set_view_of_an_aggregate_without_retraction(p):
-    # first_value cannot retract: inserts update it; a delete or update recomputes its group only.
-    t = p.table("t", [{"id": i, "x": i} for i in range(4)])
+    p.table("t", [{"id": i, "x": i} for i in range(4)])  # first_value cannot retract
     v = p.view("v", 'SELECT _id, first_value("x") AS w FROM t GROUP BY _id')
     assert p.run(v).wait(30).status == "succeeded"
     assert sorted(r["w"] for r in p.sql("SELECT w FROM v").to_pylist()) == [0, 1, 2, 3]

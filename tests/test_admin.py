@@ -7,6 +7,7 @@ import signal
 import subprocess
 import tempfile
 import time
+from operator import itemgetter
 from pathlib import Path
 
 import pytest
@@ -205,8 +206,10 @@ def test_progress_shows_known_totals_before_prefetch(p, tmp_path):
     wait_until(lambda: job.progress().to_pylist()[0]["done"] > 0, 60)
     [row] = job.progress().to_pylist()
     assert row["rows_in"] == n, "the known total, before every row was read"
-    for c in ("rate_5m", "rate_15m", "eta_s"):
-        assert row[c] is not None and row[c] >= 0, f"{c} is filled from measured rates"
+    status = json.loads(fg_cmd(p, "status", job.id, "--json").stdout)
+    [op] = status["ops"]
+    assert op["total"] == n and op["rate_5m"] is not None and op["rate_15m"] is not None, op
+    assert "eta_s" in op, "the measured ETA: null until a rate is measured"
     gate.touch()
     assert job.wait(120).status == "succeeded"
 
@@ -230,17 +233,18 @@ def test_status_top_nodes_leases_errors_are_sql_views(p):
 def test_fg_graph_and_fg_edges_show_what_a_job_ran(p, tmp_path):
     t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
     t["y"] = fg.op(stage)(t.x, str(tmp_path / "log"))
-    t["z"] = fg.op(stage_v2)(t.y, str(tmp_path / "log"))
     job = p.run(t.y).wait(60)
     out = fg_cmd(p, "graph", job.id, "--json")
     assert out.returncode == 0, out.stderr
-    graph = json.loads(out.stdout)
-    ran = {b["id"]: b for b in graph["boxes"]}
-    assert any(b.get("rows_out") == 4 for b in ran.values()), "job counters"
-    assert any(b.get("ran") is False for b in ran.values()), "a step the job never ran (z)"
-    q = f"SELECT starved_s, saturated_s, blocked_s FROM fg.edges WHERE job = '{job.id}' AND op = 'stage'"
-    [edge] = p.sql(q).to_pylist()
-    assert all(edge[k] is not None and edge[k] >= 0 for k in edge), "where the time went"
+    edges = json.loads(out.stdout)
+    q = f"SELECT upstream, downstream, op, rows_in, starved_s, saturated_s, blocked_s FROM fg.edges WHERE job = '{job.id}'"
+    keys = itemgetter("upstream", "downstream", "op", "rows_in")
+    assert list(map(keys, edges)) == list(map(keys, p.sql(q).to_pylist())), "fg graph is fg.edges of the job"
+    [edge] = [e for e in edges if e["op"] == "stage"]
+    assert edge["rows_in"] == 4, "job counters"
+    for k in ("starved_s", "saturated_s", "blocked_s"):
+        assert edge[k] is not None and edge[k] >= 0, f"{k}: where the time went"
+    assert fg_cmd(p, "graph", "--json").stdout == out.stdout, "the latest job by default"
 
 
 @pytest.mark.cluster_only
@@ -267,6 +271,29 @@ def test_joined_and_ssh_nodes_serve_jobs(p, cluster, tmp_path):
         pytest.skip("no ssh to localhost for `fg cluster add`")
     assert fg_cmd(p, "cluster", "add", "ssh://localhost").returncode == 0
     wait_until(lambda: cluster.sql_nodes() == 3, 120)
+
+
+@pytest.mark.cluster_only
+def test_a_removed_node_cannot_join_again(cluster, monkeypatch):
+    owner = cluster.token("--owner")  # the cluster now admits only tokens
+    env = {**cluster.env("owner"), "FG_CLUSTER": cluster.clients, "FG_PROJECT": "r"}
+    fg_ = lambda *a: subprocess.run(
+        [FG, *a], env=env, capture_output=True, text=True, timeout=30, check=False
+    )
+    uri = fg_("cluster", "token").stdout.strip()
+    assert uri.startswith("fg-join:tok-"), "a join URI of a cluster with tokens carries a node token"
+    monkeypatch.setenv("FG_TOKEN", owner["secret"])
+    p = fg.project("r", cluster=cluster.clients)
+    joined = cluster.spawn("node-joined", [FG, "node", "join", uri], cluster.env("node-joined"))
+    alive = lambda: {r["id"] for r in p.sql("SELECT id FROM fg.nodes WHERE alive").to_pylist()}
+    wait_until(lambda: "node-joined" in alive(), 60)
+    assert fg_("cluster", "rm", "node-joined").returncode == 0
+    assert joined.wait(60) == 0, "a removed node drains and leaves"
+    again = subprocess.run(
+        [FG, "node", "join", uri], env=cluster.env("node-joined"), capture_output=True, text=True, timeout=30
+    )
+    assert again.returncode != 0 and "revoked" in again.stderr, again.stderr
+    wait_until(lambda: "node-joined" not in alive(), 30)
 
 
 @pytest.mark.skipif(not shutil.which("fusermount3") or not Path("/dev/fuse").exists(), reason="no FUSE")

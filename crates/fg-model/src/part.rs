@@ -38,6 +38,36 @@ pub struct Part {
     pub sample: Option<String>,
     /// Files named here whose PUT has not landed (O-R9); `Landed` names them later.
     pub pending: Vec<FileId>,
+    /// What each input table of the part's table took since the last part (`fg.edges`).
+    #[serde(default)]
+    pub edges: Vec<EdgeTime>,
+}
+
+/// One input edge of a lease: the rows its drivers took (`read`: those from the store, not
+/// routed by another driver), and where its time went, in microseconds: an idle driver waiting
+/// for input (`starved`), input waiting for an execution lane (`saturated`), and a driver waiting
+/// on its readers' credit (`blocked`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct EdgeTime {
+    pub upstream: TableId,
+    pub rows_in: u64,
+    pub read: u64,
+    pub starved_us: u64,
+    pub saturated_us: u64,
+    pub blocked_us: u64,
+}
+
+impl EdgeTime {
+    pub fn new(upstream: TableId) -> EdgeTime {
+        EdgeTime { upstream, rows_in: 0, read: 0, starved_us: 0, saturated_us: 0, blocked_us: 0 }
+    }
+
+    pub fn add(&mut self, o: &EdgeTime) {
+        (self.rows_in, self.read) = (self.rows_in + o.rows_in, self.read + o.read);
+        self.starved_us += o.starved_us;
+        self.saturated_us += o.saturated_us;
+        self.blocked_us += o.blocked_us;
+    }
 }
 
 impl Default for Part {
@@ -45,7 +75,7 @@ impl Default for Part {
         let (generation, table, seq, round, errors) = (GenId(0), TableId(0), 0, Round::Interval, vec![]);
         let (cells, files, voids, deps, packs, chains, links, parents, values, sample, pending) =
             Default::default();
-        let expanded = vec![];
+        let (expanded, edges) = (vec![], vec![]);
         Part {
             generation,
             table,
@@ -64,6 +94,7 @@ impl Default for Part {
             values,
             sample,
             pending,
+            edges,
         }
     }
 }

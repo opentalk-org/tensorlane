@@ -7,10 +7,10 @@ test_cap = 40000
 
 [product]
 fg-model = 2900
-fg-logic = 3080
+fg-logic = 2980
 fg-link = 2130
 fg-store = 10280
 fg-coordinator = 7600
 fg-node = 14575
-apps = 2800      # fg, fg-py, fg-embed, fg-deps, fg-deps-dylib
+apps = 2900      # fg, fg-py, fg-embed, fg-deps, fg-deps-dylib
 python = 3565    # python/fieldgraph client and worker

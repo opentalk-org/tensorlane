@@ -66,6 +66,12 @@ def calls(p, job, op: str) -> list[dict]:
     return p.sql(q).to_pylist()
 
 
+def rows_called(p, job, op: str) -> int:
+    """The rows `job`'s calls of `op` computed: a call can take several rows."""
+    q = f"SELECT sum(rows_in) AS n FROM fg.calls WHERE job = '{job.id}' AND op = '{op}'"
+    return p.sql(q).to_pylist()[0]["n"] or 0
+
+
 @pytest.mark.cluster_only
 def test_fg_cancel_matches_job_cancel(p):
     t = p.table("t", numbers(400))
@@ -86,18 +92,17 @@ def test_fg_retry_reruns_failed_work_only(p, tmp_path):
     t["y"] = fg.op(flaky, retries=1)(t.x, marker)
     first = p.run(t.y).wait(60)
     assert first.status == "partial"
-    failed = {r["call"] for r in p.sql("SELECT call FROM fg.errors").to_pylist()}
+    failed = {r["_id"] for r in p.sql("SELECT _id FROM fg.errors").to_pylist()}
     for x in range(30):
         Path(f"{marker}.{x}").touch()
     fg_cli(p, "retry", first.id, "--filter", "error_type = 'TimeoutError'")
     retried = newest_job(p).wait(60)
-    assert {c["call_key"] for c in calls(p, retried, "flaky")} and len(calls(p, retried, "flaky")) == 6
+    assert rows_called(p, retried, "flaky") == 6, "--filter retries the TimeoutError rows only"
     fg_cli(p, "retry", first.id, "--only-errors", "--workers", "1")
     job = newest_job(p).wait(60)
     assert job.status == "succeeded"
-    rerun = calls(p, job, "flaky")
-    assert len(rerun) == len(failed) - 6, "done rows hit, only failed rows recompute"
-    assert len({c["worker"] for c in rerun}) == 1, "--workers 1 runs one process"
+    assert rows_called(p, job, "flaky") == len(failed) - 6, "done rows hit, only failed rows recompute"
+    assert len({c["worker"] for c in calls(p, job, "flaky")}) == 1, "--workers 1 runs one process"
     assert p.get(t.y) == list(range(30))
 
 

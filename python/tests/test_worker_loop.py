@@ -180,3 +180,13 @@ def test_sync_calls_each_get_a_thread_so_none_waits_for_a_blocked_one(module):
     )
     got = serve(m, *[("meet", {"x": [i]}) for i in range(40)])
     assert [reply[0][1] for reply in got] == [[i] for i in range(40)], "all 40 met while blocked"
+
+
+def test_a_row_running_long_sends_the_rows_before_it_first(module):
+    # The node commits the rows a call finished while one of its rows still runs.
+    m = module("import time\ndef nap(x):\n    if x == 2:\n        time.sleep(0.3)\n    return x\n")
+    seeds = {"__fg_seed": [1, 2, 3]}
+    assert serve(m, ("nap", {"x": [1, 2, 3], **seeds}))[0] == [("Batch", [1]), ("Batch", [2, 3]), END]
+    assert serve(m, ("nap", {"x": [1, 3], "__fg_seed": [1, 3]}))[0] == [("Batch", [1, 3]), END], (
+        "quick rows: one reply"
+    )

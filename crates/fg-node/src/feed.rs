@@ -8,6 +8,7 @@ use crate::engine::{Driver, Event, InputSpec, Lease, Sink};
 use arrow_array::cast::AsArray;
 use arrow_array::{BooleanArray, RecordBatch};
 use fg_model::ids::{FileId, GenId, Pos, TableId};
+use fg_model::part::EdgeTime;
 use fg_model::record::File;
 use fg_model::wire::Notice;
 use fg_model::wire::{Mark, Msg};
@@ -18,6 +19,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance::deps::datafusion::arrow::compute::filter_record_batch;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// Fragments read at once for an input read in arrival order.
@@ -82,10 +84,49 @@ pub(crate) async fn deliver(
             continue;
         }
         sink.target(drivers[i].writes());
+        let (at, blocked) = (std::time::Instant::now(), sink.held);
         drivers[i].event(ev.clone(), sink).await?;
+        sink.target(drivers[i].writes());
+        let (held, rows) = (sink.held - blocked, rows(&ev.msg));
+        let e = clock(sink, ev.table);
+        (e.rows_in, e.read) = (e.rows_in + rows, e.read + if from.is_none() { rows } else { 0 });
+        e.saturated_us += micros(at.elapsed().saturating_sub(held));
+        e.blocked_us += micros(held);
         route(drivers, reads, sink, i).await?;
     }
     Ok(())
+}
+
+/// The current publisher's account of its input edge from `upstream`, in its next part.
+pub(crate) fn clock(sink: &mut Sink, upstream: TableId) -> &mut EdgeTime {
+    let edges = &mut sink.publisher.next.edges;
+    let i = edges.iter().position(|e| e.upstream == upstream).unwrap_or_else(|| {
+        edges.push(EdgeTime::new(upstream));
+        edges.len() - 1
+    });
+    &mut edges[i]
+}
+
+/// The feed made the drivers reading `table` wait `waited`: starved, for those with no work.
+pub(crate) fn starved(
+    drivers: &[Box<dyn Driver>],
+    reads: &[Vec<TableId>],
+    sink: &mut Sink,
+    table: TableId,
+    waited: Duration,
+) {
+    for i in (0..drivers.len()).filter(|&i| reads[i].contains(&table) && drivers[i].idle()) {
+        sink.target(drivers[i].writes());
+        clock(sink, table).starved_us += micros(waited);
+    }
+}
+
+fn micros(d: Duration) -> u64 {
+    d.as_micros().try_into().unwrap_or(u64::MAX)
+}
+
+fn rows(msg: &Msg) -> u64 {
+    if let Msg::Rows { batch, .. } = msg { batch.num_rows() as u64 } else { 0 }
 }
 
 /// Delivers the rows driver `from` wrote to a table another driver of the lease reads.
@@ -95,7 +136,8 @@ pub(crate) async fn route(
     sink: &mut Sink,
     from: usize,
 ) -> Result<()> {
-    while let Some(ev) = sink.routed.pop_front() {
+    // Only what `from` sent: what the drivers it hands rows to send goes on from them.
+    for ev in std::mem::take(&mut sink.routed) {
         Box::pin(deliver(drivers, reads, sink, (ev, Some(from)))).await?;
     }
     Ok(())
@@ -226,11 +268,14 @@ pub(crate) fn feed(
     let edge = lease.inputs.iter().find(|i| i.table == first);
     let writers = edge.map_or(vec![], |i| i.producers.iter().map(|p| p.0).collect());
     let ordered = inputs[0].ordered && edge.is_none_or(|i| i.ordered);
+    let held = false && ordered && edge.is_some(); // committed rows wait for the edge's writers
     let marks = drivers.iter().all(|d| d.advances());
     let live = live::Live { rx: live, writers, ordered, marks };
     let marks = live.marks && live.ordered;
-    let mut edge = live::Edge::new(live, inputs.into_iter().next().and_then(|i| i.columns));
+    let mut edge = live::Edge::new(live, inputs.into_iter().next().and_then(|i| i.columns), held);
     let ((tx, rx), limit) = (mpsc::channel(AHEAD), lease.options.limit.map_or(usize::MAX, |n| n as usize));
+    // A first input nothing follows ends before the next input's rows (a call reads them in turn).
+    let closed = lease.inputs.iter().all(|i| i.table != first) && watch.is_none();
     tokio::spawn(async move {
         let mut cursor: Option<Pos> = None;
         for (t, mut rows) in reads {
@@ -253,10 +298,13 @@ pub(crate) fn feed(
                     return;
                 }
             }
-            let end = t != first && !followed.contains(&t);
+            let end = (t != first || closed) && !followed.contains(&t);
             if end && tx.send(Ok(Event { table: t, msg: Msg::Mark(Mark::End) })).await.is_err() {
                 return;
             }
+        }
+        if closed {
+            return;
         }
         // Nothing at or below the committed read comes live: drivers that keep positions say so.
         let advanced = cursor

@@ -382,8 +382,9 @@ def link(shape, home, s3, monkeypatch):
         walls.append(measure(shape, N // 10, f"s3://{bucket}/m", home, dict(os.environ), link)["secs"])
     s3.delay, rtts = 0.0, (walls[1] - walls[0]) / RTT
     want = targets(ROW.get(shape, "run.cold") + ".local")[0]
-    record(f"speed_{shape}_150ms", max(want, 0.5), max(rtts, 0.5), unit="RTT target / measured", rtts=rtts)
-    assert rtts <= want + 0.5, f"{shape}: {rtts:.1f} RTT > {want} + 0.5"
+    got = max(want, 0.5) if rtts >= -0.1 else 0  # a negative reading is noise: an error, never a pass
+    record(f"speed_{shape}_150ms", got, max(rtts, 0.5), unit="RTT target / measured", rtts=rtts)
+    assert -0.1 <= rtts <= want + 0.5, f"{shape}: {rtts:.1f} RTT; want 0 to {want} + 0.5"
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ use crate::{Run, Shared, facts, preflight};
 use fg_logic::ir::{LeaseIr, Name, Node};
 use fg_logic::refuse::PlanError;
 use fg_model::ids::{JobId, Key, TableId};
-use fg_model::record::{Args, File, Job, JobState, Recipe, TableKind, Time};
+use fg_model::record::{Args, File, Job, JobState, Recipe, Time};
 use fg_model::rpc::{Submit, WorkerDef};
 use fg_model::wire::{Lease, Work};
 use fg_model::{Error, Result};
@@ -49,6 +49,8 @@ pub struct Count {
     /// Cells whose value is a hit: an entry referring to another run's.
     pub cached: u64,
     pub failed: u64,
+    /// The rows the op has to read, known at submit (its table's rows at the head it reads).
+    pub total: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -185,40 +187,20 @@ impl Shared {
     pub(crate) async fn submit(self: &Arc<Self>, submit: &Submit) -> Result<JobId, ControlError> {
         let filled = crate::options::stored_recipes(&self.catalog, submit).await?;
         let submit = filled.as_ref().unwrap_or(submit);
-        let plan = facts::plan(&self.store, &self.catalog, &self.facts, &submit.ir, &submit.options).await?;
-        let mut outputs: BTreeMap<String, Vec<Name>> = BTreeMap::new();
-        for name in &plan.selection.run {
-            // A value (N→1) runs in the lease of the table it reads.
-            let reads = || plan.graph.nodes.get(name)?.streams().first().copied();
-            let table = fg_logic::loops::output_table(&plan.graph, name).or_else(reads);
-            let table = table.ok_or_else(|| Error::Invalid(format!("{name:?} reads no table")))?;
-            outputs.entry(table.to_owned()).or_default().push(name.clone());
-        }
-        let (mut targets, mut ops) = (vec![], BTreeMap::new());
-        for (table, names) in outputs {
-            let t = self.output(&table, &names).await?;
-            let recipe = |n: &Name| match (n, plan.graph.nodes.get(n)) {
-                (Name::Column { column, .. }, Some(node @ Node::Column { op, constants, params, .. })) => {
-                    let args = node.columns().into_iter().map(String::from).collect();
-                    let binding = fg_logic::keys::binding(params.values());
-                    let recipe = fg_logic::keys::recipe_key(&op.op_key, &constants.0, &binding);
-                    Some((column.clone(), op.op_key, recipe, Args(args), op.name.clone()))
-                }
-                _ => None,
-            };
-            let recipes: Vec<_> = names.iter().filter_map(recipe).collect();
-            ops.extend(recipes.iter().map(|r| (r.0.clone(), r.4.clone())));
-            let recipes = recipes.into_iter().map(|(c, k, r, a, _)| (c, k, r, a)).collect();
-            targets.push(Target { table, t, names, recipes, also: vec![] });
-        }
-        facts::fold_loops(&plan, &mut targets);
+        let (plan, targets, ops) = self.targets(submit).await?;
         let job = self.blocks.job().await?;
         self.claim(job, &targets)?;
         if self.stale(job, &plan, &targets).await {
             return Box::pin(self.submit(submit)).await; // a compaction retired what it planned on
         }
+        let mut counts = BTreeMap::new();
+        for target in &targets {
+            let total = self.known_rows(target.t).await;
+            counts.extend(target.recipes.iter().map(|r| (r.0.clone(), Count { total, ..Count::default() })));
+        }
         let names: Vec<&Name> = targets.iter().flat_map(|t| &t.names).collect();
         let mut record = facts::describe(job, submit, &plan, &names);
+        let edited = self.editable(&plan, &targets).await?;
         let mut grants = self.start(&mut record, &plan, targets, submit).await;
         if grants.as_ref().is_ok_and(|g| !g.is_empty()) {
             grants = self.preflight(&plan.graph, &submit.workers).await.and(grants);
@@ -247,7 +229,8 @@ impl Shared {
         }
         let open = grants.iter().map(Vec::len).sum();
         let (since, meters) = (std::time::Instant::now(), BTreeMap::new());
-        let run = Run { record, counts: BTreeMap::new(), open, ops, since, meters, restarts: 0 };
+        let again = (!edited.is_empty()).then(|| (Arc::new(submit.clone()), edited));
+        let run = Run { record, counts, open, ops, since, meters, restarts: 0, again };
         self.runs.lock().unwrap().insert(job, run);
         for group in grants {
             let leases = group.into_iter().map(|(lease, ids)| {
@@ -257,6 +240,41 @@ impl Shared {
             self.grant_group(leases.collect()).await;
         }
         Ok(job)
+    }
+
+    /// The plan of `submit` and its targets, with the op name of each column they compute.
+    pub(crate) async fn targets(
+        &self,
+        submit: &Submit,
+    ) -> Result<(facts::Plan, Vec<Target>, BTreeMap<String, String>), ControlError> {
+        let plan = facts::plan(&self.store, &self.catalog, &self.facts, &submit.ir, &submit.options).await?;
+        let mut outputs: BTreeMap<String, Vec<Name>> = BTreeMap::new();
+        for name in &plan.selection.run {
+            // A value (N→1) runs in the lease of the table it reads.
+            let reads = || plan.graph.nodes.get(name)?.streams().first().copied();
+            let table = fg_logic::loops::output_table(&plan.graph, name).or_else(reads);
+            let table = table.ok_or_else(|| Error::Invalid(format!("{name:?} reads no table")))?;
+            outputs.entry(table.to_owned()).or_default().push(name.clone());
+        }
+        let (mut targets, mut ops) = (vec![], BTreeMap::new());
+        for (table, names) in outputs {
+            let t = self.output(&table, &names).await?;
+            let recipe = |n: &Name| match (n, plan.graph.nodes.get(n)) {
+                (Name::Column { column, .. }, Some(node @ Node::Column { op, constants, params, .. })) => {
+                    let args = node.columns().into_iter().map(String::from).collect();
+                    let binding = fg_logic::keys::binding(params.values());
+                    let recipe = fg_logic::keys::recipe_key(&op.op_key, &constants.0, &binding);
+                    Some((column.clone(), op.op_key, recipe, Args(args), op.name.clone()))
+                }
+                _ => None,
+            };
+            let recipes: Vec<_> = names.iter().filter_map(recipe).collect();
+            ops.extend(recipes.iter().map(|r| (r.0.clone(), r.4.clone())));
+            let recipes = recipes.into_iter().map(|(c, k, r, a, _)| (c, k, r, a)).collect();
+            targets.push(Target { table, t, names, recipes, also: vec![] });
+        }
+        facts::fold_loops(&plan, &mut targets);
+        Ok((plan, targets, ops))
     }
 
     /// Fails a job that cannot run, before it has a lease.
@@ -270,7 +288,7 @@ impl Shared {
 
     /// Records the changed recipes, then the job with its grants (blocks and id blocks persisted
     /// first), or the job as succeeded when coverage holds every output.
-    async fn start(
+    pub(crate) async fn start(
         &self,
         record: &mut Job,
         plan: &facts::Plan,
@@ -349,7 +367,7 @@ impl Shared {
             (lease.ttl_ms, lease.env, lease.inputs) = (self.config.lease_ttl.as_millis() as u64, env, inputs);
             lease.options = options;
             lease.state.chains = crate::chains::starts(self, &lease, &op_keys).await?;
-            lease.state.stale = crate::options::stale(self, &lease, &op_keys).await?;
+            lease.state.stale = crate::chains::stale(self, &lease, &op_keys).await?;
             lease.state.secrets = self.lease_secrets(&plan.graph).await?;
             lease.region.fragments = fragments.filter(|_| n == 1 && !submit.options.follow);
             grants.push(self.ranks(lease, ids, n).await?);
@@ -370,18 +388,6 @@ impl Shared {
         )
         .await?;
         Ok(grants)
-    }
-
-    /// The output table of `names`: a view's or writers' is created on first use; a column's or a
-    /// value's input exists.
-    async fn output(&self, table: &str, names: &[Name]) -> Result<TableId> {
-        match names.iter().find(|n| !matches!(n, Name::Column { .. } | Name::Value(_))) {
-            Some(Name::View(_)) => self.catalog.table(table, TableKind::View).await,
-            Some(_) => self.catalog.table(table, TableKind::Op).await,
-            None => {
-                self.catalog.table_id(table).await?.ok_or_else(|| Error::NotFound(format!("table {table:?}")))
-            }
-        }
     }
 }
 

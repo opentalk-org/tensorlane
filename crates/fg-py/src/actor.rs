@@ -74,7 +74,7 @@ impl Session {
         self.stream.send(Msg::ActorCall(ActorCall { seq, method, body })).await?;
         let gone = |_| "the actor session ended".to_string();
         let reply = async move { rx.await.map_err(gone)?.map_err(|e| e.to_string()) };
-        Ok(ActorReply { reply: reply.boxed().shared() })
+        Ok(ActorReply { reply: reply.boxed().shared(), _hold: crate::Hold::new() })
     }
 
     /// Ends the session's stream: the actor answers what it was sent, then stops.
@@ -143,6 +143,7 @@ impl Sessions {
 #[pyclass(frozen)]
 pub(crate) struct ActorReply {
     reply: Shared<BoxFuture<'static, std::result::Result<Msg, String>>>,
+    _hold: crate::Hold,
 }
 
 #[pymethods]

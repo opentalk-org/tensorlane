@@ -73,13 +73,8 @@ async fn start_with(stages: Vec<(Stage, Vec<Link>)>, store: Store, marks: bool) 
         }
     });
     let live = crate::feed::live::Live { rx: from, writers: vec![GenId(1)], ordered: true, marks };
-    tokio::spawn(crate::feed::merge::follow(
-        TableId(1),
-        None,
-        crate::feed::live::Edge::new(live, None),
-        events,
-        None,
-    ));
+    let edge = crate::feed::live::Edge::new(live, None, false);
+    tokio::spawn(crate::feed::merge::follow(TableId(1), None, edge, events, None));
     let sink = Sink::new(store, p, out, Duration::from_secs(3600));
     let done = tokio::spawn(async move {
         let _node = node;
@@ -376,27 +371,4 @@ async fn a_cell_lease_passes_advanced_on_after_the_rows_before_it() {
         });
     }
     assert_eq!(seen, ["rows 1", "advanced [1]", "advanced [3]"], "no mark overtakes a row in flight");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_plain_row_op_grows_its_calls_to_1024_rows() {
-    // 10k rows in 10 batches; calls start at one row and double while quick, up to 1024.
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counted = calls.clone();
-    let f = move |x: &[i64]| (counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed), double(x)).1;
-    let mut batches = (0..10)
-        .map(|b| rows(&(0..1000).map(|i| (5, b * 1000 + i, 10 + (b * 1000 + i) as i64)).collect::<Vec<_>>()));
-    let (st, first) = batches.next().unwrap();
-    let (tx, mut out, _c, _) = start(vec![(st, vec![worker(&Faults::default(), f).await])], store()).await;
-    for batch in std::iter::once(first).chain(batches.map(|b| b.1)) {
-        tx.send(Msg::Rows { batch, file: FileId(5) }).await.unwrap();
-    }
-    let mut got = 0;
-    while got < 10_000 {
-        got +=
-            tokio::time::timeout(Duration::from_secs(20), next(&mut out)).await.expect("all rows out").len();
-    }
-    let calls = calls.load(std::sync::atomic::Ordering::Relaxed);
-    // 10k/1024 full calls, about log2(1024) while growing, and the first calls already in flight.
-    assert!(calls <= 10_000 / 1024 + 10 + 8, "{calls} calls for 10k rows");
 }

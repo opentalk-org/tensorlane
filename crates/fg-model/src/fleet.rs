@@ -191,7 +191,7 @@ pub struct StoreRow {
     pub is_default: bool,
 }
 
-#[derive(Clone, PartialEq, Debug, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Debug, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct Edge {
     pub job: JobId,
     pub upstream: String,

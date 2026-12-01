@@ -86,8 +86,12 @@ pub(crate) struct Run {
     meters: BTreeMap<String, metrics::Meter>,
     /// Rank group restarts after a rank failed (`groups::rank_failed`).
     restarts: u32,
+    /// Its run and the editable tables it reads with the heads it read (`groups::caught_up`).
+    again: Option<Again>,
 }
 
+/// A job's run and the editable tables it read, at the heads it read.
+type Again = (Arc<fg_model::rpc::Submit>, Vec<(TableId, u64)>);
 /// A carried blob: its hash, its bytes, and the nodes it was sent to.
 type Carried = (String, Vec<u8>, std::collections::BTreeSet<u64>);
 
@@ -351,7 +355,7 @@ impl Shared {
 
     /// Ends every job whose generations have all committed their last parts; the tables whose
     /// leases it released are `due` a check by the next round.
-    pub(crate) async fn end_drained(&self) {
+    pub(crate) async fn end_drained(self: &Arc<Self>) {
         let drained = self.intake.lock().unwrap().drained();
         let mut tables = std::collections::BTreeSet::new();
         for (g, job, published) in drained {
@@ -364,7 +368,9 @@ impl Shared {
                 run.open -= 1;
                 (run.open == 0).then(|| run.counts.values().copied().collect())
             };
-            if let Some(counts) = counts {
+            if let Some(counts) = counts
+                && !self.caught_up(job).await
+            {
                 self.finish(job, Event::End(counts)).await;
             }
         }

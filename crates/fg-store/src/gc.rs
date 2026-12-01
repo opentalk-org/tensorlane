@@ -140,16 +140,19 @@ pub async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<Gc
         let gone = removable(t.id, &versions, plan, t.dropped.is_some());
         let kept: Vec<&Version> = versions.iter().filter(|v| !gone.contains(&v.version)).collect();
         let files = files(catalog, Some(t.id)).await?;
-        // The cell runs of a column with no current recipe (removed) go with any version.
+        // A removed column's cell runs go with any version; a dropped table's unretired ones are
+        // cache entries, gone with `drop cache:<op>`.
         let current: BTreeSet<String> =
             catalog.recipes(t.id).await?.into_iter().map(|r| r.column_name).collect();
+        let cache = |f: &File| t.dropped.is_some() && f.id != f.fragment && f.retired.is_none();
+        let removed = |c: &String| !current.contains(c);
         let dropped =
-            |f: &&File| f.column_name.as_ref().is_some_and(|c| f.id != f.fragment && !current.contains(c));
+            |f: &&File| !cache(f) && f.id != f.fragment && f.column_name.as_ref().is_some_and(removed);
         if gone.is_empty() && !files.iter().any(|f| dropped(&f)) {
             continue;
         }
-        let mut dead: Vec<&File> =
-            files.iter().filter(|f| dropped(f) || !kept.iter().any(|k| live_at(f, k.version))).collect();
+        let unread = |f: &&File| !cache(f) && !kept.iter().any(|k| live_at(f, k.version));
+        let mut dead: Vec<&File> = files.iter().filter(|f| dropped(f) || unread(f)).collect();
         let columns: BTreeSet<&str> =
             files.iter().filter(dropped).filter_map(|f| f.column_name.as_deref()).collect();
         report.columns_dropped.extend(columns.into_iter().map(|c| format!("{}.{c}", t.name)));

@@ -100,7 +100,8 @@ pub(crate) fn run_options(d: &Bound<PyDict>) -> PyResult<RunOptions> {
     let list = |k| item::<Option<Vec<String>>>(d, k).map(Option::unwrap_or_default);
     let slices = item::<Option<Vec<Bound<PyDict>>>>(d, "slices")?.unwrap_or_default();
     let slice = |s: Bound<PyDict>| {
-        Ok(Slice { op: item(&s, "op")?, sql: item(&s, "sql")?, params: item(&s, "params")? })
+        let rows = fg_model::rpc::SliceRows::Also;
+        Ok(Slice { op: item(&s, "op")?, sql: item(&s, "sql")?, params: item(&s, "params")?, rows })
     };
     Ok(RunOptions {
         follow: item::<Option<bool>>(d, "follow")?.unwrap_or_default(),

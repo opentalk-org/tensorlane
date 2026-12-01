@@ -81,26 +81,20 @@ pub struct Progress<'a> {
 /// `Job.progress` rows (execution.md): op, rows_in, done, cached, pending, failed, throughput,
 /// workers.
 pub fn rows(now: Duration, progress: &[Progress]) -> RecordBatch {
-    let col = |f: &dyn Fn(&Progress) -> Option<f64>| -> ArrayRef {
-        Arc::new(progress.iter().map(f).collect::<Float64Array>())
-    };
     let i = |f: &dyn Fn(&Progress) -> u64| -> ArrayRef {
         Arc::new(progress.iter().map(|p| f(p) as i64).collect::<Int64Array>())
-    };
-    let text = |f: &dyn Fn(&Progress) -> String| -> ArrayRef {
-        Arc::new(progress.iter().map(f).map(Some).collect::<StringArray>())
     };
     let seen = |p: &Progress| p.done + p.cached + p.failed;
     let rows_in = |p: &Progress| p.total.unwrap_or(0).max(seen(p));
     let secs = now.as_secs_f64();
     RecordBatch::try_from_iter([
-        ("op", text(&|p| p.op.to_owned())),
+        ("op", texts(progress, &|p| p.op.to_owned())),
         ("rows_in", i(&rows_in)),
         ("done", i(&|p| p.done)),
         ("cached", i(&|p| p.cached)),
         ("pending", i(&|p| rows_in(p) - seen(p))),
         ("failed", i(&|p| p.failed)),
-        ("throughput", col(&|p| Some(if secs > 0.0 { p.done as f64 / secs } else { 0.0 }))),
+        ("throughput", floats(progress, &|p| Some(if secs > 0.0 { p.done as f64 / secs } else { 0.0 }))),
         ("workers", i(&|p| p.workers)),
     ])
     .expect("progress columns agree")
@@ -108,23 +102,17 @@ pub fn rows(now: Duration, progress: &[Progress]) -> RecordBatch {
 
 /// `fg status` rows: op, the known total, the 5- and 15-minute rates, the measured ETA and status.
 pub fn status_rows(now: Duration, progress: &[Progress]) -> RecordBatch {
-    let col = |f: &dyn Fn(&Progress) -> Option<f64>| -> ArrayRef {
-        Arc::new(progress.iter().map(f).collect::<Float64Array>())
-    };
     let n = |f: &dyn Fn(&Progress) -> Option<u64>| -> ArrayRef {
         Arc::new(progress.iter().map(f).collect::<UInt64Array>())
     };
-    let text = |f: &dyn Fn(&Progress) -> String| -> ArrayRef {
-        Arc::new(progress.iter().map(f).map(Some).collect::<StringArray>())
-    };
     let (m5, m15) = (Duration::from_secs(300), Duration::from_secs(900));
     RecordBatch::try_from_iter([
-        ("op", text(&|p| p.op.to_owned())),
+        ("op", texts(progress, &|p| p.op.to_owned())),
         ("total", n(&|p| p.total)),
-        ("rate_5m", col(&|p| Some(p.meter.rate(now, m5)))),
-        ("rate_15m", col(&|p| Some(p.meter.rate(now, m15)))),
-        ("eta_s", col(&|p| p.meter.eta(now, p.total).map(|d| d.as_secs_f64()))),
-        ("status", text(&|p| if p.stalled { "STALL DETECTED".into() } else { "ok".into() })),
+        ("rate_5m", floats(progress, &|p| Some(p.meter.rate(now, m5)))),
+        ("rate_15m", floats(progress, &|p| Some(p.meter.rate(now, m15)))),
+        ("eta_s", floats(progress, &|p| p.meter.eta(now, p.total).map(|d| d.as_secs_f64()))),
+        ("status", texts(progress, &|p| if p.stalled { "STALL DETECTED".into() } else { "ok".into() })),
     ])
     .expect("progress columns agree")
 }
@@ -132,31 +120,30 @@ pub fn status_rows(now: Duration, progress: &[Progress]) -> RecordBatch {
 /// An ended job's final counts, as its catalog row keeps them (`Job.progress`): the seconds it
 /// ran and, per op, done, cached and failed. `counts` are `run`'s with its last parts tallied.
 pub(crate) fn final_counts(run: &crate::Run, counts: &std::collections::BTreeMap<String, Count>) -> String {
-    let op = |(column, op): (&String, &String)| {
-        let c = counts.get(column).copied().unwrap_or_default();
-        serde_json::json!([op, c.done, c.cached, c.failed])
-    };
-    let ops: Vec<_> = run.ops.iter().map(op).collect();
-    serde_json::json!({"secs": run.since.elapsed().as_secs_f64(), "ops": ops}).to_string()
+    let count = |c: &String| counts.get(c).copied().unwrap_or_default();
+    let ops =
+        run.ops.iter().map(|(c, o)| (o, count(c).done, count(c).cached, count(c).failed, count(c).total));
+    serde_json::to_string(&(run.since.elapsed().as_secs_f64(), ops.collect::<Vec<_>>())).expect("serializes")
 }
 
 /// The `Job.progress` rows of final counts (`final_counts`): no workers, as the job ended.
 fn of_final(json: &str) -> RecordBatch {
-    let (v, idle) = (serde_json::from_str::<serde_json::Value>(json).unwrap_or_default(), Meter::default());
-    let n = |o: &serde_json::Value, i: usize| o[i].as_u64().unwrap_or(0);
-    let ops = v["ops"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let row =
-        |o: &serde_json::Value| (o[0].as_str().unwrap_or_default().to_owned(), n(o, 1), n(o, 2), n(o, 3));
-    let ops: Vec<(String, u64, u64, u64)> = ops.iter().map(row).collect();
-    let progress: Vec<Progress> = ops
-        .iter()
-        .map(|(op, done, cached, failed)| {
-            let (done, cached, failed) = (*done, *cached, *failed);
-            Progress { op, done, cached, failed, total: None, workers: 0, meter: &idle, stalled: false }
-        })
-        .collect();
-    let secs = Duration::from_secs_f64(v["secs"].as_f64().unwrap_or(0.0).max(0.0));
-    rows(secs, &progress)
+    type Ops = Vec<(String, u64, u64, u64, Option<u64>)>;
+    let ((secs, ops), meter) =
+        (serde_json::from_str::<(f64, Ops)>(json).unwrap_or_default(), &Meter::default());
+    let progress = ops.iter().map(|(op, done, cached, failed, total)| {
+        let (done, cached, failed, total) = (*done, *cached, *failed, *total);
+        Progress { op, done, cached, failed, total, workers: 0, meter, stalled: false }
+    });
+    rows(Duration::from_secs_f64(secs.max(0.0)), &progress.collect::<Vec<_>>())
+}
+
+fn floats(progress: &[Progress], f: &dyn Fn(&Progress) -> Option<f64>) -> ArrayRef {
+    Arc::new(progress.iter().map(f).collect::<Float64Array>())
+}
+
+fn texts(progress: &[Progress], f: &dyn Fn(&Progress) -> String) -> ArrayRef {
+    Arc::new(progress.iter().map(f).map(Some).collect::<StringArray>())
 }
 
 type Rows = fn(Duration, &[Progress]) -> RecordBatch;
@@ -169,7 +156,7 @@ pub(crate) fn of_run(run: &crate::Run, workers: u64, to: Rows) -> RecordBatch {
         let meter = run.meters.get(column).unwrap_or(&idle);
         let stalled = meter.stalled(now, Duration::ZERO, run.open > 0);
         let (done, cached, failed) = (count.done, count.cached, count.failed);
-        Progress { op, done, cached, failed, total: None, workers, meter, stalled }
+        Progress { op, done, cached, failed, total: count.total, workers, meter, stalled }
     });
     to(now, &ops.collect::<Vec<_>>())
 }
@@ -188,8 +175,14 @@ impl crate::Shared {
         }
     }
 
+    /// The rows of table `t` at its head, from the catalog: what a job reading it all has to read.
+    pub(crate) async fn known_rows(&self, t: fg_model::ids::TableId) -> Option<u64> {
+        let head = self.catalog.head(t).await.ok()??;
+        let files = self.catalog.files(t, head).await.ok()?;
+        Some(files.iter().filter(|f| f.column_name.is_none()).map(|f| f.rows).sum())
+    }
+
     /// `fg status` rows of a running job (rates, ETA, stall), none once it ended.
-    #[expect(dead_code, reason = "`fg status` (CLI, MVP 5) serves these rows")]
     pub(crate) fn status_rows(&self, job: JobId) -> RecordBatch {
         match self.runs.lock().unwrap().get(&job) {
             Some(run) => of_run(run, 0, status_rows),
@@ -283,6 +276,52 @@ pub(crate) async fn list_nodes(s: &crate::Shared) -> fg_model::Result<()> {
         f.nodes.get_mut(&id).into_iter().filter(|n| n.silent != alive).for_each(|n| n.listed = alive);
     }
     Ok(())
+}
+
+/// The key of a job's count of failed calls (its `fg.errors` rows) against the rows it made: a
+/// call that fails without a cell (1→N, stream, source) makes its job partial, or failed when the
+/// job made nothing (errors.md). No column name holds a `.`.
+const CALLS: &str = "fg.errors";
+
+/// The system tables of a round's gens, each with whether it is `fg.errors`, for `Run::tally`.
+pub(crate) type SystemTables = Vec<(bool, fg_model::ids::TableId)>;
+
+/// The `SystemTables` of `gens`, from their leases (a client writer's gen has none).
+pub(crate) fn system_tables<'a>(
+    s: &crate::Shared,
+    gens: impl Iterator<Item = &'a fg_model::ids::GenId>,
+) -> SystemTables {
+    let fleet = s.fleet.lock().unwrap();
+    let leases = gens.filter_map(|g| fleet.leases.get(g));
+    leases.flat_map(|h| h.lease.system.iter().map(|(n, t, _)| (n == fg_store::system::ERRORS, *t))).collect()
+}
+
+impl crate::Run {
+    /// Counts a round's committed parts of table `t`: cells by column (`fence::tally`), and under
+    /// `CALLS` the job's failure rows and the rows its data parts made.
+    pub(crate) fn tally<'a>(
+        &mut self,
+        parts: impl Iterator<Item = &'a fg_model::part::Part>,
+        t: fg_model::ids::TableId,
+        system: &SystemTables,
+    ) {
+        let now = self.since.elapsed();
+        for p in parts {
+            for c in &p.cells {
+                let done = crate::fence::tally(&mut self.counts, c);
+                self.meters.entry(c.column.clone()).or_default().sample(now, done);
+            }
+            let cells = p.cells.iter().map(|c| c.rows.saturating_sub(c.failed));
+            let made = p.files.iter().map(|f| f.rows).chain(cells).sum::<u64>();
+            let failed = p.errors.iter().map(|f| f.rows).sum::<u64>();
+            let count = self.counts.entry(CALLS.into()).or_default();
+            match system.iter().find(|s| s.1 == t).map(|s| s.0) {
+                Some(true) => count.failed += made + failed,
+                Some(false) => {}
+                None => (count.done, count.failed) = (count.done + made, count.failed + failed),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

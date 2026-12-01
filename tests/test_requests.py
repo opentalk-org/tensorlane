@@ -16,7 +16,7 @@ import fieldgraph as fg
 
 pytestmark = pytest.mark.cluster_only
 DOC = Path(__file__).parents[1] / "docs/requests.md"
-PERIODIC = re.compile(r"_coordinator\.lock|/_catalog/")  # store-lease renewals and snapshots
+PERIODIC = re.compile(r"_coordinator\.lock|/_catalog/(snapshots/|head\.json)")  # lease renewals, snapshots
 
 
 def target(row: str) -> dict:
@@ -30,6 +30,10 @@ def f(x: int) -> int:
 
 def g(y: int) -> int:
     return y * 2
+
+
+def h(x: int) -> int:
+    return x - 1
 
 
 def slow(x: int, at: str) -> int:
@@ -100,7 +104,10 @@ def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
         count("run.chain", lambda: p.run(u).wait(60))
         count("sql.small", lambda: p.sql("SELECT count(*) FROM t"))
         count("sql.id", lambda: p.sql("SELECT x FROM t WHERE _id = 'k5'"))
-        count("get", lambda: p.get(t.y))
+        r = p.table("r", rows(100))  # requests.md fixture: F = 1, and the op's one cell run (R = 1)
+        r["y"] = fg.op(h)(r.x)
+        p.run(r.y).wait(60)
+        count("get", lambda: p.get(r.y))
         blob = tmp_path / "blob"
         blob.write_bytes(b"b" * (1 << 20))
         b = p.table("b", [{"id": "a", "f": blob}])

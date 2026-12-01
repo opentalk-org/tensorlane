@@ -1956,7 +1956,10 @@ dependencies = [
  "fg-store",
  "futures",
  "rcgen",
+ "rustls",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
 ]
 

@@ -84,6 +84,8 @@ pub(crate) struct Chain {
     pub offsets: BTreeMap<u32, u64>,
     /// Stored links at and after `k`, replaced or kept as the chain passes them.
     ahead: VecDeque<LinkRecord>,
+    /// When the running call (attempt) started, in µs: none while no call ran.
+    pub started: Option<i64>,
 }
 
 impl Chain {
@@ -118,6 +120,7 @@ impl Chain {
             latest: None,
             offsets: BTreeMap::new(),
             ahead: links.into_iter().filter(|l| l.k >= from).collect(),
+            started: None,
         }
     }
 
@@ -325,6 +328,23 @@ impl Chain {
     }
 
     /// The chain's catalog record.
+    /// The chain's record, and the `fg.calls` record of the call that ended with `status` after
+    /// `attempt` retries unless no call ran (every link hit).
+    pub fn ended(
+        &mut self,
+        op: &fg_logic::ir::OpSpec,
+        attempt: u32,
+        status: ChainStatus,
+    ) -> Result<Vec<Out>> {
+        let mut out = vec![Out::Chain(self.record(status))];
+        let Some(started) = self.started.take() else { return Ok(out) };
+        let (key, ok, at) =
+            (self.call_key, status == ChainStatus::Returned, (started, crate::records::micros()));
+        let call = crate::records::CallRecord { key, attempt, rows: (0, 0), at, ok, stats: None };
+        out.extend(crate::records::calls(op, &crate::records::CallArgs::of(&[]), &[call])?.map(Out::Calls));
+        Ok(out)
+    }
+
     pub fn record(&self, status: ChainStatus) -> ChainRecord {
         let (call_key, op_key, block, kind, links) =
             (self.call_key, self.op_key, self.block, self.kind, self.k);

@@ -3,7 +3,7 @@ use JobState::*;
 use fg_store::catalog::Catalog;
 
 fn end(ops: &[(u64, u64)]) -> Event {
-    Event::End(ops.iter().map(|&(done, failed)| Count { done, cached: 0, failed }).collect())
+    Event::End(ops.iter().map(|&(done, failed)| Count { done, failed, ..Count::default() }).collect())
 }
 
 #[tokio::test]

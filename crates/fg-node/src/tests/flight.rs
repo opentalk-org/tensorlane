@@ -1,0 +1,126 @@
+use super::*;
+use crate::batcher::{Limit, Oom, timed_out};
+use fg_model::config::Backoff;
+use std::sync::{Arc, Mutex};
+
+fn policy(retries: u32) -> Policy {
+    let backoff = Backoff { first: Duration::from_millis(1), ..Backoff::default() };
+    Policy { retries, timeout: None, backoff }
+}
+
+fn oom() -> Fault {
+    Fault::Oom(Oom::Raised, "MemoryError".into())
+}
+
+#[tokio::test]
+async fn oom_halves_and_keeps_siblings() {
+    // Calls of more than two rows run out of memory; row 3 fails alone.
+    let calls = Mutex::new(vec![]);
+    let limit = Limit::new(4);
+    let call = |rows: Vec<usize>| -> BoxFuture<'_, Answer<usize>> {
+        calls.lock().unwrap().push(rows.clone());
+        Box::pin(async move {
+            match rows.len() > 2 || rows.contains(&3) {
+                true => Err(oom()),
+                false => Ok((rows.len(), vec![])),
+            }
+        })
+    };
+    let p = policy(3);
+    let mut got = attempt(vec![(0..6).collect()], &p, &limit, &call).await;
+    got.sort_by_key(|g| g.0.clone());
+    let ok: Vec<Vec<usize>> = got.iter().filter(|g| g.1.is_ok()).map(|g| g.0.clone()).collect();
+    assert_eq!(ok, [vec![0], vec![1, 2], vec![4, 5]], "siblings keep their values");
+    let failed: Vec<_> =
+        got.iter().filter_map(|g| g.1.as_ref().err().map(|e| (g.0.clone(), e.clone()))).collect();
+    assert_eq!(failed, [(vec![3], Failure { fault: oom(), attempts: 1 })], "a row that cannot fit alone");
+    // An all-failed batch splits too, down to single rows that use up their attempts.
+    let always =
+        |_: Vec<usize>| -> BoxFuture<'_, Answer<usize>> { Box::pin(async { Err(Fault::Lost("x".into())) }) };
+    let got = attempt(vec![vec![0, 1]], &p, &limit, &always).await;
+    let attempts: Vec<(Vec<usize>, u32)> =
+        got.into_iter().map(|g| (g.0, g.1.unwrap_err().attempts)).collect();
+    assert_eq!(attempts, [(vec![0], 3), (vec![1], 3)]);
+}
+
+#[tokio::test]
+async fn a_row_failing_inside_a_call_is_retried_alone() {
+    // Row 1 raises in the 3-row call and on its own; its siblings keep the call's values.
+    let user = || Fault::User { type_name: "E".into(), message: "m".into(), traceback: String::new() };
+    let call = |rows: Vec<usize>| -> BoxFuture<'_, Answer<Vec<usize>>> {
+        let bad = rows.iter().position(|r| *r == 1).map(|i| (i, user()));
+        Box::pin(async move { Ok((rows, bad.into_iter().collect())) })
+    };
+    let got = attempt(vec![vec![0, 1, 2]], &policy(2), &Limit::new(4), &call).await;
+    let got: Vec<_> = got.into_iter().map(|g| (g.0, g.1.map_err(|f| f.attempts))).collect();
+    assert_eq!(got, [(vec![0, 1, 2], Ok(vec![0, 1, 2])), (vec![1], Err(2))], "later entries win");
+}
+
+#[tokio::test]
+async fn a_timeout_in_a_call_of_rows_calls_each_row_alone() {
+    // A call of rows runs over its timeout: no halving (each level would wait out a timeout again).
+    let calls = Mutex::new(vec![]);
+    let call = |rows: Vec<usize>| -> BoxFuture<'_, Answer<()>> {
+        calls.lock().unwrap().push(rows.clone());
+        let slow = rows.len() > 1;
+        Box::pin(async move {
+            match slow {
+                true => Err(timed_out(Duration::from_secs(1))),
+                false => Ok((tokio::time::sleep(Duration::from_millis(30)).await, vec![])), // not quick
+            }
+        })
+    };
+    let limit = Limit::new(4);
+    limit.timed(1, Duration::ZERO);
+    (limit.timed(2, Duration::ZERO), assert_eq!(limit.rows(), 4, "quick full calls double"));
+    let got = attempt(vec![vec![0, 1, 2, 3]], &policy(2), &limit, &call).await;
+    assert!(got.iter().all(|g| g.0.len() == 1 && g.1.is_ok()), "{got:?}");
+    assert_eq!(calls.into_inner().unwrap().len(), 5, "the call, then a call per row");
+    assert_eq!(limit.rows(), 1, "rows per call start over");
+}
+
+#[tokio::test]
+async fn ordered_says_when_it_is_idle_without_taking_its_tasks() {
+    let (mut order, (go, held)) = (Ordered::new(4), oneshot::channel::<()>());
+    order.spawn(order.permit().await, async { held.await.map_err(|e| Error::Failed(e.to_string())) }, |()| {
+        Box::pin(async { Ok(()) })
+    });
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(50), order.idle()).await;
+    assert!(waited.is_err(), "a task still runs; the wait is dropped (cancel-safe)");
+    go.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), order.idle()).await.expect("idle once it ends");
+    order.reap(true).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_held_task_holds_back_only_its_release_not_later_work() {
+    let (mut order, (go, held)) = (Ordered::new(2), oneshot::channel::<()>());
+    order.spawn(order.permit().await, async { held.await.map_err(|e| Error::Failed(e.to_string())) }, |()| {
+        Box::pin(async { Ok(()) })
+    });
+    let (worked, released) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+    for _ in 0..6 {
+        let (w, r) = (worked.clone(), released.clone());
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(5), order.permit()).await;
+        let work = async move {
+            *w.lock().unwrap() += 1;
+            Ok(())
+        };
+        order.spawn(permit.expect("room past the held task"), work, move |()| {
+            Box::pin(async move {
+                *r.lock().unwrap() += 1;
+                Ok(())
+            })
+        });
+    }
+    let all = async {
+        while *worked.lock().unwrap() < 6 {
+            tokio::task::yield_now().await
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), all).await.expect("later work runs");
+    assert_eq!(*released.lock().unwrap(), 0, "and releases behind the held task");
+    go.send(()).unwrap();
+    order.reap(true).await.unwrap();
+    assert_eq!(*released.lock().unwrap(), 6);
+}

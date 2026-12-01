@@ -48,7 +48,7 @@ pub struct Publisher {
     /// The version of the `_id` runs the lease probed, and the probe of its parts' `_id`s.
     probed: u64,
     pub(crate) probe: Option<crate::sink::Probe>,
-    next: Part,
+    pub(crate) next: Part,
     writing: Vec<(FileId, tokio::task::JoinHandle<Result<Entry>>)>,
     /// The part's `_id` hashes with their rows, and its fragments' batches to name a duplicate.
     ids: (Vec<crate::sink::Id>, Vec<(FileId, RecordBatch)>),
@@ -176,7 +176,6 @@ impl Publisher {
             Some(held) => held,
             None => {
                 self.publish_all(Round::Now).await?;
-                self.land(true).await?; // its parts naming packs commit only once they land (O-R9)
                 self.awaiting(async move { outbox.hold(bytes).await }).await?
             }
         };
@@ -185,7 +184,6 @@ impl Publisher {
             Some(id) => Ok(id),
             None => {
                 self.publish_all(Round::Now).await?;
-                self.land(true).await?; // its parts naming packs commit only once they land (O-R9)
                 self.awaiting(async move { ids.id().await }).await
             }
         }

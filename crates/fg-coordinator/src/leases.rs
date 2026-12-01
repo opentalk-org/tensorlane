@@ -28,7 +28,7 @@ pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub use crate::preflight::{Offer, bytes, place};
 
 pub(crate) struct NodeRef {
-    link: Arc<Link>,
+    pub(crate) link: Arc<Link>,
     pub(crate) hello: Option<Hello>,
     pub(crate) leases: BTreeSet<GenId>,
     pub(crate) seen: Instant,

@@ -189,46 +189,6 @@ fn a_fragment_s_cells_committed_out_of_order_sort_into_one_run() {
 }
 
 #[tokio::test]
-async fn ordered_says_when_it_is_idle_without_taking_its_tasks() {
-    let (mut order, (go, held)) = (Ordered::new(4), oneshot::channel::<()>());
-    order.spawn(order.permit().await, async { held.await.map_err(|e| Error::Failed(e.to_string())) }, |()| {
-        Box::pin(async { Ok(()) })
-    });
-    let waited = tokio::time::timeout(std::time::Duration::from_millis(50), order.idle()).await;
-    assert!(waited.is_err(), "a task still runs; the wait is dropped (cancel-safe)");
-    go.send(()).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), order.idle()).await.expect("idle once it ends");
-    order.reap(true).await.unwrap();
-}
-
-#[tokio::test]
-async fn a_held_task_holds_back_only_its_release_not_later_work() {
-    let (mut order, (go, held)) = (Ordered::new(2), oneshot::channel::<()>());
-    order.spawn(order.permit().await, async { held.await.map_err(|e| Error::Failed(e.to_string())) }, |()| {
-        Box::pin(async { Ok(()) })
-    });
-    let (worked, released) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
-    for _ in 0..6 {
-        let (w, r) = (worked.clone(), released.clone());
-        let permit = tokio::time::timeout(std::time::Duration::from_secs(5), order.permit()).await;
-        let work = async move { Ok(*w.lock().unwrap() += 1) };
-        order.spawn(permit.expect("room past the held task"), work, move |()| {
-            Box::pin(async move { Ok(*r.lock().unwrap() += 1) })
-        });
-    }
-    let all = async {
-        while *worked.lock().unwrap() < 6 {
-            tokio::task::yield_now().await
-        }
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(5), all).await.expect("later work runs");
-    assert_eq!(*released.lock().unwrap(), 0, "and releases behind the held task");
-    go.send(()).unwrap();
-    order.reap(true).await.unwrap();
-    assert_eq!(*released.lock().unwrap(), 6);
-}
-
-#[tokio::test]
 async fn a_covered_row_whose_input_was_computed_again_is_computed_again() {
     let (st, input) = rows(&[(5, 0, 1), (5, 1, 2)]);
     let mut d = column(st, vec![worker(&Faults::default(), double).await], store());
@@ -273,4 +233,30 @@ async fn slices_send_their_calls_in_order() {
     }
     assert_eq!(ahead, (10..17).collect::<Vec<_>>(), "the rows before the held one go out");
     go.notify_one();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_row_op_grows_its_calls_to_1024_rows() {
+    // 10k rows in 10 batches; calls start at one row and double while quick, up to 1024.
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = calls.clone();
+    let f = move |x: &[i64]| (counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed), double(x)).1;
+    let mut batches = (0..10)
+        .map(|b| rows(&(0..1000).map(|i| (5, b * 1000 + i, 10 + (b * 1000 + i) as i64)).collect::<Vec<_>>()));
+    let (st, first) = batches.next().unwrap();
+    let (tx, mut out, _c, _) =
+        crate::engine::tests::start(vec![(st, vec![worker(&Faults::default(), f).await])], store()).await;
+    for batch in std::iter::once(first).chain(batches.map(|b| b.1)) {
+        tx.send(Msg::Rows { batch, file: FileId(5) }).await.unwrap();
+    }
+    let mut got = 0;
+    while got < 10_000 {
+        got += tokio::time::timeout(std::time::Duration::from_secs(20), crate::engine::tests::next(&mut out))
+            .await
+            .expect("all rows out")
+            .len();
+    }
+    let calls = calls.load(std::sync::atomic::Ordering::Relaxed);
+    // 10k/1024 full calls, about log2(1024) while growing, and the first calls already in flight.
+    assert!(calls <= 10_000 / 1024 + 10 + 8, "{calls} calls for 10k rows");
 }

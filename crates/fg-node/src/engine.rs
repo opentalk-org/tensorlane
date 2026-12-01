@@ -300,6 +300,7 @@ async fn stages(
     let wake = Arc::new(tokio::sync::Notify::new());
     let woken: Vec<usize> = (0..drivers.len()).filter(|&i| drivers[i].wake_on(wake.clone())).collect();
     while finished.contains(&false) {
+        let waiting = std::time::Instant::now();
         tokio::select! {
             _ = wake.notified(), if !woken.is_empty() => {
                 for &i in woken.iter().filter(|&&i| !finished[i]) {
@@ -311,6 +312,7 @@ async fn stages(
             ev = feed.recv(), if open => match ev {
                 Some(ev) => {
                     let ev = ev?;
+                    crate::feed::starved(drivers, &reads, sink, ev.table, waiting.elapsed());
                     sink.starting = sink.started(&ev);
                     crate::feed::deliver(drivers, &reads, sink, (ev, None)).await?;
                     if let Some(q) = sink.starting.take() {

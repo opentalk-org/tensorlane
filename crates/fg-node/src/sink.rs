@@ -45,6 +45,8 @@ pub(crate) struct Sink {
     pub(crate) puts: crate::serve::Puts,
     /// The output lines of the lease's workers, for `fg.logs`.
     logs: Option<Arc<crate::tmpdir::LeaseLogs>>,
+    /// Time spent waiting on readers' credit (`fg.edges` `blocked_s`).
+    pub(crate) held: Duration,
 }
 
 /// How long a finished lease waits for its calls' last output lines.
@@ -60,8 +62,8 @@ impl Sink {
         let tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
         let (internal, routed, out) = (BTreeSet::new(), VecDeque::new(), (publisher.table(), out));
         let (fragments, starting, puts) = (None, None, Default::default());
-        let (edges, logs) = (vec![], crate::tmpdir::lease_logs());
-        Sink { store, publisher, internal, routed, out, edges, tick, fragments, starting, puts, logs }
+        let (edges, logs, held) = (vec![], crate::tmpdir::lease_logs(), Duration::ZERO);
+        Sink { store, publisher, internal, routed, out, edges, tick, fragments, starting, puts, logs, held }
     }
 
     /// The lease also writes the tables of `others`; `internal` are those its drivers read.
@@ -104,15 +106,13 @@ impl Sink {
         self.publisher.void(fragment, offsets)
     }
 
-    /// The fragment queue, when `ev` holds the first batch of a fragment of the first input: once
-    /// the drivers took it, the feed may open the next fragment.
+    /// The queue when `ev` is a fragment's first batch of the first input: the feed may open the next.
     pub(crate) fn started(&mut self, ev: &Event) -> Option<Queue> {
         let (first, queue, last) = self.fragments.as_mut()?;
         let Msg::Rows { file, .. } = &ev.msg else { return None };
-        (ev.table == *first && *last != Some(*file)).then(|| {
-            *last = Some(*file);
-            queue.clone()
-        })
+        (ev.table == *first && *last != Some(*file)).then_some(())?;
+        *last = Some(*file);
+        Some(queue.clone())
     }
 
     /// Waits until every part sent is committed.
@@ -161,8 +161,7 @@ impl Sink {
         self.publisher.fail(batch)
     }
 
-    /// Call records (`records::calls`) for the lease's `fg.calls` publisher. `publish` writes them:
-    /// their fragment PUT is spawned beside the cell runs' still in flight, and joins the part.
+    /// Call records (`records::calls`) for `fg.calls`; `publish` writes them beside the cell runs in flight.
     pub(crate) fn call(&mut self, batch: RecordBatch) {
         self.record(fg_store::system::CALLS, batch)
     }
@@ -192,7 +191,9 @@ impl Sink {
     /// Sends `msg` to the lease's readers and the followers of the current table (gone ones: fine).
     pub(crate) async fn downstream(&mut self, msg: Msg) {
         self.route(msg.clone());
-        drop(self.edge().send(msg).await)
+        let at = std::time::Instant::now();
+        drop(self.edge().send(msg).await);
+        self.held += at.elapsed();
     }
 
     /// Sends `msg` to the lease's drivers that read the current driver's table.

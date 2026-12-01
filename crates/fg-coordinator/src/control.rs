@@ -151,7 +151,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, mut batches: Vec<RecordBa
         }
         Rpc::Status { job } => {
             let (state, error) = s.status(job, Wait::Now).await?;
-            reply(Reply::Status { state, error })
+            Ok(ControlAnswer { reply: Reply::Status { state, error }, rows: vec![s.status_rows(job)] })
         }
         Rpc::Cancel { job } => {
             s.stop(job, crate::jobs::Event::Cancel).await;
@@ -274,7 +274,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, mut batches: Vec<RecordBa
             s.scale_workers(&name, 0).await?;
             reply(Reply::Done)
         }
-        Rpc::Upgrade { .. } => later("cluster updates", 2),
+        Rpc::Upgrade { version } => reply(Reply::Json(crate::admin::upgrade(&version)?)),
         Rpc::Progress { job } => rows(vec![s.progress(job).await]),
         Rpc::Diagram { ir } => {
             let plan = crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir, &Default::default()).await?;
@@ -301,7 +301,11 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, mut batches: Vec<RecordBa
             s.scale_workers(&name, count).await?;
             reply(Reply::Done)
         }
-        Rpc::ClusterToken => later("cluster join tokens", 5),
+        Rpc::ClusterToken => {
+            let fleet =
+                s.projects.get().ok_or_else(|| Error::Invalid("a join token needs `fg server`".into()))?;
+            reply(Reply::Json(fleet.join().await?))
+        }
     }
 }
 

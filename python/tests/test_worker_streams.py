@@ -1,6 +1,7 @@
 import asyncio
 import random
 
+import pyarrow as pa
 from test_worker_loop import serve
 
 from fieldgraph import codec, worker
@@ -120,12 +121,10 @@ def test_a_stream_sends_its_yields_before_it_waits_for_more_input(module):
     m = module(
         "import typing\ndef double(xs: typing.Iterator[int]):\n    for x in xs:\n        yield {'y': 2 * x}\n"
     )
-    meta = {"op_key": "07" * 16, "seed": 1, "lang": "python", "instance": None, "method": None, "tmpdir": ""}
-    call = {**meta, "call_key": "0" * 32, "entry": f"{m.__name__}:double", "streams": ["xs"], "batch": False}
     sent, seen = [], []
 
     def msgs():
-        yield {"Call": call}, codec.encode({})
+        yield {"Call": call(m, "double", ["xs"])}, codec.encode({})
         yield {"Input": {"param": "xs", "pass": 0, "end": False}}, codec.encode({"value": [1, 2]})
         seen.extend(yielded(sent))  # the worker waits for more input here
         yield {"Input": {"param": "xs", "pass": 0, "end": True}}, codec.encode({"value": [3]})
@@ -143,3 +142,31 @@ def yielded(sent) -> list[dict]:
     for m, b in sent:
         out += codec.decode(b) if "Yield" in m else []
     return out
+
+
+def test_a_slow_source_sends_each_yield_held_past_the_hold_time(module):
+    # A never-ending source yielding a row per tick held its rows until 1024 of them.
+    m = module(
+        "import time\ndef ticks():\n    for i in range(3):\n        yield {'i': i}\n        time.sleep(0.1)\n"
+    )
+    (got,) = serve(m, ("ticks", {}))
+    batches = [b for msg, b in got if "Yield" in msg]
+    assert batches == [[{"i": 0}], [{"i": 1}], [{"i": 2}]], "one batch per tick, not one at the end"
+
+
+def test_a_yielded_record_is_typed_by_its_dataclass_annotations(module):
+    # A `dict[str, int]` field is a map, whatever keys each row has; it was inferred as a struct.
+    m = module(
+        "import dataclasses\n@dataclasses.dataclass\nclass Sums:\n    by_key: dict[str, int]\n"
+        "def sums():\n    yield Sums({'a': 1})\n"
+    )
+    sent = []
+    msgs = iter([({"Call": call(m, "sums", [])}, codec.encode({})), None])
+    asyncio.run(worker.serve_stream(lambda: next(msgs), lambda msg, b=None: sent.append((msg, b))))
+    [batch] = [b for msg, b in sent if "Yield" in msg]
+    assert pa.types.is_map(batch.schema.field("by_key").type), batch.schema
+
+
+def call(m, name: str, streams: list[str]) -> dict:
+    meta = {"op_key": "07" * 16, "seed": 1, "lang": "python", "instance": None, "method": None, "tmpdir": ""}
+    return {**meta, "call_key": "0" * 32, "entry": f"{m.__name__}:{name}", "streams": streams, "batch": False}
