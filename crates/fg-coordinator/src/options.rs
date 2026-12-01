@@ -115,13 +115,16 @@ pub(crate) async fn unchanged(
 ) -> Result<bool> {
     let (mut columns, mut rows_ops) = (vec![], 0);
     for name in names {
-        let (rows, op, constants, over) = match (name, graph.nodes.get(name)) {
-            (Name::Rows(rows), Some(Node::Rows { op, constants, over: Some(over), by: None, .. })) => {
-                (rows, op, constants, over)
-            }
+        let (rows, op, constants, over, params) = match (name, graph.nodes.get(name)) {
+            (
+                Name::Rows(rows),
+                Some(Node::Rows { op, constants, over: Some(over), by: None, params, .. }),
+            ) => (rows, op, constants, over, params),
             (Name::Writer { source, .. }, _) if names.contains(&Name::Rows(source.clone())) => continue,
-            (Name::Column { column, .. }, Some(Node::Column { op, constants, .. })) => {
-                columns.push((column.clone(), fg_logic::keys::recipe_key(&op.op_key, &constants.0)));
+            (Name::Column { column, .. }, Some(Node::Column { op, constants, params, .. })) => {
+                let binding = fg_logic::ir::binding(params.values());
+                columns
+                    .push((column.clone(), fg_logic::keys::recipe_key(&op.op_key, &constants.0, &binding)));
                 continue;
             }
             _ => return Ok(false),
@@ -133,7 +136,8 @@ pub(crate) async fn unchanged(
         let lance = crate::facts::lance(catalog, &[(over.clone(), input, Some(head))]).await?;
         let Some(&(_, lance)) = lance.first() else { return Ok(false) };
         let kept = catalog.keeps(op.op_key).await?;
-        let recipe = |k: &Key| fg_logic::keys::recipe_key(k, &constants.0);
+        let binding = fg_logic::ir::binding(params.values());
+        let recipe = |k: &Key| fg_logic::keys::recipe_key(k, &constants.0, &binding);
         let accepted: Vec<Key> = std::iter::once(&op.op_key).chain(&kept).map(recipe).collect();
         let (coverage, at) = (catalog.coverage(input).await?, format!("v{lance}"));
         let done = |f: &FileId| {

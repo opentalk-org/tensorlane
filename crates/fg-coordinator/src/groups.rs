@@ -216,7 +216,9 @@ impl Shared {
             if leases.len() > 1 {
                 fleet.groups.push(leases.iter().map(|l| l.generation).collect());
             }
-            let peers = peers(&leases, nodes.iter().map(|n| fleet.addr(*n).1));
+            let start = u64::from_str_radix(&fg_store::auth::random_hex(8), 16).unwrap_or(0);
+            let free = |p: u16| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok();
+            let peers = peers(&leases, nodes.iter().map(|n| fleet.addr(*n).1), (start, free));
             leases
                 .iter_mut()
                 .filter(|l| l.region.rank.is_some())
@@ -234,22 +236,29 @@ impl Shared {
 }
 
 /// `PEERS` of a rank group placed on nodes with data addresses `addrs`: `host:port` by rank,
-/// rank 0's being `MASTER_ADDR:MASTER_PORT`. The ports are fresh at each grant (rank 0's new
-/// generation picks a block of 64) and below Linux's ephemeral range; a unix address (one
-/// machine) gives `127.0.0.1`.
-fn peers(leases: &[Lease], addrs: impl Iterator<Item = String>) -> Vec<String> {
-    const BASE: u64 = 20_000;
+/// rank 0's being `MASTER_ADDR:MASTER_PORT`. The ports are a block of 64 below Linux's ephemeral
+/// range, from block `start` (random per grant) on: the first whose ports on this machine are
+/// `free`, so groups of other jobs or stores here never meet. A unix address gives `127.0.0.1`.
+fn peers(
+    leases: &[Lease],
+    addrs: impl Iterator<Item = String>,
+    (start, free): (u64, impl Fn(u16) -> bool),
+) -> Vec<String> {
     const BLOCKS: u64 = 12_000 / 64;
-    let Some(first) = leases.iter().find(|l| l.region.rank.is_some_and(|r| r.0 == 0)) else { return vec![] };
-    let port = BASE + first.generation.0 % BLOCKS * 64;
     let host = |a: &str| match a.rsplit_once(':') {
         Some((host, _)) if !a.starts_with("unix:") && !a.starts_with('/') => host.to_string(),
         _ => "127.0.0.1".into(),
     };
-    let mut ranked: Vec<(u64, String)> =
-        leases.iter().zip(addrs).filter_map(|(l, a)| Some((l.region.rank?.0 as u64, host(&a)))).collect();
+    let mut ranked: Vec<(u16, String)> =
+        leases.iter().zip(addrs).filter_map(|(l, a)| Some((l.region.rank?.0 as u16, host(&a)))).collect();
     ranked.sort();
-    ranked.into_iter().map(|(r, h)| format!("{h}:{}", port + r)).collect()
+    let at = |b: u64| 20_000 + (b % BLOCKS) as u16 * 64;
+    let here = |b: u64| ranked.iter().all(|(r, h)| h != "127.0.0.1" || free(at(b) + r));
+    let block = (start..start + BLOCKS).find(|b| here(*b)).unwrap_or(start);
+    match ranked.first() {
+        Some((0, _)) => ranked.iter().map(|(r, h)| format!("{h}:{}", at(block) + r)).collect(),
+        _ => vec![],
+    }
 }
 
 #[cfg(test)]

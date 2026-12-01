@@ -81,8 +81,7 @@ pub trait Fleet: Send + Sync + std::fmt::Debug {
 /// column of a `pending` recipe reads its stored cells of that op key and null elsewhere;
 /// nothing is written to the catalog.
 pub async fn serve_sql(
-    store: &Store,
-    cat: &Catalog,
+    (store, cat): (&Store, &Catalog),
     grant: &Grant,
     q: &str,
     p: &Params,

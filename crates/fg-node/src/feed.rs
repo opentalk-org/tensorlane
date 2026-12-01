@@ -61,7 +61,12 @@ impl Stage {
 
     /// The recipe key of the stage's cells.
     pub(crate) fn recipe(&self) -> Key {
-        keys::recipe_key(&self.op.op_key, &self.constants)
+        self.recipe_of(&self.op.op_key)
+    }
+
+    /// The recipe key of the stage's cells under op key `k` (its own, or one it keeps).
+    pub(crate) fn recipe_of(&self, k: &Key) -> Key {
+        keys::recipe_key(k, &self.constants, &ir::binding(self.params.iter().map(|p| &p.1)))
     }
 
     pub(crate) fn policy(&self) -> Policy {

@@ -256,6 +256,8 @@ def test_cancel_fails_calls_in_flight_and_a_dead_client_leaves_calls_committed(p
     a, flag = counter(p, "d"), tmp_path / "flag"
     assert a.add(1).result(30) == 1
     slow = a.wait(str(flag))
+    # only a checkpoint reply commits before it returns; other log rows commit within an interval
+    wait_until(lambda: p.sql("SELECT count(*) AS n FROM d").to_pylist() == [{"n": 1}], 30)
     [job] = p.sql("SELECT id FROM fg.jobs WHERE status = 'running'").to_pylist()
     p.job(job["id"]).cancel()
     with pytest.raises(RuntimeError, match="cancelled"):

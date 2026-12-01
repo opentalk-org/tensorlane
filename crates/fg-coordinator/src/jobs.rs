@@ -195,9 +195,10 @@ impl Shared {
         for (table, names) in outputs {
             let t = self.output(&table, &names).await?;
             let recipe = |n: &Name| match (n, plan.graph.nodes.get(n)) {
-                (Name::Column { column, .. }, Some(node @ Node::Column { op, constants, .. })) => {
+                (Name::Column { column, .. }, Some(node @ Node::Column { op, constants, params, .. })) => {
                     let args = node.columns().into_iter().map(String::from).collect();
-                    let recipe = fg_logic::keys::recipe_key(&op.op_key, &constants.0);
+                    let binding = fg_logic::ir::binding(params.values());
+                    let recipe = fg_logic::keys::recipe_key(&op.op_key, &constants.0, &binding);
                     Some((column.clone(), op.op_key, recipe, Args(args), op.name.clone()))
                 }
                 _ => None,

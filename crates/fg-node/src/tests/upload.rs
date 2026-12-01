@@ -51,18 +51,31 @@ async fn pushing() -> (Pushing, tokio::task::JoinHandle<()>) {
     let mine = std::sync::Mutex::new(Some(mine));
     let dial: Dial =
         Arc::new(move |_| Box::pin(std::future::ready(Ok(mine.lock().unwrap().take().unwrap()))));
-    let ((rows, pushed), (set, followers), (out, forwarded)) =
+    let ((rows, pushed), (set, followers), (out, mut forwarded)) =
         (mpsc::channel(1), mpsc::channel(1), mpsc::channel(1));
     let push = tokio::spawn(push((GenId(1), TableId(2)), dial, pushed, followers, out));
+    let early = Msg::Mark(fg_model::wire::Mark::Advanced(fg_model::ids::Pos(vec![1])));
+    rows.send(early.clone()).await.unwrap(); // before the first follower set
+    // A push that took it before its followers lost it; give it the chance (a bounded wait).
+    let taken = async {
+        while rows.capacity() == 0 {
+            tokio::task::yield_now().await
+        }
+    };
+    drop(tokio::time::timeout(Duration::from_millis(200), taken).await);
     set.send(vec![Follower { generation: GenId(7), node: "n".into(), addr: "a".into() }]).await.unwrap();
-    ((rows, set, forwarded, theirs.accept().await.unwrap()), push)
+    let edge = theirs.accept().await.unwrap();
+    assert_eq!(edge.recv().await.unwrap(), Some(Msg::Push(Push { table: TableId(2), writer: GenId(1) })));
+    let first = tokio::time::timeout(Duration::from_secs(5), edge.recv()).await;
+    assert_eq!(first.expect("rows sent before the follower set reach it").unwrap(), Some(early.clone()));
+    assert_eq!(forwarded.recv().await, Some(early));
+    ((rows, set, forwarded, edge), push)
 }
 
 #[tokio::test]
 async fn rows_are_pushed_to_each_follower_on_its_edge() {
     let ((rows, set, mut forwarded, edge), _) = pushing().await;
     assert_eq!(edge.name(), "edge/1/2/7");
-    assert_eq!(edge.recv().await.unwrap(), Some(Msg::Push(Push { table: TableId(2), writer: GenId(1) })));
     let end = Msg::Mark(fg_model::wire::Mark::End);
     rows.send(end.clone()).await.unwrap();
     assert_eq!(edge.recv().await.unwrap(), Some(end.clone()));

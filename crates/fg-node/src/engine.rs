@@ -189,11 +189,8 @@ impl Node {
         p.index = lease.options.index.clone();
         p.errors_to = records_to(&lease, fg_store::system::ERRORS);
         let ms = |a: &AtomicU64| Duration::from_millis(a.load(Relaxed));
-        let mut calls = vec![]; // call and log records are these siblings' rows (K9)
-        for to in [fg_store::system::CALLS, fg_store::system::LOGS]
-            .into_iter()
-            .filter_map(|n| records_to(&lease, n))
-        {
+        let (mut calls, system) = (vec![], [fg_store::system::CALLS, fg_store::system::LOGS]); // their rows: K9
+        for to in system.into_iter().filter_map(|n| records_to(&lease, n)) {
             let mut o = Publisher::new(lease.generation, to.2, publish(to.2).await?, outbox.sibling());
             o.errors_to = Some(to);
             calls.push(o);
@@ -241,7 +238,12 @@ impl Node {
         let internal = reads.map(|(i, r)| (i, r.table)).filter(by_other).map(|r| r.1).collect();
         let mut sink = Sink::new(self.store.clone(), p, rows, ms(&self.interval));
         sink.puts = self.puts.clone();
-        let others = others.into_iter().map(|p| (edge(p.table(), mpsc::channel(1).0), p));
+        // The fg.calls sibling has no followers, so no push.
+        let mut push = |p: &Publisher| match p.errors_to {
+            Some(_) => mpsc::channel(1).0,
+            None => edge(p.table(), mpsc::channel(1).0),
+        };
+        let others = others.into_iter().map(|p| (push(&p), p));
         sink.tables(others.map(|(e, p)| (p, e)).collect(), internal);
         drop(followers[&lease.table].try_send(lease.followers.clone()));
         sink.fragments = gated.then(|| (first, queue.clone(), None));

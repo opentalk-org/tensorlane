@@ -15,13 +15,13 @@ async fn serve_streams_arrow_and_bytes_after_auth() -> Result<()> {
     let (ok, other) = (grant(TokenKind::Client, LOCAL_ORG), grant(TokenKind::Client, "other"));
     let q = "SELECT * FROM unnest(range(0, 100000)) AS t(n)";
     let batches: Vec<RecordBatch> =
-        serve_sql(&store, &cat, &ok, q, &Params::None, &[], &[], None).await?.try_collect().await?;
+        serve_sql((&store, &cat), &ok, q, &Params::None, &[], &[], None).await?.try_collect().await?;
     assert!(batches.len() > 1, "results arrive as several batches");
     assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 100_000);
-    let denied = serve_sql(&store, &cat, &other, q, &Params::None, &[], &[], None).await.map(drop);
+    let denied = serve_sql((&store, &cat), &other, q, &Params::None, &[], &[], None).await.map(drop);
     assert!(matches!(denied, Err(Error::Denied(_))), "another org gets only an error");
     let none: Vec<RecordBatch> =
-        serve_sql(&store, &cat, &ok, "SELECT 1 AS x LIMIT 0", &Params::None, &[], &[], None)
+        serve_sql((&store, &cat), &ok, "SELECT 1 AS x LIMIT 0", &Params::None, &[], &[], None)
             .await?
             .try_collect()
             .await?;
@@ -39,7 +39,7 @@ async fn serve_streams_arrow_and_bytes_after_auth() -> Result<()> {
     assert!(matches!(read(other, 0..10).await, Err(Error::Denied(_))));
     let node = grant(TokenKind::Node, LOCAL_ORG);
     assert!(
-        serve_sql(&store, &cat, &node, q, &Params::None, &[], &[], None).await.is_err(),
+        serve_sql((&store, &cat), &node, q, &Params::None, &[], &[], None).await.is_err(),
         "nodes serve, they do not query"
     );
     Ok(())
@@ -67,7 +67,7 @@ async fn fleet_tables_scope_by_token() -> Result<()> {
     let leases = [lease("n0", LOCAL_ORG), lease("n1", "other")];
     let first = async |g: &Grant, q: &str| -> Result<Vec<String>> {
         let b: Vec<RecordBatch> =
-            serve_sql(&store, &cat, g, q, &Params::None, &leases, &[], None).await?.try_collect().await?;
+            serve_sql((&store, &cat), g, q, &Params::None, &leases, &[], None).await?.try_collect().await?;
         Ok(b.iter()
             .flat_map(|b| b.column(0).as_string::<i32>().iter().map(|v| v.unwrap().to_owned()))
             .collect())
@@ -117,7 +117,7 @@ async fn pending_recipes_override_one_query() -> Result<()> {
     let owner = Grant { org: None, ..grant(TokenKind::Owner, "") };
     let read = async |c: &str, pending: &[(TableId, String, Key)]| -> Result<Vec<String>> {
         let q = format!("SELECT coalesce(CAST({c} AS VARCHAR), '-') FROM t ORDER BY _pos");
-        let b: Vec<RecordBatch> = serve_sql(&store, &cat, &owner, &q, &Params::None, &[], pending, None)
+        let b: Vec<RecordBatch> = serve_sql((&store, &cat), &owner, &q, &Params::None, &[], pending, None)
             .await?
             .try_collect()
             .await?;

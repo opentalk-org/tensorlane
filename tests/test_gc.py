@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from conftest import wait_until
 
 import fieldgraph as fg
 
@@ -135,25 +136,34 @@ def make(x: int) -> Path:
     return out
 
 
-def test_gc_keeps_bundles_and_blobs_that_cache_entries_need(p, store):
+def swept(p) -> int:
+    """Blobs removed by sweeps until one removes some: a pack goes a grace period after a sweep
+    marks it unnamed (the lease deadline)."""
+    removed = []
+    wait_until(lambda: removed.append(p.gc()["blobs_removed"]) or sum(removed), deadline=60)
+    return sum(removed)
+
+
+def test_gc_keeps_bundles_and_blobs_that_cache_entries_need(p, tmp_path):
+    canary = tmp_path / "canary.bin"
+    canary.write_bytes(b"c" * 100)
+    p.table("c", [{"id": "a", "f": canary}])
+    p.drop("c")  # its blob: named by nothing once c's versions go
     t = p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
     t["f"] = fg.op(make)(t.x)
     assert p.run(t.f).wait(60).status == "succeeded"
     hashes = [r["f"] for r in p.sql("SELECT f FROM t ORDER BY _pos").to_pylist()]
-    t.delete("b")  # its blob stays only in the cache entry of b's cell
+    t.delete("b")  # b's blob stays named only by the cache entry of its cell
     p.drop("t")
-    p.gc()
-    report = p.gc()  # unnamed packs go a sweep after they are marked
-    assert report["blobs_removed"] == 0, "the cache entries name both blobs"
-    assert p.get(hashes[0]).read_bytes() == bytes([1]) * 1000
+    assert swept(p) == 1, "the canary only: cache entries name both blobs, the job its bundle"
+    assert p.get(hashes[1]).read_bytes() == bytes([2]) * 1000
     t = p.table("t", [{"id": "a", "x": 1}])
     t["f"] = fg.op(make)(t.x)
-    assert p.run(t.f).wait(60).status == "succeeded"
-    assert p.sql("SELECT f FROM t").to_pylist() == [{"f": hashes[0]}], "a hit"
+    assert p.run(t.f).wait(60).status == "succeeded"  # the kept bundle and a cache hit
+    assert p.sql("SELECT f FROM t").to_pylist() == [{"f": hashes[0]}]
     p.drop("cache:make")
     p.drop("t")
-    p.gc()
-    assert p.gc()["blobs_removed"] == 2, "no entry names them now"
+    assert swept(p) == 2, "no entry names them now"
 
 
 def test_gc_drops_removed_columns_and_their_cells(p):

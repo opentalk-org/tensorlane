@@ -44,7 +44,7 @@ pub(crate) enum Fault {
 }
 
 impl Fault {
-    fn timed_out(&self) -> bool {
+    pub(crate) fn timed_out(&self) -> bool {
         matches!(self, Fault::User { type_name, .. } if type_name == "TimeoutError")
     }
 
@@ -270,6 +270,11 @@ impl Limit {
         self.rows.store((self.rows() / 2).max(1), Relaxed);
     }
 
+    /// Rows per call start over at one.
+    pub(crate) fn restart(&self) {
+        self.rows.store(1, Relaxed);
+    }
+
     /// A row op's rows per call now.
     pub(crate) fn rows(&self) -> usize {
         self.rows.load(Relaxed)
@@ -277,7 +282,7 @@ impl Limit {
 
     /// A call of `rows` rows took `took`: a full quick call doubles the rows per call, a slow one
     /// halves them.
-    fn timed(&self, rows: usize, took: Duration) {
+    pub(crate) fn timed(&self, rows: usize, took: Duration) {
         let now = self.rows();
         let next = match took {
             t if t < QUICK && rows >= now => (now * 2).min(MAX_ROWS),
@@ -339,7 +344,7 @@ fn one<'a, T: Send + 'a>(
             Err(fault) => fault,
         };
         if rows.len() > 1 && fault.timed_out() {
-            limit.rows.store(1, Relaxed); // halves would each wait out a timeout: rows go alone
+            limit.restart(); // halves would each wait out a timeout: rows go alone
             let alone = rows.into_iter().map(|r| one(vec![r], tried, policy, limit, call));
             return futures::future::join_all(alone).await.into_iter().flatten().collect();
         }

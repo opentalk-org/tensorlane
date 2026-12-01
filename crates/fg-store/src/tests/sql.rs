@@ -22,6 +22,9 @@ async fn rewrite_versions_and_params() {
     }
     assert!(rewrite("SELECT :missing", &named).is_err());
     assert!(rewrite("SELECT * FROM t FOR VERSION AS OF x", none).is_err());
+    let pinned = crate::sqltext::pinned("SELECT * FROM t FOR VERSION AS OF 2 JOIN u ON $1", &positional);
+    assert_eq!(pinned.unwrap(), [("t".to_owned(), "2".to_owned())], "what GC keeps for a stored view");
+    assert!(matches!(Params::from_json("[1]"), Ok(Params::Positional(_))) && Params::from_json("3").is_err());
     let s = fg_testkit::TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
     let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();

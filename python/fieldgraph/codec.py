@@ -73,8 +73,8 @@ def encode(
     tensors' `DeviceRef`s (None: copied to the host); `declared` types what values leave null."""
     fields, arrays = [], []
     for name, values in columns.items():
-        cuda = devices is not None and not _tensor(values) and len(values) > 0
-        if cuda and all(v is None or tensor.is_cuda(v) for v in values):
+        cuda = devices is not None and not _tensor(values) and any(v is not None for v in values)
+        if cuda and all(v is None or tensor.is_cuda(v) for v in values):  # all-null stays null
             refs = [None if v is None else tensor.export(v) for v in values]
             devices.extend(r for r in refs if r is not None)
             arrays.append(pa.array([r and r["id"] for r in refs], pa.uint64()))
@@ -225,7 +225,15 @@ def _field(name: str, values: list, path: str) -> pa.Field:
             )
     if kind is dict:
         keys = _field("key", _flat(present), f"{path}.key")
-        items = _field("value", _flat(map(operator.methodcaller("values"), present)), f"{path}[]")
+        try:
+            items = _field("value", _flat(map(operator.methodcaller("values"), present)), f"{path}[]")
+        except TypeError:  # values of several kinds: a record, a field per key
+            if not pa.types.is_string(keys.type):
+                raise
+            names = dict.fromkeys(_flat(present))
+            return pa.field(
+                name, pa.struct([_field(k, _child(present, _get(k)), f"{path}.{k}") for k in names])
+            )
         key = pa.string() if pa.types.is_null(keys.type) else keys.type  # only empty dicts: no key seen
         return pa.field(name, pa.map_(key, items))
     if isinstance(kind, tuple):
@@ -272,10 +280,12 @@ def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
     if tag == "blob":
         return pa.array([None if v is None else _blob(v, blobs) for v in values], BLOB)
     if pa.types.is_struct(t):
-        by_position = _template(t)
-        getters = [
-            operator.itemgetter(int(f.name)) if by_position else operator.attrgetter(f.name) for f in t
-        ]
+        if _template(t):
+            getters = [operator.itemgetter(int(f.name)) for f in t]
+        elif isinstance(next(iter(present), None), Mapping):  # a dict typed as a record
+            getters = [_get(f.name) for f in t]
+        else:
+            getters = [operator.attrgetter(f.name) for f in t]
         children = [_build(_child(values, get), f, blobs) for get, f in zip(getters, t, strict=True)]
         return pa.StructArray.from_arrays(children, fields=list(t), mask=mask)
     if pa.types.is_map(t):
@@ -288,6 +298,10 @@ def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
         child = _build(_flat(present), t.value_field, blobs)
         return pa.ListArray.from_arrays(_offsets([len(v or ()) for v in values]), child, type=t, mask=mask)
     return pa.array(values, t)  # e.g. pyarrow scalars of another nested type
+
+
+def _get(key: str) -> Callable:
+    return operator.methodcaller("get", key)
 
 
 def _child(values: list, get: Callable) -> list:

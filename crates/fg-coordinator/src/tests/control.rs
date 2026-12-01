@@ -27,7 +27,7 @@ async fn cover(s: &Shared) {
         op_key,
         files_read,
         sample: None,
-        recipe: fg_logic::keys::recipe_key(&op_key, &[0; 16]),
+        recipe: fg_logic::keys::recipe_key(&op_key, &[0; 16], &[]),
     }];
     let advance = Advance {
         table: t,

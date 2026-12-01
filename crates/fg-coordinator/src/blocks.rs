@@ -247,8 +247,7 @@ pub(crate) async fn edit(s: &crate::Shared, edits: Edits) -> Result<()> {
     }
     let (versioned, logged): (Edits, Edits) = edits.into_iter().partition(|e| headed.contains(&e.0));
     if !logged.is_empty() {
-        defer(s, logged).await?;
-        flush(s).await?;
+        flush_with(s, logged).await?;
     }
     if versioned.is_empty() {
         return Ok(());
@@ -275,20 +274,23 @@ pub(crate) async fn defer(s: &crate::Shared, edits: Edits) -> Result<()> {
 
 /// Records every unrecorded edit as the next round of the edit log (one PUT).
 pub(crate) async fn flush(s: &crate::Shared) -> Result<()> {
-    let (round, edits) = {
-        let mut q = s.unrecorded.lock().await;
-        if q.edits.is_empty() {
-            return Ok(());
-        }
-        q.since = None;
-        (s.blocks.round().await?, std::mem::take(&mut q.edits))
-    };
-    if let Err(e) = fg_store::snapshot::log(&s.store, &s.catalog, round, &edits).await {
-        let mut q = s.unrecorded.lock().await;
-        q.since.get_or_insert_with(std::time::Instant::now);
-        q.edits.splice(0..0, edits);
-        return Err(e);
+    flush_with(s, vec![]).await
+}
+
+/// Records the unrecorded edits and then `edits` as the next round of the edit log (one PUT),
+/// then applies `edits` and the catalog's high-water in one transaction.
+async fn flush_with(s: &crate::Shared, edits: Edits) -> Result<()> {
+    let mut q = s.unrecorded.lock().await;
+    if q.edits.is_empty() && edits.is_empty() {
+        return Ok(());
     }
+    let round = s.blocks.round().await?;
+    let all = [&q.edits[..], &edits[..]].concat();
+    fg_store::snapshot::log(&s.store, round, &all).await?;
+    let record = fg_store::catalog::RoundRecord { edits, logged: Some(round), ..Default::default() };
+    s.catalog.commit(&record).await?;
+    q.edits.clear();
+    q.since = None;
     Ok(())
 }
 

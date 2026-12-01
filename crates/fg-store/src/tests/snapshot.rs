@@ -42,16 +42,16 @@ async fn a_fresh_host_replays_the_edit_log_past_its_snapshot_in_order() -> Resul
     let cat = Catalog::open(dir.path().join("catalog.sqlite").to_str().unwrap()).await?;
     let (old, _) = crate::auth::mint(fg_model::rpc::TokenKind::Owner, None, &[], None);
     let edits = vec![(PROJECT, E::Token(old.clone()))];
-    cat.commit(&RoundRecord { edits: edits.clone(), ..Default::default() }).await?;
-    log(&store, &cat, 1, &edits).await?;
+    log(&store, 1, &edits).await?;
+    cat.commit(&RoundRecord { edits, logged: Some(1), ..Default::default() }).await?;
     let empty = cat.create_table("t").await?; // a table that never has data
     snapshot(&cat, &store, 1).await?;
     let (token, _) = crate::auth::mint(fg_model::rpc::TokenKind::Client, None, &[], None);
     let revoked = fg_model::fleet::Token { revoked: Some(crate::catalog::now()), ..old.clone() };
     let mut edits = vec![(PROJECT, E::Token(token.clone())), (PROJECT, E::Token(revoked.clone()))];
     edits.push(cat.renamed("t", "t2").await?);
-    cat.commit(&RoundRecord { edits: edits.clone(), ..Default::default() }).await?;
-    log(&store, &cat, 3, &edits).await?;
+    log(&store, 3, &edits).await?;
+    cat.commit(&RoundRecord { edits, logged: Some(3), ..Default::default() }).await?;
     let back = Catalog::open(fresh.path().join("catalog.sqlite").to_str().unwrap()).await?;
     let back = recover(back, &store).await?;
     let tokens = back.rows::<fg_model::fleet::Token>(Default::default()).await?;

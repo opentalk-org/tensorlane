@@ -202,10 +202,9 @@ impl ViewDriver {
         };
         for m in msgs {
             let m = match m {
-                Msg::Rows { batch, file } => match self.store(&batch, sink).await? {
-                    Some(file) => Msg::Rows { batch: crate::sink::addressed(file, &batch)?, file },
-                    None => Msg::Rows { file, batch },
-                },
+                Msg::Rows { batch, file } => {
+                    Msg::Rows { file: self.store(&batch, sink).await?.unwrap_or(file), batch }
+                }
                 m => m,
             };
             sink.downstream(m).await;

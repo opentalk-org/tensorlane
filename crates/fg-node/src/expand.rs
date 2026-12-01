@@ -18,11 +18,12 @@
 //! the rest. A parent that still fails keeps
 //! its committed chunks, stays `partial`, and is a failure record.
 
+use crate::batcher;
 use crate::batcher::Policy;
 use crate::cell::ADDR;
 use crate::drivers::under;
 use crate::engine::{Driver, Event, InputSpec, Sink};
-use crate::parents::{Fill, Parents, Placed};
+use crate::parents::{Fill, Parent, Parents, Placed};
 use crate::procs::Slots;
 use crate::reuse::Reuse;
 use crate::stamp::{self, Head};
@@ -98,6 +99,9 @@ pub(crate) struct Expand {
     since: Option<std::time::Instant>,
     /// Notified by each parent output.
     wake: Arc<tokio::sync::Notify>,
+    /// Parents waiting to share a call, and how many a call takes (`batcher::Limit::rows`).
+    pending: Vec<(Parent, mpsc::Receiver<Out>)>,
+    limit: Arc<batcher::Limit>,
 }
 
 /// The next output of any open parent (by index), `None` once that parent ended: a slow parent
@@ -126,7 +130,15 @@ impl Expand {
         let (permits, tasks, open) =
             (Arc::new(Semaphore::new(in_flight.max(1))), JoinSet::new(), VecDeque::new());
         let (fill, since, wake) = (Fill::default(), None, Arc::new(tokio::sync::Notify::new()));
-        Expand { parents, permits, tasks, open, ended: vec![], output, reuse, fill, since, wake }
+        let (pending, limit) = (vec![], Arc::new(batcher::Limit::new(1)));
+        let ended = vec![];
+        Expand { parents, permits, tasks, open, ended, output, reuse, fill, since, wake, pending, limit }
+    }
+
+    /// Parents per call: one for an op with stream parameters (each call passes over its streams).
+    fn per_call(&self) -> usize {
+        let streams = self.parents.spec.params.iter().any(|p| matches!(p.1, Param::Stream { .. }));
+        if streams { 1 } else { self.limit.rows() }
     }
 
     /// Takes an output of open parent `i`; `None` closes it.
@@ -173,12 +185,16 @@ impl Expand {
         self.flush(sink).await?;
         let within = |p: &Pos| ranges.iter().any(|r| r.contains(p));
         let mut chunks = vec![];
+        let mut stopped = vec![];
         for o in std::mem::take(&mut self.open) {
             match within(&o.pos) {
-                true => (o.task.abort(), chunks.extend(o.chunks)).1,
+                true => (stopped.push(o.task), chunks.extend(o.chunks)).1,
                 false => self.open.push_back(o),
             }
         }
+        // A call shared with parents still running goes on; their siblings' outputs are dropped.
+        let running = |t: &AbortHandle| self.open.iter().any(|o| o.task.id() == t.id());
+        stopped.iter().filter(|t| !running(t)).for_each(AbortHandle::abort);
         let (gone, kept) = std::mem::take(&mut self.ended).into_iter().partition(|e| within(&e.0));
         self.ended = kept;
         chunks.extend(gone.into_iter().flat_map(|e: (Pos, Vec<_>)| e.1));
@@ -203,6 +219,42 @@ impl Expand {
                 }
             }
             gone.into_iter().for_each(|(f, offsets)| sink.void(f, offsets));
+        }
+        Ok(())
+    }
+
+    /// Calls the waiting parents together once a call slot is free.
+    async fn launch(&mut self, sink: &mut Sink) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let permit = loop {
+            let wake = tokio::select! {
+                p = self.permits.clone().acquire_owned() => Wake::Slot(p.expect("the permits never close")),
+                out = next(&mut self.open) => Wake::Out(out),
+                _ = sink.due() => Wake::Due,
+            };
+            match wake {
+                Wake::Slot(p) => break p,
+                Wake::Out(out) => self.take(out, sink).await?,
+                Wake::Due => {
+                    self.drain(sink, false).await?;
+                    self.flush(sink).await?;
+                    sink.publish(Round::Interval).await?;
+                }
+            }
+        };
+        let (group, rxs): (Vec<Parent>, Vec<_>) = std::mem::take(&mut self.pending).into_iter().unzip();
+        let heads: Vec<(Pos, Key, Row)> =
+            group.iter().map(|p| (p.head.pos.clone(), p.head.call, p.head.at)).collect();
+        let (parents, limit) = (self.parents.clone(), self.limit.clone());
+        let task = self.tasks.spawn(async move {
+            let done = crate::parents::group(&parents, group, &limit).await;
+            drop(permit);
+            done
+        });
+        for ((pos, call, at), rx) in heads.into_iter().zip(rxs) {
+            self.open.push_back(Open { pos, call, at, rx, task: task.clone(), chunks: vec![] });
         }
         Ok(())
     }
@@ -292,32 +344,13 @@ impl Driver for Expand {
                 if self.reuse.stale(sink, self.output, &head.pos).await? {
                     sink.downstream(Msg::Void(vec![PosRange::children(head.pos.clone())])).await;
                 }
-                let permit = loop {
-                    let wake = tokio::select! {
-                        p = self.permits.clone().acquire_owned() => Wake::Slot(p.expect("the permits never close")),
-                        out = next(&mut self.open) => Wake::Out(out),
-                        _ = sink.due() => Wake::Due,
-                    };
-                    match wake {
-                        Wake::Slot(p) => break p,
-                        Wake::Out(out) => self.take(out, sink).await?,
-                        Wake::Due => {
-                            self.drain(sink, false).await?;
-                            self.flush(sink).await?;
-                            sink.publish(Round::Interval).await?;
-                        }
-                    }
-                };
                 let (tx, rx) = mpsc::channel(AHEAD);
-                let (pos, call, at, parents) = (head.pos.clone(), head.call, head.at, self.parents.clone());
-                let tx = crate::parents::Tx(tx, self.wake.clone());
-                let task = self.tasks.spawn(async move {
-                    let done = crate::parents::parent(&parents, row, head, &tx).await;
-                    drop(permit);
-                    done
-                });
-                self.open.push_back(Open { pos, call, at, rx, task, chunks: vec![] });
+                self.pending.push((Parent::new(row, head, crate::parents::Tx(tx, self.wake.clone())), rx));
+                if self.pending.len() >= self.per_call() {
+                    self.launch(sink).await?;
+                }
             }
+            self.launch(sink).await?;
             self.drain(sink, false).await
         })
     }

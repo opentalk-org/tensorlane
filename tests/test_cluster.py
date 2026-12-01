@@ -225,7 +225,10 @@ def test_fg_nodes_show_leases_and_generations(p):
     job = p.run(t.y)
 
     def leases():
-        return [lease for r in rows(p, "SELECT leases FROM fg.nodes") for lease in r["leases"] or []]
+        held = []
+        for r in rows(p, "SELECT leases FROM fg.nodes"):
+            held += r["leases"] or []
+        return held
 
     held = wait_until(leases, deadline=30)
     assert {lease["job"] for lease in held} == {job.id}

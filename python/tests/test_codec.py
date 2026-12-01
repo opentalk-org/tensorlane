@@ -152,6 +152,14 @@ def test_value_keys_match_golden_vectors_shared_with_rust():
             assert [k.hex() for k in value_keys(pa.record_batch({"v": col.slice(1)}))] == line["keys"][1:]
 
 
+def test_numbers_of_several_kinds_widen_by_the_rules():
+    got = codec.encode({"f": [1, np.float64(2)], "i": [1, np.int32(2)], "l": [[1, 0.5], [np.float64(1)]]})
+    assert [f.type for f in got.schema] == [pa.float64(), pa.int64(), pa.list_(pa.float64())]
+    assert codec.decode(got)[0] == {"f": 1.0, "i": 1, "l": [1.0, 0.5]}
+    with pytest.raises(TypeError, match="int in v: bool came first"):
+        codec.encode({"v": [True, 1]})
+
+
 UNSUPPORTED = [
     ({"v": [object()]}, "object in v"),
     ({"v": [{"a": [1, {2, 3}]}]}, "set in v"),

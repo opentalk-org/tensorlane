@@ -20,7 +20,7 @@ fn stall_detected_after_60_s_without_a_commit() {
         meter: &m,
         stalled: true,
     };
-    let rows = rows(clock.now(), &[p]);
+    let rows = status_rows(clock.now(), &[p]);
     let status = rows.column_by_name("status").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
     assert_eq!(status.value(0), "STALL DETECTED");
 }
@@ -56,7 +56,7 @@ fn progress_has_the_contract_columns_and_pending_adds_up() {
         stalled: false,
     };
     let rows = rows(clock.now(), &[p]);
-    let names: Vec<_> = rows.schema().fields().iter().take(8).map(|f| f.name().clone()).collect();
+    let names: Vec<_> = rows.schema().fields().iter().map(|f| f.name().clone()).collect();
     assert_eq!(names, ["op", "rows_in", "done", "cached", "pending", "failed", "throughput", "workers"]);
     let int =
         |c: &str| rows.column_by_name(c).unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(0);

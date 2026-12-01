@@ -100,12 +100,11 @@ fn edits_path(round: u64) -> Path {
     Path::from(format!("_catalog/edits/{round:020}.json"))
 }
 
-/// Records catalog `edits`, applied already, as round `round` of the edit log, then raises the
-/// catalog's high-water past it: recovery replays only the objects a snapshot does not cover.
-pub async fn log(store: &Store, cat: &Catalog, round: u64, edits: &[(TableId, CatalogEdit)]) -> Result<()> {
+/// Writes `edits` as round `round` of the edit log; the commit that applies them (or a later
+/// one, for edits applied already) names it in `RoundRecord::logged`.
+pub async fn log(store: &Store, round: u64, edits: &[(TableId, CatalogEdit)]) -> Result<()> {
     let body = serde_json::to_vec(edits).map_err(|e| Error::Invalid(format!("edit log: {e}")))?;
-    store.put(&edits_path(round), Bytes::from(body)).await?;
-    raise(cat, "edits", round + 1).await
+    store.put(&edits_path(round), Bytes::from(body)).await
 }
 
 /// The edit log from round `from` on, in order.
@@ -139,12 +138,13 @@ pub(crate) async fn counter(cat: &Catalog, name: &str) -> Result<u64> {
     Ok(next.map_or(1, |n| n.0 as u64))
 }
 
+pub(crate) const RAISE: &str = "INSERT INTO counters (name, next) VALUES ($1, $2) ON CONFLICT (name)
+    DO UPDATE SET next = CASE WHEN counters.next < excluded.next THEN excluded.next ELSE counters.next END";
+
 /// Raises counter `name` of `cat` to `next`, never lowering it.
 pub(crate) async fn raise(cat: &Catalog, name: &str, next: u64) -> Result<()> {
-    let sql = "INSERT INTO counters (name, next) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE
-        SET next = CASE WHEN counters.next < excluded.next THEN excluded.next ELSE counters.next END";
     let next = i64::try_from(next).map_err(|_| Error::Invalid(format!("counter {name}: {next}")))?;
-    on!(cat, p => query(sql).bind(name).bind(next).execute(p).await.map(drop)).ctx("catalog")
+    on!(cat, p => query(RAISE).bind(name).bind(next).execute(p).await.map(drop)).ctx("catalog")
 }
 
 /// Restores the head's snapshot into `dir` and checks it; `None` when the store has none.

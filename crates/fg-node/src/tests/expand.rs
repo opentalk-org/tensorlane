@@ -38,33 +38,37 @@ fn one_to_n_retry_reconciles_from_first_mismatch() {
     assert_eq!(mismatch(&sent, &[k(3), k(4)], 2), None, "a later chunk compares from its first child");
 }
 
-/// A worker yielding `x × scale` records `{v: i}` per parent in batches of `per`; it fails a
-/// parent's first attempt after one batch when `x` is 2.
-async fn expander(per: usize, scale: usize) -> Link {
+/// A worker yielding `x × scale` records `{v: i}` per parent (row of a call) in batches of `per`;
+/// it fails a parent's first attempt after one batch when `x` is 2. Counts its calls.
+async fn expander(per: usize, scale: usize) -> (Link, Arc<std::sync::atomic::AtomicUsize>) {
     let (node, w) = pair(Carrier::Mem(Faults::default())).await.unwrap();
     let tried = Arc::new(std::sync::Mutex::new(0));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
     tokio::spawn(async move {
         while let Some(s) = w.accept().await {
-            let tried = tried.clone();
+            let (tried, calls) = (tried.clone(), Arc::clone(&counted));
             tokio::spawn(async move {
                 let Ok(Some(Msg::Call(c))) = s.recv().await else { return };
-                let x = c.args.column(0).as_primitive::<arrow_array::types::Int64Type>().value(0) as usize;
-                for (i, start) in (0..x * scale).step_by(per).enumerate() {
-                    if x == 2 && i == 1 && std::mem::replace(&mut *tried.lock().unwrap(), 1) == 0 {
-                        let (type_name, message, traceback) = ("E".into(), "".into(), "".into());
-                        return drop(s.send(Msg::Error { type_name, message, traceback }).await);
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let xs = c.args.column(0).as_primitive::<arrow_array::types::Int64Type>().values().to_vec();
+                for (row, x) in xs.into_iter().enumerate().map(|(r, x)| (r as u32, x as usize)) {
+                    for (i, start) in (0..x * scale).step_by(per).enumerate() {
+                        if x == 2 && i == 1 && std::mem::replace(&mut *tried.lock().unwrap(), 1) == 0 {
+                            let (type_name, message, traceback) = ("E".into(), "".into(), "".into());
+                            return drop(s.send(Msg::Error { type_name, message, traceback }).await);
+                        }
+                        let end = (start + per).min(x * scale) as i64;
+                        let v: ArrayRef = Arc::new(Int64Array::from_iter_values(start as i64..end));
+                        let body = RecordBatch::try_from_iter([("v", v)]).unwrap();
+                        s.send(Msg::Yield(Yield { row, read: vec![], body })).await.unwrap();
                     }
-                    let v: ArrayRef = Arc::new(Int64Array::from_iter_values(
-                        start as i64..(start + per).min(x * scale) as i64,
-                    ));
-                    let body = RecordBatch::try_from_iter([("v", v)]).unwrap();
-                    s.send(Msg::Yield(Yield { row: 0, read: vec![], body })).await.unwrap();
                 }
                 drop(s.send(Msg::Mark(Mark::End)).await);
             });
         }
     });
-    node
+    (node, calls)
 }
 
 /// A sink publishing to a fake coordinator link, and its downstream edge.
@@ -125,8 +129,12 @@ async fn parents_stream_chunks_in_order_and_a_retry_rewrites_nothing_it_sent() {
         over: TableId(1),
         rank: None,
     };
-    let drivers: Vec<Box<dyn Driver>> =
-        vec![Box::new(Expand::new(spec, (Slots::over(vec![expander(1100, 1000).await]), 8), None, fresh()))];
+    let drivers: Vec<Box<dyn Driver>> = vec![Box::new(Expand::new(
+        spec,
+        (Slots::over(vec![expander(1100, 1000).await.0]), 8),
+        None,
+        fresh(),
+    ))];
     let ((sink, coordinator, mut downstream, (outbox, _node)), (events, feed)) =
         (sink(store()).await, mpsc::channel(8));
     let rows = Msg::Rows { batch: input, file: FileId(5) };
@@ -189,7 +197,7 @@ async fn small_parents_share_one_fragment_and_each_is_done_after_it_lands() {
     let (op, params, id_field) = (st.op, st.params, "id".into());
     let spec =
         Spec { name: "_o".into(), op, params, constants: vec![], id_field, over: TableId(1), rank: None };
-    let expand = Expand::new(spec, (Slots::over(vec![expander(1100, 1).await]), 8), None, fresh());
+    let expand = Expand::new(spec, (Slots::over(vec![expander(1100, 1).await.0]), 8), None, fresh());
     let ((sink, coordinator, mut downstream, (outbox, _node)), (events, feed)) =
         (sink(store()).await, mpsc::channel(8));
     events
@@ -210,4 +218,53 @@ async fn small_parents_share_one_fragment_and_each_is_done_after_it_lands() {
     let Some(Msg::Rows { batch, .. }) = downstream.recv().await else { panic!("rows downstream") };
     let pos = Pos::from_arrow(batch.column_by_name("_pos").unwrap().as_list::<i32>()).unwrap();
     assert!(pos.len() == 55 && pos.is_sorted(), "in _pos order, at their offsets in the fragment");
+}
+
+#[tokio::test]
+async fn many_parents_share_calls_and_each_keeps_its_children_order_and_retry() {
+    // 400 small parents; parent 2 fails its first attempt after one child.
+    let n = 400;
+    let (st, input) = crate::cell::tests::rows(&(1..=n).map(|x| (5, x as u32, x % 3)).collect::<Vec<_>>());
+    let (mut op, params, id_field) = (st.op, st.params, "id".into());
+    op.exec.retries = 2;
+    let spec =
+        Spec { name: "_o".into(), op, params, constants: vec![], id_field, over: TableId(1), rank: None };
+    let (worker, calls) = expander(1, 1).await;
+    let expand = Expand::new(spec, (Slots::over(vec![worker]), 8), None, fresh());
+    let ((sink, coordinator, mut downstream, (outbox, _node)), (events, feed)) =
+        (sink(store()).await, mpsc::channel(8));
+    let rows = Msg::Rows { batch: input, file: FileId(5) };
+    events.send(Ok(Event { table: TableId(1), msg: rows })).await.unwrap();
+    drop(events);
+    let drivers: Vec<Box<dyn Driver>> = vec![Box::new(expand)];
+    tokio::spawn(async move { drive(drivers, feed, sink, (&outbox, Duration::from_secs(5))).await });
+    let (s, mut done, mut voids) = (coordinator.accept().await.unwrap(), vec![], 0);
+    while done.len() < n as usize {
+        if let Some(Msg::Part(p)) = s.recv().await.unwrap() {
+            voids += p.voids.len();
+            done.extend(p.parents.iter().filter_map(|p| match p.status {
+                ParentStatus::Done(c) => Some((p.parent.row, c)),
+                _ => None,
+            }));
+        }
+    }
+    let want: Vec<(u32, u64)> = (1..=n).map(|x| (x as u32, (x % 3) as u64)).collect();
+    done.sort();
+    assert!(done == want, "each parent is done once with all its children");
+    assert_eq!(voids, 0, "the retry matched what the failed attempt sent");
+    let mut pos = vec![];
+    while let Ok(Some(Msg::Rows { batch, .. })) =
+        tokio::time::timeout(Duration::from_millis(200), downstream.recv()).await
+    {
+        pos.extend(Pos::from_arrow(batch.column_by_name("_pos").unwrap().as_list::<i32>()).unwrap());
+    }
+    eprintln!(
+        "TRACE len {} want {} sorted {}",
+        pos.len(),
+        want.iter().map(|w| w.1 as usize).sum::<usize>(),
+        pos.is_sorted()
+    );
+    assert!(pos.len() == want.iter().map(|w| w.1 as usize).sum::<usize>() && pos.is_sorted());
+    let calls = calls.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(calls <= n as usize / 8, "{calls} calls for {n} quick parents");
 }

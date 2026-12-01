@@ -137,8 +137,8 @@ def test_data_port_answers_an_unauthenticated_peer_with_an_error_only(cluster):
         [[(_, name)]] = [f for f in tls.getpeercert()["subject"] if f[0][0] == "commonName"]
     cluster.token()  # the cluster now needs tokens
     env = cluster.env("node-z", FG_STORE=cluster.store, FG_TOKEN=name)
-    joined = subprocess.run([FG, "node", "--connect", cluster.nodes], env=env, capture_output=True, text=True,
-                            timeout=30, check=False)  # fmt: skip
+    argv = [FG, "node", "--connect", cluster.nodes]
+    joined = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=30, check=False)
     assert joined.returncode != 0 and "permission denied" in joined.stderr, joined.stderr
 
 

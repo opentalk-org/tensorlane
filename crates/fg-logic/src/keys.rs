@@ -32,9 +32,13 @@ pub fn op_key(code: &[u8], lock: &[u8], shape: &[u8]) -> Key {
     Key::derive(Domain::Op, &[code, lock, shape])
 }
 
-/// The identity of a recipe, its coverage and its cell runs: an op key under its constants.
-pub fn recipe_key(op_key: &Key, constants: &[u8]) -> Key {
-    Key::derive(Domain::Recipe, &[&op_key.0, constants])
+/// The identity of a recipe, its coverage and its cell runs: an op key under its constants and its
+/// argument binding (`ir::binding`; empty for a call that reads no column or value).
+pub fn recipe_key(op_key: &Key, constants: &[u8], binding: &[u8]) -> Key {
+    match binding.is_empty() {
+        true => Key::derive(Domain::Recipe, &[&op_key.0, constants]),
+        false => Key::derive(Domain::Recipe, &[&op_key.0, constants, binding]),
+    }
 }
 
 /// A stream parameter's key: the table, and the column or empty (K19).

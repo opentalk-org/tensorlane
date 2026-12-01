@@ -145,3 +145,16 @@ def test_same_code_and_lock_give_one_key_across_clients(p, reopen, tmp_path):
     assert run_script(script, project, env={"PYTHONPATH": str(extra)}).split() == ["succeeded"]
     assert len(set(column(p, "SELECT op_key FROM fg.ops WHERE name = 'double'"))) == 1
     assert len(log.read_text().splitlines()) == 4
+
+
+def plus_ten(v: int) -> int:
+    return v + 10
+
+
+def test_rebinding_a_column_to_other_arguments_recomputes_it(p):
+    t = p.table("t", [{"id": "a", "x": 1, "y": 5}])
+    t["a"] = fg.op(plus_ten)(t.x)
+    assert p.run(t.a).wait(30).status == "succeeded"
+    t["a"] = fg.op(plus_ten)(t.y)  # the same op and constants, another argument column
+    assert p.run(t.a).wait(30).status == "succeeded"
+    assert p.get(t.a) == [15]

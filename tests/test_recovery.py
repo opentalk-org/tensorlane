@@ -197,9 +197,9 @@ def test_compaction_keeps_hits_order_and_coverage(cluster, tmp_path):
     t.delete("5")
     t["y"] = fg.op(logged)(t.x, str(log))
     assert p.run(t.y).wait(60).status == "succeeded"
-    versions = "fg.versions WHERE table_name = 't'"
-    before, order, calls = count(p, versions), rows(p, "SELECT _id, y FROM t ORDER BY _pos"), log.read_text()
-    wait_until(lambda: count(p, versions) > before, deadline=60)  # with no edit or run since: a compaction
+    order, calls = rows(p, "SELECT _id, y FROM t ORDER BY _pos"), log.read_text()
+    # The 8th small fragment brings a compaction, a `compact t` job (before or after the run).
+    wait_until(lambda: count(p, "fg.jobs WHERE name = 'compact t' AND status = 'succeeded'") > 0, deadline=60)
     assert rows(p, "SELECT _id, y FROM t ORDER BY _pos") == order, "order and values survive compaction"
     assert {"_id": "5", "y": 10} not in order and count(p, "t WHERE _id = '5'") == 0, (
         "a deleted row stays deleted"
@@ -207,7 +207,9 @@ def test_compaction_keeps_hits_order_and_coverage(cluster, tmp_path):
     rerun = p.run(t.y).wait(60)
     assert rerun.status == "succeeded" and log.read_text() == calls, "every cell hits through the new files"
     read = rows(p, f"SELECT \"read\" FROM fg.edges WHERE job = '{rerun.id}' AND op IS NOT NULL")
-    assert {r["read"] for r in read} == {0}, "the rerun reads nothing"
+    assert {r["read"] for r in read} <= {0}, (
+        "the rerun reads nothing (a run with every cell a hit has no edges)"
+    )
     assert count(p, "t WHERE y IS NULL") == 0, "coverage is remapped to the new fragments"
 
 
@@ -220,9 +222,14 @@ def test_index_serves_lookups_and_keeps_the_cache(cluster, tmp_path):
     p.table("t", index=["x", "y"])  # placement: the same definitions
     assert p.run(t.y).wait(60).status == "succeeded"
     assert log.read_text() == calls, "index= is placement: it keeps every cache key"
+
+    # Old rows are indexed with nothing else to do: a `compact t` job builds their runs.
+    def plan(where: str) -> str:
+        return str(rows(p, f"EXPLAIN ANALYZE SELECT _id FROM t WHERE {where}"))
+
+    wait_until(lambda: all("output_rows=2.00 K" not in plan(w) for w in ("x = 7", "y = 14")), deadline=60)
     for where, n in [("x = 7", 1), ("x IN (3, 1500)", 2), ("y BETWEEN 10 AND 18", 5)]:
         assert count(p, f"t WHERE {where}") == n, where
-        plan = str(rows(p, f"EXPLAIN ANALYZE SELECT _id FROM t WHERE {where}"))
-        assert "output_rows=2.00 K" not in plan, f"{where} reads index pages, not all 2,000 rows: {plan}"
+        assert "output_rows=2.00 K" not in plan(where), f"{where} reads index pages, not all 2,000 rows"
     with pytest.raises(Exception, match="nope"):
         p.table("u", numbers(0, 3), index=["nope"])  # fails at definition, before any work

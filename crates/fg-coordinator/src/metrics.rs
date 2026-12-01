@@ -8,7 +8,8 @@
 //! - A table with work in flight and no commit for `STALL` is stalled (`STALL DETECTED`); an idle
 //!   one never is.
 //! - `Job.progress` (execution.md) comes first: op, rows_in, done, cached, pending, failed,
-//!   throughput, workers; an ended job keeps its final rows among the last `ENDED` jobs.
+//!   throughput, workers; an ended job keeps its final rows among the last `ENDED` jobs. `fg status`
+//!   rows (`status_rows`) carry the total, rates, ETA and stall status.
 
 use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, UInt64Array};
 use fg_model::ids::JobId;
@@ -78,13 +79,11 @@ pub struct Progress<'a> {
     pub stalled: bool,
 }
 
-/// `Job.progress` and `fg progress` rows: the contract columns, then total, rates, ETA, status.
+/// `Job.progress` rows (execution.md): op, rows_in, done, cached, pending, failed, throughput,
+/// workers.
 pub fn rows(now: Duration, progress: &[Progress]) -> RecordBatch {
     let col = |f: &dyn Fn(&Progress) -> Option<f64>| -> ArrayRef {
         Arc::new(progress.iter().map(f).collect::<Float64Array>())
-    };
-    let n = |f: &dyn Fn(&Progress) -> Option<u64>| -> ArrayRef {
-        Arc::new(progress.iter().map(f).collect::<UInt64Array>())
     };
     let i = |f: &dyn Fn(&Progress) -> u64| -> ArrayRef {
         Arc::new(progress.iter().map(|p| f(p) as i64).collect::<Int64Array>())
@@ -95,7 +94,6 @@ pub fn rows(now: Duration, progress: &[Progress]) -> RecordBatch {
     let seen = |p: &Progress| p.done + p.cached + p.failed;
     let rows_in = |p: &Progress| p.total.unwrap_or(0).max(seen(p));
     let secs = now.as_secs_f64();
-    let (m5, m15) = (Duration::from_secs(300), Duration::from_secs(900));
     RecordBatch::try_from_iter([
         ("op", text(&|p| p.op.to_owned())),
         ("rows_in", i(&rows_in)),
@@ -105,6 +103,24 @@ pub fn rows(now: Duration, progress: &[Progress]) -> RecordBatch {
         ("failed", i(&|p| p.failed)),
         ("throughput", col(&|p| Some(if secs > 0.0 { p.done as f64 / secs } else { 0.0 }))),
         ("workers", i(&|p| p.workers)),
+    ])
+    .expect("progress columns agree")
+}
+
+/// `fg status` rows: op, the known total, the 5- and 15-minute rates, the measured ETA and status.
+pub fn status_rows(now: Duration, progress: &[Progress]) -> RecordBatch {
+    let col = |f: &dyn Fn(&Progress) -> Option<f64>| -> ArrayRef {
+        Arc::new(progress.iter().map(f).collect::<Float64Array>())
+    };
+    let n = |f: &dyn Fn(&Progress) -> Option<u64>| -> ArrayRef {
+        Arc::new(progress.iter().map(f).collect::<UInt64Array>())
+    };
+    let text = |f: &dyn Fn(&Progress) -> String| -> ArrayRef {
+        Arc::new(progress.iter().map(f).map(Some).collect::<StringArray>())
+    };
+    let (m5, m15) = (Duration::from_secs(300), Duration::from_secs(900));
+    RecordBatch::try_from_iter([
+        ("op", text(&|p| p.op.to_owned())),
         ("total", n(&|p| p.total)),
         ("rate_5m", col(&|p| Some(p.meter.rate(now, m5)))),
         ("rate_15m", col(&|p| Some(p.meter.rate(now, m15)))),
@@ -114,8 +130,10 @@ pub fn rows(now: Duration, progress: &[Progress]) -> RecordBatch {
     .expect("progress columns agree")
 }
 
-/// The progress rows of `run`, whose job holds `workers` live worker processes.
-pub(crate) fn of_run(run: &crate::Run, workers: u64) -> RecordBatch {
+type Rows = fn(Duration, &[Progress]) -> RecordBatch;
+
+/// The `to` rows (`rows` or `status_rows`) of `run`, whose job holds `workers` live processes.
+pub(crate) fn of_run(run: &crate::Run, workers: u64, to: Rows) -> RecordBatch {
     let (now, idle) = (run.since.elapsed(), Meter::default());
     let ops = run.ops.iter().map(|(column, op)| {
         let count = run.counts.get(column).copied().unwrap_or_default();
@@ -124,7 +142,7 @@ pub(crate) fn of_run(run: &crate::Run, workers: u64) -> RecordBatch {
         let (done, cached, failed) = (count.done, count.cached, count.failed);
         Progress { op, done, cached, failed, total: None, workers, meter, stalled }
     });
-    rows(now, &ops.collect::<Vec<_>>())
+    to(now, &ops.collect::<Vec<_>>())
 }
 
 impl crate::Shared {
@@ -135,14 +153,22 @@ impl crate::Shared {
         }
         let workers = self.workers_of(job);
         match self.runs.lock().unwrap().get(&job) {
-            Some(run) => of_run(run, workers),
+            Some(run) => of_run(run, workers, rows),
             None => rows(Duration::ZERO, &[]),
+        }
+    }
+
+    /// `fg status` rows of a running job (rates, ETA, stall), none once it ended.
+    pub(crate) fn status_rows(&self, job: JobId) -> RecordBatch {
+        match self.runs.lock().unwrap().get(&job) {
+            Some(run) => of_run(run, 0, status_rows),
+            None => status_rows(Duration::ZERO, &[]),
         }
     }
 
     /// Keeps `run`'s final rows among the last `ENDED` jobs.
     pub(crate) fn keep_final(&self, job: JobId, run: &crate::Run) {
-        let last = of_run(run, self.workers_of(job));
+        let last = of_run(run, self.workers_of(job), rows);
         let mut ended = self.ended.lock().unwrap();
         if ended.len() == ENDED {
             ended.pop_front();

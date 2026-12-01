@@ -144,8 +144,7 @@ impl<'a> Slots<'a> {
         Slots::of(workers.into_iter().map(|w| Slot::new(None, Some(w))), Some(start))
     }
 
-    /// Slots over worker links with no process, such as test fakes.
-    #[cfg(test)]
+    /// Slots over worker links with no process: test fakes, and `drivers::refusing`.
     pub(crate) fn over(links: Vec<Link>) -> Slots<'a> {
         Slots::of(links.into_iter().map(|l| Slot::new(Some(Arc::new(l)), None)), None)
     }

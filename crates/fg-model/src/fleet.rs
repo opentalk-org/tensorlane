@@ -31,7 +31,7 @@ pub struct Op {
     pub defined: Time,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
 pub struct Keep {
     pub op_key: Key,
     pub kept_key: Key,
@@ -39,7 +39,7 @@ pub struct Keep {
 }
 
 /// `rank` is unique per table and never reused.
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
 pub struct Writer {
     pub table_id: TableId,
     pub name: String,

@@ -102,7 +102,7 @@ async fn connect_by_url_over_tls() {
 }
 
 #[tokio::test]
-async fn a_table_version_this_store_does_not_hold_opens_with_one_get_once() {
+async fn a_table_version_opens_with_one_get_once_or_none_when_carried() {
     let s = TempStore::default();
     let catalog =
         crate::catalog::Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
@@ -120,4 +120,10 @@ async fn a_table_version_this_store_does_not_hold_opens_with_one_get_once() {
     assert_eq!(log, [(Op::Get, format!("tables/{}/_versions/{}.manifest", t.0, u64::MAX - 1))]);
     node.dataset(t, 1).await.unwrap();
     assert!(s.faults.take_requests().is_empty(), "a manifest is read once per store");
+    let carried = crate::lancefile::manifest_files(&node, &[(t, 1)]).await;
+    let other = (store(&s), s.faults.take_requests()).0;
+    crate::lancefile::hold_manifests(&other, &carried).await.unwrap();
+    assert_eq!(other.dataset(t, 1).await.unwrap().manifest.fragments.len(), 1);
+    let log: Vec<_> = s.faults.take_requests().into_iter().map(|r| (r.op, r.path)).collect();
+    assert!(log.is_empty(), "a lease's manifest files open their versions: {log:?}");
 }

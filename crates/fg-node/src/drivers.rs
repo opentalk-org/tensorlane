@@ -344,18 +344,38 @@ impl Driver for Writer {
     }
 }
 
-/// `n` worker slots of `op` under the lease's env; a class op's calls run on its `Init`.
+/// `n` worker slots of `op` under the lease's env; a class op's calls run on its `Init`. An op
+/// this host's policy refuses gets slots that fail each call, so only its rows fail.
 pub(crate) async fn slots(
     node: &Node,
     lease: &Lease,
     op: &fg_logic::ir::OpSpec,
     n: usize,
 ) -> Result<crate::procs::Slots<'static>> {
+    if let Err(refused) = node.host.guard.admit(&op.name, &op.op_key) {
+        return refusing(refused.to_string()).await;
+    }
     let slots = node.worker_slots(lease, op, n).await?;
     if let Some(init) = crate::stamp::init(op)? {
         slots.instance(init.instance, init);
     }
     Ok(slots)
+}
+
+/// Slots with no process whose calls fail as `PermissionDenied: why`.
+async fn refusing(why: String) -> Result<crate::procs::Slots<'static>> {
+    let (slot, worker) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await?;
+    tokio::spawn(async move {
+        while let Some(call) = worker.accept().await {
+            let message = why.clone();
+            tokio::spawn(async move {
+                drop(call.recv().await);
+                let (type_name, traceback) = ("PermissionDenied".into(), String::new());
+                drop(call.send(Msg::Error { type_name, message, traceback }).await);
+            });
+        }
+    });
+    Ok(crate::procs::Slots::over(vec![slot]))
 }
 
 /// The environment of a `count=N` rank (core-model §4): `RANK`, `WORLD_SIZE`, `LOCAL_RANK` (ranks

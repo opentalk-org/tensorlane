@@ -11,7 +11,8 @@
 //! while a live SQLite or Postgres catalog keeps them. Also not recovered: chains, links, values
 //! and packs of lost rounds. Catalog changes are replayed: each manifest holds its round's edits
 //! of its table (`fg.catalog`: table rows on create, rename and drop, recipes, ops, removed and
-//! renamed columns), applied with the round's adoption, in round order. A table without them is
+//! renamed columns, project rows), and the edit log (`snapshot::log`) holds those no round
+//! carried, numbered among the rounds; all apply in round order. A table without them is
 //! orphaned, its id never reused. Files adopted from manifests carry no op key, coverage or
 //! key-map tail until compaction.
 
@@ -55,8 +56,6 @@ pub enum CatalogEdit {
     Store(fg_model::fleet::StoreRow),
     /// A client pack (blobs) or a pack of a table.
     Pack(fg_model::fleet::Pack),
-    Keep(fg_model::fleet::Keep),
-    Writer(fg_model::fleet::Writer),
     /// Column `old` renamed in recipes, coverage and cell runs.
     RenameColumn {
         old: String,
@@ -79,8 +78,6 @@ macro_rules! apply_edits {
                 E::Secret(r) => Some(bind_values!(upsert::<fg_model::fleet::Secret, _>(), r.values())),
                 E::Store(r) => Some(bind_values!(upsert::<fg_model::fleet::StoreRow, _>(), r.values())),
                 E::Pack(r) => Some(bind_values!(upsert::<fg_model::fleet::Pack, _>(), r.values())),
-                E::Keep(r) => Some(bind_values!(upsert::<fg_model::fleet::Keep, _>(), r.values())),
-                E::Writer(r) => Some(bind_values!(upsert::<fg_model::fleet::Writer, _>(), r.values())),
                 _ => None,
             };
             if let Some(q) = row {
@@ -229,7 +226,8 @@ pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64> {
         crate::snapshot::logged(store, crate::snapshot::counter(cat, "edits").await?).await?
     {
         logged.extend(edits.iter().filter(|e| matches!(e.1, CatalogEdit::Table(_))).map(|e| e.0.0));
-        (raise(&mut seen, "rounds", Some(round)), raise(&mut seen, "edits", Some(round)));
+        raise(&mut seen, "rounds", Some(round));
+        raise(&mut seen, "edits", Some(round));
         rounds.entry(round).or_default().logged = edits;
     }
     let listed = store.lance().inner.list_with_delimiter(Some(&Path::from("tables"))).await.ctx("tables")?;

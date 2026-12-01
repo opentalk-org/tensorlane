@@ -37,8 +37,7 @@ pub(crate) struct NodeRef {
     pub(crate) draining: bool,
     /// No Beat for the lease TTL: its leases were fenced, and it gets none until it beats again.
     pub(crate) silent: bool,
-    /// Whether `fg.nodes` shows it alive: a failed write leaves it unequal to `!silent`, and the
-    /// next beat writes it again.
+    /// Whether `fg.nodes` shows it alive: after a failed write it differs from `!silent` till a beat.
     pub(crate) listed: bool,
     /// The workers `fg.workers` shows: set only once their rows land.
     pub(crate) workers: Vec<fg_model::wire::WorkerState>,
@@ -274,6 +273,7 @@ impl Shared {
         let (g, table) = (lease.generation, lease.table);
         let Ok(tables) = self.catalog.tables().await else { return }; // unsent: the lease expires and is relet
         lease.state.stores = tables.into_iter().filter_map(|t| Some((t.id, t.store?))).collect();
+        lease.state.manifests = fg_store::tables::manifest_files(&self.store, &lease.lance).await;
         let opened = match link.open(&format!("lease/{}", g.0)).await {
             Ok(stream) => stream.send(Msg::Lease(Box::new(lease))).await.map(|_| Arc::new(stream)),
             Err(e) => Err(e),

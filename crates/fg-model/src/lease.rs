@@ -139,6 +139,29 @@ pub struct LeaseState {
     /// link and live in node memory only, never in a store, a record or a key.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<(String, String)>,
+    /// The manifest files of the Lance versions under V the coordinator holds, as Lance writes
+    /// them, so a node opens those versions with no request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manifests: Vec<(TableId, u64, Base64)>,
+}
+
+/// Bytes that cross a link as base64 text in a message's JSON head.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Base64(pub Vec<u8>);
+
+impl Serialize for Base64 {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use base64::Engine;
+        s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for Base64 {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Base64, D::Error> {
+        use base64::Engine;
+        let text = String::deserialize(d)?;
+        base64::engine::general_purpose::STANDARD.decode(text).map(Base64).map_err(serde::de::Error::custom)
+    }
 }
 
 /// A chain's restart point: decide's `From(from)`; `links` are its stored links `k >= from - 1`.

@@ -79,7 +79,7 @@ fn derived_keys_match_golden_vectors() {
         let a: Vec<&str> = i["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
         let n = |s: &str| s.parse::<u64>().unwrap();
         let got = match i["fn"].as_str().unwrap() {
-            "recipe" => recipe_key(&a[0].parse().unwrap(), &hex(&i["args"][1])),
+            "recipe" => recipe_key(&a[0].parse().unwrap(), &hex(&i["args"][1]), &[]),
             "stream" => stream_key(TableId(n(a[0])), Some(a[1]).filter(|c| !c.is_empty())),
             "bucket" => bucket_key(&a[0].parse().unwrap(), n(a[1]) as u32),
             "group" => group_key(&a[0].parse().unwrap(), n(a[1]) as u32),
@@ -97,4 +97,20 @@ fn derived_keys_match_golden_vectors() {
         };
         assert_eq!(got, key(&line["key"]), "{line}");
     }
+}
+
+/// A recipe is the op, its constants and which columns it binds where: `f(t.x)` and `f(t.y)`, or
+/// `f(a=t.x, b=t.y)` and `f(a=t.y, b=t.x)`, are different recipes; cell keys never see the names.
+#[test]
+fn recipe_keys_cover_the_argument_binding() {
+    use crate::ir::{Param, binding};
+    let col = |c: &str| Param::Column { column: c.into(), fields: vec![] };
+    let (op, constants) = (Key([1; 16]), [4u8, 5]);
+    let key = |params: &[Param]| recipe_key(&op, &constants, &binding(params));
+    let x = key(&[col("x")]);
+    assert_ne!(x, key(&[col("y")]));
+    assert_ne!(key(&[col("x"), col("y")]), key(&[col("y"), col("x")]));
+    let field = Param::Column { column: "x".into(), fields: vec!["a".into()] };
+    assert_ne!(x, key(&[field]));
+    assert_eq!(key(&[]), recipe_key(&op, &constants, &[]), "no binding: the golden recipe key");
 }

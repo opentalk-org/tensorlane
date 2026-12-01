@@ -291,6 +291,7 @@ async fn lease(
     notices: broadcast::Receiver<Notice>,
 ) {
     let Ok(Some(Msg::Lease(lease))) = stream.recv().await else { return };
+    drop(fg_store::tables::hold_manifests(&node.store, &lease.state.manifests).await); // else it GETs them
     let generation = lease.generation;
     let (input, events) = mpsc::channel(QUEUE);
     let live = (!lease.inputs.is_empty()).then_some(input);

@@ -248,8 +248,17 @@ async fn every_table_a_lease_writes_reaches_its_followers() {
     let Ok(Ok(Some(Msg::Followers(f)))) = next().await else { panic!("the followers of b, after the lease") };
     assert_eq!((f.table, f.followers.iter().map(|f| f.generation).collect()), (TableId(7), vec![GenId(99)]));
     c.0.grant_group(reader(101)).await;
+    lease(&n).await;
     let Ok(Ok(Some(Msg::Followers(f)))) = next().await else { panic!("a later follower of b") };
     assert_eq!((f.table, f.followers.len()), (TableId(7), 2), "the second table's follower set grew");
+    // With no reader yet, the set comes too, empty: the node's push of `b` waits for it.
+    let mut w = Lease::new(JobId(1), GenId(102), TableId(5), fg_model::wire::Work::Graph(ir.encode()), 0..0);
+    w.heads = vec![("a".into(), TableId(5), None), ("b".into(), TableId(8), None)];
+    c.0.grant_group(vec![w]).await;
+    let (writer, _) = lease(&n).await;
+    let got = tokio::time::timeout(Duration::from_secs(5), writer.recv()).await;
+    let Ok(Ok(Some(Msg::Followers(f)))) = got else { panic!("an empty set for b: {got:?}") };
+    assert_eq!((f.table, f.followers.len()), (TableId(8), 0));
 }
 
 #[tokio::test]

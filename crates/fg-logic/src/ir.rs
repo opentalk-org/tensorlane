@@ -116,6 +116,27 @@ impl Param {
     }
 }
 
+/// Which columns and values a call binds where, as bytes for `keys::recipe_key`: each leaf of
+/// `params` (in name order), with its field path.
+pub fn binding<'a>(params: impl IntoIterator<Item = &'a Param>) -> Vec<u8> {
+    let mut leaves = vec![];
+    params.into_iter().for_each(|p| p.leaves(&mut leaves));
+    let mut out = vec![];
+    for leaf in leaves {
+        let (kind, name, fields) = match leaf {
+            Param::Column { column, fields } => ("c", column, fields),
+            Param::Value { value, fields } => ("v", value, fields),
+            _ => continue,
+        };
+        for part in [kind, name.as_str()].into_iter().chain(fields.iter().map(String::as_str)) {
+            out.extend((part.len() as u32).to_le_bytes());
+            out.extend(part.as_bytes());
+        }
+        out.push(0xff);
+    }
+    out
+}
+
 /// An unstored column is an unnamed prerequisite: it runs inside its consumers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Store {

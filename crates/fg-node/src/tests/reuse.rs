@@ -23,7 +23,8 @@ fn lease(recipe: Key) -> Lease {
 #[test]
 fn covered_parents_keep_their_children_but_refreshed_ones() {
     let s = spec();
-    let mine = fg_logic::keys::recipe_key(&s.op.op_key, &[]);
+    let binding = fg_logic::ir::binding(s.params.iter().map(|p| &p.1));
+    let mine = fg_logic::keys::recipe_key(&s.op.op_key, &[], &binding);
     let mut reuse = Reuse::of(&lease(mine), &s);
     assert!(reuse.skip(FileId(5), "a"), "an expanded fragment's parent is not called");
     assert!(!reuse.skip(FileId(6), "b"), "a new fragment's is");
@@ -41,7 +42,7 @@ fn covered_parents_keep_their_children_but_refreshed_ones() {
     sliced.options.slice = vec![(s.op.op_key, vec!["a".into()])];
     let mut sliced = Reuse::of(&sliced, &s);
     assert!(!sliced.skip(FileId(5), "a") && sliced.skip(FileId(5), "b"), "a sliced refresh calls its ids");
-    let mut kept = lease(fg_logic::keys::recipe_key(&Key([3; 16]), &[]));
+    let mut kept = lease(fg_logic::keys::recipe_key(&Key([3; 16]), &[], &binding));
     kept.state.keeps = vec![(s.op.op_key, vec![Key([3; 16])])];
     assert!(Reuse::of(&kept, &s).skip(FileId(5), "a"), "keep= accepts the kept key's expansion");
 }

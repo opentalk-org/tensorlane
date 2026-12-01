@@ -207,8 +207,6 @@ def test_node_prefetches_blobs_of_rows_ahead(p, tmp_path):
     t["o"] = fg.op(opened)(t.f)
     job = p.run(t.o)
     assert job.wait(60).status == "succeeded"
-    calls = p.sql(
-        f"SELECT sum(blob_s) AS b, sum(worker_s) AS w FROM fg.calls WHERE job = '{job.id}'"
-    ).to_pylist()
-    wait_until(lambda: calls[0]["w"] is not None)
-    assert calls[0]["b"] is not None and calls[0]["b"] < calls[0]["w"]
+    query = f"SELECT sum(blob_s) AS b, sum(worker_s) AS w FROM fg.calls WHERE job = '{job.id}'"
+    [calls] = wait_until(lambda: [r for r in p.sql(query).to_pylist() if r["w"] is not None])
+    assert calls["b"] is not None and calls["b"] < calls["w"], calls

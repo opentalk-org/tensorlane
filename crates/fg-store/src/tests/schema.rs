@@ -18,6 +18,11 @@ fn widening_rules() {
         (Null, a.clone(), a.clone()),
         (a.clone(), ab.clone(), ab),
         (st(&[("a", Int32)]), st(&[("a", Float64)]), st(&[("a", Float64)])),
+        (
+            List(Arc::new(Field::new("item", Int64, true))),
+            List(Arc::new(Field::new("item", Float64, true))),
+            List(Arc::new(Field::new("item", Float64, true))),
+        ),
     ];
     for (a, b, want) in ok {
         assert_eq!(widen("x", &a, &b).unwrap(), want, "{a} + {b}");
@@ -26,6 +31,11 @@ fn widening_rules() {
     assert!(conflict.contains("column x") && conflict.contains("Utf8"), "{conflict}");
     let nested = widen("x", &st(&[("a", Utf8)]), &a).unwrap_err().to_string();
     assert!(nested.contains("x.a"), "{nested}");
+
+    // Cells written as ints in one call and floats in another read as floats, in pick order.
+    let (ints, floats) = (Int64Array::from(vec![1, 2]), arrow_array::Float64Array::from(vec![0.5]));
+    let picked = interleave("x", &[&ints, &floats], &[(1, 0), (0, 1)], None).unwrap();
+    assert_eq!(picked.as_primitive::<Float64Type>().values(), &[0.5, 2.0]);
 
     // A struct field added later reads null before it existed.
     let values = Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef;

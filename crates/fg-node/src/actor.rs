@@ -161,7 +161,7 @@ impl Actor {
         };
         let (mut attempt, started) = (1, crate::records::micros());
         let (reply, state) = loop {
-            match self.attempt(seq, &method, &args).await {
+            match flushing(self.attempt(seq, &method, &args), sink).await? {
                 Ok((Err(_), _)) if attempt < self.op.exec.retries => attempt += 1,
                 Ok(reply) => break reply,
                 Err(_) => {
@@ -325,6 +325,18 @@ impl Actor {
     pub fn cancel(&mut self) {
         self.stream = None;
         self.session.cancel();
+    }
+}
+
+/// `call` to its end; meanwhile the sink publishes its rows at each commit interval, so the log
+/// rows of answered calls commit while a long call runs.
+async fn flushing<T>(call: impl Future<Output = T>, sink: &mut dyn Sink) -> Result<T> {
+    tokio::pin!(call);
+    loop {
+        tokio::select! {
+            out = &mut call => return Ok(out),
+            () = sink.due() => sink.flush().await?,
+        }
     }
 }
 

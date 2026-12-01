@@ -2,24 +2,16 @@
 //! parents share.
 
 use crate::batcher::{self, Failure, Fault, Policy};
-use crate::cell::ADDR;
 use crate::engine::Sink;
 use crate::expand::{Out, Spec};
 use crate::procs::Slots;
 use crate::stamp::{self, Chunker, Head, mismatch, records};
 use arrow_array::RecordBatch;
-use arrow_array::cast::AsArray;
-use arrow_array::types::UInt64Type;
 use fg_model::formats::Row;
-use fg_model::ids::{FileId, Key, Pos, PosRange, TableId};
-use fg_model::lease::Lease;
-use fg_model::part::Expanded;
+use fg_model::ids::{FileId, Key, Pos};
 use fg_model::wire::{Msg, ParentRecord, ParentStatus};
 use fg_model::{Error, Result};
-use futures::StreamExt;
-use futures::stream::BoxStream;
 use lance::deps::datafusion::arrow::compute::concat_batches;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -41,70 +33,46 @@ impl Tx {
     }
 }
 
-/// Calls one parent and hands its chunks to the driver, retrying per the policy.
-pub(crate) async fn parent(parents: &Parents, row: RecordBatch, head: Head, tx: &Tx) -> Result<()> {
-    let spec = &parents.spec;
-    let (id, pos, call) = (head.id, head.pos, head.call);
-    let mut sent: Vec<Key> = vec![];
-    let mut tried = 0;
-    loop {
-        tried += 1;
-        let fault = match attempt(parents, &row, (&id, &pos, &call), &mut sent, tx).await? {
-            None => return Ok(()),
-            Some(fault) => fault,
-        };
-        let last = matches!(fault, Fault::Oom(_)) || tried >= parents.policy.retries;
-        if last {
-            let failure = Failure { fault, attempts: tried };
-            let records = crate::records::records(
-                &row,
-                &spec.op.name,
-                &spec.op.name,
-                &[(0, call.to_string(), &failure)],
-            )?;
-            tx.send(Out::Failed(records.expect("one failed row"))).await;
-            return Ok(());
-        }
-        tokio::time::sleep(parents.policy.backoff.wait(tried - 1, Default::default()).unwrap_or_default())
-            .await;
-    }
+/// A parent being called: its row, head and queue, and what it sent and holds back so far.
+pub(crate) struct Parent {
+    pub(crate) row: RecordBatch,
+    pub(crate) head: Head,
+    pub(crate) tx: Tx,
+    sent: Vec<Key>,
+    chunker: Chunker,
+    i: u64,
 }
 
-/// One call of a parent: `None` once it is done, else why it failed.
-async fn attempt(
-    parents: &Parents,
-    row: &RecordBatch,
-    (id, pos, call): (&str, &Pos, &Key),
-    sent: &mut Vec<Key>,
-    tx: &Tx,
-) -> Result<Option<Fault>> {
-    let spec = &parents.spec;
-    let args = stamp::args(&spec.params, row, &[0])?;
-    let c = stamp::call(&spec.op, *call, args);
-    let stream = match parents.slots.call(c).await {
-        Ok(s) => s,
-        Err(e) => {
-            return Ok(Some(match e {
-                Error::Oom(m) => Fault::Oom(m),
-                e => Fault::Lost(e.to_string()),
-            }));
+impl Parent {
+    pub(crate) fn new(row: RecordBatch, head: Head, tx: Tx) -> Parent {
+        Parent { row, head, tx, sent: vec![], chunker: Chunker::default(), i: 0 }
+    }
+
+    /// Hands over the children in `body`, in chunks.
+    async fn push(&mut self, spec: &Spec, body: RecordBatch) -> Result<()> {
+        for chunk in self.chunker.push(records(body)?)? {
+            self.chunk(spec, chunk).await?;
         }
-    };
-    let (mut chunker, mut i) = (Chunker::default(), 0u64);
-    let flush = async |chunk: RecordBatch, i: &mut u64, sent: &mut Vec<Key>| -> Result<()> {
+        Ok(())
+    }
+
+    /// One chunk: what an earlier attempt sent alike is skipped; from a mismatch the sent tail is
+    /// voided first.
+    async fn chunk(&mut self, spec: &Spec, chunk: RecordBatch) -> Result<()> {
+        let Head { id, pos, call, .. } = &self.head;
         let keyed = chunk.column_by_name(&spec.id_field).cloned();
-        let mut columns = stamp::children((id, pos, call), *i, chunk.num_rows(), keyed.as_deref())?;
+        let mut columns = stamp::children((id, pos, call), self.i, chunk.num_rows(), keyed.as_deref())?;
         let ids = fg_store::tables::id_keys(columns[0].1.as_ref())?;
-        let first = *i as usize;
-        let skip = match mismatch(sent, &ids, first) {
+        let first = self.i as usize;
+        let skip = match mismatch(&self.sent, &ids, first) {
             Some(m) => {
-                tx.send(Out::Void(m as u64)).await;
-                sent.truncate(m);
+                self.tx.send(Out::Void(m as u64)).await;
+                self.sent.truncate(m);
                 m - first
             }
-            _ => sent.len().saturating_sub(first).min(ids.len()),
+            _ => self.sent.len().saturating_sub(first).min(ids.len()),
         };
-        *i += chunk.num_rows() as u64;
+        self.i += chunk.num_rows() as u64;
         if skip == ids.len() {
             return Ok(());
         }
@@ -112,43 +80,131 @@ async fn attempt(
         columns.iter_mut().for_each(|c| c.1 = c.1.slice(skip, chunk.num_rows()));
         columns
             .extend(chunk.schema().fields().iter().map(|f| f.name().clone()).zip(chunk.columns().to_vec()));
-        sent.extend(&ids[skip..]);
+        self.sent.extend(&ids[skip..]);
         let rows = RecordBatch::try_from_iter(columns)?;
-        tx.send(Out::Chunk { first: (first + skip) as u64, rows }).await;
+        self.tx.send(Out::Chunk { first: (first + skip) as u64, rows }).await;
         Ok(())
+    }
+
+    /// The call ended: the last chunk, a void of what a longer earlier attempt sent, `done(n)`.
+    async fn end(&mut self, spec: &Spec) -> Result<()> {
+        if let Some(chunk) = self.chunker.take()? {
+            self.chunk(spec, chunk).await?;
+        }
+        if (self.i as usize) < self.sent.len() {
+            self.tx.send(Out::Void(self.i)).await;
+            self.sent.truncate(self.i as usize);
+        }
+        self.tx.send(Out::Done(self.i)).await;
+        Ok(())
+    }
+
+    /// Before another attempt: what it held back is dropped; what it sent stays to match against.
+    fn again(&mut self) {
+        (self.chunker, self.i) = (Chunker::default(), 0);
+    }
+}
+
+/// Calls a group of parents in one worker call, as many as `limit` says (it grows while calls are
+/// quick and shrinks when slow). The worker runs them one by one, each seeded from its call key,
+/// and tags each yield with its parent; a parent ends when the next one starts. If the call
+/// fails, the parents it had not ended go again alone, as halves would each wait out a failure
+/// again; a call of several parents costs no parent an attempt.
+pub(crate) async fn group(parents: &Parents, mut group: Vec<Parent>, limit: &batcher::Limit) -> Result<()> {
+    if group.len() == 1 {
+        return parent(parents, group.pop().expect("one parent")).await;
+    }
+    let started = std::time::Instant::now();
+    let (at, fault) = match call(parents, &mut group).await? {
+        None => return Ok(limit.timed(group.len(), started.elapsed())),
+        Some(failed) => failed,
     };
+    match &fault {
+        Fault::Oom(_) => limit.oom(),
+        f if f.timed_out() => limit.restart(),
+        _ => {}
+    }
+    let alone = group.into_iter().skip(at).map(|mut p| (p.again(), parent(parents, p)).1);
+    futures::future::try_join_all(alone).await.map(drop)
+}
+
+/// Calls one parent and hands its chunks to the driver, retrying per the policy.
+async fn parent(parents: &Parents, mut p: Parent) -> Result<()> {
+    let spec = &parents.spec;
+    let mut tried = 0;
+    loop {
+        tried += 1;
+        let Some((_, fault)) = call(parents, std::slice::from_mut(&mut p)).await? else { return Ok(()) };
+        if matches!(fault, Fault::Oom(_)) || tried >= parents.policy.retries {
+            let failure = Failure { fault, attempts: tried };
+            let call = p.head.call.to_string();
+            let records =
+                crate::records::records(&p.row, &spec.op.name, &spec.op.name, &[(0, call, &failure)])?;
+            p.tx.send(Out::Failed(records.expect("one failed row"))).await;
+            return Ok(());
+        }
+        p.again();
+        tokio::time::sleep(parents.policy.backoff.wait(tried - 1, Default::default()).unwrap_or_default())
+            .await;
+    }
+}
+
+/// One worker call over `group`: `None` once every parent ended, else the first parent it had not
+/// ended and why it failed.
+async fn call(parents: &Parents, group: &mut [Parent]) -> Result<Option<(usize, Fault)>> {
+    let spec = &parents.spec;
+    let rows = match group {
+        [one] => one.row.clone(),
+        _ => concat_batches(&group[0].row.schema(), group.iter().map(|p| &p.row))?,
+    };
+    let mut args = stamp::args(&spec.params, &rows, &(0..group.len()).collect::<Vec<_>>())?;
+    if group.len() > 1 {
+        args = crate::column::seeded(args, group.iter().map(|p| p.head.call))?;
+    }
+    let stream = match parents.slots.call(stamp::call(&spec.op, group[0].head.call, args)).await {
+        Ok(s) => s,
+        Err(Error::Oom(m)) => return Ok(Some((0, Fault::Oom(m)))),
+        Err(e) => return Ok(Some((0, Fault::Lost(e.to_string())))),
+    };
+    let (mut at, mut listed) = (0, 0); // the parent running; values of a function's call so far
     let fault = loop {
         let got = match parents.policy.timeout {
             None => Ok(stream.recv().await),
             Some(t) => tokio::time::timeout(t, stream.recv()).await,
         };
-        let body = match got {
+        match got {
             Err(_) => break batcher::timed_out(parents.policy.timeout.unwrap_or_default()),
             Ok(Err(Error::Oom(m))) => break Fault::Oom(m),
             Ok(Err(e)) => break Fault::Lost(e.to_string()),
             Ok(Ok(None)) => {
-                if let Some(chunk) = chunker.take()? {
-                    flush(chunk, &mut i, sent).await?;
+                for p in &mut group[at..] {
+                    p.end(spec).await?;
                 }
-                if (i as usize) < sent.len() {
-                    tx.send(Out::Void(i)).await;
-                    sent.truncate(i as usize);
-                }
-                tx.send(Out::Done(i)).await;
                 return Ok(None);
             }
             Ok(Ok(Some(Msg::Error { type_name, message, traceback }))) => {
                 break batcher::raised(type_name, message, traceback);
             }
-            Ok(Ok(Some(Msg::Yield(y)))) => y.body,
-            Ok(Ok(Some(Msg::Batch(b)))) => b,
+            Ok(Ok(Some(Msg::Yield(y)))) => {
+                let row = (y.row as usize).min(group.len() - 1);
+                for p in &mut group[at..row] {
+                    p.end(spec).await?;
+                }
+                at = at.max(row);
+                group[row].push(spec, y.body).await?;
+            }
+            // A function's lists: one value per parent, in order.
+            Ok(Ok(Some(Msg::Batch(b)))) if group.len() == 1 => group[0].push(spec, b).await?,
+            Ok(Ok(Some(Msg::Batch(b)))) => {
+                for (j, p) in group.iter_mut().skip(listed).take(b.num_rows()).enumerate() {
+                    p.push(spec, b.slice(j, 1)).await?;
+                }
+                listed += b.num_rows();
+            }
             Ok(Ok(Some(_))) => continue,
-        };
-        for chunk in chunker.push(records(body)?)? {
-            flush(chunk, &mut i, sent).await?;
         }
     };
-    Ok(Some(fault))
+    Ok(Some((at, fault)))
 }
 
 /// A chunk's place in the output: first child, fragment, offset in it, rows.

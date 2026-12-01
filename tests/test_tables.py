@@ -142,7 +142,7 @@ def halves(xs: list[int]) -> list:
 
 
 @pytest.mark.parametrize("rows_per_call", [1, 1024])
-def test_ints_widen_to_floats_in_literals_appends_and_op_outputs(p, rows_per_call):
+def test_ints_widen_to_floats_in_literals_and_op_outputs(p, rows_per_call):
     t = p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 0.5}, {"id": "c", "x": np.float64(2)}])
     assert p.get(t.x) == [1.0, 0.5, 2.0] and all(type(x) is float for x in p.get(t.x))
     lists = p.table("l", [{"id": "a", "v": [1, 0.5]}, {"id": "b", "v": [np.float64(1), 2.0]}])
@@ -151,8 +151,17 @@ def test_ints_widen_to_floats_in_literals_appends_and_op_outputs(p, rows_per_cal
     n["y"] = fg.op(halves, batch=fg.Batch(max_items=rows_per_call))(n.x)
     assert p.run(n.y).wait(30).status == "succeeded"
     assert p.get(n.y) == [i / 2 for i in range(8)] and all(type(y) is float for y in p.get(n.y))
-    n.append([{"id": "08", "x": 8.5}])  # an append widens the stored int column
-    assert p.get(n.x) == [*map(float, range(8)), 8.5]
+
+
+def test_a_column_widens_across_jobs_and_appends(p):
+    n = p.table("n", [{"id": "0", "x": 0}])
+    n["y"] = fg.op(halves, batch=fg.Batch(max_items=1))(n.x)
+    for x in (0, 1, 2):  # an int, then a float, then an int, each in its own job's cells
+        n.append([{"id": str(x), "x": x}]) if x else None
+        assert p.run(n.y).wait(30).status == "succeeded"
+    assert p.get(n.y) == [0.0, 0.5, 1.0] and all(type(y) is float for y in p.get(n.y))
+    n.append([{"id": "3", "x": 3.5}])  # a float appended to a stored int column widens it
+    assert p.get(n.x) == [0.0, 1.0, 2.0, 3.5]
 
 
 def test_type_conflict_fails_naming_both_sides(p):

@@ -250,6 +250,10 @@ pub(crate) async fn push(
     out: mpsc::Sender<Msg>,
 ) {
     let (mut links, mut edges): (BTreeMap<String, Arc<Link>>, Edges) = Default::default();
+    // Rows wait for the first follower set (the lease's, or the `Followers` that follows it): a
+    // row taken earlier would reach no follower.
+    let Some(first) = followers.recv().await else { return };
+    refollow((writer, table), &dial, (&mut links, &mut edges), first).await;
     loop {
         tokio::select! {
             msg = rows.recv() => {
@@ -265,32 +269,41 @@ pub(crate) async fn push(
                 edges = kept;
                 drop(out.send(msg).await);
             }
-            Some(now) = followers.recv() => {
-                let (gone, kept) = edges.into_iter().partition(|e| !now.iter().any(|f| f.generation == e.0));
-                edges = kept;
-                for (_, edge) in gone as Edges {
-                    edge.close().await;
-                }
-                let new: Vec<Follower> = now.into_iter().filter(|f| !edges.iter().any(|e| e.0 == f.generation)).collect();
-                for f in new {
-                    let link = match links.get(&f.addr) {
-                        Some(link) => link.clone(),
-                        None => match dial(f.addr.clone()).await {
-                            Ok(link) => links.entry(f.addr.clone()).or_insert(Arc::new(link)).clone(),
-                            Err(_) => continue,
-                        },
-                    };
-                    let name = format!("edge/{}/{}/{}", writer.0, table.0, f.generation.0);
-                    let Ok(edge) = link.open(&name).await else { continue };
-                    if edge.send(Msg::Push(Push { table, writer })).await.is_ok() {
-                        edges.push((f.generation, edge));
-                    }
-                }
-            }
+            Some(now) = followers.recv() => refollow((writer, table), &dial, (&mut links, &mut edges), now).await,
         }
     }
     for (_, edge) in edges {
         edge.close().await;
+    }
+}
+
+/// Replaces the follower set: closes the edges of followers that left, opens one per new one.
+async fn refollow(
+    (writer, table): (GenId, TableId),
+    dial: &Dial,
+    (links, edges): (&mut BTreeMap<String, Arc<Link>>, &mut Edges),
+    now: Vec<Follower>,
+) {
+    let (gone, kept): (Edges, Edges) =
+        std::mem::take(edges).into_iter().partition(|e| !now.iter().any(|f| f.generation == e.0));
+    *edges = kept;
+    for (_, edge) in gone {
+        edge.close().await;
+    }
+    let new: Vec<Follower> = now.into_iter().filter(|f| !edges.iter().any(|e| e.0 == f.generation)).collect();
+    for f in new {
+        let link = match links.get(&f.addr) {
+            Some(link) => link.clone(),
+            None => match dial(f.addr.clone()).await {
+                Ok(link) => links.entry(f.addr.clone()).or_insert(Arc::new(link)).clone(),
+                Err(_) => continue,
+            },
+        };
+        let name = format!("edge/{}/{}/{}", writer.0, table.0, f.generation.0);
+        let Ok(edge) = link.open(&name).await else { continue };
+        if edge.send(Msg::Push(Push { table, writer })).await.is_ok() {
+            edges.push((f.generation, edge));
+        }
     }
 }
 

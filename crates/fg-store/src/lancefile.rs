@@ -10,6 +10,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use fg_model::Result;
 use fg_model::ids::TableId;
+use fg_model::lease::Base64;
 use futures::TryStreamExt;
 use lance::dataset::builder::DatasetBuilder;
 use lance::deps::datafusion::arrow::compute::concat_batches;
@@ -93,15 +94,71 @@ async fn read_manifest(store: &Store, base: &Path, version: u64) -> Result<Arc<M
         return Ok(m);
     }
     let got = store.inner.get(&path).await.map_err(store_error)?;
-    let bytes = got.bytes().await.map_err(store_error)?;
-    let (size, memory) = (bytes.len() as u64, Arc::new(object_store::memory::InMemory::new()));
-    memory.put(&path, bytes.into()).await.map_err(store_error)?;
-    let url = url::Url::parse("memory:///").expect("a url");
-    let lance = lance::io::ObjectStore::new(memory, url, None, None, false, true, 64, 3, None);
+    hold(store, &path, got.bytes().await.map_err(store_error)?.to_vec()).await
+}
+
+/// Lance's own reader and writer over an empty in-memory store.
+fn memory() -> (Arc<object_store::memory::InMemory>, lance::io::ObjectStore) {
+    let (memory, url) = (Arc::new(object_store::memory::InMemory::new()), url::Url::parse("memory:///"));
+    let lance = lance::io::ObjectStore::new(
+        memory.clone(),
+        url.expect("a url"),
+        None,
+        None,
+        false,
+        true,
+        64,
+        3,
+        None,
+    );
+    (memory, lance)
+}
+
+/// Manifest file `bytes` at `path`, parsed by Lance and kept decoded by `store`.
+async fn hold(store: &Store, path: &Path, bytes: Vec<u8>) -> Result<Arc<Manifest>> {
+    let ((memory, lance), size) = (memory(), bytes.len() as u64);
+    memory.put(path, bytes.into()).await.map_err(store_error)?;
     let m =
-        Arc::new(lance_table::io::manifest::read_manifest(&lance, &path, Some(size)).await.ctx("manifest")?);
+        Arc::new(lance_table::io::manifest::read_manifest(&lance, path, Some(size)).await.ctx("manifest")?);
     store.runs.put(path.to_string(), Decoded::Manifest(m.clone()), 4 * size as usize);
     Ok(m)
+}
+
+/// The manifest files of the Lance versions `lance` a lease reads, for `hold_manifests`; one that
+/// fails, is above `SENT` bytes or has an index section is left out, and the node GETs it.
+pub async fn manifest_files(store: &Store, lance: &[(TableId, u64)]) -> Vec<(TableId, u64, Base64)> {
+    let mut out = vec![];
+    for &(t, v) in lance {
+        out.extend(manifest_file(store, t, v).await.ok().flatten().map(|f| (t, v, Base64(f))));
+    }
+    out
+}
+
+/// The manifest file of `t` at Lance `version` as Lance writes it, from the one this store holds
+/// or reads; `None` above `SENT` bytes or with an index section.
+async fn manifest_file(store: &Store, t: TableId, version: u64) -> Result<Option<Vec<u8>>> {
+    let mut m = store.manifest(t, version).await?.as_ref().clone();
+    if m.index_section.is_some() {
+        return Ok(None);
+    }
+    let ((memory, lance), path) = (memory(), Path::from("m"));
+    lance_table::io::commit::write_manifest_file_to_path(&lance, &mut m, None, &path, None)
+        .await
+        .ctx("manifest")?;
+    let bytes = memory.get(&path).await.map_err(store_error)?.bytes().await.map_err(store_error)?;
+    Ok((bytes.len() <= SENT).then(|| bytes.to_vec()))
+}
+
+/// The largest manifest a lease carries: 1 MiB.
+const SENT: usize = 1 << 20;
+
+/// The manifest files a lease carries (`manifest_file`): opening those versions here sends no request.
+pub async fn hold_manifests(store: &Store, files: &[(TableId, u64, Base64)]) -> Result<()> {
+    for (t, version, bytes) in files {
+        let path = ManifestNamingScheme::V2.manifest_path(&Path::from(store.table_path(*t)), *version);
+        hold(store, &path, bytes.0.clone()).await?;
+    }
+    Ok(())
 }
 
 /// Commits as Lance's conditional PUTs do; locates a version by its V2 manifest path with no

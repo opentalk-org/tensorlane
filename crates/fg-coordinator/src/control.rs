@@ -149,7 +149,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         Rpc::Status { job } => {
             let (state, error) = s.status(job, Wait::Now).await?;
-            reply(Reply::Status { state, error })
+            Ok(ControlAnswer { reply: Reply::Status { state, error }, rows: vec![s.status_rows(job)] })
         }
         Rpc::Cancel { job } => {
             s.stop(job, crate::jobs::Event::Cancel).await;
@@ -309,8 +309,16 @@ impl Shared {
         let leases = self.fleet.lock().unwrap().node_leases(&org, "local");
         let pending = pending(&self.catalog, q.ir.as_deref()).await?;
         let (sql, projects) = (&q.sql, self.projects.get());
-        fg_store::serve::serve_sql(&self.store, &self.catalog, grant, sql, &q.p, &leases, &pending, projects)
-            .await
+        fg_store::serve::serve_sql(
+            (&self.store, &self.catalog),
+            grant,
+            sql,
+            &q.p,
+            &leases,
+            &pending,
+            projects,
+        )
+        .await
     }
 
     pub(crate) async fn table(&self, name: &str) -> Result<TableId> {

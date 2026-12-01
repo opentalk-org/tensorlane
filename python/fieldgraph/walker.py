@@ -283,7 +283,9 @@ def _state(v) -> object:
     `operator.itemgetter(0)`) its repr when that names no address."""
     if hasattr(v, "__dict__"):
         return vars(v)
-    slots = [s for c in type(v).__mro__ for s in getattr(c, "__slots__", ())]
+    slots = []
+    for c in type(v).__mro__:
+        slots += getattr(c, "__slots__", ())
     if slots:
         return {s: getattr(v, s, None) for s in slots}
     if " at 0x" in repr(v):

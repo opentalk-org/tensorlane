@@ -3,9 +3,8 @@
 //! re-insert carries, and coverage. A run's hits are references to the runs that hold their
 //! values, in any table: a value is stored once.
 
-use crate::Ctx;
-use crate::schema::interleave;
 use crate::tables::{self, FileKind, FileRef, VERSION, file_path, open, read_file};
+use crate::{Ctx, schema::interleave};
 use crate::{lancefile::Decoded, objstore::Sink, objstore::Store};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt32Type, UInt64Type};
@@ -21,8 +20,7 @@ use lance::deps::datafusion::arrow::compute::{concat, nullif};
 use lance_io::ReadBatchParams;
 use lance_io::object_writer::WriteResult;
 use object_store::path::Path;
-use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};

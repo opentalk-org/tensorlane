@@ -51,6 +51,9 @@ pub struct RoundRecord {
     pub retired: Vec<(TableId, FileId)>,
     /// Catalog changes of the round, each recorded in its table's manifest (`fg.catalog`).
     pub edits: Vec<(TableId, crate::reconcile::CatalogEdit)>,
+    /// The edit-log round in the store that holds `edits` (`snapshot::log`): the catalog's
+    /// high-water rises past it in this transaction.
+    pub logged: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -310,6 +313,9 @@ impl Catalog {
             }
             rows!(round.chains => Chain, round.links => LinkRow, round.values => ValueRow);
             rows!(round.packs => Pack, round.swaps => Run);
+            if let Some(n) = round.logged {
+                query(crate::snapshot::RAISE).bind("edits").bind(i(n + 1)).execute(&mut *tx).await.ctx("catalog")?;
+            }
             tx.commit().await.ctx("catalog")
         })
     }

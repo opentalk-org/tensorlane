@@ -327,7 +327,7 @@ fn fragment(name: &str) -> Option<FileId> {
 
 /// The fragments where every row has a cell of the stage's recipe (or a kept one).
 pub(crate) fn covered(stage: &crate::feed::Stage) -> BTreeSet<FileId> {
-    let recipes: Vec<Key> = stage.keys.iter().map(|k| keys::recipe_key(k, &stage.constants)).collect();
+    let recipes: Vec<Key> = stage.keys.iter().map(|k| stage.recipe_of(k)).collect();
     let ours = |c: &&Coverage| c.column_name == stage.column && recipes.contains(&c.recipe);
     let covered = stage.coverage.iter().filter(ours).filter(|c| {
         let read: Vec<FileId> = c.files_read.split(',').filter_map(fragment).collect();
