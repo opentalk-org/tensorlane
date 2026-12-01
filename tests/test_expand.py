@@ -149,6 +149,15 @@ def test_children_read_a_column_computed_in_the_same_run(p):
     assert got == {"n": len(want), "nv": len(want), "s": sum(want)}, "each parent read its computed y"
 
 
+def test_parents_whose_values_changed_expand_again(p):
+    p.table("t", [{"id": f"p{x}", "x": x} for x in range(1, 4)])
+    ok(p.run(p.table("o", fg.op(kids)(p.table("t").x))))
+    t = p.table("t", [{"id": f"p{x}", "x": x + 1} for x in range(1, 4)])  # same ids, new values
+    ok(p.run(p.table("o", fg.op(kids)(t.x))))
+    want = sorted(10 * y + i for y in range(2, 5) for i in range(y))
+    assert sorted(r["v"] for r in rows(p, "SELECT v FROM o")) == want, "no child of an old value stays"
+
+
 def test_calls_are_recorded_like_row_ops(p):
     t = p.table("t", [{"id": f"p{x}", "x": x % 3} for x in range(300)])
     ok(p.run(p.table("o", fg.op(kids)(t.x))))

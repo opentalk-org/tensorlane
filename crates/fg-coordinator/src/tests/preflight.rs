@@ -45,10 +45,12 @@ fn preflight_checks() {
 }
 
 #[test]
-fn a_rows_rank_group_waits_for_one_node_that_holds_all_its_ranks() {
-    let json = serde_json::json!({"name": "w", "ops": [{"op": "src", "graph": null}], "env": null,
-        "cpu": 1.0, "gpu": 1.0, "memory": "", "count": 2, "hosts": []});
-    let w = serde_json::from_value::<WorkerDef>(json).unwrap();
+fn a_rows_rank_group_waits_only_when_the_cluster_cannot_hold_its_ranks() {
+    let w = |count: u32| {
+        let json = serde_json::json!({"name": "w", "ops": [{"op": "src", "graph": null}], "env": null,
+            "cpu": 1.0, "gpu": 1.0, "memory": "", "count": count, "hosts": []});
+        serde_json::from_value::<WorkerDef>(json).unwrap()
+    };
     let stream = Param::Stream { table: "t".into(), column: None, fields: vec![] };
     let (op, params) =
         (OpSpec::new("src", Key([3; 16]), "python", "m:src"), [("s".to_owned(), stream)].into());
@@ -57,9 +59,10 @@ fn a_rows_rank_group_waits_for_one_node_that_holds_all_its_ranks() {
     g.nodes.insert(Name::Rows("u".into()), Node::Rows { op, params, constants, over, id_field, by });
     let one = Offer { cpu: 8.0, gpu: 1.0, memory: 8 << 30, labels: vec![], version: VERSION.into() };
     let facts = Facts { secrets: Default::default(), nodes: vec![one.clone(), one] };
-    let found = check(&g, &[w], &facts, VERSION, |_| true);
+    assert_eq!(check(&g, &[w(2)], &facts, VERSION, |_| true), [], "two ranks span two one-GPU nodes");
+    let found = check(&g, &[w(3)], &facts, VERSION, |_| true);
     assert!(
-        matches!(&found[..], [Finding::Wait(w, why)] if w == "w" && why.starts_with("gpu: needs 2")),
-        "its ranks share one node: {found:?}"
+        matches!(&found[..], [Finding::Wait(w, why)] if w == "w" && why.starts_with("capacity: 3 ranks")),
+        "three do not fit: {found:?}"
     );
 }

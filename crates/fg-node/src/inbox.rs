@@ -5,7 +5,7 @@
 
 use super::merge::Head;
 use fg_model::ids::{GenId, Pos, TableId};
-use fg_model::wire::{Mark, Msg};
+use fg_model::wire::{Mark, Msg, Outcome};
 use fg_model::{Error, Result};
 use lance::deps::datafusion;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -198,21 +198,26 @@ impl Writers {
     }
 
     /// Takes writer `w`'s message (a writer not listed joins); returns what is released. `Push`
-    /// and `Ended` come from the coordinator: a writer granted after the lease, and its release,
-    /// which ends only an edge that never opened here (an opened edge's rows may still be on
-    /// their way); the edge's own messages open it.
+    /// and `Ended` come from the coordinator: a writer granted after the lease, and its release;
+    /// the edge's own messages open it, and its `End` ends it. A released writer whose edge never
+    /// opened, or broke (`serve::edge`), lost rows: the lease fails `Gone` and is relet.
     pub(super) fn take(
         &mut self,
         w: GenId,
         msg: Msg,
         columns: &Option<BTreeSet<String>>,
     ) -> Result<Vec<Msg>> {
+        if let Msg::Ended(e) = &msg {
+            let lost = self.all.get(&w).is_some_and(|x| !x.opened || matches!(e.outcome, Outcome::Failed(_)));
+            let gone =
+                || Error::Gone(format!("the live edge of gen {} lost rows: relet from the store", w.0));
+            return if lost { Err(gone()) } else { Ok(vec![]) };
+        }
         let writer = self.all.entry(w).or_insert(Writer::NEW);
         writer.opened |= matches!(msg, Msg::Rows { .. } | Msg::Void(_) | Msg::Mark(_));
         match msg {
             Msg::Push(_) => {}
-            Msg::Ended(_) if writer.opened => {}
-            Msg::Mark(Mark::End) | Msg::Ended(_) => writer.frontier = Frontier::Ended,
+            Msg::Mark(Mark::End) => writer.frontier = Frontier::Ended,
             Msg::Mark(Mark::Advanced(p)) => match &writer.frontier {
                 Frontier::Above(q) if *q >= p => {}
                 Frontier::Ended => {}

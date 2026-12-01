@@ -115,8 +115,7 @@ impl Range {
         }
     }
 
-    /// Handles one input event: hashed and sent to the worker, or only hashed while a stored
-    /// link is checked for a cutoff.
+    /// One input event: hashed and sent to the worker, or only hashed while a cutoff is checked.
     pub async fn feed(&mut self, ev: Event, sink: &mut dyn Sink) -> Result<()> {
         if self.status != ChainStatus::Open {
             return Ok(());
@@ -220,10 +219,11 @@ impl Range {
             loop {
                 let msg = reader.recv().await;
                 let end = !matches!(msg, Ok(Some(ref m)) if !matches!(m, Msg::Error { .. }));
-                if tx.send(msg).await.is_err() || end {
+                let gone = tx.send(msg).await.is_err();
+                wake.iter().for_each(|w| w.notify_one()); // the end too: `Ranks::finish` waits on it
+                if gone || end {
                     break;
                 }
-                wake.iter().for_each(|w| w.notify_one());
             }
         });
         let (sent, taken, read, tasks) = (VecDeque::new(), BTreeMap::new(), vec![], vec![]);

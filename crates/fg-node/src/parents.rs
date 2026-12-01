@@ -15,6 +15,7 @@ use fg_model::ids::{FileId, Key, Pos};
 use fg_model::wire::{CallStats, Msg, ParentRecord, ParentStatus};
 use fg_model::{Error, Result};
 
+use arrow_schema::Field;
 use lance::deps::datafusion::arrow::compute::{cast, concat_batches};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -118,14 +119,12 @@ impl Parent {
         }
         let chunk = chunk.slice(skip, chunk.num_rows() - skip);
         columns.iter_mut().for_each(|c| c.1 = c.1.slice(skip, chunk.num_rows()));
-        // The stamps hold no nulls; a yielded field keeps its nullability (a `Null` one counts none).
-        let mut columns: Vec<(String, arrow_array::ArrayRef, bool)> =
-            columns.into_iter().map(|(n, c)| (n, c, false)).collect();
-        let schema = chunk.schema();
-        let fields = schema.fields().iter().map(|f| (f.name().clone(), f.is_nullable()));
-        columns.extend(fields.zip(chunk.columns().to_vec()).map(|((n, null), c)| (n, c, null)));
+        // The stamps hold no nulls; a yielded field keeps its nullability and codec tag.
+        let stamps = columns.iter().map(|(n, c)| Arc::new(Field::new(n, c.data_type().clone(), false)));
+        let fields: Vec<_> = stamps.chain(chunk.schema().fields().iter().cloned()).collect();
+        let arrays = columns.into_iter().map(|c| c.1).chain(chunk.columns().to_vec()).collect();
         self.sent.extend(&ids[skip..]);
-        let rows = RecordBatch::try_from_iter_with_nullable(columns)?;
+        let rows = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)?;
         self.tx.send(Out::Chunk { first: (first + skip) as u64, rows }).await;
         Ok(())
     }

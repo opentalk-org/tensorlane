@@ -112,7 +112,7 @@ columns! {
     Project: id, org, name, store, created, opened;
     Op: op_key, name, code_hash, packages, reaches, init, args, defined_in_job, doc, returns, defined;
     Keep: op_key, kept_key, defined;
-    Writer: table_id, name, rank, source, column_name, defined, dropped;
+    Writer: table_id, name, rank, source, column_name, defined, dropped, ir;
     Chain: call_key, table_id, op_key, block, kind, status, links, job, seed;
     LinkRow: call_key, k, key, prev_state, state, input_digest, read_version, read_end, reads, rows, job,
         committed;

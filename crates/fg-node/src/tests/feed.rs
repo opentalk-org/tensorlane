@@ -136,6 +136,30 @@ fn chain_calls_key_by_their_streams_and_constants() {
     (lease.env.workers, ir.run) = (vec![w], vec![rows]);
     let [(spec, key, Split::Ranks(2), _)] = &calls(&lease, &ir).unwrap()[..] else { panic!("2 ranks") };
     assert_eq!((*key, spec.kind), (fg_logic::keys::group_key(&call, 2), ChainKind::Group));
+    // `keep=` old code: the group continues under the old key its ranks' chains are stored by.
+    let old = fg_logic::keys::cell_key(&Key([5; 16]), &[4; 16], &[stream_key]);
+    let rank1 = fg_logic::keys::bucket_key(&fg_logic::keys::group_key(&old, 2), 1);
+    lease.state.keeps = vec![(Key([3; 16]), vec![Key([5; 16])])];
+    lease.state.chains =
+        vec![fg_model::wire::ChainStart { call_key: rank1, ..lease.state.chains[0].clone() }];
+    let [(_, key, Split::Ranks(2), _)] = &calls(&lease, &ir).unwrap()[..] else { panic!("2 ranks") };
+    assert_eq!(*key, fg_logic::keys::group_key(&old, 2), "a kept group's ranks continue");
+    // A loop of two tables, each read by the other's op: its key hashes only its outside inputs.
+    let (op, mut g) = (OpSpec::new("train", Key([3; 16]), "t", "train"), GraphSpec::default());
+    for (out, reads) in [("a", "b"), ("b", "a")] {
+        let params = [("rows".into(), Param::Stream { table: reads.into(), column: None, fields: vec![] })];
+        let (op, params, id_field) = (op.clone(), params.into(), String::new());
+        g.nodes.insert(
+            Name::Rows(out.into()),
+            Node::Rows { op, params, constants, over: None, id_field, by: None },
+        );
+    }
+    let ir = LeaseIr { graph: g, run: vec![Name::Rows("a".into()), Name::Rows("b".into())], read: vec![] };
+    let mut lease = Lease::new(JobId(1), GenId(1), TableId(1), Work::Graph(ir.encode()), 1..9);
+    lease.heads = vec![("a".into(), TableId(1), None), ("b".into(), TableId(2), None)];
+    let keys: Vec<(Key, ChainKind)> = calls(&lease, &ir).unwrap().iter().map(|c| (c.1, c.0.kind)).collect();
+    let call = fg_logic::keys::cell_key(&Key([3; 16]), &[4; 16], &[]);
+    assert_eq!(keys, [(call, ChainKind::Loop); 2], "by name or through SQL, one loop key");
 }
 
 #[tokio::test]
@@ -331,4 +355,34 @@ async fn a_writer_voiding_read_rows_sends_them_again_after_its_void() {
         ["void", "1=Some(10)", "2=Some(20)"],
         "the void, then the rows sent again; no voided row"
     );
+}
+
+#[tokio::test]
+async fn a_followed_append_is_read_once_when_accepted_and_skipped_at_its_commit() {
+    let (s, store, mut lease) = committed(&["t"]).await;
+    let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    let t = lease.inputs[0].table;
+    let lance = async || catalog.head_row(t).await.unwrap().map_or(0, |h| h.lance);
+    lease.lance = vec![(t, lance().await)];
+    let names: std::collections::BTreeSet<String> = ["_id", "_pos", "x"].map(String::from).into();
+    let watch = || merge::Watch::new(store.clone(), &lease, vec![(t, false, Some(names.clone()))]);
+    let (mut early, mut late) = (watch(), watch());
+    let c = with_x(&["c"], &[3], vec![Some(7)]);
+    let f = fg_store::tables::write_fragment(&store, t, FileId(40), &c).await.unwrap();
+    let accepted = Notice { accepted: vec![(t, vec![(FileId(40), f.size)])], ..Notice::default() };
+    let read = early.edits(&accepted).await.unwrap();
+    let change = fg_store::tables::Change { table: t, files: vec![f], deletes: vec![], job: None };
+    fg_store::tables::commit(&store, &catalog, &[change]).await.unwrap();
+    let commit = Notice { lance: vec![(t, lance().await)], ..Notice::default() };
+    let rows = |evs: Vec<Event>| {
+        let rows = evs.into_iter().filter_map(|e| match e.msg {
+            Msg::Rows { batch, file } => Some((file, batch)),
+            _ => None,
+        });
+        rows.collect::<Vec<_>>()
+    };
+    let (skipped, at_commit) = (early.edits(&commit).await.unwrap(), late.edits(&commit).await.unwrap());
+    let (read, skipped, at_commit) = (rows(read), rows(skipped), rows(at_commit));
+    assert_eq!(read, at_commit, "read when accepted, as the commit would have read it");
+    assert!(read.len() == 1 && skipped.is_empty(), "once: {skipped:?}");
 }

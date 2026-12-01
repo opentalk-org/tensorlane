@@ -79,3 +79,22 @@ async fn sqlite_records_round_trip_and_heads_are_atomic() -> Result<()> {
     assert!(c.table_id("b2").await?.is_none() && c.renamed("a", "a").await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn a_catalog_from_before_writer_graphs_opens_and_keeps_its_writers() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.sqlite").display().to_string();
+    let c = Catalog::open(&path).await?;
+    let t = c.create_table("t").await?;
+    let Pool::Lite(pool) = &c.pool else { unreachable!() };
+    let old =
+        "ALTER TABLE writers DROP COLUMN ir; INSERT INTO writers (table_id, name, rank, source, defined)
+        VALUES (1, 't', 1, 's', 5)";
+    sqlx::raw_sql(old).execute(pool).await.unwrap();
+    pool.close().await;
+    let c = Catalog::open(&path).await?;
+    let q = fg_model::record::Query { filter: Some(format!("table_id = {}", t.0)), ..Default::default() };
+    let writers = c.rows::<fg_model::fleet::Writer>(q).await?;
+    assert_eq!(writers.iter().map(|w| (&w.source[..], w.ir.as_deref())).collect::<Vec<_>>(), [("s", None)]);
+    Ok(())
+}

@@ -99,6 +99,11 @@ impl Catalog {
         let opts = opts.journal_mode(SqliteJournalMode::Wal);
         let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await.ctx("catalog")?;
         raw_sql(SQLITE_SCHEMA).execute(&pool).await.ctx("catalog schema")?;
+        // A catalog from before `writers.ir` gains the column in place (Postgres: `IF NOT EXISTS`).
+        let has = query("SELECT 1 FROM pragma_table_info('writers') WHERE name = 'ir'").fetch_optional(&pool);
+        if has.await.ctx("catalog schema")?.is_none() {
+            raw_sql("ALTER TABLE writers ADD COLUMN ir TEXT").execute(&pool).await.ctx("catalog schema")?;
+        }
         Ok(Catalog { pool: Pool::Lite(pool) })
     }
 
@@ -112,7 +117,9 @@ impl Catalog {
         }
         let opts = PgConnectOptions::from_str(url).ctx("catalog url")?;
         let pool = PgPoolOptions::new().max_connections(16).connect_with(opts).await.ctx("catalog")?;
+        let upgrade = "ALTER TABLE writers ADD COLUMN IF NOT EXISTS ir TEXT";
         raw_sql(POSTGRES_SCHEMA).execute(&pool).await.ctx("catalog schema")?;
+        raw_sql(upgrade).execute(&pool).await.ctx("catalog schema")?;
         Ok(Catalog { pool: Pool::Pg(pool) })
     }
 

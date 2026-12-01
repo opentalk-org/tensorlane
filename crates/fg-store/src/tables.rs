@@ -10,8 +10,8 @@ use crate::cellrun_io::write_lance;
 use crate::objstore::Store;
 use crate::overlay::{Columns, OverlayTable, PLAIN, df_error};
 pub use crate::{
-    lancefile::hold_manifests, lancefile::manifest_files, overlay::addressed_provider,
-    overlay::fragment_schema, overlay::id_addrs,
+    lancefile::fragment_file, lancefile::hold_manifests, lancefile::manifest_files, overlaid::accepted,
+    overlay::addressed_provider, overlay::fragment_schema, overlay::id_addrs,
 };
 use arrow_array::{Array, ArrayRef, BooleanArray, ListArray, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -228,28 +228,6 @@ pub async fn fragment_rows(
     crate::local::read_small(store, fragment, &files);
     let table = OverlayTable::new(store, t, Some(lance), files, recipes, (keeps, PLAIN.1)).await?;
     table.read(fragment, columns.map_or(Columns::All, Columns::Named), None).await
-}
-
-/// The `columns` and `_rowaddr` of fragment `f` of `t` (`size` bytes), an append's, written and not
-/// yet committed (`Notice::accepted`); `None` when the file lacks one of them.
-pub async fn accepted(
-    store: &Store,
-    (t, f, size): (TableId, FileId, u64),
-    columns: &[String],
-) -> Result<Option<RecordBatch>> {
-    let rows = read_file(store, &file_path(store, t, &format!("f{}", f.0)), size, ReadBatchParams::RangeFull)
-        .await?;
-    let Ok(at) =
-        columns.iter().map(|c| rows.schema().index_of(c)).collect::<std::result::Result<Vec<_>, _>>()
-    else {
-        return Ok(None);
-    };
-    let addr = (0..rows.num_rows() as u32).map(|r| u64::from(RowAddr::new(f, r)));
-    let mut fields: Vec<Field> = at.iter().map(|&i| rows.schema().field(i).clone()).collect();
-    let mut arrays: Vec<ArrayRef> = at.iter().map(|&i| rows.column(i).clone()).collect();
-    fields.push(Field::new(crate::overlay::ADDR, DataType::UInt64, false));
-    arrays.push(Arc::new(arrow_array::UInt64Array::from_iter_values(addr)));
-    Ok(Some(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?))
 }
 
 /// The children of a 1→N cache hit `loc` in fragment `f` (`keymap::cache_runs`): every column.

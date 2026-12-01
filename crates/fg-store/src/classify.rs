@@ -293,9 +293,6 @@ async fn stand_in<'a>(
 /// only one) that field as a NULL column, so a view over an op output with no rows yet plans;
 /// `false` when no such table takes it.
 async fn widen(ctx: &SessionContext, catalog: &Catalog, sql: &str, e: &DataFusionError) -> Result<bool> {
-    use lance::deps::datafusion::common::SchemaError;
-    let DataFusionError::SchemaError(err, _) = e.find_root() else { return Ok(false) };
-    let SchemaError::FieldNotFound { field, .. } = err.as_ref() else { return Ok(false) };
     let mut open = vec![];
     for t in
         view_reads(sql, &crate::sqltext::Params::None, ctx)?.into_iter().filter(|t| !t.contains(['@', '.']))
@@ -306,16 +303,25 @@ async fn widen(ctx: &SessionContext, catalog: &Catalog, sql: &str, e: &DataFusio
             None => None,
         });
     }
-    let named = field.relation.as_ref().and_then(|r| open.iter().find(|t| *t == r.table()));
-    let Some(t) = named.or(open.first().filter(|_| open.len() == 1)) else { return Ok(false) };
-    let Ok(have) = ctx.table_provider(TableReference::bare(t.as_str())).await else { return Ok(false) };
+    let Some((t, name)) = missing(e, &open) else { return Ok(false) };
+    let Ok(have) = ctx.table_provider(TableReference::bare(t)).await else { return Ok(false) };
     let mut fields: Vec<Field> = have.schema().fields().iter().map(|f| f.as_ref().clone()).collect();
-    if fields.iter().any(|f| f.name() == &field.name) {
+    if fields.iter().any(|f| *f.name() == name) {
         return Ok(false);
     }
-    fields.push(Field::new(&field.name, DataType::Null, true));
-    ctx.register_table(TableReference::bare(t.as_str()), empty(fields)?).map_err(invalid)?;
+    fields.push(Field::new(name, DataType::Null, true));
+    ctx.register_table(TableReference::bare(t), empty(fields)?).map_err(invalid)?;
     Ok(true)
+}
+
+/// The field planning failed with `e` for lack of, and which of the tables `open` (those with no
+/// rows yet, which may lack it) takes it as NULL: the one its qualifier names, or the only one.
+pub fn missing<'a>(e: &DataFusionError, open: &'a [String]) -> Option<(&'a str, String)> {
+    use lance::deps::datafusion::common::SchemaError;
+    let DataFusionError::SchemaError(err, _) = e.find_root() else { return None };
+    let SchemaError::FieldNotFound { field, .. } = err.as_ref() else { return None };
+    let named = field.relation.as_ref().and_then(|r| open.iter().find(|t| *t == r.table()));
+    Some((named.or(open.first().filter(|_| open.len() == 1))?, field.name.clone()))
 }
 
 /// No rows of `fields`.

@@ -199,7 +199,7 @@ impl Store {
     }
 
     /// The manifest of `t` at `version`: the one this store last committed, or read once.
-    pub(crate) async fn manifest(&self, t: TableId, version: u64) -> Result<Arc<Manifest>> {
+    pub async fn manifest(&self, t: TableId, version: u64) -> Result<Arc<Manifest>> {
         match self.known(t, version) {
             Some(m) => Ok(m),
             None => Ok(self.dataset(t, version).await?.manifest.clone()),

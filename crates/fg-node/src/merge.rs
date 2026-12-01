@@ -133,6 +133,8 @@ pub(crate) struct Watch {
     tables: Vec<(TableId, u64, bool, Option<BTreeSet<String>>)>,
     /// The versions read, whose manifests the next diff opens (`Store::release_manifests`).
     pins: BTreeMap<TableId, fg_store::objstore::Pins>,
+    /// Appended fragments read once accepted (`Notice::accepted`), skipped when they commit.
+    early: BTreeSet<FileId>,
 }
 
 impl Watch {
@@ -145,7 +147,7 @@ impl Watch {
         let read = |t: TableId| lease.lance.iter().find(|l| l.0 == t).map_or(0, |l| l.1);
         let tables: Vec<_> = inputs.into_iter().map(|(t, w, c)| (t, read(t), w, c)).collect();
         let pins = tables.iter().map(|w| (w.0, store.pin_manifests(&[(w.0, w.1)]))).collect();
-        Watch { store, lease: lease.clone(), tables, pins }
+        Watch { store, lease: lease.clone(), tables, pins, early: BTreeSet::new() }
     }
 
     /// The watched inputs.
@@ -158,15 +160,28 @@ impl Watch {
         let mut out = vec![];
         for (table, read, weighted, columns) in &mut self.tables {
             let t = *table;
-            let Some(&(_, new)) = n.lance.iter().find(|l| l.0 == t && l.1 > *read) else { continue };
             let state = &self.lease.state;
             let files: Vec<_> = state.files.iter().filter(|f| f.table_id == t).cloned().collect();
             let recipes: Vec<_> = state.recipes.iter().filter(|r| r.table_id == t).cloned().collect();
+            let names: Option<Vec<String>> = columns.as_ref().map(|c| c.iter().cloned().collect());
+            // An append's fragments are read while it commits: a part that read them waits for that
+            // commit, and is dropped if it fails (`Notice::accepted`). Weighted readers wait for it.
+            let at = ((*read > 0).then_some(*read), files.clone(), recipes.clone());
+            for &(f, size) in n.accepted.iter().filter(|a| a.0 == t && !*weighted).flat_map(|a| &a.1) {
+                let Some(names) = &names else { break };
+                if let Ok(batch) =
+                    fg_store::tables::accepted(&self.store, (t, f, size), at.clone(), names).await
+                {
+                    out.push(Event { table: t, msg: Msg::Rows { batch, file: f } });
+                    self.early.insert(f);
+                }
+            }
+            let Some(&(_, new)) = n.lance.iter().find(|l| l.0 == t && l.1 > *read) else { continue };
             let version = |lance| Version { table: t, lance, files: files.clone(), recipes: recipes.clone() };
             let diff = fg_store::tables::version_diff(&self.store, t, *read, new).await?;
             let file = diff.added.first().copied().or(diff.deleted.first().map(|d| d.0.file()));
+            let named: Vec<&str> = columns.iter().flatten().map(String::as_str).collect();
             if *weighted {
-                let named: Vec<&str> = columns.iter().flatten().map(String::as_str).collect();
                 let delta = edits(&self.store, &version(*read), &version(new), &[], &named).await?;
                 if let (Some(batch), Some(file)) = (delta, file) {
                     out.push(Event { table: t, msg: Msg::Rows { batch, file } });
@@ -177,19 +192,8 @@ impl Watch {
                 if !gone.is_empty() {
                     out.push(Event { table: t, msg: Msg::Void(gone) });
                 }
-                let names: Option<Vec<String>> = columns.as_ref().map(|c| c.iter().cloned().collect());
-                for f in diff.added {
-                    let keeps = Default::default();
-                    let rows = fg_store::tables::fragment_rows(
-                        &self.store,
-                        t,
-                        new,
-                        f,
-                        files.clone(),
-                        (recipes.clone(), &keeps),
-                        names.as_deref(),
-                    );
-                    for batch in rows.await?.try_collect::<Vec<_>>().await? {
+                for f in diff.added.into_iter().filter(|f| !self.early.remove(f)) {
+                    for batch in version(new).fragment(&self.store, f, &named).await? {
                         out.push(Event { table: t, msg: Msg::Rows { batch, file: f } });
                     }
                 }
@@ -243,25 +247,11 @@ impl Version {
     /// The visible rows of fragment `f`, columns `columns` (none: all; computed ones overlaid), and
     /// `_rowaddr`.
     async fn fragment(&self, store: &Store, f: FileId, columns: &[&str]) -> Result<Vec<RecordBatch>> {
-        let (files, recipes) = (self.files.clone(), self.recipes.clone());
-        let rows = tables::fragment_rows(
-            store,
-            self.table,
-            self.lance,
-            f,
-            files,
-            (recipes, &Default::default()),
-            None,
-        )
-        .await?;
-        let pick = |b: RecordBatch| -> Result<RecordBatch> {
-            let schema = b.schema();
-            let all = schema.fields().iter().map(|f| f.name().as_str()).filter(|c| *c != "_rowaddr");
-            let named: Vec<&str> = if columns.is_empty() { all.collect() } else { columns.to_vec() };
-            let idx = named.iter().chain(&["_rowaddr"]).map(|c| b.schema().index_of(c));
-            Ok(b.project(&idx.collect::<std::result::Result<Vec<_>, _>>()?)?)
-        };
-        rows.try_collect::<Vec<_>>().await?.into_iter().map(pick).collect()
+        let named = (!columns.is_empty()).then(|| columns.iter().map(|c| c.to_string()).collect::<Vec<_>>());
+        let (at, cells) = ((self.files.clone(), self.recipes.clone()), &Default::default());
+        let rows =
+            tables::fragment_rows(store, self.table, self.lance, f, at.0, (at.1, cells), named.as_deref());
+        rows.await?.try_collect().await
     }
 }
 

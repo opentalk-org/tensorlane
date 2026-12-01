@@ -315,6 +315,17 @@ pub(crate) async fn read_columns(reader: &FileReader, names: &[&str]) -> Result<
     Ok(concat_batches(&schema, &batches)?)
 }
 
+/// Every row of fragment file `f<id>` of `t` (`size` bytes; 0: unknown), committed or not.
+pub async fn fragment_file(
+    store: &Store,
+    t: TableId,
+    id: fg_model::ids::FileId,
+    size: u64,
+) -> Result<RecordBatch> {
+    let path = crate::tables::file_path(store, t, &format!("f{}", id.0));
+    read_file(store, &path, size, ReadBatchParams::RangeFull).await
+}
+
 /// The rows `params` of the Lance file at `path` of `size` bytes (0: unknown), all columns.
 pub(crate) async fn read_file(
     store: &Store,

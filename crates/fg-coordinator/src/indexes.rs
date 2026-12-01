@@ -10,10 +10,12 @@ use crate::intake::{Pending, StreamId};
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_schema::DataType;
+use fg_logic::ir::{GraphSpec, Name, Node};
 use fg_model::fleet::Writer;
 use fg_model::ids::{FileId, JobId, TableId};
 use fg_model::record::{File, TableKind};
 use fg_model::{Error, Result};
+use fg_store::catalog::Catalog;
 use fg_store::index;
 use fg_store::schema::field_of;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -157,6 +159,7 @@ pub(crate) async fn define_writer(
     table: &str,
     source: String,
     column: Option<String>,
+    ir: &[u8],
 ) -> Result<()> {
     if source == table {
         return Err(Error::Invalid(format!("table {table} copies itself through its writers")));
@@ -175,8 +178,35 @@ pub(crate) async fn define_writer(
     };
     let rank = catalog.rank(t, &source).await?;
     let (name, defined) = (source.clone(), crate::jobs::now());
-    let w = Writer { table_id: t, name, rank, source, column_name: column, defined, dropped: None };
+    let ir =
+        Some(String::from_utf8(ir.to_vec()).map_err(|_| Error::Invalid("a writer's graph is JSON".into()))?);
+    let w = Writer { table_id: t, name, rank, source, column_name: column, defined, dropped: None, ir };
     catalog.put(&[w]).await
+}
+
+/// Adds the saved `DefineWriter` graphs of each rowless table `graph`'s views read that it writes
+/// none of: an unstored prerequisite runs in its consumer, from any process. Whether it added one.
+pub(crate) async fn writers(catalog: &Catalog, graph: &mut GraphSpec) -> Result<bool> {
+    let (ctx, mut found) = (lance::deps::datafusion::prelude::SessionContext::new(), vec![]);
+    for n in graph.nodes.values() {
+        let Node::View { sql, params } = n else { continue };
+        for t in fg_store::classify::view_reads(sql, &fg_store::sql::Params::from_json(params)?, &ctx)? {
+            let written = graph.nodes.keys().any(|n| matches!(n, Name::Writer { table, .. } if *table == t));
+            let Some(id) = catalog.table_id(&t).await?.filter(|_| !written) else { continue };
+            if catalog.head(id).await?.is_none() {
+                let filter = Some("table_id = $1 AND dropped IS NULL AND ir IS NOT NULL".into());
+                let q = fg_model::record::Query { filter, binds: vec![id.0.into()], ..Default::default() };
+                found.extend(catalog.rows::<Writer>(q).await?.into_iter().map(|w| (t.clone(), w)));
+            }
+        }
+    }
+    for (table, w) in &found {
+        let saved = GraphSpec::decode(w.ir.as_deref().unwrap_or_default().as_bytes())?.nodes;
+        saved.into_iter().for_each(|(n, node)| _ = graph.nodes.entry(n).or_insert(node));
+        let node = Node::Writer { column: w.column_name.clone(), rank: None };
+        graph.nodes.insert(Name::Writer { table: table.clone(), source: w.source.clone() }, node);
+    }
+    Ok(!found.is_empty())
 }
 
 /// Removes what table `source` wrote as a writer: the rows under each such writer's rank, and

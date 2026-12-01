@@ -13,7 +13,7 @@ use arrow_array::{ArrayRef, BinaryArray, RecordBatch};
 use fg_link::{Link, Listener, Stream};
 use fg_model::formats::blob_span;
 use fg_model::ids::{GenId, TableId};
-use fg_model::wire::{ActorCall, BlobGet, BlobInfo, Mark, Msg};
+use fg_model::wire::{ActorCall, BlobGet, BlobInfo, Ended, Mark, Msg, Outcome};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
 use lance::deps::datafusion::arrow::buffer::{Buffer, OffsetBuffer};
@@ -69,15 +69,22 @@ fn bad(name: &str) -> Error {
 }
 
 /// Forwards one writer's pushes into the follower gen's input, each tagged with the writer:
-/// `Advanced([])` first (the edge is open here), then its events; a close or a break ends it.
+/// `Advanced([])` first (the edge is open here), then its events; a close ends it, a break fails it.
 async fn edge(host: &Host, stream: &Stream) -> Result<()> {
     let (writer, table, generation) = gens(stream.name())?;
     let Some(Msg::Push(_)) = stream.recv().await? else {
         return Err(Error::Invalid(format!("stream {}: the first message is not Push", stream.name())));
     };
-    let input = host.gens.lock().unwrap().get(&generation).cloned().flatten();
-    let input = input
-        .ok_or_else(|| Error::NotFound(format!("generation {} reads no live input here", generation.0)))?;
+    // Its gen may start after its writer's (a rank's after its dealer's): it waits, up to `HOSTING`.
+    let (mut started, deadline) = (host.started.subscribe(), tokio::time::Instant::now() + HOSTING);
+    let input = loop {
+        if let Some(input) = host.gens.lock().unwrap().get(&generation).cloned().flatten() {
+            break input;
+        }
+        if tokio::time::timeout_at(deadline, started.changed()).await.is_err() {
+            return Err(Error::NotFound(format!("generation {} reads no live input here", generation.0)));
+        }
+    };
     let opened = Msg::Mark(Mark::Advanced(fg_model::ids::Pos(vec![])));
     if input.send((writer, Some(table), opened)).await.is_err() {
         return Ok(()); // the gen ended or was fenced; the writer's rows are moot
@@ -94,7 +101,12 @@ async fn edge(host: &Host, stream: &Stream) -> Result<()> {
         Ok(())
     };
     let done = events().await;
-    drop(input.send((writer, Some(table), Msg::Mark(Mark::End))).await);
+    // A broken edge is no end: its rows are lost here (`inbox::Writers::take` fails the lease).
+    let outcome = done.as_ref().map_err(|e| Outcome::Failed(e.failure())).err();
+    let end = outcome.map_or(Msg::Mark(Mark::End), |outcome| {
+        Msg::Ended(Ended { generation: writer, last: vec![], outcome })
+    });
+    drop(input.send((writer, Some(table), end)).await);
     done
 }
 

@@ -254,10 +254,12 @@ pub(crate) async fn push(
     // row taken earlier would reach no follower.
     let Some(first) = followers.recv().await else { return };
     refollow((writer, table), &dial, (&mut links, &mut edges), first).await;
+    let mut pushed = false; // a follower joining later missed rows: it gets no edge (`Writers::take`)
     loop {
         tokio::select! {
             msg = rows.recv() => {
                 let Some(msg) = msg else { break };
+                pushed |= matches!(msg, Msg::Rows { .. } | Msg::Void(_));
                 let mut kept = vec![];
                 for (f, edge) in edges {
                     if fits(&edge, &msg) && edge.send(msg.clone()).await.is_ok() {
@@ -269,7 +271,11 @@ pub(crate) async fn push(
                 edges = kept;
                 drop(out.send(msg).await);
             }
-            Some(now) = followers.recv() => refollow((writer, table), &dial, (&mut links, &mut edges), now).await,
+            Some(now) = followers.recv() => {
+                let now = now.into_iter().filter(|f| !pushed || edges.iter().any(|e| e.0 == f.generation));
+                let now = now.collect();
+                refollow((writer, table), &dial, (&mut links, &mut edges), now).await
+            }
         }
     }
     for (_, edge) in edges {

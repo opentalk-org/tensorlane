@@ -58,7 +58,7 @@ impl View {
     ) -> Result<View> {
         let given = spill.clone();
         let spill = &Spill { dir: format!("{}/v{block}", spill.dir), ..spill.clone() };
-        let plan = Linear::plan(&ctx, sql, &live).await?;
+        let plan = Linear::plan(&ctx, sql, &live).await.map_err(df)?;
         let (mut inputs, mut fixed) = (live.clone(), vec![]);
         for t in scans(&plan) {
             if !inputs.iter().any(|i| i.0 == t) {
@@ -73,7 +73,7 @@ impl View {
         }
         let plan = match fixed.is_empty() {
             true => plan,
-            false => Linear::plan(&ctx, sql, &inputs).await?,
+            false => Linear::plan(&ctx, sql, &inputs).await.map_err(df)?,
         };
         // Planning stood empty tables in for the fixed sides; a view run whole reads the real ones.
         for (k, provider) in &fixed {

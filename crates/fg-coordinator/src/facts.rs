@@ -119,18 +119,6 @@ pub async fn plan(
 pub struct HeadCache(Mutex<HashMap<TableId, (u64, SchemaRef)>>);
 
 impl HeadCache {
-    /// The columns of `name` at `head`: cached, or read once through the SQL provider.
-    pub async fn columns(
-        &self,
-        ctx: &SessionContext,
-        t: TableId,
-        name: &str,
-        head: Option<u64>,
-    ) -> Result<BTreeSet<String>> {
-        let schema = self.schema(ctx, t, name, head).await?;
-        Ok(schema.fields().iter().map(|f| f.name().clone()).collect())
-    }
-
     /// The schema of `name` at `head`: cached, or read once through the SQL provider.
     pub async fn schema(
         &self,
@@ -139,11 +127,15 @@ impl HeadCache {
         name: &str,
         head: Option<u64>,
     ) -> Result<SchemaRef> {
-        let cached = self.0.lock().unwrap().get(&t).filter(|(v, _)| Some(*v) == head).map(|e| e.1.clone());
-        match cached {
-            Some(schema) => Ok(schema),
-            None => self.read(ctx, t, name, head).await,
+        if let Some((_, schema)) = self.0.lock().unwrap().get(&t).filter(|(v, _)| Some(*v) == head) {
+            return Ok(schema.clone());
         }
+        let table = ctx.table_provider(sql::table_ref(name)).await;
+        let schema = table.map_err(|e| Error::Failed(format!("table {name}: {e}")))?.schema();
+        if let Some(v) = head {
+            self.0.lock().unwrap().insert(t, (v, schema.clone()));
+        }
+        Ok(schema)
     }
 
     /// The stored schema of `t` (a table with rows): cached, which rounds and edits keep
@@ -155,33 +147,15 @@ impl HeadCache {
         let tables = catalog.tables().await?;
         let name =
             &tables.iter().find(|x| x.id == t).ok_or_else(|| Error::NotFound(format!("table {t:?}")))?.name;
-        self.read(&sql::context(store, catalog).await?, t, name, catalog.head(t).await?).await
-    }
-
-    async fn read(
-        &self,
-        ctx: &SessionContext,
-        t: TableId,
-        name: &str,
-        head: Option<u64>,
-    ) -> Result<SchemaRef> {
-        let table = ctx
-            .table_provider(sql::table_ref(name))
-            .await
-            .map_err(|e| Error::Failed(format!("table {name}: {e}")))?;
-        if let Some(v) = head {
-            self.0.lock().unwrap().insert(t, (v, table.schema()));
-        }
-        Ok(table.schema())
+        self.schema(&sql::context(store, catalog).await?, t, name, catalog.head(t).await?).await
     }
 
     /// A round committed `changes`, moving each table to the head in `heads`.
     pub fn committed(&self, changes: &[Change], heads: &BTreeMap<TableId, u64>) {
         let mut cache = self.0.lock().unwrap();
         for c in changes {
-            let (Some((v, schema)), Some(head)) = (cache.get_mut(&c.table), heads.get(&c.table)) else {
-                continue;
-            };
+            let Some(head) = heads.get(&c.table) else { continue };
+            let Some((v, schema)) = cache.get_mut(&c.table) else { continue };
             let schemas = c.files.iter().map(|f| f.schema.as_ref().clone());
             match Schema::try_merge(std::iter::once(schema.as_ref().clone()).chain(schemas)) {
                 Ok(merged) => (*v, *schema) = (*head, Arc::new(merged)),
@@ -266,8 +240,7 @@ pub async fn lease_state(
         let Some(v) = v else { continue };
         let files = catalog.files(*t, *v).await?;
         if *t == table {
-            let run = |f: &File| RunRef::of(f);
-            state.id_runs = files.iter().filter(|f| f.column_name.is_none()).map(run).collect();
+            state.id_runs = files.iter().filter(|f| f.column_name.is_none()).map(RunRef::of).collect();
             let writes: BTreeSet<&str> = columns.iter().map(|c| c.0.as_str()).collect();
             let coverage = catalog.coverage(table).await?.into_iter();
             state.coverage = coverage.filter(|c| writes.contains(c.column_name.as_str())).collect();
@@ -286,15 +259,12 @@ pub async fn lease_state(
     for &key in op_keys {
         let kept = catalog.keeps(key).await?;
         keys.extend(&kept);
-        if !kept.is_empty() {
-            state.keeps.push((key, kept));
-        }
+        state.keeps.extend(Some((key, kept)).filter(|k| !k.1.is_empty()));
     }
     for key in keys {
-        let run = |f: File| RunRef::of(&f);
         // Cell runs only: the node reads a hit as a cell run (1→N runs in fragments: N-cell item 10).
         let cells = catalog.cell_runs(&[key]).await?.into_iter().filter(|f| f.column_name.is_some());
-        state.cache.push((key, cells.map(run).collect()));
+        state.cache.push((key, cells.map(|f| RunRef::of(&f)).collect()));
     }
     Ok(state)
 }

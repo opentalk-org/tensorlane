@@ -54,16 +54,13 @@ pub(crate) async fn view(
             f.table_id == t && head.is_none_or(|v| f.version <= v && f.retired.is_none_or(|r| r as u64 > v))
         };
         let files = state.files.iter().filter(read).cloned().collect();
-        let recipes: Vec<_> = state.recipes.iter().filter(|r| r.table_id == t).cloned().collect();
+        let recipes = state.recipes.iter().filter(|r| r.table_id == t).cloned().collect();
         let declared =
             state.declared.iter().filter(|d| d.0 == t).map(|d| (d.1.clone(), d.2.clone())).collect();
         let followed =
             lease.inputs.is_empty() || lease.options.follow || lease.inputs.iter().any(|i| i.table == t);
         match followed && !name.contains(['@', '.']) {
-            true => {
-                let empty = crate::stored::ids(&recipes);
-                live.push((name.to_owned(), schema(store, at, (files, recipes), &declared).await?, empty))
-            }
+            true => live.push((name.to_owned(), schema(store, at, (files, recipes), &declared).await?)),
             false => {
                 let fixed = fg_store::tables::provider(store, t, at.1, files, recipes, &declared).await?;
                 let fixed =

@@ -173,16 +173,14 @@ impl Linear {
         ctx: &SessionContext,
         sql: &str,
         inputs: &[(String, SchemaRef)],
-    ) -> Result<LogicalPlan> {
+    ) -> datafusion::error::Result<LogicalPlan> {
         for (k, (name, edge)) in inputs.iter().enumerate() {
-            let schema = sql_schema(edge, k);
-            let empty = MemTable::try_new(schema, vec![vec![]]).map_err(df)?;
+            let empty = MemTable::try_new(sql_schema(edge, k), vec![vec![]])?;
             let named = datafusion::common::TableReference::bare(name.as_str()); // as written: `Tin`
-            ctx.deregister_table(named.clone()).map_err(df)?;
-            ctx.register_table(named, Arc::new(empty)).map_err(df)?;
+            ctx.deregister_table(named.clone())?;
+            ctx.register_table(named, Arc::new(empty))?;
         }
-        let plan = ctx.state().create_logical_plan(sql).await.map_err(df)?;
-        let plan = ctx.state().optimize(&plan).map_err(df)?;
+        let plan = ctx.state().optimize(&ctx.state().create_logical_plan(sql).await?)?;
         Ok(match plan {
             LogicalPlan::Sort(s) => Arc::unwrap_or_clone(s.input),
             plan => plan,

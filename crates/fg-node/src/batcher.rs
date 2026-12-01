@@ -7,11 +7,11 @@
 //!   its own seed (dynamic batching: it doubles while calls are quick and halves when slow).
 //! - **Attempts.** A failed call of several rows (an OOM, or any failure of a `Batch` call) is
 //!   halved and each half called again, so successful siblings keep their values and a bad row is
-//!   isolated. A row a row op's call reports failed is called again alone; a failed single row is
-//!   called again up to `retries` attempts in all, after the backoff of
-//!   `fg_model::config::Backoff`; an OOM of a single row is final: it cannot fit alone. A timeout
-//!   (per row of the call) is a failed attempt; in a call of several rows each row goes again
-//!   alone, as halves would each wait out a timeout again.
+//!   isolated. The rows a row op's call reports failed, or all its rows when the call fails as a
+//!   whole (not an OOM), are called again together up to `retries` attempts in all, after the
+//!   backoff of `fg_model::config::Backoff`; an OOM of a single row is final: it cannot fit alone.
+//!   A timeout (per row of the call) is a failed attempt; in a call of several rows each row goes
+//!   again alone, as halves would each wait out a timeout again.
 //! - **Order.** `flight::Ordered` runs work concurrently and releases it in arrival order.
 //! - **Concurrency.** Calls in flight are limited; an OOM halves the limit and each success grows
 //!   it by one, up to the op's maximum.

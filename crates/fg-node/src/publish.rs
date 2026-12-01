@@ -72,7 +72,7 @@ pub struct Publisher {
     stale: BTreeSet<u64>,
     /// The table's `index=` columns: each fragment gets an index run per column.
     pub index: Vec<String>,
-    /// The widest type of each column the table holds or this lease wrote (`typed`).
+    /// The widest type of each column the table holds or this lease wrote (`stored::cast_up`).
     pub(crate) types: BTreeMap<String, arrow_schema::DataType>,
     /// The publishers of the lease's other tables, which publish with it (`publish_all`).
     pub(crate) siblings: Vec<Publisher>,
@@ -200,6 +200,8 @@ impl Publisher {
     /// Writes `rows` (`_id`, `_pos`, …, in `_pos` order) as a fragment of the next part (`Entry`),
     /// `_id` run in the tail, hashes to the part's `Ids`.
     pub async fn rows(&mut self, store: &Store, rows: &RecordBatch) -> Result<FileId> {
+        let rows = &crate::stored::cast_up(&mut self.types, rows)?;
+        self.store.get_or_insert_with(|| store.clone()); // `recast` reads its files back
         if self.ids.1.last().is_some_and(|(_, b)| b.schema() != rows.schema()) {
             self.publish_all(Round::Now).await?; // one type per part: the round widens between them
         }

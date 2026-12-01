@@ -193,7 +193,8 @@ async fn a_checkpoint_publishes_before_its_put_lands() {
     // A GC marked the pack: parts 1 and 2 are refused, and come again in order with a new pack.
     p.publish(Round::Interval).await.unwrap();
     assert_eq!(next(&stream).await.seq, 2);
-    let refused = |seq| Msg::Refused(Refused { seq, kind: ErrorKind::Transient, why: "gc".into() });
+    let refused =
+        |seq| Msg::Refused(Refused { seq, kind: ErrorKind::Transient, why: "gc".into(), cast: vec![] });
     let ((), ()) = (stream.send(refused(1)).await.unwrap(), stream.send(refused(2)).await.unwrap());
     let (packed, settled) = (p.packed.clone(), tokio::spawn(async move { p.settled().await }));
     let (one, two) = (next(&stream).await, next(&stream).await);

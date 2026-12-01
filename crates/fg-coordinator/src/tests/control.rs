@@ -14,7 +14,7 @@ use fg_store::catalog::{Advance, RoundRecord};
 async fn cover(s: &Shared) {
     let (t, ctx) = (s.table("t").await.unwrap(), sql::context(&s.store, &s.catalog).await.unwrap());
     let v = s.catalog.head(t).await.unwrap().unwrap();
-    s.facts.columns(&ctx, t, "t", Some(v)).await.unwrap();
+    s.facts.schema(&ctx, t, "t", Some(v)).await.unwrap();
     let first = s.catalog.files(t, v).await.unwrap().remove(0);
     let fragment = first.id;
     let (column_name, op_key) = ("y".to_owned(), Key([7; 16]));

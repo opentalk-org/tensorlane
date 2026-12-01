@@ -48,6 +48,8 @@ pub struct Writer {
     pub column_name: Option<String>,
     pub defined: Time,
     pub dropped: Option<Time>,
+    /// The graph that makes `source` (`DefineWriter`), reopened to run it from any process.
+    pub ir: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]

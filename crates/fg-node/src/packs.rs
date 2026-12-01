@@ -259,13 +259,36 @@ impl Publisher {
         self.flushed(false).await?; // every part handed over is sent and in `unacked`
         let (acked, mut parts) = (self.outbox.acked(), std::mem::take(&mut *self.unacked.lock().unwrap()));
         let last = parts.back().map_or(r.seq, |p| p.1.seq);
+        for (n, t) in &r.cast {
+            let f: arrow_schema::Field =
+                serde_json::from_str(t).map_err(|e| Error::Corrupt(format!("{n}: {e}")))?;
+            self.types.insert(n.clone(), f.data_type().clone());
+        }
         for (ids, part) in parts.iter_mut().filter(|p| p.1.seq >= r.seq && p.1.seq > acked) {
+            if !r.cast.is_empty() {
+                self.recast(part).await?;
+            }
             self.repack(part).await?;
             self.handoff(Send::Again(ids.clone(), part.clone()), false).await?;
         }
         let mut unacked = self.unacked.lock().unwrap();
         *unacked = parts.into_iter().chain(unacked.drain(..)).collect();
         self.stale = (r.seq + 1..=last).collect();
+        Ok(())
+    }
+
+    /// Writes `part`'s fragments again, under the same ids, with their columns cast up to `types`:
+    /// they are this lease's own files, not committed, so no id changes.
+    async fn recast(&mut self, part: &mut Part) -> Result<()> {
+        let Some(store) = self.store.clone() else { return Ok(()) };
+        for f in &mut part.files {
+            let rows = fg_store::tables::fragment_file(&store, self.table, f.id, f.size).await?;
+            let rows = crate::stored::cast_up(&mut self.types, &rows)?;
+            *f = super::data_file(
+                f.id,
+                fg_store::tables::write_indexed(&store, self.table, f.id, &rows, &self.index).await?,
+            );
+        }
         Ok(())
     }
 

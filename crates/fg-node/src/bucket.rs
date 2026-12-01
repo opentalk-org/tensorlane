@@ -181,7 +181,7 @@ impl Sink for engine::Sink {
         let n = batch.num_rows() as u32;
         Box::pin(async move {
             let file = engine::Sink::rows(self, &batch).await?;
-            self.downstream(Msg::Rows { batch, file }).await;
+            self.downstream(Msg::Rows { batch: crate::sink::addressed(file, &batch)?, file }).await;
             Ok(Loc { file, row: 0, n })
         })
     }

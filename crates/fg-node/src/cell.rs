@@ -122,29 +122,21 @@ impl Shared {
             for (file, rows) in runs {
                 let run = col.hits.cache.iter().find(|f| f.id == file).cloned();
                 let run = run.ok_or_else(|| Error::Corrupt(format!("hit in unknown run c{}", file.0)))?;
-                hits.push(Msg::Mark(Mark::Hits(Hits {
-                    column: col.stage.column.clone(),
-                    run: Box::new(run),
-                    rows,
-                })));
+                let (column, run) = (col.stage.column.clone(), Box::new(run));
+                hits.push(Msg::Mark(Mark::Hits(Hits { column, run, rows })));
             }
         }
-        let mut computed: Vec<u32> = vec![];
-        for (i, c) in stages.iter().enumerate() {
-            self.cells(i, c)?;
-        }
-        let mut out = self.out.lock().unwrap();
+        stages.iter().enumerate().try_for_each(|(i, c)| self.cells(i, c))?;
+        let (mut out, mut computed) = (self.out.lock().unwrap(), BTreeSet::<u32>::new());
         for c in &stages {
             out.errors.extend(c.errors.clone());
             out.calls.extend(c.calls.clone());
             computed.extend(&c.computed);
         }
-        computed.sort();
-        computed.dedup();
         let batch = &stages.last().expect("a lease has stages").batch;
         let computed = match computed.len() == batch.num_rows() {
             true => batch.clone(),
-            false => take_record_batch(batch, &UInt32Array::from(computed))?,
+            false => take_record_batch(batch, &UInt32Array::from_iter_values(computed))?,
         };
         Ok((computed, batch.clone(), hits))
     }

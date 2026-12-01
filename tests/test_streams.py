@@ -142,10 +142,10 @@ def ok(job):
 
 def test_n_to_1_gives_a_value_and_n_to_m_a_table(p):
     t = table(p)
-    v, o = fg.op(total)(t.x), fg.op(pairs)(t)
+    v, o = fg.op(total)(t.x), p.table("o", fg.op(pairs)(t))  # an unnamed table has no SQL name
     ok(p.run(v, o))
     assert p.get(v) == 21
-    assert col(p, o.name, "v")[:4] == [1, -1, 2, -2]
+    assert col(p, "o", "v")[:4] == [1, -1, 2, -2]
 
 
 def test_each_iter_is_a_new_pass_in_table_order(p, tmp_path):
@@ -259,7 +259,7 @@ def test_stream_oom_twice_in_one_link_fails_the_call(p, tmp_path):
 
 def test_source_yields_of_and_result(p):
     log = p.table("log", fg.op(trainer, resume="state")(4))
-    metrics = log.of(Metric)
+    metrics = p.table("metrics", log.of(Metric))
     ok(p.run(log, metrics))
     assert col(p, metrics.name, "step") == [0, 1, 2, 3]
     assert p.get(log.result) == {"final": 4}

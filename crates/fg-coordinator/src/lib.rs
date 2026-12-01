@@ -40,10 +40,11 @@ pub mod validate;
 
 use arrow_array::RecordBatch;
 use blocks::Blocks;
+use fence::Why;
 use fg_model::Result;
 use fg_model::ids::{GenId, JobId, Key, TableId};
 use fg_model::record::JobState;
-use fg_model::wire::{Ended, Notice, Outcome, Reply, Rpc};
+use fg_model::wire::{Ended, ErrorKind, Notice, Outcome, Reply, Rpc};
 use fg_store::{catalog::Catalog, objstore::Store};
 use intake::Intake;
 pub use jobs::ControlError;
@@ -283,11 +284,15 @@ impl Shared {
         self.wake.notify_one();
     }
 
-    /// A lease ended. A failed one fails its job, unless its rank group restarts; a done one
-    /// drains once its last parts commit.
+    /// A lease ended. A failed one fails its job, unless its rank group restarts or its live edge
+    /// lost rows (`Gone`): then it is relet from the store; a done one drains once its last parts commit.
     pub(crate) async fn ended(&self, Ended { generation, last, outcome }: Ended) {
-        if matches!(&outcome, Outcome::Failed(f) if self.rank_failed(generation, f).await) {
-            return;
+        match &outcome {
+            Outcome::Failed(f) if f.kind == ErrorKind::Gone => {
+                return self.fence(generation, Why::Lost).await;
+            }
+            Outcome::Failed(f) if self.rank_failed(generation, f).await => return,
+            _ => {}
         }
         let (job, fenced) = {
             let mut intake = self.intake.lock().unwrap();

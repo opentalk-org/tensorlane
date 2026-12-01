@@ -88,10 +88,10 @@ async fn outcome<'a, T: Send + 'a>(
             t.limit.timed(rows.len(), started.elapsed());
             let entry = (rows, Ok(value));
             (t.done)(&entry.0, &entry.1, &bad.iter().map(|b| b.0).collect::<Vec<_>>());
-            // Rows that raised go again alone; their entries come later, so they win.
-            let alone = bad.into_iter().map(|(i, f)| again(entry.0[i], tried, f, entry.0.len() > 1, t));
-            let alone = futures::future::join_all(alone.collect::<Vec<_>>()).await.into_iter().flatten();
-            return std::iter::once(entry).chain(alone).collect();
+            // Rows that raised go again together; their entries come later, so they win.
+            let bad = bad.into_iter().map(|(i, f)| (entry.0[i], f)).collect();
+            let shared = entry.0.len() > 1;
+            return std::iter::once(entry).chain(again(bad, tried, shared, t).await).collect();
         }
         Err(fault) => fault,
     };
@@ -100,44 +100,48 @@ async fn outcome<'a, T: Send + 'a>(
         let alone = rows.into_iter().map(|r| one(vec![r], tried, t));
         return futures::future::join_all(alone).await.into_iter().flatten().collect();
     }
-    if rows.len() > 1 {
-        if matches!(fault, Fault::Oom(..)) {
+    // An OOM halves, as does any failure of a `Batch` call; a row op's rows raise on their own,
+    // so its call failing as a whole fails them all alike: they go again together.
+    let oom = matches!(fault, Fault::Oom(..));
+    if rows.len() > 1 && (oom || !t.handoff) {
+        if oom {
             t.limit.oom();
         }
         let (a, b) = rows.split_at(rows.len() / 2);
         let halves = [one(a.to_vec(), tried, t), one(b.to_vec(), tried, t)];
         return futures::future::join_all(halves).await.into_iter().flatten().collect();
     }
-    again(rows[0], tried, fault, false, t).await
+    again(rows.into_iter().map(|r| (r, fault.clone())).collect(), tried, false, t).await
 }
 
-/// After `row` failed with `fault`: called again alone while attempts remain. An OOM in a call of
+/// After `failed` rows failed: called again together while attempts remain. An OOM in a call of
 /// several rows (`shared`) may fit alone, so it costs no attempt; alone it is final.
 fn again<'a, T: Send + 'a>(
-    row: usize,
+    failed: Vec<(usize, Fault)>,
     tried: u32,
-    fault: Fault,
     shared: bool,
     t: &'a Tries<'a, T>,
 ) -> BoxFuture<'a, Called<T>> {
     Box::pin(async move {
-        let oom = matches!(fault, Fault::Oom(..));
+        if failed.is_empty() {
+            return vec![];
+        }
+        let oom = failed.iter().any(|f| matches!(f.1, Fault::Oom(..)));
         if oom {
             t.limit.oom();
         }
         let tried = tried + u32::from(!(oom && shared));
-        match (oom && !shared, tried < t.policy.retries) {
-            (false, true) => {
-                let wait = t.policy.backoff.wait(tried.saturating_sub(1), Duration::ZERO).unwrap_or_default();
-                tokio::time::sleep(wait).await;
-                one(vec![row], tried, t).await
-            }
-            _ => {
-                let entry = (vec![row], Err(Failure { fault, attempts: tried.max(1) }));
-                (t.done)(&entry.0, &entry.1, &[]);
-                vec![entry]
-            }
+        if !(oom && !shared) && tried < t.policy.retries {
+            let wait = t.policy.backoff.wait(tried.saturating_sub(1), Duration::ZERO).unwrap_or_default();
+            tokio::time::sleep(wait).await;
+            return one(failed.into_iter().map(|f| f.0).collect(), tried, t).await;
         }
+        let entries = failed
+            .into_iter()
+            .map(|(row, fault)| (vec![row], Err(Failure { fault, attempts: tried.max(1) })));
+        let entries: Called<T> = entries.collect();
+        entries.iter().for_each(|e| (t.done)(&e.0, &e.1, &[]));
+        entries
     })
 }
 

@@ -262,3 +262,24 @@ async fn steal_is_not_a_fence() {
     let errors = texts(&p, "SELECT CAST(count(*) AS VARCHAR) FROM fg.errors").await;
     assert_eq!(errors, ["0"]);
 }
+
+#[tokio::test]
+async fn a_reader_that_starts_after_its_writer_ended_reads_its_rows() {
+    let (_s, p) = open("a_reader_that_starts_after_its_writer_ended_reads_its_rows").await;
+    typed_table(&p, 2, 20).await;
+    for n in 0..2 {
+        p.faults(n).inject("lease/", Fault::Hold);
+    }
+    let job = p.run(&copy_graph()).await.unwrap();
+    let ((reader, rgen), (_, wgen)) = (holder_of(&p, false).await, holder_of(&p, true).await);
+    eprintln!("M3P gens reader {reader} {rgen} writer {wgen} {:?}", leases(&p).await);
+    // Only the reader's lease stays held: its writer runs, pushes to nobody and ends first.
+    p.faults(reader).inject(&format!("lease/{rgen}"), Fault::Hold);
+    (0..2).for_each(|n| p.faults(n).clear("lease/"));
+    eventually(DEADLINE, async || leases(&p).await.iter().all(|l| l.1 != wgen)).await;
+    eprintln!("M3P writer gone {:?}", leases(&p).await);
+    p.faults(reader).clear(&format!("lease/{rgen}"));
+    let state = p.wait(&job).await.unwrap();
+    assert_eq!(state, JobState::Succeeded, "{:?}", texts(&p, "SELECT message FROM fg.errors").await);
+    copied_in_order(&p, 40).await;
+}

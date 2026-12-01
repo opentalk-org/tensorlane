@@ -154,13 +154,20 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken) -> Result<(Hi
 }
 
 /// A round's type verdict: failed jobs, parts that wait `(stream, index)`, columns to widen.
-type Types = (Vec<(JobId, String)>, Vec<(usize, usize)>, Widen);
+type Types = (Vec<(JobId, String)>, Vec<(usize, usize)>, Widen, Vec<(usize, usize, Cast)>);
+
+/// The stored types of a part's narrower columns, as `DataFile.columns` holds them (`Refused::cast`).
+pub type Cast = Vec<(String, String)>;
+
+/// Parts refused for their writer to cast up: `(stream, seq, cast)`.
+pub type Recast = Vec<(usize, u64, Cast)>;
 
 /// The jobs failed by type validation, with the evidence; a `Null` (in `[]`) takes the other type.
 /// A fragment column wider than the stored one waits for its widen; wider than another part's of
 /// the round, for the next round. A part writes each column in one type (`Publisher::rows`).
 fn types<'a>(parts: &[(usize, usize, JobId, &'a Part)], stored: &Stored) -> Types {
-    let (mut seen, mut failed, mut defer, mut widen) = (BTreeMap::new(), vec![], vec![], vec![]);
+    let (mut seen, mut failed, mut defer, mut widen, mut recast) =
+        (BTreeMap::new(), vec![], vec![], vec![], vec![]);
     let wider = |h: Option<&DataType>, f: &Field| {
         let t = f.data_type();
         h.is_some_and(|h| {
@@ -178,21 +185,32 @@ fn types<'a>(parts: &[(usize, usize, JobId, &'a Part)], stored: &Stored) -> Type
         }
     }
     for &(s, i, job, p) in parts {
-        let have = |f: &Field| stored.get(&p.table)?.field_with_name(f.name()).ok().map(|h| h.data_type());
+        let field = |f: &Field| stored.get(&p.table)?.field_with_name(f.name()).ok();
+        let have = |f: &Field| field(f).map(|h| h.data_type());
         let (name, of) = (fg_store::schema::type_name, |f: &Field| low.get(&(p.table, f.name().clone())));
-        let two = |f: &Field| fragments(p).any(|g| g.name() == f.name() && g.data_type() != f.data_type());
+        // A part narrower than the stored column goes back to its writer, which casts it up.
+        let narrow = |f: &Field| field(f).filter(|h| wider(Some(f.data_type()), h));
         let differ = |f: &Field| {
             let (h, t) = (have(f), f.data_type());
-            h.is_some_and(|h| !wider(Some(h), f) && name(h) != name(t) && commit::filled(h, t).is_none())
-        };
-        let why = fragments(p).find(two).map(|f| format!("a part writes column {} in two types", f.name()));
-        let why = why.or_else(|| {
-            fragments(p).find(differ).map(|f| {
-                format!("column {} is {}; the part writes {}", f.name(), have(&f).unwrap(), f.data_type())
+            h.is_some_and(|h| {
+                !wider(Some(h), f)
+                    && narrow(f).is_none()
+                    && name(h) != name(t)
+                    && commit::filled(h, t).is_none()
             })
+        };
+        let why = fragments(p).find(differ).map(|f| {
+            format!("column {} is {}; the part writes {}", f.name(), have(&f).unwrap(), f.data_type())
         });
         if let Some(why) = why {
             failed.push((job, why));
+            continue;
+        }
+        let cast = |h: &Field| Some((h.name().clone(), serde_json::to_string(h).ok()?));
+        let cast: Cast = fragments(p).filter_map(|f| narrow(&f).and_then(cast)).collect();
+        if !cast.is_empty() {
+            defer.push((s, i));
+            recast.push((s, i, cast));
             continue;
         }
         let late: Vec<Field> =
@@ -219,7 +237,7 @@ fn types<'a>(parts: &[(usize, usize, JobId, &'a Part)], stored: &Stored) -> Type
             Err(why) => failed.push((job, why)),
         }
     }
-    (failed, defer, widen)
+    (failed, defer, widen, recast)
 }
 
 /// Column `name`'s type as `DataFile.columns`, `CellFile.value_type` and `files.value_type` hold it: its
@@ -249,6 +267,8 @@ pub struct Plan {
     pub deletes: BTreeMap<TableId, Vec<RowAddr>>,
     /// Stored columns widened after the commit (`compact::rewrite_all`), for parts that wait on them.
     pub widen: Widen,
+    /// Parts narrower than their stored columns, refused for their writer to cast up: `(stream, seq, cast)`.
+    pub recast: Recast,
 }
 
 /// Stored columns a round widens: `(job, table, field)`.
@@ -276,7 +296,7 @@ pub(crate) async fn stored(s: &crate::Shared, taken: &Taken) -> Result<Stored> {
 /// Deps outside the taken parts were committed when they were taken.
 pub fn plan(taken: &Taken, job: impl Fn(StreamId) -> JobId, hits: &Hits, stored: &Stored) -> Plan {
     let mut limits: Vec<usize> = taken.iter().map(|(_, ps)| ps.len()).collect();
-    let (mut failed, mut widen): (Vec<(JobId, String)>, Widen) = (vec![], vec![]);
+    let (mut failed, mut widen, mut recast): (Vec<(JobId, String)>, Widen, Recast) = (vec![], vec![], vec![]);
     let all: BTreeSet<FileId> =
         taken.iter().flat_map(|(_, ps)| ps.iter().flat_map(|p| provides(&p.part))).collect();
     loop {
@@ -300,7 +320,12 @@ pub fn plan(taken: &Taken, job: impl Fn(StreamId) -> JobId, hits: &Hits, stored:
             }
         }
         let flat: Vec<_> = parts.values().flatten().map(|p| (p.0, p.1, p.2, &p.3.part)).collect();
-        let ((mut fail, mut defer, wide), mut deletes) = (types(&flat, stored), BTreeMap::new());
+        let ((mut fail, mut defer, wide, narrow), mut deletes) = (types(&flat, stored), BTreeMap::new());
+        for (k, i, cast) in narrow {
+            if !recast.iter().any(|r| r.0 == k) {
+                recast.push((k, taken[k].1[i].part.seq, cast));
+            }
+        }
         for w in wide {
             if !widen.iter().any(|v| (v.1, v.2.name()) == (w.1, w.2.name())) {
                 widen.push(w);
@@ -316,7 +341,7 @@ pub fn plan(taken: &Taken, job: impl Fn(StreamId) -> JobId, hits: &Hits, stored:
             deletes.insert(*t, v.deletes);
         }
         if fail.is_empty() && defer.is_empty() {
-            return Plan { keep, failed, deletes, widen };
+            return Plan { keep, failed, deletes, widen, recast };
         }
         for (j, why) in fail {
             for (s, (id, _)) in taken.iter().enumerate() {

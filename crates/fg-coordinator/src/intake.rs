@@ -122,19 +122,9 @@ impl Intake {
     /// Opens the streams of a new lease's generation.
     pub fn lease(&mut self, g_id: GenId, job: JobId, grant: IdGrant) {
         let files = Files { low: grant.first(), above: BTreeSet::new() };
-        let streams = BTreeMap::new();
-        let g = Gen {
-            job,
-            fenced: false,
-            grant,
-            files,
-            used: 0,
-            asking: false,
-            streams,
-            last: None,
-            in_round: 0,
-            finals: None,
-        };
+        let (streams, last, finals, used, in_round) = (BTreeMap::new(), None, None, 0, 0);
+        let g =
+            Gen { job, fenced: false, grant, files, used, asking: false, streams, last, in_round, finals };
         self.gens.insert(g_id, g);
     }
 
@@ -171,8 +161,6 @@ impl Intake {
         Some(g.streams.iter().map(|(t, s)| (*t, s.received)).collect())
     }
 
-    /// Drops every pending part that read one of `lost` (a fenced producer's files that will never
-    /// commit), and the later parts of its stream: they leave the frontier, so the relet redoes them.
     /// The append of `files` failed: the parts that read them are cut now (`unread`) or on arrival.
     pub(crate) fn abandon(&mut self, files: &BTreeSet<FileId>) -> Vec<GenId> {
         self.editing.retain(|f| !files.contains(f));
@@ -188,6 +176,8 @@ impl Intake {
         part.deps.iter().any(|d| self.abandoned.contains(d))
     }
 
+    /// Drops every pending part that read one of `lost` (a fenced producer's files that will never
+    /// commit), and the later parts of its stream: they leave the frontier, so the relet redoes them.
     /// Returns the gens it cut.
     pub(crate) fn unread(&mut self, lost: &BTreeSet<FileId>) -> Vec<GenId> {
         let mut cut = vec![];
@@ -249,10 +239,10 @@ impl Intake {
     /// Whether file `id` is committed. An id no open generation holds is committed: a generation
     /// is closed only once all its parts are.
     pub fn is_committed(&self, id: FileId) -> bool {
-        let Some(g) = self.gens.values().find(|g| g.grant.holds(id)) else {
-            return !self.editing.contains(&id);
-        };
-        g.files.above.contains(&id.0) || g.files.low.is_none_or(|l| id.0 < l)
+        let g = self.gens.values().find(|g| g.grant.holds(id));
+        g.map_or(!self.editing.contains(&id), |g| {
+            g.files.above.contains(&id.0) || g.files.low.is_none_or(|l| id.0 < l)
+        })
     }
 
     /// Every live dep of a pending part on another open gen's file: `(consumer, producer, file)`.
@@ -299,9 +289,11 @@ impl Intake {
 
     /// Drops the parts a fenced gen published that could not close.
     pub(crate) fn drop_pending(&mut self, g_id: GenId) {
-        for s in self.gens.get_mut(&g_id).into_iter().flat_map(|g| g.streams.values_mut()) {
-            s.pending.clear();
-        }
+        self.gens
+            .get_mut(&g_id)
+            .into_iter()
+            .flat_map(|g| g.streams.values_mut())
+            .for_each(|s| s.pending.clear());
     }
 
     /// The committed state of stream `(g, table)`, for notices.
@@ -312,14 +304,12 @@ impl Intake {
         Some(Committed { generation: g_id, table, seq, low, above })
     }
 
-    /// Puts parts a round took and did not commit back in front of their stream.
     /// A round is done with the parts it took of stream `id`, committed or not.
     pub(crate) fn settle(&mut self, (g_id, _): StreamId) {
-        if let Some(g) = self.gens.get_mut(&g_id) {
-            g.in_round = g.in_round.saturating_sub(1);
-        }
+        self.gens.get_mut(&g_id).into_iter().for_each(|g| g.in_round = g.in_round.saturating_sub(1));
     }
 
+    /// Puts parts a round took and did not commit back in front of their stream.
     pub(crate) fn untake(&mut self, (g_id, table): StreamId, parts: Vec<Pending>) {
         let Some(s) = self.gens.get_mut(&g_id).and_then(|g| g.streams.get_mut(&table)) else { return };
         s.pending.splice(0..0, parts);
@@ -363,11 +353,8 @@ impl Intake {
             g.in_round == 0 && g.last.as_ref().is_some_and(|last| last.iter().all(committed))
         };
         let ids: Vec<GenId> = self.gens.iter().filter(|(_, g)| done(g)).map(|(id, _)| *id).collect();
-        let close = |g: Gen| (g.job, g.streams.into_keys().collect());
-        ids.into_iter()
-            .map(|id| (id, close(self.gens.remove(&id).expect("listed"))))
-            .map(|(id, (j, t))| (id, j, t))
-            .collect()
+        let close = |id: GenId, g: Gen| (id, g.job, g.streams.into_keys().collect());
+        ids.into_iter().map(|id| close(id, self.gens.remove(&id).expect("listed"))).collect()
     }
 
     /// How many gens `job` has, if every one drains once `kept` (stream → last seq) commits.
@@ -385,37 +372,20 @@ impl Intake {
         Some(n)
     }
 
+    /// Bytes of the files `g_id`'s uncommitted parts write.
+    pub(crate) fn pending_bytes(&self, g_id: GenId) -> u64 {
+        let streams = self.gens.get(&g_id).into_iter().flat_map(|g| g.streams.values());
+        streams.flat_map(|s| &s.pending).map(|p| part_bytes(&p.part)).sum()
+    }
+
     #[cfg(test)]
     pub(crate) fn files(&self, g_id: GenId) -> &Files {
         &self.gens[&g_id].files
     }
 }
 
-impl crate::Shared {
-    /// Takes a part from a writer; the ack follows the round that commits it.
-    pub(crate) fn publish(&self, part: Pending) -> Result<Answer, Refusal> {
-        let mut intake = self.intake.lock().unwrap();
-        let streams = intake.gens.get(&part.part.generation).into_iter().flat_map(|g| g.streams.values());
-        let pending = streams.flat_map(|s| &s.pending).map(|p| part_bytes(&p.part)).sum::<u64>();
-        let pending = pending + part_bytes(&part.part); // the generation's uncommitted bytes
-        let ask = crate::round::trigger(&part.part, pending, self.config.window);
-        let answer = intake.accept(part)?;
-        drop(intake);
-        if let (Answer::Queued, Some(why)) = (answer, ask) {
-            self.kick(why);
-        }
-        Ok(answer)
-    }
-
-    /// Parts waiting on these PUTs may commit now (O-R9).
-    pub(crate) fn landed(&self, stream: StreamId, l: &fg_model::wire::Landed) {
-        self.intake.lock().unwrap().landed(stream, l);
-        self.kick(crate::round::Trigger::Now);
-    }
-}
-
 /// Bytes of the files a part writes.
-pub fn part_bytes(p: &Part) -> u64 {
+pub(crate) fn part_bytes(p: &Part) -> u64 {
     p.cells.iter().map(|c| c.size).chain(p.files.iter().map(|f| f.size)).sum()
 }
 

@@ -193,3 +193,35 @@ async fn late_round_orders_by_position() {
     assert_eq!(e.p.wait(&first).await.unwrap(), JobState::Succeeded);
     assert_eq!(e.get("merged", "x").await, [1, 2, 3, 4].map(Some));
 }
+
+#[tokio::test]
+async fn a_stale_writers_int_part_commits_as_float_after_another_writer_widens() {
+    let e = open("a_stale_writers_int_part_commits_as_float_after_another_writer_widens", ROUND).await;
+    e.define("a", &[("1", 1), ("2", 2)]).await;
+    let floats: ArrayRef = Arc::new(arrow_array::Float64Array::from(vec![3.5, 4.5]));
+    let ids: ArrayRef = Arc::new(StringArray::from(vec!["3", "4"]));
+    e.p.define("b", RecordBatch::try_from_iter([("_id", ids), ("x", floats)]).unwrap()).await.unwrap();
+    let (mut from_a, mut from_b, links) = (GraphSpec::default(), GraphSpec::default(), e.p.links());
+    for source in ["a", "b"] {
+        let (table, source, ir) = ("merged".into(), source.into(), GraphSpec::default().encode());
+        let define =
+            fg_model::rpc::Rpc::DefineWriter { table, source, column: None, options: Default::default(), ir };
+        e.p.rpc(define, vec![]).await.unwrap();
+    }
+    from_a.write("merged", "a");
+    from_b.write("merged", "b");
+    // a's lease starts on an empty table and writes ints; its part is held until b's floats commit.
+    links.inject("publish/", Fault::Hold);
+    let first = e.p.run(&from_a).await.unwrap();
+    eventually(DEADLINE, async || links.held("publish/") > 0).await;
+    let held = links.held_on("publish/").remove(0);
+    links.inject(&held, Fault::Hold);
+    links.clear("publish/");
+    let second = e.p.run(&from_b).await.unwrap();
+    assert_eq!(e.p.wait(&second).await.unwrap(), JobState::Succeeded);
+    links.clear(&held);
+    let state = e.p.wait(&first).await.unwrap();
+    assert_eq!(state, JobState::Succeeded, "{:?}", e.sql("SELECT message FROM fg.errors").await);
+    let xs = e.sql("SELECT CAST(x AS VARCHAR) FROM merged ORDER BY _pos").await;
+    assert_eq!(xs, ["1.0", "2.0", "3.5", "4.5"], "a's ints were cast up and sent again");
+}

@@ -77,6 +77,10 @@ pub struct Region {
     pub peers: Vec<String>,
     pub session: Option<String>,
     pub only: Option<String>, // a spill-run path, for `fg retry`
+    /// With `rank`, a rows op's group spread over nodes: every rank's gen and node, by rank. Rank 0
+    /// reads the input and deals row j to rank `j mod N` over `edge/`; the others read only that.
+    #[serde(default)]
+    pub deal: Vec<Follower>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -255,6 +259,9 @@ pub struct Refused {
     pub seq: u64,
     pub kind: crate::wire::ErrorKind,
     pub why: String,
+    /// The stored types of a transient refusal's narrower columns: the writer casts them up.
+    #[serde(default)]
+    pub cast: Vec<(String, String)>,
 }
 
 /// Empty lists mean all.

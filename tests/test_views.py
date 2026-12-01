@@ -3,7 +3,7 @@ import os
 import time
 
 import pytest
-from conftest import wait_until
+from conftest import run_script, wait_until
 
 import fieldgraph as fg
 
@@ -216,3 +216,28 @@ def test_a_set_view_of_an_aggregate_without_retraction(p):
     v = p.view("v", 'SELECT _id, first_value("x") AS w FROM t GROUP BY _id')
     assert p.run(v).wait(30).status == "succeeded"
     assert sorted(r["w"] for r in p.sql("SELECT w FROM v").to_pylist()) == [0, 1, 2, 3]
+
+
+def count_to(n: int):
+    for i in range(n):
+        yield {"id": f"t{i}", "i": i}
+
+
+AGG = "SELECT CAST(i % 2 AS VARCHAR) AS _id, count(*) AS n FROM ticks GROUP BY i % 2"
+
+
+def test_a_view_runs_the_producer_of_a_table_with_no_rows_yet(p, reopen, tmp_path):
+    # execution.md:12: an unstored prerequisite runs inside the consuming job, from any process.
+    p.table("ticks", fg.op(count_to)(5))
+    assert p.run(p.view("agg", AGG)).wait(60).status == "succeeded"
+    assert rows(p, "SELECT _id, n FROM agg ORDER BY _id") == [{"_id": "0", "n": 3}, {"_id": "1", "n": 2}]
+    (tmp_path / "src.py").write_text(
+        "def count_to(n: int):\n    for i in range(n):\n        yield {'id': f't{i}', 'i': i}\n"
+    )
+    define = reopen + "from src import count_to\np.table('ticks2', fg.op(count_to)(3))\n"
+    run_script(define, tmp_path)
+    run = (
+        reopen + f"v = p.view('agg2', {AGG.replace('ticks', 'ticks2')!r})\nprint(p.run(v).wait(60).status)\n"
+    )
+    assert run_script(run, tmp_path).split()[-1] == "succeeded"
+    assert rows(p, "SELECT sum(n) AS n FROM agg2") == [{"n": 3}]

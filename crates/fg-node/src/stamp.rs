@@ -18,6 +18,7 @@ use fg_logic::ir::Param;
 use fg_logic::keys;
 use fg_model::formats::Row;
 use fg_model::ids::{FileId, Key, Pos};
+use fg_model::wire::Call;
 use fg_model::{Error, Result};
 use lance::deps::datafusion::arrow::compute::{concat_batches, take};
 use lance::deps::datafusion::arrow::ipc::reader::StreamReader;
@@ -159,12 +160,12 @@ pub(crate) fn constant(hex: &str) -> std::result::Result<(Meta, ArrayRef), Strin
     }
 }
 
-/// `batch` with `column` set to `values`, replaced in place or appended.
 /// A stage column's codec tag: the first one a worker replied or a hit stored, else its input's.
 pub(crate) fn tag<'a>(found: impl IntoIterator<Item = &'a Meta>, input: Option<&Field>) -> Meta {
     found.into_iter().find(|m| !m.is_empty()).or(input.map(|f| f.metadata())).cloned().unwrap_or_default()
 }
 
+/// `batch` with `column` set to `values`, replaced in place or appended.
 pub(crate) fn with_column(
     batch: &RecordBatch,
     column: &str,
@@ -194,25 +195,12 @@ pub(crate) fn init(op: &fg_logic::ir::OpSpec) -> Result<Option<fg_model::wire::I
 }
 
 /// The call of `op` over `args`, keyed and seeded by `key`.
-pub(crate) fn call(op: &fg_logic::ir::OpSpec, key: Key, args: RecordBatch) -> fg_model::wire::Call {
+pub(crate) fn call(op: &fg_logic::ir::OpSpec, key: Key, args: RecordBatch) -> Call {
     let (op_key, seed, lang, entry) = (op.op_key, keys::seed(&key), op.lang.clone(), op.entry.clone());
     let instance = (!op.init.is_empty()).then_some(op.op_key);
     let (method, streams, tmpdir, batch) = (None, vec![], String::new(), op.exec.batch.is_some());
-    let call_key = key;
-    fg_model::wire::Call {
-        op_key,
-        call_key,
-        seed,
-        lang,
-        entry,
-        args,
-        instance,
-        method,
-        streams,
-        tmpdir,
-        batch,
-        bundle: None, // the slots set it
-    }
+    let bundle = None; // the slots set it
+    Call { op_key, call_key: key, seed, lang, entry, args, instance, method, streams, tmpdir, batch, bundle }
 }
 
 /// The 1→N children of a parent: `_id` (the `key=` field of each record; where it is missing or

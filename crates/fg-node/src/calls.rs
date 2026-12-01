@@ -134,7 +134,7 @@ pub(crate) async fn chains(
             Split::By(by, _) => {
                 Box::new(Buckets::new(spec, hosts, call_key, &by, lease.blocks.start, starts()))
             }
-            Split::Ranks(n) => Box::new(ranks(node, lease, spec, call_key, n, packed).await?),
+            Split::Ranks(n) => ranks(node, lease, spec, call_key, n, packed).await?,
         };
         drivers.push(match (writes, value) {
             (None, false) => driver,
@@ -144,32 +144,37 @@ pub(crate) async fn chains(
     Ok(drivers)
 }
 
-/// The ranks of a rows op's group: rank r's chain (call key `bucket_key(call_key, r)`, block
-/// `blocks.start + r` when fresh) on a process of its own, started with rank r's environment.
+/// The ranks of a rows op's group this lease runs: all N (one lease), else its region's rank. Rank
+/// r's chain (call key `bucket_key(call_key, r)`, the lease's r-th block when fresh) runs on a
+/// process of its own with rank r's environment. Rank 0 deals; a rank above it reads dealt rows.
 async fn ranks(
     node: &Node,
     lease: &Lease,
     spec: ChainSpec,
-    call_key: Key,
+    key: Key,
     n: u32,
     packed: &Packed,
-) -> Result<Ranks> {
-    if lease.blocks.end - lease.blocks.start < n as i64 {
+) -> Result<Box<dyn Driver>> {
+    let mine: Vec<u32> = lease.region.rank.map_or_else(|| (0..n).collect(), |r| vec![r.0]);
+    if lease.blocks.end - lease.blocks.start < mine.len() as i64 {
         return Err(Error::Invalid(format!("a count={n} lease needs a block per rank")));
     }
-    let (peers, mut ranges) = (crate::ranks::local_peers(n)?, vec![]);
-    for r in 0..n {
+    let mut here = vec![];
+    for (i, &r) in mine.iter().enumerate() {
         let mut ranked = lease.clone();
-        (ranked.region.rank, ranked.region.peers) = (Some((r, n)), peers.clone());
+        ranked.region.rank = Some((r, n));
         let inputs = bucket::inputs(&spec);
         let host = Arc::new(calls_on(node, &ranked, &spec.op, (packed, inputs), 1).await?);
-        let key = keys::bucket_key(&call_key, r);
+        let key = keys::bucket_key(&key, r);
         let stored = lease.state.chains.iter().any(|s| s.call_key == key);
         let mut from = start(lease, key);
-        from.block += if stored { 0 } else { r as i64 };
-        ranges.push(Range::new(spec.clone(), host, from));
+        from.block += if stored { 0 } else { i as i64 };
+        here.push((r, Range::new(spec.clone(), host, from)));
     }
-    Ok(Ranks::new(ranges))
+    Ok(match crate::ranks::dealt(lease) {
+        true => Box::new(here.remove(0).1),
+        false => Box::new(Ranks::new(here, lease, n)),
+    })
 }
 
 /// The table each driver writes rows to (`table`: the lease's); none for a value's call.
@@ -281,25 +286,29 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
             };
             let h = head(table.as_str())
                 .ok_or_else(|| Error::Invalid(format!("the lease has no head of {table}")))?;
-            keys.push(keys::stream_key(h.1, column.as_deref()));
+            if tables.len() < 2 || !tables.contains(table.as_str()) {
+                keys.push(keys::stream_key(h.1, column.as_deref())); // a loop's key: its outside inputs
+            }
             let (param, table, columns) = (param.clone(), table.clone(), column.iter().cloned().collect());
             streams.push(ChainStream { param, table, id: h.1, columns });
         }
         let one = RecordBatchOptions::new().with_row_count(Some(1));
-        let args = crate::stamp::args(
-            &others,
-            &RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &one)?,
-            &[0],
-        )?;
-        let call_key = keys::cell_key(&op.op_key, &constants.0, &keys);
-        // A kept key's stored chain continues under its own call key (`keep=`).
-        let stored = |c: &Key| lease.state.chains.iter().any(|s| s.call_key == *c);
+        let empty = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &one)?;
+        let args = crate::stamp::args(&others, &empty, &[0])?;
+        let (call_key, n) = (keys::cell_key(&op.op_key, &constants.0, &keys), count(lease, &op.name));
+        let ranks = n > 1 && by.is_none() && !streams.is_empty() && value.is_none();
+        // A kept key's stored chains (its ranks' or buckets') continue under its own call key (`keep=`).
+        let chains = |c: Key| match (ranks, by) {
+            (true, _) => (0..n).map(|r| keys::bucket_key(&keys::group_key(&c, n), r)).collect(),
+            (_, Some(_)) => (0..crate::bucket::P).map(|b| keys::bucket_key(&c, b)).collect(),
+            _ => vec![c],
+        };
+        let stored = |c: &Key| chains(*c).iter().any(|k| lease.state.chains.iter().any(|s| s.call_key == *k));
         let kept = lease.state.keeps.iter().filter(|k| k.0 == op.op_key).flat_map(|k| &k.1);
         let kept = kept.map(|k| keys::cell_key(k, &constants.0, &keys)).find(stored);
         let mut call_key = kept.filter(|_| !stored(&call_key)).unwrap_or(call_key);
-        let n = count(lease, &op.name);
         let mut split = by.cloned().map_or(Split::One, |by| Split::By(by, n));
-        if n > 1 && split == Split::One && !streams.is_empty() && value.is_none() {
+        if ranks {
             (call_key, split) = (keys::group_key(&call_key, n), Split::Ranks(n));
         }
         let read_version =
@@ -330,12 +339,10 @@ pub(crate) fn open_secrets(graph: &mut fg_logic::ir::GraphSpec, values: &[(Strin
     fn open(p: &mut Param, values: &[(String, String)]) -> Result<()> {
         match p {
             Param::Secret(name) => {
-                let value =
-                    values.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str()).ok_or_else(|| {
-                        Error::Invalid(format!(
-                            "secret {name:?} is not set, or does not open with this cluster's key"
-                        ))
-                    })?;
+                let unset =
+                    || format!("secret {name:?} is not set, or does not open with this cluster's key");
+                let value = values.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+                let value = value.ok_or_else(|| Error::Invalid(unset()))?;
                 let hash = Key::derive(fg_model::ids::Domain::Cell, &[b"secret", name.as_bytes()]);
                 *p = Param::Constant { hash, value: secret_constant(name, value)? };
             }

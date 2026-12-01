@@ -11,7 +11,7 @@ import fieldgraph as fg
 
 pytestmark = pytest.mark.mvp(4)
 
-ENV = ("RANK", "WORLD_SIZE", "LOCAL_RANK", "PEERS", "MASTER_ADDR", "MASTER_PORT", "PATH")
+ENV = ("RANK", "WORLD_SIZE", "LOCAL_RANK", "PEERS", "MASTER_ADDR", "MASTER_PORT", "PATH", "FG_HOST")
 
 
 def ranked(xs: Iterator[int], log: str, die: int = -1) -> Iterator[dict]:
@@ -31,7 +31,7 @@ def ranked(xs: Iterator[int], log: str, die: int = -1) -> Iterator[dict]:
     total = torch.tensor([n])
     dist.all_reduce(total)
     with open(log, "a") as f:
-        f.write(json.dumps({k: os.environ[k] for k in ENV} | {"total": int(total)}) + "\n")
+        f.write(json.dumps({k: os.environ.get(k, "") for k in ENV} | {"total": int(total)}) + "\n")
     dist.destroy_process_group()
     return {"rank": rank, "total": int(total)}
 
@@ -45,10 +45,10 @@ def ok(job):
     return job
 
 
-def group(p, n: int, rows: int, log: str, *args, name: str | None = None):
+def group(p, n: int, rows: int, log: str, *args, name: str | None = None, cpu: float = 1):
     t = p.table("t", [{"id": str(i), "x": i} for i in range(rows)])
     op = fg.op(ranked, name=name)
-    p.worker("ranks", ops=[op], count=n)
+    p.worker("ranks", ops=[op], count=n, cpu=cpu)
     return p.table("o", op(t.x, log, *args))
 
 
@@ -94,3 +94,17 @@ def test_more_ranks_than_rows_still_gives_rank_zero_a_row(p, tmp_path):
     ok(p.run(o))
     assert p.sql("SELECT rank FROM o").to_pylist() == [{"rank": 0}]
     assert p.get(o.result) == {"rank": 0, "total": 1}, "Table.result is rank 0's return"
+
+
+@pytest.mark.cluster_only
+def test_a_group_no_node_holds_spans_nodes(p, tmp_path):
+    # Each rank takes a whole node's CPUs, so the two ranks of the group run on two nodes.
+    cpu = max(r["cpu"] for r in p.sql("SELECT cpu FROM fg.nodes").to_pylist())
+    log = str(tmp_path / "log")
+    job = p.run(group(p, 2, 10, log, cpu=cpu))
+    assert job.wait(60).status == "succeeded", job.status
+    recs = sorted(records(log), key=lambda r: r["RANK"])
+    assert len({r["FG_HOST"] for r in recs}) == 2, "the ranks ran on two nodes"
+    assert {r["total"] for r in recs} == {10}, "they met in one all-reduce across the nodes"
+    by_rank = p.sql("SELECT rank, x FROM o ORDER BY x").to_pylist()
+    assert [r["rank"] for r in by_rank] == [i % 2 for i in range(10)], "row j goes to rank j mod N"

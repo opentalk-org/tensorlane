@@ -211,6 +211,11 @@ pub(crate) async fn run(s: &Arc<Shared>) {
             kept.push((id, parts));
         }
     }
+    for (k, seq, cast) in plan.recast.iter().filter(|r| !failed.contains(&jobs[&settle[r.0]])) {
+        let why = "a column is narrower than the stored one".to_string();
+        let seqs = s.intake.lock().unwrap().rewind(settle[*k], *seq);
+        refuse(s, settle[*k], seqs, &why, cast).await;
+    }
     for (job, why) in plan.failed {
         s.fail(job, format!("validation: {why}")).await;
     }
@@ -223,7 +228,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     };
     let cx = crate::edits::Ctx { store: &s.store, catalog: &s.catalog, blocks: &s.blocks };
     for (job, t, f) in &plan.widen {
-        if let Err(e) = crate::edits::widen_column(&cx, *t, f.name(), f.data_type()).await {
+        if let Err(e) = crate::literal::widen_column(&cx, *t, f.name(), f.data_type()).await {
             s.fail(*job, format!("widen {}: {e}", f.name())).await;
         }
         s.facts.forget(*t);
@@ -251,12 +256,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
             for (id, parts) in &kept {
                 let from = parts.iter().map(|p| p.part.seq).min().unwrap_or(1);
                 let later = s.intake.lock().unwrap().rewind(*id, from);
-                let Some(stream) = s.fleet.lock().unwrap().publish_stream(*id) else { continue };
-                for seq in parts.iter().map(|p| p.part.seq).chain(later) {
-                    let kind = fg_model::wire::ErrorKind::Transient;
-                    let refused = fg_model::wire::Refused { seq, kind, why: why.clone() };
-                    let _ = stream.send(fg_model::wire::Msg::Refused(refused)).await;
-                }
+                refuse(s, *id, parts.iter().map(|p| p.part.seq).chain(later).collect(), &why, &vec![]).await;
             }
         }
         // Store faults were retried below; what reaches here is permanent.
@@ -273,6 +273,17 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     }
     s.end_drained().await;
     s.relet_ready(n).await;
+}
+
+/// Refuses parts `seqs` of stream `id` as transient: the writer sends them again, its narrower
+/// columns cast up to `cast` (`Refused::cast`).
+async fn refuse(s: &Shared, id: StreamId, seqs: Vec<u64>, why: &str, cast: &validate::Cast) {
+    let Some(stream) = s.fleet.lock().unwrap().publish_stream(id) else { return };
+    for seq in seqs {
+        let (kind, why, cast) = (fg_model::wire::ErrorKind::Transient, why.to_owned(), cast.clone());
+        let _ =
+            stream.send(fg_model::wire::Msg::Refused(fg_model::wire::Refused { seq, kind, why, cast })).await;
+    }
 }
 
 /// Commits the kept parts and the round's failure records in one commit; returns the tables.

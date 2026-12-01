@@ -19,7 +19,7 @@ use fg_model::{Error, Result};
 use fg_store::objstore::Store;
 use futures::future::BoxFuture;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, atomic::AtomicU64, atomic::Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -108,9 +108,9 @@ pub struct Node {
     pub(crate) window: Window,
     /// Blobs its workers put, until a cell run naming them is published.
     pub(crate) puts: crate::serve::Puts,
-    /// The commit interval and the lease deadline, in ms.
-    interval: AtomicU64,
-    deadline: AtomicU64,
+    /// The commit interval and the lease deadline.
+    interval: Duration,
+    deadline: Duration,
 }
 
 impl Node {
@@ -120,20 +120,9 @@ impl Node {
         let env = &config.runtime;
         let window = Window::new(fg_store::objstore::window(0));
         let procs = Arc::new(Procs::new(config.launchers, IDLE)?);
-        let ms = |d: Duration| AtomicU64::new(d.as_millis() as u64);
-        let (interval, deadline) = (ms(env.commit_interval), ms(env.lease_deadline));
+        let (interval, deadline) = (env.commit_interval, env.lease_deadline);
         let puts = Default::default();
         Ok(Node { store: config.store, procs, host, window, puts, interval, deadline })
-    }
-
-    /// One part per `d`: the coordinator's commit interval.
-    pub fn set_interval(&self, d: Duration) {
-        self.interval.store(d.as_millis().max(1) as u64, Relaxed);
-    }
-
-    /// A lease waiting on the coordinator for `d` with no answer fails.
-    pub fn set_deadline(&self, d: Duration) {
-        self.deadline.store(d.as_millis() as u64, Relaxed);
     }
 
     /// A system lease (core-model §4 "system ops"): a compaction rewrites `fragments` of its
@@ -198,8 +187,11 @@ impl Node {
         p.probed(lease.heads.iter().find(|h| h.1 == lease.table).and_then(|h| h.2).unwrap_or(0));
         p.probe = crate::sink::Probe::of(&self.store, &lease, &ir.graph);
         p.index = lease.options.index.clone();
+        if let Some(&(t, v)) = lease.lance.iter().find(|l| l.0 == lease.table) {
+            let stored = arrow_schema::Schema::from(&self.store.manifest(t, v).await?.schema); // `stored::cast_up`
+            p.types = stored.fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
+        }
         p.errors_to = records_to(&lease, fg_store::system::ERRORS);
-        let ms = |a: &AtomicU64| Duration::from_millis(a.load(Relaxed));
         let (mut calls, system) = (vec![], [fg_store::system::CALLS, fg_store::system::LOGS]); // their rows: K9
         for to in system.into_iter().filter_map(|n| records_to(&lease, n)) {
             let mut o = Publisher::new(lease.generation, to.2, publish(to.2).await?, outbox.sibling());
@@ -207,7 +199,7 @@ impl Node {
             calls.push(o);
         }
         if let Some((mut actor, asks)) = crate::calls::actor(self, &lease, &ir, &p.packed).await? {
-            let mut sink = Sink::new(self.store.clone(), p, out, ms(&self.interval));
+            let mut sink = Sink::new(self.store.clone(), p, out, self.interval);
             sink.puts = self.puts.clone();
             sink.tables(calls.into_iter().map(|c| (c, mpsc::channel(1).0)).collect(), BTreeSet::new());
             if lease.region.rank.is_some() {
@@ -252,7 +244,7 @@ impl Node {
         let reads = reads.flat_map(|(i, d)| d.inputs().into_iter().map(move |r| (i, Some(r.table))));
         let by_other = |(i, t): &(usize, _)| outs.iter().enumerate().any(|(j, o)| j != *i && o == t);
         let internal = reads.filter(by_other).filter_map(|r| r.1).collect();
-        let mut sink = Sink::new(self.store.clone(), p, rows, ms(&self.interval));
+        let mut sink = Sink::new(self.store.clone(), p, rows, self.interval);
         sink.puts = self.puts.clone();
         // The fg.calls sibling has no followers, so no push.
         let mut push = |p: &Publisher| match p.errors_to {
@@ -265,7 +257,7 @@ impl Node {
         sink.fragments = gated.then(|| (first, queue.clone(), None));
         sink.supersede(&lease.state.stale);
         let control = tokio::spawn(answer(control, at.0, queue, replies, (followers, notices)));
-        let done = drive(drivers, feed, sink, (&outbox, ms(&self.deadline))).await;
+        let done = drive(drivers, feed, sink, (&outbox, self.deadline)).await;
         control.abort();
         for push in pushes {
             drop(push.await);

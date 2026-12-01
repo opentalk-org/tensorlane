@@ -11,12 +11,14 @@
 
 use crate::Shared;
 use crate::facts;
+use crate::jobs::Event;
 use crate::round::Trigger;
 use fg_logic::fence::{Dep, Producer, cascade};
 use fg_logic::ir::LeaseIr;
 use fg_model::Result;
 use fg_model::ids::FileId;
 use fg_model::ids::{GenId, JobId};
+use fg_model::record::{Job, JobState};
 use fg_model::wire::{Fence, Lease, Msg, Notice, Work};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -201,6 +203,7 @@ impl Shared {
                         seq,
                         kind: fg_model::wire::ErrorKind::Invalid,
                         why: why.to_owned(),
+                        cast: vec![],
                     };
                     let _ = stream.send(Msg::Refused(refused)).await;
                 }
@@ -237,11 +240,11 @@ impl Shared {
     /// Fails the job by `op`'s failure (its `fg.errors` row names it).
     pub(crate) async fn fail_by(&self, job: JobId, why: String, op: Option<String>) {
         self.refuse_writer(job, &why).await;
-        self.stop(job, crate::jobs::Event::Fail(why, op)).await;
+        self.stop(job, Event::Fail(why, op)).await;
     }
 
     /// Fences the job's generations (once each, no frontier) and ends it.
-    pub(crate) async fn stop(&self, job: JobId, event: crate::jobs::Event) {
+    pub(crate) async fn stop(&self, job: JobId, event: Event) {
         let gens = self.intake.lock().unwrap().gens_of(job);
         for g in gens {
             self.fence(g, Why::Cancel).await;
@@ -251,27 +254,19 @@ impl Shared {
     }
 
     /// Records the job's terminal state; `wait` reports a record that could not be stored.
-    pub(crate) async fn finish(&self, job: JobId, event: crate::jobs::Event) {
+    pub(crate) async fn finish(&self, job: JobId, event: Event) {
         let Some(run) = self.runs.lock().unwrap().remove(&job) else { return };
         self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
-        let state =
-            crate::jobs::next(self.jobs.state(job).unwrap_or(fg_model::record::JobState::Running), &event);
-        let (reason, op) = match &event {
-            crate::jobs::Event::Fail(why, op) => (Some(why.clone()), op.as_deref()),
-            _ => (None, None),
-        };
-        if let Some(why) = &reason {
-            let _ = self.record_failure(job, why, op).await; // the job's state says it failed
+        let record = self.terminal(&run, &run.counts, &event);
+        let (state, reason) = (record.status, record.error.clone());
+        if let (Some(why), Event::Fail(_, op)) = (&reason, &event) {
+            let _ = self.record_failure(job, why, op.as_deref()).await; // the job's state says it failed
         }
         // Recorded in the store before `wait` hears of it: a recovered host still reports it. A
         // job whose last round carried its end (`ending`) is recorded already.
         let stored = match run.record.status == state && reason.is_none() {
             true => Ok(()),
             false => {
-                let finished = Some(crate::jobs::now());
-                let (error, progress) =
-                    (reason.clone(), Some(crate::metrics::final_counts(&run, &run.counts)));
-                let record = fg_model::record::Job { status: state, finished, error, progress, ..run.record };
                 let edges = run.edges.edits(job, &run.counts, std::iter::empty());
                 let edit = (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record));
                 crate::blocks::edit(self, std::iter::once(edit).chain(edges).collect()).await
@@ -282,7 +277,7 @@ impl Shared {
     }
 
     /// Stores a job that failed as it started: its `fg.errors` row, then its record.
-    pub(crate) async fn record_failed(&self, record: &fg_model::record::Job) -> Result<()> {
+    pub(crate) async fn record_failed(&self, record: &Job) -> Result<()> {
         let why = record.error.as_deref().unwrap_or_default();
         tried(|| self.record_failure(record.id, why, None)).await?;
         let edit = || (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()));
@@ -341,7 +336,7 @@ impl Shared {
         &self,
         kept: &[(crate::intake::StreamId, Vec<crate::intake::Pending>)],
         jobs: &std::collections::HashMap<crate::intake::StreamId, JobId>,
-    ) -> Vec<fg_model::record::Job> {
+    ) -> Vec<Job> {
         let last: BTreeMap<crate::intake::StreamId, u64> =
             kept.iter().filter_map(|(id, ps)| Some((*id, ps.last()?.part.seq))).collect();
         let (intake, runs) = (self.intake.lock().unwrap(), self.runs.lock().unwrap());
@@ -353,18 +348,27 @@ impl Shared {
             let mut counts = run.counts.clone();
             let mine = kept.iter().filter(|(id, _)| jobs[id] == *job).flat_map(|(_, ps)| ps);
             mine.flat_map(|p| &p.part.cells).for_each(|c| _ = tally(&mut counts, c));
-            let running = self.jobs.state(*job).unwrap_or(fg_model::record::JobState::Running);
-            let status =
-                crate::jobs::next(running, &crate::jobs::Event::End(counts.values().copied().collect()));
-            let finished = Some(crate::jobs::now());
-            let progress = Some(crate::metrics::final_counts(run, &counts));
-            out.push(fg_model::record::Job { status, finished, error: None, progress, ..run.record.clone() });
+            out.push(self.terminal(run, &counts, &Event::End(counts.values().copied().collect())));
         }
         out
     }
 
+    /// The terminal record of `run` on `event`, with `counts`: its state, end time, failure and progress.
+    fn terminal(
+        &self,
+        run: &crate::Run,
+        counts: &BTreeMap<String, crate::jobs::Count>,
+        event: &Event,
+    ) -> Job {
+        let status = crate::jobs::next(self.jobs.state(run.record.id).unwrap_or(JobState::Running), event);
+        let error = if let Event::Fail(why, _) = event { Some(why.clone()) } else { None };
+        let (finished, progress) =
+            (Some(crate::jobs::now()), Some(crate::metrics::final_counts(run, counts)));
+        Job { status, finished, error, progress, ..run.record.clone() }
+    }
+
     /// Marks `ended` recorded: `finish` writes their records again only if they end otherwise.
-    pub(crate) fn recorded(&self, ended: Vec<fg_model::record::Job>) {
+    pub(crate) fn recorded(&self, ended: Vec<Job>) {
         let mut runs = self.runs.lock().unwrap();
         ended.into_iter().for_each(|j| _ = runs.get_mut(&j.id).map(|r| r.record = j));
     }

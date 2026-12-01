@@ -216,10 +216,12 @@ fn committed(
         Some(only) if first => only.clone(),
         _ => files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()).map(|f| f.id).collect(),
     };
-    let fragments = fragments.into_iter().filter(|f| !i.skip.contains(f)).collect();
+    let dealt = crate::ranks::dealt(lease); // its rows come over its dealer's edge
+    let fragments = fragments.into_iter().filter(|f| !dealt && !i.skip.contains(f)).collect();
     let head = lease.heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
     let queue = Fragments::new(fragments, gated && first);
-    let Some(v) = lease.lance.iter().find(|l| l.0 == t).map(|l| l.1).or(head) else {
+    let v = lease.lance.iter().find(|l| l.0 == t).map(|l| l.1).or(head);
+    let Some(v) = v.filter(|_| !dealt) else {
         return (futures::stream::empty().boxed(), queue);
     };
     let recipes = state.recipes.iter().filter(|r| r.table_id == t).cloned().collect::<Vec<_>>();
@@ -259,6 +261,12 @@ pub(crate) fn feed(
     dir: &std::path::Path,
 ) -> Result<(Events, (TableId, Queue))> {
     let inputs = inputs(drivers, lease.table);
+    let tables: Vec<TableId> = inputs.iter().map(|i| i.table).collect();
+    let dealt = crate::ranks::dealt(lease).then(|| (lease.clone(), &tables)).map(|(mut l, t)| {
+        crate::ranks::follow_dealer(&mut l, t);
+        l
+    });
+    let lease = dealt.as_ref().unwrap_or(lease);
     let Some(first) = inputs.first().map(|i| i.table) else {
         // Every table it reads comes from its own drivers (a loop component): a closed feed.
         return Ok((mpsc::channel(1).1, (lease.table, Fragments::new(vec![], false))));

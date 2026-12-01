@@ -9,7 +9,7 @@
 //!
 //! Admission, before any stream of a TCP link: its token (`admit`).
 
-use crate::placement::{Offer, Procs, admits, fits, need};
+use crate::placement::{Offer, Procs, admits, fits, need, place_all};
 use fg_link::Link;
 use fg_logic::ir::{GraphSpec, Param};
 use fg_model::Result;
@@ -81,22 +81,30 @@ pub fn check(
             "secret {name:?} is not set, or does not open with this cluster's key"
         )));
     }
-    // A rows op's `count=N` ranks share one lease, so one node holds them all (`groups`).
+    // A rows op's `count=N` ranks: one lease where a node holds them all, else one per rank (`groups`).
     let ranked = graph.nodes.values().filter_map(|n| match n {
         fg_logic::ir::Node::Rows { op, by: None, .. } if !n.streams().is_empty() => Some(op.name.as_str()),
         _ => None,
     });
     let ranked: BTreeSet<&str> = ranked.collect();
     for w in workers {
-        let procs =
-            if w.ops.iter().any(|l| ranked.contains(l.op.as_str())) { Procs::Count } else { Procs::One };
-        let fit = facts.nodes.iter().any(|n| fits(n, std::slice::from_ref(w), procs, version));
+        let fit = facts.nodes.iter().any(|n| fits(n, std::slice::from_ref(w), Procs::One, version));
+        let ranks = w.count as usize * w.ops.iter().any(|l| ranked.contains(l.op.as_str())) as usize;
+        let offers: Vec<(Offer, usize)> = facts.nodes.iter().map(|n| (n.clone(), 0)).collect();
+        let spread = |n| place_all(&offers, &vec![(std::slice::from_ref(w), Procs::One); n], version);
         match (fit, facts.nodes.is_empty()) {
+            (true, _) if ranks > 1 && spread(ranks).is_none() => out.push(Finding::Wait(
+                w.name.clone(),
+                format!(
+                    "capacity: {ranks} ranks need cpu {}, gpu {}, memory {:?} each",
+                    w.cpu, w.gpu, w.memory
+                ),
+            )),
             (true, _) => {}
             (false, true) => {
                 out.push(Finding::Warn(format!("no node is connected yet to run worker {:?}", w.name)))
             }
-            (false, false) => out.push(match short(&facts.nodes, w, procs, version) {
+            (false, false) => out.push(match short(&facts.nodes, w, version) {
                 Some(why) => Finding::Wait(w.name.clone(), why),
                 None => Finding::Fail(format!(
                     "worker {:?} needs cpu {}, gpu {}, memory {:?}, hosts {:?}: no node has that",
@@ -114,12 +122,12 @@ pub fn check(
 }
 
 /// Why no node that may run `w` holds it, or `None` when no node may run it (hosts, version).
-fn short(nodes: &[Offer], w: &WorkerDef, procs: Procs, version: &str) -> Option<String> {
+fn short(nodes: &[Offer], w: &WorkerDef, version: &str) -> Option<String> {
     let may: Vec<&Offer> = nodes.iter().filter(|n| admits(n, std::slice::from_ref(w), version)).collect();
     let most = |f: fn(&Offer) -> f64| {
         may.iter().map(|o| f(o)).fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))))
     };
-    let (cpu, gpu, memory) = need(std::slice::from_ref(w), procs.most());
+    let (cpu, gpu, memory) = need(std::slice::from_ref(w), 1);
     let gb = |b: f64| format!("{:.1}GB", b / 1e9);
     match (most(|o| o.memory as f64)?, memory) {
         (m, Some(need)) if need as f64 > m => {

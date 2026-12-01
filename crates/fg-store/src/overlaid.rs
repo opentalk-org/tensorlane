@@ -101,22 +101,14 @@ impl Part {
                 let b = b?;
                 let addr = b.column_by_name(ADDR).expect("read with row addresses");
                 let addr = addr.as_any().downcast_ref::<UInt64Array>().expect("row addresses are u64");
-                let mut columns: Vec<ArrayRef> = vec![];
-                let mut next_data = 0;
+                let (mut columns, mut data): (Vec<ArrayRef>, _) = (vec![], b.columns().iter());
                 for i in &projection {
-                    if *i == job_at {
-                        columns.push(Arc::new(StringArray::from(vec![job.as_deref(); b.num_rows()])));
-                        continue;
-                    }
-                    match cells.iter().find(|c| c.0 == *i) {
-                        Some((_, c)) => {
-                            columns.push(column(c, addr, schema.field(columns.len()).data_type())?)
-                        }
-                        None => {
-                            columns.push(b.column(next_data).clone());
-                            next_data += 1;
-                        }
-                    }
+                    let ty = schema.field(columns.len()).data_type();
+                    columns.push(match cells.iter().find(|c| c.0 == *i) {
+                        _ if *i == job_at => Arc::new(StringArray::from(vec![job.as_deref(); b.num_rows()])),
+                        Some((_, c)) => column(c, addr, ty)?,
+                        None => data.next().expect("the data columns come in projection order").clone(),
+                    });
                 }
                 columns.extend(with_addr.then(|| Arc::new(addr.clone()) as ArrayRef));
                 // `count(*)` projects no column, so batches carry their row count.
@@ -207,4 +199,34 @@ async fn next(
     let h = &mut heads[m].1;
     *h = h.take().filter(|h| end < h.1.num_rows()).map(|(k, b, _)| (k, b, end));
     Ok(Some(out))
+}
+
+/// The `columns` and `_rowaddr` of fragment `f` of `t` (`size` bytes), an append's not yet committed
+/// (`Notice::accepted`), as `tables::fragment_rows` reads it once committed over `at`: typed as the
+/// table types them, a column the file lacks null. An error when the table lacks one.
+pub async fn accepted(
+    store: &Store,
+    (t, f, size): (fg_model::ids::TableId, FileId, u64),
+    at: (Option<u64>, Vec<File>, Vec<fg_model::record::Recipe>),
+    columns: &[String],
+) -> Result<RecordBatch> {
+    let path = crate::tables::file_path(store, t, &format!("f{}", f.0));
+    if size <= 1 << 20 {
+        store.local.read_whole(&path); // one GET, as `local::read_small` reads committed fragments
+    }
+    let rows = crate::lancefile::read_file(store, &path, size, lance_io::ReadBatchParams::RangeFull).await?;
+    let table = crate::overlay::addressed_provider(store, t, at.0, at.1, at.2).await?.schema();
+    let addr = (0..rows.num_rows() as u32).map(|r| u64::from(RowAddr::new(f, r)));
+    let (addr, mut fields, mut arrays): (ArrayRef, _, _) =
+        (Arc::new(UInt64Array::from_iter_values(addr)), vec![], vec![]);
+    for c in columns.iter().map(String::as_str).chain([ADDR]) {
+        let field = table.field_with_name(c)?.clone();
+        arrays.push(match (c, rows.column_by_name(c)) {
+            (ADDR, _) => addr.clone(),
+            (_, Some(a)) => crate::schema::cast(c, a, field.data_type())?,
+            (_, None) => new_null_array(field.data_type(), rows.num_rows()),
+        });
+        fields.push(field);
+    }
+    Ok(RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)?)
 }

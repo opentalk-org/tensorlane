@@ -5,19 +5,17 @@
 
 use crate::jobs::{ControlError, Target};
 use arrow_array::{RecordBatch, cast::AsArray};
-use fg_logic::ir::OpSpec;
-use fg_logic::ir::{GraphSpec, Name, Node};
+use fg_logic::ir::{GraphSpec, Name, Node, OpSpec};
 use fg_model::Result;
 use fg_model::fleet::ValueRow;
 use fg_model::ids::{FileId, JobId, Key, TableId};
 use fg_model::lease::LeaseOptions;
 use fg_model::part::ValueAt;
 use fg_model::record::{Coverage, Query, Recipe, TableKind};
-use fg_model::rpc::RunOptions;
-use fg_model::rpc::SliceRows;
-use fg_model::rpc::Submit;
+use fg_model::rpc::{RunOptions, SliceRows, Submit};
 use fg_store::catalog::Catalog;
 use fg_store::objstore::Store;
+use lance::deps::datafusion::arrow::compute::cast;
 
 /// The options of a lease running `names` on `t`: the run's `follow` and `limit`, its slices, the
 /// op keys it refreshes, and `t`'s `index=` columns and `disk_cache=`.
@@ -82,10 +80,7 @@ async fn slices(
             let batches = fg_store::sql::query_with(store, catalog, &slice.sql, &params).await?;
             let mut values = vec![];
             for b in batches.iter().filter(|b| b.num_columns() > 0) {
-                let text = lance::deps::datafusion::arrow::compute::cast(
-                    b.column(0),
-                    &arrow_schema::DataType::Utf8,
-                )?;
+                let text = cast(b.column(0), &arrow_schema::DataType::Utf8)?;
                 values.extend(AsArray::as_string::<i32>(&text).iter().flatten().map(String::from));
             }
             out.push((op.op_key, values));
@@ -125,9 +120,17 @@ pub(crate) async fn unchanged(
             ) => (rows, op, constants, over, params),
             (Name::Writer { source, .. }, _) if names.contains(&Name::Rows(source.clone())) => continue,
             (Name::Rows(_), Some(node @ Node::Rows { op, over: None, by: None, .. })) => {
-                let (key, refresh) =
-                    ((t, op.op_key, run.limit), refreshes(graph, std::slice::from_ref(name), run));
-                if refresh || !crate::resume::returned(catalog, key, &node.streams()).await? {
+                // A loop member's chain is under its own table; it reads the other members' as they grow.
+                let own = |n| fg_logic::loops::output_table(graph, n);
+                let loop_tables: Vec<&str> = names.iter().filter_map(own).collect();
+                let outside =
+                    node.streams().into_iter().filter(|s| loop_tables.len() < 2 || !loop_tables.contains(s));
+                let at = catalog.table_id(own(name).unwrap_or_default()).await?.unwrap_or(t);
+                let (outside, mut done) = (outside.collect::<Vec<_>>(), false);
+                for k in std::iter::once(op.op_key).chain(catalog.keeps(op.op_key).await?) {
+                    done = done || crate::resume::returned(catalog, (at, k, run.limit), &outside).await?;
+                }
+                if !done || refreshes(graph, std::slice::from_ref(name), run) {
                     return Ok(false);
                 }
                 rows_ops += 1;
@@ -211,8 +214,9 @@ pub(crate) fn refreshes(graph: &GraphSpec, names: &[Name], run: &RunOptions) -> 
 }
 
 /// `submit` with each target column it names but does not define (reopened from another process)
-/// filled with its current recipe's node from the defining job's IR, and that job's bundle. A run
-/// whose ops come from two bundles (its own and a stored recipe's) is refused naming the column.
+/// filled with its current recipe's node from the defining job's IR, and that job's bundle, and
+/// with the saved writers of each table a view reads with no rows yet (`writers`). A run whose ops
+/// come from two bundles (its own and a stored recipe's) is refused naming the column.
 pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result<Option<Submit>> {
     use fg_logic::ir::Target;
     let mut graph = GraphSpec::decode(&submit.ir)?;
@@ -225,7 +229,7 @@ pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result
             }
         }
     }
-    if missing.is_empty() {
+    if !crate::indexes::writers(catalog, &mut graph).await? && missing.is_empty() {
         return Ok(None);
     }
     let own = graph.nodes.values().any(|n| !matches!(n, Node::Writer { .. } | Node::View { .. }));
@@ -233,13 +237,9 @@ pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result
     for (name, table, column) in missing {
         let undefined = || fg_model::Error::Invalid(format!("column {table}.{column} has no recipe to run"));
         let t = catalog.table_id(&table).await?.ok_or_else(undefined)?;
-        let recipes = catalog.recipes(t).await?;
-        let job = recipes
-            .into_iter()
-            .find(|r| r.column_name == column)
-            .and_then(|r| r.job)
-            .ok_or_else(undefined)?;
-        let job = catalog.job(job).await?.ok_or_else(undefined)?;
+        let recipe = catalog.recipes(t).await?.into_iter().find(|r| r.column_name == column);
+        let job =
+            catalog.job(recipe.and_then(|r| r.job).ok_or_else(undefined)?).await?.ok_or_else(undefined)?;
         let node = GraphSpec::decode(job.ir.as_deref().unwrap_or_default().as_bytes())?.nodes.remove(&name);
         graph.nodes.insert(name, node.ok_or_else(undefined)?);
         if bundle.get_or_insert_with(|| job.bundle.clone()) != &job.bundle {

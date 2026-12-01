@@ -186,8 +186,8 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             if old != new {
                 let computed = s.computed(t, &table, &old).await;
                 let ctx = sql::context(&s.store, &s.catalog).await?;
-                let columns = s.facts.columns(&ctx, t, &table, s.catalog.head(t).await?).await?;
-                let taken = columns.contains(&new)
+                let schema = s.facts.schema(&ctx, t, &table, s.catalog.head(t).await?).await?;
+                let taken = schema.field_with_name(&new).is_ok()
                     || s.catalog.recipes(t).await?.iter().any(|r| r.column_name == new);
                 if taken || new.starts_with('_') {
                     return Err(Error::Invalid(format!("column {table}.{new} exists or is reserved")).into());
@@ -195,7 +195,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
                 match computed {
                     // An input column: its Lance field, renamed in place at t's next version, after
                     // fresh fragment ids (a crash between costs a recompute) so every reader recomputes.
-                    Err(Error::NotFound(_)) if columns.contains(&old) => {
+                    Err(Error::NotFound(_)) if schema.field_with_name(&old).is_ok() => {
                         let _lock = s.locks.lock([t]).await;
                         let recipes = s.catalog.recipes(t).await?;
                         let args = recipes.iter().map(|r| (r.column_name.as_str(), &r.args.0[..]));
@@ -246,7 +246,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         Rpc::DefineWriter { table, source, column, options, ir } => {
             crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir, None).await?;
-            crate::indexes::define_writer(&s.catalog, &table, source, column).await?;
+            crate::indexes::define_writer(&s.catalog, &table, source, column, &ir).await?;
             s.place(&table, options.store.as_deref()).await?;
             reply(Reply::Done)
         }

@@ -157,3 +157,31 @@ async fn a_call_failing_mid_way_keeps_its_answered_rows_and_hands_the_rest() {
     calls.sort();
     assert_eq!(calls, [vec![0, 1, 2, 3], vec![1], vec![2], vec![3]], "no answered row runs again");
 }
+
+#[tokio::test]
+async fn a_row_op_retries_failed_rows_together_and_never_splits_a_raised_call() {
+    // A call raising outside its rows (the op fails to load) fails every row the same way, and
+    // rows raising inside a call fail alike: halving or one call per row would make about 2n calls.
+    let user = || Fault::User { type_name: "E".into(), message: "m".into(), traceback: String::new() };
+    let seen = Mutex::new(vec![]);
+    let call = |rows: Vec<usize>, _: Option<Arc<Running>>| -> BoxFuture<'_, Answer<Vec<usize>>> {
+        seen.lock().unwrap().push(rows.clone());
+        let bad = rows.iter().enumerate().filter(|(_, r)| **r % 2 == 1).map(|(i, _)| (i, user())).collect();
+        let got = if rows[0] >= 100 { Err(user()) } else { Ok((rows, bad)) };
+        Box::pin(async move { got })
+    };
+    let (policy, limit) = (policy(3), Limit::new(4));
+    let t = Tries { handoff: true, ..tries(&policy, &limit, &call) };
+    let got = attempt(vec![(0..8).collect(), (100..108).collect()], &t).await;
+    let failed = |r: &Vec<usize>| {
+        got.iter().filter(|g| g.0 == *r).any(|g| g.1.as_ref().is_err_and(|f| f.attempts == 3))
+    };
+    assert!((100..108).chain([1, 3, 5, 7]).all(|r| failed(&vec![r])), "{got:?}");
+    let mut seen = seen.into_inner().unwrap();
+    seen.sort();
+    let want: Vec<Vec<usize>> = [vec![0, 1, 2, 3, 4, 5, 6, 7], vec![1, 3, 5, 7], vec![1, 3, 5, 7]]
+        .into_iter()
+        .chain(std::iter::repeat_n((100..108).collect(), 3))
+        .collect();
+    assert_eq!(seen, want, "3 attempts of each call, the failed rows together");
+}

@@ -1,5 +1,5 @@
-//! `count=N` ranks (core-model §4). A rows op's group is one lease that deals input row j to rank
-//! `j mod N` (`Ranks`). An actor's rank r is a lease of its own: the handle sends each call to
+//! `count=N` ranks (core-model §4). A rows op's group deals input row j to rank `j mod N`
+//! (`Ranks`): in one lease, or from rank 0's lease to rank leases on other nodes. An actor's rank r is a lease of its own: the handle sends each call to
 //! every rank and rank 0 replies and logs (`Quiet` drops the other ranks' writes). A rank's process opens
 //! once (`Once`): its death ends the lease, and the coordinator relets the whole group from the
 //! last checkpoint with fresh `PEERS` (`groups::rank_failed`).
@@ -9,78 +9,104 @@ use crate::engine::{Driver, Event, InputSpec, Sink};
 use crate::range::Range;
 use arrow_array::{RecordBatch, UInt32Array};
 use fg_model::formats::Loc;
-use fg_model::ids::{FileId, TableId};
+use fg_model::ids::{FileId, GenId, TableId};
+use fg_model::lease::Follower;
 use fg_model::wire::{Call, Init, Msg};
 use fg_model::{Error, Result};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use lance::deps::datafusion::arrow::compute::take_record_batch;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
-/// The N ranks of a rows op's `count=N` group, one lease: input row j in table order goes to rank
-/// `j mod N`, whose chain (call key `bucket_key(group key, r)`, block `blocks.start + r`) runs on
-/// a process of its own with that rank's environment. The ranks run together: a collective waits
-/// for all of them, so the end reaches every rank before any is waited for.
+/// The ranks of a rows op's `count=N` group this lease deals to: input row j in table order goes to
+/// rank `j mod N`. Each rank here runs its chain (call key `bucket_key(group key, r)`) on a process
+/// of its own with its rank's environment; a rank on another node (`Region.deal`) gets its rows
+/// over the dealer's `edge/` to its lease. The ranks run together: a collective waits for all of
+/// them, so the end reaches every rank before any is waited for.
 pub(crate) struct Ranks {
-    pub(crate) ranges: Vec<Range>,
+    pub(crate) here: Vec<(u32, Range)>,
+    /// By rank elsewhere: its edge per input table.
+    pub(crate) there: Vec<(u32, BTreeMap<TableId, mpsc::Sender<Msg>>)>,
+    pub(crate) n: u32,
     /// Input rows seen: the next row's j.
     pub(crate) next: u64,
     pub(crate) wake: Arc<Notify>,
 }
 
 impl Ranks {
-    pub(crate) fn new(mut ranges: Vec<Range>) -> Ranks {
+    pub(crate) fn new(mut here: Vec<(u32, Range)>, lease: &crate::engine::Lease, n: u32) -> Ranks {
         let wake = Arc::new(Notify::new());
-        ranges.iter_mut().for_each(|r| r.wake = Some(wake.clone()));
-        Ranks { ranges, next: 0, wake }
+        here.iter_mut().for_each(|r| r.1.wake = Some(wake.clone()));
+        let tables: Vec<TableId> = here[0].1.spec.streams.iter().map(|s| s.id).collect();
+        let edges =
+            |f: &Follower| tables.iter().map(|&t| (t, edge((lease.generation, t), f.clone()))).collect();
+        let there = lease.region.deal.iter().enumerate().skip(1).map(|(r, f)| (r as u32, edges(f))).collect();
+        Ranks { here, there, n, next: 0, wake }
     }
+}
+
+/// The dealer's edge to one rank elsewhere (`upload::push`): rows sent, then the close ends it.
+fn edge(at: (GenId, TableId), f: Follower) -> mpsc::Sender<Msg> {
+    let ((tx, rows), (set, sets), (out, _)) = (mpsc::channel(64), mpsc::channel(1), mpsc::channel(1));
+    drop(set.try_send(vec![f]));
+    tokio::spawn(crate::upload::push(at, Arc::new(crate::upload::dial), rows, sets, out));
+    tx
 }
 
 impl Driver for Ranks {
     fn inputs(&self) -> Vec<InputSpec> {
-        Driver::inputs(&self.ranges[0])
+        Driver::inputs(&self.here[0].1)
     }
     fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let Msg::Rows { batch, file } = &ev.msg else {
-                for r in &mut self.ranges {
-                    Driver::event(r, ev.clone(), sink).await?;
+                for r in &mut self.here {
+                    Driver::event(&mut r.1, ev.clone(), sink).await?;
                 }
                 return Ok(());
             };
-            let (j, n) = (self.next, self.ranges.len() as u64);
+            let (j, n) = (self.next, self.n as u64);
             self.next += batch.num_rows() as u64;
-            for (r, range) in self.ranges.iter_mut().enumerate() {
-                let mine = (0..batch.num_rows() as u64).filter(|i| (j + i) % n == r as u64);
-                let mine = take_record_batch(batch, &UInt32Array::from_iter_values(mine.map(|i| i as u32)))?;
-                let msg = Msg::Rows { batch: mine, file: *file };
-                Driver::event(range, Event { table: ev.table, msg }, sink).await?;
+            let mine = |r: u32| {
+                let mine = (0..batch.num_rows() as u64).filter(|i| (j + i) % n == r as u64).map(|i| i as u32);
+                let batch = take_record_batch(batch, &UInt32Array::from_iter_values(mine))?;
+                Ok::<_, Error>(Msg::Rows { batch, file: *file })
+            };
+            for (r, range) in &mut self.here {
+                Driver::event(range, Event { table: ev.table, msg: mine(*r)? }, sink).await?;
+            }
+            for (r, edges) in &self.there {
+                let gone = || Error::Transient(format!("rank {r}'s edge closed"));
+                edges.get(&ev.table).ok_or_else(gone)?.send(mine(*r)?).await.map_err(|_| gone())?;
             }
             Ok(())
         })
     }
     fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            for r in &mut self.ranges {
-                r.round(sink).await?;
+            for r in &mut self.here {
+                r.1.round(sink).await?;
             }
             Ok(())
         })
     }
-    /// Ends every rank's inputs, waits for all their calls' ends, then ends the output edge.
+    /// Ends every rank's inputs (closing the edges), waits for the calls here, then ends the
+    /// output edge.
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            for r in &mut self.ranges {
-                r.close(sink).await?;
+            self.there.clear();
+            for r in &mut self.here {
+                r.1.close(sink).await?;
             }
             loop {
                 let mut running = false;
-                for r in &mut self.ranges {
-                    r.replies(sink, None).await?;
-                    running |= r.running();
+                for r in &mut self.here {
+                    r.1.replies(sink, None).await?;
+                    running |= r.1.running();
                 }
                 if !running {
                     break;
@@ -98,24 +124,29 @@ impl Driver for Ranks {
         true
     }
     fn done(&self) -> bool {
-        self.ranges.iter().all(|r| r.status != fg_model::record::ChainStatus::Open)
+        self.here.iter().all(|r| r.1.status != fg_model::record::ChainStatus::Open)
     }
     /// Each rank's replies wake the engine, and `finish` while it waits for them.
     fn wake_on(&mut self, wake: Arc<Notify>) -> bool {
-        self.ranges.iter_mut().for_each(|r| r.wake = Some(wake.clone()));
+        self.here.iter_mut().for_each(|r| r.1.wake = Some(wake.clone()));
         self.wake = wake;
         true
     }
 }
 
-/// `PEERS` of a group on this node: a free port per rank.
-pub(crate) fn local_peers(n: u32) -> Result<Vec<String>> {
-    let failed = |e: std::io::Error| Error::Failed(format!("rank ports: {e}"));
-    let bound = (0..n).map(|_| std::net::TcpListener::bind("127.0.0.1:0")); // all held, so distinct
-    let bound: Vec<_> = bound.collect::<std::io::Result<_>>().map_err(failed)?;
-    let port =
-        |l: &std::net::TcpListener| Ok(format!("127.0.0.1:{}", l.local_addr().map_err(failed)?.port()));
-    bound.iter().map(port).collect()
+/// A rank elsewhere than its dealer: its stream inputs come only over the dealer's `edge/`.
+pub(crate) fn dealt(lease: &crate::engine::Lease) -> bool {
+    lease.region.rank.is_some_and(|r| r.0 > 0) && !lease.region.deal.is_empty()
+}
+
+/// Rank r > 0 of a spread group reads `tables` live from its dealer, rank 0, and nothing stored.
+pub(crate) fn follow_dealer(lease: &mut crate::engine::Lease, tables: &[TableId]) {
+    if let (true, Some(dealer)) = (dealt(lease), lease.region.deal.first()) {
+        let producers = vec![(dealer.generation, dealer.addr.clone())];
+        let input =
+            |&table| fg_model::lease::LiveInput { table, ordered: false, producers: producers.clone() };
+        lease.inputs = tables.iter().map(input).collect();
+    }
 }
 
 /// A worker's call stream as a reply (here for `exited`, which a rank's `Group` watches).

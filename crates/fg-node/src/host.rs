@@ -67,6 +67,8 @@ pub(crate) struct Host {
     pub(crate) data: Mutex<String>,
     /// Running gens and the sender of their live edge events and writer gen (for `edge/`).
     pub(crate) gens: Mutex<BTreeMap<GenId, Option<crate::serve::LiveTx>>>,
+    /// Changes as each gen starts: an edge that arrives first waits for its gen (`serve::edge`).
+    pub(crate) started: tokio::sync::watch::Sender<()>,
     pub(crate) envs: Arc<Envs>,
     /// Set by `Drain`: take no new lease, and end `serve` once the running ones ended.
     pub(crate) stop: watch::Sender<bool>,
@@ -93,6 +95,7 @@ impl Host {
             disk,
             data: Mutex::default(),
             gens: Mutex::default(),
+            started: tokio::sync::watch::Sender::new(()),
             envs: Arc::new(Envs::new(&config.dir)),
             stop: watch::channel(false).0,
         })
@@ -280,8 +283,9 @@ async fn lease(
     drop(fg_store::tables::hold_manifests(&node.store, &lease.state.manifests).await); // else it GETs them
     let generation = lease.generation;
     let (input, events) = mpsc::channel(QUEUE);
-    let live = (!lease.inputs.is_empty()).then_some(input);
+    let live = (!lease.inputs.is_empty() || crate::ranks::dealt(&lease)).then_some(input);
     host.gens.lock().unwrap().insert(generation, live.clone());
+    host.started.send_replace(());
     let (out, mut computed) = mpsc::channel(QUEUE);
     tokio::spawn(async move { while computed.recv().await.is_some() {} });
     let ((control, orders), (replies, answers)) = (mpsc::channel(QUEUE), mpsc::channel(QUEUE));

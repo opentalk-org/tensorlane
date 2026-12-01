@@ -85,14 +85,15 @@ def test_rl_loop_runs_as_one_node_and_ends_when_the_trainer_returns(p, tmp_path)
 
 
 def test_loop_closed_through_sql_by_name_has_the_same_key(p, tmp_path, store):
-    policy, _ = rl(p, str(tmp_path / "a"))
+    log = str(tmp_path / "log")  # one argument value: the log path is a constant of the key
+    policy, _ = rl(p, log)
     ok(p.run(policy))
     q = fg.project(p.name + "v", store=str(store) + "v")
     view = q.view("recent", "SELECT * FROM samples")
-    q.table("policy", fg.op(trainer, resume="w")(view, str(tmp_path / "b")))
-    q.table("samples", fg.op(actor)(q.table("policy"), str(tmp_path / "b")))
+    q.table("policy", fg.op(trainer, resume="w")(view, log))
+    q.table("samples", fg.op(actor)(q.table("policy"), log))
     ok(q.run(q.table("policy")))
-    key = "SELECT key FROM fg.calls WHERE op = 'trainer' ORDER BY key"
+    key = "SELECT call_key FROM fg.calls WHERE op = 'trainer' ORDER BY call_key"
     assert p.sql(key).to_pylist() == q.sql(key).to_pylist()
 
 

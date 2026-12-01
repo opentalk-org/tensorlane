@@ -8,7 +8,7 @@
 //! - `notice` (anyone): `Subscribe`, then a `Notice` per committed round, job end or fence. A
 //!   subscriber more than `NOTICES` behind has its stream failed and subscribes again.
 
-use crate::intake::{Answer, Pending};
+use crate::intake::{Answer, Pending, Refusal, StreamId, part_bytes};
 use crate::{Shared, control::Query, literal::REQUEST_BYTES, validate::id_rows};
 use fg_link::{Listener, Stream};
 use fg_model::ids::{GenId, JobId, TableId};
@@ -267,7 +267,9 @@ async fn publish(s: &Arc<Shared>, id: (GenId, TableId), stream: Stream) {
         let sent = match answer {
             Ok(Answer::Queued) => Ok(()),
             Ok(Answer::Committed(seq)) => stream.send(Msg::Ack { seq, ids: 0..0, blocks: 0..0 }).await,
-            Err(why) => stream.send(Msg::Refused(Refused { seq, kind: ErrorKind::Invalid, why })).await,
+            Err(why) => {
+                stream.send(Msg::Refused(Refused { seq, kind: ErrorKind::Invalid, why, cast: vec![] })).await
+            }
         };
         if sent.is_err() {
             break;
@@ -345,5 +347,26 @@ impl Shared {
             let edit = (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record));
             let _ = crate::blocks::defer(self, vec![edit]).await;
         }
+    }
+}
+
+impl crate::Shared {
+    /// Takes a part from a writer; the ack follows the round that commits it.
+    pub(crate) fn publish(&self, part: Pending) -> Result<Answer, Refusal> {
+        let mut intake = self.intake.lock().unwrap();
+        let pending = intake.pending_bytes(part.part.generation) + part_bytes(&part.part); // the gen's uncommitted bytes
+        let ask = crate::round::trigger(&part.part, pending, self.config.window);
+        let answer = intake.accept(part)?;
+        drop(intake);
+        if let (Answer::Queued, Some(why)) = (answer, ask) {
+            self.kick(why);
+        }
+        Ok(answer)
+    }
+
+    /// Parts waiting on these PUTs may commit now (O-R9).
+    pub(crate) fn landed(&self, stream: StreamId, l: &fg_model::wire::Landed) {
+        self.intake.lock().unwrap().landed(stream, l);
+        self.kick(crate::round::Trigger::Now);
     }
 }

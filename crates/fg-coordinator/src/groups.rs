@@ -1,10 +1,11 @@
 //! How leases split: rank groups and steals.
 //!
-//! Rank groups (`count=N`, K14): a `Rows` op with stream params and no `by`, or an actor, with a worker whose
-//! `count` N is above 1.
+//! Rank groups (`count=N`, K14): a `Rows` op with stream params and no `by`, or an actor, with a
+//! worker whose `count` N is above 1.
 //!
-//! - A rows op's group is one lease with a block per rank (`world`), on one node: it reads its
-//!   input once and deals row j to rank `j mod N` (fg-node `ranks.rs`), and commits once.
+//! - A rows op's group is one lease with a block per rank (`world`) where one node can hold it:
+//!   it reads its input once, deals row j to rank `j mod N` (fg-node `ranks.rs`), commits once.
+//!   Else it is spread as below, and rank 0 deals to the others over `edge/` (`Region.deal`).
 //! - An actor's group is N leases, one per rank (`Region.rank = (r, N)`), each with its own gen,
 //!   ids and block, all persisted before the grant: every call runs on every rank.
 //! - A group is placed all at once or not at all: with room for N − 1 ranks nothing starts, and
@@ -24,7 +25,7 @@
 use crate::Shared;
 use crate::blocks::IdGrant;
 use crate::leases::{Held, NodeRef, VERSION};
-use crate::placement::{Procs, cut, shares};
+use crate::placement::{Procs, cut, peers, place_all, shares};
 use fg_logic::ir::{GraphSpec, Name, Node};
 use fg_model::ids::TableId;
 use fg_model::ids::{GenId, JobId};
@@ -242,6 +243,7 @@ impl Shared {
         let mut out = vec![];
         for r in 0..n {
             let mut rank = lease.clone();
+            rank.blocks = if r == 0 { rank.blocks } else { 0..1 }; // rank 0 deals; a rank needs one block
             let ids = if r == 0 { ids.clone() } else { self.regen(&mut rank).await? };
             rank.region.rank = (n > 1).then_some((r, n)); // a lone lease's workers stay reusable
             rank.state.stale.retain(|_| r == 0); // rank 0 supersedes an old key's rows
@@ -250,8 +252,30 @@ impl Shared {
         Ok(out)
     }
 
+    /// A rows group's one lease that no node could ever hold, as a lease per rank; else `leases`.
+    async fn spread_ranks(&self, mut leases: Vec<Lease>) -> Result<Vec<Lease>> {
+        let offers: Vec<_> = self.fleet.lock().unwrap().capacities().into_iter().map(|o| (o, 0)).collect();
+        let [one] = &leases[..] else { return Ok(leases) };
+        if world(one) == 1 || place_all(&offers, &[(&one.env.workers[..], Procs::Count)], VERSION).is_some() {
+            return Ok(leases);
+        }
+        let ids = self.intake.lock().unwrap().grant(one.generation).cloned();
+        let lease = leases.remove(0);
+        let (job, n) = (lease.job, world(&lease));
+        let ranks = self.ranks(lease, ids.unwrap_or_default(), n).await?;
+        for (l, ids) in &ranks[1..] {
+            self.intake.lock().unwrap().lease(l.generation, job, ids.clone());
+        }
+        Ok(ranks.into_iter().map(|r| r.0).collect())
+    }
+
     /// Places every lease of a group and sends them, or queues the whole group.
-    pub(crate) async fn grant_group(self: &Arc<Self>, mut leases: Vec<Lease>) {
+    pub(crate) async fn grant_group(self: &Arc<Self>, leases: Vec<Lease>) {
+        let job = leases[0].job;
+        let mut leases = match self.spread_ranks(leases).await {
+            Ok(leases) => leases,
+            Err(e) => return self.fail(job, format!("spreading the ranks over nodes: {e}")).await,
+        };
         let parts = match &mut leases[..] {
             [lease] => self.spread_count(lease),
             _ => vec![],
@@ -268,8 +292,15 @@ impl Shared {
             let start = u64::from_str_radix(&fg_store::auth::random_hex(8), 16).unwrap_or(0);
             let free = |p: u16| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok();
             let peers = peers(&leases, nodes.iter().map(|n| fleet.addr(*n).1), (start, free));
-            for l in leases.iter_mut().filter(|l| l.region.rank.is_some()) {
-                l.region.peers = peers.clone();
+            let rows = |l: &Lease| l.region.rank.is_some() && l.region.session.is_none() && leases.len() > 1;
+            let deal = |(n, l): (&u64, &Lease)| {
+                let (node, addr) = fleet.addr(*n);
+                fg_model::lease::Follower { generation: l.generation, node, addr }
+            };
+            let deal: Vec<_> =
+                if rows(&leases[0]) { nodes.iter().zip(&leases).map(deal).collect() } else { vec![] };
+            for l in leases.iter_mut().filter(|l| l.region.rank.is_some() || world(l) > 1) {
+                (l.region.peers, l.region.deal) = (peers.clone(), deal.clone());
             }
             nodes.iter().zip(&mut leases).map(|(n, l)| fleet.hold(*n, l)).collect::<Vec<_>>()
         };
@@ -317,32 +348,6 @@ impl Shared {
         }
         self.fence(g, crate::fence::Why::Lost).await;
         true
-    }
-}
-
-/// `PEERS` of a rank group placed on nodes with data addresses `addrs`: `host:port` by rank,
-/// rank 0's being `MASTER_ADDR:MASTER_PORT`. The ports are a block of 64 below Linux's ephemeral
-/// range, from block `start` (random per grant) on: the first whose ports on this machine are
-/// `free`, so groups of other jobs or stores here never meet. A unix address gives `127.0.0.1`.
-fn peers(
-    leases: &[Lease],
-    addrs: impl Iterator<Item = String>,
-    (start, free): (u64, impl Fn(u16) -> bool),
-) -> Vec<String> {
-    const BLOCKS: u64 = 12_000 / 64;
-    let host = |a: &str| match a.rsplit_once(':') {
-        Some((host, _)) if !a.starts_with("unix:") && !a.starts_with('/') => host.to_string(),
-        _ => "127.0.0.1".into(),
-    };
-    let mut ranked: Vec<(u16, String)> =
-        leases.iter().zip(addrs).filter_map(|(l, a)| Some((l.region.rank?.0 as u16, host(&a)))).collect();
-    ranked.sort();
-    let at = |b: u64| 20_000 + (b % BLOCKS) as u16 * 64;
-    let here = |b: u64| ranked.iter().all(|(r, h)| h != "127.0.0.1" || free(at(b) + r));
-    let block = (start..start + BLOCKS).find(|b| here(*b)).unwrap_or(start);
-    match ranked.first() {
-        Some((0, _)) => ranked.iter().map(|(r, h)| format!("{h}:{}", at(block) + r)).collect(),
-        _ => vec![],
     }
 }
 

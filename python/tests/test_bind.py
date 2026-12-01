@@ -279,3 +279,11 @@ def test_a_loop_listed_by_any_member_includes_every_writer(p, monkeypatch):
     p.table("samples", fg.op(learner, name="actor")(policy))
     got = ir.graph_ir([policy], None).decode()
     assert got.count('{"Writer":{"table"') == 2, got  # listing policy reaches samples' writer
+
+
+def test_a_view_read_by_an_op_enters_the_graph_with_its_sql(p, monkeypatch):
+    monkeypatch.setattr(bind.Op, "key", lambda self, lock, ranks=1: bytes(16))
+    p._conn._rt = types.SimpleNamespace(define_writer=lambda *a: None, declare=lambda *a: None)
+    recent = p.view("recent", "SELECT * FROM samples")  # unrun: the reader's job defines it
+    got = ir.graph_ir([p.table("o", fg.op(learner, name="o")(recent))], None).decode()
+    assert '{"View":{"sql":"SELECT * FROM samples"' in got, got

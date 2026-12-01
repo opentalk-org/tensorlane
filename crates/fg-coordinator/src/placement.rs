@@ -150,6 +150,36 @@ pub fn place_all(
     Some(picks)
 }
 
+/// `PEERS` of a rank group (or a rows group's one lease) placed on nodes with data addresses `addrs`: `host:port` by rank,
+/// rank 0's being `MASTER_ADDR:MASTER_PORT`. The ports are a block of 64 below Linux's ephemeral
+/// range, from block `start` (random per grant) on: the first whose ports on this machine are
+/// `free`, so groups of other jobs or stores here never meet. A unix address gives `127.0.0.1`.
+pub(crate) fn peers(
+    leases: &[Lease],
+    addrs: impl Iterator<Item = String>,
+    (start, free): (u64, impl Fn(u16) -> bool),
+) -> Vec<String> {
+    const BLOCKS: u64 = 12_000 / 64;
+    let host = |a: &str| match a.rsplit_once(':') {
+        Some((host, _)) if !a.starts_with("unix:") && !a.starts_with('/') => host.to_string(),
+        _ => "127.0.0.1".into(),
+    };
+    // A rank lease has its rank; a rows group's one lease on one node, all of them.
+    let ranks = |(l, a): (&Lease, String)| match (l.region.rank, crate::groups::world(l)) {
+        (Some((r, _)), _) => vec![(r as u16, host(&a))],
+        (None, n) => (0..n as u16).filter(|_| n > 1).map(|r| (r, host(&a))).collect(),
+    };
+    let mut ranked: Vec<(u16, String)> = leases.iter().zip(addrs).flat_map(ranks).collect();
+    ranked.sort();
+    let at = |b: u64| 20_000 + (b % BLOCKS) as u16 * 64;
+    let here = |b: u64| ranked.iter().all(|(r, h)| h != "127.0.0.1" || free(at(b) + r));
+    let block = (start..start + BLOCKS).find(|b| here(*b)).unwrap_or(start);
+    match ranked.first() {
+        Some((0, _)) => ranked.iter().map(|(r, h)| format!("{h}:{}", at(block) + r)).collect(),
+        _ => vec![],
+    }
+}
+
 #[cfg(test)]
 #[path = "tests/placement.rs"]
 mod tests;
