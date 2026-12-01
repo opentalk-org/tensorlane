@@ -27,7 +27,8 @@ pub(crate) struct Sink {
     pub(crate) store: Store,
     /// The publisher of the current driver's table; its siblings publish the lease's other tables.
     /// Rows of a table another driver of the lease reads (`internal.0`) go to it (`routed`); the
-    /// followers of a table a driver makes rows of and a Cell extends (`.1`) take each from the Cell.
+    /// followers of a table a driver makes rows of and a Cell extends (`.1`) take each from the Cell
+    /// (rows the driver made; the feed's committed rows they read themselves).
     pub(crate) publisher: Publisher,
     pub(crate) internal: (BTreeSet<TableId>, BTreeSet<TableId>),
     pub(crate) routed: VecDeque<Event>,

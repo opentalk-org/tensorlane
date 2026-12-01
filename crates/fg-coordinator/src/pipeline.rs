@@ -188,7 +188,7 @@ pub(crate) async fn commit<'a>(
     (tickets, bases): (&mut Tickets, &Bases),
     guards: &mut BTreeMap<TableId, OwnedMutexGuard<()>>,
 ) -> Result<u64> {
-    let (workers, shown) = crate::metrics::changed_workers(s); // the round carries them
+    let (workers, shown) = crate::metrics::changed_workers(s, |_| true); // the round carries them
     let record = fg_store::catalog::RoundRecord { workers, ..record };
     let (round, edited, mine, mut stage) =
         stage_round(&s.store, &s.catalog, &s.blocks, changes, record, tables, bases).await?;

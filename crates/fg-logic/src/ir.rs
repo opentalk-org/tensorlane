@@ -1,4 +1,4 @@
-//! The graph IR: what a client submits (`Rpc::Run`), as canonical bytes, and target selection.
+//! The graph IR: what a client submits (`Rpc::Run`), as canonical bytes (target selection: `view.rs`).
 //! Python's `bind.graph_ir` writes the same bytes (golden: `tests/testdata/ir.json`).
 
 use fg_model::ids::Key;
@@ -185,12 +185,17 @@ impl LeaseIr {
     pub fn encode(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("the IR serializes")
     }
-    /// Refuses bytes that are not the canonical encoding.
     pub fn decode(bytes: &[u8]) -> Result<LeaseIr> {
-        let bad = |why: &dyn std::fmt::Display| Error::Invalid(format!("lease IR: {why}"));
-        let l: LeaseIr = serde_json::from_slice(bytes).map_err(|e| bad(&e))?;
-        (l.encode() == bytes).then_some(l).ok_or_else(|| bad(&"not canonical"))
+        canonical(bytes, "lease IR")
     }
+}
+
+/// Refuses bytes that are not the canonical encoding.
+fn canonical<T: Serialize + serde::de::DeserializeOwned>(bytes: &[u8], what: &str) -> Result<T> {
+    let bad = |why: &dyn std::fmt::Display| Error::Invalid(format!("{what}: {why}"));
+    let v: T = serde_json::from_slice(bytes).map_err(|e| bad(&e))?;
+    let same = serde_json::to_vec(&v).expect("the IR serializes") == bytes;
+    same.then_some(v).ok_or_else(|| bad(&"not canonical"))
 }
 
 /// What a job runs, and the stored outputs of unlisted producers it reads instead of running.
@@ -285,15 +290,12 @@ impl GraphSpec {
     pub fn encode(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("the IR serializes")
     }
-    /// Refuses bytes that are not the canonical encoding.
     pub fn decode(bytes: &[u8]) -> Result<GraphSpec> {
-        let bad = |why: &dyn std::fmt::Display| Error::Invalid(format!("graph IR: {why}"));
-        let g: GraphSpec = serde_json::from_slice(bytes).map_err(|e| bad(&e))?;
-        (g.encode() == bytes).then_some(g).ok_or_else(|| bad(&"not canonical"))
+        canonical(bytes, "graph IR")
     }
 
     /// The stored nodes reading `table` reads: its writers, view and stored columns.
-    fn rows_of<'a>(&'a self, table: &'a str) -> impl Iterator<Item = &'a Name> {
+    pub(crate) fn rows_of<'a>(&'a self, table: &'a str) -> impl Iterator<Item = &'a Name> {
         let unstored = |node: &Node| matches!(node, Node::Column { store: Store::Unstored, .. });
         self.nodes.iter().filter(move |(n, node)| n.table() == Some(table) && !unstored(node)).map(|n| n.0)
     }
@@ -309,68 +311,40 @@ impl GraphSpec {
             (_, Some(n)) => (n.streams(), None),
             _ => (vec![], None),
         };
-        let mut deps: Vec<Name> = tables.into_iter().flat_map(|t| self.rows_of(t)).cloned().collect();
+        // A stream of one column reads that one of its table's computed columns; a writer, all.
+        let ps = node.map(Node::params).filter(|ps| !ps.is_empty());
+        let reads = |t: &str, c: &String| {
+            ps.is_none_or(|ps| {
+                ps.values().any(|p| match p {
+                    Param::Stream { table, column: Some(x), .. } => table == t && x == c,
+                    p => p.stream_table() == Some(t),
+                })
+            })
+        };
+        let read = move |t: &str, n: &&Name| !matches!(n, Name::Column { column, .. } if !reads(t, column));
+        let mut deps: Vec<Name> =
+            tables.into_iter().flat_map(|t| self.rows_of(t).filter(move |n| read(t, n))).cloned().collect();
         let (Some(table), Some(node)) = (over, node) else { return deps };
         if !matches!(name, Name::Column { .. }) {
             deps.extend(self.rows_of(table).filter(|n| !matches!(n, Name::Column { .. })).cloned());
         }
-        for leaf in node.leaves() {
-            let n = match leaf {
-                Param::Value { value, .. } => Name::Value(value.clone()),
-                Param::Column { column, .. } => Name::Column { table: table.clone(), column: column.clone() },
-                _ => unreachable!("leaves are columns and values"),
-            };
-            if self.nodes.contains_key(&n) && !deps.contains(&n) {
-                deps.push(n);
-            }
-        }
+        let column = |column: &String| Name::Column { table: table.clone(), column: column.clone() };
+        let leaf = |p: &Param| match p {
+            Param::Value { value, .. } => Name::Value(value.clone()),
+            Param::Column { column: c, .. } => column(c),
+            _ => unreachable!("leaves are columns and values"),
+        };
         // A batch's cost column is computed before the op that packs by it.
-        if let Node::Column { op, .. } = node
-            && let Some(cost) = op.exec.batch.as_ref().and_then(|b| b.cost.clone())
-        {
-            let n = Name::Column { table: table.clone(), column: cost };
+        let batch = match node {
+            Node::Column { op, .. } => op.exec.batch.as_ref(),
+            _ => None,
+        };
+        for n in node.leaves().into_iter().map(leaf).chain(batch.and_then(|b| b.cost.as_ref()).map(column)) {
             if self.nodes.contains_key(&n) && !deps.contains(&n) {
                 deps.push(n);
             }
         }
         deps
-    }
-
-    /// Targets run with their unstored, unnamed and never `stored` prerequisites (a never stored
-    /// table's writers and rows too, and those of the tables a view `reads`); stored producers are
-    /// read, except inside a listed member's group.
-    pub fn select_stored(&self, stored: impl Fn(&str) -> bool, reads: &crate::loops::ViewReads) -> Selection {
-        let names = |t: &Target| match t {
-            Target::Column { table, column } => {
-                vec![Name::Column { table: table.clone(), column: column.clone() }]
-            }
-            Target::Table(t) => self.nodes.keys().filter(|n| n.table() == Some(t)).cloned().collect(),
-            Target::Value(v) => vec![Name::Value(v.clone())],
-        };
-        let listed: BTreeSet<Name> = self.targets.iter().flat_map(names).collect();
-        let mut sel = Selection::default();
-        let mut stack: Vec<Name> = listed.iter().cloned().collect();
-        while let Some(name) = stack.pop() {
-            let unstored = match &name {
-                Name::Rows(t) | Name::View(t) => t.starts_with('_') || !stored(t),
-                Name::Writer { table, .. } => !stored(table),
-                _ => matches!(self.nodes.get(&name), Some(Node::Column { store: Store::Unstored, .. })),
-            };
-            if !(listed.contains(&name) || unstored) {
-                sel.read.insert(name);
-            } else if sel.run.insert(name.clone()) {
-                let tables: Vec<&String> = match &name {
-                    Name::Column { table, .. } if !stored(table) => vec![table],
-                    Name::View(v) => reads.get(v).into_iter().flatten().collect(),
-                    _ => vec![],
-                };
-                let rows = tables.into_iter().flat_map(|t| self.rows_of(t));
-                let rows = rows.filter(|n| !matches!(n, Name::Column { .. })).cloned();
-                stack.extend(self.deps(&name).into_iter().chain(rows));
-            }
-        }
-        crate::view::expand_groups(self, &self.groups, &mut sel);
-        sel
     }
 }
 

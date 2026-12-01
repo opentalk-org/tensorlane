@@ -42,17 +42,20 @@ async fn a_message_received_owed_holds_its_credit_until_dropped() {
     let rx = b.accept().await.unwrap();
     let (got, owed) = rx.recv_owed().await.unwrap().unwrap();
     assert_eq!(got, msg);
-    let spent = STREAM_CREDIT - tx.credit();
-    tx.send(msg.clone()).await.unwrap(); // a grant, had there been one, would have come in this round trip
-    rx.recv().await.unwrap();
-    assert!(STREAM_CREDIT - tx.credit() >= spent, "the owed message's credit is still spent");
-    drop(owed);
-    let back = async {
+    let back = async |tx: &Stream| {
         while tx.credit() < STREAM_CREDIT {
             tokio::task::yield_now().await;
         }
     };
-    tokio::time::timeout(std::time::Duration::from_secs(5), back).await.expect("dropped, it is granted back");
+    let short = std::time::Duration::from_millis(300);
+    assert!(
+        tokio::time::timeout(short, back(&tx)).await.is_err(),
+        "the owed message's credit is still spent"
+    );
+    drop(owed);
+    tokio::time::timeout(std::time::Duration::from_secs(5), back(&tx))
+        .await
+        .expect("dropped, it is granted back");
 }
 #[test]
 fn seq_makes_resends_exactly_once_in_order() {

@@ -38,8 +38,10 @@ pub(crate) struct NodeRef {
     pub(crate) listed: bool,
     /// The workers `fg.workers` shows: set only once their rows land.
     pub(crate) workers: Vec<fg_model::wire::WorkerState>,
-    /// The workers of its last Beat: the next tick writes their rows (`metrics::list_workers`).
+    /// The workers of its last Beat, and whether a tick saw them unwritten: the next round, or
+    /// else the tick after, writes their rows (`metrics::list_workers`).
     pub(crate) beat: Vec<fg_model::wire::WorkerState>,
+    pub(crate) waited: bool,
     /// Its `node` stream, once it said hello: control commands (`Scale`) go there.
     pub(crate) control: Option<Arc<Stream>>,
 }
@@ -94,9 +96,21 @@ impl Fleet {
         self.next += 1;
         let (hello, control, leases, (workers, beat), seen) =
             (None, None, BTreeSet::new(), Default::default(), Instant::now());
-        let (draining, silent, listed, load) = (false, false, false, NodeLoad::default());
-        let node =
-            NodeRef { link, hello, leases, seen, load, draining, silent, listed, workers, beat, control };
+        let (draining, silent, listed, waited, load) = (false, false, false, false, NodeLoad::default());
+        let node = NodeRef {
+            link,
+            hello,
+            leases,
+            seen,
+            load,
+            draining,
+            silent,
+            listed,
+            workers,
+            beat,
+            waited,
+            control,
+        };
         self.nodes.insert(self.next, node);
         self.next
     }

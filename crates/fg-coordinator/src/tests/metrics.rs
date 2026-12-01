@@ -87,3 +87,30 @@ async fn an_ended_jobs_progress_survives_a_restart() {
     let again = crate::Coordinator::open(store, catalog, config).await.unwrap();
     assert_eq!(ops(&again.0.progress(job).await), 1, "read from the job's catalog row");
 }
+
+#[tokio::test]
+async fn a_live_leases_workers_reach_fg_workers_without_a_round() {
+    // Rounds carry worker rows, and only a leaseless tick wrote them: an actor (a lease that
+    // commits nothing) never showed its process.
+    let (c, _s) = crate::leases::tests::coordinator().await;
+    let n = crate::leases::tests::node(&c).await;
+    let s = crate::leases::tests::hello(&n, "n1", false).await;
+    crate::leases::tests::run(&c).await;
+    let _lease = crate::leases::tests::lease(&n).await; // held: no round commits
+    let ops = vec!["f".into()];
+    let w = fg_model::lease::WorkerState {
+        name: "w".into(),
+        process: 7,
+        alive: true,
+        status: "idle".into(),
+        ops,
+    };
+    let beat = fg_model::lease::Beat { workers: vec![w], ..Default::default() };
+    tokio::spawn(async move {
+        while s.send(fg_model::wire::Msg::Beat(beat.clone())).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(100)).await; // a node's beat period; the lease stays
+        }
+    });
+    let rows = async || c.0.catalog.rows::<fg_model::fleet::Worker>(Default::default()).await.unwrap();
+    fg_testkit::eventually(Duration::from_secs(3), async || rows().await.len() == 1).await;
+}

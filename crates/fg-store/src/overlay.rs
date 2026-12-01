@@ -116,11 +116,7 @@ impl OverlayTable {
         pending: &[(String, Key)],
     ) -> Result<OverlayTable> {
         let with = |current| crate::keep::pending(current, t, pending);
-        let version = match version {
-            Some(v) => Some(v),
-            None => catalog.head(t).await?,
-        };
-        let Some(v) = version else {
+        let Some(v) = (if version.is_some() { version } else { catalog.head(t).await? }) else {
             let recipes = with(catalog.recipes(t).await?);
             let (keeps, declared) =
                 (catalog.keep_map(&recipes).await?, crate::keep::declared(catalog, &recipes).await?);

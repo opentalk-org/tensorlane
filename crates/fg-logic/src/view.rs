@@ -8,7 +8,7 @@
 //! it; DataFusion's own value set for COUNT DISTINCT; or the touched groups recomputed from stored
 //! rows. Each touched group becomes one upsert of its row, sent on as −old/+new.
 
-use crate::ir::{GraphSpec, Name, Node, Selection, Store};
+use crate::ir::{GraphSpec, Name, Node, Selection, Store, Target};
 use crate::loops::ViewReads;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,6 +93,46 @@ pub fn upsert<R: PartialEq>(old: Option<R>, new: Option<R>) -> Vec<(R, i8)> {
     match (old, new) {
         (Some(o), Some(n)) if o == n => vec![],
         (old, new) => old.map(|o| (o, -1)).into_iter().chain(new.map(|n| (n, 1))).collect(),
+    }
+}
+
+impl GraphSpec {
+    /// Targets run with their values, unstored, unnamed and never `stored` prerequisites (a never stored
+    /// table's writers and rows too, and those of the tables a view `reads`); stored producers are
+    /// read, except inside a listed member's group.
+    pub fn select_stored(&self, stored: impl Fn(&str) -> bool, reads: &crate::loops::ViewReads) -> Selection {
+        let names = |t: &Target| match t {
+            Target::Column { table, column } => {
+                vec![Name::Column { table: table.clone(), column: column.clone() }]
+            }
+            Target::Table(t) => self.nodes.keys().filter(|n| n.table() == Some(t)).cloned().collect(),
+            Target::Value(v) => vec![Name::Value(v.clone())],
+        };
+        let listed: BTreeSet<Name> = self.targets.iter().flat_map(names).collect();
+        let mut sel = Selection::default();
+        let mut stack: Vec<Name> = listed.iter().cloned().collect();
+        while let Some(name) = stack.pop() {
+            let unstored = match &name {
+                Name::Rows(t) | Name::View(t) => t.starts_with('_') || !stored(t),
+                Name::Writer { table, .. } => !stored(table),
+                Name::Value(_) => true, // its consumers take it as of the inputs this job reads
+                _ => matches!(self.nodes.get(&name), Some(Node::Column { store: Store::Unstored, .. })),
+            };
+            if !(listed.contains(&name) || unstored) {
+                sel.read.insert(name);
+            } else if sel.run.insert(name.clone()) {
+                let tables: Vec<&String> = match &name {
+                    Name::Column { table, .. } if !stored(table) => vec![table],
+                    Name::View(v) => reads.get(v).into_iter().flatten().collect(),
+                    _ => vec![],
+                };
+                let rows = tables.into_iter().flat_map(|t| self.rows_of(t));
+                let rows = rows.filter(|n| !matches!(n, Name::Column { .. })).cloned();
+                stack.extend(self.deps(&name).into_iter().chain(rows));
+            }
+        }
+        expand_groups(self, &self.groups, &mut sel);
+        sel
     }
 }
 

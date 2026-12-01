@@ -291,7 +291,7 @@ fn a_committed_value_becomes_a_constant_keyed_by_its_content() {
 }
 
 #[tokio::test]
-async fn zz_probe_value_targets() {
+async fn a_value_over_a_column_and_its_consumer_on_the_same_table_are_two_targets() {
     use fg_logic::ir::{GraphSpec, Name, Node, OpSpec, Param};
     let (c, _s) = crate::leases::tests::coordinator().await;
     let mut g = GraphSpec::default();
@@ -307,9 +307,11 @@ async fn zz_probe_value_targets() {
     g.targets = [fg_logic::ir::Target::Column { table: "t".into(), column: "z".into() }].into();
     let submit = Submit { ir: g.encode(), ..Submit::default() };
     let (plan, targets, _) = c.0.targets(&submit).await.unwrap();
-    eprintln!("PROBE run {:?}", plan.selection.run);
-    for t in &targets {
-        eprintln!("PROBE target {} {:?}", t.table, t.names);
-    }
-    eprintln!("PROBE waiting {:?}", crate::edges::waiting(&plan, &targets));
+    let names: Vec<_> = targets.iter().map(|t| (t.table.as_str(), t.names.clone())).collect();
+    assert_eq!(
+        names,
+        [("t", vec![Name::Value("total".into())]), ("t", vec![z])],
+        "no loop: total reads t.x only"
+    );
+    assert_eq!(crate::edges::waiting(&plan, &targets), [false, true], "t.z waits for total to commit");
 }

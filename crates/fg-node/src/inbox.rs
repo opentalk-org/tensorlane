@@ -2,7 +2,7 @@
 //! input it belongs to, queued without holding its writers back (up to a credit of bytes in memory
 //! per input, the rest spilled to the lease's temporary directory and read back in order: the
 //! spilling reorder buffer), then merged by writer (`Writers`). A lone in-order input of one writer
-//! is the exception: it takes a message once the last went on, so its edge's credit bounds the writer.
+//! is the exception: its messages keep their edge credit (`fg_link::Owed`) until they go on.
 
 use super::merge::Head;
 use fg_model::ids::{GenId, Pos, TableId};
@@ -30,7 +30,7 @@ struct Fifo {
     /// Frames in the file and the read and write offsets.
     spilled: usize,
     at: (u64, u64),
-    /// The input's one writer is held back: a message is taken only once the last one went on.
+    /// The input's one writer is held back: its messages keep their edge credit until they go on.
     hold: bool,
 }
 
@@ -108,7 +108,7 @@ pub(super) fn lone((i, l): &(&super::Input, &fg_model::lease::LiveInput)) -> (Ta
 
 /// Routes `rx` to one queue per input in `tables`, each spilling to `dir` past `budget` bytes; a
 /// message for no input is dropped (its edge is not read here). A lone input marked as one writer's
-/// in-order edge spills nothing: it holds the writer back to its edge's credit (O-D5).
+/// in-order edge holds its writer back: its messages keep their edge credit until they go on (O-D5).
 pub(crate) fn spool(
     mut rx: mpsc::Receiver<Tagged>,
     tables: &[(TableId, bool)],
@@ -145,7 +145,7 @@ async fn queue(
     let mut open = true;
     while open || !q.is_empty() {
         tokio::select! {
-            m = input.recv(), if open && !(q.hold && !q.is_empty()) => match m.map(|m| q.push(m)) {
+            m = input.recv(), if open => match m.map(|m| q.push(m)) {
                 Some(Ok(())) => {}
                 Some(Err(e)) => return drop(out.send(Err(e)).await),
                 None => open = false,

@@ -329,7 +329,9 @@ async fn stages(
                     let ev = ev?;
                     crate::feed::starved(drivers, &reads, sink, ev.table, waiting.elapsed());
                     sink.starting = sink.started(&ev);
+                    let fed = sink.internal.1.remove(&ev.table).then_some(ev.table);
                     crate::feed::deliver(drivers, &reads, sink, (ev, None)).await?;
+                    drop(fed.map(|t| sink.internal.1.insert(t)));
                     if let Some(q) = sink.starting.take() {
                         q.started();
                     }

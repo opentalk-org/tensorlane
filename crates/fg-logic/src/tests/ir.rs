@@ -138,6 +138,25 @@ fn ir_is_canonical() {
     assert_eq!(LeaseIr::decode(&lease.encode()).unwrap(), lease);
 }
 
+#[test]
+fn a_value_over_one_column_depends_on_that_column_only() {
+    let f = OpSpec::new("f", Key([1; 16]), "python", "m:f");
+    let mut g = GraphSpec::default();
+    g.column("t", "y", &f, &["x"]);
+    g.column("t", "z", &f, &["x"]);
+    g.value("whole", &f, &["t"]);
+    g.value("total", &f, &["t"]);
+    let Some(Node::Value { params, .. }) = g.nodes.get_mut(&Name::Value("total".into())) else { panic!() };
+    params.insert("t".into(), Param::Stream { table: "t".into(), column: Some("y".into()), fields: vec![] });
+    assert_eq!(g.deps(&Name::Value("whole".into())), [name("t.y"), name("t.z")], "the whole table");
+    assert_eq!(g.deps(&Name::Value("total".into())), [name("t.y")], "t.y, not t.z");
+    let Some(Node::Column { params, .. }) = g.nodes.get_mut(&name("t.z")) else { panic!() };
+    params.insert("v".into(), Param::Value { value: "total".into(), fields: vec![] });
+    g.targets = [Target::Column { table: "t".into(), column: "z".into() }].into();
+    let run: Vec<Name> = g.select().run.into_iter().collect();
+    assert_eq!(run, [name("t.z"), Name::Value("total".into())], "a value its consumer takes runs with it");
+}
+
 impl GraphSpec {
     /// `select_stored` with every table stored.
     pub(crate) fn select(&self) -> Selection {

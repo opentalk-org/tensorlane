@@ -161,7 +161,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `an_empty_first_fragment_keeps_its_schema` — a table whose first commit is a fragment of no rows reads its columns.
 - `a_manifest_put_retries_through_an_outage` — a manifest PUT the store answers "unavailable" is retried until the outage ends (at most `stage::OUTAGE`, then the round fails for good); a denied PUT fails at once.
 
-`crates/fg-embed/tests/commit.rs` — **394 lines**
+`crates/fg-embed/tests/commit.rs` — **399 lines**
 - `a_stale_writers_int_part_commits_as_float_after_another_writer_widens` — writer a's int part is held while writer b's floats commit; the round refuses a's part with the stored type, a casts it up and sends it again, and both commit as floats.
 - `multi_table_round_commits_together` — parts for three tables pending in one round commit in one catalog transaction (one `committed` time); a reader sees all three heads or none; `FaultStore` sees the coordinator write manifests and deletion files only, never read table or blob bytes.
 - `stale_inflight_cell_after_update_is_never_visible` (§4 #4) — a cell computed for the old row lands on the deleted address and never shows in SQL or `p.get`; the run selects only the column `t.y`, so the edit is not live and b may stay empty.
@@ -170,7 +170,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_follow_view_over_fg_calls_started_before_any_call_takes_them` — a `follow=True` view over `fg.calls`, started before any call, takes the calls a later job makes: the system dataset gets a head (created on first use), the follow lease reads it live, and `id` equals `_id`.
 - `a_follow_column_over_an_endless_source_computes_each_tick` — under `follow=True`, a column over an endless source in the same lease computes each tick once, and the source's rows commit while its call runs.
 - `a_follow_group_by_over_an_endless_source_counts_its_ticks` — a follow group-by view over an endless source counts its ticks as they commit.
-- `a_1_to_n_op_over_a_column_of_rows_made_in_the_same_job_runs` — `w = two(v.y)` where `v = two(t.x)` and `v.y` are made by one lease of the same job: w reads every v row with its y; the lease's committed read of v (empty) ends nothing early.
+- `a_1_to_n_op_over_a_column_of_rows_made_in_the_same_job_runs` — `w = two(v.y)` where `v = two(t.x)` and `v.y` are made by one lease of the same job: w reads every v row with its y, once (the lease's Cell relays the rows its Expand makes; its committed read of v ends nothing early); after an append, a rerun takes only the new row's branch.
 - `hit_reads_its_value_from_another_tables_file` — a key-map entry written for table A serves a hit for equal rows of table B, reading A's file by path.
 - `late_round_orders_by_position` (§4 #38) — a part committed one round late appears at its `_pos`, not after rows committed earlier.
 
@@ -292,8 +292,9 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `probe_and_merge_match_btreemap_fuzz` — random inserts, merges and probes agree with a `BTreeMap` (risk 5).
 - `per_row_decisions` — table: a fragment covered under the key set gives `Covered`; a key in the map gives `Hit`; otherwise `New`; a failed row is never a hit; coverage needs equal files read.
 
-`crates/fg-link/src/tests/stream.rs` — **100 lines**
+`crates/fg-link/src/tests/stream.rs` — **123 lines**
 - `credit_bounds_bytes_in_flight` — 64 MiB per stream and 256 MiB per link are never exceeded.
+- `a_message_received_owed_holds_its_credit_until_dropped` — `recv_owed` keeps the message's credit spent until its `Owed` drops; then the sender gets it back.
 - `seq_makes_resends_exactly_once_in_order` — duplicated and reordered frames are delivered once, in order.
 - `close_and_error_reach_the_peer` — a closed or failed stream ends the peer's reader with the reason.
 - `failing_a_stream_ends_a_send_waiting_on_a_silent_peer` — `fail` returns at once and ends a send held by a fault or starved of credit.
@@ -362,8 +363,8 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 `crates/fg-store/src/tests/functions.rs` — **38 lines**
 - `extra_functions` — table: `map_concat`, `any_value`, an IN-subquery inside CASE, `array_has` over an all-null list, and JSON `->`/`->>` on string columns.
 
-`crates/fg-store/src/tests/system.rs` — **182 lines**
-- `system_provider_rows_from_catalog` — `fg.versions` (a cell-only version counts its cell rows), `fg.tables` (kind, op; columns = visible data columns then current recipes, no `_` columns) `fg.recipes` and `fg.jobs` (targets, inputs) rows derive from catalog records; a call's id is `call-<job>-…`, and `FOR VERSION AS OF` it is its job's input version, the last committed by its start, not the version its job wrote.
+`crates/fg-store/src/tests/system.rs` — **185 lines**
+- `system_provider_rows_from_catalog` — `fg.versions` (a cell-only version counts its cell rows), `fg.tables` (kind, op; columns = visible data columns then current recipes, no `_` columns) `fg.recipes` and `fg.jobs` (targets, inputs) rows derive from catalog records; a call's id is `call-<job>-…`, and `FOR VERSION AS OF` it is its job's input version, the last committed by its start, not the version its job wrote; a dropped job's call is `Gone`.
 - `a_dataset_has_its_full_schema_before_any_row` — `fg.errors` over a table with only `_id` stored has every column of its schema, NULL, so a view over it plans before any row; planning keeps it a scan by name (not an inlined `?table?`).
 
 `crates/fg-coordinator/src/tests/indexes.rs` — **79 lines**
@@ -673,16 +674,17 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `feed_reads_committed_then_live_overlaying_cells_at_or_below_cursor` — a row read committed takes the cells its live writer sends for it (core-model §5); no position is read twice across the switch.
 - `a_read_row_waits_until_its_writers_pass_it` — no committed row goes on before every writer of the edge passed its position or ended; a NULL a writer sends leaves the read value.
 - `a_read_row_waits_for_a_writer_granted_after_the_reader` — a live edge with no writer listed yet holds its committed rows until a writer announced by `Push` passes them.
-- `a_writer_far_ahead_of_a_held_read_waits_for_the_feed_to_be_read` (O-D5) — a lone input of one writer in order holds the writer back while nobody reads the feed; read, it gives the held rows, then every live row, in order.
+- `a_writer_far_ahead_of_a_held_read_holds_only_its_edge_credit` (O-D5) — while nobody reads the feed, the writer's 500 live rows still go in: only their edge credit holds a writer back. Read, the feed gives the held rows, then every live row, in order.
 - `every_live_side_of_a_join_waits_for_its_cells` — each live input of a join holds its committed rows and takes the cells its own writer sends.
 - `a_read_row_takes_a_cell_its_writer_found_in_a_cache_run` — a writer's `Mark::Hits` notice names a hit row and its cell run; the held row reads its value from the run, and the notice goes no further.
 - `a_writer_voiding_read_rows_sends_them_again_after_its_void` — a writer re-copying its rows voids the held committed rows, then sends them anew at or below the cursor: the reader gets the void, then the new rows, never the voided ones.
 - `relet_feed_follows_notices_to_the_old_high_water` — the switch to the live tail waits for each producer's committed high-water.
 - `chain_calls_key_by_their_streams_and_constants` — a source or stream call's spec, kind and call key from the lease IR; with `count=N` (`WorkerDef.count`), one lease runs all N ranks under `group_key(call, N)`; rank r's chain is `bucket_key` of it and r, and the group's return (rank 0's) is its table's `.result`. Under `keep=`, a group whose old ranks' chains are stored continues under the old group key. A loop's two members are `ChainKind::Loop`, keyed by their outside streams and their own table's name (distinct per member, equal by name or through SQL).
 
-`crates/fg-node/src/tests/inbox.rs` — **251 lines**
+`crates/fg-node/src/tests/inbox.rs` — **272 lines**
 - `a_live_input_never_holds_its_writers_back_and_spills_past_its_credit` — a live input takes every message at once whoever reads it, keeps the credit in memory, spills the rest to the lease's temporary directory, reads it back in order, and removes the spill; `Ended` reaches every input.
-- `a_lone_in_order_input_of_one_writer_holds_it_back_until_its_rows_are_taken` (O-D5) — the lone in-order input of one writer takes a message only once the last went on, so the writer waits on its edge credit; nothing spills; every row comes out in order as it is taken.
+- `a_lone_in_order_input_of_one_writer_holds_its_edge_credit_until_its_rows_are_taken` (O-D5) — the lone in-order input of one writer keeps each message's edge credit (`fg_link::Owed`) until the message goes on: the writer's credit stays spent while nobody reads, and comes back as the rows come out in order.
+- `a_held_input_never_stalls_the_messages_of_the_coordinator` — while a held input is unread, its writer's rows and a coordinator message still go in: the live router never stalls.
 - `live_rows_of_several_writers_merge_by_pos_and_end_after_every_writer` — an ordered edge releases a row once no writer can still send a lower position; it ends after every writer's `End`.
 - `an_arrival_order_input_ends_after_every_writer` — arrival order passes rows on as they come; an unlisted writer joins on its first message.
 - `committed_rows_a_writer_passed_go_while_it_holds_a_later_one` — committed rows a@1, b@2 whose cells a writer computes: once it sends a's cell, a goes on while b's waits (a slow call holds back only the rows after it).
@@ -705,7 +707,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 
 ### MVP 3 · Integration, Python — 1,313 lines, 71 tests
 
-`tests/test_expand.py` — **307 lines**
+`tests/test_expand.py` — **334 lines**
 - `children_ids_parents_and_order` — `key=` gives `_id`; without it `_id` is the parent `_id` plus an index; `_parent` and `_pos = P++[i]` follow parent order.
 - `deleting_a_parent_removes_its_children` — and the children's downstream cells.
 - `duplicate_child_id_fails_the_job_with_a_reason` — duplicates across parents, or a new parent yielding an existing id, fail naming both; a deleted parent's ids are free again. Conformance "Duplicate identity", generated half.
@@ -717,6 +719,8 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `async_generator_is_one_to_n_with_concurrency` — an async generator op expands with `concurrency=` in flight.
 - `slow_parent_holds_back_no_other_parent` — other parents' children commit while one parent hangs.
 - `test_children_read_a_column_computed_in_the_same_run` — an expand over a column another lease of its run computes follows it live and reads its values, not NULL.
+- `appended_parents_read_their_computed_column_beside_an_n_to_1` — after an append, an expand over a computed column, beside an N→1 over the same table in both runs, reads the new parents' values, not NULL (test_properties incremental_equals_fresh).
+- `parents_read_their_computed_column_beside_an_n_to_1_that_hits` — the same when the N→1's chain is a hit in the lease that computes the column.
 - `test_calls_are_recorded_like_row_ops` — expand calls land in `fg.calls` with `rows_in` parents and `rows_out` children; parents share calls.
 - `test_parents_whose_values_changed_expand_again` — a literal sync that changes parents' values under the same ids leaves no child of an old value.
 
@@ -724,7 +728,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `a_slow_consumer_bounds_its_producer` — a fast stream op A feeds a slow one B (a sleep per 256 rows) with 4 KiB rows, 2k then 20k rows (past the 64 MiB edge credit): A's lead over B stays within the credit, peak RSS of client, nodes and workers stays ≤ 1.2× as the input grows 10×, and B's output equals a plain run (rows the edge could not carry come from committed fragments). Embed and cluster.
 - `a_slow_consumer_on_another_node_bounds_its_producer` — the same with A's worker on node-a and B's on node-b, so the edge crosses TCP (cluster only).
 
-`tests/test_streams.py` — **333 lines** (every stateful call is a chain of links, core-model §2)
+`tests/test_streams.py` — **342 lines** (every stateful call is a chain of links, core-model §2)
 - `n_to_1_gives_a_value_and_n_to_m_a_table` — a stream consumer returns a `Value` (`p.get`) or yields a table.
 - `each_iter_is_a_new_pass_in_table_order` — two passes each start at row 0 in `_pos` order. Conformance "Stream pass".
 - `rerun_hits_every_link` — a rerun on unchanged input calls no user code, and `fg.calls` shows every link a hit.
@@ -734,6 +738,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `a_delete_recomputes_the_later_links_in_one_call` — after a delete, each recomputed link ends at the state the next stored link starts from but reads other rows: one call runs them all, not a call per link.
 - `grown_multi_pass_input_continues_from_its_last_link` — after an append to a two-pass call's input, the call restarts after its last link before pass 1 ended, and the output equals a fresh run. Conformance "Multiple passes" (approved).
 - `early_stopped_stream_hits_after_an_append` — a call that stopped reading before the end is a hit after rows are appended past what it read (approved).
+- `n_to_1_that_read_to_the_end_reads_an_append` — an N→1 call that read its input to the end runs again after an append and returns the new total (its lease is the input table's, which is not its own output).
 - `crash_restarts_from_the_last_link` — with `resume=`, a killed call restarts after its last committed link and voids only rows after it; without `resume=` it is one link, so it restarts and replaces its yields.
 - `restart_draws_what_a_fresh_run_drew` — a stream drawing random numbers per yield, killed after link j, yields exactly what an unkilled run yields; two stream calls draw independent numbers.
 - `stream_oom_twice_in_one_link_fails_the_call` — one OOM restarts from the last link; a second in the same link fails.
@@ -872,11 +877,11 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `early_cutoff_rekeys_from_state_digests` — a recomputed link with an equal state digest makes the next unchanged link hit; with a different digest every later link misses; `by=` never cuts off.
 - `link_keys_and_input_digests` — the link key hashes the op key, the previous state digest and the input digest; the input digest covers stamps, cell keys, producer tags, `End` and `limit=`; stamps follow the §2 rules per writer and survive compaction.
 
-`crates/fg-coordinator/src/tests/chains.rs` — **323 lines**
+`crates/fg-coordinator/src/tests/chains.rs` — **341 lines**
 - `a_warm_rerun_of_a_returned_stream_makes_no_lease` — a stream whose chains returned after reading their inputs at today's heads is a hit (streaming.md): the rerun makes no lease and no store request; an input read at an older version runs it, starting its chains at link 0; a run under another `limit=` runs it afresh, its chains stale (no link holds, not even by cutoff).
 - `a_rerun_starts_its_stored_chains_where_they_stopped` (R24) — a round stores a part's chains and links; a rerun's lease carries each stored chain of its ops with its block, `from` (after the last link of a returned chain), every stored link and `state_at` of each checkpoint.
 - `a_code_change_supersedes_the_old_keys_chains_rank_groups_too` — a lease of an op under a new key lists, in `LeaseState.stale`, the stored chains (rank group chains too) of the same op name under the old key with their rows.
-- `a_value_streams_lease_carries_its_stored_chain` — a value's call over a stream is a chain: its lease carries the stored chain, so a rerun after an append past what it read is a hit (`from` after its returning link).
+- `a_value_streams_lease_carries_its_stored_chain` — a value's call over a stream is a chain: its lease carries the stored chain, so a rerun after an append past what it read is a hit (`from` after its returning link); a link that read the end restarts at link 0, though the value runs in its input table's lease.
 - `a_code_change_in_one_loop_member_restarts_every_member` — in a loop's lease, a code change of one member makes every member's chain stale (each read the others' old rows): all go to `LeaseState.stale` and none resumes.
 
 `crates/fg-logic/src/tests/view.rs` — **50 lines**

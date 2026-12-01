@@ -38,11 +38,7 @@ pub(crate) async fn stale(
     if op_keys.is_empty() || lease.region.rank.is_some_and(|r| r.0 > 0) {
         return Ok(vec![]);
     }
-    let q = |filter: String, binds: Vec<serde_json::Value>| Query {
-        filter: Some(filter),
-        binds,
-        ..Query::default()
-    };
+    let q = |filter: String, binds| Query { filter: Some(filter), binds, ..Query::default() };
     let chains = format!("SELECT op_key FROM chains WHERE table_id IN ({ids}) AND links > 0");
     let ops = s.catalog.rows::<Op>(q(format!("op_key IN ({chains})"), vec![])).await?;
     let kept = lease.state.keeps.iter().flat_map(|k| &k.1);
@@ -114,7 +110,7 @@ pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result
         let read = mine.last().map_or(0, |l| l.read_version);
         let changes = match c.kind {
             ChainKind::Source => Some(vec![]),
-            _ => changes(s, lease, &streams(&ir, lease, c.op_key), read).await?,
+            _ => changes(s, (lease, &ir), &streams(&ir, lease, c.op_key), read).await?,
         };
         let refresh = lease.options.refresh.contains(&c.op_key);
         let stored = decide::Stored { status: c.status, links: &mine };
@@ -147,13 +143,19 @@ fn streams(ir: &LeaseIr, lease: &Lease, op_key: Key) -> Vec<String> {
 /// The earliest change of each input `tables` (producer i) since catalog version `read` (F4), its
 /// voided rows' and its added fragments' first positions; `None`: restart at link 0 (another
 /// input changed, or a version is gone).
-async fn changes(s: &Shared, lease: &Lease, tables: &[String], read: u64) -> Result<Option<Vec<Change>>> {
-    let (mut out, own) = (vec![], crate::facts::writes(lease));
-    for (i, name) in tables.iter().enumerate() {
+async fn changes(
+    s: &Shared,
+    (lease, ir): (&Lease, &LeaseIr),
+    tables: &[String],
+    read: u64,
+) -> Result<Option<Vec<Change>>> {
+    // A table whose rows the lease writes (a loop member's sibling) holds the loop's own rows, no
+    // input change. A column or a value runs in the lease of the table it reads, not as its rows.
+    let rows = ir.run.iter().filter(|n| !matches!(n, Name::Column { .. } | Name::Value(_)));
+    let (own, mut out): (Vec<&str>, _) =
+        (rows.filter_map(|n| fg_logic::loops::output_table(&ir.graph, n)).collect(), vec![]);
+    for (i, name) in tables.iter().enumerate().filter(|(_, n)| !own.contains(&n.as_str())) {
         let Some(&(_, t, now)) = lease.heads.iter().find(|h| &h.0 == name) else { return Ok(None) };
-        if own.contains(&t) {
-            continue; // a loop member's sibling table: the loop's own rows, no input change
-        }
         let now = match (now, i) {
             (Some(now), _) if now == read => continue,
             (Some(now), 0) => now,

@@ -259,10 +259,16 @@ pub(crate) fn worker_rows(
 pub(crate) type Shown = Vec<(u64, Vec<fg_model::wire::WorkerState>)>;
 
 /// The `fg.workers` rows the nodes' last beats changed: rounds carry them (`pipeline::commit`).
-pub(crate) fn changed_workers(s: &crate::Shared) -> (Vec<fg_model::fleet::Worker>, Shown) {
+pub(crate) fn changed_workers(
+    s: &crate::Shared,
+    due: impl Fn(&mut crate::leases::NodeRef) -> bool,
+) -> (Vec<fg_model::fleet::Worker>, Shown) {
     let (mut rows, mut shown, mut guard) = (vec![], vec![], s.fleet.lock().unwrap());
     let f = &mut *guard;
     for (id, n) in f.nodes.iter_mut().filter(|n| n.1.beat != n.1.workers) {
+        if !due(n) {
+            continue;
+        }
         let (defs, beat) = (n.defs(&f.leases), n.beat.clone());
         rows.extend(worker_rows(n, &defs, &beat));
         shown.push((*id, beat));
@@ -273,15 +279,14 @@ pub(crate) fn changed_workers(s: &crate::Shared) -> (Vec<fg_model::fleet::Worker
 /// Marks the workers of `shown` as `fg.workers` shows them, once their rows landed.
 pub(crate) fn shown(s: &crate::Shared, shown: Shown) {
     let mut f = s.fleet.lock().unwrap();
-    shown.into_iter().for_each(|(id, w)| _ = f.nodes.get_mut(&id).map(|n| n.workers = w));
+    shown
+        .into_iter()
+        .for_each(|(id, w)| _ = f.nodes.get_mut(&id).map(|n| (n.workers, n.waited) = (w, false)));
 }
 
-/// Writes the changed `fg.workers` rows while no lease runs, whose rounds would carry them.
+/// Writes the changed `fg.workers` rows no round carried for a whole tick.
 pub(crate) async fn list_workers(s: &crate::Shared) -> fg_model::Result<()> {
-    if !s.fleet.lock().unwrap().leases.is_empty() {
-        return Ok(());
-    }
-    let (rows, marks) = changed_workers(s);
+    let (rows, marks) = changed_workers(s, |n| std::mem::replace(&mut n.waited, true));
     if !rows.is_empty() {
         s.catalog.put(&rows).await?;
         shown(s, marks);

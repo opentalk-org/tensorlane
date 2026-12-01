@@ -8,6 +8,7 @@ use crate::objstore::Store;
 use crate::overlay::{OverlayTable, PLAIN};
 use arrow_array::{BooleanArray, RecordBatch, cast::AsArray};
 use fg_model::ids::{FileId, JobId, Pos, RowAddr, TableId};
+use fg_model::record::Version;
 use fg_model::{Error, Result};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -32,26 +33,36 @@ pub(crate) async fn lance_version(catalog: &Catalog, t: TableId, v: u64) -> Resu
     Ok((lance.unwrap_or(v), rows.into_iter().filter_map(|(v, _, job)| Some((v as u64, job?))).collect()))
 }
 
-/// The version of table `name` that call `v` read, as text, or `None` when `v` names no call. A
-/// call is `call-<job>-<call key>-<started>-<attempt>` (`system::dataset_rows`); it read its job's
-/// inputs (`fg.jobs.inputs`), the last of them committed by its start, as a follow job reads several.
-pub(crate) async fn read_by_call(
+/// The version `v` names among `versions` of table `name`: a number, a job's last, or the one a
+/// call read (`call-<job>-<call key>-<started>-<attempt>`, `system::dataset_rows`): its job's input
+/// (`fg.jobs.inputs`), the last committed by the call's start, as a follow job reads several.
+/// `Err(gone)` when it names none: `gone` when it was collected (its job dropped, for a job or call).
+pub(crate) async fn named(
     catalog: &Catalog,
-    versions: &[fg_model::record::Version],
+    versions: &[Version],
     name: &str,
     v: &str,
-) -> Result<Option<String>> {
-    let mut parts = v.strip_prefix("call-").unwrap_or_default().split('-');
-    let (Some(Ok(job)), Some(Ok(started))) = (parts.next().map(str::parse), parts.nth(1).map(str::parse))
-    else {
-        return Ok(None);
-    };
-    let Some(job) = catalog.job(JobId(job)).await? else { return Ok(None) };
-    let inputs: Vec<serde_json::Value> = serde_json::from_str(&job.inputs).unwrap_or_default();
+) -> Result<Result<u64, bool>> {
+    let at = |n: u64| versions.iter().any(|r| r.version == n).then_some(n);
+    let latest = versions.last().map_or(0, |r| r.version);
+    let mut call = v.strip_prefix("call-").unwrap_or_default().split('-');
+    let (job, started) =
+        match (v.parse::<u64>(), v.parse::<JobId>(), call.next().map(str::parse), call.nth(1)) {
+            (Ok(n), ..) => return Ok(at(n).ok_or((1..=latest).contains(&n))),
+            (_, Ok(job), ..) => match versions.iter().rfind(|r| r.job == Some(job)) {
+                Some(r) => return Ok(Ok(r.version)),
+                None => (job, None),
+            },
+            (.., Some(Ok(job)), Some(started)) => (JobId(job), started.parse::<i64>().ok()),
+            _ => return Ok(Err(false)),
+        };
+    let Some(record) = catalog.job(job).await? else { return Ok(Err(true)) };
+    let Some(started) = started else { return Ok(Err(false)) };
+    let inputs: Vec<serde_json::Value> = serde_json::from_str(&record.inputs).unwrap_or_default();
     let read: Vec<u64> =
         inputs.iter().filter(|i| i["table"] == name).filter_map(|i| i["version"].as_u64()).collect();
     let by_start = |n: &&u64| versions.iter().any(|r| r.version == **n && r.committed.0 <= started);
-    Ok(read.iter().filter(by_start).max().or(read.iter().min()).map(u64::to_string))
+    Ok(read.iter().filter(by_start).max().or(read.iter().min()).map_or(Err(false), |&n| at(n).ok_or(true)))
 }
 
 /// The job that committed each version, for the versions that have one.

@@ -85,6 +85,9 @@ async fn system_provider_rows_from_catalog() -> Result<()> {
         (1, 2),
         "a follow job's call: the last committed by its start"
     );
+    sqlx::raw_sql("DELETE FROM jobs WHERE id = 'job-2'").execute(pool).await.unwrap();
+    let dropped = crate::sql::version(&catalog, t, "t", &early).await;
+    assert!(matches!(dropped, Err(fg_model::Error::Gone(_))), "a dropped job's call, as a job: {dropped:?}");
     let q = format!("SELECT count(*) AS n FROM t FOR VERSION AS OF '{call}'");
     assert_eq!(text(&crate::sql::query(&store, &catalog, &q).await?[0], "n"), ["2"]);
     for name in ["ops", "workers", "edges", "projects", "nodes"] {

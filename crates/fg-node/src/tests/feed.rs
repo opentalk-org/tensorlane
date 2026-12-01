@@ -221,20 +221,21 @@ async fn a_read_row_waits_for_a_writer_granted_after_the_reader() {
 }
 
 #[tokio::test]
-async fn a_writer_far_ahead_of_a_held_read_waits_for_the_feed_to_be_read() {
+async fn a_writer_far_ahead_of_a_held_read_holds_only_its_edge_credit() {
     let (_s, store, lease, drivers) = cell_feed().await;
     let (live, input) = mpsc::channel(1);
     let (mut events, _) = feed(store, &lease, &drivers, (input, false, None), _s.dir.path()).unwrap();
-    // Its one writer's in-order edge is the lone input: nobody reads the feed, so the writer waits.
-    let mut sent = tokio::spawn(async move {
+    // Nobody reads the feed: the writer's 500 new rows still go in (the edge's credit, which they
+    // carry here as none, is what holds a writer back).
+    let sent = async {
         for p in 3..503 {
             let rows = Msg::Rows { batch: rows(&["n"], &[p]), file: FileId(17) };
             live.send((GenId(5), Some(lease.table), rows, None)).await.unwrap();
         }
         live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::End), None)).await.unwrap();
-    });
-    let held = tokio::time::timeout(std::time::Duration::from_millis(300), &mut sent).await;
-    assert!(held.is_err(), "the writer is held back");
+    };
+    let sent = tokio::time::timeout(std::time::Duration::from_secs(10), sent).await;
+    sent.expect("the feed takes them while nobody reads it");
     let (seen, ended) = released(&mut events, 2000).await;
     assert_eq!((seen, ended), ((1..503).collect(), true), "the held rows, then every live row, in order");
 }

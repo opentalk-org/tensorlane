@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use datafusion::catalog::{SchemaProvider, TableProvider};
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::prelude::{DataFrame, SQLOptions, SessionConfig, SessionContext};
-use fg_model::ids::{JobId, Key, TableId};
+use fg_model::ids::{Key, TableId};
 use fg_model::record::TableKind;
 use fg_model::{Error, Result};
 use futures::stream::BoxStream;
@@ -24,6 +24,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance::deps::datafusion;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 pub use crate::sqltext::{Params, canonical, rewrite};
 
@@ -85,33 +86,13 @@ impl Tables {
     }
 }
 
-/// Version `v` (a number, a job's last, or what a call read) of table `t`, called `name` in errors.
+/// Version `v` of table `t` (`versions::named`), called `name` in errors.
 pub async fn version(catalog: &Catalog, t: TableId, name: &str, v: &str) -> Result<u64> {
     let versions = catalog.versions(t).await?;
-    let read = crate::versions::read_by_call(catalog, &versions, name, v).await?;
-    let v = read.as_deref().unwrap_or(v);
-    let found = named(&versions, v);
-    // Versions number up from 1: a missing one up to the latest was collected; so was a
-    // missing job's, once the job itself is gone (dropped).
-    let latest = versions.last().map_or(0, |r| r.version);
-    let gone = match (v.parse::<u64>(), v.parse::<JobId>()) {
-        (Ok(n), _) => (1..=latest).contains(&n),
-        (_, Ok(job)) => found.is_none() && catalog.job(job).await?.is_none(),
-        _ => false,
-    };
-    found.map(|r| r.version).ok_or_else(|| match gone {
+    crate::versions::named(catalog, &versions, name, v).await?.map_err(|gone| match gone {
         true => Error::Gone(format!("version {v} of table {name} was collected")),
         false => Error::NotFound(format!("version {v} of table {name}")),
     })
-}
-
-/// The version `v` (a number, or a job's last) names among `versions`.
-fn named<'a>(versions: &'a [fg_model::record::Version], v: &str) -> Option<&'a fg_model::record::Version> {
-    match (v.parse::<u64>(), v.parse::<JobId>()) {
-        (Ok(n), _) => versions.iter().find(|r| r.version == n),
-        (_, Ok(job)) => versions.iter().rfind(|r| r.job == Some(job)),
-        _ => None,
-    }
 }
 
 /// The versions stored views read with `FOR VERSION AS OF`, which GC keeps. A view's SQL comes
@@ -131,8 +112,9 @@ pub async fn view_pins(catalog: &Catalog) -> Result<Vec<(TableId, u64)>> {
             {
                 let Some(t) = catalog.table_id(&table).await?.filter(|_| v == view.name) else { continue };
                 let versions = catalog.versions(t).await?;
-                let read = crate::versions::read_by_call(catalog, &versions, &table, &version).await?;
-                pins.extend(named(&versions, read.as_deref().unwrap_or(&version)).map(|r| (t, r.version)));
+                pins.extend(
+                    crate::versions::named(catalog, &versions, &table, &version).await?.ok().map(|n| (t, n)),
+                );
             }
         }
     }
@@ -224,20 +206,11 @@ pub async fn query_with(
     q: &str,
     params: &Params,
 ) -> Result<Vec<RecordBatch>> {
-    stream(store, catalog, q, params).await?.try_collect().await
+    stream_as(store, catalog, &Session::default(), q, params).await?.try_collect().await
 }
 
-/// Runs a query, yielding each batch as DataFusion produces it: nothing collects the result.
-pub async fn stream(
-    store: &Store,
-    catalog: &Catalog,
-    q: &str,
-    params: &Params,
-) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-    stream_as(store, catalog, &Session::default(), q, params).await
-}
-
-/// `stream` in `session` (`context_as`).
+/// Runs a query in `session` (`context_as`), yielding each batch as DataFusion produces it:
+/// nothing collects the result.
 pub(crate) async fn stream_as(
     store: &Store,
     catalog: &Catalog,
@@ -247,20 +220,11 @@ pub(crate) async fn stream_as(
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     let batches = plan(store, catalog, session, q, params).await?.execute_stream().await.ctx("sql")?;
     // A result with no rows still sends one empty batch, so the reader learns its schema.
-    let empty = Some(RecordBatch::new_empty(batches.schema()));
-    let batches = batches.map(|b| b.ctx("sql").map(Some)).chain(futures::stream::iter([Ok(None)]));
-    let once = batches.scan(empty, |empty, b| {
-        let out = match b {
-            Ok(None) => empty.take().map(Ok),
-            Ok(Some(b)) => {
-                *empty = None;
-                Some(Ok(b))
-            }
-            Err(e) => Some(Err(e)),
-        };
-        futures::future::ready(Some(out))
-    });
-    Ok(once.filter_map(futures::future::ready).boxed())
+    let (empty, sent) = (RecordBatch::new_empty(batches.schema()), Arc::new(AtomicBool::new(false)));
+    let seen = sent.clone();
+    let rows = batches.inspect(move |_| seen.store(true, Relaxed)).map(|b| b.ctx("sql"));
+    let last = futures::stream::once(async move { (!sent.load(Relaxed)).then_some(Ok(empty)) });
+    Ok(rows.chain(last.filter_map(futures::future::ready)).boxed())
 }
 
 /// `batch` with each blob column (field tag `fg` = `blob`) as its content hash: `p.get(hash)` opens
@@ -339,7 +303,7 @@ async fn attach(
     fleet: &dyn crate::serve::Fleet,
     named: &[datafusion::common::TableReference],
 ) -> Result<()> {
-    use datafusion::catalog::{CatalogProvider, MemoryCatalogProvider};
+    use datafusion::catalog::MemoryCatalogProvider;
     use datafusion::common::TableReference as R;
     let own = crate::serve::org(catalog).await?;
     for r in named {
@@ -363,15 +327,10 @@ async fn attach(
             opened: Default::default(),
         };
         let tables: Arc<dyn SchemaProvider> = Arc::new(tables);
-        let in_org = match ctx.catalog(org) {
-            Some(c) => c,
-            None => {
-                let c: Arc<dyn CatalogProvider> = Arc::new(MemoryCatalogProvider::new());
-                ctx.register_catalog(org, c.clone());
-                c
-            }
-        };
-        in_org.register_schema(project, tables.clone()).ctx("sql")?;
+        if ctx.catalog(org).is_none() {
+            ctx.register_catalog(org, Arc::new(MemoryCatalogProvider::new()));
+        }
+        ctx.catalog(org).expect("registered").register_schema(project, tables.clone()).ctx("sql")?;
         if org == own {
             let default = ctx.catalog("datafusion").expect("the default catalog exists");
             default.register_schema(project, tables).ctx("sql")?;

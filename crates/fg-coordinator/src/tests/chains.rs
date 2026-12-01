@@ -314,10 +314,28 @@ async fn a_value_streams_lease_carries_its_stored_chain() {
         job,
         committed: crate::jobs::now(),
     };
-    c.0.catalog.put(&[link]).await.unwrap();
-    let again = submit().await;
-    let fleet = c.0.fleet.lock().unwrap();
-    let lease = fleet.waiting.iter().flatten().find(|l| l.job == again).expect("a lease");
-    let starts: Vec<_> = lease.state.chains.iter().map(|s| (s.call_key, s.from)).collect();
-    assert_eq!(starts, [(call_key, 1)], "it returned and nothing it read changed: a hit");
+    c.0.catalog.put(&[link.clone()]).await.unwrap();
+    let starts = async || {
+        let job = submit().await;
+        let fleet = c.0.fleet.lock().unwrap();
+        let lease = fleet.waiting.iter().flatten().find(|l| l.job == job).expect("a lease");
+        let starts: Vec<_> = lease.state.chains.iter().map(|s| (s.call_key, s.from)).collect();
+        (job, starts)
+    };
+    let (job, hit) = starts().await;
+    assert_eq!(hit, [(call_key, 1)], "it returned and nothing it read changed: a hit");
+    c.cancel(job).await;
+    // The value runs in the lease of t, the table it reads: a row appended to t is still a change.
+    let (id, x): (arrow_array::ArrayRef, arrow_array::ArrayRef) = (
+        std::sync::Arc::new(arrow_array::StringArray::from(vec!["a", "b", "c"])),
+        std::sync::Arc::new(arrow_array::Int64Array::from(vec![1, 2, 3])),
+    );
+    let rows = arrow_array::RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
+    c.control(Rpc::Define { table: "t".into(), options: Default::default() }, vec![rows]).await.unwrap();
+    let (job, early) = starts().await;
+    assert_eq!(early, [(call_key, 1)], "a call that stopped before it read the end: still a hit");
+    c.cancel(job).await;
+    let reads = r#"[{"producer":0,"lo":[1,0],"hi":[1,1],"end":true}]"#.into();
+    c.0.catalog.put(&[fg_model::fleet::LinkRow { reads, ..link }]).await.unwrap();
+    assert_eq!(starts().await.1, [(call_key, 0)], "a call that read the end reads the appended row");
 }

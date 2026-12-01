@@ -11,8 +11,6 @@ import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
-import pyarrow as pa
-
 from fieldgraph import blob, codec, ir
 from fieldgraph.bind import Op
 from fieldgraph.handles import Actor, Conn, Job, Result, paths, sql_params, typed, worker_defs
@@ -275,7 +273,7 @@ class Project:
         if ref._name is None or ref._table.name is None or ref._fields:
             raise ValueError(f"p.get reads a whole stored named column, not {ref!r}; select parts with p.sql")
         got = self._conn._rt.get_column(ref._table.name, ref._name, **self._pending())
-        rows = map(self._conn._decode, map(_column_batch, got.to_batches()))
+        rows = (self._conn._decode(b.select([0]).rename_columns(["value"])) for b in got.to_batches())
         return [r["value"] for r in itertools.chain.from_iterable(rows)]
 
     def actor(self, name: str, op: Op, *, idle: str | None = "10m") -> "Actor":
@@ -315,10 +313,3 @@ def _source(ref: Table | Column) -> Table:
     """The table a writer copies, through column writers and `Table.of`."""
     t = ref if isinstance(ref, Table) else ref._table
     return t._of[0] if t._of is not None else t
-
-
-def _column_batch(batch: pa.RecordBatch) -> pa.RecordBatch:
-    """One batch of `get_column` as `value`, keeping its field's codec tag."""
-    return pa.RecordBatch.from_arrays(
-        [batch.column(0)], schema=pa.schema([batch.schema.field(0).with_name("value")])
-    )
