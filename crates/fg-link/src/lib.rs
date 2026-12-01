@@ -18,6 +18,7 @@ mod stream;
 
 pub use carrier_mem::{Fault, Faults};
 pub use carrier_tcp::{Peer, Tls};
+pub use carrier_unix::socket_dir;
 pub use relay::relay;
 pub use stream::Stream;
 

@@ -224,3 +224,32 @@ async fn a_rounds_id_probe_reads_only_the_versions_its_ids_hit() {
     let matched: usize = hits[&t].iter().map(|(_, side)| side.len()).sum();
     assert_eq!((matched, read), (2, 2), "the versions of r3 and r40 only");
 }
+
+#[tokio::test]
+async fn a_rounds_id_probe_reads_pages_only_on_a_bloom_hit() {
+    // Each round read a Bloom block and a page of every run committed since the lease for each of
+    // its keys: a stream's checks grew with its earlier rounds (N-cell, 200k rows).
+    let (c, s) = crate::leases::tests::coordinator().await;
+    let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
+    let store = fg_store::objstore::Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let mut gets = vec![];
+    for round in 0..5 {
+        // Runs past a whole-tail read (64 KiB), so pages are reads of their own.
+        let id: arrow_array::ArrayRef =
+            Arc::new(arrow_array::StringArray::from_iter_values((0..4000).map(|i| format!("{round}-{i}"))));
+        let x: arrow_array::ArrayRef = Arc::new(arrow_array::Int64Array::from_iter_values(0..4000));
+        let rows = arrow_array::RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
+        c.control(fg_model::rpc::Rpc::Append { table: "t".into() }, vec![rows]).await.unwrap();
+        let new = (0..200).map(|i| fg_logic::keys::id_hash(&format!("new-{round}-{i}")));
+        let ids = new.map(|k| (k, (Pos::default(), Row { file: FileId(1), row: 0 }))).collect();
+        let part = Part { generation: GenId(1), table: t, seq: 1, ..Part::default() };
+        let taken = vec![((GenId(1), t), vec![Pending { part, ids, probed: 0 }])];
+        s.faults.take_requests();
+        crate::validate::hits(&store, &c.0.catalog, &taken).await.unwrap();
+        gets.push(fg_testkit::Counts::of(&s.faults.take_requests()).get);
+    }
+    // Its new run's Bloom block, then a page per false positive: ~1% of 200 keys per earlier run,
+    // doubled for slack.
+    let flat = gets.iter().enumerate().all(|(r, g)| *g as usize <= 3 + 4 * r);
+    assert!(flat, "GETs per round: {gets:?}");
+}

@@ -16,6 +16,7 @@ use fg_model::wire::{Body, Encoded, Frame, Msg};
 use fg_model::{Error, Result};
 use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::{convert::Infallible, io, panic::AssertUnwindSafe, ptr::NonNull};
 use tokio::io::{AsyncRead, Interest};
@@ -364,6 +365,34 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let _ = self.ctl.send(self.release.clone());
     }
+}
+
+/// The longest socket directory: a socket path holds 107 bytes (`SUN_LEN`), names under it up to 43.
+pub(crate) const SHORT: usize = 64;
+
+/// A directory for unix sockets whatever `TMPDIR`'s length: the temp dir when it is short, else
+/// `/tmp/fg-<uid>`, private to this user.
+pub fn socket_dir() -> Result<PathBuf> {
+    socket_dir_in(&std::env::temp_dir())
+}
+
+pub(crate) fn socket_dir_in(tmp: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    if tmp.as_os_str().len() <= SHORT {
+        return Ok(tmp.to_owned());
+    }
+    let (uid, dir) = (unsafe { libc::getuid() }, PathBuf::from("/tmp"));
+    let dir = dir.join(format!("fg-{uid}"));
+    let fail = |e: &dyn std::fmt::Display| Error::Failed(format!("socket dir {}: {e}", dir.display()));
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(fail(&e)),
+        _ => {}
+    }
+    let meta = std::fs::symlink_metadata(&dir).map_err(|e| fail(&e))?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(fail(&"not a directory private to this user"));
+    }
+    Ok(dir)
 }
 
 #[cfg(test)]

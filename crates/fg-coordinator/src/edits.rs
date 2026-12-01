@@ -129,7 +129,7 @@ pub async fn drop_column(cx: &Ctx<'_>, table: &str, column: &str) -> Result<()> 
     cx.catalog.commit(&RoundRecord { advances: vec![advance], ..Default::default() }).await
 }
 
-/// The stored rows of `t` in `_pos` order, a batch at a time, with their addresses; `None` before
+/// The stored rows of `t` in `_pos` order, a batch at a time, with `_pos` and their addresses; `None` before
 /// its first version.
 pub(crate) async fn ordered(
     cx: &Ctx<'_>,
@@ -142,7 +142,7 @@ pub(crate) async fn ordered(
     };
     let v =
         cx.catalog.lance_version(t, head).await?.ok_or_else(|| Error::Corrupt(format!("{t:?}@{head}")))?;
-    let data = |n: &&str| *n == "_id" || user(n);
+    let data = |n: &&str| *n == "_id" || *n == "_pos" || user(n);
     let mut columns: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).filter(data).collect();
     columns.push("_rowaddr");
     Ok(Some(tables::scan_after(cx.store, t, v, None, &columns).await?))

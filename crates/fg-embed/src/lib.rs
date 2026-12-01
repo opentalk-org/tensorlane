@@ -287,7 +287,7 @@ impl Opener {
         let c = Coordinator::open(store.clone(), catalog, c_config).await?;
         let run = format!("{}-{}", std::process::id(), nonce());
         let dir = cache_root().join("fieldgraph").join("embed").join(&run);
-        let sockets = std::env::temp_dir().join(format!("fg-embed-{run}"));
+        let sockets = fg_link::socket_dir()?.join(format!("fg-embed-{run}"));
         std::fs::create_dir_all(&sockets)
             .map_err(|e| Error::Failed(format!("{}: {e}", sockets.display())))?;
         let (dialers, runtime) = (Arc::default(), tokio::runtime::Handle::current());
@@ -315,7 +315,8 @@ impl Opener {
         let c2 = c.clone();
         host.spawn(async move { c2.serve_client(served, None).await });
         if let (Some(lock), Some(at)) = (lock, hosting) {
-            let path = std::env::temp_dir().join(format!("fg-{:016x}.sock", hash(at.display().to_string())));
+            let path =
+                fg_link::socket_dir()?.join(format!("fg-{:016x}.sock", hash(at.display().to_string())));
             let _ = std::fs::remove_file(&path);
             let listener = Listener::bind(&path, Carrier::Memfd).await?;
             let io = |e: std::io::Error| Error::Failed(format!("{}: {e}", at.display()));

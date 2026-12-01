@@ -73,3 +73,14 @@ def test_a_process_that_dialed_the_host_takes_over_when_it_exits(tmp_path):
     more.touch()
     out, err = dialer.communicate(timeout=60)
     assert (dialer.returncode, out) == (0, "3\n"), err
+
+
+@pytest.mark.embed_only
+def test_a_long_tmpdir_still_hosts_and_runs_workers(tmp_path):
+    tmp = tmp_path / ("t" * max(1, 149 - len(str(tmp_path))))
+    tmp.mkdir()
+    code = f"import fieldgraph as fg\n\np = fg.project('l', store={str(tmp_path / 'store')!r})\n"
+    code += "def double(x):\n    return x * 2\n\n\nt = p.table('t', [{'id': 1, 'x': 2}])\nt['y'] = fg.op(double)(t.x)\n"
+    code += "print(p.run(t.y).wait(60).status, p.get(t.y))\n"
+    out, err = start_script(code, tmp_path / "s", {"TMPDIR": str(tmp)}).communicate(timeout=60)
+    assert out == "succeeded [4]\n", err[-2000:]

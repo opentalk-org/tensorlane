@@ -71,11 +71,12 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `missing_edit_target_fails_without_version` — `update` and `delete` of an absent id raise `KeyError`, and the version is unchanged. Conformance "Missing edit target".
 - `stored_recipe_runs_in_a_new_process` — a script in another directory runs a stored column without defining its function. Conformance "Stored recipes".
 
-`tests/test_project.py` — **75 lines**
+`tests/test_project.py` — **86 lines**
 - `local_project_uses_default_store_and_cache_dirs` — the store is `~/.fieldgraph/<name>` and the cache is `$XDG_CACHE_HOME/fieldgraph/<name>`; the registry is written unless `FG_NO_REGISTRY=1`.
 - `store_root_holds_one_project` — the root carries `_fieldgraph.json` with the layout version; opening another project there fails, naming the owner.
 - `one_definition_in_two_projects_is_no_clash` — one op name and one table name in two projects stay independent.
 - `a_process_that_dialed_the_host_takes_over_when_it_exits` — a second process appends through the first opener; once the first exits, its next append and query reopen the store, and it hosts it (contracts §8 #29).
+- `a_long_tmpdir_still_hosts_and_runs_workers` — with a 150-character `TMPDIR` a script hosts its store and runs an op: node and worker sockets live in a short directory whatever `TMPDIR`'s length.
 
 `tests/test_tables.py` — **307 lines**
 - `literal_sync_follows_the_supplied_rows` — reordered rows come back in the new order; rows switched back are the table again; each change is one version.
@@ -279,9 +280,10 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `seq_makes_resends_exactly_once_in_order` — duplicated and reordered frames are delivered once, in order.
 - `close_and_error_reach_the_peer` — a closed or failed stream ends the peer's reader with the reason.
 
-`crates/fg-link/src/tests/carrier_unix.rs` — **40 lines**
+`crates/fg-link/src/tests/carrier_unix.rs` — **49 lines**
 - `memfd_arena_refs_release_and_backpressure` — refs free on drop; a full arena blocks the writer until a release.
 - `memfd_batch_send_copies_nothing` — a batch is encoded straight into the arena: `copied_bytes` stays 0.
+- `sockets_go_to_a_short_private_dir_whatever_the_temp_dir` — a short temp dir holds the sockets; a long one gives way to `/tmp/fg-<uid>`, mode 0700, so socket paths fit `SUN_LEN`.
 
 `crates/fg-store/src/tests/objstore.rs` — **166 lines**
 - `put_or_multipart_by_size` — ≤ 32 MiB is one PUT; larger is 16 MiB parts; the window floor is 128 MiB.
@@ -311,9 +313,10 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `failed_rows_set_the_bitmap_not_values` — failed offsets are marked failed and read as not computed.
 - `coverage_rules` (§4 #18) — table: covered when every row has a cell for the key set; failed rows keep it open; another op's cells do not disturb it; a dropped column loses it; a sample records its provenance.
 
-`crates/fg-store/src/tests/keymap.rs` — **116 lines**
+`crates/fg-store/src/tests/keymap.rs` — **132 lines**
 - `lsm_merge_streams_with_fan_in_8` — merges are size-tiered and memory stays O(runs × page).
 - `commit_registers_tail_runs` — runs in file tails become probeable when the round's transaction lands.
+- `past_the_cap_the_least_recently_used_bloom_filters_go` — the in-memory Bloom filters drop the least recently used one at a time; a run put again replaces its own.
 
 `crates/fg-store/src/tests/catalog.rs` — **81 lines**
 - `sqlite_records_round_trip_and_heads_are_atomic` — every `record!` table inserts and selects; a failed transaction leaves every head unchanged.
@@ -346,10 +349,11 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_rewound_stream_takes_its_parts_again` — after a `Transient` commit (a GC-retired pack) the stream drops its queued parts from the first refused seq and accepts them again in order.
 - `a_gen_with_a_part_in_a_round_is_not_drained_until_the_round_settles` (R1-1) — a stop or relet ends a gen while a round holds its part; it closes only once that round settles.
 
-`crates/fg-coordinator/src/tests/round.rs` — **226 lines**
+`crates/fg-coordinator/src/tests/round.rs` — **255 lines**
 - `round_triggers` — table: interval, job end, a part asking `now`, a full outbox.
 - `parallel_round_only_when_disjoint` — a second round runs only on disjoint tables with no deps in flight.
 - `a_rounds_id_probe_reads_only_the_versions_its_ids_hit` — on a table of 51 versions, a round whose 3 ids match 2 rows reads 2 version rows, not all of them (`hits` returns the count).
+- `a_rounds_id_probe_reads_pages_only_on_a_bloom_hit` — over 5 rounds of 4,000-row appends, a round's 200 new `_id`s read the new run's Bloom block and a page only per false positive; earlier runs' filters stay in memory.
 - `work_per_round_stays_flat_as_files_grow` — a round's `_id` probe costs GETs only for the runs committed since the last round (≤ 2 per round with 2 new fragments each), however many fragments the table holds.
 - `a_compaction_keeps_a_job_void_committed_after_it_read` — a job's void of a row a compaction read, committed before the compaction's round, stays void after the rewrite commits.
 - `a_part_with_an_uploading_pack_commits_only_after_its_landed` (O-R9) — a part naming a pending pack, and a part reading that pack, are taken only after `Landed` names it.
@@ -374,8 +378,9 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `client_rows_must_widen_to_the_stored_types` — appended, updated and synced rows are cast to the stored types (Int32 into Int64); a string into an int column fails naming the column, and nothing is written; a float appended to an int column widens it.
 - `an_all_null_column_takes_the_type_of_its_first_values` (MVP 2) — a column stored all-null takes the type and codec tag of the first values an edit brings (one Edit version, `tables::retype`); its old rows read null.
 
-`crates/fg-coordinator/src/tests/literal.rs` — **42 lines**
+`crates/fg-coordinator/src/tests/literal.rs` — **75 lines**
 - `literal_sync_streams_its_frames_against_the_table` (R1-6) — a literal sent in frames is compared with the table in `_pos` order: frames equal to it are dropped and nothing is held; from the first difference each frame's rows are written as they come, the old rows they cover are held, and those past the literal's end are only addresses; unchanged makes no version, a longer literal appends, an empty one deletes every row.
+- `a_literal_repeating_an_id_in_its_last_frame_is_refused` — no `_id` set is held: a repeat in the last frame of a new table is found in the key-map run of a fragment already written (nothing commits); in a stored table, a repeat of a row kept before the first difference is found through the table's key map (no version); a row moved later is no repeat.
 
 `crates/fg-coordinator/src/tests/jobs.rs` — **109 lines**
 - `a_row_or_value_op_has_a_progress_row` — a job of a row (stream, 1→N) or value op has a `Job.progress` row for it, counting the rows its parts make; only column ops had one.
@@ -391,9 +396,10 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_lease_writing_two_tables_routes_rows_and_publishes_their_parts_together` (R29) — a member's rows reach the member reading them and its own table's followers before any part is acked; each publish sends one part per table, each depending on the other's files.
 - `a_slow_row_holds_back_only_its_slice` — an input batch runs in slices of one call each; the slices ahead of a slow row go out before it ends.
 
-`crates/fg-node/src/tests/cell.rs` — **262 lines**
+`crates/fg-node/src/tests/cell.rs` — **283 lines**
 - `one_to_one_is_one_to_n_with_n_1` — the sink writes at the parent's address.
 - `coverage_before_probe` — covered fragments are skipped before any probe.
+- `a_hit_no_one_in_the_lease_reads_is_a_reference_never_read` — with no reader of its values in the lease, a hit is a null of its run's type, its cell a reference, and its run is never read.
 - `hits_never_cut_a_slice` — `Probed::cut` slices hold one call's misses; hits ride along, a batch of hits is one slice, and each slice carries its part of the one probe.
 - `a_plain_row_op_grows_its_calls_to_1024_rows` — 10k rows in 10 batches take at most 10k/1024 full calls, about log2(1024) growing ones and the first ones in flight: each slice is cut when its turn comes, at the rows per call then.
 - `slices_send_their_calls_in_order` — with a worker serving calls one by one, a held row holds back no row before it: each slice is cut once the one before holds a slot and sent its call (at most a quick call's time after, so a stuck link holds back no other worker).
@@ -661,7 +667,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `yields_of_a_class_the_worker_cannot_import_rebuild` — downstream readers get records rebuilt from the stored struct.
 - `version_as_of_a_call_is_what_it_read` — `FOR VERSION AS OF 'call-…'` reads the input versions the call read.
 
-`tests/test_views.py` — **217 lines**
+`tests/test_views.py` — **218 lines**
 - `view_definition_rules_at_run` — a view without unique `_id`, or a stored `now()`, fails; `store=False` computes when read, once per query; dropping a table a view reads is refused.
 - `row_local_view_streams_and_inherits_positions` — rows arrive before the input ends; `UNION ALL` arm k has `pos ++ [k]`.
 - `order_by_view_positions_follow_query_order` (§4 #20) — the view's `_pos` follow its `ORDER BY`.
@@ -783,8 +789,8 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `early_cutoff_rekeys_from_state_digests` — a recomputed link with an equal state digest makes the next unchanged link hit; with a different digest every later link misses; `by=` never cuts off.
 - `link_keys_and_input_digests` — the link key hashes the op key, the previous state digest and the input digest; the input digest covers stamps, cell keys, producer tags, `End` and `limit=`; stamps follow the §2 rules per writer and survive compaction.
 
-`crates/fg-coordinator/src/tests/chains.rs` — **196 lines**
-- `a_warm_rerun_of_a_returned_stream_makes_no_lease` — a stream whose chains returned after reading their inputs at today's heads is a hit (streaming.md): the rerun makes no lease and no store request; an input read at an older version, or a run under another `limit=`, runs it.
+`crates/fg-coordinator/src/tests/chains.rs` — **201 lines**
+- `a_warm_rerun_of_a_returned_stream_makes_no_lease` — a stream whose chains returned after reading their inputs at today's heads is a hit (streaming.md): the rerun makes no lease and no store request; an input read at an older version, or a run under another `limit=`, runs it, starting its chains at link 0.
 - `a_rerun_starts_its_stored_chains_where_they_stopped` (R24) — a round stores a part's chains and links; a rerun's lease carries each stored chain of its ops with its block, `from` (after the last link of a returned chain), every stored link and `state_at` of each checkpoint.
 - `a_code_change_supersedes_the_old_keys_chains_rank_groups_too` — a lease of an op under a new key lists, in `LeaseState.stale`, the stored chains (rank group chains too) of the same op name under the old key with their rows.
 
@@ -845,10 +851,12 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `retry_policy_by_split` — per-row failed rows retry up to `retries`; a stream restarts after its last committed link.
 - `rows_of_a_stream_the_call_has_not_opened_queue_without_blocking_the_lease` — rows of an input whose pass the worker has not opened wait in the call; the feed goes on (a value reading m then t beside m's writer).
 
-`crates/fg-node/src/tests/view.rs` — **362 lines**
+`crates/fg-node/src/tests/view.rs` — **378 lines**
 - `parent_index_evicts_on_advanced` (§4 #31) — the children buffer drops entries once `Advanced` passes P, so it stays bounded.
 - `arm_void_resolves_to_addresses` — the void "prefix P, last element k" maps to row addresses.
 - `zset_weights_through_linear_ops_and_aggregates` — table: filter, project, `UNION ALL` and fixed-side joins pass weights; COUNT, SUM, AVG and VAR apply ±1; an update is −old/+new; a group at weight 0 becomes a delete; each touched group is one upsert per chunk; an all-null column (a computed column with no cell yet) reads as its declared type.
+- `left_join_beside_another_swaps_padded_rows` — a LEFT join next to an inner one: a change to its unkept side reaches the rows its keys touch through both joins and swaps their padded rows both ways.
+- `live_left_join_swaps_padded_rows` — a LEFT join of two live inputs: a first match gives −padded +joined, a key with no kept row gives nothing, deleting the last matches brings the padded row back.
 - `min_max_recompute_only_when_the_extreme_goes` — a −1 of a non-extreme row keeps the running value; a −1 of the extreme recomputes that group alone from stored rows plus the live tail.
 - `a_view_of_fixed_sides_alone_runs_whole` — a view with no live input runs its SQL once at the end over the fixed sides (not the empty tables it planned on), each row at `[block, i]`.
 
@@ -1042,6 +1050,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 
 `crates/fg-store/src/tests/snapshot.rs` — **91 lines**
 - `head_advances_by_conditional_write_only` — a lost race on `head.json` keeps the winner's snapshot.
+- `the_head_brings_its_snapshot_in_the_same_round_trip` — the head's snapshot copy is read beside `head.json`; a copy of another seq is not taken.
 - `an_empty_catalog_recovers_from_the_head_and_a_used_one_stays` — `recover` restores the head into an empty catalog only.
 - `a_fresh_host_replays_the_edit_log_past_its_snapshot_in_order` — a token, its revoke and the rename of a table that never had data, logged after the snapshot, come back in order; an object the snapshot covers is not replayed.
 

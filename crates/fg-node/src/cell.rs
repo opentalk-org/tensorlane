@@ -28,6 +28,7 @@ use crate::slots::Turn;
 type Heard = oneshot::Receiver<()>;
 use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
@@ -163,6 +164,10 @@ impl Cell {
             ir::Store::Unstored => None,
         };
         let out = Out { writers: columns.iter().map(writer).collect(), ..Out::default() };
+        // One stored column: nothing in the lease reads its hits' values unless a driver reads the
+        // table (`event`). Its hits are written as references and never read.
+        let one = columns.len() == 1 && matches!(columns[0].stage.store, ir::Store::Stored);
+        columns.iter().for_each(|c| c.read_hits.store(!one, Relaxed));
         let in_flight = columns.iter().map(|c| c.limit.max()).max().unwrap_or(1).max(IN_FLIGHT);
         let shared = Some(Arc::new(Shared { columns, out: Mutex::new(out) }));
         Cell { table, shared, order: Ordered::new(in_flight), procs }
@@ -267,6 +272,7 @@ impl Driver for Cell {
         Box::pin(async move {
             let (shared, edge) = (self.shared(), sink.edge());
             let routes = sink.internal.contains(&self.table);
+            shared.columns.iter().filter(|_| routes).for_each(|c| c.read_hits.store(true, Relaxed));
             match ev.msg {
                 Msg::Rows { batch, file } => {
                     sink.read(&[file]);

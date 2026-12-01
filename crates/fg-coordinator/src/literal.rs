@@ -12,17 +12,20 @@ use crate::Shared;
 use crate::edits::{Ctx, addrs, commit, drop_column, ordered};
 use crate::rows::*;
 use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
 use arrow_schema::{Field, Schema};
-use fg_model::ids::{FileId, RowAddr};
+use fg_model::formats::Row;
+use fg_model::ids::{FileId, Key, Pos, RowAddr, TableId};
 use fg_model::record::TableKind;
 use fg_model::rpc::TableOptions;
 use fg_model::wire::{Mark, Msg};
 use fg_model::{Error, Result};
-use fg_store::tables::{self, Carry, Change, Reinsert};
+use fg_store::keymap;
+use fg_store::tables::{self, Carry, Change, FileRef, Reinsert};
 use futures::stream::{BoxStream, FuturesOrdered};
 use futures::{StreamExt, TryStreamExt};
 use lance::deps::datafusion::arrow::compute::concat_batches;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 /// The most request rows one rpc may send, in Arrow bytes, blobs aside; larger edits append
@@ -109,7 +112,7 @@ pub(crate) async fn sync(cx: &Ctx<'_>, table: &str, mut rows: Frames<'_>) -> Res
     let old = Box::pin(ordered(cx, t)).await?;
     let fresh = old.is_none();
     let recipes = if fresh { vec![] } else { cx.catalog.recipes(t).await? };
-    let (mut sync, mut block) = (Sync::new(old), None);
+    let (mut sync, mut block, mut seen) = (Sync::new(old), None, Seen::default());
     let (mut writes, mut files) = (FuturesOrdered::new(), vec![]);
     let mut frame = Some(first);
     while let Some(c) = frame {
@@ -122,25 +125,21 @@ pub(crate) async fn sync(cx: &Ctx<'_>, table: &str, mut rows: Frames<'_>) -> Res
             let schema = fg_store::schema::fragment_schema(cx.store, cx.catalog, t).await?;
             let rows = conform(stamped(positioned(&tail, b, from)?, b, from)?, schema)?;
             let carry = sync.carry(&tail, recipes.iter().map(|r| (r.column_name.as_str(), &r.args.0[..])))?;
+            let keys = tables::id_keys(tail.column_by_name("_id").expect("keyed"))?;
+            seen.check(cx, t, (&sync.at, &sync.first_held), &tail, &keys).await?;
+            seen.writing.push_back(keys);
             let ids = cx.blocks.files(1 + recipes.len() as u64).await?;
             let (store, catalog) = (cx.store, cx.catalog);
-            writes.push_back(async move {
-                match fresh {
-                    true => Ok(vec![tables::write_fragment(store, t, FileId(ids.start), &rows).await?]),
-                    false => {
-                        let edit = Reinsert { table: t, delete: vec![], rows, carry, ids, index: vec![] };
-                        fg_store::compact::reinsert_files(store, catalog, edit).await
-                    }
-                }
-            });
+            let edit = Reinsert { table: t, delete: vec![], rows, carry, ids, index: vec![] };
+            writes.push_back(fg_store::compact::reinsert_files(store, catalog, edit));
             while writes.len() >= WRITES {
-                files.extend(writes.next().await.expect("a write in flight")?);
+                files.extend(seen.written(writes.next().await.expect("a write in flight")?));
             }
         }
         frame = rows.try_next().await?;
     }
     while let Some(written) = writes.next().await {
-        files.extend(written?);
+        files.extend(seen.written(written?));
     }
     let Some(deletes) = sync.finish().await? else { return Ok(false) };
     if files.is_empty() && deletes.is_empty() {
@@ -148,6 +147,60 @@ pub(crate) async fn sync(cx: &Ctx<'_>, table: &str, mut rows: Frames<'_>) -> Res
     }
     commit(cx, Change { table: t, files, deletes, job: None }).await?;
     Ok(true)
+}
+
+/// Checks that the literal repeats no `_id` past its first difference without holding its ids:
+/// against the key-map runs of the fragments this define wrote, the frames still being written
+/// (at most `WRITES`), and the table's rows before the first difference (those it keeps).
+#[derive(Default)]
+struct Seen {
+    runs: Vec<keymap::Run>,
+    writing: VecDeque<Vec<Key>>,
+}
+
+impl Seen {
+    async fn check(
+        &self,
+        cx: &Ctx<'_>,
+        t: TableId,
+        (at, first_held): (&Held, &Option<Pos>),
+        tail: &RecordBatch,
+        keys: &[Key],
+    ) -> Result<()> {
+        let (ids, repeated) =
+            (ids(tail)?, |id: &str| Error::Invalid(format!("the literal repeats the id {id:?}")));
+        let written = keymap::lookup::<Row>(cx.store, &self.runs, keys).await?;
+        let writing = |k: &Key| self.writing.iter().any(|w| w.contains(k));
+        if let Some(i) = (0..keys.len()).find(|&i| written[i].is_some() || writing(&keys[i])) {
+            return Err(repeated(ids[i]));
+        }
+        let unknown: Vec<&str> = ids.into_iter().filter(|id| !at.contains_key(*id)).collect();
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        let Some(rows) = tables::by_id(cx.store, cx.catalog, t, &unknown).await?.filter(|r| r.num_rows() > 0)
+        else {
+            return Ok(());
+        };
+        let before = |p: &Pos| first_held.as_ref().is_none_or(|f| p < f);
+        match positions(&rows)?.iter().position(before) {
+            Some(i) => Err(repeated(crate::rows::ids(&rows)?[i])),
+            None => Ok(()),
+        }
+    }
+
+    /// A frame's files written: its fragment's key-map run now answers for its ids.
+    fn written(&mut self, files: Vec<FileRef>) -> Vec<FileRef> {
+        self.writing.pop_front();
+        self.runs.extend(files.first().map(keymap::Run::from));
+        files
+    }
+}
+
+/// The `_pos` of each of `rows`.
+fn positions(rows: &RecordBatch) -> Result<Vec<Pos>> {
+    let pos = rows.column_by_name("_pos").and_then(|p| p.as_list_opt::<i32>());
+    Pos::from_arrow(pos.ok_or_else(|| Error::Corrupt("rows without _pos".into()))?)
 }
 
 /// The table's rows not yet compared, in `_pos` order, with their addresses.
@@ -194,6 +247,9 @@ impl Old {
     }
 }
 
+/// Where each held old row is, by `_id`: its batch, row and address.
+type Held = HashMap<String, (usize, usize, RowAddr)>;
+
 /// Literal sync's state between frames.
 pub(crate) struct Sync {
     old: Old,
@@ -202,26 +258,20 @@ pub(crate) struct Sync {
     k: Option<usize>,
     /// The old rows the literal covers from `k`, and where each `_id` among them is.
     held: Vec<RecordBatch>,
-    at: HashMap<String, (usize, usize, RowAddr)>,
-    /// Each literal `_id` so far, at its row: a literal never repeats one.
-    ids: HashMap<String, usize>,
+    at: Held,
+    /// The `_pos` of the first old row from `k`; `None` when the table ended before it.
+    first_held: Option<Pos>,
 }
 
 impl Sync {
     pub(crate) fn new(rows: Option<BoxStream<'static, Result<RecordBatch>>>) -> Sync {
-        let (held, at, ids) = Default::default();
-        Sync { old: Old { rows, next: None }, seen: 0, k: None, held, at, ids }
+        let (held, at, first_held) = Default::default();
+        Sync { old: Old { rows, next: None }, seen: 0, k: None, held, at, first_held }
     }
 
     /// The rows of literal frame `c` the new version writes, with the first one's index from
     /// `k`; `None` while the literal equals the table.
     pub(crate) async fn frame(&mut self, c: &RecordBatch) -> Result<Option<(RecordBatch, i64)>> {
-        for (i, id) in ids(c)?.into_iter().enumerate() {
-            if let Some(j) = self.ids.insert(id.to_owned(), self.seen + i) {
-                let i = self.seen + i;
-                return Err(Error::Invalid(format!("rows {j} and {i} have the same id {id:?}")));
-            }
-        }
         let (len, old) = (c.num_rows(), self.old.take(c.num_rows()).await?);
         if len == 0 {
             return Ok(None);
@@ -237,6 +287,9 @@ impl Sync {
             },
         };
         let held = old.slice(from.min(old.num_rows()), old.num_rows().saturating_sub(from));
+        if self.held.is_empty() && held.num_rows() > 0 {
+            self.first_held = positions(&held)?.into_iter().next();
+        }
         for (i, (id, a)) in ids(&held)?.into_iter().zip(addrs(&held)).enumerate() {
             self.at.insert(id.to_owned(), (self.held.len(), i, a));
         }

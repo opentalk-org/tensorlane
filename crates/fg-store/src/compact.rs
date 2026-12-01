@@ -328,8 +328,10 @@ pub async fn reinsert_files(store: &Store, catalog: &Catalog, e: Reinsert) -> Re
     let mut ids = e.ids.clone().map(FileId);
     let mut next = || ids.next().ok_or_else(|| Error::Invalid("re-insert: out of file ids".into()));
     let fragment = next()?;
-    let head = catalog.head(t).await?.ok_or_else(|| Error::NotFound(format!("table {}", t.0)))?;
-    let (recipes, files) = futures::try_join!(catalog.recipes(t), catalog.files(t, head))?;
+    let (recipes, files) = match (e.carry.is_empty(), catalog.head(t).await?) {
+        (false, Some(head)) => futures::try_join!(catalog.recipes(t), catalog.files(t, head))?,
+        _ => Default::default(), // nothing carried, or a new table
+    };
     let mut columns: BTreeMap<&str, Vec<&Carry>> = BTreeMap::new();
     for c in &e.carry {
         columns.entry(&c.column).or_default().push(c);

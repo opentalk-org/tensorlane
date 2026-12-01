@@ -326,16 +326,9 @@ class Project:
 
 def _op_row(o: Op, key: bytes) -> dict:
     """The `fg.ops` row of an op this run submits under `key`, from its walk."""
-    w = o.walk
-    return {
-        "name": o.name,
-        "op_key": key.hex(),
-        "code_hash": w.code.hex(),
-        "doc": inspect.getdoc(o.fn),
-        "packages": json.dumps(list(w.packages)),
-        "reaches": json.dumps(list(w.reaches)),
-        "returns": o.returns,
-    }
+    w, lists = o.walk, ("packages", "reaches")
+    row = {"name": o.name, "op_key": key.hex(), "code_hash": w.code.hex(), "doc": inspect.getdoc(o.fn)}
+    return {**row, **{k: json.dumps(list(getattr(w, k))) for k in lists}, "returns": o.returns}
 
 
 def _source(ref: Table | Column) -> Table:

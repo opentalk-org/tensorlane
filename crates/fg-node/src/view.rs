@@ -94,9 +94,6 @@ impl View {
         };
         let planned = (sql.to_string(), block, given);
         let mut view = View { ctx, stored, inputs, live: live.len(), shape, source: None, planned };
-        if let Some(k) = view.joined().changing().into_iter().find(|k| *k < live.len()) {
-            return Err(df(format!("a join keeps unmatched rows while live {} changes", view.inputs[k].0)));
-        }
         for (k, provider) in fixed {
             let mut rows = view.ctx.read_table(provider).map_err(df)?.execute_stream().await.map_err(df)?;
             while let Some(b) = rows.next().await {

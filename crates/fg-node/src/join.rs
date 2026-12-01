@@ -7,22 +7,23 @@
 //! rows (`edits`) and rejoins only the keys it touches. NULL keys never match.
 //!
 //! A join that keeps unmatched rows of one side (LEFT, semi, anti) takes a delta of its other side
-//! at the keys it touches: the join's rows there after it, less those before (`rejoin`), so a first
-//! match retracts the NULL-padded row and the last match's delete brings it back. A view with
-//! other joins beside such one refuses that delta. For a `_parent` = `_id` join the state
+//! over the rows its keys reach through every join (`rejoin`): the plan after it less the plan
+//! before, so a first match retracts the NULL-padded row and the last match's delete brings it back. For a `_parent` = `_id` join the state
 //! stays small: a child sits at `P ++ [i]` below its parent `P`, so a parent leaves memory once the
 //! children's `Advanced` passes `P`'s last child, and a child once the parents' `Advanced` passes `P`.
 
 use crate::spill::{Keyed, Spill, consolidate, keys_of};
-use crate::zset::{Chunk, Linear, df, weighted, weights};
+use crate::zset::{Chunk, Linear, WEIGHT, df, weighted, weights};
 use arrow_array::{RecordBatch, UInt32Array};
 use arrow_schema::SchemaRef;
-use datafusion::arrow::compute::{concat_batches, take_record_batch};
+use datafusion::arrow::compute::{concat_batches, filter_record_batch, take_record_batch};
+use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::logical_expr::{Expr, JoinType, LogicalPlan, LogicalPlanBuilder};
 use datafusion::prelude::SessionContext;
 use fg_model::Result;
 use fg_model::ids::{Key, Pos, PosRange};
 use lance::deps::datafusion;
+use std::collections::HashSet;
 
 /// The tables `plan` scans, as named: `t`, or `fg.errors` for a system dataset.
 pub(crate) fn scans(plan: &LogicalPlan) -> Vec<String> {
@@ -171,13 +172,9 @@ impl Joined {
         keep: bool,
     ) -> Result<Option<RecordBatch>> {
         let n = self.inputs;
-        if let Some(e) = self.edges.iter().position(|e| e.kept.is_some_and(|s| e.sides[1 - s].input == k)) {
-            if self.edges.len() > 1 {
-                return Err(df(
-                    "a change to a table a view joins keeping unmatched rows, beside other joins",
-                ));
-            }
-            let out = self.rejoin(ctx, e, k, delta).await?;
+        if self.edges.iter().any(|e| e.kept.is_some_and(|s| e.sides[1 - s].input == k)) {
+            self.bound = 0;
+            let out = self.rejoin(ctx, k, delta).await?;
             if keep {
                 self.load(ctx, k, delta).await?;
             }
@@ -211,33 +208,51 @@ impl Joined {
         Ok(out)
     }
 
-    /// The rows of join `e` for a delta of input `k`, the side it does not keep: at the keys the
-    /// delta touches, the join over the kept rows and the other side after the delta, less the join
-    /// over the same kept rows and the other side before it.
+    /// The rows for a delta of input `k` that changes which rows a join keeps unmatched: over the
+    /// state rows the delta's keys reach through the joins, both ways and in turn until no new key
+    /// (closed under every join), the plan with input `k` after the delta less the plan before it.
     async fn rejoin(
         &mut self,
         ctx: &SessionContext,
-        e: usize,
         k: usize,
         delta: &RecordBatch,
     ) -> Result<Option<RecordBatch>> {
-        let (n, edge) = (self.inputs, &self.edges[e]);
-        let s = edge.kept.expect("a kept side");
-        let (kept, other) = (&edge.sides[s], &edge.sides[1 - s]);
-        let (keys, _) = Self::keys(ctx, other, n, k, &(delta.clone(), weights(delta)?)).await?;
-        let Some(found) = kept.rows.probe(&keys).await? else { return Ok(None) };
-        let before = match other.rows.probe(&keys).await? {
-            Some(b) => weighted(&b, &weights(&b)?)?,
-            None => weighted(&delta.slice(0, 0), &[])?,
-        };
-        let after =
-            consolidate(&concat_batches(&before.schema(), [&before, &weighted(delta, &weights(delta)?)?])?)?;
-        let mut rows: Rows = (0..n).map(|_| None).collect();
-        rows[kept.input] = Some((found.clone(), weights(&found)?));
+        let (n, delta) = (self.inputs, weighted(delta, &weights(delta)?)?);
+        let (mut held, mut seen): (Vec<Vec<RecordBatch>>, Vec<HashSet<Vec<u8>>>) =
+            ((0..n).map(|_| vec![]).collect(), (0..n).map(|_| HashSet::new()).collect());
+        let mut probed: Vec<[HashSet<Key>; 2]> = self.edges.iter().map(|_| Default::default()).collect();
+        let mut grown = true;
+        while std::mem::take(&mut grown) {
+            for (e, edge) in self.edges.iter().enumerate() {
+                for s in [0, 1] {
+                    let (from, to) = (&edge.sides[s], &edge.sides[1 - s]);
+                    let mut keys = vec![];
+                    for b in held[from.input].iter().chain((from.input == k).then_some(&delta)) {
+                        let (found, _) =
+                            Self::keys(ctx, from, n, from.input, &(b.clone(), weights(b)?)).await?;
+                        keys.extend(
+                            found.into_iter().flatten().filter(|key| probed[e][s].insert(*key)).map(Some),
+                        );
+                    }
+                    let found = match keys.is_empty() {
+                        true => None,
+                        false => to.rows.probe(&keys).await?,
+                    };
+                    if let Some(fresh) = found.map(|f| fresh(&f, &mut seen[to.input])).transpose()?.flatten()
+                    {
+                        held[to.input].push(fresh);
+                        grown = true;
+                    }
+                }
+            }
+        }
+        let mut rows: Rows = held.iter().map(|h| stack(h)).collect::<Result<_>>()?;
+        let before = rows[k].take();
+        let after = stack(&before.iter().map(|b| b.0.clone()).chain([delta]).collect::<Vec<_>>())?;
         let mut out = vec![];
         for (side, sign) in [(after, 1i8), (before, -1)] {
-            self.bound += found.num_rows() + side.num_rows();
-            rows[k] = Some((side.clone(), weights(&side)?));
+            rows[k] = side;
+            self.bound += rows.iter().flatten().map(|r| r.0.num_rows()).sum::<usize>();
             if let Some(b) = self.linear.run(ctx, &chunks(&rows)).await? {
                 out.push(weighted(&b, &weights(&b)?.iter().map(|w| w * sign).collect::<Vec<_>>())?);
             }
@@ -275,13 +290,6 @@ impl Joined {
         Ok(())
     }
 
-    /// Inputs whose changes a join keeping unmatched rows of its other side cannot take: beside
-    /// other joins only.
-    pub(crate) fn changing(&self) -> Vec<usize> {
-        let beside = self.edges.len() > 1;
-        self.edges.iter().filter(|_| beside).filter_map(|e| e.kept.map(|s| e.sides[1 - s].input)).collect()
-    }
-
     #[cfg(test)]
     /// Rows of input `k` held in memory.
     pub(crate) fn held(&self, k: usize) -> usize {
@@ -299,4 +307,25 @@ impl Joined {
     pub(crate) fn runs(&self) -> usize {
         self.edges.iter().flat_map(|e| &e.sides).map(|s| s.rows.runs()).sum()
     }
+}
+
+/// `parts` (rows of one input) as one weighted chunk; `None` when there are none.
+fn stack(parts: &[RecordBatch]) -> Result<Option<(RecordBatch, Vec<i8>)>> {
+    let Some(first) = parts.first() else { return Ok(None) };
+    let rows = consolidate(&concat_batches(&first.schema(), parts)?)?;
+    let w = weights(&rows)?;
+    Ok(Some((rows, w)))
+}
+
+/// The rows of `rows` not in `seen` (by value, weight aside), which then holds them.
+fn fresh(rows: &RecordBatch, seen: &mut HashSet<Vec<u8>>) -> Result<Option<RecordBatch>> {
+    let data: Vec<usize> =
+        (0..rows.num_columns()).filter(|&i| rows.schema().field(i).name() != WEIGHT).collect();
+    let data = rows.project(&data)?;
+    let fields = data.schema().fields().iter().map(|f| SortField::new(f.data_type().clone())).collect();
+    let encoded = RowConverter::new(fields)?.convert_columns(data.columns())?;
+    let new: Vec<bool> =
+        (0..rows.num_rows()).map(|i| seen.insert(encoded.row(i).as_ref().to_vec())).collect();
+    let rows = filter_record_batch(rows, &new.into())?;
+    Ok(Some(rows).filter(|r| r.num_rows() > 0))
 }

@@ -97,8 +97,11 @@ pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result
         Work::Graph(ir) => LeaseIr::decode(ir)?,
         Work::System(_) => return Ok(vec![]),
     };
-    let mut out = vec![];
+    let (mut out, mut limits) = (vec![], std::collections::BTreeMap::new());
     for c in chains {
+        if let std::collections::btree_map::Entry::Vacant(e) = limits.entry(c.job) {
+            e.insert(limit(&s.catalog, c.job).await?);
+        }
         let split = links.partition_point(|l| l.call_key <= c.call_key);
         let mine: Vec<LinkRecord> = links
             .drain(..split)
@@ -106,7 +109,9 @@ pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result
             .map(crate::chains::record)
             .collect::<Result<_>>()?;
         let read = mine.last().map_or(0, |l| l.read_version);
+        // A chain run under another `limit=` read another input: it restarts at link 0.
         let changes = match c.kind {
+            _ if limits[&c.job] != lease.options.limit => None,
             ChainKind::Source => Some(vec![]),
             _ => changes(s, lease, &streams(&ir, lease, c.op_key), read).await?,
         };
@@ -200,13 +205,17 @@ pub(crate) async fn returned(
     let mut jobs: Vec<_> = chains.iter().map(|c| c.job).collect();
     jobs.dedup(); // a repeat left over costs one more read
     for job in jobs {
-        let options = catalog.job(job).await?.map(|j| j.options).unwrap_or_default();
-        let was = serde_json::from_str::<fg_model::rpc::RunOptions>(&options).ok().and_then(|o| o.limit);
-        if was != limit {
+        if self::limit(catalog, job).await? != limit {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// The `limit=` job `job` ran under.
+async fn limit(catalog: &Catalog, job: fg_model::ids::JobId) -> Result<Option<u64>> {
+    let options = catalog.job(job).await?.map(|j| j.options).unwrap_or_default();
+    Ok(serde_json::from_str::<fg_model::rpc::RunOptions>(&options).ok().and_then(|o| o.limit))
 }
 
 /// The key whose stored chains wrote each stream's or source's output: another key with chains on

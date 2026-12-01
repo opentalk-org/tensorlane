@@ -47,7 +47,6 @@ def _tag(field: pa.Field) -> str:
 
 
 def ipc(batch: pa.RecordBatch) -> bytes:
-    """The Arrow IPC stream of one batch."""
     sink = pa.BufferOutputStream()
     with pa.ipc.new_stream(sink, batch.schema) as w:
         w.write_batch(batch)
@@ -116,12 +115,10 @@ def declared(hint, name: str = "value") -> pa.Field | None:
         hints = typing.get_type_hints(hint)
         children = [declared(hints[f.name], f.name) for f in dataclasses.fields(hint)]
         record = not any(c is None for c in children)
-        return pa.field(name, pa.struct(children), metadata={TAG: _record_tag(hint)}) if record else None
+        return (
+            pa.field(name, pa.struct(children), metadata={TAG: type_tag(hint).encode()}) if record else None
+        )
     return None
-
-
-def _record_tag(cls: type) -> bytes:
-    return type_tag(cls).encode()
 
 
 def _fill(inferred: pa.Field, declared: pa.Field | None) -> pa.Field:
@@ -148,7 +145,6 @@ def columns(rows: list) -> dict[str, list]:
 
 
 def _flat(lists) -> list:
-    """The items of `lists`, one after another."""
     return list(itertools.chain.from_iterable(lists))
 
 
@@ -254,7 +250,7 @@ def _field(name: str, values: list, path: str, hint: pa.DataType | None = None) 
         for f in dataclasses.fields(cls):
             values = list(map(operator.attrgetter(f.name), present))
             children.append(_field(f.name, values, f"{path}.{f.name}", hints.get(f.name)))
-        return pa.field(name, pa.struct(children), metadata={TAG: _record_tag(cls)})
+        return pa.field(name, pa.struct(children), metadata={TAG: type_tag(cls).encode()})
     if isinstance(first, _LEAVES):
         return pa.field(name, pa.array([first]).type)
     raise TypeError(f"cannot encode {type(first).__qualname__} in {path}")
@@ -270,6 +266,11 @@ def _mask(values: list) -> pa.Array | None:
 
 def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
     t, tag = field.type, _tag(field)
+    if t == pa.binary() and not tag and values and all(type(v) is bytes for v in values):
+        ends = np.cumsum([0, *map(len, values)])
+        if ends[-1] < 2**31:  # one copy of the bytes into fresh memory, not one per cell
+            bufs = [None, pa.py_buffer(ends.astype(np.int32)), pa.py_buffer(b"".join(values))]
+            return pa.Array.from_buffers(t, len(values), bufs)
     if not (tag or pa.types.is_nested(t)):
         return pa.array(values, t)
     present, mask = [v for v in values if v is not None], _mask(values)

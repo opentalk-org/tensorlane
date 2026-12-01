@@ -133,7 +133,7 @@ pub(crate) fn expansion(lease: &Lease, ir: &LeaseIr) -> Result<Option<Spec>> {
 
 /// The cache run `r` of `op_key` as a file row.
 fn cache_file(r: &RunRef, op_key: Key, column: &str) -> File {
-    let (column_name, op_key, value_type) = (Some(column.to_owned()), Some(op_key), None);
+    let (column_name, op_key, value_type) = (Some(column.to_owned()), Some(op_key), r.value_type.clone());
     let (tail_start, tail_end, retired, extra) = (r.tail.start, r.tail.end, None, String::new());
     File {
         table_id: r.table,
@@ -146,7 +146,7 @@ fn cache_file(r: &RunRef, op_key: Key, column: &str) -> File {
         rows: 0,
         tail_start,
         tail_end,
-        size: 0,
+        size: r.size,
         retired,
         extra,
     }

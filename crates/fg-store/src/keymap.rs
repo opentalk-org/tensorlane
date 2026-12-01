@@ -16,7 +16,7 @@ use fg_model::{Error, Result};
 use futures::future::try_join_all;
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use object_store::path::Path;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -81,19 +81,88 @@ pub(crate) async fn footer<P: Payload>(store: &Store, run: &Run, read: u64) -> R
     }
 }
 
-/// Looks each of `keys` up in `runs`, newest first: the newest run holding a key wins. The Bloom
-/// blocks and pages of every run are fetched in one parallel round.
+/// Bloom filters kept in memory, by run, up to `BLOOMS` bytes: past it the least recently used go.
+#[derive(Default)]
+pub(crate) struct Blooms {
+    by_run: HashMap<String, (Bytes, u64)>,
+    used: BTreeMap<u64, String>,
+    bytes: usize,
+    tick: u64,
+}
+
+/// Bytes of Bloom filters kept: at about 10 bits a key, some 200M keys.
+const BLOOMS: usize = 256 << 20;
+
+impl Blooms {
+    fn get(&mut self, run: &str) -> Option<Bytes> {
+        let (bytes, at) = self.by_run.get_mut(run)?;
+        self.tick += 1;
+        self.used.remove(at);
+        (*at, self.tick) = (self.tick, self.tick);
+        self.used.insert(self.tick, run.to_owned());
+        Some(bytes.clone())
+    }
+
+    fn put(&mut self, run: String, bytes: Bytes, cap: usize) {
+        if let Some((old, at)) = self.by_run.remove(&run) {
+            (self.bytes, _) = (self.bytes - old.len(), self.used.remove(&at));
+        }
+        while self.bytes + bytes.len() > cap
+            && let Some((_, old)) = self.used.pop_first()
+        {
+            self.bytes -= self.by_run.remove(&old).map_or(0, |b| b.0.len());
+        }
+        (self.tick, self.bytes) = (self.tick + 1, self.bytes + bytes.len());
+        self.used.insert(self.tick, run.clone());
+        self.by_run.insert(run, (bytes, self.tick));
+    }
+}
+
+/// The byte range of a run's Bloom filter (its Bloom blocks, after the pages).
+fn bloom_at(f: &Footer) -> Range<u64> {
+    let mut blocks = f.ranges().skip(f.fences.len());
+    let first = blocks.next().unwrap_or(0..0);
+    first.start..blocks.last().map_or(first.end, |b| b.end)
+}
+
+/// The Bloom filter of `run` and where it starts: from memory, else from the suffix read with its
+/// footer, else one read; kept in memory.
+async fn bloom(store: &Store, run: &Run, f: &Footer, end: &Suffix) -> Result<(Bytes, u64)> {
+    let (at, name) = (bloom_at(f), name(&run.path, run.tail.start));
+    if let Some(b) = store.blooms.lock().unwrap().get(&name) {
+        return Ok((b, at.start));
+    }
+    let bytes = match end {
+        _ if at.is_empty() => Bytes::new(),
+        Some((from, end)) if at.start >= *from => {
+            end.slice((at.start - from) as usize..(at.end - from) as usize)
+        }
+        _ => store.get(&run.path, run.tail.start + at.start..run.tail.start + at.end).await?,
+    };
+    store.blooms.lock().unwrap().put(name, bytes.clone(), BLOOMS);
+    Ok((bytes, at.start))
+}
+
+/// Looks each of `keys` up in `runs`, newest first: the newest run holding a key wins. Each run's
+/// Bloom filter stays in memory (`Blooms`), so a page is read only for a key its Bloom block may
+/// hold, and a round's reads follow its new runs and its hits, not every run probed before. The
+/// pages are fetched in one parallel round.
 pub async fn lookup<P: Payload>(store: &Store, runs: &[Run], keys: &[Key]) -> Result<Vec<Option<P>>> {
     let read = try_join_all(runs.iter().map(|r| footer::<P>(store, r, WHOLE))).await?;
     let footers: Vec<&Footer> = read.iter().map(|f| f.0.as_ref()).collect();
-    // Distinct (run, range) pairs as they come: their count is pages, not keys times runs.
+    let blooms = try_join_all(runs.iter().zip(&read).map(|(r, (f, end))| bloom(store, r, f, end))).await?;
+    let block = |r: usize, range: Range<u64>| {
+        let (b, at) = &blooms[r];
+        b.slice((range.start - at) as usize..(range.end - at) as usize)
+    };
+    // Distinct (run, page) pairs a Bloom block admits: their count is pages, not keys times runs.
     let mut need: BTreeSet<(usize, u64, u64)> = BTreeSet::new();
     for key in keys {
         for (r, footer) in footers.iter().enumerate() {
-            if let Some(page) = fg_logic::commit::page(footer, key) {
-                for range in [footer.bloom_block(key), footer.page(page)] {
-                    need.insert((r, range.start, range.end));
-                }
+            if let Some(page) = fg_logic::commit::page(footer, key)
+                && fg_model::formats::bloom_has(&block(r, footer.bloom_block(key)), key)
+            {
+                need.insert((r, footer.page(page).start, footer.page(page).end));
             }
         }
     }
@@ -111,10 +180,11 @@ pub async fn lookup<P: Payload>(store: &Store, runs: &[Run], keys: &[Key]) -> Re
         };
         Ok::<_, Error>(((*r, range.clone()), bytes))
     });
-    let bytes: HashMap<(usize, Range<u64>), Bytes> = try_join_all(fetch).await?.into_iter().collect();
-    keys.iter()
-        .map(|k| fg_logic::commit::probe::<P, _>(&footers, k, |r, range| bytes[&(r, range)].clone()))
-        .collect()
+    let pages: HashMap<(usize, Range<u64>), Bytes> = try_join_all(fetch).await?.into_iter().collect();
+    let fetch = |r: usize, range: Range<u64>| {
+        pages.get(&(r, range.clone())).cloned().unwrap_or_else(|| block(r, range))
+    };
+    keys.iter().map(|k| fg_logic::commit::probe::<P, _>(&footers, k, fetch)).collect()
 }
 
 /// Cell-cache probe: where each cell key's value is stored.

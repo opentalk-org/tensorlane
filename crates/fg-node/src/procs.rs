@@ -179,7 +179,8 @@ impl Procs {
         if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) } != 0 {
             return Err(Error::Failed(format!("subreaper: {}", std::io::Error::last_os_error())));
         }
-        let dir = tempfile::tempdir().map_err(|e| Error::Failed(format!("worker sockets: {e}")))?;
+        let dir = tempfile::Builder::new().prefix("fgw").tempdir_in(fg_link::socket_dir()?);
+        let dir = dir.map_err(|e| Error::Failed(format!("worker sockets: {e}")))?;
         let (spawned, pool, shared) = <(AtomicU64, _, Arc<Shared>)>::default();
         tokio::spawn(crate::budget::watch(Arc::downgrade(&shared)));
         Ok(Procs { launchers, idle, dir, spawned, pool, kept: Default::default(), shared })

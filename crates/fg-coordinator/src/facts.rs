@@ -261,7 +261,7 @@ pub async fn lease_state(
         let Some(v) = v else { continue };
         let files = catalog.files(*t, *v).await?;
         if *t == table {
-            let run = |f: &File| RunRef { table, file: f.id, tail: f.tail_start..f.tail_end };
+            let run = |f: &File| RunRef::of(f);
             state.id_runs = files.iter().filter(|f| f.column_name.is_none()).map(run).collect();
             let writes: BTreeSet<&str> = columns.iter().map(|c| c.0.as_str()).collect();
             let coverage = catalog.coverage(table).await?.into_iter();
@@ -286,7 +286,7 @@ pub async fn lease_state(
         }
     }
     for key in keys {
-        let run = |f: File| RunRef { table: f.table_id, file: f.id, tail: f.tail_start..f.tail_end };
+        let run = |f: File| RunRef::of(&f);
         // Cell runs only: the node reads a hit as a cell run (1→N runs in fragments: N-cell item 10).
         let cells = catalog.cell_runs(&[key]).await?.into_iter().filter(|f| f.column_name.is_some());
         state.cache.push((key, cells.map(run).collect()));

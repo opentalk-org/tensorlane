@@ -84,6 +84,27 @@ async fn hits_are_references_to_the_run_holding_the_value() {
 }
 
 #[tokio::test]
+async fn a_hit_no_one_in_the_lease_reads_is_a_reference_never_read() {
+    let ((mut st, input), store) = (rows(&[(5, 0, 1)]), store());
+    let keys = crate::stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, &input).unwrap();
+    let mut w = CellWriter::new("y", st.op.op_key);
+    w.push(FileId(4), &[0], &keys, &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
+    let run = w.round().unwrap().pop().unwrap();
+    let f = cellrun_io::write(&store, TableId(1), FileId(40), &run).await.unwrap();
+    let mut file = cache(f.tail.clone(), run.op_key);
+    let typed = arrow_schema::Field::new("y", arrow_schema::DataType::Int64, true);
+    file.value_type = Some(serde_json::to_string(&typed).unwrap());
+    st.cache.push(file);
+    let d = column(st, vec![worker(&Faults::default(), |_| panic!("no call")).await], store);
+    d.read_hits.store(false, std::sync::atomic::Ordering::Relaxed);
+    let done = d.compute(input, (&Default::default(), &Default::default())).await.unwrap();
+    let y = done.batch.column_by_name("y").unwrap();
+    assert!(y.data_type() == &arrow_schema::DataType::Int64 && y.is_null(0), "a null of the run's type");
+    assert!(d.hits.read.lock().unwrap().is_empty(), "its run is never read");
+    assert_eq!(done.cells[0].3, Some(Ref { table: TableId(1), file: FileId(40), row: 0 }));
+}
+
+#[tokio::test]
 async fn the_hit_cache_holds_runs_within_its_budget() {
     let ((mut st, input), store) = (rows(&[(5, 0, 1), (5, 1, 2)]), store());
     // Runs 40 and 41 each hold the cell of one row.

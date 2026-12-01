@@ -92,6 +92,8 @@ impl Drop for Pins {
 pub struct Store {
     /// Key-map footers of the runs probed so far, by path: the fence keys stay in memory.
     pub(crate) footers: Arc<Mutex<HashMap<String, Arc<Footer>>>>,
+    /// Their Bloom filters, least recently used dropped past a byte cap (`keymap::Blooms`).
+    pub(crate) blooms: Arc<Mutex<crate::keymap::Blooms>>,
     /// Each table's head manifest as last committed here and the one before it, so a commit builds
     /// on the head and a lease planned just before it reads its version, neither read back.
     heads: Arc<Mutex<HashMap<TableId, Heads>>>,
@@ -154,6 +156,7 @@ impl Store {
             cache: None,
             local,
             footers: Arc::default(),
+            blooms: Arc::default(),
             heads: Arc::default(),
             runs: Arc::new(Memo { budget: MEMO, held: Mutex::default() }),
             pinned: Arc::default(),

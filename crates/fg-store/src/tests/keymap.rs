@@ -113,3 +113,20 @@ async fn commit_registers_tail_runs() -> Result<()> {
     assert_eq!(children.column(0).as_ref(), rows.column(0).as_ref(), "a hit reads its children");
     Ok(())
 }
+
+#[test]
+fn past_the_cap_the_least_recently_used_bloom_filters_go() {
+    // A long stream drops its oldest filters one by one, not the whole cache at once.
+    let mut blooms = Blooms::default();
+    let put = |b: &mut Blooms, run: &str| b.put(run.into(), Bytes::from(vec![0; 10]), 30);
+    for run in ["a", "b", "c"] {
+        put(&mut blooms, run);
+    }
+    assert!(blooms.get("a").is_some(), "under the cap all stay");
+    put(&mut blooms, "d");
+    let kept = ["a", "b", "c", "d"].map(|run| blooms.get(run).is_some());
+    assert_eq!(kept, [true, false, true, true], "b was the least recently used");
+    put(&mut blooms, "c");
+    let kept = ["a", "c", "d"].map(|run| blooms.get(run).is_some());
+    assert_eq!((kept, blooms.bytes), ([true; 3], 30), "a run put again replaces its own filter");
+}

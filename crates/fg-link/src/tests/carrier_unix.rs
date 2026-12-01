@@ -36,3 +36,14 @@ async fn memfd_batch_send_copies_nothing() {
     let Some(Msg::Batch(got)) = rx.recv().await.unwrap() else { panic!("a batch") };
     assert_eq!((got.num_rows(), crate::copied_bytes() - before), (1 << 17, 0), "rows, bytes copied");
 }
+
+#[test]
+fn sockets_go_to_a_short_private_dir_whatever_the_temp_dir() {
+    let short = std::env::temp_dir();
+    let long = short.join("t".repeat(150));
+    assert_eq!(socket_dir_in(&short).unwrap(), short, "a short temp dir holds the sockets");
+    let dir = socket_dir_in(&long).unwrap();
+    assert!(dir.as_os_str().len() <= SHORT, "{} fits SUN_LEN with room for names", dir.display());
+    let meta = std::fs::metadata(&dir).unwrap();
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077, 0, "private");
+}

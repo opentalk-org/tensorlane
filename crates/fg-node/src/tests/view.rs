@@ -201,6 +201,22 @@ async fn live_left_join_swaps_padded_rows() {
     assert_eq!(got, ["a,:1@[0]", "a,c:-1@[0]", "a,d:-1@[0]"]);
 }
 
+/// A LEFT join beside an inner one: a change to the side it does not keep reaches the rows it
+/// touches through both joins, and swaps their padded rows.
+#[tokio::test]
+async fn left_join_beside_another_swaps_padded_rows() {
+    let sql = "SELECT t._id, u._id AS o, w._id AS q FROM t LEFT JOIN u ON t.g = u.g JOIN w ON w.g = t.g";
+    let (mut v, _s) = view(sql, &[("t", "g"), ("u", "g"), ("w", "g")]).await;
+    assert!(v.rows(0, &edge("g", &[("a", "g", 0, 1, &[0])])).await.unwrap().is_none());
+    assert_eq!(show(v.rows(2, &edge("g", &[("wa", "g", 0, 1, &[5])])).await.unwrap()), ["a,,wa:1@[0]"]);
+    let mut got = show(v.rows(1, &edge("g", &[("c", "g", 0, 1, &[3])])).await.unwrap());
+    got.sort();
+    assert_eq!(got, ["a,,wa:-1@[0]", "a,c,wa:1@[0]"]);
+    let mut got = show(v.rows(1, &edge("g", &[("c", "g", 0, -1, &[3])])).await.unwrap());
+    got.sort();
+    assert_eq!(got, ["a,,wa:1@[0]", "a,c,wa:-1@[0]"]);
+}
+
 #[tokio::test]
 async fn fixed_edit_rejoins_only_its_keys() {
     let (mut v, _s) = view("SELECT t._id, f.name FROM t JOIN f ON f.k = t.g", &[("t", "g")]).await;

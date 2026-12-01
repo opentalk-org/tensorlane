@@ -126,7 +126,12 @@ async fn a_warm_rerun_of_a_returned_stream_makes_no_lease() {
     let done = tokio::time::timeout(ten, c.wait(warm)).await.expect("nothing to wait for").unwrap();
     assert_eq!(done, fg_model::record::JobState::Succeeded);
     assert_eq!(s.faults.take_requests(), [], "no store request");
-    assert!(leased(submit(Some(3)).await), "the chain ran without limit=: limit=3 runs it");
+    let limited = submit(Some(3)).await;
+    assert!(leased(limited), "the chain ran without limit=: limit=3 runs it");
+    // From link 0: a sample's links do not hold for the full input (test_limit_caps_root_reads).
+    let fleet = c.0.fleet.lock().unwrap();
+    let lease = fleet.waiting.iter().flatten().find(|l| l.job == limited).unwrap();
+    assert_eq!(lease.state.chains.iter().map(|s| s.from).collect::<Vec<_>>(), [0]);
 }
 
 #[tokio::test]

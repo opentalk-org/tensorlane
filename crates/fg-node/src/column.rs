@@ -12,6 +12,7 @@ use crate::cell::ADDR;
 use crate::flight::{Answer, Running, Tries};
 use crate::procs::Slots;
 use crate::records::{self, CallRecord};
+use crate::stages::Stage;
 use crate::stamp;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
@@ -26,13 +27,12 @@ use fg_store::schema;
 use futures::future::BoxFuture;
 use lance::deps::datafusion::arrow::compute::{interleave, take, take_record_batch};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 
 /// Where a slice's cells go as soon as their values are known.
 pub(crate) type Early<'a> = dyn Fn(Computed) -> Result<()> + Sync + 'a;
-use std::ops::Range;
-
-use crate::stages::Stage;
 
 /// Where a row's value comes from: its input, a hit, or row `j` of call `i`.
 enum Source {
@@ -54,8 +54,7 @@ pub(crate) struct Column<'a> {
     pub(crate) sliced: BTreeSet<String>,
     /// `fg retry`: `sliced` holds the only rows to call; the rest stay as they are.
     pub(crate) only: bool,
-    /// Whether anything in the lease reads its hits' values (`Hits::values`).
-    pub(crate) read_hits: std::sync::atomic::AtomicBool,
+    pub(crate) read_hits: std::sync::atomic::AtomicBool, // the lease reads hits' values (`Hits::values`)
     args: crate::records::CallArgs,
 }
 
@@ -115,10 +114,8 @@ impl<'a> Column<'a> {
             ((0..batch.num_rows()).map(|_| Source::Covered).collect::<Vec<_>>(), &self.stage);
         let (hit, misses): (Vec<_>, Vec<_>) = open.iter().zip(&probed).partition(|(_, h)| h.is_some());
         let locs: Vec<Loc> = hit.iter().filter_map(|p| *p.1).collect();
-        let read = self.read_hits.load(std::sync::atomic::Ordering::Relaxed);
-        for (p, v) in hit.iter().zip(self.hits.values(&self.store, &locs, read).await?) {
-            sources[*p.0] = Source::Hit(v);
-        }
+        let values = self.hits.values(&self.store, &locs, self.read_hits.load(Relaxed)).await?;
+        hit.iter().zip(values).for_each(|(p, v)| sources[*p.0] = Source::Hit(v));
         let misses: Vec<usize> = misses.into_iter().map(|(r, _)| *r).collect();
         let cost = st.op.exec.batch.as_ref().and_then(|b| b.cost.as_deref());
         let cost = cost.and_then(|c| batch.column_by_name(c));
