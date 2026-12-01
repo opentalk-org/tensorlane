@@ -219,6 +219,7 @@ class Actor:
         self._project, self._name, self._op, self._idle = project, name, op, idle
         self._sent: list[Future] = []  # since the last stop
         self._bundle: tuple[str, Any] | None = None
+        self._open: tuple | None = None
         self._lock, self._called, self._watching = threading.RLock(), threading.Event(), False
 
     def __getattr__(self, method: str) -> Callable[..., "Future"]:
@@ -233,11 +234,13 @@ class Actor:
             bound = sig.bind(*args, **kwargs)
             bound.apply_defaults()
             row = codec.encode({k: [v] for k, v in bound.arguments.items()})
-            graph = ir.actor_ir(self._name, self._op, self._project._lock)
-            self._bundle = self._bundle or blob.bundle([self._op])
-            blobs = {self._bundle[0]: str(self._bundle[1])}
             with self._lock:
-                workers = worker_defs(self._project._workers)  # as `run` sends them
+                if self._open is None:  # what `ActorOpen` sends, built once per session
+                    self._bundle = self._bundle or blob.bundle([self._op])
+                    graph = ir.actor_ir(self._name, self._op, self._project._lock)
+                    workers = worker_defs(self._project._workers)  # as `run` sends them
+                    self._open = graph, {self._bundle[0]: str(self._bundle[1])}, workers
+                graph, blobs, workers = self._open
                 reply = self._project._rt.actor_call(
                     self._name, graph, method, row, self._idle, blobs, workers
                 )
@@ -289,7 +292,7 @@ class Actor:
     def _stop(self) -> None:
         if self._sent:
             self._project._rt.actor_stop(self._name)
-            self._sent = []
+            self._sent, self._open = [], None
 
     def _idle_after(self) -> None:
         """Stops the actor `idle` s after its last call is answered; one thread watches meanwhile."""

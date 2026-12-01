@@ -1057,10 +1057,12 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `more_ranks_than_rows_still_gives_rank_zero_a_row` — and `Table.result` is rank 0's return.
 - `a_group_no_node_holds_spans_nodes_and_commits_once` (cluster) — ranks that each take a node's CPUs run on two nodes, meet in one all-reduce, and get rows `j mod N` from one reader; rank 1 ends 3 s later, and `o` still gets one version.
 
-`tests/test_actors.py` — **344 lines**
+`tests/test_actors.py` — **354 lines**
 - `test_calls_in_flight_take_no_thread_each` — a handle waits for an idle actor's calls with one thread, however many are sent.
 - `test_a_handle_keeps_only_the_calls_stop_still_needs` — after 300 answered calls a handle holds at most two; with `resume=` it holds the calls since the last answered checkpoint, which `stop` still names.
 - `actor_is_lazy` — `p.actor` starts nothing until the first call. Conformance "Actor laziness".
+- `a_session_builds_its_open_request_once` — 50 calls build the `ActorOpen` IR (op key, bundle, workers) once, not per call.
+- `a_session_builds_its_open_request_once` — 50 calls build the `ActorOpen` IR (op key, bundle, workers) once, not per call.
 - `actor_name_of_another_table_is_refused` — and so is a second local handle with that name.
 - `calls_run_in_order_and_futures_decode` — replies decode with blobs as `Path`s; a raised method re-raises its type or `RuntimeError`, and the state stays; `result(timeout)` raises `TimeoutError` and the call continues.
 - `call_log_is_a_table_at_its_committed_version` — another job reads the log `[block, seq]` with method, args and reply, which SQL reads as text (`{k: 1}`, `1`); history is in `fg.calls`.

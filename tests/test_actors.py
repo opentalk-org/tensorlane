@@ -93,6 +93,26 @@ def test_actor_is_lazy(p, tmp_path):
     assert a.add(1).result(30) == 1 and lines(log) == ["init:0"]
 
 
+def test_a_session_builds_its_open_request_once(p, tmp_path, monkeypatch):
+    from fieldgraph import ir
+
+    built, real = [], ir.actor_ir
+    monkeypatch.setattr(ir, "actor_ir", lambda *a: built.append(1) or real(*a))
+    a = counter(p, log=str(tmp_path / "log"))
+    assert [f.result(30) for f in [a.add(1) for _ in range(50)]][-1] == 50
+    assert len(built) == 1, f"the actor IR is built once per session, not per call: {len(built)}"
+
+
+def test_a_session_builds_its_open_request_once(p, tmp_path, monkeypatch):
+    from fieldgraph import ir
+
+    built, real = [], ir.actor_ir
+    monkeypatch.setattr(ir, "actor_ir", lambda *a: built.append(1) or real(*a))
+    a = counter(p, log=str(tmp_path / "log"))
+    assert [f.result(30) for f in [a.add(1) for _ in range(50)]][-1] == 50
+    assert len(built) == 1, f"the actor IR is built once per session, not per call: {len(built)}"
+
+
 def test_actor_name_of_another_table_is_refused(p):
     p.table("t", [{"id": "a"}])
     with pytest.raises(ValueError, match="t"):
