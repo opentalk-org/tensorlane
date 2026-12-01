@@ -5,6 +5,7 @@
 mod actor;
 mod blobs;
 mod errors;
+mod rows;
 mod runtime;
 
 use arrow_array::{ArrayRef, BinaryArray, RecordBatch};
@@ -245,6 +246,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<actor::ActorReply>()?;
     m.add_class::<WorkerLink>()?;
     m.add_class::<CallStream>()?;
+    m.add_function(wrap_pyfunction!(rows::call_rows, m)?)?;
     m.add_function(wrap_pyfunction!(copied_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(requests, m)?)?;
     m.add_function(wrap_pyfunction!(value_keys, m)?)?;

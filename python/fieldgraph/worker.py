@@ -1,11 +1,9 @@
 """The Python worker: `python -m fieldgraph.worker`, one call stream each over the native Link
 (messages and replies: contracts.md §2.7, crates/fg-model `wire.rs`).
 
-Python's part: a function's call over several rows seeds each row (`__fg_seed`) and runs it
-alone; a row that raises gets a null value and its error as JSON in `__fg_error`, and rows done
-go ahead every 25 ms. A call's `tempfile` files go in its `TMPDIR` (a context variable, never
-the process environment). Calls write capture marks (`\\x1ffg <call key> start|end`) to fds 1, 2.
-"""
+A plain row op's rows run natively (`_native.call_rows`); generators, streams and async ones here.
+A call's `tempfile` files go in its `TMPDIR` (a context variable, never the process environment).
+Calls write capture marks (`\\x1ffg <call key> start|end`) to fds 1, 2."""
 
 import asyncio
 import contextlib
@@ -24,10 +22,13 @@ import traceback
 import types
 import typing
 
-from fieldgraph import bind, blob, tensor
+from fieldgraph import _native, bind, blob, tensor
 from fieldgraph.bind import Op
 from fieldgraph.link import (
     END,
+    QUICK,
+    SEEDS,
+    SLOW,
     Finished,
     Gives,
     Inbox,
@@ -146,6 +147,8 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
         n = len(next(iter(columns.values()), [None]))
         finished.values = _batch_values(o, await _invoke(fn, kwargs, None), n)
     else:
+        if not (o.yields or streams or states or set(columns) <= once or _awaits(fn)):
+            return _rows(inbox, fn, columns, seeds, finished)
         names, n = list(columns), len(next(iter(columns.values()), [None]))
         values = zip(*columns.values(), strict=True) if columns else iter([()])
         rows = (dict(zip(names, row, strict=True)) for row in values)  # one at a time
@@ -193,6 +196,17 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
     if not (o.yields or streams and set(columns) <= once):
         finished.stop.set()
         finished.send()
+
+
+def _awaits(fn) -> bool:
+    return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(type(fn).__call__)
+
+
+def _rows(inbox: Inbox, fn, columns: dict, seeds, finished: Finished) -> None:
+    """A plain row op's call: the loop, seeds, give-ups and replies run natively (`call_rows`)."""
+    error, gave = lambda e: json.dumps(_error(e)["Error"]), lambda k: inbox.send({"Gave": k})
+    args = (list(columns), list(columns.values()), seeds, SEEDS, error, finished.reply, gave, QUICK, SLOW)
+    _native.call_rows(fn, *args)
 
 
 def _batch_values(o: Op, values, rows: int):
@@ -376,11 +390,8 @@ def detach_stdin() -> None:
 
 
 def main() -> None:
-    from fieldgraph import _native
-
     detach_stdin()
     link = _native.worker_link()
-
     asyncio.run(serve(lambda: (stream := link.accept()) and native(stream)))
 
 

@@ -184,9 +184,12 @@ def _seed(name: str) -> None:
     if name == "numpy":
         npr = sys.modules["numpy"].random
         if "numpy" not in _PENDING:
-            _PENDING["numpy"] = _lazy(npr.mtrand, "_rand", [npr, npr.mtrand])
+            _PENDING["numpy"] = _lazy(npr.mtrand, "_rand", [npr, npr.mtrand], 2**32)
+            SEEDS.append(_PENDING["numpy"])
         _PENDING["numpy"][0] = _current[0] % 2**32
     elif name == "torch":
+        if "torch" not in _PENDING:
+            SEEDS.append(_PENDING.setdefault("torch", sys.modules["torch"].manual_seed))
         sys.modules["torch"].manual_seed(_current[0])
 
 
@@ -209,10 +212,10 @@ class _SeedAtImport(importlib.abc.MetaPathFinder):
 _HOOK = _SeedAtImport()
 
 
-def _lazy(module, attr: str, modules) -> list:
+def _lazy(module, attr: str, modules, mod: int | None = None) -> list:
     """`module.<attr>`, a global generator whose bound methods are functions of `modules`, made
     one seeded at its first use after `seed_all` (seeding costs more than a small row): the same
-    draws as seeded at once. Returns its pending seed, `[seed or None]`."""
+    draws as seeded at once, from the seed modulo `mod`. Returns its pending seed, `[seed or None]`."""
     pending, old = [None], getattr(module, attr)
     kind = type(old)
 
@@ -220,7 +223,7 @@ def _lazy(module, attr: str, modules) -> list:
         def __getattribute__(self, name):
             if pending[0] is not None:
                 seed, pending[0] = pending[0], None
-                kind.seed(self, seed)
+                kind.seed(self, seed % mod if mod else seed)
             return super().__getattribute__(name)
 
     new = Lazy()
@@ -232,17 +235,21 @@ def _lazy(module, attr: str, modules) -> list:
     return pending
 
 
-_RANDOM, _PENDING, _HOOKED = _lazy(random, "_inst", [random]), {}, []
+_RANDOM, _PENDING = _lazy(random, "_inst", [random]), {}
+SEEDS = [_current, _RANDOM]  # what a seed sets: lists' item 0 (pending seeds); others are called
 
 
 def seed_all(seed: int) -> None:
-    _current[0] = _RANDOM[0] = seed
-    for name in ("numpy", "torch"):
-        if name in sys.modules:
-            _seed(name)
-    if not _HOOKED:  # once: a check of `sys.meta_path` per row costs more than the seeding
+    if _HOOK not in sys.meta_path:  # once: numpy or torch imported later are seeded at import
         sys.meta_path.insert(0, _HOOK)
-        _HOOKED.append(_HOOK)
+        for name in ("numpy", "torch"):
+            if name in sys.modules:
+                _seed(name)
+    for s in SEEDS:
+        if type(s) is list:
+            s[0] = seed
+        else:
+            s(seed)
 
 
 def link_seed(call_key: str, state: bytes) -> int:
@@ -277,12 +284,17 @@ class Finished:
     def send(self) -> None:
         with self.lock:
             end = len(self.values)
-            for i in range(self.sent, max(end, 1), CHUNK):
-                out = {"value": self.values[i : min(i + CHUNK, end)]}
-                failed = self.errors[i : min(i + CHUNK, end)]
-                out |= {"__fg_error": failed} if any(failed) else {}
-                self.inbox.reply("Batch", out, declared={"value": self.returns})
+            if self.sent < max(end, 1):
+                self.reply(self.values[self.sent :], self.errors[self.sent :])
             self.sent = max(end, 1)
+
+    def reply(self, values: list, errors: list) -> None:
+        """Sends `values` (and their errors) as `Batch`es of `CHUNK`; none sends one empty batch."""
+        for i in range(0, max(len(values), 1), CHUNK):
+            out = {"value": values[i : i + CHUNK]}
+            failed = errors[i : i + CHUNK]
+            out |= {"__fg_error": failed} if any(failed) else {}
+            self.inbox.reply("Batch", out, declared={"value": self.returns})
 
 
 class Gives:
