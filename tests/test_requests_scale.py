@@ -155,11 +155,10 @@ def test_requests_scale_with_rounds_not_rows(shape, mode, s3, tmp_path, monkeypa
 @pytest.mark.parametrize("mode", ["embed", "cluster"])
 @pytest.mark.parametrize("shape", list(SHAPES))
 def test_round_trips_at_150ms_scale_with_rounds_not_rows(shape, mode, s3, tmp_path, monkeypatch):
-    runs = {
-        (hold, rows): measure(shape, mode, rows, hold, s3, tmp_path, monkeypatch)
-        for hold in (0.0, LATENCY)
-        for rows in (N, 10 * N)
-    }
+    runs = {}
+    for hold in (0.0, LATENCY):
+        for rows in (N, 10 * N):
+            runs[hold, rows] = measure(shape, mode, rows, hold, s3, tmp_path, monkeypatch)
     wall = {k: r[3] for k, r in runs.items()}
     extra = max(0, rounds(runs[LATENCY, 10 * N][2]) - rounds(runs[LATENCY, N][2]))
     slower, grew = wall[LATENCY, 10 * N] - wall[LATENCY, N], wall[0.0, 10 * N] - wall[0.0, N]

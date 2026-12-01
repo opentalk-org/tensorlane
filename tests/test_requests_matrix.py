@@ -7,6 +7,7 @@ Periodic store-lease renewals and catalog snapshots are not part of an action an
 the catalog edit log (`_catalog/edits/`) is.
 In cluster mode the node links run through a relay, which shows no rows pass the coordinator."""
 
+import collections
 import re
 import time
 from collections.abc import Iterator
@@ -251,7 +252,8 @@ class Matrix:
             self.s3.delay, wall = 0.0, time.monotonic() - start
         ours = [r for r in self.s3.log if r[1].split("/")[1] == self.bucket and not PERIODIC.search(r[1])]
         store = sorted(ours, key=lambda r: r[2])
-        got = {k: sum(r[0] == k for r in store) for k in "GPHLD"} | {"C": requests}
+        kinds = collections.Counter(r[0] for r in store)
+        got = {k: kinds[k] for k in "GPHLD"} | {"C": requests}
         rtt = sequential((r[2], r[3]) for r in store) + (got["C"] if self.cluster else 0)
         return got, rtt, store, self.relay.bytes - linked if self.relay else 0, wall
 

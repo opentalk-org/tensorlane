@@ -2,9 +2,8 @@
 //! into the next part of the table the current driver writes, rows go downstream, and a lease
 //! that writes several tables (a loop component) publishes one part per table together.
 
-use crate::engine::Event;
-use crate::feed::Queue;
 use crate::publish::{Flushed, Publisher};
+use crate::{engine::Event, feed::Queue};
 use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::DataType;
@@ -13,9 +12,7 @@ use fg_model::ids::{FileId, Key, Pos, RowAddr, TableId, ids_schema};
 use fg_model::lease::{Lease, RunRef};
 use fg_model::wire::{CellFile, ChainRecord, LinkRecord, Msg, ParentRecord, Round, ValueRecord};
 use fg_model::{Error, Result};
-use fg_store::keymap::Run;
-use fg_store::objstore::Store;
-use fg_store::tables::{FileKind, FileRef};
+use fg_store::{keymap::Run, objstore::Store, tables::FileKind, tables::FileRef};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;

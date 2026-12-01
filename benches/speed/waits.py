@@ -125,7 +125,9 @@ def fresh(code: str, arg, n: int) -> float:
     each must see at least `n` rows."""
     best = float("inf")
     for _ in range(3):
-        out = subprocess.run([sys.executable, "-c", code, str(arg)], capture_output=True, text=True)
+        out = subprocess.run(
+            [sys.executable, "-c", code, str(arg)], check=False, capture_output=True, text=True
+        )
         assert out.returncode == 0, out.stderr[-2000:]
         secs, got = out.stdout.split()[-2:]
         assert int(got) >= n, f"{got} rows, want {n}"

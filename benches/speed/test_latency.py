@@ -126,7 +126,7 @@ def test_first_row_cold(home, tmp_path):
         call = f"import sys; sys.path.insert(0, {str(tmp_path)!r}); import {name}; {name}.f(1)"
         floor = timed(lambda: subprocess.run([sys.executable, "-c", call], check=True), repeat=2)
         cmd = [sys.executable, "-c", COLD, str(HERE), str(home / "store"), str(tmp_path), name]
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        out = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=90)
         assert out.returncode == 0, out.stderr[-2000:]
         secs = json.loads(out.stdout.split()[-1])
     pct = record(check, floor, secs, unit="s, floor / measured", floor_is="python -c import + one call")

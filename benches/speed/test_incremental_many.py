@@ -185,7 +185,9 @@ def plain(kind: str, tmp: Path) -> None:
     if kind == "wide":
         chunks = [(str(tmp / "wide.parquet"), lo, lo + 2500) for lo in range(0, 10_000, 2500)]
         with multiprocessing.get_context("spawn").Pool(4) as pool:
-            out = sum(pool.map(wide_chunk, chunks), [])
+            out = []
+            for part in pool.map(wide_chunk, chunks):
+                out += part
     else:
         out = [size((tmp / f"cell{i}").read_bytes()) for i in range(CELLS)]
     pq.write_table(pa.table({"y": out}), tmp / f"{kind}.out.parquet")

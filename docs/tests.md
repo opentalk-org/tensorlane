@@ -50,7 +50,7 @@ One helper per level. Nothing else defines fixtures.
 | `crates/fg-testkit` (dev-dependency, depends on `fg-model` only) | Rust unit and integration | 332 | `FaultStore` (an `object_store` wrapper that counts bytes and requests by kind — GET, HEAD, PUT including multipart parts, LIST, DELETE (one per DeleteObjects call of up to 1,000 keys, `Request::keys`), a refused one such as a 404 GET or a failed conditional PUT included — and can fail, report not-found, block or delay by path prefix, deletes included; a blocked request takes the rule that replaces its block, so it can then fail); `FakeClock`; `eventually(deadline, cond)`; temporary store roots; `cases!` table macro; `mvp(n)`, the `FG_MVP` gate of the Python `mvp(n)` mark; `transactions` and `transaction_pages` (the catalog's write transactions and the pages each wrote, from its WAL) |
 | `python/tests/conftest.py` | Python unit | 63 | a fake lockfile and a tmp package tree for the code walker; golden key vectors shared with `fg-logic`; autouse `native`: `fieldgraph._native`, or a stand-in with `PlanningError` and `view_reads_itself` when not loaded |
 | `benches/speed/_kit.py` | Speed | 191 | 150 ms latency proxy (netem when `CAP_NET_ADMIN`, otherwise a userspace TCP proxy); floor measurement (raw TCP, raw PUT, memcpy, plain-script baseline); RTT counting from elapsed time ÷ 150 ms; result record with assumptions |
-| `benches/speed/waits.py` | Speed | 182 | `test_latency.py`'s worker-importable side: its ops (a 1 s-import op, CPU spinners, gated calls that note pid and TMPDIR, an env-package op), a hand-made offline wheel, the `python -c` scripts (big-store build and open, cold first row, a client in `wait()`), `/proc` state and ancestry, and pollers that time a condition |
+| `benches/speed/waits.py` | Speed | 184 | `test_latency.py`'s worker-importable side: its ops (a 1 s-import op, CPU spinners, gated calls that note pid and TMPDIR, an env-package op), a hand-made offline wheel, the `python -c` scripts (big-store build and open, cold first row, a client in `wait()`), `/proc` state and ancestry, and pollers that time a condition |
 
 ## MVP 1 — Local core
 
@@ -1334,7 +1334,7 @@ Helper growth, counted here:
 
 Per [benchmarks.md](benchmarks.md) and [requests.md](requests.md). Each check measures its floor in the same run (raw TCP through the proxy, raw PUT, memcpy). Its plain-script baseline comes from `baselines.py`. A check asserts the ratio, ≥ 75–80%, and stores the result with its assumptions. Every check runs at 0 ms and at 150 ms per hop. Opt-in only: `-m speed`.
 
-`benches/speed/test_link.py` — **162 lines** (MVP 2)
+`benches/speed/test_link.py` — **165 lines** (MVP 2)
 - `link_reaches_line_rate_at_150ms` — TCP+TLS Link at 0% and 1% netem loss reaches ≥ 80% of raw TCP and of the old `Pipe` figure (risk 2): a cluster client's read of 64 MiB against raw TCP of the same bytes on one connection and on 16 (the old `Pipe` striped a bulk read, one connection per 3 MiB of its window).
 - `shared_memory_link_reaches_memcpy_floor` — unix+memfd moves Arrow batches at ≥ 80% of memcpy.
 
@@ -1391,7 +1391,7 @@ What a user feels, measured on the release build, each against a floor taken in 
 - `unchanged_rerun_over_1m_is_flat` — no change, rerun: 0 calls, 0 store writes, and wall time flat (≤ 1.2× the 10k figure + 1 RTT).
 - `a_lost_node_redoes_only_its_unfinished_calls` — cluster, 100k rows over 2 nodes, one killed mid-job: total calls ≤ rows + the lost node's in-flight calls, and wall time ≤ the run without loss × 1.5.
 
-`benches/speed/test_incremental_many.py` — **230 lines** (MVP 3)
+`benches/speed/test_incremental_many.py` — **232 lines** (MVP 3)
 - `many_small_appends_stay_fast` — 10k one-row appends: p99 append latency ≤ 2 × p50, then a full `ORDER BY _pos` scan and an aggregate within 2× of the same rows appended in one call (fragments compacted).
 - `many_concurrent_jobs` — 100 jobs over distinct tables submitted at once: all succeed, total throughput ≥ 75% of one job over all rows, the longest job ≤ 3× the median, and coordinator RSS flat against 10 jobs.
 - `a_graph_of_1000_ops_plans_fast` — 1000 ops in a chain/fan: definition plus `p.run` to first lease ≤ 1 s, and an unchanged rerun ≤ 1 s.
@@ -1419,7 +1419,7 @@ What a user feels, measured on the release build, each against a floor taken in 
 
 Each test runs the shape once on a small input and asserts the count of client→coordinator requests, coordinator→store requests and network round trips equals the minimum stated for that shape in [requests.md](requests.md) (a plain-script baseline where requests.md gives one). One parametrized function per mode; each shape is one planned test.
 
-`tests/test_requests_matrix.py` — **397 lines**
+`tests/test_requests_matrix.py` — **399 lines**
 - `requests_row_embed` — 1→1 op, embed mode: request and round-trip counts equal the requests.md minimum.
 - `requests_row_cluster` — 1→1 op, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
 - `requests_expand_embed` — 1→N op, embed mode: request and round-trip counts equal the requests.md minimum.
@@ -1457,7 +1457,7 @@ Each test runs the shape once on a small input and asserts the count of client�
 - `requests_blobs_embed` — Path blobs and range reads, embed mode: request and round-trip counts equal the requests.md minimum.
 - `requests_blobs_cluster` — Path blobs and range reads, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
 
-`tests/test_requests_scale.py` — **170 lines** (each shape and mode a parametrized case, one fresh store per size)
+`tests/test_requests_scale.py` — **169 lines** (each shape and mode a parametrized case, one fresh store per size)
 - `requests_scale_with_rounds_not_rows` — every shape, embed and cluster, at n and 10n rows (n = the matrix's small input × 100): store requests grow only by what requests.md allows per extra round (fragments, manifests, records), never per row or per call; client→coordinator requests stay equal; and the sequential round trips on the critical path (the longest chain of dependent requests, as `sequential` computes it) stay equal. A reply or call that waits on a store write, or rounds that commit one after another while calls wait, fails here.
 - `round_trips_at_150ms_scale_with_rounds_not_rows` — the same two sizes with the store link at 150 ms: wall time at 10n minus wall time at n ≤ (the extra rounds' requests.md round trips) × 150 ms + the 0 ms difference × 1.2.
 

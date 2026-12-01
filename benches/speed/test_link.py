@@ -150,11 +150,14 @@ def test_link_reaches_line_rate_at_150ms(tmp_path):
     lines = [x for x in run.stdout.splitlines() if x.startswith("{")]
     if run.returncode or not lines:
         record("TCP+TLS Link at 150 ms", 0, 1, error=run.stderr[-300:])
-    pcts = [
-        record(f"TCP+TLS Link at 150 ms, {k} loss vs {f}", v[f], v["link"], unit="s, floor / Link", **v)
-        for k, v in (json.loads(lines[-1]).items() if lines else [])
-        for f in ("tcp", "pipe")
-    ]
+    pcts = []
+    for k, v in json.loads(lines[-1]).items() if lines else []:
+        for f in ("tcp", "pipe"):
+            pcts.append(
+                record(
+                    f"TCP+TLS Link at 150 ms, {k} loss vs {f}", v[f], v["link"], unit="s, floor / Link", **v
+                )
+            )
     assert len(pcts) == 4 and min(pcts) >= 80, (pcts, run.stderr[-500:])
 
 
