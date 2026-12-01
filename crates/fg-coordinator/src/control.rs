@@ -88,10 +88,8 @@ async fn pending(s: &Shared, ir: Option<&[u8]>) -> Result<Pending> {
             (Name::Column { table, column }, Node::Column { op, .. }) => {
                 out.columns.extend(s.catalog.table_id(&table).await?.map(|t| (t, column, op.op_key)));
             }
-            (Name::View(v), Node::View { sql, params }) => {
-                if s.catalog.table_id(&v).await?.is_none() {
-                    out.views.push((v, sql, params));
-                }
+            (Name::View(v), Node::View { sql, params }) if s.catalog.table_id(&v).await?.is_none() => {
+                out.views.push((v, sql, params));
             }
             _ => {}
         }

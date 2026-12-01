@@ -19,6 +19,9 @@ use fg_store::{catalog::Catalog, objstore::Store, tables};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Row ids with their stamps, borrowed or filtered.
+type Live<'a> = Cow<'a, [(Key, At)]>;
+
 /// Where an `_id` row is: its position (evidence; empty for a committed row) and its address.
 pub type At = (Pos, Row);
 
@@ -355,10 +358,10 @@ pub fn plan(
             // in-flight round's on a chain) is gone before its rewrite.
             let voids = ps.iter().flat_map(|p| &p.3.part.voids);
             let gone: BTreeSet<(FileId, u32)> = voids.flat_map(|(f, r)| r.iter().map(|r| (*f, *r))).collect();
-            let hit: Vec<(JobId, Cow<[(Key, At)]>)> =
+            let hit: Vec<(JobId, Live)> =
                 hits.get(t).into_iter().flatten().map(|(j, ids)| (*j, live(ids, &gone))).collect();
             let committed: Vec<(JobId, &[(Key, At)])> = hit.iter().map(|(j, ids)| (*j, &ids[..])).collect();
-            let live: Vec<Cow<[(Key, At)]>> = ps.iter().map(|p| live(&p.3.ids, &gone)).collect();
+            let live: Vec<Live> = ps.iter().map(|p| live(&p.3.ids, &gone)).collect();
             let mine: Vec<(JobId, &[(Key, At)])> = ps.iter().zip(&live).map(|(p, l)| (p.2, &l[..])).collect();
             let owns: Vec<&[Loc]> = ps.iter().map(|p| own.get(p.0).map_or(&[][..], |o| &o[..])).collect();
             let v = ids(&committed, &mine, &owns);

@@ -56,7 +56,8 @@ impl Session {
         let Some(reader) = streams.first().cloned() else {
             return Err(Error::Failed(format!("actor {name} has no ranks")));
         };
-        for other in streams[1..].iter().cloned() {
+        for other in &streams[1..] {
+            let other = other.clone();
             tokio::spawn(async move { while let Ok(Some(_)) = other.recv().await {} });
         }
         let (owed, mut replies) = mpsc::unbounded_channel::<(oneshot::Sender<Result<Msg>>, _)>();

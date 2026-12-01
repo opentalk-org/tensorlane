@@ -293,7 +293,7 @@ async fn a_follow_view_over_a_column_drops_a_deleted_row() {
     let ids = async || e.sql("SELECT _id FROM v WHERE y IS NOT NULL ORDER BY _id").await;
     eventually(DEADLINE, async || ids().await == ["a", "b"]).await;
     e.p.rpc(Rpc::Delete { table: "t".into(), ids: vec!["a".into()] }, vec![]).await.unwrap();
-    let gone = async || ids().await == ["b"] || e.sql("SELECT message FROM fg.errors").await.len() > 0;
+    let gone = async || ids().await == ["b"] || !e.sql("SELECT message FROM fg.errors").await.is_empty();
     eventually(DEADLINE, gone).await;
     assert_eq!(e.sql("SELECT message FROM fg.errors").await, Vec::<String>::new());
     assert_eq!(ids().await, ["b"]);
@@ -319,7 +319,7 @@ async fn a_follow_view_over_fg_calls_started_before_any_call_takes_them() {
     assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded);
     let calls = e.sql("SELECT CAST(count(*) AS VARCHAR) FROM fg.calls").await;
     let seen = async || e.sql("SELECT CAST(count(*) AS VARCHAR) FROM seen").await;
-    let done = async || seen().await == calls || e.sql("SELECT message FROM fg.errors").await.len() > 0;
+    let done = async || seen().await == calls || !e.sql("SELECT message FROM fg.errors").await.is_empty();
     eventually(DEADLINE, done).await;
     assert_eq!(e.sql("SELECT message FROM fg.errors").await, Vec::<String>::new());
     assert_eq!(seen().await, calls);

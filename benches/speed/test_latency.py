@@ -205,7 +205,7 @@ def test_cancel_stops_every_worker_quickly(home, tmp_path, monkeypatch):
     gate.mkdir()
     p = fg.project("cancel", store=str(home / "store"))
     t, op = p.table("t", rows(20_000)), fg.op(spin)
-    p.worker("w", ops=[op], count=8, cpu=0.5)
+    p.worker("w", ops=[op], count=8, cpu=0.5, memory="1GB")  # 8 fit a 16 GB node
     job = p.run(p.table("o", op(t.x, str(gate))))
 
     def idle() -> bool:

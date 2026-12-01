@@ -190,10 +190,8 @@ impl Blocks {
         let mut q = self.unrecorded.lock().await;
         let ops: Vec<TableId> = q.made.iter().filter(|r| r.1.kind == TableKind::Op).map(|r| *r.0).collect();
         for (t, row) in ops.into_iter().filter_map(|t| q.made.remove_entry(&t)) {
-            (
-                edits.push((t, fg_store::reconcile::CatalogEdit::Table(row))),
-                unlogged.counters.push((Counter::Block(t).name(), CHUNK + 1)),
-            );
+            edits.push((t, fg_store::reconcile::CatalogEdit::Table(row)));
+            unlogged.counters.push((Counter::Block(t).name(), CHUNK + 1));
         }
         drop(q);
         for name in [fg_store::system::ERRORS, fg_store::system::CALLS, fg_store::system::LOGS] {

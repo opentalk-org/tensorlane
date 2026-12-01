@@ -87,6 +87,7 @@ impl Runtime {
         self.done(py, Rpc::Define { table: name, options: table_options(options)? }, rows)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn define_writer(
         &self,
         py: Python<'_>,
@@ -189,7 +190,13 @@ impl Runtime {
     #[pyo3(signature = (id, timeout=None))]
     fn wait(&self, py: Python<'_>, id: &str, timeout: Option<f64>) -> PyResult<String> {
         let timeout_ms = timeout.map(|t| (t.max(0.0) * 1000.0) as u64);
-        match self.call(py, Rpc::Wait { job: job(id)?, timeout_ms })? {
+        let rpc = Rpc::Wait { job: job(id)?, timeout_ms };
+        let waited = crate::block_signals(py, self.client().rpc(rpc, vec![])).inspect_err(|_| {
+            if matches!(&self.conn, Conn::Local(e) if e.hosts()) {
+                drop(self.cancel(py, id)); // ctrl-c stops a job this process hosts; others run on
+            }
+        });
+        match waited?.py()?.0 {
             Reply::State(state @ (JobState::Failed | JobState::Partial)) => {
                 self.summary(py, id)?;
                 Ok(format!("{state:?}").to_lowercase())
