@@ -5,6 +5,8 @@ multiprocessing script, each through the same proxy and S3 server."""
 import itertools
 import multiprocessing
 import os
+import subprocess
+import sys
 import time
 import uuid
 
@@ -95,3 +97,36 @@ def test_per_row_overhead_vs_plain_script(monkeypatch, tmp_path):
     script = n / timed(lambda: plain(n, str(tmp_path / "y.parquet")), repeat=1)
     pct = record("1→1 op rows/s", ours, script, unit="rows/s", rows=n, floor_is="plain 4-process script")
     assert pct >= 75
+
+
+UPLOAD = """import pathlib, resource, sys, time, fieldgraph as fg
+p, start = fg.project("big", store=sys.argv[2]), time.perf_counter()
+p.table("f", [{"id": "a", "f": pathlib.Path(sys.argv[1])}])
+print(time.perf_counter() - start, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss << 10)"""
+
+
+def upload(tmp_path, gib: int) -> tuple[float, int, float]:
+    """Seconds and peak RSS of a fresh process storing one `gib` GiB file, and of a copy with fsync."""
+    path = tmp_path / f"f{gib}"
+    with open(path, "wb") as f:
+        f.writelines(os.urandom(64 * MiB) for _ in range(gib * 16))
+    start = time.perf_counter()
+    subprocess.run(["cp", path, f"{path}.c"], check=True)
+    subprocess.run(["sync", "-f", f"{path}.c"], check=True)
+    copy = time.perf_counter() - start
+    cmd = [sys.executable, "-c", UPLOAD, str(path), str(tmp_path / f"s{gib}")]
+    secs, rss = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=True).stdout.split()
+    path.unlink(), (tmp_path / f"f{gib}.c").unlink()
+    return float(secs), int(rss), copy
+
+
+def test_a_large_file_uploads_with_flat_memory(tmp_path):
+    """One file of 1 GiB and of `FG_BIG_FILE_GIB` (4): peak RSS flat, and bytes/s ≥ 75% of a copy
+    with fsync (the local store's floor). Each upload is a fresh process on local disk."""
+    gib = int(os.environ.get("FG_BIG_FILE_GIB", "4"))
+    (_, small, _), (secs, rss, copy) = upload(tmp_path, 1), upload(tmp_path, gib)
+    size = gib * 1024 * MiB
+    rate = record(f"one {gib} GiB file upload", size / secs, size / copy, unit="B/s", floor_is="cp + fsync")
+    record(f"one {gib} GiB file upload, peak RSS", small, rss, unit=f"peak RSS 1 / {gib} GiB")
+    assert rss <= small + 256 * MiB, f"peak RSS {small >> 20} MiB at 1 GiB, {rss >> 20} MiB at {gib} GiB"
+    assert rate >= 75

@@ -1345,10 +1345,11 @@ Per [benchmarks.md](benchmarks.md) and [requests.md](requests.md). Each check me
 `benches/speed/baselines.py` — **70 lines** (MVP 2)
 - No test of its own. It holds one plain function per requests.md group (edits, run, SQL and `get`, blobs, streams, actors), written with boto3, pyarrow and sqlite3 or psycopg, against the same moto server and proxy. `rtts(case)` asserts that each function's measured requests and RTTs match the row's `plain` column (+0.5). That keeps the doc's arithmetic honest.
 
-`benches/speed/test_throughput.py` — **110 lines** (MVP 2)
+`benches/speed/test_throughput.py` — **132 lines** (MVP 2)
 - `ingest_reaches_put_floor` — append and blob upload at ≥ 75% of the raw PUT floor, with the 128 MiB window, at 150 ms.
 - `per_row_overhead_vs_plain_script` — a 1→1 op over 1M rows within the ratio of a plain multiprocessing script writing the same Lance output.
 - `scan_and_sql_reach_read_floor` — `ORDER BY _pos` scan and an aggregate at ≥ 80% of a raw Lance scan.
+- `a_large_file_uploads_with_flat_memory` — one 1 GiB and one 4 GiB file (`FG_BIG_FILE_GIB`, 10 for the full check) stored as a `Path` cell in a fresh process: peak RSS at 4 GiB ≤ 1 GiB's + 256 MiB, and bytes/s ≥ 75% of `cp` + fsync.
 
 `benches/speed/test_shapes.py` — **174 lines** (MVP 3)
 - `round_trips_of_shapes` — `round_trips_match_requests_md` over the MVP 3 rows: `run.fanin`, `sql.index`, `expand.*` (the archive's first child) and `resume.*`.
@@ -1466,7 +1467,7 @@ Each test runs the shape once on a small input and asserts the count of client�
 
 Opt-in (`benches/speed`), run on a quiet machine. Each check prints its percentage of the measured floor to `results/speed.tsv`; the gate is ≥ 75%. A stateful shape's plain script runs in one process, so its timing starts with a worker running (a one-row job first); a stateless shape's plain script starts a pool, so its timing starts cold.
 
-`benches/speed/shapes.py` — **396 lines**: the shared harness (each shape's user functions, definition and plain script; the throughput, memory, copies and 150 ms checks); imports no test framework, as workers import it.
+`benches/speed/shapes.py` — **400 lines**: the shared harness (each shape's user functions, definition and plain script; the throughput, memory, copies and 150 ms checks); imports no test framework, as workers import it.
 
 `benches/speed/test_matrix.py` — **311 lines**: one test per shape and check below, each one call into `shapes.py`.
 
