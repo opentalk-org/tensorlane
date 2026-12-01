@@ -53,6 +53,7 @@ pub enum Rpc {
     Upgrade { version: String },
     Gc { target: Option<String> },
     Diagram { ir: Vec<u8> },
+    Check { ir: Ir },
     Progress { job: JobId },
     Retry { job: JobId, only_errors: bool, workers: Option<u32>, filter: Option<String> },
     Doctor,
@@ -147,6 +148,9 @@ pub struct JobMeta {
     pub targets: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ops: Vec<crate::fleet::Op>,
+    /// The bundle of each table whose saved writer a run reopened: its leases run that code.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bundles: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

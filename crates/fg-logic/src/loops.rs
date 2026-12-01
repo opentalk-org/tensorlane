@@ -35,25 +35,44 @@ pub fn reads(g: &GraphSpec, name: &Name, view_reads: &ViewReads) -> Vec<Name> {
     out
 }
 
-/// The loop components, members sorted, in name order of their first member.
+/// The loop components, members sorted, in name order of their first member: the strongly
+/// connected sets of `reads` with a cycle (Kosaraju, linear in the edges).
 pub fn components(g: &GraphSpec, view_reads: &ViewReads) -> Vec<Vec<Name>> {
-    let reach = |from: &Name| {
-        let (mut seen, mut stack) = (BTreeSet::new(), reads(g, from, view_reads));
-        while let Some(n) = stack.pop() {
-            if g.nodes.contains_key(&n) && seen.insert(n.clone()) {
-                stack.extend(reads(g, &n, view_reads));
+    let names: Vec<&Name> = g.nodes.keys().collect();
+    let at: BTreeMap<&Name, usize> = names.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+    let edges = |n: &Name| reads(g, n, view_reads).iter().filter_map(|m| at.get(m).copied()).collect();
+    let adj: Vec<Vec<usize>> = names.iter().map(|n| edges(n)).collect();
+    let mut radj = vec![vec![]; names.len()];
+    adj.iter().enumerate().for_each(|(i, a)| a.iter().for_each(|&j| radj[j].push(i)));
+    let (mut seen, mut order) = (vec![false; names.len()], vec![]);
+    for s in 0..names.len() {
+        let mut stack = vec![(s, 0)];
+        while let Some((v, k)) = stack.pop() {
+            if k == 0 && std::mem::replace(&mut seen[v], true) {
+                continue;
+            }
+            match adj[v].get(k) {
+                Some(&w) => stack.extend([(v, k + 1)].into_iter().chain((!seen[w]).then_some((w, 0)))),
+                None => order.push(v),
             }
         }
-        seen
-    };
-    let reached: BTreeMap<&Name, BTreeSet<Name>> = g.nodes.keys().map(|n| (n, reach(n))).collect();
-    let mut out: Vec<Vec<Name>> = vec![];
-    for (n, r) in &reached {
-        let comp: Vec<Name> = r.iter().filter(|m| reached[m].contains(*n)).cloned().collect();
-        if comp.contains(n) && !out.iter().any(|c| c.contains(n)) {
-            out.push(comp);
+    }
+    let (mut done, mut out) = (vec![false; names.len()], vec![]);
+    for &s in order.iter().rev() {
+        if std::mem::replace(&mut done[s], true) {
+            continue;
+        }
+        let (mut stack, mut members) = (vec![s], vec![]);
+        while let Some(v) = stack.pop() {
+            members.push(names[v].clone());
+            stack.extend(radj[v].iter().filter(|&&w| !std::mem::replace(&mut done[w], true)));
+        }
+        if members.len() > 1 || adj[s].contains(&s) {
+            members.sort();
+            out.push(members);
         }
     }
+    out.sort();
     out
 }
 

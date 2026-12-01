@@ -13,12 +13,10 @@ import ast
 import builtins
 import dataclasses
 import functools
-import importlib.metadata
 import importlib.util
 import pathlib
 import re
 import sys
-import tomllib
 import types
 import typing
 import warnings
@@ -58,6 +56,8 @@ def _norm(name: str) -> str:
 
 def lock_versions(path: str | pathlib.Path) -> dict[str, str]:
     """Each package of a `uv.lock` and its version; a git package's version names its commit."""
+    import tomllib  # imported here: workers never read a lock, and their start waits on imports
+
     out = {}
     for p in tomllib.loads(pathlib.Path(path).read_text()).get("package", []):
         _, git, commit = p.get("source", {}).get("git", "").rpartition("#")
@@ -71,6 +71,8 @@ def lock_bytes(packages: tuple[str, ...], versions: dict[str, str] | None) -> by
     missing = [n for n in packages if versions is not None and n not in versions]
     if missing:
         raise ValueError(f"the worker lockfile has no {', '.join(missing)}, which the op imports")
+    import importlib.metadata
+
     get = versions.__getitem__ if versions is not None else importlib.metadata.version
     return "".join(f"{n}=={get(n)}\n" for n in sorted(packages)).encode()
 
@@ -84,6 +86,8 @@ def _kind(module: types.ModuleType) -> str:
 
 
 def _dist(module: types.ModuleType) -> str:
+    import importlib.metadata
+
     top = module.__name__.partition(".")[0]
     return _norm(importlib.metadata.packages_distributions().get(top, [top])[0])
 

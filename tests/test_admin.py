@@ -81,6 +81,10 @@ def sized(x: int) -> int:
     return x
 
 
+def doubled(x: int) -> int:
+    return 2 * x
+
+
 def test_profile_never_changes_keys_and_explicit_workers_win(p):
     t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
     key = "SELECT op_key FROM fg.ops WHERE name = '{}' AND current"
@@ -101,8 +105,9 @@ def test_profile_never_changes_keys_and_explicit_workers_win(p):
     assert column(p, f"SELECT \"read\" FROM fg.edges WHERE job = '{job.id}' AND op = 'plain'") == [0]
     # An explicit worker wins over the profile.
     p.worker("one", ops=["io"], count=1)
-    t["b"] = fg.op(sized, name="io", profile="io")(t.x * 2)
-    assert p.run(t.b).wait(30).status == "succeeded"
+    t["d"] = fg.op(doubled)(t.x)  # new inputs: the io op runs again, now on the explicit worker
+    t["b"] = fg.op(sized, name="io", profile="io")(t.d)
+    assert p.run(t.d, t.b).wait(30).status == "succeeded"
     assert column(p, "SELECT count(DISTINCT process) FROM fg.workers WHERE name = 'one'") == [1]
 
 
@@ -201,7 +206,7 @@ def test_progress_shows_known_totals_before_prefetch(p, tmp_path):
     from test_jobs import gated
 
     n = 23_112
-    t = p.table("t", [{"id": str(i), "x": i % 5} for i in range(n)])
+    t = p.table("t", [{"id": str(i), "x": i % 10} for i in range(n)])  # x >= 5 waits for the gate
     gate = tmp_path / "gate"
     t["y"] = fg.op(gated)(t.x, str(gate), str(tmp_path / "pids"))
     job = p.run(t.y)

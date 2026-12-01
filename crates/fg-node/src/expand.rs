@@ -28,10 +28,10 @@ use crate::procs::Slots;
 use crate::reuse::Reuse;
 use crate::stamp::{self, Head};
 use arrow_array::RecordBatch;
-use arrow_array::cast::AsArray;
+
 use fg_logic::ir::{OpSpec, Param};
 use fg_model::formats::Row;
-use fg_model::ids::{FileId, Key, Pos, PosRange, TableId};
+use fg_model::ids::{Key, Pos, PosRange, TableId};
 use fg_model::wire::{Mark, Msg, ParentRecord, ParentStatus, Round};
 use fg_model::{Error, Result};
 use futures::future::BoxFuture;

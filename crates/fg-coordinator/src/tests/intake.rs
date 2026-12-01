@@ -112,6 +112,22 @@ fn a_job_ends_in_the_round_that_takes_its_final_parts() {
     assert_eq!(i.ends(JobId(1), &kept(&[(7, 1)])), None, "one of two final parts");
 }
 
+#[test]
+fn a_rank_groups_final_parts_wait_for_every_rank() {
+    // Ranks spread over nodes are one lease each; the group's output becomes visible at once.
+    let mut i = intake();
+    let mut ids = IdGrant::default();
+    ids.push(32..48);
+    i.lease(GenId(2), JobId(1), ids);
+    i.group(&[GenId(1), GenId(2)]);
+    let last = |g: u64, files: &[u64]| Part { last: Some(1), ..part(g, 7, 1, files) };
+    assert_eq!(i.accept(last(1, &[16])), Ok(Answer::Queued));
+    assert!(i.holds((GenId(1), TableId(7))), "rank 1 has not ended");
+    assert_eq!(i.accept(last(2, &[32])), Ok(Answer::Queued));
+    let flight = crate::round::Flight::default();
+    assert_eq!(crate::round::closure(&i, &flight).len(), 2, "one round takes both ranks' parts");
+}
+
 #[tokio::test]
 async fn a_failed_id_refill_is_asked_again_on_the_next_ack() {
     // lib.rs `refill` swallowed a catalog error as an empty block, after which every block was empty.

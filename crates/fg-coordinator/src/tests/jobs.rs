@@ -134,3 +134,47 @@ fn a_live_reader_is_granted_before_its_writer() {
     let order: Vec<u64> = crate::edges::readers_first(groups).iter().map(|g| g[0].0.generation.0).collect();
     assert_eq!(order, [4, 3, 2, 1], "each writer's lease comes after every lease that reads it live");
 }
+
+#[test]
+fn a_stage_repeating_another_waits_for_it_and_its_readers_wait_too() {
+    use fg_logic::ir::{GraphSpec, Name, OpSpec};
+    use std::collections::BTreeSet;
+    let (double, triple) = (
+        OpSpec::new("double", Key([1; 16]), "python", "m:d"),
+        OpSpec::new("triple", Key([2; 16]), "python", "m:t"),
+    );
+    let mut graph = GraphSpec::default();
+    graph.column("t", "y", &double, &["x"]);
+    graph.write("wired", "t"); // wired.x is t.x: the same cells
+    graph.column("wired", "y", &double, &["x"]);
+    graph.column("u", "y", &double, &["x"]); // another table's x
+    graph.write("tripled", "t");
+    graph.column("tripled", "y", &triple, &["x"]); // another op
+    graph.view("r", "SELECT * FROM wired");
+    let column = |t: &str| Name::Column { table: t.into(), column: "y".into() };
+    let writer = |t: &str| Name::Writer { table: t.into(), source: "t".into() };
+    let names = |t: &str| match t {
+        "t" | "u" => vec![column(t)],
+        "r" => vec![Name::View("r".into())],
+        _ => vec![writer(t), column(t)],
+    };
+    let tables = ["t", "wired", "u", "tripled", "r"];
+    let targets: Vec<Target> = (0..tables.len())
+        .map(|i| Target {
+            table: tables[i].into(),
+            t: TableId(i as u64),
+            names: names(tables[i]),
+            recipes: vec![],
+            also: vec![],
+        })
+        .collect();
+    let outputs = targets.iter().map(|t| (t.table.clone(), t.t)).collect();
+    let views = BTreeMap::from([("r".to_owned(), BTreeSet::from(["wired".to_owned()]))]);
+    let plan = facts::Plan { graph, selection: Default::default(), heads: BTreeMap::new(), views };
+    let later = crate::edges::later(&plan, &targets, &outputs);
+    assert_eq!(
+        later,
+        BTreeSet::from(["r".to_owned(), "wired".to_owned()]),
+        "wired.y repeats t.y; r reads wired live"
+    );
+}

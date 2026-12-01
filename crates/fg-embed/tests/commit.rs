@@ -133,13 +133,15 @@ async fn stale_inflight_cell_after_update_is_never_visible() {
     let job = e.p.run(&g).await.unwrap();
     eventually(DEADLINE, async || e.p.links().held("publish/") > 0).await;
     // b's cell is computed for x = 2 and lands after b was re-inserted with x = 5.
+    let updated = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos() as i64;
     e.p.update("t", "b", rows(&[("b", 5)])).await.unwrap();
     e.p.links().clear("publish/");
     assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded);
-    let q = "SELECT CASE WHEN y IS NULL THEN '-' ELSE 'y' END FROM t ORDER BY _pos";
-    assert_eq!(e.sql(q).await, ["y", "-", "y"]);
+    // t is the run's selected table, so its edit is live (execution.md): b is computed again for
+    // x = 5, after the update, and the cell held for x = 2 never shows.
     let y = e.get("t", "y").await;
-    assert!(y[0].is_some() && y[1].is_none() && y[2].is_some(), "{y:?}");
+    assert!(y[0].is_some() && y[2].is_some(), "{y:?}");
+    assert!(y[1].expect("b computed for x = 5") > updated, "b's cell was computed after the update: {y:?}");
 }
 
 #[tokio::test]

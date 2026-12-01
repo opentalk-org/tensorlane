@@ -91,6 +91,7 @@ class _Graph:
             set(),
             {},
         )
+        self.unstored: dict[tuple[str, int], str] = {}  # (table, node id) → derived name: each is walked once
 
     def add(self, name: tuple, body: dict, groups: tuple[refs.Group, ...]) -> None:
         """A node; one an `fg.graph` defined brings its group's other members along (not run)."""
@@ -176,8 +177,9 @@ class _Graph:
             if own is not None and ("Column", table, c._name) not in self.nodes:
                 self.add_column(table, c._name, own._node, "Stored")
             return c._name
-        name = self.derived(b"fg-unstored", c._node, table)
-        self.add_column(table, name, c._node, "Unstored")
+        if (name := self.unstored.get((table, id(c._node)))) is None:
+            name = self.unstored[(table, id(c._node))] = self.derived(b"fg-unstored", c._node, table)
+            self.add_column(table, name, c._node, "Unstored")
         return name
 
     def add_column(self, table: str, name: str, node: _Node, store: str) -> None:

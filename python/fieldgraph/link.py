@@ -268,16 +268,14 @@ class Finished:
         with self.lock:
             end = len(self.values)
             for i in range(self.sent, max(end, 1), CHUNK):
-                out, failed = (
-                    {"value": self.values[i : min(i + CHUNK, end)]},
-                    self.errors[i : min(i + CHUNK, end)],
-                )
+                out = {"value": self.values[i : min(i + CHUNK, end)]}
+                failed = self.errors[i : min(i + CHUNK, end)]
                 out |= {"__fg_error": failed} if any(failed) else {}
                 self.inbox.reply("Batch", out, declared={"value": self.returns})
             self.sent = max(end, 1)
 
 
-HELD_S, YIELDS = 0.05, 65536  # a yield waits at most HELD_S for more of its batch of YIELDS (a fragment)
+HELD_S, YIELD_BYTES = 0.05, 4 << 20  # a batch of yields: held at most HELD_S; a yield counts >= 64 B
 
 
 class Yields:
@@ -288,7 +286,7 @@ class Yields:
 
     def __init__(self, inbox: Inbox, resume, call_key: str):
         self.inbox, self.row, self.resume, self.call_key = inbox, 0, resume, call_key
-        self.kind, self.items, self.rows, self.since = None, [], [], 0.0
+        self.kind, self.items, self.rows, self.since, self.bytes = None, [], [], 0.0, 0
         self.lock, self.stop = threading.RLock(), threading.Event()
 
     def watch(self) -> None:
@@ -304,11 +302,13 @@ class Yields:
                 self.flush()
                 return checkpoint(self.inbox, self.row, v, self.call_key)
             held = time.monotonic() - self.since > HELD_S
-            if self.items and (type(v) is not self.kind or len(self.items) >= YIELDS or held):
+            if self.items and (type(v) is not self.kind or self.bytes >= YIELD_BYTES or held):
                 self.flush()
-            self.since = self.since if self.items else time.monotonic()
-            self.kind = type(v)
+            self.since, self.kind = (self.since if self.items else time.monotonic()), type(v)
             self.items.append(v), self.rows.append(self.row)
+            vs = v.values() if isinstance(v, dict) else getattr(v, "__dict__", {0: v}).values()
+            big = [getattr(x, "nbytes", 0) or sys.getsizeof(x) for x in vs if not isinstance(x, (int, float))]
+            self.bytes += max(64, sum(big))  # roughly: shallow, and a tensor by its nbytes
 
     def flush(self) -> None:
         with self.lock:
@@ -322,7 +322,7 @@ class Yields:
             declared = {n: codec.declared(h, n) for n, h in hints.items()}  # a record's fields as typed
             meta = {"Yield": {"row": self.rows[0], "read": self.inbox.read()}}
             self.inbox.reply(meta, columns, tag, declared)
-            self.items, self.rows = [], []
+            self.items, self.rows, self.bytes = [], [], 0
 
 
 def checkpoint(inbox: Inbox, row: int, state, call_key: str) -> None:

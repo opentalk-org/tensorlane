@@ -285,8 +285,7 @@ impl Shared {
             git_dirty_hash: record.git_dirty_hash,
             client_host: record.client_host,
             targets: serde_json::from_str(&record.targets).unwrap_or_default(),
-            lock: None,
-            ops: vec![],
+            ..JobMeta::default()
         };
         let submit = Submit { ir: ir.into_bytes(), options, workers: defs, meta };
         self.submit(&submit).await

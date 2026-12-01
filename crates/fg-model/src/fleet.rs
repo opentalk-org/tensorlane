@@ -50,6 +50,8 @@ pub struct Writer {
     pub dropped: Option<Time>,
     /// The graph that makes `source` (`DefineWriter`), reopened to run it from any process.
     pub ir: Option<String>,
+    /// The hash of the code bundle `ir`'s ops run with (none for a copy of stored rows).
+    pub bundle: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]

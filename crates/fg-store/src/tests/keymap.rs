@@ -47,17 +47,17 @@ async fn lsm_merge_streams_with_fan_in_8() -> Result<()> {
     Ok(())
 }
 
-/// Writes cell run 17 of `t`: keys 1 and 2 at offsets 0 and 1 of fragment 16.
-async fn cells(store: &Store, t: TableId) -> Result<FileRef> {
-    let values = Arc::new(Int64Array::from(vec![1, 2]));
-    let (fragment, offsets) = (FileId(16), vec![0, 1]);
+/// Writes cell run 17 of `t`: keys 1..=n at offsets 0..n of fragment 16.
+async fn cells(store: &Store, t: TableId, n: u32) -> Result<FileRef> {
+    let values = Arc::new(Int64Array::from_iter_values(1..=n as i64));
+    let (fragment, offsets) = (FileId(16), (0..n).collect());
     let run = CellRun {
         fragment,
         column: "y".into(),
         op_key: key(0),
         recipe: Default::default(),
         offsets,
-        keys: vec![key(1), key(2)],
+        keys: (1..=n as u64).map(key).collect(),
         failed: vec![],
         values,
         value_meta: Default::default(),
@@ -70,7 +70,7 @@ async fn cold_probe_is_one_parallel_round() -> Result<()> {
     let s = TempStore::default();
     let ranges = DiskCache::open(&s.dir.path().join("writer"), 1 << 20)?;
     let writer = Store::new(Arc::new(s.faults.clone()), &s.url)?.with_disk_cache(ranges);
-    let run = cells(&writer, TableId(1)).await?;
+    let run = cells(&writer, TableId(1), 2).await?;
     s.faults.take_requests();
     assert!(super::probe(&writer, &[&run], &[key(2)]).await?[0].is_some());
     assert!(s.faults.take_requests().is_empty(), "the writer probes its own run with no request");
@@ -87,6 +87,19 @@ async fn cold_probe_is_one_parallel_round() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_hit_scan_probing_batch_after_batch_reads_each_page_once() -> Result<()> {
+    let s = TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url)?;
+    let run = cells(&store, TableId(1), 5000).await?;
+    let keys: Vec<Key> = (1..=5000).map(key).collect();
+    assert!(super::probe(&store, &[&run], &keys).await?.iter().all(Option::is_some));
+    s.faults.take_requests();
+    assert!(super::probe(&store, &[&run], &keys[..100]).await?.iter().all(Option::is_some));
+    assert!(s.faults.take_requests().is_empty(), "pages read once stay in memory");
+    Ok(())
+}
+
+#[tokio::test]
 async fn commit_registers_tail_runs() -> Result<()> {
     let s = TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url)?;
@@ -98,7 +111,7 @@ async fn commit_registers_tail_runs() -> Result<()> {
     // Fragment 16 holds the 2 children of call key(3) of op key(0): a 1→N cache run in its tail.
     let data = crate::tables::write_children(&store, t, FileId(16), &rows, &[], key(0), &[(key(3), 0, 2)]);
     let change =
-        Change { table: t, files: vec![data.await?, cells(&store, t).await?], deletes: vec![], job: None };
+        Change { table: t, files: vec![data.await?, cells(&store, t, 2).await?], deletes: vec![], job: None };
     assert!(cache_runs(&store, &catalog, &[key(0)]).await?.is_empty(), "not before the round");
     commit(&store, &catalog, std::slice::from_ref(&change)).await?;
     let runs = cache_runs(&store, &catalog, &[key(0)]).await?;

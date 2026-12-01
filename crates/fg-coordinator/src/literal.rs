@@ -11,6 +11,7 @@
 use crate::Shared;
 use crate::edits::{Ctx, Held, addrs, commit, drop_column, hold, ordered};
 use crate::rows::*;
+use crate::validate::{Fit, fit};
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema};
 use fg_model::formats::Row;
@@ -326,7 +327,7 @@ pub(crate) async fn typed(
                 continue;
             }
         };
-        if fg_store::schema::widen(n, have, t).ok().as_ref() != Some(have) {
+        if fit(n, Some(have), t) == Fit::Refuse {
             let value = (0..c.len()).find(|i| c.is_valid(*i)).map(|i| array_value_to_string(c, i));
             let (have, t) = (have.to_string().to_lowercase(), t.to_string().to_lowercase());
             let value = value.transpose()?.unwrap_or_default();
@@ -366,18 +367,12 @@ async fn widen(cx: &crate::edits::Ctx<'_>, t: TableId, stored: &Schema, rows: &R
     let mut done = false;
     for f in rows.schema().fields() {
         let Ok(have) = stored.field_with_name(f.name()) else { continue };
-        if widens(f.name(), have.data_type(), f.data_type()) {
+        if fit(f.name(), Some(have.data_type()), f.data_type()) == Fit::Widen {
             rewrite(cx, t, &tables::Reshape::Cast(f.name(), f.data_type())).await?;
             done = true;
         }
     }
     Ok(done)
-}
-
-/// Whether stored type `have` of column `name` strictly widens to `to` (an int given a float).
-pub(crate) fn widens(name: &str, have: &arrow_schema::DataType, to: &arrow_schema::DataType) -> bool {
-    ![&arrow_schema::DataType::Null, to].contains(&have)
-        && fg_store::schema::widen(name, have, to).ok().as_ref() == Some(to)
 }
 
 /// Rewrites every fragment of `t` by `reshape` (a widen or a recompute), its ids remapped.

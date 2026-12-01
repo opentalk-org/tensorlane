@@ -321,6 +321,7 @@ async fn listen(
         tokio::select! {
             msg = stream.recv() => match msg {
                 Ok(Some(Msg::Fence(f))) if f.generation == generation => return,
+                Ok(Some(Msg::Fence(f))) => crate::serve::tell(&live, (f.generation, None), Msg::Fence(f)).await,
                 Ok(Some(m @ (Msg::Followers(_) | Msg::Steal(_)))) => drop(control.send(m).await),
                 Ok(Some(Msg::Push(p))) => crate::serve::tell(&live, (p.writer, Some(p.table)), Msg::Push(p)).await,
                 Ok(Some(Msg::Ended(e))) => crate::serve::tell(&live, (e.generation, None), Msg::Ended(e)).await,

@@ -162,3 +162,22 @@ async fn a_row_and_its_cell_from_two_writers_at_one_position_go_as_one_row() {
     let want = vec![(Some("a".to_string()), Some(10)), (Some("b".to_string()), Some(20))];
     assert_eq!(got, want, "one row per position, with the cell its other writer sent");
 }
+
+#[tokio::test]
+async fn a_fenced_writer_is_dropped_and_its_relet_alone_ends_the_edge() {
+    let ((tx, rx), (out, mut events)) = (mpsc::channel(16), mpsc::channel(16));
+    let live = live::Live { rx, writers: vec![GenId(1)], ordered: true, marks: true };
+    tokio::spawn(merge::follow(vec![(TableId(1), None, live::Edge::new(live, None, false))], out, None));
+    let batch = |p: &[i64]| Msg::Rows { batch: rows(&vec!["r"; p.len()], p), file: FileId(9) };
+    let fence = Msg::Fence(fg_model::lease::Fence { generation: GenId(1), frontier: Some(vec![]) });
+    // Writer 2 relets writer 1's region; writer 1's edge opened and then its node went silent.
+    tx.send(Ok((GenId(2), Msg::Push(fg_model::wire::Push { table: TableId(1), writer: GenId(2) }))))
+        .await
+        .unwrap();
+    tx.send(Ok((GenId(1), batch(&[1, 2])))).await.unwrap();
+    tx.send(Ok((GenId(1), fence))).await.unwrap();
+    tx.send(Ok((GenId(1), batch(&[5])))).await.unwrap(); // the zombie's late rows go nowhere
+    tx.send(Ok((GenId(2), batch(&[1, 2, 3])))).await.unwrap();
+    tx.send(Ok((GenId(2), Msg::Mark(Mark::End)))).await.unwrap();
+    assert_eq!(released(&mut events, 2000).await, (vec![1, 2, 3], true), "the relet's rows, once each");
+}

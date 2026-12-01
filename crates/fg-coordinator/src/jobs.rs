@@ -14,7 +14,7 @@ use fg_model::record::{Args, File, Job, JobState, Recipe, Time};
 use fg_model::rpc::{Submit, WorkerDef};
 use fg_model::wire::{Lease, Work};
 use fg_model::{Error, Result};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tokio::sync::watch;
@@ -202,10 +202,10 @@ impl Shared {
         let edges = crate::edges::Edges::of(&plan, &targets);
         let edited = self.editable(&plan, &targets).await?;
         let mut grants = self.start(&mut record, &plan, targets, submit).await;
-        if grants.as_ref().is_ok_and(|g| !g.is_empty()) {
+        if grants.as_ref().is_ok_and(|g| !g.0.is_empty()) {
             grants = self.preflight(&plan.graph, &submit.workers).await.and(grants);
         }
-        let grants = match grants {
+        let (grants, later) = match grants {
             Ok(grants) => grants,
             Err(e) => {
                 self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
@@ -224,7 +224,8 @@ impl Shared {
         }
         let open = grants.iter().map(Vec::len).sum();
         let (since, meters) = (std::time::Instant::now(), BTreeMap::new());
-        let again = (!edited.is_empty()).then(|| (Arc::new(submit.clone()), edited));
+        let again =
+            (!edited.is_empty() || !later.is_empty()).then(|| (Arc::new(submit.clone()), edited, later));
         let run = Run { record, counts, open, ops, since, meters, restarts: 0, again, edges };
         self.runs.lock().unwrap().insert(job, run);
         for group in grants {
@@ -300,7 +301,7 @@ impl Shared {
         plan: &facts::Plan,
         targets: Vec<Target>,
         submit: &Submit,
-    ) -> Result<Vec<Vec<(Lease, IdGrant)>>> {
+    ) -> Result<(Vec<Vec<(Lease, IdGrant)>>, BTreeSet<String>)> {
         let job = record.id;
         let all = targets.iter().flat_map(|t| std::iter::once(t).chain(&t.also));
         let mut outputs: BTreeMap<String, TableId> = all.map(|t| (t.table.clone(), t.t)).collect();
@@ -337,8 +338,9 @@ impl Shared {
             }
             runs.extend((!settled).then_some(target));
         }
+        let later = crate::edges::later(plan, &runs, &outputs);
         let mut grants = vec![];
-        for Target { t, names, .. } in runs {
+        for Target { t, names, .. } in runs.into_iter().filter(|r| !later.contains(&r.table)) {
             let columns = facts::columns_of(&plan.graph, &names);
             let head = heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
             let mut fragments = None;
@@ -385,7 +387,7 @@ impl Shared {
         let ops = ops.map(|o| (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Op(o)));
         let this = (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()));
         crate::blocks::defer(self, std::iter::once(this).chain(ops).collect()).await?;
-        Ok(crate::edges::readers_first(grants))
+        Ok((crate::edges::readers_first(grants), later))
     }
 }
 

@@ -258,6 +258,13 @@ impl Head {
 pub(crate) const CHUNK_ROWS: usize = 1024;
 pub(crate) const CHUNK_BYTES: usize = 8 << 20;
 
+/// `records` in slices within both limits, holding none back; a slice of one row may pass `CHUNK_BYTES`.
+pub(crate) fn split(records: RecordBatch) -> Vec<RecordBatch> {
+    let (n, bytes) = (records.num_rows(), records.get_array_memory_size().max(1));
+    let per = CHUNK_ROWS.min(n * CHUNK_BYTES / bytes).max(1);
+    (0..n).step_by(per).map(|i| records.slice(i, per.min(n - i))).collect()
+}
+
 /// A parent's yields not yet in a chunk.
 #[derive(Default)]
 pub(crate) struct Chunker {

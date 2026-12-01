@@ -276,12 +276,17 @@ async fn tokens_are_checked_minted_and_revoked() {
 #[tokio::test]
 async fn a_writer_over_a_missing_input_column_is_refused_before_its_table_exists() {
     let (c, _store) = coordinator().await;
-    let define = |reads: &str| {
+    let graph = |reads: &str| {
         let (mut g, f) = (GraphSpec::default(), OpSpec::new("f", Key([7; 16]), "python", "m:f"));
         g.column("t", "y", &f, &[reads]);
-        let (table, source, column, ir) = ("o".into(), "t".into(), Some("y".into()), g.encode());
+        g.encode()
+    };
+    let define = |reads: &str| {
+        let (table, source, column, ir) = ("o".into(), "t".into(), Some("y".into()), graph(reads));
         Rpc::DefineWriter { table, source, column, options: Default::default(), ir }
     };
+    assert!(c.control(Rpc::Check { ir: graph("nope") }, vec![]).await.is_err(), "t[y] = f(t.nope)");
+    c.control(Rpc::Check { ir: graph("x") }, vec![]).await.unwrap();
     let refused = c.control(define("nope"), vec![]).await.is_err();
     assert!(
         refused && c.0.catalog.table_id("o").await.unwrap().is_none(),

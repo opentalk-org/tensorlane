@@ -131,6 +131,10 @@ impl Runtime {
         self.done(py, Rpc::Delete { table: name, ids: vec![row_id] }, vec![])
     }
 
+    fn check(&self, py: Python<'_>, ir: Vec<u8>) -> PyResult<()> {
+        self.done(py, Rpc::Check { ir }, vec![])
+    }
+
     fn delete_recipe(&self, py: Python<'_>, table: String, column: String) -> PyResult<()> {
         self.done(py, Rpc::DeleteRecipe { table, column }, vec![])
     }

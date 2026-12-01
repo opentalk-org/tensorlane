@@ -188,13 +188,15 @@ pub(super) struct Writers {
     /// Whether the merged frontier goes on as `Advanced`, and the last one sent.
     marks: bool,
     pub(super) advanced: Option<Pos>,
+    /// Fenced writers: their relets resend their rows, so nothing more of theirs is taken.
+    fenced: BTreeSet<GenId>,
 }
 
 impl Writers {
     pub(super) fn new(live: &super::live::Live) -> Writers {
         let all = live.writers.iter().map(|w| (*w, Writer::NEW)).collect();
         let (marks, advanced) = (live.marks && live.ordered, Some(Pos(vec![])));
-        Writers { all, ordered: live.ordered, marks, advanced }
+        Writers { all, ordered: live.ordered, marks, advanced, fenced: BTreeSet::new() }
     }
 
     /// Takes writer `w`'s message (a writer not listed joins); returns what is released. `Push`
@@ -212,6 +214,14 @@ impl Writers {
             let gone =
                 || Error::Gone(format!("the live edge of gen {} lost rows: relet from the store", w.0));
             return if lost { Err(gone()) } else { Ok(vec![]) };
+        }
+        if matches!(msg, Msg::Fence(_)) {
+            self.all.remove(&w); // its queue goes too (core-model §3.5.5)
+            self.fenced.insert(w);
+            return self.ready();
+        }
+        if self.fenced.contains(&w) {
+            return Ok(vec![]);
         }
         let writer = self.all.entry(w).or_insert(Writer::NEW);
         writer.opened |= matches!(msg, Msg::Rows { .. } | Msg::Void(_) | Msg::Mark(_));

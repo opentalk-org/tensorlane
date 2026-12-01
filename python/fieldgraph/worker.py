@@ -155,7 +155,7 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
             if seeds:  # a call of several rows seeds each as a call of its own
                 seed_all(seeds[i])
             yields.row = i
-            if o.yields or streams or set(columns) <= once:  # constants only: a value's call (N→1 over none)
+            if o.yields or set(columns) <= once:  # constants only: a value's or a stream's call (N→1)
                 try:
                     value = await _invoke(fn, {**r, **streams}, yields)
                 except BaseException:  # the parents before a failing one keep what they yielded
@@ -166,7 +166,7 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
                     inbox.reply({"Return": {"row": i, "read": inbox.read()}}, {"value": [value]})
                 continue
             try:  # a row that raises fails alone; an out-of-memory fails the call, which halves
-                value, error = await _invoke(fn, r, yields), None
+                value, error = await _invoke(fn, {**r, **streams}, yields), None  # a row reads each stream
             except Exception as e:  # the node retries the row alone
                 if len(rows) == 1 or isinstance(e, MemoryError):
                     finished.stop.set()
@@ -174,7 +174,7 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
                 value, error = None, json.dumps(_error(e)["Error"])
             finished.add(value, error)
         yields.stop.set(), yields.flush()
-    if not (o.yields or streams):
+    if not (o.yields or streams and set(columns) <= once):
         finished.stop.set()
         finished.send()
 

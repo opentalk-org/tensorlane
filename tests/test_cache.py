@@ -169,9 +169,11 @@ def staggered(x: int) -> int:
 def test_cells_committed_over_several_rounds_cover_their_fragment(p):
     """A rerun of columns whose cells committed in several rounds asks no worker (an unplaceable one is
     refused only for rows to compute): ten tables, so a lucky one-round commit cannot pass it."""
-    tables = [p.table(f"t{i}", [{"id": str(j), "x": j} for j in range(4)]) for i in range(10)]
-    for t in tables:
+    rows, ys = [{"id": str(j), "x": j} for j in range(4)], []
+    for i in range(10):
+        t = p.table(f"t{i}", rows)
         t["y"] = fg.op(staggered)(t.x)
-    assert p.run(*[t.y for t in tables]).wait(60).status == "succeeded"
+        ys.append(t.y)
+    assert p.run(*ys).wait(60).status == "succeeded"
     p.worker("nowhere", ops=["staggered"], hosts="no-such-node")
-    assert p.run(*[t.y for t in tables]).wait(30).status == "succeeded"
+    assert p.run(*ys).wait(30).status == "succeeded"

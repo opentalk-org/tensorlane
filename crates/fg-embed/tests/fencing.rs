@@ -262,3 +262,24 @@ async fn steal_is_not_a_fence() {
     let errors = texts(&p, "SELECT CAST(count(*) AS VARCHAR) FROM fg.errors").await;
     assert_eq!(errors, ["0"]);
 }
+
+#[tokio::test]
+async fn a_relet_made_while_every_node_is_silent_runs_once_a_node_beats_again() {
+    let (_s, p) = open("a_relet_made_while_every_node_is_silent_runs_once_a_node_beats_again").await;
+    table(&p, 1, 20).await;
+    let job = p.run(&pid_graph()).await.unwrap();
+    holder(&p).await;
+    // Both nodes miss the lease TTL (a loaded machine): the gen is fenced lost and its relet finds no node.
+    (0..2).for_each(|n| partition(&p, n));
+    let alive = "SELECT CAST(count(*) AS VARCHAR) FROM fg.nodes WHERE alive";
+    eventually(DEADLINE, async || texts(&p, alive).await == ["0"]).await;
+    eventually(DEADLINE, async || leases(&p).await.is_empty()).await; // the old gen is released, its relet unplaced
+    for n in 0..2 {
+        ["node", "lease/", "publish/"].into_iter().for_each(|s| p.faults(n).clear(s));
+    }
+    let state =
+        tokio::time::timeout(DEADLINE, p.wait(&job)).await.expect("the relet runs once the nodes beat");
+    assert_eq!(state.unwrap(), JobState::Succeeded, "{:?}", texts(&p, "SELECT message FROM fg.errors").await);
+    let ys = texts(&p, "SELECT CAST(y AS VARCHAR) FROM t ORDER BY _pos").await;
+    assert!(ys.len() == 20 && ys.iter().all(|y| y != "-"), "every row once: {ys:?}");
+}

@@ -142,6 +142,7 @@ pub(crate) fn job_meta(d: &Bound<PyDict>) -> PyResult<JobMeta> {
             .iter()
             .map(op)
             .collect::<PyResult<_>>()?,
+        bundles: Default::default(),
     })
 }
 

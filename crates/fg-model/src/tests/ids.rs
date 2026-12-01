@@ -32,7 +32,6 @@ fn key_layout_is_bit_stable() {
     assert_eq!(tags, [&b"fg-op"[..], b"fg-cell", b"fg-id", b"fg-stamp"]);
     // The hashed bytes: the tag and then each part, each as a u32 LE length and its bytes.
     let framed = b"\x07\0\0\0fg-cell\x02\0\0\0ab\0\0\0\0";
-    assert_eq!(framing(Domain::Cell, &[b"ab", b""]), framed);
     let key = Key::derive(Domain::Cell, &[b"ab", b""]);
     assert_eq!(key.0, blake3::hash(framed).as_bytes()[..16]);
     let golden = include_str!("testdata/cell_ab.hex").trim();

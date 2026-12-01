@@ -105,6 +105,11 @@ impl Shared {
             let send = stream.send(Msg::Fence(fence.clone()));
             let _ = tokio::time::timeout(self.config.beat, send).await;
         }
+        // Its readers drop its edges (core-model §3.5.5): a partitioned zombie never holds them.
+        let writes = self.fleet.lock().unwrap().leases.get(&g).map(|h| facts::writes(&h.lease));
+        for reader in self.readers(&writes.unwrap_or_default()) {
+            let _ = tokio::time::timeout(self.config.beat, reader.send(Msg::Fence(fence.clone()))).await;
+        }
         self.notify(Notice { fences: vec![fence], ..Notice::default() });
     }
 

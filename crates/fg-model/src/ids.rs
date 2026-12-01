@@ -173,18 +173,14 @@ impl Domain {
     }
 }
 
-fn framing(domain: Domain, parts: &[&[u8]]) -> Vec<u8> {
-    let mut out = vec![];
-    for part in [domain.tag()].iter().chain(parts) {
-        out.extend(u32::try_from(part.len()).expect("part under 4 GiB").to_le_bytes());
-        out.extend(*part);
-    }
-    out
-}
-
 impl Key {
+    /// The hash of the domain's tag and then each part, each as a u32 LE length and its bytes.
     pub fn derive(domain: Domain, parts: &[&[u8]]) -> Key {
-        Key(blake3::hash(&framing(domain, parts)).as_bytes()[..WIDTH].try_into().unwrap())
+        let mut hash = blake3::Hasher::new();
+        for part in [domain.tag()].iter().chain(parts) {
+            hash.update(&u32::try_from(part.len()).expect("part under 4 GiB").to_le_bytes()).update(part);
+        }
+        Key(hash.finalize().as_bytes()[..WIDTH].try_into().unwrap())
     }
 }
 

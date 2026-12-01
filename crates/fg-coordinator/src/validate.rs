@@ -168,9 +168,7 @@ pub type Recast = Vec<(usize, u64, Cast)>;
 fn types<'a>(parts: &[(usize, usize, JobId, &'a Part)], stored: &Stored) -> Types {
     let (mut seen, mut failed, mut defer, mut widen, mut recast) =
         (BTreeMap::new(), vec![], vec![], vec![], vec![]);
-    let wider = |h: Option<&DataType>, f: &Field| {
-        h.is_some_and(|h| crate::literal::widens(f.name(), h, f.data_type()))
-    };
+    let wider = |h: Option<&DataType>, f: &Field| fit(f.name(), h, f.data_type()) == Fit::Widen;
     let fragments =
         |p: &'a Part| p.files.iter().flat_map(|f| &f.columns).filter_map(|(n, t)| value_type(n, t).ok());
     let mut low: BTreeMap<(TableId, String), Field> = BTreeMap::new();
@@ -183,18 +181,10 @@ fn types<'a>(parts: &[(usize, usize, JobId, &'a Part)], stored: &Stored) -> Type
     for &(s, i, job, p) in parts {
         let field = |f: &Field| stored.get(&p.table)?.field_with_name(f.name()).ok();
         let have = |f: &Field| field(f).map(|h| h.data_type());
-        let (name, of) = (fg_store::schema::type_name, |f: &Field| low.get(&(p.table, f.name().clone())));
+        let of = |f: &Field| low.get(&(p.table, f.name().clone()));
         // A part narrower than the stored column goes back to its writer, which casts it up.
-        let narrow = |f: &Field| field(f).filter(|h| wider(Some(f.data_type()), h));
-        let differ = |f: &Field| {
-            let (h, t) = (have(f), f.data_type());
-            h.is_some_and(|h| {
-                !wider(Some(h), f)
-                    && narrow(f).is_none()
-                    && name(h) != name(t)
-                    && commit::filled(h, t).is_none()
-            })
-        };
+        let narrow = |f: &Field| field(f).filter(|_| fit(f.name(), have(f), f.data_type()) == Fit::Up);
+        let differ = |f: &Field| fit(f.name(), have(f), f.data_type()) == Fit::Refuse;
         let why = fragments(p).find(differ).map(|f| {
             format!("column {} is {}; the part writes {}", f.name(), have(&f).unwrap(), f.data_type())
         });
@@ -234,6 +224,27 @@ fn types<'a>(parts: &[(usize, usize, JobId, &'a Part)], stored: &Stored) -> Type
         }
     }
     (failed, defer, widen, recast)
+}
+
+/// How column `name` of type `t` fits stored type `have`: `As` it is (the same type, not stored, or
+/// `commit::filled`), cast `Up` (narrower; a `Null` fills), or `Widen` the stored column first.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Fit {
+    As,
+    Up,
+    Widen,
+    Refuse,
+}
+
+pub(crate) fn fit(name: &str, have: Option<&DataType>, t: &DataType) -> Fit {
+    let type_name = fg_store::schema::type_name;
+    let Some(h) = have.filter(|h| type_name(h) != type_name(t)) else { return Fit::As };
+    match fg_store::schema::widen(name, h, t).ok() {
+        Some(to) if &to == t && h != &DataType::Null => Fit::Widen,
+        Some(to) if &to == h && t != &DataType::Null => Fit::Up,
+        _ if commit::filled(h, t).is_some() => Fit::As,
+        _ => Fit::Refuse,
+    }
 }
 
 /// Column `name`'s type as `DataFile.columns`, `CellFile.value_type` and `files.value_type` hold it: its

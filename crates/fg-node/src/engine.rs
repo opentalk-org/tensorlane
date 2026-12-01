@@ -302,6 +302,7 @@ async fn stages(
     };
     let wake = Arc::new(tokio::sync::Notify::new());
     let woken: Vec<usize> = (0..drivers.len()).filter(|&i| drivers[i].wake_on(wake.clone())).collect();
+    wake.notify_one(); // a first round at once: a call that yields before input (a loop member's) starts
     while finished.contains(&false) {
         let waiting = std::time::Instant::now();
         tokio::select! {

@@ -95,8 +95,9 @@ pub(crate) struct Run {
     again: Option<Again>,
 }
 
-/// A job's run and the editable tables it read, at the heads it read.
-type Again = (Arc<fg_model::rpc::Submit>, Vec<(TableId, u64)>);
+/// A job's run, the editable tables it read at the heads it read, and its targets granted once
+/// its others drained (`edges::later`).
+type Again = (Arc<fg_model::rpc::Submit>, Vec<(TableId, u64)>, std::collections::BTreeSet<String>);
 /// A carried blob: its hash, its bytes, and the nodes it was sent to.
 type Carried = (String, Vec<u8>, std::collections::BTreeSet<u64>);
 

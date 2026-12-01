@@ -44,7 +44,7 @@ pub(crate) async fn edit_rows(s: &crate::Shared, batches: Vec<RecordBatch>) -> R
 const CARRIED: usize = 8;
 
 /// The `(hash, bytes)` blob rows of a request's `rpc::BLOBS` batches, each checked to hash to its name.
-fn blob_rows(rows: &[RecordBatch]) -> Result<Vec<(&str, &[u8])>> {
+pub(crate) fn blob_rows(rows: &[RecordBatch]) -> Result<Vec<(&str, &[u8])>> {
     let mut out = vec![];
     for b in rows.iter().filter(|b| b.num_rows() > 0) {
         let hashes = b.column_by_name("hash").and_then(|c| c.as_string_opt::<i32>());

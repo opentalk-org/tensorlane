@@ -155,6 +155,17 @@ def test_a_quick_source_sends_its_yields_in_one_batch(module):
     m = module("def many():\n    for i in range(5000):\n        yield {'i': i}\n")
     (got,) = serve(m, ("many", {}))
     assert [len(b) for msg, b in got if "Yield" in msg] == [5000]
+    big = module("def big():\n    for i in range(10):\n        yield {'b': bytes(1 << 20)}\n")
+    (got,) = serve(big, ("big", {}))
+    assert [len(b) for msg, b in got if "Yield" in msg] == [4, 4, 2], "a batch also closes at YIELD_BYTES"
+
+
+def test_a_per_row_call_over_a_stream_answers_each_row_in_a_batch(module):
+    # A row op taking a stream (`below(t.x, s)`) answered `Return`s, which the node's row path refused.
+    m = module("import typing\ndef below(x, xs: typing.Iterator[int]):\n    return sum(v < x for v in xs)\n")
+    (got,) = serve(m, ("below", {"x": [2, 3]}, *inputs([1, 2, 3], [1, 2, 3])))
+    assert [b for msg, b in got if msg == "Batch"] == [[1, 2]]
+    assert not [msg for msg, _ in got if "Return" in msg]
 
 
 def test_a_yielded_record_is_typed_by_its_dataclass_annotations(module):

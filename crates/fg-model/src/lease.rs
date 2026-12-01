@@ -79,7 +79,7 @@ pub struct Region {
     pub only: Option<String>, // a spill-run path, for `fg retry`
     /// With `rank`, a rows op's group spread over nodes: every rank's gen and node, by rank. Rank 0
     /// reads the input and deals row j to rank `j mod N` over `edge/`; the others read only that.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deal: Vec<Follower>,
 }
 

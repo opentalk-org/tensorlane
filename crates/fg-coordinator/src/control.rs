@@ -238,7 +238,9 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         Rpc::DefineWriter { table, source, column, options, ir } => {
             crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir, None).await?;
-            crate::indexes::define_writer(&s.catalog, &table, source, column, &ir).await?;
+            s.put_blobs(&batches).await?; // the source's code bundle (none for a copy of stored rows)
+            let bundle = crate::rows::blob_rows(&batches)?.first().map(|b| b.0.to_owned());
+            crate::indexes::define_writer(&s.catalog, &table, source, column, (&ir, bundle)).await?;
             s.place(&table, options.store.as_deref()).await?;
             reply(Reply::Done)
         }
@@ -266,13 +268,17 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         Rpc::WorkerStop { name } => done(s.scale_workers(&name, 0).await),
         Rpc::Upgrade { version } => reply(Reply::Json(fleet(s)?.update(&version).await?)),
         Rpc::Progress { job } => rows(vec![s.progress(job).await]),
+        Rpc::Check { ir } => {
+            crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir, None).await?;
+            rows(vec![])
+        }
         Rpc::Diagram { ir } => {
             let plan =
                 crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir, Some(&Default::default())).await?;
             let tables = s.catalog.tables().await?.into_iter().map(|t| t.name).collect();
             let groups = Default::default();
             let d = fg_logic::diagram::diagram(&plan.graph, &plan.selection, &plan.views, &tables, &groups);
-            reply(Reply::Diagram(d.to_json()))
+            reply(Reply::Diagram(crate::edges::drawn(s, &plan, d).await?.to_string()))
         }
         Rpc::Gc { target: Some(t) } if t.starts_with("cache:") => {
             s.drop_cache(&t[6..]).await?; // its runs are retired now and swept with their versions

@@ -47,8 +47,7 @@ pub struct Ack {
 /// A publish stream `(gen, table)`.
 pub type StreamId = (GenId, TableId);
 
-/// A received part with its `_id` hashes (`Msg::Ids`, sorted) and the `_id` version its writer
-/// probed.
+/// A received part with its `_id` hashes (`Msg::Ids`, sorted) and the `_id` version it probed.
 #[derive(Clone, Debug)]
 pub struct Pending {
     pub part: Part,
@@ -98,6 +97,8 @@ struct Gen {
     in_round: usize,
     /// How many final parts the lease sends (`Part::last`), once one arrived.
     finals: Option<u32>,
+    /// The gens of a rank group spread over nodes (`Region.deal`): their final parts commit together.
+    group: Vec<GenId>,
 }
 
 impl Gen {
@@ -123,8 +124,8 @@ impl Intake {
     pub fn lease(&mut self, g_id: GenId, job: JobId, grant: IdGrant) {
         let files = Files { low: grant.first(), above: BTreeSet::new() };
         let (streams, last, finals, used, in_round) = (BTreeMap::new(), None, None, 0, 0);
-        let g =
-            Gen { job, fenced: false, grant, files, used, asking: false, streams, last, in_round, finals };
+        let (fenced, asking, group) = (false, false, vec![]);
+        let g = Gen { job, fenced, grant, files, used, asking, streams, last, in_round, finals, group };
         self.gens.insert(g_id, g);
     }
 
@@ -289,11 +290,9 @@ impl Intake {
 
     /// Drops the parts a fenced gen published that could not close.
     pub(crate) fn drop_pending(&mut self, g_id: GenId) {
-        self.gens
-            .get_mut(&g_id)
-            .into_iter()
-            .flat_map(|g| g.streams.values_mut())
-            .for_each(|s| s.pending.clear());
+        if let Some(g) = self.gens.get_mut(&g_id) {
+            g.streams.values_mut().for_each(|s| s.pending.clear());
+        }
     }
 
     /// The committed state of stream `(g, table)`, for notices.
@@ -332,10 +331,17 @@ impl Intake {
     }
 
     /// Whether a round must leave `stream` for now: it holds a final part, and a sibling's is still
-    /// to come (a round takes a lease's final parts together).
+    /// to come, of its lease or of a lease of its group (a round takes them all together).
     pub(crate) fn holds(&self, (g_id, table): StreamId) -> bool {
         let Some(g) = self.gens.get(&g_id) else { return false };
-        g.finals.is_some() && !g.finals_in() && g.streams.get(&table).is_some_and(|s| s.last.is_some())
+        let open = |m: &Gen| !m.fenced && m.last.is_none() && !m.finals_in();
+        let mut group = g.group.iter().filter_map(|m| self.gens.get(m));
+        g.streams.get(&table).is_some_and(|s| s.last.is_some()) && (!g.finals_in() || group.any(open))
+    }
+
+    /// Makes `gens` one group: none of their final parts commits before all of them are in.
+    pub(crate) fn group(&mut self, gens: &[GenId]) {
+        gens.iter().for_each(|g| self.gens.get_mut(g).into_iter().for_each(|x| x.group = gens.to_vec()));
     }
 
     /// Records the last seq of each stream of an ended lease.

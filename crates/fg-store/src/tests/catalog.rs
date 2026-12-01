@@ -87,13 +87,19 @@ async fn a_catalog_from_before_writer_graphs_opens_and_keeps_its_writers() -> Re
     let c = Catalog::open(&path).await?;
     let t = c.create_table("t").await?;
     let Pool::Lite(pool) = &c.pool else { unreachable!() };
-    sqlx::raw_sql("ALTER TABLE writers DROP COLUMN ir").execute(pool).await.unwrap();
+    sqlx::raw_sql("ALTER TABLE writers DROP COLUMN ir; ALTER TABLE writers DROP COLUMN bundle")
+        .execute(pool)
+        .await
+        .unwrap();
     let old = "INSERT INTO writers (table_id, name, rank, source, defined) VALUES (1, 't', 1, 's', 5)";
     sqlx::raw_sql(old).execute(pool).await.unwrap();
     pool.close().await;
     let c = Catalog::open(&path).await?;
     let q = fg_model::record::Query { filter: Some(format!("table_id = {}", t.0)), ..Default::default() };
     let writers = c.rows::<fg_model::fleet::Writer>(q).await?;
-    assert_eq!(writers.iter().map(|w| (&w.source[..], w.ir.as_deref())).collect::<Vec<_>>(), [("s", None)]);
+    assert_eq!(
+        writers.iter().map(|w| (&w.source[..], w.ir.as_deref(), w.bundle.as_deref())).collect::<Vec<_>>(),
+        [("s", None, None)]
+    );
     Ok(())
 }

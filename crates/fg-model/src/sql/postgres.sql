@@ -145,6 +145,7 @@ CREATE TABLE IF NOT EXISTS writers (
     defined BIGINT NOT NULL,
     dropped BIGINT,
     ir TEXT,
+    bundle TEXT,
     UNIQUE (table_id, rank),
     PRIMARY KEY (table_id, name)
 );

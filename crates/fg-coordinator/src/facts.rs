@@ -358,6 +358,7 @@ pub fn env(graph: &GraphSpec, names: &[Name], submit: &Submit) -> Env {
     let ops: Vec<&str> = names.iter().filter_map(op).collect();
     let runs = |w: &&WorkerDef| w.ops.iter().any(|l| ops.contains(&l.op.as_str()));
     let workers = submit.workers.iter().filter(runs).cloned().collect();
-    let (bundle, lock) = (submit.meta.bundle.clone(), submit.meta.lock);
+    let own = names.iter().filter_map(Name::table).find_map(|t| submit.meta.bundles.get(t));
+    let (bundle, lock) = (own.or(submit.meta.bundle.as_ref()).cloned(), submit.meta.lock);
     Env { bundle, lock, workers, ..Env::default() }
 }

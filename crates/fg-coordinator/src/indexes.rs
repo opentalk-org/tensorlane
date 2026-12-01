@@ -23,6 +23,8 @@ use lance::deps::datafusion::prelude::SessionContext;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+type Bundles = BTreeMap<String, String>;
+
 impl Shared {
     /// The options of a define or declare of `name`, on its row: `index=` (an empty list keeps the
     /// recorded one; a table with no columns yet takes it as it is), then `doc=` and `disk_cache=`,
@@ -161,7 +163,7 @@ pub(crate) async fn define_writer(
     table: &str,
     source: String,
     column: Option<String>,
-    ir: &[u8],
+    (ir, bundle): (&[u8], Option<String>),
 ) -> Result<()> {
     if source == table {
         return Err(Error::Invalid(format!("table {table} copies itself through its writers")));
@@ -182,13 +184,15 @@ pub(crate) async fn define_writer(
     let (name, defined) = (source.clone(), crate::jobs::now());
     let ir =
         Some(String::from_utf8(ir.to_vec()).map_err(|_| Error::Invalid("a writer's graph is JSON".into()))?);
-    let w = Writer { table_id: t, name, rank, source, column_name: column, defined, dropped: None, ir };
+    let w =
+        Writer { table_id: t, name, rank, source, column_name: column, defined, dropped: None, ir, bundle };
     catalog.put(&[w]).await
 }
 
 /// Adds, as targets, the saved `DefineWriter` graphs of the rowless tables `graph` reads and
-/// writes none of, until none is left: unstored prerequisites run in their consumer. Whether any.
-pub(crate) async fn writers(catalog: &Catalog, graph: &mut GraphSpec) -> Result<bool> {
+/// writes none of, until none is left: unstored prerequisites run in their consumer with the code
+/// their definition saved (`bundles`, by table). Whether any.
+pub(crate) async fn writers(catalog: &Catalog, graph: &mut GraphSpec, bundles: &mut Bundles) -> Result<bool> {
     let (ctx, mut reads, mut found) = (SessionContext::new(), BTreeSet::new(), vec![]);
     for n in graph.nodes.values() {
         if let Node::View { sql, params } = n {
@@ -213,10 +217,11 @@ pub(crate) async fn writers(catalog: &Catalog, graph: &mut GraphSpec) -> Result<
         let saved = GraphSpec::decode(w.ir.as_deref().unwrap_or_default().as_bytes())?.nodes;
         saved.into_iter().for_each(|(n, node)| _ = graph.nodes.entry(n).or_insert(node));
         graph.targets.insert(fg_logic::ir::Target::Table(table.clone()));
+        bundles.extend(w.bundle.map(|b| (table.clone(), b)));
         let node = Node::Writer { column: w.column_name, rank: None };
         graph.nodes.insert(Name::Writer { table, source: w.source }, node);
     }
-    Box::pin(writers(catalog, graph)).await.map(|_| true) // what the added writers read in turn
+    Box::pin(writers(catalog, graph, bundles)).await.map(|_| true) // what the added writers read in turn
 }
 
 /// Removes what table `source` wrote as a writer: the rows under each such writer's rank, and

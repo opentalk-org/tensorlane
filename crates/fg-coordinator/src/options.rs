@@ -219,10 +219,11 @@ pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result
         let name = Name::Column { table: table.clone(), column: column.clone() };
         missing.extend((!graph.nodes.contains_key(&name)).then(|| (name, table.clone(), column.clone())));
     }
-    if !crate::indexes::writers(catalog, &mut graph).await? && missing.is_empty() {
+    let own = graph.nodes.values().any(|n| !matches!(n, Node::Writer { .. } | Node::View { .. }));
+    let mut filled = submit.clone();
+    if !crate::indexes::writers(catalog, &mut graph, &mut filled.meta.bundles).await? && missing.is_empty() {
         return Ok(None);
     }
-    let own = graph.nodes.values().any(|n| !matches!(n, Node::Writer { .. } | Node::View { .. }));
     let mut bundle = own.then(|| submit.meta.bundle.clone());
     for (name, table, column) in missing {
         let undefined = || fg_model::Error::Invalid(format!("column {table}.{column} has no recipe to run"));
@@ -240,7 +241,6 @@ pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result
             return Err(fg_model::Error::Invalid(why));
         }
     }
-    let mut filled = submit.clone();
     (filled.ir, filled.meta.bundle) = (graph.encode(), bundle.flatten());
     Ok(Some(filled))
 }

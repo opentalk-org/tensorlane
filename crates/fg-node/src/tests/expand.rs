@@ -2,11 +2,12 @@ use super::*;
 use crate::engine::tests::store;
 use crate::engine::{Sink, drive};
 use crate::publish::Publisher;
-use crate::stamp::{Chunker, mismatch};
+use crate::stamp::{CHUNK_ROWS, mismatch, split};
 use crate::upload::{Outbox, Window};
+use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, Int64Array, StringArray};
 use fg_link::{Carrier, Faults, Link, pair};
-use fg_model::ids::GenId;
+use fg_model::ids::{FileId, GenId};
 use fg_model::wire::{Part, Yield};
 use fg_store::catalog::Catalog;
 use fg_store::objstore::Store;
@@ -18,15 +19,13 @@ fn n(rows: usize) -> RecordBatch {
 }
 
 #[test]
-fn chunks_cap_at_1024_rows_or_8_mib() {
-    let mut c = Chunker::default();
-    assert!(c.push(n(1000)).unwrap().is_empty());
+fn split_keeps_both_limits_and_holds_nothing() {
     let sizes = |cs: Vec<RecordBatch>| cs.iter().map(|c| c.num_rows()).collect::<Vec<_>>();
-    assert_eq!(sizes(c.push(n(2100)).unwrap()), [1024, 1024, 1024], "the rest waits");
-    assert_eq!(c.take().unwrap().unwrap().num_rows(), 28);
-    let wide: ArrayRef = Arc::new(StringArray::from(vec!["x".repeat(9 << 20)]));
+    assert_eq!(sizes(split(n(1000))), [1000], "nothing waits for more");
+    assert_eq!(sizes(split(n(2 * CHUNK_ROWS + 28))), [CHUNK_ROWS, CHUNK_ROWS, 28]);
+    let wide: ArrayRef = Arc::new(StringArray::from(vec!["x".repeat(5 << 20); 3]));
     let wide = RecordBatch::try_from_iter([("v", wide)]).unwrap();
-    assert_eq!(sizes(c.push(wide).unwrap()), [1], "or once it holds 8 MiB");
+    assert_eq!(sizes(split(wide)), [1, 1, 1], "or by CHUNK_BYTES");
 }
 
 #[test]
@@ -171,7 +170,7 @@ async fn parents_stream_chunks_in_order_and_a_retry_rewrites_nothing_it_sent() {
     tokio::spawn(async move { drive(drivers, feed, sink, (&outbox, Duration::from_secs(5))).await });
     let part = part(&coordinator).await;
     let rows: Vec<u64> = part.files.iter().map(|f| f.rows).collect();
-    assert!(rows.iter().all(|r| *r <= 1024) && rows.iter().sum::<u64>() == 3000, "{rows:?}");
+    assert!(rows.len() <= 2 && rows.iter().sum::<u64>() == 3000, "fragments of CHUNK_ROWS: {rows:?}");
     let done = part.parents.iter().filter(|p| matches!(p.status, ParentStatus::Done(_)));
     let done: Vec<_> = done.map(|p| p.status).collect();
     assert_eq!(done, [ParentStatus::Done(1000), ParentStatus::Done(2000)], "in parent order");

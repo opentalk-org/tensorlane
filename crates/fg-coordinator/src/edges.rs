@@ -157,3 +157,117 @@ pub(crate) fn readers_first<T>(mut groups: Vec<Vec<(Lease, T)>>) -> Vec<Vec<(Lea
     }
     out
 }
+
+/// The targets granted once the job's others drained: one computing a column with the op,
+/// constants and inputs (traced back through single-source copies) of a column an earlier target
+/// computes, so its cells are hits; and every target reading one of those live.
+pub(crate) fn later(plan: &Plan, targets: &[Target], live: &BTreeMap<String, TableId>) -> BTreeSet<String> {
+    use fg_logic::ir::{Name, Node, Param};
+    let nodes = &plan.graph.nodes;
+    let source = |at: &str, column: &str| {
+        let mut table = at.to_owned();
+        for _ in 0..nodes.len() {
+            let computed = nodes.contains_key(&Name::Column { table: table.clone(), column: column.into() });
+            let mut copied = nodes.keys().filter_map(|n| match n {
+                Name::Writer { table: w, source } if *w == table => Some(source),
+                _ => None,
+            });
+            match (computed, copied.next(), copied.next()) {
+                (false, Some(from), None) => table.clone_from(from),
+                _ => break,
+            }
+        }
+        format!("{table}.{column}")
+    };
+    let stage = |n: &Name| match (n, nodes.get(n)?) {
+        (Name::Column { table, .. }, node @ Node::Column { op, constants, .. }) => {
+            let leaf = |p: &&Param| match p {
+                Param::Column { column, fields } => {
+                    format!("{}{fields:?}", source(table.as_str(), column.as_str()))
+                }
+                p => format!("{p:?}"),
+            };
+            Some((op.op_key, *constants, node.leaves().iter().map(leaf).collect::<Vec<_>>()))
+        }
+        _ => None,
+    };
+    let (mut seen, mut later) = (vec![], BTreeSet::new());
+    for t in targets {
+        let s: Vec<_> = t.names.iter().filter_map(stage).collect();
+        match s.iter().any(|x| seen.contains(x)) {
+            true => _ = later.insert(t.table.clone()),
+            false => seen.extend(s),
+        }
+    }
+    loop {
+        let waiting: BTreeSet<TableId> = later.iter().filter_map(|n| live.get(n)).copied().collect();
+        let reads = |t: &&Target| {
+            let inputs = crate::facts::live_inputs(plan, &t.names, live, t.t);
+            !later.contains(&t.table) && inputs.iter().any(|i| waiting.contains(&i.table))
+        };
+        let more: Vec<String> = targets.iter().filter(reads).map(|t| t.table.clone()).collect();
+        if more.is_empty() {
+            return later;
+        }
+        later.extend(more);
+    }
+}
+
+/// `p.diagram`'s JSON: the boxes of `d` with each column's `state` against the store (`current`,
+/// `data-behind`: rows lack its cells, `code-behind`: its stored cells came from other code, or
+/// `new`), and two `preview` rows of each catalog table and of its column boxes (one query a table).
+pub(crate) async fn drawn(
+    s: &crate::Shared,
+    plan: &Plan,
+    d: fg_logic::diagram::Diagram,
+) -> fg_model::Result<serde_json::Value> {
+    use fg_logic::ir::Name;
+    let mut json = serde_json::to_value(&d).map_err(|e| fg_model::Error::Invalid(e.to_string()))?;
+    let mut previews: BTreeMap<String, Vec<serde_json::Map<String, serde_json::Value>>> = BTreeMap::new();
+    let tables: BTreeSet<&str> = d.boxes.iter().map(|b| b.id.split('.').next().unwrap_or(&b.id)).collect();
+    for t in tables.into_iter().filter(|t| plan.heads.get(*t).is_some_and(|h| h.1.is_some())) {
+        let q = format!("SELECT * FROM \"{}\" LIMIT 2", t.replace('"', "\"\""));
+        let batches = fg_store::sql::query(&s.store, &s.catalog, &q).await?;
+        let mut w = fg_deps_dylib::fg_deps::arrow_json::ArrayWriter::new(vec![]);
+        w.write_batches(&batches.iter().collect::<Vec<_>>())?;
+        w.finish()?;
+        let rows = serde_json::from_slice(&w.into_inner()).unwrap_or_default();
+        previews.insert(t.to_owned(), rows);
+    }
+    let mut stored = BTreeMap::new(); // each table's recipes, files at its head and coverage, read once
+    let boxes = json["boxes"].as_array_mut().into_iter().flatten().filter_map(|b| b.as_object_mut());
+    for (b, drawn) in boxes.zip(&d.boxes) {
+        let (table, column) = drawn.id.split_once('.').map_or((&drawn.id[..], None), |(t, c)| (t, Some(c)));
+        let keep = |r: &serde_json::Map<_, _>| match column {
+            Some(c) => r
+                .iter()
+                .filter(|(k, _)| *k == "_id" || *k == c)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            None => r.clone(),
+        };
+        if let Some(rows) = previews.get(table) {
+            b.insert("preview".into(), rows.iter().map(keep).collect::<Vec<_>>().into());
+        }
+        let name = Name::Column { table: table.to_owned(), column: column.unwrap_or_default().to_owned() };
+        let of = column.and(crate::facts::columns_of(&plan.graph, &[name]));
+        let Some([(c, key)]) = of.as_deref() else { continue };
+        let Some(&(t, Some(head))) = plan.heads.get(table) else {
+            b.insert("state".into(), "new".into());
+            continue;
+        };
+        if !stored.contains_key(&t) {
+            let (recipes, files) = (s.catalog.recipes(t).await?, s.catalog.files(t, head).await?);
+            stored.insert(t, (recipes, files, s.catalog.coverage(t).await?));
+        }
+        let (recipes, files, coverage) = &stored[&t];
+        let state = match recipes.iter().find(|r| &r.column_name == c && r.removed.is_none()) {
+            None => "new",
+            Some(r) if r.recipe != *key => "code-behind",
+            Some(_) if crate::facts::covered(files, coverage, &[(c.clone(), *key)], recipes) => "current",
+            Some(_) => "data-behind",
+        };
+        b.insert("state".into(), state.into());
+    }
+    Ok(json)
+}

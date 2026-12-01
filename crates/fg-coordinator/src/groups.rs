@@ -27,10 +27,9 @@ use crate::blocks::IdGrant;
 use crate::leases::{Held, NodeRef, VERSION};
 use crate::placement::{Procs, cut, peers, place_all, shares};
 use fg_logic::ir::{GraphSpec, Name, Node};
-use fg_model::ids::TableId;
-use fg_model::ids::{GenId, JobId};
+use fg_model::ids::{GenId, JobId, TableId};
 use fg_model::record::VersionKind;
-use fg_model::rpc::{Submit, WorkerDef};
+use fg_model::rpc::WorkerDef;
 use fg_model::wire::Lease;
 use fg_model::wire::{Msg, Region, Steal, Stolen};
 use fg_model::{Error, Result};
@@ -201,10 +200,9 @@ impl Shared {
         Ok(())
     }
 
-    /// `fg worker scale NAME N`: each node keeps N workers of NAME per stage, growing on the
-    /// next call and draining the newest beyond N without killing calls. N = 0 is `fg worker
-    /// stop NAME`: refused while a job's lease uses NAME, and a hand-started node of NAME
-    /// (`fg worker start NAME`) leaves.
+    /// `fg worker scale NAME N`: each node keeps N workers of NAME per stage, growing on the next
+    /// call and draining the newest beyond N without killing calls. N = 0 is `fg worker stop
+    /// NAME`: refused while a job's lease uses NAME; a node `fg worker start NAME` started leaves.
     pub(crate) async fn scale_workers(&self, name: &str, count: u32) -> Result<()> {
         {
             let fleet = self.fleet.lock().unwrap();
@@ -237,8 +235,7 @@ impl Shared {
         fleet.nodes.iter().filter_map(control).collect()
     }
 
-    /// Splits `lease` into `n` ranks: rank 0 keeps its gen; each other rank gets a new gen, ids
-    /// and block.
+    /// Splits `lease` into `n` ranks: rank 0 keeps its gen; the others get a new gen, ids and block.
     pub(crate) async fn ranks(&self, lease: Lease, ids: IdGrant, n: u32) -> Result<Vec<(Lease, IdGrant)>> {
         let mut out = vec![];
         for r in 0..n {
@@ -252,12 +249,14 @@ impl Shared {
         Ok(out)
     }
 
-    /// A rows group's one lease that no node could ever hold, as a lease per rank; else `leases`.
-    async fn spread_ranks(&self, mut leases: Vec<Lease>) -> Result<Vec<Lease>> {
+    /// A group no one node holds, split: a rows group's one lease into a lease per rank, or a
+    /// lone lease's counts (`spread_count`), whose other parts go out once it is placed.
+    async fn split(&self, mut leases: Vec<Lease>) -> Result<(Vec<Lease>, Vec<Lease>)> {
         let offers: Vec<_> = self.fleet.lock().unwrap().capacities().into_iter().map(|o| (o, 0)).collect();
-        let [one] = &leases[..] else { return Ok(leases) };
+        let [one] = &mut leases[..] else { return Ok((leases, vec![])) };
         if world(one) == 1 || place_all(&offers, &[(&one.env.workers[..], Procs::Count)], VERSION).is_some() {
-            return Ok(leases);
+            let parts = self.spread_count(one);
+            return Ok((leases, parts));
         }
         let ids = self.intake.lock().unwrap().grant(one.generation).cloned();
         let lease = leases.remove(0);
@@ -267,19 +266,15 @@ impl Shared {
             self.intake.lock().unwrap().lease(l.generation, job, ids.clone());
         }
         self.runs.lock().unwrap().entry(job).and_modify(|r| r.open += ranks.len() - 1); // the job waits for each
-        Ok(ranks.into_iter().map(|r| r.0).collect())
+        Ok((ranks.into_iter().map(|r| r.0).collect(), vec![]))
     }
 
     /// Places every lease of a group and sends them, or queues the whole group.
     pub(crate) async fn grant_group(self: &Arc<Self>, leases: Vec<Lease>) {
         let job = leases[0].job;
-        let mut leases = match self.spread_ranks(leases).await {
-            Ok(leases) => leases,
+        let (mut leases, parts) = match self.split(leases).await {
+            Ok(split) => split,
             Err(e) => return self.fail(job, format!("spreading the ranks over nodes: {e}")).await,
-        };
-        let parts = match &mut leases[..] {
-            [lease] => self.spread_count(lease),
-            _ => vec![],
         };
         let links = {
             let mut fleet = self.fleet.lock().unwrap();
@@ -305,6 +300,9 @@ impl Shared {
             }
             nodes.iter().zip(&mut leases).map(|(n, l)| fleet.hold(*n, l)).collect::<Vec<_>>()
         };
+        let dealt: Vec<GenId> =
+            leases.iter().filter(|l| !l.region.deal.is_empty()).map(|l| l.generation).collect();
+        self.intake.lock().unwrap().group(&dealt);
         let read: BTreeSet<TableId> = leases.iter().flat_map(|l| &l.inputs).map(|i| i.table).collect();
         let granted: Vec<_> = leases.iter().map(|l| (l.generation, crate::facts::writes(l))).collect();
         for (link, lease) in links.into_iter().zip(leases) {
@@ -357,36 +355,38 @@ impl Shared {
 mod tests;
 
 impl Shared {
-    /// Once its leases drained, a job whose editable target tables were edited since it read them
-    /// runs again over what the edits changed, in more leases of the same job (execution.md: a
-    /// listed editable input is live); whether it did.
+    /// Once its leases drained, a job runs its targets that waited for the others (`edges::later`),
+    /// or, when its editable target tables were edited since it read them, again over what the
+    /// edits changed (execution.md: a listed editable input is live), in more leases; whether it did.
     pub(crate) async fn caught_up(self: &Arc<Self>, job: JobId) -> bool {
         let again = self.runs.lock().unwrap().get(&job).and_then(|r| r.again.clone());
-        let Some((submit, read)) = again else { return false };
-        match self.again(job, &submit, &read).await {
+        let Some(again) = again else { return false };
+        match self.again(job, again).await {
             Ok(started) => started,
             Err(e) => (self.fail(job, format!("catching up with edits: {e}")).await, true).1,
         }
     }
 
-    async fn again(self: &Arc<Self>, job: JobId, submit: &Submit, read: &[(TableId, u64)]) -> Result<bool> {
+    async fn again(self: &Arc<Self>, job: JobId, (submit, read, later): crate::Again) -> Result<bool> {
         let mut edited = false;
-        for &(t, v) in read {
+        for &(t, v) in &read {
             let after = self.catalog.versions_after(t, v).await?;
             edited |= after.iter().any(|v| matches!(v.kind, VersionKind::Edit | VersionKind::Restore));
         }
-        if !edited {
+        if !edited && later.is_empty() {
             return Ok(false);
         }
-        let (plan, targets, _) = self.targets(submit).await.map_err(|e| Error::Invalid(e.to_string()))?;
+        let (plan, mut targets, _) =
+            self.targets(&submit).await.map_err(|e| Error::Invalid(e.to_string()))?;
         let heads = self.editable(&plan, &targets).await?;
+        targets.retain(|t| edited || later.contains(&t.table));
         let Some(mut record) = self.runs.lock().unwrap().get(&job).map(|r| r.record.clone()) else {
             return Ok(false);
         };
-        let grants = self.start(&mut record, &plan, targets, submit).await?;
+        let (grants, later) = self.start(&mut record, &plan, targets, &submit).await?;
         if let Some(run) = self.runs.lock().unwrap().get_mut(&job) {
             run.open += grants.iter().map(Vec::len).sum::<usize>();
-            run.again = Some((Arc::new(submit.clone()), heads));
+            run.again = Some((submit, heads, later));
         }
         for (l, ids) in grants.iter().flatten() {
             self.intake.lock().unwrap().lease(l.generation, job, ids.clone());

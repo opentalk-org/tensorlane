@@ -1,7 +1,7 @@
 //! Key-map I/O. Runs travel in the tails of the files they index; the format and the page search
 //! are `fg-model` and `fg-logic`. A probe holds each run's footer in memory (remembered when the
 //! run is written) and fetches, for every run at once, the Bloom block and the one page the fence
-//! keys pick: one parallel round when cold, none when the disk cache holds them. Runs merge
+//! keys pick: one parallel round when cold, none when memory or the disk cache holds them. Runs merge
 //! size-tiered with fan-in 8, streaming page by page.
 
 use crate::catalog::Catalog;
@@ -82,7 +82,7 @@ pub(crate) async fn footer<P: Payload>(store: &Store, run: &Run, read: u64) -> R
     }
 }
 
-/// Bloom filters kept in memory, by run, up to `BLOOMS` bytes: past it the least recently used go.
+/// Bloom filters and key-map pages kept in memory up to `BLOOMS` bytes; past it the least recent go.
 #[derive(Default)]
 pub(crate) struct Blooms {
     by_run: HashMap<String, (Bytes, u64)>,
@@ -144,10 +144,10 @@ async fn bloom(store: &Store, run: &Run, f: &Footer, end: &Suffix) -> Result<(By
     Ok((bytes, at.start))
 }
 
-/// Looks each of `keys` up in `runs`, newest first: the newest run holding a key wins. Each run's
-/// Bloom filter stays in memory (`Blooms`), so a page is read only for a key its Bloom block may
-/// hold, and a round's reads follow its new runs and its hits, not every run probed before. The
-/// pages are fetched in one parallel round.
+/// Looks each of `keys` up in `runs`, newest first: the newest run holding a key wins. Bloom filters
+/// and pages read stay in memory (`Blooms`): a page is read only for a key its Bloom block may hold,
+/// once per scan probing batch after batch, and a round's reads follow its new runs and its hits.
+/// The pages are fetched in one parallel round.
 pub async fn lookup<P: Payload>(store: &Store, runs: &[Run], keys: &[Key]) -> Result<Vec<Option<P>>> {
     let read = try_join_all(runs.iter().map(|r| footer::<P>(store, r, WHOLE))).await?;
     let footers: Vec<&Footer> = read.iter().map(|f| f.0.as_ref()).collect();
@@ -170,15 +170,18 @@ pub async fn lookup<P: Payload>(store: &Store, runs: &[Run], keys: &[Key]) -> Re
     let need: Vec<(usize, Range<u64>)> = need.into_iter().map(|(r, lo, hi)| (r, lo..hi)).collect();
     let fetch = need.iter().map(|(r, range)| async {
         let (run, at) = (&runs[*r], runs[*r].tail.start);
-        let whole = at + range.start..at + range.end;
-        let bytes = match &read[*r].1 {
-            Some((from, end)) if range.start >= *from => {
+        let (whole, page) = (at + range.start..at + range.end, format!("{}#{}", run.path, at + range.start));
+        let kept = store.blooms.lock().unwrap().get(&page);
+        let bytes = match (kept, &read[*r].1) {
+            (Some(bytes), _) => bytes,
+            (None, Some((from, end))) if range.start >= *from => {
                 let bytes = end.slice((range.start - from) as usize..(range.end - from) as usize);
                 store.cache(&run.path, whole, &bytes);
                 bytes
             }
-            _ => store.get(&run.path, whole).await?,
+            (None, _) => store.get(&run.path, whole).await?,
         };
+        store.blooms.lock().unwrap().put(page, bytes.clone(), BLOOMS);
         Ok::<_, Error>(((*r, range.clone()), bytes))
     });
     let pages: HashMap<(usize, Range<u64>), Bytes> = try_join_all(fetch).await?.into_iter().collect();
@@ -217,11 +220,7 @@ pub fn tiers(sizes: &[u64]) -> Vec<Vec<usize>> {
     let tier = |s: u64| (s / PAGE as u64).max(1).ilog(4);
     let mut by_tier: std::collections::BTreeMap<u32, Vec<usize>> = Default::default();
     sizes.iter().enumerate().for_each(|(i, s)| by_tier.entry(tier(*s)).or_default().push(i));
-    let full = by_tier.into_values().flat_map(|runs| {
-        let (groups, _) = runs.as_chunks::<FAN_IN>();
-        groups.iter().map(|g| g.to_vec()).collect::<Vec<_>>()
-    });
-    full.collect()
+    by_tier.values().flat_map(|runs| runs.chunks_exact(FAN_IN).map(<[usize]>::to_vec)).collect()
 }
 
 /// One input of a merge: its current page and the next page to read.
@@ -275,7 +274,7 @@ pub fn merge_iter<P: Payload + Send + 'static>(
     let store = store.clone();
     let open = async move {
         let footers = try_join_all(runs.iter().map(|r| footer::<P>(&store, r, PAGE as u64))).await?;
-        let cursor = |(run, f): (Run, (Arc<Footer>, Suffix))| Cursor {
+        let cursor = |(run, f): (Run, (_, Suffix))| Cursor {
             run,
             footer: f.0,
             next: 0,

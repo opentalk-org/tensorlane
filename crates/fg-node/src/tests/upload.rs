@@ -106,6 +106,28 @@ async fn a_follower_that_never_reads_is_failed_and_the_output_goes_on() {
 }
 
 #[tokio::test]
+async fn a_follower_set_after_rows_went_out_gets_no_edge() {
+    let ((rows, set, mut forwarded, edge), push) = pushing().await;
+    let column = Arc::new(arrow_array::UInt64Array::from(vec![1u64])) as _;
+    let batch = arrow_array::RecordBatch::try_from_iter([("b", column)]).unwrap();
+    rows.send(Msg::Rows { batch, file: FileId(1) }).await.unwrap();
+    assert!(matches!(edge.recv().await.unwrap(), Some(Msg::Rows { .. })));
+    assert!(forwarded.recv().await.is_some());
+    // Gen 8 follows from now on: it missed a row, so it gets no edge, and its lease is relet from
+    // the store once this writer ends (`inbox::Writers::take`). Only gen 7's link could be dialed.
+    let follower =
+        |g: u64, addr: &str| Follower { generation: GenId(g), node: "n".into(), addr: addr.into() };
+    set.send(vec![follower(7, "a"), follower(8, "b")]).await.unwrap();
+    let end = Msg::Mark(fg_model::wire::Mark::End);
+    rows.send(end.clone()).await.unwrap();
+    assert_eq!(edge.recv().await.unwrap(), Some(end));
+    drop((rows, set));
+    while forwarded.recv().await.is_some() {}
+    let done = tokio::time::timeout(Duration::from_secs(5), push).await;
+    assert!(done.expect("the push ends").is_ok(), "no edge was opened to the late follower");
+}
+
+#[tokio::test]
 async fn a_stored_checkpoint_is_read_from_its_span() {
     let s = fg_testkit::TempStore::default();
     let store = fg_store::objstore::Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
