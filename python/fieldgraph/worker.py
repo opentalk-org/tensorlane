@@ -38,6 +38,7 @@ from fieldgraph.link import (
     native,
     seed_all,
     state_value,
+    turn,
 )
 
 _TMPDIR: contextvars.ContextVar[str | None] = contextvars.ContextVar("fg_tmpdir", default=None)
@@ -147,7 +148,8 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
         n = len(next(iter(columns.values()), [None]))
         finished.values = _batch_values(o, await _invoke(fn, kwargs, None), n)
     else:
-        if not (o.yields or streams or states or set(columns) <= once or _awaits(fn)):
+        sync = threading.current_thread() is not threading.main_thread()  # `serve_stream` threads sync calls
+        if sync and not (o.yields or streams or states or set(columns) <= once):
             return _rows(inbox, fn, columns, seeds, finished)
         names, n = list(columns), len(next(iter(columns.values()), [None]))
         values = zip(*columns.values(), strict=True) if columns else iter([()])
@@ -196,10 +198,6 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
     if not (o.yields or streams and set(columns) <= once):
         finished.stop.set()
         finished.send()
-
-
-def _awaits(fn) -> bool:
-    return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(type(fn).__call__)
 
 
 def _rows(inbox: Inbox, fn, columns: dict, seeds, finished: Finished) -> None:
@@ -314,9 +312,11 @@ async def _serve(inbox: Inbox) -> None:
     if call.get("tmpdir"):
         _TMPDIR.set(call["tmpdir"])  # this call's context only: calls run concurrently
         inbox.tmp = call["tmpdir"]
-    start, gpu = time.perf_counter(), tensor.gpu_clock()
-    with _marked(call["call_key"]):
-        await _call(inbox, call, body)
+    o = bind.load(call["entry"])
+    async with turn(call["entry"], o.concurrency, not call.get("streams", o.streams)):
+        start, gpu = time.perf_counter(), tensor.gpu_clock()
+        with _marked(call["call_key"]):
+            await _call(inbox, call, body)
     inbox.close()  # device refs are released before Stats, which comes last
     stats = {"worker_s": time.perf_counter() - start, "gpu_seconds": gpu(), "blob_s": inbox.blob_s}
     inbox.send({"Stats": stats})

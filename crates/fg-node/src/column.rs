@@ -27,6 +27,11 @@ use fg_store::schema;
 use futures::future::BoxFuture;
 use lance::deps::datafusion::arrow::compute::{interleave, take, take_record_batch};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+/// Calls open per slot and unit of `concurrency`: one runs, one waits at the worker, so it starts
+/// the moment the other ends (K2 allows 4); the worker runs at most `concurrency` at once.
+pub(crate) const QUEUED: usize = 2;
 use std::ops::Range;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
@@ -79,7 +84,7 @@ impl<'a> Column<'a> {
         let covered = crate::stages::covered(&stage);
         let hits = crate::stages::Hits::new(&store, &stage.cache);
         let (policy, limit) =
-            (stage.policy(), Limit::new(stage.slots * stage.op.exec.concurrency.max(1) as usize));
+            (stage.policy(), Limit::new(stage.slots * stage.op.exec.concurrency.max(1) as usize * QUEUED));
         let args = crate::records::CallArgs::of(&stage.params);
         let (sliced, only, read_hits) = (BTreeSet::new(), false, true.into());
         Column { stage, store, slots, covered, hits, policy, limit, sliced, only, read_hits, args }
@@ -206,7 +211,9 @@ impl<'a> Column<'a> {
                     let got = got.await;
                     let ran = run.as_ref().map_or(picked.len(), |r| r.end()); // rows not handed off
                     if matches!(&got, Ok((_, bad)) if ran > 1 || bad.is_empty()) {
-                        self.limit.timed(ran, opened.elapsed()); // not a cold slot's start
+                        // The worker's own time: a call queued behind another waited (`QUEUED`).
+                        let took = stats.map_or(opened.elapsed(), |s| Duration::from_secs_f64(s.worker_s));
+                        self.limit.timed(ran, took); // not a cold slot's start
                     }
                     let (mut log, ok) = (log.lock().unwrap(), got.is_ok());
                     let attempt = 1 + log.iter().filter(|c: &&CallRecord| c.key == key).count() as u32;

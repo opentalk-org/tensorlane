@@ -10,6 +10,8 @@ Seeds: each call or `Init` from its seed, and after each checkpoint from `link_s
 imported; a module imported later is seeded at import.
 """
 
+import asyncio
+import contextlib
 import dataclasses
 import functools
 import importlib.abc
@@ -256,6 +258,24 @@ def link_seed(call_key: str, state: bytes) -> int:
     """The seed after a checkpoint: derive(fg-link, [call key, state digest]), the state digest
     being the first 16 bytes of the checkpoint blob's hash. A restart after it gets this seed."""
     return walker.seed(walker.derive(b"fg-link", bytes.fromhex(call_key), blake3.blake3(state).digest()[:16]))
+
+
+_RUNNING: dict = {}  # per op and kind of call: a semaphore of its `concurrency`
+
+
+@contextlib.asynccontextmanager
+async def turn(entry: str, concurrency: int, gated: bool):
+    """A call of op `entry` runs while fewer than `concurrency` of its calls run in this process:
+    the node keeps one more open per slot (K2), so the next is here when one ends. Calls reading a
+    stream are not gated: a `by=` call's buckets wait on each other's input."""
+    if not gated:
+        yield
+    elif threading.current_thread() is threading.main_thread():  # async calls share the loop
+        async with _RUNNING.setdefault((entry, "async"), asyncio.Semaphore(concurrency)):
+            yield
+    else:
+        with _RUNNING.setdefault((entry, "sync"), threading.Semaphore(concurrency)):
+            yield
 
 
 def every(stop: threading.Event, tick) -> None:

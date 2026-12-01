@@ -99,10 +99,11 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `stored_tables_open_without_fieldgraph` — plain `lance.dataset` opens every dataset under `tables/<stable id>/`; the one holding `t`'s columns reads the same rows as SQL, and its Lance versions are versions of `t` in `fg.versions`.
 - `disk_cache_setting_persists_and_serves_reads` — `disk_cache=True` survives reopening; a second job reads the outputs from node disk with no store GET; without it, outputs leave the node once uploaded.
 
-`tests/test_ops.py` — **328 lines**
+`tests/test_ops.py` — **350 lines**
 - `row_op_fills_its_column_in_table_order` — a 1→1 op over 1,000 rows gives one value per row in `_pos` order.
 - `class_op_loads_once_per_process_with_resolved_init` — `__init__` runs once per worker process, with `init` values resolved there.
 - `async_op_keeps_concurrency_calls_in_flight` — `concurrency=4` keeps exactly four calls in flight per process.
+- `a_sync_op_runs_one_call_at_a_time_in_a_process` — the node keeps a second call open per worker (K2), and a sync op's calls still never overlap in one process.
 - `container_and_keyword_arguments_bind_per_row` — Columns inside lists, dicts and `**kwargs` resolve per row, like direct arguments (api-consistency §3); a plain `Table` or `.of(dict)` row argument is refused.
 - `unnamed_prerequisite_computes_inside_its_consumer` — an unnamed column computes only because a named one reads it, and is not stored.
 - `worker_processes_are_reused_and_idle_ones_exit` — the next job reuses the processes, and they exit after the idle interval. The first job's calls hold until each slot runs one (`env_ops.gathered`): a slot starts its worker only when the others are busy, so the processes a job starts follow its peak of calls.
@@ -951,7 +952,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 `crates/fg-node/src/tests/batcher.rs` — **84 lines**
 - `packs_by_items_cost_and_wait` — a bounded window sorted by cost; `max_items`, `max_cost` and `max_wait_ms`; a row op packs its rows per call.
 - `concurrency_shrinks_on_oom_and_grows_on_success` — the slot limit follows OOMs and successes.
-- `a_timed_out_call_gives_up_its_worker` — a call past its timeout fails as `TimeoutError` and its stuck worker takes no next call; a call's time (`Limit::timed`) runs from its open stream, so a cold slot's worker start never shrinks the rows per call.
+- `a_timed_out_call_gives_up_its_worker` — a call past its timeout fails as `TimeoutError` and its stuck worker takes no next call; a call's time (`Limit::timed`) is the worker's `Stats.worker_s`, else from its open stream, so a cold slot's worker start never shrinks the rows per call.
 - `rows_per_call_double_at_each_cut_while_the_last_call_returned_quick` — `Limit::cut`: while the last call returned quick, each new call doubles the rows per call up to 65,536 (calls of 1,024 rows idled workers between round trips) without waiting for a call of each size to return (a quick call's time per row no longer caps the step); a call past quick stops the growth.
 - `a_call_holds_at_most_call_bytes_of_its_input` — `batcher::fit`: a call's input rows stay within 64 MiB (four 15 MiB rows); a larger row is a call of its own; small rows leave the time bound to decide.
 

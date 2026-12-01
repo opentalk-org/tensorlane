@@ -92,7 +92,8 @@ pub(crate) async fn build(
                 crate::budget::size(profile, &node.host.limits, node.host.budget)?.processes as usize;
         }
         let slots = crate::drivers::slots(node, lease, &stage.op, stage.slots).await?;
-        let slots = slots.depth(stage.op.exec.concurrency.max(1)); // `concurrency` is per process
+        // `concurrency` runs per process; one more call per unit waits there (`QUEUED`, K2).
+        let slots = slots.depth(stage.op.exec.concurrency.max(1) * crate::column::QUEUED as u32);
         let (slots, key) = (slots.fed(feeds(node, lease, &stage.params)?), stage.op.op_key);
         let mut column = crate::cell::Column::new(stage, node.store.clone(), slots);
         column.sliced = lease.options.slice.iter().filter(|s| s.0 == key).flat_map(|s| s.1.clone()).collect();

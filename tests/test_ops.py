@@ -3,6 +3,7 @@ import os
 import platform
 import textwrap
 import threading
+import time
 
 import numpy as np
 import pytest
@@ -88,6 +89,17 @@ def other_draw(x: int) -> float:
     return random.random()
 
 
+NOW = [0, 0]  # calls of `overlap` running in this process, and the peak
+
+
+def overlap(x: int) -> int:
+    NOW[0] += 1
+    NOW[1] = max(NOW)
+    time.sleep(0.002)  # another thread's call, if any, runs meanwhile
+    NOW[0] -= 1
+    return NOW[1]
+
+
 def adder(k: int):
     def add(x: int) -> int:
         return x + k
@@ -125,6 +137,15 @@ def test_async_op_keeps_concurrency_calls_in_flight(p):
     t["peak"] = fg.op(gauge, concurrency=4)(t.x)
     assert p.run(t.peak).wait(10).status == "succeeded"
     assert max(p.get(t.peak)) == 4
+
+
+def test_a_sync_op_runs_one_call_at_a_time_in_a_process(p):
+    # The node keeps a second call open per worker (K2); the worker starts it when the first ends.
+    p.worker("one", ops=[overlap], count=1)  # one process: every call queues on it
+    t = p.table("t", numbers(600))
+    t["peak"] = fg.op(overlap)(t.x)
+    assert p.run(t.peak).wait(30).status == "succeeded"
+    assert max(p.get(t.peak)) == 1
 
 
 def test_container_and_keyword_arguments_bind_per_row(p):
