@@ -144,6 +144,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `update_reinserts_carried_cells_in_one_version` — the re-insert writes the carried cells as one run on the new fragment, in the same version as the delete. (Which cells are carried is `edit_rules`.)
 - `literal_sync_reinserts_the_suffix_in_one_version` — a change at row k deletes and re-inserts rows k.., with cell carry-over, as one version.
 - `a_renamed_field_reads_the_same_files` — a renamed field reads the same data files under its new name; a dropped field is gone and the others stay.
+- `a_change_voids_rows_it_writes_itself` — deletes of rows a change writes itself (a view's or refresh's voids within one part) land, on a table's first commit and on a later one.
 
 `crates/fg-embed/tests/commit.rs` — **185 lines**
 - `multi_table_round_commits_together` — parts for three tables pending in one round commit in one catalog transaction (one `committed` time); a reader sees all three heads or none; `FaultStore` sees the coordinator write manifests and deletion files only, never read table or blob bytes.

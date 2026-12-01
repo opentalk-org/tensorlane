@@ -152,28 +152,34 @@ pub(crate) async fn keep(
 /// The rows each `Slice` of an op the lease runs selects, as `LeaseOptions.slice`: the first
 /// column of its SQL, as text.
 pub(crate) async fn slices(
-    store: &Store,
-    catalog: &Catalog,
+    store: &fg_store::objstore::Store,
+    catalog: &fg_store::catalog::Catalog,
     slices: &[fg_model::rpc::Slice],
-    graph: &GraphSpec,
-    names: &[Name],
+    graph: &fg_logic::ir::GraphSpec,
+    names: &[fg_logic::ir::Name],
 ) -> Result<Vec<(Key, Vec<String>)>> {
     let mut out = vec![];
     for name in names {
         let op = match graph.nodes.get(name) {
-            Some(Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) => op,
+            Some(
+                fg_logic::ir::Node::Column { op, .. }
+                | fg_logic::ir::Node::Rows { op, .. }
+                | fg_logic::ir::Node::Value { op, .. },
+            ) => op,
             _ => continue,
         };
         for slice in slices.iter().filter(|s| s.op == op.name) {
             let params = crate::control::params(&slice.params)?;
-            let batches = sql::query_with(store, catalog, &slice.sql, &params).await?;
+            let batches = fg_store::sql::query_with(store, catalog, &slice.sql, &params).await?;
             let mut values = vec![];
             for b in batches.iter().filter(|b| b.num_columns() > 0) {
                 let text = lance::deps::datafusion::arrow::compute::cast(
                     b.column(0),
                     &arrow_schema::DataType::Utf8,
                 )?;
-                values.extend(text.as_string::<i32>().iter().flatten().map(String::from));
+                values.extend(
+                    arrow_array::cast::AsArray::as_string::<i32>(&text).iter().flatten().map(String::from),
+                );
             }
             out.push((op.op_key, values));
         }

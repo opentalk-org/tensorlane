@@ -107,6 +107,9 @@ pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
         st.coverage.retain(|c| c.column_name != *column || !open(c));
         let runs = state.cache.iter().filter(|(k, _)| st.keys.contains(k));
         st.cache = runs.flat_map(|(k, runs)| runs.iter().map(|r| cache_file(r, *k, column))).collect();
+        if lease.options.refresh.contains(&op.op_key) {
+            (st.coverage, st.cache) = (vec![], vec![]); // `refresh=`: every row is called again
+        }
         let workers = lease.env.workers.iter().find(|w| w.ops.iter().any(|l| l.op == op.name));
         st.slots = workers.map_or(1, |w| w.count.max(1) as usize);
         stages.push(st);

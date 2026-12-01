@@ -36,6 +36,7 @@ import tarfile
 import tempfile
 import time
 import traceback
+import types
 import typing
 
 import blake3
@@ -128,8 +129,9 @@ def _load(entry: str) -> Op:
 def _resume_type(o: Op):
     if o.resume is None:
         return None
-    hints = typing.get_type_hints(o.fn.__init__ if o.is_class else o.fn)
-    return typing.get_origin(hints[o.resume]) or hints[o.resume]
+    hint = typing.get_type_hints(o.fn.__init__ if o.is_class else o.fn)[o.resume]
+    union = typing.get_origin(hint) in (typing.Union, types.UnionType)  # `T | None`: the state is a T
+    return tuple(typing.get_origin(a) or a for a in (typing.get_args(hint) if union else (hint,)) if a is not type(None))
 
 
 class _Yields:

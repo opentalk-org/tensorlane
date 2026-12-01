@@ -10,7 +10,6 @@
 //! - `LeaseState` is everything a lease's stages read from the catalog at V, in one batched read.
 
 use crate::jobs::ControlError;
-use arrow_array::cast::AsArray;
 use arrow_schema::{Schema, SchemaRef};
 use fg_logic::ir::{GraphSpec, Name, Node, Selection};
 use fg_logic::refuse::{self, Facts, Recorded};

@@ -286,7 +286,9 @@ pub(crate) async fn build(
     let mut columns = vec![];
     for stage in crate::feed::stages(lease, ir)? {
         let slots = crate::drivers::slots(node, &lease.env, &stage.op, stage.slots).await?;
-        columns.push(crate::cell::Column::new(stage, node.store.clone(), slots));
+        let ids = lease.options.slice.iter().filter(|s| s.0 == stage.op.op_key).flat_map(|s| s.1.clone());
+        let ids: Vec<String> = ids.collect();
+        columns.push(crate::cell::Column::new(stage, node.store.clone(), slots).sliced(&ids));
     }
     if !columns.is_empty() {
         drivers.push(Box::new(Cell::new(lease.table, columns, Some(node.procs.clone()))));

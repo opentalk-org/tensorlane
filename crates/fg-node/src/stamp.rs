@@ -151,6 +151,11 @@ fn constant(hex: &str) -> std::result::Result<(Meta, ArrayRef), String> {
 }
 
 /// `batch` with `column` set to `values`, replaced in place or appended.
+/// A stage column's codec tag: the first one a worker replied or a hit stored, else its input's.
+pub(crate) fn tag<'a>(found: impl IntoIterator<Item = &'a Meta>, input: Option<&Field>) -> Meta {
+    found.into_iter().find(|m| !m.is_empty()).or(input.map(|f| f.metadata())).cloned().unwrap_or_default()
+}
+
 pub(crate) fn with_column(
     batch: &RecordBatch,
     column: &str,

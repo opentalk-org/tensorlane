@@ -60,6 +60,8 @@ pub(crate) struct Column<'a> {
     pub(crate) hits: crate::stamp::Hits,
     policy: Policy,
     pub(crate) limit: Limit,
+    /// `refresh={op: view}`: the `_id`s called again; their fragments are not covered.
+    sliced: BTreeSet<String>,
 }
 
 /// One input batch through one stage.
@@ -82,7 +84,13 @@ impl<'a> Column<'a> {
         let hits = crate::stamp::Hits::new(&store, &stage.cache);
         let (policy, limit) =
             (stage.policy(), Limit::new(stage.slots * stage.op.exec.concurrency.max(1) as usize));
-        Column { stage, store, slots, covered, hits, policy, limit }
+        Column { stage, store, slots, covered, hits, policy, limit, sliced: BTreeSet::new() }
+    }
+
+    pub(crate) fn sliced(mut self, ids: &[String]) -> Column<'a> {
+        self.covered.retain(|_| ids.is_empty());
+        self.sliced = ids.iter().cloned().collect();
+        self
     }
 
     /// Computes the stage over `batch` but rows in `skip`, whose inputs failed: they get no
@@ -102,11 +110,12 @@ impl<'a> Column<'a> {
             false => stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, &batch)?,
         };
         let probed: Vec<Key> = open.iter().map(|r| keys[*r]).collect();
-        let mut misses = vec![];
+        let (mut misses, ids) = (vec![], batch.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()));
+        let sliced = |r: usize| ids.is_some_and(|ids| self.sliced.contains(ids.value(r)));
         for (&r, hit) in open.iter().zip(self.hits.probe(&self.store, &probed).await?) {
             match hit {
-                Some(loc) => sources[r] = Source::Hit(self.hits.get(&self.store, loc).await?),
-                None => misses.push(r),
+                Some(loc) if !sliced(r) => sources[r] = Source::Hit(self.hits.get(&self.store, loc).await?),
+                _ => misses.push(r),
             }
         }
         let cost = st.op.exec.batch.as_ref().and_then(|b| b.cost.as_deref());
@@ -150,20 +159,13 @@ impl<'a> Column<'a> {
     ) -> Result<Computed> {
         let (n, column) = (batch.num_rows(), self.stage.column.clone());
         let input = batch.column_by_name(&column).cloned();
-        let hits = sources.iter().filter_map(|s| match s {
-            Source::Hit((a, ..)) => Some(a.data_type()),
-            _ => None,
-        });
-        let called = replies.iter().filter_map(|r| r.as_ref().ok().map(|(_, a)| a.data_type()));
-        // The codec tag: what a worker replied, else what a hit stored, else the input column's.
-        let meta = (replies.iter().filter_map(|r| r.as_ref().ok().map(|r| &r.0)))
-            .chain(sources.iter().filter_map(|s| if let Source::Hit((_, _, m)) = s { Some(m) } else { None }))
-            .find(|m| !m.is_empty())
-            .cloned()
-            .or_else(|| batch.schema().field_with_name(&column).ok().map(|f| f.metadata().clone()))
-            .unwrap_or_default();
+        let called = replies.iter().filter_map(|r| r.as_ref().ok());
+        let hits = sources.iter().filter_map(|s| if let Source::Hit(h) = s { Some(h) } else { None });
+        let types = called.clone().map(|r| r.1.data_type()).chain(hits.clone().map(|h| h.0.data_type()));
+        let field = batch.schema_ref().field_with_name(&column).ok();
+        let meta = stamp::tag(called.map(|r| &r.0).chain(hits.map(|h| &h.2)), field);
         let mut ty = DataType::Null;
-        for t in input.iter().map(|a| a.data_type()).chain(called).chain(hits) {
+        for t in input.iter().map(|a| a.data_type()).chain(types) {
             ty = schema::widen(&column, &ty, t)?;
         }
         let as_ty = |a: ArrayRef| match a.data_type() == &ty {
@@ -177,8 +179,7 @@ impl<'a> Column<'a> {
         let mut arrays = vec![input, new_null_array(&ty, 1)];
         let first = arrays.len();
         for r in &replies {
-            arrays
-                .push(r.as_ref().map_or_else(|_| Ok(new_null_array(&ty, 0)), |(_, a)| as_ty(Arc::clone(a)))?);
+            arrays.push(r.as_ref().map_or_else(|_| Ok(new_null_array(&ty, 0)), |(_, a)| as_ty(a.clone()))?);
         }
         let (mut at, mut computed, mut refs) = (vec![], vec![], BTreeMap::new());
         for (r, s) in sources.into_iter().enumerate() {

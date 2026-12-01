@@ -123,20 +123,16 @@ impl CellWriter {
         p.failed.extend(failed);
         p.bytes += values.get_array_memory_size();
         p.values.push(values);
-        match p.bytes >= FLUSH_BYTES {
-            true => self.flush(fragment).map(Some),
-            false => Ok(None),
-        }
+        let full = p.bytes >= FLUSH_BYTES;
+        full.then(|| self.flush(fragment)).transpose()
     }
 
     fn flush(&mut self, fragment: FileId) -> Result<CellRun> {
         let p = self.pending.remove(&fragment).expect("flushed fragments are pending");
         let (column, op_key) = (self.column.clone(), self.op_key);
         // Batches whose rows all failed hold nulls of type Null; they take the others' type.
-        let ty = p
-            .values
-            .iter()
-            .try_fold(DataType::Null, |t, v| crate::schema::widen(&column, &t, v.data_type()))?;
+        let widen = |t: DataType, v: &ArrayRef| crate::schema::widen(&column, &t, v.data_type());
+        let ty = p.values.iter().try_fold(DataType::Null, widen)?;
         let values =
             p.values.iter().map(|v| crate::schema::cast(&column, v, &ty)).collect::<Result<Vec<_>>>()?;
         let values = concat(&values.iter().map(|v| v.as_ref()).collect::<Vec<_>>())?;
