@@ -38,7 +38,8 @@ def following(p, views: int):
 
 
 def append(p, before: int) -> None:
-    p.table("t").append([{"id": f"f{next(N)}", "x": 1}])
+    i = next(N)
+    p.table("t").append([{"id": f"f{i}", "x": i}])  # a new x: `f` runs (an x seen before is a hit)
     wait_until(lambda: done(LIVE["job"]) > before, deadline=20)
 
 

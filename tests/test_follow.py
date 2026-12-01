@@ -60,6 +60,16 @@ def test_follow_reads_listed_and_unlisted_editable_tables_live(p, follows):
     assert rows(p, "SELECT count(*) AS n FROM fg.jobs") == [{"n": 1}]
 
 
+def test_a_follow_run_of_an_up_to_date_column_stays_live(p, follows):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    assert p.run(t.y).wait(60).status == "succeeded"
+    job = follows(t.y)  # every cell is a hit: the job still follows `t`
+    t.append([{"id": "b", "x": 5}])
+    wait_until(lambda: rows(p, "SELECT y FROM t ORDER BY _id") == [{"y": 2}, {"y": 10}], ROUND)
+    assert job.status == "running"
+
+
 def test_follow_derived_rows_follow_deletes(p, follows):
     t = p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
     t["y"] = fg.op(double)(t.x)

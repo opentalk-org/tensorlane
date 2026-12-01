@@ -386,6 +386,9 @@ impl crate::Shared {
         heads: &[(String, TableId, Option<u64>)],
         run: &RunOptions,
     ) -> Result<bool> {
+        if run.follow {
+            return Ok(false); // it follows its inputs until cancelled, however current they are now
+        }
         if unchanged(&self.catalog, plan, (t, names), run).await? {
             return Ok(true);
         }

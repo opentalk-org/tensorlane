@@ -23,11 +23,16 @@ def g(y: int) -> int:
     return y * 2
 
 
+def cells(row: str) -> list[str]:
+    """Row `row`'s cells in requests.md."""
+    doc = (Path(__file__).parents[2] / "docs/requests.md").read_text()
+    return re.search(rf"^\| `{re.escape(row)}` \|(.*)$", doc, re.MULTILINE).group(1).split("|")
+
+
 def targets(row: str) -> tuple[float, float]:
     """Row `row`'s RTT target, and its plain script's RTTs."""
-    doc = (Path(__file__).parents[2] / "docs/requests.md").read_text()
-    cells = re.search(rf"^\| `{re.escape(row)}` \|(.*)$", doc, re.MULTILINE).group(1).split("|")
-    return float(cells[3].split("/")[1].split()[0]), float(cells[0].split("·")[1])
+    c = cells(row)
+    return float(c[3].split("/")[1].split()[0]), float(c[0].split("·")[1])
 
 
 def append(p, id_: str) -> str:
@@ -64,8 +69,12 @@ CASES = {  # row: (setup(p) -> state, action(p, state))
 
 
 def round_trips(row: str, case, proxy, monkeypatch, tmp_path, plain=ROWS, check: str = "", **notes) -> None:
-    """Records `row.local`'s RTTs (0 with the error when the case raises), then holds them to the doc."""
+    """Records `row.local`'s RTTs (0 with the error when the case raises), then holds them to the doc.
+    A `+ interval` row (a live job never ends, so its rounds commit at the interval) runs at 20 ms,
+    which `rtts` cancels with the rest of the compute."""
     s3_env(monkeypatch, proxy, tmp_path)
+    if "interval" in cells(f"{row}.local")[3]:
+        monkeypatch.setenv("FG_COMMIT_INTERVAL_MS", "20")
     proxy.delay, bucket = 0.0, uuid.uuid4().hex[:12]
     client(proxy).create_bucket(Bucket=bucket)
     (setup, act), state, (want, doc) = case, {}, targets(f"{row}.local")

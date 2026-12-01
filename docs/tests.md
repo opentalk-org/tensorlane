@@ -1019,8 +1019,9 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 
 ### MVP 4 · Integration, Python — 1,020 lines, 42 tests
 
-`tests/test_follow.py` — **206 lines**
+`tests/test_follow.py` — **216 lines**
 - `follow_reads_listed_and_unlisted_editable_tables_live` — appends reach outputs without a new job.
+- `a_follow_run_of_an_up_to_date_column_stays_live` — `follow=True` over a column whose every cell is a hit still runs, and computes a row appended after it starts (streaming.md: until cancellation).
 - `follow_derived_rows_follow_deletes` — and so does a view whose `_id` is an expression.
 - `follow_update_replaces_a_row_of_a_view_filtered_on_a_computed_column` — an update reaches a view over the job's own column as one replaced row; the job keeps running.
 - `follow_restarts_from_the_link_before_an_edited_row` — the stream's output equals a fresh run.
@@ -1338,7 +1339,7 @@ Per [benchmarks.md](benchmarks.md) and [requests.md](requests.md). Each check me
 - `link_reaches_line_rate_at_150ms` — TCP+TLS Link at 0% and 1% netem loss reaches ≥ 80% of raw TCP and of the old `Pipe` figure (risk 2): a cluster client's read of 64 MiB against raw TCP of the same bytes on one connection and on 16 (the old `Pipe` striped a bulk read, one connection per 3 MiB of its window).
 - `shared_memory_link_reaches_memcpy_floor` — unix+memfd moves Arrow batches at ≥ 80% of memcpy.
 
-`benches/speed/test_rtt.py` — **91 lines** (MVP 2)
+`benches/speed/test_rtt.py` — **100 lines** (MVP 2)
 - `round_trips_match_requests_md` — one case per requests.md row shipped by MVP 2, in both modes, including `node.loss` (the consumer's return to the live tail). Each case asserts the measured RTTs are ≤ the row's target + 0.5. Next to them it records the `baselines.py` RTTs and requests for the same row.
 
 `benches/speed/baselines.py` — **70 lines** (MVP 2)
@@ -1355,7 +1356,7 @@ Per [benchmarks.md](benchmarks.md) and [requests.md](requests.md). Each check me
 - `ordered_merge_under_skew` — reorder-buffer spill under skewed leases; `Advanced` marks flow at least once per commit interval (risk 3).
 - `cell_run_overlay_read_cost` — newest-per-offset across 8 runs against a single-file take (risk 4).
 
-`benches/speed/test_actor_follow.py` — **68 lines** (MVP 4)
+`benches/speed/test_actor_follow.py` — **69 lines** (MVP 4)
 - `round_trips_of_live_paths` — `round_trips_match_requests_md` over `follow.*` and `actor.*`: an actor call pipelines 64 calls at one RTT each; a checkpoint reply is risk 9; an append reaches a derived row.
 
 `benches/speed/test_ops_overhead.py` — **156 lines** (MVP 5)
