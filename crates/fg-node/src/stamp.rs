@@ -137,7 +137,7 @@ fn arg(name: &str, p: &Param, batch: &RecordBatch, rows: &UInt32Array) -> Result
 }
 
 /// A constant's one-row column from the codec's IPC encoding, in hex (K11).
-fn constant(hex: &str) -> std::result::Result<(Meta, ArrayRef), String> {
+pub(crate) fn constant(hex: &str) -> std::result::Result<(Meta, ArrayRef), String> {
     let digit = |c: u8| (c as char).to_digit(16).ok_or("not hex");
     let pairs = hex.as_bytes().chunks(2);
     let byte = |p: &[u8]| Ok((digit(p[0])? * 16 + digit(*p.get(1).ok_or("odd hex")?)?) as u8);

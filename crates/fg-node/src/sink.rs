@@ -19,10 +19,10 @@ use tokio::sync::mpsc;
 /// Where drivers put what they produce: files and records go into the next part, rows downstream.
 pub(crate) struct Sink {
     pub(crate) store: Store,
-    /// The publisher of the table the current driver writes; `others` publish the lease's other
-    /// tables. Rows of a table another driver of the lease reads (`internal`) go to it (`routed`).
+    /// The publisher of the table the current driver writes; its siblings publish the lease's
+    /// other tables. Rows of a table another driver of the lease reads (`internal`) go to it
+    /// (`routed`).
     pub(super) publisher: Publisher,
-    pub(super) others: Vec<Publisher>,
     pub(super) internal: BTreeSet<TableId>,
     pub(super) routed: VecDeque<Event>,
     /// The followers' edge of the lease's table.
@@ -45,23 +45,27 @@ impl Sink {
         interval: Duration,
     ) -> Sink {
         let tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-        let (others, internal, routed, out) =
-            (vec![], BTreeSet::new(), VecDeque::new(), (publisher.table(), out));
+        let (internal, routed, out) = (BTreeSet::new(), VecDeque::new(), (publisher.table(), out));
         let (fragments, starting, puts) = (None, None, Default::default());
-        Sink { store, publisher, others, internal, routed, out, tick, fragments, starting, puts }
+        Sink { store, publisher, internal, routed, out, tick, fragments, starting, puts }
     }
 
     /// The lease also writes the tables of `others`; `internal` are those its drivers read.
     pub(crate) fn tables(&mut self, others: Vec<Publisher>, internal: BTreeSet<TableId>) {
-        (self.others, self.internal) = (others, internal);
+        (self.publisher.siblings, self.internal) = (others, internal);
     }
 
     /// Sends what follows to the publisher of `table` (the lease's table when `None`).
     pub(super) fn target(&mut self, table: Option<TableId>) {
-        let Some(t) = table.filter(|t| *t != self.publisher.table()) else { return };
-        if let Some(other) = self.others.iter_mut().find(|p| p.table() == t) {
+        let t = table.unwrap_or(self.out.0);
+        if t == self.publisher.table() {
+            return;
+        }
+        let mut siblings = std::mem::take(&mut self.publisher.siblings);
+        if let Some(other) = siblings.iter_mut().find(|p| p.table() == t) {
             std::mem::swap(&mut self.publisher, other);
         }
+        self.publisher.siblings = siblings;
     }
 
     /// Writes `batch` (`_id`, `_pos`, …) as a fragment of the next part.
@@ -114,6 +118,11 @@ impl Sink {
         self.publisher.parent(r)
     }
 
+    /// Input fragments a 1→N op expanded whole (`Part::expanded`).
+    pub(crate) fn expanded(&mut self, e: fg_model::part::Expanded) {
+        self.publisher.expanded(e)
+    }
+
     pub(crate) fn value(&mut self, r: ValueRecord) {
         self.publisher.value(r)
     }
@@ -150,33 +159,46 @@ impl Sink {
         self.tick.tick().await;
     }
 
-    /// Publishes the next part: always for `Now`, when it holds anything for `Interval`. A lease
-    /// writing several tables publishes one part per table, each depending on the files of the
-    /// others, so the round commits them together (`commit::closure` keeps cycles).
+    /// Publishes the next part of each table: always for `Now`, when it holds anything for
+    /// `Interval`.
     pub(crate) async fn publish(&mut self, round: Round) -> Result<()> {
-        let mut all: Vec<&mut Publisher> =
-            std::iter::once(&mut self.publisher).chain(&mut self.others).collect();
-        for p in all.iter_mut() {
+        self.publisher.write_errors(&self.store).await?;
+        for p in &mut self.publisher.siblings {
             p.write_errors(&self.store).await?;
         }
-        let busy: Vec<bool> = all.iter().map(|p| round == Round::Now || !p.is_idle()).collect();
-        let provides: Vec<Vec<FileId>> = all.iter().map(|p| p.provides()).collect();
-        for (i, p) in all.iter_mut().enumerate().filter(|(i, _)| busy[*i]) {
-            let siblings = provides.iter().enumerate().filter(|(j, _)| *j != i && busy[*j]);
-            p.read(&siblings.flat_map(|(_, f)| f.clone()).collect::<Vec<_>>());
-            p.publish(round).await?;
-        }
-        Ok(())
+        self.publisher.publish_all(round).await
     }
 
     /// Waits until every part sent is committed; returns each table's last seq (`Ended.last`).
     pub(crate) async fn settle_all(&mut self) -> Result<Vec<(TableId, u64)>> {
         let mut last = vec![];
-        for p in std::iter::once(&mut self.publisher).chain(&mut self.others) {
+        self.publisher.settled().await?;
+        last.push((self.publisher.table(), self.publisher.seq()));
+        for p in &mut self.publisher.siblings {
             p.settled().await?;
             last.push((p.table(), p.seq()));
         }
         last.sort();
         Ok(last)
+    }
+}
+
+impl Publisher {
+    /// Publishes the next part, and its siblings' when the lease writes several tables: each
+    /// depends on the files of the others, so the round commits them together (`commit::closure`
+    /// keeps cycles). A part that waits for room publishes them all, so none waits on a sibling.
+    pub(crate) async fn publish_all(&mut self, round: Round) -> Result<()> {
+        let mut siblings = std::mem::take(&mut self.siblings);
+        let mut all: Vec<&mut Publisher> = std::iter::once(&mut *self).chain(&mut siblings).collect();
+        let busy: Vec<bool> = all.iter().map(|p| round == Round::Now || !p.is_idle()).collect();
+        let provides: Vec<Vec<FileId>> = all.iter().map(|p| p.provides()).collect();
+        let mut done = Ok(());
+        for (i, p) in all.iter_mut().enumerate().filter(|(i, _)| busy[*i]) {
+            let others = provides.iter().enumerate().filter(|(j, _)| *j != i && busy[*j]);
+            p.read(&others.flat_map(|(_, f)| f.clone()).collect::<Vec<_>>());
+            done = done.and(p.publish(round).await.map(drop));
+        }
+        self.siblings = siblings;
+        done
     }
 }

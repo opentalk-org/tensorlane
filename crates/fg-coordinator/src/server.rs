@@ -106,7 +106,7 @@ async fn rpc(s: &Arc<Shared>, stream: Stream) {
     if let Some(query) = crate::control::query_of(&rpc) {
         return serve_query(s, &stream, query).await;
     }
-    let answer: futures::future::BoxFuture<_> = Box::pin(crate::control::control(s, rpc, rows));
+    let answer: futures::future::BoxFuture<_> = Box::pin(crate::system::control(s, rpc, rows));
     let answer = answer.await;
     let sent = async {
         match answer {
@@ -248,6 +248,7 @@ async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
                 if let Some(n) = s.fleet.lock().unwrap().nodes.get_mut(&node) {
                     (n.hello, n.listed) = (Some(h), true);
                 }
+                s.hellos.notify_waiters();
                 let ms = |d: std::time::Duration| d.as_millis() as u64;
                 let welcome = Welcome {
                     node: name,
@@ -325,6 +326,9 @@ async fn publish(s: &Arc<Shared>, id: (GenId, TableId), stream: Stream) {
             Some((Err(e), _)) => Err(e.to_string()),
         };
         let answer = pending.and_then(|p| s.publish(p).map_err(|r| r.to_string()));
+        if let Err(w) = &answer {
+            eprintln!("DBGR publish {w}");
+        }
         let sent = match answer {
             Ok(Answer::Queued) => Ok(()),
             Ok(Answer::Committed(seq)) => stream.send(Msg::Ack { seq, ids: 0..0, blocks: 0..0 }).await,

@@ -135,7 +135,7 @@ def test_cancelled_job_never_runs_again_when_its_node_returns(p, cluster, tmp_pa
     t = p.table("t", numbers(200))
     t["y"] = fg.op(logged)(t.x, str(log))
     job = p.run(t.y)
-    node = wait_until(lambda: holder(p), deadline=30)
+    node = wait_until(lambda: log.exists() and holder(p), deadline=30)  # computing
     cluster.signal(node, signal.SIGSTOP)
     job.cancel()
     assert job.wait(30).status == "cancelled"
@@ -180,10 +180,10 @@ def test_catalog_sql_needs_no_node(p, cluster):
 
 def test_two_projects_share_one_cluster_and_each_sees_only_its_own(p, cluster):
     other = cluster.project("other")
-    p.table("t", [{"id": "a", "x": 1}])
+    t = p.table("t", [{"id": "a", "x": 1}])
     other.table("t", [{"id": "b", "x": 2}, {"id": "c", "x": 3}])
-    p.table("t")["y"] = fg.op(host)(p.table("t").x)
-    assert p.run(p.table("t").y).wait(30).status == "succeeded"
+    t["y"] = fg.op(host)(t.x)
+    assert p.run(t.y).wait(30).status == "succeeded"
     assert rows(p, "SELECT x FROM t") == [{"x": 1}]
     assert rows(other, "SELECT x FROM t ORDER BY x") == [{"x": 2}, {"x": 3}]
     assert rows(other, "SELECT count(*) AS n FROM fg.jobs") == [{"n": 0}], "p's job is not other's"

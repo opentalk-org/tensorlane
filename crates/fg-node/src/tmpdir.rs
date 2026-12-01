@@ -272,13 +272,11 @@ impl<'a> Slots<'a> {
         }
     }
 
-    /// The slots' worker processes, each with whether its calls still work.
-    pub(crate) fn into_workers(self) -> impl Iterator<Item = (Worker, bool)> {
-        let slots = self.slots.into_iter().map(|s| s.1.into_inner());
-        slots.filter_map(|s| {
-            let up = !s.lost.load(Relaxed);
-            Some((s.worker?, up))
-        })
+    /// Takes the worker processes out, each with whether its calls work; the slots stay down.
+    pub(crate) async fn release(&self) -> Vec<(Worker, bool)> {
+        let all = futures::future::join_all(self.slots.iter().map(|s| s.1.lock())).await;
+        let up = |s: &Slot| !s.lost.load(Relaxed);
+        all.into_iter().filter_map(|mut s| (s.down = true, s.worker.take().map(|w| (w, up(&s)))).1).collect()
     }
 }
 

@@ -151,12 +151,12 @@ pub(crate) async fn admit(
     s: &std::sync::Arc<crate::Shared>,
     link: &fg_link::Link,
     node: bool,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Option<fg_store::auth::Grant>, String> {
     let peer = link.peer();
     let tokens =
         s.catalog.rows::<fg_model::fleet::Token>(Default::default()).await.map_err(|e| e.to_string())?;
     if peer.addr.is_empty() || tokens.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let secret = peer.token.ok_or("this cluster needs a token: set FG_TOKEN")?;
     let id = fg_store::auth::token_id(&secret).ok_or("a token is <id>.<secret>")?;
@@ -164,7 +164,7 @@ pub(crate) async fn admit(
     let grant = fg_store::auth::open(row, &secret).map_err(|e| e.to_string())?;
     match node && grant.kind != fg_model::rpc::TokenKind::Node {
         true => Err(format!("token {id} is not a node token: a node joins with a node token")),
-        false => Ok(()),
+        false => Ok(Some(grant)),
     }
 }
 

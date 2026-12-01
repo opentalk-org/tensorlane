@@ -19,17 +19,15 @@
 
 use crate::Shared;
 use crate::jobs::ControlError;
-use arrow_array::RecordBatch;
-use arrow_array::cast::AsArray;
-use fg_model::fleet::Token;
-use fg_model::fleet::{Secret, StoreRow};
-use fg_model::ids::{JobId, TableId};
+use arrow_array::{Array, RecordBatch, cast::AsArray};
+use fg_model::fleet::{Secret, StoreRow, Token};
+use fg_model::ids::JobId;
 use fg_model::record::Query;
-use fg_model::rpc::StoreOptions;
-use fg_model::rpc::{Check, JobMeta, RunOptions, Slice, Submit, TokenKind, WorkerDef};
+use fg_model::rpc::{Check, JobMeta, RunOptions, Slice, StoreOptions, Submit, TokenKind, WorkerDef};
 use fg_model::{Error, Result};
 use fg_store::auth;
 use fg_store::seal::{seal, unseal};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Client blob locations kept in memory; a rerun's bundle is found without a store read.
@@ -154,6 +152,31 @@ impl Shared {
             }
         }
         Ok(())
+    }
+
+    /// `rows` with each blob cell (a `{hash, at}` column) that names no pack located among the
+    /// client packs, so a node reads it in one ranged GET.
+    pub(crate) async fn located(&self, rows: RecordBatch) -> Result<RecordBatch> {
+        let mut columns = rows.columns().to_vec();
+        for c in &mut columns {
+            let Some(s) = c.as_struct_opt().filter(|s| s.column_names() == ["hash", "at"]) else { continue };
+            let (hashes, ats) = (s.column(0).as_string::<i32>(), s.column(1).as_fixed_size_binary());
+            let mut at = arrow_array::builder::FixedSizeBinaryBuilder::with_capacity(s.len(), 16);
+            for i in 0..s.len() {
+                let found = match (ats.is_valid(i), hashes.is_valid(i)) {
+                    (true, _) => Some(ats.value(i).try_into().expect("16 bytes")),
+                    (false, true) => self.blob_at(hashes.value(i)).await?,
+                    (false, false) => None,
+                };
+                match found {
+                    Some(a) => at.append_value(a)?,
+                    None => at.append_null(),
+                }
+            }
+            let parts: Vec<arrow_array::ArrayRef> = vec![s.column(0).clone(), Arc::new(at.finish())];
+            *c = Arc::new(arrow_array::StructArray::try_new(s.fields().clone(), parts, s.nulls().cloned())?);
+        }
+        Ok(RecordBatch::try_new(rows.schema(), columns)?)
     }
 
     /// Where blob `hash` sits among the client packs (no table), newest first.

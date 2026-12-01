@@ -69,7 +69,14 @@ async fn ids_commit_out_of_numeric_order() -> fg_model::Result<()> {
     let late = e.fragment(t, 9, 2, &["c", "d"]).await;
     let (early, tail) = (e.fragment(t, 5, 1, &["a", "b"]).await, late.tail.clone());
     e.commit(vec![(t, vec![late])]).await?;
+    let first = e.catalog.head(t).await?.unwrap();
     e.commit(vec![(t, vec![early])]).await?;
+    e.s.faults.take_requests();
+    let at_first: Vec<RecordBatch> =
+        tables::scan_after(&e.store, t, first, None, &["_id"]).await?.try_collect().await?;
+    assert_eq!(text(&at_first), ["c", "d"]);
+    let opened = e.s.faults.take_requests().into_iter().filter(|r| r.path.contains("_versions")).count();
+    assert_eq!(opened, 0, "the head before the last commit is still in memory");
     assert_eq!(e.lance(t).await.0, [5, 9], "Lance lists fragments by id");
     let scan = tables::scan(&e.store, &e.catalog, t).await?;
     let batches: Vec<RecordBatch> = scan.try_collect().await?;

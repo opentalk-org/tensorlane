@@ -167,7 +167,11 @@ impl Watch {
     /// The events of the commits `n` names, per watched input.
     pub(crate) async fn edits(&mut self, n: &Notice) -> Result<Vec<Event>> {
         let mut out = vec![];
-        eprintln!("DBGW notice {:?} tables {:?}", n.lance, self.tables.iter().map(|t| (t.0, t.1, t.2)).collect::<Vec<_>>());
+        eprintln!(
+            "DBGW notice {:?} tables {:?}",
+            n.lance,
+            self.tables.iter().map(|t| (t.0, t.1, t.2)).collect::<Vec<_>>()
+        );
         for (table, read, weighted, columns) in &mut self.tables {
             let t = *table;
             let Some(&(_, new)) = n.lance.iter().find(|l| l.0 == t && l.1 > *read) else { continue };

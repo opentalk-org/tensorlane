@@ -335,3 +335,15 @@ async fn a_failed_id_refill_is_asked_again_on_the_next_ack() {
     let ids = c.0.refill(w.generation).await;
     assert_eq!(ids.end - ids.start, 32, "the next ack gets the block it asked for: {ids:?}");
 }
+
+#[tokio::test]
+async fn a_lease_reads_its_table_at_the_version_that_recorded_its_new_recipe() {
+    let (c, _store) = coordinator().await;
+    let job = run(&c).await;
+    let t = c.0.catalog.tables().await.unwrap().into_iter().find(|x| x.name == "t").unwrap().id;
+    let head = c.0.catalog.head(t).await.unwrap();
+    let fleet = c.0.fleet.lock().unwrap();
+    let lease = fleet.waiting.iter().flatten().find(|l| l.job == job).expect("a lease");
+    let read = lease.heads.iter().find(|h| h.0 == "t").map(|h| h.2);
+    assert_eq!(read, Some(head), "the store holds that manifest, so the node opens it with no request");
+}

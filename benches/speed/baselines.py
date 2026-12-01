@@ -14,8 +14,10 @@ class Plain:
 
     def __init__(self, s3, bucket: str, path: str):
         self.s3, self.bucket, self.db, self.n = s3, bucket, sqlite3.connect(path), 0
-        self.db.executescript("CREATE TABLE IF NOT EXISTS ids (id TEXT PRIMARY KEY, file TEXT);"
-                              "CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, file TEXT);")
+        self.db.executescript(
+            "CREATE TABLE IF NOT EXISTS ids (id TEXT PRIMARY KEY, file TEXT);"
+            "CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, file TEXT);"
+        )
         self.put("t", pa.table({"id": [f"k{i}" for i in range(100)], "x": list(range(100))}))
 
     def put(self, name: str, t: pa.Table) -> str:

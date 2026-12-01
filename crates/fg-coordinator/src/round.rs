@@ -161,7 +161,9 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     let n = s.started.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let taken = take(s);
     if taken.is_empty() {
-        s.end_drained().await;
+        // A table whose lease ended may now be compacted.
+        let ended = s.end_drained().await;
+        s.maintain(ended).await;
         return s.relet_ready(n).await;
     }
     let settle: Vec<StreamId> = taken.iter().map(|(id, _)| *id).collect();
@@ -223,9 +225,9 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     }
     match result {
         Ok(heads) => {
-            let advanced = heads.keys().copied().collect();
-            committed(s, &kept, &jobs, heads).await;
-            s.maintain(advanced).await;
+            let advanced: BTreeSet<TableId> = heads.keys().copied().collect();
+            let ended = committed(s, &kept, &jobs, heads).await;
+            s.maintain(advanced.into_iter().chain(ended).collect()).await;
             // Streams skipped while their tables were in flight, and deferred parts, get the next round.
             if s.intake.lock().unwrap().streams().next().is_some() {
                 s.kick(crate::round::Trigger::Now);
@@ -246,6 +248,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         }
         // Store faults were retried below; what reaches here is permanent.
         Err(e) => {
+            eprintln!("DBGR round {e}");
             let failed: BTreeSet<JobId> = kept.iter().map(|(id, _)| jobs[id]).collect();
             for job in failed {
                 s.fail(job, format!("commit: {e}")).await;
@@ -333,11 +336,16 @@ async fn commit_parts(
             record.links.extend(links);
         }
     }
+    // What 1→N ops expanded whole: coverage of their inputs, recorded once their children commit.
+    let expanded = kept.iter().flat_map(|(_, ps)| ps.iter().flat_map(|p| &p.part.expanded));
+    let coverage: Vec<fg_model::record::Coverage> = expanded.flat_map(crate::options::expanded).collect();
     if changes.is_empty() && record.packs.is_empty() && record.chains.is_empty() && record.links.is_empty() {
+        s.catalog.put(&coverage).await?;
         return Ok(BTreeMap::new());
     }
     let _guards = s.locks.lock(tables.iter().copied().filter(|t| !held.contains(t))).await;
     let round = commit_round(&s.store, &s.catalog, &s.blocks, &changes, record).await?;
+    s.catalog.put(&coverage).await?;
     s.round.fetch_max(round, std::sync::atomic::Ordering::Relaxed);
     let mut heads = BTreeMap::new();
     for t in tables {
@@ -353,7 +361,7 @@ async fn committed(
     kept: &[(StreamId, Vec<Pending>)],
     jobs: &HashMap<StreamId, JobId>,
     heads: BTreeMap<TableId, u64>,
-) {
+) -> BTreeSet<TableId> {
     let mut acks = vec![];
     let mut streams = vec![];
     {
@@ -383,7 +391,7 @@ async fn committed(
         s.ack(g, t, ack.seq, ids).await;
     }
     s.notify_round(heads, streams.into_iter().flatten().collect()).await;
-    s.end_drained().await;
+    s.end_drained().await
 }
 
 #[cfg(test)]

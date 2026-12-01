@@ -38,8 +38,10 @@ def objects(s3, bucket: str) -> list[str]:
     return re.findall(r"<Key>([^<]+)</Key>", body)
 
 
-def calls(p, op: str) -> int:
-    return p.sql("SELECT count(*) AS n FROM fg.calls WHERE op = ?", [op]).to_pylist()[0]["n"]
+def stamp(x: int) -> int:
+    import time
+
+    return time.time_ns()  # a recomputed cell gets a new value
 
 
 def test_table_in_another_store_keeps_its_rows_cache_and_files_there(s3, tmp_path):
@@ -61,7 +63,7 @@ def test_moving_a_table_keeps_results_versions_and_cache(s3, tmp_path):
     t["d"] = fg.op(double)(t.x)
     assert p.run(t.d).wait(60).status == "succeeded"
     versions = p.sql("SELECT version FROM fg.versions WHERE table_name = 't'").to_pylist()
-    t = p.table("t", store=s3.bucket("moved-to") + "/root")
+    p.table("t", store=s3.bucket("moved-to") + "/root")  # the handle `t` keeps its column definitions
     assert p.sql("SELECT _id, d FROM t ORDER BY _pos").to_pylist() == [
         {"_id": "a", "d": 6},
         {"_id": "b", "d": 8},
@@ -71,8 +73,14 @@ def test_moving_a_table_keeps_results_versions_and_cache(s3, tmp_path):
         == versions
     )
     assert p.run(t.d).wait(60).status == "succeeded"
-    assert calls(p, "double") == 2, "the moved cells still hit"
+    t["s"] = fg.op(stamp)(t.x)
+    assert p.run(t.s).wait(60).status == "succeeded"
+    stamps = p.sql("SELECT s FROM t ORDER BY _pos").to_pylist()
     assert any("/data/" in k for k in objects(s3, "moved-to"))
+    p.table("t", store=str(tmp_path / "again"))
+    assert not objects(s3, "moved-to"), "a move leaves no copy behind"
+    assert p.run(t.s).wait(60).status == "succeeded"
+    assert p.sql("SELECT s FROM t ORDER BY _pos").to_pylist() == stamps, "the moved cells still hit"
     # Moving while a job writes the table is refused.
     t["e"] = fg.op(slow_double)(t.x)
     job = p.run(t.e)

@@ -194,7 +194,9 @@ impl ViewDriver {
         let msgs = match ev.msg {
             Msg::Rows { file, .. } => {
                 sink.read(&[file]);
-                self.view.event(k, ev.msg).await?
+                let r = self.view.event(k, ev.msg).await;
+                eprintln!("DBGV {r:?}");
+                r?
             }
             Msg::Void(ranges) if ranges.is_empty() => vec![],
             Msg::Void(_) => return Err(df("a void of a view's input must carry the old rows (−1 rows)")),
@@ -203,7 +205,9 @@ impl ViewDriver {
         for m in msgs {
             let m = match m {
                 Msg::Rows { batch, file } => {
-                    Msg::Rows { file: self.store(&batch, sink).await?.unwrap_or(file), batch }
+                    let st = self.store(&batch, sink).await;
+                    eprintln!("DBGS {st:?}");
+                    Msg::Rows { file: st?.unwrap_or(file), batch }
                 }
                 m => m,
             };

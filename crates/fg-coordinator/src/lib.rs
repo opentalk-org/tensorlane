@@ -101,6 +101,8 @@ pub(crate) struct Shared {
     facts: facts::HeadCache,
     asked: Mutex<Option<Trigger>>,
     wake: Arc<Notify>,
+    /// Woken when a node says hello.
+    hellos: Notify,
     closed: AtomicBool,
     /// Rounds started, for relets.
     started: AtomicU64,
@@ -144,6 +146,7 @@ impl Coordinator {
             facts: facts::HeadCache::default(),
             asked: Mutex::default(),
             wake: Arc::default(),
+            hellos: Notify::new(),
             closed: AtomicBool::new(false),
             started: AtomicU64::new(0),
             round: AtomicU64::new(0),
@@ -158,7 +161,7 @@ impl Coordinator {
 
     /// The one control handler: a client request and the rows that came with it.
     pub async fn control(&self, rpc: Rpc, rows: Vec<RecordBatch>) -> Result<ControlAnswer, ControlError> {
-        control::control(&self.0, rpc, rows).await
+        system::control(&self.0, rpc, rows).await
     }
 
     /// The job's terminal state: from memory while this coordinator holds it, else the catalog.
@@ -171,15 +174,28 @@ impl Coordinator {
         server::serve_client(&self.0, link).await
     }
 
-    /// A TCP link's token check against this coordinator's tokens (`preflight::admit`); a
-    /// refused link has every stream answered with why.
-    pub async fn admit(&self, link: &fg_link::Link, node: bool) -> std::result::Result<(), String> {
+    /// A TCP link's token check against this coordinator's tokens (`preflight::admit`): its
+    /// grant, `None` when the cluster has no tokens or the link is local. A refused link has every
+    /// stream answered with why (`refuse`).
+    pub async fn admit(
+        &self,
+        link: &fg_link::Link,
+        node: bool,
+    ) -> std::result::Result<Option<fg_store::auth::Grant>, String> {
         preflight::admit(&self.0, link, node).await
     }
 
-    /// The nodes that have said hello.
-    pub fn nodes(&self) -> usize {
-        self.0.fleet.lock().unwrap().capacities().len()
+    /// Waits until `n` nodes have said hello, or `deadline`.
+    pub async fn hellos(&self, n: usize, deadline: tokio::time::Instant) {
+        loop {
+            let hello = self.0.hellos.notified();
+            if self.0.fleet.lock().unwrap().capacities().len() >= n {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, hello).await.is_err() {
+                return;
+            }
+        }
     }
 
     pub async fn refuse(link: &fg_link::Link, why: &str) -> Result<()> {
@@ -308,10 +324,13 @@ impl Shared {
         }
     }
 
-    /// Ends every job whose generations have all committed their last parts.
-    pub(crate) async fn end_drained(&self) {
+    /// Ends every job whose generations have all committed their last parts; returns the tables
+    /// whose leases it released.
+    pub(crate) async fn end_drained(&self) -> std::collections::BTreeSet<TableId> {
         let drained = self.intake.lock().unwrap().drained();
-        for (g, job) in drained {
+        let mut tables = std::collections::BTreeSet::new();
+        for (g, job, published) in drained {
+            tables.extend(published);
             self.release(g).await;
             let counts = {
                 let mut runs = self.runs.lock().unwrap();
@@ -323,6 +342,7 @@ impl Shared {
                 self.finish(job, Event::End(counts)).await;
             }
         }
+        tables
     }
 
     /// Table `name` in the store at `location` (`store=`), created as editable when missing: a

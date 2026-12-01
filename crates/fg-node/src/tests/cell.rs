@@ -4,9 +4,9 @@ use arrow_array::{ArrayRef, Int64Array, StringArray, UInt64Array, cast::AsArray,
 use fg_link::Faults;
 use fg_logic::ir::OpSpec;
 use fg_model::formats::CellRun;
-use fg_model::ids::{Pos, RowAddr};
+use fg_model::ids::{FileId, Pos, RowAddr};
 use fg_model::record::Coverage;
-use fg_store::cellrun_io::{self, CellWriter};
+use fg_store::cellrun_io::{self, CellWriter, Ref};
 
 /// Rows `(fragment, offset, x)` with `_id` `r<x>` and `_pos` `[x]`, and the stage `y = double(x)` under `Key([7; 16])`.
 pub(crate) fn rows(rows: &[(u64, u32, i64)]) -> (Stage, RecordBatch) {

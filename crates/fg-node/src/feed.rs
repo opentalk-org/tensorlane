@@ -133,7 +133,8 @@ pub(crate) fn expansion(lease: &Lease, ir: &LeaseIr) -> Result<Option<Spec>> {
         let (op, params) = (op.clone(), params.clone().into_iter().collect());
         let (constants, id_field) = (constants.0.to_vec(), id_field.clone());
         let rank = fg_logic::loops::writer_of(&ir.graph, name).and_then(|w| w.1);
-        return Ok(Some(Spec { op, params, constants, id_field, over, rank }));
+        let name = if let Name::Rows(n) = name { n.clone() } else { String::new() };
+        return Ok(Some(Spec { name, op, params, constants, id_field, over, rank }));
     }
     Ok(None)
 }
@@ -179,11 +180,11 @@ fn inputs(drivers: &[Box<dyn Driver>]) -> Vec<Input> {
     let mut inputs: Vec<Input> = vec![];
     // A table a driver writes reaches the lease's drivers that write too from the engine (a loop).
     let writes: BTreeSet<TableId> = drivers.iter().filter_map(|d| d.writes()).collect();
-    let fed = |d: &Box<dyn Driver>| {
+    let fed = |d: &dyn Driver| {
         let own = d.writes().is_some();
         d.inputs().into_iter().filter(|s| !own || !writes.contains(&s.table)).collect::<Vec<_>>()
     };
-    for spec in drivers.iter().flat_map(fed) {
+    for spec in drivers.iter().flat_map(|d| fed(d.as_ref())) {
         let at = inputs.iter().position(|i| i.table == spec.table);
         let Some(i) = at.map(|i| &mut inputs[i]) else {
             inputs.push(Input { table: spec.table, ordered: spec.ordered, columns: listed(&spec) });

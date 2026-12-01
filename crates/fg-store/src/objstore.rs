@@ -70,9 +70,9 @@ pub async fn retry<T, F: Future<Output = Result<T>>>(b: &Backoff, mut f: impl Fn
 pub struct Store {
     /// Key-map footers of the runs probed so far, by path: the fence keys stay in memory.
     pub(crate) footers: Arc<Mutex<HashMap<String, Arc<Footer>>>>,
-    /// Each table's head manifest as last committed or read here, so a commit builds on it
-    /// without reading it back.
-    heads: Arc<Mutex<HashMap<TableId, Arc<Manifest>>>>,
+    /// Each table's head manifest as last committed here and the one before it, so a commit builds
+    /// on the head and a lease planned just before it reads its version, neither read back.
+    heads: Arc<Mutex<HashMap<TableId, [Option<Arc<Manifest>>; 2]>>>,
     /// Committed cell runs read here, decoded.
     pub(crate) runs: Arc<Memo<Arc<CellRun>>>,
     pub(crate) inner: Arc<dyn ObjectStore>,
@@ -144,14 +144,17 @@ impl Store {
     pub(crate) async fn dataset(&self, t: TableId, version: u64) -> Result<Dataset> {
         let mut url = self.url.clone();
         url.set_path(&self.table_path(t));
-        let known = self.heads.lock().unwrap().get(&t).filter(|m| m.version == version).cloned();
-        crate::lancefile::dataset(self, url, &self.session, version, known).await
+        crate::lancefile::dataset(self, url, &self.session, version, self.known(t, version)).await
+    }
+
+    fn known(&self, t: TableId, version: u64) -> Option<Arc<Manifest>> {
+        let heads = self.heads.lock().unwrap();
+        heads.get(&t)?.iter().flatten().find(|m| m.version == version).cloned()
     }
 
     /// The manifest of `t` at `version`: the one this store last committed, or read once.
     pub(crate) async fn manifest(&self, t: TableId, version: u64) -> Result<Arc<Manifest>> {
-        let known = self.heads.lock().unwrap().get(&t).filter(|m| m.version == version).cloned();
-        match known {
+        match self.known(t, version) {
             Some(m) => Ok(m),
             None => Ok(self.dataset(t, version).await?.manifest.clone()),
         }
@@ -159,7 +162,9 @@ impl Store {
 
     /// `m` is the head of `t` now.
     pub(crate) fn committed(&self, t: TableId, m: Arc<Manifest>) {
-        self.heads.lock().unwrap().insert(t, m);
+        let mut heads = self.heads.lock().unwrap();
+        let [head, before] = heads.entry(t).or_default();
+        *before = head.replace(m);
     }
 
     pub async fn put(&self, path: &Path, bytes: Bytes) -> Result<()> {

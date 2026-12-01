@@ -263,6 +263,10 @@ pub async fn lease_state(
             let writes: BTreeSet<&str> = columns.iter().map(|c| c.0.as_str()).collect();
             let coverage = catalog.coverage(table).await?.into_iter();
             state.coverage = coverage.filter(|c| writes.contains(c.column_name.as_str())).collect();
+        } else {
+            // What 1→N ops expanded of an input, under their derived Rows names (`Part::expanded`).
+            let expanded = catalog.coverage(*t).await?.into_iter().filter(|c| c.column_name.starts_with('_'));
+            state.coverage.extend(expanded);
         }
         state.files.extend(files);
         state.recipes.extend(catalog.recipes(*t).await?);

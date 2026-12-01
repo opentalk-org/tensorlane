@@ -5,6 +5,7 @@
 //! `compact <table>`: one `Work::System(Compact)` lease. It names no workers, so it takes no user
 //! capacity, and at most `SLOTS` system leases run per node, so it never waits for user work
 //! either. The round that commits its part retires the group's fragments and their cell runs.
+//! A table whose last compaction failed gets no other on its own, so none retries every round.
 //! `drop cache:<op>` retires that op's cell runs too, at a new version of each table holding them.
 
 use crate::intake::{Pending, StreamId};
@@ -15,6 +16,7 @@ use fg_model::ids::JobId;
 use fg_model::ids::{FileId, TableId};
 use fg_model::lease::{Lease, SystemOp, Work};
 use fg_model::record::{File, Job, JobState, Query, TableKind, VersionKind};
+use fg_model::rpc::Rpc;
 use fg_model::{Error, Result};
 use fg_store::catalog::{Advance, RoundRecord};
 use fg_store::{compact, index};
@@ -43,6 +45,16 @@ impl Shared {
         let files = self.catalog.files(t, head).await?;
         let free: Vec<File> = files.iter().filter(|f| !held.contains(&f.fragment)).cloned().collect();
         let Some(table) = self.catalog.tables().await?.into_iter().find(|x| x.id == t) else { return Ok(()) };
+        // A failed compaction is not tried again on its own: it stays failed in `fg.jobs`, once.
+        let q = fg_model::record::Query {
+            filter: Some("name = ?".into()),
+            binds: vec![format!("compact {}", table.name).into()],
+            order: Some("submitted DESC".into()),
+            limit: Some(1),
+        };
+        if self.catalog.rows::<Job>(q).await?.first().is_some_and(|j| j.status == JobState::Failed) {
+            return Ok(());
+        }
         let index: Vec<String> = serde_json::from_str(&table.index_cols).unwrap_or_default();
         let worth = |g: &Vec<FileId>| g.len() >= AT || g.len() == 1;
         let group = compact::plan(&free, 0).into_iter().find(worth);
@@ -263,6 +275,10 @@ impl Shared {
                 return Err(Error::Conflict(format!("running job {job} writes table {}", t.0)));
             }
             let _lock = self.locks.lock([t]).await;
+            // Coverage first: a failure between the two costs a recompute, never covered cells that are gone.
+            for column in files.iter().filter_map(|f| f.column_name.as_deref()).collect::<BTreeSet<_>>() {
+                self.catalog.drop_coverage(t, column).await?;
+            }
             let head =
                 self.catalog.head(t).await?.ok_or_else(|| Error::NotFound(format!("table {}", t.0)))?;
             let (from, to, kind) = (Some(head), head + 1, VersionKind::Edit);
@@ -279,13 +295,29 @@ impl Shared {
             }];
             let retired = files.iter().map(|f| (t, f.id)).collect();
             self.catalog.commit(&RoundRecord { advances, retired, ..RoundRecord::default() }).await?;
-            for column in files.iter().filter_map(|f| f.column_name.as_deref()).collect::<BTreeSet<_>>() {
-                self.catalog.drop_coverage(t, column).await?;
-            }
             self.edited(t).await;
         }
         Ok(fg_model::wire::Reply::Done)
     }
+}
+
+/// Serves a control request; an edit (define, append, update, delete) may leave its table worth
+/// compacting, as a round may.
+pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, rows: Vec<RecordBatch>) -> crate::control::Answer {
+    let edited = match &rpc {
+        Rpc::Define { table, .. } | Rpc::Update { table, .. } | Rpc::Delete { table, .. } => {
+            Some(table.clone())
+        }
+        Rpc::Append { table } if !rows.is_empty() => Some(table.clone()),
+        _ => None,
+    };
+    let answer = crate::control::control(s, rpc, rows).await;
+    if let Some(t) = edited.filter(|_| answer.is_ok()) {
+        if let Ok(Some(t)) = s.catalog.table_id(&t).await {
+            s.maintain([t].into()).await;
+        }
+    }
+    answer
 }
 
 /// The live fragments of `files` holding some `index` column with no index run for it. A
@@ -306,3 +338,7 @@ fn unindexed(files: &[File], index: &[String], stored: &BTreeSet<String>) -> Opt
     let out: Vec<FileId> = fragments.map(|f| f.id).collect();
     (!out.is_empty()).then_some(out)
 }
+
+#[cfg(test)]
+#[path = "tests/system.rs"]
+mod tests;

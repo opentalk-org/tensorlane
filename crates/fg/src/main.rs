@@ -219,7 +219,14 @@ async fn node(m: &ArgMatches) -> Result<()> {
     let store =
         std::env::var("FG_STORE").map_err(|_| Error::Invalid("FG_STORE names the node's store".into()))?;
     let dir = home().join(".cache").join("fieldgraph").join("node");
-    projects::node(addr, &store, dir, m.get_one::<String>("policy").cloned()).await
+    let policy = match m.get_one::<String>("policy") {
+        Some(f) => {
+            Some(std::fs::read_to_string(f).map_err(|e| Error::Invalid(format!("--policy {f}: {e}")))?)
+        }
+        None => None,
+    };
+    fg_node::Guard::node(policy.as_deref())?; // a bad policy fails before the node joins
+    projects::node(addr, &store, dir, policy).await
 }
 
 fn home() -> PathBuf {

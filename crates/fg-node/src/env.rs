@@ -45,12 +45,14 @@ impl EnvSpec {
     }
 }
 
-/// How one op's workers start: the interpreter (the launcher's when `None`), extra variables,
-/// the `memory=` limit the monitor enforces (0: none) and the worker definition's name.
+/// How one op's workers start: the interpreter (the launcher's when `None`), extra variables, the
+/// node's variables they do not inherit (`Guard::hidden`), the `memory=` limit the monitor
+/// enforces (0: none) and the worker definition's name.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub(crate) struct Launch {
     pub python: Option<PathBuf>,
     pub vars: Vec<(String, String)>,
+    pub hidden: Vec<String>,
     pub memory: u64,
     pub name: Option<String>,
 }
@@ -301,3 +303,77 @@ pub(crate) fn check() -> Vec<String> {
 #[cfg(test)]
 #[path = "tests/env.rs"]
 mod tests;
+
+/// What a node's workers may run and see.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Guard {
+    /// Workers inherit the node's environment: an embedded node runs in the user's own process.
+    #[default]
+    Inherit,
+    /// A cluster node: workers never see its store credentials (`CREDENTIALS`); under a policy
+    /// they run only its ops (`name` or `name@op_key`) and see only its variables beyond `BASE`.
+    Node { ops: Option<Vec<String>>, env: Option<Vec<String>> },
+}
+
+/// Variable prefixes a cluster node's workers never inherit.
+const CREDENTIALS: [&str; 7] = ["AWS_", "AZURE_", "GOOGLE_", "FG_STORE", "FG_TOKEN", "FG_SEAL_KEY", "FG_CA"];
+
+/// Variable prefixes a policy always passes: what runs a process, its interpreter and devices.
+const BASE: [&str; 17] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_",
+    "TERM",
+    "TMPDIR",
+    "TZ",
+    "XDG_",
+    "UV_",
+    "PYTHON",
+    "VIRTUAL_ENV",
+    "CUDA_",
+    "LD_LIBRARY_PATH",
+    "FG_",
+];
+
+impl Guard {
+    /// A cluster node's guard under `policy`, JSON `{"ops": [...], "env": [...]}` of strings.
+    pub fn node(policy: Option<&str>) -> Result<Guard> {
+        let Some(text) = policy else { return Ok(Guard::Node { ops: None, env: None }) };
+        let bad = || {
+            Error::Invalid(format!(
+                "node policy {text:?}: give {{\"ops\": [...], \"env\": [...]}} of strings"
+            ))
+        };
+        let json: serde_json::Value = serde_json::from_str(text).map_err(|_| bad())?;
+        let list = |k: &str| match json.get(k) {
+            None => Ok(None),
+            Some(v) => serde_json::from_value::<Vec<String>>(v.clone()).map(Some).map_err(|_| bad()),
+        };
+        Ok(Guard::Node { ops: list("ops")?, env: list("env")? })
+    }
+
+    /// Fails an op the policy does not list.
+    pub(crate) fn admit(&self, name: &str, op_key: &Key) -> Result<()> {
+        let Guard::Node { ops: Some(ops), .. } = self else { return Ok(()) };
+        let versioned = format!("{name}@{op_key}");
+        match ops.iter().any(|o| *o == name || *o == versioned) {
+            true => Ok(()),
+            false => Err(Error::Failed(format!("op {name}: this host's node policy does not list it"))),
+        }
+    }
+
+    /// The node's variables its workers must not inherit.
+    pub(crate) fn hidden(&self) -> Vec<String> {
+        let Guard::Node { env, .. } = self else { return vec![] };
+        let hide = |k: &str| {
+            let base = BASE.iter().any(|b| k.starts_with(b));
+            CREDENTIALS.iter().any(|c| k.starts_with(c))
+                || env.as_ref().is_some_and(|e| !base && !e.iter().any(|v| v == k))
+        };
+        std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).filter(|k| hide(k)).collect()
+    }
+}

@@ -1,0 +1,47 @@
+use super::*;
+use fg_model::ids::{GenId, JobId};
+use fg_model::lease::Work;
+use fg_model::record::Coverage;
+
+fn spec() -> Spec {
+    let (st, _) = crate::cell::tests::rows(&[]);
+    let (op, params, id_field) = (st.op, st.params, String::new());
+    Spec { name: "_o".into(), op, params, constants: vec![], id_field, over: TableId(1), rank: None }
+}
+
+/// A lease over input table 1 at Lance version 9, with fragment 5 expanded at 7 under `recipe`.
+fn lease(recipe: Key) -> Lease {
+    let mut lease = Lease::new(JobId(1), GenId(1), TableId(2), Work::Graph(vec![]), 0..1);
+    lease.lance = vec![(TableId(1), 9)];
+    let (fragment, column_name, op_key, files_read) = (FileId(5), "_o".into(), Key([1; 16]), "v7".into());
+    let table_id = TableId(1);
+    lease.state.coverage =
+        vec![Coverage { table_id, fragment, column_name, op_key, files_read, sample: None, recipe }];
+    lease
+}
+
+#[test]
+fn covered_parents_keep_their_children_but_refreshed_ones() {
+    let s = spec();
+    let mine = fg_logic::keys::recipe_key(&s.op.op_key, &[]);
+    let mut reuse = Reuse::of(&lease(mine), &s);
+    assert!(reuse.skip(FileId(5), "a"), "an expanded fragment's parent is not called");
+    assert!(!reuse.skip(FileId(6), "b"), "a new fragment's is");
+    let e = reuse.expanded(&s).expect("nothing failed");
+    assert_eq!(
+        (e.version, e.fragments, e.recipe),
+        (9, vec![FileId(5), FileId(6)], mine),
+        "both are expanded now"
+    );
+    reuse.failed = true;
+    assert!(reuse.expanded(&s).is_none(), "a failed parent leaves its fragment unexpanded");
+    let mut other = Reuse::of(&lease(Key([9; 16])), &s);
+    assert!(!other.skip(FileId(5), "a"), "another recipe's expansion is not reused");
+    let mut sliced = lease(mine);
+    sliced.options.slice = vec![(s.op.op_key, vec!["a".into()])];
+    let mut sliced = Reuse::of(&sliced, &s);
+    assert!(!sliced.skip(FileId(5), "a") && sliced.skip(FileId(5), "b"), "a sliced refresh calls its ids");
+    let mut kept = lease(fg_logic::keys::recipe_key(&Key([3; 16]), &[]));
+    kept.state.keeps = vec![(s.op.op_key, vec![Key([3; 16])])];
+    assert!(Reuse::of(&kept, &s).skip(FileId(5), "a"), "keep= accepts the kept key's expansion");
+}

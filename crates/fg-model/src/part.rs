@@ -30,6 +30,9 @@ pub struct Part {
     pub chains: Vec<ChainRecord>,
     pub links: Vec<LinkRecord>,
     pub parents: Vec<ParentRecord>,
+    /// Input fragments a 1→N op expanded whole: the coordinator records their coverage.
+    #[serde(default)]
+    pub expanded: Vec<Expanded>,
     pub values: Vec<ValueRecord>,
     /// Provenance of a `limit=` run.
     pub sample: Option<String>,
@@ -42,6 +45,7 @@ impl Default for Part {
         let (generation, table, seq, round, errors) = (GenId(0), TableId(0), 0, Round::Interval, vec![]);
         let (cells, files, voids, deps, packs, chains, links, parents, values, sample, pending) =
             Default::default();
+        let expanded = vec![];
         Part {
             generation,
             table,
@@ -56,6 +60,7 @@ impl Default for Part {
             chains,
             links,
             parents,
+            expanded,
             values,
             sample,
             pending,
@@ -178,6 +183,18 @@ pub struct ReadSpan {
     pub lo: Option<Pos>,
     pub hi: Option<Pos>,
     pub end: bool,
+}
+
+/// Fragments of input `table` at Lance `version` whose every row 1→N op `name` (its derived Rows
+/// name) expanded whole under `recipe`: `coverage(table, fragment, name)` with `files_read = v<version>`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Expanded {
+    pub table: TableId,
+    pub version: u64,
+    pub name: String,
+    pub op_key: Key,
+    pub recipe: Key,
+    pub fragments: Vec<FileId>,
 }
 
 /// A 1→N parent row: done after `Done(n)` children, or `Partial(n)` so far.

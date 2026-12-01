@@ -20,7 +20,7 @@ def fake():
     p, calls = fg.Project("p", None), []
     p._rt = types.SimpleNamespace(run=lambda ir, workers, options, meta, blobs: calls.append((meta, blobs)) or "job-1",
                                   sql=lambda q, params, **kw: calls.append(kw) or [pa.record_batch({"n": [1]})],
-                                  get_column=lambda t, c, **kw: calls.append(kw) or pa.chunked_array([[2]]),
+                                  get_column=lambda t, c, **kw: calls.append(kw) or pa.table({"v": [2]}),
                                   declare=lambda *a: None)  # fmt: skip
     return p, calls
 

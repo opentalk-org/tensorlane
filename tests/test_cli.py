@@ -77,7 +77,9 @@ def test_location_flags_and_env_defaults(p, request, store):
     assert json.loads(by_env.stdout) == {"n": 1}
     if "cluster" not in request.fixturenames:
         wrong = {"FG_STORE": str(store.parent / "elsewhere"), "FG_SQL_FORMAT": "json"}
-        beats = run("sql", "SELECT count(*) AS n FROM t", "--project", p.name, "--store", str(store), env=wrong)
+        beats = run(
+            "sql", "SELECT count(*) AS n FROM t", "--project", p.name, "--store", str(store), env=wrong
+        )
         assert json.loads(beats.stdout) == {"n": 1}
     both = run("wait", "j", "--project", p.name, "--store", str(store), "--cluster", "127.0.0.1:1")
     assert both.returncode != 0 and "cannot be used with" in both.stderr
@@ -101,7 +103,9 @@ def test_fg_worker_start_and_stop(p, cluster):
     env = cluster.env("hand", FG_TOKEN=secret)
     proc = subprocess.Popen([FG, "worker", "start", "hand", "--connect", cluster.nodes], env=env)
     cluster.procs["hand"] = proc
-    wait_until(lambda: p.sql("SELECT name FROM fg.workers WHERE name = 'hand' AND alive").to_pylist(), deadline=30)
+    wait_until(
+        lambda: p.sql("SELECT name FROM fg.workers WHERE name = 'hand' AND alive").to_pylist(), deadline=30
+    )
     t = p.table("t", [{"id": str(i), "x": i} for i in range(400)])
     t["y"] = fg.op(double)(t.x)
     p.worker("hand", ops=["double"])
@@ -141,12 +145,17 @@ def test_fg_store_set_ls_unset(p, request):
     ],
 )
 def test_fg_token_create_and_revoke_validate_grants(p, request, flags, ok):
-    out = run("token", "create", *flags, *at(p, request), "--json")
+    env = None
+    if "cluster" in request.fixturenames:  # once a cluster has tokens, the owner's manages them
+        cluster = request.getfixturevalue("cluster")
+        cluster.token()  # makes the owner token first
+        env = {"FG_TOKEN": cluster.owner["secret"]}
+    out = run("token", "create", *flags, *at(p, request), "--json", env=env)
     assert (out.returncode == 0) == ok, out.stderr
     if ok:
         token = json.loads(out.stdout)
-        assert run("token", "revoke", token["id"], *at(p, request)).returncode == 0
-        assert run("token", "revoke", token["id"], *at(p, request)).returncode != 0
+        assert run("token", "revoke", token["id"], *at(p, request), env=env).returncode == 0
+        assert run("token", "revoke", token["id"], *at(p, request), env=env).returncode != 0
 
 
 def test_fg_node_check_exits_1_when_dependencies_are_missing(tmp_path):

@@ -18,7 +18,7 @@ use lance::deps::datafusion::arrow::compute::concat_batches;
 use std::sync::Arc;
 use std::time::Duration;
 
-type Answer = Result<ControlAnswer, ControlError>;
+pub(crate) type Answer = Result<ControlAnswer, ControlError>;
 
 /// How long a status request waits for the job to end.
 #[derive(Clone, Copy, Debug)]
@@ -48,7 +48,7 @@ async fn edit_rows(s: &Shared, batches: Vec<RecordBatch>) -> Result<RecordBatch>
     let (blobs, rows): (Vec<_>, Vec<_>) = batches.into_iter().partition(blobs);
     s.put_blobs(&blobs).await?;
     let first = rows.first().ok_or_else(|| Error::Invalid("the request has no rows".into()))?;
-    Ok(concat_batches(&first.schema(), &rows)?)
+    s.located(concat_batches(&first.schema(), &rows)?).await
 }
 
 /// SQL parameters: JSON `null`, an array (positional) or an object (named).

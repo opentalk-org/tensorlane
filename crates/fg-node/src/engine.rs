@@ -137,13 +137,7 @@ impl Node {
             fg_store::compact::compact(&self.store, t, v, &files, lease.ids.clone(), &lease.options.index);
         let outbox = Outbox::new(self.window.clone(), lease.ids.clone());
         let mut p = Publisher::new(lease.generation, t, stream, outbox);
-        let done = done.await?;
-        eprintln!(
-            "TRACE system files={} frags={fragments:?} v={v} written={}",
-            files.len(),
-            done.written.len()
-        );
-        done.written.into_iter().try_for_each(|f| p.written(f))?;
+        done.await?.written.into_iter().try_for_each(|f| p.written(f))?;
         p.publish(Round::Now).await?;
         p.settled().await?;
         Ok(vec![(t, p.seq())])
@@ -245,7 +239,7 @@ async fn stages(
     mut feed: mpsc::Receiver<Result<Event>>,
     sink: &mut Sink,
 ) -> Result<Vec<(TableId, u64)>> {
-    let reads: Vec<Vec<TableId>> =
+    let mut reads: Vec<Vec<TableId>> =
         drivers.iter().map(|d| d.inputs().into_iter().map(|i| i.table).collect()).collect();
     let waits: Vec<bool> = reads.iter().map(|r| r.iter().any(|t| sink.internal.contains(t))).collect();
     let (mut open, mut finished) = (true, vec![false; drivers.len()]);
@@ -284,7 +278,8 @@ async fn stages(
             if !finished[i] && (drivers[i].done() || !open && !waits[i]) {
                 sink.target(drivers[i].writes());
                 drivers[i].finish(sink).await?;
-                finished[i] = true;
+                // A finished driver takes no more events: a loop member's late rows are moot.
+                (finished[i], reads[i]) = (true, vec![]);
                 route(drivers, &reads, sink).await?;
             }
         }

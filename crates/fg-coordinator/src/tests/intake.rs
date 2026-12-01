@@ -87,5 +87,5 @@ fn a_gen_with_a_part_in_a_round_is_not_drained_until_the_round_settles() {
     assert_eq!(i.drained(), [], "the round still holds a part of gen 1");
     i.committed(GenId(1), TableId(7), taken[0].part.seq, &[FileId(16)]);
     i.settle((GenId(1), TableId(7)));
-    assert_eq!(i.drained(), [(GenId(1), JobId(1))]);
+    assert_eq!(i.drained(), [(GenId(1), JobId(1), vec![TableId(7)])], "with the table it published to");
 }

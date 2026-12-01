@@ -299,7 +299,8 @@ impl Shared {
         // Every table a lease may read: the planned ones, and the outputs this job creates (no head).
         let new = outputs.iter().filter(|o| !plan.heads.contains_key(o.0)).map(|(n, t)| (n, (*t, None)));
         let heads = plan.heads.iter().map(|(n, (t, v))| (n, (*t, *v))).chain(new);
-        let heads: Vec<(String, TableId, Option<u64>)> = heads.map(|(n, (t, v))| (n.clone(), t, v)).collect();
+        let mut heads: Vec<(String, TableId, Option<u64>)> =
+            heads.map(|(n, (t, v))| (n.clone(), t, v)).collect();
         let mut grants = vec![];
         for Target { t, names, recipes, also, .. } in targets {
             for (t, recipes) in
@@ -312,10 +313,16 @@ impl Shared {
                     if !current.iter().any(|r| same(&r)) {
                         let op = facts::ops(submit, record.id).into_iter().find(|o| o.op_key == *op_key);
                         self.define(t, column, (*op_key, *recipe), args, record.id, op).await?;
+                        // Its metadata-only version holds the same rows, and the store holds its manifest.
+                        let head = self.catalog.head(t).await?;
+                        heads.iter_mut().filter(|h| h.1 == t && h.2.is_some()).for_each(|h| h.2 = head);
                     }
                 }
             }
             let columns = facts::columns_of(&plan.graph, &names);
+            if crate::options::unchanged(&self.catalog, &plan.graph, (t, &names), &submit.options).await? {
+                continue;
+            }
             let head = heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
             let mut fragments = None;
             if let (Some(columns), Some(head)) = (&columns, head) {

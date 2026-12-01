@@ -1,9 +1,12 @@
-//! How a run's options reach its leases: `keep=` rows recorded at planning, and each lease's
-//! `LeaseOptions` (`follow`, `limit`, the `refresh=` op keys and slices, `index=` columns).
+//! How a run's options and earlier runs shape its leases: `keep=` rows recorded at planning, each
+//! lease's `LeaseOptions` (`follow`, `limit`, the `refresh=` op keys and slices, `index=` columns),
+//! and what 1→N ops expanded: `coverage(input, fragment, <Rows name>)` with `files_read =
+//! v<Lance version>`, so an unchanged rerun of an expansion makes no lease.
 
 use fg_logic::ir::{GraphSpec, Name, Node};
 use fg_model::Result;
-use fg_model::ids::{Key, TableId};
+use fg_model::ids::{FileId, Key, TableId};
+use fg_model::record::Coverage;
 use fg_store::catalog::Catalog;
 use fg_store::objstore::Store;
 
@@ -85,4 +88,64 @@ async fn slices(
         }
     }
     Ok(out)
+}
+
+/// The coverage rows of what a 1→N lease expanded whole.
+pub(crate) fn expanded(e: &fg_model::part::Expanded) -> Vec<fg_model::record::Coverage> {
+    let row = |&fragment| fg_model::record::Coverage {
+        table_id: e.table,
+        fragment,
+        column_name: e.name.clone(),
+        op_key: e.op_key,
+        files_read: format!("v{}", e.version),
+        sample: None,
+        recipe: e.recipe,
+    };
+    e.fragments.iter().map(row).collect()
+}
+
+/// Whether a lease of 1→N ops (`names` on `t`: the ops, their writers and columns of `t`) has
+/// nothing to do: every live fragment of each input was expanded under the op's recipe or one it
+/// keeps at the input's Lance version now, no `refresh=` names the op, and the columns are covered.
+pub(crate) async fn unchanged(
+    catalog: &Catalog,
+    graph: &GraphSpec,
+    (t, names): (TableId, &[Name]),
+    run: &fg_model::rpc::RunOptions,
+) -> Result<bool> {
+    let (mut columns, mut rows_ops) = (vec![], 0);
+    for name in names {
+        let (rows, op, constants, over) = match (name, graph.nodes.get(name)) {
+            (Name::Rows(rows), Some(Node::Rows { op, constants, over: Some(over), by: None, .. })) => {
+                (rows, op, constants, over)
+            }
+            (Name::Writer { source, .. }, _) if names.contains(&Name::Rows(source.clone())) => continue,
+            (Name::Column { column, .. }, Some(Node::Column { op, constants, .. })) => {
+                columns.push((column.clone(), fg_logic::keys::recipe_key(&op.op_key, &constants.0)));
+                continue;
+            }
+            _ => return Ok(false),
+        };
+        rows_ops += 1;
+        let refreshed = run.refresh.contains(&op.name) || run.slices.iter().any(|s| s.op == op.name);
+        let Some(input) = catalog.table_id(over).await?.filter(|_| !refreshed) else { return Ok(false) };
+        let Some(head) = catalog.head(input).await? else { return Ok(false) };
+        let lance = crate::facts::lance(catalog, &[(over.clone(), input, Some(head))]).await?;
+        let Some(&(_, lance)) = lance.first() else { return Ok(false) };
+        let kept = catalog.keeps(op.op_key).await?;
+        let recipe = |k: &Key| fg_logic::keys::recipe_key(k, &constants.0);
+        let accepted: Vec<Key> = std::iter::once(&op.op_key).chain(&kept).map(recipe).collect();
+        let (coverage, at) = (catalog.coverage(input).await?, format!("v{lance}"));
+        let done = |f: &FileId| {
+            let mine = |c: &&Coverage| c.fragment == *f && &c.column_name == rows && c.files_read == at;
+            coverage.iter().filter(mine).any(|c| accepted.contains(&c.recipe))
+        };
+        let files = catalog.files(input, head).await?;
+        if !files.iter().filter(|f| f.column_name.is_none()).all(|f| done(&f.id)) {
+            return Ok(false);
+        }
+    }
+    let Some(head) = catalog.head(t).await?.filter(|_| rows_ops > 0) else { return Ok(false) };
+    let files = catalog.files(t, head).await?;
+    Ok(crate::facts::covered(&files, &catalog.coverage(t).await?, &columns, &catalog.recipes(t).await?))
 }

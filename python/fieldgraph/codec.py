@@ -75,7 +75,7 @@ def encode(columns: Mapping[str, list | np.ndarray], blobs: dict | None = None,
         elif _tensor(values) and len(values.shape) > 1:  # uniform: rows of one stacked array
             rows = _host(values)
             field = _tensor_field(name, rows.dtype, _torch(values), rows.ndim == 2)
-            arrays.append(tensor.column(rows.reshape(-1), [rows[0].shape] * len(rows), field.type))
+            arrays.append(tensor.stacked(rows, field.type))
         elif isinstance(values, np.ndarray):
             arrays.append(pa.array(values))
             field = pa.field(name, arrays[-1].type)
@@ -163,6 +163,8 @@ def _field(name: str, values: list, path: str) -> pa.Field:
     first, kinds = present[0], set(map(type, present))
     if len(kinds) == 1 and issubclass(type(first), _LEAVES):  # one leaf type: no per-value checks
         return pa.field(name, pa.array([first]).type)
+    if len(kinds) == 1 and _tensor(first) and len({v.dtype for v in present}) == 1:  # one tensor dtype
+        return _tensor_field(name, _dtype(first), _torch(first), all(v.ndim == 1 for v in present))
     kind = _category(first)
     odd = next((v for v in present if _category(v) != kind), None)
     if odd is not None:
@@ -206,6 +208,8 @@ def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
         return pa.array(values, t)
     present, mask = [v for v in values if v is not None], _mask(values)
     if tag.startswith("tensor"):
+        if mask is None and present and len({v.shape for v in present}) == 1:  # one copy, no per-row work
+            return tensor.stacked(_host(tensor.stack(present)), t)
         arrays = [_host(v) for v in present]
         it = iter(arrays)
         shapes = [None if v is None else next(it).shape for v in values]
@@ -266,9 +270,16 @@ def _split(values: list, arr: pa.Array) -> list:
     return [None if n else values[cuts[i] : cuts[i + 1]] for i, n in enumerate(arr.is_null().to_pylist())]
 
 
+def _plain(field: pa.Field) -> bool:
+    """A field Arrow's `to_pylist` decodes as the codec does: untagged, and no struct or map inside."""
+    t = field.type
+    return not _tag(field) and (not pa.types.is_nested(t) or pa.types.is_list(t) and _plain(t.value_field))
+
+
 def _decode(arr: pa.Array, field: pa.Field, blob, device=None) -> list:
     t, tag = arr.type, _tag(field)
-    nulls = arr.is_null().to_pylist()
+    if _plain(field):
+        return arr.to_pylist()  # Arrow's own conversion: no per-value Python
     if (field.metadata or {}).get(DEVICE) == b"1":
         return [None if i is None else device(i) for i in arr.to_pylist()]
     if tag.startswith("tensor"):
@@ -283,6 +294,7 @@ def _decode(arr: pa.Array, field: pa.Field, blob, device=None) -> list:
     if tag == "blob":
         return [None if b is None else blob(b["hash"], b["at"]) for b in arr.to_pylist()]
     if pa.types.is_struct(t):
+        nulls = arr.is_null().to_pylist()
         children = [_decode(c, f, blob) for c, f in zip(arr.flatten(), t, strict=True)]
         make = _record(tag) if tag.startswith("record:") else dict
         # A List/Map argument (K10): the node marks each field of its struct column.

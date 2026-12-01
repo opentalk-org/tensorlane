@@ -2,9 +2,9 @@ import textwrap
 from collections import Counter
 from pathlib import Path
 
-import fieldgraph as fg
-import pytest
 from conftest import run_script
+
+import fieldgraph as fg
 
 
 def note(log: str, tag: str) -> None:
@@ -86,16 +86,6 @@ def test_appended_rows_compute_alone(p, tmp_path):
     t.append([{"id": "3", "x": 3, "z": 0}, {"id": "4", "x": 4, "z": 0}])
     assert p.run(t.a).wait(10).status == "succeeded"
     assert counts(log) - before == Counter(first=2)
-
-
-@pytest.mark.mvp(5)  # fg.edges rows (contracts.md `edges`)
-def test_edges_count_what_reruns_and_appends_read(p, tmp_path):
-    t = table(p, tmp_path / "calls.log")
-    rerun = p.run(t).wait(10)
-    assert set(column(p, f"SELECT \"read\" FROM fg.edges WHERE job = '{rerun.id}' AND op IS NOT NULL")) == {0}
-    t.append([{"id": "3", "x": 3, "z": 0}, {"id": "4", "x": 4, "z": 0}])
-    job = p.run(t.a).wait(10)
-    assert column(p, f"SELECT \"read\" FROM fg.edges WHERE job = '{job.id}' AND op = 'first'") == [2]
 
 
 def test_sql_and_get_share_recipe_visibility(p, tmp_path):

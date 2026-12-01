@@ -7,11 +7,12 @@ import os
 import time
 import uuid
 
-import fieldgraph as fg
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from _kit import MiB, RTT, client, record, s3, s3_env, timed  # noqa: F401
+from _kit import RTT, MiB, client, record, s3, s3_env, timed  # noqa: F401
+
+import fieldgraph as fg
 
 pytestmark = pytest.mark.speed
 ROWS, CELL = 256, 256 * 1024  # 64 MiB of binary cells
@@ -58,7 +59,10 @@ def test_scan_and_sql_reach_read_floor(link, s3, monkeypatch, tmp_path):  # noqa
     get = ROWS * CELL / timed(lambda: c.get_object(Bucket=bucket, Key="raw")["Body"].read(), repeat=2)
     scan = ROWS * CELL / timed(lambda: p.sql("SELECT b FROM t ORDER BY _pos").to_arrow(), repeat=2)
     agg = ROWS * CELL / timed(lambda: p.sql("SELECT max(b) AS m FROM t").to_arrow(), repeat=2)
-    pcts = [record(f"{k} {link}", v, get, unit="B/s", floor_is="one raw GET") for k, v in [("scan", scan), ("sql", agg)]]
+    pcts = [
+        record(f"{k} {link}", v, get, unit="B/s", floor_is="one raw GET")
+        for k, v in [("scan", scan), ("sql", agg)]
+    ]
     assert min(pcts) >= 80
 
 

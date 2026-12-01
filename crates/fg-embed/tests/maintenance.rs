@@ -111,13 +111,17 @@ async fn files(e: &Env, t: TableId) -> Vec<File> {
     all
 }
 
-/// Waits for a version of `table` that retires files: a compaction. Returns its number.
+/// Waits for a version of `table` that merges fragments (retires two or more): a compaction, not
+/// an `index=` rewrite of one. Returns its number.
 async fn compacted(e: &Env, table: &str) -> u64 {
     let t = e.cat.table_id(table).await.unwrap().unwrap();
     let mut at = 0;
     eventually(DEADLINE, async || {
-        let retired = files(e, t).await.into_iter().filter_map(|f| f.retired);
-        at = retired.max().map_or(0, |v| v as u64);
+        let mut merged = std::collections::BTreeMap::<i64, usize>::new();
+        for f in files(e, t).await.into_iter().filter(|f| f.id == f.fragment) {
+            f.retired.into_iter().for_each(|v| *merged.entry(v).or_default() += 1);
+        }
+        at = merged.into_iter().filter(|(_, n)| *n >= 2).map(|(v, _)| v as u64).max().unwrap_or(0);
         at > 0
     })
     .await;
@@ -135,10 +139,12 @@ async fn compaction_swaps_files_and_remaps_entries_in_one_txn() {
     let v = compacted(&e, "t").await;
     let t = e.cat.table_id("t").await.unwrap().unwrap();
     let all = files(&e, t).await;
-    let (retired, written): (Vec<&File>, Vec<&File>) = all.iter().partition(|f| f.retired.is_some());
-    assert!(retired.iter().all(|f| f.retired == Some(v as i64)), "every replaced file retires at {v}");
-    let new: Vec<&&File> = written.iter().filter(|f| f.version == v).collect();
-    assert!(!new.is_empty() && new.len() < retired.len(), "fewer, larger files written at {v}: {all:?}");
+    // The compaction's version: the files it replaced retire there, in the same step it writes.
+    let retired: Vec<&File> = all.iter().filter(|f| f.retired == Some(v as i64)).collect();
+    let written: Vec<&File> = all.iter().filter(|f| f.retired.is_none()).collect();
+    let new: Vec<&&File> = written.iter().filter(|f| f.version == v && f.id == f.fragment).collect();
+    let old = retired.iter().filter(|f| f.id == f.fragment).count();
+    assert!(!new.is_empty() && new.len() < old, "fewer, larger fragments written at {v}: {all:?}");
     let live = |id| written.iter().any(|f| f.id == id);
     assert!(written.iter().all(|f| live(f.fragment)), "no live cell run names a retired fragment");
     let after = texts(&e.p, "SELECT concat(_id, ':', CAST(y AS VARCHAR)) FROM t ORDER BY _pos").await;

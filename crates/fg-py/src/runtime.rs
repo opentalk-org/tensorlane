@@ -10,7 +10,7 @@ use fg_model::record::JobState;
 use fg_model::rpc::Submit;
 use fg_model::wire::{Reply, Rpc};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyDict, PyList};
 use std::collections::VecDeque;
 
 #[pyclass(subclass, frozen)]

@@ -13,6 +13,7 @@ producer keeps each exported tensor until `release(id)`; the reader closes the m
 
 import ctypes
 import itertools
+import math
 import sys
 import uuid
 
@@ -35,7 +36,7 @@ def _offsets(sizes: list[int]) -> pa.Array:
 
 def column(flat: np.ndarray, shapes: list[tuple | None], t: pa.DataType, mask=None) -> pa.Array:
     """A tensor column from its values in row order and each row's shape (None: a null row)."""
-    sizes = _offsets([0 if s is None else int(np.prod(s)) for s in shapes])
+    sizes = _offsets([0 if s is None else math.prod(s) for s in shapes])
     if pa.types.is_list(t):
         return pa.ListArray.from_arrays(sizes, pa.array(flat), type=t, mask=mask)
     data = pa.ListArray.from_arrays(sizes, pa.array(flat))
@@ -44,14 +45,45 @@ def column(flat: np.ndarray, shapes: list[tuple | None], t: pa.DataType, mask=No
     return pa.StructArray.from_arrays([data, shape], fields=list(t), mask=mask)
 
 
+def stacked(rows: np.ndarray, t: pa.DataType) -> pa.Array:
+    """A tensor column from one C-contiguous array whose first axis is the rows: offsets and shapes
+    by arithmetic, the values one zero-copy view."""
+    n, shape = len(rows), rows.shape[1:]
+    sizes = pa.array(np.arange(n + 1, dtype=np.int32) * math.prod(shape))
+    data = pa.ListArray.from_arrays(
+        sizes, pa.array(rows.reshape(-1)), type=t if pa.types.is_list(t) else None
+    )
+    if pa.types.is_list(t):
+        return data
+    dims = pa.array(np.tile(np.asarray(shape, np.int64), n))
+    shape_col = pa.ListArray.from_arrays(pa.array(np.arange(n + 1, dtype=np.int32) * len(shape)), dims)
+    return pa.StructArray.from_arrays([data, shape_col], fields=list(t))
+
+
 def views(arr: pa.Array) -> list:
     """Each row of a tensor column as a read-only NumPy view of the batch (None: a null row)."""
     vector = pa.types.is_list(arr.type)
     data, shape = (arr, None) if vector else arr.flatten()
     flat = data.flatten().to_numpy(zero_copy_only=False)
     cuts = data.offsets.to_numpy() - data.offsets[0].as_py()
+    if arr.null_count == 0 and (row := _uniform(cuts, shape)):  # rank >= 1, one shape: one reshape
+        return list(flat.reshape(len(arr), *row))
     dims = [-1] * len(arr) if vector else shape.to_pylist()
     return [None if n else flat[cuts[i] : cuts[i + 1]].reshape(dims[i]) for i, n in enumerate(arr.is_null().to_pylist())]  # fmt: skip
+
+
+def _uniform(cuts: np.ndarray, shape: pa.Array | None) -> tuple | None:
+    """The one shape of every row, or None when rows differ."""
+    sizes = np.diff(cuts)
+    if len(sizes) == 0 or (sizes != sizes[0]).any():
+        return None
+    if shape is None:
+        return (int(sizes[0]),)
+    rank = np.diff(shape.offsets.to_numpy())
+    if (rank != rank[0]).any():
+        return None
+    dims = shape.flatten().to_numpy().reshape(len(rank), rank[0])
+    return None if (dims != dims[0]).any() else tuple(int(d) for d in dims[0])
 
 
 def is_torch(v) -> bool:
@@ -69,6 +101,11 @@ def is_cuda(v) -> bool:
 def host(v) -> np.ndarray:
     """A C-contiguous host array: a view when it already is one, else one copy."""
     return np.ascontiguousarray(v.detach().cpu().numpy() if is_torch(v) else v)
+
+
+def stack(values: list):
+    """Arrays or tensors of one shape and dtype as one array, rows first (one copy)."""
+    return sys.modules["torch"].stack(values) if is_torch(values[0]) else np.stack(values)
 
 
 def dtype(v) -> np.dtype:

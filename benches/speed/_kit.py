@@ -3,7 +3,8 @@ the result record. Opt-in: `uv run --project python pytest benches/speed -m spee
 
 The 150 ms links are a userspace TCP proxy (no root, so no netem): every chunk is forwarded
 `rtt / 2` after it arrived, per direction, pipelined, so a request/response pays one RTT and
-throughput is not capped by the delay. Loss is not simulated."""
+throughput is not capped by the delay. Loss is not simulated. With `FG_SPEED_BUILD=release` (a
+release `fieldgraph` first on PYTHONPATH) every check name gets the suffix `_release`."""
 
 import asyncio
 import json
@@ -93,16 +94,18 @@ def s3():
         wait_until(lambda: connects(port))
         yield Proxy(port)
     finally:
-        proc.kill()
-        proc.wait(10)
+        proc.kill(), proc.wait(10)
 
 
 def s3_env(monkeypatch, proxy: Proxy, home: Path) -> None:
-    env = {"AWS_ENDPOINT": f"http://127.0.0.1:{proxy.port}", "AWS_ALLOW_HTTP": "true", "AWS_REGION": "us-east-1"}
+    env = {
+        "AWS_ENDPOINT": f"http://127.0.0.1:{proxy.port}",
+        "AWS_ALLOW_HTTP": "true",
+        "AWS_REGION": "us-east-1",
+    }
     env |= {"AWS_ACCESS_KEY_ID": "x", "AWS_SECRET_ACCESS_KEY": "x", "HOME": str(home), "FG_NO_REGISTRY": "1"}
     env |= {"XDG_CACHE_HOME": str(home / "cache"), "FG_COMMIT_INTERVAL_MS": "3600000"}
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
+    [monkeypatch.setenv(k, v) for k, v in env.items()]
 
 
 def client(proxy: Proxy):
@@ -111,18 +114,20 @@ def client(proxy: Proxy):
     from botocore.config import Config
 
     config = Config(s3={"addressing_style": "path"}, retries={"max_attempts": 1})
-    url = f"http://127.0.0.1:{proxy.port}"
-    c = boto3.client("s3", endpoint_url=url, aws_access_key_id="x", aws_secret_access_key="x",
-                     region_name="us-east-1", config=config)
+    keys = {"aws_access_key_id": "x", "aws_secret_access_key": "x", "region_name": "us-east-1"}
+    c = boto3.client("s3", endpoint_url=f"http://127.0.0.1:{proxy.port}", config=config, **keys)
     # No `Expect: 100-continue`: a PUT is one round trip, as requests.md counts it.
-    c.meta.events.register("before-send.s3", lambda request, **_: request.headers.pop("Expect", None) and None)
+    c.meta.events.register(
+        "before-send.s3", lambda request, **_: request.headers.pop("Expect", None) and None
+    )
     return c
 
 
-def timed(fn, repeat: int = 3) -> float:
-    """The best wall time of `repeat` calls of `fn`."""
+def timed(fn, repeat: int = 3, setup=lambda: None) -> float:
+    """The best wall time of `repeat` calls of `fn`, each after an untimed `setup`."""
     best = float("inf")
     for _ in range(repeat):
+        setup()
         start = time.perf_counter()
         fn()
         best = min(best, time.perf_counter() - start)
@@ -134,13 +139,8 @@ def rtts(proxy: Proxy, fn, setup=lambda: None) -> float:
     `setup` runs untimed before each call (it starts each call from the same state)."""
     times = []
     for delay in (0.0, RTT / 2):
-        proxy.delay, best = delay, float("inf")
-        for _ in range(2):
-            setup()
-            start = time.perf_counter()
-            fn()
-            best = min(best, time.perf_counter() - start)
-        times.append(best)
+        proxy.delay = delay
+        times.append(timed(fn, 2, setup))
     proxy.delay = 0.0
     return (times[1] - times[0]) / RTT
 
@@ -159,7 +159,9 @@ def discard() -> int:
             while conn.recv_into(buf := bytearray(4 * MiB)):
                 del buf
 
-    accept = lambda: [threading.Thread(target=drain, args=(server.accept()[0],), daemon=True).start() for _ in iter(int, 1)]  # noqa: E731
+    accept = lambda: [
+        threading.Thread(target=drain, args=(server.accept()[0],), daemon=True).start() for _ in iter(int, 1)
+    ]
     threading.Thread(target=accept, daemon=True).start()
     return server.getsockname()[1]
 
@@ -174,6 +176,7 @@ def tcp_floor(port: int, n: int = 256 * MiB) -> float:
 def record(check: str, value: float, floor: float, **assumptions) -> float:
     """Prints and appends one result; returns `value / floor` as a percentage (none for a 0 floor)."""
     pct = 100 * value / floor if floor else float("nan")
+    check += "_release" if os.environ.get("FG_SPEED_BUILD") == "release" else ""
     load = os.getloadavg()[0]  # the machine is shared: every result carries its 1-minute load
     row = {"check": check, "value": value, "floor": floor, "pct": round(pct, 1), "load": load, **assumptions}
     print(json.dumps(row))

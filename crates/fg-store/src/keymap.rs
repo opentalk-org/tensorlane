@@ -44,8 +44,12 @@ fn name(path: &Path, start: u64) -> String {
 /// Bloom blocks in the disk cache (when the store has one), so probing it needs no read at all.
 pub(crate) fn remember<P: Payload>(store: &Store, path: &Path, start: u64, run: &[u8]) -> Result<()> {
     let footer = Arc::new(Footer::decode::<P>(run)?);
-    for r in footer.ranges() {
-        store.cache(path, start + r.start..start + r.end, &run[r.start as usize..r.end as usize]);
+    let body = footer.ranges().map(|r| r.end).max().unwrap_or(0) as usize;
+    if body + Footer::len(run)? == run.len() {
+        // `run` is the whole run (a merge hands only its end).
+        for r in footer.ranges() {
+            store.cache(path, start + r.start..start + r.end, &run[r.start as usize..r.end as usize]);
+        }
     }
     store.footers.lock().unwrap().insert(name(path, start), footer);
     Ok(())

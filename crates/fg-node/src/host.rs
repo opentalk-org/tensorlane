@@ -36,8 +36,8 @@ pub struct NodeConfig {
     pub memory: Option<u64>,
     /// Envs, bundles and per-call temporary directories.
     pub dir: PathBuf,
-    /// The node policy: which ops, versions and variables this host runs.
-    pub policy: Option<String>,
+    /// What its workers may run and see.
+    pub guard: crate::env::Guard,
     pub backoff: Backoff,
     /// The commit interval and `lease_deadline`.
     pub runtime: Config,
@@ -47,8 +47,8 @@ impl NodeConfig {
     /// A node on this machine named after its host, under `dir`.
     pub fn new(store: Store, launchers: Vec<Launcher>, dir: PathBuf, runtime: Config) -> NodeConfig {
         let id = hostname();
-        let (labels, memory, policy, backoff) = (vec![], None, None, Backoff::default());
-        NodeConfig { store, launchers, id, labels, memory, dir, policy, backoff, runtime }
+        let (labels, memory, guard, backoff) = (vec![], None, Default::default(), Backoff::default());
+        NodeConfig { store, launchers, id, labels, memory, dir, guard, backoff, runtime }
     }
 }
 
@@ -56,6 +56,7 @@ impl NodeConfig {
 pub(crate) struct Host {
     pub(crate) id: String,
     labels: Vec<String>,
+    guard: crate::env::Guard,
     pub(crate) limits: Limits,
     pub(crate) budget: u64,
     pub(crate) tmp: Arc<Tmp>,
@@ -85,6 +86,7 @@ impl Host {
         Ok(Host {
             id: config.id.clone(),
             labels: config.labels.clone(),
+            guard: config.guard.clone(),
             limits,
             budget,
             tmp,
@@ -110,6 +112,7 @@ impl Host {
         op: &OpSpec,
         client: &str,
     ) -> Result<(Launch, Vec<Held>)> {
+        self.guard.admit(&op.name, &op.op_key)?;
         let def = crate::env::select(&env.workers, &op.name)?;
         let python = match EnvSpec::parse(def.and_then(|d| d.env.as_deref()))? {
             EnvSpec::Client => None,
@@ -120,7 +123,8 @@ impl Host {
             .and_then(|p| Some(self.envs.hold(p.parent()?.parent()?.to_owned())))
             .into_iter()
             .collect();
-        let mut launch = Launch { python, name: def.map(|d| d.name.clone()), ..Launch::default() };
+        let (name, hidden) = (def.map(|d| d.name.clone()), self.guard.hidden());
+        let mut launch = Launch { python, name, hidden, ..Launch::default() };
         if let Some((hash, at)) = crate::env::placed(env)? {
             let bundle = self.envs.bundle(store, hash, at).await?;
             launch.vars.push(("FG_BUNDLE".into(), bundle.display().to_string()));

@@ -100,7 +100,8 @@ pub(crate) async fn build(
     if let Some(spec) = crate::feed::expansion(lease, ir)? {
         let slots = crate::drivers::slots(node, lease, &spec.op, 1).await?;
         let v = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
-        drivers.push(Box::new(crate::expand::Expand::new(spec, slots, v)));
+        let reuse = crate::parents::Reuse::of(lease, &spec);
+        drivers.push(Box::new(crate::expand::Expand::new(spec, slots, v, reuse)));
     }
     drivers.extend(chains(node, lease, ir, packed).await?);
     drivers.extend(crate::drivers::view(node, lease, ir, dir).await?);
@@ -211,9 +212,11 @@ pub(crate) enum Split {
     Rank(u32, u32),
 }
 
-/// The chain calls of a lease: their spec, call key and split.
-/// A row-producing call names the table it writes.
-pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<(ChainSpec, Key, Split, Option<TableId>)>> {
+/// A chain call: its spec, call key and split, and the table a row-producing call writes.
+pub(crate) type ChainCall = (ChainSpec, Key, Split, Option<TableId>);
+
+/// The chain calls of a lease.
+pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
     let mut calls = vec![];
     for name in &ir.run {
         let (op, params, constants, by, value) = match (name, ir.graph.nodes.get(name)) {

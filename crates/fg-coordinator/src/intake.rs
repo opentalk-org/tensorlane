@@ -292,14 +292,19 @@ impl Intake {
         }
     }
 
-    /// Closes and returns every ended generation whose streams are committed to their last seq.
-    pub fn drained(&mut self) -> Vec<(GenId, JobId)> {
+    /// Closes and returns every ended generation whose streams are committed to their last seq,
+    /// with its job and the tables it published to.
+    pub fn drained(&mut self) -> Vec<(GenId, JobId, Vec<TableId>)> {
         let done = |g: &Gen| {
             let committed = |(t, seq): (&TableId, &u64)| g.streams.get(t).map_or(0, |s| s.committed) >= *seq;
             g.in_round == 0 && g.last.as_ref().is_some_and(|last| last.iter().all(committed))
         };
         let ids: Vec<GenId> = self.gens.iter().filter(|(_, g)| done(g)).map(|(id, _)| *id).collect();
-        ids.into_iter().map(|id| (id, self.gens.remove(&id).expect("listed").job)).collect()
+        let close = |g: Gen| (g.job, g.streams.into_keys().collect());
+        ids.into_iter()
+            .map(|id| (id, close(self.gens.remove(&id).expect("listed"))))
+            .map(|(id, (j, t))| (id, j, t))
+            .collect()
     }
 
     #[cfg(test)]

@@ -101,3 +101,15 @@ async fn worker_output_is_captured_by_call_and_never_reaches_the_terminal() {
     assert!(!got.iter().any(|l| l.2.contains("\x1ffg")), "markers are not log lines");
     w.kill().await;
 }
+
+#[tokio::test]
+async fn slots_give_their_workers_back_while_still_shared() {
+    let procs = procs(Duration::from_secs(60));
+    let w = procs.take("t").await.unwrap();
+    let pid = w.pid();
+    let start: Start = Box::new(|| Box::pin(async { Err(Error::Invalid("no respawn here".into())) }));
+    let slots = Arc::new(Slots::start(vec![w], start));
+    let _in_flight = slots.clone(); // a clone a finished lease still holds
+    let back: Vec<(u32, bool)> = slots.release().await.into_iter().map(|(w, up)| (w.pid(), up)).collect();
+    assert_eq!(back, [(pid, true)]);
+}

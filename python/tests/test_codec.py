@@ -70,6 +70,18 @@ def test_codec_round_trip_table(value, arrow):
         assert codec.encode({"v": [kept]}).column(0).to_pylist() == [{"hash": "ab" * 32, "at": b"\x01" * 16}]
 
 
+def test_tensor_columns_of_one_shape_and_of_many_decode_to_read_only_views():
+    same = [np.arange(6, dtype=np.float32).reshape(2, 3) + i for i in range(4)]
+    columns = [same, list(np.stack(same)), [r[0] for r in same], [np.ones(()), np.zeros(())], [np.zeros(2), np.ones(3), None]]  # fmt: skip
+    for values in columns:
+        batch = codec.encode({"v": values})
+        for start in (0, 1):  # a slice keeps its own offsets
+            back = codec.decode_columns(batch.slice(start))["v"]
+            want = values[start:]
+            assert [None if b is None else (b.shape, b.tolist()) for b in back] == [None if w is None else (w.shape, w.tolist()) for w in want]  # fmt: skip
+            assert all(b is None or not b.flags.writeable for b in back)
+
+
 def test_cell_key_ignores_encoding_path_and_layout():
     rows = np.arange(24, dtype=np.float32).reshape(4, 6)
     wide = np.zeros((4, 12), np.float32)

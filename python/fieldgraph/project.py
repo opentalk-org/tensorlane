@@ -189,7 +189,8 @@ class Project:
                    "slices": slices, "keep": [o.name for o in keep], "limit": limit, "name": name}  # fmt: skip
         meta = {"targets": [repr(t) for t in targets], "client_host": socket.gethostname()}
         graph = ir.graph_ir([*targets, *self._yields(targets)], self._lock, ops := [])
-        meta["bundle"], path = blob.bundle([o for o, _ in ops])
+        blobs = dict([blob.bundle([o for o, _ in ops])]) if ops else {}  # SQL runs ship no code
+        meta["bundle"] = next(iter(blobs), None)
         meta["ops"] = list({key: _op_row(o, key) for o, key in ops}.values())
         meta["git_commit"], meta["git_dirty_hash"] = blob.git_state()
         for node, _ in json.loads(graph)["nodes"]:  # what this run submits is no longer pending
@@ -197,9 +198,7 @@ class Project:
             t = self._tables.get(col.get("table"))
             if t is not None and col["column"] in t._columns:
                 self._sent[col["table"], col["column"]] = t._columns[col["column"]]._node
-        return Job(
-            self, self._rt.run(graph, _workers(self._workers), options, meta, {meta["bundle"]: str(path)})
-        )
+        return Job(self, self._rt.run(graph, _workers(self._workers), options, meta, _paths(blobs)))
 
     def _yields(self, targets) -> list[Table]:
         """Named tables writing the yields of a listed `.result`'s call: listing it fills them."""
@@ -355,16 +354,6 @@ def _workers(workers: dict) -> list[dict]:
 
 def _column_batch(batch: pa.RecordBatch) -> pa.RecordBatch:
     """One batch of `get_column` as `value`, keeping its field's codec tag."""
-    field, chunk = batch.schema.field(0), batch.column(0)
-    meta = field.metadata or {}
-    if (
-        codec.TAG not in meta
-        and pa.types.is_struct(chunk.type)
-        and [f.name for f in chunk.type] == ["data", "shape"]
-    ):
-        meta = {**meta, codec.TAG: b"tensor:numpy"}  # a computed column's runs keep no top-level tag yet
-    if codec.TAG not in meta and chunk.type == codec.BLOB:
-        meta = {**meta, codec.TAG: b"blob"}
     return pa.RecordBatch.from_arrays(
-        [chunk], schema=pa.schema([field.with_name("value").with_metadata(meta)])
+        [batch.column(0)], schema=pa.schema([batch.schema.field(0).with_name("value")])
     )

@@ -8,9 +8,10 @@ import subprocess
 import sys
 import time
 
-import fieldgraph as fg
 import pytest
 from _kit import RTT, MiB, Proxy, discard, memcpy_floor, record, tcp_floor, timed
+
+import fieldgraph as fg
 
 pytestmark = pytest.mark.speed
 ROWS, CELL = 256, 256 * 1024
@@ -54,7 +55,9 @@ def test_shared_memory_link_reaches_memcpy_floor(tmp_path, monkeypatch):
     t = p.table("t", [{"id": i, "b": data[i * CELL : (i + 1) * CELL]} for i in range(ROWS)])
     p.get(t.b)
     here = timed(lambda: p.get(t.b), repeat=5)
-    out = subprocess.run([sys.executable, "-c", GET, store], capture_output=True, text=True, timeout=60)
+    out = subprocess.run(
+        [sys.executable, "-c", GET, store], check=True, capture_output=True, text=True, timeout=60
+    )
     there = json.loads(out.stdout.strip().splitlines()[-1])
     link = ROWS * CELL / max(there - here, 1e-6)
     pct = record("shared-memory Link", link, memcpy_floor(), unit="B/s", host_s=here, dialer_s=there)

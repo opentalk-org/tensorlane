@@ -5,19 +5,18 @@ import os
 import socket
 import ssl
 import subprocess
+from pathlib import Path
 
-import fieldgraph as fg
 import pytest
 from conftest import FG, wait_until
+
+import fieldgraph as fg
 
 pytestmark = pytest.mark.cluster_only
 
 
 def token(cluster, *flags: str) -> str:
-    out = subprocess.run([FG, "token", "create", *flags, "--cluster", cluster.clients, "--json"],
-                         env=cluster.env("owner"), capture_output=True, text=True, timeout=30)  # fmt: skip
-    assert out.returncode == 0, out.stderr
-    return json.loads(out.stdout)["secret"]
+    return cluster.token(*flags)["secret"]  # the cluster's first token is its owner's
 
 
 def as_(monkeypatch, cluster, secret: str, name: str) -> "fg.Project":
@@ -33,10 +32,20 @@ def creds(x: int) -> str:
     return " ".join(sorted(k for k in os.environ if k.startswith(("AWS_", "FG_STORE", "FG_TOKEN"))))
 
 
-def sealed(x: int) -> str:
-    value = fg.secret("api").value
+def sealed(x: int, value: str) -> str:
     print("printed:", value)
     return value[::-1]
+
+
+def listening(pid: int) -> list[int]:
+    """The TCP ports process `pid` listens on."""
+    inodes = {os.readlink(f"/proc/{pid}/fd/{fd}") for fd in os.listdir(f"/proc/{pid}/fd")}
+    ports = []
+    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+        f = line.split()
+        if f[3] == "0A" and f"socket:[{f[9]}]" in inodes:
+            ports.append(int(f[1].split(":")[1], 16))
+    return ports
 
 
 def test_org_tokens_keep_organizations_apart(cluster, monkeypatch):
@@ -88,14 +97,16 @@ def test_table_write_token_owns_the_table(cluster, monkeypatch):
 
 def test_node_policy_decides_hosts_variables_and_op_versions(cluster, monkeypatch, tmp_path):
     policy = tmp_path / "policy.toml"
-    policy.write_text('ops = ["env_var"]\nvariables = ["ALLOWED"]\n')
+    policy.write_text(json.dumps({"ops": ["env_var"], "env": ["ALLOWED"]}))
     cluster.signal("node-b", 9)
     node_token = token(cluster, "--node", "--policy", str(policy))
     env = cluster.env("node-b", FG_STORE=cluster.store, FG_TOKEN=node_token, ALLOWED="yes", FORBIDDEN="no")
     cluster.procs["node-b"] = subprocess.Popen([FG, "node", "--connect", cluster.nodes, "--policy", str(policy)],
                                                env=env)  # fmt: skip
     p = fg.project("pol", cluster=cluster.clients)
-    wait_until(lambda: p.sql("SELECT id FROM fg.nodes WHERE alive AND id = 'node-b'").to_pylist(), deadline=30)
+    wait_until(
+        lambda: p.sql("SELECT id FROM fg.nodes WHERE alive AND id = 'node-b'").to_pylist(), deadline=30
+    )
     t = p.table("t", [{"id": "1", "x": 1}])
     t["v"] = fg.op(env_var)(t.x)
     t["c"] = fg.op(creds)(t.x)
@@ -103,13 +114,12 @@ def test_node_policy_decides_hosts_variables_and_op_versions(cluster, monkeypatc
     job = p.run(t.v, t.c).wait(60)
     assert p.get(t.v) == ["yes|"]
     assert job.status == "failed"
-    assert "policy" in p.sql(f"SELECT error FROM fg.jobs WHERE id = '{job.id}'").to_pylist()[0]["error"]
+    errors = p.sql(f"SELECT message FROM fg.errors WHERE job = '{job.id}'").to_pylist()
+    assert any("policy" in e["message"] for e in errors), errors
 
 
 def test_data_port_answers_an_unauthenticated_peer_with_an_error_only(cluster):
-    p = fg.project("d", cluster=cluster.clients)
-    data = p.sql("SELECT data FROM fg.nodes WHERE data IS NOT NULL").to_pylist()
-    host, port = data[0]["data"].rsplit(":", 1)
+    host, port = "127.0.0.1", listening(cluster.procs["node-a"].pid)[0]  # a node's only listener
     context = ssl.create_default_context(cafile=os.environ["FG_CA"])
     context.check_hostname = False
     with socket.create_connection((host, int(port)), timeout=10) as raw:
@@ -124,13 +134,11 @@ def test_data_port_answers_an_unauthenticated_peer_with_an_error_only(cluster):
 
 
 def test_revoked_token_cannot_connect(cluster, monkeypatch):
-    out = subprocess.run([FG, "token", "create", "--org", "acme", "--cluster", cluster.clients, "--json"],
-                         env=cluster.env("owner"), capture_output=True, text=True)  # fmt: skip
-    made = json.loads(out.stdout)
+    made = cluster.token("--org", "acme")
     p = as_(monkeypatch, cluster, made["secret"], "r")
     p.table("t", [{"id": "1"}])
     revoke = subprocess.run([FG, "token", "revoke", made["id"], "--cluster", cluster.clients],
-                            env=cluster.env("owner"), capture_output=True)  # fmt: skip
+                            env=cluster.env("owner"), capture_output=True, check=False)  # fmt: skip
     assert revoke.returncode == 0
     with pytest.raises(fg.PermissionDenied):
         as_(monkeypatch, cluster, made["secret"], "r")
@@ -148,12 +156,12 @@ def test_workers_get_no_node_cloud_credentials(p, cluster):
 def test_secrets_resolve_on_workers_and_stay_sealed(p, cluster):
     def secret_set(value: str) -> None:
         out = subprocess.run([FG, "secret", "set", "api", "--project", p.name, "--cluster", cluster.clients],
-                             input=value, env=cluster.env("owner"), capture_output=True, text=True)  # fmt: skip
+                             input=value, env=cluster.env("owner"), capture_output=True, text=True, check=False)  # fmt: skip
         assert out.returncode == 0, out.stderr
 
     secret_set("hunter2-value")
     t = p.table("t", [{"id": "1", "x": 1}])
-    t["s"] = fg.op(sealed)(t.x)
+    t["s"] = fg.op(sealed)(t.x, fg.secret("api"))
     job = p.run(t.s).wait(60)
     assert job.status == "succeeded" and p.get(t.s) == ["eulav-2retnuh"]
     logs = "\n".join(r["line"] for r in p.sql("SELECT line FROM fg.logs").to_pylist())
@@ -168,8 +176,7 @@ def test_secrets_resolve_on_workers_and_stay_sealed(p, cluster):
 
 def test_unset_secret_fails_naming_it(p):
     t = p.table("t", [{"id": "1", "x": 1}])
-    t["s"] = fg.op(sealed)(t.x)
+    t["s"] = fg.op(sealed)(t.x, fg.secret("api"))
     job = p.run(t.s).wait(60)
     assert job.status in ("failed", "partial")
-    errors = p.sql("SELECT message FROM fg.errors").to_pylist() + p.sql("SELECT error FROM fg.jobs").to_pylist()
-    assert any("api" in str(e) for e in errors)
+    assert any("api" in e["message"] for e in p.sql("SELECT message FROM fg.errors").to_pylist())

@@ -61,6 +61,8 @@ pub struct Publisher {
     stale: BTreeSet<u64>,
     /// The table's `index=` columns: each fragment gets an index run per column.
     pub index: Vec<String>,
+    /// The publishers of the lease's other tables, which publish with it (`publish_all`).
+    pub(crate) siblings: Vec<Publisher>,
 }
 
 impl Publisher {
@@ -105,6 +107,7 @@ impl Publisher {
             refused,
             stale,
             index: vec![],
+            siblings: vec![],
         }
     }
 
@@ -126,8 +129,11 @@ impl Publisher {
     /// Nothing waits for the next part.
     pub fn is_idle(&self) -> bool {
         let p = &self.next;
-        let records =
-            p.links.is_empty() && p.chains.is_empty() && p.parents.is_empty() && p.values.is_empty();
+        let records = p.links.is_empty()
+            && p.chains.is_empty()
+            && p.parents.is_empty()
+            && p.values.is_empty()
+            && p.expanded.is_empty();
         p.cells.is_empty()
             && p.files.is_empty()
             && p.packs.is_empty()
@@ -156,7 +162,7 @@ impl Publisher {
         let held = match self.outbox.try_hold(bytes) {
             Some(held) => held,
             None => {
-                self.publish(Round::Now).await?;
+                self.publish_all(Round::Now).await?;
                 self.awaiting(async move { outbox.hold(bytes).await }).await?
             }
         };
@@ -164,7 +170,7 @@ impl Publisher {
         match self.outbox.try_id() {
             Some(id) => Ok(id),
             None => {
-                self.publish(Round::Now).await?;
+                self.publish_all(Round::Now).await?;
                 self.awaiting(async move { ids.id().await }).await
             }
         }
@@ -234,6 +240,10 @@ impl Publisher {
 
     pub fn parent(&mut self, r: ParentRecord) {
         self.next.parents.push(r);
+    }
+
+    pub fn expanded(&mut self, e: fg_model::part::Expanded) {
+        self.next.expanded.push(e);
     }
 
     pub fn value(&mut self, r: ValueRecord) {

@@ -224,7 +224,8 @@ class S3:
             time.sleep(self.delay)  # the store's latency, not a wait for a condition
             body = b"".join(app(environ, start_response))
             self.sent += len(body)
-            self.log.append((s3_kind(method, query), environ["PATH_INFO"], start, time.monotonic()))
+            where = " ".join(filter(None, (environ["PATH_INFO"], environ.get("HTTP_RANGE"))))
+            self.log.append((s3_kind(method, query), where, start, time.monotonic()))
             return [body]
 
         self.server = make_server("127.0.0.1", 0, counted, threaded=True)

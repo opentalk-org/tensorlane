@@ -61,7 +61,8 @@ class Blob(_Base):
     def at(cls, root: str, hash: str, at: bytes | None, fetch: Fetch) -> "Blob":
         local = os.path.join(root, "fg-blobs", hash)
         b = cls(local)
-        b.hash, b.pack, b.size, b._fetch, b._filled, b._local = hash, at, None, fetch, False, local
+        size = int.from_bytes(at[10:16], "little") if at else None  # `at` = pack u32, off u48, len u48
+        b.hash, b.pack, b.size, b._fetch, b._filled, b._local = hash, at, size, fetch, False, local
         return b
 
     def with_segments(self, *segments) -> pathlib.Path:

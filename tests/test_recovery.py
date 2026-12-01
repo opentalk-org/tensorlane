@@ -109,9 +109,12 @@ def test_fresh_host_restores_from_snapshot_and_readopts_newer_rounds(cluster, mo
     job = p.run(t.y).wait(30)
     assert job.status == "succeeded"
     monkeypatch.setenv("FG_TOKEN", owner_token(cluster))  # tokens survive: no anonymous client from now on
-    cluster.restart("server", "--snapshot-interval", "1h")  # one snapshot as it starts
-    wait_until(lambda: head(cluster).exists() and seq_of(cluster) > 1, deadline=20)
-    p = cluster.project()  # every change below comes after the snapshot
+    cluster.restart("server", "--snapshot-interval", "1h")
+    p = cluster.project()
+    p.sql("SELECT 1")  # the project's catalog opens, and snapshots as it does
+    wait_until(
+        lambda: head(cluster).exists() and seq_of(cluster) > 1, deadline=20
+    )  # every change below is later
     t = p.table("t")
     t.append(numbers(3, 5))
     t["y"] = fg.op(triple)(t.x)  # a new recipe
@@ -136,6 +139,7 @@ def test_clean_shutdown_takes_a_snapshot(cluster):
     p = cluster.project()
     t = p.table("t", numbers(0, 3))
     cluster.restart("server", "--snapshot-interval", "1h")
+    cluster.project().sql("SELECT 1")  # the project's catalog opens, and snapshots as it does
     wait_until(lambda: head(cluster).exists() and seq_of(cluster) > 1, deadline=20)
     p = cluster.project()
     t = p.table("t")
@@ -150,6 +154,7 @@ def test_interrupted_snapshot_upload_keeps_the_previous_head(cluster):
     p = cluster.project()
     p.table("t", numbers(0, 3))
     cluster.restart("server", "--snapshot-interval", "100ms")
+    cluster.project().sql("SELECT 1")
     wait_until(lambda: head(cluster).exists() and seq_of(cluster) > 1, deadline=20)  # a snapshot holding t
     snapshots = head(cluster).parent / "snapshots"
     snapshots.chmod(0o555)  # every later upload fails and retries

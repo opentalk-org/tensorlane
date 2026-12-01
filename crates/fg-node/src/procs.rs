@@ -291,6 +291,7 @@ impl Procs {
         let socket = self.dir.path().join(format!("w{}.sock", self.spawned.fetch_add(1, Relaxed)));
         let listener = Listener::bind(&socket, Carrier::Memfd).await?;
         let mut cmd = Command::new(launch.python.as_deref().unwrap_or(launcher.argv[0].as_ref()));
+        launch.hidden.iter().for_each(|k| drop(cmd.env_remove(k)));
         cmd.args(&launcher.argv[1..]).envs(launch.vars.iter().cloned()).env(fg_link::WORKER_ENV, &socket);
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         unsafe { cmd.pre_exec(crate::budget::isolate) };
