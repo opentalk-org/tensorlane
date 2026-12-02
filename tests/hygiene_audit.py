@@ -103,7 +103,7 @@ def collect_errors(config, mode: str) -> tuple[list[dict], bool] | None:
 def flat(values, depth: int = 0) -> list:
     out = []
     for v in values:
-        if isinstance(v, (str, int)):
+        if isinstance(v, (str, int)) or type(v).__name__ == "Column":
             out.append(v)
         elif isinstance(v, dict) and depth < 2:
             out += [*v, *flat(v.values(), depth + 1)]

@@ -74,32 +74,32 @@ struct Open {
 
 /// The chunks a parent sent: first child, fragment, offset in it, rows.
 type Chunks = Vec<Placed>;
+type OutPipe = (mpsc::Sender<(Pos, Out)>, mpsc::Receiver<(Pos, Out)>);
 /// The 1→N driver.
 pub(crate) struct Expand {
     parents: Arc<Parents>,
     permits: Arc<Semaphore>,
     tasks: JoinSet<Result<()>>,
-    /// Parents running, indexed by `_pos`.
     open: BTreeMap<Pos, Open>,
-    /// Shared bounded output queue for every open parent.
-    out_tx: mpsc::Sender<(Pos, Out)>,
-    out_rx: mpsc::Receiver<(Pos, Out)>,
-    /// Parents that ended in this lease, with the chunks they sent.
+    out: OutPipe,
     ended: BTreeMap<Pos, Chunks>,
-    /// The output table and its Lance version at the lease start: children committed before.
     output: Option<(TableId, u64)>,
     reuse: Reuse,
-    /// Chunks waiting to share a fragment, and since when.
     fill: Fill,
     since: Option<std::time::Instant>,
-    /// Notified by each parent output.
     wake: Arc<tokio::sync::Notify>,
-    /// Parents waiting to share a call, and how many a call takes (`batcher::Limit::rows`).
     pending: Vec<Parent>,
     limit: Arc<batcher::Limit>,
-    /// Input voids of running parents to vet against their rows' next versions, and whether a round
-    /// passed since: a row back with the same call key goes on (core-model: "Parent changed").
+    /// Input voids of running parents to vet against their next versions, and whether a round passed.
     vet: (Vec<PosRange>, bool),
+}
+
+fn check(done: std::result::Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
+    match done {
+        Err(e) if e.is_cancelled() => Ok(()),
+        Err(e) => Err(Error::Failed(format!("a parent task failed: {e}"))),
+        Ok(res) => res,
+    }
 }
 
 impl Expand {
@@ -112,29 +112,21 @@ impl Expand {
         let (retries, timeout) =
             (spec.op.exec.retries.max(1), spec.op.exec.timeout_ms.map(std::time::Duration::from_millis));
         let policy = Policy { retries, timeout, backoff: Default::default() };
-        let parents = Arc::new(Parents::new(spec, slots, policy));
-        let (permits, tasks, open) =
-            (Arc::new(Semaphore::new(in_flight.max(1))), JoinSet::new(), BTreeMap::new());
-        let (fill, since, wake) = (Fill::default(), None, Arc::new(tokio::sync::Notify::new()));
-        let (pending, limit, ended, vet) =
-            (vec![], Arc::new(batcher::Limit::new(1)), BTreeMap::new(), (vec![], false));
-        let (out_tx, out_rx) = mpsc::channel((in_flight.max(1) * AHEAD).max(64));
         Expand {
-            parents,
-            permits,
-            tasks,
-            open,
-            out_tx,
-            out_rx,
-            ended,
+            parents: Arc::new(Parents::new(spec, slots, policy)),
+            permits: Arc::new(Semaphore::new(in_flight.max(1))),
+            tasks: JoinSet::new(),
+            open: BTreeMap::new(),
+            out: mpsc::channel((in_flight.max(1) * AHEAD).max(64)),
+            ended: BTreeMap::new(),
             output,
             reuse,
-            fill,
-            since,
-            wake,
-            pending,
-            limit,
-            vet,
+            fill: Fill::default(),
+            since: None,
+            wake: Arc::new(tokio::sync::Notify::new()),
+            pending: vec![],
+            limit: Arc::new(batcher::Limit::new(1)),
+            vet: (vec![], false),
         }
     }
 
@@ -197,12 +189,6 @@ impl Expand {
         self.void(doubts, sink).await
     }
 
-    /// Voids, once, the children of the parents deleted since their fragment was expanded.
-    async fn sweep(&mut self, sink: &mut Sink) -> Result<()> {
-        let deleted = self.reuse.deleted();
-        self.void(deleted, sink).await
-    }
-
     /// Voids the children of the parents within `ranges`, here and downstream: a running parent
     /// stops; what this lease sent is voided, and what earlier ones committed is found by a scan.
     async fn void(&mut self, ranges: Vec<PosRange>, sink: &mut Sink) -> Result<()> {
@@ -240,7 +226,7 @@ impl Expand {
         let permit = loop {
             let wake = tokio::select! {
                 p = self.permits.clone().acquire_owned() => Wake::Slot(p.expect("the permits never close")),
-                Some(out) = self.out_rx.recv() => Wake::Out(out),
+                Some(out) = self.out.1.recv() => Wake::Out(out),
                 _ = sink.due() => Wake::Due,
             };
             match wake {
@@ -278,30 +264,24 @@ impl Expand {
         Ok(())
     }
 
-    /// Takes what the parents handed over; with `all`, until every parent ended.
+    /// Takes what the parents handed over; with `all`, until every parent and call task ended.
     async fn drain(&mut self, sink: &mut Sink, all: bool) -> Result<()> {
         let mut left = (self.open.len() + 1) * AHEAD; // what is queued: an endless parent starves no input
         loop {
-            self.parents.calls()?.into_iter().for_each(|c| sink.call(c));
             while let Some(done) = self.tasks.try_join_next() {
-                if !done.as_ref().is_err_and(|e| e.is_cancelled()) {
-                    done.map_err(|e| Error::Failed(format!("a parent task failed: {e}")))??;
-                }
+                check(done)?;
             }
-            match self.out_rx.try_recv().ok() {
+            self.parents.calls()?.into_iter().for_each(|c| sink.call(c));
+            match self.out.1.try_recv().ok() {
                 Some(out) if !all && left == 1 => {
                     self.wake.notify_one();
                     return self.take(out, sink).await;
                 }
                 Some(out) => (left = left.saturating_sub(1), self.take(out, sink).await?).1,
-                // Waiting for the last parents, what the others sent still commits each interval.
-                None if all && !self.open.is_empty() => tokio::select! {
-                    Some(out) = self.out_rx.recv() => self.take(out, sink).await?,
-                    Some(done) = self.tasks.join_next(), if !self.tasks.is_empty() => {
-                        if !done.as_ref().is_err_and(|e| e.is_cancelled()) {
-                            done.map_err(|e| Error::Failed(format!("a parent task failed: {e}")))??;
-                        }
-                    }
+                // Waiting for the last parents and tasks, what the others sent still commits each interval.
+                None if all && (!self.open.is_empty() || !self.tasks.is_empty()) => tokio::select! {
+                    Some(out) = self.out.1.recv(), if !self.open.is_empty() => self.take(out, sink).await?,
+                    Some(done) = self.tasks.join_next(), if !self.tasks.is_empty() => check(done)?,
                     _ = sink.due() => (self.flush(sink).await?, sink.publish(Round::Interval).await?).1,
                 },
                 None => return Ok(()),
@@ -344,7 +324,8 @@ impl Driver for Expand {
                 }
                 _ => return self.drain(sink, false).await,
             };
-            self.sweep(sink).await?;
+            let deleted = self.reuse.deleted();
+            self.void(deleted, sink).await?;
             sink.read(&[file]);
             for r in 0..batch.num_rows() {
                 let row = batch.slice(r, 1);
@@ -366,7 +347,7 @@ impl Driver for Expand {
                 if self.reuse.stale(sink, self.output, &head.pos).await? {
                     sink.downstream(Msg::Void(vec![PosRange::children(head.pos.clone())])).await;
                 }
-                let tx = crate::parents::Tx::new(head.pos.clone(), self.out_tx.clone(), self.wake.clone());
+                let tx = crate::parents::Tx::new(head.pos.clone(), self.out.0.clone(), self.wake.clone());
                 self.pending.push(Parent::new(row, head, tx));
                 if self.pending.len() >= self.limit.rows() {
                     self.launch(sink).await?;
@@ -401,7 +382,8 @@ impl Driver for Expand {
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.settle(sink).await?;
-            self.sweep(sink).await?; // an emptied input sends no rows; its deleted parents still go
+            let deleted = self.reuse.deleted();
+            self.void(deleted, sink).await?; // an emptied input sends no rows; its deleted parents still go
             self.drain(sink, true).await?;
             self.flush(sink).await?;
             self.reuse.expanded(&self.parents.spec).into_iter().for_each(|e| sink.expanded(e));

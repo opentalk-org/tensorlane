@@ -1593,7 +1593,7 @@ Each test checks a whole class of behaviour against an oracle instead of one cas
 - `every_public_name_is_exercised_and_validated` — generated from `docs/api/fieldgraph.pyi`: each public function and parameter accepts its documented types and refuses others at definition time with an error naming the parameter.
 - `every_contract_example_runs` — every Python and SQL example in docs/contract/*.md and docs/design.md runs and gives its documented output.
 
-`tests/test_faults.py` — **297 lines**
+`tests/test_faults.py` — **316 lines**
 - `a_fault_at_every_store_write_recovers_to_fresh` — a FaultStore fails or delays each PUT, GET and manifest write of a run in turn; a rerun ends equal to a fresh run, with no duplicated or lost rows. The `shapes` program's data gives parents 0, 1 and 2 children, so the expansion writes rows under each fault (a `kids` with no rows declares no columns, model.md).
 - `killing_any_process_at_any_point_recovers` — kill the client, a worker, a node or the server at random points of random programs; reopening and rerunning ends equal to fresh, and committed rows survive. Generated programs with an expansion always give some parent children.
 - `concurrent_clients_are_serializable` — several processes run random edits and runs on one store or cluster; the final state equals some serial order of their committed operations, and every read sees a committed version.
