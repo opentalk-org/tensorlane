@@ -1,9 +1,11 @@
 """Faults against "equal to fresh" (docs/tests.md, "Behaviour categories"): a store request that
 fails or stalls, a process killed at a random point, and concurrent clients."""
 
+import concurrent.futures
 import json
 import os
 import signal
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -28,26 +30,37 @@ SHAPED = Program(
 
 
 class Faulty:
-    """Wraps the moto S3 app: counts the GETs and PUTs of a window and fails or stalls the `at`th
-    (`503` once, `outage`: every request fails for 3 s from it on, `stall` holds it 2 s)."""
+    """Wraps the moto S3 app: per project name in the path, counts GETs and PUTs of a window and
+    fails or stalls the `at`th (`503` once, `outage`: every request fails for 3 s, `stall`: holds 2 s)."""
 
     def __init__(self, s3: S3):
         self.app, s3.server.app = s3.server.app, self
-        self.log, self.at, self.how, self.down = None, -1, "", 0.0
+        self.lock, self.states = threading.Lock(), {}
 
     def __call__(self, environ, start_response):
         kind = s3_kind(environ["REQUEST_METHOD"], environ.get("QUERY_STRING", ""))
         path = environ["PATH_INFO"]
-        if self.log is not None and kind in "GP" and not any(s in path for s in PERIODIC):
-            self.log.append(f"{kind} {path}")
-            if len(self.log) - 1 == self.at:
-                self.down = time.monotonic() + 3 if self.how == "outage" else 0.0
-                if self.how == "503":
-                    return self.fail(start_response, "503 Slow Down", "SlowDown")
-                if self.how == "stall":
-                    time.sleep(2)  # the store's latency, not a wait for a condition
-        if time.monotonic() < self.down:
+        action = None
+        with self.lock:
+            state = next((s for name, s in self.states.items() if f"/{name}/" in path), None)
+            if state is not None:
+                if state["log"] is not None and kind in "GP" and not any(s in path for s in PERIODIC):
+                    state["log"].append(f"{kind} {path}")
+                    if len(state["log"]) - 1 == state["at"]:
+                        if state["how"] == "outage":
+                            state["down"] = time.monotonic() + 3
+                        elif state["how"] == "503":
+                            action = "503"
+                        elif state["how"] == "stall":
+                            action = "stall"
+                if action is None and time.monotonic() < state["down"]:
+                    action = "500"
+        if action == "503":
+            return self.fail(start_response, "503 Slow Down", "SlowDown")
+        if action == "500":
             return self.fail(start_response, "500 Internal Server Error", "InternalError")
+        if action == "stall":
+            time.sleep(2)  # the store's latency, not a wait for a condition
         return self.app(environ, start_response)
 
     @staticmethod
@@ -66,35 +79,41 @@ def test_a_fault_at_every_store_write_recovers_to_fresh(p, mode, s3, tmp_path, m
         cluster = Cluster(tmp_path / "s3c", store=store)
     faults = Faulty(s3)
 
-    def project():
+    def trial(at: int) -> tuple[object, list[str], str]:
         name = f"p{uuid.uuid4().hex[:8]}"
-        return (
+        q = (
             fg.project(name, cluster=cluster.clients)
             if cluster
             else fg.project(name, store=f"{store}/{name}")
         )
-
-    def trial(at: int) -> tuple[object, list[str], str]:
-        q = project()
-        faults.log, faults.at, faults.how, faults.down = [], at, how, 0.0
+        state = {"log": [], "at": at, "how": how, "down": 0.0}
+        with faults.lock:
+            faults.states[name] = state
         try:
-            ns = go(q, prog, wait=20)
-            status = "succeeded"
-        except AssertionError as e:
-            ns, status = None, str(e)
-        log, faults.log, faults.down = faults.log, None, 0.0
-        if status != "succeeded":
-            ns = go(q, prog)  # the healed store: a rerun recovers
-        return snapshot(q, prog, ns), log, status
+            try:
+                ns = go(q, prog, wait=20)
+                status = "succeeded"
+            except AssertionError as e:
+                ns, status = None, str(e)
+            with faults.lock:
+                log, state["log"], state["down"] = list(state["log"]), None, 0.0
+            if status != "succeeded":
+                ns = go(q, prog)  # the healed store: a rerun recovers
+            return snapshot(q, prog, ns), log, status
+        finally:
+            q._conn.close()
+            with faults.lock:
+                faults.states.pop(name, None)
 
     try:
         fresh, requests, _ = trial(-1)
         assert fresh == oracle(prog), "the fault-free run"
-        problems = []
-        started = time.monotonic()
-        for at in range(0, len(requests), -(-len(requests) // TRIALS)):
+        problems, started = [], time.monotonic()
+        ats = list(range(0, len(requests), -(-len(requests) // TRIALS)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(trial, ats))
+        for at, (got, _, status) in zip(ats, results):
             request = requests[at]
-            got, _, status = trial(at)
             if got != fresh:
                 problems.append(f"{how} at request {at} ({request}, first run {status}): {got}")
             if how != "outage" and status != "succeeded":

@@ -204,7 +204,9 @@ def recorded(owner, attr: str, entry: str):
                     if args and hasattr(args[0], "__dict__")
                     else (*args, *kwargs.values())
                 )
-                names = {*kwargs, *params} | {getattr(a, "name", None) for a in given}
+                names = {*kwargs, *params} | {
+                    a.name for a in given if isinstance(getattr(a, "name", None), str)
+                }
                 words = " ".join(map(str, flat(given)))
                 names |= set(re.findall(r"\w+", words))
                 kind, allowed = type(e).__name__, isinstance(e, ALLOWED)
@@ -253,7 +255,7 @@ def suites(mode: str, report: Path, errors: bool) -> tuple[list[dict], bool]:
     env |= {"FG_HYGIENE_ERRORS": "1"} if errors else {}
     names = ERROR_SUITES if errors else LEAK_SUITES
     env["PYTHONPATH"] = os.pathsep.join([str(TESTS), env.get("PYTHONPATH", "")])
-    workers = "2" if os.environ.get("PYTEST_XDIST_WORKER") else "4"
+    workers = "3" if os.environ.get("PYTEST_XDIST_WORKER") else "4"
     cmd = [sys.executable, "-m", "pytest", "-q", "-n", workers, "-p", "test_hygiene", "--modes", mode]
     cmd += ["--basetemp", str(tmp / "base"), "-p", "no:cacheprovider", *(str(TESTS / s) for s in names)]
     proc = subprocess.Popen(
