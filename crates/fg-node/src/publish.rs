@@ -178,9 +178,9 @@ impl Publisher {
         self.read.retain(|f| !self.committed.contains(f));
     }
 
-    /// Room in the window for `bytes`, and a file id unless they join the open fragment. When the
-    /// window is full, the pending part is sent first, asking for a round now (which seals the
-    /// open fragment); when the id block is used up, so is it.
+    /// Room in the window for `bytes`, and a file id unless they join the open fragment. When the window
+    /// is full, the pending part goes first, asking for a round now (sealing the open fragment); so when
+    /// the ids run out, but for the last one: an owed bundle keeps it for its pack, which that part carries.
     async fn room(&mut self, bytes: u64) -> Result<FileId> {
         Ok(self.space(bytes, None).await?.expect("an id"))
     }
@@ -198,9 +198,9 @@ impl Publisher {
         if joins.is_some_and(|first| self.fit(first).is_some()) {
             return Ok(None);
         }
-        match self.outbox.try_id() {
-            Some(id) => Ok(Some(id)),
-            None => {
+        match (self.bundle.lock().unwrap().is_none() || self.outbox.spare()).then(|| self.outbox.try_id()) {
+            Some(Some(id)) => Ok(Some(id)),
+            _ => {
                 self.publish_all(Round::Now).await?;
                 Ok(Some(self.awaiting(async move { ids.id().await }).await?))
             }

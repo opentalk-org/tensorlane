@@ -224,6 +224,11 @@ impl Outbox {
         ids.front_mut()?.next().map(FileId)
     }
 
+    /// Whether more than one id is left before a refill.
+    pub fn spare(&self) -> bool {
+        self.ids.0.lock().unwrap().iter().map(|b| b.end - b.start).sum::<u64>() > 1
+    }
+
     /// Whether an id is left before a refill.
     pub fn has_id(&self) -> bool {
         self.ids.0.lock().unwrap().iter().any(|b| !b.is_empty())

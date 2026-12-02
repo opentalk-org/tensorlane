@@ -1,10 +1,13 @@
 use super::*;
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use fg_link::Stream;
-use fg_model::ids::Key;
+use fg_model::ids::{GenId, Key, Pos, TableId};
+use fg_model::wire::Msg;
 use fg_model::wire::Round;
 use fg_model::wire::{Follower, LinkRecord};
+use fg_store::objstore::Store;
 use futures::FutureExt;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 #[tokio::test]
@@ -204,4 +207,42 @@ async fn a_stored_checkpoint_is_read_from_its_span() {
     let start = fg_model::wire::ChainStart { call_key, block: 0, from: 0, links };
     assert_eq!(checkpoint(&store, &[start], &hash).await.unwrap(), bytes);
     assert!(checkpoint(&store, &[], &hash).await.is_err(), "a state the lease does not place");
+}
+
+#[tokio::test]
+async fn an_owed_bundle_keeps_the_last_id_for_its_pack_so_its_files_get_a_refill() {
+    let (node, coordinator) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await.unwrap();
+    let outbox = Outbox::new(Window::new(1 << 20), 1..9);
+    let mut p =
+        crate::publish::Publisher::new(GenId(1), TableId(3), node.open("publish").await.unwrap(), outbox);
+    let s = fg_testkit::TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    *p.bundle.lock().unwrap() = Some((store.clone(), "cd".repeat(32), b"code".to_vec()));
+    let (tx, mut parts) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let stream = coordinator.accept().await.unwrap();
+        while let Ok(Some(msg)) = stream.recv().await {
+            let Msg::Part(part) = msg else { continue };
+            // As the coordinator: an ack refills only once committed files used up half the block.
+            let ids = if part.files.is_empty() { 0..0 } else { 100 * part.seq..100 * part.seq + 8 };
+            stream.send(Msg::Ack { seq: part.seq, ids, blocks: 0..0, siblings: vec![] }).await.unwrap();
+            drop(tx.send(*part));
+        }
+    });
+    for i in 0..10 {
+        let (id, pos): (ArrayRef, ArrayRef) =
+            (Arc::new(StringArray::from(vec![format!("r{i}")])), Arc::new(Pos::to_arrow(&[Pos(vec![i])])));
+        let rows = RecordBatch::try_from_iter([("_id", id), ("_pos", pos)]).unwrap();
+        let wrote = tokio::time::timeout(std::time::Duration::from_secs(5), p.rows(&store, &rows)).await;
+        wrote.expect("the 9th fragment waits for a refill that its own held files would bring").unwrap();
+    }
+    let first = loop {
+        let part =
+            tokio::time::timeout(std::time::Duration::from_secs(5), parts.recv()).await.unwrap().unwrap();
+        if !part.files.is_empty() {
+            break part;
+        }
+    };
+    let bundle = first.bundle.expect("the bundle pack goes with the first files");
+    assert!(first.packs.iter().any(|k| k.id == bundle) && first.files.len() == 7, "{first:?}");
 }

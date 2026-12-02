@@ -519,7 +519,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_blob_value_constant_opens_to_the_value_through_its_field_path` — `records::open_values` at lease load: a constant holding a blob value's address (inside a list) becomes the value's field `n`, read from the blob; its hash stays and the address marker is gone.
 - `held_one_row_batches_become_one_batch_per_64_in_order` — `records::hold` (a publisher's records and chain yields, an actor's log rows, held until the next part) concatenates each run of 64 small batches at the tail into one, in order: rows held for a 10 s commit interval cost their bytes, not arrays and a schema per row (`speed_actor_memory_bounded`, `speed_loop_memory_bounded`).
 
-`crates/fg-node/src/tests/upload.rs` — **207 lines**
+`crates/fg-node/src/tests/upload.rs` — **248 lines**
 - `upload_window_is_the_outbox` — a full window asks for a `now` round; there is no second queue; `depth` is the share held.
 - `one_ack_names_the_sibling_streams_the_round_committed` (K9) — an `Ack` on one stream of a lease applies the seqs it names to the outboxes of the lease's other streams (one Ack per round and lease).
 - `a_sibling_short_of_ids_publishes_every_table_so_the_refill_comes` — a sibling table (`fg.logs`) that runs out of file ids while writing its records first publishes every table of the lease, so the round that sees the used ids refills them (it deadlocked).
@@ -527,6 +527,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `rows_are_pushed_to_each_follower_on_its_edge` (O-D5) — `Push` opens `edge/<writer>/<table>/<follower>`; a follower that leaves is closed.
 - `a_slow_follower_holds_the_output_within_its_edge_credit` (O-D5) — a follower that reads nothing holds the writer within its edge's credit; once it reads, every row reaches it live.
 - `a_follower_set_after_rows_went_out_gets_no_edge` (O-D5) — a follower that joins after rows were pushed missed them: no edge opens to it (it is relet from the store).
+- `an_owed_bundle_keeps_the_last_id_for_its_pack_so_its_files_get_a_refill` — with one id left and the run's bundle owed, the part goes first and carries the bundle pack with its files; else the pack waits for a refill that only an ack of those held files brings, and the lease hangs.
 
 `crates/fg-node/src/tests/procs.rs` — **342 lines**
 - `idle_workers_never_hold_the_node_past_its_cap` — with a cap of 2 and workers of four launches that never reuse each other, at most 2 stay alive: a new worker first stops the oldest idle one; three held at once all run (no call is refused), and once given back the extra one exits.
