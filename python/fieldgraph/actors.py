@@ -44,7 +44,7 @@ class Actor:
         )
 
         def call(*args, **kwargs) -> Future:
-            if kwargs or len(args) != n:
+            if kwargs or len(args) != n or not rows:  # a keyword-only parameter takes no positional
                 bound = sig.bind(*args, **kwargs)
                 bound.apply_defaults()
                 args = tuple(bound.arguments.values())

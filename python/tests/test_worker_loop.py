@@ -139,6 +139,8 @@ def test_worker_seeds_generators_from_the_call_seed(module, tmp_path, monkeypatc
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
     monkeypatch.delitem(sys.modules, "torch", raising=False)  # another test may have imported the real one
+    monkeypatch.setattr(link, "SEEDS", [s for s in link.SEEDS if s is not link._PENDING.get("torch")])
+    monkeypatch.delitem(link._PENDING, "torch", raising=False)  # and seeded it
     worker.seed_all(seed := 2**40 + 7)
     assert "torch" not in sys.modules, "seeded only once imported"
     drawn = random.random(), np.random.random()
@@ -183,6 +185,7 @@ def test_a_call_over_rows_seeds_each_row_and_fails_rows_alone(module):
 def test_concurrent_calls_each_keep_their_own_tmpdir(module, tmp_path):
     m = module(
         "import asyncio, tempfile\n"
+        "import fieldgraph as fg\n"
         "seen, made = [], []\n"
         "async def where(x):\n"
         "    seen.append(tempfile.gettempdir())\n"
@@ -190,6 +193,7 @@ def test_concurrent_calls_each_keep_their_own_tmpdir(module, tmp_path):
         "        await asyncio.sleep(0)\n"
         "    made.append(tempfile.mkdtemp())\n"
         "    return made[-1]\n"
+        "where = fg.op(where, concurrency=2)  # both calls run at once\n"
     )
     (tmp_path / "0").mkdir(), (tmp_path / "1").mkdir()  # the node makes each call's directory
     before = (os.environ.get("TMPDIR"), tempfile.tempdir, tempfile.gettempdir())
@@ -206,10 +210,12 @@ def test_sync_calls_each_get_a_thread_so_none_waits_for_a_blocked_one(module):
     # A `by=` call keeps up to 64 bucket calls open on one process, each blocked in its reads:
     # on asyncio's default pool (at most 32 threads) the later ones never started.
     m = module(
-        "import threading\nmet = threading.Barrier(40, timeout=10)\ndef meet(x):\n    met.wait()\n    return x\n"
+        "import threading, typing\nmet = threading.Barrier(40, timeout=10)\n"
+        "def meet(xs: typing.Iterator[int]):\n    met.wait()\n    return sum(xs)\n"
     )
-    got = serve(m, *[("meet", {"x": [i]}) for i in range(40)])
-    assert [reply[0][1] for reply in got] == [[i] for i in range(40)], "all 40 met while blocked"
+    row = lambda i: ({"Input": {"param": "xs", "pass": 0, "end": True}}, codec.encode({"value": [i]}))
+    got = serve(m, *[("meet", {}, row(i)) for i in range(40)])
+    assert [reply[-2][1] for reply in got] == [[i] for i in range(40)], "all 40 met while blocked"
 
 
 def test_a_row_running_long_sends_the_rows_before_it_first(module):

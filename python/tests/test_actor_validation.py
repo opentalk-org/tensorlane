@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 import fieldgraph as fg
@@ -76,7 +78,11 @@ def test_actor_definition_rules(p):
     assert (
         b'"Actor":"c"' in ir and len(blobs) == 1 and workers == [] and future.result() == 7 == future.result()
     )
-    assert a.zero(1) and a.make(2) and [c[3].schema.names for c in p.calls[1:]] == [["x"], ["a"]]
+    assert a.zero(1) and a.make(2)
+    deadline = time.monotonic() + 5  # a batch goes 1 ms after its first call
+    while len(p.calls) < 3 and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert [c[3].schema.names for c in p.calls[1:]] == [["x"], ["a"]]
     with a:
         pass
     assert p.calls[-1] == ("stop", "c")

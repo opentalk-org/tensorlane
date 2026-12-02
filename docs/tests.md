@@ -230,7 +230,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_value_argument_brings_its_value_into_the_graph` — a per-row op taking `Value` `total` puts the Value node in the graph IR, so a consumer in the same job waits for it.
 - `a_kept_query_result_does_not_keep_its_project_open` — a `p.sql(...)` Result kept after `del p` lets the project close (its runtime and workers go).
 
-`python/tests/test_worker_loop.py` — **230 lines**
+`python/tests/test_worker_loop.py` — **236 lines**
 - `sync_calls_each_get_a_thread_so_none_waits_for_a_blocked_one` — 40 sync calls blocked at once all run: a `by=` process holds up to 64 open bucket calls.
 - `one_call_stream_per_op_shape` — the worker loop serves row, expand and stream calls over one stream type each.
 - `exceptions_cross_with_type_message_and_traceback` — a raised exception is serialized with its type, message and traceback; an unpicklable one falls back to text; stdin is `/dev/null`; fd capture marks of concurrent calls may arrive in any order.
@@ -1112,7 +1112,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 
 ### MVP 4 · Unit, Python — 50 lines, 1 test
 
-`python/tests/test_actor_validation.py` — **82 lines**
+`python/tests/test_actor_validation.py` — **88 lines**
 - `actor_definition_rules` — table: a non-class op; `batch`, `by`, `stream` or `concurrency>1`; public generator methods; class `stop`, `__enter__` or `__exit__`; unknown or private method names raise `AttributeError`; method signatures bind without `self`.
 
 ### MVP 4 · Unit, Rust — 303 lines, 11 tests

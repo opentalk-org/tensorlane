@@ -24,22 +24,8 @@ import typing
 
 from fieldgraph import _native, bind, blob, tensor
 from fieldgraph.bind import Op
-from fieldgraph.link import (
-    END,
-    QUICK,
-    SEEDS,
-    SLOW,
-    Finished,
-    Gives,
-    Inbox,
-    Stream,
-    Yields,
-    checkpoint,
-    native,
-    seed_all,
-    state_value,
-    turn,
-)
+from fieldgraph.calls import Finished, Gives, Yields, checkpoint, turn
+from fieldgraph.link import END, QUICK, SEEDS, SLOW, Inbox, Stream, native, seed_all, state_value
 
 _TMPDIR: contextvars.ContextVar[str | None] = contextvars.ContextVar("fg_tmpdir", default=None)
 _gettempdir = tempfile.gettempdir
@@ -313,10 +299,7 @@ async def _serve(inbox: Inbox) -> None:
         _TMPDIR.set(call["tmpdir"])  # this call's context only: calls run concurrently
         inbox.tmp = call["tmpdir"]
     o = bind.load(call["entry"])
-    streams = call.get("streams", o.streams)
-    cells = not (call.get("batch") or streams or o.yields)  # a call of rows the node can call elsewhere
-    give = (lambda: inbox.send({"Gave": 0})) if cells else None
-    async with turn(call["entry"], o.concurrency, not streams, give) as runs:
+    async with turn(call, o, inbox) as runs:
         if not runs:
             return
         start, gpu = time.perf_counter(), tensor.gpu_clock()
