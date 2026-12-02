@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 from conftest import run_script
-from hypothesis import example, given
+from hypothesis import assume, example, given
 from hypothesis import strategies as st
 from programs import (
     EXTRAS,
@@ -136,6 +136,7 @@ def test_incremental_equals_fresh(p, request, extras):
     @given(h=st.builds(History, programs("row", extras), st.lists(edits, max_size=5).map(tuple)))
     def check(h):
         final, lines = h.play()
+        assume("expand" not in final.extras or oracle(final)["kids"])  # as `programs`: no children, no `v`
         inc, _ = projects.new()
         ns = go(inc, final, lines=lines, ns=go(inc, h.start))
         fresh, _ = projects.new()
