@@ -149,8 +149,8 @@ def test_incremental_equals_fresh(p, request, extras):
 
 
 def job_rows_only(f: Path) -> bool:
-    """An edit-log round holding only `Job` rows: a rerun records its job (run history)."""
-    return f.parent.name == "edits" and all("Job" in e for _, e in json.loads(f.read_text()))
+    """An edit-log round holding only `Job` and `Edge` rows: a rerun records its job (run history)."""
+    return f.parent.name == "edits" and all({"Job", "Edge"} & set(e) for _, e in json.loads(f.read_text()))
 
 
 def tree(store: Path) -> dict:
