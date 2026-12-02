@@ -196,7 +196,9 @@ async fn relet_feed_redelivers_uncommitted_rows() {
 async fn relet_waits_until_the_fenced_gen_has_no_pending_parts() {
     let (s, p) = open("relet_waits_until_the_fenced_gen_has_no_pending_parts").await;
     table(&p, 1, 20).await;
-    s.faults.inject(fg_testkit::Op::Put, "tables/", fg_testkit::Action::Block); // a round stays in flight
+    // A round's commit (table 3's manifest) stays in flight; the node's cell runs go through, else
+    // its parts never reach a round and a relet is due once any round ends.
+    s.faults.inject(fg_testkit::Op::Put, "tables/3/_versions", fg_testkit::Action::Block);
     let job = p.run(&pid_graph()).await.unwrap();
     let (zombie, generation) = holder_of(&p, &job, true).await;
     eventually(DEADLINE, async || s.faults.blocked() > 0).await;
@@ -205,8 +207,11 @@ async fn relet_waits_until_the_fenced_gen_has_no_pending_parts() {
     }
     let alive = "SELECT CAST(count(*) AS VARCHAR) FROM fg.nodes WHERE alive";
     eventually(DEADLINE, async || texts(&p, alive).await == ["1"]).await; // the gen is fenced
-    let relet = leases(&p, &job).await.into_iter().any(|l| l.1 != generation);
-    assert!(!relet, "no relet while the fenced gen's round can still close");
+    let all = leases(&p, &job).await;
+    assert!(
+        all.iter().all(|l| l.1 == generation),
+        "no relet while the fenced gen's round can still close: {all:?}"
+    );
     s.faults.clear("tables/");
     assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
     let ys = texts(&p, "SELECT CAST(y AS VARCHAR) FROM t ORDER BY _pos").await;

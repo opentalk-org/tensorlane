@@ -634,10 +634,10 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `dial_falls_back_to_relay` — with the direct route blocked, the stream goes through the coordinator relay with the same semantics.
 - `peer_token_is_the_certificate_else_the_hello` — the listener's peer token is the client certificate's CN, else the `FG_TOKEN` the hello carries, else none.
 
-`crates/fg-embed/tests/fencing.rs` — **340 lines** (several nodes in one process; carriers cut by the test; a view `u` over `t.y` is the downstream stage)
+`crates/fg-embed/tests/fencing.rs` — **345 lines** (several nodes in one process; carriers cut by the test; a view `u` over `t.y` is the downstream stage)
 - `readdressable_consumer_is_not_fenced_and_skips_read_positions` (§4 #37) — a consumer of a lost per-row producer keeps running, and the relet's recompute fills its address deps.
 - `relet_feed_redelivers_uncommitted_rows` (§4 #46) — the new holder reads committed rows to V, follows notices past the old high-water, and receives every row the predecessor had uncommitted.
-- `relet_waits_until_the_fenced_gen_has_no_pending_parts` — no relet while the old gen's parts can still close.
+- `relet_waits_until_the_fenced_gen_has_no_pending_parts` — no relet while a round holding the old gen's parts can still close (its commit blocked; the node's cell runs go through).
 - `partitioned_zombie_cannot_feed_consumers` — after the frontier broadcast, consumers drop the gen's streams, and its rows never reach a part.
 - `steal_is_not_a_fence` — a shrink hands only unread rows to the idle node, and the holder keeps committing.
 - `cross_node_live_edge_merges_in_pos_order` — per-row output of two nodes reaches a downstream stage in `_pos` order, with one node idle and sending only `Advanced`.
