@@ -43,9 +43,10 @@ One helper per level. Nothing else defines fixtures.
 
 | Helper | Level | Lines | Provides |
 | --- | --- | ---: | --- |
-| `tests/conftest.py` | Python integration | 388 | `p` fixture over `embed`/`cluster` modes, closing its runtime at teardown; `@requires_gpu`; `Cluster` (start/kill/`SIGSTOP`/restart server and nodes, tokens, Postgres when `FG_TEST_PG`, any store and extra env); local S3 server (moto) with byte counters, request counters by method and a per-request log by kind (G H L P D) with a held latency for sequential round trips; a byte-counting TCP `Relay`; the requests.md parser; `wait_until`; `run_script` (a fresh interpreter in another directory); `fake_cgroup` tree |
+| `tests/conftest.py` | Python integration | 396 | `p` fixture over `embed`/`cluster` modes, closing its runtime at teardown; `@requires_gpu`; `Cluster` (start/kill/`SIGSTOP`/restart server and nodes, tokens, Postgres when `FG_TEST_PG`, any store and extra env); local S3 server (moto) with byte counters, request counters by method and a per-request log by kind (G H L P D) with a held latency for sequential round trips; a byte-counting TCP `Relay`; the requests.md parser; `wait_until`; `run_script` (a fresh interpreter in another directory); `fake_cgroup` tree |
 | `tests/env_ops.py` | Python integration | 39 | stdlib-only ops for `env=` workers; `gathered` (a call holds until `k` workers called, so a stage starts `k` workers) and `cpus(p)` (`fg.nodes.cpu`) |
-| `tests/robust_shapes.py` | Python integration | 359 | every op shape as module source over a row function `g` (`source`, `load`, `build(p, t, n, **opts)`), the `Out`/`Calls` readers, value and callable-form tables and the fresh-interpreter runner of `tests/test_robustness.py` |
+| `tests/robust_shapes.py` | Python integration | 370 | every op shape as module source over a row function `g` (`source`, `load`, `build(p, t, n, **opts)`), the `Out`/`Calls` readers, value and callable-form tables and the fresh-interpreter runner of `tests/test_robustness.py` |
+| `tests/hygiene_audit.py` | Python integration | 138 | in-session xdist scheduling (slowest test files first) and the shared error-text audit `test_hygiene.py` reads |
 | `tests/programs.py` | Python integration | 292 | random programs for the behaviour categories (literal table, 1→1, batch, expand, stream, value, views, joins; an expand always has children) that print as runnable scripts; their plain-Python oracle and SQL readers; `Projects` (a new project per Hypothesis example in the test's mode); `bounded(n)` random-seed settings that print the replay blob, with a shrink time cap; ops that log their pid and hold at a chosen input |
 | `crates/fg-testkit` (dev-dependency, depends on `fg-model` only) | Rust unit and integration | 332 | `FaultStore` (an `object_store` wrapper that counts bytes and requests by kind — GET, HEAD, PUT including multipart parts, LIST, DELETE (one per DeleteObjects call of up to 1,000 keys, `Request::keys`), a refused one such as a 404 GET or a failed conditional PUT included — and can fail, report not-found, block or delay by path prefix, deletes included; a blocked request takes the rule that replaces its block, so it can then fail); `FakeClock`; `eventually(deadline, cond)`; temporary store roots; `cases!` table macro; `mvp(n)`, the `FG_MVP` gate of the Python `mvp(n)` mark; `transactions` and `transaction_pages` (the catalog's write transactions and the pages each wrote, from its WAL) |
 | `python/tests/conftest.py` | Python unit | 63 | a fake lockfile and a tmp package tree for the code walker; golden key vectors shared with `fg-logic`; autouse `native`: `fieldgraph._native`, or a stand-in with `PlanningError` and `view_reads_itself` when not loaded |
@@ -434,7 +435,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_new_tables_row_and_first_blocks_ride_its_first_round` — a define makes a new table with no transaction of its own: its row and first position blocks commit in its first round (`table.create` tx1); a define of no rows still makes it; a restarted coordinator never hands out the define's block again.
 - `a_submit_makes_the_system_tables_without_logging_their_rows` — a cold submit makes `fg.errors`, `fg.calls` and `fg.logs` in its transaction, but queues none of their rows for the edit log (contracts.md §8.16: a table's first manifest carries its row), so a run that writes no error or log leaves no edit-log PUT due after it (test_properties `rerun_is_all_hits[columns]`).
 
-`crates/fg-coordinator/src/tests/edits.rs` — **265 lines**
+`crates/fg-coordinator/src/tests/edits.rs` — **290 lines**
 - `a_define_that_raises_leaves_no_table` — a define checks its whole literal before it writes: a refused one leaves no table; an empty literal defines an empty table.
 - `single_row_edits_read_only_their_rows_fragment` — other fragments are probed only in their `_id` runs; an update reads its row's own fragment, a delete reads no row.
 - `edit_rules` — table: a missing id fails with no version; update needs a value; an unchanged literal makes no version; the carried cells are those of recipes reading no changed column, nor a column that recomputes (p reads y reads x).
@@ -665,7 +666,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 `crates/fg-store/src/tests/seal.rs` — **17 lines**
 - `seal_round_trip_and_tamper_fails` — sealed secrets open with the key and fail on any flipped byte.
 
-`crates/fg-store/src/tests/blobs.rs` — **129 lines**
+`crates/fg-store/src/tests/blobs.rs` — **155 lines**
 - `pack_rules` — blobs ≤ 4 MiB group into packs ≤ 32 MiB; larger blobs get their own pack; known hashes are not re-uploaded.
 - `range_reads_coalesce_and_read_ahead` — adjacent ranges merge; 256 KiB read-ahead.
 - `blob_hash_locates_through_the_key_map` — `(pack, off, len)` comes from one probe, with no scan.
@@ -961,7 +962,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `a_cell_reads_its_fragment_and_the_current_runs_of_its_inputs` — `files_read`: the fragment, then the shown runs of the computed columns the recipe reads (old keys and other columns not).
 - `keep_is_an_o1_key_set_alias` (§4 #44) — recording `keep=` writes one alias row; mask, coverage and probes accept the set; a miss on the new key tries the kept keys.
 
-`crates/fg-node/src/tests/batcher.rs` — **84 lines**
+`crates/fg-node/src/tests/batcher.rs` — **96 lines**
 - `packs_by_items_cost_and_wait` — a bounded window sorted by cost; `max_items`, `max_cost` and `max_wait_ms`; a row op packs its rows per call.
 - `concurrency_shrinks_on_oom_and_grows_on_success` — the slot limit follows OOMs and successes.
 - `a_timed_out_call_gives_up_its_worker` — a call past its timeout fails as `TimeoutError` and its stuck worker takes no next call; a call's time (`Limit::timed`) is the worker's `Stats.worker_s`, else from its open stream, so a cold slot's worker start never shrinks the rows per call.
@@ -991,7 +992,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `many_parents_share_calls_and_each_keeps_its_children_order_and_retry` — 2,000 quick parents take at most 1 call per 16 parents; each parent's children arrive once and in order, and a parent failing inside a shared call retries alone; a call sends its parents' children together, each tagged with its parent.
 - `a_slow_parent_hands_the_parents_after_it_to_calls_of_their_own` — the parents a worker gave up (`Gave`) behind one that holds go to calls of their own, not held back by it.
 
-`crates/fg-node/src/tests/reuse.rs` — **131 lines**
+`crates/fg-node/src/tests/reuse.rs` — **213 lines**
 - `covered_parents_keep_their_children_but_refreshed_ones` — a fragment expanded under this op's recipe, or one it keeps, calls none of its parents but `refresh=` ones; a new fragment's parents run; a failed parent leaves the lease's fragments unexpanded.
 - `a_fragment_whose_read_column_moved_is_expanded_again` — a covered fragment whose read column moved since it was expanded (an edit that kept its id) runs its parents again; a move of an unread column, or one at another version, does not.
 - `a_redefined_read_column_reopens_its_expansion` — a fragment expanded under the recipe as read (with the current recipe of the computed column it reads, `keys::read_recipes`) keeps its children; once that column has another recipe, at the same Lance version, or when it was expanded before the column was computed, its parents run again.
@@ -1438,7 +1439,7 @@ What a user feels, measured on the release build, each against a floor taken in 
 
 Each test runs the shape once on a small input and asserts the count of client→coordinator requests, coordinator→store requests and network round trips equals the minimum stated for that shape in [requests.md](requests.md) (a plain-script baseline where requests.md gives one). One parametrized function per mode; each shape is one planned test.
 
-`tests/test_requests_matrix.py` — **399 lines**
+`tests/test_requests_matrix.py` — **400 lines**
 - `requests_row_embed` — 1→1 op, embed mode: request and round-trip counts equal the requests.md minimum.
 - `requests_row_cluster` — 1→1 op, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
 - `requests_expand_embed` — 1→N op, embed mode: request and round-trip counts equal the requests.md minimum.
@@ -1476,7 +1477,7 @@ Each test runs the shape once on a small input and asserts the count of client�
 - `requests_blobs_embed` — Path blobs and range reads, embed mode: request and round-trip counts equal the requests.md minimum.
 - `requests_blobs_cluster` — Path blobs and range reads, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
 
-`tests/test_requests_scale.py` — **169 lines** (each shape and mode a parametrized case, one fresh store per size)
+`tests/test_requests_scale.py` — **192 lines** (each shape and mode a parametrized case, one fresh store per size)
 - `requests_scale_with_rounds_not_rows` — every shape, embed and cluster, at n and 10n rows (n = the matrix's small input × 100): store requests grow only by what requests.md allows per extra round (fragments, manifests, records), never per row or per call; client→coordinator requests stay equal; and the sequential round trips on the critical path (the longest chain of dependent requests, as `sequential` computes it) stay equal. A reply or call that waits on a store write, or rounds that commit one after another while calls wait, fails here.
 - `round_trips_at_150ms_scale_with_rounds_not_rows` — the same two sizes with the store link at 150 ms: wall time at 10n minus wall time at n ≤ (the extra rounds' requests.md round trips) × 150 ms + the 0 ms difference × 1.2.
 
