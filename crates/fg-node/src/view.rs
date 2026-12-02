@@ -17,9 +17,9 @@ use crate::spill::Spill;
 use crate::zset::{Linear, POS, df, positions, weighted, weights};
 use arrow_array::{BooleanArray, RecordBatch};
 use arrow_schema::{Field, Schema, SchemaRef};
-use fg_model::Result;
 use fg_model::ids::{Pos, PosRange};
 use fg_model::wire::{Mark, Msg};
+use fg_model::{Error, Result};
 use futures::stream::StreamExt;
 use lance::deps::datafusion::arrow::compute::filter_record_batch;
 use lance::deps::datafusion::prelude::SessionContext;
@@ -165,7 +165,7 @@ impl View {
 
     /// Plans the view again when live input `k`'s `rows` widen its types (ints, then floats: the
     /// store widens the rows already written on commit). A row-local view over one live input holds
-    /// none of its rows, so nothing else changes; a view holding rows in the old type fails.
+    /// none of its rows, so nothing else changes; a view holding rows in the old type is relet (`Gone`).
     async fn widen(&mut self, k: usize, rows: &SchemaRef) -> Result<()> {
         let had = self.inputs[k].1.clone();
         let mut fields: Vec<Arc<Field>> = had.fields().iter().cloned().collect();
@@ -177,9 +177,9 @@ impl View {
             if ty != *f.data_type() {
                 if !self.row_local() || self.live > 1 {
                     let (name, was) = (f.name(), f.data_type());
-                    return Err(df(format!(
-                        "view input column {name} widens from {was} to {ty} after the view holds rows"
-                    )));
+                    let why =
+                        format!("view input column {name} widens from {was} to {ty}: relet from the store");
+                    return Err(Error::Gone(why)); // it reads its inputs again in the wider type
                 }
                 let tag = if f.metadata().is_empty() { new.metadata() } else { f.metadata() }.clone();
                 *f = Arc::new(f.as_ref().clone().with_data_type(ty).with_metadata(tag));
