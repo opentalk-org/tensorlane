@@ -169,6 +169,7 @@ pub(crate) fn cache(tail: std::ops::Range<u64>, op_key: fg_model::ids::Key) -> F
         size,
         retired,
         extra,
+        span: String::new(),
     }
 }
 

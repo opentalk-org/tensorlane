@@ -62,7 +62,7 @@ impl Writer {
         let f = fg_store::tables::write_fragment(&s.store, self.t, id, &rows).await.unwrap();
         let columns = f.schema.fields().iter().map(|c| (c.name().clone(), fg_store::schema::field_text(c)));
         let (rows, size, tail, extra, columns) = (f.rows, f.size, f.tail, f.extra, columns.collect());
-        let file = fg_model::wire::DataFile { id, rows, size, tail, columns, extra };
+        let file = fg_model::wire::DataFile { id, rows, size, tail, columns, extra, span: None };
         let (generation, table) = (self.w.generation, self.w.table);
         let part = Part { generation, table, seq, files: vec![file], round: Round::Now, ..Part::default() };
         self.publish.send(fg_model::wire::Msg::Part(Box::new(part))).await.unwrap();

@@ -57,6 +57,7 @@ fn a_stage_is_covered_only_while_what_it_read_is_current() {
         size: 0,
         retired: None,
         extra: String::new(),
+        span: String::new(),
     };
     lease.state.files = vec![file(1, None, ""), file(5, Some("y"), "f"), file(6, Some("z"), "g")];
     let keys: Vec<Key> = stages(&lease, &ir).unwrap().iter().map(|s| s.recipe()).collect();

@@ -218,6 +218,7 @@ async fn a_compaction_keeps_a_job_void_committed_after_it_read() {
             tail: f.tail,
             columns: columns.collect(),
             extra: f.extra,
+            span: f.span,
         }
     });
     let part = Part { generation, table: t, seq: 1, files: data.collect(), ..Part::default() };

@@ -99,7 +99,8 @@ pub(crate) type Packed = Arc<Mutex<BTreeMap<String, (Span, Put)>>>;
 /// The part entry of fragment `id`, written as `f`.
 pub(crate) fn data_file(id: FileId, f: FileRef) -> DataFile {
     let columns = f.schema.fields().iter().map(|c| (c.name().clone(), fg_store::schema::field_text(c)));
-    DataFile { id, rows: f.rows, size: f.size, tail: f.tail, columns: columns.collect(), extra: f.extra }
+    let (columns, extra, span) = (columns.collect(), f.extra, f.span);
+    DataFile { id, rows: f.rows, size: f.size, tail: f.tail, columns, extra, span }
 }
 
 impl Publisher {

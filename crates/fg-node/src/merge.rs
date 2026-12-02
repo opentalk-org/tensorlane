@@ -61,6 +61,32 @@ async fn head(rows: &mut Rows) -> Result<Option<Head>> {
     Ok(None)
 }
 
+/// `fragments` by first `_pos`, and whether their ranges are disjoint: only then does reading them
+/// one at a time (a gated feed, whose unopened ones a steal may take) keep `_pos` order. Appends
+/// commit out of block order and updates re-insert old positions, so catalog order does not.
+pub(crate) fn in_pos_order(fragments: &[(FileId, Option<(Pos, Pos)>)]) -> (Vec<FileId>, bool) {
+    let mut f = fragments.to_vec();
+    f.sort_by(|a, b| a.1.as_ref().map(|s| &s.0).cmp(&b.1.as_ref().map(|s| &s.0)));
+    let spans: Option<Vec<&(Pos, Pos)>> = f.iter().map(|f| f.1.as_ref()).collect();
+    let disjoint = spans.is_some_and(|s| s.windows(2).all(|w| w[0].1 < w[1].0));
+    (f.into_iter().map(|f| f.0).collect(), disjoint)
+}
+
+/// `fragments` (of `files`) in `_pos` order, and whether a feed gated when `gate` reads them one at a
+/// time: an `ordered` read of overlapping ones merges them instead.
+pub(crate) fn gated(
+    fragments: Vec<FileId>,
+    files: &[File],
+    (gate, ordered): (bool, bool),
+) -> (Vec<FileId>, bool) {
+    let spans: std::collections::HashMap<FileId, &str> =
+        files.iter().map(|f| (f.id, f.span.as_str())).collect();
+    let span = |f: FileId| spans.get(&f).and_then(|s| serde_json::from_str(s).ok());
+    let (fragments, disjoint) =
+        in_pos_order(&fragments.into_iter().map(|f| (f, span(f))).collect::<Vec<_>>());
+    (fragments, gate && (disjoint || !ordered))
+}
+
 /// The rows of `fragments` in `_pos` order.
 pub(crate) fn by_pos(fragments: Vec<Rows>) -> Rows {
     let state: (Vec<Rows>, Option<Vec<Option<Head>>>) = (fragments, None);
@@ -354,3 +380,7 @@ impl Source for Stored {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "tests/merge.rs"]
+mod tests;

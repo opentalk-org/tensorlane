@@ -14,7 +14,7 @@ use fg_model::{Error, Result};
 use fg_store::objstore::Store;
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use lance::deps::datafusion::arrow::compute::filter_record_batch;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -194,9 +194,9 @@ impl Fragments {
     }
 }
 
-/// The committed rows of input `i` at the lease version: merged in `_pos` order when it is read in
-/// order (`merge`), in fragment order when it is the first input of a gated feed, else up to
-/// `UNORDERED` fragments at once in arrival order. The lease's region applies to the first input.
+/// The committed rows of input `i` at the lease version: in `_pos` order when read in order (merged,
+/// or one by one when `merge::gated`), else up to `UNORDERED` fragments at once in arrival order.
+/// The lease's region applies to the first input.
 fn committed(
     store: Store,
     lease: &Lease,
@@ -211,16 +211,16 @@ fn committed(
     };
     let dealt = crate::ranks::dealt(lease); // its rows come over its dealer's edge
     let fragments = fragments.into_iter().filter(|f| !dealt && !i.skip.contains(f)).collect();
+    let (fragments, gated) = merge::gated(fragments, &files, (gated && first, i.ordered));
     let head = lease.heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
-    let queue = Fragments::new(fragments, gated && first);
+    let queue = Fragments::new(fragments, gated);
     let v = lease.lance.iter().find(|l| l.0 == t).map(|l| l.1).or(head);
     let Some(v) = v.filter(|_| !dealt) else {
         return (futures::stream::empty().boxed(), queue);
     };
     let recipes = state.recipes.iter().filter(|r| r.table_id == t).cloned().collect::<Vec<_>>();
-    let keeps: Arc<std::collections::BTreeMap<_, _>> = Arc::new(state.keeps.iter().cloned().collect());
-    let columns = i.columns.clone();
-    let next = |q: Queue| async move { q.next().await.map(|f| (f, q)) };
+    let keeps: Arc<BTreeMap<_, _>> = Arc::new(state.keeps.iter().cloned().collect());
+    let (columns, next) = (i.columns.clone(), |q: Queue| async move { q.next().await.map(|f| (f, q)) });
     let open = futures::stream::unfold(queue.clone(), next).map(move |f| {
         let (store, files, recipes, columns, keeps) =
             (store.clone(), files.clone(), recipes.clone(), columns.clone(), keeps.clone());
@@ -230,7 +230,7 @@ fn committed(
             Ok::<_, Error>(rows.map(move |b| Ok((f, project(b?, &columns)?))))
         }
     });
-    let rows = match (i.ordered, first && gated) {
+    let rows = match (i.ordered, gated) {
         (true, false) => {
             let all = open.buffered(UNORDERED).map_ok(StreamExt::boxed).try_collect::<Vec<_>>();
             futures::stream::once(all).map_ok(merge::by_pos).try_flatten().boxed()

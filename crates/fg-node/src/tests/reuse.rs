@@ -115,6 +115,7 @@ async fn a_live_covered_fragment_is_never_opened_and_stays_expanded() {
         size: 1,
         retired: None,
         extra: String::new(),
+        span: String::new(),
     }];
     let reuse = Reuse::of(&lease, &s).diffed(&store, &lease, &s).await.unwrap();
     assert_eq!(reuse.skips(), [FileId(5)].into(), "the feed never opens the live covered fragment");

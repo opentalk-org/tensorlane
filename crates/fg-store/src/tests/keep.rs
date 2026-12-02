@@ -43,6 +43,7 @@ fn a_cell_reads_its_fragment_and_the_current_runs_of_its_inputs() {
         size: 0,
         retired: None,
         extra: String::new(),
+        span: String::new(),
     };
     let mut b = recipe("b", 3, false);
     b.args = Args(vec!["a".into(), "x".into()]);

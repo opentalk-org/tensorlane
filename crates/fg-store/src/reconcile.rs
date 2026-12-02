@@ -190,6 +190,7 @@ async fn adopt(store: &Store, p: &Past, prev: &[Fragment], to: u64) -> Result<Op
             size,
             retired,
             extra,
+            span: String::new(), // unknown: its readers merge by `_pos`
         });
     }
     let gone = prev.iter().filter(|f| !p.manifest.fragments.iter().any(|n| n.id == f.id));

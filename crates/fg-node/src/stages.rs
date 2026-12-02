@@ -173,6 +173,7 @@ fn cache_file(r: &RunRef, op_key: Key, column: &str) -> File {
         size: r.size,
         retired,
         extra,
+        span: String::new(),
     }
 }
 

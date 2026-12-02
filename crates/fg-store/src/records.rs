@@ -105,7 +105,7 @@ columns! {
     Job: id, name, status, submitted, started, finished, git_commit, git_dirty_hash, bundle, client_host,
         pinned, project_id, ir, targets, inputs, options, workers, error, progress;
     File: table_id, id, fragment, column_name, op_key, value_type, version, rows, tail_start, tail_end,
-        size, retired, extra;
+        size, retired, extra, span;
     Coverage: table_id, fragment, column_name, op_key, files_read, sample, recipe;
     Project: id, org, name, store, created, opened;
     Op: op_key, name, code_hash, packages, reaches, init, args, defined_in_job, doc, returns, defined;

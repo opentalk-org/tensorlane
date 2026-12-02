@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS files (
     size BIGINT NOT NULL DEFAULT 0,
     retired BIGINT,
     extra TEXT NOT NULL DEFAULT '[]',
+    span TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (id)
 );
 

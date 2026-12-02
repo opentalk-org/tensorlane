@@ -14,7 +14,7 @@ pub use crate::{
 use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use fg_model::formats::{self, CellRun, Loc, Row};
-use fg_model::ids::{Domain, FileId, Key, TableId, pos_type};
+use fg_model::ids::{Domain, FileId, Key, Pos, TableId, pos_type};
 use fg_model::part::{MapKind, TailRun};
 use fg_model::record::{File, Recipe, Table, TableKind};
 use fg_model::{Error, Result};
@@ -71,6 +71,8 @@ pub struct FileRef {
     pub rows: u64,
     pub size: u64,
     pub schema: SchemaRef,
+    /// A fragment's first and last `_pos` (`DataFile.span`).
+    pub span: Option<(Pos, Pos)>,
 }
 
 impl FileRef {
@@ -204,9 +206,17 @@ pub fn write_children(
         let at = |r: Range<usize>| whole.start + r.start as u64..whole.start + r.end as u64;
         let extra = maps.into_iter().map(|(map, r)| TailRun { map, range: at(r) }).collect();
         let id_run = at(0..id_len);
-        let (kind, n) = (FileKind::Fragment, rows.num_rows() as u64);
-        Ok(FileRef { id, kind, path, tail: id_run, extra, rows: n, size, schema: rows.schema() })
+        let (kind, n, span) = (FileKind::Fragment, rows.num_rows() as u64, span(&rows)?);
+        Ok(FileRef { id, kind, path, tail: id_run, extra, rows: n, size, schema: rows.schema(), span })
     }
+}
+
+/// The first and last `_pos` of `rows` (in `_pos` order), when they have any.
+fn span(rows: &RecordBatch) -> Result<Option<(Pos, Pos)>> {
+    let list = rows.column_by_name("_pos").and_then(|c| c.as_list_opt::<i32>()).filter(|l| !l.is_empty());
+    let Some(list) = list else { return Ok(None) };
+    let at = |i: usize| Ok::<_, Error>(Pos::from_arrow(&list.slice(i, 1))?.remove(0));
+    Ok(Some((at(0)?, at(list.len() - 1)?)))
 }
 
 /// Every visible row of `t` at its head, in `_pos` order, `_id` first, with the recipe overlay.

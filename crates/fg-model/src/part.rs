@@ -105,6 +105,9 @@ pub struct DataFile {
     pub tail: Range<u64>,
     pub columns: Vec<(String, String)>,
     pub extra: Vec<TailRun>,
+    /// Its first and last `_pos` (its rows are in `_pos` order): readers order fragments unopened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<(Pos, Pos)>,
 }
 
 /// When a part wants its round.

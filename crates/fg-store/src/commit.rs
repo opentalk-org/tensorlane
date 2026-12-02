@@ -295,6 +295,10 @@ pub(crate) fn file_row(t: TableId, f: &FileRef, version: u64) -> Result<File> {
         size: f.size,
         retired: None,
         extra: serde_json::to_string(&f.extra).expect("tail runs serialize"),
+        span: f
+            .span
+            .as_ref()
+            .map_or_else(String::new, |s| serde_json::to_string(s).expect("positions serialize")),
     })
 }
 

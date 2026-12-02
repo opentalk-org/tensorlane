@@ -206,6 +206,9 @@ pub struct File {
     pub retired: Option<i64>,
     /// JSON list of the file's other tail runs (`TailRun`).
     pub extra: String,
+    /// `DataFile.span` as JSON; empty for a cell file or one reconciled from Lance.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub span: String,
 }
 
 /// Every row of `fragment` has a cell of `column_name` under `op_key`, from `files_read` (comma list).

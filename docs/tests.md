@@ -726,6 +726,9 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `relet_feed_follows_notices_to_the_old_high_water` — the switch to the live tail waits for each producer's committed high-water.
 - `chain_calls_key_by_their_streams_and_constants` — a source or stream call's spec, kind and call key from the lease IR; with `count=N` (`WorkerDef.count`), one lease runs all N ranks under `group_key(call, N)`; rank r's chain is `bucket_key` of it and r, and the group's return (rank 0's) is its table's `.result`. Under `keep=`, a group whose old ranks' chains are stored continues under the old group key. A loop's two members are `ChainKind::Loop`, keyed by their outside streams and their own table's name (distinct per member, equal by name or through SQL).
 
+`crates/fg-node/src/tests/merge.rs` — **16 lines**
+- `fragments_go_in_position_order_and_gate_only_when_their_ranges_are_disjoint` (core-model §2 "Read order") — a gated feed opens fragments by first `_pos` (concurrent appends commit out of block order), and reads one at a time only when their recorded `span`s are disjoint; an update's overlap, or a fragment with no span, makes the ordered read merge instead.
+
 `crates/fg-node/src/tests/inbox.rs` — **318 lines**
 - `a_live_edge_takes_its_next_message_once_the_drivers_took_the_last_ones_events` (O-D5) — while nobody takes the feed's events, the live edge takes one message and the rest stay in the inbox (a held input keeps their credit); taken, the next go on in order.
 - `an_in_order_input_holds_its_writer_whichever_lease_was_granted_first` (O-D5) — an in-order live input with no producer listed yet (its reader granted before its writer) holds like one with one; several listed spill.

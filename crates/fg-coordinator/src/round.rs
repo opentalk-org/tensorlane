@@ -89,7 +89,7 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
             let schema = Arc::new(Schema::new(vec![value_type(&c.column, &c.value_type)?]));
             let (id, path, tail) = (c.id, path(format!("c{}", c.id.0)), c.tail.clone());
             let (extra, rows, size) = (c.extra.clone(), c.rows, c.size);
-            change.files.push(FileRef { id, kind, path, tail, extra, rows, size, schema });
+            change.files.push(FileRef { id, kind, path, tail, extra, rows, size, schema, span: None });
         }
         for (fragment, offsets) in &p.voids {
             change.deletes.extend(offsets.iter().map(|o| RowAddr::new(*fragment, *o)));
@@ -105,7 +105,7 @@ pub(crate) fn fragment(s: &Shared, table: TableId, f: &DataFile) -> Result<FileR
     let path = tables::file_path(&s.store, table, &format!("f{}", f.id.0));
     let (id, kind, tail, extra, rows, size) =
         (f.id, FileKind::Fragment, f.tail.clone(), f.extra.clone(), f.rows, f.size);
-    Ok(FileRef { id, kind, path, tail, extra, rows, size, schema })
+    Ok(FileRef { id, kind, path, tail, extra, rows, size, schema, span: f.span.clone() })
 }
 
 /// Takes the closure from the intake, marking it and its chains' tickets in flight.

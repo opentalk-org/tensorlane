@@ -208,7 +208,7 @@ pub async fn write_with_refs(
         recipe: None,
     };
     let rows = batch.num_rows() as u64;
-    Ok(FileRef { id, kind, path, tail, extra: vec![], rows, size, schema: batch.schema() })
+    Ok(FileRef { id, kind, path, tail, extra: vec![], rows, size, schema: batch.schema(), span: None })
 }
 
 /// A committed cell run, read once per store: runs never change, so queries reuse it.

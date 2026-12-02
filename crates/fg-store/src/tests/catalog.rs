@@ -32,6 +32,7 @@ async fn sqlite_records_round_trip_and_heads_are_atomic() -> Result<()> {
         size: 30,
         retired: None,
         extra: "[]".into(),
+        span: String::new(),
     };
     let cov = Coverage {
         table_id: a,

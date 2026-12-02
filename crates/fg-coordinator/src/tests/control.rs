@@ -236,7 +236,7 @@ async fn client_append_by_write_grant() {
     let utf8 =
         serde_json::to_string(&arrow_schema::Field::new("x", arrow_schema::DataType::Utf8, true)).unwrap();
     let (id, columns) = (fg_model::ids::FileId(w.ids.start), vec![("x".into(), utf8)]);
-    let file = fg_model::part::DataFile { id, rows: 1, size: 1, tail: 0..1, columns, extra: vec![] };
+    let file = fg_model::part::DataFile { id, rows: 1, size: 1, tail: 0..1, columns, ..Default::default() };
     publish.send(Msg::Part(part(2, vec![file]))).await.unwrap();
     let got = publish.recv().await;
     assert!(matches!(&got, Ok(Some(Msg::Refused(r))) if r.why.contains("column x")), "{got:?}");

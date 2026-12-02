@@ -80,6 +80,7 @@ fn compaction_plan_folds_runs_and_sizes_fragments() {
         size,
         retired: None,
         extra: "[]".into(),
+        span: String::new(),
     };
     let ids = |groups: Vec<Vec<FileId>>| -> Vec<Vec<u64>> {
         groups.iter().map(|g| g.iter().map(|f| f.0).collect()).collect()

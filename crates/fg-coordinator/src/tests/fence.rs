@@ -227,7 +227,8 @@ async fn a_part_that_read_an_append_which_then_fails_is_dropped_and_relet() {
     let x =
         serde_json::to_string(&arrow_schema::Field::new("x", arrow_schema::DataType::Int64, true)).unwrap();
     let (f, columns) = (FileId(w.ids.start), vec![("x".into(), x)]);
-    let file = fg_model::part::DataFile { id: f, rows: 1, size: 1, tail: 0..1, columns, extra: vec![] };
+    let file =
+        fg_model::part::DataFile { id: f, rows: 1, size: 1, tail: 0..1, columns, ..Default::default() };
     let (generation, table, pending) = (w.generation, w.table, vec![FileId(w.ids.start + 1)]);
     let held = Part { generation, table, seq: 1, files: vec![file], pending, ..Part::default() };
     writer.send(Msg::Part(Box::new(held))).await.unwrap();
