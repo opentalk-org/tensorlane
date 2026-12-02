@@ -1237,10 +1237,11 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `a_sweep_deletes_the_deletion_files_only_removed_versions_name` — vectors past 64 KiB live in files: a sweep deletes the one only a removed version names and keeps the head's, though inline-only tables read no manifest (requests.md `gc.local`).
 - `gc_eligibility_table` — table: retention window, pinned jobs, running inputs, cursors, open leases, latest versions (none for a dropped table), `FG_RETENTION=0`, targeted table, cache and job collection.
 
-`crates/fg-store/src/tests/compact.rs` — **135 lines**
+`crates/fg-store/src/tests/compact.rs` — **150 lines**
 - `compaction_folds_live_rows_and_newest_cells` — live rows and the newest cell of each; the written fragments carry index runs for the table's `index=` (the index build for rows written before it), a computed column's from its cells.
 - `compaction_plan_folds_runs_and_sizes_fragments` — fold once a fragment has more than 8 runs; 2M-row targets, rising to 4M past 200 kB manifests, under the 256 MiB estimate; fragments group within their size tier (rows within 8×), so a compacted fragment is not rewritten with the small ones after it.
 - `a_compaction_keeps_deletes_made_after_it_read` — a delete committed between a compaction's read and its commit maps onto the rewritten fragment (`rebased`) and is deleted in the compaction's round: the voided row does not come back; a stored link's rows follow the rewrite (`moved`), runs split where a row was deleted before it read.
+- `a_rewrite_of_a_table_with_no_version_rewrites_nothing` — a round widening a table that was dropped meanwhile (a view's relet) rewrites nothing and asks for no ids; `rewrite_all` counts its ids from the files it read.
 
 `crates/fg-store/src/tests/snapshot.rs` — **91 lines**
 - `head_advances_by_conditional_write_only` — a lost race on `head.json` keeps the winner's snapshot.

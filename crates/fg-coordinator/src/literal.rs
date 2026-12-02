@@ -376,8 +376,7 @@ async fn widen(cx: &crate::edits::Ctx<'_>, t: TableId, stored: &Schema, rows: &R
 
 /// Rewrites every fragment of `t` by `reshape` (a widen or a recompute), its ids remapped.
 pub(crate) async fn rewrite(cx: &Ctx<'_>, t: TableId, reshape: &tables::Reshape<'_>) -> Result<()> {
-    let ids = cx.blocks.files(tables::widen_ids(cx.catalog, t).await?).await?;
-    tables::rewrite_all(cx.store, cx.catalog, t, reshape, ids).await
+    tables::rewrite_all(cx.store, cx.catalog, t, reshape, async |n| cx.blocks.files(n).await).await
 }
 
 #[cfg(test)]

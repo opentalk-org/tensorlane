@@ -214,9 +214,8 @@ async fn a_column_widens_with_its_rows_and_cells_in_one_version() {
     .await
     .unwrap();
     let before = e.2.head(e.3).await.unwrap().unwrap();
-    let n = tables::widen_ids(&e.2, e.3).await.unwrap();
     let cast = tables::Reshape::Cast("x", &arrow_schema::DataType::Float64);
-    tables::rewrite_all(&e.1, &e.2, e.3, &cast, 50..50 + n).await.unwrap();
+    tables::rewrite_all(&e.1, &e.2, e.3, &cast, async |n| Ok(50..50 + n)).await.unwrap();
     assert_eq!(e.2.head(e.3).await.unwrap(), Some(before + 1), "one version");
     let x = arrow_schema::Field::new("x", arrow_schema::DataType::Float64, true);
     let mut later = rows(&[("c", [2, 0], 0)]);

@@ -133,3 +133,18 @@ async fn a_compaction_keeps_deletes_made_after_it_read() -> Result<()> {
     assert_eq!(rows, ["b", "d"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_rewrite_of_a_table_with_no_version_rewrites_nothing() -> Result<()> {
+    // A round widens a view's table that the view's relet dropped meanwhile: no files, no error.
+    let s = TempStore::default();
+    let (store, path) = (Store::new(Arc::new(s.faults.clone()), &s.url)?, s.dir.path().join("c.sqlite"));
+    let catalog = Catalog::open(path.to_str().unwrap()).await?;
+    let empty = catalog.create_table("t").await?;
+    for t in [empty, TableId(999)] {
+        let cast = Reshape::Cast("v", &DataType::Float64);
+        rewrite_all(&store, &catalog, t, &cast, async |n| Err(Error::Invalid(format!("asked for {n} ids"))))
+            .await?;
+    }
+    Ok(())
+}

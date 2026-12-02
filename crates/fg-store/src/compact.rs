@@ -148,21 +148,21 @@ async fn rewrite(
 }
 
 /// Rewrites every live fragment of `t` in one version, carrying cells and key-map runs, with ids from
-/// `ids`. `Cast` widens a column; `Recompute` serves an input renamed in place: every reader of `t`
-/// and each named column recomputes.
+/// `ids(n)`, asked for the `n` it takes after the read. `Cast` widens a column; `Recompute` serves an
+/// input renamed in place: every reader of `t` and each named column recomputes.
 pub async fn rewrite_all(
     store: &Store,
     catalog: &Catalog,
     t: TableId,
     reshape: &Reshape<'_>,
-    ids: Range<u64>,
+    ids: impl AsyncFnOnce(u64) -> Result<Range<u64>>,
 ) -> Result<()> {
-    let head = catalog.head_row(t).await?.ok_or_else(|| Error::NotFound(format!("table {}", t.0)))?;
+    let Some(head) = catalog.head_row(t).await? else { return Ok(()) }; // no version (dropped): no files
     let (v, files) =
         (if head.lance == 0 { head.version } else { head.lance }, catalog.files(t, head.version).await?);
     let index: Vec<String> =
         serde_json::from_str(&catalog.table_row(t).await?.index_cols).unwrap_or_default();
-    let (mut written, mut retired, mut next) = (vec![], vec![], ids.start);
+    let (mut written, mut retired, mut next) = (vec![], vec![], ids(need(&files)).await?.start);
     for f in files.iter().filter(|f| f.id == f.fragment) {
         let group: Vec<File> = files.iter().filter(|g| g.fragment == f.id).cloned().collect();
         let n = need(&group);
@@ -170,9 +170,6 @@ pub async fn rewrite_all(
         next += n;
         written.extend(done.written);
         retired.extend(done.replaced.into_iter().map(|r| (t, r)));
-    }
-    if next > ids.end {
-        return Err(Error::Invalid(format!("a rewrite took ids up to {next}, past {ids:?}")));
     }
     let change = Change { table: t, files: written, deletes: vec![], job: None };
     crate::commit::commit_with(
@@ -184,12 +181,7 @@ pub async fn rewrite_all(
     .await
 }
 
-/// The file ids `rewrite_all` of `t` takes: per fragment, one per `TARGET` rows and one per cell run.
-pub async fn widen_ids(catalog: &Catalog, t: TableId) -> Result<u64> {
-    let Some(head) = catalog.head(t).await? else { return Ok(0) };
-    Ok(need(&catalog.files(t, head).await?))
-}
-
+/// The file ids a rewrite of `files` takes: per fragment, one per `TARGET` rows and one per cell run.
 fn need(files: &[File]) -> u64 {
     files.iter().map(|f| if f.id == f.fragment { f.rows.div_ceil(TARGET as u64).max(1) } else { 1 }).sum()
 }

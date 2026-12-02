@@ -34,7 +34,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub use crate::commit::{Change, commit, commit_with};
-pub use crate::compact::{Carry, Reinsert, Reshape, reinsert, rename_field, retype, rewrite_all, widen_ids};
+pub use crate::compact::{Carry, Reinsert, Reshape, reinsert, rename_field, retype, rewrite_all};
 pub(crate) use crate::lancefile::{deletions, open, read, read_columns, read_file};
 pub use crate::stage::{Base, Bases, OUTAGE, Staged, stage};
 pub(crate) use crate::versions::{Jobs, lance_version};
