@@ -171,19 +171,24 @@ impl Domain {
 impl Key {
     /// The hash of the domain's tag and then each part, each as a u32 LE length and its bytes.
     pub fn derive(domain: Domain, parts: &[&[u8]]) -> Key {
-        // Packed into one buffer first: blake3 per small `update` costs more than the copy.
-        let (mut hash, mut buf, mut n) = (blake3::Hasher::new(), [0u8; 256], 0);
-        for part in [domain.tag()].iter().chain(parts) {
-            let len = u32::try_from(part.len()).expect("part under 4 GiB").to_le_bytes();
-            if n + 4 + part.len() > buf.len() {
-                hash.update(&buf[..std::mem::take(&mut n)]).update(&len).update(part);
-                continue;
-            }
-            buf[n..n + 4].copy_from_slice(&len);
+        // One `blake3::hash` of a packed buffer: a `Hasher` per key is ~2 KB to set up and move.
+        let all = [domain.tag()].into_iter().chain(parts.iter().copied());
+        let (mut stack, mut heap) = ([0u8; 256], vec![]);
+        let len: usize = all.clone().map(|p| 4 + p.len()).sum();
+        let buf = if len <= stack.len() {
+            &mut stack[..len]
+        } else {
+            heap.resize(len, 0);
+            &mut heap[..]
+        };
+        let mut n = 0;
+        for part in all {
+            buf[n..n + 4]
+                .copy_from_slice(&u32::try_from(part.len()).expect("part under 4 GiB").to_le_bytes());
             buf[n + 4..n + 4 + part.len()].copy_from_slice(part);
             n += 4 + part.len();
         }
-        Key(hash.update(&buf[..n]).finalize().as_bytes()[..WIDTH].try_into().unwrap())
+        Key(blake3::hash(buf).as_bytes()[..WIDTH].try_into().unwrap())
     }
 }
 
