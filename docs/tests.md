@@ -751,7 +751,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 
 ### MVP 3 · Integration, Python — 1,313 lines, 71 tests
 
-`tests/test_expand.py` — **353 lines**
+`tests/test_expand.py` — **374 lines**
 - `children_ids_parents_and_order` — `key=` gives `_id`; without it `_id` is the parent `_id` plus an index; `_parent` and `_pos = P++[i]` follow parent order.
 - `deleting_a_parent_removes_its_children` — and the children's downstream cells.
 - `duplicate_child_id_fails_the_job_with_a_reason` — duplicates across parents, or a new parent yielding an existing id, fail naming both; a deleted parent's ids are free again. Conformance "Duplicate identity", generated half.
@@ -768,6 +768,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `children_read_a_column_beside_an_expansion_that_hits` — an expansion that hits ends before a slow column of its children in the same run; a 1→N over that column still reads every child's value (its first call starts before the second child's value is computed, so it reads over the live edge, not after a commit).
 - `test_calls_are_recorded_like_row_ops` — expand calls land in `fg.calls` with `rows_in` parents and `rows_out` children; parents share calls.
 - `test_parents_whose_values_changed_expand_again` — a literal sync that changes parents' values under the same ids leaves no child of an old value.
+- `a_covered_parent_is_skipped_before_its_arguments_are_keyed` — a 1→N op over `(t.id, t.c)` covers its one parent while a sibling column of `t` fails; on the rerun the parent's rows arrive without `id`, and it is skipped before its call key reads them, so the run succeeds.
 
 `tests/test_chains.py` — **121 lines** (a fast producer feeding a slow consumer, O-D5; each size runs in a fresh process so its peak RSS, with the cluster's processes in cluster mode, is the run's)
 - `a_slow_consumer_bounds_its_producer` — a fast stream op A feeds a slow one B (a sleep per 256 rows) with 4 KiB rows, 2k then 20k rows (past the 64 MiB edge credit): A's lead over B stays within the credit, peak RSS of client, nodes and workers stays ≤ 1.2× as the input grows 10×, and B's output equals a plain run (rows the edge could not carry come from committed fragments). Embed and cluster.

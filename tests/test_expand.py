@@ -351,3 +351,24 @@ def test_slow_parent_holds_back_no_other_parent(p, tmp_path):
         gate.touch()
     ok(job)
     assert rows(p, "SELECT count(*) AS n FROM o") == [{"n": 24}]
+
+
+def fails_until(x: int, flag: str) -> int:
+    if not os.path.exists(flag):
+        raise ValueError("fails until the flag is set")
+    return x
+
+
+def pair(name: str, c: int) -> Iterator[dict]:
+    yield {"name": name, "c": c}
+
+
+def test_a_covered_parent_is_skipped_before_its_arguments_are_keyed(p, tmp_path):
+    t = p.table("t", [{"id": "r0", "x": 0}])
+    t["a"] = fg.op(fails_until)(t.x, str(tmp_path / "flag"))
+    t["b"] = fg.op(double)(t.x)
+    t["c"] = fg.op(double)(t.b)
+    out = p.table("out", fg.op(pair)(t.id, t.c))
+    assert p.run(t, out).wait(60).status != "succeeded"  # `a` fails for r0; `out` covers r0
+    (tmp_path / "flag").touch()
+    assert p.run(t, out).wait(60).status == "succeeded"

@@ -268,17 +268,26 @@ pub(crate) struct Head {
 
 impl Head {
     pub(crate) fn of(spec: &crate::expand::Spec, row: &RecordBatch) -> Result<Head> {
-        let column =
-            |c: &str| row.column_by_name(c).ok_or_else(|| Error::Invalid(format!("rows without {c}")));
+        let (id, pos) = Head::place(spec, row)?;
         let call =
             cell_keys(&spec.op.op_key, &spec.constants, (&spec.params, &spec.streams), row, &Known::new())?
                 [0];
+        let addr = row
+            .column_by_name(crate::cell::ADDR)
+            .ok_or_else(|| Error::Invalid("rows without address".into()))?;
+        let addr = addr.as_primitive::<arrow_array::types::UInt64Type>().value(0);
+        Ok(Head { id, pos, call, at: Row { file: FileId(addr >> 32), row: addr as u32 } })
+    }
+
+    /// A parent row's `_id` and position, without its call key: a covered parent's rows may come
+    /// without the columns its key reads.
+    pub(crate) fn place(spec: &crate::expand::Spec, row: &RecordBatch) -> Result<(String, Pos)> {
+        let column =
+            |c: &str| row.column_by_name(c).ok_or_else(|| Error::Invalid(format!("rows without {c}")));
         let id = lance::deps::datafusion::arrow::compute::cast(column("_id")?, &DataType::Utf8)?;
-        let id = id.as_string::<i32>().value(0).to_owned();
         let pos = Pos::from_arrow(column("_pos")?.as_list::<i32>())?.remove(0);
         let pos = spec.rank.map_or(pos.clone(), |k| Pos([&[k][..], &pos.0].concat()));
-        let addr = column(crate::cell::ADDR)?.as_primitive::<arrow_array::types::UInt64Type>().value(0);
-        Ok(Head { id, pos, call, at: Row { file: FileId(addr >> 32), row: addr as u32 } })
+        Ok((id.as_string::<i32>().value(0).to_owned(), pos))
     }
 }
 

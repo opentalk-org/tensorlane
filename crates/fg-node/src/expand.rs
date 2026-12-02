@@ -18,13 +18,10 @@
 //! the rest. A parent that still fails keeps its committed chunks, stays `partial`, and is a failure record.
 
 use crate::batcher::{self, Policy};
-use crate::cell::ADDR;
-use crate::drivers::under;
 use crate::engine::{Driver, Event, InputSpec, Sink};
 use crate::parents::{Fill, Parent, Parents, Placed};
-use crate::procs::Slots;
-use crate::reuse::Reuse;
 use crate::stamp::{self, Head};
+use crate::{cell::ADDR, drivers::under, procs::Slots, reuse::Reuse};
 use arrow_array::RecordBatch;
 use fg_logic::ir::{OpSpec, Param};
 use fg_model::formats::Row;
@@ -332,6 +329,10 @@ impl Driver for Expand {
             sink.read(&[file]);
             for r in 0..batch.num_rows() {
                 let row = batch.slice(r, 1);
+                let (id, pos) = Head::place(&self.parents.spec, &row)?;
+                if !self.vet.0.iter().any(|r| r.contains(&pos)) && self.reuse.skip(file, &id) {
+                    continue; // covered: its rows may lack the columns its key reads
+                }
                 let head = Head::of(&self.parents.spec, &row)?;
                 if let Some(i) = self.vet.0.iter().position(|r| r.contains(&head.pos)) {
                     let doubt = self.vet.0.remove(i);
@@ -346,9 +347,8 @@ impl Driver for Expand {
                 if self.reuse.stale(sink, self.output, &head.pos).await? {
                     sink.downstream(Msg::Void(vec![PosRange::children(head.pos.clone())])).await;
                 }
-                let (tx, rx) = mpsc::channel(AHEAD);
-                self.pending
-                    .push((Parent::new(row, head, crate::parents::Tx::new(tx, self.wake.clone())), rx));
+                let ((tx, rx), wake) = (mpsc::channel(AHEAD), self.wake.clone());
+                self.pending.push((Parent::new(row, head, crate::parents::Tx::new(tx, wake)), rx));
                 if self.pending.len() >= self.limit.rows() {
                     self.launch(sink).await?;
                 }
