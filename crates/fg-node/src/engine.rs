@@ -188,7 +188,7 @@ impl Node {
         p.probe = crate::sink::Probe::of(&self.store, &lease, &ir.graph);
         p.index = lease.options.index.clone();
         if let Some(&(t, v)) = lease.lance.iter().find(|l| l.0 == lease.table) {
-            let stored = arrow_schema::Schema::from(&self.store.manifest(t, v).await?.schema); // `stored::cast_up`
+            let stored = arrow_schema::Schema::from(&self.store.manifest(t, v).await?.schema); // `feed::live::cast_up`
             p.types = stored.fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
         }
         p.errors_to = records_to(&lease, fg_store::system::ERRORS);

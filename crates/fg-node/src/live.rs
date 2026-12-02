@@ -7,16 +7,16 @@
 
 use super::inbox::Writers;
 use crate::engine::Event;
-use crate::stored::untyped;
+
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array};
-use arrow_schema::{Field, FieldRef, Schema};
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::arrow::compute::{filter_record_batch, interleave, take, take_record_batch};
 use fg_model::Result;
 use fg_model::ids::{GenId, Pos, PosRange, TableId};
 use fg_model::wire::{Hits, Mark, Msg};
 use fg_store::{objstore::Store, schema};
 use lance::deps::datafusion;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -276,4 +276,50 @@ pub(crate) async fn forward(
             Err(e) => (out, failed) = (vec![Err(e)], true),
         }
     }
+}
+
+/// `rows` with each column narrower than its widest type in `types` (`Publisher::types`) cast up,
+/// losslessly; a wider column widens that type.
+pub(crate) fn cast_up(types: &mut BTreeMap<String, DataType>, rows: &RecordBatch) -> Result<RecordBatch> {
+    let (mut fields, mut columns) = (vec![], vec![]);
+    for (f, c) in rows.schema().fields().iter().zip(rows.columns()) {
+        let have = types.entry(f.name().clone()).or_insert_with(|| f.data_type().clone());
+        let ty = fg_store::schema::widen(f.name(), have, f.data_type()).ok(); // `None` passes, for the round to refuse
+        ty.iter().for_each(|ty| *have = ty.clone());
+        match ty.filter(|ty| ty != f.data_type()) {
+            Some(ty) => {
+                columns.push(fg_store::schema::cast(f.name(), c, &ty)?);
+                fields.push(Arc::new(f.as_ref().clone().with_data_type(ty)));
+            }
+            None => {
+                fields.push(f.clone());
+                columns.push(c.clone());
+            }
+        }
+    }
+    let schema = Schema::new_with_metadata(fields, rows.schema().metadata().clone());
+    Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
+}
+
+/// Whether `t` still lacks a type somewhere: `Null`, or a list or struct of only that (`[]`, `{}`).
+pub(crate) fn untyped(t: &DataType) -> bool {
+    match t {
+        DataType::Null => true,
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => untyped(f.data_type()),
+        DataType::Struct(fields) => fields.is_empty() || fields.iter().any(|f| untyped(f.data_type())),
+        _ => false,
+    }
+}
+
+/// `old` with its untyped columns widened by the types (and codec tags) `new` gives them.
+pub(crate) fn retyped(old: &SchemaRef, new: &SchemaRef) -> Result<SchemaRef> {
+    let field = |f: &FieldRef| match new.field_with_name(f.name()) {
+        Ok(n) if untyped(f.data_type()) => {
+            let ty = fg_store::schema::widen(f.name(), f.data_type(), n.data_type())?;
+            Ok(Arc::new(f.as_ref().clone().with_data_type(ty).with_metadata(n.metadata().clone())))
+        }
+        _ => Ok(f.clone()),
+    };
+    let fields = old.fields().iter().map(field).collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(Schema::new_with_metadata(fields, old.metadata().clone())))
 }

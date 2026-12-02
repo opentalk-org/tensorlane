@@ -297,7 +297,7 @@ impl Publisher {
         let Some(store) = self.store.clone() else { return Ok(()) };
         for f in &mut part.files {
             let rows = fg_store::tables::fragment_file(&store, self.table, f.id, f.size).await?;
-            let rows = crate::stored::cast_up(&mut self.types, &rows)?;
+            let rows = crate::feed::live::cast_up(&mut self.types, &rows)?;
             *f = super::data_file(
                 f.id,
                 fg_store::tables::write_indexed(&store, self.table, f.id, &rows, (&self.index, &[])).await?,

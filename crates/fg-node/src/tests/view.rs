@@ -10,6 +10,7 @@ use lance::deps::datafusion::arrow::util::display::array_value_to_string;
 use std::sync::{Arc, Mutex};
 
 type Row<'a> = (&'a str, &'a str, i64, i8, &'a [i64]);
+type Inputs = Vec<(String, SchemaRef)>;
 
 /// Edge rows `_id, g, x, _pos, __fg_weight`; `g` is named `group`.
 fn edge<'a>(group: &str, rows: &[Row<'a>]) -> RecordBatch {
@@ -39,12 +40,7 @@ async fn view_in(sql: &str, inputs: &[(&str, &str)], budget: usize) -> (View, Te
 }
 
 /// With `s`, a fixed table `s` too.
-async fn view_of(
-    sql: &str,
-    inputs: Vec<(String, SchemaRef)>,
-    budget: usize,
-    s: Option<RecordBatch>,
-) -> (View, TempStore) {
+async fn view_of(sql: &str, inputs: Inputs, n: usize, s: Option<RecordBatch>) -> (View, TempStore) {
     let ctx = session();
     let f = arrow_array::record_batch!(("k", Utf8, ["g", "h"]), ("name", Utf8, ["G", "H"])).unwrap();
     ctx.register_batch("f", f).unwrap();
@@ -53,7 +49,7 @@ async fn view_of(
     }
     let s = TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
-    (View::new(ctx, sql, inputs, 7, &Spill { store, dir: "spill".into(), budget }).await.unwrap(), s)
+    (View::new(ctx, sql, inputs, 7, &Spill { store, dir: "spill".into(), budget: n }).await.unwrap(), s)
 }
 
 async fn view(sql: &str, inputs: &[(&str, &str)]) -> (View, TempStore) {
@@ -330,10 +326,9 @@ async fn view_driver_stores_rows_and_voids_them_by_id() {
     let p = crate::publish::Publisher::new(fg_model::ids::GenId(1), TableId(2), publish, outbox);
     let (v, s) = view("SELECT _id, x FROM t WHERE x > 1", &[("t", "g")]).await;
     let ((out, mut down), store) =
-        (tokio::sync::mpsc::channel(8), Store::new(Arc::new(s.faults.clone()), &s.url));
-    let mut sink = Sink::new(store.unwrap(), p, out, std::time::Duration::from_secs(3600));
-    let spill =
-        Spill { store: Store::new(Arc::new(s.faults.clone()), &s.url).unwrap(), dir: "w".into(), budget: 1 };
+        (tokio::sync::mpsc::channel(8), || Store::new(Arc::new(s.faults.clone()), &s.url));
+    let mut sink = Sink::new(store().unwrap(), p, out, std::time::Duration::from_secs(3600));
+    let spill = Spill { store: store().unwrap(), dir: "w".into(), budget: 1 };
     let mut d = ViewDriver::new(v, vec![TableId(1)], &spill, None);
     let mut send = async |rows: &[Row<'_>]| {
         let msg = Msg::Rows { batch: edge("g", rows), file: FileId(16) };
@@ -348,8 +343,12 @@ async fn view_driver_stores_rows_and_voids_them_by_id() {
     // An update of b: −1 old, then +1 new; a's −1 is filtered out before it reaches the store. c's −1
     // lacks the value its filter reads (a cell this job computed): its position drops c for its +1.
     let b: [Row; 3] = [("b", "g", 2, -1, &[1]), ("b", "g", 5, 1, &[1]), ("a", "g", 1, -1, &[0])];
-    let got = send(&[&b[..], &[("c", "g", 0, -1, &[2]), ("c", "g", 7, 1, &[2])]].concat()).await.unwrap().0;
-    assert_eq!(got, ["b,2:-1@[1]", "b,5:1@[1]", "c,7:1@[2]"]);
+    let c: [Row; 2] = [("c", "g", 0, -1, &[2]), ("c", "g", 7, 1, &[2])];
+    assert_eq!(send(&[&b[..], &c].concat()).await.unwrap().0, ["b,2:-1@[1]", "b,5:1@[1]", "c,7:1@[2]"]);
+    // An update's +1 may come before its −1 (the edge races the watch): that −1 voids the old row.
+    assert_eq!(send(&[("c", "g", 8, 1, &[2])]).await.unwrap().0, ["c,8:1@[2]"]);
+    assert_eq!(send(&[("c", "g", 7, -1, &[2])]).await.unwrap().0, ["c,7:-1@[2]"]);
+    assert!(send(&[("c", "g", 9, 1, &[5])]).await.is_err(), "another row with c's _id");
     assert!(send(&[("z", "g", 9, -1, &[9])]).await.is_err(), "a −1 of a row never written");
     sink.publish(fg_model::wire::Round::Now).await.unwrap();
     let link = coordinator.accept().await.unwrap();
@@ -358,7 +357,8 @@ async fn view_driver_stores_rows_and_voids_them_by_id() {
             break *p;
         }
     };
-    assert_eq!((part.files.len(), part.voids), (2, vec![(written, vec![0]), (written, vec![1])]));
+    let voids = vec![(written, vec![0]), (written, vec![1]), (FileId(written.0 + 1), vec![1])];
+    assert_eq!((part.files.len(), part.voids), (3, voids));
 }
 
 /// A merge's output runs end at a bounded key map: 8 runs of 600 keys merge into 4096 + 704.

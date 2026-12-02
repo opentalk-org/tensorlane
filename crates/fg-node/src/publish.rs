@@ -75,7 +75,7 @@ pub struct Publisher {
     stale: BTreeSet<u64>,
     /// The table's `index=` columns: each fragment gets an index run per column.
     pub index: Vec<String>,
-    /// The widest type of each column the table holds or this lease wrote (`stored::cast_up`).
+    /// The widest type of each column the table holds or this lease wrote (`feed::live::cast_up`).
     pub(crate) types: BTreeMap<String, arrow_schema::DataType>,
     /// The publishers of the lease's other tables, which publish with it (`publish_all`).
     pub(crate) siblings: Vec<Publisher>,
@@ -220,7 +220,7 @@ impl Publisher {
     /// go to the one whose last row is the highest below their first (by= buckets interleave), or
     /// open another. Where they land: the file and its first row.
     pub async fn append(&mut self, store: &Store, rows: &RecordBatch) -> Result<(FileId, u32)> {
-        let rows = crate::stored::cast_up(&mut self.types, rows)?;
+        let rows = crate::feed::live::cast_up(&mut self.types, rows)?;
         self.store.get_or_insert_with(|| store.clone()); // `recast` reads its files back
         let other = self.schema.replace(rows.schema()).filter(|s| *s != rows.schema());
         if other.is_some() && (!self.open.is_empty() || !self.ids.1.is_empty()) {

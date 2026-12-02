@@ -297,7 +297,7 @@ fn conform(delta: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
 /// Live rows with each all-null column (a computed column with no cell yet) at its declared type,
 /// and an input column they lack (another record type's) as nulls.
 fn typed(rows: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
-    let null = |f: &Arc<Field>| crate::stored::untyped(f.data_type());
+    let null = |f: &Arc<Field>| crate::feed::live::untyped(f.data_type());
     let lacks = |f: &&Arc<Field>| rows.column_by_name(f.name()).is_none();
     if !rows.schema().fields().iter().any(null) && !schema.fields().iter().any(|f| lacks(&f)) {
         return Ok(rows.clone());

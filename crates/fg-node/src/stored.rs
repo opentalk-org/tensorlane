@@ -3,6 +3,7 @@
 //! (`finite::Before`), in query order for a finite `ORDER BY` view (`finite::Ordered`).
 
 use crate::engine::{Driver, Event, InputSpec, Sink};
+use crate::feed::live::{retyped, untyped};
 use crate::finite::{Before, Ordered};
 use crate::spill::{Keyed, Spill, consolidate, keys_of};
 use crate::view::View;
@@ -10,7 +11,7 @@ use crate::zset::{WEIGHT, df, positions, voided, weighted, weights};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt32Type, UInt64Type};
 use arrow_array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
-use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use fg_model::ids::{FileId, Key, PosRange, TableId, pos_type};
 use fg_model::wire::{Mark, Msg};
 use fg_model::{Error, Result};
@@ -126,52 +127,6 @@ impl LazyView {
     }
 }
 
-/// `rows` with each column narrower than its widest type in `types` (`Publisher::types`) cast up,
-/// losslessly; a wider column widens that type.
-pub(crate) fn cast_up(types: &mut BTreeMap<String, DataType>, rows: &RecordBatch) -> Result<RecordBatch> {
-    let (mut fields, mut columns) = (vec![], vec![]);
-    for (f, c) in rows.schema().fields().iter().zip(rows.columns()) {
-        let have = types.entry(f.name().clone()).or_insert_with(|| f.data_type().clone());
-        let ty = fg_store::schema::widen(f.name(), have, f.data_type()).ok(); // `None` passes, for the round to refuse
-        ty.iter().for_each(|ty| *have = ty.clone());
-        match ty.filter(|ty| ty != f.data_type()) {
-            Some(ty) => {
-                columns.push(fg_store::schema::cast(f.name(), c, &ty)?);
-                fields.push(Arc::new(f.as_ref().clone().with_data_type(ty)));
-            }
-            None => {
-                fields.push(f.clone());
-                columns.push(c.clone());
-            }
-        }
-    }
-    let schema = Schema::new_with_metadata(fields, rows.schema().metadata().clone());
-    Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
-}
-
-/// Whether `t` still lacks a type somewhere: `Null`, or a list or struct of only that (`[]`, `{}`).
-pub(crate) fn untyped(t: &DataType) -> bool {
-    match t {
-        DataType::Null => true,
-        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => untyped(f.data_type()),
-        DataType::Struct(fields) => fields.is_empty() || fields.iter().any(|f| untyped(f.data_type())),
-        _ => false,
-    }
-}
-
-/// `old` with its untyped columns widened by the types (and codec tags) `new` gives them.
-fn retyped(old: &SchemaRef, new: &SchemaRef) -> Result<SchemaRef> {
-    let field = |f: &FieldRef| match new.field_with_name(f.name()) {
-        Ok(n) if untyped(f.data_type()) => {
-            let ty = fg_store::schema::widen(f.name(), f.data_type(), n.data_type())?;
-            Ok(Arc::new(f.as_ref().clone().with_data_type(ty).with_metadata(n.metadata().clone())))
-        }
-        _ => Ok(f.clone()),
-    };
-    let fields = old.fields().iter().map(field).collect::<Result<Vec<_>>>()?;
-    Ok(Arc::new(Schema::new_with_metadata(fields, old.metadata().clone())))
-}
-
 impl Driver for LazyView {
     fn inputs(&self) -> Vec<InputSpec> {
         self.tables.iter().map(|&table| InputSpec { table, ordered: true, columns: vec![] }).collect()
@@ -218,6 +173,8 @@ pub(crate) struct ViewDriver {
     /// The table of each live input.
     tables: Vec<TableId>,
     pub(crate) written: Keyed,
+    /// The old address of each update whose +1 came before its −1 (the edge races the watch).
+    early: BTreeMap<Key, (u64, u32)>,
     /// Whether the view's table has no rows yet and this run wrote none: it then commits an
     /// empty fragment, so the table has the view's columns.
     empty: bool,
@@ -234,7 +191,8 @@ pub(crate) struct ViewDriver {
 impl ViewDriver {
     pub(crate) fn new(view: View, tables: Vec<TableId>, spill: &Spill, before: Option<Before>) -> ViewDriver {
         let (written, empty) = (Keyed::new(spill, "written"), before.is_none());
-        ViewDriver { view, tables, written, empty, before, ordered: None, alone: None, stamps: (0, 0) }
+        let early = BTreeMap::new();
+        ViewDriver { view, tables, written, early, empty, before, ordered: None, alone: None, stamps: (0, 0) }
     }
 
     pub(crate) async fn on(&mut self, ev: Event, sink: &mut Sink) -> Result<()> {
@@ -335,35 +293,62 @@ impl ViewDriver {
     }
 
     /// Voids the addresses the view wrote `ids` at and forgets them; returns how many it found.
+    /// An `_id` whose update came early voids its old address (`early`); its new one stays.
     async fn unwrite(&mut self, ids: &[Option<Key>], sink: &mut Sink) -> Result<usize> {
-        let Some(at) = self.written.probe(ids).await? else { return Ok(0) };
-        let (files, rows) =
-            (at.column(1).as_primitive::<UInt64Type>(), at.column(2).as_primitive::<UInt32Type>());
+        let early: Vec<_> = ids.iter().map(|k| k.and_then(|k| self.early.remove(&k))).collect();
+        let ids: Vec<_> = ids.iter().zip(&early).map(|(k, e)| k.filter(|_| e.is_none())).collect();
+        let at = self.written.probe(&ids).await?;
         let mut by_file: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
-        files.values().iter().zip(rows.values()).for_each(|(f, r)| by_file.entry(*f).or_default().push(*r));
+        let all = early.into_iter().flatten().chain(at.iter().flat_map(addresses));
+        all.for_each(|(f, r)| by_file.entry(f).or_default().push(r));
+        let found = by_file.values().map(Vec::len).sum();
         by_file.into_iter().for_each(|(f, offsets)| sink.void(FileId(f), offsets));
-        self.written
-            .insert(&keys_of(at.column(0).as_ref())?, &weighted(&at, &vec![-1; at.num_rows()])?)
-            .await?;
-        Ok(at.num_rows())
+        if let Some(at) = at {
+            self.forget(&at).await?;
+        }
+        Ok(found)
     }
 
-    /// Fails when an `_id` of the +1 rows `plus` is written twice: within them, or held already.
-    async fn once(&self, plus: &RecordBatch) -> Result<()> {
+    async fn forget(&mut self, at: &RecordBatch) -> Result<()> {
+        self.written.insert(&keys_of(at.column(0).as_ref())?, &weighted(at, &vec![-1; at.num_rows()])?).await
+    }
+
+    /// Fails when an `_id` of the +1 rows `plus` is written twice: within them, or held already at
+    /// another `_pos`. Held at the same `_pos`, it is an update whose +1 came before its −1: the old
+    /// address is forgotten and kept for that −1 (`early`).
+    async fn once(&mut self, plus: &RecordBatch) -> Result<()> {
         let ids = plus.column_by_name("_id").expect("selected");
         let keys = keys_of(ids.as_ref())?;
         let mut seen = std::collections::HashSet::new();
         let twice =
             weights(plus)?.iter().zip(&keys).position(|(w, k)| *w > 1 || k.is_some_and(|k| !seen.insert(k)));
-        let held = self.written.probe(&keys).await?.filter(|b| b.num_rows() > 0);
-        let named = match (twice, held) {
+        let named = match (twice, self.written.probe(&keys).await?.filter(|b| b.num_rows() > 0)) {
             (Some(i), _) => (ids.clone(), i),
-            (None, Some(at)) => (at.column(0).clone(), 0),
+            (None, Some(at)) => {
+                let pos: BTreeMap<Key, _> =
+                    keys.iter().zip(positions(plus)?).filter_map(|(k, p)| Some(((*k)?, p))).collect();
+                let (held, at_pos) = (keys_of(at.column(0).as_ref())?, positions(&at)?);
+                match (0..at.num_rows()).find(|&i| held[i].and_then(|k| pos.get(&k)) != Some(&at_pos[i])) {
+                    Some(i) => (at.column(0).clone(), i),
+                    None => {
+                        self.early
+                            .extend(held.iter().zip(addresses(&at)).filter_map(|(k, a)| Some(((*k)?, a))));
+                        return self.forget(&at).await;
+                    }
+                }
+            }
             (None, None) => return Ok(()),
         };
         let id = lance::deps::datafusion::arrow::util::display::array_value_to_string(&named.0, named.1)?;
         Err(df(format!("_id {id} written twice")))
     }
+}
+
+/// The `(file, row)` addresses of rows `at` of the `written` index.
+fn addresses(at: &RecordBatch) -> impl Iterator<Item = (u64, u32)> + '_ {
+    let (files, rows) =
+        (at.column(1).as_primitive::<UInt64Type>(), at.column(2).as_primitive::<UInt32Type>());
+    files.values().iter().copied().zip(rows.values().iter().copied())
 }
 
 impl Driver for ViewDriver {

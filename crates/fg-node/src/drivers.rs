@@ -111,7 +111,7 @@ async fn schema(
     let first = files.iter().find(|f| f.id == f.fragment && f.retired.is_none()).map(|f| f.id);
     let (Some(v), Some(first)) = (lance, first) else { return Ok(None) };
     let s = fg_store::tables::fragment_schema(store, t, v, first, files, r, declared).await?;
-    Ok(Some(s).filter(|s| s.fields().iter().all(|f| !crate::stored::untyped(f.data_type()))))
+    Ok(Some(s).filter(|s| s.fields().iter().all(|f| !crate::feed::live::untyped(f.data_type()))))
 }
 
 /// Source range `r` under `[rank]`.
