@@ -850,7 +850,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `logs_cover_every_driver_and_lines_outside_calls` — over every op shape (`robust_shapes.SHAPES`), each call's line is an `fg.logs` row of its op and `job.logs(op=)` yields it; a line printed at import (outside any call) has its worker and op null.
 - `fg_calls_record_each_calls_op_and_args` — `args['k']` is filled; `fg.calls.op_key` equals `fg.ops.op_key`. (contracts.md: the `calls` dataset lands in M3)
 
-`tests/test_batch.py` — **97 lines**
+`tests/test_batch.py` — **98 lines**
 - `batch_receives_lists_and_never_runs_one_by_one` — every call gets a list ≤ `max_items`.
 - `cost_packs_by_max_cost` — a column or callable cost, computed by the worker, packs within `max_cost`.
 - `cost_column_is_checked_against_schemas` — a cost naming no numeric column fails before any op runs; a column that is None so far runs.
