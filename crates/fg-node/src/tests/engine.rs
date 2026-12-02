@@ -135,12 +135,12 @@ async fn hits_are_never_reemitted() {
     let (tx, mut out, c, _) = start(vec![(st, vec![worker(&Faults::default(), double).await])], store).await;
     tx.send(Msg::Rows { batch: input, file: FileId(5) }).await.unwrap();
     tx.send(Msg::Mark(Mark::End)).await.unwrap();
-    assert_eq!(next(&mut out).await, [2], "only the computed row goes downstream");
-    let Some(Msg::Mark(Mark::Hits(h))) = out.recv().await else { panic!("a notice names the hit") };
+    let Some(Msg::Mark(Mark::Hits(h))) = out.recv().await else { panic!("first, the hit's notice") };
     assert_eq!(
         (h.column, h.run.id, h.rows),
         ("y".into(), FileId(40), vec![(fg_model::ids::Pos(vec![1]), 0)])
     );
+    assert_eq!(next(&mut out).await, [2], "only the computed row goes downstream");
     drop(tx);
     let s = c.accept().await.unwrap();
     let Some(Msg::Part(part)) = s.recv().await.unwrap() else { panic!("a part") };

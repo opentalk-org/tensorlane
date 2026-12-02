@@ -300,11 +300,13 @@ impl Driver for Cell {
                                 if let Some(s) = tee.filter(|_| all.num_rows() > 0) {
                                     s.routed(Msg::Rows { batch: all, file });
                                 }
-                                if batch.num_rows() > 0 {
-                                    drop(edge.send(Msg::Rows { batch, file }).await);
-                                }
+                                // Hits first: a reader passes a position on its rows, and a hit's
+                                // value must be there by then.
                                 for notice in hits {
                                     drop(edge.send(notice).await);
+                                }
+                                if batch.num_rows() > 0 {
+                                    drop(edge.send(Msg::Rows { batch, file }).await);
                                 }
                                 Ok(())
                             })
