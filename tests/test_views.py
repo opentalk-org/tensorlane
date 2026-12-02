@@ -248,3 +248,18 @@ def test_a_view_runs_the_producer_of_a_table_with_no_rows_yet(p, reopen, tmp_pat
     run = reopen + f"v = p.view('agg2', {AGG.format('t2')!r})\nprint(p.run(v).wait(60).status)\n"
     assert run_script(run, tmp_path).split()[-1] == "succeeded"
     assert rows(p, "SELECT sum(n) AS n FROM agg2") == [{"n": 3}]
+
+
+def test_a_rerun_of_a_current_stored_view_reads_nothing(p):
+    t = p.table("t", [{"id": i, "x": i} for i in range(5)])
+    t["y"] = fg.op(double)(t.x)
+    v = p.view("v", "SELECT _id, y FROM t WHERE x > 1")
+    assert p.run(t, v).wait(30).status == "succeeded"
+    again = p.run(t, v).wait(30)
+    assert again.status == "succeeded"
+    read = "SELECT count(*) AS n FROM fg.edges WHERE job = $job AND rows_in > 0"
+    assert p.sql(read, params={"job": again.id}).to_pylist() == [{"n": 0}]
+    t.update("4", x=0)
+    third = p.run(t, v).wait(30)
+    assert p.sql(read, params={"job": third.id}).to_pylist() != [{"n": 0}]
+    assert sorted(r["y"] for r in p.sql("SELECT y FROM v").to_pylist()) == [4, 6]

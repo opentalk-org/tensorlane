@@ -220,13 +220,16 @@ pub(crate) fn later(
     }
 }
 
-/// Unsettles each settled target that expands or streams a table another target of the job grows.
+/// Unsettles each settled target that expands, streams or views a table another target of the job grows.
 pub(crate) fn unsettle(plan: &Plan, targets: &[Target], settled: &mut [bool]) {
-    use fg_logic::ir::Node;
-    let inputs = |n: &_| match plan.graph.nodes.get(n) {
-        Some(node @ Node::Rows { over, .. }) => node.streams().into_iter().chain(over.as_deref()).collect(),
-        Some(node) => node.streams(),
-        None => vec![],
+    use fg_logic::ir::{Name, Node};
+    let inputs = |n: &Name| match (n, plan.graph.nodes.get(n)) {
+        (Name::View(v), _) => plan.views.get(v).into_iter().flatten().map(String::as_str).collect(),
+        (_, Some(node @ Node::Rows { over, .. })) => {
+            node.streams().into_iter().chain(over.as_deref()).collect()
+        }
+        (_, Some(node)) => node.streams(),
+        (_, None) => vec![],
     };
     let running = |s: &[bool], o: &str| targets.iter().zip(s).any(|(t, s)| !s && t.table == o);
     let reads = |s: &[bool], t: &Target| t.names.iter().flat_map(inputs).any(|o| running(s, o));

@@ -7,7 +7,6 @@ use fg_logic::ir::{GraphSpec, Name, Node, OpSpec};
 use fg_logic::keys;
 use fg_model::ids::{FileId, JobId, Key, TableId};
 use fg_model::lease::LeaseOptions;
-use fg_model::part::Expanded;
 use fg_model::record::{Coverage, File, Recipe, TableKind};
 use fg_model::rpc::{RunOptions, SliceRows, Submit};
 use fg_model::{Error, Result};
@@ -99,31 +98,8 @@ pub(crate) fn read_at(plan: &crate::facts::Plan, names: &[Name]) -> Option<Vec<(
     crate::facts::columns_of(&plan.graph, names)?.into_iter().zip(names).map(read).collect()
 }
 
-/// The coverage of what 1→N leases expanded whole, with their jobs, at the last version read live.
-pub(crate) async fn expanded(catalog: &Catalog, done: &[(JobId, &Expanded)]) -> Result<Vec<Coverage>> {
-    let mut out = vec![];
-    for (job, e) in done {
-        let later = catalog.versions(e.table).await?.into_iter().filter(|v| v.lance > e.version);
-        let lance = later.take_while(|v| v.job == Some(*job)).last().map_or(e.version, |v| v.lance);
-        if lance == 0 {
-            continue; // nothing of its input committed yet
-        }
-        let row = |&fragment| Coverage {
-            table_id: e.table,
-            fragment,
-            column_name: e.name.clone(),
-            op_key: e.op_key,
-            files_read: format!("v{lance}"),
-            sample: None,
-            recipe: e.recipe,
-        };
-        out.extend(e.fragments.iter().map(row));
-    }
-    Ok(out)
-}
-
 /// Whether a lease of 1→N or stream ops has nothing to do: no `refresh=`, its columns covered, each
-/// 1→N input expanded at its Lance version now, each stream `resume::returned`.
+/// 1→N input expanded at its Lance version now, each stream `resume::returned`, each view `viewed`.
 pub(crate) async fn unchanged(
     catalog: &Catalog,
     plan: &crate::facts::Plan,
@@ -151,6 +127,13 @@ pub(crate) async fn unchanged(
                     done = done || crate::resume::returned(catalog, (at, k, run.limit), &outside).await?;
                 }
                 if !done || refreshes(graph, std::slice::from_ref(name), run) {
+                    return Ok(false);
+                }
+                rows_ops += 1;
+                continue;
+            }
+            (Name::View(v), Some(Node::View { sql, params })) => {
+                if !crate::resume::viewed(catalog, t, (sql, params), plan.views.get(v)).await? {
                     return Ok(false);
                 }
                 rows_ops += 1;

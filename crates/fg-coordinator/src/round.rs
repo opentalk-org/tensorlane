@@ -324,7 +324,7 @@ async fn commit_parts(
     let each = kept.iter().flat_map(|(id, ps)| ps.iter().map(move |p| (jobs[id], p)));
     let each = each.flat_map(|(j, p)| p.part.expanded.iter().map(move |e| (j, e)));
     let (after, rides): (Vec<_>, Vec<_>) = each.partition(|e| tables.contains(&e.1.table));
-    record.coverage = crate::options::expanded(&s.catalog, &rides).await?;
+    record.coverage = crate::resume::expanded(&s.catalog, &rides).await?;
     let no_records = record.chains.is_empty() && record.links.is_empty() && record.values.is_empty();
     if changes.is_empty() && record.packs.is_empty() && no_records {
         return s.catalog.put(&record.coverage).await.map(|()| BTreeMap::new());
@@ -343,7 +343,7 @@ async fn commit_parts(
     kept.iter()
         .flat_map(|(id, ps)| ps.iter().filter_map(|p| Some((id.0, p.part.bundle?))))
         .for_each(|(g, pack)| s.bundle_stored(g, pack));
-    s.catalog.put(&crate::options::expanded(&s.catalog, &after).await?).await?;
+    s.catalog.put(&crate::resume::expanded(&s.catalog, &after).await?).await?;
     s.round.fetch_max(round, std::sync::atomic::Ordering::Relaxed);
     let mut heads = BTreeMap::new();
     for t in tables {

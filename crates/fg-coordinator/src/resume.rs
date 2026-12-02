@@ -168,6 +168,58 @@ async fn changes(
     Ok(Some(out))
 }
 
+/// The coverage of what 1→N leases expanded whole, with their jobs, at the last version read live.
+pub(crate) async fn expanded(
+    catalog: &Catalog,
+    done: &[(fg_model::ids::JobId, &fg_model::part::Expanded)],
+) -> Result<Vec<fg_model::record::Coverage>> {
+    let mut out = vec![];
+    for (job, e) in done {
+        let later = catalog.versions(e.table).await?.into_iter().filter(|v| v.lance > e.version);
+        let lance = later.take_while(|v| v.job == Some(*job)).last().map_or(e.version, |v| v.lance);
+        if lance == 0 {
+            continue; // nothing of its input committed yet
+        }
+        let row = |&fragment| fg_model::record::Coverage {
+            table_id: e.table,
+            fragment,
+            column_name: e.name.clone(),
+            op_key: e.op_key,
+            files_read: format!("v{lance}"),
+            sample: None,
+            recipe: e.recipe,
+        };
+        out.extend(e.fragments.iter().map(row));
+    }
+    Ok(out)
+}
+
+/// Whether stored view `t` holds its definition and read every version of its `inputs`: each one
+/// committed since the job that wrote its last version started came from that job, read live.
+pub(crate) async fn viewed(
+    catalog: &Catalog,
+    t: TableId,
+    (sql, params): (&str, &str),
+    inputs: Option<&std::collections::BTreeSet<String>>,
+) -> Result<bool> {
+    let definition =
+        serde_json::to_string(&fg_store::classify::StoredView { sql: sql.into(), params: params.into() });
+    let Some(last) = catalog.versions(t).await?.pop() else { return Ok(false) };
+    let Some(job) = last.job else { return Ok(false) };
+    let started = catalog.job(job).await?.and_then(|j| j.started);
+    let (Some(started), true) = (started, catalog.table_row(t).await?.definition == definition.ok()) else {
+        return Ok(false);
+    };
+    for name in inputs.into_iter().flatten() {
+        let Some(input) = catalog.table_id(name).await? else { return Ok(false) };
+        let later = catalog.versions(input).await?.into_iter().filter(|v| v.committed >= started);
+        if later.into_iter().any(|v| v.job != Some(job)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether every stored chain of `op_key` on `t` returned after reading each of `inputs` at its head
 /// under the same `limit=` (streaming.md), reading live what its own job commits after.
 pub(crate) async fn returned(
