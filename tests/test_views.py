@@ -263,3 +263,16 @@ def test_a_rerun_of_a_current_stored_view_reads_nothing(p):
     third = p.run(t, v).wait(30)
     assert p.sql(read, params={"job": third.id}).to_pylist() != [{"n": 0}]
     assert sorted(r["y"] for r in p.sql("SELECT y FROM v").to_pylist()) == [4, 6]
+
+
+def some_null(x: int) -> int | None:
+    return None if x % 2 else x
+
+
+def test_a_live_view_reads_an_op_column_holding_nulls(p):
+    for i in range(4):  # a race: it hung about one run in three
+        t = p.table(f"t{i}", [{"id": j, "x": j} for j in range(256)])
+        t["w"] = fg.op(some_null)(t.x)
+        v = p.view(f"v{i}", f"SELECT _id, w AS v FROM t{i}")
+        assert p.run(t.w, v).wait(15).status == "succeeded", f"try {i}"
+        assert p.sql(f"SELECT count(*) AS n, count(v) AS k FROM v{i}").to_pylist() == [{"n": 256, "k": 128}]

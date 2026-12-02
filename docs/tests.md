@@ -800,7 +800,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `yields_of_a_class_the_worker_cannot_import_rebuild` — downstream readers get records rebuilt from the stored struct.
 - `version_as_of_a_call_is_what_it_read` — `FOR VERSION AS OF 'call-…'` reads the input versions the call read.
 
-`tests/test_views.py` — **265 lines**
+`tests/test_views.py` — **278 lines**
 - `view_definition_rules_at_run` — a view without unique `_id`, or a stored `now()`, fails; `store=False` computes when read, once per query; dropping a table a view reads is refused.
 - `row_local_view_streams_and_inherits_positions` — rows arrive before the input ends; `UNION ALL` arm k has `pos ++ [k]`.
 - `order_by_view_positions_follow_query_order` (§4 #20) — the view's `_pos` follow its `ORDER BY`.
@@ -818,6 +818,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `a_set_view_of_an_aggregate_without_retraction` — `first_value` (no `retract_batch`) groups take inserts directly.
 - `a_view_runs_the_producer_of_a_table_with_no_rows_yet` — a view over an op table that never ran runs its producer, and that producer's own unrun input, in its job, also from another process (the writers' saved graphs; execution.md:12).
 - `a_rerun_of_a_current_stored_view_reads_nothing` — a stored view whose definition and inputs are unchanged since the job that wrote it gets no lease on a rerun (no edge reads a row); an edit to its input makes the next run read it again, and the view holds the edited result.
+- `a_live_view_reads_an_op_column_holding_nulls` — four times: 256 rows, a row op returning None for odd rows and a stored view over it in one run: the job succeeds and the view holds every row (a race hung the live edge).
 
 `tests/test_writers.py` — **149 lines**
 - `writers_from_two_scripts_keep_each_other_and_their_order` — each writer's rows keep `_source` and rank order.
