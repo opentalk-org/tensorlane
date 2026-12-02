@@ -245,7 +245,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 
 ### MVP 1 · Unit, Rust — 2,750 lines, 86 tests
 
-`crates/fg-model/src/tests/ids.rs` — **94 lines**
+`crates/fg-model/src/tests/ids.rs` — **97 lines**
 - `id_formats_round_trip` — job, generation and file ids (`f<id>`, `c<id>`) encode, parse and order.
 - `key_layout_is_bit_stable` — the width, domain tags and encoding of op and cell keys match golden vectors, also for a part past `derive`'s packing buffer.
 - `pos_rows_order_lexicographically` — `_pos` lists round-trip through Arrow `list<int64>`, and their `arrow-row` sort keys compare like the lists, across lengths, with negative and `−∞` prefixes.
