@@ -124,6 +124,9 @@ impl Host {
         let (name, hidden) = (def.map(|d| d.name.clone()), self.guard.hidden());
         let op_name = Some(op.name.clone()); // the op it serves (`fg.workers.ops`)
         let mut launch = Launch { python, name, hidden, op: op_name, ..Launch::default() };
+        if let Some(packs) = store.local_packs() {
+            launch.vars.push(("FG_PACK_DIR".into(), packs.display().to_string()));
+        }
         if let Some(hash) = &env.bundle {
             let bytes = env.bundle_bytes.as_ref().map(|(Carried::Read(b) | Carried::Put(b))| b);
             let bundle = self.envs.bundle(store, hash, env.bundle_at, bytes).await?;

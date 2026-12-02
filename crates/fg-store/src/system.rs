@@ -179,19 +179,7 @@ async fn rows_as(
     };
     let schema = Arc::new(schema(columns));
     if name == "versions" {
-        type Row = (String, i64, Option<String>, Option<i64>, i64);
-        let r: Vec<Row> = on!(catalog, p => sqlx::query_as(*sql).fetch_all(p).await).ctx("fg.versions")?;
-        let (n, ts) = (r.len(), arrow_array::TimestampMicrosecondArray::from_iter(r.iter().map(|x| x.3)));
-        let cols: Vec<ArrayRef> = vec![
-            Arc::new(StringArray::from_iter_values(r.iter().map(|x| &x.0))),
-            Arc::new(arrow_array::Int64Array::from_iter_values(r.iter().map(|x| x.1))),
-            Arc::new(StringArray::from_iter(r.iter().map(|x| x.2.as_deref()))),
-            Arc::new(ts.with_timezone("UTC")),
-            Arc::new(arrow_array::Int64Array::from_iter_values(r.iter().map(|x| x.4))),
-            new_null_array(&DataType::Utf8, n),
-            new_null_array(&pos_type(), n),
-        ];
-        return Ok(Some(RecordBatch::try_new(schema, cols)?));
+        return Ok(Some(crate::serve::versions_batch(catalog, schema, None, false, None).await?));
     }
     let mut objects = vec![];
     // A cluster's projects are listed in its own catalog.
@@ -379,6 +367,9 @@ impl SchemaProvider for Fg {
         let external = |e: Error| DataFusionError::External(Box::new(e));
         if DATASETS.iter().any(|d| d.0.strip_prefix("fg.") == Some(name)) {
             return self.dataset(&format!("fg.{name}")).await.map(Some).map_err(external);
+        }
+        if name == "versions" {
+            return Ok(Some(Arc::new(crate::serve::VersionsTable::new(self.catalog.clone()))));
         }
         let Some(batch) =
             rows_as(&self.catalog, Some(&self.store), name, &self.session).await.map_err(external)?

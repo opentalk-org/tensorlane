@@ -33,6 +33,31 @@ MAIN = "__fg_main__"  # a client's `__main__` script, as the bundle holds it
 _Base = type(pathlib.Path())
 
 Fetch = Callable[[str, bytes | None, int, int], tuple[bytes, int]]  # (hash, at, start, end) → data, len
+_PACK_FDS: dict[str, int] = {}  # worker-local LRU of open immutable local pack files
+
+
+def _pack_read(at: bytes, start: int, end: int) -> bytes | None:
+    pack_dir = os.environ.get("FG_PACK_DIR")
+    if not pack_dir:
+        return None
+    pack, off, size = (
+        int.from_bytes(at[:4], "little"),
+        int.from_bytes(at[4:10], "little"),
+        int.from_bytes(at[10:16], "little"),
+    )
+    lo, hi = min(start, size), min(end, size)
+    if lo >= hi:
+        return b""
+    key = f"{pack_dir}/p{pack}.pack"
+    if (fd := _PACK_FDS.get(key)) is None:
+        try:
+            fd = os.open(key, os.O_RDONLY)
+        except OSError:
+            return None
+        if len(_PACK_FDS) >= 32:
+            os.close(_PACK_FDS.pop(next(iter(_PACK_FDS))))
+        _PACK_FDS[key] = fd
+    return os.pread(fd, hi - lo, off + lo)
 
 
 class _Raw(io.RawIOBase):
@@ -85,6 +110,8 @@ class Blob(_Base):
         return pathlib.Path(*(os.fspath(s) if s is self else s for s in segments))
 
     def _read(self, start: int, end: int) -> bytes:
+        if self.pack is not None and (local := _pack_read(self.pack, start, end)) is not None:
+            return local
         data, self.size = self._fetch(self.hash, self.pack, start, end)
         return data
 

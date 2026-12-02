@@ -128,3 +128,42 @@ async fn pending_recipes_override_one_query() -> Result<()> {
     assert!(cat.table_id("v").await?.is_none(), "nothing was defined");
     Ok(())
 }
+
+#[tokio::test]
+async fn versions_table_pushes_filter_sort_and_limit() -> Result<()> {
+    use crate::catalog::{Advance, RoundRecord};
+    use fg_model::record::VersionKind;
+    let s = fg_testkit::TempStore::default();
+    let store = Store::new(std::sync::Arc::new(s.faults.clone()), &s.url)?;
+    let cat = Catalog::open(s.dir.path().join("c").to_str().unwrap()).await?;
+    let t = cat.create_table("t").await?;
+    for v in 1..=5 {
+        let adv = Advance {
+            table: t,
+            from: (v > 1).then_some(v - 1),
+            to: v,
+            lance: Some(v),
+            kind: VersionKind::Job,
+            rows: 1,
+            job: None,
+            files: vec![],
+            coverage: vec![],
+        };
+        cat.commit(&RoundRecord { round: v, advances: vec![adv], ..Default::default() }).await?;
+    }
+    let ctx = crate::sql::context(&store, &cat).await?;
+    let df = ctx
+        .sql("SELECT version FROM fg.versions WHERE table_name = 't' ORDER BY version DESC LIMIT 2")
+        .await
+        .unwrap();
+    let plan = df.clone().create_physical_plan().await.unwrap();
+    let text = lance::deps::datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+    assert!(text.contains("VersionsExec(table=Some(\"t\"), desc=true, fetch=Some(2))"), "{text}");
+    let out = df.collect().await.unwrap();
+    let got: Vec<i64> = out
+        .iter()
+        .flat_map(|b| b.column(0).as_primitive::<arrow_array::types::Int64Type>().values().iter().copied())
+        .collect();
+    assert_eq!(got, [5, 4]);
+    Ok(())
+}

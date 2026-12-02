@@ -66,11 +66,11 @@ const TOKEN_MAX: usize = 1024;
 /// Connections per link.
 const STRIPES: u8 = 16;
 /// The most bytes of a chunk, and of a socket's unsent bytes before its stripe takes a chunk.
-const CHUNK: usize = 256 << 10;
+const CHUNK: usize = 1 << 20;
 /// A chunk's seq and length.
 const CHUNK_HEAD: usize = 12;
 /// Bytes of frames a link holds before its stripes take them.
-const PENDING: usize = 1 << 20;
+const PENDING: usize = 8 << 20;
 /// How long a stripe may take to arrive and say hello.
 const JOIN: Duration = Duration::from_secs(10);
 /// Keepalive idle, interval, probes and user timeout: loopback, remote (architecture §4).

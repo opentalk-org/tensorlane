@@ -149,9 +149,13 @@ pub async fn read(store: &Store, span: Span, range: Range<u64>) -> Result<Bytes>
         }
     }
     let first = blocks[0] * BLOCK;
-    let mut out = BytesMut::with_capacity((range.end - range.start) as usize);
+    let (lo, hi) = ((range.start - first) as usize, (range.end - first) as usize);
+    if held.len() == 1 {
+        return Ok(held.pop().flatten().unwrap_or_default().slice(lo..hi));
+    }
+    let mut out = BytesMut::with_capacity(hi - lo);
     held.into_iter().flatten().for_each(|b| out.extend_from_slice(&b));
-    Ok(out.freeze().slice((range.start - first) as usize..(range.end - first) as usize))
+    Ok(out.freeze().slice(lo..hi))
 }
 
 /// Whether values of type `t` can hold blob cells.

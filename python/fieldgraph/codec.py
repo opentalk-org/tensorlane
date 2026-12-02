@@ -357,8 +357,18 @@ def _decode(arr: pa.Array, field: pa.Field, blob, device=None) -> list:
     if tag == "blob":
         return [None if b is None else blob(b["hash"], b["at"], b["name"]) for b in arr.to_pylist()]
     if pa.types.is_struct(t):
+        cols = arr.flatten()
+        if (
+            arr.null_count == 0
+            and _template(t)
+            and cols
+            and len({f.type for f in t}) == 1
+            and pa.types.is_primitive(t[0].type)
+            and all(c.null_count == 0 and not _tag(f) for c, f in zip(cols, t, strict=True))
+        ):
+            return np.column_stack([c.to_numpy() for c in cols]).tolist()
         nulls = arr.is_null().to_pylist()
-        children = [_decode(c, f, blob) for c, f in zip(arr.flatten(), t, strict=True)]
+        children = [_decode(c, f, blob) for c, f in zip(cols, t, strict=True)]
         make = _record(tag) if tag.startswith("record:") else dict
         # A List/Map argument (K10): the node marks each field of its struct column.
         rows = zip(*children, strict=True) if children else itertools.repeat(())

@@ -676,7 +676,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 `crates/fg-store/src/tests/lease.rs` — **24 lines**
 - `a_store_root_holds_one_project` — the first project writes `_fieldgraph.json` (layout 4, project); the same project reopens; another fails naming the owner.
 
-`crates/fg-store/src/tests/serve.rs` — **132 lines**
+`crates/fg-store/src/tests/serve.rs` — **169 lines**
 - `serve_streams_sql_after_auth` — SQL results come back as a stream of several batches, and an unauthorized request gets only an error; an empty result still carries its schema.
 - `fleet_tables_scope_by_token` — an org grant sees its org's projects, its own and fleet-wide nodes, and only its org's leases in `fg.nodes.leases`; an owner sees all.
 - `pending_recipes_override_one_query` — a pending `(table, column, op key)` reads that key's stored cells and null elsewhere for one query; a pending view plans for one query, and one over a missing table refuses none; nothing reaches the catalog.

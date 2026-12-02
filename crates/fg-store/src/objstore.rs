@@ -172,6 +172,11 @@ impl Store {
         format!("tables/{}", t.0)
     }
 
+    /// Local filesystem directory holding immutable blob packs, for `file://` stores only.
+    pub fn local_packs(&self) -> Option<std::path::PathBuf> {
+        self.url.to_file_path().ok().map(|p| p.join("blobs"))
+    }
+
     pub(crate) fn lance(&self) -> &Arc<lance::io::ObjectStore> {
         &self.lance
     }
