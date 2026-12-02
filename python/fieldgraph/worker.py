@@ -313,7 +313,12 @@ async def _serve(inbox: Inbox) -> None:
         _TMPDIR.set(call["tmpdir"])  # this call's context only: calls run concurrently
         inbox.tmp = call["tmpdir"]
     o = bind.load(call["entry"])
-    async with turn(call["entry"], o.concurrency, not call.get("streams", o.streams)):
+    streams = call.get("streams", o.streams)
+    cells = not (call.get("batch") or streams or o.yields)  # a call of rows the node can call elsewhere
+    give = (lambda: inbox.send({"Gave": 0})) if cells else None
+    async with turn(call["entry"], o.concurrency, not streams, give) as runs:
+        if not runs:
+            return
         start, gpu = time.perf_counter(), tensor.gpu_clock()
         with _marked(call["call_key"]):
             await _call(inbox, call, body)

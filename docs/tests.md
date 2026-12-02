@@ -967,7 +967,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `rows_per_call_double_at_each_cut_while_the_last_call_returned_quick` — `Limit::cut`: while the last call returned quick, each new call doubles the rows per call up to 65,536 (calls of 1,024 rows idled workers between round trips) without waiting for a call of each size to return (a quick call's time per row no longer caps the step); a call past quick stops the growth.
 - `a_call_holds_at_most_call_bytes_of_its_input` — `batcher::fit`: a call's input rows stay within 64 MiB (four 15 MiB rows); a larger row is a call of its own; small rows leave the time bound to decide.
 
-`crates/fg-node/src/tests/flight.rs` — **250 lines**
+`crates/fg-node/src/tests/flight.rs` — **273 lines**
 - `a_row_failing_inside_a_call_is_retried_alone` — a row a call reports failed goes again alone; its siblings keep the call's values.
 - `a_row_op_retries_failed_rows_together_and_never_splits_a_raised_call` — a row op's failed rows go again in one call per attempt, and a call that raises as a whole (the op fails to load) is retried whole, never halved: 6 calls, not about 2n.
 - `a_timeout_in_a_call_of_rows_calls_each_row_alone` — no halving after a timeout: each row goes alone, and rows per call start over.
@@ -977,6 +977,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `the_rows_a_worker_gave_up_behind_a_slow_row_go_to_calls_of_their_own` — the same worker sending `Gave(1)` after 200 ms: rows 2 and 3 go to calls of their own, each row runs once and has its value.
 - `ordered_says_when_it_is_idle_without_taking_its_tasks` — `Ordered::idle` waits for running tasks without taking them, so a lease ending behind a slow slice still commits each interval.
 - `a_held_task_holds_back_only_its_release_not_later_work` — a slow task frees its work permit when its work ends; later tasks keep working, and release behind it.
+- `a_call_queued_behind_a_slow_row_gives_up_every_row_to_a_call_of_its_own` — a call of one row hands off too: a worker whose turn did not come within `SLOW` (a row before it hangs) gives up from row 0, and the row goes to a call of its own.
 
 `crates/fg-node/src/tests/expand.rs` — **400 lines**
 - `a_copy_writer_never_ends_its_table_edge_at_its_source_end` — two copy writers in one lease: the first source's `End` does not go downstream (it would end live readers' edge before the second writer's rows); the lease's edge ends when its push closes.

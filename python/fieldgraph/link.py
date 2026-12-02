@@ -264,18 +264,34 @@ _RUNNING: dict = {}  # per op and kind of call: a semaphore of its `concurrency`
 
 
 @contextlib.asynccontextmanager
-async def turn(entry: str, concurrency: int, gated: bool):
+async def turn(entry: str, concurrency: int, gated: bool, give=None):
     """A call of op `entry` runs while fewer than `concurrency` of its calls run in this process:
     the node keeps one more open per slot (K2), so the next is here when one ends. Calls reading a
-    stream are not gated: a `by=` call's buckets wait on each other's input."""
+    stream are not gated: a `by=` call's buckets wait on each other's input. A call whose turn has
+    not come within `SLOW` (a row before it runs long, perhaps hangs) `give`s up its rows, which
+    the node calls elsewhere. Yields whether the call runs."""
+    wait = SLOW if give else None
     if not gated:
-        yield
-    elif threading.current_thread() is threading.main_thread():  # async calls share the loop
-        async with _RUNNING.setdefault((entry, "async"), asyncio.Semaphore(concurrency)):
-            yield
+        yield True
+        return
+    if threading.current_thread() is threading.main_thread():  # async calls share the loop
+        gate = _RUNNING.setdefault((entry, "async"), asyncio.Semaphore(concurrency))
+        try:
+            await asyncio.wait_for(gate.acquire(), wait)
+        except TimeoutError:
+            give()
+            yield False
+            return
     else:
-        with _RUNNING.setdefault((entry, "sync"), threading.Semaphore(concurrency)):
-            yield
+        gate = _RUNNING.setdefault((entry, "sync"), threading.Semaphore(concurrency))
+        if not gate.acquire(timeout=wait):
+            give()
+            yield False
+            return
+    try:
+        yield True
+    finally:
+        gate.release()
 
 
 def every(stop: threading.Event, tick) -> None:

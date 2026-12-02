@@ -140,7 +140,7 @@ async fn a_call_failing_mid_way_keeps_its_answered_rows_and_hands_the_rest() {
     let call = |rows: Vec<usize>, run: Option<Arc<Running>>| -> BoxFuture<'_, Answer<usize>> {
         calls.lock().unwrap().push(rows.clone());
         Box::pin(async move {
-            let Some(r) = run else { return Ok((1, vec![])) };
+            let Some(r) = run.filter(|_| rows.len() > 1) else { return Ok((1, vec![])) };
             let n = r.gave(2);
             Ok((n, vec![(1, timed_out(Duration::from_secs(1)))]))
         })
@@ -154,6 +154,29 @@ async fn a_call_failing_mid_way_keeps_its_answered_rows_and_hands_the_rest() {
     let mut calls = calls.into_inner().unwrap();
     calls.sort();
     assert_eq!(calls, [vec![0, 1, 2, 3], vec![1], vec![2], vec![3]], "no answered row runs again");
+}
+
+#[tokio::test]
+async fn a_call_queued_behind_a_slow_row_gives_up_every_row_to_a_call_of_its_own() {
+    // Its worker's turn did not come (a row before it hangs): it gave up from row 0, and ran none.
+    let calls = Mutex::new(vec![]);
+    let call = |rows: Vec<usize>, run: Option<Arc<Running>>| -> BoxFuture<'_, Answer<usize>> {
+        let first = {
+            let mut calls = calls.lock().unwrap();
+            calls.push(rows.clone());
+            calls.len() == 1
+        };
+        Box::pin(
+            async move { Ok((if first { run.expect("one row hands off too").gave(0) } else { 1 }, vec![])) },
+        )
+    };
+    let (p, limit) = (policy(2), Limit::new(4));
+    let t = Tries { policy: &p, limit: &limit, call: &call, done: &ignore::<usize>, handoff: true };
+    let got: Vec<_> = attempt(vec![vec![7]], &t).await.into_iter().map(|g| (g.0, g.1.is_ok())).collect();
+    assert_eq!(
+        (got, calls.into_inner().unwrap()),
+        (vec![(vec![], true), (vec![7], true)], vec![vec![7], vec![7]])
+    );
 }
 
 #[tokio::test]

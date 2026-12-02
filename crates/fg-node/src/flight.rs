@@ -47,7 +47,7 @@ pub(crate) async fn attempt<'a, T: Send + 'a>(groups: Vec<Vec<usize>>, t: &'a Tr
 
 fn one<'a, T: Send + 'a>(rows: Vec<usize>, tried: u32, t: &'a Tries<'a, T>) -> BoxFuture<'a, Called<T>> {
     Box::pin(async move {
-        let run = (t.handoff && rows.len() > 1).then(|| Arc::new(Running::new(rows.len())));
+        let run = t.handoff.then(|| Arc::new(Running::new(rows.len()))); // a queued call may give all up
         let called = async {
             let permit = t.limit.acquire().await;
             let got = (t.call)(rows.clone(), run.clone()).await;
