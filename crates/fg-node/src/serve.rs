@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 
 /// Bytes per `Batch` of a blob range.
-const PIECE: u64 = 4 << 20;
+const PIECE: u64 = 2 << 20;
 /// How long a client's actor call waits for its lease to host the actor.
 const HOSTING: std::time::Duration = std::time::Duration::from_secs(30);
 

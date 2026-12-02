@@ -103,7 +103,6 @@ const RAISE: &str = "INSERT INTO counters (name, next) VALUES ($1, $2) ON CONFLI
     DO UPDATE SET next = CASE WHEN excluded.next > counters.next THEN excluded.next ELSE counters.next END";
 const CURRENT: &str = "removed IS NULL AND defined = (SELECT max(defined) FROM recipes
     WHERE table_id = r.table_id AND column_name = r.column_name)";
-const LIVE: &str = "version <= $2 AND (retired IS NULL OR retired > $2)";
 /// Columns added after release: an older catalog gains them in place, as `TEXT`.
 const ADDED: [(&str, &str); 3] = [("writers", "ir"), ("writers", "bundle"), ("links", "state_at")];
 
@@ -237,8 +236,9 @@ impl Catalog {
 
     /// The files of `t` live at `version`, oldest first.
     pub async fn files(&self, t: TableId, version: u64) -> Result<Vec<File>> {
-        let sql = format!("SELECT * FROM files WHERE table_id = $1 AND {LIVE} ORDER BY version, id");
-        let sql = sqlx::AssertSqlSafe(&*sql);
+        let sql = "SELECT * FROM files WHERE table_id = $1 AND version <= $2 AND retired IS NULL
+            UNION ALL SELECT * FROM files WHERE table_id = $1 AND version <= $2 AND retired > $2
+            ORDER BY version, id";
         on!(self, p => query_as(sql).bind(t).bind(i(version)).fetch_all(p).await).ctx(&self.name)
     }
 

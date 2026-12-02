@@ -21,16 +21,16 @@ struct Finished {
 }
 
 impl Finished {
-    fn push(&mut self, py: Python<'_>, values: &mut Vec<Py<PyAny>>, errors: &mut Vec<Py<PyAny>>) {
-        if !errors.is_empty() && self.errors.is_empty() {
-            self.errors.resize_with(self.values.len(), || py.None());
+    fn push(&mut self, py: Python<'_>, value: Py<PyAny>, error: Option<Py<PyAny>>) {
+        if let Some(err) = error {
+            if self.errors.is_empty() {
+                self.errors.resize_with(self.values.len(), || py.None());
+            }
+            self.errors.push(err);
+        } else if !self.errors.is_empty() {
+            self.errors.push(py.None());
         }
-        self.values.append(values);
-        if !self.errors.is_empty() {
-            let n = self.values.len();
-            self.errors.append(errors);
-            self.errors.resize_with(n, || py.None());
-        }
+        self.values.push(value);
     }
 }
 
@@ -108,16 +108,13 @@ pub(crate) fn call_rows(
     flush(py)
 }
 
+type Target<'a, 'py> = (&'a Bound<'py, PyAny>, &'a [Bound<'py, PyString>], &'a [Bound<'py, PyList>], bool);
+
 /// The loop: each row's seed and call, its value or error appended in order.
-fn run(
-    py: Python<'_>,
-    (fun, names, columns, positional): (
-        &Bound<'_, PyAny>,
-        &[Bound<'_, PyString>],
-        &[Bound<'_, PyList>],
-        bool,
-    ),
-    (seeds, slots, error): (Option<&[u64]>, &Bound<'_, PyList>, &Bound<'_, PyAny>),
+fn run<'py>(
+    py: Python<'py>,
+    (fun, names, columns, positional): Target<'_, 'py>,
+    (seeds, slots, error): (Option<&[u64]>, &Bound<'py, PyList>, &Bound<'py, PyAny>),
     w: &Watch,
     finished: &Mutex<Finished>,
 ) -> PyResult<()> {
@@ -132,14 +129,11 @@ fn run(
         }
     }
     let kwargs = (!positional || columns.len() > 2).then(|| PyDict::new(py));
-    let (mut buf_v, mut buf_e) = (Vec::with_capacity(64), Vec::new());
     for i in 0..n {
         if i >= w.n.load(Relaxed) {
             break; // given up: the node calls the rest elsewhere
         }
-        if i & 15 == 0 {
-            w.since.store(w.start.elapsed().as_nanos() as u64, Relaxed);
-        }
+        w.since.store(w.start.elapsed().as_nanos() as u64, Relaxed);
         w.at.store(i, Relaxed);
         if let Some(seed) = seeds.map(|s| s[i]) {
             for list in &lists {
@@ -160,33 +154,12 @@ fn run(
             }
             fun.call((), Some(kw))
         };
-        match call {
-            Ok(v) => {
-                buf_v.push(v.unbind());
-                if !buf_e.is_empty() {
-                    buf_e.push(py.None());
-                }
-            }
-            Err(e) if n == 1 || e.is_instance_of::<PyMemoryError>(py) => {
-                if !buf_v.is_empty() {
-                    finished.lock().unwrap().push(py, &mut buf_v, &mut buf_e);
-                }
-                return Err(e);
-            }
-            Err(e) => {
-                if buf_e.is_empty() {
-                    buf_e.resize_with(buf_v.len(), || py.None());
-                }
-                buf_v.push(py.None());
-                buf_e.push(error.call1((e.into_value(py),))?.unbind());
-            }
-        }
-        if buf_v.len() >= 64 {
-            finished.lock().unwrap().push(py, &mut buf_v, &mut buf_e);
-        }
-    }
-    if !buf_v.is_empty() {
-        finished.lock().unwrap().push(py, &mut buf_v, &mut buf_e);
+        let (value, err) = match call {
+            Ok(v) => (v.unbind(), None),
+            Err(e) if n == 1 || e.is_instance_of::<PyMemoryError>(py) => return Err(e),
+            Err(e) => (py.None(), Some(error.call1((e.into_value(py),))?.unbind())),
+        };
+        finished.lock().unwrap().push(py, value, err);
     }
     Ok(())
 }

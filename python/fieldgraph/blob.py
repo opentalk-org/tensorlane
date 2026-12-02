@@ -27,7 +27,7 @@ import pyarrow as pa
 from fieldgraph import walker
 
 READ_AHEAD = 256 << 10
-MAX_AHEAD = 8 << 20
+MAX_AHEAD = 2 << 20
 BUNDLE_LIMIT = 64 << 20  # source and lockfile bytes; more is data that belongs in a table or blob
 MAIN = "__fg_main__"  # a client's `__main__` script, as the bundle holds it
 _Base = type(pathlib.Path())

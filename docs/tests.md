@@ -232,7 +232,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_value_argument_brings_its_value_into_the_graph` — a per-row op taking `Value` `total` puts the Value node in the graph IR, so a consumer in the same job waits for it.
 - `a_kept_query_result_does_not_keep_its_project_open` — a `p.sql(...)` Result kept after `del p` lets the project close (its runtime and workers go).
 
-`python/tests/test_worker_loop.py` — **236 lines**
+`python/tests/test_worker_loop.py` — **257 lines**
 - `sync_calls_each_get_a_thread_so_none_waits_for_a_blocked_one` — 40 sync calls blocked at once all run: a `by=` process holds up to 64 open bucket calls.
 - `one_call_stream_per_op_shape` — the worker loop serves row, expand and stream calls over one stream type each.
 - `exceptions_cross_with_type_message_and_traceback` — a raised exception is serialized with its type, message and traceback; an unpicklable one falls back to text; stdin is `/dev/null`; fd capture marks of concurrent calls may arrive in any order.
@@ -363,7 +363,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `past_the_cap_the_least_recently_used_bloom_filters_go` — the in-memory Bloom filters drop the least recently used one at a time; a run put again replaces its own.
 - `a_cold_probe_of_one_key_reads_its_page_not_the_whole_bloom_filter` — a cold probe of 1 key in a 200k-key run reads ≤ the 64 KiB footer suffix + 1 page: a Bloom filter not held is read only when no bigger than the pages the probe reads.
 
-`crates/fg-store/src/tests/catalog.rs` — **119 lines**
+`crates/fg-store/src/tests/catalog.rs` — **146 lines**
 - `sqlite_records_round_trip_and_heads_are_atomic` — every `record!` table inserts and selects; a failed transaction leaves every head unchanged.
 - `a_catalog_from_before_writer_graphs_opens_and_keeps_its_writers` — opening a catalog whose `writers` lacks `ir` and `bundle` adds them in place; its rows read back without them.
 - `a_new_tables_first_block_chunk_is_reserved_by_its_create` — `tables_of(.., block)` reserves a new table's first position chunk in the creating transaction (one tx per create, requests.md); an existing table reserves nothing.

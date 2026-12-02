@@ -29,10 +29,11 @@ const TABLES: &[(&str, &str, &str)] = &[
     (
         "versions",
         "table_name utf8, version i64, job utf8?, committed ts?, rows i64",
-        "SELECT t.name, v.version, v.job, v.committed, CASE WHEN v.rows > 0 THEN v.rows ELSE coalesce((SELECT
-           CAST(max(n) AS BIGINT) FROM (SELECT sum(f.rows) AS n FROM files f WHERE f.table_id = v.table_id
-           AND f.version = v.version AND f.column_name IS NOT NULL GROUP BY f.column_name) c), 0) END FROM versions v
-         JOIN tables t ON t.id = v.table_id WHERE t.kind <> 'system' AND v.kind <> 'system'
+        "SELECT t.name, v.version, v.job, v.committed, CASE WHEN v.rows > 0 THEN v.rows ELSE coalesce(cf.n, 0) END \
+         FROM versions v JOIN tables t ON t.id = v.table_id LEFT JOIN (SELECT table_id, version, \
+         CAST(max(n) AS BIGINT) AS n FROM (SELECT table_id, version, sum(rows) AS n FROM files \
+         WHERE column_name IS NOT NULL GROUP BY table_id, version, column_name) c GROUP BY table_id, version) cf \
+         ON cf.table_id = v.table_id AND cf.version = v.version WHERE t.kind <> 'system' AND v.kind <> 'system' \
          ORDER BY t.name, v.version",
     ),
     (
@@ -157,11 +158,7 @@ pub fn schema(columns: &str) -> Schema {
         })
         .collect();
     fields.push(Field::new("_id", DataType::Utf8, true));
-    fields.push(Field::new(
-        "_pos",
-        DataType::List(Arc::new(Field::new_list_field(DataType::Int64, true))),
-        true,
-    ));
+    fields.push(Field::new("_pos", pos_type(), true));
     Schema::new(fields)
 }
 
@@ -181,6 +178,21 @@ async fn rows_as(
         return Ok(None);
     };
     let schema = Arc::new(schema(columns));
+    if name == "versions" {
+        type Row = (String, i64, Option<String>, Option<i64>, i64);
+        let r: Vec<Row> = on!(catalog, p => sqlx::query_as(*sql).fetch_all(p).await).ctx("fg.versions")?;
+        let (n, ts) = (r.len(), arrow_array::TimestampMicrosecondArray::from_iter(r.iter().map(|x| x.3)));
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from_iter_values(r.iter().map(|x| &x.0))),
+            Arc::new(arrow_array::Int64Array::from_iter_values(r.iter().map(|x| x.1))),
+            Arc::new(StringArray::from_iter(r.iter().map(|x| x.2.as_deref()))),
+            Arc::new(ts.with_timezone("UTC")),
+            Arc::new(arrow_array::Int64Array::from_iter_values(r.iter().map(|x| x.4))),
+            new_null_array(&DataType::Utf8, n),
+            new_null_array(&pos_type(), n),
+        ];
+        return Ok(Some(RecordBatch::try_new(schema, cols)?));
+    }
     let mut objects = vec![];
     // A cluster's projects are listed in its own catalog.
     let listing = match (&session.fleet, name) {

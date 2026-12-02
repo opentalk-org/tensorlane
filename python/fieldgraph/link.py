@@ -105,7 +105,7 @@ class Inbox:
         while (got := self.take(lambda m: m in ("Batch", END)))[0] == "Batch":
             data += got[1].column(0).to_pylist()
         self.blob_s += time.perf_counter() - began  # `Stats.blob_s`: the call's waits on blob reads
-        return b"".join(data), info["BlobInfo"]["len"]
+        return (data[0] if len(data) == 1 else b"".join(data)), info["BlobInfo"]["len"]
 
     def reply(
         self, meta, columns: dict, schema_meta: dict | None = None, declared: dict | None = None

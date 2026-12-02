@@ -173,16 +173,32 @@ def define(shape: str, p, n: int, tmp: Path):
     return run(targets[shape]())
 
 
-SHAPES = ["row", "expand", "reduce", "stream", "set_view", "live_join", "row_stream", "expand_stream", "value", "source", "actor", "loop", "row_view", "follow", "by", "ranks", "batch", "blobs"]
+SHAPES = [
+    "row",
+    "expand",
+    "reduce",
+    "stream",
+    "set_view",
+    "live_join",
+    "row_stream",
+    "expand_stream",
+    "value",
+    "source",
+    "actor",
+    "loop",
+    "row_view",
+    "follow",
+    "by",
+    "ranks",
+    "batch",
+    "blobs",
+]
 STATEFUL = {"reduce", "stream", "value", "source", "actor", "loop", "follow", "by", "ranks"}
 # Each shape's requests.md row: its local RTT target.
 ROW = {
-    "expand": "expand.cold",
-    "expand_stream": "expand.cold",
+    **dict.fromkeys(("expand", "expand_stream"), "expand.cold"),
+    **dict.fromkeys(("set_view", "row_view", "live_join"), "follow.views5"),
     "follow": "follow.append",
-    "set_view": "follow.views5",
-    "row_view": "follow.views5",
-    "live_join": "follow.views5",
     "actor": "actor.ckpt",
     "loop": "resume.append",
     "blobs": "blob.cold",
@@ -308,19 +324,15 @@ def measure(shape: str, n: int, store: str, tmp: Path, env: dict | None = None, 
     cmd = [sys.executable, str(Path(__file__).with_name("shapes.py")), shape, str(n), store, str(tmp)]
     subprocess.run([*cmd, "inputs"], env=env, check=True, timeout=100)
     ready()
-    proc = subprocess.Popen(
-        [*cmd, "run"],
-        stdout=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
+    proc = subprocess.Popen([*cmd, "run"], stdout=subprocess.PIPE, text=True, env=env)
     peak, done = [0], threading.Event()
-
-    def sample() -> None:
-        while not done.wait(0.01):
-            peak[0] = max(peak[0], rss(tree(proc.pid)))
-
-    threading.Thread(target=sample, daemon=True).start()
+    threading.Thread(
+        target=lambda: any(
+            peak.__setitem__(0, max(peak[0], rss(tree(proc.pid))))
+            for _ in iter(lambda: done.wait(0.01), True)
+        ),
+        daemon=True,
+    ).start()
     try:
         out, _ = proc.communicate(timeout=float(os.environ.get("FG_MATRIX_TIMEOUT", "45")))
     finally:

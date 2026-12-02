@@ -62,11 +62,15 @@ def encode(
     """Encodes named columns; `blobs` collects new blobs, `devices` CUDA `DeviceRef`s (None: host)."""
     fields, arrays = [], []
     for name, values in columns.items():
-        if type(values) is list and values and (t := type(values[0])) in (bool, int, float, str):
-            if set(map(type, values)) == {t}:  # homogeneous scalar list: one C pass, no copies
-                arrays.append(pa.array(values))
-                fields.append(pa.field(name, arrays[-1].type))
-                continue
+        if (
+            type(values) is list
+            and values
+            and (t := type(values[0])) in (bool, int, float, str)
+            and set(map(type, values)) == {t}
+        ):  # homogeneous scalar list: one C pass, no copies
+            arrays.append(pa.array(values))
+            fields.append(pa.field(name, arrays[-1].type))
+            continue
         cuda = devices is not None and not _tensor(values) and any(v is not None for v in values)
         if cuda and all(v is None or tensor.is_cuda(v) for v in values):  # all-null stays null
             refs = [None if v is None else tensor.export(v) for v in values]
