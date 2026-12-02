@@ -105,10 +105,10 @@ async fn ops_requests_match_requests_md() {
                 (before, state(&s, &db, Some(&p)))
             }
             _ => {
-                for i in 0..6 {
+                for i in 0..7 {
                     rpc(Rpc::Append { table: "t".into() }, rows(100 + i..101 + i)).await;
                 }
-                run().await; // 7 fragments, under the 8 a compaction waits for
+                run().await; // 7 one-row fragments (the define's 100 rows are another size tier): under 8
                 p.links().inject("lease/", Fault::Hold);
                 rpc(Rpc::Update { table: "t".into(), id: "k5".into() }, rows(5..6)).await;
                 // Counted from its lease, held: its Lease is counted as it is sent.
