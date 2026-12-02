@@ -71,7 +71,7 @@ impl Shared {
         let (mut stages, mut failed) = (vec![], BTreeMap::<&str, BTreeSet<usize>>::new());
         let mut known = stamp::Known::new(); // hits left unread so far: later stages key from them
         let mut fresh = BTreeMap::<&str, BTreeSet<usize>>::new();
-        for c in &self.columns {
+        for (i, c) in self.columns.iter().enumerate() {
             let mut reads = vec![];
             stamp::leaves(&c.stage.params, &mut reads);
             let of = |m: &BTreeMap<&str, BTreeSet<usize>>| -> BTreeSet<usize> {
@@ -87,9 +87,12 @@ impl Shared {
             let early = |c: Computed| self.cells(0, &c); // the first stage's cells
             let early: Option<&crate::column::Early<'_>> = turn.is_some().then_some(&early);
             let done = c.computed(batch, &skip, p, (turn, early)).await?;
-            fresh.insert(&c.stage.column, done.computed.iter().map(|r| *r as usize).chain(new).collect());
-            let own = done.cells.iter().filter(|cell| cell.2).map(|cell| cell.0);
-            failed.insert(&c.stage.column, own.chain(skip).collect());
+            if i + 1 < self.columns.len() {
+                // Only later stages read which rows are fresh or failed.
+                fresh.insert(&c.stage.column, done.computed.iter().map(|r| *r as usize).chain(new).collect());
+                let own = done.cells.iter().filter(|cell| cell.2).map(|cell| cell.0);
+                failed.insert(&c.stage.column, own.chain(skip).collect());
+            }
             batch = done.batch.clone();
             stages.push(done);
         }

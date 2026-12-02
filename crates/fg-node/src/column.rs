@@ -115,12 +115,12 @@ impl<'a> Column<'a> {
             CallRecord { key, attempt: 1, rows, at, ok: true, stats, cached: n }
         });
         let (log, turn) = (std::sync::Mutex::new(Vec::from_iter(cached)), std::sync::Mutex::new(turn));
-        let (committed, failure) = (Mutex::new(BTreeSet::new()), Mutex::new(None));
+        let (committed, failure) = (Mutex::new(vec![false; batch.num_rows()]), Mutex::new(None));
         // Commits the cells of slice rows `at` (values `a`) not committed yet.
         let commit = |at: &[usize], meta: &Meta, a: &ArrayRef| {
             let Some(early) = early else { return };
             let mut done = committed.lock().unwrap();
-            let fresh: Vec<usize> = (0..at.len()).filter(|j| !done.contains(&at[*j])).collect();
+            let fresh: Vec<usize> = (0..at.len()).filter(|j| !done[at[*j]]).collect();
             let rows: Vec<usize> = fresh.iter().map(|j| at[*j]).collect();
             let got = take(a, &self::rows(&fresh), None).map_err(Error::from).and_then(|a| {
                 let keys = rows.iter().enumerate().map(|(j, r)| (j, keys[*r])).collect();
@@ -129,7 +129,7 @@ impl<'a> Column<'a> {
                 early(self.assemble(part, sources, keys, vec![Ok((meta.clone(), a))], vec![])?)
             });
             match got {
-                Ok(()) => done.extend(rows),
+                Ok(()) => rows.iter().for_each(|r| done[*r] = true),
                 Err(e) => drop(failure.lock().unwrap().get_or_insert(e)),
             }
         };
@@ -237,7 +237,7 @@ impl<'a> Column<'a> {
         let mut computed =
             self.assemble(batch, sources, open.iter().map(|r| (*r, keys[*r])).collect(), replies, failed)?;
         let committed = committed.into_inner().unwrap();
-        computed.cells.retain(|c| !committed.contains(&c.0));
+        computed.cells.retain(|c| !committed[c.0]);
         Ok(Computed { calls, ..computed })
     }
 
