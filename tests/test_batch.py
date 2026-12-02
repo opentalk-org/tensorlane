@@ -92,6 +92,7 @@ def test_a_plain_row_op_grows_its_calls_to_1024_rows(p):
     t["y"] = fg.op(plus_one)(t.x)
     assert p.run(t.y).wait(60).status == "succeeded"
     [c] = p.sql("SELECT count(*) AS n, max(rows_in) AS most FROM fg.calls WHERE op = 'plus_one'").to_pylist()
-    # Full calls, about log2(1024) while growing, and the first calls already in flight at one row.
-    assert c["most"] == 1024 and c["n"] <= 10_000 // 1024 + 10 + 16, c
+    # Calls grow to 1024 rows and past it toward the 25 ms target: about log2(1024) growing ones
+    # and the first already in flight at one row, then full ones.
+    assert c["most"] >= 1024 and c["n"] <= 10_000 // 1024 + 10 + 16, c
     assert p.get(t.y)[-3:] == [9_998, 9_999, 10_000]

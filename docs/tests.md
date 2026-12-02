@@ -485,7 +485,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `only_hits_a_later_stage_reads_a_field_of_are_read` — in `y = f(x)`, `z = g(y)`, `a = h(z.f)`: only z's hits are read; z keys from y's stored value keys.
 - `a_later_stage_keys_from_stored_value_keys_and_reads_values_only_to_call` — y hits and z misses: z is computed from y's stored value, read for the call, and z's key equals the key a computed y gives; with z cached too, no run is read.
 - `hits_never_cut_a_slice` — `Probed::cut` slices hold one call's misses; hits ride along, a batch of hits is one slice, and each slice carries its part of the one probe.
-- `a_plain_row_op_grows_its_calls_to_1024_rows` — 10k rows in 10 batches take at most 10k/1024 full calls, about log2(1024) growing ones and the first ones in flight: each slice is cut when its turn comes, at the rows per call then.
+- `a_plain_row_op_grows_its_calls_to_1024_rows` — 10k rows in 10 batches take at most 10k/1024 full calls (of 1024 rows or more, toward the 25 ms target), about log2(1024) growing ones and the first ones in flight: each slice is cut when its turn comes, at the rows per call then.
 - `slices_send_their_calls_in_order` — with a worker serving calls one by one, a held row holds back no row before it: each slice is cut once the one before holds a slot and sent its call (at most a quick call's time after, so a stuck link holds back no other worker).
 - `a_fragment_s_cells_committed_out_of_order_sort_into_one_run` — slices commit their cells as soon as computed; a run's entries and hit references are put in offset order.
 - `a_covered_row_whose_input_was_computed_again_is_computed_again` — a row whose fragment is covered is computed when an earlier stage of its slice computed what it reads (a sliced refresh reaches its readers).
@@ -854,7 +854,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `batch_receives_lists_and_never_runs_one_by_one` — every call gets a list ≤ `max_items`.
 - `cost_packs_by_max_cost` — a column or callable cost, computed by the worker, packs within `max_cost`.
 - `cost_column_is_checked_against_schemas` — a cost naming no numeric column fails before any op runs; a column that is None so far runs.
-- `a_plain_row_op_grows_its_calls_to_1024_rows` — a plain per-row op over 10k rows makes at most 10k/1024 + 26 calls (`fg.calls`), the largest of 1024 rows.
+- `a_plain_row_op_grows_its_calls_to_1024_rows` — a plain per-row op over 10k rows makes at most 10k/1024 + 26 calls (`fg.calls`), the largest of at least 1024 rows.
 
 `tests/test_cache_options.py` — **323 lines**
 - `keep_maps_new_code_to_old_cells` — kept keys persist into later runs, survive a second change, and take the code that computed the cells.
