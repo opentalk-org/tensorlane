@@ -263,3 +263,28 @@ async fn request_rows_past_the_cap_are_refused_unbuffered() {
     let refused = refused.unwrap_or_default();
     assert!(refused.contains("MiB"), "the request is refused naming the cap: {refused}");
 }
+
+#[tokio::test]
+async fn small_client_blobs_pack_together() {
+    use arrow_array::{ArrayRef, LargeBinaryArray, StringArray};
+    let (c, store) = coordinator().await;
+    let payloads: Vec<Vec<u8>> = (0..50u8).map(|i| vec![i; 64]).collect();
+    let hashes: Vec<String> = payloads.iter().map(|p| fg_store::blobs::hash(p)).collect();
+    let h: ArrayRef = Arc::new(StringArray::from(hashes.clone()));
+    let b: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(payloads.iter()));
+    let batch = RecordBatch::try_from_iter([("hash", h), ("bytes", b)]).unwrap();
+    store.faults.take_requests();
+    c.0.put_blobs(&[batch], false).await.unwrap();
+    let puts: Vec<_> = store
+        .faults
+        .take_requests()
+        .into_iter()
+        .filter(|r| r.op == fg_testkit::Op::Put && r.path.contains("blobs/"))
+        .collect();
+    assert_eq!(puts.len(), 1, "50 small client blobs share one pack PUT, got {}", puts.len());
+    for (i, hash) in hashes.iter().enumerate() {
+        let span = fg_model::formats::blob_span(&c.0.blob_at(hash).await.unwrap().expect("remembered"));
+        let got = fg_store::blobs::read(&c.0.store, span, 0..64).await.unwrap();
+        assert_eq!(got.as_ref(), payloads[i].as_slice());
+    }
+}

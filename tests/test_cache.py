@@ -213,7 +213,6 @@ def test_a_rerun_counts_covered_rows_and_hits_as_cached(p):
     assert column(p, q.replace("$1", f"'{job.id}'")) == [1], "the hit's call record counts it"
 
 
-
 def halves(pid: str, y: int):
     for i in range(y % 2):
         yield {"id": f"{pid}.{i}", "v": y}

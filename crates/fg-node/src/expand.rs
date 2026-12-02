@@ -29,12 +29,12 @@ use fg_model::ids::{Key, Pos, PosRange, TableId};
 use fg_model::wire::{Mark, Msg, ParentRecord, ParentStatus, Round};
 use fg_model::{Error, Result};
 use futures::future::BoxFuture;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
 
-/// Chunks a parent may run ahead of the parents before it.
+/// Chunks in flight ahead of the driver per parent slot.
 const AHEAD: usize = 2;
 
 /// A 1→N op (`name`, its Rows name): its call, its `key=` field, the table whose rows drive it,
@@ -64,12 +64,10 @@ pub(crate) enum Out {
     Failed(RecordBatch),
 }
 
-/// A parent whose outputs are not all taken: its queue and the chunks it sent.
+/// A parent whose outputs are not all taken: its call, row address, task and sent chunks.
 struct Open {
-    pos: Pos,
     call: Key,
     at: Row,
-    rx: mpsc::Receiver<Out>,
     task: AbortHandle,
     chunks: Chunks,
 }
@@ -81,8 +79,11 @@ pub(crate) struct Expand {
     parents: Arc<Parents>,
     permits: Arc<Semaphore>,
     tasks: JoinSet<Result<()>>,
-    /// Parents in input order.
-    open: VecDeque<Open>,
+    /// Parents running, indexed by `_pos`.
+    open: BTreeMap<Pos, Open>,
+    /// Shared bounded output queue for every open parent.
+    out_tx: mpsc::Sender<(Pos, Out)>,
+    out_rx: mpsc::Receiver<(Pos, Out)>,
     /// Parents that ended in this lease, with the chunks they sent.
     ended: BTreeMap<Pos, Chunks>,
     /// The output table and its Lance version at the lease start: children committed before.
@@ -94,21 +95,11 @@ pub(crate) struct Expand {
     /// Notified by each parent output.
     wake: Arc<tokio::sync::Notify>,
     /// Parents waiting to share a call, and how many a call takes (`batcher::Limit::rows`).
-    pending: Vec<(Parent, mpsc::Receiver<Out>)>,
+    pending: Vec<Parent>,
     limit: Arc<batcher::Limit>,
     /// Input voids of running parents to vet against their rows' next versions, and whether a round
     /// passed since: a row back with the same call key goes on (core-model: "Parent changed").
     vet: (Vec<PosRange>, bool),
-}
-
-/// The next output of any open parent (by index), `None` once that parent ended: a slow parent
-/// holds back no other (readers order by `_pos`, core-model §3 "Read order").
-async fn next(open: &mut VecDeque<Open>) -> (usize, Option<Out>) {
-    if open.is_empty() {
-        return std::future::pending().await;
-    }
-    let recv = open.iter_mut().enumerate().map(|(i, o)| Box::pin(async move { (i, o.rx.recv().await) }));
-    futures::future::select_all(recv).await.0
 }
 
 impl Expand {
@@ -123,22 +114,36 @@ impl Expand {
         let policy = Policy { retries, timeout, backoff: Default::default() };
         let parents = Arc::new(Parents::new(spec, slots, policy));
         let (permits, tasks, open) =
-            (Arc::new(Semaphore::new(in_flight.max(1))), JoinSet::new(), VecDeque::new());
+            (Arc::new(Semaphore::new(in_flight.max(1))), JoinSet::new(), BTreeMap::new());
         let (fill, since, wake) = (Fill::default(), None, Arc::new(tokio::sync::Notify::new()));
-        let (pending, limit, ended) = (vec![], Arc::new(batcher::Limit::new(1)), BTreeMap::new());
-        let vet = (vec![], false);
-        Expand { parents, permits, tasks, open, ended, output, reuse, fill, since, wake, pending, limit, vet }
+        let (pending, limit, ended, vet) =
+            (vec![], Arc::new(batcher::Limit::new(1)), BTreeMap::new(), (vec![], false));
+        let (out_tx, out_rx) = mpsc::channel((in_flight.max(1) * AHEAD).max(64));
+        Expand {
+            parents,
+            permits,
+            tasks,
+            open,
+            out_tx,
+            out_rx,
+            ended,
+            output,
+            reuse,
+            fill,
+            since,
+            wake,
+            pending,
+            limit,
+            vet,
+        }
     }
 
-    /// Takes an output of open parent `i`; `None` closes it.
-    async fn take(&mut self, (i, out): (usize, Option<Out>), sink: &mut Sink) -> Result<()> {
-        let (Some(out), Some(o)) = (out, self.open.get_mut(i)) else {
-            self.ended.extend(self.open.remove(i).map(|o| (o.pos, o.chunks)));
-            return Ok(());
-        };
+    /// Takes an output of open parent `pos`; `Done` and `Failed` close it.
+    async fn take(&mut self, (pos, out): (Pos, Out), sink: &mut Sink) -> Result<()> {
+        let Some(o) = self.open.get_mut(&pos) else { return Ok(()) };
         match out {
             Out::Chunk { first, rows } => {
-                let parent = (o.pos.clone(), o.call, o.at);
+                let parent = (pos, o.call, o.at);
                 if !self.fill.fits(&rows) {
                     self.flush(sink).await?;
                 }
@@ -149,7 +154,7 @@ impl Expand {
             }
             Out::Void(from) => {
                 self.flush(sink).await?;
-                let o = &mut self.open[i];
+                let Some(o) = self.open.get_mut(&pos) else { return Ok(()) };
                 for (first, file, off, n) in &mut o.chunks {
                     let gone: Vec<u32> =
                         (0..*n).filter(|o| *first + *o as u64 >= from).map(|o| *off + o).collect();
@@ -158,12 +163,22 @@ impl Expand {
                         sink.void(*file, gone);
                     }
                 }
-                sink.downstream(Msg::Void(vec![PosRange::tail(o.pos.clone(), from as i64)])).await;
+                sink.downstream(Msg::Void(vec![PosRange::tail(pos, from as i64)])).await;
             }
-            Out::Done(n) => self
-                .fill
-                .done(ParentRecord { call_key: o.call, parent: o.at, status: ParentStatus::Done(n) }, sink),
-            Out::Failed(records) => (self.reuse.failed = true, sink.error(records)).1,
+            Out::Done(n) => {
+                let o = self.open.remove(&pos).expect("open parent");
+                self.fill.done(
+                    ParentRecord { call_key: o.call, parent: o.at, status: ParentStatus::Done(n) },
+                    sink,
+                );
+                self.ended.insert(pos, o.chunks);
+            }
+            Out::Failed(records) => {
+                let o = self.open.remove(&pos).expect("open parent");
+                self.ended.insert(pos, o.chunks);
+                self.reuse.failed = true;
+                sink.error(records);
+            }
         }
         Ok(())
     }
@@ -171,7 +186,7 @@ impl Expand {
     /// Voids `ranges`, but for one position of a running parent: that waits for its row's next
     /// version (`vet`), so a relabel goes on and only a call-key change aborts.
     async fn voided(&mut self, ranges: Vec<PosRange>, sink: &mut Sink) -> Result<()> {
-        let one = |r: &PosRange| r.hi == r.lo.successor() && self.open.iter().any(|o| o.pos == r.lo);
+        let one = |r: &PosRange| r.hi == r.lo.successor() && self.open.contains_key(&r.lo);
         let (doubt, now): (Vec<_>, Vec<_>) = ranges.into_iter().partition(one);
         self.vet.0.extend(doubt);
         self.void(now, sink).await
@@ -197,14 +212,14 @@ impl Expand {
         self.flush(sink).await?;
         let within = |p: &Pos| ranges.iter().any(|r| r.contains(p));
         let (mut chunks, mut stopped) = (vec![], vec![]);
-        for o in std::mem::take(&mut self.open) {
-            match within(&o.pos) {
+        for (pos, o) in std::mem::take(&mut self.open) {
+            match within(&pos) {
                 true => (stopped.push(o.task), chunks.extend(o.chunks)).1,
-                false => self.open.push_back(o),
+                false => drop(self.open.insert(pos, o)),
             }
         }
         // A call shared with parents still running goes on; their siblings' outputs are dropped.
-        let running = |t: &AbortHandle| self.open.iter().any(|o| o.task.id() == t.id());
+        let running = |t: &AbortHandle| self.open.values().any(|o| o.task.id() == t.id());
         stopped.iter().filter(|t| !running(t)).for_each(AbortHandle::abort);
         let (gone, kept): (BTreeMap<_, _>, _) =
             std::mem::take(&mut self.ended).into_iter().partition(|e| within(&e.0));
@@ -225,7 +240,7 @@ impl Expand {
         let permit = loop {
             let wake = tokio::select! {
                 p = self.permits.clone().acquire_owned() => Wake::Slot(p.expect("the permits never close")),
-                out = next(&mut self.open) => Wake::Out(out),
+                Some(out) = self.out_rx.recv() => Wake::Out(out),
                 _ = sink.due() => Wake::Due,
             };
             match wake {
@@ -238,7 +253,7 @@ impl Expand {
                 }
             }
         };
-        let (group, rxs): (Vec<Parent>, Vec<_>) = std::mem::take(&mut self.pending).into_iter().unzip();
+        let group = std::mem::take(&mut self.pending);
         let heads: Vec<(Pos, Key, Row)> =
             group.iter().map(|p| (p.head.pos.clone(), p.head.call, p.head.at)).collect();
         let (parents, limit) = (self.parents.clone(), self.limit.clone());
@@ -247,8 +262,8 @@ impl Expand {
             drop(permit);
             done
         });
-        for ((pos, call, at), rx) in heads.into_iter().zip(rxs) {
-            self.open.push_back(Open { pos, call, at, rx, task: task.clone(), chunks: vec![] });
+        for (pos, call, at) in heads {
+            self.open.insert(pos, Open { call, at, task: task.clone(), chunks: vec![] });
         }
         Ok(())
     }
@@ -257,7 +272,7 @@ impl Expand {
     async fn flush(&mut self, sink: &mut Sink) -> Result<()> {
         self.since = None;
         for (pos, chunk) in self.fill.flush(sink).await? {
-            let open = self.open.iter_mut().find(|o| o.pos == pos).map(|o| &mut o.chunks);
+            let open = self.open.get_mut(&pos).map(|o| &mut o.chunks);
             open.or_else(|| self.ended.get_mut(&pos)).expect("the parent of a waiting chunk").push(chunk);
         }
         Ok(())
@@ -273,16 +288,20 @@ impl Expand {
                     done.map_err(|e| Error::Failed(format!("a parent task failed: {e}")))??;
                 }
             }
-            let ready = self.open.iter_mut().enumerate().find_map(|(i, o)| match o.rx.try_recv() {
-                Ok(out) => Some((i, Some(out))),
-                Err(e) => (e == mpsc::error::TryRecvError::Disconnected).then_some((i, None)),
-            });
-            match ready {
-                Some(out) if !all && left == 1 => return self.take(out, sink).await,
-                Some(out) => (left -= 1, self.take(out, sink).await?).1,
+            match self.out_rx.try_recv().ok() {
+                Some(out) if !all && left == 1 => {
+                    self.wake.notify_one();
+                    return self.take(out, sink).await;
+                }
+                Some(out) => (left = left.saturating_sub(1), self.take(out, sink).await?).1,
                 // Waiting for the last parents, what the others sent still commits each interval.
                 None if all && !self.open.is_empty() => tokio::select! {
-                    out = next(&mut self.open) => self.take(out, sink).await?,
+                    Some(out) = self.out_rx.recv() => self.take(out, sink).await?,
+                    Some(done) = self.tasks.join_next(), if !self.tasks.is_empty() => {
+                        if !done.as_ref().is_err_and(|e| e.is_cancelled()) {
+                            done.map_err(|e| Error::Failed(format!("a parent task failed: {e}")))??;
+                        }
+                    }
                     _ = sink.due() => (self.flush(sink).await?, sink.publish(Round::Interval).await?).1,
                 },
                 None => return Ok(()),
@@ -294,7 +313,7 @@ impl Expand {
 /// What woke a driver waiting for a parent slot.
 enum Wake {
     Slot(tokio::sync::OwnedSemaphorePermit),
-    Out((usize, Option<Out>)),
+    Out((Pos, Out)),
     Due,
 }
 
@@ -336,7 +355,7 @@ impl Driver for Expand {
                 let head = Head::of(&self.parents.spec, &row)?;
                 if let Some(i) = self.vet.0.iter().position(|r| r.contains(&head.pos)) {
                     let doubt = self.vet.0.remove(i);
-                    if self.open.iter().any(|o| o.pos == head.pos && o.call == head.call) {
+                    if self.open.get(&head.pos).is_some_and(|o| o.call == head.call) {
                         continue; // relabelled: its parent goes on
                     }
                     self.void(vec![doubt], sink).await?;
@@ -347,8 +366,8 @@ impl Driver for Expand {
                 if self.reuse.stale(sink, self.output, &head.pos).await? {
                     sink.downstream(Msg::Void(vec![PosRange::children(head.pos.clone())])).await;
                 }
-                let ((tx, rx), wake) = (mpsc::channel(AHEAD), self.wake.clone());
-                self.pending.push((Parent::new(row, head, crate::parents::Tx::new(tx, wake)), rx));
+                let tx = crate::parents::Tx::new(head.pos.clone(), self.out_tx.clone(), self.wake.clone());
+                self.pending.push(Parent::new(row, head, tx));
                 if self.pending.len() >= self.limit.rows() {
                     self.launch(sink).await?;
                 }

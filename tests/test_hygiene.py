@@ -157,7 +157,7 @@ def leaks(before: dict, after: dict) -> dict:
     return out
 
 
-if REPORT:
+if REPORT and not os.environ.get("FG_HYGIENE_ERRORS"):
     if worker := os.environ.get("PYTEST_XDIST_WORKER"):  # its own: no other worker's entries
         os.environ["TMPDIR"] = tempfile.tempdir = os.path.join(tempfile.gettempdir(), worker)
         os.makedirs(tempfile.tempdir, exist_ok=True)
@@ -248,7 +248,7 @@ def suites(mode: str, report: Path, errors: bool) -> tuple[list[dict], bool]:
     env |= {"FG_HYGIENE_ERRORS": "1"} if errors else {}
     names = ERROR_SUITES if errors else LEAK_SUITES
     env["PYTHONPATH"] = os.pathsep.join([str(TESTS), env.get("PYTHONPATH", "")])
-    cmd = [sys.executable, "-m", "pytest", "-q", "-n", "2", "-p", "test_hygiene", "--modes", mode]
+    cmd = [sys.executable, "-m", "pytest", "-q", "-n", "4", "-p", "test_hygiene", "--modes", mode]
     cmd += ["--basetemp", str(tmp / "base"), "-p", "no:cacheprovider", *(str(TESTS / s) for s in names)]
     proc = subprocess.Popen(
         cmd, cwd=tmp, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True

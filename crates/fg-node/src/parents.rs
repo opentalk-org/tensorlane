@@ -51,27 +51,29 @@ impl Parents {
     }
 }
 
-/// A parent's queue to the driver, which each output wakes (`Driver::wake_on`), and so does its
-/// end: the driver ends a parent once its queue closes.
+/// A parent's tagged output channel to the driver, waking it (`Driver::wake_on`) on each message.
 #[derive(Clone)]
-pub(crate) struct Tx(Option<mpsc::Sender<Out>>, Arc<tokio::sync::Notify>);
+pub(crate) struct Tx {
+    pos: Pos,
+    tx: mpsc::Sender<(Pos, Out)>,
+    wake: Arc<tokio::sync::Notify>,
+}
 
 impl Tx {
-    pub(crate) fn new(tx: mpsc::Sender<Out>, wake: Arc<tokio::sync::Notify>) -> Tx {
-        Tx(Some(tx), wake)
+    pub(crate) fn new(pos: Pos, tx: mpsc::Sender<(Pos, Out)>, wake: Arc<tokio::sync::Notify>) -> Tx {
+        Tx { pos, tx, wake }
     }
 
     async fn send(&self, out: Out) {
-        if self.0.as_ref().expect("held until dropped").send(out).await.is_ok() {
-            self.1.notify_one();
+        if self.tx.send((self.pos.clone(), out)).await.is_ok() {
+            self.wake.notify_one();
         }
     }
 }
 
 impl Drop for Tx {
     fn drop(&mut self) {
-        drop(self.0.take());
-        self.1.notify_one();
+        self.wake.notify_one();
     }
 }
 
@@ -332,6 +334,7 @@ pub(crate) struct Fill {
     rows: Vec<RecordBatch>,
     size: (usize, usize),
     owners: Vec<(Pos, Key, Row, u64, u32)>,
+    held: std::collections::HashSet<Key>,
     done: Vec<ParentRecord>,
 }
 
@@ -345,6 +348,7 @@ impl Fill {
 
     /// Adds `parent`'s chunk from child `first`; true once the waiting chunks fill a fragment.
     pub(crate) fn push(&mut self, parent: (Pos, Key, Row), first: u64, rows: RecordBatch) -> bool {
+        self.held.insert(parent.1);
         self.owners.push((parent.0, parent.1, parent.2, first, rows.num_rows() as u32));
         self.size = (self.size.0 + rows.num_rows(), self.size.1 + stamp::bytes(&rows));
         self.rows.push(rows);
@@ -353,7 +357,7 @@ impl Fill {
 
     /// A parent's `done(n)`: recorded now, or after its chunks waiting here are written.
     pub(crate) fn done(&mut self, r: ParentRecord, sink: &mut Sink) {
-        match self.owners.iter().any(|o| o.1 == r.call_key) {
+        match self.held.contains(&r.call_key) {
             true => self.done.push(r),
             false => sink.parent(r),
         }
@@ -379,6 +383,7 @@ impl Fill {
             off += n;
         }
         std::mem::take(&mut self.done).into_iter().for_each(|r| sink.parent(r));
+        self.held.clear();
         (self.rows, self.size) = (vec![], (0, 0));
         Ok(placed)
     }

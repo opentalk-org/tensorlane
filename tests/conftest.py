@@ -40,12 +40,24 @@ def pytest_configure(config):
         config.addinivalue_line("markers", marker)
 
 
+SLOW_FIRST = (
+    "test_hygiene.py",
+    "test_properties.py",
+    "test_faults.py",
+    "test_requests_scale.py",
+    "test_robustness.py",
+    "test_gc.py",
+)
+
+
 def pytest_collection_modifyitems(config, items):
     reached = int(os.environ.get("FG_MVP", "5"))
     for item in items:
         mark = item.get_closest_marker("mvp")
         if mark and mark.args[0] > reached:
             item.add_marker(pytest.mark.skip(reason=f"needs MVP {mark.args[0]}"))
+    order = {name: i + 1 for i, name in enumerate(SLOW_FIRST)}
+    items.sort(key=lambda i: 0 if i.get_closest_marker("soak") else order.get(Path(i.fspath).name, 9))
 
 
 def pytest_generate_tests(metafunc):

@@ -127,3 +127,29 @@ async fn the_blobs_of_a_call_are_read_at_once_ahead_of_their_reader() -> Result<
     assert_eq!(s.faults.take_requests().len(), 3, "the reader sends no GET of its own");
     Ok(())
 }
+
+#[tokio::test]
+async fn small_blobs_in_one_pack_coalesce_into_one_ahead_get() -> Result<()> {
+    use arrow_array::{ArrayRef, FixedSizeBinaryArray, StringArray, StructArray};
+    let s = TempStore::default();
+    let mut w = PackWriter::new(FileId(1));
+    let mut spans = vec![];
+    for i in 0..50u8 {
+        assert!(w.push(blob(i, 64).0, blob(i, 64).1).is_none());
+        spans.push(Span { pack: FileId(1), off: i as u64 * 64, len: 64 });
+    }
+    w.finish(&Store::new(Arc::new(s.faults.clone()), &s.url)?).await?;
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url)?;
+    let hashes: ArrayRef = Arc::new(StringArray::from(vec!["h"; 50]));
+    let at = FixedSizeBinaryArray::try_from_iter(spans.iter().map(|s| formats::blob_at(*s)))?;
+    let fields = [("hash", hashes.clone()), ("name", hashes), ("at", Arc::new(at) as ArrayRef)];
+    let rows =
+        RecordBatch::try_from_iter([("p", Arc::new(StructArray::try_from(fields.to_vec())?) as ArrayRef)])?;
+    s.faults.take_requests();
+    ahead(&store, &rows);
+    for (i, span) in spans.into_iter().enumerate() {
+        assert_eq!(read(&store, span, 0..u64::MAX).await?, blob(i as u8, 64).1);
+    }
+    assert_eq!(s.faults.take_requests().len(), 1, "50 packed 64 B blobs fit one 256 KiB read-ahead GET");
+    Ok(())
+}

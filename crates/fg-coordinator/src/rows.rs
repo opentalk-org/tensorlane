@@ -65,29 +65,46 @@ pub(crate) fn blob_rows(rows: &[RecordBatch]) -> Result<Vec<(&str, &[u8])>> {
 impl crate::Shared {
     /// Stores the request rows' blobs no pack holds; a carried run bundle is put by its first lease.
     pub(crate) async fn put_blobs(&self, rows: &[RecordBatch], carry: bool) -> Result<()> {
+        let (mut todo, mut seen) = (vec![], BTreeSet::new());
         for (hash, data) in blob_rows(rows)? {
+            if !seen.insert(hash) {
+                continue;
+            }
             let stored = self.blob_at(hash).await?.is_some();
             if !(carry && self.carry(hash, data, stored)) && !stored {
-                self.upload(hash, Bytes::copy_from_slice(data)).await?;
+                todo.push((hash, data));
             }
         }
-        Ok(())
+        if todo.is_empty() { Ok(()) } else { self.upload_packs(todo).await }
     }
 
-    /// PUTs a pack of blob `hash`, then records it; a failed one is forgotten.
-    async fn upload(&self, hash: &str, data: Bytes) -> Result<()> {
-        let (id, len) = (FileId(self.blocks.files(1).await?.start), data.len() as u64);
-        let put = async {
-            let mut pack = PackWriter::new(id);
-            pack.push(fg_store::blobs::key(hash)?, data);
-            let row = pack_row(None, &pack.finish(&self.store).await?);
-            crate::blocks::defer(self, vec![(PROJECT, CatalogEdit::Pack(row))]).await
-        };
-        if let Err(e) = put.await {
-            self.blobs.lock().unwrap().remove(hash);
-            return Err(Error::Failed(format!("blob {hash}: {e}")));
+    /// Packs `blobs` (small ones share 32 MiB packs) and records their pack rows once they land.
+    async fn upload_packs(&self, blobs: Vec<(&str, &[u8])>) -> Result<()> {
+        let mut id = FileId(self.blocks.files(1).await?.start);
+        let (mut pack, mut spans, mut edits, mut done) = (PackWriter::new(id), vec![], vec![], vec![]);
+        for (hash, data) in blobs {
+            let (k, bytes, len) =
+                (fg_store::blobs::key(hash)?, Bytes::copy_from_slice(data), data.len() as u64);
+            let off = pack.len() as u64;
+            if let Some(bytes) = pack.push(k, bytes) {
+                edits.push((PROJECT, CatalogEdit::Pack(pack_row(None, &pack.finish(&self.store).await?))));
+                done.extend(std::mem::take(&mut spans));
+                id = FileId(self.blocks.files(1).await?.start);
+                pack = PackWriter::new(id);
+                pack.push(k, bytes);
+                spans.push((hash, Span { pack: id, off: 0, len }));
+            } else {
+                spans.push((hash, Span { pack: id, off, len }));
+            }
         }
-        self.remember_blob(hash, blob_at(Span { pack: id, off: 0, len }));
+        if !pack.is_empty() {
+            edits.push((PROJECT, CatalogEdit::Pack(pack_row(None, &pack.finish(&self.store).await?))));
+            done.extend(spans);
+        }
+        crate::blocks::defer(self, edits).await?;
+        for (hash, span) in done {
+            self.remember_blob(hash, blob_at(span));
+        }
         Ok(())
     }
 
@@ -132,7 +149,7 @@ impl crate::Shared {
         let owed = |c: &&crate::Carried| Some(c.0.as_str()) == hash && matches!(c.3, Pack::Owed(_));
         let owed = self.carried.lock().unwrap().iter().find(owed).map(|c| (c.0.clone(), c.1.clone()));
         if let Some((hash, data)) = owed {
-            self.upload(&hash, data.into()).await?;
+            self.upload_packs(vec![(&hash, &data)]).await?;
             self.carried.lock().unwrap().iter_mut().filter(|c| c.0 == hash).for_each(|c| c.3 = Pack::Stored);
         }
         Ok(())

@@ -5,6 +5,7 @@ The text runs as a module from a file (`load`) or as a script's `__main__`, so t
 real source. Views read an upstream row column `<n>_w`; the actor replies `g(x)` to each row of
 `t`; `source` and `loop` do not read `t` (`inputs` gives the arguments `g` sees per shape)."""
 
+import concurrent.futures
 import dataclasses
 import importlib
 import json
@@ -267,8 +268,10 @@ def raises(fn) -> BaseException | None:
 def scripted(opener, tmp: Path, shape: str, variants: dict) -> list[str]:
     """Runs each variant (g source, tail source, files, expected g) with K=1 then K=2 in a fresh
     interpreter on its own project; each run's values must be the expected g over its inputs."""
-    bad = []
-    for label, (g, tail, files, want) in variants.items():
+
+    def one(item: tuple) -> list[str]:
+        label, (g, tail, files, want) = item
+        errs = []
         for k in (1, 2):
             cwd = tmp / label
             for rel, text in files.items():
@@ -278,14 +281,20 @@ def scripted(opener, tmp: Path, shape: str, variants: dict) -> list[str]:
             try:
                 out = json.loads(run_script(code, cwd, timeout=100).splitlines()[-1])
             except AssertionError as e:
-                bad.append(f"{label} K={k}: {first_error(str(e))}")
+                errs.append(f"{label} K={k}: {first_error(str(e))}")
                 break
             wanted = []
             for x in inputs(shape, range(N)):
                 wanted.append(want(x, k))
             for how in ("sql", "get"):
                 if out["status"] != "succeeded" or bag(out[how]) != bag(wanted):
-                    bad.append(f"{label} K={k} {how}: {out[how]} != {wanted}; {out['why']}")
+                    errs.append(f"{label} K={k} {how}: {out[how]} != {wanted}; {out['why']}")
+        return errs
+
+    bad = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, max(1, len(variants)))) as pool:
+        for errs in pool.map(one, variants.items()):
+            bad.extend(errs)
     return bad
 
 

@@ -64,6 +64,10 @@ impl PackWriter {
         self.entries.is_empty()
     }
 
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
     /// Writes the pack with its key-map run in the tail, and its blobs to the disk cache by block, so a
     /// read in this process after its upload costs no GET.
     pub async fn finish(mut self, store: &Store) -> Result<PackFile> {
@@ -196,22 +200,41 @@ fn cells(a: &dyn Array, f: &mut dyn FnMut(&str, Option<Span>)) {
 const AHEAD: (u64, u64) = (4 << 20, 64 << 20);
 
 /// Starts reading the located blobs of `rows` (first `AHEAD.0` bytes each, `AHEAD.1` in all), so a
-/// worker reading them in turn waits on these GETs; disk-cached blobs are left out.
+/// worker reading them in turn waits on these GETs; disk-cached blobs are left out. Same-pack blobs
+/// within one `BLOCK` share one range GET.
 pub fn ahead(store: &Store, rows: &RecordBatch) {
     let (mut spans, mut budget) = (vec![], AHEAD.1);
     rows.columns().iter().for_each(|c| cells(c, &mut |_, span| spans.extend(span)));
     let held = |s: &Span| store.cached(&pack_path(s.pack), s.off..s.off + s.len.min(BLOCK)).is_some();
     spans.retain(|s| !held(s) && store.runs.get(&ahead_key(*s)).is_none());
+    spans.sort_by_key(|s| (s.pack, s.off, s.len));
+    spans.dedup();
+    let mut groups: Vec<(FileId, Range<u64>, Vec<Span>)> = vec![];
     for span in spans {
-        budget = match budget.checked_sub(span.len.min(AHEAD.0)) {
+        let end = span.off + span.len.min(AHEAD.0);
+        match groups.last_mut() {
+            Some((pack, r, members)) if *pack == span.pack && end.max(r.end) - r.start <= BLOCK => {
+                r.end = r.end.max(end);
+                members.push(span);
+            }
+            _ => groups.push((span.pack, span.off..end, vec![span])),
+        }
+    }
+    for (pack, range, members) in groups {
+        budget = match budget.checked_sub(range.end - range.start) {
             Some(left) => left,
             None => break,
         };
-        let (s, path, len) = (store.clone(), pack_path(span.pack), span.len.min(AHEAD.0));
-        let read = async move { s.fetch(&path, span.off..span.off + len).await.map_err(|e| e.to_string()) };
-        let read = read.boxed().shared();
+        let (s, path, base) = (store.clone(), pack_path(pack), range.start);
+        let read = async move { s.fetch(&path, range).await.map_err(|e| e.to_string()) }.boxed().shared();
         tokio::spawn(read.clone());
-        store.runs.put(ahead_key(span), Decoded::Ahead(read), len as usize);
+        for span in members {
+            let len = span.len.min(AHEAD.0);
+            let rel = (span.off - base) as usize..(span.off - base + len) as usize;
+            let each = read.clone();
+            let slice = async move { each.await.map(|b| b.slice(rel)) }.boxed().shared();
+            store.runs.put(ahead_key(span), Decoded::Ahead(slice), len as usize);
+        }
     }
 }
 

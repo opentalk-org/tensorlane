@@ -212,7 +212,17 @@ SHAPES = {
 class Matrix:
     """The fixture: `t` (`rows` rows of `x`, `k` and `pad` in one fragment) and `s` (10 rows), in one mode."""
 
-    def __init__(self, mode: str, s3, tmp: Path, monkeypatch, interval: str, rows: int = 100, pad: int = PAD):
+    def __init__(
+        self,
+        mode: str,
+        s3,
+        tmp: Path,
+        monkeypatch,
+        interval: str,
+        rows: int = 100,
+        pad: int = PAD,
+        seed: bool = True,
+    ):
         self.mode, self.s3, self.tmp, self.relay, self.rows = mode, s3, tmp, None, rows
         monkeypatch.setenv("FG_COMMIT_INTERVAL_MS", interval)
         self.bucket = tmp.name.lower().replace("_", "-")[-40:]  # one store per test
@@ -231,10 +241,11 @@ class Matrix:
             wait_until(lambda: self.cluster.sql_nodes() >= 2, deadline=30)
             self.where = {"cluster": self.cluster.clients}
         self.p = fg.project("m", **self.where)
-        self.t = self.p.table(
-            "t", [{"id": f"k{i}", "x": i, "k": "abc"[i % 3], "pad": "p" * pad} for i in range(rows)]
-        )
-        self.s = self.p.table("s", [{"id": str(i), "x": i} for i in range(10)])
+        if seed:
+            self.t = self.p.table(
+                "t", [{"id": f"k{i}", "x": i, "k": "abc"[i % 3], "pad": "p" * pad} for i in range(rows)]
+            )
+            self.s = self.p.table("s", [{"id": str(i), "x": i} for i in range(10)])
 
     def measure(self, build, hold: float = HOLD) -> tuple[dict, int, list, int, float]:
         """`build`'s action, each store request held `hold` s: requests by kind (C: client→coordinator),

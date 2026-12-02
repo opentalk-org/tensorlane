@@ -9,12 +9,15 @@ that commit only `fg.calls` records (a system table) are not listed there, so th
 Above n, a size may add only the PUTs requests.md gives each extra round of its shape (`ROUND`), and
 one fragment PUT per `CHUNK` rows an output table's versions record past n's (data volume)."""
 
+import fcntl
+import json
+import os
 import uuid
 from collections.abc import Iterator
 from math import ceil
 
 import pytest
-from test_requests_matrix import HOLD, SHAPES, Matrix, detail, explorer, fmt, head, minimum, run
+from test_requests_matrix import SHAPES, Matrix, detail, explorer, fmt, head, minimum, run
 
 import fieldgraph as fg
 
@@ -106,7 +109,10 @@ def measure(shape: str, mode: str, rows: int, hold: float, s3, tmp_path, monkeyp
     tmp = tmp_path / f"s{uuid.uuid4().hex[:12]}-n{rows}-h{round(hold * 1000)}"
     tmp.mkdir()
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp / "cache"))  # the disk cache is per project name
-    m = Matrix(mode, s3, tmp, monkeypatch, "1000" if shape == "follow" else "3600000", rows=rows, pad=0)
+    seed = shape not in ("value", "source", "actor", "loop", "blobs")
+    m = Matrix(
+        mode, s3, tmp, monkeypatch, "1000" if shape == "follow" else "3600000", rows=rows, pad=0, seed=seed
+    )
     before = {}
 
     def build(m):
@@ -133,12 +139,29 @@ def per_round(shape: str, mode: str) -> int:
     return sum(ROUND[shape])
 
 
+def cached(shape: str, mode: str, rows: int, hold: float, s3, tmp_path, tmp_path_factory, monkeypatch):
+    """Shares one pytest session's `LATENCY` measurement between both scale tests across xdist workers."""
+    base = tmp_path_factory.getbasetemp()
+    root = (base.parent if os.environ.get("PYTEST_XDIST_WORKER") else base) / "scale_cache"
+    root.mkdir(exist_ok=True)
+    path = root / f"{shape}-{mode}-{rows}-{round(hold * 1000)}.json"
+    with open(path.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path.exists():
+            got, rtt, written, wall, log = json.loads(path.read_text())
+            return got, rtt, {k: tuple(v) for k, v in written.items()}, wall, [tuple(r) for r in log]
+        res = measure(shape, mode, rows, hold, s3, tmp_path, monkeypatch)
+        path.write_text(json.dumps(res))
+        return res
+
+
 @pytest.mark.parametrize("mode", ["embed", "cluster"])
 @pytest.mark.parametrize("shape", list(SHAPES))
-def test_requests_scale_with_rounds_not_rows(shape, mode, s3, tmp_path, monkeypatch):
+def test_requests_scale_with_rounds_not_rows(shape, mode, s3, tmp_path, tmp_path_factory, monkeypatch):
     each = per_round(shape, mode)
     (small, rtt, was, _, _), (big, big_rtt, now, _, log) = (
-        measure(shape, mode, rows, HOLD, s3, tmp_path, monkeypatch) for rows in (N, 10 * N)
+        cached(shape, mode, rows, LATENCY, s3, tmp_path, tmp_path_factory, monkeypatch)
+        for rows in (N, 10 * N)
     )
     extra, more = max(0, rounds(now) - rounds(was)), chunks(now, was)
     allowed = small | {"P": small["P"] + extra * each + more}
@@ -154,11 +177,13 @@ def test_requests_scale_with_rounds_not_rows(shape, mode, s3, tmp_path, monkeypa
 
 @pytest.mark.parametrize("mode", ["embed", "cluster"])
 @pytest.mark.parametrize("shape", list(SHAPES))
-def test_round_trips_at_150ms_scale_with_rounds_not_rows(shape, mode, s3, tmp_path, monkeypatch):
+def test_round_trips_at_150ms_scale_with_rounds_not_rows(
+    shape, mode, s3, tmp_path, tmp_path_factory, monkeypatch
+):
     runs = {}
-    for hold in (0.0, LATENCY):
-        for rows in (N, 10 * N):
-            runs[hold, rows] = measure(shape, mode, rows, hold, s3, tmp_path, monkeypatch)
+    for rows in (N, 10 * N):
+        runs[0.0, rows] = measure(shape, mode, rows, 0.0, s3, tmp_path, monkeypatch)
+        runs[LATENCY, rows] = cached(shape, mode, rows, LATENCY, s3, tmp_path, tmp_path_factory, monkeypatch)
     wall = {k: r[3] for k, r in runs.items()}
     extra = max(0, rounds(runs[LATENCY, 10 * N][2]) - rounds(runs[LATENCY, N][2]))
     slower, grew = wall[LATENCY, 10 * N] - wall[LATENCY, N], wall[0.0, 10 * N] - wall[0.0, N]
