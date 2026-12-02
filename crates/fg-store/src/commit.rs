@@ -62,7 +62,8 @@ pub(crate) async fn retired_packs(catalog: &Catalog, record: &RoundRecord) -> Re
     let keys: Vec<String> = record.packs.iter().map(|p| format!("'{}{}'", crate::gc::MARK, p.id.0)).collect();
     let sql = format!("SELECT key FROM meta WHERE key IN ({})", keys.join(","));
     let marked: Vec<String> =
-        on!(catalog, p => sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_all(p).await).ctx("catalog")?;
+        on!(catalog, p => sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_all(p).await)
+            .ctx(&catalog.name)?;
     match marked.first() {
         Some(k) => Err(Error::Transient(format!("{k}: retired by GC; upload its blobs again"))),
         None => Ok(()),

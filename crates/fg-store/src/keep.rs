@@ -101,7 +101,7 @@ pub async fn declared(catalog: &Catalog, recipes: &[Recipe]) -> Result<BTreeMap<
         keys.join(",")
     );
     let rows: Vec<(String, String)> =
-        on!(catalog, p => sqlx::query_as(sqlx::AssertSqlSafe(sql)).fetch_all(p).await).ctx("catalog")?;
+        on!(catalog, p => sqlx::query_as(sqlx::AssertSqlSafe(sql)).fetch_all(p).await).ctx(&catalog.name)?;
     let of = |r: &Recipe| {
         rows.iter().find(|o| o.0 == r.op_key.to_string()).map(|o| (r.column_name.clone(), o.1.clone()))
     };

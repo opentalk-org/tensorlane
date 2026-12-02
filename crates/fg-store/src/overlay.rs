@@ -77,7 +77,7 @@ fn copied<'a>(
     Box::pin(async move {
         let sql = "SELECT name FROM writers WHERE table_id = $1 AND dropped IS NULL AND column_name IS NULL";
         let names: Vec<String> =
-            on!(catalog, p => sqlx::query_scalar(sql).bind(t).fetch_all(p).await).ctx("catalog")?;
+            on!(catalog, p => sqlx::query_scalar(sql).bind(t).fetch_all(p).await).ctx(&catalog.name)?;
         let tables = catalog.tables().await?;
         let mut out: Vec<arrow_schema::FieldRef> = vec![];
         for source in tables.iter().filter(|x| names.contains(&x.name)).map(|x| x.id) {
@@ -121,7 +121,7 @@ impl OverlayTable {
             // over it plans in the run that first writes it), `_parent` and `_source`.
             let sql = "SELECT count(*) FROM writers WHERE table_id = $1 AND dropped IS NULL";
             let writers: i64 =
-                on!(catalog, p => sqlx::query_scalar(sql).bind(t).fetch_one(p).await).ctx("catalog")?;
+                on!(catalog, p => sqlx::query_scalar(sql).bind(t).fetch_one(p).await).ctx(&catalog.name)?;
             if writers > 0 {
                 let mut fields: Vec<_> = empty.schema.fields().iter().cloned().collect();
                 let copied = copied(store, catalog, t, &mut vec![t]).await?;

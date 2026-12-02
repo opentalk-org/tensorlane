@@ -42,7 +42,11 @@ use std::fmt::Display;
 
 /// Maps a library error to a permanent failure, naming what failed.
 pub(crate) fn failed(what: &str) -> impl Fn(&dyn Display) -> Error + '_ {
-    move |e| Error::Failed(format!("{what}: {e}"))
+    move |e| {
+        let e = e.to_string();
+        let full = e.contains("database or disk is full").then_some(": No space left on device (ENOSPC)");
+        Error::Failed(format!("{what}: {e}{}", full.unwrap_or_default()))
+    }
 }
 
 pub(crate) trait Ctx<T> {

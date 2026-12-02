@@ -232,7 +232,7 @@ impl Catalog {
                 }
                 false => sql.to_owned(),
             };
-            let rows = query(AssertSqlSafe(sql)).fetch_all(p).await.ctx("catalog")?;
+            let rows = query(AssertSqlSafe(sql)).fetch_all(p).await.ctx(&self.name)?;
             rows.iter().map(json_row).collect()
         })
     }
@@ -241,7 +241,7 @@ impl Catalog {
     pub async fn lance_version(&self, t: TableId, v: u64) -> Result<Option<u64>> {
         let sql = "SELECT lance FROM versions WHERE table_id = $1 AND version = $2";
         let row = on!(self, p => query_as::<_, (i64,)>(sql).bind(t).bind(i(v)).fetch_optional(p).await);
-        Ok(row.ctx("catalog")?.map(|r| r.0 as u64))
+        Ok(row.ctx(&self.name)?.map(|r| r.0 as u64))
     }
 
     /// A generic read (`Query`): `SELECT * FROM <R> [WHERE …] [ORDER BY …] [LIMIT …]`.
@@ -258,7 +258,7 @@ impl Catalog {
         }
         let values: Vec<V> = q.binds.iter().map(json_v).collect();
         on!(self, p => bind_values!(query_as(AssertSqlSafe(&*sql)), values.clone()).fetch_all(p).await)
-            .ctx("catalog")
+            .ctx(&self.name)
     }
 
     /// `DELETE FROM <R> WHERE <filter>`, the rows deleted; a query without a filter is refused.
@@ -268,17 +268,17 @@ impl Catalog {
         let values: Vec<V> = q.binds.iter().map(json_v).collect();
         let done = on!(self, p => bind_values!(query(AssertSqlSafe(&*sql)), values.clone()).execute(p).await
             .map(|r| r.rows_affected()));
-        done.ctx("catalog")
+        done.ctx(&self.name)
     }
 
     /// Upserts `rows` by their key, in one transaction.
     pub async fn put<R: Row>(&self, rows: &[R]) -> Result<()> {
         on!(self, p => {
-            let mut tx = p.begin().await.ctx("catalog")?;
+            let mut tx = p.begin().await.ctx(&self.name)?;
             for r in rows {
-                bind_values!(upsert::<R, _>(), r.values()).execute(&mut *tx).await.ctx("catalog")?;
+                bind_values!(upsert::<R, _>(), r.values()).execute(&mut *tx).await.ctx(&self.name)?;
             }
-            tx.commit().await.ctx("catalog")
+            tx.commit().await.ctx(&self.name)
         })
     }
 
@@ -293,7 +293,7 @@ impl Catalog {
             let q = keys.iter().fold(query_as(AssertSqlSafe(&*sql)), |q, k| q.bind(*k));
             q.fetch_all(p).await
         })
-        .ctx("catalog")
+        .ctx(&self.name)
     }
 
     /// The keys each recipe's op key keeps (`keep=`), for the overlay mask; one query.
@@ -308,14 +308,14 @@ impl Catalog {
         }
         let sql = format!("SELECT op_key, kept_key FROM keeps WHERE op_key IN ({})", keys.join(","));
         let rows = on!(self, p => query_as::<_, (Key, Key)>(sqlx::AssertSqlSafe(&*sql)).fetch_all(p).await);
-        rows.ctx("catalog")?.into_iter().for_each(|(k, v)| out.entry(k).or_default().push(v));
+        rows.ctx(&self.name)?.into_iter().for_each(|(k, v)| out.entry(k).or_default().push(v));
         Ok(out)
     }
 
     /// The op keys `op` keeps (`keep=`), oldest first.
     pub async fn keeps(&self, op: Key) -> Result<Vec<Key>> {
         let sql = "SELECT kept_key FROM keeps WHERE op_key = $1 ORDER BY defined, kept_key";
-        let rows = on!(self, p => query_as::<_, (Key,)>(sql).bind(op).fetch_all(p).await).ctx("catalog")?;
+        let rows = on!(self, p => query_as::<_, (Key,)>(sql).bind(op).fetch_all(p).await).ctx(&self.name)?;
         Ok(rows.into_iter().map(|r| r.0).collect())
     }
 
@@ -326,11 +326,11 @@ impl Catalog {
             ON CONFLICT (table_id, name) DO NOTHING";
         let get = "SELECT rank FROM writers WHERE table_id = $1 AND name = $2";
         let (rank,) = on!(self, p => {
-            let mut tx = p.begin().await.ctx("catalog")?;
-            query(add).bind(t).bind(writer).bind(now()).execute(&mut *tx).await.ctx("catalog")?;
+            let mut tx = p.begin().await.ctx(&self.name)?;
+            query(add).bind(t).bind(writer).bind(now()).execute(&mut *tx).await.ctx(&self.name)?;
             let rank = query_as::<_, (i64,)>(get).bind(t).bind(writer).fetch_one(&mut *tx).await;
-            tx.commit().await.ctx("catalog")?;
-            rank.ctx("catalog")?
+            tx.commit().await.ctx(&self.name)?;
+            rank.ctx(&self.name)?
         });
         Ok(rank)
     }

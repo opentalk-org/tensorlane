@@ -48,7 +48,7 @@ pub(crate) const MARK: &str = "gc.pack.";
 async fn marks(catalog: &Catalog) -> Result<BTreeMap<u64, String>> {
     let sql = "SELECT key, value FROM meta WHERE key LIKE 'gc.pack.%'";
     let rows: Vec<(String, String)> =
-        on!(catalog, p => sqlx::query_as(sql).fetch_all(p).await).ctx("catalog")?;
+        on!(catalog, p => sqlx::query_as(sql).fetch_all(p).await).ctx(&catalog.name)?;
     Ok(rows.into_iter().filter_map(|(k, v)| Some((k.strip_prefix(MARK)?.parse().ok()?, v))).collect())
 }
 
@@ -114,13 +114,13 @@ pub async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<Gc
         None => {
             let marked = marks(catalog).await?;
             let sql = "SELECT * FROM packs";
-            (marked, on!(catalog, p => sqlx::query_as(sql).fetch_all(p).await).ctx("catalog")?)
+            (marked, on!(catalog, p => sqlx::query_as(sql).fetch_all(p).await).ctx(&catalog.name)?)
         }
     };
     // Dropped tables too: their versions stay readable only until retention.
     let all = "SELECT * FROM tables ORDER BY id";
     let tables: Vec<fg_model::record::Table> =
-        on!(catalog, p => sqlx::query_as(all).fetch_all(p).await).ctx("catalog")?;
+        on!(catalog, p => sqlx::query_as(all).fetch_all(p).await).ctx(&catalog.name)?;
     let named = |t: &&fg_model::record::Table| {
         plan.target.as_ref().is_none_or(|n| *n == t.name && t.dropped.is_none())
     };
@@ -245,7 +245,7 @@ async fn files(catalog: &Catalog, t: Option<TableId>) -> Result<Vec<File>> {
         Some(t) => format!("SELECT * FROM files WHERE table_id = {}", t.0),
         None => "SELECT * FROM files".to_owned(),
     };
-    on!(catalog, p => sqlx::query_as(sqlx::AssertSqlSafe(sql)).fetch_all(p).await).ctx("catalog")
+    on!(catalog, p => sqlx::query_as(sqlx::AssertSqlSafe(sql)).fetch_all(p).await).ctx(&catalog.name)
 }
 
 /// Raised past each Lance version of `t` whose manifest names a deletion file (`stage`, `reconcile`).

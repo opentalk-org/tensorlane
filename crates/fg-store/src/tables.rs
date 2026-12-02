@@ -311,7 +311,7 @@ impl Catalog {
         for name in names {
             let sql = "SELECT * FROM tables WHERE name = $1 AND dropped IS NULL";
             let row = on!(self, p => query_as::<_, Table>(sql).bind(name).fetch_optional(p).await)
-                .ctx("catalog")?;
+                .ctx(&self.name)?;
             if let Some(t) = row.as_ref().filter(|t| t.kind != kind) {
                 return Err(Error::Invalid(format!("table {name:?} is {:?}, not {kind:?}", t.kind)));
             }
@@ -324,16 +324,16 @@ impl Catalog {
         }
         let sql = "INSERT INTO tables (id, name, kind, defined) VALUES ($1, $2, $3, $4)";
         let made: Vec<_> = on!(self, p => {
-            let mut tx = p.begin().await.ctx("catalog")?;
+            let mut tx = p.begin().await.ctx(&self.name)?;
             let n = i(missing.len() as u64);
-            let (end,) = query_as::<_, (i64,)>(COUNTER).bind("tables").bind(n).fetch_one(&mut *tx).await.ctx("catalog")?;
+            let (end,) = query_as::<_, (i64,)>(COUNTER).bind("tables").bind(n).fetch_one(&mut *tx).await.ctx(&self.name)?;
             let mut made = vec![];
             for (id, name) in (end - n..end).map(|id| TableId(id as u64)).zip(&missing) {
-                query(sql).bind(id).bind(*name).bind(kind).bind(now()).execute(&mut *tx).await.ctx("catalog")?;
-                let (end,) = query_as::<_, (i64,)>(COUNTER).bind(block_counter(id)).bind(i(block)).fetch_one(&mut *tx).await.ctx("catalog")?;
+                query(sql).bind(id).bind(*name).bind(kind).bind(now()).execute(&mut *tx).await.ctx(&self.name)?;
+                let (end,) = query_as::<_, (i64,)>(COUNTER).bind(block_counter(id)).bind(i(block)).fetch_one(&mut *tx).await.ctx(&self.name)?;
                 made.push((id, (block > 0).then(|| end as u64 - block..end as u64)));
             }
-            tx.commit().await.ctx("catalog")?;
+            tx.commit().await.ctx(&self.name)?;
             Ok::<_, Error>(made)
         })?;
         let mut made = made.into_iter();
