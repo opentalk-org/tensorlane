@@ -173,26 +173,7 @@ def define(shape: str, p, n: int, tmp: Path):
     return run(targets[shape]())
 
 
-SHAPES = [
-    "row",
-    "expand",
-    "reduce",
-    "stream",
-    "set_view",
-    "live_join",
-    "row_stream",
-    "expand_stream",
-    "value",
-    "source",
-    "actor",
-    "loop",
-    "row_view",
-    "follow",
-    "by",
-    "ranks",
-    "batch",
-    "blobs",
-]
+SHAPES = ["row", "expand", "reduce", "stream", "set_view", "live_join", "row_stream", "expand_stream", "value", "source", "actor", "loop", "row_view", "follow", "by", "ranks", "batch", "blobs"]
 STATEFUL = {"reduce", "stream", "value", "source", "actor", "loop", "follow", "by", "ranks"}
 # Each shape's requests.md row: its local RTT target.
 ROW = {
@@ -215,7 +196,7 @@ def wait(cond, deadline: float = 100.0) -> None:
         time.sleep(0.01)
 
 
-def work(shape: str, col):
+def work(shape: str, col, root: Path):
     """The useful work of `shape` on plain lists (the same user functions); `col` reads a column."""
     s, xs = [{"id": str(i), "x": i} for i in range(S)], col("x")
     recs = lambda: ({"id": i, "x": x, "k": k} for i, x, k in zip(col("id"), xs, col("k"), strict=True))
@@ -239,8 +220,8 @@ def work(shape: str, col):
         "follow": lambda: [one(x) for x in xs],
         "by": lambda: list(running(recs())),
         "ranks": lambda: list(ranked(iter(xs))),
-        "batch": lambda: halves(xs[:1024]) + halves(xs[1024:2048]),
-        "blobs": lambda: [len(str(x).encode() * 300) for x in xs],
+        "batch": lambda: list(chain.from_iterable(halves(xs[i : i + 1024]) for i in range(0, len(xs), 1024))),
+        "blobs": lambda: [head(root / f"blob{x}") for x in xs],
     }[shape]()
 
 
@@ -251,20 +232,26 @@ def column(path: str, name: str) -> pa.ChunkedArray:
 
 def chunk(args: tuple) -> object:
     shape, path, lo, hi = args
-    return work(shape, lambda name: column(path, name).slice(lo, hi - lo).to_pylist())
+    return work(shape, lambda name: column(path, name).slice(lo, hi - lo).to_pylist(), Path(path).parent)
 
 
 def plain(shape: str, n: int, path: str) -> None:
     """The plain script: reads its columns once per process, works, writes one Parquet output."""
-    column.cache_clear(), column(path, "x")  # each timed run reads its input, before the estimate
-    start, m = time.perf_counter(), 0 if shape in STATEFUL else min(4096, n)
-    out = [chunk((shape, path, 0, m))] if m else []
-    if not m or (time.perf_counter() - start) / m * n < 1:
-        out.append(chunk((shape, path, m, n)))
+    column.cache_clear(), column(path, "x")
+    if shape in STATEFUL or shape in {"set_view", "row_view", "live_join"}:
+        out = [chunk((shape, path, 0, n))]
     else:
+        step = max(1, min(65536, (n + 3) // 4))
         with multiprocessing.get_context("spawn").Pool(4) as pool:
-            out += pool.map(chunk, [(shape, path, lo, min(lo + 65536, n)) for lo in range(m, n, 65536)])
-    pq.write_table(pa.table({"out": [repr(o) for o in out]}), path + ".out")
+            out = pool.map(chunk, [(shape, path, lo, min(lo + step, n)) for lo in range(0, n, step)])
+    flat = list(chain.from_iterable(out)) if isinstance(out[0], list) else out
+    raw = flat and isinstance(flat[0], (Counter, tuple))
+    tbl = (
+        pa.Table.from_pylist(flat)
+        if flat and isinstance(flat[0], dict)
+        else pa.table({"out": [repr(flat)] if raw else flat})
+    )
+    pq.write_table(tbl, path + ".out")
 
 
 def child(shape: str, n: int, store: str, tmp: str, phase: str) -> None:

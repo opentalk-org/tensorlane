@@ -27,6 +27,7 @@ import pyarrow as pa
 from fieldgraph import walker
 
 READ_AHEAD = 256 << 10
+MAX_AHEAD = 8 << 20
 BUNDLE_LIMIT = 64 << 20  # source and lockfile bytes; more is data that belongs in a table or blob
 MAIN = "__fg_main__"  # a client's `__main__` script, as the bundle holds it
 _Base = type(pathlib.Path())
@@ -37,6 +38,7 @@ Fetch = Callable[[str, bytes | None, int, int], tuple[bytes, int]]  # (hash, at,
 class _Raw(io.RawIOBase):
     def __init__(self, blob: "Blob"):
         self.blob, self.pos = blob, 0
+        self.buf, self.buf_at, self.window = b"", 0, READ_AHEAD
 
     readable = seekable = lambda self: True
 
@@ -44,13 +46,25 @@ class _Raw(io.RawIOBase):
         size = self.blob.size
         if size is not None and self.pos >= size:
             return 0
-        data = self.blob._read(self.pos, self.pos + len(b))
-        b[: len(data)] = data
-        self.pos += len(data)
-        return len(data)
+        end = self.buf_at + len(self.buf)
+        if not (self.buf_at <= self.pos < end):
+            seq = bool(self.buf) and self.pos == end
+            self.window = min(self.window * 2, MAX_AHEAD) if seq else READ_AHEAD
+            want = max(len(b), self.window)
+            self.buf_at = self.pos
+            self.buf = self.blob._read(self.pos, self.pos + want)
+            if not self.buf:
+                return 0
+        off = self.pos - self.buf_at
+        take = min(len(b), len(self.buf) - off)
+        b[:take] = self.buf[off : off + take]
+        self.pos += take
+        return take
 
     def seek(self, off: int, whence: int = 0) -> int:
         self.pos = [off, self.pos + off, (self.blob.size or 0) + off][whence]
+        if not (self.buf_at <= self.pos < self.buf_at + len(self.buf)):
+            self.window = READ_AHEAD
         return self.pos
 
 
@@ -84,11 +98,17 @@ class Blob(_Base):
         path = self._local
         if not self._filled and not os.path.exists(path):
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            part = f"{path}.{os.getpid()}.part"
-            with self.open("rb") as src, open(part, "wb") as dst:
-                while chunk := src.read(8 << 20):
+            part, head, pos = f"{path}.{os.getpid()}.part", b"", 0
+            with open(part, "wb") as dst:
+                while self.size is None or pos < self.size:
+                    chunk = self._read(pos, pos + MAX_AHEAD)
+                    if not chunk:
+                        break
+                    if not head:
+                        head = chunk[:512]
                     dst.write(chunk)
-            if _is_dir_tar(part):
+                    pos += len(chunk)
+            if _is_dir_tar(head):
                 with tarfile.open(part) as tar:
                     tar.extractall(part + ".d", filter="data")
                 os.remove(part)
@@ -101,9 +121,7 @@ class Blob(_Base):
         return path
 
 
-def _is_dir_tar(path: str) -> bool:
-    with open(path, "rb") as f:
-        head = f.read(512)
+def _is_dir_tar(head: bytes) -> bool:
     return len(head) == 512 and head[:100].rstrip(b"\0") == b"./" and head[257:262] == b"ustar"
 
 

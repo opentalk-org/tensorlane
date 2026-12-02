@@ -76,12 +76,12 @@ class Finished:
                 self.reply(self.values[self.sent :], self.errors[self.sent :])
             self.sent = max(end, 1)
 
-    def reply(self, values: list, errors: list) -> None:
+    def reply(self, values: list, errors: list | None = None) -> None:
         """Sends `values` (and their errors) as `Batch`es of `CHUNK`; none sends one empty batch."""
         for i in range(0, max(len(values), 1), CHUNK):
             out = {"value": values[i : i + CHUNK]}
-            failed = errors[i : i + CHUNK]
-            out |= {"__fg_error": failed} if any(failed) else {}
+            failed = errors[i : i + CHUNK] if errors else None
+            out |= {"__fg_error": failed} if failed and any(failed) else {}
             self.inbox.reply("Batch", out, declared={"value": self.returns})
 
 

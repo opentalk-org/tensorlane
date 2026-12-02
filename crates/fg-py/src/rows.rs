@@ -12,12 +12,26 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// The values and errors (None or the error's JSON) of the rows finished so far, and how many
-/// of them have been sent.
+/// of them have been sent. `errors` stays empty until a row raises.
 #[derive(Default)]
 struct Finished {
     values: Vec<Py<PyAny>>,
     errors: Vec<Py<PyAny>>,
     sent: usize,
+}
+
+impl Finished {
+    fn push(&mut self, py: Python<'_>, values: &mut Vec<Py<PyAny>>, errors: &mut Vec<Py<PyAny>>) {
+        if !errors.is_empty() && self.errors.is_empty() {
+            self.errors.resize_with(self.values.len(), || py.None());
+        }
+        self.values.append(values);
+        if !self.errors.is_empty() {
+            let n = self.values.len();
+            self.errors.append(errors);
+            self.errors.resize_with(n, || py.None());
+        }
+    }
 }
 
 /// What the watcher reads: the row running (`at`, since `since` ns after `start`), the rows still
@@ -37,7 +51,7 @@ struct Watch {
 /// order: every `quick` seconds while rows run, and the rest at the end (an empty call replies
 /// once). A row running past `slow` calls `gave(k)`: rows from k on are no longer the call's.
 #[pyfunction]
-#[pyo3(signature = (fun, names, columns, seeds, slots, error, reply, gave, quick, slow))]
+#[pyo3(signature = (fun, names, columns, seeds, slots, error, reply, gave, quick, slow, positional=false))]
 #[expect(clippy::too_many_arguments, reason = "the worker's one call into its row loop")]
 pub(crate) fn call_rows(
     py: Python<'_>,
@@ -51,6 +65,7 @@ pub(crate) fn call_rows(
     gave: Bound<'_, PyAny>,
     quick: f64,
     slow: f64,
+    positional: bool,
 ) -> PyResult<()> {
     let n = columns.first().map_or(1, |c| c.len());
     let w = Watch {
@@ -71,7 +86,7 @@ pub(crate) fn call_rows(
             let (from, to) = (f.sent, f.values.len());
             f.sent = to;
             let take = |v: &[Py<PyAny>]| v[from..to].iter().map(|x| x.clone_ref(py)).collect::<Vec<_>>();
-            (take(&f.values), take(&f.errors))
+            (take(&f.values), (!f.errors.is_empty()).then(|| take(&f.errors)))
         };
         match values.is_empty() && !empty {
             true => Ok(()),
@@ -81,7 +96,8 @@ pub(crate) fn call_rows(
     let (quick, slow) = (Duration::from_secs_f64(quick), Duration::from_secs_f64(slow));
     std::thread::scope(|scope| {
         let watcher = (n > 1).then(|| scope.spawn(|| watch(&w, &gave, quick, slow, &finished, &flush)));
-        let ran = run(py, (&fun, &names, &columns), (seeds.as_deref(), &slots, &error), &w, &finished);
+        let ran =
+            run(py, (&fun, &names, &columns, positional), (seeds.as_deref(), &slots, &error), &w, &finished);
         w.done.store(true, Relaxed);
         if let Some(watcher) = watcher {
             watcher.thread().unpark();
@@ -95,38 +111,82 @@ pub(crate) fn call_rows(
 /// The loop: each row's seed and call, its value or error appended in order.
 fn run(
     py: Python<'_>,
-    (fun, names, columns): (&Bound<'_, PyAny>, &[Bound<'_, PyString>], &[Bound<'_, PyList>]),
+    (fun, names, columns, positional): (
+        &Bound<'_, PyAny>,
+        &[Bound<'_, PyString>],
+        &[Bound<'_, PyList>],
+        bool,
+    ),
     (seeds, slots, error): (Option<&[u64]>, &Bound<'_, PyList>, &Bound<'_, PyAny>),
     w: &Watch,
     finished: &Mutex<Finished>,
 ) -> PyResult<()> {
     let n = columns.first().map_or(1, |c| c.len());
+    let (mut lists, mut fns) = (vec![], vec![]);
+    if seeds.is_some() {
+        for slot in slots.iter() {
+            match slot.cast_into::<PyList>() {
+                Ok(list) => lists.push(list),
+                Err(err) => fns.push(err.into_inner()),
+            }
+        }
+    }
+    let kwargs = (!positional || columns.len() > 2).then(|| PyDict::new(py));
+    let (mut buf_v, mut buf_e) = (Vec::with_capacity(64), Vec::new());
     for i in 0..n {
         if i >= w.n.load(Relaxed) {
             break; // given up: the node calls the rest elsewhere
         }
-        w.since.store(w.start.elapsed().as_nanos() as u64, Relaxed);
+        if i & 15 == 0 {
+            w.since.store(w.start.elapsed().as_nanos() as u64, Relaxed);
+        }
         w.at.store(i, Relaxed);
         if let Some(seed) = seeds.map(|s| s[i]) {
-            for slot in slots.iter() {
-                match slot.cast::<PyList>() {
-                    Ok(list) => list.set_item(0, seed)?,
-                    Err(_) => drop(slot.call1((seed,))?),
-                }
+            for list in &lists {
+                list.set_item(0, seed)?;
+            }
+            for f in &fns {
+                f.call1((seed,))?;
             }
         }
-        let kwargs = PyDict::new(py);
-        for (name, column) in names.iter().zip(columns) {
-            kwargs.set_item(name, column.get_item(i)?)?;
-        }
-        let (value, err) = match fun.call((), Some(&kwargs)) {
-            Ok(v) => (v.unbind(), py.None()),
-            Err(e) if n == 1 || e.is_instance_of::<PyMemoryError>(py) => return Err(e),
-            Err(e) => (py.None(), error.call1((e.into_value(py),))?.unbind()),
+        let call = if positional && columns.len() == 1 {
+            fun.call1((columns[0].get_item(i)?,))
+        } else if positional && columns.len() == 2 {
+            fun.call1((columns[0].get_item(i)?, columns[1].get_item(i)?))
+        } else {
+            let kw = kwargs.as_ref().expect("allocated");
+            for (name, column) in names.iter().zip(columns) {
+                kw.set_item(name, column.get_item(i)?)?;
+            }
+            fun.call((), Some(kw))
         };
-        let mut f = finished.lock().unwrap();
-        f.errors.push(err);
-        f.values.push(value);
+        match call {
+            Ok(v) => {
+                buf_v.push(v.unbind());
+                if !buf_e.is_empty() {
+                    buf_e.push(py.None());
+                }
+            }
+            Err(e) if n == 1 || e.is_instance_of::<PyMemoryError>(py) => {
+                if !buf_v.is_empty() {
+                    finished.lock().unwrap().push(py, &mut buf_v, &mut buf_e);
+                }
+                return Err(e);
+            }
+            Err(e) => {
+                if buf_e.is_empty() {
+                    buf_e.resize_with(buf_v.len(), || py.None());
+                }
+                buf_v.push(py.None());
+                buf_e.push(error.call1((e.into_value(py),))?.unbind());
+            }
+        }
+        if buf_v.len() >= 64 {
+            finished.lock().unwrap().push(py, &mut buf_v, &mut buf_e);
+        }
+    }
+    if !buf_v.is_empty() {
+        finished.lock().unwrap().push(py, &mut buf_v, &mut buf_e);
     }
     Ok(())
 }

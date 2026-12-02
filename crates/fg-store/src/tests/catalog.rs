@@ -117,3 +117,30 @@ async fn a_new_tables_first_block_chunk_is_reserved_by_its_create() -> Result<()
     assert_eq!(again, [(*t, None)], "an existing table reserves nothing");
     Ok(())
 }
+
+#[tokio::test]
+async fn named_version_resolves_numbers_jobs_and_gone_versions() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let c = Catalog::connect(&format!("sqlite://{}", dir.path().join("c.sqlite").display())).await?;
+    let t = c.create_table("t").await?;
+    let job = JobId(9);
+    for (v, j) in [(2, None), (4, Some(job)), (6, Some(job))] {
+        let adv = Advance {
+            table: t,
+            from: (v > 2).then_some(v - 2),
+            to: v,
+            lance: Some(v),
+            kind: VersionKind::Job,
+            rows: 1,
+            job: j,
+            files: vec![],
+            coverage: vec![],
+        };
+        c.commit(&RoundRecord { round: v, advances: vec![adv], ..Default::default() }).await?;
+    }
+    assert_eq!(crate::versions::named(&c, t, "t", "2").await?, Ok(2));
+    assert_eq!(crate::versions::named(&c, t, "t", "3").await?, Err(true));
+    assert_eq!(crate::versions::named(&c, t, "t", "9").await?, Err(false));
+    assert_eq!(crate::versions::named(&c, t, "t", &job.to_string()).await?, Ok(6));
+    Ok(())
+}

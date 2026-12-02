@@ -25,7 +25,7 @@ from fieldgraph import codec, tensor, walker
 from fieldgraph.blob import Blob
 
 PUT = 8 << 20
-CHUNK = 1024  # values per reply batch
+CHUNK = 8192  # values per reply batch
 QUICK = 0.025  # a call of several rows running this long sends the rows it finished so far
 SLOW = 0.2  # a row of a call running this long gives up the rows after it (`Gives`)
 END = {"Mark": "End"}

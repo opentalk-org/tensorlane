@@ -33,17 +33,29 @@ pub(crate) async fn lance_version(catalog: &Catalog, t: TableId, v: u64) -> Resu
 /// The version `v` names among table `name`'s: a number, a job's last, or a call's read (its job's
 /// input committed last by the call's start). `Err(gone)` names none: `gone` when it was collected.
 pub(crate) async fn named(catalog: &Catalog, t: TableId, name: &str, v: &str) -> Result<Result<u64, bool>> {
-    let versions = catalog.versions(t).await?;
-    let at = |n: u64| versions.iter().any(|r| r.version == n).then_some(n);
-    let latest = versions.last().map_or(0, |r| r.version);
     let mut call = v.strip_prefix("call-").unwrap_or_default().split('-');
     let (job, started) =
         match (v.parse::<u64>(), v.parse::<JobId>(), call.next().map(str::parse), call.nth(1)) {
-            (Ok(n), ..) => return Ok(at(n).ok_or((1..=latest).contains(&n))),
-            (_, Ok(job), ..) => match versions.iter().rfind(|r| r.job == Some(job)) {
-                Some(r) => return Ok(Ok(r.version)),
-                None => (job, None),
-            },
+            (Ok(n), ..) => {
+                let sql = "SELECT (SELECT count(*) FROM versions WHERE table_id = $1 AND version = $2),
+                    coalesce(max(version), 0) FROM versions WHERE table_id = $1";
+                let (has, latest) = crate::catalog::on!(catalog, p => {
+                    sqlx::query_as::<_, (i64, i64)>(sql).bind(t).bind(n as i64).fetch_one(p).await
+                })
+                .ctx("catalog")?;
+                return Ok(if has > 0 { Ok(n) } else { Err((1..=latest as u64).contains(&n)) });
+            }
+            (_, Ok(job), ..) => {
+                let sql = "SELECT max(version) FROM versions WHERE table_id = $1 AND job = $2";
+                let got = crate::catalog::on!(catalog, p => {
+                    sqlx::query_as::<_, (Option<i64>,)>(sql).bind(t).bind(job).fetch_one(p).await
+                })
+                .ctx("catalog")?;
+                match got.0 {
+                    Some(v) => return Ok(Ok(v as u64)),
+                    None => (job, None),
+                }
+            }
             (.., Some(Ok(job)), Some(started)) => (JobId(job), started.parse::<i64>().ok()),
             _ => return Ok(Err(false)),
         };
@@ -52,6 +64,8 @@ pub(crate) async fn named(catalog: &Catalog, t: TableId, name: &str, v: &str) ->
     let inputs: Vec<serde_json::Value> = serde_json::from_str(&record.inputs).unwrap_or_default();
     let read: Vec<u64> =
         inputs.iter().filter(|i| i["table"] == name).filter_map(|i| i["version"].as_u64()).collect();
+    let versions = catalog.versions(t).await?;
+    let at = |n: u64| versions.iter().any(|r| r.version == n).then_some(n);
     let by_start = |n: &&u64| versions.iter().any(|r| r.version == **n && r.committed.0 <= started);
     Ok(read.iter().filter(by_start).max().or(read.iter().min()).map_or(Err(false), |&n| at(n).ok_or(true)))
 }

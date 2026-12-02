@@ -234,3 +234,24 @@ def test_a_call_of_constants_only_returns_its_value(module):
     # A value reading no table (`fg.op(seven)()`) is a chain call: its return is the value.
     m = module("def seven():\n    return 7\n")
     assert serve(m, ("seven", {}))[0][0] == ({"Return": {"row": 0, "read": []}}, [7])
+
+
+def test_blob_streaming_read_ahead_grows_and_seek_resets(tmp_path):
+    from fieldgraph.blob import MAX_AHEAD, READ_AHEAD, Blob
+
+    data, fetches = bytes(range(256)) * (8 * 1024 * 4), []  # 8 MiB
+
+    def fetch(_h, _at, start, end):
+        fetches.append(end - start)
+        return data[start:end], len(data)
+
+    b = Blob.at(str(tmp_path), "h", None, "f.bin", fetch)
+    with b.open("rb") as h:
+        while h.read(READ_AHEAD):
+            pass
+    assert fetches[0] == READ_AHEAD and max(fetches) > READ_AHEAD and max(fetches) <= MAX_AHEAD
+    fetches.clear()
+    with b.open("rb") as h:
+        h.seek(4 << 20)
+        h.read(16)
+    assert fetches == [READ_AHEAD], "a random seek stays within READ_AHEAD"

@@ -303,3 +303,5 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 
 CREATE INDEX IF NOT EXISTS links_read_end ON links (call_key, read_end);
+CREATE INDEX IF NOT EXISTS files_table_version ON files (table_id, version, retired);
+CREATE INDEX IF NOT EXISTS files_table_retired ON files (table_id, retired, version);

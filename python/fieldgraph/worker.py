@@ -186,11 +186,21 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
         finished.send()
 
 
+def _positional(fn, names: list[str]) -> bool:
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    kinds = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    return len(names) <= len(params) and all(p.name == n and p.kind in kinds for p, n in zip(params, names))
+
+
 def _rows(inbox: Inbox, fn, columns: dict, seeds, finished: Finished) -> None:
     """A plain row op's call: the loop, seeds, give-ups and replies run natively (`call_rows`)."""
+    names = list(columns)
     error, gave = lambda e: json.dumps(_error(e)["Error"]), lambda k: inbox.send({"Gave": k})
-    args = (list(columns), list(columns.values()), seeds, SEEDS, error, finished.reply, gave, QUICK, SLOW)
-    _native.call_rows(fn, *args)
+    args = (names, list(columns.values()), seeds, SEEDS, error, finished.reply, gave, QUICK, SLOW)
+    _native.call_rows(fn, *args, _positional(fn, names))
 
 
 def _batch_values(o: Op, values, rows: int):
