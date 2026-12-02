@@ -79,7 +79,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_process_that_dialed_the_host_takes_over_when_it_exits` — a second process appends through the first opener; once the first exits, its next append and query reopen the store, and it hosts it (contracts §8 #29).
 - `a_long_tmpdir_still_hosts_and_runs_workers` — with a 150-character `TMPDIR` a script hosts its store and runs an op: node and worker sockets live in a short directory whatever `TMPDIR`'s length.
 
-`tests/test_tables.py` — **328 lines**
+`tests/test_tables.py` — **342 lines**
 - `literal_sync_follows_the_supplied_rows` — reordered rows come back in the new order; rows switched back are the table again; each change is one version.
 - `edits_are_immediate_versions_outside_jobs` — `append`, `update` and `delete` return `None`; `fg.versions.job` and `_job` are NULL; an empty append makes no version.
 - `duplicate_literal_ids_fail_with_evidence` — duplicate editable ids fail at definition and name both rows. Conformance "Duplicate identity", editable half.
@@ -98,6 +98,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `project_rename_and_drop` — `p.rename` returns a handle under the new name; `p.drop` removes the table from `fg.tables`; the next definition starts clean; the old version stays readable `FOR VERSION AS OF`.
 - `stored_tables_open_without_fieldgraph` — plain `lance.dataset` opens every dataset under `tables/<stable id>/`; the one holding `t`'s columns reads the same rows as SQL, and its Lance versions are versions of `t` in `fg.versions`.
 - `disk_cache_setting_persists_and_serves_reads` — `disk_cache=True` survives reopening; a second job reads the outputs from node disk with no store GET; without it, outputs leave the node once uploaded.
+- `a_redefinition_before_a_resync_is_the_one_that_runs` — a column redefined on a table handle, then the table re-synced from literal rows before any run: the run computes the new definition (the re-sync keeps the handle and its local columns), as a fresh store would.
 
 `tests/test_ops.py` — **362 lines**
 - `row_op_fills_its_column_in_table_order` — a 1→1 op over 1,000 rows gives one value per row in `_pos` order.

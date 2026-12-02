@@ -87,7 +87,8 @@ class Project:
         if isinstance(source, Value) or not kinds:
             raise TypeError("a table source is rows, a Table, a Column or None; disk_cache is a bool")
         t, writes = self._tables.get(name), isinstance(source, Table | Column)
-        if t is None or not (writes or (t._writers and source is None)):
+        rows = source is not None and not writes and t is not None and t._editable  # keeps its local columns
+        if t is None or not (writes or rows or (t._writers and source is None)):
             t = self._tables[name] = Table(self._conn, name=name, editable=not writes)
         elif writes:  # a declared table given a writer stays one object: a loop's readers see it
             t._set(_editable=False)

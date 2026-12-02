@@ -326,3 +326,17 @@ def test_disk_cache_setting_persists_and_serves_reads(s3, monkeypatch):
         gets[name] = runs  # cell runs (`c<id>.lance`; Lance names its own files by hex)
     assert gets["c"] == [], "a disk-cached table's outputs are read from node disk"
     assert gets["u"], "without it, outputs leave the node once uploaded"
+
+
+def triple(x: int) -> int:
+    return 3 * x
+
+
+def test_a_redefinition_before_a_resync_is_the_one_that_runs(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    assert p.run(t).wait(30).status == "succeeded"
+    t["y"] = fg.op(triple)(t.x)  # local until a run
+    t = p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
+    assert p.run(t).wait(30).status == "succeeded"
+    assert p.get(t.y) == [3, 6]
