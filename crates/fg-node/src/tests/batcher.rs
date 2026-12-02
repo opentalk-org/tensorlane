@@ -82,3 +82,15 @@ fn a_call_holds_at_most_call_bytes_of_its_input() {
     let huge: ArrayRef = Arc::new(BinaryArray::from_iter_values([vec![0u8; 80 << 20]]));
     assert_eq!(super::fit(&RecordBatch::try_from_iter([("x", huge)]).unwrap()), 1, "a row is a call");
 }
+
+#[test]
+fn oom_caps_later_batch_sizes() {
+    let limit = Limit::new(4);
+    assert_eq!(limit.cap(), usize::MAX);
+    limit.oom_at(32);
+    assert_eq!(limit.cap(), 16);
+    limit.oom_at(16);
+    assert_eq!(limit.cap(), 8);
+    limit.oom_at(32);
+    assert_eq!(limit.cap(), 8, "a larger OOM never raises the learned ceiling");
+}

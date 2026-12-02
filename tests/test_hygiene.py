@@ -248,7 +248,8 @@ def suites(mode: str, report: Path, errors: bool) -> tuple[list[dict], bool]:
     env |= {"FG_HYGIENE_ERRORS": "1"} if errors else {}
     names = ERROR_SUITES if errors else LEAK_SUITES
     env["PYTHONPATH"] = os.pathsep.join([str(TESTS), env.get("PYTHONPATH", "")])
-    cmd = [sys.executable, "-m", "pytest", "-q", "-n", "4", "-p", "test_hygiene", "--modes", mode]
+    workers = "2" if os.environ.get("PYTEST_XDIST_WORKER") else "4"
+    cmd = [sys.executable, "-m", "pytest", "-q", "-n", workers, "-p", "test_hygiene", "--modes", mode]
     cmd += ["--basetemp", str(tmp / "base"), "-p", "no:cacheprovider", *(str(TESTS / s) for s in names)]
     proc = subprocess.Popen(
         cmd, cwd=tmp, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True

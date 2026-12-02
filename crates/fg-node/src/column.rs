@@ -106,8 +106,14 @@ impl<'a> Column<'a> {
         let cost = st.op.exec.batch.as_ref().and_then(|b| b.cost.as_deref());
         let cost = cost.and_then(|c| batch.column_by_name(c));
         let costs = cost.map(|c| batcher::costs(&take(c, &rows(&misses), None)?)).transpose()?;
-        let groups =
-            batcher::pack(misses.len(), self.limit.rows(), costs.as_deref(), st.op.exec.batch.as_ref());
+        let cap = self.limit.cap().min(u32::MAX as usize) as u32;
+        let spec = st
+            .op
+            .exec
+            .batch
+            .as_ref()
+            .map(|b| fg_logic::ir::BatchSpec { max_items: b.max_items.min(cap), ..b.clone() });
+        let groups = batcher::pack(misses.len(), self.limit.rows(), costs.as_deref(), spec.as_ref());
         // The batch's hits: one call record (`fg.calls.rows_cached`).
         let (n, at) = (hit.len(), (records::micros(), records::micros()));
         let cached = hit.first().map(|(r, _)| {
@@ -288,9 +294,15 @@ impl<'a> Column<'a> {
         Ok(Probed { open, keys, hits })
     }
 
-    /// The rows of one call: `Limit::cut` for a row op, `max_items` for a `Batch` op.
+    /// The rows of one call: `Limit::cut` for a row op, `max_items` capped by OOMs for a `Batch` op.
     pub(crate) fn per_call(&self) -> usize {
-        self.stage.op.exec.batch.as_ref().map_or_else(|| self.limit.cut(), |b| b.max_items.max(1) as usize)
+        let cap = self.limit.cap();
+        self.stage
+            .op
+            .exec
+            .batch
+            .as_ref()
+            .map_or_else(|| self.limit.cut(), |b| (b.max_items.max(1) as usize).min(cap))
     }
 
     /// `batch` probed once, to cut into slices (`Probed::cut`).

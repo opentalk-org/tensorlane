@@ -38,6 +38,8 @@ def pytest_configure(config):
         "soak: runs for minutes (tests/test_hygiene.py); select it alone with -m soak",
     ):
         config.addinivalue_line("markers", marker)
+    if getattr(config.option, "maxschedchunk", None) is None and hasattr(config.option, "maxschedchunk"):
+        config.option.maxschedchunk = 1  # hand out one test at a time so slow tests spread across workers
 
 
 SLOW_FIRST = (
@@ -58,6 +60,13 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.skip(reason=f"needs MVP {mark.args[0]}"))
     order = {name: i + 1 for i, name in enumerate(SLOW_FIRST)}
     items.sort(key=lambda i: 0 if i.get_closest_marker("soak") else order.get(Path(i.fspath).name, 9))
+    # xdist's initial chunk is 2 items per worker: interleave the 4 slowest with fast tail items.
+    if len(items) > 16:
+        slow, rest = items[:4], items[4:]
+        head = []
+        for s in slow:
+            head.extend((s, rest.pop()))
+        items[:] = head + rest
 
 
 def pytest_generate_tests(metafunc):

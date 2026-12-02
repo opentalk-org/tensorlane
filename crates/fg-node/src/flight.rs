@@ -102,7 +102,7 @@ async fn outcome<'a, T: Send + 'a>(
     let oom = matches!(fault, Fault::Oom(..));
     if rows.len() > 1 && (oom || !t.handoff) {
         if oom {
-            t.limit.oom();
+            t.limit.oom_at(rows.len());
         }
         let (a, b) = rows.split_at(rows.len() / 2);
         let halves = [one(a.to_vec(), tried, t), one(b.to_vec(), tried, t)];

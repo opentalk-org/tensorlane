@@ -211,6 +211,8 @@ pub(crate) struct Limit {
     /// A row op's rows per call (dynamic batching), and whether the last call returned quick.
     rows: std::sync::atomic::AtomicUsize,
     growing: AtomicBool,
+    /// Learned batch-size ceiling after an OOM (`usize::MAX` until a batch OOMs).
+    cap: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) struct Permit<'a>(&'a Limit);
@@ -226,7 +228,7 @@ impl Limit {
     pub(crate) fn new(max: usize) -> Limit {
         let max = max.max(1);
         let (state, freed, rows, growing) = (Mutex::new((max, 0)), Notify::new(), 1.into(), false.into());
-        Limit { max, state, freed, rows, growing }
+        Limit { max, state, freed, rows, growing, cap: usize::MAX.into() }
     }
 
     /// Calls in flight at most.
@@ -253,6 +255,17 @@ impl Limit {
         s.0 = (s.0 / 2).max(1);
         self.rows.store((self.rows() / 2).max(1), Relaxed);
         self.growing.store(false, Relaxed);
+    }
+
+    /// An OOM on a call of `rows` rows: halves concurrency and caps future batches at half `rows`.
+    pub(crate) fn oom_at(&self, rows: usize) {
+        self.oom();
+        self.cap.fetch_min((rows / 2).max(1), Relaxed);
+    }
+
+    /// Learned batch-size ceiling after OOMs (`usize::MAX` before any OOM).
+    pub(crate) fn cap(&self) -> usize {
+        self.cap.load(Relaxed)
     }
 
     /// Rows per call start over at one.
