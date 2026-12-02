@@ -117,7 +117,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_script_value_an_op_reaches_that_cannot_ship_fails_before_submit` — an op reading a module-level `threading.Lock()` fails its definition (`t[c] = …`, whose key pickles the lock) with `TypeError` naming `LOCK`; no job is submitted.
 - `idle_blas_threads_sleep_at_once_in_client_and_workers` — importing fieldgraph sets `OPENBLAS_THREAD_TIMEOUT=4` unless set, and an op sees it in its worker: idle OpenBLAS threads sleep instead of spinning ~0.3 CPU-s per process.
 
-`tests/test_cache.py` — **213 lines**
+`tests/test_cache.py` — **236 lines**
 - `rerun_executes_nothing_and_stores_no_copy` — the second run calls no user code, and the store's byte count does not grow.
 - `code_change_recomputes_only_dependents` — changing one op recomputes it and its readers, not its siblings.
 - `edited_row_recomputes_alone` — updating one row recomputes that row's cells only; a column whose arguments did not change is not recomputed.
@@ -130,6 +130,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `test_cells_committed_over_several_rounds_cover_their_fragment` — ten tables whose cells commit over several 200 ms rounds; a rerun asks no worker (an unplaceable one is refused only for rows to compute).
 - `a_slow_row_and_the_rows_it_hands_off_each_run_once` — 40 rows, one sleeping 0.6 s: every row's code runs once, the rows behind the slow one included, and every row has its value.
 - `a_rerun_counts_covered_rows_and_hits_as_cached` — after 100 rows ran and one row with a seen value was appended, the rerun's `Job.progress` is 101 rows in, 101 cached, 0 pending; the hit's `fg.calls` record (status `cached`) has `rows_cached` 1.
+- `a_1_to_n_op_reads_its_input_column_s_hits_when_the_table_has_two_fresh_fragments` — after a rewrite and an update leave `t` two uncomputed fragments, a 1→N op over a stored column gets that column's cache hits (`a0`, `a1`) as values, never null: the job succeeds and `kids` holds every child.
 
 `tests/test_jobs.py` — **186 lines**
 - `wait_status_and_attach` — `wait` returns the same Job; a timeout returns a running job and raises nothing; `p.job(id)` attaches; an unknown id raises `KeyError`.
@@ -1583,7 +1584,7 @@ From the MVP 1 hole hunt: each test is one bug class, parametrized over every op
 
 Each test checks a whole class of behaviour against an oracle instead of one case. Random programs come from `hypothesis` with a random seed and shrinking, so a failure prints a minimal program and the `@reproduce_failure` blob that replays it. Examples per case: 6 (oracle), 8 (incremental, rerun), 5 (placement).
 
-`tests/test_properties.py` — **393 lines**
+`tests/test_properties.py` — **394 lines**
 - `random_programs_match_a_plain_python_oracle` — random graphs (literal tables, 1→1, batch, expand, stream, views, joins) over random values give exactly what plain Python computes.
 - `incremental_equals_fresh` — any random sequence of append, update, delete, sync, column redefinition and rerun ends equal to the same final program run in a fresh project. The join table `u` derives from the rows, so each row edit re-syncs it in the history too, as the fresh project defines it. Fixed examples, found by random seeds: a re-synced `t` (a handle defining no columns) listed after a delete, a redefined last column feeding `kids` and `j`, and every shape rerun after a sync and an update (its final job stayed `running`).
 - `rerun_is_all_hits` — after any random program, a second run executes 0 calls and makes no store writes, `_catalog/edits/` included (only locks, the catalog database, whose transactions are tx, and its snapshots are left out). A fixed example (2 rows, one 1→1 column) keeps the seed that caught a rerun's job rows logged a second later; that race is pinned by `warm_rerun_makes_no_lease_and_no_store_request`. A second (two 1→1 columns and a stream over `t`) keeps the seed that caught a stream's link reading `t`'s planned head while its job's cells moved it (`a_warm_rerun_of_a_returned_stream_makes_no_lease`).

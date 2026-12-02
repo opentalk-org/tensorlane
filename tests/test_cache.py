@@ -211,3 +211,26 @@ def test_a_rerun_counts_covered_rows_and_hits_as_cached(p):
     assert {k: row[k] for k in want} == want, row
     q = "SELECT sum(rows_cached) AS c FROM fg.calls WHERE job = $1 AND status = 'cached'"
     assert column(p, q.replace("$1", f"'{job.id}'")) == [1], "the hit's call record counts it"
+
+
+
+def halves(pid: str, y: int):
+    for i in range(y % 2):
+        yield {"id": f"{pid}.{i}", "v": y}
+
+
+def test_a_1_to_n_op_reads_its_input_column_s_hits_when_the_table_has_two_fresh_fragments(p):
+    rows = [{"id": f"r{i}", "x": x} for i, x in enumerate([0, 0, 0, 0, 5, 0])]
+    t = p.table("t", rows)
+    t["y"] = fg.op(inc)(t.x)
+    kids = p.table("kids", fg.op(halves)(t.id, t.y))
+    assert p.run(t, kids).wait(30).status == "succeeded"
+    t.append([{"id": "a0", "x": 0}])
+    t.append([{"id": "a1", "x": 0}])
+    new = [{"id": "a0", "x": 0}, {"id": "a1", "x": 0}, {"id": "y2", "x": 7}]
+    t = p.table("t", [{"id": "r0", "x": 7}, *rows[2:], *new])  # a rewrite: one new fragment
+    t.update("r0", x=5)  # a second new fragment; a0, a1 and r0 now hit y's cache
+    job = p.run(t, kids).wait(30)
+    errors = p.sql(f"SELECT _id, message FROM fg.errors WHERE job = '{job.id}'").to_pylist()
+    assert (job.status, errors) == ("succeeded", [])
+    assert column(p, "SELECT _id FROM kids ORDER BY _id") == ["a0.0", "a1.0", "r2.0", "r3.0", "r5.0"]
