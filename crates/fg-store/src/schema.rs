@@ -102,7 +102,12 @@ pub fn cast(column: &str, values: &dyn Array, to: &DataType) -> Result<ArrayRef>
             None => Ok(new_null_array(f.data_type(), s.len())),
         };
         let columns = fields.iter().map(field).collect::<Result<Vec<_>>>()?;
-        return Ok(Arc::new(StructArray::try_new(fields.clone(), columns, s.nulls().cloned())?));
+        return Ok(Arc::new(StructArray::try_new_with_length(
+            fields.clone(),
+            columns,
+            s.nulls().cloned(),
+            s.len(),
+        )?));
     }
     let strict = CastOptions { safe: false, ..Default::default() };
     let out = cast_with_options(values, to, &strict);

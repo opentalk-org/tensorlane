@@ -75,3 +75,11 @@ fn a_type_name_parses_back_without_field_metadata() {
         List(Arc::new(Field::new("item", st(&[("corner", st(&[("x", Int64)]))]), true)))
     );
 }
+
+#[test]
+fn an_empty_record_column_casts_to_its_type_keeping_its_length() {
+    let empty = arrow_array::StructArray::new_empty_fields(3, None);
+    let to = DataType::Struct(Fields::empty());
+    let out = cast("d", &empty, &to).unwrap();
+    assert_eq!((out.len(), out.data_type()), (3, &to));
+}
