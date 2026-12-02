@@ -182,7 +182,7 @@ impl Shared {
         let names: Vec<&Name> = targets.iter().flat_map(|t| &t.names).collect();
         if let Some(other) = self.claim(job, &targets, !rerun)? {
             let record = facts::describe(job, submit, &plan, &names); // recorded now; it runs later
-            crate::blocks::defer(self, facts::job_edits(&record, submit)).await?;
+            crate::blocks::defer(self, facts::job_edits(&self.catalog, &record, submit).await?).await?;
             self.jobs.begin(job);
             tokio::spawn(crate::options::after(Arc::downgrade(self), other, job, submit.clone()));
             return Ok(job);
@@ -213,7 +213,7 @@ impl Shared {
         };
         // The job and its ops (unless they rode new recipes'), with a leaseless job's edges: one transaction.
         let skip = deferred && !grants.is_empty();
-        let mut edits = if skip { vec![] } else { facts::job_edits(&record, submit) };
+        let mut edits = if skip { vec![] } else { facts::job_edits(&self.catalog, &record, submit).await? };
         self.jobs.begin(job);
         if grants.is_empty() {
             self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
@@ -322,7 +322,7 @@ impl Shared {
         let (made, unlogged) = self.blocks.system_rows().await?;
         let deferred = !edits.is_empty() || !made.is_empty() || !unlogged.edits.is_empty();
         if deferred {
-            edits.extend(made.into_iter().chain(facts::job_edits(record, submit)));
+            edits.extend(made.into_iter().chain(facts::job_edits(&self.catalog, record, submit).await?));
             crate::blocks::defer_with(self, edits, unlogged).await?;
         }
         for t in changed {

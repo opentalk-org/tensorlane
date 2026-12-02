@@ -388,9 +388,12 @@ pub fn record(id: JobId, status: JobState, submitted: fg_model::record::Time) ->
     job
 }
 
-/// The catalog edits of job `record` and its ops.
-pub(crate) fn job_edits(record: &Job, submit: &Submit) -> crate::blocks::Edits {
-    let ops = ops(submit, record.id).into_iter().map(fg_store::reconcile::CatalogEdit::Op);
-    let edits = std::iter::once(fg_store::reconcile::CatalogEdit::Job(record.clone())).chain(ops);
-    edits.map(|e| (fg_store::reconcile::PROJECT, e)).collect()
+/// The catalog edits of job `record` and of its ops not recorded yet (`fg.ops` only adds rows).
+pub(crate) async fn job_edits(cx: &Catalog, record: &Job, submit: &Submit) -> Result<crate::blocks::Edits> {
+    use fg_store::reconcile::{CatalogEdit as E, PROJECT};
+    let new =
+        futures::future::try_join_all(ops(submit, record.id).into_iter().map(|o| async {
+            Ok::<_, Error>(cx.op(o.op_key).await?.is_none().then_some((PROJECT, E::Op(o))))
+        }));
+    Ok(std::iter::once((PROJECT, E::Job(record.clone()))).chain(new.await?.into_iter().flatten()).collect())
 }

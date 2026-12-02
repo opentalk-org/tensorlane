@@ -4,6 +4,7 @@ and its `@reproduce_failure` blob."""
 
 import ast
 import dataclasses
+import json
 import re
 from pathlib import Path
 
@@ -147,6 +148,11 @@ def test_incremental_equals_fresh(p, request, extras):
 # ── reruns and placement ────────────────────────────────────────────────────────
 
 
+def job_rows_only(f: Path) -> bool:
+    """An edit-log round holding only `Job` rows: a rerun records its job (run history)."""
+    return f.parent.name == "edits" and all("Job" in e for _, e in json.loads(f.read_text()))
+
+
 def tree(store: Path) -> dict:
     """Store objects but locks, the catalog database (its transactions count as tx) and snapshots:
     path → (size, mtime). `_catalog/edits/` counts."""
@@ -174,7 +180,8 @@ def test_rerun_is_all_hits(p, request, extras):
         calls, files = (Path(ctl) / "log").read_text() if prog.rows else "", tree(store)
         go(q, prog, ctl)
         assert ((Path(ctl) / "log").read_text() if prog.rows else "") == calls, "the rerun executed user code"
-        assert tree(store) == files, "the rerun wrote store objects"
+        new = {k: v for k, v in tree(store).items() if files.get(k) != v}
+        assert all(map(job_rows_only, (store / k for k in new))), f"the rerun wrote store objects: {new}"
 
     check()
 
