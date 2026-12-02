@@ -366,9 +366,10 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_catalog_from_before_writer_graphs_opens_and_keeps_its_writers` — opening a catalog whose `writers` lacks `ir` and `bundle` adds them in place; its rows read back without them.
 - `a_new_tables_first_block_chunk_is_reserved_by_its_create` — `tables_of(.., block)` reserves a new table's first position chunk in the creating transaction (one tx per create, requests.md); an existing table reserves nothing.
 
-`crates/fg-store/src/tests/schema.rs` — **77 lines**
+`crates/fg-store/src/tests/schema.rs` — **85 lines**
 - `a_type_name_parses_back_without_field_metadata` — the column type a part or catalog row carries parses back, nested codec tags dropped.
 - `widening_rules` — table: int→float widens once, also as list items and across interleaved cells; null→struct; a struct field added later reads null before; string vs int conflicts; an int out of range gives a clear error.
+- `an_empty_record_column_casts_to_its_type_keeping_its_length` — a column of `{}` (a struct with no fields) casts to its type and keeps its row count (a first call that returned only empty dicts).
 
 `crates/fg-store/src/tests/sql.rs` — **201 lines**
 - `a_table_ref_keeps_case_and_puts_system_tables_in_fg` — `Tin` stays as written; `fg.calls` is table `calls` in schema `fg`.
