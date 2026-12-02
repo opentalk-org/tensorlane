@@ -182,16 +182,9 @@ DEPTH = threading.local()
 
 
 def flat(values, depth: int = 0) -> list:
-    """Strings, ids and keys inside the arguments (rows, lists, mappings), two levels down."""
-    out = []
-    for v in values:
-        if isinstance(v, (str, int)):
-            out.append(v)
-        elif isinstance(v, dict) and depth < 2:
-            out += [*v, *flat(v.values(), depth + 1)]
-        elif isinstance(v, (list, tuple)) and depth < 2:
-            out += flat(v, depth + 1)
-    return out
+    import hygiene_audit
+
+    return hygiene_audit.flat(values, depth)
 
 
 def recorded(owner, attr: str, entry: str):
@@ -204,7 +197,8 @@ def recorded(owner, attr: str, entry: str):
         try:
             return fn(*args, **kwargs)
         except BaseException as e:
-            if DEPTH.n == 1 and isinstance(e, Exception):
+            active = os.environ.get("FG_HYGIENE_ERRORS") or getattr(DEPTH, "audit", False)
+            if DEPTH.n == 1 and active and isinstance(e, Exception):
                 given = (
                     (*args, *kwargs.values(), *vars(args[0]).values())
                     if args and hasattr(args[0], "__dict__")
@@ -215,7 +209,7 @@ def recorded(owner, attr: str, entry: str):
                 names |= set(re.findall(r"\w+", words))
                 kind, allowed = type(e).__name__, isinstance(e, ALLOWED)
                 row = {"kind": "error", "entry": entry, "type": kind, "message": str(e), "allowed": allowed}
-                record({**row, "names": sorted(n for n in names if n)})
+                record({**row, "mode": getattr(DEPTH, "mode", None), "names": sorted(n for n in names if n)})
             raise
         finally:
             DEPTH.n -= 1
@@ -232,18 +226,29 @@ NAMES = {
     fg.Batch: "__init__",
 }
 ENTRIES = {owner: names.split() for owner, names in NAMES.items()}
+_HOOKED = False
+
+
+def install_errors(report: str | None = None) -> None:
+    global REPORT, _HOOKED
+    if report:
+        REPORT = report
+    if not _HOOKED:
+        _HOOKED = True
+        for owner, attrs in ENTRIES.items():
+            for attr in filter(lambda a, o=owner: hasattr(o, a), attrs):
+                recorded(owner, attr, f"{getattr(owner, '__name__', 'fg')}.{attr}")
+
+
 if os.environ.get("FG_HYGIENE_ERRORS"):
-    for owner, attrs in ENTRIES.items():
-        for attr in filter(lambda a, o=owner: hasattr(o, a), attrs):
-            recorded(owner, attr, f"{getattr(owner, '__name__', 'fg')}.{attr}")
+    install_errors()
 
 
 def suites(mode: str, report: Path, errors: bool) -> tuple[list[dict], bool]:
     """Runs the suites under this plugin with empty HOME and TMPDIR: the report rows, and if it finished."""
     tmp = Path(tempfile.mkdtemp(prefix="fgh"))  # short: socket paths under it stay below SUN_LEN
     home, temp = tmp / "home", tmp / "tmp"
-    home.mkdir()
-    temp.mkdir()
+    home.mkdir(), temp.mkdir()
     env = {**os.environ, "HOME": str(home), "TMPDIR": str(temp), "FG_HYGIENE": str(report)}
     env |= {"FG_HYGIENE_ERRORS": "1"} if errors else {}
     names = ERROR_SUITES if errors else LEAK_SUITES
@@ -322,24 +327,16 @@ def test_a_user_script_leaves_nothing_once_it_drops_its_project(tmp_path):
     assert set(got["first"].get("threads", [])) <= {LANCE_CPU}, got["first"]
 
 
-def test_error_text_is_actionable_everywhere(p, mode, tmp_path):
+def test_error_text_is_actionable_everywhere(p, mode, tmp_path, request):
     """Checks every error the suites raise; a partial report checks nothing past its deadline, so fails."""
-    rows, finished = suites(mode, tmp_path / "report.jsonl", errors=True)
+    import hygiene_audit
+
+    got = hygiene_audit.collect_errors(request.config, mode)
+    rows, finished = got if got is not None else suites(mode, tmp_path / "report.jsonl", errors=True)
     assert finished, "the error suites ran to the end within the deadline"
     errors = [r for r in rows if r["kind"] == "error"]
     assert errors, "the suites raised errors through public calls"
-    bad = []
-    for r in errors:
-        words = set(re.findall(r"\w+", r["message"]))
-        why = [
-            "type not in errors.md" if not r["allowed"] else "",
-            "internals"
-            if INTERNALS.search(" ".join(w for w in r["message"].split() if w.strip('":,') not in r["names"]))
-            else "",
-            "names nothing it was given" if not words & set(r["names"]) else "",
-        ]
-        if any(why):
-            bad.append(f"{r['entry']} {r['type']} ({', '.join(w for w in why if w)}): {r['message'][:300]}")
+    bad = hygiene_audit.check_errors(errors, INTERNALS)
     assert not bad, f"{len(bad)} of {len(errors)} errors:\n" + "\n".join(sorted(set(bad))[:30])
 
 
@@ -349,14 +346,9 @@ SOAK_SECONDS = 300
 
 
 def rss_and_files(pids: set[int]) -> tuple[int, int]:
-    rss = files = 0
-    for pid in pids:
-        try:
-            rss += int(Path(f"/proc/{pid}/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
-            files += len(os.listdir(f"/proc/{pid}/fd"))
-        except OSError:
-            continue
-    return rss, files
+    import hygiene_audit
+
+    return hygiene_audit.rss_and_files(pids)
 
 
 @pytest.mark.soak

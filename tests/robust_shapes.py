@@ -9,6 +9,7 @@ import concurrent.futures
 import dataclasses
 import importlib
 import json
+import os
 import re
 import sys
 import time
@@ -292,7 +293,8 @@ def scripted(opener, tmp: Path, shape: str, variants: dict) -> list[str]:
         return errs
 
     bad = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, max(1, len(variants)))) as pool:
+    cap = 2 if os.environ.get("PYTEST_XDIST_WORKER") else 3
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(cap, max(1, len(variants)))) as pool:
         for errs in pool.map(one, variants.items()):
             bad.extend(errs)
     return bad

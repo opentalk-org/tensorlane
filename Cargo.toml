@@ -68,6 +68,7 @@ all = { level = "deny", priority = -1 }
 mod_module_files = "deny"
 
 [profile.dev]
+opt-level = 1
 debug = "line-tables-only"
 
 [profile.dev.package."*"]

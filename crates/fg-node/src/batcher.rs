@@ -268,6 +268,17 @@ impl Limit {
         self.cap.load(Relaxed)
     }
 
+    /// `batch` with `max_items` capped by OOMs.
+    pub(crate) fn capped(&self, batch: Option<&BatchSpec>) -> Option<BatchSpec> {
+        let cap = self.cap().min(u32::MAX as usize) as u32;
+        batch.map(|b| BatchSpec { max_items: b.max_items.min(cap), ..b.clone() })
+    }
+
+    /// The rows of one call: `cut()` for a row op, `max_items` capped by OOMs for a `Batch` op.
+    pub(crate) fn per_call(&self, batch: Option<&BatchSpec>) -> usize {
+        batch.map_or_else(|| self.cut(), |b| (b.max_items.max(1) as usize).min(self.cap()))
+    }
+
     /// Rows per call start over at one.
     pub(crate) fn restart(&self) {
         self.rows.store(1, Relaxed);

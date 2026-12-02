@@ -23,6 +23,7 @@ HOLD = 0.1
 DOC = Path(__file__).parents[1] / "docs/requests.md"
 PERIODIC = re.compile(r"_coordinator\.lock|/_catalog/(snapshots/|head\.json)")
 PAD = 10_000  # bytes of `pad` per row of `t`: 1 MB of rows that must never pass the coordinator
+_ROWS: dict[tuple[int, int], list[dict]] = {}
 
 
 def minimum(shape: str, cluster: bool) -> tuple[dict, float]:
@@ -125,17 +126,13 @@ def run(p, *targets, **kw):
 
 
 def follow(m):
-    """`rows / 100` rows appended to `t` under a running `follow=True` job, with new `x` values; it
-    settles when their derived rows commit."""
+    """`rows / 100` rows appended to `t` under a running `follow=True` job, with new `x` values."""
     m.t["y"] = fg.op(f)(m.t.x)
     job = m.p.run(m.t.y, follow=True)
 
     def done():
         assert job.status == "running", f"a follow=True job ended: {job.status}"
-        n = 0
-        for batch in job.progress():
-            n += sum(r["done"] for r in batch.to_pylist())
-        return n
+        return sum(r["done"] for r in job.progress().to_pylist())
 
     wait_until(lambda: done() >= m.rows, deadline=120)
     new = [{"id": f"new{i}", "x": 10 * m.rows + i, "k": "a", "pad": ""} for i in range(m.rows // 100)]
@@ -212,17 +209,7 @@ SHAPES = {
 class Matrix:
     """The fixture: `t` (`rows` rows of `x`, `k` and `pad` in one fragment) and `s` (10 rows), in one mode."""
 
-    def __init__(
-        self,
-        mode: str,
-        s3,
-        tmp: Path,
-        monkeypatch,
-        interval: str,
-        rows: int = 100,
-        pad: int = PAD,
-        seed: bool = True,
-    ):
+    def __init__(self, mode: str, s3, tmp: Path, monkeypatch, interval: str, rows: int = 100, pad=PAD):
         self.mode, self.s3, self.tmp, self.relay, self.rows = mode, s3, tmp, None, rows
         monkeypatch.setenv("FG_COMMIT_INTERVAL_MS", interval)
         self.bucket = tmp.name.lower().replace("_", "-")[-40:]  # one store per test
@@ -231,9 +218,8 @@ class Matrix:
             self.cluster, self.where = None, {"store": store}
         else:
             monkeypatch.setenv("FG_CA", str(tmp / "cluster" / "server" / ".fieldgraph/server/ca.pem"))
-            self.cluster = Cluster(
-                tmp / "cluster", nodes=(), store=store, env={"FG_COMMIT_INTERVAL_MS": interval}
-            )
+            env = {"FG_COMMIT_INTERVAL_MS": interval}
+            self.cluster = Cluster(tmp / "cluster", nodes=(), store=store, env=env)
             self.relay = Relay(self.cluster.nodes)
             self.cluster.nodes = self.relay.addr
             for name in ("node-a", "node-b"):
@@ -241,11 +227,15 @@ class Matrix:
             wait_until(lambda: self.cluster.sql_nodes() >= 2, deadline=30)
             self.where = {"cluster": self.cluster.clients}
         self.p = fg.project("m", **self.where)
-        if seed:
-            self.t = self.p.table(
-                "t", [{"id": f"k{i}", "x": i, "k": "abc"[i % 3], "pad": "p" * pad} for i in range(rows)]
+        if pad is not None:
+            data = _ROWS.get((rows, pad))
+            if data is None:
+                data = [{"id": f"k{i}", "x": i, "k": "abc"[i % 3], "pad": "p" * pad} for i in range(rows)]
+                _ROWS[rows, pad] = data
+            self.t, self.s = (
+                self.p.table("t", data),
+                self.p.table("s", [{"id": str(i), "x": i} for i in range(10)]),
             )
-            self.s = self.p.table("s", [{"id": str(i), "x": i} for i in range(10)])
 
     def measure(self, build, hold: float = HOLD) -> tuple[dict, int, list, int, float]:
         """`build`'s action, each store request held `hold` s: requests by kind (C: client→coordinator),

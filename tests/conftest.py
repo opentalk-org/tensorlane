@@ -39,34 +39,21 @@ def pytest_configure(config):
     ):
         config.addinivalue_line("markers", marker)
     if getattr(config.option, "maxschedchunk", None) is None and hasattr(config.option, "maxschedchunk"):
-        config.option.maxschedchunk = 1  # hand out one test at a time so slow tests spread across workers
-
-
-SLOW_FIRST = (
-    "test_hygiene.py",
-    "test_properties.py",
-    "test_faults.py",
-    "test_requests_scale.py",
-    "test_robustness.py",
-    "test_gc.py",
-)
+        config.option.maxschedchunk = 1
 
 
 def pytest_collection_modifyitems(config, items):
-    reached = int(os.environ.get("FG_MVP", "5"))
-    for item in items:
-        mark = item.get_closest_marker("mvp")
-        if mark and mark.args[0] > reached:
-            item.add_marker(pytest.mark.skip(reason=f"needs MVP {mark.args[0]}"))
-    order = {name: i + 1 for i, name in enumerate(SLOW_FIRST)}
-    items.sort(key=lambda i: 0 if i.get_closest_marker("soak") else order.get(Path(i.fspath).name, 9))
-    # xdist's initial chunk is 2 items per worker: interleave the 4 slowest with fast tail items.
-    if len(items) > 16:
-        slow, rest = items[:4], items[4:]
-        head = []
-        for s in slow:
-            head.extend((s, rest.pop()))
-        items[:] = head + rest
+    import hygiene_audit
+
+    hygiene_audit.configure_schedule(config, items, int(os.environ.get("FG_MVP", "5")))
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    import hygiene_audit
+
+    with hygiene_audit.watch_item(item):
+        yield
 
 
 def pytest_generate_tests(metafunc):

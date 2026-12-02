@@ -109,10 +109,8 @@ def measure(shape: str, mode: str, rows: int, hold: float, s3, tmp_path, monkeyp
     tmp = tmp_path / f"s{uuid.uuid4().hex[:12]}-n{rows}-h{round(hold * 1000)}"
     tmp.mkdir()
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp / "cache"))  # the disk cache is per project name
-    seed = shape not in ("value", "source", "actor", "loop", "blobs")
-    m = Matrix(
-        mode, s3, tmp, monkeypatch, "1000" if shape == "follow" else "3600000", rows=rows, pad=0, seed=seed
-    )
+    pad = None if shape in ("value", "source", "actor", "loop", "blobs") else 0
+    m = Matrix(mode, s3, tmp, monkeypatch, "1000" if shape == "follow" else "3600000", rows=rows, pad=pad)
     before = {}
 
     def build(m):
