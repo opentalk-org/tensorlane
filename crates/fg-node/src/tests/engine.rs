@@ -3,11 +3,9 @@ use crate::cell::{Cell, Column, Stage, tests::rows};
 use crate::procs::Slots;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, cast::AsArray, types::Int64Type};
 use fg_link::{Carrier, Fault, Faults, Link, pair};
+use fg_model::ids::{FileId, GenId};
+use fg_model::record::File;
 use fg_model::wire::{Mark, Region, Round};
-use fg_model::{
-    ids::{FileId, GenId},
-    record::File,
-};
 
 /// A worker link serving one call per stream: `f(x)` then `Mark::End`.
 pub(crate) async fn worker(faults: &Faults, f: impl Fn(&[i64]) -> Msg + Send + Sync + 'static) -> Link {

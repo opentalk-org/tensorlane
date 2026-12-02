@@ -361,7 +361,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `past_the_cap_the_least_recently_used_bloom_filters_go` — the in-memory Bloom filters drop the least recently used one at a time; a run put again replaces its own.
 - `a_cold_probe_of_one_key_reads_its_page_not_the_whole_bloom_filter` — a cold probe of 1 key in a 200k-key run reads ≤ the 64 KiB footer suffix + 1 page: a Bloom filter not held is read only when no bigger than the pages the probe reads.
 
-`crates/fg-store/src/tests/catalog.rs` — **118 lines**
+`crates/fg-store/src/tests/catalog.rs` — **119 lines**
 - `sqlite_records_round_trip_and_heads_are_atomic` — every `record!` table inserts and selects; a failed transaction leaves every head unchanged.
 - `a_catalog_from_before_writer_graphs_opens_and_keeps_its_writers` — opening a catalog whose `writers` lacks `ir` and `bundle` adds them in place; its rows read back without them.
 - `a_new_tables_first_block_chunk_is_reserved_by_its_create` — `tables_of(.., block)` reserves a new table's first position chunk in the creating transaction (one tx per create, requests.md); an existing table reserves nothing.
@@ -406,7 +406,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_chained_rounds_rows_the_catalog_already_holds_are_validated_once` — the `_id` rows of a chained round that recorded before the next round's probe are not added again (no "written twice"); nor are rows the round before both wrote and voided (a restarted call's row and its void in one part), which the next round rewrites.
 - `a_chain_takes_no_round_while_its_newest_round_has_not_staged` — round 2 took its ticket and round 1 recorded before round 2 staged: no round joins the chain (it would build on round 1's base beside round 2, and one of them fail with "head is not Some(v)") until round 2 stages; the next round then builds on round 2.
 
-`crates/fg-coordinator/src/tests/round.rs` — **342 lines**
+`crates/fg-coordinator/src/tests/round.rs` — **343 lines**
 - `a_part_wider_than_its_column_waits_for_the_column_to_widen` — a float part over an int column waits while the round widens the column; in a round of ints and floats the ints commit first, whatever the order; a part narrower than the stored type is refused for its writer to cast up (`Plan::recast`).
 - `round_triggers` — table: interval, job end, a part asking `now`, a full outbox.
 - `parallel_round_only_when_disjoint` — a second round runs only on disjoint tables (or, through `pipeline`, on a staged round's) with no deps in flight.
@@ -464,7 +464,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `an_expansion_is_unchanged_until_a_column_it_reads_is_redefined` — `options::unchanged`: a 1→N op covered under the current recipe of the column it reads is unchanged; a new recipe of that column at the same Lance version of its input makes it run again (`keys::read_recipes`; test_properties `incremental_equals_fresh` REDEFINED).
 - `a_lease_reads_the_recipes_of_an_input_with_no_head_yet` — `facts::lease_state` carries the recipes of an input made in the same job (no head yet), so a 1→N op over its computed column records its expansion under the key a rerun looks up (fg-embed `a_1_to_n_op_over_a_column_of_rows_made_in_the_same_job_runs`).
 
-`crates/fg-node/src/tests/engine.rs` — **400 lines**
+`crates/fg-node/src/tests/engine.rs` — **399 lines**
 - `a_driver_that_takes_no_event_leaves_the_next_in_the_feed_while_rounds_go_on` (O-D5) — while a driver takes no event (`Driver::takes`: a stream call waiting for its worker's pass), the engine reads no event, so the rest wait in the feed with their edge credit, and its rounds go on.
 - `calls_complete_in_seq_order` — out-of-order finishes are released in seq order.
 - `deletes_queue_behind_inflight_batches` (§4 #5) — a delete arriving mid-batch is applied after that batch, in one FIFO.
@@ -690,7 +690,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `a_view_follows_a_table_its_job_writes`, `a_follow_run_leases_with_follow_and_limit` — a view reading an in-job output gets it as a live input; `follow` and `limit` reach the lease.
 - `a_lease_reads_its_table_at_the_version_that_recorded_its_new_recipe` — a run defining a recipe leases its table at that metadata-only version, whose manifest the store holds.
 
-`crates/fg-coordinator/src/tests/fence.rs` — **290 lines**
+`crates/fg-coordinator/src/tests/fence.rs` — **291 lines**
 - `a_relet_reader_keeps_a_live_input_whose_writer_is_relet_in_the_same_pass` — a relet's live input counts as written while a lease of its job is held, waiting, or relet in the same pass (`Fleet::written`); another job's writer does not.
 - `a_part_that_read_an_append_which_then_fails_is_dropped_and_relet` — a part with a dep on a writer gen's uncommitted file is fenced and relet, never acked, when that writer fails.
 - `a_job_whose_store_is_lost_settles_failed_within_one_outage` — with every store request "unavailable", a failed lease's job settles failed with the lease's reason within `OUTAGE` plus 5 s: the first record write waits out the outage and marks the store lost, the later ones (`finish`) try once each.
@@ -703,7 +703,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `a_round_naming_a_retired_pack_is_refused_for_a_rewrite` — a part reusing a pack a GC sweep marked is refused `Transient`; the stream takes that seq again.
 - `a_followed_head_rides_the_jobs_next_round_with_no_transaction_of_its_own` (requests.md `follow.*` tx) — a new head of a table a follow job reads is no catalog transaction: it joins the job's `fg.jobs.inputs` in memory, and the job's next round writes its row (`round_edits`).
 
-`crates/fg-node/src/tests/stages.rs` — **102 lines**
+`crates/fg-node/src/tests/stages.rs` — **103 lines**
 - `stages_follow_what_they_read` — a lease's column stages are ordered so each runs after the stages it reads; kept op keys are accepted.
 - `a_stage_is_covered_only_while_what_it_read_is_current` — a stage's coverage of a fragment holds while its `files_read` equals what it reads now (`keep::reads`) and no stage it reads reruns there.
 - `a_stage_reading_a_stream_keys_its_cells_and_coverage_on_its_version` — a stream a stage reads keys its cells and the recipe its coverage holds at the lease's head version (K19, `recipe_at`), so a moved head changes both; a stream with no head fails the lease.
@@ -956,7 +956,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `a_view_over_one_not_yet_stored_plans_after_it` — views registered in turn until none more plans: a view over another listed before it plans with its columns and `_pos`; one with a missing field is returned.
 - `classifier_table` (§4 #21) — table: filter and projection, `UNION ALL` arms, parent and id joins, fixed lookups, aggregates, distinct, window and order, narrowed row-local queries; a view's inputs: stored system datasets but not catalog tables, and a pinned read as `t@v` with its version bound from params; a view reading itself, at any version, names as written.
 
-`crates/fg-store/src/tests/keep.rs` — **54 lines**
+`crates/fg-store/src/tests/keep.rs` — **55 lines**
 - `a_cell_reads_its_fragment_and_the_current_runs_of_its_inputs` — `files_read`: the fragment, then the shown runs of the computed columns the recipe reads (old keys and other columns not).
 - `keep_is_an_o1_key_set_alias` (§4 #44) — recording `keep=` writes one alias row; mask, coverage and probes accept the set; a miss on the new key tries the kept keys.
 
@@ -989,7 +989,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `many_parents_share_calls_and_each_keeps_its_children_order_and_retry` — 2,000 quick parents take at most 1 call per 16 parents; each parent's children arrive once and in order, and a parent failing inside a shared call retries alone; a call sends its parents' children together, each tagged with its parent.
 - `a_slow_parent_hands_the_parents_after_it_to_calls_of_their_own` — the parents a worker gave up (`Gave`) behind one that holds go to calls of their own, not held back by it.
 
-`crates/fg-node/src/tests/reuse.rs` — **130 lines**
+`crates/fg-node/src/tests/reuse.rs` — **131 lines**
 - `covered_parents_keep_their_children_but_refreshed_ones` — a fragment expanded under this op's recipe, or one it keeps, calls none of its parents but `refresh=` ones; a new fragment's parents run; a failed parent leaves the lease's fragments unexpanded.
 - `a_fragment_whose_read_column_moved_is_expanded_again` — a covered fragment whose read column moved since it was expanded (an edit that kept its id) runs its parents again; a move of an unread column, or one at another version, does not.
 - `a_redefined_read_column_reopens_its_expansion` — a fragment expanded under the recipe as read (with the current recipe of the computed column it reads, `keys::read_recipes`) keeps its children; once that column has another recipe, at the same Lance version, or when it was expanded before the column was computed, its parents run again.
@@ -1236,7 +1236,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `a_sweep_deletes_the_deletion_files_only_removed_versions_name` — vectors past 64 KiB live in files: a sweep deletes the one only a removed version names and keeps the head's, though inline-only tables read no manifest (requests.md `gc.local`).
 - `gc_eligibility_table` — table: retention window, pinned jobs, running inputs, cursors, open leases, latest versions (none for a dropped table), `FG_RETENTION=0`, targeted table, cache and job collection.
 
-`crates/fg-store/src/tests/compact.rs` — **134 lines**
+`crates/fg-store/src/tests/compact.rs` — **135 lines**
 - `compaction_folds_live_rows_and_newest_cells` — live rows and the newest cell of each; the written fragments carry index runs for the table's `index=` (the index build for rows written before it), a computed column's from its cells.
 - `compaction_plan_folds_runs_and_sizes_fragments` — fold once a fragment has more than 8 runs; 2M-row targets, rising to 4M past 200 kB manifests, under the 256 MiB estimate; fragments group within their size tier (rows within 8×), so a compacted fragment is not rewritten with the small ones after it.
 - `a_compaction_keeps_deletes_made_after_it_read` — a delete committed between a compaction's read and its commit maps onto the rewritten fragment (`rebased`) and is deleted in the compaction's round: the voided row does not come back; a stored link's rows follow the rewrite (`moved`), runs split where a row was deleted before it read.
