@@ -171,11 +171,19 @@ impl Domain {
 impl Key {
     /// The hash of the domain's tag and then each part, each as a u32 LE length and its bytes.
     pub fn derive(domain: Domain, parts: &[&[u8]]) -> Key {
-        let mut hash = blake3::Hasher::new();
+        // Packed into one buffer first: blake3 per small `update` costs more than the copy.
+        let (mut hash, mut buf, mut n) = (blake3::Hasher::new(), [0u8; 256], 0);
         for part in [domain.tag()].iter().chain(parts) {
-            hash.update(&u32::try_from(part.len()).expect("part under 4 GiB").to_le_bytes()).update(part);
+            let len = u32::try_from(part.len()).expect("part under 4 GiB").to_le_bytes();
+            if n + 4 + part.len() > buf.len() {
+                hash.update(&buf[..std::mem::take(&mut n)]).update(&len).update(part);
+                continue;
+            }
+            buf[n..n + 4].copy_from_slice(&len);
+            buf[n + 4..n + 4 + part.len()].copy_from_slice(part);
+            n += 4 + part.len();
         }
-        Key(hash.finalize().as_bytes()[..WIDTH].try_into().unwrap())
+        Key(hash.update(&buf[..n]).finalize().as_bytes()[..WIDTH].try_into().unwrap())
     }
 }
 

@@ -37,6 +37,11 @@ fn key_layout_is_bit_stable() {
     assert_eq!(key.to_string(), golden, "computed with Python's blake3");
     let json = serde_json::to_string(&key).unwrap();
     assert_eq!((golden.parse::<Key>().unwrap(), json), (key, format!("\"{golden}\"")));
+    let (big, framed) = ([7u8; 300], b"\x05\0\0\0fg-id\x01\0\0\0a\x2c\x01\0\0"); // past derive's buffer
+    assert_eq!(
+        Key::derive(Domain::Id, &[b"a", &big]).0,
+        blake3::hash(&[&framed[..], &big].concat()).as_bytes()[..16]
+    );
     assert_ne!(Key::derive(Domain::Id, &[b"ab", b""]), key, "domains separate");
     assert_ne!(Key::derive(Domain::Cell, &[b"a", b"b"]), key, "parts are framed");
     for bad in ["", "00", &"0".repeat(31), &"A".repeat(32), &"g".repeat(32), &"0".repeat(33)] {

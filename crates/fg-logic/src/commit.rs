@@ -241,7 +241,7 @@ pub fn entries(run: &CellRun, file: FileId) -> Result<Vec<(Key, CellLoc)>> {
     let ok = cells.filter(|(_, (o, _))| run.failed.binary_search(o).is_err());
     let loc = |row: usize| CellLoc { at: Loc { file, row: row as u32, n: 1 }, value: values[row] };
     let mut out: Vec<(Key, CellLoc)> = ok.map(|(row, (_, k))| (*k, loc(row))).collect();
-    rayon::slice::ParallelSliceMut::par_sort_by_key(&mut out[..], |e| e.0); // stable: the first stays
+    rayon::slice::ParallelSliceMut::par_sort_unstable_by_key(&mut out[..], |e| (e.0, e.1.at.row)); // the first row stays
     out.dedup_by_key(|e| e.0);
     Ok(out)
 }
