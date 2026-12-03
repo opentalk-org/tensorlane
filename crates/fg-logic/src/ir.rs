@@ -210,6 +210,13 @@ impl Node {
     pub fn leaves(&self) -> Vec<&Param> {
         let mut out = vec![];
         self.params().values().for_each(|p| p.leaves(&mut out));
+        if let Node::Column { op, .. }
+        | Node::Value { op, .. }
+        | Node::Rows { op, .. }
+        | Node::Actor { op, .. } = self
+        {
+            op.init.values().for_each(|p| p.leaves(&mut out));
+        }
         out
     }
 
@@ -324,22 +331,27 @@ impl GraphSpec {
         let read = move |t: &str, n: &&Name| !matches!(n, Name::Column { column, .. } if !reads(t, column));
         let mut deps: Vec<Name> =
             tables.into_iter().flat_map(|t| self.rows_of(t).filter(move |n| read(t, n))).cloned().collect();
-        let (Some(table), Some(node)) = (over, node) else { return deps };
-        if !matches!(name, Name::Column { .. }) {
-            deps.extend(self.rows_of(table).filter(|n| !matches!(n, Name::Column { .. })).cloned());
+        let Some(node) = node else { return deps };
+        let mut extra = vec![];
+        if let Some(table) = over {
+            if !matches!(name, Name::Column { .. }) {
+                deps.extend(self.rows_of(table).filter(|n| !matches!(n, Name::Column { .. })).cloned());
+            }
+            // A batch's cost column is computed before the op that packs by it.
+            if let Node::Column { op, .. } = node
+                && let Some(c) = op.exec.batch.as_ref().and_then(|b| b.cost.as_ref())
+            {
+                extra.push(Name::Column { table: table.clone(), column: c.clone() });
+            }
         }
-        let column = |column: &String| Name::Column { table: table.clone(), column: column.clone() };
         let leaf = |p: &Param| match p {
-            Param::Value { value, .. } => Name::Value(value.clone()),
-            Param::Column { column: c, .. } => column(c),
+            Param::Value { value, .. } => Some(Name::Value(value.clone())),
+            Param::Column { column, .. } => {
+                over.map(|table| Name::Column { table: table.clone(), column: column.clone() })
+            }
             _ => unreachable!("leaves are columns and values"),
         };
-        // A batch's cost column is computed before the op that packs by it.
-        let batch = match node {
-            Node::Column { op, .. } => op.exec.batch.as_ref(),
-            _ => None,
-        };
-        for n in node.leaves().into_iter().map(leaf).chain(batch.and_then(|b| b.cost.as_ref()).map(column)) {
+        for n in node.leaves().into_iter().filter_map(leaf).chain(extra) {
             if self.nodes.contains_key(&n) && !deps.contains(&n) {
                 deps.push(n);
             }

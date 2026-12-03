@@ -13,49 +13,168 @@ pub const BLOBS: &str = "fg.blobs";
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Rpc {
-    Define { table: String, options: TableOptions },
-    Append { table: String },
-    Update { table: String, id: String },
-    Delete { table: String, ids: Vec<String> },
+    Define {
+        table: String,
+        options: TableOptions,
+    },
+    Append {
+        table: String,
+    },
+    Update {
+        table: String,
+        id: String,
+    },
+    Delete {
+        table: String,
+        ids: Vec<String>,
+    },
     Run(Box<Submit>),
-    Wait { job: JobId, timeout_ms: Option<u64> },
-    Sql { query: String, params: String, ir: Option<Vec<u8>> },
-    Get { table: String, column: String, ir: Option<Vec<u8>> },
-    Open { project: String, store: Option<String> },
-    Declare { table: String, options: TableOptions },
-    DefineWriter { table: String, source: String, column: Option<String>, options: TableOptions, ir: Vec<u8> },
-    DefineView { name: String, sql: String, params: String },
-    DeleteRecipe { table: String, column: String },
-    RenameColumn { table: String, old: String, new: String },
-    Rename { old: String, new: String },
-    Drop { name: String },
-    Status { job: JobId },
-    Cancel { job: JobId },
-    Pin { job: JobId },
-    GetValue { name: String, fields: Vec<String> },
-    GetBlob { hash: String },
-    Logs { job: JobId, op: Option<String>, follow: bool },
-    ActorOpen { name: String, ir: Vec<u8>, idle_s: Option<u64>, bundle: Option<String>, workers: Workers },
-    ActorStop { name: String },
-    TokenCreate { kind: TokenKind, org: Option<String>, hosts: Vec<String>, policy: Option<String> },
-    TokenRevoke { id: String },
-    SecretSet { name: String },
-    SecretRm { name: String },
-    StoreSet { target: String, org: Option<String>, opts: StoreOptions },
-    StoreLs { org: Option<String> },
-    StoreUnset { target: String, org: Option<String> },
-    ProjectRm { project: String },
-    WorkerStop { name: String },
-    Upgrade { version: String },
-    Gc { target: Option<String> },
-    Diagram { ir: Vec<u8> },
-    Check { ir: Vec<u8> },
-    Progress { job: JobId },
-    Retry { job: JobId, only_errors: bool, workers: Option<u32>, filter: Option<String> },
+    Wait {
+        job: JobId,
+        timeout_ms: Option<u64>,
+    },
+    Sql {
+        query: String,
+        params: String,
+        ir: Option<Vec<u8>>,
+    },
+    Get {
+        table: String,
+        column: String,
+        ir: Option<Vec<u8>>,
+    },
+    Open {
+        project: String,
+        store: Option<String>,
+    },
+    Declare {
+        table: String,
+        options: TableOptions,
+    },
+    DefineWriter {
+        table: String,
+        source: String,
+        column: Option<String>,
+        options: TableOptions,
+        ir: Vec<u8>,
+    },
+    DefineView {
+        name: String,
+        sql: String,
+        params: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ir: Option<Vec<u8>>,
+    },
+    DeleteRecipe {
+        table: String,
+        column: String,
+    },
+    RenameColumn {
+        table: String,
+        old: String,
+        new: String,
+    },
+    Rename {
+        old: String,
+        new: String,
+    },
+    Drop {
+        name: String,
+    },
+    Status {
+        job: JobId,
+    },
+    Cancel {
+        job: JobId,
+    },
+    Pin {
+        job: JobId,
+    },
+    GetValue {
+        name: String,
+        fields: Vec<String>,
+    },
+    GetBlob {
+        hash: String,
+    },
+    Logs {
+        job: JobId,
+        op: Option<String>,
+        follow: bool,
+    },
+    ActorOpen {
+        name: String,
+        ir: Vec<u8>,
+        idle_s: Option<u64>,
+        bundle: Option<String>,
+        workers: Workers,
+    },
+    ActorStop {
+        name: String,
+    },
+    TokenCreate {
+        kind: TokenKind,
+        org: Option<String>,
+        hosts: Vec<String>,
+        policy: Option<String>,
+    },
+    TokenRevoke {
+        id: String,
+    },
+    SecretSet {
+        name: String,
+    },
+    SecretRm {
+        name: String,
+    },
+    StoreSet {
+        target: String,
+        org: Option<String>,
+        opts: StoreOptions,
+    },
+    StoreLs {
+        org: Option<String>,
+    },
+    StoreUnset {
+        target: String,
+        org: Option<String>,
+    },
+    ProjectRm {
+        project: String,
+    },
+    WorkerStop {
+        name: String,
+    },
+    Upgrade {
+        version: String,
+    },
+    Gc {
+        target: Option<String>,
+    },
+    Diagram {
+        ir: Vec<u8>,
+    },
+    Check {
+        ir: Vec<u8>,
+    },
+    Progress {
+        job: JobId,
+    },
+    Retry {
+        job: JobId,
+        only_errors: bool,
+        workers: Option<u32>,
+        filter: Option<String>,
+    },
     Doctor,
     CacheGc,
-    WorkerScale { name: String, count: u32 },
-    ClusterRm { node: String },
+    WorkerScale {
+        name: String,
+        count: u32,
+    },
+    ClusterRm {
+        node: String,
+    },
     ClusterToken,
 }
 
@@ -253,47 +372,26 @@ macro_rules! table {
 }
 
 table! {
-    "Define" "sync";
-    "Append" "append";
-    "Update" "update";
-    "Delete" "delete";
-    "Run" "run";
-    "Wait" "wait";
-    "Sql" "sql";
-    "Get" "get_column";
-    "Open" "open";
-    "Declare" "declare";
-    "DefineWriter" "define_writer";
-    "DefineView" "define_view";
-    "DeleteRecipe" "delete_recipe";
-    "RenameColumn" "rename_column";
-    "Rename" "rename";
-    "Drop" "drop";
-    "Status" "job_status";
-    "Cancel" "cancel";
-    "Pin" "pin";
-    "GetValue" "get_value";
-    "GetBlob" "get_blob";
-    "Logs" "logs";
-    "ActorOpen" "actor_call";
-    "ActorStop" "actor_stop";
-    "TokenCreate" -;
-    "TokenRevoke" -;
-    "SecretSet" -;
-    "SecretRm" -;
-    "StoreSet" -;
-    "StoreLs" -;
-    "StoreUnset" -;
-    "ProjectRm" -;
-    "WorkerStop" -;
-    "Upgrade" -;
-    "Gc" "gc";
-    "Diagram" "diagram";
-    "Progress" "progress";
-    "Retry" -;
-    "Doctor" -;
-    "CacheGc" -;
-    "WorkerScale" -;
-    "ClusterRm" -;
+    "Define" "sync"; "Append" "append";
+    "Update" "update"; "Delete" "delete";
+    "Run" "run"; "Wait" "wait";
+    "Sql" "sql"; "Get" "get_column";
+    "Open" "open"; "Declare" "declare";
+    "DefineWriter" "define_writer"; "DefineView" "define_view";
+    "DeleteRecipe" "delete_recipe"; "RenameColumn" "rename_column";
+    "Rename" "rename"; "Drop" "drop";
+    "Status" "job_status"; "Cancel" "cancel";
+    "Pin" "pin"; "GetValue" "get_value";
+    "GetBlob" "get_blob"; "Logs" "logs";
+    "ActorOpen" "actor_call"; "ActorStop" "actor_stop";
+    "TokenCreate" -; "TokenRevoke" -;
+    "SecretSet" -; "SecretRm" -;
+    "StoreSet" -; "StoreLs" -;
+    "StoreUnset" -; "ProjectRm" -;
+    "WorkerStop" -; "Upgrade" -;
+    "Gc" "gc"; "Diagram" "diagram";
+    "Progress" "progress"; "Retry" -;
+    "Doctor" -; "CacheGc" -;
+    "WorkerScale" -; "ClusterRm" -;
     "ClusterToken" -;
 }

@@ -24,6 +24,7 @@ struct Input {
     ordered: bool,
     columns: Option<BTreeSet<String>>,
     skip: BTreeSet<FileId>,
+    voids: Vec<PosRange>,
 }
 
 fn listed(spec: &InputSpec) -> Option<BTreeSet<String>> {
@@ -39,7 +40,8 @@ fn inputs(drivers: &[Box<dyn Driver>], table: TableId) -> Vec<Input> {
     let specs = drivers.iter().flat_map(|d| fed(d.as_ref()).into_iter().map(|s| (d.skips(s.table), s)));
     for (skip, spec) in specs.collect::<Vec<_>>() {
         let Some(i) = inputs.iter().position(|i| i.table == spec.table).map(|i| &mut inputs[i]) else {
-            inputs.push(Input { table: spec.table, ordered: spec.ordered, columns: listed(&spec), skip });
+            let (table, ordered, columns, voids) = (spec.table, spec.ordered, listed(&spec), vec![]);
+            inputs.push(Input { table, ordered, columns, skip, voids });
             continue;
         };
         i.skip = i.skip.intersection(&skip).copied().collect();
@@ -56,6 +58,9 @@ fn inputs(drivers: &[Box<dyn Driver>], table: TableId) -> Vec<Input> {
             }
         }
     }
+    for i in &mut inputs {
+        i.voids = drivers.iter().flat_map(|d| d.voids(i.table)).collect();
+    }
     inputs
 }
 
@@ -70,7 +75,7 @@ pub(crate) async fn deliver(
         let ext = drivers[i].emits() && drivers[i].writes().unwrap_or(sink.out.0) == ev.table;
         if match (from, sink.internal.1.get(&ev.table)) {
             (None, _) => routed(drivers, drivers[i].as_ref(), ev.table, sink.out.0),
-            (Some(f), Some(&maker)) => f == maker && !ext,
+            (Some(f), Some(makers)) => makers.contains(&f) && !ext,
             (Some(f), None) => member && drivers[f].writes() != Some(ev.table),
         } {
             continue;
@@ -193,7 +198,12 @@ fn committed(
         _ => files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()).map(|f| f.id).collect(),
     };
     let dealt = crate::ranks::dealt(lease);
-    let fragments = fragments.into_iter().filter(|f| !dealt && !i.skip.contains(f)).collect();
+    let voided = |id: FileId| {
+        let f = (!i.voids.is_empty()).then(|| files.iter().find(|f| f.id == id)).flatten();
+        let span = f.and_then(|f| serde_json::from_str::<(Pos, Pos)>(&f.span).ok());
+        span.is_some_and(|(lo, hi)| i.voids.iter().any(|r| r.contains(&lo) && r.contains(&hi)))
+    };
+    let fragments = fragments.into_iter().filter(|&f| !dealt && !i.skip.contains(&f) && !voided(f)).collect();
     let (fragments, gated) = merge::gated(fragments, &files, (gated && first, i.ordered));
     let head = lease.heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
     let queue = Fragments::new(fragments, gated);
@@ -231,11 +241,13 @@ fn committed(
 
 pub(crate) use merge::Rescan;
 
+type Notices = Option<(mpsc::Receiver<Notice>, merge::Watched)>;
+
 pub(crate) fn feed(
     store: Store,
     lease: &Lease,
     drivers: &[Box<dyn Driver>],
-    (live, gated, notices): (mpsc::Receiver<inbox::Tagged>, bool, Option<mpsc::Receiver<Notice>>),
+    (live, gated, notices): (mpsc::Receiver<inbox::Tagged>, bool, Notices),
     dir: &std::path::Path,
 ) -> Result<(Events, (TableId, Queue))> {
     let inputs = inputs(drivers, lease.table);
@@ -262,7 +274,8 @@ pub(crate) fn feed(
         .iter()
         .filter(|i| !own(i.table) && watch_it(i.table))
         .filter_map(|i| Some((i.table, reads(i)?, i.columns.clone())));
-    let watch = notices.map(|n| (merge::Watch::new(store.clone(), lease, watched.collect()), n));
+    let watch =
+        notices.map(|(n, w)| (merge::Watch::new(store.clone(), lease, watched.collect()).watched(w), n));
     let followed: Vec<TableId> = watch.iter().flat_map(|w| w.0.tables()).collect();
     let reads: Vec<_> = inputs
         .iter()

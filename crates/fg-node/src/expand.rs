@@ -1,33 +1,23 @@
 //! 1→N expansion driver (core-model §5).
 
+use crate::batcher::{self, Policy};
+use crate::cell::{ADDR, Column};
+use crate::drivers::under;
+use crate::engine::{Driver, Event, InputSpec, Sink};
+use crate::parents::{Fill, Parent, Parents, Placed};
 pub(crate) use crate::parents::{Out, Spec};
-use crate::{
-    batcher::{self, Policy},
-    cell::ADDR,
-    drivers::under,
-    engine::{Driver, Event, InputSpec, Sink},
-    parents::{Fill, Parent, Parents, Placed},
-    procs::Slots,
-    reuse::Reuse,
-    stamp,
-};
-use fg_model::{
-    Error, Result,
-    formats::Row,
-    ids::{FileId, Key, Pos, PosRange, TableId},
-    wire::{Mark, Msg, ParentRecord, ParentStatus, Round},
-};
-use {
-    futures::future::BoxFuture,
-    std::{
-        collections::{BTreeMap, BTreeSet},
-        sync::Arc,
-    },
-    tokio::{
-        sync::{Semaphore, mpsc},
-        task::{AbortHandle, JoinSet},
-    },
-};
+use crate::procs::Slots;
+use crate::reuse::Reuse;
+use crate::stamp;
+use fg_model::formats::Row;
+use fg_model::ids::{FileId, Key, Pos, PosRange, TableId};
+use fg_model::wire::{Mark, Msg, ParentRecord, ParentStatus, Round};
+use fg_model::{Error, Result};
+use futures::future::BoxFuture;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::{AbortHandle, JoinSet};
 
 const AHEAD: usize = 2;
 
@@ -59,7 +49,7 @@ pub(crate) struct Expand {
     vet: (Vec<PosRange>, bool),
     live: bool,
     ordered: bool,
-    unstored: Vec<crate::cell::Column<'static>>,
+    unstored: Vec<Column<'static>>,
 }
 
 fn check(done: std::result::Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
@@ -105,14 +95,8 @@ impl Expand {
         }
     }
 
-    pub(crate) fn config(
-        mut self,
-        live: bool,
-        ordered: bool,
-        unstored: Vec<crate::cell::Column<'static>>,
-    ) -> Expand {
-        (self.live, self.ordered, self.unstored) = (live, ordered, unstored);
-        self
+    pub(crate) fn config(mut self, live: bool, ordered: bool, unstored: Vec<Column<'static>>) -> Expand {
+        ((self.live, self.ordered, self.unstored) = (live, ordered, unstored), self).1
     }
 
     async fn take(&mut self, (pos, out): (Pos, Out), sink: &mut Sink) -> Result<()> {
@@ -124,10 +108,7 @@ impl Expand {
             return Ok(());
         }
         self.apply((pos, out), sink).await?;
-        if self.ordered {
-            self.release(sink).await?;
-        }
-        Ok(())
+        if self.ordered { self.release(sink).await } else { Ok(()) }
     }
 
     async fn release(&mut self, sink: &mut Sink) -> Result<()> {
@@ -163,9 +144,7 @@ impl Expand {
                     let gone: Vec<u32> =
                         (0..*n).filter(|o| *first + *o as u64 >= from).map(|o| *off + o).collect();
                     *n -= gone.len() as u32;
-                    if !gone.is_empty() {
-                        sink.void(*file, gone);
-                    }
+                    (!gone.is_empty()).then(|| sink.void(*file, gone));
                 }
                 sink.downstream(Msg::Void(vec![PosRange::tail(pos, from as i64)])).await;
             }
@@ -173,19 +152,20 @@ impl Expand {
                 let o = self.open.remove(&pos).expect("open parent");
                 let r = ParentRecord { call_key: o.call, parent: o.at, status: ParentStatus::Done(n) };
                 self.fill.done(r, sink);
-                if self.live {
-                    self.ended.insert(pos, o.chunks);
-                }
+                self.live.then(|| self.ended.insert(pos, o.chunks));
             }
             Out::Failed(records) => {
                 let o = self.open.remove(&pos).expect("open parent");
-                if self.live {
-                    self.ended.insert(pos, o.chunks);
-                }
+                self.live.then(|| self.ended.insert(pos, o.chunks));
                 (self.reuse.failed = true, sink.error(records)).1
             }
         }
         Ok(())
+    }
+
+    async fn settle(&mut self, sink: &mut Sink) -> Result<()> {
+        let doubts = (std::mem::take(&mut self.vet.0), self.vet.1 = false).0;
+        self.void(doubts, sink).await
     }
 
     async fn voided(&mut self, ranges: Vec<PosRange>, sink: &mut Sink) -> Result<()> {
@@ -195,11 +175,6 @@ impl Expand {
         self.void(now, sink).await
     }
 
-    async fn settle(&mut self, sink: &mut Sink) -> Result<()> {
-        let doubts = (std::mem::take(&mut self.vet.0), self.vet.1 = false).0;
-        self.void(doubts, sink).await
-    }
-
     async fn void(&mut self, ranges: Vec<PosRange>, sink: &mut Sink) -> Result<()> {
         if ranges.is_empty() {
             return Ok(());
@@ -207,30 +182,25 @@ impl Expand {
         self.flush(sink).await?;
         let within = |p: &Pos| ranges.iter().any(|r| r.contains(p));
         self.staged.retain(|p, _| !within(p));
-        let (gone_open, kept_open): (BTreeMap<_, _>, _) =
+        let (gone_open, kept): (BTreeMap<_, _>, _) =
             std::mem::take(&mut self.open).into_iter().partition(|e| within(&e.0));
-        self.open = kept_open;
-        let running = |t: &AbortHandle| self.open.values().any(|o| o.task.id() == t.id());
-        let mut chunks: Vec<_> = gone_open
-            .into_values()
-            .flat_map(|o| {
-                if !running(&o.task) {
-                    o.task.abort();
-                }
-                o.chunks
-            })
-            .collect();
-        let (gone, kept): (BTreeMap<_, _>, _) =
+        self.open = kept;
+        let (gone_end, kept): (BTreeMap<_, _>, _) =
             std::mem::take(&mut self.ended).into_iter().partition(|e| within(&e.0));
         self.ended = kept;
-        chunks.extend(gone.into_values().flatten());
-        chunks.iter().filter(|c| c.3 > 0).for_each(|c| sink.void(c.1, (c.2..c.2 + c.3).collect()));
+        for o in gone_open.values() {
+            if !self.open.values().any(|k| k.task.id() == o.task.id()) {
+                o.task.abort();
+            }
+        }
+        for c in gone_open.into_values().flat_map(|o| o.chunks).chain(gone_end.into_values().flatten()) {
+            if c.3 > 0 {
+                sink.void(c.1, (c.2..c.2 + c.3).collect());
+            }
+        }
         crate::drivers::void_stored(sink, self.output, &ranges, |a| self.reuse.gone.insert(a)).await?;
         sink.downstream(Msg::Void(ranges)).await;
-        if self.ordered {
-            self.release(sink).await?;
-        }
-        Ok(())
+        if self.ordered { self.release(sink).await } else { Ok(()) }
     }
 
     async fn launch(&mut self, sink: &mut Sink) -> Result<()> {
@@ -269,11 +239,8 @@ impl Expand {
     async fn flush(&mut self, sink: &mut Sink) -> Result<()> {
         self.since = None;
         for (pos, chunk) in self.fill.flush(sink).await? {
-            if let Some(c) =
-                self.open.get_mut(&pos).map(|o| &mut o.chunks).or_else(|| self.ended.get_mut(&pos))
-            {
-                c.push(chunk);
-            }
+            let at = self.open.get_mut(&pos).map(|o| &mut o.chunks).or_else(|| self.ended.get_mut(&pos));
+            at.into_iter().for_each(|c| c.push(chunk));
         }
         Ok(())
     }
@@ -308,14 +275,12 @@ impl Driver for Expand {
         stamp::leaves(&self.parents.spec.params, &mut leaves);
         let computed: BTreeSet<&str> = self.unstored.iter().map(|c| c.stage.column.as_str()).collect();
         self.unstored.iter().for_each(|c| stamp::leaves(&c.stage.params, &mut leaves));
-        let cols = [ADDR, "_id", "_pos"]
+        let columns = [ADDR, "_id", "_pos"]
             .into_iter()
-            .chain(leaves.into_iter().map(|l| l.0).filter(|n| !computed.contains(n)));
-        vec![InputSpec {
-            table: self.parents.spec.over,
-            ordered: true,
-            columns: cols.map(String::from).collect(),
-        }]
+            .chain(leaves.into_iter().map(|l| l.0).filter(|n| !computed.contains(n)))
+            .map(String::from)
+            .collect();
+        vec![InputSpec { table: self.parents.spec.over, ordered: true, columns }]
     }
 
     fn skips(&self, table: TableId) -> BTreeSet<FileId> {
@@ -381,14 +346,17 @@ impl Driver for Expand {
         })
     }
 
+    fn wake<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.drain(sink, false))
+    }
+
     fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.drain(sink, false).await?;
             if !self.vet.0.is_empty() && std::mem::replace(&mut self.vet.1, true) {
                 self.settle(sink).await?;
             }
-            let due = self.since.is_some_and(|t| t.elapsed() >= sink.tick.period());
-            if due { self.flush(sink).await } else { Ok(()) }
+            if self.since.is_some() { self.flush(sink).await } else { Ok(()) }
         })
     }
 

@@ -271,10 +271,14 @@ impl CallStream {
         }
     }
 
-    pub(crate) fn abandon(self) {
+    pub(crate) fn lose_now(&self) {
         if !self.done.load(Relaxed) {
             self.lost.store(true, Relaxed);
         }
+    }
+
+    pub(crate) fn abandon(self) {
+        self.lose_now();
     }
 
     async fn lose(&self, e: Error) -> Error {

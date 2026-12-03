@@ -9,7 +9,7 @@ use arrow_array::types::{UInt32Type, UInt64Type};
 use arrow_array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array, cast::AsArray};
 use fg_model::Result;
 use fg_model::ids::{FileId, Key, PosRange, TableId};
-use fg_model::wire::Msg;
+use fg_model::wire::{Mark, Msg};
 use futures::{StreamExt, future::BoxFuture};
 use lance::deps::datafusion::arrow::compute::filter_record_batch;
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,11 +73,30 @@ impl ViewDriver {
             }
             Msg::Void(r) if r.is_empty() => vec![],
             Msg::Void(_) if self.incr.as_ref().is_some_and(|i| !i.is_driving(k)) => vec![],
-            Msg::Void(_) if (self.before.is_some() || !self.follow) && arms.is_none() => vec![],
+            Msg::Void(ranges) if (self.before.is_some() || !self.follow) && arms.is_none() => {
+                self.view.void(k, &ranges)?;
+                if let Some(o) = &mut self.ordered {
+                    o.void(&ranges);
+                }
+                vec![]
+            }
             Msg::Void(ranges) => {
                 arms.ok_or_else(|| df("a void of an input the view takes no _pos from needs −1 rows"))?;
                 sink.downstream(Msg::Void(ranges.clone())).await;
                 vec![Msg::Void(ranges)]
+            }
+            Msg::Mark(Mark::End) => vec![],
+            Msg::Mark(Mark::Advanced(pos)) => {
+                self.view.advanced(k, &pos).await?;
+                if self.tables.len() == 1
+                    && self.view.row_local()
+                    && self.before.is_none()
+                    && self.ordered.is_none()
+                {
+                    vec![Msg::Mark(Mark::Advanced(pos))]
+                } else {
+                    vec![]
+                }
             }
             msg => self.view.event(k, msg).await?,
         };
@@ -99,29 +118,42 @@ impl ViewDriver {
 
     async fn emit(&mut self, m: Msg, sink: &mut Sink) -> Result<()> {
         let m = match m {
-            Msg::Rows { batch, file } => match self.store(&batch, sink).await? {
-                Some((file, off, all, plus)) => {
-                    if plus.num_rows() == 0 {
+            Msg::Rows { batch, file } => {
+                let all_one = weights(&batch)?.iter().all(|&w| w == 1);
+                match self.store(&batch, sink).await? {
+                    Some((file, off, all, plus)) => {
+                        if self.before.is_some() {
+                            sink.emit_voids().await?;
+                        }
+                        if plus.num_rows() > 0 {
+                            sink.route(Msg::Rows {
+                                batch: crate::sink::addressed((file, off), &plus)?,
+                                file,
+                            });
+                        } else if all_one {
+                            return Ok(());
+                        }
+                        let edge = if !all_one {
+                            self.stamp(batch, true)?
+                        } else if self.before.is_some() {
+                            crate::sink::addressed((file, off), &weighted(&plus, &vec![1; plus.num_rows()])?)?
+                        } else {
+                            crate::sink::addressed((file, off), &weighted(&all, &vec![1; all.num_rows()])?)?
+                        };
+                        drop(sink.edge().send(Msg::Rows { batch: edge, file }).await);
                         return Ok(());
                     }
-                    sink.route(Msg::Rows { batch: crate::sink::addressed((file, off), &plus)?, file });
-                    if self.before.is_some() {
+                    None if self.before.is_some() => {
                         sink.emit_voids().await?;
+                        if !all_one {
+                            let edge = self.stamp(batch, true)?;
+                            drop(sink.edge().send(Msg::Rows { batch: edge, file }).await);
+                        }
+                        return Ok(());
                     }
-                    let all_one = weights(&batch)?.iter().all(|&w| w == 1);
-                    let edge = if self.before.is_some() {
-                        crate::sink::addressed((file, off), &weighted(&plus, &vec![1; plus.num_rows()])?)?
-                    } else if all_one {
-                        crate::sink::addressed((file, off), &weighted(&all, &vec![1; all.num_rows()])?)?
-                    } else {
-                        self.stamp(batch, true)?
-                    };
-                    drop(sink.edge().send(Msg::Rows { batch: edge, file }).await);
-                    return Ok(());
+                    None => Msg::Rows { batch: if all_one { batch } else { self.stamp(batch, true)? }, file },
                 }
-                None if self.before.is_some() => return Ok(()),
-                None => Msg::Rows { batch, file },
-            },
+            }
             m => m,
         };
         sink.downstream(m).await;
@@ -291,6 +323,9 @@ impl Driver for ViewDriver {
                     self.emit(Msg::Rows { batch, file: FileId(0) }, sink).await?;
                 }
             }
+            if !self.early.is_empty() {
+                return Err(df("duplicate _id without retraction"));
+            }
             if let Some(before) = self.before.take() {
                 before.gone(sink).await?;
                 sink.emit_voids().await?;
@@ -298,6 +333,7 @@ impl Driver for ViewDriver {
             if std::mem::take(&mut self.empty) {
                 sink.rows(&RecordBatch::new_empty(self.view.stored.clone())).await?;
             }
+            sink.downstream(Msg::Mark(Mark::End)).await;
             Ok(())
         })
     }

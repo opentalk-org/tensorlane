@@ -2,26 +2,16 @@
 
 use crate::actor::{Actor, Asks};
 use crate::bucket::{self, Buckets};
-use crate::cell::Cell;
 use crate::chain::{Spec as ChainSpec, Start, Stream as ChainStream};
-use crate::drivers::slots;
 use crate::engine::{Driver, Event, InputSpec, Lease, Node, Sink};
-use crate::publish::Packed;
 use crate::range::{Range, pass::Feeds};
-use crate::ranks::Ranks;
+use crate::{cell::Cell, drivers::slots, feed::merge::Watched, publish::Packed, ranks::Ranks};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
-use fg_logic::{
-    ir::{LeaseIr, Name, Node as IrNode, Param},
-    keys,
-};
-use fg_model::ids::{Key, TableId};
-use fg_model::record::ChainKind;
-use fg_model::rpc::WorkerDef;
-use fg_model::{Error, Result};
+use fg_logic::{ir::LeaseIr, ir::Name, ir::Node as IrNode, ir::Param, keys};
+use fg_model::{Error, Result, ids::Key, ids::TableId, record::ChainKind, rpc::WorkerDef};
 use futures::future::BoxFuture;
-use std::path::Path;
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 pub(crate) async fn actor(
     node: &Node,
@@ -38,17 +28,16 @@ pub(crate) async fn actor(
         let params: Vec<(String, Param)> = params.clone().into_iter().collect();
         let init = crate::stamp::args(&params, &crate::stamp::one_row()?, &[0])?;
         let call_key = keys::cell_key(&op.op_key, &constants.0, &[]);
-        let mut host: Arc<dyn bucket::Host> = Arc::new(calls_on(node, lease, op, (packed, vec![]), 1).await?);
+        let call = (packed, vec![], Default::default());
+        let mut host: Arc<dyn bucket::Host> = Arc::new(calls_on(node, lease, op, call, 1).await?);
         if lease.region.rank.is_some() {
             host = Arc::new(crate::ranks::Once(host, Default::default()));
         }
-        let start = Start { block: lease.blocks.start, ..start(lease, call_key) };
+        let start = Start { block: lease.blocks.start, ..start(lease, call_key, lease.blocks.start) };
         let actor = Actor::new(op.clone(), init, true, host, start);
         let ticket = lease.region.session.clone().unwrap_or_default();
-        let named = match lease.region.rank {
-            Some((r, _)) if r > 0 => format!("{named}@{r}"),
-            _ => named.clone(),
-        };
+        let rank = lease.region.rank.filter(|r| r.0 > 0);
+        let named = rank.map_or_else(|| named.clone(), |r| format!("{named}@{}", r.0));
         return Ok(Some((actor, node.host.actors.open(&named, lease.generation, &ticket))));
     }
     Ok(None)
@@ -58,7 +47,7 @@ pub(crate) async fn build(
     node: &Node,
     lease: &Lease,
     ir: &LeaseIr,
-    (dir, packed): (&Path, &Packed),
+    (dir, packed, watched): (&Path, &Packed, Watched),
 ) -> Result<Vec<Box<dyn Driver>>> {
     let mut drivers: Vec<Box<dyn Driver>> = vec![];
     for mut spec in crate::stages::expansions(lease, ir)? {
@@ -82,7 +71,7 @@ pub(crate) async fn build(
             crate::expand::Expand::new(spec, (slots, in_flight), v, reuse).config(live, ordered, unstored);
         drivers.push(Box::new(d));
     }
-    drivers.extend(chains(node, lease, ir, packed).await?);
+    drivers.extend(chains(node, lease, ir, (packed, watched)).await?);
     drivers.extend(crate::drivers::view(node, lease, ir, dir).await?);
     for writer in crate::writer::writers(lease, ir)? {
         drivers.push(writer.start(node, lease, ir).await?);
@@ -95,11 +84,8 @@ pub(crate) async fn build(
             stage.slots =
                 crate::budget::size(profile, &node.host.limits, node.host.budget)?.processes as usize;
         }
-        let queued = if stage.op.exec.batch.is_none() && stage.op.exec.timeout_ms.is_some() {
-            1
-        } else {
-            crate::batcher::QUEUED as u32
-        };
+        let single = stage.op.exec.batch.is_none() && stage.op.exec.timeout_ms.is_some();
+        let queued = if single { 1 } else { crate::batcher::QUEUED as u32 };
         let slots = slots(node, lease, &stage.op, stage.slots, idx == 0)
             .await?
             .depth(stage.op.exec.concurrency.max(1) * queued)
@@ -112,25 +98,24 @@ pub(crate) async fn build(
     }
     if !columns.is_empty() {
         let rows = lease.state.id_runs.iter().filter(|r| r.table == lease.table).map(|r| (r.file, r.rows));
-        let full = !lease.followers.is_empty()
-            || drivers
-                .iter()
-                .any(|d| d.inputs().iter().any(|i| i.table == lease.table && i.columns.is_empty()));
+        let wide = |d: &dyn Driver| d.inputs().iter().any(|i| i.table == lease.table && i.columns.is_empty());
+        let full = !lease.followers.is_empty() || drivers.iter().any(|d| wide(d.as_ref()));
         drivers.push(Box::new(Cell::new(lease.table, columns, &rows.collect()).full(full)));
     }
-    (!drivers.is_empty())
-        .then_some(drivers)
-        .ok_or_else(|| Error::Invalid("the lease runs no op this node drives".into()))
+    if drivers.is_empty() {
+        return Err(Error::Invalid("the lease runs no op this node drives".into()));
+    }
+    Ok(drivers)
 }
 
 pub(crate) async fn chains(
     node: &Node,
     lease: &Lease,
     ir: &LeaseIr,
-    packed: &Packed,
+    (packed, watched): (&Packed, Watched),
 ) -> Result<Vec<Box<dyn Driver>>> {
     let mut drivers: Vec<Box<dyn Driver>> = vec![];
-    for (spec, call_key, split, writes) in calls(lease, ir)? {
+    for (spec, call_key, split, writes, block) in calls(lease, ir)? {
         let (processes, open) = match split {
             Split::By(_, n) => (n, bucket::P.div_ceil(n)),
             Split::Ranks(_) => (0, 1),
@@ -139,24 +124,21 @@ pub(crate) async fn chains(
         let value = spec.value.is_some();
         let mut hosts: Vec<Arc<dyn bucket::Host>> = vec![];
         for _ in 0..processes {
-            let inputs = bucket::inputs(&spec);
-            hosts.push(Arc::new(calls_on(node, lease, &spec.op, (packed, inputs), open).await?));
+            let call = (packed, bucket::inputs(&spec), watched.clone());
+            hosts.push(Arc::new(calls_on(node, lease, &spec.op, call, open).await?));
         }
         let failed = crate::flight::failed_map(&node.store, lease, &spec.streams).await?;
         let starts = || lease.state.chains.iter().cloned().map(Into::into).collect();
         let driver: Box<dyn Driver> = match split {
-            Split::One => {
-                Box::new(Range::new(spec, hosts[0].clone(), start(lease, call_key)).with_failed(failed))
-            }
+            Split::One => Box::new(
+                Range::new(spec, hosts[0].clone(), start(lease, call_key, block)).with_failed(failed),
+            ),
             Split::By(by, _) => {
                 let lazy = crate::lazy_bucket::LazyBucket::for_stream(&node.store, lease, &spec, &by);
-                Box::new(
-                    Buckets::new(spec, hosts, call_key, &by, lease.blocks.start, starts())
-                        .lazy(lazy)
-                        .with_failed(failed),
-                )
+                let b = Buckets::new(spec, hosts, call_key, &by, block, starts());
+                Box::new(b.lazy(lazy).with_failed(failed))
             }
-            Split::Ranks(n) => ranks(node, lease, spec, call_key, n, packed).await?,
+            Split::Ranks(n) => ranks(node, lease, (spec, call_key, n), (packed, watched.clone())).await?,
         };
         drivers.push(match (writes, value) {
             (None, false) => driver,
@@ -169,10 +151,8 @@ pub(crate) async fn chains(
 async fn ranks(
     node: &Node,
     lease: &Lease,
-    spec: ChainSpec,
-    key: Key,
-    n: u32,
-    packed: &Packed,
+    (spec, key, n): (ChainSpec, Key, u32),
+    (packed, watched): (&Packed, Watched),
 ) -> Result<Box<dyn Driver>> {
     let mine: Vec<u32> = lease.region.rank.map_or_else(|| (0..n).collect(), |r| vec![r.0]);
     if lease.blocks.end - lease.blocks.start < mine.len() as i64 {
@@ -182,16 +162,19 @@ async fn ranks(
     for (i, &r) in mine.iter().enumerate() {
         let mut ranked = lease.clone();
         ranked.region.rank = Some((r, n));
-        let host = Arc::new(calls_on(node, &ranked, &spec.op, (packed, bucket::inputs(&spec)), 1).await?);
+        let call = (packed, bucket::inputs(&spec), watched.clone());
+        let host = Arc::new(calls_on(node, &ranked, &spec.op, call, 1).await?);
         let key = keys::bucket_key(&key, r);
         let stored = lease.state.chains.iter().any(|s| s.call_key == key);
-        let (mut from, value) = (start(lease, key), spec.value.clone().filter(|_| r == 0));
+        let (mut from, value) =
+            (start(lease, key, lease.blocks.start), spec.value.clone().filter(|_| r == 0));
         from.block += if stored { 0 } else { i as i64 };
         here.push((r, Range::new(ChainSpec { value, ..spec.clone() }, host, from)));
     }
-    Ok(match crate::ranks::dealt(lease) {
-        true => Box::new(here.remove(0).1),
-        false => Box::new(Ranks::new(here, lease, n)),
+    Ok(if crate::ranks::dealt(lease) {
+        Box::new(here.remove(0).1)
+    } else {
+        Box::new(Ranks::new(here, lease, n))
     })
 }
 
@@ -214,6 +197,9 @@ impl Driver for Writing {
     fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         self.1.round(sink)
     }
+    fn wake<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        self.1.wake(sink)
+    }
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         self.1.finish(sink)
     }
@@ -225,6 +211,12 @@ impl Driver for Writing {
     }
     fn idle(&self) -> bool {
         self.1.idle()
+    }
+    fn takes(&self) -> bool {
+        self.1.takes()
+    }
+    fn takes_marks(&self) -> bool {
+        self.1.takes_marks()
     }
     fn writes(&self) -> Option<TableId> {
         self.0
@@ -261,13 +253,13 @@ async fn calls_on(
     node: &Node,
     lease: &Lease,
     op: &fg_logic::ir::OpSpec,
-    (packed, inputs): (&Packed, Vec<InputSpec>),
+    (packed, inputs, watched): (&Packed, Vec<InputSpec>, Watched),
     open: u32,
 ) -> Result<crate::upload::Calls> {
     let (store, lease, packed) = (node.store.clone(), Arc::new(lease.clone()), packed.clone());
     let slots = slots(node, &lease, op, 1, true).await?;
     let slots = if open > 1 { slots.depth(open.max(op.exec.concurrency.max(1) * 4)) } else { slots };
-    Ok(crate::upload::Calls { slots, store, lease, packed, inputs })
+    Ok(crate::upload::Calls { slots, store, lease, packed, inputs, watched })
 }
 
 fn count(lease: &Lease, name: &str) -> u32 {
@@ -275,9 +267,9 @@ fn count(lease: &Lease, name: &str) -> u32 {
     lease.env.workers.iter().filter(lists).map(|w| w.count).max().unwrap_or(1).max(1)
 }
 
-pub(crate) fn start(lease: &Lease, call_key: Key) -> Start {
+pub(crate) fn start(lease: &Lease, call_key: Key, block: i64) -> Start {
     let stored = lease.state.chains.iter().find(|s| s.call_key == call_key).cloned().map(Into::into);
-    stored.unwrap_or(Start { call_key, block: lease.blocks.start, ..Default::default() })
+    stored.unwrap_or(Start { call_key, block, ..Default::default() })
 }
 
 #[derive(Debug, PartialEq)]
@@ -287,7 +279,7 @@ pub(crate) enum Split {
     Ranks(u32),
 }
 
-pub(crate) type ChainCall = (ChainSpec, Key, Split, Option<TableId>);
+pub(crate) type ChainCall = (ChainSpec, Key, Split, Option<TableId>, i64);
 
 pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
     let mut calls = vec![];
@@ -306,13 +298,14 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
         let head = |t: &str| lease.heads.iter().find(|h| h.0 == t);
         let table = fg_logic::loops::output_table(&ir.graph, name).filter(|_| value.is_none());
         let writes = table.and_then(head).map(|h| h.1);
+        let ext = |t: &str| tables.len() < 2 || !tables.contains(t);
         let (mut streams, mut others, mut keys) = (vec![], vec![], vec![]);
         for (param, p) in params {
             let Some(s) = stream(lease, param, p).transpose()? else {
                 others.push((param.clone(), p.clone()));
                 continue;
             };
-            if tables.len() < 2 || !tables.contains(s.table.as_str()) {
+            if ext(s.table.as_str()) {
                 keys.push(keys::stream_key(s.id, s.columns.first().map(String::as_str)));
             }
             streams.push(s);
@@ -335,8 +328,8 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
         if ranks {
             (call_key, split) = (keys::group_key(&call_key, n), Split::Ranks(n));
         }
-        let read_version =
-            streams.first().and_then(|s| head(s.table.as_str())).and_then(|h| h.2).unwrap_or(0);
+        let first = streams.iter().find(|s| ext(&s.table)).or(streams.first());
+        let read_version = first.and_then(|s| head(&s.table)).and_then(|h| h.2).unwrap_or(0);
         let kind = match (&split, streams.is_empty()) {
             (Split::Ranks(_), _) => ChainKind::Group,
             (_, false) if tables.len() > 1 => ChainKind::Loop,
@@ -345,13 +338,24 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
         };
         let single = matches!(name, Name::Rows(_)) && !matches!(split, Split::By(..)) && writes.is_some();
         let rows = name.table().filter(|_| single).map(String::from);
-        let (op, value, retries) = (op.clone(), value.cloned().or(rows), op.exec.retries);
+        let (op, value, retries) = (op.clone(), value.cloned().or(rows), op.exec.retries.saturating_sub(1));
         let refresh = lease.options.refresh.contains(&op.op_key);
+        let writer =
+            |s: &str, t: &str| ir.graph.nodes.get(&Name::Writer { table: t.into(), source: s.into() });
+        let rank = match (name, table) {
+            (Name::Rows(s), Some(t)) => match writer(s, t) {
+                Some(IrNode::Writer { rank: Some(r), .. }) => Some(*r),
+                _ => None,
+            },
+            _ => None,
+        };
+        let spec = ChainSpec { op, kind, streams, args, read_version, value, key, retries, refresh };
         calls.push((
-            ChainSpec { op, kind, streams, args, read_version, value, key, retries, refresh },
+            spec,
             call_key,
             split,
             writes,
+            rank.unwrap_or(lease.blocks.start).max(lease.blocks.start),
         ));
     }
     Ok(calls)
@@ -361,12 +365,13 @@ pub(crate) fn open_secrets(graph: &mut fg_logic::ir::GraphSpec, values: &[(Strin
     fn open(p: &mut Param, values: &[(String, String)]) -> Result<()> {
         match p {
             Param::Secret(name) => {
+                let err = || {
+                    Error::Invalid(format!(
+                        "secret {name:?} is not set, or does not open with this cluster's key"
+                    ))
+                };
                 let value =
-                    values.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str()).ok_or_else(|| {
-                        Error::Invalid(format!(
-                            "secret {name:?} is not set, or does not open with this cluster's key"
-                        ))
-                    })?;
+                    values.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str()).ok_or_else(err)?;
                 let hash = Key::derive(fg_model::ids::Domain::Cell, &[b"secret", name.as_bytes()]);
                 *p = Param::Constant { hash, value: secret_constant(name, value)? };
             }
@@ -389,9 +394,11 @@ pub(crate) fn open_secrets(graph: &mut fg_logic::ir::GraphSpec, values: &[(Strin
 }
 
 fn secret_constant(name: &str, value: &str) -> Result<String> {
-    let meta = [(crate::records::SECRET.to_owned(), name.to_owned())].into();
+    let (meta, col) = (
+        [(crate::records::SECRET.to_owned(), name.to_owned())].into(),
+        Arc::new(arrow_array::StringArray::from(vec![value])) as arrow_array::ArrayRef,
+    );
     let field = arrow_schema::Field::new("value", arrow_schema::DataType::Utf8, true).with_metadata(meta);
-    let column: arrow_array::ArrayRef = Arc::new(arrow_array::StringArray::from(vec![value]));
-    let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![column])?;
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![col])?;
     Ok(crate::records::ipc(&batch)?.iter().map(|b| format!("{b:02x}")).collect())
 }

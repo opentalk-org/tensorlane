@@ -44,19 +44,9 @@ impl Buckets {
         starts: Vec<Start>,
     ) -> Buckets {
         let starts = starts.into_iter().map(|s| (s.call_key, s)).collect();
-        let (spec, by, ranges) = (Spec { kind: ChainKind::Bucket, ..spec }, by.to_owned(), BTreeMap::new());
-        Buckets {
-            spec,
-            hosts,
-            call_key,
-            by,
-            block,
-            starts,
-            ranges,
-            wake: None,
-            lazy: None,
-            failed_cells: Default::default(),
-        }
+        let (spec, by) = (Spec { kind: ChainKind::Bucket, ..spec }, by.to_owned());
+        let (ranges, wake, lazy, failed_cells) = Default::default();
+        Buckets { spec, hosts, call_key, by, block, starts, ranges, wake, lazy, failed_cells }
     }
 
     pub(crate) fn lazy(mut self, lazy: Option<crate::lazy_bucket::LazyBucket>) -> Buckets {
@@ -73,18 +63,22 @@ impl Buckets {
             let start = self.starts.remove(&call_key).unwrap_or(fresh);
             let host = self.hosts[b as usize % self.hosts.len()].clone();
             let mut r = Range::new(self.spec.clone(), host, start).with_failed(self.failed_cells.clone());
-            (r.chain.bucket, r.wake) = (Some(b), self.wake.clone());
+            (r.chain.bucket, r.by, r.wake) = (Some(b), Some(self.by.clone()), self.wake.clone());
             r
         })
+    }
+
+    fn open_stored(&mut self) {
+        let stored = |b: &u32| self.starts.contains_key(&bucket_key(&self.call_key, *b));
+        for b in (0..P).filter(stored).collect::<Vec<_>>() {
+            self.range(b);
+        }
     }
 
     /// Routes rows to their buckets in table order; an end reaches every started and stored bucket.
     pub async fn feed(&mut self, ev: Event, sink: &mut dyn Sink) -> Result<()> {
         let Event::Rows { input, batch, file } = ev else {
-            let stored = |b: &u32| self.starts.contains_key(&bucket_key(&self.call_key, *b));
-            for b in (0..P).filter(stored).collect::<Vec<_>>() {
-                self.range(b);
-            }
+            self.open_stored();
             for r in self.ranges.values_mut() {
                 r.feed(ev.clone(), sink).await?;
             }
@@ -134,17 +128,14 @@ impl Driver for Buckets {
     fn event<'a>(&'a mut self, ev: engine::Event, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
         if self.lazy.is_some() {
             return Box::pin(async move {
-                let Some((dirty, live_files, batches)) =
-                    self.lazy.as_mut().expect("lazy").step(ev.msg).await?
-                else {
-                    return Ok(());
-                };
+                let lazy = self.lazy.as_mut().expect("lazy");
+                let Some((dirty, live_files, batches)) = lazy.step(ev.msg).await? else { return Ok(()) };
                 self.lazy = None;
                 if !live_files.is_empty() {
                     sink.read(&live_files);
                 }
-                for &b in &dirty {
-                    if let Some(s) = self.starts.get_mut(&bucket_key(&self.call_key, b)) {
+                for b in &dirty {
+                    if let Some(s) = self.starts.get_mut(&bucket_key(&self.call_key, *b)) {
                         s.from = 0;
                     }
                 }
@@ -158,9 +149,21 @@ impl Driver for Buckets {
                 Ok(())
             });
         }
-        match event(&self.spec, ev) {
-            Some(ev) => Box::pin(self.feed(ev, sink)),
-            None => Box::pin(std::future::ready(Ok(()))),
+        let input = self.spec.streams.iter().position(|s| s.id == ev.table);
+        match (&ev.msg, input, event(&self.spec, ev.clone())) {
+            (Msg::Void(_) | Msg::Mark(Mark::Advanced(_)), Some(i), _) => Box::pin(async move {
+                let adv = matches!(ev.msg, Msg::Mark(Mark::Advanced(_)));
+                (!adv).then(|| self.open_stored());
+                for r in self.ranges.values_mut() {
+                    r.edge(i as u32, ev.msg.clone())?;
+                    if adv {
+                        r.rewind(sink).await?;
+                    }
+                }
+                Ok(())
+            }),
+            (.., Some(ev)) => Box::pin(self.feed(ev, sink)),
+            _ => Box::pin(std::future::ready(Ok(()))),
         }
     }
     fn round<'a>(&'a mut self, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
@@ -177,6 +180,9 @@ impl Driver for Buckets {
     }
     fn stealable(&self) -> bool {
         false
+    }
+    fn takes_marks(&self) -> bool {
+        true
     }
     fn takes(&self) -> bool {
         self.ranges.values().all(Range::takes)
@@ -207,6 +213,7 @@ pub(crate) trait Host: Send + Sync {
 pub(crate) trait Reply: Send + Sync {
     fn send(&self, m: Msg) -> BoxFuture<'_, Result<()>>;
     fn recv(&self) -> BoxFuture<'_, Result<Option<Msg>>>;
+    fn abandon(&self) {}
     fn broken(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::pending())
     }
@@ -271,10 +278,8 @@ impl Sink for engine::Sink {
 }
 
 pub(crate) fn inputs(spec: &Spec) -> Vec<InputSpec> {
-    spec.streams
-        .iter()
-        .map(|s| InputSpec { table: s.id, ordered: true, columns: s.columns.clone() })
-        .collect()
+    let one = |s: &Stream| InputSpec { table: s.id, ordered: true, columns: s.columns.clone() };
+    spec.streams.iter().map(one).collect()
 }
 
 pub(crate) fn event(spec: &Spec, ev: engine::Event) -> Option<Event> {
@@ -293,9 +298,11 @@ impl Driver for Range {
     fn event<'a>(&'a mut self, ev: engine::Event, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
         let input = self.spec.streams.iter().position(|s| s.id == ev.table);
         match (&ev.msg, input, event(&self.spec, ev.clone())) {
-            (Msg::Void(_) | Msg::Mark(Mark::Advanced(_)), Some(i), _) => {
-                Box::pin(std::future::ready(self.edge(i as u32, ev.msg)))
-            }
+            (Msg::Void(_) | Msg::Mark(Mark::Advanced(_)), Some(i), _) => Box::pin(async move {
+                let adv = matches!(ev.msg, Msg::Mark(Mark::Advanced(_)));
+                self.edge(i as u32, ev.msg)?;
+                if adv { self.rewind(sink).await } else { Ok(()) }
+            }),
             (.., Some(ev)) => Box::pin(self.feed(ev, sink)),
             _ => Box::pin(std::future::ready(Ok(()))),
         }

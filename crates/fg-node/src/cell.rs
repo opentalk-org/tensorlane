@@ -30,6 +30,7 @@ struct Out {
     errors: Vec<RecordBatch>,
     calls: Vec<RecordBatch>,
     routed: Vec<Msg>,
+    wake: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct Shared {
@@ -39,7 +40,11 @@ struct Shared {
 
 impl Shared {
     fn routed(&self, msg: Msg) {
-        self.out.lock().unwrap().routed.push(msg);
+        let mut out = self.out.lock().unwrap();
+        out.routed.push(msg);
+        if let Some(w) = &out.wake {
+            w.notify_one();
+        }
     }
 
     async fn compute(
@@ -215,7 +220,7 @@ impl Cell {
         let (flushed, errors, calls, routed) = {
             let shared = self.shared();
             let mut out = shared.out.lock().unwrap();
-            let Out { writers, flushed, errors, calls, routed } = &mut *out;
+            let Out { writers, flushed, errors, calls, routed, .. } = &mut *out;
             if all {
                 for (w, col) in writers.iter_mut().zip(&shared.columns) {
                     let runs = w.as_mut().map(Writer::round).transpose()?.into_iter().flatten();
@@ -257,7 +262,8 @@ impl Driver for Cell {
 
     fn skips(&self, table: TableId) -> BTreeSet<FileId> {
         let (shared, mut all) = (self.shared(), None::<BTreeSet<FileId>>);
-        for c in shared.columns.iter().filter(|_| table == self.table) {
+        let stored = |c: &&Column| table == self.table && matches!(c.stage.store, ir::Store::Stored);
+        for c in shared.columns.iter().filter(stored) {
             let covered = if c.sliced.is_empty() { c.covered.clone() } else { BTreeSet::new() };
             all = Some(all.map_or(covered.clone(), |a| a.intersection(&covered).copied().collect()));
         }
@@ -339,6 +345,11 @@ impl Driver for Cell {
     }
 
     fn advances(&self) -> bool {
+        true
+    }
+
+    fn wake_on(&mut self, wake: Arc<tokio::sync::Notify>) -> bool {
+        self.shared().out.lock().unwrap().wake = Some(wake);
         true
     }
 

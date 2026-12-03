@@ -186,10 +186,33 @@ class Result:
         return self.to_arrow().to_pylist()
 
 
-def worker_defs(workers: dict) -> list[dict]:
-    def entry(o) -> dict:
-        if getattr(o, "_fg_graph", False):
-            return {"op": o.__qualname__, "graph": o.__qualname__}
-        return {"op": o.name if isinstance(o, Op) else o, "graph": None}
+def worker_defs(workers: dict, graph: bytes | None = None) -> list[dict]:
+    by_graph: dict[str, list[str]] = {}
+    if graph is not None:
+        g = json.loads(graph)
+        ops = {}
+        for name, body in g.get("nodes", ()):
+            for kind in ("Column", "Rows", "Value", "Actor"):
+                if kind in body:
+                    ops[json.dumps(name, sort_keys=True)] = body[kind]["op"]["name"]
+                    break
+        for gname, members in g.get("groups", ()):
+            seen = by_graph.setdefault(gname.rpartition("#")[0], [])
+            for m in members:
+                if (op := ops.get(json.dumps(m, sort_keys=True))) is not None and op not in seen:
+                    seen.append(op)
 
-    return [{"name": n, **w, "ops": list(map(entry, w["ops"]))} for n, w in workers.items()]
+    def entries(w_ops) -> list[dict]:
+        out = []
+        for o in w_ops:
+            if getattr(o, "_fg_graph", False):
+                qual = o.__qualname__
+                if members := by_graph.get(qual):
+                    out.extend({"op": op, "graph": qual} for op in members)
+                elif graph is None:
+                    out.append({"op": qual, "graph": qual})
+            else:
+                out.append({"op": o.name if isinstance(o, Op) else o, "graph": None})
+        return out
+
+    return [{"name": n, **w, "ops": entries(w["ops"])} for n, w in workers.items()]

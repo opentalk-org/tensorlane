@@ -12,8 +12,6 @@ use fg_model::{
     fleet::{Chain, LinkRow, Op},
     formats::Loc,
     ids::{JobId, Key, Pos, RowAddr, TableId},
-};
-use fg_model::{
     lease::{ChainStart, Lease},
     part::{ChainRecord, Expanded, LinkRecord},
     record::{ChainKind, ChainStatus, Coverage, JobState, Query, Time},
@@ -21,6 +19,14 @@ use fg_model::{
 };
 use fg_store::catalog::Catalog;
 use std::collections::{BTreeMap, BTreeSet};
+
+type Stale = (TableId, ChainRecord, Vec<Loc>);
+
+fn stale_rec(c: &Chain, rows: Vec<Loc>) -> Stale {
+    let (call_key, op_key, block, kind, status, seed) =
+        (c.call_key, c.op_key, c.block, c.kind, c.status, c.seed as u64);
+    (c.table_id, ChainRecord { call_key, op_key, block, kind, status, links: 0, seed }, rows)
+}
 
 /// Populates `lease.state.{stale, chains, view_since}` for a new lease of `names`.
 pub(crate) async fn fill(
@@ -31,7 +37,9 @@ pub(crate) async fn fill(
     op_keys: &[Key],
 ) -> Result<()> {
     lease.state.stale = stale(s, lease, op_keys).await?;
-    lease.state.chains = starts(s, lease, op_keys).await?;
+    let (chains, reset) = starts_in(s, lease, op_keys).await?;
+    lease.state.chains = chains;
+    lease.state.stale.extend(reset);
     if let [n @ Name::View(v)] = names
         && let Some(Node::View { sql, params }) = plan.graph.nodes.get(n)
     {
@@ -61,11 +69,7 @@ pub(crate) async fn fill(
 }
 
 /// Stored chains `lease`'s tables hold under superseded/unkept keys (replaced in rank 0).
-pub(crate) async fn stale(
-    s: &Shared,
-    lease: &Lease,
-    op_keys: &[Key],
-) -> Result<Vec<(TableId, ChainRecord, Vec<Loc>)>> {
+pub(crate) async fn stale(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result<Vec<Stale>> {
     let writes = crate::facts::writes(lease);
     let ids = writes.iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(", ");
     if op_keys.is_empty() || lease.region.rank.is_some_and(|r| r.0 > 0) {
@@ -100,15 +104,17 @@ pub(crate) async fn stale(
                 serde_json::from_str(&l.rows).map_err(|e| Error::Corrupt(format!("links row: {e}")))?;
             rows.extend(loc);
         }
-        let (call_key, op_key, block, kind, status, seed) =
-            (c.call_key, c.op_key, c.block, c.kind, c.status, c.seed as u64);
-        out.push((c.table_id, ChainRecord { call_key, op_key, block, kind, status, links: 0, seed }, rows));
+        out.push(stale_rec(&c, rows));
     }
     Ok(out)
 }
 
 /// Where `lease` starts its non-stale stored chains of `op_keys`.
 pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result<Vec<ChainStart>> {
+    Ok(starts_in(s, lease, op_keys).await?.0)
+}
+
+async fn starts_in(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result<(Vec<ChainStart>, Vec<Stale>)> {
     let ids = crate::facts::writes(lease).iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(", ");
     let by_t =
         |filter, order: &str| Query { filter: Some(filter), order: Some(order.into()), ..Query::default() };
@@ -120,13 +126,13 @@ pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result
     };
     let chains: Vec<_> = chains.into_iter().filter(ours).collect();
     if chains.is_empty() {
-        return Ok(vec![]);
+        return Ok((vec![], vec![]));
     }
     let of_t = format!("call_key IN (SELECT call_key FROM chains WHERE table_id IN ({ids}))");
     let mut links = s.catalog.rows::<LinkRow>(by_t(of_t, "call_key, k")).await?;
-    let Work::Graph(ir) = &lease.work else { return Ok(vec![]) };
+    let Work::Graph(ir) = &lease.work else { return Ok((vec![], vec![])) };
     let ir = LeaseIr::decode(ir)?;
-    let mut out = vec![];
+    let (mut items, mut loop_reset) = (vec![], false);
     for c in chains {
         let split = links.partition_point(|l| l.call_key <= c.call_key);
         let mine: Vec<LinkRecord> = links
@@ -136,11 +142,8 @@ pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result
             .collect::<Result<_>>()?;
         let (read, in_names) = (mine.last().map_or(0, |l| l.read_version), streams(&ir, lease, c.op_key));
         let is_live = |name: &String| {
-            lease
-                .heads
-                .iter()
-                .find(|h| &h.0 == name)
-                .is_some_and(|h| lease.inputs.iter().any(|i| i.table == h.1))
+            let edge = |h: &(_, TableId, _)| lease.inputs.iter().any(|i| i.table == h.1);
+            lease.heads.iter().find(|h| &h.0 == name).is_some_and(edge)
                 || ir.run.iter().any(|n| fg_logic::loops::output_table(&ir.graph, n) == Some(name.as_str()))
         };
         let ch = match c.kind {
@@ -156,16 +159,27 @@ pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result
                 Decision::Hit | Decision::Covered => mine.len() as u64,
             },
         };
-        if c.kind != ChainKind::Loop
-            && c.status == ChainStatus::Returned
+        if c.kind == ChainKind::Loop {
+            let changed =
+                !mine.is_empty() && (from < mine.len() as u64 || ch.as_ref().is_none_or(|v| !v.is_empty()));
+            loop_reset |= refresh || changed;
+        } else if c.status == ChainStatus::Returned
             && in_names.iter().any(is_live)
             && from == mine.len() as u64
         {
             from = 0;
         }
-        out.push(ChainStart { call_key: c.call_key, block: c.block, from, links: mine });
+        let (call_key, block) = (c.call_key, c.block);
+        items.push((c, ChainStart { call_key, block, from, links: mine }));
     }
-    Ok(out)
+    let (mut out, mut reset) = (vec![], vec![]);
+    for (c, cs) in items {
+        match loop_reset && c.kind == ChainKind::Loop {
+            true => reset.push(stale_rec(&c, cs.links.into_iter().flat_map(|l| l.rows).collect())),
+            false => out.push(cs),
+        }
+    }
+    Ok((out, reset))
 }
 
 fn streams(ir: &LeaseIr, lease: &Lease, op_key: Key) -> Vec<String> {
@@ -173,11 +187,8 @@ fn streams(ir: &LeaseIr, lease: &Lease, op_key: Key) -> Vec<String> {
     let ours = |n: &&Name| {
         crate::options::op_of(&ir.graph, n).is_some_and(|o| o.op_key == op_key || keeps(&o.op_key))
     };
-    ir.run
-        .iter()
-        .find(ours)
-        .and_then(|n| ir.graph.nodes.get(n))
-        .map_or(vec![], |n| n.streams().into_iter().map(String::from).collect())
+    let found = ir.run.iter().find(ours).and_then(|n| ir.graph.nodes.get(n));
+    found.map_or(vec![], |n| n.streams().into_iter().map(String::from).collect())
 }
 
 async fn changes(
@@ -189,11 +200,12 @@ async fn changes(
     let rows = ir.run.iter().filter(|n| !matches!(n, Name::Column { .. } | Name::Value(_)));
     let (own, mut out): (Vec<&str>, _) =
         (rows.filter_map(|n| fg_logic::loops::output_table(&ir.graph, n)).collect(), vec![]);
+    let first = tables.iter().position(|n| !own.contains(&n.as_str()));
     for (i, name) in tables.iter().enumerate().filter(|(_, n)| !own.contains(&n.as_str())) {
         let Some(&(_, t, now)) = lease.heads.iter().find(|h| &h.0 == name) else { return Ok(None) };
         let now = match (now, i) {
             (Some(now), _) if now == read => continue,
-            (Some(now), 0) => now,
+            (Some(now), _) if Some(i) == first => now,
             _ => return Ok(None),
         };
         let versions = s.catalog.versions(t).await?;
@@ -242,16 +254,12 @@ pub(crate) async fn expanded(catalog: &Catalog, done: &[(JobId, &Expanded)]) -> 
     Ok(out)
 }
 
-async fn view_last(
-    catalog: &Catalog,
-    t: TableId,
-    (sql, params): (&str, &str),
-) -> Result<Option<(JobId, Time)>> {
+async fn view_last(cat: &Catalog, t: TableId, (sql, params): (&str, &str)) -> Result<Option<(JobId, Time)>> {
     let def =
         serde_json::to_string(&fg_store::classify::StoredView { sql: sql.into(), params: params.into() });
-    let Some(job) = catalog.versions(t).await?.pop().and_then(|v| v.job) else { return Ok(None) };
-    let started = catalog.job(job).await?.and_then(|j| j.started);
-    let same = catalog.table_row(t).await.ok().and_then(|r| r.definition) == def.ok();
+    let Some(job) = cat.versions(t).await?.pop().and_then(|v| v.job) else { return Ok(None) };
+    let started = cat.job(job).await?.and_then(|j| j.started);
+    let same = cat.table_row(t).await.ok().and_then(|r| r.definition) == def.ok();
     Ok(started.filter(|_| same).map(|s| (job, s)))
 }
 
@@ -309,10 +317,8 @@ pub(crate) async fn by_since(
         return Ok(vec![]);
     }
     let Some(job_id) = chains.iter().map(|c| c.job).max() else { return Ok(vec![]) };
-    let Some(job) = catalog.job(job_id).await?.filter(|j| j.status == JobState::Succeeded) else {
-        return Ok(vec![]);
-    };
-    let Some(started) = job.started else { return Ok(vec![]) };
+    let job = catalog.job(job_id).await?.filter(|j| j.status == JobState::Succeeded);
+    let Some(started) = job.and_then(|j| j.started) else { return Ok(vec![]) };
     if limit(catalog, job_id).await? != lim
         || catalog.versions(t).await?.iter().any(|v| v.committed >= started && v.job.is_none())
     {
@@ -366,8 +372,7 @@ pub(crate) async fn returned(
             return Ok(false);
         }
     }
-    let jobs: BTreeSet<_> = chains.iter().map(|c| c.job).collect();
-    for job in jobs {
+    for job in chains.iter().map(|c| c.job).collect::<BTreeSet<_>>() {
         if limit(catalog, job).await? != lim {
             return Ok(false);
         }

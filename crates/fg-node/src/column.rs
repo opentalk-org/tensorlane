@@ -158,7 +158,7 @@ impl<'a> Column<'a> {
                             args = stamp::seeded(args, picked.iter().map(|r| keys[*r])).map_err(lost)?;
                         }
                         let call = stamp::call(&st.op, key, args, &st.params);
-                        let at = (self.policy.timeout.map(|t| t * picked.len() as u32), turn, &mut opened);
+                        let at = (self.policy.timeout, turn, &mut opened);
                         let (mut answered, mut typed, mut raised) = (0, None, vec![]);
                         let mut seen = |m: &fg_model::wire::Msg| match (m, &run) {
                             (fg_model::wire::Msg::Gave(k), Some(r)) => drop(r.gave(*k as usize)),

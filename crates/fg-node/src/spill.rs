@@ -354,7 +354,7 @@ fn key_at(column: &dyn Array, i: usize) -> Result<Key> {
     Ok(Key(column.value(i).try_into().map_err(|_| df("__fg_k width"))?))
 }
 
-fn by_name(schema: &SchemaRef, rows: &RecordBatch) -> Result<RecordBatch> {
+pub(crate) fn by_name(schema: &SchemaRef, rows: &RecordBatch) -> Result<RecordBatch> {
     let column = |f: &arrow_schema::FieldRef| {
         let c =
             rows.column_by_name(f.name()).ok_or_else(|| df("rows of another schema in a join's state"))?;

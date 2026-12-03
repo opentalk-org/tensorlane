@@ -21,7 +21,7 @@ pub(crate) use crate::reuse::Probe;
 pub(crate) struct Sink {
     pub(crate) store: Store,
     pub(crate) publisher: Publisher,
-    pub(crate) internal: (BTreeSet<TableId>, BTreeMap<TableId, usize>),
+    pub(crate) internal: (BTreeSet<TableId>, BTreeMap<TableId, Vec<usize>>),
     pub(crate) routed: VecDeque<Event>,
     pub(crate) out: (TableId, mpsc::Sender<Msg>),
     pub(crate) edges: Vec<(TableId, mpsc::Sender<Msg>)>,
@@ -243,7 +243,7 @@ impl Sink {
     }
 
     pub(crate) fn error(&mut self, batch: RecordBatch) {
-        self.publisher.fail(batch)
+        self.record(fg_store::system::ERRORS, batch)
     }
 
     pub(crate) fn call(&mut self, batch: RecordBatch) {
@@ -258,11 +258,10 @@ impl Sink {
 
     fn record(&mut self, dataset: &str, batch: RecordBatch) {
         let ours = |p: &Publisher| p.errors_to.is_some_and(|e| e.0 == dataset);
-        match ours(&self.publisher) {
-            true => self.publisher.fail(batch),
-            false => {
-                self.publisher.siblings.iter_mut().filter(|p| ours(p)).for_each(|p| p.fail(batch.clone()))
-            }
+        if let Some(p) = self.publisher.siblings.iter_mut().find(|p| ours(p)) {
+            p.fail(batch);
+        } else if ours(&self.publisher) || dataset == fg_store::system::ERRORS {
+            self.publisher.fail(batch);
         }
     }
 

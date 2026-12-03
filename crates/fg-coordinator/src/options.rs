@@ -1,27 +1,19 @@
 //! Run options (`keep=`, `LeaseOptions`, `stored_recipes`), unchanged detection, and claim reuse.
 
-use {
-    crate::jobs::{ControlError, Target},
-    arrow_array::cast::AsArray,
-    fg_logic::{
-        ir::{GraphSpec, Name, Node, OpSpec},
-        keys,
-    },
-    fg_model::{
-        Error, Result,
-        ids::{FileId, JobId, Key, TableId},
-        lease::LeaseOptions,
-        record::{Coverage, File, Recipe, TableKind},
-        rpc::{RunOptions, Slice, SliceRows, Submit},
-    },
-    fg_store::{catalog::Catalog, objstore::Store},
-    futures::future::BoxFuture,
-    lance::deps::datafusion::arrow::compute::cast,
-    std::{
-        collections::{BTreeMap, BTreeSet},
-        sync::Weak,
-    },
-};
+use crate::jobs::{ControlError, Target};
+use arrow_array::cast::AsArray;
+use fg_logic::ir::{GraphSpec, Name, Node, OpSpec, Param, Target as IrTarget};
+use fg_logic::keys;
+use fg_model::ids::{FileId, JobId, Key, TableId};
+use fg_model::lease::LeaseOptions;
+use fg_model::record::{Coverage, File, Recipe, TableKind};
+use fg_model::rpc::{RunOptions, Slice, SliceRows, Submit};
+use fg_model::{Error, Result};
+use fg_store::{catalog::Catalog, objstore::Store};
+use futures::future::BoxFuture;
+use lance::deps::datafusion::arrow::compute::cast;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Weak;
 
 pub(crate) async fn lease_options(
     (store, catalog, t, run): (&Store, &Catalog, TableId, &RunOptions),
@@ -31,9 +23,7 @@ pub(crate) async fn lease_options(
     let slice = slices(store, catalog, &run.slices, graph, names).await?;
     let refresh = names
         .iter()
-        .filter_map(|n| op_of(graph, n))
-        .filter(|op| run.refresh.contains(&op.name))
-        .map(|op| op.op_key)
+        .filter_map(|n| op_of(graph, n).filter(|o| run.refresh.contains(&o.name)).map(|o| o.op_key))
         .collect();
     let table = catalog.table_row(t).await.ok();
     let disk_cache = table.as_ref().is_some_and(|x| x.disk_cache);
@@ -125,11 +115,8 @@ pub(crate) async fn unchanged(
             (Name::Rows(_), Some(node @ Node::Rows { op, over: None, by: None, .. })) => {
                 let own = |n| fg_logic::loops::output_table(graph, n);
                 let loop_ts: Vec<&str> = names.iter().filter_map(own).collect();
-                let outside: Vec<_> = node
-                    .streams()
-                    .into_iter()
-                    .filter(|s| loop_ts.len() < 2 || !loop_ts.contains(s))
-                    .collect();
+                let out_of = |s: &&str| loop_ts.len() < 2 || !loop_ts.contains(s);
+                let outside: Vec<_> = node.streams().into_iter().filter(out_of).collect();
                 let at = catalog.table_id(own(name).unwrap_or_default()).await?.unwrap_or(t);
                 let mut done = false;
                 for k in std::iter::once(op.op_key).chain(catalog.keeps(op.op_key).await?) {
@@ -247,13 +234,12 @@ pub(crate) fn refreshes(graph: &GraphSpec, names: &[Name], run: &RunOptions) -> 
 }
 
 pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result<Option<Submit>> {
-    use fg_logic::ir::{Param, Target};
     let mut graph = GraphSpec::decode(&submit.ir)?;
     let mut missing = vec![];
     for target in &graph.targets {
         match target {
-            Target::Column { table, column } => missing.push((table.clone(), column.clone(), true)),
-            Target::Table(table) => {
+            IrTarget::Column { table, column } => missing.push((table.clone(), column.clone(), true)),
+            IrTarget::Table(table) => {
                 let Some(t) = catalog.table_id(table).await? else { continue };
                 missing.extend(
                     catalog.recipes(t).await?.into_iter().map(|r| (table.clone(), r.column_name, false)),
@@ -278,10 +264,10 @@ pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result
         let job = recipes.into_iter().find(|r| r.column_name == column).and_then(|r| r.job);
         let job = if let Some(j) = job { catalog.job(j).await? } else { None };
         let ir = job.as_ref().and_then(|j| j.ir.as_deref()).unwrap_or_default();
-        let saved = (!ir.is_empty()).then(|| GraphSpec::decode(ir.as_bytes())).transpose()?;
-        let mut saved = saved.map(|g| g.nodes).unwrap_or_default();
+        let mut saved =
+            (!ir.is_empty()).then(|| GraphSpec::decode(ir.as_bytes())).transpose()?.unwrap_or_default();
         let name = Name::Column { table: table.clone(), column: column.clone() };
-        let (Some(job), Some(node)) = (job, saved.remove(&name)) else {
+        let (Some(job), Some(node)) = (job, saved.nodes.remove(&name)) else {
             if named {
                 return Err(Error::Invalid(format!("column {table}.{column} has no recipe to run")));
             }
@@ -291,18 +277,26 @@ pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result
             if !named {
                 continue;
             }
-            let id = job.id;
             return Err(Error::Invalid(format!(
-                "column {table}.{column} runs the code of {id}; define its op here to run it with this code"
+                "column {table}.{column} runs the code of {}; define its op here to run it with this code",
+                job.id
             )));
         }
-        let mut todo = vec![(node, name)];
+        let (mut todo, mut added) = (vec![(node, name)], vec![]);
         while let Some((node, name)) = todo.pop() {
-            for Param::Column { column: c, .. } in node.leaves() {
-                let n = Name::Column { table: table.clone(), column: c.clone() };
-                todo.extend(c.starts_with('_').then(|| saved.remove(&n)).flatten().map(|p| (p, n)));
+            for leaf in node.leaves() {
+                if let Param::Column { column: c, .. } = leaf {
+                    let n = Name::Column { table: table.clone(), column: c.clone() };
+                    todo.extend(c.starts_with('_').then(|| saved.nodes.remove(&n)).flatten().map(|p| (p, n)));
+                }
             }
+            added.push(name.clone());
             graph.nodes.entry(name).or_insert(node);
+        }
+        for (g, members) in saved.groups {
+            for n in added.iter().filter(|n| members.contains(n)) {
+                graph.groups.entry(g.clone()).or_default().insert(n.clone());
+            }
         }
     }
     (filled.ir, filled.meta.bundle) = (graph.encode(), bundle.flatten());
@@ -315,11 +309,9 @@ impl crate::Shared {
         plan: &crate::facts::Plan,
         targets: &[Target],
     ) -> Result<Vec<(TableId, u64)>> {
-        let heads: Vec<(TableId, u64)> = targets
-            .iter()
-            .filter(|x| plan.graph.targets.contains(&fg_logic::ir::Target::Table(x.table.clone())))
-            .filter_map(|x| plan.heads.get(&x.table).and_then(|h| Some((h.0, h.1?))))
-            .collect();
+        let wanted = |x: &&Target| plan.graph.targets.contains(&IrTarget::Table(x.table.clone()));
+        let head = |x: &Target| plan.heads.get(&x.table).and_then(|h| Some((h.0, h.1?)));
+        let heads: Vec<(TableId, u64)> = targets.iter().filter(wanted).filter_map(head).collect();
         if heads.is_empty() {
             return Ok(vec![]);
         }
@@ -346,10 +338,8 @@ impl crate::Shared {
             for (column, key, ..) in &t.recipes {
                 match claims.get(&(t.t, column.clone())) {
                     Some((other, k)) if k != key => {
-                        return Err(ControlError::RecipeConflict {
-                            column: format!("{}.{column}", t.table),
-                            job: *other,
-                        });
+                        let column = format!("{}.{column}", t.table);
+                        return Err(ControlError::RecipeConflict { column, job: *other });
                     }
                     Some((o, _)) if reuse && *o != j && !following.contains(o) => wait = Some(*o),
                     _ => {}
@@ -386,12 +376,9 @@ impl crate::Shared {
         let columns = read_at(plan, names);
         let head = heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
         let (Some(columns), Some(head), false) = (columns, head, run.follow) else { return Ok(false) };
-        let (files, cov, recs) = futures::try_join!(
-            self.catalog.files(t, head),
-            self.catalog.coverage(t),
-            self.catalog.recipes(t)
-        )?;
-        Ok(!refreshes(&plan.graph, names, run) && crate::facts::covered(&files, &cov, &columns, &recs))
+        let cat = &self.catalog;
+        let (f, c, r) = futures::try_join!(cat.files(t, head), cat.coverage(t), cat.recipes(t))?;
+        Ok(!refreshes(&plan.graph, names, run) && crate::facts::covered(&f, &c, &columns, &r))
     }
 }
 

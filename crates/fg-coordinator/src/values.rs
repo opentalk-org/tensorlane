@@ -97,14 +97,15 @@ pub(crate) async fn with_values(s: &crate::Shared, graph: &GraphSpec) -> Result<
     }
     let mut g = graph.clone();
     for node in g.nodes.values_mut() {
-        let (params, constants) = match node {
-            Node::Column { params, constants, .. }
-            | Node::Rows { params, constants, .. }
-            | Node::Value { params, constants, .. } => (params, constants),
+        let (op, params, constants) = match node {
+            Node::Column { op, params, constants, .. }
+            | Node::Rows { op, params, constants, .. }
+            | Node::Value { op, params, constants, .. }
+            | Node::Actor { op, params, constants, .. } => (op, params, constants),
             _ => continue,
         };
         let mut read = vec![];
-        params.values_mut().try_for_each(|p| put(p, &stored, &mut read))?;
+        params.values_mut().chain(op.init.values_mut()).try_for_each(|p| put(p, &stored, &mut read))?;
         if !read.is_empty() {
             let parts: Vec<&[u8]> =
                 std::iter::once(&constants.0[..]).chain(read.iter().map(|k| &k.0[..])).collect();

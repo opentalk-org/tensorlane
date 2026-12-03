@@ -238,19 +238,31 @@ pub(crate) fn one_row() -> Result<RecordBatch> {
     Ok(RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &one)?)
 }
 
+pub(crate) fn instance_key(op: &fg_logic::ir::OpSpec) -> Key {
+    fn hashes<'a>(p: &'a Param, out: &mut Vec<&'a [u8]>) {
+        match p {
+            Param::Constant { hash, .. } => out.push(&hash.0),
+            Param::List(ps) => ps.iter().for_each(|p| hashes(p, out)),
+            Param::Map(ps) => ps.values().for_each(|p| hashes(p, out)),
+            _ => {}
+        }
+    }
+    if op.init.is_empty() {
+        return op.op_key;
+    }
+    let mut parts = vec![&op.op_key.0[..]];
+    op.init.values().for_each(|p| hashes(p, &mut parts));
+    Key::derive(fg_model::ids::Domain::Cell, &parts)
+}
+
 pub(crate) fn init(op: &fg_logic::ir::OpSpec) -> Result<Option<fg_model::wire::Init>> {
     if op.init.is_empty() {
         return Ok(None);
     }
     let params: Vec<(String, Param)> = op.init.clone().into_iter().collect();
-    let (instance, entry, seed) = (op.op_key, op.entry.clone(), keys::seed(&op.op_key));
-    Ok(Some(fg_model::wire::Init {
-        instance,
-        entry,
-        seed,
-        body: args(&params, &one_row()?, &[0])?,
-        bundle: None,
-    }))
+    let (instance, entry, seed) = (instance_key(op), op.entry.clone(), keys::seed(&op.op_key));
+    let (body, bundle) = (args(&params, &one_row()?, &[0])?, None);
+    Ok(Some(fg_model::wire::Init { instance, entry, seed, body, bundle }))
 }
 
 pub(crate) fn call(
@@ -260,7 +272,7 @@ pub(crate) fn call(
     params: &[(String, Param)],
 ) -> Call {
     let (op_key, seed, lang, entry) = (op.op_key, keys::seed(&key), op.lang.clone(), op.entry.clone());
-    let instance = (!op.init.is_empty()).then_some(op.op_key);
+    let instance = (!op.init.is_empty()).then(|| instance_key(op));
     let streams =
         params.iter().filter(|p| matches!(p.1, Param::Stream { .. })).map(|p| p.0.clone()).collect();
     let (method, tmpdir, batch) = (None, String::new(), op.exec.batch.is_some());

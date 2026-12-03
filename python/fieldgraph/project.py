@@ -133,7 +133,7 @@ class Project:
         if _native.view_reads_itself(name, sql, json.dumps(t._params)):
             raise ValueError(f"view {name!r} reads itself")
         if store is False:
-            self._conn._rt.define_view(name, sql, t._params)
+            self._conn._rt.define_view(name, sql, t._params, **self._pending())
         return t
 
     def worker(
@@ -212,7 +212,7 @@ class Project:
             if t is not None and col["column"] in t._columns:
                 self._sent[col["table"], col["column"]] = t._columns[col["column"]]._node
         try:
-            jid = self._conn._rt.run(graph, worker_defs(self._workers), options, meta, paths(blobs))
+            jid = self._conn._rt.run(graph, worker_defs(self._workers, graph), options, meta, paths(blobs))
         finally:
             for p in blobs.values():
                 p.unlink(missing_ok=True)

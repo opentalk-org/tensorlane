@@ -16,7 +16,9 @@ use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Accumulator;
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use fg_model::Result;
+use fg_model::ids::Key;
 use lance::deps::datafusion;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(crate) enum Acc {
@@ -77,6 +79,23 @@ impl Cold {
         }
         let batch = encode(groups, keyed)?;
         self.rows.insert(&keys_of(batch.column(0).as_ref())?, &batch).await
+    }
+
+    /// Scans distinct keys currently stored in `Cold`.
+    pub(crate) async fn keys(&self) -> Result<Vec<Option<Key>>> {
+        let found = self.rows.scan(|b| keys_of(b.column(0).as_ref())).await?;
+        Ok(found.into_iter().flatten().collect::<BTreeSet<_>>().into_iter().map(Some).collect())
+    }
+
+    /// Probes and decodes a chunk of live cold groups.
+    pub(crate) async fn drain(
+        &self,
+        keys: &[Option<Key>],
+        parser: &RowParser,
+        aggs: &[Arc<AggregateFunctionExpr>],
+    ) -> Result<Vec<(OwnedRow, Group)>> {
+        let Some(found) = self.rows.probe(keys).await? else { return Ok(vec![]) };
+        decode(&found, parser, aggs)
     }
 }
 

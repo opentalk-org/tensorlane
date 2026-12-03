@@ -25,10 +25,8 @@ impl Range {
         let below = |at: Option<&Pos>| at.map_or(0, |s| pos.iter().take_while(|p| *p <= s).count());
         let skip = below(self.seen.get(&input));
         if skip > below(self.chain.after().get(&input)) && !self.replayed.contains(&input) {
-            let (table, at, seen) = (&self.spec.streams[input as usize].table, &pos[0], &self.seen[&input]);
-            return Err(Error::Invalid(format!(
-                "rows of {table} reached the chain out of _pos order: {at:?} after {seen:?}"
-            )));
+            let table = &self.spec.streams[input as usize].table;
+            return Err(Error::Invalid(format!("rows of {table} arrived out of table order")));
         }
         if let Some(last) = pos.last().filter(|_| skip < pos.len()) {
             self.seen.insert(input, last.clone());
@@ -200,6 +198,39 @@ pub(super) struct Over {
 
 pub(super) fn size(ev: &Event) -> usize {
     if let Event::Rows { batch, .. } = ev { batch.get_array_memory_size() } else { 0 }
+}
+
+pub(super) fn reader(
+    reader: Arc<dyn Reply>,
+    tx: mpsc::Sender<Result<Option<Msg>>>,
+    wake: Option<Arc<tokio::sync::Notify>>,
+    timeout_ms: Option<u64>,
+) -> AbortHandle {
+    let limit = timeout_ms.map(std::time::Duration::from_millis);
+    let deadline = limit.map(|t| tokio::time::Instant::now() + t);
+    tokio::spawn(async move {
+        let mut end = false;
+        while !end {
+            let msg = match (limit, deadline) {
+                (Some(t), Some(until)) => match tokio::time::timeout_at(until, reader.recv()).await {
+                    Ok(msg) => msg,
+                    Err(_) => {
+                        reader.abandon();
+                        Ok(Some(Msg::Error {
+                            type_name: "TimeoutError".into(),
+                            message: format!("the call ran over its timeout of {t:?}"),
+                            traceback: String::new(),
+                        }))
+                    }
+                },
+                _ => reader.recv().await,
+            };
+            end = !matches!(msg, Ok(Some(ref m)) if !matches!(m, Msg::Error { .. }));
+            end |= tx.send(msg).await.is_err();
+            wake.iter().for_each(|w| w.notify_one());
+        }
+    })
+    .abort_handle()
 }
 
 pub(crate) struct Feeds {

@@ -67,8 +67,15 @@ impl Shared {
         Ok(())
     }
 
-    pub(crate) async fn define_view(&self, name: &str, sql: &str, params: &str) -> Result<Reply> {
-        let edit = fg_store::sql::define_view(&self.store, &self.catalog, name, sql, params).await?;
+    pub(crate) async fn define_view(
+        &self,
+        name: &str,
+        sql: &str,
+        params: &str,
+        pending: &fg_store::serve::Pending,
+    ) -> Result<Reply> {
+        let edit =
+            fg_store::sql::define_view_as(&self.store, &self.catalog, pending, name, sql, params).await?;
         crate::blocks::edit(self, vec![edit]).await?;
         Ok(Reply::Done)
     }

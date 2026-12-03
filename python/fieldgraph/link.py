@@ -97,6 +97,22 @@ class Inbox:
             self.send({"Device": ref})
         self.send(meta, batch.replace_schema_metadata(schema_meta) if schema_meta else batch)
 
+    def reply_actor(self, values: list, raised: dict) -> None:
+        meta = {"Return": {"row": 0}}
+        try:
+            self.reply(meta, {"value": values, **raised})
+        except TypeError:
+            if len(values) <= 1:
+                raise
+            blobs, devices = {}, []
+            packed = [codec.ipc(codec.encode({"value": [v]}, blobs, devices)) for v in values]
+            batch = codec.encode({"__fg_poly": packed, **raised})
+            for path in blobs.values():
+                self.send_file(str(path), PUT)
+            for ref in devices:
+                self.send({"Device": ref})
+            self.send(meta, batch)
+
     def read(self) -> list[int]:
         return [self.consumed.get(s, 0) for s in self.streams]
 

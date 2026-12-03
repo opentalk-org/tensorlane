@@ -78,10 +78,13 @@ async fn outcome<'a, T: Send + 'a>(
         }
         Err(fault) => fault,
     };
-    if rows.len() > 1 && fault.timed_out() {
+    if fault.timed_out() {
         t.limit.restart();
-        let alone = rows.into_iter().map(|r| one(vec![r], tried, t));
-        return futures::future::join_all(alone).await.into_iter().flatten().collect();
+        if rows.len() > 1 && tried + 1 < t.policy.retries {
+            let alone = rows.into_iter().map(|r| one(vec![r], tried + 1, t));
+            return futures::future::join_all(alone).await.into_iter().flatten().collect();
+        }
+        return again(rows.into_iter().map(|r| (r, fault.clone())).collect(), tried, false, t).await;
     }
     let oom = matches!(fault, Fault::Oom(..));
     if rows.len() > 1 && (oom || !t.handoff) {
@@ -247,6 +250,9 @@ pub(crate) async fn failed_map(
 ) -> Result<std::sync::Arc<std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>>>> {
     let mut map = std::collections::BTreeMap::new();
     for (i, s) in streams.iter().enumerate() {
+        if lease.inputs.iter().any(|l| l.table == s.id) {
+            continue;
+        }
         let cols = (!s.columns.is_empty()).then(|| s.columns.iter().cloned().collect());
         let bad = failed_cells(store, lease, s.id, cols.as_ref()).await?;
         if !bad.is_empty() {

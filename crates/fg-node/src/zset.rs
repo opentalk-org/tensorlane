@@ -338,6 +338,46 @@ pub(crate) fn voided(
     Ok(ids.into_iter().collect())
 }
 
+pub(crate) fn without_addr(schema: SchemaRef) -> SchemaRef {
+    if schema.index_of(crate::cell::ADDR).is_err() {
+        return schema;
+    }
+    let fs: Vec<_> = schema.fields().iter().filter(|f| f.name() != crate::cell::ADDR).cloned().collect();
+    Arc::new(Schema::new_with_metadata(fs, schema.metadata().clone()))
+}
+
+pub(crate) fn typed(rows: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    let rs = rows.schema();
+    let null = |f: &Field| crate::feed::live::untyped(f.data_type());
+    let fast = rs.index_of(crate::cell::ADDR).is_err()
+        && rs.fields().len() >= schema.fields().len()
+        && schema.fields().iter().zip(rs.fields()).all(|(a, b)| a.name() == b.name() && !null(b));
+    if fast {
+        return Ok(rows.clone());
+    }
+    let (mut fields, mut columns) = (vec![], vec![]);
+    for f in schema.fields() {
+        match rs.index_of(f.name()) {
+            Ok(i) if null(rs.field(i)) => {
+                fields.push(Arc::new(f.as_ref().clone().with_nullable(true)));
+                columns.push(fg_store::schema::cast(f.name(), rows.column(i), f.data_type())?);
+            }
+            Ok(i) => (fields.push(rs.fields()[i].clone()), columns.push(rows.column(i).clone())).1,
+            Err(_) => {
+                fields.push(Arc::new(f.as_ref().clone().with_nullable(true)));
+                columns.push(arrow_array::new_null_array(f.data_type(), rows.num_rows()));
+            }
+        }
+    }
+    for (f, c) in rs.fields().iter().zip(rows.columns()) {
+        if f.name() != crate::cell::ADDR && schema.index_of(f.name()).is_err() {
+            fields.push(f.clone());
+            columns.push(c.clone());
+        }
+    }
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
+}
+
 #[cfg(test)]
 #[path = "tests/zset.rs"]
 mod tests;

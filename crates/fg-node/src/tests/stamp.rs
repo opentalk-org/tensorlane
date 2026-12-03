@@ -67,12 +67,13 @@ fn a_class_op_calls_run_on_its_init_instance() {
     );
     op.init = BTreeMap::from([("by".into(), Param::Constant { hash: Key([5; 16]), value: hex(7) })]);
     let init = init(&op).unwrap().expect("a class op has an Init");
-    assert_eq!((init.instance, init.entry.as_str(), init.body.num_rows()), (op.op_key, "m:Scaler", 1));
+    let key = instance_key(&op);
+    assert_eq!((init.instance, init.entry.as_str(), init.body.num_rows()), (key, "m:Scaler", 1));
     assert_eq!(init.body.schema().field(0).name(), "by");
     assert_eq!(
         call(&op, Key([1; 16]), init.body.clone(), &[]).instance,
-        Some(op.op_key),
-        "keyed through op_key"
+        Some(key),
+        "keyed through instance_key"
     );
 }
 
@@ -106,7 +107,6 @@ fn a_slice_counts_its_own_rows_bytes_not_its_batchs() {
     let x: ArrayRef = Arc::new(Int64Array::from_iter_values(0..100_000));
     let batch = RecordBatch::try_from_iter([("x", x)]).unwrap();
     let one = batch.slice(10, 1);
-    assert_eq!(bytes(&one), 8, "a 1-row slice of an Int64 column is 8 bytes");
-    assert!(one.get_array_memory_size() >= 800_000, "the whole-buffer size the Fill used to count");
-    assert_eq!(split(batch).len(), 2, "100,000 rows of 800 KB split by rows only: 65,536 each");
+    assert_eq!((bytes(&one), split(batch).len()), (8, 2));
+    assert!(one.get_array_memory_size() >= 800_000);
 }

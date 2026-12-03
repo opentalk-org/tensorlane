@@ -115,7 +115,7 @@ fn chain_calls_key_by_their_streams_and_constants() {
     let mut ir = LeaseIr { graph: g, run: vec![value], read: vec![] };
     let mut lease = Lease::new(JobId(1), GenId(1), TableId(9), Work::Graph(ir.encode()), 1..9);
     lease.heads = vec![("t".into(), TableId(1), Some(5))];
-    let [(spec, key, Split::One, _)] = &calls(&lease, &ir).unwrap()[..] else { panic!("one Range call") };
+    let [(spec, key, Split::One, _, _)] = &calls(&lease, &ir).unwrap()[..] else { panic!("one Range call") };
     let streams: Vec<_> = spec.streams.iter().map(|s| (s.param.as_str(), s.id)).collect();
     assert_eq!((streams, spec.kind, spec.read_version), (vec![("rows", TableId(1))], ChainKind::Stream, 5));
     let stream_key = fg_logic::keys::stream_key(TableId(1), None);
@@ -123,7 +123,7 @@ fn chain_calls_key_by_their_streams_and_constants() {
     assert_eq!(*key, call);
     let stored = fg_model::wire::ChainStart { call_key: call, block: 7, from: 3, links: vec![] };
     (lease.state.chains, lease.blocks) = (vec![stored], 1..2);
-    let starts = (start(&lease, call).block, start(&lease, Key([1; 16])).block);
+    let starts = (start(&lease, call, 1).block, start(&lease, Key([1; 16]), 1).block);
     assert_eq!(starts, (7, 1), "a stored start, else fresh");
     // `count=2`, the op's worker count: the lease of a stream call runs all its ranks, keyed by group.
     let ops = vec![fg_model::rpc::Listing { op: "train".into(), graph: None }];
@@ -131,7 +131,7 @@ fn chain_calls_key_by_their_streams_and_constants() {
     let w = fg_model::rpc::WorkerDef { name, ops, env, cpu: 1.0, gpu: 0.0, memory, count: 2, hosts };
     (lease.env.workers, ir.run) = (vec![w], vec![rows]);
     lease.heads.push(("out".into(), TableId(2), None));
-    let [(spec, key, Split::Ranks(2), _)] = &calls(&lease, &ir).unwrap()[..] else { panic!("2 ranks") };
+    let [(spec, key, Split::Ranks(2), _, _)] = &calls(&lease, &ir).unwrap()[..] else { panic!("2 ranks") };
     assert_eq!((*key, spec.kind), (fg_logic::keys::group_key(&call, 2), ChainKind::Group));
     assert_eq!(spec.value.as_deref(), Some("out"), "a group's return (rank 0's) is its table's .result");
     // `keep=` old code: the group continues under the old key its ranks' chains are stored by.
@@ -140,7 +140,7 @@ fn chain_calls_key_by_their_streams_and_constants() {
     lease.state.keeps = vec![(Key([3; 16]), vec![Key([5; 16])])];
     lease.state.chains =
         vec![fg_model::wire::ChainStart { call_key: rank1, ..lease.state.chains[0].clone() }];
-    let [(_, key, Split::Ranks(2), _)] = &calls(&lease, &ir).unwrap()[..] else { panic!("2 ranks") };
+    let [(_, key, Split::Ranks(2), _, _)] = &calls(&lease, &ir).unwrap()[..] else { panic!("2 ranks") };
     assert_eq!(*key, fg_logic::keys::group_key(&old, 2), "a kept group's ranks continue");
     // A loop of two tables, each read by the other's op: its key hashes only its outside inputs.
     let (op, mut g) = (OpSpec::new("train", Key([3; 16]), "t", "train"), GraphSpec::default());

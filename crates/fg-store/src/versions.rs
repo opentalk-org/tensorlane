@@ -66,7 +66,14 @@ pub(crate) async fn named(catalog: &Catalog, t: TableId, name: &str, v: &str) ->
             _ => return Ok(Err(false)),
         };
     let Some(record) = catalog.job(job).await? else { return Ok(Err(true)) };
-    let Some(started) = started else { return Ok(Err(false)) };
+    let Some(started) = started else {
+        let wrote = record
+            .ir
+            .as_deref()
+            .and_then(|ir| fg_logic::ir::GraphSpec::decode(ir.as_bytes()).ok())
+            .is_some_and(|g| g.nodes.keys().any(|n| n.table() == Some(name)));
+        return Ok(Err(wrote));
+    };
     let inputs: Vec<serde_json::Value> = serde_json::from_str(&record.inputs).unwrap_or_default();
     let read: Vec<u64> =
         inputs.iter().filter(|i| i["table"] == name).filter_map(|i| i["version"].as_u64()).collect();

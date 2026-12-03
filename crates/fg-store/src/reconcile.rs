@@ -86,6 +86,36 @@ impl Catalog {
             return Err(Error::Invalid(format!("table {new:?} exists")));
         }
         let t = self.table_id(old).await?.ok_or_else(|| Error::NotFound(format!("table {old:?}")))?;
+        let active = self.tables().await?;
+        let mut bare_ctx = None;
+        for v in &active {
+            let Some(d) = v.definition.as_deref() else { continue };
+            let reads = if let Ok(u) = serde_json::from_str::<crate::sql::Unstored>(d) {
+                u.reads
+            } else if let Ok(s) = serde_json::from_str::<crate::classify::StoredView>(d) {
+                let ctx = bare_ctx.get_or_insert_with(|| {
+                    let cfg = lance::deps::datafusion::prelude::SessionConfig::new()
+                        .set_bool("datafusion.sql_parser.enable_ident_normalization", false);
+                    lance::deps::datafusion::prelude::SessionContext::new_with_config(cfg)
+                });
+                crate::classify::view_reads(&s.sql, &crate::sqltext::Params::from_json(&s.params)?, ctx)?
+            } else {
+                continue;
+            };
+            if reads.iter().any(|r| r.split('@').next() == Some(old)) {
+                return Err(Error::Invalid(format!("table {old:?} is read by view {:?}", v.name)));
+            }
+        }
+        let q = fg_model::record::Query {
+            filter: Some("source = ? AND dropped IS NULL".into()),
+            binds: vec![old.into()],
+            ..Default::default()
+        };
+        for w in self.rows::<fg_model::fleet::Writer>(q).await? {
+            if let Some(dst) = active.iter().find(|x| x.id == w.table_id) {
+                return Err(Error::Invalid(format!("table {old:?} is a source of table {:?}", dst.name)));
+            }
+        }
         Ok((t, CatalogEdit::Table(Table { name: new.to_owned(), ..self.table_row(t).await? })))
     }
     pub async fn viewed(&self, name: &str, definition: String) -> Result<(TableId, CatalogEdit)> {

@@ -148,6 +148,9 @@ impl Reply for crate::procs::CallStream {
     fn recv(&self) -> BoxFuture<'_, Result<Option<Msg>>> {
         Box::pin(crate::procs::CallStream::recv(self))
     }
+    fn abandon(&self) {
+        crate::procs::CallStream::lose_now(self);
+    }
     fn exited(&self) -> BoxFuture<'_, ()> {
         Box::pin(crate::procs::CallStream::exited(self))
     }
@@ -241,6 +244,9 @@ impl Reply for Group {
                 () = self.broken() => Err(Error::Transient("a rank of the actor died".into())),
             }
         })
+    }
+    fn abandon(&self) {
+        self.rank.abandon();
     }
     fn broken(&self) -> BoxFuture<'_, ()> {
         let mut dead = self.dead.subscribe();

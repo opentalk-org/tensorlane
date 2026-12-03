@@ -6,7 +6,7 @@ use crate::procs::Procs;
 use crate::publish::Publisher;
 use crate::upload::{Outbox, Window};
 use fg_logic::ir::LeaseIr;
-use fg_model::ids::{GenId, JobId, TableId};
+use fg_model::ids::{GenId, JobId, PosRange, TableId};
 use fg_model::wire::{Carried, Follower, Msg, Notice, Region, Round, Stolen, SystemOp, Work};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
@@ -41,7 +41,13 @@ pub(crate) trait Driver: Send {
     }
     fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>>;
     fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>>;
+    fn wake<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        self.round(sink)
+    }
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>>;
+    fn voids(&self, _table: TableId) -> Vec<PosRange> {
+        vec![]
+    }
     fn stealable(&self) -> bool {
         true
     }
@@ -184,10 +190,12 @@ impl Node {
             return sink.settle_all().await;
         }
         let dir = self.host.tmp.call()?;
-        let drivers = crate::calls::build(self, &lease, &ir, (dir.path(), &p.packed)).await?;
+        let versions: crate::feed::merge::Watched = Default::default();
+        let build = (dir.path(), &p.packed, versions.clone());
+        let drivers = crate::calls::build(self, &lease, &ir, build).await?;
         let gated = replies.is_some() && drivers.iter().all(|d| d.stealable());
         let (notices, watched) = mpsc::channel(QUEUE);
-        let watched = (lease.options.follow || !lease.options.live.is_empty()).then_some(watched);
+        let watched = (lease.options.follow || !lease.options.live.is_empty()).then_some((watched, versions));
         let (feed, (first, queue)) =
             crate::feed::feed(self.store.clone(), &lease, &drivers, (input, gated, watched), dir.path())?;
         let at = (lease.generation, lease.table);
@@ -216,10 +224,14 @@ impl Node {
             .flat_map(|(i, d)| d.inputs().into_iter().map(move |r| (i, Some(r.table))));
         let by_other = |(i, t): &(usize, _)| outs.iter().enumerate().any(|(j, o)| j != *i && o == t);
         let internal = reads.filter(by_other).filter_map(|r| r.1).collect();
-        let relayed: BTreeMap<TableId, usize> = {
+        let relayed: BTreeMap<TableId, Vec<usize>> = {
             let ext = |i: usize| outs[i].filter(|o| drivers[i].inputs().iter().any(|r| r.table == *o));
-            let maker = |t| (0..outs.len()).find(|&j| outs[j] == Some(t) && ext(j).is_none()).map(|j| (t, j));
-            (0..drivers.len()).filter_map(ext).filter_map(maker).collect()
+            let makers = |t| {
+                let ms: Vec<usize> =
+                    (0..outs.len()).filter(|&j| outs[j] == Some(t) && ext(j).is_none()).collect();
+                (!ms.is_empty()).then_some((t, ms))
+            };
+            (0..drivers.len()).filter_map(ext).filter_map(makers).collect()
         };
         let mut sink = Sink::new(self.store.clone(), p, rows, self.interval);
         (sink.puts, sink.internal.1) = (self.puts.clone(), relayed);
@@ -292,7 +304,7 @@ async fn stages(
             _ = wake.notified(), if !woken.is_empty() => {
                 for &i in woken.iter().filter(|&&i| !finished[i]) {
                     sink.target(drivers[i].writes());
-                    drivers[i].round(sink).await?;
+                    drivers[i].wake(sink).await?;
                     crate::feed::route(drivers, &reads, sink, i).await?;
                 }
             }

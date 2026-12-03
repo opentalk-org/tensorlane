@@ -26,77 +26,89 @@ pub(crate) async fn view(
     lease: &Lease,
     ir: &LeaseIr,
     dir: &Path,
-) -> Result<Option<Box<dyn Driver>>> {
-    let view = ir.run.iter().find_map(|n| match (n, ir.graph.nodes.get(n)) {
+) -> Result<Vec<Box<dyn Driver>>> {
+    let mut out: Vec<Box<dyn Driver>> = vec![];
+    let views = ir.run.iter().filter_map(|n| match (n, ir.graph.nodes.get(n)) {
         (Name::View(v), Some(fg_logic::ir::Node::View { sql, params })) => Some((v, sql, params)),
         _ => None,
     });
-    let Some((v, sql, params)) = view else { return Ok(None) };
-    let mine = lease.heads.iter().find(|h| h.0 == *v).map_or(lease.table, |h| h.1);
-    let sql = &fg_store::sql::rewrite(sql, &fg_store::sql::Params::from_json(params)?)?;
-    let (ctx, mut live, mut tables) = (crate::zset::session(), vec![], vec![]);
-    let datasets = Arc::new(lance::deps::datafusion::catalog::MemorySchemaProvider::new());
-    ctx.catalog("datafusion").expect("the default catalog").register_schema("fg", datasets).map_err(df)?;
-    let statement = ctx.state().sql_to_statement(sql, &Default::default()).map_err(df)?;
-    for r in ctx.state().resolve_table_references(&statement).map_err(df)? {
-        let name = &r.schema().map_or(r.table().to_owned(), |s| format!("{s}.{}", r.table()))[..];
-        let head = lease.heads.iter().find(|h| h.0 == name);
-        let &(_, t, head) = head.ok_or_else(|| Error::Invalid(format!("the lease has no head of {name}")))?;
-        let at = (t, lance(lease, name).or(head));
-        let (state, store) = (&lease.state, &node.store);
-        let read = |f: &&File| {
-            f.table_id == t && head.is_none_or(|v| f.version <= v && f.retired.is_none_or(|r| r as u64 > v))
-        };
-        let files = state.files.iter().filter(read).cloned().collect();
-        let recipes = state.recipes.iter().filter(|r| r.table_id == t).cloned().collect();
-        let declared =
-            state.declared.iter().filter(|d| d.0 == t).map(|d| (d.1.clone(), d.2.clone())).collect();
-        let followed =
-            lease.inputs.is_empty() || lease.options.follow || lease.inputs.iter().any(|i| i.table == t);
-        match followed && !name.contains('@') && (lease.options.follow || !name.contains('.')) {
-            true => live.push((name.to_owned(), schema(store, at, (files, recipes), &declared).await?)),
-            false => {
-                let fixed = fg_store::tables::provider(store, t, at.1, files, recipes, &declared).await?;
-                let fixed =
-                    if name.starts_with("fg.") { fg_store::system::full(name, fixed)? } else { fixed };
-                drop(ctx.register_table(r.clone(), fixed).map_err(df)?)
+    for (idx, (v, sql, params)) in views.enumerate() {
+        let mine = lease.heads.iter().find(|h| h.0 == *v).map_or(lease.table, |h| h.1);
+        let sql = &fg_store::sql::rewrite(sql, &fg_store::sql::Params::from_json(params)?)?;
+        let (ctx, mut live, mut tables) = (crate::zset::session(), vec![], vec![]);
+        let datasets = Arc::new(lance::deps::datafusion::catalog::MemorySchemaProvider::new());
+        ctx.catalog("datafusion")
+            .expect("the default catalog")
+            .register_schema("fg", datasets)
+            .map_err(df)?;
+        let statement = ctx.state().sql_to_statement(sql, &Default::default()).map_err(df)?;
+        for r in ctx.state().resolve_table_references(&statement).map_err(df)? {
+            let name = &r.schema().map_or(r.table().to_owned(), |s| format!("{s}.{}", r.table()))[..];
+            let head = lease.heads.iter().find(|h| h.0 == name);
+            let &(_, t, head) =
+                head.ok_or_else(|| Error::Invalid(format!("the lease has no head of {name}")))?;
+            let at = (t, lance(lease, name).or(head));
+            let (state, store) = (&lease.state, &node.store);
+            let read = |f: &&File| {
+                f.table_id == t
+                    && head.is_none_or(|v| f.version <= v && f.retired.is_none_or(|r| r as u64 > v))
+            };
+            let files = state.files.iter().filter(read).cloned().collect();
+            let recipes = state.recipes.iter().filter(|r| r.table_id == t).cloned().collect();
+            let declared =
+                state.declared.iter().filter(|d| d.0 == t).map(|d| (d.1.clone(), d.2.clone())).collect();
+            let followed = lease.inputs.is_empty()
+                || lease.options.follow
+                || lease.inputs.iter().any(|i| i.table == t)
+                || ir.run.iter().any(|n| fg_logic::loops::output_table(&ir.graph, n) == Some(name));
+            match followed && !name.contains('@') && (lease.options.follow || !name.contains('.')) {
+                true => live.push((name.to_owned(), schema(store, at, (files, recipes), &declared).await?)),
+                false => {
+                    let fixed = fg_store::tables::provider(store, t, at.1, files, recipes, &declared).await?;
+                    let fixed =
+                        if name.starts_with("fg.") { fg_store::system::full(name, fixed)? } else { fixed };
+                    drop(ctx.register_table(r.clone(), fixed).map_err(df)?)
+                }
             }
+            tables.extend(live.last().filter(|l| l.0 == name).map(|_| t));
         }
-        tables.extend(live.last().filter(|l| l.0 == name).map(|_| t));
-    }
-    let local = object_store::local::LocalFileSystem::new_with_prefix(dir).map_err(df)?;
-    let store = Store::new(Arc::new(local), &format!("file://{}", dir.display()))?;
-    let spill = Spill { store, dir: "spill".into(), budget: crate::view::BUDGET };
-    let (sql, block, held) = (sql.clone(), lease.blocks.start, (vec![], 0));
-    let own = before(node, lease, mine).await?;
-    let finite = (!lease.options.follow).then(|| dir.to_path_buf());
-    let has_value = ir.run.iter().any(|n| matches!(n, Name::Value(_)));
-    let incr = (!lease.options.follow && !lease.state.view_since.is_empty() && !has_value)
-        .then(|| {
-            let (name, _, Some(head)) = lease.heads.iter().find(|h| h.1 == mine)? else { return None };
-            let own_lance = lance(lease, name).unwrap_or(*head);
-            let own_files = lease.state.files.iter().filter(|f| f.table_id == mine).cloned().collect();
-            let heads = lease
-                .heads
-                .iter()
-                .filter_map(|(n, t, v)| Some((*t, (*v)?, lance(lease, n).unwrap_or((*v)?))))
-                .collect();
-            Some(crate::incr::IncrSeed {
-                store: node.store.clone(),
-                own: (mine, own_lance, own_files),
-                heads,
-                since: lease.state.view_since.clone(),
-                live_edges: lease.inputs.iter().map(|i| i.table).collect(),
-                files: lease.state.files.clone(),
-                recipes: lease.state.recipes.clone(),
-                keeps: lease.state.keeps.iter().cloned().collect(),
+        let vdir = dir.join(format!("v{idx}"));
+        std::fs::create_dir_all(&vdir).map_err(df)?;
+        let local = object_store::local::LocalFileSystem::new_with_prefix(&vdir).map_err(df)?;
+        let store = Store::new(Arc::new(local), &format!("file://{}", vdir.display()))?;
+        let spill = Spill { store, dir: "spill".into(), budget: crate::view::BUDGET };
+        let (sql, block, held) = (sql.clone(), lease.blocks.start, (vec![], 0));
+        let own = before(node, lease, mine).await?;
+        let finite = (!lease.options.follow).then_some(vdir);
+        let has_value = ir.run.iter().any(|n| matches!(n, Name::Value(_)));
+        let incr = (!lease.options.follow && !lease.state.view_since.is_empty() && !has_value)
+            .then(|| {
+                let (name, _, Some(head)) = lease.heads.iter().find(|h| h.1 == mine)? else { return None };
+                let own_lance = lance(lease, name).unwrap_or(*head);
+                let own_files = lease.state.files.iter().filter(|f| f.table_id == mine).cloned().collect();
+                let heads = lease
+                    .heads
+                    .iter()
+                    .filter_map(|(n, t, v)| Some((*t, (*v)?, lance(lease, n).unwrap_or((*v)?))))
+                    .collect();
+                Some(crate::incr::IncrSeed {
+                    store: node.store.clone(),
+                    own: (mine, own_lance, own_files),
+                    heads,
+                    since: lease.state.view_since.clone(),
+                    live_edges: lease.inputs.iter().map(|i| i.table).collect(),
+                    files: lease.state.files.clone(),
+                    recipes: lease.state.recipes.clone(),
+                    keeps: lease.state.keeps.iter().cloned().collect(),
+                })
             })
-        })
-        .flatten();
-    let pending = Some(Pending { ctx, sql, live, block, spill, held, own, finite, incr });
-    let mut lazy = LazyView { tables, pending, built: None, writes: (mine != lease.table).then_some(mine) };
-    lazy.build(false).await?;
-    Ok(Some(Box::new(lazy)))
+            .flatten();
+        let pending = Some(Pending { ctx, sql, live, block, spill, held, own, finite, incr });
+        let mut lazy = LazyView { tables, pending, built: None, writes: Some(mine) };
+        lazy.build(false).await?;
+        out.push(Box::new(lazy));
+    }
+    Ok(out)
 }
 
 fn lance(lease: &Lease, name: &str) -> Option<u64> {

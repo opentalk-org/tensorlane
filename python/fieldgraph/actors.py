@@ -8,6 +8,8 @@ import time
 from collections.abc import Callable
 from typing import Any, Self
 
+import pyarrow as pa
+
 from fieldgraph import blob, codec, ir
 from fieldgraph.bind import Op
 from fieldgraph.handles import typed, worker_defs
@@ -34,7 +36,12 @@ class Actor:
         if not isinstance(static, staticmethod | classmethod):
             sig = sig.replace(parameters=list(sig.parameters.values())[1:])
         names, ps = list(sig.parameters), list(sig.parameters.values())
-        rows = self._op.resume is None and bool(ps) and all(p.kind in POSITIONAL for p in ps)
+        rows = (
+            self._op.resume is None
+            and self._op.timeout is None
+            and bool(ps)
+            and all(p.kind in POSITIONAL for p in ps)
+        )
 
         def call(*args, **kwargs) -> Future:
             if kwargs or len(args) != len(ps) or not rows:
@@ -75,7 +82,17 @@ class Actor:
         b, self._batch = self._batch, None
         if b is None:
             return
-        b.reply = self._call(b.method, codec.encode(dict(zip(b.names, b.cols))))
+        try:
+            body = codec.encode(dict(zip(b.names, b.cols)))
+        except TypeError:
+            if b.n <= 1:
+                raise
+            b.reply = []
+            for i in range(b.n):
+                row = {k: [c[i]] for k, c in zip(b.names, b.cols)}
+                b.reply.append(self._call(b.method, codec.encode(row)))
+        else:
+            b.reply = self._call(b.method, body)
         self._sent[:] = [Future(b, b.n - 1)]
         self._idle_after()
 
@@ -180,13 +197,26 @@ class _Batch:
             with self.actor._lock:
                 if self.actor._batch is self:
                     self.actor._send()
+        if isinstance(self.reply, list):
+            row = self.actor._project._decode(self.reply[i].result(timeout))[0]
+            error = tuple(row.get(k) for k in ERROR)
+            return row.get("value"), (error if error[0] is not None else None)
         if self.got is None:
             batch = self.reply.result(timeout)
             names, n = batch.schema.names, self.n
-            if "value" not in names:
+            if "value" not in names and "__fg_poly" not in names:
                 self.got = [None] * n, [tuple(batch.column(k)[0].as_py() for k in ERROR)] * n
             else:
-                values = codec.decode_columns(batch.select([0]), self.actor._project._blob)["value"]
+                if "__fg_poly" in names:
+                    blob_fn = self.actor._project._blob
+                    values = [
+                        codec.decode(pa.ipc.open_stream(pa.py_buffer(b)).read_next_batch(), blob_fn)[0][
+                            "value"
+                        ]
+                        for b in batch.column("__fg_poly").to_pylist()
+                    ]
+                else:
+                    values = codec.decode_columns(batch.select([0]), self.actor._project._blob)["value"]
                 if "type_name" not in names or batch.column("type_name").null_count == n:
                     self.got = values, [None] * n
                 else:

@@ -3,17 +3,13 @@
 pub(crate) use crate::bucket::{Host, Reply, resumed};
 pub(crate) use crate::chain::{Event, Out, Sink, Spec, ipc, state};
 use crate::{chain::Chain, chain::Start, records::error_row};
+use fg_model::ids::{Pos, PosRange};
 use fg_model::part::{LinkRecord, ValueAt, ValueRecord};
 use fg_model::record::{ChainKind, ChainStatus};
-use fg_model::{
-    Error, Result,
-    ids::{Pos, PosRange},
-    wire::{Call, Input, Msg},
-};
-use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Arc,
-};
+use fg_model::wire::{Call, Input, Msg};
+use fg_model::{Error, Result};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 use tokio::sync::{Notify, mpsc};
 use {arrow_array::RecordBatch, arrow_schema::Schema, pass::size, rewind::Cutoff};
 
@@ -63,6 +59,7 @@ pub(crate) struct Range {
     pub(crate) defer_yields: bool,
     deferred: VecDeque<Msg>,
     failed_cells: Arc<BTreeMap<u32, BTreeSet<u64>>>,
+    pub(crate) by: Option<String>,
 }
 
 impl Range {
@@ -101,6 +98,7 @@ impl Range {
             defer_yields,
             deferred,
             failed_cells,
+            by: None,
         }
     }
 
@@ -155,9 +153,15 @@ impl Range {
         }
     }
 
+    pub(crate) fn void_superseded(&mut self, sink: &mut dyn Sink) {
+        let stale = (self.chain.bucket.is_some() || self.cutoff.is_none()).then(|| self.chain.discard());
+        stale.into_iter().for_each(|s| self.void(s, sink));
+    }
+
     async fn send(&mut self, ev: Event, sink: &mut dyn Sink) -> Result<()> {
         let (Event::Rows { input, .. } | Event::End { input }) = ev;
         if self.run.is_none() {
+            self.void_superseded(sink);
             self.start().await?;
         }
         self.replies(sink, None).await?;
@@ -196,7 +200,7 @@ impl Range {
             lang,
             entry,
             args,
-            instance: None,
+            instance: (!op.init.is_empty()).then(|| crate::stamp::instance_key(op)),
             method: None,
             streams,
             tmpdir: String::new(),
@@ -206,17 +210,9 @@ impl Range {
         let call: Arc<dyn Reply> = self.host.call(call).await?.into();
         self.chain.started = Some(crate::records::micros());
         let (tx, replies) = mpsc::channel(1);
-        let (reader, weak, wake) = (call.clone(), tx.downgrade(), self.wake.clone());
-        tokio::spawn(async move {
-            let mut end = false;
-            while !end {
-                let msg = reader.recv().await;
-                end = !matches!(msg, Ok(Some(ref m)) if !matches!(m, Msg::Error { .. }));
-                end |= tx.send(msg).await.is_err();
-                wake.iter().for_each(|w| w.notify_one());
-            }
-        });
-        let (sent, taken, read, tasks) = (VecDeque::new(), BTreeMap::new(), vec![], vec![]);
+        let (weak, task) =
+            (tx.downgrade(), pass::reader(call.clone(), tx, self.wake.clone(), op.exec.timeout_ms));
+        let (sent, taken, read, tasks) = (VecDeque::new(), BTreeMap::new(), vec![], vec![task]);
         let (passes, bytes, over, waiting) = (BTreeMap::new(), 0, BTreeMap::new(), BTreeMap::new());
         self.run = Some(Run { call, replies, passes, sent, bytes, over, taken, read, weak, tasks, waiting });
         Ok(())
@@ -319,18 +315,13 @@ impl Range {
         let (body, read) = value.unzip();
         self.consume(read).await?;
         if let (Some(body), Some(name)) = (body, self.spec.value.clone()) {
-            let body = sink.landed(body).await?;
-            let bytes = ipc(&body)?;
+            let bytes = ipc(&sink.landed(body).await?)?;
             let value = match bytes.len() <= ValueAt::INLINE {
                 true => ValueAt::Inline(fg_model::lease::Base64(bytes)),
                 false => ValueAt::Blob(sink.blob(bytes).await?.0),
             };
-            sink.put(Out::Value(ValueRecord {
-                name,
-                op_key: self.spec.op.op_key,
-                call_key: self.chain.call_key,
-                value,
-            }));
+            let (op_key, call_key) = (self.spec.op.op_key, self.chain.call_key);
+            sink.put(Out::Value(ValueRecord { name, op_key, call_key, value }));
         }
         let closed = self.chain.close(None);
         self.closed(closed, sink).await?;
@@ -363,6 +354,7 @@ impl Range {
         self.rewind(sink).await?;
         let hashing = matches!(self.cutoff, Some(Cutoff::Hashing(_)));
         if self.run.is_none() && !hashing && self.status == ChainStatus::Open {
+            self.void_superseded(sink);
             self.start().await?;
         }
         self.replies(sink, None).await.map(drop)

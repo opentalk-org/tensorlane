@@ -44,9 +44,25 @@ pub async fn define_view(
     sql: &str,
     params: &str,
 ) -> Result<(TableId, crate::reconcile::CatalogEdit)> {
-    let (ctx, bound) = (context(store, catalog).await?, Params::from_json(params)?);
+    define_view_as(store, catalog, &crate::serve::Pending::default(), name, sql, params).await
+}
+
+pub async fn define_view_as(
+    store: &Store,
+    catalog: &Catalog,
+    pending: &crate::serve::Pending,
+    name: &str,
+    sql: &str,
+    params: &str,
+) -> Result<(TableId, crate::reconcile::CatalogEdit)> {
+    let session = Session { pending: pending.clone(), ..Default::default() };
+    let (ctx, bound) = (context_as(store, catalog, &session).await?, Params::from_json(params)?);
     let bad = |e: &dyn std::fmt::Display| Error::Invalid(format!("view {name}: {e}"));
-    ctx.state().create_logical_plan(&rewrite(sql, &bound)?).await.map_err(|e| bad(&e))?;
+    let failed =
+        crate::classify::stand_in(&ctx, Some(catalog), vec![(name, sql, params, true)], None).await?;
+    if let Some((_, _, e)) = failed.into_iter().next() {
+        return Err(bad(&e));
+    }
     let reads = crate::classify::view_reads(sql, &bound, &ctx)?;
     let def = serde_json::to_string(&Unstored { sql: sql.into(), params: params.into(), reads })
         .map_err(|e| bad(&e))?;
@@ -114,7 +130,8 @@ impl SchemaProvider for Tables {
         Ok(table)
     }
     fn table_exist(&self, name: &str) -> bool {
-        self.names.iter().any(|n| n == name.split('@').next().unwrap_or(name))
+        self.opened.lock().expect("not poisoned").contains_key(name)
+            || self.names.iter().any(|n| n == name.split('@').next().unwrap_or(name))
     }
     fn register_table(
         &self,
@@ -156,7 +173,12 @@ pub(crate) async fn context_as(
         .with_information_schema(true);
     let mut ctx = SessionContext::new_with_config(config);
     let rows = catalog.tables().await?;
-    let names = rows.iter().filter(|t| t.kind != TableKind::System).map(|t| t.name.clone()).collect();
+    let unstored = |t: &fg_model::record::Table| {
+        t.kind == TableKind::View
+            && t.definition.as_deref().is_some_and(|d| serde_json::from_str::<Unstored>(d).is_ok())
+    };
+    let names =
+        rows.iter().filter(|t| t.kind != TableKind::System && !unstored(t)).map(|t| t.name.clone()).collect();
     let tables = Tables {
         store: store.clone(),
         catalog: catalog.clone(),

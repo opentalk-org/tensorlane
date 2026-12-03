@@ -1,10 +1,4 @@
-//! View classification over DataFusion's unoptimized logical plan. **Row-local**: each output row
-//! comes from one driving input row (projections, filters, `UNION ALL` arms, unnests, `ORDER BY`
-//! without limit, inner/left equi-joins on a plain lookup). Otherwise **set-based**: aggregates,
-//! `DISTINCT`, `UNION`, windows, limits, other joins and subqueries; `groups` keys its Z-set state.
-//! A plan without a table, or no query, is refused. `lookups` decides which sides are fixed.
-//!
-//! The view key hashes the SQL tokens without whitespace or comments, and the canonical params.
+//! View classification over DataFusion's unoptimized logical plan: RowLocal vs SetBased vs Refused.
 
 use crate::catalog::Catalog;
 use arrow_schema::{Field, Schema};
@@ -12,10 +6,10 @@ use fg_model::record::{Table, TableKind};
 use fg_model::{Error, Result};
 use lance::deps::datafusion::catalog::{Session, TableProvider};
 use lance::deps::datafusion::common::tree_node::TreeNode;
-use lance::deps::datafusion::common::{DataFusionError, ScalarValue, TableReference};
+use lance::deps::datafusion::common::{DFSchema, DataFusionError, ScalarValue, TableReference};
 use lance::deps::datafusion::datasource::{MemTable, TableType, ViewTable, provider_as_source};
 use lance::deps::datafusion::logical_expr::{
-    Distinct, Expr, JoinType, LogicalPlan, LogicalPlanBuilder, Projection, ident, lit,
+    Distinct, Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, Projection, ident, lit,
 };
 use lance::deps::datafusion::prelude::SessionContext;
 use std::collections::BTreeSet;
@@ -23,14 +17,8 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViewClass {
-    /// `driving` has one table per `UNION ALL` arm; `lookups` are the right sides of joins.
-    RowLocal {
-        driving: Vec<String>,
-        lookups: Vec<String>,
-    },
-    SetBased {
-        groups: Vec<String>,
-    },
+    RowLocal { driving: Vec<String>, lookups: Vec<String> },
+    SetBased { groups: Vec<String> },
     Refused(String),
 }
 
@@ -38,7 +26,6 @@ fn set(groups: Vec<String>) -> ViewClass {
     ViewClass::SetBased { groups }
 }
 
-/// The table a lookup side scans: a scan under projections, filters and aliases only.
 fn lookup(plan: &LogicalPlan) -> Option<String> {
     match plan {
         LogicalPlan::TableScan(s) => Some(s.table_name.table().to_owned()),
@@ -62,7 +49,23 @@ fn name(e: &Expr) -> String {
     }
 }
 
-/// The partition columns of a window expression.
+fn has_equi(j: &Join) -> bool {
+    fn eq(e: &Expr, l: &DFSchema, r: &DFSchema) -> bool {
+        match e {
+            Expr::BinaryExpr(b) if b.op == Operator::And => eq(&b.left, l, r) || eq(&b.right, l, r),
+            Expr::BinaryExpr(b) if b.op == Operator::Eq => {
+                let (lc, rc) = (b.left.column_refs(), b.right.column_refs());
+                let on =
+                    |cs: &std::collections::HashSet<&lance::deps::datafusion::common::Column>,
+                     s: &DFSchema| !cs.is_empty() && cs.iter().all(|c| s.has_column(c));
+                (on(&lc, l) && on(&rc, r)) || (on(&lc, r) && on(&rc, l))
+            }
+            _ => false,
+        }
+    }
+    !j.on.is_empty() || j.filter.as_ref().is_some_and(|f| eq(f, j.left.schema(), j.right.schema()))
+}
+
 fn partitions(e: &Expr) -> Vec<String> {
     match e {
         Expr::Alias(a) => partitions(&a.expr),
@@ -110,7 +113,7 @@ pub fn classify(plan: &LogicalPlan) -> ViewClass {
         }
         P::Join(j) => match (j.join_type, classify(&j.left), lookup(&j.right)) {
             (JoinType::Inner | JoinType::Left, ViewClass::RowLocal { driving, mut lookups }, Some(right))
-                if !j.on.is_empty() || j.filter.is_some() =>
+                if has_equi(j) && !driving.contains(&right) && !lookups.contains(&right) =>
             {
                 lookups.push(right);
                 ViewClass::RowLocal { driving, lookups }
@@ -229,7 +232,6 @@ impl TableProvider for Opaque {
 type DfPlan =
     lance::deps::datafusion::error::Result<Arc<dyn lance::deps::datafusion::physical_plan::ExecutionPlan>>;
 
-/// A stored view's catalog `definition` (SQL, params JSON), showing its columns before its first commit.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoredView {
@@ -237,8 +239,6 @@ pub struct StoredView {
     pub params: String,
 }
 
-/// Plans the views of `rows` into `ctx`: unstored as SQL, stored before their first commit as no rows
-/// of their columns. A stored one that does not plan yet is left out, an unstored one fails.
 pub(crate) async fn plan_views(ctx: &SessionContext, catalog: &Catalog, rows: &[Table]) -> Result<()> {
     let mut left = vec![];
     for t in rows.iter().filter(|t| t.kind == TableKind::View) {
@@ -255,8 +255,8 @@ pub(crate) async fn plan_views(ctx: &SessionContext, catalog: &Catalog, rows: &[
     }
     let views =
         left.iter().map(|(n, sql, params, unstored)| (n.as_str(), sql.as_str(), params.as_str(), *unstored));
-    let failed = stand_in(ctx, Some(catalog), views.collect(), None).await?;
-    failed.into_iter().find(|f| f.1).map_or(Ok(()), |(_, _, e)| Err(invalid(format!("sql: {e}"))))
+    let _ = stand_in(ctx, Some(catalog), views.collect(), None).await?;
+    Ok(())
 }
 
 /// Registers each of `views` (name, SQL, params, unstored) in `ctx` once it plans, until none more
@@ -368,7 +368,6 @@ pub fn missing<'a>(e: &DataFusionError, open: &'a [String]) -> Option<(&'a str, 
     Some((named.or(open.first().filter(|_| open.len() == 1))?, field.name.clone()))
 }
 
-/// No rows of `fields`.
 fn empty(fields: Vec<Field>) -> Result<Arc<dyn TableProvider>> {
     Ok(Arc::new(MemTable::try_new(Arc::new(Schema::new(fields)), vec![vec![]]).map_err(invalid)?))
 }
@@ -377,14 +376,12 @@ fn invalid(e: impl std::fmt::Display) -> Error {
     Error::Invalid(e.to_string())
 }
 
-/// A stored view's columns as `plan` gives them, with `_pos`.
 fn stored_fields(plan: &LogicalPlan) -> Vec<Field> {
     let pos = Field::new("_pos", fg_model::ids::pos_type(), true);
     let fields = plan.schema().fields().iter().map(|f| f.as_ref().clone().with_nullable(true));
     fields.chain(plan.schema().field_with_unqualified_name("_pos").is_err().then_some(pos)).collect()
 }
 
-/// Whether view `name`'s SQL reads `name` itself, a cycle `Project.view` refuses (definitions.md).
 pub fn reads_itself(name: &str, sql: &str, params: &str) -> Result<bool> {
     let config = lance::deps::datafusion::prelude::SessionConfig::new()
         .set_bool("datafusion.sql_parser.enable_ident_normalization", false);

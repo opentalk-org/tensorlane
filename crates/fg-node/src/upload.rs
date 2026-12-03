@@ -6,6 +6,7 @@ use fg_model::wire::{ChainStart, Follower, Msg, Push, Round};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
 use futures::future::{BoxFuture, join_all};
+use futures::{StreamExt, TryStreamExt};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::ops::Range;
@@ -306,6 +307,7 @@ pub(crate) struct Calls {
     pub(crate) lease: Arc<crate::engine::Lease>,
     pub(crate) packed: crate::publish::Packed,
     pub(crate) inputs: Vec<crate::engine::InputSpec>,
+    pub(crate) watched: crate::feed::merge::Watched,
 }
 
 impl crate::bucket::Host for Calls {
@@ -332,6 +334,22 @@ impl crate::bucket::Host for Calls {
         Box::pin(async move { Ok(Box::new(self.slots.actor(init).await?) as Box<dyn crate::bucket::Reply>) })
     }
     fn rescan(&self, table: TableId) -> futures::stream::BoxStream<'static, Result<Msg>> {
+        let lease_v = self.lease.lance.iter().find(|l| l.0 == table).map_or(0, |l| l.1);
+        if let Some(v) = self.watched.lock().unwrap().get(&table).copied().filter(|&v| v > lease_v) {
+            let store = self.store.clone();
+            return futures::stream::once(async move {
+                let schema = arrow_schema::Schema::from(&store.manifest(table, v).await?.schema);
+                let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+                let cols: Vec<&str> = names.iter().map(String::as_str).collect();
+                let rows = fg_store::tables::scan_after(&store, table, v, None, &cols).await?;
+                Ok::<_, Error>(
+                    rows.map(|r| r.map(|batch| Msg::Rows { batch, file: FileId(0) }))
+                        .chain(futures::stream::once(async { Ok(Msg::Mark(fg_model::wire::Mark::End)) })),
+                )
+            })
+            .try_flatten()
+            .boxed();
+        }
         let spec = self
             .inputs
             .iter()

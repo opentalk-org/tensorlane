@@ -45,6 +45,7 @@ pub(crate) struct Aggregate {
     block: i64,
     next: i64,
     driving: usize,
+    pub(crate) defer: bool,
 }
 
 impl Aggregate {
@@ -111,6 +112,7 @@ impl Aggregate {
             block,
             next,
             driving,
+            defer: false,
         })
     }
 
@@ -164,10 +166,56 @@ impl Aggregate {
             self.recompute(ctx, &stale, source.ok_or_else(|| df("a recompute needs the input's rows"))?)
                 .await?;
         }
-        let upserts = self.upserts(&touched)?;
+        if self.defer {
+            for row in &touched {
+                if self.state.get(row).is_some_and(|g| g.n <= 0) {
+                    self.state.remove(row);
+                }
+            }
+            if self.state.len() > self.cap {
+                self.cold.put(self.state.drain().collect(), self.keyed).await?;
+            }
+            return Ok(None);
+        }
+        let out = self.emit(ctx, &touched).await?;
         if self.state.len() > self.cap {
             self.cold.put(self.state.drain().collect(), self.keyed).await?;
         }
+        Ok(out)
+    }
+
+    pub(crate) async fn finish(&mut self, ctx: &SessionContext) -> Result<Vec<RecordBatch>> {
+        if !self.defer {
+            return Ok(vec![]);
+        }
+        let mut out = vec![];
+        if !self.state.is_empty() {
+            let mut touched: Vec<OwnedRow> = self.state.keys().cloned().collect();
+            touched.sort_by_key(|r| self.state[r].i);
+            if let Some(b) = self.emit(ctx, &touched).await? {
+                out.push(b);
+            }
+            self.state.clear();
+        }
+        let keys = self.cold.keys().await?;
+        for chunk in keys.chunks(4096) {
+            let groups = self.cold.drain(chunk, &self.rows.parser(), &self.aggs).await?;
+            if groups.is_empty() {
+                continue;
+            }
+            let mut touched: Vec<OwnedRow> = groups.iter().map(|(r, _)| r.clone()).collect();
+            self.state.extend(groups);
+            touched.sort_by_key(|r| self.state[r].i);
+            if let Some(b) = self.emit(ctx, &touched).await? {
+                out.push(b);
+            }
+            self.state.clear();
+        }
+        Ok(out)
+    }
+
+    async fn emit(&mut self, ctx: &SessionContext, touched: &[OwnedRow]) -> Result<Option<RecordBatch>> {
+        let upserts = self.upserts(touched)?;
         if upserts.num_rows() == 0 {
             return Ok(None);
         }

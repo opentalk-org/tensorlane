@@ -9,7 +9,7 @@ use crate::zset::{POS, WEIGHT, df, weighted, weights};
 use arrow_array::types::{UInt32Type, UInt64Type};
 use arrow_array::{ArrayRef, BinaryArray, RecordBatch, UInt32Array, UInt64Array, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use fg_model::ids::{FileId, Key, Pos, TableId, pos_type};
+use fg_model::ids::{FileId, Key, Pos, PosRange, TableId, pos_type};
 use fg_model::wire::{Mark, Msg};
 use fg_model::{Error, Result};
 use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
@@ -71,7 +71,10 @@ impl LazyView {
                 live[k].1.fields().iter().cloned().chain([Arc::new(Field::new(name, DataType::Null, true))]);
             live[k].1 = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
         }
-        let view = View::new(p.ctx.clone(), &p.sql, live, p.block, &p.spill).await?;
+        let mut view = View::new(p.ctx.clone(), &p.sql, live, p.block, &p.spill).await?;
+        if p.finite.is_some() {
+            view.defer_agg();
+        }
         let ordered = match (&p.finite, view.row_local()) {
             (Some(dir), true) => order(&p.ctx, &p.sql).await?.map(|by| Ordered::new(dir, by, p.block)),
             _ => None,
@@ -290,11 +293,16 @@ pub(crate) struct Ordered {
     writer: Option<FileWriter<std::fs::File>>,
     by: Vec<SortExpr>,
     block: i64,
+    voided: Vec<PosRange>,
 }
 
 impl Ordered {
     pub(crate) fn new(dir: &std::path::Path, by: Vec<SortExpr>, block: i64) -> Ordered {
-        Ordered { path: dir.join("ordered.arrow"), writer: None, by, block }
+        Ordered { path: dir.join("ordered.arrow"), writer: None, by, block, voided: vec![] }
+    }
+
+    pub(crate) fn void(&mut self, ranges: &[PosRange]) {
+        self.voided.extend_from_slice(ranges);
     }
 
     pub(crate) fn hold(&mut self, rows: &RecordBatch) -> Result<()> {
@@ -319,7 +327,8 @@ impl Ordered {
         let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
         let path = self.path.to_str().ok_or_else(|| df("a non-UTF-8 spill path"))?;
         let rows = ctx.read_arrow(path, ArrowReadOptions::default()).await.map_err(df)?;
-        Ok(positioned(rows.sort(self.by).map_err(df)?.execute_stream().await.map_err(df)?, self.block))
+        let stream = rows.sort(self.by).map_err(df)?.execute_stream().await.map_err(df)?;
+        Ok(positioned(stream, self.block, self.voided))
     }
 }
 
@@ -328,24 +337,43 @@ pub(crate) async fn whole(
     sql: &str,
     block: i64,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-    Ok(positioned(ctx.sql(sql).await.map_err(df)?.execute_stream().await.map_err(df)?, block))
+    Ok(positioned(ctx.sql(sql).await.map_err(df)?.execute_stream().await.map_err(df)?, block, vec![]))
 }
 
-fn positioned(rows: SendableRecordBatchStream, block: i64) -> BoxStream<'static, Result<RecordBatch>> {
+fn positioned(
+    rows: SendableRecordBatchStream,
+    block: i64,
+    voided: Vec<PosRange>,
+) -> BoxStream<'static, Result<RecordBatch>> {
     let mut next = 0i64;
-    rows.map(move |b| {
-        let b = b.map_err(df)?;
-        let at: Vec<Pos> = (next..next + b.num_rows() as i64).map(|i| Pos(vec![block, i])).collect();
-        next += b.num_rows() as i64;
-        let keep = |i: &usize| {
-            b.schema().field(*i).name() != POS && !b.schema().field(*i).name().starts_with("__fg_")
-        };
-        let b = b.project(&(0..b.num_columns()).filter(keep).collect::<Vec<_>>())?;
-        let (mut fields, mut columns) = (b.schema().fields().to_vec(), b.columns().to_vec());
-        fields.push(Arc::new(Field::new(POS, pos_type(), false)));
-        columns.push(Arc::new(Pos::to_arrow(&at)) as ArrayRef);
-        let b = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
-        weighted(&b, &vec![1; b.num_rows()])
+    rows.filter_map(move |b| {
+        let res: Result<Option<RecordBatch>> = (|| {
+            let mut b = b.map_err(df)?;
+            if !voided.is_empty() {
+                let keep: Vec<bool> = crate::zset::positions(&b)?
+                    .iter()
+                    .map(|p| !voided.iter().any(|r| r.contains(p)))
+                    .collect();
+                if keep.iter().any(|&k| !k) {
+                    b = filter_record_batch(&b, &keep.into())?;
+                }
+            }
+            if b.num_rows() == 0 {
+                return Ok(None);
+            }
+            let at: Vec<Pos> = (next..next + b.num_rows() as i64).map(|i| Pos(vec![block, i])).collect();
+            next += b.num_rows() as i64;
+            let keep = |i: &usize| {
+                b.schema().field(*i).name() != POS && !b.schema().field(*i).name().starts_with("__fg_")
+            };
+            let b = b.project(&(0..b.num_columns()).filter(keep).collect::<Vec<_>>())?;
+            let (mut fields, mut columns) = (b.schema().fields().to_vec(), b.columns().to_vec());
+            fields.push(Arc::new(Field::new(POS, pos_type(), false)));
+            columns.push(Arc::new(Pos::to_arrow(&at)) as ArrayRef);
+            let b = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+            Ok(Some(weighted(&b, &vec![1; b.num_rows()])?))
+        })();
+        std::future::ready(res.transpose())
     })
     .boxed()
 }

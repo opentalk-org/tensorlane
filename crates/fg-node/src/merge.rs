@@ -119,12 +119,15 @@ pub(crate) async fn follow(
     tokio::select! { _ = forwarding => {}, () = watching => {} }
 }
 
+pub(crate) type Watched = Arc<std::sync::Mutex<BTreeMap<TableId, u64>>>;
+
 pub(crate) struct Watch {
     store: Store,
     lease: Lease,
     tables: Vec<(TableId, u64, Reads, Option<BTreeSet<String>>)>,
     pins: BTreeMap<TableId, fg_store::objstore::Pins>,
     early: BTreeSet<FileId>,
+    watched: Watched,
 }
 
 impl Watch {
@@ -136,7 +139,18 @@ impl Watch {
         let read = |t: TableId| lease.lance.iter().find(|l| l.0 == t).map_or(0, |l| l.1);
         let tables: Vec<_> = inputs.into_iter().map(|(t, w, c)| (t, read(t), w, c)).collect();
         let pins = tables.iter().map(|w| (w.0, store.pin_manifests(&[(w.0, w.1)]))).collect();
-        Watch { store, lease: lease.clone(), tables, pins, early: BTreeSet::new() }
+        Watch {
+            store,
+            lease: lease.clone(),
+            tables,
+            pins,
+            early: BTreeSet::new(),
+            watched: Default::default(),
+        }
+    }
+
+    pub(crate) fn watched(mut self, watched: Watched) -> Watch {
+        (self.watched = watched, self).1
     }
 
     pub(crate) fn tables(&self) -> Vec<TableId> {
@@ -180,15 +194,24 @@ impl Watch {
                     });
                 }
             } else {
+                self.watched.lock().unwrap().insert(t, new);
                 let gone: Vec<_> =
                     diff.deleted.iter().map(|(_, p)| PosRange { lo: p.clone(), hi: p.successor() }).collect();
-                if !gone.is_empty() {
+                let mut hi = gone.iter().filter_map(|r| r.hi.clone().or_else(|| r.lo.successor())).max();
+                let voided = !gone.is_empty();
+                if voided {
                     out.push(Event { table: t, msg: Msg::Void(gone) });
                 }
                 for f in diff.added.into_iter().filter(|f| !self.early.remove(f)) {
                     for batch in version(new).fragment(&self.store, f, &named).await? {
+                        if voided {
+                            super::high(&batch, &mut hi)?;
+                        }
                         out.push(Event { table: t, msg: Msg::Rows { batch, file: f } });
                     }
+                }
+                if let Some(hi) = hi.filter(|_| voided) {
+                    out.push(Event { table: t, msg: Msg::Mark(Mark::Advanced(hi)) });
                 }
             }
             *read = new;
@@ -219,6 +242,7 @@ impl Rescan {
             ordered: true,
             columns: super::listed(spec),
             skip: Default::default(),
+            voids: vec![],
         };
         Rescan { store, lease, input, region }
     }

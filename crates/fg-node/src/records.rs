@@ -35,10 +35,12 @@ pub(crate) async fn open_values(
     let mut hexes = vec![];
     for node in graph.nodes.values_mut() {
         use fg_logic::ir::Node::{Actor, Column, Rows, Value};
-        if let Column { params, .. } | Value { params, .. } | Rows { params, .. } | Actor { params, .. } =
-            node
+        if let Column { op, params, .. }
+        | Value { op, params, .. }
+        | Rows { op, params, .. }
+        | Actor { op, params, .. } = node
         {
-            params.values_mut().for_each(|p| each(p, &mut hexes));
+            params.values_mut().chain(op.init.values_mut()).for_each(|p| each(p, &mut hexes));
         }
     }
     for hex in hexes {

@@ -1,6 +1,7 @@
 //! `Runtime` (a local store, hosted here or by the first process that opened it) and `Client` (a
 //! cluster). Each method is one `Rpc`; option dicts arrive in the JSON shapes of `fg_model::rpc`.
 
+use crate::blobs::blob_paths;
 use crate::errors::{FieldgraphError, Raise, job, job_meta, json, run_options, table_options, worker};
 use crate::{Batches, Hold, Lines, block};
 use arrow_array::RecordBatch;
@@ -45,12 +46,8 @@ impl Client {
             client.rpc(Rpc::Open { project: name, store }, vec![]).await?;
             Ok(client)
         });
-        Ok(PyClassInitializer::from(Runtime {
-            conn: Conn::Cluster(client.py()?),
-            actors: Default::default(),
-            hold,
-        })
-        .add_subclass(Client))
+        let rt = Runtime { conn: Conn::Cluster(client.py()?), actors: Default::default(), hold };
+        Ok(PyClassInitializer::from(rt).add_subclass(Client))
     }
 }
 
@@ -83,11 +80,8 @@ impl Runtime {
         blobs: &Bound<PyDict>,
         options: &Bound<PyDict>,
     ) -> PyResult<()> {
-        let (blobs, rpc) = (
-            crate::blobs::blob_paths(Some(blobs))?,
-            Rpc::Define { table: name, options: table_options(options)? },
-        );
-        self.done_blobs(py, rpc, &blobs, frames(rows.0))
+        let (blobs, options) = (blob_paths(Some(blobs))?, table_options(options)?);
+        self.done_blobs(py, Rpc::Define { table: name, options }, &blobs, frames(rows.0))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -101,12 +95,20 @@ impl Runtime {
         ir: Vec<u8>,
         blobs: Option<&Bound<PyDict>>, // the source's code bundle
     ) -> PyResult<()> {
-        let (options, blobs) = (table_options(options)?, crate::blobs::blob_paths(blobs)?);
+        let (options, blobs) = (table_options(options)?, blob_paths(blobs)?);
         self.done_blobs(py, Rpc::DefineWriter { table: name, source, column, options, ir }, &blobs, vec![])
     }
 
-    fn define_view(&self, py: Python<'_>, name: String, sql: String, params: &Bound<PyAny>) -> PyResult<()> {
-        self.done(py, Rpc::DefineView { name, sql, params: json(params)? }, vec![])
+    #[pyo3(signature = (name, sql, params, pending=None))]
+    fn define_view(
+        &self,
+        py: Python<'_>,
+        name: String,
+        sql: String,
+        params: &Bound<PyAny>,
+        pending: Option<Vec<u8>>,
+    ) -> PyResult<()> {
+        self.done(py, Rpc::DefineView { name, sql, params: json(params)?, ir: pending }, vec![])
     }
 
     fn append(
@@ -116,8 +118,7 @@ impl Runtime {
         rows: PyArrowType<RecordBatch>,
         blobs: &Bound<PyDict>,
     ) -> PyResult<()> {
-        let blobs = crate::blobs::blob_paths(Some(blobs))?;
-        self.done_blobs(py, Rpc::Append { table: name }, &blobs, vec![rows.0])
+        self.done_blobs(py, Rpc::Append { table: name }, &blob_paths(Some(blobs))?, vec![rows.0])
     }
 
     fn update(
@@ -128,8 +129,7 @@ impl Runtime {
         row: PyArrowType<RecordBatch>,
         blobs: &Bound<PyDict>,
     ) -> PyResult<()> {
-        let blobs = crate::blobs::blob_paths(Some(blobs))?;
-        self.done_blobs(py, Rpc::Update { table: name, id: row_id }, &blobs, vec![row.0])
+        self.done_blobs(py, Rpc::Update { table: name, id: row_id }, &blob_paths(Some(blobs))?, vec![row.0])
     }
 
     fn delete(&self, py: Python<'_>, name: String, row_id: String) -> PyResult<()> {
@@ -169,7 +169,7 @@ impl Runtime {
     ) -> PyResult<String> {
         let workers = workers.iter().map(|w| worker(w.cast()?)).collect::<PyResult<_>>()?;
         let submit = Submit { ir, options: run_options(options)?, workers, meta: job_meta(meta)? };
-        let blobs = crate::blobs::blob_paths(blobs)?;
+        let blobs = blob_paths(blobs)?;
         match block(py, self.client().rpc_blobs(Rpc::Run(Box::new(submit)), &blobs, vec![])).py()?.0 {
             Reply::Job(job) => Ok(job.to_string()),
             other => Err(unexpected(&other)).py(),
@@ -249,8 +249,7 @@ impl Runtime {
         Ok(d)
     }
 
-    /// `pending`: the IR of the handle's column definitions no run submitted; they read as
-    /// unstored recipes for this query only.
+    /// `pending`: IR of uncommitted column defs; they read as unstored recipes for this query only.
     #[pyo3(signature = (query, params=None, pending=None))]
     fn sql(
         &self,
@@ -339,8 +338,7 @@ impl Runtime {
         }
     }
 
-    /// A failed or partial job's summary on stderr (pyi `Job.wait`): its error, then each op's
-    /// first row error with the count of failed rows.
+    /// Failed or partial job summary on stderr: its error, then each op's count and first row error.
     fn summary(&self, py: Python<'_>, id: &str) -> PyResult<()> {
         let mut lines = vec![];
         if let Reply::Status { error: Some(e), .. } = self.call(py, Rpc::Status { job: job(id)? })? {
@@ -349,8 +347,7 @@ impl Runtime {
         let q = format!(
             "SELECT concat(op, ': ', CAST(count(*) AS VARCHAR), ' rows failed, first: ', min(concat(error_type, ': ', message))) FROM fg.errors WHERE job = '{id}' GROUP BY op ORDER BY op"
         );
-        let (params, ir) = ("null".into(), None);
-        for b in self.rows(py, Rpc::Sql { query: q, params, ir })? {
+        for b in self.rows(py, Rpc::Sql { query: q, params: "null".into(), ir: None })? {
             let text = arrow_array::cast::AsArray::as_string_opt::<i32>(b.column(0));
             lines.extend(text.into_iter().flat_map(|a| a.iter().flatten().map(|l| format!("job {id}: {l}"))));
         }

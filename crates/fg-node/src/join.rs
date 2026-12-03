@@ -300,7 +300,14 @@ impl Joined {
 
 fn stack(parts: &[RecordBatch]) -> Result<Option<(RecordBatch, Vec<i8>)>> {
     let Some(first) = parts.first() else { return Ok(None) };
-    let rows = consolidate(&concat_batches(&first.schema(), parts)?)?;
+    let fields: Vec<_> =
+        first.schema().fields().iter().map(|f| f.as_ref().clone().with_nullable(true)).collect();
+    let schema = std::sync::Arc::new(arrow_schema::Schema::new_with_metadata(
+        fields,
+        first.schema().metadata().clone(),
+    ));
+    let aligned = parts.iter().map(|b| crate::spill::by_name(&schema, b)).collect::<Result<Vec<_>>>()?;
+    let rows = consolidate(&concat_batches(&schema, &aligned)?)?;
     let w = weights(&rows)?;
     Ok(Some((rows, w)))
 }

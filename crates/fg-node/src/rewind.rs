@@ -65,7 +65,7 @@ impl Range {
         if c.state.is_none() {
             self.done(ChainStatus::Returned, sink)?;
         }
-        while self.cutoff.is_some() && self.spec.streams.is_empty() {
+        while matches!(&self.cutoff, Some(Cutoff::Hashing(c)) if self.chain.covers(c)) {
             Box::pin(self.decide(sink)).await?;
         }
         Ok(())
@@ -131,6 +131,8 @@ impl Range {
         self.restarts += 1;
         let open = self.chain.reopen();
         self.void(open, sink);
+        let stale = self.chain.discard();
+        self.void(stale, sink);
         (self.run, self.cutoff) = (None, None);
         let held = self.held.replace((VecDeque::new(), 0));
         let fed = std::mem::replace(&mut self.seen, self.chain.after().clone());
@@ -195,7 +197,23 @@ impl Range {
     pub(crate) fn edited(&mut self, input: u32, gone: &[PosRange]) -> Result<()> {
         let table = &self.spec.streams[input as usize].table;
         let seen = self.seen.get(&input);
-        let hit: Vec<&PosRange> = gone.iter().filter(|r| seen.is_some_and(|s| r.lo <= *s)).collect();
+        let hit: Vec<&PosRange> = gone
+            .iter()
+            .filter(|rg| {
+                seen.is_some_and(|s| rg.lo <= *s)
+                    && (self.chain.bucket.is_none()
+                        || self.past.iter().flat_map(|l| &l.reads).any(|r| {
+                            r.producer == input
+                                && r.hi.as_ref().is_some_and(|hi| hi >= &rg.lo)
+                                && r.lo.as_ref().is_none_or(|lo| rg.hi.as_ref().is_none_or(|h| lo < h))
+                        })
+                        || self
+                            .chain
+                            .after()
+                            .get(&input)
+                            .is_none_or(|a| rg.hi.as_ref().is_none_or(|h| h > a)))
+            })
+            .collect();
         let closed = self.chain.after().get(&input).is_some_and(|a| hit.iter().any(|r| r.lo <= *a));
         if let Some(lo) = hit.iter().map(|r| &r.lo).min().filter(|_| closed) {
             let reads = |l: &&LinkRecord| {
@@ -276,8 +294,13 @@ impl Range {
             let mut scan = self.host.rescan(s.id);
             while let Some(msg) = scan.next().await {
                 let Msg::Rows { batch, file } = msg? else { continue };
-                let keep = crate::chain::positions(&batch)?.into_iter().map(|p| {
-                    lo.is_none_or(|a| p > *a)
+                let ids = match (self.chain.bucket, self.by.as_deref()) {
+                    (Some(_), Some(by)) => Some(crate::lazy_bucket::bucket_ids(&batch, by)?),
+                    _ => None,
+                };
+                let keep = crate::chain::positions(&batch)?.into_iter().enumerate().map(|(j, p)| {
+                    ids.as_ref().is_none_or(|bs| Some(bs[j]) == self.chain.bucket)
+                        && lo.is_none_or(|a| p > *a)
                         && hi.is_some_and(|f| p <= *f)
                         && !edited.iter().any(|r| r.contains(&p))
                 });
@@ -289,6 +312,10 @@ impl Range {
         }
         let open = self.chain.rewound(k, &self.past, after);
         self.void(open, sink);
+        if self.chain.bucket.is_some() {
+            let stale = self.chain.finish();
+            self.void(stale, sink);
+        }
         self.past.retain(|l| l.k < k);
         (self.restarts, self.run, self.mark) = (self.restarts + 1, None, BTreeMap::new());
         let check = !self.spec.refresh && self.chain.bucket.is_none();

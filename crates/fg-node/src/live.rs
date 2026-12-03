@@ -81,12 +81,25 @@ impl Edge {
             }
         }
         let mut at: HashMap<&Pos, usize> = pos.iter().enumerate().map(|(i, p)| (p, i)).collect();
-        let (mut batch, mut rest, mut added) = (typed(batch, &self.types)?, VecDeque::new(), vec![]);
+        let (mut batch, mut rest, mut added, mut deferred) =
+            (typed(batch, &self.types)?, VecDeque::new(), vec![], vec![]);
         for msg in std::mem::take(&mut self.pending) {
             let (live, file) = match msg {
                 Msg::Rows { batch, file } => (batch, file),
                 Msg::Void(gone) => {
                     at.retain(|p, _| !gone.iter().any(|r| r.contains(p)));
+                    for b in std::mem::take(&mut added) {
+                        let Some(ps) = super::positions(&b)? else {
+                            added.push(b);
+                            continue;
+                        };
+                        let mask: BooleanArray =
+                            ps.iter().map(|p| Some(!gone.iter().any(|r| r.contains(p)))).collect();
+                        let b = filter_record_batch(&b, &mask)?;
+                        if b.num_rows() > 0 {
+                            added.push(b);
+                        }
+                    }
                     self.voided.extend(gone.iter().cloned());
                     let keep: Vec<_> = match at.keys().max().copied() {
                         Some(hi) => {
@@ -95,6 +108,7 @@ impl Edge {
                         None => gone,
                     };
                     if !keep.is_empty() {
+                        deferred.extend(keep.iter().cloned());
                         rest.push_back(Msg::Void(keep));
                     }
                     continue;
@@ -131,7 +145,7 @@ impl Edge {
             if pairs.len() < live.num_rows() {
                 let (mut inside, mut after, hi_live) = (vec![], vec![], pos.last());
                 for (j, p) in lp.iter().enumerate().filter(|(_, p)| !at.contains_key(p)) {
-                    if hi_live.is_some_and(|h| p <= h) && !self.voided.iter().any(|r| r.contains(p)) {
+                    if hi_live.is_some_and(|h| p <= h) && !deferred.iter().any(|r| r.contains(p)) {
                         inside.push(j as u32);
                     } else {
                         after.push(j as u32);

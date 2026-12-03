@@ -152,35 +152,59 @@ impl Actor {
     }
 
     async fn attempt(&mut self, args: Vec<RecordBatch>) -> Result<Tried> {
-        if self.stream.is_none() {
-            self.stream = Some(self.open().await?.into());
-        }
-        let stream = self.stream.clone().expect("an open actor stream");
-        let unsent = self.session.pending.iter().zip(args).skip(self.session.sent);
-        let calls: Vec<_> =
-            unsent.map(|(p, body)| ActorCall { seq: p.0, method: p.2.clone(), body }).collect();
-        for call in calls {
-            stream.send(Msg::ActorCall(call)).await?;
-            self.session.sent += 1;
-        }
-        let (mut reply, mut state, mut attempts) = (None, None, 1);
+        let timeout = self.op.exec.timeout_ms.map(std::time::Duration::from_millis);
+        let mut attempts = 1;
         loop {
-            match stream.recv().await? {
-                Some(Msg::Return(r)) => reply = Some(r.body),
-                Some(Msg::Stats(_)) => match reply.take() {
-                    Some(reply) => return Ok((Ok(reply), state, attempts)),
-                    None => (attempts, state) = (attempts + 1, None),
-                },
-                Some(Msg::Error { type_name, message, traceback }) => {
-                    return Ok((
-                        Err(Error::Failed(format!("{type_name}\n{message}\n{traceback}"))),
-                        None,
-                        attempts,
-                    ));
+            if self.stream.is_none() {
+                self.stream = Some(self.open().await?.into());
+            }
+            let stream = self.stream.clone().expect("an open actor stream");
+            let unsent = self.session.pending.iter().zip(&args).skip(self.session.sent);
+            let calls: Vec<_> =
+                unsent.map(|(p, b)| ActorCall { seq: p.0, method: p.2.clone(), body: b.clone() }).collect();
+            for call in calls {
+                stream.send(Msg::ActorCall(call)).await?;
+                self.session.sent += 1;
+            }
+            let (mut reply, mut state) = (None, None);
+            let mut deadline = timeout.map(|t| tokio::time::Instant::now() + t);
+            loop {
+                let got = match (timeout, deadline) {
+                    (Some(t), Some(until)) => match tokio::time::timeout_at(until, stream.recv()).await {
+                        Ok(msg) => msg?,
+                        Err(_) => {
+                            stream.abandon();
+                            (self.stream, self.session.sent) = (None, 0);
+                            if attempts < self.op.exec.retries.max(1) {
+                                attempts += 1;
+                                break;
+                            }
+                            let msg = format!("TimeoutError\nthe call ran over its timeout of {t:?}\n");
+                            return Ok((Err(Error::Failed(msg)), None, attempts));
+                        }
+                    },
+                    _ => stream.recv().await?,
+                };
+                match got {
+                    Some(Msg::Return(r)) => reply = Some(r.body),
+                    Some(Msg::Stats(_)) => match reply.take() {
+                        Some(reply) => return Ok((Ok(reply), state, attempts)),
+                        None => {
+                            (attempts, state) = (attempts + 1, None);
+                            deadline = timeout.map(|t| tokio::time::Instant::now() + t);
+                        }
+                    },
+                    Some(Msg::Error { type_name, message, traceback }) => {
+                        return Ok((
+                            Err(Error::Failed(format!("{type_name}\n{message}\n{traceback}"))),
+                            None,
+                            attempts,
+                        ));
+                    }
+                    Some(Msg::Checkpoint(c)) => state = Some(c.body),
+                    Some(_) => {}
+                    None => return Err(Error::Transient("the actor stream ended".into())),
                 }
-                Some(Msg::Checkpoint(c)) => state = Some(c.body),
-                Some(_) => {}
-                None => return Err(Error::Transient("the actor stream ended".into())),
             }
         }
     }

@@ -253,7 +253,10 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             s.place(&table, options.store.as_deref()).await?;
             reply(Reply::Done)
         }
-        Rpc::DefineView { name, sql, params } => reply(s.define_view(&name, &sql, &params).await?),
+        Rpc::DefineView { name, sql, params, ir } => {
+            let pending = pending(s, ir.as_deref()).await?;
+            reply(s.define_view(&name, &sql, &params, &pending).await?)
+        }
         Rpc::GetValue { name, fields } => rows(vec![crate::values::value(s, &name, &fields).await?]),
         Rpc::GetBlob { hash } => reply(Reply::Blob(s.blob_info(&hash).await?)),
         Rpc::ActorOpen { name, ir, bundle, workers, .. } => {
@@ -282,15 +285,18 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             rows(vec![])
         }
         Rpc::Diagram { ir } => {
+            let sub = fg_model::rpc::Submit { ir: ir.clone(), ..Default::default() };
+            let filled = crate::options::stored_recipes(&s.catalog, &sub).await?;
+            let ir = filled.as_ref().map_or(&ir[..], |f| &f.ir[..]);
             let plan =
-                crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir, Some(&Default::default())).await?;
+                crate::facts::plan(&s.store, &s.catalog, &s.facts, ir, Some(&Default::default())).await?;
             let tables = s.catalog.tables().await?.into_iter().map(|t| t.name).collect();
             let d = fg_logic::diagram::diagram(
                 &plan.graph,
                 &plan.selection,
                 &plan.views,
                 &tables,
-                &Default::default(),
+                &plan.graph.groups,
             );
             reply(Reply::Diagram(crate::edges::drawn(s, &plan, d).await?.to_string()))
         }

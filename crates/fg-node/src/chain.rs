@@ -260,9 +260,12 @@ impl Chain {
             reads: std::mem::take(&mut self.spans).into_values().collect(),
             rows: std::mem::take(&mut self.rows),
         };
-        let voids = self.pass(self.k);
-        let cutoff = self.advance(link.state.clone(), link.key);
-        Closed { link, voids, cutoff: cutoff.filter(|_| self.bucket.is_none()) }
+        let mut voids = self.pass(self.k);
+        let cutoff = self.advance(link.state.clone(), link.key).filter(|_| self.bucket.is_none());
+        if cutoff.is_none() {
+            voids.extend(self.pass(self.k));
+        }
+        Closed { link, voids, cutoff }
     }
 
     pub fn check(&mut self, c: &LinkRecord) -> std::result::Result<(Option<LinkRecord>, Vec<Loc>), ()> {
@@ -293,6 +296,13 @@ impl Chain {
         self.spans.clear();
         self.offsets.clear();
         std::mem::take(&mut self.rows)
+    }
+
+    pub fn discard(&mut self) -> Vec<Loc> {
+        match self.bucket.is_some() {
+            true => self.ahead.drain(..).flat_map(|l| l.rows).collect(),
+            false => self.pass(self.k),
+        }
     }
 
     pub fn seed(&self) -> u64 {

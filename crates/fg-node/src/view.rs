@@ -3,7 +3,7 @@
 use crate::aggregate::{Aggregate, Source};
 use crate::join::{Joined, scans};
 use crate::spill::Spill;
-use crate::zset::{Linear, POS, df, positions, weighted, weights};
+use crate::zset::{Linear, POS, df, positions, typed, weighted, weights, without_addr};
 use arrow_array::{BooleanArray, RecordBatch};
 use arrow_schema::{Field, Schema, SchemaRef};
 use fg_model::ids::{Pos, PosRange};
@@ -51,6 +51,7 @@ impl View {
         block: i64,
         spill: &Spill,
     ) -> Result<View> {
+        let live: Vec<_> = live.into_iter().map(|(n, s)| (n, without_addr(s))).collect();
         let given = spill.clone();
         let spill = &Spill { dir: format!("{}/v{block}", spill.dir), ..spill.clone() };
         let plan = Linear::plan(&ctx, sql, &live).await.map_err(df)?;
@@ -58,7 +59,7 @@ impl View {
         for t in scans(&plan) {
             if !inputs.iter().any(|i| i.0 == t) {
                 let provider = ctx.table_provider(crate::zset::reference(&t)).await.map_err(df)?;
-                inputs.push((t, provider.schema()));
+                inputs.push((t, without_addr(provider.schema())));
                 fixed.push((inputs.len() - 1, provider));
             }
         }
@@ -78,12 +79,19 @@ impl View {
         fields.push(Arc::new(Field::new(POS, fg_model::ids::pos_type(), false)));
         let stored = Arc::new(Schema::new(fields));
         let class = fg_store::classify::classify(&plan);
-        let fixed_driving = matches!(
-            &class,
-            fg_store::classify::ViewClass::RowLocal { driving, .. }
-                if fixed.iter().any(|(k, _)| driving.contains(&inputs[*k].0))
-        );
-        let shape = if crate::zset::aggregate(&plan).is_some() {
+        let is_fixed = |c: &fg_store::classify::ViewClass| {
+            matches!(
+                c,
+                fg_store::classify::ViewClass::RowLocal { driving, .. }
+                    if fixed.iter().any(|(k, _)| driving.contains(&inputs[*k].0))
+            )
+        };
+        let fixed_driving = is_fixed(&class);
+        let row_agg = crate::zset::aggregate(&plan).is_some_and(|a| {
+            let inner = fg_store::classify::classify(&a.input);
+            matches!(inner, fg_store::classify::ViewClass::RowLocal { .. }) && !is_fixed(&inner)
+        });
+        let shape = if row_agg && !fixed_driving {
             Shape::Set(Box::new(Aggregate::new(&ctx, plan, &inputs, (block, driving), spill)?))
         } else if matches!(class, fg_store::classify::ViewClass::SetBased { .. }) || fixed_driving {
             Shape::Batch(vec![vec![]; live.len()])
@@ -115,6 +123,26 @@ impl View {
 
     pub(crate) fn row_local(&self) -> bool {
         matches!(self.shape, Shape::Linear(_))
+    }
+
+    pub(crate) fn defer_agg(&mut self) {
+        if let Shape::Set(agg) = &mut self.shape {
+            agg.defer = true;
+        }
+    }
+
+    pub(crate) fn void(&mut self, k: usize, ranges: &[PosRange]) -> Result<()> {
+        let Shape::Batch(bufs) = &mut self.shape else { return Ok(()) };
+        let Some(buf) = bufs.get_mut(k) else { return Ok(()) };
+        for batch in buf.iter_mut() {
+            let keep: Vec<bool> =
+                positions(batch)?.iter().map(|p| !ranges.iter().any(|r| r.contains(p))).collect();
+            if keep.iter().any(|&k| !k) {
+                *batch = filter_record_batch(batch, &BooleanArray::from(keep))?;
+            }
+        }
+        buf.retain(|b| b.num_rows() > 0);
+        Ok(())
     }
 
     pub(crate) fn fixed_count(&self) -> usize {
@@ -177,8 +205,17 @@ impl View {
     pub(crate) async fn finish(
         &mut self,
     ) -> Result<Option<futures::stream::BoxStream<'static, Result<RecordBatch>>>> {
-        let Shape::Batch(bufs) = &mut self.shape else { return Ok(None) };
-        for (k, batches) in std::mem::take(bufs).into_iter().enumerate() {
+        let bufs = match &mut self.shape {
+            Shape::Linear(_) => return Ok(None),
+            Shape::Set(agg) => {
+                let batches = agg.finish(&self.ctx).await?;
+                return Ok(
+                    (!batches.is_empty()).then(|| futures::stream::iter(batches.into_iter().map(Ok)).boxed())
+                );
+            }
+            Shape::Batch(bufs) => std::mem::take(bufs),
+        };
+        for (k, batches) in bufs.into_iter().enumerate() {
             let (name, schema) = (&self.inputs[k].0, &self.inputs[k].1);
             let cols: Vec<usize> = (0..schema.fields().len())
                 .filter(|&i| schema.field(i).name() != crate::zset::WEIGHT)
@@ -327,30 +364,6 @@ fn conform(delta: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     let fields: Vec<Arc<Field>> =
         schema.fields().iter().map(|f| Arc::new(f.as_ref().clone().with_nullable(true))).collect();
     weighted(&RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?, &weights(delta)?)
-}
-
-fn typed(rows: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
-    let null = |f: &Arc<Field>| crate::feed::live::untyped(f.data_type());
-    let lacks = |f: &&Arc<Field>| rows.column_by_name(f.name()).is_none();
-    if !rows.schema().fields().iter().any(null) && !schema.fields().iter().any(|f| lacks(&f)) {
-        return Ok(rows.clone());
-    }
-    let (mut fields, mut columns) = (vec![], vec![]);
-    for f in schema.fields().iter().filter(lacks) {
-        fields.push(Arc::new(f.as_ref().clone().with_nullable(true)));
-        columns.push(arrow_array::new_null_array(f.data_type(), rows.num_rows()));
-    }
-    for (f, c) in rows.schema().fields().iter().zip(rows.columns()) {
-        let to = schema.field_with_name(f.name()).ok().filter(|_| null(f));
-        fields.push(to.map_or(f.clone(), |to| {
-            Arc::new(f.as_ref().clone().with_data_type(to.data_type().clone()).with_nullable(true))
-        }));
-        columns.push(match to {
-            Some(to) => fg_store::schema::cast(f.name(), c, to.data_type())?,
-            None => c.clone(),
-        });
-    }
-    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
 #[cfg(test)]

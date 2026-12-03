@@ -173,9 +173,22 @@ pub async fn update(cx: &Ctx<'_>, table: &str, id: &str, row: &RecordBatch) -> R
     let schema = row.schema();
     let own = |i: &usize| schema.field(*i).name() == "_id" && ids(row).is_ok_and(|v| v == [id]);
     unreserved(&row.project(&(0..row.num_columns()).filter(|i| !own(i)).collect::<Vec<_>>())?)?;
-    let old = read(cx, t, &[id]).await?;
+    let mut old = read(cx, t, &[id]).await?;
     found(&[id.to_owned()], &old)?;
+    let named: Vec<_> = schema.fields().iter().filter(|f| user(f.name())).collect();
+    if named.is_empty() {
+        return Err(Error::Invalid("an update needs a value".into()));
+    }
+    for f in named {
+        if old.schema().field_with_name(f.name()).is_err() {
+            return Err(Error::Invalid(format!("no column {:?} to update", f.name())));
+        }
+    }
+    let before = cx.catalog.head(t).await?;
     let row = crate::literal::typed(cx, (t, table), row).await?;
+    if cx.catalog.head(t).await? != before {
+        old = read(cx, t, &[id]).await?;
+    }
     if let (Some(a), Some(b)) = (old.column_by_name("id"), row.column_by_name("id"))
         && !same(a, 0, b, 0)
     {

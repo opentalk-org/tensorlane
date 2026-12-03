@@ -183,7 +183,10 @@ fn lance_err(e: impl std::fmt::Display) -> Error {
 }
 
 pub(crate) fn keep_ids(new: &mut lance::datatypes::Field, old: &lance::datatypes::Field, next: &mut i32) {
-    if old.data_type() == DataType::Null && new.data_type() != DataType::Null {
+    if old.data_type() == DataType::Null
+        && new.data_type() != DataType::Null
+        && (old.parent_id < 0 || !new.children.is_empty())
+    {
         return fresh_ids(new, old.parent_id, next);
     }
     (new.id, new.parent_id) = (old.id, old.parent_id);

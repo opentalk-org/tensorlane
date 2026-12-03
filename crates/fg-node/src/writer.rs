@@ -20,7 +20,7 @@ use std::sync::Arc;
 pub(crate) fn writers(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Writer>> {
     let mut out = vec![];
     for name in &ir.run {
-        let (Name::Writer { source, .. }, Some(fg_logic::ir::Node::Writer { column, rank })) =
+        let (Name::Writer { table, source }, Some(fg_logic::ir::Node::Writer { column, rank })) =
             (name, ir.graph.nodes.get(name))
         else {
             continue;
@@ -31,9 +31,10 @@ pub(crate) fn writers(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Writer>> {
         let head = lease.heads.iter().find(|h| &h.0 == source);
         let t = head.ok_or_else(|| Error::Invalid(format!("the lease has no head of {source}")))?.1;
         let rank = rank.ok_or_else(|| Error::Invalid(format!("writer {source} has no rank")))?;
-        let output = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
+        let table = lease.heads.iter().find(|h| h.0 == *table).map_or(lease.table, |h| h.1);
+        let output = lease.lance.iter().find(|l| l.0 == table).map(|l| (table, l.1));
         let (name, value, sent, stages) = (source.clone(), column.clone(), vec![], vec![]);
-        out.push(Writer { source: t, name, rank, output, sent, value, stages });
+        out.push(Writer { table, source: t, name, rank, output, sent, value, stages });
     }
     Ok(out)
 }
@@ -126,6 +127,7 @@ pub(crate) async fn apply_unstored(
 /// `_source = name`. A source void voids the copies under `[rank]`: those sent in this lease (rows
 /// committed before it were voided at its start).
 pub(crate) struct Writer {
+    table: TableId,
     source: TableId,
     name: String,
     rank: i64,
@@ -253,6 +255,16 @@ impl Writer {
 impl Driver for Writer {
     fn inputs(&self) -> Vec<InputSpec> {
         vec![InputSpec { table: self.source, ordered: true, columns: vec![] }]
+    }
+    fn writes(&self) -> Option<TableId> {
+        Some(self.table)
+    }
+    fn voids(&self, table: TableId) -> Vec<PosRange> {
+        self.output
+            .filter(|o| o.0 == table)
+            .map(|_| PosRange { lo: Pos(vec![self.rank]), hi: Some(Pos(vec![self.rank + 1])) })
+            .into_iter()
+            .collect()
     }
     fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(self.on(ev, sink))

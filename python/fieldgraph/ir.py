@@ -167,7 +167,7 @@ class _Graph:
             self.add(("View", name), {"View": {"sql": sql, "params": "{}"}}, t._groups)
             return name
         if t.name is not None:
-            if t._view is not None:
+            if t._view is not None and ("View", t.name) not in self.nodes:
                 v = {"View": {"sql": t._view, "params": _json(t._params).decode()}}
                 self.add(("View", t.name), v, t._groups)
                 if self.expand_views:
@@ -177,6 +177,7 @@ class _Graph:
                     for tok in toks:
                         ref = tables.get(tok)
                         if ref is not None and ref is not t:
+                            self.table(ref)
                             for col, c in ref._columns.items():
                                 if (star or col in toks) and ("Column", ref.name, col) not in self.nodes:
                                     self.add_column(ref.name, col, c._node, "Stored")

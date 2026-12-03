@@ -58,7 +58,10 @@ def _resume_type(o: Op):
     if ann is inspect.Parameter.empty:
         return None
     if isinstance(ann, str):
-        ns = {**vars(typing), **(getattr(fn, "__globals__", None) or {})}
+        mod_name = getattr(o.fn, "__module__", None)
+        mod = sys.modules.get(bind.codec.MAIN if mod_name == "__main__" else mod_name)
+        mod = mod or sys.modules.get(mod_name)
+        ns = {**vars(typing), **(vars(mod) if mod else {}), **(getattr(fn, "__globals__", None) or {})}
         hint = eval(ann, ns)
     else:
         hint = ann
@@ -271,7 +274,7 @@ async def _actor_rows(inbox: Inbox, o: Op, fn, body, call_key: str) -> None:
                         t, m, tb = _error(e)["Error"].values()
                         values.append(None), errors[0].append(t), errors[1].append(m), errors[2].append(tb)
     raised = dict(zip(("type_name", "message", "traceback"), errors)) if errors else {}
-    inbox.reply({"Return": {"row": 0}}, {"value": values, **raised})
+    inbox.reply_actor(values, raised)
     _send_stats(inbox, start)
 
 
