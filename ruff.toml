@@ -1,2 +1,2 @@
 extend = "python/pyproject.toml"
-extend-exclude = ["docs"]
+extend-exclude = ["docs", "examples/pipelines"]
