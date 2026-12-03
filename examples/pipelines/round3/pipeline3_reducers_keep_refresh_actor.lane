@@ -1,0 +1,104 @@
+// Pipeline 3: Multi-Stage Value Reducers + limit= + Partial Failures + keep=/refresh= + Actor
+// Source: pipeline3_reducers_keep_refresh_actor.py
+// Note: Imperative code swaps (normalize_v2, expand_v2), append/update recovery,
+// and actor method calls (pull, checkpoint, stop, score, crash_now) occur outside static .lane.
+
+from python("./pipeline3_reducers_keep_refresh_actor.py") import (
+  compute_stats,
+  calibrate_params,
+  normalize_v1,
+  CalibratedScorer,
+  feat_op,
+  downstream_op,
+  clean_sensor,
+  use_clean,
+  sum_clean,
+  expand_v1,
+  BanditActor,
+)
+
+let log_path = "./events.log"
+let actor_log_path = "./actor.log"
+
+// Part 3A & 3D: Multi-stage Value reducers + feature normalization
+let calib_split $= {
+  id: str
+  grp: str
+  x: float
+  vec: list
+}
+
+let stats_val $= compute_stats(stream(calib_split.x), log_path)
+let calib_val $= calibrate_params(stats_val.mean, stats_val.std, stats_val.n, 0.1, log_path)
+let scorer = CalibratedScorer(calib = calib_val, log_path = log_path)
+
+let raw_features $= {
+  id: str
+  grp: str
+  x: float
+  vec: list
+  norm $= normalize_v1(raw_features.x, raw_features.vec, calib_val, stats_val.mean, log_path)
+}
+
+let slice_a = sql`
+  SELECT _id
+  FROM ${raw_features}
+  WHERE grp = 'A'
+`
+
+let docs $= {
+  id: str
+  val: int
+  even: bool
+}
+
+let chunks $= {
+  from expand_v1(docs.id, docs.val, log_path)
+}
+
+let slice_even = sql`
+  SELECT _id
+  FROM ${docs}
+  WHERE even = true
+`
+
+// Part 3B: limit= sampling isolation
+let sampled_tbl $= {
+  id: str
+  x: float
+  feat $= feat_op(sampled_tbl.x, log_path)
+  down $= downstream_op(sampled_tbl.feat, log_path)
+}
+
+// Part 3C: Partial row failures & downstream propagation
+let sensor_data $= {
+  id: str
+  x: float
+  corrupt: bool
+  clean $= clean_sensor(sensor_data.x, sensor_data.corrupt, log_path)
+  used $= use_clean(sensor_data.clean, log_path)
+}
+
+let total_val $= sum_clean(stream(sensor_data.clean))
+
+// Part 3E: Checkpointed stateful RL Bandit Actor
+let bandit_log = actor BanditActor(arms = 3, log_path = actor_log_path, resume = "state", idle = 5m)
+
+tune clean_sensor(retries = 2)
+tune use_clean(retries = 1)
+tune sum_clean(retries = 1)
+
+storage raw_features(store = "./store")
+
+run norm_v1(stats_val, calib_val, raw_features.norm)
+run norm_keep(raw_features.norm, keep = [normalize_v1])
+run norm_slice_refresh(raw_features.norm, refresh = { normalize_v1 = slice_a })
+run norm_whole_refresh(raw_features.norm, refresh = [normalize_v1])
+run exp_v1(chunks)
+run exp_keep(chunks, keep = [expand_v1])
+run exp_slice_shrink(chunks, refresh = { expand_v1 = slice_even })
+run sample_10(sampled_tbl.feat, limit = 10)
+run full_after_sample(sampled_tbl.feat, sampled_tbl.down)
+run partial_run(sensor_data.clean, sensor_data.used)
+run reducer_on_partial(total_val)
+run recovered_run(sensor_data.clean, sensor_data.used, total_val)

@@ -1,0 +1,222 @@
+// Pipeline 1: Double-Entry Clearing & Multi-Layer SQL Reconciliation Engine
+// Source: pipeline1_sql_clearing.py
+
+from python("./pipeline1_sql_clearing.py") import (
+  risk_classify,
+  expand_ledger_legs,
+)
+
+let accounts $= {
+  from [
+    { id = "ACC_A", tier = "INST", credit_limit = 200000 },
+    { id = "ACC_B", tier = "INST", credit_limit = 150000 },
+    { id = "ACC_C", tier = "RETAIL", credit_limit = 50000 },
+    { id = "ACC_D", tier = "VIP", credit_limit = 500000 },
+    { id = "CLEARING_HOUSE", tier = "HOUSE", credit_limit = 10000000 },
+  ]
+}
+
+let fx_rates $= {
+  from [
+    { id = "USD", usd_rate_bps = 10000 },
+    { id = "EUR", usd_rate_bps = 11000 },
+    { id = "GBP", usd_rate_bps = 12500 },
+    { id = "JPY", usd_rate_bps = 67 },
+  ]
+}
+
+let trades $= {
+  from [
+    { id = "T01", buyer_id = "ACC_A", seller_id = "ACC_B", notional_cents = 120000, currency = "USD", fee_tier = "STD" },
+    { id = "T02", buyer_id = "ACC_B", seller_id = "ACC_A", notional_cents = 80000, currency = "USD", fee_tier = "VIP" },
+    { id = "T03", buyer_id = "ACC_C", seller_id = "ACC_D", notional_cents = 60000, currency = "EUR", fee_tier = "RETAIL" },
+    { id = "T04", buyer_id = "ACC_D", seller_id = "ACC_C", notional_cents = 30000, currency = "GBP", fee_tier = "VIP" },
+    { id = "T05", buyer_id = "ACC_A", seller_id = "ACC_C", notional_cents = 250000, currency = "EUR", fee_tier = "STD" },
+    { id = "T06", buyer_id = "ACC_B", seller_id = "ACC_D", notional_cents = 1000000, currency = "JPY", fee_tier = "STD" },
+    { id = "T07", buyer_id = "ACC_C", seller_id = "ACC_A", notional_cents = 15000, currency = "USD", fee_tier = "RETAIL" },
+    { id = "T08", buyer_id = "ACC_A", seller_id = "ACC_D", notional_cents = 95000, currency = "GBP", fee_tier = "VIP" },
+  ]
+  risk_info $= risk_classify(trades.notional_cents, trades.currency, trades.fee_tier)
+}
+
+let adjustments $= {
+  from [
+    { id = "ADJ1", account_id = "ACC_A", currency = "USD", signed_cents = 5000 },
+    { id = "ADJ2", account_id = "CLEARING_HOUSE", currency = "USD", signed_cents = -5000 },
+    { id = "ADJ3", account_id = "ACC_C", currency = "EUR", signed_cents = -10000 },
+    { id = "ADJ4", account_id = "CLEARING_HOUSE", currency = "EUR", signed_cents = 10000 },
+  ]
+}
+
+let ledger_legs $= {
+  from expand_ledger_legs(
+    trades.id,
+    trades.buyer_id,
+    trades.seller_id,
+    trades.notional_cents,
+    trades.currency,
+    trades.risk_info,
+  )
+}
+
+let enriched_legs $= sql`
+  SELECT
+    l._id,
+    l.trade_id,
+    l.account_id,
+    l.counterparty_id,
+    l.leg_type,
+    l.currency,
+    CAST((l.signed_cents * f.usd_rate_bps) / 10000 AS BIGINT) AS signed_usd_cents,
+    CAST((l.abs_cents * f.usd_rate_bps) / 10000 AS BIGINT) AS abs_usd_cents,
+    a.tier AS account_tier,
+    a.credit_limit AS credit_limit,
+    t.risk_info['risk_band'] AS risk_band
+  FROM ${ledger_legs} l
+  INNER JOIN ${fx_rates} f ON l.currency = f._id
+  INNER JOIN ${trades} t ON l.trade_id = t._id
+  LEFT JOIN ${accounts} a ON l.account_id = a._id
+`
+
+let all_postings $= sql`
+  SELECT
+    'LEG:' || _id AS _id,
+    account_id,
+    counterparty_id,
+    currency,
+    signed_usd_cents,
+    abs_usd_cents,
+    'TRADE' AS source_kind
+  FROM ${enriched_legs}
+  UNION ALL
+  SELECT
+    'ADJ:' || adj._id AS _id,
+    adj.account_id,
+    'MANUAL' AS counterparty_id,
+    adj.currency,
+    CAST((adj.signed_cents * f.usd_rate_bps) / 10000 AS BIGINT) AS signed_usd_cents,
+    CAST(ABS((adj.signed_cents * f.usd_rate_bps) / 10000) AS BIGINT) AS abs_usd_cents,
+    'ADJUSTMENT' AS source_kind
+  FROM ${adjustments} adj
+  INNER JOIN ${fx_rates} f ON adj.currency = f._id
+`
+
+let wash_trade_pairs $= sql`
+  SELECT
+    t1._id || '__' || t2._id AS _id,
+    t1._id AS trade_a,
+    t2._id AS trade_b,
+    t1.notional_cents + t2.notional_cents AS combined_notional
+  FROM ${trades} t1
+  INNER JOIN ${trades} t2
+    ON t1.buyer_id = t2.seller_id
+   AND t1.seller_id = t2.buyer_id
+   AND t1._id < t2._id
+`
+
+let account_balances $= sql`
+  SELECT
+    account_id AS _id,
+    account_id,
+    SUM(signed_usd_cents) AS net_usd_cents,
+    SUM(abs_usd_cents) AS gross_usd_cents,
+    COUNT(DISTINCT counterparty_id) AS distinct_cps,
+    COUNT(*) AS posting_count
+  FROM ${all_postings}
+  GROUP BY account_id
+  HAVING SUM(signed_usd_cents) <> 0
+`
+
+let ranked_postings $= sql`
+  WITH base AS (
+    SELECT _id, account_id, signed_usd_cents, abs_usd_cents
+    FROM ${all_postings}
+  )
+  SELECT
+    _id,
+    account_id,
+    signed_usd_cents,
+    ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY abs_usd_cents DESC, _id ASC) AS abs_rank,
+    SUM(signed_usd_cents) OVER (
+      PARTITION BY account_id
+      ORDER BY _id ASC
+      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS running_net_usd_cents
+  FROM base
+`
+
+let risk_alerts $= sql`
+  SELECT
+    b._id,
+    b.account_id,
+    b.net_usd_cents,
+    a.credit_limit,
+    CASE
+      WHEN a.credit_limit IS NULL THEN 'ORPHAN_ACCOUNT'
+      ELSE 'LIMIT_BREACH'
+    END AS alert_reason
+  FROM ${account_balances} b
+  LEFT JOIN ${accounts} a ON b.account_id = a._id
+  WHERE a.credit_limit IS NULL OR (-b.net_usd_cents > a.credit_limit)
+`
+
+let high_val_stored $= sql(min_usd = 50000, ccy = "EUR")`
+  SELECT _id, account_id, currency, abs_usd_cents
+  FROM ${all_postings}
+  WHERE abs_usd_cents >= :min_usd AND currency = :ccy
+`
+
+// Unstored (live) views
+let enriched_legs_live = sql`
+  SELECT
+    l._id,
+    l.trade_id,
+    l.account_id,
+    l.counterparty_id,
+    l.leg_type,
+    l.currency,
+    CAST((l.signed_cents * f.usd_rate_bps) / 10000 AS BIGINT) AS signed_usd_cents,
+    CAST((l.abs_cents * f.usd_rate_bps) / 10000 AS BIGINT) AS abs_usd_cents,
+    a.tier AS account_tier,
+    a.credit_limit AS credit_limit,
+    t.risk_info['risk_band'] AS risk_band
+  FROM ${ledger_legs} l
+  INNER JOIN ${fx_rates} f ON l.currency = f._id
+  INNER JOIN ${trades} t ON l.trade_id = t._id
+  LEFT JOIN ${accounts} a ON l.account_id = a._id
+`
+
+let risk_alerts_live = sql`
+  SELECT
+    b._id,
+    b.account_id,
+    b.net_usd_cents,
+    a.credit_limit,
+    CASE
+      WHEN a.credit_limit IS NULL THEN 'ORPHAN_ACCOUNT'
+      ELSE 'LIMIT_BREACH'
+    END AS alert_reason
+  FROM ${account_balances} b
+  LEFT JOIN ${accounts} a ON b.account_id = a._id
+  WHERE a.credit_limit IS NULL OR (-b.net_usd_cents > a.credit_limit)
+`
+
+let high_val_unstored = sql(min_usd = 50000, ccy = "EUR")`
+  SELECT _id, account_id, currency, abs_usd_cents
+  FROM ${all_postings}
+  WHERE abs_usd_cents >= :min_usd AND currency = :ccy
+`
+
+storage trades(store = "./store")
+
+run wave1_all(
+  trades.risk_info,
+  ledger_legs,
+  enriched_legs,
+  all_postings,
+  account_balances,
+  ranked_postings,
+  risk_alerts,
+  high_val_stored,
+)
+run wave1_self_join(wash_trade_pairs)

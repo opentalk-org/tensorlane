@@ -1,0 +1,61 @@
+# Pipeline 1 (Small, 3 ops): Clinical Trial Pharmacokinetic (PK) Dose Screening.
+# Faithful .lane translation of p1_clinical_pk_screening.py (steady-state fixed v2 op).
+
+from python("./p1_clinical_pk_screening.py") import (
+    normalize_assay,
+    make_pk_op_v2,
+    flag_toxicity_risk,
+)
+
+let estimate_pk_clearance = make_pk_op_v2()
+
+# Editable root table (seeded with 60 draws by make_lab_rows(60) in Python)
+let lab_draws $= {
+    id: str
+    patient_id: str
+    arm: str
+    dose_mg: float
+    weight_kg: float
+    serum_conc: float
+    hours_post_dose: float
+    units: str
+
+    norm $= normalize_assay(
+        lab_draws.dose_mg,
+        lab_draws.weight_kg,
+        lab_draws.serum_conc,
+        lab_draws.units,
+    )
+    pk $= estimate_pk_clearance(
+        lab_draws.patient_id,
+        lab_draws.dose_mg,
+        lab_draws.hours_post_dose,
+        lab_draws.norm,
+    )
+    # Exploratory single-use column (removed after Phase 2 in the Python script)
+    tox_flag $= flag_toxicity_risk(lab_draws.arm, lab_draws.pk)
+}
+
+# Ad-hoc exploratory SQL query (ephemeral / unstored)
+let arm_summary = sql`
+    SELECT arm,
+           count(*) AS n_draws,
+           round(avg(pk['clearance_l_h']), 3) AS avg_cl,
+           round(avg(pk['half_life_h']), 3) AS avg_t_half
+    FROM ${lab_draws}
+    GROUP BY arm
+    ORDER BY arm
+`
+
+# ── Placement, tuning, and run targets ────────────────────────────────────────
+
+tune estimate_pk_clearance(retries = 3)
+
+worker cpu_default(
+    ops = [normalize_assay, estimate_pk_clearance, flag_toxicity_risk],
+    memory = 512MB,
+    count = 2,
+)
+
+run p1_proto_initial(lab_draws)
+run p1_fixed_overwrite(lab_draws.pk)

@@ -1,0 +1,194 @@
+# Pipeline 3 (Complex, 16 ops + Actor + @fg.graph + follow=True):
+# Global Maritime Vessel Routing, Customs Clearance & Port Berth Dispatch.
+# Faithful .lane translation of p3_maritime_routing_and_dispatch.py.
+
+from python("./p3_maritime_routing_and_dispatch.py") import (
+    fetch_ais_position,
+    fetch_port_weather,
+    make_sanctions_op,
+    estimate_fuel_burn,
+    compute_eta_window_v2 as compute_eta_window,
+    score_voyage_risk,
+    expand_manifests,
+    stowage_cost,
+    make_oom_stowage_op,
+    classify_hazmat_batch,
+    compute_customs_duty,
+    aggregate_vessel_cargo,
+    fleet_kpi_summary,
+    plan_berth_priority,
+    PortSlotAllocator,
+    enrich_live_beacon,
+    detect_route_deviation,
+    # Note: make_voyage_plan_row is defined inline inside main() in the Python file;
+    # hoisting it to module scope allows direct import here as seed_voyage_plan.
+    make_voyage_plan_row as seed_voyage_plan,
+)
+
+let check_sanctions_api = make_sanctions_op("flaky")
+let optimize_container_stowage = make_oom_stowage_op("oom_batches.log")
+
+# ── Stage A: Vessels & co-located voyage planning graph ───────────────────────
+
+let vessels $= {
+    id: str
+    imo: str
+    lane: str
+    dest_port: str
+    teu_capacity: int
+    distance_nm: float
+    cruise_knots: float
+    flag_state: str
+
+    ais $= fetch_ais_position(vessels.id, vessels.distance_nm, vessels.cruise_knots)
+    weather $= fetch_port_weather(vessels.dest_port, vessels.lane)
+    sanctions $= check_sanctions_api(vessels.id, vessels.imo, vessels.flag_state)
+}
+
+fn voyage_planning_graph(v_tbl) {
+    let vp $= {
+        from seed_voyage_plan(
+            v_tbl.id,
+            v_tbl.dest_port,
+            v_tbl.teu_capacity,
+            v_tbl.ais,
+            v_tbl.weather,
+            v_tbl.sanctions,
+            key = "id",
+        )
+
+        fuel $= estimate_fuel_burn(vp.teu_capacity, vp.ais, vp.weather)
+        eta $= compute_eta_window(vp.fuel, vp.weather)
+        risk $= score_voyage_risk(vp.eta, vp.sanctions, vp.weather)
+    }
+    return vp
+}
+
+let voyage_plans $= voyage_planning_graph(vessels)
+
+# ── Stage B: 1->N manifests, OOM batch stowage, hazmat, duty, stream & berth ──
+
+let containers $= {
+    from expand_manifests(
+        vessels.id,
+        vessels.dest_port,
+        vessels.teu_capacity,
+        key = "id",
+    )
+
+    stowage $= optimize_container_stowage(
+        containers.id,
+        containers.weight_tons,
+        containers.reefer,
+    )
+    hazmat_class $= classify_hazmat_batch(
+        containers.id,
+        containers.commodity,
+        containers.hazmat_code,
+    )
+    duty_usd $= compute_customs_duty(
+        containers.commodity,
+        containers.declared_value_usd,
+        containers.dest_port,
+    )
+}
+
+let vessel_cargo $= {
+    from aggregate_vessel_cargo(stream(containers), by = "vessel_id", key = "id")
+}
+
+let fleet_kpi $= fleet_kpi_summary(stream(containers))
+
+let berth_plans $= {
+    from plan_berth_priority(
+        vessel_cargo.vessel_id,
+        vessel_cargo.dest_port,
+        vessel_cargo.total_weight_tons,
+        vessel_cargo.hazmat_count,
+        fleet_kpi,
+        key = "id",
+    )
+}
+
+# ── Stage C: Stateful port berth allocator Actor ──────────────────────────────
+
+let port_slots = actor PortSlotAllocator(
+    max_cranes_per_port = 40,
+    resume = "state",
+    idle = 2m,
+)
+
+# ── Stage D: Live follow=true AIS beacon stream ───────────────────────────────
+
+let beacons $= {
+    id: str
+    vessel_id: str
+    speed_kt: float
+    heading_deg: float
+    corridor_deg: float
+
+    enriched $= enrich_live_beacon(
+        beacons.vessel_id,
+        beacons.speed_kt,
+        beacons.heading_deg,
+        beacons.corridor_deg,
+    )
+    alert $= detect_route_deviation(beacons.vessel_id, beacons.enriched)
+}
+
+# ── Ad-hoc cross-table SQL report (unstored) ──────────────────────────────────
+
+let port_report = sql`
+    SELECT vp.dest_port,
+           count(*) AS vessels,
+           round(avg(vp.eta['eta_hours']), 1) AS avg_eta_h,
+           round(avg(vp.risk), 1) AS avg_risk,
+           round(sum(vc.total_duty_usd), 2) AS total_duty_usd
+    FROM ${voyage_plans} vp
+    JOIN ${vessel_cargo} vc ON vp.vessel_id = vc.vessel_id
+    GROUP BY vp.dest_port
+    ORDER BY total_duty_usd DESC
+`
+
+# ── Placement, tuning, and run targets ────────────────────────────────────────
+
+tune fetch_ais_position(concurrency = 16)
+tune fetch_port_weather(concurrency = 16)
+tune check_sanctions_api(concurrency = 16, retries = 3)
+tune optimize_container_stowage(
+    batch = Batch(max_items = 64, max_cost = 120.0, cost = stowage_cost, max_wait_ms = 15),
+    retries = 3,
+)
+tune classify_hazmat_batch(batch = Batch(max_items = 48, max_wait_ms = 15), retries = 2)
+tune compute_customs_duty(concurrency = 24)
+
+worker io_async(
+    ops = [fetch_ais_position, fetch_port_weather, check_sanctions_api, compute_customs_duty],
+    cpu = 0.25,
+    memory = 256MB,
+    count = 2,
+)
+worker batch_cpu(
+    ops = [
+        estimate_fuel_burn,
+        compute_eta_window,
+        score_voyage_risk,
+        optimize_container_stowage,
+        classify_hazmat_batch,
+    ],
+    cpu = 0.25,
+    memory = 256MB,
+    count = 2,
+)
+worker stream_expand(
+    ops = [expand_manifests, aggregate_vessel_cargo, plan_berth_priority, seed_voyage_plan],
+    cpu = 0.25,
+    memory = 256MB,
+    count = 2,
+)
+worker fleet_reduce(ops = [fleet_kpi_summary], cpu = 0.25, memory = 256MB, count = 1)
+worker port_actor(ops = [PortSlotAllocator], cpu = 0.25, memory = 256MB, count = 1)
+worker live_follow(ops = [enrich_live_beacon, detect_route_deviation], cpu = 0.25, memory = 256MB, count = 1)
+
+run p3_initial_full_run(vessels, voyage_plans, containers, vessel_cargo, fleet_kpi, berth_plans)
+run p3_live_beacons_follow(beacons, follow = true)

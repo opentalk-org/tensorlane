@@ -1,0 +1,248 @@
+# Pipeline 2 (Complex, 15 ops + 3 SQL views): Genomic Variant Calling & Clinical Annotation.
+# Faithful .lane translation of p2_genomic_wes_pipeline.py (fixed v2 scorer + refactored AF op).
+
+from python("./p2_genomic_wes_pipeline.py") import (
+    decompress_qc,
+    trim_adapters,
+    align_reads,
+    call_variants,
+    compute_allele_freq_v2_refactor as compute_allele_freq,
+    annotate_consequence,
+    PathogenicityScorerV2,
+    extract_structural_events,
+    score_sv_impact,
+    project_snp_finding,
+    project_sv_finding,
+    flag_actionable,
+    per_chrom_burden,
+    cohort_allele_stats,
+    generate_sample_report,
+)
+
+let score_pathogenicity = PathogenicityScorerV2(
+    weights = {
+        nonsense = 0.72,
+        frameshift = 0.70,
+        splice_site = 0.66,
+        missense = 0.45,
+        synonymous = 0.12,
+    },
+)
+
+# ── Root editable tables ──────────────────────────────────────────────────────
+
+let samples $= {
+    id: str
+    patient_code: str
+    panel: str
+    raw_reads_blob: bytes
+    seq_meta: dict
+
+    qc $= decompress_qc(samples.raw_reads_blob, samples.seq_meta)
+    trimmed_blob $= trim_adapters(samples.raw_reads_blob, samples.qc)
+    alignment $= align_reads(samples.trimmed_blob, samples.qc, samples.seq_meta)
+}
+
+let gene_panel $= {
+    id: str
+    gene: str
+    chrom: str
+    clinical_tier: str
+    inheritance: str
+    pathogenic_cutoff: float
+}
+
+# ── 1->N variant calling & structural variants ────────────────────────────────
+
+let variants $= {
+    from call_variants(
+        samples.id,
+        samples.panel,
+        samples.alignment,
+        samples.qc,
+        key = "id",
+    )
+
+    af $= compute_allele_freq(variants.alt_reads, variants.ref_reads, variants.map_qual)
+    csq $= annotate_consequence(variants.gene, variants.pos, variants.ref, variants.alt)
+    pathogenicity $= score_pathogenicity(
+        variants.id,
+        variants.af,
+        variants.csq,
+        variants.map_qual,
+    )
+}
+
+let sv_events $= {
+    from extract_structural_events(samples.id, samples.alignment, key = "id")
+
+    sv_impact $= score_sv_impact(
+        sv_events.sv_type,
+        sv_events.length_kb,
+        sv_events.copy_number,
+    )
+}
+
+# ── SQL views (1 unstored + 2 stored) ─────────────────────────────────────────
+
+let clinically_relevant_genes = sql`
+    SELECT _id, gene, chrom, clinical_tier, pathogenic_cutoff
+    FROM ${gene_panel}
+    WHERE clinical_tier IN ('Tier1', 'Tier2')
+`
+
+let high_risk_snps $= sql`
+    SELECT v._id, v.id, v.sample_id, v.chrom, v.gene, v.pathogenicity
+    FROM ${variants} v
+    JOIN ${gene_panel} g ON v.gene = g.gene
+    WHERE v.pathogenicity IS NOT NULL
+      AND g.clinical_tier IN ('Tier1', 'Tier2')
+      AND v.pathogenicity >= g.pathogenic_cutoff
+`
+
+let high_risk_svs $= sql`
+    SELECT _id, id, sample_id, chrom, gene, sv_impact
+    FROM ${sv_events}
+    WHERE sv_impact IS NOT NULL AND sv_impact['disruptive'] = true
+`
+
+# ── Multi-writer clinical_findings table & dashboard view ─────────────────────
+
+let snp_findings $= {
+    from project_snp_finding(
+        variants.id,
+        variants.sample_id,
+        variants.chrom,
+        variants.gene,
+        variants.pathogenicity,
+        key = "id",
+    )
+}
+
+let sv_findings $= {
+    from project_sv_finding(
+        sv_events.id,
+        sv_events.sample_id,
+        sv_events.chrom,
+        sv_events.gene,
+        sv_events.sv_impact,
+        key = "id",
+    )
+}
+
+let clinical_findings $= {
+    from snp_findings
+    from sv_findings
+
+    action_tier $= flag_actionable(
+        clinical_findings.finding_type,
+        clinical_findings.severity_score,
+        clinical_findings.gene,
+    )
+}
+
+let cohort_dashboard $= sql`
+    SELECT sample_id AS _id,
+           sample_id,
+           count(*) AS total_findings,
+           round(max(severity_score), 4) AS max_severity
+    FROM ${clinical_findings}
+    GROUP BY sample_id
+`
+
+# ── Partitioned resumable stream, N->1 Value, and Value-consuming reports ─────
+
+let chrom_burden $= {
+    from per_chrom_burden(
+        stream(variants),
+        by = "chrom",
+        resume = "state",
+        key = "id",
+    )
+}
+
+let cohort_stats $= cohort_allele_stats(stream(variants))
+
+let sample_reports $= {
+    from generate_sample_report(
+        samples.id,
+        samples.patient_code,
+        samples.panel,
+        samples.qc,
+        samples.alignment,
+        cohort_stats,
+        key = "id",
+    )
+}
+
+# Unstored slice view used for targeted refresh in Phase 6
+let slice_chr17_top25 = sql`
+    SELECT _id FROM ${variants} WHERE chrom = 'chr17' ORDER BY _pos LIMIT 25
+`
+
+# ── Placement, tuning, and run targets ────────────────────────────────────────
+
+tune decompress_qc(batch = Batch(max_items = 16, max_wait_ms = 20))
+tune annotate_consequence(batch = Batch(max_items = 32, max_wait_ms = 20))
+tune score_pathogenicity(retries = 2)
+
+worker bio_rows(
+    ops = [
+        decompress_qc,
+        trim_adapters,
+        align_reads,
+        compute_allele_freq,
+        annotate_consequence,
+        score_pathogenicity,
+        score_sv_impact,
+        flag_actionable,
+    ],
+    cpu = 0.25,
+    memory = 256MB,
+    count = 2,
+)
+worker bio_expand(
+    ops = [
+        call_variants,
+        extract_structural_events,
+        project_snp_finding,
+        project_sv_finding,
+        generate_sample_report,
+    ],
+    cpu = 0.25,
+    memory = 256MB,
+    count = 2,
+)
+worker bio_stream(ops = [per_chrom_burden], cpu = 0.25, memory = 256MB, count = 2)
+worker bio_reduce(ops = [cohort_allele_stats], cpu = 0.25, memory = 256MB, count = 1)
+
+run p2_dev_limit12(
+    samples.qc,
+    samples.trimmed_blob,
+    samples.alignment,
+    variants,
+    sv_events,
+    limit = 12,
+)
+
+run p2_full(
+    samples,
+    variants,
+    sv_events,
+    high_risk_snps,
+    high_risk_svs,
+    snp_findings,
+    sv_findings,
+    clinical_findings,
+    cohort_dashboard,
+    chrom_burden,
+    cohort_stats,
+    sample_reports,
+)
+
+run p2_keep_and_sliced_refresh(
+    variants.af,
+    variants.csq,
+    keep = [compute_allele_freq],
+    refresh = { annotate_consequence = slice_chr17_top25 },
+)

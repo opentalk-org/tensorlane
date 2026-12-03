@@ -1,0 +1,108 @@
+// Pipeline 2: Portfolio Monte Carlo Stress-Test (14 ops/views, CPU-heavy, high fanout, crashes)
+// Sibling Python implementation: ./p2_montecarlo_stress_test.py
+
+from python("./p2_montecarlo_stress_test.py") import (
+    validate_portfolio,
+    fetch_pricing_curve,
+    compute_risk_budget_v1 as compute_risk_budget,
+    batch_regime_calibration,
+    expand_mc_scenarios,
+    calc_var_cvar,
+    calc_drawdown_profile,
+    calc_tail_kurtosis,
+    calc_spectral_risk,
+    stress_loss_severity,
+    batch_tail_bucket,
+    portfolio_book_summary,
+)
+
+// 80 portfolios with variable scenario fanout 10..300 (seeded by make_portfolios())
+let portfolios $= {
+    id: str
+    name: str
+    strategy: str
+    notional: float
+    n_scenarios: int
+    horizon_len: int
+    leverage: float
+    divisor: float
+
+    gross_exposure $= validate_portfolio(portfolios.notional, portfolios.leverage)
+    curve_bps $= fetch_pricing_curve(portfolios.id, portfolios.strategy, "./sim_state")
+    risk_budget $= compute_risk_budget(
+        portfolios.gross_exposure,
+        portfolios.curve_bps,
+        portfolios.divisor,
+    )
+    vol_scale $= batch_regime_calibration(
+        portfolios.gross_exposure,
+        portfolios.curve_bps,
+        portfolios.id,
+        "./sim_state",
+    )
+}
+
+// 1->N Monte Carlo scenario return vectors (500-2000 floats each) + CPU-heavy numpy risk ops
+let scenarios $= {
+    from expand_mc_scenarios(
+        portfolios.id,
+        portfolios.n_scenarios,
+        portfolios.horizon_len,
+        portfolios.vol_scale,
+        portfolios.risk_budget,
+        key = none,
+    )
+
+    var_metrics $= calc_var_cvar(scenarios.returns, scenarios.risk_budget)
+    max_drawdown $= calc_drawdown_profile(scenarios.returns)
+    tail_jb $= calc_tail_kurtosis(scenarios.returns)
+    spectral_risk $= calc_spectral_risk(scenarios.returns)
+    severity_score $= stress_loss_severity(
+        scenarios.var_metrics,
+        scenarios.max_drawdown,
+        scenarios.tail_jb,
+        scenarios.spectral_risk,
+    )
+    risk_tier $= batch_tail_bucket(scenarios.severity_score, scenarios.max_drawdown)
+}
+
+// Per-portfolio aggregated tail stress metrics
+let pf_stress_summary $= sql`
+    SELECT
+        pf_id AS _id,
+        pf_id,
+        count(*) AS n_scens,
+        avg(max_drawdown) AS avg_dd,
+        max(max_drawdown) AS worst_dd,
+        avg(severity_score) AS mean_severity,
+        max(severity_score) AS peak_severity
+    FROM ${scenarios}
+    GROUP BY pf_id
+`
+
+// Ranked portfolio tail risk view
+let tail_risk_rank $= sql`
+    SELECT
+        s._id,
+        s.pf_id,
+        p.strategy,
+        p.notional,
+        s.n_scens,
+        s.worst_dd,
+        s.peak_severity,
+        ROW_NUMBER() OVER (ORDER BY s.peak_severity DESC) AS risk_rank
+    FROM ${pf_stress_summary} s
+    JOIN ${portfolios} p ON s.pf_id = p._id
+`
+
+// Firm-wide stress summary Value over portfolio peak severities
+let book_risk $= portfolio_book_summary(stream(pf_stress_summary.peak_severity))
+
+// Tuning & execution
+tune fetch_pricing_curve(concurrency = 8, retries = 3)
+tune compute_risk_budget(retries = 2)
+tune batch_regime_calibration(batch = Batch(max_items = 16), retries = 2)
+tune expand_mc_scenarios(retries = 1)
+tune batch_tail_bucket(batch = Batch(max_items = 256))
+
+run stress_test(portfolios, scenarios, pf_stress_summary, tail_risk_rank, book_risk)

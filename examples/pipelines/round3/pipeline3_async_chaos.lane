@@ -1,0 +1,88 @@
+// Pipeline 3: High-Concurrency Async Ingestion, Retries, Timeouts & Multi-Consumer Integrity
+// Source: pipeline3_async_chaos.py
+// Note: Fault-injection config flips, recovery reruns, and Phase C3 code-swap to enrich_doc_v2
+// are imperative test phases outside static .lane.
+
+from python("./pipeline3_async_chaos.py") import (
+  enrich_doc,
+  expand_findings,
+)
+
+let docs $= {
+  id: str
+  category: str
+  text: str
+  enriched $= enrich_doc(docs.id, docs.category, docs.text)
+}
+
+let findings $= {
+  from expand_findings(docs.id, docs.category, docs.enriched, key = "fid")
+}
+
+let hp_findings $= sql`
+  SELECT f._id, f.doc_id, f.category, f.label, f.score, d.text
+  FROM ${findings} f
+  JOIN ${docs} d ON f.doc_id = d._id
+`
+
+let f_branch $= sql`
+  SELECT _id, doc_id, category, label AS summary
+  FROM ${findings}
+`
+
+let d_branch $= sql`
+  SELECT _id, _id AS doc_id, category, text AS summary
+  FROM ${docs}
+  WHERE enriched IS NOT NULL
+`
+
+let knowledge_feed $= {
+  from f_branch
+  from d_branch
+}
+
+let finding_counts = sql`
+  SELECT category AS _id, category, COUNT(*) AS cnt
+  FROM ${findings}
+  GROUP BY category
+`
+
+let refresh_slice = sql`
+  SELECT _id
+  FROM ${docs}
+  WHERE _id IN ('d00', 'd01', 'd02', 'd03', 'd04')
+`
+
+tune enrich_doc(concurrency = 16, retries = 3, timeout = 350ms)
+tune expand_findings(concurrency = 8, retries = 2)
+
+storage docs(store = "./store", index = ["category"])
+storage findings(index = ["doc_id", "category"])
+storage hp_findings(index = ["category"])
+
+run phase_a(docs, findings, hp_findings, f_branch, d_branch, knowledge_feed)
+run phase_c1_slice_enrich(
+  docs,
+  findings,
+  hp_findings,
+  f_branch,
+  d_branch,
+  knowledge_feed,
+  refresh = { enrich_doc = refresh_slice },
+)
+run phase_c2_slice_expand(
+  findings,
+  hp_findings,
+  f_branch,
+  knowledge_feed,
+  refresh = { expand_findings = refresh_slice },
+)
+run phase_c3_keep(
+  docs,
+  findings,
+  hp_findings,
+  f_branch,
+  d_branch,
+  knowledge_feed,
+  keep = [enrich_doc],
+)

@@ -1,0 +1,174 @@
+# Pipeline 3: Air Traffic Control / Flight Operations & Fleet Dispatch Stateful/Streaming Pipeline.
+# Faithful .lane translation of p3_aviation_streaming.py (16 ops + 2 views + Actor + feedback loop).
+
+from python("./p3_aviation_streaming.py") import (
+    fuel_burn_rate,
+    wind_adjusted_eta,
+    turbulence_severity,
+    hold_pattern_flag,
+    runway_slot_cost,
+    event_priority,
+    track_airport_ops,
+    DelayAlert,
+    alert_gate_impact,
+    alert_passenger_exposure,
+    alert_dispatch_code,
+    CrewDispatchActor,
+    parse_adsb,
+    separation_risk,
+    sector_monitor,
+    dispatch_controller,
+    flight_simulator,
+)
+
+# ── Stage 1: Per-row flight telemetry (6 ops) ─────────────────────────────────
+
+let flight_events $= {
+    id: str
+    flight_id: str
+    airport: str
+    airline: str
+    seq: int
+    phase: str
+    altitude_ft: int
+    speed_kt: int
+    fuel_lbs: int
+    delay_min: int
+    turbulence_idx: float
+
+    fuel_burn_rate $= fuel_burn_rate(
+        flight_events.altitude_ft,
+        flight_events.speed_kt,
+        flight_events.phase,
+    )
+    wind_adjusted_eta $= wind_adjusted_eta(
+        flight_events.delay_min,
+        flight_events.speed_kt,
+        flight_events.phase,
+    )
+    turbulence_severity $= turbulence_severity(
+        flight_events.turbulence_idx,
+        flight_events.altitude_ft,
+    )
+    hold_pattern_flag $= hold_pattern_flag(
+        flight_events.phase,
+        flight_events.delay_min,
+        flight_events.fuel_lbs,
+    )
+    runway_slot_cost $= runway_slot_cost(
+        flight_events.id,
+        flight_events.airport,
+        flight_events.delay_min,
+        flight_events.hold_pattern_flag,
+        "slot.log",
+    )
+    event_priority $= event_priority(
+        flight_events.id,
+        flight_events.delay_min,
+        flight_events.turbulence_severity,
+        flight_events.hold_pattern_flag,
+        "prio.log",
+    )
+}
+
+# ── Stage 2: Keyed resumable stream by="airport" + typed projection (4 ops) ───
+
+let airport_stream = track_airport_ops(
+    stream(flight_events),
+    "airport.log",
+    "kjfk.crashed",
+    by = "airport",
+    resume = "state",
+)
+
+let airport_alerts $= {
+    from airport_stream[DelayAlert]
+
+    gate_impact $= alert_gate_impact(
+        airport_alerts.airport,
+        airport_alerts.cum_delay,
+        airport_alerts.severity_level,
+    )
+    passenger_exposure $= alert_passenger_exposure(
+        airport_alerts.gate_impact,
+        airport_alerts.airport,
+    )
+    dispatch_code $= alert_dispatch_code(
+        airport_alerts.airport,
+        airport_alerts.flight_id,
+        airport_alerts.severity_level,
+        airport_alerts.gate_impact,
+    )
+}
+
+# Stored slice view used for targeted refresh (Phase 4)
+let dal_slice $= sql`
+    SELECT _id FROM ${flight_events} WHERE airline = 'DAL'
+`
+
+# ── Stage 3: Stateful checkpointed Actor (Op 11) ──────────────────────────────
+
+let crew_dispatch = actor CrewDispatchActor(
+    max_duty_hours = 12.0,
+    resume = "saved_state",
+    idle = 5m,
+)
+
+# ── Stage 4: Live follow=true streaming pipeline (Ops 12-14) ──────────────────
+
+let raw_sector_feed $= {
+    from [
+        { id = "W0_0", flight_id = "DAL100", sector = "ZNY", alt_ft = 18000, speed_kt = 320, prox_nm = 2.5 },
+        { id = "W0_1", flight_id = "UAL200", sector = "ZLA", alt_ft = 35000, speed_kt = 460, prox_nm = 9.0 },
+    ]
+}
+
+let live_transponders $= {
+    from [
+        { id = "W0_0", flight_id = "DAL100", sector = "ZNY", alt_ft = 18000, speed_kt = 320, prox_nm = 2.5 },
+        { id = "W0_1", flight_id = "UAL200", sector = "ZLA", alt_ft = 35000, speed_kt = 460, prox_nm = 9.0 },
+    ]
+
+    kinematic $= parse_adsb(live_transponders.alt_ft, live_transponders.speed_kt)
+    sep_risk $= separation_risk(live_transponders.kinematic, live_transponders.prox_nm)
+}
+
+let sector_stream $= {
+    from sector_monitor(stream(raw_sector_feed), by = "sector", resume = "state")
+}
+
+let active_warnings $= sql`
+    SELECT _id, flight_id, sector, sep_risk
+    FROM ${live_transponders}
+    WHERE sep_risk >= 0.60
+`
+
+# ── Stage 5: Bounded feedback loop (Ops 15-16) ────────────────────────────────
+
+let flow_control = loop {
+    let cmd_stream = dispatch_controller(
+        stream(loop_telemetry),
+        "loop.log",
+        max_rounds = 5,
+        resume = "state",
+    )
+    let loop_commands $= {
+        from cmd_stream
+    }
+    let loop_telemetry $= {
+        from flight_simulator(stream(loop_commands), "loop.log")
+    }
+    return cmd_stream.return
+}
+
+# ── Run targets ───────────────────────────────────────────────────────────────
+
+run p3_sample_40(flight_events, limit = 40)
+run p3_full_by_crash_resume(flight_events, airport_alerts)
+run p3_sliced_refresh(
+    flight_events.runway_slot_cost,
+    refresh = { runway_slot_cost = dal_slice },
+)
+run p3_full_refresh(flight_events.event_priority, refresh = [event_priority])
+run p3_follow_live(live_transponders, sector_stream, active_warnings, follow = true)
+run p3_feedback_loop(flow_control)

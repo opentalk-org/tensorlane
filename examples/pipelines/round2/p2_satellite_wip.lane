@@ -1,0 +1,114 @@
+# Pipeline 2: Satellite Imagery & Geospatial Crop-Health / Flood Assessment WIP Pipeline.
+# Faithful .lane translation of p2_satellite_wip.py (15 ops + 1 stored SQL view + diagnostic op).
+
+from python("./p2_satellite_wip.py") import (
+    fetch_weather_context,
+    compute_ndvi_batch,
+    raster_cost,
+    calibrate_reflectance,
+    cloud_adjusted_ndvi,
+    compute_flood_mask_batch,
+    soil_moisture_index,
+    tile_health_grade,
+    tile_alert_flag,
+    segment_parcels,
+    parcel_water_stress,
+    parcel_flood_damage,
+    parcel_yield_forecast_v2 as parcel_yield_forecast,
+    parcel_irrigation_plan,
+    parcel_risk_summary,
+    spot_check_anomaly,
+    basin_report,
+)
+
+# ── Root editable table (8 computed columns) ──────────────────────────────────
+
+let tiles $= {
+    id: str
+    region: str
+    crop_type: str
+    cloud_pct: float
+    lat: float
+    lon: float
+    captured_day: int
+    payload_bytes: int
+    raster: bytes
+    poison_mode: str
+
+    weather $= fetch_weather_context(tiles.id, tiles.lat, tiles.lon, tiles.captured_day)
+    spectral $= compute_ndvi_batch(tiles.raster)
+    cal_ndvi $= calibrate_reflectance(tiles.id, tiles.spectral, tiles.poison_mode, "retries")
+    adj_ndvi $= cloud_adjusted_ndvi(tiles.cal_ndvi, tiles.cloud_pct)
+    flood_frac $= compute_flood_mask_batch(
+        tiles.id,
+        tiles.spectral,
+        tiles.weather,
+        tiles.poison_mode,
+    )
+    moisture $= soil_moisture_index(tiles.weather, tiles.flood_frac, tiles.adj_ndvi)
+    grade $= tile_health_grade(tiles.adj_ndvi, tiles.moisture, tiles.flood_frac)
+    alert $= tile_alert_flag(tiles.grade, tiles.cloud_pct)
+}
+
+# ── 1->N parcel segmentation & parcel-level analytics (6 ops + 1 diagnostic) ──
+
+let parcels $= {
+    from segment_parcels(
+        tiles.id,
+        tiles.region,
+        tiles.crop_type,
+        tiles.adj_ndvi,
+        tiles.moisture,
+        tiles.flood_frac,
+        tiles.grade,
+    )
+
+    parcel_water_stress $= parcel_water_stress(parcels.parcel_moisture, parcels.crop_type)
+    parcel_flood_damage $= parcel_flood_damage(parcels.parcel_flood, parcels.crop_type)
+    parcel_yield_forecast $= parcel_yield_forecast(
+        parcels.parcel_ndvi,
+        parcels.parcel_water_stress,
+        parcels.parcel_flood_damage,
+        parcels.acreage,
+    )
+    parcel_irrigation_plan $= parcel_irrigation_plan(
+        parcels.parcel_water_stress,
+        parcels.parcel_flood_damage,
+        parcels.acreage,
+    )
+    parcel_risk_summary $= parcel_risk_summary(
+        parcels.region,
+        parcels.crop_type,
+        parcels.parcel_yield_forecast,
+        parcels.parcel_irrigation_plan,
+    )
+    # Single-use diagnostic column (Phase 3)
+    spot_check_anomaly $= spot_check_anomaly(
+        parcels.parcel_ndvi,
+        parcels.parcel_water_stress,
+        parcels.parcel_yield_forecast,
+    )
+}
+
+# ── Stored SQL view & N->1 stream Value reducer ───────────────────────────────
+
+let regional_advisories $= sql`
+    SELECT _id, tile_id, region, crop_type, parcel_yield_forecast,
+           parcel_irrigation_plan, parcel_risk_summary
+    FROM ${parcels}
+    WHERE parcel_water_stress >= 0.30 OR parcel_flood_damage >= 0.25
+`
+
+let report $= basin_report(stream(parcels))
+
+# ── Placement, tuning, and run targets ────────────────────────────────────────
+
+tune fetch_weather_context(concurrency = 8)
+tune compute_ndvi_batch(
+    batch = Batch(max_items = 16, max_cost = 300000, cost = raster_cost, max_wait_ms = 25),
+)
+tune calibrate_reflectance(retries = 3)
+tune compute_flood_mask_batch(batch = Batch(max_items = 8, max_wait_ms = 20), retries = 2)
+
+run p2_full(tiles, parcels, regional_advisories, report)
+run p2_single_use_diag(parcels.spot_check_anomaly)

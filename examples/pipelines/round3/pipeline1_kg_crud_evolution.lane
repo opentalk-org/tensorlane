@@ -1,0 +1,109 @@
+// Pipeline 1: Live Document & Knowledge-Graph Indexer under CRUD Churn & Schema Evolution
+// Source: pipeline1_kg_crud_evolution.py
+// Note: Imperative CRUD phases (append/update/delete-all/re-insert, column rename,
+// del column, redefine compute_fingerprint_v2, p.gc) are runtime operations outside static .lane.
+
+from python("./pipeline1_kg_crud_evolution.py") import (
+  normalize_doc,
+  compute_fingerprint,
+  chunk_doc,
+  extract_entities,
+  build_kg_edges,
+)
+
+let docs $= {
+  from [
+    {
+      id = "d1",
+      tenant = "acme",
+      category = "spec",
+      body = "Hello @alice check #rust and #arrow",
+      score = none,
+      tags = [],
+      meta = { author = "alice" },
+      extra_note = "note1",
+    },
+    {
+      id = "d2",
+      tenant = "acme",
+      category = "blog",
+      body = "Welcome @bob on #lance",
+      score = none,
+      tags = [],
+      meta = { author = "bob" },
+      extra_note = "note2",
+    },
+    {
+      id = "d3",
+      tenant = "globex",
+      category = "spec",
+      body = "Plain text without entities",
+      score = none,
+      tags = [],
+      meta = { author = "carol" },
+      extra_note = "note3",
+    },
+  ]
+  norm $= normalize_doc(docs.id, docs.body, docs.meta)
+  fingerprint $= compute_fingerprint(docs.id, docs.norm, docs.score, docs.tags)
+}
+
+let chunks $= {
+  from chunk_doc(docs.id, docs.tenant, docs.body, key = none)
+}
+
+let entities $= {
+  from extract_entities(docs.id, docs.tenant, docs.body, docs.score, key = "entity_id")
+}
+
+let kg_edges $= {
+  from build_kg_edges(stream(entities), by = "tenant", key = "edge_id")
+}
+
+let active_entities $= sql`
+  SELECT e._id, e.doc_id, e.tenant, e.kind, e.name, e.weight, d.category
+  FROM ${entities} e
+  JOIN ${docs} d ON e.doc_id = d._id
+`
+
+let docs_live_summary = sql`
+  SELECT tenant AS _id, tenant, COUNT(*) AS doc_count
+  FROM ${docs}
+  GROUP BY tenant
+`
+
+let entity_summary = sql`
+  SELECT tenant AS _id, tenant, COUNT(*) AS entity_count
+  FROM ${entities}
+  GROUP BY tenant
+`
+
+let chunk_search $= sql`
+  SELECT _id, doc_id, tenant, 'chunk' AS rec_type, text AS content
+  FROM ${chunks}
+`
+
+let ent_search $= sql`
+  SELECT _id, doc_id, tenant, kind AS rec_type, name AS content
+  FROM ${entities}
+`
+
+let search_index $= {
+  from chunk_search
+  from ent_search
+}
+
+storage docs(store = "./store", index = ["tenant", "category"])
+storage entities(index = ["doc_id", "kind"])
+storage active_entities(index = ["kind"])
+
+run phase_a(
+  docs,
+  chunks,
+  entities,
+  kg_edges,
+  active_entities,
+  chunk_search,
+  ent_search,
+  search_index,
+)

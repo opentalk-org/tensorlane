@@ -1,0 +1,218 @@
+// Pipeline 2: Alerting & Incident Escalation + Stateful Actor + limit= WIP Workflow (13 ops + Actor)
+// Sibling Python implementation: ./p2_incident_actors_workflow.py
+
+from python("./p2_incident_actors_workflow.py") import (
+    parse_alert,
+    enrich_host_metadata,
+    normalize_fingerprint,
+    compute_alert_score_v1 as compute_alert_score,
+    classify_priority,
+    dedup_alerts_stream,
+    expand_affected_services,
+    estimate_blast_radius,
+    escalation_stream_agg,
+    sla_breach_summary,
+    IncidentStateMachine,
+)
+
+// Editable root table (seeded by make_alerts(0, 2000), later appended +200)
+let alerts $= {
+    id: str
+    host: str
+    ts: int
+    raw_payload: str
+}
+
+// 1->1 row-producing stages
+let parsed_alerts $= {
+    from parse_alert(
+        alerts.raw_payload,
+        alerts.id,
+        alerts.host,
+        alerts.ts,
+        "./markers",
+        key = "id",
+    )
+}
+
+let enriched_alerts $= {
+    from enrich_host_metadata(
+        parsed_alerts.alert_id,
+        parsed_alerts.host,
+        parsed_alerts.ts,
+        parsed_alerts.metric,
+        parsed_alerts.value,
+        parsed_alerts.threshold,
+        parsed_alerts.service,
+        parsed_alerts.env,
+        parsed_alerts.code,
+        key = "id",
+    )
+}
+
+let fingerprinted_alerts $= {
+    from normalize_fingerprint(
+        enriched_alerts.alert_id,
+        enriched_alerts.host,
+        enriched_alerts.ts,
+        enriched_alerts.metric,
+        enriched_alerts.value,
+        enriched_alerts.threshold,
+        enriched_alerts.service,
+        enriched_alerts.env,
+        enriched_alerts.code,
+        enriched_alerts.owner_team,
+        enriched_alerts.tier,
+        enriched_alerts.sla_minutes,
+        key = "id",
+    )
+}
+
+let scored_alerts $= {
+    from compute_alert_score(
+        fingerprinted_alerts.alert_id,
+        fingerprinted_alerts.fingerprint,
+        fingerprinted_alerts.ts,
+        fingerprinted_alerts.metric,
+        fingerprinted_alerts.value,
+        fingerprinted_alerts.threshold,
+        fingerprinted_alerts.service,
+        fingerprinted_alerts.env,
+        fingerprinted_alerts.code,
+        fingerprinted_alerts.owner_team,
+        fingerprinted_alerts.tier,
+        fingerprinted_alerts.sla_minutes,
+        key = "id",
+    )
+}
+
+let classified_alerts $= {
+    from classify_priority(
+        scored_alerts.alert_id,
+        scored_alerts.fingerprint,
+        scored_alerts.ts,
+        scored_alerts.metric,
+        scored_alerts.service,
+        scored_alerts.env,
+        scored_alerts.owner_team,
+        scored_alerts.tier,
+        scored_alerts.sla_minutes,
+        scored_alerts.score,
+        key = "id",
+    )
+}
+
+// Per-fingerprint stateful deduplicator with 180s suppression window
+let deduped_alerts $= {
+    from dedup_alerts_stream(stream(classified_alerts), by = "fingerprint", resume = "state")
+}
+
+// 1->N downstream dependency expansion + blast-radius assessment
+let affected_services $= {
+    from expand_affected_services(
+        deduped_alerts.alert_id,
+        deduped_alerts.service,
+        deduped_alerts.priority,
+        deduped_alerts.score,
+        deduped_alerts.owner_team,
+        key = "id",
+    )
+}
+
+let blast_assessed $= {
+    from estimate_blast_radius(
+        affected_services.alert_id,
+        affected_services.impacted_service,
+        affected_services.hop,
+        affected_services.base_score,
+        affected_services.priority,
+        affected_services.owner_team,
+        key = "id",
+    )
+}
+
+// SQL views
+let high_sev_alerts_view $= sql`
+    SELECT _id, alert_id, service, metric, env, owner_team, tier, sla_minutes,
+           score, priority, page_oncall, ts
+    FROM ${deduped_alerts}
+    WHERE priority IN ('P1', 'P2')
+`
+
+let service_impact_view $= sql`
+    SELECT
+        impacted_service AS _id,
+        impacted_service,
+        COUNT(*) AS impact_events,
+        MAX(base_score) AS max_base_score,
+        SUM(CASE WHEN customer_visible THEN 1 ELSE 0 END) AS cust_visible_cnt
+    FROM ${blast_assessed}
+    GROUP BY impacted_service
+`
+
+let team_oncall_load_view $= sql`
+    SELECT
+        owner_team AS _id,
+        owner_team,
+        COUNT(*) AS hi_alerts,
+        MAX(score) AS max_score,
+        MIN(sla_minutes) AS tightest_sla
+    FROM ${deduped_alerts}
+    WHERE priority IN ('P1', 'P2')
+    GROUP BY owner_team
+`
+
+// Stream -> Value summaries
+let esc_summary $= escalation_stream_agg(stream(classified_alerts))
+let sla_val $= sla_breach_summary(stream(blast_assessed))
+
+// Stateful Actor managing incident lifecycle (open -> escalate -> resolve -> checkpoint)
+let incident_mgr = actor IncidentStateMachine(
+    trace_log = "./actor_trace.log",
+    resume = "state",
+    idle = 5m,
+)
+
+// Tuning & execution
+tune parse_alert(retries = 2)
+tune enrich_host_metadata(retries = 1)
+tune normalize_fingerprint(retries = 1)
+tune compute_alert_score(retries = 1)
+tune classify_priority(retries = 1)
+tune dedup_alerts_stream(retries = 1)
+tune expand_affected_services(retries = 1)
+tune estimate_blast_radius(retries = 1)
+tune escalation_stream_agg(retries = 1)
+tune sla_breach_summary(retries = 1)
+tune IncidentStateMachine(retries = 2)
+
+run wip_limit_100(
+    parsed_alerts,
+    enriched_alerts,
+    fingerprinted_alerts,
+    scored_alerts,
+    classified_alerts,
+    deduped_alerts,
+    affected_services,
+    blast_assessed,
+    esc_summary,
+    high_sev_alerts_view,
+    service_impact_view,
+    team_oncall_load_view,
+    limit = 100,
+)
+run full_2000(
+    parsed_alerts,
+    enriched_alerts,
+    fingerprinted_alerts,
+    scored_alerts,
+    classified_alerts,
+    deduped_alerts,
+    affected_services,
+    blast_assessed,
+    esc_summary,
+    sla_val,
+    high_sev_alerts_view,
+    service_impact_view,
+    team_oncall_load_view,
+)

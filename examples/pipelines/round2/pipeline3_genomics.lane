@@ -1,0 +1,206 @@
+# Pipeline 3 (Complex, 15 ops): Clinical Genomics Variant Calling & Annotation Pipeline.
+# Faithful .lane translation of pipeline3_genomics.py.
+
+from python("./pipeline3_genomics.py") import (
+    _qc_sample_metrics as qc_sample_metrics,
+    _call_variants as call_variants,
+    _normalize_allele as normalize_allele,
+    _map_gene_locus as map_gene_locus,
+    _lookup_pop_af as lookup_pop_af,
+    _predict_sift_v2_refactored as predict_sift_score,
+    _predict_polyphen_batch as predict_polyphen_score,
+    _compute_cadd_score as compute_cadd_score,
+    _annotate_transcripts as annotate_transcripts,
+    _assign_acmg_criteria as assign_acmg_criteria,
+    _classify_clinical_tier as classify_clinical_tier,
+    _format_hgvs_ok as format_hgvs_note,
+    _audit_actionability_fast as audit_actionability,
+    _gene_burden_stream as gene_burden_stream,
+    _cohort_release_stream as cohort_release_stream,
+)
+
+# ── Root editable table & chained 1->N tables ─────────────────────────────────
+
+let samples $= {
+    id: str
+    patient_code: str
+    cohort: str
+    panel: str
+    mean_depth: float
+    q30_rate: float
+    n_calls_seed: int
+
+    qc $= qc_sample_metrics(samples.mean_depth, samples.q30_rate)
+}
+
+let variants $= {
+    from call_variants(
+        samples._id,
+        samples.cohort,
+        samples.panel,
+        samples.n_calls_seed,
+        samples.qc,
+        key = "variant_id",
+    )
+
+    norm $= normalize_allele(variants.ref, variants.alt, variants.pos)
+    locus $= map_gene_locus(variants.gene, variants.pos, variants.norm)
+    pop_af $= lookup_pop_af(variants.gene, variants.pos, variants.alt)
+    sift $= predict_sift_score(variants.locus, variants.vaf)
+    polyphen $= predict_polyphen_score(variants.locus, variants.pop_af)
+    cadd_score $= compute_cadd_score(
+        variants.pop_af,
+        variants.sift,
+        variants.polyphen,
+        variants.locus,
+    )
+}
+
+let transcripts $= {
+    from annotate_transcripts(
+        variants._id,
+        variants.sample_id,
+        variants.gene,
+        variants.chrom,
+        variants.pos,
+        variants.ref,
+        variants.alt,
+        variants.cadd_score,
+        variants.locus,
+        key = "tx_id",
+    )
+
+    acmg $= assign_acmg_criteria(
+        transcripts.cadd_score,
+        transcripts.effect,
+        transcripts.canonical,
+    )
+    tier $= classify_clinical_tier(
+        transcripts.acmg,
+        transcripts.cadd_score,
+        transcripts.canonical,
+    )
+    hgvs $= format_hgvs_note(
+        transcripts.gene,
+        transcripts.transcript,
+        transcripts.pos,
+        transcripts.ref,
+        transcripts.alt,
+        transcripts.tier,
+    )
+    actionability $= audit_actionability(
+        transcripts.gene,
+        transcripts.tier,
+        transcripts.hgvs,
+    )
+}
+
+# ── Partitioned & unpartitioned stream tables ─────────────────────────────────
+
+let gene_burden $= {
+    from gene_burden_stream(stream(variants), by = "gene", key = "id")
+}
+
+let cohort_release $= {
+    from cohort_release_stream(stream(transcripts), key = "id")
+}
+
+# ── SQL views (aggregation, window function, unstored slice, pinned time-travel) ──
+
+let gene_agg_view $= sql`
+    SELECT gene AS _id,
+           gene,
+           COUNT(*) AS n_variants,
+           ROUND(AVG(cadd_score), 3) AS mean_cadd,
+           ROUND(MAX(cadd_score), 3) AS max_cadd
+    FROM ${variants}
+    GROUP BY gene
+`
+
+let ranked_variants_view $= sql`
+    SELECT _id,
+           sample_id,
+           gene,
+           cadd_score,
+           ROW_NUMBER() OVER (PARTITION BY gene ORDER BY cadd_score DESC, _id ASC) AS gene_rank
+    FROM ${variants}
+`
+
+let high_cadd_slice = sql`
+    SELECT _id FROM ${variants} WHERE cadd_score >= 22.0
+`
+
+# Time-travel snapshot view against a pinned release job ID
+let pinned_release_v1 $= sql`
+    SELECT _id, sample_id, gene, cadd_score
+    FROM ${variants} FOR VERSION AS OF 'p3_full_60'
+`
+
+let pinned_release_delta $= sql`
+    SELECT cur._id AS _id,
+           cur.sample_id,
+           cur.gene,
+           cur.cadd_score AS cur_cadd,
+           old.cadd_score AS pinned_cadd
+    FROM ${variants} cur
+    LEFT JOIN ${pinned_release_v1} old ON cur._id = old._id
+`
+
+# ── Placement, tuning, and run targets ────────────────────────────────────────
+
+tune qc_sample_metrics(retries = 2)
+tune call_variants(retries = 2)
+tune normalize_allele(retries = 2)
+tune map_gene_locus(retries = 2)
+tune lookup_pop_af(concurrency = 12, retries = 2)
+tune predict_sift_score(batch = Batch(max_items = 32, max_wait_ms = 10), retries = 2)
+tune predict_polyphen_score(batch = Batch(max_items = 32, max_wait_ms = 10), retries = 2)
+tune compute_cadd_score(retries = 2)
+tune annotate_transcripts(retries = 2)
+tune assign_acmg_criteria(retries = 2)
+tune classify_clinical_tier(retries = 2)
+tune format_hgvs_note(retries = 2)
+tune audit_actionability(timeout = 0.40, retries = 2)
+tune gene_burden_stream(retries = 2)
+tune cohort_release_stream(retries = 2)
+
+run p3_limit_10(
+    samples.qc,
+    variants,
+    transcripts,
+    gene_burden,
+    cohort_release,
+    gene_agg_view,
+    limit = 10,
+)
+
+run p3_full_60(
+    samples.qc,
+    variants,
+    transcripts,
+    gene_burden,
+    cohort_release,
+    gene_agg_view,
+)
+
+run p3_ranked_window_view(ranked_variants_view)
+
+run p3_keep_sift_refactor(
+    samples.qc,
+    variants,
+    keep = [predict_sift_score],
+)
+
+run p3_slice_refresh(
+    variants.sift,
+    variants.cadd_score,
+    refresh = { compute_cadd_score = high_cadd_slice },
+)
+
+run p3_whole_refresh(
+    variants.sift,
+    variants.cadd_score,
+    refresh = [compute_cadd_score],
+)
+
+run p3_pinned_delta(pinned_release_v1, pinned_release_delta)

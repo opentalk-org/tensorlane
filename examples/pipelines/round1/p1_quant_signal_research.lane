@@ -1,0 +1,115 @@
+// Pipeline 1: Quant Signal Research (14 ops/views, Multi-Horizon Signal & Streaming)
+// Sibling Python implementation: ./p1_quant_signal_research.py
+
+from python("./p1_quant_signal_research.py") import (
+    calc_return,
+    calc_log_vol,
+    calc_spread_cost,
+    ema_vol_stream,
+    cross_sectional_zscore,
+    macro_regime_overlay,
+    alpha_score_v1 as alpha_score,
+    risk_adjusted_size,
+    generate_trade_signals,
+    exec_slippage_model,
+    compute_sharpe,
+    diag_tail_flag,
+)
+
+// Reference ticker metadata (seeded by make_meta_rows())
+let meta $= {
+    id: str
+    ticker: str
+    sector: str
+    beta: float
+    adv_usd: float
+    fee_bps: float
+}
+
+// 10,000 market bars across 20 tickers (seeded by make_bar_rows(10000), later appended +500)
+let bars $= {
+    id: str
+    ticker: str
+    bar_idx: int
+    open_px: float
+    high_px: float
+    low_px: float
+    close_px: float
+    volume: float
+    bid_ask_bps: float
+
+    ret $= calc_return(bars.open_px, bars.close_px)
+    log_vol $= calc_log_vol(bars.high_px, bars.low_px, bars.volume)
+    spread_cost $= calc_spread_cost(bars.bid_ask_bps, bars.volume)
+}
+
+// Per-ticker stateful EMA & EWMA volatility stream + downstream signal features
+let ema_bars $= {
+    from ema_vol_stream(stream(bars), by = "ticker", resume = "state")
+
+    z_score $= cross_sectional_zscore(ema_bars.momentum, ema_bars.ewma_vol)
+    macro_mult $= macro_regime_overlay(ema_bars.ticker, ema_bars.bar_idx)
+    alpha $= alpha_score(ema_bars.z_score, ema_bars.macro_mult, ema_bars.spread_cost)
+    target_pos $= risk_adjusted_size(ema_bars.alpha, ema_bars.ewma_vol)
+    diag_flag $= diag_tail_flag(ema_bars.alpha, ema_bars.z_score)
+}
+
+// 1->N trade signal generation (primary + optional convex hedge leg)
+let signals $= {
+    from generate_trade_signals(
+        ema_bars.ticker,
+        ema_bars.bar_idx,
+        ema_bars.alpha,
+        ema_bars.target_pos,
+        ema_bars.close_px,
+        ema_bars.ret,
+        key = none,
+    )
+
+    est_pnl $= exec_slippage_model(
+        signals.side,
+        signals.qty,
+        signals.ref_px,
+        signals.bar_ret,
+        signals.alpha,
+    )
+}
+
+// SQL views
+let signals_enriched $= sql`
+    SELECT
+        s._id,
+        s.ticker,
+        s.bar_idx,
+        s.leg,
+        s.side,
+        s.qty,
+        s.est_pnl,
+        m.sector,
+        m.beta,
+        m.fee_bps,
+        (s.est_pnl - abs(s.qty) * m.fee_bps * 0.0001) AS net_pnl
+    FROM ${signals} s
+    JOIN ${meta} m ON s.ticker = m.ticker
+`
+
+let sector_pnl $= sql`
+    SELECT
+        sector AS _id,
+        sector,
+        count(*) AS n_trades,
+        sum(net_pnl) AS total_pnl,
+        avg(net_pnl) AS avg_pnl
+    FROM ${signals_enriched}
+    GROUP BY sector
+`
+
+// Annualized Sharpe ratio Value op (N->1 over column stream)
+let sharpe_val $= compute_sharpe(stream(signals_enriched.net_pnl))
+
+// Tuning & execution
+tune cross_sectional_zscore(batch = Batch(max_items = 128))
+tune macro_regime_overlay(concurrency = 12)
+
+run wip_sample(bars, ema_bars, signals, signals_enriched, sector_pnl, sharpe_val, limit = 500)
+run full_10k(bars, ema_bars, signals, signals_enriched, sector_pnl, sharpe_val)

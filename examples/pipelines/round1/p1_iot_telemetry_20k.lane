@@ -1,0 +1,128 @@
+// Pipeline 1: IoT Sensor Telemetry & Anomaly Detection (20,000 rows, 14 ops)
+// Sibling Python implementation: ./p1_iot_telemetry_20k.py
+
+from python("./p1_iot_telemetry_20k.py") import (
+    decode_packet,
+    calibrate_temp,
+    calibrate_vib,
+    extract_diag_score,
+    batch_fft_features,
+    async_calib_lookup,
+    compute_composite_risk,
+    flag_anomaly_v1 as flag_anomaly,
+    device_rolling_anomaly,
+    fleet_health_summary,
+    zone_risk_report,
+)
+
+// Editable root table (seeded by make_devices(40))
+let devices $= {
+    id: str
+    device_id: str
+    zone: str
+    model: str
+    temp_offset: float
+    vib_scale: float
+}
+
+// Editable root table (seeded by make_readings(0, 20000, 40), later appended +2,000 rows)
+let readings $= {
+    id: str
+    device_id: str
+    ts: int
+    raw_temp: float
+    raw_vib: float
+    voltage: float
+    packet_hex: str
+    diag: dict
+
+    decoded $= decode_packet(readings.packet_hex, readings.id, "./transient_markers")
+    cal_temp $= calibrate_temp(readings.raw_temp, readings.voltage, readings.decoded)
+    cal_vib $= calibrate_vib(readings.raw_vib, readings.voltage, readings.decoded)
+    diag_info $= extract_diag_score(readings.diag)
+    fft_feat $= batch_fft_features(readings.cal_temp, readings.cal_vib)
+    calib_adj $= async_calib_lookup(readings.device_id, readings.cal_temp)
+    composite_risk $= compute_composite_risk(
+        readings.cal_temp,
+        readings.cal_vib,
+        readings.diag_info,
+        readings.fft_feat,
+        readings.calib_adj,
+    )
+    anom_flag $= flag_anomaly(readings.composite_risk)
+}
+
+// Per-device stateful rolling-window anomaly detector
+let rolling_alerts $= {
+    from device_rolling_anomaly(stream(readings), by = "device_id", resume = "state")
+}
+
+// SQL views
+let device_summary_view $= sql`
+    SELECT
+        device_id AS _id,
+        device_id,
+        COUNT(*) AS reading_count,
+        AVG(cal_temp) AS avg_temp,
+        MAX(cal_temp) AS max_temp,
+        AVG(composite_risk) AS avg_risk,
+        SUM(CASE WHEN anom_flag['is_anomaly'] THEN 1 ELSE 0 END) AS anomaly_rows
+    FROM ${readings}
+    WHERE composite_risk >= 0
+    GROUP BY device_id
+`
+
+let device_enriched_view $= sql`
+    SELECT
+        s.device_id AS _id,
+        s.device_id,
+        d.zone,
+        d.model,
+        s.reading_count,
+        s.avg_temp,
+        s.max_temp,
+        s.avg_risk,
+        s.anomaly_rows
+    FROM ${device_summary_view} s
+    JOIN ${devices} d ON s.device_id = d.device_id
+`
+
+let high_risk_alerts_view $= sql`
+    SELECT _id, device_id, ts, risk, roll_mean, z_score
+    FROM ${rolling_alerts}
+    WHERE z_score >= 2.5
+`
+
+// Global N->1 Value ops
+let fleet_val $= fleet_health_summary(stream(device_enriched_view))
+let zone_val $= zone_risk_report(stream(device_enriched_view))
+
+// Tuning & execution
+tune decode_packet(retries = 2)
+tune calibrate_temp(retries = 1)
+tune calibrate_vib(retries = 1)
+tune extract_diag_score(retries = 1)
+tune batch_fft_features(batch = Batch(max_items = 256, max_wait_ms = 20), retries = 1)
+tune async_calib_lookup(concurrency = 16, retries = 1)
+tune compute_composite_risk(retries = 1)
+tune flag_anomaly(retries = 1)
+tune device_rolling_anomaly(retries = 1)
+tune fleet_health_summary(retries = 1)
+tune zone_risk_report(retries = 1)
+
+run cold_20k(
+    readings,
+    rolling_alerts,
+    device_summary_view,
+    device_enriched_view,
+    high_risk_alerts_view,
+    fleet_val,
+)
+run wip_zone_report(zone_val)
+run overwrite_keep(
+    readings.anom_flag,
+    device_summary_view,
+    device_enriched_view,
+    fleet_val,
+    keep = [flag_anomaly],
+)

@@ -1,0 +1,62 @@
+// Pipeline 3: Iterative ML Notebook Churn, Time Travel & GC (11 core ops/views + 2 throwaway WIP ops)
+// Sibling Python implementation: ./p3_ml_notebook_churn.py
+
+from python("./p3_ml_notebook_churn.py") import (
+    clean_text_v1 as clean_text,
+    impute_and_clip_v1 as impute_and_clip,
+    HashingVectorizerOp,
+    combine_features_v1 as combine_features,
+    batch_encode_labels,
+    score_linear_model,
+    pred_class,
+    eval_accuracy,
+    eval_calibration_ok as eval_calibration,
+)
+
+// Stateful class-init hashing n-gram vectorizer loaded once per worker process
+let vectorizer = HashingVectorizerOp(
+    n_features = 48,
+    ngram_max = 2,
+    init_log = "./vectorizer_init.log",
+)
+
+// 2,000 ML text + numeric training examples (seeded by make_samples(2000), mutated via append/update/delete)
+let samples $= {
+    id: str
+    raw_text: str
+    num_a: float
+    num_b: float
+    category: str
+    label: str
+    split_bucket: int
+
+    clean_text $= clean_text(samples.raw_text)
+    num_feat $= impute_and_clip(samples.num_a, samples.num_b)
+    text_vec $= vectorizer(samples.clean_text)
+    feature_vec $= combine_features(samples.text_vec, samples.num_feat, samples.category)
+    label_id $= batch_encode_labels(samples.label)
+    pred_prob $= score_linear_model(samples.feature_vec)
+    pred_label $= pred_class(samples.pred_prob)
+}
+
+// 80% / 20% train/validation SQL split views
+let train_split $= sql`
+    SELECT _id, label_id, pred_prob, pred_label, num_feat
+    FROM ${samples}
+    WHERE split_bucket < 8
+`
+
+let val_split $= sql`
+    SELECT _id, label_id, pred_prob, pred_label, num_feat
+    FROM ${samples}
+    WHERE split_bucket >= 8
+`
+
+// Validation evaluation Value ops
+let val_acc $= eval_accuracy(stream(val_split))
+let val_cal $= eval_calibration(stream(val_split))
+
+// Tuning & execution
+tune batch_encode_labels(batch = Batch(max_items = 128))
+
+run notebook_eval(samples, train_split, val_split, val_acc, val_cal)

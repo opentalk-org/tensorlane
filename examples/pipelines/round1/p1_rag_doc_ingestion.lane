@@ -1,0 +1,76 @@
+// Pipeline 1: RAG Document Ingestion & Chunking (Variable Data Sizes & Blobs)
+// Sibling Python implementation: ./p1_rag_doc_ingestion.py
+
+from python("./p1_rag_doc_ingestion.py") import (
+    mime_detect,
+    doc_type_classify,
+    extract_text,
+    detect_language,
+    enrich_metadata,
+    chunk_document,
+    _clean_chunk_v1 as clean_chunk,
+    count_tokens,
+    embed_chunks,
+    score_quality,
+    assign_tier,
+    corpus_stats,
+    shingle_signature,
+)
+
+// Raw variable-size documents with blob paths and headers (seeded by generate_docs(260), +20 appended)
+let docs $= {
+    id: str
+    title: str
+    file_path: Path
+    header: bytes
+    size_bytes: int
+
+    mime $= mime_detect(docs.file_path, docs.header)
+    doc_type $= doc_type_classify(docs.mime, docs.size_bytes, docs.title)
+    text $= extract_text(docs.file_path, docs.mime)
+    lang $= detect_language(docs.text)
+    meta $= enrich_metadata(docs.title, docs.doc_type, docs.lang)
+}
+
+// 1->N variable-fanout chunked text segments (1-80 chunks/doc)
+let chunks $= {
+    from chunk_document(docs.text, docs.doc_type, docs.title, key = none)
+
+    cleaned $= clean_chunk(chunks.raw_chunk)
+    token_count $= count_tokens(chunks.cleaned)
+    embedding $= embed_chunks(chunks.cleaned)
+    quality $= score_quality(chunks.cleaned, chunks.token_count, chunks.embedding)
+    tier $= assign_tier(chunks.quality, chunks.token_count)
+    shingle_sig $= shingle_signature(chunks.cleaned)
+}
+
+// Indexed high-quality RAG chunks joined with doc metadata
+let high_quality_chunks $= sql`
+    SELECT c._id, c._parent AS doc_id, d.doc_type, d.lang,
+           c.token_count, c.quality, c.tier
+    FROM ${chunks} c
+    JOIN ${docs} d ON c._parent = d._id
+    WHERE c.quality >= 0.40 AND c.token_count >= 10
+`
+
+// Per-document chunk rollup metrics
+let doc_rollup $= sql`
+    SELECT c._parent AS _id,
+           count(*) AS chunk_count,
+           sum(c.token_count) AS total_tokens,
+           avg(c.quality) AS avg_quality
+    FROM ${chunks} c
+    GROUP BY c._parent
+`
+
+// Corpus-wide chunk statistics Value op
+let stats_val $= corpus_stats(stream(chunks))
+
+// Tuning, storage & execution
+tune enrich_metadata(concurrency = 12)
+tune embed_chunks(batch = Batch(max_items = 32))
+
+storage high_quality_chunks(index = ["doc_type"])
+
+run cold_all(docs, chunks, high_quality_chunks, stats_val, doc_rollup)
+run exploratory_shingle(chunks.shingle_sig)

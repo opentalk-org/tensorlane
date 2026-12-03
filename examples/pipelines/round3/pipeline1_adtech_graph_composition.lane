@@ -1,0 +1,119 @@
+// Pipeline 1: Enterprise Ad-Tech Multi-Channel Attribution & Bidding Lakehouse
+// Source: pipeline1_adtech_graph_composition.py
+
+from python("./pipeline1_adtech_graph_composition.py") import (
+  ImpressionMetric,
+  ConversionMetric,
+  FraudAlert,
+  make_events,
+  normalize_bid,
+  score_fraud,
+  enrich_event_record,
+  attribute_campaign,
+  triage_alert,
+)
+
+fn enrich_and_score(events_tbl) {
+  let bid_info = normalize_bid(events_tbl.bid_cents, events_tbl.currency, events_tbl.region)
+  let risk = score_fraud(bid_info, events_tbl.click_ms, events_tbl.ip_bucket)
+  let enriched = enrich_event_record(
+    events_tbl.event_type,
+    events_tbl.campaign_id,
+    events_tbl.region,
+    bid_info,
+    risk,
+    events_tbl.revenue_usd,
+  )
+  return (risk, enriched)
+}
+
+fn regional_pipeline(events_tbl) {
+  let staged $= {
+    from events_tbl
+    (risk, enriched) $= enrich_and_score(staged)
+  }
+
+  let raw_stream $= attribute_campaign(
+    stream(staged),
+    by = "campaign_id",
+    resume = "state",
+  )
+
+  let impressions $= {
+    from raw_stream[ImpressionMetric]
+  }
+
+  let conversions $= {
+    from raw_stream[ConversionMetric]
+  }
+
+  let alerts $= {
+    from raw_stream[FraudAlert]
+  }
+
+  let triage $= {
+    from alerts
+    value $= triage_alert(alerts)
+  }
+
+  return (staged, impressions, conversions, alerts, triage, raw_stream)
+}
+
+let us_events $= {
+  from make_events("US", "USD")
+}
+
+let eu_events $= {
+  from make_events("EU", "EUR")
+}
+
+let (us_staged, us_impressions, us_conversions, us_alerts, us_triage, us_raw_stream) =
+  regional_pipeline(us_events)
+
+let (eu_staged, eu_impressions, eu_conversions, eu_alerts, eu_triage, eu_raw_stream) =
+  regional_pipeline(eu_events)
+
+let global_alerts $= {
+  from us_alerts
+  from eu_alerts
+}
+
+let us_roi $= sql`
+  SELECT
+    i.campaign_id AS _id,
+    i.campaign_id,
+    i.impressions,
+    i.total_spend,
+    COALESCE(c.conversions, 0) AS conversions,
+    COALESCE(c.revenue, 0.0) AS revenue
+  FROM ${us_impressions} i
+  LEFT JOIN ${us_conversions} c ON i.campaign_id = c.campaign_id
+`
+
+let live_alert_summary = sql`
+  SELECT
+    _source AS _id,
+    _source,
+    COUNT(*) AS alert_count,
+    MAX(max_risk) AS peak_risk
+  FROM ${global_alerts}
+  GROUP BY _source
+`
+
+storage us_events(store = "./store")
+
+worker graph_pool(ops = [regional_pipeline], count = 2, memory = 512MB)
+worker fraud_pool(ops = [score_fraud], count = 1, memory = 512MB)
+
+run phase1_attribution(
+  us_impressions,
+  us_conversions,
+  us_alerts,
+  us_triage,
+  eu_impressions,
+  eu_conversions,
+  eu_alerts,
+  eu_triage,
+  global_alerts,
+  us_roi,
+)

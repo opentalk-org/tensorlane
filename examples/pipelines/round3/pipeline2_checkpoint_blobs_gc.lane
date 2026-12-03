@@ -1,0 +1,53 @@
+// Pipeline 2: Multi-Epoch Checkpointed Trainer + Nested Blobs/Tensors + Crash/Resume + Pin/GC
+// Source: pipeline2_checkpoint_blobs_gc.py
+// Note: Imperative lifecycle operations (job.pin(), ds.append(), ds.update(), p.gc(),
+// FOR VERSION AS OF time-travel, and subprocess reopen) occur outside static .lane.
+
+from python("./pipeline2_checkpoint_blobs_gc.py") import (
+  EpochMetric,
+  ModelCheckpoint,
+  make_dataset_rows,
+  train_stream,
+  verify_checkpoint_op,
+)
+
+let assets_dir = "./assets"
+let work_dir = "./work"
+let log_path = "./events.log"
+
+let train_data $= {
+  from make_dataset_rows(assets_dir, n = 12)
+}
+
+let train_stream_out $= train_stream(
+  stream(train_data),
+  work_dir,
+  log_path,
+  crash_at_epoch = 2,
+  resume = "ckpt",
+)
+
+let epoch_metrics $= {
+  from train_stream_out[EpochMetric]
+}
+
+let ckpts $= {
+  from train_stream_out[ModelCheckpoint]
+  verified $= verify_checkpoint_op(
+    ckpts.epoch,
+    ckpts.weights_2d,
+    ckpts.manifest,
+    ckpts.artifact_dir,
+    ckpts.extra_grad,
+    log_path,
+  )
+}
+
+let train_summary $= train_stream_out.return
+
+tune train_stream(retries = 1)
+tune verify_checkpoint_op(retries = 2)
+
+storage train_data(store = "./store")
+
+run train_v1_sigkill_resume(train_stream_out, ckpts)

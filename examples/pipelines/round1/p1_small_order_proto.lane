@@ -1,0 +1,44 @@
+// Pipeline 1: Small Order-Enrichment Prototype (3 core ops + 1 diagnostic op, 200 orders)
+// Sibling Python implementation: ./p1_small_order_proto.py
+
+from python("./p1_small_order_proto.py") import (
+    normalize_order_batch as normalize_order,
+    risk_score_v1_batch as risk_score,
+    summarize_risk,
+    diag_flag,
+)
+
+// Editable root table (seeded by make_orders(200), later appended +10 rows)
+let orders $= {
+    id: str
+    order_ts: int
+    customer_id: str
+    merchant: str
+    country: str
+    currency: str
+    amount_cents: int
+    items_count: int
+    payment_method: str
+    ip_risk: float
+    is_new_account: bool
+
+    norm $= normalize_order(
+        orders.amount_cents,
+        orders.currency,
+        orders.items_count,
+        orders.country,
+        orders.payment_method,
+    )
+    risk $= risk_score(orders.norm, orders.ip_risk, orders.is_new_account)
+    diag $= diag_flag(orders.risk, orders.country, orders.merchant)
+}
+
+// Portfolio risk summary Value op
+let summary $= summarize_risk(stream(orders))
+
+// Tuning & execution
+tune normalize_order(batch = Batch(max_items = 64))
+tune risk_score(batch = Batch(max_items = 64))
+
+run cold_run(orders.norm, orders.risk, summary)
+run single_use_diag(orders.diag)

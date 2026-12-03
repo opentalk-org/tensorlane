@@ -1,0 +1,198 @@
+# Pipeline 2: Satellite Earth Observation — Crop Stress & Wildfire Risk Analytics.
+# Faithful .lane translation of p2_eo_satellite.py.
+
+from python("./p2_eo_satellite.py") import (
+    RadiometricCalibrator,
+    cloud_mask_batch as cloud_mask,
+    spectral_indices_batch as spectral_indices,
+    thermal_anomaly_batch as thermal_anomaly,
+    fetch_elevation as elevation_fetch,
+    regional_baseline_reduce as regional_baseline,
+    AnomalyDetector,
+    weather_fire_index_batch as weather_fire_index,
+    parcel_vulnerability_batch as parcel_vulnerability,
+    extract_hotspot_patches,
+    patch_severity_batch as patch_severity,
+    temporal_change_tracker,
+    ChangeAlert,
+    region_risk_summary_reduce as region_risk_summary,
+)
+
+let calibrate_radiance = RadiometricCalibrator(gain = 1.02, offset = -0.01)
+
+# Co-located raster analysis graph group
+fn spectral_analysis_graph(cal_col, zenith_col) {
+    let cl = cloud_mask(cal_col)
+    let sp = spectral_indices(cal_col, cl)
+    return thermal_anomaly(sp, zenith_col)
+}
+
+# ── Root editable tables ──────────────────────────────────────────────────────
+
+# Column-level DAG: scenes.analysis -> baseline_val -> anomaly_detector -> scenes.anomaly
+let scenes $= {
+    id: str
+    region: str
+    day: int
+    solar_zenith: float
+    sensor: str
+    corrupted: bool
+    tile_blob: bytes
+
+    cal $= calibrate_radiance(scenes.tile_blob, scenes.corrupted, scenes.sensor)
+    analysis $= spectral_analysis_graph(scenes.cal, scenes.solar_zenith)
+    dem $= elevation_fetch(scenes._id, scenes.region)
+    anomaly $= anomaly_detector(scenes.region, scenes.analysis, scenes.dem)
+}
+
+let baseline_val $= regional_baseline(stream(scenes))
+let anomaly_detector = AnomalyDetector(baseline = baseline_val)
+
+let weather_stations $= {
+    id: str
+    region: str
+    biome: str
+    temp_c: float
+    humidity_pct: float
+    wind_kph: float
+    drought_index: float
+
+    fwi $= weather_fire_index(
+        weather_stations.temp_c,
+        weather_stations.humidity_pct,
+        weather_stations.wind_kph,
+        weather_stations.drought_index,
+    )
+}
+
+let parcels $= {
+    id: str
+    region: str
+    land_use: str
+    area_ha: float
+    fuel_load: float
+    grid_cell: int
+
+    vulnerability $= parcel_vulnerability(parcels.area_ha, parcels.fuel_load)
+}
+
+# ── Stored SQL view & 1->N hotspot patches ────────────────────────────────────
+
+let enriched_scenes $= sql`
+    SELECT
+        s._id AS _id,
+        s.region AS region,
+        s.day AS day,
+        s.analysis.ndvi_mean AS ndvi_mean,
+        s.analysis.burn_peak AS burn_peak,
+        s.analysis.burn_grid AS burn_grid,
+        s.anomaly.anomaly_score AS anomaly_score,
+        w.fwi AS fwi,
+        w.biome AS biome
+    FROM ${scenes} s
+    JOIN ${weather_stations} w ON s.region = w.region
+    WHERE s.analysis.usable = true
+`
+
+let hotspot_patches $= {
+    from extract_hotspot_patches(
+        enriched_scenes._id,
+        enriched_scenes.region,
+        enriched_scenes.day,
+        enriched_scenes.burn_grid,
+        enriched_scenes.fwi,
+        enriched_scenes.anomaly_score,
+        key = "patch_id",
+    )
+
+    sev $= patch_severity(
+        hotspot_patches.burn_val,
+        hotspot_patches.fwi,
+        hotspot_patches.anomaly_score,
+    )
+}
+
+let risk_summary_val $= region_risk_summary(stream(hotspot_patches))
+
+# ── Resumable partitioned stream with typed output projection ─────────────────
+
+let change_stream = temporal_change_tracker(
+    stream(scenes),
+    "crash_once.flag",
+    "REG_3",
+    by = "region",
+    resume = "state",
+)
+
+let change_alerts $= {
+    from change_stream[ChangeAlert]
+}
+
+# ── Downstream stored & unstored SQL views ────────────────────────────────────
+
+let wildfire_watch_list $= sql`
+    SELECT
+        h._id || ':' || pa._id AS _id,
+        h.region AS region,
+        h.day AS day,
+        pa.land_use AS land_use,
+        pa.vulnerability AS vulnerability,
+        h.sev.severity AS severity,
+        h.sev.risk_level AS risk_level
+    FROM ${hotspot_patches} h
+    JOIN ${parcels} pa
+      ON h.region = pa.region AND h.grid_cell = pa.grid_cell
+    WHERE h.sev.severity >= 0.55
+`
+
+let parcel_scene_matches = sql`
+    SELECT
+        e._id || ':' || pa._id AS _id,
+        e.region AS region,
+        e.day AS day,
+        pa.land_use AS land_use,
+        e.anomaly_score AS anomaly_score
+    FROM ${enriched_scenes} e
+    JOIN ${parcels} pa ON e.region = pa.region
+    WHERE e.day = 39
+`
+
+# ── Placement, tuning, and run targets ────────────────────────────────────────
+
+tune calibrate_radiance(batch = Batch(max_items = 16), retries = 2)
+tune cloud_mask(batch = Batch(max_items = 32))
+tune spectral_indices(batch = Batch(max_items = 32))
+tune thermal_anomaly(batch = Batch(max_items = 32))
+tune elevation_fetch(concurrency = 12)
+tune anomaly_detector(batch = Batch(max_items = 32))
+tune weather_fire_index(batch = Batch(max_items = 16))
+tune parcel_vulnerability(batch = Batch(max_items = 64))
+tune patch_severity(batch = Batch(max_items = 128))
+tune temporal_change_tracker(retries = 3)
+
+worker raster_workers(
+    ops = [
+        calibrate_radiance,
+        cloud_mask,
+        spectral_indices,
+        thermal_anomaly,
+        weather_fire_index,
+        parcel_vulnerability,
+        extract_hotspot_patches,
+        patch_severity,
+    ],
+    cpu = 1,
+    memory = 512MB,
+    count = 2,
+)
+worker stream_baseline(ops = [regional_baseline], cpu = 0.5, memory = 256MB, count = 1)
+worker stream_tracker(ops = [temporal_change_tracker], cpu = 0.5, memory = 256MB, count = 1)
+worker stream_risk(ops = [region_risk_summary], cpu = 0.5, memory = 256MB, count = 1)
+worker dem_io(ops = [elevation_fetch], cpu = 0.5, memory = 256MB, count = 1)
+worker anomaly_pool(ops = [anomaly_detector], cpu = 0.5, memory = 256MB, count = 1)
+
+run p2_phase1_batch_split(scenes.cal, scenes.dem, weather_stations, parcels)
+run p2_phase2_graph(scenes.analysis)
+run p2_phase2_baseline(baseline_val)
+run p2_phase2_enriched(scenes.anomaly, enriched_scenes)
+run p2_phase2_full(hotspot_patches, risk_summary_val, change_alerts, wildfire_watch_list)

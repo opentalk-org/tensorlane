@@ -1,0 +1,54 @@
+// Pipeline 1: Active Learning + RL Policy Feedback Loops
+// Source: pipeline1_active_learning_loop.py
+
+from python("./pipeline1_active_learning_loop.py") import (
+  PolicyUpdate,
+  make_seeds,
+  train_policy,
+  rollout_actor,
+  calibrate_loss_batch,
+)
+
+let log_path = "./events.log"
+
+let seed_data $= {
+  from make_seeds()
+}
+
+let (policy_raw, policy_updates, evals) = loop {
+  let policy_raw $= train_policy(
+    stream(evals),
+    log_path,
+    max_steps = 4,
+    batch_per_step = 4,
+    crash_at_step = -1,
+    resume = "state",
+  )
+
+  let policy_updates = {
+    from policy_raw[PolicyUpdate]
+  }
+
+  let evals $= {
+    from rollout_actor(stream(policy_updates), stream(seed_data), log_path)
+    // Downstream batched column evaluated after loop convergence (stage 1F)
+    calib_loss $= calibrate_loss_batch(evals.loss, evals.step, log_path)
+  }
+
+  return (policy_raw, policy_updates, evals)
+}
+
+let policy_updates_tbl $= {
+  from policy_updates
+}
+
+let final_loss $= policy_raw.return
+
+tune train_policy(retries = 3)
+tune rollout_actor(retries = 3)
+tune calibrate_loss_batch(batch = Batch(max_items = 4))
+
+storage seed_data(store = "./store")
+
+run rl_initial(policy_raw)
+run post_calib(evals.calib_loss)

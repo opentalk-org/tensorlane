@@ -1,0 +1,74 @@
+// Pipeline 3: Live Support-Ticket Triage (follow = true + by = "team" + Iterative Edits)
+// Sibling Python implementation: ./p3_live_ticket_triage.py
+
+from python("./p3_live_ticket_triage.py") import (
+    ingest_normalize,
+    scrub_pii,
+    detect_spam,
+    _classify_ticket_v1 as classify_ticket,
+    route_team,
+    assign_priority,
+    estimate_sla_mins,
+    kb_lookup,
+    draft_reply,
+    extract_tags,
+    normalize_tag,
+    team_ticket_counter,
+    audit_reclassification,
+)
+
+// Live editable support ticket stream (seeded with 30 tickets, mutated via append/update/delete)
+let tickets $= {
+    id: str
+    subject: str
+    body: str
+    customer_tier: str
+
+    norm $= ingest_normalize(tickets.subject, tickets.body, tickets.customer_tier)
+    clean_text $= scrub_pii(tickets.norm)
+    is_spam $= detect_spam(tickets.clean_text, tickets.subject)
+    cls $= classify_ticket(tickets.clean_text, tickets.subject)
+    team $= route_team(tickets.cls)
+    priority $= assign_priority(tickets.cls, tickets.customer_tier, tickets.clean_text)
+    sla_mins $= estimate_sla_mins(tickets.priority, tickets.customer_tier)
+    kb_article $= kb_lookup(tickets.clean_text, tickets.cls, tickets.priority)
+    draft $= draft_reply(tickets.kb_article, tickets.priority, tickets.team)
+    audit $= audit_reclassification(
+        tickets.team,
+        tickets.priority,
+        tickets.sla_mins,
+        tickets.draft,
+    )
+}
+
+// 1->N extracted ticket tags
+let tags $= {
+    from extract_tags(tickets.clean_text, tickets.cls, key = none)
+
+    slug $= normalize_tag(tags.raw_tag)
+}
+
+// Non-spam enriched tickets for live routing
+let active_triage $= sql`
+    SELECT _id, team, priority, sla_mins, kb_article, draft
+    FROM ${tickets}
+    WHERE NOT is_spam
+`
+
+// Per-team stateful streaming ticket counter with resume checkpoint
+let team_counts $= {
+    from team_ticket_counter(stream(tickets), by = "team", resume = "state")
+}
+
+// High-priority SLA alert stream
+let sla_alerts $= sql`
+    SELECT _id, team, priority, sla_mins, kb_article
+    FROM ${active_triage}
+    WHERE priority IN ('P0', 'P1') AND sla_mins <= 60
+`
+
+// Tuning & execution
+tune kb_lookup(concurrency = 8)
+
+run live_triage_follow(tickets, tags, active_triage, team_counts, sla_alerts, follow = true)
+run iterative_batch_reclassify(tickets, tags, active_triage, team_counts, sla_alerts, follow = false)
