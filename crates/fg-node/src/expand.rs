@@ -1,70 +1,36 @@
-//! 1→N expansion (core-model §5: Cell driver, PerRow / Children / Entries / Worker).
-//!
-//! Each parent row is one call, seeded from its call key. Its yields are cut into chunks of at most
-//! `CHUNK_ROWS` rows or `CHUNK_BYTES` bytes; each chunk is written as a fragment of the output
-//! table as soon as it closes, sent downstream, and recorded as `partial(c)` of its parent, so a
-//! large parent streams in bounded memory. Up to `in_flight` parents (workers × `concurrency=`)
-//! run at once, each with its own queue of `AHEAD` chunks; chunks are taken from whichever parent
-//! has one, so a slow parent holds back no other (readers order by `_pos`). The last chunk records
-//! `done(n)`. An input `Void` of a parent voids its children and passes downstream (its ranges
-//! hold the children's positions too): a running parent stops, a parent that ended in the lease
-//! voids the chunks it sent, and children committed before the lease are found by a scan. A child
-//! is `_id` (its `key=` field, else the parent `_id`, `/`, its index),
-//! `_pos = P ++ [i]`, `_parent` and `__fg_h = H(parent call key, i)` (`stamp::children`).
-//!
-//! A failed parent is called again up to `retries` attempts. The retry reconciles with what was
-//! sent: children that match by `_id` are skipped; from the first mismatch the sent tail is voided
-//! and rewritten (voided here and downstream as `P++[m..)`), and a retry that yields fewer voids
-//! the rest. A parent that still fails keeps its committed chunks, stays `partial`, and is a failure record.
+//! 1→N expansion driver (core-model §5).
 
-use crate::batcher::{self, Policy};
-use crate::engine::{Driver, Event, InputSpec, Sink};
-use crate::parents::{Fill, Parent, Parents, Placed};
-use crate::stamp::{self, Head};
-use crate::{cell::ADDR, drivers::under, procs::Slots, reuse::Reuse};
-use arrow_array::RecordBatch;
-use fg_logic::ir::{OpSpec, Param};
-use fg_model::formats::Row;
-use fg_model::ids::{Key, Pos, PosRange, TableId};
-use fg_model::wire::{Mark, Msg, ParentRecord, ParentStatus, Round};
-use fg_model::{Error, Result};
-use futures::future::BoxFuture;
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use tokio::sync::{Semaphore, mpsc};
-use tokio::task::{AbortHandle, JoinSet};
+pub(crate) use crate::parents::{Out, Spec};
+use crate::{
+    batcher::{self, Policy},
+    cell::ADDR,
+    drivers::under,
+    engine::{Driver, Event, InputSpec, Sink},
+    parents::{Fill, Parent, Parents, Placed},
+    procs::Slots,
+    reuse::Reuse,
+    stamp,
+};
+use fg_model::{
+    Error, Result,
+    formats::Row,
+    ids::{FileId, Key, Pos, PosRange, TableId},
+    wire::{Mark, Msg, ParentRecord, ParentStatus, Round},
+};
+use {
+    futures::future::BoxFuture,
+    std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::Arc,
+    },
+    tokio::{
+        sync::{Semaphore, mpsc},
+        task::{AbortHandle, JoinSet},
+    },
+};
 
-/// Chunks in flight ahead of the driver per parent slot.
 const AHEAD: usize = 2;
 
-/// A 1→N op (`name`, its Rows name): its call, its `key=` field, the table whose rows drive it,
-/// and the rank of the writer whose table it writes (children then sit at `[rank] ++ P ++ [i]`).
-pub(crate) struct Spec {
-    pub(crate) name: String,
-    pub(crate) op: OpSpec,
-    pub(crate) params: Vec<(String, Param)>,
-    pub(crate) constants: Vec<u8>,
-    pub(crate) id_field: String,
-    pub(crate) over: TableId,
-    pub(crate) rank: Option<i64>,
-    /// The streams it reads, at their versions (K19): its parents' call keys take them.
-    pub(crate) streams: Vec<Key>,
-}
-
-/// What a parent's task hands the driver.
-pub(crate) enum Out {
-    Chunk {
-        first: u64,
-        rows: RecordBatch,
-    },
-    /// Children at and after this index that were sent are gone.
-    Void(u64),
-    /// All the children, this many.
-    Done(u64),
-    Failed(RecordBatch),
-}
-
-/// A parent whose outputs are not all taken: its call, row address, task and sent chunks.
 struct Open {
     call: Key,
     at: Row,
@@ -72,16 +38,16 @@ struct Open {
     chunks: Chunks,
 }
 
-/// The chunks a parent sent: first child, fragment, offset in it, rows.
 type Chunks = Vec<Placed>;
 type OutPipe = (mpsc::Sender<(Pos, Out)>, mpsc::Receiver<(Pos, Out)>);
-/// The 1→N driver.
+
 pub(crate) struct Expand {
     parents: Arc<Parents>,
     permits: Arc<Semaphore>,
     tasks: JoinSet<Result<()>>,
     open: BTreeMap<Pos, Open>,
     out: OutPipe,
+    staged: BTreeMap<Pos, Vec<Out>>,
     ended: BTreeMap<Pos, Chunks>,
     output: Option<(TableId, u64)>,
     reuse: Reuse,
@@ -90,16 +56,16 @@ pub(crate) struct Expand {
     wake: Arc<tokio::sync::Notify>,
     pending: Vec<Parent>,
     limit: Arc<batcher::Limit>,
-    /// Input voids of running parents to vet against their next versions, and whether a round passed.
     vet: (Vec<PosRange>, bool),
+    live: bool,
+    ordered: bool,
+    unstored: Vec<crate::cell::Column<'static>>,
 }
 
 fn check(done: std::result::Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
-    match done {
-        Err(e) if e.is_cancelled() => Ok(()),
-        Err(e) => Err(Error::Failed(format!("a parent task failed: {e}"))),
-        Ok(res) => res,
-    }
+    done.unwrap_or_else(|e| {
+        if e.is_cancelled() { Ok(()) } else { Err(Error::Failed(format!("a parent task failed: {e}"))) }
+    })
 }
 
 impl Expand {
@@ -111,27 +77,73 @@ impl Expand {
     ) -> Expand {
         let (retries, timeout) =
             (spec.op.exec.retries.max(1), spec.op.exec.timeout_ms.map(std::time::Duration::from_millis));
-        let policy = Policy { retries, timeout, backoff: Default::default() };
+        let parents =
+            Arc::new(Parents::new(spec, slots, Policy { retries, timeout, backoff: Default::default() }));
+        let (permits, limit) = (Arc::new(Semaphore::new(in_flight.max(1))), Arc::new(batcher::Limit::new(1)));
+        let (tasks, open, staged, ended, fill, pending, wake) = Default::default();
+        let out = mpsc::channel((in_flight.max(1) * AHEAD).max(64));
+        let (since, vet, live, ordered, unstored) = (None, (vec![], false), true, false, vec![]);
         Expand {
-            parents: Arc::new(Parents::new(spec, slots, policy)),
-            permits: Arc::new(Semaphore::new(in_flight.max(1))),
-            tasks: JoinSet::new(),
-            open: BTreeMap::new(),
-            out: mpsc::channel((in_flight.max(1) * AHEAD).max(64)),
-            ended: BTreeMap::new(),
+            parents,
+            permits,
+            tasks,
+            open,
+            out,
+            staged,
+            ended,
             output,
             reuse,
-            fill: Fill::default(),
-            since: None,
-            wake: Arc::new(tokio::sync::Notify::new()),
-            pending: vec![],
-            limit: Arc::new(batcher::Limit::new(1)),
-            vet: (vec![], false),
+            fill,
+            since,
+            wake,
+            pending,
+            limit,
+            vet,
+            live,
+            ordered,
+            unstored,
         }
     }
 
-    /// Takes an output of open parent `pos`; `Done` and `Failed` close it.
+    pub(crate) fn config(
+        mut self,
+        live: bool,
+        ordered: bool,
+        unstored: Vec<crate::cell::Column<'static>>,
+    ) -> Expand {
+        (self.live, self.ordered, self.unstored) = (live, ordered, unstored);
+        self
+    }
+
     async fn take(&mut self, (pos, out): (Pos, Out), sink: &mut Sink) -> Result<()> {
+        if !self.open.contains_key(&pos) {
+            return Ok(());
+        }
+        if self.ordered && self.open.keys().next() != Some(&pos) {
+            self.staged.entry(pos).or_default().push(out);
+            return Ok(());
+        }
+        self.apply((pos, out), sink).await?;
+        if self.ordered {
+            self.release(sink).await?;
+        }
+        Ok(())
+    }
+
+    async fn release(&mut self, sink: &mut Sink) -> Result<()> {
+        while let Some(next) = self.open.keys().next().cloned() {
+            let Some(outs) = self.staged.remove(&next) else { break };
+            for out in outs {
+                self.apply((next.clone(), out), sink).await?;
+                if !self.open.contains_key(&next) {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply(&mut self, (pos, out): (Pos, Out), sink: &mut Sink) -> Result<()> {
         let Some(o) = self.open.get_mut(&pos) else { return Ok(()) };
         match out {
             Out::Chunk { first, rows } => {
@@ -140,7 +152,7 @@ impl Expand {
                     self.flush(sink).await?;
                 }
                 self.since = self.since.or_else(|| Some(std::time::Instant::now()));
-                if self.fill.push(parent, first, rows) {
+                if self.fill.push(parent, first, rows)? {
                     self.flush(sink).await?;
                 }
             }
@@ -159,24 +171,23 @@ impl Expand {
             }
             Out::Done(n) => {
                 let o = self.open.remove(&pos).expect("open parent");
-                self.fill.done(
-                    ParentRecord { call_key: o.call, parent: o.at, status: ParentStatus::Done(n) },
-                    sink,
-                );
-                self.ended.insert(pos, o.chunks);
+                let r = ParentRecord { call_key: o.call, parent: o.at, status: ParentStatus::Done(n) };
+                self.fill.done(r, sink);
+                if self.live {
+                    self.ended.insert(pos, o.chunks);
+                }
             }
             Out::Failed(records) => {
                 let o = self.open.remove(&pos).expect("open parent");
-                self.ended.insert(pos, o.chunks);
-                self.reuse.failed = true;
-                sink.error(records);
+                if self.live {
+                    self.ended.insert(pos, o.chunks);
+                }
+                (self.reuse.failed = true, sink.error(records)).1
             }
         }
         Ok(())
     }
 
-    /// Voids `ranges`, but for one position of a running parent: that waits for its row's next
-    /// version (`vet`), so a relabel goes on and only a call-key change aborts.
     async fn voided(&mut self, ranges: Vec<PosRange>, sink: &mut Sink) -> Result<()> {
         let one = |r: &PosRange| r.hi == r.lo.successor() && self.open.contains_key(&r.lo);
         let (doubt, now): (Vec<_>, Vec<_>) = ranges.into_iter().partition(one);
@@ -185,54 +196,57 @@ impl Expand {
     }
 
     async fn settle(&mut self, sink: &mut Sink) -> Result<()> {
-        let doubts = (std::mem::take(&mut self.vet.0), self.vet.1 = false).0; // their rows never came back
+        let doubts = (std::mem::take(&mut self.vet.0), self.vet.1 = false).0;
         self.void(doubts, sink).await
     }
 
-    /// Voids the children of the parents within `ranges`, here and downstream: a running parent
-    /// stops; what this lease sent is voided, and what earlier ones committed is found by a scan.
     async fn void(&mut self, ranges: Vec<PosRange>, sink: &mut Sink) -> Result<()> {
         if ranges.is_empty() {
             return Ok(());
         }
         self.flush(sink).await?;
         let within = |p: &Pos| ranges.iter().any(|r| r.contains(p));
-        let (mut chunks, mut stopped) = (vec![], vec![]);
-        for (pos, o) in std::mem::take(&mut self.open) {
-            match within(&pos) {
-                true => (stopped.push(o.task), chunks.extend(o.chunks)).1,
-                false => drop(self.open.insert(pos, o)),
-            }
-        }
-        // A call shared with parents still running goes on; their siblings' outputs are dropped.
+        self.staged.retain(|p, _| !within(p));
+        let (gone_open, kept_open): (BTreeMap<_, _>, _) =
+            std::mem::take(&mut self.open).into_iter().partition(|e| within(&e.0));
+        self.open = kept_open;
         let running = |t: &AbortHandle| self.open.values().any(|o| o.task.id() == t.id());
-        stopped.iter().filter(|t| !running(t)).for_each(AbortHandle::abort);
+        let mut chunks: Vec<_> = gone_open
+            .into_values()
+            .flat_map(|o| {
+                if !running(&o.task) {
+                    o.task.abort();
+                }
+                o.chunks
+            })
+            .collect();
         let (gone, kept): (BTreeMap<_, _>, _) =
             std::mem::take(&mut self.ended).into_iter().partition(|e| within(&e.0));
         self.ended = kept;
-        chunks.extend(gone.into_iter().flat_map(|e: (Pos, Vec<_>)| e.1));
+        chunks.extend(gone.into_values().flatten());
         chunks.iter().filter(|c| c.3 > 0).for_each(|c| sink.void(c.1, (c.2..c.2 + c.3).collect()));
-        let gone = &mut self.reuse.gone;
-        crate::drivers::void_stored(sink, self.output, &ranges, |a| gone.insert(a)).await?;
+        crate::drivers::void_stored(sink, self.output, &ranges, |a| self.reuse.gone.insert(a)).await?;
         sink.downstream(Msg::Void(ranges)).await;
+        if self.ordered {
+            self.release(sink).await?;
+        }
         Ok(())
     }
 
-    /// Calls the waiting parents together once a call slot is free.
     async fn launch(&mut self, sink: &mut Sink) -> Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
+        while let Some(done) = self.tasks.try_join_next() {
+            check(done)?;
+        }
+        self.parents.calls()?.into_iter().for_each(|c| sink.call(c));
         let permit = loop {
-            let wake = tokio::select! {
-                p = self.permits.clone().acquire_owned() => Wake::Slot(p.expect("the permits never close")),
-                Some(out) = self.out.1.recv() => Wake::Out(out),
-                _ = sink.due() => Wake::Due,
-            };
-            match wake {
-                Wake::Slot(p) => break p,
-                Wake::Out(out) => self.take(out, sink).await?,
-                Wake::Due => {
+            let allow = !self.ordered || self.staged.len() < 2048;
+            tokio::select! {
+                p = self.permits.clone().acquire_owned(), if allow => break p.expect("permits open"),
+                Some(out) = self.out.1.recv() => self.take(out, sink).await?,
+                _ = sink.due() => {
                     self.drain(sink, false).await?;
                     self.flush(sink).await?;
                     sink.publish(Round::Interval).await?;
@@ -240,13 +254,11 @@ impl Expand {
             }
         };
         let group = std::mem::take(&mut self.pending);
-        let heads: Vec<(Pos, Key, Row)> =
-            group.iter().map(|p| (p.head.pos.clone(), p.head.call, p.head.at)).collect();
+        let heads: Vec<_> = group.iter().map(|p| (p.head.pos.clone(), p.head.call, p.head.at)).collect();
         let (parents, limit) = (self.parents.clone(), self.limit.clone());
         let task = self.tasks.spawn(async move {
             let done = crate::parents::group(&parents, group, &limit).await;
-            drop(permit);
-            done
+            (drop(permit), done).1
         });
         for (pos, call, at) in heads {
             self.open.insert(pos, Open { call, at, task: task.clone(), chunks: vec![] });
@@ -254,19 +266,20 @@ impl Expand {
         Ok(())
     }
 
-    /// Writes the chunks waiting in `fill` and adds each to its parent's chunks.
     async fn flush(&mut self, sink: &mut Sink) -> Result<()> {
         self.since = None;
         for (pos, chunk) in self.fill.flush(sink).await? {
-            let open = self.open.get_mut(&pos).map(|o| &mut o.chunks);
-            open.or_else(|| self.ended.get_mut(&pos)).expect("the parent of a waiting chunk").push(chunk);
+            if let Some(c) =
+                self.open.get_mut(&pos).map(|o| &mut o.chunks).or_else(|| self.ended.get_mut(&pos))
+            {
+                c.push(chunk);
+            }
         }
         Ok(())
     }
 
-    /// Takes what the parents handed over; with `all`, until every parent and call task ended.
     async fn drain(&mut self, sink: &mut Sink, all: bool) -> Result<()> {
-        let mut left = (self.open.len() + 1) * AHEAD; // what is queued: an endless parent starves no input
+        let mut left = (self.open.len() + 1) * AHEAD;
         loop {
             while let Some(done) = self.tasks.try_join_next() {
                 check(done)?;
@@ -278,7 +291,6 @@ impl Expand {
                     return self.take(out, sink).await;
                 }
                 Some(out) => (left = left.saturating_sub(1), self.take(out, sink).await?).1,
-                // Waiting for the last parents and tasks, what the others sent still commits each interval.
                 None if all && (!self.open.is_empty() || !self.tasks.is_empty()) => tokio::select! {
                     Some(out) = self.out.1.recv(), if !self.open.is_empty() => self.take(out, sink).await?,
                     Some(done) = self.tasks.join_next(), if !self.tasks.is_empty() => check(done)?,
@@ -290,23 +302,23 @@ impl Expand {
     }
 }
 
-/// What woke a driver waiting for a parent slot.
-enum Wake {
-    Slot(tokio::sync::OwnedSemaphorePermit),
-    Out((Pos, Out)),
-    Due,
-}
-
 impl Driver for Expand {
     fn inputs(&self) -> Vec<InputSpec> {
         let mut leaves = vec![];
         stamp::leaves(&self.parents.spec.params, &mut leaves);
-        let mut columns: Vec<String> = [ADDR, "_id", "_pos"].map(String::from).to_vec();
-        columns.extend(leaves.into_iter().map(|l| l.0.to_owned()));
-        vec![InputSpec { table: self.parents.spec.over, ordered: true, columns }]
+        let computed: BTreeSet<&str> = self.unstored.iter().map(|c| c.stage.column.as_str()).collect();
+        self.unstored.iter().for_each(|c| stamp::leaves(&c.stage.params, &mut leaves));
+        let cols = [ADDR, "_id", "_pos"]
+            .into_iter()
+            .chain(leaves.into_iter().map(|l| l.0).filter(|n| !computed.contains(n)));
+        vec![InputSpec {
+            table: self.parents.spec.over,
+            ordered: true,
+            columns: cols.map(String::from).collect(),
+        }]
     }
 
-    fn skips(&self, table: TableId) -> std::collections::BTreeSet<fg_model::ids::FileId> {
+    fn skips(&self, table: TableId) -> BTreeSet<FileId> {
         if table == self.parents.spec.over { self.reuse.skips() } else { Default::default() }
     }
 
@@ -315,9 +327,8 @@ impl Driver for Expand {
             let (batch, file) = match ev.msg {
                 Msg::Rows { batch, file } => (batch, file),
                 Msg::Void(ranges) => {
-                    let k = self.parents.spec.rank; // a writer's input ranges sit under its rank
-                    let ranges: Vec<PosRange> =
-                        ranges.into_iter().map(|r| k.map_or(r.clone(), |k| under(k, r))).collect();
+                    let k = self.parents.spec.rank;
+                    let ranges = ranges.into_iter().map(|r| k.map_or(r.clone(), |k| under(k, r))).collect();
                     self.drain(sink, false).await?;
                     self.settle(sink).await?;
                     return self.voided(ranges, sink).await;
@@ -327,28 +338,40 @@ impl Driver for Expand {
             let deleted = self.reuse.deleted();
             self.void(deleted, sink).await?;
             sink.read(&[file]);
-            for r in 0..batch.num_rows() {
-                let row = batch.slice(r, 1);
-                let (id, pos) = Head::place(&self.parents.spec, &row)?;
-                if !self.vet.0.iter().any(|r| r.contains(&pos)) && self.reuse.skip(file, &id) {
-                    continue; // covered: its rows may lack the columns its key reads
-                }
-                let head = Head::of(&self.parents.spec, &row)?;
-                if let Some(i) = self.vet.0.iter().position(|r| r.contains(&head.pos)) {
+            let (batch, had_fail) = crate::writer::apply_unstored(&self.unstored, batch, file, sink).await?;
+            self.reuse.failed |= had_fail;
+            let selected = self.reuse.select(&self.parents.spec, file, &batch, &self.vet.0)?;
+            let deleted = self.reuse.deleted();
+            self.void(deleted, sink).await?;
+            if selected.len() >= 1024 {
+                self.parents.slots.warm(4);
+            }
+            let mut run = Vec::with_capacity(selected.len());
+            for (r, head) in selected {
+                if let Some(i) = self.vet.0.iter().position(|rg| rg.contains(&head.pos)) {
                     let doubt = self.vet.0.remove(i);
                     if self.open.get(&head.pos).is_some_and(|o| o.call == head.call) {
-                        continue; // relabelled: its parent goes on
+                        continue;
                     }
                     self.void(vec![doubt], sink).await?;
                 }
-                if self.reuse.skip(file, &head.id) {
-                    continue;
+                if !self.reuse.skip(file, &head.id) {
+                    run.push((r, head));
                 }
-                if self.reuse.stale(sink, self.output, &head.pos).await? {
+            }
+            let keys: Vec<(Pos, Key)> = run.iter().map(|(_, h)| (h.pos.clone(), h.call)).collect();
+            let actions = self.reuse.check_parents(sink, self.output, &keys).await?;
+            let orphans = self.reuse.deleted();
+            if !orphans.is_empty() {
+                sink.downstream(Msg::Void(orphans)).await;
+            }
+            for ((r, head), act) in run.into_iter().zip(actions) {
+                let crate::reuse::Action::Run(stale) = act else { continue };
+                if stale {
                     sink.downstream(Msg::Void(vec![PosRange::children(head.pos.clone())])).await;
                 }
                 let tx = crate::parents::Tx::new(head.pos.clone(), self.out.0.clone(), self.wake.clone());
-                self.pending.push(Parent::new(row, head, tx));
+                self.pending.push(Parent::new(batch.slice(r, 1), head, tx));
                 if self.pending.len() >= self.limit.rows() {
                     self.launch(sink).await?;
                 }
@@ -358,13 +381,11 @@ impl Driver for Expand {
         })
     }
 
-    /// On a parent's output or the commit interval: takes what the parents sent; chunks waiting to
-    /// share a fragment are written once they waited an interval.
     fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.drain(sink, false).await?;
             if !self.vet.0.is_empty() && std::mem::replace(&mut self.vet.1, true) {
-                self.settle(sink).await?; // a round passed: those rows were deleted
+                self.settle(sink).await?;
             }
             let due = self.since.is_some_and(|t| t.elapsed() >= sink.tick.period());
             if due { self.flush(sink).await } else { Ok(()) }
@@ -382,8 +403,9 @@ impl Driver for Expand {
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.settle(sink).await?;
+            self.reuse.drain_orphans(sink, self.output).await?;
             let deleted = self.reuse.deleted();
-            self.void(deleted, sink).await?; // an emptied input sends no rows; its deleted parents still go
+            self.void(deleted, sink).await?;
             self.drain(sink, true).await?;
             self.flush(sink).await?;
             self.reuse.expanded(&self.parents.spec).into_iter().for_each(|e| sink.expanded(e));

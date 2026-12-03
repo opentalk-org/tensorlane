@@ -1,13 +1,11 @@
-//! Cell runs on storage: a writer flushing a run per fragment per round (or at 32 MiB) as Lance files
-//! with a key-map tail, whole reads, re-insert carries and coverage. Hits reference the runs holding
-//! their values, in any table: a value is stored once.
+//! Cell runs on storage: Lance files with key-map tails, cross-run hit references, buffering, and coverage.
 
 use crate::tables::{self, FileKind, FileRef, VERSION, file_path, open, read_file};
-use crate::{Ctx, schema::interleave};
-use crate::{lancefile::Decoded, objstore::Sink, objstore::Store};
-use arrow_array::cast::AsArray;
-use arrow_array::types::{UInt32Type, UInt64Type};
-use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array, UInt64Array};
+use crate::{Ctx, lancefile::Decoded, objstore::Sink, objstore::Store, schema::interleave};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array, UInt64Array, cast::AsArray, types::UInt32Type,
+    types::UInt64Type,
+};
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -16,8 +14,7 @@ use fg_model::ids::{FileId, Key, RowAddr, TableId};
 use fg_model::record::{Coverage, File};
 use fg_model::{Error, Result};
 use lance::deps::datafusion::arrow::compute::{concat, nullif};
-use lance_io::ReadBatchParams;
-use lance_io::object_writer::WriteResult;
+use lance_io::{ReadBatchParams, object_writer::WriteResult};
 use object_store::path::Path;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -25,7 +22,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-/// Lance's writer over a `Sink`: bytes gather in `pending` and go to the sink at each `tell` and shutdown.
 struct Upload {
     sink: Option<Sink>,
     pending: Vec<u8>,
@@ -53,13 +49,17 @@ impl lance_io::traits::Writer for Upload {
     }
     async fn shutdown(&mut self) -> lance::Result<WriteResult> {
         self.tell().await?;
-        let size = self.sink.take().expect("one shutdown").finish().await;
-        let size = size.map_err(|e| lance::Error::io(e.to_string()))? as usize;
-        Ok(WriteResult { size, e_tag: None })
+        let size = self
+            .sink
+            .take()
+            .expect("one shutdown")
+            .finish()
+            .await
+            .map_err(|e| lance::Error::io(e.to_string()))?;
+        Ok(WriteResult { size: size as usize, e_tag: None })
     }
 }
 
-/// Writes `batch` as a Lance file at `path` with `tail` in a global buffer.
 pub(crate) async fn write_lance(
     store: &Store,
     path: Path,
@@ -68,9 +68,8 @@ pub(crate) async fn write_lance(
 ) -> Result<(Range<u64>, u64)> {
     let schema = lance::datatypes::Schema::try_from(batch.schema().as_ref()).ctx("schema")?;
     let upload = Upload { sink: Some(store.sink(path)), pending: vec![] };
-    let options = Default::default();
-    let mut w =
-        lance_file::versions::create_writer(VERSION, Box::new(upload), schema, options).ctx("write")?;
+    let mut w = lance_file::versions::create_writer(VERSION, Box::new(upload), schema, Default::default())
+        .ctx("write")?;
     w.write_batch(batch).await.ctx("write")?;
     let start = w.tell().await.ctx("write")?;
     w.add_global_buffer(Bytes::copy_from_slice(tail)).await.ctx("write")?;
@@ -78,7 +77,6 @@ pub(crate) async fn write_lance(
     Ok((start..start + tail.len() as u64, size))
 }
 
-/// A fragment's buffered cells are flushed as a run once they reach this size.
 pub const FLUSH_BYTES: usize = 32 << 20;
 
 #[derive(Default)]
@@ -90,12 +88,10 @@ struct Pending {
     bytes: usize,
 }
 
-/// Buffers the cells of one column per fragment.
 pub struct CellWriter {
     column: String,
     op_key: Key,
     pending: BTreeMap<FileId, Pending>,
-    /// The value field's metadata its runs carry (`CellRun::value_meta`).
     pub value_meta: HashMap<String, String>,
 }
 
@@ -103,8 +99,6 @@ impl CellWriter {
     pub fn new(column: &str, op_key: Key) -> CellWriter {
         CellWriter { column: column.into(), op_key, pending: BTreeMap::new(), value_meta: HashMap::new() }
     }
-
-    /// Adds cells at `offsets` of `fragment`; returns the fragment's run once it reaches 32 MiB.
     pub fn push(
         &mut self,
         fragment: FileId,
@@ -119,32 +113,36 @@ impl CellWriter {
         p.failed.extend(failed);
         p.bytes += values.get_array_memory_size();
         p.values.push(values);
-        let full = p.bytes >= FLUSH_BYTES;
-        full.then(|| self.flush(fragment)).transpose()
+        (p.bytes >= FLUSH_BYTES).then(|| self.flush(fragment)).transpose()
     }
-
     fn flush(&mut self, fragment: FileId) -> Result<CellRun> {
         let p = self.pending.remove(&fragment).expect("flushed fragments are pending");
         let (column, op_key) = (self.column.clone(), self.op_key);
-        // Batches whose rows all failed hold nulls of type Null; they take the others' type.
-        let widen = |t: DataType, v: &ArrayRef| crate::schema::widen(&column, &t, v.data_type());
-        let ty = p.values.iter().try_fold(DataType::Null, widen)?;
+        let ty = p
+            .values
+            .iter()
+            .try_fold(DataType::Null, |t, v| crate::schema::widen(&column, &t, v.data_type()))?;
         let values =
             p.values.iter().map(|v| crate::schema::cast(&column, v, &ty)).collect::<Result<Vec<_>>>()?;
         let values = concat(&values.iter().map(|v| v.as_ref()).collect::<Vec<_>>())?;
-        let ((offsets, keys, failed), value_meta) = ((p.offsets, p.keys, p.failed), self.value_meta.clone());
-        let recipe = Default::default();
-        Ok(CellRun { fragment, column, op_key, recipe, offsets, keys, failed, values, value_meta })
+        Ok(CellRun {
+            fragment,
+            column,
+            op_key,
+            recipe: Default::default(),
+            offsets: p.offsets,
+            keys: p.keys,
+            failed: p.failed,
+            values,
+            value_meta: self.value_meta.clone(),
+        })
     }
-
-    /// The round ends: one run per fragment with buffered cells.
     pub fn round(&mut self) -> Result<Vec<CellRun>> {
         let fragments: Vec<FileId> = self.pending.keys().copied().collect();
         fragments.into_iter().map(|f| self.flush(f)).collect()
     }
 }
 
-/// Where a hit's value is stored: entry `row` of cell file `file` of `table`, which holds it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ref {
     pub table: TableId,
@@ -152,16 +150,12 @@ pub struct Ref {
     pub row: u32,
 }
 
-/// The columns of a run's references, after the run's own; null where the run holds the value.
 const REF_COLUMNS: [&str; 3] = ["__fg_ref_table", "__fg_ref_file", "__fg_ref_row"];
 
-/// Writes `run` as cell file `id` of `t`, with its cache entries in the tail.
 pub async fn write(store: &Store, t: TableId, id: FileId, run: &CellRun) -> Result<FileRef> {
     write_with_refs(store, t, id, run, &[]).await
 }
 
-/// Writes `run` as cell file `id` of `t`; the entries of `refs` are hits stored as their location
-/// (value null), their keys left to the runs holding them (core-model §1 "cells stored once").
 pub async fn write_with_refs(
     store: &Store,
     t: TableId,
@@ -179,39 +173,51 @@ pub async fn write_with_refs(
         batch = placeholders.to_batch()?;
         let mut at = vec![None; n];
         refs.iter().for_each(|(e, r)| at[*e] = Some(*r));
-        let tables = UInt64Array::from_iter(at.iter().map(|r| r.map(|r| r.table.0)));
-        let files = UInt64Array::from_iter(at.iter().map(|r| r.map(|r| r.file.0)));
-        let rows = UInt32Array::from_iter(at.iter().map(|r| r.map(|r| r.row)));
-        let added: [ArrayRef; 3] = [Arc::new(tables), Arc::new(files), Arc::new(rows)];
+        let added: [ArrayRef; 3] = [
+            Arc::new(UInt64Array::from_iter(at.iter().map(|r| r.map(|r| r.table.0)))),
+            Arc::new(UInt64Array::from_iter(at.iter().map(|r| r.map(|r| r.file.0)))),
+            Arc::new(UInt32Array::from_iter(at.iter().map(|r| r.map(|r| r.row)))),
+        ];
         let schema = batch.schema();
         let mut fields = schema.fields().to_vec();
-        let typed = REF_COLUMNS.iter().zip(&added).map(|(n, a)| Field::new(*n, a.data_type().clone(), true));
-        fields.extend(typed.map(Arc::new));
+        fields.extend(
+            REF_COLUMNS
+                .iter()
+                .zip(&added)
+                .map(|(n, a)| Arc::new(Field::new(*n, a.data_type().clone(), true))),
+        );
         let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
-        let columns = batch.columns().iter().cloned().chain(added).collect();
-        batch = RecordBatch::try_new(Arc::new(schema), columns)?;
+        batch =
+            RecordBatch::try_new(Arc::new(schema), batch.columns().iter().cloned().chain(added).collect())?;
     }
     let mut entries = fg_logic::commit::entries(run, id)?;
     entries.retain(|(_, c)| refs.binary_search_by_key(&(c.at.row as usize), |r| r.0).is_err());
     let tail = formats::encode(&entries)?;
     let path = file_path(store, t, &format!("c{}", id.0));
-    let (range, size) = write_lance(store, path.clone(), &batch, &tail).await?;
-    crate::keymap::remember::<fg_logic::commit::CellLoc>(store, &path, range.start, &tail)?;
-    let tail = range;
-    let (fragment, column, op_key) = (run.fragment, run.column.clone(), run.op_key);
+    let (tail_range, size) = write_lance(store, path.clone(), &batch, &tail).await?;
+    crate::keymap::remember::<fg_logic::commit::CellLoc>(store, &path, tail_range.start, &tail)?;
     let kind = FileKind::Cells {
-        fragment,
-        column,
-        op_key,
+        fragment: run.fragment,
+        column: run.column.clone(),
+        op_key: run.op_key,
         failed: run.failed.len() as u64,
         whole: false,
         recipe: None,
     };
     let rows = batch.num_rows() as u64;
-    Ok(FileRef { id, kind, path, tail, extra: vec![], rows, size, schema: batch.schema(), span: None })
+    Ok(FileRef {
+        id,
+        kind,
+        path,
+        tail: tail_range,
+        extra: vec![],
+        rows,
+        size,
+        schema: batch.schema(),
+        span: None,
+    })
 }
 
-/// A committed cell run, read once per store: runs never change, so queries reuse it.
 pub(crate) async fn read_cached(store: &Store, f: &File) -> Result<Arc<CellRun>> {
     let key = format!("{}/{}", f.table_id.0, f.id.0);
     if let Some(Decoded::Run(run)) = store.runs.get(&key) {
@@ -222,17 +228,12 @@ pub(crate) async fn read_cached(store: &Store, f: &File) -> Result<Arc<CellRun>>
     Ok(run)
 }
 
-/// Reads a committed cell run whole; the values of its hits come from the runs that hold them.
 pub async fn read(store: &Store, f: &File) -> Result<CellRun> {
     read_entries(store, f, None, true).await
 }
-
-/// A committed cell run's own values, in one GET; its hits stay null (no probe finds their keys).
 pub async fn read_own(store: &Store, f: &File) -> Result<CellRun> {
     read_entries(store, f, None, false).await
 }
-
-/// The entries of a committed cell run at the fragment offsets `offsets`; only those are read.
 pub async fn read_at(store: &Store, f: &File, offsets: &[u32]) -> Result<CellRun> {
     read_entries(store, f, Some(offsets), true).await
 }
@@ -273,12 +274,13 @@ async fn read_entries(store: &Store, f: &File, only: Option<&[u32]>, refs: bool)
     let Ok(at) = batch.schema().index_of(REF_COLUMNS[0]) else { return CellRun::from_batch(&batch) };
     let mut run = CellRun::from_batch(&batch.project(&(0..at).collect::<Vec<_>>())?)?;
     if !refs {
-        return Ok(run); // `read_own`: the hits stay null
+        return Ok(run);
     }
-    let column = |i: usize| batch.column(at + i).as_primitive::<UInt64Type>().clone();
-    let (tables, files) = (column(0), column(1));
-    let rows = batch.column(at + 2).as_primitive::<UInt32Type>();
-    // Per source run, the rows its hits name, read in one parallel step.
+    let (tables, files, rows) = (
+        batch.column(at).as_primitive::<UInt64Type>().clone(),
+        batch.column(at + 1).as_primitive::<UInt64Type>().clone(),
+        batch.column(at + 2).as_primitive::<UInt32Type>(),
+    );
     let mut wanted: BTreeMap<(u64, u64), Vec<u32>> = BTreeMap::new();
     for e in (0..batch.num_rows()).filter(|e| !files.is_null(*e)) {
         wanted.entry((tables.value(e), files.value(e))).or_default().push(rows.value(e));
@@ -286,13 +288,11 @@ async fn read_entries(store: &Store, f: &File, only: Option<&[u32]>, refs: bool)
     let reads = wanted.into_iter().map(|(source, mut rows)| async move {
         rows.sort();
         rows.dedup();
-        let source_path = path(TableId(source.0), FileId(source.1));
         let params = ReadBatchParams::Indices(UInt32Array::from(rows.clone()));
-        let held = read_file(store, &source_path, 0, params).await?;
+        let held = read_file(store, &path(TableId(source.0), FileId(source.1)), 0, params).await?;
         Ok::<_, Error>((source, rows, held.column(1).clone()))
     });
     let sources = futures::future::try_join_all(reads).await?;
-    // Source 0 is the run itself; then one source per referenced run.
     let mut values: Vec<&dyn Array> = vec![run.values.as_ref()];
     values.extend(sources.iter().map(|s| s.2.as_ref()));
     let pick = |e: usize| match files.is_null(e) {
@@ -307,27 +307,24 @@ async fn read_entries(store: &Store, f: &File, only: Option<&[u32]>, refs: bool)
     Ok(run)
 }
 
-/// The runs `f`'s hits reference: they hold values `f` reads, so they stay while `f` does.
 pub(crate) async fn refs(store: &Store, f: &File) -> Result<Vec<(TableId, FileId)>> {
     let reader = open(store, &file_path(store, f.table_id, &format!("c{}", f.id.0)), f.size).await?;
     if reader.schema().field(REF_COLUMNS[0]).is_none() {
         return Ok(vec![]);
     }
     let batch = tables::read_columns(&reader, &REF_COLUMNS[..2]).await?;
-    let column = |n: &str| batch.column_by_name(n).expect("ref column").as_primitive::<UInt64Type>().clone();
-    let (tables, files) = (column(REF_COLUMNS[0]), column(REF_COLUMNS[1]));
+    let col = |n: &str| batch.column_by_name(n).expect("ref column").as_primitive::<UInt64Type>().clone();
+    let (tables, files) = (col(REF_COLUMNS[0]), col(REF_COLUMNS[1]));
     let refs = tables.iter().zip(files.iter()).filter_map(|(t, f)| Some((TableId(t?), FileId(f?))));
     Ok(refs.collect::<std::collections::BTreeSet<_>>().into_iter().collect())
 }
 
-/// The newest committed cell at `at` under `op_key` among `runs`, oldest first: `(run, entry)`.
 pub fn cell(runs: &[CellRun], at: RowAddr, op_key: Key) -> Option<(usize, usize)> {
-    let on = |r: &&CellRun| r.fragment == at.file() && r.op_key == op_key;
-    let mut newest_first = runs.iter().enumerate().rev().filter(|(_, r)| on(r));
-    newest_first.find_map(|(i, r)| Some((i, r.offsets.binary_search(&at.offset()).ok()?)))
+    let mut newest =
+        runs.iter().enumerate().rev().filter(|(_, r)| r.fragment == at.file() && r.op_key == op_key);
+    newest.find_map(|(i, r)| Some((i, r.offsets.binary_search(&at.offset()).ok()?)))
 }
 
-/// A run on `fragment` with the cells `picked`, `(new offset, (run, entry))` by new offset.
 pub fn gather(
     fragment: FileId,
     column: &str,
@@ -352,8 +349,6 @@ pub fn gather(
     })
 }
 
-/// The coverage a committed cell file gives its fragment of `rows`: when its lease marks it `whole` or it
-/// alone holds a good cell per row, under its recipe (else `recipe`); `sample`: the sample's provenance.
 pub fn coverage(t: TableId, f: &FileRef, rows: u64, recipe: Key, sample: Option<&str>) -> Option<Coverage> {
     let FileKind::Cells { fragment, column, op_key, failed: 0, whole, recipe: read } = &f.kind else {
         return None;

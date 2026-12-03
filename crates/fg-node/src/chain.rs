@@ -1,21 +1,12 @@
-//! The node side of a chain (core-model §2 "Chains"): the open link of one stateful call, what
-//! it read and where its yields go.
-//!
-//! A chain starts at the link the decision names (`Start.from`), with the state of the link
-//! before it, and reads each producer after that link's spans. The open link hashes what it reads
-//! as it reads it (`fg_logic::chain::InputDigest`), numbers its yields `[block, k, i]` (or
-//! `[last input pos] ++ [bucket, i]` for `by=`), names them `<call key>/<pos>` and stamps them `H(link_{k-1}, running input
-//! digest, i)`. It closes only at a checkpoint, at the end of a pass or input, or at return.
-//! Closing link k replaces the stored link k: its rows are voided. When the closed state digest
-//! (or, before a call, the start state) equals the one the stored link k+1 (or k) started from,
-//! that link is a cutoff candidate: if the reads
-//! that follow hash to its input digest, it hits and keeps its rows (early cutoff; never `by=`).
+//! Node-side chain state (core-model §2): open link hashing, yield placement, close, and cutoff.
 
-pub(crate) use crate::bucket::{Event, Out, Sink, Spec, Stream, state};
+pub(crate) use crate::bucket::{Event, Host, Out, Sink, Spec, Stream};
 pub(crate) use crate::records::ipc;
 use arrow_array::builder::{FixedSizeBinaryBuilder, StringBuilder};
-use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, RecordBatchOptions, StructArray};
-use arrow_array::{UInt32Array, UInt64Array, cast::AsArray};
+use arrow_array::{
+    Array, ArrayRef, LargeBinaryArray, ListArray, RecordBatch, RecordBatchOptions, StructArray, UInt32Array,
+    UInt64Array, cast::AsArray,
+};
 use arrow_schema::{DataType, Field, Schema};
 use fg_logic::chain::{InputDigest, link_key, state_digest};
 use fg_model::formats::Loc;
@@ -25,18 +16,14 @@ use fg_model::part::{ChainRecord, LinkRecord, ReadSpan};
 use fg_model::record::{ChainKind, ChainStatus};
 use fg_model::{Error, Result};
 use lance::deps::datafusion::arrow::compute::cast;
-use std::{collections::BTreeMap, collections::VecDeque, sync::Arc};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
-/// Where a chain starts in this lease: `LeaseState.chains` (`ChainStart`), or a fresh start of a
-/// chain with no stored links (`Start::default()` with its call key and block).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Start {
     pub call_key: Key,
-    /// The chain's block, kept across runs.
     pub block: i64,
-    /// The first link to compute; 0 is a fresh start.
     pub from: u64,
-    /// Its stored links, in `k` order (an edit may reopen one before `from`).
     pub links: Vec<LinkRecord>,
 }
 
@@ -46,50 +33,38 @@ impl From<ChainStart> for Start {
     }
 }
 
-/// A closed link: its record, the stored rows it replaces, and a cutoff candidate.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Closed {
     pub link: LinkRecord,
     pub voids: Vec<Loc>,
-    /// The stored next link, which hits if the next reads hash to its input digest.
     pub cutoff: Option<LinkRecord>,
 }
 
-/// One open chain on a node.
 pub(crate) struct Chain {
     pub call_key: Key,
     pub op_key: Key,
     pub block: i64,
     pub kind: ChainKind,
-    /// The number of the open link, and its yields since its start (or, for `by=`, since the
-    /// last row read).
     pub k: u64,
     pub i: u64,
     pub read_version: u64,
     pub limit: Option<u64>,
-    /// `by=`: yields are placed `[last input pos] ++ [bucket, i]`.
     pub bucket: Option<u32>,
-    /// The checkpoint of link `k - 1`, which a call started now resumes from.
     pub state: Option<String>,
     prev_state: Key,
     prev_key: Key,
     digest: InputDigest,
     spans: BTreeMap<u32, ReadSpan>,
     rows: Vec<Loc>,
-    /// Per producer: the last position the restart link read, and the last one read since.
     after: BTreeMap<u32, Pos>,
     last: BTreeMap<u32, Pos>,
     latest: Option<Pos>,
-    /// Rows read in the current pass, per producer (`_cursor.offset`).
     pub offsets: BTreeMap<u32, u64>,
-    /// Stored links at and after `k`, replaced or kept as the chain passes them.
     ahead: VecDeque<LinkRecord>,
-    /// When the running call (attempt) started, in µs: none while no call ran.
     pub started: Option<i64>,
 }
 
 impl Chain {
-    /// Opens the chain at `start.from`, resuming from the stored link before it.
     pub fn open(op_key: Key, kind: ChainKind, read_version: u64, start: Start) -> Chain {
         let Start { call_key, block, from, links } = start;
         let base = links.iter().find(|l| from > 0 && l.k == from - 1);
@@ -99,6 +74,8 @@ impl Chain {
             Some(b) => (state_digest(b.state.as_deref()), b.key),
             None => (call_key, call_key),
         };
+        let state = base.and_then(|b| b.state.clone());
+        let (last, ahead) = (after.clone(), links.into_iter().filter(|l| l.k >= from).collect());
         Chain {
             call_key,
             op_key,
@@ -109,59 +86,57 @@ impl Chain {
             read_version,
             limit: None,
             bucket: None,
-            state: base.and_then(|b| b.state.clone()),
+            state,
             prev_state,
             prev_key,
             digest: InputDigest::default(),
             spans: BTreeMap::new(),
             rows: vec![],
-            last: after.clone(),
+            last,
             after,
             latest: None,
             offsets: BTreeMap::new(),
-            ahead: links.into_iter().filter(|l| l.k >= from).collect(),
+            ahead,
             started: None,
         }
     }
 
-    /// The stored link the chain opens at, when it starts from that link's own previous state: a
-    /// cutoff candidate before any call.
     pub fn candidate(&self) -> Option<LinkRecord> {
         self.ahead.front().filter(|l| l.k == self.k && l.prev_state == self.prev_state).cloned()
     }
 
-    /// The last position each producer had read at the restart link.
     pub fn after(&self) -> &BTreeMap<u32, Pos> {
         &self.after
     }
 
-    /// Hashes the rows of `batch` (with `_pos` and `__fg_h`) read from `producer`.
     pub fn read(&mut self, producer: u32, batch: &RecordBatch) -> Result<()> {
-        let pos = positions(batch)?;
-        let stamps = column(batch, "__fg_h")?.as_fixed_size_binary();
-        for (i, p) in pos.iter().enumerate() {
-            self.digest.row(producer, &Key(stamps.value(i).try_into().expect("16-byte stamps")), &[]);
-            let span = self.span(producer);
-            span.lo.get_or_insert_with(|| p.clone());
-            span.hi = Some(p.clone());
+        let n = batch.num_rows();
+        if n == 0 {
+            return Ok(());
         }
-        let Some(last) = pos.last() else { return Ok(()) };
-        *self.offsets.entry(producer).or_default() += pos.len() as u64;
+        let hashed = crate::range::pass::row_stamps(batch)?;
+        let stamps = hashed.as_fixed_size_binary();
+        for i in 0..n {
+            self.digest.row(producer, &Key(stamps.value(i).try_into().expect("16-byte stamps")), &[]);
+        }
+        let list = column(batch, "_pos")?.as_list::<i32>();
+        let first = Pos::from_arrow(&list.slice(0, 1))?.pop().expect("first");
+        let last =
+            if n == 1 { first.clone() } else { Pos::from_arrow(&list.slice(n - 1, 1))?.pop().expect("last") };
+        let span = self.span(producer);
+        span.lo.get_or_insert(first);
+        span.hi = Some(last.clone());
+        *self.offsets.entry(producer).or_default() += n as u64;
         (self.latest, self.i) = (Some(last.clone()), if self.bucket.is_some() { 0 } else { self.i });
-        self.last.insert(producer, last.clone());
+        self.last.insert(producer, last);
         Ok(())
     }
 
-    /// The end of `producer`'s pass or input, after the last position read.
     pub fn end(&mut self, producer: u32) {
         self.digest.end(producer, &self.last.get(&producer).cloned().unwrap_or_default());
         self.span(producer).end = true;
     }
 
-    /// Hashes the rows of `sent` the worker consumed: `read` rows per input in this pass
-    /// (`Call.streams` order; `taken` counts those hashed). With no report (an empty `read`)
-    /// everything sent counts. An end counts once the worker read past its rows (it counts the end
-    /// it saw as one more read). Returns what is still unread.
     pub fn consume(
         &mut self,
         sent: VecDeque<Event>,
@@ -201,7 +176,6 @@ impl Chain {
         Ok(kept)
     }
 
-    /// Whether every span of stored link `c` is read.
     pub fn covers(&self, c: &LinkRecord) -> bool {
         let done = |r: &ReadSpan| match r.end {
             true => self.spans.get(&r.producer).is_some_and(|s| s.end),
@@ -211,12 +185,9 @@ impl Chain {
     }
 
     fn span(&mut self, producer: u32) -> &mut ReadSpan {
-        let span = ReadSpan { producer, lo: None, hi: None, end: false };
-        self.spans.entry(producer).or_insert(span)
+        self.spans.entry(producer).or_insert(ReadSpan { producer, lo: None, hi: None, end: false })
     }
 
-    /// Adds `_id` (field `key`, else call key and position), `_pos`, `__fg_h` and, when `at` names
-    /// a stream `(table, pass)`, `_cursor` to the records yielded; the rows land in the open link.
     pub fn place(&mut self, body: RecordBatch, at: Option<(&str, u32)>, key: &str) -> Result<RecordBatch> {
         let n = body.num_rows();
         let keyed = body.column_by_name(key).map(|k| cast(k, &DataType::Utf8)).transpose()?;
@@ -231,7 +202,6 @@ impl Chain {
             stamps.append_value(fg_logic::keys::yield_stamp(&self.prev_key, &running, self.i).0)?;
             self.i += 1;
         }
-        // The stream's own system columns replace any a record passed through from its input.
         let own = |f: &Arc<Field>| {
             !(["_id", "_pos", "_cursor", "_rowaddr"].contains(&f.name().as_str())
                 || (f.name().starts_with("__fg") && f.name() != "__fg_type"))
@@ -268,7 +238,6 @@ impl Chain {
         Ok(RecordBatch::try_new_with_options(Arc::new(Schema::new(fields)), cols, &options)?)
     }
 
-    /// Rows of the open link, as written.
     pub fn wrote(&mut self, loc: Loc) {
         self.rows.push(loc);
     }
@@ -277,7 +246,6 @@ impl Chain {
         self.digest.clone().finish(self.limit)
     }
 
-    /// Closes the open link with checkpoint blob `state` (hash, where it sits) and opens the next one.
     pub fn close(&mut self, state: Option<(String, [u8; 16])>) -> Closed {
         let (input_digest, (state, state_at)) = (self.input(), state.unzip());
         let link = LinkRecord {
@@ -297,8 +265,6 @@ impl Chain {
         Closed { link, voids, cutoff: cutoff.filter(|_| self.bucket.is_none()) }
     }
 
-    /// The stored open link `c`, whose spans were read: a hit keeps it and returns the next
-    /// candidate and the rows a running call wrote in the open link (voided); a miss is `Err(())`.
     pub fn check(&mut self, c: &LinkRecord) -> std::result::Result<(Option<LinkRecord>, Vec<Loc>), ()> {
         if self.input() != c.input_digest || c.k != self.k {
             return Err(());
@@ -307,14 +273,10 @@ impl Chain {
         Ok((self.advance(c.state.clone(), c.key), fresh))
     }
 
-    /// The chain returned or failed: stored links from the open one on are replaced.
     pub fn finish(&mut self) -> Vec<Loc> {
         self.ahead.drain(..).flat_map(|l| l.rows).collect()
     }
 
-    /// Reopens at link `from` (an edit of rows a closed link read): `past` holds the links before
-    /// the open one, `after` the positions read up to `from`; links from `from` on become stored
-    /// links ahead, so a hit keeps them. Returns the open link's rows (voided).
     pub fn rewound(&mut self, from: u64, past: &[LinkRecord], after: BTreeMap<u32, Pos>) -> Vec<Loc> {
         let open = self.reopen();
         let mut links: Vec<LinkRecord> = past.iter().filter(|l| l.k + 1 >= from).cloned().collect();
@@ -326,7 +288,6 @@ impl Chain {
         open
     }
 
-    /// Drops the open link (a restart after the last closed one); its rows are voided.
     pub fn reopen(&mut self) -> Vec<Loc> {
         (self.i, self.digest, self.last) = (0, InputDigest::default(), self.after.clone());
         self.spans.clear();
@@ -334,15 +295,12 @@ impl Chain {
         std::mem::take(&mut self.rows)
     }
 
-    /// The seed of a call started at the open link: the call key's, or after a checkpoint the
-    /// worker's reseed, `derive(Link, [call key, state digest])` (`worker.link_seed`).
     pub fn seed(&self) -> u64 {
         let digest = self.state.as_deref().map(|s| state_digest(Some(s)));
         let key = digest.map(|d| Key::derive(Domain::Link, &[&self.call_key.0, &d.0]));
         fg_logic::keys::seed(&key.unwrap_or(self.call_key))
     }
 
-    /// Drops stored links up to `k`, returning the rows of link `k` (replaced by the open one).
     fn pass(&mut self, k: u64) -> Vec<Loc> {
         let mut voids = vec![];
         while let Some(l) = self.ahead.pop_front_if(|l| l.k <= k) {
@@ -353,7 +311,6 @@ impl Chain {
         voids
     }
 
-    /// Opens link `k + 1` after state `state`; returns the stored link that starts from it.
     fn advance(&mut self, state: Option<String>, key: Key) -> Option<LinkRecord> {
         (self.prev_state, self.prev_key) = (state_digest(state.as_deref()), key);
         (self.state, self.k, self.i, self.digest) = (state, self.k + 1, 0, InputDigest::default());
@@ -361,8 +318,6 @@ impl Chain {
         self.ahead.front().filter(|l| l.k == self.k && l.prev_state == self.prev_state).cloned()
     }
 
-    /// The chain's record, and the `fg.calls` record of the call that ended with `status` after
-    /// `attempt` retries unless no call ran (every link hit).
     pub fn ended(
         &mut self,
         op: &fg_logic::ir::OpSpec,
@@ -381,8 +336,15 @@ impl Chain {
     pub fn record(&self, status: ChainStatus) -> ChainRecord {
         let (call_key, op_key, block, kind, links) =
             (self.call_key, self.op_key, self.block, self.kind, self.k);
-        let seed = fg_logic::keys::seed(&self.call_key);
-        ChainRecord { call_key, op_key, block, kind, status, links, seed }
+        ChainRecord {
+            call_key,
+            op_key,
+            block,
+            kind,
+            status,
+            links,
+            seed: fg_logic::keys::seed(&self.call_key),
+        }
     }
 }
 
@@ -394,6 +356,26 @@ pub(crate) fn positions(batch: &RecordBatch) -> Result<Vec<Pos>> {
     let list = column(batch, "_pos")?.as_any().downcast_ref::<ListArray>();
     Pos::from_arrow(list.ok_or_else(|| Error::Invalid("_pos is a list".into()))?)
 }
+
+pub(crate) async fn resumed(args: &RecordBatch, host: &dyn Host, state: Option<&str>) -> Result<RecordBatch> {
+    let Some(hash) = state else { return Ok(args.clone()) };
+    let bytes = host.blob(hash).await?;
+    let mut fields = args.schema().fields().to_vec();
+    fields.push(Arc::new(Field::new("__fg_resume", DataType::LargeBinary, false)));
+    let resume: ArrayRef = Arc::new(LargeBinaryArray::from_vec(vec![&bytes[..]]));
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), [args.columns(), &[resume]].concat())?)
+}
+
+pub(crate) fn state(body: &RecordBatch) -> Result<Vec<u8>> {
+    let col = column(body, "state")?;
+    let bytes = match col.data_type() {
+        DataType::LargeBinary => col.as_binary::<i64>().iter().next().flatten(),
+        DataType::Binary => col.as_binary::<i32>().iter().next().flatten(),
+        _ => None,
+    };
+    bytes.map(<[u8]>::to_vec).ok_or_else(|| Error::Invalid("a checkpoint is one binary state".into()))
+}
+
 #[cfg(test)]
 #[path = "tests/chain.rs"]
 mod tests;

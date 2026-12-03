@@ -1,11 +1,4 @@
-//! Keyed Z-set rows with bounded memory (core-model §5, O3): each side of a view's joins. Rows go
-//! into memory under a hash index of their key; past `budget` bytes the memory part is sorted by
-//! key and spilled to the node's store as one run: Arrow IPC pages of `PAGE` rows (the key in
-//! `__fg_k`) and a key-map run (key → `Loc`, rows of equal keys adjacent). A probe looks its keys
-//! up in every run at once and reads only the pages they point at. Runs merge size-tiered
-//! (`keymap::tiers`), streaming one page per input, so a probe's cost grows with the log of the
-//! state, never with the commits seen. Rows come back consolidated: rows equal but for their weight
-//! are summed, and rows whose weights cancel leave; a merge drops them for good.
+//! Spilling keyed Z-set state (`Keyed`, core-model §5): bounded-memory hash index + tiered IPC runs.
 
 use crate::zset::{POS, WEIGHT, df, positions, weighted, weights};
 use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, Int8Array, RecordBatch, UInt32Array};
@@ -13,8 +6,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::compute::{
     concat_batches, filter_record_batch, interleave_record_batch, take_record_batch,
 };
-use datafusion::arrow::ipc::reader::StreamReader;
-use datafusion::arrow::ipc::writer::StreamWriter;
+use datafusion::arrow::ipc::{reader::StreamReader, writer::StreamWriter};
 use datafusion::arrow::row::{OwnedRow, RowConverter, SortField};
 use fg_logic::keys::value_keys;
 use fg_model::Result;
@@ -28,13 +20,10 @@ use object_store::path::Path;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-/// Rows per spilled page.
 const PAGE: usize = 4096;
 const KEY: &str = "__fg_k";
-/// Index bytes per row held in memory.
 const INDEXED: usize = 48;
 
-/// Where state spills: a node-local store, a directory in it, and the in-memory budget in bytes.
 #[derive(Clone)]
 pub(crate) struct Spill {
     pub store: Store,
@@ -42,13 +31,11 @@ pub(crate) struct Spill {
     pub budget: usize,
 }
 
-/// The join keys of `column`'s values; NULL has none, as it matches nothing.
 pub(crate) fn keys_of(column: &dyn Array) -> Result<Vec<Option<Key>>> {
     let keys = value_keys(column)?;
     Ok(keys.into_iter().enumerate().map(|(i, k)| column.is_valid(i).then_some(k)).collect())
 }
 
-/// `rows` (with a weight column) with rows equal but for their weight summed into one; zero sums leave.
 pub(crate) fn consolidate(rows: &RecordBatch) -> Result<RecordBatch> {
     let schema = rows.schema();
     let columns: Vec<_> = (0..rows.num_columns()).filter(|&i| schema.field(i).name() != WEIGHT).collect();
@@ -70,19 +57,15 @@ pub(crate) fn consolidate(rows: &RecordBatch) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(schema, columns.collect())?)
 }
 
-/// A spilled run: its key map, its pages' object and their byte offsets, its rows.
 struct Spilled {
     keys: Run,
     data: Path,
     pages: Vec<u64>,
-    /// The first row of each page.
     starts: Vec<u32>,
     rows: u64,
-    /// The greatest `_pos` the run holds, when its rows have one.
     last: Option<Pos>,
 }
 
-/// A run being written: pages stream to the store, the key map is written at the end.
 struct Writer {
     n: u64,
     data: Path,
@@ -95,7 +78,6 @@ struct Writer {
 }
 
 impl Writer {
-    /// Appends `rows` (key-sorted after what came before, `__fg_k` last) as pages.
     async fn push(&mut self, rows: &RecordBatch) -> Result<()> {
         for o in (0..rows.num_rows()).step_by(PAGE) {
             let page = rows.slice(o, PAGE.min(rows.num_rows() - o));
@@ -131,7 +113,6 @@ impl Writer {
     }
 }
 
-/// Rows by key: memory, then spilled runs (oldest first).
 pub(crate) struct Keyed {
     spill: Spill,
     schema: Option<SchemaRef>,
@@ -141,13 +122,11 @@ pub(crate) struct Keyed {
     bytes: usize,
     runs: Vec<Spilled>,
     written: u64,
-    /// Rows by `_pos` that can match nothing more (`retain`); spilled ones leave at a probe or merge.
     keep: Option<Keep>,
 }
 
 type Keep = Arc<dyn Fn(&Pos) -> bool + Send + Sync>;
 
-/// `rows` without those whose `_pos` fails `keep`.
 fn kept(rows: RecordBatch, keep: &Option<Keep>) -> Result<RecordBatch> {
     match keep {
         Some(keep) if rows.column_by_name(POS).is_some() => {
@@ -159,7 +138,6 @@ fn kept(rows: RecordBatch, keep: &Option<Keep>) -> Result<RecordBatch> {
 }
 
 impl Keyed {
-    /// Empty state spilling under `spill.dir`/`name`.
     pub(crate) fn new(spill: &Spill, name: &str) -> Keyed {
         let spill = Spill { dir: format!("{}/{name}", spill.dir), ..spill.clone() };
         let (schema, mem, keys, index, runs) = Default::default();
@@ -167,18 +145,15 @@ impl Keyed {
     }
 
     #[cfg(test)]
-    /// Rows held in memory.
     pub(crate) fn held(&self) -> usize {
         self.mem.iter().map(RecordBatch::num_rows).sum()
     }
 
     #[cfg(test)]
-    /// Spilled runs.
     pub(crate) fn runs(&self) -> usize {
         self.runs.len()
     }
 
-    /// Adds `rows` (weighted or not) under `keys`, one per row; rows without a key are dropped.
     pub(crate) async fn insert(&mut self, keys: &[Option<Key>], rows: &RecordBatch) -> Result<()> {
         let rows = weighted(rows, &weights(rows)?)?;
         let rows = filter_record_batch(&rows, &keys.iter().map(Option::is_some).collect::<Vec<_>>().into())?;
@@ -198,7 +173,6 @@ impl Keyed {
         Ok(())
     }
 
-    /// Holds `rows` in memory under `keys`, one per row.
     fn hold(&mut self, keys: Vec<Key>, rows: RecordBatch) {
         let b = self.mem.len() as u32;
         keys.iter().enumerate().for_each(|(i, k)| self.index.entry(*k).or_default().push((b, i as u32)));
@@ -207,11 +181,9 @@ impl Keyed {
         self.mem.push(rows);
     }
 
-    /// Spills the memory part as one sorted run, then merges a full tier of runs.
     async fn flush(&mut self) -> Result<()> {
         let schema = self.schema.clone().ok_or_else(|| df("nothing to spill"))?;
-        let all = concat_batches(&schema, &self.mem)?;
-        let keys: Vec<Key> = self.keys.concat();
+        let (all, keys) = (concat_batches(&schema, &self.mem)?, self.keys.concat());
         let mut order: Vec<u32> = (0..all.num_rows() as u32).collect();
         order.sort_by_key(|&i| keys[i as usize]);
         let rows = take_record_batch(&all, &UInt32Array::from(order.clone()))?;
@@ -219,8 +191,7 @@ impl Keyed {
         (self.mem, self.keys, self.index, self.bytes) = Default::default();
         let mut w = self.writer();
         w.push(&keyed(&rows, &keys)?).await?;
-        let run = w.finish(&self.spill.store, &self.spill.dir).await?;
-        self.runs.push(run);
+        self.runs.push(w.finish(&self.spill.store, &self.spill.dir).await?);
         let sizes: Vec<u64> = self.runs.iter().map(|r| r.rows).collect();
         if let Some(group) = tiers(&sizes).into_iter().next() {
             let inputs: Vec<Spilled> = group.iter().rev().map(|&i| self.runs.remove(i)).collect();
@@ -238,25 +209,28 @@ impl Keyed {
             .await
     }
 
-    /// A writer of the next run.
     fn writer(&mut self) -> Writer {
         self.written += 1;
         let data = Path::from(format!("{}/s{}.arrow", self.spill.dir, self.written));
         let sink = self.spill.store.sink(data.clone());
-        let (pages, starts, index) = (vec![0], vec![], vec![]);
-        Writer { n: self.written, data, sink, pages, starts, index, at: 0, last: None }
+        Writer {
+            n: self.written,
+            data,
+            sink,
+            pages: vec![0],
+            starts: vec![],
+            index: vec![],
+            at: 0,
+            last: None,
+        }
     }
 
-    /// Page `p` of run `r`, with `__fg_k`.
     async fn page(&self, r: &Spilled, p: usize) -> Result<RecordBatch> {
         let bytes = self.spill.store.get(&r.data, r.pages[p]..r.pages[p + 1]).await?;
         let mut reader = StreamReader::try_new(std::io::Cursor::new(bytes), None)?;
         Ok(reader.next().ok_or_else(|| df("an empty spilled page"))??)
     }
 
-    /// Merges `inputs` into runs, one page per input in memory; cancelled rows and rows `retain`
-    /// dropped leave. An output run ends once its key map holds `budget / 32` keys, so the key map
-    /// in memory stays within the budget.
     async fn merge(&mut self, inputs: &[Spilled]) -> Result<Vec<Spilled>> {
         let cap = (self.spill.budget / 32).max(PAGE);
         let mut done = vec![];
@@ -294,7 +268,6 @@ impl Keyed {
         Ok(done)
     }
 
-    /// The rows held under any of `keys`, consolidated; `None` when none are.
     pub(crate) async fn probe(&self, keys: &[Option<Key>]) -> Result<Option<RecordBatch>> {
         let want: Vec<Key> = keys.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect();
         let mut hits: Vec<Vec<u32>> = vec![vec![]; self.mem.len()];
@@ -327,8 +300,6 @@ impl Keyed {
         Ok(Some(consolidate(&concat_batches(&f.schema(), &found)?)?).filter(|b| b.num_rows() > 0))
     }
 
-    /// The keys `pick` gives of the held rows, unconsolidated, one batch in memory or one spilled
-    /// page at a time: a scan in bounded memory.
     pub(crate) async fn scan(
         &self,
         pick: impl Fn(&RecordBatch) -> Result<Vec<Option<Key>>>,
@@ -342,9 +313,6 @@ impl Keyed {
         Ok(out)
     }
 
-    /// Drops the rows whose `_pos` fails `keep`, which must only ever drop more as positions grow
-    /// (a `_parent` join's: every row sits at `P ++ [i]`): from memory at once, a whole run once its
-    /// greatest `_pos` fails, the other spilled rows at the next probe or merge.
     pub(crate) async fn retain(&mut self, keep: impl Fn(&Pos) -> bool + Send + Sync + 'static) -> Result<()> {
         let keep: Keep = Arc::new(keep);
         let (gone, runs): (Vec<_>, Vec<_>) = std::mem::take(&mut self.runs)
@@ -370,7 +338,6 @@ impl Keyed {
     }
 }
 
-/// `rows` with their keys appended as `__fg_k`.
 fn keyed(rows: &RecordBatch, keys: &[Key]) -> Result<RecordBatch> {
     let mut fields = rows.schema().fields().to_vec();
     fields.push(Arc::new(Field::new(KEY, DataType::FixedSizeBinary(WIDTH as i32), false)));
@@ -387,8 +354,6 @@ fn key_at(column: &dyn Array, i: usize) -> Result<Key> {
     Ok(Key(column.value(i).try_into().map_err(|_| df("__fg_k width"))?))
 }
 
-/// `rows` in the state's columns, taken by name and cast: a live row carries its columns in another
-/// order than a stored scan (a column's tee), or a null `_rowaddr` (an append not yet committed).
 fn by_name(schema: &SchemaRef, rows: &RecordBatch) -> Result<RecordBatch> {
     let column = |f: &arrow_schema::FieldRef| {
         let c =

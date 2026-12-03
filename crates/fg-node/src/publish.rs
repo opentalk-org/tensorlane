@@ -1,14 +1,4 @@
-//! Publish (core-model §3): the node writes fragments and cell runs straight to the object store
-//! and publishes them as parts on its stream `(generation, table)` to the coordinator, with seq
-//! 1, 2, … `Publisher` is the only module that fills a `Part`.
-//!
-//! A part is identified by `(generation, table, seq)` alone: its content is the files written in its
-//! round, never the batches that produced them, so a resend after a reconnect is the same part. Its
-//! deps are the files read live since the last part that no notice has shown committed. Its files hold
-//! their bytes of the upload window until the ack (`upload`). A part with new rows is preceded by
-//! `Msg::Ids`: their `_id` hashes, sorted and deduplicated; an `_id` at two positions fails the gen
-//! (O6). The gen's first part asks for a round at once (O-D4). A checkpoint's pack is named pending
-//! by its part while its PUT runs, and `Landed` follows (O-R9). A reader task applies the acks.
+//! Publisher (core-model §3): writes fragments/cell runs to object store and publishes parts on `(generation, table)`.
 
 use crate::upload::{Held, Outbox};
 use arrow_array::RecordBatch;
@@ -19,16 +9,16 @@ use fg_model::ids::{FileId, GenId, JobId, Key, Pos, TableId};
 use fg_model::wire::{
     CellFile, ChainRecord, Ids, LinkRecord, Msg, ParentRecord, Part, Refused, Round, ValueRecord,
 };
-use fg_store::cellrun_io::Ref;
-use fg_store::objstore::Store;
-use fg_store::tables::{FileKind, FileRef};
+use fg_store::{
+    cellrun_io::Ref,
+    objstore::Store,
+    tables::{FileKind, FileRef},
+};
 use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-/// A file of the next part whose PUT runs: the part's PUTs run in parallel and join it at publish.
-/// A `Record` is a fragment of another table's records (`write_errors`).
 pub(crate) enum Entry {
     File(fg_model::wire::DataFile),
     Cell(CellFile),
@@ -40,49 +30,36 @@ type Owed = Arc<std::sync::Mutex<Option<(Store, String, Vec<u8>)>>>;
 pub struct Publisher {
     generation: GenId,
     table: TableId,
-    /// The part sender (`packs::sender`): parts go out in seq order once their files landed.
     sends: mpsc::Sender<packs::Send>,
     sender: Option<tokio::task::JoinHandle<Result<()>>>,
     outbox: Arc<Outbox>,
     seq: u64,
-    /// The version of the `_id` runs the lease probed, and the probe of its parts' `_id`s.
     probed: u64,
     pub(crate) probe: Option<crate::sink::Probe>,
     pub(crate) next: Part,
     writing: Vec<(FileId, tokio::task::JoinHandle<Result<Entry>>)>,
-    /// The round's open fragments of chain yields (`append`), each in `_pos` order: id, rows, batches.
     open: Vec<(FileId, u32, Vec<RecordBatch>)>,
-    /// The part's `_id` hashes with their rows, and copies of its fragments' `_id`, `_parent` to name one.
     ids: (Vec<crate::sink::Id>, Vec<(FileId, RecordBatch)>),
-    schema: Option<arrow_schema::SchemaRef>, // of the rows last appended: a part has one
+    schema: Option<arrow_schema::SchemaRef>,
     held: Vec<Held>,
     errors: Vec<RecordBatch>,
-    /// Where buffered records go: their dataset, the job, its table and the next `[block, i]`.
     pub errors_to: Option<(&'static str, JobId, TableId, (i64, i64))>,
     read: BTreeSet<FileId>,
     committed: BTreeSet<FileId>,
-    /// Sent parts not yet acked, each with its `Ids`, for a resend.
     unacked: packs::Unacked,
-    /// Checkpoint packs whose PUT runs: the seq of the part naming them (0 before it is sent).
     landing: Vec<(u64, FileId, Put)>,
-    /// This lease's checkpoints, shared with its chain hosts, and the store they are in.
+    open_pack: Option<packs::OpenPack>,
     pub(crate) packed: Packed,
     store: Option<Store>,
-    /// The run's bundle while this lease owes its pack (`Carried::Put`), shared by its publishers.
     pub(crate) bundle: Owed,
-    /// Refusals of sent parts, and the seqs a rewind refuses after the first (`refusal`).
     refused: mpsc::Receiver<Refused>,
     stale: BTreeSet<u64>,
-    /// The table's `index=` columns: each fragment gets an index run per column.
     pub index: Vec<String>,
-    /// The widest type of each column the table holds or this lease wrote (`feed::live::cast_up`).
     pub(crate) types: BTreeMap<String, arrow_schema::DataType>,
-    /// The publishers of the lease's other tables, which publish with it (`publish_all`).
     pub(crate) siblings: Vec<Publisher>,
 }
 
 impl Publisher {
-    /// Publishes on `stream` and applies the acks that come back on it to `outbox`.
     pub fn new(generation: GenId, table: TableId, stream: Stream, outbox: Arc<Outbox>) -> Publisher {
         let stream = Arc::new(stream);
         outbox.join(table);
@@ -128,6 +105,7 @@ impl Publisher {
             committed,
             unacked,
             landing,
+            open_pack: None,
             packed,
             store,
             bundle,
@@ -139,48 +117,37 @@ impl Publisher {
         }
     }
 
-    /// The table this publisher's parts commit to.
     pub fn table(&self) -> TableId {
         self.table
     }
 
-    /// The files the next part provides: a sibling part of the same publish depends on them.
     pub fn provides(&self) -> Vec<FileId> {
         let files = self.next.files.iter().map(|f| f.id).chain(self.writing.iter().map(|w| w.0));
-        let files = files.chain(self.open.iter().map(|o| o.0));
-        self.next.cells.iter().map(|c| c.id).chain(files).collect()
+        self.next.cells.iter().map(|c| c.id).chain(files).chain(self.open.iter().map(|o| o.0)).collect()
     }
 
-    /// The lease probed the `_id` runs of its table at version `v`.
     pub fn probed(&mut self, v: u64) {
         self.probed = v;
     }
 
-    /// Nothing waits for the next part.
     pub fn is_idle(&self) -> bool {
         let p = &self.next;
-        let records =
-            p.links.is_empty() && p.chains.is_empty() && p.parents.is_empty() && p.values.is_empty();
-        let files = p.cells.is_empty() && p.files.is_empty() && p.packs.is_empty() && p.voids.is_empty();
-        let own =
-            self.errors.is_empty() && self.read.is_empty() && self.writing.is_empty() && self.open.is_empty();
-        records && files && own && p.expanded.is_empty() && p.errors.is_empty()
+        !self.has_pending()
+            && self.open_pack.is_none()
+            && p.packs.is_empty()
+            && p.errors.is_empty()
+            && self.read.is_empty()
     }
 
-    /// Rows of `files` were read live.
     pub fn read(&mut self, files: &[FileId]) {
-        self.read.extend(files.iter().filter(|f| !self.committed.contains(f)));
+        self.read.extend(files.iter().filter(|f| f.0 != 0 && !self.committed.contains(f)));
     }
 
-    /// A notice showed `committed`.
     pub fn notice(&mut self, committed: &[FileId]) {
         self.committed.extend(committed);
         self.read.retain(|f| !self.committed.contains(f));
     }
 
-    /// Room in the window for `bytes`, and a file id unless they join the open fragment. When the window
-    /// is full, the pending part goes first, asking for a round now (sealing the open fragment); so when
-    /// the ids run out, but for the last one: an owed bundle keeps it for its pack, which that part carries.
     async fn room(&mut self, bytes: u64) -> Result<FileId> {
         Ok(self.space(bytes, None).await?.expect("an id"))
     }
@@ -207,24 +174,20 @@ impl Publisher {
         }
     }
 
-    /// Writes `rows` (`_id`, `_pos`, …, in `_pos` order) as a fragment of the next part (`Entry`).
     pub async fn rows(&mut self, store: &Store, rows: &RecordBatch) -> Result<FileId> {
-        self.seal()?; // a fragment of its own
+        self.seal()?;
         let id = self.append(store, rows).await?.0;
         self.seal()?;
         Ok(id)
     }
 
-    /// Appends a chain's yielded `rows` to an open fragment of the round, which `publish` writes:
-    /// one PUT per chain, table and round, not per yield. A fragment stays in `_pos` order, so rows
-    /// go to the one whose last row is the highest below their first (by= buckets interleave), or
-    /// open another. Where they land: the file and its first row.
     pub async fn append(&mut self, store: &Store, rows: &RecordBatch) -> Result<(FileId, u32)> {
         let rows = crate::feed::live::cast_up(&mut self.types, rows)?;
-        self.store.get_or_insert_with(|| store.clone()); // `recast` reads its files back
-        let other = self.schema.replace(rows.schema()).filter(|s| *s != rows.schema());
-        if other.is_some() && (!self.open.is_empty() || !self.ids.1.is_empty()) {
-            self.publish_all(Round::Now).await?; // one type per part: the round widens between them
+        self.store.get_or_insert_with(|| store.clone());
+        if self.schema.replace(rows.schema()).is_some_and(|s| s != rows.schema())
+            && (!self.open.is_empty() || !self.ids.1.is_empty())
+        {
+            self.publish_all(Round::Now).await?;
         }
         let first = pos_at(&rows, false);
         let i = match self.space(rows.get_array_memory_size() as u64, Some(&first)).await? {
@@ -232,22 +195,23 @@ impl Publisher {
             None => self.fit(&first).expect("fits"),
         };
         let open = &mut self.open[i];
-        let first = open.1;
+        let (id, first) = (open.0, open.1);
         open.1 += rows.num_rows() as u32;
         crate::records::hold(&mut open.2, rows);
-        Ok((open.0, first))
+        Ok((id, first))
     }
 
-    /// The open fragment rows starting at `first` keep in `_pos` order (`append`).
     fn fit(&self, first: &Option<Pos>) -> Option<usize> {
         let last = |o: &(FileId, u32, Vec<RecordBatch>)| o.2.last().and_then(|b| pos_at(b, true));
         let fits = self.open.iter().map(last).enumerate().filter(|(_, l)| first.is_none() || l < first);
         fits.max_by(|a, b| a.1.cmp(&b.1)).map(|(i, _)| i)
     }
 
-    /// Writes the open fragments (`append`), `_id` run in the tail, hashes to the part's `Ids`.
     pub(crate) fn seal(&mut self) -> Result<()> {
-        std::mem::take(&mut self.open).into_iter().try_for_each(|(id, _, batches)| self.sealed(id, batches))
+        for (id, _, batches) in std::mem::take(&mut self.open) {
+            self.sealed(id, batches)?;
+        }
+        Ok(())
     }
 
     fn sealed(&mut self, id: FileId, batches: Vec<RecordBatch>) -> Result<()> {
@@ -267,8 +231,6 @@ impl Publisher {
         Ok(())
     }
 
-    /// Writes `run` of recipe `recipe` as a cell file of the next part. Its entries in `refs`
-    /// (ascending) are hits, stored as references to the runs that hold their values, never copies.
     pub async fn write(
         &mut self,
         store: &Store,
@@ -289,7 +251,6 @@ impl Publisher {
         Ok(())
     }
 
-    /// A file written elsewhere (a compaction's fragments and folded runs) for the next part.
     pub fn written(&mut self, f: FileRef) -> Result<()> {
         match f.kind {
             FileKind::Fragment => self.next.files.push(data_file(f.id, f)),
@@ -302,7 +263,6 @@ impl Publisher {
         self.next.voids.push((fragment, offsets));
     }
 
-    /// Failure records for the next part (`write_errors` writes them).
     pub fn fail(&mut self, errors: RecordBatch) {
         if errors.num_rows() > 0 {
             crate::records::hold(&mut self.errors, errors);
@@ -312,39 +272,33 @@ impl Publisher {
     pub fn link(&mut self, r: LinkRecord) {
         self.next.links.push(r);
     }
-
     pub fn chain(&mut self, r: ChainRecord) {
         self.next.chains.push(r);
     }
-
     pub fn parent(&mut self, r: ParentRecord) {
         self.next.parents.push(r);
     }
-
     pub fn expanded(&mut self, e: fg_model::part::Expanded) {
         self.next.expanded.push(e);
     }
-
     pub fn value(&mut self, r: ValueRecord) {
         self.next.values.push(r);
     }
 
-    /// Publishes the next part, even an empty one, after its `Ids` when it has new rows; returns
-    /// its seq. It goes out once its PUTs land, never holding up the lease; a `Now` publish
-    /// returns once every part is sent. The first part asks for a round now.
     pub async fn publish(&mut self, round: Round) -> Result<u64> {
         while let Ok(r) = self.refused.try_recv() {
             self.refusal(r).await?;
         }
         self.seal()?;
         let writes: Vec<_> = std::mem::take(&mut self.writing).into_iter().map(|w| w.1).collect();
-        // An owed bundle pack goes with the first part that writes files: that round waits for it.
+        self.seal_pack()?;
         let owed =
             (!writes.is_empty() || !self.next.cells.is_empty()).then(|| self.bundle.lock().unwrap().take());
         if let Some((store, hash, bytes)) = owed.flatten() {
             self.next.bundle = Some(Box::pin(self.checkpoint(&store, &hash, bytes)).await?);
+            self.seal_pack()?;
         }
-        let (now, _) = (round == Round::Now, self.seq += 1); // a caller's `Now` sends at once
+        let (now, _) = (round == Round::Now, self.seq += 1);
         let round = match (self.seq, self.outbox.round()) {
             (1, _) | (_, Round::Now) => Round::Now,
             (_, Round::Interval) => round,
@@ -352,8 +306,13 @@ impl Publisher {
         let mut part = std::mem::take(&mut self.next);
         (part.generation, part.table, part.seq, part.round) = (self.generation, self.table, self.seq, round);
         part.deps = std::mem::take(&mut self.read).into_iter().collect();
+        if !part.voids.is_empty() {
+            let gone: std::collections::HashSet<(FileId, u32)> =
+                part.voids.iter().flat_map(|(f, rs)| rs.iter().map(move |&r| (*f, r))).collect();
+            self.ids.0.retain(|r| !gone.contains(&(r.2, r.3)));
+        }
         if let Some(probe) = &mut self.probe {
-            probe.hits(&self.ids, &part.voids).await?;
+            part.voids.extend(probe.hits(&self.ids, &part.voids).await?);
         }
         let body = (!self.ids.0.is_empty()).then(|| crate::sink::ids(std::mem::take(&mut self.ids)));
         let ids = body.transpose()?.map(|body| Ids { seq: self.seq, probed: self.probed, body });
@@ -368,12 +327,50 @@ impl Publisher {
         Ok(self.seq)
     }
 
-    /// The seq of the last part sent.
     pub fn seq(&self) -> u64 {
         self.seq
     }
 
-    /// Waits until every checkpoint PUT landed and every part is sent and committed.
+    pub fn has_pending(&self) -> bool {
+        let p = &self.next;
+        !(self.writing.is_empty()
+            && self.open.is_empty()
+            && self.errors.is_empty()
+            && p.files.is_empty()
+            && p.cells.is_empty()
+            && p.voids.is_empty()
+            && p.links.is_empty()
+            && p.chains.is_empty()
+            && p.parents.is_empty()
+            && p.expanded.is_empty()
+            && p.values.is_empty())
+    }
+
+    pub(crate) fn pos_of(&self, file: FileId, offsets: &[u32]) -> Result<Option<Vec<Pos>>> {
+        if let Some((_, _, batches)) = self.open.iter().find(|(id, _, _)| *id == file) {
+            let mut out = Vec::with_capacity(offsets.len());
+            for &o in offsets {
+                let mut rem = o as usize;
+                for b in batches {
+                    if rem < b.num_rows() {
+                        if let Some(p) = pos_at_row(b, rem) {
+                            out.push(p);
+                        }
+                        break;
+                    }
+                    rem -= b.num_rows();
+                }
+            }
+            return Ok(Some(out));
+        }
+        if self.ids.0.iter().any(|r| r.2 == file) {
+            let map: BTreeMap<u32, &Pos> =
+                self.ids.0.iter().filter(|r| r.2 == file).map(|r| (r.3, &r.1)).collect();
+            return Ok(Some(offsets.iter().filter_map(|o| map.get(o).map(|p| (*p).clone())).collect()));
+        }
+        Ok(None)
+    }
+
     pub async fn settled(&mut self) -> Result<()> {
         self.flush().await?;
         self.land(true).await?;
@@ -392,9 +389,12 @@ use packs::{Put, data_file};
 #[path = "tests/publish.rs"]
 mod tests;
 
-/// `rows`' first or last `_pos`; none without one.
 fn pos_at(rows: &RecordBatch, last: bool) -> Option<Pos> {
     let i = if last { rows.num_rows().checked_sub(1)? } else { (rows.num_rows() > 0).then_some(0)? };
+    pos_at_row(rows, i)
+}
+
+fn pos_at_row(rows: &RecordBatch, i: usize) -> Option<Pos> {
     let list = rows.column_by_name("_pos")?.as_any().downcast_ref::<arrow_array::ListArray>()?;
     Pos::from_arrow(&list.slice(i, 1)).ok()?.pop()
 }

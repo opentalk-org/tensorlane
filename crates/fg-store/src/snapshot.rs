@@ -1,9 +1,4 @@
-//! Catalog snapshots and restore (architecture §100). A snapshot copies the SQLite catalog with
-//! `VACUUM INTO` (a read transaction: under WAL, commits go on), compresses it with zstd on a
-//! blocking thread and uploads `_catalog/snapshots/<seq>.sqlite.zst` holding no lock. Then
-//! `_catalog/head.json` advances by conditional write only: a writer that loses the race, or
-//! finds a newer head, leaves the winner's. Restore takes the head's snapshot and runs
-//! `PRAGMA quick_check` before handing the file over. A Postgres catalog keeps its own backups.
+//! Catalog snapshots (`VACUUM INTO` + zstd), conditional head advance, edit log, and restore/recover.
 
 use crate::Ctx;
 use crate::catalog::{Catalog, Pool, on};
@@ -17,14 +12,11 @@ use futures::TryStreamExt;
 use lance::table::format::Manifest;
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::manifest::read_manifest;
-use object_store::ObjectStoreExt;
-use object_store::path::Path;
+use object_store::{ObjectStoreExt, path::Path};
 use serde::{Deserialize, Serialize};
-use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{Connection, SqliteConnection, query, query_as};
+use sqlx::{Connection, SqliteConnection, query, query_as, sqlite::SqliteConnectOptions};
 use std::path::{Path as FsPath, PathBuf};
 
-/// zstd level: fast, as architecture §100 asks (1–3).
 const LEVEL: i32 = 3;
 
 #[derive(Serialize, Deserialize)]
@@ -35,13 +27,9 @@ struct Head {
 fn head_path() -> Path {
     Path::from("_catalog/head.json")
 }
-
 fn snapshot_path(seq: u64) -> Path {
     Path::from(format!("_catalog/snapshots/{seq}.sqlite.zst"))
 }
-
-/// A copy of the head's snapshot behind its seq (8 bytes, little-endian), read beside the head:
-/// a restore needs no second round trip unless the copy is of another seq.
 fn latest_path() -> Path {
     Path::from("_catalog/snapshots/latest")
 }
@@ -50,22 +38,20 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> std::io::Result<T> + Se
     tokio::task::spawn_blocking(f).await.ctx("snapshot")?.ctx("snapshot")
 }
 
-/// A whole zstd frame, its size taken from the frame header.
 fn unpack(packed: &[u8]) -> std::io::Result<Vec<u8>> {
-    let size = zstd::zstd_safe::get_frame_content_size(packed).ok().flatten();
-    let size = size.ok_or_else(|| std::io::Error::other("snapshot frame has no size"))?;
+    let size = zstd::zstd_safe::get_frame_content_size(packed)
+        .ok()
+        .flatten()
+        .ok_or_else(|| std::io::Error::other("snapshot frame has no size"))?;
     zstd::bulk::decompress(packed, size as usize)
 }
 
-/// A Lance version of `table` past its catalog head, with what its manifest records.
 pub(crate) struct Past {
     pub(crate) table: TableId,
     pub(crate) version: u64,
     pub(crate) round: Option<u64>,
-    /// `fg.tables`: how many tables the round wrote a manifest for, when recorded.
     pub(crate) tables: Option<usize>,
     pub(crate) job: Option<fg_model::ids::JobId>,
-    /// `fg.catalog`: the catalog edits of the version, each with its table.
     pub(crate) edits: Vec<(TableId, CatalogEdit)>,
     pub(crate) manifest: Manifest,
 }
@@ -74,12 +60,9 @@ pub(crate) fn manifest_path(store: &Store, t: TableId, v: u64) -> Path {
     ManifestNamingScheme::V2.manifest_path(&Path::from(store.table_path(t)), v)
 }
 
-/// The Lance versions of `t` after `from` up to the first gap, in order: one LIST of its
-/// `_versions/`, then their manifests read together (requests.md `restore.local`).
 pub(crate) async fn past(store: &Store, t: TableId, from: u64) -> Result<Vec<Past>> {
     let dir = Path::from(format!("{}/_versions", store.table_path(t)));
     let listed: Vec<_> = store.lance().inner.list(Some(&dir)).try_collect().await.ctx("versions")?;
-    // The LIST gives each manifest's size, so its read needs no HEAD.
     let version = |m: &object_store::ObjectMeta| {
         let name = m.location.filename().filter(|n| n.ends_with(".manifest"))?;
         Some((ManifestNamingScheme::V2.parse_version(name)?, m.size))
@@ -94,15 +77,19 @@ async fn past_one(store: &Store, table: TableId, version: u64, size: u64) -> Res
     let path = manifest_path(store, table, version);
     let manifest = read_manifest(store.lance(), &path, Some(size)).await.ctx("manifest")?;
     let meta = |k: &str| manifest.table_metadata.get(k).map(String::as_str);
-    let round = meta("fg.round").and_then(|r| r.parse().ok());
-    let (tables, job) =
-        (meta("fg.tables").and_then(|n| n.parse().ok()), meta("fg.job").and_then(|j| j.parse().ok()));
-    let edits = meta("fg.catalog").map(serde_json::from_str).transpose();
-    let edits = edits.map_err(|e| Error::Corrupt(format!("{path}: fg.catalog: {e}")))?.unwrap_or_default();
+    let (round, tables, job) = (
+        meta("fg.round").and_then(|r| r.parse().ok()),
+        meta("fg.tables").and_then(|n| n.parse().ok()),
+        meta("fg.job").and_then(|j| j.parse().ok()),
+    );
+    let edits = meta("fg.catalog")
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| Error::Corrupt(format!("{path}: fg.catalog: {e}")))?
+        .unwrap_or_default();
     Ok(Past { table, version, round, tables, job, edits, manifest })
 }
 
-/// The seq of the newest complete snapshot, with the head's version.
 async fn head(store: &Store) -> Result<Option<(u64, object_store::UpdateVersion)>> {
     let Some((bytes, v)) = read_tagged(store.lance().inner.as_ref(), &head_path()).await? else {
         return Ok(None);
@@ -111,7 +98,6 @@ async fn head(store: &Store) -> Result<Option<(u64, object_store::UpdateVersion)
     Ok(Some((head.seq, v)))
 }
 
-/// Makes `seq` the head unless a newer one is there; a lost race re-reads and decides again.
 pub(crate) async fn advance(store: &Store, seq: u64) -> Result<bool> {
     loop {
         let current = head(store).await?;
@@ -128,14 +114,25 @@ pub(crate) async fn advance(store: &Store, seq: u64) -> Result<bool> {
     }
 }
 
-/// Snapshot `seq` of the catalog; once it is the head, snapshot `seq − 1` is deleted.
 pub async fn snapshot(cat: &Catalog, store: &Store, seq: u64) -> Result<()> {
     let Pool::Lite(pool) = &cat.pool else { return Ok(()) };
+    let (covered, copy) = {
+        let mut db = pool.acquire().await.ctx("snapshot")?;
+        vacuum_into(cat, &mut db, seq).await?
+    };
+    upload_snapshot(cat, store, seq, covered, copy).await
+}
+
+async fn vacuum_into(cat: &Catalog, db: &mut SqliteConnection, seq: u64) -> Result<(u64, PathBuf)> {
     let covered = counter(cat, "edits").await?;
     let nanos = std::time::SystemTime::UNIX_EPOCH.elapsed().expect("clock after 1970").as_nanos();
     let copy = std::env::temp_dir().join(format!("fg-snapshot-{}-{seq}-{nanos}.sqlite", std::process::id()));
     let into = copy.to_str().ok_or_else(|| Error::Invalid(format!("temp path {copy:?}")))?.to_owned();
-    query("VACUUM INTO $1").bind(into).execute(pool).await.ctx("snapshot")?;
+    query("VACUUM INTO $1").bind(into).execute(&mut *db).await.ctx("snapshot")?;
+    Ok((covered, copy))
+}
+
+async fn upload_snapshot(cat: &Catalog, store: &Store, seq: u64, covered: u64, copy: PathBuf) -> Result<()> {
     let bytes = blocking(move || {
         let raw = std::fs::read(&copy);
         let _ = std::fs::remove_file(&copy);
@@ -146,21 +143,19 @@ pub async fn snapshot(cat: &Catalog, store: &Store, seq: u64) -> Result<()> {
     if advance(store, seq).await? {
         store.put(&latest_path(), Bytes::from([&seq.to_le_bytes()[..], &packed].concat())).await?;
         if seq > 1 {
-            let _ = store.delete(vec![snapshot_path(seq - 1)]).await; // the head no longer needs it
+            let _ = store.delete(vec![snapshot_path(seq - 1)]).await;
         }
     }
     if counter(cat, "pruned").await? >= covered {
-        return Ok(()); // no edit was logged since the last prune: nothing to list
+        return Ok(());
     }
     let old: Vec<Path> = listed(store).await?.into_iter().filter(|r| r.0 < covered).map(|r| r.1).collect();
     if !old.is_empty() {
-        store.delete(old).await?; // the head holds them
+        store.delete(old).await?;
     }
     raise(cat, &[("pruned", covered)]).await
 }
 
-/// A connection of the catalog's own and its `PRAGMA data_version` when the last snapshot began:
-/// the value changes whenever another connection commits.
 #[derive(Debug)]
 pub(crate) struct Seen {
     db: SqliteConnection,
@@ -171,41 +166,38 @@ async fn data_version(db: &mut SqliteConnection) -> Result<i64> {
     Ok(query_as::<_, (i64,)>("PRAGMA data_version").fetch_one(db).await.ctx("snapshot")?.0)
 }
 
-/// `snapshot` of `cat` at a new seq, unless nothing committed to it since the last one: an idle
-/// catalog uploads nothing.
 pub async fn changed(cat: &Catalog, store: &Store) -> Result<()> {
     let Pool::Lite(pool) = &cat.pool else { return Ok(()) };
     let mut seen = cat.seen.lock().await;
     if seen.is_none() {
         let (_, _, file): (i64, String, String) =
             query_as("PRAGMA database_list").fetch_one(pool).await.ctx("snapshot")?;
-        let db = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(file)).await;
-        *seen = Some(Seen { db: db.ctx("snapshot")?, version: None });
+        let opts =
+            SqliteConnectOptions::new().filename(file).synchronous(sqlx::sqlite::SqliteSynchronous::Off);
+        *seen =
+            Some(Seen { db: SqliteConnection::connect_with(&opts).await.ctx("snapshot")?, version: None });
     }
     let seen = seen.as_mut().expect("opened above");
     if seen.version == Some(data_version(&mut seen.db).await?) {
         return Ok(());
     }
     let seq = cat.reserve("snapshots", 1).await?.start;
-    let version = data_version(&mut seen.db).await?; // after the reserve: a later commit is new
-    snapshot(cat, store, seq).await?;
+    let version = data_version(&mut seen.db).await?;
+    let (covered, copy) = vacuum_into(cat, &mut seen.db, seq).await?;
+    upload_snapshot(cat, store, seq, covered, copy).await?;
     seen.version = Some(version);
     Ok(())
 }
 
-/// Edit object `round` of the log: catalog edits no table manifest records.
 fn edits_path(round: u64) -> Path {
     Path::from(format!("_catalog/edits/{round:020}.json"))
 }
 
-/// Writes `edits` as round `round` of the edit log; the commit that applies them (or a later
-/// one, for edits applied already) names it in `RoundRecord::logged`.
 pub async fn log(store: &Store, round: u64, edits: &[(TableId, CatalogEdit)]) -> Result<()> {
     let body = serde_json::to_vec(edits).map_err(|e| Error::Invalid(format!("edit log: {e}")))?;
     store.put(&edits_path(round), Bytes::from(body)).await
 }
 
-/// The edit log from round `from` on, in order.
 pub(crate) async fn logged(store: &Store, from: u64) -> Result<Vec<(u64, Vec<(TableId, CatalogEdit)>)>> {
     let read = |(round, path): (u64, Path)| async move {
         let bytes = whole(store, &path).await?;
@@ -215,15 +207,14 @@ pub(crate) async fn logged(store: &Store, from: u64) -> Result<Vec<(u64, Vec<(Ta
     futures::future::try_join_all(listed(store).await?.into_iter().filter(|r| r.0 >= from).map(read)).await
 }
 
-/// The bytes of `path` in one GET.
 async fn whole(store: &Store, path: &Path) -> Result<Bytes> {
     let got = store.lance().inner.get(path).await.map_err(|e| Error::Corrupt(format!("{path}: {e}")))?;
     got.bytes().await.ctx("store")
 }
 
 async fn listed(store: &Store) -> Result<Vec<(u64, Path)>> {
-    let objects = store.lance().inner.list(Some(&Path::from("_catalog/edits")));
-    let metas: Vec<_> = objects.try_collect().await.ctx("edit log")?;
+    let metas: Vec<_> =
+        store.lance().inner.list(Some(&Path::from("_catalog/edits"))).try_collect().await.ctx("edit log")?;
     let round = |m: &object_store::ObjectMeta| m.location.filename()?.strip_suffix(".json")?.parse().ok();
     let mut out: Vec<(u64, Path)> =
         metas.iter().filter_map(|m| Some((round(m)?, m.location.clone()))).collect();
@@ -231,7 +222,6 @@ async fn listed(store: &Store) -> Result<Vec<(u64, Path)>> {
     Ok(out)
 }
 
-/// Counter `name` of `cat`: its next value (1 when unused).
 pub(crate) async fn counter(cat: &Catalog, name: &str) -> Result<u64> {
     let sql = "SELECT next FROM counters WHERE name = $1";
     let next: Option<(i64,)> =
@@ -242,23 +232,20 @@ pub(crate) async fn counter(cat: &Catalog, name: &str) -> Result<u64> {
 pub(crate) const RAISE: &str = "INSERT INTO counters (name, next) VALUES ($1, $2) ON CONFLICT (name)
     DO UPDATE SET next = CASE WHEN counters.next < excluded.next THEN excluded.next ELSE counters.next END";
 
-/// Raises each counter `name` of `cat` to its `next`, never lowering one, in one transaction.
 pub(crate) async fn raise(cat: &Catalog, counters: &[(&str, u64)]) -> Result<()> {
     let mut next = Vec::with_capacity(counters.len());
     for &(name, n) in counters {
         next.push((name, i64::try_from(n).map_err(|_| Error::Invalid(format!("counter {name}: {n}")))?));
     }
-    let counters = next;
     on!(cat, p => {
         let mut tx = p.begin().await.ctx("catalog")?;
-        for (name, n) in &counters {
+        for (name, n) in &next {
             query(RAISE).bind(*name).bind(*n).execute(&mut *tx).await.ctx("catalog")?;
         }
         tx.commit().await.ctx("catalog")
     })
 }
 
-/// Restores the head's snapshot into `dir` and checks it; `None` when the store has none.
 pub async fn restore(store: &Store, dir: &FsPath) -> Result<Option<PathBuf>> {
     let Some(newest) = newest(store).await? else { return Ok(None) };
     restore_at(store, dir, newest).await.map(Some)
@@ -272,8 +259,7 @@ async fn restore_at(store: &Store, dir: &FsPath, Newest { seq, packed }: Newest)
     let file = dir.join("catalog.sqlite");
     let target = file.clone();
     blocking(move || std::fs::write(&target, unpack(&packed)?)).await?;
-    let url = format!("sqlite://{}", file.display());
-    let mut db = SqliteConnection::connect(&url).await.ctx("restore")?;
+    let mut db = SqliteConnection::connect(&format!("sqlite://{}", file.display())).await.ctx("restore")?;
     let (check,): (String,) = query_as("PRAGMA quick_check").fetch_one(&mut db).await.ctx("restore")?;
     if check != "ok" {
         return Err(Error::Corrupt(format!("snapshot {seq}: {check}")));
@@ -281,11 +267,9 @@ async fn restore_at(store: &Store, dir: &FsPath, Newest { seq, packed }: Newest)
     Ok(file)
 }
 
-/// The store's newest snapshot, if any: what `recover` restores. Read it while the store lease is
-/// being taken, so the two cost one round trip.
 pub struct Newest {
     pub seq: u64,
-    packed: Option<Bytes>, // the snapshot, when the copy read beside the head is of `seq`
+    packed: Option<Bytes>,
 }
 
 pub async fn newest(store: &Store) -> Result<Option<Newest>> {
@@ -296,9 +280,6 @@ pub async fn newest(store: &Store) -> Result<Option<Newest>> {
     Ok(Some(Newest { seq, packed }))
 }
 
-/// A fresh host's catalog: when SQLite catalog `cat` holds nothing yet and the store has a
-/// snapshot (`newest`), that snapshot replaces its file and `reconcile` re-adopts the rounds
-/// after it; any other catalog comes back as it is.
 pub async fn recover(cat: Catalog, store: &Store, newest: Option<Newest>) -> Result<Catalog> {
     let Pool::Lite(pool) = &cat.pool else { return Ok(cat) };
     let used = "SELECT (SELECT count(*) FROM counters) + (SELECT count(*) FROM tables)

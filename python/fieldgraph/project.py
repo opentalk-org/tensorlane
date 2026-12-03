@@ -1,5 +1,4 @@
-"""Projects: entry-point validation (definitions.md, workers.md), then one call
-into the native runtime (`fieldgraph._native`, loaded on first use) per operation."""
+"""Projects: entry-point validation, then one call into `fieldgraph._native` per operation."""
 
 import inspect
 import itertools
@@ -61,12 +60,10 @@ def project(name: str, *, store: str | None = None, cluster: str | None = None) 
 
 class Project:
     def __init__(self, name: str, store: str | None, *, cluster: str | None = None):
-        self._conn = Conn(name, store, cluster)  # what Tables and Actors hold: never this Project
-        weakref.finalize(self, self._conn.close)  # when nothing names it, or at exit
+        self._conn = Conn(name, store, cluster)
+        weakref.finalize(self, self._conn.close)
         self.name, self._store, self._cluster, self._workers = name, store, cluster, self._conn._workers
-        self._tables: dict[str, Table] = {}
-        self._actors: dict[str, Actor] = {}
-        self._sent: dict[tuple[str, str], object] = {}  # (table, column) → the node a run last submitted
+        self._tables, self._actors, self._sent = self._conn._tables, {}, {}
 
     def __repr__(self) -> str:
         return f"Project({self.name})"
@@ -87,17 +84,17 @@ class Project:
         if isinstance(source, Value) or not kinds:
             raise TypeError("a table source is rows, a Table, a Column or None; disk_cache is a bool")
         t, writes = self._tables.get(name), isinstance(source, Table | Column)
-        rows = source is not None and not writes and t is not None and t._editable  # keeps its local columns
+        rows = source is not None and not writes and t is not None and t._editable
         if t is None or not (writes or rows or (t._writers and source is None)):
             t = self._tables[name] = Table(self._conn, name=name, editable=not writes)
-        elif writes:  # a declared table given a writer stays one object: a loop's readers see it
+        elif writes:
             t._set(_editable=False)
         options = {"store": store, "index": list(index), "doc": doc, "disk_cache": disk_cache}
-        if isinstance(source, Table | Column):
+        if writes:
             if isinstance(source, Table) and source._node is not None and source._dest is None:
-                source._set(_dest=name)  # the op output is named by the table it writes (ir.derived)
+                source._set(_dest=name)
             src, column, graph, ops = ir.source(source)
-            blobs = dict([blob.bundle([o for o, _ in ops])]) if ops else {}  # a copy of rows ships none
+            blobs = dict([blob.bundle([o for o, _ in ops])]) if ops else {}
             try:
                 self._conn._rt.define_writer(name, src, column, options, graph, paths(blobs))
             finally:
@@ -123,7 +120,7 @@ class Project:
         disk_cache: bool = False,
     ) -> Table:
         _name(name, "view name")
-        _placement(None if store is False else store, index, doc)  # a view may be unstored
+        _placement(None if store is False else store, index, doc)
         typed(sql=(sql, str), disk_cache=(disk_cache, bool))
         if not sql.strip() or (store is False and (index or disk_cache)):
             raise ValueError("a view's sql is nonempty; with store=False it takes no index and no disk_cache")
@@ -155,29 +152,23 @@ class Project:
         typed(gpu=(gpu, int | float), memory=(memory, str), count=(count, int), hosts=(hosts, str | Sequence))
         if any(not (isinstance(o, Op | str) or callable(o)) for o in ops):
             raise TypeError("worker ops are Ops, graph wrappers, functions or op names")
-        # A plain function names the op it makes by default (`fg.op(fn)` is named fn.__qualname__).
-        ops = [
-            o if isinstance(o, Op | str) or getattr(o, "_fg_graph", False) else o.__qualname__ for o in ops
-        ]
-        if (
-            count < 1
-            or cpu < 0
-            or gpu < 0
-            or (env is not None and env.startswith("docker://") and not _DOCKER.fullmatch(env))
-        ):
-            raise ValueError(
-                "count >= 1, cpu >= 0, gpu >= 0; docker envs are docker://<image>@sha256:<digest>"
-            )
-        hosts = [hosts] if isinstance(hosts, str) else list(hosts)
-        self._workers[name] = {
-            "ops": list(ops),
+        is_op = lambda o: isinstance(o, Op | str) or getattr(o, "_fg_graph", False)
+        resolved = [o if is_op(o) else o.__qualname__ for o in ops]
+        bad_env = env is not None and env.startswith("docker://") and not _DOCKER.fullmatch(env)
+        if count < 1 or cpu < 0 or gpu < 0 or bad_env:
+            msg = "count >= 1, cpu >= 0, gpu >= 0; docker envs are docker://<image>@sha256:<digest>"
+            raise ValueError(msg)
+        h = [hosts] if isinstance(hosts, str) else list(hosts)
+        w = {
+            "ops": resolved,
             "env": env,
             "cpu": cpu,
             "gpu": gpu,
             "memory": memory,
             "count": count,
-            "hosts": hosts,
+            "hosts": h,
         }
+        self._workers[name] = w
 
     def run(
         self,
@@ -193,12 +184,10 @@ class Project:
         typed(follow=(follow, bool), refresh=(refresh, Sequence | Mapping), keep=(keep, Sequence))
         typed(name=(name, str | None))
         sliced = isinstance(refresh, Mapping)
-        if (
-            any(not isinstance(t, Column | Table | Value) for t in targets)
-            or (limit is not None and (isinstance(limit, bool) or not isinstance(limit, int)))
-            or any(not isinstance(o, Op) for o in [*refresh, *keep])
-            or (sliced and any(not isinstance(v, Table) or v._view is None for v in refresh.values()))
-        ):
+        bad_limit = limit is not None and (isinstance(limit, bool) or not isinstance(limit, int))
+        bad_slice = sliced and any(not isinstance(v, Table) or v._view is None for v in refresh.values())
+        bad = any(not isinstance(t, Column | Table | Value) for t in targets) or bad_limit or bad_slice
+        if bad or any(not isinstance(o, Op) for o in [*refresh, *keep]):
             raise TypeError("targets are refs; limit is an int; refresh and keep hold Ops; slices are views")
         for t in targets:
             if isinstance(t, Column) and t._name is None and t._node is not None:
@@ -211,28 +200,28 @@ class Project:
         options = {"follow": follow, "slices": slices, "keep": [o.name for o in keep], "limit": limit}
         options |= {"name": name, "refresh": [] if sliced else [o.name for o in refresh]}
         meta = {"targets": [repr(t) for t in targets], "client_host": socket.gethostname()}
-        git = blob.git_state()  # its processes run while the graph and bundle build
+        git = blob.git_state()
         graph = ir.graph_ir([*targets, *self._yields(targets)], self._conn._lock, ops := [])
-        blobs = dict([blob.bundle([o for o, _ in ops])]) if ops else {}  # SQL runs ship no code
+        blobs = dict([blob.bundle([o for o, _ in ops])]) if ops else {}
+        meta["bundle"] = next(iter(blobs), None)
+        meta["ops"] = list({(key, o.name): _op_row(o, key) for o, key in ops}.values())
+        meta["git_commit"], meta["git_dirty_hash"] = git()
+        for node, _ in json.loads(graph)["nodes"]:
+            col = node.get("Column", {})
+            t = self._tables.get(col.get("table"))
+            if t is not None and col["column"] in t._columns:
+                self._sent[col["table"], col["column"]] = t._columns[col["column"]]._node
         try:
-            meta["bundle"] = next(iter(blobs), None)
-            meta["ops"] = list({(key, o.name): _op_row(o, key) for o, key in ops}.values())
-            meta["git_commit"], meta["git_dirty_hash"] = git()
-            for node, _ in json.loads(graph)["nodes"]:  # what this run submits is no longer pending
-                col = node.get("Column", {})
-                t = self._tables.get(col.get("table"))
-                if t is not None and col["column"] in t._columns:
-                    self._sent[col["table"], col["column"]] = t._columns[col["column"]]._node
-            return Job(
-                self._conn, self._conn._rt.run(graph, worker_defs(self._workers), options, meta, paths(blobs))
-            )
+            jid = self._conn._rt.run(graph, worker_defs(self._workers), options, meta, paths(blobs))
         finally:
-            for f in blobs.values():  # the runtime read it during the call
-                os.unlink(f)
+            for p in blobs.values():
+                p.unlink(missing_ok=True)
+        return Job(self._conn, jid)
 
     def _yields(self, targets) -> list[Table]:
-        """Named tables writing the yields of a listed `.result`'s call: listing it fills them."""
         calls = [v._table for v in targets if isinstance(v, Value) and v._table is not None]
+        if not calls:
+            return []
         writes = lambda t: any(_source(w) in calls for w, _ in t._writers.values())
         return list(filter(writes, self._tables.values()))
 
@@ -259,21 +248,18 @@ class Project:
 
     def sql(self, query: str, params: Sequence[Any] | Mapping[str, Any] | None = None) -> "Result":
         typed(query=(query, str))
-        params, pending, conn = sql_params(params), self._pending(), self._conn  # not self: see Conn
+        params, pending, conn = sql_params(params), self._pending(), self._conn
         return Result(lambda: conn._rt.sql(query, params, **pending), query)
 
     def _pending(self) -> dict:
-        """`pending=`: the IR (as `run` sends it) of this handle's columns no run has submitted and its
-        `Table.of` views, which SQL and `get` read as recipes with no cells yet (definitions.md)."""
-        tables, sent = self._tables.values(), self._sent
-        refs = []
-        for t in tables:
+        sent, refs = self._sent, []
+        for t in self._tables.values():
             refs += [c for n, c in t._columns.items() if sent.get((t.name, n)) is not c._node]
             refs += t._ofs.values()
         return {"pending": ir.graph_ir(refs, self._conn._lock)} if refs else {}
 
     def get(self, ref: Value | Column | str) -> Any:
-        typed(ref=(ref, Value | Column | str))  # a str is a blob hash
+        typed(ref=(ref, Value | Column | str))
         if isinstance(ref, str):
             return self._conn._blob(ref, self._conn._rt.get_blob(ref)[0])
         if isinstance(ref, Value):
@@ -282,6 +268,8 @@ class Project:
         if ref._name is None or ref._table.name is None or ref._fields:
             raise ValueError(f"p.get reads a whole stored named column, not {ref!r}; select parts with p.sql")
         got = self._conn._rt.get_column(ref._table.name, ref._name, **self._pending())
+        if got.num_columns and codec._plain(got.schema.field(0)):
+            return got.column(0).to_pylist()
         rows = (self._conn._decode(b.select([0]).rename_columns(["value"])) for b in got.to_batches())
         return [r["value"] for r in itertools.chain.from_iterable(rows)]
 
@@ -290,35 +278,32 @@ class Project:
         typed(idle=(idle, str | None))
         if not isinstance(op, Op) or not op.is_class:
             raise TypeError("an actor wraps a class op")
-        cls, public = op.fn, [m for m in dir(op.fn) if not m.startswith("_")]
-        generators = [
-            m
-            for m in public
-            if inspect.isgeneratorfunction(getattr(cls, m)) or inspect.isasyncgenfunction(getattr(cls, m))
-        ]
+        cls = op.fn
+        is_gen = lambda f: inspect.isgeneratorfunction(f) or inspect.isasyncgenfunction(f)
+        gens = [m for m in dir(cls) if not m.startswith("_") and is_gen(getattr(cls, m))]
         reserved = [m for m in ("stop", "__enter__", "__exit__") if m in vars(cls)]
-        if op.batch or op.by or op.streams or op.concurrency > 1 or generators or reserved:
+        if op.batch or op.by or op.streams or op.concurrency > 1 or gens or reserved:
             raise ValueError(
                 f"an actor takes no batch, by, stream, concurrency > 1, generator methods "
-                f"{generators} or stop/__enter__/__exit__ {reserved}"
+                f"{gens} or stop/__enter__/__exit__ {reserved}"
             )
         m = None if idle is None else _IDLE.fullmatch(idle)
         if idle is not None and m is None:
             raise ValueError(f"idle {idle!r}: nonnegative seconds, minutes or hours, as '90s', '10m', '2h'")
         if name in self._tables or name in self._actors:
             raise ValueError(f"{name!r} names a table or an actor of this handle")
-        self._actors[name] = Actor(self._conn, name, op, m and int(m[1]) * {"s": 1, "m": 60, "h": 3600}[m[2]])
+        secs = m and int(m[1]) * {"s": 1, "m": 60, "h": 3600}[m[2]]
+        self._actors[name] = Actor(self._conn, name, op, secs)
         return self._actors[name]
 
 
 def _op_row(o: Op, key: bytes) -> dict:
-    """The `fg.ops` row of an op this run submits under `key`, from its walk."""
-    w, lists = o.walk, ("packages", "reaches")
+    w = o.walk
     row = {"name": o.name, "op_key": key.hex(), "code_hash": w.code.hex(), "doc": inspect.getdoc(o.fn)}
-    return {**row, **{k: json.dumps(list(getattr(w, k))) for k in lists}, "returns": o.returns}
+    ks = {k: json.dumps(list(getattr(w, k))) for k in ("packages", "reaches")}
+    return {**row, **ks, "returns": o.returns}
 
 
 def _source(ref: Table | Column) -> Table:
-    """The table a writer copies, through column writers and `Table.of`."""
     t = ref if isinstance(ref, Table) else ref._table
     return t._of[0] if t._of is not None else t

@@ -1,7 +1,4 @@
-//! A node's disk under the store: `Local`, the `ObjectStore` layer that keeps each upload of a
-//! `disk_cache=` table whole in its `DiskCache` and serves later reads of that file from disk, and
-//! reads small files whole by one GET (`read_whole`), and serves an upload still in flight from
-//! memory (`hold`).
+//! Local disk cache, whole-file read-ahead (`read_whole`), and in-flight upload serving (`landing`).
 
 pub use crate::diskcache::DiskCache;
 use crate::diskcache::Partial;
@@ -14,29 +11,22 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
     ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-/// The project store under a node's disk (module doc).
 #[derive(Clone, Debug)]
 pub(crate) struct Local {
     remote: Arc<dyn ObjectStore>,
     cache: Arc<OnceLock<DiskCache>>,
-    /// The tables whose uploads stay on disk.
     kept: Arc<RwLock<HashSet<u64>>>,
-    /// The newest `WHOLES` files read whole (`read_whole`), within `HELD` bytes: each serves every
-    /// range of its file, so Lance's dependent tail, metadata and page reads cost one round trip.
-    wholes: Arc<Mutex<std::collections::VecDeque<(Path, Whole, u64)>>>,
-    /// The files whose deferred PUT is in flight (`stage::defer`): reads are served from here.
-    landing: Arc<Mutex<std::collections::HashMap<Path, Bytes>>>,
+    wholes: Arc<Mutex<VecDeque<(Path, Whole, u64)>>>,
+    landing: Arc<Mutex<HashMap<Path, Bytes>>>,
 }
 
 type Whole = futures::future::Shared<futures::future::BoxFuture<'static, std::result::Result<Bytes, String>>>;
 const WHOLES: usize = 64;
 const HELD: u64 = 256 << 20;
-/// A fragment read takes a data file within `SCAN` bytes whole, in `PIECE` ranges fetched in
-/// parallel: its GETs scale with the file's bytes / 8 MiB, not with Lance's page reads.
 const SCAN: u64 = 32 << 20;
 const PIECE: u64 = 8 << 20;
 
@@ -45,15 +35,9 @@ impl Local {
         let (cache, kept, wholes, landing) = Default::default();
         Local { remote, cache, kept, wholes, landing }
     }
-
-    /// Reads the small file at `at` whole by one GET once a reader asks for any of it, unless the
-    /// disk cache or memory holds it.
     pub(crate) fn read_whole(&self, at: &Path) {
         self.read_sized(at, 1 << 20, 1, false);
     }
-
-    /// `read_whole` of a file of `size` bytes in `pieces` ranges fetched in parallel; `now` starts
-    /// it at once (beside the manifest read a fragment's reader makes first).
     fn read_sized(&self, at: &Path, size: u64, pieces: u64, now: bool) {
         if self.held(at).is_some() || self.wholes.lock().unwrap().iter().any(|w| &w.0 == at) {
             return;
@@ -81,8 +65,6 @@ impl Local {
         }
         wholes.push_back((at.clone(), read, size));
     }
-
-    /// Serves reads of `at`, this process's upload in flight, from `bytes`; `None` once it landed.
     pub(crate) fn landing(&self, at: &Path, bytes: Option<Bytes>) {
         let mut landing = self.landing.lock().unwrap();
         match bytes {
@@ -90,9 +72,6 @@ impl Local {
             None => landing.remove(at),
         };
     }
-
-    /// The bytes of `at` held or read whole, if `hold` or `read_whole` named it; a failed read is
-    /// forgotten.
     async fn whole_of(&self, at: &Path) -> Option<Bytes> {
         if let held @ Some(_) = self.landing.lock().unwrap().get(at).cloned() {
             return held;
@@ -104,12 +83,9 @@ impl Local {
         }
         got
     }
-
     pub(crate) fn set_cache(&self, cache: DiskCache) {
         let _ = self.cache.set(cache);
     }
-
-    /// Whether uploads of table `t` stay on disk from now on.
     pub(crate) fn keep(&self, t: TableId, on: bool) {
         let mut kept = self.kept.write().unwrap();
         match on {
@@ -117,26 +93,20 @@ impl Local {
             false => kept.remove(&t.0),
         };
     }
-
-    /// The disk cache when `at` belongs to a kept table.
     fn kept(&self, at: &Path) -> Option<&DiskCache> {
         let mut parts = at.parts();
         let t = match (parts.next(), parts.next()) {
             (Some(a), Some(b)) if a.as_ref() == "tables" => b.as_ref().parse::<u64>().ok()?,
             _ => return None,
         };
-        let cache = self.cache.get()?;
-        self.kept.read().unwrap().contains(&t).then_some(cache)
+        self.kept.read().unwrap().contains(&t).then_some(self.cache.get()?)
     }
-
-    /// The disk cache and size of `at` when the whole file is on disk.
     fn held(&self, at: &Path) -> Option<(&DiskCache, u64)> {
         let cache = self.cache.get()?;
         Some((cache, cache.len(&whole(at))?))
     }
 }
 
-/// A GET of `at` (`size` bytes) answered here, when `read` has the bytes of its range.
 fn served(
     at: &Path,
     o: &GetOptions,
@@ -160,13 +130,15 @@ fn served(
         version: None,
     };
     let payload = GetResultPayload::Stream(futures::stream::once(async move { Ok(bytes) }).boxed());
-    let (attributes, extensions) = Default::default();
-    Ok(Some(GetResult { payload, meta, range, attributes, extensions }))
+    Ok(Some(GetResult {
+        payload,
+        meta,
+        range,
+        attributes: Default::default(),
+        extensions: Default::default(),
+    }))
 }
 
-/// Reads fragment `f`'s files in `files` whole as its read starts (Lance's reads of a file depend on
-/// each other): its cell runs of at most 1 MiB by one GET each, its data file within `SCAN` in
-/// 8 MiB pieces.
 pub(crate) fn read_small(
     store: &crate::objstore::Store,
     f: fg_model::ids::FileId,
@@ -174,8 +146,11 @@ pub(crate) fn read_small(
 ) {
     for file in files.iter().filter(|x| x.fragment == f && x.size > 0) {
         let data = file.id == f;
-        let name = format!("{}{}", if data { "f" } else { "c" }, file.id.0);
-        let at = crate::tables::file_path(store, file.table_id, &name);
+        let at = crate::tables::file_path(
+            store,
+            file.table_id,
+            &format!("{}{}", if data { "f" } else { "c" }, file.id.0),
+        );
         match file.size {
             n if n <= 1 << 20 => store.local.read_sized(&at, n, 1, true),
             n if data && n <= SCAN => store.local.read_sized(&at, n, n.div_ceil(PIECE), true),
@@ -184,8 +159,6 @@ pub(crate) fn read_small(
     }
 }
 
-/// Starts reading whole the data files of up to 8 live fragments of `files` within 1 MiB, which a
-/// read follows; held after (`Local::read_whole`).
 pub fn prefetch(store: &crate::objstore::Store, files: &[fg_model::record::File]) {
     let small = |f: &&fg_model::record::File| f.id == f.fragment && f.size > 0 && f.size <= 1 << 20;
     for f in files.iter().filter(|f| f.retired.is_none()).filter(small).take(8) {
@@ -194,12 +167,10 @@ pub fn prefetch(store: &crate::objstore::Store, files: &[fg_model::record::File]
     }
 }
 
-/// The disk cache key of the whole file at `path`.
 pub(crate) fn whole(path: &Path) -> String {
     format!("{path}@file")
 }
 
-/// An upload of a kept table's file: each part also goes to disk, held once the upload completes.
 #[derive(Debug)]
 struct Tee {
     remote: Box<dyn MultipartUpload>,
@@ -217,7 +188,6 @@ impl MultipartUpload for Tee {
         }
         self.remote.put_part(data)
     }
-
     async fn complete(&mut self) -> object_store::Result<PutResult> {
         let done = self.remote.complete().await?;
         if let Some(p) = self.partial.take() {
@@ -225,7 +195,6 @@ impl MultipartUpload for Tee {
         }
         Ok(done)
     }
-
     async fn abort(&mut self) -> object_store::Result<()> {
         self.partial = None;
         self.remote.abort().await
@@ -256,7 +225,6 @@ impl ObjectStore for Local {
         }
         Ok(done)
     }
-
     async fn put_multipart_opts(
         &self,
         at: &Path,
@@ -268,40 +236,40 @@ impl ObjectStore for Local {
             None => remote,
         })
     }
-
     async fn get_opts(&self, at: &Path, options: GetOptions) -> object_store::Result<GetResult> {
         let o = &options;
-        let conditional = o.if_match.is_some() || o.if_none_match.is_some() || o.version.is_some();
-        let conditional = conditional || o.if_modified_since.is_some() || o.if_unmodified_since.is_some();
-        if !conditional && let Some(all) = self.whole_of(at).await {
-            let size = all.len() as u64;
-            if let Some(got) = served(at, o, size, |r| Some(all.slice(r.start as usize..r.end as usize)))? {
-                return Ok(got);
-            }
+        let cond = o.if_match.is_some()
+            || o.if_none_match.is_some()
+            || o.version.is_some()
+            || o.if_modified_since.is_some()
+            || o.if_unmodified_since.is_some();
+        if !cond
+            && let Some(all) = self.whole_of(at).await
+            && let Some(got) =
+                served(at, o, all.len() as u64, |r| Some(all.slice(r.start as usize..r.end as usize)))?
+        {
+            return Ok(got);
         }
-        if let (false, Some((cache, size))) = (conditional, self.held(at))
+        if let (false, Some((cache, size))) = (cond, self.held(at))
             && let Some(got) = served(at, o, size, |r| cache.read(&whole(at), r))?
         {
             return Ok(got);
         }
         self.remote.get_opts(at, options).await
     }
-
     async fn get_ranges(&self, at: &Path, ranges: &[Range<u64>]) -> object_store::Result<Vec<Bytes>> {
         if let Some(all) = self.whole_of(at).await
             && ranges.iter().all(|r| r.end <= all.len() as u64)
         {
             return Ok(ranges.iter().map(|r| all.slice(r.start as usize..r.end as usize)).collect());
         }
-        if let Some((cache, _)) = self.held(at) {
-            let got: Option<Vec<Bytes>> = ranges.iter().map(|r| cache.read(&whole(at), r.clone())).collect();
-            if let Some(got) = got {
-                return Ok(got);
-            }
+        if let Some((cache, _)) = self.held(at)
+            && let Some(got) = ranges.iter().map(|r| cache.read(&whole(at), r.clone())).collect()
+        {
+            return Ok(got);
         }
         self.remote.get_ranges(at, ranges).await
     }
-
     fn delete_stream(
         &self,
         paths: BoxStream<'static, object_store::Result<Path>>,
@@ -314,15 +282,12 @@ impl ObjectStore for Local {
         });
         self.remote.delete_stream(dropped.boxed())
     }
-
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         self.remote.list(prefix)
     }
-
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
         self.remote.list_with_delimiter(prefix).await
     }
-
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> object_store::Result<()> {
         self.remote.copy_opts(from, to, options).await
     }

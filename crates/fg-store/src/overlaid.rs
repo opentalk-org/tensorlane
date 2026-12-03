@@ -1,5 +1,4 @@
-//! The partitions of an `OverlayTable` scan: a fragment's data rows with each computed column
-//! overlaid from the newest cell per offset, and fragments merged in `_pos` order.
+//! `OverlayTable` partitions: fragment data overlaid with computed cell runs and `_pos`-ordered merging.
 
 use crate::cellrun_io;
 use crate::objstore::Store;
@@ -9,24 +8,19 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, SchemaRef};
 use datafusion::arrow::row::{Row, RowConverter, Rows, SortField};
-use datafusion::error::DataFusionError::{self, External};
-use datafusion::error::Result as DfResult;
+use datafusion::error::{DataFusionError, DataFusionError::External, Result as DfResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::streaming::PartitionStream;
+use datafusion::physical_plan::{stream::RecordBatchStreamAdapter, streaming::PartitionStream};
 use fg_model::formats::CellRun;
 use fg_model::ids::{FileId, RowAddr};
 use fg_model::record::File;
 use fg_model::{Error, Result};
-use futures::future::try_join_all;
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, future::try_join_all, stream, stream::BoxStream};
 use lance::Dataset;
 use lance::deps::datafusion;
 use lance::table::format::Fragment;
 use std::sync::Arc;
 
-/// One fragment's rows, overlaid.
 #[derive(Clone, Debug)]
 pub(crate) struct Part {
     pub(crate) store: Store,
@@ -38,13 +32,10 @@ pub(crate) struct Part {
     pub(crate) job: Option<String>,
     pub(crate) projection: Vec<usize>,
     pub(crate) schema: SchemaRef,
-    /// `_rowaddr` comes last.
     pub(crate) addr: bool,
-    /// The offsets read, all when `None`.
     pub(crate) rows: Option<Vec<u32>>,
 }
 
-/// A computed column's cells on one fragment: its runs and the newest entry per offset.
 pub(crate) struct Cells {
     runs: Vec<Arc<CellRun>>,
     newest: Vec<(u32, usize, usize)>,
@@ -62,22 +53,28 @@ impl Part {
         Ok(Cells { runs, newest })
     }
 
-    /// The data columns of the projection with `_rowaddr` last.
     async fn data(&self) -> Result<Batches> {
-        // By name: a stored column a recipe shadows is not in the overlay (`OverlayTable::new`).
-        let data = self.projection.iter().enumerate().filter(|(_, i)| **i < self.data);
-        let data: Vec<String> = data.map(|(j, _)| self.schema.field(j).name().clone()).collect();
+        let data: Vec<String> = self
+            .projection
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| **i < self.data)
+            .map(|(j, _)| self.schema.field(j).name().clone())
+            .collect();
         let Some(rows) = &self.rows else {
             let mut scan = self.ds.scan();
             let scan =
                 scan.with_fragments(vec![self.fragment.clone()]).project(&data).map_err(lance_error)?;
             let rows = scan.with_row_address().try_into_stream().await.map_err(lance_error)?;
-            return Ok(rows.map_err(|e| DataFusionError::External(Box::new(e))).boxed());
+            return Ok(rows.map_err(|e| External(Box::new(e))).boxed());
         };
         let addrs: Vec<u64> =
             rows.iter().map(|o| u64::from(RowAddr::new(FileId(self.fragment.id), *o))).collect();
-        let projection = self.ds.schema().project(&data).map_err(lance_error)?;
-        let taken = self.ds.take_rows(&addrs, projection).await.map_err(lance_error)?;
+        let taken = self
+            .ds
+            .take_rows(&addrs, self.ds.schema().project(&data).map_err(lance_error)?)
+            .await
+            .map_err(lance_error)?;
         let mut columns: Vec<(String, ArrayRef)> =
             taken.schema().fields().iter().map(|f| f.name().clone()).zip(taken.columns().to_vec()).collect();
         columns.push((ADDR.into(), Arc::new(UInt64Array::from(addrs))));
@@ -85,17 +82,16 @@ impl Part {
         Ok(stream::once(async { Ok(batch) }).boxed())
     }
 
-    /// Reads every computed column's runs and the data in parallel.
     pub(crate) async fn stream(&self) -> Result<Batches> {
         let job_at = self.data + self.recipes.len();
-        let computed = self.projection.iter().copied().filter(|i| (self.data..job_at).contains(i));
-        let computed: Vec<usize> = computed.collect();
+        let computed: Vec<usize> =
+            self.projection.iter().copied().filter(|i| (self.data..job_at).contains(i)).collect();
         let cells = computed.iter().map(|&i| async move {
             Ok::<_, Error>((i, Arc::new(self.cells(&self.recipes[i - self.data]).await?)))
         });
         let (cells, rows) = futures::try_join!(try_join_all(cells), self.data())?;
-        let (schema, projection, with_addr) = (self.schema.clone(), self.projection.clone(), self.addr);
-        let job = self.job.clone();
+        let (schema, projection, with_addr, job) =
+            (self.schema.clone(), self.projection.clone(), self.addr, self.job.clone());
         Ok(rows
             .map(move |b| {
                 let b = b?;
@@ -111,7 +107,6 @@ impl Part {
                     });
                 }
                 columns.extend(with_addr.then(|| Arc::new(addr.clone()) as ArrayRef));
-                // `count(*)` projects no column, so batches carry their row count.
                 let counted = RecordBatchOptions::new().with_row_count(Some(b.num_rows()));
                 Ok(RecordBatch::try_new_with_options(schema.clone(), columns, &counted)?)
             })
@@ -119,29 +114,23 @@ impl Part {
     }
 }
 
-/// The column of `c` at the rows `addr`; rows without a successful cell are null.
 fn column(c: &Cells, addr: &UInt64Array, ty: &DataType) -> DfResult<ArrayRef> {
     let null = new_null_array(ty, 1);
     let mut sources: Vec<&dyn Array> = vec![null.as_ref()];
     sources.extend(c.runs.iter().map(|r| r.values.as_ref()));
     let pick = |a: u64| {
         let o = a as u32;
-        let i = c.newest.binary_search_by_key(&o, |e| e.0).ok()?;
-        let (_, run, entry) = c.newest[i];
-        let r = &c.runs[run];
-        r.failed.binary_search(&o).is_err().then_some((run + 1, entry))
+        let (_, run, entry) = c.newest[c.newest.binary_search_by_key(&o, |e| e.0).ok()?];
+        c.runs[run].failed.binary_search(&o).is_err().then_some((run + 1, entry))
     };
     let indices: Vec<(usize, usize)> = addr.values().iter().map(|a| pick(*a).unwrap_or((0, 0))).collect();
-    crate::schema::interleave("", &sources, &indices, Some(ty))
-        .map_err(|e| DataFusionError::External(Box::new(e)))
+    crate::schema::interleave("", &sources, &indices, Some(ty)).map_err(|e| External(Box::new(e)))
 }
 
 fn lance_error(e: lance::Error) -> Error {
     Error::Failed(format!("scan: {e}"))
 }
 
-/// One partition: a fragment, or with `_pos` (column `.1`) all merged in order, each step a slice of
-/// the smallest head up to the next head's first `_pos`, so ordered fragments pass whole.
 #[derive(Clone, Debug)]
 pub(crate) struct Merged(pub(crate) Vec<Part>, pub(crate) Option<usize>);
 
@@ -151,7 +140,6 @@ impl PartitionStream for Merged {
     fn schema(&self) -> &SchemaRef {
         &self.0[0].schema
     }
-
     fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
         let (parts, pos) = (self.0.clone(), self.1);
         let ty = pos.map_or(DataType::Null, |p| self.0[0].schema.field(p).data_type().clone());
@@ -168,7 +156,6 @@ impl PartitionStream for Merged {
     }
 }
 
-/// The smallest head's rows up to the next head's first `_pos`, after filling the empty heads.
 async fn next(
     heads: &mut Vec<Head>,
     keys: &RowConverter,
@@ -200,8 +187,6 @@ async fn next(
     Ok(Some(out))
 }
 
-/// The `columns` and `_rowaddr` of uncommitted appended fragment `f` (`Notice::accepted`), typed as the
-/// table types them (missing columns null), as `tables::fragment_rows` reads it once committed.
 pub async fn accepted(
     store: &Store,
     (t, f, size): (fg_model::ids::TableId, FileId, u64),
@@ -210,7 +195,7 @@ pub async fn accepted(
 ) -> Result<RecordBatch> {
     let path = crate::tables::file_path(store, t, &format!("f{}", f.0));
     if size <= 1 << 20 {
-        store.local.read_whole(&path); // one GET, as `local::read_small` reads committed fragments
+        store.local.read_whole(&path);
     }
     let rows = crate::lancefile::read_file(store, &path, size, lance_io::ReadBatchParams::RangeFull).await?;
     let table = crate::overlay::addressed_provider(store, t, at.0, at.1, at.2).await?.schema();

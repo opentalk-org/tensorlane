@@ -1,55 +1,48 @@
-//! A 1→N op's parents: which run again and which keep their children.
-//!
-//! `Reuse` keeps what earlier runs expanded (core-model §5 "Children"). An input fragment whose
-//! every parent was expanded under an accepted recipe (this op's or a kept one, as read) is skipped, but
-//! for `refresh=` parents; it is recorded by `coverage(input, fragment, <Rows name>)` with
-//! `files_read = v<Lance version>` (`Part::expanded`). Before the feed opens (`diffed`), the
-//! children of parents deleted since are found (`version_diff`) and a fragment whose read columns
-//! moved since (an edit that kept its id) is uncovered; the feed then never opens a skipped fragment
-//! (`skips`), so a 1-row edit reads O(change). A parent that runs again first voids the children
-//! committed before it, found by one forward scan of the output.
+//! 1→N parent reuse (`coverage` + `version_diff`), cell `Writer`, and 1→N `_id` `Probe`.
 
-use crate::cell::{ADDR, Computed};
+use crate::cell::ADDR;
 use crate::engine::Sink;
 use crate::expand::Spec;
-use arrow_array::cast::AsArray;
-use arrow_array::types::UInt64Type;
-use arrow_array::{RecordBatch, UInt32Array};
+pub(crate) use crate::records::{Flushed, Writer, sorted};
+use crate::stamp::{self, Head};
+pub(crate) use crate::writer::Probe;
+use arrow_array::{Array, RecordBatch, UInt32Array, cast::AsArray, types::UInt64Type};
 use fg_logic::keys;
-use fg_model::formats::CellRun;
+use fg_model::formats::Row;
 use fg_model::ids::{FileId, Key, Pos, PosRange, TableId};
 use fg_model::lease::Lease;
 use fg_model::part::Expanded;
 use fg_model::{Error, Result};
-use fg_store::cellrun_io::{CellWriter, Ref};
 use fg_store::objstore::Store;
-use futures::StreamExt;
-use futures::stream::BoxStream;
-use lance::deps::datafusion::arrow::compute::take;
+use futures::{StreamExt, stream::BoxStream};
+use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// Which parents a refresh calls again.
 enum Refresh {
     None,
     All,
     Ids(BTreeSet<String>),
 }
 
-/// What a 1→N lease reuses of earlier runs, and what it expanded whole.
+#[derive(Clone)]
+pub(crate) enum Action {
+    Skip,
+    Run(bool),
+}
+
 pub(crate) struct Reuse {
-    /// Input fragments expanded before: the Lance version then, and whether under an accepted recipe.
-    covered: BTreeMap<FileId, (u64, bool)>,
-    /// The input columns its calls read.
+    covered: BTreeMap<FileId, (u64, u64, bool)>,
     reads: BTreeSet<String>,
     refresh: Refresh,
-    /// The input's Lance version at the lease, and the recipe this lease expands under.
+    rank: Option<i64>,
+    sampled: bool,
     version: Option<u64>,
     recipe: Key,
     seen: BTreeSet<FileId>,
     pub(crate) failed: bool,
-    /// The child ranges of parents deleted since their fragment was expanded, until voided.
+    failed_cells: BTreeSet<u64>,
+    live_cols: BTreeSet<String>,
     voids: Vec<PosRange>,
-    /// Committed output rows this lease voided.
     pub(crate) gone: BTreeSet<u64>,
     stale: Option<Stale>,
 }
@@ -58,16 +51,36 @@ impl Reuse {
     pub(crate) fn of(lease: &Lease, spec: &Spec) -> Reuse {
         let op = spec.op.op_key;
         let kept = lease.state.keeps.iter().filter(|k| k.0 == op).flat_map(|k| k.1.iter().copied());
-        let binding = fg_logic::keys::binding(spec.params.iter().map(|p| &p.1));
+        let binding = keys::binding(spec.params.iter().map(|p| &p.1));
         let read = keys::read_recipes(spec.params.iter().map(|p| &p.1), spec.over, &lease.state.recipes);
         let streams = [&spec.streams[..], &read[..]].concat();
         let recipe = |k: Key| keys::recipe_at(keys::recipe_key(&k, &spec.constants, &binding), &streams);
         let accepted: BTreeSet<Key> = std::iter::once(op).chain(kept).map(recipe).collect();
         let mine =
             lease.state.coverage.iter().filter(|c| c.table_id == spec.over && c.column_name == spec.name);
-        let at = |c: &fg_model::record::Coverage| c.files_read.strip_prefix('v').and_then(|v| v.parse().ok());
-        let covered =
-            mine.filter_map(|c| Some((c.fragment, (at(c)?, accepted.contains(&c.recipe))))).collect();
+        let at = |c: &fg_model::record::Coverage| -> Option<(u64, u64)> {
+            let s = c.files_read.strip_prefix('v')?;
+            let (l, v) = s.split_once(':').map_or((s, None), |(l, v)| (l, Some(v)));
+            Some((l.parse().ok()?, v.and_then(|v| v.parse().ok()).unwrap_or(u64::MAX)))
+        };
+        let mut covered: BTreeMap<FileId, (u64, u64, bool)> = mine
+            .filter_map(|c| {
+                let (l, v) = at(c)?;
+                Some((c.fragment, (l, v, accepted.contains(&c.recipe))))
+            })
+            .collect();
+        let mut leaves = vec![];
+        stamp::leaves(&spec.params, &mut leaves);
+        let reads: BTreeSet<String> = leaves.into_iter().map(|l| l.0.to_owned()).collect();
+        let live_over = lease.inputs.iter().any(|i| i.table == spec.over);
+        let read_ops = crate::stages::transitive_ops(spec.over, &reads, &lease.state.recipes);
+        if live_over
+            || read_ops
+                .iter()
+                .any(|k| lease.options.refresh.contains(k) || lease.options.slice.iter().any(|s| s.0 == *k))
+        {
+            covered.clear();
+        }
         let slice: BTreeSet<String> =
             lease.options.slice.iter().filter(|s| s.0 == op).flat_map(|s| s.1.iter().cloned()).collect();
         let refresh = match (slice.is_empty(), lease.options.refresh.contains(&op)) {
@@ -76,23 +89,51 @@ impl Reuse {
             (true, false) => Refresh::None,
         };
         let version = lease.lance.iter().find(|l| l.0 == spec.over).map(|l| l.1);
-        let (seen, gone, recipe) = (BTreeSet::new(), BTreeSet::new(), recipe(op));
-        let mut leaves = vec![];
-        crate::stamp::leaves(&spec.params, &mut leaves);
-        let reads = leaves.into_iter().map(|l| l.0.to_owned()).collect();
-        let (failed, voids, stale) = (false, vec![], None);
-        Reuse { covered, reads, refresh, version, recipe, seen, failed, voids, gone, stale }
+        let sampled = lease.options.limit.is_some();
+        let (seen, failed, failed_cells, live_cols, voids, gone, stale) =
+            (BTreeSet::new(), sampled, BTreeSet::new(), BTreeSet::new(), vec![], BTreeSet::new(), None);
+        Reuse {
+            covered,
+            reads,
+            refresh,
+            rank: spec.rank,
+            sampled,
+            version,
+            recipe: recipe(op),
+            seen,
+            failed,
+            failed_cells,
+            live_cols,
+            voids,
+            gone,
+            stale,
+        }
     }
 
-    /// Reads the input's diff since each expansion, before the feed opens: the children of parents
-    /// deleted since go to `deleted`, a fragment whose read columns moved is uncovered, and the
-    /// live fragments still covered count as expanded by this lease without being read.
+    pub(crate) fn live_cols(mut self, lease: &Lease, spec: &Spec, g: &fg_logic::ir::GraphSpec) -> Reuse {
+        if lease.inputs.iter().any(|i| i.table == spec.over)
+            && let Some(t) = lease.heads.iter().find(|h| h.1 == spec.over).map(|h| h.0.as_str())
+        {
+            self.live_cols = g
+                .nodes
+                .keys()
+                .filter_map(|n| match n {
+                    fg_logic::ir::Name::Column { table, column } if table == t => Some(column.clone()),
+                    _ => None,
+                })
+                .collect();
+        }
+        self
+    }
+
     pub(crate) async fn diffed(mut self, store: &Store, lease: &Lease, spec: &Spec) -> Result<Reuse> {
         let Some(now) = self.version else { return Ok(self) };
-        let live = |f: &FileId| {
-            let files = lease.state.files.iter().filter(|l| l.table_id == spec.over && l.retired.is_none());
-            files.filter(|l| l.id == l.fragment).any(|l| l.id == *f)
-        };
+        let live =
+            |f: &FileId| {
+                lease.state.files.iter().any(|l| {
+                    l.table_id == spec.over && l.retired.is_none() && l.id == l.fragment && l.id == *f
+                })
+            };
         let olds: BTreeSet<u64> = self.covered.values().map(|c| c.0).filter(|v| *v < now).collect();
         for old in olds {
             let diff = fg_store::tables::version_diff(store, spec.over, old, now).await?;
@@ -101,19 +142,30 @@ impl Reuse {
             self.voids.extend(gone.map(|d| PosRange::children(under(spec.rank, d.1))));
             self.moved(old, &diff.moved);
         }
-        self.covered.retain(|f, _| live(f)); // after the diffs: a retired fragment's parents are deleted
+        self.covered.retain(|f, _| live(f));
+        let cols = crate::stages::transitive_cols(spec.over, &self.reads, &lease.state.recipes);
+        for f in lease.state.files.iter().filter(|f| f.table_id == spec.over && f.retired.is_none()) {
+            if f.column_name.as_deref().is_some_and(|c| cols.contains(c))
+                && self.covered.get(&f.fragment).is_some_and(|c| f.version > c.1)
+            {
+                self.covered.remove(&f.fragment);
+            }
+        }
+        let static_reads: BTreeSet<String> = self.reads.difference(&self.live_cols).cloned().collect();
+        self.failed_cells = if static_reads.is_empty() {
+            BTreeSet::new()
+        } else {
+            crate::flight::failed_cells(store, lease, spec.over, Some(&static_reads)).await?
+        };
         self.seen = self.skips();
         Ok(self)
     }
 
-    /// The input fragments it keeps whole without a row read: covered under an accepted recipe and
-    /// not refreshed.
     pub(crate) fn skips(&self) -> BTreeSet<FileId> {
         let none = matches!(self.refresh, Refresh::None);
-        self.covered.iter().filter(|c| none && c.1.1).map(|c| *c.0).collect()
+        self.covered.iter().filter(|c| none && c.1.2).map(|c| *c.0).collect()
     }
 
-    /// Whether parent `id` of input fragment `file` keeps its children without a call.
     pub(crate) fn skip(&mut self, file: FileId, id: &str) -> bool {
         self.seen.insert(file);
         let again = match &self.refresh {
@@ -121,15 +173,72 @@ impl Reuse {
             Refresh::All => true,
             Refresh::Ids(ids) => ids.contains(id),
         };
-        !again && self.covered.get(&file).is_some_and(|c| c.1)
+        !again && self.covered.get(&file).is_some_and(|c| c.2)
     }
 
-    /// Once (`Expand::sweep`): the child ranges of parents deleted since their fragment was expanded.
+    pub(crate) fn select(
+        &mut self,
+        spec: &Spec,
+        file: FileId,
+        batch: &RecordBatch,
+        vet: &[PosRange],
+    ) -> Result<Vec<(usize, Head)>> {
+        let (ids, positions) = Head::places(spec, batch)?;
+        let addrs = batch
+            .column_by_name(ADDR)
+            .ok_or_else(|| Error::Invalid("rows without address".into()))?
+            .as_primitive::<UInt64Type>();
+        let live_fail = batch.column_by_name("__fg_failed").and_then(|c| c.as_string_opt::<i32>());
+        let mut keep = Vec::with_capacity(batch.num_rows());
+        for r in 0..batch.num_rows() {
+            let bad = self.failed_cells.contains(&addrs.value(r))
+                || live_fail
+                    .and_then(|c| c.is_valid(r).then(|| c.value(r)))
+                    .is_some_and(|s| s.split(',').any(|col| self.reads.contains(col)));
+            if bad {
+                self.failed = true;
+                self.voids.push(PosRange::children(positions[r].clone()));
+            } else if vet.iter().any(|rg| rg.contains(&positions[r])) || !self.skip(file, &ids[r]) {
+                keep.push(r);
+            }
+        }
+        if keep.is_empty() {
+            return Ok(vec![]);
+        }
+        let target = if keep.len() == batch.num_rows() {
+            batch.clone()
+        } else {
+            take_record_batch(batch, &UInt32Array::from_iter_values(keep.iter().map(|&r| r as u32)))?
+        };
+        let calls = stamp::cell_keys(
+            &spec.op.op_key,
+            &spec.constants,
+            (&spec.params, &spec.streams),
+            &target,
+            &stamp::Known::new(),
+        )?;
+        Ok(keep
+            .into_iter()
+            .enumerate()
+            .map(|(k, r)| {
+                let a = addrs.value(r);
+                (
+                    r,
+                    Head {
+                        id: ids[r].clone(),
+                        pos: positions[r].clone(),
+                        call: calls[k],
+                        at: Row { file: FileId(a >> 32), row: a as u32 },
+                    },
+                )
+            })
+            .collect())
+    }
+
     pub(crate) fn deleted(&mut self) -> Vec<PosRange> {
         std::mem::take(&mut self.voids)
     }
 
-    /// Uncovers the fragments expanded at `old` whose read columns are among `moved`.
     pub(crate) fn moved(&mut self, old: u64, moved: &[(FileId, String)]) {
         for (f, _) in moved.iter().filter(|m| self.reads.contains(&m.1)) {
             if self.covered.get(f).is_some_and(|c| c.0 == old) {
@@ -138,52 +247,131 @@ impl Reuse {
         }
     }
 
-    /// Voids the children that `output` (the lease's table at its start) holds under `parent`,
-    /// which runs again; returns whether there were any. Parents come in `_pos` order, so one
-    /// forward scan serves the lease.
-    pub(crate) async fn stale(
+    async fn open_stale(&mut self, sink: &Sink, (t, v): (TableId, u64), start: Option<&Pos>) -> Result<()> {
+        if self.stale.is_none() {
+            let cols = &[ADDR, "_pos", "__fg_h"];
+            let rows = fg_store::tables::scan_after(&sink.store, t, v, start, cols).await?;
+            self.stale = Some(Stale { rows, held: VecDeque::new() });
+        }
+        Ok(())
+    }
+
+    async fn fill_stale(&mut self) -> Result<bool> {
+        let Some(s) = self.stale.as_mut() else { return Ok(false) };
+        let Some(batch) = s.rows.next().await else { return Ok(false) };
+        let b = batch?;
+        let bad = || Error::Invalid("a scan without _rowaddr or _pos".into());
+        let (addrs, pos) = b.column_by_name(ADDR).zip(b.column_by_name("_pos")).ok_or_else(bad)?;
+        let h = b.column_by_name("__fg_h").and_then(|c| c.as_fixed_size_binary_opt());
+        for (i, (&a, p)) in addrs
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .zip(Pos::from_arrow(pos.as_list::<i32>())?)
+            .enumerate()
+        {
+            let stamp = h.and_then(|h| h.is_valid(i).then(|| h.value(i).try_into().ok()).flatten());
+            s.held.push_back((a, p, stamp));
+        }
+        Ok(true)
+    }
+
+    pub(crate) async fn check_parents(
         &mut self,
         sink: &mut Sink,
         output: Option<(TableId, u64)>,
-        parent: &Pos,
-    ) -> Result<bool> {
-        let Some((t, v)) = output else { return Ok(false) };
-        let range = PosRange::children(parent.clone());
-        if self.stale.is_none() {
-            let rows =
-                fg_store::tables::scan_after(&sink.store, t, v, Some(&range.lo), &[ADDR, "_pos"]).await?;
-            self.stale = Some(Stale { rows, held: VecDeque::new() });
+        parents: &[(Pos, Key)],
+    ) -> Result<Vec<Action>> {
+        if parents.is_empty() {
+            return Ok(vec![]);
         }
-        let stale = self.stale.as_mut().expect("opened");
-        let mut gone: BTreeMap<FileId, Vec<u32>> = BTreeMap::new();
-        loop {
-            while let Some((a, q)) = stale.held.front() {
-                if q >= &range.lo && !range.contains(q) {
+        if !self.covered.is_empty()
+            && !matches!(self.refresh, Refresh::None)
+            && let Some((t, _)) = output
+            && sink.own_lance.contains_key(&t)
+        {
+            let ranges: Vec<PosRange> = parents.iter().map(|(p, _)| PosRange::children(p.clone())).collect();
+            let gone = &mut self.gone;
+            let hits = crate::drivers::void_stored_hits(sink, output, &ranges, |a| gone.insert(a)).await?;
+            return Ok(hits.into_iter().map(Action::Run).collect());
+        }
+        let Some(out_tv) = output else { return Ok(vec![Action::Run(false); parents.len()]) };
+        let full_scan = self.covered.is_empty() && !self.sampled;
+        let start = if full_scan {
+            self.rank.map(|r| Pos(vec![r]))
+        } else {
+            Some(PosRange::children(parents[0].0.clone()).lo)
+        };
+        self.open_stale(sink, out_tv, start.as_ref()).await?;
+        let (mut actions, mut gone) =
+            (Vec::with_capacity(parents.len()), BTreeMap::<FileId, Vec<u32>>::new());
+        let in_rank = |q: &Pos, r: Option<i64>| r.is_none_or(|k| q.0.first() == Some(&k));
+        for (p, call) in parents {
+            let range = PosRange::children(p.clone());
+            let mut matched = vec![];
+            loop {
+                while let Some((_, q, _)) = self.stale.as_ref().and_then(|s| s.held.front()) {
+                    if q >= &range.lo && !range.contains(q) {
+                        break;
+                    }
+                    let (a, q, h) = self.stale.as_mut().unwrap().held.pop_front().unwrap();
+                    if range.contains(&q) {
+                        matched.push((a, q, h));
+                    } else if full_scan && in_rank(&q, self.rank) && self.gone.insert(a) {
+                        gone.entry(FileId(a >> 32)).or_default().push(a as u32);
+                        self.voids.push(PosRange { hi: q.successor(), lo: q });
+                    }
+                }
+                if self.stale.as_ref().is_some_and(|s| !s.held.is_empty()) || !self.fill_stale().await? {
                     break;
                 }
-                if range.contains(q) && self.gone.insert(*a) {
-                    gone.entry(FileId(a >> 32)).or_default().push(*a as u32);
+            }
+            let want = matches!(self.refresh, Refresh::None).then(|| keys::child_stamp(call, 0).0);
+            if !matched.is_empty() && want.is_some_and(|w| matched[0].2 == Some(w)) {
+                actions.push(Action::Skip);
+            } else {
+                let mut any = false;
+                for (a, _, _) in matched {
+                    if self.gone.insert(a) {
+                        gone.entry(FileId(a >> 32)).or_default().push(a as u32);
+                        any = true;
+                    }
                 }
-                stale.held.pop_front();
+                actions.push(Action::Run(any));
             }
-            if !stale.held.is_empty() {
-                break;
-            }
-            let Some(batch) = stale.rows.next().await else { break };
-            let batch = batch?;
-            let bad = || Error::Invalid("a scan without _rowaddr or _pos".into());
-            let (addrs, pos) =
-                batch.column_by_name(ADDR).zip(batch.column_by_name("_pos")).ok_or_else(bad)?;
-            let pos = Pos::from_arrow(pos.as_list::<i32>())?;
-            stale.held.extend(addrs.as_primitive::<UInt64Type>().values().iter().copied().zip(pos));
         }
-        let any = !gone.is_empty();
-        gone.into_iter().for_each(|(f, offsets)| sink.void(f, offsets));
-        Ok(any)
+        gone.into_iter().for_each(|(f, offs)| sink.void(f, offs));
+        Ok(actions)
     }
 
-    /// What the lease expanded whole, unless a parent failed; at version 0 when its input had none
-    /// at the lease (made in the same job: the coordinator takes the job's last).
+    pub(crate) async fn drain_orphans(
+        &mut self,
+        sink: &mut Sink,
+        output: Option<(TableId, u64)>,
+    ) -> Result<()> {
+        let Some(out_tv) = output.filter(|_| self.covered.is_empty() && !self.sampled) else { return Ok(()) };
+        let start = self.rank.map(|r| Pos(vec![r]));
+        self.open_stale(sink, out_tv, start.as_ref()).await?;
+        let mut gone = BTreeMap::<FileId, Vec<u32>>::new();
+        loop {
+            while let Some((a, q, _)) = self.stale.as_mut().and_then(|s| s.held.pop_front()) {
+                if self.rank.is_some_and(|k| q.0.first().is_some_and(|&r| r > k)) {
+                    self.stale = None;
+                    break;
+                }
+                if self.rank.is_none_or(|k| q.0.first() == Some(&k)) && self.gone.insert(a) {
+                    gone.entry(FileId(a >> 32)).or_default().push(a as u32);
+                    self.voids.push(PosRange { hi: q.successor(), lo: q });
+                }
+            }
+            if !self.fill_stale().await? {
+                break;
+            }
+        }
+        gone.into_iter().for_each(|(f, offs)| sink.void(f, offs));
+        Ok(())
+    }
+
     pub(crate) fn expanded(&self, spec: &Spec) -> Option<Expanded> {
         let (table, name, op_key, recipe) = (spec.over, spec.name.clone(), spec.op.op_key, self.recipe);
         let fragments = self.seen.iter().copied().collect();
@@ -192,91 +380,13 @@ impl Reuse {
     }
 }
 
-/// `p` under `[rank]`, for a writer's rows.
 pub(crate) fn under(rank: Option<i64>, p: Pos) -> Pos {
     rank.map_or(p.clone(), |k| Pos([&[k][..], &p.0].concat()))
 }
 
-/// A forward scan of the output's committed `(row address, _pos)`.
 struct Stale {
     rows: BoxStream<'static, Result<RecordBatch>>,
-    held: VecDeque<(u64, Pos)>,
-}
-
-/// A `Writer`'s run, its hits as references by entry, and whether it completes its fragment.
-pub(crate) type Flushed = (CellRun, Vec<(usize, Ref)>, bool);
-
-/// A column's cell writer that also tracks which entries are hits.
-pub(crate) struct Writer {
-    cells: CellWriter,
-    /// Per fragment: entries pending, and the hits among them by entry.
-    refs: BTreeMap<FileId, (usize, Vec<(usize, Ref)>)>,
-    /// Per committed fragment of the lease's table: its rows without a successful cell yet.
-    left: BTreeMap<FileId, u64>,
-}
-
-impl Writer {
-    pub(crate) fn new(column: &str, op_key: Key, left: BTreeMap<FileId, u64>) -> Writer {
-        Writer { cells: CellWriter::new(column, op_key), refs: BTreeMap::new(), left }
-    }
-
-    /// The runs of the round: one per fragment with buffered cells.
-    pub(crate) fn round(&mut self) -> Result<Vec<Flushed>> {
-        Ok(self.cells.round()?.into_iter().map(|r| self.flushed(r)).collect())
-    }
-
-    /// `run` with its hits; whole once every row of its fragment has a successful cell.
-    fn flushed(&mut self, run: CellRun) -> Flushed {
-        let (refs, whole) =
-            (self.refs.remove(&run.fragment).unwrap_or_default().1, self.left.get(&run.fragment));
-        (run, refs, whole == Some(&0))
-    }
-
-    /// Pushes the cells of `c`, one run per fragment: each at its row's address. Returns the runs
-    /// that reached 32 MiB.
-    pub(crate) fn push(&mut self, c: &Computed) -> Result<Vec<Flushed>> {
-        let w = self;
-        let addrs = c.batch.column_by_name(ADDR).expect("computed rows have addresses");
-        let addrs = addrs.as_primitive::<UInt64Type>();
-        let values = c.batch.column_by_name(&c.column).expect("the stage's column is set");
-        let field = c.batch.schema().field_with_name(&c.column).map(|f| f.metadata().clone());
-        w.cells.value_meta = field.expect("the stage's column is set");
-        let mut flushed = vec![];
-        for cells in c.cells.chunk_by(|a, b| addrs.value(a.0) >> 32 == addrs.value(b.0) >> 32) {
-            let fragment = FileId(addrs.value(cells[0].0) >> 32);
-            let offsets: Vec<u32> = cells.iter().map(|c| addrs.value(c.0) as u32).collect();
-            let keys: Vec<Key> = cells.iter().map(|c| c.1).collect();
-            let failed: Vec<u32> = cells.iter().filter(|c| c.2).map(|c| addrs.value(c.0) as u32).collect();
-            let picked = crate::cell::rows(&cells.iter().map(|c| c.0).collect::<Vec<_>>());
-            w.left.entry(fragment).and_modify(|n| *n = n.saturating_sub((cells.len() - failed.len()) as u64));
-            let (pending, refs) = w.refs.entry(fragment).or_default();
-            refs.extend(cells.iter().enumerate().filter_map(|(e, c)| Some((*pending + e, c.3?))));
-            *pending += cells.len();
-            let run = w.cells.push(fragment, &offsets, &keys, &failed, take(values, &picked, None)?)?;
-            flushed.extend(run.map(|r| w.flushed(r)));
-        }
-        Ok(flushed)
-    }
-}
-
-/// A cell run with its entries in offset order (slices of a fragment release in any order), and
-/// its hits (`(entry, ref)`) renumbered to match.
-pub(crate) fn sorted((mut run, mut refs, whole): Flushed) -> Result<Flushed> {
-    if run.offsets.is_sorted() {
-        return Ok((run, refs, whole));
-    }
-    let mut order: Vec<usize> = (0..run.offsets.len()).collect();
-    order.sort_by_key(|i| run.offsets[*i]);
-    let mut at = vec![0; order.len()];
-    order.iter().enumerate().for_each(|(new, old)| at[*old] = new);
-    let picked = UInt32Array::from_iter_values(order.iter().map(|i| *i as u32));
-    run.values = lance::deps::datafusion::arrow::compute::take(&run.values, &picked, None)?;
-    run.offsets = order.iter().map(|i| run.offsets[*i]).collect();
-    run.keys = order.iter().map(|i| run.keys[*i]).collect();
-    run.failed.sort();
-    refs.iter_mut().for_each(|r| r.0 = at[r.0]);
-    refs.sort_by_key(|r| r.0);
-    Ok((run, refs, whole))
+    held: VecDeque<(u64, Pos, Option<[u8; 16]>)>,
 }
 
 #[cfg(test)]

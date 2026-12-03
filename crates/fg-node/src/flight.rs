@@ -1,8 +1,4 @@
-//! Work in flight (core-model §5 "Attempts"): calls over rows attempted, split and retried
-//! (`attempt`), the rows a worker gave up after a slow row going to calls of their own
-//! (`Running`), and slices released in arrival order (`Ordered`).
-//!
-//! See `batcher` for packing and the attempt rules.
+//! In-flight call attempts, slow-row handoff (`Running`), and ordered release (`Ordered`).
 
 use crate::batcher::{Failure, Fault, Limit, Policy};
 use fg_model::{Error, Result};
@@ -14,23 +10,12 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 
-/// What a call over some rows gave.
 pub(crate) type Called<T> = Vec<(Vec<usize>, Result<T, Failure>)>;
-
-/// What a call over some rows gave: its value and the rows (by index in the call) whose code raised.
 pub(crate) type Answer<T> = Result<(T, Vec<(usize, Fault)>), Fault>;
-
-/// A call over some rows; with a `Running`, the call claims each row as the worker reports it
-/// and gives back only the rows still its own (`Running::end`).
 pub(crate) type Attempt<'a, T> =
     dyn Fn(Vec<usize>, Option<Arc<Running>>) -> BoxFuture<'a, Answer<T>> + Sync + 'a;
-
-/// Hears a call's rows, their last outcome and the rows (by index) whose value raised.
 pub(crate) type Done<'a, T> = dyn Fn(&[usize], &Result<T, Failure>, &[usize]) + Sync + 'a;
 
-/// How a stage's calls are attempted: `call` under `limit` per `policy`; `done` hears each row's
-/// last outcome as soon as it is known (with the rows of a value that raised, which go again);
-/// with `handoff`, a call of several rows hands the rows its worker gave up to calls of their own.
 pub(crate) struct Tries<'a, T> {
     pub(crate) policy: &'a Policy,
     pub(crate) limit: &'a Limit,
@@ -39,40 +24,42 @@ pub(crate) struct Tries<'a, T> {
     pub(crate) handoff: bool,
 }
 
-/// Runs `call` over each group of rows, splitting and retrying per `Tries`.
 pub(crate) async fn attempt<'a, T: Send + 'a>(groups: Vec<Vec<usize>>, t: &'a Tries<'a, T>) -> Called<T> {
-    let runs = groups.into_iter().map(|rows| one(rows, 0, t));
-    futures::future::join_all(runs).await.into_iter().flatten().collect()
+    futures::future::join_all(groups.into_iter().map(|rows| one(rows, 0, t)))
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 fn one<'a, T: Send + 'a>(rows: Vec<usize>, tried: u32, t: &'a Tries<'a, T>) -> BoxFuture<'a, Called<T>> {
     Box::pin(async move {
-        let run = t.handoff.then(|| Arc::new(Running::new(rows.len()))); // a queued call may give all up
+        let run = t.handoff.then(|| Arc::new(Running::new(rows.len())));
         let called = async {
             let permit = t.limit.acquire().await;
             let got = (t.call)(rows.clone(), run.clone()).await;
             drop(permit);
             if let Some(r) = &run {
-                r.end(); // also when the call failed to start
+                r.end();
             }
             got
         };
         let handed = async {
             let Some(r) = &run else { return vec![] };
-            let alone =
-                rows[r.handed().await].iter().map(|&row| one(vec![row], tried, t)).collect::<Vec<_>>();
+            let range = r.handed().await;
+            if range.start == 0 && !range.is_empty() {
+                t.limit.wait_done().await;
+            }
+            let alone: Vec<_> = rows[range].iter().map(|&row| one(vec![row], tried, t)).collect();
             futures::future::join_all(alone).await.into_iter().flatten().collect()
         };
         let (got, handed) = tokio::join!(called, handed);
         let rows = run.map_or(rows.clone(), |r| rows[..r.end()].to_vec());
         let mut out = outcome(rows, tried, got, t).await;
-        out.extend(handed);
-        out
+        (out.extend(handed), out).1
     })
 }
 
-/// What became of a call over `rows`: its value, its rows that raised going again, or the rows
-/// going again after the call failed.
 async fn outcome<'a, T: Send + 'a>(
     rows: Vec<usize>,
     tried: u32,
@@ -85,7 +72,6 @@ async fn outcome<'a, T: Send + 'a>(
             t.limit.success();
             let entry = (rows, Ok(value));
             (t.done)(&entry.0, &entry.1, &bad.iter().map(|b| b.0).collect::<Vec<_>>());
-            // Rows that raised go again together; their entries come later, so they win.
             let bad = bad.into_iter().map(|(i, f)| (entry.0[i], f)).collect();
             let shared = entry.0.len() > 1;
             return std::iter::once(entry).chain(again(bad, tried, shared, t).await).collect();
@@ -93,12 +79,10 @@ async fn outcome<'a, T: Send + 'a>(
         Err(fault) => fault,
     };
     if rows.len() > 1 && fault.timed_out() {
-        t.limit.restart(); // halves would each wait out a timeout: rows go alone
+        t.limit.restart();
         let alone = rows.into_iter().map(|r| one(vec![r], tried, t));
         return futures::future::join_all(alone).await.into_iter().flatten().collect();
     }
-    // An OOM halves, as does any failure of a `Batch` call; a row op's rows raise on their own,
-    // so its call failing as a whole fails them all alike: they go again together.
     let oom = matches!(fault, Fault::Oom(..));
     if rows.len() > 1 && (oom || !t.handoff) {
         if oom {
@@ -111,8 +95,6 @@ async fn outcome<'a, T: Send + 'a>(
     again(rows.into_iter().map(|r| (r, fault.clone())).collect(), tried, false, t).await
 }
 
-/// After `failed` rows failed: called again together while attempts remain. An OOM in a call of
-/// several rows (`shared`) may fit alone, so it costs no attempt; alone it is final.
 fn again<'a, T: Send + 'a>(
     failed: Vec<(usize, Fault)>,
     tried: u32,
@@ -133,18 +115,15 @@ fn again<'a, T: Send + 'a>(
             tokio::time::sleep(wait).await;
             return one(failed.into_iter().map(|f| f.0).collect(), tried, t).await;
         }
-        let entries = failed
+        let entries: Called<T> = failed
             .into_iter()
-            .map(|(row, fault)| (vec![row], Err(Failure { fault, attempts: tried.max(1) })));
-        let entries: Called<T> = entries.collect();
+            .map(|(row, fault)| (vec![row], Err(Failure { fault, attempts: tried.max(1) })))
+            .collect();
         entries.iter().for_each(|e| (t.done)(&e.0, &e.1, &[]));
         entries
     })
 }
 
-/// How many rows (parents) of a call are still its own (`live`), whether it ended, and the rows
-/// it handed to calls of their own. Only the worker knows which rows it started, so rows are
-/// handed only when it gave them up (`Msg::Gave`, after a slow row) or the call failed (`cut`).
 pub(crate) struct Running {
     state: std::sync::Mutex<(usize, bool, Range<usize>)>,
     moved: tokio::sync::Notify,
@@ -155,18 +134,14 @@ impl Running {
         Running { state: std::sync::Mutex::new((n, false, 0..0)), moved: tokio::sync::Notify::new() }
     }
 
-    /// Whether row `row` is still the call's.
     pub(crate) fn claim(&self, row: usize) -> bool {
         row < self.live()
     }
 
-    /// How many rows are still the call's.
     pub(crate) fn live(&self) -> usize {
         self.state.lock().unwrap().0
     }
 
-    /// The rows from `from` on leave the call (the worker gave them up, or the call failed while
-    /// row `from - 1` ran); how many stay its own.
     pub(crate) fn gave(&self, from: usize) -> usize {
         let mut s = self.state.lock().unwrap();
         if from < s.0 && !s.1 {
@@ -176,15 +151,11 @@ impl Running {
         s.0
     }
 
-    /// The call ended: how many rows were still its own.
     pub(crate) fn end(&self) -> usize {
         let mut s = self.state.lock().unwrap();
-        s.1 = true;
-        self.moved.notify_one();
-        s.0
+        (s.1 = true, self.moved.notify_one(), s.0).2
     }
 
-    /// The rows the call handed, once it handed them; none once it ended.
     pub(crate) async fn handed(&self) -> Range<usize> {
         loop {
             let moved = self.moved.notified();
@@ -197,21 +168,14 @@ impl Running {
     }
 }
 
-/// Work released in arrival order: tasks run concurrently, at most `n` at once, and each one's
-/// release step runs after the one before it released.
 pub(crate) struct Ordered {
-    /// `n` tasks working, and `AHEAD × n` not yet released.
     permits: (Arc<Semaphore>, Arc<Semaphore>),
     n: u32,
     tail: Option<oneshot::Receiver<()>>,
     tasks: VecDeque<JoinHandle<Result<()>>>,
 }
 
-/// Tasks not yet released, per task working: a slow task holds back the release, not the work,
-/// of this many behind it.
 const AHEAD: u32 = 8;
-
-/// A task's room to work (freed when its work ends) and to wait for its release.
 pub(crate) type Permit = (OwnedSemaphorePermit, OwnedSemaphorePermit);
 
 impl Ordered {
@@ -221,13 +185,11 @@ impl Ordered {
         Ordered { permits, n, tail: None, tasks: VecDeque::new() }
     }
 
-    /// Ends when no task runs or waits (each holds its permit to its release); cancel-safe.
     pub(crate) fn idle(&self) -> impl Future<Output = ()> + Send + 'static {
         let (permits, n) = (self.permits.1.clone(), AHEAD * self.n);
         async move { drop(permits.acquire_many_owned(n).await.expect("the permits never close")) }
     }
 
-    /// Room for one more task.
     pub(crate) fn permit(&self) -> impl Future<Output = Permit> + Send + 'static {
         let (work, held) = self.permits.clone();
         async move {
@@ -236,7 +198,6 @@ impl Ordered {
         }
     }
 
-    /// Runs `work`, then `release` on its output once every earlier task released.
     pub(crate) fn spawn<T: Send + 'static>(
         &mut self,
         (permit, held): Permit,
@@ -260,8 +221,6 @@ impl Ordered {
         }));
     }
 
-    /// Takes the released tasks from the front, or waits for all of them when `all`; the first
-    /// error fails the lease.
     pub(crate) async fn reap(&mut self, all: bool) -> Result<()> {
         while self.tasks.front().is_some_and(|t| all || t.is_finished()) {
             let task = self.tasks.pop_front().expect("a front task");
@@ -280,3 +239,81 @@ impl Drop for Ordered {
 #[cfg(test)]
 #[path = "tests/flight.rs"]
 mod tests;
+
+pub(crate) async fn failed_map(
+    store: &fg_store::objstore::Store,
+    lease: &crate::engine::Lease,
+    streams: &[crate::chain::Stream],
+) -> Result<std::sync::Arc<std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>>>> {
+    let mut map = std::collections::BTreeMap::new();
+    for (i, s) in streams.iter().enumerate() {
+        let cols = (!s.columns.is_empty()).then(|| s.columns.iter().cloned().collect());
+        let bad = failed_cells(store, lease, s.id, cols.as_ref()).await?;
+        if !bad.is_empty() {
+            map.insert(i as u32, bad);
+        }
+    }
+    Ok(std::sync::Arc::new(map))
+}
+
+pub(crate) async fn failed_cells(
+    store: &fg_store::objstore::Store,
+    lease: &crate::engine::Lease,
+    table: fg_model::ids::TableId,
+    cols: Option<&std::collections::BTreeSet<String>>,
+) -> Result<std::collections::BTreeSet<u64>> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let recs: BTreeMap<&str, fg_model::ids::Key> = lease
+        .state
+        .recipes
+        .iter()
+        .filter(|r| r.table_id == table && cols.is_none_or(|c| c.contains(&r.column_name)))
+        .map(|r| (r.column_name.as_str(), r.op_key))
+        .collect();
+    let mut files: Vec<_> = lease
+        .state
+        .files
+        .iter()
+        .filter(|f| {
+            f.table_id == table
+                && f.retired.is_none()
+                && f.column_name.as_deref().is_some_and(|c| recs.get(c) == f.op_key.as_ref())
+        })
+        .collect();
+    files.sort_by_key(|f| (f.version, f.id));
+    let mut per_col: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
+    for f in files {
+        let col = f.column_name.as_deref().unwrap();
+        if let Ok(run) = fg_store::cellrun_io::read(store, f).await {
+            let set = per_col.entry(col).or_default();
+            for &o in &run.offsets {
+                set.remove(&u64::from(fg_model::ids::RowAddr::new(f.fragment, o)));
+            }
+            for &o in &run.failed {
+                set.insert(u64::from(fg_model::ids::RowAddr::new(f.fragment, o)));
+            }
+        }
+    }
+    Ok(per_col.into_values().flatten().collect())
+}
+
+pub(crate) fn has_failed_cell(
+    batch: &arrow_array::RecordBatch,
+    bad: Option<&std::collections::BTreeSet<u64>>,
+    cols: &[String],
+) -> bool {
+    use arrow_array::{Array, cast::AsArray};
+    let hit = bad.is_some_and(|b| {
+        !b.is_empty()
+            && batch
+                .column_by_name(crate::cell::ADDR)
+                .and_then(|c| c.as_primitive_opt::<arrow_array::types::UInt64Type>())
+                .is_some_and(|a| a.values().iter().any(|v| b.contains(v)))
+    });
+    hit || batch.column_by_name("__fg_failed").and_then(|c| c.as_string_opt::<i32>()).is_some_and(|c| {
+        (0..c.len()).any(|r| {
+            c.is_valid(r)
+                && (cols.is_empty() || c.value(r).split(',').any(|col| cols.iter().any(|w| w == col)))
+        })
+    })
+}

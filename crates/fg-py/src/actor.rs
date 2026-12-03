@@ -122,12 +122,12 @@ impl Sessions {
             Some(session) => session,
             None => {
                 let bundle = blobs.and_then(|b| b.keys().iter().next()).map(|k| k.extract()).transpose()?;
-                let (rpc, rows) = (
+                let (rpc, blobs) = (
                     Rpc::ActorOpen { name: name.into(), ir, idle_s, bundle, workers },
-                    crate::blobs::blob_rows(blobs)?,
+                    crate::blobs::blob_paths(blobs)?,
                 );
                 let session = block(py, async {
-                    match client.rpc(rpc, rows).await?.0 {
+                    match client.rpc_blobs(rpc, &blobs, vec![]).await?.0 {
                         Reply::Actor(routes) => Session::open(name, routes).await,
                         other => Err(fg_embed::unexpected(&other)),
                     }

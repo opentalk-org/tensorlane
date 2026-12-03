@@ -1,14 +1,10 @@
-"""The canonical bytes of fg-logic's `GraphSpec` (crates/fg-logic `ir.rs`) for bound references.
-
-serde_json of the `[name, node]` pairs and targets in the Rust enums' `Ord` order, fields in serde's
-order. Only targets and nameless nodes enter (unstored prerequisites, `Rows` call sites, `Table.of`
-views); other producers are read, not run.
-"""
+"""Canonical `GraphSpec` JSON (crates/fg-logic `ir.rs`): targets and nameless prerequisites in Rust `Ord`."""
 
 import dataclasses
 import functools
 import itertools
 import json
+import re
 from collections.abc import Callable
 
 from fieldgraph import refs, walker
@@ -17,6 +13,7 @@ from fieldgraph.refs import Column, Table, Value, _Node
 
 _NAMES = {"Column": 0, "Writer": 1, "View": 2, "Value": 3, "Rows": 4, "Actor": 5}
 _TARGETS = {"Column": 0, "Table": 1, "Value": 2}
+Locks = Callable[[_Node], tuple[dict[str, str] | None, int]] | None
 
 
 def _order(n: tuple) -> tuple:
@@ -24,7 +21,7 @@ def _order(n: tuple) -> tuple:
 
 
 def graph(fn: Callable) -> Callable:
-    """`fg.graph`: call k is group `<qualname>#<k>`; its input tables are read-only (api-consistency §2)."""
+    """`fg.graph`: call k is group `<qualname>#<k>`; its input tables are read-only."""
     if not callable(fn):
         raise TypeError(f"fg.graph wraps a callable fn, not {type(fn).__name__}")
     calls = itertools.count(1)
@@ -58,35 +55,20 @@ def _tagged(kind: str, *fields: str):
 
 def exec_spec(o: Op, cost: str | None) -> dict:
     """`Exec`: how the op runs, never keyed. A callable cost is an unstored column (K12)."""
-    b = o.batch
-    batch = b and {
-        "max_items": b.max_items,
-        "max_cost": None if b.max_cost is None else float(b.max_cost),
-        "cost": cost if callable(b.cost) else b.cost,
-        "max_wait_ms": b.max_wait_ms,
-    }
-    timeout = None if o.timeout is None else round(o.timeout * 1000)
-    return {
-        "retries": o.retries,
-        "timeout_ms": timeout,
-        "concurrency": o.concurrency,
-        "batch": batch,
-        "profile": o.profile,
-    }
-
-
-# The worker lock and rank group size each op node keys with
-Locks = Callable[[_Node], tuple[dict[str, str] | None, int]] | None
+    b, to = o.batch, None if o.timeout is None else round(o.timeout * 1000)
+    c = b and (cost if callable(b.cost) else b.cost)
+    mc = None if not b or b.max_cost is None else float(b.max_cost)
+    batch = b and {"max_items": b.max_items, "max_cost": mc, "cost": c, "max_wait_ms": b.max_wait_ms}
+    ex = {"retries": o.retries, "timeout_ms": to, "concurrency": o.concurrency}
+    return ex | {"batch": batch, "profile": o.profile}
 
 
 class _Graph:
-    def __init__(self, lock: Locks):
-        self.lock, self.nodes, self.targets = lock, {}, set()
-        self.groups, self.wired, self.ops, self.deep = {}, set(), {}, False  # `deep`: see `column`
-        self.unstored: dict[tuple[str, int], str] = {}  # (table, node id) → derived name: each is walked once
+    def __init__(self, lock: Locks, expand_views: bool = True):
+        self.lock, self.nodes, self.targets, self.expand_views = lock, {}, set(), expand_views
+        self.groups, self.wired, self.ops, self.deep, self.unstored = {}, set(), {}, False, {}
 
     def add(self, name: tuple, body: dict, groups: tuple[refs.Group, ...]) -> None:
-        """A node; one an `fg.graph` defined brings its group's other members along (not run)."""
         self.nodes[name] = body
         for g in groups:
             self.groups.setdefault(g.name, set()).add(name)
@@ -109,24 +91,18 @@ class _Graph:
     def op(self, node: _Node, cost: str | None = None) -> dict:
         o, key = node.op, self.key(node)
         self.ops[o.name] = o, key
-        spec = {
-            "name": o.name,
-            "op_key": key.hex(),
-            "lang": "python",
-            "entry": o.entry,
-            "exec": exec_spec(o, cost),
-        }
-        if o.is_class and o.init:  # sent once per worker process as its `Init`
+        spec = {"name": o.name, "op_key": key.hex(), "lang": "python", "entry": o.entry}
+        spec["exec"] = exec_spec(o, cost)
+        if o.is_class and o.init:
             spec["init"] = {k: self.param(None, _param(v, k)) for k, v in sorted(o.init.items())}
         return spec
 
     def param(self, table: str | None, v, keyed: bool = False) -> dict:
-        """A bound argument: column or value with field path, result, secret, template or constant."""
         if isinstance(v, Column):
             return {"Column": {"column": self.column(table, v), "fields": list(v._fields)}}
         if isinstance(v, Value) and v._table is not None:
             return {"Result": {"table": self.table(v._table), "fields": list(v._fields)}}
-        if isinstance(v, Value):  # its node joins the graph: a consumer in the job waits for it
+        if isinstance(v, Value):
             return {"Value": {"value": self.value(v._node), "fields": list(v._fields)}}
         if isinstance(v, _Secret):
             return {"Secret": v.name}
@@ -143,25 +119,18 @@ class _Graph:
         return {"Stream": {"table": table, "column": self.column(table, v), "fields": list(v._fields)}}
 
     def params(self, table: str | None, node: _Node, keyed: bool = False) -> dict:
-        streams = node.op.streams
-        return {
-            k: self.stream(v) if k in streams else self.param(table, v, keyed)
-            for k, v in sorted(node.params.items())
-            if not (k in streams and v is None)
-        }
+        s = node.op.streams
+        p = lambda k, v: self.stream(v) if k in s else self.param(table, v, keyed)
+        return {k: p(k, v) for k, v in sorted(node.params.items()) if not (k in s and v is None)}
 
     def derived(self, tag: bytes, node: _Node, table: str | None, dest: str | None = None) -> str:
-        """An unnamed node's name, constants by digest (K11): an unstored column's op key, else its call
-        site (input table, dest table or op name, arguments), so edits continue the same chain."""
         keyed = _json(self.params(table, node, keyed=True))
         site = f"\0>{dest}" if dest is not None else f"\0{node.op.name}"
         who = self.key(node) if tag == b"fg-unstored" else f"{table or ''}{site}".encode()
         return "_" + walker.derive(tag, who, node.constants, keyed).hex()
 
     def column(self, table: str, c: Column) -> str:
-        """The column an argument names, with this handle's definition (an unnamed one is an unstored
-        prerequisite); its chain enters deepest first, so a long one never recurses its length."""
-        if not self.deep:  # a failed graph is dropped, so no `finally`
+        if not self.deep:
             self.deep = True
             for d in reversed(_chain(c)):
                 self.column(table, d)
@@ -171,6 +140,11 @@ class _Graph:
             if own is not None and ("Column", table, c._name) not in self.nodes:
                 self.add_column(table, c._name, own._node, "Stored")
             return c._name
+        for col_name, col in c._table._columns.items():
+            if col._node is c._node:
+                if ("Column", table, col_name) not in self.nodes:
+                    self.add_column(table, col_name, col._node, "Stored")
+                return col_name
         if (name := self.unstored.get((table, id(c._node)))) is None:
             name = self.unstored[(table, id(c._node))] = self.derived(b"fg-unstored", c._node, table)
             self.add_column(table, name, c._node, "Unstored")
@@ -178,44 +152,43 @@ class _Graph:
 
     def add_column(self, table: str, name: str, node: _Node, store: str) -> None:
         cost = None if node.cost is None else self.column(table, node.cost)
-        body = {
-            "op": self.op(node, cost),
-            "params": self.params(table, node),
-            "constants": node.constants.hex(),
-            "store": store,
-        }
+        op, ps = self.op(node, cost), self.params(table, node)
+        body = {"op": op, "params": ps, "constants": node.constants.hex(), "store": store}
         self.add(("Column", table, name), {"Column": body}, node.groups)
 
     def table(self, t: Table) -> str:
-        """A table's name; an unnamed op output or `Table.of` view enters under a derived one."""
         if t._of is not None:
             src, (_, tag, kind) = self.table(t._of[0]), t._of
             name = "_" + walker.derive(b"fg-of", src.encode(), tag.encode()).hex()
             fields = [f.name for f in dataclasses.fields(kind)] if dataclasses.is_dataclass(kind) else None
             quoted = ('"' + f.replace('"', '""') + '"' for f in fields or [])
             cols = "*" if fields is None else ", ".join(["_id", *quoted])
-            sql = f"SELECT {cols} FROM {src} WHERE __fg_type = '{tag}'"  # K13
+            sql = f"SELECT {cols} FROM {src} WHERE __fg_type = '{tag}'"
             self.add(("View", name), {"View": {"sql": sql, "params": "{}"}}, t._groups)
             return name
-        if t.name is not None:  # with its writers and its SQL: a reader of an unlisted one reads it
+        if t.name is not None:
             if t._view is not None:
-                body = {"View": {"sql": t._view, "params": _json(t._params).decode()}}
-                self.add(("View", t.name), body, t._groups)
-            for source, (ref, column) in t._writers.items():
-                if ("Writer", t.name, source) not in self.nodes:  # entered first: a feedback loop ends
-                    self.add(("Writer", t.name, source), {"Writer": {"column": column}}, t._groups)
+                v = {"View": {"sql": t._view, "params": _json(t._params).decode()}}
+                self.add(("View", t.name), v, t._groups)
+                if self.expand_views:
+                    toks = set(re.findall(r"[A-Za-z_]\w*", t._view))
+                    star = "*" in t._view
+                    tables = getattr(t._project, "_tables", None) or {}
+                    for tok in toks:
+                        ref = tables.get(tok)
+                        if ref is not None and ref is not t:
+                            for col, c in ref._columns.items():
+                                if (star or col in toks) and ("Column", ref.name, col) not in self.nodes:
+                                    self.add_column(ref.name, col, c._node, "Stored")
+            for src, (ref, column) in t._writers.items():
+                if ("Writer", t.name, src) not in self.nodes:
+                    self.add(("Writer", t.name, src), {"Writer": {"column": column}}, t._groups)
                     self.table(ref) if isinstance(ref, Table) else self.column(self.table(ref._table), ref)
             return t.name
         node, over = t._node, t._over and self.table(t._over)
         name = self.derived(b"fg-rows", node, over, t._dest)
-        body = {
-            "op": self.op(node),
-            "params": self.params(over, node),
-            "constants": node.constants.hex(),
-            "over": over,
-            "id_field": node.op.id_field or "",
-            "by": node.op.by,
-        }
+        body = {"op": self.op(node), "params": self.params(over, node), "constants": node.constants.hex()}
+        body |= {"over": over, "id_field": node.op.id_field or "", "by": node.op.by}
         self.add(("Rows", name), {"Rows": body}, t._groups)
         return name
 
@@ -235,7 +208,7 @@ class _Graph:
             self.targets.add(("Value", self.value(t._node)))
         elif isinstance(t, Column):
             table, c = self.table(t._table), t._table._columns.get(t._name)
-            if c is not None:  # else a stored column this handle did not define: its stored recipe runs
+            if c is not None:
                 self.add_column(table, t._name, c._node, "Stored")
             self.targets.add(("Column", table, t._name))
         else:
@@ -245,27 +218,25 @@ class _Graph:
         pairs = [[_tagged(*n), self.nodes[n]] for n in sorted(self.nodes, key=_order)]
         order = sorted(self.targets, key=lambda n: (_TARGETS[n[0]], *n[1:]))
         out = {"nodes": pairs, "targets": [_tagged(*n) for n in order]}
-        if self.groups:  # `fg.graph` groups, by name; members in Name order
+        if self.groups:
             groups = sorted(self.groups.items())
             out["groups"] = [[k, list(itertools.starmap(_tagged, sorted(v, key=_order)))] for k, v in groups]
         return _json(out)
 
 
 def _chain(c: Column) -> list[Column]:
-    """The columns `c` reads through its ops' arguments, transitively, `c` first."""
     out, todo = {}, [c]
     while todo:
         if isinstance(v := todo.pop(), list | tuple | dict):
             todo += v.values() if isinstance(v, dict) else v
         elif isinstance(v, Column) and id(v) not in out:
             out[id(v)] = v
-            own = v._table._columns.get(v._name, v)._node  # a named one: this handle's definition
+            own = v._table._columns.get(v._name, v)._node
             todo += [*own.params.values(), own.cost] if own is not None else []
     return list(out.values())
 
 
 def graph_ir(targets: list, lock: Locks, ops: list[tuple[Op, bytes]] | None = None) -> bytes:
-    """The IR of `p.run` and `p.diagram` over the targets; `ops` collects its ops and keys."""
     g = _Graph(lock)
     for t in targets:
         g.target(t)
@@ -274,17 +245,14 @@ def graph_ir(targets: list, lock: Locks, ops: list[tuple[Op, bytes]] | None = No
 
 
 def source(ref: Table | Column) -> tuple[str, str | None, bytes, list]:
-    """A writer's source table and column (None: its rows), its graph and reached ops (the bundle)."""
-    g = _Graph(None)
+    g = _Graph(None, expand_views=False)
     table = g.table(ref if isinstance(ref, Table) else ref._table)
     column = None if isinstance(ref, Table) else g.column(table, ref)
     return table, column, g.encode(), list(g.ops.values())
 
 
 def actor_ir(name: str, op: Op, lock: Locks) -> bytes:
-    """The IR of `ActorOpen`: one Actor node whose params are the class's init arguments."""
-    g = _Graph(lock)
-    init = dict(op.init or {})
+    g, init = _Graph(lock), dict(op.init or {})
     node = _Node(op, init, walker.value_hash(sorted(init.items())), "actor", {})
     node.params = {k: _param(v, k) for k, v in init.items()}
     body = {"op": g.op(node), "params": g.params(None, node), "constants": node.constants.hex()}

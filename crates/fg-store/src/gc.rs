@@ -1,11 +1,4 @@
-//! The GC sweep. The coordinator decides what stays (`GcPlan`); the sweep finds removable versions
-//! and the files no kept version holds, deleting by path, as the catalog names every file and pack
-//! (requests.md D8). A cell run a kept run references for hits stays. A Lance manifest goes when no
-//! kept version reads it; a deletion file when neither kept neighbour of a removed manifest names it.
-//! A whole sweep also removes packs nothing kept names: it first marks one (`MARK`), and removes it
-//! in a later sweep if still unnamed past the lease deadline; a round naming a marked pack fails.
-//! Catalog rows go first in one transaction, then objects in DeleteObjects calls of 1,000 keys, so a
-//! crash leaves unreferenced objects, never rows naming missing files.
+//! GC sweep and job drop: deletes unreferenced versions, files, manifests, deletion files, and marked packs.
 
 use crate::Ctx;
 use crate::blobs::{self, holds_blobs};
@@ -20,29 +13,20 @@ use fg_model::ids::{FileId, JobId, Key, TableId};
 use fg_model::record::{File, Version};
 use fg_model::rpc::GcReport;
 use fg_model::wire::PackFile;
-use futures::future::try_join_all;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, future::try_join_all, stream};
 use lance_table::io::deletion::deletion_file_path;
 use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// What a sweep keeps, decided by the coordinator.
 #[derive(Clone, Debug, Default)]
 pub struct GcPlan {
-    /// One table by name, or every table (and then blob packs too).
     pub target: Option<String>,
-    /// Versions committed at or after this time (µs) stay: now − `FG_RETENTION`.
     pub before: u64,
-    /// Jobs whose versions stay (`Pin`).
     pub pinned: Vec<JobId>,
-    /// Versions still read: running jobs' inputs, open leases, cursors and stored views.
     pub reading: Vec<(TableId, u64)>,
-    /// The lease deadline (µs): a pack goes only this long after a sweep marked it unnamed.
     pub grace: u64,
 }
 
-/// A pack's mark in `meta`: `gc.pack.<id>` → when a sweep found it unnamed (µs), or `gone`. A round
-/// naming a marked pack fails (`commit_with`), so a mark older than any lease is final.
 pub(crate) const MARK: &str = "gc.pack.";
 
 async fn marks(catalog: &Catalog) -> Result<BTreeMap<u64, String>> {
@@ -52,12 +36,12 @@ async fn marks(catalog: &Catalog) -> Result<BTreeMap<u64, String>> {
     Ok(rows.into_iter().filter_map(|(k, v)| Some((k.strip_prefix(MARK)?.parse().ok()?, v))).collect())
 }
 
-/// The statements that mark newly unnamed packs, unmark named ones, and forget `dead` (gone).
 fn remark(marked: &BTreeMap<u64, String>, unnamed: &[PackFile], dead: &[PackFile], now: u64) -> Vec<String> {
     let unnamed: BTreeSet<u64> = unnamed.iter().map(|p| p.id.0).collect();
     let key = |id: &u64| format!("'{MARK}{id}'");
-    let fresh = unnamed.iter().filter(|id| !marked.contains_key(id));
-    let mut sql: Vec<String> = fresh
+    let mut sql: Vec<String> = unnamed
+        .iter()
+        .filter(|id| !marked.contains_key(id))
         .map(|id| {
             format!(
                 "INSERT INTO meta (key, value) VALUES ({}, '{now}') ON CONFLICT (key) DO NOTHING",
@@ -81,7 +65,6 @@ fn remark(marked: &BTreeMap<u64, String>, unnamed: &[PackFile], dead: &[PackFile
     sql
 }
 
-/// The versions of `t` that may go: not latest (unless dropped), past retention, unpinned and unread.
 pub fn removable(t: TableId, versions: &[Version], plan: &GcPlan, dropped: bool) -> Vec<u64> {
     let latest = versions.iter().map(|v| v.version).max().filter(|_| !dropped);
     let stays = |v: &Version| {
@@ -93,7 +76,6 @@ pub fn removable(t: TableId, versions: &[Version], plan: &GcPlan, dropped: bool)
     versions.iter().filter(|v| !stays(v)).map(|v| v.version).collect()
 }
 
-/// Whether `f` is in the table at version `v`.
 fn live_at(f: &File, v: u64) -> bool {
     f.version <= v && f.retired.is_none_or(|r| r as u64 > v)
 }
@@ -107,38 +89,32 @@ fn list(ids: impl Iterator<Item = u64>) -> String {
 }
 
 pub async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<GcReport> {
-    // Marks, then packs: a pack listed here committed with the files that name it.
     let start = std::time::SystemTime::UNIX_EPOCH.elapsed().expect("after 1970").as_micros() as u64;
     let (marked, packs): (_, Vec<Pack>) = match plan.target {
         Some(_) => (BTreeMap::new(), vec![]),
-        None => {
-            let marked = marks(catalog).await?;
-            let sql = "SELECT * FROM packs";
-            (marked, on!(catalog, p => sqlx::query_as(sql).fetch_all(p).await).ctx(&catalog.name)?)
-        }
+        None => (
+            marks(catalog).await?,
+            on!(catalog, p => sqlx::query_as("SELECT * FROM packs").fetch_all(p).await).ctx(&catalog.name)?,
+        ),
     };
-    // Dropped tables too: their versions stay readable only until retention.
-    let all = "SELECT * FROM tables ORDER BY id";
     let tables: Vec<fg_model::record::Table> =
-        on!(catalog, p => sqlx::query_as(all).fetch_all(p).await).ctx(&catalog.name)?;
+        on!(catalog, p => sqlx::query_as("SELECT * FROM tables ORDER BY id").fetch_all(p).await)
+            .ctx(&catalog.name)?;
     let named = |t: &&fg_model::record::Table| {
         plan.target.as_ref().is_none_or(|n| *n == t.name && t.dropped.is_none())
     };
-    let tables = tables.iter().filter(named);
     let (mut report, mut paths, mut forget) = (GcReport::default(), vec![], vec![]);
-    for t in tables {
+    for t in tables.iter().filter(named) {
         let versions = catalog.versions(t.id).await?;
         let gone = removable(t.id, &versions, plan, t.dropped.is_some());
         let kept: Vec<&Version> = versions.iter().filter(|v| !gone.contains(&v.version)).collect();
         let files = files(catalog, Some(t.id)).await?;
-        // A removed column's cell runs go with any version; a dropped table's unretired ones are
-        // cache entries, gone with `drop cache:<op>`.
         let current: BTreeSet<String> =
             catalog.recipes(t.id).await?.into_iter().map(|r| r.column_name).collect();
         let cache = |f: &File| t.dropped.is_some() && f.id != f.fragment && f.retired.is_none();
-        let removed = |c: &String| !current.contains(c);
-        let dropped =
-            |f: &&File| !cache(f) && f.id != f.fragment && f.column_name.as_ref().is_some_and(removed);
+        let dropped = |f: &&File| {
+            !cache(f) && f.id != f.fragment && f.column_name.as_ref().is_some_and(|c| !current.contains(c))
+        };
         if gone.is_empty() && !files.iter().any(|f| dropped(&f)) {
             continue;
         }
@@ -151,8 +127,11 @@ pub async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<Gc
         dead.retain(|f| !held.contains(&(f.table_id, f.id)));
         let lance = |v: &Version| if v.lance == 0 { v.version } else { v.lance };
         let lances: BTreeSet<u64> = kept.iter().map(|k| lance(k)).collect();
-        let old = versions.iter().filter(|v| gone.contains(&v.version) && !lances.contains(&lance(v)));
-        let old: BTreeSet<u64> = old.map(lance).collect();
+        let old: BTreeSet<u64> = versions
+            .iter()
+            .filter(|v| gone.contains(&v.version) && !lances.contains(&lance(v)))
+            .map(lance)
+            .collect();
         paths.extend(deletions(store, catalog, t.id, &old, &lances).await?);
         let delete = |of: &str, w: String| format!("DELETE FROM {of} WHERE table_id = {} AND {w}", t.id.0);
         if !gone.is_empty() {
@@ -168,14 +147,12 @@ pub async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<Gc
         paths.extend(old.into_iter().map(|l| manifest(store, t.id, l)));
     }
     transact(catalog, forget).await?;
-    // An unnamed pack goes once a mark older than the lease deadline stands for it.
     let unnamed = dead_packs(store, catalog, packs).await?;
     let old = |p: &&PackFile| {
         marked.get(&p.id.0).and_then(|v| v.parse::<u64>().ok()).is_some_and(|at| at + plan.grace <= start)
     };
     let dead: Vec<PackFile> = unnamed.iter().filter(old).cloned().collect();
-    let counts = try_join_all(dead.iter().map(|p| blobs::count(store, p))).await?;
-    report.blobs_removed = counts.iter().sum();
+    report.blobs_removed = try_join_all(dead.iter().map(|p| blobs::count(store, p))).await?.iter().sum();
     report.bytes_removed += dead.iter().map(|p| p.size).sum::<u64>();
     transact(catalog, remark(&marked, &unnamed, &dead, start)).await?;
     paths.extend(dead.iter().map(|p| blobs::pack_path(p.id)));
@@ -183,8 +160,6 @@ pub async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<Gc
     Ok(report)
 }
 
-/// Drops job `job`'s history: record, edges and history dataset rows; its versions stay until a sweep.
-/// Fails while it is queued or running, or a table's latest version or current recipe comes from it.
 pub async fn drop_job(store: &Store, catalog: &Catalog, job: JobId) -> Result<()> {
     use fg_model::{Error, record::JobState::*, record::TableKind};
     let record = catalog.job(job).await?.ok_or_else(|| Error::NotFound(format!("job {job}")))?;
@@ -199,15 +174,17 @@ pub async fn drop_job(store: &Store, catalog: &Catalog, job: JobId) -> Result<()
         }
         let head = catalog.head(t.id).await?;
         let latest = catalog.versions(t.id).await?.into_iter().find(|v| Some(v.version) == head);
-        let defines = catalog.recipes(t.id).await?.into_iter().any(|r| r.job == Some(job));
-        if defines || latest.is_some_and(|v| v.job == Some(job)) {
-            let what = format!("job {job} wrote the current version or recipe of table {}", t.name);
-            return Err(Error::Conflict(what));
+        if catalog.recipes(t.id).await?.into_iter().any(|r| r.job == Some(job))
+            || latest.is_some_and(|v| v.job == Some(job))
+        {
+            return Err(Error::Conflict(format!(
+                "job {job} wrote the current version or recipe of table {}",
+                t.name
+            )));
         }
     }
     for t in history {
-        let mut rows = tables::addressed(store, catalog, t).await?;
-        let mut deletes = vec![];
+        let (mut rows, mut deletes) = (tables::addressed(store, catalog, t).await?, vec![]);
         while let Some(b) = rows.try_next().await? {
             let (Some(jobs), Some(addrs)) = (b.column_by_name("job"), b.column_by_name("_rowaddr")) else {
                 continue;
@@ -248,17 +225,14 @@ async fn files(catalog: &Catalog, t: Option<TableId>) -> Result<Vec<File>> {
     on!(catalog, p => sqlx::query_as(sqlx::AssertSqlSafe(sql)).fetch_all(p).await).ctx(&catalog.name)
 }
 
-/// Raised past each Lance version of `t` whose manifest names a deletion file (`stage`, `reconcile`).
 pub(crate) fn deletion_counter(t: TableId) -> String {
     format!("deletions/{}", t.0)
 }
 
-/// Whether `m` names a deletion file: a vector held inline in the manifest has none.
 pub(crate) fn names_deletion_files(m: &lance::table::format::Manifest) -> bool {
     m.fragments.iter().any(|f| f.deletion_file.as_ref().is_some_and(|d| d.inline.is_none()))
 }
 
-/// The deletion files of removed Lance versions `old` no kept neighbour names (none from `deletion_counter`).
 async fn deletions(
     store: &Store,
     catalog: &Catalog,
@@ -268,8 +242,12 @@ async fn deletions(
 ) -> Result<Vec<Path>> {
     let below = crate::snapshot::counter(catalog, &deletion_counter(t)).await?;
     let old: Vec<u64> = old.range(..below).copied().collect();
-    let near = old.iter().flat_map(|v| [kept.range(..v).next_back(), kept.range(v..).next()]).flatten();
-    let near: BTreeSet<u64> = near.copied().collect();
+    let near: BTreeSet<u64> = old
+        .iter()
+        .flat_map(|v| [kept.range(..v).next_back(), kept.range(v..).next()])
+        .flatten()
+        .copied()
+        .collect();
     let base = Path::from(store.table_path(t));
     let named = |v: u64| {
         let base = base.clone();
@@ -289,10 +267,8 @@ async fn deletions(
     Ok(gone.into_iter().map(Path::from).collect())
 }
 
-/// Hashes a sweep locates at once, through one reused buffer: memory O(chunk + packs).
 const CHUNK: usize = 1 << 16;
 
-/// The packs among `packs` nothing kept names; hashes are located a chunk at a time.
 async fn dead_packs(store: &Store, catalog: &Catalog, packs: Vec<Pack>) -> Result<Vec<PackFile>> {
     if packs.is_empty() {
         return Ok(vec![]);
@@ -310,8 +286,10 @@ async fn dead_packs(store: &Store, catalog: &Catalog, packs: Vec<Pack>) -> Resul
         Ok::<_, fg_model::Error>(())
     };
     let files = files(catalog, None).await?;
-    let blob_files = stream::iter(files.iter().map(|f| blob_cells(store, f))).buffered(4);
-    let mut blob_files = blob_files.try_filter_map(|b| async move { Ok(b) }).boxed();
+    let mut blob_files = stream::iter(files.iter().map(|f| blob_cells(store, f)))
+        .buffered(4)
+        .try_filter_map(|b| async move { Ok(b) })
+        .boxed();
     while let Some(batch) = blob_files.try_next().await? {
         batch.columns().iter().try_for_each(|c| blobs::refs(c, &mut live, &mut hashes))?;
         if hashes.len() >= CHUNK {
@@ -335,7 +313,6 @@ async fn dead_packs(store: &Store, catalog: &Catalog, packs: Vec<Pack>) -> Resul
     Ok(packs.into_iter().filter(|p| !live.contains(&p.id)).collect())
 }
 
-/// The columns of `f` that can hold blob cells, or `None` when it has none.
 async fn blob_cells(store: &Store, f: &File) -> Result<Option<arrow_array::RecordBatch>> {
     let typed = |t: &str| crate::schema::field_of("", Some(t)).is_ok_and(|c| holds_blobs(c.data_type()));
     if f.id != f.fragment && !f.value_type.as_deref().is_some_and(typed) {
@@ -352,7 +329,6 @@ async fn blob_cells(store: &Store, f: &File) -> Result<Option<arrow_array::Recor
     tables::read_columns(&reader, &names).await.map(Some)
 }
 
-/// The dead cell runs that live runs of the same op keys reference for their hits.
 async fn referenced(store: &Store, catalog: &Catalog, dead: &[&File]) -> Result<BTreeSet<(TableId, FileId)>> {
     let ops: BTreeSet<_> = dead.iter().filter_map(|f| f.op_key).collect();
     if ops.is_empty() {
@@ -365,7 +341,6 @@ async fn referenced(store: &Store, catalog: &Catalog, dead: &[&File]) -> Result<
     Ok(refs.into_iter().flatten().filter(|r| gone.contains(r)).collect())
 }
 
-/// Runs `statements` in one transaction; none is a no-op.
 async fn transact(catalog: &Catalog, statements: Vec<String>) -> Result<()> {
     if statements.is_empty() {
         return Ok(());

@@ -273,7 +273,7 @@ def test_waiting_worker_says_why(p):
 def siblings(x: int) -> int:
     """The fieldgraph workers of this worker's parent, this one included."""
     found = 0
-    for d in Path("/proc").iterdir():
+    for d in (p for p in Path("/proc").iterdir() if p.name.isdigit()):
         try:
             stat, argv = (d / "stat").read_text(), (d / "cmdline").read_bytes()
         except (OSError, ValueError):

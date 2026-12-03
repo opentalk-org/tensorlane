@@ -1,20 +1,6 @@
-//! Aggregates of set-based views (core-model §5 "Set-based views"). A view with a GROUP BY splits
-//! at its aggregate: a linear prefix (the aggregate's input), per-group state, and a linear suffix
-//! (projection, HAVING) over the group rows. Each chunk updates only the groups it touches, and
-//! each touched group whose row changed becomes one upsert, sent on as −old/+new, so a chain of
-//! views streams with no commit wait and each hop is O(change).
-//!
-//! The state of a group is DataFusion's own accumulators. Those that retract (COUNT, SUM, AVG,
-//! VAR, STDDEV, BIT_XOR, …) take +1 rows through `update_batch` and −1 rows through
-//! `retract_batch`. MIN and MAX keep the running extreme and how often it occurs, and recompute the
-//! group only when a −1 removes its last occurrence. The others (MEDIAN, ARRAY_AGG, UDAFs)
-//! recompute each touched group. A recompute reads the input's current rows from a `Source` once
-//! per chunk. A group whose rows all go becomes a delete. Group rows sit at `[block, i]`, `i` in
-//! order of first emission. Past the memory budget, groups leave memory as rows of spill runs
-//! (`groups::Cold`) and come back when a delta touches them.
+//! Incremental set-based view aggregates with per-group state and spilling (core-model §5).
 
-use crate::groups;
-
+use crate::groups::{Acc, Cold, Group, new_acc, pick};
 use crate::join::Joined;
 use crate::spill::Spill;
 use crate::zset::{Chunk, Linear, POS, df, swap_aggregate, weighted};
@@ -33,25 +19,19 @@ use fg_model::Result;
 use fg_model::ids::{Pos, pos_type};
 use futures::future::BoxFuture;
 use futures::stream::{BoxStream, StreamExt};
-use groups::{Acc, Cold, Group, new_acc, pick};
 use lance::deps::datafusion;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// The table the suffix reads group rows from.
 const GROUPS: &str = "__fg_groups";
-/// Bytes a group is taken to hold in memory.
 const GROUP: usize = 256;
 
-/// The live input's current rows (stored rows, then the live tail, this chunk applied), for
-/// recomputes.
 pub(crate) trait Source: Send + Sync {
     fn scan(&self) -> BoxFuture<'_, Result<BoxStream<'static, Result<RecordBatch>>>>;
 }
 
 pub(crate) struct Aggregate {
     prefix: Joined,
-    /// The aggregate's input schema: what its expressions read.
     input: DFSchemaRef,
     groups: Vec<Arc<dyn PhysicalExpr>>,
     keyed: usize,
@@ -59,20 +39,15 @@ pub(crate) struct Aggregate {
     rows: RowConverter,
     state: HashMap<OwnedRow, Group>,
     cold: Cold,
-    /// Groups held in memory at most.
     cap: usize,
-    /// Group rows as the suffix reads them: `c0, c1, …`, then `_pos`.
     out: SchemaRef,
     suffix: Linear,
     block: i64,
     next: i64,
-    /// The input whose current rows a `Source` gives for recomputes.
     driving: usize,
 }
 
 impl Aggregate {
-    /// `plan` (from `Linear::plan`, holding an aggregate) over `inputs`; group rows at `[block, i]`;
-    /// input `driving`'s rows give the prefix's rows their `_pos`, and a `Source` gives its rows.
     pub(crate) fn new(
         ctx: &SessionContext,
         plan: LogicalPlan,
@@ -81,8 +56,7 @@ impl Aggregate {
         spill: &Spill,
     ) -> Result<Aggregate> {
         let a = crate::zset::aggregate(&plan).ok_or_else(|| df("no aggregate"))?.clone();
-        let input = a.input.schema().clone();
-        let mut group_exprs = a.group_expr.clone();
+        let (input, mut group_exprs) = (a.input.schema().clone(), a.group_expr.clone());
         let keyed = group_exprs.len();
         if keyed == 0 {
             group_exprs.push(lit(0i8));
@@ -94,9 +68,9 @@ impl Aggregate {
         let (props, planning) = (ExecutionProps::new(), PhysicalPlanningContext::default());
         let mut aggs = vec![];
         for e in &a.aggr_expr {
-            let lowered =
-                LoweredAggregateBuilder::new(e, &input, input.as_arrow(), &props, &planning).build();
-            let lowered = lowered.map_err(df)?;
+            let lowered = LoweredAggregateBuilder::new(e, &input, input.as_arrow(), &props, &planning)
+                .build()
+                .map_err(df)?;
             if lowered.filter.is_some() {
                 return Err(df("FILTER on an aggregate of a set-based view"));
             }
@@ -116,10 +90,12 @@ impl Aggregate {
             .collect();
         fields.push(Field::new(POS, pos_type(), false));
         let out = Arc::new(Schema::new(fields));
-        let groups_input = [(GROUPS.to_owned(), out.clone())];
-        let suffix = Linear::new(swap_aggregate(plan.clone(), &a, GROUPS, &out)?, &groups_input)?;
+        let suffix = Linear::new(
+            swap_aggregate(plan.clone(), &a, GROUPS, &out)?,
+            &[(GROUPS.to_owned(), out.clone())],
+        )?;
         let prefix = Joined::new(Arc::unwrap_or_clone(a.input), inputs, driving, spill)?;
-        let (state, cold, cap) = (HashMap::new(), Cold::new(spill), spill.budget / GROUP);
+        let (state, cold, cap, next) = (HashMap::new(), Cold::new(spill), spill.budget / GROUP, 0);
         Ok(Aggregate {
             prefix,
             input,
@@ -133,17 +109,15 @@ impl Aggregate {
             out,
             suffix,
             block,
-            next: 0,
+            next,
             driving,
         })
     }
 
-    /// The joins of the aggregate's input.
     pub(crate) fn prefix(&mut self) -> &mut Joined {
         &mut self.prefix
     }
 
-    /// Applies a delta of input `k`: the view's −old/+new rows, if any changed.
     pub(crate) async fn apply(
         &mut self,
         ctx: &SessionContext,
@@ -152,16 +126,12 @@ impl Aggregate {
         source: Option<&dyn Source>,
     ) -> Result<Option<RecordBatch>> {
         let Some(b) = self.prefix.apply(ctx, k, delta, true).await? else { return Ok(None) };
-        let w = crate::zset::weights(&b)?;
-        let (keys, rows) = self.keys(&b)?;
+        let (w, (keys, rows)) = (crate::zset::weights(&b)?, self.keys(&b)?);
         let mut touched: Vec<OwnedRow> = vec![];
-        let mut split: HashMap<OwnedRow, (Vec<u32>, Vec<u32>)> = HashMap::new();
+        let mut split: HashMap<_, (Vec<u32>, Vec<u32>)> = HashMap::new();
         for (i, row) in rows.into_iter().enumerate() {
             let entry = split.entry(row.clone()).or_insert_with(|| (touched.push(row), Default::default()).1);
-            match w[i] > 0 {
-                true => entry.0.push(i as u32),
-                false => entry.1.push(i as u32),
-            }
+            if w[i] > 0 { entry.0.push(i as u32) } else { entry.1.push(i as u32) }
         }
         let args: Vec<Vec<ArrayRef>> = self.args(&b)?;
         let away: Vec<&OwnedRow> = touched.iter().filter(|r| !self.state.contains_key(*r)).collect();
@@ -205,15 +175,14 @@ impl Aggregate {
         self.suffix.run(ctx, &[Some(Chunk { rows: &upserts, weights: &w })]).await
     }
 
-    /// The group columns of the prefix's rows, and their group keys.
     fn keys(&self, b: &RecordBatch) -> Result<(Vec<ArrayRef>, Vec<OwnedRow>)> {
         let b = self.input_batch(b)?;
         let keys = self
             .groups
             .iter()
             .map(|g| g.evaluate(&b)?.into_array(b.num_rows()))
-            .collect::<std::result::Result<Vec<_>, _>>();
-        let keys = keys.map_err(df)?;
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(df)?;
         let rows = self.rows.convert_columns(&keys)?;
         Ok((keys, rows.iter().map(|r| r.owned()).collect()))
     }
@@ -221,24 +190,21 @@ impl Aggregate {
     fn args(&self, b: &RecordBatch) -> Result<Vec<Vec<ArrayRef>>> {
         let b = self.input_batch(b)?;
         let arg = |e: &Arc<dyn PhysicalExpr>| e.evaluate(&b).and_then(|v| v.into_array(b.num_rows()));
-        let all = self
-            .aggs
+        self.aggs
             .iter()
-            .map(|a| a.expressions().iter().map(arg).collect::<std::result::Result<Vec<_>, _>>());
-        all.collect::<std::result::Result<_, _>>().map_err(df)
+            .map(|a| a.expressions().iter().map(arg).collect::<std::result::Result<Vec<_>, _>>())
+            .collect::<std::result::Result<_, _>>()
+            .map_err(df)
     }
 
-    /// The prefix's rows in the aggregate's input schema.
     fn input_batch(&self, b: &RecordBatch) -> Result<RecordBatch> {
         let schema = Arc::new(self.input.as_arrow().clone());
         let column = |f: &Arc<Field>| {
             b.column_by_name(f.name()).cloned().ok_or_else(|| df(format!("no column {}", f.name())))
         };
-        let columns = schema.fields().iter().map(column).collect::<Result<_>>()?;
-        Ok(RecordBatch::try_new(schema, columns)?)
+        Ok(RecordBatch::try_new(schema.clone(), schema.fields().iter().map(column).collect::<Result<_>>()?)?)
     }
 
-    /// Rebuilds the stale accumulators of `stale` from the input's current rows.
     async fn recompute(
         &mut self,
         ctx: &SessionContext,
@@ -254,36 +220,31 @@ impl Aggregate {
         }
         let mut scan = source.scan().await?;
         while let Some(rows) = scan.next().await {
-            let rows = rows?;
-            let Some(b) = self.prefix.apply(ctx, self.driving, &rows, false).await? else { continue };
-            let (_, keys) = self.keys(&b)?;
-            let args = self.args(&b)?;
+            let Some(b) = self.prefix.apply(ctx, self.driving, &rows?, false).await? else { continue };
+            let ((_, keys), args) = (self.keys(&b)?, self.args(&b)?);
             for row in stale {
                 let idx: UInt32Array =
                     keys.iter().enumerate().filter(|(_, k)| *k == row).map(|(i, _)| i as u32).collect();
-                let g = self.state.get_mut(row).expect("touched");
-                for (acc, args) in g.accs.iter_mut().zip(&args) {
+                for (acc, args) in self.state.get_mut(row).expect("touched").accs.iter_mut().zip(&args) {
                     if let Acc::Extreme { stale: true, .. } | Acc::Recompute { stale: true, .. } = acc {
                         acc.apply(&pick(args, &idx)?, &[])?;
                     }
                 }
             }
         }
-        for row in stale {
-            self.state.get_mut(row).expect("touched").accs.iter_mut().for_each(Acc::fresh);
-        }
+        stale
+            .iter()
+            .for_each(|r| self.state.get_mut(r).expect("touched").accs.iter_mut().for_each(Acc::fresh));
         Ok(())
     }
 
-    /// The −old/+new rows of the touched groups whose values changed.
     fn upserts(&mut self, touched: &[OwnedRow]) -> Result<RecordBatch> {
         let (mut values, mut pos, mut w) = (vec![], vec![], vec![]);
         for row in touched {
             let g = self.state.get_mut(row).expect("touched");
-            let new = match g.n > 0 {
-                true => Some(g.accs.iter_mut().map(Acc::value).collect::<Result<Vec<_>>>()?),
-                false => None,
-            };
+            let new = (g.n > 0)
+                .then(|| g.accs.iter_mut().map(Acc::value).collect::<Result<Vec<_>>>())
+                .transpose()?;
             if new != g.last {
                 let (at, key) = (Pos(vec![self.block, g.i]), &g.key[..self.keyed]);
                 for (v, weight) in [(&g.last, -1), (&new, 1)] {

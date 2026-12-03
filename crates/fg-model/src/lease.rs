@@ -1,5 +1,4 @@
-//! Node ↔ coordinator messages: what a lease carries, how it ends, notices, liveness and the
-//! followers of a written table (O-D5). Streams `node`, `lease/<gen>` and `notice`.
+//! Node ↔ coordinator messages: leases, endings, notices, liveness, and followers (`node`, `lease/<gen>`, `notice`).
 
 use crate::ids::{FileId, GenId, JobId, Key, Pos, TableId};
 use crate::record::{Coverage, File, JobState, Recipe};
@@ -7,26 +6,18 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
-/// One generation's lease: the graph nodes it runs, which all write `table`.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Lease {
     pub job: JobId,
     pub generation: GenId,
     pub table: TableId,
     pub work: Work,
-    /// The lease version V of each existing input: its name, id and catalog version.
     pub heads: Vec<(String, TableId, Option<u64>)>,
-    /// The Lance version under each V (O-D1).
     pub lance: Vec<(TableId, u64)>,
-    /// What the stages read from the catalog at V; nodes have no catalog access.
     pub state: LeaseState,
-    /// Who follows `table` now (O-D5).
     pub followers: Vec<Follower>,
-    /// `[block, i]` position blocks of `table`, persisted before the grant; `Ack` refills.
     pub blocks: Range<i64>,
-    /// The generation's first file-id block.
     pub ids: Range<u64>,
-    /// The system datasets this gen writes records to (`fg.errors`, `fg.calls`): name, table, block.
     pub system: Vec<(String, TableId, i64)>,
     pub region: Region,
     pub options: LeaseOptions,
@@ -36,34 +27,30 @@ pub struct Lease {
 }
 
 impl Lease {
-    /// A lease with no catalog state, followers, region, options, live inputs or environment.
     pub fn new(job: JobId, generation: GenId, table: TableId, work: Work, ids: Range<u64>) -> Lease {
-        let (heads, lance, state, followers, blocks, system, region, options, inputs, env, ttl_ms) =
-            Default::default();
         Lease {
             job,
             generation,
             table,
             work,
-            heads,
-            lance,
-            state,
-            followers,
-            blocks,
             ids,
-            system,
-            region,
-            options,
-            inputs,
-            env,
-            ttl_ms,
+            heads: vec![],
+            lance: vec![],
+            state: Default::default(),
+            followers: vec![],
+            blocks: 0..0,
+            system: vec![],
+            region: Default::default(),
+            options: Default::default(),
+            inputs: vec![],
+            env: Default::default(),
+            ttl_ms: 0,
         }
     }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Work {
-    /// fg-logic's canonical `LeaseIr` bytes.
     Graph(Vec<u8>),
     System(SystemOp),
 }
@@ -73,11 +60,9 @@ pub struct Region {
     pub fragments: Option<Vec<FileId>>,
     pub bucket: Option<(u32, u32)>,
     pub rank: Option<(u32, u32)>,
-    /// With `rank`: every rank's node data address, by rank (`PEERS`), fresh at each relet.
     pub peers: Vec<String>,
     pub session: Option<String>,
-    pub only: Option<String>, // a spill-run path, for `fg retry`
-    /// A rows group spread over nodes: each rank's gen and node; rank 0 deals row j to rank j mod N.
+    pub only: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deal: Vec<Follower>,
 }
@@ -89,14 +74,11 @@ pub struct LeaseOptions {
     pub keep: Vec<(Key, Vec<Key>)>,
     pub refresh: Vec<Key>,
     pub slice: Vec<(Key, Vec<String>)>,
-    /// Ops whose `slice` is all they run (`SliceRows::Only`).
     #[serde(default)]
     pub only: Vec<Key>,
     pub sample: Option<String>,
     pub index: Vec<String>,
-    /// The leased table's `disk_cache=`: the node keeps its uploads of it on disk.
     pub disk_cache: bool,
-    /// The listed editable inputs it reads: live without `follow` too (execution.md), it watches their edits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub live: Vec<TableId>,
 }
@@ -105,16 +87,13 @@ pub struct LeaseOptions {
 pub struct LiveInput {
     pub table: TableId,
     pub ordered: bool,
-    /// Producer generations and their nodes' data addresses.
     pub producers: Vec<(GenId, String)>,
 }
 
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Env {
     pub bundle: Option<String>,
-    /// Where the bundle blob sits (`formats::blob_at`), so the node reads it in one ranged GET.
     pub bundle_at: Option<[u8; 16]>,
-    /// The bundle's bytes when the coordinator holds them: the node then reads no store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_bytes: Option<Carried>,
     pub lock: Option<Key>,
@@ -122,7 +101,6 @@ pub struct Env {
     pub seed_ranks: bool,
 }
 
-/// `Put`: no pack holds the bundle yet; this lease stores it as one beside its first files.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Carried {
     Read(Base64),
@@ -137,40 +115,29 @@ pub enum SystemOp {
     Sweep { before: u64 },
 }
 
-/// The catalog rows a lease's stages read at V, from one batched read at planning.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct LeaseState {
-    /// `files` rows of every input table at V: fragments and cell runs with tails.
     pub files: Vec<File>,
-    /// Current recipes of the input tables: the overlay mask.
     pub recipes: Vec<Recipe>,
-    /// Coverage of each `(table, column, recipe)` this lease writes.
     pub coverage: Vec<Coverage>,
-    /// Per op key the lease runs (and each kept key): its `cache:<op>` key-map runs.
     pub cache: Vec<(Key, Vec<RunRef>)>,
-    /// `_id` runs of `table` at V, for the node's probe.
     pub id_runs: Vec<RunRef>,
     pub keeps: Vec<(Key, Vec<Key>)>,
-    /// Where each stored chain restarts; a call absent here starts fresh under a `Lease.blocks` block.
     pub chains: Vec<ChainStart>,
-    /// Stored chains of its ops under old code, with their rows: the lease voids and empties them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stale: Vec<(TableId, crate::part::ChainRecord, Vec<crate::formats::Loc>)>,
-    /// The tables placed in a store of their own (`store=`), with its location.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stores: Vec<(TableId, String)>,
-    /// The opened `fg.secret(name)` values its ops take: in node memory only, never stored or keyed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<(String, String)>,
-    /// The Lance manifests of the versions under V, as Lance writes them: a node needs no request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub manifests: Vec<(TableId, u64, Base64)>,
-    /// Per input table and column, the field its op declares (`Op.returns`), before any cell.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared: Vec<(TableId, String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub view_since: Vec<(TableId, u64, u64)>,
 }
 
-/// Bytes that cross a link as base64 text in a message's JSON head.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Base64(pub Vec<u8>);
 
@@ -187,7 +154,6 @@ impl<'de> Deserialize<'de> for Base64 {
     }
 }
 
-/// A chain's restart point: decide's `From(from)`; `links` are all its stored links.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ChainStart {
     pub call_key: Key,
@@ -196,7 +162,6 @@ pub struct ChainStart {
     pub links: Vec<crate::part::LinkRecord>,
 }
 
-/// A key-map run in a file's tail; `size` spares a HEAD, `value_type` types a cell run's unread hits.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunRef {
@@ -209,14 +174,12 @@ pub struct RunRef {
 }
 
 impl RunRef {
-    /// The run in the tail of file `f`.
     pub fn of(f: &File) -> RunRef {
         let (tail, value_type) = (f.tail_start..f.tail_end, f.value_type.clone());
         RunRef { table: f.table_id, file: f.id, tail, size: f.size, value_type, rows: f.rows }
     }
 }
 
-/// The lease ended after publishing `last` parts on each table's stream.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Ended {
     pub generation: GenId,
@@ -230,14 +193,12 @@ pub enum Outcome {
     Failed(crate::wire::Failure),
 }
 
-/// Stop the generation. `frontier: None` cancels; else it keeps what it published to the frontier.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Fence {
     pub generation: GenId,
     pub frontier: Option<Vec<(TableId, u64)>>,
 }
 
-/// Shrink a lease: give up `take`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Steal {
     pub generation: GenId,
@@ -251,18 +212,15 @@ pub struct Stolen {
     pub read_to: Vec<(TableId, Pos)>,
 }
 
-/// The intake refused part `seq`: `Transient` means write it again, any other kind rejects it.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Refused {
     pub seq: u64,
     pub kind: crate::wire::ErrorKind,
     pub why: String,
-    /// The stored types of a transient refusal's narrower columns: the writer casts them up.
     #[serde(default)]
     pub cast: Vec<(String, String)>,
 }
 
-/// Empty lists mean all.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct Subscribe {
     pub from_round: u64,
@@ -270,26 +228,20 @@ pub struct Subscribe {
     pub jobs: Vec<JobId>,
 }
 
-/// A committed round: versions and file refs, never rows.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct Notice {
     pub round: u64,
-    /// `(table, catalog version)`.
     pub heads: Vec<(TableId, u64)>,
     pub committed: Vec<Committed>,
     pub jobs: Vec<(JobId, JobState)>,
     pub fences: Vec<Fence>,
-    /// `(table, Lance version)` under each head (O-D1).
     pub lance: Vec<(TableId, u64)>,
-    /// The manifest files of the new Lance versions of followed tables (`tables::manifest_files`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub manifests: Vec<(TableId, u64, Base64)>,
-    /// A followed table's appended fragments and sizes, readable before their commit (`Shared::append`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted: Vec<(TableId, Vec<(FileId, u64)>)>,
 }
 
-/// Parts of `(generation, table)` committed: up to `seq`, or `low` and the ones `above`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Committed {
     pub generation: GenId,
@@ -309,7 +261,6 @@ pub struct Hello {
     pub gpu: f64,
     pub memory: u64,
     pub budget: u64,
-    /// The data endpoint peers dial.
     pub data: String,
     pub runtime: String,
 }
@@ -324,7 +275,6 @@ pub struct Welcome {
     pub stores: Vec<StoreCreds>,
 }
 
-/// A store a node writes to: the `stores` row, secret unsealed (clients get a `WriteGrant`).
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct StoreCreds {
     pub target: String,
@@ -363,7 +313,6 @@ pub struct WorkerState {
     pub process: u32,
     pub alive: bool,
     pub status: String,
-    /// The op the process serves, for a worker with no definition (an actor, an implicit `profile=` worker).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ops: Vec<String>,
 }
@@ -379,7 +328,6 @@ pub struct Scale {
     pub count: u32,
 }
 
-/// A generation that reads a table live, and its node's data address.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Follower {
     pub generation: GenId,
@@ -387,7 +335,6 @@ pub struct Follower {
     pub addr: String,
 }
 
-/// The followers of `table` changed; on `lease/<gen>`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Followers {
     pub table: TableId,

@@ -1,38 +1,168 @@
-//! A view run's whole-output steps. A run recomputes the view whole, so it compares with the rows
-//! the table holds (`Before`): an equal row stays where it is, a changed one is voided and written
-//! again, and one the run no longer gives is voided at its end; an unchanged rerun writes nothing.
-//! A finite view with a top-level `ORDER BY` keeps query-order positions (core-model §5): its rows
-//! wait in a node-local Arrow file, then sort (DataFusion, spilling past the budget) and take
-//! `[block, i]` (`Ordered`).
+//! Whole-output view steps (`Before`, `Ordered`, `LazyView`, `whole`).
 
-use crate::engine::Sink;
+use crate::engine::{Driver, Event, InputSpec, Sink};
+use crate::feed::live::{retyped, untyped};
 use crate::spill::{Keyed, Spill, keys_of};
+use crate::stored::ViewDriver;
+use crate::view::View;
 use crate::zset::{POS, WEIGHT, df, weighted, weights};
-use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt32Type, UInt64Type};
-use arrow_array::{ArrayRef, BinaryArray, RecordBatch, UInt32Array, UInt64Array};
-use arrow_schema::{Field, SchemaRef};
-use fg_model::Result;
-use fg_model::ids::{FileId, Key, Pos};
-use futures::StreamExt;
-use futures::stream::BoxStream;
+use arrow_array::{ArrayRef, BinaryArray, RecordBatch, UInt32Array, UInt64Array, cast::AsArray};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use fg_model::ids::{FileId, Key, Pos, TableId, pos_type};
+use fg_model::wire::{Mark, Msg};
+use fg_model::{Error, Result};
+use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
 use lance::deps::datafusion::arrow::compute::{cast, filter_record_batch, take_record_batch};
 use lance::deps::datafusion::arrow::ipc::writer::FileWriter;
 use lance::deps::datafusion::arrow::row::{RowConverter, SortField};
 use lance::deps::datafusion::catalog::TableProvider;
-use lance::deps::datafusion::common::Column;
-use lance::deps::datafusion::common::tree_node::{Transformed, TreeNode};
+use lance::deps::datafusion::common::{
+    Column,
+    tree_node::{Transformed, TreeNode},
+};
 use lance::deps::datafusion::datasource::file_format::options::ArrowReadOptions;
-use lance::deps::datafusion::execution::SendableRecordBatchStream;
-use lance::deps::datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use lance::deps::datafusion::execution::{SendableRecordBatchStream, runtime_env::RuntimeEnvBuilder};
 use lance::deps::datafusion::logical_expr::{Expr, LogicalPlan, SortExpr};
 use lance::deps::datafusion::prelude::{SessionConfig, SessionContext};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// The rows a view's table held when the lease started: `_id`, then their `file`, `row` and
-/// `digest` (of the row's stored columns), in a spilling `Keyed` index.
+/// Builds `ViewDriver` once every live input has a typed schema (buffering up to `HELD` bytes).
+pub(crate) struct LazyView {
+    pub(crate) tables: Vec<TableId>,
+    pub(crate) pending: Option<Pending>,
+    pub(crate) built: Option<ViewDriver>,
+    pub(crate) writes: Option<TableId>,
+}
+
+pub(crate) struct Pending {
+    pub(crate) ctx: SessionContext,
+    pub(crate) sql: String,
+    pub(crate) live: Vec<(String, Option<SchemaRef>)>,
+    pub(crate) block: i64,
+    pub(crate) spill: Spill,
+    pub(crate) held: (Vec<Event>, usize),
+    pub(crate) own: Option<Arc<dyn TableProvider>>,
+    pub(crate) finite: Option<PathBuf>,
+    pub(crate) incr: Option<crate::incr::IncrSeed>,
+}
+
+const HELD: usize = 64 << 20;
+
+impl LazyView {
+    pub(crate) async fn build(&mut self, force: bool) -> Result<Vec<Event>> {
+        let typed = |s: &SchemaRef| force || s.fields().iter().all(|f| !untyped(f.data_type()));
+        let Some(p) = self.pending.take_if(|p| p.live.iter().all(|l| l.1.as_ref().is_some_and(typed))) else {
+            return Ok(vec![]);
+        };
+        let mut live: Vec<(String, SchemaRef)> =
+            p.live.into_iter().map(|(n, s)| (n, s.expect("known"))).collect();
+        let of = |s: &Schema| fg_store::classify::is_of(&p.sql) && s.column_with_name("__fg_type").is_some();
+        let open: Vec<_> = live.iter().filter(|l| l.1 == ids() || of(&l.1)).map(|l| l.0.clone()).collect();
+        while let Err(e) = crate::zset::Linear::plan(&p.ctx, &p.sql, &live).await {
+            let Some((t, name)) = fg_store::classify::missing(&e, &open) else { break };
+            let k = live.iter().position(|l| l.0 == t).expect("an open input");
+            if live[k].1.field_with_name(&name).is_ok() {
+                break;
+            }
+            let fields =
+                live[k].1.fields().iter().cloned().chain([Arc::new(Field::new(name, DataType::Null, true))]);
+            live[k].1 = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+        }
+        let view = View::new(p.ctx.clone(), &p.sql, live, p.block, &p.spill).await?;
+        let ordered = match (&p.finite, view.row_local()) {
+            (Some(dir), true) => order(&p.ctx, &p.sql).await?.map(|by| Ordered::new(dir, by, p.block)),
+            _ => None,
+        };
+        let incr = p.incr.and_then(|s| crate::incr::Incr::new(s, &view, &self.tables, ordered.is_some()));
+        let before = match (p.own, incr.is_some()) {
+            (Some(own), false) => Some(Before::load(&p.ctx, own, &view.stored, &p.spill).await?),
+            _ => None,
+        };
+        let mut driver = ViewDriver::new(view, self.tables.clone(), &p.spill, before);
+        if incr.is_some() {
+            driver.empty = false;
+        }
+        (driver.incr, driver.ordered, driver.follow, driver.stamps) =
+            (incr, ordered, p.finite.is_none(), (p.block, 0));
+        driver.alone = self.tables.is_empty().then(|| (p.ctx.clone(), p.sql.clone(), p.block));
+        self.built = Some(driver);
+        Ok(p.held.0)
+    }
+
+    pub(crate) async fn on(&mut self, ev: Event, sink: &mut Sink) -> Result<()> {
+        if let Some(p) = &mut self.pending {
+            let k =
+                self.tables.iter().position(|t| *t == ev.table).ok_or_else(|| df("an event of no input"))?;
+            let (rows, schema) = match &ev.msg {
+                Msg::Rows { batch, .. } => (Some(batch), Some(batch.schema())),
+                Msg::Mark(Mark::End) => (None, Some(ids())),
+                _ => (None, None),
+            };
+            p.live[k].1 = match (p.live[k].1.take(), schema) {
+                (Some(old), Some(new)) => Some(retyped(&old, &new)?),
+                (old, new) => old.or(new),
+            };
+            p.held.1 += rows.map_or(0, |b| b.get_array_memory_size());
+            if p.held.1 > HELD && p.live.iter().any(|l| l.1.is_none()) {
+                return Err(Error::Invalid("a view's inputs have no schema after 64 MiB of rows".into()));
+            }
+            let force = p.held.1 > HELD || matches!(ev.msg, Msg::Mark(Mark::End));
+            p.held.0.push(ev);
+            return self.replay(sink, force).await;
+        }
+        self.built.as_mut().expect("a view is built or pending").event(ev, sink).await
+    }
+
+    async fn replay(&mut self, sink: &mut Sink, force: bool) -> Result<()> {
+        for ev in self.build(force).await? {
+            self.built.as_mut().expect("built").event(ev, sink).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Driver for LazyView {
+    fn inputs(&self) -> Vec<InputSpec> {
+        self.tables.iter().map(|&table| InputSpec { table, ordered: true, columns: vec![] }).collect()
+    }
+    fn skips(&self, table: TableId) -> BTreeSet<FileId> {
+        self.built.as_ref().map(|d| d.skips(table)).unwrap_or_default()
+    }
+    fn weighted(&self) -> bool {
+        true
+    }
+    fn writes(&self) -> Option<TableId> {
+        self.writes
+    }
+    fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.on(ev, sink))
+    }
+    fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        match &mut self.built {
+            Some(v) => v.round(sink),
+            None => Box::pin(std::future::ready(Ok(()))),
+        }
+    }
+    fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if let Some(p) = &mut self.pending {
+                p.live.iter_mut().filter(|l| l.1.is_none()).for_each(|l| l.1 = Some(ids()));
+                self.replay(sink, true).await?;
+            }
+            self.built.as_mut().expect("built").finish(sink).await
+        })
+    }
+}
+
+/// The schema of a table with no rows yet: `_id`, `_pos`.
+pub(crate) fn ids() -> SchemaRef {
+    Arc::new(Schema::new(vec![Field::new("_id", DataType::Utf8, true), Field::new("_pos", pos_type(), true)]))
+}
+
+/// The rows a view's table held when the lease started: `_id`, `file`, `row`, `digest`.
 pub(crate) struct Before {
     ctx: SessionContext,
     own: Arc<dyn TableProvider>,
@@ -41,29 +171,24 @@ pub(crate) struct Before {
 }
 
 impl Before {
-    /// Indexes the rows of `own`, the view's table, which `stored` describes.
     pub(crate) async fn load(
         ctx: &SessionContext,
         own: Arc<dyn TableProvider>,
         stored: &SchemaRef,
         spill: &Spill,
     ) -> Result<Before> {
-        let (ctx, stored) = (ctx.clone(), stored.clone());
-        let mut before = Before { rows: Keyed::new(spill, "before"), ctx, own, stored };
+        let mut before =
+            Before { rows: Keyed::new(spill, "before"), ctx: ctx.clone(), own, stored: stored.clone() };
         let mut scan =
             before.ctx.read_table(before.own.clone()).map_err(df)?.execute_stream().await.map_err(df)?;
         while let Some(b) = scan.next().await {
             let b = b.map_err(df)?;
-            let digests = digests(&b, &before.stored)?;
-            let index = index(&b, &digests)?;
+            let index = index(&b, &digests(&b, &before.stored)?)?;
             before.rows.insert(&keys_of(index.column(0).as_ref())?, &index).await?;
         }
         Ok(before)
     }
 
-    /// The rows of `rows` (the view's stored columns) to write: those whose `_id` the table did not
-    /// hold, and those that differ from the held row, whose address it voids. Also the `written`
-    /// index of the held rows that stay (`_id`, `file`, `row`, `_pos`).
     pub(crate) async fn changed(
         &mut self,
         rows: &RecordBatch,
@@ -97,11 +222,12 @@ impl Before {
         let stay = filter_record_batch(rows, &write.iter().map(|w| !w).collect::<Vec<_>>().into())?;
         let pos = stay.column_by_name(POS).ok_or_else(|| df("rows without _pos"))?.clone();
         let names = ["_id", "file", "row"].into_iter().zip(kept.columns().iter().cloned());
-        let kept = RecordBatch::try_from_iter(names.chain([(POS, pos)]))?;
-        Ok((filter_record_batch(rows, &write.into())?, kept))
+        Ok((
+            filter_record_batch(rows, &write.into())?,
+            RecordBatch::try_from_iter(names.chain([(POS, pos)]))?,
+        ))
     }
 
-    /// Voids the held rows this run did not give again.
     pub(crate) async fn gone(self, sink: &mut Sink) -> Result<()> {
         let ids = self.ctx.read_table(self.own).map_err(df)?.select_columns(&["_id"]).map_err(df)?;
         let mut scan = ids.execute_stream().await.map_err(df)?;
@@ -123,7 +249,6 @@ impl Before {
     }
 }
 
-/// Per row of `rows`, a digest of its `stored` columns cast to their types; `None` when it lacks one.
 fn digests(rows: &RecordBatch, stored: &SchemaRef) -> Result<Vec<Option<Key>>> {
     let column = |f: &Arc<Field>| cast(rows.column_by_name(f.name())?, f.data_type()).ok();
     let Some(columns) = stored.fields().iter().map(column).collect::<Option<Vec<_>>>() else {
@@ -134,7 +259,6 @@ fn digests(rows: &RecordBatch, stored: &SchemaRef) -> Result<Vec<Option<Key>>> {
     keys_of(&BinaryArray::from_iter_values(encoded.iter().map(|r| r.as_ref().to_vec())))
 }
 
-/// The `Before` index rows of `rows` (with `_rowaddr`): `_id`, `file`, `row`, `digest`.
 fn index(rows: &RecordBatch, digests: &[Option<Key>]) -> Result<RecordBatch> {
     let addr = match rows.column_by_name(crate::cell::ADDR) {
         Some(a) => a.as_primitive::<UInt64Type>().values().to_vec(),
@@ -142,13 +266,13 @@ fn index(rows: &RecordBatch, digests: &[Option<Key>]) -> Result<RecordBatch> {
     };
     let files: ArrayRef = Arc::new(UInt64Array::from_iter_values(addr.iter().map(|a| a >> 32)));
     let offsets: ArrayRef = Arc::new(UInt32Array::from_iter_values(addr.iter().map(|a| *a as u32)));
-    let digest = digests.iter().map(|d| d.as_ref().map_or(&[][..], |d| &d.0[..]));
-    let digest: ArrayRef = Arc::new(BinaryArray::from_iter_values(digest));
+    let digest: ArrayRef = Arc::new(BinaryArray::from_iter_values(
+        digests.iter().map(|d| d.as_ref().map_or(&[][..], |d| &d.0[..])),
+    ));
     let ids = rows.column_by_name("_id").ok_or_else(|| df("a stored view must select _id"))?.clone();
     Ok(RecordBatch::try_from_iter([("_id", ids), ("file", files), ("row", offsets), ("digest", digest)])?)
 }
 
-/// The top-level `ORDER BY` of `sql` over `ctx`'s tables, by output column names; `None` without one.
 pub(crate) async fn order(ctx: &SessionContext, sql: &str) -> Result<Option<Vec<SortExpr>>> {
     let plan = ctx.state().create_logical_plan(sql).await.map_err(df)?;
     let LogicalPlan::Sort(sort) = ctx.state().optimize(&plan).map_err(df)? else { return Ok(None) };
@@ -161,7 +285,6 @@ pub(crate) async fn order(ctx: &SessionContext, sql: &str) -> Result<Option<Vec<
     Ok(Some(by.collect::<Result<_>>()?))
 }
 
-/// A finite `ORDER BY` view's rows until its end, in a node-local Arrow file.
 pub(crate) struct Ordered {
     path: PathBuf,
     writer: Option<FileWriter<std::fs::File>>,
@@ -174,7 +297,6 @@ impl Ordered {
         Ordered { path: dir.join("ordered.arrow"), writer: None, by, block }
     }
 
-    /// Holds the view's weighted rows `rows`; a finite view's rows only arrive (+1).
     pub(crate) fn hold(&mut self, rows: &RecordBatch) -> Result<()> {
         if weights(rows)?.iter().any(|w| *w < 0) {
             return Err(df("an ORDER BY view's input changed during its finite run"));
@@ -189,7 +311,6 @@ impl Ordered {
         Ok(self.writer.as_mut().expect("opened").write(&rows)?)
     }
 
-    /// The held rows sorted, each at `[block, i]` in that order, weighted +1.
     pub(crate) async fn sorted(mut self) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let Some(mut writer) = self.writer.take() else { return Ok(futures::stream::empty().boxed()) };
         writer.finish()?;
@@ -202,8 +323,6 @@ impl Ordered {
     }
 }
 
-/// A view with no live input (it reads only pinned versions or system datasets), run whole at its
-/// end: its rows in query order.
 pub(crate) async fn whole(
     ctx: &SessionContext,
     sql: &str,
@@ -212,7 +331,6 @@ pub(crate) async fn whole(
     Ok(positioned(ctx.sql(sql).await.map_err(df)?.execute_stream().await.map_err(df)?, block))
 }
 
-/// `rows` in order, each at `[block, i]` as its last column `_pos`, weighted +1.
 fn positioned(rows: SendableRecordBatchStream, block: i64) -> BoxStream<'static, Result<RecordBatch>> {
     let mut next = 0i64;
     rows.map(move |b| {
@@ -222,12 +340,11 @@ fn positioned(rows: SendableRecordBatchStream, block: i64) -> BoxStream<'static,
         let keep = |i: &usize| {
             b.schema().field(*i).name() != POS && !b.schema().field(*i).name().starts_with("__fg_")
         };
-        let data: Vec<usize> = (0..b.num_columns()).filter(keep).collect();
-        let b = b.project(&data)?;
+        let b = b.project(&(0..b.num_columns()).filter(keep).collect::<Vec<_>>())?;
         let (mut fields, mut columns) = (b.schema().fields().to_vec(), b.columns().to_vec());
-        fields.push(Arc::new(Field::new(POS, fg_model::ids::pos_type(), false)));
+        fields.push(Arc::new(Field::new(POS, pos_type(), false)));
         columns.push(Arc::new(Pos::to_arrow(&at)) as ArrayRef);
-        let b = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)?;
+        let b = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
         weighted(&b, &vec![1; b.num_rows()])
     })
     .boxed()

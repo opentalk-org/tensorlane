@@ -1,8 +1,4 @@
-//! The catalog over `sqlx`, on SQLite (WAL) or Postgres, with the schema files and row types of
-//! `fg-model`. Every statement is written once in SQL both accept (`$n` parameters, `ON CONFLICT`
-//! upserts, `RETURNING`) and runs on either pool through `on!`. The head of each table is the
-//! visibility point; one transaction advances every head of a round, with its versions, files,
-//! coverage and call records, or none of them.
+//! Catalog over `sqlx` (SQLite WAL or Postgres) using portable SQL via `on!`.
 
 use crate::Ctx;
 use crate::records::{Values, bind_values, upsert};
@@ -15,30 +11,30 @@ use fg_model::record::{
 };
 use fg_model::{Error, Result};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
 use sqlx::{query, query_as, raw_sql};
 use std::ops::Range;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::SystemTime;
 
-/// One table's step in a commit round: its head moves from `from` (no head yet: `None`) to `to`.
+/// One table's step in a commit round: head moves from `from` to `to`.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Advance {
     pub table: TableId,
     pub from: Option<u64>,
     pub to: u64,
-    /// The Lance version under `to`; `None` when the round wrote no manifest (O-D1).
     pub lance: Option<u64>,
     pub kind: VersionKind,
-    /// Rows the version adds.
     pub rows: u64,
     pub job: Option<JobId>,
     pub files: Vec<File>,
     pub coverage: Vec<Coverage>,
 }
 
-/// One round's catalog record: table advances and the stateful-call, value, pack and run rows
-/// it commits, and the files it retires (each at its table's new version).
+/// One round's catalog record: table advances, call/value/pack/run/worker rows, and retirements.
 #[derive(Clone, Debug, Default)]
 pub struct RoundRecord {
     pub round: u64,
@@ -49,16 +45,10 @@ pub struct RoundRecord {
     pub packs: Vec<Pack>,
     pub swaps: Vec<Run>,
     pub retired: Vec<(TableId, FileId)>,
-    /// Catalog changes of the round, each recorded in its table's manifest (`fg.catalog`).
     pub edits: Vec<(TableId, crate::reconcile::CatalogEdit)>,
-    /// The edit-log round in the store that holds `edits` (`snapshot::log`): the catalog's
-    /// high-water rises past it in this transaction.
     pub logged: Option<u64>,
-    /// Counters raised to at least `next`: a table this round makes, its first position blocks.
     pub counters: Vec<(String, u64)>,
-    /// `fg.workers` rows changed since they were last written.
     pub workers: Vec<Worker>,
-    /// Coverage of tables the round does not write: what its 1→N ops expanded whole.
     pub coverage: Vec<Coverage>,
 }
 
@@ -68,7 +58,6 @@ pub(crate) enum Pool {
     Pg(PgPool),
 }
 
-/// Runs `$body` with `$p` bound to the concrete pool: the statements are generic over the backend.
 macro_rules! on {
     ($cat:expr, $p:ident => $body:expr) => {
         match &$cat.pool {
@@ -82,15 +71,12 @@ pub(crate) use on;
 #[derive(Clone, Debug)]
 pub struct Catalog {
     pub(crate) pool: Pool,
-    /// `catalog <where>`: its errors name it (a full disk names the store).
-    pub(crate) name: std::sync::Arc<str>,
-    /// What the last snapshot of this catalog saw (`snapshot::changed`).
-    pub(crate) seen: std::sync::Arc<tokio::sync::Mutex<Option<crate::snapshot::Seen>>>,
+    pub(crate) name: Arc<str>,
+    pub(crate) seen: Arc<tokio::sync::Mutex<Option<crate::snapshot::Seen>>>,
 }
 
 pub(crate) fn now() -> Time {
-    let d = SystemTime::UNIX_EPOCH.elapsed().expect("clock after 1970");
-    Time(d.as_micros() as i64)
+    Time(SystemTime::UNIX_EPOCH.elapsed().expect("clock after 1970").as_micros() as i64)
 }
 
 pub(crate) fn i(n: u64) -> i64 {
@@ -103,20 +89,23 @@ const RAISE: &str = "INSERT INTO counters (name, next) VALUES ($1, $2) ON CONFLI
     DO UPDATE SET next = CASE WHEN excluded.next > counters.next THEN excluded.next ELSE counters.next END";
 const CURRENT: &str = "removed IS NULL AND defined = (SELECT max(defined) FROM recipes
     WHERE table_id = r.table_id AND column_name = r.column_name)";
-/// Columns added after release: an older catalog gains them in place, as `TEXT`.
 const ADDED: [(&str, &str); 3] = [("writers", "ir"), ("writers", "bundle"), ("links", "state_at")];
+const INS_HEAD: &str = "INSERT INTO heads (table_id, version, lance) VALUES ($1, $2, coalesce($3, 0))
+    ON CONFLICT (table_id) DO NOTHING RETURNING lance";
+const UPD_HEAD: &str = "UPDATE heads SET version = $2, lance = coalesce($3, lance)
+    WHERE table_id = $1 AND version = $4 RETURNING lance";
 
 impl Catalog {
-    /// Opens (or creates) the SQLite catalog at `path`.
     pub async fn open(path: &str) -> Result<Catalog> {
-        let opts = SqliteConnectOptions::new().filename(path).create_if_missing(true);
-        let opts = opts.journal_mode(SqliteJournalMode::Wal);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(8)
-            .connect_with(opts)
-            .await
-            .ctx(&format!("catalog {path}"))?;
-        let mut db = pool.acquire().await.ctx(&format!("catalog {path}"))?; // one connection: none reads a stale schema
+        let opts = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .pragma("wal_autocheckpoint", "8000");
+        let name = format!("catalog {path}");
+        let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await.ctx(&name)?;
+        let mut db = pool.acquire().await.ctx(&name)?; // one connection: none reads a stale schema
         raw_sql(SQLITE_SCHEMA).execute(&mut *db).await.ctx("catalog schema")?;
         for (t, c) in ADDED {
             let has = query("SELECT 1 FROM pragma_table_info($1) WHERE name = $2").bind(t).bind(c);
@@ -125,11 +114,9 @@ impl Catalog {
                 raw_sql(sqlx::AssertSqlSafe(add)).execute(&mut *db).await.ctx("catalog schema")?;
             }
         }
-        let name = format!("catalog {path}").into();
-        Ok(Catalog { pool: Pool::Lite(pool), name, seen: Default::default() })
+        Ok(Catalog { pool: Pool::Lite(pool), name: name.into(), seen: Default::default() })
     }
 
-    /// `sqlite://<path>` or `postgres://…`; the schema is created when missing.
     pub async fn connect(url: &str) -> Result<Catalog> {
         if let Some(path) = url.strip_prefix("sqlite://") {
             return Catalog::open(path).await;
@@ -144,11 +131,9 @@ impl Catalog {
             let add = format!("ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {c} TEXT");
             raw_sql(sqlx::AssertSqlSafe(add)).execute(&pool).await.ctx("catalog schema")?;
         }
-        let name = "catalog".into(); // a Postgres URL may carry a password
-        Ok(Catalog { pool: Pool::Pg(pool), name, seen: Default::default() })
+        Ok(Catalog { pool: Pool::Pg(pool), name: "catalog".into(), seen: Default::default() })
     }
 
-    /// A new editable table; names are unique.
     pub async fn create_table(&self, name: &str) -> Result<TableId> {
         if self.table_id(name).await?.is_some() {
             return Err(Error::Invalid(format!("table {name:?} exists")));
@@ -156,7 +141,6 @@ impl Catalog {
         Ok(self.tables_of(&[name], TableKind::Editable, 0).await?[0].0)
     }
 
-    /// Table `name` of `kind`, created when missing; an existing table of another kind is refused.
     pub async fn table(&self, name: &str, kind: TableKind) -> Result<TableId> {
         Ok(self.tables_of(&[name], kind, 0).await?[0].0)
     }
@@ -167,15 +151,14 @@ impl Catalog {
         Ok(row.ctx(&self.name)?.map(|r| r.0))
     }
 
-    /// The table named `name`, live or dropped, that holds `version`: a name's versions continue
-    /// across a drop, so `FOR VERSION AS OF` reads what the name held then.
+    /// Table named `name` (live or dropped) holding `version`.
     pub async fn table_at(&self, name: &str, version: u64) -> Result<Option<TableId>> {
         let sql = "SELECT t.id FROM tables t JOIN versions v ON v.table_id = t.id WHERE t.name = $1 AND v.version = $2";
         let row = on!(self, p => query_as::<_, (TableId,)>(sql).bind(name).bind(version as i64).fetch_optional(p).await);
         Ok(row.ctx(&self.name)?.map(|r| r.0))
     }
 
-    /// The first version of new table `t`: after the last of a dropped table of its name.
+    /// First version of new table `t`: after the last of any dropped table of its name.
     pub async fn first_version(&self, t: TableId) -> Result<u64> {
         let sql = "SELECT coalesce(max(v.version), 0) FROM versions v JOIN tables d ON d.id = v.table_id
                    JOIN tables t ON t.name = d.name AND t.id <> d.id WHERE t.id = $1";
@@ -200,7 +183,6 @@ impl Catalog {
         Ok(self.head_row(t).await?.map(|h| h.version))
     }
 
-    /// The head with the Lance version under it (O-D1).
     pub async fn head_row(&self, t: TableId) -> Result<Option<Head>> {
         let sql = "SELECT * FROM heads WHERE table_id = $1";
         on!(self, p => query_as(sql).bind(t).fetch_optional(p).await).ctx(&self.name)
@@ -211,39 +193,50 @@ impl Catalog {
         on!(self, p => query_as(sql).bind(t).fetch_all(p).await).ctx(&self.name)
     }
 
-    /// Makes `op_key` the current recipe of `column`, reading the columns `args`. Definitions
-    /// order strictly, even within one clock tick.
     pub async fn set_recipe(&self, t: TableId, column: &str, op_key: Key, args: &Args) -> Result<()> {
         let sql = "INSERT INTO recipes (table_id, column_name, op_key, job, defined, args, recipe)
             VALUES ($1, $2, $3, NULL, $4, $5, $3) ON CONFLICT (table_id, column_name, op_key)
             DO UPDATE SET defined = excluded.defined, args = excluded.args, removed = NULL";
-        let last = "SELECT max(defined) FROM recipes";
         on!(self, p => {
             let mut tx = p.begin().await.ctx(&self.name)?;
-            let (last,) = query_as::<_, (Option<i64>,)>(last).fetch_one(&mut *tx).await.ctx(&self.name)?;
+            let (last,) = query_as::<_, (Option<i64>,)>("SELECT max(defined) FROM recipes")
+                .fetch_one(&mut *tx).await.ctx(&self.name)?;
             let defined = Time(now().0.max(last.map_or(0, |l| l + 1)));
-            let q = query(sql).bind(t).bind(column).bind(op_key).bind(defined).bind(args);
-            q.execute(&mut *tx).await.ctx(&self.name)?;
+            query(sql).bind(t).bind(column).bind(op_key).bind(defined).bind(args)
+                .execute(&mut *tx).await.ctx(&self.name)?;
             tx.commit().await.ctx(&self.name)
         })
     }
 
-    /// The current recipe of each computed column: its latest definition, unless removed.
     pub async fn recipes(&self, t: TableId) -> Result<Vec<Recipe>> {
         let sql = format!("SELECT * FROM recipes r WHERE table_id = $1 AND {CURRENT} ORDER BY column_name");
         on!(self, p => query_as(sqlx::AssertSqlSafe(&*sql)).bind(t).fetch_all(p).await).ctx(&self.name)
     }
 
-    /// The files of `t` live at `version`, oldest first.
     pub async fn files(&self, t: TableId, version: u64) -> Result<Vec<File>> {
-        let sql = "SELECT * FROM files WHERE table_id = $1 AND version <= $2 AND retired IS NULL
-            UNION ALL SELECT * FROM files WHERE table_id = $1 AND version <= $2 AND retired > $2
-            ORDER BY version, id";
+        let sql = match self.head(t).await? == Some(version) {
+            true => {
+                "SELECT * FROM files WHERE table_id = $1 AND version <= $2 AND retired IS NULL
+                ORDER BY version, id"
+            }
+            false => {
+                "SELECT * FROM files WHERE table_id = $1 AND version <= $2 AND retired IS NULL
+                UNION ALL SELECT * FROM files WHERE table_id = $1 AND version <= $2 AND retired > $2
+                ORDER BY version, id"
+            }
+        };
         on!(self, p => query_as(sql).bind(t).bind(i(version)).fetch_all(p).await).ctx(&self.name)
     }
 
-    /// Committed, live cell runs of any table under one of `op_keys`: the runs a cache probe
-    /// searches, newest first.
+    /// Live computed cell runs (column_name IS NOT NULL) matching `op_key` via `files_op_key`.
+    pub async fn column_cell_runs(&self, op_key: Key) -> Result<Vec<File>> {
+        let sql = "SELECT f.* FROM files f JOIN heads h ON h.table_id = f.table_id
+            WHERE f.op_key = $1 AND f.column_name IS NOT NULL
+            AND f.version <= h.version AND (f.retired IS NULL OR f.retired > h.version)
+            ORDER BY f.version DESC, f.id DESC";
+        on!(self, p => query_as(sql).bind(op_key).fetch_all(p).await).ctx(&self.name)
+    }
+
     pub async fn cell_runs(&self, op_keys: &[Key]) -> Result<Vec<File>> {
         let n = op_keys.len();
         if n == 0 {
@@ -252,7 +245,7 @@ impl Catalog {
         let marks = (1..=n).map(|i| format!("${i}")).collect::<Vec<_>>().join(", ");
         // A fragment holding 1→N children names its `cache:<op>` run in `extra` (JSON).
         let like = (n + 1..=2 * n).map(|i| format!("f.extra LIKE ${i}")).collect::<Vec<_>>().join(" OR ");
-        let pattern =
+        let pat =
             |k: &Key| format!("%{}%", serde_json::to_string(&MapKind::Cache(*k)).expect("keys serialize"));
         let sql = format!(
             "SELECT f.* FROM files f JOIN heads h ON h.table_id = f.table_id
@@ -261,7 +254,7 @@ impl Catalog {
         );
         on!(self, p => {
             let q = op_keys.iter().fold(query_as(sqlx::AssertSqlSafe(&*sql)), |q, k| q.bind(*k));
-            op_keys.iter().fold(q, |q, k| q.bind(pattern(k))).fetch_all(p).await
+            op_keys.iter().fold(q, |q, k| q.bind(pat(k))).fetch_all(p).await
         })
         .ctx(&self.name)
     }
@@ -272,17 +265,22 @@ impl Catalog {
     }
 
     pub async fn job(&self, id: JobId) -> Result<Option<Job>> {
-        let sql = "SELECT * FROM jobs WHERE id = $1";
-        on!(self, p => query_as(sql).bind(id).fetch_optional(p).await).ctx(&self.name)
+        on!(self, p => query_as("SELECT * FROM jobs WHERE id = $1").bind(id).fetch_optional(p).await)
+            .ctx(&self.name)
     }
 
-    /// One transaction: every head moves from its `from`, with the round's rows, or nothing
-    /// changes.
+    /// One transaction: every head moves from its `from`, with the round's rows, or nothing changes.
     pub async fn commit(&self, round: &RoundRecord) -> Result<()> {
-        let committed = now();
-        let r = i(round.round);
+        let (committed, r) = (now(), i(round.round));
         on!(self, p => {
             let mut tx = p.begin().await.ctx(&self.name)?;
+            macro_rules! rows {
+                ($($rows:expr => $t:ty),+) => {$(
+                    for row in &$rows {
+                        bind_values!(upsert::<$t, _>(), row.values()).execute(&mut *tx).await.ctx(&self.name)?;
+                    }
+                )+};
+            }
             crate::reconcile::apply_edits!(tx, &round.edits);
             for (name, next) in &round.counters {
                 query(RAISE).bind(name).bind(i(*next)).execute(&mut *tx).await.ctx(&self.name)?;
@@ -290,36 +288,17 @@ impl Catalog {
             for a in &round.advances {
                 let (to, lance) = (i(a.to), a.lance.map(i));
                 let moved = match a.from {
-                    None => query_as::<_, (i64,)>(
-                        "INSERT INTO heads (table_id, version, lance) VALUES ($1, $2, coalesce($3, 0))
-                        ON CONFLICT (table_id) DO NOTHING RETURNING lance",
-                    )
-                    .bind(a.table)
-                    .bind(to)
-                    .bind(lance),
-                    Some(from) => query_as(
-                        "UPDATE heads SET version = $2, lance = coalesce($3, lance)
-                        WHERE table_id = $1 AND version = $4 RETURNING lance",
-                    )
-                    .bind(a.table)
-                    .bind(to)
-                    .bind(lance)
-                    .bind(i(from)),
+                    None => query_as::<_, (i64,)>(INS_HEAD).bind(a.table).bind(to).bind(lance),
+                    Some(from) => query_as(UPD_HEAD).bind(a.table).bind(to).bind(lance).bind(i(from)),
                 };
                 let Some((lance,)) = moved.fetch_optional(&mut *tx).await.ctx(&self.name)? else {
-                    let (t, from) = (a.table.0, a.from);
-                    return Err(Error::Failed(format!("table {t}: head is not {from:?}")));
+                    return Err(Error::Failed(format!("table {}: head is not {:?}", a.table.0, a.from)));
                 };
                 let sql = "INSERT INTO versions (table_id, version, job, committed, rows, lance, kind, round)
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
                 let q = query(sql).bind(a.table).bind(to).bind(a.job).bind(committed).bind(i(a.rows));
                 q.bind(lance).bind(a.kind).bind(r).execute(&mut *tx).await.ctx(&self.name)?;
-                for f in &a.files {
-                    bind_values!(upsert::<File, _>(), f.values()).execute(&mut *tx).await.ctx(&self.name)?;
-                }
-                for c in &a.coverage {
-                    bind_values!(upsert::<Coverage, _>(), c.values()).execute(&mut *tx).await.ctx(&self.name)?;
-                }
+                rows!(a.files => File, a.coverage => Coverage);
             }
             for (t, f) in &round.retired {
                 let Some(a) = round.advances.iter().find(|a| a.table == *t) else {
@@ -328,16 +307,8 @@ impl Catalog {
                 let q = query("UPDATE files SET retired = $1 WHERE id = $2 AND table_id = $3");
                 q.bind(i(a.to)).bind(*f).bind(*t).execute(&mut *tx).await.ctx(&self.name)?;
             }
-            macro_rules! rows {
-                ($($rows:expr => $t:ty),+) => {$(
-                    for row in &$rows {
-                        bind_values!(upsert::<$t, _>(), row.values()).execute(&mut *tx).await.ctx(&self.name)?;
-                    }
-                )+};
-            }
             rows!(round.chains => Chain, round.links => LinkRow, round.values => ValueRow);
-            rows!(round.packs => Pack, round.swaps => Run, round.workers => Worker);
-            rows!(round.coverage => Coverage);
+            rows!(round.packs => Pack, round.swaps => Run, round.workers => Worker, round.coverage => Coverage);
             if let Some(n) = round.logged {
                 query(crate::snapshot::RAISE).bind("edits").bind(i(n + 1)).execute(&mut *tx).await.ctx(&self.name)?;
             }
@@ -345,25 +316,22 @@ impl Catalog {
         })
     }
 
-    /// Fails every queued or running job: its run ended with the process that hosted it.
     pub async fn fail_unfinished(&self) -> Result<()> {
         let sql = "UPDATE jobs SET status = 'failed', finished = $1 WHERE status IN ('queued', 'running')";
         on!(self, p => query(sql).bind(now()).execute(p).await.map(drop)).ctx(&self.name)
     }
 
-    /// Reserves the next `n` values of counter `name`, which starts at 1: the reservation is
-    /// durable before it returns, so no value is handed out twice.
     pub async fn reserve(&self, name: &str, n: u64) -> Result<Range<u64>> {
         Ok(self.reserve_many(&[(name.into(), n)]).await?.remove(0))
     }
 
-    /// `reserve` of several counters in one transaction, in the order given.
     pub async fn reserve_many(&self, counters: &[(String, u64)]) -> Result<Vec<Range<u64>>> {
         on!(self, p => {
             let mut tx = p.begin().await.ctx(&self.name)?;
             let mut out = vec![];
             for (name, n) in counters {
-                let (end,) = query_as::<_, (i64,)>(COUNTER).bind(name).bind(i(*n)).fetch_one(&mut *tx).await.ctx(&self.name)?;
+                let (end,) = query_as::<_, (i64,)>(COUNTER).bind(name).bind(i(*n))
+                    .fetch_one(&mut *tx).await.ctx(&self.name)?;
                 out.push(end as u64 - n..end as u64);
             }
             tx.commit().await.ctx(&self.name)?;
@@ -371,13 +339,11 @@ impl Catalog {
         })
     }
 
-    /// The versions of `t` after `v`, oldest first.
     pub async fn versions_after(&self, t: TableId, v: u64) -> Result<Vec<Version>> {
         let sql = "SELECT * FROM versions WHERE table_id = $1 AND version > $2 ORDER BY version";
         on!(self, p => query_as(sql).bind(t).bind(i(v)).fetch_all(p).await).ctx(&self.name)
     }
 
-    /// Drops coverage of `column` (its recipe changed or the column was dropped).
     pub async fn drop_coverage(&self, t: TableId, column: &str) -> Result<()> {
         let sql = "DELETE FROM coverage WHERE table_id = $1 AND column_name = $2";
         on!(self, p => query(sql).bind(t).bind(column).execute(p).await.map(drop)).ctx(&self.name)

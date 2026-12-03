@@ -1,6 +1,4 @@
-"""Lazy op-call references (definitions.md): `Column`, `Value`, `Table` over their call's `_Node`, and the
-`fg.graph` calls (`Group`) that wired them. Column edits change only this handle; `ir.py` makes IR.
-"""
+"""Lazy op-call references (`Column`, `Value`, `Table`), `_Node`, and `fg.graph` `Group`s."""
 
 import dataclasses
 from collections.abc import Iterable
@@ -11,13 +9,11 @@ from fieldgraph import codec
 if TYPE_CHECKING:
     from fieldgraph.bind import Op
 
-WIRING: list["Group"] = []  # the `fg.graph` calls running now, outermost first
+WIRING: list["Group"] = []
 
 
 @dataclasses.dataclass(eq=False)
 class Group:
-    """One `fg.graph` call: the tables, `(table, column)` assignments and values its wiring defined."""
-
     name: str
     members: list = dataclasses.field(default_factory=list)
 
@@ -40,8 +36,6 @@ class _Node:
 
 
 def _reads(table: "Table", node: "_Node", column: str, ops: dict) -> tuple[bool, bool]:
-    """Whether `node` reads `table`'s `column` (via unnamed prerequisites), and whether only handle-defined
-    columns (`ops` by node id) and no clashing op name."""
     stack, mine, local = [(v, False) for v in (node.cost, *node.args.values())], {node.op.name: node.op}, True
     while stack:
         v, named = stack.pop()
@@ -119,7 +113,7 @@ class Table(_Ref):
     ):
         self._set(_project=project, name=name, _node=node, _editable=editable, _existing=existing)
         self._set(_columns={}, _view=None, _params={}, _over=over, _writers={}, _of=None, _frozen=None)
-        self._set(_groups=_wired(self), _dest=None, _ofs={})  # _ofs: its `of` views, by name
+        self._set(_groups=_wired(self), _dest=None, _ofs={})
 
     def _change(self) -> None:
         if self._frozen:
@@ -150,8 +144,8 @@ class Table(_Ref):
         from fieldgraph import ir
 
         self._columns[column] = Column(self, column, value._node)
-        try:  # refused now, as a table op is (a missing input), never first at run
-            if not local:  # else what it reads was checked when it was named
+        try:
+            if not local:
                 self._project._rt.check(ir.source(self._columns[column])[2])
         except BaseException:
             del self._columns[column]
@@ -164,7 +158,7 @@ class Table(_Ref):
         try:
             self._project._rt.delete_recipe(self.name, column)
         except KeyError:
-            if local is None:  # a definition never sent is undone here alone
+            if local is None:
                 raise
 
     def rename(self, old: str, new: str) -> None:
@@ -179,8 +173,8 @@ class Table(_Ref):
         from fieldgraph import ir
 
         (t := Table(self._project))._set(_of=(self, codec.type_tag(type_), type_))
-        t._set(name=ir.source(t)[0])  # its view's derived name, which SQL reads (K13)
-        self._ofs[t.name] = t  # SQL from this handle plans it before a run submits it
+        t._set(name=ir.source(t)[0])
+        self._ofs[t.name] = t
         return t
 
     def append(self, rows) -> None:

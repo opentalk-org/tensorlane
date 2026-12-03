@@ -1,8 +1,4 @@
-//! Literal sync (R1-6): a define's literal arrives as frames under the request cap, compared with
-//! the table in `_pos` order a batch at a time. Frames equal to the stored rows are dropped; from the
-//! first difference each frame is written as it arrives under one fresh block. Old rows it covers are
-//! held so a re-insert keeps their cells; a reordered row is written without its cells. One version
-//! at the end; none for an unchanged literal.
+//! Literal sync (R1-6): compares incoming literal frames against stored rows in `_pos` order and rewrites the tail.
 
 use crate::Shared;
 use crate::edits::{Ctx, Held, addrs, commit, drop_column, hold, ordered};
@@ -15,30 +11,28 @@ use fg_model::ids::{Key, Pos, RowAddr, TableId};
 use fg_model::rpc::TableOptions;
 use fg_model::wire::{Mark, Msg};
 use fg_model::{Error, Result};
-use fg_store::keymap;
 use fg_store::tables::{self, Change, FileRef};
-use fg_store::{catalog::Catalog, objstore::Store};
+use fg_store::{catalog::Catalog, keymap, objstore::Store};
 use futures::stream::{BoxStream, FuturesOrdered};
 use futures::{StreamExt, TryStreamExt};
 use lance::deps::datafusion::arrow::compute::concat_batches;
-use lance::deps::datafusion::{arrow::util::display::array_value_to_string, common::TableReference as Named};
+use lance::deps::datafusion::arrow::util::display::array_value_to_string;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-/// The most request bytes one rpc may send, blobs aside; larger edits append through a write grant.
-/// A define's literal streams, so the cap is per frame there.
 pub(crate) const REQUEST_BYTES: usize = 64 << 20;
-
 pub(crate) type Frames<'a> = BoxStream<'a, Result<RecordBatch>>;
+const WRITES: usize = 4;
 
-/// A frame's rows in Arrow bytes, as sliced; blobs (bound for packs) count none.
 pub(crate) fn bytes(b: &RecordBatch) -> usize {
     let slice = |c: &arrow_array::ArrayRef| c.to_data().get_slice_memory_size().unwrap_or(usize::MAX);
-    let blob = b.schema().metadata().contains_key(fg_model::rpc::BLOBS);
-    if blob { 0 } else { b.columns().iter().map(slice).fold(0, usize::saturating_add) }
+    if b.schema().metadata().contains_key(fg_model::rpc::BLOBS) {
+        0
+    } else {
+        b.columns().iter().map(slice).fold(0, usize::saturating_add)
+    }
 }
 
-/// A frame within `REQUEST_BYTES`, or of one row: a frame holds at least one.
 pub(crate) fn fits(b: RecordBatch) -> Result<RecordBatch> {
     if b.num_rows() > 1 && bytes(&b) > REQUEST_BYTES {
         return Err(Error::Invalid(format!("a frame of rows over {} MiB", REQUEST_BYTES >> 20)));
@@ -46,7 +40,6 @@ pub(crate) fn fits(b: RecordBatch) -> Result<RecordBatch> {
     Ok(b)
 }
 
-/// A request's rows as they arrive, each frame `fits`.
 pub(crate) fn frames(stream: &fg_link::Stream) -> Frames<'_> {
     Box::pin(futures::stream::unfold(Some(stream), move |stream| async move {
         let frame = match stream?.recv().await {
@@ -62,11 +55,6 @@ pub(crate) fn frames(stream: &fg_link::Stream) -> Frames<'_> {
     }))
 }
 
-/// Fragment writes in flight at once.
-const WRITES: usize = 4;
-
-/// Defines or syncs `table` to the literal `frames`, after storing its `Path` blobs (`rpc::BLOBS`
-/// frames, first). The first frame is checked before anything is written.
 pub(crate) async fn define(
     s: &Arc<Shared>,
     table: &str,
@@ -84,39 +72,45 @@ pub(crate) async fn define(
     let _lock = s.locks.lock([t]).await;
     let cx = Ctx { store: &s.store, catalog: &s.catalog, blocks: &s.blocks };
     let rows = Box::pin(futures::stream::once(async { Ok(first) }).chain(rows));
-    let synced = fg_store::objstore::deferring(sync(&cx, table, rows)).await?;
-    crate::blocks::make(s, t).await?; // a define of no rows makes its table too; a refused one does not
-    if synced {
+    let synced = fg_store::objstore::deferring(sync_seeded(&cx, table, rows)).await?;
+    crate::blocks::make(s, t).await?;
+    if let Some(seed) = synced {
         s.edited(t).await;
-        let s = s.clone(); // off the reply's path: an edit never waits on scheduling
+        if let (Some(schema), Ok(Some(v))) = (seed, s.catalog.head(t).await) {
+            s.facts.seed(t, v, &schema);
+        }
+        let s = s.clone();
         tokio::spawn(async move { s.maintain([t].into()).await });
     }
     Ok(())
 }
 
-/// Syncs editable `table` to the literal `rows` (keyed), in one version; `false` when unchanged.
-pub(crate) async fn sync(cx: &Ctx<'_>, table: &str, mut rows: Frames<'_>) -> Result<bool> {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn sync(cx: &Ctx<'_>, table: &str, rows: Frames<'_>) -> Result<bool> {
+    Ok(sync_seeded(cx, table, rows).await?.is_some())
+}
+
+async fn sync_seeded(cx: &Ctx<'_>, table: &str, mut rows: Frames<'_>) -> Result<Option<Option<Arc<Schema>>>> {
     let t = cx.blocks.defined(table, fg_model::record::TableKind::Editable).await?;
-    let Some(first) = rows.try_next().await? else { return Ok(false) };
+    let Some(first) = rows.try_next().await? else { return Ok(None) };
     if first.num_rows() > 0 {
         let stored = fg_store::schema::fragment_schema(cx.store, cx.catalog, t).await?;
-        // A column the literal lacks goes; so does one whose type the literal's neither fits nor
-        // widens: the literal brings it back retyped.
         let retyped = |f: &Field, c: &arrow_array::ArrayRef| {
-            let (have, t) = (f.data_type(), c.data_type());
-            let join = fg_store::schema::widen(f.name(), have, t).ok();
-            !have.is_null() && join.as_ref() != Some(have) && join.as_ref() != Some(t)
+            let (have, dt) = (f.data_type(), c.data_type());
+            let join = fg_store::schema::widen(f.name(), have, dt).ok();
+            !have.is_null() && join.as_ref() != Some(have) && join.as_ref() != Some(dt)
         };
         let gone =
             |f: &&Arc<Field>| user(f.name()) && first.column_by_name(f.name()).is_none_or(|c| retyped(f, c));
-        let fields = stored.iter().flat_map(|s| s.fields().iter());
-        let gone: Vec<String> = fields.filter(gone).map(|f| f.name().clone()).collect();
-        for column in &gone {
-            drop_column(cx, table, column).await?; // the table follows the literal's columns
+        let cols: Vec<_> =
+            stored.iter().flat_map(|s| s.fields()).filter(gone).map(|f| f.name().clone()).collect();
+        for column in &cols {
+            drop_column(cx, table, column).await?;
         }
     }
     let old = Box::pin(ordered(cx, t)).await?;
-    let recipes = if old.is_none() { vec![] } else { cx.catalog.recipes(t).await? };
+    let fresh = old.is_none();
+    let recipes = if fresh { vec![] } else { cx.catalog.recipes(t).await? };
     let (mut sync, mut block, mut seen) = (Sync::new(old), None, Seen::default());
     let (mut writes, mut files) = (FuturesOrdered::new(), vec![]);
     let mut frame = Some(first);
@@ -143,16 +137,21 @@ pub(crate) async fn sync(cx: &Ctx<'_>, table: &str, mut rows: Frames<'_>) -> Res
     while let Some(written) = writes.next().await {
         files.extend(seen.written(written?));
     }
-    let Some(deletes) = sync.finish().await? else { return Ok(false) };
+    let Some(deletes) = sync.finish().await? else { return Ok(None) };
     if files.is_empty() && deletes.is_empty() {
-        return Ok(false); // an empty literal of a new table
+        return Ok(None);
     }
+    let seed = if fresh && recipes.is_empty() {
+        let frag = |f: &&FileRef| f.kind == tables::FileKind::Fragment;
+        let frags: Vec<_> = files.iter().filter(frag).map(|f| f.schema.as_ref().clone()).collect();
+        (!frags.is_empty()).then(|| Schema::try_merge(frags).ok().map(Arc::new)).flatten()
+    } else {
+        None
+    };
     commit(cx, Change { table: t, files, deletes, job: None }).await?;
-    Ok(true)
+    Ok(Some(seed))
 }
 
-/// Checks that the literal repeats no `_id` past its first difference without holding its ids: against
-/// the runs this define wrote, the frames being written (`WRITES`) and the rows before the difference.
 #[derive(Default)]
 struct Seen {
     runs: Vec<keymap::Run>,
@@ -187,7 +186,6 @@ impl Seen {
         }
     }
 
-    /// A frame's files written: its fragment's key-map run now answers for its ids.
     fn written(&mut self, files: Vec<FileRef>) -> Vec<FileRef> {
         self.writing.pop_front();
         self.runs.extend(files.first().map(keymap::Run::from));
@@ -195,14 +193,12 @@ impl Seen {
     }
 }
 
-/// The table's rows not yet compared, in `_pos` order, with their addresses.
 pub(crate) struct Old {
     rows: Option<BoxStream<'static, Result<RecordBatch>>>,
     next: Option<RecordBatch>,
 }
 
 impl Old {
-    /// Up to `n` next rows, as one batch.
     async fn take(&mut self, n: usize) -> Result<RecordBatch> {
         let (mut out, mut left) = (vec![], n);
         while left > 0 {
@@ -227,7 +223,6 @@ impl Old {
         }
     }
 
-    /// The addresses of the rows left, a batch at a time.
     async fn rest(&mut self) -> Result<Vec<RowAddr>> {
         let mut out = self.next.take().map(|b| addrs(&b)).unwrap_or_default();
         while let Some(rows) = &mut self.rows
@@ -239,16 +234,12 @@ impl Old {
     }
 }
 
-/// Literal sync's state between frames.
 pub(crate) struct Sync {
     old: Old,
-    /// Literal rows compared so far, and the first that differs.
     seen: usize,
     k: Option<usize>,
-    /// The old rows the literal covers from `k`, and where each `_id` among them is.
     held: Vec<RecordBatch>,
     at: Held,
-    /// The `_pos` of the first old row from `k`; `None` when the table ended before it.
     first_held: Option<Pos>,
 }
 
@@ -258,7 +249,6 @@ impl Sync {
         Sync { old: Old { rows, next: None }, seen: 0, k: None, held, at, first_held }
     }
 
-    /// The rows of frame `c` the new version writes, from index `k`; `None` while equal to the table.
     pub(crate) async fn frame(&mut self, c: &RecordBatch) -> Result<Option<(RecordBatch, i64)>> {
         let (len, old) = (c.num_rows(), self.old.take(c.num_rows()).await?);
         if len == 0 {
@@ -285,7 +275,6 @@ impl Sync {
         Ok(Some((c.slice(from, len - from), first)))
     }
 
-    /// The addresses the new version deletes; `None` when the literal equals the table.
     pub(crate) async fn finish(&mut self) -> Result<Option<Vec<RowAddr>>> {
         let beyond = self.old.rest().await?;
         if self.k.is_none() && beyond.is_empty() {
@@ -295,10 +284,17 @@ impl Sync {
     }
 }
 
-/// `rows` with each stored column cast to its stored type. A column that does not widen to it, or
-/// widens past it, fails naming it; an all-null stored column takes the rows' type (`retype_nulls`).
+async fn table_schema(store: &Store, catalog: &Catalog, table: &str) -> Result<arrow_schema::SchemaRef> {
+    let ctx = fg_store::sql::context(store, catalog).await?;
+    let provider = ctx
+        .table_provider(fg_store::sql::table_ref(table))
+        .await
+        .map_err(|e| Error::Failed(format!("table {table}: {e}")))?;
+    Ok(provider.schema())
+}
+
 pub(crate) async fn typed(
-    cx: &crate::edits::Ctx<'_>,
+    cx: &Ctx<'_>,
     (t, table): (TableId, &str),
     rows: &RecordBatch,
 ) -> Result<RecordBatch> {
@@ -306,42 +302,34 @@ pub(crate) async fn typed(
     if catalog.head(t).await?.is_none() {
         return Ok(rows.clone());
     }
-    let schema = async || {
-        let ctx = fg_store::sql::context(store, catalog).await?;
-        let named = if table.starts_with("fg.") { Named::from(table) } else { Named::bare(table) }; // as written
-        let provider =
-            ctx.table_provider(named).await.map_err(|e| Error::Failed(format!("table {table}: {e}")));
-        Ok::<_, Error>(provider?.schema())
-    };
-    let mut stored = schema().await?;
+    let mut stored = table_schema(store, catalog, table).await?;
     if retype_nulls(store, catalog, t, &stored, &rows.schema()).await? | widen(cx, t, &stored, rows).await? {
-        stored = schema().await?;
+        stored = table_schema(store, catalog, table).await?;
     }
     let (mut fields, mut columns) = (vec![], vec![]);
     for (f, c) in rows.schema().fields().iter().zip(rows.columns()) {
-        let (n, t, name) = (f.name(), f.data_type(), fg_store::schema::type_name);
+        let (n, dt, name) = (f.name(), f.data_type(), fg_store::schema::type_name);
         let have = match stored.field_with_name(n) {
-            Ok(have) if name(have.data_type()) != name(t) => have.data_type(),
+            Ok(have) if name(have.data_type()) != name(dt) => have.data_type(),
             _ => {
                 fields.push(f.clone());
                 columns.push(c.clone());
                 continue;
             }
         };
-        if fit(n, Some(have), t) == Fit::Refuse {
-            let value = (0..c.len()).find(|i| c.is_valid(*i)).map(|i| array_value_to_string(c, i));
-            let (have, t) = (have.to_string().to_lowercase(), t.to_string().to_lowercase());
-            let value = value.transpose()?.unwrap_or_default();
-            return Err(Error::Invalid(format!("column {n} holds {have}; {t} value {value:?} does not fit")));
+        if fit(n, Some(have), dt) == Fit::Refuse {
+            let val = (0..c.len()).find(|i| c.is_valid(*i)).map(|i| array_value_to_string(c, i));
+            let (have, dt) = (have.to_string().to_lowercase(), dt.to_string().to_lowercase());
+            let val = val.transpose()?.unwrap_or_default();
+            return Err(Error::Invalid(format!("column {n} holds {have}; {dt} value {val:?} does not fit")));
         }
         columns.push(fg_store::schema::cast(n, c, have)?);
-        fields.push(std::sync::Arc::new(f.as_ref().clone().with_data_type(have.clone())));
+        fields.push(Arc::new(f.as_ref().clone().with_data_type(have.clone())));
     }
     let schema = Schema::new_with_metadata(fields, rows.schema().metadata().clone());
-    Ok(RecordBatch::try_new(std::sync::Arc::new(schema), columns)?)
+    Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
 }
 
-/// Types each all-null stored column `rows` bring values for (with metadata), as one Edit; whether it did.
 async fn retype_nulls(
     store: &Store,
     catalog: &Catalog,
@@ -361,8 +349,7 @@ async fn retype_nulls(
     Ok(!new.is_empty() && crate::edits::schema_edit(catalog, t, retype).await?)
 }
 
-/// Widens each stored column `rows` bring a wider type for, one version each; whether it did.
-async fn widen(cx: &crate::edits::Ctx<'_>, t: TableId, stored: &Schema, rows: &RecordBatch) -> Result<bool> {
+async fn widen(cx: &Ctx<'_>, t: TableId, stored: &Schema, rows: &RecordBatch) -> Result<bool> {
     let mut done = false;
     for f in rows.schema().fields() {
         let Ok(have) = stored.field_with_name(f.name()) else { continue };
@@ -374,7 +361,6 @@ async fn widen(cx: &crate::edits::Ctx<'_>, t: TableId, stored: &Schema, rows: &R
     Ok(done)
 }
 
-/// Rewrites every fragment of `t` by `reshape` (a widen or a recompute), its ids remapped.
 pub(crate) async fn rewrite(cx: &Ctx<'_>, t: TableId, reshape: &tables::Reshape<'_>) -> Result<()> {
     tables::rewrite_all(cx.store, cx.catalog, t, reshape, async |n| cx.blocks.files(n).await).await
 }

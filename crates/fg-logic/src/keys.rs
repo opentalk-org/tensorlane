@@ -7,8 +7,9 @@
 //!   bytes from the client. Placement options never enter.
 //! - `cell_key = Key::derive(Cell, [op_key, constants, arg_0, …, arg_n])`: the call-site constants
 //!   and argument kinds as one opaque digest, then the hash of each argument value read.
-//! - `value_keys`: the hash of an argument value is `Key::derive(Cell, ["value", tag, "null"])` for
-//!   a null and `Key::derive(Cell, ["value", tag, "=", bytes])` otherwise, so it depends on the
+//! - `value_keys`: the hash of an argument value is `Key::derive(Cell, ["value", "null"])` for
+//!   a null (type-independent so widening `Null → Int64 → Float64` keeps cache hits) and
+//!   `Key::derive(Cell, ["value", tag, "=", bytes])` otherwise, so it depends on the
 //!   logical value only, never on chunking, offsets, view layout or dictionary encoding. `tag` is
 //!   the Arrow C data interface format of the logical type: every string type is `u`, every binary
 //!   `z`, a dictionary its value type's tag; a list of any layout is `+l(<item>)`, a struct
@@ -108,11 +109,26 @@ pub fn read_recipes<'a>(
 ) -> Vec<Key> {
     let mut leaves = vec![];
     params.into_iter().for_each(|p| p.leaves(&mut leaves));
-    let reads = |r: &&fg_model::record::Recipe| {
-        let named = |l: &&Param| matches!(l, Param::Column { column, .. } if *column == r.column_name);
-        r.table_id == over && leaves.iter().any(named)
-    };
-    let mut read: Vec<_> = recipes.iter().filter(reads).collect();
+    let mut wanted: std::collections::BTreeSet<&str> = leaves
+        .iter()
+        .filter_map(|l| match l {
+            Param::Column { column, .. } => Some(column.as_str()),
+            _ => None,
+        })
+        .collect();
+    let table: Vec<_> = recipes.iter().filter(|r| r.table_id == over).collect();
+    loop {
+        let before = wanted.len();
+        for r in &table {
+            if wanted.contains(r.column_name.as_str()) {
+                wanted.extend(r.args.0.iter().map(String::as_str));
+            }
+        }
+        if wanted.len() == before {
+            break;
+        }
+    }
+    let mut read: Vec<_> = table.into_iter().filter(|r| wanted.contains(r.column_name.as_str())).collect();
     read.sort_by(|a, b| a.column_name.cmp(&b.column_name));
     read.into_iter().map(|r| r.recipe).collect()
 }
@@ -237,9 +253,9 @@ fn keys_of(col: &dyn Array) -> Result<Vec<Key>> {
             let d = col.as_any_dictionary();
             let values = value_keys(d.values().as_ref())?;
             let at = d.normalized_keys();
-            (0..n).map(|r| if col.is_null(r) { null(&t) } else { values[at[r]] }).collect()
+            (0..n).map(|r| if col.is_null(r) { null() } else { values[at[r]] }).collect()
         }
-        DataType::Null => vec![null(&t); n],
+        DataType::Null => vec![null(); n],
         DataType::Boolean => keyed(col, &t, |r, o| o.push(col.as_boolean().value(r) as u8)),
         DataType::Utf8 => keyed(col, &t, |r, o| o.extend(col.as_string::<i32>().value(r).as_bytes())),
         DataType::LargeUtf8 => keyed(col, &t, |r, o| o.extend(col.as_string::<i64>().value(r).as_bytes())),
@@ -299,8 +315,8 @@ fn keyed_fields(t: &DataType) -> usize {
     fs.len() - usize::from(fg_model::formats::is_blob(fs))
 }
 
-fn null(tag: &str) -> Key {
-    Key::derive(Domain::Cell, &[b"value", tag.as_bytes(), b"null"])
+fn null() -> Key {
+    Key::derive(Domain::Cell, &[b"value", b"null"])
 }
 
 /// The key of each row: null, or `put` writes its bytes.
@@ -308,7 +324,7 @@ fn keyed(col: &dyn Array, tag: &str, put: impl Fn(usize, &mut Vec<u8>)) -> Vec<K
     let nulls = col.logical_nulls();
     let mut bytes = vec![];
     let key = |r: usize| match nulls.as_ref().is_some_and(|n| n.is_null(r)) {
-        true => null(tag),
+        true => null(),
         false => {
             bytes.clear();
             put(r, &mut bytes);

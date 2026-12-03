@@ -1,17 +1,19 @@
-//! Values (N→1 results) as stored and as leases read them: a value's catalog row and content
-//! (`p.get`), and the lease graph with each committed value its ops take in place (`with_values`).
+//! Values (N→1 results) as stored and as leases read them (`p.get`, `with_values`), plus `HeadCache`.
 
 use arrow_array::{ArrayRef, RecordBatch, cast::AsArray};
-use arrow_schema::{Field, Schema};
-use fg_logic::ir::{GraphSpec, Node, Param};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use fg_logic::ir::{GraphSpec, Name, Node, Param};
 use fg_model::fleet::ValueRow;
-use fg_model::ids::{Domain, JobId, Key};
+use fg_model::ids::{Domain, JobId, Key, TableId};
 use fg_model::part::ValueAt;
-use fg_model::record::Query;
+use fg_model::record::{Args, Query};
 use fg_model::{Error, Result};
+use fg_store::{catalog::Catalog, objstore::Store, sql, tables::Change};
 use lance::deps::datafusion::arrow::ipc::writer::StreamWriter;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use lance::deps::datafusion::prelude::SessionContext;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use tokio::sync::OnceCell;
 
 /// The catalog row of the committed value `name`.
 pub(crate) async fn value_at(s: &crate::Shared, name: &str) -> Result<Option<ValueRow>> {
@@ -20,7 +22,7 @@ pub(crate) async fn value_at(s: &crate::Shared, name: &str) -> Result<Option<Val
 }
 
 /// The value of `row` as stored: its column with its field (the codec's tag).
-pub(crate) async fn read_value(s: &crate::Shared, row: ValueRow) -> Result<(arrow_schema::Field, ArrayRef)> {
+pub(crate) async fn read_value(s: &crate::Shared, row: ValueRow) -> Result<(Field, ArrayRef)> {
     use lance::deps::datafusion::arrow::ipc::reader::StreamReader;
     let bytes = match (row.inline, &row.blob) {
         (Some(inline), _) => fg_deps_dylib::fg_deps::bytes::Bytes::from(inline),
@@ -39,56 +41,66 @@ pub(crate) async fn read_value(s: &crate::Shared, row: ValueRow) -> Result<(arro
 /// The value `name` through its field path `fields` (`p.get`).
 pub(crate) async fn value(s: &crate::Shared, name: &str, fields: &[String]) -> Result<RecordBatch> {
     let row = value_at(s, name).await?.ok_or_else(|| Error::NotFound(format!("value {name}")))?;
-    let (_, mut value) = read_value(s, row).await?;
+    let (mut field, mut value) = read_value(s, row).await?;
     for f in fields {
-        let field = value.as_struct_opt().and_then(|s| s.column_by_name(f)).cloned();
-        value = field.ok_or_else(|| Error::Invalid(format!("value {name} has no field {f}")))?;
+        let col = value.as_struct_opt().and_then(|s| s.column_by_name(f)).cloned();
+        let child = match field.data_type() {
+            DataType::Struct(fs) => fs.iter().find(|c| c.name() == f).cloned(),
+            _ => None,
+        };
+        let (Some(child), Some(col)) = (child, col) else {
+            return Err(Error::Invalid(format!("value {name} has no field {f}")));
+        };
+        (field, value) = (child.as_ref().clone(), col);
     }
-    Ok(RecordBatch::try_from_iter([("value", value)])?)
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(vec![field.with_name("value")])), vec![value])?)
 }
 
 /// The catalog row of value record `v` a part of `job` names.
 pub(crate) fn value_row(v: &fg_model::part::ValueRecord, job: JobId) -> ValueRow {
-    let (name, op_key, call_key) = (v.name.clone(), v.op_key, v.call_key);
     let (blob, inline) = match &v.value {
         ValueAt::Blob(hash) => (Some(hash.clone()), None),
         ValueAt::Inline(bytes) => (None, Some(bytes.0.clone())),
     };
-    let committed = crate::jobs::now();
-    ValueRow { project_id: 1, name, op_key, call_key, blob, inline, job, committed }
+    ValueRow {
+        project_id: 1,
+        name: v.name.clone(),
+        op_key: v.op_key,
+        call_key: v.call_key,
+        blob,
+        inline,
+        job,
+        committed: crate::jobs::now(),
+    }
 }
 
-/// A committed value a lease reads: inline, its column and field; else its blob's hash and address.
+/// A committed value a lease reads: inline column+field, or blob hash+address.
 pub(crate) enum Stored {
     Inline(Field, ArrayRef),
     Blob(String, [u8; 16]),
 }
 
-/// `graph` with each committed value its ops take as a constant (`put`) whose key enters the op's
-/// constants; one not committed stays.
+/// `graph` with each committed value substituted as a constant whose key enters the op's constants.
 pub(crate) async fn with_values(s: &crate::Shared, graph: &GraphSpec) -> Result<GraphSpec> {
     let mut stored = BTreeMap::new();
-    for n in graph.nodes.values() {
-        for p in n.leaves() {
-            if let Param::Value { value, .. } = p
-                && !stored.contains_key(value)
-                && let Some(row) = value_at(s, value).await?
-            {
-                let v = match &row.blob {
-                    Some(hash) => Stored::Blob(hash.clone(), s.blob_info(hash).await?.at),
-                    None => read_value(s, row).await.map(|(f, a)| Stored::Inline(f, a))?,
-                };
-                stored.insert(value.clone(), v);
-            }
+    for p in graph.nodes.values().flat_map(Node::leaves) {
+        if let Param::Value { value, .. } = p
+            && !stored.contains_key(value)
+            && let Some(row) = value_at(s, value).await?
+        {
+            let v = match &row.blob {
+                Some(hash) => Stored::Blob(hash.clone(), s.blob_info(hash).await?.at),
+                None => read_value(s, row).await.map(|(f, a)| Stored::Inline(f, a))?,
+            };
+            stored.insert(value.clone(), v);
         }
     }
     let mut g = graph.clone();
     for node in g.nodes.values_mut() {
         let (params, constants) = match node {
-            Node::Column { params, constants, .. } | Node::Rows { params, constants, .. } => {
-                (params, constants)
-            }
-            Node::Value { params, constants, .. } => (params, constants),
+            Node::Column { params, constants, .. }
+            | Node::Rows { params, constants, .. }
+            | Node::Value { params, constants, .. } => (params, constants),
             _ => continue,
         };
         let mut read = vec![];
@@ -102,11 +114,9 @@ pub(crate) async fn with_values(s: &crate::Shared, graph: &GraphSpec) -> Result<
     Ok(g)
 }
 
-/// `p` with its value from `stored` as a constant; `read` gets each key. An inline value is the column
-/// its path selects, keyed by content; a blob value its address and path (`formats::VALUE`), keyed by
-/// hash and path, never copied into a lease.
+/// Substitutes a committed value into `p` as a constant, recording its key in `read`.
 pub(crate) fn put(p: &mut Param, stored: &BTreeMap<String, Stored>, read: &mut Vec<Key>) -> Result<()> {
-    use arrow_array::{FixedSizeBinaryArray, StringArray, StructArray, cast::AsArray};
+    use arrow_array::{FixedSizeBinaryArray, StringArray, StructArray};
     let (value, fields) = match p {
         Param::List(ps) => return ps.iter_mut().try_for_each(|p| put(p, stored, read)),
         Param::Map(ps) => return ps.values_mut().try_for_each(|p| put(p, stored, read)),
@@ -131,36 +141,160 @@ pub(crate) fn put(p: &mut Param, stored: &BTreeMap<String, Stored>, read: &mut V
             let text = |s: &str| Arc::new(StringArray::from(vec![s])) as ArrayRef;
             let at = Arc::new(FixedSizeBinaryArray::try_from_iter([at].into_iter())?) as ArrayRef;
             let blob = StructArray::try_from(vec![("hash", text(hash)), ("name", text(value)), ("at", at)])?;
-            let field = Field::new("value", arrow_array::Array::data_type(&blob).clone(), false);
-            (
-                key,
-                field.with_metadata([(fg_model::formats::VALUE.to_owned(), path)].into()),
-                Arc::new(blob) as _,
-            )
+            let field = Field::new("value", arrow_array::Array::data_type(&blob).clone(), false)
+                .with_metadata([(fg_model::formats::VALUE.to_owned(), path)].into());
+            (key, field, Arc::new(blob) as _)
         }
     };
     let schema = Arc::new(Schema::new(vec![field.with_name("value")]));
     let mut w = StreamWriter::try_new(vec![], &schema)?;
     w.write(&RecordBatch::try_new(schema.clone(), vec![array])?)?;
     w.finish()?;
-    let hex = w.into_inner()?.iter().map(|b| format!("{b:02x}")).collect();
     read.push(key);
-    *p = Param::Constant { hash: key, value: hex };
+    *p = Param::Constant { hash: key, value: w.into_inner()?.iter().map(|b| format!("{b:02x}")).collect() };
     Ok(())
 }
 
-/// Column `n`'s recipe in `graph` (`with_values`: from the values it reads): its column, op key, recipe key, arguments and op name.
-pub(crate) fn recipe(
-    graph: &GraphSpec,
-    n: &fg_logic::ir::Name,
-) -> Option<(String, Key, Key, fg_model::record::Args, String)> {
-    let (fg_logic::ir::Name::Column { column, .. }, Some(node @ Node::Column { op, constants, params, .. })) =
+/// Column `n`'s recipe in `graph`: `(column, op_key, recipe_key, args, op_name)`.
+pub(crate) fn recipe(graph: &GraphSpec, n: &Name) -> Option<(String, Key, Key, Args, String)> {
+    let (Name::Column { column, .. }, Some(node @ Node::Column { op, constants, params, .. })) =
         (n, graph.nodes.get(n))
     else {
         return None;
     };
     let args = node.columns().into_iter().map(String::from).collect();
-    let recipe =
-        fg_logic::keys::recipe_key(&op.op_key, &constants.0, &fg_logic::keys::binding(params.values()));
-    Some((column.clone(), op.op_key, recipe, fg_model::record::Args(args), op.name.clone()))
+    let r = fg_logic::keys::recipe_key(&op.op_key, &constants.0, &fg_logic::keys::binding(params.values()));
+    Some((column.clone(), op.op_key, r, Args(args), op.name.clone()))
+}
+
+/// Head and stored schema per table.
+#[derive(Default)]
+pub struct HeadCache(Mutex<HashMap<TableId, (u64, SchemaRef)>>);
+
+impl HeadCache {
+    fn get(&self, t: TableId, head: Option<u64>) -> Option<SchemaRef> {
+        self.0.lock().unwrap().get(&t).filter(|(v, _)| Some(*v) == head).map(|(_, s)| s.clone())
+    }
+
+    fn put(&self, t: TableId, head: Option<u64>, schema: &SchemaRef) {
+        if let Some(v) = head {
+            self.0.lock().unwrap().insert(t, (v, schema.clone()));
+        }
+    }
+
+    pub fn has(&self, t: TableId, head: Option<u64>) -> bool {
+        self.get(t, head).is_some()
+    }
+
+    /// The schema of `name` at `head`: cached, or read once through the SQL provider.
+    pub async fn schema(
+        &self,
+        ctx: &SessionContext,
+        t: TableId,
+        name: &str,
+        head: Option<u64>,
+    ) -> Result<SchemaRef> {
+        if let Some(s) = self.get(t, head) {
+            return Ok(s);
+        }
+        let table = ctx.table_provider(sql::table_ref(name)).await;
+        let schema = table.map_err(|e| Error::Failed(format!("table {name}: {e}")))?.schema();
+        self.put(t, head, &schema);
+        Ok(schema)
+    }
+
+    /// The schema of `name` at `head`, avoiding a DataFusion session for committed user tables.
+    pub async fn schema_of(
+        &self,
+        store: &Store,
+        catalog: &Catalog,
+        ctx: &OnceCell<SessionContext>,
+        t: TableId,
+        name: &str,
+        head: Option<u64>,
+    ) -> Result<SchemaRef> {
+        if let Some(s) = self.get(t, head) {
+            return Ok(s);
+        }
+        match head {
+            Some(v) if !name.starts_with("fg.") => {
+                let schema = sql::table_schema(store, catalog, t, v).await?;
+                self.put(t, Some(v), &schema);
+                Ok(schema)
+            }
+            _ => {
+                self.schema(ctx.get_or_try_init(|| sql::context(store, catalog)).await?, t, name, head).await
+            }
+        }
+    }
+
+    /// The stored schema of `t`: cached (kept current by rounds/edits), or read once via SQL.
+    pub async fn stored(&self, store: &Store, catalog: &Catalog, t: TableId) -> Result<SchemaRef> {
+        if let Some((_, s)) = self.0.lock().unwrap().get(&t) {
+            return Ok(s.clone());
+        }
+        if let Some(v) = catalog.head(t).await? {
+            let schema = sql::table_schema(store, catalog, t, v).await?;
+            self.put(t, Some(v), &schema);
+            return Ok(schema);
+        }
+        let name = catalog.table_row(t).await?.name;
+        self.schema(&sql::context(store, catalog).await?, t, &name, None).await
+    }
+
+    /// Seeds `t` at `head` from a freshly written fragment schema (no recipes), adding `_job`.
+    pub fn seed(&self, t: TableId, head: u64, fragment: &Schema) {
+        let mut fields: Vec<_> = fragment.fields().iter().cloned().collect();
+        if fragment.field_with_name("_job").is_err() {
+            fields.push(Arc::new(Field::new("_job", DataType::Utf8, true)));
+        }
+        self.0.lock().unwrap().insert(t, (head, Arc::new(Schema::new(fields))));
+    }
+
+    /// Updates `t` after an append of `fragment` advancing `prev` to `head` without schema edits.
+    pub fn appended(&self, t: TableId, prev: Option<u64>, head: u64, fragment: &Schema) {
+        let mut cache = self.0.lock().unwrap();
+        match (prev, cache.get_mut(&t)) {
+            (Some(p), Some((v, schema))) if *v == p && head == p + 1 => {
+                match Schema::try_merge([schema.as_ref().clone(), fragment.clone()]) {
+                    Ok(merged) => (*v, *schema) = (head, Arc::new(merged)),
+                    Err(_) => _ = cache.remove(&t),
+                }
+            }
+            (None, _) if head == 1 => {
+                drop(cache);
+                self.seed(t, head, fragment);
+            }
+            _ => _ = cache.remove(&t),
+        }
+    }
+
+    /// A round committed `changes`, moving each table to the head in `heads`.
+    pub fn committed(&self, changes: &[Change], heads: &BTreeMap<TableId, u64>) {
+        let mut cache = self.0.lock().unwrap();
+        for c in changes {
+            let (Some(&head), Some((v, s))) = (heads.get(&c.table), cache.get_mut(&c.table)) else {
+                continue;
+            };
+            let schemas =
+                std::iter::once(s.as_ref().clone()).chain(c.files.iter().map(|f| f.schema.as_ref().clone()));
+            match Schema::try_merge(schemas) {
+                Ok(merged) => (*v, *s) = (head, Arc::new(merged)),
+                Err(_) => _ = cache.remove(&c.table),
+            }
+        }
+    }
+
+    /// Advances `t`'s cached schema version after a schema-preserving edit (e.g., delete).
+    pub fn bumped(&self, t: TableId, prev: Option<u64>, head: u64) {
+        let mut cache = self.0.lock().unwrap();
+        match (prev, cache.get_mut(&t)) {
+            (Some(p), Some((v, _))) if *v == p => *v = head,
+            _ => _ = cache.remove(&t),
+        }
+    }
+
+    pub fn forget(&self, t: TableId) {
+        self.0.lock().unwrap().remove(&t);
+    }
 }

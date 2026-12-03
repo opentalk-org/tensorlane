@@ -74,6 +74,10 @@ pub struct Facts {
     pub columns: BTreeMap<(String, String), Recorded>,
     /// The tables each view reads, from SQL planning.
     pub view_reads: BTreeMap<String, BTreeSet<String>>,
+    /// The `(table, column)` pairs each planned view actually reads.
+    pub view_cols: BTreeMap<String, BTreeSet<(String, String)>>,
+    /// Tables whose current stored rows were written by a `limit=` run only.
+    pub sampled_tables: BTreeSet<String>,
     /// The op key that last wrote each output: a column, or `Rows(table)` (for `keep=`).
     pub outputs: BTreeMap<Name, Key>,
     /// Column names and Arrow type text forms of each table writers copy.
@@ -113,6 +117,43 @@ pub fn check(g: &GraphSpec, sel: &Selection, facts: &Facts) -> Result<(), PlanEr
             arg_rule(g, sel, facts, name, table, arg)?;
         }
         let reads = tables_read(g, name, facts);
+        for &table in &reads {
+            let writes_rows =
+                sel.run.iter().any(|n| n.table() == Some(table) && !matches!(n, Name::Column { .. }));
+            if !writes_rows && facts.sampled_tables.contains(table) {
+                return Err(PlanError::Sampled { column: table.to_string() });
+            }
+        }
+        if let Name::View(v) = name {
+            for (table, col) in facts.view_cols.get(v).into_iter().flatten() {
+                let col_name = Name::Column { table: table.clone(), column: col.clone() };
+                if sel.run.contains(&col_name) {
+                    continue;
+                }
+                if let Some(Node::Column { op, .. }) = g.nodes.get(&col_name) {
+                    check_col(g, facts, &col_name, table, col, op)?;
+                } else if matches!(
+                    facts.columns.get(&(table.clone(), col.clone())),
+                    Some(Recorded::Sampled(_))
+                ) {
+                    return Err(PlanError::Sampled { column: format!("{table}.{col}") });
+                }
+            }
+        }
+        if let Some(node) = g.nodes.get(name) {
+            for p in node.params().values() {
+                if let Param::Stream { table, column: None, .. } = p {
+                    for ((t, c), rec) in &facts.columns {
+                        if t == table
+                            && matches!(rec, Recorded::Sampled(_))
+                            && !sel.run.contains(&Name::Column { table: t.clone(), column: c.clone() })
+                        {
+                            return Err(PlanError::Sampled { column: format!("{t}.{c}") });
+                        }
+                    }
+                }
+            }
+        }
         for via in g.deps(name).iter().filter(|d| sel.read.contains(d)) {
             let (Name::Column { table, .. } | Name::Writer { source: table, .. }) = via else {
                 continue;
@@ -128,18 +169,7 @@ pub fn check(g: &GraphSpec, sel: &Selection, facts: &Facts) -> Result<(), PlanEr
         else {
             continue;
         };
-        match facts.columns.get(&(table.clone(), column.clone())) {
-            Some(Recorded::Computed(k)) if *k == op.op_key => {}
-            Some(Recorded::Sampled(k)) if *k == op.op_key => {
-                return Err(PlanError::Sampled { column: label(g, name) });
-            }
-            Some(Recorded::Computed(_) | Recorded::Sampled(_)) => {
-                return Err(PlanError::ChangedUpstream { column: label(g, name), op: op.name.clone() });
-            }
-            _ => {
-                return Err(PlanError::NoRecordedCode { column: label(g, name) });
-            }
-        }
+        check_col(g, facts, name, table, column, op)?;
     }
     for table in listed {
         let editable = g.nodes.keys().all(|n| n.table() != Some(table));
@@ -148,6 +178,25 @@ pub fn check(g: &GraphSpec, sel: &Selection, facts: &Facts) -> Result<(), PlanEr
         }
     }
     Ok(())
+}
+
+/// Checks an unlisted computed column `name` against its recorded catalog state.
+fn check_col(
+    g: &GraphSpec,
+    facts: &Facts,
+    name: &Name,
+    table: &str,
+    column: &str,
+    op: &crate::ir::OpSpec,
+) -> Result<(), PlanError> {
+    match facts.columns.get(&(table.to_owned(), column.to_owned())) {
+        Some(Recorded::Computed(k)) if *k == op.op_key => Ok(()),
+        Some(Recorded::Sampled(k)) if *k == op.op_key => Err(PlanError::Sampled { column: label(g, name) }),
+        Some(Recorded::Computed(_) | Recorded::Sampled(_)) => {
+            Err(PlanError::ChangedUpstream { column: label(g, name), op: op.name.clone() })
+        }
+        _ => Err(PlanError::NoRecordedCode { column: label(g, name) }),
+    }
 }
 
 /// The rules for one argument of a running column `name` of `table`.

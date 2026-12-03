@@ -3,31 +3,22 @@
 //! link (contracts.md `GetBlob`: the coordinator answers as a node answers its peers).
 
 use arrow_array::cast::AsArray;
-use arrow_array::{ArrayRef, LargeBinaryArray, RecordBatch, StringArray};
 use fg_embed::Client;
-use fg_model::rpc::BLOBS;
 use fg_model::wire::{BlobGet, Mark, Msg, Reply, Rpc};
 use fg_model::{Error, Result};
 use pyo3::prelude::*;
 use std::ops::Range;
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 
-/// `{hash: path}` as a run's blob rows (`hash` utf8, `bytes` large_binary), each file read once.
-pub(crate) fn blob_rows(blobs: Option<&Bound<pyo3::types::PyDict>>) -> PyResult<Vec<RecordBatch>> {
+/// `{hash: path}` as `(hash, path)` pairs to stream into an RPC.
+pub(crate) fn blob_paths(blobs: Option<&Bound<pyo3::types::PyDict>>) -> PyResult<Vec<(String, PathBuf)>> {
     let Some(blobs) = blobs.filter(|b| !b.is_empty()) else { return Ok(vec![]) };
-    let (mut hashes, mut bytes) = (vec![], vec![]);
+    let mut out = Vec::with_capacity(blobs.len());
     for (hash, path) in blobs.iter() {
-        hashes.push(hash.extract::<String>()?);
-        bytes.push(std::fs::read(path.str()?.to_str()?)?);
+        out.push((hash.extract::<String>()?, PathBuf::from(path.str()?.to_str()?)));
     }
-    let hash: ArrayRef = Arc::new(StringArray::from(hashes));
-    let bytes: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(bytes));
-    let rows = RecordBatch::try_from_iter([("hash", hash), ("bytes", bytes)]).and_then(|b| {
-        let marked = b.schema().as_ref().clone().with_metadata([(BLOBS.into(), String::new())].into());
-        b.with_schema(Arc::new(marked))
-    });
-    Ok(vec![rows.map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?])
+    Ok(out)
 }
 
 /// Where blob `hash` is stored (its pack location) and its length.

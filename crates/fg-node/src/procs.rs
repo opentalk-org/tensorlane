@@ -1,16 +1,8 @@
-//! The process table (core-model §5): worker slots as plain OS processes, launched by language tag.
-//!
-//! A launcher row maps a language tag to the argv that starts a worker; Python is one row. Each
-//! spawn binds a fresh unix socket (memfd carrier) and passes its path in `fg_link::WORKER_ENV`;
-//! the worker dials it and serves calls on the streams the node opens. Workers lead their own
-//! session (`setsid`), die with the spawning thread (`PDEATHSIG`), are the first OOM victims
-//! (`oom_score_adj=1000`), and the node is their subreaper: every second it reaps the orphans of
-//! its workers' sessions. Idle workers are reused across leases and exit after `idle`. A stage's
-//! `Slots` and their call streams are in `tmpdir`.
+//! Worker process table (core-model §5): plain OS processes with pidfds, pooling, and scaling.
 
 use crate::budget::Watched;
 use crate::env::Launch;
-pub(crate) use crate::slots::{Slots, Start, Use};
+pub(crate) use crate::slots::{Slots, Start};
 pub(crate) use crate::tmpdir::CallStream;
 use crate::tmpdir::{WorkerOut, capture};
 use fg_link::{Carrier, Link, Listener};
@@ -20,17 +12,31 @@ use std::collections::BTreeSet;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
-/// Time a stopped worker gets between SIGTERM and SIGKILL.
+use tokio::sync::Semaphore;
+
 const GRACE: Duration = Duration::from_secs(2);
-/// How long a lost call waits for its worker's exit status (the stream closes as it exits).
 const EXIT_WAIT: Duration = Duration::from_millis(500);
 
-/// One row of the launcher table.
+#[derive(Default)]
+pub(crate) enum Use {
+    #[default]
+    Taken,
+    Slot(Option<(Weak<Semaphore>, usize)>, Instant),
+    Stopped,
+}
+
+impl Use {
+    pub(crate) fn idle(&self) -> Option<Instant> {
+        let Use::Slot(room, since) = self else { return None };
+        let free = |r: &(Weak<Semaphore>, usize)| r.0.upgrade().is_none_or(|s| s.available_permits() == r.1);
+        room.as_ref().is_none_or(free).then_some(*since)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Launcher {
     pub lang: String,
@@ -38,14 +44,12 @@ pub struct Launcher {
 }
 
 impl Launcher {
-    /// The Python row: `interpreter` from the worker's uv environment.
     pub fn python(interpreter: &str) -> Launcher {
         let argv = [interpreter, "-m", "fieldgraph.worker"].map(str::to_owned).to_vec();
         Launcher { lang: "python".into(), argv }
     }
 }
 
-/// A running worker process and its link; its pidfd turns readable when it exits.
 pub struct Worker {
     child: Child,
     exited: AsyncFd<OwnedFd>,
@@ -53,39 +57,39 @@ pub struct Worker {
     pub(crate) tag: Arc<Tag>,
 }
 
-/// What the node tracks of a live worker, shared by its `Worker`, `Procs` and the memory monitor.
 pub(crate) struct Tag {
-    /// The worker definition's name, else the language tag.
     pub(crate) name: String,
     pub(crate) lang: String,
-    /// What it serves now: its op (`fg.workers.ops`) and job bundle; an idle process goes to any
-    /// op and job of the same launch. Each call names its bundle (`Slots`).
     pub(crate) serving: Mutex<Launch>,
     pub(crate) pid: u32,
-    /// `memory=` in bytes; 0 for none.
     pub(crate) limit: AtomicU64,
-    /// The memory monitor killed it.
     pub(crate) oom: AtomicBool,
-    /// It takes no new call and exits after its open ones (live scaling).
     pub(crate) draining: AtomicBool,
     pub(crate) using: Mutex<Use>,
-    /// The node signalled it (stop, drop, drain); any other SIGKILL is an OOM kill.
     killed: AtomicBool,
-    /// It died of a SIGKILL the node did not send.
     foreign: AtomicBool,
-    /// A pidfd of the process, for its exit status.
     exit: OwnedFd,
-    /// Its last stderr lines, and where its output lines go.
     pub(crate) out: Arc<WorkerOut>,
-    /// The process was reaped: its pid (and group id) may belong to another process now. Signals
-    /// and the reap hold this lock, so no signal goes out after the reap.
     reaped: Mutex<bool>,
 }
 
 impl Tag {
-    /// Sends `sig` to the worker (through its pidfd) and its process group, unless it was reaped;
-    /// whether it was sent. The group only while the pidfd still reaches the worker: once something
-    /// else reaped it, its pid may name a new worker, which must never get the signal.
+    pub(crate) fn enter(&self, room: Option<(&Arc<Semaphore>, u32)>) -> bool {
+        let mut using = self.using.lock().unwrap();
+        let up = !matches!(*using, Use::Stopped);
+        if up {
+            *using = Use::Slot(room.map(|(s, n)| (Arc::downgrade(s), n as usize)), Instant::now());
+        }
+        up
+    }
+
+    pub(crate) fn stop_idle(&self) {
+        let mut using = self.using.lock().unwrap();
+        if using.idle().is_some() && (*using = Use::Stopped, self.kill_mark()).1 {
+            self.signal(libc::SIGKILL);
+        }
+    }
+
     pub(crate) fn signal(&self, sig: i32) -> bool {
         let reaped = self.reaped.lock().unwrap();
         let (fd, null) = (self.exit.as_raw_fd(), std::ptr::null::<()>());
@@ -95,46 +99,40 @@ impl Tag {
         !*reaped
     }
 
-    /// Reaps the worker once it exited; true when it was.
     fn reap(&self, child: &mut Child) -> bool {
         let mut reaped = self.reaped.lock().unwrap();
         *reaped |= !matches!(child.try_wait(), Ok(None));
         *reaped
     }
 
-    /// The worker's last stderr lines, for an error message.
     pub(crate) fn tail(&self) -> String {
         let tail = Vec::from(self.out.tail.lock().unwrap().clone()).join("\n");
         if tail.is_empty() { tail } else { format!("; its stderr ended:\n{tail}") }
     }
 
-    /// Completes once the process exited (its pidfd turns readable), reaped or not.
+    fn watch(&self) -> Option<AsyncFd<OwnedFd>> {
+        self.exit.try_clone().ok().and_then(|fd| unsafe { AsyncFd::register(fd) }.ok())
+    }
+
     pub(crate) async fn exited(&self) {
-        match self.exit.try_clone().ok().and_then(|fd| unsafe { AsyncFd::register(fd) }.ok()) {
+        match self.watch() {
             Some(fd) => drop(fd.readable().await),
             None => std::future::pending().await,
         }
     }
 
-    /// The worker died of a SIGKILL the node did not send: the kernel's or the cgroup's OOM killer.
-    /// Waits a moment for the exit, since a call stream closes as its process exits.
     pub(crate) async fn killed_elsewhere(&self) -> bool {
-        let fd = self.exit.try_clone().ok().and_then(|fd| unsafe { AsyncFd::register(fd) }.ok());
-        if let Some(fd) = fd.filter(|_| !self.foreign.load(Relaxed)) {
+        if let Some(fd) = self.watch().filter(|_| !self.foreign.load(Relaxed)) {
             drop(tokio::time::timeout(EXIT_WAIT, fd.readable()).await);
             self.settle();
         }
         self.foreign.load(Relaxed)
     }
 
-    /// Reads the exit status without reaping, once the process exited, and records a foreign
-    /// SIGKILL; false while it runs (or once reaped).
     fn settle(&self) -> bool {
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let (id, flags) =
-            (self.exit.as_raw_fd() as libc::id_t, libc::WEXITED | libc::WNOWAIT | libc::WNOHANG);
-        if unsafe { libc::waitid(libc::P_PIDFD, id, &mut info, flags) } != 0 || unsafe { info.si_pid() } == 0
-        {
+        let (id, fl) = (self.exit.as_raw_fd() as libc::id_t, libc::WEXITED | libc::WNOWAIT | libc::WNOHANG);
+        if unsafe { libc::waitid(libc::P_PIDFD, id, &mut info, fl) != 0 || info.si_pid() == 0 } {
             return false;
         }
         let sigkill = info.si_code == libc::CLD_KILLED && unsafe { info.si_status() } == libc::SIGKILL;
@@ -142,7 +140,6 @@ impl Tag {
         true
     }
 
-    /// Before the node signals it: false when it already died, and then how is recorded.
     pub(crate) fn kill_mark(&self) -> bool {
         !self.settle() && !self.killed.swap(true, Relaxed)
     }
@@ -154,48 +151,39 @@ pub struct Procs {
     dir: tempfile::TempDir,
     spawned: AtomicU64,
     pool: Mutex<Vec<(Instant, Worker)>>,
-    /// Live workers past which idle ones exit (`capped`).
-    cap: usize,
-    /// The worker name whose idle processes the reaper spares (`Node::keep_worker`).
+    pub(crate) cap: usize,
     kept: std::sync::OnceLock<String>,
     pub(crate) shared: Arc<Shared>,
 }
 
-/// What the memory monitor and the orphan reaper watch.
 #[derive(Default)]
 pub(crate) struct Shared {
     pub(crate) tags: Mutex<Vec<Weak<Tag>>>,
-    /// The sessions of spawned workers (each worker leads its own) that may still hold a process.
     pub(crate) sessions: Mutex<BTreeSet<u32>>,
     pub(crate) watched: Mutex<Watched>,
-    /// Live scaling targets by worker name (`fg worker scale`): slots grow to them.
     pub(crate) scales: Mutex<std::collections::HashMap<String, usize>>,
-    /// A worker started: the node beats at once, so `fg.workers` lists it (`host::beat`).
     pub(crate) started: tokio::sync::Notify,
+    pub(crate) starting: AtomicUsize,
 }
 
 impl Procs {
-    /// Makes this process the subreaper of the workers it spawns, and reaps their orphans every
-    /// `REAP`; it needs a tokio runtime.
     pub fn new(launchers: Vec<Launcher>, idle: Duration) -> Result<Procs> {
         if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) } != 0 {
             return Err(Error::Failed(format!("subreaper: {}", std::io::Error::last_os_error())));
         }
-        let dir = tempfile::Builder::new().prefix("fgw").tempdir_in(fg_link::socket_dir()?);
-        let dir = dir.map_err(|e| Error::Failed(format!("worker sockets: {e}")))?;
+        let dir = tempfile::Builder::new()
+            .prefix("fgw")
+            .tempdir_in(fg_link::socket_dir()?)
+            .map_err(|e| Error::Failed(format!("worker sockets: {e}")))?;
         let (spawned, pool, shared) = <(AtomicU64, _, Arc<Shared>)>::default();
         tokio::spawn(crate::budget::watch(Arc::downgrade(&shared)));
         Ok(Procs { launchers, idle, dir, spawned, pool, cap: usize::MAX, kept: Default::default(), shared })
     }
 
-    /// At most `n` live workers: a new one first stops the oldest idle ones, and one given back
-    /// while the node is past `n` exits. Workers in use are never stopped.
     pub(crate) fn capped(mut self, n: usize) -> Procs {
-        self.cap = n.max(1);
-        self
+        (self.cap = n.max(1), self).1
     }
 
-    /// The live workers, newest last; those the cap stopped (`tend`) are gone.
     pub(crate) fn tags(&self) -> Vec<Arc<Tag>> {
         let mut tags = self.shared.tags.lock().unwrap();
         tags.retain(|t| t.strong_count() > 0);
@@ -203,27 +191,24 @@ impl Procs {
         tags.iter().filter_map(Weak::upgrade).filter(up).collect()
     }
 
-    /// The workers for a `Beat`.
     pub(crate) fn workers(&self) -> Vec<WorkerState> {
         let idle: BTreeSet<u32> = self.pool.lock().unwrap().iter().map(|(_, w)| w.pid()).collect();
-        let state = |t: &Tag| match () {
-            _ if t.draining.load(Relaxed) => "draining",
-            _ if idle.contains(&t.pid) => "idle",
-            _ => "running",
-        };
-        let tags = self.tags().into_iter();
-        tags.map(|t| WorkerState {
-            name: t.name.clone(),
-            process: t.pid,
-            alive: true,
-            status: state(&t).into(),
-            ops: t.serving.lock().unwrap().op.iter().cloned().collect(),
-        })
-        .collect()
+        self.tags()
+            .into_iter()
+            .map(|t| {
+                let status = if t.draining.load(Relaxed) {
+                    "draining"
+                } else if idle.contains(&t.pid) {
+                    "idle"
+                } else {
+                    "running"
+                };
+                let ops = t.serving.lock().unwrap().op.iter().cloned().collect();
+                WorkerState { name: t.name.clone(), process: t.pid, alive: true, status: status.into(), ops }
+            })
+            .collect()
     }
 
-    /// Live scaling: the slots of `name` grow to `count` on their next call, and the newest
-    /// workers beyond it take no new call and exit after their open ones; idle ones exit now.
     pub(crate) async fn scale(&self, name: &str, count: usize) {
         self.shared.scales.lock().unwrap().insert(name.to_owned(), count);
         let tags: Vec<Arc<Tag>> = self.tags().into_iter().filter(|t| t.name == name).collect();
@@ -232,12 +217,10 @@ impl Procs {
         self.stop(|_, w| excess.contains(&w.pid())).await;
     }
 
-    /// Spares idle workers named `name` from the reaper.
     pub(crate) fn keep(&self, name: &str) {
         drop(self.kept.set(name.into()));
     }
 
-    /// Stops the pooled workers `which` picks.
     async fn stop(&self, which: impl Fn(&Instant, &Worker) -> bool) {
         let gone: Vec<Worker> = {
             let mut pool = self.pool.lock().unwrap();
@@ -248,18 +231,18 @@ impl Procs {
         futures::future::join_all(gone.into_iter().map(Worker::kill)).await;
     }
 
-    /// The interpreter `lang`'s launcher row starts.
     pub(crate) fn interpreter(&self, lang: &str) -> String {
-        let row = self.launchers.iter().find(|l| l.lang == lang);
-        row.and_then(|l| l.argv.first().cloned()).unwrap_or_default()
+        self.launchers
+            .iter()
+            .find(|l| l.lang == lang)
+            .and_then(|l| l.argv.first().cloned())
+            .unwrap_or_default()
     }
 
-    /// An idle worker of `lang`, or a new one.
     pub async fn take(&self, lang: &str) -> Result<Worker> {
         self.take_in(lang, &Launch::default()).await
     }
 
-    /// An idle worker of `lang` started as `launch` says (env, variables, `memory=`), or a new one.
     pub(crate) async fn take_in(&self, lang: &str, launch: &Launch) -> Result<Worker> {
         let reused = {
             let mut pool = self.pool.lock().unwrap();
@@ -272,14 +255,21 @@ impl Procs {
             w.tag.serving.lock().unwrap().clone_from(launch);
             return Ok(w);
         }
-        let all = crate::budget::nodes(); // the process's nodes share its cap (`budget::tend_every`)
+        let in_flight = self.shared.starting.fetch_add(1, Relaxed) + 1;
+        struct Starting<'a>(&'a AtomicUsize);
+        impl Drop for Starting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Relaxed);
+            }
+        }
+        let _guard = Starting(&self.shared.starting);
+        let all = crate::budget::nodes();
         let mut nodes: Vec<&Procs> = all.iter().map(|n| &**n).filter(|n| !std::ptr::eq(*n, self)).collect();
         nodes.push(self);
-        tend(&nodes, self.cap - 1).await;
+        tend(&nodes, self.cap.saturating_sub(in_flight)).await;
         self.spawn(lang, launch).await
     }
 
-    /// Returns a healthy worker to the pool; one the cap stopped in its slot exits.
     pub fn give(&self, w: Worker) {
         let stopped = matches!(std::mem::take(&mut *w.tag.using.lock().unwrap()), Use::Stopped);
         match stopped || w.tag.draining.load(Relaxed) || self.tags().len() > self.cap {
@@ -288,7 +278,6 @@ impl Procs {
         }
     }
 
-    /// Stops the workers idle for `idle` or longer.
     pub async fn reap(&self) {
         self.stop(|at, w| at.elapsed() >= self.idle && self.kept.get() != Some(&w.tag.name)).await;
     }
@@ -310,12 +299,13 @@ impl Procs {
         let (name, tail) =
             (launch.name.clone().unwrap_or_else(|| lang.to_owned()), Arc::<WorkerOut>::default());
         let who = (name.clone(), child.id());
-        let stdout = child.stdout.take().map(|o| capture(o.into(), "stdout", who.clone(), tail.clone()));
-        let err = child.stderr.take().map(|e| capture(e.into(), "stderr", who, tail.clone()));
-        let (_, err) = (stdout.map(tokio::spawn), err.map(tokio::spawn));
+        let _ =
+            child.stdout.take().map(|o| tokio::spawn(capture(o.into(), "stdout", who.clone(), tail.clone())));
+        let err = child.stderr.take().map(|e| tokio::spawn(capture(e.into(), "stderr", who, tail.clone())));
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) };
-        let fd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) });
-        let fd = fd.ok_or_else(|| failed(&std::io::Error::last_os_error()))?;
+        let fd = (fd >= 0)
+            .then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) })
+            .ok_or_else(|| failed(&std::io::Error::last_os_error()))?;
         self.shared.sessions.lock().unwrap().insert(child.id());
         let exited = unsafe { AsyncFd::register(fd) }.map_err(|e| failed(&e))?;
         let link = tokio::select! {
@@ -330,18 +320,29 @@ impl Procs {
         drop(std::fs::remove_file(&socket));
         let (pid, lang, limit, out) = (child.id(), lang.to_owned(), launch.memory.into(), tail);
         let (oom, draining, using, killed, foreign, reaped) = Default::default();
-        let exit = exited.get_ref().try_clone().map_err(|e| failed(&e))?;
-        let serving = Mutex::new(launch.clone());
-        let tag =
-            Tag { name, lang, serving, pid, limit, oom, draining, using, killed, foreign, exit, out, reaped };
-        let tag = Arc::new(tag);
+        let (exit, serving) =
+            (exited.get_ref().try_clone().map_err(|e| failed(&e))?, Mutex::new(launch.clone()));
+        let tag = Arc::new(Tag {
+            name,
+            lang,
+            serving,
+            pid,
+            limit,
+            oom,
+            draining,
+            using,
+            killed,
+            foreign,
+            exit,
+            out,
+            reaped,
+        });
         self.shared.tags.lock().unwrap().push(Arc::downgrade(&tag));
         self.shared.started.notify_one();
         Ok(Worker { child, exited, link: Arc::new(link?), tag })
     }
 }
 
-/// Stops the oldest idle workers of `nodes` (pooled, or in a slot with no call) past `cap` live ones.
 pub(crate) async fn tend(nodes: &[&Procs], cap: usize) {
     let tags: Vec<Arc<Tag>> = nodes.iter().flat_map(|n| n.tags()).collect();
     let idle = |n: &&Procs| n.pool.lock().unwrap().iter().map(|(at, w)| (*at, w.pid())).collect::<Vec<_>>();
@@ -362,7 +363,6 @@ impl Worker {
         &self.link
     }
 
-    /// SIGTERM to the worker's process group, then SIGKILL after the grace time; reaps it.
     pub async fn kill(mut self) {
         if self.tag.kill_mark() {
             self.tag.signal(libc::SIGTERM);
@@ -375,17 +375,16 @@ impl Worker {
     }
 }
 
-/// A worker dropped without `kill`, as when a fence drops its run, dies at once and is reaped.
 impl Drop for Worker {
     fn drop(&mut self) {
-        let ours = self.tag.kill_mark(); // false once it exited or the node already killed it
+        let ours = self.tag.kill_mark();
         if !self.tag.reap(&mut self.child) && ours {
             self.tag.signal(libc::SIGKILL);
             let tag = self.tag.clone();
             std::thread::spawn(move || {
                 let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
                 let (fd, flags) = (tag.exit.as_raw_fd() as libc::id_t, libc::WEXITED | libc::WNOWAIT);
-                unsafe { libc::waitid(libc::P_PIDFD, fd, &mut info, flags) }; // exited, not reaped
+                unsafe { libc::waitid(libc::P_PIDFD, fd, &mut info, flags) };
                 let mut reaped = tag.reaped.lock().unwrap();
                 unsafe { libc::waitpid(tag.pid as i32, std::ptr::null_mut(), libc::WNOHANG) };
                 *reaped = true;

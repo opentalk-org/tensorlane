@@ -1,7 +1,4 @@
-//! Fragment compaction (core-model §3): small fragments' live rows are rewritten into fragments of up
-//! to 2M rows, their cell runs folded to one per column and op key (newest cell per row), key-map runs
-//! in the new tails, so the round's catalog swap is the whole remap. Field renames, drops and retypes
-//! rewrite only the manifest; an edit's re-insert (`reinsert`) rewrites rows with their cells.
+//! Fragment compaction, cell-run folding, metadata schema renames/retypes, and row re-insert.
 
 use crate::catalog::Catalog;
 use crate::commit::{Change, commit};
@@ -10,34 +7,27 @@ use crate::objstore::Store;
 use crate::overlay::{Columns, OverlayTable};
 use crate::tables::{FileRef, write_indexed};
 use crate::{Ctx, cellrun_io};
-use arrow_array::RecordBatch;
-use arrow_array::cast::AsArray;
-use arrow_array::types::UInt64Type;
+use arrow_array::{RecordBatch, cast::AsArray, types::UInt64Type};
 use arrow_schema::{DataType, Field, Schema};
 use fg_model::formats::CellRun;
 use fg_model::ids::{FileId, Key, RowAddr, TableId};
 use fg_model::record::File;
 use fg_model::{Error, Result};
-use futures::TryStreamExt;
-use futures::future::try_join_all;
+use futures::{TryStreamExt, future::try_join_all};
+use lance::dataset::transaction::{Operation, Transaction};
 use lance::deps::datafusion::arrow::compute::concat_batches;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-/// Rows per compacted fragment, at most.
 pub const TARGET: usize = 2_000_000;
-/// A fragment with more cell runs than this on one column is worth folding.
 pub const FOLD: usize = 8;
 
-/// The fragments a compaction wrote and the ones it replaces.
 pub struct Compacted {
     pub written: Vec<FileRef>,
     pub replaced: Vec<FileId>,
 }
 
-/// Rewrites fragments `frags` of `t` at Lance version `v` into new files from `ids`, fragments first,
-/// each with an index run per `index` column; the round committing `written` retires `replaced`.
 pub async fn compact(
     store: &Store,
     t: TableId,
@@ -49,17 +39,12 @@ pub async fn compact(
     rewrite(store, t, v, frags, ids, index, &Reshape::Keep).await
 }
 
-/// What a rewrite of every fragment changes besides the file ids.
 pub enum Reshape<'a> {
-    /// Nothing: a compaction.
     Keep,
-    /// Column `.0` of the rows cast to `.1`.
     Cast(&'a str, &'a DataType),
-    /// These columns' cells are not carried (their input changed) and every row is restamped (`__fg_h`).
     Recompute(&'a [String]),
 }
 
-/// `compact`, with the rows or carried cells changed by `reshape`.
 async fn rewrite(
     store: &Store,
     t: TableId,
@@ -71,7 +56,7 @@ async fn rewrite(
 ) -> Result<Compacted> {
     let table = OverlayTable::new(store, t, Some(v), vec![], vec![], crate::overlay::PLAIN).await?;
     let mut fragments: Vec<&File> = frags.iter().filter(|f| f.id == f.fragment).collect();
-    fragments.sort_by_key(|f| f.id); // `rebased` maps rows in this order
+    fragments.sort_by_key(|f| f.id);
     let reads = fragments
         .iter()
         .map(|f| async { table.read(f.id, Columns::Data, None).await?.try_collect::<Vec<_>>().await });
@@ -92,8 +77,8 @@ async fn rewrite(
     if let Reshape::Recompute(_) = reshape
         && let Ok(at) = data.schema().index_of("__fg_h")
     {
-        let old = data.column(at).as_fixed_size_binary().iter().map(|h| h.unwrap_or_default());
-        let new = old.map(|h| Key::derive(fg_model::ids::Domain::Stamp, &[h]).0);
+        let prev = data.column(at).as_fixed_size_binary().iter().map(|h| h.unwrap_or_default());
+        let new = prev.map(|h| Key::derive(fg_model::ids::Domain::Stamp, &[h]).0);
         let mut columns = data.columns().to_vec();
         columns[at] = Arc::new(arrow_array::FixedSizeBinaryArray::try_from_iter(new)?);
         data = RecordBatch::try_new(data.schema(), columns)?;
@@ -114,7 +99,6 @@ async fn rewrite(
         .step_by(TARGET)
         .map(|s| Ok((id()?, s..(s + TARGET).min(data.num_rows()))))
         .collect::<Result<_>>()?;
-    // The folded runs: per (column, op key), the committed runs oldest first.
     let mut cell_files: Vec<&File> = frags.iter().filter(|f| f.id != f.fragment).collect();
     cell_files.sort_by_key(|f| f.id.0);
     let runs = try_join_all(cell_files.into_iter().map(|f| cellrun_io::read_cached(store, f))).await?;
@@ -143,13 +127,12 @@ async fn rewrite(
         .map(|((f, r), on)| write_indexed(store, t, *f, &data.slice(r.start, r.len()), (index, on)));
     let folded = cells.iter().map(|(id, run)| cellrun_io::write(store, t, *id, run));
     let (written, folded) = futures::try_join!(try_join_all(written), try_join_all(folded))?;
-    let written = written.into_iter().chain(folded).collect();
-    Ok(Compacted { written, replaced: frags.iter().map(|f| f.id).collect() })
+    Ok(Compacted {
+        written: written.into_iter().chain(folded).collect(),
+        replaced: frags.iter().map(|f| f.id).collect(),
+    })
 }
 
-/// Rewrites every live fragment of `t` in one version, carrying cells and key-map runs, with ids from
-/// `ids(n)`, asked for the `n` it takes after the read. `Cast` widens a column; `Recompute` serves an
-/// input renamed in place: every reader of `t` and each named column recomputes.
 pub async fn rewrite_all(
     store: &Store,
     catalog: &Catalog,
@@ -157,7 +140,7 @@ pub async fn rewrite_all(
     reshape: &Reshape<'_>,
     ids: impl AsyncFnOnce(u64) -> Result<Range<u64>>,
 ) -> Result<()> {
-    let Some(head) = catalog.head_row(t).await? else { return Ok(()) }; // no version (dropped): no files
+    let Some(head) = catalog.head_row(t).await? else { return Ok(()) };
     let (v, files) =
         (if head.lance == 0 { head.version } else { head.lance }, catalog.files(t, head.version).await?);
     let index: Vec<String> =
@@ -172,46 +155,33 @@ pub async fn rewrite_all(
         retired.extend(done.replaced.into_iter().map(|r| (t, r)));
     }
     let change = Change { table: t, files: written, deletes: vec![], job: None };
-    crate::commit::commit_with(
-        store,
-        catalog,
-        &[change],
-        crate::catalog::RoundRecord { retired, ..Default::default() },
-    )
-    .await
+    let rec = crate::catalog::RoundRecord { retired, ..Default::default() };
+    crate::commit::commit_with(store, catalog, &[change], rec).await
 }
 
-/// The file ids a rewrite of `files` takes: per fragment, one per `TARGET` rows and one per cell run.
 fn need(files: &[File]) -> u64 {
     files.iter().map(|f| if f.id == f.fragment { f.rows.div_ceil(TARGET as u64).max(1) } else { 1 }).sum()
 }
 
-/// Rows per compacted fragment once the manifest holds more than `BIG_MANIFEST` bytes.
 pub const TARGET_BIG: usize = 4_000_000;
 const BIG_MANIFEST: u64 = 200_000;
-/// The bytes of files one compaction reads, at most (a single fragment may exceed it).
 pub const BUDGET: u64 = 256 << 20;
-
-/// Fragments group with those of their size tier (rows within a factor of 8), so a row is rewritten
-/// about log₈(target ÷ its first fragment) times, not with every group of new fragments after it.
 const TIER: u64 = 8;
 
-/// The compactions worth running over live `files`: per size tier, fragments in order, grouped up to
-/// the row target and `BUDGET` bytes; a group of one only when its runs need folding (`worth`).
 pub fn plan(files: &[File], manifest: u64) -> Vec<Vec<FileId>> {
     let target = if manifest > BIG_MANIFEST { TARGET_BIG } else { TARGET } as u64;
     let of = |id: FileId| files.iter().filter(move |f| f.fragment == id);
     let mut groups = vec![];
     let mut keep = |group: Vec<FileId>| {
-        let fold = || worth(&of(group[0]).cloned().collect::<Vec<_>>());
-        if group.len() > 1 || (group.len() == 1 && fold()) {
+        if group.len() > 1 || (group.len() == 1 && worth(&of(group[0]).cloned().collect::<Vec<_>>())) {
             groups.push(group);
         }
     };
     let mut tiers: BTreeMap<u32, Vec<&File>> = BTreeMap::new();
-    for f in files.iter().filter(|f| f.id == f.fragment) {
-        tiers.entry(f.rows.max(1).ilog(TIER)).or_default().push(f);
-    }
+    files
+        .iter()
+        .filter(|f| f.id == f.fragment)
+        .for_each(|f| tiers.entry(f.rows.max(1).ilog(TIER)).or_default().push(f));
     for fragments in tiers.into_values() {
         let (mut group, mut rows, mut bytes) = (vec![], 0, 0);
         for f in fragments {
@@ -230,7 +200,6 @@ pub fn plan(files: &[File], manifest: u64) -> Vec<Vec<FileId>> {
     groups
 }
 
-/// Whether the fragment whose files are `files` is worth compacting: too many runs on a column.
 pub fn worth(files: &[File]) -> bool {
     let mut per: BTreeMap<&str, usize> = BTreeMap::new();
     files.iter().filter_map(|f| f.column_name.as_deref()).for_each(|c| *per.entry(c).or_default() += 1);
@@ -241,8 +210,6 @@ pub fn worth(files: &[File]) -> bool {
 #[path = "tests/compact.rs"]
 mod tests;
 
-/// Renames field `old` of `t` to `new`, or drops it (`None`), in a manifest over Lance version
-/// `lance`; returns its Lance version. Data files are untouched: Lance maps fields by id.
 pub async fn rename_field(
     store: &Store,
     t: TableId,
@@ -264,50 +231,39 @@ pub async fn rename_field(
             schema = schema.project(&kept).ctx("schema")?;
         }
     }
-    let op = lance::dataset::transaction::Operation::Project { schema, preserves_nullability: true };
+    let op = Operation::Project { schema, preserves_nullability: true };
     let base = object_store::path::Path::from(store.table_path(t));
-    Ok(crate::stage::put_manifest(
-        store,
-        &base,
-        lance::dataset::transaction::Transaction::new(m.version, op, None),
-        Some(&m),
-        None,
-        &[],
-    )
-    .await?
-    .version)
+    Ok(crate::stage::put_manifest(store, &base, Transaction::new(m.version, op, None), Some(&m), None, &[])
+        .await?
+        .version)
 }
 
-/// Gives all-null column `column` of `t` at Lance version `lance` type `to` (with metadata): a new
-/// field replaces it, read as null in existing fragments (metadata only). Returns the Lance version.
-pub async fn retype(
-    store: &Store,
-    t: TableId,
-    lance: u64,
-    column: &str,
-    to: &arrow_schema::Field,
-) -> Result<u64> {
+pub async fn retype(store: &Store, t: TableId, lance: u64, column: &str, to: &Field) -> Result<u64> {
     let m = store.manifest(t, lance).await?;
-    let at = m.schema.fields.iter().position(|f| f.name == column);
-    let at = at.ok_or_else(|| Error::NotFound(format!("column {column}")))?;
-    if m.schema.fields[at].data_type() != arrow_schema::DataType::Null {
+    let at = m
+        .schema
+        .fields
+        .iter()
+        .position(|f| f.name == column)
+        .ok_or_else(|| Error::NotFound(format!("column {column}")))?;
+    if m.schema.fields[at].data_type() != DataType::Null {
         return Err(Error::Invalid(format!(
             "column {column} holds values; only an all-null column is retyped"
         )));
     }
     let kept: Vec<&str> = m.schema.fields.iter().map(|f| f.name.as_str()).filter(|n| *n != column).collect();
-    let new = arrow_schema::Schema::new(vec![to.clone().with_name(column).with_nullable(true)]);
+    let new = Schema::new(vec![to.clone().with_name(column).with_nullable(true)]);
     let mut schema = m.schema.project(&kept).ctx("schema")?.merge(&new).ctx("schema")?;
     schema.try_set_field_id(Some(m.max_field_id())).ctx("schema")?;
     let field = schema.fields.pop().expect("the merged field comes last");
     schema.fields.insert(at, field);
-    let op = lance::dataset::transaction::Operation::Project { schema, preserves_nullability: true };
+    let op = Operation::Project { schema, preserves_nullability: true };
     let base = object_store::path::Path::from(store.table_path(t));
-    let tx = lance::dataset::transaction::Transaction::new(m.version, op, None);
-    Ok(crate::stage::put_manifest(store, &base, tx, Some(&m), None, &[]).await?.version)
+    Ok(crate::stage::put_manifest(store, &base, Transaction::new(m.version, op, None), Some(&m), None, &[])
+        .await?
+        .version)
 }
 
-/// Moves one cell of `column` from the deleted row `from` to row `to` of the re-inserted rows.
 #[derive(Clone, Debug)]
 pub struct Carry {
     pub from: RowAddr,
@@ -315,7 +271,6 @@ pub struct Carry {
     pub column: String,
 }
 
-/// Deletes `delete` and re-inserts `rows` as a fragment with its carried cells, in one version.
 #[derive(Clone, Debug)]
 pub struct Reinsert {
     pub table: TableId,
@@ -323,37 +278,34 @@ pub struct Reinsert {
     pub rows: RecordBatch,
     pub carry: Vec<Carry>,
     pub ids: Range<u64>,
-    /// The table's `index=` columns: the fragment carries their runs.
     pub index: Vec<String>,
 }
 
-/// Returns the written files: the fragment, then one cell run per carried column.
 pub async fn reinsert(store: &Store, catalog: &Catalog, e: Reinsert) -> Result<Vec<FileRef>> {
     let (t, delete) = (e.table, e.delete.clone());
     let written = reinsert_files(store, catalog, e).await?;
-    let change = Change { table: t, files: written.clone(), deletes: delete, job: None };
-    commit(store, catalog, &[change]).await?;
+    commit(store, catalog, &[Change { table: t, files: written.clone(), deletes: delete, job: None }])
+        .await?;
     Ok(written)
 }
 
-/// `reinsert`'s files, uncommitted: carried cells read in one parallel step, then files written in parallel.
 pub async fn reinsert_files(store: &Store, catalog: &Catalog, e: Reinsert) -> Result<Vec<FileRef>> {
-    let t = e.table;
-    let mut ids = e.ids.clone().map(FileId);
+    let (t, mut ids) = (e.table, e.ids.clone().map(FileId));
     let mut next = || ids.next().ok_or_else(|| Error::Invalid("re-insert: out of file ids".into()));
     let fragment = next()?;
     let (recipes, files) = match (e.carry.is_empty(), catalog.head(t).await?) {
         (false, Some(head)) => futures::try_join!(catalog.recipes(t), catalog.files(t, head))?,
-        _ => Default::default(), // nothing carried, or a new table
+        _ => Default::default(),
     };
     let mut columns: BTreeMap<&str, Vec<&Carry>> = BTreeMap::new();
-    for c in &e.carry {
-        columns.entry(&c.column).or_default().push(c);
-    }
+    e.carry.iter().for_each(|c| columns.entry(&c.column).or_default().push(c));
     let mut reads = vec![];
     for (column, carry) in &columns {
-        let recipe = recipes.iter().find(|r| r.column_name == *column);
-        let op_key = recipe.ok_or_else(|| Error::Invalid(format!("no recipe for {column}")))?.op_key;
+        let op_key = recipes
+            .iter()
+            .find(|r| r.column_name == *column)
+            .ok_or_else(|| Error::Invalid(format!("no recipe for {column}")))?
+            .op_key;
         let on = |f: &&File| {
             f.column_name.as_deref() == Some(*column) && f.op_key == Some(op_key) && f.id != f.fragment
         };
@@ -373,15 +325,17 @@ pub async fn reinsert_files(store: &Store, catalog: &Catalog, e: Reinsert) -> Re
         let runs: Vec<CellRun> = read.iter().filter(|r| r.0 == column).map(|r| r.1.clone()).collect();
         let op_key = runs.first().map(|r| r.op_key);
         carry.sort_by_key(|c| c.to);
-        let picked = carry.iter().filter_map(|c| Some((c.to, cellrun_io::cell(&runs, c.from, op_key?)?)));
-        let picked: Vec<_> = picked.collect();
+        let picked: Vec<_> =
+            carry.iter().filter_map(|c| Some((c.to, cellrun_io::cell(&runs, c.from, op_key?)?))).collect();
         if let (Some(op_key), false) = (op_key, picked.is_empty()) {
             gathered.push((next()?, cellrun_io::gather(fragment, column, op_key, &runs, &picked)?));
         }
     }
     let writes = gathered.iter().map(|(id, run)| cellrun_io::write(store, t, *id, run));
     let cells: Vec<CellRun> = gathered.iter().map(|g| g.1.clone()).collect();
-    let data = write_indexed(store, t, fragment, &e.rows, (&e.index, &cells));
-    let (data, runs) = futures::try_join!(data, try_join_all(writes))?;
+    let (data, runs) = futures::try_join!(
+        write_indexed(store, t, fragment, &e.rows, (&e.index, &cells)),
+        try_join_all(writes)
+    )?;
     Ok(std::iter::once(data).chain(runs).collect())
 }

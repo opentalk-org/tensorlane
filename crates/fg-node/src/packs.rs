@@ -1,37 +1,25 @@
-//! A publisher's sender and checkpoint packs. One task sends the parts, in seq order, each once
-//! its files' PUTs landed: the lease goes on meanwhile. Checkpoint packs: each checkpoint is a pack of its own, named by its part as
-//! pending while its PUT runs, then `Landed` (O-R9). This lease's chain hosts read them back by
-//! hash (`Packed`), before or after they land. When a round names a pack a GC sweep marked, the
-//! coordinator refuses that part and every later one (`Refused { Transient }`): the publisher
-//! copies the refused parts' checkpoints to fresh packs and sends the parts again, in order,
-//! under the same seqs. Failure records go out the same way, as fragments of `fg.errors`.
+//! Publisher part sender, checkpoint packs (O-R9), and transient-refusal repack/resend.
 
 use super::{Entry, Publisher};
-use crate::serve::Puts;
-use crate::upload::Outbox;
-use arrow_array::builder::FixedSizeBinaryBuilder;
-use arrow_array::cast::AsArray;
-use arrow_array::{Array, ArrayRef, StructArray};
+use crate::{serve::Puts, upload::Outbox};
+use arrow_array::{Array, ArrayRef, StructArray, builder::FixedSizeBinaryBuilder, cast::AsArray};
 use fg_link::Stream;
 use fg_model::formats::{self, Span};
-use fg_model::ids::FileId;
+use fg_model::ids::{FileId, Key};
 use fg_model::wire::{DataFile, ErrorKind, Ids, Landed, Msg, PackFile, Part, Refused, Round};
 use fg_model::{Error, Result};
-use fg_store::blobs::PackWriter;
-use fg_store::objstore::Store;
-use fg_store::tables::FileRef;
-use futures::FutureExt;
-use futures::future::{BoxFuture, Shared};
+use fg_store::{blobs::PackWriter, objstore::Store, tables::FileRef};
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
 use lance::deps::datafusion::arrow::compute::concat_batches;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
-/// Parts handed to the sender and not yet sent, at most: the edge credit of parts in flight.
 pub(crate) const IN_FLIGHT: usize = 8;
 
-/// What the sender sends, in order: a part once its files' PUTs (`writes`) landed, then its
-/// checkpoints' `Landed` as each lands; a part again (a rewind); or a mark that all before went.
 pub(crate) enum Send {
     Part { ids: Option<Ids>, part: Part, writes: Vec<Write>, landing: Vec<(u64, FileId, Put)> },
     Again(Option<Ids>, Part),
@@ -39,11 +27,8 @@ pub(crate) enum Send {
 }
 type Write = tokio::task::JoinHandle<Result<Entry>>;
 
-/// Sent parts not yet acked, each with its `Ids`, for a resend.
 pub(crate) type Unacked = Arc<Mutex<VecDeque<(Option<Ids>, Part)>>>;
 
-/// Sends a publisher's parts in seq order, each once its PUTs landed, so the lease never waits
-/// for a PUT and part N+1's files upload while part N's round commits. Ends at the first error.
 pub(crate) async fn sender(
     mut rx: mpsc::Receiver<Send>,
     stream: Arc<Stream>,
@@ -74,8 +59,6 @@ pub(crate) async fn sender(
                     u.push_back((ids.clone(), part.clone()));
                 }
                 send(ids, part).await?;
-                // Each `Landed` goes as its PUT finishes, not with the next part: the round that
-                // commits the part waits for it (O-R9). `land` still reports a failed PUT.
                 for (seq, id, put) in landing {
                     let (stream, landed) = (stream.clone(), Msg::Landed(Landed { seq, files: vec![id] }));
                     tokio::spawn(async move {
@@ -90,28 +73,40 @@ pub(crate) async fn sender(
     Ok(())
 }
 
-/// A checkpoint pack's PUT; its error as text, as the result is shared.
 pub(crate) type Put = Shared<BoxFuture<'static, std::result::Result<PackFile, String>>>;
+pub(crate) type Packed = Arc<Mutex<BTreeMap<String, (Span, Put, Option<Arc<[u8]>>)>>>;
 
-/// This lease's checkpoints by blob hash: where each is and its PUT.
-pub(crate) type Packed = Arc<Mutex<BTreeMap<String, (Span, Put)>>>;
+pub(crate) struct OpenPack {
+    id: FileId,
+    off: u64,
+    entries: Vec<(String, Key, Span, Arc<[u8]>)>,
+    put: Put,
+    tx: tokio::sync::oneshot::Sender<std::result::Result<PackFile, String>>,
+}
 
-/// The part entry of fragment `id`, written as `f`.
+impl OpenPack {
+    fn new(id: FileId) -> OpenPack {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let put = async move { rx.await.unwrap_or_else(|_| Err("checkpoint pack dropped".into())) }
+            .boxed()
+            .shared();
+        OpenPack { id, off: 0, entries: vec![], put, tx }
+    }
+}
+
 pub(crate) fn data_file(id: FileId, f: FileRef) -> DataFile {
-    let columns = f.schema.fields().iter().map(|c| (c.name().clone(), fg_store::schema::field_text(c)));
-    let (columns, extra, span) = (columns.collect(), f.extra, f.span);
-    DataFile { id, rows: f.rows, size: f.size, tail: f.tail, columns, extra, span }
+    let columns =
+        f.schema.fields().iter().map(|c| (c.name().clone(), fg_store::schema::field_text(c))).collect();
+    DataFile { id, rows: f.rows, size: f.size, tail: f.tail, columns, extra: f.extra, span: f.span }
 }
 
 impl Publisher {
-    /// Writes the records buffered so far (failure records, or call records) as one fragment of
-    /// `errors_to`'s dataset, its rows at the next positions of the lease's block of it: a file of
-    /// the next part when it is this publisher's table (`fg.calls`), else one of its `errors`.
     pub async fn write_errors(&mut self, store: &Store) -> Result<()> {
         let Some(first) = self.errors.first() else { return Ok(()) };
         let records = concat_batches(&first.schema(), &std::mem::take(&mut self.errors))?;
-        let no_block = || Error::Invalid("records, but the lease names no block of their dataset".into());
-        let (name, job, t, at) = self.errors_to.ok_or_else(no_block)?;
+        let (name, job, t, at) = self
+            .errors_to
+            .ok_or_else(|| Error::Invalid("records, but the lease names no block of their dataset".into()))?;
         let rows = fg_store::system::dataset_rows(name, &records, job, at)?;
         let (id, own, store) =
             (self.room(rows.get_array_memory_size() as u64).await?, t == self.table(), store.clone());
@@ -124,8 +119,6 @@ impl Publisher {
         Ok(())
     }
 
-    /// Writes the records of each table of the lease. A sibling short of file ids first publishes
-    /// every table, as this publisher does (`space`): the round that refills them sees their use.
     pub async fn write_records(&mut self, store: &Store) -> Result<()> {
         self.write_errors(store).await?;
         for i in 0..self.siblings.len() {
@@ -137,93 +130,147 @@ impl Publisher {
         Ok(())
     }
 
-    /// Packs checkpoint `bytes` (blob `hash`, 64 hex) as a pack of its own, named by the next part
-    /// as pending while its PUT runs (O-R9); `Landed` follows the PUT (`land`). Returns the pack.
     pub async fn checkpoint(&mut self, store: &Store, hash: &str, bytes: Vec<u8>) -> Result<FileId> {
-        let (key, len) = (fg_store::blobs::key(hash)?, bytes.len() as u64);
-        let id = self.room(len).await?;
-        let run = formats::encode(&[(key, Span { pack: id, off: 0, len })])?;
-        let size = len + run.len() as u64;
-        self.next.packs.push(PackFile { id, size, tail: len..size });
-        self.next.pending.push(id);
-        self.store = Some(store.clone());
-        let store = store.clone();
-        let put = tokio::spawn(async move {
-            let mut pack = PackWriter::new(id);
-            pack.push(key, bytes.into());
-            pack.finish(&store).await
-        });
-        let put = async move { put.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string()) };
-        let put = put.boxed().shared();
-        self.packed.lock().unwrap().insert(hash.to_owned(), (Span { pack: id, off: 0, len }, put.clone()));
-        self.landing.push((0, id, put));
+        let id = self.pack(store, hash, bytes).await?.pack;
+        self.seal_pack()?;
         Ok(id)
     }
 
-    /// `values` with each blob a worker put (a `{hash, at}` struct with no `at`, its bytes in
-    /// `puts`) packed as a pack of its own and its `at` set; one packed here already is reused.
-    pub(crate) async fn put_blobs(
-        &mut self,
-        store: &Store,
-        values: ArrayRef,
-        puts: &Puts,
-    ) -> Result<ArrayRef> {
-        let Some(s) = values.as_struct_opt().filter(|s| formats::is_blob(s.fields())) else {
-            return Ok(values);
+    pub async fn pack(&mut self, store: &Store, hash: &str, bytes: Vec<u8>) -> Result<Span> {
+        if let Some(e) = self.packed.lock().unwrap().get(hash) {
+            return Ok(e.0);
+        }
+        let (key, len) = (fg_store::blobs::key(hash)?, bytes.len() as u64);
+        let fits = self.open_pack.as_ref().is_some_and(|p| {
+            len <= fg_store::blobs::OWN_PACK as u64 && p.off + len <= fg_store::blobs::PACK as u64
+        });
+        if !fits {
+            self.seal_pack()?;
+        }
+        let held = match self.open_pack.is_some().then(|| self.outbox.try_hold(len)) {
+            Some(Some(h)) => (self.held.push(h), true).1,
+            Some(None) => (self.publish_all(Round::Now).await?, false).1,
+            None => false,
         };
-        let (hashes, ats) = (s.column(0).as_string::<i32>(), s.column(2).as_fixed_size_binary());
-        if ats.null_count() == s.null_count() {
-            return Ok(values);
+        if !held {
+            self.open_pack = Some(OpenPack::new(self.room(len).await?));
         }
-        let mut at = FixedSizeBinaryBuilder::with_capacity(s.len(), 16);
-        for i in 0..s.len() {
-            let h = hashes.is_valid(i).then(|| hashes.value(i));
-            let mut span = h.and_then(|h| self.packed.lock().unwrap().get(h).map(|e| e.0));
-            let put = h.filter(|_| span.is_none() && ats.is_null(i));
-            let put = put.and_then(|h| Some((h, puts.lock().unwrap().remove(h)?)));
-            if let Some((h, bytes)) = put {
-                let len = bytes.len() as u64;
-                span = Some(Span { pack: self.checkpoint(store, h, bytes).await?, off: 0, len });
-            }
-            match (ats.is_valid(i), span) {
-                (true, _) => at.append_value(ats.value(i))?,
-                (false, Some(span)) => at.append_value(formats::blob_at(span))?,
-                (false, None) => at.append_null(),
-            }
-        }
-        let columns = vec![s.column(0).clone(), s.column(1).clone(), Arc::new(at.finish()) as ArrayRef];
-        Ok(Arc::new(StructArray::try_new(s.fields().clone(), columns, s.nulls().cloned())?))
+        self.store = Some(store.clone());
+        let open = self.open_pack.as_mut().expect("open pack");
+        let (span, mem): (_, Arc<[u8]>) = (Span { pack: open.id, off: open.off, len }, bytes.into());
+        open.off += len;
+        open.entries.push((hash.to_owned(), key, span, mem.clone()));
+        self.packed.lock().unwrap().insert(hash.to_owned(), (span, open.put.clone(), Some(mem)));
+        Ok(span)
     }
 
-    /// Hands `s` to the sender, answering refusals meanwhile; the sender's error if it ended.
+    pub(super) fn seal_pack(&mut self) -> Result<()> {
+        let Some(open) = self.open_pack.take() else { return Ok(()) };
+        let mut sorted: Vec<_> = open.entries.iter().map(|(_, k, s, _)| (*k, *s)).collect();
+        sorted.sort_by_key(|e| e.0);
+        let size = open.off + formats::encode(&sorted)?.len() as u64;
+        self.next.packs.push(PackFile { id: open.id, size, tail: open.off..size });
+        self.next.pending.push(open.id);
+        let (store, packed, id, tx, entries) =
+            (self.store.clone().expect("pack store"), self.packed.clone(), open.id, open.tx, open.entries);
+        tokio::spawn(async move {
+            let mut pack = PackWriter::new(id);
+            let hashes: Vec<_> =
+                entries.into_iter().map(|(h, k, _, m)| (pack.push(k, m.to_vec().into()), h).1).collect();
+            let res = pack.finish(&store).await.map_err(|e| e.to_string());
+            if res.is_ok() {
+                let mut map = packed.lock().unwrap();
+                hashes.into_iter().for_each(|h| {
+                    if let Some(e) = map.get_mut(&h).filter(|e| e.0.pack == id) {
+                        e.2 = None;
+                    }
+                });
+            }
+            let _ = tx.send(res);
+        });
+        self.landing.push((0, id, open.put));
+        Ok(())
+    }
+
+    pub(crate) fn put_blobs<'a>(
+        &'a mut self,
+        store: &'a Store,
+        values: ArrayRef,
+        puts: &'a Puts,
+    ) -> BoxFuture<'a, Result<ArrayRef>> {
+        Box::pin(async move {
+            if let Some(s) = values.as_struct_opt() {
+                if formats::is_blob(s.fields()) {
+                    let (hashes, ats) = (s.column(0).as_string::<i32>(), s.column(2).as_fixed_size_binary());
+                    if ats.null_count() == s.null_count() {
+                        return Ok(values);
+                    }
+                    let mut at = FixedSizeBinaryBuilder::with_capacity(s.len(), 16);
+                    for i in 0..s.len() {
+                        let h = hashes.is_valid(i).then(|| hashes.value(i));
+                        let mut span = h.and_then(|h| self.packed.lock().unwrap().get(h).map(|e| e.0));
+                        let put = h
+                            .filter(|_| span.is_none() && ats.is_null(i))
+                            .and_then(|h| Some((h, puts.lock().unwrap().remove(h)?)));
+                        if let Some((h, bytes)) = put {
+                            span = Some(self.pack(store, h, bytes).await?);
+                        }
+                        match (ats.is_valid(i), span) {
+                            (true, _) => at.append_value(ats.value(i))?,
+                            (false, Some(span)) => at.append_value(formats::blob_at(span))?,
+                            (false, None) => at.append_null(),
+                        }
+                    }
+                    self.seal_pack()?;
+                    let cols =
+                        vec![s.column(0).clone(), s.column(1).clone(), Arc::new(at.finish()) as ArrayRef];
+                    return Ok(Arc::new(StructArray::try_new(s.fields().clone(), cols, s.nulls().cloned())?));
+                }
+                let (mut cols, mut changed) = (Vec::with_capacity(s.num_columns()), false);
+                for c in s.columns() {
+                    let next = self.put_blobs(store, c.clone(), puts).await?;
+                    changed |= !Arc::ptr_eq(&next, c);
+                    cols.push(next);
+                }
+                return Ok(match changed {
+                    true => Arc::new(StructArray::try_new(s.fields().clone(), cols, s.nulls().cloned())?),
+                    false => values,
+                });
+            }
+            if let Some(l) = values.as_list_opt::<i32>() {
+                let next = self.put_blobs(store, l.values().clone(), puts).await?;
+                if !Arc::ptr_eq(&next, l.values()) {
+                    let arrow_schema::DataType::List(f) = l.data_type() else { unreachable!() };
+                    let f = Arc::new(f.as_ref().clone().with_data_type(next.data_type().clone()));
+                    return Ok(Arc::new(arrow_array::ListArray::try_new(
+                        f,
+                        l.offsets().clone(),
+                        next,
+                        l.nulls().cloned(),
+                    )?));
+                }
+            }
+            Ok(values)
+        })
+    }
+
     pub(super) async fn enqueue(&mut self, s: Send) -> Result<()> {
         self.handoff(s, true).await
     }
-
-    /// Returns once every part handed to the sender went out.
-    pub(super) async fn flush(&mut self) -> Result<()> {
+    pub(crate) async fn flush(&mut self) -> Result<()> {
         self.flushed(true).await
     }
-
-    /// `refusal` answers no refusal while it rewinds (`answer` false).
     async fn handoff(&mut self, s: Send, answer: bool) -> Result<()> {
         let sends = self.sends.clone();
         let sent = async move { sends.send(s).await };
         let sent = if answer { self.awaiting(sent).await? } else { sent.await };
-        if sent.is_err() {
-            return Err(self.sender_failed().await);
-        }
-        Ok(())
+        if sent.is_err() { Err(self.sender_failed().await) } else { Ok(()) }
     }
-
     async fn flushed(&mut self, answer: bool) -> Result<()> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.handoff(Send::Flush(tx), answer).await?;
         let done = if answer { self.awaiting(rx).await? } else { rx.await };
-        if done.is_err() {
-            return Err(self.sender_failed().await);
-        }
-        Ok(())
+        if done.is_err() { Err(self.sender_failed().await) } else { Ok(()) }
     }
 
     async fn sender_failed(&mut self) -> Error {
@@ -237,8 +284,14 @@ impl Publisher {
         }
     }
 
-    /// Reports a failed PUT of the packs of sent parts whose PUT finished; with `all`, waits for
-    /// them. Their `Landed` went as each finished (`sender`).
+    pub(crate) async fn land_pending(&mut self) -> Result<()> {
+        let pending: Vec<Put> = self.landing.iter().filter(|l| l.0 == 0).map(|l| l.2.clone()).collect();
+        for put in pending {
+            put.await.map_err(|e| Error::Failed(format!("a checkpoint PUT failed: {e}")))?;
+        }
+        Ok(())
+    }
+
     pub async fn land(&mut self, all: bool) -> Result<()> {
         let done = |l: &(u64, FileId, Put)| l.0 > 0 && (all || l.2.peek().is_some());
         let (done, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.landing).into_iter().partition(done);
@@ -249,7 +302,6 @@ impl Publisher {
         Ok(())
     }
 
-    /// `f`, answering the refusals that arrive meanwhile.
     pub(super) async fn awaiting<T>(&mut self, f: impl Future<Output = T>) -> Result<T> {
         tokio::pin!(f);
         loop {
@@ -260,9 +312,6 @@ impl Publisher {
         }
     }
 
-    /// A refused part: a transient refusal of seq s rewound the stream to s and refused every
-    /// later part too, so the parts from s on are sent again, repacked, and the refusals of the
-    /// later seqs already on their way are stale. Any other kind fails the lease.
     pub(super) async fn refusal(&mut self, r: Refused) -> Result<()> {
         if r.kind != ErrorKind::Transient {
             return Err(Error::Failed(format!("part {} was refused: {}", r.seq, r.why)));
@@ -270,7 +319,7 @@ impl Publisher {
         if self.stale.remove(&r.seq) {
             return Ok(());
         }
-        self.flushed(false).await?; // every part handed over is sent and in `unacked`
+        self.flushed(false).await?;
         let (acked, mut parts) = (self.outbox.acked(), std::mem::take(&mut *self.unacked.lock().unwrap()));
         let last = parts.back().map_or(r.seq, |p| p.1.seq);
         for (n, t) in &r.cast {
@@ -291,41 +340,57 @@ impl Publisher {
         Ok(())
     }
 
-    /// Writes `part`'s fragments again, under the same ids, with their columns cast up to `types`:
-    /// they are this lease's own files, not committed, so no id changes.
     async fn recast(&mut self, part: &mut Part) -> Result<()> {
         let Some(store) = self.store.clone() else { return Ok(()) };
         for f in &mut part.files {
             let rows = fg_store::tables::fragment_file(&store, self.table, f.id, f.size).await?;
             let rows = crate::feed::live::cast_up(&mut self.types, &rows)?;
-            *f = super::data_file(
-                f.id,
-                fg_store::tables::write_indexed(&store, self.table, f.id, &rows, (&self.index, &[])).await?,
-            );
+            let written =
+                fg_store::tables::write_indexed(&store, self.table, f.id, &rows, (&self.index, &[])).await?;
+            *f = super::data_file(f.id, written);
         }
         Ok(())
     }
 
-    /// Copies the checkpoints of `part` to fresh packs, PUT before the part goes again.
     async fn repack(&mut self, part: &mut Part) -> Result<()> {
         for pack in &mut part.packs {
             let old = pack.id;
-            let found = self
+            let mut found: Vec<_> = self
                 .packed
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|e| e.1.0.pack == old)
-                .map(|e| (e.0.clone(), e.1.clone()));
-            let (Some((hash, (span, put))), Some(store)) = (found, self.store.clone()) else { continue };
-            put.await.map_err(|e| Error::Failed(format!("a checkpoint PUT failed: {e}")))?;
-            let bytes = fg_store::blobs::read(&store, span, 0..span.len).await?;
-            let outbox = self.outbox.clone();
-            let mut w = PackWriter::new(Box::pin(outbox.id()).await);
-            w.push(fg_store::blobs::key(&hash)?, bytes);
+                .filter(|e| e.1.0.pack == old)
+                .map(|e| (e.0.clone(), e.1.clone()))
+                .collect();
+            let Some(store) = self.store.clone().filter(|_| !found.is_empty()) else { continue };
+            found.sort_by_key(|e| e.1.0.off);
+            found[0].1.1.clone().await.map_err(|e| Error::Failed(format!("a checkpoint PUT failed: {e}")))?;
+            let (outbox, mut moved) = (self.outbox.clone(), vec![]);
+            let new_id = Box::pin(outbox.id()).await;
+            let mut w = PackWriter::new(new_id);
+            for (hash, (span, _, mem)) in found {
+                let bytes = match mem {
+                    Some(m) => m.to_vec().into(),
+                    None => fg_store::blobs::read(&store, span, 0..span.len).await?,
+                };
+                moved.push((
+                    hash.clone(),
+                    Span { pack: new_id, off: w.len() as u64, len: bytes.len() as u64 },
+                ));
+                w.push(fg_store::blobs::key(&hash)?, bytes);
+            }
             *pack = w.finish(&store).await?;
             let done: Put = futures::future::ready(Ok(pack.clone())).boxed().shared();
-            self.packed.lock().unwrap().insert(hash, (Span { pack: pack.id, ..span }, done));
+            {
+                let mut map = self.packed.lock().unwrap();
+                moved.iter().for_each(|(h, s)| _ = map.insert(h.clone(), (*s, done.clone(), None)));
+            }
+            for link in &mut part.links {
+                if let Some((_, s)) = link.state.as_ref().and_then(|h| moved.iter().find(|(k, _)| k == h)) {
+                    link.state_at = Some(formats::blob_at(*s));
+                }
+            }
             self.landing.retain(|l| l.1 != old);
             part.pending.retain(|f| *f != old);
         }

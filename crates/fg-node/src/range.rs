@@ -1,45 +1,35 @@
-//! The Range driver (core-model §5): one stateful call that owns its positions, a source or an
-//! N→1/N→M stream over whole inputs, run as a chain of links (`chain`).
-//!
-//! The call starts at the decision's link with the state before it. Rows go to the worker as
-//! `Input` once it opens a pass. Each `Checkpoint` closes a link, the call's end the last one. A
-//! stored link that starts from the open link's state is an early cutoff (`Cutoff`, not with
-//! `refresh=`). A crash, OOM or error restarts after the last closed link; OOM twice in one link,
-//! or more errors than `retries`, fails the call, which keeps its closed links and voids its open
-//! tail. A restart past `HOLD` bytes of held rows reads the rows after the last link again from
-//! the store (`Host::rescan`), and so does each later pass (`iter()`): pass n ≥ 1 is the input's
-//! rows at the lease version, sent by a task, not hashed again, and opens after the input ended.
+//! Range driver (core-model §5): stateful source or stream call run as a chain of links.
 
 pub(crate) use crate::bucket::{Host, Reply, resumed};
 pub(crate) use crate::chain::{Event, Out, Sink, Spec, ipc, state};
 use crate::{chain::Chain, chain::Start, records::error_row};
 use fg_model::part::{LinkRecord, ValueAt, ValueRecord};
 use fg_model::record::{ChainKind, ChainStatus};
-use fg_model::{Error, Result, ids::Pos, ids::PosRange, wire::Call, wire::Input, wire::Msg};
-use std::{collections::BTreeMap, collections::BTreeSet, collections::VecDeque, sync::Arc};
+use fg_model::{
+    Error, Result,
+    ids::{Pos, PosRange},
+    wire::{Call, Input, Msg},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+};
 use tokio::sync::{Notify, mpsc};
 use {arrow_array::RecordBatch, arrow_schema::Schema, pass::size, rewind::Cutoff};
 
-/// Bytes of held input rows past which a restart can no longer replay the open link.
 const HOLD: usize = 64 << 20;
 
 struct Run {
     call: Arc<dyn Reply>,
     replies: mpsc::Receiver<Result<Option<Msg>>>,
-    /// Inputs whose pass the worker opened, with its number.
     passes: BTreeMap<u32, u32>,
-    /// Events sent but not yet consumed (`keep`), and rows consumed per input.
     sent: VecDeque<Event>,
     bytes: usize,
     over: BTreeMap<u32, pass::Over>,
     taken: BTreeMap<u32, u64>,
-    /// The worker's last `read` report (R6): what it consumed when it returns.
     read: Vec<u64>,
-    /// Where rescan tasks report a read error, and the tasks.
     weak: mpsc::WeakSender<Result<Option<Msg>>>,
     tasks: Vec<tokio::task::AbortHandle>,
-    /// Events of inputs whose pass the worker has not opened, queued rather than awaited so the lease
-    /// goes on: up to `HOLD` bytes while it reads another stream first, else one (`takes`).
     waiting: BTreeMap<u32, VecDeque<Event>>,
 }
 
@@ -49,72 +39,75 @@ impl Drop for Run {
     }
 }
 
-/// The Range driver of one call.
 pub(crate) struct Range {
     pub(crate) spec: Spec,
     pub(crate) host: Arc<dyn Host>,
     pub(crate) chain: Chain,
     run: Option<Run>,
-    /// Input events of the open link, for a replay; `None` once they passed `HOLD`.
     held: Option<(VecDeque<Event>, usize)>,
     cutoff: Option<Cutoff>,
     attempts: u32,
     ooms: u32,
     pub(crate) restarts: u32,
     pub(crate) status: ChainStatus,
-    /// Bytes held for a replay (`HOLD`).
     pub(crate) hold: usize,
-    /// Per input: the last position fed, whether it ended, and the pass and rows read at the last link.
     seen: BTreeMap<u32, Pos>,
     replayed: BTreeSet<u32>,
     ended: BTreeSet<u32>,
-    /// Inputs an edit hit, to `rewind` at the next round.
     edits: BTreeSet<u32>,
     mark: BTreeMap<u32, (u32, u64)>,
-    /// Links before the open one (stored, closed or kept), and an edit of rows a closed link read:
-    /// the link to reopen and each input's edited ranges (`rewind`).
     past: Vec<LinkRecord>,
     back: Option<(u64, BTreeMap<u32, Vec<PosRange>>)>,
-    /// Per live input: its writers' merged frontier (`Advanced`).
     frontier: BTreeMap<u32, Pos>,
-    /// Woken on each worker reply, so the engine handles it before the next round.
     pub(crate) wake: Option<Arc<Notify>>,
+    pub(crate) defer_yields: bool,
+    deferred: VecDeque<Msg>,
+    failed_cells: Arc<BTreeMap<u32, BTreeSet<u64>>>,
 }
 
 impl Range {
     pub fn new(spec: Spec, host: Arc<dyn Host>, start: Start) -> Range {
-        // A chain started after its stored returning link (no checkpoint) is a hit: it returned.
         let hit = start.links.iter().any(|l| l.k + 1 == start.from && l.state.is_none());
         let past = start.links.iter().filter(|l| l.k < start.from).cloned().collect();
         let chain = Chain::open(spec.op.op_key, spec.kind, spec.read_version, start);
-        // A stream call from a stored link checks it before calling, unless refreshed.
-        let check = !spec.refresh && !spec.streams.is_empty() && spec.kind != ChainKind::Bucket;
+        let check = !spec.refresh && !spec.streams.is_empty();
         let cutoff = chain.candidate().filter(|_| check).map(Cutoff::Hashing);
+        let status = if hit { ChainStatus::Returned } else { ChainStatus::Open };
+        let (seen, held) = (chain.after().clone(), Some((VecDeque::new(), 0)));
+        let (replayed, ended, edits, mark, frontier) = Default::default();
+        let (run, attempts, ooms, restarts, hold, back, wake, defer_yields, deferred, failed_cells) =
+            (None, 0, 0, 0, HOLD, None, None, false, VecDeque::new(), Default::default());
         Range {
             spec,
             host,
-            seen: chain.after().clone(),
+            seen,
             chain,
-            run: None,
-            held: Some((VecDeque::new(), 0)),
+            run,
+            held,
             cutoff,
-            attempts: 0,
-            ooms: 0,
-            restarts: 0,
-            status: if hit { ChainStatus::Returned } else { ChainStatus::Open },
-            hold: HOLD,
-            replayed: BTreeSet::new(),
-            ended: BTreeSet::new(),
-            edits: BTreeSet::new(),
-            mark: BTreeMap::new(),
+            attempts,
+            ooms,
+            restarts,
+            status,
+            hold,
+            replayed,
+            ended,
+            edits,
+            mark,
             past,
-            back: None,
-            frontier: BTreeMap::new(),
-            wake: None,
+            back,
+            frontier,
+            wake,
+            defer_yields,
+            deferred,
+            failed_cells,
         }
     }
 
-    /// One input event: hashed and sent to the worker, or only hashed while a cutoff is checked.
+    pub(crate) fn with_failed(mut self, f: Arc<BTreeMap<u32, BTreeSet<u64>>>) -> Range {
+        (self.failed_cells = f, self).1
+    }
+
     pub async fn feed(&mut self, ev: Event, sink: &mut dyn Sink) -> Result<()> {
         if self.status != ChainStatus::Open {
             return Ok(());
@@ -122,11 +115,17 @@ impl Range {
         let ev = match ev {
             Event::Rows { input, batch, file } if self.edits.contains(&input) => {
                 let held = self.held.as_mut().expect("an edit holds the open link's rows");
-                held.1 += batch.get_array_memory_size(); // the edit's rows, sorted in at the rewind
+                held.1 += batch.get_array_memory_size();
                 held.0.push_back(Event::Rows { input, batch, file });
                 return Ok(());
             }
             Event::Rows { input, batch, file } => {
+                let s = &self.spec.streams[input as usize];
+                if crate::flight::has_failed_cell(&batch, self.failed_cells.get(&input), &s.columns) {
+                    self.attempts = self.spec.retries.max(3);
+                    let msg = format!("UpstreamFailed\ninput {} has failed cells\n", s.table);
+                    return self.failed(Error::Failed(msg), sink).await;
+                }
                 let batch = self.unseen(input, &batch)?;
                 if batch.num_rows() == 0 {
                     return Ok(());
@@ -156,7 +155,6 @@ impl Range {
         }
     }
 
-    /// Reads `ev` into the open link and sends it once the worker opened its pass.
     async fn send(&mut self, ev: Event, sink: &mut dyn Sink) -> Result<()> {
         let (Event::Rows { input, .. } | Event::End { input }) = ev;
         if self.run.is_none() {
@@ -169,7 +167,6 @@ impl Range {
             run.waiting.entry(input).or_default().push_back(ev);
             return Ok(());
         }
-        // Past the hold the call takes its inputs in turn (back-pressure).
         if !self.replies(sink, Some(input)).await? {
             return Ok(());
         }
@@ -187,30 +184,28 @@ impl Range {
         }
     }
 
-    /// Opens the call at the open link, with `__fg_resume` from the last state.
     async fn start(&mut self) -> Result<()> {
         let args = resumed(&self.spec.args, &*self.host, self.chain.state.as_deref()).await?;
         let (op, streams) = (&self.spec.op, self.spec.streams.iter().map(|s| s.param.clone()).collect());
-        let (call_key, seed, lang, entry, instance, method) =
-            (self.chain.call_key, self.chain.seed(), op.lang.clone(), op.entry.clone(), None, None);
-        let (op_key, tmpdir, batch, bundle) = (op.op_key, String::new(), false, None);
+        let (call_key, seed, lang, entry) =
+            (self.chain.call_key, self.chain.seed(), op.lang.clone(), op.entry.clone());
         let call = Call {
-            op_key,
+            op_key: op.op_key,
             call_key,
             seed,
             lang,
             entry,
             args,
-            instance,
-            method,
+            instance: None,
+            method: None,
             streams,
-            tmpdir,
-            batch,
-            bundle,
+            tmpdir: String::new(),
+            batch: false,
+            bundle: None,
         };
         let call: Arc<dyn Reply> = self.host.call(call).await?.into();
         self.chain.started = Some(crate::records::micros());
-        let (tx, replies) = mpsc::channel(1); // the call's credit holds the replies not taken yet
+        let (tx, replies) = mpsc::channel(1);
         let (reader, weak, wake) = (call.clone(), tx.downgrade(), self.wake.clone());
         tokio::spawn(async move {
             let mut end = false;
@@ -218,7 +213,7 @@ impl Range {
                 let msg = reader.recv().await;
                 end = !matches!(msg, Ok(Some(ref m)) if !matches!(m, Msg::Error { .. }));
                 end |= tx.send(msg).await.is_err();
-                wake.iter().for_each(|w| w.notify_one()); // the end too: `Ranks::finish` waits on it
+                wake.iter().for_each(|w| w.notify_one());
             }
         });
         let (sent, taken, read, tasks) = (VecDeque::new(), BTreeMap::new(), vec![], vec![]);
@@ -227,10 +222,13 @@ impl Range {
         Ok(())
     }
 
-    /// Handles worker replies: those ready, or until the worker opens a pass over `input`.
-    /// Returns whether that pass is open.
     pub(crate) async fn replies(&mut self, sink: &mut dyn Sink, input: Option<u32>) -> Result<bool> {
         loop {
+            while !self.defer_yields
+                && let Some(m) = self.deferred.pop_front()
+            {
+                self.reply(Ok(Some(m)), sink).await?;
+            }
             if self.status != ChainStatus::Open {
                 self.run = None;
             }
@@ -246,6 +244,17 @@ impl Range {
                     Err(mpsc::error::TryRecvError::Disconnected) => None,
                 },
             };
+            if self.defer_yields {
+                if let Some(Ok(Some(m @ (Msg::Yield(_) | Msg::Return(_))))) = msg {
+                    self.deferred.push_back(m);
+                    continue;
+                }
+                if matches!(msg, None | Some(Ok(None)))
+                    && self.deferred.iter().any(|m| matches!(m, Msg::Return(_)))
+                {
+                    return Ok(false);
+                }
+            }
             self.reply(msg.unwrap_or(Ok(None)), sink).await?;
         }
     }
@@ -256,8 +265,7 @@ impl Range {
                 let i = self.spec.streams.iter().position(|s| s.param == p.param);
                 let i = i.ok_or_else(|| Error::Invalid(format!("no stream parameter {}", p.param)))? as u32;
                 self.pass(i).await?;
-                let queued = self.run.as_mut().and_then(|r| r.waiting.remove(&i)).unwrap_or_default();
-                for ev in queued {
+                for ev in self.run.as_mut().and_then(|r| r.waiting.remove(&i)).unwrap_or_default() {
                     Box::pin(self.send(ev, sink)).await?;
                 }
             }
@@ -280,7 +288,6 @@ impl Range {
                 if let Some(Cutoff::Running(stored)) = self.cutoff.take()
                     && let Ok((next, fresh)) = self.chain.check(&stored)
                 {
-                    // The recomputed link is the stored one: it stays, and later ones are hashed.
                     self.void(fresh, sink);
                     self.past.push(stored.clone());
                     if stored.state.is_none() {
@@ -296,9 +303,8 @@ impl Range {
             Ok(Some(Msg::Error { type_name, message, .. })) if type_name == "MemoryError" => {
                 return self.failed(Error::Oom(message), sink).await;
             }
-            Ok(Some(Msg::Error { type_name, message, traceback })) => {
-                let e = Error::Failed(format!("{type_name}\n{message}\n{traceback}"));
-                return self.failed(e, sink).await;
+            Ok(Some(Msg::Error { type_name: t, message: m, traceback: tb })) => {
+                return self.failed(Error::Failed(format!("{t}\n{m}\n{tb}")), sink).await;
             }
             Ok(Some(_)) => {}
             Err(e) => return self.failed(e, sink).await,
@@ -313,30 +319,33 @@ impl Range {
         let (body, read) = value.unzip();
         self.consume(read).await?;
         if let (Some(body), Some(name)) = (body, self.spec.value.clone()) {
+            let body = sink.landed(body).await?;
             let bytes = ipc(&body)?;
             let value = match bytes.len() <= ValueAt::INLINE {
                 true => ValueAt::Inline(fg_model::lease::Base64(bytes)),
                 false => ValueAt::Blob(sink.blob(bytes).await?.0),
             };
-            let (op_key, call_key) = (self.spec.op.op_key, self.chain.call_key);
-            sink.put(Out::Value(ValueRecord { name, op_key, call_key, value }));
+            sink.put(Out::Value(ValueRecord {
+                name,
+                op_key: self.spec.op.op_key,
+                call_key: self.chain.call_key,
+                value,
+            }));
         }
         let closed = self.chain.close(None);
         self.closed(closed, sink).await?;
         self.done(ChainStatus::Returned, sink)
     }
 
-    /// A broken call or an error: restart after the last link, or fail the call.
     async fn failed(&mut self, e: Error, sink: &mut dyn Sink) -> Result<()> {
         self.run = None;
-        let lost = !matches!(e, Error::Failed(_)); // a loop member's raise is its own row error
+        let lost = !matches!(e, Error::Failed(_));
         if self.spec.kind == ChainKind::Group || self.spec.kind == ChainKind::Loop && lost {
             if self.spec.kind == ChainKind::Loop {
-                let open = self.chain.reopen(); // its closed links commit: the relet starts after them
+                let open = self.chain.reopen();
                 self.void(open, sink);
                 sink.commit().await?;
             }
-            // Restarts whole, relet by the coordinator up to the op's retries (`groups::rank_failed`).
             return Err(Error::Transient(format!("a member of the group failed: {e}")));
         }
         (self.attempts, self.ooms) = (self.attempts + 1, self.ooms + matches!(e, Error::Oom(_)) as u32);
@@ -350,8 +359,6 @@ impl Range {
         self.done(ChainStatus::Failed, sink)
     }
 
-    /// The call starts by the first round, before any input (a loop member yields first); then
-    /// ready replies are handled.
     pub async fn round(&mut self, sink: &mut dyn Sink) -> Result<()> {
         self.rewind(sink).await?;
         let hashing = matches!(self.cutoff, Some(Cutoff::Hashing(_)));
@@ -361,7 +368,6 @@ impl Range {
         self.replies(sink, None).await.map(drop)
     }
 
-    /// Every input ended: ends those not ended yet (`close`) and waits for the call's end.
     pub async fn finish(&mut self, sink: &mut dyn Sink) -> Result<()> {
         self.close(sink).await?;
         while self.running() {
@@ -379,9 +385,8 @@ impl Range {
         self.round(sink).await
     }
 
-    /// Whether its call is open.
     pub(crate) fn running(&self) -> bool {
-        self.run.is_some()
+        self.run.is_some() || !self.deferred.is_empty()
     }
 }
 

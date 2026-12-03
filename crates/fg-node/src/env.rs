@@ -1,13 +1,4 @@
-//! Worker environments and bundles (core-model §5, workers.md). Workers are plain processes. A
-//! worker's `env` is a project directory with a `uv.lock`; the node builds one uv environment per
-//! lockfile digest under `<dir>/envs/<digest>`, once per machine: every node process on the machine
-//! shares the directory and uv's package cache, a build goes to a temporary directory and is
-//! renamed into place, and concurrent requests for one digest share one build. `env=None` runs the
-//! launcher's own interpreter (the client lock). `docker://` envs are refused: Docker only packages
-//! `fg node` itself. A job's bundle (contracts §6) is read from the store once per hash into
-//! `<dir>/bundles/<hash>.tar.zst`, which each call names (`Call.bundle`); the worker unpacks it once into
-//! `<dir>/bundles/<hash>/`. `gc` removes bundles and envs nothing holds, never a live process's
-//! staging entry (`.<name>.<pid>`).
+//! Worker uv environments, bundles, and node `Guard` policy (core-model §5).
 
 use fg_model::formats::blob_span;
 use fg_model::ids::{Domain, Key};
@@ -21,20 +12,15 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
 
-/// The tail of a failed command's stderr kept in its error.
 const STDERR_TAIL: usize = 2000;
 
-/// Where a worker's interpreter comes from.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum EnvSpec {
-    /// The launcher's own interpreter.
     Client,
-    /// A project directory with `pyproject.toml` and `uv.lock`.
     Dir(PathBuf),
 }
 
 impl EnvSpec {
-    /// A `WorkerDef.env` value.
     pub(crate) fn parse(env: Option<&str>) -> Result<EnvSpec> {
         match env {
             None | Some("") => Ok(EnvSpec::Client),
@@ -46,31 +32,20 @@ impl EnvSpec {
     }
 }
 
-/// How one op's workers start: the interpreter (the launcher's when `None`), extra variables, the
-/// node's variables they do not inherit (`Guard::hidden`), the `memory=` limit the monitor
-/// enforces (0: none) and the worker definition's name. `op` and `bundle` say what it serves, not
-/// how it starts: an idle process serves any op and job of the same launch.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub(crate) struct Launch {
-    /// The op the process serves (`fg.workers.ops` of a worker with no definition: an actor,
-    /// or an implicit `profile=` worker, which is named after it).
     pub op: Option<String>,
     pub python: Option<PathBuf>,
     pub vars: Vec<(String, String)>,
     pub hidden: Vec<String>,
     pub memory: u64,
     pub name: Option<String>,
-    /// The job's bundle file, which each call names (`Call.bundle`).
     pub bundle: Option<String>,
 }
 
-/// The worker definition that runs `op`: an op listing beats a graph listing, and equal listings
-/// go by worker name; equally narrow ones with different envs fail.
 pub(crate) fn select<'a>(defs: &'a [WorkerDef], op: &str) -> Result<Option<&'a WorkerDef>> {
-    let narrowness = |d: &WorkerDef| {
-        let listed = d.ops.iter().filter(|l| l.op == op);
-        listed.map(|l| l.graph.is_some() as u8).min()
-    };
+    let narrowness =
+        |d: &WorkerDef| d.ops.iter().filter(|l| l.op == op).map(|l| l.graph.is_some() as u8).min();
     let mut fits: Vec<(u8, &WorkerDef)> = defs.iter().filter_map(|d| Some((narrowness(d)?, d))).collect();
     fits.sort_by(|a, b| (a.0, &a.1.name).cmp(&(b.0, &b.1.name)));
     match fits[..] {
@@ -82,11 +57,9 @@ pub(crate) fn select<'a>(defs: &'a [WorkerDef], op: &str) -> Result<Option<&'a W
     }
 }
 
-/// A `memory=` value such as "4GB" or "512MiB" in bytes (powers of 1024).
 pub(crate) fn bytes(memory: &str) -> Result<u64> {
     let text = memory.trim().to_ascii_uppercase();
-    let split = text.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(text.len());
-    let (n, unit) = text.split_at(split);
+    let (n, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(text.len()));
     let shift = match unit.trim().trim_end_matches("IB").trim_end_matches('B') {
         "" => 0,
         "K" => 10,
@@ -101,11 +74,9 @@ pub(crate) fn bytes(memory: &str) -> Result<u64> {
 
 type Built = Arc<OnceCell<std::result::Result<PathBuf, String>>>;
 
-/// The machine's environments and bundles under one directory.
 pub(crate) struct Envs {
     dir: PathBuf,
     builds: Mutex<BTreeMap<String, Built>>,
-    /// Env and bundle directories a running lease uses; `gc` keeps them.
     used: Mutex<BTreeMap<PathBuf, usize>>,
 }
 
@@ -114,28 +85,25 @@ impl Envs {
         Envs { dir: dir.to_owned(), builds: Mutex::default(), used: Mutex::default() }
     }
 
-    /// The interpreter of `spec`, building its environment on first use; `client` is the
-    /// launcher's interpreter.
     pub(crate) async fn python(&self, spec: &EnvSpec, client: &str) -> Result<PathBuf> {
         let EnvSpec::Dir(project) = spec else { return Ok(PathBuf::from(client)) };
         let lock = std::fs::read(project.join("uv.lock"))
             .map_err(|e| Error::Invalid(format!("env {}: no uv.lock: {e}", project.display())))?;
         let digest = Key::derive(Domain::Cell, &[b"uv.lock", &lock]).to_string();
-        let target = self.dir.join("envs").join(&digest);
-        let cell = self.builds.lock().unwrap().entry(digest).or_default().clone();
-        let (project, at, client, root) =
-            (project.clone(), target.clone(), client.to_owned(), self.dir.clone());
+        let (target, cell) = (
+            self.dir.join("envs").join(&digest),
+            self.builds.lock().unwrap().entry(digest).or_default().clone(),
+        );
+        let (project, client, root) = (project.clone(), client.to_owned(), self.dir.clone());
         let built = cell
             .get_or_init(|| async move {
-                let build = move || build(&project, &client, &root, &at).map_err(|e| e.to_string());
+                let build = move || build(&project, &client, &root, &target).map_err(|e| e.to_string());
                 tokio::task::spawn_blocking(build).await.unwrap_or_else(|e| Err(e.to_string()))
             })
             .await;
         built.clone().map(|env| env.join("bin/python")).map_err(Error::Failed)
     }
 
-    /// The bundle blob `hash` (the `carried` bytes, or stored at `at`) as a local file, read once
-    /// per hash and checked.
     pub(crate) async fn bundle(
         &self,
         store: &Store,
@@ -171,50 +139,44 @@ impl Envs {
         };
         let got = cell.get_or_init(|| fetch).await.clone().map_err(Error::Failed);
         if got.is_err() {
-            self.builds.lock().unwrap().remove(&format!("bundle:{hash}")); // the next lease retries
+            self.builds.lock().unwrap().remove(&format!("bundle:{hash}"));
         }
         got
     }
 
-    /// Holds `dir` against `gc` until the returned guard drops.
     pub(crate) fn hold(self: &Arc<Self>, dir: PathBuf) -> Held {
         *self.used.lock().unwrap().entry(dir.clone()).or_default() += 1;
         Held(self.clone(), dir)
     }
 
-    /// Removes env and bundle directories no running lease holds, and failed builds' leftovers;
-    /// returns the removed paths.
     pub(crate) fn gc(&self) -> Vec<PathBuf> {
-        // A bundle's tar and its unpacked directory share the name before `.tar.zst`.
         let stem = |p: &Path| p.to_string_lossy().trim_end_matches(".tar.zst").to_owned();
         let used: BTreeSet<String> = self.used.lock().unwrap().keys().map(|p| stem(p)).collect();
         let mut gone = vec![];
         for kind in ["envs", "bundles"] {
             let entries = std::fs::read_dir(self.dir.join(kind)).into_iter().flatten().flatten();
             for path in entries.map(|e| e.path()).filter(|p| !staged(p)) {
-                if used.iter().any(|u| Path::new(u).starts_with(stem(&path))) {
-                    continue;
+                if !used.iter().any(|u| Path::new(u).starts_with(stem(&path))) {
+                    let ok = if path.is_dir() {
+                        std::fs::remove_dir_all(&path)
+                    } else {
+                        std::fs::remove_file(&path)
+                    };
+                    gone.extend(ok.ok().map(|()| path));
                 }
-                let removed = match path.is_dir() {
-                    true => std::fs::remove_dir_all(&path),
-                    false => std::fs::remove_file(&path),
-                };
-                gone.extend(removed.ok().map(|()| path));
             }
         }
-        self.builds.lock().unwrap().retain(|_, cell| cell.get().is_none()); // builds still running
+        self.builds.lock().unwrap().retain(|_, cell| cell.get().is_none());
         gone
     }
 }
 
-/// A staging entry `.<name>.<pid>` of a process still running.
 fn staged(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let pid = name.rsplit('.').next().and_then(|p| p.parse::<u32>().ok());
     name.starts_with('.') && pid.is_some_and(|p| Path::new(&format!("/proc/{p}")).exists())
 }
 
-/// An env or bundle directory in use.
 pub(crate) struct Held(Arc<Envs>, PathBuf);
 
 impl Drop for Held {
@@ -229,49 +191,114 @@ impl Drop for Held {
     }
 }
 
-/// Python that prints the launcher's interpreter path, where its `fieldgraph` package lives, then
-/// its requirements. uv gets the path, not the launcher's name: given `python3`, uv's own lookup
-/// may pick another interpreter (one whose wheels do not load) when HOME hides its managed ones.
-const FIELDGRAPH: &str = "import importlib.metadata as m, os, sys, fieldgraph as f\n\
-print(sys.executable)\n\
-print(os.path.dirname(os.path.dirname(f.__file__)))\n\
-print(*(r for r in m.requires('fieldgraph') or [] if 'extra ==' not in r), sep='\\n')";
+type LauncherCache = BTreeMap<String, (String, Vec<PathBuf>)>;
+static LAUNCHER: std::sync::OnceLock<Mutex<LauncherCache>> = std::sync::OnceLock::new();
 
-/// Builds `project`'s locked env at `target` on the launcher's Python (`client`), unless another
-/// process built it already. The worker runtime joins it: fieldgraph's requirements are installed
-/// and a `.pth` names a directory holding only the `fieldgraph` package, so none of the
-/// launcher's other packages leak in.
+fn fast_launcher(client: &str) -> Option<(String, Vec<PathBuf>)> {
+    let dir = |p: &Path| std::fs::read_dir(p).into_iter().flatten().flatten();
+    let norm = |s: &str| s.to_ascii_lowercase().replace(['_', '.'], "-");
+    let site = dir(&Path::new(client).parent()?.parent()?.join("lib"))
+        .map(|e| e.path().join("site-packages"))
+        .find(|p| p.is_dir())?;
+    let mut dists = BTreeMap::new();
+    for e in dir(&site) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(pkg) = name.strip_suffix(".dist-info").and_then(|b| b.rsplit_once('-')) {
+            dists.insert(norm(pkg.0), e.path());
+        }
+    }
+    let (mut seen, mut todo, mut tops) = (BTreeSet::new(), vec!["fieldgraph".to_owned()], BTreeMap::new());
+    while let Some(pkg) = todo.pop() {
+        let Some(dist) = seen.insert(pkg.clone()).then(|| dists.get(&pkg)).flatten() else { continue };
+        for l in std::fs::read_to_string(dist.join("RECORD")).unwrap_or_default().lines() {
+            let t = l.split([',', '/']).next().unwrap_or_default();
+            if !matches!(t, "" | ".." | "__pycache__")
+                && !t.ends_with(".dist-info")
+                && !t.ends_with(".pth")
+                && site.join(t).exists()
+            {
+                tops.insert(t.to_owned(), site.join(t));
+            }
+        }
+        for l in std::fs::read_to_string(dist.join("METADATA")).unwrap_or_default().lines() {
+            let Some(r) = l.strip_prefix("Requires-Dist: ").filter(|r| !r.contains("extra ==")) else {
+                continue;
+            };
+            let dep = r.split(|c: char| " ;<>=!~[".contains(c)).next().unwrap_or_default();
+            if !dep.is_empty() {
+                todo.push(norm(dep));
+            }
+        }
+    }
+    let mut roots: Vec<PathBuf> =
+        std::env::split_paths(&std::env::var_os("PYTHONPATH").unwrap_or_default()).collect();
+    roots.push(site.clone());
+    for e in dir(&site).filter(|e| e.path().extension().is_some_and(|x| x == "pth")) {
+        roots.extend(
+            std::fs::read_to_string(e.path()).unwrap_or_default().lines().map(|l| PathBuf::from(l.trim())),
+        );
+    }
+    tops.insert(
+        "fieldgraph".into(),
+        roots.into_iter().map(|d| d.join("fieldgraph")).find(|p| p.join("__init__.py").exists())?,
+    );
+    (tops.len() > 1).then(|| (client.to_owned(), tops.into_values().collect()))
+}
+
+fn launcher(client: &str) -> Result<(String, Vec<PathBuf>)> {
+    let cache = LAUNCHER.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().unwrap().get(client).cloned() {
+        return Ok(hit);
+    }
+    let res = match fast_launcher(client) {
+        Some(fast) => fast,
+        None => {
+            let py = "import importlib.util as u, pathlib as P, sys; s = u.find_spec('fieldgraph'); print(sys.executable); print(P.Path(s.origin).parent if s and s.origin else '')";
+            let out = run(Command::new(client).args(["-c", py]), "the launcher's fieldgraph")?;
+            let mut ls = out.lines();
+            (
+                ls.next().unwrap_or_default().to_owned(),
+                ls.filter(|l| !l.is_empty()).map(PathBuf::from).collect(),
+            )
+        }
+    };
+    cache.lock().unwrap().insert(client.to_owned(), res.clone());
+    Ok(res)
+}
+
 fn build(project: &Path, client: &str, root: &Path, target: &Path) -> Result<PathBuf> {
     if target.join("bin/python").exists() {
         return Ok(target.to_owned());
     }
-    let tmp = staging(target)?;
-    let what = format!("env {}", project.display());
-    let python = tmp.join("bin/python");
+    let (tmp, what) = (staging(target)?, format!("env {}", project.display()));
     let built = (|| {
-        let found = run(Command::new(client).args(["-c", FIELDGRAPH]), "the launcher's fieldgraph")?;
-        let mut lines = found.lines();
-        let (exe, home) = (lines.next().unwrap_or_default(), PathBuf::from(lines.next().unwrap_or_default()));
+        let (exe, paths) = launcher(client)?;
         let mut sync = Command::new("uv");
-        sync.args(["sync", "--frozen", "--no-install-project", "--python", exe, "--project"]);
+        sync.args(["sync", "--frozen", "--no-install-project", "--python", &exe, "--project"]);
         run(sync.arg(project).env("UV_PROJECT_ENVIRONMENT", &tmp), &what)?;
-        run(Command::new("uv").args(["pip", "install", "--python"]).arg(&python).args(lines), &what)?;
-        let lib = root.join("fglib");
-        let staged = lib.join(format!(".fieldgraph.{}", std::process::id()));
-        let io = |e: std::io::Error| Error::Failed(format!("{what}: {e}"));
+        let (lib, io) = (root.join("fglib"), |e: std::io::Error| Error::Failed(format!("{what}: {e}")));
         std::fs::create_dir_all(&lib).map_err(io)?;
-        drop(std::fs::remove_file(&staged));
-        std::os::unix::fs::symlink(home.join("fieldgraph"), &staged).map_err(io)?;
-        std::fs::rename(&staged, lib.join("fieldgraph")).map_err(io)?;
-        let site = "import sysconfig; print(sysconfig.get_paths()['purelib'])";
-        let site = run(Command::new(&python).args(["-c", site]), &what)?;
-        std::fs::write(Path::new(site.trim()).join("_fieldgraph.pth"), lib.as_os_str().as_encoded_bytes())
-            .map_err(io)
+        for src in paths {
+            let Some(name) = src.file_name() else { continue };
+            let dst = lib.join(name);
+            if std::fs::read_link(&dst).ok().as_deref() != Some(src.as_path()) {
+                let staged = lib.join(format!(".{}.{}", name.to_string_lossy(), std::process::id()));
+                let _ = std::fs::remove_file(&staged);
+                std::os::unix::fs::symlink(&src, &staged)
+                    .and_then(|()| std::fs::rename(&staged, &dst))
+                    .map_err(io)?;
+            }
+        }
+        let site = std::fs::read_dir(tmp.join("lib"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path().join("site-packages"))
+            .find(|p| p.is_dir())
+            .ok_or_else(|| Error::Failed(format!("{what}: no site-packages")))?;
+        std::fs::write(site.join("_fieldgraph.pth"), lib.as_os_str().as_encoded_bytes()).map_err(io)
     })();
-    if let Err(e) = built {
-        drop(std::fs::remove_dir_all(&tmp));
-        return Err(e);
-    }
+    built.inspect_err(|_| drop(std::fs::remove_dir_all(&tmp)))?;
     match std::fs::rename(&tmp, target) {
         Err(_) if target.is_dir() => drop(std::fs::remove_dir_all(&tmp)),
         done => done.map_err(|e| Error::Failed(format!("{what}: {e}")))?,
@@ -279,7 +306,6 @@ fn build(project: &Path, client: &str, root: &Path, target: &Path) -> Result<Pat
     Ok(target.to_owned())
 }
 
-/// A fresh staging directory beside `target`.
 fn staging(target: &Path) -> Result<PathBuf> {
     let parent = target.parent().expect("under the node directory");
     std::fs::create_dir_all(parent).map_err(|e| Error::Failed(format!("{}: {e}", parent.display())))?;
@@ -290,7 +316,6 @@ fn staging(target: &Path) -> Result<PathBuf> {
     Ok(tmp)
 }
 
-/// Runs `cmd`; its stdout, or an error naming `what` with the tail of its stderr.
 fn run(cmd: &mut Command, what: &str) -> Result<String> {
     let out = cmd.output().map_err(|e| Error::Failed(format!("{what} failed: {e}")))?;
     if !out.status.success() {
@@ -301,58 +326,29 @@ fn run(cmd: &mut Command, what: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The dependencies worker environments need.
 pub(crate) fn check() -> Vec<String> {
-    let found = |cmd: &str| Command::new(cmd).arg("--version").output().is_ok_and(|o| o.status.success());
-    let mut missing = vec![];
-    if !found("uv") {
-        missing.push("uv: not found on PATH; worker environments are built with uv".into());
-    }
-    missing
+    let ok = Command::new("uv").arg("--version").output().is_ok_and(|o| o.status.success());
+    (!ok).then(|| "uv: not found on PATH; worker environments are built with uv".into()).into_iter().collect()
 }
 
 #[cfg(test)]
 #[path = "tests/env.rs"]
 mod tests;
 
-/// What a node's workers may run and see.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Guard {
-    /// Workers inherit the node's environment: an embedded node runs in the user's own process.
     #[default]
     Inherit,
-    /// A cluster node: workers never see its store credentials (`CREDENTIALS`); under a policy
-    /// they run only its ops (`name` or `name@op_key`) and see only its variables beyond `BASE`.
-    Node { ops: Option<Vec<String>>, env: Option<Vec<String>> },
+    Node {
+        ops: Option<Vec<String>>,
+        env: Option<Vec<String>>,
+    },
 }
 
-/// Variable prefixes a cluster node's workers never inherit.
-/// (`FG_CA` names a public certificate: workers that dial an actor trust it.)
 const CREDENTIALS: [&str; 6] = ["AWS_", "AZURE_", "GOOGLE_", "FG_STORE", "FG_TOKEN", "FG_SEAL_KEY"];
-
-/// Variable prefixes a policy always passes: what runs a process, its interpreter and devices.
-const BASE: [&str; 17] = [
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "LANG",
-    "LC_",
-    "TERM",
-    "TMPDIR",
-    "TZ",
-    "XDG_",
-    "UV_",
-    "PYTHON",
-    "VIRTUAL_ENV",
-    "CUDA_",
-    "LD_LIBRARY_PATH",
-    "FG_",
-];
+const BASE: &str = "PATH HOME USER LOGNAME SHELL LANG LC_ TERM TMPDIR TZ XDG_ UV_ PYTHON VIRTUAL_ENV CUDA_ LD_LIBRARY_PATH FG_";
 
 impl Guard {
-    /// A cluster node's guard under `policy`, JSON `{"ops": [...], "env": [...]}` of strings.
     pub fn node(policy: Option<&str>) -> Result<Guard> {
         let Some(text) = policy else { return Ok(Guard::Node { ops: None, env: None }) };
         let bad = || {
@@ -361,28 +357,24 @@ impl Guard {
             ))
         };
         let json: serde_json::Value = serde_json::from_str(text).map_err(|_| bad())?;
-        let list = |k: &str| match json.get(k) {
-            None => Ok(None),
-            Some(v) => serde_json::from_value::<Vec<String>>(v.clone()).map(Some).map_err(|_| bad()),
-        };
+        let list =
+            |k: &str| json.get(k).map(|v| serde_json::from_value(v.clone()).map_err(|_| bad())).transpose();
         Ok(Guard::Node { ops: list("ops")?, env: list("env")? })
     }
 
-    /// Fails an op the policy does not list.
     pub(crate) fn admit(&self, name: &str, op_key: &Key) -> Result<()> {
         let Guard::Node { ops: Some(ops), .. } = self else { return Ok(()) };
-        let versioned = format!("{name}@{op_key}");
-        match ops.iter().any(|o| *o == name || *o == versioned) {
-            true => Ok(()),
-            false => Err(Error::Failed(format!("op {name}: this host's node policy does not list it"))),
+        let v = format!("{name}@{op_key}");
+        if ops.iter().any(|o| *o == name || *o == v) {
+            return Ok(());
         }
+        Err(Error::Failed(format!("op {name}: this host's node policy does not list it")))
     }
 
-    /// The node's variables its workers must not inherit.
     pub(crate) fn hidden(&self) -> Vec<String> {
         let Guard::Node { env, .. } = self else { return vec![] };
         let hide = |k: &str| {
-            let base = BASE.iter().any(|b| k.starts_with(b));
+            let base = BASE.split(' ').any(|b| k.starts_with(b));
             CREDENTIALS.iter().any(|c| k.starts_with(c))
                 || env.as_ref().is_some_and(|e| !base && !e.iter().any(|v| v == k))
         };

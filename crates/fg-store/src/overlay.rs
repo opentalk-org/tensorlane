@@ -1,7 +1,4 @@
-//! The one table provider of SQL, `scan` and `get`: a version's fragments, one partition each or one
-//! merged in `_pos` order, each computed column overlaid from its cell runs (newest run under the key
-//! set wins, `fg_logic::order::overlay`; else null), runs and data read in parallel. `=`, `IN` and
-//! comparison filters on `_id` or `index=` columns probe the tail runs (`index::hits`).
+//! TableProvider for SQL, `scan`, and `get`: overlays computed cell runs on fragments, with index pushdown.
 
 use crate::Ctx;
 use crate::catalog::{Catalog, on};
@@ -11,41 +8,35 @@ use crate::objstore::Store;
 use crate::overlaid::{Merged, Part};
 use crate::tables::{Jobs, lance_version};
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
-use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
-use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, expressions::Column};
+use datafusion::physical_plan::{
+    ExecutionPlan, empty::EmptyExec, streaming::PartitionStream, streaming::StreamingTableExec,
+};
 use fg_model::ids::{FileId, Key, RowAddr, TableId};
 use fg_model::record::{self, File};
 use fg_model::{Error, Result};
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use lance::Dataset;
 use lance::deps::datafusion;
 use lance::table::format::Fragment;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-/// A computed column: its name and its recipe's key set.
 #[derive(Clone, Debug)]
 pub(crate) struct Recipe {
     pub(crate) column: String,
     pub(crate) keys: Vec<Key>,
 }
 
-/// A recipe's keeps (`keep::mask`) and its op's declared field (`keep::declared`), by column.
 pub(crate) type Known<'a> = (&'a BTreeMap<Key, Vec<Key>>, &'a BTreeMap<String, String>);
-/// No keeps and no declared fields.
 pub(crate) const PLAIN: Known<'static> = (&BTreeMap::new(), &BTreeMap::new());
 
-/// Which columns `OverlayTable::read` returns.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Columns<'a> {
     Data,
@@ -57,29 +48,26 @@ pub(crate) enum Columns<'a> {
 pub(crate) struct OverlayTable {
     store: Store,
     t: TableId,
-    /// `None` before the first commit.
     ds: Option<Arc<Dataset>>,
     schema: SchemaRef,
-    /// The data columns come first; then one column per recipe, then `_job`.
     data: usize,
     recipes: Vec<Recipe>,
     files: Arc<Vec<File>>,
     jobs: Jobs,
 }
 
-/// The user columns `t`'s table writers copy from their sources' heads; `seen` stops a cycle.
 fn copied<'a>(
     store: &'a Store,
     catalog: &'a Catalog,
     t: TableId,
     seen: &'a mut Vec<TableId>,
-) -> futures::future::BoxFuture<'a, Result<Vec<arrow_schema::FieldRef>>> {
+) -> futures::future::BoxFuture<'a, Result<Vec<FieldRef>>> {
     Box::pin(async move {
         let sql = "SELECT name FROM writers WHERE table_id = $1 AND dropped IS NULL AND column_name IS NULL";
         let names: Vec<String> =
             on!(catalog, p => sqlx::query_scalar(sql).bind(t).fetch_all(p).await).ctx(&catalog.name)?;
         let tables = catalog.tables().await?;
-        let mut out: Vec<arrow_schema::FieldRef> = vec![];
+        let mut out: Vec<FieldRef> = vec![];
         for source in tables.iter().filter(|x| names.contains(&x.name)).map(|x| x.id) {
             if seen.contains(&source) {
                 continue;
@@ -87,8 +75,7 @@ fn copied<'a>(
             seen.push(source);
             let fields = match catalog.head(source).await? {
                 Some(_) => {
-                    let s = OverlayTable::open(store, catalog, source, None, &[]).await?.schema;
-                    s.fields().iter().cloned().collect()
+                    OverlayTable::open(store, catalog, source, None, &[]).await?.schema.fields().to_vec()
                 }
                 None => copied(store, catalog, source, seen).await?,
             };
@@ -103,8 +90,6 @@ fn copied<'a>(
 }
 
 impl OverlayTable {
-    /// Table `t` at `version` (or its head) with one query's `pending` recipes; an earlier version reads
-    /// each computed column under its newest cell run's recipe.
     pub(crate) async fn open(
         store: &Store,
         catalog: &Catalog,
@@ -117,13 +102,11 @@ impl OverlayTable {
         let Some(v) = version.or(head) else {
             let (keeps, declared) = keep::known(catalog, &recipes).await?;
             let mut empty = OverlayTable::new(store, t, None, vec![], recipes, (&keeps, &declared)).await?;
-            // A writers' table shows the columns its first commit brings: its sources' (a view
-            // over it plans in the run that first writes it), `_parent` and `_source`.
             let sql = "SELECT count(*) FROM writers WHERE table_id = $1 AND dropped IS NULL";
             let writers: i64 =
                 on!(catalog, p => sqlx::query_scalar(sql).bind(t).fetch_one(p).await).ctx(&catalog.name)?;
             if writers > 0 {
-                let mut fields: Vec<_> = empty.schema.fields().iter().cloned().collect();
+                let mut fields = empty.schema.fields().to_vec();
                 let copied = copied(store, catalog, t, &mut vec![t]).await?;
                 let copied: Vec<_> =
                     copied.into_iter().filter(|f| empty.schema.field_with_name(f.name()).is_err()).collect();
@@ -134,22 +117,17 @@ impl OverlayTable {
             }
             return Ok(empty);
         };
-        let ((lance, jobs), files, known) = futures::try_join!(
-            lance_version(catalog, t, v),
-            catalog.files(t, v),
-            keep::known(catalog, &recipes)
-        )?;
+        let (files, known) = futures::try_join!(catalog.files(t, v), keep::known(catalog, &recipes))?;
+        let (lance, jobs) = lance_version(catalog, t, v, &files).await?;
         let then = keep::pending(keep::computed(current, &files), t, pending);
         let ((keeps, declared), recipes) = match head.is_some_and(|h| v < h) && then != recipes {
             true => (keep::known(catalog, &then).await?, then),
             false => (known, recipes),
         };
-        let known = (&keeps, &declared);
-        Ok(OverlayTable { jobs, ..OverlayTable::new(store, t, Some(lance), files, recipes, known).await? })
+        let table = OverlayTable::new(store, t, Some(lance), files, recipes, (&keeps, &declared)).await?;
+        Ok(OverlayTable { jobs, ..table })
     }
 
-    /// Table `t` at Lance version `lance` with its `files`, `recipes`, keeps and declared fields; no
-    /// catalog, so `_job` is null.
     pub(crate) async fn new(
         store: &Store,
         t: TableId,
@@ -159,7 +137,26 @@ impl OverlayTable {
         (keeps, declared): Known<'_>,
     ) -> Result<OverlayTable> {
         let ds = match lance {
-            Some(v) => Some(Arc::new(store.dataset(t, v).await?)),
+            Some(v) => {
+                let frags: Vec<_> = files
+                    .iter()
+                    .filter(|f| f.id == f.fragment && f.retired.is_none() && f.tail_end > f.tail_start)
+                    .collect();
+                let prefetch = async {
+                    if store.cached_manifest(t, v).is_none() && !frags.is_empty() && frags.len() <= 4 {
+                        let runs = frags.iter().map(|f| crate::keymap::Run {
+                            path: crate::tables::file_path(store, t, &format!("f{}", f.id.0)),
+                            tail: f.tail_start..f.tail_end,
+                        });
+                        let _ = futures::future::join_all(runs.map(|r| async move {
+                            crate::keymap::footer::<fg_model::formats::Row>(store, &r, 64 << 10).await
+                        }))
+                        .await;
+                    }
+                };
+                let (ds, ()) = futures::join!(store.dataset(t, v), prefetch);
+                Some(Arc::new(ds?))
+            }
             None => None,
         };
         let mut fields: Vec<Field> = match &ds {
@@ -172,8 +169,6 @@ impl OverlayTable {
         let data = fields.len();
         let mut recipes = vec![];
         for (column, keys) in keep::mask(&current, keeps) {
-            // The type every run of the column reads as: its runs' types widened together (jobs and
-            // batches never change a result's type), else the declared one.
             let runs = files.iter().filter(|f| {
                 f.column_name.as_ref() == Some(&column) && f.op_key.is_some_and(|k| keys.contains(&k))
             });
@@ -195,7 +190,6 @@ impl OverlayTable {
             fields.push(field.with_nullable(true));
             recipes.push(Recipe { column, keys });
         }
-        // A table's own recipe shadows a stored column of its name (a copy's computed source column).
         let mut at = 0;
         fields.retain(|f| {
             at += 1;
@@ -208,7 +202,6 @@ impl OverlayTable {
         Ok(OverlayTable { store, t, ds, schema, data, recipes, files, jobs: Jobs::new() })
     }
 
-    /// The same table with each row's address as its last column, `_rowaddr`.
     pub(crate) fn with_addr(mut self) -> Self {
         let mut fields = self.schema.fields().to_vec();
         fields.push(Arc::new(Field::new(ADDR, DataType::UInt64, false)));
@@ -216,7 +209,6 @@ impl OverlayTable {
         self
     }
 
-    /// One fragment's partition over `projection` and `rows` (all when `None`), `_rowaddr` last if `addr`.
     fn part(
         &self,
         f: Fragment,
@@ -237,22 +229,26 @@ impl OverlayTable {
         Ok(Part { store, ds, fragment: f, files, data, recipes, job, projection, schema, addr, rows })
     }
 
-    /// Rows `rows` (all when `None`) of fragment `id`: `columns` (`Data`, `All` or `Named`), `_rowaddr` last.
+    pub(crate) fn present(&self, want: &BTreeSet<String>) -> Vec<String> {
+        self.schema.fields().iter().map(|f| f.name()).filter(|n| want.contains(*n)).cloned().collect()
+    }
+
     pub(crate) async fn read(
         &self,
         id: FileId,
         columns: Columns<'_>,
         rows: Option<Vec<u32>>,
     ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-        let part = self.fragment(id, columns, rows)?;
-        Ok(part.stream().await?.map_err(df_error).boxed())
+        Ok(self.fragment(id, columns, rows)?.stream().await?.map_err(df_error).boxed())
     }
 
-    /// The partition `read` streams.
     fn fragment(&self, id: FileId, columns: Columns<'_>, rows: Option<Vec<u32>>) -> Result<Part> {
         let ds = self.ds.as_ref().ok_or_else(|| Error::NotFound(format!("table {}", self.t.0)))?;
-        let f = ds.fragments().iter().find(|f| f.id == id.0);
-        let f = f.ok_or_else(|| Error::NotFound(format!("fragment {} of table {}", id.0, self.t.0)))?;
+        let f = ds
+            .fragments()
+            .iter()
+            .find(|f| f.id == id.0)
+            .ok_or_else(|| Error::NotFound(format!("fragment {} of table {}", id.0, self.t.0)))?;
         let projection = match columns {
             Columns::Data => (0..self.data).collect(),
             Columns::All => (0..self.data + self.recipes.len()).collect(),
@@ -265,7 +261,6 @@ impl OverlayTable {
         self.part(f.clone(), projection, true, rows).map_err(df_error)
     }
 
-    /// The live rows whose `column` matches `lookup` (see `index::hits`).
     pub(crate) async fn find(&self, column: &str, lookup: Lookup<Vec<ScalarValue>>) -> Result<index::Hits> {
         let Some(ds) = &self.ds else { return Ok(BTreeMap::new()) };
         let ty = self.schema.field_with_name(column)?.data_type();
@@ -273,7 +268,6 @@ impl OverlayTable {
     }
 }
 
-/// The addresses of `t`'s live rows at its head whose `_id` is in `ids`, from `_id` runs alone.
 pub async fn id_addrs(store: &Store, catalog: &Catalog, t: TableId, ids: &[&str]) -> Result<Vec<RowAddr>> {
     if catalog.head(t).await?.is_none() {
         return Ok(vec![]);
@@ -286,7 +280,6 @@ pub async fn id_addrs(store: &Store, catalog: &Catalog, t: TableId, ids: &[&str]
     Ok(found.into_iter().flat_map(addrs).collect())
 }
 
-/// The schema of `tables::fragment_rows`' batches of every column, from the manifest: no row is read.
 pub async fn fragment_schema(
     store: &Store,
     t: TableId,
@@ -300,7 +293,6 @@ pub async fn fragment_schema(
     Ok(table.fragment(fragment, Columns::All, None)?.schema)
 }
 
-/// `provider` with each row's address as its last column, `_rowaddr`, and no declared fields.
 pub async fn addressed_provider(
     store: &Store,
     t: TableId,
@@ -316,7 +308,6 @@ pub(crate) fn df_error(e: DataFusionError) -> Error {
 }
 
 pub(crate) const ADDR: &str = "_rowaddr";
-/// Each fragment's rows take the job of the version that committed it, never stored per row.
 const JOB: &str = "_job";
 
 #[async_trait]
@@ -347,7 +338,6 @@ impl TableProvider for OverlayTable {
         let all: Vec<usize> = (0..self.schema.fields().len()).collect();
         let projection = projection.unwrap_or(&all).clone();
         let schema = Arc::new(self.schema.project(&projection)?);
-        // `_rowaddr` (`with_addr`) comes from the scan, last.
         let at = self.data + self.recipes.len() + 1;
         let columns: Vec<usize> = projection.iter().copied().filter(|i| *i != at).collect();
         let addr = columns.len() < projection.len();
@@ -355,13 +345,11 @@ impl TableProvider for OverlayTable {
             return Err(DataFusionError::Plan(format!("{ADDR} must be projected last")));
         }
         let fragments = self.ds.as_ref().map(|ds| ds.fragments().to_vec()).unwrap_or_default();
-        // Several lookups are a conjunction: the rows that match each.
         let mut rows: Option<index::Hits> = None;
-        let lookups =
-            filters.iter().filter_map(index::lookup_of).filter(|(c, _)| index::indexed(&self.files, c));
-        for (column, values) in lookups {
-            let found =
-                self.find(&column, values).await.map_err(|e| DataFusionError::External(Box::new(e)))?;
+        for (col, vals) in
+            filters.iter().filter_map(index::lookup_of).filter(|(c, _)| index::indexed(&self.files, c))
+        {
+            let found = self.find(&col, vals).await.map_err(|e| DataFusionError::External(Box::new(e)))?;
             rows = Some(rows.map(|had| index::both(had, &found)).unwrap_or(found));
         }
         let parts = fragments.into_iter().filter_map(|f| match &rows {

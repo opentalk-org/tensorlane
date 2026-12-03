@@ -1,30 +1,24 @@
-//! What a definition records beyond rows: writers and `index=` (core-model §2 "Index"). Indexed
-//! columns are checked at define; a round giving one an unorderable type fails that job. Fragments
-//! lacking index runs are built by a compaction (`system`).
+//! Writers, views, `index=`, and early-noticed appends.
 
 use crate::Shared;
 use crate::intake::{Pending, StreamId};
 use crate::leases::Held;
-use arrow_array::RecordBatch;
-use arrow_array::cast::AsArray;
+use arrow_array::{RecordBatch, cast::AsArray};
 use arrow_schema::DataType;
 use fg_logic::ir::{GraphSpec, Name, Node};
 use fg_model::fleet::Writer;
 use fg_model::ids::{FileId, GenId, JobId, TableId};
-use fg_model::record::{File, TableKind};
+use fg_model::record::{File, Query, Table, TableKind};
 use fg_model::rpc::JobMeta;
+use fg_model::wire::Reply;
 use fg_model::{Error, Result};
-use fg_store::catalog::Catalog;
-use fg_store::index;
-use fg_store::schema::field_of;
-use fg_store::sql::Params;
+use fg_store::{catalog::Catalog, index, schema::field_of, sql::Params};
 use lance::deps::datafusion::prelude::SessionContext;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 impl Shared {
-    /// A define's or declare's `index=` (empty keeps the recorded one), `doc=` and `disk_cache=` (`None`
-    /// keeps them). Each `index=` column is stored, a recipe's or in `rows`; a bad one fails here.
+    /// Applies `index=`, `doc=`, and `disk_cache=` options on define/declare, validating indexable columns.
     pub(crate) async fn table_options(
         self: &Arc<Self>,
         name: &str,
@@ -33,31 +27,27 @@ impl Shared {
     ) -> Result<()> {
         let t = self.catalog.table_id(name).await?;
         let index = !options.index.is_empty() && (t.is_some() || !rows.is_empty());
-        let mut types = match t {
-            Some(t) if index => self.types(t).await?,
-            _ => Default::default(),
-        };
+        let mut types =
+            if let Some(t) = t.filter(|_| index) { self.types(t).await? } else { Default::default() };
         for b in rows.iter().filter(|_| index) {
             types.extend(b.schema().fields().iter().map(|f| (f.name().clone(), Some(f.data_type().clone()))));
         }
         for c in options.index.iter().filter(|_| index) {
             match types.get(c) {
                 None if !types.is_empty() => {
-                    let have: Vec<&String> = types.keys().collect();
-                    let why =
-                        format!("index= names {c:?}, which table {name:?} does not have (it has {have:?})");
-                    return Err(Error::Invalid(why));
+                    let have: Vec<_> = types.keys().collect();
+                    return Err(Error::Invalid(format!(
+                        "index= names {c:?}, which table {name:?} does not have (it has {have:?})"
+                    )));
                 }
                 Some(Some(t)) => index::indexable(t)
                     .map_err(|e| Error::Invalid(format!("index= on {c:?} of table {name:?}: {e}")))?,
-                // A recipe not computed yet, or a table with no columns yet: checked when typed.
                 _ => {}
             }
         }
         if !index && options.doc.is_none() && options.disk_cache.is_none() {
             return Ok(());
         }
-        // A new table is made as the define or declare makes it.
         let t = if let Some(t) = t { t } else { self.blocks.table(name, TableKind::Editable).await? };
         let Some(mut table) = self.catalog.tables().await?.into_iter().find(|x| x.id == t) else {
             return Ok(());
@@ -77,40 +67,59 @@ impl Shared {
         Ok(())
     }
 
-    /// The jobs among `taken` whose cells first give an `index=` column an unorderable type, with errors.
+    pub(crate) async fn define_view(&self, name: &str, sql: &str, params: &str) -> Result<Reply> {
+        let edit = fg_store::sql::define_view(&self.store, &self.catalog, name, sql, params).await?;
+        crate::blocks::edit(self, vec![edit]).await?;
+        Ok(Reply::Done)
+    }
+
+    pub(crate) async fn stored_view(&self, t: TableId, name: &str, sql: &str, params: &str) -> Result<()> {
+        let def = fg_store::classify::StoredView { sql: sql.into(), params: params.into() };
+        let definition = serde_json::to_string(&def).map_err(|e| Error::Invalid(e.to_string()))?;
+        let current = self.catalog.table_row(t).await.ok().and_then(|x| x.definition);
+        if self.catalog.head(t).await?.is_some() || current.as_ref() == Some(&definition) {
+            return Ok(());
+        }
+        crate::blocks::defer(self, vec![self.catalog.viewed(name, definition).await?]).await
+    }
+
+    /// Jobs among `taken` whose cells first give an `index=` column an unorderable type.
     pub(crate) async fn unindexable(
         &self,
         taken: &[(StreamId, Vec<Pending>)],
         jobs: &HashMap<StreamId, JobId>,
     ) -> Vec<(JobId, String)> {
-        let cells = taken
+        let cells: Vec<(StreamId, String, String)> = taken
             .iter()
-            .flat_map(|(id, ps)| ps.iter().flat_map(move |p| p.part.cells.iter().map(move |c| (id, c))));
-        let cells: Vec<_> = cells.collect();
+            .flat_map(|(id, ps)| {
+                ps.iter().flat_map(move |p| {
+                    p.part.cells.iter().map(move |c| (*id, c.column.clone(), c.value_type.clone()))
+                })
+            })
+            .collect();
         if cells.is_empty() {
             return vec![];
         }
         let Ok(tables) = self.catalog.tables().await else { return vec![] };
         let mut out = vec![];
-        for (id, c) in cells {
+        for (id, column, value_type) in cells {
             let Some(table) = tables.iter().find(|x| x.id == id.1) else { continue };
             let index: Vec<String> = serde_json::from_str(&table.index_cols).unwrap_or_default();
-            let Some(t) = index.contains(&c.column).then(|| field_of(&c.column, Some(&c.value_type))) else {
+            let Some(t) = index.contains(&column).then(|| field_of(&column, Some(&value_type))) else {
                 continue;
             };
             let t = t.map(|f| f.data_type().clone()).unwrap_or(DataType::Null);
             if t != DataType::Null && index::indexable(&t).is_err() {
                 let why = format!(
                     "index= on {:?} of table {:?}: its values are {t}, which the index cannot order",
-                    c.column, table.name
+                    column, table.name
                 );
-                out.push((jobs[id], why));
+                out.push((jobs[&id], why));
             }
         }
         out
     }
 
-    /// The columns of `t` with their types: stored ones, and recipes' (typed once computed).
     pub(crate) async fn types(&self, t: TableId) -> Result<BTreeMap<String, Option<DataType>>> {
         let mut out = BTreeMap::new();
         if let Some(head) = self.catalog.head(t).await? {
@@ -129,26 +138,27 @@ impl Shared {
     }
 }
 
-/// The live fragments of `files` lacking an index run for some `index` column (a computed column is
-/// indexed in its runs, a stored one in the fragment); `None` when none lacks one.
+/// Live fragments lacking an index run for some `index` column; `None` if all indexed.
 pub(crate) fn unindexed(files: &[File], index: &[String], stored: &BTreeSet<String>) -> Option<Vec<FileId>> {
     let lacks = |frag: &File, c: &String| {
-        let computed = files.iter().any(|f| f.column_name.as_ref() == Some(c));
-        let on = |f: &&File| f.fragment == frag.id && f.column_name.as_ref() == Some(c);
-        let cells: Vec<&File> = files.iter().filter(on).collect();
-        match computed {
-            true => !cells.is_empty() && !cells.iter().any(|f| index::has_run(f, c)),
-            false => stored.contains(c) && !index::has_run(frag, c),
+        if files.iter().any(|f| f.column_name.as_ref() == Some(c)) {
+            let cells: Vec<_> =
+                files.iter().filter(|f| f.fragment == frag.id && f.column_name.as_ref() == Some(c)).collect();
+            !cells.is_empty() && !cells.iter().any(|f| index::has_run(f, c))
+        } else {
+            stored.contains(c) && !index::has_run(frag, c)
         }
     };
-    let fragments = files.iter().filter(|f| f.id == f.fragment && index.iter().any(|c| lacks(f, c)));
-    let out: Vec<FileId> = fragments.map(|f| f.id).collect();
+    let out: Vec<_> = files
+        .iter()
+        .filter(|f| f.id == f.fragment && index.iter().any(|c| lacks(f, c)))
+        .map(|f| f.id)
+        .collect();
     (!out.is_empty()).then_some(out)
 }
 
-/// Records writer `source` of `table` at its fixed rank, creating the table on first use.
 pub(crate) async fn define_writer(
-    catalog: &fg_store::catalog::Catalog,
+    catalog: &Catalog,
     table: &str,
     source: String,
     column_name: Option<String>,
@@ -161,49 +171,50 @@ pub(crate) async fn define_writer(
         Some(x) if x.kind == TableKind::Editable && catalog.head(x.id).await?.is_some() => {
             return Err(Error::Invalid(format!("table {table} holds literal rows; it takes no writer")));
         }
-        // Declared by name only: its writers make it an op output.
         Some(x) if x.kind == TableKind::Editable => {
-            catalog.put(&[fg_model::record::Table { kind: TableKind::Op, ..x.clone() }]).await?;
+            catalog.put(&[Table { kind: TableKind::Op, ..x.clone() }]).await?;
             x.id
         }
         Some(x) => x.id,
         None => catalog.table(table, TableKind::Op).await?,
     };
-    let rank = catalog.rank(t, &source).await?;
-    let (name, defined) = (source.clone(), crate::jobs::now());
-    let ir = String::from_utf8(ir.to_vec()).ok(); // JSON: `facts::plan` decoded it
-    let w = Writer { table_id: t, name, rank, source, column_name, defined, dropped: None, ir, bundle };
-    catalog.put(&[w]).await
-}
-
-/// The saved writers of table `id` that carry their graph.
-async fn saved(catalog: &Catalog, id: TableId) -> Result<Vec<Writer>> {
-    let filter = Some("table_id = $1 AND dropped IS NULL AND ir IS NOT NULL".into());
+    let (rank, name, defined) = (catalog.rank(t, &source).await?, source.clone(), crate::jobs::now());
+    let ir = String::from_utf8(ir.to_vec()).ok();
     catalog
-        .rows::<Writer>(fg_model::record::Query { filter, binds: vec![id.0.into()], ..Default::default() })
+        .put(&[Writer { table_id: t, name, rank, source, column_name, defined, dropped: None, ir, bundle }])
         .await
 }
 
-/// Adds saved writer `w` of `table` and the graph that makes its source; the tables that graph names.
+async fn saved(catalog: &Catalog, id: TableId) -> Result<Vec<Writer>> {
+    let q = Query {
+        filter: Some("table_id = $1 AND dropped IS NULL AND ir IS NOT NULL".into()),
+        binds: vec![id.0.into()],
+        ..Default::default()
+    };
+    catalog.rows::<Writer>(q).await
+}
+
 fn add(graph: &mut GraphSpec, table: &str, w: Writer) -> Result<Vec<String>> {
     let saved = GraphSpec::decode(w.ir.as_deref().unwrap_or_default().as_bytes())?.nodes;
     let tables = saved.keys().filter_map(Name::table).chain([table]).map(String::from).collect();
     saved.into_iter().for_each(|(n, node)| _ = graph.nodes.entry(n).or_insert(node));
-    let node = Node::Writer { column: w.column_name, rank: None };
-    graph.nodes.insert(Name::Writer { table: table.to_owned(), source: w.source }, node);
+    graph.nodes.insert(
+        Name::Writer { table: table.to_owned(), source: w.source },
+        Node::Writer { column: w.column_name, rank: None },
+    );
     Ok(tables)
 }
 
-/// `ir` with its writer of `table` from `source`, and `table`'s other saved writers, so planning
-/// it compares their column types at definition.
 pub(crate) async fn with_writers(
     catalog: &Catalog,
     (table, source, column): (&str, &str, Option<String>),
     ir: &[u8],
 ) -> Result<Vec<u8>> {
     let mut graph = GraphSpec::decode(ir)?;
-    let name = Name::Writer { table: table.to_owned(), source: source.to_owned() };
-    graph.nodes.insert(name, Node::Writer { column, rank: None });
+    graph.nodes.insert(
+        Name::Writer { table: table.to_owned(), source: source.to_owned() },
+        Node::Writer { column, rank: None },
+    );
     if let Some(id) = catalog.table_id(table).await? {
         for w in saved(catalog, id).await?.into_iter().filter(|w| w.source != source) {
             add(&mut graph, table, w)?;
@@ -212,13 +223,12 @@ pub(crate) async fn with_writers(
     Ok(graph.encode())
 }
 
-/// Adds as targets the saved `DefineWriter` graphs, and their `meta.bundles` by table, of the rowless
-/// tables `graph` reads and writes none of, recursively: unstored prerequisites run in their consumer.
 pub(crate) async fn writers(catalog: &Catalog, graph: &mut GraphSpec, meta: &mut JobMeta) -> Result<bool> {
-    let (ctx, mut reads, mut found) = (SessionContext::new(), BTreeSet::new(), vec![]);
+    let (mut ctx, mut reads, mut found) = (None::<SessionContext>, BTreeSet::new(), vec![]);
     for n in graph.nodes.values() {
         if let Node::View { sql, params } = n {
-            reads.extend(fg_store::classify::view_reads(sql, &Params::from_json(params)?, &ctx)?);
+            let ctx = ctx.get_or_insert_with(SessionContext::new);
+            reads.extend(fg_store::classify::view_reads(sql, &Params::from_json(params)?, ctx)?);
         }
         let over = if let Node::Rows { over: Some(t), .. } = n { Some(t.clone()) } else { None };
         reads.extend(n.streams().into_iter().map(String::from).chain(over));
@@ -239,17 +249,19 @@ pub(crate) async fn writers(catalog: &Catalog, graph: &mut GraphSpec, meta: &mut
         meta.bundles.extend(bundle.iter().flat_map(|b| tables.iter().map(|t| (t.clone(), b.clone()))));
         graph.targets.insert(fg_logic::ir::Target::Table(table));
     }
-    Box::pin(writers(catalog, graph, meta)).await.map(|_| true) // what the added writers read in turn
+    Box::pin(writers(catalog, graph, meta)).await.map(|_| true)
 }
 
-/// Removes what table `source` wrote as a writer: rows under its ranks and its writer rows.
 pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Result<()> {
     use futures::TryStreamExt;
-    let (filter, binds) = (Some("source = $1 AND dropped IS NULL".into()), vec![source.into()]);
-    let q = fg_model::record::Query { filter, binds, ..Default::default() };
+    let q = Query {
+        filter: Some("source = $1 AND dropped IS NULL".into()),
+        binds: vec![source.into()],
+        ..Default::default()
+    };
     for mut w in cx.catalog.rows::<Writer>(q).await? {
-        let mut deletes = vec![];
-        let mut rows = fg_store::tables::addressed(cx.store, cx.catalog, w.table_id).await?;
+        let (mut deletes, mut rows) =
+            (vec![], fg_store::tables::addressed(cx.store, cx.catalog, w.table_id).await?);
         while let Some(b) = rows.try_next().await? {
             let (Some(a), Some(p)) = (b.column_by_name("_rowaddr"), b.column_by_name("_pos")) else {
                 continue;
@@ -259,8 +271,11 @@ pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Re
             let ours = pos.iter().zip(a.values()).filter(|(p, _)| p.0.first() == Some(&w.rank));
             deletes.extend(ours.map(|(_, a)| fg_model::ids::RowAddr::new(FileId(a >> 32), *a as u32)));
         }
-        let change = fg_store::tables::Change { table: w.table_id, files: vec![], deletes, job: None };
-        crate::edits::commit(cx, change).await?;
+        crate::edits::commit(
+            cx,
+            fg_store::tables::Change { table: w.table_id, files: vec![], deletes, job: None },
+        )
+        .await?;
         w.dropped = Some(crate::jobs::now());
         cx.catalog.put(&[w]).await?;
     }
@@ -268,38 +283,50 @@ pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Re
 }
 
 impl Shared {
-    /// Appends `rows`. Under a follow lease its fragments are noticed once written (`Notice::accepted`);
-    /// no part that read them commits first, and if the append fails those parts drop and relet.
+    /// Appends `rows`, noticing early under a follow lease and fencing early readers on failure.
     pub(crate) async fn append(
         &self,
         cx: &crate::edits::Ctx<'_>,
         table: &str,
         rows: &RecordBatch,
     ) -> Result<()> {
+        let prev = match self.catalog.table_id(table).await? {
+            Some(t) => self.catalog.head(t).await?,
+            None => None,
+        };
         let change = crate::edits::appended(cx, table, rows).await?;
-        let fragment = |f: &&fg_store::tables::FileRef| f.kind == fg_store::tables::FileKind::Fragment;
-        let early: Vec<(FileId, u64)> =
-            change.files.iter().filter(fragment).map(|f| (f.id, f.size)).collect();
-        let lost: BTreeSet<FileId> = early.iter().map(|f| f.0).collect();
+        let frag = |f: &&fg_store::tables::FileRef| f.kind == fg_store::tables::FileKind::Fragment;
+        let schema = change.files.iter().find(frag).map(|f| f.schema.clone());
+        let early: Vec<_> = change.files.iter().filter(frag).map(|f| (f.id, f.size)).collect();
+        let lost: BTreeSet<_> = early.iter().map(|f| f.0).collect();
         let followed = !early.is_empty() && self.follows(change.table, None, &[]);
         if followed {
-            fg_store::objstore::landed().await?; // followers elsewhere read the fragments from the store
+            fg_store::objstore::landed().await?;
             self.intake.lock().unwrap().editing.extend(&lost);
-            let accepted = vec![(change.table, early)];
-            self.notify(fg_model::wire::Notice { accepted, ..Default::default() });
+            self.notify(fg_model::wire::Notice {
+                accepted: vec![(change.table, early)],
+                ..Default::default()
+            });
         }
         let t = change.table;
         let done = crate::edits::commit(cx, change).await;
+        if done.is_ok() {
+            match (self.catalog.head(t).await.ok().flatten(), schema) {
+                (Some(v), Some(s)) => self.facts.appended(t, prev, v, &s),
+                _ => self.facts.forget(t),
+            }
+        }
         if followed {
-            // Before a part that read it commits, so that part's round records it as read.
             if let (true, Ok(Some(v))) = (done.is_ok(), self.catalog.head(t).await) {
-                self.followed(&std::collections::BTreeMap::from([(t, v)]));
+                self.followed(&BTreeMap::from([(t, v)]));
             }
             let cut = {
                 let mut intake = self.intake.lock().unwrap();
-                match done.is_ok() {
-                    true => (intake.editing.retain(|f| !lost.contains(f)), vec![]).1,
-                    false => intake.abandon(&lost),
+                if done.is_ok() {
+                    intake.editing.retain(|f| !lost.contains(f));
+                    vec![]
+                } else {
+                    intake.abandon(&lost)
                 }
             };
             for g in cut {
@@ -309,9 +336,6 @@ impl Shared {
         done
     }
 
-    /// Whether a lease, on node `on` when named, reads table `t` live: it follows, or lists `t`.
-    /// Parts of gens `by` moved `t`: they reach their writer, and a lease reading `t` from them live
-    /// (it names the writer as a producer, or the writer, granted after it, names it a follower).
     pub(crate) fn follows(&self, t: TableId, on: Option<u64>, by: &[GenId]) -> bool {
         let fleet = self.fleet.lock().unwrap();
         let live = |h: &Held| h.lease.options.follow || h.lease.options.live.contains(&t);
@@ -319,8 +343,8 @@ impl Shared {
             let to = |w: &Held| {
                 w.lease.table == t && w.lease.followers.iter().any(|f| f.generation == h.lease.generation)
             };
-            let mut ins = h.lease.inputs.iter().filter(|i| i.table == t);
-            let from = ins.any(|i| i.producers.iter().any(|p| p.0 == g));
+            let from =
+                h.lease.inputs.iter().filter(|i| i.table == t).any(|i| i.producers.iter().any(|p| p.0 == g));
             g == h.lease.generation || from || fleet.leases.get(&g).is_some_and(to)
         };
         let told = |h: &Held| by.is_empty() || !by.iter().all(|&g| fed(h, g));

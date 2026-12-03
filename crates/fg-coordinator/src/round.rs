@@ -1,13 +1,4 @@
-//! Commit rounds, at most once per commit interval, and at once when a lease ends, a part asks for
-//! `now` (every gen's first, O-D4) or a gen's pending bytes fill an outbox window.
-//! 1. Take each stream's longest seq prefix whose deps are committed or taken (`commit::closure`, a
-//!    greatest fixed point, so cycles commit together); its tables and files are in flight.
-//! 2. Validate before any PUT (`validate`): failed jobs' parts drop, deferred ones go back.
-//! 3. One `fg_store` commit (parallel manifests, one catalog transaction), `fg.errors` fragments
-//!    included; store faults retry below, so a commit error fails the round's jobs.
-//! 4. Cumulative acks with id refills, then one notice.
-//!
-//! A second round runs alongside only over other tables, with in-flight files as uncommitted.
+//! Commit rounds: closure selection, validation, pipelined manifest/catalog commits, acks, and notices.
 
 use crate::Shared;
 use crate::intake::{Intake, Pending, StreamId};
@@ -20,7 +11,7 @@ use fg_model::ids::{FileId, JobId, Key, RowAddr, TableId};
 use fg_model::wire::{DataFile, ErrorKind, Part, Round};
 use fg_store::tables::{self, Change, FileKind, FileRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering::Relaxed};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,7 +22,6 @@ pub enum Trigger {
     OutboxFull,
 }
 
-/// What a newly received part asks of the round loop, given its generation's pending bytes.
 pub fn trigger(part: &Part, pending: u64, window: u64) -> Option<Trigger> {
     match part.round {
         Round::Now => Some(Trigger::Now),
@@ -40,26 +30,23 @@ pub fn trigger(part: &Part, pending: u64, window: u64) -> Option<Trigger> {
     }
 }
 
-/// Why a round runs now: what was asked, or the interval since the last round.
 pub fn due(asked: Option<Trigger>, since_last: Duration, interval: Duration) -> Option<Trigger> {
     asked.or((since_last >= interval).then_some(Trigger::Interval))
 }
 
 /// The parts to take from each stream: `(stream, count)`, in stream order.
 pub fn closure(intake: &Intake, flight: &Flight) -> Vec<(StreamId, usize)> {
-    let mut streams: Vec<(StreamId, Vec<commit::Part<FileId>>)> = intake
+    let ok = |(id, _): &(StreamId, _)| {
+        (!flight.tables.contains_key(&id.1) || flight.open.contains(&id.1)) && !intake.holds(*id)
+    };
+    let part = |p: &Pending| commit::Part {
+        deps: p.part.deps.iter().chain(&p.part.pending).copied().collect(),
+        provides: provides(&p.part).chain(landed(&p.part)).collect(),
+    };
+    let mut streams: Vec<_> = intake
         .streams()
-        .filter(|(id, _)| {
-            (!flight.tables.contains_key(&id.1) || flight.open.contains(&id.1)) && !intake.holds(*id)
-        })
-        .map(|(id, s)| {
-            // O-R9: a file whose PUT has not landed is an unmet dep of its own part, provided by none.
-            let part = |p: &Pending| commit::Part {
-                deps: p.part.deps.iter().chain(&p.part.pending).copied().collect(),
-                provides: provides(&p.part).chain(landed(&p.part)).collect(),
-            };
-            (id, s.pending.iter().map(part).collect())
-        })
+        .filter(ok)
+        .map(|(id, s)| (id, s.pending.iter().map(part).collect::<Vec<_>>()))
         .collect();
     streams.sort_by_key(|s| s.0);
     let slices: Vec<&[commit::Part<FileId>]> = streams.iter().map(|s| &s.1[..]).collect();
@@ -72,10 +59,8 @@ pub fn closure(intake: &Intake, flight: &Flight) -> Vec<(StreamId, usize)> {
     streams.into_iter().zip(take).filter(|(_, n)| *n > 0).map(|((id, _), n)| (id, n)).collect()
 }
 
-/// One table's change from its parts, with the old rows its upserts delete.
 fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAddr]) -> Result<Change> {
-    let (files, deletes) = (vec![], upserts.to_vec());
-    let mut change = Change { table, files, deletes, job: Some(parts[0].0) };
+    let mut change = Change { table, files: vec![], deletes: upserts.to_vec(), job: Some(parts[0].0) };
     let path = |name: String| tables::file_path(&s.store, table, &name);
     for (job, p) in parts {
         change.job = change.job.filter(|j| j == job);
@@ -84,7 +69,7 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
         }
         for c in &p.cells {
             let (fragment, column, op_key, failed) = (c.fragment, c.column.clone(), c.op_key, c.failed);
-            let recipe = Some(c.recipe).filter(|k| *k != Key::default()); // as read (K19)
+            let recipe = Some(c.recipe).filter(|k| *k != Key::default());
             let kind = FileKind::Cells { fragment, column, op_key, failed, whole: c.whole, recipe };
             let schema = Arc::new(Schema::new(vec![value_type(&c.column, &c.value_type)?]));
             let (id, path, tail) = (c.id, path(format!("c{}", c.id.0)), c.tail.clone());
@@ -98,73 +83,67 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
     Ok(change)
 }
 
-/// The commit entry of fragment `f` of `table`.
 pub(crate) fn fragment(s: &Shared, table: TableId, f: &DataFile) -> Result<FileRef> {
-    let fields = f.columns.iter().map(|(n, t)| value_type(n, t));
-    let schema = Arc::new(Schema::new(fields.collect::<Result<Vec<_>>>()?));
+    let schema =
+        Arc::new(Schema::new(f.columns.iter().map(|(n, t)| value_type(n, t)).collect::<Result<Vec<_>>>()?));
     let path = tables::file_path(&s.store, table, &format!("f{}", f.id.0));
     let (id, kind, tail, extra, rows, size) =
         (f.id, FileKind::Fragment, f.tail.clone(), f.extra.clone(), f.rows, f.size);
     Ok(FileRef { id, kind, path, tail, extra, rows, size, schema, span: f.span.clone() })
 }
 
-/// Takes the closure from the intake, marking it and its chains' tickets in flight.
 fn take(s: &Shared) -> (Vec<(StreamId, Vec<Pending>)>, crate::pipeline::Tickets) {
-    let mut intake = s.intake.lock().unwrap();
-    let mut flight = s.flight.lock().unwrap();
+    let (mut intake, mut flight) = (s.intake.lock().unwrap(), s.flight.lock().unwrap());
     flight.open = s.links.open(&s.locks);
-    let take = closure(&intake, &flight);
-    let taken: Vec<(StreamId, Vec<Pending>)> =
-        take.into_iter().map(|(id, n)| (id, intake.take(id, n))).collect();
+    let taken: Vec<_> =
+        closure(&intake, &flight).into_iter().map(|(id, n)| (id, intake.take(id, n))).collect();
     let tables: BTreeSet<TableId> = taken.iter().map(|(id, _)| id.1).collect();
-    let tickets =
-        s.links.reserve(&tables.iter().copied().filter(|t| flight.tables.contains_key(t)).collect());
+    let chained = tables.iter().copied().filter(|t| flight.tables.contains_key(t)).collect();
+    let tickets = s.links.reserve(&chained);
     tables.iter().for_each(|t| *flight.tables.entry(*t).or_default() += 1);
     flight.files.extend(taken.iter().flat_map(|(_, ps)| ps.iter().flat_map(|p| provides(&p.part))));
     (taken, tickets)
 }
 
-/// Takes a closure from the intake, validates it and commits it.
+/// Takes a closure from the intake, validates it, and commits it.
 pub(crate) async fn run(s: &Arc<Shared>) {
-    let n = s.started.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let n = s.started.fetch_add(1, Relaxed) + 1;
     let (taken, mut tickets) = take(s);
     if taken.is_empty() {
         s.end_drained().await;
-        s.maintain(s.due()).await; // a table whose lease ended may now be compacted
+        s.maintain(s.due()).await;
         return s.relet_ready(n).await;
     }
     let settle: Vec<StreamId> = taken.iter().map(|(id, _)| *id).collect();
-    let in_flight: Vec<(TableId, Vec<FileId>)> =
-        taken.iter().map(|(id, ps)| (id.1, ps.iter().flat_map(|p| provides(&p.part)).collect())).collect();
+    let in_flight: Vec<_> = taken
+        .iter()
+        .map(|(id, ps)| (id.1, ps.iter().flat_map(|p| provides(&p.part)).collect::<Vec<_>>()))
+        .collect();
     let jobs: HashMap<StreamId, JobId> = {
         let intake = s.intake.lock().unwrap();
         taken.iter().map(|(id, _)| (*id, intake.job(id.0).unwrap_or(JobId(0)))).collect()
     };
-    // Validate and commit under the tables' locks, so no edit commits between the checks and the
-    // commit; a round adds only `fg.errors` at commit, always last, so lock order cannot cycle.
-    // A table on a chain is locked by its chain (`pipeline`); the round builds on its last round.
+    let mut pre_moves = s.compaction_moves(&taken).await;
     let held: BTreeSet<TableId> = taken.iter().map(|(id, _)| id.1).collect();
     let own: Vec<TableId> = held.iter().copied().filter(|t| !tickets.has(*t)).collect();
     let mut guards: BTreeMap<TableId, _> = own.iter().copied().zip(s.locks.lock(own.clone()).await).collect();
     let (kept, mut bases) = (crate::resume::kept(s, &taken), fg_store::tables::Bases::new());
-    let facts = async {
-        Ok::<_, fg_model::Error>((
-            validate::hits(&s.store, &s.catalog, &taken, &kept).await?.0,
-            validate::stored(s, &taken).await?,
-        ))
-    };
-    let mut plan = match facts.await {
-        Ok((mut hits, mut stored)) => {
+    let (hits, stored, unindexable, (yielding, mut compact_files)) = tokio::join!(
+        validate::hits(&s.store, &s.catalog, &taken, &kept),
+        validate::stored(s, &taken),
+        s.unindexable(&taken, &jobs),
+        s.yields_with(&settle),
+    );
+    let mut plan = match (hits, stored) {
+        (Ok((mut hits, _)), Ok(mut stored)) => {
             bases = s.links.context(&tickets, &mut hits, &mut stored);
             validate::plan(&taken, |id| jobs[&id], &hits, &stored, &kept)
         }
-        Err(e) => {
+        (Err(e), _) | (_, Err(e)) => {
             let failed = jobs.values().map(|j| (*j, format!("validation: {e}"))).collect();
             validate::Plan { keep: vec![0; taken.len()], failed, ..Default::default() }
         }
     };
-    let unindexable = s.unindexable(&taken, &jobs).await;
-    let yielding = s.yields(&taken.iter().map(|(id, _)| *id).collect::<Vec<_>>()).await;
     for (i, (id, _)) in taken.iter().enumerate() {
         if unindexable.iter().any(|u| u.0 == jobs[id]) || yielding.contains(&jobs[id]) {
             plan.keep[i] = 0;
@@ -183,9 +162,9 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         }
     }
     for (k, seq, cast) in plan.recast.iter().filter(|r| !failed.contains(&jobs[&settle[r.0]])) {
-        let why = "a column is narrower than the stored one".to_string();
         let seqs = s.intake.lock().unwrap().rewind(settle[*k], *seq);
-        refuse(s, settle[*k], seqs, (ErrorKind::Transient, &why), cast).await;
+        refuse(s, settle[*k], seqs, (ErrorKind::Transient, "a column is narrower than the stored one"), cast)
+            .await;
     }
     for (job, why) in plan.failed {
         s.fail(job, format!("validation: {why}")).await;
@@ -193,17 +172,16 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     for job in yielding {
         s.stop(job, crate::jobs::Event::Cancel).await;
     }
-    let result = match kept.is_empty() {
-        true => Ok(BTreeMap::new()),
-        false => {
-            let chain = (&mut tickets, &bases, &mut guards, plan.widen.is_empty());
-            commit_parts(s, &kept, &jobs, &plan.deletes, chain).await
-        }
+    let result = if kept.is_empty() {
+        Ok(BTreeMap::new())
+    } else {
+        let chain = (&mut tickets, &bases, &mut guards, plan.widen.is_empty());
+        commit_parts(s, &kept, &jobs, &plan.deletes, (&mut pre_moves, &mut compact_files), chain).await
     };
     let cx = crate::edits::Ctx { store: &s.store, catalog: &s.catalog, blocks: &s.blocks };
     for (job, t, f) in &plan.widen {
         if let Err(e) =
-            crate::literal::rewrite(&cx, *t, &fg_store::tables::Reshape::Cast(f.name(), f.data_type())).await
+            crate::literal::rewrite(&cx, *t, &tables::Reshape::Cast(f.name(), f.data_type())).await
         {
             s.fail(*job, format!("widen {}: {e}", f.name())).await;
         }
@@ -221,7 +199,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         in_flight.iter().flat_map(|f| &f.1).for_each(|f| _ = flight.files.remove(f));
     }
     if result.is_err() {
-        s.links.finish(std::mem::take(&mut tickets), false); // the rounds after it on its chains refuse
+        s.links.finish(std::mem::take(&mut tickets), false);
     }
     match result {
         Ok(heads) => {
@@ -229,12 +207,10 @@ pub(crate) async fn run(s: &Arc<Shared>) {
             committed(s, &kept, &jobs, heads).await;
             s.links.finish(std::mem::take(&mut tickets), true);
             s.maintain(advanced.into_iter().chain(s.due()).collect()).await;
-            // Streams skipped while their tables were in flight, and deferred parts, get the next round.
             if s.intake.lock().unwrap().streams().next().is_some() {
-                s.kick(crate::round::Trigger::Now);
+                s.kick(Trigger::Now);
             }
         }
-        // A pack GC retired since the writer used it: the writer writes those parts again.
         Err(fg_model::Error::Transient(why)) => {
             for (id, parts) in &kept {
                 let from = parts.iter().map(|p| p.part.seq).min().unwrap_or(1);
@@ -243,10 +219,8 @@ pub(crate) async fn run(s: &Arc<Shared>) {
                 refuse(s, *id, seqs, (ErrorKind::Transient, &why), &vec![]).await;
             }
         }
-        // Store faults were retried below; what reaches here is permanent.
         Err(e) => {
-            let failed: BTreeSet<JobId> = kept.iter().map(|(id, _)| jobs[id]).collect();
-            for job in failed {
+            for job in kept.iter().map(|(id, _)| jobs[id]).collect::<BTreeSet<_>>() {
                 s.fail(job, format!("commit: {e}")).await;
             }
         }
@@ -259,7 +233,6 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     s.relet_ready(n).await;
 }
 
-/// Refuses parts `seqs` of stream `id` as `kind`; a transient one is resent with columns cast to `cast`.
 pub(crate) async fn refuse(
     s: &Shared,
     id: StreamId,
@@ -269,34 +242,37 @@ pub(crate) async fn refuse(
 ) {
     let Some(stream) = s.fleet.lock().unwrap().publish.get(&id).cloned() else { return };
     for seq in seqs {
-        let (why, cast) = (why.to_owned(), cast.clone());
-        let _ =
-            stream.send(fg_model::wire::Msg::Refused(fg_model::wire::Refused { seq, kind, why, cast })).await;
+        let msg = fg_model::wire::Refused { seq, kind, why: why.to_owned(), cast: cast.clone() };
+        let _ = stream.send(fg_model::wire::Msg::Refused(msg)).await;
     }
 }
 
-/// Commits the kept parts and the round's failure records in one commit; returns the tables.
 async fn commit_parts(
     s: &Shared,
     kept: &[(StreamId, Vec<Pending>)],
     jobs: &HashMap<StreamId, JobId>,
     deletes: &BTreeMap<TableId, Vec<RowAddr>>,
+    (pre_moves, compact_files): (
+        &mut BTreeMap<TableId, fg_store::compact::Moves>,
+        &mut BTreeMap<TableId, Vec<fg_model::record::File>>,
+    ),
     (tickets, bases, guards, open): crate::pipeline::Chain<'_>,
 ) -> Result<BTreeMap<TableId, u64>> {
-    let (mut by_table, (retired, deletes, links)) =
-        (BTreeMap::<TableId, Vec<(JobId, &Part)>>::new(), s.compactions(kept, deletes).await?);
+    let (mut by_table, (retired, deletes, links)) = (
+        BTreeMap::<TableId, Vec<(JobId, &Part)>>::new(),
+        s.compactions(kept, deletes, pre_moves, compact_files).await?,
+    );
     for (id, parts) in kept {
         by_table.entry(id.1).or_default().extend(parts.iter().map(|p| (jobs[id], &p.part)));
     }
     let mut changes = vec![];
     for (t, parts) in &by_table {
         let c = change(s, *t, parts, deletes.get(t).map_or(&[], |d| &d[..]))?;
-        // An empty part (a gen's first, asking for a round) commits nothing to its table.
         if !c.files.is_empty() || !c.deletes.is_empty() {
             changes.push(c);
         }
     }
-    let errors: Vec<(JobId, &DataFile)> =
+    let errors: Vec<_> =
         by_table.values().flatten().flat_map(|(j, p)| p.errors.iter().map(move |f| (*j, f))).collect();
     if let Some((job, _)) = errors.first() {
         let t = fg_store::system::system_table(&s.catalog, fg_store::system::ERRORS).await?;
@@ -304,13 +280,11 @@ async fn commit_parts(
         changes.push(Change { table: t, files, deletes: vec![], job: Some(*job) });
     }
     let tables: Vec<TableId> = changes.iter().map(|c| c.table).collect();
-    // The blob packs the parts name (new or reused): the round pins them against GC.
     let packs = kept
         .iter()
-        .flat_map(|(id, ps)| ps.iter().flat_map(move |p| p.part.packs.iter().map(move |f| (id.1, p, f))));
-    // A run's bundle is a client pack (no table): reruns find it, and no table's GC takes it.
-    let packs = packs.map(|(t, p, f)| crate::rows::pack_row((p.part.bundle != Some(f.id)).then_some(t), f));
-    let packs = packs.collect();
+        .flat_map(|(id, ps)| ps.iter().flat_map(move |p| p.part.packs.iter().map(move |f| (id.1, p, f))))
+        .map(|(t, p, f)| crate::rows::pack_row((p.part.bundle != Some(f.id)).then_some(t), f))
+        .collect();
     let mut record = fg_store::catalog::RoundRecord { packs, retired, links, ..Default::default() };
     for (id, ps) in kept {
         for p in ps {
@@ -320,16 +294,16 @@ async fn commit_parts(
             record.values.extend(p.part.values.iter().map(|v| crate::values::value_row(v, jobs[id])));
         }
     }
-    // 1→N coverage rides its children's round, or follows it when the round writes the input.
-    let each = kept.iter().flat_map(|(id, ps)| ps.iter().map(move |p| (jobs[id], p)));
-    let each = each.flat_map(|(j, p)| p.part.expanded.iter().map(move |e| (j, e)));
+    let each = kept
+        .iter()
+        .flat_map(|(id, ps)| ps.iter().flat_map(move |p| p.part.expanded.iter().map(move |e| (jobs[id], e))));
     let (after, rides): (Vec<_>, Vec<_>) = each.partition(|e| tables.contains(&e.1.table));
     record.coverage = crate::resume::expanded(&s.catalog, &rides).await?;
-    let no_records = record.chains.is_empty() && record.links.is_empty() && record.values.is_empty();
-    if changes.is_empty() && record.packs.is_empty() && no_records {
+    let no_rec = record.chains.is_empty() && record.links.is_empty() && record.values.is_empty();
+    if changes.is_empty() && record.packs.is_empty() && no_rec {
         return s.catalog.put(&record.coverage).await.map(|()| BTreeMap::new());
     }
-    let (ending, edits) = s.round_edits(kept, jobs, !changes.is_empty()); // ends ride a manifest
+    let (ending, edits) = s.round_edits(kept, jobs, !changes.is_empty());
     record.edits.extend(edits);
     let _guards =
         s.locks.lock(tables.iter().copied().filter(|t| !guards.contains_key(t) && !tickets.has(*t))).await;
@@ -337,14 +311,14 @@ async fn commit_parts(
     let staged =
         |next| crate::pipeline::Staged { next, kept, job: &job, deletes: &deletes, changes: &changes, open };
     let set: crate::blocks::Set = tables.iter().copied().collect();
-    let round = (&changes[..], record, &set);
-    let round = crate::pipeline::commit(s, round, staged, (tickets, bases), guards).await?;
+    let round =
+        crate::pipeline::commit(s, (&changes[..], record, &set), staged, (tickets, bases), guards).await?;
     s.recorded(ending);
     kept.iter()
         .flat_map(|(id, ps)| ps.iter().filter_map(|p| Some((id.0, p.part.bundle?))))
         .for_each(|(g, pack)| s.bundle_stored(g, pack));
     s.catalog.put(&crate::resume::expanded(&s.catalog, &after).await?).await?;
-    s.round.fetch_max(round, std::sync::atomic::Ordering::Relaxed);
+    s.round.fetch_max(round, Relaxed);
     let mut heads = BTreeMap::new();
     for t in tables {
         heads.extend(s.catalog.head(t).await?.map(|v| (t, v)));
@@ -353,7 +327,6 @@ async fn commit_parts(
     Ok(heads)
 }
 
-/// Acks the committed streams, counts each job's cells, notifies, and ends drained jobs.
 async fn committed(
     s: &Arc<Shared>,
     kept: &[(StreamId, Vec<Pending>)],
@@ -365,18 +338,17 @@ async fn committed(
     {
         let (mut intake, mut runs) = (s.intake.lock().unwrap(), s.runs.lock().unwrap());
         for ((g, t), parts) in kept {
-            let files: Vec<FileId> =
-                parts.iter().flat_map(|p| provides(&p.part).chain(landed(&p.part))).collect();
+            let files: Vec<_> = parts.iter().flat_map(|p| provides(&p.part).chain(landed(&p.part))).collect();
             let seq = parts.last().expect("kept parts").part.seq;
             let (ack, gen_ack) = (intake.committed(*g, *t, seq, &files), acks.entry(*g).or_default());
             gen_ack.0.push((*t, ack.seq));
             gen_ack.1 |= ack.refill;
             streams.push(intake.state(*g, *t));
-            let Some(run) = runs.get_mut(&jobs[&(*g, *t)]) else { continue };
-            run.tally(parts.iter().map(|p| &p.part), *t, &system);
+            if let Some(run) = runs.get_mut(&jobs[&(*g, *t)]) {
+                run.tally(parts.iter().map(|p| &p.part), *t, &system);
+            }
         }
     }
-    // One Ack per lease names every stream of it the round committed; a lost one is learned on resend.
     for (g, (mut seqs, refill)) in acks {
         let ids = if refill { s.refill(g).await } else { 0..0 };
         let (t, seq) = seqs.remove(0);

@@ -1,31 +1,44 @@
-//! A 1→N op's calls: many parents per worker call, their chunks, and the fragments small
-//! parents share.
+//! 1→N parent calls, chunked yields, and shared fragment filling.
 
 use crate::batcher::{self, Failure, Fault, Oom, Policy};
 use crate::engine::Sink;
-use crate::expand::{Out, Spec};
 use crate::flight::Running;
 use crate::procs::Slots;
 use crate::records::{CallArgs, CallRecord};
 use crate::stamp::{self, Head, mismatch, records, split};
-use arrow_array::RecordBatch;
-use arrow_array::cast::AsArray;
+use arrow_array::{RecordBatch, cast::AsArray};
+use arrow_schema::Field;
+use fg_logic::ir::{OpSpec, Param};
 use fg_model::formats::Row;
-use fg_model::ids::{FileId, Key, Pos};
+use fg_model::ids::{FileId, Key, Pos, TableId};
 use fg_model::wire::{CallStats, Msg, ParentRecord, ParentStatus};
 use fg_model::{Error, Result};
-
-use arrow_schema::Field;
-use lance::deps::datafusion::arrow::compute::{cast, concat_batches};
+use lance::deps::datafusion::arrow::compute::{cast, concat_batches, take_record_batch};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-/// A 1→N op's calls: its spec, workers and retry policy.
+pub(crate) struct Spec {
+    pub(crate) name: String,
+    pub(crate) op: OpSpec,
+    pub(crate) params: Vec<(String, Param)>,
+    pub(crate) constants: Vec<u8>,
+    pub(crate) id_field: String,
+    pub(crate) over: TableId,
+    pub(crate) rank: Option<i64>,
+    pub(crate) streams: Vec<Key>,
+}
+
+pub(crate) enum Out {
+    Chunk { first: u64, rows: RecordBatch },
+    Void(u64),
+    Done(u64),
+    Failed(RecordBatch),
+}
+
 pub(crate) struct Parents {
     pub(crate) spec: Spec,
     pub(crate) slots: Slots<'static>,
     pub(crate) policy: Policy,
-    /// The calls made since the driver last took them (`fg.calls`), and the stage's constants.
     log: std::sync::Mutex<Vec<CallRecord>>,
     args: CallArgs,
 }
@@ -36,13 +49,11 @@ impl Parents {
         Parents { spec, slots, policy, log: Default::default(), args }
     }
 
-    /// The `fg.calls` records of the calls made since the last time, if any.
     pub(crate) fn calls(&self) -> Result<Option<RecordBatch>> {
         let log = std::mem::take(&mut *self.log.lock().unwrap());
         crate::records::calls(&self.spec.op, &self.args, &log)
     }
 
-    /// Records a call over `n` parents of key `key` that yielded `out` rows, from `at`.
     fn record(&self, key: Key, (n, out): (usize, usize), at: i64, ok: bool, stats: Option<CallStats>) {
         let mut log = self.log.lock().unwrap();
         let attempt = 1 + log.iter().filter(|c| c.key == key).count() as u32;
@@ -51,7 +62,6 @@ impl Parents {
     }
 }
 
-/// A parent's tagged output channel to the driver, waking it (`Driver::wake_on`) on each message.
 #[derive(Clone)]
 pub(crate) struct Tx {
     pos: Pos,
@@ -77,7 +87,6 @@ impl Drop for Tx {
     }
 }
 
-/// A parent being called: its row, head and queue, and what it sent so far.
 pub(crate) struct Parent {
     pub(crate) row: RecordBatch,
     pub(crate) head: Head,
@@ -91,7 +100,6 @@ impl Parent {
         Parent { row, head, tx, sent: vec![], i: 0 }
     }
 
-    /// Hands over the children in `body`, in chunks.
     async fn push(&mut self, spec: &Spec, body: RecordBatch) -> Result<()> {
         for chunk in split(records(body)?) {
             self.chunk(spec, chunk).await?;
@@ -99,8 +107,6 @@ impl Parent {
         Ok(())
     }
 
-    /// One chunk: what an earlier attempt sent alike is skipped; from a mismatch the sent tail is
-    /// voided first.
     async fn chunk(&mut self, spec: &Spec, chunk: RecordBatch) -> Result<()> {
         let Head { id, pos, call, .. } = &self.head;
         let keyed = chunk.column_by_name(&spec.id_field).cloned();
@@ -121,7 +127,6 @@ impl Parent {
         }
         let chunk = chunk.slice(skip, chunk.num_rows() - skip);
         columns.iter_mut().for_each(|c| c.1 = c.1.slice(skip, chunk.num_rows()));
-        // The stamps hold no nulls; a yielded field keeps its nullability and codec tag.
         let stamps = columns.iter().map(|(n, c)| Arc::new(Field::new(n, c.data_type().clone(), false)));
         let fields: Vec<_> = stamps.chain(chunk.schema().fields().iter().cloned()).collect();
         let arrays = columns.into_iter().map(|c| c.1).chain(chunk.columns().to_vec()).collect();
@@ -131,7 +136,6 @@ impl Parent {
         Ok(())
     }
 
-    /// The call ended: the last chunk, a void of what a longer earlier attempt sent, `done(n)`.
     async fn end(&mut self) -> Result<()> {
         if (self.i as usize) < self.sent.len() {
             self.tx.send(Out::Void(self.i)).await;
@@ -141,19 +145,12 @@ impl Parent {
         Ok(())
     }
 
-    /// Before another attempt: what it sent stays to match against.
     fn again(&mut self) {
         self.i = 0;
     }
 }
 
-/// Calls a group of parents in one worker call, as many as `limit` says (it grows while calls are
-/// quick and shrinks when slow). The worker runs them one by one, each seeded from its call key,
-/// and tags each yield with its parent; a parent ends when the next one starts. The parents the
-/// worker gave up behind a slow one (`Msg::Gave`) go to calls of their own, so a slow or endless
-/// parent holds back no other. If the call fails, the parents it had not ended go again
-/// alone, as halves would each wait out a failure again; a call of several parents costs no
-/// parent an attempt.
+/// Calls a group of parents together; hands off behind slow parents and retries failed tails individually.
 pub(crate) async fn group(parents: &Parents, mut group: Vec<Parent>, limit: &batcher::Limit) -> Result<()> {
     let started = std::time::Instant::now();
     if group.len() == 1 {
@@ -164,22 +161,19 @@ pub(crate) async fn group(parents: &Parents, mut group: Vec<Parent>, limit: &bat
     let run = Running::new(group.len());
     let mut fresh: Vec<_> = group.iter().map(|p| (p.row.clone(), p.head.clone(), p.tx.clone())).collect();
     let rest = async {
-        let handed = fresh.drain(run.handed().await).map(|(row, head, tx)| Parent::new(row, head, tx));
-        let alone = handed.collect::<Vec<_>>().into_iter().map(|p| parent(parents, p));
-        futures::future::try_join_all(alone).await.map(drop)
+        let handed: Vec<_> =
+            fresh.drain(run.handed().await).map(|(r, h, tx)| Parent::new(r, h, tx)).collect();
+        futures::future::try_join_all(handed.into_iter().map(|p| parent(parents, p))).await.map(drop)
     };
     let called = async {
         let got = call(parents, &mut group, Some(&run)).await;
-        (run.end(), got).1 // also when the call fails to start
+        (run.end(), got).1
     };
     let (got, rest) = tokio::join!(called, rest);
     rest?;
-    let (at, fault) = match got? {
-        None => {
-            limit.timed(group.len(), started.elapsed());
-            return Ok(());
-        }
-        Some(failed) => failed,
+    let Some((at, fault)) = got? else {
+        limit.timed(group.len(), started.elapsed());
+        return Ok(());
     };
     match &fault {
         Fault::Oom(..) => limit.oom(),
@@ -190,20 +184,25 @@ pub(crate) async fn group(parents: &Parents, mut group: Vec<Parent>, limit: &bat
     futures::future::try_join_all(alone).await.map(drop)
 }
 
-/// Calls one parent and hands its chunks to the driver, retrying per the policy.
 async fn parent(parents: &Parents, p: Parent) -> Result<()> {
-    let (spec, mut one) = (&parents.spec, vec![p]);
-    let mut tried = 0;
+    let (spec, mut one, mut tried) = (&parents.spec, vec![p], 0);
     loop {
         tried += 1;
         let Some((_, fault)) = call(parents, &mut one, None).await? else { return Ok(()) };
         let p = &mut one[0];
         if matches!(fault, Fault::Oom(..)) || tried >= parents.policy.retries {
-            let failure = Failure { fault, attempts: tried };
-            let call = p.head.call.to_string();
-            let records =
-                crate::records::records(&p.row, &spec.op.name, &spec.op.name, &[(0, call, &failure)])?;
-            p.tx.send(Out::Failed(records.expect("one failed row"))).await;
+            let f = Failure { fault, attempts: tried };
+            let recs = crate::records::records(
+                &p.row,
+                &spec.op.name,
+                &spec.op.name,
+                &[(0, p.head.call.to_string(), &f)],
+            )?;
+            if !p.sent.is_empty() {
+                p.tx.send(Out::Void(0)).await;
+                p.sent.clear();
+            }
+            p.tx.send(Out::Failed(recs.expect("one failed row"))).await;
             return Ok(());
         }
         p.again();
@@ -212,8 +211,6 @@ async fn parent(parents: &Parents, p: Parent) -> Result<()> {
     }
 }
 
-/// One worker call over `group`: `None` once every parent still its own ended, else the first
-/// it had not ended and why it failed. What it yields for parents `run` handed off is dropped.
 async fn call(
     parents: &Parents,
     group: &mut Vec<Parent>,
@@ -226,7 +223,7 @@ async fn call(
     };
     let mut args = stamp::args(&spec.params, &rows, &(0..group.len()).collect::<Vec<_>>())?;
     if group.len() > 1 {
-        args = crate::stamp::seeded(args, group.iter().map(|p| p.head.call))?;
+        args = stamp::seeded(args, group.iter().map(|p| p.head.call))?;
     }
     let (key, at, mut stats, mut out) = (group[0].head.call, crate::records::micros(), None, 0);
     let got = call_of(parents, group, run, (&mut stats, &mut out), args).await;
@@ -234,7 +231,6 @@ async fn call(
     got
 }
 
-/// `call`'s exchange over `group`, counting its `Stats` and the rows it yielded.
 async fn call_of(
     parents: &Parents,
     group: &mut Vec<Parent>,
@@ -249,7 +245,7 @@ async fn call_of(
         Err(Error::Oom(m)) => return Ok(Some((0, Fault::Oom(Oom::Killed, m)))),
         Err(e) => return Ok(Some((0, Fault::Lost(e.to_string())))),
     };
-    let (mut at, mut listed) = (0, 0); // the parent running; values of a function's call so far
+    let (mut at, mut listed) = (0, 0);
     let ours = |row: usize| run.is_none_or(|r| r.claim(row));
     let ended = |group: &mut Vec<Parent>| group.truncate(run.map_or(group.len(), Running::end));
     let fault = loop {
@@ -284,7 +280,6 @@ async fn call_of(
                     group[row].push(spec, body).await?;
                 }
             }
-            // A function's lists: one value per parent, in order.
             Ok(Ok(Some(Msg::Batch(b)))) if group.len() == 1 => group[0].push(spec, b).await?,
             Ok(Ok(Some(Msg::Batch(b)))) => {
                 let mine = (0..b.num_rows()).take_while(|j| ours(listed + j)).count();
@@ -302,15 +297,12 @@ async fn call_of(
     Ok(Some((at, fault)))
 }
 
-/// A `Yield` body's rows per parent: all `row`'s, or as its `__fg_row` column says (the yields of
-/// consecutive parents of a call, sent together).
-fn by_parent(row: usize, body: RecordBatch) -> Result<Vec<(usize, RecordBatch)>> {
-    let Some(i) = body.schema().index_of(ROW).ok() else { return Ok(vec![(row, body)]) };
+fn by_parent(row: usize, mut body: RecordBatch) -> Result<Vec<(usize, RecordBatch)>> {
+    let Ok(i) = body.schema().index_of(ROW) else { return Ok(vec![(row, body)]) };
     let rows = cast(body.column(i), &arrow_schema::DataType::UInt32)?;
-    let (rows, mut body) = (rows.as_primitive::<arrow_array::types::UInt32Type>().clone(), body);
+    let rows = rows.as_primitive::<arrow_array::types::UInt32Type>();
     body.remove_column(i);
-    let mut out: Vec<(usize, RecordBatch)> = vec![];
-    let mut start = 0;
+    let (mut out, mut start) = (vec![], 0);
     for j in 1..=rows.len() {
         if j == rows.len() || rows.value(j) != rows.value(start) {
             out.push((rows.value(start) as usize, body.slice(start, j - start)));
@@ -320,15 +312,10 @@ fn by_parent(row: usize, body: RecordBatch) -> Result<Vec<(usize, RecordBatch)>>
     Ok(out)
 }
 
-/// The column tagging each yield with its parent when a `Yield` holds several parents' yields.
 const ROW: &str = "__fg_row";
-
-/// A chunk's place in the output: first child, fragment, offset in it, rows.
 pub(crate) type Placed = (u64, FileId, u32, u32);
 
-/// Chunks of consecutive parents that wait to share one fragment of at most `CHUNK_ROWS` rows or
-/// `CHUNK_BYTES` bytes, so small parents do not cost a file each. A parent's `partial(c)` is
-/// recorded once its chunk is written, and its `done(n)` waits for its last chunk here.
+/// Buffers consecutive parent chunks into one fragment up to `CHUNK_ROWS`/`CHUNK_BYTES`.
 #[derive(Default)]
 pub(crate) struct Fill {
     rows: Vec<RecordBatch>,
@@ -339,23 +326,23 @@ pub(crate) struct Fill {
 }
 
 impl Fill {
-    /// Whether `rows` can join the chunks waiting: same columns, within the fragment's bounds.
     pub(crate) fn fits(&self, rows: &RecordBatch) -> bool {
         let (n, bytes) = (self.size.0 + rows.num_rows(), self.size.1 + stamp::bytes(rows));
         let within = n <= stamp::CHUNK_ROWS && bytes <= stamp::CHUNK_BYTES;
         self.rows.first().is_none_or(|r| r.schema() == rows.schema() && within)
     }
 
-    /// Adds `parent`'s chunk from child `first`; true once the waiting chunks fill a fragment.
-    pub(crate) fn push(&mut self, parent: (Pos, Key, Row), first: u64, rows: RecordBatch) -> bool {
+    pub(crate) fn push(&mut self, parent: (Pos, Key, Row), first: u64, rows: RecordBatch) -> Result<bool> {
         self.held.insert(parent.1);
         self.owners.push((parent.0, parent.1, parent.2, first, rows.num_rows() as u32));
         self.size = (self.size.0 + rows.num_rows(), self.size.1 + stamp::bytes(&rows));
         self.rows.push(rows);
-        self.size.0 >= stamp::CHUNK_ROWS || self.size.1 >= stamp::CHUNK_BYTES
+        if self.rows.len() >= 256 {
+            self.rows = vec![concat_batches(&self.rows[0].schema(), &self.rows)?];
+        }
+        Ok(self.size.0 >= stamp::CHUNK_ROWS || self.size.1 >= stamp::CHUNK_BYTES)
     }
 
-    /// A parent's `done(n)`: recorded now, or after its chunks waiting here are written.
     pub(crate) fn done(&mut self, r: ParentRecord, sink: &mut Sink) {
         match self.held.contains(&r.call_key) {
             true => self.done.push(r),
@@ -363,26 +350,37 @@ impl Fill {
         }
     }
 
-    /// Writes the waiting chunks as one fragment, in `_pos` order, and sends its rows downstream,
-    /// then records each parent's `partial(c)` and the waiting `done(n)`s. Returns where each
-    /// parent's chunk went.
     pub(crate) async fn flush(&mut self, sink: &mut Sink) -> Result<Vec<(Pos, Placed)>> {
         let Some(first) = self.rows.first() else { return Ok(vec![]) };
-        let mut order: Vec<usize> = (0..self.owners.len()).collect();
-        order.sort_by(|a, b| {
-            (&self.owners[*a].0, self.owners[*a].3).cmp(&(&self.owners[*b].0, self.owners[*b].3))
-        });
-        let rows = concat_batches(&first.schema(), order.iter().map(|i| &self.rows[*i]))?;
-        self.owners = order.into_iter().map(|i| self.owners[i].clone()).collect();
-        let file = sink.rows(&rows).await?;
-        sink.downstream(Msg::Rows { batch: crate::sink::addressed((file, 0), &rows)?, file }).await;
-        let (mut placed, mut off) = (vec![], 0);
+        let mut rows = match self.rows.len() {
+            1 => self.rows.remove(0),
+            _ => concat_batches(&first.schema(), &self.rows)?,
+        };
+        if !self.owners.windows(2).all(|w| (&w[0].0, w[0].3) <= (&w[1].0, w[1].3)) {
+            let (mut offs, mut off) = (Vec::with_capacity(self.owners.len()), 0u32);
+            self.owners.iter().for_each(|o| (offs.push(off), off += o.4).1);
+            let mut order: Vec<usize> = (0..self.owners.len()).collect();
+            let k = |i: usize| (&self.owners[i].0, self.owners[i].3);
+            order.sort_by(|&a, &b| k(a).cmp(&k(b)));
+            let idx: Vec<u32> = order.iter().flat_map(|&i| offs[i]..offs[i] + self.owners[i].4).collect();
+            rows = take_record_batch(&rows, &arrow_array::UInt32Array::from(idx))?;
+            self.owners = order.into_iter().map(|i| self.owners[i].clone()).collect();
+        }
+        let rows = sink.pack_batch(&rows).await?;
+        let (file, base) = (sink.rows(&rows).await?, 0);
+        sink.downstream(Msg::Rows { batch: crate::sink::addressed((file, base), &rows)?, file }).await;
+        let done = std::mem::take(&mut self.done);
+        let finished: std::collections::HashSet<Key> = done.iter().map(|r| r.call_key).collect();
+        let (mut placed, mut off) = (vec![], base);
         for (pos, call_key, parent, first, n) in std::mem::take(&mut self.owners) {
-            sink.parent(ParentRecord { call_key, parent, status: ParentStatus::Partial(first + n as u64) });
+            if !finished.contains(&call_key) {
+                let status = ParentStatus::Partial(first + n as u64);
+                sink.parent(ParentRecord { call_key, parent, status });
+            }
             placed.push((pos, (first, file, off, n)));
             off += n;
         }
-        std::mem::take(&mut self.done).into_iter().for_each(|r| sink.parent(r));
+        done.into_iter().for_each(|r| sink.parent(r));
         self.held.clear();
         (self.rows, self.size) = (vec![], (0, 0));
         Ok(placed)

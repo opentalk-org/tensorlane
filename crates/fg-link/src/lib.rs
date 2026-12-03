@@ -223,6 +223,7 @@ pub(crate) fn credit_of(name: &str) -> u64 {
     match name.split_once('/').map(|s| s.0) {
         Some("call") => 4 << 20,
         Some("edge") => 8 << 20,
+        Some("rpc") => STREAM_CREDIT + (4 << 20),
         _ => STREAM_CREDIT,
     }
 }

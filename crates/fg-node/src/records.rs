@@ -1,14 +1,12 @@
-//! Call and failure records. Call records (`fg.calls`): one per attempt of a worker call, which
-//! the node writes as rows of `fg.calls` in the part of the cells they describe (contracts K9, §8
-//! decision 15); a stage's call-site constants are decoded once, as text, for every record's
-//! `args`. Failure records (`records`): one per failed row, written to `fg.errors`. Log records
-//! (`logs`): the lines a lease's workers wrote, written to `fg.logs` like call records.
+//! Call (`fg.calls`), failure (`fg.errors`), and log (`fg.logs`) record builders.
 
 use crate::batcher::Fault;
 use crate::tmpdir::LogLine;
 use arrow_array::builder::{MapBuilder, StringBuilder};
-use arrow_array::{Array, ArrayRef, Float64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
-use arrow_array::{UInt32Array, UInt64Array};
+use arrow_array::{
+    Array, ArrayRef, Float64Array, RecordBatch, StringArray, TimestampMicrosecondArray, UInt32Array,
+    UInt64Array,
+};
 use fg_logic::ir::{OpSpec, Param};
 use fg_model::ids::Key;
 use fg_model::{Error, Result};
@@ -17,14 +15,9 @@ use lance::deps::datafusion::arrow::util::display::array_value_to_string;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// A stage's call-site constants as `(parameter, text)`: what `fg.calls.args` holds.
 pub(crate) struct CallArgs(Vec<(String, String)>);
-
-/// The field metadata key of an opened `fg.secret(name)` constant: records show `secret:<name>`.
 pub(crate) const SECRET: &str = "fg.secret";
 
-/// Turns each constant holding a blob value's address (`formats::VALUE`: its field path) into the
-/// value it selects, read once per lease; its hash, the value's key, stays.
 pub(crate) async fn open_values(
     store: &fg_store::objstore::Store,
     graph: &mut fg_logic::ir::GraphSpec,
@@ -55,8 +48,7 @@ pub(crate) async fn open_values(
         let at = blob
             .as_struct_opt()
             .and_then(|b| b.column_by_name("at"))
-            .and_then(|a| a.as_fixed_size_binary_opt());
-        let at = at
+            .and_then(|a| a.as_fixed_size_binary_opt())
             .and_then(|a| a.value(0).try_into().ok())
             .ok_or_else(|| Error::Corrupt("value address".into()))?;
         let span = fg_model::formats::blob_span(&at);
@@ -84,30 +76,22 @@ impl CallArgs {
     }
 }
 
-/// One attempt of a worker call: its call key, attempt number, `(rows in, rows out)`, start
-/// and finish (µs since the epoch), and whether it returned values.
 pub(crate) struct CallRecord {
     pub key: Key,
     pub attempt: u32,
     pub rows: (usize, usize),
     pub at: (i64, i64),
     pub ok: bool,
-    /// What the worker measured (`Stats`: `worker_s`, `gpu_seconds`, `blob_s`); none when it sent none.
     pub stats: Option<fg_model::wire::CallStats>,
-    /// Rows the cache answered (a batch's hits, one record: status `cached`); 0 for a worker call.
     pub cached: usize,
 }
 
-/// How a call ran out of memory: both split the batch; `fg.errors` names them apart.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Oom {
-    /// The user code raised `MemoryError` or CUDA OOM: `MemoryError`.
     Raised,
-    /// The memory monitor, a cgroup or the kernel killed the worker: `OutOfMemory` (errors.md).
     Killed,
 }
 
-/// A row's final failure, after its attempts.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Failure {
     pub(crate) fault: Fault,
@@ -125,14 +109,10 @@ impl Failure {
     }
 }
 
-/// Microseconds since the epoch.
 pub(crate) fn micros() -> i64 {
-    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    since.as_micros() as i64
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as i64
 }
 
-/// The `fg.calls` records of `op`'s `calls` (`fg_store::system::dataset_rows` stores them);
-/// `None` for no call.
 pub(crate) fn calls(op: &OpSpec, args: &CallArgs, calls: &[CallRecord]) -> Result<Option<RecordBatch>> {
     if calls.is_empty() {
         return Ok(None);
@@ -151,10 +131,7 @@ pub(crate) fn calls(op: &OpSpec, args: &CallArgs, calls: &[CallRecord]) -> Resul
     };
     let mut map = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
     for _ in calls {
-        for (k, v) in &args.0 {
-            map.keys().append_value(k);
-            map.values().append_value(v);
-        }
+        args.0.iter().for_each(|(k, v)| (map.keys().append_value(k), map.values().append_value(v)).1);
         map.append(true)?;
     }
     let status = |c: &CallRecord| match (c.cached, c.ok) {
@@ -162,17 +139,13 @@ pub(crate) fn calls(op: &OpSpec, args: &CallArgs, calls: &[CallRecord]) -> Resul
         (0, true) => "succeeded",
         (0, false) => "failed",
     };
-    // Every column nullable, as `fg.calls` declares it: one batch has stats, the next may not.
+    let attempt: ArrayRef = Arc::new(UInt32Array::from_iter_values(calls.iter().map(|c| c.attempt)));
     Ok(Some(RecordBatch::try_from_iter_with_nullable([
         ("_id", text(&|c| format!("{}-{}-{}", c.key, c.at.0, c.attempt)), true),
         ("op", text(&|_| op.name.clone()), true),
         ("op_key", text(&|_| op.op_key.to_string()), true),
         ("call_key", text(&|c| c.key.to_string()), true),
-        (
-            "attempt",
-            Arc::new(UInt32Array::from_iter_values(calls.iter().map(|c| c.attempt))) as ArrayRef,
-            true,
-        ),
+        ("attempt", attempt, true),
         ("started", time(&|c| c.at.0), true),
         ("finished", time(&|c| c.at.1), true),
         ("status", text(&|c| status(c).into()), true),
@@ -188,8 +161,6 @@ pub(crate) fn calls(op: &OpSpec, args: &CallArgs, calls: &[CallRecord]) -> Resul
 
 static LOG_IDS: AtomicU64 = AtomicU64::new(0);
 
-/// `fg.logs` records of a lease's output `lines` (`tmpdir::LeaseLogs::take`), `(op, line)`; a
-/// line says how many were `dropped` before them. `None` for none.
 pub(crate) fn logs(lines: Vec<crate::tmpdir::OpLine>, dropped: u64) -> Result<Option<RecordBatch>> {
     let gap = (dropped > 0).then(|| {
         let line = format!("fieldgraph: {dropped} worker output lines dropped (the log queue was full)");
@@ -206,51 +177,44 @@ pub(crate) fn logs(lines: Vec<crate::tmpdir::OpLine>, dropped: u64) -> Result<Op
     let text = |f: &dyn Fn(usize, &LogLine) -> String| -> ArrayRef {
         Arc::new(StringArray::from_iter_values(lines.iter().enumerate().map(|(i, l)| f(i, &l.1))))
     };
-    let times = lines.iter().map(|l| l.1.time);
+    let time: ArrayRef = Arc::new(
+        TimestampMicrosecondArray::from_iter_values(lines.iter().map(|l| l.1.time)).with_timezone("UTC"),
+    );
     let ops: ArrayRef = Arc::new(StringArray::from_iter(lines.iter().map(|l| l.0.as_deref())));
     Ok(Some(RecordBatch::try_from_iter([
         ("_id", text(&|i, l| format!("{}-{}-{}", l.process, l.time, id + i as u64))),
         ("op", ops),
         ("worker", text(&|_, l| l.worker.clone())),
         ("process", text(&|_, l| l.process.to_string())),
-        (
-            "time",
-            Arc::new(TimestampMicrosecondArray::from_iter_values(times).with_timezone("UTC")) as ArrayRef,
-        ),
+        ("time", time),
         ("stream", text(&|_, l| l.stream.to_owned())),
         ("line", text(&|_, l| l.line.clone())),
     ])?))
 }
 
-/// The failure record of call `id` of op `op` (also its `column`): the error's type, message and
-/// traceback.
 pub(crate) fn error_row(id: &str, op: &str, e: &Error) -> Result<RecordBatch> {
     let text = if let Error::Oom(m) = e { format!("MemoryError\n{m}") } else { e.to_string() };
-    let mut text = text.splitn(3, '\n').map(str::to_owned).collect::<Vec<_>>();
+    let mut text: Vec<_> = text.splitn(3, '\n').map(str::to_owned).collect();
     text.resize(3, String::new());
     let col = |s: &str| Arc::new(StringArray::from(vec![s])) as ArrayRef;
     let names = ["_id", "column", "error_type", "message", "traceback", "op"];
-    let values = [id, op, &text[0], &text[1], &text[2], op];
-    Ok(RecordBatch::try_from_iter(names.into_iter().zip(values.map(col)))?)
+    Ok(RecordBatch::try_from_iter(
+        names.into_iter().zip([id, op, &text[0], &text[1], &text[2], op].map(col)),
+    )?)
 }
 
-/// A return value's bytes: one Arrow IPC stream.
 pub(crate) fn ipc(batch: &RecordBatch) -> Result<Vec<u8>> {
     use lance::deps::datafusion::arrow::ipc::writer::StreamWriter;
     let mut w = StreamWriter::try_new(vec![], &batch.schema())?;
-    w.write(batch)?;
-    Ok(w.into_inner()?)
+    (w.write(batch)?, Ok(w.into_inner()?)).1
 }
 
-/// Holds `batch` for the next part: each run of 64 small batches at the tail becomes one, so rows
-/// held for a commit interval cost their bytes, not arrays and a schema per row.
 pub(crate) fn hold(held: &mut Vec<RecordBatch>, batch: RecordBatch) {
     held.push(batch);
     let at = held.len() - held.iter().rev().take_while(|b| b.num_rows() < 64).count();
-    if held.len() - at < 64 {
-        return;
-    }
-    if let Ok(one) = concat_batches(&held[at].schema(), &held[at..]) {
+    if held.len() - at >= 64
+        && let Ok(one) = concat_batches(&held[at].schema(), &held[at..])
+    {
         held.truncate(at);
         held.push(one);
     }
@@ -260,8 +224,6 @@ pub(crate) fn hold(held: &mut Vec<RecordBatch>, batch: RecordBatch) {
 #[path = "tests/records.rs"]
 mod tests;
 
-/// One failure record per failed row: `_id`, `column`, `error_type`, `message`, `traceback`,
-/// `op`, `call` (the call key), `attempts` and `time`.
 pub(crate) fn records(
     batch: &RecordBatch,
     column: &str,
@@ -276,9 +238,7 @@ pub(crate) fn records(
     let text = |f: &dyn Fn(&(usize, String, &Failure)) -> String| -> ArrayRef {
         Arc::new(StringArray::from_iter_values(failed.iter().map(f)))
     };
-    let micros = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let time =
-        TimestampMicrosecondArray::from(vec![micros.as_micros() as i64; failed.len()]).with_timezone("UTC");
+    let time = TimestampMicrosecondArray::from(vec![micros(); failed.len()]).with_timezone("UTC");
     Ok(Some(RecordBatch::try_from_iter([
         ("_id", ids),
         ("column", text(&|_| column.to_owned())),
@@ -290,4 +250,89 @@ pub(crate) fn records(
         ("attempts", Arc::new(UInt32Array::from_iter_values(failed.iter().map(|f| f.2.attempts)))),
         ("time", Arc::new(time)),
     ])?))
+}
+
+pub(crate) type Flushed = (fg_model::formats::CellRun, Vec<(usize, fg_store::cellrun_io::Ref)>, bool);
+
+pub(crate) struct Writer {
+    cells: fg_store::cellrun_io::CellWriter,
+    refs: std::collections::BTreeMap<fg_model::ids::FileId, (usize, Vec<(usize, fg_store::cellrun_io::Ref)>)>,
+    left: std::collections::BTreeMap<fg_model::ids::FileId, u64>,
+}
+
+impl Writer {
+    pub(crate) fn new(
+        column: &str,
+        op_key: Key,
+        left: std::collections::BTreeMap<fg_model::ids::FileId, u64>,
+    ) -> Writer {
+        Writer {
+            cells: fg_store::cellrun_io::CellWriter::new(column, op_key),
+            refs: Default::default(),
+            left,
+        }
+    }
+
+    pub(crate) fn round(&mut self) -> Result<Vec<Flushed>> {
+        Ok(self.cells.round()?.into_iter().map(|r| self.flushed(r)).collect())
+    }
+
+    fn flushed(&mut self, run: fg_model::formats::CellRun) -> Flushed {
+        let (refs, whole) =
+            (self.refs.remove(&run.fragment).unwrap_or_default().1, self.left.get(&run.fragment));
+        (run, refs, whole == Some(&0))
+    }
+
+    pub(crate) fn push(&mut self, c: &crate::cell::Computed) -> Result<Vec<Flushed>> {
+        use arrow_array::{cast::AsArray, types::UInt64Type};
+        let addrs = c
+            .batch
+            .column_by_name(crate::cell::ADDR)
+            .expect("computed rows have addresses")
+            .as_primitive::<UInt64Type>();
+        let values = c.batch.column_by_name(&c.column).expect("the stage's column is set");
+        self.cells.value_meta =
+            c.batch.schema().field_with_name(&c.column).expect("stage column").metadata().clone();
+        let mut flushed = vec![];
+        for cells in c.cells.chunk_by(|a, b| addrs.value(a.0) >> 32 == addrs.value(b.0) >> 32) {
+            let fragment = fg_model::ids::FileId(addrs.value(cells[0].0) >> 32);
+            let offsets: Vec<u32> = cells.iter().map(|c| addrs.value(c.0) as u32).collect();
+            let keys: Vec<Key> = cells.iter().map(|c| c.1).collect();
+            let failed: Vec<u32> = cells.iter().filter(|c| c.2).map(|c| addrs.value(c.0) as u32).collect();
+            let picked_vals =
+                if cells.len() == values.len() && cells.iter().enumerate().all(|(i, c)| c.0 == i) {
+                    values.clone()
+                } else {
+                    take(values, &crate::cell::rows(&cells.iter().map(|c| c.0).collect::<Vec<_>>()), None)?
+                };
+            self.left
+                .entry(fragment)
+                .and_modify(|n| *n = n.saturating_sub((cells.len() - failed.len()) as u64));
+            let (pending, refs) = self.refs.entry(fragment).or_default();
+            refs.extend(cells.iter().enumerate().filter_map(|(e, c)| Some((*pending + e, c.3?))));
+            *pending += cells.len();
+            flushed.extend(
+                self.cells.push(fragment, &offsets, &keys, &failed, picked_vals)?.map(|r| self.flushed(r)),
+            );
+        }
+        Ok(flushed)
+    }
+}
+
+pub(crate) fn sorted((mut run, mut refs, whole): Flushed) -> Result<Flushed> {
+    if run.offsets.is_sorted() {
+        return Ok((run, refs, whole));
+    }
+    let mut order: Vec<usize> = (0..run.offsets.len()).collect();
+    order.sort_by_key(|i| run.offsets[*i]);
+    let mut at = vec![0; order.len()];
+    order.iter().enumerate().for_each(|(new, old)| at[*old] = new);
+    let picked = UInt32Array::from_iter_values(order.iter().map(|i| *i as u32));
+    run.values = take(&run.values, &picked, None)?;
+    run.offsets = order.iter().map(|i| run.offsets[*i]).collect();
+    run.keys = order.iter().map(|i| run.keys[*i]).collect();
+    run.failed.sort();
+    refs.iter_mut().for_each(|r| r.0 = at[r.0]);
+    refs.sort_by_key(|r| r.0);
+    Ok((run, refs, whole))
 }

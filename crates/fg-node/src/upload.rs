@@ -1,19 +1,8 @@
-//! The upload window, which is also the outbox (core-model §3, S23), and the push of output rows
-//! to followers (O-D5).
-//!
-//! A file holds its bytes of the node-wide window from before its write until the coordinator acks
-//! the part that published it, so the window bounds both uploads and unacked parts with no second
-//! queue. When a file does not fit, the pending part asks for a round `now`, whose ack frees room.
-//! A gen's file ids come from its id blocks: the lease grants the first, acks refill.
-//!
-//! Every wait here (window room, id refills, acks) is on the coordinator, so the outbox clocks it:
-//! `stalled` resolves once a wait has gone a deadline with no ack, and the engine then fails the
-//! lease (a lost coordinator never hangs a lease).
+//! Upload window / outbox (core-model §3, S23), live follower push (O-D5), and chain `Calls` host.
 
 use fg_link::{Link, Stream};
 use fg_model::ids::{FileId, GenId, TableId};
-use fg_model::wire::ChainStart;
-use fg_model::wire::{Follower, Msg, Push, Round};
+use fg_model::wire::{ChainStart, Follower, Msg, Push, Round};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
 use futures::future::{BoxFuture, join_all};
@@ -25,24 +14,20 @@ use std::time::Duration;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::Instant;
 
-/// The node-wide upload window; clones share it.
 #[derive(Clone)]
 pub struct Window {
     bytes: Arc<Semaphore>,
     budget: u32,
 }
 
-/// Bytes of the window, held until the part that holds them is acked.
 pub struct Held(#[allow(dead_code)] OwnedSemaphorePermit);
 
 impl Window {
-    /// `budget` bytes, at most 4 GiB; nodes size it with `fg_store::objstore::window`.
     pub fn new(budget: u64) -> Window {
         let budget = u32::try_from(budget).unwrap_or(u32::MAX);
         Window { bytes: Arc::new(Semaphore::new(budget as usize)), budget }
     }
 
-    /// A file over the whole window holds all of it.
     fn clamp(&self, bytes: u64) -> u32 {
         u32::try_from(bytes).unwrap_or(u32::MAX).min(self.budget)
     }
@@ -51,25 +36,20 @@ impl Window {
         self.bytes.clone().try_acquire_many_owned(self.clamp(bytes)).ok().map(Held)
     }
 
-    /// The share of the window held by unacked files, `0.0..=1.0`: the ingest queue's depth.
     pub fn depth(&self) -> f64 {
         1.0 - self.bytes.available_permits() as f64 / self.budget.max(1) as f64
     }
 
     pub async fn hold(&self, bytes: u64) -> Held {
-        let permit = self.bytes.clone().acquire_many_owned(self.clamp(bytes)).await;
-        Held(permit.expect("the window never closes"))
+        Held(self.bytes.clone().acquire_many_owned(self.clamp(bytes)).await.expect("window open"))
     }
 }
 
-/// One publish stream's share: the bytes each sent part holds, its acks, and the gen's file ids
-/// (shared by the streams of a lease that writes several tables: an ack on any refills them).
 pub struct Outbox {
     window: Window,
     state: Mutex<State>,
     acked: Notify,
     ids: Arc<(Mutex<VecDeque<Range<u64>>>, Notify)>,
-    /// The gen's streams by table, so an ack on one applies the seqs it names for the others.
     siblings: Arc<Mutex<BTreeMap<TableId, Weak<Outbox>>>>,
 }
 
@@ -77,14 +57,11 @@ pub struct Outbox {
 struct State {
     held: BTreeMap<u64, Vec<Held>>,
     acked: u64,
-    /// A file waited for room since the last part was sent.
     full: bool,
-    /// Waits on the coordinator in progress, and since when they have had no ack.
     waits: usize,
     since: Option<Instant>,
 }
 
-/// One wait on the coordinator; it ends when dropped, so a cancelled wait ends too.
 struct Wait<'a>(&'a Outbox);
 
 impl Drop for Wait<'_> {
@@ -104,29 +81,26 @@ impl Outbox {
         Arc::new(Outbox { window, state, acked: Notify::new(), ids, siblings })
     }
 
-    /// The outbox of another stream of the same gen: its own acks, the same file ids.
     pub fn sibling(&self) -> Arc<Outbox> {
         let (window, ids, siblings) = (self.window.clone(), self.ids.clone(), self.siblings.clone());
         Arc::new(Outbox { window, state: Mutex::default(), acked: Notify::new(), ids, siblings })
     }
 
-    /// This outbox is table `t`'s stream: acks on the gen's other streams can name it.
     pub fn join(self: &Arc<Self>, t: TableId) {
         self.siblings.lock().unwrap().insert(t, Arc::downgrade(self));
     }
 
-    /// An ack named other streams of the gen, each committed up to its seq.
     pub fn siblings_acked(&self, seqs: &[(TableId, u64)]) {
         let siblings = self.siblings.lock().unwrap();
-        let found = seqs.iter().filter_map(|(t, s)| Some((siblings.get(t)?.upgrade()?, *s)));
-        found.for_each(|(o, seq)| o.ack(seq, 0..0));
+        seqs.iter()
+            .filter_map(|(t, s)| Some((siblings.get(t)?.upgrade()?, *s)))
+            .for_each(|(o, seq)| o.ack(seq, 0..0));
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
     }
 
-    /// Holds `bytes` for a file; when they do not fit, `round` asks for `Now` until a part is sent.
     pub fn try_hold(&self, bytes: u64) -> Option<Held> {
         let held = self.window.try_hold(bytes);
         self.state().full |= held.is_none();
@@ -138,8 +112,6 @@ impl Outbox {
         self.window.hold(bytes).await
     }
 
-    /// Runs `send` as a wait on the coordinator: a send blocked on credit counts toward the
-    /// deadline, and its credit is progress, like an ack.
     pub async fn waiting<T>(&self, send: impl Future<Output = T>) -> T {
         let wait = self.wait();
         let done = send.await;
@@ -148,7 +120,6 @@ impl Outbox {
         done
     }
 
-    /// The coordinator answered: waits in progress start their clock again.
     fn progress(&self) {
         let mut s = self.state();
         if s.waits > 0 {
@@ -163,11 +134,10 @@ impl Outbox {
         Wait(self)
     }
 
-    /// Resolves once a wait has gone `deadline` with no ack: the coordinator is lost.
     pub async fn stalled(&self, deadline: Duration) {
         loop {
-            let since = self.state().since;
-            match since.map(|t| deadline.saturating_sub(t.elapsed())) {
+            let left = self.state().since.map(|t| deadline.saturating_sub(t.elapsed()));
+            match left {
                 Some(left) if left.is_zero() => return,
                 Some(left) => tokio::time::sleep(left).await,
                 None => tokio::time::sleep(deadline).await,
@@ -175,19 +145,16 @@ impl Outbox {
         }
     }
 
-    /// When the next part wants its round.
     pub fn round(&self) -> Round {
         if self.state().full { Round::Now } else { Round::Interval }
     }
 
-    /// Part `seq` was sent holding `held`.
     pub fn sent(&self, seq: u64, held: Vec<Held>) {
         let mut s = self.state();
         s.held.insert(seq, held);
         s.full = false;
     }
 
-    /// The coordinator committed parts up to `seq` and granted `ids`.
     pub fn ack(&self, seq: u64, ids: Range<u64>) {
         let mut s = self.state();
         let rest = s.held.split_off(&(seq + 1));
@@ -206,7 +173,6 @@ impl Outbox {
         self.state().acked
     }
 
-    /// Waits until parts up to `seq` are committed.
     pub async fn settled(&self, seq: u64) {
         let _wait = self.wait();
         loop {
@@ -224,17 +190,14 @@ impl Outbox {
         ids.front_mut()?.next().map(FileId)
     }
 
-    /// Whether more than one id is left before a refill.
     pub fn spare(&self) -> bool {
         self.ids.0.lock().unwrap().iter().map(|b| b.end - b.start).sum::<u64>() > 1
     }
 
-    /// Whether an id is left before a refill.
     pub fn has_id(&self) -> bool {
         self.ids.0.lock().unwrap().iter().any(|b| !b.is_empty())
     }
 
-    /// The next file id, waiting for a refill once the blocks are used up.
     pub async fn id(&self) -> FileId {
         let _wait = self.wait();
         loop {
@@ -247,16 +210,9 @@ impl Outbox {
     }
 }
 
-/// Opens a link to a peer's data address.
 pub(crate) type Dial = Arc<dyn Fn(String) -> BoxFuture<'static, Result<Link>> + Send + Sync>;
-/// The open `edge/` streams, by follower gen.
 type Edges = Vec<(GenId, Stream)>;
 
-/// Pushes the lease's output to the followers of its table (O-D5), then forwards it to `out`. Each
-/// follower gets an `edge/<writer>/<table>/<follower>` stream that starts with `Push`; `followers`
-/// replaces the set, closing the streams of followers that left. A follower's queue is its edge's
-/// credit (bytes sent and not yet read): a slow follower holds the output there, so the writer's
-/// lead stays within it. A follower that leaves meanwhile has its edge failed; it replays from the store.
 pub(crate) async fn push(
     (writer, table): (GenId, TableId),
     dial: Dial,
@@ -265,11 +221,9 @@ pub(crate) async fn push(
     out: mpsc::Sender<Msg>,
 ) {
     let (mut links, mut edges): (BTreeMap<String, Arc<Link>>, Edges) = Default::default();
-    // Rows wait for the first follower set (the lease's, or the `Followers` that follows it): a
-    // row taken earlier would reach no follower.
     let Some(first) = followers.recv().await else { return };
     refollow((writer, table), &dial, (&mut links, &mut edges), first).await;
-    let mut pushed = false; // a follower joining later missed rows: it gets no edge (`Writers::take`)
+    let mut pushed = false;
     loop {
         let set = tokio::select! {
             msg = rows.recv() => {
@@ -295,8 +249,8 @@ pub(crate) async fn push(
             Some(now) = followers.recv() => Some(now),
         };
         if let Some(now) = set {
-            let now = now.into_iter().filter(|f| !pushed || edges.iter().any(|e| e.0 == f.generation));
-            let now = now.collect();
+            let now =
+                now.into_iter().filter(|f| !pushed || edges.iter().any(|e| e.0 == f.generation)).collect();
             refollow((writer, table), &dial, (&mut links, &mut edges), now).await
         }
     }
@@ -305,7 +259,6 @@ pub(crate) async fn push(
     }
 }
 
-/// Replaces the follower set: closes the edges of followers that left, opens one per new one.
 async fn refollow(
     (writer, table): (GenId, TableId),
     dial: &Dial,
@@ -318,8 +271,10 @@ async fn refollow(
     for (_, edge) in gone {
         edge.close().await;
     }
-    let new: Vec<Follower> = now.into_iter().filter(|f| !edges.iter().any(|e| e.0 == f.generation)).collect();
-    for f in new {
+    for f in now {
+        if edges.iter().any(|e| e.0 == f.generation) {
+            continue;
+        }
         let link = match links.get(&f.addr) {
             Some(link) => link.clone(),
             None => match dial(f.addr.clone()).await {
@@ -327,16 +282,15 @@ async fn refollow(
                 Err(_) => continue,
             },
         };
-        let name = format!("edge/{}/{}/{}", writer.0, table.0, f.generation.0);
-        let Ok(edge) = link.open(&name).await else { continue };
+        let Ok(edge) = link.open(&format!("edge/{}/{}/{}", writer.0, table.0, f.generation.0)).await else {
+            continue;
+        };
         if edge.send(Msg::Push(Push { table, writer })).await.is_ok() {
             edges.push((f.generation, edge));
         }
     }
 }
 
-/// Dials a peer's data address: a unix socket path, else `host:port` over TCP+TLS trusting the
-/// cluster's CA (`Link::dial_trusted`).
 pub(crate) fn dial(addr: String) -> BoxFuture<'static, Result<Link>> {
     Box::pin(async move {
         match addr.strip_prefix("unix:").unwrap_or(&addr) {
@@ -346,8 +300,6 @@ pub(crate) fn dial(addr: String) -> BoxFuture<'static, Result<Link>> {
     })
 }
 
-/// A chain driver's host: its op's worker slots, checkpoints of the lease's stored chains and of
-/// its own (`packed`), and second passes over its inputs (`rescan`).
 pub(crate) struct Calls {
     pub(crate) slots: crate::procs::Slots<'static>,
     pub(crate) store: Store,
@@ -363,9 +315,12 @@ impl crate::bucket::Host for Calls {
     fn blob<'a>(&'a self, hash: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
         let packed = self.packed.lock().unwrap().get(hash).cloned();
         Box::pin(async move {
-            let Some((span, put)) = packed else {
+            let Some((span, put, mem)) = packed else {
                 return checkpoint(&self.store, &self.lease.state.chains, hash).await;
             };
+            if let Some(bytes) = mem {
+                return Ok(bytes.to_vec());
+            }
             put.await.map_err(|e| Error::Failed(format!("checkpoint {hash}: {e}")))?;
             Ok(fg_store::blobs::read(&self.store, span, 0..span.len).await?.to_vec())
         })
@@ -376,21 +331,25 @@ impl crate::bucket::Host for Calls {
     fn actor(&self, init: fg_model::wire::Init) -> BoxFuture<'_, Result<Box<dyn crate::bucket::Reply>>> {
         Box::pin(async move { Ok(Box::new(self.slots.actor(init).await?) as Box<dyn crate::bucket::Reply>) })
     }
-    /// A second pass over input `table`: its committed rows at the lease version, with the
-    /// columns its first pass reads, then `Mark::End`; the lease's region applies to the first.
     fn rescan(&self, table: TableId) -> futures::stream::BoxStream<'static, Result<Msg>> {
-        let spec = self.inputs.iter().find(|i| i.table == table).cloned();
-        let spec = spec.unwrap_or(crate::engine::InputSpec { table, ordered: true, columns: vec![] });
+        let spec = self
+            .inputs
+            .iter()
+            .find(|i| i.table == table)
+            .cloned()
+            .unwrap_or(crate::engine::InputSpec { table, ordered: true, columns: vec![] });
         let region = self.inputs.first().is_some_and(|i| i.table == table);
         crate::feed::Rescan::new(self.store.clone(), self.lease.clone(), &spec, region).pass()
     }
 }
 
-/// The bytes of checkpoint `hash`, a stored chain's restart state, read from where `chains` place it.
 pub(crate) async fn checkpoint(store: &Store, chains: &[ChainStart], hash: &str) -> Result<Vec<u8>> {
-    let links = chains.iter().flat_map(|c| &c.links);
-    let at = links.filter(|l| l.state.as_deref() == Some(hash)).find_map(|l| l.state_at);
-    let at = at.ok_or_else(|| Error::NotFound(format!("checkpoint {hash}")))?;
+    let at = chains
+        .iter()
+        .flat_map(|c| &c.links)
+        .filter(|l| l.state.as_deref() == Some(hash))
+        .find_map(|l| l.state_at)
+        .ok_or_else(|| Error::NotFound(format!("checkpoint {hash}")))?;
     let span = fg_model::formats::blob_span(&at);
     Ok(fg_store::blobs::read(store, span, 0..span.len).await?.to_vec())
 }

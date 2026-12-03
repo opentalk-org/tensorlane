@@ -1,15 +1,9 @@
-//! `count=N` ranks (core-model §4). A rows op's group deals input row j to rank `j mod N`
-//! (`Ranks`): in one lease, or from rank 0's lease to rank leases on other nodes. An actor's rank r is a lease of its own: the handle sends each call to
-//! every rank and rank 0 replies and logs (`Quiet` drops the other ranks' writes). A rank's process opens
-//! once (`Once`): its death ends the lease, and the coordinator relets the whole group from the
-//! last checkpoint with fresh `PEERS` (`groups::rank_failed`).
+//! `count=N` rank dealing, `Once` host, `Quiet` sink, and actor rank stream monitoring.
 
 use crate::bucket::{self, Host, Out, Reply};
 use crate::engine::{Driver, Event, InputSpec, Sink};
 use crate::range::Range;
-use arrow_array::Array;
-use arrow_array::cast::AsArray;
-use arrow_array::{RecordBatch, UInt32Array};
+use arrow_array::{Array, RecordBatch, UInt32Array, cast::AsArray};
 use fg_model::formats::Loc;
 use fg_model::ids::{FileId, GenId, TableId};
 use fg_model::lease::Follower;
@@ -24,17 +18,10 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
-/// The ranks of a rows op's `count=N` group this lease deals to: input row j in table order goes to
-/// rank `j mod N`. Each rank here runs its chain (call key `bucket_key(group key, r)`) on a process
-/// of its own with its rank's environment; a rank on another node (`Region.deal`) gets its rows
-/// over the dealer's `edge/` to its lease. The ranks run together: a collective waits for all of
-/// them, so the end reaches every rank before any is waited for.
 pub(crate) struct Ranks {
     pub(crate) here: Vec<(u32, Range)>,
-    /// By rank elsewhere: its edge per input table.
     pub(crate) there: Vec<(u32, BTreeMap<TableId, mpsc::Sender<Msg>>)>,
     pub(crate) n: u32,
-    /// Input rows seen: the next row's j.
     pub(crate) next: u64,
     pub(crate) wake: Arc<Notify>,
 }
@@ -42,7 +29,10 @@ pub(crate) struct Ranks {
 impl Ranks {
     pub(crate) fn new(mut here: Vec<(u32, Range)>, lease: &crate::engine::Lease, n: u32) -> Ranks {
         let wake = Arc::new(Notify::new());
-        here.iter_mut().for_each(|r| r.1.wake = Some(wake.clone()));
+        here.iter_mut().enumerate().for_each(|(i, r)| {
+            r.1.wake = Some(wake.clone());
+            r.1.defer_yields = i > 0;
+        });
         let tables: Vec<TableId> = here[0].1.spec.streams.iter().map(|s| s.id).collect();
         let edges =
             |f: &Follower| tables.iter().map(|&t| (t, edge((lease.generation, t), f.clone()))).collect();
@@ -51,7 +41,6 @@ impl Ranks {
     }
 }
 
-/// The dealer's edge to one rank elsewhere (`upload::push`): rows sent, then the close ends it.
 fn edge(at: (GenId, TableId), f: Follower) -> mpsc::Sender<Msg> {
     let ((tx, rows), (set, sets), (out, _)) = (mpsc::channel(64), mpsc::channel(1), mpsc::channel(1));
     drop(set.try_send(vec![f]));
@@ -75,8 +64,10 @@ impl Driver for Ranks {
             self.next += batch.num_rows() as u64;
             let mine = |r: u32| {
                 let mine = (0..batch.num_rows() as u64).filter(|i| (j + i) % n == r as u64).map(|i| i as u32);
-                let batch = take_record_batch(batch, &UInt32Array::from_iter_values(mine))?;
-                Ok::<_, Error>(Msg::Rows { batch, file: *file })
+                Ok::<_, Error>(Msg::Rows {
+                    batch: take_record_batch(batch, &UInt32Array::from_iter_values(mine))?,
+                    file: *file,
+                })
             };
             for (r, range) in &mut self.here {
                 Driver::event(range, Event { table: ev.table, msg: mine(*r)? }, sink).await?;
@@ -96,8 +87,6 @@ impl Driver for Ranks {
             Ok(())
         })
     }
-    /// Ends every rank's inputs (closing the edges), waits for the calls here, then ends the
-    /// output edge.
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.there.clear();
@@ -107,6 +96,7 @@ impl Driver for Ranks {
             loop {
                 let mut running = false;
                 for r in &mut self.here {
+                    r.1.defer_yields = running;
                     r.1.replies(sink, None).await?;
                     running |= r.1.running();
                 }
@@ -131,20 +121,16 @@ impl Driver for Ranks {
     fn takes(&self) -> bool {
         self.here.iter().all(|r| r.1.takes())
     }
-    /// Each rank's replies wake the engine, and `finish` while it waits for them.
     fn wake_on(&mut self, wake: Arc<Notify>) -> bool {
         self.here.iter_mut().for_each(|r| r.1.wake = Some(wake.clone()));
-        self.wake = wake;
-        true
+        (self.wake = wake, true).1
     }
 }
 
-/// A rank elsewhere than its dealer: its stream inputs come only over the dealer's `edge/`.
 pub(crate) fn dealt(lease: &crate::engine::Lease) -> bool {
     lease.region.rank.is_some_and(|r| r.0 > 0) && !lease.region.deal.is_empty()
 }
 
-/// Rank r > 0 of a spread group: its lease reading `tables` live from its dealer, rank 0.
 pub(crate) fn follow_dealer(
     lease: &crate::engine::Lease,
     tables: &[TableId],
@@ -155,7 +141,6 @@ pub(crate) fn follow_dealer(
     Some(crate::engine::Lease { inputs: tables.iter().map(input).collect(), ..lease.clone() })
 }
 
-/// A worker's call stream as a reply (here for `exited`, which a rank's `Group` watches).
 impl Reply for crate::procs::CallStream {
     fn send(&self, m: Msg) -> BoxFuture<'_, Result<()>> {
         Box::pin(crate::procs::CallStream::send(self, m))
@@ -168,8 +153,6 @@ impl Reply for crate::procs::CallStream {
     }
 }
 
-/// A rank's host: its actor process opens once, so a dead rank fails its lease, as collectives
-/// keep per-process state.
 pub(crate) struct Once(pub(crate) Arc<dyn Host>, pub(crate) AtomicBool);
 
 impl Host for Once {
@@ -192,13 +175,11 @@ impl Host for Once {
     }
 }
 
-/// The sink of an actor's rank above 0: it runs every call, and rank 0 alone logs them.
 pub(crate) struct Quiet<'a>(pub(crate) &'a mut dyn bucket::Sink);
 
 impl bucket::Sink for Quiet<'_> {
     fn rows(&mut self, batch: RecordBatch) -> BoxFuture<'_, Result<Loc>> {
-        let loc = Loc { file: FileId(0), row: 0, n: batch.num_rows() as u32 };
-        Box::pin(std::future::ready(Ok(loc)))
+        Box::pin(std::future::ready(Ok(Loc { file: FileId(0), row: 0, n: batch.num_rows() as u32 })))
     }
     fn blob(&mut self, _: Vec<u8>) -> BoxFuture<'_, Result<(String, [u8; 16])>> {
         Box::pin(std::future::ready(Ok((String::new(), [0; 16]))))
@@ -218,8 +199,6 @@ impl bucket::Sink for Quiet<'_> {
     }
 }
 
-/// A rank's actor stream, read by a task so its end, break or process exit is seen while idle
-/// (`Reply::broken`).
 struct Group {
     rank: Arc<dyn Reply>,
     replies: tokio::sync::Mutex<mpsc::Receiver<Result<Option<Msg>>>>,
@@ -275,7 +254,6 @@ impl Drop for Group {
     }
 }
 
-/// Completes once `stream` broke while idle; never without a stream.
 pub(crate) async fn broken(stream: Option<Arc<dyn Reply>>) {
     match stream {
         Some(stream) => stream.broken().await,
@@ -283,7 +261,6 @@ pub(crate) async fn broken(stream: Option<Arc<dyn Reply>>) {
     }
 }
 
-/// A call's reply as the route sends it: `Return`, or `Error` with type, message and traceback.
 pub(crate) fn answer(reply: Result<RecordBatch>) -> Msg {
     match reply {
         Ok(body) => Msg::Return(Return { row: 0, read: vec![], body }),
@@ -297,8 +274,6 @@ pub(crate) fn answer(reply: Result<RecordBatch>) -> Msg {
     }
 }
 
-/// The error text of each row of a batch's reply (`type_name`, `message`, `traceback` lines), None
-/// where the call returned; None for a reply without those columns.
 pub(crate) fn raised(reply: Option<&RecordBatch>) -> Option<Vec<Option<String>>> {
     let reply = reply?;
     let col = |n| reply.column_by_name(n).and_then(|c| c.as_string_opt::<i32>());

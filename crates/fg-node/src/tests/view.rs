@@ -26,10 +26,13 @@ fn edge<'a>(group: &str, rows: &[Row<'a>]) -> RecordBatch {
 /// Each row as `values:weight@pos`.
 fn show(b: Option<RecordBatch>) -> Vec<String> {
     let Some(b) = b else { return vec![] };
-    let (n, pos, w) = (b.num_columns() - 2, crate::zset::positions(&b).unwrap(), weights(&b).unwrap());
-    let value =
-        |i| (0..n).map(|c| array_value_to_string(b.column(c), i).unwrap()).collect::<Vec<_>>().join(",");
-    (0..b.num_rows()).map(|i| format!("{}:{}@{:?}", value(i), w[i], pos[i].0)).collect()
+    let (s, pos, w) = (b.schema(), crate::zset::positions(&b).unwrap(), weights(&b).unwrap());
+    let keep = |n: &str| n != "_pos" && n != "_rowaddr" && !n.starts_with("__fg_");
+    let cols: Vec<_> = (0..b.num_columns()).filter(|&c| keep(s.field(c).name())).collect();
+    let v = |i| {
+        cols.iter().map(|&c| array_value_to_string(b.column(c), i).unwrap()).collect::<Vec<_>>().join(",")
+    };
+    (0..b.num_rows()).map(|i| format!("{}:{}@{:?}", v(i), w[i], pos[i].0)).collect()
 }
 
 /// A view over `inputs` (table, name of its `g` column) and the fixed table `f`, spilling past
@@ -293,12 +296,8 @@ async fn stored_edits_rejoin_only_the_rows_they_touch() {
             .await
             .unwrap();
         let lance = catalog.head(t).await.unwrap().unwrap();
-        versions.push(Version {
-            table: t,
-            lance,
-            files: catalog.files(t, lance).await.unwrap(),
-            recipes: vec![],
-        });
+        let files = catalog.files(t, lance).await.unwrap();
+        versions.push(Version { table: t, lance, files, recipes: vec![] });
     }
     let delta = edits(&store, &versions[0], &versions[1], &[], &["name", "_id", "_pos"]).await.unwrap();
     assert_eq!(show(delta.clone()), ["B,b:-1@[1]", "B2,b:1@[1]", "C,c:1@[2]"]);

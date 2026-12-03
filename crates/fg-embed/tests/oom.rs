@@ -19,11 +19,10 @@ async fn serve(link: fg_link::Link) {
             continue;
         }
         let mut log = std::fs::OpenOptions::new().append(true).open(std::env::var(SIZES).unwrap()).unwrap();
-        writeln!(log, "{}", x.iter().map(i64::to_string).collect::<Vec<_>>().join(",")).unwrap();
-        let oom = |type_name: &str, message: &str| {
-            let (type_name, message, traceback) = (type_name.into(), message.into(), String::new());
-            Msg::Error { type_name, message, traceback }
-        };
+        log.write_all(format!("{}\n", x.iter().map(i64::to_string).collect::<Vec<_>>().join(",")).as_bytes())
+            .unwrap();
+        let oom =
+            |t: &str, m: &str| Msg::Error { type_name: t.into(), message: m.into(), traceback: "".into() };
         let reply = match (x[..] != [4] && x.len() == 1, &*call.entry) {
             (true, _) => Msg::Batch(
                 RecordBatch::try_from_iter([("y", Arc::new(Int64Array::from(vec![2 * x[0]])) as ArrayRef)])

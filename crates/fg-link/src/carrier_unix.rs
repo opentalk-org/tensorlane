@@ -281,6 +281,22 @@ impl Arena {
     }
 
     pub(crate) fn free(&self, offset: u64) {
+        let len = self.ranges.lock().unwrap().as_ref().and_then(|live| live.get(&offset).copied());
+        if let Some(len) = len.filter(|&len| len >= (8 << 20)) {
+            let (lo, hi) = (offset.next_multiple_of(4096), (offset + len) & !4095);
+            #[cfg(target_os = "linux")]
+            if hi > lo {
+                // SAFETY: `[lo, hi)` stays reserved in `ranges` until removed below, and lies inside `map`.
+                unsafe {
+                    libc::fallocate(
+                        self.map.fd.as_raw_fd(),
+                        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                        lo as libc::off_t,
+                        (hi - lo) as libc::off_t,
+                    );
+                }
+            }
+        }
         if let Some(live) = self.ranges.lock().unwrap().as_mut() {
             live.remove(&offset);
         }

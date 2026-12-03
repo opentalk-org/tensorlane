@@ -1,43 +1,37 @@
-//! A stage of the Cell driver (core-model §5: PerRow / Cell / Cells / Worker).
-//!
-//! Per slice, each stage in turn: rows of covered fragments are skipped before any probe; the
-//! others get their cell keys (`stamp::cell_keys`), probed in the op's cache key map. A hit takes
-//! its value from the cell run that holds it, and its cell is stored as a reference to that run,
-//! never as a copy. Misses go to the batcher, which packs, calls, splits and retries them; a row
-//! that still fails is a failure record, never a cached cell. A 1→1 cell is a 1→N call with n = 1
-//! whose sink writes at its parent row's address.
+//! Cell driver stage: coverage, cache probe, batcher calls, and cell assembly.
 
 use crate::batcher::{self, Failure, Limit, Meta, Policy};
-use crate::cell::ADDR;
 use crate::flight::{Answer, Running, Tries};
-use crate::procs::Slots;
-use crate::records::{self, CallRecord};
-use crate::stages::Stage;
-use crate::stamp;
-use arrow_array::cast::AsArray;
-use arrow_array::types::UInt64Type;
-use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array, new_null_array};
+use crate::{
+    cell::{ADDR, Probed},
+    procs::Slots,
+    records::{self, CallRecord},
+    stages::Stage,
+    stamp,
+};
+use arrow_array::{
+    Array, ArrayRef, RecordBatch, UInt32Array, cast::AsArray, new_null_array, types::UInt64Type,
+};
 use arrow_schema::DataType;
-use fg_model::{Error, Result, formats::Loc, ids::FileId, ids::Key};
+use fg_model::{
+    Error, Result,
+    formats::Loc,
+    ids::{FileId, Key},
+};
 use fg_store::{cellrun_io::Ref, objstore::Store, schema};
 use futures::future::BoxFuture;
-use lance::deps::datafusion::arrow::compute::{interleave, take, take_record_batch};
+use lance::deps::datafusion::arrow::compute::{interleave, take};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::Ordering::Relaxed};
 
-/// Where a slice's cells go as soon as their values are known.
 pub(crate) type Early<'a> = dyn Fn(Computed) -> Result<()> + Sync + 'a;
 
-/// Where a row's value comes from: its input, a hit, or row `j` of call `i`.
 enum Source {
     Covered,
     Hit((ArrayRef, Ref, Meta)),
     Call(usize, usize),
 }
 
-/// One stage of the Cell driver: its op's cache, coverage and workers.
 pub(crate) struct Column<'a> {
     pub(crate) stage: Stage,
     pub(crate) store: Store,
@@ -46,46 +40,36 @@ pub(crate) struct Column<'a> {
     pub(crate) hits: crate::stages::Hits,
     policy: Policy,
     pub(crate) limit: Limit,
-    /// `refresh={op: view}`: the `_id`s called again, covered or hits.
     pub(crate) sliced: BTreeSet<String>,
-    /// `fg retry`: `sliced` holds the only rows to call; the rest stay as they are.
     pub(crate) only: bool,
-    pub(crate) read_hits: std::sync::atomic::AtomicBool, // the lease reads hits' values (`Hits::values`)
+    pub(crate) read_hits: std::sync::atomic::AtomicBool,
     args: crate::records::CallArgs,
 }
 
-/// One input batch through one stage.
 pub(crate) struct Computed {
-    /// The input with the stage's column set.
     pub batch: RecordBatch,
-    /// Failure records, see `records::records`.
     pub errors: Option<RecordBatch>,
-    /// Call records (`fg.calls`), see `records::calls`.
     pub calls: Option<RecordBatch>,
-    /// Rows computed by a call: not covered, not hits, not failed.
     pub computed: Vec<u32>,
-    /// `(row, cell key, failed, hit)` of each cell the sink writes, in row order.
     pub(crate) cells: Vec<(usize, Key, bool, Option<Ref>)>,
     pub(crate) column: String,
 }
 
 impl<'a> Column<'a> {
-    /// Drives `stage` on the calls of `slots`.
     pub(crate) fn new(stage: Stage, store: Store, slots: Slots<'a>) -> Column<'a> {
-        let covered = crate::stages::covered(&stage);
-        let hits = crate::stages::Hits::new(&store, &stage.cache);
-        let (policy, limit) = (
-            stage.policy(),
-            Limit::new(stage.slots * stage.op.exec.concurrency.max(1) as usize * batcher::QUEUED),
-        );
-        let args = crate::records::CallArgs::of(&stage.params);
+        let (covered, hits) =
+            (crate::stages::covered(&stage), crate::stages::Hits::new(&store, &stage.cache));
+        let queued = if stage.op.exec.batch.is_none() && stage.op.exec.timeout_ms.is_some() {
+            1
+        } else {
+            batcher::QUEUED
+        };
+        let limit = Limit::new(stage.slots * stage.op.exec.concurrency.max(1) as usize * queued);
+        let (policy, args) = (stage.policy(), crate::records::CallArgs::of(&stage.params));
         let (sliced, only, read_hits) = (BTreeSet::new(), false, true.into());
         Column { stage, store, slots, covered, hits, policy, limit, sliced, only, read_hits, args }
     }
 
-    /// `compute` over rows probed already (`probed`); `turn` hears its first call's turn. With
-    /// `early`, each row's cells go there as soon as its value is known (while other rows of its
-    /// call still run), and the result holds the rest.
     pub(crate) async fn computed(
         &self,
         batch: RecordBatch,
@@ -103,33 +87,49 @@ impl<'a> Column<'a> {
         let values = self.hits.values(&self.store, &locs, self.read_hits.load(Relaxed)).await?;
         hit.iter().zip(values).for_each(|(p, v)| sources[*p.0] = Source::Hit(v));
         let misses: Vec<usize> = misses.into_iter().map(|(r, _)| *r).collect();
-        let cost = st.op.exec.batch.as_ref().and_then(|b| b.cost.as_deref());
-        let cost = cost.and_then(|c| batch.column_by_name(c));
+        let cost =
+            st.op.exec.batch.as_ref().and_then(|b| b.cost.as_deref()).and_then(|c| batch.column_by_name(c));
         let costs = cost.map(|c| batcher::costs(&take(c, &rows(&misses), None)?)).transpose()?;
-        let spec = self.limit.capped(st.op.exec.batch.as_ref());
-        let groups = batcher::pack(misses.len(), self.limit.rows(), costs.as_deref(), spec.as_ref());
-        // The batch's hits: one call record (`fg.calls.rows_cached`).
+        let per_row_timeout = st.op.exec.batch.is_none() && self.policy.timeout.is_some();
+        let groups = batcher::pack(
+            misses.len(),
+            if per_row_timeout { 1 } else { self.limit.rows() },
+            costs.as_deref(),
+            self.limit.capped(st.op.exec.batch.as_ref()).as_ref(),
+        );
         let (n, at) = (hit.len(), (records::micros(), records::micros()));
-        let cached = hit.first().map(|(r, _)| {
-            let (key, rows, stats) = (keys[**r], (0, 0), None); // no row read by a call
-            CallRecord { key, attempt: 1, rows, at, ok: true, stats, cached: n }
+        let cached = hit.first().map(|(r, _)| CallRecord {
+            key: keys[**r],
+            attempt: 1,
+            rows: (0, 0),
+            at,
+            ok: true,
+            stats: None,
+            cached: n,
         });
-        let (log, turn) = (std::sync::Mutex::new(Vec::from_iter(cached)), std::sync::Mutex::new(turn));
+        let (log, turn) = (Mutex::new(Vec::from_iter(cached)), Mutex::new(turn));
         let (committed, failure) = (Mutex::new(vec![false; batch.num_rows()]), Mutex::new(None));
-        // Commits the cells of slice rows `at` (values `a`) not committed yet.
+        let addr_col = batch.column_by_name(ADDR).expect("input has _rowaddr").clone();
+        let addr_schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            ADDR,
+            addr_col.data_type().clone(),
+            false,
+        )]));
         let commit = |at: &[usize], meta: &Meta, a: &ArrayRef| {
             let Some(early) = early else { return };
             let mut done = committed.lock().unwrap();
             let fresh: Vec<usize> = (0..at.len()).filter(|j| !done[at[*j]]).collect();
             let rows: Vec<usize> = fresh.iter().map(|j| at[*j]).collect();
-            let got = take(a, &self::rows(&fresh), None).map_err(Error::from).and_then(|a| {
-                let keys = rows.iter().enumerate().map(|(j, r)| (j, keys[*r])).collect();
-                let sources = (0..rows.len()).map(|j| Source::Call(0, j)).collect();
-                let part = take_record_batch(&batch, &self::rows(&rows))?;
-                early(self.assemble(part, sources, keys, vec![Ok((meta.clone(), a))], vec![])?)
+            let got = (!fresh.is_empty()).then(|| -> Result<()> {
+                let vals = if fresh.len() == at.len() { a.clone() } else { stamp::slice_or_take(a, &fresh)? };
+                let part =
+                    RecordBatch::try_new(addr_schema.clone(), vec![stamp::slice_or_take(&addr_col, &rows)?])?;
+                let ks = rows.iter().enumerate().map(|(j, r)| (j, keys[*r])).collect();
+                let srcs = (0..rows.len()).map(|j| Source::Call(0, j)).collect();
+                early(self.assemble(part, srcs, ks, vec![Ok((meta.clone(), vals))], vec![])?)
             });
-            match got {
-                Ok(()) => rows.iter().for_each(|r| done[*r] = true),
+            match got.transpose() {
+                Ok(_) => rows.iter().for_each(|r| done[*r] = true),
                 Err(e) => drop(failure.lock().unwrap().get_or_insert(e)),
             }
         };
@@ -137,7 +137,8 @@ impl<'a> Column<'a> {
             if let Ok((meta, a)) = got {
                 let good: Vec<usize> = (0..group.len()).filter(|j| !bad.contains(j)).collect();
                 let at: Vec<usize> = good.iter().map(|j| misses[group[*j]]).collect();
-                if let Ok(a) = take(a, &self::rows(&good), None) {
+                let vals = if bad.is_empty() { Ok(a.clone()) } else { stamp::slice_or_take(a, &good) };
+                if let Ok(a) = vals {
                     commit(&at, meta, &a);
                 }
             }
@@ -158,7 +159,6 @@ impl<'a> Column<'a> {
                         }
                         let call = stamp::call(&st.op, key, args, &st.params);
                         let at = (self.policy.timeout.map(|t| t * picked.len() as u32), turn, &mut opened);
-                        // Rows reported so far (sent in order), their type and the ones that raised.
                         let (mut answered, mut typed, mut raised) = (0, None, vec![]);
                         let mut seen = |m: &fg_model::wire::Msg| match (m, &run) {
                             (fg_model::wire::Msg::Gave(k), Some(r)) => drop(r.gave(*k as usize)),
@@ -166,15 +166,21 @@ impl<'a> Column<'a> {
                                 let from = answered;
                                 answered += b.num_rows();
                                 let live = run.as_ref().map_or(picked.len(), |r| r.live());
-                                let msg = vec![fg_model::wire::Msg::Batch(b.clone())];
-                                if let Ok(((meta, a), bad)) = batcher::values(msg, b.num_rows()) {
+                                if let Ok(((meta, a), bad)) =
+                                    batcher::values(vec![fg_model::wire::Msg::Batch(b.clone())], b.num_rows())
+                                {
                                     typed = Some((meta.clone(), a.data_type().clone()));
                                     raised.extend(bad.iter().map(|(j, f)| (from + j, f.clone())));
                                     let ok: Vec<usize> = (0..b.num_rows())
                                         .filter(|j| from + j < live && !bad.iter().any(|f| f.0 == *j))
                                         .collect();
                                     let at: Vec<usize> = ok.iter().map(|j| picked[from + j]).collect();
-                                    if let Ok(a) = take(&a, &self::rows(&ok), None) {
+                                    let vals = if ok.len() == b.num_rows() {
+                                        Ok(a)
+                                    } else {
+                                        stamp::slice_or_take(&a, &ok)
+                                    };
+                                    if let Ok(a) = vals {
                                         commit(&at, &meta, &a);
                                     }
                                 }
@@ -183,8 +189,6 @@ impl<'a> Column<'a> {
                         };
                         let replies = match batcher::exchange(&self.slots, call, at, &mut seen).await {
                             Ok(replies) => replies,
-                            // Failed after rows answered: those stand, the running row failed (an
-                            // attempt) and the rows after it go to calls of their own.
                             Err(fault) => {
                                 let (Some(r), Some((meta, ty))) = (&run, typed) else { return Err(fault) };
                                 if fault.timed_out() {
@@ -202,29 +206,31 @@ impl<'a> Column<'a> {
                         batcher::values(replies, run.as_ref().map_or(picked.len(), |r| r.end()))
                     };
                     let got = got.await;
-                    let ran = run.as_ref().map_or(picked.len(), |r| r.end()); // rows not handed off
+                    let ran = run.as_ref().map_or(picked.len(), |r| r.end());
                     if matches!(&got, Ok((_, bad)) if ran > 1 || bad.is_empty()) {
                         let took = stats
-                            .map_or(opened.elapsed(), |s| std::time::Duration::from_secs_f64(s.worker_s)); // not queued
-                        self.limit.timed(ran, took); // not a cold slot's start
+                            .map_or(opened.elapsed(), |s| std::time::Duration::from_secs_f64(s.worker_s));
+                        self.limit.timed(ran, took);
                     }
-                    let (mut log, ok) = (log.lock().unwrap(), got.is_ok());
-                    let attempt = 1 + log.iter().filter(|c: &&CallRecord| c.key == key).count() as u32;
-                    let rows = (picked.len(), got.as_ref().map_or(0, |((_, a), bad)| a.len() - bad.len()));
-                    let at = (started, records::micros());
-                    log.push(CallRecord { key, attempt, rows, at, ok, stats, cached: 0 });
+                    let ok = got.is_ok();
+                    if ran > 0 || !ok {
+                        let mut log = log.lock().unwrap();
+                        let attempt = 1 + log.iter().filter(|c: &&CallRecord| c.key == key).count() as u32;
+                        let rows = (ran, got.as_ref().map_or(0, |((_, a), bad)| a.len() - bad.len()));
+                        let at = (started, records::micros());
+                        log.push(CallRecord { key, attempt, rows, at, ok, stats, cached: 0 });
+                    }
                     got
                 })
             };
-        let handoff = st.op.exec.batch.is_none();
+        let handoff = st.op.exec.batch.is_none() && self.policy.timeout.is_none();
         let tries = Tries { policy: &self.policy, limit: &self.limit, call: &call, done: &done, handoff };
         let called = crate::flight::attempt(groups, &tries).await;
         if let Some(e) = failure.into_inner().unwrap() {
             return Err(e);
         }
         let calls = records::calls(&st.op, &self.args, &log.into_inner().unwrap())?;
-        let mut failed = vec![];
-        let mut replies = vec![];
+        let (mut failed, mut replies) = (vec![], vec![]);
         for (i, (group, got)) in called.into_iter().enumerate() {
             for (j, m) in group.iter().enumerate() {
                 sources[misses[*m]] = Source::Call(i, j);
@@ -241,25 +247,22 @@ impl<'a> Column<'a> {
         Ok(Computed { calls, ..computed })
     }
 
-    /// The rows of `batch` that are not covered, every row's cell key, and the cache hit of each
-    /// open row (none for a row `refresh=` calls again).
     pub(crate) async fn probe(
         &self,
         batch: &RecordBatch,
         fresh: &BTreeSet<usize>,
         known: &stamp::Known,
     ) -> Result<Probed> {
-        let addrs =
-            batch.column_by_name(ADDR).ok_or_else(|| Error::Invalid("rows without _rowaddr".into()))?;
-        let addrs = addrs.as_primitive::<UInt64Type>();
+        let addrs = batch
+            .column_by_name(ADDR)
+            .ok_or_else(|| Error::Invalid("rows without _rowaddr".into()))?
+            .as_primitive::<UInt64Type>();
         let (n, ids) = (batch.num_rows(), batch.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()));
         let sliced = |r: usize| ids.is_some_and(|ids| self.sliced.contains(ids.value(r)));
         let open = |r: usize| sliced(r) || fresh.contains(&r);
         let stored = |r: usize| self.covered.contains(&FileId(addrs.value(r) >> 32));
-        // `fg retry`: only sliced rows run, and they hit what an earlier retry stored.
-        let covered = |r: usize| match self.only {
-            true => !fresh.contains(&r) && (!sliced(r) || stored(r)),
-            false => stored(r) && !open(r),
+        let covered = |r: usize| {
+            if self.only { !fresh.contains(&r) && (!sliced(r) || stored(r)) } else { stored(r) && !open(r) }
         };
         let (open, st): (Vec<usize>, _) = ((0..n).filter(|r| !covered(*r)).collect(), &self.stage);
         let keys = match open.is_empty() {
@@ -268,7 +271,6 @@ impl<'a> Column<'a> {
         };
         let probed: Vec<Key> = open.iter().map(|r| keys[*r]).collect();
         let mut hits = self.hits.probe(&self.store, &probed).await?;
-        // `keep=`: a row the new key misses hits a kept key's cell (a partial run covers no fragment).
         for kept in st.keys.iter().filter(|k| **k != st.op.op_key) {
             let missed: Vec<usize> = (0..open.len()).filter(|i| hits[*i].is_none()).collect();
             if missed.is_empty() {
@@ -282,23 +284,23 @@ impl<'a> Column<'a> {
         let hits: Vec<_> =
             open.iter().zip(hits).map(|(r, h)| h.filter(|_| self.only || !sliced(*r))).collect();
         let misses: Vec<usize> = open.iter().zip(&hits).filter(|h| h.1.is_none()).map(|h| *h.0).collect();
-        if !misses.is_empty() {
-            fg_store::blobs::ahead(&self.store, &stamp::args(&st.params, batch, &misses)?); // before `cut`
+        if misses.len() >= 1024 {
+            self.slots.warm(misses.len() / 512);
+        }
+        if !misses.is_empty() && stamp::has_blob(batch.schema_ref()) {
+            fg_store::blobs::ahead(&self.store, &stamp::args(&st.params, batch, &misses)?);
         }
         Ok(Probed { open, keys, hits })
     }
 
-    /// The rows of one call: `Limit::cut` for a row op, `max_items` capped by OOMs for a `Batch` op.
     pub(crate) fn per_call(&self) -> usize {
         self.limit.per_call(self.stage.op.exec.batch.as_ref())
     }
 
-    /// `batch` probed once, to cut into slices (`Probed::cut`).
     pub(crate) async fn probed(&self, batch: &RecordBatch) -> Result<Probed> {
         self.probe(batch, &BTreeSet::new(), &Default::default()).await
     }
 
-    /// Sets the stage's column from `sources` and gathers the failure records.
     fn assemble(
         &self,
         batch: RecordBatch,
@@ -318,19 +320,11 @@ impl<'a> Column<'a> {
         for t in input.iter().map(|a| a.data_type()).chain(types) {
             ty = schema::widen(&column, &ty, t)?;
         }
-        if ty == DataType::Null
-            && let Some(declared) = &self.stage.declared
-        {
-            ty = declared.clone(); // no value typed it (every row failed): the op's declared type
+        if let (DataType::Null, Some(d)) = (&ty, &self.stage.declared) {
+            ty = d.clone();
         }
-        let as_ty = |a: ArrayRef| match a.data_type() == &ty {
-            true => Ok(a),
-            false => schema::cast(&column, &a, &ty),
-        };
-        let input = match input {
-            Some(a) => as_ty(a)?,
-            None => new_null_array(&ty, n),
-        };
+        let as_ty = |a: ArrayRef| if a.data_type() == &ty { Ok(a) } else { schema::cast(&column, &a, &ty) };
+        let input = input.map_or_else(|| Ok(new_null_array(&ty, n)), as_ty)?;
         let mut arrays = vec![input, new_null_array(&ty, 1)];
         let first = arrays.len();
         for r in &replies {
@@ -341,59 +335,28 @@ impl<'a> Column<'a> {
             at.push(match s {
                 Source::Covered => (0, r),
                 Source::Hit((a, to, _)) => {
-                    arrays.push(as_ty(a)?);
-                    refs.insert(r, to);
-                    (arrays.len() - 1, 0)
+                    (arrays.push(as_ty(a)?), refs.insert(r, to), (arrays.len() - 1, 0)).2
                 }
-                Source::Call(i, j) if replies[i].is_ok() => {
-                    computed.push(r as u32);
-                    (first + i, j)
-                }
+                Source::Call(i, j) if replies[i].is_ok() => (computed.push(r as u32), (first + i, j)).1,
                 Source::Call(..) => (1, 0),
             });
         }
-        let refs_: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
-        let values = interleave(&refs_, &at)?;
+        let straight = at.len() == n && at.iter().enumerate().all(|(r, &(a, j))| a == first && j == r);
+        let values = match straight && arrays.get(first).is_some_and(|a| a.len() == n) {
+            true => arrays.swap_remove(first),
+            false => interleave(&arrays.iter().map(Arc::as_ref).collect::<Vec<_>>(), &at)?,
+        };
         let batch = stamp::with_column(&batch, &column, meta, values)?;
-        let records: Vec<(usize, String, &Failure)> =
-            failed.iter().map(|f| (f.0, f.1.clone(), &f.2)).collect();
+        let records: Vec<_> = failed.iter().map(|f| (f.0, f.1.clone(), &f.2)).collect();
         let errors = crate::records::records(&batch, &column, &self.stage.op.name, &records)?;
-        let failed_row = |r: usize| failed.iter().any(|f| f.0 == r);
-        let cells = keys.into_iter().map(|(r, k)| (r, k, failed_row(r), refs.get(&r).copied())).collect();
+        let cells = keys
+            .into_iter()
+            .map(|(r, k)| (r, k, failed.iter().any(|f| f.0 == r), refs.get(&r).copied()))
+            .collect();
         Ok(Computed { batch, errors, calls: None, computed, cells, column })
     }
 }
 
 pub(crate) fn rows(rows: &[usize]) -> UInt32Array {
     UInt32Array::from_iter_values(rows.iter().map(|r| *r as u32))
-}
-
-/// A batch's probe (`Column::probe`): its open rows, their cell keys and their cache hits.
-#[derive(Debug)]
-pub(crate) struct Probed {
-    pub(crate) open: Vec<usize>,
-    keys: Vec<Key>,
-    pub(crate) hits: Vec<Option<fg_logic::commit::CellLoc>>,
-}
-
-impl Probed {
-    /// The next slice of a batch of `n` rows from row `from`, with at most `per` rows that miss
-    /// (the widest call of the lease's stages, so a later `Batch` stage packs whole calls), and
-    /// its part of the probe. Hits and covered rows cost no call, so they never cut: a batch of
-    /// hits is one slice. Cut as each slice starts, a slice takes the rows per call of then.
-    pub(crate) fn cut(&self, from: usize, per: usize, n: usize) -> (Range<usize>, Probed) {
-        let at = self.open.partition_point(|r| *r < from);
-        let mut misses = self.open[at..].iter().zip(&self.hits[at..]).filter(|(_, h)| h.is_none());
-        let end = misses.nth(per.max(1)).map_or(n, |(r, _)| *r);
-        (from..end, self.slice(from..end))
-    }
-
-    /// The probe of the rows in `r`, numbered from `r.start`.
-    fn slice(&self, r: Range<usize>) -> Probed {
-        let (a, b) = (self.open.partition_point(|i| *i < r.start), self.open.partition_point(|i| *i < r.end));
-        let picked = self.open[a..b].iter().zip(&self.hits[a..b]);
-        let (open, hits) = picked.map(|(i, h)| (i - r.start, *h)).unzip();
-        let keys = self.keys.get(r).map_or(vec![], <[Key]>::to_vec);
-        Probed { open, keys, hits }
-    }
 }

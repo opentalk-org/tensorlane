@@ -1,16 +1,4 @@
-//! Joins in views (core-model §5, O3): symmetric hash joins on Z-set deltas. Each side of each
-//! equi-join keeps its input's rows keyed by that side's join key (`spill::Keyed`, bounded memory);
-//! a key may read one input only. A delta of input `k` walks the joins out from `k`: the rows known
-//! so far give keys, which probe the next side's state. The view's plan then runs over the delta and
-//! the rows found only, never over a side whole (Δa⋈b, then a'⋈Δb), and the delta joins its own
-//! sides' state. A fixed table is a side loaded once; an edit of it arrives as a delta of −old/+new
-//! rows (`edits`) and rejoins only the keys it touches. NULL keys never match.
-//!
-//! A join that keeps unmatched rows of one side (LEFT, semi, anti) takes a delta of its other side
-//! over the rows its keys reach through every join (`rejoin`): the plan after it less the plan
-//! before, so a first match retracts the NULL-padded row and the last match's delete brings it back. For a `_parent` = `_id` join the state
-//! stays small: a child sits at `P ++ [i]` below its parent `P`, so a parent leaves memory once the
-//! children's `Advanced` passes `P`'s last child, and a child once the parents' `Advanced` passes `P`.
+//! Symmetric hash joins on Z-set deltas (core-model §5, O3).
 
 use crate::spill::{Keyed, Spill, consolidate, keys_of};
 use crate::zset::{Chunk, Linear, WEIGHT, df, weighted, weights};
@@ -25,7 +13,6 @@ use fg_model::ids::{Key, Pos, PosRange};
 use lance::deps::datafusion;
 use std::collections::HashSet;
 
-/// The tables `plan` scans, as named: `t`, or `fg.errors` for a system dataset.
 pub(crate) fn scans(plan: &LogicalPlan) -> Vec<String> {
     match plan {
         LogicalPlan::TableScan(s) => vec![named(&s.table_name)],
@@ -33,12 +20,10 @@ pub(crate) fn scans(plan: &LogicalPlan) -> Vec<String> {
     }
 }
 
-/// A scanned table's name as the SQL wrote it: `t`, `t@3`, `fg.calls`.
 pub(crate) fn named(t: &datafusion::common::TableReference) -> String {
     t.schema().map_or(t.table().to_owned(), |d| format!("{d}.{}", t.table()))
 }
 
-/// The joins of `plan`, inner ones first.
 pub(crate) fn joins(plan: &LogicalPlan) -> Vec<&datafusion::logical_expr::Join> {
     let mut out: Vec<_> = plan.inputs().into_iter().flat_map(joins).collect();
     if let LogicalPlan::Join(j) = plan {
@@ -47,28 +32,23 @@ pub(crate) fn joins(plan: &LogicalPlan) -> Vec<&datafusion::logical_expr::Join> 
     out
 }
 
-/// One side of a join: its input, its key as the first column of a plan over that input alone,
-/// the input's rows keyed by it, and whether the side's rows are parents or children.
 struct Side {
     input: usize,
     key: Linear,
     rows: Keyed,
-    /// The key column is `_id` (parents) or `_parent` (children).
     family: Option<bool>,
+    col: Option<String>,
 }
 
-/// A join: its two sides, and the side whose unmatched rows it keeps.
 struct Edge {
     sides: [Side; 2],
     kept: Option<usize>,
 }
 
-/// A view's linear plan with its joins.
 pub(crate) struct Joined {
     linear: Linear,
     inputs: usize,
     edges: Vec<Edge>,
-    /// Rows the plan ran over at the last delta.
     bound: usize,
 }
 
@@ -78,7 +58,6 @@ fn chunks(rows: &Rows) -> Vec<Option<Chunk<'_>>> {
     rows.iter().map(|r| r.as_ref().map(|(rows, weights)| Chunk { rows, weights })).collect()
 }
 
-/// The highest node of `plan` that scans `table` only and holds every column of `key`.
 fn alone<'a>(plan: &'a LogicalPlan, key: &Expr, names: &[&str]) -> Option<(&'a LogicalPlan, usize)> {
     let s = scans(plan);
     let holds = key.column_refs().iter().all(|c| plan.schema().has_column(c));
@@ -89,7 +68,6 @@ fn alone<'a>(plan: &'a LogicalPlan, key: &Expr, names: &[&str]) -> Option<(&'a L
 }
 
 impl Joined {
-    /// `plan` over `inputs` (name, edge schema); output rows take input `driving`'s `_pos`.
     pub(crate) fn new(
         plan: LogicalPlan,
         inputs: &[(String, SchemaRef)],
@@ -111,13 +89,20 @@ impl Joined {
                     .ok_or_else(|| df(format!("join key {key} reads more than one table")))?;
                 let plan = LogicalPlanBuilder::from(node.clone()).project([key.clone().alias("__fg_key")]);
                 let key_plan = Linear::new(plan.and_then(LogicalPlanBuilder::build).map_err(df)?, inputs)?;
-                let family = match key {
-                    Expr::Column(c) if c.name == "_id" => Some(true),
-                    Expr::Column(c) if c.name == "_parent" => Some(false),
-                    _ => None,
+                let (family, col) = match key {
+                    Expr::Column(c) => (
+                        (c.name == "_id").then_some(true).or((c.name == "_parent").then_some(false)),
+                        Some(c.name.clone()),
+                    ),
+                    _ => (None, None),
                 };
-                let rows = Keyed::new(spill, &format!("j{n}s{s}"));
-                sides.push(Side { input, key: key_plan, rows, family });
+                sides.push(Side {
+                    input,
+                    key: key_plan,
+                    rows: Keyed::new(spill, &format!("j{n}s{s}")),
+                    family,
+                    col,
+                });
             }
             let kept = match j.join_type {
                 JoinType::Inner => None,
@@ -125,8 +110,7 @@ impl Joined {
                 JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => Some(1),
                 t => return Err(df(format!("a {t} join"))),
             };
-            let sides: [Side; 2] = sides.try_into().map_err(|_| df("two sides"))?;
-            edges.push(Edge { sides, kept });
+            edges.push(Edge { sides: sides.try_into().map_err(|_| df("two sides"))?, kept });
         }
         Ok(Joined {
             linear: Linear::new(plan, inputs)?.driving(driving),
@@ -136,7 +120,6 @@ impl Joined {
         })
     }
 
-    /// The keys of `rows` (input `k`'s) under `side`'s key, with the row each comes from.
     async fn keys(
         ctx: &SessionContext,
         side: &Side,
@@ -154,7 +137,6 @@ impl Joined {
         Ok((keys, idx.into()))
     }
 
-    /// Adds rows of input `k` to its sides' state: a fixed table's rows, before any delta.
     pub(crate) async fn load(&mut self, ctx: &SessionContext, k: usize, rows: &RecordBatch) -> Result<()> {
         let own = (rows.clone(), weights(rows)?);
         for side in self.edges.iter_mut().flat_map(|e| e.sides.iter_mut()).filter(|s| s.input == k) {
@@ -164,7 +146,6 @@ impl Joined {
         Ok(())
     }
 
-    /// The view's rows for a delta of input `k`; with `keep`, the delta joins the state after.
     pub(crate) async fn apply(
         &mut self,
         ctx: &SessionContext,
@@ -189,7 +170,7 @@ impl Joined {
         {
             done[e] = true;
             let edge = &self.edges[e];
-            let near = (rows[edge.sides[1].input].is_some()) as usize;
+            let near = usize::from(rows[edge.sides[1].input].is_some());
             let (from, to) = (&edge.sides[near], &edge.sides[1 - near]);
             if rows[to.input].is_some() {
                 continue;
@@ -209,9 +190,6 @@ impl Joined {
         Ok(out)
     }
 
-    /// The rows for a delta of input `k` that changes which rows a join keeps unmatched: over the
-    /// state rows the delta's keys reach through the joins, both ways and in turn until no new key
-    /// (closed under every join), the plan with input `k` after the delta less the plan before it.
     async fn rejoin(
         &mut self,
         ctx: &SessionContext,
@@ -231,8 +209,9 @@ impl Joined {
                     for b in held[from.input].iter().chain((from.input == k).then_some(&delta)) {
                         let (found, _) =
                             Self::keys(ctx, from, n, from.input, &(b.clone(), weights(b)?)).await?;
-                        let new = found.into_iter().flatten().filter(|key| probed[e][s].insert(*key));
-                        keys.extend(new.map(Some));
+                        keys.extend(
+                            found.into_iter().flatten().filter(|key| probed[e][s].insert(*key)).map(Some),
+                        );
                     }
                     let found = if keys.is_empty() { None } else { to.rows.probe(&keys).await? };
                     if let Some(fresh) = found.map(|f| fresh(&f, &mut seen[to.input])).transpose()?.flatten()
@@ -259,23 +238,19 @@ impl Joined {
         Ok(Some(out).filter(|b| b.num_rows() > 0))
     }
 
-    /// Input `k` has sent every row below `pos`: drops the rows of `_parent` joins that can match
-    /// nothing more.
     pub(crate) async fn advanced(&mut self, k: usize, pos: &Pos) -> Result<()> {
         for e in &mut self.edges {
             for s in 0..2 {
-                let (this, other) = (e.sides[s].family, e.sides[1 - s].family);
                 if e.sides[s].input != k {
                     continue;
                 }
+                let (this, other) = (e.sides[s].family, e.sides[1 - s].family);
                 let (rows, pos) = (&mut e.sides[1 - s].rows, pos.clone());
                 match (this, other) {
-                    // A child of P leaves once P has come.
                     (Some(true), Some(false)) => {
                         rows.retain(move |c| c.0.len() < 2 || Pos(c.0[..c.0.len() - 1].to_vec()) >= pos)
                             .await?
                     }
-                    // A parent at P leaves once every child below P has come.
                     (Some(false), Some(true)) => {
                         rows.retain(move |p| PosRange::children(p.clone()).hi.is_none_or(|hi| hi > pos))
                             .await?
@@ -291,26 +266,38 @@ impl Joined {
         self.linear.positions_of(k)
     }
 
+    pub(crate) fn id_join(&self, driving: usize, lookup: usize) -> Option<&str> {
+        let [edge] = self.edges.as_slice() else { return None };
+        if edge.kept.is_some() {
+            return None;
+        }
+        let (a, b) = (&edge.sides[0], &edge.sides[1]);
+        match ((a.input, a.col.as_deref()), (b.input, b.col.as_deref())) {
+            ((d, Some(col)), (l, Some("_id"))) | ((l, Some("_id")), (d, Some(col)))
+                if d == driving && l == lookup =>
+            {
+                Some(col)
+            }
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
-    /// Rows of input `k` held in memory.
     pub(crate) fn held(&self, k: usize) -> usize {
         self.edges.iter().flat_map(|e| &e.sides).filter(|s| s.input == k).map(|s| s.rows.held()).sum()
     }
 
     #[cfg(test)]
-    /// Rows the plan ran over at the last delta: the delta and the rows its joins found.
     pub(crate) fn bound(&self) -> usize {
         self.bound
     }
 
     #[cfg(test)]
-    /// Spilled runs of every side.
     pub(crate) fn runs(&self) -> usize {
         self.edges.iter().flat_map(|e| &e.sides).map(|s| s.rows.runs()).sum()
     }
 }
 
-/// `parts` (rows of one input) as one weighted chunk; `None` when there are none.
 fn stack(parts: &[RecordBatch]) -> Result<Option<(RecordBatch, Vec<i8>)>> {
     let Some(first) = parts.first() else { return Ok(None) };
     let rows = consolidate(&concat_batches(&first.schema(), parts)?)?;
@@ -318,7 +305,6 @@ fn stack(parts: &[RecordBatch]) -> Result<Option<(RecordBatch, Vec<i8>)>> {
     Ok(Some((rows, w)))
 }
 
-/// The rows of `rows` not in `seen` (by value, weight aside), which then holds them.
 fn fresh(rows: &RecordBatch, seen: &mut HashSet<Vec<u8>>) -> Result<Option<RecordBatch>> {
     let data: Vec<usize> =
         (0..rows.num_columns()).filter(|&i| rows.schema().field(i).name() != WEIGHT).collect();

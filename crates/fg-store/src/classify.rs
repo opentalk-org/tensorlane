@@ -145,14 +145,27 @@ pub fn view_reads(
 }
 
 /// Refuses a view of `graph` naming a column its inputs lack, before any op runs, planning with the
-/// computed columns pending; other planning errors are left to the view's run.
+/// computed columns pending; returns `(table, column)` pairs read by each planned view.
 pub async fn check_views(
     store: &crate::objstore::Store,
     catalog: &crate::catalog::Catalog,
     graph: &fg_logic::ir::GraphSpec,
     ids: &(dyn Fn(&str) -> Option<fg_model::ids::TableId> + Sync),
-) -> Result<()> {
+) -> Result<std::collections::BTreeMap<String, BTreeSet<(String, String)>>> {
     use fg_logic::ir::{Name, Node};
+    let views: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter_map(|n| match n {
+            (Name::View(v), Node::View { sql, params }) => {
+                Some((v.as_str(), sql.as_str(), params.as_str(), false))
+            }
+            _ => None,
+        })
+        .collect();
+    if views.is_empty() {
+        return Ok(Default::default());
+    }
     let pending = graph.nodes.iter().filter_map(|n| match n {
         (Name::Column { table, column }, Node::Column { op, .. }) => {
             Some((ids(table)?, column.clone(), op.op_key))
@@ -162,14 +175,9 @@ pub async fn check_views(
     let pending = crate::serve::Pending { columns: pending.collect(), views: vec![] };
     let session = crate::serve::Session { pending, ..Default::default() };
     let ctx = crate::sql::context_as(store, catalog, &session).await?;
-    let views = graph.nodes.iter().filter_map(|n| match n {
-        (Name::View(v), Node::View { sql, params }) => {
-            Some((v.as_str(), sql.as_str(), params.as_str(), false))
-        }
-        _ => None,
-    });
+    let mut cols = std::collections::BTreeMap::new();
     // A missing field refuses only when every table the view reads has columns already.
-    for (v, _, e) in stand_in(&ctx, Some(catalog), views.collect()).await? {
+    for (v, _, e) in stand_in(&ctx, Some(catalog), views, Some(&mut cols)).await? {
         let Some(Node::View { sql, params }) = graph.nodes.get(&Name::View(v.to_owned())) else { continue };
         let mut known = true;
         for t in view_reads(sql, &crate::sqltext::Params::from_json(params)?, &ctx)? {
@@ -185,7 +193,7 @@ pub async fn check_views(
             return Err(Error::Invalid(format!("view {v}: {e}")));
         }
     }
-    Ok(())
+    Ok(cols)
 }
 
 /// `plan` keeping its single input's `_pos`: a row-local unstored view reads in its input's order.
@@ -247,7 +255,7 @@ pub(crate) async fn plan_views(ctx: &SessionContext, catalog: &Catalog, rows: &[
     }
     let views =
         left.iter().map(|(n, sql, params, unstored)| (n.as_str(), sql.as_str(), params.as_str(), *unstored));
-    let failed = stand_in(ctx, Some(catalog), views.collect()).await?;
+    let failed = stand_in(ctx, Some(catalog), views.collect(), None).await?;
     failed.into_iter().find(|f| f.1).map_or(Ok(()), |(_, _, e)| Err(invalid(format!("sql: {e}"))))
 }
 
@@ -257,6 +265,7 @@ pub(crate) async fn stand_in<'a>(
     ctx: &SessionContext,
     catalog: Option<&Catalog>,
     mut left: Vec<(&'a str, &'a str, &'a str, bool)>,
+    mut cols: Option<&mut std::collections::BTreeMap<String, BTreeSet<(String, String)>>>,
 ) -> Result<Vec<(&'a str, bool, DataFusionError)>> {
     let mut was = vec![];
     loop {
@@ -277,6 +286,9 @@ pub(crate) async fn stand_in<'a>(
                     continue;
                 }
             };
+            if let Some(cols) = cols.as_deref_mut() {
+                cols.insert(name.to_owned(), scan_cols(ctx, &plan));
+            }
             let table = match unstored {
                 true => Arc::new(ViewTable::new(plan, Some(sql.to_owned()))),
                 false => empty(stored_fields(&plan))?,
@@ -290,6 +302,20 @@ pub(crate) async fn stand_in<'a>(
             return Ok(failed);
         }
     }
+}
+
+fn scan_cols(ctx: &SessionContext, plan: &LogicalPlan) -> BTreeSet<(String, String)> {
+    let plan = ctx.state().optimize(plan).unwrap_or_else(|_| plan.clone());
+    let mut cols = BTreeSet::new();
+    let _ = plan.apply(|n| {
+        if let LogicalPlan::TableScan(s) = n {
+            let (t, sc) = (s.table_name.table(), s.source.schema());
+            let idx = s.projection.clone().unwrap_or_else(|| (0..sc.fields().len()).collect());
+            cols.extend(idx.into_iter().map(|i| (t.to_owned(), sc.field(i).name().clone())));
+        }
+        Ok(lance::deps::datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    });
+    cols
 }
 
 /// Whether `sql` is a `Table.of(T)` view's, as the client generates it (K13).

@@ -1,38 +1,28 @@
-//! Blob packs and 1-RTT range reads (O-D3). A pack `blobs/p<id>.pack` is blobs back to back, then a
-//! key-map run of their hashes (`Span` payloads). Blobs up to 4 MiB share packs up to 32 MiB; a larger
-//! one is its own pack. A blob column stores hash and span (`at`), so a cold read is one ranged GET;
-//! `locate` probes for a hash alone. Reads go by 256 KiB disk-cached blocks, at least one ahead.
+//! Blob packs (`blobs/p<id>.pack`), streaming large-blob packs, 256 KiB cached reads, and read-ahead.
 
 use crate::keymap::{self, Run};
 use crate::lancefile::Decoded;
 use crate::objstore::Store;
-use arrow_array::Array;
-use arrow_array::RecordBatch;
-use arrow_array::cast::AsArray;
+use arrow_array::{Array, RecordBatch, cast::AsArray};
 use arrow_schema::DataType;
 use bytes::{Bytes, BytesMut};
 use fg_model::formats::{self, Span};
 use fg_model::ids::{FileId, Key};
 use fg_model::wire::PackFile;
 use fg_model::{Error, Result};
-use futures::FutureExt;
-use futures::future::try_join_all;
+use futures::{FutureExt, future::try_join_all};
 use object_store::path::Path;
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-/// Blobs larger than this get a pack of their own.
 pub const OWN_PACK: usize = 4 << 20;
-/// A shared pack holds at most this many bytes of blobs.
 pub const PACK: usize = 32 << 20;
-/// Reads fetch whole blocks of this size: the read-ahead.
 pub const BLOCK: u64 = 256 << 10;
 
 pub fn pack_path(id: FileId) -> Path {
     Path::from(format!("blobs/p{}.pack", id.0))
 }
 
-/// Packs blobs into `p<id>`.
 pub struct PackWriter {
     id: FileId,
     data: BytesMut,
@@ -43,9 +33,6 @@ impl PackWriter {
     pub fn new(id: FileId) -> Self {
         PackWriter { id, data: BytesMut::new(), entries: vec![] }
     }
-
-    /// Adds a blob (a known hash adds nothing); returns it when over 4 MiB in a non-empty pack, or past
-    /// the 32 MiB a shared pack holds, for another pack.
     pub fn push(&mut self, hash: Key, bytes: Bytes) -> Option<Bytes> {
         if self.entries.iter().any(|e| e.0 == hash) {
             return None;
@@ -59,17 +46,12 @@ impl PackWriter {
         self.data.extend_from_slice(&bytes);
         None
     }
-
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
-
     pub fn len(&self) -> usize {
         self.data.len()
     }
-
-    /// Writes the pack with its key-map run in the tail, and its blobs to the disk cache by block, so a
-    /// read in this process after its upload costs no GET.
     pub async fn finish(mut self, store: &Store) -> Result<PackFile> {
         self.entries.sort_by_key(|e| e.0);
         let run = formats::encode(&self.entries)?;
@@ -88,17 +70,71 @@ impl PackWriter {
     }
 }
 
-/// The key-map run of a committed pack.
+/// Streams one large blob (> `OWN_PACK`) into its own pack `p<id>` with bounded memory.
+pub struct StreamPack {
+    id: FileId,
+    hash: String,
+    key: Key,
+    sink: crate::objstore::Sink,
+    hasher: blake3::Hasher,
+    len: u64,
+    store: Store,
+    buf: BytesMut,
+    cached: u64,
+}
+
+impl StreamPack {
+    pub fn new(store: &Store, id: FileId, hash: String) -> Result<Self> {
+        let (key, sink) = (key(&hash)?, store.sink(pack_path(id)));
+        Ok(StreamPack {
+            id,
+            hash,
+            key,
+            sink,
+            hasher: blake3::Hasher::new(),
+            len: 0,
+            store: store.clone(),
+            buf: BytesMut::new(),
+            cached: 0,
+        })
+    }
+    pub async fn push(&mut self, bytes: Bytes) -> Result<()> {
+        self.hasher.update(&bytes);
+        self.len += bytes.len() as u64;
+        self.buf.extend_from_slice(&bytes);
+        let path = pack_path(self.id);
+        while self.buf.len() >= BLOCK as usize {
+            let chunk = self.buf.split_to(BLOCK as usize);
+            self.store.cache(&path, self.cached..self.cached + BLOCK, &chunk);
+            self.cached += BLOCK;
+        }
+        self.sink.write_bytes(bytes).await
+    }
+    pub async fn finish(mut self, store: &Store) -> Result<(PackFile, Span)> {
+        if self.hasher.finalize().to_hex().as_str() != self.hash {
+            return Err(Error::Invalid(format!("blob {} does not hash to its name", self.hash)));
+        }
+        let path = pack_path(self.id);
+        if !self.buf.is_empty() {
+            store.cache(&path, self.cached..self.cached + self.buf.len() as u64, &self.buf);
+        }
+        let span = Span { pack: self.id, off: 0, len: self.len };
+        let run = formats::encode(&[(self.key, span)])?;
+        self.sink.write(&run).await?;
+        let size = self.sink.finish().await?;
+        keymap::remember::<Span>(store, &path, self.len, &run)?;
+        Ok((PackFile { id: self.id, size, tail: self.len..size }, span))
+    }
+}
+
 pub fn run(pack: &PackFile) -> Run {
     Run { path: pack_path(pack.id), tail: pack.tail.clone() }
 }
 
-/// A blob's content hash: BLAKE3, 64 lowercase hex digits.
 pub fn hash(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
-/// The key of a blob hash (64 hex digits): its first 16 bytes.
 pub fn key(hash: &str) -> Result<Key> {
     let bad = || Error::Invalid(format!("blob hash {hash:?}"));
     let digit = |i: usize| u8::from_str_radix(hash.get(i..i + 2).ok_or_else(bad)?, 16).map_err(|_| bad());
@@ -106,12 +142,10 @@ pub fn key(hash: &str) -> Result<Key> {
     Ok(Key(bytes.try_into().expect("16 bytes")))
 }
 
-/// Where each blob is, by its key, among `runs` (newest first): one parallel probe.
 pub async fn locate(store: &Store, runs: &[Run], hashes: &[Key]) -> Result<Vec<Option<Span>>> {
     keymap::lookup::<Span>(store, runs, hashes).await
 }
 
-/// The bytes `range` of the blob at `span`, by cached 256 KiB blocks, missing runs in one GET each.
 pub async fn read(store: &Store, span: Span, range: Range<u64>) -> Result<Bytes> {
     let range = range.start.min(span.len)..range.end.min(span.len);
     if range.is_empty() {
@@ -158,7 +192,6 @@ pub async fn read(store: &Store, span: Span, range: Range<u64>) -> Result<Bytes>
     Ok(out.freeze().slice(lo..hi))
 }
 
-/// Whether values of type `t` can hold blob cells.
 pub fn holds_blobs(t: &DataType) -> bool {
     match t {
         DataType::Struct(f) => formats::is_blob(f) || f.iter().any(|f| holds_blobs(f.data_type())),
@@ -169,7 +202,6 @@ pub fn holds_blobs(t: &DataType) -> bool {
     }
 }
 
-/// The packs the blob cells in `a` point at, and the keys of those without a location.
 pub(crate) fn refs(a: &dyn Array, packs: &mut BTreeSet<FileId>, keys: &mut Vec<Key>) -> Result<()> {
     let mut bad = Ok(());
     cells(a, &mut |hash, span| match span {
@@ -179,12 +211,11 @@ pub(crate) fn refs(a: &dyn Array, packs: &mut BTreeSet<FileId>, keys: &mut Vec<K
     bad
 }
 
-/// Calls `f` with the hash and location of each blob cell in `a`.
 fn cells(a: &dyn Array, f: &mut dyn FnMut(&str, Option<Span>)) {
     match a.data_type() {
         DataType::Struct(t) if formats::is_blob(t) => {
-            let (hash, at) = (a.as_struct().column(0).as_string::<i32>(), a.as_struct().column(2));
-            let at = at.as_fixed_size_binary();
+            let (hash, at) =
+                (a.as_struct().column(0).as_string::<i32>(), a.as_struct().column(2).as_fixed_size_binary());
             for i in (0..a.len()).filter(|i| a.is_valid(*i)) {
                 let span =
                     at.is_valid(i).then(|| formats::blob_span(at.value(i).try_into().expect("16 bytes")));
@@ -200,12 +231,8 @@ fn cells(a: &dyn Array, f: &mut dyn FnMut(&str, Option<Span>)) {
     }
 }
 
-/// The most bytes of one blob `ahead` reads, and of all the blobs of one call.
 const AHEAD: (u64, u64) = (4 << 20, 64 << 20);
 
-/// Starts reading the located blobs of `rows` (first `AHEAD.0` bytes each, `AHEAD.1` in all), so a
-/// worker reading them in turn waits on these GETs; disk-cached blobs are left out. Same-pack blobs
-/// within one `BLOCK` share one range GET.
 pub fn ahead(store: &Store, rows: &RecordBatch) {
     let (mut spans, mut budget) = (vec![], AHEAD.1);
     rows.columns().iter().for_each(|c| cells(c, &mut |_, span| spans.extend(span)));
@@ -225,10 +252,8 @@ pub fn ahead(store: &Store, rows: &RecordBatch) {
         }
     }
     for (pack, range, members) in groups {
-        budget = match budget.checked_sub(range.end - range.start) {
-            Some(left) => left,
-            None => break,
-        };
+        let Some(left) = budget.checked_sub(range.end - range.start) else { break };
+        budget = left;
         let (s, path, base) = (store.clone(), pack_path(pack), range.start);
         let read = async move { s.fetch(&path, range).await.map_err(|e| e.to_string()) }.boxed().shared();
         tokio::spawn(read.clone());
@@ -246,7 +271,6 @@ fn ahead_key(span: Span) -> String {
     format!("{}@{}+{}", pack_path(span.pack), span.off, span.len)
 }
 
-/// How many blobs pack `p` holds: its key-map footer's count.
 pub(crate) async fn count(store: &Store, p: &PackFile) -> Result<u64> {
     Ok(keymap::footer::<Span>(store, &run(p), formats::PAGE as u64).await?.0.count)
 }

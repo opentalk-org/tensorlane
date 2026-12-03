@@ -1,13 +1,4 @@
-"""Client handles: a `Job` over a run's state, a `Result` over a query's batches, and an `Actor`
-(`p.actor`, contract/actors.md) whose calls go straight to the actor's node in order, each answered
-by a `Future`. Each method is one call into the native runtime.
-
-Actors: `stop()` waits for the replies of the calls sent. With `resume=`, calls answered after the last
-checkpoint reply would lose their effect, so `stop()` raises naming them and keeps the actor
-running: a `save`-like call and another `stop()` end it without losing anything. `idle=` is the
-same stop, made by the handle once no call came for that long, and skipped while calls would be
-lost; the next call starts the actor again from its log.
-"""
+"""Client handles: `Conn`, `Job`, `Result`, and shared validation/RPC helpers."""
 
 import atexit
 import functools
@@ -45,28 +36,22 @@ def _named_call(fn, *args, **kwargs):
             raise TypeError(f"{', '.join(noted)}: {e}") from None
         raise
     finally:
-        del fn  # a kept traceback (`pytest.raises`, a REPL's last error) must not keep the store open
+        del fn  # a kept traceback must not keep the store open
 
 
 @functools.cache
 def _close_at_exit(native) -> None:
-    """Stops the stores this process hosts (workers, sockets, temp entries) at interpreter exit,
-    whatever still names their projects then."""
     atexit.register(native.close_all)
 
 
 class Conn:
-    """A project's link to the native runtime and its worker listings: what its Tables, Jobs and
-    Actors hold. It holds none of them and no Project, so a Project goes as soon as nothing names
-    it, and closes this then (Tables and their columns name each other, so they wait for the
-    cycle collector; the runtime does not)."""
+    """Project link to the native runtime and worker defs (never references `Project`)."""
 
     def __init__(self, name: str, store: str | None, cluster: str | None):
-        self.name, self._store, self._cluster, self._workers = name, store, cluster, {}
+        self.name, self._store, self._cluster, self._workers, self._tables = name, store, cluster, {}, {}
 
     def close(self) -> None:
-        """Lets go of the runtime: a store this process hosts stops (workers, socket, temp entries)
-        unless another project holds it. A Table or Job used later opens it again."""
+        self._tables.clear()
         self.__dict__.pop("_rt", None)
 
     @functools.cached_property
@@ -83,7 +68,6 @@ class Conn:
         return _Named(native.Runtime(self.name, self._store))
 
     def _edit(self, kind: str, table, *args) -> None:
-        """`append(rows)`, `update(id, values)` or `delete(id)`, encoded here."""
         blobs = {}
         if kind == "append" and args[0]:
             self._rt.append(table.name, codec.encode_rows(args[0], blobs), paths(blobs))
@@ -93,7 +77,6 @@ class Conn:
             self._rt.delete(table.name, args[0])
 
     def _blob(self, hash: str, at: bytes | None, name: str | None = None) -> blob.Blob:
-        """A stored blob, read lazily through ranged fetches; a directory unpacks on first use."""
         cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
         fetch = lambda h, at, start, end: self._rt.blob_read(h, at, (start, end))
         return blob.Blob.at(os.path.join(cache, "fieldgraph"), hash, at, name, fetch)
@@ -102,12 +85,8 @@ class Conn:
         return codec.decode(batch, self._blob)
 
     def _lock(self, node) -> tuple[dict[str, str] | None, int]:
-        """The package versions of the worker that runs `node`'s op, when its `env` is a project
-        directory (its `uv.lock`, as the node builds it), else None (this environment); and the
-        largest `count` of the workers listing it, a stream's rank group size. The narrowest
-        listing wins (an op before an `fg.graph`), then the worker name."""
-        groups = {g.name.rpartition("#")[0] for g in node.groups}
-        listed = []
+        """Worker lock versions (for project-dir `env`) and rank count for `node`."""
+        groups, listed = {g.name.rpartition("#")[0] for g in node.groups}, []
         for name, w in self._workers.items():
             for e in w["ops"]:
                 graph = getattr(e, "_fg_graph", False)
@@ -120,7 +99,7 @@ class Conn:
             return None, ranks
         try:
             return walker.lock_versions(pathlib.Path(env) / "uv.lock"), ranks
-        except (OSError, ValueError):  # an env that does not build fails its job, naming the env
+        except (OSError, ValueError):
             return None, ranks
 
 
@@ -137,7 +116,6 @@ class Job:
         return self._final or self._ended(self._project._rt.job_status(self.id))
 
     def _ended(self, state: str) -> str:
-        """`state`, cached on this handle once terminal: a terminal job's summary prints once."""
         if state not in ("queued", "running"):
             self._final = state
         return state
@@ -166,16 +144,13 @@ class Job:
 
 
 def typed(**args: tuple) -> None:
-    """Raises a TypeError naming each argument whose value is not of its type: `arg=(value, type)`."""
     for k, (v, t) in args.items():
         if not isinstance(v, t):
             raise TypeError(f"{k} is {getattr(t, '__name__', t)}, not {type(v).__name__}")
 
 
 def sql_params(params: Any) -> Any:
-    """`params` through JSON (dates and other values become strings), refusing values with no exact
-    SQL literal: NaN, infinities and integers beyond 64 bits. The error names the parameter: `$n`
-    of a sequence, `:name` of a mapping."""
+    """Validates SQL params (no NaN/inf or >64-bit ints) and normalizes them through JSON."""
     if isinstance(params, Mapping):
         named = [(f":{k}", v) for k, v in params.items()]
     elif isinstance(params, str) or not isinstance(params, Iterable | None):
@@ -196,7 +171,7 @@ def sql_params(params: Any) -> Any:
 
 class Result:
     def __init__(self, open_reader: Callable[[], Iterable[pa.RecordBatch]], query: str = ""):
-        self._open, self._query = open_reader, query  # the query its errors name
+        self._open, self._query = open_reader, query
 
     def __iter__(self) -> Iterator[pa.RecordBatch]:
         return iter(self._open())
@@ -212,8 +187,6 @@ class Result:
 
 
 def worker_defs(workers: dict) -> list[dict]:
-    """Worker definitions as `Rpc::Run` and `Rpc::ActorOpen` take them: ops by name."""
-
     def entry(o) -> dict:
         if getattr(o, "_fg_graph", False):
             return {"op": o.__qualname__, "graph": o.__qualname__}

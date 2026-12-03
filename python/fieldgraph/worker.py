@@ -1,16 +1,11 @@
-"""The Python worker: `python -m fieldgraph.worker`, one call stream each over the native Link
-(messages and replies: contracts.md §2.7, crates/fg-model `wire.rs`).
-
-A plain row op's rows run natively (`_native.call_rows`); generators, streams and async ones here.
-A call's `tempfile` files go in its `TMPDIR` (a context variable, never the process environment).
-Calls write capture marks (`\\x1ffg <call key> start|end`) to fds 1, 2."""
+"""The Python worker (`python -m fieldgraph.worker`) over the native Link (contracts.md §2.7).
+Plain row ops run natively (`_native.call_rows`); calls isolate `tempfile` and mark fds 1, 2."""
 
 import asyncio
 import contextlib
 import contextvars
 import functools
 import importlib
-import importlib.abc
 import inspect
 import json
 import os
@@ -29,36 +24,27 @@ from fieldgraph.link import END, QUICK, SEEDS, SLOW, Inbox, Stream, native, seed
 
 _TMPDIR: contextvars.ContextVar[str | None] = contextvars.ContextVar("fg_tmpdir", default=None)
 _gettempdir = tempfile.gettempdir
-
-
-def _call_tempdir() -> str:
-    """The running call's TMPDIR (`tempfile` names files under it), else the process's."""
-    return _TMPDIR.get() or _gettempdir()
-
-
-tempfile.gettempdir = _call_tempdir
-tempfile.gettempdirb = lambda: os.fsencode(_call_tempdir())
+tempfile.gettempdir = lambda: _TMPDIR.get() or _gettempdir()
+tempfile.gettempdirb = lambda: os.fsencode(tempfile.gettempdir())
 _instances: dict[str, object] = {}
+_PLAIN = {type(None), bool, int, float, str, bytes, list, dict, tuple}
 
 
 def _error(e: BaseException) -> dict:
     t = type(e)
-    type_name = t.__qualname__ if t.__module__ == "builtins" else f"{t.__module__}.{t.__qualname__}"
+    name = t.__qualname__ if t.__module__ == "builtins" else f"{t.__module__}.{t.__qualname__}"
     try:
-        message = str(e)
+        msg = str(e)
     except Exception:  # noqa: BLE001 (any user __str__)
-        message = f"<{type_name}: str() failed; args {e.args!r}>"
-    tb = "".join(traceback.format_exception(e))
-    return {"Error": {"type_name": type_name, "message": message, "traceback": tb}}
+        msg = f"<{name}: str() failed; args {e.args!r}>"
+    return {"Error": {"type_name": name, "message": msg, "traceback": "".join(traceback.format_exception(e))}}
 
 
 def remote_error(type_name: str, message: str, traceback: str) -> BaseException:
-    """The exception a worker raised, rebuilt from its message when its type takes one, else a
-    RuntimeError with the recorded text."""
-    module, _, qualname = type_name.rpartition(".")
+    """Rebuilds a worker exception from its message when its type takes one, else a RuntimeError."""
+    mod, _, qual = type_name.rpartition(".")
     try:
-        cls = functools.reduce(getattr, qualname.split("."), importlib.import_module(module or "builtins"))
-        err = cls(message)
+        err = functools.reduce(getattr, qual.split("."), importlib.import_module(mod or "builtins"))(message)
     except Exception:  # noqa: BLE001 (the type may not take a message)
         err = None
     return err if isinstance(err, BaseException) else RuntimeError(f"{type_name}: {message}\n{traceback}")
@@ -67,26 +53,28 @@ def remote_error(type_name: str, message: str, traceback: str) -> BaseException:
 def _resume_type(o: Op):
     if o.resume is None:
         return None
-    hint = typing.get_type_hints(o.fn.__init__ if o.is_class else o.fn)[o.resume]
-    union = typing.get_origin(hint) in (typing.Union, types.UnionType)  # `T | None`: the state is a T
-    args = typing.get_args(hint) if union else (hint,)
+    fn = o.fn.__init__ if o.is_class else o.fn
+    ann = inspect.signature(fn).parameters[o.resume].annotation
+    if ann is inspect.Parameter.empty:
+        return None
+    if isinstance(ann, str):
+        ns = {**vars(typing), **(getattr(fn, "__globals__", None) or {})}
+        hint = eval(ann, ns)
+    else:
+        hint = ann
+    args = typing.get_args(hint) if typing.get_origin(hint) in (typing.Union, types.UnionType) else (hint,)
     return tuple(typing.get_origin(a) or a for a in args if a is not type(None))
 
 
-_PLAIN = {type(None), bool, int, float, str, bytes, list, dict, tuple}
-
-
 async def _invoke(fn, kwargs: dict, emit):
-    """Calls `fn`; each yield goes to `emit`. Returns its (or the generator's) return value."""
     out = fn(**kwargs)
-    return out if type(out) in _PLAIN else await _settle(out, emit)  # most values: nothing to await
+    return out if type(out) in _PLAIN else await _settle(out, emit)
 
 
 async def _settle(out, emit):
-    """`fn`'s result `out` awaited, or its yields sent to `emit`."""
     if inspect.isawaitable(out):
         out = await out
-    if emit is None:  # a batch call: its value, whatever it is
+    if emit is None:
         return out
     if inspect.isasyncgen(out):
         async for x in out:
@@ -101,78 +89,90 @@ async def _settle(out, emit):
     return out
 
 
-def _construct(o: Op, init: dict, seed: int):
+def _construct(o: Op, init: dict, seed: int, blob=None):
     seed_all(seed)
     if (state := init.pop("__fg_resume", None)) is not None:
-        init[o.resume] = state_value(state)
+        init[o.resume] = state_value(state, blob)
     return o.fn(**init)
 
 
-def _instance(inbox: Inbox, call: dict, o: Op):
-    key = call.get("instance") or call["op_key"]
-    if key not in _instances:
-        _instances[key] = _construct(o, dict(o.init or {}), call["seed"])
-    inst = _instances[key]
-    return getattr(inst, call["method"]) if call.get("method") else inst
-
-
-async def _call(inbox: Inbox, call: dict, args) -> None:
+async def _call(inbox: Inbox, call: dict, args) -> tuple | None:
     o = bind.load(call["entry"])
-    fn = _instance(inbox, call, o) if o.is_class else o.fn
+    if o.is_class:
+        k = call.get("instance") or call["op_key"]
+        inst = _instances.get(k)
+        if inst is None:
+            inst = _instances[k] = _construct(o, dict(o.init or {}), call["seed"], inbox.blob())
+        fn = getattr(inst, call["method"]) if call.get("method") else inst
+    else:
+        fn = o.fn
+    resume = _resume_type(o)
     seed_all(call["seed"])
-    columns, resume = inbox.columns(args), _resume_type(o)
-    states, seeds, _ = (columns.pop(k, None) for k in ("__fg_resume", "__fg_seed", "__fg_rank"))
     inbox.streams = list(call.get("streams", o.streams))
-    streams = {s: Stream(inbox, s) for s in inbox.streams}
-    finished = Finished(inbox, o.returns)
+    sync = threading.current_thread() is not threading.main_thread()  # `serve_stream` threads sync calls
     named = args.schema if args is not None else ()
     once = {f.name for f in named if b"fg.constant" in (f.metadata or {})}
-    if call.get("batch"):  # one call over the columns, seeded from the first row; constants once
+    non_const = {f.name for f in named} - {"__fg_seed", "__fg_rank"}
+    plain = sync and not (call.get("batch") or o.yields or inbox.streams) and args is not None
+    if plain and args.schema.get_field_index("__fg_resume") == -1 and not (non_const <= once):
+        finished, n, nb = Finished(inbox, o.returns), args.num_rows, args.nbytes
+        step = max(64, (1 << 20) // max(1, nb // n)) if n > 128 and nb > (2 << 20) else max(1, n)
+        for off in range(0, max(1, n), step):
+            cols = inbox.columns(args if step >= n else args.slice(off, min(step, n - off)))
+            seeds, _ = cols.pop("__fg_seed", None), cols.pop("__fg_rank", None)
+            if _rows(inbox, fn, cols, seeds, finished, off):
+                break
+        return None
+    columns = inbox.columns(args)
+    states, seeds, _ = (columns.pop(k, None) for k in ("__fg_resume", "__fg_seed", "__fg_rank"))
+    streams, finished = {s: Stream(inbox, s) for s in inbox.streams}, Finished(inbox, o.returns)
+    n = len(next(iter(columns.values()), [None]))
+    if call.get("batch"):
         kwargs = {k: v[0] if k in once else v for k, v in columns.items() if v}
         if states:
-            kwargs[o.resume] = [None if x is None else state_value(x) for x in states]
-        n = len(next(iter(columns.values()), [None]))
+            kwargs[o.resume] = [None if x is None else state_value(x, inbox.blob()) for x in states]
         finished.values = _batch_values(o, await _invoke(fn, kwargs, None), n)
     else:
-        sync = threading.current_thread() is not threading.main_thread()  # `serve_stream` threads sync calls
-        if sync and not (o.yields or streams or states or set(columns) <= once):
-            return _rows(inbox, fn, columns, seeds, finished)
-        names, n = list(columns), len(next(iter(columns.values()), [None]))
+        names = list(columns)
         values = zip(*columns.values(), strict=True) if columns else iter([()])
-        rows = (dict(zip(names, row, strict=True)) for row in values)  # one at a time
+        rows = (dict(zip(names, row, strict=True)) for row in values)
         if states:
-            rows = ({**r, o.resume: state_value(x)} if x is not None else r for r, x in zip(rows, states))
+            rows = (
+                {**r, o.resume: state_value(x, inbox.blob())} if x is not None else r
+                for r, x in zip(rows, states)
+            )
         finished.watch(n > 1 and not (o.yields or streams))
-        inbox.kept = {} if n > 1 else None  # a per-row call: each pass is the lease's rows
-        yields = Yields(inbox, resume, call["call_key"])
-        inbox.waiting = yields.flush  # a live input may not come for long: never hold yields
+        inbox.kept = {} if n > 1 else None
+        yields, gives = Yields(inbox, resume, call["call_key"]), Gives(inbox, n)
+        inbox.waiting = yields.flush
         if o.yields and not streams and n > 1:
             yields.watch()
-        gives = Gives(inbox, n)
         if n > 1 and not streams:
             gives.watch()
-        whole = o.yields or set(columns) <= once  # constants only: a value's or a stream's call (N→1)
+        whole = o.yields or set(columns) <= once  # constants only: value or stream call (N→1)
         try:
             for i, r in enumerate(rows):
-                if not gives.take(i):  # given up: the node calls it elsewhere
+                if not gives.take(i):
                     break
-                if seeds:  # a call of several rows seeds each as a call of its own
+                if seeds:
                     seed_all(seeds[i])
                 yields.row = i
                 if whole:
                     try:
                         value = await _invoke(fn, {**r, **streams}, yields)
-                    except BaseException:  # the parents before a failing one keep what they yielded
+                    except BaseException:
                         yields.stop.set(), yields.flush()
                         raise
-                    if streams and n == 1 or value is not None or not o.yields:  # a chain: its reads
+                    if streams and n == 1 or value is not None or not o.yields:
                         yields.flush()
+                        if n == 1 and not o.yields:
+                            return (i, value)
                         inbox.reply({"Return": {"row": i, "read": inbox.read()}}, {"value": [value]})
                     continue
-                try:  # a row that raises fails alone; an out-of-memory fails the call, which halves
-                    value, error = fn(**r, **streams), None  # a row reads each stream
+                try:
+                    value, error = fn(**r, **streams), None
                     value = value if type(value) in _PLAIN else await _settle(value, yields)
-                except Exception as e:  # the node retries the row alone
+                except Exception as e:
                     if n == 1 or isinstance(e, MemoryError):
                         finished.stop.set()
                         raise
@@ -181,95 +181,98 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
         finally:
             gives.stop.set()
         yields.stop.set(), yields.flush()
-    if not (o.yields or streams and set(columns) <= once):
-        finished.stop.set()
-        finished.send()
+    if not (o.yields or set(columns) <= once):
+        finished.stop.set(), finished.send()
+    return None
 
 
-def _positional(fn, names: list[str]) -> bool:
-    try:
-        params = list(inspect.signature(fn).parameters.values())
-    except (TypeError, ValueError):
-        return False
-    kinds = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    return len(names) <= len(params) and all(p.name == n and p.kind in kinds for p, n in zip(params, names))
+def _rows(inbox: Inbox, fn, columns: dict, seeds, finished: Finished, off: int = 0) -> bool:
+    """Plain row op call: loop, seeds, give-ups and replies run natively (`call_rows`)."""
+    names, handed = list(columns), [False]
 
+    def gave(k: int) -> None:
+        handed[0] = True
+        inbox.send({"Gave": off + k})
 
-def _rows(inbox: Inbox, fn, columns: dict, seeds, finished: Finished) -> None:
-    """A plain row op's call: the loop, seeds, give-ups and replies run natively (`call_rows`)."""
-    names = list(columns)
-    error, gave = lambda e: json.dumps(_error(e)["Error"]), lambda k: inbox.send({"Gave": k})
+    pos = False
+    with contextlib.suppress(TypeError, ValueError):
+        ps = list(inspect.signature(fn).parameters.values())
+        kinds = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        pos = len(names) <= len(ps) and all(p.name == n and p.kind in kinds for p, n in zip(ps, names))
+    error = lambda e: json.dumps(_error(e)["Error"])
     args = (names, list(columns.values()), seeds, SEEDS, error, finished.reply, gave, QUICK, SLOW)
-    _native.call_rows(fn, *args, _positional(fn, names))
+    _native.call_rows(fn, *args, pos)
+    return handed[0]
 
 
 def _batch_values(o: Op, values, rows: int):
-    """A batch op's reply: one value per row of its call."""
     gen = inspect.isgenerator(values) or inspect.isasyncgen(values)
     if gen or not hasattr(values, "__len__"):
         what = "a generator" if gen else type(values).__qualname__
-        raise TypeError(
-            f"batch op {o.name} returned {what} for {rows} rows; it returns a list of one value per row"
-        )
+        msg = f"batch op {o.name} returned {what} for {rows} rows; it returns a list of one value per row"
+        raise TypeError(msg)
     if len(values) != rows:
-        raise ValueError(
-            f"batch op {o.name} returned {len(values)} values for {rows} rows; it returns one per row"
-        )
+        msg = f"batch op {o.name} returned {len(values)} values for {rows} rows; it returns one per row"
+        raise ValueError(msg)
     return values
 
 
+def _send_stats(inbox: Inbox, start: float, gpu: float = 0.0, **extra) -> None:
+    inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": gpu, **extra}})
+
+
 async def _actor(inbox: Inbox, o: Op, inst, meta, body, call_key: str) -> None:
-    """Serves `ActorCall`s in order until the client ends the stream, each up to `retries`
-    attempts while it raises; the node sends the next calls meanwhile."""
+    """Serves `ActorCall`s in order until END, retrying each up to `o.retries` attempts."""
     resume = _resume_type(o)
     while meta is not None and meta != END:
-        if resume is None:  # a batch of calls; with `resume=` each call comes alone
-            await _actor_rows(inbox, o, getattr(inst, meta["ActorCall"]["method"]), body, call_key)
-            meta, body = inbox.take()
-            continue
-        for attempt in range(1, o.retries + 1):
-            start, replied = time.perf_counter(), False
-            try:
-                kwargs = (inbox.rows(body) or [{}])[0]
-                with _marked(call_key):
-                    value = await _invoke(getattr(inst, meta["ActorCall"]["method"]), kwargs, None)
-                inbox.reply({"Return": {"row": 0}}, {"value": [value]})
-                replied = True
-                if resume is not None and isinstance(value, resume):
-                    checkpoint(inbox, 0, value, call_key)
-            except Exception as e:  # noqa: BLE001 (a failed call answers with its error)
-                if attempt < o.retries and not replied:  # it runs again: this attempt ends with Stats alone
-                    inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": 0.0}})
-                    continue
-                inbox.send(_error(e))
-            else:  # each call's reply ends with Stats, so a checkpoint after it is seen at once
-                inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": 0.0}})
-            break
+        fn = getattr(inst, meta["ActorCall"]["method"])
+        if resume is None:
+            await _actor_rows(inbox, o, fn, body, call_key)
+        else:
+            for attempt in range(1, o.retries + 1):
+                start, replied = time.perf_counter(), False
+                try:
+                    kwargs = (inbox.rows(body) or [{}])[0]
+                    with _marked(call_key):
+                        value = await _invoke(fn, kwargs, None)
+                    inbox.reply({"Return": {"row": 0}}, {"value": [value]})
+                    replied = True
+                    if isinstance(value, resume):
+                        checkpoint(inbox, 0, value, call_key)
+                except Exception as e:  # noqa: BLE001 (a failed call answers with its error)
+                    if attempt < o.retries and not replied:
+                        _send_stats(inbox, start)
+                        continue
+                    inbox.send(_error(e))
+                else:
+                    _send_stats(inbox, start)
+                break
         meta, body = inbox.take()
 
 
 async def _actor_rows(inbox: Inbox, o: Op, fn, body, call_key: str) -> None:
-    """Runs a batch of calls of one method in order, each up to `retries` attempts while it raises;
-    one `Return` holds every row's value, or its error (`type_name` message traceback) where it raised."""
-    start, columns = time.perf_counter(), inbox.columns(body)
-    rows = zip(*columns.values(), strict=True) if columns else [()]  # a call without arguments
-    values, types, messages, tracebacks = [], [], [], []
+    start, cols, values, errors = time.perf_counter(), list(inbox.columns(body).values()), [], None
+    one = len(cols) == 1
+    items = cols[0] if one else (zip(*cols, strict=True) if cols else [()])
     with _marked(call_key):
-        for row in rows:
+        for i, row in enumerate(items):
             for attempt in range(1, o.retries + 1):
                 try:
-                    out = fn(*row)
+                    out = fn(row) if one else fn(*row)
                     if type(out) not in _PLAIN and inspect.isawaitable(out):
                         out = await out
-                    values.append(out), types.append(None), messages.append(None), tracebacks.append(None)
+                    values.append(out)
+                    if errors:
+                        errors[0].append(None), errors[1].append(None), errors[2].append(None)
                     break
                 except Exception as e:  # noqa: BLE001 (a raised call answers with its error)
                     if attempt == o.retries:
+                        errors = errors or ([None] * i, [None] * i, [None] * i)
                         t, m, tb = _error(e)["Error"].values()
-                        values.append(None), types.append(t), messages.append(m), tracebacks.append(tb)
-    raised = {"type_name": types, "message": messages, "traceback": tracebacks} if any(types) else {}
-    inbox.reply({"Return": {"row": 0}}, {"value": values, **raised})  # error columns only when one raised
-    inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": 0.0}})
+                        values.append(None), errors[0].append(t), errors[1].append(m), errors[2].append(tb)
+    raised = dict(zip(("type_name", "message", "traceback"), errors)) if errors else {}
+    inbox.reply({"Return": {"row": 0}}, {"value": values, **raised})
+    _send_stats(inbox, start)
 
 
 def _mark(call_key: str, event: str) -> None:
@@ -280,7 +283,6 @@ def _mark(call_key: str, event: str) -> None:
 
 @contextlib.contextmanager
 def _marked(call_key: str):
-    """Brackets the output written meanwhile as `call_key`'s (`fg.logs`)."""
     _mark(call_key, "start")
     try:
         yield
@@ -295,8 +297,8 @@ async def _serve(inbox: Inbox) -> None:
         init = meta["Init"]
         o = bind.load(init["entry"])
         args = (inbox.rows(body) or [dict(o.init or {})])[0]
-        with _marked(init["instance"]):  # its output is the op's, as a call's is
-            inst = _instances[init["instance"]] = _construct(o, args, init["seed"])
+        with _marked(init["instance"]):
+            inst = _instances[init["instance"]] = _construct(o, args, init["seed"], inbox.blob())
         meta, body = inbox.take()
     if isinstance(meta, dict) and "ActorCall" in meta:
         if inst is None:
@@ -305,38 +307,35 @@ async def _serve(inbox: Inbox) -> None:
     if not (isinstance(meta, dict) and "Call" in meta):
         return
     call = meta["Call"]
-    if call.get("tmpdir"):
-        _TMPDIR.set(call["tmpdir"])  # this call's context only: calls run concurrently
-        inbox.tmp = call["tmpdir"]
-    o = bind.load(call["entry"])
-    async with turn(call, o, inbox) as runs:
-        if not runs:
-            return
-        start, gpu = time.perf_counter(), tensor.gpu_clock()
-        with _marked(call["call_key"]):
-            await _call(inbox, call, body)
+    if td := call.get("tmpdir"):
+        _TMPDIR.set(td)
+        inbox.tmp = td
+    key, marked = call["call_key"], False
+    try:
+        o = bind.load(call["entry"])
+        async with turn(call, o, inbox) as runs:
+            if not runs:
+                return _mark(key, "end")
+            start, gpu, marked = time.perf_counter(), tensor.gpu_clock(), True
+            with _marked(key):
+                ret = await _call(inbox, call, body)
+            if ret is not None:
+                inbox.reply({"Return": {"row": ret[0], "read": inbox.read()}}, {"value": [ret[1]]})
+    except BaseException:
+        if not marked:
+            _mark(key, "end")
+        raise
     inbox.close()  # device refs are released before Stats, which comes last
-    stats = {"worker_s": time.perf_counter() - start, "gpu_seconds": gpu(), "blob_s": inbox.blob_s}
-    inbox.send({"Stats": stats})
-
-
-def _is_async(meta) -> bool:
-    if not (isinstance(meta, dict) and "Call" in meta):
-        return True
-    o = bind.load(meta["Call"]["entry"])
-    fn = getattr(o.fn, meta["Call"].get("method") or "__call__") if o.is_class else o.fn
-    return inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn)
+    _send_stats(inbox, start, gpu(), blob_s=inbox.blob_s)
 
 
 async def serve_stream(recv, send, send_file=None) -> None:
-    """Serves one call stream: `recv()` returns the next `(meta, batch)` (None once closed),
-    `send(meta, batch=None)` replies and `send_file(path, chunk)` puts a new blob. Sync user code runs on a thread, so its blocking stream reads hold up no other call."""
-    first = recv()
-    if first is None:
+    """Serves one call stream; sync user code runs on a thread so blocking reads don't stall async."""
+    if (first := recv()) is None:
         return
     head = next(iter(first[0].values())) if isinstance(first[0], dict) else {}
     if blob.use_bundle(head.get("bundle") if isinstance(head, dict) else None):
-        bind.load.cache_clear(), _instances.clear()  # a pooled worker's previous job's code
+        bind.load.cache_clear(), _instances.clear()
     pending = [first]
     inbox = Inbox(lambda: pending.pop() if pending else recv(), send, send_file)
 
@@ -346,38 +345,32 @@ async def serve_stream(recv, send, send_file=None) -> None:
             end = END
         except Exception as e:  # noqa: BLE001 (user errors cross as Error messages)
             end = _error(e)
-        inbox.close()
-        send(end)
+        inbox.close(), send(end)
 
-    try:
-        threaded = not _is_async(first[0])
-    except Exception:  # noqa: BLE001 (a load error is answered by run())
-        threaded = False
-    await (_on_thread(run()) if threaded else run())
+    threaded = False
+    if isinstance(first[0], dict) and "Call" in first[0]:
+        with contextlib.suppress(Exception):  # a load error is answered by run()
+            o = bind.load(first[0]["Call"]["entry"])
+            fn = getattr(o.fn, first[0]["Call"].get("method") or "__call__") if o.is_class else o.fn
+            threaded = not (inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn))
+    if not threaded:
+        return await run()
+    loop, done = asyncio.get_running_loop(), asyncio.get_running_loop().create_future()
 
-
-async def _on_thread(coro) -> None:
-    """Runs `coro` on a thread of its own: a `by=` call's up to 64 open bucket calls block in
-    their stream reads, and a pool would run out of threads and leave the next call waiting."""
-    loop = asyncio.get_running_loop()
-    done = loop.create_future()
-
-    def main() -> None:
+    def run_thread() -> None:
         try:
-            asyncio.run(coro)
+            asyncio.run(run())
         finally:
             loop.call_soon_threadsafe(done.set_result, None)
 
-    threading.Thread(target=main, daemon=True).start()
+    threading.Thread(target=run_thread, daemon=True).start()
     await done
 
 
 async def serve(accept) -> None:
-    """Serves call streams until `accept()` returns None; async calls run concurrently."""
     loop, tasks = asyncio.get_running_loop(), set()
     while (stream := await loop.run_in_executor(None, accept)) is not None:
-        task = asyncio.create_task(serve_stream(*stream))
-        tasks.add(task)
+        tasks.add(task := asyncio.create_task(serve_stream(*stream)))
         task.add_done_callback(tasks.discard)
     await asyncio.gather(*tasks)
 

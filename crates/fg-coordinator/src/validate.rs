@@ -1,8 +1,4 @@
-//! Round validation before any PUT. A column typed two ways, or an `_id` one job writes twice,
-//! fails the later part's job (never a fence or relet); the closure is recomputed without it.
-//! `_id`s hold no coordinator memory between rounds: each part's sorted hashes arrive as `Msg::Ids`
-//! and merge-join the round's parts and the committed runs after the oldest probed version
-//! (`keymap::lookup`). Another job's committed id is an upsert; one in this round defers the part.
+//! Round validation before any PUT: `_id` merge-join, type compatibility, widen/recast planning.
 
 use crate::intake::{Pending, StreamId, Taken};
 use arrow_array::cast::AsArray;
@@ -11,7 +7,7 @@ use arrow_schema::{DataType, Field, Schema};
 use fg_logic::commit::{self, Fail, Side, Verdict};
 use fg_model::formats::{Loc, Row};
 use fg_model::ids::{FileId, JobId, Key, Pos, RowAddr, TableId};
-use fg_model::record::File;
+use fg_model::record::{File, Query, Version};
 use fg_model::wire::{Ids as IdsMsg, Part};
 use fg_model::{Error, Result};
 use fg_store::keymap::{self, Run};
@@ -19,13 +15,9 @@ use fg_store::{catalog::Catalog, objstore::Store, tables};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Row ids with their stamps, borrowed or filtered.
 type Live<'a> = Cow<'a, [(Key, At)]>;
-
-/// Where an `_id` row is: its position (evidence; empty for a committed row) and its address.
 pub type At = (Pos, Row);
 
-/// The rows of a `Msg::Ids` body, sorted by hash.
 pub fn id_rows(msg: &IdsMsg) -> Result<Vec<(Key, At)>> {
     let b = &msg.body;
     let col = |n: &str| b.column_by_name(n).ok_or_else(|| Error::Invalid(format!("Ids without {n}")));
@@ -46,34 +38,28 @@ pub fn id_rows(msg: &IdsMsg) -> Result<Vec<(Key, At)>> {
     Ok(out)
 }
 
-/// What the `_id` join of one table's parts decides.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Ids {
-    /// Old rows that upserts replace.
     pub deletes: Vec<RowAddr>,
     pub failed: Vec<(JobId, String)>,
-    /// The parts, by index, that wait for the next round.
     pub defer: BTreeSet<usize>,
 }
 
-/// Joins a table's parts in stream and seq order with the committed rows they hit, per job. `own`,
-/// per part: the rows its restarted chains' kept links wrote.
 pub fn ids(committed: &[(JobId, &[(Key, At)])], parts: &[(JobId, &[(Key, At)])], own: &[&[Loc]]) -> Ids {
     let all = committed.iter().chain(parts);
-    let tagged: Vec<Vec<(Key, (usize, At))>> = all
+    let tagged: Vec<Vec<_>> = all
         .clone()
         .enumerate()
         .map(|(i, (_, ids))| ids.iter().map(|(k, at)| (*k, (i, at.clone()))).collect())
         .collect();
     let jobs: Vec<JobId> = all.map(|s| s.0).collect();
-    let sides: Vec<Side<_>> = tagged.iter().zip(&jobs).map(|(ids, job)| Side { job: *job, ids }).collect();
+    let sides: Vec<_> = tagged.iter().zip(&jobs).map(|(ids, job)| Side { job: *job, ids }).collect();
     let (mut out, n) = (Ids::default(), committed.len());
     let pos = |at: &(usize, At)| format!("{:?}", at.1.0.0);
     let ours = |old: &(usize, At), part: usize| {
         let has = |l: &Loc| l.file == old.1.1.file && (l.row..l.row + l.n).contains(&old.1.1.row);
         own.get(part).is_some_and(|locs| locs.iter().any(has))
     };
-    // Verdicts between committed rows were acted on in their own round.
     let parts_only = |v: &Verdict<(usize, At)>| match v {
         Verdict::Upsert { new: at, .. } | Verdict::Drop(at) => at.0 >= n,
         Verdict::Fail(Fail::Duplicate { second: at, .. }) => at.0 >= n,
@@ -103,19 +89,14 @@ pub fn ids(committed: &[(JobId, &[(Key, At)])], parts: &[(JobId, &[(Key, At)])],
     out
 }
 
-/// `ids` but the rows in `gone`.
 fn live<'a>(ids: &'a [(Key, At)], gone: &BTreeSet<(FileId, u32)>) -> Cow<'a, [(Key, At)]> {
     let left = |i: &&(Key, At)| !gone.contains(&(i.1.1.file, i.1.1.row));
     if gone.is_empty() { Cow::Borrowed(ids) } else { Cow::Owned(ids.iter().filter(left).cloned().collect()) }
 }
 
-/// Committed rows the taken parts' `_id`s hit, per table: one side per committing job.
 pub type Hits = BTreeMap<TableId, Vec<(JobId, Vec<(Key, At)>)>>;
 
-/// Looks the taken `_id`s up in each table's runs committed after its oldest probed version, and
-/// counts the version rows read.
 pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Loc>]) -> Result<(Hits, u64)> {
-    // A restarted chain's parts also hit its kept links' rows, though it probed past them.
     let owned: BTreeSet<FileId> = own.iter().flatten().map(|l| l.file).collect();
     let mut by_table: BTreeMap<TableId, (u64, Vec<Key>)> = BTreeMap::new();
     for ((_, t), ps) in taken {
@@ -134,7 +115,7 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Lo
         if newer.is_empty() {
             continue;
         }
-        let keys: Vec<_> = BTreeSet::from_iter(keys).into_iter().collect(); // sorted, once each
+        let keys: Vec<_> = BTreeSet::from_iter(keys).into_iter().collect();
         let run = |f: &&File| Run {
             path: tables::file_path(store, t, &format!("f{}", f.id.0)),
             tail: f.tail_start..f.tail_end,
@@ -142,19 +123,17 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Lo
         let runs: Vec<Run> = newer.iter().map(run).collect();
         let mut found = keymap::lookup::<Row>(store, &runs, &keys).await?;
         let version: BTreeMap<FileId, u64> = newer.iter().map(|f| (f.id, f.version)).collect();
-        let files = found.iter().flatten().map(|r| r.file).collect(); // `_id` runs name deleted rows too
-        let (del, at) =
-            (tables::deleted(store, catalog, t, &files).await?, |r: &Row| RowAddr::new(r.file, r.row));
-        found.iter_mut().for_each(|r| *r = r.take().filter(|r| !del(at(r))));
-        let hit: Vec<(Key, Row)> = keys.into_iter().zip(found).filter_map(|(k, r)| Some((k, r?))).collect();
-        // The versions of the hit rows only: reading all of a table's versions grows with its age.
+        let files = found.iter().flatten().map(|r| r.file).collect();
+        let del = tables::deleted(store, catalog, t, &files).await?;
+        found.iter_mut().for_each(|r| *r = r.take().filter(|r| !del(RowAddr::new(r.file, r.row))));
+        let hit: Vec<_> = keys.into_iter().zip(found).filter_map(|(k, r)| Some((k, r?))).collect();
         let versions: BTreeSet<u64> = hit.iter().filter_map(|(_, r)| version.get(&r.file).copied()).collect();
         let filter = format!("table_id = ? AND version IN (-1{})", ",?".repeat(versions.len()));
         let binds = std::iter::once(t.0.into()).chain(versions.iter().map(|v| (*v).into())).collect();
-        let q = fg_model::record::Query { filter: Some(filter), binds, ..Default::default() };
-        let rows = catalog.rows::<fg_model::record::Version>(q).await?;
+        let rows =
+            catalog.rows::<Version>(Query { filter: Some(filter), binds, ..Default::default() }).await?;
         read += rows.len() as u64;
-        let jobs: BTreeMap<u64, JobId> = rows.into_iter().filter_map(|v| Some((v.version, v.job?))).collect();
+        let jobs: BTreeMap<_, _> = rows.into_iter().filter_map(|v| Some((v.version, v.job?))).collect();
         let mut sides: BTreeMap<JobId, Vec<(Key, At)>> = BTreeMap::new();
         for (k, row) in hit {
             let job = version.get(&row.file).and_then(|v| jobs.get(v)).copied().unwrap_or(JobId(0));
@@ -165,26 +144,18 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Lo
     Ok((out, read))
 }
 
-/// A round's type verdict: failed jobs, parts that wait `(stream, index)`, columns to widen.
 type Types = (Vec<(JobId, String)>, Vec<(usize, usize)>, Widen, Vec<(usize, usize, Cast)>);
-
-/// The stored types of a part's narrower columns, as `DataFile.columns` holds them (`Refused::cast`).
 pub type Cast = Vec<(String, String)>;
-
-/// Parts refused for their writer to cast up: `(stream, seq, cast)`.
 pub type Recast = Vec<(usize, u64, Cast)>;
 
-/// The jobs failed by type validation, with the evidence; a `Null` (in `[]`) takes the other type.
-/// A fragment column wider than the stored one waits for its widen; wider than another part's of
-/// the round, for the next round. A part writes each column in one type (`Publisher::rows`).
 fn types<'a>(parts: &[(usize, usize, JobId, &'a Part)], stored: &Stored) -> Types {
     let (mut seen, mut failed, mut defer, mut widen, mut recast) =
         (BTreeMap::new(), vec![], vec![], vec![], vec![]);
     let wider = |h: Option<&DataType>, f: &Field| fit(f.name(), h, f.data_type()) == Fit::Widen;
-    let fragments =
+    let frags =
         |p: &'a Part| p.files.iter().flat_map(|f| &f.columns).filter_map(|(n, t)| value_type(n, t).ok());
     let mut low: BTreeMap<(TableId, String), Field> = BTreeMap::new();
-    for (key, f) in parts.iter().flat_map(|p| fragments(p.3).map(|f| ((p.3.table, f.name().clone()), f))) {
+    for (key, f) in parts.iter().flat_map(|p| frags(p.3).map(|f| ((p.3.table, f.name().clone()), f))) {
         let low = low.entry(key).or_insert(f.clone());
         if wider(Some(f.data_type()), low) {
             *low = f;
@@ -194,34 +165,31 @@ fn types<'a>(parts: &[(usize, usize, JobId, &'a Part)], stored: &Stored) -> Type
         let field = |f: &Field| stored.get(&p.table)?.field_with_name(f.name()).ok();
         let have = |f: &Field| field(f).map(|h| h.data_type());
         let of = |f: &Field| low.get(&(p.table, f.name().clone()));
-        // A part narrower than the stored column goes back to its writer, which casts it up.
         let narrow = |f: &Field| field(f).filter(|_| fit(f.name(), have(f), f.data_type()) == Fit::Up);
         let differ = |f: &Field| fit(f.name(), have(f), f.data_type()) == Fit::Refuse;
-        let why = fragments(p).find(differ).map(|f| {
-            format!("column {} is {}; the part writes {}", f.name(), have(&f).unwrap(), f.data_type())
-        });
-        if let Some(why) = why {
+        if let Some(f) = frags(p).find(differ) {
+            let why =
+                format!("column {} is {}; the part writes {}", f.name(), have(&f).unwrap(), f.data_type());
             failed.push((job, why));
             continue;
         }
         let cast = |h: &Field| Some((h.name().clone(), serde_json::to_string(h).ok()?));
-        let cast: Cast = fragments(p).filter_map(|f| narrow(&f).and_then(cast)).collect();
+        let cast: Cast = frags(p).filter_map(|f| narrow(&f).and_then(cast)).collect();
         if !cast.is_empty() {
             defer.push((s, i));
             recast.push((s, i, cast));
             continue;
         }
-        let late: Vec<Field> =
-            fragments(p).filter(|f| wider(have(f), f) || wider(of(f).map(|l| l.data_type()), f)).collect();
+        let late: Vec<_> =
+            frags(p).filter(|f| wider(have(f), f) || wider(of(f).map(|l| l.data_type()), f)).collect();
         widen.extend(late.iter().filter(|f| wider(have(f), f)).map(|f| (job, p.table, f.clone())));
         if !late.is_empty() {
             defer.push((s, i));
             continue;
         }
         let cells = p.cells.iter().map(|c| (&c.column, &c.value_type));
-        let columns = cells.chain(p.files.iter().flat_map(|f| f.columns.iter().map(|(n, t)| (n, t))));
-        let fields: Result<Vec<Field>> = columns.map(|(n, t)| value_type(n, t)).collect();
-        let schema = match fields {
+        let cols = cells.chain(p.files.iter().flat_map(|f| f.columns.iter().map(|(n, t)| (n, t))));
+        let schema = match cols.map(|(n, t)| value_type(n, t)).collect::<Result<Vec<_>>>() {
             Ok(f) => Schema::new(f),
             Err(e) => {
                 failed.push((job, e.to_string()));
@@ -229,7 +197,7 @@ fn types<'a>(parts: &[(usize, usize, JobId, &'a Part)], stored: &Stored) -> Type
             }
         };
         let files: BTreeSet<&String> = p.files.iter().flat_map(|f| f.columns.iter().map(|c| &c.0)).collect();
-        let before: &mut Schema = seen.entry(p.table).or_insert_with(Schema::empty);
+        let before = seen.entry(p.table).or_insert_with(Schema::empty);
         match fg_store::schema::merged(before, &schema, &files) {
             Ok(merged) => *before = merged,
             Err(why) => failed.push((job, why)),
@@ -238,7 +206,6 @@ fn types<'a>(parts: &[(usize, usize, JobId, &'a Part)], stored: &Stored) -> Type
     (failed, defer, widen, recast)
 }
 
-/// How column `name` of type `t` fits stored `have`: `As` is, cast `Up` (narrower), or `Widen` first.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Fit {
     As,
@@ -258,43 +225,31 @@ pub(crate) fn fit(name: &str, have: Option<&DataType>, t: &DataType) -> Fit {
     }
 }
 
-/// Column `name`'s type as `files.value_type` holds it: its Arrow field as JSON, metadata included.
 pub fn value_type(name: &str, t: &str) -> Result<Field> {
     let f: Field = serde_json::from_str(t).map_err(|e| Error::Corrupt(format!("column type {t}: {e}")))?;
     Ok(f.with_name(name))
 }
 
-/// The files a part writes.
 pub fn provides(p: &Part) -> impl Iterator<Item = FileId> + '_ {
-    let errors = p.errors.iter().map(|f| f.id);
-    p.cells.iter().map(|c| c.id).chain(p.files.iter().map(|f| f.id)).chain(errors)
+    p.cells.iter().map(|c| c.id).chain(p.files.iter().map(|f| f.id)).chain(p.errors.iter().map(|f| f.id))
 }
 
-/// The packs of `p` whose PUT landed.
 pub fn landed(p: &Part) -> impl Iterator<Item = FileId> + '_ {
     p.packs.iter().map(|f| f.id).filter(|f| !p.pending.contains(f))
 }
 
-/// What a round keeps of the parts it took.
 #[derive(Debug, Default)]
 pub struct Plan {
-    /// How many parts of each taken stream commit; the rest go back to the intake.
     pub keep: Vec<usize>,
     pub failed: Vec<(JobId, String)>,
     pub deletes: BTreeMap<TableId, Vec<RowAddr>>,
-    /// Stored columns widened after the commit (`compact::rewrite_all`), for parts that wait on them.
     pub widen: Widen,
-    /// Parts narrower than their stored columns, refused for their writer to cast up: `(stream, seq, cast)`.
     pub recast: Recast,
 }
 
-/// Stored columns a round widens: `(job, table, field)`.
 pub type Widen = Vec<(JobId, TableId, Field)>;
-
-/// The stored schemas of the tables a round writes fragments to.
 pub type Stored = BTreeMap<TableId, arrow_schema::SchemaRef>;
 
-/// The stored schemas of the tables with rows that `taken` writes fragments to.
 pub(crate) async fn stored(s: &crate::Shared, taken: &Taken) -> Result<Stored> {
     let mut out = Stored::new();
     for (id, ps) in taken {
@@ -308,8 +263,6 @@ pub(crate) async fn stored(s: &crate::Shared, taken: &Taken) -> Result<Stored> {
     Ok(out)
 }
 
-/// Validates the taken parts (`job` names each stream's job): their closure, recomputed without each
-/// failed job and each deferred part with its stream's rest. `own`: as in `ids`, per taken stream.
 pub fn plan(
     taken: &Taken,
     job: impl Fn(StreamId) -> JobId,
@@ -322,17 +275,10 @@ pub fn plan(
     let all: BTreeSet<FileId> =
         taken.iter().flat_map(|(_, ps)| ps.iter().flat_map(|p| provides(&p.part))).collect();
     loop {
-        let streams: Vec<Vec<commit::Part<FileId>>> = taken
-            .iter()
-            .zip(&limits)
-            .map(|((_, ps), n)| {
-                let part = |p: &Pending| commit::Part {
-                    deps: p.part.deps.clone(),
-                    provides: provides(&p.part).collect(),
-                };
-                ps[..*n].iter().map(part).collect()
-            })
-            .collect();
+        let part =
+            |p: &Pending| commit::Part { deps: p.part.deps.clone(), provides: provides(&p.part).collect() };
+        let streams: Vec<Vec<_>> =
+            taken.iter().zip(&limits).map(|((_, ps), n)| ps[..*n].iter().map(part).collect()).collect();
         let slices: Vec<&[commit::Part<FileId>]> = streams.iter().map(|s| &s[..]).collect();
         let keep = commit::closure(&slices, |d| !all.contains(d));
         let mut parts: BTreeMap<TableId, Vec<(usize, usize, JobId, &Pending)>> = BTreeMap::new();
@@ -354,15 +300,13 @@ pub fn plan(
             }
         }
         for (t, ps) in &parts {
-            // A row the parts void (a view's −1 row, a restarted call's open link; committed, or the
-            // in-flight round's on a chain) is gone before its rewrite.
             let voids = ps.iter().flat_map(|p| &p.3.part.voids);
-            let gone: BTreeSet<(FileId, u32)> = voids.flat_map(|(f, r)| r.iter().map(|r| (*f, *r))).collect();
+            let gone: BTreeSet<_> = voids.flat_map(|(f, r)| r.iter().map(|r| (*f, *r))).collect();
             let hit: Vec<(JobId, Live)> =
                 hits.get(t).into_iter().flatten().map(|(j, ids)| (*j, live(ids, &gone))).collect();
-            let committed: Vec<(JobId, &[(Key, At)])> = hit.iter().map(|(j, ids)| (*j, &ids[..])).collect();
+            let committed: Vec<_> = hit.iter().map(|(j, ids)| (*j, &ids[..])).collect();
             let live: Vec<Live> = ps.iter().map(|p| live(&p.3.ids, &gone)).collect();
-            let mine: Vec<(JobId, &[(Key, At)])> = ps.iter().zip(&live).map(|(p, l)| (p.2, &l[..])).collect();
+            let mine: Vec<_> = ps.iter().zip(&live).map(|(p, l)| (p.2, &l[..])).collect();
             let owns: Vec<&[Loc]> = ps.iter().map(|p| own.get(p.0).map_or(&[][..], |o| &o[..])).collect();
             let v = ids(&committed, &mine, &owns);
             fail.extend(v.failed);

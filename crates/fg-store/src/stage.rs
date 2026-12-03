@@ -1,7 +1,4 @@
-//! A commit round's manifests, staged: built over the heads the round before it leaves (`Bases`),
-//! written by plain PUT with no transaction file (`land`), then made visible in one catalog
-//! transaction (`record`). `commit::commit_with` runs the three in turn; a pipelined round
-//! (fg-coordinator `pipeline`) builds on the round before it while that one lands.
+//! Staged commit-round manifests (`Bases`), plain PUT (`land`), catalog commit (`record`), deferred PUTs, and outage retry.
 
 use crate::Ctx;
 use crate::catalog::{Catalog, RoundRecord};
@@ -10,43 +7,36 @@ use crate::objstore::Store;
 use crate::reconcile::CatalogEdit;
 use crate::tables::FileKind;
 use fg_model::config::Backoff;
-use fg_model::ids::{FileId, TableId};
+use fg_model::ids::{FileId, JobId, TableId};
 use fg_model::record::{File, Head};
 use fg_model::{Error, Result};
 use futures::future::try_join_all;
+use lance::dataset::transaction::Transaction;
 use lance::table::format::Manifest;
 use lance_table::io::commit::{CommitError, CommitHandler, ManifestNamingScheme};
 use object_store::path::Path;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
-/// What a round builds a table's version on instead of its catalog head: the head the round before
-/// it leaves (`Staged::bases`), whose manifest may not have landed yet.
 #[derive(Clone, Debug)]
 pub struct Base {
     pub head: Head,
     pub manifest: Arc<Manifest>,
-    /// The table's live files at `head`.
     pub files: Vec<File>,
 }
 
 pub type Bases = BTreeMap<TableId, Base>;
 
-/// A round built and not yet visible: `land` writes its manifests, then `record` moves every head
-/// in one catalog transaction.
 pub struct Staged {
     record: RoundRecord,
     tables: Vec<Table>,
     written: Vec<(TableId, Arc<Manifest>)>,
 }
 
-/// A changed table of a staged round: the manifest it built on, then its widened one and its own
-/// (built, not yet written).
 type Table = (TableId, Option<Arc<Manifest>>, [Option<Built>; 2]);
 
 impl Staged {
-    /// The heads this round leaves, for the next round to build on before this one lands; `before`
-    /// are the bases this round built on.
     pub async fn bases(&self, catalog: &Catalog, before: &Bases) -> Result<Bases> {
         let mut out = Bases::new();
         let new = &self.record.advances[self.record.advances.len() - self.tables.len()..];
@@ -60,39 +50,56 @@ impl Staged {
                 (None, Some(v)) => catalog.files(*t, v).await?,
                 (None, None) => vec![],
             };
-            let gone: std::collections::BTreeSet<FileId> =
+            let gone: BTreeSet<FileId> =
                 self.record.retired.iter().filter(|r| r.0 == *t).map(|r| r.1).collect();
-            let live = files.into_iter().filter(|f| !gone.contains(&f.id) && !gone.contains(&f.fragment));
-            let files = live.chain(a.files.iter().cloned()).collect();
-            let head = Head { table_id: *t, version: a.to, lance: manifest.version };
-            out.insert(*t, Base { head, manifest, files });
+            let files = files
+                .into_iter()
+                .filter(|f| !gone.contains(&f.id) && !gone.contains(&f.fragment))
+                .chain(a.files.iter().cloned())
+                .collect();
+            out.insert(
+                *t,
+                Base { head: Head { table_id: *t, version: a.to, lance: manifest.version }, manifest, files },
+            );
         }
         Ok(out)
     }
 
-    /// Writes the round's manifests, in parallel; a retry overwrites those that landed.
     pub async fn land(&mut self, store: &Store) -> Result<()> {
         let built = self
             .tables
             .iter()
             .flat_map(|(t, _, b)| b.iter().enumerate().filter_map(|(i, b)| Some((*t, i, b.clone()?))));
         let write = |(t, i, b): (TableId, usize, Built)| async move {
-            let m = crate::stage::write_manifest(store, &Path::from(store.table_path(t)), b).await?;
+            let m = write_manifest(store, &Path::from(store.table_path(t)), b).await?;
             Ok::<_, Error>((i == 1).then(|| (t, Arc::new(m))))
         };
         self.written = try_join_all(built.map(write)).await?.into_iter().flatten().collect();
         Ok(())
     }
 
-    /// Moves every head the round advances in one catalog transaction, once `land` wrote them.
     pub async fn record(self, store: &Store, catalog: &Catalog) -> Result<()> {
         catalog.commit(&self.record).await?;
         self.written.into_iter().for_each(|(t, m)| store.committed(t, m));
+        let mut id_runs = store.id_runs.lock().unwrap();
+        for a in &self.record.advances {
+            let retired = self.record.retired.iter().any(|r| r.0 == a.table);
+            match id_runs.get_mut(&a.table) {
+                Some((v, runs)) if !retired && a.from == Some(*v) => {
+                    let rs = Arc::make_mut(runs);
+                    for f in a.files.iter().filter(|f| f.id == f.fragment && f.tail_end > f.tail_start) {
+                        let path = crate::tables::file_path(store, a.table, &format!("f{}", f.id.0));
+                        rs.push(crate::keymap::Run { path, tail: f.tail_start..f.tail_end });
+                    }
+                    *v = a.to;
+                }
+                _ => drop(id_runs.remove(&a.table)),
+            }
+        }
         Ok(())
     }
 }
 
-/// `commit_with` up to its manifests, built over `bases` (else the catalog heads), not written.
 pub async fn stage(
     store: &Store,
     catalog: &Catalog,
@@ -105,17 +112,14 @@ pub async fn stage(
         async |t: TableId| Ok::<_, Error>(bases.contains_key(&t) || catalog.head_row(t).await?.is_some());
     let retired =
         |t: TableId| record.retired.iter().filter(move |r| r.0 == t).map(|r| r.1).collect::<Vec<_>>();
-    // A table the round only edits in the catalog gets a metadata-only version, once it has data.
     let mut round = round.to_vec();
-    for t in record.edits.iter().map(|e| e.0).collect::<std::collections::BTreeSet<_>>() {
+    for t in record.edits.iter().map(|e| e.0).collect::<BTreeSet<_>>() {
         if !round.iter().any(|c| c.table == t) && has_head(t).await? {
             round.push(Change { table: t, files: vec![], deletes: vec![], job: None });
         }
     }
-    // The edits of a table the round changes only by cell runs ride a manifest the round writes
-    // anyway (O-D1), so that table keeps its Lance version.
     let data = |c: &Change| c.files.iter().any(|f| f.kind == FileKind::Fragment) || !c.deletes.is_empty();
-    let mut fresh = std::collections::BTreeSet::new();
+    let mut fresh = BTreeSet::new();
     for c in &round {
         if !has_head(c.table).await? {
             fresh.insert(c.table);
@@ -134,11 +138,11 @@ pub async fn stage(
     };
     let writes = |c: &Change| data(c) || fresh.contains(&c.table) || !edits(c.table).is_empty();
     let tags = |c: &Change| Some((record.round, c.job, round.iter().filter(|c| writes(c)).count()));
-    let base = |t: TableId| bases.get(&t);
-    let steps = round
-        .iter()
-        .map(|c| step(store, catalog, c, retired(c.table), (tags(c), edits(c.table)), base(c.table)));
-    let steps = try_join_all(steps).await?;
+    let steps =
+        try_join_all(round.iter().map(|c| {
+            step(store, catalog, c, retired(c.table), (tags(c), edits(c.table)), bases.get(&c.table))
+        }))
+        .await?;
     let mut staged = Staged { record, tables: vec![], written: vec![] };
     for (advance, old, built, gone) in steps {
         for b in built.iter().flatten().filter(|b| crate::gc::names_deletion_files(&b.0)) {
@@ -151,33 +155,25 @@ pub async fn stage(
     Ok(staged)
 }
 
-/// The `fg.round`, `fg.job` and `fg.tables` keys of a manifest (snapshot reconcile reads them):
-/// the round, its job and how many tables it wrote manifests for. `None` drops them. The round's
-/// catalog edits of the table, and of the tables it changes only by cell runs (`edits`, each with
-/// its table), go in `fg.catalog`, so reconcile can replay them.
-pub(crate) type Tags = Option<(u64, Option<fg_model::ids::JobId>, usize)>;
+pub(crate) type Tags = Option<(u64, Option<JobId>, usize)>;
+pub(crate) type Built = (Manifest, Vec<lance_table::format::IndexMetadata>);
 
-/// Writes the manifest of `tx` over `current` by plain PUT, with no transaction file.
 pub(crate) async fn put_manifest(
     store: &Store,
     base: &Path,
-    tx: lance::dataset::transaction::Transaction,
+    tx: Transaction,
     current: Option<&Manifest>,
     tags: Tags,
-    edits: &[(TableId, crate::reconcile::CatalogEdit)],
+    edits: &[(TableId, CatalogEdit)],
 ) -> Result<Manifest> {
     write_manifest(store, base, build_manifest(tx, current, tags, edits)?).await
 }
 
-/// A manifest built and not yet written, with its indices.
-pub(crate) type Built = (Manifest, Vec<lance_table::format::IndexMetadata>);
-
-/// The manifest of `tx` over `current`, tagged (`put_manifest`), not yet written.
 pub(crate) fn build_manifest(
-    tx: lance::dataset::transaction::Transaction,
+    tx: Transaction,
     current: Option<&Manifest>,
     tags: Tags,
-    edits: &[(TableId, crate::reconcile::CatalogEdit)],
+    edits: &[(TableId, CatalogEdit)],
 ) -> Result<Built> {
     let config = lance::table::format::ManifestBuildConfig::new().with_disable_transaction_file(true);
     let ids: Vec<u64> = match &tx.operation {
@@ -188,9 +184,7 @@ pub(crate) fn build_manifest(
     };
     let (mut manifest, indices) = tx.build_manifest(current, vec![], "", &config).ctx("manifest")?;
     if !ids.is_empty() {
-        // An overwrite renumbers its fragments; a first version keeps the ids we assigned.
-        let fragments = Arc::make_mut(&mut manifest.fragments);
-        fragments.iter_mut().zip(ids).for_each(|(f, id)| f.id = id);
+        Arc::make_mut(&mut manifest.fragments).iter_mut().zip(ids).for_each(|(f, id)| f.id = id);
         manifest.update_max_fragment_id();
     }
     let meta = &mut manifest.table_metadata;
@@ -207,20 +201,17 @@ pub(crate) fn build_manifest(
 }
 
 tokio::task_local! {
-    /// The PUTs a `deferring` edit started that its round has not awaited yet (`landed`).
     static DEFERRED: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<Result<()>>>>>;
 }
 
-/// Runs the edit `f` with its files within 1 MiB PUT in the background (16 at most) and held for
-/// reads: its round awaits them beside its manifests (`landed`), as requests.md D11 allows.
 pub async fn deferring<F: Future>(f: F) -> F::Output {
     DEFERRED.scope(Arc::default(), f).await
 }
 
-/// Inside `deferring`, starts the PUT of `bytes` to `path`; `false` outside one or for a larger file.
 pub(crate) async fn defer(store: &Store, path: &Path, bytes: &bytes::Bytes) -> Result<bool> {
-    let puts = DEFERRED.try_with(Arc::clone).ok().filter(|_| bytes.len() <= 1 << 20);
-    let Some(puts) = puts else { return Ok(false) };
+    let Some(puts) = DEFERRED.try_with(Arc::clone).ok().filter(|_| bytes.len() <= 1 << 20) else {
+        return Ok(false);
+    };
     let oldest = {
         let mut puts = puts.lock().unwrap();
         (puts.len() >= 16).then(|| puts.remove(0))
@@ -235,32 +226,23 @@ pub(crate) async fn defer(store: &Store, path: &Path, bytes: &bytes::Bytes) -> R
     Ok(true)
 }
 
-/// Waits for the PUTs the current `deferring` edit started; none outside one.
 pub async fn landed() -> Result<()> {
     let puts = DEFERRED.try_with(|p| std::mem::take(&mut *p.lock().unwrap())).unwrap_or_default();
-    let done = try_join_all(puts).await.map_err(|e| Error::Failed(format!("upload: {e}")))?;
-    done.into_iter().collect()
+    try_join_all(puts).await.map_err(|e| Error::Failed(format!("upload: {e}")))?.into_iter().collect()
 }
 
-/// How long a store write waits out an unavailable store, from its first attempt, its client's
-/// own retries included, plus at most one attempt (`ATTEMPT`) in flight (docs/contract/errors.md).
-/// A round holds the commit pipeline, so it fails after this rather than hold every later round.
 pub const OUTAGE: Backoff = Backoff {
-    first: std::time::Duration::from_millis(100),
-    cap: std::time::Duration::from_secs(5),
-    deadline: std::time::Duration::from_secs(15),
+    first: Duration::from_millis(100),
+    cap: Duration::from_secs(5),
+    deadline: Duration::from_secs(15),
 };
+const ATTEMPT: Duration = Duration::from_secs(5);
 
-/// The longest one attempt of a write runs: a request that hangs is cut here.
-const ATTEMPT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Runs `f` until it succeeds, fails for good, or the schedule's deadline passes.
-pub(crate) async fn retry<T, F>(b: &Backoff, mut f: impl FnMut() -> F) -> Result<T>
-where
-    F: Future<Output = Result<T>>,
-{
-    let start = tokio::time::Instant::now();
-    let mut n = 0;
+pub(crate) async fn retry<T, F: Future<Output = Result<T>>>(
+    b: &Backoff,
+    mut f: impl FnMut() -> F,
+) -> Result<T> {
+    let (start, mut n) = (tokio::time::Instant::now(), 0);
     loop {
         match f().await {
             Err(Error::Transient(e)) => match b.wait(n, start.elapsed()) {
@@ -274,13 +256,10 @@ where
 }
 
 impl Store {
-    /// Runs the write `f` through an outage, within `OUTAGE` and one `ATTEMPT`. One that outlasts
-    /// it marks the store lost: while lost, a write gets one attempt, so the writes after it (a
-    /// failed job's records) fail at once rather than wait out an outage each; one that lands ends it.
     pub(crate) async fn outage<T, F: Future<Output = Result<T>>>(&self, f: impl FnMut() -> F) -> Result<T> {
         use std::sync::atomic::Ordering::Relaxed;
         let (b, within) = match self.lost.load(Relaxed) {
-            true => (Backoff { deadline: std::time::Duration::ZERO, ..OUTAGE }, ATTEMPT),
+            true => (Backoff { deadline: Duration::ZERO, ..OUTAGE }, ATTEMPT),
             false => (OUTAGE, OUTAGE.deadline + ATTEMPT),
         };
         let silent = Error::Transient(format!("the store answered nothing within {within:?}"));
@@ -294,9 +273,6 @@ impl Store {
     }
 }
 
-/// An S3 store whose client retries a request for about a second and waits 2 s for a connection:
-/// `OUTAGE` bounds the whole write, so the client's own schedule (up to 3 minutes) never runs on
-/// top of it. The request timeout stays 30 s, as a 16 MiB part may need it.
 pub(crate) fn s3(
     url: &url::Url,
     options: impl Iterator<Item = (String, String)>,
@@ -308,7 +284,7 @@ pub(crate) fn s3(
     };
     let config = object_store::RetryConfig {
         max_retries: 3,
-        retry_timeout: std::time::Duration::from_secs(1),
+        retry_timeout: Duration::from_secs(1),
         ..Default::default()
     };
     let options = std::iter::once(("connect_timeout".to_owned(), "2s".to_owned())).chain(options);
@@ -316,7 +292,6 @@ pub(crate) fn s3(
     Ok(Box::new(s3.build().map_err(crate::objstore::store_error)?))
 }
 
-/// Writes a built manifest by plain PUT, retried through store outages; a retry overwrites it.
 pub(crate) async fn write_manifest(store: &Store, base: &Path, built: Built) -> Result<Manifest> {
     let put = async || {
         let (mut manifest, indices) = built.clone();
@@ -338,13 +313,12 @@ pub(crate) async fn write_manifest(store: &Store, base: &Path, built: Built) -> 
         }
     };
     let gave_up = |e| match e {
-        Error::Transient(e) => Error::Failed(e), // the outage outlasted `OUTAGE`: the round fails for good
+        Error::Transient(e) => Error::Failed(e),
         e => e,
     };
     store.outage(put).await.map_err(gave_up)
 }
 
-/// Whether `e` comes from a store that was unavailable (`objstore::store_error`'s transient kind).
 fn unavailable(e: &(dyn std::error::Error + 'static)) -> bool {
     let mut at = Some(e);
     while let Some(e) = at {

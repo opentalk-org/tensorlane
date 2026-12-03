@@ -1,13 +1,9 @@
-//! Jobs: submitting a planned graph (`facts::plan`) as leases, the job state machine, and the
-//! in-memory states that `wait` reads. A refusal is a typed `PlanError`: no job row exists for it.
-//! States: queued → running → succeeded, partial, failed or cancelled; terminal states never
-//! change. An op whose every row failed fails the job; some failed rows make it partial. A job
-//! record that cannot be stored fails the job, and `wait` reports why.
+//! Jobs: submitting planned graphs as leases, the job state machine, and in-memory states for `wait`.
 
-use crate::{Run, Shared, blocks::IdGrant, facts};
+use crate::{Run, Shared, blocks::IdGrant, edges, facts, options, system};
 use fg_logic::ir::{LeaseIr, Name, Node};
 use fg_logic::refuse::PlanError;
-use fg_model::ids::{JobId, Key, TableId};
+use fg_model::ids::{GenId, JobId, Key, TableId};
 use fg_model::record::{Args, Job, JobState, Recipe, Time};
 use fg_model::rpc::Submit;
 use fg_model::wire::{Lease, Work};
@@ -17,14 +13,12 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tokio::sync::watch;
 
-/// Terminal states kept in memory for `wait`; older ones are read from the catalog.
 const KEPT: usize = 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ControlError {
     #[error(transparent)]
     Plan(#[from] PlanError),
-    /// Another running job defines the column `table.column` with other code.
     #[error("{column} is defined differently by running job {job}")]
     RecipeConflict { column: String, job: JobId },
     #[error(transparent)]
@@ -34,9 +28,7 @@ pub enum ControlError {
 #[derive(Debug)]
 pub enum Event {
     Start,
-    /// The job's leases ended; the rows done and failed of each op.
     End(Vec<Count>),
-    /// Why, and the op whose lease failed when the lease runs one.
     Fail(String, Option<String>),
     Cancel,
 }
@@ -44,16 +36,15 @@ pub enum Event {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Count {
     pub done: u64,
-    pub cached: u64, // cells whose value is a hit: an entry referring to another run's
+    pub cached: u64,
     pub failed: u64,
-    /// The rows the op has to read, known at submit (its table's rows at the head it reads).
     pub total: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Status {
     pub state: JobState,
-    pub reason: Option<String>, // why a job failed outside its rows
+    pub reason: Option<String>,
 }
 
 pub fn terminal(s: JobState) -> bool {
@@ -65,7 +56,9 @@ pub fn next(state: JobState, event: &Event) -> JobState {
     match (state, event) {
         (s, _) if terminal(s) => s,
         (Queued, Event::Start) => Running,
-        (Running, Event::End(ops)) if ops.iter().any(|c| c.failed > 0 && c.done == 0) => Failed,
+        (Running, Event::End(ops)) if ops.iter().any(|c| c.failed > 0 && c.done == 0 && c.cached == 0) => {
+            Failed
+        }
         (Running, Event::End(ops)) if ops.iter().any(|c| c.failed > 0) => Partial,
         (Running, Event::End(_)) => Succeeded,
         (_, Event::Fail(..)) => Failed,
@@ -86,8 +79,8 @@ struct Inner {
 
 impl Jobs {
     pub fn begin(&self, job: JobId) {
-        let status = Status { state: JobState::Running, reason: None };
-        self.0.lock().unwrap().states.entry(job).or_insert_with(|| watch::channel(status).0); // once
+        let s = Status { state: JobState::Running, reason: None };
+        self.0.lock().unwrap().states.entry(job).or_insert_with(|| watch::channel(s).0);
     }
 
     /// Ends `job` in `state` (failed for `reason`) once `stored` says its record was stored.
@@ -101,8 +94,8 @@ impl Jobs {
         let status = match stored {
             Ok(()) => Status { state, reason },
             Err(e) => {
-                let stored = format!("the job record could not be stored: {e}");
-                let reason = Some(reason.map_or(stored.clone(), |r| format!("{r}; {stored}")));
+                let msg = format!("the job record could not be stored: {e}");
+                let reason = Some(reason.map_or(msg.clone(), |r| format!("{r}; {msg}")));
                 Status { state: JobState::Failed, reason }
             }
         };
@@ -121,22 +114,18 @@ impl Jobs {
         self.0.lock().unwrap().states.get(&job).map(|tx| tx.borrow().state)
     }
 
-    /// The terminal status of `job`, once it ends; `None` when this coordinator does not hold it.
     pub async fn wait(&self, job: JobId) -> Option<Status> {
         let mut rx = self.0.lock().unwrap().states.get(&job)?.subscribe();
-        let status = rx.wait_for(|s| terminal(s.state)).await.ok()?;
-        Some(status.clone())
+        Some(rx.wait_for(|s| terminal(s.state)).await.ok()?.clone())
     }
 
-    /// The status of `job` now; `None` when this coordinator does not hold it.
     pub fn status(&self, job: JobId) -> Option<Status> {
         self.0.lock().unwrap().states.get(&job).map(|tx| tx.borrow().clone())
     }
 }
 
 pub fn now() -> Time {
-    let d = SystemTime::UNIX_EPOCH.elapsed().expect("clock after 1970");
-    Time(d.as_micros() as i64)
+    Time(SystemTime::UNIX_EPOCH.elapsed().expect("clock after 1970").as_micros() as i64)
 }
 
 /// An output table of a job: the nodes writing it and the recipes they define.
@@ -144,12 +133,10 @@ pub(crate) struct Target {
     pub(crate) table: String,
     pub(crate) t: TableId,
     pub(crate) names: Vec<Name>,
-    pub(crate) recipes: Vec<(String, Key, Key, Args)>, // column, op key, recipe key, args
-    /// The other members of its loop component: their tables and recipes, their names in `names`.
+    pub(crate) recipes: Vec<(String, Key, Key, Args)>,
     pub(crate) also: Vec<Target>,
 }
 
-/// A target's table and what it runs: two targets may share a table (`edges::later`).
 pub(crate) type TargetKey = (String, Vec<Name>);
 
 impl Target {
@@ -159,14 +146,13 @@ impl Target {
 }
 
 impl Shared {
-    /// Plans `ir`, records the job and its recipes, and grants a lease per output table coverage
-    /// lacks; with nothing to compute it ends at once. `job`: one that waited for its cells (`claim`).
+    /// Plans `ir`, records the job and its recipes, and grants leases per uncovered output table.
     pub(crate) async fn submit(
         self: &Arc<Self>,
         job: Option<JobId>,
         submit: &Submit,
     ) -> Result<JobId, ControlError> {
-        Box::pin(self.submit_boxed(job, submit)).await // its state is large: keep it off callers' stacks
+        Box::pin(self.submit_boxed(job, submit)).await
     }
 
     async fn submit_boxed(
@@ -177,32 +163,34 @@ impl Shared {
         let filled = crate::options::stored_recipes(&self.catalog, submit).await?;
         let submit = filled.as_ref().unwrap_or(submit);
         let (plan, targets, ops) = Box::pin(self.targets(submit)).await?;
-        let job = if let Some(job) = job { job } else { self.blocks.job().await? };
+        let job = if let Some(j) = job { j } else { self.blocks.job().await? };
         let rerun = !submit.options.refresh.is_empty() || !submit.options.slices.is_empty();
-        let names: Vec<&Name> = targets.iter().flat_map(|t| &t.names).collect();
         if let Some(other) = self.claim(job, &targets, !rerun)? {
-            let record = facts::describe(job, submit, &plan, &names); // recorded now; it runs later
+            let names: Vec<&Name> = targets.iter().flat_map(|t| &t.names).collect();
+            let record = facts::describe(job, submit, &plan, &names);
             crate::blocks::defer(self, facts::job_edits(&self.catalog, &record, submit).await?).await?;
             self.jobs.begin(job);
             tokio::spawn(crate::options::after(Arc::downgrade(self), other, job, submit.clone()));
             return Ok(job);
         }
         if self.stale(job, &plan, &targets).await {
-            return Box::pin(self.submit(Some(job), submit)).await; // a compaction retired its heads
+            return Box::pin(self.submit(Some(job), submit)).await;
         }
         let mut counts = BTreeMap::new();
-        for target in &targets {
-            counts.extend(crate::edges::known(&self.catalog, target, rerun).await);
+        for t in &targets {
+            let h = plan.heads.get(&t.table).and_then(|h| h.1);
+            counts.extend(edges::known(&self.catalog, t, h, rerun).await);
         }
-        let mut record = facts::describe(job, submit, &plan, &names);
-        let edges = crate::edges::Edges::of(&plan, &targets);
         let edited = self.editable(&plan, &targets).await?;
+        let names: Vec<&Name> = targets.iter().flat_map(|t| &t.names).collect();
+        let (mut record, edges) =
+            (facts::describe(job, submit, &plan, &names), crate::edges::Edges::of(&plan, &targets));
         let mut grants = Box::pin(self.start(&mut record, &plan, targets, submit)).await;
         if grants.as_ref().is_ok_and(|g| !g.0.is_empty()) {
             grants = self.preflight(&plan.graph, &submit.workers).await.and(grants);
         }
         let (grants, later, deferred) = match grants {
-            Ok(grants) => grants,
+            Ok(g) => g,
             Err(e) => {
                 self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
                 if let Err(lost) = self.record_failed(record, e.to_string()).await {
@@ -211,7 +199,6 @@ impl Shared {
                 return Err(e.into());
             }
         };
-        // The job and its ops (unless they rode new recipes'), with a leaseless job's edges: one transaction.
         let skip = deferred && !grants.is_empty();
         let mut edits = if skip { vec![] } else { facts::job_edits(&self.catalog, &record, submit).await? };
         self.jobs.begin(job);
@@ -226,11 +213,9 @@ impl Shared {
             crate::blocks::defer(self, edits).await?;
         }
         let open = grants.iter().map(Vec::len).sum();
-        let (since, meters) = (std::time::Instant::now(), BTreeMap::new());
         let again =
             (!edited.is_empty() || !later.is_empty()).then(|| (Arc::new(submit.clone()), edited, later));
-        let run = Run { record, counts, open, ops, since, meters, restarts: 0, again, edges, stale: false };
-        self.runs.lock().unwrap().insert(job, run);
+        self.runs.lock().unwrap().insert(job, Run::new(record, open, counts, ops, edges, again));
         for group in grants {
             let leases = group.into_iter().map(|(lease, ids)| {
                 self.intake.lock().unwrap().lease(lease.generation, job, ids);
@@ -250,18 +235,18 @@ impl Shared {
             facts::plan(&self.store, &self.catalog, &self.facts, &submit.ir, Some(&submit.options)).await?;
         let mut outputs: BTreeMap<String, Vec<Name>> = BTreeMap::new();
         for name in &plan.selection.run {
-            // A value (N→1) runs in the lease of the table it reads, else in its op's hidden table.
             let reads = |n: &Node| match n {
                 Node::Value { op, .. } if n.streams().is_empty() => Some(format!("_{}", op.op_key)),
                 n => n.streams().first().map(|t| t.to_string()),
             };
-            let table = fg_logic::loops::output_table(&plan.graph, name).map(String::from);
-            let table = table.or_else(|| reads(plan.graph.nodes.get(name)?));
-            let table = table.ok_or_else(|| Error::Invalid(format!("{name:?} reads no table")))?;
+            let table = fg_logic::loops::output_table(&plan.graph, name)
+                .map(String::from)
+                .or_else(|| reads(plan.graph.nodes.get(name)?))
+                .ok_or_else(|| Error::Invalid(format!("{name:?} reads no table")))?;
             outputs.entry(table).or_default().push(name.clone());
         }
-        let (mut targets, mut ops) = (vec![], BTreeMap::new());
-        let valued = crate::values::with_values(self, &plan.graph).await?; // recipes of the values read
+        let (mut targets, mut ops, valued) =
+            (vec![], BTreeMap::new(), crate::values::with_values(self, &plan.graph).await?);
         for (table, names) in outputs {
             let t = self.output(&table, &names, &plan.graph).await?;
             for n in &names {
@@ -282,7 +267,7 @@ impl Shared {
         Ok((plan, targets, ops))
     }
 
-    /// Records the changed recipes, then the job with its grants, or as succeeded when covered.
+    /// Records changed recipes, then grants leases for unsettled targets (or settles immediately).
     pub(crate) async fn start(
         &self,
         record: &mut Job,
@@ -291,34 +276,35 @@ impl Shared {
         submit: &Submit,
     ) -> Result<(Vec<Vec<(Lease, IdGrant)>>, BTreeSet<TargetKey>, bool)> {
         let job = record.id;
-        let all = || targets.iter().flat_map(|t| std::iter::once(t).chain(&t.also));
-        let mut outputs: BTreeMap<String, TableId> = all().map(|t| (t.table.clone(), t.t)).collect();
-        // Every table a lease may read: the planned ones, and the outputs this job creates (no head).
+        let mut outputs: BTreeMap<String, TableId> = targets
+            .iter()
+            .flat_map(|t| std::iter::once(t).chain(&t.also))
+            .map(|t| (t.table.clone(), t.t))
+            .collect();
         let new =
             outputs.iter().filter(|o| !plan.heads.contains_key(o.0)).map(|(n, t)| (n.clone(), *t, None));
-        let heads = plan.heads.iter().map(|(n, (t, v))| (n.clone(), *t, *v));
-        let mut heads: Vec<(String, TableId, Option<u64>)> = heads.chain(new).collect();
-        // Every output's recipes first (a view reads another's columns), but a target taking a value
-        // the job computes waits for it (`waiting`).
+        let mut heads: Vec<_> = plan.heads.iter().map(|(n, &(t, v))| (n.clone(), t, v)).chain(new).collect();
         let waits = crate::edges::waiting(plan, &targets);
-        let ready =
-            targets.iter().zip(&waits).filter(|w| !w.1).flat_map(|(t, _)| [t].into_iter().chain(&t.also));
-        let defined: Vec<(TableId, &Vec<_>)> = ready.map(|x| (x.t, &x.recipes)).collect();
+        let ready: Vec<_> = targets
+            .iter()
+            .zip(&waits)
+            .filter(|w| !w.1)
+            .flat_map(|(t, _)| std::iter::once(t).chain(&t.also))
+            .map(|x| (x.t, &x.recipes))
+            .collect();
         let (mut edits, mut floor, mut changed) = (vec![], 0, vec![]);
-        for (t, recipes) in defined {
+        for (t, recipes) in ready {
             let current = self.catalog.recipes(t).await?;
-            for (column, op_key, recipe, args) in recipes {
-                let same = |r: &&Recipe| &r.column_name == column && r.recipe == *recipe && &r.args == args;
+            for (col, op_key, recipe, args) in recipes {
+                let same = |r: &&Recipe| &r.column_name == col && r.recipe == *recipe && &r.args == args;
                 if !current.iter().any(|r| same(&r)) {
-                    let op = facts::ops(submit, record.id).into_iter().find(|o| o.op_key == *op_key);
-                    let define =
-                        self.define(t, (column, args), (*op_key, *recipe), (record.id, op), &mut floor);
-                    edits.extend(define.await?);
+                    let op = facts::ops(submit, job).into_iter().find(|o| o.op_key == *op_key);
+                    let d = self.define(t, (col, args), (*op_key, *recipe), (job, op), &mut floor).await?;
+                    edits.extend(d);
                     changed.push(t);
                 }
             }
         }
-        // New recipes and system tables, with the job and its ops: one transaction leases then read.
         let (made, unlogged) = self.blocks.system_rows().await?;
         let deferred = !edits.is_empty() || !made.is_empty() || !unlogged.edits.is_empty();
         if deferred {
@@ -326,63 +312,78 @@ impl Shared {
             crate::blocks::defer_with(self, edits, unlogged).await?;
         }
         for t in changed {
-            let head = self.catalog.head(t).await?; // same rows; its manifest is held
-            let at = heads.iter_mut().filter(|h| h.1 == t && !h.0.contains('@')); // not a pin
-            at.for_each(|h| h.2 = h.2.and(head));
+            let head = self.catalog.head(t).await?;
+            heads.iter_mut().filter(|h| h.1 == t && !h.0.contains('@')).for_each(|h| h.2 = h.2.and(head));
         }
-        // A settled target gets no lease; readers read it, or a values-only lease's table, committed.
         let (mut runs, mut settled) = (vec![], vec![]);
-        for (target, waits) in targets.iter().zip(waits) {
-            let at = (target.t, &target.names[..]);
-            settled.push(!waits && self.settled(plan, at, &heads, &submit.options).await?);
+        for (t, w) in targets.iter().zip(waits) {
+            settled.push(!w && self.settled(plan, (t.t, &t.names), &heads, &submit.options).await?);
         }
         crate::edges::unsettle(plan, &targets, &mut settled);
+        outputs.clear();
         for (target, settled) in targets.into_iter().zip(settled) {
-            if settled || target.names.iter().all(|n| matches!(n, Name::Value(_))) {
-                outputs.remove(&target.table);
+            if !settled && !target.names.iter().all(|n| matches!(n, Name::Value(_))) {
+                outputs.insert(target.table.clone(), target.t);
+                outputs.extend(target.also.iter().map(|a| (a.table.clone(), a.t)));
             }
             runs.extend((!settled).then_some(target));
         }
-        let later = crate::edges::later(plan, &runs, &outputs);
-        let valued = crate::values::with_values(self, &plan.graph).await?; // what the leases read
+        let mut later = crate::edges::later(plan, &runs, &outputs);
+        crate::edges::fit_wave(plan, &runs, &mut later, submit, &self.fleet.lock().unwrap().capacities());
+        let ready_runs: Vec<_> = runs.into_iter().filter(|r| !later.contains(&r.key())).collect();
+        outputs
+            .retain(|k, _| ready_runs.iter().any(|r| r.table == *k || r.also.iter().any(|a| a.table == *k)));
+        let (valued, shared_lance, shared_secrets) = if ready_runs.is_empty() {
+            (plan.graph.clone(), vec![], vec![])
+        } else {
+            futures::try_join!(
+                crate::values::with_values(self, &plan.graph),
+                facts::lance(&self.catalog, &heads),
+                self.lease_secrets(&plan.graph),
+            )?
+        };
         let mut grants = vec![];
-        for Target { t, names, .. } in runs.into_iter().filter(|r| !later.contains(&r.key())) {
-            let column = |n: &Name| facts::columns_of(&plan.graph, std::slice::from_ref(n));
-            let columns: Vec<_> = names.iter().filter_map(column).flatten().collect(); // beside a value too
+        for Target { t, names, .. } in ready_runs {
+            let columns: Vec<_> = names
+                .iter()
+                .filter_map(|n| facts::columns_of(&plan.graph, std::slice::from_ref(n)))
+                .flatten()
+                .collect();
             let head = heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
-            let mut fragments = None;
-            if let (Some(_), Some(head)) = (facts::columns_of(&plan.graph, &names), head) {
-                // A per-row lease names the fragments it computes (an idle node steals some); `limit=`: all.
-                let ids = self.computes(plan, (t, &names[..]), head, &submit.options).await?;
-                fragments = submit.options.limit.is_none().then_some(ids);
-            }
-            let mut env = facts::env(&plan.graph, &names, submit);
+            let (mut env, inputs) =
+                (facts::env(&plan.graph, &names, submit), facts::live_inputs(plan, &names, &outputs, t));
+            let n = crate::groups::size(&plan.graph, &names, &env.workers);
+            let (op_keys, ticket) = (facts::op_keys(&plan.graph, &names), crate::chains::ticket(&names));
+            let bundle_fut =
+                async { if let Some(h) = &env.bundle { self.blob_at(h).await } else { Ok(None) } };
+            let (bundle_at, options, state) = futures::try_join!(
+                bundle_fut,
+                options::lease_options((&self.store, &self.catalog, t, &submit.options), &plan.graph, &names),
+                facts::lease_state(&self.catalog, t, &heads, &columns, &op_keys),
+            )?;
+            let per_row = facts::columns_of(&plan.graph, &names).is_some()
+                && head.is_some()
+                && submit.options.limit.is_none()
+                && n == 1
+                && !submit.options.follow;
+            let s = (&state.files[..], &state.coverage[..], &state.recipes[..]);
+            let fragments = per_row.then(|| system::lacking_fragments(plan, (t, &names), &submit.options, s));
             if let Some(hash) = &env.bundle {
-                env.bundle_at = self.blob_at(hash).await?; // or no pack holds it yet: it rides the leases
+                env.bundle_at = bundle_at;
                 if env.bundle_at.is_none() && !self.carried.lock().unwrap().iter().any(|c| c.0 == *hash) {
                     return Err(Error::Invalid(format!("bundle {hash} was not sent with the run")));
                 }
             }
-            let inputs = facts::live_inputs(plan, &names, &outputs, t);
-            let options = (&self.store, &self.catalog, t, &submit.options);
-            let options = crate::options::lease_options(options, &plan.graph, &names).await?;
-            let n = crate::groups::size(&plan.graph, &names, &env.workers);
-            let (op_keys, ticket) = (facts::op_keys(&plan.graph, &names), crate::chains::ticket(&names));
-            // A rows op's ranks share one lease, a block each; an actor's are a lease each.
             let leases = if ticket.is_some() { n } else { 1 };
-            let ir = LeaseIr { graph: valued.clone(), run: names, read: vec![] }.encode();
-            let mut lease = Lease::new(job, fg_model::ids::GenId(0), t, Work::Graph(ir), 0..0);
+            let ir = LeaseIr { graph: valued.clone(), run: names, read: vec![] };
+            let mut lease = Lease::new(job, GenId(0), t, Work::Graph(ir.encode()), 0..0);
             lease.blocks = 0..(n / leases) as i64;
             let ids = self.regen(&mut lease).await?;
             (lease.heads, lease.region.session) = (heads.clone(), ticket);
-            lease.lance = facts::lance(&self.catalog, &heads).await?;
-            lease.state = facts::lease_state(&self.catalog, t, &heads, &columns, &op_keys).await?;
+            (lease.lance, lease.state, lease.options) = (shared_lance.clone(), state, options);
             (lease.ttl_ms, lease.env, lease.inputs) = (self.config.lease_ttl.as_millis() as u64, env, inputs);
-            lease.options = options;
-            lease.state.stale = crate::resume::stale(self, &lease, &op_keys).await?;
-            lease.state.chains = crate::resume::starts(self, &lease, &op_keys).await?;
-            lease.state.secrets = self.lease_secrets(&plan.graph).await?;
-            lease.region.fragments = fragments.filter(|_| n == 1 && !submit.options.follow);
+            crate::resume::fill(self, &mut lease, plan, &ir.run, &op_keys).await?;
+            (lease.state.secrets, lease.region.fragments) = (shared_secrets.clone(), fragments);
             grants.push(self.ranks(lease, ids, leases).await?);
         }
         if grants.is_empty() {

@@ -1,8 +1,4 @@
-//! Preflight: one pass before any lease, so a job that cannot run fails fast with no worker started.
-//! Every `fg.secret` opens; one process of each worker fits a node (with none connected, a warning);
-//! a worker pinned to a local directory names one that exists.
-//!
-//! Admission, before any stream of a TCP link: its token (`admit`).
+//! Preflight checks before leases, TCP token admission, and `fg doctor` diagnostics.
 
 use crate::placement::{Offer, Procs, admits, fits, need, place_all};
 use fg_link::Link;
@@ -17,18 +13,15 @@ use std::sync::Arc;
 pub enum Finding {
     Fail(String),
     Warn(String),
-    /// Worker NAME waits for a node that holds it (design.md §2): its `fg.workers` row says why.
     Wait(String, String),
 }
 
-/// What preflight reads: the secrets that are set and open, and the nodes' total capacities.
 #[derive(Clone, Debug, Default)]
 pub struct Facts {
     pub secrets: BTreeSet<String>,
     pub nodes: Vec<Offer>,
 }
 
-/// The secrets a parameter passes.
 fn secrets<'a>(p: &'a Param, out: &mut BTreeSet<&'a str>) {
     match p {
         Param::Secret(name) => _ = out.insert(name),
@@ -38,7 +31,6 @@ fn secrets<'a>(p: &'a Param, out: &mut BTreeSet<&'a str>) {
     }
 }
 
-/// The secrets a graph's ops take, as arguments or init arguments.
 fn used(graph: &GraphSpec) -> BTreeSet<&str> {
     let mut out = BTreeSet::new();
     for n in graph.nodes.values() {
@@ -52,26 +44,23 @@ fn used(graph: &GraphSpec) -> BTreeSet<&str> {
 }
 
 impl crate::Shared {
-    /// Fails a job that cannot run, before it has a lease.
     pub(crate) async fn preflight(&self, graph: &GraphSpec, workers: &[WorkerDef]) -> Result<()> {
         let nodes = self.fleet.lock().unwrap().capacities();
         let facts = Facts { secrets: self.open_secrets().await?.into_keys().collect(), nodes };
-        let dir = |d: &str| std::path::Path::new(d).is_dir();
-        let findings = check(graph, workers, &facts, crate::leases::VERSION, dir);
+        let findings =
+            check(graph, workers, &facts, crate::leases::VERSION, |d| std::path::Path::new(d).is_dir());
         settle(self, &findings, workers).await
     }
 
-    /// The values of the secrets `graph` takes, for its leases (`LeaseState.secrets`).
     pub(crate) async fn lease_secrets(&self, graph: &GraphSpec) -> Result<Vec<(String, String)>> {
         let used = used(graph);
         if used.is_empty() {
             return Ok(vec![]);
         }
-        Ok(self.open_secrets().await?.into_iter().filter(|(name, _)| used.contains(name.as_str())).collect())
+        Ok(self.open_secrets().await?.into_iter().filter(|(n, _)| used.contains(n.as_str())).collect())
     }
 }
 
-/// Every finding of one pass over the job.
 pub fn check(
     graph: &GraphSpec,
     workers: &[WorkerDef],
@@ -85,12 +74,16 @@ pub fn check(
             "secret {name:?} is not set, or does not open with this cluster's key"
         )));
     }
-    // A rows op's `count=N` ranks: one lease where a node holds them all, else one per rank (`groups`).
-    let ranked = graph.nodes.values().filter_map(|n| match n {
-        fg_logic::ir::Node::Rows { op, by: None, .. } if !n.streams().is_empty() => Some(op.name.as_str()),
-        _ => None,
-    });
-    let ranked: BTreeSet<&str> = ranked.collect();
+    let ranked: BTreeSet<&str> = graph
+        .nodes
+        .values()
+        .filter_map(|n| match n {
+            fg_logic::ir::Node::Rows { op, by: None, .. } if !n.streams().is_empty() => {
+                Some(op.name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
     for w in workers {
         let fit = facts.nodes.iter().any(|n| fits(n, std::slice::from_ref(w), Procs::One, version));
         let ranks = w.count as usize * w.ops.iter().any(|l| ranked.contains(l.op.as_str())) as usize;
@@ -125,17 +118,13 @@ pub fn check(
     out
 }
 
-/// Why no node that may run `w` holds it, or `None` when no node may run it (hosts, version).
 fn short(nodes: &[Offer], w: &WorkerDef, version: &str) -> Option<String> {
     let may: Vec<&Offer> = nodes.iter().filter(|n| admits(n, std::slice::from_ref(w), version)).collect();
-    let most = |f: fn(&Offer) -> f64| {
-        may.iter().map(|o| f(o)).fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))))
-    };
+    let most = |f: fn(&Offer) -> f64| may.iter().map(|o| f(o)).reduce(f64::max);
     let (cpu, gpu, memory) = need(std::slice::from_ref(w), 1);
-    let gb = |b: f64| format!("{:.1}GB", b / 1e9);
     match (most(|o| o.memory as f64)?, memory) {
         (m, Some(need)) if need as f64 > m => {
-            Some(format!("memory: needs {}, the largest node has {}", w.memory, gb(m)))
+            Some(format!("memory: needs {}, the largest node has {:.1}GB", w.memory, m / 1e9))
         }
         _ if gpu > most(|o| o.gpu)? => {
             Some(format!("gpu: needs {gpu}, the largest node has {}", most(|o| o.gpu)?))
@@ -150,7 +139,6 @@ fn short(nodes: &[Offer], w: &WorkerDef, version: &str) -> Option<String> {
     }
 }
 
-/// Records each waiting worker in `fg.workers`, then the failures of `findings` as an error.
 pub(crate) async fn settle(s: &crate::Shared, findings: &[Finding], workers: &[WorkerDef]) -> Result<()> {
     let row = |name: &str, why: &str| {
         let def = workers.iter().find(|w| w.name == name)?;
@@ -178,20 +166,15 @@ pub(crate) async fn settle(s: &crate::Shared, findings: &[Finding], workers: &[W
     failures(findings).map_or(Ok(()), |why| Err(fg_model::Error::Invalid(why)))
 }
 
-/// The failures of `findings` as one error text, or `None`.
 pub fn failures(findings: &[Finding]) -> Option<String> {
-    let fails: Vec<&str> = findings
+    let fails: Vec<_> = findings
         .iter()
-        .filter_map(|f| match f {
-            Finding::Fail(why) => Some(why.as_str()),
-            Finding::Warn(_) | Finding::Wait(..) => None,
-        })
+        .filter_map(|f| if let Finding::Fail(why) = f { Some(why.as_str()) } else { None })
         .collect();
     (!fails.is_empty()).then(|| format!("preflight: {}", fails.join("; ")))
 }
 
 impl crate::Coordinator {
-    /// Serves a client link's `rpc/*` and `notice` streams as `grant` (from a router) or its token.
     pub async fn serve_client(&self, link: Link, grant: Option<Grant>) -> Result<()> {
         let link = Arc::new(link);
         let grant = Arc::new(match grant {
@@ -208,7 +191,6 @@ impl crate::Coordinator {
         Ok(())
     }
 
-    /// Serves one node link: `node`, `publish/*` and `notice` streams; leases go out on it.
     pub async fn serve_node(&self, link: Link) -> Result<()> {
         let (s, link) = (&self.0, Arc::new(link));
         if let Err(why) = self.admit(&link, true).await {
@@ -229,11 +211,11 @@ impl crate::Coordinator {
         s.node_lost(node).await;
         Ok(())
     }
-    /// A TCP link's grant: `None` with no tokens or no peer address; else a live (node) token's.
+
     pub async fn admit(&self, link: &Link, node: bool) -> std::result::Result<Option<Grant>, String> {
         let (s, peer) = (&self.0, link.peer());
-        let tokens = s.catalog.rows::<fg_model::fleet::Token>(Default::default()).await;
-        let tokens = tokens.map_err(|e| e.to_string())?;
+        let tokens =
+            s.catalog.rows::<fg_model::fleet::Token>(Default::default()).await.map_err(|e| e.to_string())?;
         if peer.addr.is_empty() || tokens.is_empty() {
             return Ok(None);
         }
@@ -247,7 +229,6 @@ impl crate::Coordinator {
         }
     }
 
-    /// Answers every stream the refused peer opens with `Denied` and why.
     pub async fn refuse(link: &Link, why: &str) -> Result<()> {
         use fg_model::wire::{ErrorKind, Failure, Msg};
         while let Some(stream) = link.accept().await {
@@ -259,43 +240,37 @@ impl crate::Coordinator {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/preflight.rs"]
-mod tests;
-
-/// Free bytes under `dir`, from `df` (no libc binding in this crate).
 fn free_bytes(dir: &std::path::Path) -> Option<u64> {
     let out = std::process::Command::new("df").arg("-Pk").arg(dir).output().ok()?;
-    let text = String::from_utf8(out.stdout).ok()?;
-    Some(text.lines().nth(1)?.split_whitespace().nth(3)?.parse::<u64>().ok()? * 1024)
+    Some(
+        String::from_utf8(out.stdout).ok()?.lines().nth(1)?.split_whitespace().nth(3)?.parse::<u64>().ok()?
+            * 1024,
+    )
 }
 
-/// `f`, failed when it takes over 5 s (a store that does not answer).
 async fn within<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     let late = || fg_model::Error::Failed("no answer in 5 s".into());
     tokio::time::timeout(std::time::Duration::from_secs(5), f).await.map_err(|_| late())?
 }
 
-/// Disk headroom `doctor` asks for: below it a node's spills and the cache's writes start failing.
 const HEADROOM: u64 = 1 << 30;
 
 impl crate::Shared {
-    /// `fg doctor`: one line per check (docs/contract/cli.md), in a fixed order; nothing is written.
     pub(crate) async fn doctor(&self) -> Vec<fg_model::rpc::Check> {
-        use fg_model::fleet::Secret;
-        use fg_model::record::{File, Query};
+        use fg_model::{
+            fleet::Secret,
+            record::{File, Query},
+            rpc::Check,
+        };
         use std::sync::atomic::Ordering::Relaxed;
-        let check = |name: &str, r: Result<String, String>| fg_model::rpc::Check {
+        let check = |name: &str, r: Result<String, String>| Check {
             name: name.into(),
             ok: r.is_ok(),
             detail: r.unwrap_or_else(|e| e),
         };
         let text = |e: fg_model::Error| e.to_string();
-        let mut out = vec![];
-        out.push(check("store", self.stores_answer().await));
         let (ok, round) = (!self.closed.load(Relaxed), self.round.load(Relaxed));
-        let owns = format!("serves the project (round {round})");
-        out.push(check("coordinator", if ok { Ok(owns) } else { Err("closed".into()) }));
+        let coord = if ok { Ok(format!("serves the project (round {round})")) } else { Err("closed".into()) };
         let secrets = async {
             let all = self.catalog.rows::<Secret>(Query::default()).await.map_err(text)?.len();
             let open = self.open_secrets().await.map_err(text)?.len();
@@ -305,42 +280,48 @@ impl crate::Shared {
                 Err(format!("{} of {all} secret(s) do not open", all - open))
             }
         };
-        out.push(check("secret", secrets.await));
         let (nodes, over) = {
             let fleet = self.fleet.lock().unwrap();
-            let over = fleet.nodes.values().filter_map(|n| Some((n.hello.as_ref()?, n.load)));
-            let over: Vec<String> =
-                over.filter(|(h, l)| l.budget_used > h.budget).map(|(h, _)| h.node.clone()).collect();
+            let over: Vec<String> = fleet
+                .nodes
+                .values()
+                .filter_map(|n| Some((n.hello.as_ref()?, n.load)))
+                .filter(|(h, l)| l.budget_used > h.budget)
+                .map(|(h, _)| h.node.clone())
+                .collect();
             (fleet.capacities().len(), over)
         };
-        out.push(check("tls", Ok(format!("{nodes} node(s) connected over mutual TLS"))));
         let cgroup = format!("nodes over their memory budget: {over:?}");
-        out.push(check("cgroup", if over.is_empty() { Ok(cgroup) } else { Err(cgroup) }));
         let dir = std::env::temp_dir();
         let disk = match free_bytes(&dir) {
             Some(free) if free >= HEADROOM => Ok(format!("{} MiB free in {}", free >> 20, dir.display())),
             Some(free) => Err(format!("{} MiB free in {} (under 1 GiB)", free >> 20, dir.display())),
             None => Err(format!("cannot read free space of {}", dir.display())),
         };
-        out.push(check("disk", disk));
         let stalled = self.stalled();
         let stale = if stalled.is_empty() {
             Ok("none".into())
         } else {
             Err(format!("no commit for 60 s: {stalled:?}"))
         };
-        out.push(check("stale commits", stale));
         let filter = "op_key IS NOT NULL AND retired IS NULL AND op_key NOT IN (SELECT op_key FROM ops)";
-        let orphans = Query { filter: Some(filter.into()), limit: Some(1000), ..Query::default() };
-        let orphans = self.catalog.rows::<File>(orphans).await.map(|f| f.len()).map_err(text);
-        out.push(check(
-            "orphaned caches",
-            orphans.map(|n| format!("{n} cache file(s) of no op (gc removes them)")),
-        ));
-        out
+        let q = Query { filter: Some(filter.into()), limit: Some(1000), ..Query::default() };
+        let orphans = self.catalog.rows::<File>(q).await.map(|f| f.len()).map_err(text);
+        vec![
+            check("store", self.stores_answer().await),
+            check("coordinator", coord),
+            check("secret", secrets.await),
+            check("tls", Ok(format!("{nodes} node(s) connected over mutual TLS"))),
+            check("cgroup", if over.is_empty() { Ok(cgroup) } else { Err(cgroup) }),
+            check("disk", disk),
+            check("stale commits", stale),
+            check(
+                "orphaned caches",
+                orphans.map(|n| format!("{n} cache file(s) of no op (gc removes them)")),
+            ),
+        ]
     }
 
-    /// The project's store and every configured store answer a read within 5 s.
     async fn stores_answer(&self) -> Result<String, String> {
         use fg_model::fleet::StoreRow;
         within(fg_store::placement::probe(&self.store))
@@ -349,10 +330,9 @@ impl crate::Shared {
         let rows = self.catalog.rows::<StoreRow>(Default::default()).await.map_err(|e| e.to_string())?;
         for row in &rows {
             let secret = match &row.secret_sealed {
-                Some(sealed) => Some(self.unsealed(sealed).map_err(|e| format!("{}: {e}", row.target))?),
+                Some(s) => Some(self.unsealed(s).map_err(|e| format!("{}: {e}", row.target))?),
                 None => None,
             };
-            let mut options = vec![];
             let pairs = [
                 ("aws_endpoint", row.endpoint.clone()),
                 ("aws_region", row.region.clone()),
@@ -360,11 +340,16 @@ impl crate::Shared {
                 ("aws_secret_access_key", secret),
                 ("aws_allow_http", row.allow_http.then(|| "true".to_owned())),
             ];
-            options.extend(pairs.iter().filter_map(|(k, v)| Some((*k, v.as_deref()?))));
-            let store = fg_store::objstore::Store::connect(&row.target, &options);
-            let answered = async { fg_store::placement::probe(&store?).await };
-            within(answered).await.map_err(|e| format!("{}: {e}", row.target))?;
+            let opts: Vec<_> = pairs.iter().filter_map(|(k, v)| Some((*k, v.as_deref()?))).collect();
+            let store = fg_store::objstore::Store::connect(&row.target, &opts);
+            within(async { fg_store::placement::probe(&store?).await })
+                .await
+                .map_err(|e| format!("{}: {e}", row.target))?;
         }
         Ok(format!("{} store(s) answer", rows.len() + 1))
     }
 }
+
+#[cfg(test)]
+#[path = "tests/preflight.rs"]
+mod tests;

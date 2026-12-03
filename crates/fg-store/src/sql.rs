@@ -1,6 +1,4 @@
-//! SQL over tables and system tables (DataFusion), rewritten on tokens first (`sqltext`). Tables
-//! resolve through the overlay provider (same visibility as `get`), `fg.*` through the system one.
-//! Only queries run; results stream (`stream`). Clients read blob columns as hashes (`blob_hashes`).
+//! Read-only SQL over user and `fg.*` tables via DataFusion, with overlay reads and blob hash projection.
 
 use crate::catalog::Catalog;
 use crate::objstore::Store;
@@ -16,28 +14,22 @@ use datafusion::prelude::{DataFrame, SQLOptions, SessionConfig, SessionContext};
 use fg_model::ids::{Key, TableId};
 use fg_model::record::TableKind;
 use fg_model::{Error, Result};
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use lance::deps::datafusion;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering::Relaxed};
 
 pub use crate::sqltext::{Params, canonical, rewrite};
 
-/// User tables by name, as `name` or `name@version`.
 #[derive(Debug)]
 struct Tables {
     store: Store,
     catalog: Catalog,
     names: Vec<String>,
-    /// This query's pending recipes (`Session::pending`).
     pending: Vec<(TableId, String, Key)>,
-    /// Each table opens once per statement; unstored views are planned in at session start.
     opened: Arc<std::sync::Mutex<HashMap<String, Arc<dyn TableProvider>>>>,
 }
 
-/// An unstored view's catalog `definition`: SQL, params JSON and the tables it reads (checked on drop).
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Unstored {
     pub sql: String,
@@ -45,7 +37,6 @@ pub struct Unstored {
     pub reads: std::collections::BTreeSet<String>,
 }
 
-/// The edit defining unstored view `name` over `sql` with `params` (JSON), once it plans.
 pub async fn define_view(
     store: &Store,
     catalog: &Catalog,
@@ -57,9 +48,9 @@ pub async fn define_view(
     let bad = |e: &dyn std::fmt::Display| Error::Invalid(format!("view {name}: {e}"));
     ctx.state().create_logical_plan(&rewrite(sql, &bound)?).await.map_err(|e| bad(&e))?;
     let reads = crate::classify::view_reads(sql, &bound, &ctx)?;
-    let (sql, params) = (sql.to_owned(), params.to_owned());
-    let definition = serde_json::to_string(&Unstored { sql, params, reads }).map_err(|e| bad(&e))?;
-    catalog.viewed(name, definition).await
+    let def = serde_json::to_string(&Unstored { sql: sql.into(), params: params.into(), reads })
+        .map_err(|e| bad(&e))?;
+    catalog.viewed(name, def).await
 }
 
 impl Tables {
@@ -69,9 +60,7 @@ impl Tables {
             Some(Ok(n)) => self.catalog.table_at(name, n).await?,
             _ => None,
         };
-        let Some(t) = earlier.or(self.catalog.table_id(name).await?) else {
-            return Ok(None);
-        };
+        let Some(t) = earlier.or(self.catalog.table_id(name).await?) else { return Ok(None) };
         let version = match version {
             None => None,
             Some(v) => Some(self::version(&self.catalog, t, name, v).await?),
@@ -81,7 +70,6 @@ impl Tables {
     }
 }
 
-/// Version `v` of table `t` (`versions::named`), called `name` in errors.
 pub async fn version(catalog: &Catalog, t: TableId, name: &str, v: &str) -> Result<u64> {
     crate::versions::named(catalog, t, name, v).await?.map_err(|gone| match gone {
         true => Error::Gone(format!("version {v} of table {name} was collected")),
@@ -89,7 +77,6 @@ pub async fn version(catalog: &Catalog, t: TableId, name: &str, v: &str) -> Resu
     })
 }
 
-/// The versions stored views read `FOR VERSION AS OF`, which GC keeps (SQL from their latest job).
 pub async fn view_pins(catalog: &Catalog) -> Result<Vec<(TableId, u64)>> {
     use fg_logic::ir::{GraphSpec, Name, Node};
     let mut pins = vec![];
@@ -100,9 +87,7 @@ pub async fn view_pins(catalog: &Catalog) -> Result<Vec<(TableId, u64)>> {
         let Some(ir) = catalog.job(job).await?.and_then(|j| j.ir) else { continue };
         for (name, node) in GraphSpec::decode(ir.as_bytes())?.nodes {
             let (Name::View(v), Node::View { sql, params }) = (name, node) else { continue };
-            for (table, version) in
-                crate::sqltext::pinned(&sql, &crate::sqltext::Params::from_json(&params)?)?
-            {
+            for (table, version) in crate::sqltext::pinned(&sql, &Params::from_json(&params)?)? {
                 let Some(t) = catalog.table_id(&table).await?.filter(|_| v == view.name) else { continue };
                 pins.extend(crate::versions::named(catalog, t, &table, &version).await?.ok().map(|n| (t, n)));
             }
@@ -116,7 +101,6 @@ impl SchemaProvider for Tables {
     fn table_names(&self) -> Vec<String> {
         self.names.clone()
     }
-
     async fn table(&self, name: &str) -> DfResult<Option<Arc<dyn TableProvider>>> {
         if let Some(t) = self.opened.lock().expect("not poisoned").get(name) {
             return Ok(Some(t.clone()));
@@ -129,12 +113,9 @@ impl SchemaProvider for Tables {
         self.opened.lock().expect("not poisoned").extend(table.clone().map(|t| (name.to_owned(), t)));
         Ok(table)
     }
-
     fn table_exist(&self, name: &str) -> bool {
         self.names.iter().any(|n| n == name.split('@').next().unwrap_or(name))
     }
-
-    /// A view planned in this session (`classify::plan_views`) stands in for table `name`.
     fn register_table(
         &self,
         name: String,
@@ -144,7 +125,6 @@ impl SchemaProvider for Tables {
     }
 }
 
-/// Table `name` as written (`Tin`, `t@3`); a system table `fg.<t>` in schema `fg`.
 pub fn table_ref(name: &str) -> datafusion::common::TableReference {
     match name.split_once('.') {
         Some(("fg", t)) => datafusion::common::TableReference::partial("fg", t),
@@ -152,19 +132,24 @@ pub fn table_ref(name: &str) -> datafusion::common::TableReference {
     }
 }
 
-/// A session over the store: user tables, `fg.*` and the extra functions.
 pub async fn context(store: &Store, catalog: &Catalog) -> Result<SessionContext> {
     context_as(store, catalog, &Session::default()).await
 }
 
-/// `context` for `session`: `fg.projects` and `fg.nodes` show only what it may see.
+pub async fn table_schema(
+    store: &Store,
+    catalog: &Catalog,
+    t: TableId,
+    version: u64,
+) -> Result<arrow_schema::SchemaRef> {
+    Ok(OverlayTable::open(store, catalog, t, Some(version), &[]).await?.schema())
+}
+
 pub(crate) async fn context_as(
     store: &Store,
     catalog: &Catalog,
     session: &Session,
 ) -> Result<SessionContext> {
-    // Strings stay `Utf8`, as stored and as clients read them; names match as written, as
-    // `p.table` and `p.get` name them (`Users` is not `users`).
     let config = SessionConfig::new()
         .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false)
         .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
@@ -172,23 +157,24 @@ pub(crate) async fn context_as(
     let mut ctx = SessionContext::new_with_config(config);
     let rows = catalog.tables().await?;
     let names = rows.iter().filter(|t| t.kind != TableKind::System).map(|t| t.name.clone()).collect();
-    let (store_, catalog_, pending) = (store.clone(), catalog.clone(), session.pending.columns.clone());
-    let opened = Arc::<std::sync::Mutex<HashMap<_, _>>>::default();
-    let tables = Tables { store: store_, catalog: catalog_, names, pending, opened: opened.clone() };
+    let tables = Tables {
+        store: store.clone(),
+        catalog: catalog.clone(),
+        names,
+        pending: session.pending.columns.clone(),
+        opened: Default::default(),
+    };
     let default = ctx.catalog("datafusion").expect("the default catalog exists");
     default.register_schema("public", Arc::new(tables)).ctx("sql")?;
-    default
-        .register_schema("fg", Arc::new(system::Fg::new(store.clone(), catalog.clone(), session.clone())))
-        .ctx("sql")?;
+    let fg = Arc::new(system::Fg::new(store.clone(), catalog.clone(), session.clone()));
+    default.register_schema("fg", fg).ctx("sql")?;
     functions::register(&mut ctx)?;
     crate::classify::plan_views(&ctx, catalog, &rows).await?;
-    // A query's pending views (`Table.of` before its run) plan when what they read exists.
     let views = session.pending.views.iter().map(|(n, s, p)| (n.as_str(), s.as_str(), p.as_str(), true));
-    crate::classify::stand_in(&ctx, Some(catalog), views.collect()).await?;
+    crate::classify::stand_in(&ctx, Some(catalog), views.collect(), None).await?;
     Ok(ctx)
 }
 
-/// Runs a query to completion.
 pub async fn query(store: &Store, catalog: &Catalog, q: &str) -> Result<Vec<RecordBatch>> {
     query_with(store, catalog, q, &Params::None).await
 }
@@ -202,7 +188,6 @@ pub async fn query_with(
     stream_as(store, catalog, &Session::default(), q, params).await?.try_collect().await
 }
 
-/// Runs a query in `session`, yielding each batch as DataFusion produces it.
 pub(crate) async fn stream_as(
     store: &Store,
     catalog: &Catalog,
@@ -211,7 +196,6 @@ pub(crate) async fn stream_as(
     params: &Params,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     let batches = plan(store, catalog, session, q, params).await?.execute_stream().await.ctx("sql")?;
-    // A result with no rows still sends one empty batch, so the reader learns its schema.
     let (empty, sent) = (RecordBatch::new_empty(batches.schema()), Arc::new(AtomicBool::new(false)));
     let seen = sent.clone();
     let rows = batches.inspect(move |_| seen.store(true, Relaxed)).map(|b| b.ctx("sql"));
@@ -219,36 +203,88 @@ pub(crate) async fn stream_as(
     Ok(rows.chain(last.filter_map(futures::future::ready)).boxed())
 }
 
-/// `batch` with each blob column as its content hash (`p.get(hash)` opens it; packs stay internal).
 pub(crate) fn blob_hashes(batch: RecordBatch) -> Result<RecordBatch> {
-    use arrow_array::{Array, cast::AsArray};
-    let blob = |f: &arrow_schema::Field| {
-        f.metadata().get("fg").is_some_and(|t| t == "blob")
-            && matches!(f.data_type(), arrow_schema::DataType::Struct(_))
-    };
-    if !batch.schema().fields().iter().any(|f| blob(f)) {
+    if !batch.schema().fields().iter().any(|f| has_blob(f)) {
         return Ok(batch);
     }
     let (mut fields, mut columns) = (vec![], vec![]);
     for (f, c) in batch.schema().fields().iter().zip(batch.columns()) {
-        if !blob(f) {
-            fields.push(f.clone());
-            columns.push(c.clone());
-            continue;
-        }
-        let s = c.as_struct();
-        let hash =
-            s.column_by_name("hash").ok_or_else(|| Error::Corrupt(format!("blob column {}", f.name())))?;
-        let nulls = arrow_buffer::NullBuffer::union(s.nulls(), hash.nulls());
-        let hash = arrow_array::make_array(hash.to_data().into_builder().nulls(nulls).build()?);
-        fields.push(Arc::new(arrow_schema::Field::new(f.name(), hash.data_type().clone(), true)));
-        columns.push(hash);
+        let (nf, nc) = rewrite_blobs(f, c)?;
+        fields.push(nf);
+        columns.push(nc);
     }
     let schema = arrow_schema::Schema::new_with_metadata(fields, batch.schema().metadata().clone());
     Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
 }
 
-/// The planned query; only queries plan.
+fn is_blob_field(f: &arrow_schema::Field) -> bool {
+    f.metadata().get("fg").is_some_and(|t| t == "blob")
+        && matches!(f.data_type(), arrow_schema::DataType::Struct(_))
+}
+
+fn has_blob(f: &arrow_schema::Field) -> bool {
+    is_blob_field(f)
+        || match f.data_type() {
+            arrow_schema::DataType::Struct(fs) => fs.iter().any(|c| has_blob(c)),
+            arrow_schema::DataType::List(c) | arrow_schema::DataType::LargeList(c) => has_blob(c),
+            _ => false,
+        }
+}
+
+fn rewrite_blobs(
+    f: &arrow_schema::FieldRef,
+    c: &arrow_array::ArrayRef,
+) -> Result<(arrow_schema::FieldRef, arrow_array::ArrayRef)> {
+    use arrow_array::{Array, cast::AsArray};
+    if !has_blob(f) {
+        return Ok((f.clone(), c.clone()));
+    }
+    if is_blob_field(f) {
+        let s = c.as_struct();
+        let hash =
+            s.column_by_name("hash").ok_or_else(|| Error::Corrupt(format!("blob column {}", f.name())))?;
+        let nulls = arrow_buffer::NullBuffer::union(s.nulls(), hash.nulls());
+        let hash = arrow_array::make_array(hash.to_data().into_builder().nulls(nulls).build()?);
+        return Ok((Arc::new(arrow_schema::Field::new(f.name(), hash.data_type().clone(), true)), hash));
+    }
+    match f.data_type() {
+        arrow_schema::DataType::Struct(fs) => {
+            let s = c.as_struct();
+            let (mut nf, mut nc) = (Vec::with_capacity(fs.len()), Vec::with_capacity(fs.len()));
+            for (cf, cc) in fs.iter().zip(s.columns()) {
+                let (rf, rc) = rewrite_blobs(cf, cc)?;
+                nf.push(rf);
+                nc.push(rc);
+            }
+            let fields = arrow_schema::Fields::from(nf);
+            let out = arrow_array::StructArray::try_new(fields.clone(), nc, s.nulls().cloned())?;
+            let rf = f.as_ref().clone().with_data_type(arrow_schema::DataType::Struct(fields));
+            Ok((Arc::new(rf), Arc::new(out)))
+        }
+        arrow_schema::DataType::List(item) => {
+            let l = c.as_list::<i32>();
+            let (ri, rv) = rewrite_blobs(item, l.values())?;
+            let out =
+                arrow_array::ListArray::try_new(ri.clone(), l.offsets().clone(), rv, l.nulls().cloned())?;
+            let rf = f.as_ref().clone().with_data_type(arrow_schema::DataType::List(ri));
+            Ok((Arc::new(rf), Arc::new(out)))
+        }
+        arrow_schema::DataType::LargeList(item) => {
+            let l = c.as_list::<i64>();
+            let (ri, rv) = rewrite_blobs(item, l.values())?;
+            let out = arrow_array::LargeListArray::try_new(
+                ri.clone(),
+                l.offsets().clone(),
+                rv,
+                l.nulls().cloned(),
+            )?;
+            let rf = f.as_ref().clone().with_data_type(arrow_schema::DataType::LargeList(ri));
+            Ok((Arc::new(rf), Arc::new(out)))
+        }
+        _ => Ok((f.clone(), c.clone())),
+    }
+}
+
 pub(crate) async fn plan(
     store: &Store,
     catalog: &Catalog,
@@ -259,7 +295,6 @@ pub(crate) async fn plan(
     let ctx = context_as(store, catalog, session).await?;
     let only_queries =
         SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
-    // A table that cannot open keeps its kind through DataFusion: a collected version stays `Gone`.
     let invalid = |e: DataFusionError| match e.find_root() {
         DataFusionError::External(inner) => match inner.downcast_ref::<Error>() {
             Some(Error::Gone(m)) => Error::Gone(m.clone()),
@@ -283,8 +318,6 @@ pub(crate) async fn plan(
     ctx.execute_logical_plan(plan).await.map_err(invalid)
 }
 
-/// Registers the cluster projects `named` reaches (`project.t` in this org, `org.project.t` in any) as
-/// schemas of their org's catalog; naming another org's project is refused.
 async fn attach(
     ctx: &SessionContext,
     catalog: &Catalog,
@@ -307,22 +340,19 @@ async fn attach(
             return Err(Error::Denied(format!("this token's organization may not read {org}.{project}")));
         }
         let Some((store, cat)) = fleet.project(org, project).await? else { continue };
-        let names = cat.tables().await?.into_iter().filter(|t| t.kind != TableKind::System).map(|t| t.name);
-        let tables = Tables {
-            store,
-            catalog: cat,
-            names: names.collect(),
-            pending: vec![],
-            opened: Default::default(),
-        };
-        let tables: Arc<dyn SchemaProvider> = Arc::new(tables);
+        let names =
+            cat.tables().await?.into_iter().filter(|t| t.kind != TableKind::System).map(|t| t.name).collect();
+        let tables: Arc<dyn SchemaProvider> =
+            Arc::new(Tables { store, catalog: cat, names, pending: vec![], opened: Default::default() });
         if ctx.catalog(org).is_none() {
             ctx.register_catalog(org, Arc::new(MemoryCatalogProvider::new()));
         }
         ctx.catalog(org).expect("registered").register_schema(project, tables.clone()).ctx("sql")?;
         if org == own {
-            let default = ctx.catalog("datafusion").expect("the default catalog exists");
-            default.register_schema(project, tables).ctx("sql")?;
+            ctx.catalog("datafusion")
+                .expect("the default catalog exists")
+                .register_schema(project, tables)
+                .ctx("sql")?;
         }
     }
     Ok(())

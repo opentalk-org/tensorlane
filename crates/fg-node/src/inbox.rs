@@ -1,8 +1,4 @@
-//! What a lease's live edges deliver (core-model §5 "Read order"): each message routed to the live
-//! input it belongs to, queued without holding its writers back (up to a credit of bytes in memory
-//! per input, the rest spilled to the lease's temporary directory and read back in order: the
-//! spilling reorder buffer), then merged by writer (`Writers`). A lone in-order input of one writer
-//! is the exception: its messages keep their edge credit (`fg_link::Owed`) until they go on.
+//! Live-edge spooling (bounded memory + spill) and multi-writer `_pos` merge.
 
 use super::merge::Head;
 use fg_model::ids::{GenId, Pos, TableId};
@@ -16,21 +12,16 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
-/// A live message: its writer, the table it writes (`None`: the coordinator's `Ended` of the
-/// writer, for every input), the message, and the edge credit it holds (`serve::edge`).
 pub(crate) type Tagged = (GenId, Option<TableId>, Msg, Option<fg_link::Owed>);
 
-/// One input's queued messages: in memory up to `budget` bytes, then in a spill file.
 struct Fifo {
     mem: VecDeque<(GenId, Msg, usize, Option<fg_link::Owed>)>,
     bytes: usize,
     budget: usize,
     path: PathBuf,
     file: Option<File>,
-    /// Frames in the file and the read and write offsets.
     spilled: usize,
     at: (u64, u64),
-    /// The input's one writer is held back: its messages keep their edge credit until they go on.
     hold: bool,
 }
 
@@ -39,17 +30,14 @@ impl Fifo {
         self.mem.is_empty() && self.spilled == 0
     }
 
-    /// Queues `msg`; a held input keeps its edge credit until the message goes on.
     fn push(&mut self, (w, msg, owed): (GenId, Msg, Option<fg_link::Owed>)) -> Result<()> {
         let size = msg.batch().map_or(64, |b| b.get_array_memory_size());
-        // A held input never spills: the edge credit its messages keep bounds it.
         if self.hold || self.spilled == 0 && self.bytes + size <= self.budget.max(size) {
             self.bytes += size;
             self.mem.push_back((w, msg, size, owed.filter(|_| self.hold)));
             return Ok(());
         }
-        let data = msg.encode()?;
-        self.write(w, &data).map_err(|e| io(&self.path, &e))
+        self.write(w, &msg.encode()?).map_err(|e| io(&self.path, &e))
     }
 
     fn write(&mut self, w: GenId, data: &[u8]) -> std::io::Result<()> {
@@ -70,8 +58,7 @@ impl Fifo {
 
     fn pop(&mut self) -> Result<(GenId, Msg)> {
         if let Some((w, msg, size, _owed)) = self.mem.pop_front() {
-            self.bytes -= size;
-            return Ok((w, msg));
+            return (self.bytes -= size, Ok((w, msg))).1;
         }
         let (w, data) = self.read().map_err(|e| io(&self.path, &e))?;
         Ok((w, Msg::decode(datafusion::arrow::buffer::Buffer::from_vec(data))?))
@@ -91,7 +78,7 @@ impl Fifo {
         self.at.0 += 16 + len;
         self.spilled -= 1;
         if self.spilled == 0 {
-            file.set_len(0)?; // read back whole: the file starts over
+            file.set_len(0)?;
             self.at = (0, 0);
         }
         Ok((GenId(w), data))
@@ -102,14 +89,10 @@ fn io(path: &Path, e: &std::io::Error) -> Error {
     Error::Failed(format!("live spill {}: {e}", path.display()))
 }
 
-/// An input's table, and whether it holds: an in-order edge of one writer, or none listed yet (`Push`).
 pub(super) fn lone((i, l): &(&super::Input, &fg_model::lease::LiveInput)) -> (TableId, bool) {
     (i.table, i.ordered && l.ordered && l.producers.len() <= 1)
 }
 
-/// Routes `rx` to one queue per input in `tables`, each spilling to `dir` past `budget` bytes; a
-/// message for no input is dropped (its edge is not read here). A lone input marked as one writer's
-/// in-order edge holds its writer back: its messages keep their edge credit until they go on (O-D5).
 pub(crate) fn spool(
     mut rx: mpsc::Receiver<Tagged>,
     tables: &[(TableId, bool)],
@@ -120,8 +103,16 @@ pub(crate) fn spool(
     for &(t, hold) in tables {
         let ((tx, input), (out, rx)) = (mpsc::channel(1), mpsc::channel(1));
         let (mem, file, path) = (VecDeque::new(), None, dir.join(format!("live-{}.spill", t.0)));
-        let hold = hold && tables.len() == 1; // another input's messages would wait behind it
-        let q = Fifo { mem, bytes: 0, budget, path, file, spilled: 0, at: (0, 0), hold };
+        let q = Fifo {
+            mem,
+            bytes: 0,
+            budget,
+            path,
+            file,
+            spilled: 0,
+            at: (0, 0),
+            hold: hold && tables.len() == 1,
+        };
         tokio::spawn(queue(input, out, q));
         ins.insert(t, tx);
         outs.insert(t, rx);
@@ -137,7 +128,6 @@ pub(crate) fn spool(
     outs
 }
 
-/// Takes every message of `input` at once, and hands them to `out` in order as it reads them.
 async fn queue(
     mut input: mpsc::Receiver<(GenId, Msg, Option<fg_link::Owed>)>,
     out: mpsc::Sender<Result<(GenId, Msg)>>,
@@ -152,31 +142,25 @@ async fn queue(
                 None => open = false,
             },
             permit = out.reserve(), if !q.is_empty() => {
-                let Ok(permit) = permit else { return }; // the edge is no longer read
+                let Ok(permit) = permit else { return };
                 let next = q.pop();
                 let failed = next.is_err();
                 permit.send(next);
-                if failed {
-                    return;
-                }
+                if failed { return; }
             }
         }
     }
     if let Some(f) = q.file.take() {
-        drop(f);
-        drop(std::fs::remove_file(&q.path));
+        drop((f, std::fs::remove_file(&q.path)));
     }
 }
 
-/// What a writer may still send: anything (nothing heard yet), only positions above one, nothing.
 enum Frontier {
     Any,
     Above(Pos),
     Ended,
 }
 
-/// One writer of a live edge: its rows not released yet, with its voids in order among them, and
-/// whether its edge opened here (then only its own `Mark::End` or close ends it).
 struct Writer {
     queue: VecDeque<Result<Head, Msg>>,
     frontier: Frontier,
@@ -191,16 +175,11 @@ impl Writer {
     }
 }
 
-/// The live merge of a lease's writers (core-model §5 "Read order"): an ordered input releases a
-/// row once no writer can still send a lower position, as `by_pos` does for fragments, and an
-/// arrival-order input passes everything on. Both end after every writer's `Mark::End`.
 pub(super) struct Writers {
     all: BTreeMap<GenId, Writer>,
     ordered: bool,
-    /// Whether the merged frontier goes on as `Advanced`, and the last one sent.
     marks: bool,
     pub(super) advanced: Option<Pos>,
-    /// Fenced writers: their relets resend their rows, so nothing more of theirs is taken.
     fenced: BTreeSet<GenId>,
 }
 
@@ -211,10 +190,6 @@ impl Writers {
         Writers { all, ordered: live.ordered, marks, advanced, fenced: BTreeSet::new() }
     }
 
-    /// Takes writer `w`'s message (a writer not listed joins); returns what is released. `Push`
-    /// and `Ended` come from the coordinator: a writer granted after the lease, and its release;
-    /// the edge's own messages open it, and its `End` ends it. A released writer whose edge never
-    /// opened, or broke (`serve::edge`), lost rows: the lease fails `Gone` and is relet.
     pub(super) fn take(
         &mut self,
         w: GenId,
@@ -223,12 +198,15 @@ impl Writers {
     ) -> Result<Vec<Msg>> {
         if let Msg::Ended(e) = &msg {
             let lost = self.all.get(&w).is_some_and(|x| !x.opened || matches!(e.outcome, Outcome::Failed(_)));
-            let gone =
-                || Error::Gone(format!("the live edge of gen {} lost rows: relet from the store", w.0));
-            return if lost { Err(gone()) } else { Ok(vec![]) };
+            return match lost {
+                true => {
+                    Err(Error::Gone(format!("the live edge of gen {} lost rows: relet from the store", w.0)))
+                }
+                false => Ok(vec![]),
+            };
         }
         if matches!(msg, Msg::Fence(_)) {
-            self.all.remove(&w); // its queue goes too (core-model §3.5.5)
+            self.all.remove(&w);
             self.fenced.insert(w);
             return self.ready();
         }
@@ -238,14 +216,13 @@ impl Writers {
         let writer = self.all.entry(w).or_insert(Writer::NEW);
         writer.opened |= matches!(msg, Msg::Rows { .. } | Msg::Void(_) | Msg::Mark(_));
         match msg {
-            Msg::Push(_) => {}
+            Msg::Push(_) | Msg::Mark(Mark::Settled(_)) => {}
             Msg::Mark(Mark::End) => writer.frontier = Frontier::Ended,
             Msg::Mark(Mark::Advanced(p)) => match &writer.frontier {
                 Frontier::Above(q) if *q >= p => {}
                 Frontier::Ended => {}
                 _ => writer.frontier = Frontier::Above(p),
             },
-            Msg::Mark(Mark::Settled(_)) => {}
             Msg::Rows { batch, file } if !self.ordered => {
                 return Ok(vec![Msg::Rows { batch: super::project(batch, columns)?, file }]);
             }
@@ -265,8 +242,6 @@ impl Writers {
         self.ready()
     }
 
-    /// The voids due, then the rows below every other writer's next position or frontier; rows
-    /// several writers sent at one position (a row and its cell) go as one.
     fn ready(&mut self) -> Result<Vec<Msg>> {
         let mut out = vec![];
         loop {
@@ -278,7 +253,6 @@ impl Writers {
             let heads = self.all.iter().filter_map(|(w, x)| Some((*w, x.head()?)));
             let Some((i, p)) = heads.min_by(|a, b| a.1.cmp(b.1)) else { break };
             let tied: Vec<GenId> = self.all.iter().filter(|x| x.1.head() == Some(p)).map(|x| *x.0).collect();
-            // The lowest position another writer may still send, and whether it is a frontier.
             let mut bound: Option<(&Pos, bool)> = None;
             for (_, x) in self.all.iter().filter(|(w, _)| !tied.contains(w)) {
                 let b = match (x.head(), &x.frontier) {
@@ -295,7 +269,6 @@ impl Writers {
                 Some(Ok(h)) => h,
                 _ => unreachable!("a head"),
             };
-            // The run of positions below the bound that every tied writer sent, in the same order.
             let first = head(&i);
             let same = |k: usize| {
                 tied.iter().all(|w| head(w).pos.get(head(w).at + k) == first.pos.get(first.at + k))
@@ -322,7 +295,6 @@ impl Writers {
         Ok(self.advance(out))
     }
 
-    /// `out`, then the merged frontier once nothing is held: no writer sends at or below it.
     fn advance(&mut self, mut out: Vec<Msg>) -> Vec<Msg> {
         if !self.marks || self.all.values().any(|x| !x.queue.is_empty()) {
             return out;
@@ -342,8 +314,6 @@ impl Writers {
         out
     }
 
-    /// Whether no writer can still send a row at or below `p`; a live edge has at least one, so
-    /// none heard yet (all granted after the reader, announced by `Push`) passed nothing.
     pub(super) fn passed(&self, p: &Pos) -> bool {
         !self.all.is_empty()
             && self.all.values().all(|x| {
@@ -356,7 +326,6 @@ impl Writers {
             })
     }
 
-    /// Every writer ended and nothing is held.
     pub(super) fn ended(&self) -> bool {
         let done = |x: &Writer| matches!(x.frontier, Frontier::Ended) && x.queue.is_empty();
         !self.all.is_empty() && self.all.values().all(done)

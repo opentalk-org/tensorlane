@@ -1,5 +1,4 @@
-//! Reads across a table's Lance versions: the version under a catalog version, rows by address or
-//! after a position, and changes between versions (deleted rows, added fragments, moved columns).
+//! Lance version lookup, addressed scans, point takes, position-ordered replay, and version diffs.
 
 use crate::Ctx;
 use crate::catalog::Catalog;
@@ -8,37 +7,44 @@ use crate::overlay::{OverlayTable, PLAIN};
 use arrow_array::{BooleanArray, RecordBatch, cast::AsArray};
 use fg_model::ids::{FileId, JobId, Pos, RowAddr, TableId};
 use fg_model::{Error, Result};
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use lance::deps::datafusion::arrow::compute::filter_record_batch;
-use lance::deps::datafusion::prelude::SessionContext;
+use lance::deps::datafusion::prelude::{SessionContext, col};
 use lance_core::utils::deletion::DeletionVector;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-/// The Lance version under catalog version `v` of `t` (O-D1; older versions are their own), and the
-/// job of each version that committed a fragment live at `v` (`_job`).
-pub(crate) async fn lance_version(catalog: &Catalog, t: TableId, v: u64) -> Result<(u64, Jobs)> {
-    let sql = "SELECT version, lance, job FROM versions WHERE table_id = $1 AND (version = $2
-        OR job IS NOT NULL AND version IN (SELECT version FROM files WHERE table_id = $1 AND id = fragment
-        AND version <= $2 AND (retired IS NULL OR retired > $2)))";
-    let rows = crate::catalog::on!(catalog, p => {
-        sqlx::query_as::<_, (i64, i64, Option<JobId>)>(sql).bind(t).bind(v as i64).fetch_all(p).await
-    });
-    let rows = rows.ctx("catalog")?;
+pub(crate) async fn lance_version(
+    catalog: &Catalog,
+    t: TableId,
+    v: u64,
+    files: &[fg_model::record::File],
+) -> Result<(u64, Jobs)> {
+    let mut vs: BTreeSet<u64> = files.iter().filter(|f| f.id == f.fragment).map(|f| f.version).collect();
+    vs.insert(v);
+    let vs: Vec<i64> = vs.into_iter().map(|n| n as i64).collect();
+    let mut rows = Vec::with_capacity(vs.len());
+    for chunk in vs.chunks(500) {
+        let ph = (2..2 + chunk.len()).map(|i| format!("${i}")).collect::<Vec<_>>().join(",");
+        let sql =
+            format!("SELECT version, lance, job FROM versions WHERE table_id = $1 AND version IN ({ph})");
+        let got = crate::catalog::on!(catalog, p => {
+            let q = sqlx::query_as::<_, (i64, i64, Option<JobId>)>(sqlx::AssertSqlSafe(sql.clone())).bind(t);
+            chunk.iter().fold(q, |q, &n| q.bind(n)).fetch_all(p).await
+        });
+        rows.extend(got.ctx("catalog")?);
+    }
     let lance = rows.iter().find(|r| r.0 as u64 == v).map(|r| r.1 as u64).filter(|l| *l > 0);
     Ok((lance.unwrap_or(v), rows.into_iter().filter_map(|(v, _, job)| Some((v as u64, job?))).collect()))
 }
 
-/// The version `v` names among table `name`'s: a number, a job's last, or a call's read (its job's
-/// input committed last by the call's start). `Err(gone)` names none: `gone` when it was collected.
 pub(crate) async fn named(catalog: &Catalog, t: TableId, name: &str, v: &str) -> Result<Result<u64, bool>> {
     let mut call = v.strip_prefix("call-").unwrap_or_default().split('-');
     let (job, started) =
         match (v.parse::<u64>(), v.parse::<JobId>(), call.next().map(str::parse), call.nth(1)) {
             (Ok(n), ..) => {
                 let sql = "SELECT (SELECT count(*) FROM versions WHERE table_id = $1 AND version = $2),
-                    coalesce(max(version), 0) FROM versions WHERE table_id = $1";
+                coalesce(max(version), 0) FROM versions WHERE table_id = $1";
                 let (has, latest) = crate::catalog::on!(catalog, p => {
                     sqlx::query_as::<_, (i64, i64)>(sql).bind(t).bind(n as i64).fetch_one(p).await
                 })
@@ -70,22 +76,19 @@ pub(crate) async fn named(catalog: &Catalog, t: TableId, name: &str, v: &str) ->
     Ok(read.iter().filter(by_start).max().or(read.iter().min()).map_or(Err(false), |&n| at(n).ok_or(true)))
 }
 
-/// The job that committed each version, for the versions that have one.
-pub(crate) type Jobs = std::collections::BTreeMap<u64, JobId>;
+pub(crate) type Jobs = BTreeMap<u64, JobId>;
 
-/// The visible rows of `t` at its head with `_rowaddr`, data columns, in fragment order (literal sync).
 pub async fn addressed(
     store: &Store,
     catalog: &Catalog,
     t: TableId,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     let Some(v) = catalog.head(t).await? else { return Ok(futures::stream::empty().boxed()) };
-    let ds = store.dataset(t, lance_version(catalog, t, v).await?.0).await?;
+    let ds = store.dataset(t, catalog.lance_version(t, v).await?.filter(|&l| l > 0).unwrap_or(v)).await?;
     let rows = ds.scan().with_row_address().try_into_stream().await.ctx("scan")?;
     Ok(rows.map_err(|e| Error::Failed(format!("scan: {e}"))).boxed())
 }
 
-/// Rows of `t` by address at Lance version `v`, in order, data `columns` only (Z-set −1, `by=`).
 pub async fn take(
     store: &Store,
     t: TableId,
@@ -94,12 +97,16 @@ pub async fn take(
     columns: &[&str],
 ) -> Result<RecordBatch> {
     let ds = store.dataset(t, v).await?;
-    // Small files are read whole by one GET (`local::read_small`): a later reader here reuses them.
-    let taken = ds.manifest.fragments.iter().filter(|f| rows.iter().any(|a| a.file().0 == f.id));
-    for d in taken.flat_map(|f| f.files.iter()) {
+    for d in ds
+        .manifest
+        .fragments
+        .iter()
+        .filter(|f| rows.iter().any(|a| a.file().0 == f.id))
+        .flat_map(|f| f.files.iter())
+    {
         if d.file_size_bytes.get().is_some_and(|n| n.get() <= 1 << 20) {
-            let path = format!("{}/data/{}", store.table_path(t), d.path);
-            store.local.read_whole(&object_store::path::Path::from(path));
+            let p = format!("{}/data/{}", store.table_path(t), d.path);
+            store.local.read_whole(&object_store::path::Path::from(p));
         }
     }
     let projection = ds.schema().project(columns).ctx("take")?;
@@ -107,8 +114,6 @@ pub async fn take(
     ds.take_rows(&addrs, projection).await.ctx("take")
 }
 
-/// The rows of `t` at Lance version `v` after `after` in `_pos` order, data `columns` (with `_pos`,
-/// and `_rowaddr` when asked): what a feed replays.
 pub async fn scan_after(
     store: &Store,
     t: TableId,
@@ -116,14 +121,18 @@ pub async fn scan_after(
     after: Option<&Pos>,
     columns: &[&str],
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-    let ctx = SessionContext::new();
     let table = OverlayTable::new(store, t, Some(v), vec![], vec![], PLAIN).await?.with_addr();
-    let mut columns: Vec<_> = columns.iter().map(|c| lance::deps::datafusion::prelude::col(*c)).collect();
-    if !columns.iter().any(|c| c.schema_name().to_string() == "_pos") {
-        columns.push(lance::deps::datafusion::prelude::col("_pos"));
+    let mut cols: Vec<_> = columns.iter().map(|c| col(*c)).collect();
+    if !cols.iter().any(|c| c.schema_name().to_string() == "_pos") {
+        cols.push(col("_pos"));
     }
-    let df = ctx.read_table(Arc::new(table)).ctx("scan")?.select(columns).ctx("scan")?;
-    let df = df.sort_by(vec![lance::deps::datafusion::prelude::col("_pos")]).ctx("scan")?;
+    let df = SessionContext::new()
+        .read_table(Arc::new(table))
+        .ctx("scan")?
+        .select(cols)
+        .ctx("scan")?
+        .sort_by(vec![col("_pos")])
+        .ctx("scan")?;
     let rows = df.execute_stream().await.ctx("scan")?.map_err(|e| Error::Failed(e.to_string()));
     let after = after.cloned();
     let later = move |b: RecordBatch| {
@@ -135,17 +144,13 @@ pub async fn scan_after(
     Ok(rows.and_then(move |b| futures::future::ready(later(b))).boxed())
 }
 
-/// What changed between two Lance versions (F4): deleted rows with address and `_pos`, and added
-/// fragments. Cell runs are named by the catalog `files` (O-D1).
 #[derive(Debug, Default)]
 pub struct VersionDiff {
     pub deleted: Vec<(RowAddr, Pos)>,
     pub added: Vec<FileId>,
-    /// Kept fragments' columns whose values now come from another field or data file, sorted.
     pub moved: Vec<(FileId, String)>,
 }
 
-/// `from` 0: the table had no version yet, so every fragment of `to` is added.
 pub async fn version_diff(store: &Store, t: TableId, from: u64, to: u64) -> Result<VersionDiff> {
     let ids = |ds: &lance::Dataset| ds.fragments().iter().map(|f| f.id).collect::<Vec<_>>();
     if from == 0 {
@@ -173,16 +178,13 @@ pub async fn version_diff(store: &Store, t: TableId, from: u64, to: u64) -> Resu
     let gone: Vec<u64> = futures::future::try_join_all(gone).await?.into_iter().flatten().collect();
     let mut diff = VersionDiff { added, moved: moved(&old, &new), ..Default::default() };
     if !gone.is_empty() {
-        let projection = old.schema().project(&["_pos"]).ctx("diff")?;
-        let batch = old.take_rows(&gone, projection).await.ctx("diff")?;
+        let batch = old.take_rows(&gone, old.schema().project(&["_pos"]).ctx("diff")?).await.ctx("diff")?;
         let pos = Pos::from_arrow(batch.column(0).as_list::<i32>())?;
-        let addrs = gone.into_iter().map(|a| RowAddr::new(FileId(a >> 32), a as u32));
-        diff.deleted = addrs.zip(pos).collect();
+        diff.deleted = gone.into_iter().map(|a| RowAddr::new(FileId(a >> 32), a as u32)).zip(pos).collect();
     }
     Ok(diff)
 }
 
-/// Each column of each fragment both versions hold whose field id or data file differs.
 fn moved(old: &lance::Dataset, new: &lance::Dataset) -> Vec<(FileId, String)> {
     let source = |ds: &lance::Dataset, f: &lance::table::format::Fragment, name: &str| {
         let field = ds.schema().field(name)?;
@@ -194,8 +196,12 @@ fn moved(old: &lance::Dataset, new: &lance::Dataset) -> Vec<(FileId, String)> {
     let mut out = vec![];
     for f in old.manifest().fragments.iter() {
         let Some(g) = new.manifest().fragments.iter().find(|g| g.id == f.id) else { continue };
-        let differs = names.iter().filter(|n| source(old, f, n) != source(new, g, n));
-        out.extend(differs.map(|n| (FileId(f.id), n.clone())));
+        out.extend(
+            names
+                .iter()
+                .filter(|n| source(old, f, n) != source(new, g, n))
+                .map(|n| (FileId(f.id), n.clone())),
+        );
     }
     out
 }

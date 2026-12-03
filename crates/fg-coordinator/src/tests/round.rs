@@ -224,8 +224,9 @@ async fn a_compaction_keeps_a_job_void_committed_after_it_read() {
     let part = Part { generation, table: t, seq: 1, files: data.collect(), ..Part::default() };
     let kept = vec![((generation, t), vec![Pending { part, ids: vec![], probed: 0 }])];
     let jobs = HashMap::from([((generation, t), job)]);
+    let (mut moves, mut cf) = (BTreeMap::new(), BTreeMap::new());
     let chain = (&mut Default::default(), &Default::default(), &mut BTreeMap::new(), true);
-    commit_parts(s, &kept, &jobs, &BTreeMap::new(), chain).await.unwrap();
+    commit_parts(s, &kept, &jobs, &BTreeMap::new(), (&mut moves, &mut cf), chain).await.unwrap();
     let query = "SELECT _id FROM t ORDER BY _id".into();
     let sql = fg_model::rpc::Rpc::Sql { query, params: "[]".into(), ir: None };
     let rows = c.control(sql, vec![]).await.unwrap().rows;
@@ -319,9 +320,8 @@ async fn a_rounds_id_probe_reads_pages_only_on_a_bloom_hit() {
 
 #[tokio::test]
 async fn a_rounds_id_probe_skips_rows_a_committed_delete_removed() {
-    // A restarted call's void of its open link's row committed (here, as a delete); its rewrite in
-    // a later round hit the deleted row: `_id written twice`. A fragment wholly deleted is not in
-    // the head at all, while its `_id` run stays.
+    // A restarted call's void of its open link's row committed; its rewrite must not hit deleted rows.
+    // A wholly deleted fragment is not in the head at all, while its `_id` run stays.
     let (c, _s) = crate::leases::tests::coordinator().await;
     let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
     for (ids, gone) in [(vec!["r1", "r2"], "r1"), (vec!["r3"], "r3")] {

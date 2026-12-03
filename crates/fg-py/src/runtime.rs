@@ -83,8 +83,11 @@ impl Runtime {
         blobs: &Bound<PyDict>,
         options: &Bound<PyDict>,
     ) -> PyResult<()> {
-        let rows = [crate::blobs::blob_rows(Some(blobs))?, frames(rows.0)].concat(); // blobs first
-        self.done(py, Rpc::Define { table: name, options: table_options(options)? }, rows)
+        let (blobs, rpc) = (
+            crate::blobs::blob_paths(Some(blobs))?,
+            Rpc::Define { table: name, options: table_options(options)? },
+        );
+        self.done_blobs(py, rpc, &blobs, frames(rows.0))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -98,8 +101,8 @@ impl Runtime {
         ir: Vec<u8>,
         blobs: Option<&Bound<PyDict>>, // the source's code bundle
     ) -> PyResult<()> {
-        let (options, rows) = (table_options(options)?, crate::blobs::blob_rows(blobs)?);
-        self.done(py, Rpc::DefineWriter { table: name, source, column, options, ir }, rows)
+        let (options, blobs) = (table_options(options)?, crate::blobs::blob_paths(blobs)?);
+        self.done_blobs(py, Rpc::DefineWriter { table: name, source, column, options, ir }, &blobs, vec![])
     }
 
     fn define_view(&self, py: Python<'_>, name: String, sql: String, params: &Bound<PyAny>) -> PyResult<()> {
@@ -113,8 +116,8 @@ impl Runtime {
         rows: PyArrowType<RecordBatch>,
         blobs: &Bound<PyDict>,
     ) -> PyResult<()> {
-        let rows = [crate::blobs::blob_rows(Some(blobs))?, vec![rows.0]].concat(); // blobs first
-        self.done(py, Rpc::Append { table: name }, rows)
+        let blobs = crate::blobs::blob_paths(Some(blobs))?;
+        self.done_blobs(py, Rpc::Append { table: name }, &blobs, vec![rows.0])
     }
 
     fn update(
@@ -125,8 +128,8 @@ impl Runtime {
         row: PyArrowType<RecordBatch>,
         blobs: &Bound<PyDict>,
     ) -> PyResult<()> {
-        let rows = [crate::blobs::blob_rows(Some(blobs))?, vec![row.0]].concat(); // blobs first
-        self.done(py, Rpc::Update { table: name, id: row_id }, rows)
+        let blobs = crate::blobs::blob_paths(Some(blobs))?;
+        self.done_blobs(py, Rpc::Update { table: name, id: row_id }, &blobs, vec![row.0])
     }
 
     fn delete(&self, py: Python<'_>, name: String, row_id: String) -> PyResult<()> {
@@ -166,8 +169,8 @@ impl Runtime {
     ) -> PyResult<String> {
         let workers = workers.iter().map(|w| worker(w.cast()?)).collect::<PyResult<_>>()?;
         let submit = Submit { ir, options: run_options(options)?, workers, meta: job_meta(meta)? };
-        let rows = crate::blobs::blob_rows(blobs)?;
-        match block(py, self.client().rpc(Rpc::Run(Box::new(submit)), rows)).py()?.0 {
+        let blobs = crate::blobs::blob_paths(blobs)?;
+        match block(py, self.client().rpc_blobs(Rpc::Run(Box::new(submit)), &blobs, vec![])).py()?.0 {
             Reply::Job(job) => Ok(job.to_string()),
             other => Err(unexpected(&other)).py(),
         }
@@ -356,8 +359,18 @@ impl Runtime {
     }
 
     fn done(&self, py: Python<'_>, rpc: Rpc, rows: Vec<RecordBatch>) -> PyResult<()> {
+        self.done_blobs(py, rpc, &[], rows)
+    }
+
+    fn done_blobs(
+        &self,
+        py: Python<'_>,
+        rpc: Rpc,
+        blobs: &[(String, std::path::PathBuf)],
+        rows: Vec<RecordBatch>,
+    ) -> PyResult<()> {
         matches!(self.conn, Conn::Cluster(_)).then(|| crate::errors::cluster_store(&rpc)).transpose()?;
-        block(py, self.client().rpc(rpc, rows)).py().map(drop)
+        block(py, self.client().rpc_blobs(rpc, blobs, rows)).py().map(drop)
     }
 
     /// One request; ctrl-c meanwhile raises `KeyboardInterrupt`.
@@ -375,11 +388,9 @@ impl Runtime {
     }
 }
 
-/// A literal's frames: equal slices of at most about `FRAME` bytes, which the coordinator syncs
-/// as they arrive (its cap is per frame, 64 MiB).
+/// Equal slices of at most ~32 MiB so the coordinator syncs as frames arrive (64 MiB frame cap).
 fn frames(rows: RecordBatch) -> Vec<RecordBatch> {
-    const FRAME: usize = 32 << 20;
-    let (n, k) = (rows.num_rows(), rows.get_array_memory_size().div_ceil(FRAME));
+    let (n, k) = (rows.num_rows(), rows.get_array_memory_size().div_ceil(32 << 20));
     if k <= 1 || n <= 1 {
         return vec![rows];
     }

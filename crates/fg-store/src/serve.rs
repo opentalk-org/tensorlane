@@ -1,34 +1,46 @@
-//! The serve layer: SQL under a grant, as a stream. A request is authorized before any data is
-//! read, so a refused peer gets only the error; results go out batch by batch.
+//! Serve layer: authorized streaming SQL, `fg.tables` metadata, and pushdown `fg.versions`.
 
+use crate::Ctx;
 use crate::auth::{Access, Grant, authorize};
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, on};
 use crate::objstore::Store;
 use crate::sql::{self, Params};
-use arrow_array::RecordBatch;
+use arrow_array::{
+    ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray, new_null_array,
+};
+use arrow_schema::{DataType, SchemaRef, SortOptions};
 use fg_model::Result;
 use fg_model::fleet::Project;
 use fg_model::ids::{JobId, Key, TableId};
-use fg_model::record::Query;
+use fg_model::record::{Query, TableKind};
 use fg_model::rpc::TokenKind;
-use futures::StreamExt;
-use futures::future::BoxFuture;
-use futures::stream::BoxStream;
+use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
+use lance::deps::datafusion::catalog::{Session as DfSession, TableProvider};
+use lance::deps::datafusion::common::{ScalarValue, tree_node::TreeNodeRecursion};
+use lance::deps::datafusion::error::{DataFusionError, Result as DfResult};
+use lance::deps::datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use lance::deps::datafusion::logical_expr::{
+    BinaryExpr, Expr, Operator, TableProviderFilterPushDown, TableType,
+};
+use lance::deps::datafusion::physical_expr::{
+    EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr, expressions::Column,
+};
+use lance::deps::datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties, SortOrderPushdownResult,
+    execution_plan::Boundedness, execution_plan::EmissionType, stream::RecordBatchStreamAdapter,
+};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 
-/// The organization of a store without a `projects` row (local mode).
 pub const LOCAL_ORG: &str = "local";
 
-/// The organization owning the catalog's project.
 pub async fn org(cat: &Catalog) -> Result<String> {
     let q = Query { order: Some("id".into()), limit: Some(1), ..Default::default() };
-    let project = cat.rows::<Project>(q).await?.pop();
-    Ok(project.map_or_else(|| LOCAL_ORG.to_owned(), |p| p.org))
+    Ok(cat.rows::<Project>(q).await?.pop().map_or_else(|| LOCAL_ORG.to_owned(), |p| p.org))
 }
 
-/// One lease a node holds, as `fg.nodes.leases` lists it; never stored.
 #[derive(Clone, Debug, Serialize)]
 pub struct NodeLease {
     #[serde(skip)]
@@ -47,8 +59,6 @@ pub struct LeaseSet {
     pub hi: u32,
 }
 
-/// What a SQL session sees: `org` scopes fleet tables (`None`: all), `leases` fill `fg.nodes.leases`,
-/// `pending` is this query's, `fleet` the cluster's other projects.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Session {
     pub(crate) org: Option<String>,
@@ -57,32 +67,35 @@ pub(crate) struct Session {
     pub(crate) fleet: Option<Arc<dyn Fleet>>,
 }
 
-/// A handle's unsubmitted definitions: `columns` read as current recipes, `views` planned if they can.
 #[derive(Clone, Debug, Default)]
 pub struct Pending {
     pub columns: Vec<(TableId, String, Key)>,
     pub views: Vec<(String, String, String)>,
 }
 
-/// The projects of a cluster, for SQL naming another (`project.t`) and for `fg.projects`.
 pub trait Fleet: Send + Sync + std::fmt::Debug {
-    /// The cluster's catalog, whose `projects` rows list every project.
     fn catalog(&self) -> &Catalog;
-    /// The store and catalog of `org`'s project `name`, opened on first use; `None` when missing.
     fn project<'a>(&'a self, org: &'a str, name: &'a str) -> BoxFuture<'a, Result<Option<(Store, Catalog)>>>;
-    /// Removes project `name` of `org`: its row, its coordinator and every object of its store.
     fn remove<'a>(&'a self, org: &'a str, name: &'a str) -> BoxFuture<'a, Result<()>>;
-    /// A join URI a new node joins the cluster with (`fg cluster token`).
     fn join(&self) -> BoxFuture<'_, Result<String>>;
-    /// Stops admitting the node whose certificate's common name is `cert` (`fg cluster rm`).
     fn forget<'a>(&'a self, cert: &'a str) -> BoxFuture<'a, Result<()>>;
-    /// `fg update VERSION`: installs it, then the cluster restarts on it.
     fn update<'a>(&'a self, version: &'a str) -> BoxFuture<'a, Result<String>>;
 }
 
-/// Runs `q` for `grant`, streaming its batches; `leases` are the coordinator's live ones. Nothing is
-/// written to the catalog.
 pub async fn serve_sql(
+    at: (&Store, &Catalog),
+    grant: &Grant,
+    q: &str,
+    p: &Params,
+    leases: &[NodeLease],
+    pending: &Pending,
+    fleet: Option<&Arc<dyn Fleet>>,
+) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    let s = serve_raw(at, grant, q, p, leases, pending, fleet).await?;
+    Ok(s.map(|b| b.and_then(sql::blob_hashes)).boxed())
+}
+
+pub async fn serve_raw(
     (store, cat): (&Store, &Catalog),
     grant: &Grant,
     q: &str,
@@ -93,49 +106,51 @@ pub async fn serve_sql(
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     authorize(grant, &Access::Sql { org: &org(cat).await?, shared: &[] })?;
     let org = grant.org.clone().filter(|_| grant.kind != TokenKind::Owner);
-    let (leases, pending, fleet) = (leases.to_vec(), pending.clone(), fleet.cloned());
-    let session = Session { org, leases, pending, fleet };
-    Ok(sql::stream_as(store, cat, &session, q, p).await?.map(|b| b.and_then(sql::blob_hashes)).boxed())
+    let session = Session { org, leases: leases.to_vec(), pending: pending.clone(), fleet: fleet.cloned() };
+    sql::stream_as(store, cat, &session, q, p).await
 }
 
 #[cfg(test)]
 #[path = "tests/serve.rs"]
 mod tests;
 
-/// The visible data columns `{name, type}` of table `of` at its head (`fg.tables.columns`) and its
-/// live rows (`fg.tables.rows`).
-pub(crate) async fn data_columns(store: &Store, c: &Catalog, of: &str) -> Result<(Vec<Value>, Option<u64>)> {
-    let Some(t) = c.table_id(of).await? else { return Ok((vec![], None)) };
-    let Some(head) = c.head_row(t).await?.filter(|h| h.lance > 0) else { return Ok((vec![], None)) };
-    let manifest = store.manifest(t, head.lance).await?;
-    let rows = manifest.fragments.iter().map(|f| f.num_rows().map(|n| n as u64)).sum::<Option<u64>>();
-    let schema = arrow_schema::Schema::from(&manifest.schema);
-    let visible = schema.fields().iter().filter(|f| !f.name().starts_with('_'));
-    let typed = visible.map(|f| match serde_json::to_value(f.data_type()) {
-        Ok(Value::String(ty)) => serde_json::json!({ "name": f.name(), "type": ty }),
-        _ => serde_json::json!({ "name": f.name(), "type": f.data_type().to_string() }),
-    });
-    Ok((typed.collect(), rows))
+/// Visible data columns `{name, type}` and live rows of every live table at its head (`fg.tables`).
+pub(crate) async fn all_data_columns(
+    store: &Store,
+    c: &Catalog,
+) -> Result<HashMap<String, (Vec<Value>, Option<u64>)>> {
+    let sql = "SELECT t.name, h.table_id, h.lance FROM tables t JOIN heads h ON h.table_id = t.id
+        WHERE t.dropped IS NULL AND t.kind <> 'system' AND substr(t.name, 1, 1) <> '_' AND h.lance > 0";
+    let heads: Vec<(String, TableId, i64)> =
+        on!(c, p => sqlx::query_as(sql).fetch_all(p).await).ctx("fg.tables")?;
+    let list: Vec<(TableId, u64)> = heads.iter().map(|&(_, t, l)| (t, l as u64)).collect();
+    let manifests = crate::lancefile::read_manifests(store, &list).await?;
+    let mut out = HashMap::with_capacity(heads.len());
+    for ((name, _, _), m) in heads.into_iter().zip(manifests) {
+        let rows = m.fragments.iter().map(|f| f.num_rows().map(|n| n as u64)).sum::<Option<u64>>();
+        let typed = m.schema.fields.iter().filter(|f| !f.name.starts_with('_')).map(|f| {
+            let dt = f.data_type();
+            let ty = match &dt {
+                DataType::Int64 => Value::String("Int64".into()),
+                DataType::Utf8 => Value::String("Utf8".into()),
+                DataType::Float64 => Value::String("Float64".into()),
+                DataType::Boolean => Value::String("Boolean".into()),
+                DataType::Binary => Value::String("Binary".into()),
+                _ => match serde_json::to_value(&dt) {
+                    Ok(v @ Value::String(_)) => v,
+                    _ => Value::String(dt.to_string()),
+                },
+            };
+            serde_json::json!({ "name": f.name, "type": ty })
+        });
+        out.insert(name, (typed.collect(), rows));
+    }
+    Ok(out)
 }
 
-use arrow_array::{ArrayRef, Int64Array, StringArray, TimestampMicrosecondArray, new_null_array};
-use arrow_schema::{DataType, SchemaRef, SortOptions};
-use lance::deps::datafusion::catalog::{Session as DfSession, TableProvider};
-use lance::deps::datafusion::common::{ScalarValue, tree_node::TreeNodeRecursion};
-use lance::deps::datafusion::error::{DataFusionError, Result as DfResult};
-use lance::deps::datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use lance::deps::datafusion::logical_expr::{
-    BinaryExpr, Expr, Operator, TableProviderFilterPushDown, TableType,
-};
-use lance::deps::datafusion::physical_expr::expressions::Column;
-use lance::deps::datafusion::physical_expr::{
-    EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr,
-};
-use lance::deps::datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use lance::deps::datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use lance::deps::datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties, SortOrderPushdownResult,
-};
+const VER_ROWS: &str = "CASE WHEN v.rows > 0 THEN v.rows ELSE coalesce((SELECT CAST(max(n) AS BIGINT) FROM \
+    (SELECT sum(f.rows) AS n FROM files f WHERE f.table_id = v.table_id AND f.version = v.version \
+     AND f.column_name IS NOT NULL GROUP BY f.column_name) c), 0) END";
 
 /// Pushes `WHERE table_name = ...`, `ORDER BY version [DESC|ASC]` and `LIMIT` of `fg.versions` to SQL.
 #[derive(Debug)]
@@ -158,32 +173,40 @@ pub(crate) async fn versions_batch(
     desc: bool,
     limit: Option<usize>,
 ) -> Result<RecordBatch> {
-    use crate::Ctx;
     type Row = (String, i64, Option<String>, Option<i64>, i64);
     let dir = if desc { "DESC" } else { "ASC" };
-    let (filter, ord) = match table {
-        Some(_) => ("AND t.name = $1", format!("v.version {dir}")),
-        None => ("", format!("t.name, v.version {dir}")),
+    let r: Vec<Row> = if let Some(name) = table {
+        let Some(tid) = catalog.table_id(name).await? else { return Ok(RecordBatch::new_empty(schema)) };
+        if catalog.table_row(tid).await?.kind == TableKind::System {
+            return Ok(RecordBatch::new_empty(schema));
+        }
+        let lim = if limit.is_some() { "LIMIT $2" } else { "" };
+        let sql = format!(
+            "SELECT v.version, v.job, v.committed, {VER_ROWS} FROM versions v \
+             WHERE v.table_id = $1 AND v.kind <> 'system' ORDER BY v.version {dir} {lim}"
+        );
+        type One = (i64, Option<String>, Option<i64>, i64);
+        let rows: Vec<One> = on!(catalog, p => {
+            let mut q = sqlx::query_as::<_, One>(sqlx::AssertSqlSafe(&*sql)).bind(tid);
+            if let Some(l) = limit { q = q.bind(l as i64); }
+            q.fetch_all(p).await
+        })
+        .ctx("fg.versions")?;
+        rows.into_iter().map(|(v, j, c, n)| (name.to_owned(), v, j, c, n)).collect()
+    } else {
+        let lim = if limit.is_some() { "LIMIT $1" } else { "" };
+        let sql = format!(
+            "SELECT t.name, v.version, v.job, v.committed, {VER_ROWS} FROM versions v \
+             JOIN tables t ON t.id = v.table_id WHERE t.kind <> 'system' AND v.kind <> 'system' \
+             ORDER BY t.name, v.version {dir} {lim}"
+        );
+        on!(catalog, p => {
+            let mut q = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(&*sql));
+            if let Some(l) = limit { q = q.bind(l as i64); }
+            q.fetch_all(p).await
+        })
+        .ctx("fg.versions")?
     };
-    let lim = match (limit, table) {
-        (Some(_), Some(_)) => "LIMIT $2",
-        (Some(_), None) => "LIMIT $1",
-        (None, _) => "",
-    };
-    let sql = format!(
-        "SELECT t.name, v.version, v.job, v.committed, CASE WHEN v.rows > 0 THEN v.rows ELSE coalesce((SELECT \
-         CAST(max(n) AS BIGINT) FROM (SELECT sum(f.rows) AS n FROM files f WHERE f.table_id = v.table_id \
-         AND f.version = v.version AND f.column_name IS NOT NULL GROUP BY f.column_name) c), 0) END \
-         FROM versions v JOIN tables t ON t.id = v.table_id \
-         WHERE t.kind <> 'system' AND v.kind <> 'system' {filter} ORDER BY {ord} {lim}"
-    );
-    let r: Vec<Row> = crate::catalog::on!(catalog, p => {
-        let mut q = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(&*sql));
-        if let Some(t) = table { q = q.bind(t); }
-        if let Some(l) = limit { q = q.bind(l as i64); }
-        q.fetch_all(p).await
-    })
-    .ctx("fg.versions")?;
     let (n, ts) = (r.len(), TimestampMicrosecondArray::from_iter(r.iter().map(|x| x.3)));
     let cols: Vec<ArrayRef> = vec![
         Arc::new(StringArray::from_iter_values(r.iter().map(|x| &x.0))),
@@ -220,13 +243,11 @@ impl TableProvider for VersionsTable {
     }
     fn supports_filters_pushdown(&self, filters: &[&Expr]) -> DfResult<Vec<TableProviderFilterPushDown>> {
         let mut seen = false;
-        Ok(filters
-            .iter()
-            .map(|f| match table_eq(f) {
-                Some(_) if !std::mem::replace(&mut seen, true) => TableProviderFilterPushDown::Exact,
-                _ => TableProviderFilterPushDown::Unsupported,
-            })
-            .collect())
+        let map = |f: &&Expr| match table_eq(f) {
+            Some(_) if !std::mem::replace(&mut seen, true) => TableProviderFilterPushDown::Exact,
+            _ => TableProviderFilterPushDown::Unsupported,
+        };
+        Ok(filters.iter().map(map).collect())
     }
     async fn scan(
         &self,
@@ -236,17 +257,10 @@ impl TableProvider for VersionsTable {
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let proj = projection.cloned().unwrap_or_else(|| (0..self.schema.fields().len()).collect());
-        let schema = Arc::new(self.schema.project(&proj)?);
-        let table = filters.iter().find_map(table_eq);
-        Ok(Arc::new(VersionsExec::new(
-            self.catalog.clone(),
-            self.schema.clone(),
-            schema,
-            proj,
-            table,
-            false,
-            limit,
-        )))
+        let (schema, table) = (Arc::new(self.schema.project(&proj)?), filters.iter().find_map(table_eq));
+        let exec =
+            VersionsExec::new(self.catalog.clone(), self.schema.clone(), schema, proj, table, false, limit);
+        Ok(Arc::new(exec))
     }
 }
 
@@ -335,15 +349,14 @@ impl ExecutionPlan for VersionsExec {
             && order.len() == 1
             && order[0].expr.downcast_ref::<Column>().is_some_and(|c| c.name() == "version")
         {
-            let next = VersionsExec::new(
+            let (cat, full, sc, proj, tbl) = (
                 self.catalog.clone(),
                 self.full.clone(),
                 self.schema.clone(),
                 self.proj.clone(),
                 self.table.clone(),
-                order[0].options.descending,
-                None,
             );
+            let next = VersionsExec::new(cat, full, sc, proj, tbl, order[0].options.descending, None);
             return Ok(SortOrderPushdownResult::Exact { inner: Arc::new(next) });
         }
         Ok(SortOrderPushdownResult::Unsupported)

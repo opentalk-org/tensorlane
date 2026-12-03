@@ -1,6 +1,4 @@
-//! The one control handler: every client `Rpc`, from local mode and from `rpc/<n>` streams.
-//! Edits run under their table's commit lock; SQL, `get` and job requests read the catalog and
-//! the store. Requests of later MVPs answer with an `Invalid` error naming the MVP.
+//! Control RPC handler for local mode and `rpc/<n>` streams.
 
 use crate::jobs::ControlError;
 use crate::literal::Frames;
@@ -20,7 +18,6 @@ use std::time::Duration;
 
 pub(crate) type Answer = Result<ControlAnswer, ControlError>;
 
-/// How long a status request waits for the job to end.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Wait {
     Now,
@@ -32,22 +29,19 @@ fn reply(reply: Reply) -> Answer {
     Ok(ControlAnswer { reply, rows: vec![] })
 }
 
-/// The cluster of `fg server`: join URIs and updates are its.
 fn fleet(s: &Shared) -> Result<&Arc<dyn fg_store::serve::Fleet>> {
     s.projects.get().ok_or_else(|| Error::Invalid("this needs a cluster (`fg server`)".into()))
 }
 
-/// `Reply::Done` once `done` succeeded.
-fn done(done: Result<()>) -> Answer {
-    done?;
+fn done(res: Result<()>) -> Answer {
+    res?;
     reply(Reply::Done)
 }
 
-/// Edit `edit` of table `name` under its commit lock; then the table's followers hear of it.
-async fn edit(s: &Shared, name: &str, edit: impl Future<Output = Result<()>>) -> Answer {
+async fn edit(s: &Shared, name: &str, f: impl Future<Output = Result<()>>) -> Answer {
     let t = s.table(name).await?;
     let _lock = s.locks.lock([t]).await;
-    fg_store::objstore::deferring(edit).await?;
+    fg_store::objstore::deferring(f).await?;
     s.edited(t).await;
     rows(vec![])
 }
@@ -56,30 +50,27 @@ fn rows(rows: Vec<RecordBatch>) -> Answer {
     Ok(ControlAnswer { reply: Reply::Done, rows })
 }
 
-/// The SQL and parameters of a client query (`Rpc::Sql`, `Rpc::Get`); `None` for other requests.
 pub(crate) fn query_of(rpc: &Rpc) -> Option<Result<Query>> {
     match rpc {
         Rpc::Sql { query, params: p, ir } => {
-            Some(Params::from_json(p).map(|p| Query { sql: query.clone(), p, ir: ir.clone() }))
+            Some(Params::from_json(p).map(|p| Query { sql: query.clone(), p, ir: ir.clone(), raw: false }))
         }
         Rpc::Get { table, column, ir } => {
             let sql = format!("SELECT {} FROM {} ORDER BY _pos", quote(column), quote(table));
-            Some(Ok(Query { sql, p: Params::None, ir: ir.clone() }))
+            Some(Ok(Query { sql, p: Params::None, ir: ir.clone(), raw: true }))
         }
         Rpc::Logs { job, op, .. } => Some(Ok(logs_query(*job, op.as_deref(), None))),
         _ => None,
     }
 }
 
-/// A client query: its SQL, parameters, and the client handle's pending definitions (`ir`).
 pub(crate) struct Query {
     pub(crate) sql: String,
     pub(crate) p: Params,
     pub(crate) ir: Option<Vec<u8>>,
+    pub(crate) raw: bool,
 }
 
-/// The pending definitions of `ir`, read by one query only: its columns on tables that exist and
-/// its views (`Table.of`) that do not.
 async fn pending(s: &Shared, ir: Option<&[u8]>) -> Result<Pending> {
     let Some(ir) = ir else { return Ok(Pending::default()) };
     let mut out = Pending::default();
@@ -97,12 +88,11 @@ async fn pending(s: &Shared, ir: Option<&[u8]>) -> Result<Pending> {
     Ok(out)
 }
 
-/// `Job.logs`: the job's `fg.logs` lines (of `op`) in time order, after time `after` (µs), with it as `t`.
 pub(crate) fn logs_query(job: JobId, op: Option<&str>, after: Option<i64>) -> Query {
     let op = op.map_or(String::new(), |o| format!(" AND op = '{}'", o.replace('\'', "''")));
     let after = after.map_or(String::new(), |t| format!(" AND CAST(time AS BIGINT) > {t}"));
     let sql = format!("SELECT line, CAST(time AS BIGINT) AS t FROM fg.logs WHERE job = '{job}'{op}{after}");
-    Query { sql: sql + " ORDER BY time, _id", p: Params::None, ir: None }
+    Query { sql: sql + " ORDER BY time, _id", p: Params::None, ir: None, raw: false }
 }
 
 fn quote(n: &str) -> String {
@@ -123,22 +113,40 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         Rpc::Append { table } if batches.is_empty() => reply(Reply::Write(s.write_grant(&table).await?)),
         Rpc::Append { table } => {
-            let rows = crate::rows::edit_rows(s, batches).await?;
-            edit(s, &table, s.append(&cx, &table, &rows)).await
+            let (batch, t) = (crate::rows::edit_rows(s, batches).await?, s.table(&table).await?);
+            {
+                let _lock = s.locks.lock([t]).await;
+                fg_store::objstore::deferring(s.append(&cx, &table, &batch)).await?;
+            }
+            if (s.notices.receiver_count() > 0 || s.follows(t, None, &[]))
+                && let Ok(Some(head)) = s.catalog.head_row(t).await
+            {
+                s.notify_round([(t, head.version)].into(), vec![]).await;
+            }
+            rows(vec![])
         }
         Rpc::Update { table, id } => {
-            let rows = crate::rows::edit_rows(s, batches).await?;
-            edit(s, &table, crate::edits::update(&cx, &table, &id, &rows)).await
+            let r = crate::rows::edit_rows(s, batches).await?;
+            edit(s, &table, crate::edits::update(&cx, &table, &id, &r)).await
         }
-        Rpc::Delete { table, ids } => edit(s, &table, crate::edits::delete(&cx, &table, &ids)).await,
+        Rpc::Delete { table, ids } => {
+            let t = s.table(&table).await?;
+            let _lock = s.locks.lock([t]).await;
+            let prev = s.catalog.head(t).await?;
+            fg_store::objstore::deferring(crate::edits::delete(&cx, &table, &ids)).await?;
+            if let Ok(Some(head)) = s.catalog.head_row(t).await {
+                s.facts.bumped(t, prev, head.version);
+                s.notify_round([(t, head.version)].into(), vec![]).await;
+            }
+            rows(vec![])
+        }
         Rpc::Run(submit) => {
             s.put_blobs(&batches, true).await?;
             reply(Reply::Job(s.submit(None, &submit).await?))
         }
         Rpc::Wait { job, timeout_ms } => {
             let wait = timeout_ms.map_or(Wait::End, |ms| Wait::AtMost(Duration::from_millis(ms)));
-            let (state, _) = s.status(job, wait).await?;
-            reply(Reply::State(state))
+            reply(Reply::State(s.status(job, wait).await?.0))
         }
         Rpc::Status { job } => {
             let (state, error) = s.status(job, Wait::Now).await?;
@@ -155,7 +163,6 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             let q = query_of(&rpc).expect("a query")?;
             rows(s.serve_query(&q, &crate::server::LOCAL).await?.try_collect().await?)
         }
-        // K15: local mode has one project.
         Rpc::Open { project, .. } => {
             fg_store::lease::claim(&s.store, &project).await?;
             reply(Reply::Opened { project: 1 })
@@ -170,7 +177,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             let t = s.idle(&table).await?;
             match s.computed(t, &table, &column).await {
                 Err(Error::NotFound(_)) => {
-                    let _lock = s.locks.lock([t]).await; // an input column's drop writes t's next version
+                    let _lock = s.locks.lock([t]).await;
                     crate::edits::drop_column(&cx, &table, &column).await?
                 }
                 found => {
@@ -194,20 +201,20 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
                     return Err(Error::Invalid(format!("column {table}.{new} exists or is reserved")).into());
                 }
                 match computed {
-                    // An input column: its Lance field, renamed in place at t's next version, after
-                    // fresh fragment ids (a crash between costs a recompute) so every reader recomputes.
                     Err(Error::NotFound(_)) if schema.field_with_name(&old).is_ok() => {
                         let _lock = s.locks.lock([t]).await;
                         let recipes = s.catalog.recipes(t).await?;
                         let args = recipes.iter().map(|r| (r.column_name.as_str(), &r.args.0[..]));
                         let kept = crate::rows::carried(args, &[old.clone(), new.clone()].into());
-                        let stale =
-                            recipes.iter().map(|r| &r.column_name).filter(|c| !kept.contains(&c.as_str()));
-                        let stale: Vec<String> = stale.cloned().collect();
+                        let stale: Vec<_> = recipes
+                            .iter()
+                            .map(|r| &r.column_name)
+                            .filter(|c| !kept.contains(&c.as_str()))
+                            .cloned()
+                            .collect();
                         crate::literal::rewrite(&cx, t, &tables::Reshape::Recompute(&stale)).await?;
-                        let rename =
-                            async |lance| tables::rename_field(&s.store, t, lance, &old, Some(&new)).await;
-                        crate::edits::schema_edit(&s.catalog, t, rename).await?;
+                        let ren = async |l| tables::rename_field(&s.store, t, l, &old, Some(&new)).await;
+                        crate::edits::schema_edit(&s.catalog, t, ren).await?;
                         s.edited(t).await;
                     }
                     computed => {
@@ -240,7 +247,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             let all =
                 crate::indexes::with_writers(&s.catalog, (&table, &source, column.clone()), &ir).await?;
             crate::facts::plan(&s.store, &s.catalog, &s.facts, &all, None).await?;
-            s.put_blobs(&batches, false).await?; // the source's code bundle (none for a copy of stored rows)
+            s.put_blobs(&batches, false).await?;
             let bundle = crate::rows::blob_rows(&batches)?.first().map(|b| b.0.to_owned());
             crate::indexes::define_writer(&s.catalog, &table, source, column, (&ir, bundle)).await?;
             s.place(&table, options.store.as_deref()).await?;
@@ -278,12 +285,17 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             let plan =
                 crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir, Some(&Default::default())).await?;
             let tables = s.catalog.tables().await?.into_iter().map(|t| t.name).collect();
-            let groups = Default::default();
-            let d = fg_logic::diagram::diagram(&plan.graph, &plan.selection, &plan.views, &tables, &groups);
+            let d = fg_logic::diagram::diagram(
+                &plan.graph,
+                &plan.selection,
+                &plan.views,
+                &tables,
+                &Default::default(),
+            );
             reply(Reply::Diagram(crate::edges::drawn(s, &plan, d).await?.to_string()))
         }
         Rpc::Gc { target: Some(t) } if t.starts_with("cache:") => {
-            s.drop_cache(&t[6..]).await?; // its runs are retired now and swept with their versions
+            s.drop_cache(&t[6..]).await?;
             reply(Reply::Gc(Default::default()))
         }
         Rpc::Gc { target } => reply(Reply::Gc(s.gc(target).await?)),
@@ -299,21 +311,27 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
 }
 
 impl Shared {
-    /// A client query through the serve layer, authorized and scoped by the link's `grant`, as a
-    /// stream; other projects of the cluster resolve through `Coordinator::set_projects`.
     pub(crate) async fn serve_query(&self, q: &Query, grant: &Grant) -> Result<Frames<'static>> {
         let org = fg_store::serve::org(&self.catalog).await?;
         let leases = self.fleet.lock().unwrap().node_leases(&org, "local");
         let pending = pending(self, q.ir.as_deref()).await?;
-        let (sql, projects, at) = (&q.sql, self.projects.get(), (&self.store, &self.catalog));
-        fg_store::serve::serve_sql(at, grant, sql, &q.p, &leases, &pending, projects).await
+        let at = (&self.store, &self.catalog);
+        match q.raw {
+            true => {
+                fg_store::serve::serve_raw(at, grant, &q.sql, &q.p, &leases, &pending, self.projects.get())
+                    .await
+            }
+            false => {
+                fg_store::serve::serve_sql(at, grant, &q.sql, &q.p, &leases, &pending, self.projects.get())
+                    .await
+            }
+        }
     }
 
     pub(crate) async fn table(&self, name: &str) -> Result<TableId> {
         self.catalog.table_id(name).await?.ok_or_else(|| Error::NotFound(format!("table {name:?}")))
     }
 
-    /// Table `name`, which no running job writes.
     pub(crate) async fn idle(&self, name: &str) -> Result<TableId> {
         let t = self.table(name).await?;
         match self.claims.lock().unwrap().iter().find(|((c, _), _)| *c == t) {
@@ -322,8 +340,6 @@ impl Shared {
         }
     }
 
-    /// Fails unless `column` of `t` is a computed column (system and input columns live in the
-    /// Lance schema, which these edits do not change).
     async fn computed(&self, t: TableId, table: &str, column: &str) -> Result<()> {
         if column.starts_with('_') {
             return Err(Error::Invalid(format!("{table}.{column} is a system column")));
@@ -334,15 +350,13 @@ impl Shared {
         }
     }
 
-    /// A job's state and why it failed, after waiting as `wait` says for a terminal state.
     pub(crate) async fn status(&self, job: JobId, wait: Wait) -> Result<(JobState, Option<String>)> {
         let status = match wait {
             Wait::Now => self.jobs.status(job),
             Wait::End => self.jobs.wait(job).await,
-            Wait::AtMost(limit) => match tokio::time::timeout(limit, self.jobs.wait(job)).await {
-                Ok(status) => status,
-                Err(_) => self.jobs.status(job),
-            },
+            Wait::AtMost(limit) => tokio::time::timeout(limit, self.jobs.wait(job))
+                .await
+                .unwrap_or_else(|_| self.jobs.status(job)),
         };
         if let Some(s) = status {
             return Ok((s.state, s.reason));
@@ -351,7 +365,6 @@ impl Shared {
         Ok((record.ok_or_else(|| Error::NotFound(format!("{job}")))?.status, None))
     }
 
-    /// `fg secret rm` (column `name`) and `fg store unset` (`target`): the rows go, bucket data stays.
     pub(crate) async fn unset<R: Row>(&self, column: &str, name: &str, org: Option<&str>) -> Result<()> {
         let org = if let Some(o) = org { o.to_owned() } else { fg_store::serve::org(&self.catalog).await? };
         let (filter, binds) = (Some(format!("org = ? AND {column} = ?")), vec![org.into(), name.into()]);

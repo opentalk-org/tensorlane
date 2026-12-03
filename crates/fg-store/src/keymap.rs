@@ -1,6 +1,4 @@
-//! Key-map I/O; the format and page search are `fg-model` and `fg-logic`. Runs travel in the tails
-//! of the files they index. A probe holds each footer in memory and fetches every run's Bloom block and
-//! fenced page in one parallel round (none when cached). Runs merge size-tiered, fan-in 8, streaming.
+//! Key-map I/O: tail runs with cached footers/Blooms/pages, parallel lookup, and tiered merge.
 
 use crate::catalog::Catalog;
 use crate::objstore::Store;
@@ -19,10 +17,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
-/// Merges take this many runs of one size tier.
 pub const FAN_IN: usize = 8;
 
-/// A key-map run: the bytes `tail` of the object at `path`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {
     pub path: Path,
@@ -39,16 +35,15 @@ fn name(path: &Path, start: u64) -> String {
     format!("{path}@{start}")
 }
 
-/// Keeps a run just written: its footer in memory and its pages and Bloom blocks in the disk cache.
+/// Caches a freshly written run's footer, Bloom filter, and disk-cache ranges.
 pub(crate) fn remember<P: Payload>(store: &Store, path: &Path, start: u64, run: &[u8]) -> Result<()> {
     let footer = Arc::new(Footer::decode::<P>(run)?);
     let body = footer.ranges().map(|r| r.end).max().unwrap_or(0) as usize;
     if body + Footer::len(run)? == run.len() {
-        // `run` is the whole run (a merge hands only its end).
         for r in footer.ranges() {
             store.cache(path, start + r.start..start + r.end, &run[r.start as usize..r.end as usize]);
         }
-        let at = bloom_at(&footer); // read as one range, which the per-block cache keys miss
+        let at = bloom_at(&footer);
         let bloom = Bytes::copy_from_slice(&run[at.start as usize..at.end as usize]);
         store.blooms.lock().unwrap().put(name(path, start), bloom, BLOOMS);
     }
@@ -56,13 +51,9 @@ pub(crate) fn remember<P: Payload>(store: &Store, path: &Path, start: u64, run: 
     Ok(())
 }
 
-/// Tails up to this size are read whole by a cold probe: footer, Bloom and pages in one GET.
 const WHOLE: u64 = 64 << 10;
-
-/// The end of a run read cold: its offset in the run and its bytes.
 type Suffix = Option<(u64, Bytes)>;
 
-/// The footer of `run`: from memory, else from its last `read` bytes, returned too for small runs.
 pub(crate) async fn footer<P: Payload>(store: &Store, run: &Run, read: u64) -> Result<(Arc<Footer>, Suffix)> {
     if let Some(footer) = store.footers.lock().unwrap().get(&name(&run.path, run.tail.start)) {
         return Ok((footer.clone(), None));
@@ -81,7 +72,6 @@ pub(crate) async fn footer<P: Payload>(store: &Store, run: &Run, read: u64) -> R
     }
 }
 
-/// Bloom filters and key-map pages kept in memory up to `BLOOMS` bytes; past it the least recent go.
 #[derive(Default)]
 pub(crate) struct Blooms {
     by_run: HashMap<String, (Bytes, u64)>,
@@ -90,7 +80,6 @@ pub(crate) struct Blooms {
     tick: u64,
 }
 
-/// Bytes of Bloom filters kept: at about 10 bits a key, some 200M keys.
 const BLOOMS: usize = 256 << 20;
 
 impl Blooms {
@@ -98,11 +87,10 @@ impl Blooms {
         let (bytes, at) = self.by_run.get_mut(run)?;
         self.tick += 1;
         self.used.remove(at);
-        (*at, self.tick) = (self.tick, self.tick);
+        *at = self.tick;
         self.used.insert(self.tick, run.to_owned());
         Some(bytes.clone())
     }
-
     fn put(&mut self, run: String, bytes: Bytes, cap: usize) {
         if let Some((old, at)) = self.by_run.remove(&run) {
             (self.bytes, _) = (self.bytes - old.len(), self.used.remove(&at));
@@ -118,14 +106,12 @@ impl Blooms {
     }
 }
 
-/// The byte range of a run's Bloom filter (its Bloom blocks, after the pages).
 fn bloom_at(f: &Footer) -> Range<u64> {
     let mut blocks = f.ranges().skip(f.fences.len());
     let first = blocks.next().unwrap_or(0..0);
     first.start..blocks.last().map_or(first.end, |b| b.end)
 }
 
-/// `run`'s Bloom filter and start, from memory or the suffix read with its footer; `None` takes a read.
 fn held_bloom(store: &Store, run: &Run, f: &Footer, end: &Suffix) -> Option<(Bytes, u64)> {
     let (at, name) = (bloom_at(f), name(&run.path, run.tail.start));
     if let Some(b) = store.blooms.lock().unwrap().get(&name) {
@@ -144,8 +130,6 @@ fn held_bloom(store: &Store, run: &Run, f: &Footer, end: &Suffix) -> Option<(Byt
 
 type Held = Option<(Bytes, u64)>;
 
-/// `held_bloom`, else read once and kept in memory if no bigger than the `pages` bytes the probe
-/// reads anyway: a probe of a few keys never reads a filter that grows with the run. `None` admits all.
 async fn bloom(store: &Store, run: &Run, f: &Footer, held: Held, pages: u64) -> Result<Held> {
     let at = bloom_at(f);
     if held.is_some() || at.end - at.start > pages {
@@ -156,18 +140,45 @@ async fn bloom(store: &Store, run: &Run, f: &Footer, held: Held, pages: u64) -> 
     Ok(Some((bytes, at.start)))
 }
 
-/// Looks each of `keys` up in `runs`, newest first (the newest holder wins). Bloom filters and pages
-/// stay in memory (`Blooms`); a page is read only for a key its Bloom block may hold, all in one
-/// parallel round beside the Bloom filters not yet held that are worth reading (`bloom`).
+/// Looks up `keys` in `runs` newest-first with cached Blooms/pages and one parallel fetch round.
 pub async fn lookup<P: Payload>(store: &Store, runs: &[Run], keys: &[Key]) -> Result<Vec<Option<P>>> {
+    if runs.is_empty() || keys.is_empty() {
+        return Ok(vec![None; keys.len()]);
+    }
+    let active: Vec<&Run> = {
+        use std::fmt::Write;
+        let (fs, bs, mut buf) = (store.footers.lock().unwrap(), store.blooms.lock().unwrap(), String::new());
+        runs.iter()
+            .filter(|r| {
+                buf.clear();
+                let _ = write!(buf, "{}@{}", r.path, r.tail.start);
+                let Some((f, (b, _))) = fs.get(&buf).zip(bs.by_run.get(&buf)) else { return true };
+                let at = bloom_at(f).start;
+                keys.iter().any(|k| {
+                    let Some(p) = fg_logic::commit::page(f, k) else { return false };
+                    let bl = f.bloom_block(k);
+                    if !fg_model::formats::bloom_has(&b[(bl.start - at) as usize..(bl.end - at) as usize], k)
+                    {
+                        return false;
+                    }
+                    buf.clear();
+                    let _ = write!(buf, "{}#{}", r.path, r.tail.start + f.page(p).start);
+                    bs.by_run.get(&buf).is_none_or(|(pb, _)| {
+                        fg_model::formats::find_in_page::<P>(pb, k).ok().flatten().is_some()
+                    })
+                })
+            })
+            .collect()
+    };
+    if active.is_empty() {
+        return Ok(vec![None; keys.len()]);
+    }
+    let runs = &active;
     let read = try_join_all(runs.iter().map(|r| footer::<P>(store, r, WHOLE))).await?;
     let footers: Vec<&Footer> = read.iter().map(|f| f.0.as_ref()).collect();
     let held: Vec<_> = runs.iter().zip(&read).map(|(r, (f, end))| held_bloom(store, r, f, end)).collect();
-    let slice = |(b, at): &(Bytes, u64), range: Range<u64>| {
-        b.slice((range.start - at) as usize..(range.end - at) as usize)
-    };
-    // Distinct (run, page) pairs a held Bloom block admits (every fence page of a run whose Bloom
-    // filter is still to read): their count is pages, not keys times runs.
+    let slice =
+        |(b, at): &(Bytes, u64), r: Range<u64>| b.slice((r.start - at) as usize..(r.end - at) as usize);
     let mut need: BTreeSet<(usize, u64, u64)> = BTreeSet::new();
     for key in keys {
         for (r, footer) in footers.iter().enumerate() {
@@ -181,14 +192,14 @@ pub async fn lookup<P: Payload>(store: &Store, runs: &[Run], keys: &[Key]) -> Re
     }
     let mut pages = vec![0; runs.len()];
     need.iter().for_each(|n| pages[n.0] += PAGE as u64);
-    let blooms = runs.iter().zip(&read).zip(held).zip(pages);
-    let blooms = blooms.map(|(((r, (f, _)), h), p)| bloom(store, r, f, h, p));
-    let need: Vec<(usize, Range<u64>)> = need.into_iter().map(|(r, lo, hi)| (r, lo..hi)).collect();
+    let blooms =
+        runs.iter().zip(&read).zip(held).zip(pages).map(|(((r, (f, _)), h), p)| bloom(store, r, f, h, p));
+    let need: Vec<_> = need.into_iter().map(|(r, lo, hi)| (r, lo..hi)).collect();
     let fetch = need.iter().map(|(r, range)| async {
         let (run, at) = (&runs[*r], runs[*r].tail.start);
         let (whole, page) = (at + range.start..at + range.end, format!("{}#{}", run.path, at + range.start));
-        let kept = store.blooms.lock().unwrap().get(&page);
-        let bytes = match (kept, &read[*r].1) {
+        let hit = store.blooms.lock().unwrap().get(&page);
+        let bytes = match (hit, &read[*r].1) {
             (Some(bytes), _) => bytes,
             (None, Some((from, end))) if range.start >= *from => {
                 let bytes = end.slice((range.start - from) as usize..(range.end - from) as usize);
@@ -212,37 +223,34 @@ pub async fn lookup<P: Payload>(store: &Store, runs: &[Run], keys: &[Key]) -> Re
     keys.iter().map(|k| fg_logic::commit::probe::<P, _>(&footers, k, fetch)).collect()
 }
 
-/// Cell-cache probe: where each cell key's value is stored.
 pub async fn probe(store: &Store, runs: &[&FileRef], keys: &[Key]) -> Result<Vec<Option<Loc>>> {
     let runs: Vec<Run> = runs.iter().map(|f| Run::from(*f)).collect();
     Ok(lookup::<CellLoc>(store, &runs, keys).await?.into_iter().map(|c| c.map(|c| c.at)).collect())
 }
 
-/// The committed cache runs under `op_keys`, newest first: cell runs and 1→N runs in fragment tails.
 pub async fn cache_runs(store: &Store, catalog: &Catalog, op_keys: &[Key]) -> Result<Vec<Run>> {
     Ok(catalog.cell_runs(op_keys).await?.iter().filter_map(|f| cache_run(store, f, op_keys)).collect())
 }
 
-/// The cache run of `f` under one of `op_keys`: a cell run's tail, or a fragment's `cache:<op>` run.
 pub fn cache_run(store: &Store, f: &File, op_keys: &[Key]) -> Option<Run> {
     if f.column_name.is_some() {
-        let path = file_path(store, f.table_id, &format!("c{}", f.id.0));
-        return Some(Run { path, tail: f.tail_start..f.tail_end });
+        return Some(Run {
+            path: file_path(store, f.table_id, &format!("c{}", f.id.0)),
+            tail: f.tail_start..f.tail_end,
+        });
     }
     let extra: Vec<TailRun> = serde_json::from_str(&f.extra).ok()?;
     let run = extra.into_iter().find(|r| matches!(r.map, MapKind::Cache(k) if op_keys.contains(&k)))?;
     Some(Run { path: file_path(store, f.table_id, &format!("f{}", f.id.0)), tail: run.range })
 }
 
-/// Groups of `FAN_IN` runs to merge, by index into `sizes` (oldest first), tiered by base-4 log pages.
 pub fn tiers(sizes: &[u64]) -> Vec<Vec<usize>> {
     let tier = |s: u64| (s / PAGE as u64).max(1).ilog(4);
-    let mut by_tier: std::collections::BTreeMap<u32, Vec<usize>> = Default::default();
+    let mut by_tier: BTreeMap<u32, Vec<usize>> = Default::default();
     sizes.iter().enumerate().for_each(|(i, s)| by_tier.entry(tier(*s)).or_default().push(i));
     by_tier.values().flat_map(|runs| runs.as_chunks::<FAN_IN>().0.iter().map(|g| g.to_vec())).collect()
 }
 
-/// One input of a merge: its current page and the next page to read.
 struct Cursor<P> {
     run: Run,
     footer: Arc<Footer>,
@@ -264,7 +272,6 @@ impl<P: Payload> Cursor<P> {
     }
 }
 
-/// Merges `runs` (newest first; its entry of a key wins) into a run at `path`, one page per input.
 pub async fn merge<P: Payload + Send + 'static>(store: &Store, runs: &[Run], path: Path) -> Result<Run> {
     let footers = try_join_all(runs.iter().map(|r| footer::<P>(store, r, PAGE as u64))).await?;
     let mut encoder = Encoder::new::<P>(footers.iter().map(|f| f.0.count).sum());
@@ -277,13 +284,11 @@ pub async fn merge<P: Payload + Send + 'static>(store: &Store, runs: &[Run], pat
     }
     let tail = encoder.finish();
     sink.write(&tail).await?;
-    let end = sink.finish().await?;
-    let run = Run { path, tail: 0..end };
+    let run = Run { path, tail: 0..sink.finish().await? };
     remember::<P>(store, &run.path, 0, &tail)?;
     Ok(run)
 }
 
-/// The entries of `runs` in key order, newest run first on equal keys, streamed with one page per run.
 pub fn merge_iter<P: Payload + Send + 'static>(
     store: &Store,
     runs: Vec<Run>,

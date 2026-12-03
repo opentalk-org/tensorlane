@@ -1,11 +1,4 @@
-//! Coordinator role: planning, leases with blocks and id blocks, commit rounds, edits, jobs,
-//! fences, notices and the one control handler that local mode (`fg-embed`) and the server call.
-//!
-//! - `serve_client` answers `rpc/<n>` streams through `control` and serves `notice`;
-//! - `serve_node` takes a node's `node`, `publish/*` and `notice` streams and opens its `lease/<gen>`s;
-//! - rows never pass through the coordinator except for edits and SQL (O-D5).
-//!
-//! State is per job, generation, node and stream, never per row. One background task runs rounds.
+//! Coordinator role: planning, leases, commit rounds, edits, jobs, fences, notices, and control RPCs.
 
 #![recursion_limit = "256"] // futures over lance reads nest deeper than 128 levels
 #[cfg(debug_assertions)]
@@ -53,29 +46,23 @@ pub use jobs::ControlError;
 use jobs::{Count, Event, Jobs};
 use pipeline::Locks;
 use round::{Flight, Trigger};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast};
 
-/// Notices kept for slow subscribers; one that falls further behind resubscribes.
 const NOTICES: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// `FG_COMMIT_INTERVAL_MS`.
     pub commit_interval: Duration,
-    /// A generation's pending bytes that start a round at once: the node's outbox window.
     pub window: u64,
-    /// How often nodes beat (K7): 5 s, 200 ms in test mode.
     pub beat: Duration,
-    /// A node silent this long has its generations fenced: 3 beats.
     pub lease_ttl: Duration,
 }
 
-/// A control answer: the reply and, for SQL and `get`, its rows.
 #[derive(Debug)]
 pub struct ControlAnswer {
     pub reply: Reply,
@@ -83,28 +70,34 @@ pub struct ControlAnswer {
 }
 
 pub(crate) struct Run {
-    /// The job's record, rewritten with its terminal state.
     record: fg_model::record::Job,
     counts: BTreeMap<String, Count>,
-    /// Generations not yet drained, relets included.
     open: usize,
-    /// The op name of each column the job computes, for its failure records.
     ops: BTreeMap<String, String>,
     since: Instant,
     meters: BTreeMap<String, metrics::Meter>,
-    restarts: u32, // rank group restarts after a rank failed (`groups::rank_failed`)
+    restarts: u32,
     edges: edges::Edges,
-    /// Its run and the editable tables it reads with the heads it read (`groups::caught_up`).
     again: Option<Again>,
-    /// Its `fg.jobs` row lacks inputs it followed since (`Shared::followed`): its next round writes it.
     stale: bool,
 }
 
-/// A job's run, the editable tables it read at the heads it read, and its targets granted once
-/// its others drained (`edges::later`).
-type Again = (Arc<fg_model::rpc::Submit>, Vec<(TableId, u64)>, std::collections::BTreeSet<jobs::TargetKey>);
-/// A carried blob: its hash, its bytes, the nodes it was sent to, and its pack.
-pub(crate) type Carried = (String, Vec<u8>, std::collections::BTreeSet<u64>, rows::Pack);
+impl Run {
+    pub(crate) fn new(
+        record: fg_model::record::Job,
+        open: usize,
+        counts: BTreeMap<String, Count>,
+        ops: BTreeMap<String, String>,
+        edges: edges::Edges,
+        again: Option<Again>,
+    ) -> Self {
+        let (since, meters, restarts, stale) = (Instant::now(), BTreeMap::new(), 0, false);
+        Self { record, counts, open, ops, since, meters, restarts, edges, again, stale }
+    }
+}
+
+type Again = (Arc<fg_model::rpc::Submit>, Vec<(TableId, u64)>, BTreeSet<jobs::TargetKey>);
+pub(crate) type Carried = (String, Vec<u8>, BTreeSet<u64>, rows::Pack);
 
 pub(crate) struct Shared {
     store: Store,
@@ -114,55 +107,40 @@ pub(crate) struct Shared {
     intake: Mutex<Intake>,
     flight: Mutex<Flight>,
     runs: Mutex<HashMap<JobId, Run>>,
-    /// Tables whose leases ended since the last round: the next one checks them (`maintain`).
-    due: Mutex<std::collections::BTreeSet<TableId>>,
-    /// The columns running jobs define: `(table, column) → (job, op key)`.
+    due: Mutex<BTreeSet<TableId>>,
+    appends: Mutex<HashMap<String, u64>>,
     claims: Mutex<HashMap<(TableId, String), (JobId, Key)>>,
-    /// Client writer gens and their tags, while their publish streams are open.
     writers: Mutex<HashMap<GenId, JobId>>,
     locks: Locks,
-    /// The chains of rounds in flight per table (`pipeline`).
     links: pipeline::Links,
-    /// Catalog edits applied but in no manifest yet: the next round or the edit log records them.
     fleet: Mutex<leases::Fleet>,
     notices: broadcast::Sender<Notice>,
     facts: facts::HeadCache,
     asked: Mutex<Option<Trigger>>,
     wake: Arc<Notify>,
-    /// Woken when a node says hello.
     hellos: Notify,
-    /// Per node, who waits for its answer to `Gc` (`fg cache gc`).
     node_gcs: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<String>>>,
-    /// The cluster's other projects, for SQL (`set_projects`).
-    projects: std::sync::OnceLock<Arc<dyn fg_store::serve::Fleet>>,
+    projects: OnceLock<Arc<dyn fg_store::serve::Fleet>>,
     closed: AtomicBool,
-    /// Rounds started, and the latest round ended, for relets.
     started: AtomicU64,
     ended: AtomicU64,
-    /// The latest committed round's number, for notices.
     round: AtomicU64,
     config: Config,
-    /// The sealing key (`admin::sealing_key`), set once by the host.
-    key: std::sync::OnceLock<[u8; 32]>,
-    /// Where client blobs (bundles) sit, by hash: at most `admin::BLOBS` entries.
+    key: OnceLock<[u8; 32]>,
     blobs: Mutex<HashMap<String, [u8; 16]>>,
-    /// The last blobs of at most 1 MiB clients sent, which leases carry (`chains::CARRIED`).
-    carried: Mutex<std::collections::VecDeque<Carried>>,
-    /// The newest rounds' manifest files, which `server::notices` attaches: the notice ring holds none.
-    manifests: Mutex<std::collections::VecDeque<(TableId, u64, fg_model::lease::Base64)>>,
+    carried: Mutex<VecDeque<Carried>>,
+    manifests: Mutex<VecDeque<(TableId, u64, fg_model::lease::Base64)>>,
 }
 
 #[derive(Clone)]
 pub struct Coordinator(Arc<Shared>);
 
 impl Coordinator {
-    /// Sets the key secrets and store keys are sealed with: `sealing_key(state dir)`. Once only.
     pub fn set_key(&self, key: [u8; 32]) -> Result<()> {
         self.0.key.set(key).map_err(|_| fg_model::Error::Invalid("the sealing key is already set".into()))
     }
 
-    /// Starts the coordinator over a store and catalog. Jobs a previous host left queued or
-    /// running are failed first.
+    /// Starts the coordinator over a store and catalog, failing unfinished jobs from prior hosts.
     pub async fn open(store: Store, catalog: Catalog, config: Config) -> Result<Coordinator> {
         catalog.fail_unfinished().await?;
         fg_store::placement::load(&store, &catalog).await?;
@@ -171,54 +149,51 @@ impl Coordinator {
             store,
             catalog,
             blocks,
-            jobs: Jobs::default(),
-            intake: Mutex::default(),
-            flight: Mutex::default(),
-            runs: Mutex::default(),
-            due: Mutex::default(),
-            claims: Mutex::default(),
-            writers: Mutex::default(),
-            locks: Locks::default(),
-            links: pipeline::Links::default(),
-            fleet: Mutex::default(),
+            jobs: Default::default(),
+            intake: Default::default(),
+            flight: Default::default(),
+            runs: Default::default(),
+            due: Default::default(),
+            appends: Default::default(),
+            claims: Default::default(),
+            writers: Default::default(),
+            locks: Default::default(),
+            links: Default::default(),
+            fleet: Default::default(),
             notices: broadcast::channel(NOTICES).0,
-            facts: facts::HeadCache::default(),
-            asked: Mutex::default(),
-            wake: Arc::default(),
+            facts: Default::default(),
+            asked: Default::default(),
+            wake: Default::default(),
             hellos: Notify::new(),
-            node_gcs: Mutex::default(),
-            projects: std::sync::OnceLock::new(),
+            node_gcs: Default::default(),
+            projects: OnceLock::new(),
             closed: AtomicBool::new(false),
             started: AtomicU64::new(0),
             ended: AtomicU64::new(0),
             round: AtomicU64::new(0),
             config,
-            key: std::sync::OnceLock::new(),
-            blobs: Mutex::default(),
-            carried: Mutex::default(),
-            manifests: Mutex::default(),
+            key: OnceLock::new(),
+            blobs: Default::default(),
+            carried: Default::default(),
+            manifests: Default::default(),
         });
         tokio::spawn(rounds(Arc::downgrade(&s), s.wake.clone()));
         tokio::spawn(watch(Arc::downgrade(&s)));
         Ok(Coordinator(s))
     }
 
-    /// The one control handler: a client request and the rows that came with it.
     pub async fn control(&self, rpc: Rpc, rows: Vec<RecordBatch>) -> Result<ControlAnswer, ControlError> {
         system::control(&self.0, rpc, rows).await
     }
 
-    /// The job's terminal state: from memory while this coordinator holds it, else the catalog.
     pub async fn wait(&self, job: JobId) -> Result<JobState> {
         Ok(self.0.status(job, control::Wait::End).await?.0)
     }
 
-    /// The cluster's projects, which this project's SQL may name (once, as it opens).
     pub fn set_projects(&self, projects: Arc<dyn fg_store::serve::Fleet>) {
         let _ = self.0.projects.set(projects);
     }
 
-    /// Waits until `n` nodes have said hello, or `deadline`.
     pub async fn hellos(&self, n: usize, deadline: tokio::time::Instant) {
         loop {
             let hello = self.0.hellos.notified();
@@ -231,7 +206,6 @@ impl Coordinator {
         }
     }
 
-    /// Stops starting rounds, and fences every lease (no frontier).
     pub async fn shutdown(self) -> Result<()> {
         let s = self.0;
         s.closed.store(true, Relaxed);
@@ -239,20 +213,18 @@ impl Coordinator {
         blocks::flush(&s).await?;
         let gens = s.fleet.lock().unwrap().gens();
         for g in gens {
-            s.fence(g, fence::Why::Cancel).await;
+            s.fence(g, Why::Cancel).await;
         }
         Ok(())
     }
 
-    /// Cancels a job: fences its generations; committed output stays.
     pub async fn cancel(&self, job: JobId) {
         self.0.stop(job, Event::Cancel).await;
     }
 }
 
-/// Runs rounds while the coordinator lives.
 async fn rounds(s: Weak<Shared>, wake: Arc<Notify>) {
-    let next = |i: Duration| Instant::now() + fg_model::part::till_tick(i, i / 2);
+    let next = |i: Duration| Instant::now() + fg_model::part::till_tick(i, i / 4);
     let mut at = s.upgrade().map_or_else(Instant::now, |s| next(s.config.commit_interval));
     loop {
         let Some(s) = s.upgrade().filter(|s| !s.closed.load(Relaxed)) else { return };
@@ -271,21 +243,17 @@ async fn rounds(s: Weak<Shared>, wake: Arc<Notify>) {
     }
 }
 
-/// Fences the leases of every node silent for the lease TTL, checking once per beat. The node
-/// stays: once it beats again it takes leases.
 async fn watch(s: Weak<Shared>) {
-    let every = s.upgrade().map_or(Duration::from_secs(1), |s| s.config.beat);
-    let mut tick = tokio::time::interval(every);
+    let mut tick = tokio::time::interval(s.upgrade().map_or(Duration::from_secs(1), |s| s.config.beat));
     loop {
         tick.tick().await;
         let Some(s) = s.upgrade().filter(|s| !s.closed.load(Relaxed)) else { return };
         let lost = s.fleet.lock().unwrap().silence(Instant::now(), s.config.lease_ttl);
-        // Fails only with the catalog; the next beat writes the stale rows again.
         let _ = metrics::list_nodes(&s).await;
         let _ = metrics::list_workers(&s).await;
-        let _ = blocks::flush_old(&s).await; // retried on the next beat
+        let _ = blocks::flush_old(&s).await;
         for g in &lost {
-            s.fence(*g, fence::Why::Lost).await;
+            s.fence(*g, Why::Lost).await;
         }
         if !lost.is_empty() {
             s.kick(Trigger::Now);
@@ -299,8 +267,6 @@ impl Shared {
         self.wake.notify_one();
     }
 
-    /// A lease ended. A failed one fails its job, unless its rank group restarts or its live edge
-    /// lost rows (`Gone`): then it is relet from the store; a done one drains once its last parts commit.
     pub(crate) async fn ended(&self, Ended { generation, last, outcome }: Ended) {
         match &outcome {
             Outcome::Failed(f) if f.kind == ErrorKind::Gone => {
@@ -312,7 +278,7 @@ impl Shared {
         let (job, fenced) = {
             let mut intake = self.intake.lock().unwrap();
             intake.end(generation, last.into_iter().collect());
-            (intake.job(generation), intake.fenced(generation)) // a fenced gen's work is relet or gone
+            (intake.job(generation), intake.fenced(generation))
         };
         match (outcome, job) {
             (Outcome::Failed(f), Some(job)) if !fenced => self.fail_gen(job, generation, &f.message).await,
@@ -320,7 +286,6 @@ impl Shared {
         }
     }
 
-    /// A new id block for `generation`, granted on an ack; none while the catalog fails.
     pub(crate) async fn refill(&self, generation: GenId) -> Range<u64> {
         let Some(mut grant) = self.intake.lock().unwrap().grant(generation).cloned() else { return 0..0 };
         let ids = self.blocks.ids(&mut grant).await;
@@ -330,7 +295,6 @@ impl Shared {
                 intake.refilled(generation, ids.clone());
                 ids
             }
-            // The catalog failed: no block now, and the next ack asks again.
             Err(_) => {
                 intake.unask(generation);
                 0..0
@@ -338,11 +302,9 @@ impl Shared {
         }
     }
 
-    /// Ends every job whose generations have all committed their last parts; the tables whose
-    /// leases it released are `due` a check by the next round.
     pub(crate) async fn end_drained(self: &Arc<Self>) {
         let drained = self.intake.lock().unwrap().drained();
-        let mut tables = std::collections::BTreeSet::new();
+        let mut tables = BTreeSet::new();
         for (g, job, published) in drained {
             tables.extend(published);
             tables.extend(self.fleet.lock().unwrap().leases.get(&g).map(|h| h.lease.table));
@@ -365,8 +327,6 @@ impl Shared {
         }
     }
 
-    /// Table `name` in the store at `location` (`store=`), created as editable when missing: a
-    /// store that cannot hold it fails first; a move waits for no running job to write it.
     pub(crate) async fn place(&self, name: &str, location: Option<&str>) -> Result<()> {
         let Some(location) = location else { return Ok(()) };
         let t = match self.catalog.table_id(name).await? {
@@ -384,7 +344,6 @@ impl Shared {
     }
 }
 
-/// The op a node runs, if it runs one.
 pub(crate) fn op_spec(n: &fg_logic::ir::Node) -> Option<&fg_logic::ir::OpSpec> {
     use fg_logic::ir::Node;
     match n {

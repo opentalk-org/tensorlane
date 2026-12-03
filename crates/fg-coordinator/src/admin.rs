@@ -1,50 +1,51 @@
-//! Operations: the sealing key, secrets and stores, tokens, garbage collection, retry and doctor.
-//!
-//! - The sealing key is 32 random bytes in the state directory's `seal.key` (0600), made on first
-//!   start. Snapshots never hold it: losing it loses every sealed secret and store key.
-//! - `secret set` and `store set --secret-key-stdin` seal their one-row body (column `value`).
-//! - `gc` keeps the latest and pinned versions, what leases read, and (no target) `FG_RETENTION`.
-//! - `fg retry` resubmits a job from its record; `--only-errors`/`--filter` run only the `_id`s
-//!   `fg.errors` recorded (one slice per op); `--workers N` sets a count no key holds.
+//! Operations: sealing key, secrets/stores, tokens, GC, retry, doctor, and `drop cache:<op>`.
 
 use crate::Shared;
 use crate::jobs::ControlError;
 use arrow_array::{RecordBatch, cast::AsArray};
-use fg_model::fleet::{Secret, StoreRow, Token};
-use fg_model::ids::JobId;
-use fg_model::record::Query;
-use fg_model::rpc::{JobMeta, RunOptions, Slice, StoreOptions, Submit, TokenKind, WorkerDef};
+use fg_model::fleet::{Op, Project, Secret, StoreRow, Token};
+use fg_model::ids::{JobId, TableId};
+use fg_model::record::{File, Job, Query, TableKind};
+use fg_model::rpc::{
+    GcReport, JobMeta, RunOptions, Slice, SliceRows, StoreOptions, Submit, TokenKind, WorkerDef,
+};
+use fg_model::wire::Reply;
 use fg_model::{Error, Result};
 use fg_store::auth;
+use fg_store::catalog::RoundRecord;
 use fg_store::reconcile::{CatalogEdit, PROJECT};
 use fg_store::seal::{seal, unseal};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// K22: `FG_SEAL_KEY_FILE`, else `$XDG_CONFIG_HOME/fieldgraph/seal.key` (`~/.config/…`).
-pub fn seal_key_file() -> std::path::PathBuf {
-    let home = || std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config");
-    let config = std::env::var("XDG_CONFIG_HOME").map_or_else(|_| home(), std::path::PathBuf::from);
+pub fn seal_key_file() -> PathBuf {
+    let home = || PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config");
+    let config = std::env::var("XDG_CONFIG_HOME").map_or_else(|_| home(), PathBuf::from);
     std::env::var("FG_SEAL_KEY_FILE").map_or_else(|_| config.join("fieldgraph/seal.key"), Into::into)
 }
 
-/// The sealing key in `path`; a missing one is made (0600) aside and linked in, so racers share one.
-pub fn sealing_key(path: &std::path::Path) -> Result<[u8; 32]> {
+/// The sealing key in `path`; a missing one is made (0600) aside and linked in so racers share one.
+pub fn sealing_key(path: &Path) -> Result<[u8; 32]> {
     use fg_deps_dylib::fg_deps::chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::OsRng};
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     let io = |e: std::io::Error| Error::Invalid(format!("sealing key {}: {e}", path.display()));
     match std::fs::read(path) {
-        Ok(bytes) => {
-            bytes.try_into().map_err(|_| Error::Invalid(format!("{} is not 32 bytes", path.display())))
-        }
+        Ok(b) => b.try_into().map_err(|_| Error::Invalid(format!("{} is not 32 bytes", path.display()))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let key: [u8; 32] = ChaCha20Poly1305::generate_key(&mut OsRng).into();
             std::fs::create_dir_all(path.parent().unwrap_or(path)).map_err(io)?;
             let aside = path.with_extension(std::process::id().to_string());
-            let mut f = std::fs::OpenOptions::new();
-            let mut f = f.write(true).create(true).mode(0o600).open(&aside).map_err(io)?;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&aside)
+                .map_err(io)?;
             f.write_all(&key).and_then(|()| f.sync_all()).map_err(io)?;
-            let linked = (std::fs::hard_link(&aside, path), std::fs::remove_file(&aside)).0;
-            match linked {
+            match (std::fs::hard_link(&aside, path), std::fs::remove_file(&aside)).0 {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => sealing_key(path),
                 linked => linked.map(|()| key).map_err(io),
             }
@@ -53,14 +54,13 @@ pub fn sealing_key(path: &std::path::Path) -> Result<[u8; 32]> {
     }
 }
 
-/// The one value of a `SecretSet` or `StoreSet` body.
 fn body(rows: &[RecordBatch]) -> Result<String> {
     let one = rows
         .iter()
         .find(|b| b.num_rows() > 0)
         .filter(|_| rows.iter().map(RecordBatch::num_rows).sum::<usize>() == 1);
-    let value = one.and_then(|b| b.column_by_name("value")).and_then(|c| c.as_string_opt::<i32>());
-    value
+    one.and_then(|b| b.column_by_name("value"))
+        .and_then(|c| c.as_string_opt::<i32>())
         .map(|v| v.value(0).to_owned())
         .ok_or_else(|| Error::Invalid("the body is one row with a string `value`".into()))
 }
@@ -81,7 +81,6 @@ pub fn retention(text: Option<&str>) -> Result<Duration> {
     Ok(Duration::from_secs(n.ok_or_else(bad)? * scale))
 }
 
-/// Hosts and policy belong to node tokens; owner tokens have no org; a policy is `{"ops", "env"}` strings.
 fn token_rules(kind: TokenKind, org: Option<&str>, hosts: &[String], policy: Option<&str>) -> Result<()> {
     let bad = |why: &str| Err(Error::Invalid(format!("token: {why}")));
     if kind != TokenKind::Node && (!hosts.is_empty() || policy.is_some()) {
@@ -91,8 +90,7 @@ fn token_rules(kind: TokenKind, org: Option<&str>, hosts: &[String], policy: Opt
         return bad("an owner token belongs to no organization");
     }
     let lists = |v: &serde_json::Value| v.as_array().is_some_and(|a| a.iter().all(|x| x.is_string()));
-    let policy = policy.map(serde_json::from_str::<serde_json::Value>);
-    match policy {
+    match policy.map(serde_json::from_str::<serde_json::Value>) {
         Some(Ok(serde_json::Value::Object(o)))
             if o.iter().all(|(k, v)| (k == "ops" || k == "env") && lists(v)) =>
         {
@@ -104,7 +102,6 @@ fn token_rules(kind: TokenKind, org: Option<&str>, hosts: &[String], policy: Opt
 }
 
 impl Shared {
-    /// The key `set_key` gave, else the K22 file's, read (or made) on first use.
     fn key(&self) -> Result<&[u8; 32]> {
         if self.key.get().is_none() {
             let _ = self.key.set(sealing_key(&seal_key_file())?);
@@ -112,8 +109,7 @@ impl Shared {
         Ok(self.key.get().expect("set above"))
     }
 
-    /// The secrets that open with this coordinator's key, by name, with their values.
-    pub(crate) async fn open_secrets(&self) -> Result<std::collections::BTreeMap<String, String>> {
+    pub(crate) async fn open_secrets(&self) -> Result<BTreeMap<String, String>> {
         let rows = self.catalog.rows::<Secret>(Query::default()).await?;
         let Some(key) = rows.first().map(|_| self.key()).transpose()? else { return Ok(Default::default()) };
         let open = |s: Secret| Some((s.name, String::from_utf8(unseal(key, &s.sealed).ok()?).ok()?));
@@ -124,12 +120,12 @@ impl Shared {
         if name.is_empty() {
             return Err(Error::Invalid("a secret name is nonempty".into()));
         }
-        let sealed = seal(self.key()?, body(rows)?.as_bytes());
-        let org = fg_store::serve::org(&self.catalog).await?;
+        let (sealed, org) =
+            (seal(self.key()?, body(rows)?.as_bytes()), fg_store::serve::org(&self.catalog).await?);
         let q = Query {
             filter: Some("org = ? AND name = ?".into()),
             binds: vec![org.clone().into(), name.into()],
-            ..Query::default()
+            ..Default::default()
         };
         let version = self.catalog.rows::<Secret>(q).await?.first().map_or(1, |s| s.version + 1);
         let row = Secret { org, name: name.into(), sealed, version, created: crate::jobs::now() };
@@ -143,12 +139,10 @@ impl Shared {
         o: StoreOptions,
         rows: &[RecordBatch],
     ) -> Result<()> {
-        let secret_sealed = match rows.is_empty() {
-            true => None,
-            false => Some(seal(self.key()?, body(rows)?.as_bytes())),
-        };
+        let secret_sealed =
+            if rows.is_empty() { None } else { Some(seal(self.key()?, body(rows)?.as_bytes())) };
         let org = if let Some(o) = org { o.to_owned() } else { fg_store::serve::org(&self.catalog).await? };
-        let StoreOptions { endpoint, region, access_key, allow_http, default } = o;
+        let StoreOptions { endpoint, region, access_key, allow_http, default: is_default } = o;
         let row = StoreRow {
             org,
             target: target.into(),
@@ -157,22 +151,21 @@ impl Shared {
             access_key,
             secret_sealed,
             allow_http,
-            is_default: default,
+            is_default,
         };
         crate::blocks::edit(self, vec![(PROJECT, CatalogEdit::Store(row))]).await
     }
 
-    /// The stores of `org` (every org when `None`) as JSON, without their sealed keys.
     pub(crate) async fn list_stores(&self, org: Option<&str>) -> Result<String> {
         let (filter, binds) =
             (org.map(|_| "org = ?".into()), org.map(|o| vec![o.into()]).unwrap_or_default());
-        let q = Query { filter, binds, order: Some("org, target".into()), ..Query::default() };
+        let q = Query { filter, binds, order: Some("org, target".into()), ..Default::default() };
         let row = |r: StoreRow| {
             serde_json::json!({"org": r.org, "target": r.target, "endpoint": r.endpoint, "region": r.region,
                 "access_key": r.access_key, "secret": r.secret_sealed.is_some(), "allow_http": r.allow_http, "default": r.is_default})
         };
-        let rows: Vec<_> = self.catalog.rows::<StoreRow>(q).await?.into_iter().map(row).collect();
-        Ok(serde_json::Value::Array(rows).to_string())
+        Ok(serde_json::Value::Array(self.catalog.rows::<StoreRow>(q).await?.into_iter().map(row).collect())
+            .to_string())
     }
 
     pub(crate) async fn create_token(
@@ -190,9 +183,13 @@ impl Shared {
     }
 
     pub(crate) async fn revoke_token(&self, id: &str) -> Result<()> {
-        let q = Query { filter: Some("id = ?".into()), binds: vec![id.into()], ..Query::default() };
-        let token = self.catalog.rows::<Token>(q).await?.pop();
-        let token = token.ok_or_else(|| Error::NotFound(format!("token {id:?}")))?;
+        let q = Query { filter: Some("id = ?".into()), binds: vec![id.into()], ..Default::default() };
+        let token = self
+            .catalog
+            .rows::<Token>(q)
+            .await?
+            .pop()
+            .ok_or_else(|| Error::NotFound(format!("token {id:?}")))?;
         if token.revoked.is_some() {
             return Err(Error::Invalid(format!("token {id:?} is already revoked")));
         }
@@ -200,49 +197,92 @@ impl Shared {
         crate::blocks::edit(self, vec![(PROJECT, CatalogEdit::Token(revoked))]).await
     }
 
-    /// Collects what retention, pins and readers allow: of `target`, or of everything.
-    pub(crate) async fn gc(&self, target: Option<String>) -> Result<fg_model::rpc::GcReport> {
-        // A job: dropped, then each table it wrote collected as a target.
+    /// `drop cache:<op>`: retires live cell runs and coverage at a new table version.
+    pub(crate) async fn drop_cache(&self, op: &str) -> Result<Reply> {
+        let q = Query {
+            filter: Some("name = ? OR op_key = ?".into()),
+            binds: vec![op.into(), op.into()],
+            ..Default::default()
+        };
+        let keys: Vec<_> = self.catalog.rows::<Op>(q).await?.into_iter().map(|o| o.op_key).collect();
+        if keys.is_empty() {
+            return Err(Error::NotFound(format!("op {op:?}")));
+        }
+        let mut runs = BTreeMap::<TableId, Vec<File>>::new();
+        for f in self
+            .catalog
+            .cell_runs(&keys)
+            .await?
+            .into_iter()
+            .filter(|f| f.op_key.is_some_and(|k| keys.contains(&k)))
+        {
+            runs.entry(f.table_id).or_default().push(f);
+        }
+        for (t, files) in runs {
+            if let Some((_, (job, _))) = self.claims.lock().unwrap().iter().find(|((c, _), _)| *c == t) {
+                return Err(Error::Conflict(format!("running job {job} writes table {}", t.0)));
+            }
+            let _lock = self.locks.lock([t]).await;
+            for col in files.iter().filter_map(|f| f.column_name.as_deref()).collect::<BTreeSet<_>>() {
+                self.catalog.drop_coverage(t, col).await?;
+            }
+            let head =
+                self.catalog.head(t).await?.ok_or_else(|| Error::NotFound(format!("table {}", t.0)))?;
+            let advances = vec![crate::edits::edit_advance(t, head, None)];
+            let retired = files.iter().map(|f| (t, f.id)).collect();
+            self.catalog.commit(&RoundRecord { advances, retired, ..Default::default() }).await?;
+            self.edited(t).await;
+        }
+        Ok(Reply::Done)
+    }
+
+    pub(crate) async fn gc(&self, target: Option<String>) -> Result<GcReport> {
         if let Some(job) = target.as_deref().and_then(|t| t.parse::<JobId>().ok()) {
             let mut written = vec![];
             for t in self.catalog.tables().await? {
-                let user = t.kind != fg_model::record::TableKind::System;
-                if user && self.catalog.versions(t.id).await?.iter().any(|v| v.job == Some(job)) {
+                if t.kind != TableKind::System
+                    && self.catalog.versions(t.id).await?.iter().any(|v| v.job == Some(job))
+                {
                     written.push(t.name);
                 }
             }
             match fg_store::gc::drop_job(&self.store, &self.catalog, job).await {
-                Ok(()) | Err(Error::NotFound(_)) => {} // dropped already
+                Ok(()) | Err(Error::NotFound(_)) => {}
                 Err(e) => return Err(e),
             }
-            let mut report = fg_model::rpc::GcReport::default();
+            let mut report = GcReport { jobs_forgotten: 1, ..Default::default() };
             for t in written {
                 let r = Box::pin(self.gc(Some(t))).await?;
-                report.versions_removed += r.versions_removed;
-                report.bytes_removed += r.bytes_removed;
+                (report.versions_removed, report.bytes_removed) =
+                    (report.versions_removed + r.versions_removed, report.bytes_removed + r.bytes_removed);
                 report.columns_dropped.extend(r.columns_dropped);
             }
-            report.jobs_forgotten = 1;
             return Ok(report);
         }
-        let window = retention(std::env::var("FG_RETENTION").ok().as_deref())?;
-        let now = crate::jobs::now().0 as u64;
-        // A target table or view is collected without the age window.
+        let (window, now) =
+            (retention(std::env::var("FG_RETENTION").ok().as_deref())?, crate::jobs::now().0 as u64);
         let before = if target.is_some() { now } else { now.saturating_sub(window.as_micros() as u64) };
-        let q = Query { filter: Some("pinned = ?".into()), binds: vec![true.into()], ..Query::default() };
-        let pinned = self.catalog.rows::<fg_model::record::Job>(q).await?.into_iter().map(|j| j.id).collect();
+        let q = Query { filter: Some("pinned = ?".into()), binds: vec![true.into()], ..Default::default() };
+        let pinned = self.catalog.rows::<Job>(q).await?.into_iter().map(|j| j.id).collect();
         let mut reading: Vec<_> = {
             let fleet = self.fleet.lock().unwrap();
-            let heads = fleet.leases.values().flat_map(|h| &h.lease.heads);
-            heads.filter_map(|(_, t, v)| Some((*t, (*v)?))).collect()
+            fleet
+                .leases
+                .values()
+                .flat_map(|h| &h.lease.heads)
+                .filter_map(|(_, t, v)| Some((*t, (*v)?)))
+                .collect()
         };
         reading.extend(fg_store::sql::view_pins(&self.catalog).await?);
         let grace = self.config.lease_ttl.as_micros() as u64;
-        let plan = fg_store::gc::GcPlan { target, before, pinned, reading, grace };
-        fg_store::gc::sweep(&self.store, &self.catalog, &plan).await
+        fg_store::gc::sweep(
+            &self.store,
+            &self.catalog,
+            &fg_store::gc::GcPlan { target, before, pinned, reading, grace },
+        )
+        .await
     }
 
-    /// `fg retry`: the job again, from its record.
     pub(crate) async fn retry(
         self: &std::sync::Arc<Self>,
         job: JobId,
@@ -260,15 +300,17 @@ impl Shared {
         defs.iter_mut().for_each(|w| w.count = workers.unwrap_or(w.count));
         if only_errors || filter.is_some() {
             let graph = fg_logic::ir::GraphSpec::decode(ir.as_bytes())?;
-            let ops = graph.nodes.values().filter_map(|n| Some(crate::op_spec(n)?.name.clone()));
-            let ops: std::collections::BTreeSet<String> = ops.collect(); // sorted, each once
+            let ops: BTreeSet<String> =
+                graph.nodes.values().filter_map(|n| Some(crate::op_spec(n)?.name.clone())).collect();
             let more = filter.map(|f| format!(" AND ({f})")).unwrap_or_default();
-            let slice = |op: String| {
-                let sql = format!("SELECT _id FROM fg.errors WHERE job = $1 AND op = $2{more}");
-                let params = serde_json::json!([job.to_string(), op]).to_string();
-                Slice { params, op, sql, rows: fg_model::rpc::SliceRows::Only }
-            };
-            options.slices = ops.into_iter().map(slice).collect();
+            options.slices = ops
+                .into_iter()
+                .map(|op| {
+                    let sql = format!("SELECT _id FROM fg.errors WHERE job = $1 AND op = $2{more}");
+                    let params = serde_json::json!([job.to_string(), op]).to_string();
+                    Slice { params, op, sql, rows: SliceRows::Only }
+                })
+                .collect();
         }
         let meta = JobMeta {
             bundle: record.bundle,
@@ -278,32 +320,31 @@ impl Shared {
             targets: serde_json::from_str(&record.targets).unwrap_or_default(),
             ..JobMeta::default()
         };
-        let submit = Submit { ir: ir.into_bytes(), options, workers: defs, meta };
-        self.submit(None, &submit).await
+        self.submit(None, &Submit { ir: ir.into_bytes(), options, workers: defs, meta }).await
     }
 
-    /// A sealed value (a store's secret key), opened with this coordinator's key.
     pub(crate) fn unsealed(&self, sealed: &[u8]) -> Result<String> {
-        let open = unseal(self.key()?, sealed)?;
-        String::from_utf8(open).map_err(|_| Error::Corrupt("a sealed value is not text".into()))
+        String::from_utf8(unseal(self.key()?, sealed)?)
+            .map_err(|_| Error::Corrupt("a sealed value is not text".into()))
     }
 
-    /// Running jobs with open work and no commit for 60 s.
     pub(crate) fn stalled(&self) -> Vec<String> {
-        let runs = self.runs.lock().unwrap();
-        let idle = crate::metrics::Meter::default();
-        let stalled = runs.iter().filter(|(_, r)| {
-            let now = r.since.elapsed();
-            let meter = |op: &String| r.meters.get(op).unwrap_or(&idle);
-            r.open > 0 && r.ops.keys().any(|op| meter(op).stalled(now, Duration::ZERO, true))
-        });
-        stalled.map(|(j, _)| j.to_string()).collect()
+        let (runs, idle) = (self.runs.lock().unwrap(), crate::metrics::Meter::default());
+        runs.iter()
+            .filter(|(_, r)| {
+                let now = r.since.elapsed();
+                r.open > 0
+                    && r.ops
+                        .keys()
+                        .any(|op| r.meters.get(op).unwrap_or(&idle).stalled(now, Duration::ZERO, true))
+            })
+            .map(|(j, _)| j.to_string())
+            .collect()
     }
 
-    /// `fg project rm`: this coordinator's own project, refused while one of its jobs runs.
-    pub(crate) async fn remove_project(&self, project: &str) -> Result<fg_model::wire::Reply> {
+    pub(crate) async fn remove_project(&self, project: &str) -> Result<Reply> {
         let fleet = self.projects.get().ok_or_else(|| Error::Invalid("project rm needs a cluster".into()))?;
-        let rows = self.catalog.rows::<fg_model::fleet::Project>(Query::default()).await?;
+        let rows = self.catalog.rows::<Project>(Query::default()).await?;
         let Some(own) = rows.into_iter().find(|p| p.name == project) else {
             return Err(Error::Invalid(format!("connect to project {project:?} (FG_PROJECT) to remove it")));
         };
@@ -313,10 +354,9 @@ impl Shared {
             )));
         }
         fleet.remove(&own.org, &own.name).await?;
-        Ok(fg_model::wire::Reply::Done)
+        Ok(Reply::Done)
     }
 
-    /// `fg cache gc`: each answering node's removed call dirs and envs, by node, as JSON.
     pub(crate) async fn cache_gc(&self) -> Result<String> {
         let mut asked = vec![];
         for (n, name, control) in self.controls() {

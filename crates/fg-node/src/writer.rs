@@ -39,7 +39,7 @@ pub(crate) fn writers(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Writer>> {
 }
 
 /// The stages of unstored column `column` of `table`, after those of the unstored columns it reads.
-fn unstored(ir: &LeaseIr, table: &str, column: &str) -> Vec<crate::cell::Stage> {
+pub(crate) fn unstored(ir: &LeaseIr, table: &str, column: &str) -> Vec<crate::cell::Stage> {
     use fg_logic::ir::{Node as Ir, Store::Unstored};
     let name = Name::Column { table: table.into(), column: column.into() };
     let Some(Ir::Column { op, params, constants, store: Unstored }) = ir.graph.nodes.get(&name) else {
@@ -53,6 +53,71 @@ fn unstored(ir: &LeaseIr, table: &str, column: &str) -> Vec<crate::cell::Stage> 
     let mut out: Vec<_> = reads.iter().flat_map(|r| unstored(ir, table, r.0)).collect();
     out.push(st);
     out
+}
+
+pub(crate) async fn unstored_for(
+    node: &Node,
+    lease: &Lease,
+    ir: &LeaseIr,
+    table: TableId,
+    params: &[(String, fg_logic::ir::Param)],
+) -> Result<Vec<crate::cell::Column<'static>>> {
+    let Some(name) = lease.heads.iter().find(|h| h.1 == table).map(|h| h.0.as_str()) else {
+        return Ok(vec![]);
+    };
+    let (mut leaves, mut seen, mut out) = (vec![], std::collections::BTreeSet::new(), vec![]);
+    crate::stamp::leaves(params, &mut leaves);
+    for (col, _) in leaves {
+        for st in unstored(ir, name, col) {
+            if seen.insert(st.column.clone()) {
+                let s = slots(node, lease, &st.op, 1, true).await?.depth(st.op.exec.concurrency.max(1));
+                out.push(crate::cell::Column::new(st, node.store.clone(), s));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) async fn compute_stages(
+    stages: &[crate::cell::Column<'static>],
+    mut batch: RecordBatch,
+    file: FileId,
+    sink: &mut Sink,
+) -> Result<(RecordBatch, std::collections::BTreeSet<usize>)> {
+    if !stages.is_empty() && batch.column_by_name(ADDR).is_none() {
+        batch = crate::sink::addressed((file, 0), &batch)?;
+    }
+    let mut failed = std::collections::BTreeSet::new();
+    for c in stages {
+        let probed = c.probed(&batch).await?;
+        let done = c.computed(batch, &failed, probed, (None, None)).await?;
+        failed.extend(done.cells.iter().filter(|cell| cell.2).map(|cell| cell.0));
+        done.errors.into_iter().for_each(|e| sink.error(e));
+        done.calls.into_iter().for_each(|r| sink.call(r));
+        batch = done.batch;
+    }
+    Ok((batch, failed))
+}
+
+pub(crate) async fn apply_unstored(
+    stages: &[crate::cell::Column<'static>],
+    batch: RecordBatch,
+    file: FileId,
+    sink: &mut Sink,
+) -> Result<(RecordBatch, bool)> {
+    if stages.is_empty() {
+        return Ok((batch, false));
+    }
+    let (b, bad) = compute_stages(stages, batch, file, sink).await?;
+    if bad.is_empty() {
+        return Ok((b, false));
+    }
+    let keep = (0..b.num_rows()).filter(|r| !bad.contains(r)).map(|r| r as u32);
+    let kept = lance::deps::datafusion::arrow::compute::take_record_batch(
+        &b,
+        &arrow_array::UInt32Array::from_iter_values(keep),
+    )?;
+    Ok((kept, true))
 }
 
 /// Writer `name` copying table `source`: each row at `[rank] ++ its source _pos`, with the
@@ -77,7 +142,7 @@ impl Writer {
     /// its consumer: execution.md).
     pub(crate) async fn start(mut self, node: &Node, lease: &Lease, ir: &LeaseIr) -> Result<Box<dyn Driver>> {
         for st in self.value.iter().flat_map(|c| unstored(ir, &self.name, c)) {
-            let slots = slots(node, lease, &st.op, 1).await?.depth(st.op.exec.concurrency.max(1));
+            let slots = slots(node, lease, &st.op, 1, true).await?.depth(st.op.exec.concurrency.max(1));
             self.stages.push(crate::cell::Column::new(st, node.store.clone(), slots));
         }
         Ok(Box::new(self))
@@ -134,19 +199,8 @@ impl Writer {
     }
 
     /// `batch` with the stages' columns, but the rows that failed (their errors recorded).
-    async fn computed(&self, mut batch: RecordBatch, file: FileId, sink: &mut Sink) -> Result<RecordBatch> {
-        if !self.stages.is_empty() && batch.column_by_name(ADDR).is_none() {
-            batch = crate::sink::addressed((file, 0), &batch)?; // live view rows; unstored cells use none
-        }
-        let mut failed = std::collections::BTreeSet::new();
-        for c in &self.stages {
-            let probed = c.probed(&batch).await?;
-            let done = c.computed(batch, &failed, probed, (None, None)).await?;
-            failed.extend(done.cells.iter().filter(|cell| cell.2).map(|cell| cell.0));
-            done.errors.into_iter().for_each(|e| sink.error(e));
-            done.calls.into_iter().for_each(|r| sink.call(r));
-            batch = done.batch;
-        }
+    async fn computed(&self, batch: RecordBatch, file: FileId, sink: &mut Sink) -> Result<RecordBatch> {
+        let (batch, failed) = compute_stages(&self.stages, batch, file, sink).await?;
         if failed.is_empty() {
             return Ok(batch); // a row writer's, or every row computed: no copy
         }
@@ -203,8 +257,14 @@ impl Driver for Writer {
     fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(self.on(ev, sink))
     }
-    fn round<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        Box::pin(std::future::ready(Ok(())))
+    fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.clear(sink))
+    }
+    fn takes(&self) -> bool {
+        self.output.is_none()
+    }
+    fn wake_on(&mut self, _: Arc<tokio::sync::Notify>) -> bool {
+        self.output.is_some()
     }
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
@@ -212,5 +272,74 @@ impl Driver for Writer {
             futures::future::join_all(self.stages.iter().map(|c| c.slots.give_back())).await;
             Ok(())
         })
+    }
+}
+
+pub(crate) struct Probe {
+    store: fg_store::objstore::Store,
+    runs: Vec<fg_store::keymap::Run>,
+    table: (TableId, u64),
+    voided: std::collections::BTreeSet<(FileId, u32)>,
+}
+
+impl Probe {
+    pub(crate) fn of(
+        store: &fg_store::objstore::Store,
+        lease: &Lease,
+        graph: &fg_logic::ir::GraphSpec,
+    ) -> Option<Probe> {
+        let expands =
+            graph.nodes.values().any(|n| matches!(n, fg_logic::ir::Node::Rows { over: Some(_), .. }));
+        let lance = lease.lance.iter().find(|l| l.0 == lease.table).filter(|_| expands)?.1;
+        let ids = lease.state.id_runs.iter().filter(|r| r.table == lease.table);
+        let path = |r: &fg_model::lease::RunRef| {
+            fg_store::tables::file_path(store, r.table, &format!("f{}", r.file.0))
+        };
+        let runs = ids.map(|r| fg_store::keymap::Run { path: path(r), tail: r.tail.clone() }).collect();
+        Some(Probe { store: store.clone(), runs, table: (lease.table, lance), voided: Default::default() })
+    }
+
+    pub(crate) async fn hits(
+        &mut self,
+        (rows, batches): &(Vec<crate::sink::Id>, Vec<(FileId, RecordBatch)>),
+        voids: &[(FileId, Vec<u32>)],
+    ) -> Result<Vec<(FileId, Vec<u32>)>> {
+        use fg_model::formats::Row;
+        use fg_model::ids::{Key, RowAddr};
+        self.voided.extend(voids.iter().flat_map(|(f, rs)| rs.iter().map(move |r| (*f, *r))));
+        let children = batches.iter().any(|b| b.1.column_by_name("_parent").is_some());
+        if self.runs.is_empty() || rows.is_empty() || !children {
+            return Ok(vec![]);
+        }
+        let mut keys: Vec<Key> = rows.iter().map(|r| r.0).collect();
+        keys.sort();
+        keys.dedup();
+        let found = fg_store::keymap::lookup::<Row>(&self.store, &self.runs, &keys).await?;
+        let live = |r: &Row| !self.voided.contains(&(r.file, r.row));
+        let hits: Vec<(Key, Row)> =
+            keys.into_iter().zip(found).filter_map(|(k, r)| Some((k, r.filter(live)?))).collect();
+        if hits.is_empty() {
+            return Ok(vec![]);
+        }
+        let by_key: std::collections::HashMap<Key, Row> = hits.iter().copied().collect();
+        let addrs: Vec<RowAddr> = hits.iter().map(|h| RowAddr::new(h.1.file, h.1.row)).collect();
+        let old =
+            fg_store::tables::take(&self.store, self.table.0, self.table.1, &addrs, &["_id", "_parent"])
+                .await?;
+        let taken = old.column_by_name("_id").map(|c| fg_store::tables::id_keys(c)).transpose()?;
+        let mut upserts: std::collections::BTreeMap<FileId, Vec<u32>> = Default::default();
+        for (i, key) in taken.into_iter().flatten().enumerate() {
+            let Some(new) = rows.iter().find(|r| r.0 == key) else { continue };
+            let ((id, by), was) = (crate::sink::named(new, batches), crate::sink::text(&old, "_parent", i));
+            if let Some(was) = was.filter(|p| by != format!("by parent {p}")) {
+                return Err(Error::Invalid(format!("_id {id} written twice, by parent {was} and {by}")));
+            }
+            if let Some(r) = by_key.get(&key)
+                && self.voided.insert((r.file, r.row))
+            {
+                upserts.entry(r.file).or_default().push(r.row);
+            }
+        }
+        Ok(upserts.into_iter().collect())
     }
 }

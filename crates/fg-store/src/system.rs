@@ -1,7 +1,4 @@
-//! System tables (`fg.*`). `fg.errors`, `fg.calls` and `fg.logs` are store datasets read through the
-//! overlay; the others come through one generic catalog provider (`fg.projects`, `fg.nodes` scoped
-//! to the org): an Arrow schema and one catalog query per table, nested columns as JSON text, rows
-//! through `arrow-json`. Rows are collected before an outer filter or limit (system-tables.md).
+//! System tables (`fg.*`): dataset-backed (`fg.errors`, `fg.calls`, `fg.logs`) and catalog-backed tables.
 
 use crate::Ctx;
 use crate::catalog::{Catalog, on};
@@ -24,22 +21,12 @@ use serde_json::{Map, Value};
 use sqlx::query_scalar;
 use std::sync::Arc;
 
-/// `(name, columns, catalog query)`. Columns are `name type`, `?` marking nullable ones.
 const TABLES: &[(&str, &str, &str)] = &[
-    (
-        "versions",
-        "table_name utf8, version i64, job utf8?, committed ts?, rows i64",
-        "SELECT t.name, v.version, v.job, v.committed, CASE WHEN v.rows > 0 THEN v.rows ELSE coalesce(cf.n, 0) END \
-         FROM versions v JOIN tables t ON t.id = v.table_id LEFT JOIN (SELECT table_id, version, \
-         CAST(max(n) AS BIGINT) AS n FROM (SELECT table_id, version, sum(rows) AS n FROM files \
-         WHERE column_name IS NOT NULL GROUP BY table_id, version, column_name) c GROUP BY table_id, version) cf \
-         ON cf.table_id = v.table_id AND cf.version = v.version WHERE t.kind <> 'system' AND v.kind <> 'system' \
-         ORDER BY t.name, v.version",
-    ),
+    ("versions", "table_name utf8, version i64, job utf8?, committed ts?, rows i64", ""),
     (
         "recipes",
         "table_name utf8, column utf8, op_key utf8?, job utf8?, defined ts?, current bool",
-        "SELECT t.name, r.column_name, r.op_key, r.job, r.defined, r.defined =
+        "SELECT t.name, r.column_name, r.op_key, r.job, r.defined, r.removed IS NULL AND r.defined =
            (SELECT max(defined) FROM recipes WHERE table_id = r.table_id AND column_name = r.column_name)
          FROM recipes r JOIN tables t ON t.id = r.table_id ORDER BY t.name, r.column_name, r.defined",
     ),
@@ -53,7 +40,7 @@ const TABLES: &[(&str, &str, &str)] = &[
               (SELECT json_extract(value_type, '$.data_type') || '' FROM files f WHERE f.table_id = r.table_id
                AND f.column_name = r.column_name AND f.op_key = r.op_key ORDER BY version DESC LIMIT 1),
               'op', (SELECT name FROM ops WHERE op_key = r.op_key ORDER BY defined DESC LIMIT 1)))
-            FROM recipes r WHERE r.table_id = t.id AND substr(r.column_name, 1, 1) <> '_' AND r.defined = (SELECT max(defined) FROM recipes
+            FROM recipes r WHERE r.table_id = t.id AND r.removed IS NULL AND substr(r.column_name, 1, 1) <> '_' AND r.defined = (SELECT max(defined) FROM recipes
               WHERE table_id = r.table_id AND column_name = r.column_name)), '[]'),
            NULL, NULL, (SELECT job FROM recipes WHERE table_id = t.id ORDER BY defined DESC LIMIT 1),
            t.defined, 'local', 'local', '[]'
@@ -139,15 +126,14 @@ fn data_type(name: &str) -> DataType {
                 ("job", DataType::Utf8, false),
                 ("generation", DataType::UInt64, true),
                 ("sets", sets, true),
-            ];
-            let lease = lease.map(|(n, t, null)| field(n, t, null));
+            ]
+            .map(|(n, t, null)| field(n, t, null));
             structs(&lease)
         }
         t => unreachable!("system column type {t}"),
     }
 }
 
-/// The schema of `columns`, plus the nullable provider identity `_id` and `_pos`.
 pub fn schema(columns: &str) -> Schema {
     let mut fields: Vec<Field> = columns
         .split(',')
@@ -162,36 +148,39 @@ pub fn schema(columns: &str) -> Schema {
     Schema::new(fields)
 }
 
-/// The rows of system table `name`.
 pub async fn rows(catalog: &Catalog, name: &str) -> Result<Option<RecordBatch>> {
     rows_as(catalog, None, name, &Session::default()).await
 }
 
-/// The rows of `name` as `session` sees them: its org's projects, its tokens' nodes, the org's leases.
 async fn rows_as(
     catalog: &Catalog,
     store: Option<&Store>,
     name: &str,
     session: &Session,
 ) -> Result<Option<RecordBatch>> {
-    let Some((_, columns, sql)) = TABLES.iter().find(|t| t.0 == name) else {
-        return Ok(None);
-    };
+    let Some((_, columns, sql)) = TABLES.iter().find(|t| t.0 == name) else { return Ok(None) };
     let schema = Arc::new(schema(columns));
     if name == "versions" {
         return Ok(Some(crate::serve::versions_batch(catalog, schema, None, false, None).await?));
     }
-    let mut objects = vec![];
-    // A cluster's projects are listed in its own catalog.
     let listing = match (&session.fleet, name) {
         (Some(fleet), "projects") => fleet.catalog(),
         _ => catalog,
     };
-    for row in listing.json_rows(sql).await? {
+    let all_fut = async {
+        match (name == "tables", store) {
+            (true, Some(s)) => crate::serve::all_data_columns(s, catalog).await,
+            _ => Ok(Default::default()),
+        }
+    };
+    let (json_rows, mut all) = futures::try_join!(listing.json_rows(sql), all_fut)?;
+    let mut objects = Vec::with_capacity(json_rows.len());
+    for row in json_rows {
         let mut object = Map::new();
         for (value, field) in row.into_iter().zip(schema.fields()) {
             let value = match (value, field.data_type()) {
                 (Value::Number(n), DataType::Boolean) => Value::Bool(n.as_i64() != Some(0)),
+                (Value::String(text), DataType::List(_)) if text == "[]" => Value::Array(vec![]),
                 (Value::String(text), DataType::List(_) | DataType::Struct(_)) => {
                     serde_json::from_str(&text).ctx("system table")?
                 }
@@ -201,16 +190,17 @@ async fn rows_as(
         }
         objects.push(object);
     }
-    for o in objects.iter_mut().filter(|_| name == "tables") {
-        if let Some(source) = o["op"].as_str().filter(|s| s.starts_with('_')).map(str::to_owned) {
-            o.insert("op".into(), writer_op(catalog, source).await?.map_or(Value::Null, Value::String));
+    if name == "tables" {
+        for o in &mut objects {
+            if let Some(source) = o["op"].as_str().filter(|s| s.starts_with('_')).map(str::to_owned) {
+                o.insert("op".into(), writer_op(catalog, source).await?.map_or(Value::Null, Value::String));
+            }
+            if let Some((mut columns, rows)) = o["name"].as_str().and_then(|n| all.remove(n)) {
+                columns.extend(o["columns"].as_array().into_iter().flatten().cloned());
+                o.insert("columns".into(), Value::Array(columns));
+                o.insert("rows".into(), rows.map_or(Value::Null, Value::from));
+            }
         }
-        let Some(store) = store else { continue };
-        let (mut columns, rows) =
-            crate::serve::data_columns(store, catalog, o["name"].as_str().unwrap_or("")).await?;
-        columns.extend(o["columns"].as_array().into_iter().flatten().cloned());
-        o.insert("columns".into(), Value::Array(columns));
-        o.insert("rows".into(), rows.map_or(Value::Null, Value::from));
     }
     let org = session.org.as_deref();
     if let Some(org) = org {
@@ -233,11 +223,9 @@ async fn rows_as(
     }
     let mut decoder = arrow_json::ReaderBuilder::new(schema.clone()).build_decoder()?;
     decoder.serialize(&objects)?;
-    let batch = decoder.flush()?.unwrap_or_else(|| RecordBatch::new_empty(schema));
-    Ok(Some(batch))
+    Ok(Some(decoder.flush()?.unwrap_or_else(|| RecordBatch::new_empty(schema))))
 }
 
-/// The op of a writer's unnamed `source` (an op output, `_<hash>`): `fg.tables.op` names it.
 async fn writer_op(catalog: &Catalog, source: String) -> Result<Option<String>> {
     use fg_logic::ir::{GraphSpec, Name, Node};
     let sql = "SELECT ir FROM writers WHERE source = $1 AND ir IS NOT NULL LIMIT 1";
@@ -250,13 +238,10 @@ async fn writer_op(catalog: &Catalog, source: String) -> Result<Option<String>> 
     }))
 }
 
-/// The system datasets: call records committed in rounds like table files (core-model §2), written
-/// by nodes (`dataset_rows`) on the publish stream of the table they compute (contracts K9).
 pub const ERRORS: &str = "fg.errors";
 pub const CALLS: &str = "fg.calls";
 pub const LOGS: &str = "fg.logs";
 
-/// `(name, columns before _id and _pos)`; a dataset stores all but `UNSTORED`.
 pub(crate) const DATASETS: [(&str, &str); 3] = [
     (ERRORS, "job utf8?, op utf8?, call utf8?, attempts u32?, error_type utf8?, message utf8?, traceback utf8?, time ts?"),
     (
@@ -274,7 +259,6 @@ fn columns(name: &str) -> &'static str {
     DATASETS.iter().find(|d| d.0 == name).expect("a system dataset").1
 }
 
-/// The schema dataset `name` stores (all its columns but `UNSTORED` ones).
 pub fn stored_schema(name: &str) -> Schema {
     let all = schema(columns(name));
     Schema::new(
@@ -282,41 +266,44 @@ pub fn stored_schema(name: &str) -> Schema {
     )
 }
 
-/// Dataset `name` as `stored` holds it, NULL for unstored columns, so a view over it plans before rows.
 pub fn full(name: &str, stored: Arc<dyn TableProvider>) -> Result<Arc<dyn TableProvider>> {
     let have = stored.schema();
     let null = |f: &Field| ScalarValue::try_from(f.data_type()).map(|n| lit(n).alias(f.name()));
     let kept = |f: &Field| have.field_with_name(f.name()).is_ok() && !UNSTORED.contains(&f.name().as_str());
-    let all = schema(columns(name));
-    let exprs = all.fields().iter().map(|f| if kept(f) { Ok(ident(f.name())) } else { null(f) });
+    let exprs = schema(columns(name))
+        .fields()
+        .iter()
+        .map(|f| if kept(f) { Ok(ident(f.name())) } else { null(f) })
+        .collect::<DfResult<Vec<_>>>();
     let frame = SessionContext::new().read_table(stored).ctx(name)?;
-    Ok(Arc::new(crate::classify::Opaque(
-        frame.select(exprs.collect::<DfResult<Vec<_>>>().ctx(name)?).ctx(name)?.into_view(),
-    )))
+    Ok(Arc::new(crate::classify::Opaque(frame.select(exprs.ctx(name)?).ctx(name)?.into_view())))
 }
 
-/// The table of system dataset `name` (`ERRORS`, `CALLS`, `LOGS`), created on first use.
 pub async fn system_table(catalog: &Catalog, name: &str) -> Result<TableId> {
     columns(name);
     catalog.table(name, TableKind::System).await
 }
 
-/// Rows of dataset `name` from job `job`'s records: stored columns cast (else null), `_id` (and
-/// `fg.calls.id` `call-<job>-<_id>`) from the records, `_pos` `[block, i]` from `at`.
 pub fn dataset_rows(name: &str, records: &RecordBatch, job: JobId, at: (i64, i64)) -> Result<RecordBatch> {
     let n = records.num_rows();
-    let no_ids = || Error::Invalid(format!("{name} records lack _id"));
-    let ids = cast(records.column_by_name("_id").ok_or_else(no_ids)?, &DataType::Utf8)?;
-    let call = |i: Option<&str>| i.map(|i| format!("call-{}-{i}", job.0));
+    let ids = cast(
+        records.column_by_name("_id").ok_or_else(|| Error::Invalid(format!("{name} records lack _id")))?,
+        &DataType::Utf8,
+    )?;
     let ids: ArrayRef = match name {
-        CALLS => Arc::new(ids.as_string::<i32>().iter().map(call).collect::<StringArray>()),
+        CALLS => Arc::new(
+            ids.as_string::<i32>()
+                .iter()
+                .map(|i| i.map(|i| format!("call-{}-{i}", job.0)))
+                .collect::<StringArray>(),
+        ),
         _ => ids,
     };
     let pos: Vec<Pos> = (at.1..at.1 + n as i64).map(|i| Pos(vec![at.0, i])).collect();
     let mut fields = stored_schema(name).fields().to_vec();
-    let mut columns: Vec<ArrayRef> = vec![];
+    let mut cols: Vec<ArrayRef> = vec![];
     for f in &fields {
-        columns.push(match (f.name().as_str(), records.column_by_name(f.name())) {
+        cols.push(match (f.name().as_str(), records.column_by_name(f.name())) {
             ("job", _) => Arc::new(StringArray::from_iter_values(std::iter::repeat_n(job.to_string(), n))),
             ("_id", _) | ("id", None) => ids.clone(),
             ("_pos", _) => Arc::new(Pos::to_arrow(&pos)),
@@ -326,10 +313,9 @@ pub fn dataset_rows(name: &str, records: &RecordBatch, job: JobId, at: (i64, i64
     }
     let last = fields.len() - 1;
     fields[last] = Arc::new(Field::new("_pos", pos_type(), true));
-    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?)
 }
 
-/// The `fg` schema, as `session` sees it (`rows_as`).
 #[derive(Debug)]
 pub(crate) struct Fg {
     store: Store,
@@ -341,8 +327,6 @@ impl Fg {
     pub(crate) fn new(store: Store, catalog: Catalog, session: Session) -> Fg {
         Fg { store, catalog, session }
     }
-
-    /// Dataset `name` through the overlay, unstored columns as nulls; no rows before its first commit.
     async fn dataset(&self, name: &str) -> Result<Arc<dyn TableProvider>> {
         let all = Arc::new(schema(columns(name)));
         let head = match self.catalog.table_id(name).await? {
@@ -362,7 +346,6 @@ impl SchemaProvider for Fg {
         let datasets = DATASETS.iter().map(|d| d.0.trim_start_matches("fg.").to_owned());
         TABLES.iter().map(|t| t.0.to_owned()).chain(datasets).collect()
     }
-
     async fn table(&self, name: &str) -> DfResult<Option<Arc<dyn TableProvider>>> {
         let external = |e: Error| DataFusionError::External(Box::new(e));
         if DATASETS.iter().any(|d| d.0.strip_prefix("fg.") == Some(name)) {
@@ -378,7 +361,6 @@ impl SchemaProvider for Fg {
         };
         Ok(Some(Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]])?)))
     }
-
     fn table_exist(&self, name: &str) -> bool {
         self.table_names().iter().any(|n| n == name)
     }

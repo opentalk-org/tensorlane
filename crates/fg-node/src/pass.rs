@@ -1,15 +1,11 @@
-//! What a Range call reads again, past what it holds in memory (`rewind` replays that): each
-//! later pass (`iter()`) over an input is its rows at the lease version from the store, sent by a
-//! task while the driver reads replies. It opens only after the input ended; pass 0 then counts
-//! as read, and later passes are not hashed again. A restart inside pass n resumes it after the
-//! rows read at the last link. Rows sent past `HOLD` are hashed from the store once read.
+//! Multi-pass stream forwarding and overflow hashing for `Range` and per-row/1→N calls.
 
 use super::{HOLD, Range};
 use crate::chain::Event;
 use crate::range::Reply;
-use arrow_array::RecordBatch;
+use arrow_array::{ArrayRef, RecordBatch, builder::FixedSizeBinaryBuilder, cast::AsArray};
 use arrow_schema::{Field, Schema};
-use fg_model::ids::Pos;
+use fg_model::ids::{Domain, Key, Pos};
 use fg_model::wire::{Input, Mark, Msg};
 use fg_model::{Error, Result};
 use futures::stream::{BoxStream, StreamExt};
@@ -20,22 +16,16 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 impl Range {
-    /// Whether it takes the next event: a single-stream call holds one event until its worker opens
-    /// the pass, and the rest wait in the feed with their edge credit (O-D5).
     pub(crate) fn takes(&self) -> bool {
         self.spec.streams.len() > 1 || self.run.as_ref().is_none_or(|r| r.waiting.is_empty())
     }
 
-    /// The rows of `batch` after the last position fed from `input`: rows of closed links, or
-    /// after a replay from the store rows it already sent, are dropped; others fail loudly, as
-    /// an ordered input comes in `_pos` order.
     pub(super) fn unseen(&mut self, input: u32, batch: &RecordBatch) -> Result<RecordBatch> {
         let pos = crate::chain::positions(batch)?;
         let below = |at: Option<&Pos>| at.map_or(0, |s| pos.iter().take_while(|p| *p <= s).count());
         let skip = below(self.seen.get(&input));
         if skip > below(self.chain.after().get(&input)) && !self.replayed.contains(&input) {
-            let table = &self.spec.streams[input as usize].table;
-            let (at, seen) = (&pos[0], &self.seen[&input]);
+            let (table, at, seen) = (&self.spec.streams[input as usize].table, &pos[0], &self.seen[&input]);
             return Err(Error::Invalid(format!(
                 "rows of {table} reached the chain out of _pos order: {at:?} after {seen:?}"
             )));
@@ -46,8 +36,6 @@ impl Range {
         Ok(batch.slice(skip, batch.num_rows() - skip))
     }
 
-    /// The worker opened a pass over input `i`: pass 0 reads the feed; a later one, or the pass a
-    /// restart resumes, is read again from the store, and the pass before it counts as read.
     pub(super) async fn pass(&mut self, i: u32) -> Result<()> {
         let run = self.run.as_mut().expect("a running call");
         let (n, skip) = match (run.passes.get(&i), self.mark.get(&i)) {
@@ -65,13 +53,15 @@ impl Range {
         read.iter_mut().skip(i as usize).take(1).for_each(|r| *r = u64::MAX);
         self.hash(&read).await?;
         let (s, run) = (&self.spec.streams[i as usize], self.run.as_mut().expect("a running call"));
-        let at = (s.clone(), n, skip);
-        run.tasks.push(forward(self.host.rescan(s.id), run.call.clone(), run.weak.clone(), at));
+        run.tasks.push(forward(
+            self.host.rescan(s.id),
+            run.call.clone(),
+            run.weak.clone(),
+            (s.clone(), n, skip),
+        ));
         Ok(())
     }
 
-    /// Hashes the sent rows the worker consumed (`chain::Chain::consume`); without a report (the
-    /// call's end) the last one holds.
     pub(super) async fn consume(&mut self, read: Option<Vec<u64>>) -> Result<()> {
         let Some(run) = &mut self.run else { return Ok(()) };
         run.read = read.unwrap_or(std::mem::take(&mut run.read));
@@ -79,22 +69,20 @@ impl Range {
         self.hash(&read).await
     }
 
-    /// Keeps a sent event until the worker reports it read: only what its hash needs (`_pos`,
-    /// `__fg_h`), up to `hold` bytes. Past that an input's rows are dropped and hashed from the
-    /// store once read (`Over`), so a call that reports late (a reduce) holds bounded memory.
     pub(super) fn keep(&mut self, ev: &Event) -> Result<()> {
         let Some(run) = &mut self.run else { return Ok(()) };
         let ev = match ev {
             Event::Rows { input, batch, file } => {
-                let schema = batch.schema();
-                let cols = [schema.index_of("_pos"), schema.index_of("__fg_h")];
-                let cols = cols.map(|c| c.map_err(|e| Error::Invalid(format!("a chain input needs {e}"))));
-                let batch = batch.project(&cols.into_iter().collect::<Result<Vec<_>>>()?)?;
-                // A decoded batch's columns slice one buffer: copied (`take`, as `concat` of one batch
-                // only slices), so a kept event holds its hashes, not the whole rows.
+                let pos = batch
+                    .schema()
+                    .index_of("_pos")
+                    .map_err(|e| Error::Invalid(format!("a chain input needs {e}")))?;
+                let batch = RecordBatch::try_from_iter([
+                    ("_pos", batch.column(pos).clone()),
+                    ("__fg_h", row_stamps(batch)?),
+                ])?;
                 let rows = arrow_array::UInt32Array::from_iter_values(0..batch.num_rows() as u32);
-                let batch = take_record_batch(&batch, &rows)?;
-                Event::Rows { input: *input, batch, file: *file }
+                Event::Rows { input: *input, batch: take_record_batch(&batch, &rows)?, file: *file }
             }
             ev => ev.clone(),
         };
@@ -104,19 +92,16 @@ impl Range {
             (Some(o), Event::Rows { batch, .. }) => o.dropped += batch.num_rows() as u64,
             (None, Event::Rows { batch, .. }) if run.bytes + size(&ev) > self.hold => {
                 let from = crate::chain::positions(batch)?.into_iter().next().unwrap_or_default();
-                let dropped = batch.num_rows() as u64;
-                run.over.insert(input, Over { from, dropped, ended: false, rows: None, head: None });
+                run.over.insert(
+                    input,
+                    Over { from, dropped: batch.num_rows() as u64, ended: false, rows: None, head: None },
+                );
             }
-            (None, _) => {
-                run.bytes += size(&ev);
-                run.sent.push_back(ev);
-            }
+            (None, _) => (run.bytes += size(&ev), run.sent.push_back(ev)).1,
         }
         Ok(())
     }
 
-    /// Hashes the consumed rows (`read` per input): those kept, then those dropped past the hold,
-    /// read again from the store after the last kept one.
     async fn hash(&mut self, read: &[u64]) -> Result<()> {
         let Some(run) = &mut self.run else { return Ok(()) };
         run.sent = self.chain.consume(std::mem::take(&mut run.sent), &mut run.taken, read)?;
@@ -145,8 +130,11 @@ impl Range {
                         }
                         Some(_) => continue,
                         None => {
-                            let (table, mib) = (&s.table, HOLD >> 20);
-                            return Err(Error::Failed(format!("{table} lost live rows read past {mib} MiB")));
+                            return Err(Error::Failed(format!(
+                                "{} lost live rows read past {} MiB",
+                                s.table,
+                                HOLD >> 20
+                            )));
                         }
                     },
                 };
@@ -155,7 +143,7 @@ impl Range {
                 o.head = (n < batch.num_rows()).then(|| batch.slice(n, batch.num_rows() - n));
                 (want, *taken, o.dropped) = (want - n as u64, *taken + n as u64, o.dropped - n as u64);
             }
-            let seen = read.get(i as usize).is_none_or(|&r| r > *taken); // the worker read the end
+            let seen = read.get(i as usize).is_none_or(|&r| r > *taken);
             if o.dropped == 0 && (!o.ended || seen) {
                 if o.ended {
                     self.chain.end(i);
@@ -166,8 +154,6 @@ impl Range {
         Ok(())
     }
 
-    /// The events sent but not read, from `held` (whole rows, where `sent` keeps only hashes);
-    /// `None` when they are not all in memory.
     pub(super) fn unread(&self) -> Option<VecDeque<Event>> {
         let Some(run) = self.run.as_ref().filter(|r| !r.sent.is_empty() || !r.over.is_empty()) else {
             return Some(VecDeque::new());
@@ -204,8 +190,6 @@ impl Range {
     }
 }
 
-/// An input's rows dropped from `sent` past the hold, from position `from` on: hashed from the
-/// store (`rows`, with `head` left of its last batch) once the worker reports them read.
 pub(super) struct Over {
     from: Pos,
     dropped: u64,
@@ -218,8 +202,6 @@ pub(super) fn size(ev: &Event) -> usize {
     if let Event::Rows { batch, .. } = ev { batch.get_array_memory_size() } else { 0 }
 }
 
-/// The streams a per-row or 1→N call takes (`Call.streams`), each pass of which is its rows at the
-/// lease version, sent by `forward` as a chain's later passes are; the node holds none of them.
 pub(crate) struct Feeds {
     pub(crate) streams: Vec<crate::bucket::Stream>,
     pub(crate) store: fg_store::objstore::Store,
@@ -228,7 +210,6 @@ pub(crate) struct Feeds {
 
 type Read = Result<Option<Msg>>;
 
-/// One call's feeds: the passes the worker opened per parameter, its pass tasks, their read errors.
 pub(crate) struct Fed {
     feeds: Arc<Feeds>,
     passes: std::sync::Mutex<(BTreeMap<String, u32>, Vec<AbortHandle>)>,
@@ -241,7 +222,6 @@ impl Fed {
         Fed { feeds, passes: Default::default(), errors: (tx, rx.into()) }
     }
 
-    /// The worker opened its next pass over `param` (`Pass`): a task sends it on `call`.
     pub(crate) fn pass(&self, param: &str, call: Arc<dyn Reply>) -> Result<()> {
         let s = self.feeds.streams.iter().find(|s| s.param == param);
         let s = s.ok_or_else(|| Error::Invalid(format!("no stream parameter {param}")))?.clone();
@@ -253,7 +233,6 @@ impl Fed {
         Ok(())
     }
 
-    /// The first read error of a pass task; pending while there is none.
     pub(crate) async fn failed(&self) -> Error {
         match self.errors.1.lock().await.recv().await {
             Some(Err(e)) => e,
@@ -268,7 +247,6 @@ impl Drop for Fed {
     }
 }
 
-/// A call's link stream, as the sending side of its pass tasks.
 impl Reply for fg_link::Stream {
     fn send(&self, m: Msg) -> futures::future::BoxFuture<'_, Result<()>> {
         Box::pin(fg_link::Stream::send(self, m))
@@ -278,9 +256,6 @@ impl Reply for fg_link::Stream {
     }
 }
 
-/// Sends pass `pass` of `param` on `call` from `rows` (`Host::rescan`), after its first `skip`
-/// rows; a read error goes to the call's replies. A task, so the driver keeps reading replies
-/// while the worker reads the pass.
 fn forward(
     mut rows: BoxStream<'static, Result<Msg>>,
     call: Arc<dyn Reply>,
@@ -319,8 +294,6 @@ fn forward(
 }
 
 impl crate::bucket::Stream {
-    /// What the worker reads of input rows (contract/streaming.md): a column stream's values as
-    /// `value`, a table stream's records without the internal `_pos`, `__fg_*` and `_rowaddr`.
     pub(crate) fn worker_rows(&self, body: RecordBatch) -> Result<RecordBatch> {
         let schema = body.schema();
         let keep =
@@ -334,4 +307,32 @@ impl crate::bucket::Stream {
             }
         })
     }
+}
+
+pub(crate) fn row_stamps(batch: &RecordBatch) -> Result<ArrayRef> {
+    let (raw, schema) = (crate::chain::column(batch, "__fg_h")?, batch.schema());
+    let mut cols: Vec<(&str, usize)> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !f.name().starts_with('_'))
+        .map(|(i, f)| (f.name().as_str(), i))
+        .collect();
+    if cols.is_empty() {
+        return Ok(raw.clone());
+    }
+    cols.sort_by_key(|(n, _)| *n);
+    let keys = cols
+        .iter()
+        .map(|(_, i)| fg_logic::keys::value_keys(batch.column(*i).as_ref()))
+        .collect::<Result<Vec<_>>>()?;
+    let (stamps, mut out, mut parts) =
+        (raw.as_fixed_size_binary(), FixedSizeBinaryBuilder::with_capacity(batch.num_rows(), 16), vec![]);
+    for r in 0..batch.num_rows() {
+        parts.clear();
+        parts.push(stamps.value(r));
+        parts.extend(keys.iter().map(|k| k[r].0.as_slice()));
+        out.append_value(Key::derive(Domain::Stamp, &parts).0)?;
+    }
+    Ok(Arc::new(out.finish()))
 }

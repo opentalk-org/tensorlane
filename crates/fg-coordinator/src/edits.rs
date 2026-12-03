@@ -1,12 +1,8 @@
-//! Edits of editable tables: append, update and delete (a define is `literal`), one version each
-//! under the table's commit lock (the caller holds it). New rows get `_pos = [block, i]` from a fresh
-//! block; an update keeps `_pos`. Updates, upserts and literal sync delete the old row and re-insert
-//! it, carrying each cell whose recipe's arguments did not change (a stale in-flight cell lands on the
-//! deleted address). An edit naming a missing `_id` makes no version. Rows are found through the
-//! `_id` key map and only they are read; a delete reads none.
+//! Editable-table edits: append, update, delete, schema edits, and client write grants.
 
 use crate::blocks::{Blocks, IdGrant};
 use crate::pipeline::commit_round;
+use crate::rows::*;
 use arrow_array::cast::AsArray;
 use arrow_array::{RecordBatch, UInt32Array};
 use arrow_schema::Schema;
@@ -22,15 +18,13 @@ use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::rows::*;
-
 pub struct Ctx<'a> {
     pub store: &'a Store,
     pub catalog: &'a Catalog,
     pub blocks: &'a Blocks,
 }
 
-/// The visible rows of `ids` in `t` with `_rowaddr` in `_pos` order, via the `_id` key map.
+/// Visible rows of `ids` in `t` with `_rowaddr` in `_pos` order via the `_id` key map.
 pub(crate) async fn read(cx: &Ctx<'_>, t: TableId, ids: &[&str]) -> Result<RecordBatch> {
     let all = if ids.is_empty() { None } else { tables::by_id(cx.store, cx.catalog, t, ids).await? };
     let Some(all) = all.filter(|a| a.num_rows() > 0) else {
@@ -48,14 +42,12 @@ pub(crate) fn addrs(rows: &RecordBatch) -> Vec<RowAddr> {
     a.values().iter().map(|a| RowAddr::new(FileId(a >> 32), *a as u32)).collect()
 }
 
-/// `rows` without `_rowaddr`.
 fn stored(rows: &RecordBatch) -> Result<RecordBatch> {
     let keep: Vec<usize> =
         (0..rows.num_columns()).filter(|&i| rows.schema().field(i).name() != "_rowaddr").collect();
     Ok(rows.project(&keep)?)
 }
 
-/// Uncommitted files deleting `old` and inserting `new` of block `block` in one version, with carried cells.
 async fn written(
     cx: &Ctx<'_>,
     t: TableId,
@@ -72,10 +64,8 @@ async fn written(
     Ok(Change { table: t, files, deletes: addrs(old), job: None })
 }
 
-/// Where each held old row is, by `_id`: its batch, row and address.
 pub(crate) type Held = HashMap<String, (usize, usize, RowAddr)>;
 
-/// Adds where each of `rows` (with `_rowaddr`, held batch `b`) is to `at`.
 pub(crate) fn hold(at: &mut Held, b: usize, rows: &RecordBatch) -> Result<()> {
     for (i, (id, a)) in ids(rows)?.into_iter().zip(addrs(rows)).enumerate() {
         at.insert(id.to_owned(), (b, i, a));
@@ -83,8 +73,6 @@ pub(crate) fn hold(at: &mut Held, b: usize, rows: &RecordBatch) -> Result<()> {
     Ok(())
 }
 
-/// The re-insert of `rows` (row `i` is row `from + i` of block `block`) as a fragment of `t`, carrying
-/// the held old rows' cells whose recipes read no changed column.
 pub(crate) async fn reinsert(
     cx: &Ctx<'_>,
     t: TableId,
@@ -103,18 +91,15 @@ pub(crate) async fn reinsert(
     let schema = fg_store::schema::fragment_schema(cx.store, cx.catalog, t).await?;
     let rows = conform(stamped(rows.clone(), block, from)?, schema)?;
     let ids = cx.blocks.files(1 + recipes.len() as u64).await?;
-    // The fragment carries an `index:` run of each stored `index=` column (computed ones are
-    // indexed in their cell runs), as a lease's fragments do.
     let mut index: Vec<String> = match cx.catalog.table_row(t).await {
         Ok(row) => serde_json::from_str(&row.index_cols).unwrap_or_default(),
-        Err(Error::NotFound(_)) => vec![], // a define: its row is written with this round
+        Err(Error::NotFound(_)) => vec![],
         Err(e) => return Err(e),
     };
     index.retain(|c| rows.column_by_name(c).is_some());
     Ok(Reinsert { table: t, delete: vec![], rows, carry, ids, index })
 }
 
-/// Editable `table`'s id: rows are appended, updated and deleted on editable tables only.
 async fn editable(catalog: &Catalog, table: &str) -> Result<TableId> {
     let t = catalog.table_id(table).await?.ok_or_else(|| Error::NotFound(format!("table {table:?}")))?;
     match catalog.table_row(t).await?.kind {
@@ -125,7 +110,6 @@ async fn editable(catalog: &Catalog, table: &str) -> Result<TableId> {
     }
 }
 
-/// Drops input column `column` of editable `table`: a version whose Lance schema lacks it.
 pub async fn drop_column(cx: &Ctx<'_>, table: &str, column: &str) -> Result<()> {
     let t = cx.blocks.table(table, TableKind::Editable).await?;
     let drop = async |lance| tables::rename_field(cx.store, t, lance, column, None).await;
@@ -135,7 +119,6 @@ pub async fn drop_column(cx: &Ctx<'_>, table: &str, column: &str) -> Result<()> 
     }
 }
 
-/// Commits a schema change of `t` (`change` over the head's Lance version); whether `t` has a head.
 pub(crate) async fn schema_edit(
     catalog: &Catalog,
     t: TableId,
@@ -147,13 +130,11 @@ pub(crate) async fn schema_edit(
     catalog.commit(&RoundRecord { advances: vec![advance], ..Default::default() }).await.map(|()| true)
 }
 
-/// An Edit version of `t` after `head`, with no rows, at Lance version `lance` (`None`: unchanged).
 pub(crate) fn edit_advance(t: TableId, head: u64, lance: Option<u64>) -> Advance {
     let (from, to, kind) = (Some(head), head + 1, fg_model::record::VersionKind::Edit);
     Advance { table: t, from, to, lance, kind, rows: 0, job: None, files: vec![], coverage: vec![] }
 }
 
-/// The stored rows of `t` in `_pos` order a batch at a time, with addresses; `None` before a version.
 pub(crate) async fn ordered(
     cx: &Ctx<'_>,
     t: TableId,
@@ -165,7 +146,6 @@ pub(crate) async fn ordered(
     };
     let v =
         cx.catalog.lance_version(t, head).await?.ok_or_else(|| Error::Corrupt(format!("{t:?}@{head}")))?;
-    // Read whole and held: an unchanged literal compares against them again at no request.
     fg_store::objstore::prefetch(cx.store, &cx.catalog.files(t, head).await?);
     let data = |n: &&str| *n == "_id" || *n == "_pos" || user(n);
     let mut columns: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).filter(data).collect();
@@ -173,25 +153,21 @@ pub(crate) async fn ordered(
     Ok(Some(tables::scan_after(cx.store, t, v, None, &columns).await?))
 }
 
-/// Appends `rows`; an `_id` that is stored already fails the append, naming it.
 pub async fn append(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {
     commit(cx, appended(cx, table, rows).await?).await
 }
 
-/// `append`'s change, written and not yet committed (`Shared::append`).
 pub(crate) async fn appended(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<Change> {
     let t = editable(cx.catalog, table).await?;
     let rows = &crate::literal::typed(cx, (t, table), &keyed(rows)?).await?;
     let block = cx.blocks.block(t).await?;
-    let new = positioned(rows, block, 0)?;
-    let old = read(cx, t, &ids(rows)?).await?;
+    let (new, old) = (positioned(rows, block, 0)?, read(cx, t, &ids(rows)?).await?);
     if let Some(id) = ids(&old)?.first() {
         return Err(Error::Invalid(format!("_id {id:?} is stored already: update or delete it")));
     }
     written(cx, t, &old, (new, block)).await
 }
 
-/// Sets the values `row` names on the row `id`, keeping its position.
 pub async fn update(cx: &Ctx<'_>, table: &str, id: &str, row: &RecordBatch) -> Result<()> {
     let t = editable(cx.catalog, table).await?;
     let schema = row.schema();
@@ -211,7 +187,6 @@ pub async fn update(cx: &Ctx<'_>, table: &str, id: &str, row: &RecordBatch) -> R
     commit(cx, written(cx, t, &old, (new, cx.blocks.block(t).await?)).await?).await
 }
 
-/// Commits an edit as a round of its own.
 pub(crate) async fn commit(cx: &Ctx<'_>, change: Change) -> Result<()> {
     let t = [change.table].into();
     commit_round(cx.store, cx.catalog, cx.blocks, &[change], Default::default(), &t).await.map(drop)
@@ -222,7 +197,7 @@ pub async fn delete(cx: &Ctx<'_>, table: &str, ids: &[String]) -> Result<()> {
     let wanted: Vec<&str> = ids.iter().map(String::as_str).collect();
     let mut deletes = tables::id_addrs(cx.store, cx.catalog, t, &wanted).await?;
     if deletes.len() < wanted.iter().collect::<std::collections::BTreeSet<_>>().len() {
-        let old = read(cx, t, &wanted).await?; // to name the missing one
+        let old = read(cx, t, &wanted).await?;
         found(ids, &old)?;
         deletes = addrs(&old);
     }
@@ -230,7 +205,6 @@ pub async fn delete(cx: &Ctx<'_>, table: &str, ids: &[String]) -> Result<()> {
 }
 
 impl crate::Shared {
-    /// An edit of `t` committed: like a round, it moves the table's head, so followers hear of it.
     pub(crate) async fn edited(&self, t: TableId) {
         self.facts.forget(t);
         if let Ok(Some(head)) = self.catalog.head_row(t).await {
@@ -238,8 +212,6 @@ impl crate::Shared {
         }
     }
 
-    /// The edits making `recipe` the current recipe of `column`, with its op's row, ordered strictly
-    /// after `floor`, which it raises.
     pub(crate) async fn define(
         &self,
         t: TableId,
@@ -257,20 +229,14 @@ impl crate::Shared {
         Ok(op.map(CatalogEdit::Op).into_iter().chain([CatalogEdit::Recipe(row)]).map(|e| (t, e)).collect())
     }
 
-    /// `Append` with no rows (O-D5, O-D7): a writer gen for the client, with first ids and block, the
-    /// followers and a PUT target per file name. The client writes, pushes and publishes on
-    /// `publish/<gen>/<table>`; closing it, or no stream within the lease TTL, ends the gen. Its tag is a
-    /// fresh job id, so a duplicate `_id` within one append fails it and a stored one upserts.
     pub(crate) async fn write_grant(self: &Arc<Self>, table: &str) -> Result<WriteGrant> {
         let t = editable(&self.catalog, table).await?;
-        let (tag, generation) = (self.blocks.job().await?, self.blocks.generation().await?);
-        let mut grant = IdGrant::default();
-        let ids = self.blocks.ids(&mut grant).await?;
-        let block = self.blocks.block(t).await?;
+        let (tag, generation, mut grant) =
+            (self.blocks.job().await?, self.blocks.generation().await?, IdGrant::default());
+        let (ids, block) = (self.blocks.ids(&mut grant).await?, self.blocks.block(t).await?);
         self.intake.lock().unwrap().lease(generation, tag, grant);
         self.writers.lock().unwrap().insert(generation, tag);
-        let weak = Arc::downgrade(self);
-        let ttl = self.config.lease_ttl;
+        let (weak, ttl) = (Arc::downgrade(self), self.config.lease_ttl);
         tokio::spawn(async move {
             tokio::time::sleep(ttl).await;
             let Some(s) = weak.upgrade() else { return };
@@ -280,16 +246,11 @@ impl crate::Shared {
             }
         });
         let followers = self.fleet.lock().unwrap().followers(t);
-        // Local mode: the store path. Presigned URLs need `Store` support (requested from S-data).
-        let put = |name: String| {
-            let path = tables::file_path(&self.store, t, &name).to_string();
-            (name, path)
-        };
+        let put = |name: String| (name.clone(), tables::file_path(&self.store, t, &name).to_string());
         let puts = ids.clone().flat_map(|i| [format!("f{i}"), format!("p{i}")]).map(put).collect();
         Ok(WriteGrant { table: t, generation, blocks: block..block + 1, ids, followers, puts })
     }
 
-    /// A client writer's publish stream closed: its gen ends at the last part it sent.
     pub(crate) async fn writer_closed(self: &Arc<Self>, g: GenId) {
         if self.writers.lock().unwrap().remove(&g).is_none() {
             return;
