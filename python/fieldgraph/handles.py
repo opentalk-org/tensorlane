@@ -202,13 +202,19 @@ def worker_defs(workers: dict, graph: bytes | None = None) -> list[dict]:
                 if (op := ops.get(json.dumps(m, sort_keys=True))) is not None and op not in seen:
                     seen.append(op)
 
+    explicit = set()
+    for w in workers.values():
+        for o in w["ops"]:
+            if not getattr(o, "_fg_graph", False):
+                explicit.add(o.name if isinstance(o, Op) else o)
+
     def entries(w_ops) -> list[dict]:
         out = []
         for o in w_ops:
             if getattr(o, "_fg_graph", False):
                 qual = o.__qualname__
                 if members := by_graph.get(qual):
-                    out.extend({"op": op, "graph": qual} for op in members)
+                    out.extend({"op": op, "graph": qual} for op in members if op not in explicit)
                 elif graph is None:
                     out.append({"op": qual, "graph": qual})
             else:

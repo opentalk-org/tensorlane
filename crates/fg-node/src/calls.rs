@@ -209,6 +209,9 @@ impl Driver for Writing {
     fn done(&self) -> bool {
         self.1.done()
     }
+    fn resumed(&self) -> bool {
+        self.1.resumed()
+    }
     fn idle(&self) -> bool {
         self.1.idle()
     }
@@ -340,23 +343,17 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
         let rows = name.table().filter(|_| single).map(String::from);
         let (op, value, retries) = (op.clone(), value.cloned().or(rows), op.exec.retries.saturating_sub(1));
         let refresh = lease.options.refresh.contains(&op.op_key);
-        let writer =
-            |s: &str, t: &str| ir.graph.nodes.get(&Name::Writer { table: t.into(), source: s.into() });
+        let node = |s: &str, t: &str| ir.graph.nodes.get(&Name::Writer { table: t.into(), source: s.into() });
         let rank = match (name, table) {
-            (Name::Rows(s), Some(t)) => match writer(s, t) {
-                Some(IrNode::Writer { rank: Some(r), .. }) => Some(*r),
-                _ => None,
+            (Name::Rows(s), Some(t)) => match node(s, t) {
+                Some(IrNode::Writer { rank: Some(r), .. }) => *r,
+                _ => lease.blocks.start,
             },
-            _ => None,
+            _ => lease.blocks.start,
         };
+        let block = rank.max(lease.blocks.start);
         let spec = ChainSpec { op, kind, streams, args, read_version, value, key, retries, refresh };
-        calls.push((
-            spec,
-            call_key,
-            split,
-            writes,
-            rank.unwrap_or(lease.blocks.start).max(lease.blocks.start),
-        ));
+        calls.push((spec, call_key, split, writes, block));
     }
     Ok(calls)
 }
@@ -365,13 +362,9 @@ pub(crate) fn open_secrets(graph: &mut fg_logic::ir::GraphSpec, values: &[(Strin
     fn open(p: &mut Param, values: &[(String, String)]) -> Result<()> {
         match p {
             Param::Secret(name) => {
-                let err = || {
-                    Error::Invalid(format!(
-                        "secret {name:?} is not set, or does not open with this cluster's key"
-                    ))
-                };
-                let value =
-                    values.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str()).ok_or_else(err)?;
+                let msg = format!("secret {name:?} is not set, or does not open with this cluster's key");
+                let val = values.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+                let value = val.ok_or_else(|| Error::Invalid(msg))?;
                 let hash = Key::derive(fg_model::ids::Domain::Cell, &[b"secret", name.as_bytes()]);
                 *p = Param::Constant { hash, value: secret_constant(name, value)? };
             }

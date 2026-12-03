@@ -45,6 +45,7 @@ pub(crate) struct Reuse {
     voids: Vec<PosRange>,
     pub(crate) gone: BTreeSet<u64>,
     stale: Option<Stale>,
+    empty_parents: BTreeSet<Key>,
 }
 
 impl Reuse {
@@ -56,29 +57,25 @@ impl Reuse {
         let streams = [&spec.streams[..], &read[..]].concat();
         let recipe = |k: Key| keys::recipe_at(keys::recipe_key(&k, &spec.constants, &binding), &streams);
         let accepted: BTreeSet<Key> = std::iter::once(op).chain(kept).map(recipe).collect();
-        let mine =
-            lease.state.coverage.iter().filter(|c| c.table_id == spec.over && c.column_name == spec.name);
         let at = |c: &fg_model::record::Coverage| -> Option<(u64, u64)> {
             let s = c.files_read.strip_prefix('v')?;
             let (l, v) = s.split_once(':').map_or((s, None), |(l, v)| (l, Some(v)));
             Some((l.parse().ok()?, v.and_then(|v| v.parse().ok()).unwrap_or(u64::MAX)))
         };
-        let mut covered: BTreeMap<FileId, (u64, u64, bool)> = mine
-            .filter_map(|c| {
-                let (l, v) = at(c)?;
-                Some((c.fragment, (l, v, accepted.contains(&c.recipe))))
-            })
+        let mut covered: BTreeMap<FileId, (u64, u64, bool)> = lease
+            .state
+            .coverage
+            .iter()
+            .filter(|c| c.table_id == spec.over && c.column_name == spec.name)
+            .filter_map(|c| at(c).map(|(l, v)| (c.fragment, (l, v, accepted.contains(&c.recipe)))))
             .collect();
         let mut leaves = vec![];
         stamp::leaves(&spec.params, &mut leaves);
         let reads: BTreeSet<String> = leaves.into_iter().map(|l| l.0.to_owned()).collect();
-        let live_over = lease.inputs.iter().any(|i| i.table == spec.over);
         let read_ops = crate::stages::transitive_ops(spec.over, &reads, &lease.state.recipes);
-        if live_over
-            || read_ops
-                .iter()
-                .any(|k| lease.options.refresh.contains(k) || lease.options.slice.iter().any(|s| s.0 == *k))
-        {
+        let dirty =
+            |k: &Key| lease.options.refresh.contains(k) || lease.options.slice.iter().any(|s| s.0 == *k);
+        if lease.inputs.iter().any(|i| i.table == spec.over) || read_ops.iter().any(dirty) {
             covered.clear();
         }
         let slice: BTreeSet<String> =
@@ -88,18 +85,26 @@ impl Reuse {
             (true, true) => Refresh::All,
             (true, false) => Refresh::None,
         };
-        let version = lease.lance.iter().find(|l| l.0 == spec.over).map(|l| l.1);
-        let sampled = lease.options.limit.is_some();
+        let (version, sampled) =
+            (lease.lance.iter().find(|l| l.0 == spec.over).map(|l| l.1), lease.options.limit.is_some());
         let (seen, failed, failed_cells, live_cols, voids, gone, stale) =
             (BTreeSet::new(), sampled, BTreeSet::new(), BTreeSet::new(), vec![], BTreeSet::new(), None);
+        let empty_parents = lease
+            .state
+            .coverage
+            .iter()
+            .filter(|c| c.table_id == lease.table && c.column_name.starts_with("__fg_0:"))
+            .map(|c| c.op_key)
+            .collect();
+        let (rank, recipe) = (spec.rank, recipe(op));
         Reuse {
             covered,
             reads,
             refresh,
-            rank: spec.rank,
+            rank,
             sampled,
             version,
-            recipe: recipe(op),
+            recipe,
             seen,
             failed,
             failed_cells,
@@ -107,6 +112,7 @@ impl Reuse {
             voids,
             gone,
             stale,
+            empty_parents,
         }
     }
 
@@ -327,15 +333,15 @@ impl Reuse {
                 }
             }
             let want = matches!(self.refresh, Refresh::None).then(|| keys::child_stamp(call, 0).0);
-            if !matched.is_empty() && want.is_some_and(|w| matched[0].2 == Some(w)) {
+            let hit = (!matched.is_empty() && want.is_some_and(|w| matched[0].2 == Some(w)))
+                || (matched.is_empty() && want.is_some() && self.empty_parents.contains(call));
+            if hit {
                 actions.push(Action::Skip);
             } else {
                 let mut any = false;
-                for (a, _, _) in matched {
-                    if self.gone.insert(a) {
-                        gone.entry(FileId(a >> 32)).or_default().push(a as u32);
-                        any = true;
-                    }
+                for (a, _, _) in matched.into_iter().filter(|(a, _, _)| self.gone.insert(*a)) {
+                    gone.entry(FileId(a >> 32)).or_default().push(a as u32);
+                    any = true;
                 }
                 actions.push(Action::Run(any));
             }
@@ -350,8 +356,7 @@ impl Reuse {
         output: Option<(TableId, u64)>,
     ) -> Result<()> {
         let Some(out_tv) = output.filter(|_| self.covered.is_empty() && !self.sampled) else { return Ok(()) };
-        let start = self.rank.map(|r| Pos(vec![r]));
-        self.open_stale(sink, out_tv, start.as_ref()).await?;
+        self.open_stale(sink, out_tv, self.rank.map(|r| Pos(vec![r])).as_ref()).await?;
         let mut gone = BTreeMap::<FileId, Vec<u32>>::new();
         loop {
             while let Some((a, q, _)) = self.stale.as_mut().and_then(|s| s.held.pop_front()) {

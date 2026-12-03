@@ -126,8 +126,8 @@ impl View {
     }
 
     pub(crate) fn defer_agg(&mut self) {
-        if let Shape::Set(agg) = &mut self.shape {
-            agg.defer = true;
+        if matches!(self.shape, Shape::Set(_)) {
+            self.shape = Shape::Batch(vec![vec![]; self.live]);
         }
     }
 
@@ -190,12 +190,21 @@ impl View {
                     .filter(|&i| rows.schema().field(i).name() != crate::zset::WEIGHT)
                     .collect();
                 let w = weights(rows)?;
+                let gone: Vec<PosRange> = positions(rows)?
+                    .into_iter()
+                    .zip(&w)
+                    .filter(|(_, w)| **w < 0)
+                    .map(|(p, _)| PosRange { hi: p.successor(), lo: p })
+                    .collect();
                 let pos = filter_record_batch(
                     &rows.project(&keep)?,
                     &BooleanArray::from_iter(w.iter().map(|w| Some(*w > 0))),
                 )?;
                 if pos.num_rows() > 0 {
                     bufs[k].push(pos);
+                }
+                if !gone.is_empty() {
+                    self.void(k, &gone)?;
                 }
                 Ok(None)
             }

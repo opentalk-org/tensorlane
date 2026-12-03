@@ -17,10 +17,8 @@ use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-/// Buckets per `by=` call.
 pub(crate) const P: u32 = 64;
 
-/// The buckets of one `by=` call; a bucket starts on its first row.
 pub(crate) struct Buckets {
     spec: Spec,
     hosts: Vec<Arc<dyn Host>>,
@@ -43,9 +41,9 @@ impl Buckets {
         block: i64,
         starts: Vec<Start>,
     ) -> Buckets {
-        let starts = starts.into_iter().map(|s| (s.call_key, s)).collect();
-        let (spec, by) = (Spec { kind: ChainKind::Bucket, ..spec }, by.to_owned());
-        let (ranges, wake, lazy, failed_cells) = Default::default();
+        let (starts, by) = (starts.into_iter().map(|s| (s.call_key, s)).collect(), by.to_owned());
+        let (spec, ranges, wake, lazy, failed_cells) =
+            (Spec { kind: ChainKind::Bucket, ..spec }, Default::default(), None, None, Default::default());
         Buckets { spec, hosts, call_key, by, block, starts, ranges, wake, lazy, failed_cells }
     }
 
@@ -70,9 +68,7 @@ impl Buckets {
 
     fn open_stored(&mut self) {
         let stored = |b: &u32| self.starts.contains_key(&bucket_key(&self.call_key, *b));
-        for b in (0..P).filter(stored).collect::<Vec<_>>() {
-            self.range(b);
-        }
+        (0..P).filter(stored).collect::<Vec<_>>().into_iter().for_each(|b| _ = self.range(b));
     }
 
     /// Routes rows to their buckets in table order; an end reaches every started and stored bucket.
@@ -329,6 +325,9 @@ impl Driver for Range {
     }
     fn done(&self) -> bool {
         self.status != ChainStatus::Open
+    }
+    fn resumed(&self) -> bool {
+        self.chain.k > 0
     }
     fn idle(&self) -> bool {
         !self.spec.streams.is_empty() || self.status != ChainStatus::Open

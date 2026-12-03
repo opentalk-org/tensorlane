@@ -34,19 +34,43 @@ pub(super) fn replayable((held, bytes): &mut (VecDeque<Event>, usize), ev: &Even
 
 fn align_sorted(batches: &[RecordBatch], common_only: bool, dedup: bool) -> Result<RecordBatch> {
     let first = batches[0].schema();
-    let names: Vec<String> = first
+    let fields: Vec<std::sync::Arc<arrow_schema::Field>> = first
         .fields()
         .iter()
         .filter(|f| !common_only || batches.iter().all(|b| b.schema().index_of(f.name()).is_ok()))
-        .map(|f| f.name().clone())
-        .collect();
+        .map(|f| -> Result<_> {
+            let (mut ty, mut nul, mut meta) = (f.data_type().clone(), f.is_nullable(), f.metadata().clone());
+            for b in &batches[1..] {
+                let bf = b.schema().field_with_name(f.name())?.clone();
+                ty = fg_store::schema::widen(f.name(), &ty, bf.data_type())?;
+                nul |= bf.is_nullable();
+                if meta.is_empty() && !bf.metadata().is_empty() {
+                    meta = bf.metadata().clone();
+                }
+            }
+            Ok(std::sync::Arc::new(
+                f.as_ref().clone().with_data_type(ty).with_nullable(nul).with_metadata(meta),
+            ))
+        })
+        .collect::<Result<_>>()?;
+    let schema =
+        std::sync::Arc::new(arrow_schema::Schema::new_with_metadata(fields, first.metadata().clone()));
     let like = |b: &RecordBatch| -> Result<RecordBatch> {
-        let cols =
-            names.iter().map(|n| b.schema().index_of(n)).collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(b.project(&cols)?)
+        let cols: Vec<arrow_array::ArrayRef> = schema
+            .fields()
+            .iter()
+            .map(|f| {
+                fg_store::schema::cast(
+                    f.name(),
+                    b.column(b.schema().index_of(f.name())?).as_ref(),
+                    f.data_type(),
+                )
+            })
+            .collect::<Result<_>>()?;
+        Ok(RecordBatch::try_new(schema.clone(), cols)?)
     };
     let parts = batches.iter().map(like).collect::<Result<Vec<_>>>()?;
-    let all = concat_batches(&parts[0].schema(), &parts)?;
+    let all = concat_batches(&schema, &parts)?;
     let pos = crate::chain::positions(&all)?;
     let mut order: Vec<u32> = (0..all.num_rows() as u32).collect();
     order.sort_by(|a, b| pos[*a as usize].cmp(&pos[*b as usize]));

@@ -299,6 +299,21 @@ async fn commit_parts(
         .flat_map(|(id, ps)| ps.iter().flat_map(move |p| p.part.expanded.iter().map(move |e| (jobs[id], e))));
     let (after, rides): (Vec<_>, Vec<_>) = each.partition(|e| tables.contains(&e.1.table));
     record.coverage = crate::resume::expanded(&s.catalog, &rides).await?;
+    for (id, ps) in kept {
+        for pr in ps.iter().flat_map(|p| &p.part.parents) {
+            if pr.status == fg_model::wire::ParentStatus::Done(0) {
+                record.coverage.push(fg_model::record::Coverage {
+                    table_id: id.1,
+                    fragment: FileId(0),
+                    column_name: format!("__fg_0:{}", pr.call_key),
+                    op_key: pr.call_key,
+                    files_read: String::new(),
+                    sample: None,
+                    recipe: pr.call_key,
+                });
+            }
+        }
+    }
     let no_rec = record.chains.is_empty() && record.links.is_empty() && record.values.is_empty();
     if changes.is_empty() && record.packs.is_empty() && no_rec {
         return s.catalog.put(&record.coverage).await.map(|()| BTreeMap::new());

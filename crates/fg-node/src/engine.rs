@@ -54,6 +54,9 @@ pub(crate) trait Driver: Send {
     fn done(&self) -> bool {
         false
     }
+    fn resumed(&self) -> bool {
+        false
+    }
     fn weighted(&self) -> bool {
         false
     }

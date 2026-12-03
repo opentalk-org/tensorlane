@@ -1847,3 +1847,14 @@ Checks on this plan:
 - No test depends on a later MVP's feature.
 - No test is `xfail`; GPU tests skip only without a CUDA device.
 - The total, 15,067, is under the 15,000 cap.
+
+## Round-3 Regression Suites
+
+`tests/test_r3_blobs_cache.py` — **380 lines**
+- Blobs (`p.get`, `p.sql` nested, 1→N/stream/value blobs, `seek(0, 2)`), `Null -> Struct` widening, 1→N failure recovery, 0-child parent cache, sliced refresh invalidation, unstored columns in 1→N, column-stream vs whole-table upstream failures, type-independent `null()` keys, and mixed error schema normalization.
+
+`tests/test_r3_views_follow.py` — **380 lines**
+- Chained SQL views (`delete` zombies, agg→join, join→downstream, live LEFT JOIN dup `_id`, self/non-equi joins, finite aggregate voids), `follow=True` 1→N/join RHS edits/`by=` stream rewinds + schema widening, `by=` rewind data loss, out-of-`_pos` order, and `Outbox` ack wakeup.
+
+`tests/test_r3_loops_api.py` — **380 lines**
+- Feedback loops (computed col, two views, external seed cache/invalidation, multi-writer loop, crash-recovery Lance replay, loop error recording), `update` type widening, `rename` view protection, `@fg.graph` worker pool precedence, `init={"m": Value}`, stream/actor/batch timeouts, polymorphic actors, unstored views over unrun deps, diagram groups, GC `VersionGone`, and `__main__` future annotations.

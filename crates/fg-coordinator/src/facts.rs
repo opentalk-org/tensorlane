@@ -231,9 +231,9 @@ pub async fn lease_state(
             state.id_runs = files.iter().filter(|f| f.column_name.is_none()).map(RunRef::of).collect();
             if first {
                 let writes: BTreeSet<&str> = columns.iter().map(|c| c.0.as_str()).collect();
-                state
-                    .coverage
-                    .extend(coverage.into_iter().filter(|c| writes.contains(c.column_name.as_str())));
+                state.coverage.extend(coverage.into_iter().filter(|c| {
+                    writes.contains(c.column_name.as_str()) || c.column_name.starts_with("__fg_0:")
+                }));
             }
         } else if first {
             let col = |c: &Coverage| recipes.iter().any(|r| r.column_name == c.column_name);

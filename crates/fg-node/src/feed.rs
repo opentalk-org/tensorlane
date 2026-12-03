@@ -35,7 +35,10 @@ fn listed(spec: &InputSpec) -> Option<BTreeSet<String>> {
 fn inputs(drivers: &[Box<dyn Driver>], table: TableId) -> Vec<Input> {
     let mut inputs: Vec<Input> = vec![];
     let fed = |d: &dyn Driver| {
-        d.inputs().into_iter().filter(|s| !routed(drivers, d, s.table, table)).collect::<Vec<_>>()
+        d.inputs()
+            .into_iter()
+            .filter(|s| !routed(drivers, d, s.table, table) || d.resumed())
+            .collect::<Vec<_>>()
     };
     let specs = drivers.iter().flat_map(|d| fed(d.as_ref()).into_iter().map(|s| (d.skips(s.table), s)));
     for (skip, spec) in specs.collect::<Vec<_>>() {
@@ -74,7 +77,7 @@ pub(crate) async fn deliver(
         let member = drivers[i].writes().is_some() && drivers.iter().any(|o| o.writes() == Some(ev.table));
         let ext = drivers[i].emits() && drivers[i].writes().unwrap_or(sink.out.0) == ev.table;
         if match (from, sink.internal.1.get(&ev.table)) {
-            (None, _) => routed(drivers, drivers[i].as_ref(), ev.table, sink.out.0),
+            (None, _) => routed(drivers, drivers[i].as_ref(), ev.table, sink.out.0) && !drivers[i].resumed(),
             (Some(f), Some(makers)) => makers.contains(&f) && !ext,
             (Some(f), None) => member && drivers[f].writes() != Some(ev.table),
         } {

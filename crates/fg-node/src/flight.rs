@@ -250,11 +250,11 @@ pub(crate) async fn failed_map(
 ) -> Result<std::sync::Arc<std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>>>> {
     let mut map = std::collections::BTreeMap::new();
     for (i, s) in streams.iter().enumerate() {
-        if lease.inputs.iter().any(|l| l.table == s.id) {
+        if s.columns.is_empty() || lease.inputs.iter().any(|l| l.table == s.id) {
             continue;
         }
-        let cols = (!s.columns.is_empty()).then(|| s.columns.iter().cloned().collect());
-        let bad = failed_cells(store, lease, s.id, cols.as_ref()).await?;
+        let cols: std::collections::BTreeSet<String> = s.columns.iter().cloned().collect();
+        let bad = failed_cells(store, lease, s.id, Some(&cols)).await?;
         if !bad.is_empty() {
             map.insert(i as u32, bad);
         }
@@ -316,10 +316,9 @@ pub(crate) fn has_failed_cell(
                 .and_then(|c| c.as_primitive_opt::<arrow_array::types::UInt64Type>())
                 .is_some_and(|a| a.values().iter().any(|v| b.contains(v)))
     });
-    hit || batch.column_by_name("__fg_failed").and_then(|c| c.as_string_opt::<i32>()).is_some_and(|c| {
-        (0..c.len()).any(|r| {
-            c.is_valid(r)
-                && (cols.is_empty() || c.value(r).split(',').any(|col| cols.iter().any(|w| w == col)))
-        })
-    })
+    hit || (!cols.is_empty()
+        && batch.column_by_name("__fg_failed").and_then(|c| c.as_string_opt::<i32>()).is_some_and(|c| {
+            (0..c.len())
+                .any(|r| c.is_valid(r) && c.value(r).split(',').any(|col| cols.iter().any(|w| w == col)))
+        }))
 }

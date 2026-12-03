@@ -158,6 +158,12 @@ impl Watch {
     }
 
     pub(crate) async fn edits(&mut self, n: &Notice) -> Result<Vec<Event>> {
+        {
+            let mut w = self.watched.lock().unwrap();
+            for &(t, v) in &n.lance {
+                w.entry(t).and_modify(|cur| *cur = (*cur).max(v)).or_insert(v);
+            }
+        }
         let mut out = vec![];
         for (table, read, reads, columns) in &mut self.tables {
             let (t, state) = (*table, &self.lease.state);

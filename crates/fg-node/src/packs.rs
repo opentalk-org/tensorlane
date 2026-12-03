@@ -4,15 +4,11 @@ use super::{Entry, Publisher};
 use crate::{serve::Puts, upload::Outbox};
 use arrow_array::{Array, ArrayRef, StructArray, builder::FixedSizeBinaryBuilder, cast::AsArray};
 use fg_link::Stream;
-use fg_model::formats::{self, Span};
-use fg_model::ids::{FileId, Key};
 use fg_model::wire::{DataFile, ErrorKind, Ids, Landed, Msg, PackFile, Part, Refused, Round};
-use fg_model::{Error, Result};
+use fg_model::{Error, Result, formats, formats::Span, ids::FileId, ids::Key};
 use fg_store::{blobs::PackWriter, objstore::Store, tables::FileRef};
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use lance::deps::datafusion::arrow::compute::concat_batches;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -102,15 +98,22 @@ pub(crate) fn data_file(id: FileId, f: FileRef) -> DataFile {
 
 impl Publisher {
     pub async fn write_errors(&mut self, store: &Store) -> Result<()> {
-        let Some(first) = self.errors.first() else { return Ok(()) };
-        let records = concat_batches(&first.schema(), &std::mem::take(&mut self.errors))?;
-        let (name, job, t, at) = self
-            .errors_to
-            .ok_or_else(|| Error::Invalid("records, but the lease names no block of their dataset".into()))?;
-        let rows = fg_store::system::dataset_rows(name, &records, job, at)?;
+        if self.errors.is_empty() {
+            return Ok(());
+        }
+        let err = || Error::Invalid("records, but the lease names no block of their dataset".into());
+        let (name, job, t, mut at) = self.errors_to.ok_or_else(err)?;
+        let norm: Vec<_> = std::mem::take(&mut self.errors)
+            .into_iter()
+            .map(|b| {
+                let r = fg_store::system::dataset_rows(name, &b, job, at)?;
+                (at.1 += r.num_rows() as i64, Ok::<_, Error>(r)).1
+            })
+            .collect::<Result<_>>()?;
+        let rows = concat_batches(&norm[0].schema(), &norm)?;
         let (id, own, store) =
             (self.room(rows.get_array_memory_size() as u64).await?, t == self.table(), store.clone());
-        self.errors_to = Some((name, job, t, (at.0, at.1 + rows.num_rows() as i64)));
+        self.errors_to = Some((name, job, t, at));
         let write = async move {
             let f = data_file(id, fg_store::tables::write_fragment(&store, t, id, &rows).await?);
             Ok(if own { Entry::File(f) } else { Entry::Record(f) })
@@ -355,14 +358,10 @@ impl Publisher {
     async fn repack(&mut self, part: &mut Part) -> Result<()> {
         for pack in &mut part.packs {
             let old = pack.id;
-            let mut found: Vec<_> = self
-                .packed
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|e| e.1.0.pack == old)
-                .map(|e| (e.0.clone(), e.1.clone()))
-                .collect();
+            let mut found: Vec<_> = {
+                let map = self.packed.lock().unwrap();
+                map.iter().filter(|e| e.1.0.pack == old).map(|e| (e.0.clone(), e.1.clone())).collect()
+            };
             let Some(store) = self.store.clone().filter(|_| !found.is_empty()) else { continue };
             found.sort_by_key(|e| e.1.0.off);
             found[0].1.1.clone().await.map_err(|e| Error::Failed(format!("a checkpoint PUT failed: {e}")))?;
@@ -374,22 +373,18 @@ impl Publisher {
                     Some(m) => m.to_vec().into(),
                     None => fg_store::blobs::read(&store, span, 0..span.len).await?,
                 };
-                moved.push((
-                    hash.clone(),
-                    Span { pack: new_id, off: w.len() as u64, len: bytes.len() as u64 },
-                ));
+                let s = Span { pack: new_id, off: w.len() as u64, len: bytes.len() as u64 };
+                moved.push((hash.clone(), s));
                 w.push(fg_store::blobs::key(&hash)?, bytes);
             }
             *pack = w.finish(&store).await?;
             let done: Put = futures::future::ready(Ok(pack.clone())).boxed().shared();
-            {
-                let mut map = self.packed.lock().unwrap();
-                moved.iter().for_each(|(h, s)| _ = map.insert(h.clone(), (*s, done.clone(), None)));
-            }
+            let mut map = self.packed.lock().unwrap();
+            moved.iter().for_each(|(h, s)| _ = map.insert(h.clone(), (*s, done.clone(), None)));
+            drop(map);
             for link in &mut part.links {
-                if let Some((_, s)) = link.state.as_ref().and_then(|h| moved.iter().find(|(k, _)| k == h)) {
-                    link.state_at = Some(formats::blob_at(*s));
-                }
+                let at = link.state.as_ref().and_then(|h| moved.iter().find(|(k, _)| k == h));
+                at.inspect(|(_, s)| link.state_at = Some(formats::blob_at(*s)));
             }
             self.landing.retain(|l| l.1 != old);
             part.pending.retain(|f| *f != old);

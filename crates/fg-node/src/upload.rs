@@ -178,6 +178,8 @@ impl Outbox {
         let _wait = self.wait();
         loop {
             let acked = self.acked.notified();
+            tokio::pin!(acked);
+            acked.as_mut().enable();
             if self.acked() >= seq {
                 return;
             }
@@ -203,6 +205,8 @@ impl Outbox {
         let _wait = self.wait();
         loop {
             let refilled = self.ids.1.notified();
+            tokio::pin!(refilled);
+            refilled.as_mut().enable();
             if let Some(id) = self.try_id() {
                 return id;
             }
