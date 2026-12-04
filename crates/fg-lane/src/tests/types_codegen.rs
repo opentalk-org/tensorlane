@@ -398,12 +398,12 @@ fn sql_hygiene_forbids_union_and_query_macros_and_strict_unnest() {
 
     let macro_err = write_and_check(
         "m.tlane",
-        "fn bad(src) { return sql`SELECT id FROM ${src}` }\nlet a $= { id: str }\nlet v $= sql`${bad(a)}`\n",
+        "fn bad(col) { return sql`lower(trim(${col}))` }\nlet a $= { id: str }\nlet v $= sql`SELECT ${bad(sql`src.id`)} AS x FROM ${a} src`\n",
         false,
     )
     .unwrap_err();
     assert!(
-        macro_err.iter().any(|d| d.message.contains("may only return a scalar expression")),
+        macro_err.iter().any(|d| d.message.contains("cannot return sql directly")),
         "{macro_err:?}"
     );
 
@@ -418,7 +418,7 @@ fn sql_hygiene_forbids_union_and_query_macros_and_strict_unnest() {
     let alias_err = write_and_check("ab.tlane", alias_bad, true).unwrap_err();
     assert!(alias_err.iter().any(|d| d.message.contains("single-letter SQL table alias 's'")), "{alias_err:?}");
 
-    // Scalar SQL helper + WHERE/JOIN + string literal 'UNION' must pass even in strict mode.
-    let ok_src = "fn norm(c) { return sql`lower(trim(${c}))` }\nlet a $= { id: str }\nlet v $= sql`SELECT ${norm(sql`src.id`)} AS x, 'UNION ALL' AS tag FROM ${a} src WHERE src.id <> ''`\n";
+    // Inline SQL expression + WHERE/JOIN + string literal 'UNION' must pass even in strict mode.
+    let ok_src = "let a $= { id: str }\nlet v $= sql`SELECT lower(trim(src.id)) AS x, 'UNION ALL' AS tag FROM ${a} src WHERE src.id <> ''`\n";
     assert!(write_and_check("ok.tlane", ok_src, true).is_ok());
 }

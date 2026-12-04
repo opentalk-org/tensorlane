@@ -290,18 +290,15 @@ pub(crate) fn typed_split_view(
     Some((short_hash(&format!("{table}:of:{src_resolved}:{py_name}")), sql))
 }
 
-/// Forbid query-stitching `sql` `fn` macros that return `SELECT`/`FROM` fragments.
+/// Forbid `fn` returning `sql\`...\`` directly (`fn` is for subgraph grouping/reuse, not SQL shorthands).
 pub(crate) fn check_sql_fn_macro(name: &str, ret: Option<&Expr>, diags: &mut Vec<crate::check::Diag>) {
-    if let Some(Expr::Sql { parts, span, .. }) = ret {
-        let up = clean_sql_upper(parts);
-        if has_kw(&up, "SELECT") || has_kw(&up, "FROM") {
-            diags.push(crate::check::Diag {
-                span: *span,
-                message: format!(
-                    "sql helper fn '{name}' may only return a scalar expression (no SELECT/FROM) — write a normal fn returning a let table/view instead"
-                ),
-            });
-        }
+    if let Some(Expr::Sql { span, .. }) = ret {
+        diags.push(crate::check::Diag {
+            span: *span,
+            message: format!(
+                "fn '{name}' cannot return sql directly — use fn only for grouping/reusing tables & views (let ...; return ...), and write SQL expressions inline"
+            ),
+        });
     }
 }
 

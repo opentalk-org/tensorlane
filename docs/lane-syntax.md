@@ -285,6 +285,6 @@ let metrics *= { from sft_split[MetricRecord] }
 
 To keep the DAG readable and per-source caching intact, `fg check` rejects SQL escape hatches that bypass Fieldgraph's dataflow model:
 1. **No `UNION` / `UNION ALL` in `sql` views** — define each branch as its own view/table and combine them with a multi-writer spread: `let x $= [...a, ...b]`.
-2. **No `SELECT`/`FROM` in `sql`-returning `fn` helpers** — scalar expression helpers (`fn norm(c) { return sql\`lower(${c})\` }`) are allowed; table-level reuse must use a normal `fn` returning a `let` table/view.
+2. **No `fn` returning `sql\`...\`` directly** — `fn` is strictly for grouping and reusing pipeline subgraphs (`let ...; return table_or_tuple`), never for SQL expression shorthands; write SQL expressions inline.
 3. **No `UNNEST`/`LATERAL` in `--strict` mode** — emit child rows from a 1→N generator op so every row gets a first-class `_id` and cell-cache key.
 4. **No single-letter SQL table aliases in `--strict` mode** — write descriptive aliases (`FROM ${training_v0_segments} seg JOIN ${training_v0_encoder_features} feat ...`), never cryptic `s` / `f` / `v`.
