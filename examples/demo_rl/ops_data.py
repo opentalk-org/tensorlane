@@ -42,8 +42,7 @@ class VadClipRecord(TypedDict):
     end_s: float
 
 
-@dataclass(frozen=True)
-class TeacherLabel:
+class TeacherLabel(TypedDict):
     transcript: str
     cer: float
 
@@ -186,12 +185,15 @@ def compute_snr(audio: bytes) -> float:
     return round(20.0 * math.log10(signal_rms / noise_rms), 2)
 
 
-def transcribe_teacher(audio: bytes, speaker_id: str) -> TeacherLabel:
-    """Deterministic teacher ASR returning realistic transcript and character error rate."""
-    h = _digest_int(f"{speaker_id}:{len(audio)}:{audio[:32].hex()}")
-    phrase = _PHRASES[h % len(_PHRASES)]
-    cer = round(0.02 + ((h >> 8) % 12) * 0.01, 3)
-    return TeacherLabel(transcript=phrase, cer=cer)
+def transcribe_teacher(audio: list[bytes], speaker_id: list[str]) -> list[TeacherLabel]:
+    """Batched deterministic teacher ASR returning realistic transcript and CER per clip."""
+    out: list[TeacherLabel] = []
+    for wav, spk in zip(audio, speaker_id, strict=True):
+        h = _digest_int(f"{spk}:{len(wav)}:{wav[:32].hex()}")
+        phrase = _PHRASES[h % len(_PHRASES)]
+        cer = round(0.02 + ((h >> 8) % 12) * 0.01, 3)
+        out.append(TeacherLabel(transcript=phrase, cer=cer))
+    return out
 
 
 def normalize_text(text: str) -> str:
@@ -224,12 +226,22 @@ def speaker_quota_dedup(
     seen_text: set[str] = set()
     for row in rows:
         spk = row["speaker_id"]
-        txt = row["clean_text"]
+        txt = row.get("clean_text") or normalize_text(row["transcript"])
         if counts.get(spk, 0) >= max_per_speaker or txt in seen_text:
             continue
         counts[spk] = counts.get(spk, 0) + 1
         seen_text.add(txt)
-        yield row
+        yield CuratedClipRecord(
+            id=row["id"],
+            speaker_id=spk,
+            audio=row["audio"],
+            duration_s=row["duration_s"],
+            snr_db=float(row.get("snr_db") or 0.0),
+            transcript=row["transcript"],
+            clean_text=txt,
+            cer=float(row.get("cer") or 0.0),
+            embedding=row["embedding"],
+        )
 
 
 def summarize_qc(rows: Iterator[CuratedClipRecord]) -> QcSummary:
@@ -239,8 +251,8 @@ def summarize_qc(rows: Iterator[CuratedClipRecord]) -> QcSummary:
     cer_sum = 0.0
     for row in rows:
         n += 1
-        snr_sum += row["snr_db"]
-        cer_sum += row["cer"]
+        snr_sum += float(row.get("snr_db") or 0.0)
+        cer_sum += float(row.get("cer") or 0.0)
     if n == 0:
         return QcSummary(total_clips=0, mean_snr_db=0.0, mean_cer=0.0)
     return QcSummary(

@@ -233,9 +233,9 @@ run branch_a(raw_a, tag = "v2-release", limit = 50, follow = true)
     // Multi-column unpack `(text, lang) $= transcribe(videos.audio)` -> unstored parent + stored projections
     let text_node = &lowered.graph.nodes[&Name::Column { table: "videos".into(), column: "text".into() }];
     let Node::Column { params, store: Store::Stored, .. } = text_node else { panic!("text stored col") };
-    let Param::Column { column: parent_col, fields } = &params["in"] else { panic!("field projection") };
+    let Param::Column { column: parent_col, .. } = &params["value"] else { panic!("field projection") };
     assert!(parent_col.starts_with('_'));
-    assert_eq!(fields, &vec!["text".to_string()]);
+    assert!(matches!(params.get("field"), Some(Param::Constant { .. })));
     assert!(matches!(
         lowered.graph.nodes.get(&Name::Column { table: "videos".into(), column: parent_col.clone() }),
         Some(Node::Column { store: Store::Unstored, .. })

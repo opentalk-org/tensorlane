@@ -71,6 +71,19 @@ def _load_py_file(path: str):
     return mod
 
 
+def _project(value=None, field: str | None = None):
+    """Project a named field out of a dict/TypedDict/dataclass/NamedTuple for `.tlane` unpack."""
+    if isinstance(field, dict) and isinstance(value, str):
+        value, field = field, value
+    if isinstance(field, dict) and "value" in field:
+        field = field["value"]
+    if field is None:
+        return value
+    if isinstance(value, dict):
+        return value[field]
+    return getattr(value, field)
+
+
 @functools.cache
 def load_op(entry: str) -> LoadedOp:
     """Loads `module:qualname?resume=...&retries=...&concurrency=...` for the worker."""

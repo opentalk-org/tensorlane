@@ -48,10 +48,11 @@ fn audio_qc_stage(src, min_duration) {
   let clips *= {
     from vad_segment(src.audio, src.speaker_id, min_duration_s = min_duration)
 
-    snr_db: float     ~= compute_snr(clips.audio)
+    snr_db: float     $= compute_snr(clips.audio)
     (transcript, cer) $= transcribe_teacher(clips.audio, clips.speaker_id)
     clean_text: str    = normalize_text(clips.transcript)
     embedding         $= embed_speaker(clips.audio)
+    aux_snr: float    ~= compute_snr(clips.audio)
   }
   let summary $= summarize_qc(stream(clips))
   return (clips, summary)
@@ -69,7 +70,7 @@ let curated_clips $= {
 
 // Stored (`$=`) SQL view for downstream SFT training.
 let high_snr_clips $= sql`
-  SELECT id, speaker_id, clean_text, snr_db, cer, embedding
+  SELECT _id, id, speaker_id, clean_text, snr_db, cer, embedding
   FROM ${curated_clips}
   WHERE snr_db >= 12.0 AND cer <= 0.15
 `

@@ -27,8 +27,8 @@ let rl_prompts $= {
   difficulty:        float
 }
 
-// Ephemeral typed multi-stream split: RunRecord | MetricRecord | CheckpointRecord.
-let sft_split = train_sft(stream(high_snr_clips), lr = 0.15, steps = 12)
+// Stored typed multi-stream split: RunRecord | MetricRecord | CheckpointRecord.
+let sft_split $= train_sft(stream(high_snr_clips), lr = 0.15, steps = 12)
 
 let sft_runs $= {
   from sft_split[RunRecord]
@@ -90,12 +90,10 @@ tune transcribe_teacher(
   timeout     = 30s,
 )
 tune [compute_snr, normalize_text, embed_speaker](
-  batch       = Batch(max_items = 64),
-  concurrency = 8,
+  concurrency = 4,
   retries     = 2,
 )
 tune generate_rollouts(
-  batch       = Batch(max_items = 16, max_cost = 64, cost = "difficulty", wait = 25ms),
   concurrency = 2,
   retries     = 2,
   timeout     = 60s,
@@ -111,20 +109,20 @@ storage curated_clips(
 
 worker gpu_pool(
   ops    = [transcribe_teacher, embed_speaker, train_sft, generate_rollouts, grpo_step],
-  gpu    = 1,
-  cpu    = 4,
-  memory = env("GPU_MEM", default = 24GB),
-  count  = env("GPU_COUNT", default = 2),
+  gpu    = env("GPU_PER_WORKER", default = 0),
+  cpu    = 2,
+  memory = env("GPU_MEM", default = 4GB),
+  count  = env("GPU_COUNT", default = 1),
 )
 
 worker cpu_pool(
   ops    = [scrape_audio, vad_segment, compute_snr, normalize_text, speaker_quota_dedup, reward_actor, eval_policy],
-  cpu    = 8,
-  memory = 16GB,
-  count  = 4,
+  cpu    = 2,
+  memory = 2GB,
+  count  = 1,
 )
 
 run data_prep(raw_sources, audio_clips, curated_clips, high_snr_clips, qc_summary)
-run sft(raw_sources, audio_clips, curated_clips, high_snr_clips, sft_runs, sft_metrics, sft_ckpts)
+run sft(raw_sources, audio_clips, curated_clips, high_snr_clips, sft_split, sft_runs, sft_metrics, sft_ckpts)
 run rl_online(raw_sources, audio_clips, curated_clips, high_snr_clips, sft_ckpts, rl, eval_delta)
 run eval_snapshot(gold_eval, eval_delta, tag = "eval-v1")

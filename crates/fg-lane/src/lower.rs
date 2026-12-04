@@ -234,7 +234,7 @@ impl Lowerer<'_> {
     }
 
     fn lower_col(&mut self, table: &str, col: &ColDef) {
-        let proj = OpSpec::new("_project", Key::default(), "builtin", "project");
+        let proj = OpSpec::new("_project", Key::default(), "python", "fieldgraph.calls:_project");
         let (op, params, constants) = match &col.value {
             Expr::Call { callee, args, .. } => {
                 let cname = callee_name(callee).unwrap_or("op");
@@ -243,7 +243,7 @@ impl Lowerer<'_> {
             }
             other => (
                 proj.clone(),
-                BTreeMap::from([("in".into(), self.lower_param(other, Some(table)))]),
+                BTreeMap::from([("value".into(), self.lower_param(other, Some(table)))]),
                 Key::default(),
             ),
         };
@@ -270,11 +270,13 @@ impl Lowerer<'_> {
                 let pn = Name::Column { table: table.into(), column: parent.clone() };
                 self.emit(pn, Node::Column { op, params, constants, store: Store::Unstored }, None);
                 for f in names {
-                    let pc = Param::Column { column: parent.clone(), fields: vec![f.into()] };
+                    let pc = Param::Column { column: parent.clone(), fields: Vec::new() };
+                    let fc = const_param(&serde_json::Value::String(f.into()));
+                    let fk = if let Param::Constant { hash, .. } = &fc { *hash } else { Key::default() };
                     let node = Node::Column {
                         op: proj.clone(),
-                        params: BTreeMap::from([("in".into(), pc)]),
-                        constants: Key::default(),
+                        params: BTreeMap::from([("value".into(), pc), ("field".into(), fc)]),
+                        constants: fk,
                         store,
                     };
                     self.emit(Name::Column { table: table.into(), column: f.into() }, node, col_tgt(f));
