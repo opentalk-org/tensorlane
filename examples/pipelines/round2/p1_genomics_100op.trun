@@ -1,0 +1,9 @@
+import ./p1_genomics_100op.tlane
+
+project("genomics_100op")
+
+tune [gc_content, prot_folding_penalty, synth_integrated_risk](
+    batch = Batch(max_items = 32),
+)
+
+run cold_full_106op(variants, qc_variants, gene_findings, cohort_findings, summary)

@@ -22,7 +22,7 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(pathlib.Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(pathlib.Path(__file__).with_suffix(".trun"))
 
 FX_RATES = {"USD": 1.0, "EUR": 1.08, "GBP": 1.27, "CAD": 0.73, "JPY": 0.0067}
 HIGH_RISK_COUNTRIES = {"NG", "RU", "BR", "ID"}
@@ -228,9 +228,9 @@ def main() -> None:
         t0 = time.perf_counter()
         p = fg.project("p1_orders", store=tmpdir)
         p.replace("orders", make_orders(200, start=0))
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         t_def = time.perf_counter() - t0
         report["phases"].append(
             {
@@ -243,7 +243,7 @@ def main() -> None:
 
         # 2. Cold run
         t0 = time.perf_counter()
-        j_cold = p.run_lane(TLANE_PATH, target="cold_run").wait(120)
+        j_cold = p.run_lane(TRUN_PATH, target="cold_run").wait(120)
         t_cold = time.perf_counter() - t0
         t_get0 = time.perf_counter()
         sum_v1 = p.get("summary")
@@ -264,7 +264,7 @@ def main() -> None:
 
         # 3. Warm cache-hit rerun
         t0 = time.perf_counter()
-        j_warm = p.run_lane(TLANE_PATH, target="cold_run").wait(120)
+        j_warm = p.run_lane(TRUN_PATH, target="cold_run").wait(120)
         t_warm = time.perf_counter() - t0
         report["phases"].append(
             {
@@ -299,7 +299,7 @@ def main() -> None:
 
         # 5. Single-use diagnostic op
         t0 = time.perf_counter()
-        j_diag = p.run_lane(TLANE_PATH, target="single_use_diag").wait(120)
+        j_diag = p.run_lane(TRUN_PATH, target="single_use_diag").wait(120)
         t_diag_run = time.perf_counter() - t0
         t_get0 = time.perf_counter()
         diag_vals = p.get("orders.diag")
@@ -324,7 +324,7 @@ def main() -> None:
         p.append("orders", make_orders(10, start=200))
         t_app = time.perf_counter() - t0
         t0 = time.perf_counter()
-        j_inc = p.run_lane(TLANE_PATH, target="cold_run").wait(120)
+        j_inc = p.run_lane(TRUN_PATH, target="cold_run").wait(120)
         t_inc = time.perf_counter() - t0
         sum_inc = p.get("summary")
         report["phases"].append(

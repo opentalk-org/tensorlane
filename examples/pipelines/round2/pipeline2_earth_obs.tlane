@@ -85,11 +85,9 @@ let alerts $= alerts_pipeline_graph(parcels)
 
 # ── Typed partitioned stream, stored SQL view, and portfolio KPI Value ────────
 
-let digest_stream = build_region_digest(stream(parcels), by = "region", key = "id")
+let digest_stream = build_region_digest(stream(parcels, by = "region"), key = "id")
 
-let region_digest $= {
-    from digest_stream[RegionDigest]
-}
+let region_digest $= digest_stream[RegionDigest]
 
 let regional_yield_view $= sql`
     SELECT region AS _id,
@@ -101,51 +99,3 @@ let regional_yield_view $= sql`
 `
 
 let portfolio_kpi $= compute_portfolio_kpi(stream(parcels))
-
-# ── Placement, tuning, and run targets ────────────────────────────────────────
-
-tune validate_tile_header(retries = 2)
-tune radiometric_calibrate(
-    batch = Batch(max_items = 12, max_cost = 2.5, cost = "tile_mb", max_wait_ms = 20),
-    retries = 2,
-)
-tune compute_cloud_mask(retries = 2)
-tune compute_ndvi_stats(batch = Batch(max_items = 16, max_wait_ms = 20), retries = 2)
-tune compute_evi_index(retries = 2)
-tune detect_moisture_stress(retries = 2)
-tune segment_canopy_batch(batch = Batch(max_items = 8, max_wait_ms = 20), retries = 4)
-tune classify_phenology(retries = 2)
-tune estimate_parcel_yield(retries = 2)
-tune assess_parcel_risk(retries = 2)
-tune generate_crop_alerts(retries = 2)
-tune score_alert_urgency(retries = 2)
-tune dispatch_alert_payload(retries = 2)
-tune build_region_digest(retries = 2)
-tune compute_portfolio_kpi(retries = 2)
-
-run p2_cold_15ops(
-    parcels.header,
-    parcels.calibrated,
-    parcels.rad,
-    parcels.ndvi_stats,
-    parcels.evi,
-    parcels.moisture,
-    parcels.canopy,
-    parcels.phenology,
-    parcels.yield_est,
-    parcels.risk,
-    alerts.payload,
-    region_digest,
-    regional_yield_view,
-    portfolio_kpi,
-)
-
-run p2_overwrite_yield_v2(
-    parcels.yield_est,
-    parcels.risk,
-    alerts.payload,
-    portfolio_kpi,
-    refresh = [compute_portfolio_kpi],
-)
-
-run p2_overwrite_digest(region_digest)

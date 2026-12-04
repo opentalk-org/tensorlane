@@ -45,7 +45,7 @@ from typing import NotRequired, TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(pathlib.Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(pathlib.Path(__file__).with_suffix(".trun"))
 
 
 def rss_mb() -> float:
@@ -751,24 +751,24 @@ def main() -> None:
         t0 = time.perf_counter()
         p = fg.project("incident_actors", store=store_dir)
         p.replace("alerts", make_alerts(0, 2_000))
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         fmt_phase("1. Define + Ingest 2,000 alerts", time.perf_counter() - t0, f"plan={bool(pln)}")
 
         t0 = time.perf_counter()
-        j_sample = p.run_lane(TLANE_PATH, target="wip_limit_100").wait(60)
+        j_sample = p.run_lane(TRUN_PATH, target="wip_limit_100").wait(60)
         fmt_phase("2. Sample Run (limit=100)", time.perf_counter() - t0, f"status={j_sample.status}")
         print_job_stats("wip_limit_100", j_sample, query_job_stats(p, j_sample.id))
 
         t0 = time.perf_counter()
-        j_full = p.run_lane(TLANE_PATH, target="full_2000").wait(60)
+        j_full = p.run_lane(TRUN_PATH, target="full_2000").wait(60)
         fmt_phase("3. Full Run (2,000 alerts)", time.perf_counter() - t0, f"status={j_full.status}")
         print_job_stats("full_2000", j_full, query_job_stats(p, j_full.id))
 
         t0 = time.perf_counter()
         p.append("alerts", make_alerts(2_000, 200))
-        j_inc = p.run_lane(TLANE_PATH, target="full_2000").wait(60)
+        j_inc = p.run_lane(TRUN_PATH, target="full_2000").wait(60)
         fmt_phase("4. Append 200 + Incremental", time.perf_counter() - t0, f"status={j_inc.status}")
 
         jobs = p.sql("SELECT id, name, status FROM fg.jobs ORDER BY submitted").to_pylist()

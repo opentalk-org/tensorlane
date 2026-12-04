@@ -176,7 +176,7 @@ fn a_stage_repeating_another_waits_for_it_and_its_readers_wait_too() {
     let outputs = targets.iter().map(|t| (t.table.clone(), t.t)).collect();
     let views = BTreeMap::from([("r".to_owned(), BTreeSet::from(["wired".to_owned()]))]);
     let plan = facts::Plan { graph, selection: Default::default(), heads: BTreeMap::new(), views };
-    let later = crate::edges::later(&plan, &targets, &outputs);
+    let later = crate::edges::later(&plan, &targets, &outputs, false);
     let key = |i: usize| targets[i].key();
     assert_eq!(later, BTreeSet::from([key(4), key(1)]), "wired.y repeats t.y; r reads wired live");
 }
@@ -200,7 +200,7 @@ fn a_consumer_of_a_value_the_job_computes_waits_for_it() {
     let outputs = targets.iter().map(|t| (t.table.clone(), t.t)).collect();
     let plan =
         facts::Plan { graph, selection: Default::default(), heads: BTreeMap::new(), views: BTreeMap::new() };
-    let later = crate::edges::later(&plan, &targets, &outputs);
+    let later = crate::edges::later(&plan, &targets, &outputs, false);
     assert_eq!(
         later,
         BTreeSet::from([targets[1].key()]),

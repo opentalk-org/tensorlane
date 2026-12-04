@@ -38,12 +38,3 @@ let duty_summary = sql(min_duty = 100.0)`
 
 # Single-use N->1 stream Value reducer
 let exposure_audit $= single_use_exposure_audit(stream(shipments))
-
-# ── Placement, tuning, and run targets ────────────────────────────────────────
-
-tune classify_hs(concurrency = 10, retries = 2)
-tune estimate_duty(retries = 2)
-
-run p1_cold(shipments.hs, shipments.duty)
-run p1_single_use_op(exposure_audit)
-run p1_fixed_recovery(shipments.duty)

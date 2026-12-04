@@ -33,7 +33,7 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(pathlib.Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(pathlib.Path(__file__).with_suffix(".trun"))
 
 
 def rss_mb() -> float:
@@ -609,24 +609,24 @@ def main() -> None:
         p.replace("web_logs", make_web_logs(0, 1_500))
         p.replace("auth_logs", make_auth_logs(0, 1_000))
         p.replace("db_logs", make_db_logs(0, 800))
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         fmt_phase("1. Define + Ingest 3 sources (3.3k)", time.perf_counter() - t0, f"plan={bool(pln)}")
 
         t0 = time.perf_counter()
-        j_cold = p.run_lane(TLANE_PATH, target="unify_logs").wait(60)
+        j_cold = p.run_lane(TRUN_PATH, target="unify_logs").wait(60)
         fmt_phase("2. Cold Run (3 sources -> events)", time.perf_counter() - t0, f"status={j_cold.status}")
         print_job_stats("unify_logs_cold", j_cold, query_job_stats(p, j_cold.id))
 
         t0 = time.perf_counter()
-        j_warm = p.run_lane(TLANE_PATH, target="unify_logs").wait(60)
+        j_warm = p.run_lane(TRUN_PATH, target="unify_logs").wait(60)
         fmt_phase("3. Warm Rerun", time.perf_counter() - t0, f"status={j_warm.status}")
 
         t0 = time.perf_counter()
         p.delete("auth_logs", ids=[f"auth-{k:05d}" for k in range(10, 15)])
         p.append("db_logs", make_db_logs(800, 150))
-        j_inc = p.run_lane(TLANE_PATH, target="unify_logs").wait(60)
+        j_inc = p.run_lane(TRUN_PATH, target="unify_logs").wait(60)
         fmt_phase("4. Incremental Propagation", time.perf_counter() - t0, f"status={j_inc.status}")
 
         jobs = p.sql("SELECT id, name, status FROM fg.jobs ORDER BY submitted").to_pylist()

@@ -44,13 +44,12 @@ let portfolios $= {
 
 // 1->N Monte Carlo scenario return vectors (500-2000 floats each) + CPU-heavy numpy risk ops
 let scenarios $= {
-    from expand_mc_scenarios(
+    from[key = none] expand_mc_scenarios(
         portfolios.id,
         portfolios.n_scenarios,
         portfolios.horizon_len,
         portfolios.vol_scale,
         portfolios.risk_budget,
-        key = none,
     )
 
     var_metrics $= calc_var_cvar(scenarios.returns, scenarios.risk_budget)
@@ -97,12 +96,3 @@ let tail_risk_rank $= sql`
 
 // Firm-wide stress summary Value over portfolio peak severities
 let book_risk $= portfolio_book_summary(stream(pf_stress_summary.peak_severity))
-
-// Tuning & execution
-tune fetch_pricing_curve(concurrency = 8, retries = 3)
-tune compute_risk_budget(retries = 2)
-tune batch_regime_calibration(batch = Batch(max_items = 16), retries = 2)
-tune expand_mc_scenarios(retries = 1)
-tune batch_tail_bucket(batch = Batch(max_items = 256))
-
-run stress_test(portfolios, scenarios, pf_stress_summary, tail_risk_rank, book_risk)

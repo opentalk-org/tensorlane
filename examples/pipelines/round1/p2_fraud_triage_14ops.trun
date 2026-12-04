@@ -1,0 +1,30 @@
+// Runtime & deployment manifest for p2_fraud_triage_14ops
+import ./p2_fraud_triage_14ops.tlane
+
+tune [
+    normalize_order,
+    parse_payment_payload,
+    hash_device_features,
+    geo_mismatch_score,
+    behavioral_score,
+    fraud_composite_score,
+    triage_decision,
+    score_line_item,
+    exploratory_vip_audit,
+](batch = Batch(max_items = 64))
+tune enrich_ip_intel(concurrency = 16)
+tune flaky_gateway_check(concurrency = 16, retries = 3)
+tune merchant_velocity(resume = "state")
+
+run cold_run(
+    merchants,
+    orders,
+    line_items,
+    velocity_events,
+    v_orders_enriched,
+    v_merchant_rollup,
+    v_high_risk_queue,
+    port_val,
+    item_val,
+)
+run exploratory_vip_audit(orders.vip_audit)

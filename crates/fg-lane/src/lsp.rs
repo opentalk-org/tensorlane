@@ -251,7 +251,13 @@ fn definition(doc: &DocState, line: u32, ch: u32) -> Value {
                     .or_else(|| tb.columns.iter().find_map(|c| find_pat_span(&c.pat, &word))),
                 _ => None,
             }),
-            Item::Fn { name, span, .. } if name == &word => Some(*span),
+            Item::Fn { name, span, .. }
+            | Item::OpDecl { name, span, .. }
+            | Item::ActorDecl { name, span, .. }
+                if name == &word =>
+            {
+                Some(*span)
+            }
             Item::PyImport { items, .. } => items.iter().find(|i| i.local_name() == word).map(|i| i.span),
             _ => None,
         };

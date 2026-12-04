@@ -75,18 +75,23 @@ impl Edges {
             let c = l.column.as_ref().and_then(|c| counts.get(c)).copied().unwrap_or_default();
             let left = sum.rows_in.saturating_sub(c.done + c.cached + c.failed);
             let (queued, read) = if l.column.is_some() { (left, c.done + c.failed) } else { (0, sum.read) };
+            let (upstream, downstream, op, label) =
+                (l.upstream.clone(), l.downstream.clone(), l.op.clone(), l.label.clone());
+            let (rows_in, queued, read) = (sum.rows_in as i64, queued as i64, read as i64);
+            let (starved_s, saturated_s, blocked_s) =
+                (sec(sum.starved_us), sec(sum.saturated_us), sec(sum.blocked_us));
             let edge = Edge {
                 job,
-                upstream: l.upstream.clone(),
-                downstream: l.downstream.clone(),
-                op: l.op.clone(),
-                label: l.label.clone(),
-                rows_in: sum.rows_in as i64,
-                queued: queued as i64,
-                read: read as i64,
-                starved_s: sec(sum.starved_us),
-                saturated_s: sec(sum.saturated_us),
-                blocked_s: sec(sum.blocked_us),
+                upstream,
+                downstream,
+                op,
+                label,
+                rows_in,
+                queued,
+                read,
+                starved_s,
+                saturated_s,
+                blocked_s,
             };
             (PROJECT, CatalogEdit::Edge(edge))
         };
@@ -148,6 +153,7 @@ pub(crate) fn later(
     plan: &Plan,
     targets: &[Target],
     live: &BTreeMap<String, TableId>,
+    follow: bool,
 ) -> BTreeSet<TargetKey> {
     use fg_logic::ir::{Name, Node, Param};
     let nodes = &plan.graph.nodes;
@@ -182,13 +188,31 @@ pub(crate) fn later(
         is_val(&targets[i])
             && targets.iter().enumerate().any(|(j, o)| {
                 j != i
+                    && !waits[j]
                     && o.table == targets[i].table
-                    && o.names.iter().any(|n| matches!(n, Name::Rows(_) | Name::Writer { .. }))
+                    && o.names
+                        .iter()
+                        .any(|n| matches!(n, Name::Rows(_) | Name::Writer { .. } | Name::Column { .. }))
             })
+    };
+    let unord = |t: &Target| {
+        t.names.iter().filter(|n| matches!(n, Name::Writer { .. })).count() > 1
+            || t.names.iter().any(|n| matches!(nodes.get(n), Some(Node::Rows { by: Some(_), .. })))
+            || (t.names.iter().any(|n| matches!(n, Name::View(_)))
+                && crate::facts::live_inputs(plan, &t.names, live, t.t).len() > 1)
+    };
+    let unordered: BTreeSet<TableId> = (!follow)
+        .then(|| targets.iter().filter(|t| unord(t)).filter_map(|t| live.get(&t.table).copied()).collect())
+        .unwrap_or_default();
+    let reads_unord = |t: &Target| {
+        !unordered.is_empty()
+            && crate::facts::live_inputs(plan, &t.names, live, t.t)
+                .iter()
+                .any(|i| i.table != t.t && unordered.contains(&i.table))
     };
     for (i, t) in targets.iter().enumerate() {
         let s: Vec<_> = t.names.iter().filter_map(stage).collect();
-        if s.iter().any(|x| seen.contains(x)) || waits[i] || val_after(i) {
+        if s.iter().any(|x| seen.contains(x)) || waits[i] || val_after(i) || reads_unord(t) {
             later.insert(i);
         } else {
             seen.extend(s);
@@ -286,9 +310,8 @@ pub(crate) fn waiting(plan: &Plan, targets: &[Target]) -> Vec<bool> {
         plan.graph
             .nodes
             .get(n)
-            .map(Node::leaves)
-            .unwrap_or_default()
             .into_iter()
+            .flat_map(Node::leaves)
             .any(|p| matches!(p, Param::Value { value, .. } if computed(value, i)))
     };
     (0..targets.len()).map(|i| targets[i].names.iter().any(|n| takes(i, n))).collect()
@@ -317,70 +340,26 @@ pub(crate) fn split(plan: &Plan, names: Vec<fg_logic::ir::Name>) -> Vec<Vec<fg_l
         waits.extend(more);
     }
     let rows = names.iter().any(|n| matches!(n, Name::Rows(_) | Name::Writer { .. }));
+    let unordered = names.iter().filter(|n| matches!(n, Name::Writer { .. })).count() > 1
+        || names.iter().any(|n| matches!(plan.graph.nodes.get(n), Some(Node::Rows { by: Some(_), .. })));
     let committed =
         names.iter().find_map(Name::table).is_some_and(|t| plan.heads.get(t).is_some_and(|h| h.1.is_some()));
-    let vals: Vec<Name> = if rows && committed {
-        names.iter().filter(|n| matches!(n, Name::Value(_))).cloned().collect()
-    } else {
-        vec![]
+    let reads_col = |n: &Name| {
+        plan.graph.nodes.get(n).is_some_and(|node| {
+            node.params().values().any(|p| match p {
+                Param::Stream { table, column: Some(c), .. } => {
+                    let col = Name::Column { table: table.clone(), column: c.clone() };
+                    names.contains(&col) && !waits.contains(&col)
+                }
+                _ => false,
+            })
+        })
     };
+    let vals: Vec<Name> = names
+        .iter()
+        .filter(|n| matches!(n, Name::Value(_)) && ((rows && committed) || unordered || reads_col(n)))
+        .cloned()
+        .collect();
     let rest: Vec<Name> = names.into_iter().filter(|n| !waits.contains(n) && !vals.contains(n)).collect();
     [rest, vals, waits].into_iter().filter(|n| !n.is_empty()).collect()
-}
-
-/// `p.diagram`'s JSON: boxes with column `state` and two `preview` rows per catalog table/column.
-pub(crate) async fn drawn(
-    s: &crate::Shared,
-    plan: &Plan,
-    d: fg_logic::diagram::Diagram,
-) -> fg_model::Result<serde_json::Value> {
-    use fg_logic::ir::Name;
-    let mut json = serde_json::to_value(&d).map_err(|e| fg_model::Error::Invalid(e.to_string()))?;
-    let mut previews: BTreeMap<String, Vec<serde_json::Map<String, serde_json::Value>>> = BTreeMap::new();
-    let tables: BTreeSet<&str> = d.boxes.iter().map(|b| b.id.split('.').next().unwrap_or(&b.id)).collect();
-    for t in tables.into_iter().filter(|t| plan.heads.get(*t).is_some_and(|h| h.1.is_some())) {
-        let q = format!("SELECT * FROM \"{}\" LIMIT 2", t.replace('"', "\"\""));
-        let batches = fg_store::sql::query(&s.store, &s.catalog, &q).await?;
-        let mut w = fg_deps_dylib::fg_deps::arrow_json::ArrayWriter::new(vec![]);
-        w.write_batches(&batches.iter().collect::<Vec<_>>())?;
-        w.finish()?;
-        previews.insert(t.to_owned(), serde_json::from_slice(&w.into_inner()).unwrap_or_default());
-    }
-    let mut stored = BTreeMap::new();
-    let boxes = json["boxes"].as_array_mut().into_iter().flatten().filter_map(|b| b.as_object_mut());
-    for (b, drawn) in boxes.zip(&d.boxes) {
-        let (table, col) = drawn.id.split_once('.').map_or((&drawn.id[..], None), |(t, c)| (t, Some(c)));
-        let keep = |r: &serde_json::Map<_, _>| match col {
-            Some(c) => r
-                .iter()
-                .filter(|(k, _)| *k == "_id" || *k == c)
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-            None => r.clone(),
-        };
-        if let Some(rows) = previews.get(table) {
-            b.insert("preview".into(), rows.iter().map(keep).collect::<Vec<_>>().into());
-        }
-        let name = Name::Column { table: table.to_owned(), column: col.unwrap_or_default().to_owned() };
-        let of = col.and(crate::facts::columns_of(&plan.graph, &[name]));
-        let Some([(c, key)]) = of.as_deref() else { continue };
-        let Some(&(t, Some(head))) = plan.heads.get(table) else {
-            b.insert("state".into(), "new".into());
-            continue;
-        };
-        if let std::collections::btree_map::Entry::Vacant(e) = stored.entry(t) {
-            let (r, f, cov) =
-                futures::try_join!(s.catalog.recipes(t), s.catalog.files(t, head), s.catalog.coverage(t))?;
-            e.insert((r, f, cov));
-        }
-        let (recipes, files, coverage) = &stored[&t];
-        let state = match recipes.iter().find(|r| &r.column_name == c && r.removed.is_none()) {
-            None => "new",
-            Some(r) if r.recipe != *key => "code-behind",
-            Some(_) if crate::facts::covered(files, coverage, &[(c.clone(), *key)], recipes) => "current",
-            Some(_) => "data-behind",
-        };
-        b.insert("state".into(), state.into());
-    }
-    Ok(json)
 }

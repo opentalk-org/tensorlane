@@ -14,7 +14,7 @@ from python("./p3_ml_notebook_churn.py") import (
 )
 
 // Stateful class-init hashing n-gram vectorizer loaded once per worker process
-let vectorizer = HashingVectorizerOp(
+op vectorizer = HashingVectorizerOp(
     n_features = 48,
     ngram_max = 2,
     init_log = "./vectorizer_init.log",
@@ -55,8 +55,3 @@ let val_split $= sql`
 // Validation evaluation Value ops
 let val_acc $= eval_accuracy(stream(val_split))
 let val_cal $= eval_calibration(stream(val_split))
-
-// Tuning & execution
-tune batch_encode_labels(batch = Batch(max_items = 128))
-
-run notebook_eval(samples, train_split, val_split, val_acc, val_cal)

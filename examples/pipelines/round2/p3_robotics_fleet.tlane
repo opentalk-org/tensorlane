@@ -56,52 +56,44 @@ let override_raw $= {
 
 # ── Adapter tables feeding multi-writer fleet_events ──────────────────────────
 
-let lidar_adapted $= {
-    from adapt_lidar(
-        lidar_raw._id,
-        lidar_raw.bot_id,
-        lidar_raw.zone,
-        lidar_raw.px,
-        lidar_raw.py,
-        lidar_raw.vel,
-        lidar_raw.soc,
-        lidar_raw.min_lidar_m,
-        lidar_raw.load_kg,
-    )
-}
+let lidar_adapted $= adapt_lidar(
+    lidar_raw._id,
+    lidar_raw.bot_id,
+    lidar_raw.zone,
+    lidar_raw.px,
+    lidar_raw.py,
+    lidar_raw.vel,
+    lidar_raw.soc,
+    lidar_raw.min_lidar_m,
+    lidar_raw.load_kg,
+)
 
-let vision_adapted $= {
-    from adapt_vision(
-        vision_raw._id,
-        vision_raw.unit,
-        vision_raw.sector,
-        vision_raw.coord_x,
-        vision_raw.coord_y,
-        vision_raw.speed,
-        vision_raw.batt,
-        vision_raw.clearance,
-        vision_raw.cargo_kg,
-    )
-}
+let vision_adapted $= adapt_vision(
+    vision_raw._id,
+    vision_raw.unit,
+    vision_raw.sector,
+    vision_raw.coord_x,
+    vision_raw.coord_y,
+    vision_raw.speed,
+    vision_raw.batt,
+    vision_raw.clearance,
+    vision_raw.cargo_kg,
+)
 
-let override_adapted $= {
-    from adapt_override(
-        override_raw._id,
-        override_raw.robot,
-        override_raw.area,
-        override_raw.x_m,
-        override_raw.y_m,
-        override_raw.speed_mps,
-        override_raw.battery_pct,
-        override_raw.clearance_m,
-        override_raw.payload_kg,
-    )
-}
+let override_adapted $= adapt_override(
+    override_raw._id,
+    override_raw.robot,
+    override_raw.area,
+    override_raw.x_m,
+    override_raw.y_m,
+    override_raw.speed_mps,
+    override_raw.battery_pct,
+    override_raw.clearance_m,
+    override_raw.payload_kg,
+)
 
 let fleet_events $= {
-    from lidar_adapted
-    from vision_adapted
-    from override_adapted
+    from [...lidar_adapted, ...vision_adapted, ...override_adapted]
 
     pose $= normalize_pose(fleet_events.x, fleet_events.y, fleet_events.speed_mps)
     battery $= battery_burn(
@@ -139,11 +131,9 @@ let high_risk_slice = sql`
 
 # ── Stateful charging bay scheduler Actor ─────────────────────────────────────
 
-let charging_scheduler = actor ChargingBayActor(
+actor charging_scheduler = ChargingBayActor(
     bays = 8,
     crash_marker = "actor_crash.flag",
-    resume = "state",
-    idle = 5m,
 )
 
 # ── Live follow=true mission dispatch pipeline ────────────────────────────────
@@ -174,68 +164,8 @@ let live_alerts $= sql`
     WHERE score.urgent = true
 `
 
-let dispatch_log $= {
-    from mission_dispatch_expand(live_missions._id, live_missions.zone, live_missions.score)
-}
-
-# ── Placement, tuning, and run targets ────────────────────────────────────────
-
-tune normalize_pose(batch = Batch(max_items = 256))
-tune battery_burn(batch = Batch(max_items = 256))
-tune obstacle_risk(batch = Batch(max_items = 256))
-tune route_optimizer(batch = Batch(max_items = 256))
-tune classify_mission(batch = Batch(max_items = 32))
-tune dispatch_score(batch = Batch(max_items = 32))
-
-worker fleet_rows(
-    ops = [
-        adapt_lidar,
-        adapt_vision,
-        adapt_override,
-        normalize_pose,
-        battery_burn,
-        obstacle_risk,
-        route_optimizer,
-    ],
-    cpu = 1,
-    memory = 512MB,
-    count = 2,
+let dispatch_log $= mission_dispatch_expand(
+    live_missions._id,
+    live_missions.zone,
+    live_missions.score,
 )
-worker fleet_streams(ops = [fleet_health], cpu = 0.5, memory = 256MB, count = 1)
-worker actor_pool(ops = [ChargingBayActor], cpu = 0.5, memory = 256MB, count = 1)
-worker live_row_pool(
-    ops = [classify_mission, dispatch_score, mission_dispatch_expand],
-    cpu = 0.5,
-    memory = 256MB,
-    count = 1,
-)
-
-run p3_limit60_sample(
-    lidar_adapted,
-    vision_adapted,
-    override_adapted,
-    fleet_events,
-    zone_summary,
-    limit = 60,
-)
-run p3_full_3k(
-    lidar_adapted,
-    vision_adapted,
-    override_adapted,
-    fleet_events,
-    zone_summary,
-    fleet_health_val,
-)
-run p3_keep_refactored_risk(
-    lidar_adapted,
-    fleet_events,
-    zone_summary,
-    keep = [obstacle_risk],
-)
-run p3_sliced_refresh(
-    fleet_events.route,
-    refresh = { route_optimizer = high_risk_slice },
-)
-run p3_whole_refresh(fleet_events.battery, refresh = [battery_burn])
-run p3_live_follow(live_missions, live_alerts, follow = true)
-run p3_post_follow_dispatch(dispatch_log)

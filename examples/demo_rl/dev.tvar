@@ -1,0 +1,13 @@
+// Development environment variables and table seeds for demo_rl.
+
+store_uri      = "./.fg_demo_rl"
+curated_store  = "./.fg_demo_rl/curated"
+gpu_per_worker = 0
+gpu_mem        = 4GB
+gpu_count      = 1
+
+seed_queries = [
+  { id: "q_01", query: "distributed speech pipeline", language: "en", max_clips: 3 },
+  { id: "q_02", query: "online grpo reward learning", language: "en", max_clips: 3 },
+  { id: "q_03", query: "voice activity segmentation", language: "en", max_clips: 2 },
+]

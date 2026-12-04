@@ -12,7 +12,7 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
 class NormAssay(TypedDict):
@@ -112,12 +112,12 @@ def main() -> None:
         p = fg.project("clinical_pk_proto", store=store)
         p.append("lab_draws", make_lab_rows(60))
 
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         print("plan:", pln)
 
-        job = p.run_lane(TLANE_PATH)
+        job = p.run_lane(TRUN_PATH)
         job.wait(60)
         assert job.status == "succeeded", f"Expected succeeded, got {job.status}"
 

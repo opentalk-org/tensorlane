@@ -35,7 +35,7 @@ let urls $= {
 
 // 1->N outbound links from crawled pages
 let links $= {
-    from extract_links(urls.parsed, urls.domain, key = none)
+    from[key = none] extract_links(urls.parsed, urls.domain)
 
     link_class $= classify_link(links.target_url, links.source_domain)
 }
@@ -82,20 +82,10 @@ let bad_urls_diag = sql(job_id = "cold_with_crashes")`
 
 // Diagnostic remediation actions for failed crawl URLs
 let error_diagnosis $= {
-    from diagnose_bad_url(
+    from[key = none] diagnose_bad_url(
         bad_urls_diag.url,
         bad_urls_diag.op_name,
         bad_urls_diag.error_type,
         bad_urls_diag.message,
-        key = none,
     )
 }
-
-// Tuning & execution
-tune fetch_page(concurrency = 16, timeout = 350ms, retries = 3)
-tune parse_html(retries = 1)
-tune extract_entities_batched(batch = Batch(max_items = 32), retries = 2)
-
-run cold_with_crashes(urls, links, deduped_pages, domain_summary, external_links)
-run diagnose_failures(error_diagnosis)
-run explicit_refresh_score(urls.score, refresh = [score_page])

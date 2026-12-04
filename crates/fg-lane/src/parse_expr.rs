@@ -42,27 +42,23 @@ impl Parser {
             let (name, start) = self.expect_name()?;
             self.expect(&TokenKind::Eq)?;
             let value = self.parse_expr()?;
-            let span = start.merge(value.span());
-            Ok(Arg { name: Some(name), value, span })
+            Ok(Arg { name: Some(name), span: start.merge(value.span()), value })
         } else {
             let value = self.parse_expr()?;
-            let span = value.span();
-            Ok(Arg { name: None, value, span })
+            Ok(Arg { name: None, span: value.span(), value })
         }
     }
 
     pub(crate) fn parse_expr(&mut self) -> Result<Expr, ParseError> {
         self.parse_add()
     }
-
     fn parse_add(&mut self) -> Result<Expr, ParseError> {
         let mut lhs = self.parse_mul()?;
-        loop {
-            let op = match self.peek().kind {
-                TokenKind::Plus => BinOp::Add,
-                TokenKind::Minus => BinOp::Sub,
-                _ => break,
-            };
+        while let Some(op) = match self.peek().kind {
+            TokenKind::Plus => Some(BinOp::Add),
+            TokenKind::Minus => Some(BinOp::Sub),
+            _ => None,
+        } {
             self.bump();
             let rhs = self.parse_mul()?;
             let span = lhs.span().merge(rhs.span());
@@ -70,15 +66,13 @@ impl Parser {
         }
         Ok(lhs)
     }
-
     fn parse_mul(&mut self) -> Result<Expr, ParseError> {
         let mut lhs = self.parse_unary()?;
-        loop {
-            let op = match self.peek().kind {
-                TokenKind::Star => BinOp::Mul,
-                TokenKind::Slash => BinOp::Div,
-                _ => break,
-            };
+        while let Some(op) = match self.peek().kind {
+            TokenKind::Star => Some(BinOp::Mul),
+            TokenKind::Slash => Some(BinOp::Div),
+            _ => None,
+        } {
             self.bump();
             let rhs = self.parse_unary()?;
             let span = lhs.span().merge(rhs.span());
@@ -86,24 +80,22 @@ impl Parser {
         }
         Ok(lhs)
     }
-
     fn parse_unary(&mut self) -> Result<Expr, ParseError> {
-        if self.at(&TokenKind::Minus) {
-            let start = self.bump().span;
-            let rhs = self.parse_unary()?;
-            let span = start.merge(rhs.span());
-            return Ok(match rhs {
-                Expr::Lit(Lit::Int(v), _) => Expr::Lit(Lit::Int(-v), span),
-                Expr::Lit(Lit::Float(v), _) => Expr::Lit(Lit::Float(-v), span),
-                other => Expr::BinOp {
-                    op: BinOp::Sub,
-                    lhs: Box::new(Expr::Lit(Lit::Int(0), start)),
-                    rhs: Box::new(other),
-                    span,
-                },
-            });
+        if !self.at(&TokenKind::Minus) {
+            return self.parse_postfix();
         }
-        self.parse_postfix()
+        let (start, rhs) = (self.bump().span, self.parse_unary()?);
+        let span = start.merge(rhs.span());
+        Ok(match rhs {
+            Expr::Lit(Lit::Int(v), _) => Expr::Lit(Lit::Int(-v), span),
+            Expr::Lit(Lit::Float(v), _) => Expr::Lit(Lit::Float(-v), span),
+            other => Expr::BinOp {
+                op: BinOp::Sub,
+                lhs: Box::new(Expr::Lit(Lit::Int(0), start)),
+                rhs: Box::new(other),
+                span,
+            },
+        })
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
@@ -118,21 +110,21 @@ impl Parser {
                 let span = expr.span().merge(fspan);
                 expr = Expr::Field { base: Box::new(expr), field, span };
             } else if self.eat(&TokenKind::LBracket) {
-                let index = self.parse_expr()?;
-                let end = self.expect(&TokenKind::RBracket)?.span;
-                let span = expr.span().merge(end);
-                expr = Expr::Index { base: Box::new(expr), index: Box::new(index), span };
+                let (index, end) = (self.parse_expr()?, self.expect(&TokenKind::RBracket)?.span);
+                expr = Expr::Index {
+                    span: expr.span().merge(end),
+                    base: Box::new(expr),
+                    index: Box::new(index),
+                };
             } else if self.eat(&TokenKind::At) {
                 let (tag, tspan) = self.expect_string()?;
-                let span = expr.span().merge(tspan);
-                expr = Expr::VersionAt { base: Box::new(expr), tag, span };
+                expr = Expr::VersionAt { span: expr.span().merge(tspan), base: Box::new(expr), tag };
             } else if self.at(&TokenKind::LParen)
                 && self.pos > 0
                 && self.tokens[self.pos - 1].span.line == self.peek().span.line
             {
                 let (args, end) = self.parse_paren_args()?;
-                let span = expr.span().merge(end);
-                expr = Expr::Call { callee: Box::new(expr), args, span };
+                expr = Expr::Call { span: expr.span().merge(end), callee: Box::new(expr), args };
             } else {
                 break;
             }
@@ -172,38 +164,14 @@ impl Parser {
             TokenKind::LBrace => self.parse_brace_expr(),
             TokenKind::LBracket => self.parse_list(tok.span),
             TokenKind::LParen => self.parse_paren_or_tuple(tok.span),
-            TokenKind::Str(s) => {
-                self.bump();
-                Ok(Expr::Lit(Lit::Str(s), tok.span))
-            }
-            TokenKind::Int(v) => {
-                self.bump();
-                Ok(Expr::Lit(Lit::Int(v), tok.span))
-            }
-            TokenKind::Float(v) => {
-                self.bump();
-                Ok(Expr::Lit(Lit::Float(v), tok.span))
-            }
-            TokenKind::True => {
-                self.bump();
-                Ok(Expr::Lit(Lit::Bool(true), tok.span))
-            }
-            TokenKind::False => {
-                self.bump();
-                Ok(Expr::Lit(Lit::Bool(false), tok.span))
-            }
-            TokenKind::None => {
-                self.bump();
-                Ok(Expr::Lit(Lit::None, tok.span))
-            }
-            TokenKind::DurationMs(v) => {
-                self.bump();
-                Ok(Expr::Lit(Lit::DurationMs(v), tok.span))
-            }
-            TokenKind::SizeBytes(v) => {
-                self.bump();
-                Ok(Expr::Lit(Lit::SizeBytes(v), tok.span))
-            }
+            TokenKind::Str(s) => self.lit(Lit::Str(s), tok.span),
+            TokenKind::Int(v) => self.lit(Lit::Int(v), tok.span),
+            TokenKind::Float(v) => self.lit(Lit::Float(v), tok.span),
+            TokenKind::True => self.lit(Lit::Bool(true), tok.span),
+            TokenKind::False => self.lit(Lit::Bool(false), tok.span),
+            TokenKind::None => self.lit(Lit::None, tok.span),
+            TokenKind::DurationMs(v) => self.lit(Lit::DurationMs(v), tok.span),
+            TokenKind::SizeBytes(v) => self.lit(Lit::SizeBytes(v), tok.span),
             TokenKind::Ident(name) => {
                 self.bump();
                 Ok(Expr::Ident(name, tok.span))
@@ -212,11 +180,23 @@ impl Parser {
         }
     }
 
+    fn lit(&mut self, l: Lit, span: Span) -> Result<Expr, ParseError> {
+        self.bump();
+        Ok(Expr::Lit(l, span))
+    }
+
     fn parse_list(&mut self, start: Span) -> Result<Expr, ParseError> {
         self.bump();
         let mut items = Vec::new();
         while !self.at(&TokenKind::RBracket) {
-            items.push(self.parse_expr()?);
+            if self.at(&TokenKind::DotDotDot) {
+                let s = self.bump().span;
+                let inner = self.parse_expr()?;
+                let sp = s.merge(inner.span());
+                items.push(Expr::Spread(Box::new(inner), sp));
+            } else {
+                items.push(self.parse_expr()?);
+            }
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -252,25 +232,20 @@ impl Parser {
         let start = self.expect(&TokenKind::Sql)?.span;
         let params = if self.at(&TokenKind::LParen) { self.parse_paren_args()?.0 } else { Vec::new() };
         let tok = self.peek().clone();
-        let raw_parts = match tok.kind {
-            TokenKind::SqlTemplate(parts) => {
-                self.bump();
-                parts
-            }
-            _ => {
-                return Err(ParseError::at(
-                    tok.span,
-                    format!("expected SQL template `...` after 'sql', found {:?}", tok.kind),
-                ));
-            }
+        let TokenKind::SqlTemplate(raw_parts) = tok.kind else {
+            return Err(ParseError::at(
+                tok.span,
+                format!("expected SQL template `...` after 'sql', found {:?}", tok.kind),
+            ));
         };
-        let mut parts = Vec::with_capacity(raw_parts.len());
-        for part in raw_parts {
-            match part {
-                RawSqlPart::Text(s) => parts.push(SqlPart::Text(s)),
-                RawSqlPart::Interp(src, origin) => parts.push(SqlPart::Interp(parse_expr_at(&src, origin)?)),
-            }
-        }
+        self.bump();
+        let parts = raw_parts
+            .into_iter()
+            .map(|p| match p {
+                RawSqlPart::Text(s) => Ok(SqlPart::Text(s)),
+                RawSqlPart::Interp(src, origin) => Ok(SqlPart::Interp(parse_expr_at(&src, origin)?)),
+            })
+            .collect::<Result<Vec<_>, ParseError>>()?;
         Ok(Expr::Sql { params, parts, span: start.merge(tok.span) })
     }
 
@@ -287,17 +262,7 @@ impl Parser {
             self.expect(&TokenKind::Eq)?;
             let first_v = self.parse_expr()?;
             if self.at(&TokenKind::Comma) || self.at(&TokenKind::RBrace) {
-                let mut entries = vec![(first_k, first_v)];
-                while self.eat(&TokenKind::Comma) {
-                    if self.at(&TokenKind::RBrace) {
-                        break;
-                    }
-                    let (k, _) = self.expect_name()?;
-                    self.expect(&TokenKind::Eq)?;
-                    entries.push((k, self.parse_expr()?));
-                }
-                let end = self.expect(&TokenKind::RBrace)?.span;
-                return Ok(Expr::Record(entries, start.merge(end)));
+                return self.finish_record(start, TokenKind::Eq, (first_k, first_v));
             }
             let first_col = ColDef {
                 span: k_span.merge(first_v.span()),
@@ -307,7 +272,64 @@ impl Parser {
             };
             return self.finish_table_block(start, vec![first_col]);
         }
+        if self.is_colon_record() {
+            let (first_k, _) = self.expect_name()?;
+            self.expect(&TokenKind::Colon)?;
+            let first_v = self.parse_expr()?;
+            return self.finish_record(start, TokenKind::Colon, (first_k, first_v));
+        }
         self.finish_table_block(start, Vec::new())
+    }
+
+    fn is_colon_record(&self) -> bool {
+        if self.peek().kind.as_name().is_none() || self.peek_at(1).map(|t| &t.kind) != Some(&TokenKind::Colon)
+        {
+            return false;
+        }
+        use TokenKind as K;
+        match self.peek_at(2).map(|t| &t.kind) {
+            Some(
+                K::Str(_)
+                | K::Int(_)
+                | K::Float(_)
+                | K::True
+                | K::False
+                | K::None
+                | K::Minus
+                | K::LBracket
+                | K::LBrace
+                | K::LParen
+                | K::DurationMs(_)
+                | K::SizeBytes(_),
+            ) => true,
+            Some(K::Ident(s)) if !is_schema_type(s) => {
+                s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                    || matches!(
+                        self.peek_at(3).map(|t| &t.kind),
+                        Some(K::Dot | K::LParen | K::Plus | K::Minus)
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    fn finish_record(
+        &mut self,
+        start: Span,
+        sep: TokenKind,
+        first: (String, Expr),
+    ) -> Result<Expr, ParseError> {
+        let mut entries = vec![first];
+        while self.eat(&TokenKind::Comma) {
+            if self.at(&TokenKind::RBrace) {
+                break;
+            }
+            let (k, _) = self.expect_name()?;
+            self.expect(&sep)?;
+            entries.push((k, self.parse_expr()?));
+        }
+        let end = self.expect(&TokenKind::RBrace)?.span;
+        Ok(Expr::Record(entries, start.merge(end)))
     }
 
     fn finish_table_block(&mut self, start: Span, mut columns: Vec<ColDef>) -> Result<Expr, ParseError> {
@@ -318,42 +340,50 @@ impl Parser {
                 break;
             }
             if self.at(&TokenKind::From) {
-                sources.push(self.parse_from_source()?);
+                let src = self.parse_from_source()?;
+                let _ = self.eat(&TokenKind::Comma);
+                if let Expr::List(items, _) = &src.expr
+                    && items.iter().any(|e| matches!(e, Expr::Spread(..)))
+                {
+                    for item in items {
+                        let (expr, sp) = match item {
+                            Expr::Spread(inner, sp) => (inner.as_ref().clone(), *sp),
+                            other => (other.clone(), other.span()),
+                        };
+                        sources.push(FromSource { key: src.key.clone(), expr, span: sp });
+                    }
+                } else {
+                    sources.push(src);
+                }
                 continue;
             }
             let pat = self.parse_pattern()?;
-            if let Pattern::Typed { name, ty, span } = pat {
-                if matches!(
-                    self.peek().kind,
-                    TokenKind::Eq | TokenKind::TildeEq | TokenKind::DollarEq | TokenKind::StarEq
-                ) {
-                    let tier = self.parse_tier()?;
-                    let value = self.parse_expr()?;
-                    let cspan = span.merge(value.span());
-                    columns.push(ColDef { pat: Pattern::Typed { name, ty, span }, tier, value, span: cspan });
-                } else {
-                    fields.push(SchemaField { name, ty, span });
-                }
+            let has_tier = matches!(
+                self.peek().kind,
+                TokenKind::Eq | TokenKind::TildeEq | TokenKind::DollarEq | TokenKind::StarEq
+            );
+            if !has_tier && let Pattern::Typed { name, ty, span } = pat {
+                fields.push(SchemaField { name, ty, span });
+                let _ = self.eat(&TokenKind::Comma);
             } else {
-                let tier = self.parse_tier()?;
-                let value = self.parse_expr()?;
-                let cspan = pat.span().merge(value.span());
-                columns.push(ColDef { pat, tier, value, span: cspan });
+                let (tier, value) = (self.parse_tier()?, self.parse_expr()?);
+                columns.push(ColDef { span: pat.span().merge(value.span()), pat, tier, value });
             }
         }
         let end = self.expect(&TokenKind::RBrace)?.span;
-        Ok(Expr::TableBlock(TableBlock { sources, fields, columns }, start.merge(end)))
+        let tb = TableBlock { sources, fields, columns, inline_rows: Vec::new() };
+        Ok(Expr::TableBlock(tb, start.merge(end)))
     }
 
     fn parse_from_source(&mut self) -> Result<FromSource, ParseError> {
         let start = self.expect(&TokenKind::From)?.span;
-        let is_key_opt = self.at(&TokenKind::LBracket)
+        let is_key = self.at(&TokenKind::LBracket)
             && self.peek_at(1).is_some_and(|t| t.kind.as_name() == Some("key"))
             && self.peek_at(2).is_some_and(|t| t.kind == TokenKind::Eq);
-        let key = if is_key_opt {
-            self.bump();
-            self.bump();
-            self.bump();
+        let key = if is_key {
+            for _ in 0..3 {
+                self.bump();
+            }
             let k = self.parse_expr()?;
             self.expect(&TokenKind::RBracket)?;
             Some(k)
@@ -361,7 +391,10 @@ impl Parser {
             None
         };
         let expr = self.parse_expr()?;
-        let span = start.merge(expr.span());
-        Ok(FromSource { key, expr, span })
+        Ok(FromSource { key, span: start.merge(expr.span()), expr })
     }
+}
+
+fn is_schema_type(s: &str) -> bool {
+    matches!(s, "str" | "int" | "float" | "bool" | "bytes" | "blob" | "json" | "tensor" | "any" | "list")
 }

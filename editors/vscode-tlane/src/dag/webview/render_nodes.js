@@ -51,8 +51,8 @@ function drawModuleSubtitleBar(n, curY, leftPad) {
   return curY + MOD_SUB_H;
 }
 
-function drawTuningChipsBar(n, curY) {
-  const badges = n.tuningBadges || [];
+function drawTuningChipsBar(n, curY, customBadges, isSql) {
+  const badges = customBadges || n.tuningBadges || [];
   if (!badges.length) return curY;
 
   ctx.fillStyle = PALETTE.tuneBarBg;
@@ -74,12 +74,12 @@ function drawTuningChipsBar(n, curY) {
     const bw = Math.ceil(ctx.measureText(b).width) + 10;
     if (cx + bw > n.x + n.w - 6) break;
     roundRectPath(ctx, cx, midY - 7.5, bw, 15, 4, 4);
-    ctx.fillStyle = "rgba(129, 140, 248, 0.14)";
+    ctx.fillStyle = isSql ? "rgba(245, 158, 11, 0.14)" : "rgba(129, 140, 248, 0.14)";
     ctx.fill();
-    ctx.strokeStyle = "rgba(129, 140, 248, 0.35)";
+    ctx.strokeStyle = isSql ? "rgba(245, 158, 11, 0.38)" : "rgba(129, 140, 248, 0.35)";
     ctx.lineWidth = 0.8;
     ctx.stroke();
-    ctx.fillStyle = "#c7d2fe";
+    ctx.fillStyle = isSql ? "#fcd34d" : "#c7d2fe";
     ctx.fillText(b, cx + 5, midY + 0.5);
     cx += bw + 4;
   }
@@ -182,7 +182,7 @@ function drawNode(n, lineage) {
   const hdr = classifyNodeHeader(n);
   const pm = persistenceMeta(n.tier);
   const isOp = n.kind === "op";
-  const isTbl = isTableKind(n);
+  const isTbl = hasColumnRows(n);
   const isEditable = n.kind === "editable" || n.isEditableRoot;
   const isTable = n.kind === "table" && !isEditable;
   const isView = n.kind === "view";
@@ -207,15 +207,13 @@ function drawNode(n, lineage) {
     drawStackedShadow(n.x, n.y, n.w, n.h, radius, hdr.accent, n.concurrency > 2 ? 2 : 1);
   }
 
-  // 1. Drop shadow & body fill
-  ctx.save();
-  ctx.shadowColor = "rgba(0, 0, 0, 0.42)";
-  ctx.shadowBlur = isHovered || isSelected ? 18 : 10;
-  ctx.shadowOffsetY = isHovered ? 5 : 3;
+  // 1. Crisp offset shadow & body fill (no shadowBlur for 60fps)
+  roundRectPath(ctx, n.x + 2, n.y + 4, n.w, n.h, radius, radius);
+  ctx.fillStyle = "rgba(0, 0, 0, 0.28)";
+  ctx.fill();
   roundRectPath(ctx, n.x, n.y, n.w, n.h, radius, radius);
   ctx.fillStyle = PALETTE.nodeBg;
   ctx.fill();
-  ctx.restore();
 
   // 2. ComfyUI colored header bar
   roundRectPath(ctx, n.x, n.y, n.w, hdrH, radius, isCollapsed ? radius : 0);
@@ -315,8 +313,8 @@ function drawNode(n, lineage) {
   ctx.textAlign = "left";
   ctx.fillText(truncateText(ctx, n.name, Math.max(20, rightEdge - nameStartX)), nameStartX, midHdrY + 0.5);
 
-  // 5. Body content
-  if (!isCollapsed) {
+  // 5. Body content (LOD skip tiny body/column text when zoomed way out)
+  if (!isCollapsed && scale >= 0.35) {
     let curY = n.y + hdrH;
     ctx.beginPath();
     ctx.moveTo(n.x + 0.5, curY + 0.5);
@@ -326,6 +324,7 @@ function drawNode(n, lineage) {
     ctx.stroke();
 
     if (isOp && n.tuningBadges && n.tuningBadges.length > 0) curY = drawTuningChipsBar(n, curY);
+    else if (isView && n.sqlBadges && n.sqlBadges.length > 0) curY = drawTuningChipsBar(n, curY, n.sqlBadges, true);
 
     if (isTbl) {
       drawTableBody(n, leftPad);

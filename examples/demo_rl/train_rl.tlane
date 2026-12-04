@@ -26,13 +26,27 @@ from python("./ops_train.py") import (
   eval_policy,
 )
 
-// Editable root table of RL prompts (seeded externally via `seed.py` / `fg append`).
-let rl_prompts $= {
-  id:                str
-  prompt:            str
-  expected_keywords: list[str]
-  difficulty:        float
-}
+// Inline data table of RL prompts (automatically seeded before execution; overridable via `.tvar`).
+let rl_prompts $= [
+  {
+    id: "p_01",
+    prompt: "Explain how Fieldgraph avoids recomputing unchanged audio segments.",
+    expected_keywords: ["cache", "per-cell", "op-key", "deterministic"],
+    difficulty: 0.45,
+  },
+  {
+    id: "p_02",
+    prompt: "Describe how GRPO normalizes rewards within a candidate group.",
+    expected_keywords: ["group", "mean", "advantage", "policy"],
+    difficulty: 0.65,
+  },
+  {
+    id: "p_03",
+    prompt: "Why do version tags help reproduce speech model evaluations?",
+    expected_keywords: ["snapshot", "immutable", "eval-v1", "reproducible"],
+    difficulty: 0.55,
+  },
+]
 
 // SFT data pipeline: per-clip acoustic/token preprocessing + padded mini-batch collation.
 let sft_samples $= {
@@ -44,27 +58,15 @@ let sft_samples $= {
   )
 }
 
-let sft_batches $= {
-  from collate_sft(stream(sft_samples), batch_size = 4)
-}
+let sft_batches $= collate_sft(stream(sft_samples), batch_size = 4)
 
 // Stored typed multi-stream split: RunRecord | MetricRecord | CheckpointRecord.
-let sft_split $= train_sft(stream(sft_batches), lr = 0.15, steps = 12)
+let sft_split  $= train_sft(stream(sft_batches), lr = 0.15, steps = 12)
+let sft_runs   $= sft_split[RunRecord]
+let base_ckpts $= sft_split[CheckpointRecord]
 
-let sft_runs $= {
-  from sft_split[RunRecord]
-}
-
-let sft_metrics *= {
-  from sft_split[MetricRecord]
-}
-
-let sft_ckpts $= {
-  from sft_split[CheckpointRecord]
-}
-
-// Long-lived stateful RPC actor for deterministic rollout reward scoring.
-let reward_actor = actor RewardScorer(length_weight = 0.35, keyword_weight = 0.65)
+// First-class long-lived stateful RPC actor for deterministic rollout reward scoring.
+actor reward_actor = RewardScorer(length_weight = 0.35, keyword_weight = 0.65)
 
 // Feedback loop for online GRPO (only the true feedback cycle lives inside `loop`).
 let rl = loop {
@@ -79,19 +81,13 @@ let rl = loop {
     )
   }
 
-  let rl_batches $= {
-    from collate_rl(stream(rollouts), batch_size = 4)
-  }
-
+  let rl_batches $= collate_rl(stream(rollouts), batch_size = 4)
   let grpo_split $= grpo_step(stream(rl_batches), ckpts = stream(ckpts), lr = 0.12)
-
   let ckpts $= {
-    from sft_ckpts
-    from grpo_split[CheckpointRecord]
+    from [...base_ckpts, ...grpo_split[CheckpointRecord]]
   }
 }
 
-// Downstream of loop: hard-prompt diagnostics, RL metrics, final checkpoint, and gold_eval report.
 let hard_prompts $= sql`
   SELECT p.id AS _id, p.id, p.prompt, p.expected_keywords, p.difficulty, coalesce(avg(r.reward), 0.0) AS avg_reward
   FROM ${rl_prompts} p
@@ -99,64 +95,8 @@ let hard_prompts $= sql`
   GROUP BY p.id, p.prompt, p.expected_keywords, p.difficulty
   HAVING coalesce(avg(r.reward), 0.0) < 0.85
 `
-let metrics *= {
-  from grpo_split[MetricRecord]
-}
+
+// Unified metrics table combining both SFT and GRPO metrics.
+let metrics    *= [...sft_split[MetricRecord], ...grpo_split[MetricRecord]]
 let final_ckpt $= latest_checkpoint(stream(ckpts))
-let report $= eval_policy(stream(gold_eval), ckpts = stream(ckpts))
-
-// Placement, tuning, storage & run targets (never invalidate op cache keys).
-tune transcribe_teacher(
-  batch       = Batch(max_items = 32, wait = 50ms),
-  concurrency = 4,
-  retries     = 3,
-  timeout     = 30s,
-)
-tune [compute_snr, normalize_text, embed_speaker, preprocess_sft, preprocess_rl](
-  concurrency = 4,
-  retries     = 2,
-)
-tune generate_rollouts(
-  retries     = 2,
-  timeout     = 60s,
-)
-tune reward_actor(idle = 10m, retries = 1, timeout = 500ms)
-tune grpo_step(retries = 2, timeout = 120s)
-
-storage curated_clips(
-  store = env("CURATED_STORE", default = "./.fg_demo_rl/curated"),
-  index = ["speaker_id"],
-  doc   = "Deduplicated high-SNR audio clips for SFT",
-)
-
-worker gpu_pool(
-  ops    = [transcribe_teacher, embed_speaker, train_sft, generate_rollouts, grpo_step],
-  gpu    = env("GPU_PER_WORKER", default = 0),
-  cpu    = 2,
-  memory = env("GPU_MEM", default = 4GB),
-  count  = env("GPU_COUNT", default = 1),
-)
-
-worker cpu_pool(
-  ops    = [
-    scrape_audio,
-    vad_segment,
-    compute_snr,
-    normalize_text,
-    speaker_quota_dedup,
-    preprocess_sft,
-    collate_sft,
-    reward_actor,
-    preprocess_rl,
-    collate_rl,
-    eval_policy,
-  ],
-  cpu    = 2,
-  memory = 2GB,
-  count  = 1,
-)
-
-run data_prep(raw_sources, audio_clips, curated_clips, high_snr_clips, qc_summary)
-run sft(raw_sources, audio_clips, curated_clips, high_snr_clips, sft_samples, sft_batches, sft_split, sft_runs, sft_metrics, sft_ckpts)
-run rl_online(sft_ckpts, hard_prompts, rollouts, rl_batches, grpo_split, ckpts, metrics, final_ckpt, report, eval_delta)
-run eval_snapshot(gold_eval, eval_delta, tag = "eval-v1")
+let report     $= eval_policy(stream(gold_eval), ckpts = stream(ckpts))

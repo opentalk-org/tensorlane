@@ -27,7 +27,7 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
 class AisPosition(TypedDict):
@@ -482,12 +482,12 @@ def main() -> None:
         p.append("vessels", [make_vessel_row(i) for i in range(240)])
         p.append("beacons", make_beacon_rows(10))
 
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         print("plan:", pln)
 
-        job = p.run_lane(TLANE_PATH, target="vessels")
+        job = p.run_lane(TRUN_PATH, target="vessels")
         job.wait(60)
         assert job.status == "succeeded", f"Expected succeeded, got {job.status}"
         print("=== PIPELINE 3 (Maritime Routing & Dispatch) PASSED ===")

@@ -1,7 +1,7 @@
 // Pipeline 3: Multi-Stage Value Reducers + limit= + Partial Failures + keep=/refresh= + Actor
 // Source: pipeline3_reducers_keep_refresh_actor.py
 // Note: Imperative code swaps (normalize_v2, expand_v2), append/update recovery,
-// and actor method calls (pull, checkpoint, stop, score, crash_now) occur outside static .lane.
+// and actor method calls (pull, checkpoint, stop, score, crash_now) occur outside static .tlane.
 
 from python("./pipeline3_reducers_keep_refresh_actor.py") import (
   compute_stats,
@@ -25,18 +25,18 @@ let calib_split $= {
   id: str
   grp: str
   x: float
-  vec: list
+  vec: tensor
 }
 
 let stats_val $= compute_stats(stream(calib_split.x), log_path)
 let calib_val $= calibrate_params(stats_val.mean, stats_val.std, stats_val.n, 0.1, log_path)
-let scorer = CalibratedScorer(calib = calib_val, log_path = log_path)
+op scorer = CalibratedScorer(calib = calib_val, log_path = log_path)
 
 let raw_features $= {
   id: str
   grp: str
   x: float
-  vec: list
+  vec: tensor
   norm $= normalize_v1(raw_features.x, raw_features.vec, calib_val, stats_val.mean, log_path)
 }
 
@@ -52,9 +52,7 @@ let docs $= {
   even: bool
 }
 
-let chunks $= {
-  from expand_v1(docs.id, docs.val, log_path)
-}
+let chunks $= expand_v1(docs.id, docs.val, log_path)
 
 let slice_even = sql`
   SELECT _id
@@ -82,21 +80,4 @@ let sensor_data $= {
 let total_val $= sum_clean(stream(sensor_data.clean))
 
 // Part 3E: Checkpointed stateful RL Bandit Actor
-let bandit_log = actor BanditActor(arms = 3, log_path = actor_log_path, resume = "state", idle = 5m)
-
-tune clean_sensor(retries = 2)
-tune use_clean(retries = 1)
-tune sum_clean(retries = 1)
-
-run norm_v1(stats_val, calib_val, raw_features.norm)
-run norm_keep(raw_features.norm, keep = [normalize_v1])
-run norm_slice_refresh(raw_features.norm, refresh = { normalize_v1 = slice_a })
-run norm_whole_refresh(raw_features.norm, refresh = [normalize_v1])
-run exp_v1(chunks)
-run exp_keep(chunks, keep = [expand_v1])
-run exp_slice_shrink(chunks, refresh = { expand_v1 = slice_even })
-run sample_10(sampled_tbl.feat, limit = 10)
-run full_after_sample(sampled_tbl.feat, sampled_tbl.down)
-run partial_run(sensor_data.clean, sensor_data.used)
-run reducer_on_partial(total_val)
-run recovered_run(sensor_data.clean, sensor_data.used, total_val)
+actor bandit_log = BanditActor(arms = 3, log_path = actor_log_path)

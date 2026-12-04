@@ -12,40 +12,32 @@ from python("./pipeline1_adtech_graph_composition.py") import (
   triage_alert,
 )
 
-fn enrich_and_score(events_tbl) {
-  let bid_info = normalize_bid(events_tbl.bid_cents, events_tbl.currency, events_tbl.region)
-  let risk = score_fraud(bid_info, events_tbl.click_ms, events_tbl.ip_bucket)
-  let enriched = enrich_event_record(
-    events_tbl.event_type,
-    events_tbl.campaign_id,
-    events_tbl.region,
-    bid_info,
-    risk,
-    events_tbl.revenue_usd,
-  )
-  return (risk, enriched)
-}
-
 fn regional_pipeline(events_tbl) {
   let staged $= {
     from events_tbl
-    (risk, enriched) $= enrich_and_score(staged)
+    bid_info = normalize_bid(staged.bid_cents, staged.currency, staged.region)
+    risk $= score_fraud(staged.bid_info, staged.click_ms, staged.ip_bucket)
+    enriched $= enrich_event_record(
+      staged.event_type,
+      staged.campaign_id,
+      staged.region,
+      staged.bid_info,
+      staged.risk,
+      staged.revenue_usd,
+    )
   }
 
   let raw_stream $= attribute_campaign(
-    stream(staged),
-    by = "campaign_id",
+    stream(staged, by = "campaign_id"),
     resume = "state",
   )
 
   let impressions $= {
     from raw_stream[ImpressionMetric]
   }
-
   let conversions $= {
     from raw_stream[ConversionMetric]
   }
-
   let alerts $= {
     from raw_stream[FraudAlert]
   }
@@ -88,10 +80,7 @@ let (us_staged, us_impressions, us_conversions, us_alerts, us_triage, us_raw_str
 let (eu_staged, eu_impressions, eu_conversions, eu_alerts, eu_triage, eu_raw_stream) =
   regional_pipeline(eu_events)
 
-let global_alerts $= {
-  from us_alerts
-  from eu_alerts
-}
+let global_alerts $= [...us_alerts, ...eu_alerts]
 
 let us_roi $= sql`
   SELECT
@@ -114,21 +103,3 @@ let live_alert_summary = sql`
   FROM ${global_alerts}
   GROUP BY _source
 `
-
-worker graph_pool(ops = [normalize_bid, enrich_event_record, attribute_campaign, triage_alert], count = 2, memory = 512MB)
-worker fraud_pool(ops = [score_fraud], count = 1, memory = 512MB)
-
-run phase1_attribution(
-  us_staged,
-  us_impressions,
-  us_conversions,
-  us_alerts,
-  us_triage,
-  eu_staged,
-  eu_impressions,
-  eu_conversions,
-  eu_alerts,
-  eu_triage,
-  global_alerts,
-  us_roi,
-)

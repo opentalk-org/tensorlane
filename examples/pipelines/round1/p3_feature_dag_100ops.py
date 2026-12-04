@@ -36,7 +36,7 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(pathlib.Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(pathlib.Path(__file__).with_suffix(".trun"))
 
 FX = {"USD": 1.0, "EUR": 1.08, "GBP": 1.27, "CAD": 0.73, "JPY": 0.0067}
 HIGH_RISK_CTRY = {"NG", "RU", "BR", "ID", "VN"}
@@ -624,9 +624,9 @@ def main() -> None:
         t0 = time.perf_counter()
         p = fg.project("p3_feature_dag", store=tmpdir)
         p.replace("orders", make_orders(600, start=0))
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         report["phases"].append(
             {
                 "phase": "define_and_plan",
@@ -636,7 +636,7 @@ def main() -> None:
         )
 
         t0 = time.perf_counter()
-        j_cold = p.run_lane(TLANE_PATH, target="cold_102ops").wait(60)
+        j_cold = p.run_lane(TRUN_PATH, target="cold_102ops").wait(60)
         report["phases"].append(
             {
                 "phase": "cold_run",
@@ -647,7 +647,7 @@ def main() -> None:
         )
 
         t0 = time.perf_counter()
-        j_warm = p.run_lane(TLANE_PATH, target="cold_102ops").wait(60)
+        j_warm = p.run_lane(TRUN_PATH, target="cold_102ops").wait(60)
         report["phases"].append(
             {
                 "phase": "warm_rerun",
@@ -659,7 +659,7 @@ def main() -> None:
 
         t0 = time.perf_counter()
         p.append("orders", make_orders(20, start=600))
-        j_inc = p.run_lane(TLANE_PATH, target="cold_102ops").wait(60)
+        j_inc = p.run_lane(TRUN_PATH, target="cold_102ops").wait(60)
         report["phases"].append(
             {
                 "phase": "append_20_and_rerun",

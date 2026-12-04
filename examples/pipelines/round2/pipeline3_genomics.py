@@ -24,7 +24,7 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
 class SampleQcMetrics(TypedDict):
@@ -386,16 +386,16 @@ def main() -> None:
         p = fg.project("clinical_genomics_v1", store=tmpdir)
         p.append("samples", make_samples(0, 60))
 
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         print("plan:", pln)
 
-        job_base = p.run_lane(TLANE_PATH, target="p3_full_60", tag="p3_full_60")
+        job_base = p.run_lane(TRUN_PATH, target="p3_full_60", tag="p3_full_60")
         job_base.wait(60)
         assert job_base.status == "succeeded", f"Expected p3_full_60 succeeded, got {job_base.status}"
 
-        job = p.run_lane(TLANE_PATH)
+        job = p.run_lane(TRUN_PATH)
         job.wait(60)
         assert job.status == "succeeded", f"Expected succeeded, got {job.status}"
         print("=== pipeline3_genomics PASSED ===")

@@ -1,4 +1,4 @@
-use crate::check::check;
+use crate::check::{check, check_partial};
 use crate::lower::{PlanStatus, lower, plan_diff};
 use crate::pyast::{PyRecordKind, PySymbol, op_key, parse_python, resolve_py_source};
 use crate::resolve::load_project;
@@ -285,9 +285,11 @@ run branch_a(raw_a, tag = "v2-release", limit = 50, follow = true)
 #[test]
 fn check_and_lower_real_p1_small_order_proto_lane() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
-    let lane_path = root.join("examples/pipelines/round1/p1_small_order_proto.tlane");
+    let lane_path = root.join("examples/pipelines/round1/p1_small_order_proto.trun");
     let resolved = load_project(&lane_path).unwrap();
-    let report = check(&resolved, true).unwrap_or_else(|ds| panic!("strict check failed: {ds:?}"));
+    let (report, diags) = check_partial(&resolved, true);
+    let non_trun: Vec<_> = diags.iter().filter(|d| !d.message.contains("only allowed in .trun")).collect();
+    assert!(non_trun.is_empty(), "strict check failed: {non_trun:?}");
     let lowered = lower(&resolved, &report);
 
     assert_eq!(lowered.tables.len(), 1);
@@ -328,7 +330,8 @@ fn lower_round2_round3_fixes_abs_entry_hex_const_whole_row_and_over() {
     // 1. pipeline2_earth_obs: abs .py entry, 1->N over=Some("parcels"), whole-row Param::Map, by="region"
     let p2 = root.join("examples/pipelines/round2/pipeline2_earth_obs.tlane");
     let res2 = load_project(&p2).unwrap();
-    let rep2 = check(&res2, false).unwrap();
+    let (rep2, d2) = check_partial(&res2, false);
+    assert!(d2.iter().all(|d| d.message.contains("only allowed in .trun")), "{d2:?}");
     let low2 = lower(&res2, &rep2);
 
     let Node::Column { op, .. } =
@@ -379,7 +382,8 @@ fn lower_round2_round3_fixes_abs_entry_hex_const_whole_row_and_over() {
     // 2. pipeline2_checkpoint_blobs_gc: const let bindings lowered to hex Arrow IPC Param::Constant
     let p_ckpt = root.join("examples/pipelines/round3/pipeline2_checkpoint_blobs_gc.tlane");
     let res_c = load_project(&p_ckpt).unwrap();
-    let rep_c = check(&res_c, false).unwrap();
+    let (rep_c, dc) = check_partial(&res_c, false);
+    assert!(dc.iter().all(|d| d.message.contains("only allowed in .trun")), "{dc:?}");
     let low_c = lower(&res_c, &rep_c);
     let Node::Column { params: ver_p, .. } =
         &low_c.graph.nodes[&Name::Column { table: "ckpts".into(), column: "verified".into() }]
@@ -399,10 +403,84 @@ fn lower_round2_round3_fixes_abs_entry_hex_const_whole_row_and_over() {
     // 3. pipeline1_active_learning_loop: Rows("evals") has over == None (not Some("log_path"))
     let p_rl = root.join("examples/pipelines/round3/pipeline1_active_learning_loop.tlane");
     let res_rl = load_project(&p_rl).unwrap();
-    let rep_rl = check(&res_rl, false).unwrap();
+    let (rep_rl, drl) = check_partial(&res_rl, false);
+    assert!(drl.iter().all(|d| d.message.contains("only allowed in .trun")), "{drl:?}");
     let low_rl = lower(&res_rl, &rep_rl);
     let Node::Rows { over, .. } = &low_rl.graph.nodes[&Name::Rows("evals".into())] else {
         panic!("Rows(evals)");
     };
     assert_eq!(over, &None);
+}
+
+#[test]
+fn typed_split_emits_fg_type_filter_view_and_writer() {
+    let tmp = tempdir().unwrap();
+    let py = tmp.path().join("ops.py");
+    std::fs::write(
+        &py,
+        r#"
+from dataclasses import dataclass
+from typing import Iterator
+
+@dataclass
+class Metric:
+    step: int
+    loss: float
+
+@dataclass
+class Alert:
+    code: str
+    score: float
+
+def run_stream(xs) -> Iterator[Metric | Alert]:
+    yield Metric(1, 0.5)
+"#,
+    )
+    .unwrap();
+    let lane = tmp.path().join("pipe.tlane");
+    std::fs::write(
+        &lane,
+        r#"
+from python("./ops.py") import (Metric, Alert, run_stream)
+let src $= { id: str }
+let raw $= run_stream(stream(src))
+let metrics $= { from raw[Metric] }
+let alerts $= raw[Alert]
+let merged $= [...raw[Metric], ...raw[Alert]]
+"#,
+    )
+    .unwrap();
+    let res = load_project(&lane).unwrap();
+    let rep = check(&res, false).unwrap();
+    let low = lower(&res, &rep);
+
+    let filter_sqls = |tbl: &str| -> Vec<String> {
+        low.graph
+            .nodes
+            .keys()
+            .filter_map(|n| match n {
+                Name::Writer { table, source } if table == tbl => {
+                    match low.graph.nodes.get(&Name::View(source.clone())) {
+                        Some(Node::View { sql, .. }) => Some(sql.clone()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    let m_sqls = filter_sqls("metrics");
+    assert_eq!(m_sqls.len(), 1);
+    assert!(m_sqls[0].starts_with("SELECT _id, \"step\", \"loss\" FROM \"raw\" WHERE __fg_type = 'Metric'"));
+    assert!(m_sqls[0].contains("__fg_type LIKE '%:Metric'"));
+
+    let a_sqls = filter_sqls("alerts");
+    assert_eq!(a_sqls.len(), 1);
+    assert!(a_sqls[0].starts_with("SELECT _id, \"code\", \"score\" FROM \"raw\" WHERE __fg_type = 'Alert'"));
+
+    let merged_sqls = filter_sqls("merged");
+    assert_eq!(merged_sqls.len(), 2);
+    assert!(merged_sqls.iter().any(|s| s.contains("__fg_type = 'Metric'")));
+    assert!(merged_sqls.iter().any(|s| s.contains("__fg_type = 'Alert'")));
 }

@@ -43,7 +43,7 @@ let tickets $= {
 
 // 1->N extracted ticket tags
 let tags $= {
-    from extract_tags(tickets.clean_text, tickets.cls, key = none)
+    from[key = none] extract_tags(tickets.clean_text, tickets.cls)
 
     slug $= normalize_tag(tags.raw_tag)
 }
@@ -57,7 +57,7 @@ let active_triage $= sql`
 
 // Per-team stateful streaming ticket counter with resume checkpoint
 let team_counts $= {
-    from team_ticket_counter(stream(tickets), by = "team", resume = "state")
+    from team_ticket_counter(stream(tickets, by = "team"), resume = "state")
 }
 
 // High-priority SLA alert stream
@@ -66,9 +66,3 @@ let sla_alerts $= sql`
     FROM ${active_triage}
     WHERE priority IN ('P0', 'P1') AND sla_mins <= 60
 `
-
-// Tuning & execution
-tune kb_lookup(concurrency = 8)
-
-run live_triage_follow(tickets, tags, active_triage, team_counts, sla_alerts, follow = true)
-run iterative_batch_reclassify(tickets, tags, active_triage, team_counts, sla_alerts, follow = false)

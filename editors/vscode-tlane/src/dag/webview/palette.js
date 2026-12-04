@@ -185,8 +185,23 @@ let panStartTy = 0;
 let lastClickTime = 0;
 let lastClickNodeId = null;
 
-// Minimap cached transform
+// Minimap & edge route caches
 let mmTransform = { minX: 0, minY: 0, s: 1, ox: 0, oy: 0 };
+let cachedEdgeRoutes = null;
+let minimapDirty = true;
+let mmOffscreen = null;
+let mmOffCtx = null;
+let mmOffW = 0;
+let mmOffH = 0;
+
+function invalidateEdgeRoutes() {
+  cachedEdgeRoutes = null;
+  minimapDirty = true;
+}
+
+function invalidateMinimap() {
+  minimapDirty = true;
+}
 
 // Dirty-flag rAF scheduler (zero idle CPU)
 let dirty = false;

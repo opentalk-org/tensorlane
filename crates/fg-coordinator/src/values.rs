@@ -223,6 +223,13 @@ impl HeadCache {
                 self.put(t, Some(v), &schema);
                 Ok(schema)
             }
+            None if !name.starts_with("fg.") => {
+                let ctx = ctx.get_or_try_init(|| sql::context(store, catalog)).await?;
+                match ctx.table_provider(sql::table_ref(name)).await {
+                    Ok(table) => Ok(table.schema()),
+                    Err(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
+                }
+            }
             _ => {
                 self.schema(ctx.get_or_try_init(|| sql::context(store, catalog)).await?, t, name, head).await
             }

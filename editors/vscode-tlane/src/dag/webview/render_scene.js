@@ -109,12 +109,15 @@ function drawGrid() {
   }
 }
 
-function drawGroups() {
+function drawGroups(vb) {
   const ordered = groups
     .filter((g) => g && g.visible)
     .sort((a, b) => (a.kind === "file" ? 0 : 1) - (b.kind === "file" ? 0 : 1));
 
   for (const g of ordered) {
+    if (vb && (g.x + g.w < vb.vx0 || g.x > vb.vx1 || g.y + g.h < vb.vy0 || g.y > vb.vy1)) {
+      continue;
+    }
     ctx.save();
     if (g.kind === "file") {
       const hdrH = 28;
@@ -242,63 +245,77 @@ function findEdgeEndpoints(e) {
   return { sx, sy, tx: txp, ty: typ, color };
 }
 
-function drawEdges(lineage) {
+function drawEdges(lineage, vb) {
   const hasSearch = searchQuery.trim().length > 0;
-  const routes = computeAllEdgeRoutes(edges);
+  const routes = getEdgeRoutes();
 
   const normalEdges = [];
   const activeEdges = [];
 
   for (const e of edges) {
-    if (lineage && lineage.edges.has(e)) activeEdges.push(e);
-    else normalEdges.push(e);
-  }
-
-  for (const e of normalEdges) {
     const route = routes.get(e);
     if (!route) continue;
+    const bb = route.bbox;
+    if (vb && bb && (bb.maxX < vb.vx0 || bb.minX > vb.vx1 || bb.maxY < vb.vy0 || bb.minY > vb.vy1)) {
+      continue;
+    }
+    if (lineage && lineage.edges.has(e)) activeEdges.push([e, route]);
+    else normalEdges.push([e, route]);
+  }
+
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  let isDashed = false;
+
+  for (let i = 0; i < normalEdges.length; i++) {
+    const e = normalEdges[i][0];
+    const route = normalEdges[i][1];
     let alpha = 0.66;
     if (lineage) alpha = 0.12;
     else if (hasSearch) {
       alpha = searchMatches.has(e.from) && searchMatches.has(e.to) ? 0.78 : 0.12;
     }
 
-    ctx.save();
+    const wantDash = Boolean(e.isBackEdge);
+    if (wantDash !== isDashed) {
+      ctx.setLineDash(wantDash ? [6, 4] : []);
+      isDashed = wantDash;
+    }
     ctx.globalAlpha = alpha;
     ctx.strokeStyle = route.pt.color;
-    ctx.lineWidth = e.isBackEdge ? 2 : 1.9;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    if (e.isBackEdge) ctx.setLineDash([6, 4]);
+    ctx.lineWidth = wantDash ? 2 : 1.9;
     traceEdgeRoute(route);
     ctx.stroke();
-    ctx.restore();
   }
 
-  for (const e of activeEdges) {
-    const route = routes.get(e);
-    if (!route) continue;
+  for (let i = 0; i < activeEdges.length; i++) {
+    const e = activeEdges[i][0];
+    const route = activeEdges[i][1];
+    const wantDash = Boolean(e.isBackEdge);
+    if (wantDash !== isDashed) {
+      ctx.setLineDash(wantDash ? [6, 4] : []);
+      isDashed = wantDash;
+    }
 
-    ctx.save();
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    if (e.isBackEdge) ctx.setLineDash([6, 4]);
-
-    // ComfyUI glowing wire aura
-    ctx.shadowColor = route.pt.color;
-    ctx.shadowBlur = 11;
+    // Translucent neon aura stroke (0 shadowBlur for 60fps)
+    ctx.globalAlpha = 0.24;
     ctx.strokeStyle = route.pt.color;
-    ctx.lineWidth = 3;
+    ctx.lineWidth = 7;
     traceEdgeRoute(route);
+    ctx.stroke();
+
+    // Crisp core wire
+    ctx.globalAlpha = 1;
+    ctx.lineWidth = 2.5;
     ctx.stroke();
 
     // Bright inner filament
-    ctx.shadowBlur = 0;
     ctx.strokeStyle = "#ffffff";
-    ctx.globalAlpha = 0.5;
+    ctx.globalAlpha = 0.55;
     ctx.lineWidth = 1;
-    traceEdgeRoute(route);
     ctx.stroke();
-    ctx.restore();
   }
+
+  ctx.restore();
 }

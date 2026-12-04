@@ -1,6 +1,4 @@
-// Speech data-prep pipeline: scraping, VAD, QC macro, stateful dedup, SQL views & version tags.
-
-project("demo_rl", store = env("FG_STORE", default = "./.fg_demo_rl"))
+// Speech data-prep pipeline: scraping, VAD, QC macro, stateful dedup, and SQL views.
 
 from python("./ops_data.py") import (
   RawSourceRecord,
@@ -21,7 +19,7 @@ from python("./ops_data.py") import (
 // Secret name enters op-key hashing; value is injected at runtime only.
 let hf_token = secret("HF_TOKEN")
 
-// Editable root tables (seeded externally via `seed.py` / `fg append`).
+// Editable root tables (`seed_queries` seeded via `dev.tvar`; `gold_eval` via `seed.py` / `fg append`).
 let seed_queries $= {
   id:        str
   query:     str
@@ -39,11 +37,15 @@ let gold_eval $= {
 
 // Stored + local worker NVMe disk_cache (`*=`) for scraped raw audio.
 let raw_sources *= {
-  from scrape_audio(seed_queries.query, max_clips = seed_queries.max_clips, token = hf_token)
+  from scrape_audio(
+    seed_queries.query,
+    max_clips = seed_queries.max_clips,
+    token = hf_token,
+  )
 }
 
 // Reusable `fn` graph macro: VAD segmentation + all 4 persistence tiers (`*=`, `$=`, `~=`, `=`).
-// = (no store), *= (store r2 + store local NVMe cache), $= (store r2), ~= (cache only op, no persistent table).
+// = (no store), *= (store + local NVMe cache), $= (store), ~= (cache only, no persistent table).
 fn audio_qc_stage(src, min_duration) {
   let clips *= {
     from vad_segment(src.audio, src.speaker_id, min_duration_s = min_duration)
@@ -61,12 +63,10 @@ fn audio_qc_stage(src, min_duration) {
 let (audio_clips, qc_summary) = audio_qc_stage(raw_sources, 0.4)
 
 // Stateful N->M stream partitioned by speaker with checkpointed state resume.
-let curated_clips $= {
-  from speaker_quota_dedup(
-    stream(audio_clips, by = "speaker_id", resume = "state"),
-    max_per_speaker = 4,
-  )
-}
+let curated_clips $= speaker_quota_dedup(
+  stream(audio_clips, by = "speaker_id", resume = "state"),
+  max_per_speaker = 4,
+)
 
 // Stored (`$=`) SQL view for downstream SFT training.
 let high_snr_clips $= sql`

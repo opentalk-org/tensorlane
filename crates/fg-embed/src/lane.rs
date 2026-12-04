@@ -1,20 +1,21 @@
 //! Shared `.lane` check, plan, run, preview, trace, and JSON-batch helpers for `fg` CLI and `fg-py`.
 
+use crate::lane_seed::seed_tables;
 use crate::{Client, Config, Embed, unexpected};
+use arrow_array::Array;
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, RecordBatch};
-use arrow_schema::SchemaRef;
 use fg_logic::ir::{Name, Node, Target};
 use fg_model::ids::{JobId, Key};
 use fg_model::rpc::{Reply, Rpc, RunOptions, Submit, TableOptions};
 use fg_model::{Error, Result};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-pub use fg_lane::{CheckReport, Lowered, PlanEntry, PlanReport, PlanStatus};
+pub use crate::lane_seed::{
+    batches_to_json, json_to_batch, json_values_to_batch, load_seed_batches, load_tvar_files,
+};
+pub use fg_lane::{CheckReport, Lowered, PlanEntry, PlanReport, PlanStatus, TableSeed, TvarBindings};
 
 /// Options controlling `.lane` execution (`fg run` and Python `.lane` runner).
 #[derive(Clone, Debug, Default)]
@@ -27,6 +28,7 @@ pub struct LaneRunOpts {
     pub tag: Option<String>,
     pub scratch: bool,
     pub replace: Vec<String>,
+    pub var_files: Vec<PathBuf>,
 }
 
 /// Split `file.lane::target` into `(file.lane, Some(target))` or `(file.lane, None)`.
@@ -39,7 +41,13 @@ pub fn split_target_spec(spec: &str) -> (PathBuf, Option<String>) {
 
 /// Load and statically check a `.lane` project file.
 pub fn check_file(path: &Path, strict: bool) -> Result<CheckReport> {
-    let resolved = fg_lane::load_project(path).map_err(|e| Error::Invalid(e.to_string()))?;
+    check_file_with_vars(path, strict, &[])
+}
+
+/// Load and statically check a `.lane` project file with additional `.tvar` files.
+pub fn check_file_with_vars(path: &Path, strict: bool, var_files: &[PathBuf]) -> Result<CheckReport> {
+    let mut resolved = fg_lane::load_project(path).map_err(|e| Error::Invalid(e.to_string()))?;
+    resolved.vars.merge(load_tvar_files(var_files)?);
     fg_lane::check(&resolved, strict).map_err(format_diags)
 }
 
@@ -53,15 +61,36 @@ pub fn check_str(src: &str, base_dir: &Path, strict: bool) -> Result<CheckReport
 
 /// Load, check, and lower a `.lane` project file into `Lowered`.
 pub fn lower_file(path: &Path, strict: bool) -> Result<(CheckReport, Lowered)> {
-    let resolved = fg_lane::load_project(path).map_err(|e| Error::Invalid(e.to_string()))?;
+    lower_file_with_vars(path, strict, &[])
+}
+
+/// Load, check, and lower a `.lane` project file with additional `.tvar` files into `Lowered`.
+pub fn lower_file_with_vars(
+    path: &Path,
+    strict: bool,
+    var_files: &[PathBuf],
+) -> Result<(CheckReport, Lowered)> {
+    let mut resolved = fg_lane::load_project(path).map_err(|e| Error::Invalid(e.to_string()))?;
+    let extra = load_tvar_files(var_files)?;
+    resolved.vars.merge(extra.clone());
     let report = fg_lane::check(&resolved, strict).map_err(format_diags)?;
-    let lowered = fg_lane::lower(&resolved, &report);
+    let lowered = fg_lane::lower_with_vars(&resolved, &report, &extra);
     Ok((report, lowered))
 }
 
 /// Compute a static cache-hit / stale / new plan against the store's `fg.ops` and `fg.recipes`.
 pub async fn plan_file(client: &Client, path: &Path, target: Option<&str>) -> Result<PlanReport> {
-    let (_, lowered) = lower_file(path, false)?;
+    plan_file_with_vars(client, path, target, &[]).await
+}
+
+/// Compute a static cache-hit / stale / new plan with additional `.tvar` files.
+pub async fn plan_file_with_vars(
+    client: &Client,
+    path: &Path,
+    target: Option<&str>,
+    var_files: &[PathBuf],
+) -> Result<PlanReport> {
+    let (_, lowered) = lower_file_with_vars(path, false, var_files)?;
     let ops_batches = client.sql("SELECT name, op_key FROM fg.ops WHERE current = true").await?;
     let rec_batches =
         client.sql("SELECT table_name, column, op_key FROM fg.recipes WHERE current = true").await?;
@@ -100,13 +129,13 @@ pub async fn run_file(client: &Client, path: &Path, opts: LaneRunOpts) -> Result
     if opts.scratch {
         return run_scratch(path, opts).await;
     }
-    let (_, lowered) = lower_file(path, false)?;
+    let (_, lowered) = lower_file_with_vars(path, false, &opts.var_files)?;
     run_lowered(client, &lowered, &opts).await
 }
 
 /// Execute a `.lane` file inside a fresh temporary scratch store and wait for completion.
 pub async fn run_scratch(path: &Path, opts: LaneRunOpts) -> Result<JobId> {
-    let (_, lowered) = lower_file(path, false)?;
+    let (_, lowered) = lower_file_with_vars(path, false, &opts.var_files)?;
     let (_tmp, scratch) = open_scratch(lowered.project.as_deref()).await?;
     let job = run_lowered(&scratch, &lowered, &opts).await?;
     scratch.wait(&job).await?;
@@ -192,79 +221,8 @@ pub async fn trace_row(client: &Client, table: &str, row_id: &str) -> Result<Val
     Ok(json!({ "table": table, "id": row_id, "row": row, "errors": errors, "logs": logs }))
 }
 
-/// Convert JSON text (object, array of objects, or JSON lines) into an Arrow `RecordBatch`.
-pub fn json_to_batch(input: &str) -> Result<RecordBatch> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err(Error::Invalid("JSON input is empty".into()));
-    }
-    let values: Vec<Value> = match serde_json::from_str::<Value>(trimmed) {
-        Ok(Value::Array(arr)) => arr,
-        Ok(v @ Value::Object(_)) => vec![v],
-        _ => trimmed
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(l).map_err(|e| Error::Invalid(format!("JSON line: {e}"))))
-            .collect::<Result<Vec<Value>>>()?,
-    };
-    json_values_to_batch(&values)
-}
-
-/// Convert a non-empty slice of JSON values into an Arrow `RecordBatch`.
-/// Primitive values are wrapped as `{"value": v}` (matching `.lane` literal root tables).
-pub fn json_values_to_batch(values: &[Value]) -> Result<RecordBatch> {
-    if values.is_empty() {
-        return Err(Error::Invalid("JSON input has no rows".into()));
-    }
-    let mut ndjson = Vec::new();
-    for v in values {
-        let obj = match v {
-            Value::Object(_) => v.clone(),
-            other => Value::Object(Map::from_iter([("value".into(), other.clone())])),
-        };
-        serde_json::to_writer(&mut ndjson, &obj).map_err(|e| Error::Failed(format!("json encode: {e}")))?;
-        ndjson.push(b'\n');
-    }
-    let (schema, _) = arrow_json::reader::infer_json_schema_from_seekable(Cursor::new(&ndjson), None)
-        .map_err(|e| Error::Invalid(format!("infer JSON schema: {e}")))?;
-    let schema: SchemaRef = Arc::new(schema);
-    let reader = arrow_json::ReaderBuilder::new(schema.clone())
-        .build(Cursor::new(&ndjson))
-        .map_err(|e| Error::Invalid(format!("read JSON batch: {e}")))?;
-    let batches: Vec<RecordBatch> = reader
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| Error::Invalid(format!("decode JSON batch: {e}")))?;
-    arrow_select::concat::concat_batches(&schema, &batches).map_err(Into::into)
-}
-
-/// Convert Arrow `RecordBatch`es into JSON objects (preserving explicit nulls).
-pub fn batches_to_json(batches: &[RecordBatch]) -> Result<Vec<Value>> {
-    let mut buf = Vec::new();
-    let mut writer = arrow_json::WriterBuilder::new()
-        .with_explicit_nulls(true)
-        .build::<_, arrow_json::writer::LineDelimited>(&mut buf);
-    for b in batches {
-        writer.write(b)?;
-    }
-    writer.finish()?;
-    let text = String::from_utf8(buf).map_err(|e| Error::Failed(format!("json utf8: {e}")))?;
-    text.lines()
-        .filter(|l| !l.is_empty())
-        .map(|l| serde_json::from_str(l).map_err(|e| Error::Failed(format!("json decode: {e}"))))
-        .collect()
-}
-
 async fn run_lowered(client: &Client, lowered: &Lowered, opts: &LaneRunOpts) -> Result<JobId> {
-    for tinit in &lowered.tables {
-        let mut topts = tinit.options.clone();
-        topts.create_only = !opts.replace.iter().any(|t| t == &tinit.name);
-        if tinit.literal_rows.is_empty() {
-            client.rpc(Rpc::Declare { table: tinit.name.clone(), options: topts }, vec![]).await?;
-        } else {
-            let batch = json_values_to_batch(&tinit.literal_rows)?;
-            client.rpc(Rpc::Define { table: tinit.name.clone(), options: topts }, vec![batch]).await?;
-        }
-    }
+    seed_tables(client, lowered, &opts.replace).await?;
     let ir_bytes = lowered.graph.encode();
     for (name, node) in &lowered.graph.nodes {
         if let (Name::Writer { table, source }, Node::Writer { column, .. }) = (name, node) {
@@ -277,6 +235,7 @@ async fn run_lowered(client: &Client, lowered: &Lowered, opts: &LaneRunOpts) -> 
             };
             client.rpc(rpc, vec![]).await?;
         } else if let (Name::View(v), Node::View { sql, params }) = (name, node)
+            && !v.starts_with('_')
             && !lowered.graph.targets.contains(&Target::Table(v.clone()))
         {
             let rpc = Rpc::DefineView {
@@ -338,7 +297,7 @@ async fn seed_scratch_roots(
     ids: &[String],
 ) -> Result<()> {
     for tinit in &lowered.tables {
-        if !tinit.literal_rows.is_empty() {
+        if !tinit.literal_rows.is_empty() || lowered.seeds.contains_key(&tinit.name) {
             continue;
         }
         let q = quote_ident(&tinit.name);

@@ -31,8 +31,11 @@ pub struct File {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Item {
     Project { name: String, args: Vec<Arg>, span: Span },
+    Vars { path: String, span: Span },
     PyImport { source: String, items: Vec<PyImportItem>, span: Span },
     ModImport { path: String, glob: bool, alias: Option<String>, span: Span },
+    OpDecl { name: String, value: Expr, span: Span },
+    ActorDecl { name: String, value: Expr, span: Span },
     Let { pat: Pattern, tier: Tier, value: Expr, span: Span },
     Fn { name: String, params: Vec<String>, body: Vec<Item>, ret: Option<Expr>, span: Span },
     Tune { targets: Vec<Expr>, args: Vec<Arg>, span: Span },
@@ -45,8 +48,11 @@ impl Item {
     pub fn span(&self) -> Span {
         match self {
             Self::Project { span, .. }
+            | Self::Vars { span, .. }
             | Self::PyImport { span, .. }
             | Self::ModImport { span, .. }
+            | Self::OpDecl { span, .. }
+            | Self::ActorDecl { span, .. }
             | Self::Let { span, .. }
             | Self::Fn { span, .. }
             | Self::Tune { span, .. }
@@ -203,6 +209,7 @@ pub struct TableBlock {
     pub sources: Vec<FromSource>,
     pub fields: Vec<SchemaField>,
     pub columns: Vec<ColDef>,
+    pub inline_rows: Vec<Expr>,
 }
 
 /// Expression node.
@@ -219,6 +226,7 @@ pub enum Expr {
     Sql { params: Vec<Arg>, parts: Vec<SqlPart>, span: Span },
     TableBlock(TableBlock, Span),
     List(Vec<Expr>, Span),
+    Spread(Box<Expr>, Span),
     Tuple(Vec<Expr>, Span),
     Record(Vec<(String, Expr)>, Span),
     Lit(Lit, Span),
@@ -239,10 +247,102 @@ impl Expr {
             | Self::Sql { span: s, .. }
             | Self::TableBlock(_, s)
             | Self::List(_, s)
+            | Self::Spread(_, s)
             | Self::Tuple(_, s)
             | Self::Record(_, s)
             | Self::Lit(_, s)
             | Self::BinOp { span: s, .. } => *s,
         }
+    }
+}
+
+pub(crate) fn rename_item(item: Item, subst: &std::collections::HashMap<String, Expr>) -> Item {
+    let ren = |n: String| match subst.get(&n) {
+        Some(Expr::Ident(nn, _)) => nn.clone(),
+        _ => n,
+    };
+    match item {
+        Item::Let { pat, tier, value, span } => {
+            Item::Let { pat: rename_pat(pat, subst), tier, value: subst_expr(value, subst), span }
+        }
+        Item::OpDecl { name, value, span } => {
+            Item::OpDecl { name: ren(name), value: subst_expr(value, subst), span }
+        }
+        Item::ActorDecl { name, value, span } => {
+            Item::ActorDecl { name: ren(name), value: subst_expr(value, subst), span }
+        }
+        other => other,
+    }
+}
+
+pub(crate) fn rename_pat(pat: Pattern, subst: &std::collections::HashMap<String, Expr>) -> Pattern {
+    let ren = |n: String| match subst.get(&n) {
+        Some(Expr::Ident(nn, _)) => nn.clone(),
+        _ => n,
+    };
+    match pat {
+        Pattern::Ident(n, s) => Pattern::Ident(ren(n), s),
+        Pattern::Typed { name, ty, span } => Pattern::Typed { name: ren(name), ty, span },
+        Pattern::Tuple(ps, s) => Pattern::Tuple(ps.into_iter().map(|p| rename_pat(p, subst)).collect(), s),
+    }
+}
+
+pub(crate) fn subst_expr(expr: Expr, s: &std::collections::HashMap<String, Expr>) -> Expr {
+    let f = |e: Expr| subst_expr(e, s);
+    let fa = |args: Vec<Arg>| {
+        args.into_iter().map(|a| Arg { name: a.name, value: f(a.value), span: a.span }).collect()
+    };
+    match expr {
+        Expr::Ident(ref n, _) if s.contains_key(n) => s[n].clone(),
+        Expr::Field { base, field, span } => Expr::Field { base: Box::new(f(*base)), field, span },
+        Expr::Index { base, index, span } => {
+            Expr::Index { base: Box::new(f(*base)), index: Box::new(f(*index)), span }
+        }
+        Expr::VersionAt { base, tag, span } => Expr::VersionAt { base: Box::new(f(*base)), tag, span },
+        Expr::Call { callee, args, span } => {
+            Expr::Call { callee: Box::new(f(*callee)), args: fa(args), span }
+        }
+        Expr::Stream { target, args, span } => {
+            Expr::Stream { target: Box::new(f(*target)), args: fa(args), span }
+        }
+        Expr::Actor { callee, args, span } => {
+            Expr::Actor { callee: Box::new(f(*callee)), args: fa(args), span }
+        }
+        Expr::Sql { params, parts, span } => Expr::Sql {
+            params: fa(params),
+            parts: parts
+                .into_iter()
+                .map(|p| match p {
+                    SqlPart::Text(t) => SqlPart::Text(t),
+                    SqlPart::Interp(e) => SqlPart::Interp(f(e)),
+                })
+                .collect(),
+            span,
+        },
+        Expr::TableBlock(tb, span) => Expr::TableBlock(
+            TableBlock {
+                sources: tb
+                    .sources
+                    .into_iter()
+                    .map(|src| FromSource { key: src.key.map(f), expr: f(src.expr), span: src.span })
+                    .collect(),
+                fields: tb.fields,
+                columns: tb
+                    .columns
+                    .into_iter()
+                    .map(|c| ColDef { pat: c.pat, tier: c.tier, value: f(c.value), span: c.span })
+                    .collect(),
+                inline_rows: tb.inline_rows.into_iter().map(f).collect(),
+            },
+            span,
+        ),
+        Expr::Spread(inner, sp) => Expr::Spread(Box::new(f(*inner)), sp),
+        Expr::List(xs, sp) => Expr::List(xs.into_iter().map(f).collect(), sp),
+        Expr::Tuple(xs, sp) => Expr::Tuple(xs.into_iter().map(f).collect(), sp),
+        Expr::Record(xs, sp) => Expr::Record(xs.into_iter().map(|(k, v)| (k, f(v))).collect(), sp),
+        Expr::BinOp { op, lhs, rhs, span } => {
+            Expr::BinOp { op, lhs: Box::new(f(*lhs)), rhs: Box::new(f(*rhs)), span }
+        }
+        other => other,
     }
 }

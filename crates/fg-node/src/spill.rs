@@ -355,10 +355,10 @@ fn key_at(column: &dyn Array, i: usize) -> Result<Key> {
 }
 
 pub(crate) fn by_name(schema: &SchemaRef, rows: &RecordBatch) -> Result<RecordBatch> {
-    let column = |f: &arrow_schema::FieldRef| {
-        let c =
-            rows.column_by_name(f.name()).ok_or_else(|| df("rows of another schema in a join's state"))?;
-        Ok(datafusion::arrow::compute::cast(c, f.data_type())?)
+    let column = |f: &arrow_schema::FieldRef| match rows.column_by_name(f.name()) {
+        Some(c) => fg_store::schema::cast(f.name(), c, f.data_type()),
+        None if f.is_nullable() => Ok(arrow_array::new_null_array(f.data_type(), rows.num_rows())),
+        None => Err(df("rows of another schema in a join's state")),
     };
     let columns = schema.fields().iter().map(column).collect::<Result<Vec<_>>>()?;
     Ok(RecordBatch::try_new(schema.clone(), columns)?)

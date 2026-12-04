@@ -36,30 +36,32 @@ function resolveTlaneFile(baseDir, rawPath) {
   if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
     return candidate;
   }
-  if (!candidate.endsWith(".tlane")) {
-    const withExt = candidate + ".tlane";
-    if (fs.existsSync(withExt) && fs.statSync(withExt).isFile()) {
-      return withExt;
+  for (const ext of [".tlane", ".lane", ".trun", ".tvar"]) {
+    if (!candidate.endsWith(ext)) {
+      const withExt = candidate + ext;
+      if (fs.existsSync(withExt) && fs.statSync(withExt).isFile()) {
+        return withExt;
+      }
     }
   }
   return null;
 }
 
 /**
- * Extract relative `.tlane` imports (single-file and `dir/* [as alias]` globs)
- * from a document, skipping commented-out lines via `masked`.
+ * Extract relative `.tlane` / `.trun` / `.tvar` imports (`import`, `from`, `vars`,
+ * including `dir/* [as alias]` globs), skipping commented-out lines via `masked`.
  */
 function extractModuleImports(rawText, masked, baseDir) {
   const results = [];
   const mask = masked || rawText;
   const re =
-    /(?:^|\n)[ \t]*(?:import|from)\s+(["']?)(\.\.?\/[^\s"'(;]+)\1(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?/g;
+    /(?:^|\n)[ \t]*(import|from|vars)\s+(["']?)(\.\.?\/[^\s"'(;]+)\2(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?/g;
   let m;
   while ((m = re.exec(rawText)) !== null) {
-    const rawPath = m[2];
+    const rawPath = m[3];
     const pathStart = m.index + m[0].lastIndexOf(rawPath);
     if (mask[pathStart] === " ") continue;
-    const alias = m[3] || null;
+    const alias = m[4] || null;
 
     if (/\/\*(\.tlane)?$/.test(rawPath)) {
       const dirRel = rawPath.replace(/\/\*(\.tlane)?$/, "");

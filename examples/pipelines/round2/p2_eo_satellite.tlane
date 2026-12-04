@@ -18,14 +18,8 @@ from python("./p2_eo_satellite.py") import (
     region_risk_summary_reduce as region_risk_summary,
 )
 
-let calibrate_radiance = RadiometricCalibrator(gain = 1.02, offset = -0.01)
-
-# Co-located raster analysis graph group
-fn spectral_analysis_graph(cal_col, zenith_col) {
-    let cl = cloud_mask(cal_col)
-    let sp = spectral_indices(cal_col, cl)
-    return thermal_anomaly(sp, zenith_col)
-}
+op calibrate_radiance = RadiometricCalibrator(gain = 1.02, offset = -0.01)
+op anomaly_detector = AnomalyDetector(baseline = baseline_val)
 
 # ── Root editable tables ──────────────────────────────────────────────────────
 
@@ -40,13 +34,14 @@ let scenes $= {
     tile_blob: bytes
 
     cal $= calibrate_radiance(scenes.tile_blob, scenes.corrupted, scenes.sensor)
-    analysis $= spectral_analysis_graph(scenes.cal, scenes.solar_zenith)
+    cloud = cloud_mask(scenes.cal)
+    spectral = spectral_indices(scenes.cal, scenes.cloud)
+    analysis $= thermal_anomaly(scenes.spectral, scenes.solar_zenith)
     dem $= elevation_fetch(scenes._id, scenes.region)
     anomaly $= anomaly_detector(scenes.region, scenes.analysis, scenes.dem)
 }
 
-let baseline_val $= regional_baseline(stream(scenes))
-let anomaly_detector = AnomalyDetector(baseline = baseline_val)
+let baseline_val $= regional_baseline(stream(scenes.region), stream(scenes.analysis))
 
 let weather_stations $= {
     id: str
@@ -117,16 +112,13 @@ let risk_summary_val $= region_risk_summary(stream(hotspot_patches))
 # ── Resumable partitioned stream with typed output projection ─────────────────
 
 let change_stream = temporal_change_tracker(
-    stream(scenes),
+    stream(scenes, by = "region"),
     "crash_once.flag",
     "REG_3",
-    by = "region",
     resume = "state",
 )
 
-let change_alerts $= {
-    from change_stream[ChangeAlert]
-}
+let change_alerts $= change_stream[ChangeAlert]
 
 # ── Downstream stored & unstored SQL views ────────────────────────────────────
 
@@ -156,43 +148,3 @@ let parcel_scene_matches = sql`
     JOIN ${parcels} pa ON e.region = pa.region
     WHERE e.day = 39
 `
-
-# ── Placement, tuning, and run targets ────────────────────────────────────────
-
-tune calibrate_radiance(batch = Batch(max_items = 16), retries = 2)
-tune cloud_mask(batch = Batch(max_items = 32))
-tune spectral_indices(batch = Batch(max_items = 32))
-tune thermal_anomaly(batch = Batch(max_items = 32))
-tune elevation_fetch(concurrency = 12)
-tune anomaly_detector(batch = Batch(max_items = 32))
-tune weather_fire_index(batch = Batch(max_items = 16))
-tune parcel_vulnerability(batch = Batch(max_items = 64))
-tune patch_severity(batch = Batch(max_items = 128))
-tune temporal_change_tracker(retries = 3)
-
-worker raster_workers(
-    ops = [
-        calibrate_radiance,
-        cloud_mask,
-        spectral_indices,
-        thermal_anomaly,
-        weather_fire_index,
-        parcel_vulnerability,
-        extract_hotspot_patches,
-        patch_severity,
-    ],
-    cpu = 1,
-    memory = 512MB,
-    count = 2,
-)
-worker stream_baseline(ops = [regional_baseline], cpu = 0.5, memory = 256MB, count = 1)
-worker stream_tracker(ops = [temporal_change_tracker], cpu = 0.5, memory = 256MB, count = 1)
-worker stream_risk(ops = [region_risk_summary], cpu = 0.5, memory = 256MB, count = 1)
-worker dem_io(ops = [elevation_fetch], cpu = 0.5, memory = 256MB, count = 1)
-worker anomaly_pool(ops = [anomaly_detector], cpu = 0.5, memory = 256MB, count = 1)
-
-run p2_phase1_batch_split(scenes.cal, scenes.dem, weather_stations, parcels)
-run p2_phase2_graph(scenes.analysis)
-run p2_phase2_baseline(baseline_val)
-run p2_phase2_enriched(scenes.anomaly, enriched_scenes)
-run p2_phase2_full(hotspot_patches, risk_summary_val, change_alerts, wildfire_watch_list)

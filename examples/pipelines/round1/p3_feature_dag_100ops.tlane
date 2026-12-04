@@ -144,12 +144,11 @@ let orders $= {
 let l05_val $= l05_portfolio_value(stream(orders))
 
 let alerts $= {
-    from l06_high_risk_alerts(
+    from[key = "id"] l06_high_risk_alerts(
         orders.id,
         orders.merchant,
         orders.l03,
         orders.l01,
-        key = "id",
     )
 }
 
@@ -168,45 +167,3 @@ let v_flagged_orders $= sql`
     FROM ${orders}
     WHERE l03 IN ('block', 'review')
 `
-
-// Tuning & execution (all batched ops use Batch(max_items = 64); f10/f11 are async concurrency = 16)
-tune f10_asn_reputation(concurrency = 16, retries = 2)
-tune f11_proxy_signal(concurrency = 16)
-tune f01_usd_amount(batch = Batch(max_items = 64))
-tune f02_log_amount(batch = Batch(max_items = 64))
-tune f08_country_risk_wt(batch = Batch(max_items = 64))
-tune f09_tz_offset_delta(batch = Batch(max_items = 64))
-tune f12_geo_hash_vec(batch = Batch(max_items = 64))
-tune f13_ua_family(batch = Batch(max_items = 64))
-tune f18_device_embed_vec(batch = Batch(max_items = 64))
-tune f20_avs_cvv_matrix(batch = Batch(max_items = 64))
-tune f24_pay_history_profile(batch = Batch(max_items = 64))
-tune m01_usd_z(batch = Batch(max_items = 64))
-tune m08_mon_composite(batch = Batch(max_items = 64))
-tune m09_ip_ctry(batch = Batch(max_items = 64))
-tune m10_asn_clean(batch = Batch(max_items = 64))
-tune m11_proxy_tz(batch = Batch(max_items = 64))
-tune m12_geo_vec_l1(batch = Batch(max_items = 64))
-tune m15_geo_composite(batch = Batch(max_items = 64))
-tune m23_dev_composite(batch = Batch(max_items = 64))
-tune m24_device_pack(batch = Batch(max_items = 64))
-tune m31_pay_composite(batch = Batch(max_items = 64))
-tune x01_mon_dev(batch = Batch(max_items = 64))
-tune x02_mon_pay(batch = Batch(max_items = 64))
-tune x05_mon_geo(batch = Batch(max_items = 64))
-tune x06_geo_dev(batch = Batch(max_items = 64))
-tune x17_quad_a(batch = Batch(max_items = 64))
-tune x19_quad_c(batch = Batch(max_items = 64))
-tune x23_quad_g(batch = Batch(max_items = 64))
-tune x24_full_feature_pack(batch = Batch(max_items = 64))
-tune r01_high_ticket_dev(batch = Batch(max_items = 64))
-tune r05_geo_anomaly(batch = Batch(max_items = 64))
-tune r08_crypto_burst(batch = Batch(max_items = 64))
-tune r09_policy_mon(batch = Batch(max_items = 64))
-tune r16_policy_pack_check(batch = Batch(max_items = 64))
-tune l01_ensemble_score(batch = Batch(max_items = 64))
-tune l02_policy_score(batch = Batch(max_items = 64))
-tune l03_final_decision(batch = Batch(max_items = 64))
-tune l04_audit_reason_blob(batch = Batch(max_items = 64))
-
-run cold_102ops(orders, alerts, v_decision_rollup, v_flagged_orders, l05_val)

@@ -11,7 +11,7 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
 # ── Pure-Python Ops ─────────────────────────────────────────────────────────────
@@ -107,16 +107,16 @@ def main() -> None:
         p = fg.project("p1_sql_clearing", store=os.path.join(tmp, "store"))
         p.append("trades", make_initial_trades())
 
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         print(f"[plan] {pln}")
 
-        job1 = p.run_lane(TLANE_PATH, target="wave1_all").wait(60)
+        job1 = p.run_lane(TRUN_PATH, target="wave1_all").wait(60)
         assert job1.status == "succeeded", (
             f"wave1_all failed: {job1.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )
-        job2 = p.run_lane(TLANE_PATH, target="wave1_self_join").wait(60)
+        job2 = p.run_lane(TRUN_PATH, target="wave1_self_join").wait(60)
         assert job2.status == "succeeded", (
             f"wave1_self_join failed: {job2.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )

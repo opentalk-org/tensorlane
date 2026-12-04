@@ -1,8 +1,10 @@
 //! Module loader and glob/`fn`/SQL expander for `.lane` v1 projects.
 
-use crate::ast::{Arg, ColDef, Expr, File, FromSource, Item, Pattern, SqlPart, TableBlock, Tier};
+use crate::ast::{Expr, File, FromSource, Item, Pattern, SqlPart, TableBlock, Tier, rename_item, subst_expr};
+use crate::check::Diag;
 use crate::dag::build_dag;
 use crate::parser::{ParseError, parse};
+use crate::tvar::{TvarBindings, check_ext_items, load_tvar_file};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -22,28 +24,37 @@ pub enum Error {
     Cycle(Vec<String>),
 }
 
-/// Fully resolved `.lane` project: flattened items, column-level DAG, and topological order.
+/// Fully resolved `.tlane`/`.trun` project: flattened items, `.tvar` bindings, column-level DAG, and order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resolved {
     pub entry: PathBuf,
     pub files: Vec<PathBuf>,
     pub items: Vec<Item>,
+    pub vars: TvarBindings,
+    pub diags: Vec<Diag>,
     pub deps: BTreeMap<String, BTreeSet<String>>,
     pub order: Vec<String>,
 }
 
-/// Load a `.lane` entry file, resolve all module/glob imports, expand `fn` calls and SQL
-/// snippets, and validate the column-level DAG.
+/// Load a `.tlane`/`.trun`/`.lane` entry file, resolve all imports & `.tvar` files, expand `fn`/SQL,
+/// and validate the column-level DAG.
 pub fn load_project(entry: &Path) -> Result<Resolved, Error> {
     let mut loader = Loader::default();
     let canon = canonical(entry)?;
     let items = loader.load_file(&canon, None)?;
-    resolve_items(canon, loader.files, items, &loader.globs)
+    resolve_items(canon, loader.files, items, loader.vars, loader.diags, &loader.globs)
 }
 
-/// Resolve an already-parsed single `.lane` file (no filesystem imports).
+/// Resolve an already-parsed single `.tlane`/`.lane` file (no filesystem imports).
 pub fn resolve_file(file: File) -> Result<Resolved, Error> {
-    resolve_items(PathBuf::new(), Vec::new(), file.items, &HashMap::new())
+    resolve_items(
+        PathBuf::new(),
+        Vec::new(),
+        file.items,
+        TvarBindings::default(),
+        Vec::new(),
+        &HashMap::new(),
+    )
 }
 
 #[derive(Default)]
@@ -52,6 +63,8 @@ struct Loader {
     loaded: HashSet<PathBuf>,
     visiting: Vec<PathBuf>,
     globs: HashMap<String, Vec<String>>,
+    vars: TvarBindings,
+    diags: Vec<Diag>,
 }
 
 impl Loader {
@@ -71,46 +84,60 @@ impl Loader {
         let src =
             std::fs::read_to_string(path).map_err(|source| Error::Io { path: path.to_path_buf(), source })?;
         let parsed = parse(&src).map_err(|source| Error::Parse { path: path.to_path_buf(), source })?;
+        check_ext_items(path, &parsed.items, &mut self.diags);
+        let is_tlane = path.extension().and_then(|s| s.to_str()) == Some("tlane");
 
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let (mut out, mut local_items) = (Vec::new(), Vec::new());
         for item in parsed.items {
-            if let Item::ModImport { path: rel, glob, alias, .. } = item {
-                if glob {
-                    let dir = base_dir.join(&rel);
-                    let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
-                        .map_err(|source| Error::Io { path: dir.clone(), source })?
-                        .filter_map(|e| e.ok().map(|e| e.path()))
-                        .filter(|p| matches!(p.extension().and_then(|s| s.to_str()), Some("tlane" | "lane")))
-                        .collect();
-                    entries.sort();
-                    let alias_name = alias.unwrap_or_else(|| {
-                        dir.file_name().and_then(|s| s.to_str()).unwrap_or("mod").to_string()
-                    });
-                    let mut stems = Vec::new();
-                    for ep in entries {
-                        let stem = ep.file_stem().and_then(|s| s.to_str()).unwrap_or("item");
-                        let mod_prefix = format!("{alias_name}.{stem}");
-                        stems.push(mod_prefix.clone());
-                        let canon = canonical(&ep)?;
-                        out.extend(self.load_file(&canon, Some(&mod_prefix))?);
-                    }
-                    self.globs.insert(alias_name, stems);
-                } else {
-                    let target = resolve_mod_path(base_dir, &rel)?;
-                    let canon = canonical(&target)?;
-                    out.extend(self.load_file(&canon, alias.as_deref())?);
-                }
-            } else if let Item::PyImport { mut source, items, span } = item {
-                if source.starts_with('.') {
-                    let joined = base_dir.join(&source);
-                    if let Ok(canon) = std::fs::canonicalize(&joined) {
-                        source = canon.display().to_string();
+            match item {
+                Item::Vars { path: rel, .. } => {
+                    if !is_tlane {
+                        let target = resolve_mod_path(base_dir, &rel)?;
+                        let canon = canonical(&target)?;
+                        self.files.push(canon.clone());
+                        self.vars.merge(load_tvar_file(&canon)?);
                     }
                 }
-                local_items.push(Item::PyImport { source, items, span });
-            } else {
-                local_items.push(item);
+                Item::ModImport { path: rel, glob, alias, .. } => {
+                    if glob {
+                        let dir = base_dir.join(&rel);
+                        let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+                            .map_err(|source| Error::Io { path: dir.clone(), source })?
+                            .filter_map(|e| e.ok().map(|e| e.path()))
+                            .filter(|p| {
+                                matches!(p.extension().and_then(|s| s.to_str()), Some("tlane" | "lane"))
+                            })
+                            .collect();
+                        entries.sort();
+                        let alias_name = alias.unwrap_or_else(|| {
+                            dir.file_name().and_then(|s| s.to_str()).unwrap_or("mod").to_string()
+                        });
+                        let mut stems = Vec::new();
+                        for ep in entries {
+                            let stem = ep.file_stem().and_then(|s| s.to_str()).unwrap_or("item");
+                            let mod_prefix = format!("{alias_name}.{stem}");
+                            stems.push(mod_prefix.clone());
+                            let canon = canonical(&ep)?;
+                            out.extend(self.load_file(&canon, Some(&mod_prefix))?);
+                        }
+                        self.globs.insert(alias_name, stems);
+                    } else {
+                        let target = resolve_mod_path(base_dir, &rel)?;
+                        let canon = canonical(&target)?;
+                        out.extend(self.load_file(&canon, alias.as_deref())?);
+                    }
+                }
+                Item::PyImport { mut source, items, span } => {
+                    if source.starts_with('.') {
+                        let joined = base_dir.join(&source);
+                        if let Ok(canon) = std::fs::canonicalize(&joined) {
+                            source = canon.display().to_string();
+                        }
+                    }
+                    local_items.push(Item::PyImport { source, items, span });
+                }
+                other => local_items.push(other),
             }
         }
         self.visiting.pop();
@@ -130,7 +157,13 @@ fn canonical(path: &Path) -> Result<PathBuf, Error> {
 }
 
 fn resolve_mod_path(base: &Path, rel: &str) -> Result<PathBuf, Error> {
-    for p in [base.join(rel), base.join(format!("{rel}.tlane")), base.join(format!("{rel}.lane"))] {
+    for p in [
+        base.join(rel),
+        base.join(format!("{rel}.tlane")),
+        base.join(format!("{rel}.trun")),
+        base.join(format!("{rel}.tvar")),
+        base.join(format!("{rel}.lane")),
+    ] {
         if p.is_file() {
             return Ok(p);
         }
@@ -144,10 +177,16 @@ fn resolve_mod_path(base: &Path, rel: &str) -> Result<PathBuf, Error> {
 fn collect_top_renames(items: &[Item], pfx: &str) -> HashMap<String, Expr> {
     let mut map = HashMap::new();
     for item in items {
-        if let Item::Let { pat, span, .. } = item {
-            for name in pat.bound_names() {
-                map.insert(name.to_string(), Expr::Ident(format!("{pfx}.{name}"), *span));
+        match item {
+            Item::Let { pat, span, .. } => {
+                for name in pat.bound_names() {
+                    map.insert(name.to_string(), Expr::Ident(format!("{pfx}.{name}"), *span));
+                }
             }
+            Item::OpDecl { name, span, .. } | Item::ActorDecl { name, span, .. } => {
+                map.insert(name.clone(), Expr::Ident(format!("{pfx}.{name}"), *span));
+            }
+            _ => {}
         }
     }
     map
@@ -159,6 +198,8 @@ fn resolve_items(
     entry: PathBuf,
     files: Vec<PathBuf>,
     raw_items: Vec<Item>,
+    vars: TvarBindings,
+    diags: Vec<Diag>,
     globs: &HashMap<String, Vec<String>>,
 ) -> Result<Resolved, Error> {
     let mut fns: HashMap<String, FnDef> = HashMap::new();
@@ -166,7 +207,7 @@ fn resolve_items(
     let mut expanded = Vec::new();
 
     for item in raw_items {
-        let item = expand_globs_in_item(item, globs);
+        let item = expand_globs_in_item(normalize_shorthand(item), globs);
         match item {
             Item::Fn { name, params, body, ret, .. } => {
                 fns.insert(name, (params, body, ret));
@@ -228,7 +269,36 @@ fn resolve_items(
     }
 
     let (deps, order) = build_dag(&expanded)?;
-    Ok(Resolved { entry, files, items: expanded, deps, order })
+    Ok(Resolved { entry, files, items: expanded, vars, diags, deps, order })
+}
+
+fn normalize_shorthand(item: Item) -> Item {
+    let Item::Let { pat, tier, value, span } = item else { return item };
+    let val = match value {
+        Expr::Index { base, index, span: s } => {
+            let src = FromSource { key: None, expr: Expr::Index { base, index, span: s }, span: s };
+            Expr::TableBlock(
+                TableBlock { sources: vec![src], fields: vec![], columns: vec![], inline_rows: vec![] },
+                s,
+            )
+        }
+        Expr::List(items, s) if items.iter().any(|e| matches!(e, Expr::Spread(..))) => {
+            let sources = items
+                .into_iter()
+                .map(|it| match it {
+                    Expr::Spread(inner, sp) => FromSource { key: None, expr: *inner, span: sp },
+                    other => FromSource { key: None, span: other.span(), expr: other },
+                })
+                .collect();
+            Expr::TableBlock(TableBlock { sources, fields: vec![], columns: vec![], inline_rows: vec![] }, s)
+        }
+        Expr::List(items, s) if tier.is_stored() => Expr::TableBlock(
+            TableBlock { sources: vec![], fields: vec![], columns: vec![], inline_rows: items },
+            s,
+        ),
+        other => other,
+    };
+    Item::Let { pat, tier, value: val, span }
 }
 
 fn record_snippet(pat: &Pattern, tier: Tier, val: &Expr, snippets: &mut HashMap<String, Vec<SqlPart>>) {
@@ -289,85 +359,6 @@ fn expand_globs_in_item(item: Item, globs: &HashMap<String, Vec<String>>) -> Ite
     }
     tb.sources = new_sources;
     Item::Let { pat, tier, value: Expr::TableBlock(tb, tspan), span }
-}
-
-fn rename_item(item: Item, subst: &HashMap<String, Expr>) -> Item {
-    match item {
-        Item::Let { pat, tier, value, span } => {
-            Item::Let { pat: rename_pat(pat, subst), tier, value: subst_expr(value, subst), span }
-        }
-        other => other,
-    }
-}
-
-fn rename_pat(pat: Pattern, subst: &HashMap<String, Expr>) -> Pattern {
-    let ren = |n: String| match subst.get(&n) {
-        Some(Expr::Ident(nn, _)) => nn.clone(),
-        _ => n,
-    };
-    match pat {
-        Pattern::Ident(n, s) => Pattern::Ident(ren(n), s),
-        Pattern::Typed { name, ty, span } => Pattern::Typed { name: ren(name), ty, span },
-        Pattern::Tuple(ps, s) => Pattern::Tuple(ps.into_iter().map(|p| rename_pat(p, subst)).collect(), s),
-    }
-}
-
-fn subst_expr(expr: Expr, s: &HashMap<String, Expr>) -> Expr {
-    let f = |e: Expr| subst_expr(e, s);
-    let fa = |args: Vec<Arg>| {
-        args.into_iter().map(|a| Arg { name: a.name, value: f(a.value), span: a.span }).collect()
-    };
-    match expr {
-        Expr::Ident(ref n, _) if s.contains_key(n) => s[n].clone(),
-        Expr::Field { base, field, span } => Expr::Field { base: Box::new(f(*base)), field, span },
-        Expr::Index { base, index, span } => {
-            Expr::Index { base: Box::new(f(*base)), index: Box::new(f(*index)), span }
-        }
-        Expr::VersionAt { base, tag, span } => Expr::VersionAt { base: Box::new(f(*base)), tag, span },
-        Expr::Call { callee, args, span } => {
-            Expr::Call { callee: Box::new(f(*callee)), args: fa(args), span }
-        }
-        Expr::Stream { target, args, span } => {
-            Expr::Stream { target: Box::new(f(*target)), args: fa(args), span }
-        }
-        Expr::Actor { callee, args, span } => {
-            Expr::Actor { callee: Box::new(f(*callee)), args: fa(args), span }
-        }
-        Expr::Sql { params, parts, span } => Expr::Sql {
-            params: fa(params),
-            parts: parts
-                .into_iter()
-                .map(|p| match p {
-                    SqlPart::Text(t) => SqlPart::Text(t),
-                    SqlPart::Interp(e) => SqlPart::Interp(f(e)),
-                })
-                .collect(),
-            span,
-        },
-        Expr::TableBlock(tb, span) => Expr::TableBlock(
-            TableBlock {
-                sources: tb
-                    .sources
-                    .into_iter()
-                    .map(|src| FromSource { key: src.key.map(f), expr: f(src.expr), span: src.span })
-                    .collect(),
-                fields: tb.fields,
-                columns: tb
-                    .columns
-                    .into_iter()
-                    .map(|c| ColDef { pat: c.pat, tier: c.tier, value: f(c.value), span: c.span })
-                    .collect(),
-            },
-            span,
-        ),
-        Expr::List(xs, sp) => Expr::List(xs.into_iter().map(f).collect(), sp),
-        Expr::Tuple(xs, sp) => Expr::Tuple(xs.into_iter().map(f).collect(), sp),
-        Expr::Record(xs, sp) => Expr::Record(xs.into_iter().map(|(k, v)| (k, f(v))).collect(), sp),
-        Expr::BinOp { op, lhs, rhs, span } => {
-            Expr::BinOp { op, lhs: Box::new(f(*lhs)), rhs: Box::new(f(*rhs)), span }
-        }
-        other => other,
-    }
 }
 
 fn inline_sql_in_item(item: Item, snippets: &HashMap<String, Vec<SqlPart>>) -> Item {

@@ -1,8 +1,9 @@
-//! `.lane` v1 lexer, AST, parser, resolver, Python AST inspector, checker, and IR lowerer.
+//! `.tlane`/`.trun`/`.tvar` lexer, AST, parser, resolver, Python AST inspector, checker, and IR lowerer.
 
 pub mod ast;
 pub mod check;
 mod dag;
+mod deploy;
 pub mod lexer;
 pub mod lower;
 pub mod lsp;
@@ -12,6 +13,7 @@ pub mod parser;
 mod plan;
 pub mod pyast;
 pub mod resolve;
+pub mod tvar;
 
 pub use ast::{
     Arg, BinOp, ColDef, Expr, File, FromSource, Item, Lit, Pattern, PyImportItem, SchemaField, Span, SqlPart,
@@ -19,13 +21,16 @@ pub use ast::{
 };
 pub use check::{CheckReport, Diag, OpInfo, TableSchema, check};
 pub use lexer::{LexError, Token, TokenKind, lex};
-pub use lower::{Lowered, PlanEntry, PlanReport, PlanStatus, RunSpec, TableInit, lower, plan_diff};
+pub use lower::{
+    Lowered, PlanEntry, PlanReport, PlanStatus, RunSpec, TableInit, lower, lower_with_vars, plan_diff,
+};
 pub use parser::{ParseError, parse};
 pub use pyast::{
     PyAstError, PyClass, PyField, PyFunc, PyModule, PyParam, PyRecordKind, PySymbol, inspect_file, op_key,
     parse_python, resolve_py_source,
 };
 pub use resolve::{Error, Resolved, load_project, resolve_file};
+pub use tvar::{TableSeed, TvarBindings, load_tvar_file, parse_tvar};
 
 #[cfg(test)]
 #[path = "tests/check_lower.rs"]

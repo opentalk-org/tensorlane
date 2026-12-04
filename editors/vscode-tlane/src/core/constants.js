@@ -13,10 +13,12 @@ const TIER_LABELS = {
 
 const TLANE_KEYWORDS = [
   "project",
+  "vars",
   "from",
   "import",
   "as",
   "let",
+  "op",
   "fn",
   "return",
   "loop",
@@ -35,6 +37,8 @@ const TLANE_BUILTINS = [
   "secret",
   "env",
   "param",
+  "from_jsonl",
+  "from_parquet",
   "Batch",
   "none",
   "true",

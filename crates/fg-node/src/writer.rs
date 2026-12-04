@@ -25,7 +25,7 @@ pub(crate) fn writers(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Writer>> {
         else {
             continue;
         };
-        if ir.run.contains(&Name::Rows(source.clone())) {
+        if source.starts_with('_') && ir.run.contains(&Name::Rows(source.clone())) {
             continue;
         }
         let head = lease.heads.iter().find(|h| &h.0 == source);
@@ -281,6 +281,7 @@ impl Driver for Writer {
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.clear(sink).await?;
+            sink.route(Msg::Mark(fg_model::wire::Mark::End));
             futures::future::join_all(self.stages.iter().map(|c| c.slots.give_back())).await;
             Ok(())
         })

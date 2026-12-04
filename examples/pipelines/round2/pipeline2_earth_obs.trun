@@ -1,0 +1,52 @@
+import ./pipeline2_earth_obs.tlane
+
+project("earth_obs_crop_health")
+
+tune [
+    validate_tile_header,
+    compute_cloud_mask,
+    compute_evi_index,
+    detect_moisture_stress,
+    classify_phenology,
+    estimate_parcel_yield,
+    assess_parcel_risk,
+    generate_crop_alerts,
+    score_alert_urgency,
+    dispatch_alert_payload,
+    build_region_digest,
+    compute_portfolio_kpi,
+](retries = 2)
+
+tune radiometric_calibrate(
+    batch = Batch(max_items = 12, max_cost = 2.5, cost = "tile_mb", wait = 20ms),
+    retries = 2,
+)
+tune compute_ndvi_stats(batch = Batch(max_items = 16, wait = 20ms), retries = 2)
+tune segment_canopy_batch(batch = Batch(max_items = 8, wait = 20ms), retries = 4)
+
+run p2_cold_15ops(
+    parcels.header,
+    parcels.calibrated,
+    parcels.rad,
+    parcels.ndvi_stats,
+    parcels.evi,
+    parcels.moisture,
+    parcels.canopy,
+    parcels.phenology,
+    parcels.yield_est,
+    parcels.risk,
+    alerts.payload,
+    region_digest,
+    regional_yield_view,
+    portfolio_kpi,
+)
+
+run p2_overwrite_yield_v2(
+    parcels.yield_est,
+    parcels.risk,
+    alerts.payload,
+    portfolio_kpi,
+    refresh = [compute_portfolio_kpi],
+)
+
+run p2_overwrite_digest(region_digest)

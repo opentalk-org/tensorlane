@@ -97,13 +97,9 @@ let transcripts $= {
 
 # ── Partitioned & unpartitioned stream tables ─────────────────────────────────
 
-let gene_burden $= {
-    from gene_burden_stream(stream(variants), by = "gene", key = "id")
-}
+let gene_burden $= gene_burden_stream(stream(variants, by = "gene"), key = "id")
 
-let cohort_release $= {
-    from cohort_release_stream(stream(transcripts), key = "id")
-}
+let cohort_release $= cohort_release_stream(stream(transcripts), key = "id")
 
 # ── SQL views (aggregation, window function, unstored slice, pinned time-travel) ──
 
@@ -145,62 +141,3 @@ let pinned_release_delta $= sql`
     FROM ${variants} cur
     LEFT JOIN ${pinned_release_v1} old ON cur._id = old._id
 `
-
-# ── Placement, tuning, and run targets ────────────────────────────────────────
-
-tune qc_sample_metrics(retries = 2)
-tune call_variants(retries = 2)
-tune normalize_allele(retries = 2)
-tune map_gene_locus(retries = 2)
-tune lookup_pop_af(concurrency = 12, retries = 2)
-tune predict_sift_score(batch = Batch(max_items = 32, max_wait_ms = 10), retries = 2)
-tune predict_polyphen_score(batch = Batch(max_items = 32, max_wait_ms = 10), retries = 2)
-tune compute_cadd_score(retries = 2)
-tune annotate_transcripts(retries = 2)
-tune assign_acmg_criteria(retries = 2)
-tune classify_clinical_tier(retries = 2)
-tune format_hgvs_note(retries = 2)
-tune audit_actionability(timeout = 0.40, retries = 2)
-tune gene_burden_stream(retries = 2)
-tune cohort_release_stream(retries = 2)
-
-run p3_limit_10(
-    samples.qc,
-    variants,
-    transcripts,
-    gene_burden,
-    cohort_release,
-    gene_agg_view,
-    limit = 10,
-)
-
-run p3_full_60(
-    samples.qc,
-    variants,
-    transcripts,
-    gene_burden,
-    cohort_release,
-    gene_agg_view,
-)
-
-run p3_ranked_window_view(ranked_variants_view)
-
-run p3_keep_sift_refactor(
-    samples.qc,
-    variants,
-    keep = [predict_sift_score],
-)
-
-run p3_slice_refresh(
-    variants.sift,
-    variants.cadd_score,
-    refresh = { compute_cadd_score = high_cadd_slice },
-)
-
-run p3_whole_refresh(
-    variants.sift,
-    variants.cadd_score,
-    refresh = [compute_cadd_score],
-)
-
-run p3_pinned_delta(pinned_release_v1, pinned_release_delta)

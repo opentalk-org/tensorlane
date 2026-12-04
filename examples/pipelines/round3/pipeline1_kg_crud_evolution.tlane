@@ -1,7 +1,7 @@
 // Pipeline 1: Live Document & Knowledge-Graph Indexer under CRUD Churn & Schema Evolution
 // Source: pipeline1_kg_crud_evolution.py
 // Note: Imperative CRUD phases (append/update/delete-all/re-insert, column rename,
-// del column, redefine compute_fingerprint_v2, p.gc) are runtime operations outside static .lane.
+// del column, redefine compute_fingerprint_v2, p.gc) are runtime operations outside static .tlane.
 
 from python("./pipeline1_kg_crud_evolution.py") import (
   normalize_doc,
@@ -25,15 +25,15 @@ let docs $= {
 }
 
 let chunks $= {
-  from chunk_doc(docs.id, docs.tenant, docs.body, key = none)
+  from[key = none] chunk_doc(docs.id, docs.tenant, docs.body)
 }
 
 let entities $= {
-  from extract_entities(docs.id, docs.tenant, docs.body, docs.score, key = "entity_id")
+  from[key = "entity_id"] extract_entities(docs.id, docs.tenant, docs.body, docs.score)
 }
 
 let kg_edges $= {
-  from build_kg_edges(stream(entities), by = "tenant", key = "edge_id")
+  from[key = "edge_id"] build_kg_edges(stream(entities, by = "tenant"))
 }
 
 let active_entities $= sql`
@@ -64,22 +64,4 @@ let ent_search $= sql`
   FROM ${entities}
 `
 
-let search_index $= {
-  from chunk_search
-  from ent_search
-}
-
-storage docs(index = ["tenant", "category"])
-storage entities(index = ["doc_id", "kind"])
-storage active_entities(index = ["kind"])
-
-run phase_a(
-  docs,
-  chunks,
-  entities,
-  kg_edges,
-  active_entities,
-  chunk_search,
-  ent_search,
-  search_index,
-)
+let search_index $= [...chunk_search, ...ent_search]

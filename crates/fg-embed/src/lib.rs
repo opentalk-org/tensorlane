@@ -2,6 +2,7 @@
 
 mod client;
 pub mod lane;
+mod lane_seed;
 
 pub use arrow_array::RecordBatch;
 pub use client::{Answer, Client, Reopen, dial_cluster, unexpected};

@@ -26,7 +26,6 @@ pub struct PyParam {
     pub annotation: Option<String>,
     pub has_default: bool,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PyFunc {
     pub name: String,
@@ -37,13 +36,11 @@ pub struct PyFunc {
     pub doc: Option<String>,
     pub source: String,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PyField {
     pub name: String,
     pub annotation: String,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PyRecordKind {
     Class,
@@ -51,7 +48,6 @@ pub enum PyRecordKind {
     TypedDict,
     NamedTuple,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PyClass {
     pub name: String,
@@ -85,17 +81,21 @@ impl PySymbol {
     pub fn params(&self) -> &[PyParam] {
         self.as_callable().map_or(&[], |f| f.params.as_slice())
     }
+    pub fn init_params(&self) -> &[PyParam] {
+        match self {
+            Self::Class(c) => c.init.as_ref().map_or(&[], |f| f.params.as_slice()),
+            Self::Func(f) => f.params.as_slice(),
+        }
+    }
     pub fn is_record(&self) -> bool {
         matches!(self, Self::Class(c) if c.kind != PyRecordKind::Class)
     }
 }
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PyModule {
     pub symbols: BTreeMap<String, PySymbol>,
     pub globals: BTreeMap<String, String>,
 }
-
 fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> PyAstError + '_ {
     move |source| PyAstError::Io { path: path.to_path_buf(), source }
 }

@@ -1,10 +1,11 @@
 //! Static cache planner (`plan_diff`) and config/deploy expression evaluators for `.lane`.
 
-use crate::ast::{Arg, Expr, Lit, SqlPart, TypeExpr};
-use fg_logic::ir::{BatchSpec, Exec, GraphSpec, Name, Node, Target};
+use crate::ast::{Arg, Expr, SqlPart, TypeExpr};
+use crate::tvar::{TableSeed, eval_str_with, expr_to_json_with};
+use fg_logic::ir::{GraphSpec, Name, Node, Target};
 use fg_logic::keys;
 use fg_model::ids::Key;
-use fg_model::rpc::{Listing, RunOptions, Slice, SliceRows, TableOptions, WorkerDef};
+use fg_model::rpc::{RunOptions, TableOptions, WorkerDef};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -13,6 +14,7 @@ pub struct TableInit {
     pub name: String,
     pub fields: Vec<(String, String)>,
     pub literal_rows: Vec<serde_json::Value>,
+    pub inline_rows: Vec<serde_json::Value>,
     pub options: TableOptions,
 }
 
@@ -29,6 +31,7 @@ pub struct Lowered {
     pub graph: GraphSpec,
     pub workers: Vec<WorkerDef>,
     pub tables: Vec<TableInit>,
+    pub seeds: BTreeMap<String, TableSeed>,
     pub runs: BTreeMap<String, RunSpec>,
     pub tags: Vec<String>,
 }
@@ -160,61 +163,6 @@ fn select_plan_nodes(lowered: &Lowered, t: &str) -> BTreeSet<Name> {
     all
 }
 
-pub(crate) fn lower_worker(name: &str, args: &[Arg]) -> WorkerDef {
-    let ops = match find_arg(args, "ops").map(|a| &a.value) {
-        Some(Expr::List(xs, _)) => xs
-            .iter()
-            .filter_map(|e| match e {
-                Expr::Ident(n, _) => Some(Listing { op: n.clone(), graph: None }),
-                Expr::Field { base, field, .. } => {
-                    Some(Listing { op: field.clone(), graph: expr_path(base) })
-                }
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    let num = |k| find_arg(args, k).and_then(|a| eval_num(&a.value));
-    WorkerDef {
-        name: name.into(),
-        ops,
-        env: find_arg(args, "env").and_then(|a| eval_str(&a.value)),
-        cpu: num("cpu").unwrap_or(1.0),
-        gpu: num("gpu").unwrap_or(0.0),
-        memory: find_arg(args, "memory").and_then(|a| eval_size(&a.value)).unwrap_or_else(|| "4GB".into()),
-        count: num("count").map_or(1, |n| n as u32),
-        hosts: find_arg(args, "hosts").map(|a| eval_str_list(&a.value)).unwrap_or_default(),
-    }
-}
-
-pub(crate) fn parse_exec(args: &[Arg]) -> Exec {
-    let mut e = Exec::default();
-    let num = |xs: &[Arg], k| find_arg(xs, k).and_then(|a| eval_num(&a.value));
-    if let Some(n) = num(args, "retries") {
-        e.retries = n as u32;
-    }
-    if let Some(n) = num(args, "concurrency") {
-        e.concurrency = n as u32;
-    }
-    if let Some(Expr::Lit(Lit::DurationMs(ms), _)) = find_arg(args, "timeout").map(|a| &a.value) {
-        e.timeout_ms = Some(*ms);
-    }
-    e.profile = find_arg(args, "profile").and_then(|a| eval_str(&a.value));
-    if let Some(Expr::Call { args: ba, .. }) = find_arg(args, "batch").map(|a| &a.value) {
-        let wait = match find_arg(ba, "wait").map(|a| &a.value) {
-            Some(Expr::Lit(Lit::DurationMs(ms), _)) => *ms as u32,
-            _ => 0,
-        };
-        e.batch = Some(BatchSpec {
-            max_items: num(ba, "max_items").map_or(32, |n| n as u32),
-            max_cost: num(ba, "max_cost"),
-            cost: find_arg(ba, "cost").and_then(|x| eval_str(&x.value)),
-            max_wait_ms: wait,
-        });
-    }
-    e
-}
-
 pub(crate) fn find_arg<'a>(args: &'a [Arg], name: &str) -> Option<&'a Arg> {
     args.iter().find(|a| a.name.as_deref() == Some(name))
 }
@@ -232,66 +180,6 @@ pub(crate) fn expr_path(expr: &Expr) -> Option<String> {
         _ => None,
     }
 }
-pub(crate) fn expr_to_json(expr: &Expr) -> serde_json::Value {
-    let (def, env) = unwrap_env(expr);
-    if let Some(v) = env {
-        return serde_json::Value::String(v);
-    }
-    match def {
-        Some(Expr::Lit(Lit::Str(s), _)) => serde_json::Value::String(s.clone()),
-        Some(Expr::Lit(Lit::Int(n), _)) => serde_json::json!(n),
-        Some(Expr::Lit(Lit::Float(f), _)) => serde_json::json!(f),
-        Some(Expr::Lit(Lit::Bool(b), _)) => serde_json::json!(b),
-        Some(Expr::Lit(Lit::DurationMs(ms), _) | Expr::Lit(Lit::SizeBytes(ms), _)) => serde_json::json!(ms),
-        Some(Expr::List(xs, _) | Expr::Tuple(xs, _)) => {
-            serde_json::Value::Array(xs.iter().map(expr_to_json).collect())
-        }
-        Some(Expr::Record(xs, _)) => {
-            serde_json::Value::Object(xs.iter().map(|(k, v)| (k.clone(), expr_to_json(v))).collect())
-        }
-        _ => serde_json::Value::Null,
-    }
-}
-fn unwrap_env(expr: &Expr) -> (Option<&Expr>, Option<String>) {
-    if let Expr::Call { callee, args, .. } = expr
-        && callee_name(callee) == Some("env")
-    {
-        let val = args.first().and_then(|a| eval_str(&a.value)).and_then(|k| std::env::var(k).ok());
-        return (find_arg(args, "default").map(|d| &d.value), val);
-    }
-    (Some(expr), None)
-}
-pub(crate) fn eval_str(expr: &Expr) -> Option<String> {
-    let (def, env) = unwrap_env(expr);
-    env.or_else(|| match def? {
-        Expr::Lit(Lit::Str(s), _) => Some(s.clone()),
-        _ => None,
-    })
-}
-pub(crate) fn eval_num(expr: &Expr) -> Option<f64> {
-    let (def, env) = unwrap_env(expr);
-    env.and_then(|v| v.parse().ok()).or_else(|| match def? {
-        Expr::Lit(Lit::Int(n), _) => Some(*n as f64),
-        Expr::Lit(Lit::Float(f), _) => Some(*f),
-        _ => None,
-    })
-}
-pub(crate) fn eval_size(expr: &Expr) -> Option<String> {
-    let (def, env) = unwrap_env(expr);
-    env.or_else(|| match def? {
-        Expr::Lit(Lit::SizeBytes(b), _) => {
-            Some(if *b >= 1 << 30 { format!("{}GB", b >> 30) } else { format!("{b}B") })
-        }
-        Expr::Lit(Lit::Str(s), _) => Some(s.clone()),
-        _ => None,
-    })
-}
-pub(crate) fn eval_str_list(expr: &Expr) -> Vec<String> {
-    match unwrap_env(expr).0 {
-        Some(Expr::List(xs, _)) => xs.iter().filter_map(eval_str).collect(),
-        _ => Vec::new(),
-    }
-}
 pub(crate) fn fmt_type(ty: &TypeExpr) -> String {
     match ty {
         TypeExpr::Named(n) => n.clone(),
@@ -302,60 +190,21 @@ pub(crate) fn fmt_type(ty: &TypeExpr) -> String {
 pub(crate) fn short_hash(seed: &str) -> String {
     format!("_{}", &blake3::hash(seed.as_bytes()).to_hex()[..12])
 }
-pub(crate) fn find_stream_by(args: &[Arg]) -> Option<String> {
-    find_arg(args, "by").and_then(|b| eval_str(&b.value)).or_else(|| {
+pub(crate) fn find_stream_by(args: &[Arg], vars: &BTreeMap<String, Expr>) -> Option<String> {
+    find_arg(args, "by").and_then(|b| eval_str_with(&b.value, vars)).or_else(|| {
         args.iter().find_map(|a| match &a.value {
-            Expr::Stream { args: sa, .. } => find_arg(sa, "by").and_then(|b| eval_str(&b.value)),
+            Expr::Stream { args: sa, .. } => find_arg(sa, "by").and_then(|b| eval_str_with(&b.value, vars)),
             _ => None,
         })
     })
 }
-pub(crate) fn sql_params_json(params: &[Arg]) -> String {
+pub(crate) fn sql_params_json(params: &[Arg], vars: &BTreeMap<String, Expr>) -> String {
     let map: BTreeMap<String, serde_json::Value> = params
         .iter()
         .enumerate()
-        .map(|(i, a)| (a.name.clone().unwrap_or_else(|| format!("p{i}")), expr_to_json(&a.value)))
+        .map(|(i, a)| (a.name.clone().unwrap_or_else(|| format!("p{i}")), expr_to_json_with(&a.value, vars)))
         .collect();
     serde_json::to_string(&map).unwrap_or_else(|_| "null".into())
-}
-
-pub(crate) fn parse_storage_opts(args: &[Arg]) -> TableOptions {
-    let index = match find_arg(args, "index").map(|a| &a.value) {
-        Some(Expr::List(xs, _)) => xs.iter().filter_map(eval_str).collect(),
-        _ => Vec::new(),
-    };
-    TableOptions {
-        store: find_arg(args, "store").and_then(|a| eval_str(&a.value)),
-        doc: find_arg(args, "doc").and_then(|a| eval_str(&a.value)),
-        index,
-        ..Default::default()
-    }
-}
-
-pub(crate) fn parse_run_options(name: &str, args: &[Arg], tags: &mut Vec<String>) -> RunOptions {
-    let mut opts = RunOptions { name: Some(name.into()), ..Default::default() };
-    opts.follow = matches!(find_arg(args, "follow").map(|a| &a.value), Some(Expr::Lit(Lit::Bool(true), _)));
-    if let Some(Expr::Lit(Lit::Int(n), _)) = find_arg(args, "limit").map(|a| &a.value) {
-        opts.limit = u64::try_from(*n).ok();
-    }
-    if let Some(tag) = find_arg(args, "tag").and_then(|a| eval_str(&a.value)) {
-        tags.push(tag.clone());
-        opts.tag = Some(tag);
-    }
-    if let Some(Expr::List(xs, _)) = find_arg(args, "keep").map(|a| &a.value) {
-        opts.keep = xs.iter().filter_map(expr_path).collect();
-    }
-    match find_arg(args, "refresh").map(|a| &a.value) {
-        Some(Expr::List(xs, _)) => opts.refresh = xs.iter().filter_map(expr_path).collect(),
-        Some(Expr::Record(pairs, _)) => opts.slices.extend(pairs.iter().map(|(op, v)| Slice {
-            op: op.clone(),
-            sql: format!("SELECT _id FROM {}", expr_path(v).unwrap_or_default()),
-            params: "null".into(),
-            rows: SliceRows::Also,
-        })),
-        _ => {}
-    }
-    opts
 }
 
 pub(crate) fn render_sql(parts: &[SqlPart], resolve: impl Fn(&str) -> String) -> String {
@@ -402,4 +251,34 @@ pub(crate) fn is_untyped_dict(ty: &str) -> bool {
         }
     }
     false
+}
+
+/// Builds the `(ephemeral_view_name, sql)` for a `from src[Type]` typed stream split.
+pub(crate) fn typed_split_view(
+    table: &str,
+    src_resolved: &str,
+    index: &Expr,
+    report: &crate::check::CheckReport,
+) -> Option<(String, String)> {
+    let (ty_key, py_name) = match index {
+        Expr::Ident(ty, _) => (ty.as_str(), report.ops.get(ty).map_or(ty.as_str(), |i| i.py_name.as_str())),
+        Expr::Lit(crate::ast::Lit::Str(ty), _) => (ty.as_str(), ty.as_str()),
+        _ => return None,
+    };
+    let (esc_src, esc_ty) = (src_resolved.replace('"', "\"\""), py_name.replace('\'', "''"));
+    let cols: Vec<String> = report
+        .records
+        .get(ty_key)
+        .map(|fs| {
+            fs.iter()
+                .filter(|f| f.name != "_id")
+                .map(|f| format!("\"{}\"", f.name.replace('"', "\"\"")))
+                .collect()
+        })
+        .unwrap_or_default();
+    let select = if cols.is_empty() { "*".to_string() } else { format!("_id, {}", cols.join(", ")) };
+    let sql = format!(
+        "SELECT {select} FROM \"{esc_src}\" WHERE __fg_type = '{esc_ty}' OR __fg_type LIKE '%:{esc_ty}'"
+    );
+    Some((short_hash(&format!("{table}:of:{src_resolved}:{py_name}")), sql))
 }

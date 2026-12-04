@@ -1,0 +1,8 @@
+// Runtime & deployment manifest for p3_live_ticket_triage
+import ./p3_live_ticket_triage.tlane
+
+tune kb_lookup(concurrency = 8)
+tune team_ticket_counter(resume = "state")
+
+run live_triage_follow(tickets, tags, active_triage, team_counts, sla_alerts, follow = true)
+run iterative_batch_reclassify(tickets, tags, active_triage, team_counts, sla_alerts, follow = false)

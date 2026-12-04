@@ -30,7 +30,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 # ── Metrics helpers ─────────────────────────────────────────────────────────────
 
@@ -404,23 +404,23 @@ def main() -> None:
         url_rows = generate_urls(1000, str(attempt_dir), seed=101)
         p = fg.project("resilient_crawler", store=str(store_dir))
         p.replace("urls", url_rows)
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         def_s = time.perf_counter() - t_def
         print(f"[Phase 1: define] urls={len(url_rows)} wall={def_s:.3f}s plan={bool(pln)} peak_rss={rss_mb():.1f}MiB")
         report["phases"].append({"label": "define_1000_urls", "wall_s": round(def_s, 4), "peak_rss_mb": round(rss_mb(), 1)})
 
         t1 = time.perf_counter()
-        j_cold = p.run_lane(TLANE_PATH, target="cold_with_crashes").wait(60)
+        j_cold = p.run_lane(TRUN_PATH, target="cold_with_crashes").wait(60)
         report["phases"].append(summarize_job(p, j_cold, "Phase 2: cold_with_crashes", time.perf_counter() - t1))
 
         t2 = time.perf_counter()
-        j_diag = p.run_lane(TLANE_PATH, target="diagnose_failures").wait(60)
+        j_diag = p.run_lane(TRUN_PATH, target="diagnose_failures").wait(60)
         report["phases"].append(summarize_job(p, j_diag, "Phase 3: diagnose_failures", time.perf_counter() - t2))
 
         t3 = time.perf_counter()
-        j_ref = p.run_lane(TLANE_PATH, target="explicit_refresh_score").wait(60)
+        j_ref = p.run_lane(TRUN_PATH, target="explicit_refresh_score").wait(60)
         report["phases"].append(summarize_job(p, j_ref, "Phase 4: explicit_refresh_score", time.perf_counter() - t3))
 
         print("\n=== P2 SUMMARY JSON ===")

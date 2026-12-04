@@ -1,0 +1,29 @@
+// Runtime & deployment manifest for p3_multisource_logs_merge
+import ./p3_multisource_logs_merge.tlane
+
+tune [parse_web_log, parse_auth_log, parse_db_log](retries = 2)
+tune [enrich_web_ip, enrich_auth_ip](concurrency = 16, retries = 1)
+tune [
+    score_web_risk,
+    emit_canonical_web,
+    score_auth_risk,
+    emit_canonical_auth,
+    score_db_risk,
+    emit_canonical_db,
+    security_posture_value,
+](retries = 1)
+tune user_session_stream(resume = "state", retries = 1)
+
+run unify_logs(
+    web_logs,
+    auth_logs,
+    db_logs,
+    web_events,
+    auth_events,
+    db_events,
+    events,
+    high_risk_events_view,
+    source_risk_view,
+    user_sessions,
+    posture_val,
+)

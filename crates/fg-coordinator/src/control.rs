@@ -296,7 +296,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
                 &tables,
                 &plan.graph.groups,
             );
-            reply(Reply::Diagram(crate::edges::drawn(s, &plan, d).await?.to_string()))
+            reply(Reply::Diagram(crate::pipeline::drawn(s, &plan, d).await?.to_string()))
         }
         Rpc::Gc { target: Some(t) } if t.starts_with("cache:") => {
             s.drop_cache(&t[6..]).await?;

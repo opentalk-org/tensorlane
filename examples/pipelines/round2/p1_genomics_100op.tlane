@@ -536,11 +536,3 @@ let ancestry_breakdown = sql`
     GROUP BY ancestry, cf_urgency_tier
     ORDER BY ancestry, cf_urgency_tier
 `
-
-# ── Placement, tuning, and run targets ────────────────────────────────────────
-
-tune gc_content(batch = Batch(max_items = 32))
-tune prot_folding_penalty(batch = Batch(max_items = 32))
-tune synth_integrated_risk(batch = Batch(max_items = 32))
-
-run cold_full_106op(variants, qc_variants, gene_findings, cohort_findings, summary)

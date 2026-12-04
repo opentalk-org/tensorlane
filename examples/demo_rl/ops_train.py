@@ -44,7 +44,8 @@ class EvalRow(TypedDict):
     domain: str
 
 
-class RunRecord(TypedDict):
+@dataclass
+class RunRecord:
     id: str
     stage: str
     lr: float
@@ -52,7 +53,8 @@ class RunRecord(TypedDict):
     num_examples: int
 
 
-class MetricRecord(TypedDict):
+@dataclass
+class MetricRecord:
     id: str
     stage: str
     step: int
@@ -61,7 +63,8 @@ class MetricRecord(TypedDict):
     mean_reward: float
 
 
-class CheckpointRecord(TypedDict):
+@dataclass
+class CheckpointRecord:
     id: str
     stage: str
     step: int
@@ -196,9 +199,9 @@ def train_sft(
 
 def latest_checkpoint(ckpts: Iterator[CheckpointRecord]) -> CheckpointRecord:
     """N->1 Value reducer returning the highest-step checkpoint."""
-    best = CheckpointRecord(
-        id="init_ckpt_000", stage="init", step=0, weights=[0.20, 0.20, 0.20, 0.20], val_loss=0.35
-    )
+    best: dict = {
+        "id": "init_ckpt_000", "stage": "init", "step": 0, "weights": [0.20, 0.20, 0.20, 0.20], "val_loss": 0.35
+    }
     for ckpt in ckpts:
         step = ckpt.get("step")
         if step is not None and ckpt.get("weights") and step >= best["step"]:
@@ -307,17 +310,21 @@ def grpo_step(
     rows: Iterator[RlBatch],
     ckpts: Iterator[CheckpointRecord],
     lr: float = 0.12,
+    max_batches: int = 3,
 ) -> Iterator[CheckpointRecord | MetricRecord]:
     """Apply group-relative policy optimization (GRPO) over collated RL mini-batches."""
     ckpt = _first_checkpoint(ckpts)
     weights, grad = list(ckpt["weights"]), [0.0] * len(ckpt["weights"])
-    reward_sum, total = 0.0, 0
+    reward_sum, total, seen_batches = 0.0, 0, 0
     for batch in rows:
         n = max(1, batch["batch_size"])
         total += n
         reward_sum += batch["mean_reward"] * n
         for j, feat in enumerate(batch["features"][: len(grad)]):
             grad[j] += feat * n
+        seen_batches += 1
+        if max_batches > 0 and seen_batches >= max_batches:
+            break
     scale = max(1, total)
     new_weights = [
         round(max(0.05, min(0.99, w + lr * (g / scale) + 0.08 * (t - w))), 5)

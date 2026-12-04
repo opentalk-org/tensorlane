@@ -1,0 +1,10 @@
+// Runtime & deployment manifest for p2_resilient_crawler_etl
+import ./p2_resilient_crawler_etl.tlane
+
+tune fetch_page(concurrency = 16, timeout = 350ms, retries = 3)
+tune parse_html(retries = 1)
+tune extract_entities_batched(batch = Batch(max_items = 32), retries = 2)
+
+run cold_with_crashes(urls, links, deduped_pages, domain_summary, external_links)
+run diagnose_failures(error_diagnosis)
+run explicit_refresh_score(urls.score, refresh = [score_page])

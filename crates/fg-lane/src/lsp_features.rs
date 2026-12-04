@@ -12,8 +12,8 @@ use std::collections::HashMap;
 // Modifiers:   1=declaration 2=readonly
 const BUILTINS: &[&str] = &["str", "int", "float", "bool", "bytes", "json", "any", "list", "dict"];
 const KEYWORDS: &[&str] = &[
-    "project", "from", "import", "as", "let", "fn", "return", "loop", "actor", "sql", "stream", "tune",
-    "storage", "worker", "run", "true", "false", "none",
+    "project", "vars", "from", "import", "as", "let", "op", "fn", "return", "loop", "actor", "sql", "stream",
+    "tune", "storage", "worker", "run", "true", "false", "none",
 ];
 
 type SemTok = (u32, u32, u32, u32, u32);
@@ -66,7 +66,8 @@ fn build_syms(doc: &DocState) -> SymMap {
                 items.iter().for_each(|i| _ = m.entry(i.local_name().into()).or_insert((0, 0)));
             }
             Item::ModImport { alias: Some(a), .. } => _ = m.insert(a.clone(), (8, 0)),
-            Item::Fn { name, .. } => _ = m.insert(name.clone(), (0, 0)),
+            Item::Fn { name, .. } | Item::OpDecl { name, .. } => _ = m.insert(name.clone(), (0, 0)),
+            Item::ActorDecl { name, .. } => _ = m.insert(name.clone(), (1, 0)),
             Item::Let { pat, value, .. } => {
                 let role = if is_class_expr(value) { (1, 0) } else { (3, 2) };
                 pat.bound_names().into_iter().for_each(|n| _ = m.entry(n.into()).or_insert(role));
@@ -109,7 +110,12 @@ fn item_toks(src: &str, item: &Item, syms: &SymMap, out: &mut Vec<SemTok>) {
             expr_toks(src, target, syms, out);
             arg_toks(src, args, syms, out);
         }
-        Item::ModImport { alias: None, .. } => {}
+        Item::OpDecl { name, value, span } | Item::ActorDecl { name, value, span } => {
+            let k = if matches!(item, Item::OpDecl { .. }) { 0 } else { 1 };
+            push_in(src, *span, name, k, 1, out);
+            expr_toks(src, value, syms, out);
+        }
+        Item::ModImport { alias: None, .. } | Item::Vars { .. } => {}
     }
 }
 
@@ -173,7 +179,9 @@ fn expr_toks(src: &str, expr: &Expr, syms: &SymMap, out: &mut Vec<SemTok>) {
                 pat_toks(src, &c.pat, 2, 1, out);
                 expr_toks(src, &c.value, syms, out);
             }
+            tb.inline_rows.iter().for_each(|r| expr_toks(src, r, syms, out));
         }
+        Expr::Spread(inner, _) => expr_toks(src, inner, syms, out),
         Expr::Loop { body, ret, .. } => {
             body.iter().for_each(|b| item_toks(src, b, syms, out));
             ret.iter().for_each(|r| expr_toks(src, r, syms, out));
@@ -369,19 +377,16 @@ fn push_range(src: &str, start: usize, end: usize, k: u32, m: u32, out: &mut Vec
         }
     }
 }
-
 fn push_in(src: &str, sp: Span, name: &str, k: u32, m: u32, out: &mut Vec<SemTok>) {
     if let Some(r) = src.get(sp.start..sp.end).and_then(|s| s.find(name)) {
         push_range(src, sp.start + r, sp.start + r + name.len(), k, m, out);
     }
 }
-
 fn push_end(src: &str, sp: Span, name: &str, k: u32, m: u32, out: &mut Vec<SemTok>) {
     if sp.end >= sp.start + name.len() {
         push_range(src, sp.end - name.len(), sp.end, k, m, out);
     }
 }
-
 fn push_types(src: &str, start: usize, end: usize, out: &mut Vec<SemTok>) {
     let Some(slice) = src.get(start..end) else { return };
     for part in slice.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {

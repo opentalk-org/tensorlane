@@ -40,15 +40,6 @@ let (policy_raw, policy_updates, evals) = loop {
   return (policy_raw, policy_updates, evals)
 }
 
-let policy_updates_tbl $= {
-  from policy_updates
-}
+let policy_updates_tbl $= policy_updates
 
 let final_loss $= policy_raw.return
-
-tune train_policy(retries = 3)
-tune rollout_actor(retries = 3)
-tune calibrate_loss_batch(batch = Batch(max_items = 4))
-
-run rl_initial(policy_raw)
-run post_calib(evals.calib_loss)

@@ -1,11 +1,16 @@
 "use strict";
 
 const SYNTAX_HOVER_DOCS = {
-  // 15 Keywords
+  // 17 Keywords
   project: {
     title: "Keyword `project`",
-    desc: "Declares the Fieldgraph project name and optional store or cluster target for this `.tlane` file.",
+    desc: "Declares the Fieldgraph project name and optional store or cluster target (`.trun` manifest).",
     example: 'project("rag_pipeline", store = "./.fg")',
+  },
+  vars: {
+    title: "Keyword `vars`",
+    desc: "Loads a `.tvar` file of scalar variables, secrets, and table seeds into a `.trun` manifest.",
+    example: "vars ./dev.tvar",
   },
   from: {
     title: "Keyword `from`",
@@ -24,8 +29,13 @@ const SYNTAX_HOVER_DOCS = {
   },
   let: {
     title: "Keyword `let`",
-    desc: "Binds a table, SQL view, actor, loop, or value with a storage tier sigil (`*=`, `$=`, `~=`, or `=`).",
+    desc: "Binds a table, inline data table, SQL view, loop, or value with a storage tier sigil (`*=`, `$=`, `~=`, or `=`).",
     example: "let chunks $= { from chunk_doc(docs.text) }",
+  },
+  op: {
+    title: "Keyword `op`",
+    desc: "Declares a first-class configured stateful Python op (binds `__init__` kwargs; calls bind `__call__` args).",
+    example: 'op nemotron_verbatim = VerbatimTranscriber(model = "nemotron-v1")',
   },
   fn: {
     title: "Keyword `fn`",
@@ -44,8 +54,8 @@ const SYNTAX_HOVER_DOCS = {
   },
   actor: {
     title: "Keyword `actor`",
-    desc: "Declares a long-lived stateful Python actor instance that handles concurrent RPC calls across workers.",
-    example: "let router $= actor(RouterActor, replicas = 2)",
+    desc: "Declares a long-lived stateful Python RPC actor instance (binds `__init__` kwargs and handles concurrent `__call__` RPCs).",
+    example: "actor reward_actor = RewardScorer(length_weight = 0.35, keyword_weight = 0.65)",
   },
   sql: {
     title: "Keyword `sql`",
@@ -103,6 +113,26 @@ const SYNTAX_HOVER_DOCS = {
     title: "Built-in `param(...)`",
     desc: "Declares a runtime parameter that can be overridden when executing a `.tlane` target.",
     example: 'let min_score = param("min_score", 0.4)',
+  },
+  from_jsonl: {
+    title: "Built-in `from_jsonl(...)`",
+    desc: "Loads table seed rows from a local or remote JSONL file in a `.tvar` file.",
+    example: 'gold_eval = from_jsonl("./gold_eval.jsonl")',
+  },
+  from_parquet: {
+    title: "Built-in `from_parquet(...)`",
+    desc: "Loads table seed rows from a Parquet file in a `.tvar` file.",
+    example: 'big_eval = from_parquet("./gold_eval.parquet")',
+  },
+  trun: {
+    title: "File Format `.trun`",
+    desc: "Runtime & deployment manifest (`import`, `project`, `vars`, `tune`, `worker`, `storage`, `run`) — never invalidates cache keys.",
+    example: "import ./train_rl.tlane\nvars ./dev.tvar\nrun nightly(metrics)",
+  },
+  tvar: {
+    title: "File Format `.tvar`",
+    desc: "Environment-specific scalar variables, `secret(...)` bindings, and table seeds (inline rows, `from_jsonl`, `from_parquet`).",
+    example: 'gpu_count = 0\ngold_eval = from_jsonl("./gold_eval.jsonl")',
   },
   Batch: {
     title: "Built-in `Batch(...)`",

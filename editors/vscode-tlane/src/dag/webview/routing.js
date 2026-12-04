@@ -118,6 +118,40 @@ function findClearGutterLane(sx, sy, txp, typ, spanObs) {
   return best;
 }
 
+function computeRouteBBox(route) {
+  if (route.points && route.points.length > 0) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < route.points.length; i++) {
+      const p = route.points[i];
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+    return { minX: minX - 8, minY: minY - 8, maxX: maxX + 8, maxY: maxY + 8 };
+  }
+  const pt = route.pt;
+  const isBack = route.kind === "back" || pt.tx < pt.sx - 12;
+  const archPad = isBack ? Math.max(66, Math.min(140, Math.abs(pt.sx - pt.tx) * 0.25)) : 12;
+  const spanPad = isBack ? Math.max(90, Math.abs(pt.sx - pt.tx) * 0.45) : 12;
+  return {
+    minX: Math.min(pt.sx, pt.tx) - spanPad,
+    minY: Math.min(pt.sy, pt.ty) - archPad,
+    maxX: Math.max(pt.sx, pt.tx) + spanPad,
+    maxY: Math.max(pt.sy, pt.ty) + 12,
+  };
+}
+
+function getEdgeRoutes() {
+  if (!cachedEdgeRoutes) {
+    cachedEdgeRoutes = computeAllEdgeRoutes(edges);
+  }
+  return cachedEdgeRoutes;
+}
+
 function computeAllEdgeRoutes(visibleEdges) {
   const routes = new Map();
   const laneBuckets = new Map();
@@ -208,6 +242,10 @@ function computeAllEdgeRoutes(visibleEdges) {
         ],
       });
     }
+  }
+
+  for (const route of routes.values()) {
+    route.bbox = computeRouteBBox(route);
   }
 
   return routes;

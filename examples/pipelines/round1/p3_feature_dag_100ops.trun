@@ -1,0 +1,45 @@
+// Runtime & deployment manifest for p3_feature_dag_100ops
+import ./p3_feature_dag_100ops.tlane
+
+tune f10_asn_reputation(concurrency = 16, retries = 2)
+tune f11_proxy_signal(concurrency = 16)
+tune [
+    f01_usd_amount,
+    f02_log_amount,
+    f08_country_risk_wt,
+    f09_tz_offset_delta,
+    f12_geo_hash_vec,
+    f13_ua_family,
+    f18_device_embed_vec,
+    f20_avs_cvv_matrix,
+    f24_pay_history_profile,
+    m01_usd_z,
+    m08_mon_composite,
+    m09_ip_ctry,
+    m10_asn_clean,
+    m11_proxy_tz,
+    m12_geo_vec_l1,
+    m15_geo_composite,
+    m23_dev_composite,
+    m24_device_pack,
+    m31_pay_composite,
+    x01_mon_dev,
+    x02_mon_pay,
+    x05_mon_geo,
+    x06_geo_dev,
+    x17_quad_a,
+    x19_quad_c,
+    x23_quad_g,
+    x24_full_feature_pack,
+    r01_high_ticket_dev,
+    r05_geo_anomaly,
+    r08_crypto_burst,
+    r09_policy_mon,
+    r16_policy_pack_check,
+    l01_ensemble_score,
+    l02_policy_score,
+    l03_final_decision,
+    l04_audit_reason_blob,
+](batch = Batch(max_items = 64))
+
+run cold_102ops(orders, alerts, v_decision_rollup, v_flagged_orders, l05_val)

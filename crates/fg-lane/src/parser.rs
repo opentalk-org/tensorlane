@@ -49,15 +49,12 @@ impl Parser {
     pub(crate) fn peek(&self) -> &Token {
         &self.tokens[self.pos]
     }
-
     pub(crate) fn peek_at(&self, offset: usize) -> Option<&Token> {
         self.tokens.get(self.pos + offset)
     }
-
     pub(crate) fn at(&self, kind: &TokenKind) -> bool {
         &self.peek().kind == kind
     }
-
     pub(crate) fn bump(&mut self) -> Token {
         let tok = self.tokens[self.pos].clone();
         if self.pos + 1 < self.tokens.len() {
@@ -65,16 +62,9 @@ impl Parser {
         }
         tok
     }
-
     pub(crate) fn eat(&mut self, kind: &TokenKind) -> bool {
-        if self.at(kind) {
-            self.bump();
-            true
-        } else {
-            false
-        }
+        self.at(kind).then(|| self.bump()).is_some()
     }
-
     pub(crate) fn expect(&mut self, kind: &TokenKind) -> Result<Token, ParseError> {
         if self.at(kind) {
             Ok(self.bump())
@@ -86,12 +76,11 @@ impl Parser {
 
     pub(crate) fn expect_ident(&mut self) -> Result<(String, Span), ParseError> {
         let tok = self.peek().clone();
-        match tok.kind {
-            TokenKind::Ident(name) => {
-                self.bump();
-                Ok((name, tok.span))
-            }
-            _ => Err(ParseError::at(tok.span, format!("expected identifier, found {:?}", tok.kind))),
+        if let TokenKind::Ident(name) = tok.kind {
+            self.bump();
+            Ok((name, tok.span))
+        } else {
+            Err(ParseError::at(tok.span, format!("expected identifier, found {:?}", tok.kind)))
         }
     }
 
@@ -108,12 +97,11 @@ impl Parser {
 
     pub(crate) fn expect_string(&mut self) -> Result<(String, Span), ParseError> {
         let tok = self.peek().clone();
-        match tok.kind {
-            TokenKind::Str(s) => {
-                self.bump();
-                Ok((s, tok.span))
-            }
-            _ => Err(ParseError::at(tok.span, format!("expected string literal, found {:?}", tok.kind))),
+        if let TokenKind::Str(s) = tok.kind {
+            self.bump();
+            Ok((s, tok.span))
+        } else {
+            Err(ParseError::at(tok.span, format!("expected string literal, found {:?}", tok.kind)))
         }
     }
 
@@ -132,14 +120,17 @@ impl Parser {
     fn parse_item(&mut self) -> Result<Item, ParseError> {
         match self.peek().kind {
             TokenKind::Project => self.parse_project(),
+            TokenKind::Vars => self.parse_vars(),
             TokenKind::From => self.parse_py_import(),
             TokenKind::Import => self.parse_mod_import(),
+            TokenKind::Op => self.parse_op_or_actor(true),
+            TokenKind::Actor => self.parse_op_or_actor(false),
             TokenKind::Let => self.parse_let(),
             TokenKind::Fn => self.parse_fn(),
             TokenKind::Tune => self.parse_tune(),
             TokenKind::Storage => self.parse_storage(),
-            TokenKind::Worker => self.parse_worker(),
-            TokenKind::Run => self.parse_run(),
+            TokenKind::Worker => self.parse_named_call(true),
+            TokenKind::Run => self.parse_named_call(false),
             _ => {
                 let tok = self.peek();
                 Err(ParseError::at(tok.span, format!("unexpected top-level token {:?}", tok.kind)))
@@ -197,61 +188,83 @@ impl Parser {
     fn parse_py_import_item(&mut self) -> Result<PyImportItem, ParseError> {
         let (name, start) = self.expect_name()?;
         let (alias, end) = if self.eat(&TokenKind::As) {
-            let (al, al_span) = self.expect_name()?;
-            (Some(al), al_span)
+            let (al, sp) = self.expect_name()?;
+            (Some(al), sp)
         } else {
             (None, start)
         };
         Ok(PyImportItem { name, alias, span: start.merge(end) })
     }
 
-    fn parse_mod_import(&mut self) -> Result<Item, ParseError> {
-        let start = self.expect(&TokenKind::Import)?.span;
-        let (mut path, mut last_span, mut first) = (String::new(), start, true);
-        loop {
+    fn parse_path_arg(&mut self, start: Span, kw: &str) -> Result<(String, Span), ParseError> {
+        if let TokenKind::Str(_) = self.peek().kind {
+            return self.expect_string();
+        }
+        let (mut path, mut last_span) = (String::new(), start);
+        while path.is_empty() || self.peek().span.start == last_span.end {
             let tok = self.peek().clone();
-            if !first && tok.span.start != last_span.end {
-                break;
-            }
-            let piece: Option<&str> = match &tok.kind {
+            let piece = match &tok.kind {
                 TokenKind::Dot => Some("."),
                 TokenKind::Slash => Some("/"),
                 TokenKind::Minus => Some("-"),
                 TokenKind::Star => Some("*"),
                 _ => tok.kind.as_name(),
             };
-            let Some(p) = piece else { break };
-            if first && p == "as" {
-                break;
-            }
+            let Some(p) = piece.filter(|&p| !(path.is_empty() && p == "as")) else { break };
             path.push_str(p);
             last_span = tok.span;
-            first = false;
             self.bump();
         }
         if path.is_empty() {
-            return Err(ParseError::at(self.peek().span, "expected module path after 'import'"));
+            return Err(ParseError::at(self.peek().span, format!("expected path after '{kw}'")));
         }
-        let (path, glob) = match path.strip_suffix("/*") {
-            Some(dir) => (dir.to_string(), true),
-            None => (path, false),
-        };
+        Ok((path, last_span))
+    }
+
+    fn parse_vars(&mut self) -> Result<Item, ParseError> {
+        let start = self.expect(&TokenKind::Vars)?.span;
+        let (path, end) = self.parse_path_arg(start, "vars")?;
+        Ok(Item::Vars { path, span: start.merge(end) })
+    }
+
+    fn parse_mod_import(&mut self) -> Result<Item, ParseError> {
+        let start = self.expect(&TokenKind::Import)?.span;
+        let (raw, last_span) = self.parse_path_arg(start, "import")?;
+        let (path, glob) = raw.strip_suffix("/*").map_or((raw.clone(), false), |d| (d.into(), true));
         let (alias, end) = if self.eat(&TokenKind::As) {
-            let (al, al_span) = self.expect_ident()?;
-            (Some(al), al_span)
+            let (al, sp) = self.expect_ident()?;
+            (Some(al), sp)
         } else {
             (None, last_span)
         };
         Ok(Item::ModImport { path, glob, alias, span: start.merge(end) })
     }
 
+    fn parse_op_or_actor(&mut self, is_op: bool) -> Result<Item, ParseError> {
+        let start = self.bump().span;
+        let (name, _) = self.expect_ident()?;
+        self.expect(&TokenKind::Eq)?;
+        let value = self.parse_expr()?;
+        let span = start.merge(value.span());
+        Ok(if is_op { Item::OpDecl { name, value, span } } else { Item::ActorDecl { name, value, span } })
+    }
+
     fn parse_let(&mut self) -> Result<Item, ParseError> {
         let start = self.expect(&TokenKind::Let)?.span;
-        let pat = self.parse_pattern()?;
-        let tier = self.parse_tier()?;
-        let value = self.parse_expr()?;
-        let end = value.span();
-        Ok(Item::Let { pat, tier, value, span: start.merge(end) })
+        let (pat, tier, mut value) = (self.parse_pattern()?, self.parse_tier()?, self.parse_expr()?);
+        if let Expr::TableBlock(ref mut tb, ref mut tspan) = value
+            && self.eat(&TokenKind::Eq)
+        {
+            let rows_expr = self.parse_expr()?;
+            let rspan = rows_expr.span();
+            let Expr::List(rows, _) = rows_expr else {
+                return Err(ParseError::at(rspan, "expected `[ ... ]` inline row list after `=`"));
+            };
+            tb.inline_rows = rows;
+            *tspan = tspan.merge(rspan);
+        }
+        let span = start.merge(value.span());
+        Ok(Item::Let { pat, tier, value, span })
     }
 
     fn parse_fn(&mut self) -> Result<Item, ParseError> {
@@ -315,18 +328,12 @@ impl Parser {
         Ok(Item::Storage { target, args, span: start.merge(end) })
     }
 
-    fn parse_worker(&mut self) -> Result<Item, ParseError> {
-        let start = self.expect(&TokenKind::Worker)?.span;
+    fn parse_named_call(&mut self, is_worker: bool) -> Result<Item, ParseError> {
+        let start = self.bump().span;
         let (name, _) = self.expect_ident()?;
         let (args, end) = self.parse_paren_args()?;
-        Ok(Item::Worker { name, args, span: start.merge(end) })
-    }
-
-    fn parse_run(&mut self) -> Result<Item, ParseError> {
-        let start = self.expect(&TokenKind::Run)?.span;
-        let (name, _) = self.expect_ident()?;
-        let (args, end) = self.parse_paren_args()?;
-        Ok(Item::Run { name, args, span: start.merge(end) })
+        let span = start.merge(end);
+        Ok(if is_worker { Item::Worker { name, args, span } } else { Item::Run { name, args, span } })
     }
 
     pub(crate) fn parse_pattern(&mut self) -> Result<Pattern, ParseError> {
@@ -377,7 +384,7 @@ impl Parser {
             _ => {
                 return Err(ParseError::at(
                     tok.span,
-                    format!("expected assignment sigil (=, ~=, $=, *=), found {:?}", tok.kind),
+                    format!("expected assignment sigil, found {:?}", tok.kind),
                 ));
             }
         };

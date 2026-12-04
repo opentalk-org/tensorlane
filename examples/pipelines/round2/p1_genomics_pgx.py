@@ -25,7 +25,7 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
 class ParsedHgvs(TypedDict):
@@ -513,12 +513,12 @@ def main() -> None:
         p.append("gene_panel", make_gene_panel())
         p.append("drug_rules", make_drug_rules(inject_bad=False))
 
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         print("plan:", pln)
 
-        job = p.run_lane(TLANE_PATH)
+        job = p.run_lane(TRUN_PATH)
         job.wait(60)
         assert job.status == "succeeded", f"Expected succeeded, got {job.status}"
         print("=== p1_genomics_pgx PASSED ===")

@@ -1,0 +1,13 @@
+import ./p2_satellite_wip.tlane
+
+project("satellite_wip")
+
+tune fetch_weather_context(concurrency = 8)
+tune compute_ndvi_batch(
+    batch = Batch(max_items = 16, max_cost = 300000, cost = raster_cost, wait = 25ms),
+)
+tune calibrate_reflectance(retries = 3)
+tune compute_flood_mask_batch(batch = Batch(max_items = 8, wait = 20ms), retries = 2)
+
+run p2_full(tiles, parcels, regional_advisories, report)
+run p2_single_use_diag(parcels.spot_check_anomaly)

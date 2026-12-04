@@ -27,7 +27,7 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(pathlib.Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(pathlib.Path(__file__).with_suffix(".trun"))
 
 # ── Helpers & Timing ────────────────────────────────────────────────────────────
 
@@ -479,9 +479,9 @@ def main() -> None:
         p.replace("readings", readings_data)
         t_ingest = time.perf_counter()
 
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         t_def = time.perf_counter()
         fmt_phase(
             "1. Define + Ingest 20k",
@@ -491,20 +491,20 @@ def main() -> None:
 
         # Phase 2: Cold Run
         t0 = time.perf_counter()
-        j_cold = p.run_lane(TLANE_PATH, target="cold_20k").wait(60)
+        j_cold = p.run_lane(TRUN_PATH, target="cold_20k").wait(60)
         dt_cold = time.perf_counter() - t0
         fmt_phase("2. Cold Run (20k rows)", dt_cold, f"status={j_cold.status}")
         print_job_stats("cold_20k", j_cold, query_job_stats(p, j_cold.id))
 
         # Phase 3: Warm Rerun
         t0 = time.perf_counter()
-        j_warm = p.run_lane(TLANE_PATH, target="cold_20k").wait(60)
+        j_warm = p.run_lane(TRUN_PATH, target="cold_20k").wait(60)
         dt_warm = time.perf_counter() - t0
         fmt_phase("3. Warm Rerun", dt_warm, f"status={j_warm.status}")
 
         # Phase 4: WIP zone report
         t0 = time.perf_counter()
-        j_wip = p.run_lane(TLANE_PATH, target="wip_zone_report").wait(60)
+        j_wip = p.run_lane(TRUN_PATH, target="wip_zone_report").wait(60)
         dt_wip = time.perf_counter() - t0
         fmt_phase("4. WIP Zone Report", dt_wip, f"status={j_wip.status}")
 
@@ -514,7 +514,7 @@ def main() -> None:
         dt_app = time.perf_counter() - t0
         fmt_phase("5a. Append 2,000 readings", dt_app)
         t0 = time.perf_counter()
-        j_inc = p.run_lane(TLANE_PATH, target="cold_20k").wait(60)
+        j_inc = p.run_lane(TRUN_PATH, target="cold_20k").wait(60)
         dt_inc = time.perf_counter() - t0
         fmt_phase("5b. Incremental Rerun", dt_inc, f"status={j_inc.status}")
 

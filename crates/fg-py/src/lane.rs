@@ -3,8 +3,8 @@
 use crate::block;
 use crate::errors::{PlanningError, Raise};
 use crate::runtime::Runtime;
-use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
+use fg_embed::lane::{json_values_to_batch, load_seed_batches, load_tvar_files};
 use fg_embed::unexpected;
 use fg_lane::{CheckReport, Lowered, Resolved};
 use fg_logic::ir::{Name, Node, Target};
@@ -13,9 +13,7 @@ use fg_model::rpc::{JobMeta, RunOptions, Submit, TableOptions};
 use fg_model::wire::{Reply, Rpc};
 use pyo3::prelude::*;
 use serde_json::json;
-use std::io::Cursor;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 
 pub(crate) struct RunLaneArgs {
     pub(crate) target: Option<String>,
@@ -26,6 +24,7 @@ pub(crate) struct RunLaneArgs {
     pub(crate) tag: Option<String>,
     pub(crate) scratch: bool,
     pub(crate) replace: Vec<String>,
+    pub(crate) var_files: Vec<String>,
 }
 
 fn resolve_input(path_or_src: &str) -> Result<Resolved, String> {
@@ -38,13 +37,19 @@ fn resolve_input(path_or_src: &str) -> Result<Resolved, String> {
     }
 }
 
-fn check_and_lower(path_or_src: &str, strict: bool) -> PyResult<(Resolved, CheckReport, Lowered)> {
-    let resolved = resolve_input(path_or_src).map_err(PlanningError::new_err)?;
+fn check_and_lower(
+    path_or_src: &str,
+    strict: bool,
+    var_files: &[PathBuf],
+) -> PyResult<(Resolved, CheckReport, Lowered)> {
+    let mut resolved = resolve_input(path_or_src).map_err(PlanningError::new_err)?;
+    let extra = load_tvar_files(var_files).map_err(|e| PlanningError::new_err(e.to_string()))?;
+    resolved.vars.merge(extra.clone());
     let report = fg_lane::check(&resolved, strict).map_err(|diags| {
         let msg = diags.into_iter().map(|d| d.message).collect::<Vec<_>>().join("; ");
         PlanningError::new_err(msg)
     })?;
-    let lowered = fg_lane::lower(&resolved, &report);
+    let lowered = fg_lane::lower_with_vars(&resolved, &report, &extra);
     Ok((resolved, report, lowered))
 }
 
@@ -106,7 +111,7 @@ pub(crate) fn plan_lane<'py>(
     path_or_src: &str,
     target: Option<&str>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (_, _, lowered) = check_and_lower(path_or_src, false)?;
+    let (_, _, lowered) = check_and_lower(path_or_src, false, &[])?;
     let stored_ops = fetch_stored_ops(py, rt);
     let stored_recipes = fetch_stored_recipes(py, rt);
     let report = fg_lane::plan_diff(&lowered, target, &stored_ops, &stored_recipes);
@@ -120,15 +125,20 @@ pub(crate) fn run_lane(
     path_or_src: &str,
     args: RunLaneArgs,
 ) -> PyResult<String> {
-    let (_, report, mut lowered) = check_and_lower(path_or_src, false)?;
+    let var_paths: Vec<PathBuf> = args.var_files.iter().map(PathBuf::from).collect();
+    let (_, report, mut lowered) = check_and_lower(path_or_src, false, &var_paths)?;
 
     for tbl in &lowered.tables {
+        if lowered.seeds.contains_key(&tbl.name) {
+            continue;
+        }
         let mut opts = tbl.options.clone();
         if args.replace.iter().any(|r| r == &tbl.name) {
             opts.create_only = false;
         }
         if !tbl.literal_rows.is_empty() {
-            let batch = json_rows_to_batch(&tbl.literal_rows)?;
+            let batch =
+                json_values_to_batch(&tbl.literal_rows).map_err(|e| PlanningError::new_err(e.to_string()))?;
             let res = rt.done_blobs(
                 py,
                 Rpc::Define { table: tbl.name.clone(), options: opts.clone() },
@@ -142,6 +152,22 @@ pub(crate) fn run_lane(
             }
         } else {
             let _ = rt.done(py, Rpc::Declare { table: tbl.name.clone(), options: opts }, vec![]);
+        }
+    }
+
+    for (table_name, seed) in &lowered.seeds {
+        let mut opts = lowered
+            .tables
+            .iter()
+            .find(|t| &t.name == table_name)
+            .map(|t| t.options.clone())
+            .unwrap_or_default();
+        opts.create_only = false;
+        let batches = load_seed_batches(seed).map_err(|e| PlanningError::new_err(e.to_string()))?;
+        if batches.is_empty() {
+            let _ = rt.done(py, Rpc::Declare { table: table_name.clone(), options: opts }, vec![]);
+        } else {
+            rt.done_blobs(py, Rpc::Define { table: table_name.clone(), options: opts }, &[], batches)?;
         }
     }
 
@@ -162,7 +188,7 @@ pub(crate) fn run_lane(
                 )?;
             }
             (Name::View(v), Node::View { sql, params })
-                if !lowered.graph.targets.contains(&Target::Table(v.clone())) =>
+                if !v.starts_with('_') && !lowered.graph.targets.contains(&Target::Table(v.clone())) =>
             {
                 let _ = rt.done(
                     py,
@@ -234,24 +260,6 @@ pub(crate) fn run_lane(
         Reply::Job(job) => Ok(job.to_string()),
         other => Err(unexpected(&other)).py(),
     }
-}
-
-fn json_rows_to_batch(rows: &[serde_json::Value]) -> PyResult<RecordBatch> {
-    let mut ndjson = String::new();
-    for r in rows {
-        ndjson.push_str(&serde_json::to_string(r).map_err(|e| PlanningError::new_err(e.to_string()))?);
-        ndjson.push('\n');
-    }
-    let (schema, _) = arrow_json::reader::infer_json_schema(Cursor::new(ndjson.as_bytes()), None)
-        .map_err(|e| PlanningError::new_err(e.to_string()))?;
-    let mut reader = arrow_json::ReaderBuilder::new(Arc::new(schema))
-        .build(Cursor::new(ndjson.as_bytes()))
-        .map_err(|e| PlanningError::new_err(e.to_string()))?;
-    reader
-        .next()
-        .transpose()
-        .map_err(|e| PlanningError::new_err(e.to_string()))?
-        .ok_or_else(|| PlanningError::new_err("empty literal rows"))
 }
 
 fn fetch_stored_ops(py: Python<'_>, rt: &Runtime) -> Vec<(String, Key)> {

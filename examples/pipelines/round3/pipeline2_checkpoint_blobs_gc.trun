@@ -1,0 +1,8 @@
+// Runtime manifest for Pipeline 2: Multi-Epoch Checkpointed Trainer + Nested Blobs/Tensors
+
+import ./pipeline2_checkpoint_blobs_gc.tlane
+
+tune train_stream(retries = 1)
+tune verify_checkpoint_op(retries = 2)
+
+run train_v1_sigkill_resume(train_stream_out, ckpts)

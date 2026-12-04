@@ -294,6 +294,65 @@ pub(crate) async fn unstage(blocks: &Blocks, mine: Edits, e: Error) -> Error {
     e
 }
 
+/// `p.diagram`'s JSON: boxes with column `state` and two `preview` rows per catalog table/column.
+pub(crate) async fn drawn(
+    s: &crate::Shared,
+    plan: &crate::facts::Plan,
+    d: fg_logic::diagram::Diagram,
+) -> fg_model::Result<serde_json::Value> {
+    use fg_logic::ir::Name;
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut json = serde_json::to_value(&d).map_err(|e| fg_model::Error::Invalid(e.to_string()))?;
+    let mut previews: BTreeMap<String, Vec<serde_json::Map<String, serde_json::Value>>> = BTreeMap::new();
+    let tables: BTreeSet<&str> = d.boxes.iter().map(|b| b.id.split('.').next().unwrap_or(&b.id)).collect();
+    for t in tables.into_iter().filter(|t| plan.heads.get(*t).is_some_and(|h| h.1.is_some())) {
+        let q = format!("SELECT * FROM \"{}\" LIMIT 2", t.replace('"', "\"\""));
+        let batches = fg_store::sql::query(&s.store, &s.catalog, &q).await?;
+        let mut w = fg_deps_dylib::fg_deps::arrow_json::ArrayWriter::new(vec![]);
+        (w.write_batches(&batches.iter().collect::<Vec<_>>())?, w.finish()?);
+        previews.insert(t.to_owned(), serde_json::from_slice(&w.into_inner()).unwrap_or_default());
+    }
+    let mut stored = BTreeMap::new();
+    let boxes = json["boxes"].as_array_mut().into_iter().flatten().filter_map(|b| b.as_object_mut());
+    for (b, drawn) in boxes.zip(&d.boxes) {
+        let (table, col) = drawn.id.split_once('.').map_or((&drawn.id[..], None), |(t, c)| (t, Some(c)));
+        let keep = |r: &serde_json::Map<_, _>| match col {
+            Some(c) => r
+                .iter()
+                .filter(|(k, _)| *k == "_id" || *k == c)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            None => r.clone(),
+        };
+        if let Some(rows) = previews.get(table) {
+            b.insert("preview".into(), rows.iter().map(keep).collect::<Vec<_>>().into());
+        }
+        let name = Name::Column { table: table.to_owned(), column: col.unwrap_or_default().to_owned() };
+        let of = col.and(crate::facts::columns_of(&plan.graph, &[name]));
+        let Some([(c, key)]) = of.as_deref() else { continue };
+        let Some(&(t, Some(head))) = plan.heads.get(table) else {
+            b.insert("state".into(), "new".into());
+            continue;
+        };
+        if let std::collections::btree_map::Entry::Vacant(e) = stored.entry(t) {
+            e.insert(futures::try_join!(
+                s.catalog.recipes(t),
+                s.catalog.files(t, head),
+                s.catalog.coverage(t)
+            )?);
+        }
+        let (recipes, files, coverage) = &stored[&t];
+        let state = match recipes.iter().find(|r| &r.column_name == c && r.removed.is_none()) {
+            None => "new",
+            Some(r) if r.recipe != *key => "code-behind",
+            Some(_) if crate::facts::covered(files, coverage, &[(c.clone(), *key)], recipes) => "current",
+            Some(_) => "data-behind",
+        };
+        b.insert("state".into(), state.into());
+    }
+    Ok(json)
+}
+
 #[cfg(test)]
 #[path = "tests/pipeline.rs"]
 mod tests;

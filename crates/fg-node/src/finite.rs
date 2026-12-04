@@ -53,13 +53,18 @@ const HELD: usize = 64 << 20;
 
 impl LazyView {
     pub(crate) async fn build(&mut self, force: bool) -> Result<Vec<Event>> {
-        let typed = |s: &SchemaRef| force || s.fields().iter().all(|f| !untyped(f.data_type()));
-        let Some(p) = self.pending.take_if(|p| p.live.iter().all(|l| l.1.as_ref().is_some_and(typed))) else {
+        let is_of = |sql: &str| fg_store::classify::is_of(sql) || sql.contains(" WHERE __fg_type = '");
+        let typed = |sql: &str, s: &SchemaRef| {
+            force || is_of(sql) || s.fields().iter().all(|f| !untyped(f.data_type()))
+        };
+        let Some(p) =
+            self.pending.take_if(|p| p.live.iter().all(|l| l.1.as_ref().is_some_and(|s| typed(&p.sql, s))))
+        else {
             return Ok(vec![]);
         };
         let mut live: Vec<(String, SchemaRef)> =
             p.live.into_iter().map(|(n, s)| (n, s.expect("known"))).collect();
-        let of = |s: &Schema| fg_store::classify::is_of(&p.sql) && s.column_with_name("__fg_type").is_some();
+        let of = |s: &Schema| is_of(&p.sql) && s.column_with_name("__fg_type").is_some();
         let open: Vec<_> = live.iter().filter(|l| l.1 == ids() || of(&l.1)).map(|l| l.0.clone()).collect();
         while let Err(e) = crate::zset::Linear::plan(&p.ctx, &p.sql, &live).await {
             let Some((t, name)) = fg_store::classify::missing(&e, &open) else { break };

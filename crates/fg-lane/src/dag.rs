@@ -16,27 +16,42 @@ pub(crate) fn build_dag(items: &[Item]) -> Result<(DepMap, Vec<String>), Error> 
     let mut all_bindings: HashSet<String> = HashSet::new();
 
     for item in items {
-        let Item::Let { pat, value, .. } = item else { continue };
-        for name in pat.bound_names() {
-            all_bindings.insert(name.to_string());
-            deps.entry(name.to_string()).or_default();
-        }
-        if let Expr::TableBlock(tb, _) = value
-            && let Some(t) = pat.bound_names().first()
-        {
-            tables.insert((*t).to_string());
-            for col in &tb.columns {
-                for c in col.pat.bound_names() {
-                    let key = format!("{t}.{c}");
-                    computed_cols.insert(key.clone());
-                    deps.entry(key).or_default();
+        match item {
+            Item::OpDecl { name, .. } | Item::ActorDecl { name, .. } => {
+                all_bindings.insert(name.clone());
+                deps.entry(name.clone()).or_default();
+            }
+            Item::Let { pat, value, .. } => {
+                for name in pat.bound_names() {
+                    all_bindings.insert(name.to_string());
+                    deps.entry(name.to_string()).or_default();
+                }
+                if let Expr::TableBlock(tb, _) = value
+                    && let Some(t) = pat.bound_names().first()
+                {
+                    tables.insert((*t).to_string());
+                    for col in &tb.columns {
+                        for c in col.pat.bound_names() {
+                            let key = format!("{t}.{c}");
+                            computed_cols.insert(key.clone());
+                            deps.entry(key).or_default();
+                        }
+                    }
                 }
             }
+            _ => {}
         }
     }
 
     let ctx = RefCtx { bindings: &all_bindings, tables: &tables, computed_cols: &computed_cols };
     for item in items {
+        if let Item::OpDecl { name, value, .. } | Item::ActorDecl { name, value, .. } = item {
+            let mut refs = BTreeSet::new();
+            ctx.collect(value, &mut refs, None);
+            refs.remove(name);
+            deps.entry(name.clone()).or_default().extend(refs);
+            continue;
+        }
         let Item::Let { pat, value, .. } = item else { continue };
         match value {
             Expr::TableBlock(tb, _) => {
@@ -158,7 +173,9 @@ impl RefCtx<'_> {
             Expr::TableBlock(tb, _) => {
                 tb.sources.iter().for_each(|s| self.collect(&s.expr, out, cur_tbl));
                 tb.columns.iter().for_each(|c| self.collect(&c.value, out, cur_tbl));
+                tb.inline_rows.iter().for_each(|r| self.collect(r, out, cur_tbl));
             }
+            Expr::Spread(inner, _) => self.collect(inner, out, cur_tbl),
             Expr::List(xs, _) | Expr::Tuple(xs, _) => {
                 xs.iter().for_each(|x| self.collect(x, out, cur_tbl));
             }

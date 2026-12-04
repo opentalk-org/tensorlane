@@ -31,7 +31,7 @@ let web_logs $= {
 }
 
 let web_events $= {
-    from emit_canonical_web(web_logs.ts, web_logs.scored, key = "id")
+    from[key = "id"] emit_canonical_web(web_logs.ts, web_logs.scored)
 }
 
 // Source 2: Auth token logs (1,000 wide rows, later 5 updated & 5 deleted)
@@ -47,7 +47,7 @@ let auth_logs $= {
 }
 
 let auth_events $= {
-    from emit_canonical_auth(auth_logs.ts, auth_logs.scored, key = "id")
+    from[key = "id"] emit_canonical_auth(auth_logs.ts, auth_logs.scored)
 }
 
 // Source 3: DB audit logs (800 wide rows, later +150 appended)
@@ -62,15 +62,11 @@ let db_logs $= {
 }
 
 let db_events $= {
-    from emit_canonical_db(db_logs.ts, db_logs.scored, key = "id")
+    from[key = "id"] emit_canonical_db(db_logs.ts, db_logs.scored)
 }
 
 // Multi-writer unified security events table (3 writers)
-let events $= {
-    from web_events
-    from auth_events
-    from db_events
-}
+let events $= [...web_events, ...auth_events, ...db_events]
 
 // Downstream SQL views
 let high_risk_events_view $= sql`
@@ -93,37 +89,8 @@ let source_risk_view $= sql`
 
 // Cross-source per-user session timeline & lateral-movement detector
 let user_sessions $= {
-    from user_session_stream(stream(events), by = "user_id", resume = "state")
+    from user_session_stream(stream(events, by = "user_id"), resume = "state")
 }
 
 // Global security posture Value op
 let posture_val $= security_posture_value(stream(events))
-
-// Tuning & execution
-tune parse_web_log(retries = 2)
-tune enrich_web_ip(concurrency = 16, retries = 1)
-tune score_web_risk(retries = 1)
-tune emit_canonical_web(retries = 1)
-tune parse_auth_log(retries = 2)
-tune enrich_auth_ip(concurrency = 16, retries = 1)
-tune score_auth_risk(retries = 1)
-tune emit_canonical_auth(retries = 1)
-tune parse_db_log(retries = 2)
-tune score_db_risk(retries = 1)
-tune emit_canonical_db(retries = 1)
-tune user_session_stream(retries = 1)
-tune security_posture_value(retries = 1)
-
-run unify_logs(
-    web_logs,
-    auth_logs,
-    db_logs,
-    web_events,
-    auth_events,
-    db_events,
-    events,
-    high_risk_events_view,
-    source_risk_view,
-    user_sessions,
-    posture_val,
-)

@@ -19,16 +19,14 @@ let orders $= {
   fee_cents $= compute_fees_batch(orders.qty, orders.price_cents)
 }
 
-let fills $= {
-  from expand_fills(
-    orders.id,
-    orders.account,
-    orders.side,
-    orders.qty,
-    orders.price_cents,
-    orders.fee_cents,
-  )
-}
+let fills $= expand_fills(
+  orders.id,
+  orders.account,
+  orders.side,
+  orders.qty,
+  orders.price_cents,
+  orders.fee_cents,
+)
 
 // Phase 1: Full live clearing DAG
 let live_orders $= {
@@ -40,17 +38,16 @@ let live_orders $= {
   fee_cents $= compute_fees_batch(live_orders.qty, live_orders.price_cents)
 }
 
-let risk_limits $= {
-  from [
-    { id = "ACC_1", max_pos = 500 },
-    { id = "ACC_2", max_pos = 300 },
-    { id = "ACC_3", max_pos = 1000 },
-  ]
-}
+let risk_limits $= [
+  { id: "ACC_1", max_pos: 500 },
+  { id: "ACC_2", max_pos: 300 },
+  { id: "ACC_3", max_pos: 1000 },
+]
 
-let account_positions $= {
-  from track_positions(stream(live_orders), by = "account", resume = "state")
-}
+let account_positions $= track_positions(
+  stream(live_orders, by = "account"),
+  resume = "state",
+)
 
 let enriched_orders $= sql`
   SELECT
@@ -73,20 +70,3 @@ let order_totals $= sql`
   FROM ${live_orders}
   GROUP BY account
 `
-
-tune compute_fees_batch(batch = Batch(max_items = 4, max_wait_ms = 10))
-
-run test_1ton_follow(orders.fee_cents, fills, follow = true)
-run live_engine(
-  live_orders.fee_cents,
-  account_positions,
-  enriched_orders,
-  order_totals,
-  follow = true,
-)
-run catchup_finite(
-  live_orders.fee_cents,
-  account_positions,
-  enriched_orders,
-  order_totals,
-)

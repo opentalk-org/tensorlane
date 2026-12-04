@@ -101,3 +101,47 @@ fn a_stage_reading_a_stream_keys_its_cells_and_coverage_on_its_version() {
     assert_ne!(v3.streams, v4.streams, "a change of the stream changes every cell key");
     assert_ne!(v3.recipe(), v4.recipe(), "and the recipe its coverage holds");
 }
+
+#[test]
+fn named_rows_writer_in_loop_lease_is_not_skipped() {
+    let op = OpSpec::new("train", Key([8; 16]), "python", "m:train");
+    let mut g = GraphSpec::default();
+    let rows = Name::Rows("policy_raw".into());
+    g.nodes.insert(
+        rows.clone(),
+        Node::Rows {
+            op: op.clone(),
+            params: Default::default(),
+            constants: Key::default(),
+            over: None,
+            id_field: "id".into(),
+            by: None,
+        },
+    );
+    let w_named = Name::Writer { table: "_pu".into(), source: "policy_raw".into() };
+    g.nodes.insert(w_named.clone(), Node::Writer { column: None, rank: Some(0) });
+    let anon = Name::Rows("_anon".into());
+    g.nodes.insert(
+        anon.clone(),
+        Node::Rows {
+            op,
+            params: Default::default(),
+            constants: Key::default(),
+            over: None,
+            id_field: "id".into(),
+            by: None,
+        },
+    );
+    let w_anon = Name::Writer { table: "dst".into(), source: "_anon".into() };
+    g.nodes.insert(w_anon.clone(), Node::Writer { column: None, rank: Some(0) });
+    let ir = LeaseIr { graph: g, run: vec![rows, w_named, anon, w_anon], read: vec![] };
+    let mut lease = Lease::new(JobId(1), GenId(1), TableId(1), Work::Graph(ir.encode()), 1..9);
+    lease.heads = vec![
+        ("policy_raw".into(), TableId(1), None),
+        ("_pu".into(), TableId(2), None),
+        ("_anon".into(), TableId(3), None),
+        ("dst".into(), TableId(4), None),
+    ];
+    let ws = crate::writer::writers(&lease, &ir).unwrap();
+    assert_eq!(ws.len(), 1, "named source writer runs in loop; unnamed _anon writer is still skipped");
+}

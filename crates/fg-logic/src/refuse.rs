@@ -220,12 +220,12 @@ fn arg_rule(
         }
         Param::Value { value: v, .. } => {
             let value = Name::Value(v.clone());
-            // A cycle when it reads the table whole, or a column of it this run computes.
-            let computed =
-                |c: &String| sel.run.contains(&Name::Column { table: table.into(), column: c.clone() });
+            // A cycle when it reads the table whole, or a column that depends on `name`.
+            let cyclic =
+                |c: &String| depends_on(g, &Name::Column { table: table.into(), column: c.clone() }, name);
             let reads = |p: &Param| {
                 matches!(p, Param::Stream { table: t, column, .. }
-                if t == table && column.as_ref().is_none_or(computed))
+                if t == table && column.as_ref().is_none_or(cyclic))
             };
             let own =
                 matches!(g.nodes.get(&value), Some(n @ Node::Value { .. }) if n.params().values().any(reads));
@@ -237,6 +237,20 @@ fn arg_rule(
         _ => unreachable!("leaves are columns and values"),
     }
     Ok(())
+}
+
+/// Whether `from` equals `target` or transitively depends on it in `g`.
+fn depends_on(g: &GraphSpec, from: &Name, target: &Name) -> bool {
+    let (mut seen, mut stack) = (BTreeSet::new(), vec![from.clone()]);
+    while let Some(cur) = stack.pop() {
+        if &cur == target {
+            return true;
+        }
+        if seen.insert(cur.clone()) {
+            stack.extend(g.deps(&cur));
+        }
+    }
+    false
 }
 
 /// The tables `name` reads directly.

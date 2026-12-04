@@ -14,7 +14,7 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
 def _sha(data: bytes) -> str:
@@ -196,12 +196,12 @@ def main() -> None:
         p.append("media", rows)
         p.append("zip_test", [{"id": "z1"}])
 
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         print(f"[plan] {pln}")
 
-        job_a = p.run_lane(TLANE_PATH, target="phase_a").wait(60)
+        job_a = p.run_lane(TRUN_PATH, target="phase_a").wait(60)
         assert job_a.status == "succeeded", (
             f"phase_a failed: {job_a.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )
@@ -210,7 +210,7 @@ def main() -> None:
             assert m_rows[mid]["rinfo"]["full_sha"] == _sha(raw)
         assert m_rows["m_large"]["binfo"]["f0_sha"] == _sha(frame0_bytes)
 
-        job_z = p.run_lane(TLANE_PATH, target="zip_check").wait(60)
+        job_z = p.run_lane(TRUN_PATH, target="zip_check").wait(60)
         assert job_z.status == "succeeded", (
             f"zip_check failed: {job_z.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )

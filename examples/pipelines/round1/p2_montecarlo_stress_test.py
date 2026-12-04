@@ -26,7 +26,7 @@ import numpy as np
 
 import fieldgraph as fg
 
-TLANE_PATH = str(pathlib.Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(pathlib.Path(__file__).with_suffix(".trun"))
 
 STRATEGIES = ["EquityLS", "MacroCTA", "StatArb", "CreditRV", "VolArb", "MultiStrat"]
 
@@ -282,17 +282,17 @@ def main() -> None:
         pf_rows = make_portfolios()
         p = fg.project("montecarlo_stress_test", store=store_dir)
         p.replace("portfolios", pf_rows)
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         record("1_define_80pf_and_plan", time.perf_counter() - t0, {"portfolios": len(pf_rows), "plan": bool(pln)})
 
         t0 = time.perf_counter()
-        j_cold = p.run_lane(TLANE_PATH, target="stress_test").wait(60)
+        j_cold = p.run_lane(TRUN_PATH, target="stress_test").wait(60)
         record("2_cold_stress_test", time.perf_counter() - t0, {"status": j_cold.status})
 
         t0 = time.perf_counter()
-        j_warm = p.run_lane(TLANE_PATH, target="stress_test").wait(60)
+        j_warm = p.run_lane(TRUN_PATH, target="stress_test").wait(60)
         record("3_warm_stress_test", time.perf_counter() - t0, {"status": j_warm.status})
 
         jobs_info = p.sql("SELECT id, name, status FROM fg.jobs ORDER BY submitted").to_pylist()

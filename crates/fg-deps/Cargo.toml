@@ -31,6 +31,7 @@ lance-io.workspace = true
 lance-table.workspace = true
 libc.workspace = true
 object_store.workspace = true
+parquet.workspace = true
 rayon.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true

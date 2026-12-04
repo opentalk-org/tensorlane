@@ -1,7 +1,7 @@
 // Pipeline 3: Stateful Risk Actors, Crash Recovery, Contention & Concurrent Jobs
 // Source: pipeline3_actors_concurrency.py
 // Note: Imperative actor calls (submit_order, cancel_order, checkpoint, stop, crash_now,
-// multi-threaded contention, RecipeConflict redefinition, and job.cancel()) occur outside static .lane.
+// multi-threaded contention, RecipeConflict redefinition, and job.cancel()) occur outside static .tlane.
 
 from python("./pipeline3_actors_concurrency.py") import (
   OrderBookActor,
@@ -12,11 +12,11 @@ from python("./pipeline3_actors_concurrency.py") import (
 )
 
 // Stateful actors (Tests 1-6)
-let order_book = actor OrderBookActor(initial_cash = 10000000, idle = 5m)
-let risk_actor = actor ResumableRiskActor(resume = "state", idle = 5m)
-let mt_risk_actor = actor ResumableRiskActor(resume = "state", idle = 5m)
-let poly_actor = actor OrderBookActor(idle = 5m)
-let timed_actor = actor TimedOrderBookActor(idle = 5m)
+actor order_book = OrderBookActor(initial_cash = 10000000)
+actor risk_actor = ResumableRiskActor()
+actor mt_risk_actor = ResumableRiskActor()
+actor poly_actor = OrderBookActor()
+actor timed_actor = TimedOrderBookActor()
 
 // Concurrent job tables (Test 7)
 let jobs_a $= {
@@ -54,14 +54,3 @@ let jobs_e $= {
   x: int
   y $= slow_risk_v1(jobs_e.x)
 }
-
-tune OrderBookActor(retries = 1)
-tune TimedOrderBookActor(retries = 1, timeout = 200ms)
-tune ResumableRiskActor(retries = 1)
-
-run disjoint_a(jobs_a.y)
-run disjoint_b(jobs_b.y)
-run conflict_1(jobs_c.score)
-run to_cancel(jobs_d1.y)
-run survivor(jobs_d2.y)
-run same_1(jobs_e.y)

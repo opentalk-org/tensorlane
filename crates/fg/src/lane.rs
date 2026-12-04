@@ -8,20 +8,24 @@ use fg_model::ids::JobId;
 use fg_model::rpc::Rpc;
 use fg_model::{Error, Result};
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Add `.lane` and table-editing subcommands to `root`.
 pub(crate) fn commands(root: Command, located: impl Fn(Command) -> Command) -> Command {
+    let var_file = || Arg::new("var_file").long("var-file").action(ArgAction::Append);
+
     let check = Command::new("check")
         .about("Statically check a .lane file")
         .arg(Arg::new("file").required(true))
         .arg(Arg::new("strict").long("strict").action(ArgAction::SetTrue))
-        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue));
+        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue))
+        .arg(var_file());
 
     let plan = located(
         Command::new("plan")
             .about("Show static cache-hit and stale plan for a .lane file")
-            .arg(Arg::new("spec").value_name("file.lane[::target]").required(true)),
+            .arg(Arg::new("spec").value_name("file.lane[::target]").required(true))
+            .arg(var_file()),
     );
 
     let run = located(
@@ -34,7 +38,8 @@ pub(crate) fn commands(root: Command, located: impl Fn(Command) -> Command) -> C
             .arg(Arg::new("refresh").long("refresh").action(ArgAction::Append))
             .arg(Arg::new("tag").long("tag"))
             .arg(Arg::new("scratch").long("scratch").action(ArgAction::SetTrue))
-            .arg(Arg::new("replace").long("replace").action(ArgAction::Append)),
+            .arg(Arg::new("replace").long("replace").action(ArgAction::Append))
+            .arg(var_file()),
     );
 
     let preview = located(
@@ -118,7 +123,8 @@ pub(crate) async fn dispatch(m: &ArgMatches) -> Result<Option<i32>> {
 fn cmd_check(m: &ArgMatches) -> Result<i32> {
     let file = m.get_one::<String>("file").expect("required");
     let strict = m.get_flag("strict");
-    let report = lane::check_file(Path::new(file), strict)?;
+    let var_files = collect_paths(m, "var_file");
+    let report = lane::check_file_with_vars(Path::new(file), strict, &var_files)?;
     if m.get_flag("json") {
         let out = json!({
             "ok": true,
@@ -145,8 +151,9 @@ fn cmd_check(m: &ArgMatches) -> Result<i32> {
 async fn cmd_plan(m: &ArgMatches) -> Result<i32> {
     let spec = m.get_one::<String>("spec").expect("required");
     let (path, target) = lane::split_target_spec(spec);
-    let conn = connect_for_lane(m, &path).await?;
-    let report = lane::plan_file(&conn, &path, target.as_deref()).await?;
+    let var_files = collect_paths(m, "var_file");
+    let conn = connect_for_lane(m, &path, &var_files).await?;
+    let report = lane::plan_file_with_vars(&conn, &path, target.as_deref(), &var_files).await?;
     if m.get_flag("json") {
         println!("{}", serde_json::to_string_pretty(&report).map_err(|e| Error::Failed(e.to_string()))?);
         return Ok(0);
@@ -172,7 +179,7 @@ async fn cmd_run(m: &ArgMatches) -> Result<i32> {
     let job = if opts.scratch {
         lane::run_scratch(&path, opts).await?
     } else {
-        let conn = connect_for_lane(m, &path).await?;
+        let conn = connect_for_lane(m, &path, &opts.var_files).await?;
         let job = lane::run_file(&conn, &path, opts).await?;
         let state = conn.wait(&job).await?;
         if state != fg_model::record::JobState::Succeeded {
@@ -193,7 +200,7 @@ async fn cmd_preview(m: &ArgMatches) -> Result<i32> {
     let limit = *m.get_one::<usize>("limit").expect("defaulted");
     let ids = collect_strings(m, "id");
     let (path, _) = lane::split_target_spec(spec);
-    let conn = connect_for_lane(m, &path).await?;
+    let conn = connect_for_lane(m, &path, &[]).await?;
     let report = lane::preview(&conn, spec, limit, ids).await?;
     println!("{}", serde_json::to_string_pretty(&report).map_err(|e| Error::Failed(e.to_string()))?);
     Ok(0)
@@ -265,6 +272,7 @@ pub(crate) fn parse_run_opts(m: &ArgMatches, target: Option<String>) -> LaneRunO
         tag: m.get_one::<String>("tag").cloned(),
         scratch: m.get_flag("scratch"),
         replace: collect_strings(m, "replace"),
+        var_files: collect_paths(m, "var_file"),
     }
 }
 
@@ -272,12 +280,16 @@ fn collect_strings(m: &ArgMatches, id: &str) -> Vec<String> {
     m.get_many::<String>(id).map(|vs| vs.cloned().collect()).unwrap_or_default()
 }
 
+fn collect_paths(m: &ArgMatches, id: &str) -> Vec<PathBuf> {
+    m.get_many::<String>(id).map(|vs| vs.map(PathBuf::from).collect()).unwrap_or_default()
+}
+
 /// Connect using CLI flags, falling back to `project("...", store = "...")` from the `.lane` file.
-async fn connect_for_lane(m: &ArgMatches, path: &Path) -> Result<crate::Conn> {
+async fn connect_for_lane(m: &ArgMatches, path: &Path, var_files: &[PathBuf]) -> Result<crate::Conn> {
     if m.get_one::<String>("cluster").is_some() || m.get_one::<String>("project").is_some() {
         return crate::connect(m, false).await;
     }
-    let (_, lowered) = lane::lower_file(path, false)?;
+    let (_, lowered) = lane::lower_file_with_vars(path, false, var_files)?;
     let project = lowered.project.ok_or_else(|| {
         Error::Invalid("--project or FG_PROJECT (or project(...) in .lane) is required".into())
     })?;

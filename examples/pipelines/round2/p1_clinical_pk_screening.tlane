@@ -44,16 +44,3 @@ let arm_summary = sql`
     GROUP BY arm
     ORDER BY arm
 `
-
-# ── Placement, tuning, and run targets ────────────────────────────────────────
-
-tune estimate_pk_clearance(retries = 3)
-
-worker cpu_default(
-    ops = [normalize_assay, estimate_pk_clearance, flag_toxicity_risk],
-    memory = 512MB,
-    count = 2,
-)
-
-run p1_proto_initial(lab_draws)
-run p1_fixed_overwrite(lab_draws.pk)

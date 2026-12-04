@@ -1,7 +1,7 @@
 // Pipeline 2: Multi-Epoch Checkpointed Trainer + Nested Blobs/Tensors + Crash/Resume + Pin/GC
 // Source: pipeline2_checkpoint_blobs_gc.py
 // Note: Imperative lifecycle operations (job.pin(), ds.append(), ds.update(), p.gc(),
-// FOR VERSION AS OF time-travel, and subprocess reopen) occur outside static .lane.
+// FOR VERSION AS OF time-travel, and subprocess reopen) occur outside static .tlane.
 
 from python("./pipeline2_checkpoint_blobs_gc.py") import (
   EpochMetric,
@@ -19,8 +19,8 @@ let train_data $= {
   feat: tensor
   patch: tensor
   opt_tensor: tensor?
-  raw_file: path
-  meta_dir: path
+  raw_file: blob
+  meta_dir: blob
   tag: str
 }
 
@@ -32,9 +32,7 @@ let train_stream_out $= train_stream(
   resume = "ckpt",
 )
 
-let epoch_metrics $= {
-  from train_stream_out[EpochMetric]
-}
+let epoch_metrics $= train_stream_out[EpochMetric]
 
 let ckpts $= {
   from train_stream_out[ModelCheckpoint]
@@ -49,8 +47,3 @@ let ckpts $= {
 }
 
 let train_summary $= train_stream_out.return
-
-tune train_stream(retries = 1)
-tune verify_checkpoint_op(retries = 2)
-
-run train_v1_sigkill_resume(train_stream_out, ckpts)

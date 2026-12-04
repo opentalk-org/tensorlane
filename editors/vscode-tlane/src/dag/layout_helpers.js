@@ -1,5 +1,7 @@
 "use strict";
 
+const crypto = require("crypto");
+
 const COMPONENT_GAP_X = 64;
 const COMPONENT_GAP_Y = 48;
 const MAX_VIS_COLS = 64;
@@ -10,6 +12,9 @@ const ELK_GROUP_PREFIX = "__grp__:";
 
 const isTableKind = (n) =>
   Boolean(n && (n.kind === "editable" || n.kind === "table" || n.kind === "loop" || n.isEditableRoot));
+
+const hasColumnRows = (n) =>
+  isTableKind(n) || Boolean(n && n.kind === "view" && n.columns && n.columns.length > 0);
 
 const ELK_OPTIONS = {
   "elk.algorithm": "layered",
@@ -25,12 +30,57 @@ const ELK_OPTIONS = {
   "elk.layered.spacing.edgeEdgeBetweenLayers": "12",
   "elk.layered.crossingMinimization.strategy": "LAYER_SWEEP",
   "elk.layered.crossingMinimization.greedySwitch.type": "TWO_SIDED",
-  "elk.layered.thoroughness": "20",
+  "elk.layered.thoroughness": "7",
   "elk.layered.layering.strategy": "NETWORK_SIMPLEX",
   "elk.layered.nodePlacement.strategy": "BRANDES_KOEPF",
   "elk.layered.nodePlacement.bk.fixedAlignment": "BALANCED",
   "elk.layered.nodePlacement.favorStraightEdges": "true",
 };
+
+function buildElkOptions(nodeCount, isPrelim) {
+  let thoroughness = "7";
+  if (isPrelim) thoroughness = nodeCount > 60 ? "1" : "3";
+  else if (nodeCount > 140) thoroughness = "1";
+  else if (nodeCount > 60) thoroughness = "3";
+  const greedySwitch = nodeCount > 120 ? "OFF" : isPrelim ? "ONE_SIDED" : "TWO_SIDED";
+  return {
+    ...ELK_OPTIONS,
+    "elk.layered.thoroughness": thoroughness,
+    "elk.layered.crossingMinimization.greedySwitch.type": greedySwitch,
+  };
+}
+
+const GRAPH_CACHE_MAX = 8;
+const graphCache = new Map();
+
+function computeGraphCacheKey(modules, planState) {
+  const h = crypto.createHash("sha1");
+  for (const mod of modules) {
+    h.update(mod.filePath || "");
+    h.update("\0");
+    h.update(mod.rawText || "");
+    h.update("\0");
+  }
+  h.update(planState ? JSON.stringify(planState) : "");
+  return h.digest("hex");
+}
+
+function getCachedGraph(key) {
+  if (!graphCache.has(key)) return null;
+  const val = graphCache.get(key);
+  graphCache.delete(key);
+  graphCache.set(key, val);
+  return val;
+}
+
+function setCachedGraph(key, value) {
+  if (graphCache.has(key)) graphCache.delete(key);
+  graphCache.set(key, value);
+  if (graphCache.size > GRAPH_CACHE_MAX) {
+    const oldest = graphCache.keys().next().value;
+    graphCache.delete(oldest);
+  }
+}
 
 const round2 = (v) => Math.round(v * 100) / 100;
 
@@ -53,11 +103,12 @@ function computeNodeBox(n, inCount, hasPrimaryOut) {
     };
   }
   const headerH = 30;
+  const badgeH = n.kind === "view" && n.sqlBadges && n.sqlBadges.length > 0 ? 22 : 0;
   const padTop = 8;
   const rowH = 20;
   const padBot = 10;
-  const bodyStartY = headerH + modH + padTop;
-  if (isTableKind(n)) {
+  const bodyStartY = headerH + modH + badgeH + padTop;
+  if (hasColumnRows(n)) {
     const colCount = (n.columns || []).length;
     const visCols = Math.min(colCount, MAX_VIS_COLS);
     const topRows = Math.max(inCount, hasPrimaryOut ? 1 : 0);
@@ -318,7 +369,12 @@ module.exports = {
   MAX_VIS_COLS,
   MOD_SUB_H,
   isTableKind,
+  hasColumnRows,
   ELK_OPTIONS,
+  buildElkOptions,
+  computeGraphCacheKey,
+  getCachedGraph,
+  setCachedGraph,
   round2,
   computeNodeBox,
   markBackEdges,

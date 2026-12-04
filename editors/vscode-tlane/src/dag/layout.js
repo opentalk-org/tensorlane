@@ -3,8 +3,9 @@
 const ELK = require("elkjs/lib/elk.bundled.js");
 const {
   MAX_VIS_COLS,
-  isTableKind,
+  hasColumnRows,
   ELK_OPTIONS,
+  buildElkOptions,
   round2,
   computeNodeBox,
   markBackEdges,
@@ -24,7 +25,7 @@ async function layoutComponent(compNodes, compEdges, edgeIndexMap) {
   const compNodeById = new Map(compNodes.map((n) => [n.id, n]));
   const visColSets = new Map();
   for (const n of compNodes) {
-    if (isTableKind(n)) {
+    if (hasColumnRows(n)) {
       visColSets.set(n.id, new Set((n.columns || []).slice(0, MAX_VIS_COLS).map((c) => c.name)));
     }
   }
@@ -38,7 +39,7 @@ async function layoutComponent(compNodes, compEdges, edgeIndexMap) {
 
   const outPortKey = (e) => {
     const src = compNodeById.get(e.from);
-    if (src && isTableKind(src) && e.fromPort && e.fromPort.startsWith("outCol:")) {
+    if (src && hasColumnRows(src) && e.fromPort && e.fromPort.startsWith("outCol:")) {
       const colName = e.fromPort.slice(7);
       if (visColSets.get(e.from).has(colName)) return `out:${e.from}:outCol:${colName}`;
     }
@@ -46,7 +47,7 @@ async function layoutComponent(compNodes, compEdges, edgeIndexMap) {
   };
   const inPortKey = (e) => {
     const dst = compNodeById.get(e.to);
-    if (dst && isTableKind(dst) && e.toPort && e.toPort.startsWith("inCol:")) {
+    if (dst && hasColumnRows(dst) && e.toPort && e.toPort.startsWith("inCol:")) {
       const colName = e.toPort.slice(6);
       if (visColSets.get(e.to).has(colName)) return `in:${e.to}:inCol:${colName}`;
     }
@@ -60,7 +61,7 @@ async function layoutComponent(compNodes, compEdges, edgeIndexMap) {
     for (const n of compNodes) {
       const allIns = inEdgesByNode.get(n.id) || [];
       const allOuts = outEdgesByNode.get(n.id) || [];
-      const isTbl = isTableKind(n);
+      const isTbl = hasColumnRows(n);
       const visCols = isTbl ? (n.columns || []).slice(0, MAX_VIS_COLS) : [];
       const visColSet = visColSets.get(n.id) || new Set();
 
@@ -156,7 +157,12 @@ async function layoutComponent(compNodes, compEdges, edgeIndexMap) {
       targets: [inPortKey(e)],
     }));
 
-    return { id: "root", layoutOptions: ELK_OPTIONS, children, edges: elkEdges };
+    return {
+      id: "root",
+      layoutOptions: buildElkOptions(compNodes.length, !fixedPos),
+      children,
+      edges: elkEdges,
+    };
   };
 
   let portOrder = null;

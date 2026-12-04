@@ -54,7 +54,7 @@ let readings $= {
 
 // Per-device stateful rolling-window anomaly detector
 let rolling_alerts $= {
-    from device_rolling_anomaly(stream(readings), by = "device_id", resume = "state")
+    from device_rolling_anomaly(stream(readings, by = "device_id"), resume = "state")
 }
 
 // SQL views
@@ -96,33 +96,3 @@ let high_risk_alerts_view $= sql`
 // Global N->1 Value ops
 let fleet_val $= fleet_health_summary(stream(device_enriched_view))
 let zone_val $= zone_risk_report(stream(device_enriched_view))
-
-// Tuning & execution
-tune decode_packet(retries = 2)
-tune calibrate_temp(retries = 1)
-tune calibrate_vib(retries = 1)
-tune extract_diag_score(retries = 1)
-tune batch_fft_features(batch = Batch(max_items = 256, max_wait_ms = 20), retries = 1)
-tune async_calib_lookup(concurrency = 16, retries = 1)
-tune compute_composite_risk(retries = 1)
-tune flag_anomaly(retries = 1)
-tune device_rolling_anomaly(retries = 1)
-tune fleet_health_summary(retries = 1)
-tune zone_risk_report(retries = 1)
-
-run cold_20k(
-    readings,
-    rolling_alerts,
-    device_summary_view,
-    device_enriched_view,
-    high_risk_alerts_view,
-    fleet_val,
-)
-run wip_zone_report(zone_val)
-run overwrite_keep(
-    readings.anom_flag,
-    device_summary_view,
-    device_enriched_view,
-    fleet_val,
-    keep = [flag_anomaly],
-)

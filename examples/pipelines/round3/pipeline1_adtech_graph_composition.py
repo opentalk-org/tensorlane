@@ -12,7 +12,7 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
 # ── Record types for union-typed stream ─────────────────────────────────────────
@@ -302,12 +302,12 @@ def main() -> None:
         p.append("us_events", make_events("US", "USD"))
         p.append("eu_events", make_events("EU", "EUR"))
 
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         print(f"[plan] {pln}")
 
-        job = p.run_lane(TLANE_PATH, target="phase1_attribution").wait(60)
+        job = p.run_lane(TRUN_PATH, target="phase1_attribution").wait(60)
         assert job.status == "succeeded", (
             f"job failed: {job.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )

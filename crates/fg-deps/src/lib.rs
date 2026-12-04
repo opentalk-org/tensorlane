@@ -26,6 +26,7 @@ pub use lance_io;
 pub use lance_table;
 pub use libc;
 pub use object_store;
+pub use parquet;
 pub use rcgen;
 pub use reqwest;
 pub use rustls;

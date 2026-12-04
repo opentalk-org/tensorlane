@@ -28,7 +28,7 @@ from pathlib import Path
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
 class WeatherContext(TypedDict):
@@ -326,12 +326,12 @@ def main() -> None:
             p = fg.project("satellite_wip", store=store_dir)
             p.append("tiles", make_tiles(60))
 
-            chk = p.check_lane(TLANE_PATH)
+            chk = p.check_lane(TRUN_PATH)
             assert chk["ok"], chk
-            pln = p.plan_lane(TLANE_PATH)
+            pln = p.plan_lane(TRUN_PATH)
             print("plan:", pln)
 
-            job = p.run_lane(TLANE_PATH)
+            job = p.run_lane(TRUN_PATH)
             job.wait(60)
             # 2 intentional poison rows (T0017 perm_cal_fail, T0042 batch_oom) -> partial;
             # 3 flaky_twice rows recover via retries = 3 -> 58/60 tiles succeed.

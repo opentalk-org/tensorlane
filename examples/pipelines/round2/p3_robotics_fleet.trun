@@ -1,0 +1,62 @@
+import ./p3_robotics_fleet.tlane
+
+project("robotics_fleet")
+
+tune [normalize_pose, battery_burn, obstacle_risk, route_optimizer](
+    batch = Batch(max_items = 256),
+)
+tune [classify_mission, dispatch_score](batch = Batch(max_items = 32))
+tune charging_scheduler(resume = "state", idle = 5m)
+
+worker fleet_rows(
+    ops = [
+        adapt_lidar,
+        adapt_vision,
+        adapt_override,
+        normalize_pose,
+        battery_burn,
+        obstacle_risk,
+        route_optimizer,
+    ],
+    cpu = 1,
+    memory = 512MB,
+    count = 2,
+)
+worker fleet_streams(ops = [fleet_health], cpu = 0.5, memory = 256MB, count = 1)
+worker actor_pool(ops = [charging_scheduler], cpu = 0.5, memory = 256MB, count = 1)
+worker live_row_pool(
+    ops = [classify_mission, dispatch_score, mission_dispatch_expand],
+    cpu = 0.5,
+    memory = 256MB,
+    count = 1,
+)
+
+run p3_limit60_sample(
+    lidar_adapted,
+    vision_adapted,
+    override_adapted,
+    fleet_events,
+    zone_summary,
+    limit = 60,
+)
+run p3_full_3k(
+    lidar_adapted,
+    vision_adapted,
+    override_adapted,
+    fleet_events,
+    zone_summary,
+    fleet_health_val,
+)
+run p3_keep_refactored_risk(
+    lidar_adapted,
+    fleet_events,
+    zone_summary,
+    keep = [obstacle_risk],
+)
+run p3_sliced_refresh(
+    fleet_events.route,
+    refresh = { route_optimizer = high_risk_slice },
+)
+run p3_whole_refresh(fleet_events.battery, refresh = [battery_burn])
+run p3_live_follow(live_missions, live_alerts, follow = true)
+run p3_post_follow_dispatch(dispatch_log)

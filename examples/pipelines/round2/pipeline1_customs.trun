@@ -1,0 +1,10 @@
+import ./pipeline1_customs.tlane
+
+project("customs_hs_triage")
+
+tune classify_hs(concurrency = 10, retries = 2)
+tune estimate_duty(retries = 2)
+
+run p1_cold(shipments.hs, shipments.duty)
+run p1_single_use_op(exposure_audit)
+run p1_fixed_recovery(shipments.duty)

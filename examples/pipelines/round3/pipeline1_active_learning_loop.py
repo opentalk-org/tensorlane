@@ -243,7 +243,7 @@ def make_seeds() -> list[dict]:
     return rows
 
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
 def main() -> None:
@@ -254,12 +254,12 @@ def main() -> None:
         seeds = make_seeds()
         p.append("seed_data", seeds)
 
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         print(f"[plan] {pln}")
 
-        job = p.run_lane(TLANE_PATH, target="rl_initial").wait(60)
+        job = p.run_lane(TRUN_PATH, target="rl_initial").wait(60)
         print(f"[run rl_initial] status={job.status} in {time.monotonic() - t_start:.2f}s")
         assert job.status == "succeeded", (
             f"job failed: {job.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
@@ -271,7 +271,7 @@ def main() -> None:
         ).to_pylist()
         assert len(pol_rows) == len(ref_pols), f"expected {len(ref_pols)} policies, got {len(pol_rows)}"
 
-        job2 = p.run_lane(TLANE_PATH, target="post_calib").wait(60)
+        job2 = p.run_lane(TRUN_PATH, target="post_calib").wait(60)
         assert job2.status == "succeeded", f"post_calib failed: {job2.status}"
         print(f"PIPELINE 1 FINISHED in {time.monotonic() - t_start:.2f}s (policies={len(pol_rows)}, ref_res={ref_res})")
 

@@ -6,24 +6,20 @@ from python("./pipeline1_sql_clearing.py") import (
   expand_ledger_legs,
 )
 
-let accounts $= {
-  from [
-    { id = "ACC_A", tier = "INST", credit_limit = 200000 },
-    { id = "ACC_B", tier = "INST", credit_limit = 150000 },
-    { id = "ACC_C", tier = "RETAIL", credit_limit = 50000 },
-    { id = "ACC_D", tier = "VIP", credit_limit = 500000 },
-    { id = "CLEARING_HOUSE", tier = "HOUSE", credit_limit = 10000000 },
-  ]
-}
+let accounts $= [
+  { id: "ACC_A", tier: "INST", credit_limit: 200000 },
+  { id: "ACC_B", tier: "INST", credit_limit: 150000 },
+  { id: "ACC_C", tier: "RETAIL", credit_limit: 50000 },
+  { id: "ACC_D", tier: "VIP", credit_limit: 500000 },
+  { id: "CLEARING_HOUSE", tier: "HOUSE", credit_limit: 10000000 },
+]
 
-let fx_rates $= {
-  from [
-    { id = "USD", usd_rate_bps = 10000 },
-    { id = "EUR", usd_rate_bps = 11000 },
-    { id = "GBP", usd_rate_bps = 12500 },
-    { id = "JPY", usd_rate_bps = 67 },
-  ]
-}
+let fx_rates $= [
+  { id: "USD", usd_rate_bps: 10000 },
+  { id: "EUR", usd_rate_bps: 11000 },
+  { id: "GBP", usd_rate_bps: 12500 },
+  { id: "JPY", usd_rate_bps: 67 },
+]
 
 let trades $= {
   id: str
@@ -35,25 +31,21 @@ let trades $= {
   risk_info $= risk_classify(trades.notional_cents, trades.currency, trades.fee_tier)
 }
 
-let adjustments $= {
-  from [
-    { id = "ADJ1", account_id = "ACC_A", currency = "USD", signed_cents = 5000 },
-    { id = "ADJ2", account_id = "CLEARING_HOUSE", currency = "USD", signed_cents = -5000 },
-    { id = "ADJ3", account_id = "ACC_C", currency = "EUR", signed_cents = -10000 },
-    { id = "ADJ4", account_id = "CLEARING_HOUSE", currency = "EUR", signed_cents = 10000 },
-  ]
-}
+let adjustments $= [
+  { id: "ADJ1", account_id: "ACC_A", currency: "USD", signed_cents: 5000 },
+  { id: "ADJ2", account_id: "CLEARING_HOUSE", currency: "USD", signed_cents: -5000 },
+  { id: "ADJ3", account_id: "ACC_C", currency: "EUR", signed_cents: -10000 },
+  { id: "ADJ4", account_id: "CLEARING_HOUSE", currency: "EUR", signed_cents: 10000 },
+]
 
-let ledger_legs $= {
-  from expand_ledger_legs(
-    trades.id,
-    trades.buyer_id,
-    trades.seller_id,
-    trades.notional_cents,
-    trades.currency,
-    trades.risk_info,
-  )
-}
+let ledger_legs $= expand_ledger_legs(
+  trades.id,
+  trades.buyer_id,
+  trades.seller_id,
+  trades.notional_cents,
+  trades.currency,
+  trades.risk_info,
+)
 
 let enriched_legs $= sql`
   SELECT
@@ -202,15 +194,3 @@ let high_val_unstored = sql(min_usd = 50000, ccy = "EUR")`
   FROM ${all_postings}
   WHERE abs_usd_cents >= :min_usd AND currency = :ccy
 `
-
-run wave1_all(
-  trades.risk_info,
-  ledger_legs,
-  enriched_legs,
-  all_postings,
-  account_balances,
-  ranked_postings,
-  risk_alerts,
-  high_val_stored,
-)
-run wave1_self_join(wash_trade_pairs)

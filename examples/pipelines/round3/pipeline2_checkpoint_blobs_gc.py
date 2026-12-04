@@ -15,7 +15,7 @@ import numpy as np
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
 @dataclasses.dataclass
@@ -261,14 +261,14 @@ def main() -> None:
         rows = make_dataset_rows(assets, n=12)
         p.append("train_data", rows)
 
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         print(f"[plan] {pln}")
 
-        job1 = p.run_lane(TLANE_PATH, target="train_v1_sigkill_resume").wait(60)
+        job1 = p.run_lane(TRUN_PATH, target="train_v1_sigkill_resume").wait(60)
         if job1.status != "succeeded":
-            job1 = p.run_lane(TLANE_PATH, target="train_v1_sigkill_resume").wait(60)
+            job1 = p.run_lane(TRUN_PATH, target="train_v1_sigkill_resume").wait(60)
         assert job1.status == "succeeded", (
             f"job failed: {job1.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )

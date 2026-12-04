@@ -80,12 +80,11 @@ let orders $= {
 
 // 1->N line-item expansion (~6,000 rows) + batched line-item risk scoring
 let line_items $= {
-    from expand_line_items(
+    from[key = "id"] expand_line_items(
         orders.id,
         orders.merchant,
         orders.skus_csv,
         orders.norm,
-        key = "id",
     )
 
     item_risk $= score_line_item(line_items.sku, line_items.unit_usd)
@@ -93,7 +92,7 @@ let line_items $= {
 
 // Stateful per-merchant velocity stream with checkpointing
 let velocity_events $= {
-    from merchant_velocity(stream(orders), by = "merchant", resume = "state")
+    from merchant_velocity(stream(orders, by = "merchant"), resume = "state")
 }
 
 // SQL views
@@ -123,29 +122,3 @@ let v_high_risk_queue $= sql`
 // Summary Value ops
 let port_val $= portfolio_summary(stream(orders))
 let item_val $= line_item_summary(stream(line_items))
-
-// Tuning & execution
-tune normalize_order(batch = Batch(max_items = 64))
-tune parse_payment_payload(batch = Batch(max_items = 64))
-tune hash_device_features(batch = Batch(max_items = 64))
-tune enrich_ip_intel(concurrency = 16)
-tune flaky_gateway_check(concurrency = 16, retries = 3)
-tune geo_mismatch_score(batch = Batch(max_items = 64))
-tune behavioral_score(batch = Batch(max_items = 64))
-tune fraud_composite_score(batch = Batch(max_items = 64))
-tune triage_decision(batch = Batch(max_items = 64))
-tune score_line_item(batch = Batch(max_items = 64))
-tune exploratory_vip_audit(batch = Batch(max_items = 64))
-
-run cold_run(
-    merchants,
-    orders,
-    line_items,
-    velocity_events,
-    v_orders_enriched,
-    v_merchant_rollup,
-    v_high_risk_queue,
-    port_val,
-    item_val,
-)
-run exploratory_vip_audit(orders.vip_audit)

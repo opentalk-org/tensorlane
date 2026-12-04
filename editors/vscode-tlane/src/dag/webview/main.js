@@ -150,6 +150,7 @@ searchInput.addEventListener("keydown", (ev) => {
     const n = nodeMap.get(firstId);
     if (n) {
       selectedNodeId = n.id;
+      invalidateMinimap();
       centerOnNode(n);
     }
   } else if (ev.key === "Escape") {
@@ -181,6 +182,7 @@ function resizeCanvas() {
   canvas.height = Math.round(viewH * dpr);
   canvas.style.width = viewW + "px";
   canvas.style.height = viewH + "px";
+  invalidateMinimap();
   scheduleRender();
 }
 
@@ -198,19 +200,24 @@ window.addEventListener("message", (event) => {
   }
 });
 
-function renderMinimap() {
-  const mw = minimapWrap.clientWidth || 192;
-  const mh = minimapWrap.clientHeight || 126;
-  const targetW = Math.round(mw * dpr);
-  const targetH = Math.round(mh * dpr);
-  if (minimapCanvas.width !== targetW || minimapCanvas.height !== targetH) {
-    minimapCanvas.width = targetW;
-    minimapCanvas.height = targetH;
+function rebuildMinimapOffscreen(mw, mh, targetW, targetH) {
+  if (!mmOffscreen) {
+    mmOffscreen = document.createElement("canvas");
+    mmOffCtx = mmOffscreen.getContext("2d");
+  }
+  if (mmOffW !== targetW || mmOffH !== targetH) {
+    mmOffscreen.width = targetW;
+    mmOffscreen.height = targetH;
+    mmOffW = targetW;
+    mmOffH = targetH;
   }
 
-  mctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  mctx.clearRect(0, 0, mw, mh);
-  if (!nodes.length) return;
+  mmOffCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  mmOffCtx.clearRect(0, 0, mw, mh);
+  if (!nodes.length) {
+    minimapDirty = false;
+    return;
+  }
 
   const b = getGraphBounds();
   const pad = 40;
@@ -224,23 +231,23 @@ function renderMinimap() {
   const oy = (mh - bh * s) / 2;
   mmTransform = { minX, minY, s, ox, oy };
 
-  mctx.strokeStyle = "rgba(148, 163, 184, 0.28)";
-  mctx.lineWidth = 1;
-  mctx.beginPath();
+  mmOffCtx.strokeStyle = "rgba(148, 163, 184, 0.28)";
+  mmOffCtx.lineWidth = 1;
+  mmOffCtx.beginPath();
   for (const e of edges) {
     if (e.routePoints && e.routePoints.length >= 2 && canUseElkRoute(e)) {
-      mctx.moveTo(ox + (e.routePoints[0].x - minX) * s, oy + (e.routePoints[0].y - minY) * s);
+      mmOffCtx.moveTo(ox + (e.routePoints[0].x - minX) * s, oy + (e.routePoints[0].y - minY) * s);
       for (let i = 1; i < e.routePoints.length; i++) {
-        mctx.lineTo(ox + (e.routePoints[i].x - minX) * s, oy + (e.routePoints[i].y - minY) * s);
+        mmOffCtx.lineTo(ox + (e.routePoints[i].x - minX) * s, oy + (e.routePoints[i].y - minY) * s);
       }
     } else {
       const pt = findEdgeEndpoints(e);
       if (!pt) continue;
-      mctx.moveTo(ox + (pt.sx - minX) * s, oy + (pt.sy - minY) * s);
-      mctx.lineTo(ox + (pt.tx - minX) * s, oy + (pt.ty - minY) * s);
+      mmOffCtx.moveTo(ox + (pt.sx - minX) * s, oy + (pt.sy - minY) * s);
+      mmOffCtx.lineTo(ox + (pt.tx - minX) * s, oy + (pt.ty - minY) * s);
     }
   }
-  mctx.stroke();
+  mmOffCtx.stroke();
 
   for (const n of nodes) {
     const hdr = classifyNodeHeader(n);
@@ -248,12 +255,36 @@ function renderMinimap() {
     const ny = oy + (n.y - minY) * s;
     const nw = Math.max(3, n.w * s);
     const nh = Math.max(2.5, n.h * s);
-    mctx.fillStyle = n.id === selectedNodeId ? "#609efa" : hdr.accent;
-    mctx.globalAlpha = n.id === selectedNodeId || n.id === hoveredNodeId ? 0.95 : 0.72;
-    mctx.fillRect(nx, ny, nw, nh);
+    mmOffCtx.fillStyle = n.id === selectedNodeId ? "#609efa" : hdr.accent;
+    mmOffCtx.globalAlpha = n.id === selectedNodeId || n.id === hoveredNodeId ? 0.95 : 0.72;
+    mmOffCtx.fillRect(nx, ny, nw, nh);
   }
-  mctx.globalAlpha = 1;
+  mmOffCtx.globalAlpha = 1;
+  minimapDirty = false;
+}
 
+function renderMinimap() {
+  const mw = minimapWrap.clientWidth || 192;
+  const mh = minimapWrap.clientHeight || 126;
+  const targetW = Math.round(mw * dpr);
+  const targetH = Math.round(mh * dpr);
+  if (minimapCanvas.width !== targetW || minimapCanvas.height !== targetH) {
+    minimapCanvas.width = targetW;
+    minimapCanvas.height = targetH;
+    minimapDirty = true;
+  }
+
+  if (minimapDirty || !mmOffscreen || mmOffW !== targetW || mmOffH !== targetH) {
+    rebuildMinimapOffscreen(mw, mh, targetW, targetH);
+  }
+
+  mctx.setTransform(1, 0, 0, 1, 0, 0);
+  mctx.clearRect(0, 0, targetW, targetH);
+  if (!nodes.length) return;
+  mctx.drawImage(mmOffscreen, 0, 0);
+
+  mctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const { minX, minY, s, ox, oy } = mmTransform;
   const rx = ox + (-tx / scale - minX) * s;
   const ry = oy + (-ty / scale - minY) * s;
   const rw = (viewW / scale) * s;
@@ -266,28 +297,43 @@ function renderMinimap() {
   mctx.strokeRect(rx, ry, rw, rh);
 }
 
+function isNodeVisible(n, vb) {
+  return !(n.x + n.w < vb.vx0 || n.x > vb.vx1 || n.y + n.h < vb.vy0 || n.y > vb.vy1);
+}
+
 function renderFrame() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   drawGrid();
 
   if (nodes.length > 0) {
+    const margin = 80;
+    const viewBounds = {
+      vx0: -tx / scale - margin,
+      vy0: -ty / scale - margin,
+      vx1: (viewW - tx) / scale + margin,
+      vy1: (viewH - ty) / scale + margin,
+    };
+
     ctx.save();
     ctx.translate(tx, ty);
     ctx.scale(scale, scale);
 
     const lineage = getLineageSet(hoveredNodeId);
-    drawGroups();
-    drawEdges(lineage);
+    drawGroups(viewBounds);
+    drawEdges(lineage, viewBounds);
 
     for (const n of nodes) {
       if (n.id === hoveredNodeId || n.id === selectedNodeId) continue;
+      if (!isNodeVisible(n, viewBounds)) continue;
       drawNode(n, lineage);
     }
     if (selectedNodeId && selectedNodeId !== hoveredNodeId && nodeMap.has(selectedNodeId)) {
-      drawNode(nodeMap.get(selectedNodeId), lineage);
+      const sel = nodeMap.get(selectedNodeId);
+      if (isNodeVisible(sel, viewBounds)) drawNode(sel, lineage);
     }
     if (hoveredNodeId && nodeMap.has(hoveredNodeId)) {
-      drawNode(nodeMap.get(hoveredNodeId), lineage);
+      const hov = nodeMap.get(hoveredNodeId);
+      if (isNodeVisible(hov, viewBounds)) drawNode(hov, lineage);
     }
 
     ctx.restore();

@@ -1,0 +1,20 @@
+// Runtime manifest for Pipeline 2: Live follow=true Streaming Clearing & Real-Time Risk Engine
+
+import ./pipeline2_live_follow.tlane
+
+tune compute_fees_batch(batch = Batch(max_items = 4, wait = 10ms))
+
+run test_1ton_follow(orders.fee_cents, fills, follow = true)
+run live_engine(
+  live_orders.fee_cents,
+  account_positions,
+  enriched_orders,
+  order_totals,
+  follow = true,
+)
+run catchup_finite(
+  live_orders.fee_cents,
+  account_positions,
+  enriched_orders,
+  order_totals,
+)

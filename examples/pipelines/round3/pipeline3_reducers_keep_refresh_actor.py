@@ -12,7 +12,7 @@ import numpy as np
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
 def log_event(log_path: str, msg: str) -> None:
@@ -234,13 +234,13 @@ def main() -> None:
         p.append("sampled_tbl", [{"id": f"s{i}", "x": float(i)} for i in range(20)])
         p.append("sensor_data", [{"id": f"sn{i}", "x": float(i + 1), "corrupt": False} for i in range(10)])
 
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         print(f"[plan] {pln}")
 
         for target in ("norm_v1", "exp_v1", "sample_10", "full_after_sample", "recovered_run"):
-            job = p.run_lane(TLANE_PATH, target=target).wait(60)
+            job = p.run_lane(TRUN_PATH, target=target).wait(60)
             assert job.status == "succeeded", (
                 f"{target} failed: {job.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
             )

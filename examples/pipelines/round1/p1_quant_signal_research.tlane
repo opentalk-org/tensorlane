@@ -45,7 +45,7 @@ let bars $= {
 
 // Per-ticker stateful EMA & EWMA volatility stream + downstream signal features
 let ema_bars $= {
-    from ema_vol_stream(stream(bars), by = "ticker", resume = "state")
+    from ema_vol_stream(stream(bars, by = "ticker"), resume = "state")
 
     z_score $= cross_sectional_zscore(ema_bars.momentum, ema_bars.ewma_vol)
     macro_mult $= macro_regime_overlay(ema_bars.ticker, ema_bars.bar_idx)
@@ -56,14 +56,13 @@ let ema_bars $= {
 
 // 1->N trade signal generation (primary + optional convex hedge leg)
 let signals $= {
-    from generate_trade_signals(
+    from[key = none] generate_trade_signals(
         ema_bars.ticker,
         ema_bars.bar_idx,
         ema_bars.alpha,
         ema_bars.target_pos,
         ema_bars.close_px,
         ema_bars.ret,
-        key = none,
     )
 
     est_pnl $= exec_slippage_model(
@@ -106,10 +105,3 @@ let sector_pnl $= sql`
 
 // Annualized Sharpe ratio Value op (N->1 over column stream)
 let sharpe_val $= compute_sharpe(stream(signals_enriched.net_pnl))
-
-// Tuning & execution
-tune cross_sectional_zscore(batch = Batch(max_items = 128))
-tune macro_regime_overlay(concurrency = 12)
-
-run wip_sample(bars, ema_bars, signals, signals_enriched, sector_pnl, sharpe_val, limit = 500)
-run full_10k(bars, ema_bars, signals, signals_enriched, sector_pnl, sharpe_val)

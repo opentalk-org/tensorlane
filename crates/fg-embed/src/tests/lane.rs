@@ -111,3 +111,60 @@ async fn trace_row_returns_row_provenance_errors_and_logs() {
     assert!(trace["errors"].is_array());
     assert!(trace["logs"].is_array());
 }
+
+#[tokio::test]
+async fn load_tvar_and_seed_tables_inline_jsonl_parquet() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+
+    let jsonl_path = dir.path().join("docs.jsonl");
+    std::fs::write(&jsonl_path, "{\"id\":\"d1\",\"text\":\"hello\"}\n\n{\"id\":\"d2\",\"text\":\"world\"}\n")
+        .unwrap();
+
+    let pq_path = dir.path().join("items.parquet");
+    let pq_batch = json_to_batch(r#"[{"id":"p1","score":10},{"id":"p2","score":20}]"#).unwrap();
+    {
+        let file = std::fs::File::create(&pq_path).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, pq_batch.schema(), None).unwrap();
+        writer.write(&pq_batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    let tvar1 = dir.path().join("base.tvar");
+    let tvar2 = dir.path().join("override.tvar");
+    std::fs::write(
+        &tvar1,
+        "docs = from_jsonl(\"./docs.jsonl\")\nitems = from_parquet(\"./items.parquet\")\ninline_t = [{ id = \"i1\", v = 1 }]\n",
+    )
+    .unwrap();
+    std::fs::write(&tvar2, "inline_t = [{ id = \"i1\", v = 2 }, { id = \"i2\", v = 3 }]\n").unwrap();
+
+    let merged = load_tvar_files(&[tvar1, tvar2]).unwrap();
+    assert!(matches!(merged.tables.get("docs"), Some(TableSeed::Jsonl(_))));
+    assert!(matches!(merged.tables.get("items"), Some(TableSeed::Parquet(_))));
+    assert_eq!(load_seed_batches(&merged.tables["docs"]).unwrap()[0].num_rows(), 2);
+    assert_eq!(load_seed_batches(&merged.tables["items"]).unwrap()[0].num_rows(), 2);
+    assert_eq!(load_seed_batches(&merged.tables["inline_t"]).unwrap()[0].num_rows(), 2);
+
+    let embed = Embed::open(Config::at(&store_dir.display().to_string()).await.unwrap()).await.unwrap();
+    let lowered = Lowered { seeds: merged.tables, ..Default::default() };
+
+    // Seeding twice must be idempotent (replace semantics).
+    crate::lane_seed::seed_tables(&embed, &lowered, &[]).await.unwrap();
+    crate::lane_seed::seed_tables(&embed, &lowered, &[]).await.unwrap();
+
+    let docs = batches_to_json(&embed.sql("SELECT id, text FROM docs ORDER BY id").await.unwrap()).unwrap();
+    assert_eq!(docs.len(), 2);
+    assert_eq!(docs[0]["text"], "hello");
+    assert_eq!(docs[1]["text"], "world");
+
+    let items =
+        batches_to_json(&embed.sql("SELECT id, score FROM items ORDER BY id").await.unwrap()).unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1]["score"], 20);
+
+    let inline =
+        batches_to_json(&embed.sql("SELECT id, v FROM inline_t ORDER BY id").await.unwrap()).unwrap();
+    assert_eq!(inline.len(), 2);
+    assert_eq!(inline[0]["v"], 2);
+}

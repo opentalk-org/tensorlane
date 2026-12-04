@@ -1,0 +1,33 @@
+// Runtime & deployment manifest for p1_iot_telemetry_20k
+import ./p1_iot_telemetry_20k.tlane
+
+tune decode_packet(retries = 2)
+tune [
+    calibrate_temp,
+    calibrate_vib,
+    extract_diag_score,
+    compute_composite_risk,
+    flag_anomaly,
+    fleet_health_summary,
+    zone_risk_report,
+](retries = 1)
+tune batch_fft_features(batch = Batch(max_items = 256, wait = 20ms), retries = 1)
+tune async_calib_lookup(concurrency = 16, retries = 1)
+tune device_rolling_anomaly(resume = "state", retries = 1)
+
+run cold_20k(
+    readings,
+    rolling_alerts,
+    device_summary_view,
+    device_enriched_view,
+    high_risk_alerts_view,
+    fleet_val,
+)
+run wip_zone_report(zone_val)
+run overwrite_keep(
+    readings.anom_flag,
+    device_summary_view,
+    device_enriched_view,
+    fleet_val,
+    keep = [flag_anomaly],
+)

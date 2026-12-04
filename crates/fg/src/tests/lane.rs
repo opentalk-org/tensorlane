@@ -110,3 +110,20 @@ fn rejects_invalid_lane_cli_combinations() {
     assert!(parse(&["check"]).is_err(), "file is required for check");
     assert!(parse(&["tag", "job-1"]).is_err(), "tag name is required");
 }
+
+#[test]
+fn parses_var_file_on_check_plan_and_run() {
+    let m = parse(&["check", "pipe.tlane", "--var-file", "base.tvar", "--var-file", "dev.tvar"]).unwrap();
+    let (_, sub) = m.subcommand().unwrap();
+    assert_eq!(collect_paths(sub, "var_file"), vec![PathBuf::from("base.tvar"), PathBuf::from("dev.tvar")]);
+
+    let m = parse(&["plan", "pipe.trun", "--var-file", "prod.tvar", "--project", "p"]).unwrap();
+    let (_, sub) = m.subcommand().unwrap();
+    assert_eq!(collect_paths(sub, "var_file"), vec![PathBuf::from("prod.tvar")]);
+
+    let m = parse(&["run", "pipe.trun", "--var-file", "a.tvar", "--var-file", "b.tvar", "--project", "p"])
+        .unwrap();
+    let (_, sub) = m.subcommand().unwrap();
+    let opts = parse_run_opts(sub, None);
+    assert_eq!(opts.var_files, vec![PathBuf::from("a.tvar"), PathBuf::from("b.tvar")]);
+}

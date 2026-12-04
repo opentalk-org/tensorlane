@@ -28,7 +28,7 @@ from typing import Any, TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(pathlib.Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(pathlib.Path(__file__).with_suffix(".trun"))
 
 CATEGORIES = ["billing", "technical", "shipping", "returns", "account", "promo"]
 LABELS = ["neg", "neu", "pos"]
@@ -242,22 +242,22 @@ def main() -> None:
         t0 = time.perf_counter()
         p = fg.project("ml_notebook_churn", store=store_dir)
         p.replace("samples", make_samples(2000, 0))
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         record("1_define_2k_rows_and_plan", time.perf_counter() - t0, {"rows": 2000, "plan": bool(pln)})
 
         t0 = time.perf_counter()
-        j_cold = p.run_lane(TLANE_PATH, target="notebook_eval").wait(60)
+        j_cold = p.run_lane(TRUN_PATH, target="notebook_eval").wait(60)
         record("2_cold_run", time.perf_counter() - t0, {"status": j_cold.status})
 
         t0 = time.perf_counter()
-        j_warm = p.run_lane(TLANE_PATH, target="notebook_eval").wait(60)
+        j_warm = p.run_lane(TRUN_PATH, target="notebook_eval").wait(60)
         record("3_warm_rerun", time.perf_counter() - t0, {"status": j_warm.status})
 
         t0 = time.perf_counter()
         p.append("samples", make_samples(200, start_idx=2000))
-        j_inc = p.run_lane(TLANE_PATH, target="notebook_eval").wait(60)
+        j_inc = p.run_lane(TRUN_PATH, target="notebook_eval").wait(60)
         record("4_append_200_and_rerun", time.perf_counter() - t0, {"status": j_inc.status})
 
         gc_all = p.gc()

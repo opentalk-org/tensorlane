@@ -12,7 +12,7 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
 # ── Pure-Python Ops ─────────────────────────────────────────────────────────────
@@ -109,12 +109,12 @@ def main() -> None:
         p = fg.project("enterprise_lakehouse", store=os.path.join(tmp, "store"))
         p.append("shipments", make_shipments(blob_dir, n=12, include_bad=True))
 
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         print(f"[plan] {pln}")
 
-        job = p.run_lane(TLANE_PATH, target="initial_ingest").wait(60)
+        job = p.run_lane(TRUN_PATH, target="initial_ingest").wait(60)
         assert job.status == "partial", (
             f"expected partial for initial_ingest (ship_bad negative weight), got {job.status}"
         )

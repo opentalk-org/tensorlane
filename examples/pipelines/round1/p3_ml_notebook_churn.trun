@@ -1,0 +1,6 @@
+// Runtime & deployment manifest for p3_ml_notebook_churn
+import ./p3_ml_notebook_churn.tlane
+
+tune batch_encode_labels(batch = Batch(max_items = 128))
+
+run notebook_eval(samples, train_split, val_split, val_acc, val_cal)

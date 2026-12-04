@@ -2,7 +2,8 @@
 
 const TLANE_NON_OP_CALLS = new Set([
   "stream", "actor", "loop", "sql", "param", "env", "secret", "remote", "Batch",
-  "python", "from", "let", "fn", "return", "run", "tune", "place", "storage", "worker", "project",
+  "python", "from", "let", "op", "fn", "return", "run", "tune", "place", "storage",
+  "worker", "project", "vars", "from_jsonl", "from_parquet",
 ]);
 
 function buildLineStarts(text) {
@@ -196,13 +197,19 @@ function collectBodyDeps(rawBody, maskedBody, scope, selfId) {
     addDep(resolveRef(m[1]), "from", false);
   }
 
+  const spreadRefRe = /\.\.\.\s*([A-Za-z_][A-Za-z0-9_]*)\b/g;
+  while ((m = spreadRefRe.exec(maskedBody)) !== null) {
+    addDep(resolveRef(m[1]), "from", false);
+  }
+
   const identRe = /\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
   while ((m = identRe.exec(maskedBody)) !== null) {
     const refId = resolveRef(m[1]);
     if (!refId || refId === selfId) continue;
     let prevIdx = m.index - 1;
     while (prevIdx >= 0 && (maskedBody[prevIdx] === " " || maskedBody[prevIdx] === "\t")) prevIdx--;
-    if (prevIdx >= 0 && maskedBody[prevIdx] === ".") continue;
+    const isSpread = prevIdx >= 2 && maskedBody.slice(prevIdx - 2, prevIdx + 1) === "...";
+    if (prevIdx >= 0 && maskedBody[prevIdx] === "." && !isSpread) continue;
     addDep(refId, "ref", false);
   }
   return deps;
@@ -331,7 +338,7 @@ function resolveFnCalls(modules, fnDefs, globalNameMap) {
       const endOff = posToOffset(mod.lineStarts, first.fullRange && first.fullRange.end);
       const rawSlice = mod.rawText.slice(startOff, endOff);
       const maskedSlice = mod.masked.slice(startOff, endOff);
-      const eqMatch = /^let\s+(?:\([^)]+\)|[A-Za-z_][A-Za-z0-9_]*)\s*(?:\*=|\$=|~=|=)/.exec(rawSlice);
+      const eqMatch = /^(?:let|op|actor)\s+(?:\([^)]+\)|[A-Za-z_][A-Za-z0-9_]*)\s*(?:\*=|\$=|~=|=)/.exec(rawSlice);
       const maskedBody = maskedSlice.slice(eqMatch ? eqMatch[0].length : 0);
       const callMatch = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(maskedBody);
       if (!callMatch) continue;

@@ -31,7 +31,7 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 # ── Metrics helpers ─────────────────────────────────────────────────────────────
 
@@ -340,20 +340,20 @@ def main() -> None:
         init_tickets = make_tickets(0, 30, seed=7, spam_ratio=0.15)
         p = fg.project("live_ticket_triage", store=str(store_dir))
         p.replace("tickets", init_tickets)
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         def_s = time.perf_counter() - t_def
         print(f"[Phase 1: define] init_tickets={len(init_tickets)} wall={def_s:.3f}s plan={bool(pln)} peak_rss={rss_mb():.1f}MiB")
         report["phases"].append({"label": "define_live_graph", "wall_s": round(def_s, 4), "peak_rss_mb": round(rss_mb(), 1)})
 
         t1 = time.perf_counter()
-        j_batch = p.run_lane(TLANE_PATH, target="iterative_batch_reclassify").wait(60)
+        j_batch = p.run_lane(TRUN_PATH, target="iterative_batch_reclassify").wait(60)
         report["phases"].append(summarize_job(p, j_batch, "Phase 2: iterative_batch_reclassify", time.perf_counter() - t1))
 
         t2 = time.perf_counter()
         p.append("tickets", make_tickets(30, 15, seed=200, spam_ratio=0.12))
-        j_inc = p.run_lane(TLANE_PATH, target="iterative_batch_reclassify").wait(60)
+        j_inc = p.run_lane(TRUN_PATH, target="iterative_batch_reclassify").wait(60)
         report["phases"].append(summarize_job(p, j_inc, "Phase 3: incremental_append_15", time.perf_counter() - t2))
 
         print("\n=== P3 SUMMARY JSON ===")

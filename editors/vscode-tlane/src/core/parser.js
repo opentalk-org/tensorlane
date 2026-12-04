@@ -9,6 +9,8 @@ const {
   maskNonCode,
   findMatchingBrace,
   findMatchingParen,
+  findMatchingBracket,
+  extractInlineTableColumns,
   parseProjectHeader,
   parseTableBlock,
 } = require("./text_utils");
@@ -88,15 +90,18 @@ function parseTlaneDocument(text, filePath) {
     }
   }
 
-  // 2. Parse relative module imports
-  const modImportRe = /(?:^|\n)[ \t]*(?:import|from)\s+(["']?)(\.\.?\/[^\s"'(;]+)\1/g;
+  // 2. Parse relative module & `vars` imports
+  const modImportRe =
+    /(?:^|\n)[ \t]*(import|from|vars)\s+(["']?)(\.\.?\/[^\s"'(;]+)\2(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?/g;
   while ((m = modImportRe.exec(text)) !== null) {
-    const pathStart = m.index + m[0].lastIndexOf(m[2]);
+    const rawPath = m[3];
+    const pathStart = m.index + m[0].lastIndexOf(rawPath);
     if (masked[pathStart] === " ") continue;
-    const rawPath = m[2];
     const resolvedPath = resolveRelativeTlane(baseDir, rawPath);
     modImports.push({
+      kind: m[1],
       rawPath,
+      alias: m[4] || null,
       resolvedPath,
       range: rangeFromOffsets(lineStarts, pathStart, pathStart + rawPath.length),
     });
@@ -126,11 +131,30 @@ function parseTlaneDocument(text, filePath) {
     const rhsSlice = text.slice(rhsStart, Math.min(text.length, rhsStart + 120));
     if (rhsSlice.startsWith("{")) {
       kind = "table";
-      blockEnd = findMatchingBrace(masked, rhsStart) + 1;
-      const tblInfo = parseTableBlock(text, masked, rhsStart, blockEnd - 1, lineStarts);
+      const closeBrace = findMatchingBrace(masked, rhsStart);
+      blockEnd = closeBrace + 1;
+      const tblInfo = parseTableBlock(text, masked, rhsStart, closeBrace, lineStarts);
       columns = tblInfo.columns;
       hasFrom = tblInfo.hasFrom;
       hasComputedCols = tblInfo.hasComputedCols;
+      const afterBrace = /^\s*=\s*\[/.exec(masked.slice(blockEnd, blockEnd + 32));
+      if (afterBrace) {
+        const bracketIdx = blockEnd + afterBrace[0].length - 1;
+        blockEnd = findMatchingBracket(masked, bracketIdx) + 1;
+      }
+    } else if (rhsSlice.startsWith("[")) {
+      const closeBracket = findMatchingBracket(masked, rhsStart);
+      blockEnd = closeBracket + 1;
+      const innerMasked = masked.slice(rhsStart + 1, closeBracket);
+      if (/\.\.\./.test(innerMasked)) {
+        kind = "table";
+        hasFrom = true;
+      } else if (innerMasked.includes("{")) {
+        kind = "table";
+        columns = extractInlineTableColumns(text, masked, rhsStart, closeBracket, lineStarts);
+      } else if (tier !== "=") {
+        kind = "table";
+      }
     } else if (/^sql(?:\s*\([^)]*\))?\s*`/.test(rhsSlice)) {
       kind = "view";
       const tickStart = text.indexOf("`", rhsStart);
@@ -150,6 +174,13 @@ function parseTlaneDocument(text, filePath) {
       const openBrace = masked.indexOf("{", rhsStart);
       if (openBrace !== -1) {
         blockEnd = findMatchingBrace(masked, openBrace) + 1;
+      }
+    } else if (/^[A-Za-z_][A-Za-z0-9_]*\s*\[/.test(rhsSlice)) {
+      kind = "table";
+      hasFrom = true;
+      const openBracket = masked.indexOf("[", rhsStart);
+      if (openBracket !== -1 && openBracket < firstLineEnd) {
+        blockEnd = findMatchingBracket(masked, openBracket) + 1;
       }
     } else {
       const openParen = masked.indexOf("(", rhsStart);
@@ -214,7 +245,42 @@ function parseTlaneDocument(text, filePath) {
     }
   }
 
-  const splitUseRe = /\bfrom\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[/g;
+  // 3b. Parse top-level `op name = Expr` and `actor name = Expr` declarations
+  const opActorRe = /(?:^|\n)([ \t]*)(op|actor)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*/g;
+  while ((m = opActorRe.exec(text)) !== null) {
+    const kwStart = m.index + (m[0].startsWith("\n") ? 1 : 0) + m[1].length;
+    if (masked[kwStart] === " ") continue;
+    const kw = m[2];
+    const declName = m[3];
+    const rhsStart = m.index + m[0].length;
+    const lineEndIdx = text.indexOf("\n", kwStart);
+    const firstLineEnd = lineEndIdx === -1 ? text.length : lineEndIdx;
+    let blockEnd = firstLineEnd;
+    const openParen = masked.indexOf("(", rhsStart);
+    if (openParen !== -1 && openParen < firstLineEnd) {
+      blockEnd = findMatchingParen(masked, openParen) + 1;
+    }
+    const nameStart = text.indexOf(declName, kwStart + kw.length);
+    const entry = {
+      name: declName,
+      tier: "=",
+      tierLabel: kw,
+      kind: kw,
+      isEditableRoot: false,
+      hasFrom: false,
+      hasComputedCols: false,
+      isStreamSplit: false,
+      sourceLine: text.slice(kwStart, firstLineEnd).trim(),
+      columns: [],
+      nameRange: rangeFromOffsets(lineStarts, nameStart, nameStart + declName.length),
+      fullRange: rangeFromOffsets(lineStarts, kwStart, blockEnd),
+      filePath,
+    };
+    lets.set(declName, entry);
+    letList.push(entry);
+  }
+
+  const splitUseRe = /(?:\bfrom\s+|\.\.\.\s*|(?:[*$~]?=)\s*)([A-Za-z_][A-Za-z0-9_]*)\s*\[/g;
   while ((m = splitUseRe.exec(text)) !== null) {
     if (masked[m.index] === " ") continue;
     const target = lets.get(m[1]);

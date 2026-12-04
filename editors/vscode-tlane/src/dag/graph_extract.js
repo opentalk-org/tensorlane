@@ -2,7 +2,9 @@
 
 const path = require("path");
 const { layoutDag } = require("./layout");
+const { computeGraphCacheKey, getCachedGraph, setCachedGraph } = require("./layout_helpers");
 const { loadPipelineModules } = require("./module_loader");
+const { parseSqlView, orderPendingViews } = require("./sql_parse");
 const {
   TLANE_NON_OP_CALLS,
   buildLineStarts,
@@ -60,6 +62,9 @@ function buildModuleNamespaces(modules) {
 
 async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
   const modules = loadPipelineModules(parsed, rawText, opts);
+  const cacheKey = computeGraphCacheKey(modules, planState);
+  const cached = getCachedGraph(cacheKey);
+  if (cached) return cached;
   const { globalNameMap, globExports, allIds, tunePlaceMap, pyImports } =
     buildModuleNamespaces(modules);
   const fnDefs = parseFnSignatures(modules);
@@ -104,18 +109,21 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
   const callableLetIds = new Set();
   for (const mod of modules) {
     for (const l of (mod.parsed && mod.parsed.letList) || []) {
-      if (l.kind === "actor" || l.kind === "value") {
-        const lid = mod.localNameMap.get(l.name) || l.name;
-        callableLetIds.add(lid);
+      if (l.kind === "op" || l.kind === "actor" || l.kind === "value") {
+        callableLetIds.add(mod.localNameMap.get(l.name) || l.name);
       }
     }
   }
-  const isMultiFile = modules.length > 1;
+  const activeModules = modules.filter((m) =>
+    ((m.parsed && m.parsed.letList) || []).some((l) => l.kind !== "loop")
+  );
+  const isMultiFile = activeModules.length > 1;
   const fileGroups = [];
   const groupMetaMap = new Map();
 
   for (const mod of modules) {
     const letList = (mod.parsed && Array.isArray(mod.parsed.letList) && mod.parsed.letList) || [];
+    if (!letList.some((l) => l.kind !== "loop")) continue;
     const fns = (mod.parsed && Array.isArray(mod.parsed.fns) && mod.parsed.fns) || [];
     const loopEntries = letList.filter((l) => l.kind === "loop");
     const scope = { local: mod.localNameMap, global: globalNameMap, globExports, allIds };
@@ -127,12 +135,7 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
       fileGroups.push(fg);
       groupMetaMap.set(fileGroupId, fg);
     }
-    const sourceMeta = {
-      sourceFile: mod.filePath,
-      moduleName: mod.moduleName,
-      fileGroupId,
-      fileGroupLabel,
-    };
+    const sourceMeta = { sourceFile: mod.filePath, moduleName: mod.moduleName, fileGroupId, fileGroupLabel };
 
     for (const item of letList) {
       if (item.kind === "loop") continue;
@@ -145,7 +148,7 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
       const rawSlice = mod.rawText.slice(startOff, endOff);
       const maskedSlice = mod.masked.slice(startOff, endOff);
 
-      const eqMatch = /^let\s+(?:\([^)]+\)|[A-Za-z_][A-Za-z0-9_]*)\s*(?:\*=|\$=|~=|=)/.exec(rawSlice);
+      const eqMatch = /^(?:let|op|actor)\s+(?:\([^)]+\)|[A-Za-z_][A-Za-z0-9_]*)\s*(?:\*=|\$=|~=|=)/.exec(rawSlice);
       const bodyOffset = eqMatch ? eqMatch[0].length : 0;
       const rawBody = rawSlice.slice(bodyOffset);
       const maskedBody = maskedSlice.slice(bodyOffset);
@@ -154,24 +157,11 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
       if (grp.groupId && mod.moduleName) grp.groupId = `${mod.moduleName}::${grp.groupId}`;
       const parentGroupId = grp.groupId && isMultiFile ? fileGroupId : null;
       if (grp.groupId && !groupMetaMap.has(grp.groupId)) {
-        groupMetaMap.set(grp.groupId, {
-          id: grp.groupId,
-          label: grp.groupLabel,
-          kind: grp.groupKind,
-          parentGroupId,
-        });
+        groupMetaMap.set(grp.groupId, { id: grp.groupId, label: grp.groupLabel, kind: grp.groupKind, parentGroupId });
       }
-      const grpMeta = {
-        groupId: grp.groupId,
-        groupLabel: grp.groupLabel,
-        groupKind: grp.groupKind,
-        parentGroupId,
-      };
+      const grpMeta = { groupId: grp.groupId, groupLabel: grp.groupLabel, groupKind: grp.groupKind, parentGroupId };
       const fnParamMap = grp.groupFnName ? fnParamBindings.get(grp.groupFnName) : null;
-      const itemScope =
-        fnParamMap && fnParamMap.size
-          ? { ...scope, local: new Map([...scope.local, ...fnParamMap]) }
-          : scope;
+      const itemScope = fnParamMap && fnParamMap.size ? { ...scope, local: new Map([...scope.local, ...fnParamMap]) } : scope;
 
       const deps = collectBodyDeps(rawBody, maskedBody, itemScope, nodeId);
       const planInfo = classifyNodeStatus(item.name, item.columns || [], planState);
@@ -205,15 +195,12 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
       }
 
       if (item.kind === "table") {
-        const fromOpMatch = /\bfrom\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(maskedBody);
-        const producerOp =
-          fromOpMatch &&
-          !TLANE_NON_OP_CALLS.has(fromOpMatch[1]) &&
-          !resolveScopeName(fromOpMatch[1], mod, globalNameMap)
-            ? fromOpMatch[1]
-            : null;
+        const fromOpMatch = /\bfrom(?:\s*\[[^\]]*\])?\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(maskedBody);
+        const fromScopeId = fromOpMatch ? resolveScopeName(fromOpMatch[1], mod, globalNameMap) : null;
+        const fromCalleeId = fromScopeId && callableLetIds.has(fromScopeId) ? fromScopeId : null;
+        const producerOp = fromOpMatch && !TLANE_NON_OP_CALLS.has(fromOpMatch[1]) && !fromScopeId ? fromOpMatch[1] : null;
         const isEditable = Boolean(
-          !producerOp && !item.hasFrom && (item.isEditableRoot || (fieldCount > 0 && deps.size === 0))
+          !producerOp && !fromCalleeId && !item.hasFrom && (item.isEditableRoot || (fieldCount > 0 && deps.size === 0))
         );
 
         addItemNode(
@@ -231,13 +218,14 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
 
         if (producerOp) {
           const opId = `op:${nodeId}.${producerOp}`;
-          addOpNode(
-            opId, producerOp, producerOp,
-            { parentTable: nodeId, table: nodeId, tier, line, col },
-            planInfo, sourceMeta, grpMeta
-          );
+          addOpNode(opId, producerOp, producerOp, { parentTable: nodeId, table: nodeId, tier, line, col }, planInfo, sourceMeta, grpMeta);
           for (const [dep, depKind] of tableDeps.entries()) addEdge(dep, opId, { depKind });
           addEdge(opId, nodeId, { depKind: "produces" });
+        } else if (fromCalleeId) {
+          for (const [dep, depKind] of tableDeps.entries()) {
+            if (dep !== fromCalleeId) addEdge(dep, fromCalleeId, { depKind });
+          }
+          addEdge(fromCalleeId, nodeId, { depKind: "produces" });
         } else {
           for (const [dep, depKind] of tableDeps.entries()) addEdge(dep, nodeId, { depKind });
         }
@@ -246,9 +234,7 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
           const first = colGroup[0];
           const calleeId = first.opName ? resolveScopeName(first.opName, mod, globalNameMap) : null;
           if (calleeId && callableLetIds.has(calleeId)) {
-            for (const c of colGroup) {
-              addEdge(calleeId, nodeId, { toPort: `inCol:${c.name}`, depKind: "produces" });
-            }
+            for (const c of colGroup) addEdge(calleeId, nodeId, { toPort: `inCol:${c.name}`, depKind: "produces" });
             pendingColEdges.push({ tableId: nodeId, opId: calleeId, rhs: first.rhs, mod, fnParamMap });
             continue;
           }
@@ -256,18 +242,13 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
           let opId = isTuple ? `op:${nodeId}.${first.opName}` : `op:${nodeId}.${first.name}`;
           if (nodeById.has(opId)) opId = `${opId}_L${first.line}`;
           const colPlan = classifyNodeStatus(`${item.name}.${first.name}`, [], planState);
+          const targetColumn = colGroup.map((c) => c.name).join(", ");
           addOpNode(
             opId, first.opName || first.name, first.opName,
-            {
-              parentTable: nodeId, table: nodeId,
-              targetColumn: colGroup.map((c) => c.name).join(", "),
-              tier: first.tier, line: first.line, col: first.col,
-            },
+            { parentTable: nodeId, table: nodeId, targetColumn, tier: first.tier, line: first.line, col: first.col },
             colPlan, sourceMeta, grpMeta
           );
-          for (const c of colGroup) {
-            addEdge(opId, nodeId, { toPort: `inCol:${c.name}`, depKind: "produces" });
-          }
+          for (const c of colGroup) addEdge(opId, nodeId, { toPort: `inCol:${c.name}`, depKind: "produces" });
           pendingColEdges.push({ tableId: nodeId, opId, rhs: first.rhs, mod, fnParamMap });
         }
         continue;
@@ -276,24 +257,37 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
       if (item.kind === "view") {
         addItemNode(
           nodeId, displayName, "view",
-          { tier, columns: allCols, ops: [], line, col },
+          { tier, columns: allCols, sqlBadges: [], ops: [], line, col },
           planInfo, sourceMeta, grpMeta
         );
-        pendingViewEdges.push({ viewId: nodeId, deps, rawBody });
+        pendingViewEdges.push({ viewId: nodeId, deps, rawBody, mod, fnParamMap });
+        continue;
+      }
+
+      if (item.kind === "op") {
+        const clsMatch = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(maskedBody);
+        const opClass = clsMatch ? clsMatch[1] : null;
+        const tuneKey = tunePlaceMap.has(item.name) ? item.name : opClass || item.name;
+        addOpNode(nodeId, displayName, tuneKey, { tier, ops: [opClass || item.name], line, col }, planInfo, sourceMeta, grpMeta);
+        for (const [dep, depKind] of deps.entries()) addEdge(dep, nodeId, { depKind });
         continue;
       }
 
       if (item.kind === "value") {
+        const clsMatch = /^\s*([A-Z][A-Za-z0-9_]*)\s*\(/.exec(maskedBody);
+        if (clsMatch && !TLANE_NON_OP_CALLS.has(clsMatch[1]) && !resolveScopeName(clsMatch[1], mod, globalNameMap)) {
+          const tuneKey = tunePlaceMap.has(item.name) ? item.name : clsMatch[1];
+          addOpNode(nodeId, displayName, tuneKey, { tier, ops: [clsMatch[1]], line, col }, planInfo, sourceMeta, grpMeta);
+          for (const [dep, depKind] of deps.entries()) addEdge(dep, nodeId, { depKind });
+          continue;
+        }
         const callRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
         let valOp = null;
         let cm;
         while ((cm = callRe.exec(maskedBody)) !== null) {
           const fn = cm[1];
           if (TLANE_NON_OP_CALLS.has(fn) || resolveScopeName(fn, mod, globalNameMap)) continue;
-          if (pyImports.has(fn) || /^[a-z_][a-z0-9_]*$/.test(fn)) {
-            valOp = fn;
-            break;
-          }
+          if (pyImports.has(fn) || /^[a-z_][a-z0-9_]*$/.test(fn)) { valOp = fn; break; }
         }
         addItemNode(
           nodeId, displayName, "value",
@@ -311,12 +305,14 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
         continue;
       }
 
-      const actorOps = [];
-      const actorMatch = /\bactor\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(rawBody);
-      if (actorMatch) actorOps.push(actorMatch[1]);
+      const actorMatch =
+        /\bactor\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(rawBody) ||
+        /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(maskedBody);
+      const actorOps = actorMatch ? [actorMatch[1]] : [];
+      const tp = tunePlaceMap.get(item.name) || { tuningBadges: [], concurrency: 1 };
       addItemNode(
         nodeId, displayName, item.kind === "actor" ? "actor" : "value",
-        { tier, columns: allCols, ops: actorOps, line, col },
+        { tier, tuningBadges: tp.tuningBadges, concurrency: tp.concurrency, columns: allCols, ops: actorOps, line, col },
         planInfo, sourceMeta, grpMeta
       );
       for (const [dep, depKind] of deps.entries()) addEdge(dep, nodeId, { depKind });
@@ -345,22 +341,35 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
     if (!wiredAny) addEdge(tableId, opId, { depKind: "from" });
   }
 
-  for (const v of pendingViewEdges) {
+  for (const v of orderPendingViews(pendingViewEdges)) {
+    const viewNode = nodeById.get(v.viewId);
+    const resolveViewRef = (name) =>
+      (v.fnParamMap && v.fnParamMap.get(name)) || resolveScopeName(name, v.mod, globalNameMap);
+    const sqlInfo = parseSqlView(v.rawBody, resolveViewRef, nodeById);
+    if (viewNode) {
+      viewNode.columns = sqlInfo.outputColumns.map((c) => ({
+        name: c.name, kind: "field", isComputed: false, tier: null,
+        typeStr: c.typeStr || null, line: viewNode.line, col: viewNode.col,
+      }));
+      viewNode.sqlBadges = sqlInfo.sqlBadges;
+    }
+    const isMultiSrc = sqlInfo.fromTables.length > 1;
+    const outColSet = new Set(sqlInfo.outputColumns.map((c) => c.name));
+    const wiredTables = new Set();
+    for (const ref of sqlInfo.inputColRefs) {
+      const depNode = nodeById.get(ref.tableId);
+      if (!depNode || !(depNode.columns || []).some((c) => c.name === ref.colName)) continue;
+      const targetCol = ref.targetCol || (outColSet.has(ref.colName) ? ref.colName : null);
+      const prefix = depNode.name.length <= 12 ? depNode.name : ref.alias || depNode.name;
+      addEdge(ref.tableId, v.viewId, {
+        fromPort: `outCol:${ref.colName}`,
+        toPort: targetCol ? `inCol:${targetCol}` : isMultiSrc ? `${prefix}.${ref.colName}` : ref.colName,
+        depKind: "sql",
+      });
+      wiredTables.add(ref.tableId);
+    }
     for (const [depId, depKind] of v.deps.entries()) {
-      const depNode = nodeById.get(depId);
-      const cols = (depNode && depNode.columns) || [];
-      let matchedCols = 0;
-      for (const c of cols) {
-        if (new RegExp(`\\b${c.name}\\b`).test(v.rawBody)) {
-          addEdge(depId, v.viewId, {
-            fromPort: `outCol:${c.name}`,
-            toPort: c.name,
-            depKind: "sql",
-          });
-          matchedCols++;
-        }
-      }
-      if (matchedCols === 0) addEdge(depId, v.viewId, { depKind });
+      if (!wiredTables.has(depId)) addEdge(depId, v.viewId, { depKind: depKind || "sql" });
     }
   }
 
@@ -368,7 +377,9 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
     fileGroups,
     groups: Array.from(groupMetaMap.values()),
   };
-  return await layoutDag(nodes, edges, groupMeta);
+  const result = await layoutDag(nodes, edges, groupMeta);
+  setCachedGraph(cacheKey, result);
+  return result;
 }
 
 module.exports = {

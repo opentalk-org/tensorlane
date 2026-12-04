@@ -1,0 +1,9 @@
+// Runtime & deployment manifest for p1_quant_signal_research
+import ./p1_quant_signal_research.tlane
+
+tune ema_vol_stream(resume = "state")
+tune cross_sectional_zscore(batch = Batch(max_items = 128))
+tune macro_regime_overlay(concurrency = 12)
+
+run wip_sample(bars, ema_bars, signals, signals_enriched, sector_pnl, sharpe_val, limit = 500)
+run full_10k(bars, ema_bars, signals, signals_enriched, sector_pnl, sharpe_val)

@@ -34,7 +34,7 @@ import numpy as np
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
 class CloudMask(TypedDict):
@@ -280,16 +280,16 @@ async def fetch_elevation(scene_id: str, region: str) -> ElevationInfo:
     return {"elev_m": elev_m, "slope_deg": slope_deg, "steep": slope_deg >= 20.0}
 
 
-def regional_baseline_reduce(rows: Iterator[dict[str, object]]) -> RegionalBaseline:
+def regional_baseline_reduce(
+    regions: Iterator[str], analyses: Iterator[ThermalAnomaly | None]
+) -> RegionalBaseline:
     """N->1 reduction returning regional baseline statistics as a Value."""
     sums: dict[str, list[float]] = {}
     counts: dict[str, int] = {}
     total = 0
-    for r in rows:
-        an = r.get("analysis")
+    for reg, an in zip(regions, analyses):
         if not an:
             continue
-        reg = r["region"]
         sums.setdefault(reg, [0.0, 0.0])
         sums[reg][0] += float(an["ndvi_mean"])
         sums[reg][1] += float(an["thermal_idx"])
@@ -505,12 +505,12 @@ def main() -> None:
         p.append("parcels", parcel_rows)
         p.append("weather_stations", wx_rows)
 
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         print("plan:", pln)
 
-        job = p.run_lane(TLANE_PATH)
+        job = p.run_lane(TRUN_PATH)
         job.wait(60)
         assert job.status == "succeeded", f"Expected succeeded, got {job.status}"
         print("=== p2_eo_satellite PASSED ===")

@@ -31,7 +31,7 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 FX_RATES = {"USD": 1.0, "EUR": 1.08, "GBP": 1.27, "CAD": 0.73, "JPY": 0.0067, "AUD": 0.65}
 HIGH_RISK_COUNTRIES = {"NG", "RU", "BR", "ID", "VN"}
@@ -524,9 +524,9 @@ def main() -> None:
         p = fg.project("p2_fraud_triage", store=tmpdir)
         p.replace("merchants", make_merchants(40))
         p.replace("orders", make_orders(3000, start=0))
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         t_def = time.perf_counter() - t0
         report["phases"].append(
             {
@@ -538,7 +538,7 @@ def main() -> None:
 
         # 2. Cold run
         t0 = time.perf_counter()
-        j_cold = p.run_lane(TLANE_PATH, target="cold_run").wait(60)
+        j_cold = p.run_lane(TRUN_PATH, target="cold_run").wait(60)
         t_cold = time.perf_counter() - t0
         report["phases"].append(
             {
@@ -551,7 +551,7 @@ def main() -> None:
 
         # 3. Exploratory VIP audit
         t0 = time.perf_counter()
-        j_exp = p.run_lane(TLANE_PATH, target="exploratory_vip_audit").wait(60)
+        j_exp = p.run_lane(TRUN_PATH, target="exploratory_vip_audit").wait(60)
         report["phases"].append(
             {
                 "phase": "exploratory_vip_audit",
@@ -564,7 +564,7 @@ def main() -> None:
         # 4. Incremental append 50 orders + rerun
         t0 = time.perf_counter()
         p.append("orders", make_orders(50, start=3000))
-        j_inc = p.run_lane(TLANE_PATH, target="cold_run").wait(60)
+        j_inc = p.run_lane(TRUN_PATH, target="cold_run").wait(60)
         report["phases"].append(
             {
                 "phase": "incremental_append_50",

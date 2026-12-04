@@ -11,7 +11,7 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
 class InsufficientMarginError(Exception):
@@ -142,13 +142,13 @@ def main() -> None:
         p.append("jobs_a", [{"id": f"a{i}", "x": i} for i in range(6)])
         p.append("jobs_b", [{"id": f"b{i}", "x": i + 10} for i in range(6)])
 
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         print(f"[plan] {pln}")
 
-        ja = p.run_lane(TLANE_PATH, target="disjoint_a")
-        jb = p.run_lane(TLANE_PATH, target="disjoint_b")
+        ja = p.run_lane(TRUN_PATH, target="disjoint_a")
+        jb = p.run_lane(TRUN_PATH, target="disjoint_b")
         ja.wait(60)
         jb.wait(60)
         assert ja.status == "succeeded", f"disjoint_a failed: {ja.status}"

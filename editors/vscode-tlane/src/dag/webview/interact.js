@@ -65,6 +65,7 @@ canvas.addEventListener("mousedown", (ev) => {
     dragStartWorldY = hit.y;
     dragMoved = false;
     selectedNodeId = hit.id;
+    invalidateMinimap();
     tooltipEl.classList.remove("visible");
     updateCursor();
     scheduleRender();
@@ -112,6 +113,7 @@ window.addEventListener("mousemove", (ev) => {
 
   if (ev.target !== canvas) {
     if (hoveredNodeId || hoveredChevronId || hoveredMoreId) {
+      if (hoveredNodeId) invalidateMinimap();
       hoveredNodeId = null;
       hoveredChevronId = null;
       hoveredMoreId = null;
@@ -129,6 +131,7 @@ window.addEventListener("mousemove", (ev) => {
   const nextMore = hit && hit._moreRect && inRect(w.x, w.y, hit._moreRect) ? hit.id : null;
 
   if (nextHover !== hoveredNodeId || nextChev !== hoveredChevronId || nextMore !== hoveredMoreId) {
+    if (nextHover !== hoveredNodeId) invalidateMinimap();
     hoveredNodeId = nextHover;
     hoveredChevronId = nextChev;
     hoveredMoreId = nextMore;
@@ -173,6 +176,7 @@ canvas.addEventListener("contextmenu", (ev) => {
   const hit = hitTestNode(w.x, w.y);
   if (hit) {
     selectedNodeId = hit.id;
+    invalidateMinimap();
     scheduleRender();
     showContextMenu(hit, ev.clientX, ev.clientY);
     return;

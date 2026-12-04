@@ -76,7 +76,7 @@ let orders $= {
 }
 
 let legs $= {
-  from stage4_expand(orders.customs, key = none)
+  from[key = none] stage4_expand(orders.customs)
 }
 
 let leg_summary $= sql`
@@ -88,25 +88,3 @@ let leg_summary $= sql`
   FROM ${legs}
   GROUP BY sku
 `
-
-tune pack_skewed_raw(batch = Batch(max_items = 8, max_cost = 100.0, cost = "weight_cost", max_wait_ms = 20))
-tune pack_computed_cost(batch = Batch(max_items = 8, max_cost = 50.0, cost = "computed_cost", max_wait_ms = 20))
-tune pack_callable_cost(batch = Batch(max_items = 8, max_cost = 60.0, cost = callable_cost_fn, max_wait_ms = 20))
-tune oom_scorer(batch = Batch(max_items = 16, max_cost = 100.0, cost = "weight_cost", max_wait_ms = 20), retries = 2)
-tune downstream_consumer(retries = 1)
-tune flaky_crash_batch(batch = Batch(max_items = 8, max_wait_ms = 20), retries = 3)
-tune perm_crash_batch(batch = Batch(max_items = 8, max_wait_ms = 20), retries = 2)
-tune flaky_timeout_batch(batch = Batch(max_items = 4, max_wait_ms = 20), timeout = 600ms, retries = 3)
-
-worker tight_pool(
-  ops = [stage1_validate, stage2a_air, stage2b_sea, stage3_customs, stage4_expand],
-  count = 1,
-  memory = 512MB,
-)
-
-run subtest1_skewed(parcels)
-run subtest2_oom(oom_tbl)
-run subtest3a_flaky_crash(flaky_crash_tbl)
-run subtest3b_perm_crash(perm_crash_tbl)
-run subtest4_timeout(timeout_tbl)
-run tight_pool_dag(orders, legs, leg_summary)

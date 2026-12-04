@@ -18,8 +18,8 @@ from python("./p1_genomics_pgx.py") import (
     compute_composite_priority as composite_priority,
 )
 
-let consequence_score = ConsequenceScorer(splice_weight = 0.92, lof_weight = 0.98)
-let pathogenicity_model = PathogenicityScorer(version_bias = 0.05)
+op consequence_score = ConsequenceScorer(splice_weight = 0.92, lof_weight = 0.98)
+op pathogenicity_model = PathogenicityScorer(version_bias = 0.05)
 
 # ── Root editable tables ──────────────────────────────────────────────────────
 
@@ -141,9 +141,7 @@ let dosing_recs $= {
     )
 }
 
-let gene_burden $= {
-    from gene_burden_rank(stream(dosing_recs), by = "gene")
-}
+let gene_burden $= gene_burden_rank(stream(dosing_recs, by = "gene"))
 
 # ── Unstored views & ad-hoc SQL ───────────────────────────────────────────────
 
@@ -170,40 +168,3 @@ let top_genes = sql`
     ORDER BY gs.actionable_count DESC, gs.gene ASC
     LIMIT 10
 `
-
-# ── Placement, tuning, and run targets ────────────────────────────────────────
-
-tune parse_hgvs(batch = Batch(max_items = 512))
-tune qc_metrics(batch = Batch(max_items = 512), retries = 2)
-tune consequence_score(batch = Batch(max_items = 512))
-tune af_rarity_score(batch = Batch(max_items = 512))
-tune pathogenicity_model(batch = Batch(max_items = 256))
-tune gene_baseline_risk(batch = Batch(max_items = 64))
-tune drug_severity(batch = Batch(max_items = 32), retries = 2)
-tune clinvar_enrich(concurrency = 16, retries = 3)
-tune protein_domain_check(batch = Batch(max_items = 128))
-tune composite_priority(batch = Batch(max_items = 512))
-
-worker row_pool(
-    ops = [
-        parse_hgvs,
-        qc_metrics,
-        consequence_score,
-        af_rarity_score,
-        pathogenicity_model,
-        gene_baseline_risk,
-        drug_severity,
-        protein_domain_check,
-        dosing_recommendations,
-    ],
-    cpu = 1,
-    memory = 512MB,
-    count = 2,
-)
-worker stream_cohort(ops = [cohort_risk_summary], cpu = 0.5, memory = 256MB, count = 1)
-worker stream_burden(ops = [gene_burden_rank], cpu = 0.5, memory = 256MB, count = 1)
-worker io_pool(ops = [clinvar_enrich], cpu = 0.5, memory = 256MB, count = 1)
-
-run p1_stage_a(variants, gene_panel, drug_rules, gene_summary, high_impact_candidates)
-run p1_stage_b(cohort_val, dosing_recs, gene_burden)
-run p1_adhoc_brief(dosing_recs.brief)

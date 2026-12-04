@@ -7,6 +7,10 @@ function isTableKind(n) {
   );
 }
 
+function hasColumnRows(n) {
+  return isTableKind(n) || Boolean(n && n.kind === "view" && n.columns && n.columns.length > 0);
+}
+
 function classifyNodeHeader(n) {
   if (n.kind === "op") return KIND_HEADERS.op;
   if (n.kind === "editable" || n.isEditableRoot) return KIND_HEADERS.editable;
@@ -149,9 +153,10 @@ function computeTableNodeGeometry(n, inEdges, outEdges, isCollapsed) {
     }
     n._moreRect = null;
   } else {
-    const bodyStartY = n.y + hdrH + modH + PAD_TOP;
+    const badgeH = n.kind === "view" && n.sqlBadges && n.sqlBadges.length > 0 ? TUNE_BAR_H : 0;
+    const bodyStartY = n.y + hdrH + modH + badgeH + PAD_TOP;
     const moreH = hasMore ? MORE_FOOTER_H : 0;
-    n.h = hdrH + modH + PAD_TOP + totalRows * rowH + moreH + PAD_BOT;
+    n.h = hdrH + modH + badgeH + PAD_TOP + totalRows * rowH + moreH + PAD_BOT;
 
     for (let i = 0; i < tableInputs.length; i++) {
       tableInputs[i].x = n.x;
@@ -166,7 +171,11 @@ function computeTableNodeGeometry(n, inEdges, outEdges, isCollapsed) {
       const colY = bodyStartY + (topRows + idx + 0.5) * rowH;
       const hasL = Boolean(c.isComputed || colInSet.has(c.name));
       const hasR = usedOutCols.has(c.name);
-      const rColor = c.typeStr ? socketColorForType(c.typeStr) : KIND_HEADERS.table.accent;
+      const rColor = c.typeStr
+        ? socketColorForType(c.typeStr)
+        : n.kind === "view"
+        ? KIND_HEADERS.view.accent
+        : KIND_HEADERS.table.accent;
       colRows.push({
         name: c.name,
         typeStr: shortTypeLabel(c.typeStr),
@@ -204,7 +213,7 @@ function computeNodeSocketsAndSize(n) {
   const outEdges = outgoingByNode.get(n.id) || [];
   const isCollapsed = collapsedNodes.has(n.id);
 
-  if (isTableKind(n)) {
+  if (hasColumnRows(n)) {
     computeTableNodeGeometry(n, inEdges, outEdges, isCollapsed);
     return;
   }
@@ -245,7 +254,9 @@ function computeNodeSocketsAndSize(n) {
     outputs[0].x = n.x + n.w;
     outputs[0].y = midY;
   } else {
-    const hasTune = isOp && n.tuningBadges && n.tuningBadges.length > 0;
+    const hasTune =
+      (isOp && n.tuningBadges && n.tuningBadges.length > 0) ||
+      (n.kind === "view" && n.sqlBadges && n.sqlBadges.length > 0);
     const tuneH = hasTune ? TUNE_BAR_H : 0;
     const rows = Math.max(1, inputs.length, outputs.length);
     n.h = hdrH + modH + tuneH + padTop + rows * rowH + padBot;
@@ -292,4 +303,5 @@ function recomputeGroupBounds() {
 function updateAllNodeGeometry() {
   for (const n of nodes) computeNodeSocketsAndSize(n);
   recomputeGroupBounds();
+  invalidateEdgeRoutes();
 }

@@ -127,6 +127,80 @@ function findMatchingParen(masked, openIdx) {
   return masked.length - 1;
 }
 
+function findMatchingBracket(masked, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < masked.length; i++) {
+    const c = masked[i];
+    if (c === "[") depth++;
+    else if (c === "]") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return masked.length - 1;
+}
+
+function extractInlineTableColumns(text, masked, bracketStart, bracketEnd, lineStarts) {
+  const openBrace = masked.indexOf("{", bracketStart + 1);
+  if (openBrace === -1 || openBrace >= bracketEnd) return [];
+  const closeBrace = findMatchingBrace(masked, openBrace);
+  if (closeBrace >= bracketEnd) return [];
+
+  const columns = [];
+  const seen = new Set();
+  let depth = 0;
+  let expectingKey = true;
+  let i = openBrace + 1;
+
+  while (i < closeBrace) {
+    const ch = masked[i];
+    if (ch === "{" || ch === "[" || ch === "(") {
+      depth++;
+      expectingKey = false;
+      i++;
+      continue;
+    }
+    if (ch === "}" || ch === "]" || ch === ")") {
+      depth = Math.max(0, depth - 1);
+      i++;
+      continue;
+    }
+    if (depth === 0 && ch === ",") {
+      expectingKey = true;
+      i++;
+      continue;
+    }
+    if (depth === 0 && expectingKey && /[A-Za-z_]/.test(ch)) {
+      let end = i + 1;
+      while (end < closeBrace && /[A-Za-z0-9_]/.test(masked[end])) end++;
+      const key = text.slice(i, end);
+      let j = end;
+      while (j < closeBrace && /\s/.test(masked[j])) j++;
+      if ((masked[j] === ":" || (masked[j] === "=" && masked[j + 1] !== "=")) && !seen.has(key)) {
+        seen.add(key);
+        const nameRange = rangeFromOffsets(lineStarts, i, end);
+        columns.push({
+          name: key,
+          kind: "field",
+          tier: null,
+          tierLabel: "inline field",
+          typeStr: null,
+          sourceLine: key,
+          nameRange,
+          fullRange: nameRange,
+        });
+        expectingKey = false;
+        i = j + 1;
+        continue;
+      }
+      i = end;
+      continue;
+    }
+    i++;
+  }
+  return columns;
+}
+
 function parseProjectHeader(text, masked) {
   const re = /(?:^|\n)[ \t]*project\s*\(/g;
   const m = re.exec(text);
@@ -214,12 +288,13 @@ function parseTableBlock(text, masked, blockStart, blockEnd, lineStarts) {
       continue;
     }
 
-    const colMatch = /^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*(\*=|\$=|~=|=)\s*(.*)$/.exec(rawLine);
+    const colMatch = /^(\s*)([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*([^=*$~]+?))?\s*(\*=|\$=|~=|=)\s*(.*)$/.exec(rawLine);
     if (colMatch) {
       hasComputedCols = true;
       const indent = colMatch[1].length;
       const colName = colMatch[2];
-      const tier = colMatch[3];
+      const typeStr = colMatch[3] ? colMatch[3].trim() : null;
+      const tier = colMatch[4];
       const nameStart = lineStartOffset + indent;
       const nameEnd = nameStart + colName.length;
       columns.push({
@@ -227,6 +302,7 @@ function parseTableBlock(text, masked, blockStart, blockEnd, lineStarts) {
         kind: "column",
         tier,
         tierLabel: TIER_LABELS[tier] || tier,
+        typeStr,
         sourceLine: trimmed,
         nameRange: rangeFromOffsets(lineStarts, nameStart, nameEnd),
         fullRange: rangeFromOffsets(lineStarts, nameStart, lineStartOffset + rawLine.length),
@@ -298,6 +374,8 @@ module.exports = {
   maskNonCode,
   findMatchingBrace,
   findMatchingParen,
+  findMatchingBracket,
+  extractInlineTableColumns,
   parseProjectHeader,
   parseTableBlock,
   getIdentifierContext,

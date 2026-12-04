@@ -26,7 +26,7 @@ import numpy as np
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 # ── Helpers for metrics & telemetry ─────────────────────────────────────────────
 
@@ -458,9 +458,9 @@ def main() -> None:
         t_def = time.perf_counter()
         p = fg.project("rag_ingestion", store=str(store_dir))
         p.replace("docs", initial_docs)
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         def_s = time.perf_counter() - t_def
         print(
             f"[Phase 1: define] docs={len(initial_docs)} payload={init_bytes / (1024*1024):.2f}MiB "
@@ -479,19 +479,19 @@ def main() -> None:
 
         # Phase 2: Cold run
         t1 = time.perf_counter()
-        j_cold = p.run_lane(TLANE_PATH, target="cold_all").wait(60)
+        j_cold = p.run_lane(TRUN_PATH, target="cold_all").wait(60)
         report["phases"].append(summarize_job(p, j_cold, "Phase 2: cold_all", time.perf_counter() - t1))
 
         # Phase 3: Exploratory shingle op
         t2 = time.perf_counter()
-        j_exp = p.run_lane(TLANE_PATH, target="exploratory_shingle").wait(60)
+        j_exp = p.run_lane(TRUN_PATH, target="exploratory_shingle").wait(60)
         report["phases"].append(summarize_job(p, j_exp, "Phase 3: exploratory_shingle", time.perf_counter() - t2))
 
         # Phase 4: Append 20 docs + incremental rerun
         new_docs, _ = generate_docs(blob_dir, 260, 20, seed=99)
         p.append("docs", new_docs)
         t3 = time.perf_counter()
-        j_inc = p.run_lane(TLANE_PATH, target="cold_all").wait(60)
+        j_inc = p.run_lane(TRUN_PATH, target="cold_all").wait(60)
         report["phases"].append(summarize_job(p, j_inc, "Phase 4: incremental_append_20", time.perf_counter() - t3))
 
         print("\n=== P1 SUMMARY JSON ===")

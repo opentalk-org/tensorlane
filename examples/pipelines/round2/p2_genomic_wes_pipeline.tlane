@@ -19,7 +19,7 @@ from python("./p2_genomic_wes_pipeline.py") import (
     generate_sample_report,
 )
 
-let score_pathogenicity = PathogenicityScorerV2(
+op score_pathogenicity = PathogenicityScorerV2(
     weights = {
         nonsense = 0.72,
         frameshift = 0.70,
@@ -108,31 +108,26 @@ let high_risk_svs $= sql`
 
 # ── Multi-writer clinical_findings table & dashboard view ─────────────────────
 
-let snp_findings $= {
-    from project_snp_finding(
-        variants.id,
-        variants.sample_id,
-        variants.chrom,
-        variants.gene,
-        variants.pathogenicity,
-        key = "id",
-    )
-}
+let snp_findings $= project_snp_finding(
+    variants.id,
+    variants.sample_id,
+    variants.chrom,
+    variants.gene,
+    variants.pathogenicity,
+    key = "id",
+)
 
-let sv_findings $= {
-    from project_sv_finding(
-        sv_events.id,
-        sv_events.sample_id,
-        sv_events.chrom,
-        sv_events.gene,
-        sv_events.sv_impact,
-        key = "id",
-    )
-}
+let sv_findings $= project_sv_finding(
+    sv_events.id,
+    sv_events.sample_id,
+    sv_events.chrom,
+    sv_events.gene,
+    sv_events.sv_impact,
+    key = "id",
+)
 
 let clinical_findings $= {
-    from snp_findings
-    from sv_findings
+    from [...snp_findings, ...sv_findings]
 
     action_tier $= flag_actionable(
         clinical_findings.finding_type,
@@ -152,97 +147,25 @@ let cohort_dashboard $= sql`
 
 # ── Partitioned resumable stream, N->1 Value, and Value-consuming reports ─────
 
-let chrom_burden $= {
-    from per_chrom_burden(
-        stream(variants),
-        by = "chrom",
-        resume = "state",
-        key = "id",
-    )
-}
+let chrom_burden $= per_chrom_burden(
+    stream(variants, by = "chrom"),
+    resume = "state",
+    key = "id",
+)
 
 let cohort_stats $= cohort_allele_stats(stream(variants))
 
-let sample_reports $= {
-    from generate_sample_report(
-        samples.id,
-        samples.patient_code,
-        samples.panel,
-        samples.qc,
-        samples.alignment,
-        cohort_stats,
-        key = "id",
-    )
-}
+let sample_reports $= generate_sample_report(
+    samples.id,
+    samples.patient_code,
+    samples.panel,
+    samples.qc,
+    samples.alignment,
+    cohort_stats,
+    key = "id",
+)
 
 # Unstored slice view used for targeted refresh in Phase 6
 let slice_chr17_top25 = sql`
     SELECT _id FROM ${variants} WHERE chrom = 'chr17' ORDER BY _pos LIMIT 25
 `
-
-# ── Placement, tuning, and run targets ────────────────────────────────────────
-
-tune decompress_qc(batch = Batch(max_items = 16, max_wait_ms = 20))
-tune annotate_consequence(batch = Batch(max_items = 32, max_wait_ms = 20))
-tune score_pathogenicity(retries = 2)
-
-worker bio_rows(
-    ops = [
-        decompress_qc,
-        trim_adapters,
-        align_reads,
-        compute_allele_freq,
-        annotate_consequence,
-        score_pathogenicity,
-        score_sv_impact,
-        flag_actionable,
-    ],
-    cpu = 0.25,
-    memory = 256MB,
-    count = 2,
-)
-worker bio_expand(
-    ops = [
-        call_variants,
-        extract_structural_events,
-        project_snp_finding,
-        project_sv_finding,
-        generate_sample_report,
-    ],
-    cpu = 0.25,
-    memory = 256MB,
-    count = 2,
-)
-worker bio_stream(ops = [per_chrom_burden], cpu = 0.25, memory = 256MB, count = 2)
-worker bio_reduce(ops = [cohort_allele_stats], cpu = 0.25, memory = 256MB, count = 1)
-
-run p2_dev_limit12(
-    samples.qc,
-    samples.trimmed_blob,
-    samples.alignment,
-    variants,
-    sv_events,
-    limit = 12,
-)
-
-run p2_full(
-    samples,
-    variants,
-    sv_events,
-    high_risk_snps,
-    high_risk_svs,
-    snp_findings,
-    sv_findings,
-    clinical_findings,
-    cohort_dashboard,
-    chrom_burden,
-    cohort_stats,
-    sample_reports,
-)
-
-run p2_keep_and_sliced_refresh(
-    variants.af,
-    variants.csq,
-    keep = [compute_allele_freq],
-    refresh = { annotate_consequence = slice_chr17_top25 },
-)

@@ -34,7 +34,7 @@ let docs $= {
 
 // 1->N variable-fanout chunked text segments (1-80 chunks/doc)
 let chunks $= {
-    from chunk_document(docs.text, docs.doc_type, docs.title, key = none)
+    from[key = none] chunk_document(docs.text, docs.doc_type, docs.title)
 
     cleaned $= clean_chunk(chunks.raw_chunk)
     token_count $= count_tokens(chunks.cleaned)
@@ -65,12 +65,3 @@ let doc_rollup $= sql`
 
 // Corpus-wide chunk statistics Value op
 let stats_val $= corpus_stats(stream(chunks))
-
-// Tuning, storage & execution
-tune enrich_metadata(concurrency = 12)
-tune embed_chunks(batch = Batch(max_items = 32))
-
-storage high_quality_chunks(index = ["doc_type"])
-
-run cold_all(docs, chunks, high_quality_chunks, stats_val, doc_rollup)
-run exploratory_shingle(chunks.shingle_sig)

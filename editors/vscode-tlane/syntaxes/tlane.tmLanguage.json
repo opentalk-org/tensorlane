@@ -3,7 +3,10 @@
   "name": "Fieldgraph (.tlane)",
   "scopeName": "source.tlane",
   "fileTypes": [
-    "tlane"
+    "tlane",
+    "lane",
+    "trun",
+    "tvar"
   ],
   "patterns": [
     {
@@ -29,6 +32,9 @@
     },
     {
       "include": "#assignment-operators"
+    },
+    {
+      "include": "#spread-operator"
     },
     {
       "include": "#member-access"
@@ -296,7 +302,7 @@
       ]
     },
     "module-import": {
-      "match": "\\b(import)\\s+(\\.\\.?/[^\\s,;)\\]}]+)",
+      "match": "\\b(import|vars)\\s+(\\.\\.?/[^\\s,;)\\]}]+)",
       "captures": {
         "1": {
           "name": "keyword.control.import.tlane"
@@ -313,6 +319,17 @@
           "captures": {
             "1": {
               "name": "storage.type.function.tlane"
+            },
+            "2": {
+              "name": "entity.name.function.tlane"
+            }
+          }
+        },
+        {
+          "match": "\\b(op|actor)\\s+([a-zA-Z_][a-zA-Z0-9_]*)\\b",
+          "captures": {
+            "1": {
+              "name": "storage.type.tlane"
             },
             "2": {
               "name": "entity.name.function.tlane"
@@ -406,6 +423,10 @@
         }
       ]
     },
+    "spread-operator": {
+      "name": "keyword.operator.spread.tlane",
+      "match": "\\.\\.\\."
+    },
     "member-access": {
       "patterns": [
         {
@@ -458,7 +479,7 @@
       "patterns": [
         {
           "name": "keyword.control.directive.tlane",
-          "match": "\\b(?:project|tune|storage|worker|run)\\b"
+          "match": "\\b(?:project|vars|tune|storage|worker|run)\\b"
         },
         {
           "name": "keyword.control.import.tlane",
@@ -470,7 +491,7 @@
         },
         {
           "name": "storage.type.tlane",
-          "match": "\\b(?:let|fn|actor)\\b"
+          "match": "\\b(?:let|op|fn|actor)\\b"
         },
         {
           "name": "keyword.other.tlane",
@@ -486,7 +507,7 @@
         },
         {
           "name": "support.function.builtin.tlane",
-          "match": "\\b(?:python|remote|secret|env|param)\\b(?=\\s*\\()"
+          "match": "\\b(?:python|remote|secret|env|param|from_jsonl|from_parquet)\\b(?=\\s*\\()"
         },
         {
           "name": "support.class.builtin.tlane",
@@ -600,6 +621,9 @@
         },
         {
           "include": "#assignment-operators"
+        },
+        {
+          "include": "#spread-operator"
         },
         {
           "include": "#member-access"

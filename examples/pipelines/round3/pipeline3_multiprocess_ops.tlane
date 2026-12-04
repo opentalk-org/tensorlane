@@ -15,15 +15,13 @@ let shipments $= {
   id: str
   weight_kg: float
   distance_km: float
-  manifest: path
+  manifest: blob
   risk_score $= compute_risk(shipments.weight_kg, shipments.distance_km)
   manifest_summary $= summarize_manifest(shipments.manifest)
   priority_tier $= assign_tier(shipments.risk_score)
 }
 
-let shipment_legs $= {
-  from expand_legs(shipments.id, shipments.weight_kg)
-}
+let shipment_legs $= expand_legs(shipments.id, shipments.weight_kg)
 
 let high_risk_shipments $= sql`
   SELECT _id, weight_kg, risk_score, priority_tier
@@ -41,10 +39,3 @@ let live_tier_counts = sql`
 `
 
 let fleet_total $= total_fleet_weight(stream(shipments))
-
-tune compute_risk(retries = 1)
-tune summarize_manifest(retries = 1)
-tune assign_tier(retries = 1)
-
-run initial_ingest(shipments, shipment_legs, high_risk_shipments, fleet_total)
-run second_batch(shipments.risk_score)

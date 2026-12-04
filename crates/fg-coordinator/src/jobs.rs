@@ -328,7 +328,7 @@ impl Shared {
             }
             runs.extend((!settled).then_some(target));
         }
-        let mut later = crate::edges::later(plan, &runs, &outputs);
+        let mut later = crate::edges::later(plan, &runs, &outputs, submit.options.follow);
         crate::edges::fit_wave(plan, &runs, &mut later, submit, &self.fleet.lock().unwrap().capacities());
         let ready_runs: Vec<_> = runs.into_iter().filter(|r| !later.contains(&r.key())).collect();
         outputs

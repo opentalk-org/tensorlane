@@ -74,10 +74,9 @@ let flight_events $= {
 # ── Stage 2: Keyed resumable stream by="airport" + typed projection (4 ops) ───
 
 let airport_stream = track_airport_ops(
-    stream(flight_events),
+    stream(flight_events, by = "airport"),
     "airport.log",
     "kjfk.crashed",
-    by = "airport",
     resume = "state",
 )
 
@@ -108,11 +107,7 @@ let dal_slice $= sql`
 
 # ── Stage 3: Stateful checkpointed Actor (Op 11) ──────────────────────────────
 
-let crew_dispatch = actor CrewDispatchActor(
-    max_duty_hours = 12.0,
-    resume = "saved_state",
-    idle = 5m,
-)
+actor crew_dispatch = CrewDispatchActor(max_duty_hours = 12.0)
 
 # ── Stage 4: Live follow=true streaming pipeline (Ops 12-14) ──────────────────
 
@@ -137,9 +132,10 @@ let live_transponders $= {
     sep_risk $= separation_risk(live_transponders.kinematic, live_transponders.prox_nm)
 }
 
-let sector_stream $= {
-    from sector_monitor(stream(raw_sector_feed), by = "sector", resume = "state")
-}
+let sector_stream $= sector_monitor(
+    stream(raw_sector_feed, by = "sector"),
+    resume = "state",
+)
 
 let active_warnings $= sql`
     SELECT _id, flight_id, sector, sep_risk
@@ -156,23 +152,7 @@ let flow_control = loop {
         max_rounds = 5,
         resume = "state",
     )
-    let loop_commands $= {
-        from cmd_stream
-    }
-    let loop_telemetry $= {
-        from flight_simulator(stream(loop_commands), "loop.log")
-    }
+    let loop_commands $= cmd_stream
+    let loop_telemetry $= flight_simulator(stream(loop_commands), "loop.log")
     return cmd_stream.return
 }
-
-# ── Run targets ───────────────────────────────────────────────────────────────
-
-run p3_sample_40(flight_events, limit = 40)
-run p3_full_by_crash_resume(flight_events, airport_alerts)
-run p3_sliced_refresh(
-    flight_events.runway_slot_cost,
-    refresh = { runway_slot_cost = dal_slice },
-)
-run p3_full_refresh(flight_events.event_priority, refresh = [event_priority])
-run p3_follow_live(live_transponders, sector_stream, active_warnings, follow = true)
-run p3_feedback_loop(flow_control)

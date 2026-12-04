@@ -1,9 +1,11 @@
 //! Static type, shape, column, and deploy-target checker for resolved `.lane` projects.
 
-use crate::ast::{Arg, ColDef, Expr, Item, Lit, Pattern, Span, SqlPart, TableBlock};
-use crate::plan::{callee_name, find_arg, fmt_type, is_untyped_dict};
+use crate::ast::{Arg, ColDef, Expr, Item, Lit, Pattern, Span, TableBlock};
+use crate::deploy::check_refs_and_deploy;
+use crate::plan::{callee_name, fmt_type, is_untyped_dict};
 use crate::pyast::{PyField, PyModule, PySymbol, inspect_file, op_key, resolve_py_source};
-use crate::{dag::is_ident, resolve::Resolved};
+use crate::resolve::Resolved;
+use crate::tvar::check_ext_items;
 use fg_model::ids::Key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -53,10 +55,19 @@ pub fn check(resolved: &Resolved, strict: bool) -> Result<CheckReport, Vec<Diag>
 /// Like [`check`], but always returns the partial [`CheckReport`] alongside any diagnostics.
 pub fn check_partial(resolved: &Resolved, strict: bool) -> (CheckReport, Vec<Diag>) {
     let base = resolved.entry.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut c = Checker { base_dir: base.into(), strict, report: CheckReport::default(), diags: Vec::new() };
+    let mut c = Checker {
+        base_dir: base.into(),
+        strict,
+        report: CheckReport::default(),
+        diags: resolved.diags.clone(),
+    };
+    if resolved.files.is_empty() && !resolved.entry.as_os_str().is_empty() {
+        check_ext_items(&resolved.entry, &resolved.items, &mut c.diags);
+    }
+    c.report.values.extend(resolved.vars.scalars.keys().cloned());
     c.inspect_imports(&resolved.items);
     c.collect_bindings(&resolved.items);
-    c.check_refs_and_deploy(&resolved.items);
+    check_refs_and_deploy(&c.report, &resolved.items, &mut c.diags);
     (c.report, c.diags)
 }
 
@@ -124,32 +135,63 @@ impl Checker {
 
     fn collect_bindings(&mut self, items: &[Item]) {
         for item in items {
-            let Item::Let { pat, value, .. } = item else { continue };
-            let names: Vec<String> = pat.bound_names().into_iter().map(str::to_string).collect();
-            match value {
-                Expr::TableBlock(tb, _) => {
-                    let s = self.check_table(&names[0], tb);
-                    self.report.tables.insert(names[0].clone(), s);
-                }
-                Expr::Sql { .. } => self.report.views.extend(names),
-                Expr::Actor { .. } => self.report.actors.extend(names),
-                Expr::Loop { body, .. } => {
-                    self.report.loops.extend(names);
-                    self.collect_bindings(body);
-                }
-                Expr::Call { callee, args, .. } => {
-                    if let Some(op) = callee_name(callee).and_then(|n| self.report.ops.get(n).cloned()) {
-                        self.check_stream_args(&op, args);
-                        if op.symbol.is_generator() {
-                            self.report.splits.extend(names);
-                            continue;
+            match item {
+                Item::OpDecl { name, value, span } => self.register_op_decl(name, value, *span, false),
+                Item::ActorDecl { name, value, span } => self.register_op_decl(name, value, *span, true),
+                Item::Let { pat, value, .. } => {
+                    let names: Vec<String> = pat.bound_names().into_iter().map(str::to_string).collect();
+                    match value {
+                        Expr::TableBlock(tb, _) => {
+                            let s = self.check_table(&names[0], tb);
+                            self.report.tables.insert(names[0].clone(), s);
                         }
+                        Expr::Sql { .. } => self.report.views.extend(names),
+                        Expr::Actor { .. } => self.report.actors.extend(names),
+                        Expr::Loop { body, .. } => {
+                            self.report.loops.extend(names);
+                            self.collect_bindings(body);
+                        }
+                        Expr::Call { callee, args, .. } => {
+                            if let Some(op) =
+                                callee_name(callee).and_then(|n| self.report.ops.get(n).cloned())
+                            {
+                                self.check_stream_args(&op, args);
+                                if op.symbol.is_generator() {
+                                    self.report.splits.extend(names);
+                                    continue;
+                                }
+                            }
+                            self.report.values.extend(names);
+                        }
+                        _ => self.report.values.extend(names),
                     }
-                    self.report.values.extend(names);
                 }
-                _ => self.report.values.extend(names),
+                _ => {}
             }
         }
+    }
+
+    fn register_op_decl(&mut self, name: &str, value: &Expr, span: Span, is_actor: bool) {
+        if is_actor {
+            self.report.actors.insert(name.into());
+        }
+        let Some(cname) = callee_name(value) else {
+            self.err(
+                span,
+                format!(
+                    "{} '{name}' must initialize a Python op or class",
+                    if is_actor { "actor" } else { "op" }
+                ),
+            );
+            return;
+        };
+        let Some(mut info) = self.report.ops.get(cname).cloned() else {
+            let kw = if is_actor { "actor" } else { "op" };
+            self.err(span, format!("unknown {kw} callee '{cname}' in `{kw} {name}`"));
+            return;
+        };
+        info.local_name = name.into();
+        self.report.ops.insert(name.into(), info);
     }
 
     fn check_table(&mut self, table: &str, tb: &TableBlock) -> TableSchema {
@@ -217,6 +259,13 @@ impl Checker {
                     }
                 }
                 _ => s.is_open = true,
+            }
+        }
+        for row in &tb.inline_rows {
+            if let Expr::Record(pairs, _) = row {
+                for (k, v) in pairs {
+                    s.columns.entry(k.clone()).or_insert_with(|| infer_lit_ty(v).into());
+                }
             }
         }
         tb.columns.iter().for_each(|c| self.check_col(table, c, &mut s));
@@ -317,107 +366,18 @@ impl Checker {
             self.report.records.get(inner.split(',').next()?.trim()).cloned()
         })
     }
-
-    fn check_refs_and_deploy(&mut self, items: &[Item]) {
-        for item in items {
-            match item {
-                Item::Let { value, .. } => self.check_expr(value),
-                Item::Tune { targets, args, .. } => {
-                    targets.iter().for_each(|t| self.check_target(t, "tune"));
-                    if let Some(Expr::Call { callee, args: ba, .. }) =
-                        find_arg(args, "batch").map(|a| &a.value)
-                        && callee_name(callee) == Some("Batch")
-                        && let Some(Expr::Lit(Lit::Str(ex), sp)) = find_arg(ba, "cost").map(|a| &a.value)
-                        && (ex.is_empty() || !ex.split('.').all(is_ident))
-                    {
-                        self.err(*sp, format!("invalid Batch cost expression '{ex}'"));
-                    }
-                }
-                Item::Storage { target, .. } => self.check_target(target, "storage"),
-                Item::Worker { args, .. } => {
-                    if let Some(Expr::List(xs, _)) = find_arg(args, "ops").map(|a| &a.value) {
-                        xs.iter().for_each(|x| self.check_target(x, "worker"));
-                    }
-                }
-                Item::Run { args, .. } => {
-                    args.iter().filter(|a| a.name.is_none()).for_each(|a| self.check_target(&a.value, "run"));
-                    if let Some(Expr::List(xs, _)) = find_arg(args, "keep").map(|a| &a.value) {
-                        xs.iter().for_each(|x| self.check_target(x, "run keep"));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn check_expr(&mut self, expr: &Expr) {
-        match expr {
-            Expr::Field { base, field, span } => match base.as_ref() {
-                Expr::Ident(tbl, _) if self.report.tables.contains_key(tbl) => {
-                    let s = &self.report.tables[tbl];
-                    if !s.is_open && !s.columns.contains_key(field) {
-                        self.err(*span, format!("unknown column '{tbl}.{field}'"));
-                    }
-                }
-                _ => self.check_expr(base),
-            },
-            Expr::TableBlock(tb, _) => {
-                tb.sources.iter().for_each(|s| self.check_expr(&s.expr));
-                tb.columns.iter().for_each(|c| self.check_expr(&c.value));
-            }
-            Expr::Call { callee: a, args, .. }
-            | Expr::Actor { callee: a, args, .. }
-            | Expr::Stream { target: a, args, .. } => {
-                self.check_expr(a);
-                args.iter().for_each(|x| self.check_expr(&x.value));
-            }
-            Expr::Sql { params, parts, .. } => {
-                params.iter().for_each(|a| self.check_expr(&a.value));
-                parts.iter().for_each(|p| {
-                    if let SqlPart::Interp(e) = p {
-                        self.check_expr(e)
-                    }
-                });
-            }
-            Expr::List(xs, _) | Expr::Tuple(xs, _) => xs.iter().for_each(|x| self.check_expr(x)),
-            Expr::Record(xs, _) => xs.iter().for_each(|(_, v)| self.check_expr(v)),
-            Expr::Index { base: a, index: b, .. } | Expr::BinOp { lhs: a, rhs: b, .. } => {
-                self.check_expr(a);
-                self.check_expr(b);
-            }
-            Expr::VersionAt { base, .. } => self.check_expr(base),
-            Expr::Loop { body, .. } => self.check_refs_and_deploy(body),
-            Expr::Ident(_, _) | Expr::Lit(_, _) => {}
-        }
-    }
-
-    fn check_target(&mut self, expr: &Expr, kind: &str) {
-        match expr {
-            Expr::Ident(n, sp) if !self.is_known(n) => self.err(*sp, format!("unknown {kind} target '{n}'")),
-            Expr::Field { base, field, span } => {
-                let Expr::Ident(root, _) = base.as_ref() else { return };
-                match (field.as_str(), self.report.tables.get(root)) {
-                    (f, Some(s)) if f != "*" && !s.is_open && !s.columns.contains_key(f) => {
-                        self.err(*span, format!("unknown {kind} target column '{root}.{f}'"));
-                    }
-                    (_, None) if !self.is_known(root) => {
-                        self.err(*span, format!("unknown {kind} target '{root}.{field}'"))
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn is_known(&self, n: &str) -> bool {
-        let r = &self.report;
-        r.ops.contains_key(n)
-            || r.tables.contains_key(n)
-            || [&r.values, &r.actors, &r.views, &r.splits, &r.loops].iter().any(|s| s.contains(n))
-    }
 }
 
 fn is_stream_ann(ann: &str) -> bool {
     matches!(ann.trim().split('[').next().unwrap_or(""), "Iterator" | "Iterable" | "Generator")
+}
+
+fn infer_lit_ty(e: &Expr) -> &'static str {
+    match e {
+        Expr::Lit(Lit::Str(_), _) => "str",
+        Expr::Lit(Lit::Int(_), _) => "int",
+        Expr::Lit(Lit::Float(_), _) => "float",
+        Expr::Lit(Lit::Bool(_), _) => "bool",
+        _ => "any",
+    }
 }

@@ -12,7 +12,7 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
 # ── Part 1: Skewed costs + computed cost + callable cost ────────────────────────
@@ -203,20 +203,20 @@ def main() -> None:
             [{"id": f"fc{i}", "tag": "crash_once" if i == 2 else "ok"} for i in range(6)],
         )
 
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         print(f"[plan] {pln}")
 
-        j1 = p.run_lane(TLANE_PATH, target="subtest1_skewed").wait(60)
+        j1 = p.run_lane(TRUN_PATH, target="subtest1_skewed").wait(60)
         assert j1.status == "succeeded", (
             f"subtest1_skewed failed: {j1.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )
-        j2 = p.run_lane(TLANE_PATH, target="subtest3a_flaky_crash").wait(60)
+        j2 = p.run_lane(TRUN_PATH, target="subtest3a_flaky_crash").wait(60)
         assert j2.status == "succeeded", (
             f"subtest3a_flaky_crash failed: {j2.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )
-        j3 = p.run_lane(TLANE_PATH, target="tight_pool_dag").wait(60)
+        j3 = p.run_lane(TRUN_PATH, target="tight_pool_dag").wait(60)
         assert j3.status == "succeeded", (
             f"tight_pool_dag failed: {j3.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )

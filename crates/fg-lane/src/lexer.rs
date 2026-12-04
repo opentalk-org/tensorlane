@@ -32,6 +32,8 @@ pub enum TokenKind {
     Import,
     As,
     Let,
+    Op,
+    Vars,
     Fn,
     Return,
     Loop,
@@ -51,6 +53,7 @@ pub enum TokenKind {
     StarEq,
     Colon,
     Dot,
+    DotDotDot,
     Comma,
     Semi,
     Question,
@@ -81,6 +84,8 @@ const KEYWORDS: &[(&str, TokenKind)] = &[
     ("import", TokenKind::Import),
     ("as", TokenKind::As),
     ("let", TokenKind::Let),
+    ("op", TokenKind::Op),
+    ("vars", TokenKind::Vars),
     ("fn", TokenKind::Fn),
     ("return", TokenKind::Return),
     ("loop", TokenKind::Loop),
@@ -113,12 +118,11 @@ pub struct Token {
     pub span: Span,
 }
 
-/// Tokenize `.lane` source text into a `Vec<Token>` ending with `TokenKind::Eof`.
+/// Tokenize `.tlane`/`.trun`/`.tvar` source text into a `Vec<Token>` ending with `TokenKind::Eof`.
 pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
     lex_with_offset(src, 1, 1, 0)
 }
-
-/// Tokenize a slice of `.lane` source starting at an explicit line/column/byte offset.
+/// Tokenize a slice of source starting at an explicit line/column/byte offset.
 pub fn lex_with_offset(
     src: &str,
     line: usize,
@@ -127,7 +131,6 @@ pub fn lex_with_offset(
 ) -> Result<Vec<Token>, LexError> {
     Lexer { src: src.as_bytes(), pos: 0, line, col, base_offset }.run()
 }
-
 struct Lexer<'a> {
     src: &'a [u8],
     pos: usize,
@@ -153,15 +156,9 @@ impl<'a> Lexer<'a> {
     fn bump(&mut self) -> Option<u8> {
         let b = self.peek()?;
         self.pos += 1;
-        if b == b'\n' {
-            self.line += 1;
-            self.col = 1;
-        } else {
-            self.col += 1;
-        }
+        (self.line, self.col) = if b == b'\n' { (self.line + 1, 1) } else { (self.line, self.col + 1) };
         Some(b)
     }
-
     fn push_utf8(&mut self, out: &mut String) {
         let start = self.pos;
         self.bump();
@@ -172,7 +169,6 @@ impl<'a> Lexer<'a> {
             out.push_str(s);
         }
     }
-
     fn run(&mut self) -> Result<Vec<Token>, LexError> {
         let mut tokens = Vec::new();
         loop {
@@ -190,6 +186,10 @@ impl<'a> Lexer<'a> {
                 (b'~', Some(b'=')) => self.two(TokenKind::TildeEq),
                 (b'$', Some(b'=')) => self.two(TokenKind::DollarEq),
                 (b'*', Some(b'=')) => self.two(TokenKind::StarEq),
+                (b'.', Some(b'.')) if self.src.get(self.pos + 2) == Some(&b'.') => {
+                    self.bump();
+                    self.two(TokenKind::DotDotDot)
+                }
                 _ => self.lex_punct(start)?,
             };
             tokens.push(Token { kind, span: self.span_from(start) });
@@ -268,17 +268,18 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 let esc =
                     self.bump().ok_or_else(|| LexError::new(self.span_from(start), "unterminated escape"))?;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
+                let ch = match esc {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
                     c => {
                         out.push('\\');
-                        out.push(c as char);
+                        c as char
                     }
-                }
+                };
+                out.push(ch);
             } else {
                 self.push_utf8(&mut out);
             }
@@ -326,16 +327,15 @@ impl<'a> Lexer<'a> {
             } else if c == b'{' {
                 depth += 1;
                 self.bump();
-            } else if c == b'}' {
-                depth -= 1;
-                if depth == 0 {
-                    let span = self.span_from(start);
-                    let raw = std::str::from_utf8(&self.src[body_start..self.pos]).unwrap_or_default();
-                    self.bump();
-                    return Ok(RawSqlPart::Interp(raw.to_string(), span));
-                }
+            } else if c == b'}' && depth == 1 {
+                let (span, raw) = (
+                    self.span_from(start),
+                    std::str::from_utf8(&self.src[body_start..self.pos]).unwrap_or_default(),
+                );
                 self.bump();
+                return Ok(RawSqlPart::Interp(raw.into(), span));
             } else {
+                depth -= usize::from(c == b'}');
                 self.bump();
             }
         }
@@ -382,7 +382,7 @@ impl<'a> Lexer<'a> {
         KEYWORDS
             .iter()
             .find_map(|(k, v)| (*k == s).then(|| v.clone()))
-            .unwrap_or_else(|| TokenKind::Ident(s.to_string()))
+            .unwrap_or_else(|| TokenKind::Ident(s.into()))
     }
 }
 

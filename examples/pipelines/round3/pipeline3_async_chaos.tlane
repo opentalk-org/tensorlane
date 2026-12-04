@@ -1,7 +1,7 @@
 // Pipeline 3: High-Concurrency Async Ingestion, Retries, Timeouts & Multi-Consumer Integrity
 // Source: pipeline3_async_chaos.py
 // Note: Fault-injection config flips, recovery reruns, and Phase C3 code-swap to enrich_doc_v2
-// are imperative test phases outside static .lane.
+// are imperative test phases outside static .tlane.
 
 from python("./pipeline3_async_chaos.py") import (
   enrich_doc,
@@ -16,7 +16,7 @@ let docs $= {
 }
 
 let findings $= {
-  from expand_findings(docs.id, docs.category, docs.enriched, key = "fid")
+  from[key = "fid"] expand_findings(docs.id, docs.category, docs.enriched)
 }
 
 let hp_findings $= sql`
@@ -36,10 +36,7 @@ let d_branch $= sql`
   WHERE enriched IS NOT NULL
 `
 
-let knowledge_feed $= {
-  from f_branch
-  from d_branch
-}
+let knowledge_feed $= [...f_branch, ...d_branch]
 
 let finding_counts = sql`
   SELECT category AS _id, category, COUNT(*) AS cnt
@@ -52,37 +49,3 @@ let refresh_slice = sql`
   FROM ${docs}
   WHERE _id IN ('d00', 'd01', 'd02', 'd03', 'd04')
 `
-
-tune enrich_doc(concurrency = 16, retries = 3, timeout = 350ms)
-tune expand_findings(concurrency = 8, retries = 2)
-
-storage docs(index = ["category"])
-storage findings(index = ["doc_id", "category"])
-storage hp_findings(index = ["category"])
-
-run phase_a(docs, findings, hp_findings, f_branch, d_branch, knowledge_feed)
-run phase_c1_slice_enrich(
-  docs,
-  findings,
-  hp_findings,
-  f_branch,
-  d_branch,
-  knowledge_feed,
-  refresh = { enrich_doc = refresh_slice },
-)
-run phase_c2_slice_expand(
-  findings,
-  hp_findings,
-  f_branch,
-  knowledge_feed,
-  refresh = { expand_findings = refresh_slice },
-)
-run phase_c3_keep(
-  docs,
-  findings,
-  hp_findings,
-  f_branch,
-  d_branch,
-  knowledge_feed,
-  keep = [enrich_doc],
-)

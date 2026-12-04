@@ -144,6 +144,8 @@ function resolveRelativeTlane(baseDir, rawPath) {
     path.resolve(baseDir, cleaned),
     path.resolve(baseDir, cleaned + ".tlane"),
     path.resolve(baseDir, cleaned + ".lane"),
+    path.resolve(baseDir, cleaned + ".trun"),
+    path.resolve(baseDir, cleaned + ".tvar"),
   ];
   for (const c of candidates) {
     if (fs.existsSync(c) && fs.statSync(c).isFile()) {

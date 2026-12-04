@@ -149,3 +149,41 @@ fn plan_error_texts_are_golden() {
     let texts = Vec::from_iter(all.iter().map(PlanError::to_string)).join("\n");
     assert_eq!(texts, include_str!("testdata/plan_errors.txt").trim_end());
 }
+
+#[test]
+fn column_level_value_dag_allowed_but_cycles_refused() {
+    let base = || {
+        let (mut g, mut facts) = (GraphSpec::default(), Facts::default());
+        facts.columns.insert(t("x"), Recorded::Input);
+        g.column("t", "a", &op("fa", 1), &["x"]);
+        g.value("v", &op("fv", 2), &["t"]);
+        g.column("t", "b", &op("fb", 3), &[]);
+        arg(&mut g, "b", Param::Value { value: "v".into(), fields: vec![] });
+        (g, facts)
+    };
+    let set_stream_col = |g: &mut GraphSpec, col: &str| {
+        let Some(Node::Value { params, .. }) = g.nodes.get_mut(&Name::Value("v".into())) else {
+            unreachable!()
+        };
+        params.insert(
+            "t".into(),
+            Param::Stream { table: "t".into(), column: Some(col.into()), fields: vec![] },
+        );
+    };
+
+    // t.a -> v(stream(t.a)) -> t.b: acyclic column DAG on same table -> allowed.
+    let (mut g, facts) = base();
+    set_stream_col(&mut g, "a");
+    assert_eq!(check(&g, &g.select(), &facts), Ok(()));
+
+    // t.b -> v(stream(t.b)) -> t.b: direct self-cycle -> refused.
+    let (mut g, facts) = base();
+    set_stream_col(&mut g, "b");
+    assert!(matches!(check(&g, &g.select(), &facts), Err(PlanError::WaitsOnOwnTable { .. })));
+
+    // t.b -> t.c -> v(stream(t.c)) -> t.b: transitive cycle -> refused.
+    let (mut g, facts) = base();
+    g.column("t", "c", &op("fc", 4), &["b"]);
+    set_stream_col(&mut g, "c");
+    assert!(matches!(check(&g, &g.select(), &facts), Err(PlanError::WaitsOnOwnTable { .. })));
+}

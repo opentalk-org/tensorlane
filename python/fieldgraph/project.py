@@ -306,6 +306,7 @@ class Project:
         tag: str | None = None,
         scratch: bool = False,
         replace: Sequence[str] = (),
+        var_files: Sequence[str] | None = None,
     ) -> Job:
         _typed(path_or_src=(path_or_src, str), target=(target, str | None), follow=(follow, bool))
         _typed(tag=(tag, str | None), scratch=(scratch, bool))
@@ -319,6 +320,7 @@ class Project:
             tag,
             scratch,
             list(replace),
+            list(var_files) if var_files else [],
         )
         return Job(self._conn, jid)
 

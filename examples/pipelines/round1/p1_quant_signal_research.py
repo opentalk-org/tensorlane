@@ -26,7 +26,7 @@ from typing import Any, TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(pathlib.Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(pathlib.Path(__file__).with_suffix(".trun"))
 
 TICKERS = [
     "AAPL", "MSFT", "NVDA", "GOOG", "AMZN",
@@ -346,22 +346,22 @@ def main() -> None:
         p = fg.project("quant_signal_research", store=tmpdir)
         p.replace("meta", make_meta_rows())
         p.replace("bars", make_bar_rows(10_000, start_idx=0))
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         record("1_define_10k_bars_and_plan", time.perf_counter() - t0, {"bars": 10000, "meta": len(TICKERS), "plan": bool(pln)})
 
         t0 = time.perf_counter()
-        j_wip = p.run_lane(TLANE_PATH, target="wip_sample").wait(60)
+        j_wip = p.run_lane(TRUN_PATH, target="wip_sample").wait(60)
         record("2_wip_run_limit_500", time.perf_counter() - t0, {"status": j_wip.status})
 
         t0 = time.perf_counter()
-        j_full = p.run_lane(TLANE_PATH, target="full_10k").wait(60)
+        j_full = p.run_lane(TRUN_PATH, target="full_10k").wait(60)
         record("3_full_10k_run", time.perf_counter() - t0, {"status": j_full.status})
 
         t0 = time.perf_counter()
         p.append("bars", make_bar_rows(500, start_idx=10_000))
-        j_inc = p.run_lane(TLANE_PATH, target="full_10k").wait(60)
+        j_inc = p.run_lane(TRUN_PATH, target="full_10k").wait(60)
         record("4_append_500_and_rerun", time.perf_counter() - t0, {"status": j_inc.status})
 
         jobs_tbl = p.sql("SELECT id, name, status FROM fg.jobs ORDER BY submitted").to_pylist()

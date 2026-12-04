@@ -12,7 +12,7 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
-TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
 @dataclass
@@ -131,12 +131,12 @@ def main() -> None:
         p.append("orders", make_orders())
         p.append("live_orders", make_live_orders())
 
-        chk = p.check_lane(TLANE_PATH)
+        chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
+        pln = p.plan_lane(TRUN_PATH)
         print(f"[plan] {pln}")
 
-        job = p.run_lane(TLANE_PATH, target="catchup_finite").wait(60)
+        job = p.run_lane(TRUN_PATH, target="catchup_finite").wait(60)
         assert job.status == "succeeded", (
             f"catchup_finite failed: {job.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )

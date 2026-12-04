@@ -1,0 +1,16 @@
+// Runtime manifest for Pipeline 3: Stateful Risk Actors, Crash Recovery, Contention & Concurrent Jobs
+
+import ./pipeline3_actors_concurrency.tlane
+
+tune order_book(idle = 5m, retries = 1)
+tune risk_actor(resume = "state", idle = 5m, retries = 1)
+tune mt_risk_actor(resume = "state", idle = 5m, retries = 1)
+tune poly_actor(idle = 5m, retries = 1)
+tune timed_actor(idle = 5m, retries = 1, timeout = 200ms)
+
+run disjoint_a(jobs_a.y)
+run disjoint_b(jobs_b.y)
+run conflict_1(jobs_c.score)
+run to_cancel(jobs_d1.y)
+run survivor(jobs_d2.y)
+run same_1(jobs_e.y)
