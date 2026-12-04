@@ -40,5 +40,5 @@ let summary $= summarize_risk(stream(orders))
 tune normalize_order(batch = Batch(max_items = 64))
 tune risk_score(batch = Batch(max_items = 64))
 
-run cold_run(orders.norm, orders.risk, summary)
+run cold_run(orders.norm, orders.risk, orders.diag, summary)
 run single_use_diag(orders.diag)

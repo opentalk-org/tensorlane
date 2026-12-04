@@ -19,7 +19,7 @@ from python("./pipeline2_supply_chain_chaos.py") import (
   stage4_expand,
 )
 
-let marker_dir = "./markers"
+let marker_dir = "/tmp/fg_p2_supply_markers"
 
 // Subtest 1: Skewed costs + computed cost + callable cost
 let parcels $= {
@@ -97,8 +97,6 @@ tune downstream_consumer(retries = 1)
 tune flaky_crash_batch(batch = Batch(max_items = 8, max_wait_ms = 20), retries = 3)
 tune perm_crash_batch(batch = Batch(max_items = 8, max_wait_ms = 20), retries = 2)
 tune flaky_timeout_batch(batch = Batch(max_items = 4, max_wait_ms = 20), timeout = 600ms, retries = 3)
-
-storage parcels(store = "./store")
 
 worker tight_pool(
   ops = [stage1_validate, stage2a_air, stage2b_sea, stage3_customs, stage4_expand],

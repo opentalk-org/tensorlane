@@ -11,10 +11,11 @@ from python("./pipeline2_live_follow.py") import (
 
 // Phase 0: 1->N expansion under follow = true
 let orders $= {
-  from [
-    { id = "O01", account = "A1", side = "BUY", qty = 10, price_cents = 1000 },
-    { id = "O02", account = "A2", side = "SELL", qty = 20, price_cents = 2000 },
-  ]
+  id: str
+  account: str
+  side: str
+  qty: int
+  price_cents: int
   fee_cents $= compute_fees_batch(orders.qty, orders.price_cents)
 }
 
@@ -31,12 +32,11 @@ let fills $= {
 
 // Phase 1: Full live clearing DAG
 let live_orders $= {
-  from [
-    { id = "O01", account = "ACC_1", side = "BUY", qty = 100, price_cents = 5000 },
-    { id = "O02", account = "ACC_2", side = "SELL", qty = 50, price_cents = 8000 },
-    { id = "O03", account = "ACC_1", side = "SELL", qty = 40, price_cents = 5200 },
-    { id = "O04", account = "ACC_3", side = "BUY", qty = 200, price_cents = 2500 },
-  ]
+  id: str
+  account: str
+  side: str
+  qty: int
+  price_cents: int
   fee_cents $= compute_fees_batch(live_orders.qty, live_orders.price_cents)
 }
 
@@ -75,8 +75,6 @@ let order_totals $= sql`
 `
 
 tune compute_fees_batch(batch = Batch(max_items = 4, max_wait_ms = 10))
-
-storage live_orders(store = "./store")
 
 run test_1ton_follow(orders.fee_cents, fills, follow = true)
 run live_engine(

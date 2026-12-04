@@ -3,16 +3,18 @@
 
 from python("./pipeline1_active_learning_loop.py") import (
   PolicyUpdate,
-  make_seeds,
   train_policy,
   rollout_actor,
   calibrate_loss_batch,
 )
 
-let log_path = "./events.log"
+let log_path = "/tmp/fg_p1_rl_events.log"
 
 let seed_data $= {
-  from make_seeds()
+  id: str
+  x: any
+  target: float
+  domain: str
 }
 
 let (policy_raw, policy_updates, evals) = loop {
@@ -47,8 +49,6 @@ let final_loss $= policy_raw.return
 tune train_policy(retries = 3)
 tune rollout_actor(retries = 3)
 tune calibrate_loss_batch(batch = Batch(max_items = 4))
-
-storage seed_data(store = "./store")
 
 run rl_initial(policy_raw)
 run post_calib(evals.calib_loss)

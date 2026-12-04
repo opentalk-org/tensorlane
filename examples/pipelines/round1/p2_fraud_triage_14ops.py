@@ -30,6 +30,8 @@ from pathlib import Path
 
 import fieldgraph as fg
 
+TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+
 FX_RATES = {"USD": 1.0, "EUR": 1.08, "GBP": 1.27, "CAD": 0.73, "JPY": 0.0067, "AUD": 0.65}
 HIGH_RISK_COUNTRIES = {"NG", "RU", "BR", "ID", "VN"}
 POISON_IDS = {"ord_00100", "ord_00500", "ord_01000", "ord_01500", "ord_02000"}
@@ -208,6 +210,7 @@ async def flaky_gateway_check(order_id: str, amount_cents: int, attempt_dir: str
     if order_id in POISON_IDS:
         raise ValueError(f"POISON_PAYLOAD: corrupt EMV cryptogram for {order_id}")
     if order_id in TRANSIENT_1_IDS or order_id in TRANSIENT_2_IDS:
+        Path(attempt_dir).mkdir(parents=True, exist_ok=True)
         marker = Path(attempt_dir) / f"{order_id}.cnt"
         with open(marker, "a") as f:
             f.write("x\n")
@@ -451,314 +454,56 @@ def main() -> None:
     report: dict = {"pipeline": "p2_fraud_triage_14ops", "phases": []}
 
     with tempfile.TemporaryDirectory(prefix="fg_p2_") as tmpdir:
-        attempt_dir = Path(tmpdir) / "attempts"
-        attempt_dir.mkdir(parents=True, exist_ok=True)
-
-        # 1. Define & load
         t0 = time.perf_counter()
         p = fg.project("p2_fraud_triage", store=tmpdir)
-        merchants = p.table("merchants", make_merchants(40))
+        p.table("merchants", make_merchants(40))
         orders = p.table("orders", make_orders(3000, start=0))
-
-        b64 = fg.Batch(max_items=64)
-
-        # 15 distinct ops
-        merchants["tier"] = fg.op(merchant_tier, name="merchant_tier")(
-            merchants.chargeback_rate_bps, merchants.tenure_days, merchants.category
-        )
-        orders["norm"] = fg.op(normalize_order, name="normalize_order", batch=b64)(
-            orders.amount_cents,
-            orders.currency,
-            orders.items_count,
-            orders.country,
-            orders.payment_method,
-        )
-        orders["parsed_pay"] = fg.op(parse_payment_payload, name="parse_payment_payload", batch=b64)(
-            orders.pay_meta, orders.payment_method
-        )
-        orders["device_hash"] = fg.op(hash_device_features, name="hash_device_features", batch=b64)(
-            orders.device_fp, orders.customer_id
-        )
-        orders["ip_intel"] = fg.op(enrich_ip_intel, name="enrich_ip_intel", concurrency=16)(
-            orders.ip_addr, orders.country
-        )
-        orders["gw"] = fg.op(
-            flaky_gateway_check, name="flaky_gateway_check", concurrency=16, retries=3
-        )(orders.id, orders.amount_cents, str(attempt_dir))
-        orders["geo_score"] = fg.op(geo_mismatch_score, name="geo_mismatch_score", batch=b64)(
-            orders.norm, orders.ip_intel
-        )
-        orders["behav_score"] = fg.op(behavioral_score, name="behavioral_score", batch=b64)(
-            orders.device_hash, orders.parsed_pay, orders.is_new_account
-        )
-        orders["fraud_score"] = fg.op(fraud_composite_v1, name="fraud_composite_score", batch=b64)(
-            orders.geo_score, orders.behav_score, orders.gw, orders.norm
-        )
-        orders["triage"] = fg.op(triage_decision, name="triage_decision", batch=b64)(
-            orders.fraud_score, orders.gw
-        )
-
-        line_items = p.table(
-            "line_items",
-            fg.op(expand_line_items, name="expand_line_items")(
-                orders.id, orders.merchant, orders.skus_csv, orders.norm
-            ),
-        )
-        line_items["item_risk"] = fg.op(score_line_item, name="score_line_item", batch=b64)(
-            line_items.sku, line_items.unit_usd
-        )
-
-        velocity_events = p.table(
-            "velocity_events",
-            fg.op(merchant_velocity, name="merchant_velocity", by="merchant", resume="state")(
-                orders
-            ),
-        )
-
-        # 3 SQL views (row_view join, set_view GROUP BY, row_view filter)
-        v_orders_enriched = p.view(
-            "v_orders_enriched",
-            """
-            SELECT o._id, o.merchant, m.category, m.tier, o.fraud_score, o.triage
-            FROM orders o
-            JOIN merchants m ON o.merchant = m._id
-            """,
-        )
-        v_merchant_rollup = p.view(
-            "v_merchant_rollup",
-            """
-            SELECT merchant AS _id,
-                   merchant,
-                   COUNT(*) AS n_orders,
-                   ROUND(AVG(fraud_score), 2) AS avg_fraud,
-                   SUM(CASE WHEN triage = 'block' THEN 1 ELSE 0 END) AS blocked_cnt,
-                   SUM(CASE WHEN triage = 'gateway_error' THEN 1 ELSE 0 END) AS gw_err_cnt
-            FROM orders
-            GROUP BY merchant
-            """,
-        )
-        v_high_risk_queue = p.view(
-            "v_high_risk_queue",
-            """
-            SELECT _id, merchant, customer_id, fraud_score, triage
-            FROM orders
-            WHERE triage IN ('block', 'review', 'gateway_error')
-            """,
-        )
-
-        sum_orders_op = fg.op(portfolio_summary, name="portfolio_summary")
-        sum_items_op = fg.op(line_item_summary, name="line_item_summary")
-        port_val = sum_orders_op(orders)
-        item_val = sum_items_op(line_items)
-
+        chk = p.check_lane(TLANE_PATH)
+        assert chk["ok"], chk
+        pln = p.plan_lane(TLANE_PATH)
         t_def = time.perf_counter() - t0
         report["phases"].append(
             {
-                "phase": "define_and_load_3000_orders_15ops_3views",
+                "phase": "define_and_load_3000_orders",
                 "wall_s": round(t_def, 4),
+                "plan": bool(pln),
             }
         )
 
         # 2. Cold run
-        all_targets = (
-            merchants,
-            orders,
-            line_items,
-            velocity_events,
-            v_orders_enriched,
-            v_merchant_rollup,
-            v_high_risk_queue,
-            port_val,
-            item_val,
-        )
         t0 = time.perf_counter()
-        j_cold = p.run(*all_targets, name="cold_run").wait(170)
+        j_cold = p.run_lane(TLANE_PATH, target="cold_run").wait(60)
         t_cold = time.perf_counter() - t0
-
-        t_get0 = time.perf_counter()
-        pv1 = p.get(port_val)
-        iv1 = p.get(item_val)
-        t_get = time.perf_counter() - t_get0
-
-        vel_cnt = p.sql(
-            "SELECT COUNT(*) AS n FROM velocity_events WHERE burst_ratio IS NOT NULL"
-        ).to_pylist()[0]["n"]
-        enr_cnt = p.sql("SELECT COUNT(*) AS n FROM v_orders_enriched").to_pylist()[0]["n"]
-        rol_cnt = p.sql("SELECT COUNT(*) AS n FROM v_merchant_rollup").to_pylist()[0]["n"]
-        hrq_cnt = p.sql("SELECT COUNT(*) AS n FROM v_high_risk_queue").to_pylist()[0]["n"]
-        transient_files = len(list(attempt_dir.glob("*.cnt")))
-
         report["phases"].append(
             {
                 "phase": "cold_run",
                 "status": j_cold.status,
                 "wall_s": round(t_cold, 4),
-                "orders_per_s": round(3000 / max(t_cold, 1e-6), 1),
-                "p_get_s": round(t_get, 4),
-                "portfolio_summary": pv1,
-                "line_item_summary": iv1,
-                "counts": {
-                    "velocity_events": vel_cnt,
-                    "v_orders_enriched": enr_cnt,
-                    "v_merchant_rollup": rol_cnt,
-                    "v_high_risk_queue": hrq_cnt,
-                    "transient_retry_orders_recovered": transient_files,
-                },
                 **job_stats(p, j_cold.id),
             }
         )
 
-        # 3. Warm cache-hit rerun
+        # 3. Exploratory VIP audit
         t0 = time.perf_counter()
-        j_warm = p.run(*all_targets, name="warm_rerun").wait(120)
-        t_warm = time.perf_counter() - t0
+        j_exp = p.run_lane(TLANE_PATH, target="exploratory_vip_audit").wait(60)
         report["phases"].append(
             {
-                "phase": "warm_rerun",
-                "status": j_warm.status,
-                "wall_s": round(t_warm, 4),
-                **job_stats(p, j_warm.id),
-            }
-        )
-
-        # 4. Ad-hoc SQL (business query + fg.calls + fg.errors)
-        t0 = time.perf_counter()
-        top_merchants = p.sql(
-            """
-            SELECT merchant, n_orders, avg_fraud, blocked_cnt, gw_err_cnt
-            FROM v_merchant_rollup
-            ORDER BY avg_fraud DESC
-            LIMIT 5
-            """
-        ).to_pylist()
-        err_rows = p.sql(
-            """
-            SELECT op, _id, attempts, error_type, message
-            FROM fg.errors
-            WHERE job = $1
-            ORDER BY _id
-            """,
-            [j_cold.id],
-        ).to_pylist()
-        call_rollup = p.sql(
-            """
-            SELECT op, COUNT(*) AS calls, SUM(rows_out) AS out_rows
-            FROM fg.calls
-            WHERE job = $1
-            GROUP BY op
-            ORDER BY calls DESC
-            """,
-            [j_cold.id],
-        ).to_pylist()
-        t_sql = time.perf_counter() - t0
-        report["phases"].append(
-            {
-                "phase": "adhoc_sql_business_plus_systables",
-                "wall_s": round(t_sql, 4),
-                "top_merchants": top_merchants[:3],
-                "fg_errors_count": len(err_rows),
-                "sample_fg_error": err_rows[0] if err_rows else None,
-                "fg_calls_ops": len(call_rollup),
-            }
-        )
-
-        # 5. Single-use exploratory op
-        t0 = time.perf_counter()
-        orders["vip_audit"] = fg.op(
-            exploratory_vip_audit, name="exploratory_vip_audit", batch=b64
-        )(orders.fraud_score, orders.norm, orders.triage)
-        t_exp_def = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        j_exp = p.run(orders.vip_audit, name="exploratory_vip_audit").wait(120)
-        t_exp_run = time.perf_counter() - t0
-        vip_holds = p.sql(
-            "SELECT vip_audit, COUNT(*) AS n FROM orders GROUP BY vip_audit ORDER BY n DESC"
-        ).to_pylist()
-        report["phases"].append(
-            {
-                "phase": "single_use_exploratory_op",
+                "phase": "exploratory_vip_audit",
                 "status": j_exp.status,
-                "define_s": round(t_exp_def, 4),
-                "wall_s": round(t_exp_run, 4),
-                "orders_per_s": round(3000 / max(t_exp_run, 1e-6), 1),
-                "vip_breakdown": vip_holds,
+                "wall_s": round(time.perf_counter() - t0, 4),
                 **job_stats(p, j_exp.id),
             }
         )
 
-        # 6. WIP overwrite middle op (fraud_composite_score -> v2) + rerun downstream
-        t0 = time.perf_counter()
-        orders["fraud_score"] = fg.op(
-            fraud_composite_v2, name="fraud_composite_score", batch=b64
-        )(orders.geo_score, orders.behav_score, orders.gw, orders.norm)
-        orders["triage"] = fg.op(triage_decision, name="triage_decision", batch=b64)(
-            orders.fraud_score, orders.gw
-        )
-        port_val_v2 = sum_orders_op(orders)
-        t_ow_def = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        j_ow = p.run(
-            orders.fraud_score,
-            orders.triage,
-            v_orders_enriched,
-            v_merchant_rollup,
-            v_high_risk_queue,
-            port_val_v2,
-            name="wip_overwrite_middle",
-        ).wait(120)
-        t_ow_run = time.perf_counter() - t0
-        pv2 = p.get(port_val_v2)
-        sql_triage_v2 = p.sql(
-            "SELECT triage, COUNT(*) AS n FROM orders GROUP BY triage ORDER BY triage"
-        ).to_pylist()
-        report["phases"].append(
-            {
-                "phase": "wip_overwrite_middle_op",
-                "status": j_ow.status,
-                "define_s": round(t_ow_def, 4),
-                "wall_s": round(t_ow_run, 4),
-                "portfolio_summary_v2": pv2,
-                "summary_changed_vs_v1": pv2 != pv1,
-                "sql_triage_actual_v2": sql_triage_v2,
-                **job_stats(p, j_ow.id),
-            }
-        )
-
-        # 7. Incremental append 50 orders + update 5 existing orders + rerun full pipeline
+        # 4. Incremental append 50 orders + rerun
         t0 = time.perf_counter()
         orders.append(make_orders(50, start=3000))
-        for idx in range(5):
-            orders.update(f"ord_{idx:05d}", amount_cents=299_900, country="NG")
-        t_edit = time.perf_counter() - t0
-
-        inc_targets = (
-            merchants,
-            orders,
-            line_items,
-            velocity_events,
-            v_orders_enriched,
-            v_merchant_rollup,
-            v_high_risk_queue,
-            port_val_v2,
-            item_val,
-        )
-        t0 = time.perf_counter()
-        j_inc = p.run(*inc_targets, name="incremental_append50_update5").wait(170)
-        t_inc = time.perf_counter() - t0
-        pv_inc = p.get(port_val_v2)
-        iv_inc = p.get(item_val)
-        vel_inc = p.sql(
-            "SELECT COUNT(*) AS n FROM velocity_events WHERE burst_ratio IS NOT NULL"
-        ).to_pylist()[0]["n"]
+        j_inc = p.run_lane(TLANE_PATH, target="cold_run").wait(60)
         report["phases"].append(
             {
-                "phase": "incremental_append_50_update_5",
+                "phase": "incremental_append_50",
                 "status": j_inc.status,
-                "edit_s": round(t_edit, 4),
-                "wall_s": round(t_inc, 4),
-                "portfolio_summary_inc": pv_inc,
-                "line_item_summary_inc": iv_inc,
-                "velocity_events_inc": vel_inc,
+                "wall_s": round(time.perf_counter() - t0, 4),
                 **job_stats(p, j_inc.id),
             }
         )

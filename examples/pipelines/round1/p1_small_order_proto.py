@@ -12,6 +12,7 @@ Measures:
 """
 
 import json
+import pathlib
 import random
 import resource
 import tempfile
@@ -19,6 +20,8 @@ import time
 from collections.abc import Iterator
 
 import fieldgraph as fg
+
+TLANE_PATH = str(pathlib.Path(__file__).with_suffix(".tlane"))
 
 FX_RATES = {"USD": 1.0, "EUR": 1.08, "GBP": 1.27, "CAD": 0.73, "JPY": 0.0067}
 HIGH_RISK_COUNTRIES = {"NG", "RU", "BR", "ID"}
@@ -121,7 +124,18 @@ def risk_score_v2_batch(
     return out
 
 
-def summarize_risk(rows: Iterator[dict]) -> dict:
+from typing import TypedDict
+
+
+class RiskSummary(TypedDict):
+    orders: int
+    high_risk: int
+    medium_risk: int
+    mean_score: float
+    gmv_at_risk_usd: float
+
+
+def summarize_risk(rows: Iterator[dict]) -> RiskSummary:
     n = 0
     high = 0
     med = 0
@@ -200,35 +214,29 @@ def main() -> None:
     report: dict = {"pipeline": "p1_small_order_proto", "phases": []}
 
     with tempfile.TemporaryDirectory(prefix="fg_p1_") as tmpdir:
-        # 1. Define & load
         t0 = time.perf_counter()
         p = fg.project("p1_orders", store=tmpdir)
         orders = p.table("orders", make_orders(200, start=0))
-
-        batch_cfg = fg.Batch(max_items=64)
-        norm_op = fg.op(normalize_order_batch, name="normalize_order", batch=batch_cfg)
-        risk_op = fg.op(risk_score_v1_batch, name="risk_score", batch=batch_cfg)
-        sum_op = fg.op(summarize_risk, name="summarize_risk")
-
-        orders["norm"] = norm_op(
-            orders.amount_cents,
-            orders.currency,
-            orders.items_count,
-            orders.country,
-            orders.payment_method,
-        )
-        orders["risk"] = risk_op(orders.norm, orders.ip_risk, orders.is_new_account)
-        summary = sum_op(orders)
+        chk = p.check_lane(TLANE_PATH)
+        assert chk["ok"], chk
+        pln = p.plan_lane(TLANE_PATH)
         t_def = time.perf_counter() - t0
-        report["phases"].append({"phase": "define_and_load_200", "wall_s": round(t_def, 4)})
+        report["phases"].append(
+            {
+                "phase": "define_and_load_200",
+                "wall_s": round(t_def, 4),
+                "check": chk,
+                "plan_keys": sorted(pln.keys()) if isinstance(pln, dict) else None,
+            }
+        )
 
         # 2. Cold run
         t0 = time.perf_counter()
-        j_cold = p.run(orders.norm, orders.risk, summary, name="cold_run").wait(120)
+        j_cold = p.run_lane(TLANE_PATH, target="cold_run").wait(120)
         t_cold = time.perf_counter() - t0
         t_get0 = time.perf_counter()
-        sum_v1 = p.get(summary)
-        risk_col = p.get(orders.risk)
+        sum_v1 = p.get("summary")
+        risk_col = p.get("orders.risk")
         t_get = time.perf_counter() - t_get0
         report["phases"].append(
             {
@@ -245,7 +253,7 @@ def main() -> None:
 
         # 3. Warm cache-hit rerun
         t0 = time.perf_counter()
-        j_warm = p.run(orders.norm, orders.risk, summary, name="warm_rerun").wait(120)
+        j_warm = p.run_lane(TLANE_PATH, target="cold_run").wait(120)
         t_warm = time.perf_counter() - t0
         report["phases"].append(
             {
@@ -278,16 +286,12 @@ def main() -> None:
             }
         )
 
-        # 5. Single-use diagnostic op (unbatched row op over already-committed risk column)
+        # 5. Single-use diagnostic op
         t0 = time.perf_counter()
-        diag_op = fg.op(diag_flag, name="diag_flag")
-        orders["diag"] = diag_op(orders.risk, orders.country, orders.merchant)
-        t_diag_def = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        j_diag = p.run(orders.diag, name="single_use_diag").wait(120)
+        j_diag = p.run_lane(TLANE_PATH, target="single_use_diag").wait(120)
         t_diag_run = time.perf_counter() - t0
         t_get0 = time.perf_counter()
-        diag_vals = p.get(orders.diag)
+        diag_vals = p.get("orders.diag")
         t_diag_get = time.perf_counter() - t_get0
         escalations = sum(1 for x in diag_vals if x and x.startswith("ESCALATE:"))
         none_count = sum(1 for x in diag_vals if x is None)
@@ -295,7 +299,6 @@ def main() -> None:
             {
                 "phase": "single_use_diag_op_unbatched",
                 "status": j_diag.status,
-                "define_s": round(t_diag_def, 4),
                 "wall_s": round(t_diag_run, 4),
                 "rows_per_s": round(200 / max(t_diag_run, 1e-6), 1),
                 "p_get_s": round(t_diag_get, 4),
@@ -305,36 +308,14 @@ def main() -> None:
             }
         )
 
-        # 6. WIP overwrite of risk_score (body changed, same name) + rerun
-        t0 = time.perf_counter()
-        risk_op_v2 = fg.op(risk_score_v2_batch, name="risk_score", batch=batch_cfg)
-        orders["risk"] = risk_op_v2(orders.norm, orders.ip_risk, orders.is_new_account)
-        summary_v2 = sum_op(orders)
-        t_ow_def = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        j_ow = p.run(orders.risk, summary_v2, name="wip_overwrite_risk").wait(120)
-        t_ow_run = time.perf_counter() - t0
-        sum_after_ow = p.get(summary_v2)
-        report["phases"].append(
-            {
-                "phase": "wip_overwrite_risk",
-                "status": j_ow.status,
-                "define_s": round(t_ow_def, 4),
-                "wall_s": round(t_ow_run, 4),
-                "summary_v2": sum_after_ow,
-                "changed_vs_v1": sum_after_ow != sum_v1,
-                **job_stats(p, j_ow.id),
-            }
-        )
-
-        # 7. Append 10 rows + incremental rerun
+        # 6. Append 10 rows + incremental rerun
         t0 = time.perf_counter()
         orders.append(make_orders(10, start=200))
         t_app = time.perf_counter() - t0
         t0 = time.perf_counter()
-        j_inc = p.run(orders.norm, orders.risk, summary_v2, name="incremental_append_10").wait(120)
+        j_inc = p.run_lane(TLANE_PATH, target="cold_run").wait(120)
         t_inc = time.perf_counter() - t0
-        sum_inc = p.get(summary_v2)
+        sum_inc = p.get("summary")
         report["phases"].append(
             {
                 "phase": "append_10_and_rerun",
@@ -343,28 +324,6 @@ def main() -> None:
                 "wall_s": round(t_inc, 4),
                 "summary_inc": sum_inc,
                 **job_stats(p, j_inc.id),
-            }
-        )
-
-        # 8. Minimal repro inside p1 of unbatched sync row->row chain bug
-        probe = p.table("probe_orders", make_orders(10, start=900))
-        probe["usd"] = fg.op(row_step1, name="row_step1")(probe.amount_cents)
-        probe["usd_tax"] = fg.op(row_step2, name="row_step2")(probe.usd)
-        t0 = time.perf_counter()
-        j_bug = p.run(probe.usd, probe.usd_tax, name="repro_unbatched_chain").wait(60)
-        t_bug = time.perf_counter() - t0
-        bug_errs = p.sql(
-            "SELECT op, error_type, message FROM fg.errors WHERE job = $1 LIMIT 2",
-            [j_bug.id],
-        ).to_pylist()
-        report["phases"].append(
-            {
-                "phase": "bug_repro_unbatched_sync_chain",
-                "status": j_bug.status,
-                "wall_s": round(t_bug, 4),
-                "usd_non_null": sum(1 for x in p.get(probe.usd) if x is not None),
-                "usd_tax_non_null": sum(1 for x in p.get(probe.usd_tax) if x is not None),
-                "sample_errors": bug_errs,
             }
         )
 

@@ -1,13 +1,37 @@
 //! Static cache planner (`plan_diff`) and config/deploy expression evaluators for `.lane`.
 
-use crate::ast::{Arg, Expr, Lit, TypeExpr};
-use crate::lower::Lowered;
-use fg_logic::ir::{BatchSpec, Exec, Name, Node, Param, Target};
+use crate::ast::{Arg, Expr, Lit, SqlPart, TypeExpr};
+use fg_logic::ir::{BatchSpec, Exec, GraphSpec, Name, Node, Target};
 use fg_logic::keys;
-use fg_model::ids::{Domain, Key};
+use fg_model::ids::Key;
 use fg_model::rpc::{Listing, RunOptions, Slice, SliceRows, TableOptions, WorkerDef};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TableInit {
+    pub name: String,
+    pub fields: Vec<(String, String)>,
+    pub literal_rows: Vec<serde_json::Value>,
+    pub options: TableOptions,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSpec {
+    pub targets: BTreeSet<Target>,
+    pub options: RunOptions,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lowered {
+    pub project: Option<String>,
+    pub default_store: Option<String>,
+    pub graph: GraphSpec,
+    pub workers: Vec<WorkerDef>,
+    pub tables: Vec<TableInit>,
+    pub runs: BTreeMap<String, RunSpec>,
+    pub tags: Vec<String>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlanStatus {
@@ -209,16 +233,20 @@ pub(crate) fn expr_path(expr: &Expr) -> Option<String> {
     }
 }
 pub(crate) fn expr_to_json(expr: &Expr) -> serde_json::Value {
-    match expr {
-        Expr::Lit(Lit::Str(s), _) => serde_json::Value::String(s.clone()),
-        Expr::Lit(Lit::Int(n), _) => serde_json::json!(n),
-        Expr::Lit(Lit::Float(f), _) => serde_json::json!(f),
-        Expr::Lit(Lit::Bool(b), _) => serde_json::json!(b),
-        Expr::Lit(Lit::DurationMs(ms), _) | Expr::Lit(Lit::SizeBytes(ms), _) => serde_json::json!(ms),
-        Expr::List(xs, _) | Expr::Tuple(xs, _) => {
+    let (def, env) = unwrap_env(expr);
+    if let Some(v) = env {
+        return serde_json::Value::String(v);
+    }
+    match def {
+        Some(Expr::Lit(Lit::Str(s), _)) => serde_json::Value::String(s.clone()),
+        Some(Expr::Lit(Lit::Int(n), _)) => serde_json::json!(n),
+        Some(Expr::Lit(Lit::Float(f), _)) => serde_json::json!(f),
+        Some(Expr::Lit(Lit::Bool(b), _)) => serde_json::json!(b),
+        Some(Expr::Lit(Lit::DurationMs(ms), _) | Expr::Lit(Lit::SizeBytes(ms), _)) => serde_json::json!(ms),
+        Some(Expr::List(xs, _) | Expr::Tuple(xs, _)) => {
             serde_json::Value::Array(xs.iter().map(expr_to_json).collect())
         }
-        Expr::Record(xs, _) => {
+        Some(Expr::Record(xs, _)) => {
             serde_json::Value::Object(xs.iter().map(|(k, v)| (k.clone(), expr_to_json(v))).collect())
         }
         _ => serde_json::Value::Null,
@@ -274,22 +302,13 @@ pub(crate) fn fmt_type(ty: &TypeExpr) -> String {
 pub(crate) fn short_hash(seed: &str) -> String {
     format!("_{}", &blake3::hash(seed.as_bytes()).to_hex()[..12])
 }
-pub(crate) fn find_over_table(args: &[Arg]) -> Option<String> {
-    args.iter().find_map(|a| match &a.value {
-        Expr::Field { base, .. } => expr_path(base),
-        Expr::Ident(n, _) => Some(n.clone()),
-        _ => None,
-    })
-}
 pub(crate) fn find_stream_by(args: &[Arg]) -> Option<String> {
-    args.iter().find_map(|a| match &a.value {
-        Expr::Stream { args: sa, .. } => find_arg(sa, "by").and_then(|b| eval_str(&b.value)),
-        _ => None,
+    find_arg(args, "by").and_then(|b| eval_str(&b.value)).or_else(|| {
+        args.iter().find_map(|a| match &a.value {
+            Expr::Stream { args: sa, .. } => find_arg(sa, "by").and_then(|b| eval_str(&b.value)),
+            _ => None,
+        })
     })
-}
-pub(crate) fn const_param(val: &serde_json::Value) -> Param {
-    let s = serde_json::to_string(val).unwrap_or_default();
-    Param::Constant { hash: Key::derive(Domain::Cell, &[b"const", s.as_bytes()]), value: s }
 }
 pub(crate) fn sql_params_json(params: &[Arg]) -> String {
     let map: BTreeMap<String, serde_json::Value> = params
@@ -339,57 +358,37 @@ pub(crate) fn parse_run_options(name: &str, args: &[Arg], tags: &mut Vec<String>
     opts
 }
 
-pub(crate) fn is_ident(s: &str) -> bool {
-    let mut cs = s.chars();
-    cs.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-pub(crate) fn brace_delta(c: char) -> i32 {
-    i32::from(matches!(c, '(' | '[' | '{')) - i32::from(matches!(c, ')' | ']' | '}'))
-}
-
-pub(crate) fn find_top(s: &str, target: char, init: i32) -> Option<usize> {
-    let mut d = init;
-    s.char_indices().find_map(|(i, ch)| {
-        let hit = ch == target && d == 0;
-        d += brace_delta(ch);
-        (hit || (ch == target && init > 0 && d == 0)).then_some(i)
-    })
-}
-
-pub(crate) fn split_top(s: &str, sep: char) -> Vec<&str> {
-    let (mut out, mut rest) = (Vec::new(), s);
-    while let Some(k) = find_top(rest, sep, 0) {
-        out.push(&rest[..k]);
-        rest = &rest[k + sep.len_utf8()..];
-    }
-    out.push(rest);
-    out
-}
-
-pub(crate) fn strip_py_line(line: &str, drop_str: bool) -> String {
-    let (mut out, mut q, mut esc) = (String::with_capacity(line.len()), 0u8, false);
-    for b in line.bytes() {
-        if q == 0 && b == b'#' {
-            break;
-        }
-        if q == 0 && matches!(b, b'\'' | b'"') {
-            q = b;
-            out.push(if drop_str { ' ' } else { b as char });
-        } else if q != 0 {
-            if !drop_str {
-                out.push(b as char);
+pub(crate) fn render_sql(parts: &[SqlPart], resolve: impl Fn(&str) -> String) -> String {
+    parts
+        .iter()
+        .map(|p| match p {
+            SqlPart::Text(t) => t.clone(),
+            SqlPart::Interp(Expr::VersionAt { base, tag, .. }) => {
+                format!("\"{}@{tag}\"", expr_path(base).unwrap_or_default())
             }
-            (q, esc) = match (esc, b) {
-                (true, _) => (q, false),
-                (false, b'\\') => (q, true),
-                (false, c) if c == q => (0, false),
-                _ => (q, false),
-            };
-        } else {
-            out.push(b as char);
-        }
-    }
-    out
+            SqlPart::Interp(Expr::Ident(n, _)) => resolve(n),
+            SqlPart::Interp(other) => expr_path(other).unwrap_or_default(),
+        })
+        .collect()
+}
+
+pub(crate) fn is_const_binding(value: &Expr) -> bool {
+    matches!(value, Expr::Lit(..) | Expr::List(..) | Expr::Tuple(..) | Expr::Record(..))
+        || matches!(value, Expr::Call { callee, .. } if matches!(callee_name(callee), Some("secret" | "param" | "env" | "remote")))
+}
+
+pub(crate) fn is_call_opt(a: &Arg) -> bool {
+    matches!(a.name.as_deref(), Some("key" | "by" | "resume"))
+}
+
+pub(crate) fn is_untyped_dict(ty: &str) -> bool {
+    let t: String = ty.chars().filter(|c| !c.is_whitespace()).collect();
+    let inner = t
+        .strip_prefix("Iterator[")
+        .or_else(|| t.strip_prefix("Iterable["))
+        .or_else(|| t.strip_prefix("Generator["))
+        .and_then(|s| s.strip_suffix(']'))
+        .map(|s| s.split(',').next().unwrap_or(s))
+        .unwrap_or(&t);
+    matches!(inner, "dict" | "Dict" | "Any" | "any" | "dict[str,Any]" | "Dict[str,Any]" | "Mapping[str,Any]")
 }

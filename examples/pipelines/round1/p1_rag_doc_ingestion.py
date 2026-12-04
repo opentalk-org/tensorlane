@@ -25,6 +25,8 @@ import numpy as np
 
 import fieldgraph as fg
 
+TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+
 # ── Helpers for metrics & telemetry ─────────────────────────────────────────────
 
 
@@ -427,61 +429,20 @@ def main() -> None:
         blob_dir = tmp / "blobs"
         blob_dir.mkdir(parents=True, exist_ok=True)
 
-        # ── Phase 1: Generate Corpus & Define Graph ─────────────────────────────
         t0 = time.perf_counter()
         initial_docs, init_bytes = generate_docs(blob_dir, 0, 260, seed=42)
         gen_s = time.perf_counter() - t0
 
         t_def = time.perf_counter()
         p = fg.project("rag_ingestion", store=str(store_dir))
-        docs = p.table("docs", initial_docs, doc="Raw variable-size documents with blob paths and headers.")
-
-        docs["mime"] = fg.op(mime_detect)(docs.file_path, docs.header)
-        docs["doc_type"] = fg.op(doc_type_classify)(docs.mime, docs.size_bytes, docs.title)
-        docs["text"] = fg.op(extract_text)(docs.file_path, docs.mime)
-        docs["lang"] = fg.op(detect_language)(docs.text)
-        docs["meta"] = fg.op(enrich_metadata, concurrency=12)(docs.title, docs.doc_type, docs.lang)
-
-        chunks = p.table(
-            "chunks",
-            fg.op(chunk_document, key=None)(docs.text, docs.doc_type, docs.title),
-            doc="1->N chunked text segments.",
-        )
-        chunks["cleaned"] = fg.op(_clean_chunk_v1, name="clean_chunk")(chunks.raw_chunk)
-        chunks["token_count"] = fg.op(count_tokens)(chunks.cleaned)
-        chunks["embedding"] = fg.op(embed_chunks, batch=fg.Batch(max_items=32))(chunks.cleaned)
-        chunks["quality"] = fg.op(score_quality)(chunks.cleaned, chunks.token_count, chunks.embedding)
-        chunks["tier"] = fg.op(assign_tier)(chunks.quality, chunks.token_count)
-
-        hq_chunks = p.view(
-            "high_quality_chunks",
-            """
-            SELECT c._id, c._parent AS doc_id, d.doc_type, d.lang,
-                   c.token_count, c.quality, c.tier
-            FROM chunks c
-            JOIN docs d ON c._parent = d._id
-            WHERE c.quality >= 0.40 AND c.token_count >= 10
-            """,
-            index=["doc_type"],
-            doc="Indexed high-quality RAG chunks joined with doc metadata.",
-        )
-        stats_val = fg.op(corpus_stats)(chunks)
-        doc_rollup = p.view(
-            "doc_rollup",
-            """
-            SELECT c._parent AS _id,
-                   count(*) AS chunk_count,
-                   sum(c.token_count) AS total_tokens,
-                   avg(c.quality) AS avg_quality
-            FROM chunks c
-            GROUP BY c._parent
-            """,
-            doc="Per-document chunk rollup metrics.",
-        )
+        docs = p.table("docs", initial_docs)
+        chk = p.check_lane(TLANE_PATH)
+        assert chk["ok"], chk
+        pln = p.plan_lane(TLANE_PATH)
         def_s = time.perf_counter() - t_def
         print(
             f"[Phase 1: define] docs={len(initial_docs)} payload={init_bytes / (1024*1024):.2f}MiB "
-            f"gen={gen_s:.3f}s define+upload={def_s:.3f}s peak_rss={rss_mb():.1f}MiB"
+            f"gen={gen_s:.3f}s define+upload={def_s:.3f}s plan={bool(pln)} peak_rss={rss_mb():.1f}MiB"
         )
         report["phases"].append(
             {
@@ -494,177 +455,25 @@ def main() -> None:
             }
         )
 
-        # ── Phase 2a: Cold Run (Single-Job Probe for _pos Order Bug) ────────────
+        # Phase 2: Cold run
         t1 = time.perf_counter()
-        j_cold_probe = p.run(docs, chunks, hq_chunks, stats_val, doc_rollup, name="cold_single_job").wait()
-        cold_probe_s = time.perf_counter() - t1
-        report["phases"].append(summarize_job(p, j_cold_probe, "Phase 2a: cold_single_job", cold_probe_s))
-        if j_cold_probe.status != "succeeded":
-            probe_errs = p.sql(
-                "SELECT op, error_type, message FROM fg.errors WHERE job = $1 LIMIT 5", [j_cold_probe.id]
-            ).to_pylist()
-            print(f"  [REAL FG BUG HIT] Single-job run with Value stream over 1->N failed: {probe_errs}")
-            report["bugs_hit"] = report.get("bugs_hit", []) + [
-                {"phase": "cold_single_job", "job": j_cold_probe.id, "errors": probe_errs}
-            ]
-            # Run cleanly on a fresh store splitting chunks/views from Value stream to benchmark full pipeline
-            store_dir2 = tmp / "store_clean"
-            p = fg.project("rag_ingestion_clean", store=str(store_dir2))
-            docs = p.table("docs", initial_docs, doc="Raw variable-size documents with blob paths and headers.")
-            docs["mime"] = fg.op(mime_detect)(docs.file_path, docs.header)
-            docs["doc_type"] = fg.op(doc_type_classify)(docs.mime, docs.size_bytes, docs.title)
-            docs["text"] = fg.op(extract_text)(docs.file_path, docs.mime)
-            docs["lang"] = fg.op(detect_language)(docs.text)
-            docs["meta"] = fg.op(enrich_metadata, concurrency=12)(docs.title, docs.doc_type, docs.lang)
-            chunks = p.table(
-                "chunks",
-                fg.op(chunk_document, key=None)(docs.text, docs.doc_type, docs.title),
-                doc="1->N chunked text segments.",
-            )
-            chunks["cleaned"] = fg.op(_clean_chunk_v1, name="clean_chunk")(chunks.raw_chunk)
-            chunks["token_count"] = fg.op(count_tokens)(chunks.cleaned)
-            chunks["embedding"] = fg.op(embed_chunks, batch=fg.Batch(max_items=32))(chunks.cleaned)
-            chunks["quality"] = fg.op(score_quality)(chunks.cleaned, chunks.token_count, chunks.embedding)
-            chunks["tier"] = fg.op(assign_tier)(chunks.quality, chunks.token_count)
-            hq_chunks = p.view(
-                "high_quality_chunks",
-                """
-                SELECT c._id, c._parent AS doc_id, d.doc_type, d.lang,
-                       c.token_count, c.quality, c.tier
-                FROM chunks c
-                JOIN docs d ON c._parent = d._id
-                WHERE c.quality >= 0.40 AND c.token_count >= 10
-                """,
-                index=["doc_type"],
-                doc="Indexed high-quality RAG chunks joined with doc metadata.",
-            )
-            stats_val = fg.op(corpus_stats)(chunks)
-            doc_rollup = p.view(
-                "doc_rollup",
-                """
-                SELECT c._parent AS _id,
-                       count(*) AS chunk_count,
-                       sum(c.token_count) AS total_tokens,
-                       avg(c.quality) AS avg_quality
-                FROM chunks c
-                GROUP BY c._parent
-                """,
-                doc="Per-document chunk rollup metrics.",
-            )
-            t1b = time.perf_counter()
-            j_cold = p.run(docs, chunks, hq_chunks, doc_rollup, name="cold_tables_views").wait()
-            cold_tables_s = time.perf_counter() - t1b
-            report["phases"].append(summarize_job(p, j_cold, "Phase 2b: cold_tables_views", cold_tables_s))
-            assert j_cold.status == "succeeded", f"Cold tables/views run failed: {j_cold.status}"
-            t1c = time.perf_counter()
-            j_stats = p.run(stats_val, name="cold_corpus_stats").wait()
-            cold_stats_s = time.perf_counter() - t1c
-            report["phases"].append(summarize_job(p, j_stats, "Phase 2c: cold_corpus_stats_value", cold_stats_s))
-            assert j_stats.status == "succeeded", f"Cold stats Value run failed: {j_stats.status}"
-        stats_cold = p.get(stats_val)
-        print(f"  corpus_stats (cold): {stats_cold}")
+        j_cold = p.run_lane(TLANE_PATH, target="cold_all").wait(60)
+        report["phases"].append(summarize_job(p, j_cold, "Phase 2: cold_all", time.perf_counter() - t1))
 
-        # ── Phase 3: Warm Rerun (tables + value; separate probe for views MAX_PERMITS panic) ──
+        # Phase 3: Exploratory shingle op
         t2 = time.perf_counter()
-        j_warm = p.run(docs, chunks, name="warm_tables").wait(timeout=20)
-        warm_s = time.perf_counter() - t2
-        report["phases"].append(summarize_job(p, j_warm, "Phase 3a: warm_rerun_tables", warm_s))
-        assert j_warm.status == "succeeded", f"Warm rerun (tables) failed: {j_warm.status}"
-        t2v = time.perf_counter()
-        j_warm_val = p.run(stats_val, name="warm_value").wait(timeout=20)
-        warm_val_s = time.perf_counter() - t2v
-        report["phases"].append(summarize_job(p, j_warm_val, "Phase 3b: warm_rerun_value", warm_val_s))
-        assert j_warm_val.status == "succeeded", f"Warm rerun (value) failed: {j_warm_val.status}"
+        j_exp = p.run_lane(TLANE_PATH, target="exploratory_shingle").wait(60)
+        report["phases"].append(summarize_job(p, j_exp, "Phase 3: exploratory_shingle", time.perf_counter() - t2))
 
-        # ── Phase 4: Single-use Ad-Hoc SQL Queries ──────────────────────────────
-        t3 = time.perf_counter()
-        q1 = p.sql(
-            """
-            SELECT doc_type, count(*) AS n_chunks, avg(quality) AS avg_q, sum(token_count) AS toks
-            FROM high_quality_chunks
-            GROUP BY doc_type
-            ORDER BY n_chunks DESC
-            """
-        ).to_pylist()
-        q2 = p.sql(
-            "SELECT _id, chunk_count, total_tokens FROM doc_rollup ORDER BY chunk_count DESC LIMIT 5"
-        ).to_pylist()
-        q3 = p.sql("SELECT name, kind, rows FROM fg.tables ORDER BY name").to_pylist()
-        q4 = p.sql("SELECT count(*) AS n FROM high_quality_chunks WHERE doc_type = 'long_spec'").to_pylist()
-        sql_s = time.perf_counter() - t3
-        print(f"\n[Phase 4: adhoc_sql] wall={sql_s:.4f}s by_doc_type={q1}")
-        print(f"  top_docs={q2[:3]} long_spec_hq={q4} tables={[(r['name'], r['rows']) for r in q3]}")
-        report["phases"].append({"label": "adhoc_sql_4_queries", "wall_s": round(sql_s, 4), "hq_by_type": q1})
-
-        # ── Phase 5: Add Single-Use Exploratory Op ──────────────────────────────
-        t4 = time.perf_counter()
-        chunks["shingle_sig"] = fg.op(shingle_signature)(chunks.cleaned)
-        j_exp = p.run(chunks.shingle_sig, name="exploratory_shingle").wait(timeout=20)
-        exp_s = time.perf_counter() - t4
-        report["phases"].append(summarize_job(p, j_exp, "Phase 5: exploratory_op", exp_s))
-        if j_exp.status != "succeeded":
-            print(f"  [REAL FG BUG HIT] Phase 5 hit intermittent MAX_PERMITS panic (status={j_exp.status}); retrying once")
-            t4r = time.perf_counter()
-            j_exp = p.run(chunks.shingle_sig, name="exploratory_shingle_retry").wait(timeout=20)
-            report["phases"].append(summarize_job(p, j_exp, "Phase 5b: exploratory_op_retry", time.perf_counter() - t4r))
-        dup_check = p.sql(
-            "SELECT count(*) AS total, count(DISTINCT shingle_sig) AS uniq FROM chunks"
-        ).to_pylist()
-        print(f"  exploratory shingle uniqueness: {dup_check}")
-
-        # ── Phase 6: Overwrite clean_chunk Op + Incremental Rerun ───────────────
-        t5 = time.perf_counter()
-        chunks["cleaned"] = fg.op(_clean_chunk_v2, name="clean_chunk")(chunks.raw_chunk)
-        # Rebind downstream columns on chunks to depend on the new chunks.cleaned expression
-        chunks["token_count"] = fg.op(count_tokens)(chunks.cleaned)
-        chunks["embedding"] = fg.op(embed_chunks, batch=fg.Batch(max_items=32))(chunks.cleaned)
-        chunks["quality"] = fg.op(score_quality)(chunks.cleaned, chunks.token_count, chunks.embedding)
-        chunks["tier"] = fg.op(assign_tier)(chunks.quality, chunks.token_count)
-        chunks["shingle_sig"] = fg.op(shingle_signature)(chunks.cleaned)
-        stats_val_v2 = fg.op(corpus_stats)(chunks)
-        j_over = p.run(chunks, hq_chunks, doc_rollup, name="overwrite_clean_chunk").wait()
-        over_s = time.perf_counter() - t5
-        report["phases"].append(summarize_job(p, j_over, "Phase 6a: overwrite_clean_chunk", over_s))
-        assert j_over.status == "succeeded", f"Overwrite run failed: {j_over.status}"
-        t5b = time.perf_counter()
-        j_over_stats = p.run(stats_val_v2, name="overwrite_corpus_stats").wait()
-        over_stats_s = time.perf_counter() - t5b
-        report["phases"].append(summarize_job(p, j_over_stats, "Phase 6b: overwrite_corpus_stats", over_stats_s))
-        assert j_over_stats.status == "succeeded", f"Overwrite stats failed: {j_over_stats.status}"
-        stats_v2 = p.get(stats_val_v2)
-        print(f"  corpus_stats (post-overwrite): {stats_v2}")
-
-        # ── Phase 7: Append 20 New Docs + Incremental Rerun ─────────────────────
-        t6 = time.perf_counter()
-        new_docs, new_bytes = generate_docs(blob_dir, 260, 20, seed=99)
-        t_app = time.perf_counter()
+        # Phase 4: Append 20 docs + incremental rerun
+        new_docs, _ = generate_docs(blob_dir, 260, 20, seed=99)
         docs.append(new_docs)
-        app_s = time.perf_counter() - t_app
-        t_inc = time.perf_counter()
-        j_inc = p.run(docs, chunks, name="incremental_append_20").wait(timeout=30)
-        inc_s = time.perf_counter() - t_inc
-        report["phases"].append(
-            {
-                "label": "append_20_docs_upload",
-                "new_docs": len(new_docs),
-                "new_mib": round(new_bytes / (1024 * 1024), 2),
-                "wall_s": round(app_s, 4),
-            }
-        )
-        report["phases"].append(summarize_job(p, j_inc, "Phase 7a: incremental_append_tables", inc_s))
-        assert j_inc.status == "succeeded", f"Incremental append run failed: {j_inc.status}"
-        t_inc_s = time.perf_counter()
-        j_inc_stats = p.run(stats_val_v2, name="incremental_corpus_stats").wait(timeout=30)
-        inc_stats_s = time.perf_counter() - t_inc_s
-        report["phases"].append(summarize_job(p, j_inc_stats, "Phase 7b: incremental_corpus_stats", inc_stats_s))
-        assert j_inc_stats.status == "succeeded", f"Incremental stats failed: {j_inc_stats.status}"
-        stats_inc = p.get(stats_val_v2)
-        final_doc_count = p.sql("SELECT count(*) AS n FROM docs").to_pylist()[0]["n"]
-        print(f"  final docs={final_doc_count}, corpus_stats (post-append): {stats_inc}")
-        assert final_doc_count == 280, f"Expected 280 docs, got {final_doc_count}"
+        t3 = time.perf_counter()
+        j_inc = p.run_lane(TLANE_PATH, target="cold_all").wait(60)
+        report["phases"].append(summarize_job(p, j_inc, "Phase 4: incremental_append_20", time.perf_counter() - t3))
 
         print("\n=== P1 SUMMARY JSON ===")
-        print(json.dumps({k: v for k, v in report.items()}, default=str))
+        print(json.dumps(report, default=str))
 
 
 if __name__ == "__main__":

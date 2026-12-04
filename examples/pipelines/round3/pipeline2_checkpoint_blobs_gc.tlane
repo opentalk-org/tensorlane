@@ -6,17 +6,22 @@
 from python("./pipeline2_checkpoint_blobs_gc.py") import (
   EpochMetric,
   ModelCheckpoint,
-  make_dataset_rows,
   train_stream,
   verify_checkpoint_op,
 )
 
-let assets_dir = "./assets"
-let work_dir = "./work"
-let log_path = "./events.log"
+let work_dir = "/tmp/fg_p2_ckpt_work"
+let log_path = "/tmp/fg_p2_ckpt_events.log"
 
 let train_data $= {
-  from make_dataset_rows(assets_dir, n = 12)
+  id: str
+  idx: int
+  feat: any
+  patch: any
+  opt_tensor: any
+  raw_file: path
+  meta_dir: path
+  tag: str
 }
 
 let train_stream_out $= train_stream(
@@ -47,7 +52,5 @@ let train_summary $= train_stream_out.return
 
 tune train_stream(retries = 1)
 tune verify_checkpoint_op(retries = 2)
-
-storage train_data(store = "./store")
 
 run train_v1_sigkill_resume(train_stream_out, ckpts)

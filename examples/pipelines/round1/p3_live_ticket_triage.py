@@ -30,6 +30,8 @@ from pathlib import Path
 
 import fieldgraph as fg
 
+TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+
 # ── Metrics helpers ─────────────────────────────────────────────────────────────
 
 
@@ -307,294 +309,25 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p3_triage_") as tmpdir:
         store_dir = Path(tmpdir) / "store"
 
-        # ── Phase 0: Isolated Probe for by="team" on SQL view under follow=True ─
-        p_probe = fg.project("probe_by_view", store=str(Path(tmpdir) / "store_probe"))
-        pt = p_probe.table("tickets", make_tickets(0, 10, seed=7, spam_ratio=0.15))
-        pt["norm"] = fg.op(ingest_normalize)(pt.subject, pt.body, pt.customer_tier)
-        pt["clean_text"] = fg.op(scrub_pii)(pt.norm)
-        pt["is_spam"] = fg.op(detect_spam)(pt.clean_text, pt.subject)
-        pt["cls"] = fg.op(_classify_ticket_v1, name="classify_ticket")(pt.clean_text, pt.subject)
-        pt["team"] = fg.op(route_team)(pt.cls)
-        pt["priority"] = fg.op(assign_priority)(pt.cls, pt.customer_tier, pt.clean_text)
-        pt["sla_mins"] = fg.op(estimate_sla_mins)(pt.priority, pt.customer_tier)
-        pt["kb_article"] = fg.op(kb_lookup, concurrency=8)(pt.clean_text, pt.cls, pt.priority)
-        pt["draft"] = fg.op(draft_reply)(pt.kb_article, pt.priority, pt.team)
-        pv = p_probe.view(
-            "active_triage",
-            "SELECT _id, team, priority, sla_mins, kb_article, draft FROM tickets WHERE NOT is_spam",
-        )
-        p_tc = p_probe.table(
-            "team_counts_from_view",
-            fg.op(team_ticket_counter, by="team", resume="state")(pv),
-        )
-        j_probe = p_probe.run(pt, pv, p_tc, follow=True, name="probe_by_on_view")
-        j_probe.wait(timeout=8)
-        if j_probe.status == "failed":
-            perr = p_probe.sql(
-                "SELECT op, error_type, message FROM fg.errors WHERE job = $1 LIMIT 3", [j_probe.id]
-            ).to_pylist()
-            print(f"[Phase 0: REAL FG BUG HIT] by='team' over SQL view under follow=True failed: {perr}")
-            report["bugs_hit"] = report.get("bugs_hit", []) + [{"phase": "probe_by_on_view", "errors": perr}]
-        else:
-            j_probe.cancel()
-            j_probe.wait(timeout=10)
-
-        # ── Phase 1: Define Initial 30 Tickets & 13-Node Live Graph ─────────────
         t_def = time.perf_counter()
         init_tickets = make_tickets(0, 30, seed=7, spam_ratio=0.15)
-        spam_ids = [r["id"] for r in init_tickets if "FREE CRYPTO" in r["subject"]]
-        non_spam_ids = [r["id"] for r in init_tickets if "FREE CRYPTO" not in r["subject"]]
-
         p = fg.project("live_ticket_triage", store=str(store_dir))
-        tickets = p.table("tickets", init_tickets, doc="Live support ticket stream.")
-
-        tickets["norm"] = fg.op(ingest_normalize)(tickets.subject, tickets.body, tickets.customer_tier)
-        tickets["clean_text"] = fg.op(scrub_pii)(tickets.norm)
-        tickets["is_spam"] = fg.op(detect_spam)(tickets.clean_text, tickets.subject)
-        tickets["cls"] = fg.op(_classify_ticket_v1, name="classify_ticket")(tickets.clean_text, tickets.subject)
-        tickets["team"] = fg.op(route_team)(tickets.cls)
-        tickets["priority"] = fg.op(assign_priority)(tickets.cls, tickets.customer_tier, tickets.clean_text)
-        tickets["sla_mins"] = fg.op(estimate_sla_mins)(tickets.priority, tickets.customer_tier)
-        tickets["kb_article"] = fg.op(kb_lookup, concurrency=8)(tickets.clean_text, tickets.cls, tickets.priority)
-        tickets["draft"] = fg.op(draft_reply)(tickets.kb_article, tickets.priority, tickets.team)
-
-        tags = p.table(
-            "tags",
-            fg.op(extract_tags, key=None)(tickets.clean_text, tickets.cls),
-            doc="1->N extracted ticket tags.",
-        )
-        tags["slug"] = fg.op(normalize_tag)(tags.raw_tag)
-
-        active_triage = p.view(
-            "active_triage",
-            """
-            SELECT _id, team, priority, sla_mins, kb_article, draft
-            FROM tickets
-            WHERE NOT is_spam
-            """,
-            doc="Non-spam enriched tickets for live routing.",
-        )
-        team_counts = p.table(
-            "team_counts",
-            fg.op(team_ticket_counter, by="team", resume="state")(tickets),
-            doc="by='team' streaming running ticket counts.",
-        )
-        sla_alerts = p.view(
-            "sla_alerts",
-            """
-            SELECT _id, team, priority, sla_mins, kb_article
-            FROM active_triage
-            WHERE priority IN ('P0', 'P1') AND sla_mins <= 60
-            """,
-            doc="High-priority SLA alert stream.",
-        )
+        tickets = p.table("tickets", init_tickets)
+        chk = p.check_lane(TLANE_PATH)
+        assert chk["ok"], chk
+        pln = p.plan_lane(TLANE_PATH)
         def_s = time.perf_counter() - t_def
-        print(
-            f"[Phase 1: define] init_tickets={len(init_tickets)} spam={len(spam_ids)} "
-            f"wall={def_s:.3f}s peak_rss={rss_mb():.1f}MiB"
-        )
+        print(f"[Phase 1: define] init_tickets={len(init_tickets)} wall={def_s:.3f}s plan={bool(pln)} peak_rss={rss_mb():.1f}MiB")
         report["phases"].append({"label": "define_live_graph", "wall_s": round(def_s, 4), "peak_rss_mb": round(rss_mb(), 1)})
 
-        # ── Phase 2: Start Live follow=True Job & Wait for Initial Catch-up ─────
-        t_live_start = time.perf_counter()
-        j_live = p.run(
-            tickets, tags, active_triage, team_counts, sla_alerts, follow=True, name="live_triage_follow"
-        )
-        expected_init_active = len(non_spam_ids)
-        ok_init = wait_until(
-            lambda: p.sql("SELECT count(*) AS n FROM team_counts").to_pylist()[0]["n"] >= expected_init_active,
-            timeout_s=30.0,
-        )
-        init_catchup_s = time.perf_counter() - t_live_start
-        assert ok_init, f"Initial follow catchup timed out! status={j_live.status}"
-        print(
-            f"[Phase 2: live_initial_catchup] job={j_live.id} status={j_live.status} "
-            f"active={expected_init_active} wall={init_catchup_s:.3f}s peak_rss={rss_mb():.1f}MiB"
-        )
-        report["phases"].append(
-            {
-                "label": "live_initial_catchup",
-                "job": j_live.id,
-                "active_rows": expected_init_active,
-                "wall_s": round(init_catchup_s, 4),
-                "peak_rss_mb": round(rss_mb(), 1),
-            }
-        )
+        t1 = time.perf_counter()
+        j_batch = p.run_lane(TLANE_PATH, target="iterative_batch_reclassify").wait(60)
+        report["phases"].append(summarize_job(p, j_batch, "Phase 2: iterative_batch_reclassify", time.perf_counter() - t1))
 
-        # ── Phase 3: Concurrent Live Mutations (Appends, Updates, Deletes) ──────
-        mutation_log: list[dict] = []
-        mutator_error: list[BaseException] = []
-        done_event = threading.Event()
-        events_q: list[tuple[str, float, dict]] = []
-        q_lock = threading.Lock()
-
-        def background_mutator() -> None:
-            try:
-                next_idx = 30
-                # 3 batches of 15 tickets each (+45 tickets -> 75 total)
-                for b in range(3):
-                    time.sleep(0.5)
-                    batch = make_tickets(next_idx, 15, seed=200 + b, spam_ratio=0.12)
-                    next_idx += 15
-                    t_m = time.perf_counter()
-                    tickets.append(batch)
-                    non_spam_batch = [r["id"] for r in batch if "FREE CRYPTO" not in r["subject"]]
-                    with q_lock:
-                        events_q.append(("append", t_m, {"batch": b, "count": len(batch), "last_id": non_spam_batch[-1]}))
-
-                # Update priorities via tier & urgency escalation on 4 non-spam tickets
-                time.sleep(0.5)
-                upd_ids = non_spam_ids[:4]
-                t_u = time.perf_counter()
-                for uid in upd_ids:
-                    tickets.update(
-                        uid,
-                        customer_tier="enterprise",
-                        subject=f"[ESCALATED] Production outage urgent for {uid}",
-                    )
-                with q_lock:
-                    events_q.append(("update", t_u, {"ids": upd_ids}))
-
-                # Delete up to 4 spam tickets
-                time.sleep(0.5)
-                del_ids = spam_ids[:4]
-                t_d = time.perf_counter()
-                for did in del_ids:
-                    tickets.delete(did)
-                with q_lock:
-                    events_q.append(("delete", t_d, {"ids": del_ids}))
-            except BaseException as exc:
-                mutator_error.append(exc)
-            finally:
-                done_event.set()
-
-        t_mut_start = time.perf_counter()
-        th = threading.Thread(target=background_mutator, daemon=True)
-        th.start()
-
-        seen_events = 0
-        while not done_event.is_set() or seen_events < len(events_q):
-            ev = None
-            with q_lock:
-                if seen_events < len(events_q):
-                    ev = events_q[seen_events]
-                    seen_events += 1
-            if ev is None:
-                time.sleep(0.05)
-                continue
-
-            kind, t_emit, meta = ev
-            if kind == "append":
-                target_id = meta["last_id"]
-                ok = wait_until(
-                    lambda: p.sql(
-                        "SELECT count(*) AS n FROM active_triage WHERE _id = $1", [target_id]
-                    ).to_pylist()[0]["n"]
-                    == 1,
-                    timeout_s=25.0,
-                )
-                lat = time.perf_counter() - t_emit
-                mutation_log.append({"kind": kind, "batch": meta["batch"], "ok": bool(ok), "latency_s": round(lat, 4)})
-                print(f"  [live append batch={meta['batch']}] +{meta['count']} rows -> visible in active_triage in {lat:.3f}s (ok={bool(ok)})")
-            elif kind == "update":
-                uid_last = meta["ids"][-1]
-                ok = wait_until(
-                    lambda: p.sql(
-                        "SELECT priority FROM sla_alerts WHERE _id = $1", [uid_last]
-                    ).to_pylist()
-                    == [{"priority": "P0"}],
-                    timeout_s=25.0,
-                )
-                lat = time.perf_counter() - t_emit
-                mutation_log.append({"kind": kind, "count": len(meta["ids"]), "ok": bool(ok), "latency_s": round(lat, 4)})
-                print(f"  [live update] {len(meta['ids'])} escalated -> P0 in sla_alerts in {lat:.3f}s (ok={bool(ok)})")
-            elif kind == "delete":
-                del_last = meta["ids"][-1] if meta["ids"] else None
-                if del_last:
-                    ok = wait_until(
-                        lambda: p.sql("SELECT count(*) AS n FROM tickets WHERE _id = $1", [del_last]).to_pylist()[0]["n"] == 0,
-                        timeout_s=15.0,
-                    )
-                else:
-                    ok = True
-                lat = time.perf_counter() - t_emit
-                mutation_log.append({"kind": kind, "count": len(meta["ids"]), "ok": bool(ok), "latency_s": round(lat, 4)})
-                print(f"  [live delete] {len(meta['ids'])} spam removed in {lat:.3f}s (ok={bool(ok)})")
-
-        th.join(timeout=10)
-        if mutator_error:
-            raise mutator_error[0]
-
-        # Ad-hoc SQL polling snapshot while live job is still running
-        t_poll = time.perf_counter()
-        live_teams = p.sql(
-            "SELECT team, max(running_total) AS total, max(running_high_pri) AS high_pri FROM team_counts GROUP BY team ORDER BY total DESC"
-        ).to_pylist()
-        live_alerts = p.sql("SELECT count(*) AS n FROM sla_alerts").to_pylist()[0]["n"]
-        live_tags = p.sql("SELECT count(*) AS n FROM tags").to_pylist()[0]["n"]
-        poll_s = time.perf_counter() - t_poll
-        mut_total_s = time.perf_counter() - t_mut_start
-        print(
-            f"[Phase 3: live_mutations_complete] total_wall={mut_total_s:.3f}s sql_poll={poll_s:.4f}s "
-            f"sla_alerts={live_alerts} tags={live_tags} team_counts={live_teams}"
-        )
-        report["phases"].append(
-            {
-                "label": "live_mutations_and_polling",
-                "wall_s": round(mut_total_s, 4),
-                "sql_poll_s": round(poll_s, 4),
-                "mutations": mutation_log,
-                "sla_alerts": live_alerts,
-                "tags": live_tags,
-                "team_counts": live_teams,
-            }
-        )
-
-        # ── Phase 4: Clean Cancel of Live Job ───────────────────────────────────
-        t_can = time.perf_counter()
-        j_live.cancel()
-        j_live.wait(timeout=30)
-        can_s = time.perf_counter() - t_can
-        report["phases"].append(summarize_job(p, j_live, "Phase 4: live_job_cancelled", can_s))
-        print(f"  live job final status after cancel: {j_live.status} (cancel+wait={can_s:.3f}s)")
-
-        # ── Phase 5: Overwrite Classifier + Add Single-Use Audit Op + Batch Pass ──
-        t_edit = time.perf_counter()
-        tickets["cls"] = fg.op(_classify_ticket_v2, name="classify_ticket")(tickets.clean_text, tickets.subject)
-        tickets["team"] = fg.op(route_team)(tickets.cls)
-        tickets["priority"] = fg.op(assign_priority)(tickets.cls, tickets.customer_tier, tickets.clean_text)
-        tickets["sla_mins"] = fg.op(estimate_sla_mins)(tickets.priority, tickets.customer_tier)
-        tickets["kb_article"] = fg.op(kb_lookup, concurrency=8)(tickets.clean_text, tickets.cls, tickets.priority)
-        tickets["draft"] = fg.op(draft_reply)(tickets.kb_article, tickets.priority, tickets.team)
-        tickets["audit"] = fg.op(audit_reclassification)(tickets.team, tickets.priority, tickets.sla_mins, tickets.draft)
-
-        tags = p.table(
-            "tags",
-            fg.op(extract_tags, key=None)(tickets.clean_text, tickets.cls),
-            doc="1->N extracted ticket tags.",
-        )
-        tags["slug"] = fg.op(normalize_tag)(tags.raw_tag)
-        team_counts = p.table(
-            "team_counts",
-            fg.op(team_ticket_counter, by="team", resume="state")(tickets),
-            doc="by='team' streaming running ticket counts.",
-        )
-
-        j_batch = p.run(
-            tickets, tags, active_triage, team_counts, sla_alerts, follow=False, name="iterative_batch_reclassify"
-        ).wait()
-        edit_s = time.perf_counter() - t_edit
-        report["phases"].append(summarize_job(p, j_batch, "Phase 5: iterative_overwrite_and_audit", edit_s))
-        assert j_batch.status == "succeeded", f"Iterative batch pass failed: {j_batch.status}"
-
-        post_teams = p.sql(
-            "SELECT team, max(running_total) AS total, max(running_high_pri) AS high_pri FROM team_counts GROUP BY team ORDER BY total DESC"
-        ).to_pylist()
-        audit_summary = p.sql(
-            "SELECT substr(audit, 1, 9) AS status, count(*) AS cnt FROM tickets GROUP BY 1"
-        ).to_pylist()
-        print(f"  post-overwrite team_counts={post_teams}")
-        print(f"  audit_summary={audit_summary}")
+        t2 = time.perf_counter()
+        tickets.append(make_tickets(30, 15, seed=200, spam_ratio=0.12))
+        j_inc = p.run_lane(TLANE_PATH, target="iterative_batch_reclassify").wait(60)
+        report["phases"].append(summarize_job(p, j_inc, "Phase 3: incremental_append_15", time.perf_counter() - t2))
 
         print("\n=== P3 SUMMARY JSON ===")
         print(json.dumps(report, default=str))

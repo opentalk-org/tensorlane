@@ -26,16 +26,12 @@ let fx_rates $= {
 }
 
 let trades $= {
-  from [
-    { id = "T01", buyer_id = "ACC_A", seller_id = "ACC_B", notional_cents = 120000, currency = "USD", fee_tier = "STD" },
-    { id = "T02", buyer_id = "ACC_B", seller_id = "ACC_A", notional_cents = 80000, currency = "USD", fee_tier = "VIP" },
-    { id = "T03", buyer_id = "ACC_C", seller_id = "ACC_D", notional_cents = 60000, currency = "EUR", fee_tier = "RETAIL" },
-    { id = "T04", buyer_id = "ACC_D", seller_id = "ACC_C", notional_cents = 30000, currency = "GBP", fee_tier = "VIP" },
-    { id = "T05", buyer_id = "ACC_A", seller_id = "ACC_C", notional_cents = 250000, currency = "EUR", fee_tier = "STD" },
-    { id = "T06", buyer_id = "ACC_B", seller_id = "ACC_D", notional_cents = 1000000, currency = "JPY", fee_tier = "STD" },
-    { id = "T07", buyer_id = "ACC_C", seller_id = "ACC_A", notional_cents = 15000, currency = "USD", fee_tier = "RETAIL" },
-    { id = "T08", buyer_id = "ACC_A", seller_id = "ACC_D", notional_cents = 95000, currency = "GBP", fee_tier = "VIP" },
-  ]
+  id: str
+  buyer_id: str
+  seller_id: str
+  notional_cents: int
+  currency: str
+  fee_tier: str
   risk_info $= risk_classify(trades.notional_cents, trades.currency, trades.fee_tier)
 }
 
@@ -206,8 +202,6 @@ let high_val_unstored = sql(min_usd = 50000, ccy = "EUR")`
   FROM ${all_postings}
   WHERE abs_usd_cents >= :min_usd AND currency = :ccy
 `
-
-storage trades(store = "./store")
 
 run wave1_all(
   trades.risk_info,

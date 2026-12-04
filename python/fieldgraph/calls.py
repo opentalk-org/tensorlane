@@ -5,8 +5,11 @@ import base64
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import importlib
+import importlib.util
 import inspect
+import pathlib
 import pickle
 import sys
 import threading
@@ -48,6 +51,26 @@ class LoadedOp:
         return codec.declared(hint)
 
 
+def _load_py_file(path: str):
+    """Loads a Python file by path into `sys.modules` under a deterministic module name."""
+    abs_path = str(pathlib.Path(path).resolve())
+    digest = hashlib.blake2b(abs_path.encode(), digest_size=8).hexdigest()
+    mod_name = f"_fg_lane_{pathlib.Path(abs_path).stem}_{digest}"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    spec = importlib.util.spec_from_file_location(mod_name, abs_path)
+    if spec is None or spec.loader is None:
+        raise ModuleNotFoundError(f"cannot load Python file {abs_path!r}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
+    return mod
+
+
 @functools.cache
 def load_op(entry: str) -> LoadedOp:
     """Loads `module:qualname?resume=...&retries=...&concurrency=...` for the worker."""
@@ -57,11 +80,13 @@ def load_op(entry: str) -> LoadedOp:
     retries = int(options.get("retries", 3))
     concurrency = int(options.get("concurrency", 1))
     resume = options.get("resume")
-    module, qualname = entry.split(":")
+    module, qualname = entry.rsplit(":", 1)
     module = blob.MAIN if module == "__main__" else module
     try:
-        fn = functools.reduce(getattr, qualname.split("."), importlib.import_module(module))
-    except (AttributeError, ModuleNotFoundError):
+        is_file = module.endswith(".py") or "/" in module or "\\" in module
+        mod = _load_py_file(module) if is_file else importlib.import_module(module)
+        fn = functools.reduce(getattr, qualname.split("."), mod)
+    except (AttributeError, ModuleNotFoundError, FileNotFoundError):
         if pickled is None:
             raise
         fn = pickle.loads(base64.urlsafe_b64decode(pickled))

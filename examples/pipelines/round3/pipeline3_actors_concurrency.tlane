@@ -59,8 +59,6 @@ tune OrderBookActor(retries = 1)
 tune TimedOrderBookActor(retries = 1, timeout = 200ms)
 tune ResumableRiskActor(retries = 1)
 
-storage jobs_a(store = "./store")
-
 run disjoint_a(jobs_a.y)
 run disjoint_b(jobs_b.y)
 run conflict_1(jobs_c.score)

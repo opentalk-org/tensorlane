@@ -34,7 +34,7 @@ def test_create_only_upsert_delete_where_and_trace(tmp_path: Path) -> None:
 
 def test_check_lane_and_plan_lane(tmp_path: Path) -> None:
     p = fg.project("lane_plan", store=str(tmp_path))
-    lane_file = str(ROOT / "examples/pipelines/round1/p1_small_order_proto.lane")
+    lane_file = str(ROOT / "examples/pipelines/round1/p1_small_order_proto.tlane")
 
     chk = p.check_lane(lane_file)
     assert chk["ok"] is True

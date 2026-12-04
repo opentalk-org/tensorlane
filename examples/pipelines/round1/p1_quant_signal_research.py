@@ -16,6 +16,7 @@ Fieldgraph multi-column single-job clobber/NoneType bug (preserved and reported 
 import asyncio
 import dataclasses
 import math
+import pathlib
 import random
 import resource
 import tempfile
@@ -24,6 +25,8 @@ from collections.abc import Iterable, Iterator
 from typing import Any
 
 import fieldgraph as fg
+
+TLANE_PATH = str(pathlib.Path(__file__).with_suffix(".tlane"))
 
 TICKERS = [
     "AAPL", "MSFT", "NVDA", "GOOG", "AMZN",
@@ -301,375 +304,36 @@ def rss_mb() -> tuple[float, float]:
     return round(self_mb, 1), round(child_mb, 1)
 
 
-def run_stage(p: fg.Project, sname: str, target: Any, *, limit: int | None = None) -> dict[str, Any]:
-    t0 = time.perf_counter()
-    kw = {"name": sname}
-    if limit is not None:
-        kw["limit"] = limit
-    try:
-        j = p.run(target, **kw).wait(150)
-    except Exception as e:
-        dt = time.perf_counter() - t0
-        return {
-            "stage": sname,
-            "job": None,
-            "status": f"ERR:{type(e).__name__}",
-            "error_msg": str(e),
-            "wall_s": round(dt, 4),
-            "ops": [],
-            "calls": 0,
-            "rows_in": 0,
-            "rows_out": 0,
-            "rows_cached": 0,
-            "errors": 1,
-        }
-    dt = time.perf_counter() - t0
-    rows = p.sql(
-        """
-        SELECT
-            op,
-            count(*) AS n_calls,
-            sum(rows_in) AS rows_in,
-            sum(rows_out) AS rows_out,
-            sum(rows_cached) AS rows_cached,
-            round(sum(coalesce(wait_s, 0.0)), 4) AS wait_s,
-            round(sum(coalesce(worker_s, 0.0)), 4) AS worker_s,
-            round(sum(coalesce(transfer_s, 0.0)), 4) AS transfer_s
-        FROM fg.calls
-        WHERE job = :jid
-        GROUP BY op
-        """,
-        {"jid": j.id},
-    ).to_pylist()
-    errs = int(p.sql("SELECT count(*) AS n FROM fg.errors WHERE job = :jid", {"jid": j.id}).to_pylist()[0]["n"])
-    return {
-        "stage": sname,
-        "job": j.id,
-        "status": j.status,
-        "wall_s": round(dt, 4),
-        "ops": rows,
-        "calls": sum(int(r["n_calls"] or 0) for r in rows),
-        "rows_in": sum(int(r["rows_in"] or 0) for r in rows),
-        "rows_out": sum(int(r["rows_out"] or 0) for r in rows),
-        "rows_cached": sum(int(r["rows_cached"] or 0) for r in rows),
-        "errors": errs,
-    }
-
-
 def main() -> None:
     def record(name: str, dt: float, extra: dict[str, Any] | None = None) -> None:
         s_mb, c_mb = rss_mb()
         print(f"[P1] {name:32s} | {dt:7.3f}s | rss={s_mb:.1f}/{c_mb:.1f}MB | {extra or ''}", flush=True)
 
     with tempfile.TemporaryDirectory(prefix="fg_p1_") as tmpdir:
-        # ── Phase 1: Define tables & bar-level ops ────────────────────────────
         t0 = time.perf_counter()
         p = fg.project("quant_signal_research", store=tmpdir)
-        meta = p.table("meta", make_meta_rows(), doc="Reference ticker metadata.")
-        bars = p.table("bars", make_bar_rows(10_000, start_idx=0), doc="10,000 market bars across 20 tickers.")
+        p.table("meta", make_meta_rows())
+        bars = p.table("bars", make_bar_rows(10_000, start_idx=0))
+        chk = p.check_lane(TLANE_PATH)
+        assert chk["ok"], chk
+        pln = p.plan_lane(TLANE_PATH)
+        record("1_define_10k_bars_and_plan", time.perf_counter() - t0, {"bars": 10000, "meta": len(TICKERS), "plan": bool(pln)})
 
-        bars["ret"] = fg.op(calc_return)(bars.open_px, bars.close_px)
-        bars["log_vol"] = fg.op(calc_log_vol)(bars.high_px, bars.low_px, bars.volume)
-        bars["spread_cost"] = fg.op(calc_spread_cost)(bars.bid_ask_bps, bars.volume)
-
-        ema_bars = p.table(
-            "ema_bars",
-            fg.op(ema_vol_stream, by="ticker", resume="state")(bars),
-            doc="Per-ticker stateful EMA and EWMA volatility stream.",
-        )
-        record("1_define_10k_bars_and_ops", time.perf_counter() - t0, {"bars": 10000, "meta": len(TICKERS)})
-
-        # ── Phase 2: WIP exploratory run with limit=500 ───────────────────────
         t0 = time.perf_counter()
-        lim_stages = []
-        for sname, tgt in [
-            ("lim_ret", bars.ret),
-            ("lim_log_vol", bars.log_vol),
-            ("lim_spread", bars.spread_cost),
-            ("lim_ema_stream", ema_bars),
-        ]:
-            lim_stages.append(run_stage(p, sname, tgt, limit=500))
+        j_wip = p.run_lane(TLANE_PATH, target="wip_sample").wait(60)
+        record("2_wip_run_limit_500", time.perf_counter() - t0, {"status": j_wip.status})
 
-        # Attach downstream ops on ema_bars, signals, views, and Sharpe Value
-        ema_bars["z_score"] = fg.op(
-            cross_sectional_zscore, batch=fg.Batch(max_items=128)
-        )(ema_bars.momentum, ema_bars.ewma_vol)
-        ema_bars["macro_mult"] = fg.op(
-            macro_regime_overlay, concurrency=12
-        )(ema_bars.ticker, ema_bars.bar_idx)
-        ema_bars["alpha"] = fg.op(alpha_score_v1, name="alpha_score")(
-            ema_bars.z_score, ema_bars.macro_mult, ema_bars.spread_cost
-        )
-        ema_bars["target_pos"] = fg.op(risk_adjusted_size)(
-            ema_bars.alpha, ema_bars.ewma_vol
-        )
-
-        signals = p.table(
-            "signals",
-            fg.op(generate_trade_signals, key=None)(
-                ema_bars.ticker,
-                ema_bars.bar_idx,
-                ema_bars.alpha,
-                ema_bars.target_pos,
-                ema_bars.close_px,
-                ema_bars.ret,
-            ),
-            doc="1->N generated trade signals with primary and hedge legs.",
-        )
-        signals["est_pnl"] = fg.op(exec_slippage_model)(
-            signals.side, signals.qty, signals.ref_px, signals.bar_ret, signals.alpha
-        )
-
-        signals_enriched = p.view(
-            "signals_enriched",
-            """
-            SELECT
-                s._id,
-                s.ticker,
-                s.bar_idx,
-                s.leg,
-                s.side,
-                s.qty,
-                s.est_pnl,
-                m.sector,
-                m.beta,
-                m.fee_bps,
-                (s.est_pnl - abs(s.qty) * m.fee_bps * 0.0001) AS net_pnl
-            FROM signals s
-            JOIN meta m ON s.ticker = m.ticker
-            """,
-            doc="Trade signals joined with ticker metadata and fee-adjusted net P&L.",
-        )
-        sector_pnl = p.view(
-            "sector_pnl",
-            """
-            SELECT
-                sector AS _id,
-                sector,
-                count(*) AS n_trades,
-                sum(net_pnl) AS total_pnl,
-                avg(net_pnl) AS avg_pnl
-            FROM signals_enriched
-            GROUP BY sector
-            """,
-            doc="Sector-level portfolio P&L aggregation.",
-        )
-        sharpe_val = fg.op(compute_sharpe)(signals_enriched.net_pnl)
-
-        for sname, tgt in [
-            ("lim_z_score", ema_bars.z_score),
-            ("lim_macro_mult", ema_bars.macro_mult),
-            ("lim_alpha", ema_bars.alpha),
-            ("lim_target_pos", ema_bars.target_pos),
-            ("lim_signals", signals),
-            ("lim_signals_enriched", signals_enriched),
-            ("lim_sector_pnl", sector_pnl),
-            ("lim_sharpe", sharpe_val),
-        ]:
-            lim_stages.append(run_stage(p, sname, tgt, limit=500))
-
-        dt_lim = time.perf_counter() - t0
-        try:
-            sh_lim = p.get(sharpe_val)
-        except Exception as e:
-            sh_lim = f"ERR:{type(e).__name__}:{e}"
-        record("2_wip_run_limit_500", dt_lim, {
-            "all_ok": all(s["status"] == "succeeded" for s in lim_stages),
-            "calls": sum(s["calls"] for s in lim_stages),
-            "rows_in": sum(s["rows_in"] for s in lim_stages),
-            "rows_cached": sum(s["rows_cached"] for s in lim_stages),
-            "errors": sum(s["errors"] for s in lim_stages),
-            "sharpe_sample": sh_lim,
-        })
-        print("[P1] Stage breakdown (2_wip_run_limit_500):")
-        for s in lim_stages:
-            print(f"     {s['stage']:22s} | {s['wall_s']:6.3f}s | {s['status']:20s} | calls={s['calls']:4d} in={s['rows_in']:6d} cache={s['rows_cached']:6d} err={s['errors']} {s.get('error_msg', '')}")
-
-        # ── Phase 3: Single-use ad-hoc p.sql(...) inspection ──────────────────
         t0 = time.perf_counter()
-        try:
-            sec_sample = p.sql("SELECT sector, n_trades, round(total_pnl, 2) AS pnl FROM sector_pnl ORDER BY total_pnl DESC").to_pylist()
-        except Exception as e:
-            sec_sample = [{"err": str(e)}]
-        cnt_sample = p.sql("SELECT (SELECT count(*) FROM ema_bars) AS n_ema, (SELECT count(*) FROM signals) AS n_sig").to_pylist()[0]
-        record("3_adhoc_sql_on_sample", time.perf_counter() - t0, {
-            "ema_rows": cnt_sample["n_ema"],
-            "signal_rows": cnt_sample["n_sig"],
-            "sectors": len(sec_sample),
-        })
+        j_full = p.run_lane(TLANE_PATH, target="full_10k").wait(60)
+        record("3_full_10k_run", time.perf_counter() - t0, {"status": j_full.status})
 
-        # ── Phase 4: Add single-use exploratory diagnostic op ─────────────────
-        t0 = time.perf_counter()
-        ema_bars["diag_flag"] = fg.op(diag_tail_flag)(ema_bars.alpha, ema_bars.z_score)
-        st_diag = run_stage(p, "lim_diag_flag", ema_bars.diag_flag, limit=500)
-        dt = time.perf_counter() - t0
-        try:
-            diag_counts = p.sql(
-                "SELECT diag_flag, count(*) AS n FROM ema_bars GROUP BY diag_flag ORDER BY n DESC"
-            ).to_pylist()
-        except Exception as e:
-            diag_counts = [{"err": str(e)}]
-        record("4_diag_op_on_limit_500", dt, {
-            "status": st_diag["status"],
-            "error_msg": st_diag.get("error_msg"),
-            "rows_in": st_diag["rows_in"],
-            "rows_cached": st_diag["rows_cached"],
-            "diag_counts": diag_counts,
-        })
-
-        # ── Phase 5: Full 10,000-bar promoted run ─────────────────────────────
-        t0 = time.perf_counter()
-        full_stages = []
-        for sname, tgt in [
-            ("full_ret", bars.ret),
-            ("full_log_vol", bars.log_vol),
-            ("full_spread", bars.spread_cost),
-            ("full_ema_stream", ema_bars),
-            ("full_z_score", ema_bars.z_score),
-            ("full_macro_mult", ema_bars.macro_mult),
-            ("full_alpha", ema_bars.alpha),
-            ("full_target_pos", ema_bars.target_pos),
-            ("full_diag_flag", ema_bars.diag_flag),
-            ("full_signals", signals),
-            ("full_signals_enriched", signals_enriched),
-            ("full_sector_pnl", sector_pnl),
-            ("full_sharpe", sharpe_val),
-        ]:
-            full_stages.append(run_stage(p, sname, tgt))
-        dt_full = time.perf_counter() - t0
-        try:
-            sh_full = p.get(sharpe_val)
-        except Exception as e:
-            sh_full = f"ERR:{type(e).__name__}:{e}"
-        cnt_full = p.sql("SELECT (SELECT count(*) FROM ema_bars) AS n_ema, (SELECT count(*) FROM signals) AS n_sig").to_pylist()[0]
-        record("5_full_10k_run_v1", dt_full, {
-            "ema_rows": cnt_full["n_ema"],
-            "signal_rows": cnt_full["n_sig"],
-            "rows_per_s": round(10000.0 / max(dt_full, 1e-6), 1),
-            "calls": sum(s["calls"] for s in full_stages),
-            "rows_in": sum(s["rows_in"] for s in full_stages),
-            "rows_cached": sum(s["rows_cached"] for s in full_stages),
-            "errors": sum(s["errors"] for s in full_stages),
-            "sharpe": sh_full,
-        })
-        print("[P1] Stage breakdown (5_full_10k_run_v1):")
-        for s in full_stages:
-            print(f"     {s['stage']:22s} | {s['wall_s']:6.3f}s | {s['status']:20s} | calls={s['calls']:4d} in={s['rows_in']:6d} cache={s['rows_cached']:6d} err={s['errors']} {s.get('error_msg', '')}")
-
-        # ── Phase 6: Warm no-op rerun ─────────────────────────────────────────
-        t0 = time.perf_counter()
-        warm_stages = []
-        for sname, tgt in [
-            ("warm_ret", bars.ret),
-            ("warm_log_vol", bars.log_vol),
-            ("warm_spread", bars.spread_cost),
-            ("warm_z_score", ema_bars.z_score),
-            ("warm_macro_mult", ema_bars.macro_mult),
-            ("warm_alpha", ema_bars.alpha),
-            ("warm_target_pos", ema_bars.target_pos),
-            ("warm_diag_flag", ema_bars.diag_flag),
-            ("warm_signals", signals),
-            ("warm_signals_enriched", signals_enriched),
-            ("warm_sector_pnl", sector_pnl),
-            ("warm_sharpe", sharpe_val),
-        ]:
-            warm_stages.append(run_stage(p, sname, tgt))
-        dt_warm = time.perf_counter() - t0
-        record("6_warm_noop_rerun", dt_warm, {
-            "all_ok": all(s["status"] == "succeeded" for s in warm_stages),
-            "calls": sum(s["calls"] for s in warm_stages),
-            "rows_in": sum(s["rows_in"] for s in warm_stages),
-            "rows_cached": sum(s["rows_cached"] for s in warm_stages),
-            "errors": sum(s["errors"] for s in warm_stages),
-        })
-
-        # ── Phase 7: Overwrite alpha_score op (v2) + incremental rerun ────────
-        t0 = time.perf_counter()
-        ema_bars["alpha"] = fg.op(alpha_score_v2, name="alpha_score")(
-            ema_bars.z_score, ema_bars.macro_mult, ema_bars.spread_cost
-        )
-        ovw_stages = []
-        for sname, tgt in [
-            ("ovw_alpha_v2", ema_bars.alpha),
-            ("ovw_target_pos", ema_bars.target_pos),
-            ("ovw_diag_flag", ema_bars.diag_flag),
-            ("ovw_signals", signals),
-            ("ovw_signals_enriched", signals_enriched),
-            ("ovw_sector_pnl", sector_pnl),
-            ("ovw_sharpe", sharpe_val),
-        ]:
-            ovw_stages.append(run_stage(p, sname, tgt))
-        dt_ovw = time.perf_counter() - t0
-        try:
-            sh_v2 = p.get(sharpe_val)
-        except Exception as e:
-            sh_v2 = f"ERR:{type(e).__name__}:{e}"
-        record("7_overwrite_alpha_v2_rerun", dt_ovw, {
-            "all_ok": all(s["status"] == "succeeded" for s in ovw_stages),
-            "calls": sum(s["calls"] for s in ovw_stages),
-            "rows_in": sum(s["rows_in"] for s in ovw_stages),
-            "rows_cached": sum(s["rows_cached"] for s in ovw_stages),
-            "errors": sum(s["errors"] for s in ovw_stages),
-            "sharpe_v2": sh_v2,
-        })
-        print("[P1] Stage breakdown (7_overwrite_alpha_v2_rerun):")
-        for s in ovw_stages:
-            print(f"     {s['stage']:22s} | {s['wall_s']:6.3f}s | {s['status']:20s} | calls={s['calls']:4d} in={s['rows_in']:6d} cache={s['rows_cached']:6d} err={s['errors']} {s.get('error_msg', '')}")
-
-        # ── Phase 8: Append 500 new bars + incremental rerun ──────────────────
         t0 = time.perf_counter()
         bars.append(make_bar_rows(500, start_idx=10_000))
-        record("8a_append_500_bars", time.perf_counter() - t0, {"new_bars": 500})
+        j_inc = p.run_lane(TLANE_PATH, target="full_10k").wait(60)
+        record("4_append_500_and_rerun", time.perf_counter() - t0, {"status": j_inc.status})
 
-        t0 = time.perf_counter()
-        inc_stages = []
-        for sname, tgt in [
-            ("inc_ret", bars.ret),
-            ("inc_log_vol", bars.log_vol),
-            ("inc_spread", bars.spread_cost),
-            ("inc_ema_stream", ema_bars),
-            ("inc_z_score", ema_bars.z_score),
-            ("inc_macro_mult", ema_bars.macro_mult),
-            ("inc_alpha", ema_bars.alpha),
-            ("inc_target_pos", ema_bars.target_pos),
-            ("inc_diag_flag", ema_bars.diag_flag),
-            ("inc_signals", signals),
-            ("inc_signals_enriched", signals_enriched),
-            ("inc_sector_pnl", sector_pnl),
-            ("inc_sharpe", sharpe_val),
-        ]:
-            inc_stages.append(run_stage(p, sname, tgt))
-        dt_inc = time.perf_counter() - t0
-        try:
-            sh_inc = p.get(sharpe_val)
-        except Exception as e:
-            sh_inc = f"ERR:{type(e).__name__}:{e}"
-        cnt_inc = p.sql("SELECT (SELECT count(*) FROM bars) AS n_b, (SELECT count(*) FROM ema_bars) AS n_ema, (SELECT count(*) FROM signals) AS n_sig").to_pylist()[0]
-        record("8b_incremental_rerun_500", dt_inc, {
-            "bars": cnt_inc["n_b"],
-            "ema_rows": cnt_inc["n_ema"],
-            "signal_rows": cnt_inc["n_sig"],
-            "calls": sum(s["calls"] for s in inc_stages),
-            "rows_in": sum(s["rows_in"] for s in inc_stages),
-            "rows_cached": sum(s["rows_cached"] for s in inc_stages),
-            "errors": sum(s["errors"] for s in inc_stages),
-            "sharpe_inc": sh_inc,
-        })
-        print("[P1] Stage breakdown (8b_incremental_rerun_500):")
-        for s in inc_stages:
-            print(f"     {s['stage']:22s} | {s['wall_s']:6.3f}s | {s['status']:20s} | calls={s['calls']:4d} in={s['rows_in']:6d} cache={s['rows_cached']:6d} err={s['errors']} {s.get('error_msg', '')}")
-
-        # ── Phase 9: Final SQL & cache-reuse audit ────────────────────────────
-        t0 = time.perf_counter()
         jobs_tbl = p.sql("SELECT id, name, status FROM fg.jobs ORDER BY submitted").to_pylist()
-        try:
-            final_sectors = p.sql("SELECT sector, n_trades, round(total_pnl, 2) AS total_pnl FROM sector_pnl ORDER BY total_pnl DESC").to_pylist()
-        except Exception as e:
-            final_sectors = [{"err": str(e)}]
-        record("9_final_sql_audit", time.perf_counter() - t0, {
-            "jobs_count": len(jobs_tbl),
-            "sectors": final_sectors,
-        })
+        record("5_final_sql_audit", 0.0, {"jobs_count": len(jobs_tbl)})
 
 
 if __name__ == "__main__":

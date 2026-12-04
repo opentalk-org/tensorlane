@@ -17,8 +17,8 @@ from python("./pipeline3_reducers_keep_refresh_actor.py") import (
   BanditActor,
 )
 
-let log_path = "./events.log"
-let actor_log_path = "./actor.log"
+let log_path = "/tmp/fg_p3_red_events.log"
+let actor_log_path = "/tmp/fg_p3_red_actor.log"
 
 // Part 3A & 3D: Multi-stage Value reducers + feature normalization
 let calib_split $= {
@@ -87,8 +87,6 @@ let bandit_log = actor BanditActor(arms = 3, log_path = actor_log_path, resume =
 tune clean_sensor(retries = 2)
 tune use_clean(retries = 1)
 tune sum_clean(retries = 1)
-
-storage raw_features(store = "./store")
 
 run norm_v1(stats_val, calib_val, raw_features.norm)
 run norm_keep(raw_features.norm, keep = [normalize_v1])

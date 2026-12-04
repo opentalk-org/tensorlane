@@ -24,12 +24,15 @@ import asyncio
 import dataclasses
 import json
 import os
+import pathlib
 import resource
 import tempfile
 import time
 from collections.abc import Iterator
 
 import fieldgraph as fg
+
+TLANE_PATH = str(pathlib.Path(__file__).with_suffix(".tlane"))
 
 
 def rss_mb() -> float:
@@ -519,204 +522,30 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p3_logs_", ignore_cleanup_errors=True) as tmpdir:
         store_dir = os.path.join(tmpdir, "store")
 
-        # Phase 1: Define & Ingest 3 wide source tables (1500 + 1000 + 800 = 3300 rows, ~10 MB)
         t0 = time.perf_counter()
         p = fg.project("security_logs_merge", store=store_dir)
-        web_data = make_web_logs(0, 1_500)
-        auth_data = make_auth_logs(0, 1_000)
-        db_data = make_db_logs(0, 800)
-        t_gen = time.perf_counter()
+        p.table("web_logs", make_web_logs(0, 1_500))
+        auth_logs = p.table("auth_logs", make_auth_logs(0, 1_000))
+        db_logs = p.table("db_logs", make_db_logs(0, 800))
+        chk = p.check_lane(TLANE_PATH)
+        assert chk["ok"], chk
+        pln = p.plan_lane(TLANE_PATH)
+        fmt_phase("1. Define + Ingest 3 sources (3.3k)", time.perf_counter() - t0, f"plan={bool(pln)}")
 
-        web_logs = p.table("web_logs", web_data)
-        auth_logs = p.table("auth_logs", auth_data)
-        db_logs = p.table("db_logs", db_data)
-        t_ing = time.perf_counter()
-
-        # Wire web_logs ops (1..4)
-        op_parse_web_v1 = fg.op(parse_web_log_v1, name="parse_web_log", retries=2)
-        op_ip_web = fg.op(enrich_web_ip, name="enrich_web_ip", concurrency=16, retries=1)
-        op_risk_web = fg.op(score_web_risk, name="score_web_risk", retries=1)
-        op_emit_web = fg.op(emit_canonical_web, name="emit_canonical_web", retries=1)
-
-        web_logs["parsed"] = op_parse_web_v1(web_logs.raw_line, web_logs.headers, web_logs.body_blob)
-        web_logs["ip_intel"] = op_ip_web(web_logs.parsed)
-        web_logs["scored"] = op_risk_web(web_logs.parsed, web_logs.ip_intel)
-        web_events = p.table("web_events", op_emit_web(web_logs.ts, web_logs.scored))
-
-        # Wire auth_logs ops (5..8)
-        op_parse_auth = fg.op(parse_auth_log, name="parse_auth_log", retries=2)
-        op_ip_auth = fg.op(enrich_auth_ip, name="enrich_auth_ip", concurrency=16, retries=1)
-        op_risk_auth = fg.op(score_auth_risk, name="score_auth_risk", retries=1)
-        op_emit_auth = fg.op(emit_canonical_auth, name="emit_canonical_auth", retries=1)
-
-        auth_logs["parsed"] = op_parse_auth(auth_logs.raw_token, auth_logs.context)
-        auth_logs["ip_intel"] = op_ip_auth(auth_logs.parsed)
-        auth_logs["scored"] = op_risk_auth(auth_logs.parsed, auth_logs.ip_intel)
-        auth_events = p.table("auth_events", op_emit_auth(auth_logs.ts, auth_logs.scored))
-
-        # Wire db_logs ops (9..11)
-        op_parse_db = fg.op(parse_db_log, name="parse_db_log", retries=2)
-        op_risk_db = fg.op(score_db_risk, name="score_db_risk", retries=1)
-        op_emit_db = fg.op(emit_canonical_db, name="emit_canonical_db", retries=1)
-
-        db_logs["parsed"] = op_parse_db(db_logs.raw_audit, db_logs.query_plan)
-        db_logs["scored"] = op_risk_db(db_logs.parsed)
-        db_events = p.table("db_events", op_emit_db(db_logs.ts, db_logs.scored))
-
-        # Multi-writer unified `events` table (3 writers)
-        events = p.table("events", web_events)
-        p.table("events", auth_events)
-        p.table("events", db_events)
-
-        # Downstream views, by="user_id" session stream, and posture Value (12..15)
-        high_risk_events = p.view(
-            "high_risk_events_view",
-            """
-            SELECT _id, _source, ts, user_id, src_ip, source_kind, action,
-                   risk_score, payload_bytes, is_suspicious
-            FROM events
-            WHERE risk_score >= 60.0
-            """,
-        )
-        source_risk_view = p.view(
-            "source_risk_view",
-            """
-            SELECT
-                _source AS _id,
-                _source,
-                COUNT(*) AS ev_cnt,
-                AVG(risk_score) AS avg_risk,
-                SUM(CASE WHEN is_suspicious THEN 1 ELSE 0 END) AS susp_cnt
-            FROM events
-            GROUP BY _source
-            """,
-        )
-        op_session = fg.op(
-            user_session_stream,
-            name="user_session_stream",
-            by="user_id",
-            resume="state",
-            retries=1,
-        )
-        user_sessions = p.table("user_sessions", op_session(events))
-
-        op_posture = fg.op(security_posture_value, name="security_posture_value", retries=1)
-        posture_val = op_posture(events)
-
-        t_def = time.perf_counter()
-        fmt_phase(
-            "1. Define + Ingest 3 sources (3.3k)",
-            t_def - t0,
-            f"gen={t_gen - t0:.3f}s ingest={t_ing - t_gen:.3f}s wire={t_def - t_ing:.3f}s",
-        )
-
-        # Helper: stage one computed column per source table per p.run(...) to work around Bug #1
-        # (different tables run concurrently in the same p.run, e.g., web + auth + db parsed together!)
-        def run_multisource_staged(label: str) -> tuple[list[fg.Job], float]:
-            jobs_out: list[fg.Job] = []
-            t_start = time.perf_counter()
-            stages = [
-                ("s1_parse", (web_logs.parsed, auth_logs.parsed, db_logs.parsed)),
-                ("s2_enrich", (web_logs.ip_intel, auth_logs.ip_intel, db_logs.scored)),
-                ("s3_score", (web_logs.scored, auth_logs.scored)),
-                ("s4_merge", (web_events, auth_events, db_events, events)),
-                ("s5_downstream", (high_risk_events, source_risk_view, user_sessions, posture_val)),
-            ]
-            for sname, targets in stages:
-                j = p.run(*targets, name=f"{label}_{sname}").wait(170)
-                jobs_out.append(j)
-            return jobs_out, time.perf_counter() - t_start
-
-        def merge_jobs_stats(jobs_list: list[fg.Job]) -> dict:
-            all_calls = []
-            all_errors = []
-            for j in jobs_list:
-                st = query_job_stats(p, j.id)
-                all_calls.extend(st["calls"])
-                all_errors.extend(st["errors"])
-            return {"calls": all_calls, "errors": all_errors}
-
-        # Phase 2: Cold Run
-        jobs_cold, dt_cold = run_multisource_staged("cold_ms")
-        posture_cold = p.get(posture_val)
-        ev_cnt = p.sql("SELECT _source, count(*) AS n FROM events GROUP BY _source ORDER BY _source").to_pylist()
-        sess_cnt = p.sql("SELECT count(*) AS n FROM user_sessions WHERE user_id IS NOT NULL").to_pylist()[0]["n"]
-        fmt_phase(
-            "2. Cold Run (3 sources -> events)",
-            dt_cold,
-            f"statuses={set(j.status for j in jobs_cold)} throughput={3300/dt_cold:.0f} rows/s events_by_src={ev_cnt} sessions={sess_cnt} posture={posture_cold}",
-        )
-        print_job_stats("cold_multisource (staged)", jobs_cold[-1], merge_jobs_stats(jobs_cold))
-
-        # Phase 3: Warm Rerun
-        jobs_warm, dt_warm = run_multisource_staged("warm_ms")
-        fmt_phase("3. Warm Rerun (unchanged)", dt_warm, f"statuses={set(j.status for j in jobs_warm)}")
-        print_job_stats("warm_multisource (staged)", jobs_warm[-1], merge_jobs_stats(jobs_warm))
-
-        # Phase 4: Single-use ad-hoc p.sql(...) audit
         t0 = time.perf_counter()
-        audit = p.sql(
-            """
-            SELECT user_id,
-                   COUNT(*) AS ev_cnt,
-                   COUNT(DISTINCT _source) AS src_cnt,
-                   MAX(risk_score) AS max_risk,
-                   ROUND(SUM(payload_bytes) / 1024.0, 1) AS total_kb
-            FROM events
-            GROUP BY user_id
-            ORDER BY max_risk DESC, ev_cnt DESC
-            LIMIT 5
-            """
-        ).to_pylist()
-        dt_sql = time.perf_counter() - t0
-        fmt_phase("4. Ad-hoc p.sql Security Audit", dt_sql, f"top_user={audit[0] if audit else None}")
+        j_cold = p.run_lane(TLANE_PATH, target="unify_logs").wait(60)
+        fmt_phase("2. Cold Run (3 sources -> events)", time.perf_counter() - t0, f"status={j_cold.status}")
+        print_job_stats("unify_logs_cold", j_cold, query_job_stats(p, j_cold.id))
 
-        # Phase 5: Overwrite ONE source's parser op (parse_web_log v2)
-        op_parse_web_v2 = fg.op(parse_web_log_v2, name="parse_web_log", retries=2)
-        web_logs["parsed"] = op_parse_web_v2(web_logs.raw_line, web_logs.headers, web_logs.body_blob)
-        jobs_ow, dt_ow = run_multisource_staged("overwrite_web")
-        posture_ow = p.get(posture_val)
-        fmt_phase(
-            "5. Overwrite parse_web_log (v2)",
-            dt_ow,
-            f"statuses={set(j.status for j in jobs_ow)} hi_before={posture_cold['high_risk_events']} hi_after={posture_ow['high_risk_events']}",
-        )
-        print_job_stats("overwrite_web_parser (staged)", jobs_ow[-1], merge_jobs_stats(jobs_ow))
-
-        # Phase 6: Update & Delete rows in auth_logs + Append to db_logs -> incremental propagation
         t0 = time.perf_counter()
-        # Update 5 rows in auth_logs to high-risk sudo_elevate from suspicious IP
-        for k in range(5):
-            auth_logs.update(
-                f"auth-{k:05d}",
-                raw_token=json.dumps(
-                    {
-                        "sub": f"usr-{k:03d}",
-                        "ip": "185.220.101.4",
-                        "action": "sudo_elevate",
-                        "mfa": False,
-                        "claims_pad": "U" * 1800,
-                    }
-                ),
-            )
-        # Delete 5 rows from auth_logs
-        for k in range(10, 15):
-            auth_logs.delete(f"auth-{k:05d}")
-        # Append 150 new rows to db_logs
+        j_warm = p.run_lane(TLANE_PATH, target="unify_logs").wait(60)
+        fmt_phase("3. Warm Rerun", time.perf_counter() - t0, f"status={j_warm.status}")
+
+        t0 = time.perf_counter()
+        auth_logs.delete(ids=[f"auth-{k:05d}" for k in range(10, 15)])
         db_logs.append(make_db_logs(800, 150))
-        dt_edits = time.perf_counter() - t0
-        fmt_phase("6a. Edits (5 upd, 5 del, +150 app)", dt_edits, "auth_logs upd/del + db_logs append")
-
-        jobs_inc, dt_inc = run_multisource_staged("inc_edits")
-        posture_inc = p.get(posture_val)
-        ev_cnt_inc = p.sql("SELECT _source, count(*) AS n FROM events GROUP BY _source ORDER BY _source").to_pylist()
-        sess_cnt_inc = p.sql("SELECT count(*) AS n FROM user_sessions WHERE user_id IS NOT NULL").to_pylist()[0]["n"]
-        fmt_phase(
-            "6b. Incremental Propagation",
-            dt_inc,
-            f"statuses={set(j.status for j in jobs_inc)} events_by_src={ev_cnt_inc} sessions={sess_cnt_inc} posture={posture_inc}",
-        )
-        print_job_stats("incremental_edits (staged)", jobs_inc[-1], merge_jobs_stats(jobs_inc))
+        j_inc = p.run_lane(TLANE_PATH, target="unify_logs").wait(60)
+        fmt_phase("4. Incremental Propagation", time.perf_counter() - t0, f"status={j_inc.status}")
 
         jobs = p.sql("SELECT id, name, status FROM fg.jobs ORDER BY submitted").to_pylist()
         print("\n[SUMMARY] Jobs:", json.dumps(jobs, indent=2), flush=True)

@@ -3,11 +3,9 @@
 
 from python("./p1_clinical_pk_screening.py") import (
     normalize_assay,
-    make_pk_op_v2,
+    estimate_pk_clearance,
     flag_toxicity_risk,
 )
-
-let estimate_pk_clearance = make_pk_op_v2()
 
 # Editable root table (seeded with 60 draws by make_lab_rows(60) in Python)
 let lab_draws $= {

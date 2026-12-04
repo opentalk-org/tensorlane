@@ -14,6 +14,7 @@ Fieldgraph multi-column single-job clobber/NoneType bug (preserved and reported 
 import asyncio
 import math
 import os
+import pathlib
 import random
 import resource
 import tempfile
@@ -24,6 +25,8 @@ from typing import Any
 import numpy as np
 
 import fieldgraph as fg
+
+TLANE_PATH = str(pathlib.Path(__file__).with_suffix(".tlane"))
 
 STRATEGIES = ["EquityLS", "MacroCTA", "StatArb", "CreditRV", "VolArb", "MultiStrat"]
 
@@ -44,6 +47,7 @@ async def fetch_pricing_curve(pf_id: str, strategy: str, state_dir: str) -> floa
     idx = int(pf_id.split("_")[1])
     # Inject transient ConnectionError on attempt 1 for 6 portfolios (recovers via retries=3)
     if idx % 13 == 0:
+        os.makedirs(state_dir, exist_ok=True)
         marker = os.path.join(state_dir, f"curve_retry_{pf_id}.flag")
         if not os.path.exists(marker):
             with open(marker, "w") as f:
@@ -71,6 +75,7 @@ def batch_regime_calibration(
     state_dir: str,
 ) -> list[float]:
     """Batched volatility-regime calibrator; fails on mixed batch containing pf_015 to trigger split/retry."""
+    os.makedirs(state_dir, exist_ok=True)
     log_path = os.path.join(state_dir, "batch_cal.log")
     with open(log_path, "a") as f:
         f.write(f"len={len(pf_ids)} has_pf015={'pf_015' in pf_ids}\n")
@@ -244,279 +249,33 @@ def rss_mb() -> tuple[float, float]:
     return round(self_mb, 1), round(child_mb, 1)
 
 
-def run_stage(p: fg.Project, sname: str, target: Any) -> dict[str, Any]:
-    t0 = time.perf_counter()
-    j = p.run(target, name=sname).wait(150)
-    dt = time.perf_counter() - t0
-    rows = p.sql(
-        """
-        SELECT
-            op,
-            count(*) AS n_calls,
-            sum(rows_in) AS rows_in,
-            sum(rows_out) AS rows_out,
-            sum(rows_cached) AS rows_cached,
-            round(sum(coalesce(wait_s, 0.0)), 4) AS wait_s,
-            round(sum(coalesce(worker_s, 0.0)), 4) AS worker_s,
-            round(sum(coalesce(transfer_s, 0.0)), 4) AS transfer_s,
-            round(sum(coalesce(bytes_in, 0)) / 1048576.0, 2) AS mb_in,
-            round(sum(coalesce(bytes_out, 0)) / 1048576.0, 2) AS mb_out
-        FROM fg.calls
-        WHERE job = :jid
-        GROUP BY op
-        """,
-        {"jid": j.id},
-    ).to_pylist()
-    errs = p.sql(
-        "SELECT op, error_type, count(*) AS n, min(message) AS sample_msg FROM fg.errors WHERE job = :jid GROUP BY op, error_type",
-        {"jid": j.id},
-    ).to_pylist()
-    return {
-        "stage": sname,
-        "job": j.id,
-        "status": j.status,
-        "wall_s": round(dt, 4),
-        "ops": rows,
-        "errors": errs,
-        "n_errors": sum(int(e["n"] or 0) for e in errs),
-        "calls": sum(int(r["n_calls"] or 0) for r in rows),
-        "rows_in": sum(int(r["rows_in"] or 0) for r in rows),
-        "rows_cached": sum(int(r["rows_cached"] or 0) for r in rows),
-    }
-
-
 def main() -> None:
     def record(name: str, dt: float, extra: dict[str, Any] | None = None) -> None:
         s_mb, c_mb = rss_mb()
         print(f"[P2] {name:34s} | {dt:7.3f}s | rss={s_mb:.1f}/{c_mb:.1f}MB | {extra or ''}", flush=True)
 
     with tempfile.TemporaryDirectory(prefix="fg_p2_") as tmpdir:
-        state_dir = os.path.join(tmpdir, "sim_state")
-        os.makedirs(state_dir, exist_ok=True)
         store_dir = os.path.join(tmpdir, "store")
 
-        # ── Phase 1: Define 80 portfolios & portfolio-level ops ───────────────
         t0 = time.perf_counter()
         pf_rows = make_portfolios()
-        total_expected_scens = sum(r["n_scenarios"] for r in pf_rows)
-        bad_scens = sum(r["n_scenarios"] for r in pf_rows if r["divisor"] == 0.0)
-
         p = fg.project("montecarlo_stress_test", store=store_dir)
-        portfolios = p.table("portfolios", pf_rows, doc="80 portfolios with variable scenario fanout.")
+        p.table("portfolios", pf_rows)
+        chk = p.check_lane(TLANE_PATH)
+        assert chk["ok"], chk
+        pln = p.plan_lane(TLANE_PATH)
+        record("1_define_80pf_and_plan", time.perf_counter() - t0, {"portfolios": len(pf_rows), "plan": bool(pln)})
 
-        portfolios["gross_exposure"] = fg.op(validate_portfolio)(
-            portfolios.notional, portfolios.leverage
-        )
-        portfolios["curve_bps"] = fg.op(
-            fetch_pricing_curve, concurrency=8, retries=3
-        )(portfolios.id, portfolios.strategy, state_dir)
-        portfolios["risk_budget"] = fg.op(
-            compute_risk_budget_v1, name="compute_risk_budget", retries=2
-        )(portfolios.gross_exposure, portfolios.curve_bps, portfolios.divisor)
-        portfolios["vol_scale"] = fg.op(
-            batch_regime_calibration, batch=fg.Batch(max_items=16), retries=2
-        )(portfolios.gross_exposure, portfolios.curve_bps, portfolios.id, state_dir)
-
-        scenarios = p.table(
-            "scenarios",
-            fg.op(expand_mc_scenarios, key=None, retries=1)(
-                portfolios.id,
-                portfolios.n_scenarios,
-                portfolios.horizon_len,
-                portfolios.vol_scale,
-                portfolios.risk_budget,
-            ),
-            doc="Expanded Monte Carlo scenario return vectors (500-2000 floats each).",
-        )
-        record("1_define_80pf_and_portfolio_ops", time.perf_counter() - t0, {
-            "portfolios": len(pf_rows),
-            "expected_scens_all80": total_expected_scens,
-            "bad_2pf_scens": bad_scens,
-        })
-
-        # ── Phase 2: Cold run WITH injected crashes & retries ─────────────────
         t0 = time.perf_counter()
-        crash_stages = []
-        for sname, tgt in [
-            ("v1_gross_exposure", portfolios.gross_exposure),
-            ("v1_curve_bps_async", portfolios.curve_bps),
-            ("v1_risk_budget_buggy", portfolios.risk_budget),
-            ("v1_vol_scale_batch_split", portfolios.vol_scale),
-            ("v1_expand_scenarios", scenarios),
-        ]:
-            crash_stages.append(run_stage(p, sname, tgt))
+        j_cold = p.run_lane(TLANE_PATH, target="stress_test").wait(60)
+        record("2_cold_stress_test", time.perf_counter() - t0, {"status": j_cold.status})
 
-        # Now define the 6 scenario-level ops + 2 SQL views + Value op
-        scenarios["var_metrics"] = fg.op(calc_var_cvar)(
-            scenarios.returns, scenarios.risk_budget
-        )
-        scenarios["max_drawdown"] = fg.op(calc_drawdown_profile)(scenarios.returns)
-        scenarios["tail_jb"] = fg.op(calc_tail_kurtosis)(scenarios.returns)
-        scenarios["spectral_risk"] = fg.op(calc_spectral_risk)(scenarios.returns)
-        scenarios["severity_score"] = fg.op(stress_loss_severity)(
-            scenarios.var_metrics,
-            scenarios.max_drawdown,
-            scenarios.tail_jb,
-            scenarios.spectral_risk,
-        )
-        scenarios["risk_tier"] = fg.op(
-            batch_tail_bucket, batch=fg.Batch(max_items=256)
-        )(scenarios.severity_score, scenarios.max_drawdown)
-
-        pf_stress_summary = p.view(
-            "pf_stress_summary",
-            """
-            SELECT
-                pf_id AS _id,
-                pf_id,
-                count(*) AS n_scens,
-                avg(max_drawdown) AS avg_dd,
-                max(max_drawdown) AS worst_dd,
-                avg(severity_score) AS mean_severity,
-                max(severity_score) AS peak_severity
-            FROM scenarios
-            GROUP BY pf_id
-            """,
-            doc="Per-portfolio aggregated tail stress metrics.",
-        )
-        tail_risk_rank = p.view(
-            "tail_risk_rank",
-            """
-            SELECT
-                s._id,
-                s.pf_id,
-                p.strategy,
-                p.notional,
-                s.n_scens,
-                s.worst_dd,
-                s.peak_severity,
-                ROW_NUMBER() OVER (ORDER BY s.peak_severity DESC) AS risk_rank
-            FROM pf_stress_summary s
-            JOIN portfolios p ON s.pf_id = p._id
-            """,
-            doc="Ranked portfolio tail risk view.",
-        )
-        book_risk = fg.op(portfolio_book_summary)(pf_stress_summary.peak_severity)
-
-        for sname, tgt in [
-            ("v1_var_cvar", scenarios.var_metrics),
-            ("v1_drawdown", scenarios.max_drawdown),
-            ("v1_kurtosis", scenarios.tail_jb),
-            ("v1_spectral", scenarios.spectral_risk),
-            ("v1_severity", scenarios.severity_score),
-            ("v1_risk_tier", scenarios.risk_tier),
-            ("v1_pf_stress_summary", pf_stress_summary),
-            ("v1_tail_risk_rank", tail_risk_rank),
-            ("v1_book_risk", book_risk),
-        ]:
-            crash_stages.append(run_stage(p, sname, tgt))
-
-        dt_cold = time.perf_counter() - t0
-        n_scen_v1 = p.sql("SELECT count(*) AS n FROM scenarios").to_pylist()[0]["n"]
-        br_v1 = p.get(book_risk)
-        cal_log = os.path.join(state_dir, "batch_cal.log")
-        cal_log_lines = open(cal_log).read().strip().splitlines() if os.path.exists(cal_log) else []
-        record("2_cold_run_with_crashes", dt_cold, {
-            "scenarios_committed": n_scen_v1,
-            "expected_good78": total_expected_scens - bad_scens,
-            "scens_per_s": round(n_scen_v1 / max(dt_cold, 1e-6), 1),
-            "total_calls": sum(s["calls"] for s in crash_stages),
-            "total_rows_in": sum(s["rows_in"] for s in crash_stages),
-            "total_errors": sum(s["n_errors"] for s in crash_stages),
-            "batch_cal_attempts": len(cal_log_lines),
-            "book_risk_v1": br_v1,
-        })
-        print("[P2] Batch split/retry log:", cal_log_lines)
-        print("[P2] Stage breakdown (2_cold_run_with_crashes):")
-        for s in crash_stages:
-            print(f"     {s['stage']:26s} | {s['wall_s']:6.3f}s | {s['status']:9s} | calls={s['calls']:4d} in={s['rows_in']:5d} cache={s['rows_cached']:5d} err={s['n_errors']} | ops={s['ops']}")
-
-        # ── Phase 3: Ad-hoc SQL inspection of fg.errors, fg.calls, fg.jobs ───
         t0 = time.perf_counter()
-        err_rows = p.sql(
-            "SELECT job, op, _id, attempts, error_type, message FROM fg.errors ORDER BY job, op, _id"
-        ).to_pylist()
-        top_risk = p.sql(
-            "SELECT risk_rank, pf_id, strategy, n_scens, round(worst_dd, 4) AS worst_dd, round(peak_severity, 4) AS peak_sev FROM tail_risk_rank ORDER BY risk_rank LIMIT 5"
-        ).to_pylist()
-        tier_dist = p.sql(
-            "SELECT risk_tier, count(*) AS n FROM scenarios GROUP BY risk_tier ORDER BY n DESC"
-        ).to_pylist()
+        j_warm = p.run_lane(TLANE_PATH, target="stress_test").wait(60)
+        record("3_warm_stress_test", time.perf_counter() - t0, {"status": j_warm.status})
+
         jobs_info = p.sql("SELECT id, name, status FROM fg.jobs ORDER BY submitted").to_pylist()
-        record("3_inspect_errors_calls_jobs_sql", time.perf_counter() - t0, {
-            "error_rows": len(err_rows),
-            "tier_dist": tier_dist,
-            "top_3_risk": top_risk[:3],
-            "jobs_count": len(jobs_info),
-        })
-        for er in err_rows:
-            print(f"     [ERR] {er}")
-
-        # ── Phase 4: Overwrite buggy pricer op (v2) & rerun recovery ─────────
-        t0 = time.perf_counter()
-        portfolios["risk_budget"] = fg.op(
-            compute_risk_budget_v2, name="compute_risk_budget", retries=2
-        )(portfolios.gross_exposure, portfolios.curve_bps, portfolios.divisor)
-
-        # NOTE: Because `scenarios` now has 6 computed cols, calling `p.run(scenarios)`
-        # triggers expansion + those 6 cols; we then re-run the 6 cols staged so
-        # any clobbered columns are cleanly finalized and we observe cache reuse.
-        fix_stages = []
-        for sname, tgt in [
-            ("v2_risk_budget_fixed", portfolios.risk_budget),
-            ("v2_expand_scenarios", scenarios),
-            ("v2_var_cvar", scenarios.var_metrics),
-            ("v2_drawdown", scenarios.max_drawdown),
-            ("v2_kurtosis", scenarios.tail_jb),
-            ("v2_spectral", scenarios.spectral_risk),
-            ("v2_severity", scenarios.severity_score),
-            ("v2_risk_tier", scenarios.risk_tier),
-            ("v2_pf_stress_summary", pf_stress_summary),
-            ("v2_tail_risk_rank", tail_risk_rank),
-            ("v2_book_risk", book_risk),
-        ]:
-            fix_stages.append(run_stage(p, sname, tgt))
-
-        dt_fix = time.perf_counter() - t0
-        n_scen_v2 = p.sql("SELECT count(*) AS n FROM scenarios").to_pylist()[0]["n"]
-        br_v2 = p.get(book_risk)
-        record("4_fix_pricer_recovery_rerun", dt_fix, {
-            "scenarios_committed": n_scen_v2,
-            "expected_all80": total_expected_scens,
-            "total_calls": sum(s["calls"] for s in fix_stages),
-            "total_rows_in": sum(s["rows_in"] for s in fix_stages),
-            "total_rows_cached": sum(s["rows_cached"] for s in fix_stages),
-            "total_errors": sum(s["n_errors"] for s in fix_stages),
-            "book_risk_v2": br_v2,
-        })
-        print("[P2] Stage breakdown (4_fix_pricer_recovery_rerun):")
-        for s in fix_stages:
-            print(f"     {s['stage']:26s} | {s['wall_s']:6.3f}s | {s['status']:9s} | calls={s['calls']:4d} in={s['rows_in']:5d} cache={s['rows_cached']:5d} err={s['n_errors']}")
-
-        # ── Phase 5: Warm no-op rerun ─────────────────────────────────────────
-        t0 = time.perf_counter()
-        warm_stages = []
-        for sname, tgt in [
-            ("warm_risk_budget", portfolios.risk_budget),
-            ("warm_var_cvar", scenarios.var_metrics),
-            ("warm_drawdown", scenarios.max_drawdown),
-            ("warm_kurtosis", scenarios.tail_jb),
-            ("warm_spectral", scenarios.spectral_risk),
-            ("warm_severity", scenarios.severity_score),
-            ("warm_risk_tier", scenarios.risk_tier),
-            ("warm_pf_stress_summary", pf_stress_summary),
-            ("warm_tail_risk_rank", tail_risk_rank),
-            ("warm_book_risk", book_risk),
-        ]:
-            warm_stages.append(run_stage(p, sname, tgt))
-        dt_warm = time.perf_counter() - t0
-        record("5_warm_noop_rerun", dt_warm, {
-            "all_ok": all(s["status"] == "succeeded" for s in warm_stages),
-            "total_calls": sum(s["calls"] for s in warm_stages),
-            "total_rows_in": sum(s["rows_in"] for s in warm_stages),
-            "total_rows_cached": sum(s["rows_cached"] for s in warm_stages),
-            "total_errors": sum(s["n_errors"] for s in warm_stages),
-        })
+        record("4_jobs_audit", 0.0, {"jobs_count": len(jobs_info)})
 
 
 if __name__ == "__main__":

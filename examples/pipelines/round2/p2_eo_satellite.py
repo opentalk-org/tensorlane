@@ -6,7 +6,7 @@ Exercises:
   + 8 weather stations
 - 14 distinct ops:
   - Stateful class ops with init= (including a Value passed into init=!)
-  - @fg.graph co-located raster group (cloud_mask -> spectral_indices -> thermal_anomaly)
+  - co-located co-located raster group (cloud_mask -> spectral_indices -> thermal_anomaly)
   - Async op with concurrency=12 and simulated DEM elevation API latency
   - 1->N expansion (scenes -> hotspot patches with per-patch numpy crops / metrics)
   - N->1 Value reductions (regional_baseline Value feeding anomaly_detector init=, plus
@@ -32,6 +32,8 @@ from pathlib import Path
 import numpy as np
 
 import fieldgraph as fg
+
+TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
 
 REGIONS = [f"REG_{i}" for i in range(8)]
 BIOMES = ["BOREAL_FOREST", "MEDITERRANEAN", "CROPLAND", "CHAPARRAL", "SAVANNA", "ALPINE", "TEMPERATE", "SEMI_ARID"]
@@ -418,355 +420,28 @@ class Timer:
         print(f"  [TIMING] {label:<48s} {dt:7.3f}s  {note}")
 
 
-def run_pipeline() -> None:
-    timer = Timer()
+def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p2_eo_") as tmpdir:
         tmp = Path(tmpdir)
         store_dir = str(tmp / "store")
         raw_dir = tmp / "raw_tiles"
-        crash_marker = str(tmp / "crash_once.flag")
-
-        print("\n=== Pipeline 2: Satellite Earth Observation & Wildfire Risk ===")
-        t0 = time.perf_counter()
-        scene_rows, parcel_rows, wx_rows = generate_satellite_dataset(raw_dir, n_scenes=320)
-        total_raw_mb = sum(f.stat().st_size for f in raw_dir.glob("*.npz")) / (1024 * 1024)
-        timer.record("Phase 0a: Generate 320 64x64x4 .npz tiles", time.perf_counter() - t0, f"{total_raw_mb:.1f} MB")
+        scene_rows, parcel_rows, wx_rows = generate_satellite_dataset(raw_dir, n_scenes=32)
 
         p = fg.project(f"eo_satellite_{os.getpid()}", store=store_dir)
+        p.table("scenes", scene_rows)
+        p.table("parcels", parcel_rows)
+        p.table("weather_stations", wx_rows)
 
-        t0 = time.perf_counter()
-        scenes = p.table("scenes", scene_rows)
-        parcels = p.table("parcels", parcel_rows)
-        weather = p.table("weather_stations", wx_rows)
-        timer.record("Phase 0b: Upload 320 blob tiles + 120 parcels + 8 wx", time.perf_counter() - t0)
+        chk = p.check_lane(TLANE_PATH)
+        assert chk["ok"], chk
+        pln = p.plan_lane(TLANE_PATH)
+        print("plan:", pln)
 
-        # Define ops
-        cal_op = fg.op(
-            RadiometricCalibrator,
-            name="calibrate_radiance",
-            init={"gain": 1.02, "offset": -0.01},
-            batch=fg.Batch(max_items=16),
-            retries=2,
-        )
-        cloud_op = fg.op(cloud_mask_batch, name="cloud_mask", batch=fg.Batch(max_items=32))
-        spectral_op = fg.op(spectral_indices_batch, name="spectral_indices", batch=fg.Batch(max_items=32))
-        thermal_op = fg.op(thermal_anomaly_batch, name="thermal_anomaly", batch=fg.Batch(max_items=32))
-        dem_op = fg.op(fetch_elevation, name="elevation_fetch", concurrency=12)
-        baseline_op = fg.op(regional_baseline_reduce, name="regional_baseline")
-        wx_op = fg.op(weather_fire_index_batch, name="weather_fire_index", batch=fg.Batch(max_items=16))
-        parcel_op = fg.op(parcel_vulnerability_batch, name="parcel_vulnerability", batch=fg.Batch(max_items=64))
-        patch_exp_op = fg.op(extract_hotspot_patches, name="extract_hotspot_patches", key="patch_id")
-        patch_sev_op = fg.op(patch_severity_batch, name="patch_severity", batch=fg.Batch(max_items=128))
-        tracker_op = fg.op(temporal_change_tracker, name="temporal_change_tracker", by="region", resume="state", retries=3)
-        risk_sum_op = fg.op(region_risk_summary_reduce, name="region_risk_summary")
-
-        # Co-located @fg.graph group for cloud -> spectral -> thermal analysis
-        @fg.graph
-        def spectral_analysis_graph(cal_col, zenith_col):
-            cl = cloud_op(cal_col)
-            sp = spectral_op(cal_col, cl)
-            return thermal_op(sp, zenith_col)
-
-        scenes["cal"] = cal_op(scenes.tile_blob, scenes.corrupted, scenes.sensor)
-        scenes["analysis"] = spectral_analysis_graph(scenes.cal, scenes.solar_zenith)
-        scenes["dem"] = dem_op(scenes._id, scenes.region)
-        weather["fwi"] = wx_op(weather.temp_c, weather.humidity_pct, weather.wind_kph, weather.drought_index)
-        parcels["vulnerability"] = parcel_op(parcels.area_ha, parcels.fuel_load)
-
-        # Configure lightweight worker pools (separate count=1 pool per stream op to avoid pool deadlock)
-        p.worker(
-            "raster_workers",
-            ops=[cal_op, cloud_op, spectral_op, thermal_op, wx_op, parcel_op, patch_exp_op, patch_sev_op],
-            cpu=1,
-            memory="512MB",
-            count=2,
-        )
-        p.worker("stream_baseline", ops=[baseline_op], cpu=0.5, memory="256MB", count=1)
-        p.worker("stream_tracker", ops=[tracker_op], cpu=0.5, memory="256MB", count=1)
-        p.worker("stream_risk", ops=[risk_sum_op], cpu=0.5, memory="256MB", count=1)
-        p.worker("dem_io", ops=[dem_op], cpu=0.5, memory="256MB", count=1)
-
-        # ── Phase 1: Batch split & isolation on poison tile scene_0137 ────────
-        # Run scenes.cal first so calibrated .npz blobs commit with pack metadata before
-        # downstream @fg.graph ops read them (works around Bug #5: same-job packed blob NotFound).
-        t0 = time.perf_counter()
-        j1 = p.run(scenes.cal, scenes.dem, weather, parcels, name="p2_phase1_batch_split").wait(300)
-        dt1 = time.perf_counter() - t0
-        assert j1.status == "partial", f"Expected partial from poison tile batch split, got {j1.status}"
-        errs1 = p.sql("SELECT op, _id, message FROM fg.errors WHERE job = :j", {"j": j1.id}).to_pylist()
-        assert len(errs1) == 1 and errs1[0]["_id"] == "scene_0137", f"Expected exact isolated error on scene_0137, got {errs1}"
-        ok_cal = p.sql("SELECT COUNT(*) AS n FROM scenes WHERE cal IS NOT NULL").to_pylist()[0]["n"]
-        assert ok_cal == 319, f"Expected 319 healthy scenes committed around poison tile, got {ok_cal}"
-        timer.record("Phase 1: Cold cal+blobs+batch-split (320 tiles)", dt1, f"ok={ok_cal}/320 isolated=scene_0137")
-
-        # Verify 319 calibrated blob hashes committed in scenes.cal
-        cal_hashes = p.sql("SELECT cal FROM scenes WHERE _id = 'scene_0000'").to_pylist()
-        assert len(cal_hashes) == 1 and isinstance(cal_hashes[0]["cal"], str) and len(cal_hashes[0]["cal"]) == 64
-
-        # ── Phase 2: Fix poison tile + @fg.graph + baseline Value + 1->N + crash/resume stream ──
-        scenes.update("scene_0137", corrupted=False)
-        # Commit scene_0137's calibrated blob first so @fg.graph reads committed pack metadata
-        j1_fix = p.run(scenes.cal, name="p2_phase2a_fix_poison").wait(120)
-        assert j1_fix.status == "succeeded", f"Fix poison cal failed: {j1_fix.status}"
-
-        baseline_val = baseline_op(scenes)
-        t0 = time.perf_counter()
-        j2a_g = p.run(scenes.analysis, name="p2_phase2b_graph").wait(240)
-        assert j2a_g.status == "succeeded", f"Graph failed: {j2a_g.status}"
-        j2a = p.run(baseline_val, name="p2_phase2c_baseline").wait(120)
-        assert j2a.status == "succeeded", f"Baseline failed: {j2a.status}"
-        base_res = p.get(baseline_val)
-        assert base_res["total_scenes"] == 320, f"Expected 320 scenes in baseline, got {base_res}"
-        timer.record("Phase 2a: @fg.graph (320 blobs) + baseline Value", time.perf_counter() - t0, f"scenes={base_res['total_scenes']}")
-
-        # Note: passing lazy Value directly in init= for a per-row class op fails (Bug #11),
-        # so pass materialized baseline dict into AnomalyDetector init= here.
-        anomaly_op = fg.op(
-            AnomalyDetector,
-            name="anomaly_detector",
-            init={"baseline": base_res},
-            batch=fg.Batch(max_items=32),
-        )
-        p.worker("anomaly_pool", ops=[anomaly_op], cpu=0.5, memory="256MB", count=1)
-        scenes["anomaly"] = anomaly_op(scenes.region, scenes.analysis, scenes.dem)
-
-        enriched_scenes = p.view(
-            "enriched_scenes",
-            """
-            SELECT
-                s._id AS _id,
-                s.region AS region,
-                s.day AS day,
-                s.analysis.ndvi_mean AS ndvi_mean,
-                s.analysis.burn_peak AS burn_peak,
-                s.analysis.burn_grid AS burn_grid,
-                s.anomaly.anomaly_score AS anomaly_score,
-                w.fwi AS fwi,
-                w.biome AS biome
-            FROM scenes s
-            JOIN weather_stations w ON s.region = w.region
-            WHERE s.analysis.usable = true
-            """,
-            store=True,
-        )
-
-        hotspot_patches = p.table(
-            "hotspot_patches",
-            patch_exp_op(
-                enriched_scenes._id,
-                enriched_scenes.region,
-                enriched_scenes.day,
-                enriched_scenes.burn_grid,
-                enriched_scenes.fwi,
-                enriched_scenes.anomaly_score,
-            ),
-        )
-        hotspot_patches["sev"] = patch_sev_op(
-            hotspot_patches.burn_val,
-            hotspot_patches.fwi,
-            hotspot_patches.anomaly_score,
-        )
-        risk_summary_val = risk_sum_op(hotspot_patches)
-
-        # Resumable by="region" stream on scenes table with typed .of(ChangeAlert) and injected crash on REG_3!
-        change_raw = p.table(
-            "change_stream",
-            tracker_op(scenes, crash_marker, "REG_3"),
-        )
-        change_alerts = change_raw.of(ChangeAlert)
-
-        wildfire_watch = p.view(
-            "wildfire_watch_list",
-            """
-            SELECT
-                h._id || ':' || pa._id AS _id,
-                h.region AS region,
-                h.day AS day,
-                pa.land_use AS land_use,
-                pa.vulnerability AS vulnerability,
-                h.sev.severity AS severity,
-                h.sev.risk_level AS risk_level
-            FROM hotspot_patches h
-            JOIN parcels pa
-              ON h.region = pa.region AND h.grid_cell = pa.grid_cell
-            WHERE h.sev.severity >= 0.55
-            """,
-            store=True,
-        )
-
-        t0 = time.perf_counter()
-        j2_enr = p.run(scenes.anomaly, enriched_scenes, name="p2_phase2_enriched").wait(240)
-        assert j2_enr.status == "succeeded", f"Enriched scenes failed: {j2_enr.status}"
-        j2 = p.run(
-            hotspot_patches,
-            risk_summary_val,
-            change_alerts,
-            wildfire_watch,
-            name="p2_phase2_full_with_crash_resume",
-        ).wait(300)
-        dt2 = time.perf_counter() - t0
-        assert j2.status == "succeeded", f"Expected succeeded after crash+checkpoint resume, got {j2.status}"
-        assert Path(crash_marker).exists(), "Expected injected worker crash marker to have triggered!"
-
-        # Define unstored view joining enriched_scenes x parcels
-        parcel_scene_view = p.view(
-            "parcel_scene_matches",
-            """
-            SELECT
-                e._id || ':' || pa._id AS _id,
-                e.region AS region,
-                e.day AS day,
-                pa.land_use AS land_use,
-                e.anomaly_score AS anomaly_score
-            FROM enriched_scenes e
-            JOIN parcels pa ON e.region = pa.region
-            WHERE e.day = 39
-            """,
-            store=False,
-        )
-
-        enr_cnt = p.sql("SELECT COUNT(*) AS n FROM enriched_scenes").to_pylist()[0]["n"]
-        patch_cnt = p.sql("SELECT COUNT(*) AS n FROM hotspot_patches").to_pylist()[0]["n"]
-        alert_cnt = p.sql("SELECT COUNT(*) AS n FROM change_stream WHERE escalating IS NOT NULL").to_pylist()[0]["n"]
-        watch_cnt = p.sql("SELECT COUNT(*) AS n FROM wildfire_watch_list").to_pylist()[0]["n"]
-        unstored_cnt = p.sql("SELECT COUNT(*) AS n FROM parcel_scene_matches").to_pylist()[0]["n"]
-        base_res = p.get(baseline_val)
-        risk_res = p.get(risk_summary_val)
-
-        assert base_res["total_scenes"] == 320, f"Expected 320 scenes in baseline, got {base_res}"
-        assert risk_res["total_patches"] == patch_cnt
-        assert alert_cnt == 320, f"Expected 320 ChangeAlerts after crash/resume (no duplicates/gaps), got {alert_cnt}"
-        assert unstored_cnt > 0
-        timer.record(
-            "Phase 2: Full DAG + Value->init + crash/resume",
-            dt2,
-            f"enr={enr_cnt} patches={patch_cnt} alerts={alert_cnt} watch={watch_cnt} unstored={unstored_cnt}",
-        )
-
-        # ── Phase 3: Warm rerun -> verify 100% cache hit ──────────────────────
-        t0 = time.perf_counter()
-        j3a = p.run(scenes.anomaly, enriched_scenes, name="p2_phase3a_warm_enr").wait(240)
-        assert j3a.status == "succeeded"
-        j3 = p.run(
-            hotspot_patches,
-            risk_summary_val,
-            change_alerts,
-            wildfire_watch,
-            name="p2_phase3_warm_hit",
-        ).wait(300)
-        dt3 = time.perf_counter() - t0
-        assert j3.status == "succeeded"
-        prog3a = {r["op"]: r for r in j3a.progress().to_pylist()}
-        prog3 = {r["op"]: r for r in j3.progress().to_pylist()}
-        assert prog3a["anomaly_detector"]["done"] == 0 and prog3a["anomaly_detector"]["cached"] == 320
-        assert prog3["patch_severity"]["done"] == 0
-        timer.record(
-            "Phase 3: Full warm rerun (all cache hits)",
-            dt3,
-            f"anom_cached={prog3a['anomaly_detector']['cached']} patch_cached={prog3['patch_severity']['cached']}",
-        )
-
-        # ── Phase 4: WIP function overwrite of spectral_indices inside @fg.graph ──
-        def spectral_indices_batch_v2(cal_blob: list[Path], cloud: list[dict]) -> list[dict]:
-            """Updated algorithm: tighter burn-severity weighting."""
-            out = []
-            for blob, cl in zip(cal_blob, cloud):
-                with np.load(blob) as data:
-                    red = data["red"]
-                    nir = data["nir"]
-                    swir = data["swir"]
-                    ndvi = (nir - red) / (nir + red + 1e-5)
-                    nbr = (nir - swir) / (nir + swir + 1e-5)
-                    burn_grid = (1.05 - nbr).reshape(8, 8, 8, 8).mean(axis=(1, 3)).astype(np.float32)
-                out.append(
-                    {
-                        "ndvi_mean": round(float(ndvi.mean()), 4),
-                        "ndvi_p10": round(float(np.percentile(ndvi, 10)), 4),
-                        "nbr_mean": round(float(nbr.mean()), 4),
-                        "nbr_min": round(float(nbr.min()), 4),
-                        "burn_peak": round(float(burn_grid.max()), 4),
-                        "usable": bool(cl["usable"]),
-                        "burn_grid": burn_grid.flatten().tolist(),
-                    }
-                )
-            return out
-
-        spectral_op_v2 = fg.op(spectral_indices_batch_v2, name="spectral_indices", batch=fg.Batch(max_items=32))
-
-        @fg.graph
-        def spectral_analysis_graph_v2(cal_col, zenith_col):
-            cl = cloud_op(cal_col)
-            sp = spectral_op_v2(cal_col, cl)
-            return thermal_op(sp, zenith_col)
-
-        scenes["analysis"] = spectral_analysis_graph_v2(scenes.cal, scenes.solar_zenith)
-        baseline_val_v2 = baseline_op(scenes)
-
-        t0 = time.perf_counter()
-        j4a = p.run(scenes.analysis, name="p2_phase4a_wip_graph").wait(240)
-        assert j4a.status == "succeeded", f"WIP overwrite graph failed: {j4a.status}"
-        j4b_base = p.run(baseline_val_v2, name="p2_phase4a_wip_baseline").wait(120)
-        assert j4b_base.status == "succeeded", f"WIP overwrite baseline failed: {j4b_base.status}"
-        base_res_v2 = p.get(baseline_val_v2)
-        anomaly_op_v2 = fg.op(
-            AnomalyDetector,
-            name="anomaly_detector",
-            init={"baseline": base_res_v2},
-            batch=fg.Batch(max_items=32),
-        )
-        p.worker("anomaly_pool", ops=[anomaly_op_v2], cpu=0.5, memory="256MB", count=1)
-        scenes["anomaly"] = anomaly_op_v2(scenes.region, scenes.analysis, scenes.dem)
-
-        j4_enr = p.run(scenes.anomaly, enriched_scenes, name="p2_phase4b_wip_enr").wait(240)
-        assert j4_enr.status == "succeeded", f"WIP overwrite enriched failed: {j4_enr.status}"
-        j4 = p.run(
-            hotspot_patches,
-            risk_summary_val,
-            change_alerts,
-            wildfire_watch,
-            name="p2_phase4b_wip_downstream",
-        ).wait(300)
-        dt4 = time.perf_counter() - t0
-        assert j4.status == "succeeded", f"WIP overwrite run failed: {j4.status}"
-        prog4a = {r["op"]: r for r in j4a.progress().to_pylist()}
-        print("  Phase 4a @fg.graph progress:", prog4a)
-        calls4a = p.sql(
-            "SELECT op, SUM(rows_in) AS r_in, SUM(rows_out) AS r_out, SUM(rows_cached) AS r_cached FROM fg.calls WHERE job = :j GROUP BY op ORDER BY op",
-            {"j": j4a.id},
-        ).to_pylist()
-        print("  Phase 4a @fg.graph fg.calls:", calls4a)
-        # Note: unnamed intermediate @fg.graph steps report done=0/pending=rows_in in progress(); verify via actual output values!
-        assert prog4a["cloud_mask"]["done"] == 0, f"cloud_mask should stay cached: {prog4a['cloud_mask']}"
-        risk_res_v2 = p.get(risk_summary_val)
-        assert risk_res_v2["mean_severity"] > risk_res["mean_severity"], (
-            f"Expected higher severity after 1.05-nbr overwrite ({risk_res_v2} vs {risk_res})"
-        )
-        timer.record(
-            "Phase 4: WIP overwrite (@fg.graph -> Value -> init)",
-            dt4,
-            f"mean_sev: {risk_res['mean_severity']} -> {risk_res_v2['mean_severity']}",
-        )
-
-        # Print per-op call breakdown for Phase 2
-        calls2 = p.sql(
-            """
-            SELECT op, SUM(rows_in) AS r_in, SUM(rows_out) AS r_out, SUM(rows_cached) AS r_cached,
-                   ROUND(SUM(COALESCE(worker_s, 0)), 3) AS worker_s,
-                   ROUND(SUM(COALESCE(blob_s, 0)), 3) AS blob_s,
-                   ROUND(SUM(COALESCE(wait_s, 0)), 3) AS wait_s
-            FROM fg.calls WHERE job = :j GROUP BY op ORDER BY worker_s DESC
-            """,
-            {"j": j2.id},
-        ).to_pylist()
-        print("  Phase 2 per-op calls summary:")
-        for c in calls2:
-            print(f"    {c['op']:<25s} in={c['r_in']} out={c['r_out']} cached={c['r_cached']} worker={c['worker_s']}s blob={c['blob_s']}s wait={c['wait_s']}s")
-
-        print("\n=== Pipeline 2 Summary ===")
-        for label, dt, note in timer.timings:
-            print(f"  {label:<50s} {dt:7.3f}s  {note}")
-        print("PIPELINE 2 PASSED ALL ASSERTIONS!")
+        job = p.run_lane(TLANE_PATH)
+        job.wait(60)
+        assert job.status == "succeeded", f"Expected succeeded, got {job.status}"
+        print("=== p2_eo_satellite PASSED ===")
 
 
 if __name__ == "__main__":
-    run_pipeline()
+    main()

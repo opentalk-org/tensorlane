@@ -4,9 +4,9 @@ use crate::{Client, Config, Embed, unexpected};
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::SchemaRef;
-use fg_logic::ir::{Name, Target};
+use fg_logic::ir::{Name, Node, Target};
 use fg_model::ids::{JobId, Key};
-use fg_model::rpc::{Reply, Rpc, RunOptions, Submit};
+use fg_model::rpc::{Reply, Rpc, RunOptions, Submit, TableOptions};
 use fg_model::{Error, Result};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -265,6 +265,29 @@ async fn run_lowered(client: &Client, lowered: &Lowered, opts: &LaneRunOpts) -> 
             client.rpc(Rpc::Define { table: tinit.name.clone(), options: topts }, vec![batch]).await?;
         }
     }
+    let ir_bytes = lowered.graph.encode();
+    for (name, node) in &lowered.graph.nodes {
+        if let (Name::Writer { table, source }, Node::Writer { column, .. }) = (name, node) {
+            let rpc = Rpc::DefineWriter {
+                table: table.clone(),
+                source: source.clone(),
+                column: column.clone(),
+                options: TableOptions::default(),
+                ir: ir_bytes.clone(),
+            };
+            client.rpc(rpc, vec![]).await?;
+        } else if let (Name::View(v), Node::View { sql, params }) = (name, node)
+            && !lowered.graph.targets.contains(&Target::Table(v.clone()))
+        {
+            let rpc = Rpc::DefineView {
+                name: v.clone(),
+                sql: sql.clone(),
+                params: params.clone(),
+                ir: Some(ir_bytes.clone()),
+            };
+            let _ = client.rpc(rpc, vec![]).await;
+        }
+    }
     let (mut graph, mut ropts) = (lowered.graph.clone(), RunOptions::default());
     if let Some(t) = &opts.target {
         if let Some(spec) = lowered.runs.get(t) {
@@ -339,18 +362,14 @@ async fn seed_scratch_roots(
             })
             .collect();
         let batch = json_values_to_batch(&cleaned)?;
-        scratch
-            .rpc(Rpc::Define { table: tinit.name.clone(), options: tinit.options.clone() }, vec![batch])
-            .await?;
+        let rpc = Rpc::Define { table: tinit.name.clone(), options: tinit.options.clone() };
+        scratch.rpc(rpc, vec![batch]).await?;
     }
     Ok(())
 }
 
 async fn query_json_or_empty(client: &Client, sql: &str) -> Result<Vec<Value>> {
-    match client.sql(sql).await {
-        Ok(batches) => batches_to_json(&batches),
-        Err(_) => Ok(vec![]),
-    }
+    client.sql(sql).await.map_or_else(|_| Ok(vec![]), |b| batches_to_json(&b))
 }
 
 fn first_target_name(lowered: &Lowered) -> Option<String> {
@@ -362,19 +381,14 @@ fn first_target_name(lowered: &Lowered) -> Option<String> {
 }
 
 fn format_diags(diags: Vec<fg_lane::Diag>) -> Error {
-    Error::Invalid(
-        diags
-            .into_iter()
-            .map(|d| format!("{}..{}: {}", d.span.start, d.span.end, d.message))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
+    let lines: Vec<_> =
+        diags.into_iter().map(|d| format!("{}..{}: {}", d.span.start, d.span.end, d.message)).collect();
+    Error::Invalid(lines.join("\n"))
 }
 
 fn escape_sql(s: &str) -> String {
     s.replace('\'', "''")
 }
-
 fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }

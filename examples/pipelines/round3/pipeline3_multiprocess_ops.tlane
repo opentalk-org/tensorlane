@@ -46,7 +46,5 @@ tune compute_risk(retries = 1)
 tune summarize_manifest(retries = 1)
 tune assign_tier(retries = 1)
 
-storage shipments(store = "./store")
-
 run initial_ingest(shipments, shipment_legs, high_risk_shipments, fleet_total)
 run second_batch(shipments.risk_score)

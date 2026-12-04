@@ -195,7 +195,7 @@ fn collect_lane_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let p = entry.path();
         if p.is_dir() {
             collect_lane_files(&p, out);
-        } else if p.extension().and_then(|s| s.to_str()) == Some("lane") {
+        } else if matches!(p.extension().and_then(|s| s.to_str()), Some("tlane" | "lane")) {
             out.push(p);
         }
     }

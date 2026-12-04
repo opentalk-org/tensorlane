@@ -1,6 +1,6 @@
 //! Module loader and glob/`fn`/SQL expander for `.lane` v1 projects.
 
-use crate::ast::{Arg, ColDef, Expr, File, FromSource, Item, Pattern, SqlPart, TableBlock};
+use crate::ast::{Arg, ColDef, Expr, File, FromSource, Item, Pattern, SqlPart, TableBlock, Tier};
 use crate::dag::build_dag;
 use crate::parser::{ParseError, parse};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -81,7 +81,7 @@ impl Loader {
                     let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
                         .map_err(|source| Error::Io { path: dir.clone(), source })?
                         .filter_map(|e| e.ok().map(|e| e.path()))
-                        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("lane"))
+                        .filter(|p| matches!(p.extension().and_then(|s| s.to_str()), Some("tlane" | "lane")))
                         .collect();
                     entries.sort();
                     let alias_name = alias.unwrap_or_else(|| {
@@ -122,16 +122,13 @@ fn canonical(path: &Path) -> Result<PathBuf, Error> {
 }
 
 fn resolve_mod_path(base: &Path, rel: &str) -> Result<PathBuf, Error> {
-    let direct = base.join(rel);
-    if direct.is_file() {
-        return Ok(direct);
-    }
-    let with_ext = base.join(format!("{rel}.lane"));
-    if with_ext.is_file() {
-        return Ok(with_ext);
+    for p in [base.join(rel), base.join(format!("{rel}.tlane")), base.join(format!("{rel}.lane"))] {
+        if p.is_file() {
+            return Ok(p);
+        }
     }
     Err(Error::Io {
-        path: with_ext,
+        path: base.join(format!("{rel}.tlane")),
         source: std::io::Error::new(std::io::ErrorKind::NotFound, "module file not found"),
     })
 }
@@ -183,7 +180,7 @@ fn resolve_items(
                     if body.is_empty() {
                         if let Some(ret_expr) = ret {
                             let val = inline_sql(subst_expr(ret_expr.clone(), &subst), &sql_snippets);
-                            record_snippet(&pat, &val, &mut sql_snippets);
+                            record_snippet(&pat, tier, &val, &mut sql_snippets);
                             expanded.push(Item::Let { pat, tier, value: val, span });
                         }
                     } else {
@@ -206,15 +203,15 @@ fn resolve_items(
                         for b_item in body {
                             let inlined =
                                 inline_sql_in_item(rename_item(b_item.clone(), &subst), &sql_snippets);
-                            if let Item::Let { pat: p, value: v, .. } = &inlined {
-                                record_snippet(p, v, &mut sql_snippets);
+                            if let Item::Let { pat: p, tier: t, value: v, .. } = &inlined {
+                                record_snippet(p, *t, v, &mut sql_snippets);
                             }
                             expanded.push(inlined);
                         }
                     }
                 } else {
                     let val = inline_sql(value, &sql_snippets);
-                    record_snippet(&pat, &val, &mut sql_snippets);
+                    record_snippet(&pat, tier, &val, &mut sql_snippets);
                     expanded.push(Item::Let { pat, tier, value: val, span });
                 }
             }
@@ -226,24 +223,35 @@ fn resolve_items(
     Ok(Resolved { entry, files, items: expanded, deps, order })
 }
 
-fn record_snippet(pat: &Pattern, val: &Expr, snippets: &mut HashMap<String, Vec<SqlPart>>) {
-    if let (Pattern::Ident(name, _), Expr::Sql { params, parts, .. }) = (pat, val)
+fn record_snippet(pat: &Pattern, tier: Tier, val: &Expr, snippets: &mut HashMap<String, Vec<SqlPart>>) {
+    if tier == Tier::Ephemeral
+        && let (Pattern::Ident(name, _), Expr::Sql { params, parts, .. }) = (pat, val)
         && params.is_empty()
+        && !is_sql_query(parts)
     {
         snippets.insert(name.clone(), parts.clone());
     }
 }
 
+fn is_sql_query(parts: &[SqlPart]) -> bool {
+    parts
+        .iter()
+        .find_map(|p| match p {
+            SqlPart::Text(t) if !t.trim().is_empty() => Some(t.trim_start()),
+            _ => None,
+        })
+        .is_some_and(|s| {
+            let head = s.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+            head.eq_ignore_ascii_case("SELECT") || head.eq_ignore_ascii_case("WITH")
+        })
+}
+
 fn expr_tuple_idents(expr: &Expr) -> Vec<String> {
     match expr {
         Expr::Ident(n, _) => vec![n.clone()],
-        Expr::Tuple(xs, _) => xs
-            .iter()
-            .filter_map(|e| match e {
-                Expr::Ident(n, _) => Some(n.clone()),
-                _ => None,
-            })
-            .collect(),
+        Expr::Tuple(xs, _) => {
+            xs.iter().filter_map(|e| if let Expr::Ident(n, _) = e { Some(n.clone()) } else { None }).collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -355,12 +363,10 @@ fn subst_expr(expr: Expr, s: &HashMap<String, Expr>) -> Expr {
 }
 
 fn inline_sql_in_item(item: Item, snippets: &HashMap<String, Vec<SqlPart>>) -> Item {
-    match item {
-        Item::Let { pat, tier, value, span } => {
-            Item::Let { pat, tier, value: inline_sql(value, snippets), span }
-        }
-        other => other,
+    if let Item::Let { pat, tier, value, span } = item {
+        return Item::Let { pat, tier, value: inline_sql(value, snippets), span };
     }
+    item
 }
 
 fn inline_sql(expr: Expr, snippets: &HashMap<String, Vec<SqlPart>>) -> Expr {
@@ -381,12 +387,8 @@ fn inline_sql(expr: Expr, snippets: &HashMap<String, Vec<SqlPart>>) -> Expr {
             Expr::Sql { params, parts: out, span }
         }
         Expr::TableBlock(mut tb, span) => {
-            for s in &mut tb.sources {
-                s.expr = inline_sql(s.expr.clone(), snippets);
-            }
-            for c in &mut tb.columns {
-                c.value = inline_sql(c.value.clone(), snippets);
-            }
+            tb.sources.iter_mut().for_each(|s| s.expr = inline_sql(s.expr.clone(), snippets));
+            tb.columns.iter_mut().for_each(|c| c.value = inline_sql(c.value.clone(), snippets));
             Expr::TableBlock(tb, span)
         }
         other => other,

@@ -5,7 +5,6 @@ from python("./pipeline1_adtech_graph_composition.py") import (
   ImpressionMetric,
   ConversionMetric,
   FraudAlert,
-  make_events,
   normalize_bid,
   score_fraud,
   enrich_event_record,
@@ -60,11 +59,27 @@ fn regional_pipeline(events_tbl) {
 }
 
 let us_events $= {
-  from make_events("US", "USD")
+  id: str
+  campaign_id: str
+  region: str
+  event_type: str
+  bid_cents: int
+  currency: str
+  click_ms: int
+  ip_bucket: str
+  revenue_usd: float
 }
 
 let eu_events $= {
-  from make_events("EU", "EUR")
+  id: str
+  campaign_id: str
+  region: str
+  event_type: str
+  bid_cents: int
+  currency: str
+  click_ms: int
+  ip_bucket: str
+  revenue_usd: float
 }
 
 let (us_staged, us_impressions, us_conversions, us_alerts, us_triage, us_raw_stream) =
@@ -100,16 +115,16 @@ let live_alert_summary = sql`
   GROUP BY _source
 `
 
-storage us_events(store = "./store")
-
-worker graph_pool(ops = [regional_pipeline], count = 2, memory = 512MB)
+worker graph_pool(ops = [normalize_bid, enrich_event_record, attribute_campaign, triage_alert], count = 2, memory = 512MB)
 worker fraud_pool(ops = [score_fraud], count = 1, memory = 512MB)
 
 run phase1_attribution(
+  us_staged,
   us_impressions,
   us_conversions,
   us_alerts,
   us_triage,
+  eu_staged,
   eu_impressions,
   eu_conversions,
   eu_alerts,

@@ -285,7 +285,7 @@ run branch_a(raw_a, tag = "v2-release", limit = 50, follow = true)
 #[test]
 fn check_and_lower_real_p1_small_order_proto_lane() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
-    let lane_path = root.join("examples/pipelines/round1/p1_small_order_proto.lane");
+    let lane_path = root.join("examples/pipelines/round1/p1_small_order_proto.tlane");
     let resolved = load_project(&lane_path).unwrap();
     let report = check(&resolved, true).unwrap_or_else(|ds| panic!("strict check failed: {ds:?}"));
     let lowered = lower(&resolved, &report);
@@ -319,4 +319,90 @@ fn check_and_lower_real_p1_small_order_proto_lane() {
     assert!(diag_plan.entries.iter().any(|e| e.node == "orders.diag"));
     assert!(diag_plan.entries.iter().any(|e| e.node == "orders.risk"));
     assert!(!diag_plan.entries.iter().any(|e| e.node == "summary"));
+}
+
+#[test]
+fn lower_round2_round3_fixes_abs_entry_hex_const_whole_row_and_over() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+
+    // 1. pipeline2_earth_obs: abs .py entry, 1->N over=Some("parcels"), whole-row Param::Map, by="region"
+    let p2 = root.join("examples/pipelines/round2/pipeline2_earth_obs.tlane");
+    let res2 = load_project(&p2).unwrap();
+    let rep2 = check(&res2, false).unwrap();
+    let low2 = lower(&res2, &rep2);
+
+    let Node::Column { op, .. } =
+        &low2.graph.nodes[&Name::Column { table: "parcels".into(), column: "header".into() }]
+    else {
+        panic!("parcels.header");
+    };
+    assert!(op.entry.starts_with('/') && op.entry.contains("pipeline2_earth_obs.py:"), "entry={}", op.entry);
+
+    let alerts_rows = low2
+        .graph
+        .nodes
+        .values()
+        .find_map(|n| match n {
+            Node::Rows { op, over, .. } if op.name == "generate_crop_alerts" => Some(over.clone()),
+            _ => None,
+        })
+        .expect("generate_crop_alerts Rows node");
+    assert_eq!(alerts_rows.as_deref(), Some("parcels"));
+
+    let digest_rows = low2
+        .graph
+        .nodes
+        .values()
+        .find_map(|n| match n {
+            Node::Rows { op, over, by, .. } if op.name == "build_region_digest" => {
+                Some((over.clone(), by.clone()))
+            }
+            _ => None,
+        })
+        .expect("build_region_digest Rows node");
+    assert_eq!(digest_rows, (None, Some("region".into())));
+
+    let Node::Column { params: urg_p, .. } =
+        &low2.graph.nodes[&Name::Column { table: "alerts".into(), column: "urgency".into() }]
+    else {
+        panic!("alerts.urgency");
+    };
+    let Param::Map(row_map) = urg_p.values().next().unwrap() else {
+        panic!("expected Param::Map for whole-row arg, got {urg_p:?}");
+    };
+    assert!(
+        row_map.contains_key("severity")
+            && !row_map.contains_key("urgency")
+            && !row_map.contains_key("payload")
+    );
+
+    // 2. pipeline2_checkpoint_blobs_gc: const let bindings lowered to hex Arrow IPC Param::Constant
+    let p_ckpt = root.join("examples/pipelines/round3/pipeline2_checkpoint_blobs_gc.tlane");
+    let res_c = load_project(&p_ckpt).unwrap();
+    let rep_c = check(&res_c, false).unwrap();
+    let low_c = lower(&res_c, &rep_c);
+    let Node::Column { params: ver_p, .. } =
+        &low_c.graph.nodes[&Name::Column { table: "ckpts".into(), column: "verified".into() }]
+    else {
+        panic!("ckpts.verified");
+    };
+    let Some(Param::Constant { value: hex_val, .. }) = ver_p.get("log_path") else {
+        panic!("expected Param::Constant for log_path, got {ver_p:?}");
+    };
+    assert!(!hex_val.is_empty() && hex_val.len() % 2 == 0 && hex_val.chars().all(|c| c.is_ascii_hexdigit()));
+    let bytes: Vec<u8> =
+        (0..hex_val.len()).step_by(2).map(|i| u8::from_str_radix(&hex_val[i..i + 2], 16).unwrap()).collect();
+    let mut rdr = arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None).unwrap();
+    let batch = rdr.next().unwrap().unwrap();
+    assert_eq!((batch.num_rows(), batch.num_columns()), (1, 1));
+
+    // 3. pipeline1_active_learning_loop: Rows("evals") has over == None (not Some("log_path"))
+    let p_rl = root.join("examples/pipelines/round3/pipeline1_active_learning_loop.tlane");
+    let res_rl = load_project(&p_rl).unwrap();
+    let rep_rl = check(&res_rl, false).unwrap();
+    let low_rl = lower(&res_rl, &rep_rl);
+    let Node::Rows { over, .. } = &low_rl.graph.nodes[&Name::Rows("evals".into())] else {
+        panic!("Rows(evals)");
+    };
+    assert_eq!(over, &None);
 }

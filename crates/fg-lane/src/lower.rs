@@ -1,41 +1,17 @@
 //! Lowers a checked `.lane` project into `fg_logic::ir::GraphSpec`.
 
-use crate::ast::{Arg, ColDef, Expr, Item, Pattern, SqlPart, TableBlock, Tier};
+use crate::ast::{Arg, ColDef, Expr, Item, Pattern, TableBlock, Tier};
 use crate::check::CheckReport;
+use crate::dag::{const_param, field_chain, resolve_entry_source, root_ident, stream_param, whole_row_param};
 use crate::plan::*;
 use crate::resolve::Resolved;
-use fg_logic::ir::{Exec, GraphSpec, Name, Node, OpSpec, Param, Store, Target};
+use fg_logic::ir::{Exec, Name, Node, OpSpec, Param, Store, Target};
 use fg_model::ids::{Domain, Key};
-use fg_model::rpc::{RunOptions, TableOptions, WorkerDef};
-use serde::{Deserialize, Serialize};
+use fg_model::rpc::TableOptions;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 
-pub use crate::plan::{PlanEntry, PlanReport, PlanStatus, plan_diff};
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TableInit {
-    pub name: String,
-    pub fields: Vec<(String, String)>,
-    pub literal_rows: Vec<serde_json::Value>,
-    pub options: TableOptions,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunSpec {
-    pub targets: BTreeSet<Target>,
-    pub options: RunOptions,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Lowered {
-    pub project: Option<String>,
-    pub default_store: Option<String>,
-    pub graph: GraphSpec,
-    pub workers: Vec<WorkerDef>,
-    pub tables: Vec<TableInit>,
-    pub runs: BTreeMap<String, RunSpec>,
-    pub tags: Vec<String>,
-}
+pub use crate::plan::{Lowered, PlanEntry, PlanReport, PlanStatus, RunSpec, TableInit, plan_diff};
 
 #[derive(Default)]
 struct State {
@@ -43,6 +19,8 @@ struct State {
     storage: HashMap<String, TableOptions>,
     eph_bind: HashMap<String, String>,
     eph_col: HashMap<(String, String), String>,
+    const_binds: HashMap<String, Expr>,
+    defined_cols: HashMap<String, BTreeSet<String>>,
     writers_by_src: HashMap<String, Vec<String>>,
     multi_tables: BTreeSet<String>,
     group: Option<String>,
@@ -51,7 +29,9 @@ struct State {
 
 /// Lower a resolved and statically checked `.lane` project into `fg_logic::ir::GraphSpec`.
 pub fn lower(resolved: &Resolved, report: &CheckReport) -> Lowered {
-    let mut ctx = Lowerer { report, st: State::default() };
+    let base_dir =
+        resolved.entry.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
+    let mut ctx = Lowerer { base_dir, report, st: State::default() };
     ctx.collect_config(&resolved.items);
     ctx.lower_items(&resolved.items);
     ctx.lower_runs(&resolved.items);
@@ -59,6 +39,7 @@ pub fn lower(resolved: &Resolved, report: &CheckReport) -> Lowered {
 }
 
 struct Lowerer<'a> {
+    base_dir: PathBuf,
     report: &'a CheckReport,
     st: State,
 }
@@ -98,25 +79,33 @@ impl Lowerer<'_> {
         for item in items {
             let Item::Let { pat, tier, value, .. } = item else { continue };
             let logical = pat.bound_names()[0].to_string();
-            let actual =
-                if *tier == Tier::Ephemeral && !matches!(value, Expr::Loop { .. } | Expr::Actor { .. }) {
-                    let h = short_hash(&format!("let:{logical}"));
-                    self.st.eph_bind.insert(logical.clone(), h.clone());
-                    h
-                } else {
-                    logical.clone()
-                };
+            if is_const_binding(value) {
+                self.st.const_binds.insert(logical, value.clone());
+                continue;
+            }
+            let actual = if *tier == Tier::Ephemeral
+                && !matches!(value, Expr::Loop { .. } | Expr::Actor { .. } | Expr::Sql { .. })
+            {
+                let h = short_hash(&format!("let:{logical}"));
+                self.st.eph_bind.insert(logical.clone(), h.clone());
+                h
+            } else {
+                logical.clone()
+            };
             let stored = tier.is_stored();
             match value {
                 Expr::TableBlock(tb, _) => self.lower_table(&actual, *tier, tb),
                 Expr::Sql { params, parts, .. } => {
-                    let node = Node::View { sql: self.render_sql(parts), params: sql_params_json(params) };
-                    let tgt = stored.then(|| Target::Table(actual.clone()));
-                    self.emit(Name::View(actual), node, tgt);
+                    let node = Node::View {
+                        sql: render_sql(parts, |n| self.resolve_bind(n)),
+                        params: sql_params_json(params),
+                    };
+                    self.emit(Name::View(actual.clone()), node, stored.then_some(Target::Table(actual)));
                 }
                 Expr::Actor { callee, args, .. } => {
-                    let op = self.make_op(callee_name(callee).unwrap_or(&actual));
-                    let (params, constants) = self.bind_params(args, None);
+                    let cname = callee_name(callee).unwrap_or(&actual);
+                    let (op, (params, constants)) =
+                        (self.make_op(cname, args), self.bind_params(cname, args, None));
                     self.emit(Name::Actor(actual), Node::Actor { op, params, constants }, None);
                 }
                 Expr::Loop { body, .. } => {
@@ -126,16 +115,18 @@ impl Lowerer<'_> {
                 }
                 Expr::Call { callee, args, .. } => {
                     let cname = callee_name(callee).unwrap_or(&actual);
-                    if matches!(cname, "secret" | "param" | "env" | "remote") {
-                        continue;
-                    }
-                    let op = self.make_op(cname);
-                    let (params, constants) = self.bind_params(args, None);
+                    let (op, over) = (self.make_op(cname, args), self.find_over_table(args));
+                    let (params, constants) = self.bind_params(cname, args, over.as_deref());
                     if self.report.splits.contains(&logical) {
                         let by = find_stream_by(args);
-                        let node =
-                            Node::Rows { op, params, constants, over: None, id_field: "id".into(), by };
-                        self.emit(Name::Rows(actual), node, None);
+                        let id_field = find_arg(args, "key")
+                            .and_then(|a| eval_str(&a.value))
+                            .unwrap_or_else(|| "id".into());
+                        self.emit(
+                            Name::Rows(actual),
+                            Node::Rows { op, params, constants, over, id_field, by },
+                            None,
+                        );
                     } else {
                         let tgt = stored.then(|| Target::Value(actual.clone()));
                         self.emit(Name::Value(actual), Node::Value { op, params, constants }, tgt);
@@ -145,13 +136,12 @@ impl Lowerer<'_> {
                     if let Expr::Ident(src, _) = base.as_ref() {
                         let pr = Param::Result { table: self.resolve_bind(src), fields: vec![] };
                         let op = OpSpec::new("_result", Key::default(), "builtin", "result");
-                        let params = BTreeMap::from([("in".into(), pr)]);
-                        let tgt = stored.then(|| Target::Value(actual.clone()));
-                        self.emit(
-                            Name::Value(actual),
-                            Node::Value { op, params, constants: Key::default() },
-                            tgt,
-                        );
+                        let node = Node::Value {
+                            op,
+                            params: BTreeMap::from([("in".into(), pr)]),
+                            constants: Key::default(),
+                        };
+                        self.emit(Name::Value(actual.clone()), node, stored.then_some(Target::Value(actual)));
                     }
                 }
                 _ => {}
@@ -193,18 +183,21 @@ impl Lowerer<'_> {
                         self.st.out.tables.push(t);
                     }
                     Expr::Sql { params, parts, .. } => {
-                        let node =
-                            Node::View { sql: self.render_sql(parts), params: sql_params_json(params) };
+                        let node = Node::View {
+                            sql: render_sql(parts, |n| self.resolve_bind(n)),
+                            params: sql_params_json(params),
+                        };
                         self.emit(Name::View(table.into()), node, None);
                     }
                     Expr::Call { callee, args, .. } => {
-                        let (cname, over) = (callee_name(callee).unwrap_or("op"), find_over_table(args));
-                        let (params, constants) = self.bind_params(args, over.as_deref());
+                        let (cname, over) = (callee_name(callee).unwrap_or("op"), self.find_over_table(args));
+                        let (params, constants) = self.bind_params(cname, args, over.as_deref());
+                        let key_expr = src.key.as_ref().or_else(|| find_arg(args, "key").map(|a| &a.value));
                         let id_field =
-                            src.key.as_ref().map_or_else(|| "id".into(), |k| eval_str(k).unwrap_or_default());
+                            key_expr.map_or_else(|| "id".into(), |k| eval_str(k).unwrap_or_default());
                         let rname =
                             if multi { short_hash(&format!("{table}:w{idx}:{cname}")) } else { table.into() };
-                        let (op, by) = (self.make_op(cname), find_stream_by(args));
+                        let (op, by) = (self.make_op(cname, args), find_stream_by(args));
                         self.emit(
                             Name::Rows(rname.clone()),
                             Node::Rows { op, params, constants, over, id_field, by },
@@ -222,6 +215,15 @@ impl Lowerer<'_> {
                 self.st.out.graph.targets.insert(Target::Table(table.into()));
             }
         }
+        let col_defs: BTreeSet<&str> = tb.columns.iter().flat_map(|c| c.pat.bound_names()).collect();
+        let base = self.report.tables.get(table).map_or_default(|t| {
+            t.columns
+                .keys()
+                .filter(|c| !c.starts_with('_') && !col_defs.contains(c.as_str()))
+                .cloned()
+                .collect()
+        });
+        self.st.defined_cols.insert(table.into(), base);
         tb.columns.iter().for_each(|col| self.lower_col(table, col));
     }
 
@@ -235,8 +237,9 @@ impl Lowerer<'_> {
         let proj = OpSpec::new("_project", Key::default(), "builtin", "project");
         let (op, params, constants) = match &col.value {
             Expr::Call { callee, args, .. } => {
-                let (p, c) = self.bind_params(args, Some(table));
-                (self.make_op(callee_name(callee).unwrap_or("op")), p, c)
+                let cname = callee_name(callee).unwrap_or("op");
+                let (p, c) = self.bind_params(cname, args, Some(table));
+                (self.make_op(cname, args), p, c)
             }
             other => (
                 proj.clone(),
@@ -278,6 +281,8 @@ impl Lowerer<'_> {
                 }
             }
         }
+        let defs = self.st.defined_cols.entry(table.into()).or_default();
+        defs.extend(col.pat.bound_names().into_iter().map(str::to_string));
     }
 
     fn lower_runs(&mut self, items: &[Item]) {
@@ -312,20 +317,36 @@ impl Lowerer<'_> {
         }
     }
 
-    fn make_op(&self, name: &str) -> OpSpec {
-        let (k, entry) = self.report.ops.get(name).map_or_else(
+    fn make_op(&self, name: &str, args: &[Arg]) -> OpSpec {
+        let (k, mut entry) = self.report.ops.get(name).map_or_else(
             || (Key::derive(Domain::Op, &[name.as_bytes()]), name.into()),
-            |i| (i.op_key, format!("{}:{}", i.source, i.py_name)),
+            |i| (i.op_key, format!("{}:{}", resolve_entry_source(&self.base_dir, &i.source), i.py_name)),
         );
+        if let Some(r) = find_arg(args, "resume").and_then(|a| eval_str(&a.value)) {
+            entry.push_str(&format!("?resume={r}"));
+        }
         let mut op = OpSpec::new(name, k, "python", &entry);
         op.exec = self.st.tunes.get(name).cloned().unwrap_or_default();
         op
     }
 
-    fn bind_params(&self, args: &[Arg], table: Option<&str>) -> (BTreeMap<String, Param>, Key) {
-        let (mut params, mut h) = (BTreeMap::new(), blake3::Hasher::new());
-        for (i, a) in args.iter().enumerate() {
-            let k = a.name.clone().unwrap_or_else(|| format!("arg{i}"));
+    fn find_over_table(&self, args: &[Arg]) -> Option<String> {
+        args.iter().filter(|a| !is_call_opt(a)).find_map(|a| {
+            let root = root_ident(&a.value)?;
+            (self.report.tables.contains_key(root) || self.report.views.contains(root))
+                .then(|| self.resolve_bind(root))
+        })
+    }
+
+    fn bind_params(&self, cname: &str, args: &[Arg], table: Option<&str>) -> (BTreeMap<String, Param>, Key) {
+        let sig = self.report.ops.get(cname).map(|o| o.symbol.params()).unwrap_or_default();
+        let (mut params, mut h, mut pos) = (BTreeMap::new(), blake3::Hasher::new(), 0usize);
+        for a in args.iter().filter(|a| !is_call_opt(a)) {
+            let k = a.name.clone().unwrap_or_else(|| {
+                let n = sig.get(pos).map(|p| p.name.clone()).unwrap_or_else(|| format!("arg{pos}"));
+                pos += 1;
+                n
+            });
             let p = self.lower_param(&a.value, table);
             if let Param::Constant { hash, .. } = &p {
                 h.update(k.as_bytes()).update(&hash.0);
@@ -337,37 +358,28 @@ impl Lowerer<'_> {
 
     fn lower_param(&self, expr: &Expr, table: Option<&str>) -> Param {
         match expr {
-            Expr::Stream { target, .. } => {
-                let (t, col) = match target.as_ref() {
-                    Expr::Field { base, field, .. } => {
-                        (self.resolve_bind(&expr_path(base).unwrap_or_default()), Some(field.clone()))
-                    }
-                    Expr::VersionAt { base, tag, .. } => {
-                        (format!("{}@{tag}", expr_path(base).unwrap_or_default()), None)
-                    }
-                    other => (self.resolve_bind(&expr_path(other).unwrap_or_default()), None),
-                };
-                Param::Stream { table: t, column: col, fields: vec![] }
-            }
+            Expr::Stream { target, .. } => stream_param(target, |n| self.resolve_bind(n)),
             Expr::Field { base, field, .. } => {
-                let (mut chain, mut cur) = (vec![field.clone()], base.as_ref());
-                while let Expr::Field { base: b, field: f, .. } = cur {
-                    chain.push(f.clone());
-                    cur = b.as_ref();
-                }
-                chain.reverse();
-                let Expr::Ident(root, _) = cur else { return const_param(&expr_to_json(expr)) };
-                if Some(root.as_str()) == table || self.report.tables.contains_key(root) {
-                    let k = (root.clone(), chain[0].clone());
+                let (Some(root), chain) = field_chain(base, field) else {
+                    return const_param(&expr_to_json(expr));
+                };
+                if Some(root) == table || self.report.tables.contains_key(root) {
+                    let k = (root.to_string(), chain[0].clone());
                     let column = self.st.eph_col.get(&k).cloned().unwrap_or(k.1);
                     Param::Column { column, fields: chain[1..].to_vec() }
                 } else {
                     Param::Value { value: self.resolve_bind(root), fields: chain }
                 }
             }
-            Expr::Ident(n, _) if self.report.tables.contains_key(n) => {
-                Param::Column { column: "*".into(), fields: vec![] }
+            Expr::Ident(n, _) if self.st.const_binds.contains_key(n) => {
+                self.lower_param(&self.st.const_binds[n], table)
             }
+            Expr::Ident(n, _) if self.report.tables.contains_key(n) => whole_row_param(
+                n,
+                self.st.defined_cols.get(n),
+                self.report.tables[n].columns.keys().cloned(),
+                &self.st.eph_col,
+            ),
             Expr::Ident(n, _) => Param::Value { value: self.resolve_bind(n), fields: vec![] },
             Expr::Call { callee, args, .. } if callee_name(callee) == Some("secret") => {
                 Param::Secret(args.first().and_then(|a| eval_str(&a.value)).unwrap_or_default())
@@ -380,18 +392,6 @@ impl Lowerer<'_> {
             }
             _ => const_param(&expr_to_json(expr)),
         }
-    }
-
-    fn render_sql(&self, parts: &[SqlPart]) -> String {
-        let one = |p: &SqlPart| match p {
-            SqlPart::Text(t) => t.clone(),
-            SqlPart::Interp(Expr::VersionAt { base, tag, .. }) => {
-                format!("\"{}@{tag}\"", expr_path(base).unwrap_or_default())
-            }
-            SqlPart::Interp(Expr::Ident(n, _)) => self.resolve_bind(n),
-            SqlPart::Interp(other) => expr_path(other).unwrap_or_default(),
-        };
-        parts.iter().map(one).collect()
     }
 
     fn resolve_bind(&self, name: &str) -> String {

@@ -28,9 +28,7 @@ let media_chunks $= {
 }
 
 let zip_test $= {
-  from [
-    { id = "z1" },
-  ]
+  id: str
   zp $= pack_zip(zip_test.id)
   txt $= read_zip(zip_test.zp)
 }
@@ -40,7 +38,7 @@ let canary $= {
   f: path
 }
 
-storage media(store = "./store", index = ["kind"])
+storage media(index = ["kind"])
 storage media_chunks(index = ["media_id"])
 
 run phase_a(media, media_chunks)

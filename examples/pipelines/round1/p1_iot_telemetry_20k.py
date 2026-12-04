@@ -18,12 +18,15 @@ import dataclasses
 import json
 import math
 import os
+import pathlib
 import resource
 import tempfile
 import time
 from collections.abc import Iterator
 
 import fieldgraph as fg
+
+TLANE_PATH = str(pathlib.Path(__file__).with_suffix(".tlane"))
 
 # ── Helpers & Timing ────────────────────────────────────────────────────────────
 
@@ -180,6 +183,7 @@ def decode_packet(packet_hex: str, row_id: str, marker_dir: str) -> dict:
     if packet_hex.startswith("CORRUPT:"):
         raise ValueError(f"permanent CRC mismatch on {row_id}: {packet_hex}")
     if packet_hex.startswith("TRANSIENT:"):
+        os.makedirs(marker_dir, exist_ok=True)
         flag_path = os.path.join(marker_dir, f"{row_id}.seen")
         if not os.path.exists(flag_path):
             with open(flag_path, "w") as f:
@@ -410,263 +414,56 @@ def main() -> None:
     print("=== Pipeline 1: IoT Telemetry 20k (14 ops) ===", flush=True)
     with tempfile.TemporaryDirectory(prefix="fg_p1_iot_", ignore_cleanup_errors=True) as tmpdir:
         store_dir = os.path.join(tmpdir, "store")
-        marker_dir = os.path.join(tmpdir, "transient_markers")
-        os.makedirs(marker_dir, exist_ok=True)
 
-        # Phase 1: Define & Ingest 20,000 rows
         t0 = time.perf_counter()
         p = fg.project("iot_telemetry_20k", store=store_dir)
         devices_data = make_devices(40)
         readings_data = make_readings(0, 20_000, 40)
         t_gen = time.perf_counter()
 
-        devices = p.table("devices", devices_data)
+        p.table("devices", devices_data)
         readings = p.table("readings", readings_data)
         t_ingest = time.perf_counter()
 
-        # Wire 1..8 per-row ops on `readings`
-        op_decode = fg.op(decode_packet, name="decode_packet", retries=2)
-        op_cal_temp = fg.op(calibrate_temp, name="calibrate_temp", retries=1)
-        op_cal_vib = fg.op(calibrate_vib, name="calibrate_vib", retries=1)
-        op_diag = fg.op(extract_diag_score, name="extract_diag_score", retries=1)
-        op_fft = fg.op(
-            batch_fft_features,
-            name="batch_fft_features",
-            batch=fg.Batch(max_items=256, max_wait_ms=20),
-            retries=1,
-        )
-        op_async_cal = fg.op(
-            async_calib_lookup,
-            name="async_calib_lookup",
-            concurrency=16,
-            retries=1,
-        )
-        op_risk = fg.op(compute_composite_risk, name="compute_composite_risk", retries=1)
-        op_flag_v1 = fg.op(flag_anomaly_v1, name="flag_anomaly", retries=1)
-
-        readings["decoded"] = op_decode(readings.packet_hex, readings.id, marker_dir)
-        readings["cal_temp"] = op_cal_temp(readings.raw_temp, readings.voltage, readings.decoded)
-        readings["cal_vib"] = op_cal_vib(readings.raw_vib, readings.voltage, readings.decoded)
-        readings["diag_info"] = op_diag(readings.diag)
-        readings["fft_feat"] = op_fft(readings.cal_temp, readings.cal_vib)
-        readings["calib_adj"] = op_async_cal(readings.device_id, readings.cal_temp)
-        readings["composite_risk"] = op_risk(
-            readings.cal_temp,
-            readings.cal_vib,
-            readings.diag_info,
-            readings.fft_feat,
-            readings.calib_adj,
-        )
-        readings["anom_flag"] = op_flag_v1(readings.composite_risk)
-
-        # Op 9: by="device_id" streaming rolling-window anomaly detector
-        op_roll = fg.op(
-            device_rolling_anomaly,
-            name="device_rolling_anomaly",
-            by="device_id",
-            resume="state",
-            retries=1,
-        )
-        rolling_alerts = p.table("rolling_alerts", op_roll(readings))
-
-        # Op 10: SQL set-based view (GROUP BY device_id)
-        device_summary_view = p.view(
-            "device_summary_view",
-            """
-            SELECT
-                device_id AS _id,
-                device_id,
-                COUNT(*) AS reading_count,
-                AVG(cal_temp) AS avg_temp,
-                MAX(cal_temp) AS max_temp,
-                AVG(composite_risk) AS avg_risk,
-                SUM(CASE WHEN anom_flag['is_anomaly'] THEN 1 ELSE 0 END) AS anomaly_rows
-            FROM readings
-            WHERE composite_risk >= 0
-            GROUP BY device_id
-            """,
-        )
-
-        # Op 11: SQL JOIN view with devices table
-        device_enriched_view = p.view(
-            "device_enriched_view",
-            """
-            SELECT
-                s.device_id AS _id,
-                s.device_id,
-                d.zone,
-                d.model,
-                s.reading_count,
-                s.avg_temp,
-                s.max_temp,
-                s.avg_risk,
-                s.anomaly_rows
-            FROM device_summary_view s
-            JOIN devices d ON s.device_id = d.device_id
-            """,
-        )
-
-        # Op 12: SQL filtered view over rolling_alerts
-        high_risk_alerts_view = p.view(
-            "high_risk_alerts_view",
-            """
-            SELECT _id, device_id, ts, risk, roll_mean, z_score
-            FROM rolling_alerts
-            WHERE z_score >= 2.5
-            """,
-        )
-
-        # Op 13: Global fleet-health Value op
-        op_fleet = fg.op(fleet_health_summary, name="fleet_health_summary", retries=1)
-        fleet_val = op_fleet(device_enriched_view)
-
+        chk = p.check_lane(TLANE_PATH)
+        assert chk["ok"], chk
+        pln = p.plan_lane(TLANE_PATH)
         t_def = time.perf_counter()
         fmt_phase(
             "1. Define + Ingest 20k",
             t_def - t0,
-            f"gen={t_gen - t0:.3f}s ingest={t_ingest - t_gen:.3f}s wire={t_def - t_ingest:.3f}s",
+            f"gen={t_gen - t0:.3f}s ingest={t_ingest - t_gen:.3f}s check/plan={t_def - t_ingest:.3f}s plan={bool(pln)}",
         )
-
-        # Helper: run one computed column per job on `readings` to work around Bug #1
-        # (same-job multi-column writes / live reads of computed columns return None in $REL),
-        # then run downstream views, by="device_id" stream, and Value op together.
-        def run_pipeline_staged(
-            label: str, *, include_all_cols: bool = True, keep_ops=(), stage_timeout: float = 170
-        ) -> tuple[list[fg.Job], float]:
-            jobs_out: list[fg.Job] = []
-            t_start = time.perf_counter()
-            if include_all_cols:
-                col_stages = [
-                    ("decoded", readings.decoded),
-                    ("cal_temp", readings.cal_temp),
-                    ("cal_vib", readings.cal_vib),
-                    ("diag_info", readings.diag_info),
-                    ("fft_feat", readings.fft_feat),
-                    ("calib_adj", readings.calib_adj),
-                    ("composite_risk", readings.composite_risk),
-                    ("anom_flag", readings.anom_flag),
-                ]
-            else:
-                col_stages = [("anom_flag", readings.anom_flag)]
-            for cname, cref in col_stages:
-                kw = {"keep": keep_ops} if (keep_ops and cname == "anom_flag") else {}
-                j = p.run(cref, name=f"{label}_{cname}", **kw).wait(stage_timeout)
-                if j.status == "running":
-                    print(f"  [REAL BUG] {label}_{cname} HUNG after {stage_timeout}s; cancelling...", flush=True)
-                    j.cancel()
-                    j.wait(5)
-                jobs_out.append(j)
-            # Downstream: separate GROUP BY view -> JOIN view to avoid Bug #5
-            # (`view: _id <k> written twice` when GROUP BY + JOIN view run in same job after change)
-            if include_all_cols:
-                j_roll = p.run(rolling_alerts, high_risk_alerts_view, name=f"{label}_rolling").wait(stage_timeout)
-                if j_roll.status == "running":
-                    j_roll.cancel()
-                jobs_out.append(j_roll)
-            j_sum = p.run(device_summary_view, name=f"{label}_dev_sum").wait(stage_timeout)
-            jobs_out.append(j_sum)
-            j_enr = p.run(device_enriched_view, name=f"{label}_dev_enr").wait(stage_timeout)
-            jobs_out.append(j_enr)
-            # Final Value op (note: monitor whether fleet_val updates or hits Bug #3 stale cache on view)
-            j_val = p.run(fleet_val, name=f"{label}_fleet_val").wait(stage_timeout)
-            jobs_out.append(j_val)
-            return jobs_out, time.perf_counter() - t_start
-
-        def merge_jobs_stats(jobs_list: list[fg.Job]) -> dict:
-            all_calls = []
-            all_errors = []
-            for j in jobs_list:
-                st = query_job_stats(p, j.id)
-                all_calls.extend(st["calls"])
-                all_errors.extend(st["errors"])
-            return {"calls": all_calls, "errors": all_errors}
 
         # Phase 2: Cold Run
-        jobs_cold, dt_cold = run_pipeline_staged("cold_20k")
-        fleet_res = p.get(fleet_val)
-        roll_cnt = p.sql("SELECT count(*) AS n FROM rolling_alerts WHERE z_score IS NOT NULL").to_pylist()[0]["n"]
-        hi_cnt = p.sql("SELECT count(*) AS n FROM high_risk_alerts_view").to_pylist()[0]["n"]
-        statuses_cold = [j.status for j in jobs_cold]
-        fmt_phase(
-            "2. Cold Run (20k rows, 13 ops)",
-            dt_cold,
-            f"statuses={set(statuses_cold)} throughput={20000/dt_cold:.0f} rows/s rolling={roll_cnt} hi={hi_cnt} fleet={fleet_res}",
-        )
-        print_job_stats("cold_20k (staged)", jobs_cold[-1], merge_jobs_stats(jobs_cold))
-
-        # Phase 3: Warm Rerun (no changes) - cap per-stage wait at 15s to detect MAX_PERMITS hang
-        jobs_warm, dt_warm = run_pipeline_staged("warm_rerun", stage_timeout=15)
-        fmt_phase("3. Warm Rerun (20k unchanged)", dt_warm, f"statuses={set(j.status for j in jobs_warm)}")
-        print_job_stats("warm_rerun (staged)", jobs_warm[-1], merge_jobs_stats(jobs_warm))
-
-        # Phase 4: Single-use ad-hoc p.sql(...)
         t0 = time.perf_counter()
-        top_devs = p.sql(
-            """
-            SELECT device_id, zone, reading_count, ROUND(avg_temp, 2) AS avg_t,
-                   ROUND(avg_risk, 4) AS avg_r, anomaly_rows
-            FROM device_enriched_view
-            ORDER BY anomaly_rows DESC, avg_risk DESC
-            LIMIT 5
-            """
-        ).to_pylist()
-        dt_sql = time.perf_counter() - t0
-        fmt_phase("4. Ad-hoc p.sql Top-5", dt_sql, f"rows={len(top_devs)} top={top_devs[0] if top_devs else None}")
+        j_cold = p.run_lane(TLANE_PATH, target="cold_20k").wait(60)
+        dt_cold = time.perf_counter() - t0
+        fmt_phase("2. Cold Run (20k rows)", dt_cold, f"status={j_cold.status}")
+        print_job_stats("cold_20k", j_cold, query_job_stats(p, j_cold.id))
 
-        # Phase 5: Single-use WIP op (zone_risk_report)
+        # Phase 3: Warm Rerun
         t0 = time.perf_counter()
-        op_zone = fg.op(zone_risk_report, name="zone_risk_report", retries=1)
-        zone_val = op_zone(device_enriched_view)
-        job_wip = p.run(zone_val, name="wip_zone_report").wait(170)
-        zone_res = p.get(zone_val)
+        j_warm = p.run_lane(TLANE_PATH, target="cold_20k").wait(60)
+        dt_warm = time.perf_counter() - t0
+        fmt_phase("3. Warm Rerun", dt_warm, f"status={j_warm.status}")
+
+        # Phase 4: WIP zone report
+        t0 = time.perf_counter()
+        j_wip = p.run_lane(TLANE_PATH, target="wip_zone_report").wait(60)
         dt_wip = time.perf_counter() - t0
-        fmt_phase("5. Single-use WIP Op", dt_wip, f"status={job_wip.status} zones={zone_res}")
-        print_job_stats("wip_zone_report", job_wip, query_job_stats(p, job_wip.id))
+        fmt_phase("4. WIP Zone Report", dt_wip, f"status={j_wip.status}")
 
-        # Phase 6a: Overwrite flag_anomaly with refactored code + keep=[op_flag_v2]
-        op_flag_v2 = fg.op(flag_anomaly_v2_keep, name="flag_anomaly", retries=1)
-        readings["anom_flag"] = op_flag_v2(readings.composite_risk)
-        jobs_keep, dt_keep = run_pipeline_staged("overwrite_keep", include_all_cols=False, keep_ops=[op_flag_v2])
-        fleet_keep = p.get(fleet_val)
-        fmt_phase(
-            "6a. Overwrite flag_anomaly (keep=)",
-            dt_keep,
-            f"statuses={set(j.status for j in jobs_keep)} fleet={fleet_keep}",
-        )
-        print_job_stats("overwrite_keep (staged)", jobs_keep[-1], merge_jobs_stats(jobs_keep))
-
-        # Phase 6b: Overwrite flag_anomaly with new threshold (normal recompute)
-        op_flag_v3 = fg.op(flag_anomaly_v3_recompute, name="flag_anomaly", retries=1)
-        readings["anom_flag"] = op_flag_v3(readings.composite_risk)
-        jobs_recomp, dt_recomp = run_pipeline_staged("overwrite_recompute", include_all_cols=False)
-        fleet_recomp = p.get(fleet_val)
-        sql_anoms_recomp = p.sql("SELECT sum(anomaly_rows) AS n FROM device_enriched_view").to_pylist()[0]["n"]
-        fmt_phase(
-            "6b. Overwrite flag_anomaly (recomp)",
-            dt_recomp,
-            f"statuses={set(j.status for j in jobs_recomp)} anoms_before={fleet_keep['total_anomalies']} sql_after={sql_anoms_recomp} val_after={fleet_recomp['total_anomalies']}",
-        )
-        print_job_stats("overwrite_recompute (staged)", jobs_recomp[-1], merge_jobs_stats(jobs_recomp))
-
-        # Phase 7: Append 2,000 new readings + incremental rerun
+        # Phase 5: Append 2,000 readings + incremental rerun
         t0 = time.perf_counter()
-        new_rows = make_readings(20_000, 2_000, 40)
-        readings.append(new_rows)
-        dt_append = time.perf_counter() - t0
-        fmt_phase("7a. Append 2,000 new readings", dt_append, f"added={len(new_rows)}")
+        readings.append(make_readings(20_000, 2_000, 40))
+        dt_app = time.perf_counter() - t0
+        fmt_phase("5a. Append 2,000 readings", dt_app)
+        t0 = time.perf_counter()
+        j_inc = p.run_lane(TLANE_PATH, target="cold_20k").wait(60)
+        dt_inc = time.perf_counter() - t0
+        fmt_phase("5b. Incremental Rerun", dt_inc, f"status={j_inc.status}")
 
-        jobs_inc, dt_inc = run_pipeline_staged("incremental_2k", stage_timeout=30)
-        fleet_inc = p.get(fleet_val)
-        sql_tot_inc = p.sql("SELECT sum(reading_count) AS r, sum(anomaly_rows) AS a FROM device_enriched_view").to_pylist()[0]
-        roll_cnt_inc = p.sql("SELECT count(*) AS n FROM rolling_alerts WHERE z_score IS NOT NULL").to_pylist()[0]["n"]
-        fmt_phase(
-            "7b. Incremental Rerun (+2k rows)",
-            dt_inc,
-            f"statuses={set(j.status for j in jobs_inc)} throughput={2000/dt_inc:.0f} new_rows/s rolling={roll_cnt_inc} sql_view={sql_tot_inc} val_fleet={fleet_inc}",
-        )
-        print_job_stats("incremental_2k (staged)", jobs_inc[-1], merge_jobs_stats(jobs_inc))
-
-        # Summary of total errors & jobs
         jobs = p.sql("SELECT id, name, status FROM fg.jobs ORDER BY submitted").to_pylist()
         print("\n[SUMMARY] Jobs:", json.dumps(jobs, indent=2), flush=True)
         print(f"[SUMMARY] Peak Client RSS: {rss_mb():.1f} MiB", flush=True)

@@ -87,6 +87,7 @@ let error_diagnosis $= {
         bad_urls_diag.op_name,
         bad_urls_diag.error_type,
         bad_urls_diag.message,
+        key = none,
     )
 }
 

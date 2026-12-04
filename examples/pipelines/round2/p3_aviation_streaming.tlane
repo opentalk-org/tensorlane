@@ -117,17 +117,21 @@ let crew_dispatch = actor CrewDispatchActor(
 # ── Stage 4: Live follow=true streaming pipeline (Ops 12-14) ──────────────────
 
 let raw_sector_feed $= {
-    from [
-        { id = "W0_0", flight_id = "DAL100", sector = "ZNY", alt_ft = 18000, speed_kt = 320, prox_nm = 2.5 },
-        { id = "W0_1", flight_id = "UAL200", sector = "ZLA", alt_ft = 35000, speed_kt = 460, prox_nm = 9.0 },
-    ]
+    id: str
+    flight_id: str
+    sector: str
+    alt_ft: int
+    speed_kt: int
+    prox_nm: float
 }
 
 let live_transponders $= {
-    from [
-        { id = "W0_0", flight_id = "DAL100", sector = "ZNY", alt_ft = 18000, speed_kt = 320, prox_nm = 2.5 },
-        { id = "W0_1", flight_id = "UAL200", sector = "ZLA", alt_ft = 35000, speed_kt = 460, prox_nm = 9.0 },
-    ]
+    id: str
+    flight_id: str
+    sector: str
+    alt_ft: int
+    speed_kt: int
+    prox_nm: float
 
     kinematic $= parse_adsb(live_transponders.alt_ft, live_transponders.speed_kt)
     sep_risk $= separation_risk(live_transponders.kinematic, live_transponders.prox_nm)

@@ -56,7 +56,7 @@ let refresh_slice = sql`
 tune enrich_doc(concurrency = 16, retries = 3, timeout = 350ms)
 tune expand_findings(concurrency = 8, retries = 2)
 
-storage docs(store = "./store", index = ["category"])
+storage docs(index = ["category"])
 storage findings(index = ["doc_id", "category"])
 storage hp_findings(index = ["category"])
 

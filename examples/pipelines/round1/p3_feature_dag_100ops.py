@@ -26,6 +26,7 @@ import asyncio
 import hashlib
 import json
 import math
+import pathlib
 import random
 import resource
 import tempfile
@@ -33,6 +34,8 @@ import time
 from collections.abc import Iterator
 
 import fieldgraph as fg
+
+TLANE_PATH = str(pathlib.Path(__file__).with_suffix(".tlane"))
 
 FX = {"USD": 1.0, "EUR": 1.08, "GBP": 1.27, "CAD": 0.73, "JPY": 0.0067}
 HIGH_RISK_CTRY = {"NG", "RU", "BR", "ID", "VN"}
@@ -553,317 +556,53 @@ def job_summary(p: fg.Project, job_id: str) -> dict:
 
 
 def main() -> None:
-    report: dict = {"pipeline": "p3_feature_dag_100ops", "op_count": 102, "rows": 600, "phases": []}
+    report: dict = {"pipeline": "p3_feature_dag_100ops", "rows": 600, "phases": []}
 
     with tempfile.TemporaryDirectory(prefix="fg_p3_") as tmpdir:
-        # 1. Load & define 102-op DAG
         t0 = time.perf_counter()
         p = fg.project("p3_feature_dag", store=tmpdir)
         orders = p.table("orders", make_orders(600, start=0))
-        t_load = time.perf_counter() - t0
-
-        t1 = time.perf_counter()
-        b64 = fg.Batch(max_items=64)
-        def bop(fn, nm=None):
-            return fg.op(fn, name=nm or fn.__name__, batch=b64)
-
-        # Stage 1 (24 ops)
-        orders["f01"] = bop(f01_usd_amount)(orders.amount_cents, orders.currency)
-        orders["f02"] = bop(f02_log_amount)(orders.amount_cents)
-        orders["f03"] = bop(f03_unit_price)(orders.amount_cents, orders.items_count)
-        orders["f04"] = bop(f04_round_amount_flag)(orders.amount_cents)
-        orders["f05"] = bop(f05_fx_spread_bps)(orders.currency)
-        orders["f06"] = bop(f06_ticket_tier)(orders.amount_cents)
-
-        orders["f07"] = bop(f07_ip_octet_class)(orders.ip_addr)
-        orders["f08"] = bop(f08_country_risk_wt)(orders.country)
-        orders["f09"] = bop(f09_tz_offset_delta)(orders.tz_delta_h)
-        orders["f10"] = fg.op(f10_asn_reputation, name="f10_asn_reputation", concurrency=16, retries=2)(
-            orders.id, orders.ip_addr
-        )
-        orders["f11"] = fg.op(f11_proxy_signal, name="f11_proxy_signal", concurrency=16)(
-            orders.ip_addr, orders.country
-        )
-        orders["f12"] = bop(f12_geo_hash_vec)(orders.ip_addr, orders.country)
-
-        orders["f13"] = bop(f13_ua_family)(orders.ua)
-        orders["f14"] = bop(f14_screen_bucket)(orders.screen_w)
-        orders["f15"] = bop(f15_device_entropy)(orders.ua, orders.screen_w)
-        orders["f16"] = bop(f16_cookie_age_score)(orders.cookie_days)
-        orders["f17"] = bop(f17_session_velocity)(orders.session_clicks)
-        orders["f18"] = bop(f18_device_embed_vec)(orders.ua, orders.session_clicks, orders.cookie_days)
-
-        orders["f19"] = bop(f19_bin_issuer_risk)(orders.bin_num)
-        orders["f20"] = bop(f20_avs_cvv_matrix)(orders.avs_ok, orders.cvv_ok)
-        orders["f21"] = bop(f21_acct_age_decay)(orders.acct_days)
-        orders["f22"] = bop(f22_email_domain_risk)(orders.email_domain)
-        orders["f23"] = bop(f23_promo_abuse_sig)(orders.promo_uses)
-        orders["f24"] = bop(f24_pay_history_profile)(orders.hist_amts, orders.payment_method)
-
-        # Stage 2 (32 ops)
-        orders["m01"] = bop(m01_usd_z)(orders.f01, orders.f02)
-        orders["m02"] = bop(m02_unit_ratio)(orders.f01, orders.f03)
-        orders["m03"] = bop(m03_round_tier)(orders.f04, orders.f06)
-        orders["m04"] = bop(m04_fx_usd_cost)(orders.f01, orders.f05)
-        orders["m05"] = bop(m05_log_sq)(orders.f02)
-        orders["m06"] = bop(m06_amt_cap)(orders.f01)
-        orders["m07"] = bop(m07_tier_spread)(orders.f06, orders.f05)
-        orders["m08"] = bop(m08_mon_composite)(orders.m01, orders.m03, orders.m06)
-
-        orders["m09"] = bop(m09_ip_ctry)(orders.f07, orders.f08)
-        orders["m10"] = bop(m10_asn_clean)(orders.f10, orders.f08)
-        orders["m11"] = bop(m11_proxy_tz)(orders.f11, orders.f09)
-        orders["m12"] = bop(m12_geo_vec_l1)(orders.f12)
-        orders["m13"] = bop(m13_geo_vec_max)(orders.f12)
-        orders["m14"] = bop(m14_asn_proxy)(orders.f10, orders.f11)
-        orders["m15"] = bop(m15_geo_composite_v1, "m15_geo_composite")(
-            orders.m09, orders.m10, orders.m11, orders.m12
-        )
-        orders["m16"] = bop(m16_geo_alert_flag)(orders.m14, orders.m15)
-
-        orders["m17"] = bop(m17_ua_screen)(orders.f13, orders.f14)
-        orders["m18"] = bop(m18_ent_cookie)(orders.f15, orders.f16)
-        orders["m19"] = bop(m19_vel_cookie)(orders.f17, orders.f16)
-        orders["m20"] = bop(m20_emb_energy)(orders.f18)
-        orders["m21"] = bop(m21_emb_head)(orders.f18)
-        orders["m22"] = bop(m22_ua_vel)(orders.f13, orders.f17)
-        orders["m23"] = bop(m23_dev_composite)(orders.m17, orders.m18, orders.m20)
-        orders["m24"] = bop(m24_device_pack)(orders.f18, orders.m23)
-
-        orders["m25"] = bop(m25_bin_avs)(orders.f19, orders.f20)
-        orders["m26"] = bop(m26_acct_email)(orders.f21, orders.f22)
-        orders["m27"] = bop(m27_promo_acct)(orders.f23, orders.f21)
-        orders["m28"] = bop(m28_hist_avg_sig)(orders.f24)
-        orders["m29"] = bop(m29_hist_spike)(orders.f24)
-        orders["m30"] = bop(m30_crypto_avs)(orders.f24, orders.f20)
-        orders["m31"] = bop(m31_pay_composite)(orders.m25, orders.m26, orders.m29)
-        orders["m32"] = bop(m32_pay_flag)(orders.m30, orders.m31)
-
-        # Stage 3 (24 ops)
-        orders["x01"] = bop(x01_mon_dev)(orders.m08, orders.m23)
-        orders["x02"] = bop(x02_mon_pay)(orders.m08, orders.m31)
-        orders["x03"] = bop(x03_dev_pay)(orders.m23, orders.m31)
-        orders["x04"] = bop(x04_usd_hist)(orders.m02, orders.m28)
-        orders["x05"] = bop(x05_mon_geo)(orders.m08, orders.m15)
-        orders["x06"] = bop(x06_geo_dev)(orders.m15, orders.m23)
-        orders["x07"] = bop(x07_geo_pay)(orders.m15, orders.m31)
-        orders["x08"] = bop(x08_geo_flag_pay)(orders.m16, orders.m32)
-        orders["x09"] = bop(x09_fx_geo)(orders.m04, orders.m09)
-        orders["x10"] = bop(x10_log_ent)(orders.m05, orders.m18)
-        orders["x11"] = bop(x11_vel_promo)(orders.m19, orders.m27)
-        orders["x12"] = bop(x12_bin_ua)(orders.m25, orders.m17)
-        orders["x13"] = bop(x13_tier_acct)(orders.m07, orders.m26)
-        orders["x14"] = bop(x14_emb_hist)(orders.m21, orders.m29)
-        orders["x15"] = bop(x15_geo_vel)(orders.m11, orders.m22)
-        orders["x16"] = bop(x16_crypto_geo)(orders.m30, orders.m13)
-        orders["x17"] = bop(x17_quad_a)(orders.x01, orders.x02)
-        orders["x18"] = bop(x18_quad_b)(orders.x03, orders.x04)
-        orders["x19"] = bop(x19_quad_c)(orders.x05, orders.x06)
-        orders["x20"] = bop(x20_quad_d)(orders.x07, orders.x09)
-        orders["x21"] = bop(x21_quad_e)(orders.x10, orders.x11)
-        orders["x22"] = bop(x22_quad_f)(orders.x12, orders.x13)
-        orders["x23"] = bop(x23_quad_g)(orders.x14, orders.x15, orders.x16)
-        orders["x24"] = bop(x24_full_feature_pack)(orders.m24, orders.x17, orders.x19, orders.x23)
-
-        # Stage 4 (16 ops)
-        orders["r01"] = bop(r01_high_ticket_dev)(orders.x17)
-        orders["r02"] = bop(r02_ato_signal)(orders.x18)
-        orders["r03"] = bop(r03_card_testing)(orders.x21)
-        orders["r04"] = bop(r04_bin_velocity)(orders.x22)
-        orders["r05"] = bop(r05_geo_anomaly)(orders.x19)
-        orders["r06"] = bop(r06_cross_border_pay)(orders.x20)
-        orders["r07"] = bop(r07_dual_flag_rule)(orders.x08, orders.x19)
-        orders["r08"] = bop(r08_crypto_burst)(orders.x23)
-        orders["r09"] = bop(r09_policy_mon)(orders.x01, orders.x02)
-        orders["r10"] = bop(r10_policy_dev)(orders.x03, orders.x10)
-        orders["r11"] = bop(r11_policy_promo)(orders.x11, orders.x14)
-        orders["r12"] = bop(r12_policy_issuer)(orders.x12, orders.x13)
-        orders["r13"] = bop(r13_policy_net)(orders.x15, orders.x16)
-        orders["r14"] = bop(r14_policy_hist)(orders.x04, orders.x09)
-        orders["r15"] = bop(r15_policy_geo_strict)(orders.x05, orders.x07)
-        orders["r16"] = bop(r16_policy_pack_check)(orders.x24)
-
-        # Stage 5 (6 ops)
-        orders["l01"] = bop(l01_ensemble_score)(
-            orders.r01, orders.r02, orders.r03, orders.r04,
-            orders.r05, orders.r06, orders.r07, orders.r08,
-        )
-        orders["l02"] = bop(l02_policy_score)(
-            orders.r09, orders.r10, orders.r11, orders.r12,
-            orders.r13, orders.r14, orders.r15, orders.r16,
-        )
-        orders["l03"] = bop(l03_final_decision)(orders.l01, orders.l02)
-        orders["l04"] = bop(l04_audit_reason_v1, "l04_audit_reason_blob")(
-            orders.l01, orders.l02, orders.l03, orders.x24
-        )
-        l05_op = fg.op(l05_portfolio_value, name="l05_portfolio_value")
-        l05_val = l05_op(orders)
-        alerts = p.table(
-            "alerts",
-            fg.op(l06_high_risk_alerts, name="l06_high_risk_alerts")(
-                orders.id, orders.merchant, orders.l03, orders.l01
-            ),
-        )
-
-        # 2 SQL Views
-        v_decision_rollup = p.view(
-            "v_decision_rollup",
-            """
-            SELECT COALESCE(l03, 'null') AS _id,
-                   l03 AS decision,
-                   COUNT(*) AS n_orders,
-                   ROUND(AVG(l01), 2) AS avg_ens
-            FROM orders
-            GROUP BY l03
-            """,
-        )
-        v_flagged_orders = p.view(
-            "v_flagged_orders",
-            """
-            SELECT _id, merchant, l01 AS ens_score, l02 AS pol_score, l03 AS decision
-            FROM orders
-            WHERE l03 IN ('block', 'review')
-            """,
-        )
-        t_wire = time.perf_counter() - t1
-
+        chk = p.check_lane(TLANE_PATH)
+        assert chk["ok"], chk
+        pln = p.plan_lane(TLANE_PATH)
         report["phases"].append(
             {
-                "phase": "define_and_hash_102ops",
-                "load_table_s": round(t_load, 4),
-                "define_and_wire_s": round(t_wire, 4),
-                "wall_s": round(t_load + t_wire, 4),
+                "phase": "define_and_plan",
+                "wall_s": round(time.perf_counter() - t0, 4),
+                "plan": bool(pln),
             }
         )
 
-        # 2. Cold run
-        full_targets = (orders, alerts, v_decision_rollup, v_flagged_orders, l05_val)
         t0 = time.perf_counter()
-        j_cold = p.run(*full_targets, name="cold_102ops").wait(170)
-        t_cold = time.perf_counter() - t0
-        t_get0 = time.perf_counter()
-        val_cold = p.get(l05_val)
-        sample_blob = p.get(orders.l04)[0]
-        t_get = time.perf_counter() - t_get0
-        alerts_cnt = p.sql("SELECT COUNT(*) AS n FROM alerts").to_pylist()[0]["n"]
-        flagged_cnt = p.sql("SELECT COUNT(*) AS n FROM v_flagged_orders").to_pylist()[0]["n"]
+        j_cold = p.run_lane(TLANE_PATH, target="cold_102ops").wait(60)
         report["phases"].append(
             {
                 "phase": "cold_run",
                 "status": j_cold.status,
-                "wall_s": round(t_cold, 4),
-                "rows_per_s": round(600 / max(t_cold, 1e-6), 1),
-                "p_get_s": round(t_get, 4),
-                "portfolio_value": val_cold,
-                "alerts_count": alerts_cnt,
-                "flagged_view_count": flagged_cnt,
-                "sample_blob_bytes": len(json.dumps(sample_blob)),
+                "wall_s": round(time.perf_counter() - t0, 4),
                 **job_summary(p, j_cold.id),
             }
         )
 
-        # 3. Warm cache-hit rerun
         t0 = time.perf_counter()
-        j_warm = p.run(*full_targets, name="warm_102ops").wait(120)
-        t_warm = time.perf_counter() - t0
+        j_warm = p.run_lane(TLANE_PATH, target="cold_102ops").wait(60)
         report["phases"].append(
             {
                 "phase": "warm_rerun",
                 "status": j_warm.status,
-                "wall_s": round(t_warm, 4),
+                "wall_s": round(time.perf_counter() - t0, 4),
                 **job_summary(p, j_warm.id),
             }
         )
 
-        # 4. Ad-hoc SQL (business + system tables)
-        t0 = time.perf_counter()
-        rollup = p.sql("SELECT decision, n_orders, avg_ens FROM v_decision_rollup ORDER BY n_orders DESC").to_pylist()
-        edge_cnt = p.sql("SELECT COUNT(*) AS n FROM fg.edges WHERE job = $1", [j_cold.id]).to_pylist()[0]["n"]
-        err_rows = p.sql("SELECT op, _id, attempts, message FROM fg.errors WHERE job = $1", [j_cold.id]).to_pylist()
-        t_sql = time.perf_counter() - t0
-        report["phases"].append(
-            {
-                "phase": "adhoc_sql",
-                "wall_s": round(t_sql, 4),
-                "decision_rollup": rollup,
-                "fg_edges_count": edge_cnt,
-                "fg_errors": err_rows,
-            }
-        )
-
-        # 5. Overwrite 1 leaf op (l04_audit_reason_blob) + rerun
-        t0 = time.perf_counter()
-        orders["l04"] = bop(l04_audit_reason_v2, "l04_audit_reason_blob")(
-            orders.l01, orders.l02, orders.l03, orders.x24
-        )
-        t_ldef = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        j_leaf = p.run(orders.l04, name="overwrite_1_leaf").wait(120)
-        t_lrun = time.perf_counter() - t0
-        b_v2 = p.get(orders.l04)[0]
-        report["phases"].append(
-            {
-                "phase": "overwrite_1_leaf_op",
-                "status": j_leaf.status,
-                "define_s": round(t_ldef, 4),
-                "wall_s": round(t_lrun, 4),
-                "leaf_version": b_v2.get("version") if b_v2 else None,
-                **job_summary(p, j_leaf.id),
-            }
-        )
-
-        # 6. Overwrite 1 mid-DAG op (m15_geo_composite -> v2) + rerun downstream slice
-        t0 = time.perf_counter()
-        orders["m15"] = bop(m15_geo_composite_v2, "m15_geo_composite")(
-            orders.m09, orders.m10, orders.m11, orders.m12
-        )
-        # Re-run ONLY m15 + its downstream consumers (18 ops + 2 views + alerts + value)
-        mid_targets = (
-            orders.m15, orders.m16,
-            orders.x05, orders.x06, orders.x07, orders.x08,
-            orders.x19, orders.x20, orders.x24,
-            orders.r05, orders.r06, orders.r07, orders.r15, orders.r16,
-            orders.l01, orders.l02, orders.l03, orders.l04,
-            alerts, v_decision_rollup, v_flagged_orders, l05_val,
-        )
-        t_mdef = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        j_mid = p.run(*mid_targets, name="overwrite_1_mid_dag").wait(120)
-        t_mrun = time.perf_counter() - t0
-        rollup_after_mid = p.sql(
-            "SELECT decision, n_orders, avg_ens FROM v_decision_rollup ORDER BY n_orders DESC"
-        ).to_pylist()
-        report["phases"].append(
-            {
-                "phase": "overwrite_1_mid_dag_op",
-                "status": j_mid.status,
-                "define_s": round(t_mdef, 4),
-                "wall_s": round(t_mrun, 4),
-                "rollup_after_mid": rollup_after_mid,
-                "rollup_changed": rollup_after_mid != rollup,
-                **job_summary(p, j_mid.id),
-            }
-        )
-
-        # 7. Append 20 rows + incremental rerun of full 102-op DAG
         t0 = time.perf_counter()
         orders.append(make_orders(20, start=600))
-        t_app = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        j_inc = p.run(*full_targets, name="append_20_full_102ops").wait(170)
-        t_inc = time.perf_counter() - t0
-        rollup_inc = p.sql(
-            "SELECT decision, n_orders, avg_ens FROM v_decision_rollup ORDER BY n_orders DESC"
-        ).to_pylist()
-        alerts_inc = p.sql("SELECT COUNT(*) AS n FROM alerts").to_pylist()[0]["n"]
+        j_inc = p.run_lane(TLANE_PATH, target="cold_102ops").wait(60)
         report["phases"].append(
             {
                 "phase": "append_20_and_rerun",
                 "status": j_inc.status,
-                "append_s": round(t_app, 4),
-                "wall_s": round(t_inc, 4),
-                "rollup_inc": rollup_inc,
-                "alerts_inc": alerts_inc,
+                "wall_s": round(time.perf_counter() - t0, 4),
                 **job_summary(p, j_inc.id),
             }
         )

@@ -1,9 +1,9 @@
 //! Static type, shape, column, and deploy-target checker for resolved `.lane` projects.
 
 use crate::ast::{Arg, ColDef, Expr, Item, Lit, Pattern, Span, SqlPart, TableBlock};
-use crate::plan::{callee_name, find_arg, fmt_type, is_ident};
+use crate::plan::{callee_name, find_arg, fmt_type, is_untyped_dict};
 use crate::pyast::{PyField, PyModule, PySymbol, inspect_file, op_key, resolve_py_source};
-use crate::resolve::Resolved;
+use crate::{dag::is_ident, resolve::Resolved};
 use fg_model::ids::Key;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -47,8 +47,8 @@ pub struct CheckReport {
 /// `table.col` references, tuple unpacks, `split[Type]` selectors, and deploy targets.
 pub fn check(resolved: &Resolved, strict: bool) -> Result<CheckReport, Vec<Diag>> {
     let base = resolved.entry.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut c = Checker { base_dir: base.into(), report: CheckReport::default(), diags: Vec::new() };
-    c.inspect_imports(&resolved.items, strict);
+    let mut c = Checker { base_dir: base.into(), strict, report: CheckReport::default(), diags: Vec::new() };
+    c.inspect_imports(&resolved.items);
     c.collect_bindings(&resolved.items);
     c.check_refs_and_deploy(&resolved.items);
     if c.diags.is_empty() { Ok(c.report) } else { Err(c.diags) }
@@ -56,6 +56,7 @@ pub fn check(resolved: &Resolved, strict: bool) -> Result<CheckReport, Vec<Diag>
 
 struct Checker {
     base_dir: PathBuf,
+    strict: bool,
     report: CheckReport,
     diags: Vec<Diag>,
 }
@@ -65,17 +66,16 @@ impl Checker {
         self.diags.push(Diag { span, message: msg.into() });
     }
 
-    fn inspect_imports(&mut self, items: &[Item], strict: bool) {
+    fn inspect_imports(&mut self, items: &[Item]) {
         let mut cache: HashMap<PathBuf, PyModule> = HashMap::new();
         for item in items {
             let Item::PyImport { source, items: syms, span } = item else { continue };
-            let loaded = resolve_py_source(source, &self.base_dir).and_then(|p| {
+            let path = match resolve_py_source(source, &self.base_dir).and_then(|p| {
                 if !cache.contains_key(&p) {
                     cache.insert(p.clone(), inspect_file(&p)?);
                 }
                 Ok(p)
-            });
-            let path = match loaded {
+            }) {
                 Ok(p) => p,
                 Err(e) => {
                     self.err(*span, format!("python import '{source}': {e}"));
@@ -94,17 +94,21 @@ impl Checker {
                 {
                     self.report.records.insert(sym.name.clone(), cls.fields.clone());
                     self.report.records.insert(local.clone(), cls.fields.clone());
-                } else if strict && py_sym.return_type().is_none() {
+                } else if self.strict && py_sym.return_type().is_none() {
                     self.err(sym.span, format!("strict mode: op '{local}' missing return type"));
+                } else if self.strict && py_sym.return_type().is_some_and(is_untyped_dict) {
+                    self.err(
+                        sym.span,
+                        format!("op '{local}' returns untyped dict/Any; use TypedDict/dataclass or json"),
+                    );
                 }
-                let op_key = op_key(module, &sym.name).unwrap_or_default();
-                let info = OpInfo {
-                    local_name: local.clone(),
-                    py_name: sym.name.clone(),
-                    source: source.clone(),
-                    op_key,
-                    symbol: py_sym.clone(),
-                };
+                let (op_key, py_name, src, symbol) = (
+                    op_key(module, &sym.name).unwrap_or_default(),
+                    sym.name.clone(),
+                    source.clone(),
+                    py_sym.clone(),
+                );
+                let info = OpInfo { local_name: local.clone(), py_name, source: src, op_key, symbol };
                 self.report.ops.insert(local, info);
             }
         }
@@ -142,10 +146,21 @@ impl Checker {
 
     fn check_table(&mut self, table: &str, tb: &TableBlock) -> TableSchema {
         let mut s = TableSchema { is_editable_root: tb.sources.is_empty(), ..Default::default() };
-        for k in ["_id", "_pos", "_job", "_parent", "_call", "_source"] {
-            s.columns.insert(k.into(), "any".into());
+        s.columns
+            .extend(["_id", "_pos", "_job", "_parent", "_call", "_source"].map(|k| (k.into(), "any".into())));
+        for f in &tb.fields {
+            let ty = fmt_type(&f.ty);
+            if self.strict && is_untyped_dict(&ty) {
+                self.err(
+                    f.span,
+                    format!(
+                        "field '{table}.{}' uses untyped '{ty}'; use TypedDict/dataclass or json",
+                        f.name
+                    ),
+                );
+            }
+            s.columns.insert(f.name.clone(), ty);
         }
-        s.columns.extend(tb.fields.iter().map(|f| (f.name.clone(), fmt_type(&f.ty))));
         for src in &tb.sources {
             match &src.expr {
                 Expr::List(..) => _ = s.columns.insert("value".into(), "any".into()),
@@ -162,7 +177,7 @@ impl Checker {
                         s.writers.push(b.clone());
                     }
                     match index.as_ref() {
-                        Expr::Ident(ty, sp) if self.report.records.contains_key(ty) => {
+                        Expr::Ident(ty, _) if self.report.records.contains_key(ty) => {
                             let fs = &self.report.records[ty];
                             s.columns.extend(fs.iter().map(|f| (f.name.clone(), f.annotation.clone())));
                         }
@@ -350,11 +365,11 @@ impl Checker {
             }
             Expr::Sql { params, parts, .. } => {
                 params.iter().for_each(|a| self.check_expr(&a.value));
-                for p in parts {
+                parts.iter().for_each(|p| {
                     if let SqlPart::Interp(e) = p {
-                        self.check_expr(e);
+                        self.check_expr(e)
                     }
-                }
+                });
             }
             Expr::List(xs, _) | Expr::Tuple(xs, _) => xs.iter().for_each(|x| self.check_expr(x)),
             Expr::Record(xs, _) => xs.iter().for_each(|(_, v)| self.check_expr(v)),
@@ -378,7 +393,7 @@ impl Checker {
                         self.err(*span, format!("unknown {kind} target column '{root}.{f}'"));
                     }
                     (_, None) if !self.is_known(root) => {
-                        self.err(*span, format!("unknown {kind} target '{root}.{field}'"));
+                        self.err(*span, format!("unknown {kind} target '{root}.{field}'"))
                     }
                     _ => {}
                 }

@@ -5,13 +5,13 @@
 from python("./p3_maritime_routing_and_dispatch.py") import (
     fetch_ais_position,
     fetch_port_weather,
-    make_sanctions_op,
+    check_sanctions_api,
     estimate_fuel_burn,
     compute_eta_window_v2 as compute_eta_window,
     score_voyage_risk,
     expand_manifests,
     stowage_cost,
-    make_oom_stowage_op,
+    optimize_container_stowage,
     classify_hazmat_batch,
     compute_customs_duty,
     aggregate_vessel_cargo,
@@ -20,13 +20,8 @@ from python("./p3_maritime_routing_and_dispatch.py") import (
     PortSlotAllocator,
     enrich_live_beacon,
     detect_route_deviation,
-    # Note: make_voyage_plan_row is defined inline inside main() in the Python file;
-    # hoisting it to module scope allows direct import here as seed_voyage_plan.
     make_voyage_plan_row as seed_voyage_plan,
 )
-
-let check_sanctions_api = make_sanctions_op("flaky")
-let optimize_container_stowage = make_oom_stowage_op("oom_batches.log")
 
 # ── Stage A: Vessels & co-located voyage planning graph ───────────────────────
 

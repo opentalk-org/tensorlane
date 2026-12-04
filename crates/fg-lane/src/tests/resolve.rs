@@ -185,12 +185,48 @@ let al = loop {
 fn resolve_real_world_active_learning_and_clearing_pipelines() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
     for rel in [
-        "examples/pipelines/round3/pipeline1_active_learning_loop.lane",
-        "examples/pipelines/round3/pipeline1_sql_clearing.lane",
-        "examples/pipelines/round2/p1_clinical_pk_screening.lane",
+        "examples/pipelines/round3/pipeline1_active_learning_loop.tlane",
+        "examples/pipelines/round3/pipeline1_sql_clearing.tlane",
+        "examples/pipelines/round2/p1_clinical_pk_screening.tlane",
     ] {
         let p = repo_root.join(rel);
         let res = load_project(&p).unwrap_or_else(|e| panic!("failed to resolve {rel}: {e}"));
         assert!(!res.order.is_empty());
     }
+}
+
+#[test]
+fn sql_views_are_not_inlined_into_dollar_interpolation() {
+    let src = r#"
+let base $= { id: str x: int }
+let v1 $= sql`SELECT id, x FROM ${base}`
+let v2 = sql`WITH cte AS (SELECT id FROM ${base}) SELECT * FROM cte`
+let expr_snip = sql`x + 1`
+let q $= sql`SELECT id, ${expr_snip} AS y FROM ${v1} JOIN ${v2} ON ${v1}.id = ${v2}.id`
+"#;
+    let resolved = resolve_file(parse(src).unwrap()).unwrap();
+    let q_parts = resolved
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Item::Let { pat, value: Expr::Sql { parts, .. }, .. } if pat.bound_names() == ["q"] => {
+                Some(parts)
+            }
+            _ => None,
+        })
+        .expect("q sql");
+    let has_ident =
+        |name: &str| q_parts.iter().any(|p| matches!(p, SqlPart::Interp(Expr::Ident(n, _)) if n == name));
+    assert!(has_ident("v1"), "stored SELECT view must remain a view reference: {q_parts:?}");
+    assert!(has_ident("v2"), "ephemeral WITH view must remain a view reference: {q_parts:?}");
+    let text: String = q_parts
+        .iter()
+        .filter_map(|p| match p {
+            SqlPart::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(text.contains("x + 1"), "ephemeral expression snippet should inline: {text}");
+    assert!(!text.contains("SELECT id, x FROM"), "SELECT view must not be textually pasted: {text}");
+    assert!(!text.contains("WITH cte"), "WITH view must not be textually pasted: {text}");
 }

@@ -1,0 +1,133 @@
+{
+  "name": "tlane",
+  "displayName": "Fieldgraph (.tlane)",
+  "description": "Full language support for Fieldgraph .tlane dataflow files: semantic highlighting, live fg check diagnostics, background fg plan sync overlay, inline hover table previews, and a minimal SQL Table Explorer.",
+  "version": "0.4.2",
+  "publisher": "fieldgraph",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets",
+    "Linters"
+  ],
+  "keywords": [
+    "fieldgraph",
+    "tlane",
+    "lane",
+    "dataflow",
+    "ml",
+    "pipeline",
+    "sql"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:tlane"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "tlane",
+        "aliases": [
+          "TLane",
+          "tlane",
+          "Fieldgraph Lane"
+        ],
+        "extensions": [
+          ".tlane"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "tlane",
+        "scopeName": "source.tlane",
+        "path": "./syntaxes/tlane.tmLanguage.json",
+        "embeddedLanguages": {
+          "meta.embedded.block.sql": "sql"
+        }
+      }
+    ],
+    "snippets": [
+      {
+        "language": "tlane",
+        "path": "./snippets/tlane.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "tlane.runTarget",
+        "title": "Fieldgraph: Run Target"
+      },
+      {
+        "command": "tlane.previewTable",
+        "title": "Fieldgraph: Inspect Table"
+      },
+      {
+        "command": "tlane.showPlanDiff",
+        "title": "Fieldgraph: Show Plan Diff"
+      },
+      {
+        "command": "tlane.refreshPlan",
+        "title": "Fieldgraph: Refresh Plan Overlay"
+      },
+      {
+        "command": "tlane.checkFile",
+        "title": "Fieldgraph: Check File (fg check)"
+      }
+    ],
+    "configuration": {
+      "title": "Fieldgraph (.tlane)",
+      "properties": {
+        "tlane.fgPath": {
+          "type": "string",
+          "default": "fg",
+          "description": "Path to the Fieldgraph CLI (`fg`) binary. Defaults to auto-resolving an absolute path from workspace `target/release/fg`, `target/debug/fg`, `~/.cargo/bin/fg`, `/usr/local/bin/fg`, or `which -a fg`."
+        },
+        "tlane.strictCheck": {
+          "type": "boolean",
+          "default": true,
+          "description": "Pass `--strict` to `fg check` when running live diagnostics (lints missing Python return annotations and bare `dict`/`Any`)."
+        },
+        "tlane.store": {
+          "type": "string",
+          "default": "",
+          "description": "Default Fieldgraph store path (`--store`) for `fg plan`, `fg sql`, and `fg preview`."
+        },
+        "tlane.cluster": {
+          "type": "string",
+          "default": "",
+          "description": "Default Fieldgraph cluster URL (`--cluster`) for `fg plan`, `fg sql`, and `fg preview` (takes precedence over `tlane.store`)."
+        },
+        "tlane.project": {
+          "type": "string",
+          "default": "",
+          "description": "Default Fieldgraph project name (`--project`) for `fg plan`, `fg sql`, and `fg preview`."
+        }
+      }
+    },
+    "problemMatchers": [
+      {
+        "name": "tlane-fg-check",
+        "label": "Fieldgraph fg check diagnostics",
+        "owner": "tlane",
+        "fileLocation": [
+          "relative",
+          "${workspaceFolder}"
+        ],
+        "pattern": {
+          "regexp": "^(.+?):(\\d+):(\\d+):\\s+(error|warning|info|note)(?:\\[([^\\]]+)\\])?:\\s+(.*)$",
+          "file": 1,
+          "line": 2,
+          "column": 3,
+          "severity": 4,
+          "code": 5,
+          "message": 6
+        }
+      }
+    ]
+  }
+}

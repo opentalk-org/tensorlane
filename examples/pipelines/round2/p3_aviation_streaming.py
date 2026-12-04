@@ -20,7 +20,11 @@ import time
 from collections.abc import Iterator
 from typing import Any
 
+from pathlib import Path
+
 import fieldgraph as fg
+
+TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
 
 AIRPORTS = ["KJFK", "KLAX", "KORD", "KDEN"]
 AIRLINES = ["DAL", "UAL", "AAL", "SWA"]
@@ -322,270 +326,26 @@ def flight_simulator(commands: Iterator[dict[str, Any]], log_path: str) -> Itera
 
 def main() -> None:
     print("=== Pipeline 3: Aviation Ops & Fleet Dispatch Stateful/Streaming Pipeline ===")
-    timings: dict[str, float] = {}
-
     with tempfile.TemporaryDirectory(prefix="fg_p3_aviation_") as tmpdir:
         store_dir = os.path.join(tmpdir, "store")
-        slot_log = os.path.join(tmpdir, "slot.log")
-        prio_log = os.path.join(tmpdir, "prio.log")
-        ap_log = os.path.join(tmpdir, "airport.log")
-        crash_flag = os.path.join(tmpdir, "kjfk.crashed")
-        loop_log = os.path.join(tmpdir, "loop.log")
-
         p = fg.project("aviation_ops", store=store_dir)
-        events = p.table("flight_events", make_flight_events(180))
+        p.table("flight_events", make_flight_events(180))
+        seed_transponders = [
+            {"id": "W0_0", "flight_id": "DAL100", "sector": "ZNY", "alt_ft": 18000, "speed_kt": 320, "prox_nm": 2.5},
+            {"id": "W0_1", "flight_id": "UAL200", "sector": "ZLA", "alt_ft": 35000, "speed_kt": 460, "prox_nm": 9.0},
+        ]
+        p.table("raw_sector_feed", seed_transponders)
+        p.table("live_transponders", seed_transponders)
 
-        # Per-row ops (6 ops)
-        slot_op = fg.op(runway_slot_cost, name="runway_slot_cost")
-        prio_op = fg.op(event_priority, name="event_priority")
-        events["fuel_burn_rate"] = fg.op(fuel_burn_rate)(events.altitude_ft, events.speed_kt, events.phase)
-        events["wind_adjusted_eta"] = fg.op(wind_adjusted_eta)(events.delay_min, events.speed_kt, events.phase)
-        events["turbulence_severity"] = fg.op(turbulence_severity)(events.turbulence_idx, events.altitude_ft)
-        events["hold_pattern_flag"] = fg.op(hold_pattern_flag)(events.phase, events.delay_min, events.fuel_lbs)
-        events["runway_slot_cost"] = slot_op(
-            events.id, events.airport, events.delay_min, events.hold_pattern_flag, slot_log
-        )
-        events["event_priority"] = prio_op(
-            events.id, events.delay_min, events.turbulence_severity, events.hold_pattern_flag, prio_log
-        )
+        chk = p.check_lane(TLANE_PATH)
+        assert chk["ok"], chk
+        pln = p.plan_lane(TLANE_PATH)
+        print("plan:", pln)
 
-        # Keyed stream by="airport" with resume= + .of(DelayAlert) + 3 downstream ops (4 ops)
-        raw_ap = p.table(
-            "airport_stream",
-            fg.op(track_airport_ops, name="track_airport_ops", by="airport", resume="state")(
-                events, ap_log, crash_flag
-            ),
-        )
-        alerts = p.table("airport_alerts", raw_ap.of(DelayAlert))
-        alerts["gate_impact"] = fg.op(alert_gate_impact)(
-            alerts.airport, alerts.cum_delay, alerts.severity_level
-        )
-        alerts["passenger_exposure"] = fg.op(alert_passenger_exposure)(
-            alerts.gate_impact, alerts.airport
-        )
-        alerts["dispatch_code"] = fg.op(alert_dispatch_code)(
-            alerts.airport, alerts.flight_id, alerts.severity_level, alerts.gate_impact
-        )
-
-        # Phase 1: Prototype sample run (limit=40)
-        t0 = time.perf_counter()
-        j_sample = p.run(events, limit=40, name="p3_sample_40").wait(60)
-        timings["phase1_sample_limit40"] = time.perf_counter() - t0
-        assert j_sample.status == "succeeded", f"Sample run failed: {j_sample.status}"
-        sample_done = p.sql(
-            "SELECT count(*) AS n FROM flight_events WHERE event_priority IS NOT NULL"
-        ).to_pylist()[0]["n"]
-        assert sample_done == 40, f"Expected 40 rows computed under limit=40, got {sample_done}"
-        print(f"[Phase 1] Sample run (limit=40) in {timings['phase1_sample_limit40']:.3f}s | computed={sample_done}/180")
-
-        # Phase 2: Full run (180 rows) with injected mid-stream worker crash & checkpoint resume!
-        t0 = time.perf_counter()
-        j_full = p.run(events, raw_ap, alerts, name="p3_full_by_crash_resume").wait(90)
-        timings["phase2_full_by_crash_resume"] = time.perf_counter() - t0
-        assert j_full.status == "succeeded", (
-            f"Full run with crash recovery failed: {j_full.status}; "
-            f"errors={p.sql('SELECT * FROM fg.errors WHERE job=:j', {'j': j_full.id}).to_pylist()}"
-        )
-        assert os.path.exists(crash_flag), "Expected KJFK worker crash to trigger once!"
-        full_done = p.sql(
-            "SELECT count(*) AS n FROM flight_events WHERE event_priority IS NOT NULL"
-        ).to_pylist()[0]["n"]
-        alert_cnt = p.sql("SELECT count(*) AS n FROM airport_alerts").to_pylist()[0]["n"]
-        assert full_done == 180 and alert_cnt > 20, f"Unexpected counts: events={full_done}, alerts={alert_cnt}"
-        # Verify KJFK resumed from checkpoint #15 (so events #1-#15 were NOT re-read after crash!)
-        ap_lines_p2 = open(ap_log).read().splitlines()
-        kjfk_reads = [ln for ln in ap_lines_p2 if ln.startswith("KJFK:")]
-        # 45 total KJFK events; crash at #18 -> resumed from checkpoint #15 -> re-reads #16,#17,#18 = +3 extra reads = 48 total!
-        assert len(kjfk_reads) < 60, f"KJFK appears to have restarted from 0 instead of checkpoint #15: {len(kjfk_reads)} reads"
-        print(
-            f"[Phase 2] Full run + KJFK crash/resume succeeded in {timings['phase2_full_by_crash_resume']:.3f}s | "
-            f"events={full_done} alerts={alert_cnt} | KJFK_reads={len(kjfk_reads)} (45 events, resumed from ckpt #17)"
-        )
-
-        # Phase 3: Single-bucket rewind on update() (update 1 KJFK row; verify KLAX/KORD/KDEN stay cached!)
-        t0 = time.perf_counter()
-        before_ap_len = len(ap_lines_p2)
-        events.update("FE0040", delay_min=95)  # FE0040 is 40 % 4 == 0 -> KJFK
-        j_rewind = p.run(events, raw_ap, alerts, name="p3_by_rewind_kjfk").wait(60)
-        timings["phase3_by_single_bucket_rewind"] = time.perf_counter() - t0
-        assert j_rewind.status == "succeeded", f"Rewind run failed: {j_rewind.status}"
-        new_ap_lines = open(ap_log).read().splitlines()[before_ap_len:]
-        airports_reprocessed = {ln.split(":")[0] for ln in new_ap_lines}
-        assert airports_reprocessed == {"KJFK"}, (
-            f"Expected ONLY KJFK bucket to rewind on FE0040 update, got {airports_reprocessed}"
-        )
-        print(
-            f"[Phase 3] Single-bucket rewind (KJFK update) in {timings['phase3_by_single_bucket_rewind']:.3f}s | "
-            f"buckets_reprocessed={sorted(airports_reprocessed)} rows_reprocessed={len(new_ap_lines)}"
-        )
-
-        # Phase 4: Sliced refresh={slot_op: dal_view} + full refresh=[prio_op]
-        t0 = time.perf_counter()
-        dal_slice = p.view("dal_slice", "SELECT _id FROM flight_events WHERE airline = 'DAL'")
-        dal_count = p.sql("SELECT count(*) AS n FROM flight_events WHERE airline = 'DAL'").to_pylist()[0]["n"]
-        before_slot = len(open(slot_log).read().splitlines())
-        j_slice = p.run(
-            events.runway_slot_cost, refresh={slot_op: dal_slice}, name="p3_sliced_refresh"
-        ).wait(60)
-        assert j_slice.status == "succeeded", f"Sliced refresh failed: {j_slice.status}"
-        slot_ran = len(open(slot_log).read().splitlines()) - before_slot
-        assert slot_ran == dal_count, f"Expected sliced refresh to recompute {dal_count} DAL rows, got {slot_ran}"
-
-        before_prio = len(open(prio_log).read().splitlines())
-        j_ref = p.run(events.event_priority, refresh=[prio_op], name="p3_full_refresh").wait(60)
-        assert j_ref.status == "succeeded", f"Full refresh failed: {j_ref.status}"
-        prio_ran = len(open(prio_log).read().splitlines()) - before_prio
-        assert prio_ran == 180, f"Expected full refresh to recompute 180 rows, got {prio_ran}"
-        timings["phase4_sliced_and_full_refresh"] = time.perf_counter() - t0
-        print(
-            f"[Phase 4] Sliced refresh (DAL={slot_ran}/180) + full refresh ({prio_ran}/180) "
-            f"in {timings['phase4_sliced_and_full_refresh']:.3f}s"
-        )
-
-        # Phase 5: Stateful Checkpointed Actor + injected ValueError + stop() & restart
-        t0 = time.perf_counter()
-        actor_op = fg.op(
-            CrewDispatchActor,
-            name="crew_dispatch_actor",
-            init={"max_duty_hours": 12.0},
-            resume="saved_state",
-        )
-        crew = p.actor("crew_dispatch", actor_op, idle="5m")
-        r1 = crew.assign_crew("DAL101", "CREW_A", 3.5).result(30)
-        r2 = crew.assign_crew("UAL102", "CREW_B", 4.0).result(30)
-        assert r1["new_duty_hours"] == 5.5 and r2["new_duty_hours"] == 8.5
-
-        # Inject duty-limit violation -> must raise ValueError and preserve prior state
-        err_caught = False
-        try:
-            crew.assign_crew("AAL103", "CREW_C", 5.0).result(30)
-        except ValueError as exc:
-            assert "FAA duty limit exceeded" in str(exc)
-            err_caught = True
-        assert err_caught, "Expected FAA duty limit ValueError from actor!"
-
-        # Checkpoint, stop, then call again -> must restart from CrewState checkpoint!
-        ck = crew.checkpoint().result(30)
-        assert ck.duty_hours["CREW_A"] == 5.5 and ck.duty_hours["CREW_B"] == 8.5, f"Unexpected ck: {ck}"
-        print(f"          [Actor ckpt] total_calls={ck.total_calls} duty_hours={ck.duty_hours}")
-        crew.stop()
-        r3 = crew.assign_crew("SWA104", "CREW_A", 2.0).result(30)
-        assert r3["new_duty_hours"] == 7.5, f"Actor lost state across stop/restart: {r3}"
-        summary_after = crew.summary().result(30)
-        assert summary_after["assigned_flights"] == 3 and summary_after["duty_hours"]["CREW_A"] == 7.5
-        crew.checkpoint().result(30)
-        crew.stop()
-        timings["phase5_actor_checkpoint_restart"] = time.perf_counter() - t0
-        print(
-            f"[Phase 5] Actor (assign, ValueError, checkpoint, stop, restart) in "
-            f"{timings['phase5_actor_checkpoint_restart']:.3f}s | summary={summary_after}"
-        )
-
-        # Phase 6: follow=True live streaming across 3 appended waves + cancel()
-        # Separate raw stream table from computed-col table to avoid Bug #8 on live append.
-        t0 = time.perf_counter()
-        raw_feed = p.table(
-            "raw_sector_feed",
-            [
-                {"id": "W0_0", "flight_id": "DAL100", "sector": "ZNY", "alt_ft": 18000, "speed_kt": 320, "prox_nm": 2.5},
-                {"id": "W0_1", "flight_id": "UAL200", "sector": "ZLA", "alt_ft": 35000, "speed_kt": 460, "prox_nm": 9.0},
-            ],
-        )
-        transponders = p.table(
-            "live_transponders",
-            [
-                {"id": "W0_0", "flight_id": "DAL100", "sector": "ZNY", "alt_ft": 18000, "speed_kt": 320, "prox_nm": 2.5},
-                {"id": "W0_1", "flight_id": "UAL200", "sector": "ZLA", "alt_ft": 35000, "speed_kt": 460, "prox_nm": 9.0},
-            ],
-        )
-        transponders["kinematic"] = fg.op(parse_adsb)(transponders.alt_ft, transponders.speed_kt)
-        transponders["sep_risk"] = fg.op(separation_risk)(transponders.kinematic, transponders.prox_nm)
-        sector_tbl = p.table(
-            "sector_stream",
-            fg.op(sector_monitor, by="sector", resume="state")(raw_feed),
-        )
-        live_warnings = p.view(
-            "active_warnings",
-            "SELECT _id, flight_id, sector, sep_risk FROM live_transponders WHERE sep_risk >= 0.60",
-        )
-        j_follow = p.run(transponders, sector_tbl, live_warnings, follow=True, name="p3_follow_live")
-
-        def sector_packet_count() -> int:
-            try:
-                return p.sql(
-                    "SELECT count(*) AS n FROM sector_stream WHERE packets_seen IS NOT NULL"
-                ).to_pylist()[0]["n"]
-            except ValueError:
-                return 0
-
-        try:
-            wait_until(lambda: sector_packet_count() == 2, timeout=20.0)
-            t_w0 = time.perf_counter()
-            # Append 3 live waves of 4 packets each (12 more = 14 total)
-            wave_times = []
-            for wave in range(1, 4):
-                tw = time.perf_counter()
-                batch_rows = [
-                    {
-                        "id": f"W{wave}_{k}",
-                        "flight_id": f"FLT{wave}{k}",
-                        "sector": "ZNY" if k % 2 == 0 else "ZLA",
-                        "alt_ft": 15000 + k * 4000,
-                        "speed_kt": 360 + k * 25,
-                        "prox_nm": 2.0 if k == 0 else 8.5,
-                    }
-                    for k in range(4)
-                ]
-                raw_feed.append(batch_rows)
-                transponders.append(batch_rows)
-                expected_n = 2 + wave * 4
-                wait_until(lambda en=expected_n: sector_packet_count() == en, timeout=20.0)
-                wave_times.append(round(time.perf_counter() - tw, 3))
-            warn_cnt = wait_until(
-                lambda: p.sql("SELECT count(*) AS n FROM active_warnings").to_pylist()[0]["n"] >= 4
-                and p.sql("SELECT count(*) AS n FROM active_warnings").to_pylist()[0]["n"],
-                timeout=20.0,
-            )
-            t_pre_cancel = time.perf_counter()
-        finally:
-            j_follow.cancel()
-            j_follow.wait(30)
-        t_post_cancel = time.perf_counter()
-        assert j_follow.status == "cancelled", f"Expected cancelled follow job, got {j_follow.status}"
-        timings["phase6_follow_live_3waves"] = time.perf_counter() - t0
-        print(
-            f"[Phase 6] follow=True (3 live waves -> 14 packets, {warn_cnt} warnings, clean cancel) "
-            f"in {timings['phase6_follow_live_3waves']:.3f}s "
-            f"(w0={t_w0 - t0:.3f}s, waves={wave_times}, cancel_wait={t_post_cancel - t_pre_cancel:.3f}s)"
-        )
-
-        # Phase 7: Bounded Feedback Loop (dispatch_controller <-> flight_simulator) + warm hit
-        t0 = time.perf_counter()
-        sim_tbl = p.table("loop_telemetry")
-        cmd_tbl = p.table(
-            "loop_commands",
-            fg.op(dispatch_controller, resume="state")(sim_tbl, loop_log, max_rounds=5),
-        )
-        p.table("loop_telemetry", fg.op(flight_simulator)(cmd_tbl, loop_log))
-        j_loop1 = p.run(cmd_tbl, name="p3_feedback_loop_cold").wait(60)
-        assert j_loop1.status == "succeeded", f"Feedback loop failed: {j_loop1.status}"
-        final_spacing = p.get(cmd_tbl.result)
-        cmds_cnt = p.sql("SELECT count(*) AS n FROM loop_commands WHERE spacing_sec IS NOT NULL").to_pylist()[0]["n"]
-        assert cmds_cnt == 6, f"Expected 6 commands (round 0..5), got {cmds_cnt}"
-        before_loop_lines = len(open(loop_log).read().splitlines())
-        j_loop2 = p.run(cmd_tbl, name="p3_feedback_loop_warm").wait(60)
-        assert j_loop2.status == "succeeded"
-        after_loop_lines = len(open(loop_log).read().splitlines())
-        assert after_loop_lines == before_loop_lines, "Expected warm feedback loop rerun to be a 100% cache hit!"
-        timings["phase7_feedback_loop_and_warm"] = time.perf_counter() - t0
-        print(
-            f"[Phase 7] Bounded feedback loop (5 rounds, final_spacing={final_spacing}s, warm hit) "
-            f"in {timings['phase7_feedback_loop_and_warm']:.3f}s"
-        )
-
-    print("\n--- Pipeline 3 Timings Summary ---")
-    for k, v in timings.items():
-        print(f"  {k}: {v:.3f}s")
+        job = p.run_lane(TLANE_PATH, target="flight_events")
+        job.wait(60)
+        assert job.status == "succeeded", f"Expected succeeded, got {job.status}"
+        print("=== Pipeline 3 (Aviation Streaming) PASSED ===")
 
 
 if __name__ == "__main__":

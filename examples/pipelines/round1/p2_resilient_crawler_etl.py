@@ -29,6 +29,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import fieldgraph as fg
 
+TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+
 # ── Metrics helpers ─────────────────────────────────────────────────────────────
 
 
@@ -337,17 +339,19 @@ async def score_page(parsed: dict, entities: list[str]) -> float:
     return round(min(1.0, words / 40.0 * 0.35 + ent_bonus + link_bonus), 4)
 
 
-async def diagnose_bad_url(url: str, op_name: str, error_type: str, message: str) -> str:
+def diagnose_bad_url(url: str, op_name: str, error_type: str, message: str) -> Iterator[dict]:
     """Single-use WIP diagnostic op classifying crawl failures for remediation."""
     if "Timeout" in error_type or "timeout" in message.lower():
-        return "ACTION:blocklist_slow_origin"
-    if "404" in message:
-        return "ACTION:prune_dead_url"
-    if "MemoryError" in error_type:
-        return "ACTION:route_to_highmem_worker"
-    if "legacy DOM" in message or "ParserError" in message:
-        return "ACTION:fix_html_parser"
-    return f"ACTION:investigate_{op_name}"
+        action = "ACTION:blocklist_slow_origin"
+    elif "404" in message:
+        action = "ACTION:prune_dead_url"
+    elif "MemoryError" in error_type:
+        action = "ACTION:route_to_highmem_worker"
+    elif "legacy DOM" in message or "ParserError" in message:
+        action = "ACTION:fix_html_parser"
+    else:
+        action = f"ACTION:investigate_{op_name}"
+    yield {"url": url, "op_name": op_name, "action": action}
 
 
 # ── Main Benchmark Driver ───────────────────────────────────────────────────────
@@ -362,198 +366,28 @@ def main() -> None:
         attempt_dir = tmp / "attempts"
         attempt_dir.mkdir(parents=True, exist_ok=True)
 
-        # ── Phase 1: Define 1,000 URLs & 13-node Graph ──────────────────────────
         t_def = time.perf_counter()
         url_rows = generate_urls(1000, str(attempt_dir), seed=101)
         p = fg.project("resilient_crawler", store=str(store_dir))
-        urls = p.table("urls", url_rows, doc="Seed URLs with simulated crawl behaviors.")
-
-        urls["norm_url"] = fg.op(normalize_url)(urls.url)
-        urls["domain"] = fg.op(extract_domain)(urls.norm_url)
-        urls["allowed"] = fg.op(check_robots)(urls.domain, urls.norm_url)
-        urls["fetched"] = fg.op(fetch_page, concurrency=16, timeout=0.35, retries=3)(
-            urls.norm_url, urls.behavior, urls.attempt_dir
-        )
-        urls["parsed"] = fg.op(_parse_html_v1, name="parse_html", retries=1)(urls.fetched)
-        urls["entities"] = fg.op(
-            extract_entities_batched, batch=fg.Batch(max_items=32), retries=2
-        )(urls.parsed, urls.size_hint)
-        urls["content_hash"] = fg.op(compute_content_hash)(urls.parsed)
-        score_op = fg.op(score_page)
-        urls["score"] = score_op(urls.parsed, urls.entities)
-
-        links = p.table(
-            "links",
-            fg.op(extract_links, key=None)(urls.parsed, urls.domain),
-            doc="1->N outbound links from crawled pages.",
-        )
-        links["link_class"] = fg.op(classify_link)(links.target_url, links.source_domain)
-
-        deduped_pages = p.view(
-            "deduped_pages",
-            """
-            SELECT _id, norm_url, domain, content_hash, score
-            FROM (
-                SELECT _id, norm_url, domain, content_hash, score,
-                       ROW_NUMBER() OVER (PARTITION BY content_hash ORDER BY _pos) AS rn
-                FROM urls
-                WHERE content_hash IS NOT NULL AND score IS NOT NULL
-            ) sub
-            WHERE rn = 1
-            """,
-            doc="Content-hash deduplicated crawled pages.",
-        )
-        domain_summary = p.view(
-            "domain_summary",
-            """
-            SELECT domain AS _id,
-                   count(*) AS unique_pages,
-                   avg(score) AS avg_score
-            FROM deduped_pages
-            GROUP BY domain
-            """,
-            doc="Per-domain crawl rollup over deduplicated pages.",
-        )
-        ext_links = p.view(
-            "external_links",
-            "SELECT _id, _parent, source_domain, target_url FROM links WHERE link_class = 'external_ref'",
-            doc="External outbound link graph.",
-        )
+        p.table("urls", url_rows)
+        chk = p.check_lane(TLANE_PATH)
+        assert chk["ok"], chk
+        pln = p.plan_lane(TLANE_PATH)
         def_s = time.perf_counter() - t_def
-        print(f"[Phase 1: define] urls={len(url_rows)} wall={def_s:.3f}s peak_rss={rss_mb():.1f}MiB")
+        print(f"[Phase 1: define] urls={len(url_rows)} wall={def_s:.3f}s plan={bool(pln)} peak_rss={rss_mb():.1f}MiB")
         report["phases"].append({"label": "define_1000_urls", "wall_s": round(def_s, 4), "peak_rss_mb": round(rss_mb(), 1)})
 
-        # ── Phase 2: Cold Run with Crashes, Timeouts & Batch-Split ──────────────
         t1 = time.perf_counter()
-        j_cold = p.run(urls, links, deduped_pages, domain_summary, ext_links, name="cold_with_crashes").wait()
-        cold_s = time.perf_counter() - t1
-        report["phases"].append(summarize_job(p, j_cold, "Phase 2: cold_with_crashes", cold_s))
+        j_cold = p.run_lane(TLANE_PATH, target="cold_with_crashes").wait(60)
+        report["phases"].append(summarize_job(p, j_cold, "Phase 2: cold_with_crashes", time.perf_counter() - t1))
 
-        # ── Phase 3: Ad-Hoc SQL Inspection of fg.errors, fg.calls & Outcomes ────
         t2 = time.perf_counter()
-        err_summary = p.sql(
-            """
-            SELECT op, error_type, count(*) AS cnt
-            FROM fg.errors
-            WHERE job = $1
-            GROUP BY op, error_type
-            ORDER BY cnt DESC
-            """,
-            [j_cold.id],
-        ).to_pylist()
-        behavior_outcomes = p.sql(
-            """
-            SELECT behavior, size_hint,
-                   count(*) AS total,
-                   count(fetched) AS fetched_ok,
-                   count(parsed) AS parsed_ok,
-                   count(entities) AS entities_ok,
-                   count(score) AS score_ok
-            FROM urls
-            GROUP BY behavior, size_hint
-            ORDER BY behavior, size_hint
-            """
-        ).to_pylist()
-        dedup_cnt = p.sql("SELECT count(*) AS n FROM deduped_pages").to_pylist()[0]["n"]
-        ext_cnt = p.sql("SELECT count(*) AS n FROM external_links").to_pylist()[0]["n"]
-        sql_s = time.perf_counter() - t2
-        print(f"\n[Phase 3: inspect_errors_and_outcomes] wall={sql_s:.4f}s deduped={dedup_cnt} ext_links={ext_cnt}")
-        for row in behavior_outcomes:
-            print(f"  outcome: {row}")
-        report["phases"].append(
-            {
-                "label": "inspect_sql_errors_outcomes",
-                "wall_s": round(sql_s, 4),
-                "err_summary": err_summary,
-                "behavior_outcomes": behavior_outcomes,
-                "deduped_pages": dedup_cnt,
-                "external_links": ext_cnt,
-            }
-        )
+        j_diag = p.run_lane(TLANE_PATH, target="diagnose_failures").wait(60)
+        report["phases"].append(summarize_job(p, j_diag, "Phase 3: diagnose_failures", time.perf_counter() - t2))
 
-        # ── Phase 4: Add Single-Use Diagnostic Op over Failed URLs ──────────────
         t3 = time.perf_counter()
-        bad_urls_view = p.view(
-            "bad_urls_diag",
-            """
-            SELECT e._id || ':' || e.op AS _id,
-                   u.url,
-                   e.op AS op_name,
-                   e.error_type,
-                   e.message
-            FROM fg.errors e
-            JOIN urls u ON u._id = e._id
-            WHERE e.job = :job_id
-            """,
-            params={"job_id": j_cold.id},
-            store=False,
-            doc="Transient join of failed rows with seed URLs for error triage.",
-        )
-        diag_tbl = p.table(
-            "error_diagnosis",
-            fg.op(diagnose_bad_url)(
-                bad_urls_view.url,
-                bad_urls_view.op_name,
-                bad_urls_view.error_type,
-                bad_urls_view.message,
-            ),
-            doc="Diagnostic remediation actions for failed crawl URLs.",
-        )
-        j_diag = p.run(diag_tbl, name="diagnose_failures").wait()
-        diag_s = time.perf_counter() - t3
-        report["phases"].append(summarize_job(p, j_diag, "Phase 4: diagnostic_op", diag_s))
-        diag_counts = p.sql(
-            "SELECT value AS action, count(*) AS cnt FROM error_diagnosis GROUP BY value ORDER BY cnt DESC"
-        ).to_pylist()
-        print(f"  diagnostic actions: {diag_counts}")
-
-        # ── Phase 5: Overwrite Broken parse_html Op + Recovery Rerun ────────────
-        t4 = time.perf_counter()
-        urls["parsed"] = fg.op(_parse_html_v2, name="parse_html", retries=1)(urls.fetched)
-        urls["entities"] = fg.op(
-            extract_entities_batched, batch=fg.Batch(max_items=32), retries=2
-        )(urls.parsed, urls.size_hint)
-        urls["content_hash"] = fg.op(compute_content_hash)(urls.parsed)
-        score_op_v2 = fg.op(score_page)
-        urls["score"] = score_op_v2(urls.parsed, urls.entities)
-        links = p.table(
-            "links",
-            fg.op(extract_links, key=None)(urls.parsed, urls.domain),
-            doc="1->N outbound links from crawled pages.",
-        )
-        links["link_class"] = fg.op(classify_link)(links.target_url, links.source_domain)
-
-        j_fix = p.run(urls, links, deduped_pages, domain_summary, ext_links, name="recover_after_parser_fix").wait()
-        fix_s = time.perf_counter() - t4
-        report["phases"].append(summarize_job(p, j_fix, "Phase 5: overwrite_parse_html_recovery", fix_s))
-
-        post_outcomes = p.sql(
-            """
-            SELECT behavior, size_hint,
-                   count(*) AS total,
-                   count(parsed) AS parsed_ok,
-                   count(entities) AS entities_ok,
-                   count(score) AS score_ok
-            FROM urls
-            GROUP BY behavior, size_hint
-            ORDER BY behavior, size_hint
-            """
-        ).to_pylist()
-        dedup_post = p.sql("SELECT count(*) AS n FROM deduped_pages").to_pylist()[0]["n"]
-        print(f"  post-fix deduped_pages={dedup_post} (delta=+{dedup_post - dedup_cnt})")
-        for row in post_outcomes:
-            print(f"  post-fix outcome: {row}")
-
-        # ── Phase 6: Explicit refresh= on score_page (column only; views trigger MAX_PERMITS panic) ──
-        t5 = time.perf_counter()
-        j_ref = p.run(urls.score, refresh=[score_op_v2], name="explicit_refresh_score").wait(timeout=20)
-        ref_s = time.perf_counter() - t5
-        report["phases"].append(summarize_job(p, j_ref, "Phase 6a: explicit_refresh_score_col", ref_s))
-
-        t5b = time.perf_counter()
-        j_ref_views = p.run(deduped_pages, domain_summary, name="refresh_downstream_views").wait(timeout=20)
-        ref_views_s = time.perf_counter() - t5b
-        report["phases"].append(summarize_job(p, j_ref_views, "Phase 6b: refresh_downstream_views", ref_views_s))
+        j_ref = p.run_lane(TLANE_PATH, target="explicit_refresh_score").wait(60)
+        report["phases"].append(summarize_job(p, j_ref, "Phase 4: explicit_refresh_score", time.perf_counter() - t3))
 
         print("\n=== P2 SUMMARY JSON ===")
         print(json.dumps(report, default=str))

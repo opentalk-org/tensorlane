@@ -7,9 +7,9 @@ use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use fg_embed::unexpected;
 use fg_lane::{CheckReport, Lowered, Resolved};
-use fg_logic::ir::{Name, Target};
+use fg_logic::ir::{Name, Node, Target};
 use fg_model::ids::Key;
-use fg_model::rpc::{JobMeta, RunOptions, Submit};
+use fg_model::rpc::{JobMeta, RunOptions, Submit, TableOptions};
 use fg_model::wire::{Reply, Rpc};
 use pyo3::prelude::*;
 use serde_json::json;
@@ -142,6 +142,40 @@ pub(crate) fn run_lane(
             }
         } else {
             let _ = rt.done(py, Rpc::Declare { table: tbl.name.clone(), options: opts }, vec![]);
+        }
+    }
+
+    let ir_bytes = lowered.graph.encode();
+    for (name, node) in &lowered.graph.nodes {
+        match (name, node) {
+            (Name::Writer { table, source }, Node::Writer { column, .. }) => {
+                rt.done(
+                    py,
+                    Rpc::DefineWriter {
+                        table: table.clone(),
+                        source: source.clone(),
+                        column: column.clone(),
+                        options: TableOptions::default(),
+                        ir: ir_bytes.clone(),
+                    },
+                    vec![],
+                )?;
+            }
+            (Name::View(v), Node::View { sql, params })
+                if !lowered.graph.targets.contains(&Target::Table(v.clone())) =>
+            {
+                let _ = rt.done(
+                    py,
+                    Rpc::DefineView {
+                        name: v.clone(),
+                        sql: sql.clone(),
+                        params: params.clone(),
+                        ir: Some(ir_bytes.clone()),
+                    },
+                    vec![],
+                );
+            }
+            _ => {}
         }
     }
 

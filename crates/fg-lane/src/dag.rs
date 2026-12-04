@@ -212,3 +212,153 @@ fn topo_sort(deps: &BTreeMap<String, BTreeSet<String>>) -> Result<Vec<String>, E
     }
     Ok(order)
 }
+
+pub(crate) fn is_ident(s: &str) -> bool {
+    let mut cs = s.chars();
+    cs.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub(crate) fn brace_delta(c: char) -> i32 {
+    i32::from(matches!(c, '(' | '[' | '{')) - i32::from(matches!(c, ')' | ']' | '}'))
+}
+
+pub(crate) fn find_top(s: &str, target: char, init: i32) -> Option<usize> {
+    let mut d = init;
+    s.char_indices().find_map(|(i, ch)| {
+        let hit = ch == target && d == 0;
+        d += brace_delta(ch);
+        (hit || (ch == target && init > 0 && d == 0)).then_some(i)
+    })
+}
+
+pub(crate) fn split_top(s: &str, sep: char) -> Vec<&str> {
+    let (mut out, mut rest) = (Vec::new(), s);
+    while let Some(k) = find_top(rest, sep, 0) {
+        out.push(&rest[..k]);
+        rest = &rest[k + sep.len_utf8()..];
+    }
+    out.push(rest);
+    out
+}
+
+pub(crate) fn strip_py_line(line: &str, drop_str: bool) -> String {
+    let (mut out, mut q, mut esc) = (String::with_capacity(line.len()), 0u8, false);
+    for b in line.bytes() {
+        if q == 0 && b == b'#' {
+            break;
+        }
+        if q == 0 && matches!(b, b'\'' | b'"') {
+            q = b;
+            out.push(if drop_str { ' ' } else { b as char });
+        } else if q != 0 {
+            if !drop_str {
+                out.push(b as char);
+            }
+            (q, esc) = match (esc, b) {
+                (true, _) => (q, false),
+                (false, b'\\') => (q, true),
+                (false, c) if c == q => (0, false),
+                _ => (q, false),
+            };
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+pub(crate) fn const_param(val: &serde_json::Value) -> fg_logic::ir::Param {
+    use arrow_array::{
+        ArrayRef, BooleanArray, Float64Array, Int64Array, NullArray, RecordBatch, StringArray, UInt64Array,
+    };
+    use arrow_schema::{Field, Schema};
+    use fg_model::ids::{Domain, Key};
+    use serde_json::Value as J;
+    use std::sync::Arc;
+    let nested = matches!(val, J::Array(_) | J::Object(_)).then(|| {
+        let line = format!("{{\"value\":{}}}\n", serde_json::to_string(val).ok()?);
+        let (sc, _) =
+            arrow_json::reader::infer_json_schema_from_seekable(std::io::Cursor::new(line.as_bytes()), None)
+                .ok()?;
+        let mut r =
+            arrow_json::ReaderBuilder::new(Arc::new(sc)).build(std::io::Cursor::new(line.as_bytes())).ok()?;
+        r.next()?.ok().filter(|b| b.num_rows() == 1 && b.num_columns() == 1)
+    });
+    let batch = nested.flatten().unwrap_or_else(|| {
+        let col: ArrayRef = match val {
+            J::Bool(b) => Arc::new(BooleanArray::from(vec![*b])),
+            J::Number(n) if n.is_i64() => Arc::new(Int64Array::from(vec![n.as_i64().unwrap()])),
+            J::Number(n) if n.is_u64() => Arc::new(UInt64Array::from(vec![n.as_u64().unwrap()])),
+            J::Number(n) => Arc::new(Float64Array::from(vec![n.as_f64().unwrap_or(0.0)])),
+            J::String(s) => Arc::new(StringArray::from(vec![s.as_str()])),
+            _ => Arc::new(NullArray::new(1)),
+        };
+        let f = Field::new("value", col.data_type().clone(), true);
+        RecordBatch::try_new(Arc::new(Schema::new(vec![f])), vec![col]).expect("const batch")
+    });
+    let mut buf = Vec::new();
+    let mut w = arrow_ipc::writer::StreamWriter::try_new(&mut buf, &batch.schema()).expect("ipc header");
+    w.write(&batch).expect("ipc write");
+    w.finish().expect("ipc finish");
+    let value: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+    fg_logic::ir::Param::Constant { hash: Key::derive(Domain::Cell, &[b"const", &buf]), value }
+}
+
+pub(crate) fn resolve_entry_source(base_dir: &std::path::Path, source: &str) -> String {
+    if source.ends_with(".py") || source.contains('/') || source.contains('\\') {
+        let p = std::path::Path::new(source);
+        let full = if p.is_absolute() { p.to_path_buf() } else { base_dir.join(p) };
+        return std::fs::canonicalize(&full).unwrap_or(full).to_string_lossy().into_owned();
+    }
+    source.to_owned()
+}
+
+pub(crate) fn root_ident(mut cur: &Expr) -> Option<&str> {
+    while let Expr::Field { base, .. } = cur {
+        cur = base.as_ref();
+    }
+    if let Expr::Ident(r, _) = cur { Some(r.as_str()) } else { None }
+}
+
+pub(crate) fn field_chain<'a>(base: &'a Expr, field: &'a str) -> (Option<&'a str>, Vec<String>) {
+    let (mut chain, mut cur) = (vec![field.to_string()], base);
+    while let Expr::Field { base: b, field: f, .. } = cur {
+        chain.push(f.clone());
+        cur = b.as_ref();
+    }
+    chain.reverse();
+    let root = if let Expr::Ident(r, _) = cur { Some(r.as_str()) } else { None };
+    (root, chain)
+}
+
+pub(crate) fn stream_param(target: &Expr, resolve: impl Fn(&str) -> String) -> fg_logic::ir::Param {
+    use crate::plan::expr_path;
+    let (t, col) = match target {
+        Expr::Field { base, field, .. } => {
+            (resolve(&expr_path(base).unwrap_or_default()), Some(field.clone()))
+        }
+        Expr::VersionAt { base, tag, .. } => (format!("{}@{tag}", expr_path(base).unwrap_or_default()), None),
+        other => (resolve(&expr_path(other).unwrap_or_default()), None),
+    };
+    fg_logic::ir::Param::Stream { table: t, column: col, fields: vec![] }
+}
+
+pub(crate) fn whole_row_param(
+    table: &str,
+    defined: Option<&BTreeSet<String>>,
+    schema_cols: impl Iterator<Item = String>,
+    eph_col: &HashMap<(String, String), String>,
+) -> fg_logic::ir::Param {
+    let cols: Vec<String> = defined
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_else(|| schema_cols.filter(|c| !c.starts_with('_')).collect());
+    fg_logic::ir::Param::Map(
+        cols.into_iter()
+            .map(|c| {
+                let col = eph_col.get(&(table.to_string(), c.clone())).cloned().unwrap_or_else(|| c.clone());
+                (c, fg_logic::ir::Param::Column { column: col, fields: vec![] })
+            })
+            .collect(),
+    )
+}

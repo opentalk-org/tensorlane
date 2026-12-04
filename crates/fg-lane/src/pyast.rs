@@ -1,6 +1,6 @@
 //! Pure-Rust Python AST/signature inspector and `github:` repository resolver.
 
-use crate::plan::{brace_delta, find_top, is_ident, split_top, strip_py_line};
+use crate::dag::{brace_delta, find_top, is_ident, split_top, strip_py_line};
 use fg_logic::keys;
 use fg_model::ids::Key;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
