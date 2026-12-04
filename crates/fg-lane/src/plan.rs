@@ -335,6 +335,12 @@ fn check_expr_sql(expr: &Expr, strict: bool, diags: &mut Vec<crate::check::Diag>
                     message: "UNNEST/LATERAL is not allowed in strict sql views — emit child rows from a 1->N generator op so every row has a first-class _id and cell cache key".into(),
                 });
             }
+            if strict && let Some(alias) = crate::types::find_single_letter_sql_alias(parts) {
+                diags.push(crate::check::Diag {
+                    span: *span,
+                    message: format!("single-letter SQL table alias '{alias}' is not allowed in strict mode — use a descriptive alias (e.g. seg, feat, rec, label)"),
+                });
+            }
         }
         Expr::TableBlock(tb, _) => {
             for s in &tb.sources {

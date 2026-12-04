@@ -338,3 +338,25 @@ fn infer_expr_ty(e: &Expr) -> &'static str {
         _ => "any",
     }
 }
+
+/// Detect 1-letter SQL table aliases after `FROM ${...}` / `JOIN ${...}` (e.g. `FROM ${t} s`).
+pub(crate) fn find_single_letter_sql_alias(parts: &[crate::ast::SqlPart]) -> Option<String> {
+    use crate::ast::SqlPart;
+    for (idx, part) in parts.iter().enumerate() {
+        let SqlPart::Text(prev) = part else { continue };
+        let Some(SqlPart::Interp(_)) = parts.get(idx + 1) else { continue };
+        let Some(SqlPart::Text(after)) = parts.get(idx + 2) else { continue };
+        let last_kw = prev.split_whitespace().last().unwrap_or("").to_ascii_uppercase();
+        if last_kw != "FROM" && last_kw != "JOIN" {
+            continue;
+        }
+        let mut toks = after.split_whitespace();
+        let first = toks.next().unwrap_or("");
+        let cand = if first.eq_ignore_ascii_case("AS") { toks.next().unwrap_or("") } else { first };
+        let ident = cand.trim_end_matches(|c: char| ",);".contains(c));
+        if ident.len() == 1 && ident.as_bytes()[0].is_ascii_alphabetic() {
+            return Some(ident.to_owned());
+        }
+    }
+    None
+}

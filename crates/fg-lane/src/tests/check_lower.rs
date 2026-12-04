@@ -190,8 +190,8 @@ let videos *= {
 }
 
 let diff_view $= sql`
-    SELECT a.url, b.text FROM ${videos@"v1-baseline"} a
-    JOIN ${videos} b ON a.url = b.url
+    SELECT prev.url, cur.text FROM ${videos@"v1-baseline"} prev
+    JOIN ${videos} cur ON prev.url = cur.url
 `
 
 worker gpu_pool(

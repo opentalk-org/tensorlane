@@ -412,7 +412,13 @@ fn sql_hygiene_forbids_union_and_query_macros_and_strict_unnest() {
     let strict_err = write_and_check("un.tlane", unnest_src, true).unwrap_err();
     assert!(strict_err.iter().any(|d| d.message.contains("UNNEST/LATERAL")), "{strict_err:?}");
 
+    // Single-letter SQL table alias rejected in strict mode, descriptive alias passes.
+    let alias_bad = "let a $= { id: str }\nlet v $= sql`SELECT s.id FROM ${a} s WHERE s.id <> ''`\n";
+    assert!(write_and_check("ab.tlane", alias_bad, false).is_ok());
+    let alias_err = write_and_check("ab.tlane", alias_bad, true).unwrap_err();
+    assert!(alias_err.iter().any(|d| d.message.contains("single-letter SQL table alias 's'")), "{alias_err:?}");
+
     // Scalar SQL helper + WHERE/JOIN + string literal 'UNION' must pass even in strict mode.
-    let ok_src = "fn norm(c) { return sql`lower(trim(${c}))` }\nlet a $= { id: str }\nlet v $= sql`SELECT ${norm(sql`id`)} AS x, 'UNION ALL' AS tag FROM ${a} WHERE id <> ''`\n";
+    let ok_src = "fn norm(c) { return sql`lower(trim(${c}))` }\nlet a $= { id: str }\nlet v $= sql`SELECT ${norm(sql`src.id`)} AS x, 'UNION ALL' AS tag FROM ${a} src WHERE src.id <> ''`\n";
     assert!(write_and_check("ok.tlane", ok_src, true).is_ok());
 }

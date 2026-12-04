@@ -79,11 +79,11 @@ let rl = loop {
 }
 
 let hard_prompts $= sql`
-  SELECT p.id AS _id, p.id, p.prompt, p.expected_keywords, p.difficulty, coalesce(avg(r.reward), 0.0) AS avg_reward
-  FROM ${rl_prompts} p
-  LEFT JOIN ${rollouts} r ON p.id = r.prompt_id
-  GROUP BY p.id, p.prompt, p.expected_keywords, p.difficulty
-  HAVING coalesce(avg(r.reward), 0.0) < 0.85
+  SELECT prompts.id AS _id, prompts.id, prompts.prompt, prompts.expected_keywords, prompts.difficulty, coalesce(avg(rollout.reward), 0.0) AS avg_reward
+  FROM ${rl_prompts} prompts
+  LEFT JOIN ${rollouts} rollout ON prompts.id = rollout.prompt_id
+  GROUP BY prompts.id, prompts.prompt, prompts.expected_keywords, prompts.difficulty
+  HAVING coalesce(avg(rollout.reward), 0.0) < 0.85
 `
 
 // Unified metrics table combining both SFT and GRPO metrics.
