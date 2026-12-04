@@ -1,121 +1,47 @@
 "use strict";
 
 const { layoutDag } = require("./layout");
+const {
+  TLANE_NON_OP_CALLS,
+  buildLineStarts,
+  posToOffset,
+  rangeContains,
+  classifyNodeStatus,
+  parseTuneAndPlace,
+  readColumnExpr,
+  collectBodyDeps,
+  findGroupForItem,
+} = require("./parse_helpers");
 
-const TLANE_NON_OP_CALLS = new Set([
-  "stream",
-  "actor",
-  "loop",
-  "sql",
-  "param",
-  "env",
-  "secret",
-  "remote",
-  "Batch",
-  "python",
-  "from",
-  "let",
-  "fn",
-  "return",
-  "run",
-  "tune",
-  "storage",
-  "worker",
-  "project",
-]);
-
-function buildLineStarts(text) {
-  const starts = [0];
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) === 10) starts.push(i + 1);
-  }
-  return starts;
-}
-
-function posToOffset(lineStarts, pos) {
-  if (!pos) return 0;
-  const line = Math.max(0, Math.min(pos.line || 0, lineStarts.length - 1));
-  return lineStarts[line] + (pos.character || 0);
-}
-
-function rangeContains(outer, inner) {
-  if (!outer || !inner) return false;
-  const os = outer.start;
-  const oe = outer.end;
-  const is = inner.start;
-  const ie = inner.end;
-  const afterStart = is.line > os.line || (is.line === os.line && is.character >= os.character);
-  const beforeEnd = ie.line < oe.line || (ie.line === oe.line && ie.character <= oe.character);
-  return afterStart && beforeEnd;
-}
-
-function classifyNodeStatus(nodeName, columns, planState) {
-  if (!planState) {
-    return {
-      status: "unknown",
-      reason: "No plan data yet",
-      counts: { cached: 0, stale: 0, fresh: 0, error: 0 },
-    };
-  }
-
-  const counts = { cached: 0, stale: 0, fresh: 0, error: 0 };
-  const reasons = [];
-
-  if (planState.errorsByNode && planState.errorsByNode.get && planState.errorsByNode.get(nodeName)) {
-    counts.error += Number(planState.errorsByNode.get(nodeName)) || 1;
-    reasons.push("Has recorded errors in fg.errors");
-  }
-  if (planState.errorNodes && planState.errorNodes.has && planState.errorNodes.has(nodeName)) {
-    counts.error = Math.max(1, counts.error);
-    reasons.push("Has recorded errors");
-  }
-
-  const entries =
-    planState.report && Array.isArray(planState.report.entries) ? planState.report.entries : [];
-  const prefix = nodeName + ".";
-
-  for (const entry of entries) {
-    if (!entry || typeof entry.node !== "string") continue;
-    if (entry.node === nodeName || entry.node.startsWith(prefix)) {
-      const st = String(entry.status || "");
-      if (st === "Error" || st === "Failed" || (entry.errors && entry.errors > 0)) {
-        counts.error++;
-      } else if (st === "StaleOp" || st === "StaleRecipe" || st === "Stale") {
-        counts.stale++;
-      } else if (st === "New") {
-        counts.fresh++;
-      } else if (st === "Cached") {
-        counts.cached++;
-      }
-      if (entry.reason && reasons.length < 3) {
-        reasons.push(`${entry.node}: ${entry.reason}`);
-      }
-    }
-  }
-
-  let status = "unknown";
-  if (counts.error > 0) status = "error";
-  else if (counts.stale > 0) status = "stale";
-  else if (counts.fresh > 0) status = "new";
-  else if (counts.cached > 0) status = "cached";
-
-  return { status, reason: reasons.join(" · "), counts };
-}
-
-function extractPipelineGraph(parsed, rawText, planState) {
+async function extractPipelineGraph(parsed, rawText, planState) {
   const letList = parsed && Array.isArray(parsed.letList) ? parsed.letList : [];
   const pyImports = parsed && parsed.pyImports instanceof Map ? parsed.pyImports : new Map();
   const fns = parsed && Array.isArray(parsed.fns) ? parsed.fns : [];
   const lineStarts = (parsed && parsed.lineStarts) || buildLineStarts(rawText);
   const masked = (parsed && parsed.masked) || rawText;
+  const rawLines = rawText.split(/\r?\n/);
 
+  const tunePlaceMap = parseTuneAndPlace(rawText);
   const nodeNames = new Set(letList.map((l) => l.name));
   const loopEntries = letList.filter((l) => l.kind === "loop");
 
   const nodes = [];
   const edges = [];
   const edgeSet = new Set();
-  const groupMetaById = new Map();
+  const addEdge = (from, to, opts) => {
+    const fromPort = (opts && opts.fromPort) || null;
+    const toPort = (opts && opts.toPort) || null;
+    const depKind = (opts && opts.depKind) || "ref";
+    const ek = `${from}:${fromPort || ""}->${to}:${toPort || ""}`;
+    if (edgeSet.has(ek) || from === to) return;
+    edgeSet.add(ek);
+    edges.push({ from, to, fromPort, toPort, depKind, isBackEdge: false });
+  };
+
+  const colNodeByTable = new Map();
+  const fieldColsByTable = new Map();
+  const pendingColEdges = [];
+  const pendingViewEdges = [];
 
   for (const item of letList) {
     const startOff = posToOffset(lineStarts, item.fullRange && item.fullRange.start);
@@ -128,173 +54,291 @@ function extractPipelineGraph(parsed, rawText, planState) {
     const rawBody = rawSlice.slice(bodyOffset);
     const maskedBody = maskedSlice.slice(bodyOffset);
 
-    // 1. Collect upstream references & edge kinds
-    const deps = new Map(); // depName -> depKind ("sql" | "stream" | "from" | "ref")
-
-    // SQL `${table}` or `${table@"tag"}` interpolations
-    const sqlInterpRe = /\$\{\s*([A-Za-z_][A-Za-z0-9_]*)(?:@"[^"]*")?\s*\}/g;
-    let m;
-    while ((m = sqlInterpRe.exec(rawBody)) !== null) {
-      const ref = m[1];
-      if (nodeNames.has(ref) && ref !== item.name) {
-        deps.set(ref, "sql");
-      }
-    }
-
-    // `stream(x)` references
-    const streamRefRe = /\bstream\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)/g;
-    while ((m = streamRefRe.exec(maskedBody)) !== null) {
-      const ref = m[1];
-      if (nodeNames.has(ref) && ref !== item.name) {
-        deps.set(ref, "stream");
-      }
-    }
-
-    // `from x` references
-    const fromRefRe = /\bfrom\s+([A-Za-z_][A-Za-z0-9_]*)/g;
-    while ((m = fromRefRe.exec(maskedBody)) !== null) {
-      const ref = m[1];
-      if (nodeNames.has(ref) && ref !== item.name && !deps.has(ref)) {
-        deps.set(ref, "from");
-      }
-    }
-
-    // General identifier references in maskedBody (skipping `.prop` member accesses)
-    const identRe = /\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
-    while ((m = identRe.exec(maskedBody)) !== null) {
-      const ref = m[1];
-      if (!nodeNames.has(ref) || ref === item.name) continue;
-      let prevIdx = m.index - 1;
-      while (prevIdx >= 0 && (maskedBody[prevIdx] === " " || maskedBody[prevIdx] === "\t")) {
-        prevIdx--;
-      }
-      if (prevIdx >= 0 && maskedBody[prevIdx] === ".") continue;
-      if (!deps.has(ref)) deps.set(ref, "ref");
-    }
-
-    // 2. Collect op names used inside this node
-    const ops = [];
-    const opSeen = new Set();
-    if (item.kind === "actor") {
-      const actorMatch = /\bactor\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(rawBody);
-      if (actorMatch) {
-        ops.push(actorMatch[1]);
-        opSeen.add(actorMatch[1]);
-      }
-    }
-    const callRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
-    while ((m = callRe.exec(maskedBody)) !== null) {
-      const fnName = m[1];
-      if (TLANE_NON_OP_CALLS.has(fnName) || nodeNames.has(fnName) || opSeen.has(fnName)) continue;
-      if (pyImports.has(fnName) || /^[a-z_][a-z0-9_]*$/.test(fnName)) {
-        opSeen.add(fnName);
-        ops.push(fnName);
-      }
-    }
-
-    // 3. Group membership (`loop` or `fn` container)
-    let groupId = null;
-    let groupLabel = null;
-    let groupKind = null;
-    for (const lp of loopEntries) {
-      if (lp.name !== item.name && rangeContains(lp.fullRange, item.fullRange)) {
-        groupId = `loop:${lp.name}`;
-        groupLabel = `loop ${lp.name}`;
-        groupKind = "loop";
-        break;
-      }
-    }
-    if (!groupId) {
-      for (const fnItem of fns) {
-        if (rangeContains(fnItem.fullRange, item.fullRange)) {
-          groupId = `fn:${fnItem.name}`;
-          groupLabel = `fn ${fnItem.name}()`;
-          groupKind = "fn";
-          break;
-        }
-      }
-    }
-
+    const deps = collectBodyDeps(rawBody, maskedBody, nodeNames, item.name);
+    const grp = findGroupForItem(item, loopEntries, fns);
     const planInfo = classifyNodeStatus(item.name, item.columns || [], planState);
     const line = item.nameRange ? item.nameRange.start.line : 0;
     const col = item.nameRange ? item.nameRange.start.character : 0;
+    const tier = item.tier || "=";
 
-    const rawLines = rawText.split(/\r?\n/);
-    const allCols = (item.columns || []).map((c) => {
+    const fieldCols = [];
+    const computedCols = [];
+    for (const c of item.columns || []) {
       const colLine = c.nameRange ? c.nameRange.start.line : line;
       const colChar = c.nameRange ? c.nameRange.start.character : col;
-      const isComputed = c.kind !== "field";
-      let opName = null;
-      let colStatus = null;
-      if (isComputed) {
-        let exprText = "";
-        let pDepth = 0;
-        for (let ln = colLine; ln < Math.min(rawLines.length, colLine + 10); ln++) {
-          const l = rawLines[ln];
-          exprText += (exprText ? " " : "") + l;
-          for (const ch of l) {
-            if (ch === "(") pDepth++;
-            else if (ch === ")") pDepth = Math.max(0, pDepth - 1);
-          }
-          if (pDepth === 0 && ln >= colLine && l.includes("=")) break;
-        }
-        const rhs = exprText.includes("=") ? exprText.slice(exprText.indexOf("=") + 1) : exprText;
-        const opMatch = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(rhs);
-        if (opMatch && !TLANE_NON_OP_CALLS.has(opMatch[1])) {
-          opName = opMatch[1];
-        }
-        colStatus = classifyNodeStatus(`${item.name}.${c.name}`, [], planState).status;
+      if (c.kind === "field") {
+        fieldCols.push({
+          name: c.name,
+          kind: "field",
+          isComputed: false,
+          typeStr: c.typeStr || null,
+          line: colLine,
+          col: colChar,
+        });
+      } else {
+        computedCols.push({
+          name: c.name,
+          kind: "column",
+          isComputed: true,
+          tier: c.tier || tier,
+          typeStr: c.typeStr || null,
+          line: colLine,
+          col: colChar,
+        });
       }
-      return {
-        name: c.name,
-        kind: c.kind || "column",
-        isComputed,
-        opName,
-        tier: c.tier || (isComputed ? item.tier || "=" : null),
-        typeStr: c.typeStr || null,
-        status: colStatus,
-        line: colLine,
-        col: colChar,
-      };
-    });
+    }
 
+    if (item.kind === "table" || item.kind === "loop") {
+      fieldColsByTable.set(item.name, new Set(fieldCols.map((c) => c.name)));
+      const fromOpMatch = /\bfrom\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(maskedBody);
+      const producerOp =
+        fromOpMatch && !TLANE_NON_OP_CALLS.has(fromOpMatch[1]) && !nodeNames.has(fromOpMatch[1])
+          ? fromOpMatch[1]
+          : null;
+      const isEditable = Boolean(
+        !producerOp && (item.isEditableRoot || (fieldCols.length > 0 && deps.size === 0))
+      );
+
+      nodes.push({
+        id: item.name,
+        name: item.name,
+        kind: isEditable ? "editable" : "table",
+        tier,
+        isEditableRoot: isEditable,
+        columns: fieldCols,
+        ops: [],
+        line,
+        col,
+        ...grp,
+        status: planInfo.status,
+        statusReason: planInfo.reason,
+        statusCounts: planInfo.counts,
+      });
+
+      if (producerOp) {
+        const opId = `op:${item.name}.${producerOp}`;
+        const tp = tunePlaceMap.get(producerOp) || { tuningBadges: [], concurrency: 1 };
+        nodes.push({
+          id: opId,
+          name: producerOp,
+          kind: "op",
+          parentTable: item.name,
+          table: item.name,
+          tier,
+          tuningBadges: tp.tuningBadges,
+          concurrency: tp.concurrency,
+          columns: [],
+          ops: [producerOp],
+          line,
+          col,
+          ...grp,
+          status: planInfo.status,
+          statusReason: planInfo.reason,
+          statusCounts: planInfo.counts,
+        });
+        for (const [dep, depKind] of deps.entries()) addEdge(dep, opId, { depKind });
+        addEdge(opId, item.name, { depKind: "produces" });
+      } else {
+        for (const [dep, depKind] of deps.entries()) addEdge(dep, item.name, { depKind });
+      }
+
+      if (computedCols.length > 0) {
+        const colMap = new Map();
+        colNodeByTable.set(item.name, colMap);
+        for (const c of computedCols) {
+          const rhs = readColumnExpr(rawLines, c.line);
+          const opMatch = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(rhs);
+          const opName = opMatch && !TLANE_NON_OP_CALLS.has(opMatch[1]) ? opMatch[1] : null;
+          const opId = `op:${item.name}.${c.name}`;
+          const colId = `col:${item.name}.${c.name}`;
+          const colPlan = classifyNodeStatus(`${item.name}.${c.name}`, [], planState);
+          const tp = (opName && tunePlaceMap.get(opName)) || { tuningBadges: [], concurrency: 1 };
+
+          colMap.set(c.name, colId);
+          nodes.push({
+            id: opId,
+            name: opName || c.name,
+            kind: "op",
+            parentTable: item.name,
+            table: item.name,
+            targetColumn: c.name,
+            tier: c.tier,
+            tuningBadges: tp.tuningBadges,
+            concurrency: tp.concurrency,
+            columns: [],
+            ops: opName ? [opName] : [],
+            line: c.line,
+            col: c.col,
+            ...grp,
+            status: colPlan.status,
+            statusReason: colPlan.reason,
+            statusCounts: colPlan.counts,
+          });
+          nodes.push({
+            id: colId,
+            name: c.name,
+            kind: "column",
+            table: item.name,
+            parentTable: item.name,
+            tier: c.tier,
+            typeStr: c.typeStr,
+            opName,
+            columns: [],
+            ops: opName ? [opName] : [],
+            line: c.line,
+            col: c.col,
+            ...grp,
+            status: colPlan.status,
+            statusReason: colPlan.reason,
+            statusCounts: colPlan.counts,
+          });
+          addEdge(opId, colId, { depKind: "produces" });
+          pendingColEdges.push({ table: item.name, colName: c.name, opId, rhs });
+        }
+      }
+      continue;
+    }
+
+    if (item.kind === "view") {
+      nodes.push({
+        id: item.name,
+        name: item.name,
+        kind: "view",
+        tier,
+        columns: fieldCols,
+        ops: [],
+        line,
+        col,
+        ...grp,
+        status: planInfo.status,
+        statusReason: planInfo.reason,
+        statusCounts: planInfo.counts,
+      });
+      pendingViewEdges.push({ viewId: item.name, deps, rawBody });
+      continue;
+    }
+
+    if (item.kind === "value") {
+      const callRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+      let valOp = null;
+      let cm;
+      while ((cm = callRe.exec(maskedBody)) !== null) {
+        const fn = cm[1];
+        if (TLANE_NON_OP_CALLS.has(fn) || nodeNames.has(fn)) continue;
+        if (pyImports.has(fn) || /^[a-z_][a-z0-9_]*$/.test(fn)) {
+          valOp = fn;
+          break;
+        }
+      }
+      nodes.push({
+        id: item.name,
+        name: item.name,
+        kind: "value",
+        tier,
+        isStreamSplit: Boolean(item.isStreamSplit),
+        columns: [],
+        ops: valOp ? [valOp] : [],
+        line,
+        col,
+        ...grp,
+        status: planInfo.status,
+        statusReason: planInfo.reason,
+        statusCounts: planInfo.counts,
+      });
+      if (valOp) {
+        const opId = `op:${item.name}.${valOp}`;
+        const tp = tunePlaceMap.get(valOp) || { tuningBadges: [], concurrency: 1 };
+        nodes.push({
+          id: opId,
+          name: valOp,
+          kind: "op",
+          parentTable: item.name,
+          tier,
+          tuningBadges: tp.tuningBadges,
+          concurrency: tp.concurrency,
+          columns: [],
+          ops: [valOp],
+          line,
+          col,
+          ...grp,
+          status: planInfo.status,
+          statusReason: planInfo.reason,
+          statusCounts: planInfo.counts,
+        });
+        for (const [dep, depKind] of deps.entries()) addEdge(dep, opId, { depKind });
+        addEdge(opId, item.name, { depKind: "produces" });
+      } else {
+        for (const [dep, depKind] of deps.entries()) addEdge(dep, item.name, { depKind });
+      }
+      continue;
+    }
+
+    const actorOps = [];
+    const actorMatch = /\bactor\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(rawBody);
+    if (actorMatch) actorOps.push(actorMatch[1]);
     nodes.push({
       id: item.name,
       name: item.name,
-      kind: item.kind || "value",
-      tier: item.tier || "=",
-      tierLabel: item.tierLabel || item.tier || "",
-      isEditableRoot: Boolean(item.isEditableRoot),
-      isStreamSplit: Boolean(item.isStreamSplit),
-      ops,
-      columns: allCols,
+      kind: item.kind === "actor" ? "actor" : "value",
+      tier,
+      columns: fieldCols,
+      ops: actorOps,
       line,
       col,
-      groupId,
-      groupLabel,
-      groupKind,
+      ...grp,
       status: planInfo.status,
       statusReason: planInfo.reason,
       statusCounts: planInfo.counts,
-      inDegree: 0,
-      outDegree: 0,
     });
+    for (const [dep, depKind] of deps.entries()) addEdge(dep, item.name, { depKind });
+  }
 
-    for (const [dep, depKind] of deps.entries()) {
-      const ek = `${dep}->${item.name}`;
-      if (!edgeSet.has(ek)) {
-        edgeSet.add(ek);
-        edges.push({ from: dep, to: item.name, depKind, isBackEdge: false });
+  for (const item of pendingColEdges) {
+    const { table, opId, rhs } = item;
+    let wiredAny = false;
+    const memberRe = /\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b/g;
+    let m;
+    while ((m = memberRe.exec(rhs)) !== null) {
+      const refTbl = m[1];
+      const refCol = m[2];
+      if (!nodeNames.has(refTbl)) continue;
+      const colMap = colNodeByTable.get(refTbl);
+      if (colMap && colMap.has(refCol)) {
+        addEdge(colMap.get(refCol), opId, { toPort: refCol, depKind: "col" });
+        wiredAny = true;
+      } else {
+        const fields = fieldColsByTable.get(refTbl);
+        const port = fields && fields.has(refCol) ? refCol : null;
+        addEdge(refTbl, opId, { fromPort: port, toPort: refCol, depKind: "col" });
+        wiredAny = true;
       }
+    }
+    if (!wiredAny) addEdge(table, opId, { depKind: "from" });
+  }
+
+  for (const v of pendingViewEdges) {
+    for (const [dep, depKind] of v.deps.entries()) {
+      const colMap = colNodeByTable.get(dep);
+      let matchedCols = 0;
+      if (colMap && colMap.size > 0) {
+        for (const [colName, colId] of colMap.entries()) {
+          if (new RegExp(`\\b${colName}\\b`).test(v.rawBody)) {
+            addEdge(colId, v.viewId, { depKind: "sql", toPort: colName });
+            matchedCols++;
+          }
+        }
+      }
+      if (matchedCols === 0) addEdge(dep, v.viewId, { depKind });
     }
   }
 
-  return layoutDag(nodes, edges, groupMetaById);
+  return await layoutDag(nodes, edges);
 }
 
 module.exports = {
   extractPipelineGraph,
   classifyNodeStatus,
+  parseTuneAndPlace,
   buildLineStarts,
   posToOffset,
   rangeContains,

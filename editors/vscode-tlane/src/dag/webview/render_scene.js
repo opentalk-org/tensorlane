@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------
-// Canvas Drawing Primitives, Grid, Full-Chain Lineage & Routed Wire Renderer
+// Canvas Primitives, Persistence Pills, Dot-Grid, Groups & Glowing Wires
 // -------------------------------------------------------------------------
 function roundRectPath(c, x, y, w, h, rTop, rBot) {
   const rt = Math.min(rTop, w / 2, h / 2);
@@ -18,7 +18,7 @@ function roundRectPath(c, x, y, w, h, rTop, rBot) {
 }
 
 function truncateText(c, text, maxW) {
-  if (!text) return "";
+  if (!text || maxW <= 0) return "";
   if (c.measureText(text).width <= maxW) return text;
   const ell = "…";
   const ellW = c.measureText(ell).width;
@@ -30,6 +30,42 @@ function truncateText(c, text, maxW) {
     else hi = mid - 1;
   }
   return text.slice(0, lo) + ell;
+}
+
+function drawPersistencePill(x, centerY, tier, opts) {
+  const pm = persistenceMeta(tier);
+  const compact = Boolean(opts && opts.compact);
+  const sigilOnly = Boolean(opts && opts.sigilOnly);
+  const fontSize = (opts && opts.fontSize) || (compact ? 9 : 10);
+  const padX = (opts && opts.padX) || (compact ? 5 : 7);
+  const pillH = (opts && opts.height) || (compact ? 16 : 19);
+  const alignRight = Boolean(opts && opts.alignRight);
+  const text = sigilOnly
+    ? pm.icon + " " + pm.sigil
+    : pm.icon + " " + (compact ? pm.shortLabel : pm.label) + " " + pm.sigil;
+
+  ctx.save();
+  ctx.font = "700 " + fontSize + "px " + FONT_MONO;
+  const textW = ctx.measureText(text).width;
+  const w = Math.ceil(textW + padX * 2);
+  const px = alignRight ? x - w : x;
+  const py = centerY - pillH / 2;
+
+  roundRectPath(ctx, px, py, w, pillH, pillH / 2, pillH / 2);
+  ctx.fillStyle = pm.bg;
+  ctx.fill();
+  ctx.strokeStyle = pm.border;
+  ctx.lineWidth = pm.dashed ? 1 : 1.1;
+  if (pm.dashed) ctx.setLineDash([3, 2]);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  ctx.fillStyle = pm.color;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, px + padX, centerY + 0.5);
+  ctx.restore();
+  return w;
 }
 
 function drawGrid() {
@@ -73,24 +109,47 @@ function drawGrid() {
   }
 }
 
-function getLineageSet(focusNodeId, focusContainerId) {
-  const seeds = [];
-  if (focusNodeId) {
-    seeds.push(focusNodeId);
-  } else if (focusContainerId) {
-    const g = containerById.get(focusContainerId);
-    if (g && g.memberIds) {
-      for (const id of g.memberIds) seeds.push(id);
-    }
-  }
-  if (!seeds.length) return null;
+function drawGroups() {
+  for (const g of groups) {
+    if (!g.visible) continue;
+    const isLoop = g.kind === "loop";
+    const fill = isLoop ? "rgba(245, 158, 11, 0.055)" : "rgba(96, 158, 250, 0.05)";
+    const headerFill = isLoop ? "rgba(245, 158, 11, 0.13)" : "rgba(96, 158, 250, 0.11)";
+    const stroke = isLoop ? "rgba(245, 158, 11, 0.42)" : "rgba(96, 158, 250, 0.34)";
+    const textCol = isLoop ? "#fbbf24" : "#93c5fd";
 
-  const activeNodes = new Set(seeds);
+    ctx.save();
+    roundRectPath(ctx, g.x, g.y, g.w, g.h, 10, 10);
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([6, 4]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    roundRectPath(ctx, g.x, g.y, g.w, 24, 10, 0);
+    ctx.fillStyle = headerFill;
+    ctx.fill();
+
+    ctx.font = "600 11px " + FONT_MONO;
+    ctx.fillStyle = textCol;
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    ctx.fillText(g.label || g.id, g.x + 12, g.y + 12);
+    ctx.restore();
+  }
+}
+
+function getLineageSet(focusNodeId) {
+  if (!focusNodeId) return null;
+
+  const activeNodes = new Set([focusNodeId]);
   const activeEdges = new Set();
 
-  // BFS backward (transitive upstream)
-  const backQ = seeds.slice();
-  const backVis = new Set(seeds);
+  // Transitive upstream BFS
+  const backQ = [focusNodeId];
+  const backVis = new Set([focusNodeId]);
   while (backQ.length > 0) {
     const cur = backQ.shift();
     for (const e of incomingByNode.get(cur) || []) {
@@ -103,9 +162,9 @@ function getLineageSet(focusNodeId, focusContainerId) {
     }
   }
 
-  // BFS forward (transitive downstream)
-  const fwdQ = seeds.slice();
-  const fwdVis = new Set(seeds);
+  // Transitive downstream BFS
+  const fwdQ = [focusNodeId];
+  const fwdVis = new Set([focusNodeId]);
   while (fwdQ.length > 0) {
     const cur = fwdQ.shift();
     for (const e of outgoingByNode.get(cur) || []) {
@@ -118,25 +177,7 @@ function getLineageSet(focusNodeId, focusContainerId) {
     }
   }
 
-  // Include all containers touched by activeNodes
-  const activeContainers = new Set();
-  if (focusContainerId) activeContainers.add(focusContainerId);
-  for (const nid of activeNodes) {
-    const cid = nodeToContainer.get(nid);
-    if (cid) activeContainers.add(cid);
-  }
-
-  return { nodes: activeNodes, edges: activeEdges, containers: activeContainers };
-}
-
-function isEdgeVisible(e) {
-  const srcCid = nodeToContainer.get(e.from);
-  const dstCid = nodeToContainer.get(e.to);
-  if (srcCid && srcCid === dstCid) {
-    const g = containerById.get(srcCid);
-    if (collapsedContainers.has(srcCid) || isContainerInMacroLod(g)) return false;
-  }
-  return true;
+  return { nodes: activeNodes, edges: activeEdges };
 }
 
 function findEdgeEndpoints(e) {
@@ -144,74 +185,37 @@ function findEdgeEndpoints(e) {
   const dst = nodeMap.get(e.to);
   if (!src || !dst) return null;
 
-  const srcCid = nodeToContainer.get(e.from);
-  const dstCid = nodeToContainer.get(e.to);
+  const srcOut =
+    (e.fromPort && src._outputs && src._outputs.find((o) => o.key === e.fromPort)) ||
+    (src._outputs && src._outputs[0]);
+  const sx = srcOut ? srcOut.x : src.x + src.w;
+  const sy = srcOut ? srcOut.y : src.y + HEADER_H / 2;
+  const color = e.isBackEdge ? PALETTE.backEdge : srcOut ? srcOut.color : TYPE_COLORS.table;
 
-  let sx;
-  let sy;
-  let color = TYPE_COLORS.table;
-
-  // Outer wires leaving a table container anchor cleanly at its right-edge rail port
-  if (srcCid && srcCid !== dstCid) {
-    const srcGroup = containerById.get(srcCid);
-    const railPort = srcGroup && srcGroup._outPorts && srcGroup._outPorts.get(e);
-    if (railPort) {
-      sx = railPort.x;
-      sy = railPort.y;
-      color = e.isBackEdge ? PALETTE.backEdge : railPort.color;
-    } else if (srcGroup) {
-      sx = srcGroup.x + srcGroup.w;
-      sy = srcGroup.y + srcGroup.h / 2;
-      color = e.isBackEdge ? PALETTE.backEdge : TYPE_COLORS.table;
-    }
-  }
-
-  if (sx == null) {
-    const srcOut =
-      (e.fromPort && src._outputs && src._outputs.find((o) => o.key === e.fromPort)) ||
-      (src._outputs && src._outputs[0]);
-    sx = srcOut ? srcOut.x : src.x + src.w;
-    sy = srcOut ? srcOut.y : src.y + HEADER_H / 2;
-    color = e.isBackEdge ? PALETTE.backEdge : srcOut ? srcOut.color : TYPE_COLORS.table;
-  }
-
-  let txp;
-  let typ;
-  if (dstCid && dstCid !== srcCid) {
-    const dstGroup = containerById.get(dstCid);
-    if (dstGroup && (collapsedContainers.has(dstCid) || isContainerInMacroLod(dstGroup))) {
-      const inPort = dstGroup._inPorts && dstGroup._inPorts.get(e);
-      txp = inPort ? inPort.x : dstGroup.x;
-      typ = inPort ? inPort.y : dstGroup.y + dstGroup.h / 2;
-    }
-  }
-
-  if (txp == null) {
-    let dstIn = null;
-    if (dst._inputs) {
-      for (const inp of dst._inputs) {
-        if (inp.edge === e || inp.from === e.from) {
-          dstIn = inp;
-          break;
-        }
+  let dstIn = null;
+  if (dst._inputs) {
+    for (const inp of dst._inputs) {
+      if (inp.edge === e) {
+        dstIn = inp;
+        break;
       }
     }
-    txp = dstIn ? dstIn.x : dst.x;
-    typ = dstIn ? dstIn.y : dst.y + HEADER_H / 2;
+    if (!dstIn) dstIn = dst._inputs[0] || null;
   }
+  const txp = dstIn ? dstIn.x : dst.x;
+  const typ = dstIn ? dstIn.y : dst.y + HEADER_H / 2;
 
   return { sx, sy, tx: txp, ty: typ, color };
 }
 
 function drawEdges(lineage) {
   const hasSearch = searchQuery.trim().length > 0;
-  const visibleEdges = edges.filter(isEdgeVisible);
-  const routes = computeAllEdgeRoutes(visibleEdges);
+  const routes = computeAllEdgeRoutes(edges);
 
   const normalEdges = [];
   const activeEdges = [];
 
-  for (const e of visibleEdges) {
+  for (const e of edges) {
     if (lineage && lineage.edges.has(e)) activeEdges.push(e);
     else normalEdges.push(e);
   }
@@ -222,13 +226,13 @@ function drawEdges(lineage) {
     let alpha = 0.66;
     if (lineage) alpha = 0.12;
     else if (hasSearch) {
-      alpha = searchMatches.has(e.from) && searchMatches.has(e.to) ? 0.74 : 0.12;
+      alpha = searchMatches.has(e.from) && searchMatches.has(e.to) ? 0.78 : 0.12;
     }
 
     ctx.save();
     ctx.globalAlpha = alpha;
     ctx.strokeStyle = route.pt.color;
-    ctx.lineWidth = e.isBackEdge ? 2 : 2.1;
+    ctx.lineWidth = e.isBackEdge ? 2 : 1.9;
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
     if (e.isBackEdge) ctx.setLineDash([6, 4]);
@@ -246,18 +250,18 @@ function drawEdges(lineage) {
     ctx.lineJoin = "round";
     if (e.isBackEdge) ctx.setLineDash([6, 4]);
 
-    // Soft outer glow
+    // ComfyUI glowing wire aura
     ctx.shadowColor = route.pt.color;
-    ctx.shadowBlur = 10;
+    ctx.shadowBlur = 11;
     ctx.strokeStyle = route.pt.color;
     ctx.lineWidth = 3;
     traceEdgeRoute(route);
     ctx.stroke();
 
-    // Bright inner core
+    // Bright inner filament
     ctx.shadowBlur = 0;
     ctx.strokeStyle = "#ffffff";
-    ctx.globalAlpha = 0.45;
+    ctx.globalAlpha = 0.5;
     ctx.lineWidth = 1;
     traceEdgeRoute(route);
     ctx.stroke();

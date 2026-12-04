@@ -36,7 +36,7 @@ function resolveOpenTableExplorer(helpers) {
   }
 }
 
-function openDagView(context, opts) {
+async function openDagView(context, opts) {
   const { uri, parsed, planState, helpers = {} } = opts || {};
   const filePath = uri && uri.fsPath ? uri.fsPath : parsed && parsed.filePath;
   if (!filePath) {
@@ -49,7 +49,7 @@ function openDagView(context, opts) {
   const effectiveParsed =
     parsed || (helpers.parseTlaneDocument ? helpers.parseTlaneDocument(rawText, filePath) : null);
 
-  const graphData = extractPipelineGraph(effectiveParsed, rawText, planState);
+  const graphData = await extractPipelineGraph(effectiveParsed, rawText, planState);
 
   const existing = dagPanels.get(filePath);
   if (existing) {
@@ -117,17 +117,27 @@ function openDagView(context, opts) {
       return;
     }
 
+    if (msg.type === "autoLayout") {
+      const latestText = readDocumentText(filePath, helpers);
+      const latestParsed = helpers.parseTlaneDocument
+        ? helpers.parseTlaneDocument(latestText, filePath)
+        : effectiveParsed;
+      const updated = await extractPipelineGraph(latestParsed, latestText, planState);
+      panel.webview.postMessage({ type: "updateGraph", graph: updated, resetPositions: true });
+      return;
+    }
+
     if (msg.type === "refreshPlan") {
       const doc = vscode.workspace.textDocuments.find(
         (d) => d.uri.scheme === "file" && d.uri.fsPath === filePath
       );
       if (helpers.runFgPlan && doc) {
-        helpers.runFgPlan(doc, (newState) => {
+        helpers.runFgPlan(doc, async (newState) => {
           const latestText = readDocumentText(filePath, helpers);
           const latestParsed = helpers.parseTlaneDocument
             ? helpers.parseTlaneDocument(latestText, filePath)
             : effectiveParsed;
-          const updated = extractPipelineGraph(latestParsed, latestText, newState);
+          const updated = await extractPipelineGraph(latestParsed, latestText, newState);
           panel.webview.postMessage({ type: "updateGraph", graph: updated });
         });
       } else {

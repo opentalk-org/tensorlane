@@ -10,8 +10,12 @@ function updateHudCounts() {
     else if (n.status === "error") c.error++;
   }
   const items = [];
-  if (c.error > 0) items.push('<span class="hud-count-item"><span class="status-dot" style="background:#f85149"></span>' + c.error + " err</span>");
-  if (c.stale > 0) items.push('<span class="hud-count-item"><span class="status-dot" style="background:#d29922"></span>' + c.stale + " stale</span>");
+  if (c.error > 0) {
+    items.push('<span class="hud-count-item"><span class="status-dot" style="background:#f85149"></span>' + c.error + " err</span>");
+  }
+  if (c.stale > 0) {
+    items.push('<span class="hud-count-item"><span class="status-dot" style="background:#d29922"></span>' + c.stale + " stale</span>");
+  }
   items.push('<span class="hud-count-item"><span class="status-dot" style="background:#3fb950"></span>' + c.cached + " cached</span>");
   items.push('<span class="hud-count-item"><span class="status-dot" style="background:#58a6ff"></span>' + c.new + " new</span>");
 
@@ -32,7 +36,14 @@ function applySearchFilter() {
     return;
   }
   for (const n of nodes) {
-    const hay = [n.name, n.kind, ...(n.ops || []), ...(n.columns || []).map((c) => c.name)]
+    const hay = [
+      n.name,
+      n.kind,
+      n.table || "",
+      ...(n.ops || []),
+      ...(n.tuningBadges || []),
+      ...(n.columns || []).map((c) => c.name),
+    ]
       .join(" ")
       .toLowerCase();
     if (hay.includes(q)) searchMatches.add(n.id);
@@ -51,7 +62,6 @@ function getGraphBounds() {
   let maxX = -Infinity;
   let maxY = -Infinity;
   for (const n of nodes) {
-    if (isNodeHiddenByContainer(n)) continue;
     minX = Math.min(minX, n.x);
     minY = Math.min(minY, n.y);
     maxX = Math.max(maxX, n.x + n.w);
@@ -121,9 +131,6 @@ zoomResetBtn.onclick = () => {
   const factor = 1 / scale;
   zoomAt(factor, viewW / 2, viewH / 2);
 };
-if (toggleTablesBtn) {
-  toggleTablesBtn.onclick = () => toggleAllContainers();
-}
 document.getElementById("autoLayoutBtn").onclick = () => {
   runAutoLayout();
   fitToView();
@@ -153,9 +160,7 @@ searchInput.addEventListener("keydown", (ev) => {
 });
 
 document.addEventListener("keydown", (ev) => {
-  if (ev.key === "Escape") {
-    hideContextMenu();
-  }
+  if (ev.key === "Escape") hideContextMenu();
   if (document.activeElement === searchInput) return;
   if (ev.key === "+" || ev.key === "=") zoomAt(1.2, viewW / 2, viewH / 2);
   else if (ev.key === "-") zoomAt(1 / 1.2, viewW / 2, viewH / 2);
@@ -183,9 +188,112 @@ window.addEventListener("resize", resizeCanvas);
 window.addEventListener("message", (event) => {
   const msg = event.data;
   if (msg && msg.type === "updateGraph" && msg.graph) {
-    loadGraph(msg.graph, true);
+    if (msg.resetPositions) {
+      userPositions.clear();
+      collapsedNodes.clear();
+    }
+    loadGraph(msg.graph, !msg.resetPositions);
+    if (msg.resetPositions) fitToView();
   }
 });
+
+function renderMinimap() {
+  const mw = minimapWrap.clientWidth || 192;
+  const mh = minimapWrap.clientHeight || 126;
+  const targetW = Math.round(mw * dpr);
+  const targetH = Math.round(mh * dpr);
+  if (minimapCanvas.width !== targetW || minimapCanvas.height !== targetH) {
+    minimapCanvas.width = targetW;
+    minimapCanvas.height = targetH;
+  }
+
+  mctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  mctx.clearRect(0, 0, mw, mh);
+  if (!nodes.length) return;
+
+  const b = getGraphBounds();
+  const pad = 40;
+  const minX = b.minX - pad;
+  const minY = b.minY - pad;
+  const bw = Math.max(1, b.maxX - b.minX + pad * 2);
+  const bh = Math.max(1, b.maxY - b.minY + pad * 2);
+
+  const s = Math.min((mw - 12) / bw, (mh - 12) / bh);
+  const ox = (mw - bw * s) / 2;
+  const oy = (mh - bh * s) / 2;
+  mmTransform = { minX, minY, s, ox, oy };
+
+  mctx.strokeStyle = "rgba(148, 163, 184, 0.28)";
+  mctx.lineWidth = 1;
+  mctx.beginPath();
+  for (const e of edges) {
+    if (e.routePoints && e.routePoints.length >= 2 && canUseElkRoute(e)) {
+      mctx.moveTo(ox + (e.routePoints[0].x - minX) * s, oy + (e.routePoints[0].y - minY) * s);
+      for (let i = 1; i < e.routePoints.length; i++) {
+        mctx.lineTo(ox + (e.routePoints[i].x - minX) * s, oy + (e.routePoints[i].y - minY) * s);
+      }
+    } else {
+      const pt = findEdgeEndpoints(e);
+      if (!pt) continue;
+      mctx.moveTo(ox + (pt.sx - minX) * s, oy + (pt.sy - minY) * s);
+      mctx.lineTo(ox + (pt.tx - minX) * s, oy + (pt.ty - minY) * s);
+    }
+  }
+  mctx.stroke();
+
+  for (const n of nodes) {
+    const hdr = classifyNodeHeader(n);
+    const nx = ox + (n.x - minX) * s;
+    const ny = oy + (n.y - minY) * s;
+    const nw = Math.max(3, n.w * s);
+    const nh = Math.max(2.5, n.h * s);
+    mctx.fillStyle = n.id === selectedNodeId ? "#609efa" : n.kind === "column" ? n._colAccent || hdr.accent : hdr.accent;
+    mctx.globalAlpha = n.id === selectedNodeId || n.id === hoveredNodeId ? 0.95 : 0.72;
+    mctx.fillRect(nx, ny, nw, nh);
+  }
+  mctx.globalAlpha = 1;
+
+  const rx = ox + (-tx / scale - minX) * s;
+  const ry = oy + (-ty / scale - minY) * s;
+  const rw = (viewW / scale) * s;
+  const rh = (viewH / scale) * s;
+
+  mctx.fillStyle = "rgba(96, 158, 250, 0.14)";
+  mctx.strokeStyle = "rgba(96, 158, 250, 0.85)";
+  mctx.lineWidth = 1.2;
+  mctx.fillRect(rx, ry, rw, rh);
+  mctx.strokeRect(rx, ry, rw, rh);
+}
+
+function renderFrame() {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  drawGrid();
+
+  if (nodes.length > 0) {
+    ctx.save();
+    ctx.translate(tx, ty);
+    ctx.scale(scale, scale);
+
+    const lineage = getLineageSet(hoveredNodeId);
+    drawGroups();
+    drawEdges(lineage);
+
+    for (const n of nodes) {
+      if (n.id === hoveredNodeId || n.id === selectedNodeId) continue;
+      drawNode(n, lineage);
+    }
+    if (selectedNodeId && selectedNodeId !== hoveredNodeId && nodeMap.has(selectedNodeId)) {
+      drawNode(nodeMap.get(selectedNodeId), lineage);
+    }
+    if (hoveredNodeId && nodeMap.has(hoveredNodeId)) {
+      drawNode(nodeMap.get(hoveredNodeId), lineage);
+    }
+
+    ctx.restore();
+  }
+
+  renderMinimap();
+}
 
 // Init
 resizeCanvas();

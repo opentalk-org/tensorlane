@@ -1,365 +1,290 @@
 "use strict";
 
-const NODE_W = 272;
-const CONTAINER_HEADER_H = 34;
-const CONTAINER_PAD = 18;
-const INNER_COL_GAP = 84;
-const INNER_ROW_GAP = 32;
-const OUTER_COL_GAP = 108;
-const OUTER_ROW_GAP = 42;
+const ELK = require("elkjs/lib/elk.bundled.js");
+const {
+  MAX_VIS_COLS,
+  ELK_OPTIONS,
+  round2,
+  computeNodeBox,
+  markBackEdges,
+  extractEdgeRoutes,
+  packComponents,
+} = require("./layout_helpers");
+
+const elk = new ELK();
 const MARGIN_X = 64;
 const MARGIN_Y = 64;
 
-function estimateNodeHeight(n) {
-  const HEADER_H = 30;
-  const hasComputed = (n.columns || []).some((c) => c.isComputed);
-  const OP_BAR_H = n.kind !== "op" && !hasComputed && n.ops && n.ops.length > 0 ? 24 : 0;
-  const SOCKET_ROW_H = 20;
-  const PAD_TOP = 8;
-  const PAD_BOT = 10;
-  const MAX_VIS_COLS = 64;
-
-  const inCount = Math.max(0, n.inDegree || 0);
-  const colCount = (n.columns || []).length;
-  const visCols = Math.min(colCount, MAX_VIS_COLS);
-  const outCount = n.kind === "op" && visCols > 0 ? visCols : 1 + visCols;
-  const hasMoreFooter = colCount > MAX_VIS_COLS ? 22 : 0;
-  const rows = Math.max(1, inCount, outCount);
-
-  return HEADER_H + OP_BAR_H + PAD_TOP + rows * SOCKET_ROW_H + hasMoreFooter + PAD_BOT;
-}
-
-function runSugiyama(items, edgeList, opts) {
-  const { colGap, rowGap, marginX, marginY, sweeps = 8 } = opts;
-  if (!items.length) return { width: 0, height: 0, layers: [] };
-
-  const itemById = new Map(items.map((it) => [it.id, it]));
-  const outAdj = new Map(items.map((it) => [it.id, []]));
-  const inAdj = new Map(items.map((it) => [it.id, []]));
-
-  for (const e of edgeList) {
-    if (!itemById.has(e.from) || !itemById.has(e.to) || e.from === e.to) continue;
-    outAdj.get(e.from).push(e);
-    inAdj.get(e.to).push(e);
+async function layoutComponent(compNodes, compEdges, edgeIndexMap) {
+  const inEdgesByNode = new Map(compNodes.map((n) => [n.id, []]));
+  const outEdgesByNode = new Map(compNodes.map((n) => [n.id, []]));
+  for (const e of compEdges) {
+    inEdgesByNode.get(e.to).push(e);
+    outEdgesByNode.get(e.from).push(e);
   }
 
-  // 1. Cycle detection (mark back-edges)
-  const color = new Map();
-  function dfs(u) {
-    color.set(u, 1);
-    for (const e of outAdj.get(u) || []) {
-      const c = color.get(e.to) || 0;
-      if (c === 1) e.isBackEdge = true;
-      else if (c === 0) dfs(e.to);
+  const outPortKey = (e) => {
+    const src = compNodes.find((n) => n.id === e.from);
+    if (!src || src.kind === "column" || src.kind === "op") return `out:${e.from}:__primary__`;
+    const cols = (src.columns || []).slice(0, MAX_VIS_COLS);
+    if (e.fromPort && cols.some((c) => c.name === e.fromPort)) {
+      return `out:${e.from}:${e.fromPort}`;
     }
-    color.set(u, 2);
-  }
-  for (const it of items) {
-    if ((color.get(it.id) || 0) === 0) dfs(it.id);
-  }
+    return `out:${e.from}:__primary__`;
+  };
+  const inPortKey = (e) => {
+    const dst = compNodes.find((n) => n.id === e.to);
+    if (dst && dst.kind === "column") return `in:${e.to}:__primary__`;
+    return `in:${e.to}:e${edgeIndexMap.get(e)}`;
+  };
 
-  // 2. Longest-path topological ranking
-  const rankMap = new Map();
-  function computeRank(id) {
-    if (rankMap.has(id)) return rankMap.get(id);
-    let maxParent = -1;
-    for (const e of inAdj.get(id) || []) {
-      if (e.isBackEdge) continue;
-      const pr = computeRank(e.from);
-      if (pr > maxParent) maxParent = pr;
-    }
-    const r = maxParent + 1;
-    rankMap.set(id, r);
-    return r;
-  }
-  for (const it of items) {
-    it.rank = computeRank(it.id);
-  }
+  let needsPortOpt = false;
+  const buildTree = (fixedPos, portOrder) => {
+    const children = compNodes.map((n) => {
+      const ins = (inEdgesByNode.get(n.id) || []).slice();
+      const order = portOrder && portOrder.get(n.id);
+      if (order && ins.length > 1) {
+        ins.sort((a, b) => (order.get(inPortKey(a)) || 0) - (order.get(inPortKey(b)) || 0));
+      }
+      if (ins.length > 1 && n.kind !== "column") needsPortOpt = true;
 
-  // 3. Group into rank layers
-  const maxRank = items.reduce((acc, it) => Math.max(acc, it.rank), 0);
-  const layers = Array.from({ length: maxRank + 1 }, () => []);
-  for (const it of items) {
-    layers[it.rank].push(it);
-  }
+      const box = computeNodeBox(n, ins.length);
+      n.w = box.w;
+      n.h = box.h;
+      const ports = [];
 
-  // 4. Barycenter crossing minimization (forward & backward sweeps)
-  for (let pass = 0; pass < sweeps; pass++) {
-    const forward = pass % 2 === 0;
-    const start = forward ? 1 : maxRank - 1;
-    const end = forward ? maxRank + 1 : -1;
-    const step = forward ? 1 : -1;
+      if (n.kind === "column") {
+        if (ins.length > 0) {
+          ports.push({
+            id: `in:${n.id}:__primary__`,
+            ...(fixedPos ? { x: 0, y: 28 } : {}),
+            width: 0,
+            height: 0,
+            layoutOptions: { "elk.port.side": "WEST" },
+          });
+        }
+        if ((outEdgesByNode.get(n.id) || []).length > 0) {
+          ports.push({
+            id: `out:${n.id}:__primary__`,
+            ...(fixedPos ? { x: box.w, y: 28 } : {}),
+            width: 0,
+            height: 0,
+            layoutOptions: { "elk.port.side": "EAST" },
+          });
+        }
+      } else {
+        ins.forEach((e, idx) => {
+          e.dstPortIdx = idx;
+          ports.push({
+            id: inPortKey(e),
+            ...(fixedPos ? { x: 0, y: box.bodyStartY + (idx + 0.5) * box.rowH } : {}),
+            width: 0,
+            height: 0,
+            layoutOptions: { "elk.port.side": "WEST" },
+          });
+        });
 
-    for (let r = start; r !== end; r += step) {
-      const refLayer = layers[r - step];
-      if (!refLayer || !refLayer.length) continue;
-      const posIdx = new Map(refLayer.map((it, idx) => [it.id, idx]));
-
-      const scores = new Map();
-      layers[r].forEach((it, origIdx) => {
-        const rel = forward ? inAdj.get(it.id) : outAdj.get(it.id);
-        let sum = 0;
-        let cnt = 0;
-        for (const e of rel || []) {
-          if (e.isBackEdge) continue;
-          const otherId = forward ? e.from : e.to;
-          if (posIdx.has(otherId)) {
-            sum += posIdx.get(otherId);
-            cnt++;
-          } else {
-            // Also consider longer-span neighbors by their rank-layer index
-            const other = itemById.get(otherId);
-            if (other) {
-              const otherLayer = layers[other.rank];
-              const idx = otherLayer ? otherLayer.indexOf(other) : -1;
-              if (idx >= 0) {
-                sum += idx;
-                cnt++;
-              }
+        const usedOuts = new Set((outEdgesByNode.get(n.id) || []).map(outPortKey));
+        const primaryId = `out:${n.id}:__primary__`;
+        if (usedOuts.has(primaryId)) {
+          ports.push({
+            id: primaryId,
+            ...(fixedPos ? { x: box.w, y: box.bodyStartY + 0.5 * box.rowH } : {}),
+            width: 0,
+            height: 0,
+            layoutOptions: { "elk.port.side": "EAST" },
+          });
+        }
+        if (n.kind !== "op") {
+          const visCols = (n.columns || []).slice(0, MAX_VIS_COLS);
+          visCols.forEach((c, idx) => {
+            const pid = `out:${n.id}:${c.name}`;
+            if (usedOuts.has(pid)) {
+              ports.push({
+                id: pid,
+                ...(fixedPos ? { x: box.w, y: box.bodyStartY + (idx + 1.5) * box.rowH } : {}),
+                width: 0,
+                height: 0,
+                layoutOptions: { "elk.port.side": "EAST" },
+              });
             }
-          }
+          });
         }
-        scores.set(it.id, cnt > 0 ? sum / cnt : origIdx);
-      });
-
-      layers[r].sort((a, b) => (scores.get(a.id) || 0) - (scores.get(b.id) || 0));
-    }
-  }
-
-  // 5. Variable-width layer X positions & centered Y positions
-  const layerMaxW = layers.map((layer) => layer.reduce((m, it) => Math.max(m, it.w), 0));
-  const layerHeights = layers.map((layer) =>
-    layer.reduce((acc, it, i) => acc + it.h + (i > 0 ? rowGap : 0), 0)
-  );
-  const maxColH = layerHeights.reduce((a, b) => Math.max(a, b), 0);
-
-  let curX = marginX;
-  layers.forEach((layer, r) => {
-    let curY = marginY + Math.max(0, (maxColH - layerHeights[r]) / 2);
-    for (const it of layer) {
-      it.x = curX;
-      it.y = curY;
-      curY += it.h + rowGap;
-    }
-    curX += layerMaxW[r] + colGap;
-  });
-
-  // 6. Vertical alignment refinement (align source-only / sparse columns with neighbors)
-  for (let pass = 0; pass < 2; pass++) {
-    const order = pass === 0
-      ? Array.from({ length: maxRank + 1 }, (_, i) => maxRank - i)
-      : Array.from({ length: maxRank + 1 }, (_, i) => i);
-    for (const r of order) {
-      const layer = layers[r];
-      if (!layer.length) continue;
-      const desired = layer.map((it) => {
-        const neighbors = [];
-        for (const e of outAdj.get(it.id) || []) {
-          if (!e.isBackEdge && itemById.has(e.to)) neighbors.push(itemById.get(e.to));
-        }
-        for (const e of inAdj.get(it.id) || []) {
-          if (!e.isBackEdge && itemById.has(e.from)) neighbors.push(itemById.get(e.from));
-        }
-        if (!neighbors.length) return it.y;
-        const avgCenterY =
-          neighbors.reduce((s, nb) => s + nb.y + nb.h / 2, 0) / neighbors.length;
-        return avgCenterY - it.h / 2;
-      });
-
-      // Apply desired Y while strictly preserving order and rowGap
-      let minAllowedY = marginY;
-      for (let i = 0; i < layer.length; i++) {
-        const it = layer[i];
-        it.y = Math.max(minAllowedY, desired[i]);
-        minAllowedY = it.y + it.h + rowGap;
       }
-      // Pull upward if bottom exceeded maxColH + marginY and there is slack above
-      const maxBottom = marginY + maxColH;
-      const last = layer[layer.length - 1];
-      if (last.y + last.h > maxBottom) {
-        let maxAllowedBot = maxBottom;
-        for (let i = layer.length - 1; i >= 0; i--) {
-          const it = layer[i];
-          if (it.y + it.h > maxAllowedBot) {
-            it.y = Math.max(marginY, maxAllowedBot - it.h);
-          }
-          maxAllowedBot = it.y - rowGap;
-        }
-        // Final forward sweep to ensure zero overlap if column is taller than maxColH
-        let prevBot = marginY;
-        for (let i = 0; i < layer.length; i++) {
-          if (layer[i].y < prevBot) layer[i].y = prevBot;
-          prevBot = layer[i].y + layer[i].h + rowGap;
-        }
+
+      return {
+        id: n.id,
+        width: box.w,
+        height: box.h,
+        ports,
+        layoutOptions: {
+          "elk.portConstraints": fixedPos ? "FIXED_POS" : "FIXED_SIDE",
+        },
+      };
+    });
+
+    const elkEdges = compEdges.map((e) => ({
+      id: `e${edgeIndexMap.get(e)}`,
+      sources: [outPortKey(e)],
+      targets: [inPortKey(e)],
+    }));
+
+    return { id: "root", layoutOptions: ELK_OPTIONS, children, edges: elkEdges };
+  };
+
+  let portOrder = null;
+  const pass1 = buildTree(false, null);
+  if (needsPortOpt) {
+    const prelim = await elk.layout(pass1);
+    portOrder = new Map();
+    for (const child of prelim.children || []) {
+      if (child.ports && child.ports.length) {
+        const m = new Map();
+        for (const p of child.ports) m.set(p.id, p.y || 0);
+        portOrder.set(child.id, m);
       }
     }
   }
 
-  // Normalize so minX === marginX and minY === marginY
+  const result = await elk.layout(buildTree(true, portOrder));
+  const posById = new Map();
+  let minX = Infinity;
   let minY = Infinity;
+  for (const child of result.children || []) {
+    const x = child.x || 0;
+    const y = child.y || 0;
+    posById.set(child.id, { x, y });
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+  }
+  if (!Number.isFinite(minX)) minX = 0;
+  if (!Number.isFinite(minY)) minY = 0;
+
   let maxX = 0;
   let maxY = 0;
-  for (const it of items) {
-    if (it.y < minY) minY = it.y;
-  }
-  const shiftY = Number.isFinite(minY) ? marginY - minY : 0;
-  for (const it of items) {
-    it.y += shiftY;
-    maxX = Math.max(maxX, it.x + it.w);
-    maxY = Math.max(maxY, it.y + it.h);
+  for (const n of compNodes) {
+    const p = posById.get(n.id) || { x: 0, y: 0 };
+    n.x = round2(p.x - minX);
+    n.y = round2(p.y - minY);
+    maxX = Math.max(maxX, n.x + n.w);
+    maxY = Math.max(maxY, n.y + n.h);
   }
 
-  return { width: maxX - marginX, height: maxY - marginY, layers };
+  const rawRoutes = extractEdgeRoutes(result);
+  const routes = new Map();
+  for (const e of compEdges) {
+    const pts = rawRoutes.get(`e${edgeIndexMap.get(e)}`) || [];
+    routes.set(
+      e,
+      pts.map((pt) => ({ x: round2(pt.x - minX), y: round2(pt.y - minY) }))
+    );
+  }
+
+  return {
+    key: compNodes.map((n) => n.id).sort()[0] || "",
+    nodeCount: compNodes.length,
+    width: maxX,
+    height: maxY,
+    nodes: compNodes,
+    edges: compEdges,
+    routes,
+  };
 }
 
-function layoutDag(nodes, edges, groupMetaById) {
+async function layoutDag(nodes, edges) {
   const nodeById = new Map(nodes.map((n) => [n.id, n]));
-  const metaMap = groupMetaById instanceof Map ? groupMetaById : new Map();
+  const validEdges = edges.filter(
+    (e) => nodeById.has(e.from) && nodeById.has(e.to) && e.from !== e.to
+  );
 
   for (const n of nodes) {
     n.inDegree = 0;
     n.outDegree = 0;
   }
-  for (const e of edges) {
-    if (!nodeById.has(e.from) || !nodeById.has(e.to)) continue;
+  for (const e of validEdges) {
     nodeById.get(e.from).outDegree++;
     nodeById.get(e.to).inDegree++;
   }
 
-  for (const n of nodes) {
-    const hasComputed = (n.columns || []).some((c) => c.isComputed);
-    n.w = hasComputed ? 364 : NODE_W;
-    n.h = estimateNodeHeight(n);
+  markBackEdges(nodes, validEdges);
+
+  const adj = new Map(nodes.map((n) => [n.id, new Set()]));
+  for (const e of validEdges) {
+    adj.get(e.from).add(e.to);
+    adj.get(e.to).add(e.from);
   }
 
-  // Build group descriptors
+  const visited = new Set();
+  const components = [];
+  for (const n of nodes) {
+    if (visited.has(n.id)) continue;
+    const compSet = new Set();
+    const q = [n.id];
+    visited.add(n.id);
+    while (q.length) {
+      const cur = q.shift();
+      compSet.add(cur);
+      for (const nxt of adj.get(cur) || []) {
+        if (!visited.has(nxt)) {
+          visited.add(nxt);
+          q.push(nxt);
+        }
+      }
+    }
+    components.push({
+      nodes: nodes.filter((x) => compSet.has(x.id)),
+      edges: validEdges.filter((e) => compSet.has(e.from) && compSet.has(e.to)),
+    });
+  }
+
+  const edgeIndexMap = new Map(validEdges.map((e, i) => [e, i]));
+  const laidOut = await Promise.all(
+    components.map((c) => layoutComponent(c.nodes, c.edges, edgeIndexMap))
+  );
+  const packed = packComponents(laidOut);
+
+  let totalMaxX = 0;
+  let totalMaxY = 0;
+  for (const { component, ox, oy } of packed) {
+    const sx = ox + MARGIN_X;
+    const sy = oy + MARGIN_Y;
+    for (const n of component.nodes) {
+      n.x = round2(n.x + sx);
+      n.y = round2(n.y + sy);
+      totalMaxX = Math.max(totalMaxX, n.x + n.w);
+      totalMaxY = Math.max(totalMaxY, n.y + n.h);
+    }
+    for (const e of component.edges) {
+      const pts = (component.routes.get(e) || []).map((pt) => ({
+        x: round2(pt.x + sx),
+        y: round2(pt.y + sy),
+      }));
+      e.routePoints = pts;
+      e.srcPortPos = pts.length > 0 ? pts[0] : null;
+      e.dstPortPos = pts.length > 0 ? pts[pts.length - 1] : null;
+    }
+  }
+
   const groupMembers = new Map();
   for (const n of nodes) {
     if (!n.groupId) continue;
     if (!groupMembers.has(n.groupId)) {
-      const meta = metaMap.get(n.groupId);
-      groupMembers.set(
-        n.groupId,
-        meta
-          ? Object.assign({ memberIds: [], visible: true }, meta)
-          : {
-              id: n.groupId,
-              label: n.groupLabel,
-              kind: n.groupKind,
-              memberIds: [],
-              visible: true,
-            }
-      );
+      groupMembers.set(n.groupId, {
+        id: n.groupId,
+        label: n.groupLabel,
+        kind: n.groupKind,
+        memberIds: [],
+        visible: true,
+      });
     }
     groupMembers.get(n.groupId).memberIds.push(n.id);
   }
   const groups = Array.from(groupMembers.values());
-
-  // 1. Inner local Sugiyama layout for every table container
-  const tableContainers = new Map();
-  const nodeToContainer = new Map();
-  const memberRelPos = new Map();
-
   for (const g of groups) {
-    if (g.kind !== "table") continue;
-    tableContainers.set(g.id, g);
-    const memberSet = new Set(g.memberIds);
-    const memberNodes = g.memberIds.map((id) => nodeById.get(id)).filter(Boolean);
-    for (const m of memberNodes) nodeToContainer.set(m.id, g.id);
-
-    const innerEdges = edges.filter((e) => memberSet.has(e.from) && memberSet.has(e.to));
-    const innerItems = memberNodes.map((m) => ({ id: m.id, w: m.w, h: m.h, node: m }));
-    const res = runSugiyama(innerItems, innerEdges, {
-      colGap: INNER_COL_GAP,
-      rowGap: INNER_ROW_GAP,
-      marginX: 0,
-      marginY: 0,
-      sweeps: 8,
-    });
-
-    g.w = res.width + CONTAINER_PAD * 2;
-    g.h = CONTAINER_HEADER_H + CONTAINER_PAD + res.height + CONTAINER_PAD;
-    for (const it of innerItems) {
-      it.node.localRank = it.rank;
-      memberRelPos.set(it.id, {
-        rx: CONTAINER_PAD + it.x,
-        ry: CONTAINER_HEADER_H + CONTAINER_PAD + it.y,
-      });
-    }
-  }
-
-  // 2. Outer macro Sugiyama layout (containers + standalone nodes)
-  const macroItems = [];
-  for (const g of tableContainers.values()) {
-    macroItems.push({ id: g.id, w: g.w, h: g.h, isContainer: true, group: g });
-  }
-  for (const n of nodes) {
-    if (nodeToContainer.has(n.id)) continue;
-    macroItems.push({ id: n.id, w: n.w, h: n.h, isContainer: false, node: n });
-  }
-
-  const macroEdgeMap = new Map();
-  const macroEdges = [];
-  for (const e of edges) {
-    if (!nodeById.has(e.from) || !nodeById.has(e.to)) continue;
-    const fromMacro = nodeToContainer.get(e.from) || e.from;
-    const toMacro = nodeToContainer.get(e.to) || e.to;
-    if (fromMacro === toMacro) continue;
-    const key = `${fromMacro}->${toMacro}`;
-    if (!macroEdgeMap.has(key)) {
-      const me = { from: fromMacro, to: toMacro, isBackEdge: false, rawEdges: [e] };
-      macroEdgeMap.set(key, me);
-      macroEdges.push(me);
-    } else {
-      macroEdgeMap.get(key).rawEdges.push(e);
-    }
-  }
-
-  runSugiyama(macroItems, macroEdges, {
-    colGap: OUTER_COL_GAP,
-    rowGap: OUTER_ROW_GAP,
-    marginX: MARGIN_X,
-    marginY: MARGIN_Y,
-    sweeps: 8,
-  });
-
-  for (const me of macroEdges) {
-    if (me.isBackEdge) {
-      for (const e of me.rawEdges) e.isBackEdge = true;
-    }
-  }
-
-  // 3. Commit final positions & shift container members
-  for (const it of macroItems) {
-    if (it.isContainer) {
-      const g = it.group;
-      g.x = it.x;
-      g.y = it.y;
-      g.rank = it.rank;
-      g.visible = true;
-      for (const mid of g.memberIds) {
-        const m = nodeById.get(mid);
-        const rel = memberRelPos.get(mid);
-        if (!m || !rel) continue;
-        m.x = g.x + rel.rx;
-        m.y = g.y + rel.ry;
-        m.rank = it.rank;
-      }
-    } else {
-      it.node.x = it.x;
-      it.node.y = it.y;
-      it.node.rank = it.rank;
-    }
-  }
-
-  // 4. Compute bounds for non-table groups (loop / fn)
-  for (const g of groups) {
-    if (g.kind === "table") continue;
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
-    let cnt = 0;
     for (const id of g.memberIds) {
       const m = nodeById.get(id);
       if (!m) continue;
@@ -367,29 +292,27 @@ function layoutDag(nodes, edges, groupMetaById) {
       minY = Math.min(minY, m.y);
       maxX = Math.max(maxX, m.x + m.w);
       maxY = Math.max(maxY, m.y + m.h);
-      cnt++;
     }
-    if (cnt > 0) {
-      g.x = minX - 20;
-      g.y = minY - 36;
-      g.w = maxX - minX + 40;
-      g.h = maxY - minY + 54;
+    if (Number.isFinite(minX)) {
+      g.x = round2(minX - 20);
+      g.y = round2(minY - 36);
+      g.w = round2(maxX - minX + 40);
+      g.h = round2(maxY - minY + 54);
       g.visible = true;
     } else {
       g.visible = false;
     }
   }
 
-  const totalW =
-    macroItems.length > 0
-      ? macroItems.reduce((acc, it) => Math.max(acc, it.x + it.w), 0) + MARGIN_X
-      : 600;
-  const totalH =
-    macroItems.length > 0
-      ? macroItems.reduce((acc, it) => Math.max(acc, it.y + it.h), 0) + MARGIN_Y
-      : 400;
-
-  return { nodes, edges, groups, bounds: { width: totalW, height: totalH } };
+  return {
+    nodes,
+    edges: validEdges,
+    groups,
+    bounds: {
+      width: nodes.length ? round2(totalMaxX + MARGIN_X) : 600,
+      height: nodes.length ? round2(totalMaxY + MARGIN_Y) : 400,
+    },
+  };
 }
 
-module.exports = { layoutDag, estimateNodeHeight, runSugiyama };
+module.exports = { layoutDag, computeNodeBox, packComponents, ELK_OPTIONS };

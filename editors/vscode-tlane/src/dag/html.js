@@ -9,7 +9,6 @@ const WEBVIEW_SCRIPTS = [
   "geometry.js",
   "layout.js",
   "routing.js",
-  "render_containers.js",
   "render_scene.js",
   "render_nodes.js",
   "menus.js",
@@ -72,8 +71,7 @@ ${css}
     <button class="hud-btn hud-zoom" id="zoomResetBtn" title="Reset zoom to 100%">100%</button>
     <button class="hud-btn icon-only" id="zoomInBtn" title="Zoom in (+)">+</button>
     <div class="hud-div"></div>
-    <button class="hud-btn" id="toggleTablesBtn" title="Collapse or expand all table containers">Collapse Tables</button>
-    <button class="hud-btn" id="autoLayoutBtn" title="Recompute layered layout">Auto-Layout</button>
+    <button class="hud-btn" id="autoLayoutBtn" title="Restore ELK orthogonal layout">Auto-Layout</button>
     <button class="hud-btn" id="refreshBtn" title="Refresh fg plan status">Refresh Plan</button>
     <div class="hud-div" id="countsDiv"></div>
     <div class="hud-counts" id="hudCounts"></div>

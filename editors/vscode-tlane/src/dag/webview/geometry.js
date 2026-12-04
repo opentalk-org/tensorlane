@@ -1,9 +1,10 @@
 // -------------------------------------------------------------------------
-// Classification, Socket Ordering & Container Geometry Helpers
+// Flat 5-Kind Classification, Socket Positioning & Group Bounds Geometry
 // -------------------------------------------------------------------------
 function classifyNodeHeader(n) {
+  if (n.kind === "column") return KIND_HEADERS.column;
   if (n.kind === "op") return KIND_HEADERS.op;
-  if (n.isEditableRoot) return KIND_HEADERS.editable;
+  if (n.kind === "editable" || n.isEditableRoot) return KIND_HEADERS.editable;
   if (n.kind === "actor") return KIND_HEADERS.actor;
   if (n.kind === "view") return KIND_HEADERS.view;
   if (n.kind === "table" || n.kind === "loop") return KIND_HEADERS.table;
@@ -23,10 +24,12 @@ function socketColorForType(typeStr) {
 }
 
 function primaryOutputMeta(n) {
+  if (n.kind === "column") return { label: n.name, color: TYPE_COLORS.table, typeStr: n.typeStr || "col" };
+  if (n.kind === "op") return { label: n.targetColumn || "out", color: KIND_HEADERS.op.accent, typeStr: "op" };
   if (n.isStreamSplit) return { label: "stream", color: TYPE_COLORS.table, typeStr: "stream" };
   if (n.kind === "actor") return { label: "actor", color: KIND_HEADERS.actor.accent, typeStr: "actor" };
   if (n.kind === "view") return { label: "view", color: KIND_HEADERS.view.accent, typeStr: "view" };
-  if (n.kind === "table" || n.kind === "loop" || n.isEditableRoot) {
+  if (n.kind === "editable" || n.kind === "table" || n.kind === "loop" || n.isEditableRoot) {
     return { label: "table", color: TYPE_COLORS.table, typeStr: "table" };
   }
   return { label: "value", color: KIND_HEADERS.value.accent, typeStr: "value" };
@@ -39,23 +42,57 @@ function shortTypeLabel(typeStr) {
   return s.slice(0, 11) + "…";
 }
 
-function isNodeHiddenByContainer(n) {
-  if (!n) return false;
-  const cid = nodeToContainer.get(n.id);
-  return Boolean(cid && collapsedContainers.has(cid));
-}
-
-function isContainerInMacroLod(_g) {
-  return false;
-}
-
 function computeNodeSocketsAndSize(n) {
+  const inEdges = (incomingByNode.get(n.id) || []).slice();
+  inEdges.sort((a, b) => (a.dstPortIdx != null ? a.dstPortIdx : 0) - (b.dstPortIdx != null ? b.dstPortIdx : 0));
+
+  // Compact column card (178 x 56, single left & right sockets at y = 28)
+  if (n.kind === "column") {
+    n.w = COLUMN_W;
+    n.h = COLUMN_H;
+    const parentNode = n.table ? nodeMap.get(n.table) : null;
+    const accent =
+      parentNode && (parentNode.kind === "editable" || parentNode.isEditableRoot)
+        ? KIND_HEADERS.editable.accent
+        : KIND_HEADERS.table.accent;
+    n._colAccent = accent;
+    n._inputs = inEdges.map((e, idx) => ({
+      edge: e,
+      from: e.from,
+      label: e.toPort || e.from,
+      color: e.isBackEdge ? PALETTE.backEdge : KIND_HEADERS.op.accent,
+      isBackEdge: Boolean(e.isBackEdge),
+      idx,
+      x: n.x,
+      y: n.y + COLUMN_H / 2,
+    }));
+    n._outputs = [
+      {
+        key: "__primary__",
+        label: n.name,
+        typeStr: "",
+        color: accent,
+        isPrimary: true,
+        x: n.x + n.w,
+        y: n.y + COLUMN_H / 2,
+      },
+    ];
+    n._hasMore = false;
+    n._moreRect = null;
+    n._chevronRect = null;
+    return;
+  }
+
   const isCollapsed = collapsedNodes.has(n.id);
-  const inEdges = incomingByNode.get(n.id) || [];
+  const isOp = n.kind === "op";
+  const hdrH = isOp ? OP_HEADER_H : HEADER_H;
+  const rowH = isOp ? OP_SOCKET_ROW_H : SOCKET_ROW_H;
+  const padTop = isOp ? 6 : PAD_TOP;
+  const padBot = isOp ? 8 : PAD_BOT;
   const cols = n.columns || [];
   const expandAll = expandedColsNodes.has(n.id);
-  const hasMore = cols.length > MAX_VISIBLE_COLS;
-  const visibleCols = expandAll ? cols : cols.slice(0, MAX_VISIBLE_COLS);
+  const hasMore = !isOp && cols.length > MAX_VISIBLE_COLS;
+  const visibleCols = isOp ? [] : expandAll ? cols : cols.slice(0, MAX_VISIBLE_COLS);
 
   const primaryOut = primaryOutputMeta(n);
   const inputs = inEdges.map((e, idx) => {
@@ -64,12 +101,16 @@ function computeNodeSocketsAndSize(n) {
       e.fromPort && srcNode && srcNode.columns
         ? srcNode.columns.find((c) => c.name === e.fromPort)
         : null;
-    const srcMeta = srcNode ? primaryOutputMeta(srcNode) : { color: TYPE_COLORS.table, typeStr: "table" };
+    const srcMeta = srcNode ? primaryOutputMeta(srcNode) : { color: TYPE_COLORS.table };
     const portColor = srcCol ? socketColorForType(srcCol.typeStr) : srcMeta.color;
-    const label = e.fromPort
+    const label = e.toPort
+      ? e.toPort
+      : e.fromPort
       ? e.fromPort
       : e.depKind === "stream"
-      ? "stream(" + e.from + ")"
+      ? "stream(" + (srcNode ? srcNode.name : e.from) + ")"
+      : srcNode
+      ? srcNode.name
       : e.from;
     return {
       edge: e,
@@ -83,9 +124,8 @@ function computeNodeSocketsAndSize(n) {
     };
   });
 
-  const outputs = [];
-  if (!(n.kind === "op" && visibleCols.length > 0)) {
-    outputs.push({
+  const outputs = [
+    {
       key: "__primary__",
       label: primaryOut.label,
       typeStr: "",
@@ -93,27 +133,21 @@ function computeNodeSocketsAndSize(n) {
       isPrimary: true,
       x: 0,
       y: 0,
-    });
-  }
-  const hasComputedCols = visibleCols.some((c) => c.isComputed);
+    },
+  ];
   for (const c of visibleCols) {
     outputs.push({
       key: c.name,
       label: c.name,
       typeStr: shortTypeLabel(c.typeStr),
-      isComputed: Boolean(c.isComputed),
-      opName: c.opName || null,
-      tier: c.tier || null,
-      status: c.status || null,
-      color: c.isComputed ? KIND_HEADERS.op.accent : socketColorForType(c.typeStr),
+      color: socketColorForType(c.typeStr),
       isPrimary: false,
       x: 0,
       y: 0,
     });
   }
 
-  n.w = hasComputedCols ? 364 : DEFAULT_NODE_W;
-  n._hasComputedCols = hasComputedCols;
+  n.w = isOp ? OP_NODE_W : DEFAULT_NODE_W;
   n._inputs = inputs;
   n._outputs = outputs;
   n._hasMore = hasMore;
@@ -121,8 +155,8 @@ function computeNodeSocketsAndSize(n) {
   n._expandedCols = expandAll;
 
   if (isCollapsed) {
-    n.h = HEADER_H;
-    const midY = n.y + HEADER_H / 2;
+    n.h = hdrH;
+    const midY = n.y + hdrH / 2;
     for (const inp of inputs) {
       inp.x = n.x;
       inp.y = midY;
@@ -133,25 +167,25 @@ function computeNodeSocketsAndSize(n) {
     }
     n._moreRect = null;
   } else {
-    const hasOps = n.kind !== "op" && !n._hasComputedCols && n.ops && n.ops.length > 0;
-    const opH = hasOps ? OP_BAR_H : 0;
+    const hasTune = isOp && n.tuningBadges && n.tuningBadges.length > 0;
+    const tuneH = hasTune ? TUNE_BAR_H : 0;
     const rows = Math.max(1, inputs.length, outputs.length);
     const moreH = hasMore ? MORE_FOOTER_H : 0;
-    n.h = HEADER_H + opH + PAD_TOP + rows * SOCKET_ROW_H + moreH + PAD_BOT;
+    n.h = hdrH + tuneH + padTop + rows * rowH + moreH + padBot;
 
-    const bodyStartY = n.y + HEADER_H + opH + PAD_TOP;
+    const bodyStartY = n.y + hdrH + tuneH + padTop;
     for (let i = 0; i < inputs.length; i++) {
       inputs[i].x = n.x;
-      inputs[i].y = bodyStartY + i * SOCKET_ROW_H + SOCKET_ROW_H / 2;
+      inputs[i].y = bodyStartY + (i + 0.5) * rowH;
     }
     for (let i = 0; i < outputs.length; i++) {
       outputs[i].x = n.x + n.w;
-      outputs[i].y = bodyStartY + i * SOCKET_ROW_H + SOCKET_ROW_H / 2;
+      outputs[i].y = bodyStartY + (i + 0.5) * rowH;
     }
     if (hasMore) {
       n._moreRect = {
         x: n.x + 8,
-        y: bodyStartY + rows * SOCKET_ROW_H + 2,
+        y: bodyStartY + rows * rowH + 2,
         w: n.w - 16,
         h: MORE_FOOTER_H - 2,
       };
@@ -160,139 +194,11 @@ function computeNodeSocketsAndSize(n) {
     }
   }
 
-  n._chevronRect = { x: n.x + 6, y: n.y + 5, w: 20, h: 20 };
-}
-
-function getSourceEndpointY(e) {
-  const srcCid = nodeToContainer.get(e.from);
-  const dstCid = nodeToContainer.get(e.to);
-  if (srcCid && srcCid !== dstCid) {
-    const g = containerById.get(srcCid);
-    if (g && g._outPorts && g._outPorts.has(e)) return g._outPorts.get(e).y;
-    if (g) return g.y + g.h / 2;
-  }
-  const src = nodeMap.get(e.from);
-  if (!src) return 0;
-  const out =
-    (e.fromPort && src._outputs && src._outputs.find((o) => o.key === e.fromPort)) ||
-    (src._outputs && src._outputs[0]);
-  return out ? out.y : src.y + HEADER_H / 2;
-}
-
-function sortInputsBySourceY() {
-  for (const n of nodes) {
-    if (!n._inputs || n._inputs.length <= 1 || collapsedNodes.has(n.id)) continue;
-    n._inputs.sort((a, b) => getSourceEndpointY(a.edge) - getSourceEndpointY(b.edge));
-    const hasOps = n.kind !== "op" && !n._hasComputedCols && n.ops && n.ops.length > 0;
-    const opH = hasOps ? OP_BAR_H : 0;
-    const bodyStartY = n.y + HEADER_H + opH + PAD_TOP;
-    for (let i = 0; i < n._inputs.length; i++) {
-      n._inputs[i].idx = i;
-      n._inputs[i].x = n.x;
-      n._inputs[i].y = bodyStartY + i * SOCKET_ROW_H + SOCKET_ROW_H / 2;
-    }
-  }
-}
-
-function recomputeContainerRailPorts(g) {
-  const memberSet = new Set(g.memberIds || []);
-  const isCollapsed = collapsedContainers.has(g.id);
-
-  // External outgoing edges leaving this container
-  const extOut = [];
-  const extIn = [];
-  for (const e of edges) {
-    const fromIn = memberSet.has(e.from);
-    const toIn = memberSet.has(e.to);
-    if (fromIn && !toIn) extOut.push(e);
-    else if (!fromIn && toIn) extIn.push(e);
-  }
-
-  extOut.sort((a, b) => {
-    const da = nodeMap.get(a.to);
-    const db = nodeMap.get(b.to);
-    const ya = da ? da.y + da.h / 2 : 0;
-    const yb = db ? db.y + db.h / 2 : 0;
-    return ya - yb;
-  });
-  extIn.sort((a, b) => {
-    const sa = nodeMap.get(a.from);
-    const sb = nodeMap.get(b.from);
-    const ya = sa ? sa.y + sa.h / 2 : 0;
-    const yb = sb ? sb.y + sb.h / 2 : 0;
-    return ya - yb;
-  });
-
-  const outPorts = new Map();
-  const outList = [];
-  if (extOut.length > 0) {
-    const midY = isCollapsed
-      ? g.y + g.h / 2
-      : g.y + CONTAINER_HEADER_H + (g.h - CONTAINER_HEADER_H) / 2;
-    const port = { x: g.x + g.w, y: midY, color: TYPE_COLORS.table };
-    for (const e of extOut) outPorts.set(e, port);
-    outList.push(port);
-  }
-  g._outPorts = outPorts;
-  g._outPortList = outList;
-
-  const inPorts = new Map();
-  const inList = [];
-  if (extIn.length > 0) {
-    const midY = isCollapsed
-      ? g.y + g.h / 2
-      : g.y + CONTAINER_HEADER_H + (g.h - CONTAINER_HEADER_H) / 2;
-    const port = { x: g.x, y: midY, color: TYPE_COLORS.table };
-    for (const e of extIn) inPorts.set(e, port);
-    inList.push(port);
-  }
-  g._inPorts = inPorts;
-  g._inPortList = inList;
+  n._chevronRect = { x: n.x + 6, y: n.y + 4, w: 20, h: hdrH - 8 };
 }
 
 function recomputeGroupBounds() {
   for (const g of groups) {
-    if (g.kind === "table") {
-      if (collapsedContainers.has(g.id)) {
-        g.w = COLLAPSED_CONTAINER_W;
-        g.h = COLLAPSED_CONTAINER_H;
-        g.visible = true;
-        g._headerRect = { x: g.x, y: g.y, w: g.w, h: g.h };
-        g._chevronRect = { x: g.x + g.w - 28, y: g.y + 6, w: 22, h: 22 };
-        recomputeContainerRailPorts(g);
-        continue;
-      }
-
-      let minX = Infinity;
-      let minY = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      let count = 0;
-      for (const id of g.memberIds || []) {
-        const m = nodeMap.get(id);
-        if (!m) continue;
-        minX = Math.min(minX, m.x);
-        minY = Math.min(minY, m.y);
-        maxX = Math.max(maxX, m.x + m.w);
-        maxY = Math.max(maxY, m.y + m.h);
-        count++;
-      }
-      if (count > 0) {
-        g.x = minX - CONTAINER_PAD;
-        g.y = minY - CONTAINER_HEADER_H - CONTAINER_PAD;
-        g.w = maxX - minX + CONTAINER_PAD * 2;
-        g.h = maxY - minY + CONTAINER_HEADER_H + CONTAINER_PAD * 2;
-        g.visible = true;
-        g._headerRect = { x: g.x, y: g.y, w: g.w, h: CONTAINER_HEADER_H };
-        g._chevronRect = { x: g.x + g.w - 28, y: g.y + 6, w: 22, h: 22 };
-        recomputeContainerRailPorts(g);
-      } else {
-        g.visible = false;
-      }
-      continue;
-    }
-
-    // Non-table groups (loop / fn)
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
@@ -324,8 +230,4 @@ function updateAllNodeGeometry() {
     computeNodeSocketsAndSize(n);
   }
   recomputeGroupBounds();
-  sortInputsBySourceY();
-  for (const g of groups) {
-    if (g.kind === "table" && g.visible) recomputeContainerRailPorts(g);
-  }
 }

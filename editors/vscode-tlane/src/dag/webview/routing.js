@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------
-// Obstacle-Free Smooth Wire Routing (Zero Node-Overlap Bezier & Gutter Lanes)
+// ELK Orthogonal Polyline + Dynamic Fallback Wire Routing
 // -------------------------------------------------------------------------
 function pointInBox(x, y, b) {
   return x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
@@ -50,37 +50,14 @@ function bezierHitsBox(sx, sy, txp, typ, b) {
   return false;
 }
 
-function collectObstaclesForEdge(e) {
-  const srcCid = nodeToContainer.get(e.from) || null;
-  const dstCid = nodeToContainer.get(e.to) || null;
-  const isInternal = Boolean(srcCid && srcCid === dstCid);
-  const obs = [];
-
-  if (isInternal) {
-    const g = containerById.get(srcCid);
-    if (g && g.memberIds) {
-      for (const mid of g.memberIds) {
-        if (mid === e.from || mid === e.to) continue;
-        const m = nodeMap.get(mid);
-        if (m) obs.push({ x: m.x, y: m.y, w: m.w, h: m.h });
-      }
-    }
-    return { obs, container: g || null };
-  }
-
-  for (const g of containerById.values()) {
-    if (!g.visible || g.id === srcCid || g.id === dstCid) continue;
-    obs.push({ x: g.x, y: g.y, w: g.w, h: g.h });
-  }
-  for (const n of nodes) {
-    if (nodeToContainer.has(n.id)) continue;
-    if (n.id === e.from || n.id === e.to) continue;
-    obs.push({ x: n.x, y: n.y, w: n.w, h: n.h });
-  }
-  return { obs, container: null };
+function canUseElkRoute(e) {
+  if (!e.routePoints || e.routePoints.length < 2) return false;
+  if (userPositions.has(e.from) || userPositions.has(e.to)) return false;
+  if (collapsedNodes.has(e.from) || collapsedNodes.has(e.to)) return false;
+  return true;
 }
 
-function findClearGutterLane(sx, sy, txp, typ, spanObs, container) {
+function findClearGutterLane(sx, sy, txp, typ, spanObs) {
   const padY = 9;
   const intervals = spanObs
     .map((o) => [o.y - padY, o.y + o.h + padY])
@@ -95,15 +72,15 @@ function findClearGutterLane(sx, sy, txp, typ, spanObs, container) {
     }
   }
 
-  const cands = [];
-  const topY = merged[0][0] - 14;
-  cands.push({
-    y: topY,
-    kind: "top",
-    minY: -Infinity,
-    maxY: merged[0][0] - 5,
-    laneKey: "top:" + Math.round(topY / 16),
-  });
+  const cands = [
+    {
+      y: merged[0][0] - 14,
+      kind: "top",
+      minY: -Infinity,
+      maxY: merged[0][0] - 5,
+      laneKey: "top:" + Math.round((merged[0][0] - 14) / 16),
+    },
+  ];
 
   for (let i = 0; i < merged.length - 1; i++) {
     const gapTop = merged[i][1];
@@ -132,12 +109,7 @@ function findClearGutterLane(sx, sy, txp, typ, spanObs, container) {
   let best = cands[0];
   let bestCost = Infinity;
   for (const c of cands) {
-    let cost = Math.abs(c.y - sy) + Math.abs(c.y - typ);
-    if (container) {
-      const cTop = container.y + CONTAINER_HEADER_H + 6;
-      const cBot = container.y + container.h - 6;
-      if (c.y < cTop || c.y > cBot) cost += 120;
-    }
+    const cost = Math.abs(c.y - sy) + Math.abs(c.y - typ);
     if (cost < bestCost) {
       bestCost = cost;
       best = c;
@@ -148,33 +120,32 @@ function findClearGutterLane(sx, sy, txp, typ, spanObs, container) {
 
 function computeAllEdgeRoutes(visibleEdges) {
   const routes = new Map();
-  const routedEntries = [];
   const laneBuckets = new Map();
 
   for (const e of visibleEdges) {
     const pt = findEdgeEndpoints(e);
     if (!pt) continue;
 
-    const { obs, container } = collectObstaclesForEdge(e);
+    // Fast path: exact ELK orthogonal route when neither endpoint was manually dragged/collapsed
+    if (canUseElkRoute(e)) {
+      routes.set(e, { kind: "elk", pt, points: e.routePoints });
+      continue;
+    }
+
+    // Dynamic fallback routing for manually dragged / collapsed nodes
     const minX = Math.min(pt.sx, pt.tx);
     const maxX = Math.max(pt.sx, pt.tx);
     const padX = 7;
     const padY = 8;
-
     const spanObs = [];
     let hitsAny = false;
-    for (const o of obs) {
-      if (o.x + o.w + padX < minX + 2 || o.x - padX > maxX - 2) continue;
-      spanObs.push(o);
-      const inflated = {
-        x: o.x - padX,
-        y: o.y - padY,
-        w: o.w + padX * 2,
-        h: o.h + padY * 2,
-      };
-      if (!hitsAny && bezierHitsBox(pt.sx, pt.sy, pt.tx, pt.ty, inflated)) {
-        hitsAny = true;
-      }
+
+    for (const n of nodes) {
+      if (n.id === e.from || n.id === e.to) continue;
+      if (n.x + n.w + padX < minX + 2 || n.x - padX > maxX - 2) continue;
+      spanObs.push(n);
+      const inflated = { x: n.x - padX, y: n.y - padY, w: n.w + padX * 2, h: n.h + padY * 2 };
+      if (!hitsAny && bezierHitsBox(pt.sx, pt.sy, pt.tx, pt.ty, inflated)) hitsAny = true;
     }
 
     const isBack = Boolean(e.isBackEdge || pt.tx < pt.sx - 12);
@@ -182,44 +153,38 @@ function computeAllEdgeRoutes(visibleEdges) {
       routes.set(e, { kind: "bezier", pt });
       continue;
     }
-
     if (!spanObs.length) {
       routes.set(e, { kind: "back", pt });
       continue;
     }
 
-    const lane = findClearGutterLane(pt.sx, pt.sy, pt.tx, pt.ty, spanObs, container);
+    const lane = findClearGutterLane(pt.sx, pt.sy, pt.tx, pt.ty, spanObs);
     const entry = { edge: e, pt, lane, spanObs };
-    routedEntries.push(entry);
     if (!laneBuckets.has(lane.laneKey)) laneBuckets.set(lane.laneKey, []);
     laneBuckets.get(lane.laneKey).push(entry);
   }
 
-  // Assign clean per-wire lane stagger (7px tracks) and stub offsets
   for (const bucket of laneBuckets.values()) {
     bucket.sort((a, b) => a.pt.sy - b.pt.sy);
     const count = bucket.length;
     for (let i = 0; i < count; i++) {
-      const entry = bucket[i];
-      const { pt, lane, spanObs } = entry;
+      const { edge, pt, lane, spanObs } = bucket[i];
       const centeredIdx = i - (count - 1) / 2;
       let gutterY = lane.y + centeredIdx * 7;
       if (lane.kind === "top") gutterY = lane.y - i * 7;
       else if (lane.kind === "bot") gutterY = lane.y + i * 7;
       else gutterY = Math.max(lane.minY, Math.min(lane.maxY, gutterY));
 
-      const leftMostObsX = spanObs.reduce((m, o) => Math.min(m, o.x), Infinity);
-      const rightMostObsX = spanObs.reduce((m, o) => Math.max(m, o.x + o.w), -Infinity);
+      const leftObs = spanObs.reduce((m, o) => Math.min(m, o.x), Infinity);
+      const rightObs = spanObs.reduce((m, o) => Math.max(m, o.x + o.w), -Infinity);
 
       let stubOutX;
       let stubInX;
       if (pt.tx >= pt.sx - 12) {
-        const maxSafeOut = Number.isFinite(leftMostObsX) ? leftMostObsX - 14 : pt.sx + 24;
-        const minSafeIn = Number.isFinite(rightMostObsX) ? rightMostObsX + 14 : pt.tx - 24;
-        const baseOut = Math.min(pt.sx + 24 + (i % 4) * 6, maxSafeOut);
-        const baseIn = Math.max(pt.tx - 24 - (i % 4) * 6, minSafeIn);
-        stubOutX = Math.max(pt.sx + 10, baseOut);
-        stubInX = Math.min(pt.tx - 10, baseIn);
+        const maxSafeOut = Number.isFinite(leftObs) ? leftObs - 14 : pt.sx + 24;
+        const minSafeIn = Number.isFinite(rightObs) ? rightObs + 14 : pt.tx - 24;
+        stubOutX = Math.max(pt.sx + 10, Math.min(pt.sx + 24 + (i % 4) * 6, maxSafeOut));
+        stubInX = Math.min(pt.tx - 10, Math.max(pt.tx - 24 - (i % 4) * 6, minSafeIn));
         if (stubOutX > stubInX) {
           const mid = (pt.sx + pt.tx) / 2;
           stubOutX = mid;
@@ -230,34 +195,43 @@ function computeAllEdgeRoutes(visibleEdges) {
         stubInX = pt.tx - 24 - (i % 4) * 6;
       }
 
-      const points = [
-        { x: pt.sx, y: pt.sy },
-        { x: stubOutX, y: pt.sy },
-        { x: stubOutX, y: gutterY },
-        { x: stubInX, y: gutterY },
-        { x: stubInX, y: pt.ty },
-        { x: pt.tx, y: pt.ty },
-      ];
-      routes.set(entry.edge, { kind: "routed", pt, points });
+      routes.set(edge, {
+        kind: "routed",
+        pt,
+        points: [
+          { x: pt.sx, y: pt.sy },
+          { x: stubOutX, y: pt.sy },
+          { x: stubOutX, y: gutterY },
+          { x: stubInX, y: gutterY },
+          { x: stubInX, y: pt.ty },
+          { x: pt.tx, y: pt.ty },
+        ],
+      });
     }
   }
 
   return routes;
 }
 
+/** Draw orthogonal polyline with smooth quadratic corner fillets (exact metrics-viewer style). */
 function traceRoundedPolyline(points, radius) {
   if (!points || points.length < 2) return;
   ctx.beginPath();
   ctx.moveTo(points[0].x, points[0].y);
   for (let i = 1; i < points.length - 1; i++) {
-    const prev = points[i - 1];
-    const curr = points[i];
-    const next = points[i + 1];
-    const d1 = Math.hypot(curr.x - prev.x, curr.y - prev.y);
-    const d2 = Math.hypot(next.x - curr.x, next.y - curr.y);
-    const r = Math.min(radius, d1 / 2, d2 / 2);
-    if (r < 0.5) ctx.lineTo(curr.x, curr.y);
-    else ctx.arcTo(curr.x, curr.y, next.x, next.y, r);
+    const before = points[i - 1];
+    const point = points[i];
+    const after = points[i + 1];
+    const a = Math.hypot(point.x - before.x, point.y - before.y);
+    const b = Math.hypot(after.x - point.x, after.y - point.y);
+    if (a < 0.5 || b < 0.5) continue;
+    const r = Math.min(radius, a / 2, b / 2);
+    const x1 = point.x + ((before.x - point.x) / a) * r;
+    const y1 = point.y + ((before.y - point.y) / a) * r;
+    const x2 = point.x + ((after.x - point.x) / b) * r;
+    const y2 = point.y + ((after.y - point.y) / b) * r;
+    ctx.lineTo(x1, y1);
+    ctx.quadraticCurveTo(point.x, point.y, x2, y2);
   }
   const last = points[points.length - 1];
   ctx.lineTo(last.x, last.y);
@@ -265,8 +239,12 @@ function traceRoundedPolyline(points, radius) {
 
 function traceEdgeRoute(route) {
   const pt = route.pt;
+  if (route.kind === "elk" && route.points) {
+    traceRoundedPolyline(route.points, 8);
+    return;
+  }
   if (route.kind === "routed" && route.points) {
-    traceRoundedPolyline(route.points, 15);
+    traceRoundedPolyline(route.points, 12);
     return;
   }
   ctx.beginPath();
