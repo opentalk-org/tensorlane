@@ -66,6 +66,10 @@
           "match": "//.*$"
         },
         {
+          "name": "comment.line.number-sign.tlane",
+          "match": "#.*$"
+        },
+        {
           "name": "comment.block.tlane",
           "begin": "/\\*",
           "beginCaptures": {

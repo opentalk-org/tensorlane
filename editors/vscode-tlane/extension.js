@@ -769,10 +769,9 @@ function maskNonCode(text) {
   while (i < n) {
     const ch = chars[i];
     const next = i + 1 < n ? chars[i + 1] : "";
-    if (ch === "/" && next === "/") {
+    if ((ch === "/" && next === "/") || ch === "#") {
       chars[i] = " ";
-      chars[i + 1] = " ";
-      i += 2;
+      i++;
       while (i < n && chars[i] !== "\n") {
         chars[i] = " ";
         i++;
