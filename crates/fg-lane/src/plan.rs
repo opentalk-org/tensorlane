@@ -383,12 +383,23 @@ pub(crate) fn is_call_opt(a: &Arg) -> bool {
 
 pub(crate) fn is_untyped_dict(ty: &str) -> bool {
     let t: String = ty.chars().filter(|c| !c.is_whitespace()).collect();
-    let inner = t
-        .strip_prefix("Iterator[")
-        .or_else(|| t.strip_prefix("Iterable["))
-        .or_else(|| t.strip_prefix("Generator["))
-        .and_then(|s| s.strip_suffix(']'))
-        .map(|s| s.split(',').next().unwrap_or(s))
-        .unwrap_or(&t);
-    matches!(inner, "dict" | "Dict" | "Any" | "any" | "dict[str,Any]" | "Dict[str,Any]" | "Mapping[str,Any]")
+    let t = t.strip_suffix('?').unwrap_or(&t);
+    for part in t.split('|') {
+        let p = part.trim();
+        if matches!(
+            p,
+            "dict" | "Dict" | "Any" | "any" | "dict[str,Any]" | "Dict[str,Any]" | "Mapping[str,Any]"
+        ) {
+            return true;
+        }
+        for wrap in ["Iterator[", "Iterable[", "Generator[", "list[", "List[", "Sequence[", "Optional["] {
+            if let Some(inner) = p.strip_prefix(wrap).and_then(|s| s.strip_suffix(']')) {
+                let first = inner.split(',').next().unwrap_or(inner);
+                if is_untyped_dict(first) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }

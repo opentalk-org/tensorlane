@@ -57,13 +57,26 @@ def make_orders(n: int, start: int = 0, seed: int = 42) -> list[dict]:
     return rows
 
 
+class NormalizedOrder(TypedDict):
+    amount_usd: float
+    unit_usd: float
+    country_norm: str
+    is_crypto: bool
+
+
+class RiskScore(TypedDict):
+    score: float
+    band: str
+    amount_usd: float
+
+
 def normalize_order_batch(
     amount_cents: list[int],
     currency: list[str],
     items_count: list[int],
     country: list[str],
     payment_method: list[str],
-) -> list[dict]:
+) -> list[NormalizedOrder]:
     out = []
     for amt, cur, cnt, ctry, pm in zip(
         amount_cents, currency, items_count, country, payment_method
@@ -83,8 +96,8 @@ def normalize_order_batch(
 
 
 def risk_score_v1_batch(
-    norm: list[dict], ip_risk: list[float], is_new_account: list[bool]
-) -> list[dict]:
+    norm: list[NormalizedOrder], ip_risk: list[float], is_new_account: list[bool]
+) -> list[RiskScore]:
     out = []
     for nm, ipr, is_new in zip(norm, ip_risk, is_new_account):
         score = ipr * 45.0
