@@ -3,6 +3,7 @@
 const vscode = require("vscode");
 const path = require("path");
 const { SidebarItem } = require("./helpers");
+const { getStatusForFile, inferStoreKind } = require("../core/status_cache");
 
 function formatShortStore(store, trunDir) {
   if (!store) return "";
@@ -44,11 +45,31 @@ class ConnectionsProvider {
     const items = [];
 
     if (runCtx && runCtx.trunPath) {
+      const status = await getStatusForFile(runCtx.trunPath);
+      const storeKind = String(
+        (status && status.ok && status.report && status.report.store_kind) ||
+          inferStoreKind(runCtx.store, runCtx.cluster)
+      ).toUpperCase();
       const targetText = runCtx.cluster || formatShortStore(runCtx.store, runCtx.trunDir);
-      const descParts = [runCtx.project, targetText].filter(Boolean);
+
+      let statusPill = `[${storeKind}]`;
+      let statusTooltip = null;
+      if (status && status.ok && status.counts) {
+        const c = status.counts;
+        const countParts = [`✓ ${c.inSync}`, `⚠ ${c.stale}`, `✦ ${c.notRun}`];
+        if (c.orphans > 0) {
+          countParts.push(`👻 ${c.orphans} orphan${c.orphans === 1 ? "" : "s"}`);
+        }
+        statusPill = `[${storeKind}] ${countParts.join(" · ")}`;
+        statusTooltip = `Status: ${countParts.join(" · ")}`;
+      }
+
+      const descParts = [statusPill, runCtx.project, targetText].filter(Boolean);
       const tooltipLines = [
         `Manifest: ${runCtx.trunPath}`,
         `Mode: ${runCtx.mode === "pinned" ? "Pinned .trun" : "Auto-following active file"}`,
+        `Environment: [${storeKind}]`,
+        statusTooltip,
         runCtx.project ? `Project: ${runCtx.project}` : null,
         runCtx.cluster ? `Cluster: ${runCtx.cluster}` : runCtx.store ? `Store: ${runCtx.store}` : null,
         runCtx.varFiles && runCtx.varFiles.length > 0
@@ -91,8 +112,9 @@ class ConnectionsProvider {
     }
 
     if (runCtx && runCtx.mode === "manual") {
+      const storeKind = inferStoreKind(runCtx.store, runCtx.cluster);
       const targetVal = runCtx.cluster || runCtx.store || "(unconfigured)";
-      const descParts = [runCtx.project, targetVal].filter(Boolean);
+      const descParts = [`[${storeKind}]`, runCtx.project, targetVal].filter(Boolean);
       items.push(
         new SidebarItem(runCtx.cluster ? "Remote Cluster" : "Manual Store", vscode.TreeItemCollapsibleState.None, {
           description: descParts.join(" · "),

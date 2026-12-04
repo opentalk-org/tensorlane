@@ -1,0 +1,340 @@
+//! Code <-> Store drift status (`StatusReport`) and upstream root-cause explanation (`ExplainReport`).
+
+use crate::ast::{Expr, Item};
+use crate::lower::{Lowered, PlanEntry, PlanReport, PlanStatus};
+use crate::resolve::Resolved;
+use fg_logic::ir::{Name, Node};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriftBucket { InSync, Stale, NotRun, Orphan }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreTableInfo {
+    pub name: String, pub kind: String, pub rows: Option<i64>, pub bytes: Option<i64>, pub job: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableStatusEntry {
+    pub name: String, pub kind: String, pub bucket: DriftBucket, pub rows: Option<i64>,
+    pub bytes: Option<i64>, pub job: Option<String>, pub source_file: Option<String>,
+    pub line: Option<usize>, pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusReport {
+    pub project: String, pub store: String, pub store_kind: String, pub manifest: String,
+    pub in_sync: Vec<TableStatusEntry>, pub stale: Vec<TableStatusEntry>,
+    pub not_run: Vec<TableStatusEntry>, pub orphans: Vec<TableStatusEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainCause { pub node: String, pub op_name: Option<String>, pub status: String, pub reason: String }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainReport {
+    pub project: String, pub store: String, pub target: String, pub bucket: DriftBucket,
+    pub rows: Option<i64>, pub job: Option<String>, pub source_file: Option<String>, pub line: Option<usize>,
+    pub root_causes: Vec<ExplainCause>, pub cached_upstream: usize, pub total_upstream: usize,
+}
+
+/// Classify a store URI into `"LOCAL" | "R2" | "S3" | "REMOTE"`.
+pub fn classify_store_kind(store_uri: &str) -> String {
+    let l = store_uri.to_ascii_lowercase();
+    if l.starts_with("r2://") || l.contains("r2.cloudflarestorage.com") { "R2".into() }
+    else if l.starts_with("s3://") { "S3".into() }
+    else if ["http://", "https://", "gs://", "az://"].iter().any(|p| l.starts_with(p)) { "REMOTE".into() }
+    else { "LOCAL".into() }
+}
+
+/// Build a Code <-> Store drift status report from resolved AST, lowered graph, plan diff, and store tables.
+pub fn build_status_report(
+    resolved: &Resolved, lowered: &Lowered, plan: &PlanReport, store_tables: &[StoreTableInfo],
+    manifest_path: &str, store_uri: &str, project: &str,
+) -> StatusReport {
+    let spans = collect_source_spans(resolved);
+    let plan_map: HashMap<&str, &PlanEntry> = plan.entries.iter().map(|e| (e.node.as_str(), e)).collect();
+    let store_map: HashMap<&str, &StoreTableInfo> = store_tables.iter().map(|t| (t.name.as_str(), t)).collect();
+    let symbols = collect_code_symbols(lowered);
+    let mut rep = StatusReport {
+        project: project.into(), store: store_uri.into(), store_kind: classify_store_kind(store_uri),
+        manifest: manifest_path.into(), in_sync: vec![], stale: vec![], not_run: vec![], orphans: vec![],
+    };
+    for (name, kind) in &symbols {
+        let st = store_map.get(name.as_str()).copied();
+        let (source_file, line) = spans.get(name.as_str()).cloned().unwrap_or((None, None));
+        let nodes = target_graph_nodes(lowered, name);
+        let a = analyze_target(&nodes, lowered, resolved, &plan_map);
+        let (bucket, reason) = classify_symbol(name, kind, st, &nodes, &a);
+        let e = TableStatusEntry {
+            name: name.clone(), kind: kind.clone(), bucket, rows: st.and_then(|s| s.rows),
+            bytes: st.and_then(|s| s.bytes), job: st.and_then(|s| s.job.clone()), source_file, line, reason,
+        };
+        match bucket {
+            DriftBucket::InSync => rep.in_sync.push(e),
+            DriftBucket::Stale => rep.stale.push(e),
+            DriftBucket::NotRun => rep.not_run.push(e),
+            DriftBucket::Orphan => rep.orphans.push(e),
+        }
+    }
+    for st in store_tables.iter().filter(|st| !is_ignored(&st.name) && !symbols.contains_key(&st.name)) {
+        rep.orphans.push(TableStatusEntry {
+            name: st.name.clone(), kind: st.kind.clone(), bucket: DriftBucket::Orphan, rows: st.rows,
+            bytes: st.bytes, job: st.job.clone(), source_file: None, line: None,
+            reason: Some("present in store but not declared in code".into()),
+        });
+    }
+    rep
+}
+
+/// Build an upstream root-cause explanation for `target` (table, view, value, or `table.col`).
+pub fn build_explain_report(
+    resolved: &Resolved, lowered: &Lowered, plan: &PlanReport, store_tables: &[StoreTableInfo],
+    target: &str, store_uri: &str, project: &str,
+) -> ExplainReport {
+    let spans = collect_source_spans(resolved);
+    let plan_map: HashMap<&str, &PlanEntry> = plan.entries.iter().map(|e| (e.node.as_str(), e)).collect();
+    let store_map: HashMap<&str, &StoreTableInfo> = store_tables.iter().map(|t| (t.name.as_str(), t)).collect();
+    let base = target.split('.').next().unwrap_or(target);
+    let st = store_map.get(base).copied();
+    let (source_file, line) = spans.get(target).or_else(|| spans.get(base)).cloned().unwrap_or((None, None));
+    let nodes = target_graph_nodes(lowered, target);
+    let a = analyze_target(&nodes, lowered, resolved, &plan_map);
+    let symbols = collect_code_symbols(lowered);
+    let kind = symbols.get(base).map(String::as_str).unwrap_or_else(|| st.map_or("table", |s| s.kind.as_str()));
+    let bucket = if !symbols.contains_key(base) && nodes.is_empty() && st.is_some() {
+        DriftBucket::Orphan
+    } else {
+        classify_symbol(target, kind, st, &nodes, &a).0
+    };
+    ExplainReport {
+        project: project.into(), store: store_uri.into(), target: target.into(), bucket,
+        rows: st.and_then(|s| s.rows), job: st.and_then(|s| s.job.clone()), source_file, line,
+        root_causes: a.root_causes, cached_upstream: a.cached_upstream, total_upstream: a.total_upstream,
+    }
+}
+
+struct TargetAnalysis {
+    own_stale: bool, own_new: bool, any_stale: bool, any_new: bool,
+    root_causes: Vec<ExplainCause>, cached_upstream: usize, total_upstream: usize,
+}
+
+fn classify_symbol(
+    name: &str, kind: &str, st: Option<&StoreTableInfo>, nodes: &[Name], a: &TargetAnalysis,
+) -> (DriftBucket, Option<String>) {
+    let cause = a.root_causes.first().map(|c| {
+        if c.node == name { c.reason.clone() } else { format!("upstream '{}': {}", c.node, c.reason) }
+    });
+    if nodes.is_empty() {
+        return match st {
+            Some(_) => (DriftBucket::InSync, None),
+            None => (DriftBucket::NotRun, Some("input table not yet seeded in store".into())),
+        };
+    }
+    if st.is_none() {
+        if matches!(kind, "value" | "actor") {
+            return if a.any_stale || a.own_stale { (DriftBucket::Stale, cause) }
+            else if a.own_new || a.any_new { (DriftBucket::NotRun, cause.or_else(|| Some("never executed in store".into()))) }
+            else { (DriftBucket::InSync, None) };
+        }
+        return (DriftBucket::NotRun, cause.or_else(|| Some("never executed in store".into())));
+    }
+    if a.any_stale || a.own_stale { (DriftBucket::Stale, cause) }
+    else if a.own_new {
+        if kind != "view" && st.and_then(|s| s.rows).is_none() {
+            (DriftBucket::NotRun, cause.or_else(|| Some("never executed in store".into())))
+        } else { (DriftBucket::Stale, cause) }
+    } else if a.any_new { (DriftBucket::NotRun, cause) }
+    else { (DriftBucket::InSync, None) }
+}
+
+fn analyze_target(
+    target_nodes: &[Name], lowered: &Lowered, resolved: &Resolved, plan_map: &HashMap<&str, &PlanEntry>,
+) -> TargetAnalysis {
+    let own_set: BTreeSet<Name> = target_nodes.iter().cloned().collect();
+    let (mut visited, mut queue, mut edges) =
+        (own_set.clone(), VecDeque::from(target_nodes.to_vec()), BTreeMap::new());
+    while let Some(cur) = queue.pop_front() {
+        let ups = upstream_nodes(&cur, lowered, resolved);
+        for up in &ups {
+            if visited.insert(up.clone()) { queue.push_back(up.clone()); }
+        }
+        edges.insert(cur, ups);
+    }
+    let mut non_cached = BTreeSet::new();
+    let (mut own_stale, mut own_new, mut any_stale, mut any_new) = (false, false, false, false);
+    let (mut cached_upstream, mut total_upstream) = (0, 0);
+    for n in &visited {
+        if matches!(n, Name::View(v) if v.starts_with('_')) { continue; }
+        let Some(entry) = plan_map.get(node_label(n).as_str()) else { continue };
+        let is_own = own_set.contains(n);
+        if !is_own {
+            total_upstream += 1;
+            cached_upstream += usize::from(entry.status == PlanStatus::Cached);
+        }
+        match entry.status {
+            PlanStatus::Cached => {}
+            PlanStatus::StaleOp | PlanStatus::StaleRecipe => {
+                (any_stale, own_stale) = (true, own_stale | is_own);
+                non_cached.insert(n.clone());
+            }
+            PlanStatus::New => {
+                (any_new, own_new) = (true, own_new | is_own);
+                non_cached.insert(n.clone());
+            }
+        }
+    }
+    let mut roots: Vec<Name> = non_cached
+        .iter()
+        .filter(|n| edges.get(*n).is_none_or(|ups| !ups.iter().any(|u| u != *n && non_cached.contains(u))))
+        .cloned()
+        .collect();
+    if roots.is_empty() && !non_cached.is_empty() {
+        roots = non_cached
+            .iter()
+            .filter(|n| plan_map.get(node_label(n).as_str()).is_some_and(|e| e.status != PlanStatus::New))
+            .cloned()
+            .collect();
+        if roots.is_empty() { roots.extend(non_cached.iter().take(1).cloned()); }
+    }
+    let root_causes = roots
+        .into_iter()
+        .filter_map(|n| {
+            let lbl = node_label(&n);
+            let e = plan_map.get(lbl.as_str())?;
+            Some(ExplainCause {
+                node: lbl, op_name: e.op_name.clone(), status: plan_status_str(e.status).into(), reason: cause_reason(e),
+            })
+        })
+        .collect();
+    TargetAnalysis { own_stale, own_new, any_stale, any_new, root_causes, cached_upstream, total_upstream }
+}
+
+fn upstream_nodes(node: &Name, lowered: &Lowered, resolved: &Resolved) -> Vec<Name> {
+    let mut out = lowered.graph.deps(node);
+    if let Name::Column { table, .. } = node {
+        for c in lowered.graph.nodes.keys() {
+            if c != node && c.table() == Some(table.as_str()) && !matches!(c, Name::Column { .. }) && !out.contains(c) {
+                out.push(c.clone());
+            }
+        }
+    }
+    if let Name::View(v) = node && v.starts_with('_')
+        && let Some(Node::View { sql, .. }) = lowered.graph.nodes.get(node)
+        && let Some(src) = sql.split("FROM \"").nth(1).and_then(|s| s.split('"').next())
+    {
+        for c in target_graph_nodes(lowered, src) {
+            if &c != node && !out.contains(&c) { out.push(c); }
+        }
+    }
+    let sym = match node {
+        Name::View(v) | Name::Rows(v) | Name::Value(v) | Name::Actor(v) => Some(v.clone()),
+        Name::Column { table, column } => Some(format!("{table}.{column}")),
+        Name::Writer { .. } => None,
+    };
+    if let Some(rdeps) = sym.as_deref().and_then(|s| resolved.deps.get(s)) {
+        for dep in rdeps {
+            for c in target_graph_nodes(lowered, dep) {
+                if &c != node && !out.contains(&c) { out.push(c); }
+            }
+        }
+    }
+    out
+}
+
+fn target_graph_nodes(lowered: &Lowered, target: &str) -> Vec<Name> {
+    if let Some((tbl, col)) = target.split_once('.') {
+        let n = Name::Column { table: tbl.to_owned(), column: col.to_owned() };
+        return lowered.graph.nodes.contains_key(&n).then_some(n).into_iter().collect();
+    }
+    lowered.graph.nodes.keys().filter(|n| match n {
+        Name::Column { table, column } => table == target && !is_ignored(column),
+        Name::Rows(t) | Name::View(t) | Name::Actor(t) | Name::Value(t) | Name::Writer { table: t, .. } => t == target,
+    }).cloned().collect()
+}
+
+fn collect_code_symbols(lowered: &Lowered) -> BTreeMap<String, String> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for t in &lowered.tables { if !is_ignored(&t.name) { out.insert(t.name.clone(), "table".into()); } }
+    for name in lowered.graph.nodes.keys() {
+        let (sym, kind) = match name {
+            Name::Rows(t) | Name::Writer { table: t, .. } | Name::Column { table: t, .. } => (t.as_str(), "table"),
+            Name::View(t) => (t.as_str(), "view"),
+            Name::Value(v) => (v.as_str(), "value"),
+            Name::Actor(a) => (a.as_str(), "actor"),
+        };
+        if !is_ignored(sym) { out.entry(sym.to_owned()).or_insert_with(|| kind.to_owned()); }
+    }
+    out
+}
+
+fn collect_source_spans(resolved: &Resolved) -> HashMap<String, (Option<String>, Option<usize>)> {
+    let (mut spans, cwd, mut scanned) = (HashMap::new(), std::env::current_dir().ok(), false);
+    let rel = |p: &Path| {
+        cwd.as_ref().and_then(|c| p.strip_prefix(c).ok())
+            .or_else(|| resolved.entry.parent().and_then(|b| p.strip_prefix(b).ok()))
+            .unwrap_or(p).display().to_string()
+    };
+    for path in resolved.files.iter().filter(|p| p.extension().and_then(|s| s.to_str()) != Some("tvar")) {
+        if let Ok(src) = std::fs::read_to_string(path) && let Ok(parsed) = crate::parser::parse(&src) {
+            scanned = true;
+            record_item_spans(&parsed.items, Some(&rel(path)), &mut spans);
+        }
+    }
+    if !scanned {
+        let fb = (!resolved.entry.as_os_str().is_empty()).then(|| rel(&resolved.entry));
+        record_item_spans(&resolved.items, fb.as_deref(), &mut spans);
+    }
+    spans
+}
+
+fn record_item_spans(items: &[Item], file: Option<&str>, out: &mut HashMap<String, (Option<String>, Option<usize>)>) {
+    let loc = |line: usize| (file.map(str::to_owned), (line > 0).then_some(line));
+    for item in items {
+        match item {
+            Item::ActorDecl { name, span, .. } | Item::OpDecl { name, span, .. } => {
+                out.entry(name.clone()).or_insert_with(|| loc(span.line));
+            }
+            Item::Let { pat, value, span, .. } => {
+                for n in pat.bound_names() { out.entry(n.to_owned()).or_insert_with(|| loc(span.line)); }
+                if let Expr::TableBlock(tb, _) = value && let Some(tbl) = pat.bound_names().first() {
+                    for col in &tb.columns {
+                        for c in col.pat.bound_names() {
+                            out.entry(format!("{tbl}.{c}")).or_insert_with(|| loc(col.span.line));
+                        }
+                    }
+                } else if let Expr::Loop { body, .. } = value { record_item_spans(body, file, out); }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn node_label(name: &Name) -> String {
+    match name {
+        Name::Column { table, column } => format!("{table}.{column}"),
+        Name::Rows(t) | Name::View(t) | Name::Actor(t) | Name::Value(t) => t.clone(),
+        Name::Writer { table, source } => format!("{table}<-{source}"),
+    }
+}
+
+fn plan_status_str(s: PlanStatus) -> &'static str {
+    match s { PlanStatus::Cached => "cached", PlanStatus::StaleOp => "stale_op", PlanStatus::StaleRecipe => "stale_recipe", PlanStatus::New => "new" }
+}
+
+fn cause_reason(e: &PlanEntry) -> String {
+    match (e.status, e.op_name.as_deref()) {
+        (PlanStatus::StaleOp, Some(op)) => format!("op '{op}' op_key changed"),
+        (PlanStatus::StaleOp, None) => "op_key changed".into(),
+        (PlanStatus::StaleRecipe, Some(op)) => format!("op '{op}' arguments/constants changed (recipe_key)"),
+        (PlanStatus::StaleRecipe, None) => "recipe_key changed".into(),
+        (PlanStatus::New, Some(op)) => format!("op '{op}' never executed in store"),
+        (PlanStatus::New, None) => "never executed in store".into(),
+        (PlanStatus::Cached, _) => "cached".into(),
+    }
+}
+
+fn is_ignored(name: &str) -> bool { name.starts_with('_') || name.starts_with("fg.") }

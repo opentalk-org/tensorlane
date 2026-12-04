@@ -15,7 +15,9 @@ const {
   summarizeTablePlan,
   refreshPlanForVisibleEditors,
 } = require("../core/plan_overlay");
+const { invalidateStatusCache } = require("../core/status_cache");
 const { getActiveRunContext, getOverrideState } = require("../sidebar/trun_resolver");
+const { executeFgExplainCommand, formatExplainReport } = require("./explain");
 
 /** @type {Map<string, vscode.WebviewPanel>} */
 const previewPanels = new Map();
@@ -123,6 +125,7 @@ function executeFgRunTask(payload) {
           }
           if (code === 0) {
             planCache.clear();
+            invalidateStatusCache();
             refreshPlanForVisibleEditors();
             vscode.commands.executeCommand("tlane.refreshSidebar", { skipPlan: true });
             vscode.window.showInformationMessage(`Completed ${label}.`);
@@ -259,6 +262,8 @@ module.exports = {
   previewPanels,
   clearPreviewPanels,
   executeFgRunTask,
+  executeFgExplainCommand,
+  formatExplainReport,
   openTableExplorerCommand,
   openDagViewCommand,
 };

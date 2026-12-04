@@ -3,6 +3,7 @@
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use fg_embed::lane::{self, LaneRunOpts, PlanStatus};
+use fg_embed::lane_status;
 use fg_embed::{Config, Embed};
 use fg_model::ids::JobId;
 use fg_model::rpc::Rpc;
@@ -100,8 +101,17 @@ pub(crate) fn commands(root: Command, located: impl Fn(Command) -> Command) -> C
                 .value_parser(["dataclass", "typeddict"]),
         );
 
-    root.subcommand(check)
+    let explain = located(
+        Command::new("explain")
+            .about("Explain upstream root causes for a .lane target")
+            .arg(Arg::new("spec").value_name("file.lane::target").required(true))
+            .arg(var_file()),
+    );
+
+    root.mut_subcommand("status", |s| s.arg(var_file()))
+        .subcommand(check)
         .subcommand(plan)
+        .subcommand(explain)
         .subcommand(run)
         .subcommand(preview)
         .subcommand(trace)
@@ -117,7 +127,9 @@ pub(crate) fn commands(root: Command, located: impl Fn(Command) -> Command) -> C
 pub(crate) async fn dispatch(m: &ArgMatches) -> Result<Option<i32>> {
     match m.subcommand() {
         Some(("check", sub)) => Ok(Some(cmd_check(sub)?)),
+        Some(("status", sub)) if is_lane_status(sub) => Ok(Some(cmd_status(sub).await?)),
         Some(("plan", sub)) => Ok(Some(cmd_plan(sub).await?)),
+        Some(("explain", sub)) => Ok(Some(cmd_explain(sub).await?)),
         Some(("run", sub)) => Ok(Some(cmd_run(sub).await?)),
         Some(("preview", sub)) => Ok(Some(cmd_preview(sub).await?)),
         Some(("trace", sub)) => Ok(Some(cmd_trace(sub).await?)),
@@ -313,25 +325,68 @@ fn collect_paths(m: &ArgMatches, id: &str) -> Vec<PathBuf> {
     m.get_many::<String>(id).map(|vs| vs.map(PathBuf::from).collect()).unwrap_or_default()
 }
 
+async fn cmd_status(m: &ArgMatches) -> Result<i32> {
+    let (path, var_files) = (PathBuf::from(m.get_one::<String>("job").expect("required")), collect_paths(m, "var_file"));
+    let (conn, project, store) = connect_for_lane_meta(m, &path, &var_files).await?;
+    let rep = lane_status::status_file_with_vars(&conn, &path, &var_files, &store, &project).await?;
+    let out = if m.get_flag("json") {
+        serde_json::to_string_pretty(&rep).map_err(|e| Error::Failed(e.to_string()))?
+    } else {
+        lane_status::format_status_report(&rep)
+    };
+    println!("{out}");
+    Ok(0)
+}
+
+async fn cmd_explain(m: &ArgMatches) -> Result<i32> {
+    let (path, target) = lane::split_target_spec(m.get_one::<String>("spec").expect("required"));
+    let target = target.ok_or_else(|| Error::Invalid("fg explain requires <file>::<target>".into()))?;
+    let var_files = collect_paths(m, "var_file");
+    let (conn, project, store) = connect_for_lane_meta(m, &path, &var_files).await?;
+    let rep = lane_status::explain_file_with_vars(&conn, &path, &target, &var_files, &store, &project).await?;
+    let out = if m.get_flag("json") {
+        serde_json::to_string_pretty(&rep).map_err(|e| Error::Failed(e.to_string()))?
+    } else {
+        lane_status::format_explain_report(&rep)
+    };
+    println!("{out}");
+    Ok(0)
+}
+
+fn is_lane_status(m: &ArgMatches) -> bool {
+    let arg = m.get_one::<String>("job").map(String::as_str).unwrap_or_default();
+    [".trun", ".tlane", ".lane"].iter().any(|ext| arg.ends_with(ext))
+        || Path::new(arg).is_file()
+        || !collect_paths(m, "var_file").is_empty()
+}
+
 /// Connect using CLI flags, falling back to `project("...", store = "...")` from the `.lane` file.
 async fn connect_for_lane(m: &ArgMatches, path: &Path, var_files: &[PathBuf]) -> Result<crate::Conn> {
-    if m.get_one::<String>("cluster").is_some() || m.get_one::<String>("project").is_some() {
-        return crate::connect(m, false).await;
+    Ok(connect_for_lane_meta(m, path, var_files).await?.0)
+}
+
+async fn connect_for_lane_meta(
+    m: &ArgMatches,
+    path: &Path,
+    var_files: &[PathBuf],
+) -> Result<(crate::Conn, String, String)> {
+    let fallback = |p: &str| crate::home().join(".fieldgraph").join(p).display().to_string();
+    if let Some(cluster) = m.get_one::<String>("cluster").cloned() {
+        let project = m.get_one::<String>("project").cloned().unwrap_or_else(|| "default".into());
+        return Ok((crate::connect(m, false).await?, project, cluster));
+    }
+    if let Some(project) = m.get_one::<String>("project").cloned() {
+        let store = m.get_one::<String>("store").cloned().unwrap_or_else(|| fallback(&project));
+        return Ok((crate::connect(m, false).await?, project, store));
     }
     let (_, lowered) = lane::lower_file_with_vars(path, false, var_files)?;
     let project = lowered.project.ok_or_else(|| {
         Error::Invalid("--project or FG_PROJECT (or project(...) in .lane) is required".into())
     })?;
-    let store = m.get_one::<String>("store").cloned().or(lowered.default_store).unwrap_or_else(|| {
-        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join(".fieldgraph")
-            .join(&project)
-            .display()
-            .to_string()
-    });
+    let store = m.get_one::<String>("store").cloned().or(lowered.default_store).unwrap_or_else(|| fallback(&project));
     let local = Embed::open(Config::at(&store).await?).await?;
-    local.rpc(Rpc::Open { project, store: Some(store) }, vec![]).await?;
-    Ok(crate::Conn::Local(local))
+    local.rpc(Rpc::Open { project: project.clone(), store: Some(store.clone()) }, vec![]).await?;
+    Ok((crate::Conn::Local(local), project, store))
 }
 
 #[cfg(test)]

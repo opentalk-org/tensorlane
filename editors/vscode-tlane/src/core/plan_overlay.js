@@ -8,6 +8,7 @@ const { resolveFgBinary, resolveLocationArgs } = require("./fg_cli");
 const { parseTlaneDocument } = require("./parser");
 const { formatPlanStatusBadge, buildPlanDiffWebviewHtml } = require("./webview_html");
 const { getActiveRunContext } = require("../sidebar/trun_resolver");
+const { invalidateStatusCache, refreshStatusForActive } = require("./status_cache");
 
 /**
  * Per-file cached `fg plan --json` state.
@@ -292,11 +293,14 @@ function refreshPlansForOpenTlaneDocs() {
 
 function refreshPlanForVisibleEditors() {
   planCache.clear();
+  invalidateStatusCache();
   const refreshed = new Set();
+  let firstPath = null;
   for (const editor of vscode.window.visibleTextEditors) {
     const doc = editor.document;
     if (doc && doc.languageId === LANGUAGE_ID && doc.uri.scheme === "file") {
       const p = doc.uri.fsPath;
+      if (!firstPath) firstPath = p;
       if (!refreshed.has(p)) {
         refreshed.add(p);
         runFgPlan(doc);
@@ -306,6 +310,13 @@ function refreshPlanForVisibleEditors() {
   if (refreshed.size === 0) {
     refreshPlansForOpenTlaneDocs();
   }
+  refreshStatusForActive(firstPath).then(() => {
+    codeLensEmitter.fire();
+    if (sidebarHandle) {
+      if (typeof sidebarHandle.refreshConnections === "function") sidebarHandle.refreshConnections();
+      if (typeof sidebarHandle.refreshTables === "function") sidebarHandle.refreshTables();
+    }
+  });
 }
 
 function openPlanDiffPanel(payload) {

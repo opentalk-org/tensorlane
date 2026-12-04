@@ -42,6 +42,7 @@ const {
   openPlanDiffPanel,
   clearPlanState,
 } = require("./core/plan_overlay");
+const { parseStatusJson, invalidateStatusCache } = require("./core/status_cache");
 const { buildPreviewWebviewHtml, buildPlanDiffWebviewHtml } = require("./core/webview_html");
 
 const { collectSemanticTokens, TlaneSemanticTokensProvider } = require("./providers/semantic_tokens");
@@ -61,6 +62,8 @@ const { TlaneCompletionProvider } = require("./providers/completion");
 const {
   clearPreviewPanels,
   executeFgRunTask,
+  executeFgExplainCommand,
+  formatExplainReport,
   openTableExplorerCommand,
   openDagViewCommand,
 } = require("./providers/commands");
@@ -131,11 +134,13 @@ function activate(context) {
       if (doc.languageId === LANGUAGE_ID) {
         cancelLiveLint(doc.uri.fsPath);
         clearHoverPreviewCache();
+        invalidateStatusCache();
         runFgCheck(doc, diagnosticCollection, false);
         runFgPlan(doc);
       } else if (doc.uri.scheme === "file" && doc.uri.fsPath.endsWith(".py")) {
         fileCache.delete(doc.uri.fsPath);
         clearHoverPreviewCache();
+        invalidateStatusCache();
         for (const openDoc of vscode.workspace.textDocuments) {
           if (openDoc.languageId === LANGUAGE_ID && openDoc.uri.scheme === "file") {
             runFgCheck(openDoc, diagnosticCollection, openDoc.isDirty);
@@ -193,6 +198,7 @@ function activate(context) {
   // Commands
   context.subscriptions.push(
     vscode.commands.registerCommand("tlane.runTarget", (payload) => executeFgRunTask(payload)),
+    vscode.commands.registerCommand("tlane.explainTarget", (payload) => executeFgExplainCommand(payload)),
     vscode.commands.registerCommand("tlane.previewTable", (payload) =>
       openTableExplorerCommand(context, payload, sharedHelpers, openTableExplorer)
     ),
@@ -233,6 +239,7 @@ function deactivate() {
   clearLintState();
   fileCache.clear();
   clearPlanState();
+  invalidateStatusCache();
   clearHoverPreviewCache();
   clearPreviewPanels();
 }
@@ -247,6 +254,8 @@ module.exports = {
     parseFgCheckDiagnostics,
     getLintTempPath,
     parsePlanJson,
+    parseStatusJson,
+    formatExplainReport,
     expandSqlShorthand,
     parseJsonRowsOutput,
     formatHoverMarkdownTable,

@@ -8,6 +8,21 @@ const {
   summarizePlanForNode,
   formatSinglePlanBadge,
 } = require("./helpers");
+const { getStatusForFile } = require("../core/status_cache");
+
+function formatStatusEntryBadge(entry) {
+  if (!entry || !entry.bucket) return null;
+  if (entry.bucket === "InSync") {
+    return { badge: "✓", label: "In Sync", color: "charts.green" };
+  }
+  if (entry.bucket === "Stale") {
+    return { badge: "⚠", label: "Stale", color: "charts.orange" };
+  }
+  if (entry.bucket === "NotRun") {
+    return { badge: "✦", label: "Not Run", color: "charts.blue" };
+  }
+  return null;
+}
 
 class TablesProvider {
   constructor(runtime) {
@@ -108,14 +123,23 @@ class TablesProvider {
       return element.data.children || [];
     }
 
-    // Root level: merge active .tlane AST + live `fg.tables` + `fg plan`
-    const liveRes = await this._runtime.querySqlRows("SELECT name, kind, rows, bytes FROM fg.tables");
+    // Root level: merge active .tlane AST + live `fg.tables` + `fg status` + `fg plan`
+    const [liveRes, statusState] = await Promise.all([
+      this._runtime.querySqlRows("SELECT name, kind, rows, bytes FROM fg.tables"),
+      getStatusForFile(filePath),
+    ]);
     const liveByName = new Map();
     if (liveRes.ok) {
       for (const r of liveRes.rows) {
         if (r && r.name) liveByName.set(String(r.name), r);
       }
     }
+    const statusByName = statusState && statusState.ok ? statusState.byName : null;
+    const orphans =
+      statusState && statusState.ok && statusState.report && Array.isArray(statusState.report.orphans)
+        ? statusState.report.orphans
+        : [];
+    const orphanNames = new Set(orphans.map((o) => o && o.name).filter(Boolean));
 
     const rootItems = [];
     const seenNames = new Set();
@@ -127,17 +151,32 @@ class TablesProvider {
         if (item.kind === "table" || item.kind === "view") {
           seenNames.add(item.name);
           const live = liveByName.get(item.name);
+          const stEntry = statusByName ? statusByName.get(item.name) : null;
+          const stBadge = formatStatusEntryBadge(stEntry);
           const planSummary = summarizePlanForNode(planState, item.name);
+          const rowsVal =
+            stEntry && stEntry.rows !== null && stEntry.rows !== undefined
+              ? stEntry.rows
+              : live && live.rows !== undefined && live.rows !== null
+                ? live.rows
+                : null;
+          const bytesVal =
+            stEntry && stEntry.bytes !== null && stEntry.bytes !== undefined
+              ? stEntry.bytes
+              : live
+                ? live.bytes
+                : null;
+
           const descParts = [];
-          if (live && live.rows !== undefined && live.rows !== null) {
-            descParts.push(`${formatCount(live.rows)} rows`);
-          }
-          if (planSummary) descParts.push(planSummary.badge);
+          if (stBadge) descParts.push(stBadge.badge);
+          if (rowsVal !== null) descParts.push(`${formatCount(rowsVal)} rows`);
+          if (!stBadge && planSummary) descParts.push(planSummary.badge);
           else if (descParts.length === 0 && item.tier) descParts.push(item.tier);
 
           const hasCols = Array.isArray(item.columns) && item.columns.length > 0;
-          const iconColor =
-            planSummary && planSummary.bucket === "stale"
+          const iconColor = stBadge
+            ? new vscode.ThemeColor(stBadge.color)
+            : planSummary && planSummary.bucket === "stale"
               ? new vscode.ThemeColor("charts.orange")
               : planSummary && planSummary.bucket === "fresh"
                 ? new vscode.ThemeColor("charts.blue")
@@ -159,8 +198,13 @@ class TablesProvider {
                 description: descParts.join(" · "),
                 tooltip: [
                   `${item.kind}: ${item.name} (${item.tierLabel || item.tier || ""})`,
-                  planSummary ? `Plan: ${planSummary.detail}` : null,
-                  live ? `Store: ${live.rows ?? "?"} rows · ${formatBytes(live.bytes)}` : null,
+                  stBadge ? `Status: ${stBadge.badge} ${stBadge.label}` : null,
+                  stEntry && stEntry.reason ? `Reason: ${stEntry.reason}` : null,
+                  stEntry && stEntry.job ? `Job: ${stEntry.job}` : null,
+                  !stBadge && planSummary ? `Plan: ${planSummary.detail}` : null,
+                  rowsVal !== null || bytesVal !== null
+                    ? `Store: ${rowsVal ?? "?"} rows · ${formatBytes(bytesVal)}`
+                    : null,
                   "Click to open in Data Explorer; expand for columns.",
                 ]
                   .filter(Boolean)
@@ -222,12 +266,19 @@ class TablesProvider {
       }
     }
 
-    // Live store tables not declared in the active .tlane file
+    // Live store tables not declared in the active .tlane file (excluding orphans)
     for (const [name, live] of liveByName.entries()) {
-      if (seenNames.has(name)) continue;
+      if (seenNames.has(name) || orphanNames.has(name)) continue;
+      const stEntry = statusByName ? statusByName.get(name) : null;
+      const stBadge = formatStatusEntryBadge(stEntry);
+      const rowsVal =
+        stEntry && stEntry.rows !== null && stEntry.rows !== undefined
+          ? stEntry.rows
+          : live.rows;
       const descParts = [];
-      if (live.rows !== undefined && live.rows !== null) {
-        descParts.push(`${formatCount(live.rows)} rows`);
+      if (stBadge) descParts.push(stBadge.badge);
+      if (rowsVal !== undefined && rowsVal !== null) {
+        descParts.push(`${formatCount(rowsVal)} rows`);
       } else if (live.kind) {
         descParts.push(live.kind);
       }
@@ -238,14 +289,69 @@ class TablesProvider {
           columns: [],
           filePath,
           description: descParts.join(" · "),
-          tooltip: `Live store ${live.kind || "table"}: ${name}\nRows: ${live.rows ?? "?"} · Size: ${formatBytes(live.bytes)}\nClick to open in Data Explorer.`,
-          iconPath: new vscode.ThemeIcon(live.kind === "view" ? "eye" : "database"),
+          tooltip: [
+            `Live store ${live.kind || "table"}: ${name}`,
+            stBadge ? `Status: ${stBadge.badge} ${stBadge.label}` : null,
+            stEntry && stEntry.reason ? `Reason: ${stEntry.reason}` : null,
+            `Rows: ${rowsVal ?? "?"} · Size: ${formatBytes(live.bytes)}`,
+            "Click to open in Data Explorer.",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+          iconPath: new vscode.ThemeIcon(
+            live.kind === "view" ? "eye" : "database",
+            stBadge ? new vscode.ThemeColor(stBadge.color) : undefined
+          ),
           contextValue: "tlane.table",
           command: {
             command: "fieldgraph.openDataExplorer",
             title: "Open in Data Explorer",
             arguments: [{ filePath, target: name, columns: [] }],
           },
+        })
+      );
+    }
+
+    if (orphans.length > 0) {
+      const orphanItems = orphans.map((orphan) => {
+        const oDesc = [];
+        if (orphan.rows !== null && orphan.rows !== undefined) {
+          oDesc.push(`${formatCount(orphan.rows)} rows`);
+        }
+        const oBytes = formatBytes(orphan.bytes);
+        if (oBytes) oDesc.push(oBytes);
+        return new SidebarItem(orphan.name, vscode.TreeItemCollapsibleState.None, {
+          type: "orphan",
+          tableName: orphan.name,
+          filePath,
+          description: oDesc.join(" · "),
+          tooltip: [
+            `Orphan ${orphan.kind || "table"}: ${orphan.name}`,
+            orphan.reason || "Exists in store but not in manifest",
+            orphan.rows !== null && orphan.rows !== undefined
+              ? `Rows: ${orphan.rows} · Size: ${oBytes || "?"}`
+              : null,
+            orphan.job ? `Job: ${orphan.job}` : null,
+            "Click to open in Data Explorer.",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+          iconPath: new vscode.ThemeIcon("database", new vscode.ThemeColor("charts.yellow")),
+          contextValue: "tlane.orphan",
+          command: {
+            command: "fieldgraph.openDataExplorer",
+            title: "Open in Data Explorer",
+            arguments: [{ filePath, target: orphan.name, columns: [] }],
+          },
+        });
+      });
+      rootItems.push(
+        new SidebarItem("Orphans (in store only)", vscode.TreeItemCollapsibleState.Collapsed, {
+          type: "group",
+          description: String(orphanItems.length),
+          tooltip: `${orphanItems.length} table(s) exist in the store but not in the manifest.`,
+          iconPath: new vscode.ThemeIcon("warning", new vscode.ThemeColor("charts.yellow")),
+          children: orphanItems,
         })
       );
     }

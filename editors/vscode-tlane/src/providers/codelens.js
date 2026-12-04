@@ -3,6 +3,16 @@
 const vscode = require("vscode");
 const { parseTlaneDocument } = require("../core/parser");
 const { codeLensEmitter, summarizeTablePlan } = require("../core/plan_overlay");
+const { getStatusCachedForFile } = require("../core/status_cache");
+
+function isTargetStaleOrNew(summary, statusState, targetName) {
+  if (summary && (summary.stale > 0 || summary.fresh > 0)) return true;
+  if (statusState && statusState.ok && statusState.byName) {
+    const entry = statusState.byName.get(targetName);
+    if (entry && (entry.bucket === "Stale" || entry.bucket === "NotRun")) return true;
+  }
+  return false;
+}
 
 class TlaneCodeLensProvider {
   constructor() {
@@ -13,6 +23,7 @@ class TlaneCodeLensProvider {
     const parsed = parseTlaneDocument(doc.getText(), doc.uri.fsPath);
     const lenses = [];
     const filePath = doc.uri.fsPath;
+    const statusState = getStatusCachedForFile(filePath);
 
     // `run <name>(...)`: `▶ Run <name>` only
     for (const r of parsed.runs) {
@@ -64,6 +75,15 @@ class TlaneCodeLensProvider {
               arguments: [{ filePath, target: item.name, columns: colNames }],
             })
           );
+          if (isTargetStaleOrNew(summary, statusState, item.name)) {
+            lenses.push(
+              new vscode.CodeLens(range, {
+                title: "❓ Explain",
+                command: "tlane.explainTarget",
+                arguments: [{ filePath, target: item.name }],
+              })
+            );
+          }
         }
       } else if (item.kind === "view") {
         const range = new vscode.Range(item.fullRange.start.line, 0, item.fullRange.start.line, 0);
@@ -89,6 +109,15 @@ class TlaneCodeLensProvider {
             arguments: [{ filePath, target: item.name, columns: [] }],
           })
         );
+        if (isTargetStaleOrNew(summary, statusState, item.name)) {
+          lenses.push(
+            new vscode.CodeLens(range, {
+              title: "❓ Explain",
+              command: "tlane.explainTarget",
+              arguments: [{ filePath, target: item.name }],
+            })
+          );
+        }
       }
     }
 

@@ -11,6 +11,7 @@ const {
   extractFirstErrorLine,
 } = require("./helpers");
 const { getActiveRunContext, invalidateCache } = require("./trun_resolver");
+const { invalidateStatusCache } = require("../core/status_cache");
 const { ConnectionsProvider } = require("./connections_provider");
 const { TablesProvider } = require("./tables_provider");
 const { JobsProvider } = require("./jobs_provider");
@@ -216,6 +217,7 @@ function registerSidebar(context, helpers = {}) {
   }
   function refreshAll(opts = {}) {
     invalidateCache();
+    invalidateStatusCache();
     lastContextKey = runContextKey(getActiveRunContext());
     refreshConnections();
     refreshTables();

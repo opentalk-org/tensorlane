@@ -26,6 +26,7 @@ Commands:
   graph    Show what each step of a job read, wrote and waited for
   check    Statically check a .lane file
   plan     Show static cache-hit and stale plan for a .lane file
+  explain  Explain upstream root causes for a .lane target
   run      Execute a .lane file or target
   preview  Preview a .lane target in scratch mode without modifying prod tables
   trace    Trace a row's provenance, errors, and logs
@@ -78,11 +79,12 @@ Arguments:
   <job>  
 
 Options:
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
-  -h, --help               Print help
+      --project <project>    [env: FG_PROJECT=]
+      --store <store>        [env: FG_STORE=]
+      --cluster <cluster>    [env: FG_CLUSTER=]
+      --json                 
+      --var-file <var_file>  
+  -h, --help                 Print help
 == fg cancel
 Cancel a job
 

@@ -14,6 +14,7 @@ pub mod parser;
 mod plan;
 pub mod pyast;
 pub mod resolve;
+pub mod status;
 pub mod tvar;
 pub mod types;
 
@@ -33,6 +34,10 @@ pub use pyast::{
     parse_python, resolve_py_source,
 };
 pub use resolve::{Error, Resolved, load_project, resolve_file};
+pub use status::{
+    DriftBucket, ExplainCause, ExplainReport, StatusReport, StoreTableInfo, TableStatusEntry,
+    build_explain_report, build_status_report, classify_store_kind,
+};
 pub use tvar::{TableSeed, TvarBindings, load_tvar_file, parse_tvar};
 pub use types::check_structural_compat;
 
@@ -43,3 +48,7 @@ mod check_lower_tests;
 #[cfg(test)]
 #[path = "tests/types_codegen.rs"]
 mod types_codegen_tests;
+
+#[cfg(test)]
+#[path = "tests/status.rs"]
+mod status_tests;

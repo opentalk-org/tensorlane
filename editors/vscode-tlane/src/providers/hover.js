@@ -9,6 +9,7 @@ const { resolveFgBinary, resolveLocationArgs, parseJsonRowsOutput } = require(".
 const { getIdentifierContext } = require("../core/text_utils");
 const { parseTlaneDocument, loadImportedModules } = require("../core/parser");
 const { inspectPythonSymbol } = require("../core/python_inspector");
+const { getStatusForFile, inferStoreKind, formatStatusBytes } = require("../core/status_cache");
 
 /**
  * Short-lived cache for inline hover 5-row previews (10s TTL).
@@ -85,6 +86,44 @@ function formatHoverMarkdownTable(data) {
     .join("\n");
 
   return `${header}\n${sep}\n${body}`;
+}
+
+function formatStoreStatusCard(status, bindingName, filePath) {
+  if (!status || !status.ok || !status.report) return "";
+  const entry = status.byName.get(bindingName);
+  if (!entry) return "";
+
+  const storeKind = String(
+    status.report.store_kind || inferStoreKind(status.report.store)
+  ).toUpperCase();
+  const storeUri = status.report.store ? ` \`${status.report.store}\`` : "";
+  const header = `**\`[${storeKind}]\`**${storeUri} · **\`${bindingName}\`**`;
+
+  const metaParts = [];
+  if (entry.rows !== null && entry.rows !== undefined) {
+    metaParts.push(`${entry.rows} row${entry.rows === 1 ? "" : "s"}`);
+  }
+  if (entry.bytes !== null && entry.bytes !== undefined) {
+    const b = formatStatusBytes(entry.bytes);
+    if (b) metaParts.push(b);
+  }
+  if (entry.job) metaParts.push(String(entry.job));
+  const metaSuffix = metaParts.length > 0 ? ` (${metaParts.join(" · ")})` : "";
+
+  const explainArg = encodeURIComponent(JSON.stringify([{ filePath, target: bindingName }]));
+  let stateLine;
+  if (entry.bucket === "InSync") {
+    stateLine = `**✓ IN SYNC**${metaSuffix}`;
+  } else if (entry.bucket === "Stale") {
+    const reasonText = entry.reason ? `\n\n> ${entry.reason}` : "";
+    stateLine = `**⚠ STALE**${metaSuffix} · [Explain](command:tlane.explainTarget?${explainArg})${reasonText}`;
+  } else if (entry.bucket === "NotRun") {
+    stateLine = `**✦ NOT RUN** — *in code only, not in store yet* · [Explain](command:tlane.explainTarget?${explainArg})`;
+  } else {
+    stateLine = `**${entry.bucket || "UNKNOWN"}**${metaSuffix}`;
+  }
+
+  return `${header}\n\n${stateLine}\n\n---\n\n`;
 }
 
 class TlaneHoverProvider {
@@ -165,6 +204,11 @@ class TlaneHoverProvider {
       if (binding) {
         const md = new vscode.MarkdownString();
         md.isTrusted = true;
+        const status = await getStatusForFile(doc.uri.fsPath, { timeout: 3000 });
+        const statusCard = formatStoreStatusCard(status, binding.name, mod.filePath);
+        if (statusCard) {
+          md.appendMarkdown(statusCard);
+        }
         md.appendMarkdown(`**${binding.kind}** \`${binding.name}\` — \`${binding.tierLabel}\`\n\n`);
         md.appendCodeblock(binding.sourceLine, "tlane");
 
