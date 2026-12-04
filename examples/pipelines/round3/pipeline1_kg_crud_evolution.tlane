@@ -40,9 +40,9 @@ let kg_edges $= {
 }
 
 let active_entities $= sql`
-  SELECT e._id, e.doc_id, e.tenant, e.kind, e.name, e.weight, d.category
-  FROM ${entities} e
-  JOIN ${docs} d ON e.doc_id = d._id
+  SELECT ent._id, ent.doc_id, ent.tenant, ent.kind, ent.name, ent.weight, doc.category
+  FROM ${entities} ent
+  JOIN ${docs} doc ON ent.doc_id = doc._id
 `
 
 let docs_live_summary = sql`

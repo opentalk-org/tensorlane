@@ -482,9 +482,9 @@ let cohort_findings $= {
     from sql`
         SELECT gf._id, gf.variant_id, gf.gene, gf.therapy,
                gf.gf_net_benefit, gf.gf_evidence_tier, gf.gf_trial_eligible,
-               p.age, p.sex, p.ancestry, p.phenotype_code, p.egfr, p.family_history
+               pat.age, pat.sex, pat.ancestry, pat.phenotype_code, pat.egfr, pat.family_history
         FROM ${gene_findings} gf
-        JOIN ${patients} p ON gf.patient_id = p._id
+        JOIN ${patients} pat ON gf.patient_id = pat._id
     `
 
     cf_renal_adjust $= cf_renal_adjust(cohort_findings.egfr, cohort_findings.therapy)

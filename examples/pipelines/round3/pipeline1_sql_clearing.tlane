@@ -53,21 +53,21 @@ let ledger_legs $= expand_ledger_legs(
 
 let enriched_legs $= sql`
   SELECT
-    l._id,
-    l.trade_id,
-    l.account_id,
-    l.counterparty_id,
-    l.leg_type,
-    l.currency,
-    CAST((l.signed_cents * f.usd_rate_bps) / 10000 AS BIGINT) AS signed_usd_cents,
-    CAST((l.abs_cents * f.usd_rate_bps) / 10000 AS BIGINT) AS abs_usd_cents,
-    a.tier AS account_tier,
-    a.credit_limit AS credit_limit,
-    t.risk_info['risk_band'] AS risk_band
-  FROM ${ledger_legs} l
-  INNER JOIN ${fx_rates} f ON l.currency = f._id
-  INNER JOIN ${trades} t ON l.trade_id = t._id
-  LEFT JOIN ${accounts} a ON l.account_id = a._id
+    leg._id,
+    leg.trade_id,
+    leg.account_id,
+    leg.counterparty_id,
+    leg.leg_type,
+    leg.currency,
+    CAST((leg.signed_cents * fx.usd_rate_bps) / 10000 AS BIGINT) AS signed_usd_cents,
+    CAST((leg.abs_cents * fx.usd_rate_bps) / 10000 AS BIGINT) AS abs_usd_cents,
+    acct.tier AS account_tier,
+    acct.credit_limit AS credit_limit,
+    trade.risk_info['risk_band'] AS risk_band
+  FROM ${ledger_legs} leg
+  INNER JOIN ${fx_rates} fx ON leg.currency = fx._id
+  INNER JOIN ${trades} trade ON leg.trade_id = trade._id
+  LEFT JOIN ${accounts} acct ON leg.account_id = acct._id
 `
 
 let trade_postings $= sql`
@@ -88,11 +88,11 @@ let adj_postings $= sql`
     adj.account_id,
     'MANUAL' AS counterparty_id,
     adj.currency,
-    CAST((adj.signed_cents * f.usd_rate_bps) / 10000 AS BIGINT) AS signed_usd_cents,
-    CAST(ABS((adj.signed_cents * f.usd_rate_bps) / 10000) AS BIGINT) AS abs_usd_cents,
+    CAST((adj.signed_cents * fx.usd_rate_bps) / 10000 AS BIGINT) AS signed_usd_cents,
+    CAST(ABS((adj.signed_cents * fx.usd_rate_bps) / 10000) AS BIGINT) AS abs_usd_cents,
     'ADJUSTMENT' AS source_kind
   FROM ${adjustments} adj
-  INNER JOIN ${fx_rates} f ON adj.currency = f._id
+  INNER JOIN ${fx_rates} fx ON adj.currency = fx._id
 `
 
 let all_postings $= [...trade_postings, ...adj_postings]
@@ -143,17 +143,17 @@ let ranked_postings $= sql`
 
 let risk_alerts $= sql`
   SELECT
-    b._id,
-    b.account_id,
-    b.net_usd_cents,
-    a.credit_limit,
+    bal._id,
+    bal.account_id,
+    bal.net_usd_cents,
+    acct.credit_limit,
     CASE
-      WHEN a.credit_limit IS NULL THEN 'ORPHAN_ACCOUNT'
+      WHEN acct.credit_limit IS NULL THEN 'ORPHAN_ACCOUNT'
       ELSE 'LIMIT_BREACH'
     END AS alert_reason
-  FROM ${account_balances} b
-  LEFT JOIN ${accounts} a ON b.account_id = a._id
-  WHERE a.credit_limit IS NULL OR (-b.net_usd_cents > a.credit_limit)
+  FROM ${account_balances} bal
+  LEFT JOIN ${accounts} acct ON bal.account_id = acct._id
+  WHERE acct.credit_limit IS NULL OR (-bal.net_usd_cents > acct.credit_limit)
 `
 
 let high_val_stored $= sql(min_usd = 50000, ccy = "EUR")`
@@ -165,36 +165,36 @@ let high_val_stored $= sql(min_usd = 50000, ccy = "EUR")`
 // Unstored (live) views
 let enriched_legs_live = sql`
   SELECT
-    l._id,
-    l.trade_id,
-    l.account_id,
-    l.counterparty_id,
-    l.leg_type,
-    l.currency,
-    CAST((l.signed_cents * f.usd_rate_bps) / 10000 AS BIGINT) AS signed_usd_cents,
-    CAST((l.abs_cents * f.usd_rate_bps) / 10000 AS BIGINT) AS abs_usd_cents,
-    a.tier AS account_tier,
-    a.credit_limit AS credit_limit,
-    t.risk_info['risk_band'] AS risk_band
-  FROM ${ledger_legs} l
-  INNER JOIN ${fx_rates} f ON l.currency = f._id
-  INNER JOIN ${trades} t ON l.trade_id = t._id
-  LEFT JOIN ${accounts} a ON l.account_id = a._id
+    leg._id,
+    leg.trade_id,
+    leg.account_id,
+    leg.counterparty_id,
+    leg.leg_type,
+    leg.currency,
+    CAST((leg.signed_cents * fx.usd_rate_bps) / 10000 AS BIGINT) AS signed_usd_cents,
+    CAST((leg.abs_cents * fx.usd_rate_bps) / 10000 AS BIGINT) AS abs_usd_cents,
+    acct.tier AS account_tier,
+    acct.credit_limit AS credit_limit,
+    trade.risk_info['risk_band'] AS risk_band
+  FROM ${ledger_legs} leg
+  INNER JOIN ${fx_rates} fx ON leg.currency = fx._id
+  INNER JOIN ${trades} trade ON leg.trade_id = trade._id
+  LEFT JOIN ${accounts} acct ON leg.account_id = acct._id
 `
 
 let risk_alerts_live = sql`
   SELECT
-    b._id,
-    b.account_id,
-    b.net_usd_cents,
-    a.credit_limit,
+    bal._id,
+    bal.account_id,
+    bal.net_usd_cents,
+    acct.credit_limit,
     CASE
-      WHEN a.credit_limit IS NULL THEN 'ORPHAN_ACCOUNT'
+      WHEN acct.credit_limit IS NULL THEN 'ORPHAN_ACCOUNT'
       ELSE 'LIMIT_BREACH'
     END AS alert_reason
-  FROM ${account_balances} b
-  LEFT JOIN ${accounts} a ON b.account_id = a._id
-  WHERE a.credit_limit IS NULL OR (-b.net_usd_cents > a.credit_limit)
+  FROM ${account_balances} bal
+  LEFT JOIN ${accounts} acct ON bal.account_id = acct._id
+  WHERE acct.credit_limit IS NULL OR (-bal.net_usd_cents > acct.credit_limit)
 `
 
 let high_val_unstored = sql(min_usd = 50000, ccy = "EUR")`

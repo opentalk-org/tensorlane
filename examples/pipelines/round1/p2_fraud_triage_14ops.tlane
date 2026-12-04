@@ -103,9 +103,9 @@ let velocity_events $= {
 
 // SQL views
 let v_orders_enriched $= sql`
-    SELECT o._id, o.merchant, m.category, m.tier, o.fraud_score, o.triage
-    FROM ${orders} o
-    JOIN ${merchants} m ON o.merchant = m._id
+    SELECT ord._id, ord.merchant, merch.category, merch.tier, ord.fraud_score, ord.triage
+    FROM ${orders} ord
+    JOIN ${merchants} merch ON ord.merchant = merch._id
 `
 
 let v_merchant_rollup $= sql`

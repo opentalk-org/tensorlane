@@ -107,14 +107,14 @@ let global_alerts $= [...us_alerts, ...eu_alerts]
 
 let us_roi $= sql`
   SELECT
-    i.campaign_id AS _id,
-    i.campaign_id,
-    i.impressions,
-    i.total_spend,
-    COALESCE(c.conversions, 0) AS conversions,
-    COALESCE(c.revenue, 0.0) AS revenue
-  FROM ${us_impressions} i
-  LEFT JOIN ${us_conversions} c ON i.campaign_id = c.campaign_id
+    imp.campaign_id AS _id,
+    imp.campaign_id,
+    imp.impressions,
+    imp.total_spend,
+    COALESCE(conv.conversions, 0) AS conversions,
+    COALESCE(conv.revenue, 0.0) AS revenue
+  FROM ${us_impressions} imp
+  LEFT JOIN ${us_conversions} conv ON imp.campaign_id = conv.campaign_id
 `
 
 let live_alert_summary = sql`

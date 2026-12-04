@@ -50,14 +50,14 @@ let account_positions $= track_positions(
 
 let enriched_orders $= sql`
   SELECT
-    o._id,
-    o.account,
-    o.side,
-    o.qty,
-    o.price_cents,
-    r.max_pos
-  FROM ${live_orders} o
-  LEFT JOIN ${risk_limits} r ON o.account = r._id
+    ord._id,
+    ord.account,
+    ord.side,
+    ord.qty,
+    ord.price_cents,
+    lim.max_pos
+  FROM ${live_orders} ord
+  LEFT JOIN ${risk_limits} lim ON ord.account = lim._id
 `
 
 let order_totals $= sql`

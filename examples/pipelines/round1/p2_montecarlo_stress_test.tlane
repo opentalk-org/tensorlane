@@ -86,16 +86,16 @@ let pf_stress_summary $= sql`
 // Ranked portfolio tail risk view
 let tail_risk_rank $= sql`
     SELECT
-        s._id,
-        s.pf_id,
-        p.strategy,
-        p.notional,
-        s.n_scens,
-        s.worst_dd,
-        s.peak_severity,
-        ROW_NUMBER() OVER (ORDER BY s.peak_severity DESC) AS risk_rank
-    FROM ${pf_stress_summary} s
-    JOIN ${portfolios} p ON s.pf_id = p._id
+        stress._id,
+        stress.pf_id,
+        pf.strategy,
+        pf.notional,
+        stress.n_scens,
+        stress.worst_dd,
+        stress.peak_severity,
+        ROW_NUMBER() OVER (ORDER BY stress.peak_severity DESC) AS risk_rank
+    FROM ${pf_stress_summary} stress
+    JOIN ${portfolios} pf ON stress.pf_id = pf._id
 `
 
 // Firm-wide stress summary Value over portfolio peak severities

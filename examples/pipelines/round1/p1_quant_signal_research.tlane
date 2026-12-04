@@ -82,19 +82,19 @@ let signals $= {
 // SQL views
 let signals_enriched $= sql`
     SELECT
-        s._id,
-        s.ticker,
-        s.bar_idx,
-        s.leg,
-        s.side,
-        s.qty,
-        s.est_pnl,
-        m.sector,
-        m.beta,
-        m.fee_bps,
-        (s.est_pnl - abs(s.qty) * m.fee_bps * 0.0001) AS net_pnl
-    FROM ${signals} s
-    JOIN ${meta} m ON s.ticker = m.ticker
+        sig._id,
+        sig.ticker,
+        sig.bar_idx,
+        sig.leg,
+        sig.side,
+        sig.qty,
+        sig.est_pnl,
+        ticker_meta.sector,
+        ticker_meta.beta,
+        ticker_meta.fee_bps,
+        (sig.est_pnl - abs(sig.qty) * ticker_meta.fee_bps * 0.0001) AS net_pnl
+    FROM ${signals} sig
+    JOIN ${meta} ticker_meta ON sig.ticker = ticker_meta.ticker
 `
 
 let sector_pnl $= sql`

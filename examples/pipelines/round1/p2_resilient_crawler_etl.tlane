@@ -74,14 +74,14 @@ let external_links $= sql`
 
 // Unstored (ephemeral) diagnostic join of failed rows with seed URLs
 let bad_urls_diag = sql(job_id = "cold_with_crashes")`
-    SELECT e._id || ':' || e.op AS _id,
-           u.url,
-           e.op AS op_name,
-           e.error_type,
-           e.message
-    FROM fg.errors e
-    JOIN ${urls} u ON u._id = e._id
-    WHERE e.job = :job_id
+    SELECT err._id || ':' || err.op AS _id,
+           seed.url,
+           err.op AS op_name,
+           err.error_type,
+           err.message
+    FROM fg.errors err
+    JOIN ${urls} seed ON seed._id = err._id
+    WHERE err.job = :job_id
 `
 
 // Diagnostic remediation actions for failed crawl URLs

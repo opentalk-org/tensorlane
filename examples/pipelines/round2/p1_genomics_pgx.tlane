@@ -95,20 +95,20 @@ let gene_summary $= sql`
 
 let high_impact_candidates $= sql`
     SELECT
-        v._id AS _id,
-        v.gene AS gene,
-        v.pos AS pos,
-        v.alt AS alt,
-        v.cohort_id AS cohort_id,
-        v.parsed.hgvs_key AS hgvs_key,
-        v.cons.consequence_class AS consequence_class,
-        v.pathogenicity.score AS path_score,
-        g.pathway AS pathway,
-        g.risk_weight AS gene_risk
-    FROM ${variants} v
-    JOIN ${gene_panel} g ON v.gene = g.gene
-    WHERE v.pathogenicity.actionable = true
-      AND g.panel_tier <= 2
+        var._id AS _id,
+        var.gene AS gene,
+        var.pos AS pos,
+        var.alt AS alt,
+        var.cohort_id AS cohort_id,
+        var.parsed.hgvs_key AS hgvs_key,
+        var.cons.consequence_class AS consequence_class,
+        var.pathogenicity.score AS path_score,
+        gp.pathway AS pathway,
+        gp.risk_weight AS gene_risk
+    FROM ${variants} var
+    JOIN ${gene_panel} gp ON var.gene = gp.gene
+    WHERE var.pathogenicity.actionable = true
+      AND gp.panel_tier <= 2
 `
 
 # ── Downstream Value, 1->N table, and partitioned stream ──────────────────────
@@ -153,17 +153,17 @@ let gene_burden $= gene_burden_rank(stream(dosing_recs, by = "gene"))
 
 let patient_report = sql`
     SELECT
-        r._id || ':' || d._id AS _id,
-        r.variant_id AS variant_id,
-        r.gene AS gene,
-        d.drug_name AS drug_name,
-        d.dose_factor AS dose_factor,
-        d.severity AS severity,
-        r.priority AS priority,
-        r.evidence_stars AS evidence_stars
-    FROM ${dosing_recs} r
-    JOIN ${drug_rules} d
-      ON r.gene = d.gene AND r.consequence_class = d.consequence_class
+        rec._id || ':' || rule._id AS _id,
+        rec.variant_id AS variant_id,
+        rec.gene AS gene,
+        rule.drug_name AS drug_name,
+        rule.dose_factor AS dose_factor,
+        rule.severity AS severity,
+        rec.priority AS priority,
+        rec.evidence_stars AS evidence_stars
+    FROM ${dosing_recs} rec
+    JOIN ${drug_rules} rule
+      ON rec.gene = rule.gene AND rec.consequence_class = rule.consequence_class
 `
 
 let top_genes = sql`

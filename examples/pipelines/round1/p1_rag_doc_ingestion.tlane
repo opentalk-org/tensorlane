@@ -49,21 +49,21 @@ let chunks $= {
 
 // Indexed high-quality RAG chunks joined with doc metadata
 let high_quality_chunks $= sql`
-    SELECT c._id, c._parent AS doc_id, d.doc_type, d.lang,
-           c.token_count, c.quality, c.tier
-    FROM ${chunks} c
-    JOIN ${docs} d ON c._parent = d._id
-    WHERE c.quality >= 0.40 AND c.token_count >= 10
+    SELECT chunk._id, chunk._parent AS doc_id, doc.doc_type, doc.lang,
+           chunk.token_count, chunk.quality, chunk.tier
+    FROM ${chunks} chunk
+    JOIN ${docs} doc ON chunk._parent = doc._id
+    WHERE chunk.quality >= 0.40 AND chunk.token_count >= 10
 `
 
 // Per-document chunk rollup metrics
 let doc_rollup $= sql`
-    SELECT c._parent AS _id,
+    SELECT chunk._parent AS _id,
            count(*) AS chunk_count,
-           sum(c.token_count) AS total_tokens,
-           avg(c.quality) AS avg_quality
-    FROM ${chunks} c
-    GROUP BY c._parent
+           sum(chunk.token_count) AS total_tokens,
+           avg(chunk.quality) AS avg_quality
+    FROM ${chunks} chunk
+    GROUP BY chunk._parent
 `
 
 // Corpus-wide chunk statistics Value op

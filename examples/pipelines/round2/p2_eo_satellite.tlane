@@ -81,18 +81,18 @@ let parcels *= LandParcel {
 
 let enriched_scenes $= sql`
     SELECT
-        s._id AS _id,
-        s.region AS region,
-        s.day AS day,
-        s.analysis.ndvi_mean AS ndvi_mean,
-        s.analysis.burn_peak AS burn_peak,
-        s.analysis.burn_grid AS burn_grid,
-        s.anomaly.anomaly_score AS anomaly_score,
-        w.fwi AS fwi,
-        w.biome AS biome
-    FROM ${scenes} s
-    JOIN ${weather_stations} w ON s.region = w.region
-    WHERE s.analysis.usable = true
+        scene._id AS _id,
+        scene.region AS region,
+        scene.day AS day,
+        scene.analysis.ndvi_mean AS ndvi_mean,
+        scene.analysis.burn_peak AS burn_peak,
+        scene.analysis.burn_grid AS burn_grid,
+        scene.anomaly.anomaly_score AS anomaly_score,
+        station.fwi AS fwi,
+        station.biome AS biome
+    FROM ${scenes} scene
+    JOIN ${weather_stations} station ON scene.region = station.region
+    WHERE scene.analysis.usable = true
 `
 
 let hotspot_patches $= {
@@ -130,27 +130,27 @@ let change_alerts $= change_stream[ChangeAlert]
 
 let wildfire_watch_list $= sql`
     SELECT
-        h._id || ':' || pa._id AS _id,
-        h.region AS region,
-        h.day AS day,
+        patch._id || ':' || pa._id AS _id,
+        patch.region AS region,
+        patch.day AS day,
         pa.land_use AS land_use,
         pa.vulnerability AS vulnerability,
-        h.sev.severity AS severity,
-        h.sev.risk_level AS risk_level
-    FROM ${hotspot_patches} h
+        patch.sev.severity AS severity,
+        patch.sev.risk_level AS risk_level
+    FROM ${hotspot_patches} patch
     JOIN ${parcels} pa
-      ON h.region = pa.region AND h.grid_cell = pa.grid_cell
-    WHERE h.sev.severity >= 0.55
+      ON patch.region = pa.region AND patch.grid_cell = pa.grid_cell
+    WHERE patch.sev.severity >= 0.55
 `
 
 let parcel_scene_matches = sql`
     SELECT
-        e._id || ':' || pa._id AS _id,
-        e.region AS region,
-        e.day AS day,
+        enr._id || ':' || pa._id AS _id,
+        enr.region AS region,
+        enr.day AS day,
         pa.land_use AS land_use,
-        e.anomaly_score AS anomaly_score
-    FROM ${enriched_scenes} e
-    JOIN ${parcels} pa ON e.region = pa.region
-    WHERE e.day = 39
+        enr.anomaly_score AS anomaly_score
+    FROM ${enriched_scenes} enr
+    JOIN ${parcels} pa ON enr.region = pa.region
+    WHERE enr.day = 39
 `

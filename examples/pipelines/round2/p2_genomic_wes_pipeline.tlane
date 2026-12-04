@@ -96,12 +96,12 @@ let clinically_relevant_genes = sql`
 `
 
 let high_risk_snps $= sql`
-    SELECT v._id, v.id, v.sample_id, v.chrom, v.gene, v.pathogenicity
-    FROM ${variants} v
-    JOIN ${gene_panel} g ON v.gene = g.gene
-    WHERE v.pathogenicity IS NOT NULL
-      AND g.clinical_tier IN ('Tier1', 'Tier2')
-      AND v.pathogenicity >= g.pathogenic_cutoff
+    SELECT var._id, var.id, var.sample_id, var.chrom, var.gene, var.pathogenicity
+    FROM ${variants} var
+    JOIN ${gene_panel} panel ON var.gene = panel.gene
+    WHERE var.pathogenicity IS NOT NULL
+      AND panel.clinical_tier IN ('Tier1', 'Tier2')
+      AND var.pathogenicity >= panel.pathogenic_cutoff
 `
 
 let high_risk_svs $= sql`

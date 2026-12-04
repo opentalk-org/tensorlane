@@ -23,9 +23,9 @@ let findings $= {
 }
 
 let hp_findings $= sql`
-  SELECT f._id, f.doc_id, f.category, f.label, f.score, d.text
-  FROM ${findings} f
-  JOIN ${docs} d ON f.doc_id = d._id
+  SELECT finding._id, finding.doc_id, finding.category, finding.label, finding.score, doc.text
+  FROM ${findings} finding
+  JOIN ${docs} doc ON finding.doc_id = doc._id
 `
 
 let f_branch $= sql`
