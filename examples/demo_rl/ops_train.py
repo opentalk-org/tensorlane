@@ -200,7 +200,8 @@ def latest_checkpoint(ckpts: Iterator[CheckpointRecord]) -> CheckpointRecord:
         id="init_ckpt_000", stage="init", step=0, weights=[0.20, 0.20, 0.20, 0.20], val_loss=0.35
     )
     for ckpt in ckpts:
-        if ckpt["step"] >= best["step"]:
+        step = ckpt.get("step")
+        if step is not None and ckpt.get("weights") and step >= best["step"]:
             best = ckpt
     return best
 
@@ -225,10 +226,11 @@ class RewardScorer:
 
 def generate_rollouts(
     prompts: Iterator[HardPromptRecord],
-    ckpt: CheckpointRecord,
+    ckpts: Iterator[CheckpointRecord],
     group_size: int = 4,
 ) -> Iterator[RolloutRecord]:
-    """Stream prompts through a single loaded checkpoint, emitting `group_size` rollouts each."""
+    """Stream prompts through the latest checkpoint, emitting `group_size` rollouts each."""
+    ckpt = latest_checkpoint(ckpts)
     weights, step = ckpt["weights"], ckpt["step"]
     mean_w = sum(weights) / max(1, len(weights))
     for row in prompts:
@@ -292,10 +294,11 @@ def collate_rl(rows: Iterator[RlSample], batch_size: int = 4) -> Iterator[RlBatc
 
 def grpo_step(
     rows: Iterator[RlBatch],
-    ckpt: CheckpointRecord,
+    ckpts: Iterator[CheckpointRecord],
     lr: float = 0.12,
 ) -> Iterator[CheckpointRecord | MetricRecord]:
     """Apply group-relative policy optimization (GRPO) over collated RL mini-batches."""
+    ckpt = latest_checkpoint(ckpts)
     weights, grad = list(ckpt["weights"]), [0.0] * len(ckpt["weights"])
     reward_sum, total = 0.0, 0
     for batch in rows:
@@ -324,8 +327,9 @@ def grpo_step(
     )
 
 
-def eval_policy(eval_rows: Iterator[EvalRow], ckpt: CheckpointRecord) -> EvalReport:
-    """N->1 Value reducer evaluating checkpoint weights against the frozen gold_eval set."""
+def eval_policy(eval_rows: Iterator[EvalRow], ckpts: Iterator[CheckpointRecord]) -> EvalReport:
+    """N->1 Value reducer evaluating the latest checkpoint against gold_eval."""
+    ckpt = latest_checkpoint(ckpts)
     rows = list(eval_rows)
     quality = max(0.0, min(1.0, 1.0 - math.sqrt(_mse_loss(ckpt["weights"], _TARGET_WEIGHTS))))
     if not rows:

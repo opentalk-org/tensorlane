@@ -48,11 +48,11 @@ fn audio_qc_stage(src, min_duration) {
   let clips *= {
     from vad_segment(src.audio, src.speaker_id, min_duration_s = min_duration)
 
-    snr_db: float     $= compute_snr(clips.audio)
+    snr_db            $= compute_snr(clips.audio)
     (transcript, cer) $= transcribe_teacher(clips.audio, clips.speaker_id)
-    clean_text: str    = normalize_text(clips.transcript)
+    clean_text         = normalize_text(clips.transcript)
     embedding         $= embed_speaker(clips.audio)
-    aux_snr: float    ~= compute_snr(clips.audio)
+    aux_snr           ~= compute_snr(clips.audio)
   }
   let summary $= summarize_qc(stream(clips))
   return (clips, summary)
@@ -77,7 +77,7 @@ let high_snr_clips $= sql`
 
 // Ephemeral (`=`) SQL view summarizing current gold_eval clips by domain.
 let eval_delta = sql`
-  SELECT 'current' AS tag, domain, count(*) AS clips
+  SELECT domain AS _id, 'current' AS tag, domain, count(*) AS clips
   FROM ${gold_eval}
   GROUP BY domain
 `

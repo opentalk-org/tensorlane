@@ -66,12 +66,10 @@ let sft_ckpts $= {
 // Long-lived stateful RPC actor for deterministic rollout reward scoring.
 let reward_actor = actor RewardScorer(length_weight = 0.35, keyword_weight = 0.65)
 
-// Feedback loop for online GRPO: stream rollouts + actor scoring + preprocess/collate + GRPO.
+// Feedback loop for online GRPO (only the true feedback cycle lives inside `loop`).
 let rl = loop {
-  let active_ckpt $= latest_checkpoint(stream(ckpts))
-
   let hard_prompts = sql`
-    SELECT p.id, p.prompt, p.expected_keywords, p.difficulty
+    SELECT p.id AS _id, p.id, p.prompt, p.expected_keywords, p.difficulty
     FROM ${rl_prompts} p
     LEFT JOIN ${rollouts} r ON p.id = r.prompt_id
     GROUP BY p.id, p.prompt, p.expected_keywords, p.difficulty
@@ -79,8 +77,8 @@ let rl = loop {
   `
 
   let rollouts *= {
-    from generate_rollouts(stream(hard_prompts), ckpt = active_ckpt, group_size = 4)
-    reward: float $= reward_actor(rollouts.prompt, rollouts.response, rollouts.expected_keywords)
+    from generate_rollouts(stream(hard_prompts), ckpts = stream(ckpts), group_size = 4)
+    reward $= reward_actor(rollouts.prompt, rollouts.response, rollouts.expected_keywords)
     (token_len, response_features) $= preprocess_rl(
       rollouts.prompt_id,
       rollouts.prompt,
@@ -93,19 +91,20 @@ let rl = loop {
     from collate_rl(stream(rollouts), batch_size = 4)
   }
 
-  let grpo_split $= grpo_step(stream(rl_batches), ckpt = active_ckpt, lr = 0.12)
+  let grpo_split $= grpo_step(stream(rl_batches), ckpts = stream(ckpts), lr = 0.12)
 
   let ckpts $= {
     from sft_ckpts
     from grpo_split[CheckpointRecord]
   }
-
-  let metrics *= {
-    from grpo_split[MetricRecord]
-  }
-
-  let report $= eval_policy(stream(gold_eval), ckpt = active_ckpt)
 }
+
+// Downstream of loop: RL metrics, final checkpoint Value, and gold_eval report.
+let metrics *= {
+  from grpo_split[MetricRecord]
+}
+let final_ckpt $= latest_checkpoint(stream(ckpts))
+let report $= eval_policy(stream(gold_eval), ckpts = stream(ckpts))
 
 // Placement, tuning, storage & run targets (never invalidate op cache keys).
 tune transcribe_teacher(
@@ -161,5 +160,5 @@ worker cpu_pool(
 
 run data_prep(raw_sources, audio_clips, curated_clips, high_snr_clips, qc_summary)
 run sft(raw_sources, audio_clips, curated_clips, high_snr_clips, sft_samples, sft_batches, sft_split, sft_runs, sft_metrics, sft_ckpts)
-run rl_online(sft_ckpts, active_ckpt, hard_prompts, rollouts, rl_batches, grpo_split, ckpts, metrics, report, eval_delta)
+run rl_online(sft_ckpts, hard_prompts, rollouts, rl_batches, grpo_split, ckpts, metrics, final_ckpt, report, eval_delta)
 run eval_snapshot(gold_eval, eval_delta, tag = "eval-v1")
