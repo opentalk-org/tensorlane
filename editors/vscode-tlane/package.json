@@ -2,7 +2,7 @@
   "name": "tlane",
   "displayName": "Fieldgraph (.tlane)",
   "description": "Full IDE support for Fieldgraph .tlane dataflow files: fg lsp integration, Activity Bar explorer, interactive Pipeline DAG, multimodal SQL Table Explorer, live fg check diagnostics, and background fg plan sync overlay.",
-  "version": "1.0.5",
+  "version": "1.1.0",
   "publisher": "fieldgraph",
   "license": "Apache-2.0",
   "engines": {

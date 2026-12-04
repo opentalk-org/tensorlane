@@ -2604,12 +2604,10 @@ class TlaneHoverProvider {
           if (preview) {
             md.appendMarkdown(`\n${formatHoverMarkdownTable(preview)}\n`);
           } else if (binding.columns && binding.columns.length > 0) {
-            const previewCols = binding.columns
-              .slice(0, 12)
-              .map((c) => `\`${c.name}\``)
+            const allCols = binding.columns
+              .map((c) => (c.typeRawText ? `\`${c.name}: ${c.typeRawText}\`` : `\`${c.name}\``))
               .join(", ");
-            const more = binding.columns.length > 12 ? `, … (+${binding.columns.length - 12})` : "";
-            md.appendMarkdown(`\n**Columns:** ${previewCols}${more}\n`);
+            md.appendMarkdown(`\n**Columns (${binding.columns.length}):** ${allCols}\n`);
           }
 
           const cmdArg = encodeURIComponent(
