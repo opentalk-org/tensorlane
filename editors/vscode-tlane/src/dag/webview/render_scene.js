@@ -110,15 +110,48 @@ function drawGrid() {
 }
 
 function drawGroups() {
-  for (const g of groups) {
-    if (!g.visible) continue;
+  const ordered = groups
+    .filter((g) => g && g.visible)
+    .sort((a, b) => (a.kind === "file" ? 0 : 1) - (b.kind === "file" ? 0 : 1));
+
+  for (const g of ordered) {
+    ctx.save();
+    if (g.kind === "file") {
+      const hdrH = 28;
+      roundRectPath(ctx, g.x, g.y, g.w, g.h, 12, 12);
+      ctx.fillStyle = "rgba(148, 163, 184, 0.035)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.28)";
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+
+      roundRectPath(ctx, g.x, g.y, g.w, hdrH, 12, 0);
+      ctx.fillStyle = "rgba(148, 163, 184, 0.085)";
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.moveTo(g.x, g.y + hdrH);
+      ctx.lineTo(g.x + g.w, g.y + hdrH);
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.16)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.font = "600 11.5px " + FONT_MONO;
+      ctx.fillStyle = "#cbd5e1";
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "left";
+      const fileLabel = truncateText(ctx, "📄 " + (g.label || g.id), g.w - 24);
+      ctx.fillText(fileLabel, g.x + 12, g.y + hdrH / 2 + 0.5);
+      ctx.restore();
+      continue;
+    }
+
     const isLoop = g.kind === "loop";
     const fill = isLoop ? "rgba(245, 158, 11, 0.055)" : "rgba(96, 158, 250, 0.05)";
     const headerFill = isLoop ? "rgba(245, 158, 11, 0.13)" : "rgba(96, 158, 250, 0.11)";
     const stroke = isLoop ? "rgba(245, 158, 11, 0.42)" : "rgba(96, 158, 250, 0.34)";
     const textCol = isLoop ? "#fbbf24" : "#93c5fd";
 
-    ctx.save();
     roundRectPath(ctx, g.x, g.y, g.w, g.h, 10, 10);
     ctx.fillStyle = fill;
     ctx.fill();
@@ -136,7 +169,8 @@ function drawGroups() {
     ctx.fillStyle = textCol;
     ctx.textBaseline = "middle";
     ctx.textAlign = "left";
-    ctx.fillText(g.label || g.id, g.x + 12, g.y + 12);
+    const label = truncateText(ctx, g.label || g.id, g.w - 24);
+    ctx.fillText(label, g.x + 12, g.y + 12);
     ctx.restore();
   }
 }

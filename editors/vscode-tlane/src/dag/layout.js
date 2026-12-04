@@ -10,6 +10,10 @@ const {
   markBackEdges,
   extractEdgeRoutes,
   packComponents,
+  buildComponentGroups,
+  assembleElkHierarchy,
+  collectPortOrder,
+  collectAbsoluteBoxes,
 } = require("./layout_helpers");
 
 const elk = new ELK();
@@ -49,9 +53,11 @@ async function layoutComponent(compNodes, compEdges, edgeIndexMap) {
     return `in:${e.to}:e${edgeIndexMap.get(e)}`;
   };
 
+  const groupInfo = buildComponentGroups(compNodes);
   let needsPortOpt = false;
   const buildTree = (fixedPos, portOrder) => {
-    const children = compNodes.map((n) => {
+    const elkLeafById = new Map();
+    for (const n of compNodes) {
       const allIns = inEdgesByNode.get(n.id) || [];
       const allOuts = outEdgesByNode.get(n.id) || [];
       const isTbl = isTableKind(n);
@@ -132,7 +138,7 @@ async function layoutComponent(compNodes, compEdges, edgeIndexMap) {
         });
       }
 
-      return {
+      elkLeafById.set(n.id, {
         id: n.id,
         width: box.w,
         height: box.h,
@@ -140,9 +146,10 @@ async function layoutComponent(compNodes, compEdges, edgeIndexMap) {
         layoutOptions: {
           "elk.portConstraints": fixedPos ? "FIXED_POS" : "FIXED_SIDE",
         },
-      };
-    });
+      });
+    }
 
+    const children = assembleElkHierarchy(compNodes, elkLeafById, groupInfo);
     const elkEdges = compEdges.map((e) => ({
       id: `e${edgeIndexMap.get(e)}`,
       sources: [outPortKey(e)],
@@ -157,25 +164,18 @@ async function layoutComponent(compNodes, compEdges, edgeIndexMap) {
   if (needsPortOpt) {
     const prelim = await elk.layout(pass1);
     portOrder = new Map();
-    for (const child of prelim.children || []) {
-      if (child.ports && child.ports.length) {
-        const m = new Map();
-        for (const p of child.ports) m.set(p.id, p.y || 0);
-        portOrder.set(child.id, m);
-      }
-    }
+    collectPortOrder(prelim, portOrder);
   }
 
   const result = await elk.layout(buildTree(true, portOrder));
-  const posById = new Map();
+  const boxById = new Map();
+  collectAbsoluteBoxes(result, { x: 0, y: 0 }, boxById);
+
   let minX = Infinity;
   let minY = Infinity;
-  for (const child of result.children || []) {
-    const x = child.x || 0;
-    const y = child.y || 0;
-    posById.set(child.id, { x, y });
-    if (x < minX) minX = x;
-    if (y < minY) minY = y;
+  for (const box of boxById.values()) {
+    if (box.x < minX) minX = box.x;
+    if (box.y < minY) minY = box.y;
   }
   if (!Number.isFinite(minX)) minX = 0;
   if (!Number.isFinite(minY)) minY = 0;
@@ -183,11 +183,35 @@ async function layoutComponent(compNodes, compEdges, edgeIndexMap) {
   let maxX = 0;
   let maxY = 0;
   for (const n of compNodes) {
-    const p = posById.get(n.id) || { x: 0, y: 0 };
+    const p = boxById.get(n.id) || { x: 0, y: 0 };
     n.x = round2(p.x - minX);
     n.y = round2(p.y - minY);
     maxX = Math.max(maxX, n.x + n.w);
     maxY = Math.max(maxY, n.y + n.h);
+  }
+
+  const compGroups = [];
+  for (const g of groupInfo.allGroups) {
+    const box = boxById.get(g.elkId);
+    if (!box) continue;
+    const gx = round2(box.x - minX);
+    const gy = round2(box.y - minY);
+    const gw = round2(box.w);
+    const gh = round2(box.h);
+    maxX = Math.max(maxX, gx + gw);
+    maxY = Math.max(maxY, gy + gh);
+    compGroups.push({
+      id: g.id,
+      label: g.label,
+      kind: g.kind,
+      parentGroupId: g.parentGroupId,
+      memberIds: g.memberIds,
+      x: gx,
+      y: gy,
+      w: gw,
+      h: gh,
+      visible: true,
+    });
   }
 
   const rawRoutes = extractEdgeRoutes(result);
@@ -207,6 +231,7 @@ async function layoutComponent(compNodes, compEdges, edgeIndexMap) {
     height: maxY,
     nodes: compNodes,
     edges: compEdges,
+    groups: compGroups,
     routes,
   };
 }
@@ -233,6 +258,22 @@ async function layoutDag(nodes, edges) {
     adj.get(e.from).add(e.to);
     adj.get(e.to).add(e.from);
   }
+  const linkByKey = (keyFn) => {
+    const firstByKey = new Map();
+    for (const n of nodes) {
+      const k = keyFn(n);
+      if (!k) continue;
+      const first = firstByKey.get(k);
+      if (first) {
+        adj.get(first).add(n.id);
+        adj.get(n.id).add(first);
+      } else {
+        firstByKey.set(k, n.id);
+      }
+    }
+  };
+  linkByKey((n) => n.fileGroupId);
+  linkByKey((n) => n.groupId);
 
   const visited = new Set();
   const components = [];
@@ -265,6 +306,7 @@ async function layoutDag(nodes, edges) {
 
   let totalMaxX = 0;
   let totalMaxY = 0;
+  const groups = [];
   for (const { component, ox, oy } of packed) {
     const sx = ox + MARGIN_X;
     const sy = oy + MARGIN_Y;
@@ -273,6 +315,13 @@ async function layoutDag(nodes, edges) {
       n.y = round2(n.y + sy);
       totalMaxX = Math.max(totalMaxX, n.x + n.w);
       totalMaxY = Math.max(totalMaxY, n.y + n.h);
+    }
+    for (const g of component.groups || []) {
+      g.x = round2(g.x + sx);
+      g.y = round2(g.y + sy);
+      totalMaxX = Math.max(totalMaxX, g.x + g.w);
+      totalMaxY = Math.max(totalMaxY, g.y + g.h);
+      groups.push(g);
     }
     for (const e of component.edges) {
       const pts = (component.routes.get(e) || []).map((pt) => ({
@@ -285,44 +334,7 @@ async function layoutDag(nodes, edges) {
     }
   }
 
-  const groupMembers = new Map();
-  for (const n of nodes) {
-    if (!n.groupId) continue;
-    if (!groupMembers.has(n.groupId)) {
-      groupMembers.set(n.groupId, {
-        id: n.groupId,
-        label: n.groupLabel,
-        kind: n.groupKind,
-        memberIds: [],
-        visible: true,
-      });
-    }
-    groupMembers.get(n.groupId).memberIds.push(n.id);
-  }
-  const groups = Array.from(groupMembers.values());
-  for (const g of groups) {
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const id of g.memberIds) {
-      const m = nodeById.get(id);
-      if (!m) continue;
-      minX = Math.min(minX, m.x);
-      minY = Math.min(minY, m.y);
-      maxX = Math.max(maxX, m.x + m.w);
-      maxY = Math.max(maxY, m.y + m.h);
-    }
-    if (Number.isFinite(minX)) {
-      g.x = round2(minX - 20);
-      g.y = round2(minY - 36);
-      g.w = round2(maxX - minX + 40);
-      g.h = round2(maxY - minY + 54);
-      g.visible = true;
-    } else {
-      g.visible = false;
-    }
-  }
+  groups.sort((a, b) => (a.kind === "file" ? 0 : 1) - (b.kind === "file" ? 0 : 1));
 
   return {
     nodes,

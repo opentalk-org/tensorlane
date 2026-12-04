@@ -4,6 +4,9 @@ const COMPONENT_GAP_X = 64;
 const COMPONENT_GAP_Y = 48;
 const MAX_VIS_COLS = 64;
 const MOD_SUB_H = 15;
+const FILE_PADDING = "[top=38,left=20,bottom=20,right=20]";
+const GROUP_PADDING = "[top=34,left=16,bottom=16,right=16]";
+const ELK_GROUP_PREFIX = "__grp__:";
 
 const isTableKind = (n) =>
   Boolean(n && (n.kind === "editable" || n.kind === "table" || n.kind === "loop" || n.isEditableRoot));
@@ -175,6 +178,142 @@ function packComponents(components) {
   return placed;
 }
 
+function buildComponentGroups(compNodes) {
+  const fileGroups = new Map();
+  const subGroups = new Map();
+
+  for (const n of compNodes) {
+    if (n.fileGroupId) {
+      if (!fileGroups.has(n.fileGroupId)) {
+        fileGroups.set(n.fileGroupId, {
+          id: n.fileGroupId,
+          elkId: ELK_GROUP_PREFIX + n.fileGroupId,
+          label: n.fileGroupLabel || n.fileGroupId,
+          kind: "file",
+          parentGroupId: null,
+          memberIds: [],
+          childGroupIds: [],
+        });
+      }
+      fileGroups.get(n.fileGroupId).memberIds.push(n.id);
+    }
+    if (n.groupId) {
+      const parentId = n.fileGroupId || null;
+      if (!subGroups.has(n.groupId)) {
+        subGroups.set(n.groupId, {
+          id: n.groupId,
+          elkId: ELK_GROUP_PREFIX + n.groupId,
+          label: n.groupLabel || n.groupId,
+          kind: n.groupKind || "fn",
+          parentGroupId: parentId,
+          memberIds: [],
+        });
+      } else if (subGroups.get(n.groupId).parentGroupId !== parentId) {
+        subGroups.get(n.groupId).parentGroupId = null;
+      }
+      subGroups.get(n.groupId).memberIds.push(n.id);
+    }
+  }
+
+  for (const sg of subGroups.values()) {
+    if (sg.parentGroupId && fileGroups.has(sg.parentGroupId)) {
+      fileGroups.get(sg.parentGroupId).childGroupIds.push(sg.id);
+    } else {
+      sg.parentGroupId = null;
+    }
+  }
+
+  const allGroups = [...fileGroups.values(), ...subGroups.values()];
+  return { fileGroups, subGroups, allGroups };
+}
+
+function assembleElkHierarchy(compNodes, elkLeafById, groupInfo) {
+  const { fileGroups, subGroups } = groupInfo;
+  const subCompoundById = new Map();
+
+  for (const sg of subGroups.values()) {
+    const children = [];
+    for (const id of sg.memberIds) {
+      const leaf = elkLeafById.get(id);
+      if (leaf) children.push(leaf);
+    }
+    if (children.length > 0) {
+      subCompoundById.set(sg.id, {
+        id: sg.elkId,
+        layoutOptions: { "elk.padding": GROUP_PADDING },
+        children,
+      });
+    }
+  }
+
+  const rootChildren = [];
+  for (const fg of fileGroups.values()) {
+    const children = [];
+    for (const sgId of fg.childGroupIds) {
+      const subNode = subCompoundById.get(sgId);
+      if (subNode) children.push(subNode);
+    }
+    for (const n of compNodes) {
+      if (n.fileGroupId === fg.id && !n.groupId) {
+        const leaf = elkLeafById.get(n.id);
+        if (leaf) children.push(leaf);
+      }
+    }
+    if (children.length > 0) {
+      rootChildren.push({
+        id: fg.elkId,
+        layoutOptions: { "elk.padding": FILE_PADDING },
+        children,
+      });
+    }
+  }
+
+  for (const sg of subGroups.values()) {
+    if (!sg.parentGroupId) {
+      const subNode = subCompoundById.get(sg.id);
+      if (subNode) rootChildren.push(subNode);
+    }
+  }
+
+  for (const n of compNodes) {
+    if (!n.fileGroupId && !n.groupId) {
+      const leaf = elkLeafById.get(n.id);
+      if (leaf) rootChildren.push(leaf);
+    }
+  }
+
+  return rootChildren;
+}
+
+function collectPortOrder(elkNode, outMap) {
+  for (const child of elkNode.children || []) {
+    if (child.ports && child.ports.length) {
+      const m = new Map();
+      for (const p of child.ports) m.set(p.id, p.y || 0);
+      outMap.set(child.id, m);
+    }
+    if (child.children && child.children.length) {
+      collectPortOrder(child, outMap);
+    }
+  }
+}
+
+function collectAbsoluteBoxes(elkNode, offset, outMap) {
+  for (const child of elkNode.children || []) {
+    const absX = offset.x + (child.x || 0);
+    const absY = offset.y + (child.y || 0);
+    outMap.set(child.id, {
+      x: absX,
+      y: absY,
+      w: child.width || 0,
+      h: child.height || 0,
+    });
+    if (child.children && child.children.length) {
+      collectAbsoluteBoxes(child, { x: absX, y: absY }, outMap);
+    }
+  }
+}
+
 module.exports = {
   MAX_VIS_COLS,
   MOD_SUB_H,
@@ -185,4 +324,8 @@ module.exports = {
   markBackEdges,
   extractEdgeRoutes,
   packComponents,
+  buildComponentGroups,
+  assembleElkHierarchy,
+  collectPortOrder,
+  collectAbsoluteBoxes,
 };

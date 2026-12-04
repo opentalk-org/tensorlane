@@ -159,17 +159,29 @@ function parseTableBlock(text, masked, blockStart, blockEnd, lineStarts) {
   const innerText = text.slice(blockStart + 1, blockEnd);
   const innerLines = innerText.split("\n");
   let cursor = blockStart + 1;
+  let parenDepth = 0;
 
   for (let idx = 0; idx < innerLines.length; idx++) {
     const rawLine = innerLines[idx];
     const lineStartOffset = cursor;
     cursor += rawLine.length + 1;
 
+    const startDepth = parenDepth;
+    for (let i = lineStartOffset; i < lineStartOffset + rawLine.length; i++) {
+      const ch = masked[i];
+      if (ch === "(" || ch === "[") parenDepth++;
+      else if (ch === ")" || ch === "]") parenDepth = Math.max(0, parenDepth - 1);
+    }
+
+    if (startDepth > 0) {
+      continue;
+    }
+
     const trimmed = rawLine.trim();
     if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*")) {
       continue;
     }
-    if (trimmed.startsWith("from ") || trimmed.startsWith("from[")) {
+    if (trimmed.startsWith("from ") || trimmed.startsWith("from[") || trimmed === "from") {
       hasFrom = true;
       continue;
     }
