@@ -38,11 +38,39 @@ pub struct Config {
     pub hosting: Option<PathBuf>,
 }
 
+fn default_python() -> String {
+    if let Ok(p) = std::env::var("FG_PYTHON")
+        && !p.trim().is_empty()
+    {
+        return p;
+    }
+    if let Ok(v) = std::env::var("VIRTUAL_ENV") {
+        let cand = PathBuf::from(v).join("bin/python3");
+        if cand.is_file() {
+            return cand.display().to_string();
+        }
+    }
+    let seeds = [std::env::current_dir().ok(), std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from))];
+    for start in seeds.into_iter().flatten() {
+        let mut dir = Some(start.as_path());
+        while let Some(d) = dir {
+            for rel in [".venv/bin/python3", "python/.venv/bin/python3"] {
+                let cand = d.join(rel);
+                if cand.is_file() {
+                    return cand.display().to_string();
+                }
+            }
+            dir = d.parent();
+        }
+    }
+    "python3".into()
+}
+
 impl Config {
     pub fn new(store: Store, catalog: Catalog) -> Config {
         let env = fg_model::Config::from_env(Mode::Normal, |k| std::env::var(k).ok());
         let commit_interval = env.map_or(Duration::from_secs(10), |c| c.commit_interval);
-        let launchers = vec![Launcher::python("python3")];
+        let launchers = vec![Launcher::python(&default_python())];
         Config { store, catalog, launchers, commit_interval, nodes: 1, hosting: None, lease_ttl: LEASE_TTL }
     }
 
