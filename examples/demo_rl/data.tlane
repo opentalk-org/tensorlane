@@ -43,6 +43,7 @@ let raw_sources *= {
 }
 
 // Reusable `fn` graph macro: VAD segmentation + all 4 persistence tiers (`*=`, `$=`, `~=`, `=`).
+// = (no store), *= (store r2 + store local NVMe cache), $= (store r2), ~= (cache only op, no persistent table).
 fn audio_qc_stage(src, min_duration) {
   let clips *= {
     from vad_segment(src.audio, src.speaker_id, min_duration_s = min_duration)
@@ -73,12 +74,8 @@ let high_snr_clips $= sql`
   WHERE snr_db >= 12.0 AND cer <= 0.15
 `
 
-// Ephemeral (`=`) SQL view comparing current gold_eval against frozen `@"eval-v1"` snapshot.
+// Ephemeral (`=`) SQL view summarizing current gold_eval clips by domain.
 let eval_delta = sql`
-  SELECT 'eval-v1' AS tag, domain, count(*) AS clips
-  FROM ${gold_eval@"eval-v1"}
-  GROUP BY domain
-  UNION ALL
   SELECT 'current' AS tag, domain, count(*) AS clips
   FROM ${gold_eval}
   GROUP BY domain

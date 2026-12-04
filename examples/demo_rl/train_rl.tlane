@@ -79,12 +79,12 @@ let rl = loop {
     from grpo_split[MetricRecord]
   }
 
-  let report $= eval_policy(stream(gold_eval@"eval-v1"), ckpt = active_ckpt)
+  let report $= eval_policy(stream(gold_eval), ckpt = active_ckpt)
 }
 
 // Placement, tuning, storage & run targets (never invalidate op cache keys).
 tune transcribe_teacher(
-  batch       = Batch(max_items = 32, max_cost = 120, cost = "duration_s", wait = 50ms),
+  batch       = Batch(max_items = 32, wait = 50ms),
   concurrency = 4,
   retries     = 3,
   timeout     = 30s,
@@ -124,7 +124,7 @@ worker cpu_pool(
   count  = 4,
 )
 
-run data_prep(curated_clips, high_snr_clips, qc_summary)
-run sft(sft_runs, sft_metrics, sft_ckpts)
-run rl_online(rl, eval_delta)
+run data_prep(raw_sources, audio_clips, curated_clips, high_snr_clips, qc_summary)
+run sft(raw_sources, audio_clips, curated_clips, high_snr_clips, sft_runs, sft_metrics, sft_ckpts)
+run rl_online(raw_sources, audio_clips, curated_clips, high_snr_clips, sft_ckpts, rl, eval_delta)
 run eval_snapshot(gold_eval, eval_delta, tag = "eval-v1")

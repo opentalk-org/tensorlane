@@ -173,7 +173,12 @@ async fn cmd_run(m: &ArgMatches) -> Result<i32> {
         lane::run_scratch(&path, opts).await?
     } else {
         let conn = connect_for_lane(m, &path).await?;
-        lane::run_file(&conn, &path, opts).await?
+        let job = lane::run_file(&conn, &path, opts).await?;
+        let state = conn.wait(&job).await?;
+        if state != fg_model::record::JobState::Succeeded {
+            return Err(Error::Failed(format!("job {job} finished with status {state:?}")));
+        }
+        job
     };
     if m.get_flag("json") {
         println!("{}", json!({ "job": job.to_string() }));
