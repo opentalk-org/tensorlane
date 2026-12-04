@@ -344,6 +344,7 @@ function renderFrame() {
 
     drawGroups(lineage);
     drawEdges(lineage);
+    drawContainerRailSockets(lineage);
 
     // Draw nodes (hovered/selected last so they sit cleanly on top)
     for (const n of nodes) {

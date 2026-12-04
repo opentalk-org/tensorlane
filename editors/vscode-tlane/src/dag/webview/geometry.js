@@ -220,19 +220,12 @@ function recomputeContainerRailPorts(g) {
   const outPorts = new Map();
   const outList = [];
   if (extOut.length > 0) {
-    const bodyTop = isCollapsed ? g.y + 16 : g.y + CONTAINER_HEADER_H + 34;
-    const bodyBot = isCollapsed ? g.y + g.h - 16 : g.y + g.h - 34;
-    const midY = (bodyTop + bodyBot) / 2;
-    const span = Math.min(bodyBot - bodyTop, (extOut.length - 1) * 34);
-    const startY = midY - span / 2;
-    const step = extOut.length > 1 ? span / (extOut.length - 1) : 0;
-    for (let i = 0; i < extOut.length; i++) {
-      const e = extOut[i];
-      const py = extOut.length === 1 ? midY : startY + i * step;
-      const port = { x: g.x + g.w, y: py, color: TYPE_COLORS.table, edge: e };
-      outPorts.set(e, port);
-      outList.push(port);
-    }
+    const midY = isCollapsed
+      ? g.y + g.h / 2
+      : g.y + CONTAINER_HEADER_H + (g.h - CONTAINER_HEADER_H) / 2;
+    const port = { x: g.x + g.w, y: midY, color: TYPE_COLORS.table };
+    for (const e of extOut) outPorts.set(e, port);
+    outList.push(port);
   }
   g._outPorts = outPorts;
   g._outPortList = outList;
@@ -240,19 +233,12 @@ function recomputeContainerRailPorts(g) {
   const inPorts = new Map();
   const inList = [];
   if (extIn.length > 0) {
-    const bodyTop = isCollapsed ? g.y + 16 : g.y + CONTAINER_HEADER_H + 34;
-    const bodyBot = isCollapsed ? g.y + g.h - 16 : g.y + g.h - 34;
-    const midY = (bodyTop + bodyBot) / 2;
-    const span = Math.min(bodyBot - bodyTop, (extIn.length - 1) * 34);
-    const startY = midY - span / 2;
-    const step = extIn.length > 1 ? span / (extIn.length - 1) : 0;
-    for (let i = 0; i < extIn.length; i++) {
-      const e = extIn[i];
-      const py = extIn.length === 1 ? midY : startY + i * step;
-      const port = { x: g.x, y: py, color: TYPE_COLORS.table, edge: e };
-      inPorts.set(e, port);
-      inList.push(port);
-    }
+    const midY = isCollapsed
+      ? g.y + g.h / 2
+      : g.y + CONTAINER_HEADER_H + (g.h - CONTAINER_HEADER_H) / 2;
+    const port = { x: g.x, y: midY, color: TYPE_COLORS.table };
+    for (const e of extIn) inPorts.set(e, port);
+    inList.push(port);
   }
   g._inPorts = inPorts;
   g._inPortList = inList;

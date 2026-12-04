@@ -255,15 +255,25 @@ function drawTableContainer(g, lineage) {
     }
   }
 
-  // Draw right-edge output rail ports & left-edge input rail ports
-  if (g._outPortList) {
-    for (const p of g._outPortList) drawRailSocket(p.x, p.y, p.color);
-  }
-  if (g._inPortList) {
-    for (const p of g._inPortList) drawRailSocket(p.x, p.y, p.color);
-  }
-
   ctx.restore();
+}
+
+function drawContainerRailSockets(lineage) {
+  for (const g of groups) {
+    if (!g.visible || g.kind !== "table") continue;
+    const pm = persistenceMeta(g.tier);
+    let alpha = pm.opacity;
+    if (lineage && !lineage.containers.has(g.id)) alpha = 0.22;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    if (g._outPortList) {
+      for (const p of g._outPortList) drawRailSocket(p.x, p.y, p.color);
+    }
+    if (g._inPortList) {
+      for (const p of g._inPortList) drawRailSocket(p.x, p.y, p.color);
+    }
+    ctx.restore();
+  }
 }
 
 function drawGroups(lineage) {
