@@ -45,8 +45,8 @@ function isNodeHiddenByContainer(n) {
   return Boolean(cid && collapsedContainers.has(cid));
 }
 
-function isContainerInMacroLod(g) {
-  return Boolean(g && g.kind === "table" && !collapsedContainers.has(g.id) && scale < LOD_MACRO_SCALE);
+function isContainerInMacroLod(_g) {
+  return false;
 }
 
 function computeNodeSocketsAndSize(n) {
