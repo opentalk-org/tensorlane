@@ -199,7 +199,7 @@ fn resolve_items(
     files: Vec<PathBuf>,
     raw_items: Vec<Item>,
     vars: TvarBindings,
-    diags: Vec<Diag>,
+    mut diags: Vec<Diag>,
     globs: &HashMap<String, Vec<String>>,
 ) -> Result<Resolved, Error> {
     let mut fns: HashMap<String, FnDef> = HashMap::new();
@@ -210,6 +210,7 @@ fn resolve_items(
         let item = expand_globs_in_item(normalize_shorthand(item), globs);
         match item {
             Item::Fn { name, params, body, ret, .. } => {
+                crate::plan::check_sql_fn_macro(&name, ret.as_ref(), &mut diags);
                 fns.insert(name, (params, body, ret));
             }
             Item::Let { pat, tier, value, span } => {

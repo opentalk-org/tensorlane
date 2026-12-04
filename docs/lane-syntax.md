@@ -280,3 +280,10 @@ let metrics *= { from sft_split[MetricRecord] }
   fg codegen types.tlane --out ./gen/audio_types [--package audio_types] [--style dataclass|typeddict]
   ```
   Default `--style` is `dataclass` (preserves runtime `type(x).__name__` for typed stream splits); `--style typeddict` emits `TypedDict` classes.
+
+### 9. SQL View Hygiene (Enforced by `fg check`)
+
+To keep the DAG readable and per-source caching intact, `fg check` rejects SQL escape hatches that bypass Fieldgraph's dataflow model:
+1. **No `UNION` / `UNION ALL` in `sql` views** — define each branch as its own view/table and combine them with a multi-writer spread: `let x $= [...a, ...b]`.
+2. **No `SELECT`/`FROM` in `sql`-returning `fn` helpers** — scalar expression helpers (`fn norm(c) { return sql\`lower(${c})\` }`) are allowed; table-level reuse must use a normal `fn` returning a `let` table/view.
+3. **No `UNNEST`/`LATERAL` in `--strict` mode** — emit child rows from a 1→N generator op so every row gets a first-class `_id` and cell-cache key.

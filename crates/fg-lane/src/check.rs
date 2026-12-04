@@ -70,6 +70,7 @@ pub fn check_partial(resolved: &Resolved, strict: bool) -> (CheckReport, Vec<Dia
     crate::types::register_type_decls(&resolved.items, &mut c.report);
     c.collect_bindings(&resolved.items);
     check_refs_and_deploy(&c.report, &resolved.items, &mut c.diags);
+    crate::plan::check_sql_hygiene(&resolved.items, strict, &mut c.diags);
     (c.report, c.diags)
 }
 

@@ -378,3 +378,41 @@ fn inline_single_file_type_binding() {
     assert!(rep.tables["items"].is_editable_root);
     assert_eq!(rep.tables["items"].columns.get("score").map(String::as_str), Some("float"));
 }
+
+#[test]
+fn sql_hygiene_forbids_union_and_query_macros_and_strict_unnest() {
+    let dir = tempfile::tempdir().unwrap();
+    let write_and_check = |name: &str, src: &str, strict: bool| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, src).unwrap();
+        let res = load_project(&p).unwrap();
+        check(&res, strict)
+    };
+    let union_err = write_and_check(
+        "u.tlane",
+        "let a $= { id: str }\nlet b $= { id: str }\nlet u $= sql`SELECT id FROM ${a} UNION ALL SELECT id FROM ${b}`\n",
+        false,
+    )
+    .unwrap_err();
+    assert!(union_err.iter().any(|d| d.message.contains("UNION is not allowed")), "{union_err:?}");
+
+    let macro_err = write_and_check(
+        "m.tlane",
+        "fn bad(src) { return sql`SELECT id FROM ${src}` }\nlet a $= { id: str }\nlet v $= sql`${bad(a)}`\n",
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        macro_err.iter().any(|d| d.message.contains("may only return a scalar expression")),
+        "{macro_err:?}"
+    );
+
+    let unnest_src = "let a $= { id: str }\nlet v $= sql`SELECT unnest(id) AS x FROM ${a}`\n";
+    assert!(write_and_check("un.tlane", unnest_src, false).is_ok());
+    let strict_err = write_and_check("un.tlane", unnest_src, true).unwrap_err();
+    assert!(strict_err.iter().any(|d| d.message.contains("UNNEST/LATERAL")), "{strict_err:?}");
+
+    // Scalar SQL helper + WHERE/JOIN + string literal 'UNION' must pass even in strict mode.
+    let ok_src = "fn norm(c) { return sql`lower(trim(${c}))` }\nlet a $= { id: str }\nlet v $= sql`SELECT ${norm(sql`id`)} AS x, 'UNION ALL' AS tag FROM ${a} WHERE id <> ''`\n";
+    assert!(write_and_check("ok.tlane", ok_src, true).is_ok());
+}

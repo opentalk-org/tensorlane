@@ -289,3 +289,105 @@ pub(crate) fn typed_split_view(
     );
     Some((short_hash(&format!("{table}:of:{src_resolved}:{py_name}")), sql))
 }
+
+/// Forbid query-stitching `sql` `fn` macros that return `SELECT`/`FROM` fragments.
+pub(crate) fn check_sql_fn_macro(name: &str, ret: Option<&Expr>, diags: &mut Vec<crate::check::Diag>) {
+    if let Some(Expr::Sql { parts, span, .. }) = ret {
+        let up = clean_sql_upper(parts);
+        if has_kw(&up, "SELECT") || has_kw(&up, "FROM") {
+            diags.push(crate::check::Diag {
+                span: *span,
+                message: format!(
+                    "sql helper fn '{name}' may only return a scalar expression (no SELECT/FROM) — write a normal fn returning a let table/view instead"
+                ),
+            });
+        }
+    }
+}
+
+/// Enforce SQL view hygiene: forbid `UNION` and query-stitching `sql` `fn` macros (and `UNNEST`/`LATERAL` in strict mode).
+pub(crate) fn check_sql_hygiene(items: &[crate::ast::Item], strict: bool, diags: &mut Vec<crate::check::Diag>) {
+    for item in items {
+        match item {
+            crate::ast::Item::Fn { name, body, ret, .. } => {
+                check_sql_fn_macro(name, ret.as_ref(), diags);
+                check_sql_hygiene(body, strict, diags);
+            }
+            crate::ast::Item::Let { value, .. } => check_expr_sql(value, strict, diags),
+            _ => {}
+        }
+    }
+}
+
+fn check_expr_sql(expr: &Expr, strict: bool, diags: &mut Vec<crate::check::Diag>) {
+    match expr {
+        Expr::Sql { parts, span, .. } => {
+            let up = clean_sql_upper(parts);
+            if has_kw(&up, "UNION") {
+                diags.push(crate::check::Diag {
+                    span: *span,
+                    message: "UNION is not allowed in sql views — define each branch as its own table/view and combine them with a multi-writer spread: let x $= [...a, ...b]".into(),
+                });
+            }
+            if strict && (has_kw(&up, "UNNEST") || has_kw(&up, "LATERAL")) {
+                diags.push(crate::check::Diag {
+                    span: *span,
+                    message: "UNNEST/LATERAL is not allowed in strict sql views — emit child rows from a 1->N generator op so every row has a first-class _id and cell cache key".into(),
+                });
+            }
+        }
+        Expr::TableBlock(tb, _) => {
+            for s in &tb.sources {
+                check_expr_sql(&s.expr, strict, diags);
+            }
+        }
+        Expr::Loop { body, .. } => check_sql_hygiene(body, strict, diags),
+        _ => {}
+    }
+}
+
+fn clean_sql_upper(parts: &[SqlPart]) -> String {
+    let mut raw = String::new();
+    for p in parts {
+        if let SqlPart::Text(t) = p {
+            raw.push_str(t);
+            raw.push(' ');
+        }
+    }
+    let (b, mut out, mut i) = (raw.as_bytes(), String::with_capacity(raw.len()), 0);
+    while i < b.len() {
+        if b[i] == b'\'' {
+            out.push(' ');
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\'' && b.get(i + 1) == Some(&b'\'') { i += 2; continue; }
+                if b[i] == b'\'' { i += 1; break; }
+                i += 1;
+            }
+        } else if b[i] == b'-' && b.get(i + 1) == Some(&b'-') {
+            while i < b.len() && b[i] != b'\n' { i += 1; }
+        } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') { i += 1; }
+            i = (i + 2).min(b.len());
+        } else {
+            out.push((b[i] as char).to_ascii_uppercase());
+            i += 1;
+        }
+    }
+    out
+}
+
+fn has_kw(up: &str, kw: &str) -> bool {
+    let bytes = up.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = up[start..].find(kw) {
+        let abs = start + pos;
+        let pre = abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let end = abs + kw.len();
+        let post = end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if pre && post { return true; }
+        start = abs + 1;
+    }
+    false
+}

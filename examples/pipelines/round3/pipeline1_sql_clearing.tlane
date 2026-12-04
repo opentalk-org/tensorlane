@@ -70,7 +70,7 @@ let enriched_legs $= sql`
   LEFT JOIN ${accounts} a ON l.account_id = a._id
 `
 
-let all_postings $= sql`
+let trade_postings $= sql`
   SELECT
     'LEG:' || _id AS _id,
     account_id,
@@ -80,7 +80,9 @@ let all_postings $= sql`
     abs_usd_cents,
     'TRADE' AS source_kind
   FROM ${enriched_legs}
-  UNION ALL
+`
+
+let adj_postings $= sql`
   SELECT
     'ADJ:' || adj._id AS _id,
     adj.account_id,
@@ -92,6 +94,8 @@ let all_postings $= sql`
   FROM ${adjustments} adj
   INNER JOIN ${fx_rates} f ON adj.currency = f._id
 `
+
+let all_postings $= [...trade_postings, ...adj_postings]
 
 let wash_trade_pairs $= sql`
   SELECT
