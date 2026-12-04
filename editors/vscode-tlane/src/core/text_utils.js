@@ -1,0 +1,292 @@
+"use strict";
+
+const vscode = require("vscode");
+const { TIER_LABELS } = require("./constants");
+
+function buildLineStarts(text) {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) {
+      starts.push(i + 1);
+    }
+  }
+  return starts;
+}
+
+function offsetToPosition(lineStarts, offset) {
+  const clamped = Math.max(0, offset);
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lineStarts[mid] <= clamped) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  const line = Math.max(0, hi);
+  const col = clamped - lineStarts[line];
+  return new vscode.Position(line, col);
+}
+
+function rangeFromOffsets(lineStarts, start, end) {
+  return new vscode.Range(
+    offsetToPosition(lineStarts, start),
+    offsetToPosition(lineStarts, Math.max(start, end))
+  );
+}
+
+function utf8ByteOffsetToCharOffset(text, byteOffset) {
+  if (byteOffset <= 0) return 0;
+  const buf = Buffer.from(text, "utf8");
+  const clamped = Math.min(byteOffset, buf.length);
+  return buf.subarray(0, clamped).toString("utf8").length;
+}
+
+function maskNonCode(text) {
+  const chars = text.split("");
+  const n = chars.length;
+  let i = 0;
+  while (i < n) {
+    const ch = chars[i];
+    const next = i + 1 < n ? chars[i + 1] : "";
+    if ((ch === "/" && next === "/") || ch === "#") {
+      chars[i] = " ";
+      i++;
+      while (i < n && chars[i] !== "\n") {
+        chars[i] = " ";
+        i++;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      chars[i] = " ";
+      chars[i + 1] = " ";
+      i += 2;
+      while (i < n) {
+        if (chars[i] === "*" && i + 1 < n && chars[i + 1] === "/") {
+          chars[i] = " ";
+          chars[i + 1] = " ";
+          i += 2;
+          break;
+        }
+        if (chars[i] !== "\n") chars[i] = " ";
+        i++;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch;
+      i++;
+      while (i < n) {
+        if (chars[i] === "\\" && quote !== "`") {
+          if (chars[i] !== "\n") chars[i] = " ";
+          i++;
+          if (i < n && chars[i] !== "\n") chars[i] = " ";
+          i++;
+          continue;
+        }
+        if (chars[i] === quote) {
+          i++;
+          break;
+        }
+        if (chars[i] !== "\n") chars[i] = " ";
+        i++;
+      }
+      continue;
+    }
+    i++;
+  }
+  return chars.join("");
+}
+
+function findMatchingBrace(masked, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < masked.length; i++) {
+    const c = masked[i];
+    if (c === "{") depth++;
+    else if (c === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return masked.length - 1;
+}
+
+function findMatchingParen(masked, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < masked.length; i++) {
+    const c = masked[i];
+    if (c === "(") depth++;
+    else if (c === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return masked.length - 1;
+}
+
+function parseProjectHeader(text, masked) {
+  const re = /(?:^|\n)[ \t]*project\s*\(/g;
+  const m = re.exec(text);
+  if (!m) return null;
+  const kwIdx = m.index + (m[0].startsWith("\n") ? 1 : 0);
+  if (masked[kwIdx] === " ") return null;
+  const openParen = m.index + m[0].length - 1;
+  const closeParen = findMatchingParen(masked, openParen);
+  const inner = text.slice(openParen + 1, closeParen);
+
+  const info = { name: "", store: "", cluster: "" };
+  const nameKw = /\bname\s*=\s*(["'])([^"']+)\1/.exec(inner);
+  if (nameKw) {
+    info.name = nameKw[2];
+  } else {
+    const posStr = /^\s*(["'])([^"']+)\1/.exec(inner);
+    if (posStr) info.name = posStr[2];
+  }
+  const storeKw = /\bstore\s*=\s*(["'])([^"']+)\1/.exec(inner);
+  if (storeKw) info.store = storeKw[2];
+  const clusterKw = /\bcluster\s*=\s*(["'])([^"']+)\1/.exec(inner);
+  if (clusterKw) info.cluster = clusterKw[2];
+  return info;
+}
+
+function parseTableBlock(text, masked, blockStart, blockEnd, lineStarts) {
+  const columns = [];
+  let hasFrom = false;
+  let hasComputedCols = false;
+  const innerText = text.slice(blockStart + 1, blockEnd);
+  const innerLines = innerText.split("\n");
+  let cursor = blockStart + 1;
+
+  for (let idx = 0; idx < innerLines.length; idx++) {
+    const rawLine = innerLines[idx];
+    const lineStartOffset = cursor;
+    cursor += rawLine.length + 1;
+
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*")) {
+      continue;
+    }
+    if (trimmed.startsWith("from ") || trimmed.startsWith("from[")) {
+      hasFrom = true;
+      continue;
+    }
+    if (trimmed === "}") {
+      continue;
+    }
+
+    const tupleMatch = /^(\s*)\(([^)]+)\)\s*(\*=|\$=|~=|=)\s*(.*)$/.exec(rawLine);
+    if (tupleMatch) {
+      hasComputedCols = true;
+      const indent = tupleMatch[1].length;
+      const namesPart = tupleMatch[2];
+      const tier = tupleMatch[3];
+      const namesOffset = lineStartOffset + indent + 1;
+      const identRe = /\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+      let m;
+      while ((m = identRe.exec(namesPart)) !== null) {
+        const nameStart = namesOffset + m.index;
+        const nameEnd = nameStart + m[1].length;
+        columns.push({
+          name: m[1],
+          kind: "column",
+          tier,
+          tierLabel: TIER_LABELS[tier] || tier,
+          sourceLine: trimmed,
+          nameRange: rangeFromOffsets(lineStarts, nameStart, nameEnd),
+          fullRange: rangeFromOffsets(lineStarts, lineStartOffset + indent, lineStartOffset + rawLine.length),
+        });
+      }
+      continue;
+    }
+
+    const colMatch = /^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*(\*=|\$=|~=|=)\s*(.*)$/.exec(rawLine);
+    if (colMatch) {
+      hasComputedCols = true;
+      const indent = colMatch[1].length;
+      const colName = colMatch[2];
+      const tier = colMatch[3];
+      const nameStart = lineStartOffset + indent;
+      const nameEnd = nameStart + colName.length;
+      columns.push({
+        name: colName,
+        kind: "column",
+        tier,
+        tierLabel: TIER_LABELS[tier] || tier,
+        sourceLine: trimmed,
+        nameRange: rangeFromOffsets(lineStarts, nameStart, nameEnd),
+        fullRange: rangeFromOffsets(lineStarts, nameStart, lineStartOffset + rawLine.length),
+      });
+      continue;
+    }
+
+    const fieldMatch = /^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^/]+?)(?:\s*\/\/.*)?$/.exec(rawLine);
+    if (fieldMatch) {
+      const indent = fieldMatch[1].length;
+      const fieldName = fieldMatch[2];
+      const typeStr = fieldMatch[3].trim();
+      const nameStart = lineStartOffset + indent;
+      const nameEnd = nameStart + fieldName.length;
+      const colonIdx = rawLine.indexOf(":", indent + fieldName.length);
+      const typeStartOffset = lineStartOffset + colonIdx + 1;
+      columns.push({
+        name: fieldName,
+        kind: "field",
+        tier: null,
+        tierLabel: `schema field (${typeStr})`,
+        typeStr,
+        typeStartOffset,
+        typeRawText: rawLine.slice(colonIdx + 1).replace(/\/\/.*$/, ""),
+        sourceLine: trimmed,
+        nameRange: rangeFromOffsets(lineStarts, nameStart, nameEnd),
+        fullRange: rangeFromOffsets(lineStarts, nameStart, lineStartOffset + rawLine.length),
+      });
+    }
+  }
+
+  return { columns, hasFrom, hasComputedCols };
+}
+
+function getIdentifierContext(doc, position) {
+  const line = doc.lineAt(position.line).text;
+  const col = position.character;
+
+  let start = col;
+  while (start > 0 && /[A-Za-z0-9_]/.test(line[start - 1])) start--;
+  let end = col;
+  while (end < line.length && /[A-Za-z0-9_]/.test(line[end])) end++;
+
+  const word = line.slice(start, end);
+  if (!word) return null;
+
+  let owner = null;
+  if (start > 0 && line[start - 1] === ".") {
+    let oEnd = start - 1;
+    let oStart = oEnd;
+    while (oStart > 0 && /[A-Za-z0-9_]/.test(line[oStart - 1])) oStart--;
+    if (oStart < oEnd) {
+      owner = line.slice(oStart, oEnd);
+    }
+  }
+
+  return {
+    word,
+    owner,
+    range: new vscode.Range(position.line, start, position.line, end),
+  };
+}
+
+module.exports = {
+  buildLineStarts,
+  offsetToPosition,
+  rangeFromOffsets,
+  utf8ByteOffsetToCharOffset,
+  maskNonCode,
+  findMatchingBrace,
+  findMatchingParen,
+  parseProjectHeader,
+  parseTableBlock,
+  getIdentifierContext,
+};
