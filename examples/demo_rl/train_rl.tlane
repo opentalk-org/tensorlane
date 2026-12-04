@@ -1,20 +1,27 @@
-// SFT + online GRPO RL pipeline: typed split, RewardScorer actor, feedback loop & deploy config.
+// SFT + online GRPO RL pipeline: preprocess/collate, typed split, RewardScorer actor & feedback loop.
 
 import ./data.tlane
 
 from python("./ops_train.py") import (
-  TrainClipRow,
+  SftSample,
+  SftBatch,
+  HardPromptRecord,
   EvalRow,
   RunRecord,
   MetricRecord,
   CheckpointRecord,
   RolloutRecord,
-  ScoredRolloutRow,
+  RlSample,
+  RlBatch,
   EvalReport,
   RewardScorer,
+  preprocess_sft,
+  collate_sft,
   train_sft,
   latest_checkpoint,
   generate_rollouts,
+  preprocess_rl,
+  collate_rl,
   grpo_step,
   eval_policy,
 )
@@ -27,8 +34,22 @@ let rl_prompts $= {
   difficulty:        float
 }
 
+// SFT data pipeline: per-clip acoustic/token preprocessing + padded mini-batch collation.
+let sft_samples $= {
+  from high_snr_clips
+  (frame_energies, token_ids, target_vec) $= preprocess_sft(
+    sft_samples.audio,
+    sft_samples.clean_text,
+    sft_samples.embedding,
+  )
+}
+
+let sft_batches $= {
+  from collate_sft(stream(sft_samples), batch_size = 4)
+}
+
 // Stored typed multi-stream split: RunRecord | MetricRecord | CheckpointRecord.
-let sft_split $= train_sft(stream(high_snr_clips), lr = 0.15, steps = 12)
+let sft_split $= train_sft(stream(sft_batches), lr = 0.15, steps = 12)
 
 let sft_runs $= {
   from sft_split[RunRecord]
@@ -45,7 +66,7 @@ let sft_ckpts $= {
 // Long-lived stateful RPC actor for deterministic rollout reward scoring.
 let reward_actor = actor RewardScorer(length_weight = 0.35, keyword_weight = 0.65)
 
-// Feedback loop for online GRPO: Actor scoring + SQL hard-example mining + N->1 eval_policy.
+// Feedback loop for online GRPO: stream rollouts + actor scoring + preprocess/collate + GRPO.
 let rl = loop {
   let active_ckpt $= latest_checkpoint(stream(ckpts))
 
@@ -58,17 +79,21 @@ let rl = loop {
   `
 
   let rollouts *= {
-    from generate_rollouts(
-      hard_prompts.id,
-      hard_prompts.prompt,
-      hard_prompts.expected_keywords,
-      ckpt = active_ckpt,
-      group_size = 4,
-    )
+    from generate_rollouts(stream(hard_prompts), ckpt = active_ckpt, group_size = 4)
     reward: float $= reward_actor(rollouts.prompt, rollouts.response, rollouts.expected_keywords)
+    (token_len, response_features) $= preprocess_rl(
+      rollouts.prompt_id,
+      rollouts.prompt,
+      rollouts.response,
+      rollouts.reward,
+    )
   }
 
-  let grpo_split = grpo_step(stream(rollouts), ckpt = active_ckpt, lr = 0.12)
+  let rl_batches $= {
+    from collate_rl(stream(rollouts), batch_size = 4)
+  }
+
+  let grpo_split $= grpo_step(stream(rl_batches), ckpt = active_ckpt, lr = 0.12)
 
   let ckpts $= {
     from sft_ckpts
@@ -89,7 +114,7 @@ tune transcribe_teacher(
   retries     = 3,
   timeout     = 30s,
 )
-tune [compute_snr, normalize_text, embed_speaker](
+tune [compute_snr, normalize_text, embed_speaker, preprocess_sft, preprocess_rl](
   concurrency = 4,
   retries     = 2,
 )
@@ -116,13 +141,25 @@ worker gpu_pool(
 )
 
 worker cpu_pool(
-  ops    = [scrape_audio, vad_segment, compute_snr, normalize_text, speaker_quota_dedup, reward_actor, eval_policy],
+  ops    = [
+    scrape_audio,
+    vad_segment,
+    compute_snr,
+    normalize_text,
+    speaker_quota_dedup,
+    preprocess_sft,
+    collate_sft,
+    reward_actor,
+    preprocess_rl,
+    collate_rl,
+    eval_policy,
+  ],
   cpu    = 2,
   memory = 2GB,
   count  = 1,
 )
 
 run data_prep(raw_sources, audio_clips, curated_clips, high_snr_clips, qc_summary)
-run sft(raw_sources, audio_clips, curated_clips, high_snr_clips, sft_split, sft_runs, sft_metrics, sft_ckpts)
-run rl_online(raw_sources, audio_clips, curated_clips, high_snr_clips, sft_ckpts, rl, eval_delta)
+run sft(raw_sources, audio_clips, curated_clips, high_snr_clips, sft_samples, sft_batches, sft_split, sft_runs, sft_metrics, sft_ckpts)
+run rl_online(sft_ckpts, active_ckpt, hard_prompts, rollouts, rl_batches, grpo_split, ckpts, metrics, report, eval_delta)
 run eval_snapshot(gold_eval, eval_delta, tag = "eval-v1")

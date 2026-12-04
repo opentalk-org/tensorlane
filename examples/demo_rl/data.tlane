@@ -70,7 +70,7 @@ let curated_clips $= {
 
 // Stored (`$=`) SQL view for downstream SFT training.
 let high_snr_clips $= sql`
-  SELECT _id, id, speaker_id, clean_text, snr_db, cer, embedding
+  SELECT _id, id, speaker_id, audio, clean_text, snr_db, cer, embedding
   FROM ${curated_clips}
   WHERE snr_db >= 12.0 AND cer <= 0.15
 `
