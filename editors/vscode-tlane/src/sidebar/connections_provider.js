@@ -1,7 +1,18 @@
 "use strict";
 
 const vscode = require("vscode");
+const path = require("path");
 const { SidebarItem } = require("./helpers");
+
+function formatShortStore(store, trunDir) {
+  if (!store) return "";
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(store)) return store;
+  if (trunDir) {
+    const rel = path.relative(trunDir, store);
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) return rel;
+  }
+  return path.basename(store) || store;
+}
 
 class ConnectionsProvider {
   constructor(runtime) {
@@ -23,6 +34,7 @@ class ConnectionsProvider {
 
     const { doc, parsed } = this._runtime.getParsedActiveDoc();
     const conn = this._runtime.getActiveConnection(doc && doc.uri, parsed && parsed.project);
+    const runCtx = conn.runCtx;
 
     let binaryInfo = this._runtime.getBinaryInfo();
     if (!binaryInfo.checkedAt || binaryInfo.bin !== conn.fgBin) {
@@ -31,80 +43,83 @@ class ConnectionsProvider {
 
     const items = [];
 
-    // Active Profile
-    items.push(
-      new SidebarItem("Profile", vscode.TreeItemCollapsibleState.None, {
-        description: conn.profileName,
-        tooltip: `Active profile: ${conn.profileName}\nClick to switch or create a profile.`,
-        iconPath: new vscode.ThemeIcon(
-          "plug",
-          new vscode.ThemeColor("charts.blue")
-        ),
-        contextValue: "tlane.connection.profile",
-        command: { command: "tlane.switchProfile", title: "Switch Profile" },
-      })
-    );
+    if (runCtx && runCtx.trunPath) {
+      const targetText = runCtx.cluster || formatShortStore(runCtx.store, runCtx.trunDir);
+      const descParts = [runCtx.project, targetText].filter(Boolean);
+      const tooltipLines = [
+        `Manifest: ${runCtx.trunPath}`,
+        `Mode: ${runCtx.mode === "pinned" ? "Pinned .trun" : "Auto-following active file"}`,
+        runCtx.project ? `Project: ${runCtx.project}` : null,
+        runCtx.cluster ? `Cluster: ${runCtx.cluster}` : runCtx.store ? `Store: ${runCtx.store}` : null,
+        runCtx.varFiles && runCtx.varFiles.length > 0
+          ? `Vars: ${runCtx.varFiles.map((f) => path.basename(f)).join(", ")}`
+          : null,
+        `Binary: ${conn.fgBin} (${binaryInfo.version})`,
+        "Click to switch .trun manifest or connect a remote cluster.",
+      ].filter(Boolean);
 
-    // Target Store / Cluster
-    const targetLabel = conn.cluster ? "Cluster" : "Store";
-    const targetVal = conn.cluster || conn.store || "(from .tlane or default)";
-    items.push(
-      new SidebarItem(targetLabel, vscode.TreeItemCollapsibleState.None, {
-        description: targetVal,
-        tooltip: `${targetLabel}: ${targetVal}${conn.project ? `\nProject: ${conn.project}` : ""}\nClick to configure store or cluster.`,
-        iconPath: new vscode.ThemeIcon(conn.cluster ? "cloud" : "database"),
-        contextValue: "tlane.connection.target",
-        command: { command: "tlane.connectStore", title: "Connect Store / Cluster" },
-      })
-    );
-
-    // Project (if set)
-    if (conn.project) {
       items.push(
-        new SidebarItem("Project", vscode.TreeItemCollapsibleState.None, {
-          description: conn.project,
-          tooltip: `Active project: ${conn.project}`,
-          iconPath: new vscode.ThemeIcon("folder"),
-          contextValue: "tlane.connection.project",
-          command: { command: "tlane.connectStore", title: "Connect Store / Cluster" },
+        new SidebarItem(runCtx.trunName, vscode.TreeItemCollapsibleState.None, {
+          description: descParts.join(" · "),
+          tooltip: tooltipLines.join("\n"),
+          iconPath: new vscode.ThemeIcon(
+            runCtx.mode === "pinned" ? "pin" : "file-code",
+            new vscode.ThemeColor(runCtx.mode === "pinned" ? "charts.green" : "charts.blue")
+          ),
+          contextValue: "tlane.manifest",
+          command: { command: "tlane.switchManifest", title: "Switch .trun / Connect" },
         })
       );
+
+      for (const runName of runCtx.runs || []) {
+        items.push(
+          new SidebarItem(runName, vscode.TreeItemCollapsibleState.None, {
+            tooltip: `Run target: ${runName}\nfg run ${runCtx.trunPath}::${runName}\nClick to run in background.`,
+            iconPath: new vscode.ThemeIcon("play", new vscode.ThemeColor("charts.green")),
+            contextValue: "tlane.runTarget",
+            filePath: runCtx.trunPath,
+            target: runName,
+            command: {
+              command: "tlane.runTarget",
+              title: `Run ${runName}`,
+              arguments: [{ filePath: runCtx.trunPath, target: runName }],
+            },
+          })
+        );
+      }
+      return items;
     }
 
-    // Binary & Version
+    if (runCtx && runCtx.mode === "manual") {
+      const targetVal = runCtx.cluster || runCtx.store || "(unconfigured)";
+      const descParts = [runCtx.project, targetVal].filter(Boolean);
+      items.push(
+        new SidebarItem(runCtx.cluster ? "Remote Cluster" : "Manual Store", vscode.TreeItemCollapsibleState.None, {
+          description: descParts.join(" · "),
+          tooltip: [
+            runCtx.cluster ? `Cluster: ${runCtx.cluster}` : `Store: ${runCtx.store}`,
+            runCtx.project ? `Project: ${runCtx.project}` : null,
+            `Binary: ${conn.fgBin} (${binaryInfo.version})`,
+            "Click to switch .trun or reset to auto-follow.",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+          iconPath: new vscode.ThemeIcon(runCtx.cluster ? "cloud" : "database", new vscode.ThemeColor("charts.purple")),
+          contextValue: "tlane.manifest.manual",
+          command: { command: "tlane.switchManifest", title: "Switch .trun / Connect" },
+        })
+      );
+      return items;
+    }
+
     items.push(
-      new SidebarItem("Binary", vscode.TreeItemCollapsibleState.None, {
-        description: binaryInfo.version,
-        tooltip: `Path: ${conn.fgBin}\nVersion: ${binaryInfo.version}`,
-        iconPath: new vscode.ThemeIcon(
-          binaryInfo.ok ? "terminal" : "warning",
-          binaryInfo.ok ? undefined : new vscode.ThemeColor("charts.yellow")
-        ),
-        contextValue: "tlane.connection.binary",
-        command: { command: "tlane.openSettings", title: "Open Settings" },
+      new SidebarItem("No .trun found — Click to Connect", vscode.TreeItemCollapsibleState.None, {
+        tooltip: `No .trun manifest discovered in workspace.\nBinary: ${conn.fgBin} (${binaryInfo.version})\nClick to connect a store or cluster.`,
+        iconPath: new vscode.ThemeIcon("plug"),
+        contextValue: "tlane.manifest.empty",
+        command: { command: "tlane.switchManifest", title: "Switch .trun / Connect" },
       })
     );
-
-    // 1-click quick actions
-    items.push(
-      new SidebarItem("Switch Profile…", vscode.TreeItemCollapsibleState.None, {
-        iconPath: new vscode.ThemeIcon("arrow-swap"),
-        command: { command: "tlane.switchProfile", title: "Switch Profile" },
-      }),
-      new SidebarItem("Connect Store / Cluster…", vscode.TreeItemCollapsibleState.None, {
-        iconPath: new vscode.ThemeIcon("link"),
-        command: { command: "tlane.connectStore", title: "Connect Store / Cluster" },
-      }),
-      new SidebarItem("Open Settings", vscode.TreeItemCollapsibleState.None, {
-        iconPath: new vscode.ThemeIcon("settings-gear"),
-        command: { command: "tlane.openSettings", title: "Open Settings" },
-      }),
-      new SidebarItem("Refresh All", vscode.TreeItemCollapsibleState.None, {
-        iconPath: new vscode.ThemeIcon("refresh"),
-        command: { command: "tlane.refreshSidebar", title: "Refresh All" },
-      })
-    );
-
     return items;
   }
 }

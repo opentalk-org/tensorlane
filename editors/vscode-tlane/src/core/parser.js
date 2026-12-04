@@ -13,6 +13,7 @@ const {
   extractInlineTableColumns,
   parseProjectHeader,
   parseTableBlock,
+  parseTypeFields,
 } = require("./text_utils");
 
 function parseTlaneDocument(text, filePath) {
@@ -25,6 +26,7 @@ function parseTlaneDocument(text, filePath) {
   const pyImportTokens = [];
   const pySourceRanges = [];
   const modImports = [];
+  const types = new Map();
   const lets = new Map();
   const letList = [];
   const fns = [];
@@ -107,6 +109,26 @@ function parseTlaneDocument(text, filePath) {
     });
   }
 
+  // 2b. Parse `type Name { ... }` record schemas & `type Alias = A | B` union aliases
+  const typeRe = /(?:^|\n)([ \t]*)type\s+([A-Za-z_][A-Za-z0-9_]*)\s*(\{|=)/g;
+  while ((m = typeRe.exec(text)) !== null) {
+    const kwStart = m.index + (m[0].startsWith("\n") ? 1 : 0) + m[1].length;
+    if (masked[kwStart] === " ") continue;
+    const name = m[2];
+    const nameStart = text.indexOf(name, kwStart + 4);
+    const delimIdx = m.index + m[0].length - 1;
+    const isRecord = m[3] === "{";
+    const nl = text.indexOf("\n", kwStart);
+    const endIdx = isRecord ? findMatchingBrace(masked, delimIdx) + 1 : nl === -1 ? text.length : nl;
+    const columns = isRecord ? parseTypeFields(text, masked, delimIdx, endIdx - 1, lineStarts) : [];
+    types.set(name, {
+      name, kind: isRecord ? "record" : "union", columns,
+      sourceLine: text.slice(kwStart, nl === -1 ? text.length : nl).trim(),
+      nameRange: rangeFromOffsets(lineStarts, nameStart, nameStart + name.length),
+      fullRange: rangeFromOffsets(lineStarts, kwStart, endIdx), filePath,
+    });
+  }
+
   // 3. Parse `let` bindings
   const letRe = /(?:^|\n)([ \t]*)let\s+(?:(\([^)]+\))|([A-Za-z_][A-Za-z0-9_]*))\s*(\*=|\$=|~=|=)\s*/g;
   while ((m = letRe.exec(text)) !== null) {
@@ -124,16 +146,22 @@ function parseTlaneDocument(text, filePath) {
     let kind = "value";
     let blockEnd = firstLineEnd;
     let columns = [];
+    let typeName = null;
     let hasFrom = false;
     let hasComputedCols = false;
     let isStreamSplit = false;
 
     const rhsSlice = text.slice(rhsStart, Math.min(text.length, rhsStart + 120));
-    if (rhsSlice.startsWith("{")) {
+    const rhsMasked = masked.slice(rhsStart, Math.min(masked.length, rhsStart + 120));
+    const typeBlockM = /^(?:[a-z_][A-Za-z0-9_]*\.)?([A-Z][A-Za-z0-9_]*)\s*\{/.exec(rhsMasked);
+    const typeRefM = !typeBlockM && /^(?:[a-z_][A-Za-z0-9_]*\.)?([A-Z][A-Za-z0-9_]*)[ \t]*(?:\r?\n|$)/.exec(rhsMasked);
+    if (rhsSlice.startsWith("{") || typeBlockM) {
       kind = "table";
-      const closeBrace = findMatchingBrace(masked, rhsStart);
+      if (typeBlockM) typeName = typeBlockM[1];
+      const openBrace = typeBlockM ? masked.indexOf("{", rhsStart) : rhsStart;
+      const closeBrace = findMatchingBrace(masked, openBrace);
       blockEnd = closeBrace + 1;
-      const tblInfo = parseTableBlock(text, masked, rhsStart, closeBrace, lineStarts);
+      const tblInfo = parseTableBlock(text, masked, openBrace, closeBrace, lineStarts);
       columns = tblInfo.columns;
       hasFrom = tblInfo.hasFrom;
       hasComputedCols = tblInfo.hasComputedCols;
@@ -142,6 +170,9 @@ function parseTlaneDocument(text, filePath) {
         const bracketIdx = blockEnd + afterBrace[0].length - 1;
         blockEnd = findMatchingBracket(masked, bracketIdx) + 1;
       }
+    } else if (typeRefM) {
+      typeName = typeRefM[1];
+      if (tier !== "=" || types.has(typeName)) kind = "table";
     } else if (rhsSlice.startsWith("[")) {
       const closeBracket = findMatchingBracket(masked, rhsStart);
       blockEnd = closeBracket + 1;
@@ -193,6 +224,11 @@ function parseTlaneDocument(text, filePath) {
       }
     }
 
+    if (typeName && types.has(typeName)) {
+      const seen = new Set(columns.map((c) => c.name));
+      columns = [...types.get(typeName).columns.filter((c) => !seen.has(c.name)), ...columns];
+    }
+
     const fullRange = rangeFromOffsets(lineStarts, letKwStart, blockEnd);
     const tierLabel = TIER_LABELS[tier] || tier;
     const isEditableRoot = kind === "table" && !hasFrom && !hasComputedCols;
@@ -201,19 +237,9 @@ function parseTlaneDocument(text, filePath) {
       const nameStart = text.indexOf(singleName, letKwStart + 3);
       const nameRange = rangeFromOffsets(lineStarts, nameStart, nameStart + singleName.length);
       const entry = {
-        name: singleName,
-        tier,
-        tierLabel,
-        kind,
-        isEditableRoot,
-        hasFrom,
-        hasComputedCols,
-        isStreamSplit,
-        sourceLine,
-        columns,
-        nameRange,
-        fullRange,
-        filePath,
+        name: singleName, tier, tierLabel, kind, typeName,
+        isEditableRoot, hasFrom, hasComputedCols, isStreamSplit,
+        sourceLine, columns, nameRange, fullRange, filePath,
       };
       lets.set(singleName, entry);
       letList.push(entry);
@@ -343,6 +369,7 @@ function parseTlaneDocument(text, filePath) {
     pyImportTokens,
     pySourceRanges,
     modImports,
+    types,
     lets,
     letList,
     fns,

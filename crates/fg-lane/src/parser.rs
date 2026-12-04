@@ -1,6 +1,6 @@
 //! Recursive-descent parser for `.lane` v1 items, patterns, and types.
 
-use crate::ast::{Expr, File, Item, Pattern, PyImportItem, Span, Tier, TypeExpr};
+use crate::ast::{Expr, File, Item, Pattern, PyImportItem, Span, Tier};
 use crate::lexer::{LexError, Token, TokenKind, lex, lex_with_offset};
 use thiserror::Error;
 
@@ -131,6 +131,7 @@ impl Parser {
             TokenKind::Storage => self.parse_storage(),
             TokenKind::Worker => self.parse_named_call(true),
             TokenKind::Run => self.parse_named_call(false),
+            TokenKind::Type => self.parse_type_decl(),
             _ => {
                 let tok = self.peek();
                 Err(ParseError::at(tok.span, format!("unexpected top-level token {:?}", tok.kind)))
@@ -252,6 +253,7 @@ impl Parser {
     fn parse_let(&mut self) -> Result<Item, ParseError> {
         let start = self.expect(&TokenKind::Let)?.span;
         let (pat, tier, mut value) = (self.parse_pattern()?, self.parse_tier()?, self.parse_expr()?);
+        self.maybe_parse_typed_table(&mut value)?;
         if let Expr::TableBlock(ref mut tb, ref mut tspan) = value
             && self.eat(&TokenKind::Eq)
         {
@@ -356,22 +358,6 @@ impl Parser {
         } else {
             Ok(Pattern::Ident(name, span))
         }
-    }
-
-    fn parse_type_expr(&mut self) -> Result<(TypeExpr, Span), ParseError> {
-        let (name, mut end) = self.expect_ident()?;
-        let mut ty = if name == "list" && self.eat(&TokenKind::LBracket) {
-            let (inner, _) = self.parse_type_expr()?;
-            end = self.expect(&TokenKind::RBracket)?.span;
-            TypeExpr::List(Box::new(inner))
-        } else {
-            TypeExpr::Named(name)
-        };
-        if self.eat(&TokenKind::Question) {
-            end = self.tokens[self.pos - 1].span;
-            ty = TypeExpr::Optional(Box::new(ty));
-        }
-        Ok((ty, end))
     }
 
     pub(crate) fn parse_tier(&mut self) -> Result<Tier, ParseError> {

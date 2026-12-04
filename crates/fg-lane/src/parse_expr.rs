@@ -184,7 +184,6 @@ impl Parser {
         self.bump();
         Ok(Expr::Lit(l, span))
     }
-
     fn parse_list(&mut self, start: Span) -> Result<Expr, ParseError> {
         self.bump();
         let mut items = Vec::new();
@@ -204,7 +203,6 @@ impl Parser {
         let end = self.expect(&TokenKind::RBracket)?.span;
         Ok(Expr::List(items, start.merge(end)))
     }
-
     fn parse_paren_or_tuple(&mut self, start: Span) -> Result<Expr, ParseError> {
         self.bump();
         if self.at(&TokenKind::RParen) {
@@ -331,8 +329,11 @@ impl Parser {
         let end = self.expect(&TokenKind::RBrace)?.span;
         Ok(Expr::Record(entries, start.merge(end)))
     }
-
-    fn finish_table_block(&mut self, start: Span, mut columns: Vec<ColDef>) -> Result<Expr, ParseError> {
+    pub(crate) fn finish_table_block(
+        &mut self,
+        start: Span,
+        mut columns: Vec<ColDef>,
+    ) -> Result<Expr, ParseError> {
         let (mut sources, mut fields) = (Vec::new(), Vec::new());
         while !self.at(&TokenKind::RBrace) {
             while self.eat(&TokenKind::Semi) {}
@@ -371,10 +372,9 @@ impl Parser {
             }
         }
         let end = self.expect(&TokenKind::RBrace)?.span;
-        let tb = TableBlock { sources, fields, columns, inline_rows: Vec::new() };
+        let tb = TableBlock { base_type: None, sources, fields, columns, inline_rows: Vec::new() };
         Ok(Expr::TableBlock(tb, start.merge(end)))
     }
-
     fn parse_from_source(&mut self) -> Result<FromSource, ParseError> {
         let start = self.expect(&TokenKind::From)?.span;
         let is_key = self.at(&TokenKind::LBracket)

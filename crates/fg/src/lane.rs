@@ -88,6 +88,18 @@ pub(crate) fn commands(root: Command, located: impl Fn(Command) -> Command) -> C
 
     let lsp = Command::new("lsp").about("Start .tlane Language Server over stdio");
 
+    let codegen = Command::new("codegen")
+        .about("Generate a zero-dependency Python types package from .tlane type declarations")
+        .arg(Arg::new("file").required(true))
+        .arg(Arg::new("out").long("out").required(true))
+        .arg(Arg::new("package").long("package"))
+        .arg(
+            Arg::new("style")
+                .long("style")
+                .default_value("dataclass")
+                .value_parser(["dataclass", "typeddict"]),
+        );
+
     root.subcommand(check)
         .subcommand(plan)
         .subcommand(run)
@@ -98,6 +110,7 @@ pub(crate) fn commands(root: Command, located: impl Fn(Command) -> Command) -> C
         .subcommand(upsert)
         .subcommand(delete)
         .subcommand(lsp)
+        .subcommand(codegen)
 }
 
 /// Dispatch one of the `.lane` / edit subcommands; returns `Ok(None)` if `m` is another command.
@@ -116,8 +129,24 @@ pub(crate) async fn dispatch(m: &ArgMatches) -> Result<Option<i32>> {
             fg_lane::lsp::serve_stdio().map_err(|e| Error::Failed(e.to_string()))?;
             Ok(Some(0))
         }
+        Some(("codegen", sub)) => Ok(Some(cmd_codegen(sub)?)),
         _ => Ok(None),
     }
+}
+
+fn cmd_codegen(m: &ArgMatches) -> Result<i32> {
+    let file = Path::new(m.get_one::<String>("file").expect("required"));
+    let out = Path::new(m.get_one::<String>("out").expect("required"));
+    let package = m.get_one::<String>("package").map(String::as_str);
+    let style_str = m.get_one::<String>("style").expect("defaulted");
+    let style = fg_lane::CodegenStyle::parse(style_str).map_err(Error::Invalid)?;
+    let rep = fg_lane::generate_python_package(file, out, package, style)
+        .map_err(|e| Error::Failed(e.to_string()))?;
+    println!("generated {} types in package '{}' ({} files):", rep.type_count, rep.package, rep.files.len());
+    for f in &rep.files {
+        println!("  {}", f.display());
+    }
+    Ok(0)
 }
 
 fn cmd_check(m: &ArgMatches) -> Result<i32> {

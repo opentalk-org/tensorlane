@@ -11,6 +11,7 @@ const {
   formatRowsAsCsv,
   formatRowsAsJsonl,
 } = require("./helpers");
+const { getActiveRunContext } = require("../sidebar/trun_resolver");
 const { buildExplorerHtml } = require("./html");
 const {
   handleFetchVersions,
@@ -23,18 +24,28 @@ const {
 const explorerPanels = new Map();
 
 async function openTableExplorer(context, opts) {
-  const { uri, tableName, parsed, syncSummary, helpers = {} } = opts || {};
-  const filePath = uri && uri.fsPath ? uri.fsPath : parsed && parsed.filePath;
-  if (!filePath || !tableName) {
-    vscode.window.showWarningMessage("Open a .tlane file and select a table to inspect.");
+  const { uri, tableName, parsed, syncSummary, helpers = {}, initialSql, title, panelKey } = opts || {};
+  const runCtx = getActiveRunContext(uri && uri.fsPath);
+  const filePath =
+    (uri && uri.fsPath) ||
+    (parsed && parsed.filePath) ||
+    (runCtx && runCtx.trunPath) ||
+    (runCtx && runCtx.trunDir && path.join(runCtx.trunDir, "__store__.tlane")) ||
+    null;
+  const effectiveTable = tableName || (initialSql ? "SQL" : "");
+  if (!filePath || !effectiveTable) {
+    vscode.window.showWarningMessage("Open a .tlane/.trun file or select a table to inspect.");
     return;
   }
 
   const docUri = uri || vscode.Uri.file(filePath);
-  const key = `${filePath}::${tableName}`;
+  const key = panelKey || `${filePath}::${effectiveTable}`;
   const existing = explorerPanels.get(key);
   if (existing) {
-    existing.reveal(vscode.ViewColumn.Beside);
+    existing.reveal(vscode.ViewColumn.Active);
+    if (initialSql) {
+      existing.webview.postMessage({ type: "setQuery", mode: "sql", query: initialSql });
+    }
     return existing;
   }
 
@@ -42,18 +53,19 @@ async function openTableExplorer(context, opts) {
   const resolveLocationArgs = helpers.resolveLocationArgs || resolveLocationArgsFallback;
   const parseJsonRowsOutput = helpers.parseJsonRowsOutput || parseJsonRowsFallback;
 
-  const entry = parsed && parsed.lets && parsed.lets.get(tableName);
+  const entry = parsed && parsed.lets && parsed.lets.get(effectiveTable);
   const initialColumns = entry && Array.isArray(entry.columns) ? entry.columns.map((c) => c.name) : [];
   const tier = entry ? entry.tier : "";
 
-  const historyKey = `tlane.explorer.history.${tableName}`;
+  const historyKey = `tlane.explorer.history.${effectiveTable}`;
   const savedHistory =
     context && context.workspaceState ? context.workspaceState.get(historyKey, []) : [];
 
+  const isSystemQuery = Boolean(initialSql) || effectiveTable.startsWith("fg.");
   const panel = vscode.window.createWebviewPanel(
     "tlaneTableExplorer",
-    `${tableName} — Explorer`,
-    vscode.ViewColumn.Beside,
+    title || `${effectiveTable} — Explorer`,
+    vscode.ViewColumn.Active,
     {
       enableScripts: true,
       retainContextWhenHidden: true,
@@ -64,11 +76,13 @@ async function openTableExplorer(context, opts) {
   panel.onDidDispose(() => explorerPanels.delete(key));
 
   panel.webview.html = buildExplorerHtml(panel.webview, {
-    tableName,
+    tableName: effectiveTable,
     tier,
-    isEditableRoot: Boolean(entry && entry.isEditableRoot),
+    isEditableRoot: Boolean((entry && entry.isEditableRoot) || isSystemQuery),
     syncSummary: syncSummary || null,
     initialColumns,
+    initialMode: initialSql ? "sql" : "where",
+    initialQuery: initialSql || "",
     history: savedHistory,
   });
 
@@ -104,9 +118,9 @@ async function openTableExplorer(context, opts) {
 
     if (msg.type === "runTarget") {
       if (helpers.executeFgRunTask) {
-        helpers.executeFgRunTask({ filePath, target: tableName });
+        helpers.executeFgRunTask({ filePath, target: effectiveTable });
       } else {
-        vscode.commands.executeCommand("tlane.runTarget", { filePath, target: tableName });
+        vscode.commands.executeCommand("tlane.runTarget", { filePath, target: effectiveTable });
       }
       return;
     }
@@ -123,7 +137,7 @@ async function openTableExplorer(context, opts) {
         "import fieldgraph as fg",
         "",
         `${callComment}p = fg.project(${projArgs.join(", ")})`,
-        `inputs = p.inputs(${JSON.stringify(tableName)}${idArg})`,
+        `inputs = p.inputs(${JSON.stringify(effectiveTable)}${idArg})`,
         "print(inputs)",
       ].join("\n");
       await vscode.env.clipboard.writeText(snippet);
@@ -134,7 +148,7 @@ async function openTableExplorer(context, opts) {
     if (msg.type === "export") {
       const ext = msg.format === "jsonl" ? "jsonl" : "csv";
       const filters = ext === "jsonl" ? { "JSON Lines": ["jsonl"] } : { CSV: ["csv"] };
-      const defaultUri = vscode.Uri.file(path.join(cwd, `${tableName}.${ext}`));
+      const defaultUri = vscode.Uri.file(path.join(cwd, `${effectiveTable}.${ext}`));
       const saveUri = await vscode.window.showSaveDialog({ defaultUri, filters });
       if (!saveUri) return;
       const cols = Array.isArray(msg.columns) ? msg.columns : [];
@@ -157,7 +171,7 @@ async function openTableExplorer(context, opts) {
       docUri,
       latestParsed,
       filePath,
-      tableName,
+      tableName: effectiveTable,
       cwd,
       resolveLocationArgs,
       parseJsonRowsOutput,

@@ -21,9 +21,7 @@ const {
 } = require("./parse_helpers");
 
 function resolveScopeName(name, mod, globalNameMap) {
-  if (mod.localNameMap.has(name)) return mod.localNameMap.get(name);
-  if (globalNameMap.has(name)) return globalNameMap.get(name);
-  return null;
+  return mod.localNameMap.get(name) || globalNameMap.get(name) || null;
 }
 
 function buildModuleNamespaces(modules) {
@@ -32,14 +30,12 @@ function buildModuleNamespaces(modules) {
   const allIds = new Set();
   const tunePlaceMap = new Map();
   const pyImports = new Map();
+  const typesMap = new Map();
 
   for (const mod of modules) {
     parseTuneAndPlace(mod.rawText, tunePlaceMap);
-    if (mod.parsed && mod.parsed.pyImports instanceof Map) {
-      for (const [k, v] of mod.parsed.pyImports.entries()) {
-        if (!pyImports.has(k)) pyImports.set(k, v);
-      }
-    }
+    for (const [k, v] of (mod.parsed && mod.parsed.pyImports) || []) if (!pyImports.has(k)) pyImports.set(k, v);
+    for (const [k, v] of (mod.parsed && mod.parsed.types) || []) if (!typesMap.has(k)) typesMap.set(k, v);
     const letList = (mod.parsed && Array.isArray(mod.parsed.letList) && mod.parsed.letList) || [];
     for (const item of letList) {
       if (item.kind === "loop") continue;
@@ -57,7 +53,7 @@ function buildModuleNamespaces(modules) {
     }
   }
 
-  return { globalNameMap, globExports, allIds, tunePlaceMap, pyImports };
+  return { globalNameMap, globExports, allIds, tunePlaceMap, pyImports, typesMap };
 }
 
 async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
@@ -65,7 +61,7 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
   const cacheKey = computeGraphCacheKey(modules, planState);
   const cached = getCachedGraph(cacheKey);
   if (cached) return cached;
-  const { globalNameMap, globExports, allIds, tunePlaceMap, pyImports } =
+  const { globalNameMap, globExports, allIds, tunePlaceMap, pyImports, typesMap } =
     buildModuleNamespaces(modules);
   const fnDefs = parseFnSignatures(modules);
   const { fnParamBindings, skippedIds } = resolveFnCalls(modules, fnDefs, globalNameMap);
@@ -164,7 +160,14 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
       const itemScope = fnParamMap && fnParamMap.size ? { ...scope, local: new Map([...scope.local, ...fnParamMap]) } : scope;
 
       const deps = collectBodyDeps(rawBody, maskedBody, itemScope, nodeId);
-      const planInfo = classifyNodeStatus(item.name, item.columns || [], planState);
+      const typeDecl = item.typeName ? typesMap.get(item.typeName) : null;
+      const itemKind = typeDecl ? "table" : item.kind;
+      const itemCols = item.columns || [];
+      const seenCols = new Set(itemCols.map((c) => c.name));
+      const mergedCols = typeDecl
+        ? [...(typeDecl.columns || []).filter((c) => !seenCols.has(c.name)), ...itemCols]
+        : itemCols;
+      const planInfo = classifyNodeStatus(item.name, mergedCols, planState);
       const line = item.nameRange ? item.nameRange.start.line : 0;
       const col = item.nameRange ? item.nameRange.start.character : 0;
       const tier = item.tier || "=";
@@ -172,7 +175,7 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
       const allCols = [];
       const computedCols = [];
       let fieldCount = 0;
-      for (const c of item.columns || []) {
+      for (const c of mergedCols) {
         const colLine = c.nameRange ? c.nameRange.start.line : line;
         const colChar = c.nameRange ? c.nameRange.start.character : col;
         if (c.kind === "field") {
@@ -194,7 +197,7 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
         }
       }
 
-      if (item.kind === "table") {
+      if (itemKind === "table") {
         const fromOpMatch = /\bfrom(?:\s*\[[^\]]*\])?\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(maskedBody);
         const fromScopeId = fromOpMatch ? resolveScopeName(fromOpMatch[1], mod, globalNameMap) : null;
         const fromCalleeId = fromScopeId && callableLetIds.has(fromScopeId) ? fromScopeId : null;
@@ -373,11 +376,10 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
     }
   }
 
-  const groupMeta = {
+  const result = await layoutDag(nodes, edges, {
     fileGroups,
     groups: Array.from(groupMetaMap.values()),
-  };
-  const result = await layoutDag(nodes, edges, groupMeta);
+  });
   setCachedGraph(cacheKey, result);
   return result;
 }

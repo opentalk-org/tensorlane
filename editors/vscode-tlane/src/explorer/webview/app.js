@@ -163,6 +163,11 @@ window.addEventListener("message", (event) => {
   } else if (msg.type === "traceResult") {
     traceCache.set(msg.rowId, msg);
     if (activeTab === "trace") renderDrawerTab();
+  } else if (msg.type === "setQuery") {
+    if (msg.mode) setMode(msg.mode);
+    if (typeof msg.query === "string") queryInput.value = msg.query;
+    offset = 0;
+    runQuery(false);
   } else if (msg.type === "errorsResult") {
     errorsCache.set(msg.cacheKey, msg);
     if (activeTab === "errors") renderDrawerTab();
@@ -171,5 +176,9 @@ window.addEventListener("message", (event) => {
 
 renderHistory();
 renderColsPopover();
-vscode.postMessage({ type: "fetchVersions" });
+if (INIT.initialMode === "sql") setMode("sql");
+if (INIT.initialQuery) queryInput.value = INIT.initialQuery;
+if (!INIT.initialQuery && !String(INIT.tableName || "").startsWith("fg.")) {
+  vscode.postMessage({ type: "fetchVersions" });
+}
 runQuery(false);

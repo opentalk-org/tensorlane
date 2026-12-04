@@ -1,7 +1,7 @@
 "use strict";
 
 const SYNTAX_HOVER_DOCS = {
-  // 17 Keywords
+  // 18 Keywords
   project: {
     title: "Keyword `project`",
     desc: "Declares the Fieldgraph project name and optional store or cluster target (`.trun` manifest).",
@@ -31,6 +31,11 @@ const SYNTAX_HOVER_DOCS = {
     title: "Keyword `let`",
     desc: "Binds a table, inline data table, SQL view, loop, or value with a storage tier sigil (`*=`, `$=`, `~=`, or `=`).",
     example: "let chunks $= { from chunk_doc(docs.text) }",
+  },
+  type: {
+    title: "Keyword `type`",
+    desc: "Declares a named record schema (`type Clip { id: str, ... }`) or union alias (`type Doc = Text | Image`) with structural subtyping; generates typed Python/Arrow models via `fg codegen`.",
+    example: "type Clip { id: str, audio: blob, text: str }\nlet clips *= Clip",
   },
   op: {
     title: "Keyword `op`",

@@ -1,21 +1,31 @@
 "use strict";
 
 const vscode = require("vscode");
+const path = require("path");
+const { shortId, extractFirstErrorLine } = require("./helpers");
 const {
-  ACTIVE_PROFILE_KEY,
-  shortId,
-  extractFirstErrorLine,
-  readConfiguredProfiles,
-} = require("./helpers");
+  discoverTrunFiles,
+  parseTrunFile,
+  getActiveRunContext,
+  getOverrideState,
+  setPinnedTrun,
+  setManualOverride,
+  resetToAuto,
+} = require("./trun_resolver");
+
+function relLabel(filePath) {
+  const wf = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
+  if (wf) {
+    const rel = path.relative(wf.uri.fsPath, filePath);
+    if (rel && !rel.startsWith("..")) return rel;
+  }
+  return path.basename(filePath);
+}
 
 function registerSidebarCommands(context, deps) {
   const {
-    errorChannel,
     jobsProvider,
-    getParsedActiveDoc,
-    getActiveProfileName,
     execFg,
-    querySqlRows,
     refreshAll,
     refreshConnections,
     refreshTables,
@@ -46,6 +56,123 @@ function registerSidebarCommands(context, deps) {
     return picked ? picked.jobId : null;
   }
 
+  async function runSwitchManifestPicker() {
+    const roots = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
+    const trunFiles = discoverTrunFiles(roots);
+    const current = getActiveRunContext();
+    const override = getOverrideState();
+    const isAuto = !override;
+
+    const picks = [
+      {
+        label: isAuto ? "$(check) Auto-follow active .trun" : "$(sync) Auto-follow active .trun",
+        description:
+          isAuto && current && current.trunName
+            ? `currently ${current.trunName}`
+            : "Bind automatically to active editor",
+        action: "auto",
+      },
+    ];
+
+    for (const tp of trunFiles) {
+      const parsed = parseTrunFile(tp);
+      const isPinned = override && override.mode === "pinned" && override.trunPath === tp;
+      const storeShort =
+        parsed && parsed.store
+          ? /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(parsed.store)
+            ? parsed.store
+            : path.basename(parsed.store)
+          : "";
+      const desc = parsed ? [parsed.project, parsed.cluster || storeShort].filter(Boolean).join(" · ") : "";
+      picks.push({
+        label: isPinned ? `$(check) ${relLabel(tp)}` : `$(file-code) ${relLabel(tp)}`,
+        description: desc,
+        detail: parsed && parsed.runs.length > 0 ? `runs: ${parsed.runs.join(", ")}` : undefined,
+        action: "pin",
+        trunPath: tp,
+      });
+    }
+
+    picks.push(
+      {
+        label: "$(cloud) Connect Remote Cluster URL…",
+        description: "Override with --cluster",
+        action: "cluster",
+      },
+      {
+        label: "$(database) Connect Local / Object Store…",
+        description: "Override with --store",
+        action: "store",
+      }
+    );
+
+    const picked = await vscode.window.showQuickPick(picks, {
+      placeHolder: "Select a .trun manifest or connect a cluster/store",
+    });
+    if (!picked) return;
+
+    if (picked.action === "auto") {
+      resetToAuto();
+      const cfg = vscode.workspace.getConfiguration("tlane");
+      const target =
+        vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0
+          ? vscode.ConfigurationTarget.Workspace
+          : vscode.ConfigurationTarget.Global;
+      if (cfg.get("store")) await cfg.update("store", "", target);
+      if (cfg.get("cluster")) await cfg.update("cluster", "", target);
+      if (cfg.get("project")) await cfg.update("project", "", target);
+      vscode.window.setStatusBarMessage("Fieldgraph: Auto-following active .trun", 3000);
+      refreshAll();
+      return;
+    }
+
+    if (picked.action === "pin") {
+      setPinnedTrun(picked.trunPath);
+      vscode.window.setStatusBarMessage(`Fieldgraph: Pinned ${path.basename(picked.trunPath)}`, 3000);
+      refreshAll();
+      return;
+    }
+
+    if (picked.action === "cluster") {
+      const cluster = await vscode.window.showInputBox({
+        prompt: "Remote Fieldgraph cluster URL (--cluster)",
+        value: (override && override.mode === "manual" && override.cluster) || "",
+        placeHolder: "http://gpu-cluster:7700",
+        validateInput: (v) => (!v || !v.trim() ? "Cluster URL is required" : null),
+      });
+      if (!cluster) return;
+      const project = await vscode.window.showInputBox({
+        prompt: "Project name (optional)",
+        value: (current && current.project) || "",
+        placeHolder: "my_project",
+      });
+      if (project === undefined) return;
+      setManualOverride({ cluster: cluster.trim(), project: project.trim(), label: "Remote Cluster" });
+      vscode.window.setStatusBarMessage(`Fieldgraph: Connected to ${cluster.trim()}`, 3000);
+      refreshAll();
+      return;
+    }
+
+    if (picked.action === "store") {
+      const store = await vscode.window.showInputBox({
+        prompt: "Fieldgraph store path or URI (--store)",
+        value: (override && override.mode === "manual" && override.store) || "",
+        placeHolder: "./.fg or s3://bucket/prefix",
+        validateInput: (v) => (!v || !v.trim() ? "Store path or URI is required" : null),
+      });
+      if (!store) return;
+      const project = await vscode.window.showInputBox({
+        prompt: "Project name (optional)",
+        value: (current && current.project) || "",
+        placeHolder: "my_project",
+      });
+      if (project === undefined) return;
+      setManualOverride({ store: store.trim(), project: project.trim(), label: "Manual Store" });
+      vscode.window.setStatusBarMessage(`Fieldgraph: Connected to ${store.trim()}`, 3000);
+      refreshAll();
+    }
+  }
+
   context.subscriptions.push(
     vscode.commands.registerCommand("tlane.refreshSidebar", () => refreshAll()),
     vscode.commands.registerCommand("tlane.refreshConnections", () => refreshConnections()),
@@ -57,6 +184,10 @@ function registerSidebarCommands(context, deps) {
       vscode.commands.executeCommand("workbench.action.openSettings", "tlane.");
     }),
 
+    vscode.commands.registerCommand("tlane.switchManifest", runSwitchManifestPicker),
+    vscode.commands.registerCommand("tlane.switchProfile", runSwitchManifestPicker),
+    vscode.commands.registerCommand("tlane.connectStore", runSwitchManifestPicker),
+
     vscode.commands.registerCommand("tlane.revealRange", async (payload) => {
       if (!payload || !payload.filePath) return;
       try {
@@ -67,145 +198,13 @@ function registerSidebarCommands(context, deps) {
           const range =
             r instanceof vscode.Range
               ? r
-              : new vscode.Range(
-                  r.start.line,
-                  r.start.character,
-                  r.end.line,
-                  r.end.character
-                );
+              : new vscode.Range(r.start.line, r.start.character, r.end.line, r.end.character);
           editor.selection = new vscode.Selection(range.start, range.end);
           editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
         }
       } catch (err) {
         vscode.window.showErrorMessage(`Failed to open ${payload.filePath}: ${err.message}`);
       }
-    }),
-
-    vscode.commands.registerCommand("tlane.switchProfile", async () => {
-      const { doc } = getParsedActiveDoc();
-      const profiles = readConfiguredProfiles(doc && doc.uri);
-      const active = getActiveProfileName();
-
-      const picks = profiles.map((p) => ({
-        label: p.name === active ? `$(check) ${p.name}` : p.name,
-        description: p.cluster || p.store || (p.builtin ? "workspace settings" : "custom profile"),
-        detail: p.project ? `project: ${p.project}` : undefined,
-        profileName: p.name,
-      }));
-      picks.push({
-        label: "$(add) Create New Profile…",
-        description: "Save a new named store/cluster profile in tlane.profiles",
-        profileName: "__new__",
-      });
-
-      const picked = await vscode.window.showQuickPick(picks, {
-        placeHolder: `Active profile: ${active}`,
-      });
-      if (!picked) return;
-
-      if (picked.profileName === "__new__") {
-        const name = await vscode.window.showInputBox({
-          prompt: "Profile name",
-          placeHolder: "e.g. prod-gpu, staging",
-          validateInput: (v) => (!v || !v.trim() ? "Profile name is required" : null),
-        });
-        if (!name) return;
-
-        const targetKind = await vscode.window.showQuickPick(
-          [
-            { label: "Remote Cluster URL (--cluster)", kind: "cluster" },
-            { label: "Local / Object Store URI (--store)", kind: "store" },
-          ],
-          { placeHolder: "Select connection target type" }
-        );
-        if (!targetKind) return;
-
-        const targetVal = await vscode.window.showInputBox({
-          prompt: targetKind.kind === "cluster" ? "Cluster URL" : "Store path or URI",
-          placeHolder: targetKind.kind === "cluster" ? "http://gpu-cluster:7700" : "./.fg or s3://bucket/prefix",
-        });
-        if (targetVal === undefined) return;
-
-        const project = await vscode.window.showInputBox({
-          prompt: "Default project name (optional)",
-          placeHolder: "rag_pipeline",
-        });
-        if (project === undefined) return;
-
-        const cfg = vscode.workspace.getConfiguration("tlane");
-        const existing = cfg.get("profiles");
-        const nextList = Array.isArray(existing)
-          ? [...existing.filter((p) => p && p.name !== name.trim())]
-          : [];
-        nextList.push({
-          name: name.trim(),
-          project: project.trim(),
-          store: targetKind.kind === "store" ? targetVal.trim() : "",
-          cluster: targetKind.kind === "cluster" ? targetVal.trim() : "",
-        });
-        await cfg.update("profiles", nextList, vscode.ConfigurationTarget.Global);
-        await context.workspaceState.update(ACTIVE_PROFILE_KEY, name.trim());
-        vscode.window.setStatusBarMessage(`Fieldgraph profile switched to "${name.trim()}"`, 3000);
-        refreshAll();
-        return;
-      }
-
-      await context.workspaceState.update(ACTIVE_PROFILE_KEY, picked.profileName);
-      vscode.window.setStatusBarMessage(`Fieldgraph profile: ${picked.profileName}`, 3000);
-      refreshAll();
-    }),
-
-    vscode.commands.registerCommand("tlane.connectStore", async () => {
-      const choice = await vscode.window.showQuickPick(
-        [
-          { label: "$(database) Set Store Path / URI", action: "store" },
-          { label: "$(cloud) Set Cluster URL", action: "cluster" },
-          { label: "$(folder) Set Project Name", action: "project" },
-          { label: "$(clear-all) Clear Store / Cluster Overrides", action: "clear" },
-        ],
-        { placeHolder: "Configure Fieldgraph connection (workspace settings)" }
-      );
-      if (!choice) return;
-
-      const cfg = vscode.workspace.getConfiguration("tlane");
-      const target =
-        vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0
-          ? vscode.ConfigurationTarget.Workspace
-          : vscode.ConfigurationTarget.Global;
-
-      if (choice.action === "store") {
-        const val = await vscode.window.showInputBox({
-          prompt: "Fieldgraph store path or URI (--store)",
-          value: cfg.get("store") || "",
-          placeHolder: "./.fg or s3://bucket/prefix",
-        });
-        if (val === undefined) return;
-        await cfg.update("cluster", "", target);
-        await cfg.update("store", val.trim(), target);
-      } else if (choice.action === "cluster") {
-        const val = await vscode.window.showInputBox({
-          prompt: "Fieldgraph cluster URL (--cluster)",
-          value: cfg.get("cluster") || "",
-          placeHolder: "http://localhost:7700",
-        });
-        if (val === undefined) return;
-        await cfg.update("cluster", val.trim(), target);
-      } else if (choice.action === "project") {
-        const val = await vscode.window.showInputBox({
-          prompt: "Fieldgraph project name (--project)",
-          value: cfg.get("project") || "",
-          placeHolder: "my_project",
-        });
-        if (val === undefined) return;
-        await cfg.update("project", val.trim(), target);
-      } else if (choice.action === "clear") {
-        await cfg.update("store", "", target);
-        await cfg.update("cluster", "", target);
-        await cfg.update("project", "", target);
-      }
-
-      await context.workspaceState.update(ACTIVE_PROFILE_KEY, "local");
-      refreshAll();
     }),
 
     vscode.commands.registerCommand("tlane.cancelJob", async (arg) => {
@@ -260,28 +259,15 @@ function registerSidebarCommands(context, deps) {
 
       const safeJob = jobId ? String(jobId).replace(/'/g, "''") : null;
       const sql = safeJob
-        ? `SELECT op, error_type, message, _id, time FROM fg.errors WHERE job = '${safeJob}' ORDER BY time DESC LIMIT 50`
-        : "SELECT job, op, error_type, message, _id, time FROM fg.errors ORDER BY time DESC LIMIT 50";
+        ? `SELECT op, error_type, message, traceback FROM fg.errors WHERE job = '${safeJob}' ORDER BY time DESC LIMIT 50`
+        : "SELECT job, op, error_type, message, traceback, time FROM fg.errors ORDER BY time DESC LIMIT 50";
 
-      const res = await querySqlRows(sql);
-      errorChannel.clear();
-      errorChannel.appendLine(
-        safeJob ? `=== Fieldgraph Errors for job ${safeJob} ===` : "=== Recent Fieldgraph Errors ==="
-      );
-      if (!res.ok) {
-        errorChannel.appendLine(`Query failed: ${res.error}`);
-      } else if (res.rows.length === 0) {
-        errorChannel.appendLine("No errors recorded.");
-      } else {
-        for (const r of res.rows) {
-          const head = [r.time, r.job ? `job=${shortId(r.job)}` : null, r.op, r._id ? `_id=${r._id}` : null]
-            .filter(Boolean)
-            .join(" | ");
-          errorChannel.appendLine(`\n[${head}]`);
-          errorChannel.appendLine(`${r.error_type || "Error"}: ${r.message || ""}`);
-        }
-      }
-      errorChannel.show(true);
+      await vscode.commands.executeCommand("fieldgraph.openDataExplorer", {
+        target: "fg.errors",
+        title: safeJob ? `Errors (${shortId(safeJob)}) — Explorer` : "Recent Errors — Explorer",
+        panelKey: safeJob ? `fg.errors::${safeJob}` : "fg.errors::all",
+        initialSql: sql,
+      });
     })
   );
 }

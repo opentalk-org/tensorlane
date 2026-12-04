@@ -115,7 +115,7 @@ fn item_toks(src: &str, item: &Item, syms: &SymMap, out: &mut Vec<SemTok>) {
             push_in(src, *span, name, k, 1, out);
             expr_toks(src, value, syms, out);
         }
-        Item::ModImport { alias: None, .. } | Item::Vars { .. } => {}
+        Item::ModImport { alias: None, .. } | Item::Vars { .. } | Item::Type(_) => {}
     }
 }
 

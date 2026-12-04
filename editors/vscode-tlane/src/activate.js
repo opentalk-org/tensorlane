@@ -194,6 +194,9 @@ function activate(context) {
     vscode.commands.registerCommand("tlane.previewTable", (payload) =>
       openTableExplorerCommand(context, payload, sharedHelpers, openTableExplorer)
     ),
+    vscode.commands.registerCommand("fieldgraph.openDataExplorer", (payload) =>
+      openTableExplorerCommand(context, payload, sharedHelpers, openTableExplorer)
+    ),
     vscode.commands.registerCommand("tlane.openDag", (payload) =>
       openDagViewCommand(context, payload, sharedHelpers, openDagView)
     ),

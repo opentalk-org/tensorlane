@@ -2,7 +2,7 @@
   "name": "tlane",
   "displayName": "Fieldgraph (.tlane)",
   "description": "Full IDE support for Fieldgraph .tlane dataflow files: fg lsp integration, Activity Bar explorer, interactive Pipeline DAG, multimodal SQL Table Explorer, live fg check diagnostics, and background fg plan sync overlay.",
-  "version": "1.6.2",
+  "version": "1.7.0",
   "publisher": "fieldgraph",
   "license": "Apache-2.0",
   "engines": {
@@ -26,7 +26,8 @@
   ],
   "main": "./extension.js",
   "activationEvents": [
-    "onLanguage:tlane"
+    "onLanguage:tlane",
+    "workspaceContains:**/*.trun"
   ],
   "contributes": {
     "languages": [
@@ -75,7 +76,7 @@
       "fieldgraph": [
         {
           "id": "tlane.connectionsView",
-          "name": "Connections & Profiles"
+          "name": "Runs & Manifest"
         },
         {
           "id": "tlane.tablesView",
@@ -99,6 +100,16 @@
       {
         "command": "tlane.previewTable",
         "title": "Fieldgraph: Inspect Table"
+      },
+      {
+        "command": "fieldgraph.openDataExplorer",
+        "title": "Fieldgraph: Open Data Explorer / SQL",
+        "icon": "$(table)"
+      },
+      {
+        "command": "tlane.switchManifest",
+        "title": "Fieldgraph: Switch .trun / Connect",
+        "icon": "$(plug)"
       },
       {
         "command": "tlane.showPlanDiff",
@@ -173,20 +184,40 @@
       ],
       "view/title": [
         {
+          "command": "tlane.switchManifest",
+          "when": "view == tlane.connectionsView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "tlane.openDag",
+          "when": "view == tlane.connectionsView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "fieldgraph.openDataExplorer",
+          "when": "view == tlane.connectionsView",
+          "group": "navigation@3"
+        },
+        {
           "command": "tlane.refreshSidebar",
           "when": "view == tlane.connectionsView",
-          "group": "navigation"
+          "group": "navigation@4"
         },
         {
           "command": "tlane.openSettings",
           "when": "view == tlane.connectionsView",
-          "group": "navigation"
+          "group": "navigation@5"
         }
       ],
       "view/item/context": [
         {
           "command": "tlane.cancelJob",
           "when": "view == tlane.jobsView && viewItem == tlane.job.running",
+          "group": "inline"
+        },
+        {
+          "command": "tlane.showJobErrors",
+          "when": "view == tlane.jobsView && viewItem == tlane.job.errored",
           "group": "inline"
         },
         {

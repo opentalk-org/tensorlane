@@ -101,43 +101,48 @@ function maskNonCode(text) {
   return chars.join("");
 }
 
-function findMatchingBrace(masked, openIdx) {
+function findMatchingDelim(masked, openIdx, openCh, closeCh) {
   let depth = 0;
   for (let i = openIdx; i < masked.length; i++) {
-    const c = masked[i];
-    if (c === "{") depth++;
-    else if (c === "}") {
-      depth--;
-      if (depth === 0) return i;
-    }
+    if (masked[i] === openCh) depth++;
+    else if (masked[i] === closeCh && --depth === 0) return i;
   }
   return masked.length - 1;
 }
 
-function findMatchingParen(masked, openIdx) {
-  let depth = 0;
-  for (let i = openIdx; i < masked.length; i++) {
-    const c = masked[i];
-    if (c === "(") depth++;
-    else if (c === ")") {
-      depth--;
-      if (depth === 0) return i;
-    }
-  }
-  return masked.length - 1;
-}
+const findMatchingBrace = (masked, openIdx) => findMatchingDelim(masked, openIdx, "{", "}");
+const findMatchingParen = (masked, openIdx) => findMatchingDelim(masked, openIdx, "(", ")");
+const findMatchingBracket = (masked, openIdx) => findMatchingDelim(masked, openIdx, "[", "]");
 
-function findMatchingBracket(masked, openIdx) {
+function parseTypeFields(text, masked, openBrace, closeBrace, lineStarts) {
+  const columns = [];
   let depth = 0;
-  for (let i = openIdx; i < masked.length; i++) {
-    const c = masked[i];
-    if (c === "[") depth++;
-    else if (c === "]") {
-      depth--;
-      if (depth === 0) return i;
+  let segStart = openBrace + 1;
+  for (let i = openBrace + 1; i <= closeBrace; i++) {
+    const ch = i < closeBrace ? masked[i] : "\n";
+    if (ch === "(" || ch === "[" || ch === "{") { depth++; continue; }
+    if (ch === ")" || ch === "]" || ch === "}") { depth = Math.max(0, depth - 1); continue; }
+    if (depth === 0 && (ch === "," || ch === "\n")) {
+      const mSeg = masked.slice(segStart, i);
+      const fm = /^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+?)\s*$/.exec(mSeg);
+      if (fm) {
+        const ns = segStart + fm[1].length;
+        const endOff = segStart + mSeg.trimEnd().length;
+        const typeOff = segStart + mSeg.indexOf(":", fm[1].length + fm[2].length) + 1;
+        const typeRaw = text.slice(typeOff, endOff);
+        const typeStr = typeRaw.trim();
+        columns.push({
+          name: fm[2], kind: "field", tier: null, tierLabel: `schema field (${typeStr})`,
+          typeStr, typeStartOffset: typeOff, typeRawText: typeRaw,
+          sourceLine: `${fm[2]}: ${typeStr}`,
+          nameRange: rangeFromOffsets(lineStarts, ns, ns + fm[2].length),
+          fullRange: rangeFromOffsets(lineStarts, ns, endOff),
+        });
+      }
+      segStart = i + 1;
     }
   }
-  return masked.length - 1;
+  return columns;
 }
 
 function extractInlineTableColumns(text, masked, bracketStart, bracketEnd, lineStarts) {
@@ -378,5 +383,6 @@ module.exports = {
   extractInlineTableColumns,
   parseProjectHeader,
   parseTableBlock,
+  parseTypeFields,
   getIdentifierContext,
 };

@@ -268,6 +268,7 @@ fn resolve_items(
         }
     }
 
+    crate::types::expand_type_bindings(&mut expanded);
     let (deps, order) = build_dag(&expanded)?;
     Ok(Resolved { entry, files, items: expanded, vars, diags, deps, order })
 }
@@ -277,10 +278,7 @@ fn normalize_shorthand(item: Item) -> Item {
     let val = match value {
         Expr::Index { base, index, span: s } => {
             let src = FromSource { key: None, expr: Expr::Index { base, index, span: s }, span: s };
-            Expr::TableBlock(
-                TableBlock { sources: vec![src], fields: vec![], columns: vec![], inline_rows: vec![] },
-                s,
-            )
+            Expr::TableBlock(TableBlock { sources: vec![src], ..Default::default() }, s)
         }
         Expr::List(items, s) if items.iter().any(|e| matches!(e, Expr::Spread(..))) => {
             let sources = items
@@ -290,12 +288,11 @@ fn normalize_shorthand(item: Item) -> Item {
                     other => FromSource { key: None, span: other.span(), expr: other },
                 })
                 .collect();
-            Expr::TableBlock(TableBlock { sources, fields: vec![], columns: vec![], inline_rows: vec![] }, s)
+            Expr::TableBlock(TableBlock { sources, ..Default::default() }, s)
         }
-        Expr::List(items, s) if tier.is_stored() => Expr::TableBlock(
-            TableBlock { sources: vec![], fields: vec![], columns: vec![], inline_rows: items },
-            s,
-        ),
+        Expr::List(items, s) if tier.is_stored() => {
+            Expr::TableBlock(TableBlock { inline_rows: items, ..Default::default() }, s)
+        }
         other => other,
     };
     Item::Let { pat, tier, value: val, span }

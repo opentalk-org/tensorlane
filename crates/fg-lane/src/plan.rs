@@ -184,6 +184,7 @@ pub(crate) fn fmt_type(ty: &TypeExpr) -> String {
     match ty {
         TypeExpr::Named(n) => n.clone(),
         TypeExpr::List(t) => format!("list[{}]", fmt_type(t)),
+        TypeExpr::Dict(k, v) => format!("dict[{}, {}]", fmt_type(k), fmt_type(v)),
         TypeExpr::Optional(t) => format!("{}?", fmt_type(t)),
     }
 }

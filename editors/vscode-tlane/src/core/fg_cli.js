@@ -5,6 +5,7 @@ const cp = require("child_process");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { getActiveRunContext } = require("../sidebar/trun_resolver");
 
 /** @type {Map<string, { mtimeMs: number, text: string }>} */
 const fileCache = new Map();
@@ -117,16 +118,36 @@ function resolveFgBinary(docUri) {
 }
 
 function resolveLocationArgs(docUri, parsedProject, includeFileFallback) {
+  const runCtx = getActiveRunContext(docUri && docUri.fsPath);
   const cfg = vscode.workspace.getConfiguration("tlane", docUri);
   const cfgProject = (cfg.get("project") || "").trim();
   const cfgStore = (cfg.get("store") || "").trim();
   const cfgCluster = (cfg.get("cluster") || "").trim();
 
-  const project = cfgProject || (includeFileFallback && parsedProject && parsedProject.name) || "";
-  const cluster = cfgCluster || (includeFileFallback && parsedProject && parsedProject.cluster) || "";
-  const store = cluster
-    ? ""
-    : cfgStore || (includeFileFallback && parsedProject && parsedProject.store) || "";
+  let project = "";
+  let cluster = "";
+  let store = "";
+
+  if (runCtx && runCtx.mode === "manual") {
+    project = runCtx.project || "";
+    cluster = runCtx.cluster || "";
+    store = cluster ? "" : runCtx.store || "";
+  } else if (runCtx && runCtx.mode === "pinned") {
+    project = runCtx.project || cfgProject || (includeFileFallback && parsedProject && parsedProject.name) || "";
+    cluster = runCtx.cluster || cfgCluster || (includeFileFallback && parsedProject && parsedProject.cluster) || "";
+    store = cluster
+      ? ""
+      : runCtx.store || cfgStore || (includeFileFallback && parsedProject && parsedProject.store) || "";
+  } else {
+    const trunProject = (runCtx && runCtx.project) || "";
+    const trunCluster = (runCtx && runCtx.cluster) || "";
+    const trunStore = (runCtx && runCtx.store) || "";
+    project = cfgProject || trunProject || (includeFileFallback && parsedProject && parsedProject.name) || "";
+    cluster = cfgCluster || trunCluster || (includeFileFallback && parsedProject && parsedProject.cluster) || "";
+    store = cluster
+      ? ""
+      : cfgStore || trunStore || (includeFileFallback && parsedProject && parsedProject.store) || "";
+  }
 
   const args = [];
   if (project) args.push("--project", project);
@@ -135,7 +156,14 @@ function resolveLocationArgs(docUri, parsedProject, includeFileFallback) {
   } else if (store) {
     args.push("--store", store);
   }
-  return { args, hasLocation: Boolean(project || store || cluster), project, store, cluster };
+  return {
+    args,
+    hasLocation: Boolean(project || store || cluster),
+    project,
+    store,
+    cluster,
+    trunPath: (runCtx && runCtx.trunPath) || null,
+  };
 }
 
 function resolveRelativeTlane(baseDir, rawPath) {

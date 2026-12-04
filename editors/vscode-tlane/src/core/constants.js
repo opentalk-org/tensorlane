@@ -18,6 +18,7 @@ const TLANE_KEYWORDS = [
   "import",
   "as",
   "let",
+  "type",
   "op",
   "fn",
   "return",

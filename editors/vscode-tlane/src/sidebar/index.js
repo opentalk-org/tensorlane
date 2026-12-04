@@ -6,17 +6,21 @@ const path = require("path");
 
 const {
   LANGUAGE_ID,
-  ACTIVE_PROFILE_KEY,
   fallbackParseJsonRows,
   fallbackResolveFgBinary,
   extractFirstErrorLine,
-  readConfiguredProfiles,
 } = require("./helpers");
+const { getActiveRunContext, invalidateCache } = require("./trun_resolver");
 const { ConnectionsProvider } = require("./connections_provider");
 const { TablesProvider } = require("./tables_provider");
 const { JobsProvider } = require("./jobs_provider");
 const { WorkersProvider } = require("./workers_provider");
 const { registerSidebarCommands } = require("./commands");
+
+function runContextKey(ctx) {
+  if (!ctx) return "none";
+  return `${ctx.mode || ""}|${ctx.trunPath || ""}|${ctx.project || ""}|${ctx.store || ""}|${ctx.cluster || ""}`;
+}
 
 /**
  * Registers the 4 Fieldgraph Activity Bar TreeDataProviders and associated commands.
@@ -28,13 +32,13 @@ function registerSidebar(context, helpers = {}) {
   const resolveFgBinBase = helpers.resolveFgBinary || fallbackResolveFgBinary;
   const parseTlaneDoc = helpers.parseTlaneDocument || null;
   const parseJsonRows = helpers.parseJsonRowsOutput || fallbackParseJsonRows;
-  const errorChannel = vscode.window.createOutputChannel("Fieldgraph Errors");
-  context.subscriptions.push(errorChannel);
 
   /** @type {vscode.TextDocument | null} */
   let lastTlaneDoc = null;
   /** @type {{ bin: string, version: string, ok: boolean, checkedAt: number }} */
   let binaryInfo = { bin: "", version: "checking…", ok: true, checkedAt: 0 };
+  let lastContextKey = runContextKey(getActiveRunContext());
+  let tabSwitchTimer = null;
 
   function getActiveTlaneDoc() {
     const active = vscode.window.activeTextEditor && vscode.window.activeTextEditor.document;
@@ -66,27 +70,36 @@ function registerSidebar(context, helpers = {}) {
     }
   }
 
-  function getActiveProfileName() {
-    return context.workspaceState.get(ACTIVE_PROFILE_KEY, "local") || "local";
-  }
-
   function getActiveConnection(docUri, parsedProject) {
     const uri = docUri || (getActiveTlaneDoc() && getActiveTlaneDoc().uri) || undefined;
-    const profiles = readConfiguredProfiles(uri);
-    const activeName = getActiveProfileName();
-    const profile = profiles.find((p) => p.name === activeName) || profiles[0];
+    const runCtx = getActiveRunContext(uri && uri.fsPath);
+    const cfg = vscode.workspace.getConfiguration("tlane", uri);
+    const cfgProject = (cfg.get("project") || "").trim();
+    const cfgStore = (cfg.get("store") || "").trim();
+    const cfgCluster = (cfg.get("cluster") || "").trim();
 
-    const fgBin =
-      (profile && profile.fgPath && profile.fgPath !== "fg" ? profile.fgPath : null) ||
-      resolveFgBinBase(uri);
+    const fgBin = resolveFgBinBase(uri);
 
-    const project =
-      (profile && profile.project) || (parsedProject && parsedProject.name) || "";
-    const cluster =
-      (profile && profile.cluster) || (parsedProject && parsedProject.cluster) || "";
-    const store = cluster
-      ? ""
-      : (profile && profile.store) || (parsedProject && parsedProject.store) || "";
+    let project = "";
+    let cluster = "";
+    let store = "";
+
+    if (runCtx && runCtx.mode === "manual") {
+      project = runCtx.project || "";
+      cluster = runCtx.cluster || "";
+      store = cluster ? "" : runCtx.store || "";
+    } else if (runCtx && runCtx.mode === "pinned") {
+      project = runCtx.project || cfgProject || (parsedProject && parsedProject.name) || "";
+      cluster = runCtx.cluster || cfgCluster || (parsedProject && parsedProject.cluster) || "";
+      store = cluster ? "" : runCtx.store || cfgStore || (parsedProject && parsedProject.store) || "";
+    } else {
+      const trunProject = (runCtx && runCtx.project) || "";
+      const trunCluster = (runCtx && runCtx.cluster) || "";
+      const trunStore = (runCtx && runCtx.store) || "";
+      project = cfgProject || trunProject || (parsedProject && parsedProject.name) || "";
+      cluster = cfgCluster || trunCluster || (parsedProject && parsedProject.cluster) || "";
+      store = cluster ? "" : cfgStore || trunStore || (parsedProject && parsedProject.store) || "";
+    }
 
     const args = [];
     if (project) args.push("--project", project);
@@ -94,6 +107,7 @@ function registerSidebar(context, helpers = {}) {
     else if (store) args.push("--store", store);
 
     const cwd =
+      (runCtx && runCtx.trunDir) ||
       (uri && uri.fsPath ? path.dirname(uri.fsPath) : null) ||
       (vscode.workspace.workspaceFolders &&
         vscode.workspace.workspaceFolders[0] &&
@@ -101,8 +115,7 @@ function registerSidebar(context, helpers = {}) {
       process.cwd();
 
     return {
-      profileName: profile.name,
-      profile,
+      runCtx,
       fgBin,
       project,
       store,
@@ -176,6 +189,7 @@ function registerSidebar(context, helpers = {}) {
     helpers,
     getParsedActiveDoc,
     getActiveConnection,
+    getActiveRunContext,
     querySqlRows,
     getBinaryInfo: () => binaryInfo,
     refreshBinaryVersion,
@@ -201,6 +215,8 @@ function registerSidebar(context, helpers = {}) {
     workersProvider.refresh();
   }
   function refreshAll() {
+    invalidateCache();
+    lastContextKey = runContextKey(getActiveRunContext());
     refreshConnections();
     refreshTables();
     refreshJobs();
@@ -219,12 +235,8 @@ function registerSidebar(context, helpers = {}) {
   );
 
   registerSidebarCommands(context, {
-    errorChannel,
     jobsProvider,
-    getParsedActiveDoc,
-    getActiveProfileName,
     execFg,
-    querySqlRows,
     refreshAll,
     refreshConnections,
     refreshTables,
@@ -232,17 +244,38 @@ function registerSidebar(context, helpers = {}) {
     refreshWorkers,
   });
 
-  // Auto-refresh Tables view when active .tlane editor or configuration changes
+  // Auto-refresh on editor tab switches (debounced 150ms, full refresh only when resolved .trun changes)
   context.subscriptions.push(
     vscode.window.onDidChangeActiveTextEditor((editor) => {
-      if (editor && editor.document.languageId === LANGUAGE_ID) {
-        lastTlaneDoc = editor.document;
-        refreshTables();
-        refreshConnections();
-      }
+      if (!editor || editor.document.uri.scheme !== "file") return;
+      const fsPath = editor.document.uri.fsPath;
+      const isTlaneFamily =
+        editor.document.languageId === LANGUAGE_ID || /\.(tlane|lane|trun|tvar)$/i.test(fsPath);
+      if (!isTlaneFamily) return;
+
+      lastTlaneDoc = editor.document;
+      if (tabSwitchTimer) clearTimeout(tabSwitchTimer);
+      tabSwitchTimer = setTimeout(() => {
+        tabSwitchTimer = null;
+        const nextKey = runContextKey(getActiveRunContext(fsPath));
+        if (nextKey !== lastContextKey) {
+          lastContextKey = nextKey;
+          refreshConnections();
+          refreshTables();
+          refreshJobs();
+          refreshWorkers();
+        } else {
+          refreshTables();
+        }
+      }, 150);
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
-      if (doc.languageId === LANGUAGE_ID) {
+      if (doc.uri.scheme !== "file") return;
+      const fsPath = doc.uri.fsPath;
+      if (/\.(trun|tvar)$/i.test(fsPath)) {
+        invalidateCache();
+        refreshAll();
+      } else if (doc.languageId === LANGUAGE_ID) {
         refreshTables();
       }
     }),
@@ -250,7 +283,12 @@ function registerSidebar(context, helpers = {}) {
       if (e.affectsConfiguration("tlane")) {
         refreshAll();
       }
-    })
+    }),
+    {
+      dispose() {
+        if (tabSwitchTimer) clearTimeout(tabSwitchTimer);
+      },
+    }
   );
 
   return {
@@ -260,6 +298,7 @@ function registerSidebar(context, helpers = {}) {
     refreshJobs,
     refreshWorkers,
     getActiveConnection,
+    getActiveRunContext,
     providers: {
       connectionsProvider,
       tablesProvider,

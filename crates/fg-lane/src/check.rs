@@ -59,6 +59,7 @@ pub fn check_partial(resolved: &Resolved, strict: bool) -> (CheckReport, Vec<Dia
         base_dir: base.into(),
         strict,
         report: CheckReport::default(),
+        mod_records: BTreeMap::new(),
         diags: resolved.diags.clone(),
     };
     if resolved.files.is_empty() && !resolved.entry.as_os_str().is_empty() {
@@ -66,6 +67,7 @@ pub fn check_partial(resolved: &Resolved, strict: bool) -> (CheckReport, Vec<Dia
     }
     c.report.values.extend(resolved.vars.scalars.keys().cloned());
     c.inspect_imports(&resolved.items);
+    crate::types::register_type_decls(&resolved.items, &mut c.report);
     c.collect_bindings(&resolved.items);
     check_refs_and_deploy(&c.report, &resolved.items, &mut c.diags);
     (c.report, c.diags)
@@ -75,6 +77,7 @@ struct Checker {
     base_dir: PathBuf,
     strict: bool,
     report: CheckReport,
+    mod_records: BTreeMap<String, Vec<PyField>>,
     diags: Vec<Diag>,
 }
 
@@ -100,6 +103,13 @@ impl Checker {
                 }
             };
             let module = &cache[&path];
+            for (name, sym) in &module.symbols {
+                if let PySymbol::Class(cls) = sym
+                    && sym.is_record()
+                {
+                    self.mod_records.insert(name.clone(), cls.fields.clone());
+                }
+            }
             for sym in syms {
                 let Some(py_sym) = module.symbols.get(&sym.name) else {
                     if !module.globals.contains_key(&sym.name) {
@@ -155,7 +165,7 @@ impl Checker {
                             if let Some(op) =
                                 callee_name(callee).and_then(|n| self.report.ops.get(n).cloned())
                             {
-                                self.check_stream_args(&op, args);
+                                self.check_stream_args(&op, args, None);
                                 if op.symbol.is_generator() {
                                     self.report.splits.extend(names);
                                     continue;
@@ -252,7 +262,7 @@ impl Checker {
                             format!("`from {}(...)` expects a generator op (`yield`)", op.local_name),
                         );
                     }
-                    self.check_stream_args(&op, args);
+                    self.check_stream_args(&op, args, None);
                     match op.symbol.return_type().and_then(|r| self.record_fields(r)) {
                         Some(fs) => s.columns.extend(fs.into_iter().map(|f| (f.name, f.annotation))),
                         None => s.is_open = true,
@@ -294,7 +304,7 @@ impl Checker {
                             format!("1->1 column on '{table}' cannot call generator '{}'", o.local_name),
                         );
                     }
-                    self.check_stream_args(o, args);
+                    self.check_stream_args(o, args, Some((table, s)));
                 }
                 op
             }
@@ -343,7 +353,7 @@ impl Checker {
         }
     }
 
-    fn check_stream_args(&mut self, op: &OpInfo, args: &[Arg]) {
+    fn check_stream_args(&mut self, op: &OpInfo, args: &[Arg], cur: Option<(&str, &TableSchema)>) {
         let params = op.symbol.params();
         for (i, a) in args.iter().enumerate() {
             let p =
@@ -358,6 +368,7 @@ impl Checker {
                 );
             }
         }
+        crate::types::check_call_structural(&self.report, &self.mod_records, cur, op, args, &mut self.diags);
     }
 
     fn record_fields(&self, ret: &str) -> Option<Vec<PyField>> {

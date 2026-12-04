@@ -47,6 +47,7 @@ pub enum PyRecordKind {
     Dataclass,
     TypedDict,
     NamedTuple,
+    Protocol,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PyClass {
@@ -284,6 +285,8 @@ fn parse_class(lines: &[&str], start: usize, decs: &[&str]) -> (Option<PyClass>,
         PyRecordKind::TypedDict
     } else if bases.contains("NamedTuple") {
         PyRecordKind::NamedTuple
+    } else if bases.contains("Protocol") {
+        PyRecordKind::Protocol
     } else {
         PyRecordKind::Class
     };
@@ -344,7 +347,6 @@ fn collect_balanced(lines: &[&str], start: usize, colon: bool) -> (usize, String
     }
     (i, buf)
 }
-
 fn block_end(lines: &[&str], start: usize, base: usize) -> usize {
     (start..lines.len())
         .find(|&i| {
@@ -352,7 +354,6 @@ fn block_end(lines: &[&str], start: usize, base: usize) -> usize {
         })
         .unwrap_or(lines.len())
 }
-
 fn docstring(body: &[&str]) -> Option<String> {
     let idx = body.iter().position(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))?;
     let t = body[idx].trim();

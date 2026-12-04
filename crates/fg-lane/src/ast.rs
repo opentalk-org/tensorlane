@@ -42,6 +42,22 @@ pub enum Item {
     Storage { target: Expr, args: Vec<Arg>, span: Span },
     Worker { name: String, args: Vec<Arg>, span: Span },
     Run { name: String, args: Vec<Arg>, span: Span },
+    Type(TypeDecl),
+}
+
+/// Body of a `.tlane` `type` declaration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TypeBody {
+    Record(Vec<SchemaField>),
+    Union(Vec<String>),
+}
+
+/// Top-level `type Name { ... }` or `type Alias = A | B` declaration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeDecl {
+    pub name: String,
+    pub body: TypeBody,
+    pub span: Span,
 }
 
 impl Item {
@@ -59,6 +75,7 @@ impl Item {
             | Self::Storage { span, .. }
             | Self::Worker { span, .. }
             | Self::Run { span, .. } => *span,
+            Self::Type(td) => td.span,
         }
     }
 }
@@ -139,6 +156,7 @@ impl Pattern {
 pub enum TypeExpr {
     Named(String),
     List(Box<TypeExpr>),
+    Dict(Box<TypeExpr>, Box<TypeExpr>),
     Optional(Box<TypeExpr>),
 }
 
@@ -204,8 +222,10 @@ pub struct ColDef {
 }
 
 /// Body of a table definition block `{ ... }`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TableBlock {
+    #[serde(default)]
+    pub base_type: Option<String>,
     pub sources: Vec<FromSource>,
     pub fields: Vec<SchemaField>,
     pub columns: Vec<ColDef>,
@@ -321,6 +341,7 @@ pub(crate) fn subst_expr(expr: Expr, s: &std::collections::HashMap<String, Expr>
         },
         Expr::TableBlock(tb, span) => Expr::TableBlock(
             TableBlock {
+                base_type: tb.base_type,
                 sources: tb
                     .sources
                     .into_iter()

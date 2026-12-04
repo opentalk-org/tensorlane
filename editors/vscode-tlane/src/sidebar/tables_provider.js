@@ -121,7 +121,6 @@ class TablesProvider {
     const seenNames = new Set();
     const actorItems = [];
     const valueItems = [];
-    const runItems = [];
 
     if (parsed && Array.isArray(parsed.letList)) {
       for (const item of parsed.letList) {
@@ -130,17 +129,11 @@ class TablesProvider {
           const live = liveByName.get(item.name);
           const planSummary = summarizePlanForNode(planState, item.name);
           const descParts = [];
-          if (planSummary) descParts.push(planSummary.badge);
-          else if (item.tier) descParts.push(item.tier);
-
-          if (live) {
-            if (live.rows !== undefined && live.rows !== null) {
-              descParts.push(`${formatCount(live.rows)} rows`);
-            }
-            if (live.bytes !== undefined && live.bytes !== null && Number(live.bytes) > 0) {
-              descParts.push(formatBytes(live.bytes));
-            }
+          if (live && live.rows !== undefined && live.rows !== null) {
+            descParts.push(`${formatCount(live.rows)} rows`);
           }
+          if (planSummary) descParts.push(planSummary.badge);
+          else if (descParts.length === 0 && item.tier) descParts.push(item.tier);
 
           const hasCols = Array.isArray(item.columns) && item.columns.length > 0;
           const iconColor =
@@ -168,7 +161,7 @@ class TablesProvider {
                   `${item.kind}: ${item.name} (${item.tierLabel || item.tier || ""})`,
                   planSummary ? `Plan: ${planSummary.detail}` : null,
                   live ? `Store: ${live.rows ?? "?"} rows · ${formatBytes(live.bytes)}` : null,
-                  "Click to preview table; expand for columns.",
+                  "Click to open in Data Explorer; expand for columns.",
                 ]
                   .filter(Boolean)
                   .join("\n"),
@@ -178,8 +171,8 @@ class TablesProvider {
                 ),
                 contextValue: "tlane.table",
                 command: {
-                  command: "tlane.previewTable",
-                  title: "Inspect Table",
+                  command: "fieldgraph.openDataExplorer",
+                  title: "Open in Data Explorer",
                   arguments: [
                     {
                       filePath,
@@ -227,40 +220,16 @@ class TablesProvider {
           );
         }
       }
-
-      if (Array.isArray(parsed.runs)) {
-        for (const r of parsed.runs) {
-          runItems.push(
-            new SidebarItem(r.name, vscode.TreeItemCollapsibleState.None, {
-              description: "run",
-              tooltip: `${r.sourceLine || `run ${r.name}`}\nClick to jump to definition.`,
-              iconPath: new vscode.ThemeIcon("play", new vscode.ThemeColor("charts.green")),
-              contextValue: "tlane.runTarget",
-              filePath,
-              target: r.name,
-              command:
-                filePath && r.nameRange
-                  ? {
-                      command: "tlane.revealRange",
-                      title: "Go to Run Target",
-                      arguments: [{ filePath, range: r.nameRange }],
-                    }
-                  : undefined,
-            })
-          );
-        }
-      }
     }
 
     // Live store tables not declared in the active .tlane file
     for (const [name, live] of liveByName.entries()) {
       if (seenNames.has(name)) continue;
-      const descParts = [live.kind || "table"];
+      const descParts = [];
       if (live.rows !== undefined && live.rows !== null) {
         descParts.push(`${formatCount(live.rows)} rows`);
-      }
-      if (live.bytes !== undefined && live.bytes !== null && Number(live.bytes) > 0) {
-        descParts.push(formatBytes(live.bytes));
+      } else if (live.kind) {
+        descParts.push(live.kind);
       }
       rootItems.push(
         new SidebarItem(name, vscode.TreeItemCollapsibleState.Collapsed, {
@@ -269,28 +238,18 @@ class TablesProvider {
           columns: [],
           filePath,
           description: descParts.join(" · "),
-          tooltip: `Live store ${live.kind || "table"}: ${name}\nRows: ${live.rows ?? "?"} · Size: ${formatBytes(live.bytes)}`,
-          iconPath: new vscode.ThemeIcon("database"),
+          tooltip: `Live store ${live.kind || "table"}: ${name}\nRows: ${live.rows ?? "?"} · Size: ${formatBytes(live.bytes)}\nClick to open in Data Explorer.`,
+          iconPath: new vscode.ThemeIcon(live.kind === "view" ? "eye" : "database"),
           contextValue: "tlane.table",
           command: {
-            command: "tlane.previewTable",
-            title: "Inspect Table",
+            command: "fieldgraph.openDataExplorer",
+            title: "Open in Data Explorer",
             arguments: [{ filePath, target: name, columns: [] }],
           },
         })
       );
     }
 
-    if (runItems.length > 0) {
-      rootItems.push(
-        new SidebarItem("Run Targets", vscode.TreeItemCollapsibleState.Collapsed, {
-          type: "group",
-          description: String(runItems.length),
-          iconPath: new vscode.ThemeIcon("run-all"),
-          children: runItems,
-        })
-      );
-    }
     if (actorItems.length > 0) {
       rootItems.push(
         new SidebarItem("Actors & Loops", vscode.TreeItemCollapsibleState.Collapsed, {

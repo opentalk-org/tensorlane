@@ -3,6 +3,10 @@
 const vscode = require("vscode");
 const { SidebarItem, formatRelativeTime, shortId } = require("./helpers");
 
+function sqlStr(val) {
+  return `'${String(val || "").replace(/'/g, "''")}'`;
+}
+
 class JobsProvider {
   constructor(runtime) {
     this._runtime = runtime;
@@ -24,78 +28,6 @@ class JobsProvider {
   }
 
   async getChildren(element) {
-    if (element && element.data && element.data.type === "job") {
-      const { job, errCount } = element.data;
-      const status = String(job.status || "").toLowerCase();
-      const isActive = status === "running" || status === "queued";
-      const children = [
-        new SidebarItem("ID", vscode.TreeItemCollapsibleState.None, {
-          description: String(job.id || ""),
-          iconPath: new vscode.ThemeIcon("key"),
-        }),
-        new SidebarItem("Status", vscode.TreeItemCollapsibleState.None, {
-          description: status || "unknown",
-          iconPath: new vscode.ThemeIcon("pulse"),
-        }),
-      ];
-      if (job.submitted) {
-        children.push(
-          new SidebarItem("Submitted", vscode.TreeItemCollapsibleState.None, {
-            description: `${formatRelativeTime(job.submitted)} (${job.submitted})`,
-            iconPath: new vscode.ThemeIcon("clock"),
-          })
-        );
-      }
-      if (job.finished) {
-        children.push(
-          new SidebarItem("Finished", vscode.TreeItemCollapsibleState.None, {
-            description: `${formatRelativeTime(job.finished)} (${job.finished})`,
-            iconPath: new vscode.ThemeIcon("check"),
-          })
-        );
-      }
-
-      // 1-click job actions
-      if (isActive) {
-        children.push(
-          new SidebarItem("Cancel Job", vscode.TreeItemCollapsibleState.None, {
-            iconPath: new vscode.ThemeIcon("stop-circle", new vscode.ThemeColor("charts.red")),
-            command: {
-              command: "tlane.cancelJob",
-              title: "Cancel Job",
-              arguments: [{ jobId: job.id, jobName: job.name }],
-            },
-          })
-        );
-      }
-      children.push(
-        new SidebarItem("Pin / Tag Job…", vscode.TreeItemCollapsibleState.None, {
-          iconPath: new vscode.ThemeIcon("tag"),
-          command: {
-            command: "tlane.tagJob",
-            title: "Pin / Tag Job",
-            arguments: [{ jobId: job.id, jobName: job.name }],
-          },
-        }),
-        new SidebarItem(
-          errCount > 0 ? `Show Errors (${errCount})` : "Show Errors",
-          vscode.TreeItemCollapsibleState.None,
-          {
-            iconPath: new vscode.ThemeIcon(
-              "warning",
-              errCount > 0 ? new vscode.ThemeColor("charts.red") : undefined
-            ),
-            command: {
-              command: "tlane.showJobErrors",
-              title: "Show Errors",
-              arguments: [{ jobId: job.id, jobName: job.name }],
-            },
-          }
-        )
-      );
-      return children;
-    }
-
     if (element) return [];
 
     const [jobsRes, errRes] = await Promise.all([
@@ -108,7 +40,7 @@ class JobsProvider {
     if (!jobsRes.ok) {
       this._lastJobs = [];
       return [
-        new SidebarItem("Unavailable", vscode.TreeItemCollapsibleState.None, {
+        new SidebarItem("No store active", vscode.TreeItemCollapsibleState.None, {
           description: jobsRes.error,
           iconPath: new vscode.ThemeIcon("info"),
         }),
@@ -126,7 +58,7 @@ class JobsProvider {
     }
 
     this._lastJobs = jobsRes.rows;
-    if (jobsRes.rows.length === 0) {
+    if (jobsRes.rows.length === 0 && totalErrors === 0) {
       return [
         new SidebarItem("No jobs recorded", vscode.TreeItemCollapsibleState.None, {
           iconPath: new vscode.ThemeIcon("info"),
@@ -136,14 +68,25 @@ class JobsProvider {
 
     const items = [];
     if (totalErrors > 0) {
+      const errLabel = `⚠ ${totalErrors} ${totalErrors === 1 ? "error" : "errors"}`;
       items.push(
-        new SidebarItem("Recent Errors", vscode.TreeItemCollapsibleState.None, {
-          description: `${totalErrors} total`,
+        new SidebarItem(errLabel, vscode.TreeItemCollapsibleState.None, {
+          description: "inspect",
+          tooltip: `${totalErrors} total errors across jobs.\nClick to inspect stack traces in Data Explorer.`,
           iconPath: new vscode.ThemeIcon("error", new vscode.ThemeColor("charts.red")),
+          contextValue: "tlane.errors.summary",
           command: {
-            command: "tlane.showJobErrors",
-            title: "Show Recent Errors",
-            arguments: [{ jobId: null }],
+            command: "fieldgraph.openDataExplorer",
+            title: "Inspect Errors",
+            arguments: [
+              {
+                target: "fg.errors",
+                title: "Recent Errors — Explorer",
+                panelKey: "fg.errors::all",
+                initialSql:
+                  "SELECT job, op, error_type, message, traceback, time FROM fg.errors ORDER BY time DESC LIMIT 50",
+              },
+            ],
           },
         })
       );
@@ -152,12 +95,11 @@ class JobsProvider {
     for (const job of jobsRes.rows) {
       const status = String(job.status || "unknown").toLowerCase();
       const errCount = errByJob.get(String(job.id)) || 0;
-      const label = job.name ? String(job.name) : shortId(job.id);
+      const jobIdStr = String(job.id || "");
+      const label = jobIdStr.length <= 14 ? jobIdStr : shortId(jobIdStr);
       const descParts = [status];
-      if (job.name) descParts.push(shortId(job.id));
-      if (errCount > 0) descParts.push(`${errCount} err`);
-      const rel = formatRelativeTime(job.submitted);
-      if (rel) descParts.push(rel);
+      if (job.name) descParts.push(String(job.name));
+      if (errCount > 0) descParts.push(`⚠ ${errCount}`);
 
       let icon;
       if (status === "running" || status === "queued") {
@@ -173,17 +115,44 @@ class JobsProvider {
       }
 
       const isActive = status === "running" || status === "queued";
+      const rel = formatRelativeTime(job.submitted);
+      const tooltipLines = [
+        `Job: ${jobIdStr}`,
+        job.name ? `Target: ${job.name}` : null,
+        `Status: ${status}`,
+        rel ? `Submitted: ${rel} (${job.submitted})` : null,
+        job.finished ? `Finished: ${formatRelativeTime(job.finished)} (${job.finished})` : null,
+        errCount > 0 ? `Errors: ${errCount}` : null,
+        "Click to inspect job in Data Explorer.",
+      ].filter(Boolean);
+
       items.push(
-        new SidebarItem(label, vscode.TreeItemCollapsibleState.Collapsed, {
+        new SidebarItem(label, vscode.TreeItemCollapsibleState.None, {
           type: "job",
           job,
           jobId: job.id,
           jobName: job.name,
           errCount,
           description: descParts.join(" · "),
-          tooltip: `Job: ${job.id}\nName: ${job.name || "(unnamed)"}\nStatus: ${status}\nErrors: ${errCount}`,
+          tooltip: tooltipLines.join("\n"),
           iconPath: icon,
-          contextValue: isActive ? "tlane.job.running" : "tlane.job",
+          contextValue: isActive
+            ? "tlane.job.running"
+            : errCount > 0
+              ? "tlane.job.errored"
+              : "tlane.job",
+          command: {
+            command: "fieldgraph.openDataExplorer",
+            title: "Inspect Job",
+            arguments: [
+              {
+                target: "fg.jobs",
+                title: `Job ${label} — Explorer`,
+                panelKey: `fg.jobs::${jobIdStr}`,
+                initialSql: `SELECT * FROM fg.jobs WHERE id = ${sqlStr(jobIdStr)}`,
+              },
+            ],
+          },
         })
       );
     }

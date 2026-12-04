@@ -8,170 +8,16 @@ const {
   readTextCached,
   resolveFgBinary,
   resolveLocationArgs,
-  expandSqlShorthand,
-  parseJsonRowsOutput,
 } = require("../core/fg_cli");
 const { parseTlaneDocument } = require("../core/parser");
-const { buildPreviewWebviewHtml } = require("../core/webview_html");
 const { planCache, summarizeTablePlan } = require("../core/plan_overlay");
+const { getActiveRunContext, getOverrideState } = require("../sidebar/trun_resolver");
 
 /** @type {Map<string, vscode.WebviewPanel>} */
 const previewPanels = new Map();
 
 function clearPreviewPanels() {
   previewPanels.clear();
-}
-
-async function openTablePreviewPanel(payload) {
-  const editor = vscode.window.activeTextEditor;
-  let filePath = (payload && payload.filePath) || (editor && editor.document.uri.fsPath);
-  let target = payload && payload.target;
-  let columns = (payload && payload.columns) || [];
-
-  if (!filePath) {
-    vscode.window.showWarningMessage("Open a .tlane file to inspect a table.");
-    return;
-  }
-
-  const text = readTextCached(filePath) || (editor && editor.document.getText()) || "";
-  const parsed = parseTlaneDocument(text, filePath);
-
-  if (!target) {
-    const candidates = parsed.letList.filter((l) => l.kind === "table" || l.kind === "view");
-    if (candidates.length === 0) {
-      vscode.window.showInformationMessage("No tables or views found in this .tlane file.");
-      return;
-    }
-    const picked = await vscode.window.showQuickPick(
-      candidates.map((c) => ({ label: c.name, description: `${c.kind} (${c.tierLabel})`, item: c })),
-      { placeHolder: "Select a table or view to inspect" }
-    );
-    if (!picked) return;
-    target = picked.item.name;
-    columns = (picked.item.columns || []).map((c) => c.name);
-  } else if (columns.length === 0) {
-    const found = parsed.lets.get(target);
-    if (found && found.columns) {
-      columns = found.columns.map((c) => c.name);
-    }
-  }
-
-  const key = `${filePath}::${target}`;
-  const existing = previewPanels.get(key);
-  if (existing) {
-    existing.reveal(vscode.ViewColumn.Beside);
-    return;
-  }
-
-  const panel = vscode.window.createWebviewPanel(
-    "tlaneTablePreview",
-    target,
-    vscode.ViewColumn.Beside,
-    { enableScripts: true, retainContextWhenHidden: true }
-  );
-  previewPanels.set(key, panel);
-  panel.onDidDispose(() => previewPanels.delete(key));
-
-  panel.webview.html = buildPreviewWebviewHtml(target, columns);
-
-  const uri = vscode.Uri.file(filePath);
-  const cwd = path.dirname(filePath);
-
-  panel.webview.onDidReceiveMessage(async (msg) => {
-    if (msg.type === "copy") {
-      await vscode.env.clipboard.writeText(msg.text || "");
-      vscode.window.setStatusBarMessage(`Copied ${msg.label || "text"} to clipboard`, 2000);
-      return;
-    }
-
-    const latestText = readTextCached(filePath) || text;
-    const latestParsed = parseTlaneDocument(latestText, filePath);
-    const fgBin = resolveFgBinary(uri);
-
-    if (msg.type === "runSql") {
-      const expanded = expandSqlShorthand(msg.query, target);
-      const loc = resolveLocationArgs(uri, latestParsed.project, true);
-      const args = ["sql", expanded, ...loc.args];
-      const startMs = Date.now();
-
-      cp.execFile(
-        fgBin,
-        args,
-        {
-          cwd,
-          timeout: 30000,
-          maxBuffer: 16 * 1024 * 1024,
-          env: { ...process.env, FG_SQL_FORMAT: "json" },
-        },
-        (err, stdout, stderr) => {
-          const elapsedMs = Date.now() - startMs;
-          if (err) {
-            const lines = (stderr || stdout || err.message || "fg sql failed")
-              .split("\n")
-              .map((l) => l.trim())
-              .filter((l) => l && !/^(INFO|DEBUG|TRACE)\b/.test(l));
-            const detail = lines[0] || err.message || "fg sql failed";
-            panel.webview.postMessage({
-              type: "error",
-              message: `${detail} — click ⚡ for a 5-row scratch dry-run.`,
-            });
-            return;
-          }
-          try {
-            const data = parseJsonRowsOutput(stdout);
-            panel.webview.postMessage({
-              type: "result",
-              columns: data.columns,
-              rows: data.rows,
-              elapsedMs,
-            });
-          } catch (parseErr) {
-            panel.webview.postMessage({
-              type: "error",
-              message: `Failed to parse JSON output: ${parseErr.message}`,
-            });
-          }
-        }
-      );
-    } else if (msg.type === "dryRun") {
-      const limit = msg.limit || 5;
-      const loc = resolveLocationArgs(uri, latestParsed.project, false);
-      const args = ["preview", `${filePath}::${target}`, "--limit", String(limit), ...loc.args];
-      const startMs = Date.now();
-
-      cp.execFile(
-        fgBin,
-        args,
-        { cwd, timeout: 60000, maxBuffer: 16 * 1024 * 1024 },
-        (err, stdout, stderr) => {
-          const elapsedMs = Date.now() - startMs;
-          if (err) {
-            const lines = (stderr || stdout || err.message || "fg preview failed")
-              .split("\n")
-              .map((l) => l.trim())
-              .filter((l) => l && !/^(INFO|DEBUG|TRACE)\b/.test(l));
-            const detail = lines[0] || err.message || "fg preview failed";
-            panel.webview.postMessage({ type: "error", message: detail });
-            return;
-          }
-          try {
-            const data = parseJsonRowsOutput(stdout);
-            panel.webview.postMessage({
-              type: "result",
-              columns: data.columns,
-              rows: data.rows,
-              elapsedMs,
-            });
-          } catch (parseErr) {
-            panel.webview.postMessage({
-              type: "error",
-              message: `Failed to parse preview JSON: ${parseErr.message}`,
-            });
-          }
-        }
-      );
-    }
-  });
 }
 
 let runOutputChannel = null;
@@ -207,7 +53,11 @@ function executeFgRunTask(payload) {
     return;
   }
 
-  const loc = resolveLocationArgs(uri, null, false);
+  const override = getOverrideState();
+  const isTrun = filePath.endsWith(".trun");
+  const loc = !isTrun || (override && override.mode === "manual")
+    ? resolveLocationArgs(uri, null, false)
+    : { args: [] };
   const target = payload && payload.target;
   const spec = target ? `${filePath}::${target}` : filePath;
   const args = ["run", spec, ...loc.args];
@@ -261,6 +111,7 @@ function executeFgRunTask(payload) {
           }
           if (code === 0) {
             vscode.commands.executeCommand("tlane.refreshPlan");
+            vscode.commands.executeCommand("tlane.refreshSidebar");
             vscode.window.showInformationMessage(`Completed ${label}.`);
           } else {
             const summary = cleanFgStderr(stderrBuf) || `exited with code ${code}`;
@@ -277,11 +128,18 @@ function executeFgRunTask(payload) {
 
 async function openTableExplorerCommand(context, payload, helpers, openTableExplorer) {
   const editor = vscode.window.activeTextEditor;
+  const runCtx = getActiveRunContext(
+    (payload && payload.filePath) || (editor && editor.document.uri.fsPath) || null
+  );
   let filePath =
     (payload && payload.filePath) ||
     (editor && editor.document.languageId === LANGUAGE_ID && editor.document.uri.fsPath) ||
+    (runCtx && runCtx.trunPath) ||
     null;
   let target = payload && payload.target;
+  let initialSql = payload && payload.initialSql;
+  let title = payload && payload.title;
+  const panelKey = payload && payload.panelKey;
 
   if (!filePath) {
     const openTlane = vscode.workspace.textDocuments.find(
@@ -289,13 +147,15 @@ async function openTableExplorerCommand(context, payload, helpers, openTableExpl
     );
     if (openTlane) {
       filePath = openTlane.uri.fsPath;
-    } else if (target && vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
+    } else if (runCtx && runCtx.trunDir) {
+      filePath = path.join(runCtx.trunDir, "__store__.tlane");
+    } else if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
       filePath = path.join(vscode.workspace.workspaceFolders[0].uri.fsPath, "__store__.tlane");
     }
   }
 
   if (!filePath) {
-    vscode.window.showWarningMessage("Open a .tlane file to inspect a table.");
+    vscode.window.showWarningMessage("Open a .tlane/.trun file or workspace to open Data Explorer.");
     return;
   }
 
@@ -305,32 +165,49 @@ async function openTableExplorerCommand(context, payload, helpers, openTableExpl
     "";
   const parsed = parseTlaneDocument(text, filePath);
 
-  if (!target) {
+  if (!target && !initialSql) {
     const candidates = parsed.letList.filter((l) => l.kind === "table" || l.kind === "view");
     if (candidates.length === 0) {
-      vscode.window.showInformationMessage("No tables or views found in this .tlane file.");
-      return;
+      target = "fg.tables";
+      initialSql = "SELECT name, kind, rows, bytes FROM fg.tables";
+      title = "SQL Explorer";
+    } else {
+      const picks = [
+        { label: "$(terminal) SQL Query (fg.tables)", description: "Open full SQL Explorer", sqlMode: true },
+        ...candidates.map((c) => ({ label: c.name, description: `${c.kind} (${c.tierLabel})`, item: c })),
+      ];
+      const picked = await vscode.window.showQuickPick(picks, {
+        placeHolder: "Select a table, view, or SQL Explorer",
+      });
+      if (!picked) return;
+      if (picked.sqlMode) {
+        target = "fg.tables";
+        initialSql = "SELECT name, kind, rows, bytes FROM fg.tables";
+        title = "SQL Explorer";
+      } else {
+        target = picked.item.name;
+      }
     }
-    const picked = await vscode.window.showQuickPick(
-      candidates.map((c) => ({ label: c.name, description: `${c.kind} (${c.tierLabel})`, item: c })),
-      { placeHolder: "Select a table or view to inspect" }
-    );
-    if (!picked) return;
-    target = picked.item.name;
   }
 
-  const syncSummary = summarizeTablePlan(filePath, target);
+  const syncSummary = target && !initialSql ? summarizeTablePlan(filePath, target) : null;
   return openTableExplorer(context, {
     uri: vscode.Uri.file(filePath),
-    tableName: target,
+    tableName: target || "SQL",
     parsed,
     syncSummary,
     helpers,
+    initialSql,
+    title,
+    panelKey,
   });
 }
 
 function openDagViewCommand(context, payload, helpers, openDagView) {
   const editor = vscode.window.activeTextEditor;
+  const runCtx = getActiveRunContext(
+    (payload && payload.filePath) || (editor && editor.document.uri.fsPath) || null
+  );
   let filePath =
     (payload && payload.filePath) ||
     (editor && editor.document.languageId === LANGUAGE_ID && editor.document.uri.fsPath) ||
@@ -341,10 +218,11 @@ function openDagViewCommand(context, payload, helpers, openDagView) {
       (d) => d.languageId === LANGUAGE_ID && d.uri.scheme === "file"
     );
     if (openTlane) filePath = openTlane.uri.fsPath;
+    else if (runCtx && runCtx.trunPath) filePath = runCtx.trunPath;
   }
 
   if (!filePath) {
-    vscode.window.showWarningMessage("Open a .tlane file to view its Pipeline DAG.");
+    vscode.window.showWarningMessage("Open a .tlane or .trun file to view its Pipeline DAG.");
     return;
   }
 
@@ -367,7 +245,6 @@ function openDagViewCommand(context, payload, helpers, openDagView) {
 module.exports = {
   previewPanels,
   clearPreviewPanels,
-  openTablePreviewPanel,
   executeFgRunTask,
   openTableExplorerCommand,
   openDagViewCommand,

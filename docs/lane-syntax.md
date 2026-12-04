@@ -8,13 +8,13 @@ Fieldgraph separates pipeline **topology** (`.tlane`), **runtime/deployment** (`
 
 | Extension | Role | Allowed Top-Level Items |
 |---|---|---|
-| **`.tlane`** | Pure topology (graph structure & ops) | `import`, `from python(...) import ...`, `let`, `op`, `actor`, `fn`, `loop` |
-| **`.trun`** | Runtime & deployment manifest | `import`, `project(...)`, `vars`, `tune`, `worker`, `storage`, `run` |
+| **`.tlane`** | Pure topology (graph structure & ops) | `import`, `from python(...) import ...`, `type`, `let`, `op`, `actor`, `fn`, `loop` |
+| **`.trun`** | Runtime & deployment manifest | `import`, `type`, `project(...)`, `vars`, `tune`, `worker`, `storage`, `run` |
 | **`.tvar`** | Scalar vars, secrets & table seeds | `name = expr` (scalars, `secret(...)`, inline row lists, `from_jsonl(...)`, `from_parquet(...)`) |
 
 Using a `.trun` keyword (`project`, `vars`, `tune`, `worker`, `storage`, `run`) in `.tlane`—or a `.tlane` keyword (`from python`, `let`, `op`, `actor`, `fn`) in `.trun`—is a static check error.
 
-- **Keywords (17):** `project`, `vars`, `from`, `import`, `as`, `let`, `op`, `fn`, `return`, `loop`, `actor`, `sql`, `stream`, `tune`, `storage`, `worker`, `run`.
+- **Keywords (18):** `project`, `vars`, `from`, `import`, `as`, `let`, `op`, `fn`, `return`, `loop`, `actor`, `sql`, `stream`, `tune`, `storage`, `worker`, `run`, `type`.
 - **Opt-in persistence (assignment sigils on `let` and table columns):**
   - `=` — ephemeral (unstored, uncached; never enters `fg.tables`)
   - `~=` — cached only (per-cell/op cache, no persistent table)
@@ -246,3 +246,37 @@ run repair(chunks.emb, refresh = { nemotron_verbatim = failed_rows })
 run sample(chunks, limit = 100)
 run live(metrics, alerts, follow = true)
 ```
+
+---
+
+## 8. Schema Types, Structural Subtyping & `fg codegen`
+
+`.tlane` (and `.trun`) files can declare record schemas and union aliases with `type`, import them across files with `import ./types.tlane`, bind editable root tables directly to a record type, and use them in typed stream splits:
+
+```tlane
+type Clip {
+  id:       str
+  audio:    blob
+  text:     str
+  language: str?
+  tags:     list[str]
+  meta:     dict[str, float]?
+}
+
+type MetricRecord { id: str, stage: str, step: int, loss: float, accuracy: float }
+type CheckpointRecord { id: str, step: int, path: str }
+type TrainEvent = MetricRecord | CheckpointRecord
+
+let clips *= Clip
+let enriched *= Clip {
+  utmos $= predict_mos(enriched.audio)
+}
+let metrics *= { from sft_split[MetricRecord] }
+```
+
+- **Structural subtyping (`fg check`):** When passing a table (`clips` or `stream(clips)`) or record literal to a Python op whose parameter is annotated with a `TypedDict`, `@dataclass`, `NamedTuple`, or `Protocol`, `fg check` checks fields structurally (width subtyping: extra columns and different class names are allowed; `int` satisfies `float`; `blob` and `bytes` are interchangeable; `T` satisfies `T?`; missing required fields or incompatible types fail).
+- **Pure-Python package generation (`fg codegen`):** Generates a zero-dependency PEP 621 / PEP 561 Python package from a `.tlane` entry file and all transitive `import`ed `.tlane` files:
+  ```sh
+  fg codegen types.tlane --out ./gen/audio_types [--package audio_types] [--style dataclass|typeddict]
+  ```
+  Default `--style` is `dataclass` (preserves runtime `type(x).__name__` for typed stream splits); `--style typeddict` emits `TypedDict` classes.

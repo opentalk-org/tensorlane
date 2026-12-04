@@ -55,6 +55,13 @@ class TlaneDefinitionProvider {
     }
 
     for (const mod of allModules) {
+      const typeDef = mod.types && mod.types.get(ctx.word);
+      if (typeDef) {
+        return new vscode.Location(vscode.Uri.file(mod.filePath), typeDef.nameRange);
+      }
+    }
+
+    for (const mod of allModules) {
       const fnDef = mod.fns.find((f) => f.name === ctx.word);
       if (fnDef) {
         return new vscode.Location(vscode.Uri.file(mod.filePath), fnDef.nameRange);
@@ -93,6 +100,29 @@ class TlaneDocumentSymbolProvider {
               col.name,
               col.tier || col.typeStr || "",
               col.kind === "field" ? vscode.SymbolKind.Field : vscode.SymbolKind.Property,
+              col.fullRange,
+              col.nameRange
+            )
+        );
+      }
+      symbols.push(sym);
+    }
+
+    for (const t of (parsed.types && parsed.types.values()) || []) {
+      const sym = new vscode.DocumentSymbol(
+        t.name,
+        t.kind === "union" ? "type (union)" : "type",
+        t.kind === "union" ? vscode.SymbolKind.Enum : vscode.SymbolKind.Interface,
+        t.fullRange,
+        t.nameRange
+      );
+      if (t.columns && t.columns.length > 0) {
+        sym.children = t.columns.map(
+          (col) =>
+            new vscode.DocumentSymbol(
+              col.name,
+              col.typeStr || "",
+              vscode.SymbolKind.Field,
               col.fullRange,
               col.nameRange
             )

@@ -44,6 +44,7 @@ pub enum TokenKind {
     Storage,
     Worker,
     Run,
+    Type,
     True,
     False,
     None,
@@ -57,6 +58,7 @@ pub enum TokenKind {
     Comma,
     Semi,
     Question,
+    Pipe,
     LParen,
     RParen,
     LBrace,
@@ -96,6 +98,7 @@ const KEYWORDS: &[(&str, TokenKind)] = &[
     ("storage", TokenKind::Storage),
     ("worker", TokenKind::Worker),
     ("run", TokenKind::Run),
+    ("type", TokenKind::Type),
     ("true", TokenKind::True),
     ("false", TokenKind::False),
     ("none", TokenKind::None),
@@ -201,7 +204,6 @@ impl<'a> Lexer<'a> {
         self.bump();
         k
     }
-
     fn skip_ws_and_comments(&mut self) -> Result<(), LexError> {
         loop {
             self.eat_while(|b| b.is_ascii_whitespace());
@@ -225,7 +227,6 @@ impl<'a> Lexer<'a> {
             }
         }
     }
-
     fn lex_punct(&mut self, start: (usize, usize, usize)) -> Result<TokenKind, LexError> {
         let c = self.bump().unwrap();
         Ok(match c {
@@ -235,6 +236,7 @@ impl<'a> Lexer<'a> {
             b',' => TokenKind::Comma,
             b';' => TokenKind::Semi,
             b'?' => TokenKind::Question,
+            b'|' => TokenKind::Pipe,
             b'(' => TokenKind::LParen,
             b')' => TokenKind::RParen,
             b'{' => TokenKind::LBrace,
@@ -249,13 +251,11 @@ impl<'a> Lexer<'a> {
             _ => return Err(LexError::new(self.span_from(start), format!("unexpected '{}'", c as char))),
         })
     }
-
     fn eat_while(&mut self, pred: impl Fn(u8) -> bool) {
         while self.peek().is_some_and(&pred) {
             self.bump();
         }
     }
-
     fn lex_string(&mut self, start: (usize, usize, usize)) -> Result<String, LexError> {
         self.bump();
         let mut out = String::new();
@@ -286,7 +286,6 @@ impl<'a> Lexer<'a> {
         }
         Err(LexError::new(self.span_from(start), "unterminated string literal"))
     }
-
     fn lex_sql_template(&mut self, start: (usize, usize, usize)) -> Result<Vec<RawSqlPart>, LexError> {
         self.bump();
         let (mut parts, mut text) = (Vec::new(), String::new());
