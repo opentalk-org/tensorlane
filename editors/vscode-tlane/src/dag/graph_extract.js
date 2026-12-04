@@ -101,6 +101,15 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
 
   const pendingColEdges = [];
   const pendingViewEdges = [];
+  const actorIds = new Set();
+  for (const mod of modules) {
+    for (const l of (mod.parsed && mod.parsed.letList) || []) {
+      if (l.kind === "actor") {
+        const aid = mod.localNameMap.get(l.name) || l.name;
+        actorIds.add(aid);
+      }
+    }
+  }
   const isMultiFile = modules.length > 1;
   const fileGroups = [];
   const groupMetaMap = new Map();
@@ -213,6 +222,13 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
           planInfo, sourceMeta, grpMeta
         );
 
+        const colActorIds = new Set();
+        for (const c of computedCols) {
+          const aid = c.opName ? resolveScopeName(c.opName, mod, globalNameMap) : null;
+          if (aid && actorIds.has(aid)) colActorIds.add(aid);
+        }
+        const tableDeps = new Map([...deps.entries()].filter(([dep]) => !colActorIds.has(dep)));
+
         if (producerOp) {
           const opId = `op:${nodeId}.${producerOp}`;
           addOpNode(
@@ -220,14 +236,22 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
             { parentTable: nodeId, table: nodeId, tier, line, col },
             planInfo, sourceMeta, grpMeta
           );
-          for (const [dep, depKind] of deps.entries()) addEdge(dep, opId, { depKind });
+          for (const [dep, depKind] of tableDeps.entries()) addEdge(dep, opId, { depKind });
           addEdge(opId, nodeId, { depKind: "produces" });
         } else {
-          for (const [dep, depKind] of deps.entries()) addEdge(dep, nodeId, { depKind });
+          for (const [dep, depKind] of tableDeps.entries()) addEdge(dep, nodeId, { depKind });
         }
 
         for (const colGroup of groupComputedCols(computedCols)) {
           const first = colGroup[0];
+          const actorId = first.opName ? resolveScopeName(first.opName, mod, globalNameMap) : null;
+          if (actorId && actorIds.has(actorId)) {
+            for (const c of colGroup) {
+              addEdge(actorId, nodeId, { toPort: `inCol:${c.name}`, depKind: "produces" });
+            }
+            pendingColEdges.push({ tableId: nodeId, opId: actorId, rhs: first.rhs, mod, fnParamMap });
+            continue;
+          }
           const isTuple = colGroup.length > 1 && Boolean(first.opName);
           let opId = isTuple ? `op:${nodeId}.${first.opName}` : `op:${nodeId}.${first.name}`;
           if (nodeById.has(opId)) opId = `${opId}_L${first.line}`;
