@@ -8,8 +8,8 @@ from python("./p1_small_order_proto.py") import (
     diag_flag,
 )
 
-// Editable root table (seeded by make_orders(200), later appended +10 rows)
-let orders $= {
+// Root table schema owned by .tlane
+type Order {
     id: str
     order_ts: int
     customer_id: str
@@ -21,7 +21,10 @@ let orders $= {
     payment_method: str
     ip_risk: float
     is_new_account: bool
+}
 
+// Editable root table (seeded by make_orders(200), later appended +10 rows)
+let orders *= Order {
     norm $= normalize_order(
         orders.amount_cents,
         orders.currency,

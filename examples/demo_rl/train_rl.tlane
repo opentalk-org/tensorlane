@@ -1,19 +1,9 @@
 // SFT + online GRPO RL pipeline: preprocess/collate, typed split, RewardScorer actor & feedback loop.
 
+import ./types.tlane
 import ./data.tlane
 
 from python("./ops_train.py") import (
-  SftSample,
-  SftBatch,
-  HardPromptRecord,
-  EvalRow,
-  RunRecord,
-  MetricRecord,
-  CheckpointRecord,
-  RolloutRecord,
-  RlSample,
-  RlBatch,
-  EvalReport,
   RewardScorer,
   preprocess_sft,
   collate_sft,

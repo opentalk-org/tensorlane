@@ -9,13 +9,21 @@ from python("./pipeline2_live_follow.py") import (
   _track_positions as track_positions,
 )
 
-// Phase 0: 1->N expansion under follow = true
-let orders $= {
+type Order {
   id: str
   account: str
   side: str
   qty: int
   price_cents: int
+}
+
+type RiskLimit {
+  id: str
+  max_pos: int
+}
+
+// Phase 0: 1->N expansion under follow = true
+let orders *= Order {
   fee_cents $= compute_fees_batch(orders.qty, orders.price_cents)
 }
 
@@ -29,20 +37,11 @@ let fills $= expand_fills(
 )
 
 // Phase 1: Full live clearing DAG
-let live_orders $= {
-  id: str
-  account: str
-  side: str
-  qty: int
-  price_cents: int
+let live_orders *= Order {
   fee_cents $= compute_fees_batch(live_orders.qty, live_orders.price_cents)
 }
 
-let risk_limits $= [
-  { id: "ACC_1", max_pos: 500 },
-  { id: "ACC_2", max_pos: 300 },
-  { id: "ACC_3", max_pos: 1000 },
-]
+let risk_limits *= RiskLimit
 
 let account_positions $= track_positions(
   stream(live_orders, by = "account"),

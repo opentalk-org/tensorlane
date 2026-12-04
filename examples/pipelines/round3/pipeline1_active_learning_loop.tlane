@@ -2,20 +2,36 @@
 // Source: pipeline1_active_learning_loop.py
 
 from python("./pipeline1_active_learning_loop.py") import (
-  PolicyUpdate,
   train_policy,
   rollout_actor,
   calibrate_loss_batch,
 )
 
-let log_path = "/tmp/fg_p1_rl_events.log"
-
-let seed_data $= {
+type SeedRow {
   id: str
   x: tensor
   target: float
   domain: str
 }
+
+type PolicyUpdate {
+  id: str
+  step: int
+  weights: tensor
+  bias: float
+}
+
+type PolicyState {
+  step: int
+  weights: tensor
+  bias: float
+}
+
+type PolicyEvent = PolicyUpdate | PolicyState
+
+let log_path = "/tmp/fg_p1_rl_events.log"
+
+let seed_data *= SeedRow
 
 let (policy_raw, policy_updates, evals) = loop {
   let policy_raw $= train_policy(

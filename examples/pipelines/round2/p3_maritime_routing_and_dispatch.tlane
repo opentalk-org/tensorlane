@@ -1,6 +1,6 @@
 # Pipeline 3 (Complex, 16 ops + Actor + @fg.graph + follow=True):
 # Global Maritime Vessel Routing, Customs Clearance & Port Berth Dispatch.
-# Faithful .lane translation of p3_maritime_routing_and_dispatch.py.
+# Faithful .tlane translation of p3_maritime_routing_and_dispatch.py.
 
 from python("./p3_maritime_routing_and_dispatch.py") import (
     fetch_ais_position,
@@ -23,9 +23,9 @@ from python("./p3_maritime_routing_and_dispatch.py") import (
     make_voyage_plan_row as seed_voyage_plan,
 )
 
-# ── Stage A: Vessels & co-located voyage planning graph ───────────────────────
+# ── Root table schemas ────────────────────────────────────────────────────────
 
-let vessels $= {
+type Vessel {
     id: str
     imo: str
     lane: str
@@ -34,7 +34,19 @@ let vessels $= {
     distance_nm: float
     cruise_knots: float
     flag_state: str
+}
 
+type AisBeacon {
+    id: str
+    vessel_id: str
+    speed_kt: float
+    heading_deg: float
+    corridor_deg: float
+}
+
+# ── Stage A: Vessels & co-located voyage planning graph ───────────────────────
+
+let vessels *= Vessel {
     ais $= fetch_ais_position(vessels.id, vessels.distance_nm, vessels.cruise_knots)
     weather $= fetch_port_weather(vessels.dest_port, vessels.lane)
     sanctions $= check_sanctions_api(vessels.id, vessels.imo, vessels.flag_state)
@@ -110,13 +122,7 @@ actor port_slots = PortSlotAllocator(max_cranes_per_port = 40)
 
 # ── Stage D: Live follow=true AIS beacon stream ───────────────────────────────
 
-let beacons $= {
-    id: str
-    vessel_id: str
-    speed_kt: float
-    heading_deg: float
-    corridor_deg: float
-
+let beacons *= AisBeacon {
     enriched $= enrich_live_beacon(
         beacons.vessel_id,
         beacons.speed_kt,

@@ -60,8 +60,8 @@ from python("./p3_feature_dag_100ops.py") import (
     l06_high_risk_alerts,
 )
 
-// Editable root table (seeded by make_orders(600), later appended +20 rows)
-let orders $= {
+// Root table schema owned by .tlane
+type FeatureOrder {
     id: str
     order_ts: int
     customer_id: str
@@ -83,7 +83,11 @@ let orders $= {
     cvv_ok: bool
     bin_num: int
     tz_delta_h: int
-    hist_amts: list
+    hist_amts: list[int]
+}
+
+// Editable root table (seeded by make_orders(600), later appended +20 rows)
+let orders *= FeatureOrder {
 
     // Stage 1: 4 parallel feature branches (24 ops total in full benchmark)
     f01 $= f01_usd_amount(orders.amount_cents, orders.currency)

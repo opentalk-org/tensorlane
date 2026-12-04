@@ -1,0 +1,66 @@
+// Canonical schema types for the demo_rl speech SFT + online GRPO pipeline.
+// Generate Python dataclasses via:
+//   fg codegen types.tlane --out ./generated_types --package demo_rl_types --style dataclass
+
+type SeedQuery {
+  id:        str
+  query:     str
+  language:  str
+  max_clips: int
+}
+
+type GoldEval {
+  id:         str
+  audio:      bytes
+  reference:  str
+  speaker_id: str
+  domain:     str
+}
+
+type RlPrompt {
+  id:                str
+  prompt:            str
+  expected_keywords: list[str]
+  difficulty:        float
+}
+
+type QcSummary {
+  total_clips: int
+  mean_snr_db: float
+  mean_cer:    float
+}
+
+type RunRecord {
+  id:           str
+  stage:        str
+  lr:           float
+  steps:        int
+  num_examples: int
+}
+
+type MetricRecord {
+  id:          str
+  stage:       str
+  step:        int
+  loss:        float
+  accuracy:    float
+  mean_reward: float
+}
+
+type CheckpointRecord {
+  id:       str
+  stage:    str
+  step:     int
+  weights:  list[float]
+  val_loss: float
+}
+
+type EvalReport {
+  step:       int
+  win_rate:   float
+  avg_reward: float
+  wer:        float
+}
+
+type TrainEvent = RunRecord | MetricRecord | CheckpointRecord
+type GrpoEvent  = CheckpointRecord | MetricRecord

@@ -1,5 +1,5 @@
 # Pipeline 2 (Complex, 15 ops): Satellite Earth Observation Parcel Imagery & Crop Health.
-# Faithful .lane translation of pipeline2_earth_obs.py (v2 yield model, steady-state healthy ops).
+# Faithful .tlane translation of pipeline2_earth_obs.py (v2 yield model, steady-state healthy ops).
 
 from python("./pipeline2_earth_obs.py") import (
     _validate_tile_header as validate_tile_header,
@@ -21,9 +21,9 @@ from python("./pipeline2_earth_obs.py") import (
     _compute_portfolio_kpi as compute_portfolio_kpi,
 )
 
-# ── Root editable table (10 computed columns) ─────────────────────────────────
+# ── Root table schema & binding (10 computed columns) ─────────────────────────
 
-let parcels $= {
+type EarthObsParcel {
     id: str
     region: str
     crop_type: str
@@ -32,7 +32,9 @@ let parcels $= {
     tile_mb: float
     tile_path: bytes
     preview_bytes: bytes
+}
 
+let parcels *= EarthObsParcel {
     header $= validate_tile_header(parcels.tile_path, parcels.tile_tier)
     calibrated $= radiometric_calibrate(parcels.tile_path, parcels.header, parcels.tile_mb)
     rad $= compute_cloud_mask(parcels.preview_bytes, parcels.calibrated)

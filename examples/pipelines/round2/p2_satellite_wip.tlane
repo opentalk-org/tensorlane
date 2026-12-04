@@ -1,5 +1,5 @@
 # Pipeline 2: Satellite Imagery & Geospatial Crop-Health / Flood Assessment WIP Pipeline.
-# Faithful .lane translation of p2_satellite_wip.py (15 ops + 1 stored SQL view + diagnostic op).
+# Faithful .tlane translation of p2_satellite_wip.py (15 ops + 1 stored SQL view + diagnostic op).
 
 from python("./p2_satellite_wip.py") import (
     fetch_weather_context,
@@ -21,9 +21,9 @@ from python("./p2_satellite_wip.py") import (
     basin_report,
 )
 
-# ── Root editable table (8 computed columns) ──────────────────────────────────
+# ── Root table schema & binding (8 computed columns) ──────────────────────────
 
-let tiles $= {
+type SatelliteTile {
     id: str
     region: str
     crop_type: str
@@ -34,7 +34,9 @@ let tiles $= {
     payload_bytes: int
     raster: bytes
     poison_mode: str
+}
 
+let tiles *= SatelliteTile {
     weather $= fetch_weather_context(tiles.id, tiles.lat, tiles.lon, tiles.captured_day)
     spectral $= compute_ndvi_batch(tiles.raster)
     cal_ndvi $= calibrate_reflectance(tiles.id, tiles.spectral, tiles.poison_mode, "retries")

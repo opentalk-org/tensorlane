@@ -20,8 +20,8 @@ op vectorizer = HashingVectorizerOp(
     init_log = "./vectorizer_init.log",
 )
 
-// 2,000 ML text + numeric training examples (seeded by make_samples(2000), mutated via append/update/delete)
-let samples $= {
+// Root table schema owned by .tlane
+type Sample {
     id: str
     raw_text: str
     num_a: float
@@ -29,6 +29,10 @@ let samples $= {
     category: str
     label: str
     split_bucket: int
+}
+
+// 2,000 ML text + numeric training examples (seeded by make_samples(2000), mutated via append/update/delete)
+let samples *= Sample {
 
     clean_text $= clean_text(samples.raw_text)
     num_feat $= impute_and_clip(samples.num_a, samples.num_b)

@@ -4,16 +4,11 @@
 // FOR VERSION AS OF time-travel, and subprocess reopen) occur outside static .tlane.
 
 from python("./pipeline2_checkpoint_blobs_gc.py") import (
-  EpochMetric,
-  ModelCheckpoint,
   train_stream,
   verify_checkpoint_op,
 )
 
-let work_dir = "/tmp/fg_p2_ckpt_work"
-let log_path = "/tmp/fg_p2_ckpt_events.log"
-
-let train_data $= {
+type TrainSample {
   id: str
   idx: int
   feat: tensor
@@ -23,6 +18,35 @@ let train_data $= {
   meta_dir: blob
   tag: str
 }
+
+type EpochMetric {
+  id: str
+  epoch: int
+  loss: float
+  checksum: str
+}
+
+type ModelCheckpoint {
+  id: str
+  epoch: int
+  weights_2d: tensor
+  manifest: blob
+  artifact_dir: blob
+  extra_grad: tensor?
+}
+
+type ResumeState {
+  epoch: int
+  weights_2d: tensor
+  extra_grad: tensor?
+}
+
+type TrainEvent = EpochMetric | ModelCheckpoint | ResumeState
+
+let work_dir = "/tmp/fg_p2_ckpt_work"
+let log_path = "/tmp/fg_p2_ckpt_events.log"
+
+let train_data *= TrainSample
 
 let train_stream_out $= train_stream(
   stream(train_data),

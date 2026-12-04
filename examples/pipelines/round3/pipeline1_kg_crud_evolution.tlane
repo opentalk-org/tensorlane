@@ -11,7 +11,7 @@ from python("./pipeline1_kg_crud_evolution.py") import (
   build_kg_edges,
 )
 
-let docs $= {
+type RawDoc {
   id: str
   tenant: str
   category: str
@@ -20,6 +20,9 @@ let docs $= {
   tags: json
   meta: json
   extra_note: str
+}
+
+let docs *= RawDoc {
   norm $= normalize_doc(docs.id, docs.body, docs.meta)
   fingerprint $= compute_fingerprint(docs.id, docs.norm, docs.score, docs.tags)
 }

@@ -1,5 +1,5 @@
 # Pipeline 1: 107-op Clinical Genomics Variant Annotation & Cohort Stratification DAG.
-# Faithful .lane translation of p1_genomics_100op.py (all 107 distinct ops + 1 join view).
+# Faithful .tlane translation of p1_genomics_100op.py (all 107 distinct ops + 1 join view).
 
 from python("./p1_genomics_100op.py") import (
     # Stage 1: QC & sequence features (12 ops + 1 filter op)
@@ -119,9 +119,9 @@ from python("./p1_genomics_100op.py") import (
     cohort_summary,
 )
 
-# ── Root editable tables ──────────────────────────────────────────────────────
+# ── Root table schemas & bindings ─────────────────────────────────────────────
 
-let patients $= {
+type Patient {
     id: str
     age: int
     sex: str
@@ -132,8 +132,7 @@ let patients $= {
     med_count: int
 }
 
-# Stage 1: Variant QC & Sequence Feature Extraction (12 ops)
-let variants $= {
+type VariantInput {
     id: str
     patient_id: str
     chrom: str
@@ -151,7 +150,12 @@ let variants $= {
     exon_dist: int
     aa_ref: str
     aa_alt: str
+}
 
+let patients *= Patient
+
+# Stage 1: Variant QC & Sequence Feature Extraction (12 ops)
+let variants *= VariantInput {
     gc_content $= gc_content(variants.flank_seq)
     kmer_entropy $= kmer_entropy(variants.flank_seq)
     allele_balance $= allele_balance(variants.depth, variants.alt_reads)

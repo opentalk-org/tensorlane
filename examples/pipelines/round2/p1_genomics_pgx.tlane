@@ -1,5 +1,5 @@
 # Pipeline 1: Clinical Genomics Variant Annotation & Cohort Pharmacogenomics (PGx).
-# Faithful .lane translation of p1_genomics_pgx.py (post-evolution steady state).
+# Faithful .tlane translation of p1_genomics_pgx.py (post-evolution steady state).
 
 from python("./p1_genomics_pgx.py") import (
     parse_hgvs_batch as parse_hgvs,
@@ -21,9 +21,9 @@ from python("./p1_genomics_pgx.py") import (
 op consequence_score = ConsequenceScorer(splice_weight = 0.92, lof_weight = 0.98)
 op pathogenicity_model = PathogenicityScorer(version_bias = 0.05)
 
-# ── Root editable tables ──────────────────────────────────────────────────────
+# ── Root table schemas & bindings ─────────────────────────────────────────────
 
-let variants $= {
+type VariantCall {
     id: str
     chrom: str
     pos: int
@@ -37,7 +37,27 @@ let variants $= {
     af: float
     consequence_raw: str
     cohort_id: str
+}
 
+type GenePanelEntry {
+    id: str
+    gene: str
+    pathway: str
+    pli_score: float
+    haploinsufficient: bool
+    panel_tier: int
+}
+
+type DrugRule {
+    id: str
+    gene: str
+    consequence_class: str
+    drug_name: str
+    dose_factor: float
+    clinical_note: str
+}
+
+let variants *= VariantCall {
     parsed $= parse_hgvs(variants.chrom, variants.pos, variants.ref, variants.alt)
     qc $= qc_metrics(variants.depth, variants.alt_reads, variants.qual, variants.mq)
     cons $= consequence_score(variants.consequence_raw, variants.parsed.is_snv)
@@ -47,14 +67,7 @@ let variants $= {
     composite_priority $= composite_priority(variants.pathogenicity.score, variants.af_rarity)
 }
 
-let gene_panel $= {
-    id: str
-    gene: str
-    pathway: str
-    pli_score: float
-    haploinsufficient: bool
-    panel_tier: int
-
+let gene_panel *= GenePanelEntry {
     risk_weight $= gene_baseline_risk(
         gene_panel.pli_score,
         gene_panel.haploinsufficient,
@@ -62,14 +75,7 @@ let gene_panel $= {
     )
 }
 
-let drug_rules $= {
-    id: str
-    gene: str
-    consequence_class: str
-    drug_name: str
-    dose_factor: float
-    clinical_note: str
-
+let drug_rules *= DrugRule {
     severity $= drug_severity(drug_rules.dose_factor, drug_rules.consequence_class)
 }
 

@@ -11,11 +11,14 @@ from python("./pipeline3_multiprocess_ops.py") import (
   total_fleet_weight,
 )
 
-let shipments $= {
+type Shipment {
   id: str
   weight_kg: float
   distance_km: float
   manifest: blob
+}
+
+let shipments *= Shipment {
   risk_score $= compute_risk(shipments.weight_kg, shipments.distance_km)
   manifest_summary $= summarize_manifest(shipments.manifest)
   priority_tier $= assign_tier(shipments.risk_score)

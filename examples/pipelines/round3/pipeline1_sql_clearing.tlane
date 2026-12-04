@@ -6,37 +6,41 @@ from python("./pipeline1_sql_clearing.py") import (
   expand_ledger_legs,
 )
 
-let accounts $= [
-  { id: "ACC_A", tier: "INST", credit_limit: 200000 },
-  { id: "ACC_B", tier: "INST", credit_limit: 150000 },
-  { id: "ACC_C", tier: "RETAIL", credit_limit: 50000 },
-  { id: "ACC_D", tier: "VIP", credit_limit: 500000 },
-  { id: "CLEARING_HOUSE", tier: "HOUSE", credit_limit: 10000000 },
-]
+type Account {
+  id: str
+  tier: str
+  credit_limit: int
+}
 
-let fx_rates $= [
-  { id: "USD", usd_rate_bps: 10000 },
-  { id: "EUR", usd_rate_bps: 11000 },
-  { id: "GBP", usd_rate_bps: 12500 },
-  { id: "JPY", usd_rate_bps: 67 },
-]
+type FxRate {
+  id: str
+  usd_rate_bps: int
+}
 
-let trades $= {
+type Adjustment {
+  id: str
+  account_id: str
+  currency: str
+  signed_cents: int
+}
+
+type Trade {
   id: str
   buyer_id: str
   seller_id: str
   notional_cents: int
   currency: str
   fee_tier: str
+}
+
+let accounts *= Account
+let fx_rates *= FxRate
+
+let trades *= Trade {
   risk_info $= risk_classify(trades.notional_cents, trades.currency, trades.fee_tier)
 }
 
-let adjustments $= [
-  { id: "ADJ1", account_id: "ACC_A", currency: "USD", signed_cents: 5000 },
-  { id: "ADJ2", account_id: "CLEARING_HOUSE", currency: "USD", signed_cents: -5000 },
-  { id: "ADJ3", account_id: "ACC_C", currency: "EUR", signed_cents: -10000 },
-  { id: "ADJ4", account_id: "CLEARING_HOUSE", currency: "EUR", signed_cents: 10000 },
-]
+let adjustments *= Adjustment
 
 let ledger_legs $= expand_ledger_legs(
   trades.id,

@@ -15,13 +15,16 @@ from python("./p2_incident_actors_workflow.py") import (
     IncidentStateMachine,
 )
 
-// Editable root table (seeded by make_alerts(0, 2000), later appended +200)
-let alerts $= {
+// Root table schema owned by .tlane
+type Alert {
     id: str
     host: str
     ts: int
     raw_payload: str
 }
+
+// Editable root table (seeded by make_alerts(0, 2000), later appended +200)
+let alerts *= Alert
 
 // 1->1 row-producing stages
 let parsed_alerts $= {

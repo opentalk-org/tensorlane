@@ -17,14 +17,17 @@ from python("./p1_rag_doc_ingestion.py") import (
     shingle_signature,
 )
 
-// Raw variable-size documents with blob paths and headers (seeded by generate_docs(260), +20 appended)
-let docs $= {
+// Root table schema owned by .tlane
+type Document {
     id: str
     title: str
     file_path: Path
     header: bytes
     size_bytes: int
+}
 
+// Raw variable-size documents with blob paths and headers (seeded by generate_docs(260), +20 appended)
+let docs *= Document {
     mime $= mime_detect(docs.file_path, docs.header)
     doc_type $= doc_type_classify(docs.mime, docs.size_bytes, docs.title)
     text $= extract_text(docs.file_path, docs.mime)

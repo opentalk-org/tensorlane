@@ -16,8 +16,8 @@ from python("./p1_quant_signal_research.py") import (
     diag_tail_flag,
 )
 
-// Reference ticker metadata (seeded by make_meta_rows())
-let meta $= {
+// Root table schemas owned by .tlane
+type TickerMeta {
     id: str
     ticker: str
     sector: str
@@ -26,8 +26,7 @@ let meta $= {
     fee_bps: float
 }
 
-// 10,000 market bars across 20 tickers (seeded by make_bar_rows(10000), later appended +500)
-let bars $= {
+type MarketBar {
     id: str
     ticker: str
     bar_idx: int
@@ -37,7 +36,13 @@ let bars $= {
     close_px: float
     volume: float
     bid_ask_bps: float
+}
 
+// Reference ticker metadata (seeded by make_meta_rows())
+let meta *= TickerMeta
+
+// 10,000 market bars across 20 tickers (seeded by make_bar_rows(10000), later appended +500)
+let bars *= MarketBar {
     ret $= calc_return(bars.open_px, bars.close_px)
     log_vol $= calc_log_vol(bars.high_px, bars.low_px, bars.volume)
     spread_cost $= calc_spread_cost(bars.bid_ask_bps, bars.volume)

@@ -1,6 +1,7 @@
 // Runtime manifest for Pipeline 1: Double-Entry Clearing & Multi-Layer SQL Reconciliation Engine
 
 import ./pipeline1_sql_clearing.tlane
+vars ./pipeline1_sql_clearing.tvar
 
 run wave1_all(
   trades.risk_info,

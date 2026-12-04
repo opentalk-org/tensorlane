@@ -333,6 +333,11 @@ async function extractPipelineGraph(parsed, rawText, planState, opts = {}) {
       const refCol = m[2];
       if (!refNodeId) continue;
       const refNode = nodeById.get(refNodeId);
+      if (refNode && (refNode.kind === "table" || refNode.kind === "editable" || refNode.kind === "view") && !(refNode.columns || []).some((c) => c.name === refCol)) {
+        const cols = refNode.columns || (refNode.columns = []);
+        const idx = cols.findIndex((c) => c.isComputed);
+        cols.splice(idx === -1 ? cols.length : idx, 0, { name: refCol, kind: "field", isComputed: false, tier: null, typeStr: null, line: refNode.line, col: refNode.col });
+      }
       const hasCol = Boolean(refNode && (refNode.columns || []).some((c) => c.name === refCol));
       addEdge(refNodeId, opId, {
         fromPort: hasCol ? `outCol:${refCol}` : null,

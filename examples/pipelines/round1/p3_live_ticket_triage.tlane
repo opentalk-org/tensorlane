@@ -17,12 +17,16 @@ from python("./p3_live_ticket_triage.py") import (
     audit_reclassification,
 )
 
-// Live editable support ticket stream (seeded with 30 tickets, mutated via append/update/delete)
-let tickets $= {
+// Root table schema owned by .tlane
+type Ticket {
     id: str
     subject: str
     body: str
     customer_tier: str
+}
+
+// Live editable support ticket stream (seeded with 30 tickets, mutated via append/update/delete)
+let tickets *= Ticket {
 
     norm $= ingest_normalize(tickets.subject, tickets.body, tickets.customer_tier)
     clean_text $= scrub_pii(tickets.norm)

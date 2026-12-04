@@ -2,15 +2,59 @@
 // Source: pipeline1_adtech_graph_composition.py
 
 from python("./pipeline1_adtech_graph_composition.py") import (
-  ImpressionMetric,
-  ConversionMetric,
-  FraudAlert,
   normalize_bid,
   score_fraud,
   enrich_event_record,
   attribute_campaign,
   triage_alert,
 )
+
+type AdEvent {
+  id: str
+  campaign_id: str
+  region: str
+  event_type: str
+  bid_cents: int
+  currency: str
+  click_ms: int
+  ip_bucket: str
+  revenue_usd: float
+}
+
+type ImpressionMetric {
+  id: str
+  campaign_id: str
+  region: str
+  impressions: int
+  total_spend: float
+}
+
+type ConversionMetric {
+  id: str
+  campaign_id: str
+  region: str
+  conversions: int
+  revenue: float
+}
+
+type FraudAlert {
+  id: str
+  campaign_id: str
+  region: str
+  severity: str
+  max_risk: float
+}
+
+type AttributionState {
+  impressions: int
+  spend: float
+  conversions: int
+  revenue: float
+  max_risk: float
+  seen: int
+}
+
+type AttributionEvent = ImpressionMetric | ConversionMetric | FraudAlert | AttributionState
 
 fn regional_pipeline(events_tbl) {
   let staged $= {
@@ -50,29 +94,8 @@ fn regional_pipeline(events_tbl) {
   return (staged, impressions, conversions, alerts, triage, raw_stream)
 }
 
-let us_events $= {
-  id: str
-  campaign_id: str
-  region: str
-  event_type: str
-  bid_cents: int
-  currency: str
-  click_ms: int
-  ip_bucket: str
-  revenue_usd: float
-}
-
-let eu_events $= {
-  id: str
-  campaign_id: str
-  region: str
-  event_type: str
-  bid_cents: int
-  currency: str
-  click_ms: int
-  ip_bucket: str
-  revenue_usd: float
-}
+let us_events *= AdEvent
+let eu_events *= AdEvent
 
 let (us_staged, us_impressions, us_conversions, us_alerts, us_triage, us_raw_stream) =
   regional_pipeline(us_events)

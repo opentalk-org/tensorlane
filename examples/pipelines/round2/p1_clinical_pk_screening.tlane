@@ -1,5 +1,5 @@
 # Pipeline 1 (Small, 3 ops): Clinical Trial Pharmacokinetic (PK) Dose Screening.
-# Faithful .lane translation of p1_clinical_pk_screening.py (steady-state fixed v2 op).
+# Faithful .tlane translation of p1_clinical_pk_screening.py (steady-state fixed v2 op).
 
 from python("./p1_clinical_pk_screening.py") import (
     normalize_assay,
@@ -7,8 +7,7 @@ from python("./p1_clinical_pk_screening.py") import (
     flag_toxicity_risk,
 )
 
-# Editable root table (seeded with 60 draws by make_lab_rows(60) in Python)
-let lab_draws $= {
+type LabDraw {
     id: str
     patient_id: str
     arm: str
@@ -17,7 +16,10 @@ let lab_draws $= {
     serum_conc: float
     hours_post_dose: float
     units: str
+}
 
+# Editable root table (seeded with 60 draws by make_lab_rows(60) in Python)
+let lab_draws *= LabDraw {
     norm $= normalize_assay(
         lab_draws.dose_mg,
         lab_draws.weight_kg,

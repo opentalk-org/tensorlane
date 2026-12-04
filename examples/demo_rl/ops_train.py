@@ -6,10 +6,22 @@ import hashlib
 import io
 import math
 import struct
+import sys
 import wave
 from collections.abc import Iterator
-from dataclasses import dataclass
+from pathlib import Path
 from typing import TypedDict
+
+_GEN_ROOT = str(Path(__file__).resolve().parent / "generated_types")
+if _GEN_ROOT not in sys.path:
+    sys.path.insert(0, _GEN_ROOT)
+
+from demo_rl_types import (
+    CheckpointRecord,
+    EvalReport,
+    MetricRecord,
+    RunRecord,
+)
 
 _TARGET_WEIGHTS: tuple[float, float, float, float] = (0.88, 0.76, 0.68, 0.60)
 
@@ -44,34 +56,6 @@ class EvalRow(TypedDict):
     domain: str
 
 
-@dataclass
-class RunRecord:
-    id: str
-    stage: str
-    lr: float
-    steps: int
-    num_examples: int
-
-
-@dataclass
-class MetricRecord:
-    id: str
-    stage: str
-    step: int
-    loss: float
-    accuracy: float
-    mean_reward: float
-
-
-@dataclass
-class CheckpointRecord:
-    id: str
-    stage: str
-    step: int
-    weights: list[float]
-    val_loss: float
-
-
 class RolloutRecord(TypedDict):
     id: str
     prompt_id: str
@@ -97,14 +81,6 @@ class RlBatch(TypedDict):
     mean_reward: float
     features: list[float]
     token_lens: list[int]
-
-
-@dataclass(frozen=True)
-class EvalReport:
-    step: int
-    win_rate: float
-    avg_reward: float
-    wer: float
 
 
 def _hash_u32(key: str) -> int:

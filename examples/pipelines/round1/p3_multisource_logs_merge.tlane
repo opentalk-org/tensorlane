@@ -17,14 +17,33 @@ from python("./p3_multisource_logs_merge.py") import (
     security_posture_value,
 )
 
-// Source 1: Web access logs (1,500 wide rows, ~3-5 KB payload)
-let web_logs $= {
+// Root table schemas & union alias owned by .tlane
+type WebLog {
     id: str
     ts: int
     raw_line: str
     headers: json
     body_blob: str
+}
 
+type AuthLog {
+    id: str
+    ts: int
+    raw_token: str
+    context: json
+}
+
+type DbLog {
+    id: str
+    ts: int
+    raw_audit: str
+    query_plan: str
+}
+
+type LogRecord = WebLog | AuthLog | DbLog
+
+// Source 1: Web access logs (1,500 wide rows, ~3-5 KB payload)
+let web_logs *= WebLog {
     parsed $= parse_web_log(web_logs.raw_line, web_logs.headers, web_logs.body_blob)
     ip_intel $= enrich_web_ip(web_logs.parsed)
     scored $= score_web_risk(web_logs.parsed, web_logs.ip_intel)
@@ -35,12 +54,7 @@ let web_events $= {
 }
 
 // Source 2: Auth token logs (1,000 wide rows, later 5 updated & 5 deleted)
-let auth_logs $= {
-    id: str
-    ts: int
-    raw_token: str
-    context: json
-
+let auth_logs *= AuthLog {
     parsed $= parse_auth_log(auth_logs.raw_token, auth_logs.context)
     ip_intel $= enrich_auth_ip(auth_logs.parsed)
     scored $= score_auth_risk(auth_logs.parsed, auth_logs.ip_intel)
@@ -51,11 +65,7 @@ let auth_events $= {
 }
 
 // Source 3: DB audit logs (800 wide rows, later +150 appended)
-let db_logs $= {
-    id: str
-    ts: int
-    raw_audit: str
-    query_plan: str
+let db_logs *= DbLog {
 
     parsed $= parse_db_log(db_logs.raw_audit, db_logs.query_plan)
     scored $= score_db_risk(db_logs.parsed)

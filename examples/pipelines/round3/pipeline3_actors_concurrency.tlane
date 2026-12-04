@@ -11,6 +11,11 @@ from python("./pipeline3_actors_concurrency.py") import (
   slow_risk_v2,
 )
 
+type JobInput {
+  id: str
+  x: int
+}
+
 // Stateful actors (Tests 1-6)
 actor order_book = OrderBookActor(initial_cash = 10000000)
 actor risk_actor = ResumableRiskActor()
@@ -19,38 +24,26 @@ actor poly_actor = OrderBookActor()
 actor timed_actor = TimedOrderBookActor()
 
 // Concurrent job tables (Test 7)
-let jobs_a $= {
-  id: str
-  x: int
+let jobs_a *= JobInput {
   y $= slow_risk_v1(jobs_a.x)
 }
 
-let jobs_b $= {
-  id: str
-  x: int
+let jobs_b *= JobInput {
   y $= slow_risk_v1(jobs_b.x)
 }
 
-let jobs_c $= {
-  id: str
-  x: int
+let jobs_c *= JobInput {
   score $= slow_risk_v1(jobs_c.x)
 }
 
-let jobs_d1 $= {
-  id: str
-  x: int
+let jobs_d1 *= JobInput {
   y $= slow_risk_v1(jobs_d1.x)
 }
 
-let jobs_d2 $= {
-  id: str
-  x: int
+let jobs_d2 *= JobInput {
   y $= slow_risk_v1(jobs_d2.x)
 }
 
-let jobs_e $= {
-  id: str
-  x: int
+let jobs_e *= JobInput {
   y $= slow_risk_v1(jobs_e.x)
 }

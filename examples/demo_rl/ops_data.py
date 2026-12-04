@@ -7,10 +7,17 @@ import io
 import math
 import re
 import struct
+import sys
 import wave
 from collections.abc import Iterator
-from dataclasses import dataclass
+from pathlib import Path
 from typing import TypedDict
+
+_GEN_ROOT = str(Path(__file__).resolve().parent / "generated_types")
+if _GEN_ROOT not in sys.path:
+    sys.path.insert(0, _GEN_ROOT)
+
+from demo_rl_types import QcSummary
 
 SAMPLE_RATE = 16_000
 
@@ -57,13 +64,6 @@ class CuratedClipRecord(TypedDict):
     clean_text: str
     cer: float
     embedding: list[float]
-
-
-@dataclass(frozen=True)
-class QcSummary:
-    total_clips: int
-    mean_snr_db: float
-    mean_cer: float
 
 
 def _digest_int(text: str) -> int:

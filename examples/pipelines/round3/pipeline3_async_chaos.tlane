@@ -8,10 +8,13 @@ from python("./pipeline3_async_chaos.py") import (
   expand_findings,
 )
 
-let docs $= {
+type AsyncDoc {
   id: str
   category: str
   text: str
+}
+
+let docs *= AsyncDoc {
   enriched $= enrich_doc(docs.id, docs.category, docs.text)
 }
 

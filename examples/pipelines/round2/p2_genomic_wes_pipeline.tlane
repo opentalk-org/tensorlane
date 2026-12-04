@@ -1,5 +1,5 @@
 # Pipeline 2 (Complex, 15 ops + 3 SQL views): Genomic Variant Calling & Clinical Annotation.
-# Faithful .lane translation of p2_genomic_wes_pipeline.py (fixed v2 scorer + refactored AF op).
+# Faithful .tlane translation of p2_genomic_wes_pipeline.py (fixed v2 scorer + refactored AF op).
 
 from python("./p2_genomic_wes_pipeline.py") import (
     decompress_qc,
@@ -29,21 +29,17 @@ op score_pathogenicity = PathogenicityScorerV2(
     },
 )
 
-# ── Root editable tables ──────────────────────────────────────────────────────
+# ── Root table schemas & bindings ─────────────────────────────────────────────
 
-let samples $= {
+type WesSample {
     id: str
     patient_code: str
     panel: str
     raw_reads_blob: bytes
     seq_meta: json
-
-    qc $= decompress_qc(samples.raw_reads_blob, samples.seq_meta)
-    trimmed_blob $= trim_adapters(samples.raw_reads_blob, samples.qc)
-    alignment $= align_reads(samples.trimmed_blob, samples.qc, samples.seq_meta)
 }
 
-let gene_panel $= {
+type GenePanelRule {
     id: str
     gene: str
     chrom: str
@@ -51,6 +47,14 @@ let gene_panel $= {
     inheritance: str
     pathogenic_cutoff: float
 }
+
+let samples *= WesSample {
+    qc $= decompress_qc(samples.raw_reads_blob, samples.seq_meta)
+    trimmed_blob $= trim_adapters(samples.raw_reads_blob, samples.qc)
+    alignment $= align_reads(samples.trimmed_blob, samples.qc, samples.seq_meta)
+}
+
+let gene_panel *= GenePanelRule
 
 # ── 1->N variant calling & structural variants ────────────────────────────────
 

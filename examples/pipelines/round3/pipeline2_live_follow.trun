@@ -1,6 +1,7 @@
 // Runtime manifest for Pipeline 2: Live follow=true Streaming Clearing & Real-Time Risk Engine
 
 import ./pipeline2_live_follow.tlane
+vars ./pipeline2_live_follow.tvar
 
 tune compute_fees_batch(batch = Batch(max_items = 4, wait = 10ms))
 

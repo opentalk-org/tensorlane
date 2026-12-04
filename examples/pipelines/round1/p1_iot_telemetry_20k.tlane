@@ -15,8 +15,8 @@ from python("./p1_iot_telemetry_20k.py") import (
     zone_risk_report,
 )
 
-// Editable root table (seeded by make_devices(40))
-let devices $= {
+// Root table schemas owned by .tlane
+type Device {
     id: str
     device_id: str
     zone: str
@@ -25,8 +25,7 @@ let devices $= {
     vib_scale: float
 }
 
-// Editable root table (seeded by make_readings(0, 20000, 40), later appended +2,000 rows)
-let readings $= {
+type SensorReading {
     id: str
     device_id: str
     ts: int
@@ -35,7 +34,13 @@ let readings $= {
     voltage: float
     packet_hex: str
     diag: json
+}
 
+// Editable root table (seeded by make_devices(40))
+let devices *= Device
+
+// Editable root table (seeded by make_readings(0, 20000, 40), later appended +2,000 rows)
+let readings *= SensorReading {
     decoded $= decode_packet(readings.packet_hex, readings.id, "./transient_markers")
     cal_temp $= calibrate_temp(readings.raw_temp, readings.voltage, readings.decoded)
     cal_vib $= calibrate_vib(readings.raw_vib, readings.voltage, readings.decoded)

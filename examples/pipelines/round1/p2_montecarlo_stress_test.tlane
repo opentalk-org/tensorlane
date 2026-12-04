@@ -16,8 +16,8 @@ from python("./p2_montecarlo_stress_test.py") import (
     portfolio_book_summary,
 )
 
-// 80 portfolios with variable scenario fanout 10..300 (seeded by make_portfolios())
-let portfolios $= {
+// Root table schema owned by .tlane
+type Portfolio {
     id: str
     name: str
     strategy: str
@@ -26,6 +26,10 @@ let portfolios $= {
     horizon_len: int
     leverage: float
     divisor: float
+}
+
+// 80 portfolios with variable scenario fanout 10..300 (seeded by make_portfolios())
+let portfolios *= Portfolio {
 
     gross_exposure $= validate_portfolio(portfolios.notional, portfolios.leverage)
     curve_bps $= fetch_pricing_curve(portfolios.id, portfolios.strategy, "./sim_state")

@@ -12,12 +12,24 @@ from python("./pipeline2_multimodal_blobs.py") import (
   read_zip,
 )
 
-let media $= {
+type MediaAsset {
   id: str
   kind: str
   asset: blob?
   bundle: blob?
   aux: blob?
+}
+
+type ZipItem {
+  id: str
+}
+
+type CanaryBlob {
+  id: str
+  f: blob
+}
+
+let media *= MediaAsset {
   rinfo $= inspect_range_read(media.asset)
   passed $= passthrough_nested(media.asset)
   binfo $= inspect_dir_blob(media.bundle)
@@ -27,13 +39,9 @@ let media_chunks $= {
   from[key = "chunk_id"] slice_media(media.id, media.asset)
 }
 
-let zip_test $= {
-  id: str
+let zip_test *= ZipItem {
   zp $= pack_zip(zip_test.id)
   txt $= read_zip(zip_test.zp)
 }
 
-let canary $= {
-  id: str
-  f: blob
-}
+let canary *= CanaryBlob

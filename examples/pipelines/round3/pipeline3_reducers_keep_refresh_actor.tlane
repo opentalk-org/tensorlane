@@ -17,26 +17,41 @@ from python("./pipeline3_reducers_keep_refresh_actor.py") import (
   BanditActor,
 )
 
-let log_path = "/tmp/fg_p3_red_events.log"
-let actor_log_path = "/tmp/fg_p3_red_actor.log"
-
-// Part 3A & 3D: Multi-stage Value reducers + feature normalization
-let calib_split $= {
+type FeatureRow {
   id: str
   grp: str
   x: float
   vec: tensor
 }
 
+type DocItem {
+  id: str
+  val: int
+  even: bool
+}
+
+type SampleItem {
+  id: str
+  x: float
+}
+
+type SensorReading {
+  id: str
+  x: float
+  corrupt: bool
+}
+
+let log_path = "/tmp/fg_p3_red_events.log"
+let actor_log_path = "/tmp/fg_p3_red_actor.log"
+
+// Part 3A & 3D: Multi-stage Value reducers + feature normalization
+let calib_split *= FeatureRow
+
 let stats_val $= compute_stats(stream(calib_split.x), log_path)
 let calib_val $= calibrate_params(stats_val.mean, stats_val.std, stats_val.n, 0.1, log_path)
 op scorer = CalibratedScorer(calib = calib_val, log_path = log_path)
 
-let raw_features $= {
-  id: str
-  grp: str
-  x: float
-  vec: tensor
+let raw_features *= FeatureRow {
   norm $= normalize_v1(raw_features.x, raw_features.vec, calib_val, stats_val.mean, log_path)
 }
 
@@ -46,11 +61,7 @@ let slice_a = sql`
   WHERE grp = 'A'
 `
 
-let docs $= {
-  id: str
-  val: int
-  even: bool
-}
+let docs *= DocItem
 
 let chunks $= expand_v1(docs.id, docs.val, log_path)
 
@@ -61,18 +72,13 @@ let slice_even = sql`
 `
 
 // Part 3B: limit= sampling isolation
-let sampled_tbl $= {
-  id: str
-  x: float
+let sampled_tbl *= SampleItem {
   feat $= feat_op(sampled_tbl.x, log_path)
   down $= downstream_op(sampled_tbl.feat, log_path)
 }
 
 // Part 3C: Partial row failures & downstream propagation
-let sensor_data $= {
-  id: str
-  x: float
-  corrupt: bool
+let sensor_data *= SensorReading {
   clean $= clean_sensor(sensor_data.x, sensor_data.corrupt, log_path)
   used $= use_clean(sensor_data.clean, log_path)
 }

@@ -1,5 +1,5 @@
 # Pipeline 3: Autonomous Robotics Fleet Mission Planner, Charging Actor & Live Dispatch.
-# Faithful .lane translation of p3_robotics_fleet.py (12 ops + 3 views + Actor + follow=true).
+# Faithful .tlane translation of p3_robotics_fleet.py (12 ops + 3 views + Actor + follow=true).
 
 from python("./p3_robotics_fleet.py") import (
     adapt_lidar,
@@ -16,9 +16,9 @@ from python("./p3_robotics_fleet.py") import (
     ChargingBayActor,
 )
 
-# ── Three heterogeneous vendor telemetry sources ──────────────────────────────
+# ── Root table schemas (three vendor telemetry sources + union + live missions) ─
 
-let lidar_raw $= {
+type LidarReading {
     id: str
     bot_id: str
     zone: str
@@ -30,7 +30,7 @@ let lidar_raw $= {
     load_kg: float
 }
 
-let vision_raw $= {
+type VisionReading {
     id: str
     unit: str
     sector: str
@@ -42,7 +42,7 @@ let vision_raw $= {
     cargo_kg: float
 }
 
-let override_raw $= {
+type OverrideReading {
     id: str
     robot: str
     area: str
@@ -53,6 +53,23 @@ let override_raw $= {
     clearance_m: float
     payload_kg: float
 }
+
+type RawTelemetry = LidarReading | VisionReading | OverrideReading
+
+type LiveMission {
+    id: str
+    zone: str
+    mission_type: str
+    weight_kg: float
+    distance_m: float
+    deadline_s: int
+}
+
+# ── Three heterogeneous vendor telemetry sources ──────────────────────────────
+
+let lidar_raw *= LidarReading
+let vision_raw *= VisionReading
+let override_raw *= OverrideReading
 
 # ── Adapter tables feeding multi-writer fleet_events ──────────────────────────
 
@@ -138,14 +155,7 @@ actor charging_scheduler = ChargingBayActor(
 
 # ── Live follow=true mission dispatch pipeline ────────────────────────────────
 
-let live_missions $= {
-    id: str
-    zone: str
-    mission_type: str
-    weight_kg: float
-    distance_m: float
-    deadline_s: int
-
+let live_missions *= LiveMission {
     cls $= classify_mission(
         live_missions.mission_type,
         live_missions.weight_kg,

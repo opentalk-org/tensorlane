@@ -15,13 +15,17 @@ from python("./p2_resilient_crawler_etl.py") import (
     diagnose_bad_url,
 )
 
-// Seed URLs with simulated crawl behaviors (seeded by generate_urls(1000))
-let urls $= {
+// Root table schema owned by .tlane
+type CrawlUrl {
     id: str
     url: str
     behavior: str
     size_hint: str
     attempt_dir: str
+}
+
+// Seed URLs with simulated crawl behaviors (seeded by generate_urls(1000))
+let urls *= CrawlUrl {
 
     norm_url $= normalize_url(urls.url)
     domain $= extract_domain(urls.norm_url)

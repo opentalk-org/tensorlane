@@ -1,5 +1,5 @@
 # Pipeline 3 (Complex, 15 ops): Clinical Genomics Variant Calling & Annotation Pipeline.
-# Faithful .lane translation of pipeline3_genomics.py.
+# Faithful .tlane translation of pipeline3_genomics.py.
 
 from python("./pipeline3_genomics.py") import (
     _qc_sample_metrics as qc_sample_metrics,
@@ -19,9 +19,9 @@ from python("./pipeline3_genomics.py") import (
     _cohort_release_stream as cohort_release_stream,
 )
 
-# ── Root editable table & chained 1->N tables ─────────────────────────────────
+# ── Root table schema & chained 1->N tables ───────────────────────────────────
 
-let samples $= {
+type ClinicalSample {
     id: str
     patient_code: str
     cohort: str
@@ -29,7 +29,9 @@ let samples $= {
     mean_depth: float
     q30_rate: float
     n_calls_seed: int
+}
 
+let samples *= ClinicalSample {
     qc $= qc_sample_metrics(samples.mean_depth, samples.q30_rate)
 }
 

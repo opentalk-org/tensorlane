@@ -20,22 +20,15 @@ from python("./p2_fraud_triage_14ops.py") import (
     exploratory_vip_audit,
 )
 
-// Editable merchant lookup table (seeded by make_merchants(40))
-let merchants $= {
+// Root table schemas owned by .tlane
+type Merchant {
     id: str
     category: str
     chargeback_rate_bps: int
     tenure_days: int
-
-    tier $= merchant_tier(
-        merchants.chargeback_rate_bps,
-        merchants.tenure_days,
-        merchants.category,
-    )
 }
 
-// Editable orders table (seeded by make_orders(3000), later +50 appended and 5 updated)
-let orders $= {
+type FraudOrder {
     id: str
     order_ts: int
     customer_id: str
@@ -50,6 +43,19 @@ let orders $= {
     device_fp: str
     ip_addr: str
     is_new_account: bool
+}
+
+// Editable merchant lookup table (seeded by make_merchants(40))
+let merchants *= Merchant {
+    tier $= merchant_tier(
+        merchants.chargeback_rate_bps,
+        merchants.tenure_days,
+        merchants.category,
+    )
+}
+
+// Editable orders table (seeded by make_orders(3000), later +50 appended and 5 updated)
+let orders *= FraudOrder {
 
     norm $= normalize_order(
         orders.amount_cents,

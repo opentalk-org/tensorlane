@@ -1,5 +1,5 @@
 # Pipeline 3: Air Traffic Control / Flight Operations & Fleet Dispatch Stateful/Streaming Pipeline.
-# Faithful .lane translation of p3_aviation_streaming.py (16 ops + 2 views + Actor + feedback loop).
+# Faithful .tlane translation of p3_aviation_streaming.py (16 ops + 2 views + Actor + feedback loop).
 
 from python("./p3_aviation_streaming.py") import (
     fuel_burn_rate,
@@ -21,9 +21,9 @@ from python("./p3_aviation_streaming.py") import (
     flight_simulator,
 )
 
-# ── Stage 1: Per-row flight telemetry (6 ops) ─────────────────────────────────
+# ── Root table schemas ────────────────────────────────────────────────────────
 
-let flight_events $= {
+type FlightEvent {
     id: str
     flight_id: str
     airport: str
@@ -35,7 +35,20 @@ let flight_events $= {
     fuel_lbs: int
     delay_min: int
     turbulence_idx: float
+}
 
+type SectorBeacon {
+    id: str
+    flight_id: str
+    sector: str
+    alt_ft: int
+    speed_kt: int
+    prox_nm: float
+}
+
+# ── Stage 1: Per-row flight telemetry (6 ops) ─────────────────────────────────
+
+let flight_events *= FlightEvent {
     fuel_burn_rate $= fuel_burn_rate(
         flight_events.altitude_ft,
         flight_events.speed_kt,
@@ -111,23 +124,9 @@ actor crew_dispatch = CrewDispatchActor(max_duty_hours = 12.0)
 
 # ── Stage 4: Live follow=true streaming pipeline (Ops 12-14) ──────────────────
 
-let raw_sector_feed $= {
-    id: str
-    flight_id: str
-    sector: str
-    alt_ft: int
-    speed_kt: int
-    prox_nm: float
-}
+let raw_sector_feed *= SectorBeacon
 
-let live_transponders $= {
-    id: str
-    flight_id: str
-    sector: str
-    alt_ft: int
-    speed_kt: int
-    prox_nm: float
-
+let live_transponders *= SectorBeacon {
     kinematic $= parse_adsb(live_transponders.alt_ft, live_transponders.speed_kt)
     sep_risk $= separation_risk(live_transponders.kinematic, live_transponders.prox_nm)
 }

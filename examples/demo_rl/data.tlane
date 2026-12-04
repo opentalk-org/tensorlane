@@ -1,11 +1,8 @@
 // Speech data-prep pipeline: scraping, VAD, QC macro, stateful dedup, and SQL views.
 
+import ./types.tlane
+
 from python("./ops_data.py") import (
-  RawSourceRecord,
-  VadClipRecord,
-  TeacherLabel,
-  CuratedClipRecord,
-  QcSummary,
   scrape_audio,
   vad_segment,
   compute_snr,
@@ -19,21 +16,10 @@ from python("./ops_data.py") import (
 // Secret name enters op-key hashing; value is injected at runtime only.
 let hf_token = secret("HF_TOKEN")
 
-// Editable root tables (`seed_queries` seeded via `dev.tvar`; `gold_eval` via `seed.py` / `fg append`).
-let seed_queries $= {
-  id:        str
-  query:     str
-  language:  str
-  max_clips: int
-}
-
-let gold_eval $= {
-  id:         str
-  audio:      bytes
-  reference:  str
-  speaker_id: str
-  domain:     str
-}
+// Editable root tables bound to canonical `.tlane` record types
+// (`seed_queries` seeded via `dev.tvar`; `gold_eval` via `seed.py` / `fg append`).
+let seed_queries $= SeedQuery
+let gold_eval    $= GoldEval
 
 // Stored + local worker NVMe disk_cache (`*=`) for scraped raw audio.
 let raw_sources *= {
