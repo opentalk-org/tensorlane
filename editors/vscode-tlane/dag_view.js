@@ -514,29 +514,41 @@ function buildDagHtml(fileName, graphData) {
   .search-input {
     width: 150px;
     height: 24px;
-    padding: 0 8px;
+    padding: 0 6px;
     font-size: 11.5px;
-    color: var(--vscode-input-foreground);
-    background: var(--vscode-input-background);
-    border: 1px solid var(--vscode-input-border, rgba(128,128,128,0.3));
-    border-radius: 3px;
+    color: var(--vscode-input-foreground, var(--vscode-foreground));
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid transparent;
     outline: none;
   }
-  .search-input:focus { border-color: var(--vscode-focusBorder, #007acc); }
+  .search-input:hover {
+    border-bottom-color: rgba(128,128,128,0.28);
+  }
+  .search-input:focus {
+    border-bottom-color: var(--vscode-focusBorder, #007acc);
+  }
+  .search-input::placeholder {
+    color: var(--vscode-input-placeholderForeground, rgba(150,150,150,0.6));
+  }
   button.tb-btn {
     height: 24px;
-    padding: 0 8px;
-    border: 1px solid rgba(128,128,128,0.26);
-    border-radius: 3px;
-    background: rgba(128,128,128,0.08);
-    color: var(--vscode-foreground);
+    min-width: 24px;
+    padding: 0 6px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--vscode-descriptionForeground, var(--vscode-foreground));
     cursor: pointer;
     font-size: 11.5px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
   }
-  button.tb-btn:hover { background: rgba(128,128,128,0.2); }
+  button.tb-btn:hover {
+    background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,0.16));
+    color: var(--vscode-foreground);
+  }
   .zoom-label {
     font-size: 11px;
     opacity: 0.72;
