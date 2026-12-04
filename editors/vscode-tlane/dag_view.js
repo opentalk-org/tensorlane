@@ -251,26 +251,36 @@ function extractPipelineGraph(parsed, rawText, planState) {
     const line = item.nameRange ? item.nameRange.start.line : 0;
     const col = item.nameRange ? item.nameRange.start.character : 0;
 
+    const allCols = (item.columns || []).map((c) => ({
+      name: c.name,
+      kind: c.kind || "column",
+      tier: c.tier || null,
+      typeStr: c.typeStr || null,
+      line: c.nameRange ? c.nameRange.start.line : line,
+      col: c.nameRange ? c.nameRange.start.character : col,
+    }));
+    const schemaCols = allCols.filter((c) => c.kind === "field");
+    const computedCols = allCols.filter((c) => c.kind !== "field");
+    const hasOpExpansion = item.kind === "table" && computedCols.length > 0;
+    const tblGroupId = hasOpExpansion ? `table:${item.name}` : groupId;
+    const tblGroupLabel = hasOpExpansion ? `table ${item.name} (${item.tier || "="})` : groupLabel;
+    const tblGroupKind = hasOpExpansion ? "fn" : groupKind;
+
     nodes.push({
       id: item.name,
       name: item.name,
       kind: item.kind || "value",
       tier: item.tier || "=",
       tierLabel: item.tierLabel || item.tier || "",
-      isEditableRoot: Boolean(item.isEditableRoot),
+      isEditableRoot: Boolean(item.isEditableRoot || (hasOpExpansion && !item.hasFrom)),
       isStreamSplit: Boolean(item.isStreamSplit),
-      ops,
-      columns: (item.columns || []).map((c) => ({
-        name: c.name,
-        kind: c.kind || "column",
-        tier: c.tier || null,
-        typeStr: c.typeStr || null,
-      })),
+      ops: hasOpExpansion ? [] : ops,
+      columns: hasOpExpansion ? schemaCols : allCols,
       line,
       col,
-      groupId,
-      groupLabel,
-      groupKind,
+      groupId: tblGroupId,
+      groupLabel: tblGroupLabel,
+      groupKind: tblGroupKind,
       status: planInfo.status,
       statusReason: planInfo.reason,
       statusCounts: planInfo.counts,
@@ -285,6 +295,90 @@ function extractPipelineGraph(parsed, rawText, planState) {
         edges.push({ from: dep, to: item.name, depKind, isBackEdge: false });
       }
     }
+
+    // Expand every computed column inside this table into its own first-class ComfyUI Op node!
+    if (hasOpExpansion) {
+      const computedNames = new Set(computedCols.map((c) => c.name));
+      const schemaNames = new Set(schemaCols.map((c) => c.name));
+      const rawLines = rawText.split(/\r?\n/);
+
+      for (const cc of computedCols) {
+        const opNodeId = `${item.name}.${cc.name}`;
+        // Grab the column's assignment expression (up to balanced parens)
+        let exprText = "";
+        let pDepth = 0;
+        for (let ln = cc.line; ln < Math.min(rawLines.length, cc.line + 12); ln++) {
+          const l = rawLines[ln];
+          exprText += (exprText ? " " : "") + l;
+          for (const ch of l) {
+            if (ch === "(") pDepth++;
+            else if (ch === ")") pDepth = Math.max(0, pDepth - 1);
+          }
+          if (pDepth === 0 && ln >= cc.line && l.includes("=")) break;
+        }
+        const rhs = exprText.includes("=") ? exprText.slice(exprText.indexOf("=") + 1) : exprText;
+        const opMatch = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(rhs);
+        const opName = opMatch && !TLANE_NON_OP_CALLS.has(opMatch[1]) ? opMatch[1] : cc.name;
+        const ccPlan = classifyNodeStatus(opNodeId, [], planState);
+
+        nodes.push({
+          id: opNodeId,
+          name: opName,
+          parentTable: item.name,
+          outputCol: cc.name,
+          kind: "op",
+          tier: cc.tier || item.tier || "=",
+          tierLabel: cc.tier || item.tier || "",
+          isEditableRoot: false,
+          isStreamSplit: false,
+          ops: [opName],
+          columns: [{ name: cc.name, kind: "column", tier: cc.tier, typeStr: cc.typeStr }],
+          line: cc.line,
+          col: cc.col,
+          groupId: tblGroupId,
+          groupLabel: tblGroupLabel,
+          groupKind: tblGroupKind,
+          status: ccPlan.status,
+          statusReason: ccPlan.reason,
+          statusCounts: ccPlan.counts,
+          inDegree: 0,
+          outDegree: 0,
+        });
+
+        // Wire exact column-to-column edges: `readings.<col>` -> this op node
+        const colRefRe = new RegExp(`\\b${item.name}\\.([A-Za-z_][A-Za-z0-9_]*)\\b`, "g");
+        let cm;
+        let wiredAny = false;
+        while ((cm = colRefRe.exec(rhs)) !== null) {
+          const refCol = cm[1];
+          if (refCol === cc.name) continue;
+          if (computedNames.has(refCol)) {
+            const fromId = `${item.name}.${refCol}`;
+            const ek = `${fromId}->${opNodeId}`;
+            if (!edgeSet.has(ek)) {
+              edgeSet.add(ek);
+              edges.push({ from: fromId, to: opNodeId, fromPort: refCol, depKind: "col", isBackEdge: false });
+              wiredAny = true;
+            }
+          } else if (schemaNames.has(refCol) || !computedNames.has(refCol)) {
+            const ek = `${item.name}:${refCol}->${opNodeId}`;
+            if (!edgeSet.has(ek)) {
+              edgeSet.add(ek);
+              edges.push({ from: item.name, to: opNodeId, fromPort: refCol, depKind: "col", isBackEdge: false });
+              wiredAny = true;
+            }
+          }
+        }
+        // Fallback edge from parent table if op takes no explicit `table.col` args
+        if (!wiredAny) {
+          const ek = `${item.name}->${opNodeId}`;
+          if (!edgeSet.has(ek)) {
+            edgeSet.add(ek);
+            edges.push({ from: item.name, to: opNodeId, depKind: "from", isBackEdge: false });
+          }
+        }
+      }
+    }
   }
 
   return layoutDag(nodes, edges);
@@ -296,7 +390,7 @@ function estimateNodeHeight(n) {
   const SOCKET_ROW_H = 20;
   const PAD_TOP = 8;
   const PAD_BOT = 10;
-  const MAX_VIS_COLS = 14;
+  const MAX_VIS_COLS = 64;
 
   const inCount = Math.max(0, n.inDegree || 0);
   const colCount = (n.columns || []).length;
@@ -910,6 +1004,7 @@ function buildDagHtml(fileName, graphData) {
   const KIND_HEADERS = {
     editable: { bg: "#1f5f4a", accent: "#34d399", label: "root" },
     table: { bg: "#1e4b7a", accent: "#60a5fa", label: "table" },
+    op: { bg: "#3b2f7a", accent: "#818cf8", label: "ƒ op" },
     view: { bg: "#7a4f12", accent: "#f59e0b", label: "view" },
     value: { bg: "#4e337a", accent: "#a78bfa", label: "value" },
     actor: { bg: "#7a284b", accent: "#fb7185", label: "actor" },
@@ -945,7 +1040,7 @@ function buildDagHtml(fileName, graphData) {
   const MORE_FOOTER_H = 22;
   const NODE_RADIUS = 8;
   const SOCKET_R = 4.6;
-  const MAX_VISIBLE_COLS = 14;
+  const MAX_VISIBLE_COLS = 64;
   const DEFAULT_NODE_W = 248;
 
   // -------------------------------------------------------------------------
@@ -1030,6 +1125,7 @@ function buildDagHtml(fileName, graphData) {
   // Classification & Geometry Helpers
   // -------------------------------------------------------------------------
   function classifyNodeHeader(n) {
+    if (n.kind === "op") return KIND_HEADERS.op;
     if (n.isEditableRoot) return KIND_HEADERS.editable;
     if (n.kind === "actor") return KIND_HEADERS.actor;
     if (n.kind === "view") return KIND_HEADERS.view;
@@ -1077,18 +1173,22 @@ function buildDagHtml(fileName, graphData) {
     const primaryOut = primaryOutputMeta(n);
     const inputs = inEdges.map((e, idx) => {
       const srcNode = nodeMap.get(e.from);
+      const srcCol =
+        e.fromPort && srcNode && srcNode.columns
+          ? srcNode.columns.find((c) => c.name === e.fromPort)
+          : null;
       const srcMeta = srcNode ? primaryOutputMeta(srcNode) : { color: TYPE_COLORS.table, typeStr: "table" };
-      const label =
-        e.depKind === "stream"
-          ? "stream(" + e.from + ")"
-          : e.depKind === "sql"
-          ? "\${" + e.from + "}"
-          : e.from;
+      const portColor = srcCol ? socketColorForType(srcCol.typeStr) : srcMeta.color;
+      const label = e.fromPort
+        ? e.fromPort
+        : e.depKind === "stream"
+        ? "stream(" + e.from + ")"
+        : e.from;
       return {
         edge: e,
         from: e.from,
         label,
-        color: e.isBackEdge ? PALETTE.backEdge : srcMeta.color,
+        color: e.isBackEdge ? PALETTE.backEdge : portColor,
         isBackEdge: Boolean(e.isBackEdge),
         idx,
         x: 0,
@@ -1096,8 +1196,9 @@ function buildDagHtml(fileName, graphData) {
       };
     });
 
-    const outputs = [
-      {
+    const outputs = [];
+    if (!(n.kind === "op" && visibleCols.length > 0)) {
+      outputs.push({
         key: "__primary__",
         label: primaryOut.label,
         typeStr: "",
@@ -1105,8 +1206,8 @@ function buildDagHtml(fileName, graphData) {
         isPrimary: true,
         x: 0,
         y: 0,
-      },
-    ];
+      });
+    }
     for (const c of visibleCols) {
       outputs.push({
         key: c.name,
@@ -1565,7 +1666,9 @@ function buildDagHtml(fileName, graphData) {
     const dst = nodeMap.get(e.to);
     if (!src || !dst) return null;
 
-    const srcOut = src._outputs && src._outputs[0];
+    const srcOut =
+      (e.fromPort && src._outputs && src._outputs.find((o) => o.key === e.fromPort)) ||
+      (src._outputs && src._outputs[0]);
     const sx = srcOut ? srcOut.x : src.x + src.w;
     const sy = srcOut ? srcOut.y : src.y + HEADER_H / 2;
 
@@ -2123,9 +2226,9 @@ function buildDagHtml(fileName, graphData) {
     if (!node && act !== "resetLayout") return;
 
     if (act === "inspect") {
-      vscode.postMessage({ type: "openExplorer", name: node.name });
+      vscode.postMessage({ type: "openExplorer", name: node.parentTable || node.name });
     } else if (act === "run") {
-      vscode.postMessage({ type: "runTarget", name: node.name });
+      vscode.postMessage({ type: "runTarget", name: node.id || node.name });
     } else if (act === "jump") {
       vscode.postMessage({ type: "jumpToNode", name: node.name, line: node.line, col: node.col });
     } else if (act === "toggleCollapse") {
@@ -2268,7 +2371,7 @@ function buildDagHtml(fileName, graphData) {
           // Double-click -> Open Table Explorer
           lastClickNodeId = null;
           lastClickTime = 0;
-          vscode.postMessage({ type: "openExplorer", name: n.name });
+          vscode.postMessage({ type: "openExplorer", name: n.parentTable || n.name });
         } else {
           // Single-click -> Jump to definition in .tlane
           lastClickNodeId = n.id;

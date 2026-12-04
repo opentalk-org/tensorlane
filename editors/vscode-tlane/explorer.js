@@ -1844,7 +1844,7 @@ async function openTableExplorer(context, opts) {
   panel.webview.html = buildExplorerHtml(panel.webview, {
     tableName,
     tier,
-    isEditableRoot: Boolean(letEntry && letEntry.isEditableRoot),
+    isEditableRoot: Boolean(entry && entry.isEditableRoot),
     syncSummary: syncSummary || null,
     initialColumns,
     history: savedHistory,
