@@ -2,6 +2,7 @@
 
 mod client;
 pub mod lane;
+mod lane_deriv;
 mod lane_seed;
 pub mod lane_status;
 
@@ -201,7 +202,8 @@ impl Embed {
         let client = match opener.config.hosting.is_some() {
             true => Client::reopening(link, opener.clone()),
             false => Client::new(link),
-        };
+        }
+        .with_catalog(opener.config.catalog.clone());
         Ok(Embed { client, opener })
     }
 

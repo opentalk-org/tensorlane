@@ -371,19 +371,20 @@ async fn connect_for_lane_meta(
     var_files: &[PathBuf],
 ) -> Result<(crate::Conn, String, String)> {
     let fallback = |p: &str| crate::home().join(".fieldgraph").join(p).display().to_string();
+    let env_store = || std::env::var("FG_STORE").ok().filter(|s| !s.trim().is_empty());
     if let Some(cluster) = m.get_one::<String>("cluster").cloned() {
         let project = m.get_one::<String>("project").cloned().unwrap_or_else(|| "default".into());
         return Ok((crate::connect(m, false).await?, project, cluster));
     }
     if let Some(project) = m.get_one::<String>("project").cloned() {
-        let store = m.get_one::<String>("store").cloned().unwrap_or_else(|| fallback(&project));
+        let store = m.get_one::<String>("store").cloned().or_else(env_store).unwrap_or_else(|| fallback(&project));
         return Ok((crate::connect(m, false).await?, project, store));
     }
     let (_, lowered) = lane::lower_file_with_vars(path, false, var_files)?;
     let project = lowered.project.unwrap_or_else(|| {
         path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("default").to_owned()
     });
-    let store = m.get_one::<String>("store").cloned().or(lowered.default_store).unwrap_or_else(|| fallback(&project));
+    let store = m.get_one::<String>("store").cloned().or(lowered.default_store).or_else(env_store).unwrap_or_else(|| fallback(&project));
     let local = Embed::open(Config::at(&store).await?).await?;
     local.rpc(Rpc::Open { project: project.clone(), store: Some(store.clone()) }, vec![]).await?;
     Ok((crate::Conn::Local(local), project, store))

@@ -5,6 +5,7 @@ pub mod check;
 pub mod codegen;
 mod dag;
 mod deploy;
+pub mod deriv;
 pub mod lexer;
 pub mod lower;
 pub mod lsp;
@@ -24,6 +25,7 @@ pub use ast::{
 };
 pub use check::{CheckReport, Diag, OpInfo, TableSchema, check};
 pub use codegen::{CodegenError, CodegenReport, CodegenStyle, default_package_name, generate_python_package};
+pub use deriv::{derivation_keys, is_derived_table};
 pub use lexer::{LexError, Token, TokenKind, lex};
 pub use lower::{
     Lowered, PlanEntry, PlanReport, PlanStatus, RunSpec, TableInit, lower, lower_with_vars, plan_diff,
@@ -52,3 +54,7 @@ mod types_codegen_tests;
 #[cfg(test)]
 #[path = "tests/status.rs"]
 mod status_tests;
+
+#[cfg(test)]
+#[path = "tests/deriv.rs"]
+mod deriv_tests;

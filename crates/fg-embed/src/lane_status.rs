@@ -29,7 +29,9 @@ pub async fn status_file_with_vars(
     let (resolved, lowered) = resolve_and_lower(path, var_files)?;
     let (store_tables, plan) = query_store_and_plan(client, &lowered, store_uri).await?;
     let manifest = path.display().to_string();
-    Ok(build_status_report(&resolved, &lowered, &plan, &store_tables, &manifest, store_uri, project))
+    let mut rep = build_status_report(&resolved, &lowered, &plan, &store_tables, &manifest, store_uri, project);
+    crate::lane_deriv::apply_derivation_status(client, &lowered, store_uri, &store_tables, &mut rep).await;
+    Ok(rep)
 }
 
 /// Compute an upstream root-cause explanation for `target` in a `.tlane`/`.trun` manifest.

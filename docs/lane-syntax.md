@@ -247,6 +247,11 @@ run sample(chunks, limit = 100)
 run live(metrics, alerts, follow = true)
 ```
 
+**Store Resolution, Worker NVMe Cache & Zero-Copy Table Aliasing:**
+- **One store per environment (`FG_STORE`):** When `--store` is not passed on the CLI, `fg` resolves the store in order: `--store` → `project(..., store = ...)` → `FG_STORE` env var → `~/.fieldgraph/<project>`.
+- **Automatic worker NVMe cache:** Mark hot tables with `*=` or `storage t(disk_cache = true)` to pin their Lance fragments in the local worker NVMe `disk_cache` without splitting stores.
+- **Name-independent `derivation_key` aliasing:** Every derived table and view has a structural BLAKE3 `derivation_key` computed from its upstream inputs, ops, constants, and SQL (ignoring derived variable names). Renaming `let a $= ...` to `let b $= ...` (or sharing the same derivation across files in one store) zero-copy aliases `b` to `a`'s materialized Lance fragments with 0 storage bytes copied and 0 Python op calls, and `fg status` reports `b` as `InSync`.
+
 ---
 
 ## 8. Schema Types, Structural Subtyping & `fg codegen`

@@ -24,9 +24,9 @@ tune reward_actor(idle = 10m, retries = 1, timeout = 500ms)
 tune grpo_step(retries = 2, timeout = 120s)
 
 storage curated_clips(
-  store = env("CURATED_STORE", default = curated_store),
-  index = ["speaker_id"],
-  doc   = "Deduplicated high-SNR audio clips for SFT",
+  disk_cache = true,
+  index      = ["speaker_id"],
+  doc        = "Deduplicated high-SNR audio clips for SFT",
 )
 
 worker gpu_pool(

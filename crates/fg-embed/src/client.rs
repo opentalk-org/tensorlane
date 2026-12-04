@@ -24,15 +24,23 @@ pub struct Client {
     reopen: Option<Arc<dyn Reopen>>,
     pub next: AtomicU64,
     sent_blobs: Mutex<VecDeque<String>>,
+    catalog: Option<fg_store::catalog::Catalog>,
 }
 
 impl Client {
     pub fn new(link: Link) -> Client {
         let (link, relink) = (Mutex::new(Arc::new(link)), tokio::sync::Mutex::new(()));
-        Client { link, relink, reopen: None, next: AtomicU64::new(0), sent_blobs: Default::default() }
+        Client { link, relink, reopen: None, next: AtomicU64::new(0), sent_blobs: Default::default(), catalog: None }
     }
     pub fn reopening(link: Link, reopen: Arc<dyn Reopen>) -> Client {
         Client { reopen: Some(reopen), ..Client::new(link) }
+    }
+    pub(crate) fn with_catalog(mut self, catalog: fg_store::catalog::Catalog) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+    pub(crate) fn catalog(&self) -> Option<&fg_store::catalog::Catalog> {
+        self.catalog.as_ref()
     }
     pub fn link(&self) -> Arc<Link> {
         self.link.lock().unwrap().clone()

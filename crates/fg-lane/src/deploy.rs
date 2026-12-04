@@ -206,12 +206,17 @@ pub(crate) fn parse_storage_opts(
         Some(Expr::List(xs, _)) => xs.iter().filter_map(|x| eval_str_with(x, vars)).collect(),
         _ => Vec::new(),
     };
+    let disk_cache = match find_arg(args, "disk_cache").map(|a| &a.value) {
+        Some(Expr::Lit(Lit::Bool(b), _)) => Some(*b),
+        _ => None,
+    };
     TableOptions {
         store: find_arg(args, "store")
             .and_then(|a| eval_str_with(&a.value, vars))
             .map(|s| resolve_store_path(base_dir, &s)),
         doc: find_arg(args, "doc").and_then(|a| eval_str_with(&a.value, vars)),
         index,
+        disk_cache,
         ..Default::default()
     }
 }

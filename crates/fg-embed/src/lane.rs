@@ -249,8 +249,11 @@ pub async fn trace_row(client: &Client, table: &str, row_id: &str) -> Result<Val
 
 async fn run_lowered(client: &Client, lowered: &Lowered, opts: &LaneRunOpts) -> Result<JobId> {
     seed_tables(client, lowered, &opts.replace).await?;
-    let ir_bytes = lowered.graph.encode();
-    for (name, node) in &lowered.graph.nodes {
+    let aliases = crate::lane_deriv::alias_derived_tables(client, lowered, &opts.refresh).await?;
+    let mut graph = lowered.graph.clone();
+    crate::lane_deriv::prune_aliased_graph(&mut graph, &aliases);
+    let ir_bytes = graph.encode();
+    for (name, node) in &graph.nodes {
         if let (Name::Writer { table, source }, Node::Writer { column, .. }) = (name, node) {
             let rpc = Rpc::DefineWriter {
                 table: table.clone(),
@@ -262,7 +265,7 @@ async fn run_lowered(client: &Client, lowered: &Lowered, opts: &LaneRunOpts) -> 
             client.rpc(rpc, vec![]).await?;
         } else if let (Name::View(v), Node::View { sql, params }) = (name, node)
             && !v.starts_with('_')
-            && !lowered.graph.targets.contains(&Target::Table(v.clone()))
+            && !graph.targets.contains(&Target::Table(v.clone()))
         {
             let rpc = Rpc::DefineView {
                 name: v.clone(),
@@ -273,7 +276,7 @@ async fn run_lowered(client: &Client, lowered: &Lowered, opts: &LaneRunOpts) -> 
             let _ = client.rpc(rpc, vec![]).await;
         }
     }
-    let (mut graph, mut ropts) = (lowered.graph.clone(), RunOptions::default());
+    let mut ropts = RunOptions::default();
     if let Some(t) = &opts.target {
         if let Some(spec) = lowered.runs.get(t) {
             (graph.targets, ropts) = (spec.targets.clone(), spec.options.clone());
@@ -284,6 +287,7 @@ async fn run_lowered(client: &Client, lowered: &Lowered, opts: &LaneRunOpts) -> 
         } else {
             graph.targets = [Target::Table(t.clone())].into();
         }
+        crate::lane_deriv::prune_aliased_graph(&mut graph, &aliases);
     }
     if let Some(lim) = opts.limit {
         ropts.limit = Some(lim);
@@ -301,7 +305,10 @@ async fn run_lowered(client: &Client, lowered: &Lowered, opts: &LaneRunOpts) -> 
         meta: Default::default(),
     };
     match client.rpc(Rpc::Run(Box::new(submit)), vec![]).await?.0 {
-        Reply::Job(job) => Ok(job),
+        Reply::Job(job) => {
+            crate::lane_deriv::record_derivations(client, lowered, &aliases).await;
+            Ok(job)
+        }
         other => Err(unexpected(&other)),
     }
 }

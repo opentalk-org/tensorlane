@@ -234,3 +234,91 @@ let filtered $= sql`SELECT _id, id, x FROM ${items} WHERE x > 5`
     );
     assert_ne!(exp_root.build_key.as_deref(), Some(bk1.as_str()));
 }
+
+fn lance_bytes_under(dir: &Path) -> (usize, u64) {
+    let mut stack = vec![dir.to_path_buf()];
+    let (mut files, mut bytes) = (0usize, 0u64);
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("lance") {
+                files += 1;
+                bytes += entry.metadata().map_or(0, |m| m.len());
+            }
+        }
+    }
+    (files, bytes)
+}
+
+#[tokio::test]
+async fn derivation_key_zero_copy_rename_skips_worker_and_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    let store_uri = store_dir.display().to_string();
+    let py = dir.path().join("ops.py");
+    std::fs::write(&py, "def double(x: int) -> int:\n    return x * 2\n").unwrap();
+
+    let lane = dir.path().join("pipe.tlane");
+    let lane_v1 = r#"
+from python("./ops.py") import double
+
+let items $= [{ id: "1", x: 10 }, { id: "2", x: 20 }]
+let doubled $= {
+  from items
+  y $= double(doubled.x)
+}
+"#;
+    std::fs::write(&lane, lane_v1).unwrap();
+
+    let embed = Embed::open(Config::at(&store_uri).await.unwrap()).await.unwrap();
+    let job1 = run_file(&embed, &lane, LaneRunOpts::default()).await.unwrap();
+    assert_eq!(embed.wait(&job1).await.unwrap(), fg_model::record::JobState::Succeeded);
+
+    let rows1 = batches_to_json(&embed.sql("SELECT id, y FROM doubled ORDER BY id").await.unwrap()).unwrap();
+    assert_eq!(rows1.len(), 2);
+    assert_eq!(rows1[0]["y"], 20);
+    assert_eq!(rows1[1]["y"], 40);
+
+    let calls_before = batches_to_json(&embed.sql("SELECT op FROM fg.calls").await.unwrap()).unwrap().len();
+    assert!(calls_before > 0, "expected initial run to execute double");
+    let (lance_files_before, lance_bytes_before) = lance_bytes_under(&store_dir.join("tables"));
+
+    // Rename `doubled` -> `doubled_renamed`.
+    let lane_v2 = lane_v1.replace("doubled", "doubled_renamed");
+    std::fs::write(&lane, &lane_v2).unwrap();
+
+    // BEFORE running: `fg status` must already recognize `doubled_renamed` via derivation_key!
+    let st = crate::lane_status::status_file_with_vars(&embed, &lane, &[], &store_uri, "demo")
+        .await
+        .unwrap();
+    let dr = st
+        .in_sync
+        .iter()
+        .find(|e| e.name == "doubled_renamed")
+        .expect("doubled_renamed should be InSync via derivation_key before running");
+    assert!(
+        dr.reason.as_deref().unwrap_or("").contains("matches derivation_key of 'doubled'"),
+        "unexpected reason: {:?}",
+        dr.reason
+    );
+
+    // Run renamed file: must zero-copy alias with 0 new Python calls and 0 fragment byte copies!
+    let job2 = run_file(&embed, &lane, LaneRunOpts::default()).await.unwrap();
+    assert_eq!(embed.wait(&job2).await.unwrap(), fg_model::record::JobState::Succeeded);
+
+    let rows2 =
+        batches_to_json(&embed.sql("SELECT id, y FROM doubled_renamed ORDER BY id").await.unwrap()).unwrap();
+    assert_eq!(rows2.len(), 2);
+    assert_eq!(rows2[0]["y"], 20);
+    assert_eq!(rows2[1]["y"], 40);
+
+    let calls_after = batches_to_json(&embed.sql("SELECT op FROM fg.calls").await.unwrap()).unwrap().len();
+    assert_eq!(calls_after, calls_before, "expected 0 new Python worker calls on rename");
+
+    let (lance_files_after, lance_bytes_after) = lance_bytes_under(&store_dir.join("tables"));
+    assert_eq!(lance_files_after, lance_files_before, "expected 0 new Lance fragment files");
+    assert_eq!(lance_bytes_after, lance_bytes_before, "expected 0 copied Lance bytes");
+}
