@@ -380,9 +380,9 @@ async fn connect_for_lane_meta(
         return Ok((crate::connect(m, false).await?, project, store));
     }
     let (_, lowered) = lane::lower_file_with_vars(path, false, var_files)?;
-    let project = lowered.project.ok_or_else(|| {
-        Error::Invalid("--project or FG_PROJECT (or project(...) in .lane) is required".into())
-    })?;
+    let project = lowered.project.unwrap_or_else(|| {
+        path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("default").to_owned()
+    });
     let store = m.get_one::<String>("store").cloned().or(lowered.default_store).unwrap_or_else(|| fallback(&project));
     let local = Embed::open(Config::at(&store).await?).await?;
     local.rpc(Rpc::Open { project: project.clone(), store: Some(store.clone()) }, vec![]).await?;

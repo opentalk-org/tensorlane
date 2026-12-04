@@ -142,7 +142,15 @@ function resolveLocationArgs(docUri, parsedProject, includeFileFallback) {
     const trunProject = (runCtx && runCtx.project) || "";
     const trunCluster = (runCtx && runCtx.cluster) || "";
     const trunStore = (runCtx && runCtx.store) || "";
-    project = cfgProject || trunProject || (includeFileFallback && parsedProject && parsedProject.name) || "";
+    const stemFallback =
+      (runCtx && runCtx.trunPath && path.basename(runCtx.trunPath, path.extname(runCtx.trunPath))) ||
+      (docUri && docUri.fsPath && path.basename(docUri.fsPath, path.extname(docUri.fsPath))) ||
+      "";
+    project =
+      cfgProject ||
+      trunProject ||
+      (includeFileFallback && parsedProject && parsedProject.name) ||
+      stemFallback;
     cluster = cfgCluster || trunCluster || (includeFileFallback && parsedProject && parsedProject.cluster) || "";
     store = cluster
       ? ""

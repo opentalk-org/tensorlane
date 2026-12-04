@@ -139,7 +139,13 @@ async function executeFgExplainCommand(payload) {
     out.clear();
     if (!err && stdout && stdout.trim()) {
       try {
-        const data = JSON.parse(stdout.trim());
+        const trimmed = stdout.trim();
+        const s = trimmed.indexOf("{");
+        const e = trimmed.lastIndexOf("}");
+        const data = JSON.parse(s >= 0 && e >= s ? trimmed.slice(s, e + 1) : trimmed);
+        const bNorm = String(data.bucket || "").toLowerCase().replace(/[^a-z]/g, "");
+        data.bucket =
+          bNorm === "insync" ? "InSync" : bNorm === "stale" ? "Stale" : bNorm === "orphan" ? "Orphan" : "NotRun";
         out.appendLine(formatExplainReport(data));
         out.show(true);
 

@@ -53,16 +53,33 @@ function emptyStatusState(error) {
   };
 }
 
+function normalizeBucket(raw) {
+  const s = String(raw || "").toLowerCase().replace(/[^a-z]/g, "");
+  if (s === "insync") return "InSync";
+  if (s === "stale") return "Stale";
+  if (s === "notrun") return "NotRun";
+  if (s === "orphan") return "Orphan";
+  return raw || "NotRun";
+}
+
 function parseStatusJson(stdout) {
   const trimmed = String(stdout || "").trim();
   if (!trimmed) return null;
-  const report = JSON.parse(trimmed);
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  const jsonText = start >= 0 && end >= start ? trimmed.slice(start, end + 1) : trimmed;
+  const report = JSON.parse(jsonText);
   if (!report || typeof report !== "object") return null;
 
-  const inSync = Array.isArray(report.in_sync) ? report.in_sync : [];
-  const stale = Array.isArray(report.stale) ? report.stale : [];
-  const notRun = Array.isArray(report.not_run) ? report.not_run : [];
-  const orphans = Array.isArray(report.orphans) ? report.orphans : [];
+  const normList = (arr, defBucket) =>
+    (Array.isArray(arr) ? arr : []).map((e) =>
+      e && typeof e === "object" ? { ...e, bucket: normalizeBucket(e.bucket || defBucket) } : e
+    );
+  const inSync = normList(report.in_sync, "InSync");
+  const stale = normList(report.stale, "Stale");
+  const notRun = normList(report.not_run, "NotRun");
+  const orphans = normList(report.orphans, "Orphan");
+  const normReport = { ...report, in_sync: inSync, stale, not_run: notRun, orphans };
 
   const byName = new Map();
   for (const list of [inSync, stale, notRun, orphans]) {
@@ -73,7 +90,7 @@ function parseStatusJson(stdout) {
 
   return {
     ok: true,
-    report,
+    report: normReport,
     byName,
     counts: { inSync: inSync.length, stale: stale.length, notRun: notRun.length, orphans: orphans.length },
     fetchedAt: Date.now(),
