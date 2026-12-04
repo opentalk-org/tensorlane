@@ -356,7 +356,12 @@ async fn seed_scratch_roots(
             .into_iter()
             .map(|mut v| {
                 if let Some(m) = v.as_object_mut() {
-                    m.retain(|k, _| k == "_id" || !k.starts_with('_'));
+                    if !m.contains_key("id")
+                        && let Some(id) = m.get("_id").cloned()
+                    {
+                        m.insert("id".into(), id);
+                    }
+                    m.retain(|k, _| !k.starts_with('_'));
                 }
                 v
             })

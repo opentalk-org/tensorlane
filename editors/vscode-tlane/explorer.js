@@ -836,8 +836,8 @@ function buildExplorerHtml(webview, initData) {
     <select class="ctrl-select" id="versionSelect" title="Time-travel version (FOR VERSION AS OF)">
       <option value="">Latest</option>
     </select>
-    <button class="tb-btn primary" id="runTargetBtn" title="Run target (fg run)">▶ Run</button>
-    <button class="tb-btn" id="dryRunBtn" title="Dry-Run 5 rows (fg preview --limit 5)">⚡ Dry-Run 5</button>
+    <button class="tb-btn primary" id="runTargetBtn" title="Run target (fg run)"${initData.isEditableRoot ? ' style="display:none"' : ""}>▶ Run</button>
+    <button class="tb-btn" id="dryRunBtn" title="Dry-Run 5 rows (fg preview --limit 5)"${initData.isEditableRoot ? ' style="display:none"' : ""}>⚡ Dry-Run 5</button>
     <button class="tb-btn" id="refreshBtn" title="Refresh query &amp; versions">↻</button>
   </div>
 
@@ -1837,6 +1837,7 @@ async function openTableExplorer(context, opts) {
   panel.webview.html = buildExplorerHtml(panel.webview, {
     tableName,
     tier,
+    isEditableRoot: Boolean(letEntry && letEntry.isEditableRoot),
     syncSummary: syncSummary || null,
     initialColumns,
     history: savedHistory,
