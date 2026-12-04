@@ -78,7 +78,7 @@ function buildInputPortInfo(e, idx) {
 
 function computeTableNodeGeometry(n, inEdges, outEdges, isCollapsed) {
   const hdrH = HEADER_H;
-  const modH = n.moduleName ? MOD_SUB_H : 0;
+  const modH = 0;
   const rowH = SOCKET_ROW_H;
   const cols = n.columns || [];
   const expandAll = expandedColsNodes.has(n.id);
@@ -212,7 +212,7 @@ function computeNodeSocketsAndSize(n) {
   inEdges.sort((a, b) => (a.dstPortIdx != null ? a.dstPortIdx : 0) - (b.dstPortIdx != null ? b.dstPortIdx : 0));
   const isOp = n.kind === "op";
   const hdrH = isOp ? OP_HEADER_H : HEADER_H;
-  const modH = n.moduleName ? MOD_SUB_H : 0;
+  const modH = 0;
   const rowH = isOp ? OP_SOCKET_ROW_H : SOCKET_ROW_H;
   const padTop = isOp ? 6 : PAD_TOP;
   const padBot = isOp ? 8 : PAD_BOT;

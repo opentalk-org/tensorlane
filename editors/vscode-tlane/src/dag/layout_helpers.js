@@ -35,7 +35,7 @@ const ELK_OPTIONS = {
 const round2 = (v) => Math.round(v * 100) / 100;
 
 function computeNodeBox(n, inCount, hasPrimaryOut) {
-  const modH = n.moduleName ? MOD_SUB_H : 0;
+  const modH = 0;
   if (n.kind === "op") {
     const headerH = 28;
     const tuneH = n.tuningBadges && n.tuningBadges.length > 0 ? 22 : 0;

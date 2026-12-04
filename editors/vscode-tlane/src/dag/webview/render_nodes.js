@@ -325,7 +325,6 @@ function drawNode(n, lineage) {
     ctx.lineWidth = 1;
     ctx.stroke();
 
-    if (n.moduleName) curY = drawModuleSubtitleBar(n, curY, leftPad);
     if (isOp && n.tuningBadges && n.tuningBadges.length > 0) curY = drawTuningChipsBar(n, curY);
 
     if (isTbl) {

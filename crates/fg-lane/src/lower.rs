@@ -20,6 +20,7 @@ struct State {
     eph_bind: HashMap<String, String>,
     eph_col: HashMap<(String, String), String>,
     const_binds: HashMap<String, Expr>,
+    actors: HashMap<String, (String, BTreeMap<String, Param>)>,
     defined_cols: HashMap<String, BTreeSet<String>>,
     writers_by_src: HashMap<String, Vec<String>>,
     multi_tables: BTreeSet<String>,
@@ -106,6 +107,7 @@ impl Lowerer<'_> {
                     let cname = callee_name(callee).unwrap_or(&actual);
                     let (op, (params, constants)) =
                         (self.make_op(cname, args), self.bind_params(cname, args, None));
+                    self.st.actors.insert(actual.clone(), (cname.into(), params.clone()));
                     self.emit(Name::Actor(actual), Node::Actor { op, params, constants }, None);
                 }
                 Expr::Loop { body, .. } => {
@@ -320,7 +322,8 @@ impl Lowerer<'_> {
     }
 
     fn make_op(&self, name: &str, args: &[Arg]) -> OpSpec {
-        let (k, mut entry) = self.report.ops.get(name).map_or_else(
+        let lookup = self.st.actors.get(name).map_or(name, |(c, _)| c.as_str());
+        let (k, mut entry) = self.report.ops.get(lookup).map_or_else(
             || (Key::derive(Domain::Op, &[name.as_bytes()]), name.into()),
             |i| (i.op_key, format!("{}:{}", resolve_entry_source(&self.base_dir, &i.source), i.py_name)),
         );
@@ -328,6 +331,9 @@ impl Lowerer<'_> {
             entry.push_str(&format!("?resume={r}"));
         }
         let mut op = OpSpec::new(name, k, "python", &entry);
+        if let Some((_, init)) = self.st.actors.get(name) {
+            op.init = init.clone();
+        }
         op.exec = self.st.tunes.get(name).cloned().unwrap_or_default();
         op
     }
@@ -341,7 +347,8 @@ impl Lowerer<'_> {
     }
 
     fn bind_params(&self, cname: &str, args: &[Arg], table: Option<&str>) -> (BTreeMap<String, Param>, Key) {
-        let sig = self.report.ops.get(cname).map(|o| o.symbol.params()).unwrap_or_default();
+        let lookup = self.st.actors.get(cname).map_or(cname, |(c, _)| c.as_str());
+        let sig = self.report.ops.get(lookup).map(|o| o.symbol.params()).unwrap_or_default();
         let (mut params, mut h, mut pos) = (BTreeMap::new(), blake3::Hasher::new(), 0usize);
         for a in args.iter().filter(|a| !is_call_opt(a)) {
             let k = a.name.clone().unwrap_or_else(|| {

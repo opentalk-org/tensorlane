@@ -68,16 +68,8 @@ let reward_actor = actor RewardScorer(length_weight = 0.35, keyword_weight = 0.6
 
 // Feedback loop for online GRPO (only the true feedback cycle lives inside `loop`).
 let rl = loop {
-  let hard_prompts = sql`
-    SELECT p.id AS _id, p.id, p.prompt, p.expected_keywords, p.difficulty
-    FROM ${rl_prompts} p
-    LEFT JOIN ${rollouts} r ON p.id = r.prompt_id
-    GROUP BY p.id, p.prompt, p.expected_keywords, p.difficulty
-    HAVING coalesce(avg(r.reward), 0.0) < 0.85
-  `
-
   let rollouts *= {
-    from generate_rollouts(stream(hard_prompts), ckpts = stream(ckpts), group_size = 4)
+    from generate_rollouts(stream(rl_prompts), ckpts = stream(ckpts), group_size = 4)
     reward $= reward_actor(rollouts.prompt, rollouts.response, rollouts.expected_keywords)
     (token_len, response_features) $= preprocess_rl(
       rollouts.prompt_id,
@@ -99,7 +91,14 @@ let rl = loop {
   }
 }
 
-// Downstream of loop: RL metrics, final checkpoint Value, and gold_eval report.
+// Downstream of loop: hard-prompt diagnostics, RL metrics, final checkpoint, and gold_eval report.
+let hard_prompts $= sql`
+  SELECT p.id AS _id, p.id, p.prompt, p.expected_keywords, p.difficulty, coalesce(avg(r.reward), 0.0) AS avg_reward
+  FROM ${rl_prompts} p
+  LEFT JOIN ${rollouts} r ON p.id = r.prompt_id
+  GROUP BY p.id, p.prompt, p.expected_keywords, p.difficulty
+  HAVING coalesce(avg(r.reward), 0.0) < 0.85
+`
 let metrics *= {
   from grpo_split[MetricRecord]
 }
@@ -118,12 +117,11 @@ tune [compute_snr, normalize_text, embed_speaker, preprocess_sft, preprocess_rl]
   retries     = 2,
 )
 tune generate_rollouts(
-  concurrency = 2,
   retries     = 2,
   timeout     = 60s,
 )
-tune reward_actor(resume = "state", idle = 10m, retries = 1, timeout = 500ms)
-tune grpo_step(resume = "step", retries = 2, timeout = 120s)
+tune reward_actor(idle = 10m, retries = 1, timeout = 500ms)
+tune grpo_step(retries = 2, timeout = 120s)
 
 storage curated_clips(
   store = env("CURATED_STORE", default = "./.fg_demo_rl/curated"),

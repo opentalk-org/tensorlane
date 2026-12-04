@@ -224,13 +224,24 @@ class RewardScorer:
         )
 
 
+def _first_checkpoint(ckpts: Iterator[CheckpointRecord]) -> CheckpointRecord:
+    """Read the first valid checkpoint from a live loop stream without blocking for EOF."""
+    for ckpt in ckpts:
+        step = ckpt.get("step")
+        if step is not None and ckpt.get("weights"):
+            return ckpt
+    return CheckpointRecord(
+        id="init_ckpt_000", stage="init", step=0, weights=[0.20, 0.20, 0.20, 0.20], val_loss=0.35
+    )
+
+
 def generate_rollouts(
     prompts: Iterator[HardPromptRecord],
     ckpts: Iterator[CheckpointRecord],
     group_size: int = 4,
 ) -> Iterator[RolloutRecord]:
-    """Stream prompts through the latest checkpoint, emitting `group_size` rollouts each."""
-    ckpt = latest_checkpoint(ckpts)
+    """Stream prompts through the active checkpoint, emitting `group_size` rollouts each."""
+    ckpt = _first_checkpoint(ckpts)
     weights, step = ckpt["weights"], ckpt["step"]
     mean_w = sum(weights) / max(1, len(weights))
     for row in prompts:
@@ -298,7 +309,7 @@ def grpo_step(
     lr: float = 0.12,
 ) -> Iterator[CheckpointRecord | MetricRecord]:
     """Apply group-relative policy optimization (GRPO) over collated RL mini-batches."""
-    ckpt = latest_checkpoint(ckpts)
+    ckpt = _first_checkpoint(ckpts)
     weights, grad = list(ckpt["weights"]), [0.0] * len(ckpt["weights"])
     reward_sum, total = 0.0, 0
     for batch in rows:
