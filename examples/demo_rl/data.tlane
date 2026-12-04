@@ -1,0 +1,85 @@
+// Speech data-prep pipeline: scraping, VAD, QC macro, stateful dedup, SQL views & version tags.
+
+project("demo_rl", store = env("FG_STORE", default = "./.fg_demo_rl"))
+
+from python("./ops_data.py") import (
+  RawSourceRecord,
+  VadClipRecord,
+  TeacherLabel,
+  CuratedClipRecord,
+  QcSummary,
+  scrape_audio,
+  vad_segment,
+  compute_snr,
+  transcribe_teacher,
+  normalize_text,
+  embed_speaker,
+  speaker_quota_dedup,
+  summarize_qc,
+)
+
+// Secret name enters op-key hashing; value is injected at runtime only.
+let hf_token = secret("HF_TOKEN")
+
+// Editable root tables (seeded externally via `seed.py` / `fg append`).
+let seed_queries $= {
+  id:        str
+  query:     str
+  language:  str
+  max_clips: int
+}
+
+let gold_eval $= {
+  id:         str
+  audio:      bytes
+  reference:  str
+  speaker_id: str
+  domain:     str
+}
+
+// Stored + local worker NVMe disk_cache (`*=`) for scraped raw audio.
+let raw_sources *= {
+  from scrape_audio(seed_queries.query, max_clips = seed_queries.max_clips, token = hf_token)
+}
+
+// Reusable `fn` graph macro: VAD segmentation + all 4 persistence tiers (`*=`, `$=`, `~=`, `=`).
+fn audio_qc_stage(src, min_duration) {
+  let clips *= {
+    from vad_segment(src.audio, src.speaker_id, min_duration_s = min_duration)
+
+    snr_db: float     ~= compute_snr(clips.audio)
+    (transcript, cer) $= transcribe_teacher(clips.audio, clips.speaker_id)
+    clean_text: str    = normalize_text(clips.transcript)
+    embedding         $= embed_speaker(clips.audio)
+  }
+  let summary $= summarize_qc(stream(clips))
+  return (clips, summary)
+}
+
+let (audio_clips, qc_summary) = audio_qc_stage(raw_sources, 0.4)
+
+// Stateful N->M stream partitioned by speaker with checkpointed state resume.
+let curated_clips $= {
+  from speaker_quota_dedup(
+    stream(audio_clips, by = "speaker_id", resume = "state"),
+    max_per_speaker = 4,
+  )
+}
+
+// Stored (`$=`) SQL view for downstream SFT training.
+let high_snr_clips $= sql`
+  SELECT id, speaker_id, clean_text, snr_db, cer, embedding
+  FROM ${curated_clips}
+  WHERE snr_db >= 12.0 AND cer <= 0.15
+`
+
+// Ephemeral (`=`) SQL view comparing current gold_eval against frozen `@"eval-v1"` snapshot.
+let eval_delta = sql`
+  SELECT 'eval-v1' AS tag, domain, count(*) AS clips
+  FROM ${gold_eval@"eval-v1"}
+  GROUP BY domain
+  UNION ALL
+  SELECT 'current' AS tag, domain, count(*) AS clips
+  FROM ${gold_eval}
+  GROUP BY domain
+`

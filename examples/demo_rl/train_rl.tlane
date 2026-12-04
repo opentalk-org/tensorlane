@@ -1,0 +1,130 @@
+// SFT + online GRPO RL pipeline: typed split, RewardScorer actor, feedback loop & deploy config.
+
+import ./data.tlane
+
+from python("./ops_train.py") import (
+  TrainClipRow,
+  EvalRow,
+  RunRecord,
+  MetricRecord,
+  CheckpointRecord,
+  RolloutRecord,
+  ScoredRolloutRow,
+  EvalReport,
+  RewardScorer,
+  train_sft,
+  latest_checkpoint,
+  generate_rollouts,
+  grpo_step,
+  eval_policy,
+)
+
+// Editable root table of RL prompts (seeded externally via `seed.py` / `fg append`).
+let rl_prompts $= {
+  id:                str
+  prompt:            str
+  expected_keywords: list[str]
+  difficulty:        float
+}
+
+// Ephemeral typed multi-stream split: RunRecord | MetricRecord | CheckpointRecord.
+let sft_split = train_sft(stream(high_snr_clips), lr = 0.15, steps = 12)
+
+let sft_runs $= {
+  from sft_split[RunRecord]
+}
+
+let sft_metrics *= {
+  from sft_split[MetricRecord]
+}
+
+let sft_ckpts $= {
+  from sft_split[CheckpointRecord]
+}
+
+// Long-lived stateful RPC actor for deterministic rollout reward scoring.
+let reward_actor = actor RewardScorer(length_weight = 0.35, keyword_weight = 0.65)
+
+// Feedback loop for online GRPO: Actor scoring + SQL hard-example mining + N->1 eval_policy.
+let rl = loop {
+  let active_ckpt $= latest_checkpoint(stream(ckpts))
+
+  let hard_prompts = sql`
+    SELECT p.id, p.prompt, p.expected_keywords, p.difficulty
+    FROM ${rl_prompts} p
+    LEFT JOIN ${rollouts} r ON p.id = r.prompt_id
+    GROUP BY p.id, p.prompt, p.expected_keywords, p.difficulty
+    HAVING coalesce(avg(r.reward), 0.0) < 0.85
+  `
+
+  let rollouts *= {
+    from generate_rollouts(
+      hard_prompts.id,
+      hard_prompts.prompt,
+      hard_prompts.expected_keywords,
+      ckpt = active_ckpt,
+      group_size = 4,
+    )
+    reward: float $= reward_actor(rollouts.prompt, rollouts.response, rollouts.expected_keywords)
+  }
+
+  let grpo_split = grpo_step(stream(rollouts), ckpt = active_ckpt, lr = 0.12)
+
+  let ckpts $= {
+    from sft_ckpts
+    from grpo_split[CheckpointRecord]
+  }
+
+  let metrics *= {
+    from grpo_split[MetricRecord]
+  }
+
+  let report $= eval_policy(stream(gold_eval@"eval-v1"), ckpt = active_ckpt)
+}
+
+// Placement, tuning, storage & run targets (never invalidate op cache keys).
+tune transcribe_teacher(
+  batch       = Batch(max_items = 32, max_cost = 120, cost = "duration_s", wait = 50ms),
+  concurrency = 4,
+  retries     = 3,
+  timeout     = 30s,
+)
+tune [compute_snr, normalize_text, embed_speaker](
+  batch       = Batch(max_items = 64),
+  concurrency = 8,
+  retries     = 2,
+)
+tune generate_rollouts(
+  batch       = Batch(max_items = 16, max_cost = 64, cost = "difficulty", wait = 25ms),
+  concurrency = 2,
+  retries     = 2,
+  timeout     = 60s,
+)
+tune reward_actor(resume = "state", idle = 10m, retries = 1, timeout = 500ms)
+tune grpo_step(resume = "step", retries = 2, timeout = 120s)
+
+storage curated_clips(
+  store = env("CURATED_STORE", default = "./.fg_demo_rl/curated"),
+  index = ["speaker_id"],
+  doc   = "Deduplicated high-SNR audio clips for SFT",
+)
+
+worker gpu_pool(
+  ops    = [transcribe_teacher, embed_speaker, train_sft, generate_rollouts, grpo_step],
+  gpu    = 1,
+  cpu    = 4,
+  memory = env("GPU_MEM", default = 24GB),
+  count  = env("GPU_COUNT", default = 2),
+)
+
+worker cpu_pool(
+  ops    = [scrape_audio, vad_segment, compute_snr, normalize_text, speaker_quota_dedup, reward_actor, eval_policy],
+  cpu    = 8,
+  memory = 16GB,
+  count  = 4,
+)
+
+run data_prep(curated_clips, high_snr_clips, qc_summary)
+run sft(sft_runs, sft_metrics, sft_ckpts)
+run rl_online(rl, eval_delta)
+run eval_snapshot(gold_eval, eval_delta, tag = "eval-v1")
