@@ -139,6 +139,14 @@ pub async fn plan_file_with_vars(
             }
         }
     }
+    if let Some(store_uri) = lowered.default_store.as_deref() {
+        let resolved_uri = if !store_uri.contains("://") && Path::new(store_uri).is_relative() {
+            path.parent().map_or_else(|| store_uri.to_owned(), |p| p.join(store_uri).display().to_string())
+        } else {
+            store_uri.to_owned()
+        };
+        stored_recipes.extend(crate::lane_status::load_stored_view_keys(&resolved_uri).await);
+    }
     Ok(fg_lane::plan_diff(&lowered, target, &stored_ops, &stored_recipes))
 }
 

@@ -1,18 +1,18 @@
 //! 1→N expansion driver (core-model §5).
 
 use crate::batcher::{self, Policy};
-use crate::cell::{ADDR, Column};
+use crate::cell::Column;
+use crate::cutoff::check_task as check;
 use crate::drivers::under;
 use crate::engine::{Driver, Event, InputSpec, Sink};
 use crate::parents::{Fill, Parent, Parents, Placed};
 pub(crate) use crate::parents::{Out, Spec};
 use crate::procs::Slots;
 use crate::reuse::Reuse;
-use crate::stamp;
+use fg_model::Result;
 use fg_model::formats::Row;
 use fg_model::ids::{FileId, Key, Pos, PosRange, TableId};
 use fg_model::wire::{Mark, Msg, ParentRecord, ParentStatus, Round};
-use fg_model::{Error, Result};
 use futures::future::BoxFuture;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -26,36 +26,37 @@ struct Open {
     at: Row,
     task: AbortHandle,
     chunks: Chunks,
+    held: Option<crate::cutoff::Held>,
 }
 
 type Chunks = Vec<Placed>;
 type OutPipe = (mpsc::Sender<(Pos, Out)>, mpsc::Receiver<(Pos, Out)>);
 
-pub(crate) struct Expand {
-    parents: Arc<Parents>,
-    permits: Arc<Semaphore>,
+#[derive(Default)]
+struct State {
     tasks: JoinSet<Result<()>>,
     open: BTreeMap<Pos, Open>,
-    out: OutPipe,
+    priors: BTreeMap<Pos, crate::cutoff::Prior>,
     staged: BTreeMap<Pos, Vec<Out>>,
     ended: BTreeMap<Pos, Chunks>,
-    output: Option<(TableId, u64)>,
-    reuse: Reuse,
     fill: Fill,
     since: Option<std::time::Instant>,
     wake: Arc<tokio::sync::Notify>,
     pending: Vec<Parent>,
-    limit: Arc<batcher::Limit>,
     vet: (Vec<PosRange>, bool),
-    live: bool,
-    ordered: bool,
     unstored: Vec<Column<'static>>,
 }
 
-fn check(done: std::result::Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
-    done.unwrap_or_else(|e| {
-        if e.is_cancelled() { Ok(()) } else { Err(Error::Failed(format!("a parent task failed: {e}"))) }
-    })
+pub(crate) struct Expand {
+    parents: Arc<Parents>,
+    permits: Arc<Semaphore>,
+    out: OutPipe,
+    output: Option<(TableId, u64)>,
+    reuse: Reuse,
+    limit: Arc<batcher::Limit>,
+    live: bool,
+    ordered: bool,
+    s: State,
 }
 
 impl Expand {
@@ -70,41 +71,21 @@ impl Expand {
         let parents =
             Arc::new(Parents::new(spec, slots, Policy { retries, timeout, backoff: Default::default() }));
         let (permits, limit) = (Arc::new(Semaphore::new(in_flight.max(1))), Arc::new(batcher::Limit::new(1)));
-        let (tasks, open, staged, ended, fill, pending, wake) = Default::default();
         let out = mpsc::channel((in_flight.max(1) * AHEAD).max(64));
-        let (since, vet, live, ordered, unstored) = (None, (vec![], false), true, false, vec![]);
-        Expand {
-            parents,
-            permits,
-            tasks,
-            open,
-            out,
-            staged,
-            ended,
-            output,
-            reuse,
-            fill,
-            since,
-            wake,
-            pending,
-            limit,
-            vet,
-            live,
-            ordered,
-            unstored,
-        }
+        let (live, ordered, s) = (true, false, State::default());
+        Expand { parents, permits, out, output, reuse, limit, live, ordered, s }
     }
 
     pub(crate) fn config(mut self, live: bool, ordered: bool, unstored: Vec<Column<'static>>) -> Expand {
-        ((self.live, self.ordered, self.unstored) = (live, ordered, unstored), self).1
+        ((self.live, self.ordered, self.s.unstored) = (live, ordered, unstored), self).1
     }
 
     async fn take(&mut self, (pos, out): (Pos, Out), sink: &mut Sink) -> Result<()> {
-        if !self.open.contains_key(&pos) {
+        if !self.s.open.contains_key(&pos) {
             return Ok(());
         }
-        if self.ordered && self.open.keys().next() != Some(&pos) {
-            self.staged.entry(pos).or_default().push(out);
+        if self.ordered && self.s.open.keys().next() != Some(&pos) {
+            self.s.staged.entry(pos).or_default().push(out);
             return Ok(());
         }
         self.apply((pos, out), sink).await?;
@@ -112,11 +93,11 @@ impl Expand {
     }
 
     async fn release(&mut self, sink: &mut Sink) -> Result<()> {
-        while let Some(next) = self.open.keys().next().cloned() {
-            let Some(outs) = self.staged.remove(&next) else { break };
+        while let Some(next) = self.s.open.keys().next().cloned() {
+            let Some(outs) = self.s.staged.remove(&next) else { break };
             for out in outs {
                 self.apply((next.clone(), out), sink).await?;
-                if !self.open.contains_key(&next) {
+                if !self.s.open.contains_key(&next) {
                     break;
                 }
             }
@@ -124,39 +105,73 @@ impl Expand {
         Ok(())
     }
 
+    fn record(&mut self, placed: Vec<(Pos, Placed)>) {
+        for (pos, chunk) in placed {
+            let at = self.s.open.get_mut(&pos).map(|o| &mut o.chunks).or_else(|| self.s.ended.get_mut(&pos));
+            at.into_iter().for_each(|c| c.push(chunk));
+        }
+    }
+
+    async fn bail(&mut self, h: crate::cutoff::Held, p: (Pos, Key, Row), sink: &mut Sink) -> Result<()> {
+        let placed =
+            crate::cutoff::bail_held(h, p, (&mut self.s.fill, &mut self.s.since), &mut self.reuse.gone, sink)
+                .await?;
+        self.record(placed);
+        Ok(())
+    }
+
     async fn apply(&mut self, (pos, out): (Pos, Out), sink: &mut Sink) -> Result<()> {
-        let Some(o) = self.open.get_mut(&pos) else { return Ok(()) };
+        let Some(o) = self.s.open.get_mut(&pos) else { return Ok(()) };
         match out {
             Out::Chunk { first, rows } => {
                 let parent = (pos, o.call, o.at);
-                if !self.fill.fits(&rows) {
-                    self.flush(sink).await?;
+                if let Some(h) = &mut o.held {
+                    if h.push(first, rows) {
+                        let held = o.held.take().expect("held");
+                        self.bail(held, parent, sink).await?;
+                    }
+                    return Ok(());
                 }
-                self.since = self.since.or_else(|| Some(std::time::Instant::now()));
-                if self.fill.push(parent, first, rows)? {
-                    self.flush(sink).await?;
-                }
+                let placed = crate::cutoff::push_chunk(
+                    (&mut self.s.fill, &mut self.s.since),
+                    parent,
+                    first,
+                    rows,
+                    sink,
+                )
+                .await?;
+                self.record(placed);
             }
             Out::Void(from) => {
-                self.flush(sink).await?;
-                let Some(o) = self.open.get_mut(&pos) else { return Ok(()) };
-                for (first, file, off, n) in &mut o.chunks {
-                    let gone: Vec<u32> =
-                        (0..*n).filter(|o| *first + *o as u64 >= from).map(|o| *off + o).collect();
-                    *n -= gone.len() as u32;
-                    (!gone.is_empty()).then(|| sink.void(*file, gone));
+                if let Some(h) = &mut o.held {
+                    h.void_from(from);
+                    return Ok(());
                 }
+                self.flush(sink).await?;
+                let Some(o) = self.s.open.get_mut(&pos) else { return Ok(()) };
+                crate::cutoff::void_chunks(&mut o.chunks, from, sink);
                 sink.downstream(Msg::Void(vec![PosRange::tail(pos, from as i64)])).await;
             }
             Out::Done(n) => {
-                let o = self.open.remove(&pos).expect("open parent");
+                let (call, at, held) = (o.call, o.at, o.held.take());
+                if let Some(h) = held
+                    && !h.matches(n)?
+                {
+                    self.bail(h, (pos.clone(), call, at), sink).await?;
+                }
+                let o = self.s.open.remove(&pos).expect("open parent");
                 let r = ParentRecord { call_key: o.call, parent: o.at, status: ParentStatus::Done(n) };
-                self.fill.done(r, sink);
-                self.live.then(|| self.ended.insert(pos, o.chunks));
+                self.s.fill.done(r, sink);
+                self.live.then(|| self.s.ended.insert(pos, o.chunks));
             }
             Out::Failed(records) => {
-                let o = self.open.remove(&pos).expect("open parent");
-                self.live.then(|| self.ended.insert(pos, o.chunks));
+                let o = self.s.open.remove(&pos).expect("open parent");
+                if let Some(h) = o.held
+                    && crate::cutoff::void_addrs(&h.prior.addrs, &mut self.reuse.gone, sink)
+                {
+                    sink.downstream(Msg::Void(vec![PosRange::children(pos.clone())])).await;
+                }
+                self.live.then(|| self.s.ended.insert(pos, o.chunks));
                 (self.reuse.failed = true, sink.error(records)).1
             }
         }
@@ -164,14 +179,14 @@ impl Expand {
     }
 
     async fn settle(&mut self, sink: &mut Sink) -> Result<()> {
-        let doubts = (std::mem::take(&mut self.vet.0), self.vet.1 = false).0;
+        let doubts = (std::mem::take(&mut self.s.vet.0), self.s.vet.1 = false).0;
         self.void(doubts, sink).await
     }
 
     async fn voided(&mut self, ranges: Vec<PosRange>, sink: &mut Sink) -> Result<()> {
-        let one = |r: &PosRange| r.hi == r.lo.successor() && self.open.contains_key(&r.lo);
+        let one = |r: &PosRange| r.hi == r.lo.successor() && self.s.open.contains_key(&r.lo);
         let (doubt, now): (Vec<_>, Vec<_>) = ranges.into_iter().partition(one);
-        self.vet.0.extend(doubt);
+        self.s.vet.0.extend(doubt);
         self.void(now, sink).await
     }
 
@@ -181,22 +196,23 @@ impl Expand {
         }
         self.flush(sink).await?;
         let within = |p: &Pos| ranges.iter().any(|r| r.contains(p));
-        self.staged.retain(|p, _| !within(p));
-        let (gone_open, kept): (BTreeMap<_, _>, _) =
-            std::mem::take(&mut self.open).into_iter().partition(|e| within(&e.0));
-        self.open = kept;
-        let (gone_end, kept): (BTreeMap<_, _>, _) =
-            std::mem::take(&mut self.ended).into_iter().partition(|e| within(&e.0));
-        self.ended = kept;
-        for o in gone_open.values() {
-            if !self.open.values().any(|k| k.task.id() == o.task.id()) {
-                o.task.abort();
-            }
+        self.s.staged.retain(|p, _| !within(p));
+        self.s.priors.retain(|p, _| !within(p));
+        let (gone_open, open): (BTreeMap<_, _>, _) =
+            std::mem::take(&mut self.s.open).into_iter().partition(|e| within(&e.0));
+        let (gone_end, ended): (BTreeMap<_, _>, _) =
+            std::mem::take(&mut self.s.ended).into_iter().partition(|e| within(&e.0));
+        (self.s.open, self.s.ended) = (open, ended);
+        for o in gone_open.values().filter(|o| !self.s.open.values().any(|k| k.task.id() == o.task.id())) {
+            o.task.abort();
         }
-        for c in gone_open.into_values().flat_map(|o| o.chunks).chain(gone_end.into_values().flatten()) {
-            if c.3 > 0 {
-                sink.void(c.1, (c.2..c.2 + c.3).collect());
-            }
+        for c in gone_open
+            .into_values()
+            .flat_map(|o| o.chunks)
+            .chain(gone_end.into_values().flatten())
+            .filter(|c| c.3 > 0)
+        {
+            sink.void(c.1, (c.2..c.2 + c.3).collect());
         }
         crate::drivers::void_stored(sink, self.output, &ranges, |a| self.reuse.gone.insert(a)).await?;
         sink.downstream(Msg::Void(ranges)).await;
@@ -204,15 +220,15 @@ impl Expand {
     }
 
     async fn launch(&mut self, sink: &mut Sink) -> Result<()> {
-        if self.pending.is_empty() {
+        if self.s.pending.is_empty() {
             return Ok(());
         }
-        while let Some(done) = self.tasks.try_join_next() {
+        while let Some(done) = self.s.tasks.try_join_next() {
             check(done)?;
         }
         self.parents.calls()?.into_iter().for_each(|c| sink.call(c));
         let permit = loop {
-            let allow = !self.ordered || self.staged.len() < 2048;
+            let allow = !self.ordered || self.s.staged.len() < 2048;
             tokio::select! {
                 p = self.permits.clone().acquire_owned(), if allow => break p.expect("permits open"),
                 Some(out) = self.out.1.recv() => self.take(out, sink).await?,
@@ -223,44 +239,43 @@ impl Expand {
                 }
             }
         };
-        let group = std::mem::take(&mut self.pending);
+        let group = std::mem::take(&mut self.s.pending);
         let heads: Vec<_> = group.iter().map(|p| (p.head.pos.clone(), p.head.call, p.head.at)).collect();
         let (parents, limit) = (self.parents.clone(), self.limit.clone());
-        let task = self.tasks.spawn(async move {
+        let task = self.s.tasks.spawn(async move {
             let done = crate::parents::group(&parents, group, &limit).await;
             (drop(permit), done).1
         });
         for (pos, call, at) in heads {
-            self.open.insert(pos, Open { call, at, task: task.clone(), chunks: vec![] });
+            let held = self.s.priors.remove(&pos).map(crate::cutoff::Held::new);
+            self.s.open.insert(pos, Open { call, at, task: task.clone(), chunks: vec![], held });
         }
         Ok(())
     }
 
     async fn flush(&mut self, sink: &mut Sink) -> Result<()> {
-        self.since = None;
-        for (pos, chunk) in self.fill.flush(sink).await? {
-            let at = self.open.get_mut(&pos).map(|o| &mut o.chunks).or_else(|| self.ended.get_mut(&pos));
-            at.into_iter().for_each(|c| c.push(chunk));
-        }
+        self.s.since = None;
+        let placed = self.s.fill.flush(sink).await?;
+        self.record(placed);
         Ok(())
     }
 
     async fn drain(&mut self, sink: &mut Sink, all: bool) -> Result<()> {
-        let mut left = (self.open.len() + 1) * AHEAD;
+        let mut left = (self.s.open.len() + 1) * AHEAD;
         loop {
-            while let Some(done) = self.tasks.try_join_next() {
+            while let Some(done) = self.s.tasks.try_join_next() {
                 check(done)?;
             }
             self.parents.calls()?.into_iter().for_each(|c| sink.call(c));
             match self.out.1.try_recv().ok() {
                 Some(out) if !all && left == 1 => {
-                    self.wake.notify_one();
+                    self.s.wake.notify_one();
                     return self.take(out, sink).await;
                 }
                 Some(out) => (left = left.saturating_sub(1), self.take(out, sink).await?).1,
-                None if all && (!self.open.is_empty() || !self.tasks.is_empty()) => tokio::select! {
-                    Some(out) = self.out.1.recv(), if !self.open.is_empty() => self.take(out, sink).await?,
-                    Some(done) = self.tasks.join_next(), if !self.tasks.is_empty() => check(done)?,
+                None if all && (!self.s.open.is_empty() || !self.s.tasks.is_empty()) => tokio::select! {
+                    Some(out) = self.out.1.recv(), if !self.s.open.is_empty() => self.take(out, sink).await?,
+                    Some(done) = self.s.tasks.join_next(), if !self.s.tasks.is_empty() => check(done)?,
                     _ = sink.due() => (self.flush(sink).await?, sink.publish(Round::Interval).await?).1,
                 },
                 None => return Ok(()),
@@ -271,20 +286,15 @@ impl Expand {
 
 impl Driver for Expand {
     fn inputs(&self) -> Vec<InputSpec> {
-        let mut leaves = vec![];
-        stamp::leaves(&self.parents.spec.params, &mut leaves);
-        let computed: BTreeSet<&str> = self.unstored.iter().map(|c| c.stage.column.as_str()).collect();
-        self.unstored.iter().for_each(|c| stamp::leaves(&c.stage.params, &mut leaves));
-        let columns = [ADDR, "_id", "_pos"]
-            .into_iter()
-            .chain(leaves.into_iter().map(|l| l.0).filter(|n| !computed.contains(n)))
-            .map(String::from)
-            .collect();
-        vec![InputSpec { table: self.parents.spec.over, ordered: true, columns }]
+        crate::cutoff::expand_inputs(&self.parents.spec, &self.s.unstored)
     }
 
     fn skips(&self, table: TableId) -> BTreeSet<FileId> {
         if table == self.parents.spec.over { self.reuse.skips() } else { Default::default() }
+    }
+
+    fn skip_cursor(&self, table: TableId) -> Option<crate::cutoff::CoveredCursor> {
+        (table == self.parents.spec.over).then(|| self.reuse.cursor().clone())
     }
 
     fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
@@ -303,9 +313,10 @@ impl Driver for Expand {
             let deleted = self.reuse.deleted();
             self.void(deleted, sink).await?;
             sink.read(&[file]);
-            let (batch, had_fail) = crate::writer::apply_unstored(&self.unstored, batch, file, sink).await?;
+            let (batch, had_fail) =
+                crate::writer::apply_unstored(&self.s.unstored, batch, file, sink).await?;
             self.reuse.failed |= had_fail;
-            let selected = self.reuse.select(&self.parents.spec, file, &batch, &self.vet.0)?;
+            let selected = self.reuse.select(&self.parents.spec, file, &batch, &self.s.vet.0)?;
             let deleted = self.reuse.deleted();
             self.void(deleted, sink).await?;
             if selected.len() >= 1024 {
@@ -313,9 +324,9 @@ impl Driver for Expand {
             }
             let mut run = Vec::with_capacity(selected.len());
             for (r, head) in selected {
-                if let Some(i) = self.vet.0.iter().position(|rg| rg.contains(&head.pos)) {
-                    let doubt = self.vet.0.remove(i);
-                    if self.open.get(&head.pos).is_some_and(|o| o.call == head.call) {
+                if let Some(i) = self.s.vet.0.iter().position(|rg| rg.contains(&head.pos)) {
+                    let doubt = self.s.vet.0.remove(i);
+                    if self.s.open.get(&head.pos).is_some_and(|o| o.call == head.call) {
                         continue;
                     }
                     self.void(vec![doubt], sink).await?;
@@ -331,13 +342,11 @@ impl Driver for Expand {
                 sink.downstream(Msg::Void(orphans)).await;
             }
             for ((r, head), act) in run.into_iter().zip(actions) {
-                let crate::reuse::Action::Run(stale) = act else { continue };
-                if stale {
-                    sink.downstream(Msg::Void(vec![PosRange::children(head.pos.clone())])).await;
-                }
-                let tx = crate::parents::Tx::new(head.pos.clone(), self.out.0.clone(), self.wake.clone());
-                self.pending.push(Parent::new(batch.slice(r, 1), head, tx));
-                if self.pending.len() >= self.limit.rows() {
+                let crate::reuse::Action::Run(prior) = act else { continue };
+                prior.map(|p| self.s.priors.insert(head.pos.clone(), p));
+                let tx = crate::parents::Tx::new(head.pos.clone(), self.out.0.clone(), self.s.wake.clone());
+                self.s.pending.push(Parent::new(batch.slice(r, 1), head, tx));
+                if self.s.pending.len() >= self.limit.rows() {
                     self.launch(sink).await?;
                 }
             }
@@ -353,19 +362,19 @@ impl Driver for Expand {
     fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.drain(sink, false).await?;
-            if !self.vet.0.is_empty() && std::mem::replace(&mut self.vet.1, true) {
+            if !self.s.vet.0.is_empty() && std::mem::replace(&mut self.s.vet.1, true) {
                 self.settle(sink).await?;
             }
-            if self.since.is_some() { self.flush(sink).await } else { Ok(()) }
+            if self.s.since.is_some() { self.flush(sink).await } else { Ok(()) }
         })
     }
 
     fn idle(&self) -> bool {
-        self.open.is_empty()
+        self.s.open.is_empty()
     }
 
     fn wake_on(&mut self, wake: Arc<tokio::sync::Notify>) -> bool {
-        (self.wake = wake, true).1
+        (self.s.wake = wake, true).1
     }
 
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {

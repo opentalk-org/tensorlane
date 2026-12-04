@@ -4,7 +4,7 @@ use crate::ast::{Arg, Expr, SqlPart, TypeExpr};
 use crate::tvar::{TableSeed, eval_str_with, expr_to_json_with};
 use fg_logic::ir::{GraphSpec, Name, Node, Target};
 use fg_logic::keys;
-use fg_model::ids::Key;
+use fg_model::ids::{Domain, Key};
 use fg_model::rpc::{RunOptions, TableOptions, WorkerDef};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -61,6 +61,13 @@ pub struct PlanReport {
     pub new_nodes: usize,
 }
 
+/// Deterministic BLAKE3 key for a SQL view from its normalized SQL text and bound params.
+pub fn sql_view_key(sql: &str, params: &str) -> Key {
+    let norm_sql: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let norm_params = match params.trim() { "" | "null" | "{}" => "{}", other => other };
+    Key::derive(Domain::Recipe, &[b"sql_view", norm_sql.as_bytes(), norm_params.as_bytes()])
+}
+
 /// Compute static cache-hit vs stale status per node without starting any workers.
 pub fn plan_diff(
     lowered: &Lowered,
@@ -75,17 +82,11 @@ pub fn plan_diff(
     let mut plan = PlanReport::default();
 
     for (name, node) in &lowered.graph.nodes {
-        if selected.as_ref().is_some_and(|sel| !sel.contains(name)) {
-            continue;
-        }
+        if selected.as_ref().is_some_and(|sel| !sel.contains(name)) { continue; }
         let (label, rec_id) = match name {
-            Name::Column { table, column } => {
-                (format!("{table}.{column}"), (table.as_str(), column.as_str()))
-            }
+            Name::Column { table, column } => (format!("{table}.{column}"), (table.as_str(), column.as_str())),
             Name::Rows(t) | Name::View(t) | Name::Actor(t) | Name::Value(t) => (t.clone(), (t.as_str(), "")),
-            Name::Writer { table, source } => {
-                (format!("{table}<-{source}"), (table.as_str(), source.as_str()))
-            }
+            Name::Writer { table, source } => (format!("{table}<-{source}"), (table.as_str(), source.as_str())),
         };
         let (op_opt, rkey_opt) = match node {
             Node::Column { op, params, constants, .. }
@@ -94,16 +95,20 @@ pub fn plan_diff(
             | Node::Actor { op, params, constants } => {
                 (Some(op), Some(keys::recipe_key(&op.op_key, &constants.0, &keys::binding(params.values()))))
             }
-            Node::View { .. } | Node::Writer { .. } => (None, None),
+            Node::View { sql, params } => (None, Some(sql_view_key(sql, params))),
+            Node::Writer { .. } => (None, None),
         };
         let status = match (op_opt, rkey_opt) {
             (Some(op), Some(rk)) => match (ops_map.get(op.name.as_str()), rec_map.get(&rec_id)) {
                 (None, None) => PlanStatus::New,
                 (Some(&sk), _) if sk != op.op_key => PlanStatus::StaleOp,
-                (_, Some(&sr)) if sr != Key::default() && sr != op.op_key && sr != rk => {
-                    PlanStatus::StaleRecipe
-                }
+                (_, Some(&sr)) if sr != Key::default() && sr != op.op_key && sr != rk => PlanStatus::StaleRecipe,
                 _ => PlanStatus::Cached,
+            },
+            (None, Some(sk)) => match rec_map.get(&rec_id) {
+                None => PlanStatus::New,
+                Some(&sr) if sr != Key::default() && sr != sk => PlanStatus::StaleRecipe,
+                Some(_) => PlanStatus::Cached,
             },
             _ if rec_map.contains_key(&rec_id)
                 || matches!(name, Name::Writer { table, .. } if rec_map.contains_key(&(table.as_str(), ""))) =>
@@ -118,11 +123,8 @@ pub fn plan_diff(
             PlanStatus::New => plan.new_nodes += 1,
         }
         plan.entries.push(PlanEntry {
-            node: label,
-            op_name: op_opt.map(|o| o.name.clone()),
-            op_key: op_opt.map(|o| o.op_key),
-            recipe_key: rkey_opt,
-            status,
+            node: label, op_name: op_opt.map(|o| o.name.clone()),
+            op_key: op_opt.map(|o| o.op_key), recipe_key: rkey_opt, status,
         });
     }
     plan

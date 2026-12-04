@@ -39,6 +39,9 @@ pub(crate) trait Driver: Send {
     fn skips(&self, _table: TableId) -> BTreeSet<fg_model::ids::FileId> {
         BTreeSet::new()
     }
+    fn skip_cursor(&self, _table: TableId) -> Option<crate::cutoff::CoveredCursor> {
+        None
+    }
     fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>>;
     fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>>;
     fn wake<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {

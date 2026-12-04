@@ -2145,6 +2145,7 @@ version = "0.5.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
+ "blake3",
  "fg-link",
  "fg-logic",
  "fg-model",

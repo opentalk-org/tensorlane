@@ -1,6 +1,8 @@
 //! 1→N parent reuse (`coverage` + `version_diff`), cell `Writer`, and 1→N `_id` `Probe`.
 
 use crate::cell::ADDR;
+pub(crate) use crate::cutoff::under;
+use crate::cutoff::{CoveredCursor, Prior, live_fragments, prior_hashes};
 use crate::engine::Sink;
 use crate::expand::Spec;
 pub(crate) use crate::records::{Flushed, Writer, sorted};
@@ -18,7 +20,9 @@ use futures::{StreamExt, stream::BoxStream};
 use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+#[derive(Default)]
 enum Refresh {
+    #[default]
     None,
     All,
     Ids(BTreeSet<String>),
@@ -27,11 +31,13 @@ enum Refresh {
 #[derive(Clone)]
 pub(crate) enum Action {
     Skip,
-    Run(bool),
+    Run(Option<Prior>),
 }
 
+#[derive(Default)]
 pub(crate) struct Reuse {
     covered: BTreeMap<FileId, (u64, u64, bool)>,
+    cursor: CoveredCursor,
     reads: BTreeSet<String>,
     refresh: Refresh,
     rank: Option<i64>,
@@ -87,8 +93,6 @@ impl Reuse {
         };
         let (version, sampled) =
             (lease.lance.iter().find(|l| l.0 == spec.over).map(|l| l.1), lease.options.limit.is_some());
-        let (seen, failed, failed_cells, live_cols, voids, gone, stale) =
-            (BTreeSet::new(), sampled, BTreeSet::new(), BTreeSet::new(), vec![], BTreeSet::new(), None);
         let empty_parents = lease
             .state
             .coverage
@@ -96,8 +100,8 @@ impl Reuse {
             .filter(|c| c.table_id == lease.table && c.column_name.starts_with("__fg_0:"))
             .map(|c| c.op_key)
             .collect();
-        let (rank, recipe) = (spec.rank, recipe(op));
-        Reuse {
+        let (rank, recipe, failed) = (spec.rank, recipe(op), sampled);
+        let mut r = Reuse {
             covered,
             reads,
             refresh,
@@ -105,15 +109,12 @@ impl Reuse {
             sampled,
             version,
             recipe,
-            seen,
             failed,
-            failed_cells,
-            live_cols,
-            voids,
-            gone,
-            stale,
             empty_parents,
-        }
+            ..Default::default()
+        };
+        r.cursor = CoveredCursor::from_set(&live_fragments(&lease.state.files, spec.over), &r.skips());
+        r
     }
 
     pub(crate) fn live_cols(mut self, lease: &Lease, spec: &Spec, g: &fg_logic::ir::GraphSpec) -> Reuse {
@@ -134,12 +135,7 @@ impl Reuse {
 
     pub(crate) async fn diffed(mut self, store: &Store, lease: &Lease, spec: &Spec) -> Result<Reuse> {
         let Some(now) = self.version else { return Ok(self) };
-        let live =
-            |f: &FileId| {
-                lease.state.files.iter().any(|l| {
-                    l.table_id == spec.over && l.retired.is_none() && l.id == l.fragment && l.id == *f
-                })
-            };
+        let live = live_fragments(&lease.state.files, spec.over);
         let olds: BTreeSet<u64> = self.covered.values().map(|c| c.0).filter(|v| *v < now).collect();
         for old in olds {
             let diff = fg_store::tables::version_diff(store, spec.over, old, now).await?;
@@ -148,7 +144,7 @@ impl Reuse {
             self.voids.extend(gone.map(|d| PosRange::children(under(spec.rank, d.1))));
             self.moved(old, &diff.moved);
         }
-        self.covered.retain(|f, _| live(f));
+        self.covered.retain(|f, _| live.binary_search(f).is_ok());
         let cols = crate::stages::transitive_cols(spec.over, &self.reads, &lease.state.recipes);
         for f in lease.state.files.iter().filter(|f| f.table_id == spec.over && f.retired.is_none()) {
             if f.column_name.as_deref().is_some_and(|c| cols.contains(c))
@@ -157,14 +153,28 @@ impl Reuse {
                 self.covered.remove(&f.fragment);
             }
         }
+        let skips = self.skips();
+        self.cursor = CoveredCursor::from_set(&live, &skips);
+        self.seen = skips;
         let static_reads: BTreeSet<String> = self.reads.difference(&self.live_cols).cloned().collect();
-        self.failed_cells = if static_reads.is_empty() {
+        self.failed_cells = if static_reads.is_empty() || self.short_circuits(lease, spec) {
             BTreeSet::new()
         } else {
             crate::flight::failed_cells(store, lease, spec.over, Some(&static_reads)).await?
         };
-        self.seen = self.skips();
         Ok(self)
+    }
+
+    pub(crate) fn cursor(&self) -> &CoveredCursor {
+        &self.cursor
+    }
+
+    pub(crate) fn short_circuits(&self, lease: &Lease, spec: &Spec) -> bool {
+        matches!(self.refresh, Refresh::None)
+            && !lease.options.follow
+            && !lease.options.live.contains(&spec.over)
+            && !lease.inputs.iter().any(|i| i.table == spec.over)
+            && !self.cursor.has_uncovered(&live_fragments(&lease.state.files, spec.over))
     }
 
     pub(crate) fn skips(&self) -> BTreeSet<FileId> {
@@ -174,12 +184,11 @@ impl Reuse {
 
     pub(crate) fn skip(&mut self, file: FileId, id: &str) -> bool {
         self.seen.insert(file);
-        let again = match &self.refresh {
-            Refresh::None => false,
-            Refresh::All => true,
-            Refresh::Ids(ids) => ids.contains(id),
-        };
-        !again && self.covered.get(&file).is_some_and(|c| c.2)
+        match &self.refresh {
+            Refresh::None => self.cursor.is_covered(file) || self.covered.get(&file).is_some_and(|c| c.2),
+            Refresh::All => false,
+            Refresh::Ids(ids) => !ids.contains(id) && self.covered.get(&file).is_some_and(|c| c.2),
+        }
     }
 
     pub(crate) fn select(
@@ -299,9 +308,10 @@ impl Reuse {
             let ranges: Vec<PosRange> = parents.iter().map(|(p, _)| PosRange::children(p.clone())).collect();
             let gone = &mut self.gone;
             let hits = crate::drivers::void_stored_hits(sink, output, &ranges, |a| gone.insert(a)).await?;
-            return Ok(hits.into_iter().map(Action::Run).collect());
+            self.voids.extend(hits.into_iter().zip(ranges).filter_map(|(h, rg)| h.then_some(rg)));
+            return Ok(vec![Action::Run(None); parents.len()]);
         }
-        let Some(out_tv) = output else { return Ok(vec![Action::Run(false); parents.len()]) };
+        let Some(out_tv) = output else { return Ok(vec![Action::Run(None); parents.len()]) };
         let full_scan = self.covered.is_empty() && !self.sampled;
         let start = if full_scan {
             self.rank.map(|r| Pos(vec![r]))
@@ -309,12 +319,11 @@ impl Reuse {
             Some(PosRange::children(parents[0].0.clone()).lo)
         };
         self.open_stale(sink, out_tv, start.as_ref()).await?;
-        let (mut actions, mut gone) =
+        let (mut pending, mut gone) =
             (Vec::with_capacity(parents.len()), BTreeMap::<FileId, Vec<u32>>::new());
         let in_rank = |q: &Pos, r: Option<i64>| r.is_none_or(|k| q.0.first() == Some(&k));
         for (p, call) in parents {
-            let range = PosRange::children(p.clone());
-            let mut matched = vec![];
+            let (range, mut matched) = (PosRange::children(p.clone()), vec![]);
             loop {
                 while let Some((_, q, _)) = self.stale.as_ref().and_then(|s| s.held.front()) {
                     if q >= &range.lo && !range.contains(q) {
@@ -335,19 +344,15 @@ impl Reuse {
             let want = matches!(self.refresh, Refresh::None).then(|| keys::child_stamp(call, 0).0);
             let hit = (!matched.is_empty() && want.is_some_and(|w| matched[0].2 == Some(w)))
                 || (matched.is_empty() && want.is_some() && self.empty_parents.contains(call));
-            if hit {
-                actions.push(Action::Skip);
-            } else {
-                let mut any = false;
-                for (a, _, _) in matched.into_iter().filter(|(a, _, _)| self.gone.insert(*a)) {
-                    gone.entry(FileId(a >> 32)).or_default().push(a as u32);
-                    any = true;
-                }
-                actions.push(Action::Run(any));
-            }
+            pending.push((!hit).then(|| matched.into_iter().map(|(a, _, _)| a).collect::<Vec<_>>()));
         }
         gone.into_iter().for_each(|(f, offs)| sink.void(f, offs));
-        Ok(actions)
+        let groups: Vec<Vec<u64>> = pending.iter().filter_map(|p| p.clone()).collect();
+        let mut priors = prior_hashes(&sink.store, out_tv, &groups).await?.into_iter();
+        Ok(pending
+            .into_iter()
+            .map(|p| p.map_or(Action::Skip, |_| Action::Run(priors.next().flatten())))
+            .collect())
     }
 
     pub(crate) async fn drain_orphans(
@@ -383,10 +388,6 @@ impl Reuse {
         let version = (!self.failed).then_some(self.version.unwrap_or(0))?;
         Some(Expanded { table, version, name, op_key, recipe, fragments })
     }
-}
-
-pub(crate) fn under(rank: Option<i64>, p: Pos) -> Pos {
-    rank.map_or(p.clone(), |k| Pos([&[k][..], &p.0].concat()))
 }
 
 struct Stale {

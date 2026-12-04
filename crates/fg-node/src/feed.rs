@@ -24,6 +24,7 @@ struct Input {
     ordered: bool,
     columns: Option<BTreeSet<String>>,
     skip: BTreeSet<FileId>,
+    cursor: Option<crate::cutoff::CoveredCursor>,
     voids: Vec<PosRange>,
 }
 
@@ -40,14 +41,17 @@ fn inputs(drivers: &[Box<dyn Driver>], table: TableId) -> Vec<Input> {
             .filter(|s| !routed(drivers, d, s.table, table) || d.resumed())
             .collect::<Vec<_>>()
     };
-    let specs = drivers.iter().flat_map(|d| fed(d.as_ref()).into_iter().map(|s| (d.skips(s.table), s)));
-    for (skip, spec) in specs.collect::<Vec<_>>() {
+    let specs = drivers
+        .iter()
+        .flat_map(|d| fed(d.as_ref()).into_iter().map(|s| (d.skips(s.table), d.skip_cursor(s.table), s)));
+    for (skip, cursor, spec) in specs.collect::<Vec<_>>() {
         let Some(i) = inputs.iter().position(|i| i.table == spec.table).map(|i| &mut inputs[i]) else {
             let (table, ordered, columns, voids) = (spec.table, spec.ordered, listed(&spec), vec![]);
-            inputs.push(Input { table, ordered, columns, skip, voids });
+            inputs.push(Input { table, ordered, columns, skip, cursor, voids });
             continue;
         };
         i.skip = i.skip.intersection(&skip).copied().collect();
+        i.cursor = None;
         i.ordered |= spec.ordered;
         i.columns = i.columns.take().zip(listed(&spec)).map(|(a, b)| a.into_iter().chain(b).collect());
     }
@@ -56,14 +60,13 @@ fn inputs(drivers: &[Box<dyn Driver>], table: TableId) -> Vec<Input> {
             for i in inputs.iter_mut().filter(|i| i.table == s.table) {
                 if !d.emits() {
                     i.skip.clear();
+                    i.cursor = None;
                 }
                 i.columns = i.columns.take().zip(listed(&s)).map(|(a, b)| a.into_iter().chain(b).collect());
             }
         }
     }
-    for i in &mut inputs {
-        i.voids = drivers.iter().flat_map(|d| d.voids(i.table)).collect();
-    }
+    inputs.iter_mut().for_each(|i| i.voids = drivers.iter().flat_map(|d| d.voids(i.table)).collect());
     inputs
 }
 
@@ -206,7 +209,7 @@ fn committed(
         let span = f.and_then(|f| serde_json::from_str::<(Pos, Pos)>(&f.span).ok());
         span.is_some_and(|(lo, hi)| i.voids.iter().any(|r| r.contains(&lo) && r.contains(&hi)))
     };
-    let fragments = fragments.into_iter().filter(|&f| !dealt && !i.skip.contains(&f) && !voided(f)).collect();
+    let fragments = crate::cutoff::filter_fragments(fragments, dealt, i.cursor.as_ref(), &i.skip, voided);
     let (fragments, gated) = merge::gated(fragments, &files, (gated && first, i.ordered));
     let head = lease.heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
     let queue = Fragments::new(fragments, gated);

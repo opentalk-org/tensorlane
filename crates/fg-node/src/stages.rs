@@ -83,7 +83,10 @@ pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
     }
     let state = &lease.state;
     let keeps = |k: Key| state.keeps.iter().chain(&lease.options.keep).filter(move |(n, _)| *n == k);
-    let files: Vec<File> = state.files.iter().filter(|f| f.table_id == lease.table).cloned().collect();
+    let mut by_frag: BTreeMap<FileId, Vec<File>> = BTreeMap::new();
+    for f in state.files.iter().filter(|f| f.table_id == lease.table) {
+        by_frag.entry(f.fragment).or_default().push(f.clone());
+    }
     let mut stages: Vec<Stage> = vec![];
     for name in names {
         let (Name::Column { column, .. }, Some(Node::Column { op, params, constants, store })) =
@@ -100,7 +103,11 @@ pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
         crate::stamp::leaves(&st.params, &mut read);
         let upstream: Vec<BTreeSet<FileId>> =
             stages.iter().filter(|u: &&Stage| read.iter().any(|r| r.0 == u.column)).map(covered).collect();
-        let now = |c: &Coverage| fg_store::keep::reads(&c.column_name, c.fragment, &state.recipes, &files);
+        let empty = vec![];
+        let now = |c: &Coverage| {
+            let fs = by_frag.get(&c.fragment).unwrap_or(&empty);
+            fg_store::keep::reads(&c.column_name, c.fragment, &state.recipes, fs)
+        };
         let open = |c: &Coverage| upstream.iter().any(|u| !u.contains(&c.fragment)) || c.files_read != now(c);
         st.coverage.retain(|c| c.column_name != *column || !open(c));
         let runs = state.cache.iter().filter(|(k, _)| st.keys.contains(k));
@@ -193,6 +200,19 @@ pub(crate) fn covered(stage: &Stage) -> BTreeSet<FileId> {
         })
         .map(|c| c.fragment)
         .collect()
+}
+
+pub(crate) fn covered_cursor(stage: &Stage, live: &[FileId]) -> crate::cutoff::CoveredCursor {
+    let mut cov = covered(stage);
+    cov.retain(|f| live.binary_search(f).is_ok());
+    crate::cutoff::CoveredCursor::from_set(live, &cov)
+}
+
+pub(crate) fn needs_warm(lease: &Lease, stage: &Stage, live: &[FileId], sliced: &BTreeSet<String>) -> bool {
+    let live_in = lease.options.follow
+        || lease.options.live.contains(&lease.table)
+        || lease.inputs.iter().any(|i| i.table == lease.table);
+    live_in || !sliced.is_empty() || covered_cursor(stage, live).has_uncovered(live)
 }
 
 type Hit = (ArrayRef, Ref, Meta);

@@ -248,6 +248,7 @@ impl Rescan {
             ordered: true,
             columns: super::listed(spec),
             skip: Default::default(),
+            cursor: None,
             voids: vec![],
         };
         Rescan { store, lease, input, region }

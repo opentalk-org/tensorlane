@@ -53,15 +53,16 @@ pub(crate) async fn build(
     for mut spec in crate::stages::expansions(lease, ir)? {
         let unstored = crate::writer::unstored_for(node, lease, ir, spec.over, &spec.params).await?;
         spec.streams.extend(unstored.iter().map(|c| c.stage.recipe()));
-        let worker = lease.env.workers.iter().find(|w| w.ops.iter().any(|l| l.op == spec.op.name));
-        let workers = worker.map_or(1, |w| w.count.max(1) as usize);
-        let slots = slots(node, lease, &spec.op, workers, true).await?.fed(feeds(node, lease, &spec.params)?);
-        let v = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
-        let in_flight = workers * spec.op.exec.concurrency.max(1) as usize;
         let reuse = crate::reuse::Reuse::of(lease, &spec)
             .live_cols(lease, &spec, &ir.graph)
             .diffed(&node.store, lease, &spec)
             .await?;
+        let worker = lease.env.workers.iter().find(|w| w.ops.iter().any(|l| l.op == spec.op.name));
+        let workers = worker.map_or(1, |w| w.count.max(1) as usize);
+        let warm = !reuse.short_circuits(lease, &spec);
+        let slots = slots(node, lease, &spec.op, workers, warm).await?.fed(feeds(node, lease, &spec.params)?);
+        let v = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
+        let in_flight = workers * spec.op.exec.concurrency.max(1) as usize;
         let live = lease.options.follow
             || !lease.options.live.is_empty()
             || lease.inputs.iter().any(|i| !i.producers.is_empty());
@@ -76,24 +77,24 @@ pub(crate) async fn build(
     for writer in crate::writer::writers(lease, ir)? {
         drivers.push(writer.start(node, lease, ir).await?);
     }
+    let live_frags = crate::cutoff::live_fragments(&lease.state.files, lease.table);
     let mut columns = vec![];
     for (idx, mut stage) in crate::stages::stages(lease, ir)?.into_iter().enumerate() {
-        let assigned = lease.env.workers.iter().any(|w| w.ops.iter().any(|o| o.op == stage.op.name));
-        if !assigned {
+        if !lease.env.workers.iter().any(|w| w.ops.iter().any(|o| o.op == stage.op.name)) {
             let profile = stage.op.exec.profile.as_deref().unwrap_or("cpu").parse()?;
             stage.slots =
                 crate::budget::size(profile, &node.host.limits, node.host.budget)?.processes as usize;
         }
         let single = stage.op.exec.batch.is_none() && stage.op.exec.timeout_ms.is_some();
-        let queued = if single { 1 } else { crate::batcher::QUEUED as u32 };
-        let slots = slots(node, lease, &stage.op, stage.slots, idx == 0)
+        let (queued, key) = (if single { 1 } else { crate::batcher::QUEUED as u32 }, stage.op.op_key);
+        let sliced = lease.options.slice.iter().filter(|s| s.0 == key).flat_map(|s| s.1.clone()).collect();
+        let warm = idx == 0 && crate::stages::needs_warm(lease, &stage, &live_frags, &sliced);
+        let slots = slots(node, lease, &stage.op, stage.slots, warm)
             .await?
             .depth(stage.op.exec.concurrency.max(1) * queued)
             .fed(feeds(node, lease, &stage.params)?);
-        let key = stage.op.op_key;
         let mut column = crate::cell::Column::new(stage, node.store.clone(), slots);
-        column.sliced = lease.options.slice.iter().filter(|s| s.0 == key).flat_map(|s| s.1.clone()).collect();
-        column.only = lease.options.only.contains(&key);
+        (column.sliced, column.only) = (sliced, lease.options.only.contains(&key));
         columns.push(column);
     }
     if !columns.is_empty() {

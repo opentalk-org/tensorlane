@@ -206,7 +206,14 @@ async fn a_lone_in_order_input_of_one_writer_holds_its_edge_credit_until_its_row
 #[test]
 fn an_in_order_input_holds_its_writer_whichever_lease_was_granted_first() {
     let skip = Default::default();
-    let input = super::super::Input { table: TableId(1), ordered: true, columns: None, skip, voids: vec![] };
+    let input = super::super::Input {
+        table: TableId(1),
+        ordered: true,
+        columns: None,
+        skip,
+        cursor: None,
+        voids: vec![],
+    };
     let listed = |n: u64| fg_model::lease::LiveInput {
         table: TableId(1),
         ordered: true,

@@ -168,3 +168,69 @@ async fn load_tvar_and_seed_tables_inline_jsonl_parquet() {
     assert_eq!(inline.len(), 2);
     assert_eq!(inline[0]["v"], 2);
 }
+
+#[tokio::test]
+async fn status_and_explain_detect_sql_view_edit_and_root_table_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    let store_uri = store_dir.display().to_string();
+    let lane = dir.path().join("pipe.tlane");
+    let lane_v1 = r#"
+let items $= [{ id: "1", x: 10 }, { id: "2", x: 3 }]
+let filtered $= sql`SELECT _id, id, x FROM ${items} WHERE x > 5`
+"#;
+    std::fs::write(&lane, lane_v1).unwrap();
+
+    let embed = Embed::open(Config::at(&store_uri).await.unwrap()).await.unwrap();
+    let job = run_file(&embed, &lane, LaneRunOpts::default()).await.unwrap();
+    assert_eq!(embed.wait(&job).await.unwrap(), fg_model::record::JobState::Succeeded);
+
+    // 1. Freshly run: both items and filtered are InSync with non-empty build_key.
+    let rep1 = crate::lane_status::status_file_with_vars(&embed, &lane, &[], &store_uri, "demo")
+        .await
+        .unwrap();
+    assert!(rep1.stale.is_empty(), "expected no stale tables after run: {:?}", rep1.stale);
+    let f1 = rep1.in_sync.iter().find(|e| e.name == "filtered").expect("filtered in sync");
+    let bk1 = f1.build_key.clone().expect("build_key present");
+    assert_eq!(bk1.len(), 32);
+
+    // 2. Edit SQL view WHERE clause -> filtered flips to Stale with "SQL view definition changed".
+    let lane_v2 = lane_v1.replace("WHERE x > 5", "WHERE x > 8");
+    std::fs::write(&lane, &lane_v2).unwrap();
+    let rep_sql = crate::lane_status::status_file_with_vars(&embed, &lane, &[], &store_uri, "demo")
+        .await
+        .unwrap();
+    assert_eq!(rep_sql.stale.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["filtered"]);
+    let exp_sql =
+        crate::lane_status::explain_file_with_vars(&embed, &lane, "filtered", &[], &store_uri, "demo")
+            .await
+            .unwrap();
+    assert_eq!(exp_sql.bucket, fg_lane::DriftBucket::Stale);
+    assert!(
+        exp_sql.root_causes.iter().any(|c| c.reason.contains("SQL view definition changed")),
+        "{:?}",
+        exp_sql.root_causes
+    );
+    assert_ne!(exp_sql.build_key.as_deref(), Some(bk1.as_str()));
+
+    // 3. Revert SQL edit, append a row to root table `items` (v1 -> v2) -> filtered flips to Stale.
+    std::fs::write(&lane, lane_v1).unwrap();
+    let extra = json_to_batch(r#"[{"id": "3", "x": 42}]"#).unwrap();
+    embed.rpc(Rpc::Append { table: "items".into() }, vec![extra]).await.unwrap();
+
+    let rep_root = crate::lane_status::status_file_with_vars(&embed, &lane, &[], &store_uri, "demo")
+        .await
+        .unwrap();
+    assert_eq!(rep_root.stale.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["filtered"]);
+    let exp_root =
+        crate::lane_status::explain_file_with_vars(&embed, &lane, "filtered", &[], &store_uri, "demo")
+            .await
+            .unwrap();
+    assert_eq!(exp_root.bucket, fg_lane::DriftBucket::Stale);
+    assert!(
+        exp_root.root_causes.iter().any(|c| c.reason == "root table 'items' changed (v1 -> v2)"),
+        "{:?}",
+        exp_root.root_causes
+    );
+    assert_ne!(exp_root.build_key.as_deref(), Some(bk1.as_str()));
+}
