@@ -283,45 +283,44 @@ function buildExplorerHtml(webview, initData) {
     overflow: hidden;
   }
 
-  /* Top toolbar */
+  /* Top toolbar — minimal borderless VS Code native */
   .topbar {
-    min-height: 36px;
-    padding: 4px 10px;
+    height: 36px;
+    padding: 0 12px;
     display: flex;
     align-items: center;
-    gap: 8px;
-    border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.22));
+    gap: 6px;
+    border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.16));
     flex-shrink: 0;
-    overflow-x: auto;
   }
   .tbl-title {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     white-space: nowrap;
   }
   .tbl-name {
-    font-weight: 700;
+    font-weight: 600;
     font-size: 13px;
+    letter-spacing: -0.01em;
     font-family: var(--vscode-editor-font-family, monospace);
   }
   .tier-badge {
     font-family: var(--vscode-editor-font-family, monospace);
     font-size: 11px;
-    padding: 1px 5px;
-    border-radius: 3px;
-    background: rgba(128,128,128,0.16);
-    color: var(--vscode-textLink-foreground, #4daafc);
-    font-weight: 600;
+    color: var(--vscode-descriptionForeground, rgba(160,160,160,0.8));
+    opacity: 0.75;
   }
   .sync-badge {
     font-size: 11px;
-    opacity: 0.75;
+    color: var(--vscode-descriptionForeground);
+    opacity: 0.7;
     white-space: nowrap;
   }
   .meta-pill {
     font-size: 11px;
-    opacity: 0.68;
+    color: var(--vscode-descriptionForeground);
+    opacity: 0.75;
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
@@ -329,24 +328,30 @@ function buildExplorerHtml(webview, initData) {
   select.ctrl-select {
     height: 24px;
     padding: 0 6px;
-    font-size: 11.5px;
-    color: var(--vscode-dropdown-foreground, var(--vscode-foreground));
-    background: var(--vscode-dropdown-background, var(--vscode-input-background));
-    border: 1px solid var(--vscode-dropdown-border, rgba(128,128,128,0.28));
-    border-radius: 3px;
+    font-size: 11px;
+    color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
     outline: none;
-    max-width: 210px;
+    cursor: pointer;
+    max-width: 150px;
+  }
+  select.ctrl-select:hover {
+    background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,0.14));
+    color: var(--vscode-foreground);
   }
   select.ctrl-select:focus {
     border-color: var(--vscode-focusBorder, #007acc);
+    background: var(--vscode-dropdown-background, var(--vscode-input-background));
   }
   button.tb-btn {
     height: 24px;
-    padding: 0 8px;
-    border: 1px solid rgba(128,128,128,0.24);
-    border-radius: 3px;
-    background: rgba(128,128,128,0.08);
-    color: var(--vscode-foreground);
+    padding: 0 7px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--vscode-descriptionForeground, var(--vscode-foreground));
     cursor: pointer;
     font-size: 11.5px;
     white-space: nowrap;
@@ -355,76 +360,78 @@ function buildExplorerHtml(webview, initData) {
     gap: 4px;
   }
   button.tb-btn:hover {
-    background: rgba(128,128,128,0.2);
+    background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,0.16));
+    color: var(--vscode-foreground);
   }
   button.tb-btn:disabled {
-    opacity: 0.4;
+    opacity: 0.35;
     cursor: default;
   }
   button.tb-btn.primary {
     background: var(--vscode-button-background, #0e639c);
     color: var(--vscode-button-foreground, #fff);
-    border-color: transparent;
+    padding: 0 9px;
+    font-weight: 500;
   }
   button.tb-btn.primary:hover {
     background: var(--vscode-button-hoverBackground, #1177bb);
+    color: var(--vscode-button-foreground, #fff);
   }
   button.tb-btn.active {
-    border-color: var(--vscode-focusBorder, #007acc);
-    background: rgba(0, 122, 204, 0.16);
+    background: rgba(128,128,128,0.2);
+    color: var(--vscode-foreground);
   }
 
-  /* Filter / SQL bar */
+  /* Filter / SQL bar — full-width, single-line, zero clipping */
   .filterbar {
-    padding: 5px 10px;
+    height: 34px;
+    padding: 0 12px;
     display: flex;
     align-items: center;
-    gap: 6px;
-    border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.2));
-    background: var(--vscode-sideBar-background, rgba(128,128,128,0.04));
+    gap: 8px;
+    border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.16));
+    background: transparent;
     flex-shrink: 0;
   }
   .mode-group {
     display: inline-flex;
-    border: 1px solid rgba(128,128,128,0.28);
-    border-radius: 3px;
-    overflow: hidden;
+    background: rgba(128,128,128,0.1);
+    border-radius: 4px;
+    padding: 2px;
+    gap: 2px;
     flex-shrink: 0;
   }
   .mode-btn {
-    height: 24px;
+    height: 20px;
     padding: 0 7px;
     border: none;
+    border-radius: 3px;
     background: transparent;
-    color: var(--vscode-foreground);
-    font-size: 11px;
+    color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+    font-size: 10.5px;
+    font-weight: 500;
     cursor: pointer;
-    opacity: 0.65;
   }
   .mode-btn.active {
-    background: var(--vscode-button-background, #0e639c);
-    color: var(--vscode-button-foreground, #fff);
-    opacity: 1;
-    font-weight: 600;
+    background: var(--vscode-editor-background);
+    color: var(--vscode-foreground);
+    box-shadow: 0 1px 2px rgba(0,0,0,0.2);
   }
   .query-input {
     flex: 1;
     height: 26px;
-    min-height: 26px;
-    max-height: 88px;
-    resize: none;
-    padding: 4px 8px;
+    padding: 0 6px;
     font-family: var(--vscode-editor-font-family, monospace);
     font-size: 12px;
-    line-height: 16px;
-    color: var(--vscode-input-foreground);
-    background: var(--vscode-input-background);
-    border: 1px solid var(--vscode-input-border, rgba(128,128,128,0.28));
-    border-radius: 3px;
+    line-height: 26px;
+    color: var(--vscode-input-foreground, var(--vscode-foreground));
+    background: transparent;
+    border: none;
     outline: none;
+    min-width: 120px;
   }
-  .query-input:focus {
-    border-color: var(--vscode-focusBorder, #007acc);
+  .query-input::placeholder {
+    color: var(--vscode-input-placeholderForeground, rgba(150,150,150,0.6));
   }
 
   /* Popovers (Cols / Export) */
@@ -824,44 +831,44 @@ function buildExplorerHtml(webview, initData) {
 </style>
 </head>
 <body>
-  <!-- Single-line Top Toolbar -->
+  <!-- Clean Top Bar -->
   <div class="topbar">
     <span class="tbl-title">
       <span class="tbl-name">${safeTable}</span>
       ${safeTier ? `<span class="tier-badge">${safeTier}</span>` : ""}
     </span>
-    ${safeSyncLabel ? `<span class="sync-badge">${safeSyncLabel}</span>` : ""}
     <span class="meta-pill" id="metaInfo">loading…</span>
+    ${safeSyncLabel ? `<span class="sync-badge">${safeSyncLabel}</span>` : ""}
     <span class="spacer"></span>
     <select class="ctrl-select" id="versionSelect" title="Time-travel version (FOR VERSION AS OF)">
       <option value="">Latest</option>
     </select>
-    <button class="tb-btn primary" id="runTargetBtn" title="Run target (fg run)"${initData.isEditableRoot ? ' style="display:none"' : ""}>▶ Run</button>
-    <button class="tb-btn" id="dryRunBtn" title="Dry-Run 5 rows (fg preview --limit 5)"${initData.isEditableRoot ? ' style="display:none"' : ""}>⚡ Dry-Run 5</button>
-    <button class="tb-btn" id="refreshBtn" title="Refresh query &amp; versions">↻</button>
-  </div>
-
-  <!-- Filter + SQL + History + Cols + Export Bar -->
-  <div class="filterbar">
-    <div class="mode-group">
-      <button class="mode-btn active" id="modeWhereBtn" title="Quick WHERE filter with server-side pagination">WHERE</button>
-      <button class="mode-btn" id="modeSqlBtn" title="Full DataFusion SQL mode">SQL</button>
-    </div>
-    <textarea class="query-input" id="queryInput" rows="1" spellcheck="false" placeholder="Filter rows (e.g. score &gt; 0.8) — Enter to run"></textarea>
-    <select class="ctrl-select" id="historySelect" title="Saved query history" style="max-width: 140px;">
-      <option value="">History…</option>
-    </select>
     <div class="popover-wrap">
-      <button class="tb-btn" id="colsBtn" title="Toggle visible columns">Cols ▾</button>
+      <button class="tb-btn" id="colsBtn" title="Toggle visible columns">Columns</button>
       <div class="popover" id="colsPopover"></div>
     </div>
     <div class="popover-wrap">
-      <button class="tb-btn" id="exportBtn" title="Export current rows">Export ▾</button>
+      <button class="tb-btn" id="exportBtn" title="Export current rows">Export</button>
       <div class="popover" id="exportPopover" style="min-width: 130px;">
         <button class="menu-item" id="exportCsvBtn">Export CSV…</button>
         <button class="menu-item" id="exportJsonlBtn">Export JSONL…</button>
       </div>
     </div>
+    <button class="tb-btn" id="dryRunBtn" title="Dry-run 5 rows in scratch store"${initData.isEditableRoot ? ' style="display:none"' : ""}>Dry-Run</button>
+    <button class="tb-btn primary" id="runTargetBtn" title="Run target (fg run)"${initData.isEditableRoot ? ' style="display:none"' : ""}>Run</button>
+    <button class="tb-btn" id="refreshBtn" title="Refresh">↻</button>
+  </div>
+
+  <!-- Full-width Filter / SQL Bar -->
+  <div class="filterbar">
+    <div class="mode-group">
+      <button class="mode-btn active" id="modeWhereBtn" title="Quick WHERE filter">WHERE</button>
+      <button class="mode-btn" id="modeSqlBtn" title="Full DataFusion SQL">SQL</button>
+    </div>
+    <input type="text" class="query-input" id="queryInput" spellcheck="false" placeholder="Filter rows (e.g. zone = 'eu' AND temp_offset > 0) — Enter to run" />
+    <select class="ctrl-select" id="historySelect" title="Recent queries" style="max-width: 110px;">
+      <option value="">Recent</option>
+    </select>
   </div>
 
   <div class="banner" id="banner"></div>
