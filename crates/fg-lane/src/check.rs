@@ -91,7 +91,9 @@ impl Checker {
             let module = &cache[&path];
             for sym in syms {
                 let Some(py_sym) = module.symbols.get(&sym.name) else {
-                    self.err(sym.span, format!("symbol '{}' not found in '{source}'", sym.name));
+                    if !module.globals.contains_key(&sym.name) {
+                        self.err(sym.span, format!("symbol '{}' not found in '{source}'", sym.name));
+                    }
                     continue;
                 };
                 let local = sym.local_name().to_string();

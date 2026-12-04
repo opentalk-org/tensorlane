@@ -101,6 +101,14 @@ impl Loader {
                     let canon = canonical(&target)?;
                     out.extend(self.load_file(&canon, alias.as_deref())?);
                 }
+            } else if let Item::PyImport { mut source, items, span } = item {
+                if source.starts_with('.') {
+                    let joined = base_dir.join(&source);
+                    if let Ok(canon) = std::fs::canonicalize(&joined) {
+                        source = canon.display().to_string();
+                    }
+                }
+                local_items.push(Item::PyImport { source, items, span });
             } else {
                 local_items.push(item);
             }
