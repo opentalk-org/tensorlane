@@ -364,13 +364,13 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p3_aviation_") as tmpdir:
         store_dir = os.path.join(tmpdir, "store")
         p = fg.project("aviation_ops", store=store_dir)
-        p.table("flight_events", make_flight_events(180))
+        p.append("flight_events", make_flight_events(180))
         seed_transponders = [
             {"id": "W0_0", "flight_id": "DAL100", "sector": "ZNY", "alt_ft": 18000, "speed_kt": 320, "prox_nm": 2.5},
             {"id": "W0_1", "flight_id": "UAL200", "sector": "ZLA", "alt_ft": 35000, "speed_kt": 460, "prox_nm": 9.0},
         ]
-        p.table("raw_sector_feed", seed_transponders)
-        p.table("live_transponders", seed_transponders)
+        p.append("raw_sector_feed", seed_transponders)
+        p.append("live_transponders", seed_transponders)
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

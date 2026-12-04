@@ -146,6 +146,7 @@ def calibrate_reflectance(
     if poison_mode == "perm_cal_fail":
         raise RuntimeError(f"sensor calibration saturation on {id}")
     if poison_mode == "flaky_twice":
+        os.makedirs(retry_dir, exist_ok=True)
         marker = os.path.join(retry_dir, f"cal_{id}.attempts")
         attempts = 0
         if os.path.exists(marker):
@@ -316,20 +317,30 @@ def raster_cost(raster: bytes) -> float:
 
 
 def main() -> None:
-    with tempfile.TemporaryDirectory(prefix="fg_p2_sat_") as tmpdir:
-        store_dir = os.path.join(tmpdir, "store")
-        p = fg.project("satellite_wip", store=store_dir)
-        p.table("tiles", make_tiles(60))
+    import shutil
 
-        chk = p.check_lane(TLANE_PATH)
-        assert chk["ok"], chk
-        pln = p.plan_lane(TLANE_PATH)
-        print("plan:", pln)
+    shutil.rmtree("retries", ignore_errors=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix="fg_p2_sat_") as tmpdir:
+            store_dir = os.path.join(tmpdir, "store")
+            p = fg.project("satellite_wip", store=store_dir)
+            p.append("tiles", make_tiles(60))
 
-        job = p.run_lane(TLANE_PATH)
-        job.wait(60)
-        assert job.status == "succeeded", f"Expected succeeded, got {job.status}"
-        print("=== p2_satellite_wip PASSED ===")
+            chk = p.check_lane(TLANE_PATH)
+            assert chk["ok"], chk
+            pln = p.plan_lane(TLANE_PATH)
+            print("plan:", pln)
+
+            job = p.run_lane(TLANE_PATH)
+            job.wait(60)
+            # 2 intentional poison rows (T0017 perm_cal_fail, T0042 batch_oom) -> partial;
+            # 3 flaky_twice rows recover via retries = 3 -> 58/60 tiles succeed.
+            assert job.status == "partial", f"Expected partial (2 intentional poison rows), got {job.status}"
+            ok_rows = p.sql("SELECT count(*) AS n FROM tiles WHERE grade IS NOT NULL").to_pylist()[0]["n"]
+            assert ok_rows == 58, f"Expected 58 healthy tiles, got {ok_rows}"
+            print("=== p2_satellite_wip PASSED (58/60 healthy, 2 poison isolated) ===")
+    finally:
+        shutil.rmtree("retries", ignore_errors=True)
 
 
 if __name__ == "__main__":

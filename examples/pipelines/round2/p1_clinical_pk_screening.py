@@ -110,7 +110,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p1_pk_") as tmp:
         store = os.path.join(tmp, "store")
         p = fg.project("clinical_pk_proto", store=store)
-        p.table("lab_draws", make_lab_rows(60))
+        p.append("lab_draws", make_lab_rows(60))
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

@@ -139,8 +139,8 @@ def main() -> None:
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="fg_p3_actors_") as tmp:
         p = fg.project("actors_p3", store=os.path.join(tmp, "store"))
-        p.table("jobs_a", [{"id": f"a{i}", "x": i} for i in range(6)])
-        p.table("jobs_b", [{"id": f"b{i}", "x": i + 10} for i in range(6)])
+        p.append("jobs_a", [{"id": f"a{i}", "x": i} for i in range(6)])
+        p.append("jobs_b", [{"id": f"b{i}", "x": i + 10} for i in range(6)])
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

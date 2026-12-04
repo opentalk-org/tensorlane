@@ -501,9 +501,9 @@ def main() -> None:
         scene_rows, parcel_rows, wx_rows = generate_satellite_dataset(raw_dir, n_scenes=32)
 
         p = fg.project(f"eo_satellite_{os.getpid()}", store=store_dir)
-        p.table("scenes", scene_rows)
-        p.table("parcels", parcel_rows)
-        p.table("weather_stations", wx_rows)
+        p.append("scenes", scene_rows)
+        p.append("parcels", parcel_rows)
+        p.append("weather_stations", wx_rows)
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

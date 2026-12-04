@@ -259,7 +259,7 @@ def main() -> None:
         assets.mkdir()
         p = fg.project("p2_trainer", store=str(tmp_path / "store"))
         rows = make_dataset_rows(assets, n=12)
-        p.table("train_data", rows)
+        p.append("train_data", rows)
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

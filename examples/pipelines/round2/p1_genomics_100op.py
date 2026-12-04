@@ -887,8 +887,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p1_genomics_100op_") as tmpdir:
         store_dir = os.path.join(tmpdir, "store")
         p = fg.project("genomics_100op", store=store_dir)
-        p.table("patients", make_patients(200))
-        p.table("variants", make_variants(300, n_patients=200))
+        p.append("patients", make_patients(200))
+        p.append("variants", make_variants(300, n_patients=200))
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

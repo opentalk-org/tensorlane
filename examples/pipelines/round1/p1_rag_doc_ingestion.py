@@ -457,7 +457,7 @@ def main() -> None:
 
         t_def = time.perf_counter()
         p = fg.project("rag_ingestion", store=str(store_dir))
-        docs = p.table("docs", initial_docs)
+        p.replace("docs", initial_docs)
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TLANE_PATH)
@@ -489,7 +489,7 @@ def main() -> None:
 
         # Phase 4: Append 20 docs + incremental rerun
         new_docs, _ = generate_docs(blob_dir, 260, 20, seed=99)
-        docs.append(new_docs)
+        p.append("docs", new_docs)
         t3 = time.perf_counter()
         j_inc = p.run_lane(TLANE_PATH, target="cold_all").wait(60)
         report["phases"].append(summarize_job(p, j_inc, "Phase 4: incremental_append_20", time.perf_counter() - t3))

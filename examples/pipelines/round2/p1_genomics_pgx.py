@@ -509,9 +509,9 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p1_genomics_") as tmpdir:
         store_dir = str(Path(tmpdir) / "store")
         p = fg.project(f"genomics_pgx_{os.getpid()}", store=store_dir)
-        p.table("variants", make_variants(0, 200, seed=42, inject_bad=False))
-        p.table("gene_panel", make_gene_panel())
-        p.table("drug_rules", make_drug_rules(inject_bad=False))
+        p.append("variants", make_variants(0, 200, seed=42, inject_bad=False))
+        p.append("gene_panel", make_gene_panel())
+        p.append("drug_rules", make_drug_rules(inject_bad=False))
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

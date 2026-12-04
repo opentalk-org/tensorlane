@@ -105,7 +105,7 @@ def main() -> None:
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="fg_p1_clearing_") as tmp:
         p = fg.project("p1_sql_clearing", store=os.path.join(tmp, "store"))
-        p.table("trades", make_initial_trades())
+        p.append("trades", make_initial_trades())
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

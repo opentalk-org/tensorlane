@@ -193,8 +193,8 @@ def main() -> None:
         rows, expected_bytes, frame0_bytes = make_media_rows(src_dir)
 
         p = fg.project("p2_multimodal_blobs", store=os.path.join(tmp, "store"))
-        p.table("media", rows)
-        p.table("zip_test", [{"id": "z1"}])
+        p.append("media", rows)
+        p.append("zip_test", [{"id": "z1"}])
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

@@ -384,12 +384,16 @@ def timer():
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p3_genomics_") as tmpdir:
         p = fg.project("clinical_genomics_v1", store=tmpdir)
-        p.table("samples", make_samples(0, 60))
+        p.append("samples", make_samples(0, 60))
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TLANE_PATH)
         print("plan:", pln)
+
+        job_base = p.run_lane(TLANE_PATH, target="p3_full_60", tag="p3_full_60")
+        job_base.wait(60)
+        assert job_base.status == "succeeded", f"Expected p3_full_60 succeeded, got {job_base.status}"
 
         job = p.run_lane(TLANE_PATH)
         job.wait(60)

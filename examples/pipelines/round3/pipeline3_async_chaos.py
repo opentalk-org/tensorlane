@@ -72,7 +72,7 @@ def main() -> None:
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="fg_p3_async_") as tmp:
         p = fg.project("p3_async_chaos", store=os.path.join(tmp, "store"))
-        p.table("docs", make_docs(32))
+        p.append("docs", make_docs(32))
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

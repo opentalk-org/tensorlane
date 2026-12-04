@@ -281,7 +281,7 @@ def main() -> None:
         t0 = time.perf_counter()
         pf_rows = make_portfolios()
         p = fg.project("montecarlo_stress_test", store=store_dir)
-        p.table("portfolios", pf_rows)
+        p.replace("portfolios", pf_rows)
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TLANE_PATH)

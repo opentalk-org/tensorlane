@@ -107,7 +107,7 @@ def main() -> None:
         blob_dir = Path(tmp) / "blobs"
         blob_dir.mkdir()
         p = fg.project("enterprise_lakehouse", store=os.path.join(tmp, "store"))
-        p.table("shipments", make_shipments(blob_dir, n=12, include_bad=True))
+        p.append("shipments", make_shipments(blob_dir, n=12, include_bad=True))
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

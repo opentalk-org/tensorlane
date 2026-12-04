@@ -299,8 +299,8 @@ def main() -> None:
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="fg_adtech_") as tmp:
         p = fg.project("adtech_r3", store=os.path.join(tmp, "store"))
-        p.table("us_events", make_events("US", "USD"))
-        p.table("eu_events", make_events("EU", "EUR"))
+        p.append("us_events", make_events("US", "USD"))
+        p.append("eu_events", make_events("EU", "EUR"))
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

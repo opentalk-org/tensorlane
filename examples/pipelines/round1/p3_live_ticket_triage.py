@@ -234,16 +234,16 @@ async def _classify_ticket_v2(clean_text: str, subject: str) -> TicketClassifica
     return {"category": "general_inquiry", "team": "support", "confidence": 0.78}
 
 
-async def route_team(cls: TicketClassification) -> str:
+async def route_team(classification: TicketClassification) -> str:
     """Extract owning team for partitioning and SLA routing."""
-    return str(cls["team"])
+    return str(classification["team"])
 
 
-async def assign_priority(cls: TicketClassification, customer_tier: str, clean_text: str) -> str:
+async def assign_priority(classification: TicketClassification, customer_tier: str, clean_text: str) -> str:
     """Assign ticket priority P0-P3 from category, tier, and urgency signals."""
     low = clean_text.lower()
     urgent = any(k in low for k in ("outage", "completely down", "urgent", "asap"))
-    if urgent and (customer_tier == "enterprise" or "infra" in cls["category"]):
+    if urgent and (customer_tier == "enterprise" or "infra" in classification["category"]):
         return "P0"
     if urgent or customer_tier == "enterprise":
         return "P1"
@@ -260,15 +260,15 @@ async def estimate_sla_mins(priority: str, customer_tier: str) -> int:
     return base
 
 
-def extract_tags(clean_text: str, cls: TicketClassification) -> Iterator[TicketTag]:
+def extract_tags(clean_text: str, classification: TicketClassification) -> Iterator[TicketTag]:
     """1->N tag extraction yielding 1-4 tags per ticket."""
     low = clean_text.lower()
-    tags = [cls["category"], cls["team"]]
+    tags = [classification["category"], classification["team"]]
     for kw in ("outage", "saml", "oom", "refund", "parquet", "latency"):
         if kw in low:
             tags.append(kw)
     for t in tags[:4]:
-        yield {"raw_tag": t, "team": cls["team"]}
+        yield {"raw_tag": t, "team": classification["team"]}
 
 
 async def normalize_tag(raw_tag: str) -> str:
@@ -276,11 +276,11 @@ async def normalize_tag(raw_tag: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", raw_tag.lower()).strip("-")
 
 
-async def kb_lookup(clean_text: str, cls: TicketClassification, priority: str) -> str:
+async def kb_lookup(clean_text: str, classification: TicketClassification, priority: str) -> str:
     """Async knowledge-base lookup (concurrency=8, simulated 8-22ms waits)."""
     h = int(hashlib.blake2b(clean_text.encode(), digest_size=4).hexdigest(), 16)
     await asyncio.sleep(0.008 + (h % 15) * 0.001)
-    cat = cls["category"]
+    cat = classification["category"]
     return f"KB-{cat.upper()}-{100 + (h % 40)} ({priority})"
 
 
@@ -339,7 +339,7 @@ def main() -> None:
         t_def = time.perf_counter()
         init_tickets = make_tickets(0, 30, seed=7, spam_ratio=0.15)
         p = fg.project("live_ticket_triage", store=str(store_dir))
-        tickets = p.table("tickets", init_tickets)
+        p.replace("tickets", init_tickets)
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TLANE_PATH)
@@ -352,7 +352,7 @@ def main() -> None:
         report["phases"].append(summarize_job(p, j_batch, "Phase 2: iterative_batch_reclassify", time.perf_counter() - t1))
 
         t2 = time.perf_counter()
-        tickets.append(make_tickets(30, 15, seed=200, spam_ratio=0.12))
+        p.append("tickets", make_tickets(30, 15, seed=200, spam_ratio=0.12))
         j_inc = p.run_lane(TLANE_PATH, target="iterative_batch_reclassify").wait(60)
         report["phases"].append(summarize_job(p, j_inc, "Phase 3: incremental_append_15", time.perf_counter() - t2))
 

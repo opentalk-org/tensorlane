@@ -479,8 +479,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p3_maritime_") as tmp:
         store = os.path.join(tmp, "store")
         p = fg.project("maritime_routing_dispatch", store=store)
-        p.table("vessels", [make_vessel_row(i) for i in range(240)])
-        p.table("beacons", make_beacon_rows(10))
+        p.append("vessels", [make_vessel_row(i) for i in range(240)])
+        p.append("beacons", make_beacon_rows(10))
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

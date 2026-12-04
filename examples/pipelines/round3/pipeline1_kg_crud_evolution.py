@@ -183,7 +183,7 @@ def main() -> None:
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="fg_p1_kg_") as tmp:
         p = fg.project("p1_kg_crud", store=os.path.join(tmp, "store"))
-        p.table("docs", make_initial_docs())
+        p.append("docs", make_initial_docs())
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

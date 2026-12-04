@@ -1,6 +1,5 @@
 // Pipeline 1: IoT Sensor Telemetry & Anomaly Detection (20,000 rows, 14 ops)
 // Sibling Python implementation: ./p1_iot_telemetry_20k.py
-project("test")
 
 from python("./p1_iot_telemetry_20k.py") import (
     decode_packet,

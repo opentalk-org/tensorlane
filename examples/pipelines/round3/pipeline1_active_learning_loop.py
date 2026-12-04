@@ -252,7 +252,7 @@ def main() -> None:
         store = str(Path(tmp) / "store")
         p = fg.project("p1_rl", store=store)
         seeds = make_seeds()
-        p.table("seed_data", seeds)
+        p.append("seed_data", seeds)
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

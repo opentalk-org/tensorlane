@@ -22,7 +22,7 @@ import resource
 import tempfile
 import time
 from collections.abc import Iterable, Iterator
-from typing import TypedDict
+from typing import Any, TypedDict
 
 import fieldgraph as fg
 
@@ -344,8 +344,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p1_") as tmpdir:
         t0 = time.perf_counter()
         p = fg.project("quant_signal_research", store=tmpdir)
-        p.table("meta", make_meta_rows())
-        bars = p.table("bars", make_bar_rows(10_000, start_idx=0))
+        p.replace("meta", make_meta_rows())
+        p.replace("bars", make_bar_rows(10_000, start_idx=0))
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TLANE_PATH)
@@ -360,7 +360,7 @@ def main() -> None:
         record("3_full_10k_run", time.perf_counter() - t0, {"status": j_full.status})
 
         t0 = time.perf_counter()
-        bars.append(make_bar_rows(500, start_idx=10_000))
+        p.append("bars", make_bar_rows(500, start_idx=10_000))
         j_inc = p.run_lane(TLANE_PATH, target="full_10k").wait(60)
         record("4_append_500_and_rerun", time.perf_counter() - t0, {"status": j_inc.status})
 

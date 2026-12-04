@@ -116,7 +116,7 @@ def main() -> None:
     rows = make_shipments(120)
     with tempfile.TemporaryDirectory(prefix="fg_p1_customs_") as tmpdir:
         p = fg.project("customs_hs_triage", store=tmpdir)
-        p.table("shipments", rows)
+        p.append("shipments", rows)
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

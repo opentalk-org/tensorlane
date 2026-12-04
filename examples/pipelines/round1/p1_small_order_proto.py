@@ -227,7 +227,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p1_") as tmpdir:
         t0 = time.perf_counter()
         p = fg.project("p1_orders", store=tmpdir)
-        orders = p.table("orders", make_orders(200, start=0))
+        p.replace("orders", make_orders(200, start=0))
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TLANE_PATH)
@@ -321,7 +321,7 @@ def main() -> None:
 
         # 6. Append 10 rows + incremental rerun
         t0 = time.perf_counter()
-        orders.append(make_orders(10, start=200))
+        p.append("orders", make_orders(10, start=200))
         t_app = time.perf_counter() - t0
         t0 = time.perf_counter()
         j_inc = p.run_lane(TLANE_PATH, target="cold_run").wait(120)

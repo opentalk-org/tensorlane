@@ -750,7 +750,7 @@ def main() -> None:
 
         t0 = time.perf_counter()
         p = fg.project("incident_actors", store=store_dir)
-        alerts = p.table("alerts", make_alerts(0, 2_000))
+        p.replace("alerts", make_alerts(0, 2_000))
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TLANE_PATH)
@@ -767,7 +767,7 @@ def main() -> None:
         print_job_stats("full_2000", j_full, query_job_stats(p, j_full.id))
 
         t0 = time.perf_counter()
-        alerts.append(make_alerts(2_000, 200))
+        p.append("alerts", make_alerts(2_000, 200))
         j_inc = p.run_lane(TLANE_PATH, target="full_2000").wait(60)
         fmt_phase("4. Append 200 + Incremental", time.perf_counter() - t0, f"status={j_inc.status}")
 

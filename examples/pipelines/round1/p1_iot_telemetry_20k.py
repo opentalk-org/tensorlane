@@ -475,8 +475,8 @@ def main() -> None:
         readings_data = make_readings(0, 20_000, 40)
         t_gen = time.perf_counter()
 
-        p.table("devices", devices_data)
-        readings = p.table("readings", readings_data)
+        p.replace("devices", devices_data)
+        p.replace("readings", readings_data)
         t_ingest = time.perf_counter()
 
         chk = p.check_lane(TLANE_PATH)
@@ -510,7 +510,7 @@ def main() -> None:
 
         # Phase 5: Append 2,000 readings + incremental rerun
         t0 = time.perf_counter()
-        readings.append(make_readings(20_000, 2_000, 40))
+        p.append("readings", make_readings(20_000, 2_000, 40))
         dt_app = time.perf_counter() - t0
         fmt_phase("5a. Append 2,000 readings", dt_app)
         t0 = time.perf_counter()

@@ -540,8 +540,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p2_wes_") as tmp:
         store = os.path.join(tmp, "store")
         p = fg.project("genomic_wes_pipeline", store=store)
-        p.table("samples", [make_sample_row(i) for i in range(80)])
-        p.table("gene_panel", make_gene_panel())
+        p.append("samples", [make_sample_row(i) for i in range(80)])
+        p.append("gene_panel", make_gene_panel())
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

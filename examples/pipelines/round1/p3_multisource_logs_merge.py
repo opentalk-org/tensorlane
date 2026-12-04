@@ -606,9 +606,9 @@ def main() -> None:
 
         t0 = time.perf_counter()
         p = fg.project("security_logs_merge", store=store_dir)
-        p.table("web_logs", make_web_logs(0, 1_500))
-        auth_logs = p.table("auth_logs", make_auth_logs(0, 1_000))
-        db_logs = p.table("db_logs", make_db_logs(0, 800))
+        p.replace("web_logs", make_web_logs(0, 1_500))
+        p.replace("auth_logs", make_auth_logs(0, 1_000))
+        p.replace("db_logs", make_db_logs(0, 800))
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TLANE_PATH)
@@ -624,8 +624,8 @@ def main() -> None:
         fmt_phase("3. Warm Rerun", time.perf_counter() - t0, f"status={j_warm.status}")
 
         t0 = time.perf_counter()
-        auth_logs.delete(ids=[f"auth-{k:05d}" for k in range(10, 15)])
-        db_logs.append(make_db_logs(800, 150))
+        p.delete("auth_logs", ids=[f"auth-{k:05d}" for k in range(10, 15)])
+        p.append("db_logs", make_db_logs(800, 150))
         j_inc = p.run_lane(TLANE_PATH, target="unify_logs").wait(60)
         fmt_phase("4. Incremental Propagation", time.perf_counter() - t0, f"status={j_inc.status}")
 

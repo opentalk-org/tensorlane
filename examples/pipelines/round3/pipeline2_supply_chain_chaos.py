@@ -196,9 +196,9 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="fg_p2_supply_") as tmp:
         p = fg.project("supply_chaos_r3", store=os.path.join(tmp, "store"))
-        p.table("parcels", make_parcels())
-        p.table("orders", make_orders())
-        p.table(
+        p.append("parcels", make_parcels())
+        p.append("orders", make_orders())
+        p.append(
             "flaky_crash_tbl",
             [{"id": f"fc{i}", "tag": "crash_once" if i == 2 else "ok"} for i in range(6)],
         )

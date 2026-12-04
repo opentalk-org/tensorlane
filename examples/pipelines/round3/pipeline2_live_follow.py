@@ -128,8 +128,8 @@ def main() -> None:
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="fg_p2_live_") as tmp:
         p = fg.project("p2_live_follow", store=os.path.join(tmp, "store"))
-        p.table("orders", make_orders())
-        p.table("live_orders", make_live_orders())
+        p.append("orders", make_orders())
+        p.append("live_orders", make_live_orders())
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk

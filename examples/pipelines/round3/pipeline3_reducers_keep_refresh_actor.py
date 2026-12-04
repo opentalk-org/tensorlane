@@ -228,11 +228,11 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p3_red_") as tmp:
         p = fg.project("p3_reducers", store=os.path.join(tmp, "store"))
         feat_rows = make_feature_rows(20)
-        p.table("calib_split", feat_rows)
-        p.table("raw_features", feat_rows)
-        p.table("docs", [{"id": f"d{i}", "val": i + 1, "even": i % 2 == 0} for i in range(8)])
-        p.table("sampled_tbl", [{"id": f"s{i}", "x": float(i)} for i in range(20)])
-        p.table("sensor_data", [{"id": f"sn{i}", "x": float(i + 1), "corrupt": False} for i in range(10)])
+        p.append("calib_split", feat_rows)
+        p.append("raw_features", feat_rows)
+        p.append("docs", [{"id": f"d{i}", "val": i + 1, "even": i % 2 == 0} for i in range(8)])
+        p.append("sampled_tbl", [{"id": f"s{i}", "x": float(i)} for i in range(20)])
+        p.append("sensor_data", [{"id": f"sn{i}", "x": float(i + 1), "corrupt": False} for i in range(10)])
 
         chk = p.check_lane(TLANE_PATH)
         assert chk["ok"], chk
