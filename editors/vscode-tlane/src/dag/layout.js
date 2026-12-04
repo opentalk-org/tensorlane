@@ -3,6 +3,7 @@
 const ELK = require("elkjs/lib/elk.bundled.js");
 const {
   MAX_VIS_COLS,
+  isTableKind,
   ELK_OPTIONS,
   round2,
   computeNodeBox,
@@ -16,6 +17,14 @@ const MARGIN_X = 64;
 const MARGIN_Y = 64;
 
 async function layoutComponent(compNodes, compEdges, edgeIndexMap) {
+  const compNodeById = new Map(compNodes.map((n) => [n.id, n]));
+  const visColSets = new Map();
+  for (const n of compNodes) {
+    if (isTableKind(n)) {
+      visColSets.set(n.id, new Set((n.columns || []).slice(0, MAX_VIS_COLS).map((c) => c.name)));
+    }
+  }
+
   const inEdgesByNode = new Map(compNodes.map((n) => [n.id, []]));
   const outEdgesByNode = new Map(compNodes.map((n) => [n.id, []]));
   for (const e of compEdges) {
@@ -24,92 +33,103 @@ async function layoutComponent(compNodes, compEdges, edgeIndexMap) {
   }
 
   const outPortKey = (e) => {
-    const src = compNodes.find((n) => n.id === e.from);
-    if (!src || src.kind === "column" || src.kind === "op") return `out:${e.from}:__primary__`;
-    const cols = (src.columns || []).slice(0, MAX_VIS_COLS);
-    if (e.fromPort && cols.some((c) => c.name === e.fromPort)) {
-      return `out:${e.from}:${e.fromPort}`;
+    const src = compNodeById.get(e.from);
+    if (src && isTableKind(src) && e.fromPort && e.fromPort.startsWith("outCol:")) {
+      const colName = e.fromPort.slice(7);
+      if (visColSets.get(e.from).has(colName)) return `out:${e.from}:outCol:${colName}`;
     }
     return `out:${e.from}:__primary__`;
   };
   const inPortKey = (e) => {
-    const dst = compNodes.find((n) => n.id === e.to);
-    if (dst && dst.kind === "column") return `in:${e.to}:__primary__`;
+    const dst = compNodeById.get(e.to);
+    if (dst && isTableKind(dst) && e.toPort && e.toPort.startsWith("inCol:")) {
+      const colName = e.toPort.slice(6);
+      if (visColSets.get(e.to).has(colName)) return `in:${e.to}:inCol:${colName}`;
+    }
     return `in:${e.to}:e${edgeIndexMap.get(e)}`;
   };
 
   let needsPortOpt = false;
   const buildTree = (fixedPos, portOrder) => {
     const children = compNodes.map((n) => {
-      const ins = (inEdgesByNode.get(n.id) || []).slice();
-      const order = portOrder && portOrder.get(n.id);
-      if (order && ins.length > 1) {
-        ins.sort((a, b) => (order.get(inPortKey(a)) || 0) - (order.get(inPortKey(b)) || 0));
-      }
-      if (ins.length > 1 && n.kind !== "column") needsPortOpt = true;
+      const allIns = inEdgesByNode.get(n.id) || [];
+      const allOuts = outEdgesByNode.get(n.id) || [];
+      const isTbl = isTableKind(n);
+      const visCols = isTbl ? (n.columns || []).slice(0, MAX_VIS_COLS) : [];
+      const visColSet = visColSets.get(n.id) || new Set();
 
-      const box = computeNodeBox(n, ins.length);
+      const tableIns = [];
+      const usedInCols = new Set();
+      for (const e of allIns) {
+        if (isTbl && e.toPort && e.toPort.startsWith("inCol:")) {
+          const colName = e.toPort.slice(6);
+          if (visColSet.has(colName)) {
+            usedInCols.add(colName);
+            continue;
+          }
+        }
+        tableIns.push(e);
+      }
+
+      const order = portOrder && portOrder.get(n.id);
+      if (order && tableIns.length > 1) {
+        tableIns.sort((a, b) => (order.get(inPortKey(a)) || 0) - (order.get(inPortKey(b)) || 0));
+      }
+      if (tableIns.length > 1) needsPortOpt = true;
+
+      const usedOuts = new Set(allOuts.map(outPortKey));
+      const primaryOutId = `out:${n.id}:__primary__`;
+      const hasPrimaryOut = usedOuts.has(primaryOutId);
+
+      const box = computeNodeBox(n, tableIns.length, hasPrimaryOut);
       n.w = box.w;
       n.h = box.h;
       const ports = [];
 
-      if (n.kind === "column") {
-        if (ins.length > 0) {
-          ports.push({
-            id: `in:${n.id}:__primary__`,
-            ...(fixedPos ? { x: 0, y: 28 } : {}),
-            width: 0,
-            height: 0,
-            layoutOptions: { "elk.port.side": "WEST" },
-          });
-        }
-        if ((outEdgesByNode.get(n.id) || []).length > 0) {
-          ports.push({
-            id: `out:${n.id}:__primary__`,
-            ...(fixedPos ? { x: box.w, y: 28 } : {}),
-            width: 0,
-            height: 0,
-            layoutOptions: { "elk.port.side": "EAST" },
-          });
-        }
-      } else {
-        ins.forEach((e, idx) => {
-          e.dstPortIdx = idx;
-          ports.push({
-            id: inPortKey(e),
-            ...(fixedPos ? { x: 0, y: box.bodyStartY + (idx + 0.5) * box.rowH } : {}),
-            width: 0,
-            height: 0,
-            layoutOptions: { "elk.port.side": "WEST" },
-          });
+      tableIns.forEach((e, idx) => {
+        e.dstPortIdx = idx;
+        ports.push({
+          id: inPortKey(e),
+          ...(fixedPos ? { x: 0, y: box.bodyStartY + (idx + 0.5) * box.rowH } : {}),
+          width: 0,
+          height: 0,
+          layoutOptions: { "elk.port.side": "WEST" },
         });
+      });
 
-        const usedOuts = new Set((outEdgesByNode.get(n.id) || []).map(outPortKey));
-        const primaryId = `out:${n.id}:__primary__`;
-        if (usedOuts.has(primaryId)) {
-          ports.push({
-            id: primaryId,
-            ...(fixedPos ? { x: box.w, y: box.bodyStartY + 0.5 * box.rowH } : {}),
-            width: 0,
-            height: 0,
-            layoutOptions: { "elk.port.side": "EAST" },
-          });
-        }
-        if (n.kind !== "op") {
-          const visCols = (n.columns || []).slice(0, MAX_VIS_COLS);
-          visCols.forEach((c, idx) => {
-            const pid = `out:${n.id}:${c.name}`;
-            if (usedOuts.has(pid)) {
-              ports.push({
-                id: pid,
-                ...(fixedPos ? { x: box.w, y: box.bodyStartY + (idx + 1.5) * box.rowH } : {}),
-                width: 0,
-                height: 0,
-                layoutOptions: { "elk.port.side": "EAST" },
-              });
-            }
-          });
-        }
+      if (hasPrimaryOut) {
+        ports.push({
+          id: primaryOutId,
+          ...(fixedPos ? { x: box.w, y: box.bodyStartY + 0.5 * box.rowH } : {}),
+          width: 0,
+          height: 0,
+          layoutOptions: { "elk.port.side": "EAST" },
+        });
+      }
+
+      if (isTbl) {
+        visCols.forEach((c, idx) => {
+          const colY = box.bodyStartY + (box.topRows + idx + 0.5) * box.rowH;
+          if (usedInCols.has(c.name)) {
+            ports.push({
+              id: `in:${n.id}:inCol:${c.name}`,
+              ...(fixedPos ? { x: 0, y: colY } : {}),
+              width: 0,
+              height: 0,
+              layoutOptions: { "elk.port.side": "WEST" },
+            });
+          }
+          const outPid = `out:${n.id}:outCol:${c.name}`;
+          if (usedOuts.has(outPid)) {
+            ports.push({
+              id: outPid,
+              ...(fixedPos ? { x: box.w, y: colY } : {}),
+              width: 0,
+              height: 0,
+              layoutOptions: { "elk.port.side": "EAST" },
+            });
+          }
+        });
       }
 
       return {

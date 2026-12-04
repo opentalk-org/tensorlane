@@ -101,12 +101,51 @@ function classifyNodeStatus(nodeName, columns, planState) {
   return { status, reason: reasons.join(" · "), counts };
 }
 
-function parseTuneAndPlace(rawText) {
-  const map = new Map();
-  const stmtRe = /^\s*(tune|place)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm;
+function applyTuneArgs(map, opName, args) {
+  if (!map.has(opName)) {
+    map.set(opName, { tuningBadges: [], concurrency: 1 });
+  }
+  const info = map.get(opName);
+  const pushBadge = (b) => {
+    if (!info.tuningBadges.includes(b)) info.tuningBadges.push(b);
+  };
+
+  const batchObj = /\bbatch\s*=\s*Batch\s*\(([^)]*)\)/.exec(args);
+  if (batchObj) {
+    const maxItems = /\bmax_items\s*=\s*(\d+)/.exec(batchObj[1]);
+    if (maxItems) pushBadge("batch=" + maxItems[1]);
+  } else {
+    const batchNum = /\bbatch\s*=\s*(\d+)/.exec(args);
+    if (batchNum) pushBadge("batch=" + batchNum[1]);
+  }
+
+  const concMatch = /\bconcurrency\s*=\s*(\d+)/.exec(args);
+  if (concMatch) {
+    const n = Number(concMatch[1]);
+    if (n > 0) info.concurrency = n;
+    pushBadge("conc=" + concMatch[1]);
+  }
+
+  const retriesMatch = /\bretries\s*=\s*(\d+)/.exec(args);
+  if (retriesMatch) pushBadge("retries=" + retriesMatch[1]);
+
+  const gpuMatch = /\bgpus?\s*=\s*(\d+)/.exec(args);
+  if (gpuMatch) pushBadge("gpu=" + gpuMatch[1]);
+
+  const workersMatch = /\bworkers\s*=\s*(\d+)/.exec(args);
+  if (workersMatch) pushBadge("workers=" + workersMatch[1]);
+
+  const hostMatch = /\b(?:host|node|pool)\s*=\s*"([^"]+)"/.exec(args);
+  if (hostMatch) pushBadge(hostMatch[1]);
+}
+
+function parseTuneAndPlace(rawText, targetMap) {
+  const map = targetMap || new Map();
+  const stmtRe = /^\s*(tune|place)\s+(?:\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\s*\(/gm;
   let m;
   while ((m = stmtRe.exec(rawText)) !== null) {
-    const opName = m[2];
+    const listPart = m[2];
+    const singleName = m[3];
     const openIdx = stmtRe.lastIndex - 1;
     let depth = 0;
     let closeIdx = openIdx;
@@ -122,41 +161,15 @@ function parseTuneAndPlace(rawText) {
       }
     }
     const args = rawText.slice(openIdx + 1, closeIdx);
-    if (!map.has(opName)) {
-      map.set(opName, { tuningBadges: [], concurrency: 1 });
+    const opNames = listPart
+      ? listPart
+          .split(",")
+          .map((s) => s.trim())
+          .filter((s) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(s))
+      : [singleName];
+    for (const opName of opNames) {
+      applyTuneArgs(map, opName, args);
     }
-    const info = map.get(opName);
-    const pushBadge = (b) => {
-      if (!info.tuningBadges.includes(b)) info.tuningBadges.push(b);
-    };
-
-    const batchObj = /\bbatch\s*=\s*Batch\s*\(([^)]*)\)/.exec(args);
-    if (batchObj) {
-      const maxItems = /\bmax_items\s*=\s*(\d+)/.exec(batchObj[1]);
-      if (maxItems) pushBadge("batch=" + maxItems[1]);
-    } else {
-      const batchNum = /\bbatch\s*=\s*(\d+)/.exec(args);
-      if (batchNum) pushBadge("batch=" + batchNum[1]);
-    }
-
-    const concMatch = /\bconcurrency\s*=\s*(\d+)/.exec(args);
-    if (concMatch) {
-      const n = Number(concMatch[1]);
-      if (n > 0) info.concurrency = n;
-      pushBadge("conc=" + concMatch[1]);
-    }
-
-    const retriesMatch = /\bretries\s*=\s*(\d+)/.exec(args);
-    if (retriesMatch) pushBadge("retries=" + retriesMatch[1]);
-
-    const gpuMatch = /\bgpus?\s*=\s*(\d+)/.exec(args);
-    if (gpuMatch) pushBadge("gpu=" + gpuMatch[1]);
-
-    const workersMatch = /\bworkers\s*=\s*(\d+)/.exec(args);
-    if (workersMatch) pushBadge("workers=" + workersMatch[1]);
-
-    const hostMatch = /\b(?:host|node|pool)\s*=\s*"([^"]+)"/.exec(args);
-    if (hostMatch) pushBadge(hostMatch[1]);
   }
   return map;
 }
@@ -176,33 +189,56 @@ function readColumnExpr(rawLines, startLine) {
   return exprText.includes("=") ? exprText.slice(exprText.indexOf("=") + 1) : exprText;
 }
 
-function collectBodyDeps(rawBody, maskedBody, nodeNames, selfName) {
+function collectBodyDeps(rawBody, maskedBody, scope, selfId) {
   const deps = new Map();
+  const resolveRef = (name) => {
+    if (scope instanceof Set) return scope.has(name) ? name : null;
+    if (scope.local && scope.local.has(name)) return scope.local.get(name);
+    if (scope.global && scope.global.has(name)) return scope.global.get(name);
+    return null;
+  };
+  const addDep = (id, kind, overwrite) => {
+    if (!id || id === selfId) return;
+    if (overwrite || !deps.has(id)) deps.set(id, kind);
+  };
   let m;
+
+  // Glob wildcard references like `from adapters.*.takes`
+  if (scope && scope.globExports) {
+    const globWildRe = /\b([A-Za-z_][A-Za-z0-9_]*)\.\*\.([A-Za-z_][A-Za-z0-9_]*)\b/g;
+    while ((m = globWildRe.exec(maskedBody)) !== null) {
+      const ids = scope.globExports.get(`${m[1]}.*.${m[2]}`) || [];
+      for (const id of ids) addDep(id, "from", false);
+    }
+    const globQualRe = /\b([A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)\b/g;
+    while ((m = globQualRe.exec(maskedBody)) !== null) {
+      if (scope.allIds && scope.allIds.has(m[1])) addDep(m[1], "ref", false);
+    }
+  }
 
   const sqlInterpRe = /\$\{\s*([A-Za-z_][A-Za-z0-9_]*)(?:@"[^"]*")?\s*\}/g;
   while ((m = sqlInterpRe.exec(rawBody)) !== null) {
-    if (nodeNames.has(m[1]) && m[1] !== selfName) deps.set(m[1], "sql");
+    addDep(resolveRef(m[1]), "sql", true);
   }
 
   const streamRefRe = /\bstream\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)/g;
   while ((m = streamRefRe.exec(maskedBody)) !== null) {
-    if (nodeNames.has(m[1]) && m[1] !== selfName) deps.set(m[1], "stream");
+    addDep(resolveRef(m[1]), "stream", true);
   }
 
   const fromRefRe = /\bfrom\s+([A-Za-z_][A-Za-z0-9_]*)/g;
   while ((m = fromRefRe.exec(maskedBody)) !== null) {
-    if (nodeNames.has(m[1]) && m[1] !== selfName && !deps.has(m[1])) deps.set(m[1], "from");
+    addDep(resolveRef(m[1]), "from", false);
   }
 
   const identRe = /\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
   while ((m = identRe.exec(maskedBody)) !== null) {
-    const ref = m[1];
-    if (!nodeNames.has(ref) || ref === selfName) continue;
+    const refId = resolveRef(m[1]);
+    if (!refId || refId === selfId) continue;
     let prevIdx = m.index - 1;
     while (prevIdx >= 0 && (maskedBody[prevIdx] === " " || maskedBody[prevIdx] === "\t")) prevIdx--;
     if (prevIdx >= 0 && maskedBody[prevIdx] === ".") continue;
-    if (!deps.has(ref)) deps.set(ref, "ref");
+    addDep(refId, "ref", false);
   }
   return deps;
 }

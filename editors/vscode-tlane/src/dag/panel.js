@@ -49,7 +49,12 @@ async function openDagView(context, opts) {
   const effectiveParsed =
     parsed || (helpers.parseTlaneDocument ? helpers.parseTlaneDocument(rawText, filePath) : null);
 
-  const graphData = await extractPipelineGraph(effectiveParsed, rawText, planState);
+  const extractOpts = {
+    filePath,
+    parseTlaneDocument: helpers.parseTlaneDocument,
+    readText: (p) => readDocumentText(p, helpers),
+  };
+  const graphData = await extractPipelineGraph(effectiveParsed, rawText, planState, extractOpts);
 
   const existing = dagPanels.get(filePath);
   if (existing) {
@@ -73,7 +78,9 @@ async function openDagView(context, opts) {
   panel.webview.onDidReceiveMessage(async (msg) => {
     if (msg.type === "jumpToNode") {
       try {
-        const doc = await vscode.workspace.openTextDocument(docUri);
+        const targetPath = msg.sourceFile || filePath;
+        const targetUri = targetPath === filePath ? docUri : vscode.Uri.file(targetPath);
+        const doc = await vscode.workspace.openTextDocument(targetUri);
         const line = Math.max(0, Math.min(Number(msg.line) || 0, doc.lineCount - 1));
         const col = Math.max(0, Number(msg.col) || 0);
         const pos = new vscode.Position(line, col);
@@ -122,7 +129,7 @@ async function openDagView(context, opts) {
       const latestParsed = helpers.parseTlaneDocument
         ? helpers.parseTlaneDocument(latestText, filePath)
         : effectiveParsed;
-      const updated = await extractPipelineGraph(latestParsed, latestText, planState);
+      const updated = await extractPipelineGraph(latestParsed, latestText, planState, extractOpts);
       panel.webview.postMessage({ type: "updateGraph", graph: updated, resetPositions: true });
       return;
     }
@@ -137,7 +144,7 @@ async function openDagView(context, opts) {
           const latestParsed = helpers.parseTlaneDocument
             ? helpers.parseTlaneDocument(latestText, filePath)
             : effectiveParsed;
-          const updated = await extractPipelineGraph(latestParsed, latestText, newState);
+          const updated = await extractPipelineGraph(latestParsed, latestText, newState, extractOpts);
           panel.webview.postMessage({ type: "updateGraph", graph: updated });
         });
       } else {

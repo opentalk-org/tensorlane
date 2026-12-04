@@ -6,7 +6,6 @@ const PALETTE = {
   gridDot: "rgba(185, 190, 196, 0.14)",
   gridMajor: "rgba(185, 190, 196, 0.055)",
   nodeBg: "#1e2026",
-  columnBg: "#13161d",
   nodeBorder: "#2f353c",
   nodeBorderHover: "#5b6470",
   nodeBorderSelected: "#609efa",
@@ -27,7 +26,6 @@ const KIND_HEADERS = {
   view: { bg: "#7a4f12", accent: "#f59e0b", label: "SQL VIEW" },
   value: { bg: "#4e337a", accent: "#a78bfa", label: "value" },
   actor: { bg: "#7a284b", accent: "#fb7185", label: "actor" },
-  column: { bg: "#1a202c", accent: "#60a5fa", label: "col" },
 };
 
 const STATUS_COLORS = {
@@ -110,9 +108,10 @@ const FONT_SANS =
 const FONT_MONO =
   getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim() || "monospace";
 
-// Geometry constants (must match src/dag/layout.js)
+// Geometry constants (must match src/dag/layout_helpers.js)
 const HEADER_H = 30;
 const OP_HEADER_H = 28;
+const MOD_SUB_H = 15;
 const TUNE_BAR_H = 22;
 const SOCKET_ROW_H = 20;
 const OP_SOCKET_ROW_H = 19;
@@ -122,10 +121,9 @@ const MORE_FOOTER_H = 22;
 const NODE_RADIUS = 8;
 const SOCKET_R = 4.4;
 const MAX_VISIBLE_COLS = 64;
+const TABLE_NODE_W = 256;
 const DEFAULT_NODE_W = 248;
 const OP_NODE_W = 236;
-const COLUMN_W = 178;
-const COLUMN_H = 56;
 
 // DOM references
 const canvas = document.getElementById("dagCanvas");

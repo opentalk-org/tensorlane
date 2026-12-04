@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------
-// Blended ComfyUI + metrics-viewer Node Renderer, Minimap & Frame Renderer
+// Blended ComfyUI + metrics-viewer Node Renderer (Unified Table Boxes)
 // -------------------------------------------------------------------------
 function drawSocket(sx, sy, color, filled) {
   ctx.beginPath();
@@ -31,95 +31,24 @@ function drawStackedShadow(x, y, w, h, radius, borderCol, layers) {
   }
 }
 
-function drawColumnNode(n, lineage) {
-  const pm = persistenceMeta(n.tier);
-  const isHovered = hoveredNodeId === n.id;
-  const isSelected = selectedNodeId === n.id;
-  const hasSearch = searchQuery.trim().length > 0;
-  const isSearchHit = hasSearch && searchMatches.has(n.id);
-  const accent = n._colAccent || KIND_HEADERS.table.accent;
+function drawModuleSubtitleBar(n, curY, leftPad) {
+  if (!n.moduleName) return curY;
+  ctx.fillStyle = "rgba(15, 17, 22, 0.72)";
+  ctx.fillRect(n.x + 1 + leftPad, curY + 1, n.w - 2 - leftPad, MOD_SUB_H - 1);
 
-  let alpha = pm.opacity;
-  if (lineage && !lineage.nodes.has(n.id)) alpha = 0.2;
-  else if (hasSearch && !isSearchHit) alpha = 0.2;
-
-  ctx.save();
-  ctx.globalAlpha = alpha;
-
-  // Inset card body
-  ctx.save();
-  ctx.shadowColor = "rgba(0, 0, 0, 0.36)";
-  ctx.shadowBlur = isHovered || isSelected ? 14 : 7;
-  ctx.shadowOffsetY = isHovered ? 4 : 2;
-  roundRectPath(ctx, n.x, n.y, n.w, n.h, 6, 6);
-  ctx.fillStyle = PALETTE.columnBg;
-  ctx.fill();
-  ctx.restore();
-
-  // Left 3px table-color accent bar
-  ctx.save();
-  roundRectPath(ctx, n.x, n.y, n.w, n.h, 6, 6);
-  ctx.clip();
-  ctx.fillStyle = accent;
-  ctx.fillRect(n.x, n.y, 3.5, n.h);
-  ctx.restore();
-
-  // Border (dashed when ephemeral =)
-  roundRectPath(ctx, n.x, n.y, n.w, n.h, 6, 6);
-  if (isSelected) {
-    ctx.strokeStyle = PALETTE.nodeBorderSelected;
-    ctx.lineWidth = 2;
-  } else if (isSearchHit) {
-    ctx.strokeStyle = "#facc15";
-    ctx.lineWidth = 2;
-  } else if (isHovered) {
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = 1.6;
-  } else {
-    ctx.strokeStyle = pm.dashed ? pm.border : "rgba(96, 165, 250, 0.36)";
-    ctx.lineWidth = 1.1;
-  }
-  if (pm.dashed && !isSelected && !isSearchHit) ctx.setLineDash([4, 3]);
-  ctx.stroke();
-  ctx.setLineDash([]);
-
-  // Row 1: subtle table label + persistence pill
-  const row1Y = n.y + 17;
-  const pillW = drawPersistencePill(n.x + n.w - 8, row1Y, n.tier, {
-    sigilOnly: true,
-    compact: true,
-    alignRight: true,
-    fontSize: 9,
-    padX: 5,
-    height: 15,
-  });
-
-  const statusCol = STATUS_COLORS[n.status] || STATUS_COLORS.unknown;
   ctx.beginPath();
-  ctx.arc(n.x + 13, row1Y, 3.2, 0, Math.PI * 2);
-  ctx.fillStyle = statusCol;
-  ctx.fill();
+  ctx.moveTo(n.x + 1, curY + MOD_SUB_H + 0.5);
+  ctx.lineTo(n.x + n.w - 1, curY + MOD_SUB_H + 0.5);
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.05)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
 
-  ctx.font = "500 9.5px " + FONT_MONO;
+  ctx.font = "500 8.8px " + FONT_MONO;
   ctx.fillStyle = PALETTE.fgMuted;
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  ctx.fillText(truncateText(ctx, n.table || "col", n.w - pillW - 32), n.x + 21, row1Y + 0.5);
-
-  // Row 2: bold column name
-  const row2Y = n.y + 39;
-  ctx.font = "700 11.5px " + FONT_MONO;
-  ctx.fillStyle = "#f4f6f9";
-  ctx.textAlign = "left";
-  ctx.textBaseline = "middle";
-  ctx.fillText(truncateText(ctx, n.name, n.w - 22), n.x + 11, row2Y + 0.5);
-
-  // Single left & right sockets
-  if (n._inputs.length > 0) drawSocket(n.x, n.y + n.h / 2, KIND_HEADERS.op.accent, true);
-  const hasOut = (outgoingByNode.get(n.id) || []).length > 0;
-  drawSocket(n.x + n.w, n.y + n.h / 2, accent, hasOut);
-
-  ctx.restore();
+  ctx.fillText(truncateText(ctx, n.moduleName, n.w - 18 - leftPad), n.x + 10 + leftPad, curY + MOD_SUB_H / 2 + 0.5);
+  return curY + MOD_SUB_H;
 }
 
 function drawTuningChipsBar(n, curY) {
@@ -157,10 +86,103 @@ function drawTuningChipsBar(n, curY) {
   return curY + TUNE_BAR_H;
 }
 
-function drawStandardNode(n, lineage) {
+function drawTableBody(n, leftPad) {
+  const tableInputs = n._tableInputs || [];
+  const primaryOut = n._primaryOutput;
+  const colRows = n._colRows || [];
+  const hasTop = tableInputs.length > 0 || Boolean(primaryOut);
+
+  if (hasTop) {
+    const leftMaxW = primaryOut ? n.w * 0.56 - 12 : n.w - 24 - leftPad;
+    ctx.font = "500 10.5px " + FONT_MONO;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    for (const inp of tableInputs) {
+      ctx.fillStyle = PALETTE.fgSecondary;
+      ctx.fillText(truncateText(ctx, inp.label, leftMaxW), n.x + 12 + leftPad, inp.y + 0.5);
+    }
+    if (primaryOut) {
+      ctx.font = "600 10px " + FONT_SANS;
+      ctx.fillStyle = primaryOut.color;
+      ctx.textAlign = "right";
+      ctx.fillText(primaryOut.label, n.x + n.w - 12, primaryOut.y + 0.5);
+    }
+    if (colRows.length > 0) {
+      const divY = colRows[0].y - SOCKET_ROW_H / 2;
+      ctx.beginPath();
+      ctx.moveTo(n.x + 8 + leftPad, divY);
+      ctx.lineTo(n.x + n.w - 8, divY);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.07)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+  }
+
+  ctx.textBaseline = "middle";
+  for (const row of colRows) {
+    let rightUsedW = 0;
+    let cursorR = n.x + n.w - 12;
+
+    if (row.isComputed && row.tier) {
+      const cpm = persistenceMeta(row.tier);
+      ctx.font = "700 9px " + FONT_MONO;
+      ctx.fillStyle = cpm.color;
+      ctx.textAlign = "right";
+      ctx.fillText(cpm.sigil, cursorR, row.y + 0.5);
+      const sw = ctx.measureText(cpm.sigil).width + 5;
+      cursorR -= sw;
+      rightUsedW += sw;
+    }
+
+    if (row.typeStr) {
+      ctx.font = "500 9.5px " + FONT_MONO;
+      ctx.fillStyle = PALETTE.fgDisabled;
+      ctx.textAlign = "right";
+      ctx.fillText(row.typeStr, cursorR, row.y + 0.5);
+      rightUsedW += ctx.measureText(row.typeStr).width + 6;
+    }
+
+    const nameMaxW = Math.max(36, n.w - 24 - leftPad - rightUsedW);
+    ctx.font = (row.isComputed ? "600 " : "500 ") + "10.5px " + FONT_MONO;
+    ctx.fillStyle = row.isComputed ? "#e2e8f0" : PALETTE.fg;
+    ctx.textAlign = "left";
+    ctx.fillText(truncateText(ctx, row.name, nameMaxW), n.x + 12 + leftPad, row.y + 0.5);
+  }
+
+  if (n._hasMore && n._moreRect) {
+    const mr = n._moreRect;
+    const isHoverMore = hoveredMoreId === n.id;
+    roundRectPath(ctx, mr.x, mr.y, mr.w, mr.h, 5, 5);
+    ctx.fillStyle = isHoverMore ? "rgba(96, 158, 250, 0.16)" : "rgba(255, 255, 255, 0.04)";
+    ctx.fill();
+    ctx.font = "500 10px " + FONT_SANS;
+    ctx.fillStyle = isHoverMore ? "#93c5fd" : PALETTE.fgMuted;
+    ctx.textAlign = "center";
+    const footerTxt = n._expandedCols
+      ? "▴ Show fewer columns"
+      : "▾ +" + n._hiddenColCount + " more (" + n.columns.length + " total)";
+    ctx.fillText(footerTxt, mr.x + mr.w / 2, mr.y + mr.h / 2 + 0.5);
+  }
+}
+
+function drawTableSockets(n) {
+  for (const inp of n._tableInputs || []) {
+    drawSocket(inp.x, inp.y, inp.color, true);
+  }
+  if (n._primaryOutput) {
+    drawSocket(n._primaryOutput.x, n._primaryOutput.y, n._primaryOutput.color, true);
+  }
+  for (const row of n._colRows || []) {
+    if (row.hasLeftSocket) drawSocket(n.x, row.y, row.leftColor, true);
+    if (row.hasRightSocket) drawSocket(n.x + n.w, row.y, row.rightColor, true);
+  }
+}
+
+function drawNode(n, lineage) {
   const hdr = classifyNodeHeader(n);
   const pm = persistenceMeta(n.tier);
   const isOp = n.kind === "op";
+  const isTbl = isTableKind(n);
   const isEditable = n.kind === "editable" || n.isEditableRoot;
   const isTable = n.kind === "table" && !isEditable;
   const isView = n.kind === "view";
@@ -179,14 +201,13 @@ function drawStandardNode(n, lineage) {
   ctx.save();
   ctx.globalAlpha = alpha;
 
-  // Stacked-card silhouettes (metrics-viewer style)
   if (isTable) {
     drawStackedShadow(n.x, n.y, n.w, n.h, radius, hdr.accent, 1);
   } else if (isOp && n.concurrency > 1) {
     drawStackedShadow(n.x, n.y, n.w, n.h, radius, hdr.accent, n.concurrency > 2 ? 2 : 1);
   }
 
-  // 1. Node drop shadow & body fill
+  // 1. Drop shadow & body fill
   ctx.save();
   ctx.shadowColor = "rgba(0, 0, 0, 0.42)";
   ctx.shadowBlur = isHovered || isSelected ? 18 : 10;
@@ -201,7 +222,6 @@ function drawStandardNode(n, lineage) {
   ctx.fillStyle = hdr.bg;
   ctx.fill();
 
-  // Editable root table: left 5px emerald accent bar
   if (isEditable) {
     ctx.save();
     roundRectPath(ctx, n.x, n.y, n.w, n.h, radius, radius);
@@ -211,7 +231,6 @@ function drawStandardNode(n, lineage) {
     ctx.restore();
   }
 
-  // Subtle top sheen
   ctx.save();
   ctx.beginPath();
   ctx.moveTo(n.x + radius, n.y + 0.5);
@@ -221,7 +240,7 @@ function drawStandardNode(n, lineage) {
   ctx.stroke();
   ctx.restore();
 
-  // 3. Outer border (persistence-driven; dashed for ephemeral =)
+  // 3. Outer border (dashed for ephemeral =)
   roundRectPath(ctx, n.x, n.y, n.w, n.h, radius, radius);
   if (isSelected) {
     ctx.strokeStyle = PALETTE.nodeBorderSelected;
@@ -240,7 +259,7 @@ function drawStandardNode(n, lineage) {
   ctx.stroke();
   ctx.setLineDash([]);
 
-  // 4. Header content: chevron + status dot + title + tag/pill
+  // 4. Header content
   const midHdrY = n.y + hdrH / 2;
   const leftPad = isEditable ? 4 : 0;
 
@@ -296,7 +315,7 @@ function drawStandardNode(n, lineage) {
   ctx.textAlign = "left";
   ctx.fillText(truncateText(ctx, n.name, Math.max(20, rightEdge - nameStartX)), nameStartX, midHdrY + 0.5);
 
-  // 5. Body content (when expanded)
+  // 5. Body content
   if (!isCollapsed) {
     let curY = n.y + hdrH;
     ctx.beginPath();
@@ -306,74 +325,42 @@ function drawStandardNode(n, lineage) {
     ctx.lineWidth = 1;
     ctx.stroke();
 
-    if (isOp && n.tuningBadges && n.tuningBadges.length > 0) {
-      curY = drawTuningChipsBar(n, curY);
-    }
+    if (n.moduleName) curY = drawModuleSubtitleBar(n, curY, leftPad);
+    if (isOp && n.tuningBadges && n.tuningBadges.length > 0) curY = drawTuningChipsBar(n, curY);
 
-    const hasInputs = n._inputs.length > 0;
-    const leftMaxW = hasInputs ? n.w * 0.52 - 12 : 0;
-    const rightMaxW = hasInputs ? n.w * 0.44 - 12 : n.w - 26;
-
-    ctx.font = "500 10.5px " + FONT_MONO;
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    for (const inp of n._inputs) {
-      ctx.fillStyle = PALETTE.fgSecondary;
-      ctx.fillText(truncateText(ctx, inp.label, leftMaxW), n.x + 10 + leftPad, inp.y + 0.5);
-    }
-
-    ctx.textAlign = "right";
-    for (const out of n._outputs) {
-      if (out.isPrimary) {
+    if (isTbl) {
+      drawTableBody(n, leftPad);
+    } else {
+      const hasInputs = n._inputs.length > 0;
+      const leftMaxW = hasInputs ? n.w * 0.58 - 12 : 0;
+      const rightMaxW = hasInputs ? n.w * 0.38 - 10 : n.w - 24;
+      ctx.font = "500 10.5px " + FONT_MONO;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      for (const inp of n._inputs) {
+        ctx.fillStyle = PALETTE.fgSecondary;
+        ctx.fillText(truncateText(ctx, inp.label, leftMaxW), n.x + 10, inp.y + 0.5);
+      }
+      ctx.textAlign = "right";
+      for (const out of n._outputs) {
         ctx.font = "600 10px " + FONT_SANS;
         ctx.fillStyle = out.color;
         ctx.fillText(truncateText(ctx, out.label, rightMaxW), n.x + n.w - 10, out.y + 0.5);
-      } else {
-        let typeW = 0;
-        if (out.typeStr) {
-          ctx.font = "500 9px " + FONT_MONO;
-          ctx.fillStyle = PALETTE.fgDisabled;
-          ctx.fillText(out.typeStr, n.x + n.w - 10, out.y + 0.5);
-          typeW = ctx.measureText(out.typeStr).width + 5;
-        }
-        ctx.font = "500 10.5px " + FONT_MONO;
-        ctx.fillStyle = PALETTE.fg;
-        ctx.fillText(truncateText(ctx, out.label, Math.max(20, rightMaxW - typeW)), n.x + n.w - 10 - typeW, out.y + 0.5);
       }
-    }
-
-    if (n._hasMore && n._moreRect) {
-      const mr = n._moreRect;
-      const isHoverMore = hoveredMoreId === n.id;
-      roundRectPath(ctx, mr.x, mr.y, mr.w, mr.h, 5, 5);
-      ctx.fillStyle = isHoverMore ? "rgba(96, 158, 250, 0.16)" : "rgba(255, 255, 255, 0.04)";
-      ctx.fill();
-      ctx.font = "500 10px " + FONT_SANS;
-      ctx.fillStyle = isHoverMore ? "#93c5fd" : PALETTE.fgMuted;
-      ctx.textAlign = "center";
-      const footerTxt = n._expandedCols
-        ? "▴ Show fewer columns"
-        : "▾ +" + n._hiddenColCount + " more (" + n.columns.length + " total)";
-      ctx.fillText(footerTxt, mr.x + mr.w / 2, mr.y + mr.h / 2 + 0.5);
     }
   }
 
-  // 6. ComfyUI sockets
+  // 6. Sockets
   if (isCollapsed) {
     if (n._inputs.length > 0) drawSocket(n.x, n.y + hdrH / 2, n._inputs[0].color, true);
     if (n._outputs.length > 0) drawSocket(n.x + n.w, n.y + hdrH / 2, n._outputs[0].color, true);
+  } else if (isTbl) {
+    drawTableSockets(n);
   } else {
     for (const inp of n._inputs) drawSocket(inp.x, inp.y, inp.color, true);
     const hasOutWires = (outgoingByNode.get(n.id) || []).length > 0;
-    for (const out of n._outputs) {
-      drawSocket(out.x, out.y, out.color, out.isPrimary ? hasOutWires : true);
-    }
+    for (const out of n._outputs) drawSocket(out.x, out.y, out.color, hasOutWires);
   }
 
   ctx.restore();
-}
-
-function drawNode(n, lineage) {
-  if (n.kind === "column") drawColumnNode(n, lineage);
-  else drawStandardNode(n, lineage);
 }

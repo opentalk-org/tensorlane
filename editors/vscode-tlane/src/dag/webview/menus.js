@@ -17,7 +17,8 @@ function updateTooltip(node, clientX, clientY) {
   const showForMore = hoveredMoreId === node.id && node.columns && node.columns.length > MAX_VISIBLE_COLS;
   const hasReason = Boolean(node.statusReason && node.statusReason !== "No plan data yet");
   const hasTuning = Boolean(node.tuningBadges && node.tuningBadges.length > 0);
-  if (!showForMore && !hasReason && !collapsedNodes.has(node.id) && !hasTuning) {
+  const hasModule = Boolean(node.moduleName);
+  if (!showForMore && !hasReason && !collapsedNodes.has(node.id) && !hasTuning && !hasModule) {
     tooltipEl.classList.remove("visible");
     return;
   }
@@ -25,12 +26,16 @@ function updateTooltip(node, clientX, clientY) {
   const pm = persistenceMeta(node.tier);
   let html =
     '<div class="tooltip-title">' +
-    esc(node.kind === "column" && node.table ? node.table + "." + node.name : node.name) +
+    esc(node.name) +
     ' <span style="color:' +
     pm.color +
     ';font-weight:600">' +
     esc(pm.icon + " " + pm.label + " " + pm.sigil) +
     "</span></div>";
+
+  if (hasModule) {
+    html += '<div class="tooltip-sub"><span class="tooltip-chip">' + esc(node.moduleName) + "</span></div>";
+  }
 
   if (hasReason) html += '<div class="tooltip-sub">' + esc(node.statusReason) + "</div>";
 
@@ -77,8 +82,7 @@ function hideContextMenu() {
 function showContextMenu(node, clientX, clientY) {
   contextTargetId = node ? node.id : null;
   if (!node) return;
-  const label = node.kind === "column" && node.table ? node.table + "." + node.name : node.name;
-  ctxHeaderEl.textContent = label + (node.tier ? "  " + node.tier : "");
+  ctxHeaderEl.textContent = node.name + (node.tier ? "  " + node.tier : "");
   ctxCollapseLabel.textContent = collapsedNodes.has(node.id) ? "Expand Node" : "Collapse Node";
   ctxMenuEl.classList.add("visible");
   tooltipEl.classList.remove("visible");
@@ -105,6 +109,13 @@ ctxMenuEl.addEventListener("click", (ev) => {
   const targetTable = node.parentTable || node.table || node.name;
   if (act === "inspect") vscode.postMessage({ type: "openExplorer", name: targetTable });
   else if (act === "run") vscode.postMessage({ type: "runTarget", name: targetTable });
-  else if (act === "jump") vscode.postMessage({ type: "jumpToNode", name: node.name, line: node.line, col: node.col });
-  else if (act === "toggleCollapse" && node.kind !== "column") toggleNodeCollapse(node.id);
+  else if (act === "jump") {
+    vscode.postMessage({
+      type: "jumpToNode",
+      name: node.name,
+      line: node.line,
+      col: node.col,
+      sourceFile: node.sourceFile || null,
+    });
+  } else if (act === "toggleCollapse") toggleNodeCollapse(node.id);
 });

@@ -40,6 +40,7 @@ function applySearchFilter() {
       n.name,
       n.kind,
       n.table || "",
+      n.moduleName || "",
       ...(n.ops || []),
       ...(n.tuningBadges || []),
       ...(n.columns || []).map((c) => c.name),
@@ -247,7 +248,7 @@ function renderMinimap() {
     const ny = oy + (n.y - minY) * s;
     const nw = Math.max(3, n.w * s);
     const nh = Math.max(2.5, n.h * s);
-    mctx.fillStyle = n.id === selectedNodeId ? "#609efa" : n.kind === "column" ? n._colAccent || hdr.accent : hdr.accent;
+    mctx.fillStyle = n.id === selectedNodeId ? "#609efa" : hdr.accent;
     mctx.globalAlpha = n.id === selectedNodeId || n.id === hoveredNodeId ? 0.95 : 0.72;
     mctx.fillRect(nx, ny, nw, nh);
   }

@@ -3,6 +3,10 @@
 const COMPONENT_GAP_X = 64;
 const COMPONENT_GAP_Y = 48;
 const MAX_VIS_COLS = 64;
+const MOD_SUB_H = 15;
+
+const isTableKind = (n) =>
+  Boolean(n && (n.kind === "editable" || n.kind === "table" || n.kind === "loop" || n.isEditableRoot));
 
 const ELK_OPTIONS = {
   "elk.algorithm": "layered",
@@ -27,10 +31,8 @@ const ELK_OPTIONS = {
 
 const round2 = (v) => Math.round(v * 100) / 100;
 
-function computeNodeBox(n, inCount) {
-  if (n.kind === "column") {
-    return { w: 178, h: 56, bodyStartY: 28, rowH: 0 };
-  }
+function computeNodeBox(n, inCount, hasPrimaryOut) {
+  const modH = n.moduleName ? MOD_SUB_H : 0;
   if (n.kind === "op") {
     const headerH = 28;
     const tuneH = n.tuningBadges && n.tuningBadges.length > 0 ? 22 : 0;
@@ -38,27 +40,41 @@ function computeNodeBox(n, inCount) {
     const rowH = 19;
     const padBot = 8;
     const rows = Math.max(1, inCount);
+    const bodyStartY = headerH + modH + tuneH + padTop;
     return {
       w: 236,
-      h: headerH + tuneH + padTop + rows * rowH + padBot,
-      bodyStartY: headerH + tuneH + padTop,
+      h: bodyStartY + rows * rowH + padBot,
+      bodyStartY,
       rowH,
+      topRows: 0,
     };
   }
   const headerH = 30;
   const padTop = 8;
   const rowH = 20;
   const padBot = 10;
-  const colCount = (n.columns || []).length;
-  const visCols = Math.min(colCount, MAX_VIS_COLS);
-  const outCount = 1 + visCols;
-  const moreH = colCount > MAX_VIS_COLS ? 22 : 0;
-  const rows = Math.max(1, inCount, outCount);
+  const bodyStartY = headerH + modH + padTop;
+  if (isTableKind(n)) {
+    const colCount = (n.columns || []).length;
+    const visCols = Math.min(colCount, MAX_VIS_COLS);
+    const topRows = Math.max(inCount, hasPrimaryOut ? 1 : 0);
+    const totalRows = Math.max(1, topRows + visCols);
+    const moreH = colCount > MAX_VIS_COLS ? 22 : 0;
+    return {
+      w: 256,
+      h: bodyStartY + totalRows * rowH + moreH + padBot,
+      bodyStartY,
+      rowH,
+      topRows,
+    };
+  }
+  const rows = Math.max(1, inCount, 1);
   return {
     w: 248,
-    h: headerH + padTop + rows * rowH + moreH + padBot,
-    bodyStartY: headerH + padTop,
+    h: bodyStartY + rows * rowH + padBot,
+    bodyStartY,
     rowH,
+    topRows: 0,
   };
 }
 
@@ -161,6 +177,8 @@ function packComponents(components) {
 
 module.exports = {
   MAX_VIS_COLS,
+  MOD_SUB_H,
+  isTableKind,
   ELK_OPTIONS,
   round2,
   computeNodeBox,

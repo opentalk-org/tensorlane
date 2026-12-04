@@ -195,7 +195,7 @@ function findEdgeEndpoints(e) {
   let dstIn = null;
   if (dst._inputs) {
     for (const inp of dst._inputs) {
-      if (inp.edge === e) {
+      if (inp.edge === e || (e.toPort && inp.key === e.toPort)) {
         dstIn = inp;
         break;
       }

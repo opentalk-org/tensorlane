@@ -21,7 +21,7 @@ function hitTestNode(wx, wy) {
 
 function toggleNodeCollapse(id) {
   const n = nodeMap.get(id);
-  if (!n || n.kind === "column") return;
+  if (!n) return;
   if (collapsedNodes.has(id)) collapsedNodes.delete(id);
   else collapsedNodes.add(id);
   updateAllNodeGeometry();
@@ -150,7 +150,13 @@ window.addEventListener("mouseup", () => {
       } else {
         lastClickNodeId = n.id;
         lastClickTime = now;
-        vscode.postMessage({ type: "jumpToNode", name: n.name, line: n.line, col: n.col });
+        vscode.postMessage({
+          type: "jumpToNode",
+          name: n.name,
+          line: n.line,
+          col: n.col,
+          sourceFile: n.sourceFile || null,
+        });
       }
     }
   }

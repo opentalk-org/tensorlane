@@ -1,8 +1,13 @@
 // -------------------------------------------------------------------------
-// Flat 5-Kind Classification, Socket Positioning & Group Bounds Geometry
+// Node Classification, Unified Table Row/Socket Positioning & Group Bounds
 // -------------------------------------------------------------------------
+function isTableKind(n) {
+  return Boolean(
+    n && (n.kind === "editable" || n.kind === "table" || n.kind === "loop" || n.isEditableRoot)
+  );
+}
+
 function classifyNodeHeader(n) {
-  if (n.kind === "column") return KIND_HEADERS.column;
   if (n.kind === "op") return KIND_HEADERS.op;
   if (n.kind === "editable" || n.isEditableRoot) return KIND_HEADERS.editable;
   if (n.kind === "actor") return KIND_HEADERS.actor;
@@ -24,14 +29,11 @@ function socketColorForType(typeStr) {
 }
 
 function primaryOutputMeta(n) {
-  if (n.kind === "column") return { label: n.name, color: TYPE_COLORS.table, typeStr: n.typeStr || "col" };
   if (n.kind === "op") return { label: n.targetColumn || "out", color: KIND_HEADERS.op.accent, typeStr: "op" };
   if (n.isStreamSplit) return { label: "stream", color: TYPE_COLORS.table, typeStr: "stream" };
   if (n.kind === "actor") return { label: "actor", color: KIND_HEADERS.actor.accent, typeStr: "actor" };
   if (n.kind === "view") return { label: "view", color: KIND_HEADERS.view.accent, typeStr: "view" };
-  if (n.kind === "editable" || n.kind === "table" || n.kind === "loop" || n.isEditableRoot) {
-    return { label: "table", color: TYPE_COLORS.table, typeStr: "table" };
-  }
+  if (isTableKind(n)) return { label: "table", color: TYPE_COLORS.table, typeStr: "table" };
   return { label: "value", color: KIND_HEADERS.value.accent, typeStr: "value" };
 }
 
@@ -42,117 +44,196 @@ function shortTypeLabel(typeStr) {
   return s.slice(0, 11) + "…";
 }
 
+function buildInputPortInfo(e, idx) {
+  const srcNode = nodeMap.get(e.from);
+  const srcColName =
+    e.fromPort && e.fromPort.startsWith("outCol:") ? e.fromPort.slice(7) : e.fromPort;
+  const srcCol =
+    srcColName && srcNode && srcNode.columns
+      ? srcNode.columns.find((c) => c.name === srcColName)
+      : null;
+  const srcMeta = srcNode ? primaryOutputMeta(srcNode) : { color: TYPE_COLORS.table };
+  const portColor = srcCol ? socketColorForType(srcCol.typeStr) : srcMeta.color;
+  const label = e.toPort
+    ? e.toPort.replace(/^inCol:/, "")
+    : srcColName
+    ? srcColName
+    : e.depKind === "stream"
+    ? "stream(" + (srcNode ? srcNode.name : e.from) + ")"
+    : srcNode
+    ? srcNode.name
+    : e.from;
+  return {
+    key: null,
+    edge: e,
+    from: e.from,
+    label,
+    color: e.isBackEdge ? PALETTE.backEdge : portColor,
+    isBackEdge: Boolean(e.isBackEdge),
+    idx,
+    x: 0,
+    y: 0,
+  };
+}
+
+function computeTableNodeGeometry(n, inEdges, outEdges, isCollapsed) {
+  const hdrH = HEADER_H;
+  const modH = n.moduleName ? MOD_SUB_H : 0;
+  const rowH = SOCKET_ROW_H;
+  const cols = n.columns || [];
+  const expandAll = expandedColsNodes.has(n.id);
+  const hasMore = cols.length > MAX_VISIBLE_COLS;
+  const visibleCols = expandAll ? cols : cols.slice(0, MAX_VISIBLE_COLS);
+  const visColSet = new Set(visibleCols.map((c) => c.name));
+
+  const tableInEdges = [];
+  const colInSet = new Set();
+  for (const e of inEdges) {
+    if (e.toPort && e.toPort.startsWith("inCol:") && visColSet.has(e.toPort.slice(6))) {
+      colInSet.add(e.toPort.slice(6));
+    } else {
+      tableInEdges.push(e);
+    }
+  }
+  tableInEdges.sort((a, b) => (a.dstPortIdx != null ? a.dstPortIdx : 0) - (b.dstPortIdx != null ? b.dstPortIdx : 0));
+
+  const usedOutCols = new Set();
+  let hasPrimaryOut = false;
+  for (const e of outEdges) {
+    if (e.fromPort && e.fromPort.startsWith("outCol:") && visColSet.has(e.fromPort.slice(7))) {
+      usedOutCols.add(e.fromPort.slice(7));
+    } else {
+      hasPrimaryOut = true;
+    }
+  }
+
+  const topRows = Math.max(tableInEdges.length, hasPrimaryOut ? 1 : 0);
+  const totalRows = Math.max(1, topRows + visibleCols.length);
+  const primaryOut = primaryOutputMeta(n);
+
+  n.w = TABLE_NODE_W;
+  n._hasMore = hasMore;
+  n._hiddenColCount = hasMore && !expandAll ? cols.length - MAX_VISIBLE_COLS : 0;
+  n._expandedCols = expandAll;
+  n._topRows = topRows;
+
+  const tableInputs = tableInEdges.map((e, idx) => buildInputPortInfo(e, idx));
+  const primaryOutput = hasPrimaryOut
+    ? { key: "__primary__", label: primaryOut.label, color: primaryOut.color, isPrimary: true, x: 0, y: 0 }
+    : null;
+
+  const allInputs = [...tableInputs];
+  const allOutputs = primaryOutput ? [primaryOutput] : [];
+  const colRows = [];
+
+  if (isCollapsed) {
+    n.h = hdrH;
+    const midY = n.y + hdrH / 2;
+    for (const inp of tableInputs) {
+      inp.x = n.x;
+      inp.y = midY;
+    }
+    if (primaryOutput) {
+      primaryOutput.x = n.x + n.w;
+      primaryOutput.y = midY;
+    }
+    for (const c of visibleCols) {
+      const hasL = Boolean(c.isComputed || colInSet.has(c.name));
+      const hasR = usedOutCols.has(c.name);
+      if (hasL) {
+        allInputs.push({ key: "inCol:" + c.name, edge: null, label: c.name, color: KIND_HEADERS.op.accent, x: n.x, y: midY });
+      }
+      if (hasR) {
+        allOutputs.push({ key: "outCol:" + c.name, label: c.name, color: socketColorForType(c.typeStr), isPrimary: false, x: n.x + n.w, y: midY });
+      }
+    }
+    n._moreRect = null;
+  } else {
+    const bodyStartY = n.y + hdrH + modH + PAD_TOP;
+    const moreH = hasMore ? MORE_FOOTER_H : 0;
+    n.h = hdrH + modH + PAD_TOP + totalRows * rowH + moreH + PAD_BOT;
+
+    for (let i = 0; i < tableInputs.length; i++) {
+      tableInputs[i].x = n.x;
+      tableInputs[i].y = bodyStartY + (i + 0.5) * rowH;
+    }
+    if (primaryOutput) {
+      primaryOutput.x = n.x + n.w;
+      primaryOutput.y = bodyStartY + 0.5 * rowH;
+    }
+
+    visibleCols.forEach((c, idx) => {
+      const colY = bodyStartY + (topRows + idx + 0.5) * rowH;
+      const hasL = Boolean(c.isComputed || colInSet.has(c.name));
+      const hasR = usedOutCols.has(c.name);
+      const rColor = c.typeStr ? socketColorForType(c.typeStr) : KIND_HEADERS.table.accent;
+      colRows.push({
+        name: c.name,
+        typeStr: shortTypeLabel(c.typeStr),
+        isComputed: Boolean(c.isComputed),
+        tier: c.tier || null,
+        hasLeftSocket: hasL,
+        hasRightSocket: hasR,
+        leftColor: KIND_HEADERS.op.accent,
+        rightColor: rColor,
+        y: colY,
+      });
+      if (hasL) {
+        allInputs.push({ key: "inCol:" + c.name, edge: null, label: c.name, color: KIND_HEADERS.op.accent, x: n.x, y: colY });
+      }
+      if (hasR) {
+        allOutputs.push({ key: "outCol:" + c.name, label: c.name, color: rColor, isPrimary: false, x: n.x + n.w, y: colY });
+      }
+    });
+
+    n._moreRect = hasMore
+      ? { x: n.x + 8, y: bodyStartY + totalRows * rowH + 2, w: n.w - 16, h: MORE_FOOTER_H - 2 }
+      : null;
+  }
+
+  n._tableInputs = tableInputs;
+  n._primaryOutput = primaryOutput;
+  n._colRows = colRows;
+  n._inputs = allInputs;
+  n._outputs = allOutputs;
+  n._chevronRect = { x: n.x + 6, y: n.y + 4, w: 20, h: hdrH - 8 };
+}
+
 function computeNodeSocketsAndSize(n) {
   const inEdges = (incomingByNode.get(n.id) || []).slice();
-  inEdges.sort((a, b) => (a.dstPortIdx != null ? a.dstPortIdx : 0) - (b.dstPortIdx != null ? b.dstPortIdx : 0));
+  const outEdges = outgoingByNode.get(n.id) || [];
+  const isCollapsed = collapsedNodes.has(n.id);
 
-  // Compact column card (178 x 56, single left & right sockets at y = 28)
-  if (n.kind === "column") {
-    n.w = COLUMN_W;
-    n.h = COLUMN_H;
-    const parentNode = n.table ? nodeMap.get(n.table) : null;
-    const accent =
-      parentNode && (parentNode.kind === "editable" || parentNode.isEditableRoot)
-        ? KIND_HEADERS.editable.accent
-        : KIND_HEADERS.table.accent;
-    n._colAccent = accent;
-    n._inputs = inEdges.map((e, idx) => ({
-      edge: e,
-      from: e.from,
-      label: e.toPort || e.from,
-      color: e.isBackEdge ? PALETTE.backEdge : KIND_HEADERS.op.accent,
-      isBackEdge: Boolean(e.isBackEdge),
-      idx,
-      x: n.x,
-      y: n.y + COLUMN_H / 2,
-    }));
-    n._outputs = [
-      {
-        key: "__primary__",
-        label: n.name,
-        typeStr: "",
-        color: accent,
-        isPrimary: true,
-        x: n.x + n.w,
-        y: n.y + COLUMN_H / 2,
-      },
-    ];
-    n._hasMore = false;
-    n._moreRect = null;
-    n._chevronRect = null;
+  if (isTableKind(n)) {
+    computeTableNodeGeometry(n, inEdges, outEdges, isCollapsed);
     return;
   }
 
-  const isCollapsed = collapsedNodes.has(n.id);
+  inEdges.sort((a, b) => (a.dstPortIdx != null ? a.dstPortIdx : 0) - (b.dstPortIdx != null ? b.dstPortIdx : 0));
   const isOp = n.kind === "op";
   const hdrH = isOp ? OP_HEADER_H : HEADER_H;
+  const modH = n.moduleName ? MOD_SUB_H : 0;
   const rowH = isOp ? OP_SOCKET_ROW_H : SOCKET_ROW_H;
   const padTop = isOp ? 6 : PAD_TOP;
   const padBot = isOp ? 8 : PAD_BOT;
-  const cols = n.columns || [];
-  const expandAll = expandedColsNodes.has(n.id);
-  const hasMore = !isOp && cols.length > MAX_VISIBLE_COLS;
-  const visibleCols = isOp ? [] : expandAll ? cols : cols.slice(0, MAX_VISIBLE_COLS);
 
   const primaryOut = primaryOutputMeta(n);
-  const inputs = inEdges.map((e, idx) => {
-    const srcNode = nodeMap.get(e.from);
-    const srcCol =
-      e.fromPort && srcNode && srcNode.columns
-        ? srcNode.columns.find((c) => c.name === e.fromPort)
-        : null;
-    const srcMeta = srcNode ? primaryOutputMeta(srcNode) : { color: TYPE_COLORS.table };
-    const portColor = srcCol ? socketColorForType(srcCol.typeStr) : srcMeta.color;
-    const label = e.toPort
-      ? e.toPort
-      : e.fromPort
-      ? e.fromPort
-      : e.depKind === "stream"
-      ? "stream(" + (srcNode ? srcNode.name : e.from) + ")"
-      : srcNode
-      ? srcNode.name
-      : e.from;
-    return {
-      edge: e,
-      from: e.from,
-      label,
-      color: e.isBackEdge ? PALETTE.backEdge : portColor,
-      isBackEdge: Boolean(e.isBackEdge),
-      idx,
-      x: 0,
-      y: 0,
-    };
-  });
-
+  const inputs = inEdges.map((e, idx) => buildInputPortInfo(e, idx));
   const outputs = [
-    {
-      key: "__primary__",
-      label: primaryOut.label,
-      typeStr: "",
-      color: primaryOut.color,
-      isPrimary: true,
-      x: 0,
-      y: 0,
-    },
+    { key: "__primary__", label: primaryOut.label, typeStr: "", color: primaryOut.color, isPrimary: true, x: 0, y: 0 },
   ];
-  for (const c of visibleCols) {
-    outputs.push({
-      key: c.name,
-      label: c.name,
-      typeStr: shortTypeLabel(c.typeStr),
-      color: socketColorForType(c.typeStr),
-      isPrimary: false,
-      x: 0,
-      y: 0,
-    });
-  }
 
   n.w = isOp ? OP_NODE_W : DEFAULT_NODE_W;
   n._inputs = inputs;
   n._outputs = outputs;
-  n._hasMore = hasMore;
-  n._hiddenColCount = hasMore && !expandAll ? cols.length - MAX_VISIBLE_COLS : 0;
-  n._expandedCols = expandAll;
+  n._tableInputs = inputs;
+  n._primaryOutput = outputs[0];
+  n._colRows = [];
+  n._topRows = 0;
+  n._hasMore = false;
+  n._hiddenColCount = 0;
+  n._expandedCols = false;
+  n._moreRect = null;
 
   if (isCollapsed) {
     n.h = hdrH;
@@ -161,37 +242,20 @@ function computeNodeSocketsAndSize(n) {
       inp.x = n.x;
       inp.y = midY;
     }
-    for (const out of outputs) {
-      out.x = n.x + n.w;
-      out.y = midY;
-    }
-    n._moreRect = null;
+    outputs[0].x = n.x + n.w;
+    outputs[0].y = midY;
   } else {
     const hasTune = isOp && n.tuningBadges && n.tuningBadges.length > 0;
     const tuneH = hasTune ? TUNE_BAR_H : 0;
     const rows = Math.max(1, inputs.length, outputs.length);
-    const moreH = hasMore ? MORE_FOOTER_H : 0;
-    n.h = hdrH + tuneH + padTop + rows * rowH + moreH + padBot;
-
-    const bodyStartY = n.y + hdrH + tuneH + padTop;
+    n.h = hdrH + modH + tuneH + padTop + rows * rowH + padBot;
+    const bodyStartY = n.y + hdrH + modH + tuneH + padTop;
     for (let i = 0; i < inputs.length; i++) {
       inputs[i].x = n.x;
       inputs[i].y = bodyStartY + (i + 0.5) * rowH;
     }
-    for (let i = 0; i < outputs.length; i++) {
-      outputs[i].x = n.x + n.w;
-      outputs[i].y = bodyStartY + (i + 0.5) * rowH;
-    }
-    if (hasMore) {
-      n._moreRect = {
-        x: n.x + 8,
-        y: bodyStartY + rows * rowH + 2,
-        w: n.w - 16,
-        h: MORE_FOOTER_H - 2,
-      };
-    } else {
-      n._moreRect = null;
-    }
+    outputs[0].x = n.x + n.w;
+    outputs[0].y = bodyStartY + 0.5 * rowH;
   }
 
   n._chevronRect = { x: n.x + 6, y: n.y + 4, w: 20, h: hdrH - 8 };
@@ -226,8 +290,6 @@ function recomputeGroupBounds() {
 }
 
 function updateAllNodeGeometry() {
-  for (const n of nodes) {
-    computeNodeSocketsAndSize(n);
-  }
+  for (const n of nodes) computeNodeSocketsAndSize(n);
   recomputeGroupBounds();
 }
