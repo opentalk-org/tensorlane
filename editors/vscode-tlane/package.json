@@ -2,7 +2,7 @@
   "name": "tlane",
   "displayName": "Fieldgraph (.tlane)",
   "description": "Full language support for Fieldgraph .tlane dataflow files: semantic highlighting, live fg check diagnostics, background fg plan sync overlay, inline hover table previews, and a minimal SQL Table Explorer.",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "publisher": "fieldgraph",
   "license": "Apache-2.0",
   "engines": {

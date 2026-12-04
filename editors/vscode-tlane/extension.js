@@ -1270,10 +1270,14 @@ function collectSemanticTokens(text, filePath) {
 
   const pyOpNames = new Set(parsed.pyImports.keys());
   const fnNames = new Set(parsed.fns.map((f) => f.name));
+  const modAliases = new Set(parsed.modImports.map((m) => m.alias).filter(Boolean));
   const tableNames = new Set();
+  const valueNames = new Set();
   for (const item of parsed.letList) {
     if (item.kind === "table" || item.kind === "view" || item.kind === "actor" || item.kind === "loop") {
       tableNames.add(item.name);
+    } else {
+      valueNames.add(item.name);
     }
   }
 
@@ -1282,14 +1286,14 @@ function collectSemanticTokens(text, filePath) {
     pushOffset(t.start, t.length, t.isClassLike ? TOK.class : TOK.function, MOD_DECL);
   }
 
-  // B. Declarations: let tables/views, columns, schema types, fns, workers, runs
+  // B. Declarations: let tables/views/values, columns, schema & computed types, fns, workers, runs
   for (const item of parsed.letList) {
     const isTableLike = tableNames.has(item.name);
-    pushRange(item.nameRange, isTableLike ? TOK.class : TOK.variable, MOD_DECL);
+    pushRange(item.nameRange, isTableLike ? TOK.class : TOK.variable, isTableLike ? MOD_DECL : MOD_DECL | MOD_READONLY);
     if (item.columns) {
       for (const col of item.columns) {
         pushRange(col.nameRange, TOK.property, MOD_DECL);
-        if (col.kind === "field" && col.typeRawText) {
+        if (col.typeRawText) {
           const typeIdentRe = /\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
           let tm;
           while ((tm = typeIdentRe.exec(col.typeRawText)) !== null) {
@@ -1312,32 +1316,42 @@ function collectSemanticTokens(text, filePath) {
   }
 
   // D. Named kwargs inside `(...)` or `[...]`: `key =`, `by =`, `max_items =`
+  const kwargOffsets = new Set();
   const kwargRe = /[(,\[]\s*([a-z_][a-zA-Z0-9_]*)\s*=(?!=)/g;
   while ((m = kwargRe.exec(masked)) !== null) {
     const nameOffset = m.index + m[0].indexOf(m[1]);
+    kwargOffsets.add(nameOffset);
     pushOffset(nameOffset, m[1].length, TOK.parameter, 0);
   }
 
-  // E. Member access `owner.prop` (table -> class, prop -> property)
+  // E. Member access `owner.prop` (table -> class, mod -> namespace, value -> readonly var, prop -> property)
   const memberRe = /\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b/g;
   while ((m = memberRe.exec(masked)) !== null) {
     const owner = m[1];
     const prop = m[2];
     const ownerStart = m.index;
     const propStart = m.index + owner.length + 1;
-    if (tableNames.has(owner)) {
+    if (modAliases.has(owner)) {
+      pushOffset(ownerStart, owner.length, TOK.namespace, 0);
+      pushOffset(propStart, prop.length, TOK.class, 0);
+    } else if (tableNames.has(owner)) {
       pushOffset(ownerStart, owner.length, TOK.class, 0);
+      pushOffset(propStart, prop.length, TOK.property, 0);
+    } else if (valueNames.has(owner)) {
+      pushOffset(ownerStart, owner.length, TOK.variable, MOD_READONLY);
+      pushOffset(propStart, prop.length, TOK.property, 0);
+    } else {
+      pushOffset(propStart, prop.length, TOK.property, 0);
     }
-    pushOffset(propStart, prop.length, TOK.property, 0);
   }
 
-  // F. Identifier usages across code (imported python ops, fn calls, table references)
+  // F. Identifier usages across code (ops, fns, tables, values, module aliases)
   const identRe = /\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
   while ((m = identRe.exec(masked)) !== null) {
     const name = m[1];
     const start = m.index;
     const prevCh = start > 0 ? masked[start - 1] : "";
-    if (prevCh === ".") continue; // already handled as property
+    if (prevCh === "." || kwargOffsets.has(start)) continue;
 
     if (pyOpNames.has(name)) {
       pushOffset(start, name.length, /^[A-Z]/.test(name) ? TOK.class : TOK.function, 0);
@@ -1345,16 +1359,26 @@ function collectSemanticTokens(text, filePath) {
       pushOffset(start, name.length, TOK.function, 0);
     } else if (tableNames.has(name)) {
       pushOffset(start, name.length, TOK.class, 0);
+    } else if (valueNames.has(name)) {
+      pushOffset(start, name.length, TOK.variable, MOD_READONLY);
+    } else if (modAliases.has(name)) {
+      pushOffset(start, name.length, TOK.namespace, 0);
     }
   }
 
-  // G. Interpolated table names inside `` sql`... ${table} ...` ``
-  const sqlInterpRe = /\$\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}/g;
+  // G. Interpolated refs inside `` sql`... ${table} / ${mod.table} / ${table@"tag"} ...` ``
+  const sqlInterpRe = /\$\{\s*([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?/g;
   while ((m = sqlInterpRe.exec(text)) !== null) {
-    const name = m[1];
-    if (tableNames.has(name)) {
-      const nameStart = m.index + m[0].indexOf(name);
-      pushOffset(nameStart, name.length, TOK.class, 0);
+    const first = m[1];
+    const second = m[2];
+    const firstStart = m.index + m[0].indexOf(first);
+    if (second) {
+      pushOffset(firstStart, first.length, modAliases.has(first) ? TOK.namespace : TOK.class, 0);
+      pushOffset(firstStart + first.length + 1, second.length, TOK.class, 0);
+    } else if (tableNames.has(first)) {
+      pushOffset(firstStart, first.length, TOK.class, 0);
+    } else if (valueNames.has(first)) {
+      pushOffset(firstStart, first.length, TOK.variable, MOD_READONLY);
     }
   }
 
