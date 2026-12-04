@@ -23,10 +23,117 @@ import random
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
 TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+
+
+class AisPosition(TypedDict):
+    progress_frac: float
+    remaining_nm: float
+    actual_knots: float
+    lat: float
+    lon: float
+
+
+class PortWeather(TypedDict):
+    wave_m: float
+    wind_kt: float
+    port_congestion_h: float
+    storm_advisory: bool
+
+
+class SanctionsResult(TypedDict):
+    cleared: bool
+    risk_pts: int
+    screening_ref: str
+
+
+class FuelBurn(TypedDict):
+    hours_at_sea: float
+    fuel_mt: float
+    co2_mt: float
+
+
+class EtaWindow(TypedDict):
+    eta_hours: float
+    delay_hours: float
+    model_ver: int
+
+
+class ManifestContainer(TypedDict):
+    id: str
+    vessel_id: str
+    dest_port: str
+    commodity: str
+    weight_tons: float
+    declared_value_usd: float
+    hazmat_code: str
+    reefer: bool
+
+
+class StowagePlan(TypedDict):
+    stow_tier: str
+    stability_cost: float
+    batch_fit: int
+
+
+class VesselCargoSummary(TypedDict):
+    id: str
+    vessel_id: str
+    dest_port: str
+    container_count: int
+    total_weight_tons: float
+    total_duty_usd: float
+    hazmat_count: int
+
+
+class FleetKpiSummary(TypedDict):
+    vessels: int
+    containers: int
+    total_weight_tons: float
+    avg_vessel_weight_tons: float
+    total_duty_usd: float
+
+
+class BerthPriority(TypedDict):
+    id: str
+    vessel_id: str
+    dest_port: str
+    cranes_needed: int
+    priority: str
+    weight_vs_fleet: float
+
+
+class SlotAllocation(TypedDict):
+    slot_id: str
+    vessel_id: str
+    port: str
+    cranes: int
+
+
+class PortStats(TypedDict):
+    slots_allocated: int
+    total_cranes_assigned: int
+    ports_active: int
+
+
+class EnrichedBeacon(TypedDict):
+    heading_error_deg: float
+    underway: bool
+    speed_bucket: str
+
+
+class VoyagePlanRow(TypedDict):
+    id: str
+    vessel_id: str
+    dest_port: str
+    teu_capacity: int
+    ais: AisPosition
+    weather: PortWeather
+    sanctions: SanctionsResult
 
 PORTS = ["ROTTERDAM", "SINGAPORE", "SHANGHAI", "BUSAN", "ANTWERP", "HAMBURG", "LOS_ANGELES", "SAVANNAH"]
 LANES = ["ASIA_EUR", "TRANS_PAC", "TRANS_ATL", "INTRA_ASIA"]
@@ -48,7 +155,7 @@ def make_vessel_row(idx: int, salt: int = 0) -> dict:
 
 # ── Stage A: Async High-Concurrency Enrichment (Ops 1-3) + co-located (Ops 4-6) ──
 
-async def fetch_ais_position(id: str, distance_nm: float, cruise_knots: float) -> dict:
+async def fetch_ais_position(id: str, distance_nm: float, cruise_knots: float) -> AisPosition:
     """Op 1 (async, concurrency=16): Simulated AIS satellite transponder lookup (~12ms I/O)."""
     await asyncio.sleep(0.012)
     h = sum(ord(c) for c in id)
@@ -64,7 +171,7 @@ async def fetch_ais_position(id: str, distance_nm: float, cruise_knots: float) -
     }
 
 
-async def fetch_port_weather(dest_port: str, lane: str) -> dict:
+async def fetch_port_weather(dest_port: str, lane: str) -> PortWeather:
     """Op 2 (async, concurrency=16): Simulated marine weather / wave-height API (~10ms I/O)."""
     await asyncio.sleep(0.010)
     seed = sum(ord(c) for c in dest_port) + len(lane) * 13
@@ -79,7 +186,7 @@ async def fetch_port_weather(dest_port: str, lane: str) -> dict:
     }
 
 
-async def check_sanctions_api(id: str, imo: str, flag_state: str) -> dict:
+async def check_sanctions_api(id: str, imo: str, flag_state: str) -> SanctionsResult:
     """Op 3 (async, concurrency=16, retries=3): Simulated compliance API."""
     await asyncio.sleep(0.008)
     cleared = flag_state not in ("XX",)
@@ -87,7 +194,7 @@ async def check_sanctions_api(id: str, imo: str, flag_state: str) -> dict:
     return {"cleared": cleared, "risk_pts": risk_pts, "screening_ref": f"SCR-{imo}"}
 
 
-def estimate_fuel_burn(teu_capacity: int, ais: dict, weather: dict) -> dict:
+def estimate_fuel_burn(teu_capacity: int, ais: AisPosition, weather: PortWeather) -> FuelBurn:
     """Op 4 (in co-located): Estimate remaining bunker fuel burn in metric tons."""
     hours_left = ais["remaining_nm"] / max(ais["actual_knots"], 1.0)
     weather_mult = 1.0 + 0.06 * weather["wave_m"]
@@ -96,14 +203,14 @@ def estimate_fuel_burn(teu_capacity: int, ais: dict, weather: dict) -> dict:
     return {"hours_at_sea": round(hours_left, 2), "fuel_mt": fuel_mt, "co2_mt": round(fuel_mt * 3.114, 2)}
 
 
-def compute_eta_window_v1(fuel: dict, weather: dict) -> dict:
+def compute_eta_window_v1(fuel: FuelBurn, weather: PortWeather) -> EtaWindow:
     """Op 5 v1 (in co-located): Compute ETA hours including port congestion."""
     total_h = round(fuel["hours_at_sea"] + weather["port_congestion_h"], 2)
     delay_h = round(weather["port_congestion_h"] + (8.0 if weather["storm_advisory"] else 0.0), 2)
     return {"eta_hours": total_h, "delay_hours": delay_h, "model_ver": 1}
 
 
-def compute_eta_window_v2(fuel: dict, weather: dict) -> dict:
+def compute_eta_window_v2(fuel: FuelBurn, weather: PortWeather) -> EtaWindow:
     """Op 5 v2 (overwritten in Phase 3): Adds wind drag penalty to ETA model."""
     wind_penalty = round(max(0.0, (weather["wind_kt"] - 20.0) * 0.25), 2)
     total_h = round(fuel["hours_at_sea"] + weather["port_congestion_h"] + wind_penalty, 2)
@@ -111,7 +218,7 @@ def compute_eta_window_v2(fuel: dict, weather: dict) -> dict:
     return {"eta_hours": total_h, "delay_hours": delay_h, "model_ver": 2}
 
 
-def score_voyage_risk(eta: dict, sanctions: dict, weather: dict) -> float:
+def score_voyage_risk(eta: EtaWindow, sanctions: SanctionsResult, weather: PortWeather) -> float:
     """Op 6 (in co-located): Composite voyage operational risk score [0, 100]."""
     score = sanctions["risk_pts"] + min(45.0, eta["delay_hours"] * 1.4) + (20.0 if weather["storm_advisory"] else 0.0)
     return round(min(score, 100.0), 2)
@@ -119,7 +226,7 @@ def score_voyage_risk(eta: dict, sanctions: dict, weather: dict) -> float:
 
 # ── Stage B: 1->N Manifest Expansion + OOM-Splitting Batch + Poison Isolation ───
 
-def expand_manifests(id: str, dest_port: str, teu_capacity: int) -> Iterator[dict]:
+def expand_manifests(id: str, dest_port: str, teu_capacity: int) -> Iterator[ManifestContainer]:
     """Op 7 (1->N): Expand each vessel into 4 shipping containers (~960 total)."""
     idx = int(id.split("-")[1])
     rng = random.Random(500000 + idx * 31)
@@ -146,7 +253,7 @@ def stowage_cost(id: str, weight_tons: float, reefer: bool) -> float:
 
 def optimize_container_stowage(
     id: list[str], weight_tons: list[float], reefer: list[bool]
-) -> list[dict]:
+) -> list[StowagePlan]:
     """Op 8 (cost-batched 1->1): Deliberately raises MemoryError when batch > 10 items or > 75 tons."""
     n = len(id)
     tot_w = sum(weight_tons)
@@ -192,7 +299,7 @@ async def compute_customs_duty(commodity: str, declared_value_usd: float, dest_p
     return round(declared_value_usd * (rates.get(commodity, 0.05) + port_surcharge), 2)
 
 
-def aggregate_vessel_cargo(rows: Iterator[dict]) -> Iterator[dict]:
+def aggregate_vessel_cargo(rows: Iterator[dict[str, object]]) -> Iterator[VesselCargoSummary]:
     """Op 11 (stream by='vessel_id'): Aggregate container totals per vessel (multiple keys per hash bucket)."""
     acc: dict[str, dict] = {}
     for r in rows:
@@ -220,7 +327,7 @@ def aggregate_vessel_cargo(rows: Iterator[dict]) -> Iterator[dict]:
         }
 
 
-def fleet_kpi_summary(rows: Iterator[dict]) -> dict:
+def fleet_kpi_summary(rows: Iterator[dict[str, object]]) -> FleetKpiSummary:
     """Op 12 (stream reduce -> Value): Fleet-wide cargo & customs KPI summary over containers."""
     vessels_seen = set()
     tot_containers = 0
@@ -243,8 +350,8 @@ def fleet_kpi_summary(rows: Iterator[dict]) -> dict:
 
 
 def plan_berth_priority(
-    vessel_id: str, dest_port: str, total_weight_tons: float, hazmat_count: int, fleet_kpi: dict
-) -> Iterator[dict]:
+    vessel_id: str, dest_port: str, total_weight_tons: float, hazmat_count: int, fleet_kpi: FleetKpiSummary
+) -> Iterator[BerthPriority]:
     """Op 13 (1->N consuming Value): Compute crane allocation & berth priority relative to fleet mean."""
     ratio = total_weight_tons / max(fleet_kpi["avg_vessel_weight_tons"], 1.0)
     cranes = 4 if ratio >= 1.15 else (3 if ratio >= 0.85 else 2)
@@ -264,7 +371,7 @@ def plan_berth_priority(
 @dataclasses.dataclass
 class PortState:
     slots_allocated: int
-    active_by_port: dict
+    active_by_port: dict[str, int]
     total_cranes_assigned: int
 
 
@@ -282,7 +389,7 @@ class PortSlotAllocator:
             self.active_by_port = {}
             self.total_cranes_assigned = 0
 
-    def allocate(self, vessel_id: str, port: str, cranes: int) -> dict:
+    def allocate(self, vessel_id: str, port: str, cranes: int) -> SlotAllocation:
         if port not in PORTS:
             raise ValueError(f"unknown terminal port: {port}")
         used = self.active_by_port.get(port, 0)
@@ -297,7 +404,10 @@ class PortSlotAllocator:
             "cranes": assigned,
         }
 
-    def stats(self) -> dict:
+    def __call__(self, vessel_id: str, port: str, cranes: int) -> SlotAllocation:
+        return self.allocate(vessel_id, port, cranes)
+
+    def stats(self) -> PortStats:
         return {
             "slots_allocated": self.slots_allocated,
             "total_cranes_assigned": self.total_cranes_assigned,
@@ -314,7 +424,7 @@ class PortSlotAllocator:
 
 # ── Stage D: follow=True Live Beacon Streaming Ops (Ops 15-16) ──────────────────
 
-def enrich_live_beacon(vessel_id: str, speed_kt: float, heading_deg: float, corridor_deg: float) -> dict:
+def enrich_live_beacon(vessel_id: str, speed_kt: float, heading_deg: float, corridor_deg: float) -> EnrichedBeacon:
     """Op 15 (1->1 under follow=True): Compute heading deviation & speed status on live AIS beacons."""
     diff = abs((heading_deg - corridor_deg + 180.0) % 360.0 - 180.0)
     return {
@@ -324,7 +434,7 @@ def enrich_live_beacon(vessel_id: str, speed_kt: float, heading_deg: float, corr
     }
 
 
-def detect_route_deviation(vessel_id: str, enriched: dict) -> str:
+def detect_route_deviation(vessel_id: str, enriched: EnrichedBeacon) -> str:
     """Op 16 (1->1 under follow=True): Flag corridor deviations in real time."""
     if not enriched["underway"]:
         return "DRIFTING_ALERT"
@@ -334,8 +444,13 @@ def detect_route_deviation(vessel_id: str, enriched: dict) -> str:
 
 
 def make_voyage_plan_row(
-    id: str, dest_port: str, teu_capacity: int, ais: dict, weather: dict, sanctions: dict
-) -> Iterator[dict]:
+    id: str,
+    dest_port: str,
+    teu_capacity: int,
+    ais: AisPosition,
+    weather: PortWeather,
+    sanctions: SanctionsResult,
+) -> Iterator[VoyagePlanRow]:
     yield {
         "id": f"PLAN_{id}",
         "vessel_id": id,

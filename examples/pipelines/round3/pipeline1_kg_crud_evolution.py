@@ -6,8 +6,9 @@ import hashlib
 import os
 import tempfile
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -17,7 +18,46 @@ TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
 # ── Pure-Python Ops ─────────────────────────────────────────────────────────────
 
 
-def normalize_doc(doc_id: str, body: str | None, meta: dict | None) -> dict:
+class DocMeta(TypedDict, total=False):
+    author: str
+    dept: str
+    tier: int | None
+
+
+class NormalizedDoc(TypedDict):
+    clean: str
+    word_count: int
+    author: str
+    dept: str
+    tier: int
+
+
+class DocChunk(TypedDict):
+    doc_id: str
+    tenant: str
+    chunk_idx: int
+    text: str
+
+
+class DocEntity(TypedDict):
+    entity_id: str
+    doc_id: str
+    tenant: str
+    kind: str
+    name: str
+    weight: float
+
+
+class KgEdge(TypedDict):
+    edge_id: str
+    tenant: str
+    doc_id: str
+    src: str
+    dst: str
+    seq: int
+
+
+def normalize_doc(doc_id: str, body: str | None, meta: DocMeta | None) -> NormalizedDoc:
     text = (body or "").strip().lower()
     author = (meta or {}).get("author", "unknown")
     dept = (meta or {}).get("dept", "none")
@@ -31,7 +71,7 @@ def normalize_doc(doc_id: str, body: str | None, meta: dict | None) -> dict:
     }
 
 
-def compute_fingerprint(doc_id: str, norm: dict, score: float | None, tags: list | None) -> str:
+def compute_fingerprint(doc_id: str, norm: NormalizedDoc, score: float | None, tags: list[str] | None) -> str:
     t_repr = ",".join(
         f"{x.get('k', '')}:{x.get('w', '')}" if isinstance(x, dict) else str(x)
         for x in (tags or [])
@@ -40,7 +80,7 @@ def compute_fingerprint(doc_id: str, norm: dict, score: float | None, tags: list
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
-def chunk_doc(doc_id: str, tenant: str, body: str | None):
+def chunk_doc(doc_id: str, tenant: str, body: str | None) -> Iterator[DocChunk]:
     words = (body or "").strip().split()
     for i in range(0, len(words), 2):
         seg = " ".join(words[i : i + 2])
@@ -52,7 +92,7 @@ def chunk_doc(doc_id: str, tenant: str, body: str | None):
         }
 
 
-def extract_entities(doc_id: str, tenant: str, body: str | None, score: float | None):
+def extract_entities(doc_id: str, tenant: str, body: str | None, score: float | None) -> Iterator[DocEntity]:
     words = (body or "").strip().split()
     seen = set()
     for w in words:
@@ -72,8 +112,8 @@ def extract_entities(doc_id: str, tenant: str, body: str | None, score: float | 
             }
 
 
-def build_kg_edges(rows: Iterable[dict]):
-    by_doc: dict[str, list[dict]] = {}
+def build_kg_edges(rows: Iterable[DocEntity]) -> Iterator[KgEdge]:
+    by_doc: dict[str, list[DocEntity]] = {}
     tenant_val = "unknown"
     for r in rows:
         tenant_val = r["tenant"]

@@ -22,7 +22,7 @@ let web_logs $= {
     id: str
     ts: int
     raw_line: str
-    headers: dict
+    headers: json
     body_blob: str
 
     parsed $= parse_web_log(web_logs.raw_line, web_logs.headers, web_logs.body_blob)
@@ -39,7 +39,7 @@ let auth_logs $= {
     id: str
     ts: int
     raw_token: str
-    context: dict
+    context: json
 
     parsed $= parse_auth_log(auth_logs.raw_token, auth_logs.context)
     ip_intel $= enrich_auth_ip(auth_logs.parsed)

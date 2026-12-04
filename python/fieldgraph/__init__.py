@@ -15,7 +15,6 @@ from fieldgraph.project import (
     RecipeConflict,
     Result,
     TableExistsError,
-    TableHandle,
     VersionGone,
     project,
 )
@@ -29,7 +28,6 @@ __all__ = [
     "RecipeConflict",
     "Result",
     "TableExistsError",
-    "TableHandle",
     "VersionGone",
     "project",
 ]

@@ -20,7 +20,7 @@ import resource
 import tempfile
 import time
 from collections.abc import Iterable, Iterator
-from typing import Any
+from typing import Any, TypedDict
 
 import numpy as np
 
@@ -88,13 +88,34 @@ def batch_regime_calibration(
     return out
 
 
+class McScenario(TypedDict):
+    pf_id: str
+    scen_idx: int
+    shock_regime: str
+    risk_budget: float
+    returns: list[float]
+
+
+class VarMetrics(TypedDict):
+    var95: float
+    var99: float
+    cvar99: float
+
+
+class PortfolioBookSummary(TypedDict):
+    n_portfolios: int
+    mean_peak_sev: float
+    max_peak_sev: float
+    p90_peak_sev: float
+
+
 def expand_mc_scenarios(
     pf_id: str,
     n_scenarios: int,
     horizon_len: int,
     vol_scale: float,
     risk_budget: float,
-) -> Iterator[dict]:
+) -> Iterator[McScenario]:
     """1->N Monte Carlo scenario generator producing 10-300 paths of 500-2000 floats each."""
     if risk_budget is None:
         raise ValueError(f"missing risk_budget for {pf_id} (upstream failed)")
@@ -118,7 +139,7 @@ def expand_mc_scenarios(
         }
 
 
-def calc_var_cvar(returns: list[float], risk_budget: float) -> dict:
+def calc_var_cvar(returns: list[float], risk_budget: float) -> VarMetrics:
     """CPU-heavy numpy 95% VaR, 99% VaR, and 99% CVaR (Expected Shortfall)."""
     r = np.asarray(returns, dtype=np.float64)
     sorted_r = np.sort(r)
@@ -175,7 +196,7 @@ def calc_spectral_risk(returns: list[float]) -> float:
 
 
 def stress_loss_severity(
-    var_metrics: dict, max_drawdown: float, tail_jb: float, spectral_risk: float
+    var_metrics: VarMetrics, max_drawdown: float, tail_jb: float, spectral_risk: float
 ) -> float:
     """Composite tail-stress severity score combining CVaR, drawdown, JB, and spectral risk."""
     cvar = float(var_metrics["cvar99"])
@@ -197,7 +218,7 @@ def batch_tail_bucket(severities: list[float], drawdowns: list[float]) -> list[s
     return out
 
 
-def portfolio_book_summary(severities: Iterable[float]) -> dict:
+def portfolio_book_summary(severities: Iterable[float]) -> PortfolioBookSummary:
     """Firm-wide stress summary Value over portfolio peak severities."""
     vals = [float(x) for x in severities if x is not None]
     if not vals:

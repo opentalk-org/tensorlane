@@ -29,6 +29,7 @@ import resource
 import tempfile
 import time
 from collections.abc import Iterator
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -217,7 +218,88 @@ def make_db_logs(start: int, count: int) -> list[dict]:
 # ── Per-Source Ops ──────────────────────────────────────────────────────────────
 
 
-def parse_web_log_v1(raw_line: str, headers: dict, body_blob: str) -> dict:
+class ParsedWebLog(TypedDict):
+    src_ip: str
+    user_id: str
+    method: str
+    path: str
+    status: int
+    latency_ms: int
+    ua: str
+    payload_bytes: int
+
+
+class WebIpIntel(TypedDict):
+    threat_score: float
+    is_tor_exit: bool
+
+
+class ScoredEvent(TypedDict):
+    user_id: str
+    src_ip: str
+    action: str
+    risk_score: float
+    payload_bytes: int
+    is_suspicious: bool
+
+
+class ParsedAuthLog(TypedDict):
+    user_id: str
+    src_ip: str
+    action: str
+    mfa: bool
+    device_trust: str
+    country: str
+    payload_bytes: int
+
+
+class AuthIpIntel(TypedDict):
+    threat_score: float
+    geo_anomaly: bool
+
+
+class ParsedDbLog(TypedDict):
+    user_id: str
+    src_ip: str
+    db_op: str
+    rows_scanned: int
+    touches_secrets: bool
+    payload_bytes: int
+
+
+class CanonicalEvent(TypedDict):
+    id: str
+    ts: int
+    user_id: str
+    src_ip: str
+    source_kind: str
+    action: str
+    risk_score: float
+    payload_bytes: int
+    is_suspicious: bool
+
+
+class UserSessionAlert(TypedDict):
+    id: str
+    user_id: str
+    latest_source: str
+    sources_touched: int
+    events_in_session: int
+    suspicious_cnt: int
+    max_risk: float
+    total_kb: float
+
+
+class SecurityPosture(TypedDict):
+    total_events: int
+    high_risk_events: int
+    distinct_risky_users: int
+    by_source: dict[str, int]
+    total_payload_mb: float
+    max_risk: float
+
+
+def parse_web_log_v1(raw_line: str, headers: dict, body_blob: str) -> ParsedWebLog:
     """Op 1 (v1): Parse web access log line."""
     parts = raw_line.split()
     if len(parts) < 6:
@@ -234,7 +316,7 @@ def parse_web_log_v1(raw_line: str, headers: dict, body_blob: str) -> dict:
     }
 
 
-def parse_web_log_v2(raw_line: str, headers: dict, body_blob: str) -> dict:
+def parse_web_log_v2(raw_line: str, headers: dict, body_blob: str) -> ParsedWebLog:
     """Op 1 (v2 overwritten during WIP): Also flags admin path prefix explicitly."""
     parts = raw_line.split()
     if len(parts) < 6:
@@ -252,7 +334,7 @@ def parse_web_log_v2(raw_line: str, headers: dict, body_blob: str) -> dict:
     }
 
 
-async def enrich_web_ip(parsed: dict | None) -> dict | None:
+async def enrich_web_ip(parsed: ParsedWebLog | None) -> WebIpIntel | None:
     """Op 2: Async IP threat-intel enrichment for web logs."""
     if parsed is None:
         return None
@@ -262,7 +344,7 @@ async def enrich_web_ip(parsed: dict | None) -> dict | None:
     return {"threat_score": 45.0 if is_bad else 5.0, "is_tor_exit": is_bad}
 
 
-def score_web_risk(parsed: dict | None, ip_intel: dict | None) -> dict | None:
+def score_web_risk(parsed: ParsedWebLog | None, ip_intel: WebIpIntel | None) -> ScoredEvent | None:
     """Op 3: Compute risk score for web event."""
     if parsed is None or ip_intel is None:
         return None
@@ -284,7 +366,7 @@ def score_web_risk(parsed: dict | None, ip_intel: dict | None) -> dict | None:
     }
 
 
-def parse_auth_log(raw_token: str, context: dict) -> dict:
+def parse_auth_log(raw_token: str, context: dict) -> ParsedAuthLog:
     """Op 5: Parse auth token JSON + context."""
     obj = json.loads(raw_token)
     return {
@@ -298,7 +380,7 @@ def parse_auth_log(raw_token: str, context: dict) -> dict:
     }
 
 
-async def enrich_auth_ip(parsed: dict | None) -> dict | None:
+async def enrich_auth_ip(parsed: ParsedAuthLog | None) -> AuthIpIntel | None:
     """Op 6: Async IP reputation lookup for auth logs."""
     if parsed is None:
         return None
@@ -308,7 +390,7 @@ async def enrich_auth_ip(parsed: dict | None) -> dict | None:
     return {"threat_score": 40.0 if bad else 2.0, "geo_anomaly": parsed["country"] != "US"}
 
 
-def score_auth_risk(parsed: dict | None, ip_intel: dict | None) -> dict | None:
+def score_auth_risk(parsed: ParsedAuthLog | None, ip_intel: AuthIpIntel | None) -> ScoredEvent | None:
     """Op 7: Compute auth event risk score."""
     if parsed is None or ip_intel is None:
         return None
@@ -332,7 +414,7 @@ def score_auth_risk(parsed: dict | None, ip_intel: dict | None) -> dict | None:
     }
 
 
-def parse_db_log(raw_audit: str, query_plan: str) -> dict:
+def parse_db_log(raw_audit: str, query_plan: str) -> ParsedDbLog:
     """Op 9: Parse DB audit record + query plan size."""
     obj = json.loads(raw_audit)
     return {
@@ -345,7 +427,7 @@ def parse_db_log(raw_audit: str, query_plan: str) -> dict:
     }
 
 
-def score_db_risk(parsed: dict | None) -> dict | None:
+def score_db_risk(parsed: ParsedDbLog | None) -> ScoredEvent | None:
     """Op 10: Compute DB audit risk score."""
     if parsed is None:
         return None
@@ -367,7 +449,7 @@ def score_db_risk(parsed: dict | None) -> dict | None:
     }
 
 
-def emit_canonical_web(ts: int, scored: dict | None) -> Iterator[dict]:
+def emit_canonical_web(ts: int, scored: ScoredEvent | None) -> Iterator[CanonicalEvent]:
     """Op 4: Emit canonical event row for web_logs writer."""
     if scored is None:
         return
@@ -384,7 +466,7 @@ def emit_canonical_web(ts: int, scored: dict | None) -> Iterator[dict]:
     }
 
 
-def emit_canonical_auth(ts: int, scored: dict | None) -> Iterator[dict]:
+def emit_canonical_auth(ts: int, scored: ScoredEvent | None) -> Iterator[CanonicalEvent]:
     """Op 8: Emit canonical event row for auth_logs writer."""
     if scored is None:
         return
@@ -401,7 +483,7 @@ def emit_canonical_auth(ts: int, scored: dict | None) -> Iterator[dict]:
     }
 
 
-def emit_canonical_db(ts: int, scored: dict | None) -> Iterator[dict]:
+def emit_canonical_db(ts: int, scored: ScoredEvent | None) -> Iterator[CanonicalEvent]:
     """Op 11: Emit canonical event row for db_logs writer."""
     if scored is None:
         return
@@ -437,7 +519,7 @@ FRESH_SESSION = UserSessionState(
 
 def user_session_stream(
     rows: Iterator[dict], state: UserSessionState = FRESH_SESSION
-) -> Iterator[dict | UserSessionState]:
+) -> Iterator[UserSessionAlert | UserSessionState]:
     """Op 13: by='user_id' cross-source session timeline & lateral-movement detector."""
     sources = set(state.seen_sources)
     ev = state.events
@@ -485,7 +567,7 @@ def user_session_stream(
     )
 
 
-def security_posture_value(rows: Iterator[dict]) -> dict:
+def security_posture_value(rows: Iterator[dict]) -> SecurityPosture:
     """Op 15: Global Value op summarizing high-risk events across all 3 sources."""
     by_src: dict[str, int] = {}
     users: set[str] = set()

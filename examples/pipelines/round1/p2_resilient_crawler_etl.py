@@ -25,6 +25,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import TypedDict
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import fieldgraph as fg
@@ -197,14 +198,47 @@ async def check_robots(domain: str, norm_url: str) -> bool:
     return "/private/" not in norm_url and not domain.startswith("blocked.")
 
 
-async def fetch_page(norm_url: str, behavior: str, attempt_dir: str) -> dict:
+class FetchedPage(TypedDict):
+    status: int
+    html: str
+    layout: str
+    domain: str
+    latency_ms: float
+
+
+class ParsedHtml(TypedDict):
+    title: str
+    body: str
+    hrefs: list[str]
+    layout: str
+
+
+class ExtractedLink(TypedDict):
+    link_idx: int
+    source_domain: str
+    target_url: str
+
+
+class BadUrlDiagnosis(TypedDict):
+    url: str
+    op_name: str
+    action: str
+
+
+async def fetch_page(norm_url: str, behavior: str, attempt_dir: str) -> FetchedPage:
     """Simulated flaky async HTTP fetcher (concurrency=16, timeout=0.35s, retries=3)."""
     h = int(hashlib.blake2b(norm_url.encode(), digest_size=4).hexdigest(), 16)
 
     if behavior == "hung":
         # Exceeds timeout=0.35s intentionally to trigger real runtime timeout
         await asyncio.sleep(1.2)
-        return {"status": 200, "html": "", "layout": "modern", "latency_ms": 1200}
+        return {
+            "status": 200,
+            "html": "",
+            "layout": "modern",
+            "domain": urlsplit(norm_url).netloc,
+            "latency_ms": 1200.0,
+        }
 
     # Simulate realistic network RTT (2ms - 14ms)
     rtt_s = 0.002 + (h % 13) * 0.001
@@ -258,7 +292,7 @@ async def fetch_page(norm_url: str, behavior: str, attempt_dir: str) -> dict:
     }
 
 
-async def _parse_html_v1(fetched: dict) -> dict:
+async def _parse_html_v1(fetched: FetchedPage) -> ParsedHtml:
     """V1 HTML parser (deliberately buggy on legacy-post layouts)."""
     html = fetched["html"]
     if "<article>" not in html:
@@ -274,7 +308,7 @@ async def _parse_html_v1(fetched: dict) -> dict:
     }
 
 
-async def _parse_html_v2(fetched: dict) -> dict:
+async def _parse_html_v2(fetched: FetchedPage) -> ParsedHtml:
     """V2 HTML parser (WIP fix: supports both <article> and <div class='legacy-post'>)."""
     html = fetched["html"]
     if "<article>" not in html and "legacy-post" not in html:
@@ -293,7 +327,7 @@ async def _parse_html_v2(fetched: dict) -> dict:
 KNOWN_ENTITIES = ("Fieldgraph", "DataFusion", "LanceDB", "PyArrow", "Rust", "Kubernetes", "Ray", "Spark")
 
 
-def extract_entities_batched(parsed_batch: list[dict], hints: list[str]) -> list[list[str]]:
+def extract_entities_batched(parsed_batch: list[ParsedHtml], hints: list[str]) -> list[list[str]]:
     """Batched NER op that raises MemoryError on oversized batches to exercise batch-split/retry."""
     if any(h == "unfit" for h in hints):
         raise MemoryError("Simulated OOM: document exceeds single-item memory cap")
@@ -308,12 +342,12 @@ def extract_entities_batched(parsed_batch: list[dict], hints: list[str]) -> list
     return out
 
 
-async def compute_content_hash(parsed: dict) -> str:
+async def compute_content_hash(parsed: ParsedHtml) -> str:
     """SHA-256 content hash for page deduplication."""
     return hashlib.sha256(parsed["body"].encode("utf-8")).hexdigest()[:24]
 
 
-def extract_links(parsed: dict, domain: str) -> Iterator[dict]:
+def extract_links(parsed: ParsedHtml, domain: str) -> Iterator[ExtractedLink]:
     """1->N outbound link extractor."""
     for idx, href in enumerate(parsed["hrefs"]):
         yield {
@@ -331,7 +365,7 @@ async def classify_link(target_url: str, source_domain: str) -> str:
     return "external_ref"
 
 
-async def score_page(parsed: dict, entities: list[str]) -> float:
+async def score_page(parsed: ParsedHtml, entities: list[str]) -> float:
     """Score crawled page value based on body length, entity density, and link count."""
     words = len(parsed["body"].split())
     ent_bonus = len(entities) * 0.18
@@ -339,7 +373,7 @@ async def score_page(parsed: dict, entities: list[str]) -> float:
     return round(min(1.0, words / 40.0 * 0.35 + ent_bonus + link_bonus), 4)
 
 
-def diagnose_bad_url(url: str, op_name: str, error_type: str, message: str) -> Iterator[dict]:
+def diagnose_bad_url(url: str, op_name: str, error_type: str, message: str) -> Iterator[BadUrlDiagnosis]:
     """Single-use WIP diagnostic op classifying crawl failures for remediation."""
     if "Timeout" in error_type or "timeout" in message.lower():
         action = "ACTION:blocklist_slow_origin"

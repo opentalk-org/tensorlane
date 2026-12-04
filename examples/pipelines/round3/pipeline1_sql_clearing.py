@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -15,7 +17,23 @@ TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
 # ── Pure-Python Ops ─────────────────────────────────────────────────────────────
 
 
-def risk_classify(notional_cents: int, currency: str, fee_tier: str) -> dict:
+class RiskInfo(TypedDict):
+    fee_cents: int
+    risk_band: str
+
+
+class LedgerLeg(TypedDict):
+    id: str
+    trade_id: str
+    account_id: str
+    counterparty_id: str
+    leg_type: str
+    currency: str
+    signed_cents: int
+    abs_cents: int
+
+
+def risk_classify(notional_cents: int, currency: str, fee_tier: str) -> RiskInfo:
     """1->1 computed column returning structured risk & fee info."""
     bps_map = {"VIP": 5, "STD": 15, "RETAIL": 30}
     bps = bps_map.get(fee_tier, 25)
@@ -30,8 +48,8 @@ def expand_ledger_legs(
     seller_id: str,
     notional_cents: int,
     currency: str,
-    risk_info: dict,
-):
+    risk_info: RiskInfo,
+) -> Iterator[LedgerLeg]:
     """1->N expansion: double-entry legs (debit buyer, credit seller, fee legs if > 0)."""
     fee = int(risk_info["fee_cents"])
     yield {

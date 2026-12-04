@@ -5,6 +5,8 @@ pub mod check;
 mod dag;
 pub mod lexer;
 pub mod lower;
+pub mod lsp;
+mod lsp_features;
 mod parse_expr;
 pub mod parser;
 mod plan;

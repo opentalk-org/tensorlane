@@ -20,12 +20,80 @@ import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 import numpy as np
 
 import fieldgraph as fg
 
 TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+
+
+class TileHeader(TypedDict):
+    n_pixels: int
+    n_bands: int
+    tier: str
+    bytes: int
+
+
+class RadiometricCalibrated(TypedDict):
+    mean_r: float
+    mean_g: float
+    mean_b: float
+    mean_nir: float
+    ndvi_bytes: bytes
+    batch_seen: int
+    tile_mb: float
+
+
+class CloudMaskResult(TypedDict):
+    cloud_frac: float
+    usable: bool
+    mean_r: float
+    mean_b: float
+    mean_nir: float
+    ndvi_bytes: bytes
+
+
+class NdviStats(TypedDict):
+    ndvi_mean: float
+    ndvi_p10: float
+    ndvi_p90: float
+    ndvi_std: float
+    n_samples: int
+
+
+class MoistureStress(TypedDict):
+    stress_score: float
+    stressed: bool
+    deficit: float
+    ndvi_mean: float
+    evi: float
+
+
+class CanopySegmentation(TypedDict):
+    canopy_cover: float
+    dense_cover: float
+    oom_batch_len: int
+    tier: str
+
+
+class YieldEstimate(TypedDict):
+    tons_per_ha: float
+    total_tons: float
+    model_ver: str
+
+
+class ParcelRisk(TypedDict):
+    risk_score: float
+    risk_band: str
+
+
+class PortfolioKpi(TypedDict):
+    parcels: int
+    total_acreage_ha: float
+    total_yield_tons: float
+    high_risk_parcels: int
 
 MAGIC = b"EO4B"
 REGIONS = ["central_valley", "pampas", "loire", "murray_darling"]
@@ -101,7 +169,7 @@ def make_parcel_rows(tile_dir: Path, start_idx: int, count: int) -> list[dict]:
 # ── Ops 1-3: Radiometric Preprocessing (used inside co-located) ────────────────
 
 
-def _validate_tile_header(tile_path: Path, tile_tier: str) -> dict:
+def _validate_tile_header(tile_path: Path, tile_tier: str) -> TileHeader:
     raw = tile_path.read_bytes()
     if len(raw) < 12:
         raise ValueError("Truncated EO4B tile file")
@@ -115,8 +183,8 @@ def _validate_tile_header(tile_path: Path, tile_tier: str) -> dict:
 
 
 def _radiometric_calibrate_batch(
-    tile_path: list[Path], header: list[dict], tile_mb: list[float]
-) -> list[dict]:
+    tile_path: list[Path], header: list[TileHeader], tile_mb: list[float]
+) -> list[RadiometricCalibrated]:
     """Cost-batched radiometric calibration producing reflectance stats + downsampled NDVI float32 bytes."""
     batch_len = len(tile_path)
     out = []
@@ -147,7 +215,7 @@ def _radiometric_calibrate_batch(
     return out
 
 
-def _compute_cloud_mask(preview_bytes: bytes, calibrated: dict) -> dict:
+def _compute_cloud_mask(preview_bytes: bytes, calibrated: RadiometricCalibrated) -> CloudMaskResult:
     # Deterministic synthetic cloud fraction from preview brightness + blue band reflectance.
     # Pass through calibrated reflectance summary so radiometric_graph exposes a single clean output.
     bright = sum(1 for x in preview_bytes[::16] if x > 220) / (len(preview_bytes) / 16.0)
@@ -165,7 +233,7 @@ def _compute_cloud_mask(preview_bytes: bytes, calibrated: dict) -> dict:
 # ── Ops 4-7: Vegetation Analytics (used inside co-located) ─────────────────────
 
 
-def _compute_ndvi_stats_batch(ndvi_bytes: list[bytes]) -> list[dict]:
+def _compute_ndvi_stats_batch(ndvi_bytes: list[bytes]) -> list[NdviStats]:
     out = []
     for raw in ndvi_bytes:
         arr = np.frombuffer(raw, dtype=np.float32)
@@ -181,7 +249,7 @@ def _compute_ndvi_stats_batch(ndvi_bytes: list[bytes]) -> list[dict]:
     return out
 
 
-def _compute_evi_index(rad: dict) -> float:
+def _compute_evi_index(rad: CloudMaskResult) -> float:
     nir = rad["mean_nir"]
     red = rad["mean_r"]
     blue = rad["mean_b"]
@@ -190,7 +258,7 @@ def _compute_evi_index(rad: dict) -> float:
     return round(float(evi * (1.0 - 0.15 * rad["cloud_frac"])), 4)
 
 
-def _detect_moisture_stress(ndvi_stats: dict, evi: float, crop_type: str) -> dict:
+def _detect_moisture_stress(ndvi_stats: NdviStats, evi: float, crop_type: str) -> MoistureStress:
     baseline = {"wheat": 0.42, "corn": 0.46, "soy": 0.44, "vineyard": 0.38}[crop_type]
     deficit = max(0.0, baseline - ndvi_stats["ndvi_mean"]) + max(0.0, 0.35 - evi) * 0.5
     stress_score = round(min(1.0, deficit * 3.5), 4)
@@ -205,7 +273,7 @@ def _detect_moisture_stress(ndvi_stats: dict, evi: float, crop_type: str) -> dic
 
 def _segment_canopy_oom_batch(
     ndvi_bytes: list[bytes], tile_mb: list[float], tile_tier: list[str]
-) -> list[dict]:
+) -> list[CanopySegmentation]:
     """Batched canopy segmentation that triggers MemoryError when batch payload exceeds 1.8 MB.
 
     Fieldgraph's batch OOM splitter should bisect the batch and succeed on every row,
@@ -235,7 +303,7 @@ def _segment_canopy_oom_batch(
 # ── Ops 8-15: Phenology, Yield, Alerts (Table.of), Stream Digest, KPI Value ───
 
 
-def _classify_phenology_ok(moisture: dict, canopy: dict, crop_type: str) -> str:
+def _classify_phenology_ok(moisture: MoistureStress, canopy: CanopySegmentation, crop_type: str) -> str:
     if canopy["canopy_cover"] > 0.70 and moisture["ndvi_mean"] > 0.45:
         return "peak_reproductive"
     if moisture["ndvi_mean"] > 0.38:
@@ -243,15 +311,15 @@ def _classify_phenology_ok(moisture: dict, canopy: dict, crop_type: str) -> str:
     return "early_emergence"
 
 
-def _classify_phenology_buggy(moisture: dict, canopy: dict, crop_type: str) -> str:
+def _classify_phenology_buggy(moisture: MoistureStress, canopy: CanopySegmentation, crop_type: str) -> str:
     if crop_type == "vineyard":
         raise RuntimeError("Phenology LUT missing calibration curve for vineyard")
     return _classify_phenology_ok(moisture, canopy, crop_type)
 
 
 def _estimate_yield_v1(
-    acreage_ha: float, crop_type: str, phenology: str, moisture: dict, canopy: dict
-) -> dict:
+    acreage_ha: float, crop_type: str, phenology: str, moisture: MoistureStress, canopy: CanopySegmentation
+) -> YieldEstimate:
     base_t_ha = {"wheat": 6.2, "corn": 10.5, "soy": 3.8, "vineyard": 8.0}[crop_type]
     stage_mult = {"peak_reproductive": 1.10, "vegetative_mid": 0.95, "early_emergence": 0.78}[
         phenology
@@ -265,8 +333,8 @@ def _estimate_yield_v1(
 
 
 def _estimate_yield_v2(
-    acreage_ha: float, crop_type: str, phenology: str, moisture: dict, canopy: dict
-) -> dict:
+    acreage_ha: float, crop_type: str, phenology: str, moisture: MoistureStress, canopy: CanopySegmentation
+) -> YieldEstimate:
     base_t_ha = {"wheat": 6.5, "corn": 11.2, "soy": 4.0, "vineyard": 8.4}[crop_type]
     stage_mult = {"peak_reproductive": 1.12, "vegetative_mid": 0.96, "early_emergence": 0.80}[
         phenology
@@ -279,7 +347,7 @@ def _estimate_yield_v2(
     }
 
 
-def _assess_parcel_risk(yield_est: dict, moisture: dict, cloud: dict) -> dict:
+def _assess_parcel_risk(yield_est: YieldEstimate, moisture: MoistureStress, cloud: CloudMaskResult) -> ParcelRisk:
     risk = round(
         min(
             1.0,
@@ -294,7 +362,12 @@ def _assess_parcel_risk(yield_est: dict, moisture: dict, cloud: dict) -> dict:
 
 
 def _generate_crop_alerts(
-    _id: str, region: str, crop_type: str, moisture: dict, risk: dict, cloud: dict
+    _id: str,
+    region: str,
+    crop_type: str,
+    moisture: MoistureStress,
+    risk: ParcelRisk,
+    cloud: CloudMaskResult,
 ) -> Iterator[CropAlert]:
     """1->N expansion yielding typed CropAlert dataclasses."""
     if moisture["stressed"]:
@@ -329,7 +402,7 @@ def _generate_crop_alerts(
         )
 
 
-def _score_alert_urgency(alert: dict) -> float:
+def _score_alert_urgency(alert: dict[str, object]) -> float:
     """Takes a Table.of(CropAlert) bound directly as a row dict argument!"""
     sev_w = {"high": 1.5, "medium": 1.0, "low": 0.4}[alert["severity"]]
     return round(float(alert["score"]) * sev_w * 100.0, 2)
@@ -340,7 +413,7 @@ def _dispatch_alert_payload(parcel_id: str, code: str, severity: str, urgency: f
     return msg.encode("utf-8")
 
 
-def _build_region_digest(rows: Iterable[dict]) -> Iterator[RegionDigest]:
+def _build_region_digest(rows: Iterable[dict[str, object]]) -> Iterator[RegionDigest]:
     """Stream generator partitioned by='region', yielding typed RegionDigest."""
     by_reg: dict[str, list[dict]] = {}
     for r in rows:
@@ -360,7 +433,7 @@ def _build_region_digest(rows: Iterable[dict]) -> Iterator[RegionDigest]:
         )
 
 
-def _compute_portfolio_kpi(rows: Iterable[dict]) -> dict:
+def _compute_portfolio_kpi(rows: Iterable[dict[str, object]]) -> PortfolioKpi:
     """Stream reducer returning a Value with global portfolio totals."""
     total_tons = 0.0
     total_ha = 0.0

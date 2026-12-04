@@ -25,10 +25,91 @@ import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
 TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+
+
+class FleetEvent(TypedDict):
+    id: str
+    robot_id: str
+    zone: str
+    x: float
+    y: float
+    speed_mps: float
+    battery_pct: float
+    obstacle_dist: float
+    payload_kg: float
+
+
+class NormalizedPose(TypedDict):
+    grid_cell: str
+    dist_dock: float
+    kinetic_idx: float
+
+
+class BatteryBurn(TypedDict):
+    burn_w: float
+    range_min: float
+    needs_charge: bool
+
+
+class ObstacleRisk(TypedDict):
+    ttc_s: float
+    risk_score: float
+    brake_alert: bool
+
+
+class RoutePlan(TypedDict):
+    action: str
+    speed_cap: float
+    dock_eta_s: float
+
+
+class FleetHealth(TypedDict):
+    zones: int
+    total_events: int
+    needs_charge: int
+    mean_risk: float
+
+
+class MissionClass(TypedDict):
+    priority_tier: int
+    heavy: bool
+
+
+class DispatchScore(TypedDict):
+    dispatch_score: float
+    urgent: bool
+
+
+class DispatchTicket(TypedDict):
+    id: str
+    mission_id: str
+    zone: str
+    dispatch_score: float
+    urgent: bool
+
+
+class BayAllocation(TypedDict):
+    robot_id: str
+    bay: int
+    reused: bool
+    battery_pct: float
+
+
+class BayRelease(TypedDict):
+    robot_id: str
+    freed_bay: int
+
+
+class BayStatus(TypedDict):
+    pid: int
+    occupied: dict[str, int]
+    allocations_total: int
+    free_bays: int
 
 ZONES = ["AISLE_A", "AISLE_B", "DOCK_NORTH", "DOCK_SOUTH", "PACKING", "COLD_STORAGE"]
 
@@ -112,7 +193,7 @@ def adapt_lidar(
     soc: float,
     min_lidar_m: float,
     load_kg: float,
-) -> Iterator[dict]:
+) -> Iterator[FleetEvent]:
     """Adapter 1 -> unified fleet_events schema."""
     yield {
         "id": row_id,
@@ -137,7 +218,7 @@ def adapt_vision(
     batt: float,
     clearance: float,
     cargo_kg: float,
-) -> Iterator[dict]:
+) -> Iterator[FleetEvent]:
     """Adapter 2 -> unified fleet_events schema."""
     yield {
         "id": row_id,
@@ -162,7 +243,7 @@ def adapt_override(
     battery_pct: float,
     clearance_m: float,
     payload_kg: float,
-) -> Iterator[dict]:
+) -> Iterator[FleetEvent]:
     """Adapter 3 -> unified fleet_events schema."""
     yield {
         "id": row_id,
@@ -177,7 +258,7 @@ def adapt_override(
     }
 
 
-def normalize_pose_batch(x: list[float], y: list[float], speed_mps: list[float]) -> list[dict]:
+def normalize_pose_batch(x: list[float], y: list[float], speed_mps: list[float]) -> list[NormalizedPose]:
     """Map warehouse coordinates to grid sector and kinematic energy."""
     out = []
     for xv, yv, sp in zip(x, y, speed_mps):
@@ -194,7 +275,7 @@ def normalize_pose_batch(x: list[float], y: list[float], speed_mps: list[float])
     return out
 
 
-def battery_burn_batch(battery_pct: list[float], payload_kg: list[float], speed_mps: list[float]) -> list[dict]:
+def battery_burn_batch(battery_pct: list[float], payload_kg: list[float], speed_mps: list[float]) -> list[BatteryBurn]:
     """Estimate instantaneous watt-hour burn rate and remaining range."""
     out = []
     for bp, pkg, sp in zip(battery_pct, payload_kg, speed_mps):
@@ -210,7 +291,7 @@ def battery_burn_batch(battery_pct: list[float], payload_kg: list[float], speed_
     return out
 
 
-def obstacle_risk_batch(obstacle_dist: list[float], speed_mps: list[float], payload_kg: list[float]) -> list[dict]:
+def obstacle_risk_batch(obstacle_dist: list[float], speed_mps: list[float], payload_kg: list[float]) -> list[ObstacleRisk]:
     """Compute collision risk score (will be refactored in-place with keep=!)."""
     out = []
     for od, sp, pkg in zip(obstacle_dist, speed_mps, payload_kg):
@@ -221,7 +302,9 @@ def obstacle_risk_batch(obstacle_dist: list[float], speed_mps: list[float], payl
     return out
 
 
-def route_optimizer_batch(pose: list[dict], battery: list[dict], risk: list[dict]) -> list[dict]:
+def route_optimizer_batch(
+    pose: list[NormalizedPose], battery: list[BatteryBurn], risk: list[ObstacleRisk]
+) -> list[RoutePlan]:
     """Compute recommended speed cap and routing action."""
     out = []
     for po, ba, rk in zip(pose, battery, risk):
@@ -239,7 +322,7 @@ def route_optimizer_batch(pose: list[dict], battery: list[dict], risk: list[dict
     return out
 
 
-def fleet_health_reduce(rows: Iterator[dict]) -> dict:
+def fleet_health_reduce(rows: Iterator[dict[str, object]]) -> FleetHealth:
     """N->1 reduction summarizing fleet readiness across zone_summary as a Value."""
     total = 0
     needs_charge = 0
@@ -262,7 +345,7 @@ def fleet_health_reduce(rows: Iterator[dict]) -> dict:
 # ── Live follow=True ops ───────────────────────────────────────────────────────
 
 
-def classify_mission_batch(mission_type: list[str], weight_kg: list[float], deadline_s: list[int]) -> list[dict]:
+def classify_mission_batch(mission_type: list[str], weight_kg: list[float], deadline_s: list[int]) -> list[MissionClass]:
     """Classify incoming live mission priority."""
     out = []
     for mt, wk, dl in zip(mission_type, weight_kg, deadline_s):
@@ -271,7 +354,9 @@ def classify_mission_batch(mission_type: list[str], weight_kg: list[float], dead
     return out
 
 
-def dispatch_score_batch(cls: list[dict], distance_m: list[float], deadline_s: list[int]) -> list[dict]:
+def dispatch_score_batch(
+    cls: list[MissionClass], distance_m: list[float], deadline_s: list[int]
+) -> list[DispatchScore]:
     """Score mission urgency for live dispatch."""
     out = []
     for c, dist, dl in zip(cls, distance_m, deadline_s):
@@ -281,7 +366,7 @@ def dispatch_score_batch(cls: list[dict], distance_m: list[float], deadline_s: l
     return out
 
 
-def mission_dispatch_expand(mission_id: str, zone: str, score: dict) -> Iterator[dict]:
+def mission_dispatch_expand(mission_id: str, zone: str, score: DispatchScore) -> Iterator[DispatchTicket]:
     """1->N live dispatcher emitting a dispatch ticket per live mission."""
     yield {
         "id": f"disp_{mission_id}",
@@ -310,9 +395,9 @@ class ChargingBayActor:
         self.occupied: dict[str, int] = dict(state.occupied) if state else {}
         self.allocations_total: int = state.allocations_total if state else 0
 
-    def allocate(self, robot_id: str, battery_pct: float) -> dict:
+    def allocate(self, robot_id: str, battery_pct: float) -> BayAllocation:
         if robot_id in self.occupied:
-            return {"robot_id": robot_id, "bay": self.occupied[robot_id], "reused": True}
+            return {"robot_id": robot_id, "bay": self.occupied[robot_id], "reused": True, "battery_pct": battery_pct}
         used = set(self.occupied.values())
         for b in range(self.bays):
             if b not in used:
@@ -321,7 +406,10 @@ class ChargingBayActor:
                 return {"robot_id": robot_id, "bay": b, "reused": False, "battery_pct": battery_pct}
         raise RuntimeError(f"All {self.bays} charging bays occupied")
 
-    def release(self, robot_id: str) -> dict:
+    def __call__(self, robot_id: str, battery_pct: float) -> BayAllocation:
+        return self.allocate(robot_id, battery_pct)
+
+    def release(self, robot_id: str) -> BayRelease:
         if robot_id not in self.occupied:
             raise ValueError(f"Robot {robot_id} is not in any charging bay")
         bay = self.occupied.pop(robot_id)
@@ -336,7 +424,7 @@ class ChargingBayActor:
             os._exit(9)
         return "recovered_ok"
 
-    def status(self) -> dict:
+    def status(self) -> BayStatus:
         return {
             "pid": os.getpid(),
             "occupied": dict(self.occupied),

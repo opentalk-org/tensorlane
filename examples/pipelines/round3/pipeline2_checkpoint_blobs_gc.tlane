@@ -16,9 +16,9 @@ let log_path = "/tmp/fg_p2_ckpt_events.log"
 let train_data $= {
   id: str
   idx: int
-  feat: any
-  patch: any
-  opt_tensor: any
+  feat: tensor
+  patch: tensor
+  opt_tensor: tensor?
   raw_file: path
   meta_dir: path
   tag: str

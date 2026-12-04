@@ -142,41 +142,6 @@ class Result:
         return self.to_arrow().to_pylist()
 
 
-class TableHandle:
-    """Handle to an editable table for appending, upserting, and deleting rows."""
-
-    def __init__(self, conn: _Conn, name: str):
-        self._conn, self.name = conn, name
-
-    def __repr__(self) -> str:
-        return f"TableHandle({self.name})"
-
-    def append(self, rows: Iterable[Mapping | Any]) -> None:
-        items = list(rows)
-        if not items:
-            return
-        blobs: dict = {}
-        self._conn._rt.append(self.name, codec.encode_rows(items, blobs), _paths(blobs))
-
-    def upsert(self, rows: Iterable[Mapping | Any]) -> None:
-        items = list(rows)
-        if not items:
-            return
-        blobs: dict = {}
-        self._conn._rt.upsert(self.name, codec.encode_rows(items, blobs), _paths(blobs))
-
-    def delete(self, *, ids: Sequence[str] | None = None, where: str | None = None) -> None:
-        if (ids is None) == (where is None):
-            raise ValueError("delete takes exactly one of ids=... or where=...")
-        if ids is not None:
-            id_list = [str(i) for i in ids]
-            if id_list:
-                self._conn._rt.delete(self.name, id_list)
-        else:
-            _typed(where=(where, str))
-            self._conn._rt.delete_where(self.name, where)
-
-
 class Job:
     """Handle to a submitted job."""
 
@@ -258,25 +223,55 @@ class Project:
             return self._conn._blob(ref, self._conn._rt.get_blob(ref)[0])
         return self._conn._decode(self._conn._rt.get_value(ref, []))[0]["value"]
 
-    def table(
-        self,
-        name: str,
-        rows: Iterable[Mapping | Any] | None = None,
-        *,
-        replace: bool = False,
-    ) -> TableHandle:
-        _name(name, "table name")
-        _typed(replace=(replace, bool))
-        if rows is not None:
-            blobs: dict = {}
-            batch = codec.encode_rows(list(rows), blobs)
-            try:
-                self._conn._rt.sync(name, batch, _paths(blobs), {"create_only": not replace})
-            except ValueError as e:
-                if not replace and "already exists" in str(e):
-                    raise TableExistsError(str(e)) from None
+    def append(self, table: str, rows: Iterable[Mapping | Any]) -> None:
+        _name(table, "table name")
+        items = list(rows)
+        if not items:
+            return
+        blobs: dict = {}
+        batch = codec.encode_rows(items, blobs)
+        paths = _paths(blobs)
+        try:
+            self._conn._rt.append(table, batch, paths)
+        except (KeyError, LookupError, ValueError) as e:
+            if "not found" in str(e).lower() or "no table" in str(e).lower():
+                self._conn._rt.sync(table, batch, paths, {"create_only": True})
+            else:
                 raise
-        return TableHandle(self._conn, name)
+
+    def upsert(self, table: str, rows: Iterable[Mapping | Any]) -> None:
+        _name(table, "table name")
+        items = list(rows)
+        if not items:
+            return
+        blobs: dict = {}
+        batch = codec.encode_rows(items, blobs)
+        paths = _paths(blobs)
+        try:
+            self._conn._rt.upsert(table, batch, paths)
+        except (KeyError, LookupError, ValueError) as e:
+            if "not found" in str(e).lower() or "no table" in str(e).lower():
+                self._conn._rt.sync(table, batch, paths, {"create_only": True})
+            else:
+                raise
+
+    def delete(self, table: str, *, ids: Sequence[str] | None = None, where: str | None = None) -> None:
+        _name(table, "table name")
+        if (ids is None) == (where is None):
+            raise ValueError("delete takes exactly one of ids=... or where=...")
+        if ids is not None:
+            id_list = [str(i) for i in ids]
+            if id_list:
+                self._conn._rt.delete(table, id_list)
+        else:
+            _typed(where=(where, str))
+            self._conn._rt.delete_where(table, where)
+
+    def replace(self, table: str, rows: Iterable[Mapping | Any]) -> None:
+        _name(table, "table name")
+        blobs: dict = {}
+        batch = codec.encode_rows(list(rows), blobs)
+        self._conn._rt.sync(table, batch, _paths(blobs), {"create_only": False})
 
     def actor(self, name: str, *, idle: str | None = "10m") -> Actor:
         _name(name, "actor name")
@@ -380,9 +375,8 @@ class Project:
     def drop(self, name: str) -> None:
         self._conn._rt.drop(name)
 
-    def rename(self, old: str, new: str) -> TableHandle:
+    def rename(self, old: str, new: str) -> None:
         self._conn._rt.rename(old, _name(new, "new table name"))
-        return TableHandle(self._conn, new)
 
     def gc(self, target: str | None = None) -> dict:
         return self._conn._rt.gc(target)

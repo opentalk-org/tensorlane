@@ -8,6 +8,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -54,17 +55,43 @@ class AttributionState:
     seen: int
 
 
+class BidInfo(TypedDict):
+    usd: float
+    region: str
+    high_value: bool
+
+
+class EnrichedEvent(TypedDict):
+    event_type: str
+    campaign_id: str
+    region: str
+    usd: float
+    risk: float
+    revenue_usd: float
+
+
+class StagedEvent(TypedDict):
+    enriched: EnrichedEvent
+
+
+class FraudAlertRow(TypedDict):
+    region: str
+    campaign_id: str
+    severity: str
+    max_risk: float
+
+
 # ── Ops ─────────────────────────────────────────────────────────────────────────
 
 
-def normalize_bid(bid_cents: int, currency: str, region: str) -> dict:
+def normalize_bid(bid_cents: int, currency: str, region: str) -> BidInfo:
     """Unstored intermediate: normalize bid to USD."""
     fx = {"USD": 1.0, "EUR": 1.1, "GBP": 1.25}.get(currency, 1.0)
     usd = round((bid_cents / 100.0) * fx, 4)
     return {"usd": usd, "region": region, "high_value": usd >= 5.0}
 
 
-def score_fraud(bid_info: dict, click_ms: int, ip_bucket: str) -> float:
+def score_fraud(bid_info: BidInfo, click_ms: int, ip_bucket: str) -> float:
     """Compute fraud risk score [0.0, 1.0]."""
     score = 0.05
     if click_ms < 50:
@@ -82,10 +109,10 @@ def enrich_event_record(
     event_type: str,
     campaign_id: str,
     region: str,
-    bid_info: dict,
+    bid_info: BidInfo,
     risk: float,
     revenue_usd: float,
-) -> dict:
+) -> EnrichedEvent:
     """Combine into enriched event payload for streaming attribution."""
     return {
         "event_type": event_type,
@@ -98,7 +125,7 @@ def enrich_event_record(
 
 
 def attribute_campaign(
-    rows: Iterator[dict],
+    rows: Iterator[StagedEvent],
     state: AttributionState | None = None,
 ) -> Iterator[ImpressionMetric | ConversionMetric | FraudAlert | AttributionState]:
     """Stateful by-campaign stream emitting heterogeneous union record types."""
@@ -172,7 +199,7 @@ def attribute_campaign(
         )
 
 
-def triage_alert(alert: dict) -> str:
+def triage_alert(alert: FraudAlertRow) -> str:
     """Consumes FraudAlert rows directly as a dict."""
     return f"{alert['region']}|{alert['campaign_id']}|{alert['severity']}|{alert['max_risk']:.2f}"
 

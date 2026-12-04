@@ -24,7 +24,7 @@ import resource
 import tempfile
 import time
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, TypedDict
 
 import fieldgraph as fg
 
@@ -134,7 +134,19 @@ def pred_class(pred_prob: float) -> int:
     return 1
 
 
-def eval_accuracy(rows: Iterable[dict]) -> dict:
+class AccuracyEval(TypedDict):
+    n_val: int
+    accuracy: float
+    pred_dist: dict[int, int]
+
+
+class CalibrationEval(TypedDict):
+    n_val: int
+    brier: float
+    logloss: float
+
+
+def eval_accuracy(rows: Iterable[dict]) -> AccuracyEval:
     """Validation accuracy and macro-class counts Value op."""
     total = 0
     correct = 0
@@ -153,7 +165,7 @@ def eval_accuracy(rows: Iterable[dict]) -> dict:
     }
 
 
-def eval_calibration_ok(rows: Iterable[dict]) -> dict:
+def eval_calibration_ok(rows: Iterable[dict]) -> CalibrationEval:
     """Validation Brier score and binary-positive log-loss Value op."""
     n = 0
     brier = 0.0
@@ -171,7 +183,7 @@ def eval_calibration_ok(rows: Iterable[dict]) -> dict:
     }
 
 
-def eval_calibration_crash(rows: Iterable[dict]) -> dict:
+def eval_calibration_crash(rows: Iterable[dict]) -> CalibrationEval:
     """Deliberately buggy calibration op that crashes mid-reduction."""
     n = 0
     for _ in rows:

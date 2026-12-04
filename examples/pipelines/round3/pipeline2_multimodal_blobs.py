@@ -8,7 +8,9 @@ import os
 import tempfile
 import time
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -22,7 +24,42 @@ def _sha(data: bytes) -> str:
 # ── Pure-Python Ops ─────────────────────────────────────────────────────────────
 
 
-def inspect_range_read(asset: Path | None) -> dict | None:
+class RangeReadInfo(TypedDict):
+    end_pos: int
+    stat_size: int
+    full_len: int
+    head_hex: str
+    tail_hex: str
+    mid_hex: str
+    full_sha: str
+
+
+class NestedAsset(TypedDict):
+    orig: Path | None
+    copies: list[Path]
+
+
+class DirBlobInfo(TypedDict):
+    scene: str
+    fps: int
+    f0_len: int
+    f0_sha: str
+
+
+class ChunkPayload(TypedDict):
+    blob: Path
+    size: int
+    sha: str
+
+
+class MediaChunk(TypedDict):
+    chunk_id: str
+    media_id: str
+    idx: int
+    payload: ChunkPayload
+
+
+def inspect_range_read(asset: Path | None) -> RangeReadInfo | None:
     if asset is None:
         return None
     with asset.open("rb") as f:
@@ -51,13 +88,13 @@ def inspect_range_read(asset: Path | None) -> dict | None:
     }
 
 
-def passthrough_nested(asset: Path | None) -> dict:
+def passthrough_nested(asset: Path | None) -> NestedAsset:
     if asset is None:
         return {"orig": None, "copies": []}
     return {"orig": asset, "copies": [asset]}
 
 
-def inspect_dir_blob(bundle: Path | None) -> dict | None:
+def inspect_dir_blob(bundle: Path | None) -> DirBlobInfo | None:
     if bundle is None:
         return None
     info = json.loads((bundle / "meta" / "info.json").read_text())
@@ -65,7 +102,7 @@ def inspect_dir_blob(bundle: Path | None) -> dict | None:
     return {"scene": info["scene"], "fps": info["fps"], "f0_len": len(f0), "f0_sha": _sha(f0)}
 
 
-def slice_media(media_id: str, asset: Path | None):
+def slice_media(media_id: str, asset: Path | None) -> Iterator[MediaChunk]:
     if asset is None:
         return
     data = asset.read_bytes()

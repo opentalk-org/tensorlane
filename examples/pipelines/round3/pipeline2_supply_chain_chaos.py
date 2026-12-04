@@ -8,6 +8,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -17,11 +18,38 @@ TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
 # ── Part 1: Skewed costs + computed cost + callable cost ────────────────────────
 
 
+class SkewedPackResult(TypedDict):
+    id: str
+    cost: float
+    batch_len: int
+    fee: float
+
+
+class OrderValidation(TypedDict):
+    sku: str
+    qty: int
+    valid: bool
+
+
+class CustomsInfo(TypedDict):
+    sku: str
+    mode: str
+    cost: float
+    savings: float
+
+
+class ShipmentLeg(TypedDict):
+    sku: str
+    leg: str
+    mode: str
+    cost: float
+
+
 def compute_dynamic_cost(weight_kg: float, priority: int) -> float:
     return round(weight_kg * (1.0 + 0.5 * priority), 4)
 
 
-def pack_skewed_raw(ids: list[str], weight_cost: list[float]) -> list[dict]:
+def pack_skewed_raw(ids: list[str], weight_cost: list[float]) -> list[SkewedPackResult]:
     return [
         {"id": rid, "cost": c, "batch_len": len(ids), "fee": round(c * 1.25 + 1.0, 4)}
         for rid, c in zip(ids, weight_cost)
@@ -113,24 +141,24 @@ def flaky_timeout_batch(ids: list[str], mode: list[str], marker_dir: str) -> lis
 # ── Part 5: Tight count=1 worker pool across deep 5-stage diamond DAG ───────────
 
 
-def stage1_validate(sku: str, qty: int) -> dict:
+def stage1_validate(sku: str, qty: int) -> OrderValidation:
     return {"sku": sku, "qty": qty, "valid": qty > 0}
 
 
-def stage2a_air(val: dict) -> float:
+def stage2a_air(val: OrderValidation) -> float:
     return round(val["qty"] * 4.5, 2)
 
 
-def stage2b_sea(val: dict) -> float:
+def stage2b_sea(val: OrderValidation) -> float:
     return round(val["qty"] * 1.2, 2)
 
 
-def stage3_customs(air: float, sea: float, sku: str) -> dict:
+def stage3_customs(air: float, sea: float, sku: str) -> CustomsInfo:
     cheaper = "sea" if sea <= air else "air"
     return {"sku": sku, "mode": cheaper, "cost": min(air, sea), "savings": round(abs(air - sea), 2)}
 
 
-def stage4_expand(customs: dict) -> Iterator[dict]:
+def stage4_expand(customs: CustomsInfo) -> Iterator[ShipmentLeg]:
     for leg in ("origin_port", "dest_port"):
         yield {"sku": customs["sku"], "leg": leg, "mode": customs["mode"], "cost": customs["cost"]}
 

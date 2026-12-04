@@ -23,6 +23,7 @@ import resource
 import tempfile
 import time
 from collections.abc import Iterator
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -178,7 +179,54 @@ def make_readings(start_idx: int, count: int, n_devices: int = 40) -> list[dict]
 # ── Ops (14 total including views & values) ─────────────────────────────────────
 
 
-def decode_packet(packet_hex: str, row_id: str, marker_dir: str) -> dict:
+class DecodedPacket(TypedDict):
+    ok: bool
+    recovered: bool
+    crc: int
+
+
+class DiagScore(TypedDict):
+    health: float
+    rssi: int
+    flagged: bool
+
+
+class FftFeatures(TypedDict):
+    temp_dev: float
+    vib_dev: float
+    spectral_energy: float
+
+
+class AnomalyFlag(TypedDict):
+    is_anomaly: bool
+    severity: str
+
+
+class RollingAlert(TypedDict):
+    id: str
+    device_id: str
+    ts: int
+    risk: float
+    roll_mean: float
+    z_score: float
+    seq_in_dev: int
+
+
+class FleetHealthSummary(TypedDict):
+    devices: int
+    total_readings: int
+    total_anomalies: int
+    fleet_score: float
+    worst_zone: str
+
+
+class ZoneRiskEntry(TypedDict):
+    devices: int
+    anomalies: int
+    avg_risk: float
+
+
+def decode_packet(packet_hex: str, row_id: str, marker_dir: str) -> DecodedPacket:
     """Op 1: Decode raw hex frame; simulates ~0.5% transient and ~0.5% permanent errors."""
     if packet_hex.startswith("CORRUPT:"):
         raise ValueError(f"permanent CRC mismatch on {row_id}: {packet_hex}")
@@ -194,7 +242,7 @@ def decode_packet(packet_hex: str, row_id: str, marker_dir: str) -> dict:
     return {"ok": True, "recovered": False, "crc": int(parts[1], 16) & 0xFF}
 
 
-def calibrate_temp(raw_temp: float, voltage: float, decoded: dict | None) -> float:
+def calibrate_temp(raw_temp: float, voltage: float, decoded: DecodedPacket | None) -> float:
     """Op 2: 1->1 temperature calibration compensating for voltage droop."""
     if decoded is None:
         return float("nan")
@@ -202,7 +250,7 @@ def calibrate_temp(raw_temp: float, voltage: float, decoded: dict | None) -> flo
     return round(raw_temp + v_comp + (0.05 if decoded.get("recovered") else 0.0), 4)
 
 
-def calibrate_vib(raw_vib: float, voltage: float, decoded: dict | None) -> float:
+def calibrate_vib(raw_vib: float, voltage: float, decoded: DecodedPacket | None) -> float:
     """Op 3: 1->1 vibration normalization."""
     if decoded is None:
         return float("nan")
@@ -210,7 +258,7 @@ def calibrate_vib(raw_vib: float, voltage: float, decoded: dict | None) -> float
     return round(raw_vib * scale, 4)
 
 
-def extract_diag_score(diag: dict) -> dict:
+def extract_diag_score(diag: dict) -> DiagScore:
     """Op 4: 1->1 nested struct feature extraction."""
     rssi = diag["rssi"]
     batt = diag["battery_pct"]
@@ -228,7 +276,7 @@ def extract_diag_score(diag: dict) -> dict:
 
 def batch_fft_features(
     cal_temps: list[float], cal_vibs: list[float]
-) -> list[dict]:
+) -> list[FftFeatures]:
     """Op 5: Batched spectral/window stats over chunks of up to 256 rows."""
     n = len(cal_temps)
     # Filter NaN for batch stats
@@ -280,8 +328,8 @@ async def async_calib_lookup(device_id: str, cal_temp: float) -> float:
 def compute_composite_risk(
     cal_temp: float,
     cal_vib: float,
-    diag_info: dict,
-    fft_feat: dict,
+    diag_info: DiagScore,
+    fft_feat: FftFeatures,
     calib_adj: float,
 ) -> float:
     """Op 7: Combine calibrated telemetry, nested diag, FFT, and async adjustment."""
@@ -297,14 +345,14 @@ def compute_composite_risk(
     return round(score, 5)
 
 
-def flag_anomaly_v1(risk: float) -> dict:
+def flag_anomaly_v1(risk: float) -> AnomalyFlag:
     """Op 8 (v1): Classify anomaly with threshold 0.65."""
     is_anom = risk >= 0.65
     sev = "critical" if risk >= 0.90 else ("warn" if is_anom else "ok")
     return {"is_anomaly": is_anom, "severity": sev}
 
 
-def flag_anomaly_v2_keep(risk: float) -> dict:
+def flag_anomaly_v2_keep(risk: float) -> AnomalyFlag:
     """Op 8 (v2 refactored, used with keep=): functionally identical, refactored code."""
     thresh = 0.65
     crit = 0.90
@@ -313,7 +361,7 @@ def flag_anomaly_v2_keep(risk: float) -> dict:
     return {"is_anomaly": flagged, "severity": level}
 
 
-def flag_anomaly_v3_recompute(risk: float) -> dict:
+def flag_anomaly_v3_recompute(risk: float) -> AnomalyFlag:
     """Op 8 (v3 new threshold 0.55): genuinely stricter threshold requiring recompute."""
     is_anom = risk >= 0.55
     sev = "critical" if risk >= 0.80 else ("warn" if is_anom else "ok")
@@ -332,7 +380,7 @@ FRESH_ROLL = RollState(window=[], count=0, anomalies=0)
 
 def device_rolling_anomaly(
     rows: Iterator[dict], state: RollState = FRESH_ROLL
-) -> Iterator[dict | RollState]:
+) -> Iterator[RollingAlert | RollState]:
     """Op 9: by='device_id' streaming rolling-window (W=20) z-score detector with checkpoints."""
     win = list(state.window)
     cnt = state.count
@@ -369,11 +417,17 @@ def device_rolling_anomaly(
     yield RollState(window=list(win), count=cnt, anomalies=anom_cnt)
 
 
-def fleet_health_summary(rows: Iterator[dict]) -> dict:
+def fleet_health_summary(rows: Iterator[dict]) -> FleetHealthSummary:
     """Op 13: Global fleet-health Value op consuming device_enriched_view."""
     devs = list(rows)
     if not devs:
-        return {"devices": 0, "fleet_score": 0.0, "worst_zone": "none", "total_anomalies": 0}
+        return {
+            "devices": 0,
+            "total_readings": 0,
+            "total_anomalies": 0,
+            "fleet_score": 0.0,
+            "worst_zone": "none",
+        }
     total_anoms = sum(int(r["anomaly_rows"] or 0) for r in devs)
     avg_risk = sum(float(r["avg_risk"] or 0.0) for r in devs) / len(devs)
     zone_risk: dict[str, list[float]] = {}
@@ -389,7 +443,7 @@ def fleet_health_summary(rows: Iterator[dict]) -> dict:
     }
 
 
-def zone_risk_report(rows: Iterator[dict]) -> dict:
+def zone_risk_report(rows: Iterator[dict]) -> dict[str, ZoneRiskEntry]:
     """Op 14 (single-use WIP op): Ad-hoc per-zone risk breakdown."""
     zones: dict[str, dict] = {}
     for r in rows:

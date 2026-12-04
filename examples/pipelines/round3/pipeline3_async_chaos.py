@@ -6,7 +6,9 @@ import asyncio
 import os
 import tempfile
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -16,7 +18,22 @@ TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
 # ── Pure-Python Async Ops ───────────────────────────────────────────────────────
 
 
-async def enrich_doc(doc_id: str, category: str, text: str) -> dict:
+class EnrichedDoc(TypedDict):
+    doc_id: str
+    cat: str
+    score: int
+    tag: str
+
+
+class Finding(TypedDict):
+    fid: str
+    doc_id: str
+    category: str
+    label: str
+    score: int
+
+
+async def enrich_doc(doc_id: str, category: str, text: str) -> EnrichedDoc:
     await asyncio.sleep(0.01)
     return {
         "doc_id": doc_id,
@@ -26,7 +43,7 @@ async def enrich_doc(doc_id: str, category: str, text: str) -> dict:
     }
 
 
-async def expand_findings(doc_id: str, category: str, enriched: dict):
+async def expand_findings(doc_id: str, category: str, enriched: EnrichedDoc) -> AsyncIterator[Finding]:
     if enriched is None:
         raise AssertionError(f"BUG: expand_findings received enriched=None for {doc_id}!")
     await asyncio.sleep(0.01)

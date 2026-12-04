@@ -2,34 +2,28 @@
 
 from pathlib import Path
 
-import pytest
-
 import fieldgraph as fg
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_create_only_upsert_delete_where_and_trace(tmp_path: Path) -> None:
+def test_append_upsert_delete_where_replace_and_trace(tmp_path: Path) -> None:
     p = fg.project("lane_crud", store=str(tmp_path))
-    t = p.table("shards", [{"id": "s1", "val": 10}, {"id": "s2", "val": 20}])
+    p.append("shards", [{"id": "s1", "val": 10}, {"id": "s2", "val": 20}])
 
-    with pytest.raises(fg.TableExistsError):
-        p.table("shards", [{"id": "s3", "val": 30}])
-
-    # Explicit replace=True is allowed.
-    t = p.table("shards", [{"id": "s1", "val": 10}, {"id": "s2", "val": 20}], replace=True)
-    t.upsert([{"id": "s2", "val": 200}, {"id": "s3", "val": 300}])
+    p.upsert("shards", [{"id": "s2", "val": 200}, {"id": "s3", "val": 300}])
     rows = p.sql("SELECT _id, val FROM shards ORDER BY _id").to_pylist()
     assert rows == [{"_id": "s1", "val": 10}, {"_id": "s2", "val": 200}, {"_id": "s3", "val": 300}]
 
-    t.delete(where="val >= 200")
+    p.delete("shards", where="val >= 200")
     rows = p.sql("SELECT _id, val FROM shards ORDER BY _id").to_pylist()
     assert rows == [{"_id": "s1", "val": 10}]
 
+    p.replace("shards", [{"id": "s1", "val": 42}])
     inp = p.inputs("shards", id="s1")
-    assert inp["val"] == 10
+    assert inp["val"] == 42
     tr = p.trace("shards", id="s1")
-    assert tr["row"]["val"] == 10 and tr["errors"] == []
+    assert tr["row"]["val"] == 42 and tr["errors"] == []
 
 
 def test_check_lane_and_plan_lane(tmp_path: Path) -> None:

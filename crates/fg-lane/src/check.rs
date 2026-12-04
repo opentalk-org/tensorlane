@@ -46,12 +46,18 @@ pub struct CheckReport {
 /// Statically check a resolved `.lane` project: inspect Python imports, verify op shapes,
 /// `table.col` references, tuple unpacks, `split[Type]` selectors, and deploy targets.
 pub fn check(resolved: &Resolved, strict: bool) -> Result<CheckReport, Vec<Diag>> {
+    let (report, diags) = check_partial(resolved, strict);
+    if diags.is_empty() { Ok(report) } else { Err(diags) }
+}
+
+/// Like [`check`], but always returns the partial [`CheckReport`] alongside any diagnostics.
+pub fn check_partial(resolved: &Resolved, strict: bool) -> (CheckReport, Vec<Diag>) {
     let base = resolved.entry.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let mut c = Checker { base_dir: base.into(), strict, report: CheckReport::default(), diags: Vec::new() };
     c.inspect_imports(&resolved.items);
     c.collect_bindings(&resolved.items);
     c.check_refs_and_deploy(&resolved.items);
-    if c.diags.is_empty() { Ok(c.report) } else { Err(c.diags) }
+    (c.report, c.diags)
 }
 
 struct Checker {

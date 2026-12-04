@@ -27,6 +27,7 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -152,7 +153,33 @@ def make_tickets(start_idx: int, count: int, seed: int, spam_ratio: float = 0.12
 # to `_serve`, nulling Stage i>=1 outputs and downstream chained inputs). See repro_bugs.py.
 
 
-async def ingest_normalize(subject: str, body: str, customer_tier: str) -> dict:
+class NormalizedTicket(TypedDict):
+    subject: str
+    body: str
+    tier: str
+    char_len: int
+
+
+class TicketClassification(TypedDict):
+    category: str
+    team: str
+    confidence: float
+
+
+class TicketTag(TypedDict):
+    raw_tag: str
+    team: str
+
+
+class TeamCounterEvent(TypedDict):
+    id: str
+    team: str
+    ticket_id: str
+    running_total: int
+    running_high_pri: int
+
+
+async def ingest_normalize(subject: str, body: str, customer_tier: str) -> NormalizedTicket:
     """Normalize ticket whitespace, casing metadata, and length."""
     subj_c = re.sub(r"\s+", " ", subject).strip()
     body_c = re.sub(r"\s+", " ", body).strip()
@@ -164,7 +191,7 @@ async def ingest_normalize(subject: str, body: str, customer_tier: str) -> dict:
     }
 
 
-async def scrub_pii(normalized: dict) -> str:
+async def scrub_pii(normalized: NormalizedTicket) -> str:
     """Scrub emails, phone numbers, and credit card numbers from ticket text."""
     text = f"{normalized['subject']} :: {normalized['body']}"
     text = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[EMAIL]", text)
@@ -179,7 +206,7 @@ async def detect_spam(clean_text: str, subject: str) -> bool:
     return any(tok in low for tok in ("free crypto", "airdrop", "win lottery", "buy cheap watches"))
 
 
-async def _classify_ticket_v1(clean_text: str, subject: str) -> dict:
+async def _classify_ticket_v1(clean_text: str, subject: str) -> TicketClassification:
     """V1 rule-based ticket classifier."""
     low = (clean_text + " " + subject).lower()
     if any(k in low for k in ("invoice", "charged", "refund", "billing")):
@@ -193,7 +220,7 @@ async def _classify_ticket_v1(clean_text: str, subject: str) -> dict:
     return {"category": "general", "team": "support", "confidence": 0.72}
 
 
-async def _classify_ticket_v2(clean_text: str, subject: str) -> dict:
+async def _classify_ticket_v2(clean_text: str, subject: str) -> TicketClassification:
     """V2 ticket classifier (WIP edit: routes ml_ops OOM to sre_gpu & boosts billing security)."""
     low = (clean_text + " " + subject).lower()
     if any(k in low for k in ("invoice", "charged", "refund", "billing")):
@@ -207,12 +234,12 @@ async def _classify_ticket_v2(clean_text: str, subject: str) -> dict:
     return {"category": "general_inquiry", "team": "support", "confidence": 0.78}
 
 
-async def route_team(cls: dict) -> str:
+async def route_team(cls: TicketClassification) -> str:
     """Extract owning team for partitioning and SLA routing."""
     return str(cls["team"])
 
 
-async def assign_priority(cls: dict, customer_tier: str, clean_text: str) -> str:
+async def assign_priority(cls: TicketClassification, customer_tier: str, clean_text: str) -> str:
     """Assign ticket priority P0-P3 from category, tier, and urgency signals."""
     low = clean_text.lower()
     urgent = any(k in low for k in ("outage", "completely down", "urgent", "asap"))
@@ -233,7 +260,7 @@ async def estimate_sla_mins(priority: str, customer_tier: str) -> int:
     return base
 
 
-def extract_tags(clean_text: str, cls: dict) -> Iterator[dict]:
+def extract_tags(clean_text: str, cls: TicketClassification) -> Iterator[TicketTag]:
     """1->N tag extraction yielding 1-4 tags per ticket."""
     low = clean_text.lower()
     tags = [cls["category"], cls["team"]]
@@ -249,7 +276,7 @@ async def normalize_tag(raw_tag: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", raw_tag.lower()).strip("-")
 
 
-async def kb_lookup(clean_text: str, cls: dict, priority: str) -> str:
+async def kb_lookup(clean_text: str, cls: TicketClassification, priority: str) -> str:
     """Async knowledge-base lookup (concurrency=8, simulated 8-22ms waits)."""
     h = int(hashlib.blake2b(clean_text.encode(), digest_size=4).hexdigest(), 16)
     await asyncio.sleep(0.008 + (h % 15) * 0.001)
@@ -264,7 +291,7 @@ async def draft_reply(kb_article: str, priority: str, team: str) -> str:
 
 @dataclasses.dataclass
 class TeamCounterState:
-    counts: dict
+    counts: dict[str, dict[str, int]]
 
 
 FRESH_TEAM_STATE = TeamCounterState({})
@@ -272,7 +299,7 @@ FRESH_TEAM_STATE = TeamCounterState({})
 
 def team_ticket_counter(
     rows: Iterator[dict], state: TeamCounterState = FRESH_TEAM_STATE
-) -> Iterator[dict | TeamCounterState]:
+) -> Iterator[TeamCounterEvent | TeamCounterState]:
     """by='team' streaming counter tracking running ticket & high-priority totals per team."""
     acc = {k: dict(v) for k, v in state.counts.items()}
     for r in rows:

@@ -22,7 +22,7 @@ import resource
 import tempfile
 import time
 from collections.abc import Iterable, Iterator
-from typing import Any
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -71,9 +71,41 @@ def calc_spread_cost(bid_ask_bps: float, volume: float) -> float:
     return bid_ask_bps / max(math.sqrt(volume / 1000.0), 0.25)
 
 
+class EmaBar(TypedDict):
+    id: str
+    bar_id: str
+    ticker: str
+    bar_idx: int
+    close_px: float
+    ret: float
+    log_vol: float
+    spread_cost: float
+    momentum: float
+    ewma_vol: float
+
+
+class TradeSignal(TypedDict):
+    ticker: str
+    bar_idx: int
+    leg: str
+    side: str
+    qty: float
+    ref_px: float
+    bar_ret: float
+    alpha: float
+
+
+class SharpeSummary(TypedDict):
+    n_trades: int
+    sharpe: float
+    win_rate: float
+    total_pnl: float
+    max_dd: float
+
+
 def ema_vol_stream(
     rows: Iterator[dict], state: EmaState = FRESH_EMA
-) -> Iterator[dict | EmaState]:
+) -> Iterator[EmaBar | EmaState]:
     """Stateful per-ticker fast/slow EMA and EWMA volatility stream."""
     fast = dict(state.fast)
     slow = dict(state.slow)
@@ -171,7 +203,7 @@ def generate_trade_signals(
     target_pos: float,
     close_px: float,
     ret: float,
-) -> Iterator[dict]:
+) -> Iterator[TradeSignal]:
     """1->N trade signal generator emitting entry and optional convex hedge legs."""
     abs_a = abs(alpha)
     if abs_a < 0.85:
@@ -211,7 +243,7 @@ def exec_slippage_model(
     return qty * ref_px * (expected_move - impact)
 
 
-def compute_sharpe(pnls: Iterable[float]) -> dict:
+def compute_sharpe(pnls: Iterable[float]) -> SharpeSummary:
     """Compute annualized Sharpe ratio, win rate, and max drawdown over trade P&Ls."""
     vals = [float(x) for x in pnls if x is not None]
     n = len(vals)

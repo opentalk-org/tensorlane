@@ -1,8 +1,8 @@
 {
   "name": "tlane",
   "displayName": "Fieldgraph (.tlane)",
-  "description": "Full language support for Fieldgraph .tlane dataflow files: semantic highlighting, live fg check diagnostics, background fg plan sync overlay, inline hover table previews, and a minimal SQL Table Explorer.",
-  "version": "0.4.6",
+  "description": "Full IDE support for Fieldgraph .tlane dataflow files: fg lsp integration, Activity Bar explorer, interactive Pipeline DAG, multimodal SQL Table Explorer, live fg check diagnostics, and background fg plan sync overlay.",
+  "version": "1.0.0",
   "publisher": "fieldgraph",
   "license": "Apache-2.0",
   "engines": {
@@ -57,6 +57,35 @@
         "path": "./snippets/tlane.json"
       }
     ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "fieldgraph",
+          "title": "Fieldgraph",
+          "icon": "media/fieldgraph.svg"
+        }
+      ]
+    },
+    "views": {
+      "fieldgraph": [
+        {
+          "id": "tlane.connectionsView",
+          "name": "Connections & Profiles"
+        },
+        {
+          "id": "tlane.tablesView",
+          "name": "Tables & Pipeline"
+        },
+        {
+          "id": "tlane.jobsView",
+          "name": "Jobs & Errors"
+        },
+        {
+          "id": "tlane.workersView",
+          "name": "Workers & Cluster"
+        }
+      ]
+    },
     "commands": [
       {
         "command": "tlane.runTarget",
@@ -72,11 +101,135 @@
       },
       {
         "command": "tlane.refreshPlan",
-        "title": "Fieldgraph: Refresh Plan Overlay"
+        "title": "Fieldgraph: Refresh Plan Overlay",
+        "icon": "$(refresh)"
       },
       {
         "command": "tlane.checkFile",
         "title": "Fieldgraph: Check File (fg check)"
+      },
+      {
+        "command": "tlane.openDag",
+        "title": "Fieldgraph: Open Pipeline DAG",
+        "icon": "$(type-hierarchy-sub)"
+      },
+      {
+        "command": "tlane.switchProfile",
+        "title": "Fieldgraph: Switch Profile",
+        "icon": "$(arrow-swap)"
+      },
+      {
+        "command": "tlane.connectStore",
+        "title": "Fieldgraph: Connect Store or Cluster",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "tlane.openSettings",
+        "title": "Fieldgraph: Open Settings",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "tlane.refreshSidebar",
+        "title": "Fieldgraph: Refresh Sidebar",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "tlane.revealRange",
+        "title": "Fieldgraph: Reveal Definition"
+      },
+      {
+        "command": "tlane.cancelJob",
+        "title": "Fieldgraph: Cancel Job",
+        "icon": "$(stop-circle)"
+      },
+      {
+        "command": "tlane.tagJob",
+        "title": "Fieldgraph: Tag Job",
+        "icon": "$(tag)"
+      },
+      {
+        "command": "tlane.showJobErrors",
+        "title": "Fieldgraph: Show Job Errors",
+        "icon": "$(error)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "tlane.openDag",
+          "when": "editorLangId == tlane",
+          "group": "navigation"
+        },
+        {
+          "command": "tlane.refreshPlan",
+          "when": "editorLangId == tlane",
+          "group": "navigation"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "tlane.refreshSidebar",
+          "when": "view == tlane.connectionsView",
+          "group": "navigation"
+        },
+        {
+          "command": "tlane.openSettings",
+          "when": "view == tlane.connectionsView",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "tlane.cancelJob",
+          "when": "view == tlane.jobsView && viewItem == tlane.job.running",
+          "group": "inline"
+        },
+        {
+          "command": "tlane.tagJob",
+          "when": "view == tlane.jobsView && viewItem =~ /^tlane\\.job/",
+          "group": "navigation"
+        },
+        {
+          "command": "tlane.showJobErrors",
+          "when": "view == tlane.jobsView && viewItem =~ /^tlane\\.job/",
+          "group": "navigation"
+        }
+      ]
+    },
+    "walkthroughs": [
+      {
+        "id": "fieldgraph.getStarted",
+        "title": "Get Started with Fieldgraph (.tlane)",
+        "description": "Configure the Fieldgraph CLI, connect a store or cluster, and explore your .tlane pipelines visually.",
+        "steps": [
+          {
+            "id": "verifyFgBinary",
+            "title": "Verify the fg binary",
+            "description": "Make sure the Fieldgraph CLI (`fg`) is on your PATH or set its absolute path in `tlane.fgPath`.\n[Open Fieldgraph Settings](command:tlane.openSettings)",
+            "media": {
+              "svg": "media/fieldgraph.svg",
+              "altText": "Verify Fieldgraph fg binary"
+            }
+          },
+          {
+            "id": "connectStoreOrCluster",
+            "title": "Connect Store or Cluster",
+            "description": "Configure a local store, S3/GCS URI, or remote cluster URL — or create reusable named profiles.\n[Connect Store or Cluster](command:tlane.connectStore)",
+            "media": {
+              "svg": "media/fieldgraph.svg",
+              "altText": "Connect Fieldgraph store or cluster"
+            }
+          },
+          {
+            "id": "openDagAndExplorer",
+            "title": "Open Pipeline DAG & Table Explorer",
+            "description": "Visualize your `.tlane` pipeline DAG with live `fg plan` status badges and inspect tables with multimodal SQL.\n[Open Pipeline DAG](command:tlane.openDag)",
+            "media": {
+              "svg": "media/fieldgraph.svg",
+              "altText": "Open Pipeline DAG and Table Explorer"
+            }
+          }
+        ]
       }
     ],
     "configuration": {
@@ -106,6 +259,53 @@
           "type": "string",
           "default": "",
           "description": "Default Fieldgraph project name (`--project`) for `fg plan`, `fg sql`, and `fg preview`."
+        },
+        "tlane.profiles": {
+          "type": [
+            "array",
+            "object"
+          ],
+          "default": [],
+          "description": "Named Fieldgraph connection profiles (`{ name, store, cluster, project }`) selectable from the Activity Bar or `Fieldgraph: Switch Profile`.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Profile name (e.g. `prod-gpu`, `staging`)."
+              },
+              "store": {
+                "type": "string",
+                "description": "Store path or URI (`--store`)."
+              },
+              "cluster": {
+                "type": "string",
+                "description": "Cluster URL (`--cluster`)."
+              },
+              "project": {
+                "type": "string",
+                "description": "Project name (`--project`)."
+              }
+            },
+            "required": [
+              "name"
+            ]
+          }
+        },
+        "tlane.activeProfile": {
+          "type": "string",
+          "default": "local",
+          "description": "Active Fieldgraph connection profile name (defaults to `local`)."
+        },
+        "tlane.enableLsp": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the `fg lsp` language server for semantic tokens, inlay hints, quick-fix code actions, and formatting (falls back gracefully when unavailable)."
+        },
+        "tlane.inlayHints": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inline type and parameter inlay hints from `fg lsp` in `.tlane` files."
         }
       }
     },

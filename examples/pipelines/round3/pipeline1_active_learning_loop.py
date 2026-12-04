@@ -18,8 +18,9 @@ import math
 import os
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import numpy as np
 
@@ -43,6 +44,24 @@ class PolicyState:
     bias: float
 
 
+class SeedRow(TypedDict):
+    id: str
+    x: np.ndarray
+    target: float
+    domain: str
+
+
+class RolloutEval(TypedDict):
+    id: str
+    step: int
+    sample_id: str
+    x: np.ndarray
+    pred: float
+    target: float
+    loss: float
+    priority: float
+
+
 INIT_STATE = PolicyState(step=0, weights=np.array([0.5, -0.25, 0.1, 0.2], dtype=np.float32), bias=0.0)
 
 
@@ -60,13 +79,13 @@ def read_events(log_path: str) -> list[str]:
 
 
 def train_policy(
-    hard_samples: Iterator[dict],
+    hard_samples: Iterator[RolloutEval],
     log_path: str,
     max_steps: int = 4,
     batch_per_step: int = 4,
     crash_at_step: int = -1,
     state: PolicyState = INIT_STATE,
-):
+) -> Generator[PolicyUpdate | PolicyState, None, float]:
     """Streaming RL/active-learning trainer with checkpointed `PolicyState`."""
     log_event(log_path, f"trainer_start:step={state.step}")
     if state.step == 0:
@@ -127,10 +146,10 @@ def train_policy(
 
 
 def rollout_actor(
-    policies: Iterator[dict],
-    seed_rows: Iterator[dict],
+    policies: Iterator[PolicyUpdate],
+    seed_rows: Iterator[SeedRow],
     log_path: str,
-) -> Iterator[dict]:
+) -> Iterator[RolloutEval]:
     """Evaluates each emitted policy against all seed samples."""
     log_event(log_path, "rollout_start")
     seeds = list(seed_rows)

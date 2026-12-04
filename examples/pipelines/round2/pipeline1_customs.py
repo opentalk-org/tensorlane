@@ -6,10 +6,30 @@ import asyncio
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
 TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+
+
+class HsClassification(TypedDict):
+    hs_code: str
+    chapter: str
+    effective_rate: float
+    schedule_ver: str
+
+
+class ExposureAudit(TypedDict):
+    shipment_count: int
+    total_value_usd: float
+    total_duty_usd: float
+    high_duty_count: int
+
+
+class ShipmentAuditRow(TypedDict):
+    declared_value_usd: float
+    duty: float
 
 BASE_RATES_V1 = {
     "electronics": ("8517.13", "85", 0.025),
@@ -50,7 +70,7 @@ def make_shipments(n: int = 120) -> list[dict]:
     return rows
 
 
-async def _classify_hs_v2(description: str, origin_country: str) -> dict:
+async def _classify_hs_v2(description: str, origin_country: str) -> HsClassification:
     """Updated tariff schedule v2 (steel hike + machinery adjustment)."""
     await asyncio.sleep(0.012)
     cat = description.split()[0]
@@ -64,14 +84,14 @@ async def _classify_hs_v2(description: str, origin_country: str) -> dict:
     }
 
 
-def _estimate_duty_fixed(declared_value_usd: float, weight_kg: float, hs: dict) -> float:
+def _estimate_duty_fixed(declared_value_usd: float, weight_kg: float, hs: HsClassification) -> float:
     base_duty = declared_value_usd * hs["effective_rate"]
     quota_surcharge = 150.0 if (hs["chapter"] == "72" and declared_value_usd > 3000.0) else 0.0
     handling = 25.0 + 0.45 * weight_kg
     return round(base_duty + quota_surcharge + handling, 2)
 
 
-def _single_use_exposure_audit(rows: Iterable[dict]) -> dict:
+def _single_use_exposure_audit(rows: Iterable[ShipmentAuditRow]) -> ExposureAudit:
     """One-off exposure summary across all classified shipments."""
     total_val = 0.0
     total_duty = 0.0

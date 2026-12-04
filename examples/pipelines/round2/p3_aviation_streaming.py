@@ -18,13 +18,45 @@ import random
 import tempfile
 import time
 from collections.abc import Iterator
-from typing import Any
+from typing import TypedDict
 
 from pathlib import Path
 
 import fieldgraph as fg
 
 TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+
+
+class CrewAssignment(TypedDict):
+    flight_id: str
+    crew_id: str
+    new_duty_hours: float
+
+
+class CrewSummary(TypedDict):
+    assigned_flights: int
+    duty_hours: dict[str, float]
+    total_calls: int
+
+
+class SectorMetric(TypedDict):
+    id: str
+    sector: str
+    flight_id: str
+    packets_seen: int
+    high_risk_count: int
+
+
+class FlowCommand(TypedDict):
+    id: str
+    round_num: int
+    spacing_sec: int
+
+
+class FlightTelemetry(TypedDict):
+    id: str
+    round_num: int
+    congestion: float
 
 AIRPORTS = ["KJFK", "KLAX", "KORD", "KDEN"]
 AIRLINES = ["DAL", "UAL", "AAL", "SWA"]
@@ -41,7 +73,7 @@ def wait_until(pred, timeout: float = 20.0, interval: float = 0.05):
     raise TimeoutError(f"Condition not met within {timeout}s")
 
 
-def make_flight_events(n: int = 180, seed: int = 303) -> list[dict[str, Any]]:
+def make_flight_events(n: int = 180, seed: int = 303) -> list[dict[str, object]]:
     rng = random.Random(seed)
     rows = []
     for i in range(n):
@@ -134,7 +166,7 @@ FRESH_AP = AirportState("", 0, 0, 0)
 
 
 def track_airport_ops(
-    rows: Iterator[dict[str, Any]],
+    rows: Iterator[dict[str, object]],
     log_path: str,
     crash_flag: str,
     state: AirportState = FRESH_AP,
@@ -210,7 +242,7 @@ class CrewDispatchActor:
             self.duty_hours = {"CREW_A": 2.0, "CREW_B": 4.5, "CREW_C": 9.5}
             self.total_calls = 0
 
-    def assign_crew(self, flight_id: str, crew_id: str, flight_hours: float) -> dict[str, Any]:
+    def assign_crew(self, flight_id: str, crew_id: str, flight_hours: float) -> CrewAssignment:
         self.total_calls += 1
         cur = self.duty_hours.get(crew_id, 0.0)
         if cur + flight_hours > self.max_duty:
@@ -225,6 +257,9 @@ class CrewDispatchActor:
             "new_duty_hours": self.duty_hours[crew_id],
         }
 
+    def __call__(self, flight_id: str, crew_id: str, flight_hours: float) -> CrewAssignment:
+        return self.assign_crew(flight_id, crew_id, flight_hours)
+
     def checkpoint(self) -> CrewState:
         return CrewState(
             assignments=dict(self.assignments),
@@ -232,7 +267,7 @@ class CrewDispatchActor:
             total_calls=self.total_calls,
         )
 
-    def summary(self) -> dict[str, Any]:
+    def summary(self) -> CrewSummary:
         return {
             "assigned_flights": len(self.assignments),
             "duty_hours": dict(self.duty_hours),
@@ -244,7 +279,7 @@ class CrewDispatchActor:
 
 @dataclasses.dataclass
 class SectorState:
-    counts: dict
+    counts: dict[str, int]
     high_risk: int
 
 
@@ -261,19 +296,19 @@ def separation_risk(kinematic: float, prox_nm: float) -> float:
 
 
 def sector_monitor(
-    rows: Iterator[dict[str, Any]], state: SectorState = FRESH_SECTOR
-) -> Iterator[dict[str, Any] | SectorState]:
+    rows: Iterator[dict[str, object]], state: SectorState = FRESH_SECTOR
+) -> Iterator[SectorMetric | SectorState]:
     counts = dict(state.counts)
     hi = state.high_risk
     for r in rows:
-        sec = r["sector"]
+        sec = str(r["sector"])
         counts[sec] = counts.get(sec, 0) + 1
         if float(r["prox_nm"]) <= 3.5:
             hi += 1
         yield {
             "id": f"SM_{r['id']}",
             "sector": sec,
-            "flight_id": r["flight_id"],
+            "flight_id": str(r["flight_id"]),
             "packets_seen": sum(counts.values()),
             "high_risk_count": hi,
         }
@@ -292,11 +327,11 @@ FRESH_FLOW = FlowControlState(0, 90)
 
 
 def dispatch_controller(
-    telemetry: Iterator[dict[str, Any]],
+    telemetry: Iterator[FlightTelemetry],
     log_path: str,
     max_rounds: int = 5,
     state: FlowControlState = FRESH_FLOW,
-) -> Iterator[dict[str, Any] | FlowControlState]:
+) -> Iterator[FlowCommand | FlowControlState]:
     """Feedback loop controller: adjusts runway spacing until congestion converges."""
     with open(log_path, "a") as f:
         f.write(f"ctrl_start:{state.round_num}\n")
@@ -312,7 +347,7 @@ def dispatch_controller(
             return state.spacing_sec
 
 
-def flight_simulator(commands: Iterator[dict[str, Any]], log_path: str) -> Iterator[dict[str, Any]]:
+def flight_simulator(commands: Iterator[FlowCommand], log_path: str) -> Iterator[FlightTelemetry]:
     """Simulates runway congestion response to each flow-control spacing command."""
     with open(log_path, "a") as f:
         f.write("sim_start\n")

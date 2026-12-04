@@ -25,7 +25,7 @@ import random
 import tempfile
 import time
 from collections.abc import Iterator
-from typing import Any
+from typing import TypedDict
 
 import os
 from pathlib import Path
@@ -33,6 +33,57 @@ from pathlib import Path
 import fieldgraph as fg
 
 TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+
+
+class QcVariantRow(TypedDict):
+    id: str
+    patient_id: str
+    chrom: str
+    pos: int
+    ref: str
+    alt: str
+    flank_seq: str
+    depth: int
+    qual: float
+    gnomad_af: float
+    cadd_raw: float
+    gene: str
+    transcript_pos: int
+    exon_dist: int
+    aa_ref: str
+    aa_alt: str
+    gc_content: float
+    allele_balance: float
+    depth_confidence: float
+    indel_severity: float
+    qc_score: float
+
+
+class GeneFinding(TypedDict):
+    id: str
+    variant_id: str
+    patient_id: str
+    gene: str
+    acmg_cls: str
+    cal_prob: float
+    actionability: float
+    therapy: str
+    rank_in_variant: int
+
+
+class GeneFindingRow(TypedDict):
+    gf_evidence_tier: str
+    gf_trial_eligible: bool
+    gf_net_benefit: float
+    gene: str
+
+
+class CohortSummary(TypedDict):
+    total_findings: int
+    tier1_count: int
+    trial_eligible_count: int
+    mean_net_benefit: float
+    top_genes: list[str]
 
 # ── synthetic dataset generators ────────────────────────────────────────────────
 
@@ -51,7 +102,7 @@ CODON_HYDRO = {
 }
 
 
-def make_patients(n: int = 200, seed: int = 42) -> list[dict[str, Any]]:
+def make_patients(n: int = 200, seed: int = 42) -> list[dict[str, object]]:
     rng = random.Random(seed)
     rows = []
     for i in range(n):
@@ -72,7 +123,7 @@ def make_patients(n: int = 200, seed: int = 42) -> list[dict[str, Any]]:
 
 def make_variants(
     n: int = 300, n_patients: int = 200, start: int = 0, seed: int = 101
-) -> list[dict[str, Any]]:
+) -> list[dict[str, object]]:
     rng = random.Random(seed + start)
     rows = []
     for i in range(start, start + n):
@@ -217,7 +268,7 @@ def filter_qc_variants(
     indel_severity: float,
     qc_score: float,
     passed: bool,
-) -> Iterator[dict[str, Any]]:
+) -> Iterator[QcVariantRow]:
     """Gate passing variants into the qc_variants table (1->0/1 filter op)."""
     if passed:
         yield {
@@ -677,7 +728,7 @@ def expand_gene_findings(
     cal_prob: float,
     actionability: float,
     qualifies: bool,
-) -> Iterator[dict[str, Any]]:
+) -> Iterator[GeneFinding]:
     """1->N expansion producing 1-3 candidate therapy/pathway findings for qualifying variants."""
     if not qualifies:
         return
@@ -806,7 +857,7 @@ def cf_clinician_note(
     return f"[{urgency}] {gene}/{therapy} ({flag})"
 
 
-def cohort_summary(rows: Iterator[dict[str, Any]]) -> dict[str, Any]:
+def cohort_summary(rows: Iterator[GeneFindingRow]) -> CohortSummary:
     """Stream-to-Value rollup across the gene findings table."""
     total = 0
     tier1 = 0

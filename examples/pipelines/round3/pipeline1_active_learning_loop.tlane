@@ -12,7 +12,7 @@ let log_path = "/tmp/fg_p1_rl_events.log"
 
 let seed_data $= {
   id: str
-  x: any
+  x: tensor
   target: float
   domain: str
 }

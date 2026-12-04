@@ -6,6 +6,11 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 
+const { createLspClient } = require("./lsp_client");
+const { registerSidebar } = require("./sidebar");
+const { openTableExplorer } = require("./explorer");
+const { openDagView } = require("./dag_view");
+
 const LANGUAGE_ID = "tlane";
 
 const TIER_LABELS = {
@@ -553,6 +558,15 @@ let planDecos;
 
 /** @type {string | null} */
 let cachedWhichFg = null;
+
+/** @type {ReturnType<typeof createLspClient> | null} */
+let lspClient = null;
+
+/** @type {ReturnType<typeof registerSidebar> | null} */
+let sidebarHandle = null;
+
+/** @type {vscode.OutputChannel | undefined} */
+let outputChannel;
 
 // ---------------------------------------------------------------------------
 // File, Absolute Binary Resolution & Location Config Helpers
@@ -1400,13 +1414,185 @@ function collectSemanticTokens(text, filePath) {
 }
 
 class TlaneSemanticTokensProvider {
-  provideDocumentSemanticTokens(doc) {
+  async provideDocumentSemanticTokens(doc) {
+    if (lspClient && lspClient.isReady()) {
+      const res = await lspClient.request("semanticTokens/full", {
+        textDocument: { uri: doc.uri.toString() },
+      });
+      if (res && Array.isArray(res.data) && res.data.length > 0) {
+        return new vscode.SemanticTokens(new Uint32Array(res.data), res.resultId);
+      }
+    }
     const builder = new vscode.SemanticTokensBuilder(SEMANTIC_LEGEND);
     const tokens = collectSemanticTokens(doc.getText(), doc.uri.fsPath);
     for (const t of tokens) {
       builder.push(t.line, t.char, t.length, t.typeIdx, t.modBits);
     }
     return builder.build();
+  }
+}
+
+function lspPosToVs(pos) {
+  return new vscode.Position(
+    Math.max(0, Number(pos && pos.line) || 0),
+    Math.max(0, Number(pos && pos.character) || 0)
+  );
+}
+
+function lspRangeToVs(range) {
+  if (!range || !range.start || !range.end) {
+    return new vscode.Range(0, 0, 0, 0);
+  }
+  return new vscode.Range(lspPosToVs(range.start), lspPosToVs(range.end));
+}
+
+function vsRangeToLsp(range) {
+  return {
+    start: { line: range.start.line, character: range.start.character },
+    end: { line: range.end.line, character: range.end.character },
+  };
+}
+
+function lspWorkspaceEditToVs(rawEdit) {
+  if (!rawEdit || typeof rawEdit !== "object") return undefined;
+  const edit = new vscode.WorkspaceEdit();
+  let hasEdits = false;
+  if (rawEdit.changes && typeof rawEdit.changes === "object") {
+    for (const [uriStr, edits] of Object.entries(rawEdit.changes)) {
+      if (!Array.isArray(edits)) continue;
+      const uri = vscode.Uri.parse(uriStr);
+      for (const e of edits) {
+        if (!e || !e.range) continue;
+        edit.replace(uri, lspRangeToVs(e.range), String(e.newText ?? ""));
+        hasEdits = true;
+      }
+    }
+  }
+  if (Array.isArray(rawEdit.documentChanges)) {
+    for (const change of rawEdit.documentChanges) {
+      if (change && change.textDocument && change.textDocument.uri && Array.isArray(change.edits)) {
+        const uri = vscode.Uri.parse(change.textDocument.uri);
+        for (const e of change.edits) {
+          if (!e || !e.range) continue;
+          edit.replace(uri, lspRangeToVs(e.range), String(e.newText ?? ""));
+          hasEdits = true;
+        }
+      }
+    }
+  }
+  return hasEdits ? edit : undefined;
+}
+
+class TlaneInlayHintsProvider {
+  async provideInlayHints(doc, range) {
+    const cfg = vscode.workspace.getConfiguration("tlane", doc.uri);
+    if (!cfg.get("inlayHints", true)) return [];
+    if (!lspClient || !lspClient.isReady()) return [];
+
+    const res = await lspClient.request("inlayHint", {
+      textDocument: { uri: doc.uri.toString() },
+      range: vsRangeToLsp(range),
+    });
+    if (!Array.isArray(res)) return [];
+
+    const hints = [];
+    for (const h of res) {
+      if (!h || !h.position || h.label === undefined) continue;
+      const label = Array.isArray(h.label)
+        ? h.label.map((p) => (typeof p === "string" ? p : p && p.value ? String(p.value) : "")).join("")
+        : String(h.label);
+      const kind =
+        h.kind === 1
+          ? vscode.InlayHintKind.Type
+          : h.kind === 2
+            ? vscode.InlayHintKind.Parameter
+            : undefined;
+      const hint = new vscode.InlayHint(lspPosToVs(h.position), label, kind);
+      if (h.paddingLeft) hint.paddingLeft = true;
+      if (h.paddingRight) hint.paddingRight = true;
+      if (h.tooltip) {
+        hint.tooltip =
+          typeof h.tooltip === "string"
+            ? h.tooltip
+            : new vscode.MarkdownString(String(h.tooltip.value || ""));
+      }
+      hints.push(hint);
+    }
+    return hints;
+  }
+}
+
+class TlaneCodeActionProvider {
+  async provideCodeActions(doc, range, ctx) {
+    if (!lspClient || !lspClient.isReady()) return [];
+
+    const diagnostics = (ctx && Array.isArray(ctx.diagnostics) ? ctx.diagnostics : []).map((d) => ({
+      range: vsRangeToLsp(d.range),
+      severity:
+        d.severity === vscode.DiagnosticSeverity.Error
+          ? 1
+          : d.severity === vscode.DiagnosticSeverity.Warning
+            ? 2
+            : d.severity === vscode.DiagnosticSeverity.Information
+              ? 3
+              : 4,
+      code: d.code,
+      source: d.source,
+      message: d.message,
+    }));
+
+    const res = await lspClient.request("codeAction", {
+      textDocument: { uri: doc.uri.toString() },
+      range: vsRangeToLsp(range),
+      context: { diagnostics },
+    });
+    if (!Array.isArray(res)) return [];
+
+    const actions = [];
+    for (const item of res) {
+      if (!item || typeof item.title !== "string") continue;
+      const kind =
+        typeof item.kind === "string" ? new vscode.CodeActionKind(item.kind) : vscode.CodeActionKind.QuickFix;
+      const action = new vscode.CodeAction(item.title, kind);
+      if (item.isPreferred) action.isPreferred = true;
+      if (item.edit) {
+        action.edit = lspWorkspaceEditToVs(item.edit);
+      }
+      if (item.command && typeof item.command === "string") {
+        action.command = {
+          command: item.command,
+          title: item.title,
+          arguments: Array.isArray(item.arguments) ? item.arguments : undefined,
+        };
+      } else if (item.command && typeof item.command === "object" && item.command.command) {
+        action.command = {
+          command: item.command.command,
+          title: item.command.title || item.title,
+          arguments: Array.isArray(item.command.arguments) ? item.command.arguments : undefined,
+        };
+      }
+      actions.push(action);
+    }
+    return actions;
+  }
+}
+
+class TlaneDocumentFormattingEditProvider {
+  async provideDocumentFormattingEdits(doc, options) {
+    if (!lspClient || !lspClient.isReady()) return [];
+
+    const res = await lspClient.request("formatting", {
+      textDocument: { uri: doc.uri.toString() },
+      options: {
+        tabSize: (options && options.tabSize) || 2,
+        insertSpaces: options ? Boolean(options.insertSpaces) : true,
+      },
+    });
+    if (!Array.isArray(res)) return [];
+
+    return res
+      .filter((e) => e && e.range)
+      .map((e) => vscode.TextEdit.replace(lspRangeToVs(e.range), String(e.newText ?? "")));
   }
 }
 
@@ -1993,6 +2179,10 @@ function runFgPlan(doc, onDone) {
     }
     updateStatusBarForActiveEditor();
     codeLensEmitter.fire();
+
+    if (sidebarHandle && typeof sidebarHandle.refreshTables === "function") {
+      sidebarHandle.refreshTables();
+    }
 
     const diffPanel = planDiffPanels.get(filePath);
     if (diffPanel) {
@@ -3374,6 +3564,95 @@ function executeFgRunTask(payload) {
   vscode.tasks.executeTask(task);
 }
 
+async function openTableExplorerCommand(context, payload, helpers) {
+  const editor = vscode.window.activeTextEditor;
+  let filePath =
+    (payload && payload.filePath) ||
+    (editor && editor.document.languageId === LANGUAGE_ID && editor.document.uri.fsPath) ||
+    null;
+  let target = payload && payload.target;
+
+  if (!filePath) {
+    const openTlane = vscode.workspace.textDocuments.find(
+      (d) => d.languageId === LANGUAGE_ID && d.uri.scheme === "file"
+    );
+    if (openTlane) {
+      filePath = openTlane.uri.fsPath;
+    } else if (target && vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
+      filePath = path.join(vscode.workspace.workspaceFolders[0].uri.fsPath, "__store__.tlane");
+    }
+  }
+
+  if (!filePath) {
+    vscode.window.showWarningMessage("Open a .tlane file to inspect a table.");
+    return;
+  }
+
+  const text =
+    readTextCached(filePath) ||
+    (editor && editor.document.uri.fsPath === filePath ? editor.document.getText() : "") ||
+    "";
+  const parsed = parseTlaneDocument(text, filePath);
+
+  if (!target) {
+    const candidates = parsed.letList.filter((l) => l.kind === "table" || l.kind === "view");
+    if (candidates.length === 0) {
+      vscode.window.showInformationMessage("No tables or views found in this .tlane file.");
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(
+      candidates.map((c) => ({ label: c.name, description: `${c.kind} (${c.tierLabel})`, item: c })),
+      { placeHolder: "Select a table or view to inspect" }
+    );
+    if (!picked) return;
+    target = picked.item.name;
+  }
+
+  const syncSummary = summarizeTablePlan(filePath, target);
+  return openTableExplorer(context, {
+    uri: vscode.Uri.file(filePath),
+    tableName: target,
+    parsed,
+    syncSummary,
+    helpers,
+  });
+}
+
+function openDagViewCommand(context, payload, helpers) {
+  const editor = vscode.window.activeTextEditor;
+  let filePath =
+    (payload && payload.filePath) ||
+    (editor && editor.document.languageId === LANGUAGE_ID && editor.document.uri.fsPath) ||
+    null;
+
+  if (!filePath) {
+    const openTlane = vscode.workspace.textDocuments.find(
+      (d) => d.languageId === LANGUAGE_ID && d.uri.scheme === "file"
+    );
+    if (openTlane) filePath = openTlane.uri.fsPath;
+  }
+
+  if (!filePath) {
+    vscode.window.showWarningMessage("Open a .tlane file to view its Pipeline DAG.");
+    return;
+  }
+
+  const uri = vscode.Uri.file(filePath);
+  const text =
+    (editor && editor.document.uri.fsPath === filePath ? editor.document.getText() : null) ||
+    readTextCached(filePath) ||
+    "";
+  const parsed = parseTlaneDocument(text, filePath);
+  const planState = planCache.get(filePath) || null;
+
+  return openDagView(context, {
+    uri,
+    parsed,
+    planState,
+    helpers,
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Extension Activation
 // ---------------------------------------------------------------------------
@@ -3381,18 +3660,45 @@ function executeFgRunTask(payload) {
 function activate(context) {
   const selector = { language: LANGUAGE_ID, scheme: "file" };
   const diagnosticCollection = vscode.languages.createDiagnosticCollection(LANGUAGE_ID);
+  outputChannel = vscode.window.createOutputChannel("Fieldgraph");
   planDecos = createPlanDecorations();
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   statusBarItem.command = "tlane.showPlanDiff";
 
   context.subscriptions.push(
     diagnosticCollection,
+    outputChannel,
     planDecos.cached,
     planDecos.stale,
     planDecos.fresh,
     statusBarItem,
     codeLensEmitter
   );
+
+  // Start optional `fg lsp` client when enabled (falls back gracefully if unavailable)
+  const initCfg = vscode.workspace.getConfiguration("tlane");
+  if (initCfg.get("enableLsp", true)) {
+    lspClient = createLspClient(() => resolveFgBinary(), outputChannel);
+    lspClient.attachToWorkspace(context, LANGUAGE_ID);
+    lspClient.start();
+  }
+
+  const sharedHelpers = {
+    resolveFgBinary,
+    resolveLocationArgs,
+    parseTlaneDocument,
+    parseJsonRowsOutput,
+    readTextCached,
+    summarizeTablePlan,
+    executeFgRunTask,
+    runFgPlan,
+    planCache,
+    getPlanState: (filePath) => planCache.get(filePath) || null,
+    openTableExplorer,
+  };
+
+  // Register Activity Bar Sidebar (4 TreeViews + profile/store/job/revealRange commands)
+  sidebarHandle = registerSidebar(context, sharedHelpers);
 
   context.subscriptions.push(
     vscode.workspace.onDidOpenTextDocument((doc) => {
@@ -3456,6 +3762,12 @@ function activate(context) {
       new TlaneSemanticTokensProvider(),
       SEMANTIC_LEGEND
     ),
+    vscode.languages.registerInlayHintsProvider(selector, new TlaneInlayHintsProvider()),
+    vscode.languages.registerCodeActionsProvider(selector, new TlaneCodeActionProvider()),
+    vscode.languages.registerDocumentFormattingEditProvider(
+      selector,
+      new TlaneDocumentFormattingEditProvider()
+    ),
     vscode.languages.registerDefinitionProvider(selector, new TlaneDefinitionProvider()),
     vscode.languages.registerHoverProvider(selector, new TlaneHoverProvider()),
     vscode.languages.registerCodeLensProvider(selector, new TlaneCodeLensProvider()),
@@ -3466,7 +3778,12 @@ function activate(context) {
   // Commands
   context.subscriptions.push(
     vscode.commands.registerCommand("tlane.runTarget", (payload) => executeFgRunTask(payload)),
-    vscode.commands.registerCommand("tlane.previewTable", (payload) => openTablePreviewPanel(payload)),
+    vscode.commands.registerCommand("tlane.previewTable", (payload) =>
+      openTableExplorerCommand(context, payload, sharedHelpers)
+    ),
+    vscode.commands.registerCommand("tlane.openDag", (payload) =>
+      openDagViewCommand(context, payload, sharedHelpers)
+    ),
     vscode.commands.registerCommand("tlane.showPlanDiff", (payload) => openPlanDiffPanel(payload)),
     vscode.commands.registerCommand("tlane.refreshPlan", (payload) => {
       if (payload && payload.filePath) {
@@ -3495,6 +3812,11 @@ function activate(context) {
 }
 
 function deactivate() {
+  if (lspClient) {
+    lspClient.dispose();
+    lspClient = null;
+  }
+  sidebarHandle = null;
   for (const timer of lintTimers.values()) clearTimeout(timer);
   lintTimers.clear();
   lintSeq.clear();

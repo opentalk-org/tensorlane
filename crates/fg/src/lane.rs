@@ -81,6 +81,8 @@ pub(crate) fn commands(root: Command, located: impl Fn(Command) -> Command) -> C
             .arg(Arg::new("where").long("where")),
     );
 
+    let lsp = Command::new("lsp").about("Start .tlane Language Server over stdio");
+
     root.subcommand(check)
         .subcommand(plan)
         .subcommand(run)
@@ -90,6 +92,7 @@ pub(crate) fn commands(root: Command, located: impl Fn(Command) -> Command) -> C
         .subcommand(append)
         .subcommand(upsert)
         .subcommand(delete)
+        .subcommand(lsp)
 }
 
 /// Dispatch one of the `.lane` / edit subcommands; returns `Ok(None)` if `m` is another command.
@@ -104,6 +107,10 @@ pub(crate) async fn dispatch(m: &ArgMatches) -> Result<Option<i32>> {
         Some(("append", sub)) => Ok(Some(cmd_write(sub, false).await?)),
         Some(("upsert", sub)) => Ok(Some(cmd_write(sub, true).await?)),
         Some(("delete", sub)) => Ok(Some(cmd_delete(sub).await?)),
+        Some(("lsp", _)) => {
+            fg_lane::lsp::serve_stdio().map_err(|e| Error::Failed(e.to_string()))?;
+            Ok(Some(0))
+        }
         _ => Ok(None),
     }
 }

@@ -20,6 +20,7 @@ import tempfile
 import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import numpy as np
 
@@ -277,7 +278,28 @@ async def detect_language(text: str) -> str:
     return best[0] if best[1] > 0 else "unknown"
 
 
-async def enrich_metadata(title: str, doc_type: str, lang: str) -> dict:
+class EnrichedMetadata(TypedDict):
+    domain: str
+    author_tier: str
+    priority_weight: float
+    lang_tag: str
+
+
+class DocChunk(TypedDict):
+    chunk_idx: int
+    doc_type: str
+    doc_title: str
+    raw_chunk: str
+
+
+class CorpusStats(TypedDict):
+    total_chunks: int
+    total_tokens: int
+    avg_quality: float
+    tiers: dict[str, int]
+
+
+async def enrich_metadata(title: str, doc_type: str, lang: str) -> EnrichedMetadata:
     """Simulated async external taxonomy/catalog enrichment (5-20ms I/O wait)."""
     h = int(hashlib.blake2b(title.encode(), digest_size=4).hexdigest(), 16)
     delay_s = 0.005 + (h % 16) * 0.001  # 5ms - 20ms deterministic
@@ -291,7 +313,7 @@ async def enrich_metadata(title: str, doc_type: str, lang: str) -> dict:
     }
 
 
-def chunk_document(text: str, doc_type: str, title: str) -> Iterator[dict]:
+def chunk_document(text: str, doc_type: str, title: str) -> Iterator[DocChunk]:
     """1->N variable-fanout chunker (1 chunk for notes, ~8-15 for articles, up to 80 for large payloads)."""
     words = text.split()
     if not words:
@@ -385,7 +407,7 @@ async def assign_tier(quality: float, token_count: int) -> str:
     return "drop"
 
 
-def corpus_stats(rows: Iterable[dict]) -> dict:
+def corpus_stats(rows: Iterable[dict]) -> CorpusStats:
     """Stream N->1 Value op computing corpus-wide chunk statistics."""
     total_chunks = 0
     total_tokens = 0

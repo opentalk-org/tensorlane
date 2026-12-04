@@ -23,12 +23,115 @@ import tempfile
 import time
 import zlib
 from collections.abc import Iterator
+from typing import TypedDict
 
 from pathlib import Path
 
 import fieldgraph as fg
 
 TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+
+
+class SeqMeta(TypedDict):
+    instrument: str
+    flowcell: str
+    read_len: int
+    target_depth: int
+
+
+class DecompressQc(TypedDict):
+    raw_bytes: int
+    gc_frac: float
+    comp_ratio: float
+    read_count: int
+    digest: str
+    qc_pass: bool
+
+
+class ChromDepth(TypedDict):
+    chrom: str
+    depth: float
+
+
+class AlignmentMetrics(TypedDict):
+    trimmed_bytes: int
+    mapped_pct: float
+    mean_depth: float
+    chrom_depths: list[ChromDepth]
+    align_sig: str
+
+
+class VariantCall(TypedDict):
+    id: str
+    sample_id: str
+    panel: str
+    chrom: str
+    pos: int
+    gene: str
+    ref: str
+    alt: str
+    alt_reads: int
+    ref_reads: int
+    map_qual: float
+
+
+class AlleleFreq(TypedDict):
+    vaf: float
+    total_depth: int
+    strand_bias: float
+    high_conf: bool
+
+
+class ConsequenceAnnotation(TypedDict):
+    consequence: str
+    is_lof: bool
+    hgvs_tag: str
+
+
+class StructuralEvent(TypedDict):
+    id: str
+    sample_id: str
+    chrom: str
+    gene: str
+    sv_type: str
+    length_kb: float
+    copy_number: int
+
+
+class SvImpact(TypedDict):
+    score: float
+    disruptive: bool
+
+
+class ClinicalFinding(TypedDict):
+    id: str
+    sample_id: str
+    chrom: str
+    gene: str
+    finding_type: str
+    severity_score: float
+
+
+class ChromBurden(TypedDict):
+    id: str
+    chrom: str
+    variant_count: int
+    high_path_count: int
+    mean_pathogenicity: float
+
+
+class CohortAlleleStats(TypedDict):
+    total_variants: int
+    mean_vaf: float
+    mean_pathogenicity: float
+    high_conf_variants: int
+
+
+class SampleReport(TypedDict):
+    id: str
+    sample_id: str
+    panel: str
+    report_json: str
 
 CHROMS = ["chr1", "chr2", "chr7", "chr13", "chr17", "chr19"]
 GENES = [
@@ -93,7 +196,7 @@ def make_sample_row(idx: int, salt: int = 0) -> dict:
 
 # ── Ops 1-3: Sample QC, Adapter Trimming (binary), Alignment ────────────────────
 
-def decompress_qc(raw_reads_blob: list[bytes], seq_meta: list[dict]) -> list[dict]:
+def decompress_qc(raw_reads_blob: list[bytes], seq_meta: list[SeqMeta]) -> list[DecompressQc]:
     """Op 1 (batched 1->1): Inspect binary FASTQ-like payloads and compute QC metrics."""
     out = []
     for blob, meta in zip(raw_reads_blob, seq_meta):
@@ -115,7 +218,7 @@ def decompress_qc(raw_reads_blob: list[bytes], seq_meta: list[dict]) -> list[dic
     return out
 
 
-def trim_adapters(raw_reads_blob: bytes, qc: dict) -> bytes:
+def trim_adapters(raw_reads_blob: bytes, qc: DecompressQc) -> bytes:
     """Op 2 (1->1): Trim leading/trailing adapter regions, returning a ~36 KB trimmed binary payload."""
     trim_head = 6144
     trim_tail = 6144
@@ -124,7 +227,7 @@ def trim_adapters(raw_reads_blob: bytes, qc: dict) -> bytes:
     return raw_reads_blob
 
 
-def align_reads(trimmed_blob: bytes, qc: dict, seq_meta: dict) -> dict:
+def align_reads(trimmed_blob: bytes, qc: DecompressQc, seq_meta: SeqMeta) -> AlignmentMetrics:
     """Op 3 (1->1): Simulated read alignment producing nested per-chromosome coverage metrics."""
     time.sleep(0.002)
     h = hashlib.sha256(trimmed_blob[:4096]).digest()
@@ -145,7 +248,7 @@ def align_reads(trimmed_blob: bytes, qc: dict, seq_meta: dict) -> dict:
 
 # ── Op 4: 1->N Variant Caller ───────────────────────────────────────────────────
 
-def call_variants(id: str, panel: str, alignment: dict, qc: dict) -> Iterator[dict]:
+def call_variants(id: str, panel: str, alignment: AlignmentMetrics, qc: DecompressQc) -> Iterator[VariantCall]:
     """Op 4 (1->N): Expand each aligned sample into 10 candidate SNP/indel variants."""
     seed = int(alignment["align_sig"], 16)
     rng = random.Random(seed)
@@ -174,7 +277,7 @@ def call_variants(id: str, panel: str, alignment: dict, qc: dict) -> Iterator[di
 
 # ── Ops 5-7: Per-Variant Annotation & Pathogenicity Scoring ─────────────────────
 
-def compute_allele_freq_v1(alt_reads: int, ref_reads: int, map_qual: float) -> dict:
+def compute_allele_freq_v1(alt_reads: int, ref_reads: int, map_qual: float) -> AlleleFreq:
     """Op 5 (1->1): Compute variant allele frequency and quality-weighted confidence."""
     total = alt_reads + ref_reads
     vaf = alt_reads / max(total, 1)
@@ -187,7 +290,7 @@ def compute_allele_freq_v1(alt_reads: int, ref_reads: int, map_qual: float) -> d
     }
 
 
-def compute_allele_freq_v2_refactor(alt_reads: int, ref_reads: int, map_qual: float) -> dict:
+def compute_allele_freq_v2_refactor(alt_reads: int, ref_reads: int, map_qual: float) -> AlleleFreq:
     """Op 5 refactored (same semantics, different code hash for keep= verification)."""
     depth = alt_reads + ref_reads
     denom = depth if depth > 0 else 1
@@ -203,7 +306,7 @@ def compute_allele_freq_v2_refactor(alt_reads: int, ref_reads: int, map_qual: fl
 
 def annotate_consequence(
     gene: list[str], pos: list[int], ref: list[str], alt: list[str]
-) -> list[dict]:
+) -> list[ConsequenceAnnotation]:
     """Op 6 (batched 1->1): Annotate functional variant consequence."""
     consequences = ["missense", "nonsense", "frameshift", "synonymous", "splice_site"]
     out = []
@@ -221,7 +324,7 @@ class PathogenicityScorerV1:
     def __init__(self, weights: dict[str, float]):
         self.weights = weights
 
-    def __call__(self, id: str, af: dict, csq: dict, map_qual: float) -> float:
+    def __call__(self, id: str, af: AlleleFreq, csq: ConsequenceAnnotation, map_qual: float) -> float:
         # Deliberate injected bug on 5 specific variants
         if id in ("SMP-005_VAR_02", "SMP-019_VAR_04", "SMP-033_VAR_01", "SMP-051_VAR_07", "SMP-072_VAR_09"):
             raise ValueError(f"corrupted splice motif parser failure on {id}")
@@ -236,7 +339,7 @@ class PathogenicityScorerV2:
     def __init__(self, weights: dict[str, float]):
         self.weights = weights
 
-    def __call__(self, id: str, af: dict, csq: dict, map_qual: float) -> float:
+    def __call__(self, id: str, af: AlleleFreq, csq: ConsequenceAnnotation, map_qual: float) -> float:
         base = self.weights.get(csq["consequence"], 0.25)
         score = base + 0.25 * af["vaf"] + 0.10 * (map_qual / 60.0) - 0.15 * af["strand_bias"]
         return round(min(max(score, 0.0), 1.0), 4)
@@ -244,7 +347,7 @@ class PathogenicityScorerV2:
 
 # ── Ops 8-9: Structural Variants (1->N + 1->1) ──────────────────────────────────
 
-def extract_structural_events(id: str, alignment: dict) -> Iterator[dict]:
+def extract_structural_events(id: str, alignment: AlignmentMetrics) -> Iterator[StructuralEvent]:
     """Op 8 (1->N): Extract 2-3 structural variants (CNV/del/dup) per sample."""
     seed = int(alignment["align_sig"], 16) ^ 0x5A5A5A
     rng = random.Random(seed)
@@ -263,7 +366,7 @@ def extract_structural_events(id: str, alignment: dict) -> Iterator[dict]:
         }
 
 
-def score_sv_impact(sv_type: str, length_kb: float, copy_number: int) -> dict:
+def score_sv_impact(sv_type: str, length_kb: float, copy_number: int) -> SvImpact:
     """Op 9 (1->1): Score structural variant clinical disruption."""
     type_w = {"DEL": 0.55, "CNV_LOSS": 0.60, "DUP": 0.40, "INV": 0.35}.get(sv_type, 0.3)
     size_w = min(length_kb / 500.0, 0.35)
@@ -276,7 +379,7 @@ def score_sv_impact(sv_type: str, length_kb: float, copy_number: int) -> dict:
 
 def project_snp_finding(
     id: str, sample_id: str, chrom: str, gene: str, pathogenicity: float
-) -> Iterator[dict]:
+) -> Iterator[ClinicalFinding]:
     """Op 10 (writer 1 -> clinical_findings): Project high-risk SNPs (>=0.62) into unified findings."""
     if pathogenicity is not None and pathogenicity >= 0.62:
         yield {
@@ -290,8 +393,8 @@ def project_snp_finding(
 
 
 def project_sv_finding(
-    id: str, sample_id: str, chrom: str, gene: str, sv_impact: dict
-) -> Iterator[dict]:
+    id: str, sample_id: str, chrom: str, gene: str, sv_impact: SvImpact
+) -> Iterator[ClinicalFinding]:
     """Op 11 (writer 2 -> clinical_findings): Project disruptive SVs into unified findings."""
     if sv_impact is not None and sv_impact["disruptive"]:
         yield {
@@ -329,8 +432,8 @@ FRESH_CHROM = ChromState()
 
 
 def per_chrom_burden(
-    rows: Iterator[dict], state: ChromState = FRESH_CHROM
-) -> Iterator[dict | ChromState]:
+    rows: Iterator[dict[str, object]], state: ChromState = FRESH_CHROM
+) -> Iterator[ChromBurden | ChromState]:
     """Op 13 (stream by='chrom' with resume=): Running per-chromosome variant burden."""
     cur = ChromState(state.chrom, state.count, state.sum_path, state.high_count)
     n_since_ckpt = 0
@@ -359,7 +462,7 @@ def per_chrom_burden(
 
 # ── Op 14: Stream Reduce -> Value ───────────────────────────────────────────────
 
-def cohort_allele_stats(rows: Iterator[dict]) -> dict:
+def cohort_allele_stats(rows: Iterator[dict[str, object]]) -> CohortAlleleStats:
     """Op 14 (stream reduce -> Value): Cohort-wide allele frequency & pathogenicity summary."""
     n = 0
     vaf_sum = 0.0
@@ -385,8 +488,13 @@ def cohort_allele_stats(rows: Iterator[dict]) -> dict:
 # ── Op 15: Value-Consuming Report Generator ─────────────────────────────────────
 
 def generate_sample_report(
-    id: str, patient_code: str, panel: str, qc: dict, alignment: dict, cohort: dict
-) -> Iterator[dict]:
+    id: str,
+    patient_code: str,
+    panel: str,
+    qc: DecompressQc,
+    alignment: AlignmentMetrics,
+    cohort: CohortAlleleStats,
+) -> Iterator[SampleReport]:
     """Op 15 (1->N consuming Value): Build final sample clinical report rows."""
     payload = {
         "sample": id,

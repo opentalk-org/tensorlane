@@ -41,6 +41,7 @@ import resource
 import tempfile
 import time
 from collections.abc import Iterator
+from typing import NotRequired, TypedDict
 
 import fieldgraph as fg
 
@@ -163,7 +164,155 @@ def make_alerts(start_idx: int, count: int) -> list[dict]:
 # ── Dataflow Ops (13 ops/views) ─────────────────────────────────────────────────
 
 
-def parse_alert(raw_payload: str, row_id: str, host: str, ts: int, marker_dir: str) -> Iterator[dict]:
+class ParsedAlert(TypedDict):
+    id: str
+    alert_id: str
+    host: str
+    ts: int
+    metric: str
+    value: float
+    threshold: float
+    service: str
+    env: str
+    code: str
+
+
+class EnrichedAlert(TypedDict):
+    id: str
+    alert_id: str
+    host: str
+    ts: int
+    metric: str
+    value: float
+    threshold: float
+    service: str
+    env: str
+    code: str
+    owner_team: str
+    tier: int
+    region: str
+    sla_minutes: int
+
+
+class FingerprintedAlert(TypedDict):
+    id: str
+    alert_id: str
+    fingerprint: str
+    ts: int
+    metric: str
+    value: float
+    threshold: float
+    service: str
+    env: str
+    code: str
+    owner_team: str
+    tier: int
+    sla_minutes: int
+
+
+class ScoredAlert(TypedDict):
+    id: str
+    alert_id: str
+    fingerprint: str
+    ts: int
+    metric: str
+    service: str
+    env: str
+    owner_team: str
+    tier: int
+    sla_minutes: int
+    score: float
+
+
+class ClassifiedAlert(TypedDict):
+    id: str
+    alert_id: str
+    fingerprint: str
+    ts: int
+    metric: str
+    service: str
+    env: str
+    owner_team: str
+    tier: int
+    sla_minutes: int
+    score: float
+    priority: str
+    page_oncall: bool
+
+
+class DedupedAlert(TypedDict):
+    id: str
+    alert_id: str
+    fingerprint: str
+    service: str
+    metric: str
+    env: str
+    owner_team: str
+    tier: int
+    sla_minutes: int
+    score: float
+    priority: str
+    page_oncall: bool
+    ts: int
+
+
+class AffectedService(TypedDict):
+    id: str
+    alert_id: str
+    root_service: str
+    impacted_service: str
+    hop: int
+    priority: str
+    base_score: float
+    owner_team: str
+
+
+class BlastRadius(TypedDict):
+    id: str
+    alert_id: str
+    impacted_service: str
+    hop: int
+    base_score: float
+    priority: str
+    owner_team: str
+    impact_score: float
+    customer_visible: bool
+
+
+class EscalationSummary(TypedDict):
+    deduped: int
+    p1: int
+    p2: int
+    paged: int
+    total_hi: int
+    top_services: list[tuple[str, int]]
+
+
+class SlaBreachSummary(TypedDict):
+    teams_impacted: int
+    customer_visible_events: int
+    max_impact_score: float
+    by_team: dict[str, int]
+
+
+class IncidentRecord(TypedDict):
+    id: str
+    service: str
+    priority: str
+    score: float
+    status: str
+    escalations: int
+    resolution: NotRequired[str]
+
+
+class IncidentSummary(TypedDict):
+    total: int
+    open_or_escalated: int
+    resolved: int
+    call_count: int
+
+
+def parse_alert(raw_payload: str, row_id: str, host: str, ts: int, marker_dir: str) -> Iterator[ParsedAlert]:
     """Op 1: Parse raw alert JSON; injects transient + permanent parse failures."""
     if raw_payload.startswith("TRANSIENT_TRUNCATED:"):
         os.makedirs(marker_dir, exist_ok=True)
@@ -204,7 +353,7 @@ def parse_alert(raw_payload: str, row_id: str, host: str, ts: int, marker_dir: s
 def enrich_host_metadata(
     alert_id: str, host: str, ts: int, metric: str, value: float,
     threshold: float, service: str, env: str, code: str,
-) -> Iterator[dict]:
+) -> Iterator[EnrichedAlert]:
     """Op 2: Simulated CMDB host metadata lookup with short wait."""
     time.sleep(0.0005)
     h_num = int(host.split("-")[1].split(".")[0])
@@ -232,7 +381,7 @@ def normalize_fingerprint(
     alert_id: str, host: str, ts: int, metric: str, value: float,
     threshold: float, service: str, env: str, code: str,
     owner_team: str, tier: int, sla_minutes: int,
-) -> Iterator[dict]:
+) -> Iterator[FingerprintedAlert]:
     """Op 3: Compute deterministic dedup fingerprint."""
     cluster = host.split(".")[0][:-1]
     fp = f"{env}:{service}:{metric}:{cluster}"
@@ -257,7 +406,7 @@ def compute_alert_score_v1(
     alert_id: str, fingerprint: str, ts: int, metric: str, value: float,
     threshold: float, service: str, env: str, code: str,
     owner_team: str, tier: int, sla_minutes: int,
-) -> Iterator[dict]:
+) -> Iterator[ScoredAlert]:
     """Op 4 (v1): Compute severity score 0..100."""
     ratio = value / max(0.01, threshold)
     base = min(60.0, ratio * 22.0)
@@ -284,7 +433,7 @@ def compute_alert_score_v2(
     alert_id: str, fingerprint: str, ts: int, metric: str, value: float,
     threshold: float, service: str, env: str, code: str,
     owner_team: str, tier: int, sla_minutes: int,
-) -> Iterator[dict]:
+) -> Iterator[ScoredAlert]:
     """Op 4 (v2 overwritten during WIP): Tighter prod/tier-1 weighting."""
     ratio = value / max(0.01, threshold)
     base = min(65.0, ratio * 25.0)
@@ -310,7 +459,7 @@ def compute_alert_score_v2(
 def classify_priority(
     alert_id: str, fingerprint: str, ts: int, metric: str, service: str,
     env: str, owner_team: str, tier: int, sla_minutes: int, score: float,
-) -> Iterator[dict]:
+) -> Iterator[ClassifiedAlert]:
     """Op 5: Map score to P1..P4 priority and paging decision."""
     if score >= 85.0:
         prio = "P1"
@@ -349,7 +498,7 @@ FRESH_DEDUP = DedupState(last_ts=0, last_score=-1.0, emitted=0)
 
 def dedup_alerts_stream(
     rows: Iterator[dict], state: DedupState = FRESH_DEDUP
-) -> Iterator[dict | DedupState]:
+) -> Iterator[DedupedAlert | DedupState]:
     """Op 6: by='fingerprint' stream deduplicator with 180s suppression window."""
     last_ts = state.last_ts
     last_score = state.last_score
@@ -394,7 +543,7 @@ DEPENDENCY_MAP = {
 
 def expand_affected_services(
     alert_id: str, service: str, priority: str, score: float, owner_team: str
-) -> Iterator[dict]:
+) -> Iterator[AffectedService]:
     """Op 7: 1->N expansion of impacted downstream services per deduped alert."""
     if priority is None or alert_id is None:
         return
@@ -424,7 +573,7 @@ def expand_affected_services(
 
 def estimate_blast_radius(
     alert_id: str, impacted_service: str, hop: int, base_score: float, priority: str, owner_team: str
-) -> Iterator[dict]:
+) -> Iterator[BlastRadius]:
     """Op 8: Compute blast-radius impact score on expanded affected_services rows."""
     decay = 1.0 if hop == 0 else 0.72
     sev_mult = {"P1": 2.0, "P2": 1.4, "P3": 0.9, "P4": 0.4}.get(priority, 0.2)
@@ -442,7 +591,7 @@ def estimate_blast_radius(
     }
 
 
-def escalation_stream_agg(rows: Iterator[dict]) -> dict:
+def escalation_stream_agg(rows: Iterator[dict]) -> EscalationSummary:
     """Op 12: Stream -> Value summary of high-severity alerts from deduped_alerts."""
     p1 = 0
     p2 = 0
@@ -474,7 +623,7 @@ def escalation_stream_agg(rows: Iterator[dict]) -> dict:
     }
 
 
-def sla_breach_summary(rows: Iterator[dict]) -> dict:
+def sla_breach_summary(rows: Iterator[dict]) -> SlaBreachSummary:
     """Op 13 (single-use WIP op): Summarize customer-visible blast radius across teams."""
     by_team: dict[str, int] = {}
     cust_vis = 0
@@ -523,7 +672,7 @@ class IncidentStateMachine:
             with open(self.trace_log, "a") as f:
                 f.write(msg + "\n")
 
-    def open_incident(self, alert_id: str, service: str, priority: str, score: float) -> dict:
+    def open_incident(self, alert_id: str, service: str, priority: str, score: float) -> IncidentRecord:
         self.call_count += 1
         self._log(f"open:{alert_id}:{priority}")
         inc = {
@@ -537,7 +686,7 @@ class IncidentStateMachine:
         self.incidents[inc["id"]] = inc
         return dict(inc)
 
-    def escalate(self, inc_id: str, reason: str, delta: float) -> dict:
+    def escalate(self, inc_id: str, reason: str, delta: float) -> IncidentRecord:
         self.call_count += 1
         self._log(f"escalate:{inc_id}:{reason}")
         if inc_id not in self.incidents:
@@ -550,7 +699,7 @@ class IncidentStateMachine:
         inc["status"] = "escalated"
         return dict(inc)
 
-    def resolve(self, inc_id: str, resolution: str) -> dict:
+    def resolve(self, inc_id: str, resolution: str) -> IncidentRecord:
         self.call_count += 1
         self._log(f"resolve:{inc_id}:{resolution}")
         if inc_id not in self.incidents:
@@ -577,7 +726,7 @@ class IncidentStateMachine:
             call_count=self.call_count,
         )
 
-    def summary(self) -> dict:
+    def summary(self) -> IncidentSummary:
         open_n = sum(1 for v in self.incidents.values() if v["status"] != "resolved")
         res_n = sum(1 for v in self.incidents.values() if v["status"] == "resolved")
         return {
@@ -586,6 +735,9 @@ class IncidentStateMachine:
             "resolved": res_n,
             "call_count": self.call_count,
         }
+
+    def __call__(self) -> IncidentSummary:
+        return self.summary()
 
 
 # ── Main Benchmark Driver ───────────────────────────────────────────────────────

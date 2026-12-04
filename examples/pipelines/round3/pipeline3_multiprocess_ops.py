@@ -8,6 +8,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -41,14 +42,28 @@ def assign_tier(risk_score: float) -> str:
     return "STANDARD"
 
 
-def expand_legs(ship_id: str, weight_kg: float) -> Iterator[dict]:
+class ShipmentLeg(TypedDict):
+    id: str
+    ship_id: str
+    leg: str
+    alloc_kg: float
+
+
+class ShipmentRow(TypedDict):
+    id: str
+    weight_kg: float
+    distance_km: float
+    manifest: Path
+
+
+def expand_legs(ship_id: str, weight_kg: float) -> Iterator[ShipmentLeg]:
     """1->N expansion into origin and destination legs."""
     w = max(0.0, weight_kg)
     yield {"id": f"{ship_id}_orig", "ship_id": ship_id, "leg": "origin", "alloc_kg": round(w * 0.4, 2)}
     yield {"id": f"{ship_id}_dest", "ship_id": ship_id, "leg": "dest", "alloc_kg": round(w * 0.6, 2)}
 
 
-def total_fleet_weight(rows: Iterator[dict]) -> float:
+def total_fleet_weight(rows: Iterator[ShipmentRow]) -> float:
     """Stream reduction returning a Value."""
     return round(sum(max(0.0, r["weight_kg"]) for r in rows), 2)
 

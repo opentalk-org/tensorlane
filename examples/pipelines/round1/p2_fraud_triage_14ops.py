@@ -27,6 +27,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -114,6 +115,71 @@ def merchant_tier(chargeback_rate_bps: int, tenure_days: int, category: str) -> 
     return "standard"
 
 
+class NormalizedOrder(TypedDict):
+    amount_usd: float
+    unit_usd: float
+    country_norm: str
+    is_crypto: bool
+
+
+class ParsedPayment(TypedDict):
+    bin_prefix: str
+    avs_mismatch: bool
+    cvv_mismatch: bool
+    pay_risk: float
+
+
+class DeviceFeatures(TypedDict):
+    fp_hash: str
+    buckets: list[int]
+    norm_sq: int
+
+
+class IpIntel(TypedDict):
+    ip_country: str
+    is_vpn: bool
+    is_tor: bool
+    ip_score: float
+    latency_ms: float
+
+
+class GatewayCheck(TypedDict):
+    gw_ok: bool
+    auth_code: str
+    gw_risk: float
+
+
+class LineItem(TypedDict):
+    id: str
+    order_id: str
+    merchant: str
+    sku: str
+    unit_usd: float
+    idx: int
+
+
+class VelocityEvent(TypedDict):
+    id: str
+    merchant: str
+    order_id: str
+    seq: int
+    rolling_usd: float
+    dt_s: int
+    burst_ratio: float
+
+
+class PortfolioSummary(TypedDict):
+    total: int
+    counts: dict[str, int]
+    mean_fraud_score: float
+
+
+class LineItemSummary(TypedDict):
+    line_items: int
+    high_risk_items: int
+    total_unit_usd: float
+
+
 # 2. Batched normalize
 def normalize_order(
     amount_cents: list[int],
@@ -121,7 +187,7 @@ def normalize_order(
     items_count: list[int],
     country: list[str],
     payment_method: list[str],
-) -> list[dict]:
+) -> list[NormalizedOrder]:
     out = []
     for amt, cur, cnt, ctry, pm in zip(
         amount_cents, currency, items_count, country, payment_method
@@ -139,7 +205,7 @@ def normalize_order(
 
 
 # 3. Batched payment payload parser (CPU string parsing)
-def parse_payment_payload(pay_meta: list[str], payment_method: list[str]) -> list[dict]:
+def parse_payment_payload(pay_meta: list[str], payment_method: list[str]) -> list[ParsedPayment]:
     out = []
     for raw, pm in zip(pay_meta, payment_method):
         kv = {}
@@ -165,7 +231,7 @@ def parse_payment_payload(pay_meta: list[str], payment_method: list[str]) -> lis
 
 
 # 4. Batched CPU feature hashing (blake2b feature buckets)
-def hash_device_features(device_fp: list[str], customer_id: list[str]) -> list[dict]:
+def hash_device_features(device_fp: list[str], customer_id: list[str]) -> list[DeviceFeatures]:
     out = []
     for fp, cid in zip(device_fp, customer_id):
         tokens = fp.split(";") + [f"c={cid}"]
@@ -182,7 +248,7 @@ def hash_device_features(device_fp: list[str], customer_id: list[str]) -> list[d
 
 
 # 5. Async IP intel enrichment (concurrency=16, 5-25ms + 4% 60ms tail skew)
-async def enrich_ip_intel(ip_addr: str, country: str) -> dict:
+async def enrich_ip_intel(ip_addr: str, country: str) -> IpIntel:
     # Deterministic per-IP latency so benchmark is reproducible
     h = int.from_bytes(hashlib.blake2b(ip_addr.encode("utf-8"), digest_size=4).digest(), "little")
     if (h % 25) == 0:
@@ -205,7 +271,7 @@ async def enrich_ip_intel(ip_addr: str, country: str) -> dict:
 
 
 # 6. Flaky payment gateway check (async concurrency=16, retries=3, transient + permanent poison rows)
-async def flaky_gateway_check(order_id: str, amount_cents: int, attempt_dir: str) -> dict:
+async def flaky_gateway_check(order_id: str, amount_cents: int, attempt_dir: str) -> GatewayCheck:
     await asyncio.sleep(0.002)
     if order_id in POISON_IDS:
         raise ValueError(f"POISON_PAYLOAD: corrupt EMV cryptogram for {order_id}")
@@ -226,7 +292,7 @@ async def flaky_gateway_check(order_id: str, amount_cents: int, attempt_dir: str
 
 
 # 7. Batched geo mismatch score
-def geo_mismatch_score(norm: list[dict], ip_intel: list[dict]) -> list[float]:
+def geo_mismatch_score(norm: list[NormalizedOrder], ip_intel: list[IpIntel]) -> list[float]:
     out = []
     for nm, ip in zip(norm, ip_intel):
         s = ip["ip_score"] * 30.0
@@ -244,7 +310,7 @@ def geo_mismatch_score(norm: list[dict], ip_intel: list[dict]) -> list[float]:
 
 # 8. Batched behavioral score
 def behavioral_score(
-    device_hash: list[dict], parsed_pay: list[dict], is_new_account: list[bool]
+    device_hash: list[DeviceFeatures], parsed_pay: list[ParsedPayment], is_new_account: list[bool]
 ) -> list[float]:
     out = []
     for dh, pp, is_new in zip(device_hash, parsed_pay, is_new_account):
@@ -259,8 +325,8 @@ def behavioral_score(
 def fraud_composite_v1(
     geo_score: list[float],
     behav_score: list[float],
-    gw: list[dict | None],
-    norm: list[dict],
+    gw: list[GatewayCheck | None],
+    norm: list[NormalizedOrder],
 ) -> list[float]:
     out = []
     for g, b, gres, nm in zip(geo_score, behav_score, gw, norm):
@@ -277,8 +343,8 @@ def fraud_composite_v1(
 def fraud_composite_v2(
     geo_score: list[float],
     behav_score: list[float],
-    gw: list[dict | None],
-    norm: list[dict],
+    gw: list[GatewayCheck | None],
+    norm: list[NormalizedOrder],
 ) -> list[float]:
     out = []
     for g, b, gres, nm in zip(geo_score, behav_score, gw, norm):
@@ -292,7 +358,7 @@ def fraud_composite_v2(
 
 
 # 10. Batched triage decision
-def triage_decision(fraud_score: list[float], gw: list[dict | None]) -> list[str]:
+def triage_decision(fraud_score: list[float], gw: list[GatewayCheck | None]) -> list[str]:
     out = []
     for sc, gres in zip(fraud_score, gw):
         if gres is None:
@@ -308,8 +374,8 @@ def triage_decision(fraud_score: list[float], gw: list[dict | None]) -> list[str
 
 # 11. 1->N line-item expansion (yield)
 def expand_line_items(
-    order_id: str, merchant: str, skus_csv: str, norm: dict
-) -> Iterator[dict]:
+    order_id: str, merchant: str, skus_csv: str, norm: NormalizedOrder
+) -> Iterator[LineItem]:
     skus = skus_csv.split(",")
     unit = norm["unit_usd"]
     for idx, sku in enumerate(skus):
@@ -338,7 +404,7 @@ def score_line_item(sku: list[str], unit_usd: list[float]) -> list[float]:
 # 13. Stateful by="merchant" velocity stream with resume checkpointing
 def merchant_velocity(
     rows: Iterator[dict], state: VelocityState = FRESH_VEL
-) -> Iterator[dict | VelocityState]:
+) -> Iterator[VelocityEvent | VelocityState]:
     cnt = state.count
     rolling = state.rolling_usd
     last_ts = state.last_ts
@@ -363,7 +429,7 @@ def merchant_velocity(
 
 
 # 14. Summary Value over orders
-def portfolio_summary(rows: Iterator[dict]) -> dict:
+def portfolio_summary(rows: Iterator[dict]) -> PortfolioSummary:
     counts = {"approve": 0, "review": 0, "block": 0, "gateway_error": 0}
     total = 0
     score_sum = 0.0
@@ -382,7 +448,7 @@ def portfolio_summary(rows: Iterator[dict]) -> dict:
 
 
 # 15. Summary Value over line_items
-def line_item_summary(rows: Iterator[dict]) -> dict:
+def line_item_summary(rows: Iterator[dict]) -> LineItemSummary:
     n = 0
     high_risk = 0
     tot_usd = 0.0
@@ -399,7 +465,7 @@ def line_item_summary(rows: Iterator[dict]) -> dict:
 
 # 16. WIP single-use exploratory op
 def exploratory_vip_audit(
-    fraud_score: list[float], norm: list[dict], triage: list[str]
+    fraud_score: list[float], norm: list[NormalizedOrder], triage: list[str]
 ) -> list[str]:
     out = []
     for sc, nm, tr in zip(fraud_score, norm, triage):

@@ -7,8 +7,9 @@ import os
 import shutil
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import numpy as np
 
@@ -47,6 +48,30 @@ class ResumeState:
     epoch: int
     weights_2d: np.ndarray
     extra_grad: np.ndarray | None
+
+
+class TrainRow(TypedDict):
+    id: str
+    idx: int
+    feat: np.ndarray
+    patch: np.ndarray
+    opt_tensor: np.ndarray | None
+    raw_file: Path
+    meta_dir: Path
+    tag: str
+
+
+class TrainSummary(TypedDict):
+    epochs_done: int
+    final_epoch: int
+    mean_loss: float
+
+
+class VerifiedCheckpoint(TypedDict):
+    verified_epoch: int
+    manifest_sha: str
+    grad_norm: float
+    passthrough_manifest: Path
 
 
 def sha256_bytes(b: bytes) -> str:
@@ -97,12 +122,12 @@ def make_dataset_rows(asset_root: Path, n: int = 12) -> list[dict]:
 
 
 def train_stream(
-    rows: Iterator[dict],
+    rows: Iterator[TrainRow],
     work_dir: str,
     log_path: str,
     crash_at_epoch: int = -1,
     ckpt: ResumeState | None = None,
-):
+) -> Generator[EpochMetric | ModelCheckpoint | ResumeState, None, TrainSummary]:
     """Consumes dataset in chunks of 4 rows per epoch, yielding metrics & checkpoints."""
     start_epoch = 0 if ckpt is None else ckpt.epoch + 1
     w2d = np.zeros((3, 6), dtype=np.float32) if ckpt is None else np.asarray(ckpt.weights_2d, dtype=np.float32).copy()
@@ -184,7 +209,7 @@ def verify_checkpoint_op(
     artifact_dir: Path,
     extra_grad: np.ndarray | None,
     log_path: str,
-) -> dict:
+) -> VerifiedCheckpoint:
     """Downstream per-row op verifying blob reads, directory blobs, and untouched blob passthrough."""
     log_event(log_path, f"verify_ckpt:epoch={epoch}")
     m = json.loads(manifest.read_bytes().decode())

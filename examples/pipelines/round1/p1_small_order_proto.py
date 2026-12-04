@@ -18,6 +18,7 @@ import resource
 import tempfile
 import time
 from collections.abc import Iterator
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -118,8 +119,8 @@ def risk_score_v1_batch(
 
 
 def risk_score_v2_batch(
-    norm: list[dict], ip_risk: list[float], is_new_account: list[bool]
-) -> list[dict]:
+    norm: list[NormalizedOrder], ip_risk: list[float], is_new_account: list[bool]
+) -> list[RiskScore]:
     out = []
     for nm, ipr, is_new in zip(norm, ip_risk, is_new_account):
         score = ipr * 40.0 + min(nm["unit_usd"] / 40.0, 20.0)
@@ -135,9 +136,6 @@ def risk_score_v2_batch(
         band = "high" if score >= 65.0 else ("medium" if score >= 35.0 else "low")
         out.append({"score": score, "band": band, "amount_usd": nm["amount_usd"]})
     return out
-
-
-from typing import TypedDict
 
 
 class RiskSummary(TypedDict):

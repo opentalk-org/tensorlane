@@ -1879,3 +1879,6 @@ Checks on this plan:
 
 `tests/test_lane_sdk.py` — **80 lines**
 - Cut-over slim Python SDK (`TableExistsError`, `upsert`, `delete(where=)`, `inputs`, `trace`, `check_lane`, `plan_lane`).
+
+`crates/fg-lane/src/tests/lsp.rs` — **270 lines**
+- `fg lsp` stdio JSON-RPC framing, strict diagnostics, AST semantic tokens, inlay type hints, completions, Quick Fixes, and formatting tests.

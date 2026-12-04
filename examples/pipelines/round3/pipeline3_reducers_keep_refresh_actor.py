@@ -6,6 +6,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import numpy as np
 
@@ -35,7 +36,36 @@ class CalibParams:
     n: int
 
 
-def compute_stats(xs: Iterator[float], log_path: str) -> dict:
+class FeatureStats(TypedDict):
+    mean: float
+    std: float
+    n: int
+    min_x: float
+    max_x: float
+
+
+class NormalizedFeature(TypedDict):
+    z: float
+    v_norm: np.ndarray
+    ver: str
+
+
+class ExpandedChunk(TypedDict):
+    id: str
+    parent_id: str
+    idx: int
+    score: int
+    ver: str
+
+
+class BanditPullResult(TypedDict):
+    arm: int
+    count: int
+    mean: float
+    steps: int
+
+
+def compute_stats(xs: Iterator[float], log_path: str) -> FeatureStats:
     log_event(log_path, "compute_stats")
     vals = [float(v) for v in xs]
     arr = np.asarray(vals, dtype=np.float64)
@@ -53,14 +83,14 @@ def calibrate_params(mean: float, std: float, n: int, prior: float, log_path: st
     return CalibParams(center=float(mean), scale=float(std + prior), n=int(n))
 
 
-def normalize_v1(x: float, vec: np.ndarray, calib: CalibParams, raw_mean: float, log_path: str) -> dict:
+def normalize_v1(x: float, vec: np.ndarray, calib: CalibParams, raw_mean: float, log_path: str) -> NormalizedFeature:
     log_event(log_path, "norm_v1")
     z = (float(x) - calib.center) / calib.scale
     v_norm = ((np.asarray(vec, dtype=np.float32) - np.float32(raw_mean)) / np.float32(calib.scale)).astype(np.float32)
     return {"z": float(z), "v_norm": v_norm, "ver": "v1"}
 
 
-def normalize_v2(x: float, vec: np.ndarray, calib: CalibParams, raw_mean: float, log_path: str) -> dict:
+def normalize_v2(x: float, vec: np.ndarray, calib: CalibParams, raw_mean: float, log_path: str) -> NormalizedFeature:
     log_event(log_path, "norm_v2")
     z = ((float(x) - calib.center) / calib.scale) + 100.0
     v_norm = ((np.asarray(vec, dtype=np.float32) - np.float32(raw_mean)) / np.float32(calib.scale)).astype(np.float32)
@@ -113,13 +143,13 @@ def sum_clean(cs: Iterator[float]) -> float:
 # ── Part 3D: 1->N expansion keep & sliced refresh ───────────────────────────────
 
 
-def expand_v1(doc_id: str, val: int, log_path: str) -> Iterator[dict]:
+def expand_v1(doc_id: str, val: int, log_path: str) -> Iterator[ExpandedChunk]:
     log_event(log_path, f"exp_v1:{doc_id}")
     for k in range(4):
         yield {"id": f"{doc_id}-c{k}", "parent_id": doc_id, "idx": k, "score": val * 10 + k, "ver": "v1"}
 
 
-def expand_v2(doc_id: str, val: int, log_path: str) -> Iterator[dict]:
+def expand_v2(doc_id: str, val: int, log_path: str) -> Iterator[ExpandedChunk]:
     log_event(log_path, f"exp_v2:{doc_id}")
     for k in range(2):
         yield {"id": f"{doc_id}-c{k}", "parent_id": doc_id, "idx": k, "score": val * 100 + k, "ver": "v2"}
@@ -149,7 +179,10 @@ class BanditActor:
             self.steps = 0
         log_event(log_path, f"actor_init:steps={self.steps}")
 
-    def pull(self, arm: int, reward: float) -> dict:
+    def __call__(self, arm: int) -> float:
+        return self.score(arm)
+
+    def pull(self, arm: int, reward: float) -> BanditPullResult:
         self.counts[arm] += 1
         self.rewards[arm] += float(reward)
         self.steps += 1

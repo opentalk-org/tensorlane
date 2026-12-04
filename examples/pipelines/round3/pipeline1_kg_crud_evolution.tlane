@@ -16,9 +16,9 @@ let docs $= {
   tenant: str
   category: str
   body: str
-  score: any
-  tags: any
-  meta: any
+  score: float?
+  tags: json
+  meta: json
   extra_note: str
   norm $= normalize_doc(docs.id, docs.body, docs.meta)
   fingerprint $= compute_fingerprint(docs.id, docs.norm, docs.score, docs.tags)

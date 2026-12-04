@@ -7,6 +7,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -17,13 +18,39 @@ class InsufficientMarginError(Exception):
     pass
 
 
+class OrderBookSnapshot(TypedDict):
+    seq: int
+    cash: int
+    open: int
+
+
+class AuditResult(TypedDict):
+    seq: int
+    audited: bool
+    cash: int
+
+
+class Quote(TypedDict):
+    bid: int
+    ask: int
+
+
+class RiskStateView(TypedDict):
+    balances: dict[str, int]
+    seq: int
+    pid: int
+
+
 class OrderBookActor:
     def __init__(self, initial_cash: int = 1_000_000):
         self.cash = initial_cash
         self.orders: dict[str, tuple[str, int, int]] = {}
         self.seq = 0
 
-    def submit_order(self, order_id: str, side: str, qty: int, price: int) -> dict:
+    def __call__(self) -> OrderBookSnapshot:
+        return self.snapshot()
+
+    def submit_order(self, order_id: str, side: str, qty: int, price: int) -> OrderBookSnapshot:
         self.seq += 1
         cost = qty * price
         if side == "BUY" and cost > self.cash:
@@ -37,7 +64,7 @@ class OrderBookActor:
         self.orders[order_id] = (side, qty, price)
         return {"seq": self.seq, "cash": self.cash, "open": len(self.orders)}
 
-    def cancel_order(self, order_id: str) -> dict:
+    def cancel_order(self, order_id: str) -> OrderBookSnapshot:
         self.seq += 1
         if order_id not in self.orders:
             raise KeyError(f"unknown order {order_id}")
@@ -48,15 +75,15 @@ class OrderBookActor:
             self.cash -= qty * price
         return {"seq": self.seq, "cash": self.cash, "open": len(self.orders)}
 
-    def snapshot(self) -> dict:
+    def snapshot(self) -> OrderBookSnapshot:
         return {"seq": self.seq, "cash": self.cash, "open": len(self.orders)}
 
-    def slow_audit(self, delay_s: float) -> dict:
+    def slow_audit(self, delay_s: float) -> AuditResult:
         time.sleep(delay_s)
         self.seq += 1
         return {"seq": self.seq, "audited": True, "cash": self.cash}
 
-    def quote_or_err(self, idx: int):
+    def quote_or_err(self, idx: int) -> Quote | int:
         if idx % 2 == 0:
             return {"bid": 100 + idx, "ask": 101 + idx}
         return -idx
@@ -77,6 +104,9 @@ class ResumableRiskActor:
             self.balances = {}
             self.seq = 0
 
+    def __call__(self) -> RiskStateView:
+        return self.get_state()
+
     def record_fill(self, account: str, delta: int) -> int:
         self.seq += 1
         self.balances[account] = self.balances.get(account, 0) + delta
@@ -85,7 +115,7 @@ class ResumableRiskActor:
     def checkpoint(self) -> RiskState:
         return RiskState(balances=dict(self.balances), seq=self.seq)
 
-    def get_state(self) -> dict:
+    def get_state(self) -> RiskStateView:
         return {"balances": dict(self.balances), "seq": self.seq, "pid": os.getpid()}
 
     def crash_now(self, code: int = 9) -> int:

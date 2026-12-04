@@ -8,6 +8,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -16,6 +17,31 @@ TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
 
 @dataclass
 class PositionCheckpoint:
+    account: str
+    net_qty: int
+    net_cash_cents: int
+    orders_seen: int
+
+
+class FillLeg(TypedDict):
+    id: str
+    order_id: str
+    account: str
+    leg: str
+    qty_delta: int
+    cash_delta: int
+
+
+class OrderRow(TypedDict):
+    id: str
+    account: str
+    side: str
+    qty: int
+    price_cents: int
+
+
+class PositionUpdate(TypedDict):
+    id: str
     account: str
     net_qty: int
     net_cash_cents: int
@@ -36,7 +62,7 @@ def expand_fills(
     qty: int,
     price_cents: int,
     fee_cents: int,
-):
+) -> Iterator[FillLeg]:
     notional = qty * price_cents
     cash_delta = -(notional + fee_cents) if side == "BUY" else (notional - fee_cents)
     qty_delta = qty if side == "BUY" else -qty
@@ -45,9 +71,9 @@ def expand_fills(
 
 
 def _track_positions(
-    orders: Iterator[dict],
+    orders: Iterator[OrderRow],
     state: PositionCheckpoint | None = None,
-):
+) -> Iterator[PositionUpdate | PositionCheckpoint]:
     net_qty = state.net_qty if state is not None else 0
     net_cash = state.net_cash_cents if state is not None else 0
     seen = state.orders_seen if state is not None else 0

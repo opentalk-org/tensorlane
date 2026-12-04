@@ -22,13 +22,48 @@ import random
 import tempfile
 import time
 from collections.abc import Iterator
-from typing import Any
+from typing import TypedDict
 
 from pathlib import Path
 
 import fieldgraph as fg
 
 TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+
+
+class WeatherContext(TypedDict):
+    rain_mm: float
+    temp_c: float
+    et0: float
+
+
+class SpectralIndices(TypedDict):
+    ndvi: float
+    ndwi: float
+    n_bytes: float
+
+
+class ParcelRow(TypedDict):
+    id: str
+    tile_id: str
+    region: str
+    crop_type: str
+    parcel_ndvi: float
+    parcel_moisture: float
+    parcel_flood: float
+    acreage: float
+
+
+class BasinInputRow(TypedDict):
+    parcel_yield_forecast: float
+    parcel_irrigation_plan: str
+
+
+class BasinReport(TypedDict):
+    total_parcels: int
+    total_yield_tons: float
+    drainage_count: int
+    irrigate_count: int
 
 REGIONS = ["CentralValley", "MississippiDelta", "GreatPlains", "ColumbiaBasin", "ImperialValley"]
 CROPS = ["corn", "soybean", "wheat", "alfalfa", "rice", "almonds"]
@@ -41,7 +76,7 @@ def make_raster_payload(tile_idx: int, size_kb: int) -> bytes:
     return seed_block * repeats
 
 
-def make_tiles(n: int = 60, start: int = 0, seed: int = 77) -> list[dict[str, Any]]:
+def make_tiles(n: int = 60, start: int = 0, seed: int = 77) -> list[dict[str, object]]:
     rng = random.Random(seed + start)
     size_choices_kb = [8, 16, 32, 64, 128, 256, 512]
     rows = []
@@ -78,7 +113,7 @@ def make_tiles(n: int = 60, start: int = 0, seed: int = 77) -> list[dict[str, An
 
 async def fetch_weather_context(
     id: str, lat: float, lon: float, captured_day: int
-) -> dict[str, float]:
+) -> WeatherContext:
     """Async meteorological lookup with simulated 20-45ms API latency."""
     delay_ms = 20 + (sum(ord(c) for c in id) % 26)
     await asyncio.sleep(delay_ms / 1000.0)
@@ -88,9 +123,9 @@ async def fetch_weather_context(
     return {"rain_mm": rain_mm, "temp_c": temp_c, "et0": et0}
 
 
-def compute_ndvi_batch(raster: list[bytes]) -> list[dict[str, float]]:
+def compute_ndvi_batch(raster: list[bytes]) -> list[SpectralIndices]:
     """Variable-cost batched spectral index computation over raw raster bytes."""
-    results = []
+    results: list[SpectralIndices] = []
     for buf in raster:
         # Sample evenly across buffer to simulate NIR / RED / SWIR band extraction
         step = max(1, len(buf) // 512)
@@ -105,7 +140,7 @@ def compute_ndvi_batch(raster: list[bytes]) -> list[dict[str, float]]:
 
 
 def calibrate_reflectance(
-    id: str, spectral: dict[str, float], poison_mode: str, retry_dir: str
+    id: str, spectral: SpectralIndices, poison_mode: str, retry_dir: str
 ) -> float:
     """Radiometric calibration with deterministic transient retries and one permanent poison."""
     if poison_mode == "perm_cal_fail":
@@ -131,8 +166,8 @@ def cloud_adjusted_ndvi(cal_ndvi: float, cloud_pct: float) -> float:
 
 def compute_flood_mask_batch(
     id: list[str],
-    spectral: list[dict[str, float]],
-    weather: list[dict[str, float]],
+    spectral: list[SpectralIndices],
+    weather: list[WeatherContext],
     poison_mode: list[str],
 ) -> list[float]:
     """Batched flood-fraction estimator; throws MemoryError when a batch contains batch_oom."""
@@ -149,7 +184,7 @@ def compute_flood_mask_batch(
 
 
 def soil_moisture_index(
-    weather: dict[str, float], flood_frac: float, adj_ndvi: float
+    weather: WeatherContext, flood_frac: float, adj_ndvi: float
 ) -> float:
     rain = float(weather["rain_mm"])
     et0 = float(weather["et0"])
@@ -181,7 +216,7 @@ def segment_parcels(
     moisture: float,
     flood_frac: float,
     grade: str,
-) -> Iterator[dict[str, Any]]:
+) -> Iterator[ParcelRow]:
     """Segment each satellite tile into 2-4 agricultural field parcels."""
     n_parcels = 4 if grade in {"FLOODED", "CRITICAL"} else (3 if grade == "STRESSED" else 2)
     for k in range(n_parcels):
@@ -255,7 +290,7 @@ def spot_check_anomaly(parcel_ndvi: float, water_stress: float, yield_tons: floa
 
 # ── Stream reduction Value (op 15) ──────────────────────────────────────────────
 
-def basin_report(rows: Iterator[dict[str, Any]]) -> dict[str, Any]:
+def basin_report(rows: Iterator[BasinInputRow]) -> BasinReport:
     total_parcels = 0
     total_tons = 0.0
     drainage = 0

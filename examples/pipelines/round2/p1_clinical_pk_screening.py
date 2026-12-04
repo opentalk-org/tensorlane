@@ -8,10 +8,25 @@ import random
 import tempfile
 import time
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
 TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+
+
+class NormAssay(TypedDict):
+    conc_ug_l: float
+    dose_per_kg: float
+    valid_weight: bool
+
+
+class PkClearance(TypedDict):
+    ke: float
+    half_life_h: float
+    auc_est: float
+    clearance_l_h: float
+    imputed: bool
 
 
 def make_lab_rows(n: int = 60) -> list[dict]:
@@ -46,7 +61,7 @@ def make_lab_rows(n: int = 60) -> list[dict]:
     return rows
 
 
-def normalize_assay(dose_mg: float, weight_kg: float, serum_conc: float, units: str) -> dict:
+def normalize_assay(dose_mg: float, weight_kg: float, serum_conc: float, units: str) -> NormAssay:
     """Normalize assay units and compute weight-adjusted dose (simulated 3ms lab lookup)."""
     time.sleep(0.003)
     conc_ug_l = serum_conc * 1.0 if units in ("ug/L", "ng/mL") else serum_conc
@@ -62,8 +77,8 @@ def estimate_pk_clearance(
     patient_id: str,
     dose_mg: float,
     hours_post_dose: float,
-    norm: dict,
-) -> dict:
+    norm: NormAssay,
+) -> PkClearance:
     """Fixed PK clearance estimator with imputed fallback weight & censored LLOQ handling."""
     time.sleep(0.002)
     conc = max(0.05, norm["conc_ug_l"])  # LLOQ censoring at 0.05 ug/L
@@ -82,7 +97,7 @@ def estimate_pk_clearance(
     }
 
 
-def flag_toxicity_risk(arm: str, pk: dict) -> str:
+def flag_toxicity_risk(arm: str, pk: PkClearance) -> str:
     """Single-use exploratory toxicity flagger."""
     if pk["auc_est"] > 8000.0 or (arm == "cohort_500mg" and pk["half_life_h"] > 18.0):
         return "HIGH_RISK"

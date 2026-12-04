@@ -28,12 +28,83 @@ import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import numpy as np
 
 import fieldgraph as fg
 
 TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+
+
+class CloudMask(TypedDict):
+    cloud_frac: float
+    usable: bool
+
+
+class SpectralIndices(TypedDict):
+    ndvi_mean: float
+    ndvi_p10: float
+    nbr_mean: float
+    nbr_min: float
+    burn_peak: float
+    usable: bool
+    burn_grid: list[float]
+
+
+class ThermalAnomaly(TypedDict):
+    ndvi_mean: float
+    nbr_mean: float
+    burn_peak: float
+    thermal_idx: float
+    usable: bool
+    burn_grid: list[float]
+
+
+class ElevationInfo(TypedDict):
+    elev_m: float
+    slope_deg: float
+    steep: bool
+
+
+class RegionBaselineStats(TypedDict):
+    base_ndvi: float
+    base_thermal: float
+    n: int
+
+
+class RegionalBaseline(TypedDict):
+    total_scenes: int
+    per_region: dict[str, RegionBaselineStats]
+
+
+class AnomalyResult(TypedDict):
+    ndvi_drop: float
+    therm_excess: float
+    anomaly_score: float
+
+
+class HotspotPatch(TypedDict):
+    patch_id: str
+    scene_id: str
+    region: str
+    day: int
+    grid_cell: int
+    burn_val: float
+    fwi: float
+    anomaly_score: float
+
+
+class PatchSeverity(TypedDict):
+    severity: float
+    risk_level: str
+
+
+class RegionRiskSummary(TypedDict):
+    total_patches: int
+    extreme_patches: int
+    high_patches: int
+    mean_severity: float
 
 REGIONS = [f"REG_{i}" for i in range(8)]
 BIOMES = ["BOREAL_FOREST", "MEDITERRANEAN", "CROPLAND", "CHAPARRAL", "SAVANNA", "ALPINE", "TEMPERATE", "SEMI_ARID"]
@@ -144,7 +215,7 @@ class RadiometricCalibrator:
         return out
 
 
-def cloud_mask_batch(cal_blob: list[Path]) -> list[dict]:
+def cloud_mask_batch(cal_blob: list[Path]) -> list[CloudMask]:
     """Compute cloud cover fraction from calibrated blue/red reflectance."""
     out = []
     for blob in cal_blob:
@@ -155,7 +226,7 @@ def cloud_mask_batch(cal_blob: list[Path]) -> list[dict]:
     return out
 
 
-def spectral_indices_batch(cal_blob: list[Path], cloud: list[dict]) -> list[dict]:
+def spectral_indices_batch(cal_blob: list[Path], cloud: list[CloudMask]) -> list[SpectralIndices]:
     """Compute NDVI, NBR, and an 8x8 downsampled burn-severity numpy grid (overwritten in Phase 4)."""
     out = []
     for blob, cl in zip(cal_blob, cloud):
@@ -181,7 +252,7 @@ def spectral_indices_batch(cal_blob: list[Path], cloud: list[dict]) -> list[dict
     return out
 
 
-def thermal_anomaly_batch(spectral: list[dict], solar_zenith: list[float]) -> list[dict]:
+def thermal_anomaly_batch(spectral: list[SpectralIndices], solar_zenith: list[float]) -> list[ThermalAnomaly]:
     """Combine spectral burn peak with solar geometry to estimate surface thermal anomaly."""
     out = []
     for sp, zen in zip(spectral, solar_zenith):
@@ -200,7 +271,7 @@ def thermal_anomaly_batch(spectral: list[dict], solar_zenith: list[float]) -> li
     return out
 
 
-async def fetch_elevation(scene_id: str, region: str) -> dict:
+async def fetch_elevation(scene_id: str, region: str) -> ElevationInfo:
     """Async simulated DEM elevation & slope lookup."""
     await asyncio.sleep(0.003)
     h = sum(ord(c) for c in f"{scene_id}:{region}")
@@ -209,7 +280,7 @@ async def fetch_elevation(scene_id: str, region: str) -> dict:
     return {"elev_m": elev_m, "slope_deg": slope_deg, "steep": slope_deg >= 20.0}
 
 
-def regional_baseline_reduce(rows: Iterator[dict]) -> dict:
+def regional_baseline_reduce(rows: Iterator[dict[str, object]]) -> RegionalBaseline:
     """N->1 reduction returning regional baseline statistics as a Value."""
     sums: dict[str, list[float]] = {}
     counts: dict[str, int] = {}
@@ -238,10 +309,12 @@ def regional_baseline_reduce(rows: Iterator[dict]) -> dict:
 class AnomalyDetector:
     """Class op initialized with regional_baseline Value to score scene anomalies."""
 
-    def __init__(self, baseline: dict):
+    def __init__(self, baseline: RegionalBaseline):
         self.per_region = baseline["per_region"]
 
-    def __call__(self, region: list[str], analysis: list[dict], dem: list[dict]) -> list[dict]:
+    def __call__(
+        self, region: list[str], analysis: list[ThermalAnomaly], dem: list[ElevationInfo]
+    ) -> list[AnomalyResult]:
         out = []
         for reg, an, d in zip(region, analysis, dem):
             base = self.per_region.get(reg, {"base_ndvi": 0.3, "base_thermal": 1.0})
@@ -280,7 +353,7 @@ def extract_hotspot_patches(
     burn_grid: list[float],
     fwi: float,
     anomaly_score: float,
-) -> Iterator[dict]:
+) -> Iterator[HotspotPatch]:
     """1->N expansion extracting top hotspot grid cells per scene as individual patch rows."""
     grid = np.asarray(burn_grid, dtype=np.float32)
     # Pick top 4 cells above threshold (at least 2 per scene)
@@ -305,7 +378,7 @@ def extract_hotspot_patches(
         emitted += 1
 
 
-def patch_severity_batch(burn_val: list[float], fwi: list[float], anomaly_score: list[float]) -> list[dict]:
+def patch_severity_batch(burn_val: list[float], fwi: list[float], anomaly_score: list[float]) -> list[PatchSeverity]:
     """Score wildfire risk severity for each extracted hotspot patch."""
     out = []
     for bv, fw, an in zip(burn_val, fwi, anomaly_score):
@@ -335,11 +408,11 @@ class ChangeAlert:
 
 
 def temporal_change_tracker(
-    rows: Iterator[dict],
+    rows: Iterator[dict[str, object]],
     crash_marker: str,
     crash_region: str,
     state: RegionState | None = None,
-):
+) -> Iterator[ChangeAlert | RegionState]:
     """Stateful resumable by='region' stream op with periodic checkpointing & injected crash."""
     seen = state.seen if state else 0
     ema = state.ema_burn if state else 0.0
@@ -389,7 +462,7 @@ def temporal_change_tracker(
             )
 
 
-def region_risk_summary_reduce(rows: Iterator[dict]) -> dict:
+def region_risk_summary_reduce(rows: Iterator[dict[str, object]]) -> RegionRiskSummary:
     """N->1 reduction summarizing total wildfire hotspot patch risk."""
     total = 0
     extreme = 0

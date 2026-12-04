@@ -36,7 +36,7 @@ let samples $= {
     patient_code: str
     panel: str
     raw_reads_blob: bytes
-    seq_meta: dict
+    seq_meta: json
 
     qc $= decompress_qc(samples.raw_reads_blob, samples.seq_meta)
     trimmed_blob $= trim_adapters(samples.raw_reads_blob, samples.qc)

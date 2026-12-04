@@ -21,10 +21,76 @@ import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
 TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+
+
+class ParsedHgvs(TypedDict):
+    chrom_num: int
+    variant_type: str
+    length_delta: int
+    is_snv: bool
+    hgvs_key: str
+
+
+class QcMetrics(TypedDict):
+    vaf: float
+    qc_score: float
+    qc_pass: bool
+
+
+class ConsequenceScore(TypedDict):
+    impact_score: float
+    consequence_class: str
+
+
+class PathogenicityScore(TypedDict):
+    score: float
+    acmg_class: str
+    actionable: bool
+
+
+class ClinvarAnnotation(TypedDict):
+    clinvar_stars: int
+    clinvar_sig: str
+    reviewed: bool
+
+
+class ProteinDomain(TypedDict):
+    domain_id: str
+    ddg_kcal: float
+    in_active_site: bool
+
+
+class CohortRiskSummary(TypedDict):
+    total_candidates: int
+    mean_path_score: float
+    mean_gene_risk: float
+    top_pathway: str
+
+
+class DosingRec(TypedDict):
+    rec_id: str
+    variant_id: str
+    gene: str
+    pos: int
+    alt: str
+    hgvs_key: str
+    consequence_class: str
+    priority: float
+    evidence_stars: int
+
+
+class GeneBurden(TypedDict):
+    id: str
+    gene: str
+    rec_count: int
+    unique_variants: int
+    max_priority: float
+    mean_priority: float
 
 # ── Synthetic realistic genomics data generators ───────────────────────────────
 
@@ -152,7 +218,7 @@ def make_variants(start_idx: int, count: int, seed: int, inject_bad: bool = Fals
 # ── Pipeline Ops (15 ops total) ────────────────────────────────────────────────
 
 
-def parse_hgvs_batch(chrom: list[str], pos: list[int], ref: list[str], alt: list[str]) -> list[dict]:
+def parse_hgvs_batch(chrom: list[str], pos: list[int], ref: list[str], alt: list[str]) -> list[ParsedHgvs]:
     """Parse variant coordinates and classify SNV/INS/DEL."""
     out = []
     for c, p, r, a in zip(chrom, pos, ref, alt):
@@ -178,7 +244,7 @@ def parse_hgvs_batch(chrom: list[str], pos: list[int], ref: list[str], alt: list
     return out
 
 
-def qc_metrics_batch(depth: list[int], alt_reads: list[int], qual: list[float], mq: list[float]) -> list[dict]:
+def qc_metrics_batch(depth: list[int], alt_reads: list[int], qual: list[float], mq: list[float]) -> list[QcMetrics]:
     """Compute sequencing QC metrics; raises ValueError on corrupted non-positive depth."""
     out = []
     for d, ar, q, m in zip(depth, alt_reads, qual, mq):
@@ -223,7 +289,7 @@ class ConsequenceScorer:
             "nonsense": "LOF",
         }
 
-    def __call__(self, consequence_raw: list[str], is_snv: list[bool]) -> list[dict]:
+    def __call__(self, consequence_raw: list[str], is_snv: list[bool]) -> list[ConsequenceScore]:
         out = []
         for cons, snv in zip(consequence_raw, is_snv):
             w = self.weights.get(cons, 0.2)
@@ -254,7 +320,9 @@ class PathogenicityScorer:
     def __init__(self, version_bias: float = 0.0):
         self.version_bias = version_bias
 
-    def __call__(self, qc: list[dict], cons: list[dict], rarity: list[float]) -> list[dict]:
+    def __call__(
+        self, qc: list[QcMetrics], cons: list[ConsequenceScore], rarity: list[float]
+    ) -> list[PathogenicityScore]:
         out = []
         for q, c, r in zip(qc, cons, rarity):
             raw = 0.50 * c["impact_score"] + 0.35 * r + 0.15 * q["qc_score"] + self.version_bias
@@ -298,7 +366,7 @@ def drug_severity_batch(dose_factor: list[float], consequence_class: list[str]) 
     return out
 
 
-async def clinvar_enrich(variant_id: str, alt: str, hgvs_key: str, state_dir: str) -> dict:
+async def clinvar_enrich(variant_id: str, alt: str, hgvs_key: str, state_dir: str) -> ClinvarAnnotation:
     """Async external ClinVar annotation lookup with simulated latency & fault injection."""
     await asyncio.sleep(0.002)  # 2ms simulated remote API latency
     if alt == "POISON":
@@ -315,7 +383,7 @@ async def clinvar_enrich(variant_id: str, alt: str, hgvs_key: str, state_dir: st
     return {"clinvar_stars": stars, "clinvar_sig": sig, "reviewed": stars >= 2}
 
 
-def protein_domain_batch(pos: list[int], gene: list[str], score: list[float]) -> list[dict]:
+def protein_domain_batch(pos: list[int], gene: list[str], score: list[float]) -> list[ProteinDomain]:
     """Simulate Pfam structural domain overlap and folding ddG calculation."""
     out = []
     for p, g, s in zip(pos, gene, score):
@@ -333,7 +401,7 @@ def protein_domain_batch(pos: list[int], gene: list[str], score: list[float]) ->
     return out
 
 
-def cohort_risk_summary(rows: Iterator[dict]) -> dict:
+def cohort_risk_summary(rows: Iterator[dict[str, object]]) -> CohortRiskSummary:
     """N->1 stream reduction producing a cohort-level clinical summary Value."""
     total = 0
     sum_score = 0.0
@@ -363,7 +431,7 @@ def expand_dosing_recs(
     consequence_class: str,
     path_score: float,
     gene_risk: float,
-) -> Iterator[dict]:
+) -> Iterator[DosingRec]:
     """1->N expansion generating 1-3 candidate dosing recommendations per high-impact variant."""
     n_recs = 2 if gene_risk >= 0.55 else 1
     if path_score >= 0.85:
@@ -383,7 +451,7 @@ def expand_dosing_recs(
         }
 
 
-def gene_burden_stream(rows: Iterator[dict]) -> Iterator[dict]:
+def gene_burden_stream(rows: Iterator[DosingRec]) -> Iterator[GeneBurden]:
     """Partitioned by='gene' stream op computing per-gene dosing recommendation burden."""
     gene_name = None
     cnt = 0

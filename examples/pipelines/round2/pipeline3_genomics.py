@@ -19,12 +19,91 @@ import asyncio
 import tempfile
 import time
 from collections.abc import Iterable, Iterator
-
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
 TLANE_PATH = str(Path(__file__).with_suffix(".tlane"))
+
+
+class SampleQcMetrics(TypedDict):
+    qc_pass: bool
+    qc_grade: str
+    usable_depth: float
+
+
+class CalledVariant(TypedDict):
+    variant_id: str
+    sample_id: str
+    cohort: str
+    panel: str
+    gene: str
+    chrom: str
+    pos: int
+    ref: str
+    alt: str
+    vaf: float
+    qual: float
+
+
+class NormalizedAllele(TypedDict):
+    vtype: str
+    allele_len_delta: int
+    norm_pos: int
+
+
+class GeneLocus(TypedDict):
+    exon: int
+    coding: bool
+    domain: str
+    vtype: str
+
+
+class SiftPrediction(TypedDict):
+    sift: float
+    impl: str
+
+
+class TranscriptAnnotation(TypedDict):
+    tx_id: str
+    variant_id: str
+    sample_id: str
+    gene: str
+    chrom: str
+    pos: int
+    ref: str
+    alt: str
+    cadd_score: float
+    transcript: str
+    canonical: bool
+    effect: str
+
+
+class AcmgCriteria(TypedDict):
+    tags: list[str]
+    score_weight: int
+
+
+class ActionabilityAudit(TypedDict):
+    actionable: bool
+    review_queue: str
+    note_len: int
+
+
+class GeneBurdenRow(TypedDict):
+    id: str
+    gene: str
+    variant_count: int
+    high_cadd_count: int
+    max_cadd: float
+
+
+class CohortReleaseRow(TypedDict):
+    id: str
+    tier: str
+    transcript_count: int
+    share: float
 
 GENES = ["BRCA1", "BRCA2", "TP53", "MLH1", "MSH2", "MYBPC3", "LDLR", "PALB2"]
 BASES = ["A", "C", "G", "T"]
@@ -52,15 +131,15 @@ def make_samples(start_idx: int, count: int) -> list[dict]:
 # ── Op 1-2: Sample QC & 1->N Variant Calling ──────────────────────────────────
 
 
-def _qc_sample_metrics(mean_depth: float, q30_rate: float) -> dict:
+def _qc_sample_metrics(mean_depth: float, q30_rate: float) -> SampleQcMetrics:
     passed = mean_depth >= 80.0 and q30_rate >= 0.85
     grade = "A" if (mean_depth >= 120.0 and q30_rate >= 0.93) else ("B" if passed else "FAIL")
     return {"qc_pass": passed, "qc_grade": grade, "usable_depth": round(mean_depth * q30_rate, 2)}
 
 
 def _call_variants(
-    _id: str, cohort: str, panel: str, n_calls_seed: int, qc: dict
-) -> Iterator[dict]:
+    _id: str, cohort: str, panel: str, n_calls_seed: int, qc: SampleQcMetrics
+) -> Iterator[CalledVariant]:
     """1->N expansion: call 5-7 genomic variants per sequencing sample."""
     s_num = int(_id.split("-")[1])
     for k in range(n_calls_seed):
@@ -93,12 +172,12 @@ def _call_variants(
 # ── Op 3-8: Variant Normalization, Gene Mapping, Async AF, SIFT/PolyPhen, CADD ─
 
 
-def _normalize_allele(ref: str, alt: str, pos: int) -> dict:
+def _normalize_allele(ref: str, alt: str, pos: int) -> NormalizedAllele:
     vtype = "SNV" if (len(ref) == 1 and len(alt) == 1) else "INDEL"
     return {"vtype": vtype, "allele_len_delta": len(alt) - len(ref), "norm_pos": pos}
 
 
-def _map_gene_locus(gene: str, pos: int, norm: dict) -> dict:
+def _map_gene_locus(gene: str, pos: int, norm: NormalizedAllele) -> GeneLocus:
     exon = (pos // 10_000) % 16 + 1
     coding = (exon % 5) != 0
     domain = "catalytic" if (coding and exon <= 8) else ("regulatory" if coding else "intronic")
@@ -118,7 +197,7 @@ async def _lookup_pop_af(gene: str, pos: int, alt: str) -> float:
     return 0.085  # common benign
 
 
-def _predict_sift_v1(locus: list[dict], vaf: list[float]) -> list[dict]:
+def _predict_sift_v1(locus: list[GeneLocus], vaf: list[float]) -> list[SiftPrediction]:
     out = []
     for loc, f in zip(locus, vaf):
         if not loc["coding"]:
@@ -131,7 +210,7 @@ def _predict_sift_v1(locus: list[dict], vaf: list[float]) -> list[dict]:
     return out
 
 
-def _predict_sift_v2_refactored(locus: list[dict], vaf: list[float]) -> list[dict]:
+def _predict_sift_v2_refactored(locus: list[GeneLocus], vaf: list[float]) -> list[SiftPrediction]:
     """Refactored SIFT implementation (same math, different code hash + impl tag for keep= testing)."""
     results = []
     for loc, freq in zip(locus, vaf):
@@ -147,7 +226,7 @@ def _predict_sift_v2_refactored(locus: list[dict], vaf: list[float]) -> list[dic
     return results
 
 
-def _predict_polyphen_batch(locus: list[dict], pop_af: list[float]) -> list[float]:
+def _predict_polyphen_batch(locus: list[GeneLocus], pop_af: list[float]) -> list[float]:
     out = []
     for loc, af in zip(locus, pop_af):
         base = 0.92 if loc["domain"] == "catalytic" else (0.55 if loc["coding"] else 0.08)
@@ -159,7 +238,7 @@ def _predict_polyphen_batch(locus: list[dict], pop_af: list[float]) -> list[floa
     return out
 
 
-def _compute_cadd_score(pop_af: float, sift_res: dict, polyphen: float, locus: dict) -> float:
+def _compute_cadd_score(pop_af: float, sift_res: SiftPrediction, polyphen: float, locus: GeneLocus) -> float:
     rarity_pts = 14.0 if pop_af < 0.0005 else (9.5 if pop_af < 0.005 else (4.0 if pop_af < 0.02 else 1.0))
     sift_pts = (1.0 - float(sift_res["sift"])) * 10.0
     pp_pts = float(polyphen) * 11.0
@@ -171,8 +250,16 @@ def _compute_cadd_score(pop_af: float, sift_res: dict, polyphen: float, locus: d
 
 
 def _annotate_transcripts(
-    _id: str, sample_id: str, gene: str, chrom: str, pos: int, ref: str, alt: str, cadd_score: float, locus: dict
-) -> Iterator[dict]:
+    _id: str,
+    sample_id: str,
+    gene: str,
+    chrom: str,
+    pos: int,
+    ref: str,
+    alt: str,
+    cadd_score: float,
+    locus: GeneLocus,
+) -> Iterator[TranscriptAnnotation]:
     """1->N expansion: emit 2 transcripts for high-CADD variants, 1 otherwise."""
     n_tx = 2 if cadd_score >= 18.0 else 1
     for t_idx in range(n_tx):
@@ -197,7 +284,7 @@ def _annotate_transcripts(
         }
 
 
-def _assign_acmg_criteria(cadd_score: float, effect: str, canonical: bool) -> dict:
+def _assign_acmg_criteria(cadd_score: float, effect: str, canonical: bool) -> AcmgCriteria:
     tags = []
     if effect == "frameshift" and canonical:
         tags.append("PVS1")
@@ -210,7 +297,7 @@ def _assign_acmg_criteria(cadd_score: float, effect: str, canonical: bool) -> di
     return {"tags": tags, "score_weight": len(tags) * (2 if "PVS1" in tags else 1)}
 
 
-def _classify_clinical_tier(acmg: dict, cadd_score: float, canonical: bool) -> str:
+def _classify_clinical_tier(acmg: AcmgCriteria, cadd_score: float, canonical: bool) -> str:
     tags = set(acmg["tags"])
     if "PVS1" in tags or ("PP3_strong" in tags and canonical and cadd_score >= 28.0):
         return "Pathogenic"
@@ -231,18 +318,20 @@ def _format_hgvs_buggy(gene: str, transcript: str, pos: int, ref: str, alt: str,
     return _format_hgvs_ok(gene, transcript, pos, ref, alt, tier)
 
 
-def _audit_actionability_fast(gene: str, tier: str, hgvs: str) -> dict:
+def _audit_actionability_fast(gene: str, tier: str, hgvs: str) -> ActionabilityAudit:
     actionable = tier in ("Pathogenic", "Likely_Pathogenic") and gene in ("BRCA1", "BRCA2", "TP53", "MLH1", "MSH2")
     return {"actionable": actionable, "review_queue": "urgent" if actionable else "routine", "note_len": len(hgvs)}
 
 
-def _audit_actionability_slow_wait(gene: str, tier: str, hgvs: str) -> dict:
+def _audit_actionability_slow_wait(gene: str, tier: str, hgvs: str) -> ActionabilityAudit:
     """Small per-row latency (~2ms) so a 500-row run takes ~0.5-1s, letting job.wait(timeout=0.1) return early."""
     time.sleep(0.002)
     return _audit_actionability_fast(gene, tier, hgvs)
 
 
-def _audit_actionability_timeout_batch(gene: list[str], tier: list[str], hgvs: list[str]) -> list[dict]:
+def _audit_actionability_timeout_batch(
+    gene: list[str], tier: list[str], hgvs: list[str]
+) -> list[ActionabilityAudit]:
     """Batch(max_items=1) with timeout=0.40s (> worker respawn latency): times out strictly on TP53 Pathogenic."""
     out = []
     for g, tr, h in zip(gene, tier, hgvs):
@@ -255,7 +344,7 @@ def _audit_actionability_timeout_batch(gene: list[str], tier: list[str], hgvs: l
 # ── Op 14-15: by='gene' Stream Burden & Cohort Clinical Release Stream ────────
 
 
-def _gene_burden_stream(rows: Iterable[dict]) -> Iterator[dict]:
+def _gene_burden_stream(rows: Iterable[dict[str, object]]) -> Iterator[GeneBurdenRow]:
     by_g: dict[str, list[dict]] = {}
     for r in rows:
         by_g.setdefault(r["gene"], []).append(r)
@@ -271,7 +360,7 @@ def _gene_burden_stream(rows: Iterable[dict]) -> Iterator[dict]:
         }
 
 
-def _cohort_release_stream(rows: Iterable[dict]) -> Iterator[dict]:
+def _cohort_release_stream(rows: Iterable[dict[str, object]]) -> Iterator[CohortReleaseRow]:
     tiers: dict[str, int] = {}
     total = 0
     for r in rows:

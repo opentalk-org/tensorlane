@@ -32,6 +32,7 @@ import resource
 import tempfile
 import time
 from collections.abc import Iterator
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -159,7 +160,68 @@ def f16_cookie_age_score(days: list[int]) -> list[float]:
 def f17_session_velocity(clicks: list[int]) -> list[float]:
     return [round(min(c * 0.4, 40.0), 2) for c in clicks]
 
-def f18_device_embed_vec(uas: list[str], clicks: list[int], days: list[int]) -> list[dict]:
+class DeviceEmbedVec(TypedDict):
+    ua: str
+    emb: list[float]
+    norm: float
+
+
+class PayHistoryProfile(TypedDict):
+    method: str
+    avg: float
+    max: int
+    deltas: list[float]
+    curve: list[float]
+
+
+class DevicePack(TypedDict):
+    score: float
+    ua: str
+    emb: list[float]
+
+
+class FullFeaturePack(TypedDict):
+    ua: str
+    s_a: float
+    s_c: float
+    s_g: float
+    emb: list[float]
+
+
+class AuditReasonV1(TypedDict):
+    version: str
+    decision: str
+    ens: float
+    pol: float
+    ua: str
+    top_emb: list[float]
+
+
+class AuditReasonV2(TypedDict):
+    version: str
+    decision: str
+    ens: float
+    pol: float
+    margin: float
+    ua: str
+    top_emb: list[float]
+
+
+class PortfolioValue(TypedDict):
+    rows: int
+    counts: dict[str, int]
+    mean_ens: float
+
+
+class HighRiskAlert(TypedDict):
+    id: str
+    order_id: str
+    merchant: str
+    decision: str
+    score: float
+
+
+def f18_device_embed_vec(uas: list[str], clicks: list[int], days: list[int]) -> list[DeviceEmbedVec]:
     # ~3.0 KiB feature dict per row
     out = []
     for u, c, d in zip(uas, clicks, days):
@@ -185,7 +247,7 @@ def f22_email_domain_risk(doms: list[str]) -> list[float]:
 def f23_promo_abuse_sig(uses: list[int]) -> list[float]:
     return [float(u * u) * 1.5 for u in uses]
 
-def f24_pay_history_profile(hists: list[list[int]], pm: list[str]) -> list[dict]:
+def f24_pay_history_profile(hists: list[list[int]], pm: list[str]) -> list[PayHistoryProfile]:
     # ~2.4 KiB historical profile dict per row
     out = []
     for h, m in zip(hists, pm):
@@ -274,7 +336,7 @@ def m22_ua_vel(ua: list[float], vl: list[float]) -> list[float]:
 def m23_dev_composite(m17: list[float], m18: list[float], m20: list[float]) -> list[float]:
     return [round(0.4 * a + 0.4 * b + 0.2 * c, 3) for a, b, c in zip(m17, m18, m20)]
 
-def m24_device_pack(em: list[dict], m23: list[float]) -> list[dict]:
+def m24_device_pack(em: list[DeviceEmbedVec], m23: list[float]) -> list[DevicePack]:
     # ~3.2 KiB packed device payload
     return [{"score": s, "ua": e["ua"], "emb": e["emb"]} for e, s in zip(em, m23)]
 
@@ -288,10 +350,10 @@ def m26_acct_email(ad: list[float], em: list[float]) -> list[float]:
 def m27_promo_acct(pr: list[float], ad: list[float]) -> list[float]:
     return [round(p * 0.5 + a * 0.6, 3) for p, a in zip(pr, ad)]
 
-def m28_hist_avg_sig(hp: list[dict]) -> list[float]:
+def m28_hist_avg_sig(hp: list[PayHistoryProfile]) -> list[float]:
     return [round(min(h["avg"] / 100.0, 40.0), 3) for h in hp]
 
-def m29_hist_spike(hp: list[dict]) -> list[float]:
+def m29_hist_spike(hp: list[PayHistoryProfile]) -> list[float]:
     return [round(h["max"] / max(h["avg"], 1.0) * 5.0, 3) for h in hp]
 
 def m30_crypto_avs(hp: list[dict], ac: list[float]) -> list[float]:
@@ -375,8 +437,8 @@ def x23_quad_g(x14: list[float], x15: list[float], x16: list[float]) -> list[flo
     return [round((a + b + c) / 3.0, 3) for a, b, c in zip(x14, x15, x16)]
 
 def x24_full_feature_pack(
-    dp: list[dict], x17: list[float], x19: list[float], x23: list[float]
-) -> list[dict]:
+    dp: list[DevicePack], x17: list[float], x19: list[float], x23: list[float]
+) -> list[FullFeaturePack]:
     # ~3.6 KiB combined feature pack per row
     return [
         {"ua": d["ua"], "s_a": a, "s_c": c, "s_g": g, "emb": d["emb"]}
@@ -466,8 +528,8 @@ def l03_final_decision(ens: list[float], pol: list[float]) -> list[str]:
     return out
 
 def l04_audit_reason_v1(
-    ens: list[float], pol: list[float], dec: list[str], pk: list[dict]
-) -> list[dict]:
+    ens: list[float], pol: list[float], dec: list[str], pk: list[FullFeaturePack]
+) -> list[AuditReasonV1]:
     # ~2.6 KiB audit blob per row (leaf overwrite target)
     return [
         {
@@ -482,8 +544,8 @@ def l04_audit_reason_v1(
     ]
 
 def l04_audit_reason_v2(
-    ens: list[float], pol: list[float], dec: list[str], pk: list[dict]
-) -> list[dict]:
+    ens: list[float], pol: list[float], dec: list[str], pk: list[FullFeaturePack]
+) -> list[AuditReasonV2]:
     # Leaf overwrite v2: adds risk margin and delta
     return [
         {
@@ -498,7 +560,7 @@ def l04_audit_reason_v2(
         for e, p, d, k in zip(ens, pol, dec, pk)
     ]
 
-def l05_portfolio_value(rows: Iterator[dict]) -> dict:
+def l05_portfolio_value(rows: Iterator[dict]) -> PortfolioValue:
     counts = {"approve": 0, "review": 0, "block": 0}
     n = 0
     tot = 0.0
@@ -511,7 +573,7 @@ def l05_portfolio_value(rows: Iterator[dict]) -> dict:
         tot += r["l01"] or 0.0
     return {"rows": n, "counts": counts, "mean_ens": round(tot / max(n, 1), 3)}
 
-def l06_high_risk_alerts(oid: str, merchant: str, dec: str, ens: float) -> Iterator[dict]:
+def l06_high_risk_alerts(oid: str, merchant: str, dec: str, ens: float) -> Iterator[HighRiskAlert]:
     if dec in ("block", "review"):
         yield {"id": f"al_{oid}", "order_id": oid, "merchant": merchant, "decision": dec, "score": ens}
 
