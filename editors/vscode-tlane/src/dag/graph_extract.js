@@ -219,36 +219,44 @@ function extractPipelineGraph(parsed, rawText, planState) {
     const line = item.nameRange ? item.nameRange.start.line : 0;
     const col = item.nameRange ? item.nameRange.start.character : 0;
 
-    const allCols = (item.columns || []).map((c) => ({
-      name: c.name,
-      kind: c.kind || "column",
-      tier: c.tier || null,
-      typeStr: c.typeStr || null,
-      line: c.nameRange ? c.nameRange.start.line : line,
-      col: c.nameRange ? c.nameRange.start.character : col,
-    }));
-    const schemaCols = allCols.filter((c) => c.kind === "field");
-    const computedCols = allCols.filter((c) => c.kind !== "field");
-    const hasOpExpansion = item.kind === "table" && computedCols.length > 0;
-    const tblGroupId = hasOpExpansion ? `table:${item.name}` : groupId;
-    const tblGroupLabel = hasOpExpansion ? item.name : groupLabel;
-    const tblGroupKind = hasOpExpansion ? "table" : groupKind;
-    if (hasOpExpansion) {
-      groupMetaById.set(tblGroupId, {
-        id: tblGroupId,
-        kind: "table",
-        tableId: item.name,
-        label: item.name,
-        tier: item.tier || "=",
-        status: planInfo.status,
-        statusReason: planInfo.reason,
-        colCount: allCols.length,
-        schemaColCount: schemaCols.length,
-        opCount: computedCols.length,
-        line,
-        col,
-      });
-    }
+    const rawLines = rawText.split(/\r?\n/);
+    const allCols = (item.columns || []).map((c) => {
+      const colLine = c.nameRange ? c.nameRange.start.line : line;
+      const colChar = c.nameRange ? c.nameRange.start.character : col;
+      const isComputed = c.kind !== "field";
+      let opName = null;
+      let colStatus = null;
+      if (isComputed) {
+        let exprText = "";
+        let pDepth = 0;
+        for (let ln = colLine; ln < Math.min(rawLines.length, colLine + 10); ln++) {
+          const l = rawLines[ln];
+          exprText += (exprText ? " " : "") + l;
+          for (const ch of l) {
+            if (ch === "(") pDepth++;
+            else if (ch === ")") pDepth = Math.max(0, pDepth - 1);
+          }
+          if (pDepth === 0 && ln >= colLine && l.includes("=")) break;
+        }
+        const rhs = exprText.includes("=") ? exprText.slice(exprText.indexOf("=") + 1) : exprText;
+        const opMatch = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(rhs);
+        if (opMatch && !TLANE_NON_OP_CALLS.has(opMatch[1])) {
+          opName = opMatch[1];
+        }
+        colStatus = classifyNodeStatus(`${item.name}.${c.name}`, [], planState).status;
+      }
+      return {
+        name: c.name,
+        kind: c.kind || "column",
+        isComputed,
+        opName,
+        tier: c.tier || (isComputed ? item.tier || "=" : null),
+        typeStr: c.typeStr || null,
+        status: colStatus,
+        line: colLine,
+        col: colChar,
+      };
+    });
 
     nodes.push({
       id: item.name,
@@ -256,15 +264,15 @@ function extractPipelineGraph(parsed, rawText, planState) {
       kind: item.kind || "value",
       tier: item.tier || "=",
       tierLabel: item.tierLabel || item.tier || "",
-      isEditableRoot: Boolean(item.isEditableRoot || (hasOpExpansion && !item.hasFrom)),
+      isEditableRoot: Boolean(item.isEditableRoot),
       isStreamSplit: Boolean(item.isStreamSplit),
-      ops: hasOpExpansion ? [] : ops,
-      columns: hasOpExpansion ? schemaCols : allCols,
+      ops,
+      columns: allCols,
       line,
       col,
-      groupId: tblGroupId,
-      groupLabel: tblGroupLabel,
-      groupKind: tblGroupKind,
+      groupId,
+      groupLabel,
+      groupKind,
       status: planInfo.status,
       statusReason: planInfo.reason,
       statusCounts: planInfo.counts,
@@ -277,90 +285,6 @@ function extractPipelineGraph(parsed, rawText, planState) {
       if (!edgeSet.has(ek)) {
         edgeSet.add(ek);
         edges.push({ from: dep, to: item.name, depKind, isBackEdge: false });
-      }
-    }
-
-    // Expand every computed column inside this table into its own first-class ComfyUI Op node!
-    if (hasOpExpansion) {
-      const computedNames = new Set(computedCols.map((c) => c.name));
-      const schemaNames = new Set(schemaCols.map((c) => c.name));
-      const rawLines = rawText.split(/\r?\n/);
-
-      for (const cc of computedCols) {
-        const opNodeId = `${item.name}.${cc.name}`;
-        // Grab the column's assignment expression (up to balanced parens)
-        let exprText = "";
-        let pDepth = 0;
-        for (let ln = cc.line; ln < Math.min(rawLines.length, cc.line + 12); ln++) {
-          const l = rawLines[ln];
-          exprText += (exprText ? " " : "") + l;
-          for (const ch of l) {
-            if (ch === "(") pDepth++;
-            else if (ch === ")") pDepth = Math.max(0, pDepth - 1);
-          }
-          if (pDepth === 0 && ln >= cc.line && l.includes("=")) break;
-        }
-        const rhs = exprText.includes("=") ? exprText.slice(exprText.indexOf("=") + 1) : exprText;
-        const opMatch = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(rhs);
-        const opName = opMatch && !TLANE_NON_OP_CALLS.has(opMatch[1]) ? opMatch[1] : cc.name;
-        const ccPlan = classifyNodeStatus(opNodeId, [], planState);
-
-        nodes.push({
-          id: opNodeId,
-          name: opName,
-          parentTable: item.name,
-          outputCol: cc.name,
-          kind: "op",
-          tier: cc.tier || item.tier || "=",
-          tierLabel: cc.tier || item.tier || "",
-          isEditableRoot: false,
-          isStreamSplit: false,
-          ops: [opName],
-          columns: [{ name: cc.name, kind: "column", tier: cc.tier, typeStr: cc.typeStr }],
-          line: cc.line,
-          col: cc.col,
-          groupId: tblGroupId,
-          groupLabel: tblGroupLabel,
-          groupKind: tblGroupKind,
-          status: ccPlan.status,
-          statusReason: ccPlan.reason,
-          statusCounts: ccPlan.counts,
-          inDegree: 0,
-          outDegree: 0,
-        });
-
-        // Wire exact column-to-column edges: `readings.<col>` -> this op node
-        const colRefRe = new RegExp(`\\b${item.name}\\.([A-Za-z_][A-Za-z0-9_]*)\\b`, "g");
-        let cm;
-        let wiredAny = false;
-        while ((cm = colRefRe.exec(rhs)) !== null) {
-          const refCol = cm[1];
-          if (refCol === cc.name) continue;
-          if (computedNames.has(refCol)) {
-            const fromId = `${item.name}.${refCol}`;
-            const ek = `${fromId}->${opNodeId}`;
-            if (!edgeSet.has(ek)) {
-              edgeSet.add(ek);
-              edges.push({ from: fromId, to: opNodeId, fromPort: refCol, depKind: "col", isBackEdge: false });
-              wiredAny = true;
-            }
-          } else if (schemaNames.has(refCol) || !computedNames.has(refCol)) {
-            const ek = `${item.name}:${refCol}->${opNodeId}`;
-            if (!edgeSet.has(ek)) {
-              edgeSet.add(ek);
-              edges.push({ from: item.name, to: opNodeId, fromPort: refCol, depKind: "col", isBackEdge: false });
-              wiredAny = true;
-            }
-          }
-        }
-        // Fallback edge from parent table if op takes no explicit `table.col` args
-        if (!wiredAny) {
-          const ek = `${item.name}->${opNodeId}`;
-          if (!edgeSet.has(ek)) {
-            edgeSet.add(ek);
-            edges.push({ from: item.name, to: opNodeId, depKind: "from", isBackEdge: false });
-          }
-        }
       }
     }
   }

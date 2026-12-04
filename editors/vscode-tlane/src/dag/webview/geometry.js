@@ -95,19 +95,25 @@ function computeNodeSocketsAndSize(n) {
       y: 0,
     });
   }
+  const hasComputedCols = visibleCols.some((c) => c.isComputed);
   for (const c of visibleCols) {
     outputs.push({
       key: c.name,
       label: c.name,
       typeStr: shortTypeLabel(c.typeStr),
-      color: socketColorForType(c.typeStr),
+      isComputed: Boolean(c.isComputed),
+      opName: c.opName || null,
+      tier: c.tier || null,
+      status: c.status || null,
+      color: c.isComputed ? KIND_HEADERS.op.accent : socketColorForType(c.typeStr),
       isPrimary: false,
       x: 0,
       y: 0,
     });
   }
 
-  n.w = n.w || DEFAULT_NODE_W;
+  n.w = hasComputedCols ? 364 : DEFAULT_NODE_W;
+  n._hasComputedCols = hasComputedCols;
   n._inputs = inputs;
   n._outputs = outputs;
   n._hasMore = hasMore;
@@ -127,7 +133,7 @@ function computeNodeSocketsAndSize(n) {
     }
     n._moreRect = null;
   } else {
-    const hasOps = n.kind !== "op" && n.ops && n.ops.length > 0;
+    const hasOps = n.kind !== "op" && !n._hasComputedCols && n.ops && n.ops.length > 0;
     const opH = hasOps ? OP_BAR_H : 0;
     const rows = Math.max(1, inputs.length, outputs.length);
     const moreH = hasMore ? MORE_FOOTER_H : 0;
@@ -177,7 +183,7 @@ function sortInputsBySourceY() {
   for (const n of nodes) {
     if (!n._inputs || n._inputs.length <= 1 || collapsedNodes.has(n.id)) continue;
     n._inputs.sort((a, b) => getSourceEndpointY(a.edge) - getSourceEndpointY(b.edge));
-    const hasOps = n.kind !== "op" && n.ops && n.ops.length > 0;
+    const hasOps = n.kind !== "op" && !n._hasComputedCols && n.ops && n.ops.length > 0;
     const opH = hasOps ? OP_BAR_H : 0;
     const bodyStartY = n.y + HEADER_H + opH + PAD_TOP;
     for (let i = 0; i < n._inputs.length; i++) {

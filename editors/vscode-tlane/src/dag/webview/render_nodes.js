@@ -136,8 +136,8 @@ function drawNode(n, lineage) {
     ctx.lineWidth = 1;
     ctx.stroke();
 
-    // Inline op badge row for non-op nodes that call Python ops
-    if (n.kind !== "op" && n.ops && n.ops.length > 0) {
+    // Inline op badge row for nodes whose ops aren't already listed per-column
+    if (n.kind !== "op" && !n._hasComputedCols && n.ops && n.ops.length > 0) {
       ctx.fillStyle = PALETTE.opBarBg;
       ctx.fillRect(n.x + 1, curY + 1, n.w - 2, OP_BAR_H - 1);
 
@@ -187,6 +187,31 @@ function drawNode(n, lineage) {
         ctx.font = "600 10.5px " + FONT_SANS;
         ctx.fillStyle = out.color;
         ctx.fillText(out.label, n.x + n.w - 11, out.y + 0.5);
+      } else if (out.isComputed) {
+        let rightOffset = 11;
+        // Per-column persistence sigil ($= / *= / ~= / =)
+        if (out.tier) {
+          const cpm = persistenceMeta(out.tier);
+          ctx.font = "700 9.5px " + FONT_MONO;
+          ctx.fillStyle = cpm.fg;
+          ctx.fillText(cpm.sigil, n.x + n.w - rightOffset, out.y + 0.5);
+          rightOffset += ctx.measureText(cpm.sigil).width + 7;
+        }
+        // Op name (`ƒ op_name`)
+        if (out.opName) {
+          const opTxt = "ƒ " + out.opName;
+          ctx.font = "500 10px " + FONT_MONO;
+          const maxOpW = Math.max(48, rightMaxW * 0.52);
+          const clippedOp = truncateText(ctx, opTxt, maxOpW);
+          ctx.fillStyle = "#a5b4fc";
+          ctx.fillText(clippedOp, n.x + n.w - rightOffset, out.y + 0.5);
+          rightOffset += ctx.measureText(clippedOp).width + 8;
+        }
+        // Column name
+        ctx.font = "600 11px " + FONT_MONO;
+        ctx.fillStyle = PALETTE.fg;
+        const maxColW = Math.max(28, rightMaxW - (rightOffset - 11));
+        ctx.fillText(truncateText(ctx, out.label, maxColW), n.x + n.w - rightOffset, out.y + 0.5);
       } else {
         let typeW = 0;
         if (out.typeStr) {

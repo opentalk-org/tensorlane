@@ -12,7 +12,8 @@ const MARGIN_Y = 64;
 
 function estimateNodeHeight(n) {
   const HEADER_H = 30;
-  const OP_BAR_H = n.kind !== "op" && n.ops && n.ops.length > 0 ? 24 : 0;
+  const hasComputed = (n.columns || []).some((c) => c.isComputed);
+  const OP_BAR_H = n.kind !== "op" && !hasComputed && n.ops && n.ops.length > 0 ? 24 : 0;
   const SOCKET_ROW_H = 20;
   const PAD_TOP = 8;
   const PAD_BOT = 10;
@@ -226,7 +227,8 @@ function layoutDag(nodes, edges, groupMetaById) {
   }
 
   for (const n of nodes) {
-    n.w = NODE_W;
+    const hasComputed = (n.columns || []).some((c) => c.isComputed);
+    n.w = hasComputed ? 364 : NODE_W;
     n.h = estimateNodeHeight(n);
   }
 
