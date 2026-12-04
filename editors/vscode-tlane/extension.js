@@ -3238,7 +3238,11 @@ async function openTablePreviewPanel(payload) {
         (err, stdout, stderr) => {
           const elapsedMs = Date.now() - startMs;
           if (err) {
-            const detail = (stderr || stdout || err.message || "fg sql failed").trim().split("\n")[0];
+            const lines = (stderr || stdout || err.message || "fg sql failed")
+              .split("\n")
+              .map((l) => l.trim())
+              .filter((l) => l && !/^(INFO|DEBUG|TRACE)\b/.test(l));
+            const detail = lines[0] || err.message || "fg sql failed";
             panel.webview.postMessage({
               type: "error",
               message: `${detail} — click ⚡ for a 5-row scratch dry-run.`,
@@ -3274,7 +3278,11 @@ async function openTablePreviewPanel(payload) {
         (err, stdout, stderr) => {
           const elapsedMs = Date.now() - startMs;
           if (err) {
-            const detail = (stderr || stdout || err.message || "fg preview failed").trim().split("\n")[0];
+            const lines = (stderr || stdout || err.message || "fg preview failed")
+              .split("\n")
+              .map((l) => l.trim())
+              .filter((l) => l && !/^(INFO|DEBUG|TRACE)\b/.test(l));
+            const detail = lines[0] || err.message || "fg preview failed";
             panel.webview.postMessage({ type: "error", message: detail });
             return;
           }
