@@ -11,6 +11,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 fg-model = { path = "crates/fg-model" }
 fg-logic = { path = "crates/fg-logic" }
+fg-lane = { path = "crates/fg-lane" }
 fg-link = { path = "crates/fg-link" }
 fg-store = { path = "crates/fg-store" }
 fg-coordinator = { path = "crates/fg-coordinator" }

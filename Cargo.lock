@@ -1949,6 +1949,7 @@ dependencies = [
  "clap",
  "fg-coordinator",
  "fg-embed",
+ "fg-lane",
  "fg-link",
  "fg-logic",
  "fg-model",
@@ -2046,9 +2047,11 @@ version = "0.5.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
+ "arrow-json",
  "arrow-schema",
  "arrow-select",
  "fg-coordinator",
+ "fg-lane",
  "fg-link",
  "fg-logic",
  "fg-model",
@@ -2058,8 +2061,24 @@ dependencies = [
  "futures",
  "object_store 0.14.2",
  "reqwest 0.13.5",
+ "serde",
+ "serde_json",
  "sqlx",
+ "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "fg-lane"
+version = "0.5.0"
+dependencies = [
+ "blake3",
+ "fg-logic",
+ "fg-model",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]
@@ -2141,9 +2160,11 @@ name = "fg-py"
 version = "0.5.0"
 dependencies = [
  "arrow-array",
+ "arrow-json",
  "arrow-pyarrow",
  "arrow-schema",
  "fg-embed",
+ "fg-lane",
  "fg-link",
  "fg-logic",
  "fg-model",

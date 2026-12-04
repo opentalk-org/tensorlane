@@ -1,4 +1,4 @@
-"""Fieldgraph: ordered, versioned tables; Python and SQL ops; a per-cell cache. API: __init__.pyi."""
+"""Fieldgraph: slim Thin Client SDK and Worker Runtime. API: docs/api/fieldgraph.pyi."""
 
 import os as _os
 
@@ -8,27 +8,28 @@ _os.environ.setdefault("JE_ARROW_MALLOC_CONF", "background_thread:false")
 _os.environ.setdefault("OPENBLAS_THREAD_TIMEOUT", "4")
 
 from fieldgraph.actors import Actor, Future
-from fieldgraph.bind import Batch, Column, Op, Table, Value, op, secret
-from fieldgraph.handles import Job, Result
-from fieldgraph.ir import graph
-from fieldgraph.project import PermissionDenied, Project, RecipeConflict, VersionGone, project
+from fieldgraph.project import (
+    Job,
+    PermissionDenied,
+    Project,
+    RecipeConflict,
+    Result,
+    TableExistsError,
+    TableHandle,
+    VersionGone,
+    project,
+)
 
 __all__ = [
     "Actor",
-    "Batch",
-    "Column",
     "Future",
     "Job",
-    "Op",
     "PermissionDenied",
     "Project",
     "RecipeConflict",
     "Result",
-    "Table",
-    "Value",
+    "TableExistsError",
+    "TableHandle",
     "VersionGone",
-    "graph",
-    "op",
     "project",
-    "secret",
 ]

@@ -15,7 +15,7 @@ fn tables(schema: &'static str) -> Vec<Vec<&'static str>> {
 fn schema_files_declare_the_same_tables() {
     let sqlite = tables(SQLITE_SCHEMA);
     assert_eq!(sqlite, tables(POSTGRES_SCHEMA));
-    assert_eq!(sqlite.len(), 28, "24 tables, the links index and three `files` indexes");
+    assert_eq!(sqlite.len(), 29, "25 tables, the links index and three `files` indexes");
 }
 
 /// Every record decodes from its SQLite table; ids and keys bind and read back in text forms.

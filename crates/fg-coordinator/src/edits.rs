@@ -217,7 +217,67 @@ pub async fn delete(cx: &Ctx<'_>, table: &str, ids: &[String]) -> Result<()> {
     commit(cx, Change { table: t, files: vec![], deletes, job: None }).await
 }
 
+pub async fn upsert(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {
+    let t = editable(cx.catalog, table).await?;
+    if rows.num_rows() == 0 {
+        return Ok(());
+    }
+    let keyed = keyed(rows)?;
+    let row_ids = ids(&keyed)?;
+    let old = read(cx, t, &row_ids).await?;
+    let existing: std::collections::BTreeSet<&str> = ids(&old)?.into_iter().collect();
+    let (mut to_update, mut to_append) = (vec![], vec![]);
+    for (i, id) in row_ids.iter().enumerate() {
+        if existing.contains(id) {
+            to_update.push((i, *id));
+        } else {
+            to_append.push(i as u32);
+        }
+    }
+    for (i, id) in to_update {
+        update(cx, table, id, &keyed.slice(i, 1)).await?;
+    }
+    if !to_append.is_empty() {
+        let added = take_record_batch(&keyed, &UInt32Array::from(to_append))?;
+        append(cx, table, &added).await?;
+    }
+    Ok(())
+}
+
+pub async fn delete_where(cx: &Ctx<'_>, table: &str, predicate: &str) -> Result<bool> {
+    let _ = editable(cx.catalog, table).await?;
+    let q = format!("SELECT _id FROM \"{}\" WHERE ({predicate})", table.replace('"', "\"\""));
+    let batches = fg_store::sql::query_with(cx.store, cx.catalog, &q, &fg_store::sql::Params::None).await?;
+    let mut del = vec![];
+    for b in &batches {
+        if b.num_rows() > 0 {
+            del.extend(ids(b)?.into_iter().map(str::to_owned));
+        }
+    }
+    if del.is_empty() {
+        return Ok(false);
+    }
+    delete(cx, table, &del).await?;
+    Ok(true)
+}
+
 impl crate::Shared {
+    pub(crate) async fn delete_and_notify(
+        &self,
+        table: &str,
+        f: impl Future<Output = Result<bool>>,
+    ) -> Result<()> {
+        let t = self.table(table).await?;
+        let _lock = self.locks.lock([t]).await;
+        let prev = self.catalog.head(t).await?;
+        if fg_store::objstore::deferring(f).await?
+            && let Ok(Some(head)) = self.catalog.head_row(t).await
+        {
+            self.facts.bumped(t, prev, head.version);
+            self.notify_round([(t, head.version)].into(), vec![]).await;
+        }
+        Ok(())
+    }
     pub(crate) async fn edited(&self, t: TableId) {
         self.facts.forget(t);
         if let Ok(Some(head)) = self.catalog.head_row(t).await {

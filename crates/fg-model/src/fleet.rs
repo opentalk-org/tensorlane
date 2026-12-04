@@ -4,6 +4,7 @@
 
 use crate::ids::{FileId, JobId, Key, TableId};
 use crate::record::{ChainKind, ChainStatus, Record, Time, records};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
 pub struct Project {
@@ -236,4 +237,28 @@ records! {
     StoreRow: "stores" ["org", "target"];
     Edge: "edges" ["job", "upstream", "downstream"];
     Meta: "meta" ["key"];
+}
+
+/// K4: a join URI is `fg-join:` + base64url(serde_json(JoinToken)).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct JoinToken {
+    pub server: String,
+    pub ca_spki_sha256: String,
+    pub token: String,
+    pub sealed_key: Option<String>,
+}
+
+impl JoinToken {
+    pub fn uri(&self) -> String {
+        use base64::Engine;
+        let json = serde_json::to_vec(self).expect("tokens serialize");
+        format!("fg-join:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json))
+    }
+    pub fn parse(uri: &str) -> crate::Result<JoinToken> {
+        use base64::Engine;
+        let bad = |e: &dyn std::fmt::Display| crate::Error::Invalid(format!("join URI: {e}"));
+        let b64 = uri.strip_prefix("fg-join:").ok_or_else(|| bad(&"no fg-join: prefix"))?;
+        let json = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b64).map_err(|e| bad(&e))?;
+        serde_json::from_slice(&json).map_err(|e| bad(&e))
+    }
 }

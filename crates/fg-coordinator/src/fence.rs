@@ -218,20 +218,46 @@ impl Shared {
     pub(crate) async fn finish(&self, job: JobId, event: Event) {
         let Some(run) = self.runs.lock().unwrap().remove(&job) else { return };
         self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
-        let record = self.terminal(&run, &run.counts, &event);
+        let mut record = self.terminal(&run, &run.counts, &event);
         let (state, reason) = (record.status, record.error.clone());
+        let tagged = if state == JobState::Succeeded { self.auto_tag(&mut record).await } else { Ok(()) };
         if let (Some(why), Event::Fail(_, op)) = (&reason, &event) {
             let _ = self.record_failure(job, why, op.as_deref()).await;
         }
         let code = self.store_owed(run.record.bundle.as_deref()).await;
-        let stored = if run.record.status == state && reason.is_none() {
+        let stored = if run.record.status == state && reason.is_none() && !record.pinned {
             Ok(())
         } else {
             let edges = run.edges.edits(job, &run.counts, std::iter::empty());
             let edit = (PROJECT, CatalogEdit::Job(record));
             crate::blocks::edit(self, std::iter::once(edit).chain(edges).collect()).await
         };
-        self.settle_job(job, state, reason, code.and(stored));
+        self.settle_job(job, state, reason, code.and(tagged).and(stored));
+    }
+
+    pub(crate) async fn pin_job(&self, job: JobId, tag: Option<&str>) -> Result<()> {
+        if let Some(t) = tag
+            && t.is_empty()
+        {
+            return Err(fg_model::Error::Invalid("tag cannot be empty".into()));
+        }
+        let mut record =
+            self.catalog.job(job).await?.ok_or_else(|| fg_model::Error::NotFound(format!("{job}")))?;
+        record.pinned = true;
+        self.runs.lock().unwrap().get_mut(&job).into_iter().for_each(|r| r.record.pinned = true);
+        if let Some(t) = tag {
+            self.catalog.set_tag(t, job).await?;
+        }
+        crate::blocks::edit(self, vec![(PROJECT, CatalogEdit::Job(record))]).await
+    }
+
+    pub(crate) async fn auto_tag(&self, record: &mut Job) -> Result<()> {
+        let tag = serde_json::from_str::<fg_model::rpc::RunOptions>(&record.options).ok().and_then(|o| o.tag);
+        if let Some(tag) = tag.filter(|t| !t.is_empty()) {
+            record.pinned = true;
+            self.catalog.set_tag(&tag, record.id).await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn settle_job(&self, job: JobId, state: JobState, why: Option<String>, stored: Result<()>) {

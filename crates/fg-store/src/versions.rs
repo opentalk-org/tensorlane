@@ -40,8 +40,12 @@ pub(crate) async fn lance_version(
 
 pub(crate) async fn named(catalog: &Catalog, t: TableId, name: &str, v: &str) -> Result<Result<u64, bool>> {
     let mut call = v.strip_prefix("call-").unwrap_or_default().split('-');
+    let tagged = match (v.parse::<u64>(), v.parse::<JobId>()) {
+        (Err(_), Err(_)) if !v.starts_with("call-") => catalog.tag_job(v).await?,
+        _ => None,
+    };
     let (job, started) =
-        match (v.parse::<u64>(), v.parse::<JobId>(), call.next().map(str::parse), call.nth(1)) {
+        match (v.parse::<u64>(), v.parse::<JobId>(), tagged, call.next().map(str::parse), call.nth(1)) {
             (Ok(n), ..) => {
                 let sql = "SELECT (SELECT count(*) FROM versions WHERE table_id = $1 AND version = $2),
                 coalesce(max(version), 0) FROM versions WHERE table_id = $1";
@@ -51,7 +55,7 @@ pub(crate) async fn named(catalog: &Catalog, t: TableId, name: &str, v: &str) ->
                 .ctx("catalog")?;
                 return Ok(if has > 0 { Ok(n) } else { Err((1..=latest as u64).contains(&n)) });
             }
-            (_, Ok(job), ..) => {
+            (_, Ok(job), ..) | (_, _, Some(job), ..) => {
                 let sql = "SELECT max(version) FROM versions WHERE table_id = $1 AND job = $2";
                 let got = crate::catalog::on!(catalog, p => {
                     sqlx::query_as::<_, (Option<i64>,)>(sql).bind(t).bind(job).fetch_one(p).await

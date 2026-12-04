@@ -24,9 +24,16 @@ pub enum Rpc {
         table: String,
         id: String,
     },
+    Upsert {
+        table: String,
+    },
     Delete {
         table: String,
         ids: Vec<String>,
+    },
+    DeleteWhere {
+        table: String,
+        predicate: String,
     },
     Run(Box<Submit>),
     Wait {
@@ -89,6 +96,10 @@ pub enum Rpc {
     },
     Pin {
         job: JobId,
+    },
+    Tag {
+        job: JobId,
+        tag: String,
     },
     GetValue {
         name: String,
@@ -211,6 +222,8 @@ pub struct RunOptions {
     pub keep: Vec<String>,
     pub limit: Option<u64>,
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -272,6 +285,8 @@ pub struct TableOptions {
     pub index: Vec<String>,
     pub doc: Option<String>,
     pub disk_cache: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create_only: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -332,29 +347,7 @@ pub struct Check {
     pub detail: String,
 }
 
-/// K4: a join URI is `fg-join:` + base64url(serde_json(JoinToken)).
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct JoinToken {
-    pub server: String,
-    pub ca_spki_sha256: String,
-    pub token: String,
-    pub sealed_key: Option<String>,
-}
-
-impl JoinToken {
-    pub fn uri(&self) -> String {
-        use base64::Engine;
-        let json = serde_json::to_vec(self).expect("tokens serialize");
-        format!("fg-join:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json))
-    }
-    pub fn parse(uri: &str) -> crate::Result<JoinToken> {
-        use base64::Engine;
-        let bad = |e: &dyn std::fmt::Display| crate::Error::Invalid(format!("join URI: {e}"));
-        let b64 = uri.strip_prefix("fg-join:").ok_or_else(|| bad(&"no fg-join: prefix"))?;
-        let json = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b64).map_err(|e| bad(&e))?;
-        serde_json::from_slice(&json).map_err(|e| bad(&e))
-    }
-}
+pub use crate::fleet::JoinToken;
 
 /// One request: its `Rpc` variant and `_native` method (the stubs follow `TABLE`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -373,15 +366,16 @@ macro_rules! table {
 
 table! {
     "Define" "sync"; "Append" "append";
-    "Update" "update"; "Delete" "delete";
-    "Run" "run"; "Wait" "wait";
+    "Update" -; "Upsert" "upsert";
+    "Delete" "delete"; "DeleteWhere" "delete_where";
+    "Run" -; "Wait" "wait";
     "Sql" "sql"; "Get" "get_column";
-    "Open" "open"; "Declare" "declare";
-    "DefineWriter" "define_writer"; "DefineView" "define_view";
-    "DeleteRecipe" "delete_recipe"; "RenameColumn" "rename_column";
+    "Open" "open"; "Declare" -;
+    "DefineWriter" -; "DefineView" -;
+    "DeleteRecipe" -; "RenameColumn" -;
     "Rename" "rename"; "Drop" "drop";
     "Status" "job_status"; "Cancel" "cancel";
-    "Pin" "pin"; "GetValue" "get_value";
+    "Pin" "pin"; "Tag" "tag"; "GetValue" "get_value";
     "GetBlob" "get_blob"; "Logs" "logs";
     "ActorOpen" "actor_call"; "ActorStop" "actor_stop";
     "TokenCreate" -; "TokenRevoke" -;
@@ -389,7 +383,7 @@ table! {
     "StoreSet" -; "StoreLs" -;
     "StoreUnset" -; "ProjectRm" -;
     "WorkerStop" -; "Upgrade" -;
-    "Gc" "gc"; "Diagram" "diagram";
+    "Gc" "gc"; "Diagram" -;
     "Progress" "progress"; "Retry" -;
     "Doctor" -; "CacheGc" -;
     "WorkerScale" -; "ClusterRm" -;

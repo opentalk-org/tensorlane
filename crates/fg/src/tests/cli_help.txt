@@ -24,6 +24,15 @@ Commands:
   leases   Show each node's leases and generations
   errors   Summarize a job's recorded failures
   graph    Show what each step of a job read, wrote and waited for
+  check    Statically check a .lane file
+  plan     Show static cache-hit and stale plan for a .lane file
+  run      Execute a .lane file or target
+  preview  Preview a .lane target in scratch mode without modifying prod tables
+  trace    Trace a row's provenance, errors, and logs
+  tag      Pin and tag a job version
+  append   Append JSON rows to a table
+  upsert   Upsert JSON rows into a table
+  delete   Delete rows from a table by --id or --where predicate
   help     Print this message or the help of the given subcommand(s)
 
 Options:

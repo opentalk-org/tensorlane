@@ -8,6 +8,7 @@ test_cap = 40000
 [product]
 fg-model = 2900
 fg-logic = 2980
+fg-lane = 3500
 fg-link = 2130
 fg-store = 8930
 fg-coordinator = 8250

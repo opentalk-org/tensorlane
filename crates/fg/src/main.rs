@@ -4,6 +4,7 @@
 
 mod cli;
 mod fleet;
+mod lane;
 mod projects;
 mod ssh;
 mod tls;
@@ -88,7 +89,7 @@ fn root() -> Command {
     let fg =
         commands(fg.subcommand(server).subcommand(node)).mut_subcommand("worker", |w| w.subcommand(start));
     let fg = fg.mut_subcommand("cluster", |c| c.subcommand(add));
-    views::commands(fg, located)
+    lane::commands(views::commands(fg, located), located)
 }
 
 fn main() {
@@ -134,6 +135,9 @@ async fn run(m: &ArgMatches) -> Result<i32> {
 
 /// One client command: its request, the reply printed, and the answer rows.
 async fn client(m: &ArgMatches) -> Result<i32> {
+    if let Some(code) = lane::dispatch(m).await? {
+        return Ok(code);
+    }
     if let Some(view) = views::matched(m) {
         return views::run(view?).await;
     }
@@ -175,7 +179,7 @@ async fn client(m: &ArgMatches) -> Result<i32> {
 
 /// The client of `--cluster`, or of the local store of `--project` (`--store`, or
 /// `~/.fieldgraph/<project>`).
-async fn connect(m: &ArgMatches, cluster_wide: bool) -> Result<Conn> {
+pub(crate) async fn connect(m: &ArgMatches, cluster_wide: bool) -> Result<Conn> {
     let s = |n: &str| m.get_one::<String>(n).cloned();
     if let Some(cluster) = s("cluster") {
         // Tokens and stores are the cluster's; the rest belongs to a project.
@@ -189,7 +193,7 @@ async fn connect(m: &ArgMatches, cluster_wide: bool) -> Result<Conn> {
     Ok(Conn::Local(local))
 }
 
-enum Conn {
+pub(crate) enum Conn {
     Local(Embed),
     Cluster(Client),
 }

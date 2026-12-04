@@ -356,7 +356,10 @@ pub(crate) fn lacking_fragments(
 /// Serves a control request; an edit may trigger an async compaction check.
 pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, rows: Vec<RecordBatch>) -> crate::control::Answer {
     let edited = match &rpc {
-        Rpc::Update { table, .. } | Rpc::Delete { table, .. } => Some((table.clone(), false)),
+        Rpc::Update { table, .. }
+        | Rpc::Upsert { table }
+        | Rpc::Delete { table, .. }
+        | Rpc::DeleteWhere { table, .. } => Some((table.clone(), false)),
         Rpc::Append { table } if !rows.is_empty() => Some((table.clone(), true)),
         _ => None,
     };

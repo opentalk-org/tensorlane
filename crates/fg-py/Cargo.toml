@@ -12,9 +12,11 @@ crate-type = ["cdylib"]
 [dependencies]
 fg-model.workspace = true
 fg-logic.workspace = true
+fg-lane.workspace = true
 fg-link.workspace = true
 fg-embed.workspace = true
 arrow-array.workspace = true
+arrow-json.workspace = true
 arrow-pyarrow.workspace = true
 arrow-schema.workspace = true
 futures.workspace = true

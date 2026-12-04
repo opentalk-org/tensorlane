@@ -389,6 +389,7 @@ impl Shared {
         if grants.is_empty() {
             self.store_owed(record.bundle.as_deref()).await?;
             (record.status, record.finished) = (JobState::Succeeded, Some(now()));
+            self.auto_tag(record).await?;
         }
         Ok((crate::edges::readers_first(grants), later, deferred))
     }

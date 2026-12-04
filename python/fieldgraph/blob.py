@@ -9,17 +9,56 @@ import io
 import os
 import pathlib
 import shutil
+import sys
 import tarfile
 import tempfile
 import uuid
 from collections.abc import Callable
 
 import blake3
+import pyarrow as pa
 
-from fieldgraph import bundle as _b
+MAIN = "__fg_main__"
+_bundle: list[str] = []
 
-BUNDLE_LIMIT, MAIN, _bundle, _dumps, _script = _b.BUNDLE_LIMIT, _b.MAIN, _b._bundle, _b._dumps, _b._script
-bundle, git_state, use_bundle = _b.bundle, _b.git_state, _b.use_bundle
+
+def use_bundle(bundle_path: str | None) -> bool:
+    """Puts a call's bundle first on `sys.path`, unpacked once into `<dir>/bundles/<hash>/`."""
+    out = bundle_path and bundle_path.removesuffix(".tar.zst")
+    if not out or _bundle == [out]:
+        return False
+    if not os.path.isdir(out):
+        stage = os.path.join(os.path.dirname(out), f".{os.path.basename(out)}.{os.getpid()}")
+        try:
+            os.makedirs(stage, exist_ok=True)
+            with (
+                pa.OSFile(bundle_path) as f,
+                pa.CompressedInputStream(f, "zstd") as z,
+                tarfile.open(fileobj=z, mode="r|") as tar,
+            ):
+                tar.extractall(stage, filter=_member)
+            os.rename(stage, out)
+        except OSError:
+            if not os.path.isdir(out):
+                raise
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+    for old in _bundle:
+        sys.path.remove(old)
+        inside = lambda m: (getattr(m, "__file__", None) or "").startswith(old + os.sep)  # noqa: B023
+        for name in [n for n, m in sys.modules.items() if inside(m)]:
+            del sys.modules[name]
+    switched, _bundle[:] = bool(_bundle), [out]
+    sys.path.insert(0, out)
+    return switched
+
+
+def _member(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo:
+    outside = os.path.isabs(member.name) or ".." in member.name.split("/")
+    if outside or not (member.isfile() or member.isdir()):
+        raise ValueError(f"bundle member {member.name!r} is outside the bundle or not a file")
+    return tarfile.data_filter(member, dest)
+
 
 READ_AHEAD, MAX_AHEAD = 256 << 10, 2 << 20
 _Base = type(pathlib.Path())

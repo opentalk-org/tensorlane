@@ -142,5 +142,12 @@ async fn named_version_resolves_numbers_jobs_and_gone_versions() -> Result<()> {
     assert_eq!(crate::versions::named(&c, t, "t", "3").await?, Err(true));
     assert_eq!(crate::versions::named(&c, t, "t", "9").await?, Err(false));
     assert_eq!(crate::versions::named(&c, t, "t", &job.to_string()).await?, Ok(6));
+    assert_eq!(crate::versions::named(&c, t, "t", "release-v1").await?, Err(false));
+    c.set_tag("release-v1", job).await?;
+    assert_eq!(c.tag_job("release-v1").await?, Some(job));
+    assert_eq!(crate::versions::named(&c, t, "t", "release-v1").await?, Ok(6));
+    let pinned =
+        crate::sqltext::pinned("SELECT * FROM t FOR VERSION AS OF 'release-v1'", &Default::default())?;
+    assert_eq!(pinned, [("t".to_owned(), "release-v1".to_owned())]);
     Ok(())
 }

@@ -1,20 +1,81 @@
 """Worker call gating (`turn`) and reply batching (`Finished`, `Gives`, `Yields`, `checkpoint`)."""
 
 import asyncio
+import base64
 import contextlib
 import dataclasses
+import functools
+import importlib
+import inspect
+import pickle
 import sys
 import threading
 import time
 import typing
+import urllib.parse
+from collections import abc
 
 import pyarrow as pa
 
-from fieldgraph import codec
+from fieldgraph import blob, codec
 from fieldgraph.link import CHUNK, PUT, QUICK, SLOW, Inbox, link_seed, seed_all, state_bytes
 
 _RUNNING: dict = {}
 HELD_S, YIELD_BYTES = 0.05, 4 << 20
+_STREAMS = {abc.Iterable, abc.Iterator, abc.AsyncIterable, abc.AsyncIterator}
+
+
+@dataclasses.dataclass
+class LoadedOp:
+    """Minimal op metadata needed by the worker runtime to invoke an entry point."""
+
+    fn: typing.Any
+    name: str
+    is_class: bool
+    yields: bool
+    streams: tuple[str, ...]
+    retries: int
+    concurrency: int
+    resume: str | None
+    init: dict | None = None
+
+    @functools.cached_property
+    def returns(self):
+        try:
+            hint = None if self.is_class or self.yields else typing.get_type_hints(self.fn).get("return")
+        except Exception:  # noqa: BLE001 (an unresolvable annotation declares nothing)
+            return None
+        return codec.declared(hint)
+
+
+@functools.cache
+def load_op(entry: str) -> LoadedOp:
+    """Loads `module:qualname?resume=...&retries=...&concurrency=...` for the worker."""
+    entry, _, query = entry.partition("?")
+    options = dict(urllib.parse.parse_qsl(query))
+    pickled = options.pop("pickle", None)
+    retries = int(options.get("retries", 3))
+    concurrency = int(options.get("concurrency", 1))
+    resume = options.get("resume")
+    module, qualname = entry.split(":")
+    module = blob.MAIN if module == "__main__" else module
+    try:
+        fn = functools.reduce(getattr, qualname.split("."), importlib.import_module(module))
+    except (AttributeError, ModuleNotFoundError):
+        if pickled is None:
+            raise
+        fn = pickle.loads(base64.urlsafe_b64decode(pickled))
+    is_class = isinstance(fn, type)
+    target = fn.__call__ if is_class else fn
+    params = list(inspect.signature(target).parameters.values())[is_class:]
+    hints: dict = {}
+    with contextlib.suppress(Exception):
+        hints = typing.get_type_hints(target)
+    is_stream = lambda a: (typing.get_origin(a) or a) in _STREAMS
+    streams = tuple(p.name for p in params if is_stream(hints.get(p.name, p.annotation)))
+    yields = inspect.isgeneratorfunction(target) or inspect.isasyncgenfunction(target)
+    name = getattr(fn, "__qualname__", qualname)
+    return LoadedOp(fn, name, is_class, yields, streams, retries, concurrency, resume)
 
 
 @contextlib.asynccontextmanager

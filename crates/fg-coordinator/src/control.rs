@@ -129,15 +129,17 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             let r = crate::rows::edit_rows(s, batches).await?;
             edit(s, &table, crate::edits::update(&cx, &table, &id, &r)).await
         }
+        Rpc::Upsert { table } => {
+            let r = crate::rows::edit_rows(s, batches).await?;
+            edit(s, &table, crate::edits::upsert(&cx, &table, &r)).await
+        }
         Rpc::Delete { table, ids } => {
-            let t = s.table(&table).await?;
-            let _lock = s.locks.lock([t]).await;
-            let prev = s.catalog.head(t).await?;
-            fg_store::objstore::deferring(crate::edits::delete(&cx, &table, &ids)).await?;
-            if let Ok(Some(head)) = s.catalog.head_row(t).await {
-                s.facts.bumped(t, prev, head.version);
-                s.notify_round([(t, head.version)].into(), vec![]).await;
-            }
+            let del = async { crate::edits::delete(&cx, &table, &ids).await.map(|()| true) };
+            s.delete_and_notify(&table, del).await?;
+            rows(vec![])
+        }
+        Rpc::DeleteWhere { table, predicate } => {
+            s.delete_and_notify(&table, crate::edits::delete_where(&cx, &table, &predicate)).await?;
             rows(vec![])
         }
         Rpc::Run(submit) => {
@@ -153,12 +155,8 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             Ok(ControlAnswer { reply: Reply::Status { state, error }, rows: vec![s.status_rows(job)] })
         }
         Rpc::Cancel { job } => (s.stop(job, crate::jobs::Event::Cancel).await, reply(Reply::Done)).1,
-        Rpc::Pin { job } => {
-            let mut record = s.catalog.job(job).await?.ok_or_else(|| Error::NotFound(format!("{job}")))?;
-            record.pinned = true;
-            s.runs.lock().unwrap().get_mut(&job).into_iter().for_each(|r| r.record.pinned = true);
-            done(crate::blocks::edit(s, vec![(fg_store::reconcile::PROJECT, CatalogEdit::Job(record))]).await)
-        }
+        Rpc::Pin { job } => done(s.pin_job(job, None).await),
+        Rpc::Tag { job, tag } => done(s.pin_job(job, Some(&tag)).await),
         rpc @ (Rpc::Sql { .. } | Rpc::Get { .. } | Rpc::Logs { .. }) => {
             let q = query_of(&rpc).expect("a query")?;
             rows(s.serve_query(&q, &crate::server::LOCAL).await?.try_collect().await?)

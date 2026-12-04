@@ -48,3 +48,35 @@ fn zset_aggregates_and_upserts() {
     assert_eq!(upsert(Some(1), Some(2)), [(1, -1), (2, 1)]);
     assert_eq!((upsert(Some(1), None), upsert(Some(3), Some(3))), (vec![(1, -1)], vec![]));
 }
+
+#[test]
+fn target_writer_selects_only_targeted_writer_and_unstored_deps() {
+    let mut g = GraphSpec::default();
+    let rows_a = Node::Rows {
+        op: op("gen_a"),
+        params: Default::default(),
+        constants: Key::default(),
+        over: None,
+        id_field: "id".into(),
+        by: None,
+    };
+    let rows_b = Node::Rows {
+        op: op("gen_b"),
+        params: Default::default(),
+        constants: Key::default(),
+        over: None,
+        id_field: "id".into(),
+        by: None,
+    };
+    g.nodes.insert(Name::Rows("_a".into()), rows_a);
+    g.nodes.insert(Name::Rows("_b".into()), rows_b);
+    g.write("out", "_a");
+    g.write("out", "_b");
+    g.targets = [Target::Writer { table: "out".into(), source: "_a".into() }].into();
+
+    let sel = g.select_stored(|t| t == "out", &Default::default());
+    let want_run: BTreeSet<Name> =
+        [Name::Writer { table: "out".into(), source: "_a".into() }, Name::Rows("_a".into())].into();
+    assert_eq!(sel.run, want_run, "only targeted writer and its unstored upstream run");
+    assert!(sel.read.is_empty(), "sibling writer and its upstream are not selected");
+}

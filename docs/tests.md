@@ -363,7 +363,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `past_the_cap_the_least_recently_used_bloom_filters_go` — the in-memory Bloom filters drop the least recently used one at a time; a run put again replaces its own.
 - `a_cold_probe_of_one_key_reads_its_page_not_the_whole_bloom_filter` — a cold probe of 1 key in a 200k-key run reads ≤ the 64 KiB footer suffix + 1 page: a Bloom filter not held is read only when no bigger than the pages the probe reads.
 
-`crates/fg-store/src/tests/catalog.rs` — **146 lines**
+`crates/fg-store/src/tests/catalog.rs` — **160 lines**
 - `sqlite_records_round_trip_and_heads_are_atomic` — every `record!` table inserts and selects; a failed transaction leaves every head unchanged.
 - `a_catalog_from_before_writer_graphs_opens_and_keeps_its_writers` — opening a catalog whose `writers` lacks `ir` and `bundle` adds them in place; its rows read back without them.
 - `a_new_tables_first_block_chunk_is_reserved_by_its_create` — `tables_of(.., block)` reserves a new table's first position chunk in the creating transaction (one tx per create, requests.md); an existing table reserves nothing.
@@ -435,7 +435,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_new_tables_row_and_first_blocks_ride_its_first_round` — a define makes a new table with no transaction of its own: its row and first position blocks commit in its first round (`table.create` tx1); a define of no rows still makes it; a restarted coordinator never hands out the define's block again.
 - `a_submit_makes_the_system_tables_without_logging_their_rows` — a cold submit makes `fg.errors`, `fg.calls` and `fg.logs` in its transaction, but queues none of their rows for the edit log (contracts.md §8.16: a table's first manifest carries its row), so a run that writes no error or log leaves no edit-log PUT due after it (test_properties `rerun_is_all_hits[columns]`).
 
-`crates/fg-coordinator/src/tests/edits.rs` — **290 lines**
+`crates/fg-coordinator/src/tests/edits.rs` — **400 lines**
 - `a_define_that_raises_leaves_no_table` — a define checks its whole literal before it writes: a refused one leaves no table; an empty literal defines an empty table.
 - `single_row_edits_read_only_their_rows_fragment` — other fragments are probed only in their `_id` runs; an update reads its row's own fragment, a delete reads no row.
 - `edit_rules` — table: a missing id fails with no version; update needs a value; an unchanged literal makes no version; the carried cells are those of recipes reading no changed column, nor a column that recomputes (p reads y reads x).
@@ -944,7 +944,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `a_value_streams_lease_carries_its_stored_chain` — a value's call over a stream is a chain: its lease carries the stored chain, so a rerun after an append past what it read is a hit (`from` after its returning link); a link that read the end restarts at link 0, though the value runs in its input table's lease.
 - `a_code_change_in_one_loop_member_restarts_every_member` — in a loop's lease, a code change of one member makes every member's chain stale (each read the others' old rows): all go to `LeaseState.stale` and none resumes.
 
-`crates/fg-logic/src/tests/view.rs` — **50 lines**
+`crates/fg-logic/src/tests/view.rs` — **90 lines**
 - `view_inputs_resolve_to_listed_producer_edges` (§4 #16) — a view reads the live edges of listed producers and the committed state of others.
 - `graph_selection_expands_groups` — selecting a graph output includes its inner unstored steps and nothing else.
 
@@ -1858,3 +1858,24 @@ Checks on this plan:
 
 `tests/test_r3_loops_api.py` — **380 lines**
 - Feedback loops (computed col, two views, external seed cache/invalidation, multi-writer loop, crash-recovery Lance replay, loop error recording), `update` type widening, `rename` view protection, `@fg.graph` worker pool precedence, `init={"m": Value}`, stream/actor/batch timeouts, polymorphic actors, unstored views over unrun deps, diagram groups, GC `VersionGone`, and `__main__` future annotations.
+
+
+## `.lane` Language & Cut-Over SDK Tests
+
+`crates/fg-lane/src/tests/parser.rs` — **220 lines**
+- `.lane` lexer, parser, and real-world 36-pipeline grammar coverage tests.
+
+`crates/fg-lane/src/tests/resolve.rs` — **220 lines**
+- `.lane` module/glob imports, `fn`/SQL snippet expansion, column-level DAG, and loop cycle tests.
+
+`crates/fg-lane/src/tests/check_lower.rs` — **340 lines**
+- `.lane` Python AST inspector, static type/shape checker, IR lowering, and static cache planner tests.
+
+`crates/fg-embed/src/tests/lane.rs` — **130 lines**
+- Embedded `.lane` check, plan, trace, and JSON-to-Arrow batch tests.
+
+`crates/fg/src/tests/lane.rs` — **130 lines**
+- `fg` CLI `.lane` subcommands (`check`, `plan`, `run`, `preview`, `trace`, `tag`, `append`, `upsert`, `delete`).
+
+`tests/test_lane_sdk.py` — **80 lines**
+- Cut-over slim Python SDK (`TableExistsError`, `upsert`, `delete(where=)`, `inputs`, `trace`, `check_lane`, `plan_lane`).

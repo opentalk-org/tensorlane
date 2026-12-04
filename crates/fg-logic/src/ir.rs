@@ -160,6 +160,11 @@ pub enum Target {
     /// Its writers, view and current computed columns.
     Table(String),
     Value(String),
+    /// A single writer of `table` from `source`, excluding sibling writers.
+    Writer {
+        table: String,
+        source: String,
+    },
 }
 
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]

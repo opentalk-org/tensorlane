@@ -1,6 +1,7 @@
 //! Local mode: coordinator and node wired in-process; first opener hosts via `host.lock`, later ones dial its socket.
 
 mod client;
+pub mod lane;
 
 pub use arrow_array::RecordBatch;
 pub use client::{Answer, Client, Reopen, dial_cluster, unexpected};

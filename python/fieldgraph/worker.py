@@ -17,9 +17,8 @@ import traceback
 import types
 import typing
 
-from fieldgraph import _native, bind, blob, tensor
-from fieldgraph.bind import Op
-from fieldgraph.calls import Finished, Gives, Yields, checkpoint, turn
+from fieldgraph import _native, blob, tensor
+from fieldgraph.calls import Finished, Gives, LoadedOp, Yields, checkpoint, load_op, turn
 from fieldgraph.link import END, QUICK, SEEDS, SLOW, Inbox, Stream, native, seed_all, state_value
 
 _TMPDIR: contextvars.ContextVar[str | None] = contextvars.ContextVar("fg_tmpdir", default=None)
@@ -50,7 +49,7 @@ def remote_error(type_name: str, message: str, traceback: str) -> BaseException:
     return err if isinstance(err, BaseException) else RuntimeError(f"{type_name}: {message}\n{traceback}")
 
 
-def _resume_type(o: Op):
+def _resume_type(o: LoadedOp):
     if o.resume is None:
         return None
     fn = o.fn.__init__ if o.is_class else o.fn
@@ -59,7 +58,7 @@ def _resume_type(o: Op):
         return None
     if isinstance(ann, str):
         mod_name = getattr(o.fn, "__module__", None)
-        mod = sys.modules.get(bind.codec.MAIN if mod_name == "__main__" else mod_name)
+        mod = sys.modules.get(blob.MAIN if mod_name == "__main__" else mod_name)
         mod = mod or sys.modules.get(mod_name)
         ns = {**vars(typing), **(vars(mod) if mod else {}), **(getattr(fn, "__globals__", None) or {})}
         hint = eval(ann, ns)
@@ -92,7 +91,7 @@ async def _settle(out, emit):
     return out
 
 
-def _construct(o: Op, init: dict, seed: int, blob=None):
+def _construct(o: LoadedOp, init: dict, seed: int, blob=None):
     seed_all(seed)
     if (state := init.pop("__fg_resume", None)) is not None:
         init[o.resume] = state_value(state, blob)
@@ -100,7 +99,7 @@ def _construct(o: Op, init: dict, seed: int, blob=None):
 
 
 async def _call(inbox: Inbox, call: dict, args) -> tuple | None:
-    o = bind.load(call["entry"])
+    o = load_op(call["entry"])
     if o.is_class:
         k = call.get("instance") or call["op_key"]
         inst = _instances.get(k)
@@ -208,7 +207,7 @@ def _rows(inbox: Inbox, fn, columns: dict, seeds, finished: Finished, off: int =
     return handed[0]
 
 
-def _batch_values(o: Op, values, rows: int):
+def _batch_values(o: LoadedOp, values, rows: int):
     gen = inspect.isgenerator(values) or inspect.isasyncgen(values)
     if gen or not hasattr(values, "__len__"):
         what = "a generator" if gen else type(values).__qualname__
@@ -224,7 +223,7 @@ def _send_stats(inbox: Inbox, start: float, gpu: float = 0.0, **extra) -> None:
     inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": gpu, **extra}})
 
 
-async def _actor(inbox: Inbox, o: Op, inst, meta, body, call_key: str) -> None:
+async def _actor(inbox: Inbox, o: LoadedOp, inst, meta, body, call_key: str) -> None:
     """Serves `ActorCall`s in order until END, retrying each up to `o.retries` attempts."""
     resume = _resume_type(o)
     while meta is not None and meta != END:
@@ -253,7 +252,7 @@ async def _actor(inbox: Inbox, o: Op, inst, meta, body, call_key: str) -> None:
         meta, body = inbox.take()
 
 
-async def _actor_rows(inbox: Inbox, o: Op, fn, body, call_key: str) -> None:
+async def _actor_rows(inbox: Inbox, o: LoadedOp, fn, body, call_key: str) -> None:
     start, cols, values, errors = time.perf_counter(), list(inbox.columns(body).values()), [], None
     one = len(cols) == 1
     items = cols[0] if one else (zip(*cols, strict=True) if cols else [()])
@@ -298,7 +297,7 @@ async def _serve(inbox: Inbox) -> None:
     inst = None
     while isinstance(meta, dict) and "Init" in meta:
         init = meta["Init"]
-        o = bind.load(init["entry"])
+        o = load_op(init["entry"])
         args = (inbox.rows(body) or [dict(o.init or {})])[0]
         with _marked(init["instance"]):
             inst = _instances[init["instance"]] = _construct(o, args, init["seed"], inbox.blob())
@@ -315,7 +314,7 @@ async def _serve(inbox: Inbox) -> None:
         inbox.tmp = td
     key, marked = call["call_key"], False
     try:
-        o = bind.load(call["entry"])
+        o = load_op(call["entry"])
         async with turn(call, o, inbox) as runs:
             if not runs:
                 return _mark(key, "end")
@@ -338,7 +337,7 @@ async def serve_stream(recv, send, send_file=None) -> None:
         return
     head = next(iter(first[0].values())) if isinstance(first[0], dict) else {}
     if blob.use_bundle(head.get("bundle") if isinstance(head, dict) else None):
-        bind.load.cache_clear(), _instances.clear()
+        load_op.cache_clear(), _instances.clear()
     pending = [first]
     inbox = Inbox(lambda: pending.pop() if pending else recv(), send, send_file)
 
@@ -353,7 +352,7 @@ async def serve_stream(recv, send, send_file=None) -> None:
     threaded = False
     if isinstance(first[0], dict) and "Call" in first[0]:
         with contextlib.suppress(Exception):  # a load error is answered by run()
-            o = bind.load(first[0]["Call"]["entry"])
+            o = load_op(first[0]["Call"]["entry"])
             fn = getattr(o.fn, first[0]["Call"].get("method") or "__call__") if o.is_class else o.fn
             threaded = not (inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn))
     if not threaded:

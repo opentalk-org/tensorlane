@@ -55,6 +55,17 @@ impl Client {
     pub async fn update(&self, table: &str, id: &str, row: RecordBatch) -> Result<()> {
         self.rpc(Rpc::Update { table: table.into(), id: id.into() }, vec![row]).await.map(drop)
     }
+    pub async fn upsert(&self, table: &str, rows: RecordBatch) -> Result<()> {
+        self.rpc(Rpc::Upsert { table: table.into() }, vec![rows]).await.map(drop)
+    }
+    pub async fn delete_where(&self, table: &str, predicate: &str) -> Result<()> {
+        self.rpc(Rpc::DeleteWhere { table: table.into(), predicate: predicate.into() }, vec![])
+            .await
+            .map(drop)
+    }
+    pub async fn tag(&self, job: JobId, tag: &str) -> Result<()> {
+        self.rpc(Rpc::Tag { job, tag: tag.into() }, vec![]).await.map(drop)
+    }
     pub async fn sql(&self, q: &str) -> Result<Vec<RecordBatch>> {
         let rpc = Rpc::Sql { query: q.into(), params: "null".into(), ir: None };
         Ok(self.rpc(rpc, vec![]).await?.1)

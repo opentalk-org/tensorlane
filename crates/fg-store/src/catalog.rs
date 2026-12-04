@@ -348,6 +348,18 @@ impl Catalog {
         let sql = "DELETE FROM coverage WHERE table_id = $1 AND column_name = $2";
         on!(self, p => query(sql).bind(t).bind(column).execute(p).await.map(drop)).ctx(&self.name)
     }
+
+    pub async fn set_tag(&self, tag: &str, job: JobId) -> Result<()> {
+        let sql = "INSERT INTO tags (tag, job) VALUES ($1, $2)
+            ON CONFLICT (tag) DO UPDATE SET job = excluded.job";
+        on!(self, p => query(sql).bind(tag).bind(job).execute(p).await.map(drop)).ctx(&self.name)
+    }
+
+    pub async fn tag_job(&self, tag: &str) -> Result<Option<JobId>> {
+        let sql = "SELECT job FROM tags WHERE tag = $1";
+        let row = on!(self, p => query_as::<_, (JobId,)>(sql).bind(tag).fetch_optional(p).await);
+        Ok(row.ctx(&self.name)?.map(|r| r.0))
+    }
 }
 
 #[cfg(test)]

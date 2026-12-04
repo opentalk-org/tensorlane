@@ -107,6 +107,9 @@ impl GraphSpec {
             }
             Target::Table(t) => self.nodes.keys().filter(|n| n.table() == Some(t)).cloned().collect(),
             Target::Value(v) => vec![Name::Value(v.clone())],
+            Target::Writer { table, source } => {
+                vec![Name::Writer { table: table.clone(), source: source.clone() }]
+            }
         };
         let listed: BTreeSet<Name> = self.targets.iter().flat_map(names).collect();
         let mut sel = Selection::default();

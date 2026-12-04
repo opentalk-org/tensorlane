@@ -66,6 +66,27 @@ pub(crate) async fn define(
     if first.num_rows() > 0 {
         positioned(&first, 0, 0)?;
     }
+    if options.create_only
+        && let Some(t) = s.catalog.table_id(table).await?
+    {
+        let _lock = s.locks.lock([t]).await;
+        if s.catalog.head_row(t).await?.is_some() {
+            let q = format!("SELECT count(*) FROM \"{}\"", table.replace('"', "\"\""));
+            let rows =
+                fg_store::sql::query_with(&s.store, &s.catalog, &q, &fg_store::sql::Params::None).await?;
+            let existing = rows
+                .first()
+                .and_then(|b| {
+                    arrow_array::cast::AsArray::as_primitive_opt::<arrow_array::types::Int64Type>(b.column(0))
+                })
+                .map_or(0, |c| c.value(0));
+            if existing > 0 {
+                return Err(Error::Invalid(format!(
+                    "table {table:?} already exists with {existing} rows (create_only=true)"
+                )));
+            }
+        }
+    }
     s.place(table, options.store.as_deref()).await?;
     s.table_options(table, options, std::slice::from_ref(&first)).await?;
     let t = s.blocks.defined(table, fg_model::record::TableKind::Editable).await?;

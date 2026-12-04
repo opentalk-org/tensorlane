@@ -288,3 +288,89 @@ async fn small_client_blobs_pack_together() {
         assert_eq!(got.as_ref(), payloads[i].as_slice());
     }
 }
+
+#[tokio::test]
+async fn create_only_upsert_and_delete_where() {
+    let (c, _store) = coordinator().await;
+    let create_only = fg_model::rpc::TableOptions { create_only: true, ..Default::default() };
+
+    // 1. create_only refuses overwriting an already-existing non-empty table, naming its row count.
+    let err = c
+        .control(
+            Rpc::Define { table: "t".into(), options: create_only.clone() },
+            vec![rows(&["z"], &[("x", &[9])])],
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("2 rows"), "error should include existing row count: {err}");
+
+    // create_only succeeds on a new table.
+    let init = rows(&["r1", "r2"], &[("x", &[10, 20])]);
+    c.control(Rpc::Define { table: "u".into(), options: create_only.clone() }, vec![init]).await.unwrap();
+
+    // 2. Upsert updates existing _id ("r2") and appends new _id ("r3").
+    let up = rows(&["r2", "r3"], &[("x", &[200, 300])]);
+    c.control(Rpc::Upsert { table: "u".into() }, vec![up]).await.unwrap();
+
+    let query = |q: &str| Rpc::Sql { query: q.into(), params: "null".into(), ir: None };
+    let read = async |q: &str| -> Vec<(String, i64)> {
+        let batches = c.control(query(q), vec![]).await.unwrap().rows;
+        batches
+            .iter()
+            .flat_map(|b| {
+                let ids = b.column_by_name("_id").unwrap().as_string::<i32>();
+                let xs = b.column_by_name("x").unwrap().as_primitive::<arrow_array::types::Int64Type>();
+                (0..b.num_rows()).map(move |i| (ids.value(i).to_owned(), xs.value(i)))
+            })
+            .collect()
+    };
+    assert_eq!(
+        read("SELECT _id, x FROM u ORDER BY _id").await,
+        vec![("r1".into(), 10), ("r2".into(), 200), ("r3".into(), 300)]
+    );
+
+    // 3. DeleteWhere deletes only rows matching the predicate, and is a no-op when 0 match.
+    c.control(Rpc::DeleteWhere { table: "u".into(), predicate: "x >= 200".into() }, vec![]).await.unwrap();
+    assert_eq!(read("SELECT _id, x FROM u ORDER BY _id").await, vec![("r1".into(), 10)]);
+    c.control(Rpc::DeleteWhere { table: "u".into(), predicate: "x > 9999".into() }, vec![]).await.unwrap();
+    assert_eq!(read("SELECT _id, x FROM u ORDER BY _id").await, vec![("r1".into(), 10)]);
+}
+
+#[tokio::test]
+async fn tag_pins_job_and_resolves_for_version_as_of() {
+    let (c, _store) = coordinator().await;
+    let job = crate::leases::tests::run(&c).await;
+    let t = c.0.table("t").await.unwrap();
+    let head = c.0.catalog.head(t).await.unwrap().unwrap();
+    let files = c.0.catalog.files(t, head).await.unwrap();
+    let lance = c.0.catalog.lance_version(t, head).await.unwrap().unwrap_or(head);
+    let adv = fg_store::catalog::Advance {
+        table: t,
+        from: Some(head),
+        to: head + 1,
+        lance: Some(lance),
+        kind: fg_model::record::VersionKind::Job,
+        rows: 2,
+        job: Some(job),
+        files,
+        coverage: vec![],
+    };
+    c.0.catalog
+        .commit(&fg_store::catalog::RoundRecord { round: 1, advances: vec![adv], ..Default::default() })
+        .await
+        .unwrap();
+    c.control(Rpc::Append { table: "t".into() }, vec![rows(&["c"], &[("x", &[99])])]).await.unwrap();
+    assert!(
+        c.control(Rpc::Tag { job: fg_model::ids::JobId(9999), tag: "nope".into() }, vec![]).await.is_err()
+    );
+    c.control(Rpc::Tag { job, tag: "v1".into() }, vec![]).await.unwrap();
+    assert!(c.0.catalog.job(job).await.unwrap().unwrap().pinned);
+    let q = Rpc::Sql {
+        query: "SELECT _id FROM t FOR VERSION AS OF 'v1' ORDER BY _id".into(),
+        params: "null".into(),
+        ir: None,
+    };
+    let batches = c.control(q, vec![]).await.unwrap().rows;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+}
