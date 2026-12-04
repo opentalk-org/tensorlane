@@ -8,3 +8,6 @@ __pycache__/
 python/fieldgraph/libfg_deps_dylib.so
 /target-speed/
 python/fieldgraph/.old-*
+
+my_store/
+.fg_demo_rl/
