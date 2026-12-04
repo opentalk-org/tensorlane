@@ -1,0 +1,9 @@
+// Runtime manifest for the cache example.
+
+import ./cache.tlane
+
+project("examples")
+
+tune size(batch = Batch(max_items = 2))
+
+run measure(notes.size)

@@ -2,9 +2,13 @@
 column of each word, a view filters with SQL, and an N→1 op returns one value."""
 
 import dataclasses
+import tempfile
 from collections.abc import Iterable, Iterator
+from pathlib import Path
 
 import fieldgraph as fg
+
+TRUN_PATH = str(Path(__file__).resolve().parent / "shapes.trun")
 
 
 @dataclasses.dataclass
@@ -28,13 +32,26 @@ def letters(words: Iterable[str]) -> int:
     return sum(len(w) for w in words)
 
 
-p = fg.project("examples")
-docs = p.table("docs", [{"id": "d1", "text": "hello big world"}, {"id": "d2", "text": "a tiny one"}])
-ws = p.table("words", fg.op(words, key=None)(docs.text), doc="Each document's words.")
-ws["loud"] = fg.op(shout)(ws.word)
-long = p.view("long_words", "SELECT _id, _parent, loud FROM words WHERE length(loud) > 3")
-total = fg.op(letters)(ws.word)
-job = p.run(ws, long, total).wait()
-assert job.status == "succeeded", job.status
-print(p.sql("SELECT _parent, loud FROM long_words ORDER BY _pos").to_pylist())
-assert p.get(total) == 21
+def main() -> None:
+    with tempfile.TemporaryDirectory(prefix="fg_ex_shapes_") as tmp:
+        p = fg.project("examples", store=str(Path(tmp) / "store"))
+        p.replace(
+            "docs",
+            [
+                {"id": "d1", "text": "hello big world"},
+                {"id": "d2", "text": "a tiny one"},
+            ],
+        )
+
+        job = p.run_lane(TRUN_PATH, target="all").wait()
+        assert job.status == "succeeded", job.status
+        long_rows = p.sql("SELECT _parent, loud FROM long_words ORDER BY _pos").to_pylist()
+        print(long_rows)
+        assert [r["loud"] for r in long_rows] == ["HELLO", "WORLD", "TINY"], long_rows
+        total = p.get("total")
+        assert total == 21, total
+        print("total", total)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,13 @@
+// Runtime manifest for the train example.
+
+import ./train.tlane
+
+project("examples")
+
+tune train(resume = "start")
+
+storage examples(doc = "Training targets.")
+storage metrics(doc = "Loss per step.")
+storage checkpoints(doc = "Weights every 10 steps.")
+
+run fit(train_run, metrics, checkpoints)

@@ -3,9 +3,13 @@ returns its final weights. The `resume=` type is state, not a row: appended exam
 the last `State` yielded."""
 
 import dataclasses
+import tempfile
 from collections.abc import Generator, Iterable
+from pathlib import Path
 
 import fieldgraph as fg
+
+TRUN_PATH = str(Path(__file__).resolve().parent / "train.trun")
 
 
 @dataclasses.dataclass
@@ -26,7 +30,13 @@ class State:
     weight: float
 
 
-def train(examples: Iterable[float], start: State) -> Generator[object, None, State]:
+INIT_STATE = State(0, 0.0)
+
+
+def train(
+    examples: Iterable[float],
+    start: State = INIT_STATE,
+) -> Generator[Metric | Checkpoint | State, None, float]:
     """Fits one weight to the targets; a metric per step, a checkpoint and a state every 10."""
     w, step = start.weight, start.step
     for y in examples:
@@ -36,16 +46,32 @@ def train(examples: Iterable[float], start: State) -> Generator[object, None, St
         if step % 10 == 0:
             yield Checkpoint(step, w)
             yield State(step, w)
-    return State(step, w)
+    return w
 
 
-p = fg.project("examples")
-data = p.table("examples", [{"id": str(i), "y": 1.0} for i in range(30)], doc="Training targets.")
-run = fg.op(train, resume="start")(data.y, start=State(0, 0.0))
-metrics = p.table("metrics", run.of(Metric), doc="Loss per step.")
-checkpoints = p.table("checkpoints", run.of(Checkpoint), doc="Weights every 10 steps.")
-job = p.run(run, metrics, checkpoints).wait()
-assert job.status == "succeeded", job.status
-saved = p.sql("SELECT step, weight FROM checkpoints ORDER BY step").to_pylist()
-assert [r["step"] for r in saved] == [10, 20, 30] and all(r["weight"] > 0 for r in saved), saved
-print(p.get(run.result), p.sql("SELECT step, loss FROM metrics ORDER BY step DESC LIMIT 3").to_pylist())
+def main() -> None:
+    with tempfile.TemporaryDirectory(prefix="fg_ex_train_") as tmp:
+        p = fg.project("examples", store=str(Path(tmp) / "store"))
+        p.replace("examples", [{"id": str(i), "y": 1.0} for i in range(30)])
+
+        job = p.run_lane(TRUN_PATH, target="fit").wait()
+        assert job.status == "succeeded", job.status
+        saved = p.sql("SELECT step, weight FROM checkpoints ORDER BY step").to_pylist()
+        assert [r["step"] for r in saved] == [10, 20, 30] and all(r["weight"] > 0 for r in saved), saved
+        final = p.get("train_run")
+        tail = p.sql("SELECT step, loss FROM metrics ORDER BY step DESC LIMIT 3").to_pylist()
+        print("final_weight", round(final, 6), tail)
+
+        # Appended examples resume from the last yielded State (step 30 -> 40).
+        p.append("examples", [{"id": str(i), "y": 1.0} for i in range(30, 40)])
+        job2 = p.run_lane(TRUN_PATH, target="fit").wait()
+        assert job2.status == "succeeded", job2.status
+        saved2 = p.sql("SELECT step, weight FROM checkpoints ORDER BY step").to_pylist()
+        assert [r["step"] for r in saved2] == [10, 20, 30, 40], saved2
+        final2 = p.get("train_run")
+        assert final2 > final, (final, final2)
+        print("resumed_weight", round(final2, 6), "checkpoints", [r["step"] for r in saved2])
+
+
+if __name__ == "__main__":
+    main()

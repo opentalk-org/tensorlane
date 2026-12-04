@@ -1,0 +1,10 @@
+// Runtime manifest for the failures example.
+
+import ./failures.tlane
+
+project("examples")
+
+tune half(retries = 1)
+
+run compute(numbers.half)
+run fix_bad(numbers.half, keep = [half], refresh = { half = bad_numbers })

@@ -1,0 +1,22 @@
+// Failures stay failures: a row that raises is retried, recorded in fg.errors,
+// and left out of the cache while the others commit; a fix recomputes only the
+// rows it selects.
+
+from python("./failures.py") import (
+  half,
+)
+
+type Number {
+  id: str
+  x: int
+}
+
+let numbers *= Number {
+  half $= half(numbers.x)
+}
+
+let bad_numbers = sql`
+  SELECT _id
+  FROM ${numbers}
+  WHERE x = 3
+`
