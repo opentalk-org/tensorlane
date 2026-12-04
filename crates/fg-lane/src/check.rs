@@ -257,10 +257,14 @@ impl Checker {
                         s.is_open = true;
                         continue;
                     };
-                    if !op.symbol.is_generator() {
+                    let is_1_to_n = op.symbol.is_generator()
+                        || op.symbol.return_type().is_some_and(|r| {
+                            r.starts_with("list[") || r.starts_with("Iterator[") || r.starts_with("Iterable[")
+                        });
+                    if !is_1_to_n {
                         self.err(
                             *span,
-                            format!("`from {}(...)` expects a generator op (`yield`)", op.local_name),
+                            format!("`from {}(...)` expects a generator op (`yield` or `list[...]`)", op.local_name),
                         );
                     }
                     self.check_stream_args(&op, args, None);
