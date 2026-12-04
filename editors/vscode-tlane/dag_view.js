@@ -606,27 +606,45 @@ function buildDagHtml(fileName, graphData) {
     fill: var(--vscode-sideBar-background, #1e1e1e);
     stroke: rgba(128,128,128,0.42);
     stroke-width: 1.4;
-    rx: 6;
   }
   .dag-node:hover .node-card {
     stroke-width: 2.2;
-    filter: drop-shadow(0 3px 10px rgba(0,0,0,0.35));
+    filter: drop-shadow(0 3px 10px rgba(0,0,0,0.4));
   }
   .dag-node.search-match .node-card {
     stroke: var(--vscode-focusBorder, #007acc);
     stroke-width: 2.6;
   }
 
-  /* Sync status accents */
-  .dag-node.status-cached .node-card { stroke: #3fb950; }
-  .dag-node.status-cached .status-bar { fill: #3fb950; }
-  .dag-node.status-stale .node-card { stroke: #d29922; }
-  .dag-node.status-stale .status-bar { fill: #d29922; }
-  .dag-node.status-new .node-card { stroke: #58a6ff; }
-  .dag-node.status-new .status-bar { fill: #58a6ff; }
-  .dag-node.status-error .node-card { stroke: #f85149; }
-  .dag-node.status-error .status-bar { fill: #f85149; }
-  .dag-node.status-unknown .status-bar { fill: rgba(128,128,128,0.45); }
+  /* Distinct node-kind styling (shape + color = kind; top-right dot = sync status) */
+  .dag-node.kind-root .node-card { stroke: #34d399; fill: rgba(52, 211, 153, 0.07); }
+  .dag-node.kind-root .node-kind { fill: #34d399; }
+  .dag-node.kind-root .kind-accent { fill: #34d399; }
+
+  .dag-node.kind-table .node-card { stroke: #38bdf8; fill: rgba(56, 189, 248, 0.05); }
+  .dag-node.kind-table .node-kind { fill: #38bdf8; }
+  .dag-node.kind-table .kind-accent { fill: #38bdf8; }
+
+  .dag-node.kind-view .node-card { stroke: #f59e0b; fill: rgba(245, 158, 11, 0.07); }
+  .dag-node.kind-view.ephemeral .node-card { stroke-dasharray: 5 3; }
+  .dag-node.kind-view .node-kind { fill: #f59e0b; }
+
+  .dag-node.kind-value .node-card { stroke: #a78bfa; fill: rgba(167, 139, 250, 0.08); }
+  .dag-node.kind-value .node-kind { fill: #a78bfa; }
+
+  .dag-node.kind-actor .node-card { stroke: #f472b6; fill: rgba(244, 114, 182, 0.07); }
+  .dag-node.kind-actor .node-inner { fill: none; stroke: rgba(244, 114, 182, 0.45); stroke-width: 1; stroke-dasharray: 3 2; }
+  .dag-node.kind-actor .node-kind { fill: #f472b6; }
+
+  .op-pill-bg { fill: rgba(167, 139, 250, 0.14); stroke: rgba(167, 139, 250, 0.35); stroke-width: 0.8; }
+  .op-pill-txt { fill: #c4b5fd; font-family: var(--vscode-editor-font-family, monospace); font-size: 10px; }
+
+  /* Sync status dots */
+  .status-dot.status-cached { fill: #3fb950; }
+  .status-dot.status-stale { fill: #d29922; }
+  .status-dot.status-new { fill: #58a6ff; }
+  .status-dot.status-error { fill: #f85149; }
+  .status-dot.status-unknown { fill: rgba(128,128,128,0.45); }
 
   .node-title {
     font-family: var(--vscode-editor-font-family, monospace);
@@ -978,41 +996,77 @@ function buildDagHtml(fileName, graphData) {
     const nodeEls = new Map();
 
     for (const n of nodes) {
+      const visualKind = n.isEditableRoot ? "root" : (n.kind || "table");
+      const ephCls = n.tier === "=" ? " ephemeral" : "";
       const g = svgEl("g", {
-        class: "dag-node status-" + (n.status || "unknown"),
+        class: "dag-node kind-" + visualKind + " status-" + (n.status || "unknown") + ephCls,
         transform: "translate(" + n.x + "," + n.y + ")",
       });
       g.dataset.id = n.id;
 
-      // Main card
-      g.appendChild(svgEl("rect", { class: "node-card", width: n.w, height: n.h }));
-      // Left status accent stripe
-      g.appendChild(svgEl("rect", { class: "status-bar", x: 0, y: 0, width: 5, height: n.h, rx: 3 }));
+      // Distinct SVG shape per node kind
+      if (visualKind === "view") {
+        // Chamfered octagon for SQL Views
+        const c = 10;
+        const pts = [
+          [c, 0], [n.w - c, 0], [n.w, c], [n.w, n.h - c],
+          [n.w - c, n.h], [c, n.h], [0, n.h - c], [0, c],
+        ].map((p) => p.join(",")).join(" ");
+        g.appendChild(svgEl("polygon", { class: "node-card", points: pts }));
+      } else if (visualKind === "value") {
+        // Stadium / full pill for scalar Values
+        const r = Math.min(28, n.h / 2);
+        g.appendChild(svgEl("rect", { class: "node-card", width: n.w, height: n.h, rx: r, ry: r }));
+      } else if (visualKind === "actor") {
+        // Double-framed card for Actors
+        g.appendChild(svgEl("rect", { class: "node-card", width: n.w, height: n.h, rx: 6 }));
+        g.appendChild(svgEl("rect", { class: "node-inner", x: 4, y: 4, width: n.w - 8, height: n.h - 8, rx: 4 }));
+      } else if (visualKind === "root") {
+        // Editable Root with emerald top database cap
+        g.appendChild(svgEl("rect", { class: "node-card", width: n.w, height: n.h, rx: 6 }));
+        g.appendChild(svgEl("rect", { class: "kind-accent", x: 1, y: 1, width: n.w - 2, height: 4, rx: 2 }));
+      } else {
+        // Derived Table with sky-blue left bar
+        g.appendChild(svgEl("rect", { class: "node-card", width: n.w, height: n.h, rx: 8 }));
+        g.appendChild(svgEl("rect", { class: "kind-accent", x: 0, y: 0, width: 4, height: n.h, rx: 2 }));
+      }
+
+      const xPad = visualKind === "value" ? 20 : 14;
 
       // Kind label (top-left)
-      const kindTxt = svgEl("text", { class: "node-kind", x: 14, y: 17 });
+      const kindTxt = svgEl("text", { class: "node-kind", x: xPad, y: 17 });
       kindTxt.textContent = kindIcon(n.kind, n.isEditableRoot);
       g.appendChild(kindTxt);
 
-      // Tier sigil (top-right)
-      const tierTxt = svgEl("text", { class: "node-tier", x: n.w - 12, y: 17, "text-anchor": "end" });
+      // Sync status dot + tier sigil (top-right)
+      g.appendChild(svgEl("circle", {
+        class: "status-dot status-" + (n.status || "unknown"),
+        cx: n.w - xPad - 22,
+        cy: 13,
+        r: 3.5,
+      }));
+      const tierTxt = svgEl("text", { class: "node-tier", x: n.w - xPad + 2, y: 17, "text-anchor": "end" });
       tierTxt.textContent = n.tier;
       g.appendChild(tierTxt);
 
       // Node name
-      const titleTxt = svgEl("text", { class: "node-title", x: 14, y: 38 });
-      const dispName = n.name.length > 22 ? n.name.slice(0, 21) + "…" : n.name;
+      const titleTxt = svgEl("text", { class: "node-title", x: xPad, y: 37 });
+      const dispName = n.name.length > 21 ? n.name.slice(0, 20) + "…" : n.name;
       titleTxt.textContent = dispName;
       g.appendChild(titleTxt);
 
-      // Subtitle: op name(s) and/or column count
-      const subParts = [];
-      if (n.ops && n.ops.length) subParts.push(n.ops[0] + (n.ops.length > 1 ? " +" + (n.ops.length - 1) : ""));
-      if (n.columns && n.columns.length) subParts.push(n.columns.length + " cols");
-      if (subParts.length) {
-        const subTxt = svgEl("text", { class: "node-sub", x: 14, y: 58 });
-        const rawSub = subParts.join(" · ");
-        subTxt.textContent = rawSub.length > 28 ? rawSub.slice(0, 27) + "…" : rawSub;
+      // Subtitle: purple op pill when op(s) exist, or muted col count
+      if (n.ops && n.ops.length) {
+        const opLabel = "ƒ " + n.ops[0] + (n.ops.length > 1 ? " +" + (n.ops.length - 1) : "");
+        const trimmed = opLabel.length > 24 ? opLabel.slice(0, 23) + "…" : opLabel;
+        const pillW = Math.min(n.w - xPad * 2, trimmed.length * 6.4 + 14);
+        g.appendChild(svgEl("rect", { class: "op-pill-bg", x: xPad, y: 46, width: pillW, height: 18, rx: 9 }));
+        const opTxt = svgEl("text", { class: "op-pill-txt", x: xPad + 7, y: 58 });
+        opTxt.textContent = trimmed;
+        g.appendChild(opTxt);
+      } else if (n.columns && n.columns.length) {
+        const subTxt = svgEl("text", { class: "node-sub", x: xPad, y: 58 });
+        subTxt.textContent = n.columns.length + " cols";
         g.appendChild(subTxt);
       }
 
