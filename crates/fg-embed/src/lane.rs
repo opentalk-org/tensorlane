@@ -96,17 +96,25 @@ pub async fn plan_file_with_vars(
         client.sql("SELECT table_name, column, op_key FROM fg.recipes WHERE current = true").await?;
 
     let mut stored_ops = Vec::new();
-    for b in &ops_batches {
-        let (names, keys) = (b.column(0).as_string::<i32>(), b.column(1).as_string::<i32>());
-        for i in 0..b.num_rows() {
-            if !names.is_null(i)
-                && !keys.is_null(i)
-                && let Ok(k) = keys.value(i).parse::<Key>()
-            {
-                stored_ops.push((names.value(i).to_owned(), k));
+    let collect_ops = |batches: &[arrow_array::RecordBatch], out: &mut Vec<(String, Key)>| {
+        for b in batches {
+            let (names, keys) = (b.column(0).as_string::<i32>(), b.column(1).as_string::<i32>());
+            for i in 0..b.num_rows() {
+                if !names.is_null(i)
+                    && !keys.is_null(i)
+                    && let Ok(k) = keys.value(i).parse::<Key>()
+                {
+                    out.push((names.value(i).to_owned(), k));
+                }
             }
         }
+    };
+    if let Ok(calls) =
+        client.sql("SELECT op, op_key FROM fg.calls WHERE status IN ('succeeded', 'cached') ORDER BY finished").await
+    {
+        collect_ops(&calls, &mut stored_ops);
     }
+    collect_ops(&ops_batches, &mut stored_ops);
     let mut stored_recipes = Vec::new();
     for b in &rec_batches {
         let (tbls, cols, keys) =
@@ -118,6 +126,16 @@ pub async fn plan_file_with_vars(
                 && let Ok(k) = keys.value(i).parse::<Key>()
             {
                 stored_recipes.push((tbls.value(i).to_owned(), cols.value(i).to_owned(), k));
+            }
+        }
+    }
+    if let Ok(tbl_batches) = client.sql("SELECT name, kind, rows FROM fg.tables").await {
+        for b in &tbl_batches {
+            let names = b.column(0).as_string::<i32>();
+            for i in 0..b.num_rows() {
+                if !names.is_null(i) {
+                    stored_recipes.push((names.value(i).to_owned(), String::new(), Key::default()));
+                }
             }
         }
     }

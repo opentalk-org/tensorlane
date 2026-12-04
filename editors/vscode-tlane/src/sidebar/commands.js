@@ -174,7 +174,7 @@ function registerSidebarCommands(context, deps) {
   }
 
   context.subscriptions.push(
-    vscode.commands.registerCommand("tlane.refreshSidebar", () => refreshAll()),
+    vscode.commands.registerCommand("tlane.refreshSidebar", (opts) => refreshAll(opts)),
     vscode.commands.registerCommand("tlane.refreshConnections", () => refreshConnections()),
     vscode.commands.registerCommand("tlane.refreshTables", () => refreshTables()),
     vscode.commands.registerCommand("tlane.refreshJobs", () => refreshJobs()),

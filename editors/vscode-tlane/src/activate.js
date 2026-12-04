@@ -38,6 +38,7 @@ const {
   parsePlanJson,
   runFgPlan,
   refreshPlansForOpenTlaneDocs,
+  refreshPlanForVisibleEditors,
   openPlanDiffPanel,
   clearPlanState,
 } = require("./core/plan_overlay");
@@ -105,6 +106,7 @@ function activate(context) {
     summarizeTablePlan,
     executeFgRunTask,
     runFgPlan,
+    refreshPlanForVisibleEditors,
     planCache,
     getPlanState: (filePath) => planCache.get(filePath) || null,
     openTableExplorer,
@@ -205,16 +207,12 @@ function activate(context) {
       if (payload && payload.filePath) {
         const doc = vscode.workspace.textDocuments.find((d) => d.uri.fsPath === payload.filePath);
         if (doc) {
+          planCache.delete(doc.uri.fsPath);
           runFgPlan(doc);
           return;
         }
       }
-      const editor = vscode.window.activeTextEditor;
-      if (editor && editor.document.languageId === LANGUAGE_ID) {
-        runFgPlan(editor.document);
-      } else {
-        refreshPlansForOpenTlaneDocs();
-      }
+      refreshPlanForVisibleEditors();
     }),
     vscode.commands.registerCommand("tlane.checkFile", () => {
       const editor = vscode.window.activeTextEditor;

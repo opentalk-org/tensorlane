@@ -158,12 +158,16 @@ pub(crate) async fn seed_tables(client: &Client, lowered: &Lowered, replace: &[S
             .find(|t| &t.name == table_name)
             .map(|t| t.options.clone())
             .unwrap_or_default();
-        topts.create_only = false;
+        let should_replace = replace.iter().any(|t| t == table_name);
+        topts.create_only = !should_replace;
         let batches = load_seed_batches(seed)?;
         if batches.is_empty() {
             client.rpc(Rpc::Declare { table: table_name.clone(), options: topts }, vec![]).await?;
-        } else {
-            client.rpc(Rpc::Define { table: table_name.clone(), options: topts }, batches).await?;
+        } else if let Err(e) =
+            client.rpc(Rpc::Define { table: table_name.clone(), options: topts }, batches).await
+            && (should_replace || !e.to_string().contains("already exists"))
+        {
+            return Err(e);
         }
     }
     Ok(())

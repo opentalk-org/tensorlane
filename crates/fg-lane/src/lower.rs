@@ -45,7 +45,7 @@ pub fn lower_with_vars(resolved: &Resolved, report: &CheckReport, extra_vars: &T
     let mut st = State { vars: resolved.vars.clone(), ..Default::default() };
     st.vars.merge(extra_vars.clone());
     st.const_binds.extend(st.vars.scalars.iter().map(|(k, v)| (k.clone(), v.clone())));
-    collect_deploy_config(&resolved.items, &st.vars.scalars, &mut st.tunes, &mut st.storage, &mut st.out);
+    collect_deploy_config(&base_dir, &resolved.items, &st.vars.scalars, &mut st.tunes, &mut st.storage, &mut st.out);
     let mut ctx = Lowerer { base_dir, report, st };
     ctx.lower_items(&resolved.items);
     let State { eph_bind, eph_col, writers_by_src, multi_tables, vars, mut out, .. } = ctx.st;

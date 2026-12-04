@@ -179,13 +179,37 @@ pub(crate) fn parse_exec(args: &[Arg], vars: &BTreeMap<String, Expr>) -> Exec {
     e
 }
 
-pub(crate) fn parse_storage_opts(args: &[Arg], vars: &BTreeMap<String, Expr>) -> TableOptions {
+fn resolve_store_path(base_dir: &Path, raw: &str) -> String {
+    if raw.contains("://") || Path::new(raw).is_absolute() {
+        return raw.to_owned();
+    }
+    let abs = std::fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+    let mut out = std::path::PathBuf::new();
+    for comp in abs.join(raw).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out.to_string_lossy().into_owned()
+}
+
+pub(crate) fn parse_storage_opts(
+    base_dir: &Path,
+    args: &[Arg],
+    vars: &BTreeMap<String, Expr>,
+) -> TableOptions {
     let index = match find_arg(args, "index").map(|a| &a.value) {
         Some(Expr::List(xs, _)) => xs.iter().filter_map(|x| eval_str_with(x, vars)).collect(),
         _ => Vec::new(),
     };
     TableOptions {
-        store: find_arg(args, "store").and_then(|a| eval_str_with(&a.value, vars)),
+        store: find_arg(args, "store")
+            .and_then(|a| eval_str_with(&a.value, vars))
+            .map(|s| resolve_store_path(base_dir, &s)),
         doc: find_arg(args, "doc").and_then(|a| eval_str_with(&a.value, vars)),
         index,
         ..Default::default()
@@ -224,6 +248,7 @@ pub(crate) fn parse_run_options(
 }
 
 pub(crate) fn collect_deploy_config(
+    base_dir: &Path,
     items: &[Item],
     vars: &BTreeMap<String, Expr>,
     tunes: &mut HashMap<String, Exec>,
@@ -234,14 +259,16 @@ pub(crate) fn collect_deploy_config(
         match item {
             Item::Project { name, args, .. } => {
                 out.project = Some(name.clone());
-                out.default_store = find_arg(args, "store").and_then(|a| eval_str_with(&a.value, vars));
+                out.default_store = find_arg(args, "store")
+                    .and_then(|a| eval_str_with(&a.value, vars))
+                    .map(|s| resolve_store_path(base_dir, &s));
             }
             Item::Tune { targets, args, .. } => {
                 let e = parse_exec(args, vars);
                 targets.iter().filter_map(expr_path).for_each(|n| _ = tunes.insert(n, e.clone()));
             }
             Item::Storage { target, args, .. } => {
-                expr_path(target).map(|n| storage.insert(n, parse_storage_opts(args, vars)));
+                expr_path(target).map(|n| storage.insert(n, parse_storage_opts(base_dir, args, vars)));
             }
             Item::Worker { name, args, .. } => out.workers.push(lower_worker(name, args, vars)),
             _ => {}

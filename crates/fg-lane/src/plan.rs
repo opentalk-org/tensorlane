@@ -100,10 +100,16 @@ pub fn plan_diff(
             (Some(op), Some(rk)) => match (ops_map.get(op.name.as_str()), rec_map.get(&rec_id)) {
                 (None, None) => PlanStatus::New,
                 (Some(&sk), _) if sk != op.op_key => PlanStatus::StaleOp,
-                (_, Some(&sr)) if sr != rk => PlanStatus::StaleRecipe,
+                (_, Some(&sr)) if sr != Key::default() && sr != op.op_key && sr != rk => {
+                    PlanStatus::StaleRecipe
+                }
                 _ => PlanStatus::Cached,
             },
-            _ if rec_map.contains_key(&rec_id) => PlanStatus::Cached,
+            _ if rec_map.contains_key(&rec_id)
+                || matches!(name, Name::Writer { table, .. } if rec_map.contains_key(&(table.as_str(), ""))) =>
+            {
+                PlanStatus::Cached
+            }
             _ => PlanStatus::New,
         };
         match status {

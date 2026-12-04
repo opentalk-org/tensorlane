@@ -214,16 +214,22 @@ function registerSidebar(context, helpers = {}) {
   function refreshWorkers() {
     workersProvider.refresh();
   }
-  function refreshAll() {
+  function refreshAll(opts = {}) {
     invalidateCache();
     lastContextKey = runContextKey(getActiveRunContext());
     refreshConnections();
     refreshTables();
     refreshJobs();
     refreshWorkers();
-    const doc = getActiveTlaneDoc();
-    if (doc && typeof helpers.runFgPlan === "function") {
-      helpers.runFgPlan(doc);
+    if (!opts || !opts.skipPlan) {
+      if (typeof helpers.refreshPlanForVisibleEditors === "function") {
+        helpers.refreshPlanForVisibleEditors();
+      } else {
+        const doc = getActiveTlaneDoc();
+        if (doc && typeof helpers.runFgPlan === "function") {
+          helpers.runFgPlan(doc);
+        }
+      }
     }
   }
 

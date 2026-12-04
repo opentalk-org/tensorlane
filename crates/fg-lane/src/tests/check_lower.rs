@@ -484,3 +484,63 @@ let merged $= [...raw[Metric], ...raw[Alert]]
     assert!(merged_sqls.iter().any(|s| s.contains("__fg_type = 'Metric'")));
     assert!(merged_sqls.iter().any(|s| s.contains("__fg_type = 'Alert'")));
 }
+
+#[test]
+fn plan_diff_matches_stored_op_key_and_tables_and_resolves_relative_store() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ops.py"), "def inc(x: int) -> int:\n    return x + 1\n").unwrap();
+    let tlane = dir.path().join("pipe.tlane");
+    std::fs::write(
+        &tlane,
+        r#"
+from python("./ops.py") import inc
+let items $= {
+  id: str
+  x: int
+  y $= inc(items.x)
+}
+let view_items $= sql`SELECT * FROM ${items}`
+let copy $= { from items }
+"#,
+    )
+    .unwrap();
+    let trun = dir.path().join("dev.trun");
+    std::fs::write(
+        &trun,
+        r#"
+import ./pipe.tlane
+project("demo", store = "./.fg_store")
+"#,
+    )
+    .unwrap();
+    let res = load_project(&trun).unwrap();
+    let rep = check(&res, false).unwrap();
+    let low = lower(&res, &rep);
+
+    // Bug 2: relative store resolves against dev.trun's parent directory, not CWD.
+    let expected = std::fs::canonicalize(dir.path()).unwrap().join(".fg_store");
+    assert_eq!(low.default_store.as_deref(), Some(expected.to_string_lossy().as_ref()));
+
+    // Bug 1: fg.recipes stores op.op_key (not recipe_key), and fg.tables marks views/writers cached.
+    let Node::Column { op, .. } = &low.graph.nodes[&Name::Column { table: "items".into(), column: "y".into() }]
+    else {
+        panic!("expected items.y");
+    };
+    let warm = plan_diff(
+        &low,
+        None,
+        &[],
+        &[
+            ("items".into(), "y".into(), op.op_key),
+            ("view_items".into(), String::new(), Key::default()),
+            ("copy".into(), String::new(), Key::default()),
+        ],
+    );
+    assert_eq!(warm.stale, 0, "matching op_key must not report stale(recipe): {:?}", warm.entries);
+    assert_eq!(warm.new_nodes, 0, "materialized view and writer must be cached: {:?}", warm.entries);
+    assert_eq!(warm.cached, warm.entries.len());
+
+    let stale = plan_diff(&low, None, &[], &[("items".into(), "y".into(), Key([7u8; 16]))]);
+    let y = stale.entries.iter().find(|e| e.node == "items.y").unwrap();
+    assert_eq!(y.status, PlanStatus::StaleRecipe);
+}

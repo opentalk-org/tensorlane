@@ -7,6 +7,7 @@ const { LANGUAGE_ID } = require("./constants");
 const { resolveFgBinary, resolveLocationArgs } = require("./fg_cli");
 const { parseTlaneDocument } = require("./parser");
 const { formatPlanStatusBadge, buildPlanDiffWebviewHtml } = require("./webview_html");
+const { getActiveRunContext } = require("../sidebar/trun_resolver");
 
 /**
  * Per-file cached `fg plan --json` state.
@@ -210,10 +211,13 @@ function runFgPlan(doc, onDone) {
   const filePath = doc.uri.fsPath;
   const parsed = parseTlaneDocument(doc.getText(), filePath);
   const loc = resolveLocationArgs(doc.uri, parsed.project, false);
+  const ctx = getActiveRunContext(filePath);
+  const useTrun = Boolean(ctx && ctx.trunPath && (!parsed.project || ctx.mode === "pinned"));
+  const planFile = useTrun ? ctx.trunPath : filePath;
+  const cwd = useTrun ? ctx.trunDir || path.dirname(ctx.trunPath) : path.dirname(filePath);
 
   const fgBin = resolveFgBinary(doc.uri);
-  const args = ["plan", filePath, "--json", ...loc.args];
-  const cwd = path.dirname(filePath);
+  const args = ["plan", planFile, "--json", ...loc.args];
 
   if (statusBarItem && vscode.window.activeTextEditor && vscode.window.activeTextEditor.document === doc) {
     statusBarItem.text = "$(sync~spin) Fieldgraph: planning…";
@@ -235,7 +239,7 @@ function runFgPlan(doc, onDone) {
       const msg = (stderr || stdout || err.message || "").trim();
       const missingStore =
         err.code === "ENOENT" ||
-        (!loc.hasLocation && !parsed.project) ||
+        (!loc.hasLocation && !parsed.project && !useTrun) ||
         /no store|project|not found|connect|store/i.test(msg);
       state = {
         report: null,
@@ -246,9 +250,13 @@ function runFgPlan(doc, onDone) {
     }
 
     planCache.set(filePath, state);
+    if (planFile && planFile !== filePath) {
+      planCache.set(planFile, state);
+    }
 
     for (const editor of vscode.window.visibleTextEditors) {
-      if (editor.document.uri.fsPath === filePath) {
+      const edPath = editor.document.uri.fsPath;
+      if (edPath === filePath || (planFile && edPath === planFile)) {
         applyPlanDecorationsToEditor(editor);
       }
     }
@@ -263,6 +271,12 @@ function runFgPlan(doc, onDone) {
     if (diffPanel) {
       diffPanel.webview.html = buildPlanDiffWebviewHtml(filePath, state);
     }
+    if (planFile && planFile !== filePath) {
+      const trunPanel = planDiffPanels.get(planFile);
+      if (trunPanel) {
+        trunPanel.webview.html = buildPlanDiffWebviewHtml(planFile, state);
+      }
+    }
 
     if (onDone) onDone(state);
   });
@@ -273,6 +287,24 @@ function refreshPlansForOpenTlaneDocs() {
     if (doc.languageId === LANGUAGE_ID && doc.uri.scheme === "file") {
       runFgPlan(doc);
     }
+  }
+}
+
+function refreshPlanForVisibleEditors() {
+  planCache.clear();
+  const refreshed = new Set();
+  for (const editor of vscode.window.visibleTextEditors) {
+    const doc = editor.document;
+    if (doc && doc.languageId === LANGUAGE_ID && doc.uri.scheme === "file") {
+      const p = doc.uri.fsPath;
+      if (!refreshed.has(p)) {
+        refreshed.add(p);
+        runFgPlan(doc);
+      }
+    }
+  }
+  if (refreshed.size === 0) {
+    refreshPlansForOpenTlaneDocs();
   }
 }
 
@@ -327,6 +359,7 @@ module.exports = {
   parsePlanJson,
   runFgPlan,
   refreshPlansForOpenTlaneDocs,
+  refreshPlanForVisibleEditors,
   openPlanDiffPanel,
   clearPlanState,
 };

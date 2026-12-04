@@ -10,7 +10,11 @@ const {
   resolveLocationArgs,
 } = require("../core/fg_cli");
 const { parseTlaneDocument } = require("../core/parser");
-const { planCache, summarizeTablePlan } = require("../core/plan_overlay");
+const {
+  planCache,
+  summarizeTablePlan,
+  refreshPlanForVisibleEditors,
+} = require("../core/plan_overlay");
 const { getActiveRunContext, getOverrideState } = require("../sidebar/trun_resolver");
 
 /** @type {Map<string, vscode.WebviewPanel>} */
@@ -54,15 +58,23 @@ function executeFgRunTask(payload) {
   }
 
   const override = getOverrideState();
+  const runCtx = getActiveRunContext(filePath);
   const isTrun = filePath.endsWith(".trun");
-  const loc = !isTrun || (override && override.mode === "manual")
+  const fileText = !isTrun ? readTextCached(filePath) || "" : "";
+  const parsedDoc = fileText ? parseTlaneDocument(fileText, filePath) : null;
+  const useTrun = Boolean(!isTrun && (!parsedDoc || !parsedDoc.project) && runCtx && runCtx.trunPath);
+  const runFile = useTrun ? runCtx.trunPath : filePath;
+  const runIsTrun = runFile.endsWith(".trun");
+  const loc = !runIsTrun || (override && override.mode === "manual")
     ? resolveLocationArgs(uri, null, false)
     : { args: [] };
   const target = payload && payload.target;
-  const spec = target ? `${filePath}::${target}` : filePath;
+  const spec = target ? `${runFile}::${target}` : runFile;
   const args = ["run", spec, ...loc.args];
-  const cwd = path.dirname(filePath);
-  const label = target ? `fg run ${target}` : `fg run ${path.basename(filePath)}`;
+  const cwd = runCtx && runCtx.trunPath && (runIsTrun || useTrun)
+    ? path.dirname(runCtx.trunPath)
+    : path.dirname(runFile);
+  const label = target ? `fg run ${target}` : `fg run ${path.basename(runFile)}`;
   const out = getRunOutputChannel();
   out.appendLine(`\n$ ${absFgPath} ${args.join(" ")}`);
 
@@ -110,8 +122,9 @@ function executeFgRunTask(payload) {
             return;
           }
           if (code === 0) {
-            vscode.commands.executeCommand("tlane.refreshPlan");
-            vscode.commands.executeCommand("tlane.refreshSidebar");
+            planCache.clear();
+            refreshPlanForVisibleEditors();
+            vscode.commands.executeCommand("tlane.refreshSidebar", { skipPlan: true });
             vscode.window.showInformationMessage(`Completed ${label}.`);
           } else {
             const summary = cleanFgStderr(stderrBuf) || `exited with code ${code}`;

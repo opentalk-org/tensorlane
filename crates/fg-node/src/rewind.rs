@@ -341,7 +341,8 @@ impl Range {
             self.void(stale, sink);
         }
         self.past.retain(|l| l.k < k);
-        (self.restarts, self.run, self.mark) = (self.restarts + 1, None, BTreeMap::new());
+        (self.status, self.restarts, self.run, self.mark) =
+            (ChainStatus::Open, self.restarts + 1, None, BTreeMap::new());
         let check = !self.spec.refresh && self.chain.bucket.is_none();
         let cutoff = self.chain.candidate().filter(|_| check).map(Cutoff::Hashing);
         (self.cutoff, self.held) = (cutoff, Some((VecDeque::new(), 0)));
@@ -360,7 +361,7 @@ impl Range {
             Box::pin(self.feed(Event::Rows { input, batch, file: files[0] }, sink)).await?;
             let edited = gone.get(&input).map_or(&[][..], Vec::as_slice);
             let lost = fed.get(&input).filter(|f| !edited.iter().any(|r| r.contains(f)));
-            if lost > self.seen.get(&input) {
+            if lost > self.seen.get(&input) && self.ended.contains(&input) {
                 let table = &self.spec.streams[input as usize].table;
                 return Err(Error::Failed(format!(
                     "rewinding {table} lost live rows read past the lease version"
