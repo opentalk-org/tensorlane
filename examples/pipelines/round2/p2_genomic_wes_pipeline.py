@@ -23,9 +23,8 @@ import tempfile
 import time
 import zlib
 from collections.abc import Iterator
-from typing import TypedDict
-
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -540,8 +539,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p2_wes_") as tmp:
         store = os.path.join(tmp, "store")
         p = fg.project("genomic_wes_pipeline", store=store)
-        p.append("samples", [make_sample_row(i) for i in range(80)])
-        p.append("gene_panel", make_gene_panel())
+        p.append("genomic_wes_pipeline.p2_genomic_wes_pipeline.samples", [make_sample_row(i) for i in range(80)])
+        p.append("genomic_wes_pipeline.p2_genomic_wes_pipeline.gene_panel", make_gene_panel())
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk

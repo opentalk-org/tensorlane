@@ -241,7 +241,7 @@ def main() -> None:
 
         t0 = time.perf_counter()
         p = fg.project("ml_notebook_churn", store=store_dir)
-        p.replace("samples", make_samples(2000, 0))
+        p.replace("ml_notebook_churn.p3_ml_notebook_churn.samples", make_samples(2000, 0))
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TRUN_PATH)
@@ -256,7 +256,7 @@ def main() -> None:
         record("3_warm_rerun", time.perf_counter() - t0, {"status": j_warm.status})
 
         t0 = time.perf_counter()
-        p.append("samples", make_samples(200, start_idx=2000))
+        p.append("ml_notebook_churn.p3_ml_notebook_churn.samples", make_samples(200, start_idx=2000))
         j_inc = p.run_lane(TRUN_PATH, target="notebook_eval").wait(60)
         record("4_append_200_and_rerun", time.perf_counter() - t0, {"status": j_inc.status})
 

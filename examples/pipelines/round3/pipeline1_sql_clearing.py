@@ -105,7 +105,8 @@ def main() -> None:
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="fg_p1_clearing_") as tmp:
         p = fg.project("p1_sql_clearing", store=os.path.join(tmp, "store"))
-        p.append("trades", make_initial_trades())
+        ns = "p1_sql_clearing.pipeline1_sql_clearing"
+        p.append(f"{ns}.trades", make_initial_trades())
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -121,10 +122,10 @@ def main() -> None:
             f"wave1_self_join failed: {job2.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )
 
-        legs = p.sql("SELECT * FROM ledger_legs").to_pylist()
-        bals = p.sql("SELECT * FROM account_balances").to_pylist()
-        wash = p.sql("SELECT * FROM wash_trade_pairs").to_pylist()
-        alerts = p.sql("SELECT * FROM risk_alerts").to_pylist()
+        legs = p.sql(f"SELECT * FROM {ns}.ledger_legs").to_pylist()
+        bals = p.sql(f"SELECT * FROM {ns}.account_balances").to_pylist()
+        wash = p.sql(f"SELECT * FROM {ns}.wash_trade_pairs").to_pylist()
+        alerts = p.sql(f"SELECT * FROM {ns}.risk_alerts").to_pylist()
         print(
             f"SQL CLEARING FINISHED in {time.monotonic() - t0:.2f}s "
             f"(legs={len(legs)}, balances={len(bals)}, wash={len(wash)}, alerts={len(alerts)})"

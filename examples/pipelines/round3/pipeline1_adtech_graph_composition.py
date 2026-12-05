@@ -299,8 +299,9 @@ def main() -> None:
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="fg_adtech_") as tmp:
         p = fg.project("adtech_r3", store=os.path.join(tmp, "store"))
-        p.append("us_events", make_events("US", "USD"))
-        p.append("eu_events", make_events("EU", "EUR"))
+        ns = "adtech_r3.pipeline1_adtech_graph_composition"
+        p.append(f"{ns}.us_events", make_events("US", "USD"))
+        p.append(f"{ns}.eu_events", make_events("EU", "EUR"))
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -311,8 +312,8 @@ def main() -> None:
         assert job.status == "succeeded", (
             f"job failed: {job.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )
-        alerts = p.sql("SELECT * FROM global_alerts").to_pylist()
-        roi = p.sql("SELECT * FROM us_roi").to_pylist()
+        alerts = p.sql(f"SELECT * FROM {ns}.global_alerts").to_pylist()
+        roi = p.sql(f"SELECT * FROM {ns}.us_roi").to_pylist()
         print(f"ADTECH FINISHED in {time.monotonic() - t0:.2f}s (global_alerts={len(alerts)}, us_roi={len(roi)})")
 
 

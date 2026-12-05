@@ -193,8 +193,9 @@ def main() -> None:
         rows, expected_bytes, frame0_bytes = make_media_rows(src_dir)
 
         p = fg.project("p2_multimodal_blobs", store=os.path.join(tmp, "store"))
-        p.append("media", rows)
-        p.append("zip_test", [{"id": "z1"}])
+        ns = "p2_multimodal_blobs.pipeline2_multimodal_blobs"
+        p.append(f"{ns}.media", rows)
+        p.append(f"{ns}.zip_test", [{"id": "z1"}])
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -205,7 +206,7 @@ def main() -> None:
         assert job_a.status == "succeeded", (
             f"phase_a failed: {job_a.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )
-        m_rows = {r["_id"]: r for r in p.sql("SELECT * FROM media ORDER BY _pos").to_pylist()}
+        m_rows = {r["_id"]: r for r in p.sql(f"SELECT * FROM {ns}.media ORDER BY _pos").to_pylist()}
         for mid, raw in expected_bytes.items():
             assert m_rows[mid]["rinfo"]["full_sha"] == _sha(raw)
         assert m_rows["m_large"]["binfo"]["f0_sha"] == _sha(frame0_bytes)
@@ -214,7 +215,7 @@ def main() -> None:
         assert job_z.status == "succeeded", (
             f"zip_check failed: {job_z.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )
-        z_rows = p.sql("SELECT _id, txt FROM zip_test").to_pylist()
+        z_rows = p.sql(f"SELECT _id, txt FROM {ns}.zip_test").to_pylist()
         assert z_rows[0]["txt"] == "zip:z1"
         print(f"MULTIMODAL BLOBS FINISHED in {time.monotonic() - t0:.2f}s (media={len(m_rows)}, zip={z_rows[0]['txt']})")
 

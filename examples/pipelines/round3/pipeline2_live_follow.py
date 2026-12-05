@@ -128,8 +128,9 @@ def main() -> None:
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="fg_p2_live_") as tmp:
         p = fg.project("p2_live_follow", store=os.path.join(tmp, "store"))
-        p.append("orders", make_orders())
-        p.append("live_orders", make_live_orders())
+        ns = "p2_live_follow.pipeline2_live_follow"
+        p.append(f"{ns}.orders", make_orders())
+        p.append(f"{ns}.live_orders", make_live_orders())
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -140,9 +141,9 @@ def main() -> None:
         assert job.status == "succeeded", (
             f"catchup_finite failed: {job.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )
-        pos = p.sql("SELECT * FROM account_positions").to_pylist()
-        enr = p.sql("SELECT * FROM enriched_orders").to_pylist()
-        tot = p.sql("SELECT * FROM order_totals").to_pylist()
+        pos = p.sql(f"SELECT * FROM {ns}.account_positions").to_pylist()
+        enr = p.sql(f"SELECT * FROM {ns}.enriched_orders").to_pylist()
+        tot = p.sql(f"SELECT * FROM {ns}.order_totals").to_pylist()
         assert len(enr) == 4
         assert len(tot) == 3
         print(

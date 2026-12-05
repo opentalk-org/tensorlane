@@ -361,7 +361,7 @@ impl Lowerer<'_> {
                 let (Some(root), chain) = field_chain(base, field) else {
                     return const_param(&expr_to_json_with(expr, &self.st.vars.scalars));
                 };
-                if Some(root) == table || self.report.tables.contains_key(root) {
+                if Some(root) == table || self.report.tables.contains_key(root) || self.report.views.contains(root) {
                     let k = (root.to_string(), chain[0].clone());
                     let column = self.st.eph_col.get(&k).cloned().unwrap_or(k.1);
                     Param::Column { column, fields: chain[1..].to_vec() }

@@ -196,10 +196,11 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="fg_p2_supply_") as tmp:
         p = fg.project("supply_chaos_r3", store=os.path.join(tmp, "store"))
-        p.append("parcels", make_parcels())
-        p.append("orders", make_orders())
+        ns = "supply_chaos_r3.pipeline2_supply_chain_chaos"
+        p.append(f"{ns}.parcels", make_parcels())
+        p.append(f"{ns}.orders", make_orders())
         p.append(
-            "flaky_crash_tbl",
+            f"{ns}.flaky_crash_tbl",
             [{"id": f"fc{i}", "tag": "crash_once" if i == 2 else "ok"} for i in range(6)],
         )
 
@@ -221,8 +222,8 @@ def main() -> None:
             f"tight_pool_dag failed: {j3.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )
 
-        out1 = p.sql("SELECT _id FROM parcels").to_pylist()
-        legs = p.sql("SELECT _id FROM legs").to_pylist()
+        out1 = p.sql(f"SELECT _id FROM {ns}.parcels").to_pylist()
+        legs = p.sql(f"SELECT _id FROM {ns}.legs").to_pylist()
         print(f"SUPPLY CHAIN FINISHED in {time.monotonic() - t0:.2f}s (parcels={len(out1)}, legs={len(legs)})")
 
 

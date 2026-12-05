@@ -227,12 +227,13 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="fg_p3_red_") as tmp:
         p = fg.project("p3_reducers", store=os.path.join(tmp, "store"))
+        ns = "p3_reducers.pipeline3_reducers_keep_refresh_actor"
         feat_rows = make_feature_rows(20)
-        p.append("calib_split", feat_rows)
-        p.append("raw_features", feat_rows)
-        p.append("docs", [{"id": f"d{i}", "val": i + 1, "even": i % 2 == 0} for i in range(8)])
-        p.append("sampled_tbl", [{"id": f"s{i}", "x": float(i)} for i in range(20)])
-        p.append("sensor_data", [{"id": f"sn{i}", "x": float(i + 1), "corrupt": False} for i in range(10)])
+        p.append(f"{ns}.calib_split", feat_rows)
+        p.append(f"{ns}.raw_features", feat_rows)
+        p.append(f"{ns}.docs", [{"id": f"d{i}", "val": i + 1, "even": i % 2 == 0} for i in range(8)])
+        p.append(f"{ns}.sampled_tbl", [{"id": f"s{i}", "x": float(i)} for i in range(20)])
+        p.append(f"{ns}.sensor_data", [{"id": f"sn{i}", "x": float(i + 1), "corrupt": False} for i in range(10)])
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -245,8 +246,8 @@ def main() -> None:
                 f"{target} failed: {job.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
             )
 
-        norm_rows = p.sql("SELECT _id, norm FROM raw_features").to_pylist()
-        chunk_rows = p.sql("SELECT _id FROM chunks").to_pylist()
+        norm_rows = p.sql(f"SELECT _id, norm FROM {ns}.raw_features").to_pylist()
+        chunk_rows = p.sql(f"SELECT _id FROM {ns}.chunks").to_pylist()
         print(
             f"REDUCERS FINISHED in {time.monotonic() - t0:.2f}s "
             f"(norm_rows={len(norm_rows)}, chunks={len(chunk_rows)})"

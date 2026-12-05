@@ -21,14 +21,12 @@ Total: 106 ops + 2 stored SQL views = 108 DAG nodes.
 from __future__ import annotations
 
 import math
+import os
 import random
 import tempfile
-import time
 from collections.abc import Iterator
-from typing import TypedDict
-
-import os
 from pathlib import Path
+from typing import TypedDict
 
 import fieldgraph as fg
 
@@ -887,8 +885,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p1_genomics_100op_") as tmpdir:
         store_dir = os.path.join(tmpdir, "store")
         p = fg.project("genomics_100op", store=store_dir)
-        p.append("patients", make_patients(200))
-        p.append("variants", make_variants(300, n_patients=200))
+        p.append("genomics_100op.p1_genomics_100op.patients", make_patients(200))
+        p.append("genomics_100op.p1_genomics_100op.variants", make_variants(300, n_patients=200))
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk

@@ -623,7 +623,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p3_") as tmpdir:
         t0 = time.perf_counter()
         p = fg.project("p3_feature_dag", store=tmpdir)
-        p.replace("orders", make_orders(600, start=0))
+        p.replace("p3_feature_dag.p3_feature_dag_100ops.orders", make_orders(600, start=0))
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TRUN_PATH)
@@ -658,7 +658,7 @@ def main() -> None:
         )
 
         t0 = time.perf_counter()
-        p.append("orders", make_orders(20, start=600))
+        p.append("p3_feature_dag.p3_feature_dag_100ops.orders", make_orders(20, start=600))
         j_inc = p.run_lane(TRUN_PATH, target="cold_102ops").wait(60)
         report["phases"].append(
             {

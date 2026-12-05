@@ -25,7 +25,6 @@ import math
 import os
 import random
 import tempfile
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import TypedDict
@@ -358,8 +357,7 @@ def extract_hotspot_patches(
     grid = np.asarray(burn_grid, dtype=np.float32)
     # Pick top 4 cells above threshold (at least 2 per scene)
     order = np.argsort(grid)[::-1]
-    emitted = 0
-    for cell_idx in order[:5]:
+    for emitted, cell_idx in enumerate(order[:5]):
         val = float(grid[cell_idx])
         if emitted >= 2 and val < 0.72:
             break
@@ -375,7 +373,6 @@ def extract_hotspot_patches(
             "fwi": fwi,
             "anomaly_score": anomaly_score,
         }
-        emitted += 1
 
 
 def patch_severity_batch(burn_val: list[float], fwi: list[float], anomaly_score: list[float]) -> list[PatchSeverity]:
@@ -501,9 +498,9 @@ def main() -> None:
         scene_rows, parcel_rows, wx_rows = generate_satellite_dataset(raw_dir, n_scenes=32)
 
         p = fg.project(f"eo_satellite_{os.getpid()}", store=store_dir)
-        p.append("scenes", scene_rows)
-        p.append("parcels", parcel_rows)
-        p.append("weather_stations", wx_rows)
+        p.append("eo_satellite.p2_eo_satellite.scenes", scene_rows)
+        p.append("eo_satellite.p2_eo_satellite.parcels", parcel_rows)
+        p.append("eo_satellite.p2_eo_satellite.weather_stations", wx_rows)
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk

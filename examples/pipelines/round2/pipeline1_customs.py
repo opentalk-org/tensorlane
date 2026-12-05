@@ -116,7 +116,7 @@ def main() -> None:
     rows = make_shipments(120)
     with tempfile.TemporaryDirectory(prefix="fg_p1_customs_") as tmpdir:
         p = fg.project("customs_hs_triage", store=tmpdir)
-        p.append("shipments", rows)
+        p.append("customs_hs_triage.pipeline1_customs.shipments", rows)
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -127,7 +127,7 @@ def main() -> None:
         job.wait(60)
         assert job.status == "succeeded", f"Expected succeeded, got {job.status}"
 
-        res = p.sql("SELECT _id, declared_value_usd, weight_kg, hs, duty FROM shipments").to_pylist()
+        res = p.sql("SELECT _id, declared_value_usd, weight_kg, hs, duty FROM customs_hs_triage.pipeline1_customs.shipments").to_pylist()
         assert len(res) == 120
         assert all(r["duty"] is not None for r in res)
         print("PIPELINE 1 (Customs) PASSED ALL CHECKS!")

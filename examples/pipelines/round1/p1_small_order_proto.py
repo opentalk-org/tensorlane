@@ -227,7 +227,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p1_") as tmpdir:
         t0 = time.perf_counter()
         p = fg.project("p1_orders", store=tmpdir)
-        p.replace("orders", make_orders(200, start=0))
+        p.replace("p1_orders.p1_small_order_proto.orders", make_orders(200, start=0))
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TRUN_PATH)
@@ -247,7 +247,7 @@ def main() -> None:
         t_cold = time.perf_counter() - t0
         t_get0 = time.perf_counter()
         sum_v1 = p.get("summary")
-        risk_col = p.get("orders.risk")
+        risk_col = p.get("p1_orders.p1_small_order_proto.orders.risk")
         t_get = time.perf_counter() - t_get0
         report["phases"].append(
             {
@@ -282,7 +282,7 @@ def main() -> None:
             SELECT merchant,
                    COUNT(*) AS n_orders,
                    ROUND(AVG(risk['score']), 2) AS avg_score
-            FROM orders
+            FROM p1_orders.p1_small_order_proto.orders
             GROUP BY merchant
             ORDER BY avg_score DESC
             """
@@ -302,7 +302,7 @@ def main() -> None:
         j_diag = p.run_lane(TRUN_PATH, target="single_use_diag").wait(120)
         t_diag_run = time.perf_counter() - t0
         t_get0 = time.perf_counter()
-        diag_vals = p.get("orders.diag")
+        diag_vals = p.get("p1_orders.p1_small_order_proto.orders.diag")
         t_diag_get = time.perf_counter() - t_get0
         escalations = sum(1 for x in diag_vals if x and x.startswith("ESCALATE:"))
         none_count = sum(1 for x in diag_vals if x is None)
@@ -321,7 +321,7 @@ def main() -> None:
 
         # 6. Append 10 rows + incremental rerun
         t0 = time.perf_counter()
-        p.append("orders", make_orders(10, start=200))
+        p.append("p1_orders.p1_small_order_proto.orders", make_orders(10, start=200))
         t_app = time.perf_counter() - t0
         t0 = time.perf_counter()
         j_inc = p.run_lane(TRUN_PATH, target="cold_run").wait(120)

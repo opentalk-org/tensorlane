@@ -258,8 +258,9 @@ def main() -> None:
         assets = tmp_path / "assets"
         assets.mkdir()
         p = fg.project("p2_trainer", store=str(tmp_path / "store"))
+        ns = "p2_trainer.pipeline2_checkpoint_blobs_gc"
         rows = make_dataset_rows(assets, n=12)
-        p.append("train_data", rows)
+        p.append(f"{ns}.train_data", rows)
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -272,7 +273,7 @@ def main() -> None:
         assert job1.status == "succeeded", (
             f"job failed: {job1.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )
-        ckpts = p.sql("SELECT _id, epoch, verified FROM ckpts ORDER BY _pos").to_pylist()
+        ckpts = p.sql(f"SELECT _id, epoch, verified FROM {ns}.ckpts ORDER BY _pos").to_pylist()
         ref = reference_epochs(rows)
         assert len(ckpts) == len(ref), f"expected {len(ref)} ckpts, got {len(ckpts)}"
         print(f"CHECKPOINT BLOBS FINISHED in {time.monotonic() - t0:.2f}s (ckpts={len(ckpts)})")

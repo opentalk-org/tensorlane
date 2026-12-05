@@ -460,10 +460,10 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p3_robotics_") as tmpdir:
         store_dir = str(Path(tmpdir) / "store")
         p = fg.project(f"robotics_fleet_{os.getpid()}", store=store_dir)
-        p.append("lidar_raw", make_lidar_rows(0, 120, seed=11))
-        p.append("vision_raw", make_vision_rows(0, 120, seed=22))
-        p.append("override_raw", make_override_rows(0, 60, seed=33))
-        p.append("live_missions", make_missions(0, 15))
+        p.append("robotics_fleet.p3_robotics_fleet.lidar_raw", make_lidar_rows(0, 120, seed=11))
+        p.append("robotics_fleet.p3_robotics_fleet.vision_raw", make_vision_rows(0, 120, seed=22))
+        p.append("robotics_fleet.p3_robotics_fleet.override_raw", make_override_rows(0, 60, seed=33))
+        p.append("robotics_fleet.p3_robotics_fleet.live_missions", make_missions(0, 15))
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk

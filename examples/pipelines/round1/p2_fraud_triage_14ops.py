@@ -522,8 +522,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p2_") as tmpdir:
         t0 = time.perf_counter()
         p = fg.project("p2_fraud_triage", store=tmpdir)
-        p.replace("merchants", make_merchants(40))
-        p.replace("orders", make_orders(3000, start=0))
+        p.replace("p2_fraud_triage.p2_fraud_triage_14ops.merchants", make_merchants(40))
+        p.replace("p2_fraud_triage.p2_fraud_triage_14ops.orders", make_orders(3000, start=0))
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TRUN_PATH)
@@ -563,7 +563,7 @@ def main() -> None:
 
         # 4. Incremental append 50 orders + rerun
         t0 = time.perf_counter()
-        p.append("orders", make_orders(50, start=3000))
+        p.append("p2_fraud_triage.p2_fraud_triage_14ops.orders", make_orders(50, start=3000))
         j_inc = p.run_lane(TRUN_PATH, target="cold_run").wait(60)
         report["phases"].append(
             {

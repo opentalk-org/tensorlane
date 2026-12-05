@@ -403,7 +403,7 @@ def main() -> None:
         t_def = time.perf_counter()
         url_rows = generate_urls(1000, str(attempt_dir), seed=101)
         p = fg.project("resilient_crawler", store=str(store_dir))
-        p.replace("urls", url_rows)
+        p.replace("resilient_crawler.p2_resilient_crawler_etl.urls", url_rows)
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TRUN_PATH)

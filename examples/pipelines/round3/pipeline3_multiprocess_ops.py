@@ -107,7 +107,8 @@ def main() -> None:
         blob_dir = Path(tmp) / "blobs"
         blob_dir.mkdir()
         p = fg.project("enterprise_lakehouse", store=os.path.join(tmp, "store"))
-        p.append("shipments", make_shipments(blob_dir, n=12, include_bad=True))
+        ns = "enterprise_lakehouse.pipeline3_multiprocess_ops"
+        p.append(f"{ns}.shipments", make_shipments(blob_dir, n=12, include_bad=True))
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -118,8 +119,8 @@ def main() -> None:
         assert job.status == "partial", (
             f"expected partial for initial_ingest (ship_bad negative weight), got {job.status}"
         )
-        legs = p.sql("SELECT _id FROM shipment_legs").to_pylist()
-        hi = p.sql("SELECT _id FROM high_risk_shipments").to_pylist()
+        legs = p.sql(f"SELECT _id FROM {ns}.shipment_legs").to_pylist()
+        hi = p.sql(f"SELECT _id FROM {ns}.high_risk_shipments").to_pylist()
         errs = p.sql("SELECT _id, op, error_type FROM fg.errors").to_pylist()
         print(
             f"MULTIPROCESS OPS FINISHED in {time.monotonic() - t0:.2f}s "

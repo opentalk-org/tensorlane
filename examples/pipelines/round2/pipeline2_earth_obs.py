@@ -468,7 +468,7 @@ def main() -> None:
         initial_rows = make_parcel_rows(tile_dir, start_idx=0, count=80)
 
         p = fg.project("earth_obs_crop_health", store=store_dir)
-        p.append("parcels", initial_rows)
+        p.append("earth_obs_crop_health.pipeline2_earth_obs.parcels", initial_rows)
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk

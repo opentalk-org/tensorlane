@@ -96,7 +96,7 @@ def extract_entities(doc_id: str, tenant: str, body: str | None, score: float | 
     words = (body or "").strip().split()
     seen = set()
     for w in words:
-        if w.startswith("#") or w.startswith("@"):
+        if w.startswith(("#", "@")):
             kind = "tag" if w.startswith("#") else "mention"
             name = w[1:].lower()
             if (kind, name) in seen:
@@ -183,7 +183,8 @@ def main() -> None:
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="fg_p1_kg_") as tmp:
         p = fg.project("p1_kg_crud", store=os.path.join(tmp, "store"))
-        p.append("docs", make_initial_docs())
+        ns = "p1_kg_crud.pipeline1_kg_crud_evolution"
+        p.append(f"{ns}.docs", make_initial_docs())
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -195,12 +196,12 @@ def main() -> None:
             f"Phase A failed: {job.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )
 
-        d_rows = assert_unique_ids(p, "docs")
-        c_rows = assert_unique_ids(p, "chunks")
-        e_rows = assert_unique_ids(p, "entities")
-        k_rows = assert_unique_ids(p, "kg_edges")
-        ae_rows = assert_unique_ids(p, "active_entities")
-        si_rows = assert_unique_ids(p, "search_index")
+        d_rows = assert_unique_ids(p, f"{ns}.docs")
+        c_rows = assert_unique_ids(p, f"{ns}.chunks")
+        e_rows = assert_unique_ids(p, f"{ns}.entities")
+        k_rows = assert_unique_ids(p, f"{ns}.kg_edges")
+        ae_rows = assert_unique_ids(p, f"{ns}.active_entities")
+        si_rows = assert_unique_ids(p, f"{ns}.search_index")
         assert len(d_rows) == 3
         assert len(c_rows) == 7
         assert len(e_rows) == 5

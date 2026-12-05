@@ -72,7 +72,8 @@ def main() -> None:
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="fg_p3_async_") as tmp:
         p = fg.project("p3_async_chaos", store=os.path.join(tmp, "store"))
-        p.append("docs", make_docs(32))
+        ns = "p3_async_chaos.pipeline3_async_chaos"
+        p.append(f"{ns}.docs", make_docs(32))
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -83,9 +84,9 @@ def main() -> None:
         assert job.status == "succeeded", (
             f"phase_a failed: {job.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )
-        findings = p.sql("SELECT _id FROM findings").to_pylist()
-        hp = p.sql("SELECT _id FROM hp_findings").to_pylist()
-        feed = p.sql("SELECT _id FROM knowledge_feed").to_pylist()
+        findings = p.sql(f"SELECT _id FROM {ns}.findings").to_pylist()
+        hp = p.sql(f"SELECT _id FROM {ns}.hp_findings").to_pylist()
+        feed = p.sql(f"SELECT _id FROM {ns}.knowledge_feed").to_pylist()
         assert len(findings) == 64
         assert len(hp) == 64
         assert len(feed) == 64 + 32

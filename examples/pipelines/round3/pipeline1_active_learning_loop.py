@@ -251,8 +251,9 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p1_rl_") as tmp:
         store = str(Path(tmp) / "store")
         p = fg.project("p1_rl", store=store)
+        ns = "p1_rl.pipeline1_active_learning_loop"
         seeds = make_seeds()
-        p.append("seed_data", seeds)
+        p.append(f"{ns}.seed_data", seeds)
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -265,9 +266,9 @@ def main() -> None:
             f"job failed: {job.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
         )
 
-        ref_pols, ref_evals, ref_res = reference_simulate(seeds, max_steps=4, batch_per_step=4)
+        ref_pols, _ref_evals, ref_res = reference_simulate(seeds, max_steps=4, batch_per_step=4)
         pol_rows = p.sql(
-            "SELECT _id, step, weights, bias FROM policy_raw WHERE _id LIKE 'pol-%' ORDER BY _pos"
+            f"SELECT _id, step, weights, bias FROM {ns}.policy_raw WHERE _id LIKE 'pol-%' ORDER BY _pos"
         ).to_pylist()
         assert len(pol_rows) == len(ref_pols), f"expected {len(ref_pols)} policies, got {len(pol_rows)}"
 

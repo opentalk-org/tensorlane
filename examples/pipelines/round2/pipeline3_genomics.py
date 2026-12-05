@@ -384,7 +384,7 @@ def timer():
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p3_genomics_") as tmpdir:
         p = fg.project("clinical_genomics_v1", store=tmpdir)
-        p.append("samples", make_samples(0, 60))
+        p.append("clinical_genomics_v1.pipeline3_genomics.samples", make_samples(0, 60))
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk

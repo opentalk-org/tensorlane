@@ -339,7 +339,7 @@ def main() -> None:
         t_def = time.perf_counter()
         init_tickets = make_tickets(0, 30, seed=7, spam_ratio=0.15)
         p = fg.project("live_ticket_triage", store=str(store_dir))
-        p.replace("tickets", init_tickets)
+        p.replace("live_ticket_triage.p3_live_ticket_triage.tickets", init_tickets)
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TRUN_PATH)
@@ -352,7 +352,7 @@ def main() -> None:
         report["phases"].append(summarize_job(p, j_batch, "Phase 2: iterative_batch_reclassify", time.perf_counter() - t1))
 
         t2 = time.perf_counter()
-        p.append("tickets", make_tickets(30, 15, seed=200, spam_ratio=0.12))
+        p.append("live_ticket_triage.p3_live_ticket_triage.tickets", make_tickets(30, 15, seed=200, spam_ratio=0.12))
         j_inc = p.run_lane(TRUN_PATH, target="iterative_batch_reclassify").wait(60)
         report["phases"].append(summarize_job(p, j_inc, "Phase 3: incremental_append_15", time.perf_counter() - t2))
 

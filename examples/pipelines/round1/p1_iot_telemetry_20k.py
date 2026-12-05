@@ -475,8 +475,8 @@ def main() -> None:
         readings_data = make_readings(0, 20_000, 40)
         t_gen = time.perf_counter()
 
-        p.replace("devices", devices_data)
-        p.replace("readings", readings_data)
+        p.replace("iot_telemetry_20k.p1_iot_telemetry_20k.devices", devices_data)
+        p.replace("iot_telemetry_20k.p1_iot_telemetry_20k.readings", readings_data)
         t_ingest = time.perf_counter()
 
         chk = p.check_lane(TRUN_PATH)
@@ -510,7 +510,7 @@ def main() -> None:
 
         # Phase 5: Append 2,000 readings + incremental rerun
         t0 = time.perf_counter()
-        p.append("readings", make_readings(20_000, 2_000, 40))
+        p.append("iot_telemetry_20k.p1_iot_telemetry_20k.readings", make_readings(20_000, 2_000, 40))
         dt_app = time.perf_counter() - t0
         fmt_phase("5a. Append 2,000 readings", dt_app)
         t0 = time.perf_counter()
