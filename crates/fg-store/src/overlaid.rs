@@ -24,8 +24,10 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub(crate) struct Part {
     pub(crate) store: Store,
-    pub(crate) ds: Arc<Dataset>,
-    pub(crate) fragment: Fragment,
+    pub(crate) ds: Option<Arc<Dataset>>,
+    pub(crate) fragment: Option<Fragment>,
+    pub(crate) frag_id: FileId,
+    pub(crate) ext: Option<crate::ext_parquet::ExtMeta>,
     pub(crate) files: Arc<Vec<File>>,
     pub(crate) data: usize,
     pub(crate) recipes: Vec<Recipe>,
@@ -45,7 +47,7 @@ type Batches = BoxStream<'static, DfResult<RecordBatch>>;
 
 impl Part {
     async fn cells(&self, r: &Recipe) -> Result<Cells> {
-        let id = FileId(self.fragment.id);
+        let id = self.frag_id;
         let on = |f: &&File| f.fragment == id && f.id != id && f.column_name.as_ref() == Some(&r.column);
         let files = self.files.iter().filter(on).filter(|f| f.op_key.is_some_and(|k| r.keys.contains(&k)));
         let runs = try_join_all(files.map(|f| cellrun_io::read_cached(&self.store, f))).await?;
@@ -61,18 +63,20 @@ impl Part {
             .filter(|(_, i)| **i < self.data)
             .map(|(j, _)| self.schema.field(j).name().clone())
             .collect();
+        if let Some(ext) = &self.ext {
+            return crate::ext_parquet::stream_shard(ext.clone(), self.frag_id, data, self.rows.clone()).await;
+        }
+        let ds = self.ds.as_ref().expect("lance part has dataset");
+        let fragment = self.fragment.as_ref().expect("lance part has fragment");
         let Some(rows) = &self.rows else {
-            let mut scan = self.ds.scan();
-            let scan =
-                scan.with_fragments(vec![self.fragment.clone()]).project(&data).map_err(lance_error)?;
+            let mut scan = ds.scan();
+            let scan = scan.with_fragments(vec![fragment.clone()]).project(&data).map_err(lance_error)?;
             let rows = scan.with_row_address().try_into_stream().await.map_err(lance_error)?;
             return Ok(rows.map_err(|e| External(Box::new(e))).boxed());
         };
-        let addrs: Vec<u64> =
-            rows.iter().map(|o| u64::from(RowAddr::new(FileId(self.fragment.id), *o))).collect();
-        let taken = self
-            .ds
-            .take_rows(&addrs, self.ds.schema().project(&data).map_err(lance_error)?)
+        let addrs: Vec<u64> = rows.iter().map(|o| u64::from(RowAddr::new(self.frag_id, *o))).collect();
+        let taken = ds
+            .take_rows(&addrs, ds.schema().project(&data).map_err(lance_error)?)
             .await
             .map_err(lance_error)?;
         let mut columns: Vec<(String, ArrayRef)> =

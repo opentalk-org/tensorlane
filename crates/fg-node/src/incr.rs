@@ -41,6 +41,7 @@ pub(crate) struct Incr {
     route: (TableId, usize, Option<usize>),
     skip: BTreeMap<TableId, BTreeSet<FileId>>,
     lookup: Option<Lookup>,
+    init_voids: Vec<PosRange>,
     voided: Vec<PosRange>,
     seen: (HashSet<String>, HashSet<String>),
     pending_drive: Vec<(FileId, RecordBatch)>,
@@ -100,7 +101,7 @@ async fn emit(
 }
 
 impl Incr {
-    pub(crate) fn new(
+    pub(crate) async fn new(
         seed: IncrSeed,
         view: &crate::view::View,
         tables: &[TableId],
@@ -112,10 +113,25 @@ impl Incr {
         let d_idx = (0..tables.len()).find(|&i| view.positions_of(i) == Some(false))?;
         let t0 = tables[d_idx];
         let (cur0, prev0) = (seed.heads.iter().find(|h| h.0 == t0)?, seed.since.iter().find(|s| s.0 == t0)?);
-        if !seed.live_edges.contains(&t0) || cur0.1 != prev0.1 {
+        if cur0.1 < prev0.1 || (cur0.1 == prev0.1 && !seed.live_edges.contains(&t0)) {
             return None;
         }
-        let mut skip = BTreeMap::from([(t0, live_frags(&seed.files, t0))]);
+        let mut skip_t0 = live_frags(&seed.files, t0);
+        let mut init_voids = Vec::new();
+        if cur0.1 > prev0.1 {
+            if cur0.2 <= prev0.2 { return None; }
+            let diff = fg_store::tables::version_diff(&seed.store, t0, prev0.2, cur0.2).await.ok()?;
+            if !diff.moved.is_empty() { return None; }
+            diff.added.iter().for_each(|f| { skip_t0.remove(f); });
+            if seed.files.iter().any(|f| {
+                f.table_id == t0 && f.column_name.is_some() && f.retired.is_none()
+                    && f.version > prev0.1 && skip_t0.contains(&f.fragment)
+            }) {
+                return None;
+            }
+            init_voids = diff.deleted.into_iter().map(|(_, p)| PosRange { hi: p.successor(), lo: p }).collect();
+        }
+        let mut skip = BTreeMap::from([(t0, skip_t0)]);
         let (l_idx, lookup) = match tables.len() {
             1 => (None, None),
             2 => {
@@ -135,7 +151,7 @@ impl Incr {
         };
         let (store, own, route) = (seed.store, seed.own, (t0, d_idx, l_idx));
         let (own_reader, voided, seen, pending_drive) = (None, vec![], Default::default(), vec![]);
-        Some(Incr { store, own, own_reader, route, skip, lookup, voided, seen, pending_drive })
+        Some(Incr { store, own, own_reader, route, skip, lookup, init_voids, voided, seen, pending_drive })
     }
 
     pub(crate) fn is_driving(&self, k: usize) -> bool {
@@ -265,6 +281,11 @@ impl Incr {
         view: &mut crate::view::View,
         sink: &mut Sink,
     ) -> Result<Vec<RecordBatch>> {
+        let init_voids = std::mem::take(&mut self.init_voids);
+        if !init_voids.is_empty() {
+            self.void_own(&init_voids, sink).await?;
+            sink.downstream(fg_model::wire::Msg::Void(init_voids)).await;
+        }
         if self.lookup.is_none() {
             return Ok(vec![]);
         }

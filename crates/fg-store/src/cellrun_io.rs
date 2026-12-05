@@ -78,6 +78,7 @@ pub(crate) async fn write_lance(
 }
 
 pub const FLUSH_BYTES: usize = 32 << 20;
+pub const FLUSH_MAX_BYTES: usize = 256 << 20;
 
 #[derive(Default)]
 struct Pending {
@@ -92,12 +93,24 @@ pub struct CellWriter {
     column: String,
     op_key: Key,
     pending: BTreeMap<FileId, Pending>,
+    flushes: u32,
     pub value_meta: HashMap<String, String>,
 }
 
 impl CellWriter {
     pub fn new(column: &str, op_key: Key) -> CellWriter {
-        CellWriter { column: column.into(), op_key, pending: BTreeMap::new(), value_meta: HashMap::new() }
+        CellWriter {
+            column: column.into(),
+            op_key,
+            pending: BTreeMap::new(),
+            flushes: 0,
+            value_meta: HashMap::new(),
+        }
+    }
+    /// Adaptive bulk flush threshold: starts at `FLUSH_BYTES` (32 MiB) and doubles per sustained
+    /// bulk flush up to `FLUSH_MAX_BYTES` (256 MiB) to cut S3 PUTs and catalog rows on huge runs.
+    pub fn flush_threshold(&self) -> usize {
+        FLUSH_BYTES.saturating_mul(1usize << self.flushes.min(3)).min(FLUSH_MAX_BYTES)
     }
     pub fn push(
         &mut self,
@@ -107,13 +120,19 @@ impl CellWriter {
         failed: &[u32],
         values: ArrayRef,
     ) -> Result<Option<CellRun>> {
+        let limit = self.flush_threshold();
         let p = self.pending.entry(fragment).or_default();
         p.offsets.extend(offsets);
         p.keys.extend(keys);
         p.failed.extend(failed);
         p.bytes += values.get_array_memory_size();
         p.values.push(values);
-        (p.bytes >= FLUSH_BYTES).then(|| self.flush(fragment)).transpose()
+        if p.bytes >= limit {
+            self.flushes = self.flushes.saturating_add(1);
+            self.flush(fragment).map(Some)
+        } else {
+            Ok(None)
+        }
     }
     fn flush(&mut self, fragment: FileId) -> Result<CellRun> {
         let p = self.pending.remove(&fragment).expect("flushed fragments are pending");

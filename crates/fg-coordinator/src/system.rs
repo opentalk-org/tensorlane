@@ -64,6 +64,9 @@ impl Shared {
         let Some(held) = self.held(t) else { return Ok(()) };
         let Some(head) = self.catalog.head(t).await? else { return Ok(()) };
         let files = self.catalog.files(t, head).await?;
+        if files.iter().any(fg_store::ext_parquet::is_external) {
+            return Ok(());
+        }
         let group = pick(&unheld(&files, &held));
         let Ok(table) = self.catalog.table_row(t).await else { return Ok(()) };
         let index: Vec<String> = serde_json::from_str(&table.index_cols).unwrap_or_default();

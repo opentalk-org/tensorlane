@@ -255,6 +255,41 @@ class TlaneHoverProvider {
       }
     }
 
+    // Check `.tlane` type declarations across this file and imported modules
+    for (const mod of allModules) {
+      const typeDef = mod.types && mod.types.get(ctx.word);
+      if (typeDef) {
+        const md = new vscode.MarkdownString();
+        md.appendMarkdown(`**Type** \`${typeDef.name}\` (${typeDef.kind})\n\n`);
+        md.appendCodeblock(typeDef.sourceLine, "tlane");
+        if (typeDef.columns && typeDef.columns.length > 0) {
+          const fields = typeDef.columns.map((c) => `\`${c.name}: ${c.typeStr || "any"}\``).join(", ");
+          md.appendMarkdown(`\n**Fields:** ${fields}\n`);
+        }
+        return new vscode.Hover(md, ctx.range);
+      }
+    }
+
+    // Check Python classes/dataclasses in imported Python source files (e.g. `FetchedPage`)
+    const seenPyFiles = new Set();
+    for (const mod of allModules) {
+      for (const ps of mod.pySourceRanges || []) {
+        if (!ps.resolvedPath || seenPyFiles.has(ps.resolvedPath)) continue;
+        seenPyFiles.add(ps.resolvedPath);
+        const info = inspectPythonSymbol(ps.resolvedPath, ctx.word);
+        if (info) {
+          const md = new vscode.MarkdownString();
+          md.isTrusted = true;
+          md.appendMarkdown(`**Python ${info.shape}** \`${ctx.word}\`\n\n`);
+          md.appendCodeblock(info.signature, "python");
+          if (info.docstring) md.appendMarkdown(`\n${info.docstring}\n`);
+          const uri = vscode.Uri.file(ps.resolvedPath).toString();
+          md.appendMarkdown(`\n*Source:* [\`${ps.rawPath}:${info.line + 1}\`](${uri}#L${info.line + 1})`);
+          return new vscode.Hover(md, ctx.range);
+        }
+      }
+    }
+
     // Fallback: `.tlane` keywords, built-ins, and types
     if (!ctx.owner && Object.prototype.hasOwnProperty.call(SYNTAX_HOVER_DOCS, ctx.word)) {
       return makeDocHover(SYNTAX_HOVER_DOCS[ctx.word], ctx.range);

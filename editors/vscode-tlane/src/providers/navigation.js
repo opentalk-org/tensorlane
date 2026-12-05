@@ -68,6 +68,24 @@ class TlaneDefinitionProvider {
       }
     }
 
+    // Fallback: search imported Python source files (e.g. `@dataclass class FetchedPage` return/column types)
+    const seenPyFiles = new Set();
+    for (const mod of allModules) {
+      for (const ps of mod.pySourceRanges || []) {
+        if (!ps.resolvedPath || seenPyFiles.has(ps.resolvedPath) || !fs.existsSync(ps.resolvedPath)) {
+          continue;
+        }
+        seenPyFiles.add(ps.resolvedPath);
+        const info = inspectPythonSymbol(ps.resolvedPath, ctx.word);
+        if (info) {
+          return new vscode.Location(
+            vscode.Uri.file(ps.resolvedPath),
+            new vscode.Position(info.line, info.col)
+          );
+        }
+      }
+    }
+
     return null;
   }
 }

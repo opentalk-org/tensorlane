@@ -165,7 +165,16 @@ impl Node {
         p.probed(lease.heads.iter().find(|h| h.1 == lease.table).and_then(|h| h.2).unwrap_or(0));
         p.probe = crate::sink::Probe::of(&self.store, &lease, &ir.graph);
         p.index = lease.options.index.clone();
-        if let Some(&(t, v)) = lease.lance.iter().find(|l| l.0 == lease.table) {
+        if let Some(ext) = lease
+            .state
+            .files
+            .iter()
+            .filter(|f| f.table_id == lease.table && f.id == f.fragment && f.retired.is_none())
+            .find_map(fg_store::ext_parquet::parse_ext)
+        {
+            let stored = fg_store::ext_parquet::table_schema(&ext)?;
+            p.types = stored.fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
+        } else if let Some(&(t, v)) = lease.lance.iter().find(|l| l.0 == lease.table) {
             let stored = arrow_schema::Schema::from(&self.store.manifest(t, v).await?.schema);
             p.types = stored.fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
         }

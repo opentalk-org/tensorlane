@@ -130,15 +130,59 @@ fn expand_items_with_records(items: &mut [Item], records: &HashMap<String, Vec<S
     }
 }
 
-/// Register `.tlane` `type Name { ... }` records into `CheckReport::records`.
-pub(crate) fn register_type_decls(items: &[Item], report: &mut CheckReport) {
+/// Register `.tlane` `type Name { ... }` records and reject `dict`/`dict[...]` or undeclared custom types.
+pub(crate) fn register_type_decls(items: &[Item], report: &mut CheckReport, diags: &mut Vec<Diag>) {
+    let mut declared: HashSet<&str> = HashSet::new();
     for item in items {
-        if let Item::Type(TypeDecl { name, body: TypeBody::Record(fields), .. }) = item {
-            let py_fields = fields
-                .iter()
-                .map(|f| PyField { name: f.name.clone(), annotation: fmt_type(&f.ty) })
-                .collect();
-            report.records.insert(name.clone(), py_fields);
+        if let Item::Type(TypeDecl { name, body, .. }) = item {
+            declared.insert(name.as_str());
+            if let TypeBody::Record(fields) = body {
+                let py_fields = fields
+                    .iter()
+                    .map(|f| PyField { name: f.name.clone(), annotation: fmt_type(&f.ty) })
+                    .collect();
+                report.records.insert(name.clone(), py_fields);
+            }
+        }
+    }
+    validate_item_types(items, &declared, diags);
+}
+
+fn validate_item_types(items: &[Item], declared: &HashSet<&str>, diags: &mut Vec<Diag>) {
+    for item in items {
+        match item {
+            Item::Type(TypeDecl { body: TypeBody::Record(fs), .. }) => {
+                fs.iter().for_each(|f| validate_type_expr(&f.ty, f.span, false, declared, diags));
+            }
+            Item::Let { value: Expr::TableBlock(tb, _), .. } => {
+                tb.fields.iter().for_each(|f| validate_type_expr(&f.ty, f.span, false, declared, diags));
+            }
+            Item::Let { value: Expr::Loop { body, .. }, .. } => validate_item_types(body, declared, diags),
+            _ => {}
+        }
+    }
+}
+
+fn validate_type_expr(ty: &TypeExpr, span: Span, nested: bool, declared: &HashSet<&str>, diags: &mut Vec<Diag>) {
+    let bad_dict = || Diag {
+        span,
+        message: "nested or list-wrapped dict is not allowed — declare a named 'type Name { ... }' record instead".into(),
+    };
+    match ty {
+        TypeExpr::Dict(_, _) if nested => diags.push(bad_dict()),
+        TypeExpr::Dict(k, v) => {
+            validate_type_expr(k, span, true, declared, diags);
+            validate_type_expr(v, span, true, declared, diags);
+        }
+        TypeExpr::List(i) => validate_type_expr(i, span, true, declared, diags),
+        TypeExpr::Optional(i) => validate_type_expr(i, span, nested, declared, diags),
+        TypeExpr::Named(n) if n == "dict" && nested => diags.push(bad_dict()),
+        TypeExpr::Named(n) => {
+            let tail = n.rsplit_once('.').map_or(n.as_str(), |(_, t)| t);
+            let builtin = matches!(n.as_str(), "str"|"int"|"float"|"bool"|"bytes"|"blob"|"json"|"tensor"|"dict"|"any"|"none"|"None"|"path"|"timestamp"|"date");
+            if !builtin && !declared.contains(n.as_str()) && !declared.contains(tail) {
+                diags.push(Diag { span, message: format!("undeclared custom type '{n}' — declare 'type {tail} {{ ... }}' in .tlane and run 'fg codegen'") });
+            }
         }
     }
 }

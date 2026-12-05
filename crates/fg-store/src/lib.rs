@@ -12,6 +12,7 @@ pub mod classify;
 mod commit;
 pub mod compact;
 mod diskcache;
+pub mod ext_parquet;
 mod functions;
 pub mod gc;
 pub mod index;

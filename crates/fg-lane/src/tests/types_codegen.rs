@@ -422,3 +422,42 @@ fn sql_hygiene_forbids_union_and_query_macros_and_strict_unnest() {
     let ok_src = "let a $= { id: str }\nlet v $= sql`SELECT lower(trim(src.id)) AS x, 'UNION ALL' AS tag FROM ${a} src WHERE src.id <> ''`\n";
     assert!(write_and_check("ok.tlane", ok_src, true).is_ok());
 }
+
+#[test]
+fn check_rejects_dict_and_undeclared_custom_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let check_src = |name: &str, src: &str| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, src).unwrap();
+        let resolved = load_project(&p).unwrap();
+        check(&resolved, false)
+    };
+
+    // 1. Single flat `dict` / `dict[str, int]` is allowed; nested `dict[str, dict[...]]` & `list[dict[...]]` are rejected.
+    assert!(check_src("flat_dict.tlane", "let t $= {\n  id: str\n  meta: dict[str, int]\n  raw: dict\n}\n").is_ok());
+    for (idx, bad_ty) in ["dict[str, dict[str, int]]", "list[dict[str, int]]", "list[dict]"]
+        .iter()
+        .enumerate()
+    {
+        let src = format!("let t $= {{\n  id: str\n  meta: {bad_ty}\n}}\n");
+        let err = check_src(&format!("bad_dict_{idx}.tlane"), &src).unwrap_err();
+        assert!(
+            err.iter().any(|d| d.message.contains("not allowed")),
+            "expected nested/list dict rejection for '{bad_ty}', got {err:?}"
+        );
+    }
+
+    // 2. Undeclared custom type `FetchedPage` or `list[FetchedPage]` is rejected.
+    let err_undecl = check_src("undecl.tlane", "let t $= {\n  id: str\n  page: FetchedPage\n}\n").unwrap_err();
+    assert!(
+        err_undecl.iter().any(|d| d.message.contains("undeclared custom type 'FetchedPage'")),
+        "expected undeclared custom type error, got {err_undecl:?}"
+    );
+
+    // 3. Declaring `type FetchedPage { ... }` makes `FetchedPage` and `list[FetchedPage]` pass!
+    let ok = check_src(
+        "decl.tlane",
+        "type FetchedPage {\n  url: str\n  status: int\n}\nlet t $= {\n  id: str\n  page: FetchedPage\n  pages: list[FetchedPage]\n}\n",
+    );
+    assert!(ok.is_ok(), "declared custom type should pass, got {ok:?}");
+}

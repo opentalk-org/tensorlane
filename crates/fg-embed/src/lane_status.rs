@@ -323,3 +323,49 @@ fn fmt_bytes(b: i64) -> String {
         format!("{:.0} B", b)
     }
 }
+
+/// Guard #3: refuse incompatible overwrites unless explicitly listed in `replace` or `refresh`.
+pub async fn check_overwrite_guards(
+    client: &Client,
+    lowered: &fg_lane::Lowered,
+    replace: &[String],
+    refresh: &[String],
+) -> Result<()> {
+    let Some(cat) = client.catalog() else { return Ok(()) };
+    let existing: BTreeMap<String, fg_model::record::TableKind> =
+        cat.tables().await?.into_iter().map(|t| (t.name, t.kind)).collect();
+    let allowed: std::collections::BTreeSet<String> = replace
+        .iter()
+        .chain(refresh.iter())
+        .flat_map(|n| [n.clone(), lowered.table_names.get(n).cloned().unwrap_or_else(|| n.clone())])
+        .collect();
+    let mut code_kinds: BTreeMap<&str, &str> = BTreeMap::new();
+    for t in &lowered.tables {
+        code_kinds.insert(t.name.as_str(), "root");
+    }
+    for name in lowered.graph.nodes.keys() {
+        match name {
+            fg_logic::ir::Name::View(v) if !v.starts_with('_') => { code_kinds.entry(v.as_str()).or_insert("view"); }
+            fg_logic::ir::Name::Rows(r) if !r.starts_with('_') => { code_kinds.entry(r.as_str()).or_insert("derived"); }
+            fg_logic::ir::Name::Writer { table, .. } if !table.starts_with('_') => { code_kinds.entry(table.as_str()).or_insert("derived"); }
+            _ => {}
+        }
+    }
+    for (name, code_kind) in code_kinds {
+        if allowed.contains(name) { continue; }
+        let Some(&store_kind) = existing.get(name) else { continue };
+        let store_label = match store_kind {
+            fg_model::record::TableKind::Editable => "root",
+            fg_model::record::TableKind::Op => "derived",
+            fg_model::record::TableKind::View => "view",
+            fg_model::record::TableKind::System => "system",
+        };
+        if store_label != code_kind {
+            return Err(Error::Invalid(format!(
+                "refusing to overwrite '{name}': store has {store_label} table, code defines {code_kind} \
+                 (rename, run 'fg mv', or pass --refresh/--replace)"
+            )));
+        }
+    }
+    Ok(())
+}

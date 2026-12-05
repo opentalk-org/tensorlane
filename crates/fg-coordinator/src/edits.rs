@@ -103,7 +103,16 @@ pub(crate) async fn reinsert(
 async fn editable(catalog: &Catalog, table: &str) -> Result<TableId> {
     let t = catalog.table_id(table).await?.ok_or_else(|| Error::NotFound(format!("table {table:?}")))?;
     match catalog.table_row(t).await?.kind {
-        TableKind::Editable => Ok(t),
+        TableKind::Editable => {
+            if let Some(h) = catalog.head(t).await?
+                && catalog.files(t, h).await?.iter().any(fg_store::ext_parquet::is_external)
+            {
+                return Err(Error::Invalid(format!(
+                    "table {table:?} is an external Parquet table (read-only): modify the source Parquet files and re-run"
+                )));
+            }
+            Ok(t)
+        }
         kind => {
             Err(Error::Invalid(format!("table {table:?} is {kind:?}, not editable: its rows are computed")))
         }

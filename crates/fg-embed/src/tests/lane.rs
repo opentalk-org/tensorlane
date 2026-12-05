@@ -548,3 +548,132 @@ let docs $= {
     assert_eq!(rows[1]["id"], "c");
     assert_eq!(rows[1]["text"], "new");
 }
+
+#[tokio::test]
+async fn external_parquet_zero_copy_streams_diffs_and_guards_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    let store_uri = store_dir.display().to_string();
+    let shards_dir = dir.path().join("shards");
+    std::fs::create_dir_all(&shards_dir).unwrap();
+
+    let write_pq = |name: &str, json_rows: &str| {
+        let batch = json_to_batch(json_rows).unwrap();
+        let f = std::fs::File::create(shards_dir.join(name)).unwrap();
+        let mut w = parquet::arrow::ArrowWriter::try_new(f, batch.schema(), None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    };
+    write_pq("shard_1.parquet", r#"[{"id":"a","x":10},{"id":"b","x":20}]"#);
+
+    let py = dir.path().join("ops.py");
+    std::fs::write(&py, "def double(x: int) -> int:\n    return x * 2\n").unwrap();
+    let lane = dir.path().join("pq.tlane");
+    std::fs::write(
+        &lane,
+        r#"
+namespace pq
+from python("./ops.py") import double
+
+let docs $= {
+  id: str
+  x: int
+  y $= double(docs.x)
+}
+"#,
+    )
+    .unwrap();
+    let tvar = dir.path().join("dev.tvar");
+    std::fs::write(&tvar, "docs = from_parquet(\"./shards/*.parquet\")\n").unwrap();
+
+    let embed = Embed::open(Config::at(&store_uri).await.unwrap()).await.unwrap();
+    let run_pq = || {
+        run_file(
+            &embed,
+            &lane,
+            LaneRunOpts { project: Some("demo".into()), var_files: vec![tvar.clone()], ..Default::default() },
+        )
+    };
+
+    // 1. First run: streams from shard_1.parquet with 0 f*.lance files copied into store!
+    let j1 = run_pq().await.unwrap();
+    let st1 = embed.wait(&j1).await.unwrap();
+    if st1 != fg_model::record::JobState::Succeeded {
+        let e = batches_to_json(&embed.sql("SELECT * FROM fg.errors").await.unwrap()).unwrap();
+        let l = batches_to_json(&embed.sql("SELECT * FROM fg.logs").await.unwrap()).unwrap();
+        panic!("j1 failed ({st1:?}): errors={e:?} logs={l:?}");
+    }
+    let rows1 = batches_to_json(&embed.sql("SELECT id, x, y FROM demo.pq.docs ORDER BY id").await.unwrap()).unwrap();
+    assert_eq!(rows1.len(), 2);
+    assert_eq!(rows1[0]["y"], 20);
+    assert_eq!(rows1[1]["y"], 40);
+
+    // Verify ZERO root f*.lance files were copied into demo.pq.docs's own table directory!
+    let mut lance_frags = 0usize;
+    for ent in walkdir_files(&store_dir.join("tables/1")) {
+        let name = ent.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.starts_with('f') && name.ends_with(".lance") {
+            lance_frags += 1;
+        }
+    }
+    assert_eq!(lance_frags, 0, "external Parquet must NOT copy f*.lance fragments into demo.pq.docs");
+
+    // 2. Unchanged rerun -> 0 new versions on demo.pq.docs
+    let v1 = batches_to_json(
+        &embed.sql("SELECT count(*) AS n FROM fg.versions WHERE table_name = 'demo.pq.docs'").await.unwrap(),
+    )
+    .unwrap()[0]["n"]
+        .as_i64()
+        .unwrap();
+    let j_noop = run_pq().await.unwrap();
+    assert_eq!(embed.wait(&j_noop).await.unwrap(), fg_model::record::JobState::Succeeded);
+    let v2 = batches_to_json(
+        &embed.sql("SELECT count(*) AS n FROM fg.versions WHERE table_name = 'demo.pq.docs'").await.unwrap(),
+    )
+    .unwrap()[0]["n"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(v1, v2, "unchanged external Parquet glob must not bump version");
+
+    // 3. Add shard_2.parquet -> ONLY shard_2 runs double (1 new row), shard_1 = 0 work!
+    write_pq("shard_2.parquet", r#"[{"id":"c","x":30}]"#);
+    let j2 = run_pq().await.unwrap();
+    assert_eq!(embed.wait(&j2).await.unwrap(), fg_model::record::JobState::Succeeded);
+    let calls2 = batches_to_json(
+        &embed
+            .sql(&format!("SELECT sum(rows_in) AS r FROM fg.calls WHERE job = '{j2}' AND status <> 'cached'"))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(calls2[0]["r"].as_i64(), Some(1), "only shard_2 (1 row) should compute, got {calls2:?}");
+    let rows2 = batches_to_json(&embed.sql("SELECT id, y FROM demo.pq.docs ORDER BY id").await.unwrap()).unwrap();
+    assert_eq!(rows2.len(), 3);
+    assert_eq!(rows2[2]["y"], 60);
+
+    // 4. Read-only guard: Rpc::Append on external Parquet table fails loudly!
+    let extra = json_to_batch(r#"[{"id":"d","x":40}]"#).unwrap();
+    let err = embed
+        .rpc(Rpc::Append { table: "demo.pq.docs".into() }, vec![extra])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("external Parquet table (read-only)"),
+        "expected read-only guard error, got: {err}"
+    );
+}
+
+fn walkdir_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                out.extend(walkdir_files(&p));
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}

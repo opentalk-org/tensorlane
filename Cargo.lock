@@ -2207,6 +2207,8 @@ dependencies = [
  "lance-io",
  "lance-table",
  "object_store 0.14.2",
+ "parquet",
+ "reqwest 0.13.5",
  "rustls",
  "serde",
  "serde_json",

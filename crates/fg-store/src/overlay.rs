@@ -136,8 +136,12 @@ impl OverlayTable {
         current: Vec<record::Recipe>,
         (keeps, declared): Known<'_>,
     ) -> Result<OverlayTable> {
-        let ds = match lance {
-            Some(v) => {
+        let first_ext = files
+            .iter()
+            .filter(|f| f.id == f.fragment && f.retired.is_none())
+            .find_map(crate::ext_parquet::parse_ext);
+        let ds = match (lance, first_ext.is_some()) {
+            (Some(v), false) => {
                 let frags: Vec<_> = files
                     .iter()
                     .filter(|f| f.id == f.fragment && f.retired.is_none() && f.tail_end > f.tail_start)
@@ -157,11 +161,14 @@ impl OverlayTable {
                 let (ds, ()) = futures::join!(store.dataset(t, v), prefetch);
                 Some(Arc::new(ds?))
             }
-            None => None,
+            _ => None,
         };
-        let mut fields: Vec<Field> = match &ds {
-            Some(ds) => Schema::from(ds.schema()).fields.iter().map(|f| f.as_ref().clone()).collect(),
-            None => vec![
+        let mut fields: Vec<Field> = match (&ds, &first_ext) {
+            (Some(ds), _) => Schema::from(ds.schema()).fields.iter().map(|f| f.as_ref().clone()).collect(),
+            (None, Some(ext)) => {
+                crate::ext_parquet::table_schema(ext)?.fields.iter().map(|f| f.as_ref().clone()).collect()
+            }
+            (None, None) => vec![
                 Field::new("_id", DataType::Utf8, true),
                 Field::new("_pos", fg_model::ids::pos_type(), true),
             ],
@@ -209,9 +216,11 @@ impl OverlayTable {
         self
     }
 
-    fn part(
+    fn make_part(
         &self,
-        f: Fragment,
+        fragment: Option<Fragment>,
+        frag_id: FileId,
+        ext: Option<crate::ext_parquet::ExtMeta>,
         projection: Vec<usize>,
         addr: bool,
         rows: Option<Vec<u32>>,
@@ -220,13 +229,39 @@ impl OverlayTable {
         if addr {
             fields.push(Arc::new(Field::new(ADDR, DataType::UInt64, false)));
         }
-        let ds = self.ds.clone().expect("fragments come from a dataset");
-        let (store, files, data, recipes) =
-            (self.store.clone(), self.files.clone(), self.data, self.recipes.clone());
-        let schema = Arc::new(Schema::new(fields));
-        let file = self.files.iter().find(|x| x.id.0 == f.id && x.fragment == x.id);
+        let file = self.files.iter().find(|x| x.id == frag_id && x.fragment == frag_id);
         let job = file.and_then(|x| self.jobs.get(&x.version)).map(|j| j.to_string());
-        Ok(Part { store, ds, fragment: f, files, data, recipes, job, projection, schema, addr, rows })
+        Ok(Part {
+            store: self.store.clone(),
+            ds: if ext.is_some() { None } else { self.ds.clone() },
+            fragment,
+            frag_id,
+            ext,
+            files: self.files.clone(),
+            data: self.data,
+            recipes: self.recipes.clone(),
+            job,
+            projection,
+            schema: Arc::new(Schema::new(fields)),
+            addr,
+            rows,
+        })
+    }
+
+    fn part(&self, f: Fragment, projection: Vec<usize>, addr: bool, rows: Option<Vec<u32>>) -> DfResult<Part> {
+        let id = FileId(f.id);
+        self.make_part(Some(f), id, None, projection, addr, rows)
+    }
+
+    fn ext_part(
+        &self,
+        file: &File,
+        ext: crate::ext_parquet::ExtMeta,
+        projection: Vec<usize>,
+        addr: bool,
+        rows: Option<Vec<u32>>,
+    ) -> DfResult<Part> {
+        self.make_part(None, file.id, Some(ext), projection, addr, rows)
     }
 
     pub(crate) fn present(&self, want: &BTreeSet<String>) -> Vec<String> {
@@ -243,12 +278,6 @@ impl OverlayTable {
     }
 
     fn fragment(&self, id: FileId, columns: Columns<'_>, rows: Option<Vec<u32>>) -> Result<Part> {
-        let ds = self.ds.as_ref().ok_or_else(|| Error::NotFound(format!("table {}", self.t.0)))?;
-        let f = ds
-            .fragments()
-            .iter()
-            .find(|f| f.id == id.0)
-            .ok_or_else(|| Error::NotFound(format!("fragment {} of table {}", id.0, self.t.0)))?;
         let projection = match columns {
             Columns::Data => (0..self.data).collect(),
             Columns::All => (0..self.data + self.recipes.len()).collect(),
@@ -258,6 +287,18 @@ impl OverlayTable {
                 .map(|n| self.schema.index_of(n).map_err(|_| Error::NotFound(format!("column {n}"))))
                 .collect::<Result<_>>()?,
         };
+        if self.ds.is_none()
+            && let Some(file) = self.files.iter().find(|f| f.id == id && f.fragment == id && f.retired.is_none())
+            && let Some(ext) = crate::ext_parquet::parse_ext(file)
+        {
+            return self.ext_part(file, ext, projection, true, rows).map_err(df_error);
+        }
+        let ds = self.ds.as_ref().ok_or_else(|| Error::NotFound(format!("table {}", self.t.0)))?;
+        let f = ds
+            .fragments()
+            .iter()
+            .find(|f| f.id == id.0)
+            .ok_or_else(|| Error::NotFound(format!("fragment {} of table {}", id.0, self.t.0)))?;
         self.part(f.clone(), projection, true, rows).map_err(df_error)
     }
 
@@ -344,7 +385,6 @@ impl TableProvider for OverlayTable {
         if addr && projection.last() != Some(&at) {
             return Err(DataFusionError::Plan(format!("{ADDR} must be projected last")));
         }
-        let fragments = self.ds.as_ref().map(|ds| ds.fragments().to_vec()).unwrap_or_default();
         let mut rows: Option<index::Hits> = None;
         for (col, vals) in
             filters.iter().filter_map(index::lookup_of).filter(|(c, _)| index::indexed(&self.files, c))
@@ -352,11 +392,28 @@ impl TableProvider for OverlayTable {
             let found = self.find(&col, vals).await.map_err(|e| DataFusionError::External(Box::new(e)))?;
             rows = Some(rows.map(|had| index::both(had, &found)).unwrap_or(found));
         }
-        let parts = fragments.into_iter().filter_map(|f| match &rows {
-            None => Some(self.part(f, columns.clone(), addr, None)),
-            Some(rows) => rows.get(&FileId(f.id)).map(|r| self.part(f, columns.clone(), addr, r.clone())),
-        });
-        let parts: Vec<Part> = parts.collect::<DfResult<_>>()?;
+        let parts: Vec<Part> = if self.ds.is_some() {
+            let fragments = self.ds.as_ref().map(|ds| ds.fragments().to_vec()).unwrap_or_default();
+            fragments
+                .into_iter()
+                .filter_map(|f| match &rows {
+                    None => Some(self.part(f, columns.clone(), addr, None)),
+                    Some(rows) => rows.get(&FileId(f.id)).map(|r| self.part(f, columns.clone(), addr, r.clone())),
+                })
+                .collect::<DfResult<_>>()?
+        } else {
+            self.files
+                .iter()
+                .filter(|f| f.id == f.fragment && f.retired.is_none())
+                .filter_map(|f| {
+                    let ext = crate::ext_parquet::parse_ext(f)?;
+                    match &rows {
+                        None => Some(self.ext_part(f, ext, columns.clone(), addr, None)),
+                        Some(rows) => rows.get(&f.id).map(|r| self.ext_part(f, ext, columns.clone(), addr, r.clone())),
+                    }
+                })
+                .collect::<DfResult<_>>()?
+        };
         if parts.is_empty() {
             return Ok(Arc::new(EmptyExec::new(schema)));
         }

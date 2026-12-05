@@ -143,7 +143,9 @@ pub async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<Gc
         report.versions_removed += gone.len() as u64;
         report.bytes_removed += dead.iter().map(|f| f.size).sum::<u64>();
         let name = |f: &File| format!("{}{}", if f.id == f.fragment { "f" } else { "c" }, f.id.0);
-        paths.extend(dead.iter().map(|f| file_path(store, t.id, &name(f))));
+        paths.extend(
+            dead.iter().filter(|f| !crate::ext_parquet::is_external(f)).map(|f| file_path(store, t.id, &name(f))),
+        );
         paths.extend(old.into_iter().map(|l| manifest(store, t.id, l)));
     }
     transact(catalog, forget).await?;

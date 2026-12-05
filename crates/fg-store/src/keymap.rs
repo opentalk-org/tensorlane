@@ -319,6 +319,59 @@ async fn next<P: Payload>((store, mut cursors): Cursors<P>) -> Result<Option<((K
     Ok(Some((entry, (store, cursors))))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BucketedRun {
+    pub run: Run,
+    pub bits: u8,
+    pub bucket: u16,
+}
+
+/// Splits an already-sorted key slice into `2^bits` contiguous `FGKM` bucket sub-runs in one buffer.
+/// For `bits == 0`, encodes a single standard unbucketed run.
+pub fn encode_bucketed<P: Payload>(
+    entries: &[(Key, P)],
+    bits: u8,
+) -> Result<(Vec<u8>, Vec<(u16, Range<u64>)>)> {
+    if bits == 0 {
+        let bytes = fg_model::formats::encode(entries)?;
+        let len = bytes.len() as u64;
+        return Ok((bytes, vec![(0, 0..len)]));
+    }
+    let (mut buf, mut ranges, mut i) = (Vec::new(), Vec::new(), 0usize);
+    while i < entries.len() {
+        let b = fg_logic::commit::bucket(&entries[i].0, bits);
+        let start_idx = i;
+        while i < entries.len() && fg_logic::commit::bucket(&entries[i].0, bits) == b {
+            i += 1;
+        }
+        let off = buf.len() as u64;
+        let sub = fg_model::formats::encode(&entries[start_idx..i])?;
+        buf.extend_from_slice(&sub);
+        ranges.push((b, off..buf.len() as u64));
+    }
+    Ok((buf, ranges))
+}
+
+/// Bucket-pruned lookup: skips every bucket run that matches no key in `keys` before any I/O.
+pub async fn lookup_bucketed<P: Payload>(
+    store: &Store,
+    runs: &[BucketedRun],
+    keys: &[Key],
+) -> Result<Vec<Option<P>>> {
+    if runs.is_empty() || keys.is_empty() {
+        return Ok(vec![None; keys.len()]);
+    }
+    let active: Vec<Run> = runs
+        .iter()
+        .filter(|r| keys.iter().any(|k| fg_logic::commit::bucket_matches(k, r.bits, r.bucket)))
+        .map(|r| r.run.clone())
+        .collect();
+    if active.is_empty() {
+        return Ok(vec![None; keys.len()]);
+    }
+    lookup::<P>(store, &active, keys).await
+}
+
 #[cfg(test)]
 #[path = "tests/keymap.rs"]
 mod tests;

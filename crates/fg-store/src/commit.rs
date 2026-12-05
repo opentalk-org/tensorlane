@@ -160,9 +160,30 @@ pub(crate) async fn step(
     let fragments: Vec<&FileRef> = c.files.iter().filter(|f| f.kind == FileKind::Fragment).collect();
     let cells_only = fragments.is_empty() && c.deletes.is_empty();
     let mut widening = None;
+    let mut ext_files: Vec<fg_model::record::File> = vec![];
     let (old, manifest) = match head {
         Some(Head { version, lance, .. }) if cells_only && edits.is_empty() => {
-            (Some(old_at(if lance == 0 { version } else { lance }).await?), None)
+            let cur_files = catalog.files(c.table, version).await?;
+            if cur_files.iter().any(crate::ext_parquet::is_external) {
+                ext_files = cur_files;
+                (None, None)
+            } else {
+                (Some(old_at(if lance == 0 { version } else { lance }).await?), None)
+            }
+        }
+        Some(Head { version, lance, .. }) if cells_only => {
+            let cur_files = catalog.files(c.table, version).await?;
+            if cur_files.iter().any(crate::ext_parquet::is_external) {
+                ext_files = cur_files;
+                (None, None)
+            } else {
+                let old = old_at(if lance == 0 { version } else { lance }).await?;
+                let op = Operation::Project { schema: old.schema.clone(), preserves_nullability: true };
+                (
+                    Some(old.clone()),
+                    Some(build_manifest(Transaction::new(old.version, op, None), Some(&old), tags, &edits)?),
+                )
+            }
         }
         Some(Head { version, lance, .. }) => {
             let old = old_at(if lance == 0 { version } else { lance }).await?;
@@ -208,10 +229,11 @@ pub(crate) async fn step(
         }
     };
     let to = if let Some(h) = &head { h.version + 1 } else { catalog.first_version(c.table).await? };
-    let lance_head =
-        manifest.as_ref().map(|m| &m.0).or(old.as_deref()).expect("a table with a head has a manifest");
-    let rows_of =
-        |id: FileId| lance_head.fragments.iter().rev().find(|f| f.id == id.0).and_then(|f| f.physical_rows);
+    let lance_head = manifest.as_ref().map(|m| &m.0).or(old.as_deref());
+    let rows_of = |id: FileId| match lance_head {
+        Some(m) => m.fragments.iter().rev().find(|f| f.id == id.0).and_then(|f| f.physical_rows),
+        None => ext_files.iter().find(|f| f.id == id && f.fragment == id).map(|f| f.rows as usize),
+    };
     let (mut files, mut coverage, mut parts) = (vec![], vec![], vec![]);
     for f in &c.files {
         files.push(file_row(c.table, f, to)?);

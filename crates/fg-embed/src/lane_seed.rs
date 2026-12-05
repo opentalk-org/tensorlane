@@ -4,9 +4,7 @@ use crate::Client;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use fg_lane::{Lowered, TableSeed, TvarBindings};
-use fg_logic::ir::Name;
 use fg_model::ids::{Domain, Key};
-use fg_model::record::TableKind;
 use fg_model::rpc::Rpc;
 use fg_model::{Error, Result};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -100,7 +98,7 @@ pub fn load_seed_batches(seed: &TableSeed) -> Result<Vec<RecordBatch>> {
             }
         }
         TableSeed::Jsonl(path) => read_jsonl_batches(path),
-        TableSeed::Parquet(path) => read_parquet_batches(path),
+        TableSeed::Parquet(spec) => read_parquet_batches(Path::new(spec)),
     }
 }
 
@@ -140,62 +138,7 @@ fn read_parquet_batches(path: &Path) -> Result<Vec<RecordBatch>> {
     Ok(batches)
 }
 
-/// Guard #3: refuse incompatible overwrites (e.g. root table vs derived/view, or incompatible root schema)
-/// unless the table is explicitly listed in `replace` or `refresh`.
-pub async fn check_overwrite_guards(
-    client: &Client,
-    lowered: &Lowered,
-    replace: &[String],
-    refresh: &[String],
-) -> Result<()> {
-    let Some(cat) = client.catalog() else { return Ok(()) };
-    let existing: BTreeMap<String, TableKind> =
-        cat.tables().await?.into_iter().map(|t| (t.name, t.kind)).collect();
-    let allowed: BTreeSet<String> = replace
-        .iter()
-        .chain(refresh.iter())
-        .flat_map(|n| [n.clone(), lowered.table_names.get(n).cloned().unwrap_or_else(|| n.clone())])
-        .collect();
-
-    let mut code_kinds: BTreeMap<&str, &str> = BTreeMap::new();
-    for t in &lowered.tables {
-        code_kinds.insert(t.name.as_str(), "root");
-    }
-    for name in lowered.graph.nodes.keys() {
-        match name {
-            Name::View(v) if !v.starts_with('_') => {
-                code_kinds.entry(v.as_str()).or_insert("view");
-            }
-            Name::Rows(r) if !r.starts_with('_') => {
-                code_kinds.entry(r.as_str()).or_insert("derived");
-            }
-            Name::Writer { table, .. } if !table.starts_with('_') => {
-                code_kinds.entry(table.as_str()).or_insert("derived");
-            }
-            _ => {}
-        }
-    }
-
-    for (name, code_kind) in code_kinds {
-        if allowed.contains(name) {
-            continue;
-        }
-        let Some(&store_kind) = existing.get(name) else { continue };
-        let store_label = match store_kind {
-            TableKind::Editable => "root",
-            TableKind::Op => "derived",
-            TableKind::View => "view",
-            TableKind::System => "system",
-        };
-        if store_label != code_kind {
-            return Err(Error::Invalid(format!(
-                "refusing to overwrite '{name}': store has {store_label} table, code defines {code_kind} \
-                 (rename, run 'fg mv', or pass --refresh/--replace)"
-            )));
-        }
-    }
-    Ok(())
-}
+pub use crate::lane_status::check_overwrite_guards;
 
 /// Return the primary table name for a resolved target spec (used by `preview`).
 pub(crate) fn first_resolved_table(lowered: &Lowered, spec: &str) -> String {
@@ -323,6 +266,107 @@ async fn sync_inline_rows(
     Ok(())
 }
 
+/// Zero-copy external Parquet sync: probes only Parquet footers + ETags, diffs against live
+/// catalog files, and registers only added/retired shard metadata with 0 bytes copied into Lance.
+async fn sync_external_parquet(
+    client: &Client,
+    table_name: &str,
+    spec: &str,
+    should_replace: bool,
+) -> Result<bool> {
+    let Some(cat) = client.catalog() else { return Ok(false) };
+    let shards = fg_store::ext_parquet::probe_source(spec).await?;
+    let tid = match cat.table_id(table_name).await? {
+        Some(t) => t,
+        None => cat.create_table(table_name).await?,
+    };
+    let head = cat.head(tid).await?;
+    let existing = match head {
+        Some(h) => cat.files(tid, h).await?,
+        None => vec![],
+    };
+    let mut keep_by_key: BTreeMap<(String, String), fg_model::record::File> = BTreeMap::new();
+    let mut live_ext: Vec<fg_model::record::File> = Vec::new();
+    for f in existing {
+        if f.id == f.fragment
+            && f.retired.is_none()
+            && let Some(meta) = fg_store::ext_parquet::parse_ext(&f)
+        {
+            live_ext.push(f.clone());
+            if !should_replace {
+                keep_by_key.insert((meta.uri, meta.etag), f);
+            }
+        }
+    }
+    let to = head.unwrap_or(0) + 1;
+    let mut kept_ids: BTreeSet<fg_model::ids::FileId> = BTreeSet::new();
+    let mut to_add: Vec<(fg_store::ext_parquet::ExtMeta, u64, u64)> = Vec::new();
+    let mut total_rows: u64 = 0;
+    for (meta, rows, size) in shards {
+        total_rows += rows;
+        if let Some(prev) = keep_by_key.get(&(meta.uri.clone(), meta.etag.clone())) {
+            kept_ids.insert(prev.id);
+        } else {
+            to_add.push((meta, rows, size));
+        }
+    }
+    let mut added: Vec<fg_model::record::File> = Vec::with_capacity(to_add.len());
+    if !to_add.is_empty() {
+        let range = cat.reserve("files", to_add.len() as u64).await?;
+        for (raw_id, (meta, rows, size)) in range.zip(to_add) {
+            let fid = fg_model::ids::FileId(raw_id);
+            let span = serde_json::to_string(&(
+                fg_model::ids::Pos(vec![fid.0 as i64, 0]),
+                fg_model::ids::Pos(vec![fid.0 as i64, rows.saturating_sub(1) as i64]),
+            ))
+            .unwrap_or_default();
+            added.push(fg_model::record::File {
+                table_id: tid,
+                id: fid,
+                fragment: fid,
+                column_name: None,
+                op_key: None,
+                value_type: None,
+                version: to,
+                rows,
+                tail_start: 0,
+                tail_end: 0,
+                size,
+                retired: None,
+                extra: fg_store::ext_parquet::encode_ext(&meta),
+                span,
+            });
+        }
+    }
+    let retired: Vec<(fg_model::ids::TableId, fg_model::ids::FileId)> = live_ext
+        .iter()
+        .filter(|f| !kept_ids.contains(&f.id))
+        .map(|f| (tid, f.id))
+        .collect();
+    if added.is_empty() && retired.is_empty() && head.is_some() {
+        return Ok(true);
+    }
+    let round_id = cat.reserve("rounds", 1).await?.start;
+    let round = fg_store::catalog::RoundRecord {
+        round: round_id,
+        advances: vec![fg_store::catalog::Advance {
+            table: tid,
+            from: head,
+            to,
+            lance: None,
+            kind: fg_model::record::VersionKind::Edit,
+            rows: total_rows,
+            job: None,
+            files: added,
+            coverage: vec![],
+        }],
+        retired,
+        ..Default::default()
+    };
+    cat.commit(&round).await?;
+    Ok(true)
+}
+
 /// Declare and seed root tables from `lowered.tables` and `lowered.seeds`.
 pub(crate) async fn seed_tables(client: &Client, lowered: &Lowered, replace: &[String]) -> Result<()> {
     let replace_set: BTreeSet<String> = replace
@@ -353,6 +397,11 @@ pub(crate) async fn seed_tables(client: &Client, lowered: &Lowered, replace: &[S
         let should_replace = replace_set.contains(table_name);
         if let TableSeed::Inline(rows) = seed {
             sync_inline_rows(client, table_name, topts, rows, should_replace).await?;
+            continue;
+        }
+        if let TableSeed::Parquet(spec) = seed
+            && sync_external_parquet(client, table_name, spec, should_replace).await?
+        {
             continue;
         }
         topts.create_only = !should_replace;

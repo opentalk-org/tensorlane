@@ -44,8 +44,15 @@ pub(crate) async fn fill(
         && let Some(Node::View { sql, params }) = plan.graph.nodes.get(n)
     {
         let reads = plan.views.get(v);
+        let wave_tables: BTreeSet<&str> = lease
+            .inputs
+            .iter()
+            .filter_map(|i| lease.heads.iter().find(|h| h.1 == i.table).map(|h| h.0.as_str()))
+            .collect();
         let recomputing_col = reads.is_some_and(|rs| {
-            plan.selection.run.iter().any(|m| matches!(m, Name::Column { table, .. } if rs.contains(table)))
+            plan.selection.run.iter().any(|m| {
+                matches!(m, Name::Column { table, .. } if rs.contains(table) && wave_tables.contains(table.as_str()))
+            })
         });
         if !recomputing_col {
             lease.state.view_since = view_since(&s.catalog, lease.table, (sql, params), reads).await?;

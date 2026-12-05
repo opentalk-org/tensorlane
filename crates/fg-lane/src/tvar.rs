@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 pub enum TableSeed {
     Inline(Vec<serde_json::Value>),
     Jsonl(PathBuf),
-    Parquet(PathBuf),
+    Parquet(String),
 }
 
 /// Parsed bindings from one or more `.tvar` files.
@@ -73,11 +73,10 @@ fn classify_seed(expr: &Expr, base_dir: &Path) -> Result<Option<TableSeed>, Pars
                 .first()
                 .and_then(|a| eval_str(&a.value))
                 .ok_or_else(|| ParseError::at(*span, format!("{fn_name}(...) requires a string path")))?;
-            let joined = resolve_seed_path(base_dir, &rel);
             Ok(Some(if fn_name == "from_jsonl" {
-                TableSeed::Jsonl(joined)
+                TableSeed::Jsonl(resolve_seed_path(base_dir, &rel))
             } else {
-                TableSeed::Parquet(joined)
+                TableSeed::Parquet(resolve_parquet_uri(base_dir, &rel))
             }))
         }
         Expr::List(xs, _) if !xs.is_empty() && xs.iter().all(|e| matches!(e, Expr::Record(..))) => {
@@ -85,6 +84,23 @@ fn classify_seed(expr: &Expr, base_dir: &Path) -> Result<Option<TableSeed>, Pars
         }
         _ => Ok(None),
     }
+}
+
+fn resolve_parquet_uri(base_dir: &Path, rel: &str) -> String {
+    if rel.starts_with("s3://")
+        || rel.starts_with("hf://")
+        || rel.starts_with("https://")
+        || rel.starts_with("http://")
+        || rel.starts_with("file://")
+    {
+        return rel.to_string();
+    }
+    if rel.contains('*') {
+        let p = Path::new(rel);
+        let full = if p.is_absolute() { p.to_path_buf() } else { base_dir.join(p) };
+        return full.display().to_string();
+    }
+    resolve_seed_path(base_dir, rel).display().to_string()
 }
 
 fn resolve_seed_path(base_dir: &Path, rel: &str) -> PathBuf {

@@ -180,3 +180,42 @@ async fn a_cold_probe_of_one_key_reads_its_page_not_the_whole_bloom_filter() -> 
     assert!(read <= WHOLE + PAGE as u64, "the 250 KB filter grows with the run: read {read} B");
     Ok(())
 }
+
+#[tokio::test]
+async fn bucketed_keymap_prunes_unrelated_buckets_before_io() -> Result<()> {
+    assert_eq!(fg_logic::commit::bucket_bits(1_000), 0);
+    assert_eq!(fg_logic::commit::bucket_bits(fg_logic::commit::BUCKET_ROWS), 0);
+    assert_eq!(fg_logic::commit::bucket_bits(fg_logic::commit::BUCKET_ROWS * 4), 2);
+    assert_eq!(fg_logic::commit::bucket_bits(1_000_000_000), 12);
+
+    let s = TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url)?;
+    let loc = |i: u64| (key(i), Loc { file: FileId(16), row: i as u32, n: 1 });
+    let mut entries: Vec<(Key, Loc)> = (0..4_000).map(loc).collect();
+    entries.sort_by_key(|e| e.0);
+    let bits = 4u8; // 16 hash buckets
+    let (bytes, ranges) = encode_bucketed(&entries, bits)?;
+    assert_eq!(ranges.len(), 16, "4k uniform BLAKE3 keys fill all 16 buckets");
+    let path = Path::from("keymap/bucketed");
+    store.put(&path, bytes.into()).await?;
+    let runs: Vec<BucketedRun> = ranges
+        .into_iter()
+        .map(|(bucket, tail)| BucketedRun { run: Run { path: path.clone(), tail }, bits, bucket })
+        .collect();
+
+    // Probing 1 key must touch ONLY its 1 matching bucket (1 range GET, never the other 15 buckets).
+    s.faults.take_requests();
+    let probe = key(42);
+    let got = lookup_bucketed::<Loc>(&store, &runs, &[probe]).await?;
+    assert_eq!(got[0].map(|l| l.row), Some(42));
+    let reqs = s.faults.take_requests();
+    assert_eq!(reqs.len(), 1, "single-key probe across 16 buckets should issue 1 GET, got {reqs:?}");
+
+    // Probing a batch of keys across multiple buckets finds every key accurately.
+    let batch: Vec<Key> = (0..50).map(key).collect();
+    let got_batch = lookup_bucketed::<Loc>(&store, &runs, &batch).await?;
+    for (i, hit) in got_batch.into_iter().enumerate() {
+        assert_eq!(hit.map(|l| l.row), Some(i as u32));
+    }
+    Ok(())
+}

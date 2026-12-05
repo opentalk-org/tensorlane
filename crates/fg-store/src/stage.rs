@@ -43,7 +43,10 @@ impl Staged {
         for (a, (t, old, built)) in new.iter().zip(&self.tables) {
             let manifest = match &built[1] {
                 Some(b) => Arc::new(b.0.clone()),
-                None => old.clone().ok_or_else(|| Error::Invalid(format!("table {} has no head", t.0)))?,
+                None => match old.clone() {
+                    Some(m) => m,
+                    None => continue, // External Parquet table has no Lance manifest.
+                },
             };
             let files = match (before.get(t), a.from) {
                 (Some(b), _) => b.files.clone(),

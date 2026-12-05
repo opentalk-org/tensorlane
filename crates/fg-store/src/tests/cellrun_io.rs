@@ -30,11 +30,19 @@ fn writer_flushes_per_fragment_per_round_or_32mib() -> Result<()> {
             .is_none()
     );
     assert_eq!(w.round()?[0].values.data_type(), ints([]).data_type(), "nulls take the fragment's type");
-    // 32 MiB of one fragment's cells flush before the round ends.
+    // 32 MiB of one fragment's cells flush before the round ends; sustained bulk writes adaptively
+    // double the flush threshold (32 -> 64 -> 128 -> 256 MiB) to reduce S3 PUTs & catalog entries.
     let n = FLUSH_BYTES / 8;
     let offsets: Vec<u32> = (0..n as u32).collect();
+    assert_eq!(w.flush_threshold(), FLUSH_BYTES);
     let big = w.push(FileId(18), &offsets, &vec![key(9); n], &[], ints(0..n as i64))?;
     assert_eq!(big.map(|r| r.offsets.len()), Some(n));
+    assert_eq!(w.flush_threshold(), FLUSH_BYTES * 2);
+    // Second 32 MiB push buffers instead of flushing immediately; a second 32 MiB (64 MiB total) flushes.
+    assert!(w.push(FileId(18), &offsets, &vec![key(9); n], &[], ints(0..n as i64))?.is_none());
+    let big2 = w.push(FileId(18), &offsets, &vec![key(9); n], &[], ints(0..n as i64))?;
+    assert_eq!(big2.map(|r| r.offsets.len()), Some(n * 2));
+    assert_eq!(w.flush_threshold(), FLUSH_BYTES * 4);
     Ok(())
 }
 
@@ -221,5 +229,35 @@ async fn runs_that_complete_a_fragment_together_cover_it() -> Result<()> {
         e.commit(write(&e.1, e.3, FileId(id), &run).await?).await?; // a lease's round each
     }
     assert!(covered().await, "the run completing the fragment's cells covers it, in its round");
+    Ok(())
+}
+
+#[tokio::test]
+async fn zstd_compresses_large_text_columns_automatically() -> Result<()> {
+    let e = Env::new().await?;
+    let n = 2_000usize;
+    let words = ["the", "quick", "brown", "fox", "jumps", "over", "lazy", "dog", "streaming", "dataflow", "pipeline", "dataset", "parquet", "column", "vector", "model", "alpha", "beta", "gamma", "delta", "network", "storage", "kernel", "memory"];
+    let texts: ArrayRef = Arc::new(StringArray::from_iter_values((0..n).map(|i| {
+        let mut s = format!("doc-{i:06} ");
+        let mut x = (i as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        for _ in 0..220 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            s.push_str(words[((x >> 33) as usize) % words.len()]);
+            s.push(' ');
+        }
+        s
+    })));
+    let batch = RecordBatch::try_from_iter([("text", texts.clone())])?;
+    let path = crate::tables::file_path(&e.1, e.3, "f99");
+    let (_, size) = write_lance(&e.1, path.clone(), &batch, &[]).await?;
+    let raw = texts.get_array_memory_size() as u64;
+    assert!(
+        size < raw / 2,
+        "expected automatic zstd compression on large varied text column: wrote {size} B vs raw {raw} B"
+    );
+    let back = crate::tables::read_file(&e.1, &path, size, lance_io::ReadBatchParams::RangeFull).await?;
+    assert_eq!(back.num_rows(), n);
+    assert_eq!(back.column(0).as_string::<i32>().value(0), texts.as_string::<i32>().value(0));
+    assert_eq!(back.column(0).as_string::<i32>().value(n - 1), texts.as_string::<i32>().value(n - 1));
     Ok(())
 }

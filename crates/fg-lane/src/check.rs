@@ -67,7 +67,7 @@ pub fn check_partial(resolved: &Resolved, strict: bool) -> (CheckReport, Vec<Dia
     }
     c.report.values.extend(resolved.vars.scalars.keys().cloned());
     c.inspect_imports(&resolved.items);
-    crate::types::register_type_decls(&resolved.items, &mut c.report);
+    crate::types::register_type_decls(&resolved.items, &mut c.report, &mut c.diags);
     c.collect_bindings(&resolved.items);
     check_refs_and_deploy(&c.report, &resolved.items, &mut c.diags);
     crate::plan::check_sql_hygiene(&resolved.items, strict, &mut c.diags);

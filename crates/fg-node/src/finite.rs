@@ -84,7 +84,10 @@ impl LazyView {
             (Some(dir), true) => order(&p.ctx, &p.sql).await?.map(|by| Ordered::new(dir, by, p.block)),
             _ => None,
         };
-        let incr = p.incr.and_then(|s| crate::incr::Incr::new(s, &view, &self.tables, ordered.is_some()));
+        let incr = match p.incr {
+            Some(s) => crate::incr::Incr::new(s, &view, &self.tables, ordered.is_some()).await,
+            None => None,
+        };
         let before = match (p.own, incr.is_some()) {
             (Some(own), false) => Some(Before::load(&p.ctx, own, &view.stored, &p.spill).await?),
             _ => None,

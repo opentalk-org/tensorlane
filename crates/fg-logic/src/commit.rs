@@ -160,6 +160,28 @@ pub fn filled(a: &DataType, b: &DataType) -> Option<DataType> {
     })
 }
 
+/// Target keys per hash bucket (~320 KiB Bloom, ~12 KiB fences < 64 KiB `WHOLE`).
+pub const BUCKET_ROWS: u64 = 1 << 18;
+
+/// Adaptive prefix bits for a run of `rows` keys: `0` when small, up to `12` (4,096 buckets) at 1B+.
+pub fn bucket_bits(rows: u64) -> u8 {
+    if rows <= BUCKET_ROWS {
+        0
+    } else {
+        rows.div_ceil(BUCKET_ROWS).next_power_of_two().trailing_zeros().min(12) as u8
+    }
+}
+
+/// Top `bits` of a uniform BLAKE3 `Key` (already contiguous in sorted order).
+pub fn bucket(key: &Key, bits: u8) -> u16 {
+    if bits == 0 { 0 } else { u16::from_be_bytes([key.0[0], key.0[1]]) >> (16 - bits) }
+}
+
+/// True when `key` belongs to a run with `(bits, b)` (always true for unbucketed `bits == 0`).
+pub fn bucket_matches(key: &Key, bits: u8, b: u16) -> bool {
+    bits == 0 || bucket(key, bits) == b
+}
+
 /// The page of a run that can hold `key`: the last whose fence key is at most `key`.
 pub fn page(footer: &Footer, key: &Key) -> Option<usize> {
     footer.fences.partition_point(|f| f <= key).checked_sub(1)
