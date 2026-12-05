@@ -1,6 +1,6 @@
 //! Shared `.lane` check, plan, run, preview, trace, and JSON-batch helpers for `fg` CLI and `fg-py`.
 
-use crate::lane_seed::seed_tables;
+use crate::lane_seed::{first_resolved_table, seed_tables};
 use crate::{Client, Config, Embed, unexpected};
 use arrow_array::Array;
 use arrow_array::cast::AsArray;
@@ -13,13 +13,15 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub use crate::lane_seed::{
-    batches_to_json, json_to_batch, json_values_to_batch, load_seed_batches, load_tvar_files,
+    batches_to_json, check_overwrite_guards, json_to_batch, json_values_to_batch, load_seed_batches,
+    load_tvar_files,
 };
 pub use fg_lane::{CheckReport, Lowered, PlanEntry, PlanReport, PlanStatus, TableSeed, TvarBindings};
 
 /// Options controlling `.lane` execution (`fg run` and Python `.lane` runner).
 #[derive(Clone, Debug, Default)]
 pub struct LaneRunOpts {
+    pub project: Option<String>,
     pub target: Option<String>,
     pub limit: Option<u64>,
     pub follow: bool,
@@ -70,12 +72,16 @@ pub fn lower_file_with_vars(
     strict: bool,
     var_files: &[PathBuf],
 ) -> Result<(CheckReport, Lowered)> {
+    lower_file_with_project(path, strict, var_files, None)
+}
+
+/// Load, check, and lower a `.lane` project file with `.tvar` files and an optional project override.
+pub fn lower_file_with_project(path: &Path, strict: bool, var_files: &[PathBuf], project: Option<&str>) -> Result<(CheckReport, Lowered)> {
     let mut resolved = fg_lane::load_project(path).map_err(|e| Error::Invalid(e.to_string()))?;
     let extra = load_tvar_files(var_files)?;
     resolved.vars.merge(extra.clone());
     let report = fg_lane::check(&resolved, strict).map_err(format_diags)?;
-    let lowered = fg_lane::lower_with_vars(&resolved, &report, &extra);
-    Ok((report, lowered))
+    Ok((report.clone(), fg_lane::lower_with_project(&resolved, &report, &extra, project)))
 }
 
 /// Compute a static cache-hit / stale / new plan against the store's `fg.ops` and `fg.recipes`.
@@ -155,13 +161,13 @@ pub async fn run_file(client: &Client, path: &Path, opts: LaneRunOpts) -> Result
     if opts.scratch {
         return run_scratch(path, opts).await;
     }
-    let (_, lowered) = lower_file_with_vars(path, false, &opts.var_files)?;
+    let (_, lowered) = lower_file_with_project(path, false, &opts.var_files, opts.project.as_deref())?;
     run_lowered(client, &lowered, &opts).await
 }
 
 /// Execute a `.lane` file inside a fresh temporary scratch store and wait for completion.
 pub async fn run_scratch(path: &Path, opts: LaneRunOpts) -> Result<JobId> {
-    let (_, lowered) = lower_file_with_vars(path, false, &opts.var_files)?;
+    let (_, lowered) = lower_file_with_project(path, false, &opts.var_files, opts.project.as_deref())?;
     let (_tmp, scratch) = open_scratch(lowered.project.as_deref()).await?;
     let job = run_lowered(&scratch, &lowered, &opts).await?;
     scratch.wait(&job).await?;
@@ -175,7 +181,7 @@ pub async fn preview(client: &Client, target_spec: &str, limit: usize, ids: Vec<
     let target_name = target
         .or_else(|| first_target_name(&lowered))
         .ok_or_else(|| Error::Invalid("preview requires a target (e.g. file.lane::table)".into()))?;
-    let table_name = target_name.split('.').next().unwrap_or(&target_name).to_owned();
+    let table_name = first_resolved_table(&lowered, &target_name);
 
     let (_tmp, scratch) = open_scratch(lowered.project.as_deref()).await?;
     seed_scratch_roots(client, &scratch, &lowered, limit, &ids).await?;
@@ -248,10 +254,9 @@ pub async fn trace_row(client: &Client, table: &str, row_id: &str) -> Result<Val
 }
 
 async fn run_lowered(client: &Client, lowered: &Lowered, opts: &LaneRunOpts) -> Result<JobId> {
+    check_overwrite_guards(client, lowered, &opts.replace, &opts.refresh).await?;
     seed_tables(client, lowered, &opts.replace).await?;
-    let aliases = crate::lane_deriv::alias_derived_tables(client, lowered, &opts.refresh).await?;
     let mut graph = lowered.graph.clone();
-    crate::lane_deriv::prune_aliased_graph(&mut graph, &aliases);
     let ir_bytes = graph.encode();
     for (name, node) in &graph.nodes {
         if let (Name::Writer { table, source }, Node::Writer { column, .. }) = (name, node) {
@@ -278,23 +283,24 @@ async fn run_lowered(client: &Client, lowered: &Lowered, opts: &LaneRunOpts) -> 
     }
     let mut ropts = RunOptions::default();
     if let Some(t) = &opts.target {
-        if let Some(spec) = lowered.runs.get(t) {
-            (graph.targets, ropts) = (spec.targets.clone(), spec.options.clone());
-        } else if let Some((tbl, col)) = t.split_once('.') {
-            graph.targets = [Target::Column { table: tbl.into(), column: col.into() }].into();
-        } else if graph.nodes.contains_key(&Name::Value(t.clone())) {
-            graph.targets = [Target::Value(t.clone())].into();
-        } else {
-            graph.targets = [Target::Table(t.clone())].into();
+        match fg_lane::resolve_target(lowered, t) {
+            fg_lane::ResolvedTarget::Run(r) => {
+                let spec = &lowered.runs[&r];
+                (graph.targets, ropts) = (spec.targets.clone(), spec.options.clone());
+            }
+            fg_lane::ResolvedTarget::Targets(ts) => graph.targets = ts,
         }
-        crate::lane_deriv::prune_aliased_graph(&mut graph, &aliases);
     }
     if let Some(lim) = opts.limit {
         ropts.limit = Some(lim);
     }
     ropts.follow |= opts.follow;
-    ropts.keep.extend(opts.keep.iter().cloned());
-    ropts.refresh.extend(opts.refresh.iter().cloned());
+    ropts.keep.extend(
+        opts.keep.iter().map(|k| lowered.table_names.get(k).cloned().unwrap_or_else(|| k.clone())),
+    );
+    ropts.refresh.extend(
+        opts.refresh.iter().map(|r| lowered.table_names.get(r).cloned().unwrap_or_else(|| r.clone())),
+    );
     if let Some(tag) = &opts.tag {
         ropts.tag = Some(tag.clone());
     }
@@ -305,10 +311,7 @@ async fn run_lowered(client: &Client, lowered: &Lowered, opts: &LaneRunOpts) -> 
         meta: Default::default(),
     };
     match client.rpc(Rpc::Run(Box::new(submit)), vec![]).await?.0 {
-        Reply::Job(job) => {
-            crate::lane_deriv::record_derivations(client, lowered, &aliases).await;
-            Ok(job)
-        }
+        Reply::Job(job) => Ok(job),
         other => Err(unexpected(&other)),
     }
 }

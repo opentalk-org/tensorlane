@@ -5,11 +5,11 @@ pub mod check;
 pub mod codegen;
 mod dag;
 mod deploy;
-pub mod deriv;
 pub mod lexer;
 pub mod lower;
 pub mod lsp;
 mod lsp_features;
+pub mod names;
 mod parse_expr;
 pub mod parser;
 mod plan;
@@ -25,11 +25,12 @@ pub use ast::{
 };
 pub use check::{CheckReport, Diag, OpInfo, TableSchema, check};
 pub use codegen::{CodegenError, CodegenReport, CodegenStyle, default_package_name, generate_python_package};
-pub use deriv::{derivation_keys, is_derived_table};
 pub use lexer::{LexError, Token, TokenKind, lex};
 pub use lower::{
-    Lowered, PlanEntry, PlanReport, PlanStatus, RunSpec, TableInit, lower, lower_with_vars, plan_diff,
+    Lowered, PlanEntry, PlanReport, PlanStatus, RunSpec, TableInit, lower, lower_with_project,
+    lower_with_vars, plan_diff,
 };
+pub use names::{BindingOrigin, ResolvedTarget, qualify_table, resolve_project, resolve_target};
 pub use parser::{ParseError, parse};
 pub use pyast::{
     PyAstError, PyClass, PyField, PyFunc, PyModule, PyParam, PyRecordKind, PySymbol, inspect_file, op_key,
@@ -56,5 +57,5 @@ mod types_codegen_tests;
 mod status_tests;
 
 #[cfg(test)]
-#[path = "tests/deriv.rs"]
-mod deriv_tests;
+#[path = "tests/names.rs"]
+mod names_tests;

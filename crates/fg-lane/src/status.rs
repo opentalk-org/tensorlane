@@ -84,7 +84,8 @@ pub fn build_status_report(
     let mut memo = BTreeMap::new();
     for (name, kind) in &symbols {
         let st = ctx.store_map.get(name.as_str()).copied();
-        let (source_file, line) = spans.get(name.as_str()).cloned().unwrap_or((None, None));
+        let rev = crate::names::rev_local(lowered, name);
+        let (source_file, line) = spans.get(name.as_str()).or_else(|| spans.get(rev.as_str())).cloned().unwrap_or((None, None));
         let nodes = target_graph_nodes(lowered, name);
         let a = analyze_target(&ctx, &nodes, st);
         let (bucket, reason) = classify_symbol(name, kind, st, &nodes, &a);
@@ -114,9 +115,13 @@ pub fn build_explain_report(
     target: &str, store_uri: &str, project: &str,
 ) -> ExplainReport {
     let (ctx, spans, symbols) = (Ctx::new(resolved, lowered, plan, store_tables), collect_source_spans(resolved), collect_code_symbols(lowered));
-    let base = target.split('.').next().unwrap_or(target);
+    let target = lowered.table_names.get(target).map(String::as_str).unwrap_or(target);
+    let base = if symbols.contains_key(target) || ctx.store_map.contains_key(target) { target }
+        else if let Some((p, _)) = target.rsplit_once('.') && (symbols.contains_key(p) || ctx.store_map.contains_key(p)) { p }
+        else { target };
+    let rev = crate::names::rev_local(lowered, base);
     let st = ctx.store_map.get(base).copied();
-    let (source_file, line) = spans.get(target).or_else(|| spans.get(base)).cloned().unwrap_or((None, None));
+    let (source_file, line) = spans.get(target).or_else(|| spans.get(base)).or_else(|| spans.get(rev.as_str())).cloned().unwrap_or((None, None));
     let nodes = target_graph_nodes(lowered, target);
     let a = analyze_target(&ctx, &nodes, st);
     let kind = symbols.get(base).map(String::as_str).unwrap_or_else(|| st.map_or("table", |s| s.kind.as_str()));
@@ -161,8 +166,8 @@ fn classify_symbol(
 
 fn analyze_target(ctx: &Ctx<'_>, target_nodes: &[Name], target_st: Option<&StoreTableInfo>) -> TargetAnalysis {
     let own_set: BTreeSet<Name> = target_nodes.iter().cloned().collect();
-    let (mut visited, mut queue, mut edges, mut upstream_roots) =
-        (own_set.clone(), VecDeque::from(target_nodes.to_vec()), BTreeMap::new(), BTreeSet::new());
+    let mut visited = own_set.clone();
+    let (mut queue, mut edges, mut upstream_roots) = (VecDeque::from(target_nodes.to_vec()), BTreeMap::new(), BTreeSet::new());
     while let Some(cur) = queue.pop_front() {
         upstream_roots.extend(direct_root_deps(&cur, ctx.lowered, ctx.resolved));
         let ups = upstream_nodes(&cur, ctx.lowered, ctx.resolved);
@@ -202,10 +207,7 @@ fn analyze_target(ctx: &Ctx<'_>, target_nodes: &[Name], target_st: Option<&Store
             let (cur, seen) = (rst.version.unwrap_or(0), tst.input_versions.get(root).copied().unwrap_or(0));
             if cur != seen {
                 any_stale = true;
-                root_causes.push(ExplainCause {
-                    node: root.clone(), op_name: None, status: "stale_input".into(),
-                    reason: format!("root table '{root}' changed (v{seen} -> v{cur})"),
-                });
+                root_causes.push(ExplainCause { node: root.clone(), op_name: None, status: "stale_input".into(), reason: format!("root table '{root}' changed (v{seen} -> v{cur})") });
             }
         }
     }
@@ -271,8 +273,8 @@ fn direct_root_deps(node: &Name, lowered: &Lowered, resolved: &Resolved) -> BTre
         Some(Node::Column { params, .. } | Node::Value { params, .. } | Node::Actor { params, .. }) => collect_param_tables(params.values(), &mut add),
         _ => {}
     }
-    if let Some(rdeps) = node_sym(node).as_deref().and_then(|s| resolved.deps.get(s)) {
-        for dep in rdeps { add(dep.split('.').next().unwrap_or(dep)); }
+    if let Some(rdeps) = local_deps_of(node, lowered, resolved) {
+        for dep in rdeps { add(lowered.table_names.get(dep.split('.').next().unwrap_or(dep)).map(String::as_str).unwrap_or(dep.split('.').next().unwrap_or(dep))); }
     }
     out
 }
@@ -287,12 +289,13 @@ fn collect_param_tables<'a>(params: impl IntoIterator<Item = &'a Param>, add: &m
         }
     }
 }
-fn node_sym(node: &Name) -> Option<String> {
-    match node {
-        Name::View(v) | Name::Rows(v) | Name::Value(v) | Name::Actor(v) => Some(v.clone()),
-        Name::Column { table, column } => Some(format!("{table}.{column}")),
-        Name::Writer { .. } => None,
-    }
+fn local_deps_of<'a>(node: &Name, lowered: &Lowered, resolved: &'a Resolved) -> Option<&'a BTreeSet<String>> {
+    let sym = match node {
+        Name::View(v) | Name::Rows(v) | Name::Value(v) | Name::Actor(v) => crate::names::rev_local(lowered, v),
+        Name::Column { table, column } => format!("{}.{column}", crate::names::rev_local(lowered, table)),
+        Name::Writer { .. } => return None,
+    };
+    resolved.deps.get(&sym)
 }
 
 fn upstream_nodes(node: &Name, lowered: &Lowered, resolved: &Resolved) -> Vec<Name> {
@@ -307,45 +310,44 @@ fn upstream_nodes(node: &Name, lowered: &Lowered, resolved: &Resolved) -> Vec<Na
     {
         for c in target_graph_nodes(lowered, src) { if &c != node && !out.contains(&c) { out.push(c); } }
     }
-    if let Some(rdeps) = node_sym(node).as_deref().and_then(|s| resolved.deps.get(s)) {
-        for dep in rdeps { for c in target_graph_nodes(lowered, dep) { if &c != node && !out.contains(&c) { out.push(c); } } }
+    if let Some(rdeps) = local_deps_of(node, lowered, resolved) {
+        for dep in rdeps {
+            let mapped = lowered.table_names.get(dep).cloned().unwrap_or_else(|| {
+                dep.rsplit_once('.').and_then(|(t, c)| lowered.table_names.get(t).map(|g| format!("{g}.{c}"))).unwrap_or_else(|| dep.clone())
+            });
+            for c in target_graph_nodes(lowered, &mapped) { if &c != node && !out.contains(&c) { out.push(c); } }
+        }
     }
     out
 }
 
 fn target_graph_nodes(lowered: &Lowered, target: &str) -> Vec<Name> {
-    if let Some((tbl, col)) = target.split_once('.') {
+    let target = lowered.table_names.get(target).map(String::as_str).unwrap_or(target);
+    if let Some((tbl, col)) = target.rsplit_once('.') {
+        let tbl = lowered.table_names.get(tbl).map(String::as_str).unwrap_or(tbl);
         let n = Name::Column { table: tbl.to_owned(), column: col.to_owned() };
-        return lowered.graph.nodes.contains_key(&n).then_some(n).into_iter().collect();
+        if lowered.graph.nodes.contains_key(&n) { return vec![n]; }
     }
     lowered.graph.nodes.keys().filter(|n| match n {
         Name::Column { table, column } => table == target && !is_ignored(column),
         Name::Rows(t) | Name::View(t) | Name::Actor(t) | Name::Value(t) | Name::Writer { table: t, .. } => t == target,
     }).cloned().collect()
 }
-
 fn collect_code_symbols(lowered: &Lowered) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for t in &lowered.tables { if !is_ignored(&t.name) { out.insert(t.name.clone(), "table".into()); } }
     for name in lowered.graph.nodes.keys() {
         let (sym, kind) = match name {
             Name::Rows(t) | Name::Writer { table: t, .. } | Name::Column { table: t, .. } => (t.as_str(), "table"),
-            Name::View(t) => (t.as_str(), "view"),
-            Name::Value(v) => (v.as_str(), "value"),
-            Name::Actor(a) => (a.as_str(), "actor"),
+            Name::View(t) => (t.as_str(), "view"), Name::Value(v) => (v.as_str(), "value"), Name::Actor(a) => (a.as_str(), "actor"),
         };
         if !is_ignored(sym) { out.entry(sym.to_owned()).or_insert_with(|| kind.to_owned()); }
     }
     out
 }
-
 fn collect_source_spans(resolved: &Resolved) -> HashMap<String, (Option<String>, Option<usize>)> {
     let (mut spans, cwd, mut scanned) = (HashMap::new(), std::env::current_dir().ok(), false);
-    let rel = |p: &Path| {
-        cwd.as_ref().and_then(|c| p.strip_prefix(c).ok())
-            .or_else(|| resolved.entry.parent().and_then(|b| p.strip_prefix(b).ok()))
-            .unwrap_or(p).display().to_string()
-    };
+    let rel = |p: &Path| cwd.as_ref().and_then(|c| p.strip_prefix(c).ok()).or_else(|| resolved.entry.parent().and_then(|b| p.strip_prefix(b).ok())).unwrap_or(p).display().to_string();
     for path in resolved.files.iter().filter(|p| p.extension().and_then(|s| s.to_str()) != Some("tvar")) {
         if let Ok(src) = std::fs::read_to_string(path) && let Ok(parsed) = crate::parser::parse(&src) {
             scanned = true;
@@ -374,7 +376,6 @@ fn record_item_spans(items: &[Item], file: Option<&str>, out: &mut HashMap<Strin
         }
     }
 }
-
 fn node_label(name: &Name) -> String {
     match name {
         Name::Column { table, column } => format!("{table}.{column}"),

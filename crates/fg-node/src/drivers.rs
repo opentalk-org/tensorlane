@@ -61,7 +61,7 @@ pub(crate) async fn view(
                 || lease.options.follow
                 || lease.inputs.iter().any(|i| i.table == t)
                 || ir.run.iter().any(|n| fg_logic::loops::output_table(&ir.graph, n) == Some(name));
-            match followed && !name.contains('@') && (lease.options.follow || !name.contains('.')) {
+            match followed && !name.contains('@') && (lease.options.follow || !name.starts_with("fg.")) {
                 true => live.push((name.to_owned(), schema(store, at, (files, recipes), &declared).await?)),
                 false => {
                     let fixed = fg_store::tables::provider(store, t, at.1, files, recipes, &declared).await?;

@@ -6,6 +6,7 @@ use crate::dag::{const_param, field_chain, root_ident, stream_param, whole_row_p
 use crate::deploy::{
     RunCtx, bind_args_with_sig, build_op_spec, collect_deploy_config, lower_runs_into, proj_field_node,
 };
+use crate::names::{BindingOrigin, default_namespace, qualify_table, resolve_project};
 use crate::plan::*;
 use crate::resolve::Resolved;
 use crate::tvar::{TableSeed, TvarBindings, eval_str_with, expr_to_json_with};
@@ -33,39 +34,40 @@ struct State {
     out: Lowered,
 }
 
-/// Lower a resolved and statically checked `.tlane`/`.trun` project into `fg_logic::ir::GraphSpec`.
 pub fn lower(resolved: &Resolved, report: &CheckReport) -> Lowered {
-    lower_with_vars(resolved, report, &TvarBindings::default())
+    lower_with_project(resolved, report, &TvarBindings::default(), None)
 }
-
-/// Lower with additional `.tvar` bindings (e.g. from CLI `--var-file`).
 pub fn lower_with_vars(resolved: &Resolved, report: &CheckReport, extra_vars: &TvarBindings) -> Lowered {
-    let base_dir =
-        resolved.entry.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
+    lower_with_project(resolved, report, extra_vars, None)
+}
+pub fn lower_with_project(
+    resolved: &Resolved, report: &CheckReport, extra_vars: &TvarBindings, project_override: Option<&str>,
+) -> Lowered {
+    let base_dir = resolved.entry.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
     let mut st = State { vars: resolved.vars.clone(), ..Default::default() };
     st.vars.merge(extra_vars.clone());
     st.const_binds.extend(st.vars.scalars.iter().map(|(k, v)| (k.clone(), v.clone())));
     collect_deploy_config(&base_dir, &resolved.items, &st.vars.scalars, &mut st.tunes, &mut st.storage, &mut st.out);
-    let mut ctx = Lowerer { base_dir, report, st };
+    let project = resolve_project(st.out.project.as_deref(), project_override, &resolved.entry);
+    let origins: HashMap<String, BindingOrigin> = resolved.origins.iter().cloned().collect();
+    let mut ctx = Lowerer { base_dir, report, project, origins, default_ns: default_namespace(&resolved.entry), st };
+    crate::names::prepopulate_global_names(
+        &resolved.items, report, &ctx.project, &ctx.default_ns, &ctx.origins, &mut ctx.st.eph_bind, &mut ctx.st.out.table_names,
+    );
     ctx.lower_items(&resolved.items);
     let State { eph_bind, eph_col, writers_by_src, multi_tables, vars, mut out, .. } = ctx.st;
-    let (eph_bind, eph_col, writers_by_src) = (&eph_bind, &eph_col, &writers_by_src);
-    let rctx = RunCtx {
-        report,
-        eph_bind,
-        eph_col,
-        writers_by_src,
-        multi_tables: &multi_tables,
-        vars: &vars.scalars,
-    };
+    let rctx = RunCtx { report, eph_bind: &eph_bind, eph_col: &eph_col, writers_by_src: &writers_by_src, multi_tables: &multi_tables, vars: &vars.scalars };
     lower_runs_into(&resolved.items, &rctx, &mut out);
-    out.seeds.extend(vars.tables);
+    for (k, seed) in vars.tables { out.seeds.insert(out.table_names.get(&k).cloned().unwrap_or(k), seed); }
     out
 }
 
 struct Lowerer<'a> {
     base_dir: PathBuf,
     report: &'a CheckReport,
+    project: String,
+    origins: HashMap<String, BindingOrigin>,
+    default_ns: String,
     st: State,
 }
 
@@ -111,18 +113,22 @@ impl Lowerer<'_> {
             self.st.const_binds.insert(logical, value.clone());
             return;
         }
-        let actual = if tier == Tier::Ephemeral
-            && !matches!(value, Expr::Loop { .. } | Expr::Actor { .. } | Expr::Sql { .. })
-        {
+        let is_table_like = matches!(value, Expr::TableBlock(..) | Expr::Sql { .. })
+            || self.report.tables.contains_key(&logical) || self.report.views.contains(&logical) || self.report.splits.contains(&logical);
+        let actual = if tier == Tier::Ephemeral && !matches!(value, Expr::Loop { .. } | Expr::Actor { .. } | Expr::Sql { .. }) {
             let h = short_hash(&format!("let:{logical}"));
             self.st.eph_bind.insert(logical.clone(), h.clone());
             h
-        } else {
-            logical.clone()
-        };
+        } else if is_table_like {
+            let (ns, raw) = self.origins.get(&logical).map_or((self.default_ns.as_str(), logical.as_str()), |o| (o.namespace.as_str(), o.raw_name.as_str()));
+            let g = qualify_table(&self.project, ns, raw);
+            self.st.eph_bind.insert(logical.clone(), g.clone());
+            self.st.out.table_names.insert(logical.clone(), g.clone());
+            g
+        } else { logical.clone() };
         let stored = tier.is_stored();
         match value {
-            Expr::TableBlock(tb, _) => self.lower_table(&actual, tier, tb),
+            Expr::TableBlock(tb, _) => self.lower_table(&logical, &actual, tier, tb),
             Expr::Sql { params, parts, .. } => {
                 let node = Node::View {
                     sql: render_sql(parts, |n| self.resolve_bind(n)),
@@ -178,8 +184,8 @@ impl Lowerer<'_> {
         }
     }
 
-    fn lower_table(&mut self, table: &str, tier: Tier, tb: &TableBlock) {
-        let mut opts = self.st.storage.get(table).cloned().unwrap_or_default();
+    fn lower_table(&mut self, logical: &str, table: &str, tier: Tier, tb: &TableBlock) {
+        let mut opts = self.st.storage.get(logical).cloned().unwrap_or_default();
         if tier == Tier::DiskCached {
             opts.disk_cache = Some(true);
         }
@@ -206,6 +212,7 @@ impl Lowerer<'_> {
             for (idx, src) in tb.sources.iter().enumerate() {
                 match &src.expr {
                     Expr::Ident(s, _) => self.emit_writer(table, s),
+                    Expr::Field { .. } if let Some(p) = expr_path(&src.expr) => self.emit_writer(table, &p),
                     Expr::Index { base, index, .. } => {
                         if let Expr::Ident(s, _) = base.as_ref() {
                             match typed_split_view(table, &self.resolve_bind(s), index, self.report) {
@@ -270,36 +277,27 @@ impl Lowerer<'_> {
             }
         }
         let col_defs: BTreeSet<&str> = tb.columns.iter().flat_map(|c| c.pat.bound_names()).collect();
-        let base = self.report.tables.get(table).map_or_default(|t| {
-            t.columns
-                .keys()
-                .filter(|c| !c.starts_with('_') && !col_defs.contains(c.as_str()))
-                .cloned()
-                .collect()
+        let base = self.report.tables.get(logical).map_or_default(|t| {
+            t.columns.keys().filter(|c| !c.starts_with('_') && !col_defs.contains(c.as_str())).cloned().collect()
         });
-        self.st.defined_cols.insert(table.into(), base);
-        tb.columns.iter().for_each(|col| self.lower_col(table, col));
+        self.st.defined_cols.insert(logical.into(), base);
+        tb.columns.iter().for_each(|col| self.lower_col(logical, table, col));
     }
 
     fn emit_writer(&mut self, table: &str, s: &str) {
         self.st.writers_by_src.entry(s.into()).or_default().push(table.into());
-        let wn = Name::Writer { table: table.into(), source: self.resolve_bind(s) };
-        self.emit(wn, Node::Writer { column: None, rank: None }, None);
+        self.emit(Name::Writer { table: table.into(), source: self.resolve_bind(s) }, Node::Writer { column: None, rank: None }, None);
     }
 
-    fn lower_col(&mut self, table: &str, col: &ColDef) {
+    fn lower_col(&mut self, logical: &str, table: &str, col: &ColDef) {
         let proj = OpSpec::new("_project", Key::default(), "python", "fieldgraph.calls:_project");
         let (op, params, constants) = match &col.value {
             Expr::Call { callee, args, .. } => {
                 let cname = callee_name(callee).unwrap_or("op");
-                let (p, c) = self.bind_params(cname, args, Some(table));
+                let (p, c) = self.bind_params(cname, args, Some(logical));
                 (self.make_op(cname, args), p, c)
             }
-            other => (
-                proj.clone(),
-                BTreeMap::from([("value".into(), self.lower_param(other, Some(table)))]),
-                Key::default(),
-            ),
+            other => (proj.clone(), BTreeMap::from([("value".into(), self.lower_param(other, Some(logical)))]), Key::default()),
         };
         let store = if col.tier.is_stored() { Store::Stored } else { Store::Unstored };
         let col_tgt = |c: &str| {
@@ -309,7 +307,7 @@ impl Lowerer<'_> {
             Pattern::Ident(name, _) | Pattern::Typed { name, .. } => {
                 let col_name = if col.tier == Tier::Ephemeral {
                     let h = short_hash(&format!("{table}.{name}"));
-                    self.st.eph_col.insert((table.into(), name.clone()), h.clone());
+                    self.st.eph_col.insert((logical.into(), name.clone()), h.clone());
                     h
                 } else {
                     name.clone()
@@ -331,7 +329,7 @@ impl Lowerer<'_> {
         }
         self.st
             .defined_cols
-            .entry(table.into())
+            .entry(logical.into())
             .or_default()
             .extend(col.pat.bound_names().into_iter().map(str::to_string));
     }

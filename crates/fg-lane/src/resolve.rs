@@ -3,6 +3,7 @@
 use crate::ast::{Expr, File, FromSource, Item, Pattern, SqlPart, TableBlock, Tier, rename_item, subst_expr};
 use crate::check::Diag;
 use crate::dag::build_dag;
+use crate::names::{BindingOrigin, collect_origins, extract_namespace};
 use crate::parser::{ParseError, parse};
 use crate::tvar::{TvarBindings, check_ext_items, load_tvar_file};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -30,6 +31,7 @@ pub struct Resolved {
     pub entry: PathBuf,
     pub files: Vec<PathBuf>,
     pub items: Vec<Item>,
+    pub origins: Vec<(String, BindingOrigin)>,
     pub vars: TvarBindings,
     pub diags: Vec<Diag>,
     pub deps: BTreeMap<String, BTreeSet<String>>,
@@ -42,19 +44,15 @@ pub fn load_project(entry: &Path) -> Result<Resolved, Error> {
     let mut loader = Loader::default();
     let canon = canonical(entry)?;
     let items = loader.load_file(&canon, None)?;
-    resolve_items(canon, loader.files, items, loader.vars, loader.diags, &loader.globs)
+    resolve_items(canon, loader.files, items, loader.origins, loader.vars, loader.diags, &loader.globs)
 }
 
 /// Resolve an already-parsed single `.tlane`/`.lane` file (no filesystem imports).
 pub fn resolve_file(file: File) -> Result<Resolved, Error> {
-    resolve_items(
-        PathBuf::new(),
-        Vec::new(),
-        file.items,
-        TvarBindings::default(),
-        Vec::new(),
-        &HashMap::new(),
-    )
+    let (mut diags, mut origins) = (Vec::new(), Vec::new());
+    let ns = extract_namespace(Path::new(""), &file.items, &mut diags);
+    collect_origins(&file.items, None, &ns, Path::new(""), &mut origins);
+    resolve_items(PathBuf::new(), Vec::new(), file.items, origins, TvarBindings::default(), diags, &HashMap::new())
 }
 
 #[derive(Default)]
@@ -63,6 +61,7 @@ struct Loader {
     loaded: HashSet<PathBuf>,
     visiting: Vec<PathBuf>,
     globs: HashMap<String, Vec<String>>,
+    origins: Vec<(String, BindingOrigin)>,
     vars: TvarBindings,
     diags: Vec<Diag>,
 }
@@ -70,14 +69,11 @@ struct Loader {
 impl Loader {
     fn load_file(&mut self, path: &Path, prefix: Option<&str>) -> Result<Vec<Item>, Error> {
         if let Some(idx) = self.visiting.iter().position(|p| p == path) {
-            let mut cycle: Vec<String> =
-                self.visiting[idx..].iter().map(|p| p.display().to_string()).collect();
+            let mut cycle: Vec<String> = self.visiting[idx..].iter().map(|p| p.display().to_string()).collect();
             cycle.push(path.display().to_string());
             return Err(Error::ImportCycle(cycle));
         }
-        if !self.loaded.insert(path.to_path_buf()) {
-            return Ok(Vec::new());
-        }
+        if !self.loaded.insert(path.to_path_buf()) { return Ok(Vec::new()); }
         self.visiting.push(path.to_path_buf());
         self.files.push(path.to_path_buf());
 
@@ -85,6 +81,7 @@ impl Loader {
             std::fs::read_to_string(path).map_err(|source| Error::Io { path: path.to_path_buf(), source })?;
         let parsed = parse(&src).map_err(|source| Error::Parse { path: path.to_path_buf(), source })?;
         check_ext_items(path, &parsed.items, &mut self.diags);
+        let ns = extract_namespace(path, &parsed.items, &mut self.diags);
         let is_tlane = path.extension().and_then(|s| s.to_str()) == Some("tlane");
 
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -141,6 +138,7 @@ impl Loader {
             }
         }
         self.visiting.pop();
+        collect_origins(&local_items, prefix, &ns, path, &mut self.origins);
 
         if let Some(pfx) = prefix {
             let renames = collect_top_renames(&local_items, pfx);
@@ -198,6 +196,7 @@ fn resolve_items(
     entry: PathBuf,
     files: Vec<PathBuf>,
     raw_items: Vec<Item>,
+    mut origins: Vec<(String, BindingOrigin)>,
     vars: TvarBindings,
     mut diags: Vec<Diag>,
     globs: &HashMap<String, Vec<String>>,
@@ -250,12 +249,14 @@ fn resolve_items(
                                 }
                             }
                         }
+                        let call_origin = origins.iter().find(|(k, _)| k == prefix).map(|(_, o)| o.clone());
                         for b_item in body {
                             let inlined =
                                 inline_sql_in_item(rename_item(b_item.clone(), &subst), &sql_snippets);
                             if let Item::Let { pat: p, tier: t, value: v, .. } = &inlined {
                                 record_snippet(p, *t, v, &mut sql_snippets);
                             }
+                            crate::names::record_fn_origins(&inlined, call_origin.as_ref(), &mut origins);
                             expanded.push(inlined);
                         }
                     }
@@ -271,7 +272,7 @@ fn resolve_items(
 
     crate::types::expand_type_bindings(&mut expanded);
     let (deps, order) = build_dag(&expanded)?;
-    Ok(Resolved { entry, files, items: expanded, vars, diags, deps, order })
+    Ok(Resolved { entry, files, items: expanded, origins, vars, diags, deps, order })
 }
 
 fn normalize_shorthand(item: Item) -> Item {

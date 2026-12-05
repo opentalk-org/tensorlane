@@ -216,13 +216,13 @@ run branch_a(raw_a, tag = "v2-release", limit = 50, follow = true)
     assert_eq!(lowered.default_store.as_deref(), Some("s3://demo/store"));
     assert_eq!(lowered.tags, vec!["v2-release"]);
 
-    // Ephemeral `audio` got `_`-prefixed name and Store::Unstored
+    let vid = "demo.main.videos";
     let eph = lowered
         .graph
         .nodes
         .iter()
         .find(|(n, node)| {
-            matches!(n, Name::Column { table, column } if table == "videos" && column.starts_with('_'))
+            matches!(n, Name::Column { table, column } if table == vid && column.starts_with('_'))
                 && matches!(node, Node::Column { op, store: Store::Unstored, .. } if op.name == "download")
         })
         .expect("ephemeral download column");
@@ -230,21 +230,21 @@ run branch_a(raw_a, tag = "v2-release", limit = 50, follow = true)
     assert_eq!(eph_col.len(), 13); // '_' + 12 hex chars
 
     // Multi-column unpack `(text, lang) $= transcribe(videos.audio)` -> unstored parent + stored projections
-    let text_node = &lowered.graph.nodes[&Name::Column { table: "videos".into(), column: "text".into() }];
+    let text_node = &lowered.graph.nodes[&Name::Column { table: vid.into(), column: "text".into() }];
     let Node::Column { params, store: Store::Stored, .. } = text_node else { panic!("text stored col") };
     let Param::Column { column: parent_col, .. } = &params["value"] else { panic!("field projection") };
     assert!(parent_col.starts_with('_'));
     assert!(matches!(params.get("field"), Some(Param::Constant { .. })));
     assert!(matches!(
-        lowered.graph.nodes.get(&Name::Column { table: "videos".into(), column: parent_col.clone() }),
+        lowered.graph.nodes.get(&Name::Column { table: vid.into(), column: parent_col.clone() }),
         Some(Node::Column { store: Store::Unstored, .. })
     ));
 
-    // SQL `videos@"v1-baseline"` rewritten to `"videos@v1-baseline"`
-    let Node::View { sql, .. } = &lowered.graph.nodes[&Name::View("diff_view".into())] else {
+    // SQL `videos@"v1-baseline"` rewritten to `"demo.main.videos@v1-baseline"`
+    let Node::View { sql, .. } = &lowered.graph.nodes[&Name::View("demo.main.diff_view".into())] else {
         panic!("diff_view")
     };
-    assert!(sql.contains("\"videos@v1-baseline\""), "sql was: {sql}");
+    assert!(sql.contains("\"demo.main.videos@v1-baseline\""), "sql was: {sql}");
 
     // WorkerDef
     assert_eq!(lowered.workers.len(), 1);
@@ -255,7 +255,7 @@ run branch_a(raw_a, tag = "v2-release", limit = 50, follow = true)
 
     // RunSpec: Target::Writer for multi-writer branch + RunOptions.tag/limit/follow
     let run = &lowered.runs["branch_a"];
-    assert!(run.targets.contains(&Target::Writer { table: "videos".into(), source: "raw_a".into() }));
+    assert!(run.targets.contains(&Target::Writer { table: vid.into(), source: "demo.main.raw_a".into() }));
     assert_eq!(run.options.tag.as_deref(), Some("v2-release"));
     assert_eq!(run.options.limit, Some(50));
     assert!(run.options.follow);
@@ -271,13 +271,13 @@ run branch_a(raw_a, tag = "v2-release", limit = 50, follow = true)
         &lowered,
         None,
         &[("download".into(), dl_op.op_key)],
-        &[("videos".into(), eph_col.clone(), dl_rk)],
+        &[(vid.into(), eph_col.clone(), dl_rk)],
     );
-    let eph_entry = warm.entries.iter().find(|e| e.node == format!("videos.{eph_col}")).unwrap();
+    let eph_entry = warm.entries.iter().find(|e| e.node == format!("{vid}.{eph_col}")).unwrap();
     assert_eq!(eph_entry.status, PlanStatus::Cached);
 
     let stale = plan_diff(&lowered, None, &[("download".into(), Key([9u8; 16]))], &[]);
-    let stale_entry = stale.entries.iter().find(|e| e.node == format!("videos.{eph_col}")).unwrap();
+    let stale_entry = stale.entries.iter().find(|e| e.node == format!("{vid}.{eph_col}")).unwrap();
     assert_eq!(stale_entry.status, PlanStatus::StaleOp);
 }
 
@@ -291,25 +291,20 @@ fn check_and_lower_real_p1_small_order_proto_lane() {
     assert!(non_trun.is_empty(), "strict check failed: {non_trun:?}");
     let lowered = lower(&resolved, &report);
 
+    let ord = "p1_small_order_proto.p1_small_order_proto.orders";
     assert_eq!(lowered.tables.len(), 1);
-    assert_eq!(lowered.tables[0].name, "orders");
+    assert_eq!(lowered.tables[0].name, ord);
     assert!(lowered.tables[0].options.create_only);
-    assert!(
-        lowered.graph.nodes.contains_key(&Name::Column { table: "orders".into(), column: "norm".into() })
-    );
-    assert!(
-        lowered.graph.nodes.contains_key(&Name::Column { table: "orders".into(), column: "risk".into() })
-    );
-    assert!(
-        lowered.graph.nodes.contains_key(&Name::Column { table: "orders".into(), column: "diag".into() })
-    );
+    assert!(lowered.graph.nodes.contains_key(&Name::Column { table: ord.into(), column: "norm".into() }));
+    assert!(lowered.graph.nodes.contains_key(&Name::Column { table: ord.into(), column: "risk".into() }));
+    assert!(lowered.graph.nodes.contains_key(&Name::Column { table: ord.into(), column: "diag".into() }));
     assert!(lowered.graph.nodes.contains_key(&Name::Value("summary".into())));
     assert!(lowered.runs.contains_key("cold_run"));
     assert!(lowered.runs.contains_key("single_use_diag"));
 
     // Verify `tune normalize_order(batch = Batch(max_items = 64))` was applied
     let Node::Column { op, .. } =
-        &lowered.graph.nodes[&Name::Column { table: "orders".into(), column: "norm".into() }]
+        &lowered.graph.nodes[&Name::Column { table: ord.into(), column: "norm".into() }]
     else {
         panic!("norm column")
     };
@@ -317,8 +312,8 @@ fn check_and_lower_real_p1_small_order_proto_lane() {
 
     // Verify plan_diff scoped to `single_use_diag`
     let diag_plan = plan_diff(&lowered, Some("single_use_diag"), &[], &[]);
-    assert!(diag_plan.entries.iter().any(|e| e.node == "orders.diag"));
-    assert!(diag_plan.entries.iter().any(|e| e.node == "orders.risk"));
+    assert!(diag_plan.entries.iter().any(|e| e.node == format!("{ord}.diag")));
+    assert!(diag_plan.entries.iter().any(|e| e.node == format!("{ord}.risk")));
     assert!(!diag_plan.entries.iter().any(|e| e.node == "summary"));
 }
 
@@ -333,8 +328,9 @@ fn lower_round2_round3_fixes_abs_entry_hex_const_whole_row_and_over() {
     assert!(d2.iter().all(|d| d.message.contains("only allowed in .trun")), "{d2:?}");
     let low2 = lower(&res2, &rep2);
 
+    let parcels = "pipeline2_earth_obs.pipeline2_earth_obs.parcels";
     let Node::Column { op, .. } =
-        &low2.graph.nodes[&Name::Column { table: "parcels".into(), column: "header".into() }]
+        &low2.graph.nodes[&Name::Column { table: parcels.into(), column: "header".into() }]
     else {
         panic!("parcels.header");
     };
@@ -349,7 +345,7 @@ fn lower_round2_round3_fixes_abs_entry_hex_const_whole_row_and_over() {
             _ => None,
         })
         .expect("generate_crop_alerts Rows node");
-    assert_eq!(alerts_rows.as_deref(), Some("parcels"));
+    assert_eq!(alerts_rows.as_deref(), Some(parcels));
 
     let digest_rows = low2
         .graph
@@ -365,7 +361,7 @@ fn lower_round2_round3_fixes_abs_entry_hex_const_whole_row_and_over() {
     assert_eq!(digest_rows, (None, Some("region".into())));
 
     let Node::Column { params: urg_p, .. } =
-        &low2.graph.nodes[&Name::Column { table: "alerts".into(), column: "urgency".into() }]
+        &low2.graph.nodes[&Name::Column { table: "pipeline2_earth_obs.pipeline2_earth_obs.alerts".into(), column: "urgency".into() }]
     else {
         panic!("alerts.urgency");
     };
@@ -385,7 +381,7 @@ fn lower_round2_round3_fixes_abs_entry_hex_const_whole_row_and_over() {
     assert!(dc.iter().all(|d| d.message.contains("only allowed in .trun")), "{dc:?}");
     let low_c = lower(&res_c, &rep_c);
     let Node::Column { params: ver_p, .. } =
-        &low_c.graph.nodes[&Name::Column { table: "ckpts".into(), column: "verified".into() }]
+        &low_c.graph.nodes[&Name::Column { table: "pipeline2_checkpoint_blobs_gc.pipeline2_checkpoint_blobs_gc.ckpts".into(), column: "verified".into() }]
     else {
         panic!("ckpts.verified");
     };
@@ -405,7 +401,7 @@ fn lower_round2_round3_fixes_abs_entry_hex_const_whole_row_and_over() {
     let (rep_rl, drl) = check_partial(&res_rl, false);
     assert!(drl.iter().all(|d| d.message.contains("only allowed in .trun")), "{drl:?}");
     let low_rl = lower(&res_rl, &rep_rl);
-    let Node::Rows { over, .. } = &low_rl.graph.nodes[&Name::Rows("evals".into())] else {
+    let Node::Rows { over, .. } = &low_rl.graph.nodes[&Name::Rows("pipeline1_active_learning_loop.pipeline1_active_learning_loop.evals".into())] else {
         panic!("Rows(evals)");
     };
     assert_eq!(over, &None);
@@ -469,16 +465,16 @@ let merged $= [...raw[Metric], ...raw[Alert]]
             .collect()
     };
 
-    let m_sqls = filter_sqls("metrics");
+    let m_sqls = filter_sqls("pipe.pipe.metrics");
     assert_eq!(m_sqls.len(), 1);
-    assert!(m_sqls[0].starts_with("SELECT _id, \"step\", \"loss\" FROM \"raw\" WHERE __fg_type = 'Metric'"));
+    assert!(m_sqls[0].starts_with("SELECT _id, \"step\", \"loss\" FROM \"pipe.pipe.raw\" WHERE __fg_type = 'Metric'"));
     assert!(m_sqls[0].contains("__fg_type LIKE '%:Metric'"));
 
-    let a_sqls = filter_sqls("alerts");
+    let a_sqls = filter_sqls("pipe.pipe.alerts");
     assert_eq!(a_sqls.len(), 1);
-    assert!(a_sqls[0].starts_with("SELECT _id, \"code\", \"score\" FROM \"raw\" WHERE __fg_type = 'Alert'"));
+    assert!(a_sqls[0].starts_with("SELECT _id, \"code\", \"score\" FROM \"pipe.pipe.raw\" WHERE __fg_type = 'Alert'"));
 
-    let merged_sqls = filter_sqls("merged");
+    let merged_sqls = filter_sqls("pipe.pipe.merged");
     assert_eq!(merged_sqls.len(), 2);
     assert!(merged_sqls.iter().any(|s| s.contains("__fg_type = 'Metric'")));
     assert!(merged_sqls.iter().any(|s| s.contains("__fg_type = 'Alert'")));
@@ -521,7 +517,8 @@ project("demo", store = "./.fg_store")
     assert_eq!(low.default_store.as_deref(), Some(expected.to_string_lossy().as_ref()));
 
     // Bug 1: fg.recipes stores op.op_key (not recipe_key), and fg.tables marks views/writers cached.
-    let Node::Column { op, .. } = &low.graph.nodes[&Name::Column { table: "items".into(), column: "y".into() }]
+    let Node::Column { op, .. } =
+        &low.graph.nodes[&Name::Column { table: "demo.pipe.items".into(), column: "y".into() }]
     else {
         panic!("expected items.y");
     };
@@ -530,16 +527,16 @@ project("demo", store = "./.fg_store")
         None,
         &[],
         &[
-            ("items".into(), "y".into(), op.op_key),
-            ("view_items".into(), String::new(), Key::default()),
-            ("copy".into(), String::new(), Key::default()),
+            ("demo.pipe.items".into(), "y".into(), op.op_key),
+            ("demo.pipe.view_items".into(), String::new(), Key::default()),
+            ("demo.pipe.copy".into(), String::new(), Key::default()),
         ],
     );
     assert_eq!(warm.stale, 0, "matching op_key must not report stale(recipe): {:?}", warm.entries);
     assert_eq!(warm.new_nodes, 0, "materialized view and writer must be cached: {:?}", warm.entries);
     assert_eq!(warm.cached, warm.entries.len());
 
-    let stale = plan_diff(&low, None, &[], &[("items".into(), "y".into(), Key([7u8; 16]))]);
-    let y = stale.entries.iter().find(|e| e.node == "items.y").unwrap();
+    let stale = plan_diff(&low, None, &[], &[("demo.pipe.items".into(), "y".into(), Key([7u8; 16]))]);
+    let y = stale.entries.iter().find(|e| e.node == "demo.pipe.items.y").unwrap();
     assert_eq!(y.status, PlanStatus::StaleRecipe);
 }

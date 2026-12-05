@@ -15,6 +15,7 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 
 #[pyclass(subclass, frozen)]
 pub(crate) struct Runtime {
+    pub(crate) project: String,
     conn: Conn,
     actors: crate::actor::Sessions,
     hold: Hold, // last: the host and sessions above go while the runtime still runs
@@ -41,12 +42,13 @@ impl Client {
         store: Option<String>,
     ) -> PyResult<PyClassInitializer<Client>> {
         let hold = Hold::new();
+        let project = name.clone();
         let client = block(py, async {
             let client = Rpcs::new(fg_embed::dial_cluster(&cluster, Some(&name)).await?);
             client.rpc(Rpc::Open { project: name, store }, vec![]).await?;
             Ok(client)
         });
-        let rt = Runtime { conn: Conn::Cluster(client.py()?), actors: Default::default(), hold };
+        let rt = Runtime { project, conn: Conn::Cluster(client.py()?), actors: Default::default(), hold };
         Ok(PyClassInitializer::from(rt).add_subclass(Client))
     }
 }
@@ -58,6 +60,7 @@ impl Runtime {
     fn new(py: Python<'_>, name: String, store: Option<String>) -> PyResult<Runtime> {
         let python: String = py.import("sys")?.getattr("executable")?.extract()?;
         let hold = Hold::new();
+        let project = name.clone();
         let local = block(py, async {
             let mut config = Config::project(&name, store.as_deref()).await?;
             config.launchers = vec![fg_embed::Launcher::python(&python)];
@@ -65,7 +68,7 @@ impl Runtime {
             local.rpc(Rpc::Open { project: name, store }, vec![]).await?;
             Ok(local)
         });
-        Ok(Runtime { conn: Conn::Local(local.py()?), actors: Default::default(), hold })
+        Ok(Runtime { project, conn: Conn::Local(local.py()?), actors: Default::default(), hold })
     }
 
     fn sync(

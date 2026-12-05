@@ -226,6 +226,7 @@ pub(crate) fn parse_run_options(
     args: &[Arg],
     tags: &mut Vec<String>,
     vars: &BTreeMap<String, Expr>,
+    resolve: impl Fn(&str) -> String,
 ) -> RunOptions {
     let mut opts = RunOptions { name: Some(name.into()), ..Default::default() };
     opts.follow = matches!(find_arg(args, "follow").map(|a| &a.value), Some(Expr::Lit(Lit::Bool(true), _)));
@@ -237,10 +238,10 @@ pub(crate) fn parse_run_options(
         opts.tag = Some(tag);
     }
     if let Some(Expr::List(xs, _)) = find_arg(args, "keep").map(|a| &a.value) {
-        opts.keep = xs.iter().filter_map(expr_path).collect();
+        opts.keep = xs.iter().filter_map(expr_path).map(|s| resolve(&s)).collect();
     }
     match find_arg(args, "refresh").map(|a| &a.value) {
-        Some(Expr::List(xs, _)) => opts.refresh = xs.iter().filter_map(expr_path).collect(),
+        Some(Expr::List(xs, _)) => opts.refresh = xs.iter().filter_map(expr_path).map(|s| resolve(&s)).collect(),
         Some(Expr::Record(pairs, _)) => opts.slices.extend(pairs.iter().map(|(op, v)| Slice {
             op: op.clone(),
             sql: format!("SELECT _id FROM {}", expr_path(v).unwrap_or_default()),
@@ -295,7 +296,7 @@ pub(crate) fn resolve_run_targets(
             Expr::Field { base, field, .. } => {
                 if let Expr::Ident(tbl, _) = base.as_ref() {
                     let col = eph_col.get(&(tbl.clone(), field.clone())).unwrap_or(field);
-                    targets.insert(Target::Column { table: tbl.clone(), column: col.clone() });
+                    targets.insert(Target::Column { table: resolve(tbl), column: col.clone() });
                 }
             }
             Expr::Ident(n, _) => {
@@ -343,7 +344,7 @@ pub(crate) fn lower_runs_into(items: &[Item], ctx: &RunCtx<'_>, out: &mut Lowere
         let Item::Run { name, args, .. } = item else { continue };
         let targets =
             resolve_run_targets(args, ctx.report, ctx.eph_col, ctx.writers_by_src, ctx.multi_tables, resolve);
-        let options = parse_run_options(name, args, &mut out.tags, ctx.vars);
+        let options = parse_run_options(name, args, &mut out.tags, ctx.vars, resolve);
         out.runs.insert(name.clone(), RunSpec { targets, options });
     }
 }

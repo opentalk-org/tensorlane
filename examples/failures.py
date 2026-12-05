@@ -25,7 +25,7 @@ def half_fixed(x: int) -> float:
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_ex_failures_") as tmp:
         p = fg.project("examples", store=str(Path(tmp) / "store"))
-        p.replace("numbers", [{"id": str(x), "x": x} for x in range(6)])
+        p.replace("examples.failures.numbers", [{"id": str(x), "x": x} for x in range(6)])
 
         job = p.run_lane(TRUN_PATH, target="compute").wait()
         assert job.status == "partial", job.status
@@ -35,6 +35,7 @@ def main() -> None:
 
         fixed_tlane = Path(tmp) / "failures_fixed.tlane"
         fixed_tlane.write_text(
+            "namespace failures\n"
             f'from python("{HERE / "failures.py"}") import (half_fixed as half)\n'
             "type Number { id: str\n x: int }\n"
             "let numbers *= Number { half $= half(numbers.x) }\n"
@@ -53,7 +54,7 @@ def main() -> None:
         done = p.sql(
             "SELECT sum(rows_in) AS rows FROM fg.calls WHERE job = $1 AND op = 'half'", [job.id]
         ).to_pylist()
-        rows = p.sql("SELECT x, half FROM numbers ORDER BY _pos").to_pylist()
+        rows = p.sql("SELECT x, half FROM examples.failures.numbers ORDER BY _pos").to_pylist()
         assert done == [{"rows": 1}], done
         assert [r["half"] for r in rows] == [x / 2 for x in range(6)], rows
         print("recomputed", done, rows)

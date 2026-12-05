@@ -332,8 +332,9 @@ async fn widen(
     e: &DataFusionError,
 ) -> Result<Option<(String, Arc<dyn TableProvider>)>> {
     let mut open = vec![];
-    for t in
-        view_reads(sql, &crate::sqltext::Params::None, ctx)?.into_iter().filter(|t| !t.contains(['@', '.']))
+    for t in view_reads(sql, &crate::sqltext::Params::None, ctx)?
+        .into_iter()
+        .filter(|t| !t.contains('@') && !t.starts_with("fg."))
     {
         let Some(id) = catalog.table_id(&t).await? else { continue };
         let typed = || ctx.table_provider(TableReference::bare(t.as_str()));

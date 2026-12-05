@@ -136,7 +136,7 @@ def train_sft(rows):
     assert_eq!(met_schema.columns.get("step").map(String::as_str), Some("int"));
 
     let lowered = lower(&resolved, &report);
-    let raw_init = lowered.tables.iter().find(|t| t.name == "raw_clips").expect("raw_clips TableInit");
+    let raw_init = lowered.tables.iter().find(|t| t.name == "main.main.raw_clips").expect("raw_clips TableInit");
     assert!(raw_init.options.create_only);
     assert!(raw_init.options.disk_cache == Some(true));
     assert_eq!(raw_init.fields.len(), 5);

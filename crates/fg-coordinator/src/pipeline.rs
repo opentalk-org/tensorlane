@@ -304,7 +304,11 @@ pub(crate) async fn drawn(
     use std::collections::{BTreeMap, BTreeSet};
     let mut json = serde_json::to_value(&d).map_err(|e| fg_model::Error::Invalid(e.to_string()))?;
     let mut previews: BTreeMap<String, Vec<serde_json::Map<String, serde_json::Value>>> = BTreeMap::new();
-    let tables: BTreeSet<&str> = d.boxes.iter().map(|b| b.id.split('.').next().unwrap_or(&b.id)).collect();
+    let tables: BTreeSet<&str> = d
+        .boxes
+        .iter()
+        .map(|b| if b.kind == "column" { b.id.rsplit_once('.').map_or(&b.id[..], |(t, _)| t) } else { &b.id })
+        .collect();
     for t in tables.into_iter().filter(|t| plan.heads.get(*t).is_some_and(|h| h.1.is_some())) {
         let q = format!("SELECT * FROM \"{}\" LIMIT 2", t.replace('"', "\"\""));
         let batches = fg_store::sql::query(&s.store, &s.catalog, &q).await?;
@@ -315,7 +319,11 @@ pub(crate) async fn drawn(
     let mut stored = BTreeMap::new();
     let boxes = json["boxes"].as_array_mut().into_iter().flatten().filter_map(|b| b.as_object_mut());
     for (b, drawn) in boxes.zip(&d.boxes) {
-        let (table, col) = drawn.id.split_once('.').map_or((&drawn.id[..], None), |(t, c)| (t, Some(c)));
+        let (table, col) = if drawn.kind == "column" {
+            drawn.id.rsplit_once('.').map_or((&drawn.id[..], None), |(t, c)| (t, Some(c)))
+        } else {
+            (&drawn.id[..], None)
+        };
         let keep = |r: &serde_json::Map<_, _>| match col {
             Some(c) => r
                 .iter()

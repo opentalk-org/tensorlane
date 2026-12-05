@@ -30,6 +30,7 @@ pub struct File {
 /// Top-level or block-level declaration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Item {
+    Namespace { name: String, span: Span },
     Project { name: String, args: Vec<Arg>, span: Span },
     Vars { path: String, span: Span },
     PyImport { source: String, items: Vec<PyImportItem>, span: Span },
@@ -63,7 +64,8 @@ pub struct TypeDecl {
 impl Item {
     pub fn span(&self) -> Span {
         match self {
-            Self::Project { span, .. }
+            Self::Namespace { span, .. }
+            | Self::Project { span, .. }
             | Self::Vars { span, .. }
             | Self::PyImport { span, .. }
             | Self::ModImport { span, .. }

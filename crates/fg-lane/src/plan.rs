@@ -34,6 +34,7 @@ pub struct Lowered {
     pub seeds: BTreeMap<String, TableSeed>,
     pub runs: BTreeMap<String, RunSpec>,
     pub tags: Vec<String>,
+    pub table_names: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,23 +143,17 @@ fn select_plan_nodes(lowered: &Lowered, t: &str) -> BTreeSet<Name> {
                 .cloned(),
         );
     };
-    if let Some(run) = lowered.runs.get(t) {
-        for tgt in &run.targets {
-            match tgt {
-                Target::Column { table, column } => {
-                    _ = roots.insert(Name::Column { table: table.clone(), column: column.clone() })
-                }
-                Target::Value(v) => _ = roots.insert(Name::Value(v.clone())),
-                Target::Writer { table, source } => {
-                    _ = roots.insert(Name::Writer { table: table.clone(), source: source.clone() })
-                }
-                Target::Table(tbl) => add_table(tbl, &mut roots),
-            }
+    let targets = match crate::names::resolve_target(lowered, t) {
+        crate::names::ResolvedTarget::Run(r) => lowered.runs[&r].targets.clone(),
+        crate::names::ResolvedTarget::Targets(ts) => ts,
+    };
+    for tgt in &targets {
+        match tgt {
+            Target::Column { table, column } => { _ = roots.insert(Name::Column { table: table.clone(), column: column.clone() }); }
+            Target::Value(v) => { _ = roots.insert(Name::Value(v.clone())); }
+            Target::Writer { table, source } => { _ = roots.insert(Name::Writer { table: table.clone(), source: source.clone() }); }
+            Target::Table(tbl) => add_table(tbl, &mut roots),
         }
-    } else if let Some((tbl, col)) = t.split_once('.') {
-        roots.insert(Name::Column { table: tbl.into(), column: col.into() });
-    } else {
-        add_table(t, &mut roots);
     }
     let (mut all, mut stack) = (roots.clone(), roots.into_iter().collect::<Vec<_>>());
     while let Some(cur) = stack.pop() {
@@ -222,10 +217,14 @@ pub(crate) fn render_sql(parts: &[SqlPart], resolve: impl Fn(&str) -> String) ->
         .map(|p| match p {
             SqlPart::Text(t) => t.clone(),
             SqlPart::Interp(Expr::VersionAt { base, tag, .. }) => {
-                format!("\"{}@{tag}\"", expr_path(base).unwrap_or_default())
+                let b = expr_path(base).unwrap_or_default();
+                format!("\"{}@{tag}\"", resolve(&b))
             }
-            SqlPart::Interp(Expr::Ident(n, _)) => resolve(n),
-            SqlPart::Interp(other) => expr_path(other).unwrap_or_default(),
+            SqlPart::Interp(Expr::Ident(n, _)) => crate::names::quote_if_dotted(&resolve(n)),
+            SqlPart::Interp(other) => {
+                let p = expr_path(other).unwrap_or_default();
+                crate::names::quote_if_dotted(&resolve(&p))
+            }
         })
         .collect()
 }

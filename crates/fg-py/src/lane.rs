@@ -4,7 +4,7 @@ use crate::block;
 use crate::errors::{PlanningError, Raise};
 use crate::runtime::Runtime;
 use arrow_array::cast::AsArray;
-use fg_embed::lane::{json_values_to_batch, load_seed_batches, load_tvar_files};
+use fg_embed::lane::{check_overwrite_guards, json_values_to_batch, load_seed_batches, load_tvar_files};
 use fg_embed::unexpected;
 use fg_lane::{CheckReport, Lowered, Resolved};
 use fg_logic::ir::{Name, Node, Target};
@@ -41,6 +41,7 @@ fn check_and_lower(
     path_or_src: &str,
     strict: bool,
     var_files: &[PathBuf],
+    project: Option<&str>,
 ) -> PyResult<(Resolved, CheckReport, Lowered)> {
     let mut resolved = resolve_input(path_or_src).map_err(PlanningError::new_err)?;
     let extra = load_tvar_files(var_files).map_err(|e| PlanningError::new_err(e.to_string()))?;
@@ -49,7 +50,7 @@ fn check_and_lower(
         let msg = diags.into_iter().map(|d| d.message).collect::<Vec<_>>().join("; ");
         PlanningError::new_err(msg)
     })?;
-    let lowered = fg_lane::lower_with_vars(&resolved, &report, &extra);
+    let lowered = fg_lane::lower_with_project(&resolved, &report, &extra, project);
     Ok((resolved, report, lowered))
 }
 
@@ -111,7 +112,7 @@ pub(crate) fn plan_lane<'py>(
     path_or_src: &str,
     target: Option<&str>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (_, _, lowered) = check_and_lower(path_or_src, false, &[])?;
+    let (_, _, lowered) = check_and_lower(path_or_src, false, &[], Some(&rt.project))?;
     let stored_ops = fetch_stored_ops(py, rt);
     let stored_recipes = fetch_stored_recipes(py, rt);
     let report = fg_lane::plan_diff(&lowered, target, &stored_ops, &stored_recipes);
@@ -126,14 +127,18 @@ pub(crate) fn run_lane(
     args: RunLaneArgs,
 ) -> PyResult<String> {
     let var_paths: Vec<PathBuf> = args.var_files.iter().map(PathBuf::from).collect();
-    let (_, report, mut lowered) = check_and_lower(path_or_src, false, &var_paths)?;
+    let (_, report, mut lowered) = check_and_lower(path_or_src, false, &var_paths, Some(&rt.project))?;
+    block(py, check_overwrite_guards(rt.client(), &lowered, &args.replace, &args.refresh)).py()?;
+
+    let resolve_opt = |s: &str| lowered.table_names.get(s).cloned().unwrap_or_else(|| s.to_owned());
+    let replace_resolved: Vec<String> = args.replace.iter().map(|r| resolve_opt(r)).collect();
 
     for tbl in &lowered.tables {
         if lowered.seeds.contains_key(&tbl.name) {
             continue;
         }
         let mut opts = tbl.options.clone();
-        if args.replace.iter().any(|r| r == &tbl.name) {
+        if replace_resolved.iter().any(|r| r == &tbl.name) {
             opts.create_only = false;
         }
         if !tbl.literal_rows.is_empty() {
@@ -207,32 +212,30 @@ pub(crate) fn run_lane(
 
     let mut options = RunOptions {
         follow: args.follow,
-        refresh: args.refresh,
+        refresh: args.refresh.iter().map(|r| resolve_opt(r)).collect(),
         slices: vec![],
-        keep: args.keep,
+        keep: args.keep.iter().map(|k| resolve_opt(k)).collect(),
         limit: args.limit,
         name: args.scratch.then(|| "scratch".into()),
         tag: if args.scratch { None } else { args.tag },
     };
 
     if let Some(ref t) = args.target {
-        if let Some(spec) = lowered.runs.get(t) {
-            lowered.graph.targets = spec.targets.clone();
-            if options.limit.is_none() {
-                options.limit = spec.options.limit;
+        match fg_lane::resolve_target(&lowered, t) {
+            fg_lane::ResolvedTarget::Run(r) => {
+                let spec = &lowered.runs[&r];
+                lowered.graph.targets = spec.targets.clone();
+                if options.limit.is_none() {
+                    options.limit = spec.options.limit;
+                }
+                if options.tag.is_none() && !args.scratch {
+                    options.tag = spec.options.tag.clone();
+                }
+                if !options.follow {
+                    options.follow = spec.options.follow;
+                }
             }
-            if options.tag.is_none() && !args.scratch {
-                options.tag = spec.options.tag.clone();
-            }
-            if !options.follow {
-                options.follow = spec.options.follow;
-            }
-        } else if let Some((tbl, col)) = t.split_once('.') {
-            lowered.graph.targets = [Target::Column { table: tbl.into(), column: col.into() }].into();
-        } else if lowered.graph.nodes.contains_key(&Name::Value(t.clone())) {
-            lowered.graph.targets = [Target::Value(t.clone())].into();
-        } else {
-            lowered.graph.targets = [Target::Table(t.clone())].into();
+            fg_lane::ResolvedTarget::Targets(ts) => lowered.graph.targets = ts,
         }
     }
 

@@ -4,10 +4,13 @@ use crate::Client;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use fg_lane::{Lowered, TableSeed, TvarBindings};
+use fg_logic::ir::Name;
+use fg_model::record::TableKind;
 use fg_model::rpc::Rpc;
 use fg_model::{Error, Result};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -136,14 +139,87 @@ fn read_parquet_batches(path: &Path) -> Result<Vec<RecordBatch>> {
     Ok(batches)
 }
 
+/// Guard #3: refuse incompatible overwrites (e.g. root table vs derived/view, or incompatible root schema)
+/// unless the table is explicitly listed in `replace` or `refresh`.
+pub async fn check_overwrite_guards(
+    client: &Client,
+    lowered: &Lowered,
+    replace: &[String],
+    refresh: &[String],
+) -> Result<()> {
+    let Some(cat) = client.catalog() else { return Ok(()) };
+    let existing: BTreeMap<String, TableKind> =
+        cat.tables().await?.into_iter().map(|t| (t.name, t.kind)).collect();
+    let allowed: BTreeSet<String> = replace
+        .iter()
+        .chain(refresh.iter())
+        .flat_map(|n| [n.clone(), lowered.table_names.get(n).cloned().unwrap_or_else(|| n.clone())])
+        .collect();
+
+    let mut code_kinds: BTreeMap<&str, &str> = BTreeMap::new();
+    for t in &lowered.tables {
+        code_kinds.insert(t.name.as_str(), "root");
+    }
+    for name in lowered.graph.nodes.keys() {
+        match name {
+            Name::View(v) if !v.starts_with('_') => {
+                code_kinds.entry(v.as_str()).or_insert("view");
+            }
+            Name::Rows(r) if !r.starts_with('_') => {
+                code_kinds.entry(r.as_str()).or_insert("derived");
+            }
+            Name::Writer { table, .. } if !table.starts_with('_') => {
+                code_kinds.entry(table.as_str()).or_insert("derived");
+            }
+            _ => {}
+        }
+    }
+
+    for (name, code_kind) in code_kinds {
+        if allowed.contains(name) {
+            continue;
+        }
+        let Some(&store_kind) = existing.get(name) else { continue };
+        let store_label = match store_kind {
+            TableKind::Editable => "root",
+            TableKind::Op => "derived",
+            TableKind::View => "view",
+            TableKind::System => "system",
+        };
+        if store_label != code_kind {
+            return Err(Error::Invalid(format!(
+                "refusing to overwrite '{name}': store has {store_label} table, code defines {code_kind} \
+                 (rename, run 'fg mv', or pass --refresh/--replace)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Return the primary table name for a resolved target spec (used by `preview`).
+pub(crate) fn first_resolved_table(lowered: &Lowered, spec: &str) -> String {
+    let pick = |t: &fg_logic::ir::Target| match t {
+        fg_logic::ir::Target::Table(s) | fg_logic::ir::Target::Value(s) | fg_logic::ir::Target::Writer { table: s, .. } => s.clone(),
+        fg_logic::ir::Target::Column { table, .. } => table.clone(),
+    };
+    match fg_lane::resolve_target(lowered, spec) {
+        fg_lane::ResolvedTarget::Targets(ts) => ts.iter().next().map(pick).unwrap_or_else(|| spec.to_owned()),
+        fg_lane::ResolvedTarget::Run(r) => lowered.runs[&r].targets.iter().next().map(pick).unwrap_or_else(|| spec.to_owned()),
+    }
+}
+
 /// Declare and seed root tables from `lowered.tables` and `lowered.seeds`.
 pub(crate) async fn seed_tables(client: &Client, lowered: &Lowered, replace: &[String]) -> Result<()> {
+    let replace_set: BTreeSet<String> = replace
+        .iter()
+        .flat_map(|n| [n.clone(), lowered.table_names.get(n).cloned().unwrap_or_else(|| n.clone())])
+        .collect();
     for tinit in &lowered.tables {
         if lowered.seeds.contains_key(&tinit.name) {
             continue;
         }
         let mut topts = tinit.options.clone();
-        topts.create_only = !replace.iter().any(|t| t == &tinit.name);
+        topts.create_only = !replace_set.contains(&tinit.name);
         if tinit.literal_rows.is_empty() {
             client.rpc(Rpc::Declare { table: tinit.name.clone(), options: topts }, vec![]).await?;
         } else {
@@ -158,7 +234,7 @@ pub(crate) async fn seed_tables(client: &Client, lowered: &Lowered, replace: &[S
             .find(|t| &t.name == table_name)
             .map(|t| t.options.clone())
             .unwrap_or_default();
-        let should_replace = replace.iter().any(|t| t == table_name);
+        let should_replace = replace_set.contains(table_name);
         topts.create_only = !should_replace;
         let batches = load_seed_batches(seed)?;
         if batches.is_empty() {

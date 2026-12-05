@@ -24,7 +24,7 @@ def words(text: str) -> int:
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_ex_cache_") as tmp:
         p = fg.project("examples", store=str(Path(tmp) / "store"))
-        p.replace("notes", [{"id": str(i), "text": "word " * i} for i in range(5)])
+        p.replace("examples.cache.notes", [{"id": str(i), "text": "word " * i} for i in range(5)])
 
         def run(path: str, *, target: str | None = None) -> list[dict]:
             job = p.run_lane(path, target=target).wait()
@@ -34,6 +34,7 @@ def main() -> None:
 
         edited_tlane = Path(tmp) / "cache_edited.tlane"
         edited_tlane.write_text(
+            "namespace cache\n"
             f'from python("{HERE / "cache.py"}") import (words as size)\n'
             "type Note { id: str\n text: str }\n"
             "let notes *= Note { size $= size(notes.text) }\n"
@@ -44,7 +45,7 @@ def main() -> None:
 
         edited = run(str(edited_tlane), target="notes.size")
         print("edited", edited)
-        assert p.sql("SELECT size FROM notes WHERE _id = '4'").to_pylist() == [{"size": 4}]
+        assert p.sql("SELECT size FROM examples.cache.notes WHERE _id = '4'").to_pylist() == [{"size": 4}]
 
         reverted = run(TLANE_PATH, target="notes.size")
         print("reverted", reverted)
@@ -53,7 +54,7 @@ def main() -> None:
         batched = run(TRUN_PATH, target="measure")
         print("batched", batched)
         assert (batched[0]["rows"] or 0) == 0, batched
-        assert p.sql("SELECT size FROM notes WHERE _id = '4'").to_pylist() == [{"size": 20}]
+        assert p.sql("SELECT size FROM examples.cache.notes WHERE _id = '4'").to_pylist() == [{"size": 20}]
 
 
 if __name__ == "__main__":

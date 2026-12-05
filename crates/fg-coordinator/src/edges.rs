@@ -34,7 +34,12 @@ impl Edges {
         let tables: BTreeSet<String> = ids.keys().cloned().collect();
         let d =
             fg_logic::diagram::diagram(&plan.graph, &plan.selection, &plan.views, &tables, &BTreeMap::new());
-        let table = |id: &str| ids.get(id.split(['.', '<']).next().unwrap_or(id)).copied();
+        let table = |id: &str| {
+            let base = id.split('<').next().unwrap_or(id);
+            ids.get(base)
+                .or_else(|| base.rsplit_once('.').and_then(|(t, _)| ids.get(t)))
+                .copied()
+        };
         let leased: BTreeMap<String, TableId> =
             all().flat_map(|t| t.names.iter().map(|n| (fg_logic::diagram::id(n), t.t))).collect();
         let ops = |b: &&fg_logic::diagram::Box| ["column", "rows", "value", "actor"].contains(&&*b.kind);
@@ -42,7 +47,7 @@ impl Edges {
         let title = |id: &str| unnamed.iter().fold(id.to_owned(), |id, b| id.replace(&b.id, &b.label));
         let lines = d.edges.iter().map(|e| {
             let to = d.boxes.iter().find(|b| b.id == e.to);
-            let col = to.filter(|b| b.kind == "column").and_then(|b| b.id.split_once('.')).map(|c| c.1);
+            let col = to.filter(|b| b.kind == "column").and_then(|b| b.id.rsplit_once('.')).map(|c| c.1);
             Line {
                 tables: table(&e.from).zip(leased.get(&e.to).copied().or_else(|| table(&e.to))),
                 op: to.filter(ops).map(|b| b.label.clone()),

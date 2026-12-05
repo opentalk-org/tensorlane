@@ -46,6 +46,11 @@ def _typed(**args: tuple) -> None:
 
 def _name(name: str, what: str = "name") -> str:
     _typed(**{what: (name, str)})
+    if what == "table name":
+        parts = name.split(".")
+        if not name or name.startswith(("_", "fg.")) or any(not p for p in parts):
+            raise ValueError(f"{what} {name!r}: nonempty, no empty segments, no leading '_' or 'fg.'")
+        return name
     if not name or "." in name or name.startswith("_"):
         raise ValueError(f"{what} {name!r}: nonempty, no '.', no leading '_'")
     return name
@@ -212,15 +217,18 @@ class Project:
 
     def get(self, ref: str) -> Any:
         _typed(ref=(ref, str))
-        if "." in ref:
-            tbl, col = ref.split(".", 1)
-            got = self._conn._rt.get_column(tbl, col)
-            if got.num_columns and codec._plain(got.schema.field(0)):
-                return got.column(0).to_pylist()
-            rows = (self._conn._decode(b.select([0]).rename_columns(["value"])) for b in got.to_batches())
-            return [r["value"] for r in itertools.chain.from_iterable(rows)]
         if _HEX64.fullmatch(ref):
             return self._conn._blob(ref, self._conn._rt.get_blob(ref)[0])
+        if "." in ref:
+            tbl, col = ref.rsplit(".", 1)
+            try:
+                got = self._conn._rt.get_column(tbl, col)
+                if got.num_columns and codec._plain(got.schema.field(0)):
+                    return got.column(0).to_pylist()
+                rows = (self._conn._decode(b.select([0]).rename_columns(["value"])) for b in got.to_batches())
+                return [r["value"] for r in itertools.chain.from_iterable(rows)]
+            except (KeyError, ValueError):
+                pass
         return self._conn._decode(self._conn._rt.get_value(ref, []))[0]["value"]
 
     def append(self, table: str, rows: Iterable[Mapping | Any]) -> None:

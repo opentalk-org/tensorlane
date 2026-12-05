@@ -71,6 +71,7 @@ pub fn check_partial(resolved: &Resolved, strict: bool) -> (CheckReport, Vec<Dia
     c.collect_bindings(&resolved.items);
     check_refs_and_deploy(&c.report, &resolved.items, &mut c.diags);
     crate::plan::check_sql_hygiene(&resolved.items, strict, &mut c.diags);
+    crate::names::check_global_collisions(resolved, &c.report, &mut c.diags);
     (c.report, c.diags)
 }
 

@@ -36,6 +36,9 @@ pub(crate) enum Cmd {
     Update { version: String },
     /// Collect garbage
     Gc { target: Option<String> },
+    /// Rename a table in the catalog (instant metadata-only move)
+    #[command(visible_alias = "rename")]
+    Mv { old: String, new: String },
     /// Retry a job's failures
     Retry {
         job: String,
@@ -187,6 +190,7 @@ impl Cmd {
             Cmd::Worker(Worker::Scale { name, count }) => Rpc::WorkerScale { name, count },
             Cmd::Update { version } => Rpc::Upgrade { version },
             Cmd::Gc { target } => Rpc::Gc { target },
+            Cmd::Mv { old, new } => Rpc::Rename { old, new },
             Cmd::Retry { job, only_errors, workers, filter } => {
                 Rpc::Retry { job: id(job)?, only_errors, workers, filter }
             }

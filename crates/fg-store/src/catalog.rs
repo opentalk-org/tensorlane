@@ -360,34 +360,6 @@ impl Catalog {
         let row = on!(self, p => query_as::<_, (JobId,)>(sql).bind(tag).fetch_optional(p).await);
         Ok(row.ctx(&self.name)?.map(|r| r.0))
     }
-
-    async fn ensure_derivations(&self) -> Result<()> {
-        let ddl = "CREATE TABLE IF NOT EXISTS derivations (
-            derivation_key TEXT PRIMARY KEY, table_name TEXT NOT NULL, project TEXT NOT NULL)";
-        on!(self, p => query(ddl).execute(p).await.map(drop)).ctx(&self.name)
-    }
-
-    pub async fn lookup_derivation(&self, dk: &str) -> Result<Option<String>> {
-        self.ensure_derivations().await?;
-        let sql = "SELECT table_name FROM derivations WHERE derivation_key = $1";
-        let row = on!(self, p => query_as::<_, (String,)>(sql).bind(dk).fetch_optional(p).await);
-        Ok(row.ctx(&self.name)?.map(|r| r.0))
-    }
-
-    pub async fn record_derivation(&self, dk: &str, table_name: &str, project: &str) -> Result<()> {
-        self.ensure_derivations().await?;
-        let sql = "INSERT INTO derivations (derivation_key, table_name, project) VALUES ($1, $2, $3)
-            ON CONFLICT (derivation_key) DO UPDATE SET table_name = excluded.table_name, project = excluded.project
-            WHERE NOT EXISTS (SELECT 1 FROM tables WHERE name = derivations.table_name AND dropped IS NULL)";
-        on!(self, p => query(sql).bind(dk).bind(table_name).bind(project).execute(p).await.map(drop))
-            .ctx(&self.name)
-    }
-
-    pub async fn all_derivations(&self) -> Result<Vec<(String, String)>> {
-        self.ensure_derivations().await?;
-        let sql = "SELECT derivation_key, table_name FROM derivations";
-        on!(self, p => query_as::<_, (String, String)>(sql).fetch_all(p).await).ctx(&self.name)
-    }
 }
 
 #[cfg(test)]

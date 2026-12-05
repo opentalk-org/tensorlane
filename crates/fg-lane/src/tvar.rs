@@ -119,6 +119,7 @@ pub(crate) fn check_ext_items(path: &Path, items: &[Item], diags: &mut Vec<Diag>
         Some("trun") => {
             for item in items {
                 let kw = match item {
+                    Item::Namespace { .. } => Some("namespace"),
                     Item::PyImport { .. } => Some("from python"),
                     Item::Let { .. } => Some("let"),
                     Item::OpDecl { .. } => Some("op"),

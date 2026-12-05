@@ -143,6 +143,70 @@ impl AnalyzerRule for InListOfSubquery {
     }
 }
 
+/// Register DataFusion `CatalogProvider` + `SchemaProvider` entries for 3-part `<proj>.<ns>.<table>`
+/// names so both `SELECT * FROM proj.ns.tbl` (unquoted) and `SELECT * FROM "proj.ns.tbl"` work.
+pub(crate) fn register_dotted_catalogs(
+    ctx: &SessionContext,
+    public: &Arc<dyn datafusion::catalog::SchemaProvider>,
+    names: &[String],
+) {
+    use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
+    use std::collections::BTreeMap;
+
+    #[derive(Debug)]
+    struct NsSchema {
+        prefix: String,
+        short_names: Vec<String>,
+        public: Arc<dyn SchemaProvider>,
+    }
+
+    #[async_trait::async_trait]
+    impl SchemaProvider for NsSchema {
+        fn table_names(&self) -> Vec<String> { self.short_names.clone() }
+        async fn table(&self, name: &str) -> datafusion::error::Result<Option<Arc<dyn TableProvider>>> {
+            self.public.table(&format!("{}{name}", self.prefix)).await
+        }
+        fn table_exist(&self, name: &str) -> bool {
+            self.public.table_exist(&format!("{}{name}", self.prefix))
+        }
+    }
+
+    #[derive(Debug)]
+    struct ProjCatalog {
+        schemas: BTreeMap<String, Arc<dyn SchemaProvider>>,
+    }
+
+    impl CatalogProvider for ProjCatalog {
+        fn schema_names(&self) -> Vec<String> { self.schemas.keys().cloned().collect() }
+        fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> { self.schemas.get(name).cloned() }
+    }
+
+    let mut grouped: BTreeMap<&str, BTreeMap<&str, Vec<String>>> = BTreeMap::new();
+    for full in names {
+        let mut parts = full.splitn(3, '.');
+        if let (Some(proj), Some(ns), Some(tbl)) = (parts.next(), parts.next(), parts.next())
+            && !matches!(proj, "datafusion" | "fg")
+            && !tbl.contains('.')
+        {
+            grouped.entry(proj).or_default().entry(ns).or_default().push(tbl.to_owned());
+        }
+    }
+    for (proj, ns_map) in grouped {
+        let schemas = ns_map
+            .into_iter()
+            .map(|(ns, short_names)| {
+                let s: Arc<dyn SchemaProvider> = Arc::new(NsSchema {
+                    prefix: format!("{proj}.{ns}."),
+                    short_names,
+                    public: public.clone(),
+                });
+                (ns.to_owned(), s)
+            })
+            .collect();
+        ctx.register_catalog(proj, Arc::new(ProjCatalog { schemas }));
+    }
+}
+
 #[cfg(test)]
 #[path = "tests/functions.rs"]
 mod tests;

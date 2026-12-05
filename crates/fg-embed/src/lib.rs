@@ -2,7 +2,6 @@
 
 mod client;
 pub mod lane;
-mod lane_deriv;
 mod lane_seed;
 pub mod lane_status;
 

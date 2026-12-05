@@ -26,12 +26,10 @@ pub async fn status_file_with_vars(
     store_uri: &str,
     project: &str,
 ) -> Result<StatusReport> {
-    let (resolved, lowered) = resolve_and_lower(path, var_files)?;
+    let (resolved, lowered) = resolve_and_lower(path, var_files, Some(project))?;
     let (store_tables, plan) = query_store_and_plan(client, &lowered, store_uri).await?;
     let manifest = path.display().to_string();
-    let mut rep = build_status_report(&resolved, &lowered, &plan, &store_tables, &manifest, store_uri, project);
-    crate::lane_deriv::apply_derivation_status(client, &lowered, store_uri, &store_tables, &mut rep).await;
-    Ok(rep)
+    Ok(build_status_report(&resolved, &lowered, &plan, &store_tables, &manifest, store_uri, project))
 }
 
 /// Compute an upstream root-cause explanation for `target` in a `.tlane`/`.trun` manifest.
@@ -43,12 +41,17 @@ pub async fn explain_file_with_vars(
     store_uri: &str,
     project: &str,
 ) -> Result<ExplainReport> {
-    let (resolved, lowered) = resolve_and_lower(path, var_files)?;
+    let (resolved, lowered) = resolve_and_lower(path, var_files, Some(project))?;
     let (store_tables, plan) = query_store_and_plan(client, &lowered, store_uri).await?;
-    Ok(build_explain_report(&resolved, &lowered, &plan, &store_tables, target, store_uri, project))
+    let resolved_target = lowered.table_names.get(target).map(String::as_str).unwrap_or(target);
+    Ok(build_explain_report(&resolved, &lowered, &plan, &store_tables, resolved_target, store_uri, project))
 }
 
-fn resolve_and_lower(path: &Path, var_files: &[PathBuf]) -> Result<(Resolved, Lowered)> {
+fn resolve_and_lower(
+    path: &Path,
+    var_files: &[PathBuf],
+    project: Option<&str>,
+) -> Result<(Resolved, Lowered)> {
     let mut resolved = fg_lane::load_project(path).map_err(|e| Error::Invalid(e.to_string()))?;
     let extra = load_tvar_files(var_files)?;
     resolved.vars.merge(extra.clone());
@@ -57,7 +60,7 @@ fn resolve_and_lower(path: &Path, var_files: &[PathBuf]) -> Result<(Resolved, Lo
             diags.into_iter().map(|d| format!("{}..{}: {}", d.span.start, d.span.end, d.message)).collect();
         Error::Invalid(lines.join("\n"))
     })?;
-    let lowered = fg_lane::lower_with_vars(&resolved, &report, &extra);
+    let lowered = fg_lane::lower_with_project(&resolved, &report, &extra, project);
     Ok((resolved, lowered))
 }
 

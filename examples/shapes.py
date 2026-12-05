@@ -36,7 +36,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_ex_shapes_") as tmp:
         p = fg.project("examples", store=str(Path(tmp) / "store"))
         p.replace(
-            "docs",
+            "examples.shapes.docs",
             [
                 {"id": "d1", "text": "hello big world"},
                 {"id": "d2", "text": "a tiny one"},
@@ -45,7 +45,7 @@ def main() -> None:
 
         job = p.run_lane(TRUN_PATH, target="all").wait()
         assert job.status == "succeeded", job.status
-        long_rows = p.sql("SELECT _parent, loud FROM long_words ORDER BY _pos").to_pylist()
+        long_rows = p.sql("SELECT _parent, loud FROM examples.shapes.long_words ORDER BY _pos").to_pylist()
         print(long_rows)
         assert [r["loud"] for r in long_rows] == ["HELLO", "WORLD", "TINY"], long_rows
         total = p.get("total")

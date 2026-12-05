@@ -114,7 +114,7 @@ run dev(clips)
 
     // `nemotron_verbatim` call gets abs entry, op.init, tune, and __call__ positional param `audio_bytes`
     let Node::Column { op, params, .. } =
-        &low.graph.nodes[&Name::Column { table: "clips".into(), column: "transcript".into() }]
+        &low.graph.nodes[&Name::Column { table: "dev.pipe.clips".into(), column: "transcript".into() }]
     else {
         panic!("clips.transcript");
     };
@@ -137,7 +137,7 @@ run dev(clips)
     assert!(act_init.contains_key("length_weight") && act_init.contains_key("keyword_weight"));
 
     let Node::Column { op: rew_op, params: rew_p, .. } =
-        &low.graph.nodes[&Name::Column { table: "clips".into(), column: "reward".into() }]
+        &low.graph.nodes[&Name::Column { table: "dev.pipe.clips".into(), column: "reward".into() }]
     else {
         panic!("clips.reward");
     };
@@ -236,32 +236,32 @@ let rl_batches $= collate_rl(stream(rl_prompts), batch_size = 4)
     let low = lower(&res, &rep);
 
     // Inline data tables emit TableInit.inline_rows + Lowered.seeds
-    let rl_init = low.tables.iter().find(|t| t.name == "rl_prompts").expect("rl_prompts TableInit");
+    let rl_init = low.tables.iter().find(|t| t.name == "train_rl.train_rl.rl_prompts").expect("rl_prompts TableInit");
     assert_eq!(rl_init.inline_rows.len(), 2);
     assert_eq!(rl_init.inline_rows[0]["id"], "p_01");
-    assert!(matches!(low.seeds.get("rl_prompts"), Some(TableSeed::Inline(rows)) if rows.len() == 2));
+    assert!(matches!(low.seeds.get("train_rl.train_rl.rl_prompts"), Some(TableSeed::Inline(rows)) if rows.len() == 2));
 
-    let lang_init = low.tables.iter().find(|t| t.name == "languages").expect("languages TableInit");
+    let lang_init = low.tables.iter().find(|t| t.name == "train_rl.train_rl.languages").expect("languages TableInit");
     assert_eq!(lang_init.fields, vec![("code".into(), "str".into()), ("name".into(), "str".into())]);
     assert_eq!(lang_init.inline_rows.len(), 1);
     assert_eq!(lang_init.inline_rows[0]["code"], "en");
 
     // Shorthand writers + spread unions
-    assert!(low.graph.targets.contains(&Target::Table("sft_ckpts".into())));
-    assert!(low.graph.targets.contains(&Target::Table("metrics".into())));
-    assert!(low.graph.targets.contains(&Target::Table("rl_batches".into())));
+    assert!(low.graph.targets.contains(&Target::Table("train_rl.train_rl.sft_ckpts".into())));
+    assert!(low.graph.targets.contains(&Target::Table("train_rl.train_rl.metrics".into())));
+    assert!(low.graph.targets.contains(&Target::Table("train_rl.train_rl.rl_batches".into())));
     let metric_writers: Vec<_> = low
         .graph
         .nodes
         .keys()
-        .filter(|n| matches!(n, Name::Writer { table, .. } if table == "metrics"))
+        .filter(|n| matches!(n, Name::Writer { table, .. } if table == "train_rl.train_rl.metrics"))
         .collect();
     assert_eq!(metric_writers.len(), 2, "expected 2 writers for metrics: {metric_writers:?}");
     let enriched_writers: Vec<_> = low
         .graph
         .nodes
         .keys()
-        .filter(|n| matches!(n, Name::Writer { table, .. } if table == "enriched_metrics"))
+        .filter(|n| matches!(n, Name::Writer { table, .. } if table == "train_rl.train_rl.enriched_metrics"))
         .collect();
     assert_eq!(enriched_writers.len(), 2);
 }
@@ -333,12 +333,12 @@ run dev(seed_queries)
 
     assert_eq!(low.default_store.as_deref(), Some("s3://dev/bucket"));
     assert_eq!(low.workers[0].count, 0, "gpu_count=0 from .tvar should override env default=4");
-    assert!(matches!(low.seeds.get("seed_queries"), Some(TableSeed::Inline(r)) if r.len() == 1));
+    assert!(matches!(low.seeds.get("demo.pipe.seed_queries"), Some(TableSeed::Inline(r)) if r.len() == 1));
     assert!(matches!(low.seeds.get("gold_eval"), Some(TableSeed::Jsonl(_))));
     assert!(matches!(low.seeds.get("big_eval"), Some(TableSeed::Parquet(_))));
 
     let Node::Column { params, .. } =
-        &low.graph.nodes[&Name::Column { table: "seed_queries".into(), column: "out".into() }]
+        &low.graph.nodes[&Name::Column { table: "demo.pipe.seed_queries".into(), column: "out".into() }]
     else {
         panic!("seed_queries.out");
     };

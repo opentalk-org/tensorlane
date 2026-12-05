@@ -305,6 +305,7 @@ async fn cmd_delete(m: &ArgMatches) -> Result<i32> {
 
 pub(crate) fn parse_run_opts(m: &ArgMatches, target: Option<String>) -> LaneRunOpts {
     LaneRunOpts {
+        project: m.get_one::<String>("project").cloned(),
         target,
         limit: m.get_one::<u64>("limit").copied(),
         follow: m.get_flag("follow"),

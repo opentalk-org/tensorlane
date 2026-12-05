@@ -177,17 +177,19 @@ pub(crate) async fn context_as(
         t.kind == TableKind::View
             && t.definition.as_deref().is_some_and(|d| serde_json::from_str::<Unstored>(d).is_ok())
     };
-    let names =
+    let names: Vec<String> =
         rows.iter().filter(|t| t.kind != TableKind::System && !unstored(t)).map(|t| t.name.clone()).collect();
-    let tables = Tables {
+    let tables: Arc<dyn SchemaProvider> = Arc::new(Tables {
         store: store.clone(),
         catalog: catalog.clone(),
-        names,
+        names: names.clone(),
         pending: session.pending.columns.clone(),
         opened: Default::default(),
-    };
+    });
     let default = ctx.catalog("datafusion").expect("the default catalog exists");
-    default.register_schema("public", Arc::new(tables)).ctx("sql")?;
+    default.register_schema("public", tables.clone()).ctx("sql")?;
+    let all_names: Vec<String> = rows.iter().filter(|t| t.kind != TableKind::System).map(|t| t.name.clone()).collect();
+    functions::register_dotted_catalogs(&ctx, &tables, &all_names);
     let fg = Arc::new(system::Fg::new(store.clone(), catalog.clone(), session.clone()));
     default.register_schema("fg", fg).ctx("sql")?;
     functions::register(&mut ctx)?;

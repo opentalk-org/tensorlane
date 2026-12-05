@@ -132,11 +132,18 @@ impl Parser {
             TokenKind::Worker => self.parse_named_call(true),
             TokenKind::Run => self.parse_named_call(false),
             TokenKind::Type => self.parse_type_decl(),
+            TokenKind::Ident(ref s) if s == "namespace" => self.parse_namespace(),
             _ => {
                 let tok = self.peek();
                 Err(ParseError::at(tok.span, format!("unexpected top-level token {:?}", tok.kind)))
             }
         }
+    }
+
+    fn parse_namespace(&mut self) -> Result<Item, ParseError> {
+        let start = self.bump().span;
+        let (name, end) = self.expect_name()?;
+        Ok(Item::Namespace { name, span: start.merge(end) })
     }
 
     fn parse_project(&mut self) -> Result<Item, ParseError> {

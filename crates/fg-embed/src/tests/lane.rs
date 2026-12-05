@@ -88,7 +88,7 @@ let items $= {
     assert_eq!(plan.stale, 0);
     assert_eq!(plan.new_nodes, 1);
     assert_eq!(plan.entries.len(), 1);
-    assert_eq!(plan.entries[0].node, "items.s");
+    assert_eq!(plan.entries[0].node, "demo.pipe.items.s");
     assert_eq!(plan.entries[0].op_name.as_deref(), Some("score"));
     assert_eq!(plan.entries[0].status, PlanStatus::New);
 }
@@ -182,7 +182,8 @@ let filtered $= sql`SELECT _id, id, x FROM ${items} WHERE x > 5`
     std::fs::write(&lane, lane_v1).unwrap();
 
     let embed = Embed::open(Config::at(&store_uri).await.unwrap()).await.unwrap();
-    let job = run_file(&embed, &lane, LaneRunOpts::default()).await.unwrap();
+    let opts = LaneRunOpts { project: Some("demo".into()), ..Default::default() };
+    let job = run_file(&embed, &lane, opts).await.unwrap();
     assert_eq!(embed.wait(&job).await.unwrap(), fg_model::record::JobState::Succeeded);
 
     // 1. Freshly run: both items and filtered are InSync with non-empty build_key.
@@ -190,7 +191,7 @@ let filtered $= sql`SELECT _id, id, x FROM ${items} WHERE x > 5`
         .await
         .unwrap();
     assert!(rep1.stale.is_empty(), "expected no stale tables after run: {:?}", rep1.stale);
-    let f1 = rep1.in_sync.iter().find(|e| e.name == "filtered").expect("filtered in sync");
+    let f1 = rep1.in_sync.iter().find(|e| e.name == "demo.pipe.filtered").expect("filtered in sync");
     let bk1 = f1.build_key.clone().expect("build_key present");
     assert_eq!(bk1.len(), 32);
 
@@ -200,7 +201,7 @@ let filtered $= sql`SELECT _id, id, x FROM ${items} WHERE x > 5`
     let rep_sql = crate::lane_status::status_file_with_vars(&embed, &lane, &[], &store_uri, "demo")
         .await
         .unwrap();
-    assert_eq!(rep_sql.stale.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["filtered"]);
+    assert_eq!(rep_sql.stale.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["demo.pipe.filtered"]);
     let exp_sql =
         crate::lane_status::explain_file_with_vars(&embed, &lane, "filtered", &[], &store_uri, "demo")
             .await
@@ -213,56 +214,38 @@ let filtered $= sql`SELECT _id, id, x FROM ${items} WHERE x > 5`
     );
     assert_ne!(exp_sql.build_key.as_deref(), Some(bk1.as_str()));
 
-    // 3. Revert SQL edit, append a row to root table `items` (v1 -> v2) -> filtered flips to Stale.
+    // 3. Revert SQL edit, append a row to root table `demo.pipe.items` (v1 -> v2) -> filtered flips to Stale.
     std::fs::write(&lane, lane_v1).unwrap();
     let extra = json_to_batch(r#"[{"id": "3", "x": 42}]"#).unwrap();
-    embed.rpc(Rpc::Append { table: "items".into() }, vec![extra]).await.unwrap();
+    embed.rpc(Rpc::Append { table: "demo.pipe.items".into() }, vec![extra]).await.unwrap();
 
     let rep_root = crate::lane_status::status_file_with_vars(&embed, &lane, &[], &store_uri, "demo")
         .await
         .unwrap();
-    assert_eq!(rep_root.stale.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["filtered"]);
+    assert_eq!(rep_root.stale.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["demo.pipe.filtered"]);
     let exp_root =
         crate::lane_status::explain_file_with_vars(&embed, &lane, "filtered", &[], &store_uri, "demo")
             .await
             .unwrap();
     assert_eq!(exp_root.bucket, fg_lane::DriftBucket::Stale);
     assert!(
-        exp_root.root_causes.iter().any(|c| c.reason == "root table 'items' changed (v1 -> v2)"),
+        exp_root.root_causes.iter().any(|c| c.reason == "root table 'demo.pipe.items' changed (v1 -> v2)"),
         "{:?}",
         exp_root.root_causes
     );
     assert_ne!(exp_root.build_key.as_deref(), Some(bk1.as_str()));
 }
 
-fn lance_bytes_under(dir: &Path) -> (usize, u64) {
-    let mut stack = vec![dir.to_path_buf()];
-    let (mut files, mut bytes) = (0usize, 0u64);
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.extension().and_then(|s| s.to_str()) == Some("lance") {
-                files += 1;
-                bytes += entry.metadata().map_or(0, |m| m.len());
-            }
-        }
-    }
-    (files, bytes)
-}
-
 #[tokio::test]
-async fn derivation_key_zero_copy_rename_skips_worker_and_copies() {
+async fn global_naming_isolates_projects_guards_overwrites_and_supports_unquoted_sql_and_mv() {
     let dir = tempfile::tempdir().unwrap();
     let store_dir = dir.path().join("store");
     let store_uri = store_dir.display().to_string();
     let py = dir.path().join("ops.py");
     std::fs::write(&py, "def double(x: int) -> int:\n    return x * 2\n").unwrap();
 
-    let lane = dir.path().join("pipe.tlane");
-    let lane_v1 = r#"
+    let lane = dir.path().join("hf.tlane");
+    let lane_src = r#"
 from python("./ops.py") import double
 
 let items $= [{ id: "1", x: 10 }, { id: "2", x: 20 }]
@@ -270,55 +253,61 @@ let doubled $= {
   from items
   y $= double(doubled.x)
 }
+let high $= sql`SELECT rec._id, rec.x FROM ${items} rec WHERE rec.x > 15`
 "#;
-    std::fs::write(&lane, lane_v1).unwrap();
+    std::fs::write(&lane, lane_src).unwrap();
 
     let embed = Embed::open(Config::at(&store_uri).await.unwrap()).await.unwrap();
-    let job1 = run_file(&embed, &lane, LaneRunOpts::default()).await.unwrap();
-    assert_eq!(embed.wait(&job1).await.unwrap(), fg_model::record::JobState::Succeeded);
 
-    let rows1 = batches_to_json(&embed.sql("SELECT id, y FROM doubled ORDER BY id").await.unwrap()).unwrap();
-    assert_eq!(rows1.len(), 2);
-    assert_eq!(rows1[0]["y"], 20);
-    assert_eq!(rows1[1]["y"], 40);
-
-    let calls_before = batches_to_json(&embed.sql("SELECT op FROM fg.calls").await.unwrap()).unwrap().len();
-    assert!(calls_before > 0, "expected initial run to execute double");
-    let (lance_files_before, lance_bytes_before) = lance_bytes_under(&store_dir.join("tables"));
-
-    // Rename `doubled` -> `doubled_renamed`.
-    let lane_v2 = lane_v1.replace("doubled", "doubled_renamed");
-    std::fs::write(&lane, &lane_v2).unwrap();
-
-    // BEFORE running: `fg status` must already recognize `doubled_renamed` via derivation_key!
-    let st = crate::lane_status::status_file_with_vars(&embed, &lane, &[], &store_uri, "demo")
+    // Guard #2: two projects sharing one store get isolated <project>.<namespace>.<table> tables.
+    let job_a = run_file(&embed, &lane, LaneRunOpts { project: Some("proj_a".into()), ..Default::default() })
         .await
         .unwrap();
-    let dr = st
-        .in_sync
-        .iter()
-        .find(|e| e.name == "doubled_renamed")
-        .expect("doubled_renamed should be InSync via derivation_key before running");
+    let state_a = embed.wait(&job_a).await.unwrap();
+    if state_a != fg_model::record::JobState::Succeeded {
+        let ferr = batches_to_json(&embed.sql("SELECT op, error_type, message FROM fg.errors").await.unwrap()).unwrap();
+        let logs = batches_to_json(&embed.sql("SELECT op, line FROM fg.logs").await.unwrap()).unwrap();
+        panic!("job_a failed ({state_a:?}): errors={ferr:?} logs={logs:?}");
+    }
+
+    let job_b = run_file(&embed, &lane, LaneRunOpts { project: Some("proj_b".into()), ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(embed.wait(&job_b).await.unwrap(), fg_model::record::JobState::Succeeded);
+
+    // Unquoted 3-part SQL AND quoted SQL both resolve cleanly!
+    let rows_unquoted =
+        batches_to_json(&embed.sql("SELECT id, y FROM proj_a.hf.doubled ORDER BY id").await.unwrap()).unwrap();
+    assert_eq!(rows_unquoted.len(), 2);
+    assert_eq!(rows_unquoted[0]["y"], 20);
+    assert_eq!(rows_unquoted[1]["y"], 40);
+
+    let view_unquoted =
+        batches_to_json(&embed.sql("SELECT _id, x FROM proj_a.hf.high ORDER BY _id").await.unwrap()).unwrap();
+    assert_eq!(view_unquoted.len(), 1);
+    assert_eq!(view_unquoted[0]["x"], 20);
+
+    let rows_b =
+        batches_to_json(&embed.sql("SELECT id, y FROM \"proj_b.hf.doubled\" ORDER BY id").await.unwrap()).unwrap();
+    assert_eq!(rows_b.len(), 2);
+
+    // Instant metadata-only rename (`fg mv` / `Rpc::Rename`) moves table with 0 copies.
+    embed
+        .rpc(Rpc::Rename { old: "proj_b.hf.doubled".into(), new: "proj_b.hf.doubled_v2".into() }, vec![])
+        .await
+        .unwrap();
+    let moved =
+        batches_to_json(&embed.sql("SELECT id, y FROM proj_b.hf.doubled_v2 ORDER BY id").await.unwrap()).unwrap();
+    assert_eq!(moved.len(), 2);
+
+    // Guard #3: incompatible overwrite (root table where store has a view) is refused loudly!
+    let conflict = dir.path().join("conflict.tlane");
+    std::fs::write(&conflict, "namespace hf\nlet high $= [{ id: \"1\", y: 99 }]\n").unwrap();
+    let err = run_file(&embed, &conflict, LaneRunOpts { project: Some("proj_a".into()), ..Default::default() })
+        .await
+        .unwrap_err();
     assert!(
-        dr.reason.as_deref().unwrap_or("").contains("matches derivation_key of 'doubled'"),
-        "unexpected reason: {:?}",
-        dr.reason
+        err.to_string().contains("refusing to overwrite 'proj_a.hf.high'"),
+        "expected Guard #3 error, got: {err}"
     );
-
-    // Run renamed file: must zero-copy alias with 0 new Python calls and 0 fragment byte copies!
-    let job2 = run_file(&embed, &lane, LaneRunOpts::default()).await.unwrap();
-    assert_eq!(embed.wait(&job2).await.unwrap(), fg_model::record::JobState::Succeeded);
-
-    let rows2 =
-        batches_to_json(&embed.sql("SELECT id, y FROM doubled_renamed ORDER BY id").await.unwrap()).unwrap();
-    assert_eq!(rows2.len(), 2);
-    assert_eq!(rows2[0]["y"], 20);
-    assert_eq!(rows2[1]["y"], 40);
-
-    let calls_after = batches_to_json(&embed.sql("SELECT op FROM fg.calls").await.unwrap()).unwrap().len();
-    assert_eq!(calls_after, calls_before, "expected 0 new Python worker calls on rename");
-
-    let (lance_files_after, lance_bytes_after) = lance_bytes_under(&store_dir.join("tables"));
-    assert_eq!(lance_files_after, lance_files_before, "expected 0 new Lance fragment files");
-    assert_eq!(lance_bytes_after, lance_bytes_before, "expected 0 copied Lance bytes");
 }
