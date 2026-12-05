@@ -9,6 +9,7 @@ const {
   formatSinglePlanBadge,
 } = require("./helpers");
 const { getStatusForFile } = require("../core/status_cache");
+const { resolveGlobalTableName, quoteSqlIdent } = require("../core/fg_cli");
 
 function formatStatusEntryBadge(entry) {
   if (!entry || !entry.bucket) return null;
@@ -98,9 +99,8 @@ class TablesProvider {
       }
 
       // Fallback: query live schema for store-only table if no .tlane columns
-      const safeName = String(tableName).replace(/[^A-Za-z0-9_]/g, "");
-      if (safeName) {
-        const schemaRes = await this._runtime.querySqlRows(`SELECT * FROM ${safeName} LIMIT 0`);
+      if (tableName) {
+        const schemaRes = await this._runtime.querySqlRows(`SELECT * FROM ${quoteSqlIdent(tableName)} LIMIT 0`);
         if (schemaRes.ok && schemaRes.columns.length > 0) {
           return schemaRes.columns.map(
             (c) =>
@@ -149,11 +149,15 @@ class TablesProvider {
     if (parsed && Array.isArray(parsed.letList)) {
       for (const item of parsed.letList) {
         if (item.kind === "table" || item.kind === "view") {
+          const globalName = doc ? resolveGlobalTableName(doc.uri, parsed, item.name) : item.name;
           seenNames.add(item.name);
-          const live = liveByName.get(item.name);
-          const stEntry = statusByName ? statusByName.get(item.name) : null;
+          seenNames.add(globalName);
+          const live = liveByName.get(globalName) || liveByName.get(item.name);
+          const stEntry = statusByName
+            ? statusByName.get(globalName) || statusByName.get(item.name)
+            : null;
           const stBadge = formatStatusEntryBadge(stEntry);
-          const planSummary = summarizePlanForNode(planState, item.name);
+          const planSummary = summarizePlanForNode(planState, item.name, globalName);
           const rowsVal =
             stEntry && stEntry.rows !== null && stEntry.rows !== undefined
               ? stEntry.rows
@@ -192,12 +196,13 @@ class TablesProvider {
                 : vscode.TreeItemCollapsibleState.None,
               {
                 type: "table",
-                tableName: item.name,
+                tableName: globalName,
+                localName: item.name,
                 columns: item.columns || [],
                 filePath,
                 description: descParts.join(" · "),
                 tooltip: [
-                  `${item.kind}: ${item.name} (${item.tierLabel || item.tier || ""})`,
+                  `${item.kind}: ${item.name}${globalName !== item.name ? ` (${globalName})` : ""} (${item.tierLabel || item.tier || ""})`,
                   stBadge ? `Status: ${stBadge.badge} ${stBadge.label}` : null,
                   stEntry && stEntry.reason ? `Reason: ${stEntry.reason}` : null,
                   stEntry && stEntry.job ? `Job: ${stEntry.job}` : null,
@@ -220,7 +225,7 @@ class TablesProvider {
                   arguments: [
                     {
                       filePath,
-                      target: item.name,
+                      target: globalName,
                       columns: (item.columns || []).map((c) => c.name),
                     },
                   ],

@@ -5,6 +5,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use fg_lane::{Lowered, TableSeed, TvarBindings};
 use fg_logic::ir::Name;
+use fg_model::ids::{Domain, Key};
 use fg_model::record::TableKind;
 use fg_model::rpc::Rpc;
 use fg_model::{Error, Result};
@@ -199,13 +200,127 @@ pub async fn check_overwrite_guards(
 /// Return the primary table name for a resolved target spec (used by `preview`).
 pub(crate) fn first_resolved_table(lowered: &Lowered, spec: &str) -> String {
     let pick = |t: &fg_logic::ir::Target| match t {
-        fg_logic::ir::Target::Table(s) | fg_logic::ir::Target::Value(s) | fg_logic::ir::Target::Writer { table: s, .. } => s.clone(),
+        fg_logic::ir::Target::Table(s)
+        | fg_logic::ir::Target::Value(s)
+        | fg_logic::ir::Target::Writer { table: s, .. } => s.clone(),
         fg_logic::ir::Target::Column { table, .. } => table.clone(),
     };
     match fg_lane::resolve_target(lowered, spec) {
         fg_lane::ResolvedTarget::Targets(ts) => ts.iter().next().map(pick).unwrap_or_else(|| spec.to_owned()),
-        fg_lane::ResolvedTarget::Run(r) => lowered.runs[&r].targets.iter().next().map(pick).unwrap_or_else(|| spec.to_owned()),
+        fg_lane::ResolvedTarget::Run(r) => {
+            lowered.runs[&r].targets.iter().next().map(pick).unwrap_or_else(|| spec.to_owned())
+        }
     }
+}
+
+/// Assign deterministic `_id`s to inline literal rows (preserving explicit `_id`/`id`, otherwise
+/// content-hashing the canonical JSON row with BLAKE3 and disambiguating exact duplicates).
+fn prepare_inline_rows(rows: &[Value]) -> Vec<(String, Value)> {
+    let mut dup_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for v in rows {
+        let mut obj = match v {
+            Value::Object(m) => m.clone(),
+            other => Map::from_iter([("value".into(), other.clone())]),
+        };
+        let has_sys_id = obj.get("_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+        let has_user_id = obj.get("id").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+        let id = if has_sys_id {
+            obj.get("_id").and_then(Value::as_str).unwrap().to_string()
+        } else if has_user_id {
+            obj.get("id").and_then(Value::as_str).unwrap().to_string()
+        } else {
+            let canon = serde_json::to_string(&obj).unwrap_or_default();
+            let base = format!("lit_{}", Key::derive(Domain::Id, &[canon.as_bytes()]));
+            let count = dup_counts.entry(base.clone()).or_insert(0);
+            *count += 1;
+            let generated = if *count == 1 { base } else { format!("{base}#{}", *count) };
+            obj.insert("_id".into(), Value::String(generated.clone()));
+            generated
+        };
+        out.push((id, Value::Object(obj)));
+    }
+    out
+}
+
+fn inline_row_matches(existing: &Map<String, Value>, desired: &Map<String, Value>) -> bool {
+    desired.iter().filter(|(k, _)| k.as_str() != "_id").all(|(k, v)| existing.get(k) == Some(v))
+}
+
+/// Incrementally sync an inline literal or `.tvar` inline seed table against the store:
+/// appends only new rows, upserts only changed rows, deletes only removed rows, and does 0 writes on no-op.
+async fn sync_inline_rows(
+    client: &Client,
+    table_name: &str,
+    mut topts: fg_model::rpc::TableOptions,
+    rows: &[Value],
+    should_replace: bool,
+) -> Result<()> {
+    let prepared = prepare_inline_rows(rows);
+    let quoted = format!("\"{}\"", table_name.replace('"', "\"\""));
+    let existing_batches =
+        if should_replace { None } else { client.sql(&format!("SELECT * FROM {quoted}")).await.ok() };
+
+    let Some(batches) = existing_batches else {
+        topts.create_only = false;
+        if prepared.is_empty() {
+            client.rpc(Rpc::Declare { table: table_name.to_string(), options: topts }, vec![]).await?;
+        } else {
+            let vals: Vec<Value> = prepared.into_iter().map(|(_, v)| v).collect();
+            let batch = json_values_to_batch(&vals)?;
+            client.rpc(Rpc::Define { table: table_name.to_string(), options: topts }, vec![batch]).await?;
+        }
+        return Ok(());
+    };
+
+    let existing_json = batches_to_json(&batches)?;
+    let mut existing_by_id: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    for row in existing_json {
+        if let Value::Object(m) = row
+            && let Some(id) = m.get("_id").and_then(Value::as_str)
+        {
+            existing_by_id.insert(id.to_string(), m);
+        }
+    }
+
+    let mut desired_ids: BTreeSet<String> = BTreeSet::new();
+    let mut to_append: Vec<Value> = Vec::new();
+    let mut to_upsert: Vec<Value> = Vec::new();
+    for (id, val) in &prepared {
+        desired_ids.insert(id.clone());
+        match existing_by_id.get(id) {
+            None => to_append.push(val.clone()),
+            Some(prev) => {
+                if let Value::Object(des) = val
+                    && !inline_row_matches(prev, des)
+                {
+                    to_upsert.push(val.clone());
+                }
+            }
+        }
+    }
+    let to_delete: Vec<String> =
+        existing_by_id.keys().filter(|id| !desired_ids.contains(*id)).cloned().collect();
+
+    if !to_delete.is_empty() {
+        client.rpc(Rpc::Delete { table: table_name.to_string(), ids: to_delete }, vec![]).await?;
+    }
+    if !to_append.is_empty() {
+        let batch = json_values_to_batch(&to_append)?;
+        if client.rpc(Rpc::Append { table: table_name.to_string() }, vec![batch]).await.is_err() {
+            // Schema evolved (e.g. new inline column) -> redefine cleanly.
+            topts.create_only = false;
+            let vals: Vec<Value> = prepared.into_iter().map(|(_, v)| v).collect();
+            let full = json_values_to_batch(&vals)?;
+            client.rpc(Rpc::Define { table: table_name.to_string(), options: topts }, vec![full]).await?;
+            return Ok(());
+        }
+    }
+    if !to_upsert.is_empty() {
+        let batch = json_values_to_batch(&to_upsert)?;
+        client.rpc(Rpc::Upsert { table: table_name.to_string() }, vec![batch]).await?;
+    }
+    Ok(())
 }
 
 /// Declare and seed root tables from `lowered.tables` and `lowered.seeds`.
@@ -218,13 +333,14 @@ pub(crate) async fn seed_tables(client: &Client, lowered: &Lowered, replace: &[S
         if lowered.seeds.contains_key(&tinit.name) {
             continue;
         }
-        let mut topts = tinit.options.clone();
-        topts.create_only = !replace_set.contains(&tinit.name);
+        let should_replace = replace_set.contains(&tinit.name);
         if tinit.literal_rows.is_empty() {
+            let mut topts = tinit.options.clone();
+            topts.create_only = !should_replace;
             client.rpc(Rpc::Declare { table: tinit.name.clone(), options: topts }, vec![]).await?;
         } else {
-            let batch = json_values_to_batch(&tinit.literal_rows)?;
-            client.rpc(Rpc::Define { table: tinit.name.clone(), options: topts }, vec![batch]).await?;
+            sync_inline_rows(client, &tinit.name, tinit.options.clone(), &tinit.literal_rows, should_replace)
+                .await?;
         }
     }
     for (table_name, seed) in &lowered.seeds {
@@ -235,6 +351,10 @@ pub(crate) async fn seed_tables(client: &Client, lowered: &Lowered, replace: &[S
             .map(|t| t.options.clone())
             .unwrap_or_default();
         let should_replace = replace_set.contains(table_name);
+        if let TableSeed::Inline(rows) = seed {
+            sync_inline_rows(client, table_name, topts, rows, should_replace).await?;
+            continue;
+        }
         topts.create_only = !should_replace;
         let batches = load_seed_batches(seed)?;
         if batches.is_empty() {

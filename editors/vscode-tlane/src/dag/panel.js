@@ -98,17 +98,23 @@ async function openDagView(context, opts) {
     }
 
     if (msg.type === "openExplorer") {
-      const latestText = readDocumentText(filePath, helpers);
+      const targetFile = msg.sourceFile || filePath;
+      const targetUri = targetFile === filePath ? docUri : vscode.Uri.file(targetFile);
+      const latestText = readDocumentText(targetFile, helpers);
       const latestParsed = helpers.parseTlaneDocument
-        ? helpers.parseTlaneDocument(latestText, filePath)
+        ? helpers.parseTlaneDocument(latestText, targetFile)
         : effectiveParsed;
+      const localName = String(msg.name || "").split(".").pop();
+      const resolvedTable = helpers.resolveGlobalTableName
+        ? helpers.resolveGlobalTableName(targetUri, latestParsed, localName)
+        : msg.name;
       const syncSummary = helpers.summarizeTablePlan
-        ? helpers.summarizeTablePlan(filePath, msg.name)
+        ? helpers.summarizeTablePlan(filePath, localName, resolvedTable)
         : null;
       const openExplorerFn = resolveOpenTableExplorer(helpers);
       openExplorerFn(context, {
-        uri: docUri,
-        tableName: msg.name,
+        uri: targetUri,
+        tableName: resolvedTable,
         parsed: latestParsed,
         syncSummary,
         helpers,

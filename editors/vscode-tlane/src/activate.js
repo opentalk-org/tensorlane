@@ -13,6 +13,7 @@ const {
   readTextCached,
   resolveFgBinary,
   resolveLocationArgs,
+  resolveGlobalTableName,
   expandSqlShorthand,
   parseJsonRowsOutput,
 } = require("./core/fg_cli");
@@ -103,6 +104,7 @@ function activate(context) {
   const sharedHelpers = {
     resolveFgBinary,
     resolveLocationArgs,
+    resolveGlobalTableName,
     parseTlaneDocument,
     parseJsonRowsOutput,
     readTextCached,

@@ -55,10 +55,17 @@ function classifyNodeStatus(nodeName, columns, planState) {
   const entries =
     planState.report && Array.isArray(planState.report.entries) ? planState.report.entries : [];
   const prefix = nodeName + ".";
+  const dottedMid = "." + nodeName + ".";
+  const dottedEnd = "." + nodeName;
 
   for (const entry of entries) {
     if (!entry || typeof entry.node !== "string") continue;
-    if (entry.node === nodeName || entry.node.startsWith(prefix)) {
+    if (
+      entry.node === nodeName ||
+      entry.node.startsWith(prefix) ||
+      entry.node.endsWith(dottedEnd) ||
+      entry.node.includes(dottedMid)
+    ) {
       const st = String(entry.status || "");
       if (st === "Error" || st === "Failed" || (entry.errors && entry.errors > 0)) {
         counts.error++;

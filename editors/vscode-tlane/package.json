@@ -2,7 +2,7 @@
   "name": "tlane",
   "displayName": "Fieldgraph (.tlane)",
   "description": "Full IDE support for Fieldgraph .tlane dataflow files: fg lsp integration, Activity Bar explorer, interactive Pipeline DAG, multimodal SQL Table Explorer, live fg check diagnostics, and background fg plan sync overlay.",
-  "version": "1.8.1",
+  "version": "1.8.2",
   "publisher": "fieldgraph",
   "license": "Apache-2.0",
   "engines": {
@@ -172,6 +172,11 @@
         "command": "tlane.showJobErrors",
         "title": "Fieldgraph: Show Job Errors",
         "icon": "$(error)"
+      },
+      {
+        "command": "tlane.renameTable",
+        "title": "Fieldgraph: Rename Table (fg mv)",
+        "icon": "$(edit)"
       }
     ],
     "menus": {
@@ -233,6 +238,11 @@
         {
           "command": "tlane.showJobErrors",
           "when": "view == tlane.jobsView && viewItem =~ /^tlane\\.job/",
+          "group": "navigation"
+        },
+        {
+          "command": "tlane.renameTable",
+          "when": "view == tlane.tablesView && (viewItem == tlane.table || viewItem == tlane.orphan)",
           "group": "navigation"
         }
       ]

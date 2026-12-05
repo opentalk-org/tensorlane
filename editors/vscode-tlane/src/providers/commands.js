@@ -8,6 +8,7 @@ const {
   readTextCached,
   resolveFgBinary,
   resolveLocationArgs,
+  resolveGlobalTableName,
 } = require("../core/fg_cli");
 const { parseTlaneDocument } = require("../core/parser");
 const {
@@ -201,12 +202,15 @@ async function openTableExplorerCommand(context, payload, helpers, openTableExpl
         initialSql = "SELECT name, kind, rows, bytes FROM fg.tables";
         title = "SQL Explorer";
       } else {
-        target = picked.item.name;
+        target = resolveGlobalTableName(vscode.Uri.file(filePath), parsed, picked.item.name);
       }
     }
+  } else if (target && !initialSql && !target.startsWith("fg.") && target.split(".").length < 3) {
+    target = resolveGlobalTableName(vscode.Uri.file(filePath), parsed, target);
   }
 
-  const syncSummary = target && !initialSql ? summarizeTablePlan(filePath, target) : null;
+  const localTail = target ? target.split(".").pop() : null;
+  const syncSummary = target && !initialSql ? summarizeTablePlan(filePath, localTail, target) : null;
   return openTableExplorer(context, {
     uri: vscode.Uri.file(filePath),
     tableName: target || "SQL",

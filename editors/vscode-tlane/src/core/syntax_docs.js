@@ -1,11 +1,16 @@
 "use strict";
 
 const SYNTAX_HOVER_DOCS = {
-  // 18 Keywords
+  // 19 Keywords
   project: {
     title: "Keyword `project`",
     desc: "Declares the Fieldgraph project name and optional store or cluster target (`.trun` manifest).",
     example: 'project("rag_pipeline", store = "./.fg")',
+  },
+  namespace: {
+    title: "Keyword `namespace`",
+    desc: "Sets the file's table namespace (`<project>.<namespace>.<table>`); defaults to the `.tlane` file stem.",
+    example: "namespace hf",
   },
   vars: {
     title: "Keyword `vars`",

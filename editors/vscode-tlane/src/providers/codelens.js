@@ -2,13 +2,15 @@
 
 const vscode = require("vscode");
 const { parseTlaneDocument } = require("../core/parser");
+const { resolveGlobalTableName } = require("../core/fg_cli");
 const { codeLensEmitter, summarizeTablePlan } = require("../core/plan_overlay");
 const { getStatusCachedForFile } = require("../core/status_cache");
 
-function isTargetStaleOrNew(summary, statusState, targetName) {
+function isTargetStaleOrNew(summary, statusState, targetName, globalName) {
   if (summary && (summary.stale > 0 || summary.fresh > 0)) return true;
   if (statusState && statusState.ok && statusState.byName) {
-    const entry = statusState.byName.get(targetName);
+    const entry =
+      (globalName && statusState.byName.get(globalName)) || statusState.byName.get(targetName);
     if (entry && (entry.bucket === "Stale" || entry.bucket === "NotRun")) return true;
   }
   return false;
@@ -38,6 +40,10 @@ class TlaneCodeLensProvider {
     }
 
     for (const item of parsed.letList) {
+      const globalName =
+        item.kind === "table" || item.kind === "view"
+          ? resolveGlobalTableName(doc.uri, parsed, item.name)
+          : item.name;
       if (item.kind === "table" && (item.tier === "$=" || item.tier === "*=")) {
         const range = new vscode.Range(item.fullRange.start.line, 0, item.fullRange.start.line, 0);
         const colNames = (item.columns || []).map((c) => c.name);
@@ -48,12 +54,12 @@ class TlaneCodeLensProvider {
             new vscode.CodeLens(range, {
               title: "👁 Inspect",
               command: "tlane.previewTable",
-              arguments: [{ filePath, target: item.name, columns: colNames }],
+              arguments: [{ filePath, target: globalName, columns: colNames }],
             })
           );
         } else {
           // Computed table: optional sync summary + `▶ Run` + `👁 Inspect`
-          const summary = summarizeTablePlan(filePath, item.name);
+          const summary = summarizeTablePlan(filePath, item.name, globalName);
           if (summary) {
             lenses.push(
               new vscode.CodeLens(range, {
@@ -72,22 +78,22 @@ class TlaneCodeLensProvider {
             new vscode.CodeLens(range, {
               title: "👁 Inspect",
               command: "tlane.previewTable",
-              arguments: [{ filePath, target: item.name, columns: colNames }],
+              arguments: [{ filePath, target: globalName, columns: colNames }],
             })
           );
-          if (isTargetStaleOrNew(summary, statusState, item.name)) {
+          if (isTargetStaleOrNew(summary, statusState, item.name, globalName)) {
             lenses.push(
               new vscode.CodeLens(range, {
                 title: "❓ Explain",
                 command: "tlane.explainTarget",
-                arguments: [{ filePath, target: item.name }],
+                arguments: [{ filePath, target: globalName }],
               })
             );
           }
         }
       } else if (item.kind === "view") {
         const range = new vscode.Range(item.fullRange.start.line, 0, item.fullRange.start.line, 0);
-        const summary = summarizeTablePlan(filePath, item.name);
+        const summary = summarizeTablePlan(filePath, item.name, globalName);
         if (summary) {
           lenses.push(
             new vscode.CodeLens(range, {
@@ -106,15 +112,15 @@ class TlaneCodeLensProvider {
           new vscode.CodeLens(range, {
             title: "👁 Inspect",
             command: "tlane.previewTable",
-            arguments: [{ filePath, target: item.name, columns: [] }],
+            arguments: [{ filePath, target: globalName, columns: [] }],
           })
         );
-        if (isTargetStaleOrNew(summary, statusState, item.name)) {
+        if (isTargetStaleOrNew(summary, statusState, item.name, globalName)) {
           lenses.push(
             new vscode.CodeLens(range, {
               title: "❓ Explain",
               command: "tlane.explainTarget",
-              arguments: [{ filePath, target: item.name }],
+              arguments: [{ filePath, target: globalName }],
             })
           );
         }

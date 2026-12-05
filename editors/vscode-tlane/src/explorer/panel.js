@@ -53,7 +53,9 @@ async function openTableExplorer(context, opts) {
   const resolveLocationArgs = helpers.resolveLocationArgs || resolveLocationArgsFallback;
   const parseJsonRowsOutput = helpers.parseJsonRowsOutput || parseJsonRowsFallback;
 
-  const entry = parsed && parsed.lets && parsed.lets.get(effectiveTable);
+  const localTail = effectiveTable.includes(".") ? effectiveTable.split(".").pop() : effectiveTable;
+  const entry =
+    parsed && parsed.lets && (parsed.lets.get(effectiveTable) || parsed.lets.get(localTail));
   const initialColumns = entry && Array.isArray(entry.columns) ? entry.columns.map((c) => c.name) : [];
   const tier = entry ? entry.tier : "";
 

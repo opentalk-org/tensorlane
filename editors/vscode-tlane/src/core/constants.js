@@ -13,6 +13,7 @@ const TIER_LABELS = {
 
 const TLANE_KEYWORDS = [
   "project",
+  "namespace",
   "vars",
   "from",
   "import",

@@ -191,15 +191,33 @@ function resolveRelativeTlane(baseDir, rawPath) {
   return null;
 }
 
+function quoteSqlIdent(name) {
+  const s = String(name || "");
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(s)) return s;
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+function resolveGlobalTableName(docUri, parsed, localName) {
+  const raw = String(localName || "").trim();
+  if (!raw || raw.startsWith("fg.") || raw.split(".").length >= 3) return raw;
+  const loc = resolveLocationArgs(docUri, parsed && parsed.project, true);
+  const project = loc.project || (parsed && parsed.project && parsed.project.name) || "";
+  const ns = (parsed && parsed.namespace) || (docUri && docUri.fsPath ? path.basename(docUri.fsPath, path.extname(docUri.fsPath)) : "main") || "main";
+  if (!project) return raw;
+  if (raw.includes(".")) return `${project}.${raw}`;
+  return `${project}.${ns}.${raw}`;
+}
+
 function expandSqlShorthand(rawQuery, tableName) {
   const q = (rawQuery || "").trim();
-  if (!q) return `SELECT * FROM ${tableName} LIMIT 100`;
+  const ref = quoteSqlIdent(tableName);
+  if (!q) return `SELECT * FROM ${ref} LIMIT 100`;
   if (/^(WHERE|ORDER\s+BY)\b/i.test(q)) {
     const hasLimit = /\bLIMIT\s+\d+\b/i.test(q);
-    return `SELECT * FROM ${tableName} ${q}${hasLimit ? "" : " LIMIT 100"}`;
+    return `SELECT * FROM ${ref} ${q}${hasLimit ? "" : " LIMIT 100"}`;
   }
   if (/^LIMIT\s+\d+\b/i.test(q)) {
-    return `SELECT * FROM ${tableName} ${q}`;
+    return `SELECT * FROM ${ref} ${q}`;
   }
   return q;
 }
@@ -253,6 +271,8 @@ module.exports = {
   isExecutableFile,
   resolveFgBinary,
   resolveLocationArgs,
+  resolveGlobalTableName,
+  quoteSqlIdent,
   resolveRelativeTlane,
   expandSqlShorthand,
   parseJsonRowsOutput,

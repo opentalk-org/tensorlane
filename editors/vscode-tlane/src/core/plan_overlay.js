@@ -4,7 +4,7 @@ const vscode = require("vscode");
 const cp = require("child_process");
 const path = require("path");
 const { LANGUAGE_ID } = require("./constants");
-const { resolveFgBinary, resolveLocationArgs } = require("./fg_cli");
+const { resolveFgBinary, resolveLocationArgs, resolveGlobalTableName } = require("./fg_cli");
 const { parseTlaneDocument } = require("./parser");
 const { formatPlanStatusBadge, buildPlanDiffWebviewHtml } = require("./webview_html");
 const { getActiveRunContext } = require("../sidebar/trun_resolver");
@@ -71,7 +71,7 @@ function setSidebarHandle(handle) {
   sidebarHandle = handle;
 }
 
-function summarizeTablePlan(filePath, tableName) {
+function summarizeTablePlan(filePath, tableName, globalName) {
   const state = planCache.get(filePath);
   if (!state || !state.report || !Array.isArray(state.report.entries)) {
     return null;
@@ -79,9 +79,9 @@ function summarizeTablePlan(filePath, tableName) {
   let cached = 0;
   let stale = 0;
   let fresh = 0;
-  const prefix = tableName + ".";
+  const names = [globalName, tableName].filter(Boolean);
   for (const entry of state.report.entries) {
-    if (entry.node === tableName || entry.node.startsWith(prefix)) {
+    if (names.some((n) => entry.node === n || entry.node.startsWith(n + "."))) {
       if (entry.status === "Cached") cached++;
       else if (entry.status === "StaleOp" || entry.status === "StaleRecipe") stale++;
       else if (entry.status === "New") fresh++;
@@ -133,13 +133,15 @@ function applyPlanDecorationsToEditor(editor) {
   }
 
   for (const item of parsed.letList) {
-    const tblEntry = state.byNode.get(item.name);
+    const gName = resolveGlobalTableName(editor.document.uri, parsed, item.name);
+    const tblEntry = state.byNode.get(gName) || state.byNode.get(item.name);
     if (tblEntry) {
       addBadgeAtLine(item.nameRange.start.line, tblEntry);
     }
     if (item.columns) {
       for (const col of item.columns) {
-        const colEntry = state.byNode.get(`${item.name}.${col.name}`);
+        const colEntry =
+          state.byNode.get(`${gName}.${col.name}`) || state.byNode.get(`${item.name}.${col.name}`);
         if (colEntry) {
           addBadgeAtLine(col.nameRange.start.line, colEntry);
         }

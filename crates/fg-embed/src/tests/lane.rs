@@ -187,9 +187,8 @@ let filtered $= sql`SELECT _id, id, x FROM ${items} WHERE x > 5`
     assert_eq!(embed.wait(&job).await.unwrap(), fg_model::record::JobState::Succeeded);
 
     // 1. Freshly run: both items and filtered are InSync with non-empty build_key.
-    let rep1 = crate::lane_status::status_file_with_vars(&embed, &lane, &[], &store_uri, "demo")
-        .await
-        .unwrap();
+    let rep1 =
+        crate::lane_status::status_file_with_vars(&embed, &lane, &[], &store_uri, "demo").await.unwrap();
     assert!(rep1.stale.is_empty(), "expected no stale tables after run: {:?}", rep1.stale);
     let f1 = rep1.in_sync.iter().find(|e| e.name == "demo.pipe.filtered").expect("filtered in sync");
     let bk1 = f1.build_key.clone().expect("build_key present");
@@ -198,9 +197,8 @@ let filtered $= sql`SELECT _id, id, x FROM ${items} WHERE x > 5`
     // 2. Edit SQL view WHERE clause -> filtered flips to Stale with "SQL view definition changed".
     let lane_v2 = lane_v1.replace("WHERE x > 5", "WHERE x > 8");
     std::fs::write(&lane, &lane_v2).unwrap();
-    let rep_sql = crate::lane_status::status_file_with_vars(&embed, &lane, &[], &store_uri, "demo")
-        .await
-        .unwrap();
+    let rep_sql =
+        crate::lane_status::status_file_with_vars(&embed, &lane, &[], &store_uri, "demo").await.unwrap();
     assert_eq!(rep_sql.stale.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["demo.pipe.filtered"]);
     let exp_sql =
         crate::lane_status::explain_file_with_vars(&embed, &lane, "filtered", &[], &store_uri, "demo")
@@ -219,10 +217,12 @@ let filtered $= sql`SELECT _id, id, x FROM ${items} WHERE x > 5`
     let extra = json_to_batch(r#"[{"id": "3", "x": 42}]"#).unwrap();
     embed.rpc(Rpc::Append { table: "demo.pipe.items".into() }, vec![extra]).await.unwrap();
 
-    let rep_root = crate::lane_status::status_file_with_vars(&embed, &lane, &[], &store_uri, "demo")
-        .await
-        .unwrap();
-    assert_eq!(rep_root.stale.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["demo.pipe.filtered"]);
+    let rep_root =
+        crate::lane_status::status_file_with_vars(&embed, &lane, &[], &store_uri, "demo").await.unwrap();
+    assert_eq!(
+        rep_root.stale.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        vec!["demo.pipe.filtered"]
+    );
     let exp_root =
         crate::lane_status::explain_file_with_vars(&embed, &lane, "filtered", &[], &store_uri, "demo")
             .await
@@ -265,7 +265,9 @@ let high $= sql`SELECT rec._id, rec.x FROM ${items} rec WHERE rec.x > 15`
         .unwrap();
     let state_a = embed.wait(&job_a).await.unwrap();
     if state_a != fg_model::record::JobState::Succeeded {
-        let ferr = batches_to_json(&embed.sql("SELECT op, error_type, message FROM fg.errors").await.unwrap()).unwrap();
+        let ferr =
+            batches_to_json(&embed.sql("SELECT op, error_type, message FROM fg.errors").await.unwrap())
+                .unwrap();
         let logs = batches_to_json(&embed.sql("SELECT op, line FROM fg.logs").await.unwrap()).unwrap();
         panic!("job_a failed ({state_a:?}): errors={ferr:?} logs={logs:?}");
     }
@@ -277,7 +279,8 @@ let high $= sql`SELECT rec._id, rec.x FROM ${items} rec WHERE rec.x > 15`
 
     // Unquoted 3-part SQL AND quoted SQL both resolve cleanly!
     let rows_unquoted =
-        batches_to_json(&embed.sql("SELECT id, y FROM proj_a.hf.doubled ORDER BY id").await.unwrap()).unwrap();
+        batches_to_json(&embed.sql("SELECT id, y FROM proj_a.hf.doubled ORDER BY id").await.unwrap())
+            .unwrap();
     assert_eq!(rows_unquoted.len(), 2);
     assert_eq!(rows_unquoted[0]["y"], 20);
     assert_eq!(rows_unquoted[1]["y"], 40);
@@ -288,7 +291,8 @@ let high $= sql`SELECT rec._id, rec.x FROM ${items} rec WHERE rec.x > 15`
     assert_eq!(view_unquoted[0]["x"], 20);
 
     let rows_b =
-        batches_to_json(&embed.sql("SELECT id, y FROM \"proj_b.hf.doubled\" ORDER BY id").await.unwrap()).unwrap();
+        batches_to_json(&embed.sql("SELECT id, y FROM \"proj_b.hf.doubled\" ORDER BY id").await.unwrap())
+            .unwrap();
     assert_eq!(rows_b.len(), 2);
 
     // Instant metadata-only rename (`fg mv` / `Rpc::Rename`) moves table with 0 copies.
@@ -297,17 +301,250 @@ let high $= sql`SELECT rec._id, rec.x FROM ${items} rec WHERE rec.x > 15`
         .await
         .unwrap();
     let moved =
-        batches_to_json(&embed.sql("SELECT id, y FROM proj_b.hf.doubled_v2 ORDER BY id").await.unwrap()).unwrap();
+        batches_to_json(&embed.sql("SELECT id, y FROM proj_b.hf.doubled_v2 ORDER BY id").await.unwrap())
+            .unwrap();
     assert_eq!(moved.len(), 2);
 
     // Guard #3: incompatible overwrite (root table where store has a view) is refused loudly!
     let conflict = dir.path().join("conflict.tlane");
     std::fs::write(&conflict, "namespace hf\nlet high $= [{ id: \"1\", y: 99 }]\n").unwrap();
-    let err = run_file(&embed, &conflict, LaneRunOpts { project: Some("proj_a".into()), ..Default::default() })
-        .await
-        .unwrap_err();
+    let err =
+        run_file(&embed, &conflict, LaneRunOpts { project: Some("proj_a".into()), ..Default::default() })
+            .await
+            .unwrap_err();
     assert!(
         err.to_string().contains("refusing to overwrite 'proj_a.hf.high'"),
         "expected Guard #3 error, got: {err}"
     );
+}
+
+#[tokio::test]
+async fn inline_literal_auto_diffs_add_remove_change_and_noop() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_uri = dir.path().join("store").display().to_string();
+    let py = dir.path().join("ops.py");
+    std::fs::write(
+        &py,
+        r#"
+from collections.abc import Iterator
+from dataclasses import dataclass
+
+@dataclass
+class Img:
+    img: str
+
+def download_images(q: str) -> Iterator[Img]:
+    yield Img(img=f"{q}_1")
+    yield Img(img=f"{q}_2")
+
+def resize(img: str) -> str:
+    return f"small_{img}"
+"#,
+    )
+    .unwrap();
+
+    let lane = dir.path().join("pipe.tlane");
+    let write_lane = |items_lit: &str| {
+        std::fs::write(
+            &lane,
+            format!(
+                r#"
+namespace img
+from python("./ops.py") import (download_images, resize)
+
+let queries $= {{
+  from {items_lit}
+}}
+let images $= {{
+  from[key = none] download_images(queries.value)
+  resized $= resize(images.img)
+}}
+"#
+            ),
+        )
+        .unwrap();
+    };
+
+    let embed = Embed::open(Config::at(&store_uri).await.unwrap()).await.unwrap();
+    let run_once = || {
+        run_file(
+            &embed,
+            &lane,
+            LaneRunOpts { project: Some("demo".into()), target: Some("images".into()), ..Default::default() },
+        )
+    };
+
+    // 1. Initial ["dog", "cat"] -> 4 images (2 dog, 2 cat)
+    write_lane(r#"["dog", "cat"]"#);
+    let j1 = run_once().await.unwrap();
+    assert_eq!(embed.wait(&j1).await.unwrap(), fg_model::record::JobState::Succeeded);
+    let mut imgs: Vec<String> =
+        batches_to_json(&embed.sql("SELECT resized FROM demo.img.images").await.unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|r| r["resized"].as_str().unwrap().to_string())
+            .collect();
+    imgs.sort();
+    assert_eq!(imgs, vec!["small_cat_1", "small_cat_2", "small_dog_1", "small_dog_2"]);
+
+    // 2. Unchanged rerun -> 0 new versions on demo.img.queries and 0 Python calls
+    let v_before = batches_to_json(
+        &embed
+            .sql("SELECT count(*) AS n FROM fg.versions WHERE table_name = 'demo.img.queries'")
+            .await
+            .unwrap(),
+    )
+    .unwrap()[0]["n"]
+        .as_i64()
+        .unwrap();
+    let j_noop = run_once().await.unwrap();
+    assert_eq!(embed.wait(&j_noop).await.unwrap(), fg_model::record::JobState::Succeeded);
+    let v_after = batches_to_json(
+        &embed
+            .sql("SELECT count(*) AS n FROM fg.versions WHERE table_name = 'demo.img.queries'")
+            .await
+            .unwrap(),
+    )
+    .unwrap()[0]["n"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(v_before, v_after, "unchanged inline literal must not write a new version");
+
+    // 3. Add "bird" at the START -> ONLY "bird" runs (1 download_images call, 2 resize calls)
+    write_lane(r#"["bird", "dog", "cat"]"#);
+    let j2 = run_once().await.unwrap();
+    assert_eq!(embed.wait(&j2).await.unwrap(), fg_model::record::JobState::Succeeded);
+    let calls2 = batches_to_json(
+        &embed
+            .sql(&format!(
+                "SELECT op, sum(rows_in) AS r FROM fg.calls WHERE job = '{j2}' AND status <> 'cached' GROUP BY op"
+            ))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let dl_rows: i64 =
+        calls2.iter().find(|r| r["op"] == "download_images").map(|r| r["r"].as_i64().unwrap()).unwrap_or(0);
+    let rs_rows: i64 =
+        calls2.iter().find(|r| r["op"] == "resize").map(|r| r["r"].as_i64().unwrap()).unwrap_or(0);
+    assert_eq!(dl_rows, 1, "only 'bird' should run download_images, got {calls2:?}");
+    assert_eq!(rs_rows, 2, "only 2 'bird' images should run resize, got {calls2:?}");
+
+    // 4. Remove "cat" -> 0 Python calls, cat rows retracted
+    write_lane(r#"["bird", "dog"]"#);
+    let j3 = run_once().await.unwrap();
+    assert_eq!(embed.wait(&j3).await.unwrap(), fg_model::record::JobState::Succeeded);
+    let calls3 = batches_to_json(
+        &embed
+            .sql(&format!(
+                "SELECT op, sum(rows_in) AS r FROM fg.calls WHERE job = '{j3}' AND status <> 'cached' GROUP BY op"
+            ))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(calls3.is_empty(), "removing 'cat' must do 0 Python calls, got {calls3:?}");
+    let mut imgs3: Vec<String> =
+        batches_to_json(&embed.sql("SELECT resized FROM demo.img.images").await.unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|r| r["resized"].as_str().unwrap().to_string())
+            .collect();
+    imgs3.sort();
+    assert_eq!(imgs3, vec!["small_bird_1", "small_bird_2", "small_dog_1", "small_dog_2"]);
+
+    // 5. Change "bird" -> "fox" -> ONLY "fox" runs (1 download, 2 resize), "bird" retracted, "dog" untouched
+    write_lane(r#"["fox", "dog"]"#);
+    let j4 = run_once().await.unwrap();
+    assert_eq!(embed.wait(&j4).await.unwrap(), fg_model::record::JobState::Succeeded);
+    let calls4 = batches_to_json(
+        &embed
+            .sql(&format!(
+                "SELECT op, sum(rows_in) AS r FROM fg.calls WHERE job = '{j4}' AND status <> 'cached' GROUP BY op"
+            ))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let dl4: i64 =
+        calls4.iter().find(|r| r["op"] == "download_images").map(|r| r["r"].as_i64().unwrap()).unwrap_or(0);
+    assert_eq!(dl4, 1, "only 'fox' should run download_images, got {calls4:?}");
+    let mut imgs4: Vec<String> =
+        batches_to_json(&embed.sql("SELECT resized FROM demo.img.images").await.unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|r| r["resized"].as_str().unwrap().to_string())
+            .collect();
+    imgs4.sort();
+    assert_eq!(imgs4, vec!["small_dog_1", "small_dog_2", "small_fox_1", "small_fox_2"]);
+}
+
+#[tokio::test]
+async fn tvar_inline_seed_auto_diffs_add_remove_update_and_noop() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_uri = dir.path().join("store").display().to_string();
+    let lane = dir.path().join("pipe.tlane");
+    let tvar = dir.path().join("dev.tvar");
+    std::fs::write(
+        &lane,
+        r#"
+namespace tv
+let docs $= {
+  id: str
+  text: str
+}
+"#,
+    )
+    .unwrap();
+
+    let embed = Embed::open(Config::at(&store_uri).await.unwrap()).await.unwrap();
+    let run_with_tvar = || {
+        run_file(
+            &embed,
+            &lane,
+            LaneRunOpts { project: Some("demo".into()), var_files: vec![tvar.clone()], ..Default::default() },
+        )
+    };
+
+    // 1. Seed 2 rows via .tvar inline table
+    std::fs::write(
+        &tvar,
+        "docs = [\n  { id: \"a\", text: \"hello\" },\n  { id: \"b\", text: \"world\" },\n]\n",
+    )
+    .unwrap();
+    let j1 = run_with_tvar().await.unwrap();
+    assert_eq!(embed.wait(&j1).await.unwrap(), fg_model::record::JobState::Succeeded);
+
+    // 2. Unchanged .tvar -> no new version
+    let v1 = batches_to_json(
+        &embed.sql("SELECT count(*) AS n FROM fg.versions WHERE table_name = 'demo.tv.docs'").await.unwrap(),
+    )
+    .unwrap()[0]["n"]
+        .as_i64()
+        .unwrap();
+    let j_noop = run_with_tvar().await.unwrap();
+    assert_eq!(embed.wait(&j_noop).await.unwrap(), fg_model::record::JobState::Succeeded);
+    let v2 = batches_to_json(
+        &embed.sql("SELECT count(*) AS n FROM fg.versions WHERE table_name = 'demo.tv.docs'").await.unwrap(),
+    )
+    .unwrap()[0]["n"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(v1, v2, "unchanged .tvar inline seed must not write a new version");
+
+    // 3. Add "c", update "a", remove "b"
+    std::fs::write(
+        &tvar,
+        "docs = [\n  { id: \"c\", text: \"new\" },\n  { id: \"a\", text: \"updated\" },\n]\n",
+    )
+    .unwrap();
+    let j2 = run_with_tvar().await.unwrap();
+    assert_eq!(embed.wait(&j2).await.unwrap(), fg_model::record::JobState::Succeeded);
+    let rows =
+        batches_to_json(&embed.sql("SELECT id, text FROM demo.tv.docs ORDER BY id").await.unwrap()).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], "a");
+    assert_eq!(rows[0]["text"], "updated");
+    assert_eq!(rows[1]["id"], "c");
+    assert_eq!(rows[1]["text"], "new");
 }

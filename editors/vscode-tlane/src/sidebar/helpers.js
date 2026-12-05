@@ -110,17 +110,17 @@ function fallbackResolveFgBinary(docUri) {
   return "fg";
 }
 
-function summarizePlanForNode(planState, nodeName) {
+function summarizePlanForNode(planState, nodeName, globalName) {
   if (!planState || !planState.report || !Array.isArray(planState.report.entries)) {
     return null;
   }
   let cached = 0;
   let stale = 0;
   let fresh = 0;
-  const prefix = `${nodeName}.`;
+  const names = [globalName, nodeName].filter(Boolean);
   for (const entry of planState.report.entries) {
     if (!entry || typeof entry.node !== "string") continue;
-    if (entry.node === nodeName || entry.node.startsWith(prefix)) {
+    if (names.some((n) => entry.node === n || entry.node.startsWith(`${n}.`))) {
       if (entry.status === "Cached") cached++;
       else if (entry.status === "StaleOp" || entry.status === "StaleRecipe") stale++;
       else if (entry.status === "New") fresh++;

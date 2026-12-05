@@ -68,6 +68,9 @@ function collectSemanticTokens(text, filePath) {
   for (const f of parsed.fns) pushRange(f.nameRange, TOK.function, MOD_DECL);
   for (const w of parsed.workers) pushRange(w.nameRange, TOK.namespace, MOD_DECL);
   for (const r of parsed.runs) pushRange(r.nameRange, TOK.function, MOD_DECL);
+  if (parsed.namespaceDecl && parsed.namespaceDecl.nameRange) {
+    pushRange(parsed.namespaceDecl.nameRange, TOK.namespace, MOD_DECL);
+  }
 
   // C. Storage sigils (`*=`, `$=`, `~=`)
   const sigilRe = /(\*=|\$=|~=)/g;

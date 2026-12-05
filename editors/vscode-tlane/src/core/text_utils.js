@@ -206,6 +206,19 @@ function extractInlineTableColumns(text, masked, bracketStart, bracketEnd, lineS
   return columns;
 }
 
+function parseNamespaceHeader(text, masked, lineStarts) {
+  const re = /(?:^|\n)([ \t]*)namespace[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const kwStart = m.index + (m[0].startsWith("\n") ? 1 : 0) + m[1].length;
+    if (masked[kwStart] === " ") continue;
+    const name = m[2];
+    const nameStart = text.indexOf(name, kwStart + 9);
+    return { name, nameRange: rangeFromOffsets(lineStarts, nameStart, nameStart + name.length) };
+  }
+  return null;
+}
+
 function parseProjectHeader(text, masked) {
   const re = /(?:^|\n)[ \t]*project\s*\(/g;
   const m = re.exec(text);
@@ -381,6 +394,7 @@ module.exports = {
   findMatchingParen,
   findMatchingBracket,
   extractInlineTableColumns,
+  parseNamespaceHeader,
   parseProjectHeader,
   parseTableBlock,
   parseTypeFields,

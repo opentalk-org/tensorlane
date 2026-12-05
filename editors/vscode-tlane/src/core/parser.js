@@ -11,6 +11,7 @@ const {
   findMatchingParen,
   findMatchingBracket,
   extractInlineTableColumns,
+  parseNamespaceHeader,
   parseProjectHeader,
   parseTableBlock,
   parseTypeFields,
@@ -22,6 +23,9 @@ function parseTlaneDocument(text, filePath) {
   const masked = maskNonCode(text);
 
   const project = parseProjectHeader(text, masked);
+  const namespaceDecl = parseNamespaceHeader(text, masked, lineStarts);
+  const fileStem = filePath ? path.basename(filePath, path.extname(filePath)) : "";
+  const namespace = (namespaceDecl && namespaceDecl.name) || (fileStem && !fileStem.startsWith("<") ? fileStem : "main");
   const pyImports = new Map();
   const pyImportTokens = [];
   const pySourceRanges = [];
@@ -365,6 +369,8 @@ function parseTlaneDocument(text, filePath) {
     lineStarts,
     masked,
     project,
+    namespace,
+    namespaceDecl,
     pyImports,
     pyImportTokens,
     pySourceRanges,

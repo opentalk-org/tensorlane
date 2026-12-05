@@ -5,7 +5,13 @@ const cp = require("child_process");
 const path = require("path");
 const { makeDocHover, getSpecialSyntaxHover } = require("../core/constants");
 const { SYNTAX_HOVER_DOCS } = require("../core/syntax_docs");
-const { resolveFgBinary, resolveLocationArgs, parseJsonRowsOutput } = require("../core/fg_cli");
+const {
+  resolveFgBinary,
+  resolveLocationArgs,
+  resolveGlobalTableName,
+  quoteSqlIdent,
+  parseJsonRowsOutput,
+} = require("../core/fg_cli");
 const { getIdentifierContext } = require("../core/text_utils");
 const { parseTlaneDocument, loadImportedModules } = require("../core/parser");
 const { inspectPythonSymbol } = require("../core/python_inspector");
@@ -32,7 +38,7 @@ function fetchHoverTablePreview(docUri, filePath, parsedProject, tableName) {
 
   const fgBin = resolveFgBinary(docUri);
   const loc = resolveLocationArgs(docUri, parsedProject, true);
-  const args = ["sql", `SELECT * FROM ${tableName} LIMIT 5`, ...loc.args];
+  const args = ["sql", `SELECT * FROM ${quoteSqlIdent(tableName)} LIMIT 5`, ...loc.args];
   const cwd = path.dirname(filePath);
 
   return new Promise((resolve) => {
@@ -88,16 +94,17 @@ function formatHoverMarkdownTable(data) {
   return `${header}\n${sep}\n${body}`;
 }
 
-function formatStoreStatusCard(status, bindingName, filePath) {
+function formatStoreStatusCard(status, bindingName, globalName, filePath) {
   if (!status || !status.ok || !status.report) return "";
-  const entry = status.byName.get(bindingName);
+  const entry = (globalName && status.byName.get(globalName)) || status.byName.get(bindingName);
   if (!entry) return "";
+  const displayName = entry.name || globalName || bindingName;
 
   const storeKind = String(
     status.report.store_kind || inferStoreKind(status.report.store)
   ).toUpperCase();
   const storeUri = status.report.store ? ` \`${status.report.store}\`` : "";
-  const header = `**\`[${storeKind}]\`**${storeUri} · **\`${bindingName}\`**`;
+  const header = `**\`[${storeKind}]\`**${storeUri} · **\`${displayName}\`**`;
 
   const metaParts = [];
   if (entry.rows !== null && entry.rows !== undefined) {
@@ -204,12 +211,17 @@ class TlaneHoverProvider {
       if (binding) {
         const md = new vscode.MarkdownString();
         md.isTrusted = true;
+        const globalName =
+          binding.kind === "table" || binding.kind === "view"
+            ? resolveGlobalTableName(doc.uri, mod, binding.name)
+            : binding.name;
         const status = await getStatusForFile(doc.uri.fsPath, { timeout: 3000 });
-        const statusCard = formatStoreStatusCard(status, binding.name, mod.filePath);
+        const statusCard = formatStoreStatusCard(status, binding.name, globalName, mod.filePath);
         if (statusCard) {
           md.appendMarkdown(statusCard);
         }
-        md.appendMarkdown(`**${binding.kind}** \`${binding.name}\` — \`${binding.tierLabel}\`\n\n`);
+        const gLabel = globalName !== binding.name ? ` (\`${globalName}\`)` : "";
+        md.appendMarkdown(`**${binding.kind}** \`${binding.name}\`${gLabel} — \`${binding.tierLabel}\`\n\n`);
         md.appendCodeblock(binding.sourceLine, "tlane");
 
         if (binding.kind === "table" || binding.kind === "view") {
@@ -217,7 +229,7 @@ class TlaneHoverProvider {
             doc.uri,
             mod.filePath,
             mod.project || parsed.project,
-            binding.name
+            globalName
           );
           if (preview) {
             md.appendMarkdown(`\n${formatHoverMarkdownTable(preview)}\n`);
@@ -232,7 +244,7 @@ class TlaneHoverProvider {
             JSON.stringify([
               {
                 filePath: mod.filePath,
-                target: binding.name,
+                target: globalName,
                 columns: (binding.columns || []).map((c) => c.name),
               },
             ])

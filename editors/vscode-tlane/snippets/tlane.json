@@ -1,4 +1,11 @@
 {
+  "Namespace Header": {
+    "prefix": "namespace",
+    "body": [
+      "namespace ${1:my_ns}"
+    ],
+    "description": "Declare an explicit namespace for global <project>.<namespace>.<table> naming"
+  },
   "Table Block": {
     "prefix": "table",
     "body": [
