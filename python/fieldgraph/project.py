@@ -46,7 +46,7 @@ def _typed(**args: tuple) -> None:
 
 def _name(name: str, what: str = "name") -> str:
     _typed(**{what: (name, str)})
-    if what == "table name":
+    if what.endswith("table name"):
         parts = name.split(".")
         if not name or name.startswith(("_", "fg.")) or any(not p for p in parts):
             raise ValueError(f"{what} {name!r}: nonempty, no empty segments, no leading '_' or 'fg.'")
