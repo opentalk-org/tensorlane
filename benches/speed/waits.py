@@ -10,6 +10,7 @@ import tempfile
 import time
 import uuid
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 
 
@@ -31,9 +32,9 @@ def count(p, q: str):
     return p.sql(q).to_pylist()[0]["n"]
 
 
-def first_row(p, before: int, start: float) -> float:
-    """Seconds from `start` until `p.sql` sees more than `before` computed cells of `t.y`."""
-    return when(lambda: count(p, "SELECT count(y) AS n FROM t") > before) - start
+def first_row(p, before: int, start: float, table: str = "t") -> float:
+    """Seconds from `start` until `p.sql` sees more than `before` computed cells of `table.y`."""
+    return when(lambda: count(p, f"SELECT count(y) AS n FROM {table}") > before) - start
 
 
 def stat(pid: int) -> tuple[str, int, int] | None:
@@ -80,7 +81,7 @@ def slow_module(root: Path) -> str:
     return name
 
 
-def spin(x: int, gate: str):
+def spin(x: int, gate: str) -> Iterator[dict]:
     """A busy row: 50 ms of CPU, then one record."""
     Path(gate, str(os.getpid())).touch()
     end = time.perf_counter() + 0.05
@@ -139,9 +140,9 @@ def fresh(code: str, arg, n: int) -> float:
 BUILD = """import fieldgraph as fg, sys
 p, n, v = fg.project("big", store=sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 for i in range(n):
-    t = p.table(f"t{i}", [{"id": 0, "x": 0}])
+    p.replace(f"t{i}", [{"id": 0, "x": 0}])
     for j in range(1, v // n):
-        t.append([{"id": j, "x": j}])
+        p.append(f"t{i}", [{"id": j, "x": j}])
 """
 OPEN = """import time
 start = time.perf_counter()
@@ -155,30 +156,42 @@ import pyarrow, lance, sqlite3, sys
 n = len(sqlite3.connect(sys.argv[1]).execute("SELECT * FROM tables").fetchall())
 print(time.perf_counter() - start, n)
 """
-# `here store module_dir module` → seconds from `p.run` to the first row, no worker running before.
-COLD = """import json, sys, time
+# `here store module_dir module` → seconds from `p.run_lane` to the first row, no worker running before.
+COLD = """import json, pathlib, sys, time
 sys.path.insert(0, sys.argv[1])
 import fieldgraph as fg
-from waits import count, first_row, heavy, rows
+from waits import count, first_row, rows
+waits_py = json.dumps(str(pathlib.Path(sys.argv[1]) / "waits.py"))
+lane = pathlib.Path(sys.argv[3]) / "cold.tlane"
+lane.write_text(
+    f'from python({waits_py}) import (heavy)\\n'
+    f'type Row {{ id: str\\n x: int }}\\n'
+    f'let t *= Row {{\\n    y $= heavy(t.x, {json.dumps(sys.argv[3])}, {json.dumps(sys.argv[4])})\\n}}\\n'
+)
 p = fg.project("cold", store=sys.argv[2])
-t = p.table("t", rows(100))
-t["y"] = fg.op(heavy)(t.x, sys.argv[3], sys.argv[4])
+p.replace("cold.cold.t", rows(100))
 assert count(p, "SELECT count(*) AS n FROM fg.workers WHERE alive") == 0, "a worker is running"
 start = time.perf_counter()
-job = p.run(t.y)
-secs = first_row(p, 0, start)
+job = p.run_lane(str(lane))
+secs = first_row(p, 0, start, "cold.cold.t")
 assert job.wait(60).status == "succeeded", job.status
 print(json.dumps(secs))
 """
 # `here where gate idfile`: submits a held job, writes its id, then waits in `wait()`.
-CLIENT = """import sys
+CLIENT = """import json, pathlib, sys
 sys.path.insert(0, sys.argv[1])
 import fieldgraph as fg
-from waits import held, rows
+from waits import rows
+waits_py = json.dumps(str(pathlib.Path(sys.argv[1]) / "waits.py"))
+lane = pathlib.Path(sys.argv[3]).parent / "ctrlc.tlane"
+lane.write_text(
+    f'from python({waits_py}) import (held)\\n'
+    f'type Row {{ id: str\\n x: int }}\\n'
+    f'let t *= Row {{\\n    y $= held(t.x, {json.dumps(sys.argv[3])})\\n}}\\n'
+)
 p = fg.project("ctrlc", **dict([sys.argv[2].split("=", 1)]))
-t = p.table("t", rows(16))
-t["y"] = fg.op(held)(t.x, sys.argv[3])
-job = p.run(t.y)
+p.replace("ctrlc.ctrlc.t", rows(16))
+job = p.run_lane(str(lane))
 open(sys.argv[4], "w").write(job.id)
 job.wait()
 """

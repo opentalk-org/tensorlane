@@ -360,6 +360,12 @@ impl Catalog {
         let row = on!(self, p => query_as::<_, (JobId,)>(sql).bind(tag).fetch_optional(p).await);
         Ok(row.ctx(&self.name)?.map(|r| r.0))
     }
+
+    pub async fn recent_job_irs(&self) -> Result<Vec<String>> {
+        let sql = "SELECT ir FROM jobs WHERE ir IS NOT NULL ORDER BY id DESC LIMIT 64";
+        let rows = on!(self, p => query_as::<_, (String,)>(sql).fetch_all(p).await).ctx(&self.name)?;
+        Ok(rows.into_iter().map(|r| r.0).collect())
+    }
 }
 
 #[cfg(test)]

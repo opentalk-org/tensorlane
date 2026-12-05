@@ -376,4 +376,9 @@ def _decode(arr: pa.Array, field: pa.Field, blob, device=None) -> list:
 def _record(tag: str) -> type:
     _, mod, qual = tag.split(":")
     mod = MAIN if mod == "__main__" and MAIN in sys.modules else mod
-    return functools.reduce(getattr, qual.split("."), importlib.import_module(mod))
+    try:
+        return functools.reduce(getattr, qual.split("."), importlib.import_module(mod))
+    except ModuleNotFoundError:
+        if mod.startswith("_fg_lane_"):
+            return dict
+        raise

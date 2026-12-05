@@ -41,13 +41,13 @@ def big(base: int) -> list[dict]:
 @pytest.mark.parametrize("link", LINKS)
 def test_ingest_reaches_put_floor(link, s3, monkeypatch, tmp_path):  # noqa: F811
     p, bucket = project(s3, monkeypatch, tmp_path)
-    p.table("warm", big(0)[:2])
+    p.replace("warm", big(0)[:2])
     body, n = DATA, iter(range(10**6))
     s3.delay = LINKS[link]
     c = client(s3)
     put = ROWS * CELL / timed(lambda: c.put_object(Bucket=bucket, Key=f"raw/{next(n)}", Body=body), repeat=2)
     rows = big(0)
-    ingest = ROWS * CELL / timed(lambda: p.table(f"t{next(n)}", rows), repeat=2)
+    ingest = ROWS * CELL / timed(lambda: p.replace(f"t{next(n)}", rows), repeat=2)
     pct = record(f"ingest {link}", ingest, put, unit="B/s", floor_is="one raw PUT of the same bytes")
     assert pct >= 75
 
@@ -55,7 +55,7 @@ def test_ingest_reaches_put_floor(link, s3, monkeypatch, tmp_path):  # noqa: F81
 @pytest.mark.parametrize("link", LINKS)
 def test_scan_and_sql_reach_read_floor(link, s3, monkeypatch, tmp_path):  # noqa: F811
     p, bucket = project(s3, monkeypatch, tmp_path)
-    p.table("t", big(0))
+    p.replace("t", big(0))
     c = client(s3)
     c.put_object(Bucket=bucket, Key="raw", Body=DATA)
     s3.delay = LINKS[link]
@@ -89,10 +89,16 @@ def test_per_row_overhead_vs_plain_script(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("FG_NO_REGISTRY", "1")
     p, n = fg.project("speed", store=str(tmp_path / "store")), 200_000
-    t = p.table("t", [{"id": i, "x": i} for i in range(n)])
-    t["y"] = fg.op(one)(t.x)
+    (tmp_path / "ops.py").write_text("def one(x: int) -> int:\n    return x + 1\n")
+    lane = tmp_path / "pipe.tlane"
+    lane.write_text(
+        'from python("./ops.py") import (one)\n'
+        "type Row { id: str\n x: int }\n"
+        "let t *= Row {\n    y $= one(t.x)\n}\n"
+    )
+    p.replace("speed.pipe.t", [{"id": str(i), "x": i} for i in range(n)])
     start = time.perf_counter()
-    assert p.run(t).wait().status == "succeeded"
+    assert p.run_lane(str(lane)).wait(120).status == "succeeded"
     ours = n / (time.perf_counter() - start)
     script = n / timed(lambda: plain(n, str(tmp_path / "y.parquet")), repeat=1)
     pct = record("1→1 op rows/s", ours, script, unit="rows/s", rows=n, floor_is="plain 4-process script")
@@ -101,7 +107,7 @@ def test_per_row_overhead_vs_plain_script(monkeypatch, tmp_path):
 
 UPLOAD = """import pathlib, resource, sys, time, fieldgraph as fg
 p, start = fg.project("big", store=sys.argv[2]), time.perf_counter()
-p.table("f", [{"id": "a", "f": pathlib.Path(sys.argv[1])}])
+p.replace("f", [{"id": "a", "f": pathlib.Path(sys.argv[1])}])
 print(time.perf_counter() - start, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss << 10)"""
 
 

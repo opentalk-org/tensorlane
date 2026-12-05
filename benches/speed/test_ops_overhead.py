@@ -31,9 +31,9 @@ def cluster(tmp_path, monkeypatch, store=None):
 
 
 def dead(p):
-    t = p.table("t")
-    t.append([{"id": (k := f"g{uuid.uuid4().hex[:6]}"), "x": 1}])
-    t.delete(k)
+    k = f"g{uuid.uuid4().hex[:6]}"
+    p.append("speed.t.t", [{"id": k, "x": 1}])
+    p.delete("speed.t.t", ids=[k])
 
 
 def restore(c, tmp_path) -> float:
@@ -50,9 +50,9 @@ def restore(c, tmp_path) -> float:
 def compaction(p, tmp_path) -> float:
     """8 small appends; the `compact t` job they bring, start to finish."""
     q = "SELECT started, finished FROM fg.jobs WHERE name = 'compact t' AND status = 'succeeded'"
-    before, t = len(p.sql(q).to_pylist()), p.table("t")
+    before = len(p.sql(q).to_pylist())
     for i in range(8):
-        t.append([{"id": f"c{next(N)}", "x": i}])
+        p.append("t", [{"id": f"c{next(N)}", "x": i}])
     wait_until(lambda: len(p.sql(q).to_pylist()) > before, deadline=60)
     last = max(p.sql(q).to_pylist(), key=lambda r: r["started"])
     return (last["finished"] - last["started"]).total_seconds()
@@ -68,10 +68,11 @@ def test_round_trips_of_recovery(row, s3, monkeypatch, tmp_path):  # noqa: F811
     try:
         if row == "restore":
             c = cluster(tmp_path, monkeypatch, store=f"s3://{bucket}/p")
-            c.project().table("t", rows(0))
+            c.project().replace("t", rows(0))
             act = lambda: restore(c, tmp_path)
         else:
-            (p := fg.project("speed", store=f"s3://{bucket}/p")).table("t", rows(0))
+            p = fg.project("speed", store=f"s3://{bucket}/p")
+            p.replace("t", rows(0))
             act = lambda: compaction(p, tmp_path)
         secs = []
         for delay in (0.0, RTT / 2):
@@ -91,11 +92,11 @@ def test_round_trips_of_recovery(row, s3, monkeypatch, tmp_path):  # noqa: F811
 def appends(c, interval: str, seconds: float = 6.0) -> list[float]:
     """Commit latencies of single-row appends for `seconds` on a server snapshotting every `interval`."""
     c.restart("server", "--snapshot-interval", interval)
-    t, out = c.project().table("t"), []
+    p, out = c.project(), []
     end = time.perf_counter() + seconds
     while time.perf_counter() < end:
         start = time.perf_counter()
-        t.append([{"id": f"s{next(N)}", "x": 1}])
+        p.append("t", [{"id": f"s{next(N)}", "x": 1}])
         out.append(time.perf_counter() - start)
     return out
 
@@ -105,7 +106,7 @@ def test_snapshot_and_lease_cost_under_5_percent(tmp_path, monkeypatch):
     10 s, not switchable) runs in both. Uncertainty: the p50 spread of the two `off` windows."""
     c = cluster(tmp_path, monkeypatch)
     try:
-        c.project().table("t", rows(0))
+        c.project().replace("t", rows(0))
         appends(c, "1s", 2.0)  # warm-up: connections, caches, a first snapshot
         off, on, off2, on2 = (appends(c, i) for i in ("100000h", "1s", "100000h", "1s"))
     finally:
@@ -130,7 +131,7 @@ def test_cold_key_map_probe_at_scale(s3, monkeypatch, tmp_path):  # noqa: F811
         env = {**os.environ, "HOME": str(tmp_path / uuid.uuid4().hex[:8])}
         subprocess.run([sys.executable, "-c", code, f"s3://{bucket}/p"], env=env, check=True, timeout=60)
 
-    run(OPEN + f"p.table('big', [{{'id': f'k{{i}}', 'x': i}} for i in range({KEYS})])")
+    run(OPEN + f"p.replace('big', [{{'id': f'k{{i}}', 'x': i}} for i in range({KEYS})])")
     measured = rtts(s3, lambda: run(PROBE)) - rtts(s3, lambda: run(OPEN))
     want = targets("sql.id.local")[0]
     pct = record("cold key-map probe", want, max(measured, 0.5), unit="RTT", rtts=measured, keys=KEYS)

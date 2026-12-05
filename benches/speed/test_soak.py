@@ -9,15 +9,16 @@ pytest-timeout is not installed, so each long test holds its own deadline."""
 import os
 import shutil
 import socket
-import sqlite3
 import statistics
 import sys
 import tempfile
 import threading
 import time
 import uuid
-from contextlib import closing
 from pathlib import Path
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pytest
 from _kit import record, wait_until
@@ -27,6 +28,7 @@ import fieldgraph as fg
 pytestmark = pytest.mark.speed
 soak = pytest.mark.skipif(not os.environ.get("FG_SOAK"), reason="soak: minutes long, run with FG_SOAK=1")
 TESTS = Path(__file__).parents[2] / "tests"
+HERE = str(Path(__file__).resolve())
 TICK, PAGE = os.sysconf("SC_CLK_TCK"), os.sysconf("SC_PAGE_SIZE")
 SECONDS = float(os.environ.get("FG_SOAK_SECONDS", "600"))  # the follow soak; minute windows need ≥ 180
 RATE, EVERY, IDLE = 10, 5.0, 60.0  # appends/s, seconds between samples, idle window
@@ -38,13 +40,70 @@ def double(x: int) -> int:
     return 2 * x
 
 
-def hygiene():
-    """`tests/` helpers: `Cluster`, `S3`, and test_hygiene's process tree and descriptor lists."""
-    sys.path.insert(0, str(TESTS))
-    import conftest
-    import test_hygiene
+def write_lane(tmp: Path, name: str, tlane: str, trun: str | None = None) -> str:
+    tpath = tmp / f"{name}.tlane"
+    tpath.write_text(tlane)
+    if trun is None:
+        return str(tpath)
+    rpath = tmp / f"{name}.trun"
+    rpath.write_text(trun)
+    return str(rpath)
 
-    return conftest, test_hygiene
+
+def _children(root: int) -> set[int]:
+    parent = {}
+    for d in Path("/proc").iterdir():
+        try:
+            st = (d / "stat").read_text()
+            fields = st[st.rindex(")") + 2 :].split()
+            if d.name.isdigit() and fields[0] != "Z":
+                parent[int(d.name)] = int(fields[1])
+        except (OSError, ValueError):
+            continue
+    out, frontier = set(), {root}
+    while frontier:
+        frontier = {pid for pid, pp in parent.items() if pp in frontier} - out
+        out |= frontier
+    return out
+
+
+def _descriptors() -> list[str]:
+    out = []
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            t = os.readlink(f"/proc/self/fd/{fd}")
+            if not t.startswith("/proc"):
+                out.append("socket:" if t.startswith("socket:") else t)
+        except OSError:
+            continue
+    return sorted(out)
+
+
+def _leaks(before: dict, after: dict) -> dict:
+    out = {}
+    for k, had in before.items():
+        extra = list(after[k])
+        for item in had:
+            if item in extra:
+                extra.remove(item)
+        if extra:
+            out[k] = extra[:10]
+    return out
+
+
+class _Hyg:
+    children = staticmethod(_children)
+    descriptors = staticmethod(_descriptors)
+    leaks = staticmethod(_leaks)
+
+
+def hygiene():
+    """`tests/` helpers: `Cluster`, `S3`, and local process tree and descriptor lists."""
+    if str(TESTS) not in sys.path:
+        sys.path.insert(0, str(TESTS))
+    import conftest
+
+    return conftest, _Hyg
 
 
 def home(tmp: Path, mp) -> None:
@@ -145,18 +204,25 @@ def test_a_follow_job_stays_flat_for_ten_minutes(tmp_path, monkeypatch):
         join(c)
         temp = [tmp, *(c.homes[n] / ".cache/fieldgraph/node/tmp" for n in ("node-a", "node-b"))]
         p = c.project()
-        t = p.table("t", [{"id": "r0", "x": 0}])
-        t["y"] = fg.op(double)(t.x)
-        job = p.run(t.y, follow=True)
+        tbl = f"{p.name}.soak.t"
+        p.replace(tbl, [{"id": "r0", "x": 0}])
+        lane = write_lane(
+            tmp_path,
+            "soak",
+            f'from python("{HERE}") import (double)\n'
+            "type Row {\n  id: str\n  x: int\n}\n"
+            "let t *= Row { y $= double(t.x) }\n",
+        )
+        job = p.run_lane(lane, target="t.y", follow=True)
         start, n, due = time.monotonic(), 1, 0.0
         while (now := time.monotonic() - start) < SECONDS:
             if now >= due:
                 samples.append((now, sample(c, kids, temp)))
                 due += EVERY
-            t.append([{"id": f"r{n}", "x": n}])
+            p.append(tbl, [{"id": f"r{n}", "x": n}])
             n += 1
             time.sleep(max(0.0, start + n / RATE - time.monotonic()))  # the feed's pace
-        done = f"SELECT count(*) AS n FROM t WHERE y IS NOT NULL AND _id = 'r{n - 1}'"
+        done = f"SELECT count(*) AS n FROM {tbl} WHERE y IS NOT NULL AND _id = 'r{n - 1}'"
         wait_until(lambda: p.sql(done).to_pylist()[0]["n"], deadline=60)
         assert job.status == "running", job.status
     finally:
@@ -229,9 +295,15 @@ def test_an_idle_cluster_is_quiet(tmp_path, monkeypatch):
         relay = Counter(c.nodes)
         nodes = join(c, relay.addr)
         p = c.project()
-        t = p.table("t", [{"id": f"k{i}", "x": i} for i in range(100)])
-        t["y"] = fg.op(double)(t.x)
-        assert p.run(t.y).wait(120).status == "succeeded"
+        p.replace(f"{p.name}.idle.t", [{"id": f"k{i}", "x": i} for i in range(100)])
+        lane = write_lane(
+            tmp_path,
+            "idle",
+            f'from python("{HERE}") import (double)\n'
+            "type Row {\n  id: str\n  x: int\n}\n"
+            "let t *= Row { y $= double(t.x) }\n",
+        )
+        assert p.run_lane(lane, target="t.y").wait(120).status == "succeeded"
         roots = [c.procs["server"].pid, *nodes]
         workers = set().union(*map(hyg.children, nodes))
         assert workers, "the job left warm workers on the nodes"
@@ -293,11 +365,16 @@ def test_workers_recycled_many_times_leak_nothing(tmp_path, monkeypatch):
     others = set(hyg.children(os.getpid()))  # a moto server of another test
 
     def job(i: int) -> None:
-        t = p.table(f"t{i}", [{"id": "a", "x": i}])
-        op = fg.op(double, name=f"d{i}")
-        t["y"] = op(t.x)
-        p.worker(f"w{i}", ops=[op], memory="256MB")
-        assert p.run(t.y).wait(60).status == "succeeded", i
+        ns = f"soak{i}"
+        p.replace(f"soak.{ns}.t{i}", [{"id": "a", "x": i}])
+        tlane = (
+            f'from python("{HERE}") import (double as d{i})\n'
+            "type Row {\n  id: str\n  x: int\n}\n"
+            f"let t{i} *= Row {{ y $= d{i}(t{i}.x) }}\n"
+        )
+        trun = f"import ./{ns}.tlane\nworker w{i}(ops = [d{i}], memory = 256MB)\nrun main(t{i}.y)\n"
+        path = write_lane(tmp_path, ns, tlane, trun)
+        assert p.run_lane(path, target="main").wait(60).status == "succeeded", i
 
     def back(to: dict, found: dict):
         def check() -> bool:
@@ -337,9 +414,8 @@ def rows(k: int) -> list[dict]:
 
 
 def catalog_bytes(store: Path) -> int:
-    """The SQLite catalog's pages (the WAL's size swings with checkpoints)."""
-    with closing(sqlite3.connect(f"file:{store / '_catalog/catalog.sqlite'}?mode=ro", uri=True)) as db:
-        return db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
+    """The SQLite catalog's main file bytes (avoids opening WAL/shm with a second libsqlite3)."""
+    return (store / "_catalog/catalog.sqlite").stat().st_size
 
 
 def objects(store: Path) -> int:
@@ -355,14 +431,20 @@ def runs(tmp_path_factory) -> list[dict]:
         home(tmp, mp)
         p = fg.project("runs", store=str(store))
         try:
-            t = p.table("t", rows(0))
-            t["y"] = fg.op(double)(t.x)
-            assert p.run(t.y).wait(300).status == "succeeded"
+            p.replace("runs.inc.t", rows(0))
+            lane = write_lane(
+                tmp,
+                "inc",
+                f'from python("{HERE}") import (double)\n'
+                "type Row {\n  id: str\n  x: int\n}\n"
+                "let t *= Row { y $= double(t.x) }\n",
+            )
+            assert p.run_lane(lane, target="t.y").wait(300).status == "succeeded"
             for k in range(1, RUNS + 1):
                 batch = rows(k)
                 start = time.perf_counter()
-                t.append(batch)
-                assert p.run(t.y).wait(300).status == "succeeded", k
+                p.append("runs.inc.t", batch)
+                assert p.run_lane(lane, target="t.y").wait(300).status == "succeeded", k
                 secs = time.perf_counter() - start
                 out.append({"secs": secs, "rows": (k + 1) * ROWS, "catalog": catalog_bytes(store)})
                 out[-1]["objects"] = objects(store)

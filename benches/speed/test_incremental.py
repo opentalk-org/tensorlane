@@ -18,6 +18,10 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from _kit import RTT, record, wait_until
 from shapes import rss, tree
 
@@ -30,10 +34,19 @@ BIG = int(os.environ.get("FG_INCREMENTAL_ROWS", "1000000"))
 CHAIN = int(os.environ.get("FG_INCREMENTAL_CHAIN_ROWS", "200000"))  # expansion runs ~15k parents/s
 EDITED, LOST = 100_000, 100_000
 BUCKET = 100  # rows of t per `by=` group of the chain's stream
-BATCH = fg.Batch(max_items=8192)
+BATCH_MAX = 8192
 FRESH = itertools.count(time.time_ns() // 1000)  # values no earlier run computed: never a cache hit
 GONE = itertools.count(2)
-CALLS = "SELECT op, count(*) AS n, sum(rows_in) AS r FROM fg.calls WHERE job = ? AND status <> 'cached' "
+CALLS = "SELECT op, count(*) AS n, sum(rows_in) AS r FROM fg.calls WHERE job = $1 AND status <> 'cached' "
+SELF_PY = str(Path(__file__).resolve())
+
+
+def write_lane(directory: Path, name: str, tlane: str, trun: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{name}.tlane").write_text(tlane)
+    trun_path = directory / f"{name}.trun"
+    trun_path.write_text(trun)
+    return trun_path
 
 
 def plus(xs: list[int]) -> list[int]:
@@ -142,11 +155,33 @@ def cluster(tmp_path: Path, monkeypatch, nodes=("node-a", "node-b")):
 # ── edit and rerun over 10k and 1M rows, in a serving process ─────────────────────────────────
 
 EDITS = {
-    "update": lambda t: t.update("k1", x=-next(FRESH)),
-    "delete": lambda t: t.delete(f"k{next(GONE)}"),
-    "append": lambda t: t.append([{"id": f"n{next(FRESH)}", "x": -next(FRESH), "g": -1}]),
-    "none": lambda t: None,
+    "update": lambda p, tbl: p.upsert(tbl, [{"id": "k1", "x": -next(FRESH), "g": 0}]),
+    "delete": lambda p, tbl: p.delete(tbl, ids=[f"k{next(GONE)}"]),
+    "append": lambda p, tbl: p.append(tbl, [{"id": f"n{next(FRESH)}", "x": -next(FRESH), "g": -1}]),
+    "none": lambda p, tbl: None,
 }
+
+SERVE_TLANE = f"""
+from python("{SELF_PY}") import (plus)
+
+type Row {{
+  id: str
+  x: int
+  g: int
+}}
+
+let t *= Row {{
+  y $= plus(t.x)
+}}
+"""
+
+SERVE_TRUN = f"""
+import ./pipe.tlane
+
+tune plus(batch = Batch(max_items = {BATCH_MAX}))
+
+run main(t.y)
+"""
 
 
 def serve(store: str, n: int, phase: str) -> None:
@@ -154,21 +189,21 @@ def serve(store: str, n: int, phase: str) -> None:
     untimed, says `ready`, then per stdin line applies that edit and reruns (printing seconds), or
     answers `calls` with the last job's calls."""
     p = fg.project("inc", store=store)
+    trun = write_lane(Path(os.environ["HOME"]) / "lane", "pipe", SERVE_TLANE, SERVE_TRUN)
+    tbl = "inc.pipe.t"
     if phase == "setup":
-        t = p.table("t", rows(n))
-        t["y"] = fg.op(plus, batch=BATCH)(t.x)
-        ok(p.run(t.y))
+        p.replace(tbl, rows(n))
+        ok(p.run_lane(str(trun), target="main"))
         return
-    t = p.table("t")
-    job = ok(p.run(t.y))
+    job = ok(p.run_lane(str(trun), target="main"))
     print("ready", flush=True)
     for line in sys.stdin:
         if line.strip() == "calls":
             print(json.dumps(calls(p, job.id)), flush=True)
             continue
         start = time.perf_counter()
-        EDITS[line.strip()](t)
-        job = ok(p.run(t.y))
+        EDITS[line.strip()](p, tbl)
+        job = ok(p.run_lane(str(trun), target="main"))
         print(json.dumps(time.perf_counter() - start), flush=True)
 
 
@@ -258,16 +293,47 @@ def test_unchanged_rerun_over_1m_is_flat(s3):
 # ── in this process ───────────────────────────────────────────────────────────────────────────
 
 
-def chain(p, n: int) -> tuple:
+CHAIN_TLANE = f"""
+from python("{SELF_PY}") import (plus, kids, running)
+
+type Row {{
+  id: str
+  x: int
+  g: int
+}}
+
+let t *= Row {{
+  y $= plus(t.x)
+}}
+
+let e $= {{
+  from[key = "id"] kids(t.id, t.y, t.g)
+}}
+
+let st $= {{
+  from[key = "id"] running(stream(e, by = "g"))
+}}
+
+let w $= sql`SELECT _id, p, s * 2 AS z FROM ${{st}}`
+let j $= sql`SELECT w._id, w.z, t.x FROM ${{w}} w JOIN ${{t}} t ON t._id = w.p`
+"""
+
+CHAIN_TRUN = f"""
+import ./chain.tlane
+
+tune plus(batch = Batch(max_items = {BATCH_MAX}))
+
+run main(t.y, e, st, w, j)
+"""
+
+
+def chain(p, n: int, lane_dir: Path) -> tuple[str, Path]:
     """row op → 1→N expansion → `by=` stream → row view → join with `t`, run once."""
-    t = p.table("t", rows(n))
-    t["y"] = fg.op(plus, batch=BATCH)(t.x)
-    e = p.table("e", fg.op(kids)(t.id, t.y, t.g))
-    st = p.table("st", fg.op(running, by="g")(e))
-    w = p.view("w", "SELECT _id, p, s * 2 AS z FROM st")
-    j = p.view("j", "SELECT w._id, w.z, t.x FROM w JOIN t ON t._id = w.p")
-    ok(p.run(t.y, e, st, w, j))
-    return t, (t.y, e, st, w, j)
+    trun = write_lane(lane_dir, "chain", CHAIN_TLANE, CHAIN_TRUN)
+    tbl = f"{p.name}.chain.t"
+    p.replace(tbl, rows(n))
+    ok(p.run_lane(str(trun), target="main"))
+    return tbl, trun
 
 
 def test_one_changed_row_through_a_chain_is_flat(tmp_path, monkeypatch):
@@ -276,12 +342,13 @@ def test_one_changed_row_through_a_chain_is_flat(tmp_path, monkeypatch):
     secs = {}
     for n in (SMALL, CHAIN):
         p = local(tmp_path, monkeypatch, f"chain{n}")
-        t, targets = chain(p, n)
+        tbl, trun = chain(p, n, tmp_path / f"lane-chain{n}")
         best = float("inf")
         for i in range(REPEAT):
+            idx = n // 2 + i
             start = time.perf_counter()
-            t.update(f"k{n // 2 + i}", x=-next(FRESH))
-            job = ok(p.run(*targets))
+            p.upsert(tbl, [{"id": f"k{idx}", "x": -next(FRESH), "g": idx // BUCKET}])
+            job = ok(p.run_lane(str(trun), target="main"))
             best = min(best, time.perf_counter() - start)
             got = {op: c for op, c in calls(p, job.id).items() if op is not None}
             assert set(got) == {"plus", "kids", "running"}, f"{n} rows: calls {got}"
@@ -294,18 +361,43 @@ def test_one_changed_row_through_a_chain_is_flat(tmp_path, monkeypatch):
 
 def test_an_edited_op_reruns_only_itself_and_what_it_changed(tmp_path, monkeypatch):
     p = local(tmp_path, monkeypatch)
-    t = p.table("t", rows(EDITED))
-    t["a"] = fg.op(first, batch=BATCH)(t.x)
+    tbl = f"{p.name}.edited.t"
+    p.replace(tbl, rows(EDITED))
+    trun_src = f"""
+import ./edited.tlane
 
-    def edit(fn) -> dict:
-        t["b"] = fg.op(fn, name="mid", batch=BATCH)(t.a)
-        t["c"] = fg.op(last, batch=BATCH)(t.b)
-        return calls(p, ok(p.run(t)).id)
+tune [first, mid, last](batch = Batch(max_items = {BATCH_MAX}))
 
-    edit(mid)
-    same = edit(mid_same)
+run main(t)
+"""
+
+    def edit(fn_name: str) -> dict:
+        tlane_src = f"""
+from python("{SELF_PY}") import (
+  first,
+  {fn_name} as mid,
+  last,
+)
+
+type Row {{
+  id: str
+  x: int
+  g: int
+}}
+
+let t *= Row {{
+  a $= first(t.x)
+  b $= mid(t.a)
+  c $= last(t.b)
+}}
+"""
+        trun = write_lane(tmp_path / "lane-edited", "edited", tlane_src, trun_src)
+        return calls(p, ok(p.run_lane(str(trun), target="main")).id)
+
+    edit("mid")
+    same = edit("mid_same")
     assert set(same) == {"mid"} and same["mid"][1] == EDITED, f"output unchanged: only mid reruns: {same}"
-    new = edit(mid_new)
+    new = edit("mid_new")
     assert set(new) == {"mid", "last"}, f"output changed: mid and its reader rerun, not first: {new}"
     assert new["mid"][1] == new["last"][1] == EDITED, f"every row of mid and last reruns: {new}"
     rerun = same["mid"][1] + new["mid"][1] + new["last"][1]
@@ -318,13 +410,37 @@ def test_a_lost_node_redoes_only_its_unfinished_calls(tmp_path, monkeypatch):
     c = cluster(tmp_path, monkeypatch)
     try:
         p, logs = c.project(), (tmp_path / "clean.log", tmp_path / "lossy.log")
-        clean, lossy = p.table("clean", rows(LOST)), p.table("lossy", rows(LOST, LOST))
-        clean["y"] = fg.op(tagged)(clean.x, str(logs[0]))
-        lossy["y"] = fg.op(tagged)(lossy.x, str(logs[1]))
+        tlane_src = f"""
+from python("{SELF_PY}") import (tagged)
+
+type Row {{
+  id: str
+  x: int
+  g: int
+}}
+
+let clean *= Row {{
+  y $= tagged(clean.x, "{logs[0]}")
+}}
+
+let lossy *= Row {{
+  y $= tagged(lossy.x, "{logs[1]}")
+}}
+"""
+        trun_src = """
+import ./lost.tlane
+
+run clean_run(clean.y)
+run lossy_run(lossy.y)
+"""
+        trun = write_lane(tmp_path / "lane-lost", "lost", tlane_src, trun_src)
+        clean_tbl, lossy_tbl = f"{p.name}.lost.clean", f"{p.name}.lost.lossy"
+        p.replace(clean_tbl, rows(LOST))
+        p.replace(lossy_tbl, rows(LOST, LOST))
         start = time.perf_counter()
-        ok(p.run(clean.y))
+        ok(p.run_lane(str(trun), target="clean_run"))
         took, start = time.perf_counter() - start, time.perf_counter()
-        job = p.run(lossy.y)
+        job = p.run_lane(str(trun), target="lossy_run")
         wait_until(lambda: logs[1].exists() and logs[1].stat().st_size > 4 * LOST, deadline=60)  # ~30%
         kill(c.procs["node-b"].pid)
         c.procs["node-b"].wait(10)
@@ -332,7 +448,7 @@ def test_a_lost_node_redoes_only_its_unfinished_calls(tmp_path, monkeypatch):
         lost_took = time.perf_counter() - start
         hosts = Counter(line.split()[0] for line in logs[1].read_text().splitlines())
         assert set(hosts) <= {"node-a", "node-b"} and hosts["node-b"], f"calls by host: {hosts}"
-        q = "SELECT count(*) AS n FROM lossy WHERE y = 'node-b'"
+        q = f"SELECT count(*) AS n FROM {lossy_tbl} WHERE y = 'node-b'"
         in_flight = hosts["node-b"] - p.sql(q).to_pylist()[0]["n"]
         total = sum(hosts.values())
         assert total <= LOST + in_flight, f"{total} calls for {LOST} rows, {in_flight} lost in flight"

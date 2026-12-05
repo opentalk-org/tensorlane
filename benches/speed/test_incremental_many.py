@@ -13,12 +13,17 @@ import time
 from pathlib import Path
 
 import pytest
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from _kit import MiB, record, timed, wait_until
-from test_incremental import BATCH, Peak, cluster, kill, local, ok, plus, rows
+from test_incremental import BATCH_MAX, SELF_PY, Peak, cluster, kill, local, ok, rows, write_lane
 
 import fieldgraph as fg
 
 pytestmark = pytest.mark.speed
+MANY_PY = str(Path(__file__).resolve())
 APPENDS = int(os.environ.get("FG_INCREMENTAL_APPENDS", "5000"))  # of 10k: one edit takes ~10 ms
 VERSIONS = int(os.environ.get("FG_INCREMENTAL_VERSIONS", "5000"))  # of 100k, against 100
 OPS, PER_JOB, WIDE, CELL, CELLS = 1000, 1000, 1000, 100 * MiB, 20
@@ -39,12 +44,12 @@ def size(b: bytes) -> int:
 def test_many_small_appends_stay_fast(tmp_path, monkeypatch):
     monkeypatch.setenv("FG_COMMIT_INTERVAL_MS", "200")
     p = local(tmp_path, monkeypatch)
-    many, latency = p.table("many"), []
+    latency = []
     for i in range(APPENDS):
         start = time.perf_counter()
-        many.append([{"id": f"k{i}", "x": i}])
+        p.append("many", [{"id": f"k{i}", "x": i}])
         latency.append(time.perf_counter() - start)
-    p.table("one").append(list(rows(APPENDS)))
+    p.append("one", list(rows(APPENDS)))
     q = "SELECT status FROM fg.jobs WHERE name = 'compact many'"
 
     def compacted() -> bool:
@@ -62,20 +67,45 @@ def test_many_small_appends_stay_fast(tmp_path, monkeypatch):
         assert apart <= 2 * one, f"{kind}: {apart:.3f} s after {APPENDS} appends vs {one:.3f} s"
 
 
-def concurrent(c, p, k: int, base: int) -> tuple[float, int, list[float]]:
+def plus_lane(directory: Path, ns: str) -> Path:
+    tlane = f"""
+from python("{SELF_PY}") import (plus)
+
+type Row {{
+  id: str
+  x: int
+  g: int
+}}
+
+let t *= Row {{
+  y $= plus(t.x)
+}}
+"""
+    trun = f"""
+import ./{ns}.tlane
+
+tune plus(batch = Batch(max_items = {BATCH_MAX}))
+
+run main(t.y)
+"""
+    return write_lane(directory, ns, tlane, trun)
+
+
+def concurrent(c, p, k: int, base: int, lane_dir: Path) -> tuple[float, int, list[float]]:
     """`k` jobs over `k` new tables submitted at once: seconds, peak coordinator RSS, durations."""
-    tables = []
+    truns = []
     for j in range(k):
-        t = p.table(f"j{base + j}", rows(PER_JOB, (base + j) * PER_JOB))
-        t["y"] = fg.op(plus, batch=BATCH)(t.x)
-        tables.append(t)
+        ns = f"j{base + j}"
+        p.replace(f"{p.name}.{ns}.t", rows(PER_JOB, (base + j) * PER_JOB))
+        truns.append(plus_lane(lane_dir, ns))
     peak, start = Peak(c.procs["server"].pid), time.perf_counter()
-    jobs = [p.run(t.y, name=f"many{base}") for t in tables]
+    jobs = [p.run_lane(str(trun), target="main", tag=f"many{base}") for trun in truns]
     for job in jobs:
         ok(job)
     secs, most = time.perf_counter() - start, peak.stop()
-    q = "SELECT submitted, finished FROM fg.jobs WHERE name = ?"
-    took = [(r["finished"] - r["submitted"]).total_seconds() for r in p.sql(q, [f"many{base}"]).to_pylist()]
+    ids = ", ".join(f"'{job.id}'" for job in jobs)
+    q = f"SELECT submitted, finished FROM fg.jobs WHERE id IN ({ids})"
+    took = [(r["finished"] - r["submitted"]).total_seconds() for r in p.sql(q).to_pylist()]
     assert len(took) == k, f"{len(took)} of {k} jobs in fg.jobs"
     return secs, most, took
 
@@ -84,12 +114,13 @@ def test_many_concurrent_jobs(tmp_path, monkeypatch):
     c = cluster(tmp_path, monkeypatch)
     try:
         p = c.project()
-        _, ten, _ = concurrent(c, p, 10, 0)  # also starts the workers
-        secs, hundred, took = concurrent(c, p, 100, 1000)
-        one = p.table("all", rows(100 * PER_JOB, 10_000 * PER_JOB))
-        one["y"] = fg.op(plus, batch=BATCH)(one.x)
+        lane_dir = tmp_path / "lanes"
+        _, ten, _ = concurrent(c, p, 10, 0, lane_dir)  # also starts the workers
+        secs, hundred, took = concurrent(c, p, 100, 1000, lane_dir)
+        p.replace(f"{p.name}.all.t", rows(100 * PER_JOB, 10_000 * PER_JOB))
+        all_trun = plus_lane(lane_dir, "all")
         start = time.perf_counter()
-        ok(p.run(one.y))
+        ok(p.run_lane(str(all_trun), target="main"))
         alone = time.perf_counter() - start
         pct = record("100 jobs: throughput vs one job", alone, secs, unit="s", rows=100 * PER_JOB)
         record("100 jobs: coordinator peak RSS 10 / 100 jobs", ten, hundred, unit="B")
@@ -104,19 +135,51 @@ def test_many_concurrent_jobs(tmp_path, monkeypatch):
 def test_a_graph_of_1000_ops_plans_fast(tmp_path, monkeypatch):
     """First lease: the job's first call start (fg.calls.started), from the definition's start."""
     p = local(tmp_path, monkeypatch)
-    warm = p.table("warm", rows(10))
-    warm["y"] = fg.op(step, name="warm")(warm.x)
-    ok(p.run(warm.y))  # the workers are up
+    warm_tlane = f"""
+from python("{MANY_PY}") import (step as warm)
+
+type Row {{
+  id: str
+  x: int
+  g: int
+}}
+
+let warm *= Row {{
+  y $= warm(warm.x)
+}}
+"""
+    warm_trun = write_lane(
+        tmp_path / "lane-warm", "warm", warm_tlane, "import ./warm.tlane\nrun main(warm.y)\n"
+    )
+    p.replace(f"{p.name}.warm.warm", rows(10))
+    ok(p.run_lane(str(warm_trun), target="main"))  # the workers are up
     began, start = time.time(), time.perf_counter()
-    t = p.table("t", rows(10, 100))
-    t["c0"] = fg.op(step, name="s0")(t.x)
-    for i in range(1, OPS):  # a binary tree: chains of depth 10 that fan out by 2
-        t[f"c{i}"] = fg.op(step, name=f"s{i}")(t[f"c{(i - 1) // 2}"])
-    job = ok(p.run(t))
+    p.replace(f"{p.name}.ops1000.t", rows(10, 100))
+    imports = ",\n  ".join(f"step as s{i}" for i in range(OPS))
+    cols = ["  c0 $= s0(t.x)"] + [f"  c{i} $= s{i}(t.c{(i - 1) // 2})" for i in range(1, OPS)]
+    ops_tlane = f"""
+from python("{MANY_PY}") import (
+  {imports},
+)
+
+type Row {{
+  id: str
+  x: int
+  g: int
+}}
+
+let t *= Row {{
+{chr(10).join(cols)}
+}}
+"""
+    ops_trun = write_lane(
+        tmp_path / "lane-ops", "ops1000", ops_tlane, "import ./ops1000.tlane\nrun main(t)\n"
+    )
+    job = ok(p.run_lane(str(ops_trun), target="main"))
     defined = time.perf_counter() - start
-    q = "SELECT min(started) AS s FROM fg.calls WHERE job = ?"
+    q = "SELECT min(started) AS s FROM fg.calls WHERE job = $1"
     first = p.sql(q, [job.id]).to_pylist()[0]["s"].timestamp() - began
-    again = timed(lambda: ok(p.run(t)), repeat=3)
+    again = timed(lambda: ok(p.run_lane(str(ops_trun), target="main")), repeat=3)
     record("1000 ops: definition to first lease", 1.0, first, unit="s", whole_run=defined)
     record("1000 ops: unchanged rerun", 1.0, again, unit="s")
     assert first <= 1.0, f"{first:.2f} s from definition to the first call"
@@ -124,10 +187,10 @@ def test_a_graph_of_1000_ops_plans_fast(tmp_path, monkeypatch):
 
 
 def history(p, name: str, versions: int) -> list[float]:
-    t = p.table(name, list(rows(10)))
+    p.replace(name, list(rows(10)))
     for v in range(versions - 1):
-        t.update("k1", x=v)
-    q = "SELECT min(version) AS lo, max(version) AS hi FROM fg.versions WHERE table_name = ?"
+        p.upsert(name, [{"id": "k1", "x": v, "g": 0}])
+    q = "SELECT min(version) AS lo, max(version) AS hi FROM fg.versions WHERE table_name = $1"
     span = p.sql(q, [name]).to_pylist()[0]
     reads = [f"SELECT * FROM {name} FOR VERSION AS OF {span['lo']}"]
     reads.append(f"SELECT * FROM {name} FOR VERSION AS OF {span['hi']}")
@@ -149,23 +212,48 @@ def test_long_history_time_travel_is_flat(tmp_path, monkeypatch):
 
 def child(kind: str, store: str, phase: str) -> None:
     p = fg.project("wide", store=store)
+    tbl = f"wide.{kind}.t"
     if phase == "inputs" and kind == "wide":
-        t = p.table("t")
         names = [f"c{j}" for j in range(WIDE)]
         for lo in range(0, 10_000, 1000):
-            t.append([{"id": i, **dict.fromkeys(names, i % 251)} for i in range(lo, lo + 1000)])
+            p.append(tbl, [{"id": str(i), **dict.fromkeys(names, i % 251)} for i in range(lo, lo + 1000)])
     elif phase == "inputs":
-        t = p.table("t")
         for i in range(CELLS):
-            t.append([{"id": i, "b": bytes([i]) * CELL}])
+            p.append(tbl, [{"id": str(i), "b": bytes([i]) * CELL}])
     else:
-        t = p.table("t")
         if kind == "wide":
-            t["y"] = fg.op(total)([t[f"c{j}"] for j in range(WIDE)])
+            fields = "\n".join(f"  c{j}: int" for j in range(WIDE))
+            args = ", ".join(f"t.c{j}" for j in range(WIDE))
+            tlane = f"""
+from python("{MANY_PY}") import (total)
+
+type Wide {{
+  id: str
+{fields}
+}}
+
+let t *= Wide {{
+  y $= total([{args}])
+}}
+"""
         else:
-            t["y"] = fg.op(size)(t.b)
+            tlane = f"""
+from python("{MANY_PY}") import (size)
+
+type Cell {{
+  id: str
+  b: bytes
+}}
+
+let t *= Cell {{
+  y $= size(t.b)
+}}
+"""
+        trun = write_lane(
+            Path(os.environ["HOME"]) / f"lane-{kind}", kind, tlane, f"import ./{kind}.tlane\nrun main(t.y)\n"
+        )
         start = time.perf_counter()
-        ok(p.run(t.y))
+        ok(p.run_lane(str(trun), target="main"))
         print(json.dumps(time.perf_counter() - start))
 
 

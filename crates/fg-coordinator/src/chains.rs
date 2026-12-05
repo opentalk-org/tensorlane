@@ -304,7 +304,20 @@ impl Shared {
         {
             return Err(Error::Invalid(format!("actor {name} is driven by another handle")).into());
         }
-        let mut graph = GraphSpec::decode(ir)?;
+        let mut graph = if ir.is_empty() {
+            let mut found = None;
+            for raw in self.catalog.recent_job_irs().await? {
+                if let Ok(g) = GraphSpec::decode(raw.as_bytes())
+                    && g.nodes.contains_key(&Name::Actor(name.to_owned()))
+                {
+                    found = Some(g);
+                    break;
+                }
+            }
+            found.ok_or_else(|| Error::NotFound(format!("actor {name}: no submitted job defines it")))?
+        } else {
+            GraphSpec::decode(ir)?
+        };
         if !graph.nodes.contains_key(&Name::Actor(name.to_owned())) {
             return Err(Error::Invalid(format!("actor {name}: the IR holds no actor of that name")).into());
         }

@@ -27,14 +27,10 @@ from waits import (
     first_row,
     fresh,
     heavy,
-    held,
-    inc,
     leased,
     owned,
-    pkg_version,
     rows,
     slow_module,
-    spin,
     stat,
     wheel,
     when,
@@ -140,9 +136,15 @@ def test_first_row_warm(s3, monkeypatch, tmp_path):  # noqa: F811
     import pyarrow as pa
 
     p, name = s3_project(s3, monkeypatch, tmp_path, "warm"), slow_module(tmp_path)
-    t = p.table("t", rows(100))
-    t["y"] = fg.op(heavy)(t.x, str(tmp_path), name)
-    assert p.run(t.y).wait(60).status == "succeeded"  # warms the workers and their import
+    waits_py = json.dumps(str(HERE / "waits.py"))
+    lane = tmp_path / "warm.tlane"
+    lane.write_text(
+        f"from python({waits_py}) import (heavy)\n"
+        "type Row { id: str\n x: int }\n"
+        f"let t *= Row {{\n    y $= heavy(t.x, {json.dumps(str(tmp_path))}, {json.dumps(name)})\n}}\n"
+    )
+    p.replace("warm.warm.t", rows(100))
+    assert p.run_lane(str(lane)).wait(60).status == "succeeded"  # warms the workers and their import
     heavy(0, str(tmp_path), name)
     one = pa.table({"id": ["k0"], "y": [1]})
     write = timed(lambda: lance.write_dataset(one, str(tmp_path / "plain" / uuid.uuid4().hex)))
@@ -154,10 +156,10 @@ def test_first_row_warm(s3, monkeypatch, tmp_path):  # noqa: F811
                 best = float("inf")
                 for _ in range(2):
                     s3.delay, before = 0.0, base
-                    t.append(rows(100, base))
+                    p.append("warm.warm.t", rows(100, base))
                     s3.delay, base, start = delay, base + 100, time.perf_counter()
-                    job = p.run(t.y)
-                    best = min(best, first_row(p, before, start))
+                    job = p.run_lane(str(lane))
+                    best = min(best, first_row(p, before, start, "warm.warm.t"))
                     assert job.wait(60).status == "succeeded"
             floor = plain + rtt * 2 * delay
             results[link] = record(check, floor, best, unit="s, floor / measured", rtts=rtt, plain=plain)
@@ -167,22 +169,28 @@ def test_first_row_warm(s3, monkeypatch, tmp_path):  # noqa: F811
 
 
 def test_one_row_job_end_to_end(s3, monkeypatch, tmp_path):  # noqa: F811
-    """Warm workers, a new one-row table: `p.run` to `wait()` ≤ the RTTs of `run.cold.local` and
+    """Warm workers, a new one-row table: `p.run_lane` to `wait()` ≤ the RTTs of `run.cold.local` and
     `job.wait.local` × the link RTT + 50 ms."""
-    p, op, n = s3_project(s3, monkeypatch, tmp_path, "one"), fg.op(inc), iter(range(10**6))
+    p, n = s3_project(s3, monkeypatch, tmp_path, "one"), iter(range(10**6))
+    waits_py = json.dumps(str(HERE / "waits.py"))
+    lane = tmp_path / "w.tlane"
+    lane.write_text(
+        f"from python({waits_py}) import (inc)\n"
+        "type Row { id: str\n x: int }\n"
+        "let t *= Row {\n    y $= inc(t.x)\n}\n"
+    )
     state, results = {}, {}
-    w = p.table("w", rows(1))
-    w["y"] = op(w.x)
-    assert p.run(w.y).wait(60).status == "succeeded"  # warm workers
+    p.replace("one.w.t", rows(1))
+    assert p.run_lane(str(lane)).wait(60).status == "succeeded"  # warm workers
     rtt = targets("run.cold.local")[0] + targets("job.wait.local")[0]
 
     def setup():  # the table is made at 0 ms, outside the timing
-        s3.delay, state["t"] = 0.0, p.table(f"o{next(n)}", rows(1))
-        state["t"]["y"] = op(state["t"].x)
+        s3.delay = 0.0
+        p.replace("one.w.t", rows(1, next(n) + 1000))
         s3.delay = state["delay"]
 
     def run():
-        assert p.run(state["t"].y).wait(60).status == "succeeded"
+        assert p.run_lane(str(lane)).wait(60).status == "succeeded"
 
     try:
         for link, delay in (("0 ms", 0.0), ("150 ms", RTT / 2)):
@@ -204,9 +212,20 @@ def test_cancel_stops_every_worker_quickly(home, tmp_path, monkeypatch):
     check, gate, last, pids = "latency cancel stops every worker", tmp_path / "gate", {}, []
     gate.mkdir()
     p = fg.project("cancel", store=str(home / "store"))
-    t, op = p.table("t", rows(20_000)), fg.op(spin)
-    p.worker("w", ops=[op], count=8, cpu=0.5, memory="1GB")  # 8 fit a 16 GB node
-    job = p.run(p.table("o", op(t.x, str(gate))))
+    waits_py = json.dumps(str(HERE / "waits.py"))
+    lane = tmp_path / "cancel.tlane"
+    lane.write_text(
+        f"from python({waits_py}) import (spin)\n"
+        "type Row { id: str\n x: int }\n"
+        "let t *= Row\n"
+        f"let o $= {{\n    from spin(t.x, {json.dumps(str(gate))})\n}}\n"
+    )
+    trun = tmp_path / "cancel.trun"
+    trun.write_text(
+        "import ./cancel.tlane\nworker w(ops = [spin], count = 8, cpu = 0.5, memory = 1GB)\nrun main(o)\n"
+    )
+    p.replace("cancel.cancel.t", rows(20_000))
+    job = p.run_lane(str(trun), target="main")
 
     def idle() -> bool:
         now = {pid: stat(pid) for pid in pids}
@@ -218,16 +237,16 @@ def test_cancel_stops_every_worker_quickly(home, tmp_path, monkeypatch):
         pids += [int(f.name) for f in gate.iterdir()]
         job.cancel()
         returned, start = time.time(), time.perf_counter()
-        n = count(p, "SELECT count(*) AS n FROM o")
+        n = count(p, "SELECT count(*) AS n FROM cancel.cancel.o")
         stopped = when(idle, deadline=30) - start
         status, ended = job.wait(30).status, time.perf_counter() - start
     secs = max(stopped, ended)
     pct = record(check, 1.0, secs, unit="s, 1 s bound / measured", stopped=stopped, ended=ended)
-    newest = count(p, "SELECT max(committed) AS n FROM fg.versions WHERE table_name = 'o'")
+    newest = count(p, "SELECT max(committed) AS n FROM fg.versions WHERE table_name = 'cancel.cancel.o'")
     assert status == "cancelled", status
     assert pct >= 100, f"workers stopped after {stopped:.3f} s, the job ended after {ended:.3f} s"
     assert newest is None or newest.timestamp() <= returned, "a version committed after cancel returned"
-    assert count(p, "SELECT count(*) AS n FROM o") == n, "rows committed after cancel returned"
+    assert count(p, "SELECT count(*) AS n FROM cancel.cancel.o") == n, "rows committed after cancel returned"
 
 
 @pytest.mark.parametrize("mode", ["embed", "cluster"])
@@ -267,14 +286,28 @@ def test_ctrl_c_in_the_client_leaves_a_clean_job(mode, home, tmp_path, monkeypat
         _ = c and c.close()
 
 
-def test_definition_errors_fail_before_any_worker(home):
+def test_definition_errors_fail_before_any_worker(home, tmp_path):
     """Each error raises within 100 ms on every one of 3 tries, and no worker starts."""
     p, results = fg.project("defs", store=str(home / "store")), {}
-    t, s = p.table("t", rows(10)), p.table("s", [{"id": f"k{i}", "x": str(i)} for i in range(10)])
+    waits_py = json.dumps(str(HERE / "waits.py"))
+    bad_col = tmp_path / "bad_col.tlane"
+    bad_col.write_text(
+        f"from python({waits_py}) import (inc)\n"
+        "type Row { id: str\n x: int }\n"
+        "let t *= Row {\n    y $= inc(t.xx)\n}\n"
+    )
+    bad_type = tmp_path / "bad_type.tlane"
+    bad_type.write_text(
+        f"from python({waits_py}) import (inc)\n"
+        "type Row { id: str\n x: str }\n"
+        "let s *= Row {\n    y $= inc(s.x)\n}\n"
+    )
+    missing_tbl = tmp_path / "missing_tbl.tlane"
+    missing_tbl.write_text("let v $= sql`SELECT _id, x FROM nope`\n")
     cases = {  # case: (define and run, a name the error must give)
-        "misspelled column": (lambda: p.run(fg.op(inc)(t.xx)), "xx"),
-        "type conflict": (lambda: (p.table("u", t), p.table("u", s)), None),
-        "missing table": (lambda: p.run(p.view("v", "SELECT _id, x FROM nope")), "nope"),
+        "misspelled column": (lambda: p.run_lane(str(bad_col)), "xx"),
+        "type conflict": (lambda: p.run_lane(str(bad_type)), None),
+        "missing table": (lambda: p.run_lane(str(missing_tbl)), "nope"),
     }
     for case, (define, named) in cases.items():
         with checked(check := f"latency definition error, {case}"):
@@ -304,13 +337,26 @@ def test_first_run_of_a_new_environment(home, tmp_path, monkeypatch):
         env_ = {**os.environ, "UV_CACHE_DIR": str(tmp_path / cache)}
         subprocess.run(["uv", *args], check=True, capture_output=True, env=env_, timeout=60)
 
+    waits_py = json.dumps(str(HERE / "waits.py"))
+
     def first_run(p, op: str) -> float:
-        t = p.table("t", rows(1))
-        t[op] = fg.op(pkg_version, name=op)(t.x)
-        p.worker(f"w{op}", ops=[op], env=str(env))
+        stem = f"{p.name}_{op}"
+        lane = tmp_path / f"{stem}.tlane"
+        lane.write_text(
+            f"from python({waits_py}) import (pkg_version as {op})\n"
+            "type Row { id: str\n x: int }\n"
+            f"let t *= Row {{\n    {op} $= {op}(t.x)\n}}\n"
+        )
+        trun = tmp_path / f"{stem}.trun"
+        trun.write_text(
+            f"import ./{stem}.tlane\n"
+            f"worker w{op}(ops = [{op}], env = {json.dumps(str(env))})\n"
+            f"run main(t.{op})\n"
+        )
+        p.replace(f"{p.name}.{stem}.t", rows(1))
         start = time.perf_counter()
-        assert p.run(t[op]).wait(120).status == "succeeded"
-        assert p.get(t[op]) == ["1.0"]
+        assert p.run_lane(str(trun), target="main").wait(120).status == "succeeded"
+        assert p.get(f"{p.name}.{stem}.t.{op}") == ["1.0"]
         return time.perf_counter() - start
 
     uv("cache-lock", "lock", "--project", str(env))
@@ -343,9 +389,15 @@ def test_a_joining_node_takes_its_first_lease_quickly(home, tmp_path, monkeypatc
             rtt = timed(lambda: socket.create_connection((host, int(port))).close(), repeat=5)
             interval = int(c.env("server")["FG_COMMIT_INTERVAL_MS"]) / 1000
             p = c.project()
-            t = p.table("t", rows(4))
-            t["y"] = fg.op(held)(t.x, str(gate))
-            job = p.run(t.y)
+            waits_py = json.dumps(str(HERE / "waits.py"))
+            lane = tmp_path / "join.tlane"
+            lane.write_text(
+                f"from python({waits_py}) import (held)\n"
+                "type Row { id: str\n x: int }\n"
+                f"let t *= Row {{\n    y $= held(t.x, {json.dumps(str(gate))})\n}}\n"
+            )
+            p.replace(f"{p.name}.join.t", rows(4))
+            job = p.run_lane(str(lane))
 
             def poll(key: str) -> bool:
                 for r in p.sql("SELECT alive, leases FROM fg.nodes").to_pylist():

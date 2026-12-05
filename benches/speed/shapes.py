@@ -123,54 +123,123 @@ def rows(n: int) -> list[dict]:
     return [{"id": f"k{i}", "x": X if B else i, "k": f"g{i % 8}"} for i in range(n)]
 
 
+SHAPES_PY = str(Path(__file__).resolve())
+
+
+def _write_lane(tmp: Path, name: str, tlane: str, trun: str | None = None) -> str:
+    """Writes `<name>.tlane` (and optional `<name>.trun`) under `tmp`; returns the entry path."""
+    tpath = tmp / f"{name}.tlane"
+    tpath.write_text(tlane)
+    if trun is None:
+        return str(tpath)
+    rpath = tmp / f"{name}.trun"
+    rpath.write_text(trun)
+    return str(rpath)
+
+
 def define(shape: str, p, n: int, tmp: Path):
     """Defines `shape` over the stored inputs `t` (`n` rows) and `s` (untimed); returns the action."""
-    import fieldgraph as fg
+    x_ty = "bytes" if B else "int"
+    row_ty = f"type Row {{\n  id: str\n  x: {x_ty}\n  k: str\n}}\n"
+    small_ty = "type Small {\n  id: str\n  x: int\n}\n"
+    imp = lambda *names: f'from python("{SHAPES_PY}") import ({", ".join(names)})\n'
+    run_lane = lambda path, target=None: lambda: p.run_lane(path, target=target).wait(60)
 
-    t, s = p.table("t"), p.table("s")
-    run = lambda *targets: lambda: p.run(*targets).wait()
     if shape == "actor":
-        a = p.actor("acc", fg.op(Acc))
-        a.add(0).result()  # calls/s of a running session
-        return lambda: [c.result() for c in list(map(a.add, [1] * n))]
+        path = _write_lane(tmp, "shape", imp("Acc") + "actor acc = Acc()\n")
+        assert p.run_lane(path).wait(60).status == "succeeded"
+        a = p.actor("acc")
+        a.add(0).result(30)  # calls/s of a running session
+        return lambda: [c.result(30) for c in list(map(a.add, [1] * n))]
     if shape == "follow":
-        t["y"] = fg.op(one)(t.x)
-        p.run(t.y).wait()
-        job = p.run(t.y, follow=True)
-        done = lambda: sum(r["done"] for r in job.progress().to_pylist())
-        return lambda: (t.append(rows(2 * n)[n:]), wait(lambda: done() >= 2 * n), job.cancel())
+        path = _write_lane(tmp, "shape", imp("one") + row_ty + "let t *= Row { y $= one(t.x) }\n")
+        assert p.run_lane(path, target="t.y").wait(60).status == "succeeded"
+        job = p.run_lane(path, target="t.y", follow=True)
+        done = lambda: sum(r["done"] + r["cached"] for r in job.progress().to_pylist())
+        return lambda: (
+            p.append("matrix.shape.t", rows(2 * n)[n:]),
+            wait(lambda: done() >= 2 * n),
+            job.cancel(),
+        )
     if shape == "loop":
-        p.table("policy", fg.op(learner)(p.table("samples"), n))
-        return run(p.table("samples", fg.op(explorer)(p.table("policy"))))
+        tlane = (
+            imp("learner", "explorer")
+            + "let lp = loop {\n"
+            + f"  let policy $= {{ from learner(stream(samples), {n}) }}\n"
+            + "  let samples $= { from explorer(stream(policy)) }\n"
+            + "}\n"
+        )
+        return run_lane(_write_lane(tmp, "shape", tlane), target="samples")
     if shape == "ranks":
-        op = fg.op(ranked)
-        p.worker("ranks", ops=[op], count=2)
-        return run(p.table("ro", op(t.x)))
+        tlane = imp("ranked") + row_ty + "let t *= Row\nlet ro $= { from ranked(stream(t.x)) }\n"
+        trun = "import ./shape.tlane\nworker ranks(ops = [ranked], count = 2)\nrun main(ro)\n"
+        return run_lane(_write_lane(tmp, "shape", tlane, trun), target="main")
     if shape == "blobs":
         files = [tmp / f"blob{i}" for i in range(n)]
         [f.write_bytes(bytes([i % 256]) * 4096) for i, f in enumerate(files)]
-        b = p.table("b", [{"id": str(i), "f": f} for i, f in enumerate(files)])
-        b["head"] = fg.op(head)(b.f)
-        return run(b.head)
-    targets = {
-        "row": lambda: t.__setitem__("y", fg.op(same if B else one)(t.x)) or t,
-        "expand": lambda: p.table("o", fg.op(kids)(t.x)),
-        "reduce": lambda: fg.op(total)(t),
-        "stream": lambda: p.table("o", fg.op(pairs)(t)),
-        "row_stream": lambda: t.__setitem__("z", fg.op(below)(t.x, s)) or t,
-        "expand_stream": lambda: p.table("e", fg.op(matches)(t.x, s)),
-        "value": lambda: fg.op(const)(n),
-        "source": lambda: p.table("src", fg.op(count_to)(n)),
-        "set_view": lambda: p.view("g", "SELECT k AS _id, count(*) AS n FROM t GROUP BY k"),
-        "row_view": lambda: p.view("w", "SELECT _id, x * 2 AS z FROM t"),
-        "live_join": lambda: p.view("j", "SELECT t._id, t.x, s.x AS sx FROM t JOIN s ON s._id = t.k"),
-        "by": lambda: p.table("byo", fg.op(running, by="k")(t)),
-        "chain": lambda: p.table(
-            "cc", fg.op(relay)(p.table("cb", fg.op(relay)(p.table("ca", fg.op(relay)(t)))))
+        p.replace("matrix.shape.b", [{"id": str(i), "f": f} for i, f in enumerate(files)])
+        tlane = (
+            imp("head") + "type BlobRow {\n  id: str\n  f: any\n}\nlet b *= BlobRow { head $= head(b.f) }\n"
+        )
+        return run_lane(_write_lane(tmp, "shape", tlane), target="b.head")
+    if shape == "batch":
+        tlane = imp("halves") + row_ty + "let t *= Row { b $= halves(t.x) }\n"
+        trun = "import ./shape.tlane\ntune halves(batch = Batch(max_items = 4096))\nrun main(t.b)\n"
+        return run_lane(_write_lane(tmp, "shape", tlane, trun), target="main")
+
+    row_fn = "same" if B else "one"
+    specs = {
+        "row": (imp(row_fn) + row_ty + f"let t *= Row {{ y $= {row_fn}(t.x) }}\n", "t.y"),
+        "expand": (imp("kids") + row_ty + "let t *= Row\nlet o $= { from[key = none] kids(t.x) }\n", "o"),
+        "reduce": (imp("total") + row_ty + "let t *= Row\nlet total_val $= total(stream(t))\n", "total_val"),
+        "stream": (imp("pairs") + row_ty + "let t *= Row\nlet o $= { from pairs(stream(t)) }\n", "o"),
+        "row_stream": (
+            imp("below")
+            + row_ty
+            + small_ty
+            + "let s *= Small\nlet t *= Row { z $= below(t.x, stream(s)) }\n",
+            "t.z",
         ),
-        "batch": lambda: t.__setitem__("b", fg.op(halves, batch=fg.Batch(max_items=4096))(t.x)) or t,
+        "expand_stream": (
+            imp("matches")
+            + row_ty
+            + small_ty
+            + "let s *= Small\nlet t *= Row\nlet e $= { from[key = none] matches(t.x, stream(s)) }\n",
+            "e",
+        ),
+        "value": (imp("const") + f"let v $= const({n})\n", "v"),
+        "source": (imp("count_to") + f"let src $= {{ from count_to({n}) }}\n", "src"),
+        "set_view": (
+            row_ty + "let t *= Row\nlet g $= sql`SELECT k AS _id, count(*) AS n FROM ${t} GROUP BY k`\n",
+            "g",
+        ),
+        "row_view": (
+            row_ty + "let t *= Row\nlet w $= sql`SELECT _id, x * 2 AS z FROM ${t}`\n",
+            "w",
+        ),
+        "live_join": (
+            row_ty
+            + small_ty
+            + "let t *= Row\nlet s *= Small\n"
+            + "let j $= sql`SELECT t._id, t.x, s.x AS sx FROM ${t} t JOIN ${s} s ON s._id = t.k`\n",
+            "j",
+        ),
+        "by": (
+            imp("running") + row_ty + 'let t *= Row\nlet byo $= { from running(stream(t, by = "k")) }\n',
+            "byo",
+        ),
+        "chain": (
+            imp("relay")
+            + row_ty
+            + "let t *= Row\n"
+            + "let ca $= { from relay(stream(t)) }\n"
+            + "let cb $= { from relay(stream(ca)) }\n"
+            + "let cc $= { from relay(stream(cb)) }\n",
+            "cc",
+        ),
     }
-    return run(targets[shape]())
+    tlane, target = specs[shape]
+    return run_lane(_write_lane(tmp, "shape", tlane), target=target)
 
 
 SHAPES = [
@@ -278,12 +347,19 @@ def child(shape: str, n: int, store: str, tmp: str, phase: str) -> None:
 
     p = fg.project("matrix", store=store)
     if phase == "inputs":
-        p.table("t", rows(n)), p.table("s", [{"id": str(i), "x": i} for i in range(S)])
+        p.replace("matrix.shape.t", rows(n))
+        p.replace("matrix.shape.s", [{"id": str(i), "x": i} for i in range(S)])
         return
     if shape in STATEFUL:  # its plain script runs in one process: time it with a worker running
-        warm = p.table("warm", [{"id": "w", "x": 0}])
-        warm["y"] = fg.op(one)(warm.x)
-        assert p.run(warm.y).wait(60).status == "succeeded"
+        p.replace("matrix.warm.warm", [{"id": "w", "x": 0}])
+        warm_lane = _write_lane(
+            Path(tmp),
+            "warm",
+            f'from python("{SHAPES_PY}") import (one)\n'
+            "type Warm {\n  id: str\n  x: int\n}\n"
+            "let warm *= Warm { y $= one(warm.x) }\n",
+        )
+        assert p.run_lane(warm_lane, target="warm.y").wait(60).status == "succeeded"
     act = define(shape, p, n, Path(tmp))
     copied = getattr(_native, "copied_bytes", lambda: -1)
     before, start = copied(), time.perf_counter()
@@ -382,6 +458,8 @@ def link(shape, home, s3, monkeypatch):
     from test_rtt import targets
 
     s3_env(monkeypatch, s3, home)
+    if shape == "follow":
+        monkeypatch.setenv("FG_COMMIT_INTERVAL_MS", "20")
     walls = []
     for delay in (0.0, RTT / 2):
         s3.delay, bucket = 0.0, uuid.uuid4().hex[:12]

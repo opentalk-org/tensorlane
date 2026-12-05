@@ -23,9 +23,8 @@ SAMPLES = 3  # interleaved Link/raw/Pipe triples per loss rate; the median of ea
 PIPE = 16  # connections of the old `Pipe` figure
 GET = """import fieldgraph as fg, json, sys, time
 p = fg.project("speed", store=sys.argv[1])
-t = p.table("t")
 def once():
-    start = time.perf_counter(); p.get(t.b); return time.perf_counter() - start
+    start = time.perf_counter(); p.get("t.b"); return time.perf_counter() - start
 print(json.dumps(min(once() for _ in range(5))))
 """
 
@@ -58,9 +57,9 @@ def test_shared_memory_link_reaches_memcpy_floor(tmp_path, monkeypatch):
     store = str(tmp_path / "store")
     p = fg.project("speed", store=store)
     data = os.urandom(ROWS * CELL)
-    t = p.table("t", [{"id": i, "b": data[i * CELL : (i + 1) * CELL]} for i in range(ROWS)])
-    p.get(t.b)
-    here = timed(lambda: p.get(t.b), repeat=5)
+    p.replace("t", [{"id": i, "b": data[i * CELL : (i + 1) * CELL]} for i in range(ROWS)])
+    p.get("t.b")
+    here = timed(lambda: p.get("t.b"), repeat=5)
     out = subprocess.run(
         [sys.executable, "-c", GET, store], check=True, capture_output=True, text=True, timeout=60
     )
@@ -118,11 +117,10 @@ def netem(home: str) -> dict:
     os.environ["FG_CA"] = f"{home}/cluster/server/.fieldgraph/server/ca.pem"
     c, data, out = conftest.Cluster(Path(home) / "cluster", nodes=()), os.urandom(ROWS * CELL), {}
     try:
-        c.project().table("t", [{"id": i, "b": data[i * CELL : (i + 1) * CELL]} for i in range(ROWS)])
+        c.project().replace("t", [{"id": i, "b": data[i * CELL : (i + 1) * CELL]} for i in range(ROWS)])
         q = fg.project(c.name, cluster=c.clients)
-        col = q.table("t").b  # declaring is a definition RPC, outside the timed get
-        q.get(col)  # warms the server's read; netem is not on yet
-        runs = {"link": lambda: timed(lambda: q.get(col), repeat=1)}
+        q.get("t.b")  # warms the server's read; netem is not on yet
+        runs = {"link": lambda: timed(lambda: q.get("t.b"), repeat=1)}
         runs |= {"tcp": fetcher(len(data), 1), "pipe": fetcher(len(data), PIPE)}
         for loss in ("0%", "1%"):
             # netem's default queue (1,000 packets on `lo`) overflows at this BDP: the limit keeps loss `loss`

@@ -235,6 +235,8 @@ async def _actor(inbox: Inbox, o: LoadedOp, inst, meta, body, call_key: str) -> 
                 start, replied = time.perf_counter(), False
                 try:
                     kwargs = (inbox.rows(body) or [{}])[0]
+                    if kwargs == {"_0": None} and not inspect.signature(fn).parameters:
+                        kwargs = {}
                     with _marked(call_key):
                         value = await _invoke(fn, kwargs, None)
                     inbox.reply({"Return": {"row": 0}}, {"value": [value]})
@@ -253,7 +255,10 @@ async def _actor(inbox: Inbox, o: LoadedOp, inst, meta, body, call_key: str) -> 
 
 
 async def _actor_rows(inbox: Inbox, o: LoadedOp, fn, body, call_key: str) -> None:
-    start, cols, values, errors = time.perf_counter(), list(inbox.columns(body).values()), [], None
+    start, raw, values, errors = time.perf_counter(), inbox.columns(body), [], None
+    if list(raw) == ["_0"] and raw["_0"] == [None] and not inspect.signature(fn).parameters:
+        raw = {}
+    cols = list(raw.values())
     one = len(cols) == 1
     items = cols[0] if one else (zip(*cols, strict=True) if cols else [()])
     with _marked(call_key):

@@ -2,6 +2,7 @@
 proxy in front of the store: measured `(t₁₅₀ − t₀) / 150 ms` ≤ the row's RTT target + 0.5."""
 
 import itertools
+import os
 import re
 import uuid
 from pathlib import Path
@@ -14,13 +15,35 @@ import fieldgraph as fg
 
 pytestmark, N = pytest.mark.speed, itertools.count(1000)
 
-
-def f(x: int) -> int:
+OPS_SRC = """def f(x: int) -> int:
     return x + 1
 
 
 def g(y: int) -> int:
     return y * 2
+"""
+
+
+def _make_lane(name: str, chain: bool = False) -> Path:
+    root = Path(os.environ["FG_SPEED_LANE_DIR"])
+    ops = root / "ops.py"
+    if not ops.exists():
+        ops.write_text(OPS_SRC)
+    lane = root / f"{name}.tlane"
+    if chain:
+        src = (
+            'from python("./ops.py") import (f, g)\n'
+            "type Row { id: str\n x: int }\n"
+            "let t *= Row {\n    y $= f(t.x)\n    z $= g(t.y)\n}\n"
+        )
+    else:
+        src = (
+            'from python("./ops.py") import (f)\n'
+            "type Row { id: str\n x: int }\n"
+            "let t *= Row {\n    y $= f(t.x)\n}\n"
+        )
+    lane.write_text(src)
+    return lane
 
 
 def cells(row: str) -> list[str]:
@@ -36,35 +59,44 @@ def targets(row: str) -> tuple[float, float]:
 
 
 def append(p, id_: str) -> str:
-    return p.table("t").append([{"id": id_, "x": 1}]) or id_
+    p.append("speed.t.t", [{"id": id_, "x": 1}])
+    return id_
 
 
 def rows(base: int, n: int = 100) -> list[dict]:
     return [{"id": f"k{i}", "x": base + i} for i in range(n)]
 
 
-def table(p, name: str, base: int, chain: bool = False):
-    """`name` with stored `y = f(x)` (and `z = g(y)` for a chain), not yet run."""
-    t = p.table(name, rows(base))
-    t["y"] = fg.op(f)(t.x)
-    if chain:
-        t["z"] = fg.op(g)(t.y)
-    return t
+def table(p, name: str, base: int, chain: bool = False) -> Path:
+    """`speed.<name>.t` with stored `y = f(x)` (and `z = g(y)` for a chain), not yet run."""
+    lane = _make_lane(name, chain)
+    p.replace(f"speed.{name}.t", rows(base))
+    return lane
+
+
+def cold_setup(p, name: str, chain: bool = False) -> Path:
+    lane = _make_lane(name, chain)
+    if chain and not getattr(p, "_chain_warmed", False):
+        p.replace(f"speed.{name}.t", rows(0, 1))
+        p.run_lane(str(lane)).wait(60)
+        p._chain_warmed = True
+    p.replace(f"speed.{name}.t", rows(next(N) * 1000))
+    return lane
 
 
 CASES = {  # row: (setup(p) -> state, action(p, state))
-    "table.create": (lambda p: f"t{next(N)}", lambda p, name: p.table(name, rows(0))),
+    "table.create": (lambda p: f"t{next(N)}", lambda p, name: p.replace(name, rows(0))),
     "edit.append": (lambda p: next(N), lambda p, i: append(p, f"a{i}")),
-    "edit.update": (lambda p: next(N), lambda p, i: p.table("t").update("k5", x=i)),
-    "edit.delete": (lambda p: append(p, f"d{next(N)}"), lambda p, id_: p.table("t").delete(id_)),
-    "table.sync": (lambda p: next(N), lambda p, i: p.table("t", rows(i))),
-    "table.same": (lambda p: p.table("t", rows(7)), lambda p, _: p.table("t", rows(7))),
-    "run.cold": (lambda p: table(p, f"c{(i := next(N))}", i), lambda p, t: p.run(t).wait()),
-    "run.chain": (lambda p: table(p, f"c{(i := next(N))}", i, True), lambda p, t: p.run(t).wait()),
-    "run.warm": (lambda p: table(p, "t", 0), lambda p, t: p.run(t).wait()),
-    "sql.small": (lambda p: None, lambda p, _: p.sql("SELECT x, y FROM t").to_arrow()),
-    "sql.id": (lambda p: None, lambda p, _: p.sql("SELECT y FROM t WHERE _id = 'k5'").to_arrow()),
-    "get": (lambda p: p.table("t"), lambda p, t: p.get(t.y)),
+    "edit.update": (lambda p: next(N), lambda p, i: p.upsert("speed.t.t", [{"id": "k5", "x": i}])),
+    "edit.delete": (lambda p: append(p, f"d{next(N)}"), lambda p, id_: p.delete("speed.t.t", ids=[id_])),
+    "table.sync": (lambda p: next(N), lambda p, i: p.replace("speed.t.t", rows(i))),
+    "table.same": (lambda p: p.replace("speed.t.t", rows(7)), lambda p, _: p.replace("speed.t.t", rows(7))),
+    "run.cold": (lambda p: cold_setup(p, "t"), lambda p, lane: p.run_lane(str(lane)).wait(60)),
+    "run.chain": (lambda p: cold_setup(p, "chain", True), lambda p, lane: p.run_lane(str(lane)).wait(60)),
+    "run.warm": (lambda p: _make_lane("t"), lambda p, lane: p.run_lane(str(lane)).wait(60)),
+    "sql.small": (lambda p: None, lambda p, _: p.sql("SELECT x, y FROM speed.t.t").to_arrow()),
+    "sql.id": (lambda p: None, lambda p, _: p.sql("SELECT y FROM speed.t.t WHERE _id = 'k5'").to_arrow()),
+    "get": (lambda p: None, lambda p, _: p.get("speed.t.t.y")),
 }
 
 
@@ -80,9 +112,10 @@ def round_trips(row: str, case, proxy, monkeypatch, tmp_path, plain=ROWS, check:
     (setup, act), state, (want, doc) = case, {}, targets(f"{row}.local")
     check, store = check or f"rtt {row}.local", f"s3://{bucket}/p"
     monkeypatch.setenv("FG_SPEED_STORE", store)  # for cases that reopen the project
+    monkeypatch.setenv("FG_SPEED_LANE_DIR", str(tmp_path))
     try:
         p = fg.project("speed", store=store)
-        p.run(table(p, "t", 0)).wait()
+        p.run_lane(str(table(p, "t", 0))).wait(60)
         measured = rtts(proxy, lambda: act(p, state["s"]), setup=lambda: state.update(s=setup(p)))
     except Exception as e:
         record(check, 0, 1, unit="RTT", error=repr(e)[:300])
