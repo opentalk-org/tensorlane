@@ -105,7 +105,7 @@ pub enum Tier {
     Cached,
     /// `$=` — stored in project store + cached.
     Stored,
-    /// `*=` — stored + local worker NVMe disk cache.
+    /// `$~=` — stored + local worker NVMe disk cache.
     DiskCached,
 }
 

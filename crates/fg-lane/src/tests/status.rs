@@ -349,3 +349,40 @@ let out $= {
     assert_eq!(base_a[v], op_changed[v]);
     assert_ne!(base_a[out], op_changed[out]);
 }
+
+#[test]
+fn explain_includes_reached_symbols_on_stale_op() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("helpers.py"), "def clean(s: str) -> str:\n    return s.strip()\n").unwrap();
+    std::fs::write(
+        dir.path().join("ops.py"),
+        "from helpers import clean\ndef op_a(x: str) -> str:\n    return clean(x)\n",
+    )
+    .unwrap();
+    let lane = dir.path().join("pipe.tlane");
+    std::fs::write(
+        &lane,
+        "from python(\"./ops.py\") import op_a\nlet raw $= { id: str, q: str }\nlet out $= {\n  from raw\n  a $= op_a(out.q)\n}\n",
+    )
+    .unwrap();
+    let resolved = crate::load_project(&lane).unwrap();
+    let report = check(&resolved, true).unwrap();
+    assert!(report.ops["op_a"].reached.iter().any(|r| r.contains("helpers.py:clean")), "{:?}", report.ops["op_a"].reached);
+    let lowered = lower(&resolved, &report);
+    let old_key = Key::derive(fg_model::ids::Domain::Op, &[b"old"]);
+    let p = "pipe.pipe.out".to_string();
+    let stored_ops = vec![("op_a".into(), old_key)];
+    let stored_recipes = vec![
+        (p.clone(), String::new(), Key::default()),
+        (p.clone(), "a".into(), old_key),
+    ];
+    let plan = plan_diff(&lowered, None, &stored_ops, &stored_recipes);
+    let store_tables = vec![StoreTableInfo { name: p.clone(), kind: "op".into(), rows: Some(1), ..Default::default() }];
+    let exp = build_explain_report(&resolved, &lowered, &plan, &store_tables, &p, "/tmp/s", "demo");
+    assert_eq!(exp.bucket, DriftBucket::Stale);
+    assert!(
+        exp.root_causes.iter().any(|c| c.reason.contains("reached:") && c.reason.contains("helpers.py:clean")),
+        "expected reached details in explain reason, got {:?}",
+        exp.root_causes
+    );
+}

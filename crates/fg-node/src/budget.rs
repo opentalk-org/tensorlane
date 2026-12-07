@@ -56,7 +56,7 @@ impl Limits {
             writable |= v2 && access(&base.join(path).join("cgroup.subtree_control"));
         }
         let info = (!writable).then(|| {
-            "INFO no writable cgroup: memory= is enforced by watching worker process trees".to_owned()
+            "INFO no writable cgroup: ram= is enforced by watching worker process trees".to_owned()
         });
         (Limits { cpus, memory: mem, gpus: 0, writable }, info)
     }
@@ -132,6 +132,21 @@ pub(crate) struct Sizing {
     pub memory: u64,
     pub cpus: f64,
     pub env: Vec<(String, String)>,
+}
+
+pub(crate) fn default_profile(explicit: Option<&str>, gpus: u32) -> Result<Profile> {
+    match explicit {
+        Some(p) => p.parse(),
+        None if gpus > 0 => Ok(Profile::Gpu),
+        None => Ok(Profile::Cpu),
+    }
+}
+
+pub(crate) fn rss_cap(budget: u64, observed_rss: u64) -> usize {
+    if budget == 0 || observed_rss == 0 {
+        return usize::MAX;
+    }
+    ((((budget as f64) * THROTTLE) as u64) / observed_rss).max(1) as usize
 }
 
 pub(crate) fn size(profile: Profile, limits: &Limits, left: u64) -> Result<Sizing> {
@@ -247,6 +262,7 @@ pub(crate) async fn watch(shared: Weak<Shared>) {
         let tags: Vec<Arc<Tag>> = shared.tags.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
         let pids: Vec<u32> = tags.iter().map(|t| t.pid).collect();
         let rss = if pids.is_empty() { BTreeMap::new() } else { session_rss(&pids) };
+        tags.iter().for_each(|t| t.rss.store(rss.get(&t.pid).copied().unwrap_or(0), Relaxed));
         let limits = tags.iter().map(|t| (t.pid, t.limit.load(Relaxed))).collect();
         let Watched { budget, gate, disk, window } = shared.watched.lock().unwrap().clone();
         let (disk_used, disk_total) = disk.as_ref().map_or((0, 0), Disk::reading);

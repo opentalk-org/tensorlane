@@ -1,0 +1,181 @@
+# Pipeline 3: Autonomous Robotics Fleet Mission Planner, Charging Actor & Live Dispatch.
+# Faithful .tlane translation of p3_robotics_fleet.py (12 ops + 3 views + Actor + follow=true).
+
+from python("./p3_robotics_fleet.py") import (
+    adapt_lidar,
+    adapt_vision,
+    adapt_override,
+    normalize_pose_batch as normalize_pose,
+    battery_burn_batch as battery_burn,
+    obstacle_risk_batch as obstacle_risk,
+    route_optimizer_batch as route_optimizer,
+    fleet_health_reduce as fleet_health,
+    classify_mission_batch as classify_mission,
+    dispatch_score_batch as dispatch_score,
+    mission_dispatch_expand,
+    ChargingBayActor,
+)
+
+# ── Root table schemas (three vendor telemetry sources + union + live missions) ─
+
+type LidarReading {
+    id: str
+    bot_id: str
+    zone: str
+    px: float
+    py: float
+    vel: float
+    soc: float
+    min_lidar_m: float
+    load_kg: float
+}
+
+type VisionReading {
+    id: str
+    unit: str
+    sector: str
+    coord_x: float
+    coord_y: float
+    speed: float
+    batt: float
+    clearance: float
+    cargo_kg: float
+}
+
+type OverrideReading {
+    id: str
+    robot: str
+    area: str
+    x_m: float
+    y_m: float
+    speed_mps: float
+    battery_pct: float
+    clearance_m: float
+    payload_kg: float
+}
+
+type RawTelemetry = LidarReading | VisionReading | OverrideReading
+
+type LiveMission {
+    id: str
+    zone: str
+    mission_type: str
+    weight_kg: float
+    distance_m: float
+    deadline_s: int
+}
+
+# ── Three heterogeneous vendor telemetry sources ──────────────────────────────
+
+let lidar_raw $~= LidarReading
+let vision_raw $~= VisionReading
+let override_raw $~= OverrideReading
+
+# ── Adapter tables feeding multi-writer fleet_events ──────────────────────────
+
+let lidar_adapted $= adapt_lidar(
+    lidar_raw._id,
+    lidar_raw.bot_id,
+    lidar_raw.zone,
+    lidar_raw.px,
+    lidar_raw.py,
+    lidar_raw.vel,
+    lidar_raw.soc,
+    lidar_raw.min_lidar_m,
+    lidar_raw.load_kg,
+)
+
+let vision_adapted $= adapt_vision(
+    vision_raw._id,
+    vision_raw.unit,
+    vision_raw.sector,
+    vision_raw.coord_x,
+    vision_raw.coord_y,
+    vision_raw.speed,
+    vision_raw.batt,
+    vision_raw.clearance,
+    vision_raw.cargo_kg,
+)
+
+let override_adapted $= adapt_override(
+    override_raw._id,
+    override_raw.robot,
+    override_raw.area,
+    override_raw.x_m,
+    override_raw.y_m,
+    override_raw.speed_mps,
+    override_raw.battery_pct,
+    override_raw.clearance_m,
+    override_raw.payload_kg,
+)
+
+let fleet_events $= {
+    from [...lidar_adapted, ...vision_adapted, ...override_adapted]
+
+    pose $= normalize_pose(fleet_events.x, fleet_events.y, fleet_events.speed_mps)
+    battery $= battery_burn(
+        fleet_events.battery_pct,
+        fleet_events.payload_kg,
+        fleet_events.speed_mps,
+    )
+    risk $= obstacle_risk(
+        fleet_events.obstacle_dist,
+        fleet_events.speed_mps,
+        fleet_events.payload_kg,
+    )
+    route $= route_optimizer(fleet_events.pose, fleet_events.battery, fleet_events.risk)
+}
+
+# ── Views & N->1 fleet health Value ───────────────────────────────────────────
+
+let zone_summary $= sql`
+    SELECT
+        zone AS _id,
+        zone,
+        COUNT(*) AS event_count,
+        AVG(risk.risk_score) AS mean_risk,
+        SUM(CASE WHEN battery.needs_charge THEN 1 ELSE 0 END) AS charge_needed
+    FROM ${fleet_events}
+    GROUP BY zone
+    ORDER BY zone
+`
+
+let fleet_health_val $= fleet_health(stream(zone_summary))
+
+let high_risk_slice = sql`
+    SELECT _id FROM ${fleet_events} WHERE risk.risk_score >= 0.70
+`
+
+# ── Stateful charging bay scheduler Actor ─────────────────────────────────────
+
+actor charging_scheduler = ChargingBayActor(
+    bays = 8,
+    crash_marker = "actor_crash.flag",
+)
+
+# ── Live follow=true mission dispatch pipeline ────────────────────────────────
+
+let live_missions $~= LiveMission {
+    cls $= classify_mission(
+        live_missions.mission_type,
+        live_missions.weight_kg,
+        live_missions.deadline_s,
+    )
+    score $= dispatch_score(
+        live_missions.cls,
+        live_missions.distance_m,
+        live_missions.deadline_s,
+    )
+}
+
+let live_alerts $= sql`
+    SELECT _id, zone, score.dispatch_score AS dispatch_score
+    FROM ${live_missions}
+    WHERE score.urgent = true
+`
+
+let dispatch_log $= mission_dispatch_expand(
+    live_missions._id,
+    live_missions.zone,
+    live_missions.score,
+)

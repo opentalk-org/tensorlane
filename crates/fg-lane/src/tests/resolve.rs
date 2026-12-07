@@ -185,9 +185,9 @@ let al = loop {
 fn resolve_real_world_active_learning_and_clearing_pipelines() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
     for rel in [
-        "examples/pipelines/round3/pipeline1_active_learning_loop.tlane",
-        "examples/pipelines/round3/pipeline1_sql_clearing.tlane",
-        "examples/pipelines/round2/p1_clinical_pk_screening.tlane",
+        "examples/pipelines/ml/pipeline1_active_learning_loop.tlane",
+        "examples/pipelines/finance/pipeline1_sql_clearing.tlane",
+        "examples/pipelines/bio/p1_clinical_pk_screening.tlane",
     ] {
         let p = repo_root.join(rel);
         let res = load_project(&p).unwrap_or_else(|e| panic!("failed to resolve {rel}: {e}"));

@@ -9,10 +9,10 @@
   "Table Block": {
     "prefix": "table",
     "body": [
-      "let ${1:name} ${2|\\$=,*=,~=,=|} {",
+      "let ${1:name} ${2|\\$=,\\$~=,~=,=|} {",
       "  from ${3:source}",
       "",
-      "  ${4:col} ${5|\\$=,~=,=|} ${6:op}(${1:name}.${7:input})",
+      "  ${4:col} ${5|\\$=,\\$~=,~=,=|} ${6:op}(${1:name}.${7:input})",
       "}"
     ],
     "description": "Define a Fieldgraph table block with a source and computed column"
@@ -68,15 +68,14 @@
     "prefix": "worker",
     "body": [
       "worker ${1:gpu_pool}(",
-      "  ops    = [${2:op_name}],",
-      "  env    = \"${3:docker://ghcr.io/org/image@sha256:...}\",",
-      "  gpu    = ${4:1},",
-      "  cpu    = ${5:4},",
-      "  memory = env(\"${6:WORKER_MEM}\", default = ${7:24GB}),",
-      "  count  = env(\"${8:WORKER_COUNT}\", default = ${9:1}),",
+      "  ops   = [${2:op_name}],",
+      "  vram  = ${3:8GB},",
+      "  cpu   = ${4:4},",
+      "  ram   = ${5:16GB},",
+      "  count = ${6:1},",
       ")"
     ],
-    "description": "Define a worker pool placement block"
+    "description": "Define a worker pool placement block (Python deps live in each file's PEP 723 # /// script header)"
   },
   "Tune Op": {
     "prefix": "tune",

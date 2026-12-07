@@ -63,6 +63,7 @@ pub(crate) struct Tag {
     pub(crate) serving: Mutex<Launch>,
     pub(crate) pid: u32,
     pub(crate) limit: AtomicU64,
+    pub(crate) rss: AtomicU64,
     pub(crate) oom: AtomicBool,
     pub(crate) draining: AtomicBool,
     pub(crate) using: Mutex<Use>,
@@ -279,7 +280,8 @@ impl Procs {
     }
 
     pub async fn reap(&self) {
-        self.stop(|at, w| at.elapsed() >= self.idle && self.kept.get() != Some(&w.tag.name)).await;
+        let idle = |w: &Worker| crate::gpu::idle_timeout(self.idle, w.tag.serving.lock().unwrap().gpu);
+        self.stop(|at, w| at.elapsed() >= idle(w) && self.kept.get() != Some(&w.tag.name)).await;
     }
 
     async fn spawn(&self, lang: &str, launch: &Launch) -> Result<Worker> {
@@ -319,23 +321,11 @@ impl Procs {
         };
         drop(std::fs::remove_file(&socket));
         let (pid, lang, limit, out) = (child.id(), lang.to_owned(), launch.memory.into(), tail);
-        let (oom, draining, using, killed, foreign, reaped) = Default::default();
+        let (rss, oom, draining, using, killed, foreign, reaped) = Default::default();
         let (exit, serving) =
             (exited.get_ref().try_clone().map_err(|e| failed(&e))?, Mutex::new(launch.clone()));
         let tag = Arc::new(Tag {
-            name,
-            lang,
-            serving,
-            pid,
-            limit,
-            oom,
-            draining,
-            using,
-            killed,
-            foreign,
-            exit,
-            out,
-            reaped,
+            name, lang, serving, pid, limit, rss, oom, draining, using, killed, foreign, exit, out, reaped,
         });
         self.shared.tags.lock().unwrap().push(Arc::downgrade(&tag));
         self.shared.started.notify_one();

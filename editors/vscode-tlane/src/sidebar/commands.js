@@ -217,7 +217,7 @@ function registerSidebarCommands(context, deps) {
       );
       if (confirm !== "Cancel Job") return;
 
-      const res = await execFg(["cancel", jobId]);
+      const res = await execFg(["job", "cancel", jobId]);
       if (res.err) {
         vscode.window.showErrorMessage(
           `Failed to cancel job ${shortId(jobId)}: ${extractFirstErrorLine(res.err, res.stdout, res.stderr)}`
@@ -238,7 +238,7 @@ function registerSidebarCommands(context, deps) {
       });
       if (!tagName) return;
 
-      const res = await execFg(["tag", jobId, tagName.trim()]);
+      const res = await execFg(["job", "tag", jobId, tagName.trim()]);
       if (res.err) {
         vscode.window.showErrorMessage(
           `Failed to tag job ${shortId(jobId)}: ${extractFirstErrorLine(res.err, res.stdout, res.stderr)}`
@@ -281,7 +281,7 @@ function registerSidebarCommands(context, deps) {
         }));
       if (!oldName || !oldName.trim()) return;
       const newName = await vscode.window.showInputBox({
-        prompt: `Rename '${oldName.trim()}' (zero-copy fg mv)`,
+        prompt: `Rename '${oldName.trim()}' (zero-copy fg table mv)`,
         value: oldName.trim(),
         validateInput: (v) =>
           !v || !v.trim()
@@ -291,10 +291,10 @@ function registerSidebarCommands(context, deps) {
               : null,
       });
       if (!newName || !newName.trim()) return;
-      const res = await execFg(["mv", oldName.trim(), newName.trim()]);
+      const res = await execFg(["table", "mv", oldName.trim(), newName.trim()]);
       if (res.err) {
         vscode.window.showErrorMessage(
-          `fg mv failed: ${extractFirstErrorLine(res.err, res.stdout, res.stderr)}`
+          `fg table mv failed: ${extractFirstErrorLine(res.err, res.stdout, res.stderr)}`
         );
       } else {
         vscode.window.showInformationMessage(`Renamed ${oldName.trim()} → ${newName.trim()}.`);

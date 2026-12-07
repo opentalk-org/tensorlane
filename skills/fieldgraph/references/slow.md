@@ -22,10 +22,10 @@ SELECT op, count(*) AS batches, sum(rows_in) AS rows, sum(worker_s) AS worker, s
 
 | Largest | Means | Change |
 |---|---|---|
-| `worker` | the function itself | more processes: `p.worker(..., count=4)`; `batch=fg.Batch(...)` for vectorized code; a GPU worker |
-| `wait` | rows queue for busy processes | more processes (`count=`), or `concurrency=` for `async def` ops |
-| `blob` | input files move to the worker | `disk_cache=True` on the `p.table` or `p.view` holding them, or a worker on the machine holding them (`hosts=`) |
-| `transfer` | batches cross the network or get copied | a worker on the node holding the data (`hosts=`); smaller outputs |
+| `worker` | the function itself | more processes in `.trun`: `worker pool(ops = [my_op], count = 4)`; `tune my_op(batch = Batch(max_items = 32, wait = 100ms))` for vectorized code; a GPU worker (`vram = 8GB`) |
+| `wait` | rows queue for busy processes | more processes (`count = N` on `worker`), or `tune my_op(concurrency = 16)` for `async def` ops |
+| `blob` | input files move to the worker | use `$~=` (`DiskCached`) tier on the `.tlane` table/column holding them (or `storage target(disk = true)` in `.trun`), or pin a worker to the machine holding them (`hosts = [...]` in `.trun`) |
+| `transfer` | batches cross the network or get copied | pin a worker on the node holding the data (`hosts = [...]` in `.trun`); narrower outputs |
 | `blocked_s` (step 1) | readers downstream are slower | look at the op reading this one |
 | `starved_s` everywhere | the source is slow | look at the source op or the input table |
 
@@ -35,14 +35,14 @@ SELECT op, count(*) AS batches, sum(rows_in) AS rows, sum(worker_s) AS worker, s
   cluster.
 - `fg.calls` rows commit about every commit interval, so a running job's numbers lag by a
   few seconds.
-- Rerun after one change and compare `job.progress()` throughput. Changing two options at
+- Rerun after one change and compare `fg status` / `fg.calls` throughput. Changing two options at
   once hides which one helped.
 
 ## Measuring throughput
 
 Each rule below cost a benchmark run when it was missed:
 
-- **Measure CPU work on a local cluster** (`fg server` + `fg node`), never in test mode.
+- **Measure CPU work on a local cluster** (`fg cluster server` + `fg cluster node`), never in test mode.
   Test mode runs ops as threads in one process, so Python ops share the GIL: 5 workers
   decoded audio at a third of a plain process pool's rate.
 - **A cluster has its own catalog** (`FG_STATE_DIR`). It cannot serve tables written in
@@ -51,18 +51,19 @@ Each rule below cost a benchmark run when it was missed:
   building: one `rustc` process needs about 3 GB, so build with `CARGO_BUILD_JOBS=2` on a
   small host.
 - **One BLAS thread per worker process.** Set `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1`
-  in the environment of `fg node` (its workers inherit it). Otherwise every NumPy process
+  in the environment of `fg cluster node` (its workers inherit it). Otherwise every NumPy process
   starts a thread per core.
 - **Leave cores for the runtime.** The node and the process consuming the stream use CPU
   too: on 6 cores, 5 decode workers ran slower than 4.
 - **Time a small sample of every phase first**, about 100 files and one pass, before
   moving a whole dataset. Through a cluster on an R2 store, `append` with files costs about
   200 ms per new file (one store lookup each), against 2 ms on a local store.
-- **On an R2 or S3 store, name the table holding the files with `disk_cache=True`**
-  (`p.table("clips", disk_cache=True)`, for appended rows and op outputs alike). Its files
-  and blobs stay on the machines that read them: a second pass fetched 0 of 2,956 files
-  from R2, against all 2,956 again without it. The setting is kept with the table. A
-  view over the table does not inherit it: set it on the view the job reads too.
+- **On an R2 or S3 store, mark the table or blob column with the `$~=` (`DiskCached`) tier**
+  in `.tlane` (e.g. `audio $~= synth(out.text)` or `let clips $~= ...`, or override via `storage`
+  in `.trun`, for ingested rows and op outputs alike). Its files and blobs stay on the local NVMe
+  of machines that read them: a second pass fetched 0 of 2,956 files from R2, against all 2,956
+  again without it. Downstream views do not inherit `$~=` automatically: mark the downstream
+  table/view `$~=` too if workers re-read its blobs.
 - **Count fetches before calling a run warm.** With `FG_LOG=fg_workers=info`, a node logs
   `blob from the object store` for each blob it fetches. Host network counters include
   every other process on the machine (105 MB/s on a shared host with no run going).

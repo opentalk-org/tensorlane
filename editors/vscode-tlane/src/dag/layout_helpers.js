@@ -111,7 +111,7 @@ function computeNodeBox(n, inCount, hasPrimaryOut) {
   if (hasColumnRows(n)) {
     const colCount = (n.columns || []).length;
     const visCols = Math.min(colCount, MAX_VIS_COLS);
-    const topRows = Math.max(inCount, hasPrimaryOut ? 1 : 0);
+    const topRows = inCount;
     const totalRows = Math.max(1, topRows + visCols);
     const moreH = colCount > MAX_VIS_COLS ? 22 : 0;
     return {

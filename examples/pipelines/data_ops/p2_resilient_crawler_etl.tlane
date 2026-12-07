@@ -1,0 +1,95 @@
+// Pipeline 2: Resilient Web-Crawler / Scraper ETL (Crashes, Timeouts & Batch-Split Recovery)
+// Sibling Python implementation: ./p2_resilient_crawler_etl.py
+
+from python("./p2_resilient_crawler_etl.py") import (
+    normalize_url,
+    extract_domain,
+    check_robots,
+    fetch_page,
+    _parse_html_v1 as parse_html,
+    extract_entities_batched,
+    compute_content_hash,
+    score_page,
+    extract_links,
+    classify_link,
+    diagnose_bad_url,
+)
+
+// Root table schema owned by .tlane
+type CrawlUrl {
+    id: str
+    url: str
+    behavior: str
+    size_hint: str
+    attempt_dir: str
+}
+
+// Seed URLs with simulated crawl behaviors (seeded by generate_urls(1000))
+let urls $~= CrawlUrl {
+
+    norm_url $= normalize_url(urls.url)
+    domain $= extract_domain(urls.norm_url)
+    allowed $= check_robots(urls.domain, urls.norm_url)
+    fetched $= fetch_page(urls.norm_url, urls.behavior, urls.attempt_dir)
+    parsed $= parse_html(urls.fetched)
+    entities $= extract_entities_batched(urls.parsed, urls.size_hint)
+    content_hash $= compute_content_hash(urls.parsed)
+    score $= score_page(urls.parsed, urls.entities)
+}
+
+// 1->N outbound links from crawled pages
+let links $= {
+    from[key = none] extract_links(urls.parsed, urls.domain)
+
+    link_class $= classify_link(links.target_url, links.source_domain)
+}
+
+// Content-hash deduplicated crawled pages
+let deduped_pages $= sql`
+    SELECT _id, norm_url, domain, content_hash, score
+    FROM (
+        SELECT _id, norm_url, domain, content_hash, score,
+               ROW_NUMBER() OVER (PARTITION BY content_hash ORDER BY _pos) AS rn
+        FROM ${urls}
+        WHERE content_hash IS NOT NULL AND score IS NOT NULL
+    ) sub
+    WHERE rn = 1
+`
+
+// Per-domain crawl rollup over deduplicated pages
+let domain_summary $= sql`
+    SELECT domain AS _id,
+           count(*) AS unique_pages,
+           avg(score) AS avg_score
+    FROM ${deduped_pages}
+    GROUP BY domain
+`
+
+// External outbound link graph
+let external_links $= sql`
+    SELECT _id, _parent, source_domain, target_url
+    FROM ${links}
+    WHERE link_class = 'external_ref'
+`
+
+// Unstored (ephemeral) diagnostic join of failed rows with seed URLs
+let bad_urls_diag = sql(job_id = "cold_with_crashes")`
+    SELECT err._id || ':' || err.op AS _id,
+           seed.url,
+           err.op AS op_name,
+           err.error_type,
+           err.message
+    FROM fg.errors err
+    JOIN ${urls} seed ON seed._id = err._id
+    WHERE err.job = :job_id
+`
+
+// Diagnostic remediation actions for failed crawl URLs
+let error_diagnosis $= {
+    from[key = none] diagnose_bad_url(
+        bad_urls_diag.url,
+        bad_urls_diag.op_name,
+        bad_urls_diag.error_type,
+        bad_urls_diag.message,
+    )
+}

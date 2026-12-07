@@ -2068,6 +2068,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "zstd 0.13.6",
 ]
 
 [[package]]
@@ -2079,8 +2080,11 @@ dependencies = [
  "arrow-json",
  "arrow-schema",
  "blake3",
+ "fg-deps-dylib",
  "fg-logic",
  "fg-model",
+ "futures",
+ "lance",
  "serde",
  "serde_json",
  "tempfile",
@@ -2146,6 +2150,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "blake3",
+ "bytes",
  "fg-link",
  "fg-logic",
  "fg-model",
@@ -2170,6 +2175,7 @@ dependencies = [
  "arrow-json",
  "arrow-pyarrow",
  "arrow-schema",
+ "blake3",
  "fg-embed",
  "fg-lane",
  "fg-link",

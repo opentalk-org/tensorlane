@@ -63,6 +63,14 @@ fn profile_sizing_table() {
     assert_eq!(vars(&s(Profile::Cpu, l(8.0, 0), 64 * GB)), "1");
     assert_eq!(vars(&s(Profile::Gpu, l(8.0, 2), 64 * GB)), "4", "threads follow the worker's CPUs");
     assert!("io".parse::<Profile>().unwrap() == Profile::Io && "fast".parse::<Profile>().is_err());
+    assert_eq!(default_profile(None, 0).unwrap(), Profile::Cpu);
+    assert_eq!(default_profile(None, 1).unwrap(), Profile::Gpu, "auto-expose GPU when present");
+    assert_eq!(default_profile(Some("cpu"), 2).unwrap(), Profile::Cpu, "explicit profile wins");
+    assert_eq!(rss_cap(16 * GB, 200 << 20), 65, "tiny ETL op scales wide");
+    assert_eq!(rss_cap(16 * GB, 6 * GB), 2, "6 GB model on 16 GB node caps at 2");
+    assert_eq!(rss_cap(12 * GB, 10 * GB), 1, "10 GB model on 12 GB node stays at 1");
+    assert_eq!(rss_cap(0, 6 * GB), usize::MAX);
+    assert_eq!(rss_cap(16 * GB, 0), usize::MAX);
 }
 
 #[tokio::test]

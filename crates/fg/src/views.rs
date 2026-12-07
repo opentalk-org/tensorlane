@@ -7,35 +7,46 @@ use clap::{Arg, ArgMatches, Command};
 use fg_model::ids::JobId;
 use fg_model::{Error, Result};
 
-/// `(command, about, takes a job)`.
-pub(crate) const VIEWS: &[(&str, &str, bool)] = &[
-    ("top", "Show workers by state and each running job's progress", true),
-    ("nodes", "Show the nodes: health, resources and version", false),
-    ("leases", "Show each node's leases and generations", false),
-    ("errors", "Summarize a job's recorded failures", true),
-    ("graph", "Show what each step of a job read, wrote and waited for", true),
+/// `(parent, command, about, takes a job)`.
+pub(crate) const VIEWS: &[(&str, &str, &str, bool)] = &[
+    ("cluster", "top", "Show workers by state and each running job's progress", true),
+    ("cluster", "nodes", "Show the nodes: health, resources and version", false),
+    ("job", "errors", "Summarize a job's recorded failures", true),
+    ("job", "graph", "Show what each step of a job read, wrote and waited for", true),
 ];
 
-/// `root` with the view commands; `located` adds the location flags every client command takes.
+/// `root` with the view commands attached under `cluster` / `job`; `located` adds location flags.
 pub(crate) fn commands(mut root: Command, located: impl Fn(Command) -> Command) -> Command {
-    for (name, about, job) in VIEWS {
+    for (parent, name, about, job) in VIEWS {
         let mut c = Command::new(*name).about(*about);
         if *job {
-            c = c.arg(Arg::new("job"));
+            c = c.arg(Arg::new("job").help("Job ID (defaults to latest job)"));
         }
         if *name == "errors" {
-            c = c.arg(Arg::new("group-by").long("group-by").value_parser(["exception", "dataset"]));
-            c = c.arg(Arg::new("limit").long("limit").value_parser(clap::value_parser!(u64)));
+            c = c.arg(
+                Arg::new("group-by")
+                    .long("group-by")
+                    .value_parser(["exception", "dataset"])
+                    .help("Group errors by exception type or dataset"),
+            );
+            c = c.arg(
+                Arg::new("limit")
+                    .long("limit")
+                    .value_parser(clap::value_parser!(u64))
+                    .help("Maximum number of rows to display"),
+            );
         }
-        root = root.subcommand(located(c));
+        let sub = located(c);
+        root = root.mut_subcommand(*parent, |p| p.subcommand(sub));
     }
     root
 }
 
 /// The view a parsed command names: its query and its own matches.
 pub(crate) fn matched(m: &ArgMatches) -> Option<Result<(&'static str, String, &ArgMatches)>> {
-    let (name, leaf) = m.subcommand()?;
-    let (name, ..) = VIEWS.iter().find(|v| v.0 == name)?;
+    let (parent, sub) = m.subcommand()?;
+    let (name, leaf) = sub.subcommand()?;
+    let (_, name, ..) = VIEWS.iter().find(|v| v.0 == parent && v.1 == name)?;
     Some(query(name, leaf).map(|q| (*name, q, leaf)))
 }
 
@@ -54,9 +65,6 @@ pub(crate) fn query(name: &str, m: &ArgMatches) -> Result<String> {
             "SELECT id, host, alive, cpu, gpu, memory, budget, version, started, labels FROM fg.nodes \
                     ORDER BY id"
                 .into()
-        }
-        "leases" => {
-            "SELECT id AS node, leases FROM fg.nodes WHERE alive AND leases IS NOT NULL ORDER BY id".into()
         }
         "errors" => match m.get_one::<String>("group-by").map(String::as_str) {
             Some("exception") => format!(
@@ -89,7 +97,7 @@ pub(crate) fn array(lines: &str) -> String {
 pub(crate) async fn run((name, query, leaf): (&str, String, &ArgMatches)) -> Result<i32> {
     use std::io::IsTerminal;
     let json = leaf.get_flag("json") || name == "graph";
-    let conn = crate::connect(leaf, false).await?;
+    let conn = crate::connect_readonly(leaf, false).await?;
     loop {
         let rpc = fg_model::rpc::Rpc::Sql { query: query.clone(), params: "null".into(), ir: None };
         let (_, rows) = conn.rpc(rpc, vec![]).await?;

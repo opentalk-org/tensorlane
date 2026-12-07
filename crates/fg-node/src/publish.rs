@@ -48,7 +48,7 @@ pub struct Publisher {
     committed: BTreeSet<FileId>,
     unacked: packs::Unacked,
     landing: Vec<(u64, FileId, Put)>,
-    open_pack: Option<packs::OpenPack>,
+    open_pack: Option<blobs::OpenPack>,
     pub(crate) packed: Packed,
     store: Option<Store>,
     pub(crate) bundle: Owed,
@@ -335,8 +335,10 @@ impl Publisher {
         let p = &self.next;
         !(self.writing.is_empty()
             && self.open.is_empty()
+            && self.open_pack.is_none()
             && self.errors.is_empty()
             && p.files.is_empty()
+            && p.packs.is_empty()
             && p.cells.is_empty()
             && p.voids.is_empty()
             && p.links.is_empty()
@@ -379,22 +381,15 @@ impl Publisher {
     }
 }
 
+#[path = "blobs.rs"]
+mod blobs;
 #[path = "packs.rs"]
 mod packs;
+pub(crate) use blobs::Packed;
 pub(crate) use crate::reuse::{Flushed, Writer};
-pub(crate) use packs::Packed;
-use packs::{Put, data_file};
+use blobs::Put;
+use packs::{data_file, pos_at, pos_at_row};
 
 #[cfg(test)]
 #[path = "tests/publish.rs"]
 mod tests;
-
-fn pos_at(rows: &RecordBatch, last: bool) -> Option<Pos> {
-    let i = if last { rows.num_rows().checked_sub(1)? } else { (rows.num_rows() > 0).then_some(0)? };
-    pos_at_row(rows, i)
-}
-
-fn pos_at_row(rows: &RecordBatch, i: usize) -> Option<Pos> {
-    let list = rows.column_by_name("_pos")?.as_any().downcast_ref::<arrow_array::ListArray>()?;
-    Pos::from_arrow(&list.slice(i, 1)).ok()?.pop()
-}

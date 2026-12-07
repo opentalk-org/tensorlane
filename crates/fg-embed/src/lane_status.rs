@@ -248,24 +248,50 @@ pub fn format_status_report(r: &StatusReport) -> String {
     out.trim_end().to_owned()
 }
 
+fn clean_reason(s: &str) -> String {
+    // Strip internal writer hash suffixes like `table<-_55f0c669f450` -> `table`.
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("<-_") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 3..];
+        let hex_len = after.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+        rest = &after[hex_len..];
+    }
+    out.push_str(rest);
+    out.replace("never executed in store", "not run")
+        .replace("input table not yet seeded in store", "not seeded")
+}
+
 fn write_section(out: &mut String, title: &str, entries: &[TableStatusEntry]) {
-    let _ = writeln!(out, "\n{title} ({}):", entries.len());
     if entries.is_empty() {
-        let _ = writeln!(out, "  (none)");
         return;
     }
-    for e in entries {
-        let rows = e.rows.map_or_else(|| "-".into(), |n| format!("{n} rows"));
-        let bytes = e.bytes.map_or_else(|| "-".into(), fmt_bytes);
-        let job = e.job.as_deref().unwrap_or("-");
-        let loc = match (&e.source_file, e.line) {
+    let _ = writeln!(out, "\n{title} ({}):", entries.len());
+    let has_stats = entries.iter().any(|e| e.rows.is_some() || e.bytes.is_some() || e.job.is_some());
+    let locs: Vec<String> = entries
+        .iter()
+        .map(|e| match (&e.source_file, e.line) {
             (Some(f), Some(l)) => format!("{f}:{l}"),
             (Some(f), None) => f.clone(),
             _ => "-".into(),
-        };
-        let _ = write!(out, "  {:<22} {:<6} {:>10} {:>9}  job:{:<10}  {}", e.name, e.kind, rows, bytes, job, loc);
+        })
+        .collect();
+    let w_name = entries.iter().map(|e| e.name.len()).max().unwrap_or(4);
+    let w_kind = entries.iter().map(|e| e.kind.len()).max().unwrap_or(4);
+    let w_loc = locs.iter().map(String::len).max().unwrap_or(1);
+
+    for (e, loc) in entries.iter().zip(&locs) {
+        let _ = write!(out, "  {:<w_name$}  {:<w_kind$}", e.name, e.kind);
+        if has_stats {
+            let rows = e.rows.map_or_else(|| "-".into(), |n| format!("{n} rows"));
+            let bytes = e.bytes.map_or_else(|| "-".into(), fmt_bytes);
+            let job = e.job.as_deref().unwrap_or("-");
+            let _ = write!(out, "  {:>10}  {:>8}  {:<10}", rows, bytes, job);
+        }
+        let _ = write!(out, "  {:<w_loc$}", loc);
         if let Some(reason) = &e.reason {
-            let _ = write!(out, "  -- {reason}");
+            let _ = write!(out, "  {}", clean_reason(reason));
         }
         out.push('\n');
     }
@@ -363,7 +389,7 @@ pub async fn check_overwrite_guards(
         if store_label != code_kind {
             return Err(Error::Invalid(format!(
                 "refusing to overwrite '{name}': store has {store_label} table, code defines {code_kind} \
-                 (rename, run 'fg mv', or pass --refresh/--replace)"
+                 (rename, run 'fg table mv', or pass --refresh/--replace)"
             )));
         }
     }

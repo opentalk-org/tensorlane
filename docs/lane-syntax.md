@@ -230,13 +230,12 @@ storage chunks(store = "s3://bucket/chunks", index = ["chunk_id"], doc = "Docume
 
 // Worker pools (supports fn.* / call.* op refs and .tvar / env() sizing overrides)
 worker gpu_pool(
-  ops    = [nemotron_verbatim, enrich.*, al.*],
-  env    = "docker://ghcr.io/org/ml@sha256:012345...",
-  gpu    = 1,
-  cpu    = 4,
-  memory = env("GPU_MEM", default = 24GB),
-  count  = env("GPU_COUNT", default = 2),
-  hosts  = env("GPU_HOSTS", default = ["gpu-*"]),
+  ops   = [nemotron_verbatim, enrich.*, al.*],
+  vram  = 16GB,
+  cpu   = 4,
+  ram   = env("GPU_MEM", default = 24GB),
+  count = env("GPU_COUNT", default = 2),
+  hosts = env("GPU_HOSTS", default = ["gpu-*"]),
 )
 
 // Named run presets
@@ -280,11 +279,12 @@ let metrics *= { from sft_split[MetricRecord] }
 ```
 
 - **Structural subtyping (`fg check`):** When passing a table (`clips` or `stream(clips)`) or record literal to a Python op whose parameter is annotated with a `TypedDict`, `@dataclass`, `NamedTuple`, or `Protocol`, `fg check` checks fields structurally (width subtyping: extra columns and different class names are allowed; `int` satisfies `float`; `blob` and `bytes` are interchangeable; `T` satisfies `T?`; missing required fields or incompatible types fail).
-- **Pure-Python package generation (`fg codegen`):** Generates a zero-dependency PEP 621 / PEP 561 Python package from a `.tlane` entry file and all transitive `import`ed `.tlane` files:
+- **Pure-Python file generation (`fg codegen`):** Generates a single zero-dependency Python types file from a `.tlane` entry file and all transitive `import`ed `.tlane` files:
   ```sh
-  fg codegen types.tlane --out ./gen/audio_types [--package audio_types] [--style dataclass|typeddict]
+  fg codegen types.tlane --out ./my_pkg/schema.py [--style dataclass|typeddict]
   ```
   Default `--style` is `dataclass` (preserves runtime `type(x).__name__` for typed stream splits); `--style typeddict` emits `TypedDict` classes.
+- **Type hygiene (`fg check`):** Rejects 1-field wrapper `type`s, `status`+`error`/`reason` wrappers, and nesting depth > 2 (flatten structs or normalize `list[Struct]` into a child table). Warns when a `type` mixes heavy payloads (`path`/`blob`/`bytes`/`tensor`) with 4+ other fields, or when downstream consumers read disjoint subsets of a struct column's fields.
 
 ### 9. SQL View Hygiene (Enforced by `fg check`)
 

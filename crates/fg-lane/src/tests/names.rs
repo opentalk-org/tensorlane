@@ -62,7 +62,7 @@ fn explicit_namespace_overrides_file_stem_and_is_file_move_safe() {
     let root = dir.path();
     fs::write(
         root.join("prep_v2.tlane"),
-        "namespace prep\ntype Row { id: str }\nlet docs $= Row { id: str }\n",
+        "namespace prep\ntype Row { id: str, val: int }\nlet docs $= Row { id: str, val: int }\n",
     )
     .unwrap();
     let resolved = load_project(&root.join("prep_v2.tlane")).unwrap();

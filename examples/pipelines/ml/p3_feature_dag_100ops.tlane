@@ -1,0 +1,173 @@
+// Pipeline 3: Mega DAG — 102-Op Multi-Stage Risk Feature Store & Rule DAG (600 orders)
+// Sibling Python implementation: ./p3_feature_dag_100ops.py
+//
+// Benchmark structure (102 ops + 2 SQL views):
+// - Stage 1 (24 ops, f01..f24): 4 parallel feature branches (Monetary, Geo/Net, Device/Session, Pay/Acct)
+// - Stage 2 (32 ops, m01..m32): branch-level transforms & composites (m15 = mid-DAG overwrite target)
+// - Stage 3 (24 ops, x01..x24): cross-domain merges + ~3.6 KiB packed feature dict (x24)
+// - Stage 4 (16 ops, r01..r16): fraud, compliance, ATO, and chargeback rule evaluators
+// - Stage 5 (6 ops, l01..l06): ensemble, policy, decision, ~2.6 KiB audit blob (l04), Value (l05), 1->N alerts (l06)
+//
+// Below represents all 4 branches and 5 stages concisely with the key/special ops (async, crashing,
+// heavy payloads, overwrite targets, Value reduce, 1->N fanout, and both SQL views); the full
+// 102-op benchmark repeats the same batched 1->1 column pattern across f01..f24, m01..m32, x01..x24, r01..r16.
+
+from python("./p3_feature_dag_100ops.py") import (
+    // Stage 1 representatives across all 4 branches
+    f01_usd_amount,
+    f02_log_amount,
+    f08_country_risk_wt,
+    f09_tz_offset_delta,
+    f10_asn_reputation,
+    f11_proxy_signal,
+    f12_geo_hash_vec,
+    f13_ua_family,
+    f18_device_embed_vec,
+    f20_avs_cvv_matrix,
+    f24_pay_history_profile,
+    // Stage 2 representatives (including mid-DAG overwrite target m15)
+    m01_usd_z,
+    m08_mon_composite,
+    m09_ip_ctry,
+    m10_asn_clean,
+    m11_proxy_tz,
+    m12_geo_vec_l1,
+    m15_geo_composite_v1 as m15_geo_composite,
+    m23_dev_composite,
+    m24_device_pack,
+    m31_pay_composite,
+    // Stage 3 representatives (cross-domain merges & packed feature dict)
+    x01_mon_dev,
+    x02_mon_pay,
+    x05_mon_geo,
+    x06_geo_dev,
+    x17_quad_a,
+    x19_quad_c,
+    x23_quad_g,
+    x24_full_feature_pack,
+    // Stage 4 representatives (rule evaluators)
+    r01_high_ticket_dev,
+    r05_geo_anomaly,
+    r08_crypto_burst,
+    r09_policy_mon,
+    r16_policy_pack_check,
+    // Stage 5 (all 6 final/leaf ops)
+    l01_ensemble_score,
+    l02_policy_score,
+    l03_final_decision,
+    l04_audit_reason_v1 as l04_audit_reason_blob,
+    l05_portfolio_value,
+    l06_high_risk_alerts,
+)
+
+// Root table schema owned by .tlane
+type FeatureOrder {
+    id: str
+    order_ts: int
+    customer_id: str
+    merchant: str
+    country: str
+    currency: str
+    amount_cents: int
+    items_count: int
+    payment_method: str
+    ip_addr: str
+    ua: str
+    screen_w: int
+    cookie_days: int
+    session_clicks: int
+    acct_days: int
+    email_domain: str
+    promo_uses: int
+    avs_ok: bool
+    cvv_ok: bool
+    bin_num: int
+    tz_delta_h: int
+    hist_amts: list[int]
+}
+
+// Editable root table (seeded by make_orders(600), later appended +20 rows)
+let orders $~= FeatureOrder {
+
+    // Stage 1: 4 parallel feature branches (24 ops total in full benchmark)
+    f01 $= f01_usd_amount(orders.amount_cents, orders.currency)
+    f02 $= f02_log_amount(orders.amount_cents)
+    f08 $= f08_country_risk_wt(orders.country)
+    f09 $= f09_tz_offset_delta(orders.tz_delta_h)
+    f10 $= f10_asn_reputation(orders.id, orders.ip_addr)
+    f11 $= f11_proxy_signal(orders.ip_addr, orders.country)
+    f12 $= f12_geo_hash_vec(orders.ip_addr, orders.country)
+    f13 $= f13_ua_family(orders.ua)
+    f18 $= f18_device_embed_vec(orders.ua, orders.session_clicks, orders.cookie_days)
+    f20 $= f20_avs_cvv_matrix(orders.avs_ok, orders.cvv_ok)
+    f24 $= f24_pay_history_profile(orders.hist_amts, orders.payment_method)
+
+    // Stage 2: branch composites & mid-level transforms (32 ops total in full benchmark)
+    m01 $= m01_usd_z(orders.f01, orders.f02)
+    m08 $= m08_mon_composite(orders.m01, orders.f01, orders.f02)
+    m09 $= m09_ip_ctry(orders.screen_w, orders.f08)
+    m10 $= m10_asn_clean(orders.f10, orders.f08)
+    m11 $= m11_proxy_tz(orders.f11, orders.f09)
+    m12 $= m12_geo_vec_l1(orders.f12)
+    m15 $= m15_geo_composite(orders.m09, orders.m10, orders.m11, orders.m12)
+    m23 $= m23_dev_composite(orders.f13, orders.f02, orders.f08)
+    m24 $= m24_device_pack(orders.f18, orders.m23)
+    m31 $= m31_pay_composite(orders.f20, orders.f08, orders.f09)
+
+    // Stage 3: cross-domain merges & packed feature dict (24 ops total in full benchmark)
+    x01 $= x01_mon_dev(orders.m08, orders.m23)
+    x02 $= x02_mon_pay(orders.m08, orders.m31)
+    x05 $= x05_mon_geo(orders.m08, orders.m15)
+    x06 $= x06_geo_dev(orders.m15, orders.m23)
+    x17 $= x17_quad_a(orders.x01, orders.x02)
+    x19 $= x19_quad_c(orders.x05, orders.x06)
+    x23 $= x23_quad_g(orders.x01, orders.x05, orders.x06)
+    x24 $= x24_full_feature_pack(orders.m24, orders.x17, orders.x19, orders.x23)
+
+    // Stage 4: rule evaluators (16 ops total in full benchmark)
+    r01 $= r01_high_ticket_dev(orders.x17)
+    r05 $= r05_geo_anomaly(orders.x19)
+    r08 $= r08_crypto_burst(orders.x23)
+    r09 $= r09_policy_mon(orders.x01, orders.x02)
+    r16 $= r16_policy_pack_check(orders.x24)
+
+    // Stage 5: ensemble, policy, decision, and ~2.6 KiB audit blob
+    l01 $= l01_ensemble_score(
+        orders.r01, orders.r01, orders.r05, orders.r05,
+        orders.r05, orders.r08, orders.r08, orders.r08,
+    )
+    l02 $= l02_policy_score(
+        orders.r09, orders.r09, orders.r09, orders.r09,
+        orders.r16, orders.r16, orders.r16, orders.r16,
+    )
+    l03 $= l03_final_decision(orders.l01, orders.l02)
+    l04 $= l04_audit_reason_blob(orders.l01, orders.l02, orders.l03, orders.x24)
+}
+
+// Stage 5: stream-reduce Value (l05) and 1->N alerts expansion (l06)
+let l05_val $= l05_portfolio_value(stream(orders))
+
+let alerts $= {
+    from[key = "id"] l06_high_risk_alerts(
+        orders.id,
+        orders.merchant,
+        orders.l03,
+        orders.l01,
+    )
+}
+
+// SQL views
+let v_decision_rollup $= sql`
+    SELECT COALESCE(l03, 'null') AS _id,
+           l03 AS decision,
+           COUNT(*) AS n_orders,
+           ROUND(AVG(l01), 2) AS avg_ens
+    FROM ${orders}
+    GROUP BY l03
+`
+
+let v_flagged_orders $= sql`
+    SELECT _id, merchant, l01 AS ens_score, l02 AS pol_score, l03 AS decision
+    FROM ${orders}
+    WHERE l03 IN ('block', 'review')
+`

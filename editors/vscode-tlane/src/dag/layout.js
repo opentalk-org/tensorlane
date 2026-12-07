@@ -47,9 +47,12 @@ async function layoutComponent(compNodes, compEdges, edgeIndexMap) {
   };
   const inPortKey = (e) => {
     const dst = compNodeById.get(e.to);
-    if (dst && hasColumnRows(dst) && e.toPort && e.toPort.startsWith("inCol:")) {
-      const colName = e.toPort.slice(6);
-      if (visColSets.get(e.to).has(colName)) return `in:${e.to}:inCol:${colName}`;
+    if (dst && hasColumnRows(dst)) {
+      if (e.toPort && e.toPort.startsWith("inCol:")) {
+        const colName = e.toPort.slice(6);
+        if (visColSets.get(e.to).has(colName)) return `in:${e.to}:inCol:${colName}`;
+      }
+      return `in:${e.to}:__rows__`;
     }
     return `in:${e.to}:e${edgeIndexMap.get(e)}`;
   };
@@ -79,30 +82,46 @@ async function layoutComponent(compNodes, compEdges, edgeIndexMap) {
       }
 
       const order = portOrder && portOrder.get(n.id);
-      if (order && tableIns.length > 1) {
+      if (!isTbl && order && tableIns.length > 1) {
         tableIns.sort((a, b) => (order.get(inPortKey(a)) || 0) - (order.get(inPortKey(b)) || 0));
       }
-      if (tableIns.length > 1) needsPortOpt = true;
+      if (!isTbl && tableIns.length > 1) needsPortOpt = true;
 
       const usedOuts = new Set(allOuts.map(outPortKey));
       const primaryOutId = `out:${n.id}:__primary__`;
       const hasPrimaryOut = usedOuts.has(primaryOutId);
 
-      const box = computeNodeBox(n, tableIns.length, hasPrimaryOut);
+      const inSlotCount = isTbl ? (tableIns.length > 0 ? 1 : 0) : tableIns.length;
+      const box = computeNodeBox(n, inSlotCount, hasPrimaryOut);
       n.w = box.w;
       n.h = box.h;
       const ports = [];
 
-      tableIns.forEach((e, idx) => {
-        e.dstPortIdx = idx;
-        ports.push({
-          id: inPortKey(e),
-          ...(fixedPos ? { x: 0, y: box.bodyStartY + (idx + 0.5) * box.rowH } : {}),
-          width: 0,
-          height: 0,
-          layoutOptions: { "elk.port.side": "WEST" },
+      if (isTbl) {
+        if (tableIns.length > 0) {
+          tableIns.forEach((e) => {
+            e.dstPortIdx = 0;
+          });
+          ports.push({
+            id: `in:${n.id}:__rows__`,
+            ...(fixedPos ? { x: 0, y: box.bodyStartY + 0.5 * box.rowH } : {}),
+            width: 0,
+            height: 0,
+            layoutOptions: { "elk.port.side": "WEST" },
+          });
+        }
+      } else {
+        tableIns.forEach((e, idx) => {
+          e.dstPortIdx = idx;
+          ports.push({
+            id: inPortKey(e),
+            ...(fixedPos ? { x: 0, y: box.bodyStartY + (idx + 0.5) * box.rowH } : {}),
+            width: 0,
+            height: 0,
+            layoutOptions: { "elk.port.side": "WEST" },
+          });
         });
-      });
+      }
 
       if (hasPrimaryOut) {
         ports.push({

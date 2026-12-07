@@ -3,6 +3,7 @@
 use crate::ast::{Expr, File, FromSource, Item, Pattern, SqlPart, TableBlock, Tier, rename_item, subst_expr};
 use crate::check::Diag;
 use crate::dag::build_dag;
+use crate::manifest::{FgManifest, is_source_spec};
 use crate::names::{BindingOrigin, collect_origins, extract_namespace};
 use crate::parser::{ParseError, parse};
 use crate::tvar::{TvarBindings, check_ext_items, load_tvar_file};
@@ -36,12 +37,22 @@ pub struct Resolved {
     pub diags: Vec<Diag>,
     pub deps: BTreeMap<String, BTreeSet<String>>,
     pub order: Vec<String>,
+    pub fn_referenced: BTreeSet<String>,
 }
 
 /// Load a `.tlane`/`.trun`/`.lane` entry file, resolve all imports & `.tvar` files, expand `fn`/SQL,
 /// and validate the column-level DAG.
 pub fn load_project(entry: &Path) -> Result<Resolved, Error> {
-    let mut loader = Loader::default();
+    load_project_with_overrides(entry, &HashMap::new())
+}
+
+/// Like [`load_project`], but substitutes in-memory buffer text for any file present in `overrides`
+/// (used by `fg lsp` so live editor checks run the exact same pipeline as `fg check`).
+pub fn load_project_with_overrides(
+    entry: &Path,
+    overrides: &HashMap<PathBuf, String>,
+) -> Result<Resolved, Error> {
+    let mut loader = Loader { overrides: overrides.clone(), ..Default::default() };
     let canon = canonical(entry)?;
     let items = loader.load_file(&canon, None)?;
     resolve_items(canon, loader.files, items, loader.origins, loader.vars, loader.diags, &loader.globs)
@@ -57,6 +68,7 @@ pub fn resolve_file(file: File) -> Result<Resolved, Error> {
 
 #[derive(Default)]
 struct Loader {
+    overrides: HashMap<PathBuf, String>,
     files: Vec<PathBuf>,
     loaded: HashSet<PathBuf>,
     visiting: Vec<PathBuf>,
@@ -77,8 +89,10 @@ impl Loader {
         self.visiting.push(path.to_path_buf());
         self.files.push(path.to_path_buf());
 
-        let src =
-            std::fs::read_to_string(path).map_err(|source| Error::Io { path: path.to_path_buf(), source })?;
+        let src = match self.overrides.get(path) {
+            Some(s) => s.clone(),
+            None => std::fs::read_to_string(path).map_err(|source| Error::Io { path: path.to_path_buf(), source })?,
+        };
         let parsed = parse(&src).map_err(|source| Error::Parse { path: path.to_path_buf(), source })?;
         check_ext_items(path, &parsed.items, &mut self.diags);
         let ns = extract_namespace(path, &parsed.items, &mut self.diags);
@@ -98,13 +112,11 @@ impl Loader {
                 }
                 Item::ModImport { path: rel, glob, alias, .. } => {
                     if glob {
-                        let dir = base_dir.join(&rel);
+                        let dir = resolve_source_or_join(base_dir, &rel)?;
                         let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
                             .map_err(|source| Error::Io { path: dir.clone(), source })?
                             .filter_map(|e| e.ok().map(|e| e.path()))
-                            .filter(|p| {
-                                matches!(p.extension().and_then(|s| s.to_str()), Some("tlane" | "lane"))
-                            })
+                            .filter(|p| matches!(p.extension().and_then(|s| s.to_str()), Some("tlane" | "lane")))
                             .collect();
                         entries.sort();
                         let alias_name = alias.unwrap_or_else(|| {
@@ -115,13 +127,11 @@ impl Loader {
                             let stem = ep.file_stem().and_then(|s| s.to_str()).unwrap_or("item");
                             let mod_prefix = format!("{alias_name}.{stem}");
                             stems.push(mod_prefix.clone());
-                            let canon = canonical(&ep)?;
-                            out.extend(self.load_file(&canon, Some(&mod_prefix))?);
+                            out.extend(self.load_file(&canonical(&ep)?, Some(&mod_prefix))?);
                         }
                         self.globs.insert(alias_name, stems);
                     } else {
-                        let target = resolve_mod_path(base_dir, &rel)?;
-                        let canon = canonical(&target)?;
+                        let canon = canonical(&resolve_mod_path(base_dir, &rel)?)?;
                         out.extend(self.load_file(&canon, alias.as_deref())?);
                     }
                 }
@@ -154,20 +164,27 @@ fn canonical(path: &Path) -> Result<PathBuf, Error> {
     std::fs::canonicalize(path).map_err(|source| Error::Io { path: path.to_path_buf(), source })
 }
 
+fn resolve_source_or_join(base: &Path, rel: &str) -> Result<PathBuf, Error> {
+    if is_source_spec(rel) {
+        FgManifest::load(base).resolve_source_path(rel, base).map_err(|msg| Error::Io {
+            path: PathBuf::from(rel),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, msg),
+        })
+    } else {
+        Ok(base.join(rel))
+    }
+}
+
 fn resolve_mod_path(base: &Path, rel: &str) -> Result<PathBuf, Error> {
-    for p in [
-        base.join(rel),
-        base.join(format!("{rel}.tlane")),
-        base.join(format!("{rel}.trun")),
-        base.join(format!("{rel}.tvar")),
-        base.join(format!("{rel}.lane")),
-    ] {
-        if p.is_file() {
-            return Ok(p);
-        }
+    let stem = resolve_source_or_join(base, rel)?;
+    if stem.is_file() { return Ok(stem); }
+    let raw = stem.display().to_string();
+    for ext in ["tlane", "trun", "tvar", "lane"] {
+        let p = PathBuf::from(format!("{raw}.{ext}"));
+        if p.is_file() { return Ok(p); }
     }
     Err(Error::Io {
-        path: base.join(format!("{rel}.tlane")),
+        path: PathBuf::from(format!("{raw}.tlane")),
         source: std::io::Error::new(std::io::ErrorKind::NotFound, "module file not found"),
     })
 }
@@ -202,6 +219,7 @@ fn resolve_items(
     globs: &HashMap<String, Vec<String>>,
 ) -> Result<Resolved, Error> {
     let mut fns: HashMap<String, FnDef> = HashMap::new();
+    let mut fn_referenced: BTreeSet<String> = BTreeSet::new();
     let mut sql_snippets: HashMap<String, Vec<SqlPart>> = HashMap::new();
     let mut expanded = Vec::new();
 
@@ -210,6 +228,10 @@ fn resolve_items(
         match item {
             Item::Fn { name, params, body, ret, .. } => {
                 crate::plan::check_sql_fn_macro(&name, ret.as_ref(), &mut diags);
+                crate::check::collect_used_idents(&body, &mut fn_referenced);
+                if let Some(r) = &ret {
+                    crate::check::collect_expr_idents(r, &mut fn_referenced);
+                }
                 fns.insert(name, (params, body, ret));
             }
             Item::Let { pat, tier, value, span } => {
@@ -218,11 +240,7 @@ fn resolve_items(
                     && let Some((params, body, ret)) = fns.get(fn_name)
                 {
                     if args.len() != params.len() {
-                        return Err(Error::Arity {
-                            name: fn_name.clone(),
-                            expected: params.len(),
-                            got: args.len(),
-                        });
+                        return Err(Error::Arity { name: fn_name.clone(), expected: params.len(), got: args.len() });
                     }
                     let mut subst: HashMap<String, Expr> =
                         params.iter().zip(args.iter()).map(|(p, a)| (p.clone(), a.value.clone())).collect();
@@ -272,7 +290,7 @@ fn resolve_items(
 
     crate::types::expand_type_bindings(&mut expanded);
     let (deps, order) = build_dag(&expanded)?;
-    Ok(Resolved { entry, files, items: expanded, origins, vars, diags, deps, order })
+    Ok(Resolved { entry, files, items: expanded, origins, vars, diags, deps, order, fn_referenced })
 }
 
 fn normalize_shorthand(item: Item) -> Item {
@@ -283,18 +301,13 @@ fn normalize_shorthand(item: Item) -> Item {
             Expr::TableBlock(TableBlock { sources: vec![src], ..Default::default() }, s)
         }
         Expr::List(items, s) if items.iter().any(|e| matches!(e, Expr::Spread(..))) => {
-            let sources = items
-                .into_iter()
-                .map(|it| match it {
-                    Expr::Spread(inner, sp) => FromSource { key: None, expr: *inner, span: sp },
-                    other => FromSource { key: None, span: other.span(), expr: other },
-                })
-                .collect();
+            let sources = items.into_iter().map(|it| match it {
+                Expr::Spread(inner, sp) => FromSource { key: None, expr: *inner, span: sp },
+                other => FromSource { key: None, span: other.span(), expr: other },
+            }).collect();
             Expr::TableBlock(TableBlock { sources, ..Default::default() }, s)
         }
-        Expr::List(items, s) if tier.is_stored() => {
-            Expr::TableBlock(TableBlock { inline_rows: items, ..Default::default() }, s)
-        }
+        Expr::List(items, s) if tier.is_stored() => Expr::TableBlock(TableBlock { inline_rows: items, ..Default::default() }, s),
         other => other,
     };
     Item::Let { pat, tier, value: val, span }
@@ -311,32 +324,28 @@ fn record_snippet(pat: &Pattern, tier: Tier, val: &Expr, snippets: &mut HashMap<
 }
 
 fn is_sql_query(parts: &[SqlPart]) -> bool {
-    parts
-        .iter()
-        .find_map(|p| match p {
-            SqlPart::Text(t) if !t.trim().is_empty() => Some(t.trim_start()),
-            _ => None,
-        })
-        .is_some_and(|s| {
-            let head = s.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
-            head.eq_ignore_ascii_case("SELECT") || head.eq_ignore_ascii_case("WITH")
-        })
+    parts.iter().find_map(|p| match p {
+        SqlPart::Text(t) if !t.trim().is_empty() => Some(t.trim_start()),
+        _ => None,
+    }).is_some_and(|s| {
+        let head = s.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+        head.eq_ignore_ascii_case("SELECT") || head.eq_ignore_ascii_case("WITH")
+    })
 }
 
 fn expr_tuple_idents(expr: &Expr) -> Vec<String> {
     match expr {
         Expr::Ident(n, _) => vec![n.clone()],
-        Expr::Tuple(xs, _) => {
-            xs.iter().filter_map(|e| if let Expr::Ident(n, _) = e { Some(n.clone()) } else { None }).collect()
-        }
+        Expr::Tuple(xs, _) => xs.iter().filter_map(|e| match e {
+            Expr::Ident(n, _) => Some(n.clone()),
+            _ => None,
+        }).collect(),
         _ => Vec::new(),
     }
 }
 
 fn expand_globs_in_item(item: Item, globs: &HashMap<String, Vec<String>>) -> Item {
-    let Item::Let { pat, tier, value: Expr::TableBlock(mut tb, tspan), span } = item else {
-        return item;
-    };
+    let Item::Let { pat, tier, value: Expr::TableBlock(mut tb, tspan), span } = item else { return item };
     let mut new_sources = Vec::new();
     for src in tb.sources {
         if let Expr::Field { base, field, span: fspan } = &src.expr
@@ -346,11 +355,8 @@ fn expand_globs_in_item(item: Item, globs: &HashMap<String, Vec<String>>) -> Ite
             && let Some(stems) = globs.get(alias)
         {
             for stem in stems {
-                new_sources.push(FromSource {
-                    key: src.key.clone(),
-                    expr: Expr::Ident(format!("{stem}.{field}"), *fspan),
-                    span: src.span,
-                });
+                let expr = Expr::Ident(format!("{stem}.{field}"), *fspan);
+                new_sources.push(FromSource { key: src.key.clone(), expr, span: src.span });
             }
         } else {
             new_sources.push(src);
@@ -361,10 +367,10 @@ fn expand_globs_in_item(item: Item, globs: &HashMap<String, Vec<String>>) -> Ite
 }
 
 fn inline_sql_in_item(item: Item, snippets: &HashMap<String, Vec<SqlPart>>) -> Item {
-    if let Item::Let { pat, tier, value, span } = item {
-        return Item::Let { pat, tier, value: inline_sql(value, snippets), span };
+    match item {
+        Item::Let { pat, tier, value, span } => Item::Let { pat, tier, value: inline_sql(value, snippets), span },
+        other => other,
     }
-    item
 }
 
 fn inline_sql(expr: Expr, snippets: &HashMap<String, Vec<SqlPart>>) -> Expr {

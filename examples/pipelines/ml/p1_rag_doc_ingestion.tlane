@@ -1,0 +1,70 @@
+// Pipeline 1: RAG Document Ingestion & Chunking (Variable Data Sizes & Blobs)
+// Sibling Python implementation: ./p1_rag_doc_ingestion.py
+
+from python("./p1_rag_doc_ingestion.py") import (
+    mime_detect,
+    doc_type_classify,
+    extract_text,
+    detect_language,
+    enrich_metadata,
+    chunk_document,
+    _clean_chunk_v1 as clean_chunk,
+    count_tokens,
+    embed_chunks,
+    score_quality,
+    assign_tier,
+    corpus_stats,
+    shingle_signature,
+)
+
+// Root table schema owned by .tlane
+type Document {
+    id: str
+    title: str
+    file_path: Path
+    header: bytes
+    size_bytes: int
+}
+
+// Raw variable-size documents with blob paths and headers (seeded by generate_docs(260), +20 appended)
+let docs $~= Document {
+    mime $= mime_detect(docs.file_path, docs.header)
+    doc_type $= doc_type_classify(docs.mime, docs.size_bytes, docs.title)
+    text $= extract_text(docs.file_path, docs.mime)
+    lang $= detect_language(docs.text)
+    meta $= enrich_metadata(docs.title, docs.doc_type, docs.lang)
+}
+
+// 1->N variable-fanout chunked text segments (1-80 chunks/doc)
+let chunks $= {
+    from[key = none] chunk_document(docs.text, docs.doc_type, docs.title)
+
+    cleaned $= clean_chunk(chunks.raw_chunk)
+    token_count $= count_tokens(chunks.cleaned)
+    embedding $= embed_chunks(chunks.cleaned)
+    quality $= score_quality(chunks.cleaned, chunks.token_count, chunks.embedding)
+    tier $= assign_tier(chunks.quality, chunks.token_count)
+    shingle_sig $= shingle_signature(chunks.cleaned)
+}
+
+// Indexed high-quality RAG chunks joined with doc metadata
+let high_quality_chunks $= sql`
+    SELECT chunk._id, chunk._parent AS doc_id, doc.doc_type, doc.lang,
+           chunk.token_count, chunk.quality, chunk.tier
+    FROM ${chunks} chunk
+    JOIN ${docs} doc ON chunk._parent = doc._id
+    WHERE chunk.quality >= 0.40 AND chunk.token_count >= 10
+`
+
+// Per-document chunk rollup metrics
+let doc_rollup $= sql`
+    SELECT chunk._parent AS _id,
+           count(*) AS chunk_count,
+           sum(chunk.token_count) AS total_tokens,
+           avg(chunk.quality) AS avg_quality
+    FROM ${chunks} chunk
+    GROUP BY chunk._parent
+`
+
+// Corpus-wide chunk statistics Value op
+let stats_val $= corpus_stats(stream(chunks))

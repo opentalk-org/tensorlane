@@ -249,7 +249,7 @@ pub(crate) const DATASETS: [(&str, &str); 3] = [
         "id utf8?, job utf8?, op utf8?, op_key utf8?, call_key utf8?, partition u32?, worker utf8?, attempt u32?,
          started ts?, finished ts?, status utf8?, rows_in u64?, rows_out u64?, rows_cached u64?, cursor utf8?,
          gpu_seconds f64?, wait_s f64?, blob_s f64?, worker_s f64?, transfer_s f64?, bytes_in u64?, bytes_out u64?,
-         args map?",
+         peak_ram_bytes u64?, peak_vram_bytes u64?, args map?",
     ),
     (LOGS, "job utf8?, op utf8?, worker utf8?, process utf8?, time ts?, stream utf8?, line utf8?"),
 ];

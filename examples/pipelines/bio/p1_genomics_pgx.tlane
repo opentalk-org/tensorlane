@@ -1,0 +1,176 @@
+# Pipeline 1: Clinical Genomics Variant Annotation & Cohort Pharmacogenomics (PGx).
+# Faithful .tlane translation of p1_genomics_pgx.py (post-evolution steady state).
+
+from python("./p1_genomics_pgx.py") import (
+    parse_hgvs_batch as parse_hgvs,
+    qc_metrics_batch as qc_metrics,
+    ConsequenceScorer,
+    af_rarity_batch as af_rarity_score,
+    PathogenicityScorer,
+    gene_baseline_batch as gene_baseline_risk,
+    drug_severity_batch as drug_severity,
+    clinvar_enrich,
+    protein_domain_batch as protein_domain_check,
+    cohort_risk_summary,
+    expand_dosing_recs as dosing_recommendations,
+    gene_burden_stream as gene_burden_rank,
+    clinical_brief_adhoc,
+    compute_composite_priority as composite_priority,
+)
+
+op consequence_score = ConsequenceScorer(splice_weight = 0.92, lof_weight = 0.98)
+op pathogenicity_model = PathogenicityScorer(version_bias = 0.05)
+
+# ── Root table schemas & bindings ─────────────────────────────────────────────
+
+type VariantCall {
+    id: str
+    chrom: str
+    pos: int
+    ref: str
+    alt: str
+    gene: str
+    depth: int
+    alt_reads: int
+    qual: float
+    mq: float
+    af: float
+    consequence_raw: str
+    cohort_id: str
+}
+
+type GenePanelEntry {
+    id: str
+    gene: str
+    pathway: str
+    pli_score: float
+    haploinsufficient: bool
+    panel_tier: int
+}
+
+type DrugRule {
+    id: str
+    gene: str
+    consequence_class: str
+    drug_name: str
+    dose_factor: float
+    clinical_note: str
+}
+
+let variants $~= VariantCall {
+    parsed $= parse_hgvs(variants.chrom, variants.pos, variants.ref, variants.alt)
+    qc $= qc_metrics(variants.depth, variants.alt_reads, variants.qual, variants.mq)
+    cons $= consequence_score(variants.consequence_raw, variants.parsed.is_snv)
+    af_rarity $= af_rarity_score(variants.af)
+    pathogenicity $= pathogenicity_model(variants.qc, variants.cons, variants.af_rarity)
+    # Exploratory column added during Phase 4 schema evolution (dropped after verification)
+    composite_priority $= composite_priority(variants.pathogenicity.score, variants.af_rarity)
+}
+
+let gene_panel $~= GenePanelEntry {
+    risk_weight $= gene_baseline_risk(
+        gene_panel.pli_score,
+        gene_panel.haploinsufficient,
+        gene_panel.panel_tier,
+    )
+}
+
+let drug_rules $~= DrugRule {
+    severity $= drug_severity(drug_rules.dose_factor, drug_rules.consequence_class)
+}
+
+# ── Stored SQL views ──────────────────────────────────────────────────────────
+
+let gene_summary $= sql`
+    SELECT
+        gene AS _id,
+        gene,
+        COUNT(*) AS variant_count,
+        AVG(pathogenicity.score) AS mean_path_score,
+        SUM(CASE WHEN pathogenicity.actionable THEN 1 ELSE 0 END) AS actionable_count
+    FROM ${variants}
+    WHERE pathogenicity IS NOT NULL
+    GROUP BY gene
+`
+
+let high_impact_candidates $= sql`
+    SELECT
+        var._id AS _id,
+        var.gene AS gene,
+        var.pos AS pos,
+        var.alt AS alt,
+        var.cohort_id AS cohort_id,
+        var.parsed.hgvs_key AS hgvs_key,
+        var.cons.consequence_class AS consequence_class,
+        var.pathogenicity.score AS path_score,
+        gp.pathway AS pathway,
+        gp.risk_weight AS gene_risk
+    FROM ${variants} var
+    JOIN ${gene_panel} gp ON var.gene = gp.gene
+    WHERE var.pathogenicity.actionable = true
+      AND gp.panel_tier <= 2
+`
+
+# ── Downstream Value, 1->N table, and partitioned stream ──────────────────────
+
+let cohort_val $= cohort_risk_summary(stream(high_impact_candidates))
+
+let dosing_recs $= {
+    from dosing_recommendations(
+        high_impact_candidates._id,
+        high_impact_candidates.gene,
+        high_impact_candidates.pos,
+        high_impact_candidates.alt,
+        high_impact_candidates.hgvs_key,
+        high_impact_candidates.consequence_class,
+        high_impact_candidates.path_score,
+        high_impact_candidates.gene_risk,
+        key = "rec_id",
+    )
+
+    clinvar $= clinvar_enrich(
+        dosing_recs._id,
+        dosing_recs.alt,
+        dosing_recs.hgvs_key,
+        "transient_state",
+    )
+    domain $= protein_domain_check(
+        dosing_recs.pos,
+        dosing_recs.gene,
+        dosing_recs.priority,
+    )
+    # Single-use ad-hoc formatter column (Phase 6)
+    brief $= clinical_brief_adhoc(
+        dosing_recs.gene,
+        dosing_recs.priority,
+        dosing_recs.domain.ddg_kcal,
+    )
+}
+
+let gene_burden $= gene_burden_rank(stream(dosing_recs, by = "gene"))
+
+# ── Unstored views & ad-hoc SQL ───────────────────────────────────────────────
+
+let patient_report = sql`
+    SELECT
+        rec._id || ':' || rule._id AS _id,
+        rec.variant_id AS variant_id,
+        rec.gene AS gene,
+        rule.drug_name AS drug_name,
+        rule.dose_factor AS dose_factor,
+        rule.severity AS severity,
+        rec.priority AS priority,
+        rec.evidence_stars AS evidence_stars
+    FROM ${dosing_recs} rec
+    JOIN ${drug_rules} rule
+      ON rec.gene = rule.gene AND rec.consequence_class = rule.consequence_class
+`
+
+let top_genes = sql`
+    SELECT gs.gene, gs.variant_count, gs.actionable_count, gp.pathway,
+           RANK() OVER (PARTITION BY gp.pathway ORDER BY gs.actionable_count DESC) AS pw_rank
+    FROM ${gene_summary} gs
+    JOIN ${gene_panel} gp ON gs.gene = gp.gene
+    ORDER BY gs.actionable_count DESC, gs.gene ASC
+    LIMIT 10
+`

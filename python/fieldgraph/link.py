@@ -8,10 +8,9 @@ import sys
 import tempfile
 import time
 
-import blake3
 import pyarrow as pa
 
-from fieldgraph import codec, tensor
+from fieldgraph import _native, codec, tensor
 from fieldgraph.blob import Blob
 
 PUT, CHUNK, QUICK, SLOW, KEEP = 8 << 20, 8192, 0.025, 0.2, 16 << 20
@@ -235,13 +234,5 @@ def seed_all(seed: int) -> None:
             s(seed)
 
 
-def _derive(tag: bytes, *parts: bytes) -> bytes:
-    h = blake3.blake3()
-    for part in (tag, *parts):
-        h.update(len(part).to_bytes(4, "little") + part)
-    return h.digest()[:16]
-
-
 def link_seed(call_key: str, state: bytes) -> int:
-    key = _derive(b"fg-link", bytes.fromhex(call_key), blake3.blake3(state).digest()[:16])
-    return int.from_bytes(blake3.blake3(b"fg-seed" + key).digest()[:8], "little")
+    return _native.link_seed(call_key, state)

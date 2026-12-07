@@ -47,6 +47,25 @@ fn visible_devices_narrow_the_count() {
     let _ = count();
 }
 
+#[test]
+fn idle_timeout_resolves_gpu_and_cpu_workers() {
+    let base = Duration::from_secs(60);
+    assert_eq!(resolve_idle_timeout(base, false, None, None), Duration::from_secs(60));
+    assert_eq!(resolve_idle_timeout(base, true, None, None), Duration::from_millis(DEFAULT_GPU_IDLE_MS));
+    assert_eq!(resolve_idle_timeout(base, true, None, Some("5000")), Duration::from_secs(5));
+    assert_eq!(resolve_idle_timeout(base, true, None, Some("0")), Duration::ZERO);
+    assert_eq!(resolve_idle_timeout(base, false, None, Some("5000")), Duration::from_secs(60));
+    assert_eq!(resolve_idle_timeout(base, false, Some("30000"), None), Duration::from_secs(30));
+    assert_eq!(resolve_idle_timeout(base, true, Some("3000"), None), Duration::from_secs(3));
+    assert_eq!(
+        resolve_idle_timeout(base, true, Some("120000"), None),
+        Duration::from_millis(DEFAULT_GPU_IDLE_MS)
+    );
+    assert_eq!(resolve_idle_timeout(base, true, Some("3000"), Some("45000")), Duration::from_secs(45));
+    assert_eq!(resolve_idle_timeout(base, false, Some("bad"), None), Duration::from_secs(60));
+    assert_eq!(resolve_idle_timeout(base, true, None, Some("")), Duration::from_millis(DEFAULT_GPU_IDLE_MS));
+}
+
 impl Pins {
     fn is_empty_of(&self, producer: u32, id: u64) -> bool {
         !self.0.lock().unwrap().get(&id).is_some_and(|p| p.producer == producer)

@@ -72,11 +72,11 @@ function collectSemanticTokens(text, filePath) {
     pushRange(parsed.namespaceDecl.nameRange, TOK.namespace, MOD_DECL);
   }
 
-  // C. Storage sigils (`*=`, `$=`, `~=`)
-  const sigilRe = /(\*=|\$=|~=)/g;
+  // C. Storage sigils (`$~=`, `$=`, `~=`)
+  const sigilRe = /(\$~=|\$=|~=)/g;
   let m;
   while ((m = sigilRe.exec(masked)) !== null) {
-    pushOffset(m.index, 2, TOK.keyword, 0);
+    pushOffset(m.index, m[0].length, TOK.keyword, 0);
   }
 
   // D. Named kwargs inside `(...)` or `[...]`: `key =`, `by =`, `max_items =`

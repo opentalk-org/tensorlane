@@ -1,0 +1,33 @@
+// Training is an ordinary generator over a stream: it yields metrics and
+// checkpoints as rows and returns its final weights. The `resume` type is
+// state, not a row: appended examples continue from the last `State` yielded.
+
+from python("./train.py") import (
+  train,
+)
+
+type Example {
+  id: str
+  y: float
+}
+
+type Metric {
+  step: int
+  loss: float
+}
+
+type Checkpoint {
+  step: int
+  weight: float
+}
+
+type State {
+  step: int
+  weight: float
+}
+
+let examples $~= Example
+
+let train_run $= train(stream(examples.y), resume = "start")
+let metrics $= train_run[Metric]
+let checkpoints $= train_run[Checkpoint]

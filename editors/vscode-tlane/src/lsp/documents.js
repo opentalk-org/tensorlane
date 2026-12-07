@@ -18,6 +18,17 @@ function createDocumentSync(hooks) {
 
   /** @type {Map<string, { uri: string, languageId: string, version: number, text: string }>} */
   const openDocs = new Map();
+  /** @type {Map<string, NodeJS.Timeout>} */
+  const changeTimers = new Map();
+  const CHANGE_DEBOUNCE_MS = 120;
+
+  function flushChange(uri) {
+    const t = changeTimers.get(uri);
+    if (t) {
+      clearTimeout(t);
+      changeTimers.delete(uri);
+    }
+  }
 
   function replayOpenDocuments() {
     for (const doc of openDocs.values()) {
@@ -63,16 +74,27 @@ function createDocumentSync(hooks) {
       text,
     });
     if (getState() === "ready") {
-      sendNotification("textDocument/didChange", {
-        textDocument: { uri, version },
-        contentChanges: [{ text }],
-      });
+      flushChange(uri);
+      changeTimers.set(
+        uri,
+        setTimeout(() => {
+          changeTimers.delete(uri);
+          const cur = openDocs.get(uri);
+          if (cur && getState() === "ready") {
+            sendNotification("textDocument/didChange", {
+              textDocument: { uri, version: cur.version },
+              contentChanges: [{ text: cur.text }],
+            });
+          }
+        }, CHANGE_DEBOUNCE_MS)
+      );
     }
   }
 
   function didSave(doc) {
     if (!doc || !doc.uri) return;
     const uri = doc.uri.toString();
+    flushChange(uri);
     const text = doc.getText();
     const prev = openDocs.get(uri);
     if (prev) prev.text = text;
@@ -87,6 +109,7 @@ function createDocumentSync(hooks) {
   function didClose(doc) {
     if (!doc || !doc.uri) return;
     const uri = doc.uri.toString();
+    flushChange(uri);
     openDocs.delete(uri);
     const diagCollection = getDiagCollection();
     if (diagCollection) {

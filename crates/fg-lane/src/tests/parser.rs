@@ -41,7 +41,7 @@ let upstream $= {
   tags: list[str]
 }
 
-let videos *= {
+let videos $~= {
   from[key = "vid"] search(queries.query)
   from models.*.metrics
   audio = download(videos.url)
@@ -91,7 +91,7 @@ let diff = sql(min_val = 10)`
 `
 let res ~= Embedder(device = "cuda")(docs.text)
 let split = route_events(stream(live, by = "user_id"))
-let metrics *= { from split[Metric] }
+let metrics $~= { from split[Metric] }
 let stats $= split.return
 let al = loop {
   let m $= train(stream(labeled))
@@ -102,7 +102,7 @@ let reranker = actor RerankService(model = al.m)
 tune embed(batch = Batch(max_items = 64, wait = 50ms), retries = 3, timeout = 30s)
 tune [clean, normalize](retries = 2)
 storage chunks(store = "s3://bucket/chunks", index = ["chunk_id"])
-worker gpu_pool(ops = [embed, enrich.*, al.*], memory = 24GB, count = 2)
+worker gpu_pool(ops = [embed, enrich.*, al.*], ram = 24GB, count = 2)
 run repair(chunks.emb, refresh = { embed = failed_rows })
 "#;
     let file = parse(src).unwrap();
@@ -187,6 +187,32 @@ let adj $= {
     let Expr::Record(fields, _) = &rows[0] else { panic!("expected record") };
     assert!(matches!(fields[1].1, Expr::Lit(Lit::Int(-5000), _)));
     assert!(matches!(fields[2].1, Expr::Lit(Lit::Float(v), _) if (v + 0.25).abs() < 1e-9));
+}
+
+#[test]
+fn lex_and_parse_all_tier_sigils_and_reject_star_eq() {
+    let src = "let a = 1\nlet b ~= 2\nlet c $= 3\nlet d $~= 4\n";
+    let toks = lex(src).unwrap();
+    let sigils: Vec<_> = toks
+        .iter()
+        .map(|t| &t.kind)
+        .filter(|k| matches!(k, TokenKind::Eq | TokenKind::TildeEq | TokenKind::DollarEq | TokenKind::DollarTildeEq))
+        .collect();
+    assert_eq!(
+        sigils,
+        vec![&TokenKind::Eq, &TokenKind::TildeEq, &TokenKind::DollarEq, &TokenKind::DollarTildeEq]
+    );
+    let file = parse(src).unwrap();
+    let tiers: Vec<Tier> = file
+        .items
+        .iter()
+        .map(|it| match it {
+            Item::Let { tier, .. } => *tier,
+            _ => panic!("expected let"),
+        })
+        .collect();
+    assert_eq!(tiers, vec![Tier::Ephemeral, Tier::Cached, Tier::Stored, Tier::DiskCached]);
+    assert!(parse("let bad *= { id: str }").is_err(), "*= must no longer parse as a tier sigil");
 }
 
 fn collect_lane_files(dir: &Path, out: &mut Vec<PathBuf>) {

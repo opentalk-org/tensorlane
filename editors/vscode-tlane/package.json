@@ -2,7 +2,7 @@
   "name": "tlane",
   "displayName": "Fieldgraph (.tlane)",
   "description": "Full IDE support for Fieldgraph .tlane dataflow files: fg lsp integration, Activity Bar explorer, interactive Pipeline DAG, multimodal SQL Table Explorer, live fg check diagnostics, and background fg plan sync overlay.",
-  "version": "1.8.3",
+  "version": "1.8.13",
   "publisher": "fieldgraph",
   "license": "Apache-2.0",
   "engines": {
@@ -175,7 +175,7 @@
       },
       {
         "command": "tlane.renameTable",
-        "title": "Fieldgraph: Rename Table (fg mv)",
+        "title": "Fieldgraph: Rename Table (fg table mv)",
         "icon": "$(edit)"
       }
     ],
@@ -294,7 +294,7 @@
         "tlane.strictCheck": {
           "type": "boolean",
           "default": true,
-          "description": "Pass `--strict` to `fg check` when running live diagnostics (lints missing Python return annotations and bare `dict`/`Any`)."
+          "description": "Strict checking is enabled by default in `fg check` / `fg lsp`. Set to `false` to pass `--no-strict` (not recommended)."
         },
         "tlane.store": {
           "type": "string",
@@ -310,43 +310,6 @@
           "type": "string",
           "default": "",
           "description": "Default Fieldgraph project name (`--project`) for `fg plan`, `fg sql`, and `fg preview`."
-        },
-        "tlane.profiles": {
-          "type": [
-            "array",
-            "object"
-          ],
-          "default": [],
-          "description": "Named Fieldgraph connection profiles (`{ name, store, cluster, project }`) selectable from the Activity Bar or `Fieldgraph: Switch Profile`.",
-          "items": {
-            "type": "object",
-            "properties": {
-              "name": {
-                "type": "string",
-                "description": "Profile name (e.g. `prod-gpu`, `staging`)."
-              },
-              "store": {
-                "type": "string",
-                "description": "Store path or URI (`--store`)."
-              },
-              "cluster": {
-                "type": "string",
-                "description": "Cluster URL (`--cluster`)."
-              },
-              "project": {
-                "type": "string",
-                "description": "Project name (`--project`)."
-              }
-            },
-            "required": [
-              "name"
-            ]
-          }
-        },
-        "tlane.activeProfile": {
-          "type": "string",
-          "default": "local",
-          "description": "Active Fieldgraph connection profile name (defaults to `local`)."
         },
         "tlane.enableLsp": {
           "type": "boolean",

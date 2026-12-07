@@ -199,7 +199,7 @@ fn analyze_target(ctx: &Ctx<'_>, target_nodes: &[Name], target_st: Option<&Store
     let mut root_causes: Vec<ExplainCause> = roots.into_iter().filter_map(|n| {
         let lbl = node_label(&n);
         let e = ctx.plan_map.get(lbl.as_str())?;
-        Some(ExplainCause { node: lbl, op_name: e.op_name.clone(), status: plan_status_str(e.status).into(), reason: cause_reason(e) })
+        Some(ExplainCause { node: lbl, op_name: e.op_name.clone(), status: plan_status_str(e.status).into(), reason: cause_reason(e, ctx.resolved) })
     }).collect();
     if let Some(tst) = target_st && !tst.input_versions.is_empty() {
         for root in &upstream_roots {
@@ -386,9 +386,16 @@ fn node_label(name: &Name) -> String {
 fn plan_status_str(s: PlanStatus) -> &'static str {
     match s { PlanStatus::Cached => "cached", PlanStatus::StaleOp => "stale_op", PlanStatus::StaleRecipe => "stale_recipe", PlanStatus::New => "new" }
 }
-fn cause_reason(e: &PlanEntry) -> String {
+fn cause_reason(e: &PlanEntry, resolved: &Resolved) -> String {
     match (e.status, e.op_name.as_deref()) {
-        (PlanStatus::StaleOp, Some(op)) => format!("op '{op}' op_key changed"),
+        (PlanStatus::StaleOp, Some(op)) => {
+            let reached = op_reached_symbols(resolved, op);
+            if reached.is_empty() {
+                format!("op '{op}' op_key changed")
+            } else {
+                format!("op '{op}' op_key changed (reached: {})", reached.join(", "))
+            }
+        }
         (PlanStatus::StaleOp, None) => "op_key changed".into(),
         (PlanStatus::StaleRecipe, Some(op)) => format!("op '{op}' arguments/constants changed (recipe_key)"),
         (PlanStatus::StaleRecipe, None) => "SQL view definition changed".into(),
@@ -396,5 +403,27 @@ fn cause_reason(e: &PlanEntry) -> String {
         (PlanStatus::New, None) => "never executed in store".into(),
         (PlanStatus::Cached, _) => "cached".into(),
     }
+}
+fn op_reached_symbols(resolved: &Resolved, op_name: &str) -> Vec<String> {
+    let base = resolved.entry.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut target = op_name.to_string();
+    for item in &resolved.items {
+        if let Item::OpDecl { name, value, .. } | Item::ActorDecl { name, value, .. } = item
+            && name == op_name
+            && let Some(cname) = crate::plan::callee_name(value)
+        {
+            target = cname.to_string();
+        }
+    }
+    for item in &resolved.items {
+        if let Item::PyImport { source, items, .. } = item
+            && let Some(sym) = items.iter().find(|s| s.local_name() == target)
+            && let Ok(path) = crate::pyast::resolve_py_source(source, base)
+            && let Some((_, reached)) = crate::pyast::op_key_for_path(&path, &sym.name)
+        {
+            return reached;
+        }
+    }
+    Vec::new()
 }
 fn is_ignored(name: &str) -> bool { name.starts_with('_') || name.starts_with("fg.") }

@@ -128,6 +128,9 @@ pub(crate) fn calls(op: &OpSpec, args: &CallArgs, calls: &[CallRecord]) -> Resul
     let seconds = |f: &dyn Fn(&fg_model::wire::CallStats) -> f64| -> ArrayRef {
         Arc::new(Float64Array::from_iter(calls.iter().map(|c| c.stats.as_ref().map(f))))
     };
+    let opt_u64 = |f: &dyn Fn(&fg_model::wire::CallStats) -> Option<u64>| -> ArrayRef {
+        Arc::new(UInt64Array::from_iter(calls.iter().map(|c| c.stats.as_ref().and_then(f))))
+    };
     let count = |f: &dyn Fn(&CallRecord) -> usize| -> ArrayRef {
         Arc::new(UInt64Array::from_iter_values(calls.iter().map(|c| f(c) as u64)))
     };
@@ -157,6 +160,8 @@ pub(crate) fn calls(op: &OpSpec, args: &CallArgs, calls: &[CallRecord]) -> Resul
         ("worker_s", seconds(&|s| s.worker_s), true),
         ("gpu_seconds", seconds(&|s| s.gpu_seconds), true),
         ("blob_s", seconds(&|s| s.blob_s), true),
+        ("peak_ram_bytes", opt_u64(&|s| s.peak_ram_bytes), true),
+        ("peak_vram_bytes", opt_u64(&|s| s.peak_vram_bytes), true),
         ("args", Arc::new(map.finish()), true),
     ])?))
 }

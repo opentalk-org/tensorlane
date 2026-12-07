@@ -89,6 +89,13 @@ impl<'a> Slots<'a> {
             return;
         }
         let slots = self.slots.read().unwrap();
+        let max_rss = slots
+            .iter()
+            .filter_map(|s| s.1.try_lock().ok()?.worker.as_ref().map(|w| w.tag.rss.load(Relaxed)))
+            .max()
+            .unwrap_or(0);
+        let budget = self.pool.as_ref().map_or(0, |p| p.shared.watched.lock().unwrap().budget);
+        let want = want.min(crate::budget::rss_cap(budget, max_rss));
         let cold0 = slots.first().is_some_and(|s| {
             s.1.try_lock().is_ok_and(|g| g.starting.as_ref().is_some_and(|h| !h.is_finished()))
         });
@@ -349,6 +356,14 @@ impl<'a> Slots<'a> {
     }
 
     pub(crate) async fn park(&self) {
+        self.park_where(|_| true).await;
+    }
+
+    pub(crate) async fn park_gpu(&self) {
+        self.park_where(|w| w.tag.serving.lock().unwrap().gpu).await;
+    }
+
+    async fn park_where(&self, pred: impl Fn(&Worker) -> bool) {
         let Some(procs) = &self.pool else { return };
         let slots = self.slots.read().unwrap().clone();
         for cell in slots {
@@ -358,6 +373,7 @@ impl<'a> Slots<'a> {
                 && s.down.is_none()
                 && !s.lost.load(Relaxed)
                 && open.available_permits() == self.depth as usize
+                && s.worker.as_ref().is_some_and(&pred)
                 && let Some(w) = s.worker.take()
             {
                 (s.link, s.lazy) = (None, true);

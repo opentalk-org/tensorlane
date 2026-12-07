@@ -71,8 +71,13 @@ impl Shared {
             let early: Option<&crate::column::Early<'_>> =
                 (turn.is_some() && self.columns.len() == 1).then_some(&early);
             let done = c.computed(batch, &skip, p, (turn, early)).await?;
-            if self.columns.len() > 16 {
+            let gpu_profile = c.stage.op.exec.profile.as_deref().is_some_and(|p| {
+                p.parse::<crate::budget::Profile>().ok() == Some(crate::budget::Profile::Gpu)
+            });
+            if self.columns.len() > 16 || (self.columns.len() > 1 && gpu_profile) {
                 c.slots.park().await;
+            } else if self.columns.len() > 1 {
+                c.slots.park_gpu().await;
             }
             if i + 1 < self.columns.len() {
                 fresh.insert(&c.stage.column, done.computed.iter().map(|r| *r as usize).chain(new).collect());

@@ -249,6 +249,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             let bundle = crate::rows::blob_rows(&batches)?.first().map(|b| b.0.to_owned());
             crate::indexes::define_writer(&s.catalog, &table, source, column, (&ir, bundle)).await?;
             s.place(&table, options.store.as_deref()).await?;
+            s.table_options(&table, &options, &[]).await?;
             reply(Reply::Done)
         }
         Rpc::DefineView { name, sql, params, ir } => {

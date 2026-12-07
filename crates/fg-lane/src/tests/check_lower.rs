@@ -119,6 +119,7 @@ def pair_op(x: str) -> tuple[str, str]:
         &lane_ok,
         r#"
 from python("./ops.py") import untyped_op, scalar_op, gen_op, agg_op, pair_op, Metric
+type Metric { latency: float, step: int }
 let src $= { id: str text: str }
 let items $= {
     from gen_op(src.text)
@@ -182,7 +183,7 @@ from python("./media.py") import download, transcribe
 let raw_a $= { id: str url: str }
 let raw_b $= { id: str url: str }
 
-let videos *= {
+let videos $~= {
     from raw_a
     from raw_b
     audio = download(videos.url)
@@ -196,10 +197,9 @@ let diff_view $= sql`
 
 worker gpu_pool(
     ops = [transcribe],
-    env = "docker://ghcr.io/org/ml@sha256:abc",
-    gpu = 1,
+    vram = 16GB,
     cpu = 4,
-    memory = 24GB,
+    ram = 24GB,
     count = 2,
     hosts = ["gpu-*"],
 )
@@ -284,7 +284,7 @@ run branch_a(raw_a, tag = "v2-release", limit = 50, follow = true)
 #[test]
 fn check_and_lower_real_p1_small_order_proto_lane() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
-    let lane_path = root.join("examples/pipelines/round1/p1_small_order_proto.trun");
+    let lane_path = root.join("examples/pipelines/finance/p1_small_order_proto.trun");
     let resolved = load_project(&lane_path).unwrap();
     let (report, diags) = check_partial(&resolved, true);
     let non_trun: Vec<_> = diags.iter().filter(|d| !d.message.contains("only allowed in .trun")).collect();
@@ -322,10 +322,13 @@ fn lower_round2_round3_fixes_abs_entry_hex_const_whole_row_and_over() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
 
     // 1. pipeline2_earth_obs: abs .py entry, 1->N over=Some("parcels"), whole-row Param::Map, by="region"
-    let p2 = root.join("examples/pipelines/round2/pipeline2_earth_obs.tlane");
+    let p2 = root.join("examples/pipelines/geospatial_robotics/pipeline2_earth_obs.tlane");
     let res2 = load_project(&p2).unwrap();
     let (rep2, d2) = check_partial(&res2, false);
-    assert!(d2.iter().all(|d| d.message.contains("only allowed in .trun")), "{d2:?}");
+    assert!(
+        d2.iter().all(|d| d.message.contains("only allowed in .trun") || d.message.contains("cannot pass whole table")),
+        "{d2:?}"
+    );
     let low2 = lower(&res2, &rep2);
 
     let parcels = "pipeline2_earth_obs.pipeline2_earth_obs.parcels";
@@ -375,7 +378,7 @@ fn lower_round2_round3_fixes_abs_entry_hex_const_whole_row_and_over() {
     );
 
     // 2. pipeline2_checkpoint_blobs_gc: const let bindings lowered to hex Arrow IPC Param::Constant
-    let p_ckpt = root.join("examples/pipelines/round3/pipeline2_checkpoint_blobs_gc.tlane");
+    let p_ckpt = root.join("examples/pipelines/ml/pipeline2_checkpoint_blobs_gc.tlane");
     let res_c = load_project(&p_ckpt).unwrap();
     let (rep_c, dc) = check_partial(&res_c, false);
     assert!(dc.iter().all(|d| d.message.contains("only allowed in .trun")), "{dc:?}");
@@ -396,7 +399,7 @@ fn lower_round2_round3_fixes_abs_entry_hex_const_whole_row_and_over() {
     assert_eq!((batch.num_rows(), batch.num_columns()), (1, 1));
 
     // 3. pipeline1_active_learning_loop: Rows("evals") has over == None (not Some("log_path"))
-    let p_rl = root.join("examples/pipelines/round3/pipeline1_active_learning_loop.tlane");
+    let p_rl = root.join("examples/pipelines/ml/pipeline1_active_learning_loop.tlane");
     let res_rl = load_project(&p_rl).unwrap();
     let (rep_rl, drl) = check_partial(&res_rl, false);
     assert!(drl.iter().all(|d| d.message.contains("only allowed in .trun")), "{drl:?}");
@@ -437,6 +440,8 @@ def run_stream(xs) -> Iterator[Metric | Alert]:
         &lane,
         r#"
 from python("./ops.py") import (Metric, Alert, run_stream)
+type Metric { step: int, loss: float }
+type Alert { code: str, score: float }
 let src $= { id: str }
 let raw $= run_stream(stream(src))
 let metrics $= { from raw[Metric] }
@@ -539,4 +544,484 @@ project("demo", store = "./.fg_store")
     let stale = plan_diff(&low, None, &[], &[("demo.pipe.items".into(), "y".into(), Key([7u8; 16]))]);
     let y = stale.entries.iter().find(|e| e.node == "demo.pipe.items.y").unwrap();
     assert_eq!(y.status, PlanStatus::StaleRecipe);
+}
+
+#[test]
+fn sql_view_key_is_ast_canonical() {
+    use crate::plan::sql_view_key;
+
+    let a = "SELECT id, score FROM items WHERE score > 0.5";
+    let b = "
+        -- leading comment
+        select
+            id,   /* inline comment */
+            score
+        from items
+        where score > 0.5 -- trailing comment
+    ";
+    let c = "SELECT id, score FROM items WHERE score > 0.8";
+
+    assert_eq!(sql_view_key(a, "{}"), sql_view_key(b, ""));
+    assert_ne!(sql_view_key(a, "{}"), sql_view_key(c, "{}"));
+
+    // Unexpanded template falls back to whitespace-collapsed canonicalization.
+    let tpl1 = "SELECT * FROM ${items}   WHERE   x = 1";
+    let tpl2 = "SELECT *\nFROM ${items}\nWHERE x = 1";
+    assert_eq!(sql_view_key(tpl1, "{}"), sql_view_key(tpl2, "{}"));
+}
+
+#[test]
+fn pyast_inheritance_yield_accuracy_and_type_aliases() {
+    let src = r#"
+from typing import Iterator, TypeAlias, TypedDict
+
+SCALE = 2.0
+TAG = "v1"
+type UserId = str
+Scores = dict[UserId, float]
+MaybeScores: TypeAlias = Scores | None
+type CycleNode = list[CycleNode]
+
+class BaseActor:
+    def __init__(self, model: str):
+        self.model = model
+
+    def __call__(self, text: UserId) -> Scores:
+        return {text: 1.0}
+
+class ChildActor(BaseActor):
+    def __init__(self, model: str, scale: float = 1.0):
+        super().__init__(model)
+
+class OverrideActor(BaseActor):
+    def __call__(self, text: str) -> int:
+        return len(text)
+
+@dataclass
+class BaseRec:
+    id: UserId
+    score: float
+
+@dataclass
+class ChildRec(BaseRec):
+    label: str
+
+class BaseTD(TypedDict):
+    id: str
+
+class ChildTD(BaseTD):
+    name: str
+
+@trace
+def dec_gen(text: str) -> Iterator[str]:
+    yield from text.split()
+
+class StreamActor:
+    @trace
+    def __call__(self, text: str) -> Iterator[str]:
+        yield text
+
+def gen_triple(x: str) -> Iterator[str]:
+    yield """hello
+world"""
+
+def not_a_gen_single_doc(x: int) -> int:
+    """Does not "yield" anything."""
+    # yield 1
+    s = "yield from x"
+    t = 'yield'
+    return x  # yield
+
+def not_a_gen_multi_doc(x: int) -> int:
+    """
+    Mentions yield
+    and yield from in docstring.
+    """
+    '''Also yield in single-triple docstring.'''
+    return x
+
+def aliased_fn(uid: UserId, prev: MaybeScores, node: CycleNode) -> list[Scores]:
+    return []
+"#;
+    let m = parse_python(src);
+
+    // 1. Inherited __call__ and record fields
+    let PySymbol::Class(child) = &m.symbols["ChildActor"] else { panic!("ChildActor") };
+    assert_eq!(child.init.as_ref().unwrap().params.len(), 2);
+    let inherited_call = child.call.as_ref().expect("ChildActor must inherit __call__");
+    assert_eq!(inherited_call.params[0].annotation.as_deref(), Some("str"));
+    assert_eq!(inherited_call.return_type.as_deref(), Some("dict[str, float]"));
+
+    let PySymbol::Class(over) = &m.symbols["OverrideActor"] else { panic!("OverrideActor") };
+    assert_eq!(over.call.as_ref().unwrap().return_type.as_deref(), Some("int"));
+
+    let PySymbol::Class(crec) = &m.symbols["ChildRec"] else { panic!("ChildRec") };
+    assert_eq!(crec.kind, PyRecordKind::Dataclass);
+    let crec_fields: Vec<(&str, &str)> =
+        crec.fields.iter().map(|f| (f.name.as_str(), f.annotation.as_str())).collect();
+    assert_eq!(crec_fields, vec![("id", "str"), ("score", "float"), ("label", "str")]);
+
+    let PySymbol::Class(ctd) = &m.symbols["ChildTD"] else { panic!("ChildTD") };
+    assert_eq!(ctd.kind, PyRecordKind::TypedDict);
+    let ctd_names: Vec<&str> = ctd.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(ctd_names, vec!["id", "name"]);
+
+    // 2. has_yield accuracy
+    assert!(m.symbols["dec_gen"].is_generator());
+    assert!(m.symbols["StreamActor"].is_generator());
+    assert!(m.symbols["gen_triple"].is_generator());
+    assert!(!m.symbols["not_a_gen_single_doc"].is_generator());
+    assert!(!m.symbols["not_a_gen_multi_doc"].is_generator());
+
+    // 3. Type aliases substituted in params & return types
+    let PySymbol::Func(afn) = &m.symbols["aliased_fn"] else { panic!("aliased_fn") };
+    assert_eq!(afn.params[0].annotation.as_deref(), Some("str"));
+    assert_eq!(afn.params[1].annotation.as_deref(), Some("dict[str, float] | None"));
+    assert_eq!(afn.params[2].annotation.as_deref(), Some("list[CycleNode]"));
+    assert_eq!(afn.return_type.as_deref(), Some("list[dict[str, float]]"));
+}
+
+#[test]
+fn fallback_stores_and_snapshot_spec_parsing() {
+    use crate::deploy::parse_fallback_spec;
+
+    assert_eq!(parse_fallback_spec("s3://org-prod@2026-12-05"), ("s3://org-prod", Some("2026-12-05")));
+    assert_eq!(parse_fallback_spec("s3://org-prod/sub@v2"), ("s3://org-prod/sub", Some("v2")));
+    assert_eq!(parse_fallback_spec("s3://org-prod"), ("s3://org-prod", None));
+    assert_eq!(parse_fallback_spec("s3://user@host/bucket"), ("s3://user@host/bucket", None));
+
+    let dir = tempdir().unwrap();
+    let lane = dir.path().join("pipe.tlane");
+    let trun = dir.path().join("pipe.trun");
+    std::fs::write(&lane, "let items $= [{ id = \"1\", x = 10 }]\n").unwrap();
+    std::fs::write(
+        &trun,
+        r#"
+import ./pipe.tlane
+project("demo", store = "./dev_store", fallback = ["s3://org-prod@2026-12-05", "./local_fb@snap1"])
+storage items(fallback = ["s3://extra-fb@v3", "s3://org-prod@2026-12-05"])
+"#,
+    )
+    .unwrap();
+
+    let resolved = load_project(&trun).unwrap();
+    let report = check(&resolved, false).unwrap();
+    let lowered = lower(&resolved, &report);
+
+    let expected_local =
+        format!("{}@snap1", std::fs::canonicalize(dir.path()).unwrap().join("local_fb").display());
+    assert_eq!(
+        lowered.fallback_stores,
+        vec![
+            "s3://org-prod@2026-12-05".to_string(),
+            expected_local,
+            "s3://extra-fb@v3".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn let_alias_chain_is_zero_cost_compile_time_alias() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("ops.py"),
+        r#"
+def fn1(x: str) -> str:
+    return x + "!"
+
+def fn2(y: str) -> str:
+    return y + "?"
+"#,
+    )
+    .unwrap();
+    let lane = dir.path().join("alias.tlane");
+    std::fs::write(
+        &lane,
+        r#"
+from python("./ops.py") import fn1, fn2
+let a = fn1("xd")
+let b = a
+let c = b
+let d $= fn2(c)
+"#,
+    )
+    .unwrap();
+    let resolved = load_project(&lane).unwrap();
+    let report = check(&resolved, true).unwrap();
+    let lowered = lower(&resolved, &report);
+
+    // Only `a` and `d` exist in the lowered graph; `b` and `c` emit zero nodes.
+    assert_eq!(lowered.graph.nodes.len(), 2, "expected only a and d, got {:?}", lowered.graph.nodes.keys().collect::<Vec<_>>());
+    let a_name = lowered
+        .graph
+        .nodes
+        .iter()
+        .find_map(|(n, node)| match (n, node) {
+            (Name::Value(v), Node::Value { op, .. }) if op.name == "fn1" => Some(v.clone()),
+            _ => None,
+        })
+        .expect("node a");
+    let d_node = lowered.graph.nodes.get(&Name::Value("d".into())).expect("node d");
+    let Node::Value { params, .. } = d_node else { panic!("expected Value node for d") };
+    assert_eq!(params.get("y"), Some(&Param::Value { value: a_name, fields: vec![] }));
+}
+
+#[test]
+fn cached_tier_persists_cells_without_becoming_top_level_target() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("ops.py"),
+        "def f(x: str) -> str:\n    return x\n",
+    )
+    .unwrap();
+    let lane = dir.path().join("tiers.tlane");
+    std::fs::write(
+        &lane,
+        r#"
+from python("./ops.py") import f
+let t $= {
+    id: str
+    eph = f(t.id)
+    cached ~= f(t.id)
+    stored $= f(t.id)
+}
+"#,
+    )
+    .unwrap();
+    let resolved = load_project(&lane).unwrap();
+    let report = check(&resolved, true).unwrap();
+    let lowered = lower(&resolved, &report);
+    let tbl = lowered.table_names["t"].clone();
+
+    let eph_col = lowered
+        .graph
+        .nodes
+        .values()
+        .find(|n| matches!(n, Node::Column { store: Store::Unstored, .. }));
+    assert!(eph_col.is_some(), "= column must be Store::Unstored");
+
+    let cached = lowered
+        .graph
+        .nodes
+        .get(&Name::Column { table: tbl.clone(), column: "cached".into() })
+        .expect("cached column");
+    assert!(matches!(cached, Node::Column { store: Store::Stored, .. }), "~= must persist cells (Store::Stored)");
+    assert!(
+        !lowered.graph.targets.contains(&Target::Column { table: tbl.clone(), column: "cached".into() }),
+        "~= must NOT be a top-level target"
+    );
+
+    let stored = lowered
+        .graph
+        .nodes
+        .get(&Name::Column { table: tbl.clone(), column: "stored".into() })
+        .expect("stored column");
+    assert!(matches!(stored, Node::Column { store: Store::Stored, .. }));
+    assert!(lowered.graph.targets.contains(&Target::Column { table: tbl, column: "stored".into() }));
+}
+
+#[test]
+fn version_at_lowering_and_derived_table_options() {
+    let tmp = tempdir().unwrap();
+    let lane = tmp.path().join("pipe.tlane");
+    std::fs::write(
+        &lane,
+        r#"
+let raw $= { id: str, text: str }
+let pinned $~= {
+  from raw@"v1"
+}
+"#,
+    )
+    .unwrap();
+    let trun = tmp.path().join("run.trun");
+    std::fs::write(
+        &trun,
+        r#"
+import ./pipe
+storage pinned(store = "s3://bucket/pinned")
+"#,
+    )
+    .unwrap();
+    let resolved = load_project(&trun).unwrap();
+    let report = check(&resolved, true).unwrap();
+    let lowered = lower(&resolved, &report);
+
+    let raw_g = &lowered.table_names["raw"];
+    let pinned_g = &lowered.table_names["pinned"];
+    let expected_writer = Name::Writer { table: pinned_g.clone(), source: format!("{raw_g}@v1") };
+    assert!(
+        lowered.graph.nodes.contains_key(&expected_writer),
+        "expected VersionAt writer {expected_writer:?}, got {:?}",
+        lowered.graph.nodes.keys().collect::<Vec<_>>()
+    );
+    let opts = lowered.table_options.get(pinned_g).expect("derived table_options must be populated");
+    assert_eq!(opts.disk_cache, Some(true));
+    assert_eq!(opts.store.as_deref(), Some("s3://bucket/pinned"));
+    assert!(!opts.create_only);
+    assert!(lowered.table_options.get(raw_g).is_some_and(|o| o.create_only));
+}
+
+#[test]
+fn unused_tlane_imports_ephemeral_lets_and_cross_file_row_tracking() {
+    let tmp = tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("helpers.py"),
+        r#"
+def read_two(r) -> str:
+    return f"{r.a}:{r.b}"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("ops.py"),
+        r#"
+from helpers import read_two
+
+def use_row(row) -> str:
+    return read_two(row)
+
+def unused_helper(x: str) -> str:
+    return x
+"#,
+    )
+    .unwrap();
+    let lane = tmp.path().join("pipe.tlane");
+    std::fs::write(
+        &lane,
+        r#"
+from python("./ops.py") import use_row, unused_helper
+
+let unused_tmp = 42
+let _ok_tmp = 1
+let wide $= {
+  id: str, a: str, b: str, c: str, d: str, e: str, f: str, g: str, h: str
+  out $= use_row(wide)
+}
+"#,
+    )
+    .unwrap();
+    let resolved = load_project(&lane).unwrap();
+    let (report, diags) = check_partial(&resolved, false);
+    assert!(
+        diags.iter().any(|d| d.message.contains("cannot pass whole table 'wide' to 'use_row'")),
+        "expected hard whole-table rejection, got {diags:?}"
+    );
+    let msgs: Vec<&str> = report.warnings.iter().map(|w| w.message.as_str()).collect();
+    assert!(msgs.iter().any(|m| m.contains("unused python import 'unused_helper'")), "warnings: {msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("unused ephemeral binding 'unused_tmp'")), "warnings: {msgs:?}");
+    assert!(!msgs.iter().any(|m| m.contains("_ok_tmp")), "warnings: {msgs:?}");
+    assert!(
+        msgs.iter().any(|m| m.contains("takes whole row 'wide'") && m.contains("a, b")),
+        "expected cross-file row tracking warning, got {msgs:?}"
+    );
+
+    // Ephemeral binding in an imported file or referenced inside an uncalled `fn` body must NOT warn.
+    let base_file = tmp.path().join("base.tlane");
+    std::fs::write(&base_file, "let shared_req = 123\nlet other_imported = 456\n").unwrap();
+    let lib_file = tmp.path().join("lib_fns.tlane");
+    std::fs::write(
+        &lib_file,
+        "import ./base.tlane\nlet local_for_fn = 789\nfn helper(x) {\n  let out = sql`SELECT * FROM ${shared_req} WHERE a = ${local_for_fn}`\n  return out\n}\n",
+    )
+    .unwrap();
+    let lib_rep = check(&load_project(&lib_file).unwrap(), true).expect("library fn file must check");
+    assert!(
+        lib_rep.warnings.is_empty(),
+        "imported or fn-referenced ephemeral bindings must not warn, got {:?}",
+        lib_rep.warnings
+    );
+    // Checking the imported library module directly (like VS Code LSP opening `base.tlane`)
+    // must also NOT warn on its exported top-level bindings.
+    let base_rep = check(&load_project(&base_file).unwrap(), true).expect("imported base file must check");
+    assert!(
+        base_rep.warnings.is_empty(),
+        "imported library module opened directly must not warn, got {:?}",
+        base_rep.warnings
+    );
+}
+
+#[test]
+fn storage_disk_and_cache_overrides() {
+    let tmp = tempdir().unwrap();
+    std::fs::write(tmp.path().join("ops.py"), "def f(x: str) -> str:\n    return x\n").unwrap();
+    let lane = tmp.path().join("pipe.tlane");
+    std::fs::write(
+        &lane,
+        r#"
+from python("./ops.py") import f
+let t $= {
+    id: str
+    c $= f(t.id)
+    e = f(t.id)
+}
+"#,
+    )
+    .unwrap();
+    let trun = tmp.path().join("run.trun");
+    std::fs::write(
+        &trun,
+        r#"
+import ./pipe
+storage t(disk = true)
+storage t.c(cache = false)
+storage t.e(cache = true)
+"#,
+    )
+    .unwrap();
+    let resolved = load_project(&trun).unwrap();
+    let report = check(&resolved, true).unwrap();
+    let lowered = lower(&resolved, &report);
+
+    let tbl = &lowered.table_names["t"];
+    assert_eq!(lowered.table_options[tbl].disk_cache, Some(true));
+
+    let c_node = lowered
+        .graph
+        .nodes
+        .get(&Name::Column { table: tbl.clone(), column: "c".into() })
+        .expect("c column");
+    assert!(
+        matches!(c_node, Node::Column { store: Store::Unstored, .. }),
+        "storage t.c(cache = false) must override $= to Store::Unstored"
+    );
+    assert!(
+        !lowered.graph.targets.contains(&Target::Column { table: tbl.clone(), column: "c".into() }),
+        "storage t.c(cache = false) must omit Target::Column"
+    );
+
+    let e_node = lowered
+        .graph
+        .nodes
+        .iter()
+        .find_map(|(k, v)| match (k, v) {
+            (Name::Column { table, column }, n @ Node::Column { .. }) if table == tbl && column != "c" => Some(n),
+            _ => None,
+        })
+        .expect("e column");
+    assert!(
+        matches!(e_node, Node::Column { store: Store::Stored, .. }),
+        "storage t.e(cache = true) must override = to Store::Stored"
+    );
+}
+
+#[test]
+fn worker_rejects_removed_env_gpu_and_memory_args() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("ops.py"), "def f(x: int) -> int:\n    return x\n").unwrap();
+    let trun = dir.path().join("p.trun");
+    std::fs::write(
+        &trun,
+        "from python(\"./ops.py\") import f\n\
+         let t = {\n  x: int\n  y $= f(t.x)\n}\n\
+         worker bad(ops = [f], env = \"./old\", gpu = 1, memory = 4GB)\n\
+         run r(t)\n",
+    )
+    .unwrap();
+    let resolved = load_project(&trun).unwrap();
+    let (_, diags) = check_partial(&resolved, true);
+    let msgs: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+    assert!(msgs.iter().any(|m| m.contains("'env =' is removed")), "expected env error, got {msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("vram = <size>")), "expected gpu error, got {msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("ram = <size>")), "expected memory error, got {msgs:?}");
 }

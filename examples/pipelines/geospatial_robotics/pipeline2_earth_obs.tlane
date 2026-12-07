@@ -1,0 +1,115 @@
+# Pipeline 2 (Complex, 15 ops): Satellite Earth Observation Parcel Imagery & Crop Health.
+# Faithful .tlane translation of pipeline2_earth_obs.py (v2 yield model, steady-state healthy ops).
+
+from python("./pipeline2_earth_obs.py") import (
+    _validate_tile_header as validate_tile_header,
+    _radiometric_calibrate_batch as radiometric_calibrate,
+    _compute_cloud_mask as compute_cloud_mask,
+    _compute_ndvi_stats_batch as compute_ndvi_stats,
+    _compute_evi_index as compute_evi_index,
+    _detect_moisture_stress as detect_moisture_stress,
+    _segment_canopy_oom_batch as segment_canopy_batch,
+    _classify_phenology_ok as classify_phenology,
+    _estimate_yield_v2 as estimate_parcel_yield,
+    _assess_parcel_risk as assess_parcel_risk,
+    _generate_crop_alerts as generate_crop_alerts,
+    CropAlert,
+    _score_alert_urgency as score_alert_urgency,
+    _dispatch_alert_payload as dispatch_alert_payload,
+    _build_region_digest as build_region_digest,
+    RegionDigest,
+    _compute_portfolio_kpi as compute_portfolio_kpi,
+)
+
+# ── Root table schema & binding (10 computed columns) ─────────────────────────
+
+type EarthObsParcel {
+    id: str
+    region: str
+    crop_type: str
+    acreage_ha: float
+    tile_tier: str
+    tile_mb: float
+    tile_path: bytes
+    preview_bytes: bytes
+}
+
+type TileHeader { n_pixels: int, n_bands: int, tier: str, bytes: int }
+type RadiometricCalibrated { mean_r: float, mean_g: float, mean_b: float, mean_nir: float, ndvi_bytes: bytes, batch_seen: int, tile_mb: float }
+type CloudMaskResult { cloud_frac: float, usable: bool, mean_r: float, mean_b: float, mean_nir: float, ndvi_bytes: bytes }
+type NdviStats { ndvi_mean: float, ndvi_p10: float, ndvi_p90: float, ndvi_std: float, n_samples: int }
+type MoistureStress { stress_score: float, stressed: bool, deficit: float, ndvi_mean: float, evi: float }
+type CanopySegmentation { canopy_cover: float, dense_cover: float, oom_batch_len: int, tier: str }
+type YieldEstimate { tons_per_ha: float, total_tons: float, model_ver: str }
+type ParcelRisk { risk_score: float, risk_band: str }
+type PortfolioKpi { parcels: int, total_acreage_ha: float, total_yield_tons: float, high_risk_parcels: int }
+type CropAlert { id: str, parcel_id: str, region: str, crop_type: str, severity: str, code: str, score: float }
+type RegionDigest { id: str, region: str, parcel_count: int, total_yield_tons: float, mean_ndvi: float, stressed_count: int }
+
+let parcels $~= EarthObsParcel {
+    header $= validate_tile_header(parcels.tile_path, parcels.tile_tier)
+    calibrated $= radiometric_calibrate(parcels.tile_path, parcels.header, parcels.tile_mb)
+    rad $= compute_cloud_mask(parcels.preview_bytes, parcels.calibrated)
+    ndvi_stats $= compute_ndvi_stats(parcels.rad.ndvi_bytes)
+    evi $= compute_evi_index(parcels.rad)
+    moisture $= detect_moisture_stress(parcels.ndvi_stats, parcels.evi, parcels.crop_type)
+    canopy $= segment_canopy_batch(
+        parcels.rad.ndvi_bytes,
+        parcels.tile_mb,
+        parcels.tile_tier,
+    )
+    phenology $= classify_phenology(parcels.moisture, parcels.canopy, parcels.crop_type)
+    yield_est $= estimate_parcel_yield(
+        parcels.acreage_ha,
+        parcels.crop_type,
+        parcels.phenology,
+        parcels.moisture,
+        parcels.canopy,
+    )
+    risk $= assess_parcel_risk(parcels.yield_est, parcels.moisture, parcels.rad)
+}
+
+# ── Graph group: typed 1->N alerts + urgency + payload ────────────────────────
+
+fn alerts_pipeline_graph(src_tbl) {
+    let raw = generate_crop_alerts(
+        src_tbl._id,
+        src_tbl.region,
+        src_tbl.crop_type,
+        src_tbl.moisture,
+        src_tbl.risk,
+        src_tbl.rad,
+        key = "id",
+    )
+    let crop_alerts $= {
+        from raw[CropAlert]
+
+        urgency $= score_alert_urgency(crop_alerts)
+        payload $= dispatch_alert_payload(
+            crop_alerts.parcel_id,
+            crop_alerts.code,
+            crop_alerts.severity,
+            crop_alerts.urgency,
+        )
+    }
+    return crop_alerts
+}
+
+let alerts $= alerts_pipeline_graph(parcels)
+
+# ── Typed partitioned stream, stored SQL view, and portfolio KPI Value ────────
+
+let digest_stream = build_region_digest(stream(parcels, by = "region"), key = "id")
+
+let region_digest $= digest_stream[RegionDigest]
+
+let regional_yield_view $= sql`
+    SELECT region AS _id,
+           region,
+           COUNT(*) AS n_parcels,
+           ROUND(SUM(acreage_ha), 1) AS total_ha
+    FROM ${parcels}
+    GROUP BY region
+`
+
+let portfolio_kpi $= compute_portfolio_kpi(stream(parcels))

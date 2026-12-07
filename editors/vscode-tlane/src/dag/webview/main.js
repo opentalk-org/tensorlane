@@ -162,7 +162,14 @@ searchInput.addEventListener("keydown", (ev) => {
 });
 
 document.addEventListener("keydown", (ev) => {
-  if (ev.key === "Escape") hideContextMenu();
+  if (ev.key === "Escape") {
+    hideContextMenu();
+    if (selectedNodeId) {
+      selectedNodeId = null;
+      invalidateMinimap();
+      scheduleRender();
+    }
+  }
   if (document.activeElement === searchInput) return;
   if (ev.key === "+" || ev.key === "=") zoomAt(1.2, viewW / 2, viewH / 2);
   else if (ev.key === "-") zoomAt(1 / 1.2, viewW / 2, viewH / 2);
@@ -318,7 +325,7 @@ function renderFrame() {
     ctx.translate(tx, ty);
     ctx.scale(scale, scale);
 
-    const lineage = getLineageSet(hoveredNodeId);
+    const lineage = getLineageSet(hoveredNodeId || selectedNodeId);
     drawGroups(viewBounds);
     drawEdges(lineage, viewBounds);
 

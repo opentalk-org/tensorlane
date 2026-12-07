@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+fg-deps-dylib.workspace = true
+futures.workspace = true
+lance.workspace = true
 fg-model.workspace = true
 fg-logic.workspace = true
 arrow-array.workspace = true

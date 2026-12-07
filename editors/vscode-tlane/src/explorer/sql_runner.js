@@ -206,7 +206,7 @@ async function handleDryRun(ctx, msg) {
 async function handleTraceRow(ctx, msg) {
   const { panel, fgBin, docUri, latestParsed, tableName, cwd, resolveLocationArgs } = ctx;
   const loc = resolveLocationArgs(docUri, latestParsed.project, true);
-  const args = ["trace", tableName, "--id", String(msg.rowId), ...loc.args];
+  const args = ["table", "trace", tableName, "--id", String(msg.rowId), ...loc.args];
   const res = await execFgAsync(fgBin, args, {
     cwd,
     timeout: 20000,

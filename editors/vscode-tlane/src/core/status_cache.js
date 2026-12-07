@@ -121,6 +121,13 @@ function invalidateStatusCache(trunPath) {
   else statusCache.clear();
 }
 
+/** @type {(() => any) | null} */
+let statusLspGetter = null;
+
+function setStatusLspClient(getter) {
+  statusLspGetter = typeof getter === "function" ? getter : null;
+}
+
 function fetchStatus(targetPath, cwd, opts = {}) {
   const force = Boolean(opts.force);
   const existing = statusCache.get(targetPath);
@@ -134,7 +141,34 @@ function fetchStatus(targetPath, cwd, opts = {}) {
   const loc = resolveLocationArgs(uri, null, false);
   const args = ["status", targetPath, "--json", ...loc.args];
 
+  const finishStatus = (state, resolve) => {
+    statusCache.set(targetPath, state);
+    inFlight.delete(targetPath);
+    for (const fn of listeners) {
+      try { fn(targetPath, state); } catch {}
+    }
+    resolve(state);
+  };
+
+  const lsp = statusLspGetter ? statusLspGetter() : null;
   const promise = new Promise((resolve) => {
+    if (lsp && lsp.isReady() && !loc.args.includes("--cluster")) {
+      lsp
+        .request("fg/status", {
+          filePath: targetPath,
+          store: loc.store || undefined,
+          project: loc.project || undefined,
+        })
+        .then((report) => {
+          const state = report ? parseStatusJson(JSON.stringify(report)) : emptyStatusState("Empty status output");
+          finishStatus(state || emptyStatusState("Empty status output"), resolve);
+        })
+        .catch((err) => {
+          const msg = String((err && err.message) || err || "fg status failed").split(/\r?\n/)[0];
+          finishStatus(emptyStatusState(msg), resolve);
+        });
+      return;
+    }
     cp.execFile(fgBin, args, { cwd, timeout: opts.timeout || 12000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
       let state;
       if (!err) {
@@ -147,12 +181,7 @@ function fetchStatus(targetPath, cwd, opts = {}) {
         const msg = String(stderr || stdout || err.message || "fg status failed").trim().split(/\r?\n/)[0];
         state = emptyStatusState(msg || "fg status failed");
       }
-      statusCache.set(targetPath, state);
-      inFlight.delete(targetPath);
-      for (const fn of listeners) {
-        try { fn(targetPath, state); } catch {}
-      }
-      resolve(state);
+      finishStatus(state, resolve);
     });
   });
 
@@ -176,6 +205,7 @@ function refreshStatusForActive(hintFilePath) {
 }
 
 module.exports = {
+  setStatusLspClient,
   statusCache,
   onStatusUpdated,
   inferStoreKind,

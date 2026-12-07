@@ -11,6 +11,10 @@ use fg_model::wire::DeviceRef;
 use fg_model::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
+use std::time::Duration;
+
+/// Default idle-eviction window for GPU workers so VRAM is reclaimed between sequential models.
+pub(crate) const DEFAULT_GPU_IDLE_MS: u64 = 15_000;
 
 /// Who reads a device column.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -117,6 +121,29 @@ fn visible(gpus: u32, mask: Option<&str>) -> u32 {
     // CUDA stops at the first invalid entry, such as "-1".
     let valid = mask.split(',').map(str::trim).take_while(|d| !d.is_empty() && !d.starts_with('-'));
     (valid.count() as u32).min(gpus)
+}
+
+/// Effective idle timeout for a pooled worker, honoring `FG_GPU_WORKER_IDLE_MS` (for GPU workers)
+/// and `FG_WORKER_IDLE_MS` (for all workers).
+pub(crate) fn idle_timeout(base: Duration, gpu: bool) -> Duration {
+    let worker = std::env::var("FG_WORKER_IDLE_MS").ok();
+    let gpu_env = std::env::var("FG_GPU_WORKER_IDLE_MS").ok();
+    resolve_idle_timeout(base, gpu, worker.as_deref(), gpu_env.as_deref())
+}
+
+fn resolve_idle_timeout(
+    base: Duration,
+    gpu: bool,
+    worker_ms: Option<&str>,
+    gpu_ms: Option<&str>,
+) -> Duration {
+    let parse = |s: Option<&str>| s.and_then(|v| v.trim().parse::<u64>().ok()).map(Duration::from_millis);
+    let general = parse(worker_ms).unwrap_or(base);
+    if gpu {
+        parse(gpu_ms).unwrap_or_else(|| general.min(Duration::from_millis(DEFAULT_GPU_IDLE_MS)))
+    } else {
+        general
+    }
 }
 
 #[cfg(test)]

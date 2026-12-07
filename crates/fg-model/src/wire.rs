@@ -230,13 +230,17 @@ pub type Checkpoint = Yield;
 /// Body `[value]`: a generator's or reduce's return value; `read` may be empty.
 pub type Return = Yield;
 
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct CallStats {
     pub worker_s: f64,
     pub gpu_seconds: f64,
     /// Seconds the call waited on its blob reads (`fg.calls.blob_s`).
     #[serde(default)]
     pub blob_s: f64,
+    #[serde(default)]
+    pub peak_ram_bytes: Option<u64>,
+    #[serde(default)]
+    pub peak_vram_bytes: Option<u64>,
 }
 
 /// `at` (O-D3): the blob's pack location, so a cold read needs no probe.

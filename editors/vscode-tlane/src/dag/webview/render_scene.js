@@ -237,7 +237,7 @@ function findEdgeEndpoints(e) {
         break;
       }
     }
-    if (!dstIn) dstIn = dst._inputs[0] || null;
+    if (!dstIn) dstIn = dst._inputs.find((inp) => inp.key === "__rows__") || dst._inputs[0] || null;
   }
   const txp = dstIn ? dstIn.x : dst.x;
   const typ = dstIn ? dstIn.y : dst.y + HEADER_H / 2;

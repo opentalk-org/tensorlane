@@ -91,10 +91,13 @@ async def _settle(out, emit):
     return out
 
 
-def _construct(o: LoadedOp, init: dict, seed: int, blob=None):
+def _construct(o: LoadedOp, init: dict, seed: int, blob_ctx=None):
     seed_all(seed)
     if (state := init.pop("__fg_resume", None)) is not None:
-        init[o.resume] = state_value(state, blob)
+        init[o.resume] = state_value(state, blob_ctx)
+    for v in init.values():
+        if isinstance(v, blob.Blob):
+            os.fspath(v)
     return o.fn(**init)
 
 
@@ -220,7 +223,7 @@ def _batch_values(o: LoadedOp, values, rows: int):
 
 
 def _send_stats(inbox: Inbox, start: float, gpu: float = 0.0, **extra) -> None:
-    inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": gpu, **extra}})
+    inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": gpu, **tensor.mem_stats(), **extra}})
 
 
 async def _actor(inbox: Inbox, o: LoadedOp, inst, meta, body, call_key: str) -> None:

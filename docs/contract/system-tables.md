@@ -211,6 +211,8 @@ Call/attempt records, including per-row batch timing where available. Recent rec
 | `transfer_s` | `float64` | yes | Seconds attributed to transfer, null when unavailable. |
 | `bytes_in` | `uint64` | yes | Input Arrow bytes. |
 | `bytes_out` | `uint64` | yes | Output Arrow bytes. |
+| `peak_ram_bytes` | `uint64` | yes | Worker process peak resident memory in bytes, null when unavailable. |
+| `peak_vram_bytes` | `uint64` | yes | Worker process peak CUDA memory allocated in bytes, null when unavailable. |
 | `args` | `map<string, string>` | yes | Map from argument name to textual value; null for records without a call site. |
 | `_id` | `string` | yes | Provider row identity. |
 | `_pos` | `list<int64>` | yes | Provider row position as a list of int64. |

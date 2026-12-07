@@ -253,6 +253,8 @@ pub struct WorkerDef {
     pub env: Option<String>,
     pub cpu: f64,
     pub gpu: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram: Option<String>,
     pub memory: String,
     pub count: u32,
     pub hosts: Vec<String>,

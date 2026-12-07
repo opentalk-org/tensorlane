@@ -1,0 +1,47 @@
+// Pipeline 2: Multimodal Media Asset Pipeline with Binary/Directory Blobs, Range Reads, Dedup & GC
+// Source: pipeline2_multimodal_blobs.py
+// Note: Dynamic blob generation, Null->Blob widening via append/update, drop("canary"),
+// and FG_RETENTION=0 blob pack GC are imperative test phases outside static .tlane.
+
+from python("./pipeline2_multimodal_blobs.py") import (
+  inspect_range_read,
+  passthrough_nested,
+  inspect_dir_blob,
+  slice_media,
+  pack_zip,
+  read_zip,
+)
+
+type MediaAsset {
+  id: str
+  kind: str
+  asset: blob?
+  bundle: blob?
+  aux: blob?
+}
+
+type ZipItem {
+  id: str
+}
+
+type CanaryBlob {
+  id: str
+  f: blob
+}
+
+let media $~= MediaAsset {
+  rinfo $= inspect_range_read(media.asset)
+  passed $= passthrough_nested(media.asset)
+  binfo $= inspect_dir_blob(media.bundle)
+}
+
+let media_chunks $= {
+  from[key = "chunk_id"] slice_media(media.id, media.asset)
+}
+
+let zip_test $~= ZipItem {
+  zp $= pack_zip(zip_test.id)
+  txt $= read_zip(zip_test.zp)
+}
+
+let canary $~= CanaryBlob

@@ -42,6 +42,9 @@ impl Client {
     pub(crate) fn catalog(&self) -> Option<&fg_store::catalog::Catalog> {
         self.catalog.as_ref()
     }
+    pub fn is_remote(&self) -> bool {
+        self.catalog.is_none()
+    }
     pub fn link(&self) -> Arc<Link> {
         self.link.lock().unwrap().clone()
     }
@@ -233,7 +236,7 @@ async fn send_blobs(stream: &Stream, blobs: Blobs<'_>) -> Result<()> {
     Ok(())
 }
 
-fn blob_frame(hash: ArrayRef, bytes: ArrayRef, tag: &str) -> Result<RecordBatch> {
+pub(crate) fn blob_frame(hash: ArrayRef, bytes: ArrayRef, tag: &str) -> Result<RecordBatch> {
     let b = RecordBatch::try_from_iter([("hash", hash), ("bytes", bytes)])?;
     let m = b.schema().as_ref().clone().with_metadata([(BLOBS.into(), tag.into())].into());
     Ok(b.with_schema(Arc::new(m))?)

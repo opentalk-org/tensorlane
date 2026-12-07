@@ -1,0 +1,15 @@
+// Op keys come from the code an op reaches: an edit recomputes its column,
+// reverting the edit is a cache hit, and batching never changes a key.
+
+from python("./cache.py") import (
+  size,
+)
+
+type Note {
+  id: str
+  text: str
+}
+
+let notes $~= Note {
+  size $= size(notes.text)
+}

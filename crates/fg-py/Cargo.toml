@@ -19,6 +19,7 @@ arrow-array.workspace = true
 arrow-json.workspace = true
 arrow-pyarrow.workspace = true
 arrow-schema.workspace = true
+blake3.workspace = true
 futures.workspace = true
 pyo3.workspace = true
 serde_json.workspace = true

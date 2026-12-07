@@ -20,7 +20,13 @@ fn call_records_carry_op_key_status_and_constant_args() -> Result<()> {
     let args = CallArgs::of(&params);
     let op = OpSpec::new("scaled", Key([7; 16]), "python", "m:scaled");
     let stats = |ok: bool| {
-        ok.then_some(fg_model::wire::CallStats { worker_s: 0.5, gpu_seconds: 0.25, blob_s: 0.125 })
+        ok.then_some(fg_model::wire::CallStats {
+            worker_s: 0.5,
+            gpu_seconds: 0.25,
+            blob_s: 0.125,
+            peak_ram_bytes: Some(512 << 20),
+            peak_vram_bytes: Some(1024 << 20),
+        })
     };
     let call = |attempt, ok| CallRecord {
         key: Key([9; 16]),
@@ -44,6 +50,10 @@ fn call_records_carry_op_key_status_and_constant_args() -> Result<()> {
     let measured = (text("worker_s", 1), text("gpu_seconds", 1), text("blob_s", 1), text("gpu_seconds", 0));
     let want = ("0.5".into(), "0.25".into(), "0.125".into(), "".into());
     assert_eq!(measured, want, "the worker's Stats, none for a failure");
+    assert_eq!(
+        (text("peak_ram_bytes", 1), text("peak_vram_bytes", 1), text("peak_ram_bytes", 0)),
+        ((512u64 << 20).to_string(), (1024u64 << 20).to_string(), "".into())
+    );
     let stored =
         fg_store::system::dataset_rows(fg_store::system::CALLS, &got, fg_model::ids::JobId(5), (1, 0))?;
     assert_eq!(stored.num_rows(), 2);

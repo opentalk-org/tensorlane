@@ -398,3 +398,30 @@ async fn secrets_and_store_keys_seal_under_the_state_key() {
     };
     assert!(ls.contains("s3://b") && ls.contains("\"secret\":true") && !ls.contains("SK-secret"), "{ls}");
 }
+
+#[tokio::test]
+async fn define_writer_persists_table_options() {
+    let (c, _store) = coordinator().await;
+    let mut g = GraphSpec::default();
+    g.column("t", "y", &OpSpec::new("emit", Key([4; 16]), "python", "m:emit"), &["x"]);
+    let options = fg_model::rpc::TableOptions {
+        disk_cache: Some(false),
+        doc: Some("derived table doc".into()),
+        ..Default::default()
+    };
+    c.control(
+        Rpc::DefineWriter {
+            table: "derived".into(),
+            source: "t".into(),
+            column: Some("y".into()),
+            options,
+            ir: g.encode(),
+        },
+        vec![],
+    )
+    .await
+    .unwrap();
+    let tbl = c.0.catalog.tables().await.unwrap().into_iter().find(|t| t.name == "derived").unwrap();
+    assert!(!tbl.disk_cache, "DefineWriter must persist disk_cache=false");
+    assert_eq!(tbl.doc.as_deref(), Some("derived table doc"));
+}

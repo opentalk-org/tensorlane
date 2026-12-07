@@ -34,13 +34,13 @@ const SYNTAX_HOVER_DOCS = {
   },
   let: {
     title: "Keyword `let`",
-    desc: "Binds a table, inline data table, SQL view, loop, or value with a storage tier sigil (`*=`, `$=`, `~=`, or `=`).",
+    desc: "Binds a table, inline data table, SQL view, loop, or value with a storage tier sigil (`$~=`, `$=`, `~=`, or `=`).",
     example: "let chunks $= { from chunk_doc(docs.text) }",
   },
   type: {
     title: "Keyword `type`",
     desc: "Declares a named record schema (`type Clip { id: str, ... }`) or union alias (`type Doc = Text | Image`) with structural subtyping; generates typed Python/Arrow models via `fg codegen`.",
-    example: "type Clip { id: str, audio: blob, text: str }\nlet clips *= Clip",
+    example: "type Clip { id: str, audio: blob, text: str }\nlet clips $~= Clip",
   },
   op: {
     title: "Keyword `op`",
@@ -84,13 +84,13 @@ const SYNTAX_HOVER_DOCS = {
   },
   storage: {
     title: "Keyword `storage`",
-    desc: "Configures table storage layout options such as scalar/vector indexes without changing op keys.",
-    example: 'storage chunks(index = ["doc_type"])',
+    desc: "Configures table storage layout and tier overrides (`cache`, `disk`, `index`, `store`, `doc`) without changing op keys.",
+    example: 'storage chunks(cache = true, disk = true, index = ["doc_type"])',
   },
   worker: {
     title: "Keyword `worker`",
-    desc: "Defines a worker pool and placement policy (replica count, memory, GPU) for a set of ops.",
-    example: "worker gpu_pool(ops = [embed_chunks], count = 2, memory = 16GB)",
+    desc: "Defines a worker pool and placement policy (replica count, VRAM, RAM, CPU) for a set of ops. Python dependencies are declared per-file via PEP 723 `# /// script`.",
+    example: "worker gpu_pool(ops = [embed_chunks], vram = 8GB, ram = 16GB, count = 2)",
   },
   run: {
     title: "Keyword `run`",
@@ -265,23 +265,23 @@ const SYNTAX_HOVER_DOCS = {
   // `worker` options
   ops: {
     title: "Option `ops` (`worker`)",
-    desc: "List of ops, `fn.*` graph scopes, or module bindings assigned to this worker pool. Narrower assignments win.",
-    example: "worker gpu_pool(ops = [embed, enrich.*], gpu = 1, memory = 24GB)",
+    desc: "List of ops, `fn.*` graph scopes, or `\"*\"` catch-all assigned to this worker pool. Narrower assignments win.",
+    example: "worker gpu_pool(ops = [embed, enrich.*], vram = 12GB, ram = 24GB)",
   },
   cpu: {
     title: "Option `cpu` (`worker`)",
     desc: "CPU cores reserved per worker process (default `1`). Placement option — never invalidates cache.",
-    example: "worker analysis(ops = [score], cpu = 4, memory = 8GB, count = 4)",
+    example: "worker analysis(ops = [score], cpu = 4, ram = 8GB, count = 4)",
   },
-  gpu: {
-    title: "Option `gpu` (`worker`)",
-    desc: "GPUs (or fractional GPU share like `0.5`) reserved per worker process (default `0`). Never invalidates cache.",
-    example: "worker gpu_pool(ops = [embed], gpu = 1, memory = 24GB, count = 2)",
+  vram: {
+    title: "Option `vram` (`worker`)",
+    desc: "GPU VRAM budget per worker process (`4GB`, `12GB`, `24GB`). Setting `vram` schedules on GPU nodes. Never invalidates cache.",
+    example: "worker gpu_pool(ops = [embed], vram = 12GB, ram = 24GB, count = 2)",
   },
-  memory: {
-    title: "Option `memory` (`worker`)",
+  ram: {
+    title: "Option `ram` (`worker`)",
     desc: "RAM budget per worker process (`512MB`, `4GB`, `24GB`; default `4GB`). Enforced by cgroup/RSS watcher.",
-    example: 'worker gpu_pool(ops = [embed], memory = env("GPU_MEM", default = 24GB))',
+    example: "worker gpu_pool(ops = [embed], vram = 12GB, ram = 24GB)",
   },
   count: {
     title: "Option `count` (`worker`)",
@@ -309,10 +309,15 @@ const SYNTAX_HOVER_DOCS = {
     desc: "Human-readable description stored in `fg.tables.doc` for catalog discovery.",
     example: 'storage recordings(doc = "Canonical deduplicated audio recordings")',
   },
-  disk_cache: {
-    title: "Option `disk_cache` (`storage`)",
-    desc: "Enables local worker NVMe caching for this table (shorthand: use `*=` on the `let` binding).",
-    example: "let chunks *= { from split_chunks(srcs.html) }",
+  cache: {
+    title: "Option `cache` (`storage`)",
+    desc: "Overrides per-target caching in `.trun` (`cache = true | false`) without editing `.tlane` or invalidating op keys.",
+    example: "storage clips(cache = true, disk = true)",
+  },
+  disk: {
+    title: "Option `disk` (`storage`)",
+    desc: "Overrides per-target disk persistence / local worker NVMe caching in `.trun` (`disk = true | false`) without invalidating op keys.",
+    example: "storage clips(cache = true, disk = true)",
   },
   // `run` options
   limit: {

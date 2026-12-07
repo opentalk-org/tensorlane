@@ -373,7 +373,7 @@ impl Parser {
             TokenKind::Eq => Tier::Ephemeral,
             TokenKind::TildeEq => Tier::Cached,
             TokenKind::DollarEq => Tier::Stored,
-            TokenKind::StarEq => Tier::DiskCached,
+            TokenKind::DollarTildeEq => Tier::DiskCached,
             _ => {
                 return Err(ParseError::at(
                     tok.span,

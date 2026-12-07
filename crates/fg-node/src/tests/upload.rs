@@ -93,6 +93,41 @@ async fn a_sibling_short_of_ids_publishes_every_table_so_the_refill_comes() {
     assert!(settled.expect("the sibling got an id from the refill").is_ok());
 }
 
+/// A primary holding the whole upload window (e.g. a blob larger than the window) must publish when
+/// a sibling needs window bytes for its own records, or the sibling blocks forever on `outbox.hold`.
+#[tokio::test]
+async fn a_sibling_short_of_window_publishes_every_table_so_room_comes() {
+    use crate::{engine::Sink, publish::Publisher};
+    let (node, coordinator) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await.unwrap();
+    let outbox = Outbox::new(Window::new(1024), 1..99);
+    let open = async |t: u64| node.open(&format!("publish/1/{t}")).await.unwrap();
+    let p1 = Publisher::new(GenId(1), TableId(1), open(1).await, outbox.clone());
+    let mut p2 = Publisher::new(GenId(1), TableId(2), open(2).await, outbox.sibling());
+    p2.errors_to = Some((fg_store::system::ERRORS, fg_model::ids::JobId(7), TableId(9), (0, 0)));
+    let names = ["_id", "column", "error_type", "message", "traceback"];
+    let text = |c: &str| -> ArrayRef { Arc::new(arrow_array::StringArray::from(vec![c])) };
+    let errors = RecordBatch::try_from_iter(names.map(|n| (n, text(n)))).unwrap();
+    let store = crate::engine::tests::store();
+    let mut sink = Sink::new(store.clone(), p1, mpsc::channel(1).0, Duration::from_secs(60));
+    sink.tables(vec![(p2, mpsc::channel(1).0)], Default::default());
+    let big = vec![0x42u8; 2048];
+    let hash = fg_store::blobs::hash(&big);
+    sink.publisher.checkpoint(&store, &hash, big).await.unwrap();
+    sink.publisher.siblings[0].fail(errors);
+    for _ in 0..2 {
+        let s = coordinator.accept().await.unwrap();
+        tokio::spawn(async move {
+            while let Ok(Some(msg)) = s.recv().await {
+                if let Msg::Part(p) = msg {
+                    drop(s.send(Msg::Ack { seq: p.seq, ids: 0..0, blocks: 0..0, siblings: vec![] }).await);
+                }
+            }
+        });
+    }
+    let settled = tokio::time::timeout(Duration::from_secs(5), sink.settle_all()).await;
+    assert!(settled.expect("the sibling got window room after primary published").is_ok());
+}
+
 type Pushing = (mpsc::Sender<Msg>, mpsc::Sender<Vec<Follower>>, mpsc::Receiver<Msg>, Stream);
 
 /// A push from gen 1 of table 2 with follower gen 7 on its edge.

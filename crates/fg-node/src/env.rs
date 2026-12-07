@@ -39,6 +39,7 @@ pub(crate) struct Launch {
     pub vars: Vec<(String, String)>,
     pub hidden: Vec<String>,
     pub memory: u64,
+    pub gpu: bool,
     pub name: Option<String>,
     pub bundle: Option<String>,
 }
@@ -66,9 +67,9 @@ pub(crate) fn bytes(memory: &str) -> Result<u64> {
         "M" => 20,
         "G" => 30,
         "T" => 40,
-        _ => return Err(Error::Invalid(format!("memory {memory:?}: expected a size such as 4GB"))),
+        _ => return Err(Error::Invalid(format!("size {memory:?}: expected a size such as 4GB"))),
     };
-    let n: f64 = n.parse().map_err(|_| Error::Invalid(format!("memory {memory:?}: not a size")))?;
+    let n: f64 = n.parse().map_err(|_| Error::Invalid(format!("size {memory:?}: not a size")))?;
     Ok((n * (1u64 << shift) as f64) as u64)
 }
 
@@ -142,6 +143,53 @@ impl Envs {
             self.builds.lock().unwrap().remove(&format!("bundle:{hash}"));
         }
         got
+    }
+
+    /// Extracts a `.tar.zst` bundle once to `<dir>/bundles/<hash>.d/` and resolves `rel` inside it.
+    pub(crate) async fn bundle_env(&self, bundle_tar: &Path, rel: &Path) -> Result<PathBuf> {
+        let stem = bundle_tar
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix(".tar.zst"))
+            .ok_or_else(|| Error::Invalid(format!("unexpected bundle filename: {}", bundle_tar.display())))?;
+        let target = self.dir.join("bundles").join(format!("{stem}.d"));
+        let cell = self.builds.lock().unwrap().entry(format!("unpack:{stem}")).or_default().clone();
+        let (tar_path, dst) = (bundle_tar.to_path_buf(), target.clone());
+        let unpacked = cell
+            .get_or_init(|| async move {
+                tokio::task::spawn_blocking(move || {
+                    if dst.is_dir() {
+                        return Ok(dst);
+                    }
+                    let tmp = staging(&dst).map_err(|e| e.to_string())?;
+                    let out = Command::new("tar")
+                        .args(["-I", "zstd", "-xf"])
+                        .arg(&tar_path)
+                        .arg("-C")
+                        .arg(&tmp)
+                        .output()
+                        .map_err(|e| format!("tar extract bundle: {e}"))?;
+                    if !out.status.success() {
+                        let _ = std::fs::remove_dir_all(&tmp);
+                        return Err(format!("tar extract bundle failed: {}", String::from_utf8_lossy(&out.stderr)));
+                    }
+                    match std::fs::rename(&tmp, &dst) {
+                        Ok(()) => Ok(dst),
+                        Err(_) if dst.is_dir() => {
+                            let _ = std::fs::remove_dir_all(&tmp);
+                            Ok(dst)
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_dir_all(&tmp);
+                            Err(format!("commit unpacked bundle: {e}"))
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+            })
+            .await;
+        unpacked.clone().map(|d| d.join(rel)).map_err(Error::Failed)
     }
 
     pub(crate) fn hold(self: &Arc<Self>, dir: PathBuf) -> Held {
@@ -273,22 +321,16 @@ fn build(project: &Path, client: &str, root: &Path, target: &Path) -> Result<Pat
     let (tmp, what) = (staging(target)?, format!("env {}", project.display()));
     let built = (|| {
         let (exe, paths) = launcher(client)?;
+        let pin_py = !project.join(".python-version").exists()
+            && !std::fs::read_to_string(project.join("pyproject.toml"))
+                .is_ok_and(|s| s.contains("requires-python"));
         let mut sync = Command::new("uv");
-        sync.args(["sync", "--frozen", "--no-install-project", "--python", &exe, "--project"]);
-        run(sync.arg(project).env("UV_PROJECT_ENVIRONMENT", &tmp), &what)?;
-        let (lib, io) = (root.join("fglib"), |e: std::io::Error| Error::Failed(format!("{what}: {e}")));
-        std::fs::create_dir_all(&lib).map_err(io)?;
-        for src in paths {
-            let Some(name) = src.file_name() else { continue };
-            let dst = lib.join(name);
-            if std::fs::read_link(&dst).ok().as_deref() != Some(src.as_path()) {
-                let staged = lib.join(format!(".{}.{}", name.to_string_lossy(), std::process::id()));
-                let _ = std::fs::remove_file(&staged);
-                std::os::unix::fs::symlink(&src, &staged)
-                    .and_then(|()| std::fs::rename(&staged, &dst))
-                    .map_err(io)?;
-            }
+        sync.args(["sync", "--frozen", "--no-install-project"]);
+        if pin_py {
+            sync.args(["--python", &exe]);
         }
+        sync.arg("--project");
+        run(sync.arg(project).env("UV_PROJECT_ENVIRONMENT", &tmp), &what)?;
         let site = std::fs::read_dir(tmp.join("lib"))
             .into_iter()
             .flatten()
@@ -296,7 +338,43 @@ fn build(project: &Path, client: &str, root: &Path, target: &Path) -> Result<Pat
             .map(|e| e.path().join("site-packages"))
             .find(|p| p.is_dir())
             .ok_or_else(|| Error::Failed(format!("{what}: no site-packages")))?;
-        std::fs::write(site.join("_fieldgraph.pth"), lib.as_os_str().as_encoded_bytes()).map_err(io)
+        let io = |e: std::io::Error| Error::Failed(format!("{what}: {e}"));
+        if !pin_py {
+            // Different Python minor version than launcher: only expose pure-Python `fieldgraph`,
+            // and ensure worker C-extension deps (`blake3`, `pyarrow`) match the env's Python ABI.
+            let fg_only = root.join("fglib-pure");
+            std::fs::create_dir_all(&fg_only).map_err(io)?;
+            if let Some(src) = paths.iter().find(|p| p.file_name().is_some_and(|n| n == "fieldgraph")) {
+                let dst = fg_only.join("fieldgraph");
+                if std::fs::read_link(&dst).ok().as_deref() != Some(src.as_path()) {
+                    let staged = fg_only.join(format!(".fieldgraph.{}", std::process::id()));
+                    let _ = std::fs::remove_file(&staged);
+                    std::os::unix::fs::symlink(src, &staged)
+                        .and_then(|()| std::fs::rename(&staged, &dst))
+                        .map_err(io)?;
+                }
+            }
+            let mut pip = Command::new("uv");
+            pip.args(["pip", "install", "--quiet", "--python"]).arg(tmp.join("bin/python"));
+            run(pip.args(["blake3", "pyarrow", "numpy"]), &format!("{what} worker deps"))?;
+            std::fs::write(site.join("_fieldgraph.pth"), fg_only.as_os_str().as_encoded_bytes())
+                .map_err(io)
+        } else {
+            let lib = root.join("fglib");
+            std::fs::create_dir_all(&lib).map_err(io)?;
+            for src in paths {
+                let Some(name) = src.file_name() else { continue };
+                let dst = lib.join(name);
+                if std::fs::read_link(&dst).ok().as_deref() != Some(src.as_path()) {
+                    let staged = lib.join(format!(".{}.{}", name.to_string_lossy(), std::process::id()));
+                    let _ = std::fs::remove_file(&staged);
+                    std::os::unix::fs::symlink(&src, &staged)
+                        .and_then(|()| std::fs::rename(&staged, &dst))
+                        .map_err(io)?;
+                }
+            }
+            std::fs::write(site.join("_fieldgraph.pth"), lib.as_os_str().as_encoded_bytes()).map_err(io)
+        }
     })();
     built.inspect_err(|_| drop(std::fs::remove_dir_all(&tmp)))?;
     match std::fs::rename(&tmp, target) {

@@ -3,6 +3,7 @@
 #![recursion_limit = "256"] // restoring a catalog nests futures over lance reads deeper than 128
 
 mod cli;
+mod export;
 mod fleet;
 mod lane;
 mod projects;
@@ -19,11 +20,14 @@ use std::path::PathBuf;
 
 /// Location flags every client command takes.
 pub(crate) fn located(c: Command) -> Command {
-    let opt = |n: &'static str, env: &'static str| Arg::new(n).long(n).env(env).global(true);
-    c.arg(opt("project", "FG_PROJECT"))
-        .arg(opt("store", "FG_STORE").conflicts_with("cluster"))
-        .arg(opt("cluster", "FG_CLUSTER"))
-        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).global(true))
+    let opt = |n: &'static str, env: &'static str, help: &'static str| {
+        Arg::new(n).long(n).env(env).global(true).help(help)
+    };
+    c.arg(opt("project", "FG_PROJECT", "Project name"))
+        .arg(opt("store", "FG_STORE", "Local or S3 store URI (conflicts with --cluster)").conflicts_with("cluster"))
+        .arg(opt("cluster", "FG_CLUSTER", "Cluster coordinator URL"))
+        .arg(opt("profile", "FG_PROFILE", "Profile name from fg.toml"))
+        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).global(true).help("Output machine-readable JSON"))
 }
 
 /// `root` with the client commands of `Cmd`.
@@ -61,34 +65,37 @@ const LISTEN: &str = "0.0.0.0:7700";
 fn root() -> Command {
     let server = Command::new("server")
         .about("Run the coordinator")
-        .arg(Arg::new("store").long("store").env("FG_STORE").required(true))
-        .arg(Arg::new("force-takeover").long("force-takeover").action(ArgAction::SetTrue))
-        .arg(Arg::new("snapshot-interval").long("snapshot-interval").default_value("60s"));
+        .arg(Arg::new("store").long("store").env("FG_STORE").required(true).help("Store URI for catalog and tables"))
+        .arg(Arg::new("force-takeover").long("force-takeover").action(ArgAction::SetTrue).help("Take over an active store lock"))
+        .arg(Arg::new("snapshot-interval").long("snapshot-interval").default_value("60s").help("Catalog snapshot interval"));
     let node = Command::new("node")
-        .about("Run a node")
-        .arg(Arg::new("connect").long("connect").env("FG_CLUSTER"))
-        .arg(Arg::new("runtime").long("runtime"))
-        .arg(Arg::new("policy").long("policy"))
-        .arg(Arg::new("memory").long("memory"))
-        .arg(Arg::new("check").long("check").action(ArgAction::SetTrue))
+        .about("Run a worker node")
+        .arg(Arg::new("connect").long("connect").env("FG_CLUSTER").help("Coordinator URL to connect to"))
+        .arg(Arg::new("runtime").long("runtime").help("Worker runtime (process, docker)"))
+        .arg(Arg::new("policy").long("policy").help("Scheduling policy label"))
+        .arg(Arg::new("memory").long("memory").help("Memory budget for workers (e.g. 16GB)"))
+        .arg(Arg::new("check").long("check").action(ArgAction::SetTrue).help("Check host dependencies and exit"))
         .subcommand(
             Command::new("join")
                 .about("Join the cluster a join URI names")
-                .arg(Arg::new("uri").required(true)),
+                .arg(Arg::new("uri").required(true).help("Cluster join URI")),
         );
     let start = Command::new("start")
-        .about("Start a worker by hand: a node that runs only NAME's ops, until `fg worker stop NAME`")
-        .arg(Arg::new("name").required(true))
-        .arg(Arg::new("connect").long("connect").env("FG_CLUSTER").required(true));
+        .about("Start a manual worker for NAME's ops until `fg worker stop NAME`")
+        .arg(Arg::new("name").required(true).help("Worker pool name"))
+        .arg(Arg::new("connect").long("connect").env("FG_CLUSTER").required(true).help("Coordinator URL"));
     let add = Command::new("add")
-        .about("Add a node over ssh")
-        .arg(Arg::new("target").required(true))
-        .arg(Arg::new("cluster").long("cluster").env("FG_CLUSTER").required(true))
-        .arg(Arg::new("project").long("project").env("FG_PROJECT"));
-    let fg = Command::new("fg").version(env!("CARGO_PKG_VERSION")).subcommand_required(true);
-    let fg =
-        commands(fg.subcommand(server).subcommand(node)).mut_subcommand("worker", |w| w.subcommand(start));
-    let fg = fg.mut_subcommand("cluster", |c| c.subcommand(add));
+        .about("Add a worker node over SSH")
+        .arg(Arg::new("target").required(true).help("SSH destination (user@host)"))
+        .arg(Arg::new("cluster").long("cluster").env("FG_CLUSTER").required(true).help("Coordinator URL"))
+        .arg(Arg::new("project").long("project").env("FG_PROJECT").help("Project name"));
+    let fg = Command::new("fg")
+        .about("Fieldgraph: streaming dataflow & ML pipeline runtime")
+        .version(env!("CARGO_PKG_VERSION"))
+        .subcommand_required(true);
+    let fg = commands(fg)
+        .mut_subcommand("worker", |w| w.subcommand(start))
+        .mut_subcommand("cluster", |c| c.subcommand(server).subcommand(node).subcommand(add));
     lane::commands(views::commands(fg, located), located)
 }
 
@@ -107,27 +114,29 @@ fn main() {
 
 async fn run(m: &ArgMatches) -> Result<i32> {
     match m.subcommand() {
-        Some(("server", s)) => server(s).await.map(|()| 0),
-        Some(("node", n)) if n.get_flag("check") => {
-            let missing = fg_node::check();
-            missing.iter().for_each(|d| println!("missing: {d}"));
-            Ok(i32::from(!missing.is_empty()))
-        }
-        Some(("node", n)) => node(n, None).await.map(|()| 0),
+        Some(("cluster", c)) => match c.subcommand() {
+            Some(("server", s)) => server(s).await.map(|()| 0),
+            Some(("node", n)) if n.get_flag("check") => {
+                let missing = fg_node::check();
+                missing.iter().for_each(|d| println!("missing: {d}"));
+                Ok(i32::from(!missing.is_empty()))
+            }
+            Some(("node", n)) => node(n, None).await.map(|()| 0),
+            Some(("add", add)) => {
+                let s = |n: &str| add.get_one::<String>(n).cloned();
+                ssh::add(
+                    &s("target").expect("required"),
+                    &s("cluster").expect("required"),
+                    s("project").as_deref(),
+                )
+                .await
+                .map(|()| 0)
+            }
+            _ => client(m).await,
+        },
         Some(("worker", w)) if w.subcommand_name() == Some("start") => {
             let start = w.subcommand_matches("start").expect("start");
             node(start, start.get_one::<String>("name").cloned()).await.map(|()| 0)
-        }
-        Some(("cluster", c)) if c.subcommand_name() == Some("add") => {
-            let add = c.subcommand_matches("add").expect("add");
-            let s = |n: &str| add.get_one::<String>(n).cloned();
-            ssh::add(
-                &s("target").expect("required"),
-                &s("cluster").expect("required"),
-                s("project").as_deref(),
-            )
-            .await
-            .map(|()| 0)
         }
         _ => client(m).await,
     }
@@ -152,7 +161,8 @@ async fn client(m: &ArgMatches) -> Result<i32> {
         std::io::stdin().read_to_string(&mut secret).map_err(|e| Error::Invalid(format!("stdin: {e}")))?;
         body.push(fg_embed::secret(secret.trim_end_matches('\n'))); // the one-row body
     }
-    let (reply, rows) = connect(leaf, cluster_wide).await?.rpc(rpc.clone(), body).await?;
+    let readonly = matches!(rpc, fg_model::rpc::Rpc::Sql { .. } | fg_model::rpc::Rpc::Status { .. });
+    let (reply, rows) = connect_mode(leaf, cluster_wide, readonly).await?.rpc(rpc.clone(), body).await?;
     let (text, code) = match &reply {
         fg_model::rpc::Reply::Doctor(checks) if leaf.get_flag("json") => {
             (serde_json::to_string(checks).expect("checks serialize"), checks.iter().any(|c| !c.ok) as i32)
@@ -180,15 +190,37 @@ async fn client(m: &ArgMatches) -> Result<i32> {
 /// The client of `--cluster`, or of the local store of `--project` (`--store`, or
 /// `~/.fieldgraph/<project>`).
 pub(crate) async fn connect(m: &ArgMatches, cluster_wide: bool) -> Result<Conn> {
+    connect_mode(m, cluster_wide, false).await
+}
+
+pub(crate) async fn connect_readonly(m: &ArgMatches, cluster_wide: bool) -> Result<Conn> {
+    connect_mode(m, cluster_wide, true).await
+}
+
+async fn connect_mode(m: &ArgMatches, cluster_wide: bool, readonly: bool) -> Result<Conn> {
     let s = |n: &str| m.get_one::<String>(n).cloned();
-    if let Some(cluster) = s("cluster") {
+    let prof = if let Some(name) = s("profile") {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let manifest = fg_lane::FgManifest::load(&cwd);
+        let p = manifest.profiles.get(&name).ok_or_else(|| {
+            Error::Invalid(format!("unknown profile '{name}' (not defined under [profiles.{name}] in fg.toml)"))
+        })?;
+        Some(p.clone())
+    } else {
+        None
+    };
+    let cluster = s("cluster").or_else(|| prof.as_ref().and_then(|p| p.cluster.clone()));
+    let project_opt = s("project").or_else(|| prof.as_ref().and_then(|p| p.project.clone()));
+    let store_opt = s("store").or_else(|| prof.as_ref().and_then(|p| p.store.clone()));
+    if let Some(cluster) = cluster {
         // Tokens and stores are the cluster's; the rest belongs to a project.
-        let project = s("project").filter(|_| !cluster_wide);
+        let project = project_opt.filter(|_| !cluster_wide);
         return Ok(Conn::Cluster(Client::new(fg_embed::dial_cluster(&cluster, project.as_deref()).await?)));
     }
-    let project = s("project").ok_or_else(|| Error::Invalid("--project or FG_PROJECT is required".into()))?;
-    let store = s("store").unwrap_or_else(|| home().join(".fieldgraph").join(&project).display().to_string());
-    let local = Embed::open(Config::at(&store).await?).await?;
+    let project = project_opt.ok_or_else(|| Error::Invalid("--project or FG_PROJECT is required".into()))?;
+    let store = store_opt.unwrap_or_else(|| home().join(".fieldgraph").join(&project).display().to_string());
+    let cfg = Config::at(&store).await?;
+    let local = if readonly { Embed::open_readonly(cfg).await? } else { Embed::open(cfg).await? };
     local.rpc(fg_model::rpc::Rpc::Open { project, store: Some(store) }, vec![]).await?;
     Ok(Conn::Local(local))
 }

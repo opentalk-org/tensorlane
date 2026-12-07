@@ -1,0 +1,103 @@
+// Pipeline 2: Supply-Chain Logistics Chaos & Execution Resilience
+// Source: pipeline2_supply_chain_chaos.py
+
+from python("./pipeline2_supply_chain_chaos.py") import (
+  compute_dynamic_cost,
+  pack_skewed_raw,
+  pack_computed_cost,
+  pack_callable_cost,
+  callable_cost_fn,
+  oom_scorer,
+  downstream_consumer,
+  flaky_crash_batch,
+  perm_crash_batch,
+  flaky_timeout_batch,
+  stage1_validate,
+  stage2a_air,
+  stage2b_sea,
+  stage3_customs,
+  stage4_expand,
+)
+
+type Parcel {
+  id: str
+  weight_cost: float
+  weight_kg: float
+  priority: int
+  fragile: bool
+}
+
+type OomItem {
+  id: str
+  kind: str
+  weight_cost: float
+}
+
+type CrashItem {
+  id: str
+  tag: str
+}
+
+type TimeoutItem {
+  id: str
+  mode: str
+}
+
+type SupplyOrder {
+  id: str
+  sku: str
+  qty: int
+}
+
+let marker_dir = "/tmp/fg_p2_supply_markers"
+
+// Subtest 1: Skewed costs + computed cost + callable cost
+let parcels $~= Parcel {
+  computed_cost $= compute_dynamic_cost(parcels.weight_kg, parcels.priority)
+  raw_res $= pack_skewed_raw(parcels.id, parcels.weight_cost)
+  comp_res $= pack_computed_cost(parcels.id, parcels.computed_cost)
+  call_res $= pack_callable_cost(parcels.id, parcels.weight_kg, parcels.fragile)
+}
+
+// Subtest 2: MemoryError OOM batch splitting & cache retention
+let oom_tbl $~= OomItem {
+  oom_out $= oom_scorer(oom_tbl.id, oom_tbl.kind, oom_tbl.weight_cost, marker_dir)
+  ds_out $= downstream_consumer(oom_tbl.oom_out)
+}
+
+// Subtest 3A: Flaky os._exit(9) worker crash + retry recovery
+let flaky_crash_tbl $~= CrashItem {
+  res $= flaky_crash_batch(flaky_crash_tbl.id, flaky_crash_tbl.tag, marker_dir)
+}
+
+// Subtest 3B: Permanent os._exit(9) crasher isolation
+let perm_crash_tbl $~= CrashItem {
+  res $= perm_crash_batch(perm_crash_tbl.id, perm_crash_tbl.tag)
+}
+
+// Subtest 4: Per-attempt timeout + retries
+let timeout_tbl $~= TimeoutItem {
+  res $= flaky_timeout_batch(timeout_tbl.id, timeout_tbl.mode, marker_dir)
+}
+
+// Subtest 5: Tight count=1 worker pool across deep 5-stage diamond DAG
+let orders $~= SupplyOrder {
+  val $= stage1_validate(orders.sku, orders.qty)
+  air $= stage2a_air(orders.val)
+  sea $= stage2b_sea(orders.val)
+  customs $= stage3_customs(orders.air, orders.sea, orders.sku)
+}
+
+let legs $= {
+  from[key = none] stage4_expand(orders.customs)
+}
+
+let leg_summary $= sql`
+  SELECT
+    sku AS _id,
+    sku,
+    COUNT(*) AS leg_count,
+    SUM(cost) AS total_cost
+  FROM ${legs}
+  GROUP BY sku
+`

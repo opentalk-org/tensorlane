@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 blake3.workspace = true
+bytes.workspace = true
 rayon.workspace = true
 fg-model.workspace = true
 fg-logic.workspace = true

@@ -23,6 +23,7 @@ struct State {
     vars: TvarBindings,
     tunes: HashMap<String, Exec>,
     storage: HashMap<String, TableOptions>,
+    cache_overrides: HashMap<String, bool>,
     eph_bind: HashMap<String, String>,
     eph_col: HashMap<(String, String), String>,
     const_binds: HashMap<String, Expr>,
@@ -47,7 +48,16 @@ pub fn lower_with_project(
     let mut st = State { vars: resolved.vars.clone(), ..Default::default() };
     st.vars.merge(extra_vars.clone());
     st.const_binds.extend(st.vars.scalars.iter().map(|(k, v)| (k.clone(), v.clone())));
-    collect_deploy_config(&base_dir, &resolved.items, &st.vars.scalars, &mut st.tunes, &mut st.storage, &mut st.out);
+    collect_deploy_config(
+        &base_dir,
+        &resolved.items,
+        report,
+        &st.vars.scalars,
+        &mut st.tunes,
+        &mut st.storage,
+        &mut st.cache_overrides,
+        &mut st.out,
+    );
     let project = resolve_project(st.out.project.as_deref(), project_override, &resolved.entry);
     let origins: HashMap<String, BindingOrigin> = resolved.origins.iter().cloned().collect();
     let mut ctx = Lowerer { base_dir, report, project, origins, default_ns: default_namespace(&resolved.entry), st };
@@ -58,6 +68,7 @@ pub fn lower_with_project(
     let State { eph_bind, eph_col, writers_by_src, multi_tables, vars, mut out, .. } = ctx.st;
     let rctx = RunCtx { report, eph_bind: &eph_bind, eph_col: &eph_col, writers_by_src: &writers_by_src, multi_tables: &multi_tables, vars: &vars.scalars };
     lower_runs_into(&resolved.items, &rctx, &mut out);
+    crate::deploy::fill_default_worker(&mut out);
     for (k, seed) in vars.tables { out.seeds.insert(out.table_names.get(&k).cloned().unwrap_or(k), seed); }
     out
 }
@@ -109,6 +120,18 @@ impl Lowerer<'_> {
 
     fn lower_let(&mut self, pat: &Pattern, tier: Tier, value: &Expr) {
         let logical = pat.bound_names()[0].to_string();
+        if let Expr::Ident(src, _) = value {
+            if let Some(c) = self.st.const_binds.get(src).cloned() {
+                self.st.const_binds.insert(logical, c);
+            } else {
+                let target = self.resolve_bind(src);
+                self.st.eph_bind.insert(logical.clone(), target.clone());
+                if self.st.out.table_names.contains_key(src) {
+                    self.st.out.table_names.insert(logical, target);
+                }
+            }
+            return;
+        }
         if is_const_binding(value) {
             self.st.const_binds.insert(logical, value.clone());
             return;
@@ -138,8 +161,8 @@ impl Lowerer<'_> {
             }
             Expr::Actor { callee, args, .. } => {
                 let cname = callee_name(callee).unwrap_or(&actual);
-                let (op, (params, constants)) =
-                    (self.make_op(cname, args), self.bind_init_params(cname, args));
+                let (params, constants) = self.bind_init_params(cname, args);
+                let op = self.make_op(cname, args);
                 self.st.op_decls.insert(actual.clone(), (cname.into(), params.clone()));
                 self.emit(Name::Actor(actual), Node::Actor { op, params, constants }, None);
             }
@@ -150,8 +173,9 @@ impl Lowerer<'_> {
             }
             Expr::Call { callee, args, .. } => {
                 let cname = callee_name(callee).unwrap_or(&actual);
-                let (op, over) = (self.make_op(cname, args), self.find_over_table(args));
+                let over = self.find_over_table(args);
                 let (params, constants) = self.bind_params(cname, args, over.as_deref());
+                let op = self.make_op(cname, args);
                 if self.report.splits.contains(&logical) {
                     let by = find_stream_by(args, &self.st.vars.scalars);
                     let id_field = find_arg(args, "key")
@@ -186,11 +210,12 @@ impl Lowerer<'_> {
 
     fn lower_table(&mut self, logical: &str, table: &str, tier: Tier, tb: &TableBlock) {
         let mut opts = self.st.storage.get(logical).cloned().unwrap_or_default();
-        if tier == Tier::DiskCached {
+        if tier == Tier::DiskCached && opts.disk_cache.is_none() {
             opts.disk_cache = Some(true);
         }
         if tb.sources.is_empty() {
             opts.create_only = true;
+            self.st.out.table_options.insert(table.into(), opts.clone());
             let fields = tb.fields.iter().map(|f| (f.name.clone(), fmt_type(&f.ty))).collect();
             let inline_rows: Vec<_> =
                 tb.inline_rows.iter().map(|r| expr_to_json_with(r, &self.st.vars.scalars)).collect();
@@ -205,6 +230,7 @@ impl Lowerer<'_> {
                 options: opts,
             });
         } else {
+            self.st.out.table_options.insert(table.into(), opts.clone());
             let multi = tb.sources.len() > 1;
             if multi {
                 self.st.multi_tables.insert(table.into());
@@ -213,6 +239,17 @@ impl Lowerer<'_> {
                 match &src.expr {
                     Expr::Ident(s, _) => self.emit_writer(table, s),
                     Expr::Field { .. } if let Some(p) = expr_path(&src.expr) => self.emit_writer(table, &p),
+                    Expr::VersionAt { base, tag, .. } => {
+                        if let Some(b) = expr_path(base) {
+                            let resolved = self.resolve_bind(&b);
+                            self.st.writers_by_src.entry(b).or_default().push(table.into());
+                            self.emit(
+                                Name::Writer { table: table.into(), source: format!("{resolved}@{tag}") },
+                                Node::Writer { column: None, rank: None },
+                                None,
+                            );
+                        }
+                    }
                     Expr::Index { base, index, .. } => {
                         if let Expr::Ident(s, _) = base.as_ref() {
                             match typed_split_view(table, &self.resolve_bind(s), index, self.report) {
@@ -272,7 +309,7 @@ impl Lowerer<'_> {
                     _ => {}
                 }
             }
-            if tier.is_stored() {
+            if tier.is_stored() && self.st.cache_overrides.get(logical) != Some(&false) {
                 self.st.out.graph.targets.insert(Target::Table(table.into()));
             }
         }
@@ -289,6 +326,21 @@ impl Lowerer<'_> {
         self.emit(Name::Writer { table: table.into(), source: self.resolve_bind(s) }, Node::Writer { column: None, rank: None }, None);
     }
 
+    fn col_store_and_target(&self, logical: &str, col_name: &str, tier: Tier) -> (Store, bool) {
+        let ov = self
+            .st
+            .cache_overrides
+            .get(&format!("{logical}.{col_name}"))
+            .or_else(|| self.st.cache_overrides.get(logical))
+            .copied();
+        let store = match ov {
+            Some(true) => Store::Stored,
+            Some(false) => Store::Unstored,
+            None => if tier.is_cached() { Store::Stored } else { Store::Unstored },
+        };
+        (store, tier.is_stored() && ov != Some(false))
+    }
+
     fn lower_col(&mut self, logical: &str, table: &str, col: &ColDef) {
         let proj = OpSpec::new("_project", Key::default(), "python", "fieldgraph.calls:_project");
         let (op, params, constants) = match &col.value {
@@ -299,12 +351,9 @@ impl Lowerer<'_> {
             }
             other => (proj.clone(), BTreeMap::from([("value".into(), self.lower_param(other, Some(logical)))]), Key::default()),
         };
-        let store = if col.tier.is_stored() { Store::Stored } else { Store::Unstored };
-        let col_tgt = |c: &str| {
-            (store == Store::Stored).then(|| Target::Column { table: table.into(), column: c.into() })
-        };
         match &col.pat {
             Pattern::Ident(name, _) | Pattern::Typed { name, .. } => {
+                let (store, is_tgt) = self.col_store_and_target(logical, name, col.tier);
                 let col_name = if col.tier == Tier::Ephemeral {
                     let h = short_hash(&format!("{table}.{name}"));
                     self.st.eph_col.insert((logical.into(), name.clone()), h.clone());
@@ -312,8 +361,8 @@ impl Lowerer<'_> {
                 } else {
                     name.clone()
                 };
-                let (n, tgt) =
-                    (Name::Column { table: table.into(), column: col_name.clone() }, col_tgt(&col_name));
+                let tgt = is_tgt.then(|| Target::Column { table: table.into(), column: col_name.clone() });
+                let n = Name::Column { table: table.into(), column: col_name };
                 self.emit(n, Node::Column { op, params, constants, store }, tgt);
             }
             Pattern::Tuple(_, _) => {
@@ -322,8 +371,10 @@ impl Lowerer<'_> {
                 let pn = Name::Column { table: table.into(), column: parent.clone() };
                 self.emit(pn, Node::Column { op, params, constants, store: Store::Unstored }, None);
                 for f in names {
+                    let (store, is_tgt) = self.col_store_and_target(logical, f, col.tier);
                     let node = proj_field_node(&proj, &parent, f, store);
-                    self.emit(Name::Column { table: table.into(), column: f.into() }, node, col_tgt(f));
+                    let tgt = is_tgt.then(|| Target::Column { table: table.into(), column: f.into() });
+                    self.emit(Name::Column { table: table.into(), column: f.into() }, node, tgt);
                 }
             }
         }
@@ -345,16 +396,38 @@ impl Lowerer<'_> {
                 .then(|| self.resolve_bind(r))
         })
     }
-    fn bind_init_params(&self, cname: &str, args: &[Arg]) -> (BTreeMap<String, Param>, Key) {
-        let sig = self.report.ops.get(cname).map(|o| o.symbol.init_params()).unwrap_or_default();
-        bind_args_with_sig(sig, args, |e| self.lower_param(e, None))
+    fn bind_init_params(&mut self, cname: &str, args: &[Arg]) -> (BTreeMap<String, Param>, Key) {
+        let sig: Vec<_> = self.report.ops.get(cname).map(|o| o.symbol.init_params().to_vec()).unwrap_or_default();
+        bind_args_with_sig(&sig, args, |e| self.lower_param(e, None))
     }
-    fn bind_params(&self, cname: &str, args: &[Arg], table: Option<&str>) -> (BTreeMap<String, Param>, Key) {
-        let lookup = self.st.op_decls.get(cname).map_or(cname, |(c, _)| c.as_str());
-        let sig = self.report.ops.get(lookup).map(|o| o.symbol.params()).unwrap_or_default();
-        bind_args_with_sig(sig, args, |e| self.lower_param(e, table))
+    fn bind_params(&mut self, cname: &str, args: &[Arg], table: Option<&str>) -> (BTreeMap<String, Param>, Key) {
+        let lookup = self.st.op_decls.get(cname).map_or(cname, |(c, _)| c.as_str()).to_string();
+        let sig: Vec<_> = self.report.ops.get(&lookup).map(|o| o.symbol.params().to_vec()).unwrap_or_default();
+        bind_args_with_sig(&sig, args, |e| self.lower_param(e, table))
     }
-    fn lower_param(&self, expr: &Expr, table: Option<&str>) -> Param {
+    fn lower_inline_call(&mut self, cname: &str, args: &[Arg]) -> Param {
+        let (params, constants) = self.bind_params(cname, args, None);
+        let op = self.make_op(cname, args);
+        let mut h = blake3::Hasher::new();
+        h.update(b"inline-val\0");
+        h.update(&op.op_key.0);
+        h.update(&constants.0);
+        for (k, v) in &params {
+            h.update(k.as_bytes());
+            h.update(b"=");
+            h.update(format!("{v:?}").as_bytes());
+            h.update(b"\0");
+        }
+        let val_name = format!("_v_{}", &h.finalize().to_hex()[..16]);
+        self.st
+            .out
+            .graph
+            .nodes
+            .entry(Name::Value(val_name.clone()))
+            .or_insert(Node::Value { op, params, constants });
+        Param::Value { value: val_name, fields: vec![] }
+    }
+    fn lower_param(&mut self, expr: &Expr, table: Option<&str>) -> Param {
         match expr {
             Expr::Stream { target, .. } => stream_param(target, |n| self.resolve_bind(n)),
             Expr::Field { base, field, .. } => {
@@ -370,7 +443,8 @@ impl Lowerer<'_> {
                 }
             }
             Expr::Ident(n, _) if self.st.const_binds.contains_key(n) => {
-                self.lower_param(&self.st.const_binds[n], table)
+                let c = self.st.const_binds[n].clone();
+                self.lower_param(&c, table)
             }
             Expr::Ident(n, _) if self.report.tables.contains_key(n) => whole_row_param(
                 n,
@@ -382,6 +456,15 @@ impl Lowerer<'_> {
             Expr::Call { callee, args, .. } if callee_name(callee) == Some("secret") => Param::Secret(
                 args.first().and_then(|a| eval_str_with(&a.value, &self.st.vars.scalars)).unwrap_or_default(),
             ),
+            Expr::Call { callee, .. } if callee_name(callee) == Some("env") => {
+                const_param(&expr_to_json_with(expr, &self.st.vars.scalars))
+            }
+            Expr::Call { callee, args, .. }
+                if callee_name(callee).is_some_and(|c| self.report.ops.contains_key(c)) =>
+            {
+                let cname = callee_name(callee).unwrap().to_string();
+                self.lower_inline_call(&cname, args)
+            }
             Expr::List(xs, _) | Expr::Tuple(xs, _) => {
                 Param::List(xs.iter().map(|x| self.lower_param(x, table)).collect())
             }

@@ -5,15 +5,51 @@ use crate::check::{CheckReport, Diag, check_partial};
 use crate::lsp_features::{code_actions, completions, format_document, inlay_hints, semantic_tokens};
 use crate::parser::{ParseError, parse};
 use crate::pyast::resolve_py_source;
-use crate::resolve::resolve_file;
+use crate::resolve::{load_project_with_overrides, resolve_file};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-/// Run the `.tlane` LSP server over standard input and output.
+/// Run the `.tlane` LSP server over standard input and output (strict by default).
 pub fn serve_stdio() -> io::Result<()> {
-    LspServer::default().serve(io::stdin().lock(), io::stdout().lock())
+    serve_stdio_with_strict(true)
+}
+
+/// Run the `.tlane` LSP server over stdio with explicit strictness (matching `fg check [--no-strict]`).
+pub fn serve_stdio_with_strict(strict: bool) -> io::Result<()> {
+    LspServer::new(strict).serve(io::stdin().lock(), io::stdout().lock())
+}
+
+/// Run the `.tlane` LSP server over stdio with a custom request hook (for `fg/plan`, `fg/status`, `fg/sql`).
+pub fn serve_stdio_with_handler(
+    strict: bool,
+    mut on_custom: impl FnMut(&str, &Value) -> Option<Result<Value, String>>,
+) -> io::Result<()> {
+    let mut server = LspServer::new(strict);
+    let (mut reader, mut writer) = (io::stdin().lock(), io::stdout().lock());
+    while let Some(msg) = read_message(&mut reader)? {
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        if method == "exit" {
+            break;
+        }
+        let id = msg.get("id").cloned();
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        if let Some(res) = on_custom(method, &params) {
+            if let Some(id) = id {
+                let out = match res {
+                    Ok(v) => ok(Some(id), v),
+                    Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": e } }),
+                };
+                write_message(&mut writer, &out)?;
+            }
+            continue;
+        }
+        for out in server.handle_message(&msg) {
+            write_message(&mut writer, &out)?;
+        }
+    }
+    Ok(())
 }
 
 /// Analyzed state of one open `.tlane` document.
@@ -28,13 +64,23 @@ pub(crate) struct DocState {
 }
 
 /// Stateful JSON-RPC 2.0 LSP server for `.tlane` documents.
-#[derive(Default)]
 pub struct LspServer {
     docs: HashMap<String, DocState>,
+    strict: bool,
     shutdown: bool,
 }
 
+impl Default for LspServer {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
 impl LspServer {
+    /// Create a new LSP server with the given `fg check` strictness.
+    pub fn new(strict: bool) -> Self {
+        Self { docs: HashMap::new(), strict, shutdown: false }
+    }
     /// Serve LSP messages from `reader` and write responses/notifications to `writer`.
     pub fn serve<R: BufRead, W: Write>(&mut self, mut reader: R, mut writer: W) -> io::Result<()> {
         while let Some(msg) = read_message(&mut reader)? {
@@ -107,6 +153,42 @@ impl LspServer {
                 let (l, c) = pos();
                 vec![ok(id, doc.map(|d| definition(d, l, c)).unwrap_or(Value::Null))]
             }
+            "fg/graph" => {
+                let target_uri = p
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .or_else(|| p.pointer("/textDocument/uri").and_then(Value::as_str))
+                    .unwrap_or("");
+                let target_path = p
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .or_else(|| uri_to_path(target_uri));
+                let Some(path) = target_path else {
+                    return vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "missing 'uri' or 'file' param" }
+                    })];
+                };
+                let overrides: HashMap<PathBuf, String> = self
+                    .docs
+                    .values()
+                    .filter_map(|d| {
+                        let p = d.path.as_ref()?;
+                        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                        Some((canon, d.text.clone()))
+                    })
+                    .collect();
+                match crate::graph::build_graph(&path, &overrides) {
+                    Ok(g) => vec![ok(id, serde_json::to_value(g).unwrap_or(Value::Null))],
+                    Err(e) => vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": e }
+                    })],
+                }
+            }
             _ => id
                 .map(|i| vec![json!({ "jsonrpc": "2.0", "id": i, "error": { "code": -32601, "message": format!("method not found: {method}") } })])
                 .unwrap_or_default(),
@@ -114,7 +196,16 @@ impl LspServer {
     }
 
     fn open_or_update(&mut self, uri: String, text: String) -> Vec<Value> {
-        let mut doc = analyze_doc(uri.clone(), text);
+        let mut overrides = HashMap::new();
+        for d in self.docs.values() {
+            if let Some(p) = &d.path {
+                overrides.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()), d.text.clone());
+            }
+        }
+        if let Some(p) = uri_to_path(&uri) {
+            overrides.insert(std::fs::canonicalize(&p).unwrap_or(p), text.clone());
+        }
+        let mut doc = analyze_doc(uri.clone(), text, &overrides, self.strict);
         if doc.report.is_none()
             && let Some(prev) = self.docs.get(&uri)
         {
@@ -151,7 +242,12 @@ fn init_result() -> Value {
     })
 }
 
-fn analyze_doc(uri: String, text: String) -> DocState {
+fn analyze_doc(
+    uri: String,
+    text: String,
+    overrides: &HashMap<PathBuf, String>,
+    strict: bool,
+) -> DocState {
     let mut doc = DocState { path: uri_to_path(&uri), uri, text, ast: None, report: None, diags: Vec::new() };
     let file = match parse(&doc.text) {
         Ok(f) => f,
@@ -165,19 +261,37 @@ fn analyze_doc(uri: String, text: String) -> DocState {
         }
     };
     doc.ast = Some(file.clone());
-    let mut resolved = match resolve_file(file) {
-        Ok(r) => r,
-        Err(e) => {
-            doc.diags.push(make_diag(&doc.text, Span::new(1, 1, 0, 0), e.to_string()));
-            return doc;
-        }
+    let resolved = match &doc.path {
+        Some(p) if p.exists() => match load_project_with_overrides(p, overrides) {
+            Ok(r) => r,
+            Err(e) => {
+                doc.diags.push(make_diag(&doc.text, Span::new(1, 1, 0, 0), e.to_string()));
+                return doc;
+            }
+        },
+        _ => match resolve_file(file) {
+            Ok(mut r) => {
+                if let Some(p) = &doc.path { r.entry = p.clone(); }
+                r
+            }
+            Err(e) => {
+                doc.diags.push(make_diag(&doc.text, Span::new(1, 1, 0, 0), e.to_string()));
+                return doc;
+            }
+        },
     };
-    if let Some(p) = &doc.path {
-        resolved.entry = p.clone();
-    }
-    let (rep, errs) = check_partial(&resolved, true);
+    let (rep, errs) = check_partial(&resolved, strict);
+    let mut diags: Vec<Value> = errs
+        .into_iter()
+        .map(|Diag { span, message }| make_diag_with_severity(&doc.text, span, message, 1))
+        .collect();
+    diags.extend(
+        rep.warnings
+            .iter()
+            .map(|Diag { span, message }| make_diag_with_severity(&doc.text, *span, message.clone(), 2)),
+    );
     doc.report = Some(rep);
-    doc.diags = errs.into_iter().map(|Diag { span, message }| make_diag(&doc.text, span, message)).collect();
+    doc.diags = diags;
     doc
 }
 
@@ -209,16 +323,45 @@ fn hover(doc: &DocState, line: u32, ch: u32) -> Value {
             op.source
         ))
     } else if let Some(tbl) = rep.tables.get(&word) {
-        let cols: Vec<_> = tbl
+        let kind = if rep.views.contains(&word) { "view" } else { "table" };
+        let sys = ["_pos", "_job", "_parent", "_call", "_source"];
+        let mut fields: Vec<(&String, &String, Option<&String>)> = tbl
             .columns
             .iter()
-            .filter(|(k, _)| !k.starts_with('_'))
-            .map(|(k, v)| format!("  {k}: {v}"))
+            .filter(|(k, _)| !sys.contains(&k.as_str()))
+            .map(|(k, v)| (k, v, tbl.col_ops.get(k)))
             .collect();
-        Some(format!("```tlane\ntable {word} {{\n{}\n}}\n```", cols.join("\n")))
+        fields.sort_by_key(|(k, _, op)| {
+            let bucket = if *k == "_id" {
+                0
+            } else if op.is_none_or(|s| s.starts_with("<- ")) {
+                1
+            } else {
+                2
+            };
+            (bucket, (*k).clone())
+        });
+        let max_decl = fields
+            .iter()
+            .map(|(k, v, _)| k.len() + 2 + v.len())
+            .max()
+            .unwrap_or(10)
+            .min(40);
+        let body: Vec<String> = fields
+            .into_iter()
+            .map(|(k, v, op)| match op {
+                Some(o) => {
+                    let decl = format!("{k}: {v}");
+                    let pad = " ".repeat(max_decl.saturating_sub(decl.len()) + 2);
+                    format!("  {decl};{pad}// {o}")
+                }
+                None => format!("  {k}: {v};"),
+            })
+            .collect();
+        Some(format!("**{kind}** `{word}`\n\n```typescript\ninterface {word} {{\n{}\n}}\n```", body.join("\n")))
     } else if let Some(fs) = rep.records.get(&word) {
-        let rows: Vec<_> = fs.iter().map(|f| format!("  {}: {}", f.name, f.annotation)).collect();
-        Some(format!("```python\nrecord {word} {{\n{}\n}}\n```", rows.join("\n")))
+        let rows: Vec<_> = fs.iter().map(|f| format!("  {}: {};", f.name, f.annotation)).collect();
+        Some(format!("**type** `{word}`\n\n```typescript\ninterface {word} {{\n{}\n}}\n```", rows.join("\n")))
     } else {
         [("view", &rep.views), ("actor", &rep.actors), ("loop", &rep.loops), ("value", &rep.values)]
             .into_iter()
@@ -237,8 +380,12 @@ fn definition(doc: &DocState, line: u32, ch: u32) -> Value {
         && let Some(base) = path.parent()
         && let Ok(py_path) = resolve_py_source(&op.source, base)
     {
-        let z = json!({ "line": 0, "character": 0 });
-        return json!({ "uri": format!("file://{}", py_path.display()), "range": { "start": z, "end": z } });
+        let (target_path, line, col) = crate::pyast::inspect_file(&py_path)
+            .ok()
+            .and_then(|m| m.locations.get(&op.py_name).cloned())
+            .unwrap_or((py_path, 0, 0));
+        let pos = json!({ "line": line, "character": col });
+        return json!({ "uri": format!("file://{}", target_path.display()), "range": { "start": pos, "end": pos } });
     }
     for item in doc.ast.iter().flat_map(|a| &a.items) {
         let sp = match item {
@@ -317,7 +464,11 @@ fn pub_diags(uri: &str, diags: &[Value]) -> Value {
 }
 
 fn make_diag(text: &str, span: Span, message: String) -> Value {
-    json!({ "range": span_to_range(text, span), "severity": 1, "source": "fg-lane", "message": message })
+    make_diag_with_severity(text, span, message, 1)
+}
+
+fn make_diag_with_severity(text: &str, span: Span, message: String, severity: u8) -> Value {
+    json!({ "range": span_to_range(text, span), "severity": severity, "source": "fg-lane", "message": message })
 }
 
 pub(crate) fn span_to_range(text: &str, span: Span) -> Value {

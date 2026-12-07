@@ -98,31 +98,60 @@ impl Host {
     ) -> Result<(Launch, Vec<Held>)> {
         self.guard.admit(&op.name, &op.op_key)?;
         let def = crate::env::select(&env.workers, &op.name)?;
+        let mut held: Vec<Held> = vec![];
+        let mut bundle_path: Option<PathBuf> = None;
+        if let Some(hash) = &env.bundle {
+            let bytes = env.bundle_bytes.as_ref().map(|(Carried::Read(b) | Carried::Put(b))| b);
+            let bundle = self.envs.bundle(store, hash, env.bundle_at, bytes).await?;
+            held.push(self.envs.hold(bundle.clone()));
+            prewarm_envs(self.envs.clone(), Some(bundle.clone()), &env.workers, client);
+            bundle_path = Some(bundle);
+        } else {
+            prewarm_envs(self.envs.clone(), None, &env.workers, client);
+        }
         let python = match EnvSpec::parse(def.and_then(|d| d.env.as_deref()))? {
             EnvSpec::Client => None,
-            spec => Some(self.envs.python(&spec, client).await?),
+            EnvSpec::Dir(dir) => {
+                let resolved = if !dir.join("uv.lock").is_file()
+                    && let Some(tar) = bundle_path.as_deref()
+                {
+                    self.envs.bundle_env(tar, &dir).await?
+                } else {
+                    dir
+                };
+                Some(self.envs.python(&EnvSpec::Dir(resolved), client).await?)
+            }
         };
         let env_dir = python.as_ref().and_then(|p| Some(p.parent()?.parent()?.to_owned()));
-        let mut held: Vec<Held> = env_dir.map(|d| self.envs.hold(d)).into_iter().collect();
+        held.extend(env_dir.map(|d| self.envs.hold(d)));
         let (name, hidden) = (def.map(|d| d.name.clone()), self.guard.hidden());
         let mut launch = Launch { python, name, hidden, op: Some(op.name.clone()), ..Launch::default() };
         if let Some(packs) = store.local_packs() {
             launch.vars.push(("FG_PACK_DIR".into(), packs.display().to_string()));
         }
-        if let Some(hash) = &env.bundle {
-            let bytes = env.bundle_bytes.as_ref().map(|(Carried::Read(b) | Carried::Put(b))| b);
-            let bundle = self.envs.bundle(store, hash, env.bundle_at, bytes).await?;
+        if let Some(bundle) = bundle_path {
             launch.bundle = Some(bundle.display().to_string());
-            held.push(self.envs.hold(bundle));
         }
         match (def, &op.exec.profile) {
-            (Some(d), _) => launch.memory = crate::env::bytes(&d.memory)?,
-            (None, Some(profile)) => {
-                let sized = crate::budget::size(profile.parse()?, &self.limits, self.budget)?;
-                (launch.memory, launch.name) = (sized.memory, Some(op.name.clone()));
+            (Some(d), profile) => {
+                let gpu = d.gpu > 0.0
+                    || d.vram.is_some()
+                    || (d.name.starts_with("auto_") && self.limits.gpus > 0)
+                    || profile.as_deref().is_some_and(|p| p.parse::<crate::budget::Profile>().ok() == Some(crate::budget::Profile::Gpu));
+                if let Some(vram) = &d.vram {
+                    let vbytes = crate::env::bytes(vram)?;
+                    launch.vars.push(("FG_VRAM_BYTES".into(), vbytes.to_string()));
+                }
+                let mem = if d.memory.is_empty() { 0 } else { crate::env::bytes(&d.memory)? };
+                (launch.memory, launch.gpu) = (mem, gpu);
+            }
+            (None, profile) => {
+                let parsed = crate::budget::default_profile(profile.as_deref(), self.limits.gpus)?;
+                let sized = crate::budget::size(parsed, &self.limits, self.budget)?;
+                (launch.memory, launch.gpu, launch.name) =
+                    (0, parsed == crate::budget::Profile::Gpu, Some(op.name.clone()));
                 launch.vars.extend(sized.env);
             }
-            (None, None) => {}
         }
         Ok((launch, held))
     }
@@ -321,6 +350,26 @@ pub(crate) fn gc(host: &Host) -> Vec<PathBuf> {
     let mut gone = host.envs.gc();
     gone.extend((swept > 0).then(|| host.tmp.root().to_owned()));
     gone
+}
+
+pub(crate) fn prewarm_envs(envs: Arc<Envs>, bundle: Option<PathBuf>, workers: &[fg_model::rpc::WorkerDef], client: &str) {
+    let client = client.to_owned();
+    let spawn = |envs: &Arc<Envs>, dir: PathBuf, client: &str| {
+        let (envs, client) = (envs.clone(), client.to_owned());
+        tokio::spawn(async move { let _ = envs.python(&EnvSpec::Dir(dir), &client).await; });
+    };
+    for dir in workers.iter().filter_map(|w| w.env.as_deref().map(PathBuf::from)).filter(|d| d.join("uv.lock").is_file()) {
+        spawn(&envs, dir, &client);
+    }
+    if let Some(tar) = bundle {
+        tokio::spawn(async move {
+            let _hold = envs.hold(tar.clone());
+            let Ok(root) = envs.bundle_env(&tar, std::path::Path::new("_fg_envs")).await else { return };
+            for dir in std::fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.join("uv.lock").is_file()) {
+                spawn(&envs, dir, &client);
+            }
+        });
+    }
 }
 
 fn hostname() -> String {

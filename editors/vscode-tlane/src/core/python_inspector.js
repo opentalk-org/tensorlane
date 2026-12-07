@@ -3,6 +3,7 @@
 const { readTextCached } = require("./fg_cli");
 
 function inspectPythonSymbol(pyFilePath, symbolName) {
+  if (!pyFilePath || !symbolName) return null;
   const text = readTextCached(pyFilePath);
   if (text === null) return null;
 

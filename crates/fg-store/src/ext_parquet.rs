@@ -13,7 +13,7 @@ use fg_model::ids::{FileId, Pos, RowAddr, pos_type};
 use fg_model::record::File;
 use fg_model::{Error, Result};
 use futures::stream::{self, BoxStream, StreamExt};
-use lance::deps::datafusion::error::Result as DfResult;
+use lance::deps::datafusion::error::{DataFusionError, Result as DfResult};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::reader::{ChunkReader, Length};
@@ -123,10 +123,52 @@ fn hf_token() -> Option<String> {
     std::env::var("HF_TOKEN").ok().filter(|s| !s.is_empty())
 }
 
+pub(crate) fn is_hf_url(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw) else { return false };
+    if u.scheme() != "https" {
+        return false;
+    }
+    matches!(u.host_str(), Some(h) if h.eq_ignore_ascii_case("huggingface.co")
+        || h.to_ascii_lowercase().ends_with(".huggingface.co"))
+}
+
+fn hf_token_for(url: &str) -> Option<String> {
+    is_hf_url(url).then(hf_token).flatten()
+}
+
+/// Normalizes `hf://` Parquet URIs into HTTPS HuggingFace `resolve` URLs; other URIs pass through unchanged.
+pub fn normalize_parquet_uri(uri: &str) -> String {
+    let Some(rest) = uri.strip_prefix("hf://") else {
+        return uri.to_owned();
+    };
+    let (prefix, after) = match rest.strip_prefix("datasets/") {
+        Some(a) => ("datasets/", a),
+        None => ("", rest),
+    };
+    let mut parts = after.splitn(3, '/');
+    let (Some(org), Some(repo_rev), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+        return uri.to_owned();
+    };
+    if org.is_empty() || repo_rev.is_empty() || path.is_empty() {
+        return uri.to_owned();
+    }
+    let (repo, rev) = repo_rev.split_once('@').unwrap_or((repo_rev, "main"));
+    if repo.is_empty() || rev.is_empty() {
+        return uri.to_owned();
+    }
+    format!("https://huggingface.co/{prefix}{org}/{repo}/resolve/{rev}/{path}")
+}
+
 /// Probes a local path/dir/glob, `https://`, or `hf://datasets/<org>/<repo>[@rev]/<path>` source
 /// reading ONLY Parquet footers (0 row groups transferred).
 pub async fn probe_source(spec: &str) -> Result<Vec<(ExtMeta, u64, u64)>> {
     if let Some(rest) = spec.strip_prefix("hf://") {
+        if rest.ends_with(".parquet") && !rest.contains('*') {
+            let url = normalize_parquet_uri(spec);
+            if url.starts_with("https://") {
+                return probe_http_file(&url, None).await.map(|x| vec![x]);
+            }
+        }
         return probe_hf(rest).await;
     }
     if spec.starts_with("https://") || spec.starts_with("http://") {
@@ -196,7 +238,7 @@ fn list_local_parquet(spec: &str) -> Result<Vec<PathBuf>> {
 
 async fn probe_http_file(url: &str, known_etag: Option<(String, u64)>) -> Result<(ExtMeta, u64, u64)> {
     let client = http_client()?;
-    let token = hf_token();
+    let token = hf_token_for(url);
     let (etag, size) = match known_etag {
         Some(pair) => pair,
         None => {
@@ -234,39 +276,124 @@ async fn probe_http_file(url: &str, known_etag: Option<(String, u64)>) -> Result
     Ok((ExtMeta { uri: url.to_string(), etag, schema_json }, rows, size))
 }
 
-async fn probe_hf(rest: &str) -> Result<Vec<(ExtMeta, u64, u64)>> {
-    // Format: datasets/<org>/<repo>[@rev]/<subpath>
-    let after = rest.strip_prefix("datasets/").ok_or_else(|| {
-        Error::Invalid(format!("hf:// URI must start with hf://datasets/<org>/<repo>/..., got hf://{rest}"))
-    })?;
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HfTreeQuery {
+    pub api_url: String,
+    pub resolve_base: String,
+    pub glob: Option<String>,
+}
+
+pub(crate) fn parse_hf_tree_query(rest: &str) -> Result<HfTreeQuery> {
+    let (api_kind, resolve_prefix, after) = if let Some(a) = rest.strip_prefix("datasets/") {
+        ("datasets", "datasets/", a)
+    } else if let Some(a) = rest.strip_prefix("spaces/") {
+        ("spaces", "spaces/", a)
+    } else {
+        ("models", "", rest)
+    };
     let parts: Vec<&str> = after.splitn(3, '/').collect();
-    if parts.len() < 2 {
-        return Err(Error::Invalid(format!("invalid hf:// dataset URI: hf://{rest}")));
+    if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
+        return Err(Error::Invalid(format!("invalid hf:// URI: hf://{rest}")));
     }
     let (org, repo_rev) = (parts[0], parts[1]);
     let (repo, rev) = repo_rev.split_once('@').unwrap_or((repo_rev, "main"));
-    let subpath = parts.get(2).copied().unwrap_or("").trim_end_matches("*.parquet").trim_end_matches('/');
-    let api_url = if subpath.is_empty() {
-        format!("https://huggingface.co/api/datasets/{org}/{repo}/tree/{rev}")
+    if repo.is_empty() || rev.is_empty() {
+        return Err(Error::Invalid(format!("invalid hf:// URI: hf://{rest}")));
+    }
+    let (dir_prefix, glob, recursive) = parse_hf_glob(parts.get(2).copied().unwrap_or(""));
+    let mut api_url = if dir_prefix.is_empty() {
+        format!("https://huggingface.co/api/{api_kind}/{org}/{repo}/tree/{rev}")
     } else {
-        format!("https://huggingface.co/api/datasets/{org}/{repo}/tree/{rev}/{subpath}")
+        format!("https://huggingface.co/api/{api_kind}/{org}/{repo}/tree/{rev}/{dir_prefix}")
     };
+    if recursive {
+        api_url.push_str("?recursive=true");
+    }
+    let resolve_base = format!("https://huggingface.co/{resolve_prefix}{org}/{repo}/resolve/{rev}");
+    Ok(HfTreeQuery { api_url, resolve_base, glob })
+}
+
+fn parse_hf_glob(subpath: &str) -> (String, Option<String>, bool) {
+    let clean = subpath.trim_matches('/');
+    if clean.is_empty() {
+        return (String::new(), None, false);
+    }
+    if !clean.contains('*') && !clean.contains('?') {
+        return (clean.to_owned(), None, false);
+    }
+    let segs: Vec<&str> = clean.split('/').collect();
+    let first_wild = segs.iter().position(|s| s.contains('*') || s.contains('?')).unwrap_or(0);
+    let dir_prefix = segs[..first_wild].join("/");
+    let recursive = segs.iter().any(|s| s.contains("**"));
+    (dir_prefix, Some(clean.to_owned()), recursive)
+}
+
+pub(crate) fn glob_match(pattern: &str, path: &str) -> bool {
+    let pat_segs: Vec<&str> = pattern.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let path_segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    seg_match(&pat_segs, &path_segs)
+}
+
+fn seg_match(pat: &[&str], path: &[&str]) -> bool {
+    let Some((&first, rest)) = pat.split_first() else {
+        return path.is_empty();
+    };
+    if first == "**" {
+        return seg_match(rest, path) || (!path.is_empty() && seg_match(pat, &path[1..]));
+    }
+    let Some((&head, tail)) = path.split_first() else {
+        return false;
+    };
+    wildcard_match(first, head) && seg_match(rest, tail)
+}
+
+fn wildcard_match(pat: &str, text: &str) -> bool {
+    let (p, t) = (pat.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut match_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            (pi, ti) = (pi + 1, ti + 1);
+        } else if pi < p.len() && p[pi] == b'*' {
+            (star, pi, match_ti) = (Some(pi), pi + 1, ti);
+        } else if let Some(s) = star {
+            (pi, match_ti, ti) = (s + 1, match_ti + 1, match_ti + 1);
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+async fn probe_hf(rest: &str) -> Result<Vec<(ExtMeta, u64, u64)>> {
+    let q = parse_hf_tree_query(rest)?;
     let client = http_client()?;
-    let mut req = client.get(&api_url);
-    if let Some(t) = hf_token() {
+    let mut req = client.get(&q.api_url);
+    if let Some(t) = hf_token_for(&q.api_url) {
         req = req.bearer_auth(t);
     }
-    let resp = req.send().await.map_err(|e| Error::Failed(format!("HF API {api_url}: {e}")))?;
+    let resp = req.send().await.map_err(|e| Error::Failed(format!("HF API {}: {e}", q.api_url)))?;
     if !resp.status().is_success() {
-        return Err(Error::NotFound(format!("HF API {api_url}: HTTP {}", resp.status())));
+        return Err(Error::NotFound(format!("HF API {}: HTTP {}", q.api_url, resp.status())));
     }
     let body = resp.bytes().await.map_err(|e| Error::Failed(format!("HF API body: {e}")))?;
     let items: Vec<serde_json::Value> =
         serde_json::from_slice(&body).map_err(|e| Error::Failed(format!("HF API JSON: {e}")))?;
     let mut out = Vec::new();
     for item in items {
+        if item.get("type").and_then(|v| v.as_str()).is_some_and(|t| t != "file") {
+            continue;
+        }
         let Some(p) = item.get("path").and_then(|v| v.as_str()) else { continue };
         if !p.ends_with(".parquet") {
+            continue;
+        }
+        if let Some(pat) = &q.glob
+            && !glob_match(pat, p)
+        {
             continue;
         }
         let size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -277,7 +404,7 @@ async fn probe_hf(rest: &str) -> Result<Vec<(ExtMeta, u64, u64)>> {
             .or_else(|| item.get("oid").and_then(|v| v.as_str()))
             .unwrap_or("")
             .to_string();
-        let url = format!("https://huggingface.co/datasets/{org}/{repo}/resolve/{rev}/{p}");
+        let url = format!("{}/{p}", q.resolve_base);
         let known = (!etag.is_empty() && size > 0).then_some((etag, size));
         out.push(probe_http_file(&url, known).await?);
     }
@@ -294,58 +421,55 @@ pub async fn stream_shard(
     projected: Vec<String>,
     row_filter: Option<Vec<u32>>,
 ) -> Result<BoxStream<'static, DfResult<RecordBatch>>> {
-    let batches = tokio::task::spawn_blocking(move || {
-        read_shard_batches(&meta, frag_id, &projected, row_filter.as_deref())
-    })
-    .await
-    .map_err(|e| Error::Failed(format!("parquet shard task: {e}")))??;
-    Ok(stream::iter(batches.into_iter().map(Ok)).boxed())
-}
-
-fn read_shard_batches(
-    meta: &ExtMeta,
-    frag_id: FileId,
-    projected: &[String],
-    row_filter: Option<&[u32]>,
-) -> Result<Vec<RecordBatch>> {
-    if meta.uri.starts_with("https://") || meta.uri.starts_with("http://") {
-        let (client, token) = (http_client()?, hf_token());
+    let uri = normalize_parquet_uri(&meta.uri);
+    let (tx, rx) = tokio::sync::mpsc::channel::<DfResult<RecordBatch>>(4);
+    if uri.starts_with("https://") || uri.starts_with("http://") {
+        let (client, token) = (http_client()?, hf_token_for(&uri));
         let mut len = meta.etag.strip_prefix("size:").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         if len == 0 {
-            len = tokio::runtime::Handle::current().block_on(async {
-                let mut r = client.head(&meta.uri);
-                if let Some(t) = &token { r = r.bearer_auth(t); }
-                let resp = r.send().await.map_err(|e| Error::Failed(e.to_string()))?;
-                resp.headers()
-                    .get(reqwest::header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .ok_or_else(|| Error::Invalid("missing Content-Length".into()))
-            })?;
+            let mut r = client.head(&uri);
+            if let Some(t) = &token {
+                r = r.bearer_auth(t);
+            }
+            let resp = r.send().await.map_err(|e| Error::Failed(format!("HEAD {uri}: {e}")))?;
+            if !resp.status().is_success() {
+                return Err(Error::Failed(format!("HEAD {uri}: HTTP {}", resp.status())));
+            }
+            len = resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| Error::Invalid(format!("HEAD {uri}: missing Content-Length")))?;
         }
-        let reader = HttpChunkReader { url: meta.uri.clone(), len, token, client };
-        let b = ParquetRecordBatchReaderBuilder::try_new(reader)
-            .map_err(|e| Error::Failed(format!("read external parquet {}: {e}", meta.uri)))?;
-        return run_reader(b, frag_id, projected, row_filter);
+        let reader = HttpChunkReader { url: uri.clone(), len, token, client };
+        let b = tokio::task::spawn_blocking(move || ParquetRecordBatchReaderBuilder::try_new(reader))
+            .await
+            .map_err(|e| Error::Failed(format!("parquet shard task: {e}")))?
+            .map_err(|e| Error::Failed(format!("read external parquet {uri}: {e}")))?;
+        spawn_shard_reader(b, frag_id, projected, row_filter, tx)?;
+    } else {
+        let file = std::fs::File::open(&uri)
+            .map_err(|e| Error::NotFound(format!("open external parquet {uri}: {e}")))?;
+        let b = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| Error::Failed(format!("read external parquet {uri}: {e}")))?;
+        spawn_shard_reader(b, frag_id, projected, row_filter, tx)?;
     }
-    let file = std::fs::File::open(&meta.uri)
-        .map_err(|e| Error::NotFound(format!("open external parquet {}: {e}", meta.uri)))?;
-    let b = ParquetRecordBatchReaderBuilder::try_new(file)
-        .map_err(|e| Error::Failed(format!("read external parquet {}: {e}", meta.uri)))?;
-    run_reader(b, frag_id, projected, row_filter)
+    Ok(stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }).boxed())
 }
 
-fn run_reader<T: ChunkReader + 'static>(
+fn spawn_shard_reader<T: ChunkReader + 'static>(
     builder: ParquetRecordBatchReaderBuilder<T>,
     frag_id: FileId,
-    projected: &[String],
-    row_filter: Option<&[u32]>,
-) -> Result<Vec<RecordBatch>> {
+    projected: Vec<String>,
+    row_filter: Option<Vec<u32>>,
+    tx: tokio::sync::mpsc::Sender<DfResult<RecordBatch>>,
+) -> Result<()> {
     let pq_schema = builder.schema().clone();
     let has_native_id = pq_schema.index_of("_id").is_ok();
     let user_id_col = (!has_native_id && pq_schema.index_of("id").is_ok()).then_some("id");
     let mut pq_indices: Vec<usize> = Vec::new();
-    for name in projected {
+    for name in &projected {
         if let Ok(idx) = pq_schema.index_of(name)
             && !pq_indices.contains(&idx)
         {
@@ -364,49 +488,73 @@ fn run_reader<T: ChunkReader + 'static>(
         .with_projection(mask)
         .build()
         .map_err(|e| Error::Failed(format!("build parquet reader: {e}")))?;
-
-    let mut out = Vec::new();
-    let mut row_off: u32 = 0;
-    for batch in reader {
-        let b = batch.map_err(|e| Error::Failed(format!("parquet batch: {e}")))?;
-        let n = b.num_rows();
-        let mut cols: Vec<(String, ArrayRef)> = Vec::with_capacity(projected.len() + 1);
-        for name in projected {
-            if let Some(c) = b.column_by_name(name) {
-                cols.push((name.clone(), c.clone()));
-            } else if name == "_id" {
-                let ids: ArrayRef = if let Some(id_col) = user_id_col.and_then(|u| b.column_by_name(u)) {
-                    let s = lance::deps::datafusion::arrow::compute::cast(id_col, &DataType::Utf8)?;
-                    Arc::new(s.as_string::<i32>().clone())
+    tokio::task::spawn_blocking(move || {
+        let mut row_off: u32 = 0;
+        for batch in reader {
+            let step = (|| -> Result<Option<RecordBatch>> {
+                let b = batch.map_err(|e| Error::Failed(format!("parquet batch: {e}")))?;
+                let n = b.num_rows();
+                let mut cols: Vec<(String, ArrayRef)> = Vec::with_capacity(projected.len() + 1);
+                for name in &projected {
+                    if let Some(c) = b.column_by_name(name) {
+                        cols.push((name.clone(), c.clone()));
+                    } else if name == "_id" {
+                        let ids: ArrayRef =
+                            if let Some(id_col) = user_id_col.and_then(|u| b.column_by_name(u)) {
+                                let s = lance::deps::datafusion::arrow::compute::cast(id_col, &DataType::Utf8)?;
+                                Arc::new(s.as_string::<i32>().clone())
+                            } else {
+                                Arc::new(StringArray::from_iter_values(
+                                    (0..n).map(|i| format!("ext_{}_{}", frag_id.0, row_off as usize + i)),
+                                ))
+                            };
+                        cols.push(("_id".into(), ids));
+                    } else if name == "_pos" {
+                        let positions: Vec<Pos> = (0..n)
+                            .map(|i| Pos(vec![frag_id.0 as i64, (row_off as usize + i) as i64]))
+                            .collect();
+                        cols.push(("_pos".into(), Arc::new(Pos::to_arrow(&positions))));
+                    }
+                }
+                let addrs: Vec<u64> =
+                    (0..n).map(|i| u64::from(RowAddr::new(frag_id, row_off + i as u32))).collect();
+                cols.push((ADDR.into(), Arc::new(UInt64Array::from(addrs))));
+                let full = RecordBatch::try_from_iter(cols)?;
+                let out = if let Some(wanted) = row_filter.as_deref() {
+                    let take_idx: Vec<u32> = (0..n as u32)
+                        .filter(|&i| wanted.binary_search(&(row_off + i)).is_ok())
+                        .collect();
+                    if !take_idx.is_empty() {
+                        let idx_arr = arrow_array::UInt32Array::from(take_idx);
+                        Some(lance::deps::datafusion::arrow::compute::take_record_batch(&full, &idx_arr)?)
+                    } else {
+                        None
+                    }
+                } else if n > 0 {
+                    Some(full)
                 } else {
-                    Arc::new(StringArray::from_iter_values(
-                        (0..n).map(|i| format!("ext_{}_{}", frag_id.0, row_off as usize + i)),
-                    ))
+                    None
                 };
-                cols.push(("_id".into(), ids));
-            } else if name == "_pos" {
-                let positions: Vec<Pos> =
-                    (0..n).map(|i| Pos(vec![frag_id.0 as i64, (row_off as usize + i) as i64])).collect();
-                cols.push(("_pos".into(), Arc::new(Pos::to_arrow(&positions))));
+                row_off += n as u32;
+                Ok(out)
+            })();
+            match step {
+                Ok(Some(batch)) => {
+                    if tx.blocking_send(Ok(batch)).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(DataFusionError::External(Box::new(e))));
+                    break;
+                }
             }
         }
-        let addrs: Vec<u64> =
-            (0..n).map(|i| u64::from(RowAddr::new(frag_id, row_off + i as u32))).collect();
-        cols.push((ADDR.into(), Arc::new(UInt64Array::from(addrs))));
-        let full = RecordBatch::try_from_iter(cols)?;
-        if let Some(wanted) = row_filter {
-            let take_idx: Vec<u32> = (0..n as u32)
-                .filter(|&i| wanted.binary_search(&(row_off + i)).is_ok())
-                .collect();
-            if !take_idx.is_empty() {
-                let idx_arr = arrow_array::UInt32Array::from(take_idx);
-                let taken = lance::deps::datafusion::arrow::compute::take_record_batch(&full, &idx_arr)?;
-                out.push(taken);
-            }
-        } else if n > 0 {
-            out.push(full);
-        }
-        row_off += n as u32;
-    }
-    Ok(out)
+    });
+    Ok(())
 }
+
+#[cfg(test)]
+#[path = "tests/ext_parquet.rs"]
+mod tests;

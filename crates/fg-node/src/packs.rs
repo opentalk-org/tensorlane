@@ -1,16 +1,14 @@
 //! Publisher part sender, checkpoint packs (O-R9), and transient-refusal repack/resend.
 
-use super::{Entry, Publisher};
-use crate::{serve::Puts, upload::Outbox};
-use arrow_array::{Array, ArrayRef, StructArray, builder::FixedSizeBinaryBuilder, cast::AsArray};
+use super::{Entry, Publisher, Put};
+use crate::upload::Outbox;
 use fg_link::Stream;
-use fg_model::wire::{DataFile, ErrorKind, Ids, Landed, Msg, PackFile, Part, Refused, Round};
-use fg_model::{Error, Result, formats, formats::Span, ids::FileId, ids::Key};
+use fg_model::wire::{DataFile, ErrorKind, Ids, Landed, Msg, Part, Refused};
+use fg_model::{Error, Result, formats, formats::Span, ids::FileId};
 use fg_store::{blobs::PackWriter, objstore::Store, tables::FileRef};
 use futures::FutureExt;
-use futures::future::{BoxFuture, Shared};
 use lance::deps::datafusion::arrow::compute::concat_batches;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -69,31 +67,20 @@ pub(crate) async fn sender(
     Ok(())
 }
 
-pub(crate) type Put = Shared<BoxFuture<'static, std::result::Result<PackFile, String>>>;
-pub(crate) type Packed = Arc<Mutex<BTreeMap<String, (Span, Put, Option<Arc<[u8]>>)>>>;
-
-pub(crate) struct OpenPack {
-    id: FileId,
-    off: u64,
-    entries: Vec<(String, Key, Span, Arc<[u8]>)>,
-    put: Put,
-    tx: tokio::sync::oneshot::Sender<std::result::Result<PackFile, String>>,
-}
-
-impl OpenPack {
-    fn new(id: FileId) -> OpenPack {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let put = async move { rx.await.unwrap_or_else(|_| Err("checkpoint pack dropped".into())) }
-            .boxed()
-            .shared();
-        OpenPack { id, off: 0, entries: vec![], put, tx }
-    }
-}
-
 pub(crate) fn data_file(id: FileId, f: FileRef) -> DataFile {
     let columns =
         f.schema.fields().iter().map(|c| (c.name().clone(), fg_store::schema::field_text(c))).collect();
     DataFile { id, rows: f.rows, size: f.size, tail: f.tail, columns, extra: f.extra, span: f.span }
+}
+
+pub(super) fn pos_at(rows: &arrow_array::RecordBatch, last: bool) -> Option<fg_model::ids::Pos> {
+    let i = if last { rows.num_rows().checked_sub(1)? } else { (rows.num_rows() > 0).then_some(0)? };
+    pos_at_row(rows, i)
+}
+
+pub(super) fn pos_at_row(rows: &arrow_array::RecordBatch, i: usize) -> Option<fg_model::ids::Pos> {
+    let list = rows.column_by_name("_pos")?.as_any().downcast_ref::<arrow_array::ListArray>()?;
+    fg_model::ids::Pos::from_arrow(&list.slice(i, 1)).ok()?.pop()
 }
 
 impl Publisher {
@@ -124,137 +111,22 @@ impl Publisher {
 
     pub async fn write_records(&mut self, store: &Store) -> Result<()> {
         self.write_errors(store).await?;
-        for i in 0..self.siblings.len() {
-            if !self.siblings[i].errors.is_empty() && !self.outbox.has_id() {
-                self.publish_all(Round::Now).await?;
-            }
-            self.siblings[i].write_errors(store).await?;
-        }
-        Ok(())
-    }
-
-    pub async fn checkpoint(&mut self, store: &Store, hash: &str, bytes: Vec<u8>) -> Result<FileId> {
-        let id = self.pack(store, hash, bytes).await?.pack;
-        self.seal_pack()?;
-        Ok(id)
-    }
-
-    pub async fn pack(&mut self, store: &Store, hash: &str, bytes: Vec<u8>) -> Result<Span> {
-        if let Some(e) = self.packed.lock().unwrap().get(hash) {
-            return Ok(e.0);
-        }
-        let (key, len) = (fg_store::blobs::key(hash)?, bytes.len() as u64);
-        let fits = self.open_pack.as_ref().is_some_and(|p| {
-            len <= fg_store::blobs::OWN_PACK as u64 && p.off + len <= fg_store::blobs::PACK as u64
-        });
-        if !fits {
-            self.seal_pack()?;
-        }
-        let held = match self.open_pack.is_some().then(|| self.outbox.try_hold(len)) {
-            Some(Some(h)) => (self.held.push(h), true).1,
-            Some(None) => (self.publish_all(Round::Now).await?, false).1,
-            None => false,
-        };
-        if !held {
-            self.open_pack = Some(OpenPack::new(self.room(len).await?));
-        }
-        self.store = Some(store.clone());
-        let open = self.open_pack.as_mut().expect("open pack");
-        let (span, mem): (_, Arc<[u8]>) = (Span { pack: open.id, off: open.off, len }, bytes.into());
-        open.off += len;
-        open.entries.push((hash.to_owned(), key, span, mem.clone()));
-        self.packed.lock().unwrap().insert(hash.to_owned(), (span, open.put.clone(), Some(mem)));
-        Ok(span)
-    }
-
-    pub(super) fn seal_pack(&mut self) -> Result<()> {
-        let Some(open) = self.open_pack.take() else { return Ok(()) };
-        let mut sorted: Vec<_> = open.entries.iter().map(|(_, k, s, _)| (*k, *s)).collect();
-        sorted.sort_by_key(|e| e.0);
-        let size = open.off + formats::encode(&sorted)?.len() as u64;
-        self.next.packs.push(PackFile { id: open.id, size, tail: open.off..size });
-        self.next.pending.push(open.id);
-        let (store, packed, id, tx, entries) =
-            (self.store.clone().expect("pack store"), self.packed.clone(), open.id, open.tx, open.entries);
-        tokio::spawn(async move {
-            let mut pack = PackWriter::new(id);
-            let hashes: Vec<_> =
-                entries.into_iter().map(|(h, k, _, m)| (pack.push(k, m.to_vec().into()), h).1).collect();
-            let res = pack.finish(&store).await.map_err(|e| e.to_string());
-            if res.is_ok() {
-                let mut map = packed.lock().unwrap();
-                hashes.into_iter().for_each(|h| {
-                    if let Some(e) = map.get_mut(&h).filter(|e| e.0.pack == id) {
-                        e.2 = None;
-                    }
-                });
-            }
-            let _ = tx.send(res);
-        });
-        self.landing.push((0, id, open.put));
-        Ok(())
-    }
-
-    pub(crate) fn put_blobs<'a>(
-        &'a mut self,
-        store: &'a Store,
-        values: ArrayRef,
-        puts: &'a Puts,
-    ) -> BoxFuture<'a, Result<ArrayRef>> {
-        Box::pin(async move {
-            if let Some(s) = values.as_struct_opt() {
-                if formats::is_blob(s.fields()) {
-                    let (hashes, ats) = (s.column(0).as_string::<i32>(), s.column(2).as_fixed_size_binary());
-                    if ats.null_count() == s.null_count() {
-                        return Ok(values);
-                    }
-                    let mut at = FixedSizeBinaryBuilder::with_capacity(s.len(), 16);
-                    for i in 0..s.len() {
-                        let h = hashes.is_valid(i).then(|| hashes.value(i));
-                        let mut span = h.and_then(|h| self.packed.lock().unwrap().get(h).map(|e| e.0));
-                        let put = h
-                            .filter(|_| span.is_none() && ats.is_null(i))
-                            .and_then(|h| Some((h, puts.lock().unwrap().remove(h)?)));
-                        if let Some((h, bytes)) = put {
-                            span = Some(self.pack(store, h, bytes).await?);
-                        }
-                        match (ats.is_valid(i), span) {
-                            (true, _) => at.append_value(ats.value(i))?,
-                            (false, Some(span)) => at.append_value(formats::blob_at(span))?,
-                            (false, None) => at.append_null(),
-                        }
-                    }
-                    self.seal_pack()?;
-                    let cols =
-                        vec![s.column(0).clone(), s.column(1).clone(), Arc::new(at.finish()) as ArrayRef];
-                    return Ok(Arc::new(StructArray::try_new(s.fields().clone(), cols, s.nulls().cloned())?));
-                }
-                let (mut cols, mut changed) = (Vec::with_capacity(s.num_columns()), false);
-                for c in s.columns() {
-                    let next = self.put_blobs(store, c.clone(), puts).await?;
-                    changed |= !Arc::ptr_eq(&next, c);
-                    cols.push(next);
-                }
-                return Ok(match changed {
-                    true => Arc::new(StructArray::try_new(s.fields().clone(), cols, s.nulls().cloned())?),
-                    false => values,
-                });
-            }
-            if let Some(l) = values.as_list_opt::<i32>() {
-                let next = self.put_blobs(store, l.values().clone(), puts).await?;
-                if !Arc::ptr_eq(&next, l.values()) {
-                    let arrow_schema::DataType::List(f) = l.data_type() else { unreachable!() };
-                    let f = Arc::new(f.as_ref().clone().with_data_type(next.data_type().clone()));
-                    return Ok(Arc::new(arrow_array::ListArray::try_new(
-                        f,
-                        l.offsets().clone(),
-                        next,
-                        l.nulls().cloned(),
-                    )?));
+        let mut siblings = std::mem::take(&mut self.siblings);
+        let mut done = Ok(());
+        for i in 0..siblings.len() {
+            if !siblings[i].errors.is_empty() {
+                std::mem::swap(self, &mut siblings[i]);
+                self.siblings = siblings;
+                done = self.write_errors(store).await;
+                siblings = std::mem::take(&mut self.siblings);
+                std::mem::swap(self, &mut siblings[i]);
+                if done.is_err() {
+                    break;
                 }
             }
-            Ok(values)
-        })
+        }
+        self.siblings = siblings;
+        done
     }
 
     pub(super) async fn enqueue(&mut self, s: Send) -> Result<()> {

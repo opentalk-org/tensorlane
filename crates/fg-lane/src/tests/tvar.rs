@@ -167,13 +167,19 @@ class MetricRecord:
 class CheckpointRecord:
     ckpt_id: str
 
-def run_sft(rows: Iterator[dict]) -> Iterator[MetricRecord]:
+@dataclass
+class PromptRow:
+    id: str
+    prompt: str
+    difficulty: float
+
+def run_sft(rows: Iterator[PromptRow]) -> Iterator[MetricRecord]:
     yield MetricRecord(step=1, loss=0.5)
 
-def run_grpo(rows: Iterator[dict]) -> Iterator[MetricRecord]:
+def run_grpo(rows: Iterator[PromptRow]) -> Iterator[MetricRecord]:
     yield MetricRecord(step=2, loss=0.3)
 
-def collate_rl(rows: Iterator[dict], batch_size: int = 4) -> Iterator[MetricRecord]:
+def collate_rl(rows: Iterator[PromptRow], batch_size: int = 4) -> Iterator[MetricRecord]:
     yield MetricRecord(step=3, loss=0.2)
 
 def double_loss(loss: float) -> float:
@@ -187,6 +193,20 @@ def double_loss(loss: float) -> float:
         &topo,
         r#"
 from python("./rl.py") import MetricRecord, CheckpointRecord, run_sft, run_grpo, collate_rl, double_loss
+
+type PromptRow {
+  id: str
+  prompt: str
+  difficulty: float
+}
+type MetricRecord {
+  step: int
+  loss: float
+}
+type CheckpointRecord {
+  ckpt_id: str
+  step: int
+}
 
 // Inline data table (schema inferred from JSON-style records)
 let rl_prompts $= [
@@ -207,7 +227,7 @@ let sft_ckpts $= sft_split[CheckpointRecord]
 let sft_metrics $= sft_split[MetricRecord]
 
 // Spread union shorthand (no braces)
-let metrics *= [...sft_split[MetricRecord], ...grpo_split[MetricRecord]]
+let metrics $~= [...sft_split[MetricRecord], ...grpo_split[MetricRecord]]
 
 // Spread union inside table block with trailing comma + computed column
 let enriched_metrics $= {
@@ -350,4 +370,217 @@ run dev(seed_queries)
     let extra = load_tvar_file(&cli_tvar).unwrap();
     let low_prod = lower_with_vars(&res, &rep, &extra);
     assert_eq!(low_prod.workers[0].count, 8);
+}
+
+#[test]
+fn op_decl_rejects_def_factories_and_op_as_arg() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("ops.py"),
+        r#"
+def raw_synth(text: str) -> str:
+    return text
+
+def synth_factory(fn_synth, model: dict):
+    return fn_synth
+
+class Wrapper:
+    def __init__(self, fn_synth):
+        self.fn = fn_synth
+    def __call__(self, text: str) -> str:
+        return text
+
+def apply_op(text: str, fn_synth) -> str:
+    return text
+"#,
+    )
+    .unwrap();
+    let lane = dir.path().join("bad.tlane");
+    std::fs::write(
+        &lane,
+        r#"
+from python("./ops.py") import raw_synth, synth_factory, Wrapper, apply_op
+op from_factory = synth_factory(fn_synth = raw_synth, model = {})
+op from_wrapper = Wrapper(fn_synth = raw_synth)
+let t $= {
+    text: str
+    out $= apply_op(t.text, raw_synth)
+}
+"#,
+    )
+    .unwrap();
+    let res = load_project(&lane).unwrap();
+    let errs = check(&res, false).unwrap_err();
+    let msgs: Vec<&str> = errs.iter().map(|d| d.message.as_str()).collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("must instantiate a stateful Python class, not call function 'synth_factory'")),
+        "expected factory rejection, got: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("cannot pass Python op 'raw_synth' as an argument to 'from_wrapper'")),
+        "expected op-as-arg rejection in op init, got: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("cannot pass Python op 'raw_synth' as an argument to 'apply_op'")),
+        "expected op-as-arg rejection in column call, got: {msgs:?}"
+    );
+}
+
+#[test]
+fn catch_all_worker_captures_unassigned_ops() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("ops.py"),
+        "def gpu_op(x: str) -> str:\n    return x\ndef cpu_a(x: str) -> str:\n    return x\ndef cpu_b(x: str) -> str:\n    return x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("pipe.tlane"),
+        "from python(\"./ops.py\") import gpu_op, cpu_a, cpu_b\nlet t $= {\n    x: str\n    a $= gpu_op(t.x)\n    b $= cpu_a(t.a)\n    c $= cpu_b(t.b)\n}\n",
+    )
+    .unwrap();
+    let trun = dir.path().join("run.trun");
+    std::fs::write(
+        &trun,
+        "import ./pipe.tlane\nworker gpu(ops = [gpu_op], vram = 8GB)\nworker cpu(count = 4)\nrun all(t)\n",
+    )
+    .unwrap();
+    let res = load_project(&trun).unwrap();
+    let rep = check(&res, true).unwrap();
+    let low = lower(&res, &rep);
+    let cpu = low.workers.iter().find(|w| w.name == "cpu").unwrap();
+    let ops: Vec<&str> = cpu.ops.iter().map(|l| l.op.as_str()).collect();
+    assert_eq!(ops, vec!["cpu_a", "cpu_b"]);
+
+    // Duplicate catch-all worker is rejected.
+    let bad = dir.path().join("bad.trun");
+    std::fs::write(&bad, "import ./pipe.tlane\nworker w1(count = 2)\nworker w2(ops = \"*\", count = 2)\n").unwrap();
+    let errs = check(&load_project(&bad).unwrap(), true).unwrap_err();
+    assert!(errs.iter().any(|d| d.message.contains("duplicate catch-all worker")), "{errs:?}");
+}
+
+#[test]
+fn inline_call_in_op_init_lowers_to_shared_cached_value_node_across_files() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("assets.py"),
+        "from pathlib import Path\n\ndef asset(uri: str, files: list[str] | None = None) -> Path:\n    return Path(uri)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("model.py"),
+        "from pathlib import Path\n\nclass Synth:\n    def __init__(self, model_dir: Path, shared_dir: Path) -> None:\n        self.model_dir = model_dir\n        self.shared_dir = shared_dir\n    def __call__(self, text: str) -> bytes:\n        return text.encode()\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("adapters")).unwrap();
+    std::fs::write(
+        dir.path().join("adapters/a.tlane"),
+        "from python(\"../assets.py\") import asset\n\
+         from python(\"../model.py\") import Synth\n\
+         op synth = Synth(\n\
+           model_dir = asset(\"hf://org/model-a@sha1\", files = [\"*.bin\"]),\n\
+           shared_dir = asset(\"hf://org/shared-vocoder@sha0\", files = [\"voc.bin\"]),\n\
+         )\n\
+         let out $= {\n  text: str\n  audio $= synth(out.text)\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("adapters/b.tlane"),
+        "from python(\"../assets.py\") import asset as fetch_asset\n\
+         from python(\"../model.py\") import Synth\n\
+         op synth = Synth(\n\
+           model_dir = fetch_asset(\"hf://org/model-b@sha2\", files = [\"*.bin\"]),\n\
+           shared_dir = fetch_asset(\"hf://org/shared-vocoder@sha0\", files = [\"voc.bin\"]),\n\
+         )\n\
+         let out $= {\n  text: str\n  audio $= synth(out.text)\n}\n",
+    )
+    .unwrap();
+    let entry = dir.path().join("main.tlane");
+    std::fs::write(
+        &entry,
+        "import ./adapters/* as adapters\nlet all_out $= { from [...adapters.*.out] }\n",
+    )
+    .unwrap();
+
+    let res = load_project(&entry).unwrap();
+    let rep = check(&res, true).unwrap_or_else(|e| panic!("check failed: {e:?}"));
+    let low = lower(&res, &rep);
+
+    let val_nodes: Vec<_> = low
+        .graph
+        .nodes
+        .iter()
+        .filter_map(|(k, v)| match (k, v) {
+            (Name::Value(n), Node::Value { .. }) => Some(n.clone()),
+            _ => None,
+        })
+        .collect();
+    // 3 distinct assets total (model-a, model-b, shared-vocoder), NOT 4 — shared-vocoder is deduplicated!
+    assert_eq!(val_nodes.len(), 3, "expected 3 shared inline Node::Value nodes, got {val_nodes:?}");
+    for vn in &val_nodes {
+        assert!(
+            !low.graph.targets.contains(&fg_logic::ir::Target::Value(vn.clone())),
+            "inline asset node {vn} must be cached like ~= (not a top-level Target::Value)"
+        );
+    }
+
+    let audio_ops: Vec<_> = low
+        .graph
+        .nodes
+        .iter()
+        .filter_map(|(k, v)| match (k, v) {
+            (Name::Column { column, .. }, Node::Column { op, .. }) if column == "audio" => Some(op),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(audio_ops.len(), 2);
+    let shared_0 = match audio_ops[0].init.get("shared_dir") {
+        Some(fg_logic::ir::Param::Value { value, .. }) => value.clone(),
+        other => panic!("expected Param::Value for shared_dir, got {other:?}"),
+    };
+    let shared_1 = match audio_ops[1].init.get("shared_dir") {
+        Some(fg_logic::ir::Param::Value { value, .. }) => value.clone(),
+        other => panic!("expected Param::Value for shared_dir, got {other:?}"),
+    };
+    assert_eq!(shared_0, shared_1, "two files inlining identical asset must share one Node::Value key");
+    let model_0 = match audio_ops[0].init.get("model_dir") {
+        Some(fg_logic::ir::Param::Value { value, .. }) => value.clone(),
+        other => panic!("expected Param::Value for model_dir, got {other:?}"),
+    };
+    let model_1 = match audio_ops[1].init.get("model_dir") {
+        Some(fg_logic::ir::Param::Value { value, .. }) => value.clone(),
+        other => panic!("expected Param::Value for model_dir, got {other:?}"),
+    };
+    assert_ne!(model_0, model_1, "different asset URIs must produce distinct Node::Value keys");
+}
+
+#[test]
+fn unlowerable_call_in_op_args_is_check_error() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("ops.py"),
+        "from typing import Iterator\n\n\
+         def gen(x: str) -> Iterator[str]:\n    yield x\n\n\
+         class Cls:\n    def __init__(self, a: str) -> None:\n        self.a = a\n    def __call__(self, x: str) -> str:\n        return x\n",
+    )
+    .unwrap();
+    let bad = dir.path().join("bad.tlane");
+    std::fs::write(
+        &bad,
+        "from python(\"./ops.py\") import Cls, gen\n\
+         op c1 = Cls(a = unknown_fn(\"x\"))\n\
+         op c2 = Cls(a = gen(\"x\"))\n\
+         let t $= {\n  x: str\n  y $= c1(t.x)\n  z $= c2(t.x)\n}\n",
+    )
+    .unwrap();
+    let errs = check(&load_project(&bad).unwrap(), true).unwrap_err();
+    let msgs: Vec<&str> = errs.iter().map(|d| d.message.as_str()).collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("unknown_fn") && m.contains("cannot be lowered")),
+        "expected unknown call error, got {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("generator/actor op 'gen'")),
+        "expected generator inline call error, got {msgs:?}"
+    );
 }

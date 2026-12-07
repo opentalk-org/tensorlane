@@ -1,11 +1,13 @@
 //! Pure-Rust Python AST/signature inspector and `github:` repository resolver.
 
-use crate::dag::{brace_delta, find_top, is_ident, split_top, strip_py_line};
+use crate::dag::{find_top, is_ident, split_top, strip_py_line};
+use crate::manifest::{FgManifest, is_source_spec};
+pub use crate::pyast_deps::op_key_for_path;
+pub use crate::pyast_parse::parse_python;
 use fg_logic::keys;
 use fg_model::ids::Key;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -53,6 +55,7 @@ pub enum PyRecordKind {
 pub struct PyClass {
     pub name: String,
     pub kind: PyRecordKind,
+    pub is_total_false: bool,
     pub doc: Option<String>,
     pub fields: Vec<PyField>,
     pub init: Option<PyFunc>,
@@ -96,43 +99,38 @@ impl PySymbol {
 pub struct PyModule {
     pub symbols: BTreeMap<String, PySymbol>,
     pub globals: BTreeMap<String, String>,
+    pub locations: BTreeMap<String, (PathBuf, u32, u32)>,
 }
 fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> PyAstError + '_ {
     move |source| PyAstError::Io { path: path.to_path_buf(), source }
 }
 
-/// Resolve a `from python("...")` spec against `base_dir` (local file/dir or `github:org/repo@ref`).
+/// Resolve a `from python("...")` spec against `base_dir` (named source, `git:`/`github:`, or local file/dir).
 pub fn resolve_py_source(spec: &str, base_dir: &Path) -> Result<PathBuf, PyAstError> {
-    if let Some(rest) = spec.strip_prefix("github:") {
-        let bad = || PyAstError::BadGithubSpec(spec.into());
-        let (rp, rs) = rest.split_once('@').ok_or_else(bad)?;
-        let (org, repo) = rp.split_once('/').ok_or_else(bad)?;
-        if org.is_empty() || repo.is_empty() || repo.contains('/') || rs.is_empty() {
-            return Err(bad());
-        }
-        let (rev, sub) = rs.split_once('/').map_or((rs, None), |(r, s)| (r, Some(s)));
-        let hash = blake3::hash(format!("{org}/{repo}@{rev}").as_bytes()).to_hex();
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let dest = home.join(".fieldgraph/repos").join(&hash[..16]);
-        if !dest.exists() {
-            std::fs::create_dir_all(dest.parent().unwrap()).map_err(io_err(dest.parent().unwrap()))?;
-            let url = format!("https://github.com/{org}/{repo}.git");
-            let args = ["clone", "--depth", "1", "--branch", rev, &url];
-            let out = Command::new("git").args(args).arg(&dest).output().map_err(io_err(&dest))?;
-            if !out.status.success() {
-                return Err(PyAstError::Git {
-                    url,
-                    detail: String::from_utf8_lossy(&out.stderr).trim().into(),
-                });
+    if spec.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(PyAstError::NotFound(format!(
+            "'{spec}' uses '../' — declare a named source in fg.toml (e.g. 'name:path.py')"
+        )));
+    }
+    let base = if is_source_spec(spec) {
+        FgManifest::load(base_dir).resolve_source_path(spec, base_dir).map_err(|msg| {
+            if msg.contains("invalid github spec") {
+                PyAstError::BadGithubSpec(spec.into())
+            } else if spec.starts_with("git:") || spec.starts_with("github:") || msg.contains("git ") {
+                PyAstError::Git { url: spec.into(), detail: msg }
+            } else {
+                PyAstError::NotFound(msg)
             }
-        }
-        return Ok(sub.map_or(dest.clone(), |s| dest.join(s)));
+        })?
+    } else {
+        base_dir.join(spec)
+    };
+    if base.is_dir() {
+        return Ok(if base.join("__init__.py").is_file() { base.join("__init__.py") } else { base });
     }
-    let d = base_dir.join(spec);
-    if d.is_dir() {
-        return Ok(if d.join("__init__.py").is_file() { d.join("__init__.py") } else { d });
-    }
-    [d, base_dir.join(format!("{spec}.py")), base_dir.join(format!("{spec}.pyi"))]
+    let py = PathBuf::from(format!("{}.py", base.display()));
+    let pyi = PathBuf::from(format!("{}.pyi", base.display()));
+    [base, py, pyi]
         .into_iter()
         .find(|p| p.is_file())
         .ok_or_else(|| PyAstError::NotFound(spec.into()))
@@ -156,6 +154,9 @@ pub fn inspect_file(path: &Path) -> Result<PyModule, PyAstError> {
         let sub = parse_python(&std::fs::read_to_string(&fp).map_err(io_err(&fp))?);
         out.symbols.extend(sub.symbols);
         out.globals.extend(sub.globals);
+        for (name, (_, line, col)) in sub.locations {
+            out.locations.insert(name, (fp.clone(), line, col));
+        }
     }
     Ok(out)
 }
@@ -194,206 +195,169 @@ pub fn op_key(module: &PyModule, symbol_name: &str) -> Option<Key> {
     Some(keys::op_key(h.finalize().as_bytes(), b"", shape.as_bytes()))
 }
 
-/// Parse Python source text into top-level functions, classes, and module globals.
-pub fn parse_python(src: &str) -> PyModule {
-    let lines: Vec<&str> = src.lines().collect();
-    let (mut m, mut decs, mut i) = (PyModule::default(), Vec::new(), 0);
-    while i < lines.len() {
-        let (t, ind) = (lines[i].trim(), indent_of(lines[i]));
-        if t.is_empty() || t.starts_with('#') || ind > 0 {
-            if ind > 0 {
-                decs.clear();
+pub(crate) fn apply_inheritance(m: &mut PyModule, class_bases: &[(String, Vec<String>)]) {
+    for (name, bases) in class_bases {
+        let parents: Vec<PyClass> = bases
+            .iter()
+            .filter(|b| *b != name)
+            .filter_map(|b| match m.symbols.get(b) {
+                Some(PySymbol::Class(c)) => Some((**c).clone()),
+                _ => None,
+            })
+            .collect();
+        let Some(PySymbol::Class(child)) = m.symbols.get_mut(name) else { continue };
+        for parent in parents {
+            if child.call.is_none() {
+                child.call = parent.call;
             }
-            i += 1;
-        } else if t.starts_with('@') {
-            decs.push(t);
-            i += 1;
-        } else {
-            let d = std::mem::take(&mut decs);
-            if t.starts_with("def ") || t.starts_with("async def ") {
-                let (f, next) = parse_func(&lines, i, 0, &d);
-                if let Some(f) = f {
-                    m.symbols.insert(f.name.clone(), PySymbol::Func(f));
-                }
-                i = next;
-            } else if t.starts_with("class ") {
-                let (c, next) = parse_class(&lines, i, &d);
-                if let Some(c) = c {
-                    m.symbols.insert(c.name.clone(), PySymbol::Class(Box::new(c)));
-                }
-                i = next;
-            } else {
-                let (next, stmt) = collect_balanced(&lines, i, false);
-                if let Some(lhs) = stmt.lines().next().and_then(|l| l.trim().split_once('=')).map(|x| x.0) {
-                    let name = lhs.split_once(':').map_or(lhs, |x| x.0).trim();
-                    if is_ident(name) {
-                        m.globals.insert(name.into(), stmt);
-                    }
-                }
-                i = next;
+            if child.init.is_none() {
+                child.init = parent.init;
             }
-        }
-    }
-    m
-}
-
-fn parse_func(lines: &[&str], start: usize, base: usize, decs: &[&str]) -> (Option<PyFunc>, usize) {
-    let (hdr_end, header) = collect_balanced(lines, start, true);
-    let body_end = block_end(lines, hdr_end, base);
-    let h = header.trim();
-    let (is_async, rest) =
-        h.strip_prefix("async def ").map_or((false, h.strip_prefix("def ").unwrap_or("")), |r| (true, r));
-    let Some((name, after)) = rest.split_once('(') else { return (None, body_end.max(start + 1)) };
-    let Some(close) = find_top(after, ')', 1) else { return (None, body_end.max(start + 1)) };
-    let ret =
-        after[close + 1..].trim().strip_prefix("->").map(|s| s.trim_end_matches(':').trim().to_string());
-    let body = &lines[hdr_end..body_end];
-    let params = split_top(&after[..close], ',')
-        .into_iter()
-        .filter_map(|raw| {
-            let p = raw.trim();
-            if p.is_empty() || matches!(p, "/" | "*") {
-                return None;
+            if child.kind == PyRecordKind::Class && parent.kind != PyRecordKind::Class {
+                child.kind = parent.kind;
             }
-            let (lhs, has_default) = find_top(p, '=', 0).map_or((p, false), |k| (p[..k].trim(), true));
-            let (n, ann) = find_top(lhs, ':', 0)
-                .map_or((lhs, None), |k| (lhs[..k].trim(), Some(lhs[k + 1..].trim().into())));
-            (n != "self" && n != "cls").then(|| PyParam { name: n.into(), annotation: ann, has_default })
-        })
-        .collect();
-    let source = decs.iter().chain(&lines[start..body_end]).copied().collect::<Vec<_>>().join("\n");
-    let f = PyFunc {
-        name: name.trim().into(),
-        is_async,
-        is_generator: has_yield(body, base),
-        params,
-        return_type: ret.filter(|s| !s.is_empty()),
-        doc: docstring(body),
-        source,
-    };
-    (Some(f), body_end)
-}
-
-fn parse_class(lines: &[&str], start: usize, decs: &[&str]) -> (Option<PyClass>, usize) {
-    let (hdr_end, header) = collect_balanced(lines, start, true);
-    let body_end = block_end(lines, hdr_end, 0);
-    let rest = header.trim().strip_prefix("class ").unwrap_or("").trim_end_matches(':').trim();
-    let (name, bases) = rest.split_once('(').map_or((rest, ""), |(n, b)| (n.trim(), b));
-    let kind = if decs.iter().any(|d| d.contains("dataclass")) {
-        PyRecordKind::Dataclass
-    } else if bases.contains("TypedDict") {
-        PyRecordKind::TypedDict
-    } else if bases.contains("NamedTuple") {
-        PyRecordKind::NamedTuple
-    } else if bases.contains("Protocol") {
-        PyRecordKind::Protocol
-    } else {
-        PyRecordKind::Class
-    };
-    let body = &lines[hdr_end..body_end];
-    let m_ind =
-        body.iter().find(|l| !l.trim().is_empty() && !l.trim().starts_with('#')).map_or(4, |l| indent_of(l));
-    let (mut fields, mut init, mut call, mut m_decs, mut j) = (Vec::new(), None, None, Vec::new(), hdr_end);
-    while j < body_end {
-        let t = lines[j].trim();
-        if t.is_empty() || t.starts_with('#') || indent_of(lines[j]) != m_ind {
-            j += 1;
-        } else if t.starts_with('@') {
-            m_decs.push(t);
-            j += 1;
-        } else if t.starts_with("def ") || t.starts_with("async def ") {
-            let (f, next) = parse_func(lines, j, m_ind, &std::mem::take(&mut m_decs));
-            if let Some(f) = f {
-                if f.name == "__init__" {
-                    init = Some(f);
-                } else if f.name == "__call__" {
-                    call = Some(f);
-                }
-            }
-            j = next;
-        } else {
-            m_decs.clear();
-            let clean = strip_py_line(t, false);
-            let s = clean.trim();
-            if let Some(k) = find_top(s, ':', 0)
-                && is_ident(s[..k].trim())
+            if (child.kind != PyRecordKind::Class || parent.kind != PyRecordKind::Class)
+                && !parent.fields.is_empty()
             {
-                let r = &s[k + 1..];
-                let ann = find_top(r, '=', 0).map_or(r, |e| &r[..e]).trim();
-                if !ann.is_empty() {
-                    fields.push(PyField { name: s[..k].trim().into(), annotation: ann.into() });
+                let existing: BTreeSet<String> = child.fields.iter().map(|f| f.name.clone()).collect();
+                let mut merged: Vec<PyField> =
+                    parent.fields.into_iter().filter(|f| !existing.contains(&f.name)).collect();
+                merged.extend(std::mem::take(&mut child.fields));
+                child.fields = merged;
+            }
+        }
+    }
+}
+
+pub(crate) fn record_global(
+    stmt: &str,
+    globals: &mut BTreeMap<String, String>,
+    aliases: &mut BTreeMap<String, String>,
+) {
+    let joined: String = stmt
+        .lines()
+        .map(|l| strip_py_line(l, false))
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let Some((lhs, rhs)) = joined.split_once('=') else { return };
+    if rhs.starts_with('=') {
+        return;
+    }
+    let (lhs, rhs) = (lhs.trim(), rhs.trim());
+    if let Some(rest) = lhs.strip_prefix("type ") {
+        let name = rest.trim();
+        if is_ident(name) {
+            globals.insert(name.into(), stmt.into());
+            if !rhs.is_empty() {
+                aliases.insert(name.into(), rhs.into());
+            }
+        }
+        return;
+    }
+    let (name, ann) = lhs.split_once(':').map_or((lhs, None), |(n, a)| (n.trim(), Some(a.trim())));
+    if !is_ident(name) {
+        return;
+    }
+    globals.insert(name.into(), stmt.into());
+    let explicit_alias = ann.is_some_and(|a| a == "TypeAlias" || a.ends_with(".TypeAlias"));
+    if !rhs.is_empty() && (explicit_alias || (ann.is_none() && is_type_expr(rhs))) {
+        aliases.insert(name.into(), rhs.into());
+    }
+}
+
+fn is_type_expr(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.starts_with('[') || matches!(t, "None" | "True" | "False" | "...") {
+        return false;
+    }
+    split_top(t, '|').into_iter().all(is_type_atom)
+}
+
+fn is_type_expr_or_none(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && split_top(t, '|').into_iter().all(is_type_atom)
+}
+
+fn is_type_atom(s: &str) -> bool {
+    let t = s.trim();
+    if t == "None" || t == "..." {
+        return true;
+    }
+    if t.is_empty() || matches!(t, "True" | "False") {
+        return false;
+    }
+    if let Some(inner) = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        return split_top(inner, ',').into_iter().filter(|p| !p.trim().is_empty()).all(is_type_expr_or_none);
+    }
+    let (head, args) = match find_top(t, '[', 0) {
+        Some(k) if t.ends_with(']') => (&t[..k], Some(&t[k + 1..t.len() - 1])),
+        Some(_) => return false,
+        None => (t, None),
+    };
+    let head = head.trim();
+    if head.is_empty() || !head.split('.').all(is_ident) {
+        return false;
+    }
+    args.is_none_or(|a| {
+        split_top(a, ',').into_iter().filter(|p| !p.trim().is_empty()).all(is_type_expr_or_none)
+    })
+}
+
+fn expand_alias(ann: &str, aliases: &BTreeMap<String, String>, seen: &mut BTreeSet<String>) -> String {
+    let (b, mut out, mut i) = (ann.as_bytes(), String::with_capacity(ann.len()), 0);
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let s = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let id = &ann[s..i];
+            let dotted = s > 0 && b[s - 1] == b'.';
+            if !dotted
+                && let Some(target) = aliases.get(id)
+                && seen.insert(id.into())
+            {
+                out.push_str(&expand_alias(target, aliases, seen));
+                seen.remove(id);
+            } else {
+                out.push_str(id);
+            }
+        } else {
+            let ch = ann[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+pub(crate) fn apply_aliases(m: &mut PyModule, aliases: &BTreeMap<String, String>) {
+    let expand_fn = |f: &mut PyFunc| {
+        for p in &mut f.params {
+            if let Some(ann) = &mut p.annotation {
+                *ann = expand_alias(ann, aliases, &mut BTreeSet::new());
+            }
+        }
+        if let Some(ret) = &mut f.return_type {
+            *ret = expand_alias(ret, aliases, &mut BTreeSet::new());
+        }
+    };
+    for sym in m.symbols.values_mut() {
+        match sym {
+            PySymbol::Func(f) => expand_fn(f),
+            PySymbol::Class(c) => {
+                for f in &mut c.fields {
+                    f.annotation = expand_alias(&f.annotation, aliases, &mut BTreeSet::new());
+                }
+                if let Some(f) = &mut c.init {
+                    expand_fn(f);
+                }
+                if let Some(f) = &mut c.call {
+                    expand_fn(f);
                 }
             }
-            j += 1;
         }
     }
-    let source = decs.iter().chain(&lines[start..body_end]).copied().collect::<Vec<_>>().join("\n");
-    (Some(PyClass { name: name.into(), kind, doc: docstring(body), fields, init, call, source }), body_end)
-}
-
-fn collect_balanced(lines: &[&str], start: usize, colon: bool) -> (usize, String) {
-    let (mut buf, mut depth, mut i) = (String::new(), 0i32, start);
-    while i < lines.len() {
-        let code = strip_py_line(lines[i], false);
-        depth += code.chars().map(brace_delta).sum::<i32>();
-        if !buf.is_empty() {
-            buf.push(if colon { ' ' } else { '\n' });
-        }
-        buf.push_str(if colon { code.trim() } else { lines[i] });
-        i += 1;
-        if depth <= 0 && (!colon || code.trim_end().ends_with(':')) {
-            break;
-        }
-    }
-    (i, buf)
-}
-fn block_end(lines: &[&str], start: usize, base: usize) -> usize {
-    (start..lines.len())
-        .find(|&i| {
-            !lines[i].trim().is_empty() && !lines[i].trim().starts_with('#') && indent_of(lines[i]) <= base
-        })
-        .unwrap_or(lines.len())
-}
-fn docstring(body: &[&str]) -> Option<String> {
-    let idx = body.iter().position(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))?;
-    let t = body[idx].trim();
-    let q = (t.starts_with("\"\"\"") || t.starts_with("'''")).then(|| &t[..3])?;
-    if let Some(end) = t[3..].find(q) {
-        return Some(t[3..3 + end].trim().into());
-    }
-    let end = (idx + 1..body.len()).find(|&k| body[k].contains(q)).unwrap_or(body.len());
-    let tail = body.get(end).and_then(|l| l.split_once(q).map(|x| x.0));
-    let parts: Vec<&str> =
-        [&t[3..]].into_iter().chain(body[idx + 1..end].iter().copied()).chain(tail).collect();
-    Some(parts.join("\n").trim().into())
-}
-
-fn has_yield(body: &[&str], outer: usize) -> bool {
-    let (mut skip, mut triple) = (None::<usize>, None::<&str>);
-    for line in body {
-        let (t, ind) = (line.trim(), indent_of(line));
-        if t.is_empty() || t.starts_with('#') || skip.is_some_and(|si| ind > si) {
-            continue;
-        }
-        if let Some(q) = triple {
-            triple = (!t.contains(q)).then_some(q);
-            continue;
-        }
-        let nested = t.starts_with("def ") || t.starts_with("async def ") || t.starts_with("class ");
-        skip = (ind > outer && nested).then_some(ind);
-        triple = ["\"\"\"", "'''"].into_iter().find(|q| t.find(q).is_some_and(|p| !t[p + 3..].contains(q)));
-        if skip.is_none()
-            && triple.is_none()
-            && strip_py_line(t, true)
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .any(|w| w == "yield")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn indent_of(s: &str) -> usize {
-    s.bytes().take_while(|b| *b == b' ' || *b == b'\t').count()
 }

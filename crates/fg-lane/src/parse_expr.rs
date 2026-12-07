@@ -361,7 +361,7 @@ impl Parser {
             let pat = self.parse_pattern()?;
             let has_tier = matches!(
                 self.peek().kind,
-                TokenKind::Eq | TokenKind::TildeEq | TokenKind::DollarEq | TokenKind::StarEq
+                TokenKind::Eq | TokenKind::TildeEq | TokenKind::DollarEq | TokenKind::DollarTildeEq
             );
             if !has_tier && let Pattern::Typed { name, ty, span } = pat {
                 fields.push(SchemaField { name, ty, span });

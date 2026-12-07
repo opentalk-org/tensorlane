@@ -3,7 +3,7 @@
 //! still runs, and the rows after a row running past `slow` given up (`gave`) for the node to call
 //! elsewhere. One thread watches both, and holds the GIL only to reply or give up.
 
-use pyo3::exceptions::PyMemoryError;
+use pyo3::exceptions::{PyException, PyMemoryError};
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
 use pyo3::types::{PyDict, PyList, PyString};
@@ -119,15 +119,7 @@ fn run<'py>(
     finished: &Mutex<Finished>,
 ) -> PyResult<()> {
     let n = columns.first().map_or(1, |c| c.len());
-    let (mut lists, mut fns) = (vec![], vec![]);
-    if seeds.is_some() {
-        for slot in slots.iter() {
-            match slot.cast_into::<PyList>() {
-                Ok(list) => lists.push(list),
-                Err(err) => fns.push(err.into_inner()),
-            }
-        }
-    }
+    let (mut lists, mut fns, mut synced) = (vec![], vec![], 0usize);
     let kwargs = (!positional || columns.len() > 2).then(|| PyDict::new(py));
     for i in 0..n {
         if i >= w.n.load(Relaxed) {
@@ -136,6 +128,15 @@ fn run<'py>(
         w.since.store(w.start.elapsed().as_nanos() as u64, Relaxed);
         w.at.store(i, Relaxed);
         if let Some(seed) = seeds.map(|s| s[i]) {
+            if slots.len() != synced {
+                for slot in slots.iter().skip(synced) {
+                    match slot.cast_into::<PyList>() {
+                        Ok(list) => lists.push(list),
+                        Err(err) => fns.push(err.into_inner()),
+                    }
+                }
+                synced = slots.len();
+            }
             for list in &lists {
                 list.set_item(0, seed)?;
             }
@@ -156,7 +157,13 @@ fn run<'py>(
         };
         let (value, err) = match call {
             Ok(v) => (v.unbind(), None),
-            Err(e) if n == 1 || e.is_instance_of::<PyMemoryError>(py) => return Err(e),
+            Err(e)
+                if n == 1
+                    || e.is_instance_of::<PyMemoryError>(py)
+                    || !e.is_instance_of::<PyException>(py) =>
+            {
+                return Err(e);
+            }
             Err(e) => (py.None(), Some(error.call1((e.into_value(py),))?.unbind())),
         };
         finished.lock().unwrap().push(py, value, err);

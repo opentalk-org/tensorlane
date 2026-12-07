@@ -5,7 +5,7 @@ const vscode = require("vscode");
 const LANGUAGE_ID = "tlane";
 
 const TIER_LABELS = {
-  "*=": "*= stored + disk_cache",
+  "$~=": "$~= stored + local NVMe disk cache",
   "$=": "$= stored",
   "~=": "~= cached",
   "=": "= ephemeral",
@@ -48,10 +48,10 @@ const TLANE_BUILTINS = [
 ];
 
 const SIGIL_HOVER_DOCS = {
-  "*=": {
-    title: "Storage Sigil `*=` — Stored + Local NVMe `disk_cache`",
-    desc: "Persists results to the project store AND caches them on local worker NVMe (`store=True, disk_cache=True`; enters `fg.tables`).",
-    example: "embedding *= embed_chunks(chunks.cleaned)",
+  "$~=": {
+    title: "Storage Sigil `$~=` — Stored + Local NVMe Disk Cache",
+    desc: "Persists results to the project store AND caches them on local worker NVMe (`cache = true, disk = true`; enters `fg.tables`).",
+    example: "embedding $~= embed_chunks(chunks.cleaned)",
   },
   "$=": {
     title: "Storage Sigil `$=` — Stored",
@@ -97,8 +97,8 @@ function getSpecialSyntaxHover(doc, position) {
     }
   }
 
-  // 2. Storage sigils (`*=`, `$=`, `~=`, `=`)
-  const sigilRe = /(\*=|\$=|~=)|(?<![!<>=*~$/])=(?!=)/g;
+  // 2. Storage sigils (`$~=`, `$=`, `~=`, `=`)
+  const sigilRe = /(\$~=|\$=|~=)|(?<![!<>=*~$/])=(?!=)/g;
   let sm;
   while ((sm = sigilRe.exec(line)) !== null) {
     const start = sm.index;

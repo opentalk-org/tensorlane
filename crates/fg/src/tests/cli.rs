@@ -61,7 +61,7 @@ fn cli_help_and_errors_are_golden() {
         assert!(parse(&[rpc_only, "job-1"]).is_err(), "{rpc_only} is a client call, not in cli.md");
     }
     assert!(
-        parse(&["wait", "job-1", "--store", "s", "--cluster", "c"]).is_err(),
+        parse(&["job", "wait", "job-1", "--store", "s", "--cluster", "c"]).is_err(),
         "--store and --cluster conflict"
     );
     assert!(parse(&["worker", "scale", "w", "x"]).is_err(), "COUNT is a number");
@@ -74,13 +74,13 @@ fn cli_help_and_errors_are_golden() {
         assert_eq!(no_env_values(&got), want, "fg {path} --help");
     }
     let help = commands(Command::new("fg")).render_long_help().to_string();
-    for top in ["wait", "sql", "cancel", "retry", "doctor", "cache", "worker", "cluster", "token", "store"] {
+    for top in ["sql", "status", "table", "job", "cluster", "worker", "store", "secret", "token", "project"] {
         assert!(help.contains(top), "{top} in help");
     }
     let mut fg = commands(Command::new("fg"));
-    let wait = fg.find_subcommand_mut("wait").unwrap().render_help().to_string();
+    let wait = fg.find_subcommand_mut("job").unwrap().find_subcommand_mut("wait").unwrap().render_help().to_string();
     assert!(wait.contains("<job>") && wait.contains("--timeout <timeout>"), "{wait}");
-    let rpc = cmd(&["wait", "job-3", "--timeout", "1.5"]).rpc().unwrap();
+    let rpc = cmd(&["job", "wait", "job-3", "--timeout", "1.5"]).rpc().unwrap();
     assert_eq!(rpc, Rpc::Wait { job: "job-3".parse().unwrap(), timeout_ms: Some(1500) });
     let (out, code) = print(&rpc, &Reply::State(JobState::Partial));
     assert_eq!((out.as_str(), code), (r#"{"job":"job-3","status":"partial","error":null}"#, 3));

@@ -111,7 +111,43 @@ async fn blob(node: &Node, stream: &Stream) -> Result<()> {
     Ok(())
 }
 
-pub(crate) type Puts = Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>;
+#[derive(Clone)]
+pub(crate) enum StagedBlob {
+    Mem(Vec<u8>),
+    File(Arc<tempfile::TempPath>, u64),
+}
+
+impl StagedBlob {
+    #[cfg(test)]
+    pub(crate) fn as_mem(&self) -> Option<&[u8]> {
+        match self {
+            StagedBlob::Mem(b) => Some(b),
+            StagedBlob::File(..) => None,
+        }
+    }
+}
+
+pub(crate) type Puts = Arc<Mutex<std::collections::HashMap<String, StagedBlob>>>;
+
+pub(crate) async fn stream_pack(
+    store: Store,
+    id: fg_model::ids::FileId,
+    hash: String,
+    path: Arc<tempfile::TempPath>,
+) -> std::result::Result<fg_model::wire::PackFile, String> {
+    use tokio::io::AsyncReadExt;
+    let mut sp = fg_store::blobs::StreamPack::new(&store, id, hash).map_err(|e| e.to_string())?;
+    let mut file = tokio::fs::File::open(&*path).await.map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; PIECE as usize];
+    loop {
+        let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        sp.push(bytes::Bytes::copy_from_slice(&buf[..n])).await.map_err(|e| e.to_string())?;
+    }
+    sp.finish(&store).await.map(|(pack, _)| pack).map_err(|e| e.to_string())
+}
 
 pub(crate) async fn past_blobs(stream: &Stream, blobs: Option<&(Store, Puts)>) -> Result<Option<Msg>> {
     loop {
@@ -122,22 +158,49 @@ pub(crate) async fn past_blobs(stream: &Stream, blobs: Option<&(Store, Puts)>) -
                 }
             }
             (Some(Msg::BlobPut(put)), Some((_, puts))) => {
-                let mut bytes = Vec::with_capacity(put.len as usize);
-                while (bytes.len() as u64) < put.len {
-                    let Some(Msg::Batch(b)) = stream.recv().await? else {
-                        return Err(Error::Invalid("a BlobPut's bytes come as Batch [data] pieces".into()));
-                    };
-                    let data = b
-                        .column(0)
-                        .as_binary_opt::<i32>()
-                        .ok_or_else(|| Error::Invalid("a blob piece is not binary".into()))?;
-                    data.iter().flatten().for_each(|d| bytes.extend_from_slice(d));
+                if put.len > fg_store::blobs::OWN_PACK as u64 {
+                    use std::io::Write;
+                    let mut tmp = tempfile::NamedTempFile::new()
+                        .map_err(|e| Error::Failed(format!("staging large blob: {e}")))?;
+                    let (mut hasher, mut got) = (blake3::Hasher::new(), 0u64);
+                    while got < put.len {
+                        let Some(Msg::Batch(b)) = stream.recv().await? else {
+                            return Err(Error::Invalid("a BlobPut's bytes come as Batch [data] pieces".into()));
+                        };
+                        let data = b
+                            .column(0)
+                            .as_binary_opt::<i32>()
+                            .ok_or_else(|| Error::Invalid("a blob piece is not binary".into()))?;
+                        for d in data.iter().flatten() {
+                            hasher.update(d);
+                            tmp.write_all(d).map_err(|e| Error::Failed(format!("staging blob write: {e}")))?;
+                            got += d.len() as u64;
+                        }
+                    }
+                    let hash = hasher.finalize().to_hex().to_string();
+                    if put.hash.as_ref().is_some_and(|h| *h != hash) {
+                        return Err(Error::Invalid(format!("a BlobPut of {hash} named another hash")));
+                    }
+                    let path = Arc::new(tmp.into_temp_path());
+                    puts.lock().unwrap().insert(hash, StagedBlob::File(path, got));
+                } else {
+                    let mut bytes = Vec::with_capacity(put.len as usize);
+                    while (bytes.len() as u64) < put.len {
+                        let Some(Msg::Batch(b)) = stream.recv().await? else {
+                            return Err(Error::Invalid("a BlobPut's bytes come as Batch [data] pieces".into()));
+                        };
+                        let data = b
+                            .column(0)
+                            .as_binary_opt::<i32>()
+                            .ok_or_else(|| Error::Invalid("a blob piece is not binary".into()))?;
+                        data.iter().flatten().for_each(|d| bytes.extend_from_slice(d));
+                    }
+                    let hash = fg_store::blobs::hash(&bytes);
+                    if put.hash.as_ref().is_some_and(|h| *h != hash) {
+                        return Err(Error::Invalid(format!("a BlobPut of {hash} named another hash")));
+                    }
+                    puts.lock().unwrap().insert(hash, StagedBlob::Mem(bytes));
                 }
-                let hash = fg_store::blobs::hash(&bytes);
-                if put.hash.as_ref().is_some_and(|h| *h != hash) {
-                    return Err(Error::Invalid(format!("a BlobPut of {hash} named another hash")));
-                }
-                puts.lock().unwrap().insert(hash, bytes);
             }
             (m, _) => return Ok(m),
         }
@@ -152,27 +215,48 @@ pub(crate) async fn send_blob(
 ) -> Result<()> {
     let BlobGet { hash, at, range } = get;
     if at.is_none()
-        && let Some(raw) = puts.and_then(|p| p.lock().unwrap().get(&hash).cloned())
+        && let Some(staged) = puts.and_then(|p| p.lock().unwrap().get(&hash).cloned())
     {
-        let len = raw.len() as u64;
+        let len = match &staged {
+            StagedBlob::Mem(raw) => raw.len() as u64,
+            StagedBlob::File(_, l) => *l,
+        };
         let range = range.start.min(len)..range.end.min(len);
         stream.send(Msg::BlobInfo(BlobInfo { hash, at: [0; 16], len })).await?;
-        let mut from = range.start as usize;
-        let end = range.end as usize;
-        while from < end {
-            let to = (from + PIECE as usize).min(end);
-            let data: ArrayRef = Arc::new(BinaryArray::from_vec(vec![&raw[from..to]]));
-            stream
-                .send(Msg::Batch(RecordBatch::try_new(
-                    Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-                        "data",
-                        arrow_schema::DataType::Binary,
-                        false,
-                    )])),
-                    vec![data],
-                )?))
-                .await?;
-            from = to;
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "data",
+            arrow_schema::DataType::Binary,
+            false,
+        )]));
+        match staged {
+            StagedBlob::Mem(raw) => {
+                let (mut from, end) = (range.start as usize, range.end as usize);
+                while from < end {
+                    let to = (from + PIECE as usize).min(end);
+                    let data: ArrayRef = Arc::new(BinaryArray::from_vec(vec![&raw[from..to]]));
+                    stream.send(Msg::Batch(RecordBatch::try_new(schema.clone(), vec![data])?)).await?;
+                    from = to;
+                }
+            }
+            StagedBlob::File(path, _) => {
+                use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                let mut f = tokio::fs::File::open(&*path).await.map_err(|e| Error::Failed(e.to_string()))?;
+                f.seek(std::io::SeekFrom::Start(range.start))
+                    .await
+                    .map_err(|e| Error::Failed(e.to_string()))?;
+                let mut rem = (range.end - range.start) as usize;
+                let mut buf = vec![0u8; PIECE.min(rem as u64) as usize];
+                while rem > 0 {
+                    let take = rem.min(buf.len());
+                    let n = f.read(&mut buf[..take]).await.map_err(|e| Error::Failed(e.to_string()))?;
+                    if n == 0 {
+                        break;
+                    }
+                    let data: ArrayRef = Arc::new(BinaryArray::from_vec(vec![&buf[..n]]));
+                    stream.send(Msg::Batch(RecordBatch::try_new(schema.clone(), vec![data])?)).await?;
+                    rem -= n;
+                }
+            }
         }
         return stream.send(Msg::Mark(Mark::End)).await;
     }

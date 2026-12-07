@@ -106,6 +106,7 @@ pub(crate) fn worker(d: &Bound<PyDict>) -> PyResult<WorkerDef> {
         env: item(d, "env")?,
         cpu: item(d, "cpu")?,
         gpu: item(d, "gpu")?,
+        vram: d.get_item("vram")?.and_then(|v| v.extract().ok()),
         memory: item(d, "memory")?,
         count: item(d, "count")?,
         hosts: item(d, "hosts")?,

@@ -1,8 +1,7 @@
 # Queries over the project
 
-These queries read the system tables (`fg.<name>`; the columns are listed at the end of
-`fieldgraph/__init__.pyi`). Earlier versions stay in the catalog: ask for them as counts,
-never as rows.
+These queries read the system tables (`fg.<name>`) via `fg sql`. Earlier versions stay in
+the catalog: ask for them as counts, never as rows.
 
 The current ops, with their docs, arguments and the code defining them:
 
@@ -39,19 +38,19 @@ SELECT bundle, git_commit, git_dirty_hash, client_host FROM fg.jobs WHERE id = '
 - `t FOR VERSION AS OF '<job>'` reads table `t` as that job left it.
   `SELECT version, job, committed, rows FROM fg.versions WHERE table_name = 't' ORDER BY
   version DESC LIMIT 20` lists its versions and the jobs that wrote them.
-- Retention (hourly, or `FG_RETENTION=0 fg gc` now) removes old versions and the history
+- Retention (hourly, or `FG_RETENTION=0 fg store gc` now) removes old versions and the history
   of the jobs nothing kept needs (`fg.jobs`, `fg.calls`, `fg.logs`, `fg.errors`).
   `p.job(id).pin()` keeps a job and its history.
 - To remove one thing now:
   - `p.drop(job_id)`: the job's history (pinned or not); its versions raise `VersionGone`.
   - `p.drop("cache:<op>")`: the op's cache; its next run computes again.
-  - `fg gc NAME`: every old version of table NAME but those of pinned or running jobs;
-    `fg gc job-…` drops the job and does this for every table it wrote.
+  - `fg store gc NAME`: every old version of table NAME but those of pinned or running jobs;
+    `fg store gc job-…` drops the job and does this for every table it wrote.
   - `fg secret rm NAME`, `fg project rm P` (refused while a job of P runs).
   - On a cluster, the owner runs `fg token revoke ID` and `fg store unset ORG`.
 - A query without `ORDER BY` returns rows in any order; `ORDER BY _pos` gives table order.
-- `p.diagram(t)` returns the boxes, edges and two preview rows of what `p.run(t)` would
-  run, without running it; `fg graph [JOB]` prints what a job ran as JSON (`fg.edges`).
+- `fg explain <manifest>.trun::<target>` shows what a target depends on and why it will
+  recompute, without running it; `fg job graph [JOB]` prints what a job ran as JSON (`fg.edges`).
 
 On a cluster, SQL also reads the other projects of your organization as `project.table`,
 and a table another organization shared with yours as `org.project.table`. Both are
@@ -62,8 +61,8 @@ SELECT _id, x FROM raw.clips
 SELECT _id, x FROM acme.speech.clips
 ```
 
-- To keep a copy, make a view of it in your project:
-  `p.view("clips", "SELECT _id, x FROM acme.speech.clips")`. Its job records the version
+- To keep a copy, declare a stored SQL view in your `.tlane` file:
+  ``let clips $= sql`SELECT _id, x FROM acme.speech.clips` ``. Its job records the version
   it read in `fg.jobs.inputs`.
 - `fg.tables` shows each table's `project`, `org` and `shared` (the organizations it is
   shared with; `public` is every one).

@@ -81,7 +81,8 @@ pub(crate) async fn build(
     let mut columns = vec![];
     for (idx, mut stage) in crate::stages::stages(lease, ir)?.into_iter().enumerate() {
         if !lease.env.workers.iter().any(|w| w.ops.iter().any(|o| o.op == stage.op.name)) {
-            let profile = stage.op.exec.profile.as_deref().unwrap_or("cpu").parse()?;
+            let profile =
+                crate::budget::default_profile(stage.op.exec.profile.as_deref(), node.host.limits.gpus)?;
             stage.slots =
                 crate::budget::size(profile, &node.host.limits, node.host.budget)?.processes as usize;
         }

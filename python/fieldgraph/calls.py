@@ -53,7 +53,29 @@ class LoadedOp:
 
 def _load_py_file(path: str):
     """Loads a Python file by path into `sys.modules` under a deterministic module name."""
-    abs_path = str(pathlib.Path(path).resolve())
+    p = pathlib.Path(path)
+    if not p.is_file():
+        if not p.is_absolute():
+            for root in sys.path:
+                if root:
+                    cand = pathlib.Path(root) / p
+                    if cand.is_file():
+                        p = cand
+                        break
+        else:
+            # Remote worker receiving a client absolute path: match relative suffix inside bundle roots on sys.path.
+            parts = p.parts
+            for i in range(1, len(parts)):
+                rel = pathlib.Path(*parts[i:])
+                for root in sys.path:
+                    if root:
+                        cand = pathlib.Path(root) / rel
+                        if cand.is_file():
+                            p = cand
+                            break
+                if p.is_file():
+                    break
+    abs_path = str(p.resolve())
     digest = hashlib.blake2b(abs_path.encode(), digest_size=8).hexdigest()
     mod_name = f"_fg_lane_{pathlib.Path(abs_path).stem}_{digest}"
     if mod_name in sys.modules:

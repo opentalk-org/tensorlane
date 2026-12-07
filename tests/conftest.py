@@ -136,7 +136,7 @@ class Cluster:
 
     def server(self, *flags: str) -> None:
         env = self.env("server", FG_LISTEN="127.0.0.1:0")
-        cmd = [FG, "server", "--store", self.store, *flags]
+        cmd = [FG, "cluster", "server", "--store", self.store, *flags]
         proc = self.spawn("server", cmd, env, stderr=subprocess.PIPE, text=True)
         line = within(proc.stderr.readline, deadline=20)
         found = re.search(r"clients on (\S+), nodes on (\S+)", line)
@@ -147,7 +147,7 @@ class Cluster:
     def start(self, name: str) -> subprocess.Popen:
         token = {"FG_TOKEN": self.node_token} if self.node_token else {}
         return self.spawn(
-            name, [FG, "node", "--connect", self.nodes], self.env(name, FG_STORE=self.store, **token)
+            name, [FG, "cluster", "node", "--connect", self.nodes], self.env(name, FG_STORE=self.store, **token)
         )
 
     def signal(self, name: str, sig: int) -> None:

@@ -33,6 +33,7 @@ const {
   codeLensEmitter,
   initPlanUi,
   setSidebarHandle,
+  setPlanLspClient,
   summarizeTablePlan,
   applyPlanDecorationsToEditor,
   updateStatusBarForActiveEditor,
@@ -43,8 +44,8 @@ const {
   openPlanDiffPanel,
   clearPlanState,
 } = require("./core/plan_overlay");
-const { parseStatusJson, invalidateStatusCache } = require("./core/status_cache");
-const { buildPreviewWebviewHtml, buildPlanDiffWebviewHtml } = require("./core/webview_html");
+const { parseStatusJson, invalidateStatusCache, setStatusLspClient } = require("./core/status_cache");
+const { buildPlanDiffWebviewHtml } = require("./core/webview_html");
 
 const { collectSemanticTokens, TlaneSemanticTokensProvider } = require("./providers/semantic_tokens");
 const {
@@ -55,6 +56,7 @@ const {
 const { TlaneDefinitionProvider, TlaneDocumentSymbolProvider } = require("./providers/navigation");
 const {
   clearHoverPreviewCache,
+  setHoverLspClient,
   formatHoverMarkdownTable,
   TlaneHoverProvider,
 } = require("./providers/hover");
@@ -91,15 +93,31 @@ function activate(context) {
     codeLensEmitter
   );
 
-  // Start optional `fg lsp` client when enabled (falls back gracefully if unavailable)
+  // Start `fg lsp` client (shares the exact same Rust checker/parser/resolver as `fg check`).
   const initCfg = vscode.workspace.getConfiguration("tlane");
   if (initCfg.get("enableLsp", true)) {
-    lspClient = createLspClient(() => resolveFgBinary(), outputChannel);
+    const lspArgs = initCfg.get("strictCheck", true) ? [] : ["--no-strict"];
+    lspClient = createLspClient(() => resolveFgBinary(), outputChannel, {
+      args: lspArgs,
+    });
     lspClient.attachToWorkspace(context, LANGUAGE_ID);
     lspClient.start();
   }
 
   const getLspClient = () => lspClient;
+  setPlanLspClient(getLspClient);
+  setStatusLspClient(getLspClient);
+  setHoverLspClient(getLspClient);
+  const lspOwnsDiagnostics = () => Boolean(lspClient && lspClient.isReady());
+
+  // When fg-lsp becomes ready, clear ONLY the fallback CLI diagnosticCollection (never lspClient's).
+  if (lspClient && typeof lspClient.onDidChangeStatus === "function") {
+    lspClient.onDidChangeStatus((status) => {
+      if (status === "ready") {
+        diagnosticCollection.clear();
+      }
+    });
+  }
 
   const sharedHelpers = {
     resolveFgBinary,
@@ -114,6 +132,7 @@ function activate(context) {
     refreshPlanForVisibleEditors,
     planCache,
     getPlanState: (filePath) => planCache.get(filePath) || null,
+    getLspClient,
     openTableExplorer,
   };
 
@@ -123,13 +142,17 @@ function activate(context) {
   context.subscriptions.push(
     vscode.workspace.onDidOpenTextDocument((doc) => {
       if (doc.languageId === LANGUAGE_ID) {
-        runFgCheck(doc, diagnosticCollection, false);
+        if (!lspOwnsDiagnostics()) {
+          runFgCheck(doc, diagnosticCollection, false);
+        }
         runFgPlan(doc);
       }
     }),
     vscode.workspace.onDidChangeTextDocument((event) => {
       if (event.document.languageId === LANGUAGE_ID && event.contentChanges.length > 0) {
-        scheduleLiveLint(event.document, diagnosticCollection);
+        if (!lspOwnsDiagnostics()) {
+          scheduleLiveLint(event.document, diagnosticCollection);
+        }
       }
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
@@ -137,7 +160,9 @@ function activate(context) {
         cancelLiveLint(doc.uri.fsPath);
         clearHoverPreviewCache();
         invalidateStatusCache();
-        runFgCheck(doc, diagnosticCollection, false);
+        if (!lspOwnsDiagnostics()) {
+          runFgCheck(doc, diagnosticCollection, false);
+        }
         runFgPlan(doc);
       } else if (doc.uri.scheme === "file" && doc.uri.fsPath.endsWith(".py")) {
         fileCache.delete(doc.uri.fsPath);
@@ -145,7 +170,14 @@ function activate(context) {
         invalidateStatusCache();
         for (const openDoc of vscode.workspace.textDocuments) {
           if (openDoc.languageId === LANGUAGE_ID && openDoc.uri.scheme === "file") {
-            runFgCheck(openDoc, diagnosticCollection, openDoc.isDirty);
+            if (lspOwnsDiagnostics()) {
+              lspClient.notify("textDocument/didSave", {
+                textDocument: { uri: openDoc.uri.toString() },
+                text: openDoc.getText(),
+              });
+            } else {
+              runFgCheck(openDoc, diagnosticCollection, openDoc.isDirty);
+            }
           }
         }
         refreshPlansForOpenTlaneDocs();
@@ -190,10 +222,10 @@ function activate(context) {
       selector,
       new TlaneDocumentFormattingEditProvider(getLspClient)
     ),
-    vscode.languages.registerDefinitionProvider(selector, new TlaneDefinitionProvider()),
+    vscode.languages.registerDefinitionProvider(selector, new TlaneDefinitionProvider(getLspClient)),
     vscode.languages.registerHoverProvider(selector, new TlaneHoverProvider()),
     vscode.languages.registerCodeLensProvider(selector, new TlaneCodeLensProvider()),
-    vscode.languages.registerCompletionItemProvider(selector, new TlaneCompletionProvider(), "."),
+    vscode.languages.registerCompletionItemProvider(selector, new TlaneCompletionProvider(getLspClient), ".", "("),
     vscode.languages.registerDocumentSymbolProvider(selector, new TlaneDocumentSymbolProvider())
   );
 
@@ -261,7 +293,6 @@ module.exports = {
     expandSqlShorthand,
     parseJsonRowsOutput,
     formatHoverMarkdownTable,
-    buildPreviewWebviewHtml,
     buildPlanDiffWebviewHtml,
   },
 };

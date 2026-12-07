@@ -59,7 +59,7 @@ async fn crash_fails_in_flight_calls_and_restarts_from_the_last_link() {
     }
 }
 fn stats() -> Result<Option<Msg>> {
-    Ok(Some(Msg::Stats(CallStats { worker_s: 0.0, gpu_seconds: 0.0, blob_s: 0.0 })))
+    Ok(Some(Msg::Stats(CallStats::default())))
 }
 /// An actor whose calls raise `.1` times; its worker runs each up to `.2` attempts, each raised
 /// one ending with `Stats` alone, the last with `Error`.

@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 pub(crate) fn check_refs_and_deploy(report: &CheckReport, items: &[Item], diags: &mut Vec<Diag>) {
+    let mut catch_all_seen = false;
     for item in items {
         match item {
             Item::Let { value, .. } | Item::OpDecl { value, .. } | Item::ActorDecl { value, .. } => {
@@ -29,9 +30,38 @@ pub(crate) fn check_refs_and_deploy(report: &CheckReport, items: &[Item], diags:
                 }
             }
             Item::Storage { target, .. } => check_target(report, target, "storage", diags),
-            Item::Worker { args, .. } => {
-                if let Some(Expr::List(xs, _)) = find_arg(args, "ops").map(|a| &a.value) {
-                    xs.iter().for_each(|x| check_target(report, x, "worker", diags));
+            Item::Worker { name, args, span } => {
+                if find_arg(args, "gpu").is_some() {
+                    diags.push(Diag { span: *span, message: format!("worker '{name}': use 'vram = <size>' instead of 'gpu ='") });
+                }
+                if find_arg(args, "memory").is_some() {
+                    diags.push(Diag { span: *span, message: format!("worker '{name}': use 'ram = <size>' instead of 'memory ='") });
+                }
+                if find_arg(args, "env").is_some() {
+                    diags.push(Diag {
+                        span: *span,
+                        message: format!(
+                            "worker '{name}': 'env =' is removed; declare Python dependencies in each file's PEP 723 '# /// script' header"
+                        ),
+                    });
+                }
+                match find_arg(args, "ops").map(|a| &a.value) {
+                    Some(Expr::List(xs, _)) => xs.iter().for_each(|x| check_target(report, x, "worker", diags)),
+                    None | Some(Expr::Lit(Lit::Str(_), _)) => {
+                        if let Some(Expr::Lit(Lit::Str(s), sp)) = find_arg(args, "ops").map(|a| &a.value)
+                            && s != "*"
+                        {
+                            diags.push(Diag { span: *sp, message: format!("worker '{name}' ops must be a list or \"*\"") });
+                        }
+                        if catch_all_seen {
+                            diags.push(Diag {
+                                span: *span,
+                                message: format!("duplicate catch-all worker '{name}' (only one worker may omit `ops` or use `ops = \"*\"`)"),
+                            });
+                        }
+                        catch_all_seen = true;
+                    }
+                    Some(_) => diags.push(Diag { span: *span, message: format!("worker '{name}' ops must be a list or \"*\"") }),
                 }
             }
             Item::Run { args, .. } => {
@@ -95,7 +125,20 @@ fn check_target(report: &CheckReport, expr: &Expr, kind: &str, diags: &mut Vec<D
             diags.push(Diag { span: *sp, message: format!("unknown {kind} target '{n}'") });
         }
         Expr::Field { base, field, span } => {
-            let Expr::Ident(root, _) = base.as_ref() else { return };
+            if let Some(full) = expr_path(expr)
+                && is_known(report, &full)
+            {
+                return;
+            }
+            let Expr::Ident(root, _) = base.as_ref() else {
+                if let Some(full) = expr_path(expr) {
+                    diags.push(Diag {
+                        span: *span,
+                        message: format!("unknown {kind} target '{full}'"),
+                    });
+                }
+                return;
+            };
             match (field.as_str(), report.tables.get(root)) {
                 (f, Some(s)) if f != "*" && !s.is_open && !s.columns.contains_key(f) => {
                     diags.push(Diag {
@@ -122,14 +165,25 @@ fn is_known(r: &CheckReport, n: &str) -> bool {
         || [&r.values, &r.actors, &r.views, &r.splits, &r.loops].iter().any(|s| s.contains(n))
 }
 
-pub(crate) fn lower_worker(name: &str, args: &[Arg], vars: &BTreeMap<String, Expr>) -> WorkerDef {
+pub(crate) fn lower_worker(
+    name: &str,
+    args: &[Arg],
+    vars: &BTreeMap<String, Expr>,
+    report: &CheckReport,
+) -> WorkerDef {
     let ops = match find_arg(args, "ops").map(|a| &a.value) {
         Some(Expr::List(xs, _)) => xs
             .iter()
             .filter_map(|e| match e {
                 Expr::Ident(n, _) => Some(Listing { op: n.clone(), graph: None }),
                 Expr::Field { base, field, .. } => {
-                    Some(Listing { op: field.clone(), graph: expr_path(base) })
+                    if let Some(full) = expr_path(e)
+                        && report.ops.contains_key(&full)
+                    {
+                        Some(Listing { op: full, graph: None })
+                    } else {
+                        Some(Listing { op: field.clone(), graph: expr_path(base) })
+                    }
                 }
                 _ => None,
             })
@@ -137,15 +191,19 @@ pub(crate) fn lower_worker(name: &str, args: &[Arg], vars: &BTreeMap<String, Exp
         _ => Vec::new(),
     };
     let num = |k| find_arg(args, k).and_then(|a| eval_num_with(&a.value, vars));
+    let vram = find_arg(args, "vram").and_then(|a| eval_size_with(&a.value, vars));
+    let gpu = if vram.is_some() { 1.0 } else { 0.0 };
+    let memory = find_arg(args, "ram")
+        .and_then(|a| eval_size_with(&a.value, vars))
+        .unwrap_or_default();
     WorkerDef {
         name: name.into(),
         ops,
-        env: find_arg(args, "env").and_then(|a| eval_str_with(&a.value, vars)),
+        env: None,
         cpu: num("cpu").unwrap_or(1.0),
-        gpu: num("gpu").unwrap_or(0.0),
-        memory: find_arg(args, "memory")
-            .and_then(|a| eval_size_with(&a.value, vars))
-            .unwrap_or_else(|| "4GB".into()),
+        gpu,
+        vram,
+        memory,
         count: num("count").map_or(1, |n| n as u32),
         hosts: find_arg(args, "hosts").map(|a| eval_str_list_with(&a.value, vars)).unwrap_or_default(),
     }
@@ -179,6 +237,43 @@ pub(crate) fn parse_exec(args: &[Arg], vars: &BTreeMap<String, Expr>) -> Exec {
     e
 }
 
+/// Splits `"s3://org-prod@2026-12-05"` into `("s3://org-prod", Some("2026-12-05"))`.
+pub fn parse_fallback_spec(spec: &str) -> (&str, Option<&str>) {
+    if let Some((uri, tag)) = spec.rsplit_once('@')
+        && !uri.is_empty()
+        && !tag.is_empty()
+        && !tag.contains('/')
+    {
+        return (uri, Some(tag));
+    }
+    (spec, None)
+}
+
+fn resolve_fallback_entry(base_dir: &Path, raw: &str) -> String {
+    let (uri, tag) = parse_fallback_spec(raw);
+    let resolved = resolve_store_path(base_dir, uri);
+    match tag {
+        Some(t) => format!("{resolved}@{t}"),
+        None => resolved,
+    }
+}
+
+fn collect_fallbacks(base_dir: &Path, args: &[Arg], vars: &BTreeMap<String, Expr>, out: &mut Vec<String>) {
+    let Some(fb) = find_arg(args, "fallback") else { return };
+    let list = eval_str_list_with(&fb.value, vars);
+    let items: Vec<String> = if list.is_empty() {
+        eval_str_with(&fb.value, vars).into_iter().collect()
+    } else {
+        list
+    };
+    for s in items {
+        let resolved = resolve_fallback_entry(base_dir, &s);
+        if !out.contains(&resolved) {
+            out.push(resolved);
+        }
+    }
+}
+
 fn resolve_store_path(base_dir: &Path, raw: &str) -> String {
     if raw.contains("://") || Path::new(raw).is_absolute() {
         return raw.to_owned();
@@ -206,10 +301,11 @@ pub(crate) fn parse_storage_opts(
         Some(Expr::List(xs, _)) => xs.iter().filter_map(|x| eval_str_with(x, vars)).collect(),
         _ => Vec::new(),
     };
-    let disk_cache = match find_arg(args, "disk_cache").map(|a| &a.value) {
-        Some(Expr::Lit(Lit::Bool(b), _)) => Some(*b),
-        _ => None,
-    };
+    let disk_cache = find_arg(args, "disk")
+        .and_then(|a| match &a.value {
+            Expr::Lit(Lit::Bool(b), _) => Some(*b),
+            _ => None,
+        });
     TableOptions {
         store: find_arg(args, "store")
             .and_then(|a| eval_str_with(&a.value, vars))
@@ -242,23 +338,52 @@ pub(crate) fn parse_run_options(
     }
     match find_arg(args, "refresh").map(|a| &a.value) {
         Some(Expr::List(xs, _)) => opts.refresh = xs.iter().filter_map(expr_path).map(|s| resolve(&s)).collect(),
-        Some(Expr::Record(pairs, _)) => opts.slices.extend(pairs.iter().map(|(op, v)| Slice {
-            op: op.clone(),
-            sql: format!("SELECT _id FROM {}", expr_path(v).unwrap_or_default()),
-            params: "null".into(),
-            rows: SliceRows::Also,
+        Some(Expr::Record(pairs, _)) => opts.slices.extend(pairs.iter().map(|(op, v)| {
+            let tbl = resolve(&expr_path(v).unwrap_or_default());
+            Slice {
+                op: op.clone(),
+                sql: format!("SELECT _id FROM {}", crate::names::quote_if_dotted(&tbl)),
+                params: "null".into(),
+                rows: SliceRows::Also,
+            }
         })),
         _ => {}
     }
     opts
 }
 
+/// Assign any graph ops not claimed by an explicit worker to a catch-all worker (`ops` omitted or `"*"`).
+pub(crate) fn fill_default_worker(out: &mut Lowered) {
+    let Some(idx) = out.workers.iter().position(|w| w.ops.is_empty()) else { return };
+    let claimed: BTreeSet<String> = out
+        .workers
+        .iter()
+        .flat_map(|w| w.ops.iter().map(|l| l.op.clone()))
+        .collect();
+    let mut unassigned = BTreeSet::new();
+    for node in out.graph.nodes.values() {
+        let op = match node {
+            fg_logic::ir::Node::Column { op, .. }
+            | fg_logic::ir::Node::Rows { op, .. }
+            | fg_logic::ir::Node::Value { op, .. }
+            | fg_logic::ir::Node::Actor { op, .. } => &op.name,
+            _ => continue,
+        };
+        if op != "_project" && !claimed.contains(op) {
+            unassigned.insert(op.clone());
+        }
+    }
+    out.workers[idx].ops = unassigned.into_iter().map(|op| Listing { op, graph: None }).collect();
+}
+
 pub(crate) fn collect_deploy_config(
     base_dir: &Path,
     items: &[Item],
+    report: &CheckReport,
     vars: &BTreeMap<String, Expr>,
     tunes: &mut HashMap<String, Exec>,
     storage: &mut HashMap<String, TableOptions>,
+    cache_overrides: &mut HashMap<String, bool>,
     out: &mut crate::plan::Lowered,
 ) {
     for item in items {
@@ -268,15 +393,22 @@ pub(crate) fn collect_deploy_config(
                 out.default_store = find_arg(args, "store")
                     .and_then(|a| eval_str_with(&a.value, vars))
                     .map(|s| resolve_store_path(base_dir, &s));
+                collect_fallbacks(base_dir, args, vars, &mut out.fallback_stores);
             }
             Item::Tune { targets, args, .. } => {
                 let e = parse_exec(args, vars);
                 targets.iter().filter_map(expr_path).for_each(|n| _ = tunes.insert(n, e.clone()));
             }
             Item::Storage { target, args, .. } => {
-                expr_path(target).map(|n| storage.insert(n, parse_storage_opts(base_dir, args, vars)));
+                if let Some(n) = expr_path(target) {
+                    storage.insert(n.clone(), parse_storage_opts(base_dir, args, vars));
+                    if let Some(Expr::Lit(Lit::Bool(b), _)) = find_arg(args, "cache").map(|a| &a.value) {
+                        cache_overrides.insert(n, *b);
+                    }
+                }
+                collect_fallbacks(base_dir, args, vars, &mut out.fallback_stores);
             }
-            Item::Worker { name, args, .. } => out.workers.push(lower_worker(name, args, vars)),
+            Item::Worker { name, args, span: _ } => out.workers.push(lower_worker(name, args, vars, report)),
             _ => {}
         }
     }
@@ -361,7 +493,17 @@ pub(crate) fn build_op_spec(
     let lookup = op_decls.get(name).map_or(name, |(c, _)| c.as_str());
     let (k, mut entry) = report.ops.get(lookup).map_or_else(
         || (Key::derive(Domain::Op, &[name.as_bytes()]), name.into()),
-        |i| (i.op_key, format!("{}:{}", resolve_entry_source(base_dir, &i.source), i.py_name)),
+        |i| {
+            let src = if !i.resolved_path.as_os_str().is_empty() {
+                std::fs::canonicalize(&i.resolved_path)
+                    .unwrap_or_else(|_| i.resolved_path.clone())
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                resolve_entry_source(base_dir, &i.source)
+            };
+            (i.op_key, format!("{src}:{}", i.py_name))
+        },
     );
     if let Some(r) = find_arg(args, "resume").and_then(|a| eval_str_with(&a.value, vars)) {
         entry.push_str(&format!("?resume={r}"));
@@ -377,7 +519,7 @@ pub(crate) fn build_op_spec(
 pub(crate) fn bind_args_with_sig(
     sig: &[PyParam],
     args: &[Arg],
-    lower_arg: impl Fn(&Expr) -> Param,
+    mut lower_arg: impl FnMut(&Expr) -> Param,
 ) -> (BTreeMap<String, Param>, Key) {
     let (mut params, mut h, mut pos) = (BTreeMap::new(), blake3::Hasher::new(), 0usize);
     for a in args.iter().filter(|a| !is_call_opt(a)) {

@@ -40,7 +40,7 @@ async fn worker() {
                             let body = RecordBatch::try_from_iter([("state", state)]).unwrap();
                             send(Msg::Checkpoint(Checkpoint { row: 0, read: vec![], body })).await;
                         }
-                        send(Msg::Stats(CallStats { worker_s: 0.0, gpu_seconds: 0.0, blob_s: 0.0 })).await;
+                        send(Msg::Stats(CallStats::default())).await;
                     }
                     _ => {} // the `Init` an actor stream starts with
                 }

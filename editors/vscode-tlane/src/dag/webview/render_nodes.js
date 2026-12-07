@@ -123,23 +123,43 @@ function drawTableBody(n, leftPad) {
     let rightUsedW = 0;
     let cursorR = n.x + n.w - 12;
 
-    if (row.isComputed && row.tier) {
-      const cpm = persistenceMeta(row.tier);
-      ctx.font = "700 9px " + FONT_MONO;
-      ctx.fillStyle = cpm.color;
-      ctx.textAlign = "right";
-      ctx.fillText(cpm.sigil, cursorR, row.y + 0.5);
-      const sw = ctx.measureText(cpm.sigil).width + 5;
-      cursorR -= sw;
-      rightUsedW += sw;
-    }
-
-    if (row.typeStr) {
+    if (row.isComputed && row.opName) {
+      const tierStr = row.tier ? row.tier + " " : "";
+      const cpm = persistenceMeta(row.tier || "$=");
       ctx.font = "500 9.5px " + FONT_MONO;
-      ctx.fillStyle = PALETTE.fgDisabled;
+      ctx.fillStyle = KIND_HEADERS.op.accent;
       ctx.textAlign = "right";
-      ctx.fillText(row.typeStr, cursorR, row.y + 0.5);
-      rightUsedW += ctx.measureText(row.typeStr).width + 6;
+      ctx.fillText(row.opName, cursorR, row.y + 0.5);
+      const ow = ctx.measureText(row.opName).width + 4;
+      cursorR -= ow;
+      rightUsedW += ow;
+      if (tierStr) {
+        ctx.font = "700 9px " + FONT_MONO;
+        ctx.fillStyle = cpm.color;
+        ctx.fillText(cpm.sigil, cursorR, row.y + 0.5);
+        const sw = ctx.measureText(cpm.sigil).width + 5;
+        cursorR -= sw;
+        rightUsedW += sw;
+      }
+    } else {
+      if (row.isComputed && row.tier) {
+        const cpm = persistenceMeta(row.tier);
+        ctx.font = "700 9px " + FONT_MONO;
+        ctx.fillStyle = cpm.color;
+        ctx.textAlign = "right";
+        ctx.fillText(cpm.sigil, cursorR, row.y + 0.5);
+        const sw = ctx.measureText(cpm.sigil).width + 5;
+        cursorR -= sw;
+        rightUsedW += sw;
+      }
+
+      if (row.typeStr) {
+        ctx.font = "500 9.5px " + FONT_MONO;
+        ctx.fillStyle = PALETTE.fgDisabled;
+        ctx.textAlign = "right";
+        ctx.fillText(row.typeStr, cursorR, row.y + 0.5);
+        rightUsedW += ctx.measureText(row.typeStr).width + 6;
+      }
     }
 
     const nameMaxW = Math.max(36, n.w - 24 - leftPad - rightUsedW);

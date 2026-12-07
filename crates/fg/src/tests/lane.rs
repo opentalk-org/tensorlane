@@ -7,12 +7,21 @@ fn parse(args: &[&str]) -> std::result::Result<ArgMatches, clap::Error> {
 
 #[test]
 fn parses_check_plan_and_run_commands() {
-    let m = parse(&["check", "pipe.lane", "--strict", "--json"]).unwrap();
+    let m = parse(&["check", "pipe.lane", "--no-strict", "--fix", "--json"]).unwrap();
     let (name, sub) = m.subcommand().unwrap();
     assert_eq!(name, "check");
     assert_eq!(sub.get_one::<String>("file").unwrap(), "pipe.lane");
-    assert!(sub.get_flag("strict"));
+    assert!(sub.get_flag("no_strict"));
+    assert!(sub.get_flag("fix"));
     assert!(sub.get_flag("json"));
+    assert!(parse(&["check", "pipe.lane", "--strict"]).is_err());
+
+    let m = parse(&["fmt", "lane/", "a.tlane", "--check"]).unwrap();
+    let (name, sub) = m.subcommand().unwrap();
+    assert_eq!(name, "fmt");
+    assert!(sub.get_flag("check"));
+    let paths: Vec<&str> = sub.get_many::<String>("paths").unwrap().map(String::as_str).collect();
+    assert_eq!(paths, vec!["lane/", "a.tlane"]);
 
     let m = parse(&["plan", "pipe.lane::nightly", "--project", "p", "--store", "/tmp/s"]).unwrap();
     let (name, sub) = m.subcommand().unwrap();
@@ -58,47 +67,34 @@ fn parses_check_plan_and_run_commands() {
 }
 
 #[test]
-fn parses_preview_trace_tag_and_mutation_commands() {
-    let m = parse(&[
-        "preview",
-        "pipe.lane::chunks",
-        "--limit",
-        "5",
-        "--id",
-        "r1",
-        "--id",
-        "r2",
-        "--cluster",
-        "http://c",
-    ])
-    .unwrap();
+fn parses_trace_tag_and_mutation_commands() {
+    let m = parse(&["table", "trace", "chunks", "--id", "r1", "--project", "p"]).unwrap();
     let (name, sub) = m.subcommand().unwrap();
-    assert_eq!(name, "preview");
-    assert_eq!(*sub.get_one::<usize>("limit").unwrap(), 5);
-    assert_eq!(collect_strings(sub, "id"), vec!["r1", "r2"]);
-
-    let m = parse(&["trace", "chunks", "--id", "r1", "--project", "p"]).unwrap();
-    let (name, sub) = m.subcommand().unwrap();
-    assert_eq!(name, "trace");
+    assert_eq!(name, "table");
+    let (sname, sub) = sub.subcommand().unwrap();
+    assert_eq!(sname, "trace");
     assert_eq!(sub.get_one::<String>("table").unwrap(), "chunks");
     assert_eq!(sub.get_one::<String>("id").unwrap(), "r1");
 
-    let m = parse(&["tag", "job-1", "baseline", "--project", "p"]).unwrap();
+    let m = parse(&["job", "tag", "job-1", "baseline", "--project", "p"]).unwrap();
     let (name, sub) = m.subcommand().unwrap();
-    assert_eq!(name, "tag");
+    assert_eq!(name, "job");
+    let (sname, sub) = sub.subcommand().unwrap();
+    assert_eq!(sname, "tag");
     assert_eq!(sub.get_one::<String>("job").unwrap(), "job-1");
     assert_eq!(sub.get_one::<String>("name").unwrap(), "baseline");
 
-    let m = parse(&["append", "items", r#"{"id":"1"}"#, "--project", "p"]).unwrap();
-    assert_eq!(m.subcommand_name(), Some("append"));
+    let m = parse(&["table", "append", "items", r#"{"id":"1"}"#, "--project", "p"]).unwrap();
+    assert_eq!(m.subcommand_matches("table").unwrap().subcommand_name(), Some("append"));
 
-    let m = parse(&["upsert", "items", "rows.json", "--project", "p"]).unwrap();
-    assert_eq!(m.subcommand_name(), Some("upsert"));
+    let m = parse(&["table", "upsert", "items", "rows.json", "--project", "p"]).unwrap();
+    assert_eq!(m.subcommand_matches("table").unwrap().subcommand_name(), Some("upsert"));
 
-    let m =
-        parse(&["delete", "items", "--id", "a", "--id", "b", "--where", "x > 5", "--project", "p"]).unwrap();
-    let (name, sub) = m.subcommand().unwrap();
-    assert_eq!(name, "delete");
+    let m = parse(&[
+        "table", "delete", "items", "--id", "a", "--id", "b", "--where", "x > 5", "--project", "p",
+    ])
+    .unwrap();
+    let sub = m.subcommand_matches("table").unwrap().subcommand_matches("delete").unwrap();
     assert_eq!(collect_strings(sub, "id"), vec!["a", "b"]);
     assert_eq!(sub.get_one::<String>("where").unwrap(), "x > 5");
 }
@@ -106,9 +102,9 @@ fn parses_preview_trace_tag_and_mutation_commands() {
 #[test]
 fn rejects_invalid_lane_cli_combinations() {
     assert!(parse(&["plan", "pipe.lane", "--store", "s", "--cluster", "c"]).is_err());
-    assert!(parse(&["trace", "chunks"]).is_err(), "--id is required for trace");
+    assert!(parse(&["table", "trace", "chunks"]).is_err(), "--id is required for trace");
     assert!(parse(&["check"]).is_err(), "file is required for check");
-    assert!(parse(&["tag", "job-1"]).is_err(), "tag name is required");
+    assert!(parse(&["job", "tag", "job-1"]).is_err(), "tag name is required");
 }
 
 #[test]
@@ -126,4 +122,159 @@ fn parses_var_file_on_check_plan_and_run() {
     let (_, sub) = m.subcommand().unwrap();
     let opts = parse_run_opts(sub, None);
     assert_eq!(opts.var_files, vec![PathBuf::from("a.tvar"), PathBuf::from("b.tvar")]);
+}
+
+#[test]
+fn parses_check_no_invalidate_and_codegen_all() {
+    let m = parse(&["check", "pipe.tlane", "--no-invalidate", "--project", "p", "--store", "/tmp/s", "--json"])
+        .unwrap();
+    let (name, sub) = m.subcommand().unwrap();
+    assert_eq!(name, "check");
+    assert!(sub.get_flag("no_invalidate"));
+    assert_eq!(sub.get_one::<String>("project").unwrap(), "p");
+    assert_eq!(sub.get_one::<String>("store").unwrap(), "/tmp/s");
+    assert!(sub.get_flag("json"));
+
+    let m = parse(&["codegen", "--all"]).unwrap();
+    let (name, sub) = m.subcommand().unwrap();
+    assert_eq!(name, "codegen");
+    assert!(sub.get_flag("all"));
+    assert!(sub.get_one::<String>("file").is_none());
+    assert!(sub.get_one::<String>("out").is_none());
+
+    assert!(parse(&["codegen"]).is_err(), "file and --out required unless --all");
+    assert!(parse(&["codegen", "schema.tlane"]).is_err(), "--out required unless --all");
+
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+    std::fs::write(
+        tmp.path().join("fg.toml"),
+        r#"
+        [project]
+        name = "demo"
+
+        [profiles.prod]
+        store = "s3://bucket/fg"
+        project = "demo_prod"
+
+        [[codegen]]
+        file = "a.tlane"
+        out = "gen/a.py"
+        style = "dataclass"
+
+        [[codegen]]
+        file = "b.tlane"
+        out = "gen/b.py"
+        style = "typeddict" # comment
+        "#,
+    )
+    .unwrap();
+    let manifest = fg_lane::FgManifest::load(tmp.path());
+    assert_eq!(manifest.codegen.len(), 2);
+    assert_eq!(manifest.codegen[0].file, "a.tlane");
+    assert_eq!(manifest.codegen[0].out, "gen/a.py");
+    assert_eq!(manifest.codegen[0].style, "dataclass");
+    assert_eq!(manifest.codegen[1].file, "b.tlane");
+    assert_eq!(manifest.codegen[1].out, "gen/b.py");
+    assert_eq!(manifest.codegen[1].style, "typeddict");
+
+    let pm = parse(&["check", "--profile", "prod", "a.tlane"]).unwrap();
+    let (_, psub) = pm.subcommand().unwrap();
+    assert_eq!(psub.get_one::<String>("profile").map(String::as_str), Some("prod"));
+    let prof = resolve_profile(psub, &tmp.path().join("a.tlane")).unwrap().unwrap();
+    assert_eq!(prof.store.as_deref(), Some("s3://bucket/fg"));
+    assert_eq!(prof.project.as_deref(), Some("demo_prod"));
+}
+
+#[test]
+fn parses_and_runs_export_and_prod_lockout() {
+    let m = parse(&["export", "main.trun", "--out", "/tmp/bundle", "--allow-local"]).unwrap();
+    let (name, sub) = m.subcommand().unwrap();
+    assert_eq!(name, "export");
+    assert_eq!(sub.get_one::<String>("file").unwrap(), "main.trun");
+    assert_eq!(sub.get_one::<String>("out").unwrap(), "/tmp/bundle");
+    assert!(sub.get_flag("allow_local"));
+    assert!(parse(&["export", "main.trun"]).is_err(), "--out is required for export");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(proj.join("sub")).unwrap();
+    std::fs::write(
+        proj.join("fg.toml"),
+        "[sources]\nused_ml = \"github:acme/ml@deadbeef\"\nunused_repo = \"github:acme/unused@cafebabe\"\n",
+    )
+    .unwrap();
+    std::fs::write(proj.join("sub/helper.tlane"), "from python(\"used_ml:ops.py\") import score\n").unwrap();
+    let entry = proj.join("main.trun");
+    std::fs::write(&entry, "import ./sub/helper\nlet raw $= { id: str }\n").unwrap();
+
+    // Activate fg.local.toml overrides: export without --allow-local and tagged prod runs must both fail.
+    let local_toml = proj.join("fg.local.toml");
+    std::fs::write(&local_toml, "[sources]\nused_ml = \"/tmp/local-ml\"\n").unwrap();
+
+    let out_blocked = tmp.path().join("out_blocked");
+    let err = crate::export::export_project(&entry, &out_blocked, false).unwrap_err();
+    assert!(err.to_string().contains("fg.local.toml"), "{err}");
+
+    let prod_opts = LaneRunOpts { tag: Some("v1".into()), scratch: false, ..Default::default() };
+    let prod_err = check_prod_lockout(&entry, &prod_opts).unwrap_err();
+    assert!(prod_err.to_string().contains("fg.local.toml"), "{prod_err}");
+
+    let scratch_opts = LaneRunOpts { tag: Some("v1".into()), scratch: true, ..Default::default() };
+    check_prod_lockout(&entry, &scratch_opts).unwrap();
+
+    let untagged_opts = LaneRunOpts::default();
+    check_prod_lockout(&entry, &untagged_opts).unwrap();
+
+    // With --allow-local, export succeeds even when fg.local.toml is present.
+    let out_local = tmp.path().join("out_local");
+    let (n_files, n_sources) = crate::export::export_project(&entry, &out_local, true).unwrap();
+    assert_eq!((n_files, n_sources), (2, 1));
+
+    // Without fg.local.toml, export copies project files and prunes unused [sources], preserving pinned SHAs.
+    std::fs::remove_file(&local_toml).unwrap();
+    let out_clean = tmp.path().join("out_clean");
+    let m = parse(&["export", entry.to_str().unwrap(), "--out", out_clean.to_str().unwrap()]).unwrap();
+    let (_, sub) = m.subcommand().unwrap();
+    assert_eq!(crate::export::cmd_export(sub).unwrap(), 0);
+    assert!(out_clean.join("main.trun").is_file());
+    assert!(out_clean.join("sub/helper.tlane").is_file());
+    let exported_toml = std::fs::read_to_string(out_clean.join("fg.toml")).unwrap();
+    assert!(exported_toml.contains("used_ml = \"github:acme/ml@deadbeef\""), "{exported_toml}");
+    assert!(!exported_toml.contains("unused_repo"), "{exported_toml}");
+
+    // Export also copies reached local .py files, preserves [profiles]/[[codegen]], and vendors relative local [sources].
+    let tmp2 = tempfile::tempdir().unwrap();
+    let shared = tmp2.path().join("shared_lib");
+    let app = tmp2.path().join("app");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::create_dir_all(app.join(".git")).unwrap();
+    std::fs::write(shared.join("mod.tlane"), "let shared_tbl $= { id: str }\n").unwrap();
+    std::fs::write(app.join("helper.py"), "def clean(s: str) -> str:\n    return s.strip()\n").unwrap();
+    std::fs::write(
+        app.join("ops.py"),
+        "from helper import clean\ndef run_op(x: str) -> str:\n    return clean(x)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("fg.toml"),
+        "[sources]\nshared = \"../shared_lib\"\n\n[profiles.dev]\nstore = \"./dev\"\nproject = \"app_dev\"\n\n[[codegen]]\nfile = \"main.tlane\"\nout = \"gen\"\n",
+    )
+    .unwrap();
+    let app_entry = app.join("main.tlane");
+    std::fs::write(
+        &app_entry,
+        "import \"shared:mod.tlane\" as sh\nfrom python(\"./ops.py\") import run_op\nlet out $= {\n  from sh.shared_tbl\n  y $= run_op(out.id)\n}\n",
+    )
+    .unwrap();
+    let out_full = tmp2.path().join("exported");
+    let (_, n_src) = crate::export::export_project(&app_entry, &out_full, false).unwrap();
+    assert_eq!(n_src, 1);
+    assert!(out_full.join("ops.py").is_file(), "ops.py must be copied");
+    assert!(out_full.join("helper.py").is_file(), "reached helper.py must be copied");
+    assert!(out_full.join("_vendor/shared/mod.tlane").is_file(), "relative local source must be vendored");
+    let full_toml = std::fs::read_to_string(out_full.join("fg.toml")).unwrap();
+    assert!(full_toml.contains("shared = \"_vendor/shared\""), "{full_toml}");
+    assert!(full_toml.contains("[profiles.dev]"), "{full_toml}");
+    assert!(full_toml.contains("[[codegen]]"), "{full_toml}");
 }

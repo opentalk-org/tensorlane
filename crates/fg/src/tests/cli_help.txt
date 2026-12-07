@@ -1,189 +1,586 @@
 == fg 
+Fieldgraph: streaming dataflow & ML pipeline runtime
+
 Usage: fg <COMMAND>
 
 Commands:
-  server   Run the coordinator
-  node     Run a node
-  wait     Wait for a job
-  sql      Run SQL
-  status   Show a job's state
-  cancel   Cancel a job
-  token    
-  secret   
-  store    
-  project  
-  worker   
-  update   Update the cluster
-  gc       Collect garbage
-  retry    Retry a job's failures
-  doctor   Check the cluster
-  cache    
-  cluster  
-  top      Show workers by state and each running job's progress
-  nodes    Show the nodes: health, resources and version
-  leases   Show each node's leases and generations
-  errors   Summarize a job's recorded failures
-  graph    Show what each step of a job read, wrote and waited for
-  check    Statically check a .lane file
-  plan     Show static cache-hit and stale plan for a .lane file
-  explain  Explain upstream root causes for a .lane target
-  run      Execute a .lane file or target
-  preview  Preview a .lane target in scratch mode without modifying prod tables
-  trace    Trace a row's provenance, errors, and logs
-  tag      Pin and tag a job version
-  append   Append JSON rows to a table
-  upsert   Upsert JSON rows into a table
-  delete   Delete rows from a table by --id or --where predicate
-  lsp      Start .tlane Language Server over stdio
-  codegen  Generate a zero-dependency Python types package from .tlane type declarations
+  sql      Run a SQL query against tables and fg.* system tables
+  status   Show a .tlane/.trun project's sync status or a job's state
+  table    Manage tables and rows (append, upsert, delete, mv, trace)
+  job      Manage and inspect jobs (wait, cancel, retry, tag, errors, graph)
+  cluster  Manage coordinator, nodes, and cluster health
+  worker   Manage worker pools and manual workers
+  store    Configure storage backends and garbage collection
+  secret   Manage encrypted secrets (set, rm)
+  token    Manage auth tokens (create, revoke)
+  project  Manage projects and table sharing
+  check    Statically check a .tlane/.trun project
+  fmt      Format .tlane/.trun files and embedded SQL blocks
+  plan     Show cache-hit, stale, and new steps for a .tlane/.trun target
+  explain  Explain why a .tlane/.trun target is stale or will recompute
+  run      Execute a .tlane/.trun file or target
+  codegen  Generate a Python types file from .tlane type declarations
+  export   Export a self-contained .tlane/.trun project bundle with a pruned fg.toml
   help     Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help
   -V, --version  Print version
-== fg wait
-Wait for a job
+== fg check
+Statically check a .tlane/.trun project
 
-Usage: fg wait [OPTIONS] <job>
-
-Arguments:
-  <job>  
-
-Options:
-      --timeout <timeout>  
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
-  -h, --help               Print help
-== fg sql
-Run SQL
-
-Usage: fg sql [OPTIONS] <query>
+Usage: fg check [OPTIONS] <file.tlane|file.trun>
 
 Arguments:
-  <query>  
+  <file.tlane|file.trun>  
 
 Options:
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
-  -h, --help               Print help
+      --no-strict            Disable strict type and SQL hygiene checks (not recommended)
+      --fix                  Format .tlane/.trun files in place before checking
+      --no-invalidate        Fail if any op key differs from the stored catalog
+      --envs                 Resolve and print each worker environment and its ops
+      --var-file <var_file>  Override variables/seeds from a .tvar file
+      --project <project>    Project name [env: FG_PROJECT=]
+      --store <store>        Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>    Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>    Profile name from fg.toml [env: FG_PROFILE=]
+      --json                 Output machine-readable JSON
+  -h, --help                 Print help
+== fg fmt
+Format .tlane/.trun files and embedded SQL blocks
+
+Usage: fg fmt [OPTIONS] <file_or_dir>...
+
+Arguments:
+  <file_or_dir>...  Files or directories to format
+
+Options:
+      --check  Check if files are formatted without modifying them
+  -h, --help   Print help
+== fg plan
+Show cache-hit, stale, and new steps for a .tlane/.trun target
+
+Usage: fg plan [OPTIONS] <file.trun[::target]>
+
+Arguments:
+  <file.trun[::target]>  
+
+Options:
+      --all                  Include internal plumbing nodes
+      --var-file <var_file>  Override variables/seeds from a .tvar file
+      --project <project>    Project name [env: FG_PROJECT=]
+      --store <store>        Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>    Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>    Profile name from fg.toml [env: FG_PROFILE=]
+      --json                 Output machine-readable JSON
+  -h, --help                 Print help
+== fg explain
+Explain why a .tlane/.trun target is stale or will recompute
+
+Usage: fg explain [OPTIONS] <file.trun::target>
+
+Arguments:
+  <file.trun::target>  
+
+Options:
+      --var-file <var_file>  Override variables/seeds from a .tvar file
+      --project <project>    Project name [env: FG_PROJECT=]
+      --store <store>        Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>    Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>    Profile name from fg.toml [env: FG_PROFILE=]
+      --json                 Output machine-readable JSON
+  -h, --help                 Print help
+== fg run
+Execute a .tlane/.trun file or target
+
+Usage: fg run [OPTIONS] <file.trun[::target]>
+
+Arguments:
+  <file.trun[::target]>  Pipeline file and optional ::target
+
+Options:
+      --limit <limit>        Limit rows processed per root table
+      --follow               Keep running in streaming follow mode
+      --keep <keep>          Keep existing cached values for listed tables/columns
+      --refresh <refresh>    Force recompute for listed tables/columns
+      --tag <tag>            Tag the resulting job version
+      --scratch              Run in an isolated temporary store
+      --replace <replace>    Replace target table rows
+      --var-file <var_file>  Override variables/seeds from a .tvar file
+      --project <project>    Project name [env: FG_PROJECT=]
+      --store <store>        Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>    Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>    Profile name from fg.toml [env: FG_PROFILE=]
+      --json                 Output machine-readable JSON
+  -h, --help                 Print help
 == fg status
-Show a job's state
+Show a .tlane/.trun project's sync status or a job's state
 
 Usage: fg status [OPTIONS] <job>
 
 Arguments:
-  <job>  
+  <job>  Job ID or path to .tlane/.trun file
 
 Options:
-      --project <project>    [env: FG_PROJECT=]
-      --store <store>        [env: FG_STORE=]
-      --cluster <cluster>    [env: FG_CLUSTER=]
-      --json                 
-      --var-file <var_file>  
+      --project <project>    Project name [env: FG_PROJECT=]
+      --store <store>        Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>    Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>    Profile name from fg.toml [env: FG_PROFILE=]
+      --json                 Output machine-readable JSON
+      --var-file <var_file>  Override variables/seeds from a .tvar file
   -h, --help                 Print help
-== fg cancel
-Cancel a job
+== fg sql
+Run a SQL query against tables and fg.* system tables
 
-Usage: fg cancel [OPTIONS] <job>
+Usage: fg sql [OPTIONS] <query>
 
 Arguments:
-  <job>  
+  <query>  SQL query string
 
 Options:
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
   -h, --help               Print help
-== fg token
-Usage: fg token <COMMAND>
+== fg codegen
+Generate a Python types file from .tlane type declarations
+
+Usage: fg codegen [OPTIONS] [file]
+
+Arguments:
+  [file]  Input .tlane/.trun file
+
+Options:
+      --out <out>      Output .py file path
+      --style <style>  Generated Python record style [default: dataclass] [possible values: dataclass, typeddict]
+      --all            Run all [[codegen]] entries configured in fg.toml
+  -h, --help           Print help
+== fg export
+Export a self-contained .tlane/.trun project bundle with a pruned fg.toml
+
+Usage: fg export [OPTIONS] --out <out> <file>
+
+Arguments:
+  <file>  Entry .tlane/.trun file
+
+Options:
+      --out <out>    Output directory for exported bundle
+      --allow-local  Allow exporting while fg.local.toml overrides are active
+  -h, --help         Print help
+== fg table
+Manage tables and rows (append, upsert, delete, mv, trace)
+
+Usage: fg table <COMMAND>
 
 Commands:
-  create  Create a token
-  revoke  Revoke a token
+  mv      Rename a table in the catalog (instant metadata-only move) [alias: rename]
+  append  Append JSON rows to a table
+  upsert  Upsert JSON rows into a table
+  delete  Delete rows from a table by --id or --where predicate
+  trace   Trace a row's provenance, errors, and logs
   help    Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
-== fg token create
-Create a token
+== fg table mv
+Rename a table in the catalog (instant metadata-only move)
 
-Usage: fg token create [OPTIONS]
-
-Options:
-      --org <org>          
-      --node               
-      --owner              
-      --hosts <hosts>      
-      --policy <policy>    
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
-  -h, --help               Print help
-== fg token revoke
-Revoke a token
-
-Usage: fg token revoke [OPTIONS] <id>
+Usage: fg table mv [OPTIONS] <old> <new>
 
 Arguments:
-  <id>  
+  <old>  Existing table name
+  <new>  New table name
 
 Options:
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
   -h, --help               Print help
-== fg secret
-Usage: fg secret <COMMAND>
+== fg table append
+Append JSON rows to a table
+
+Usage: fg table append [OPTIONS] <table> <json_file_or_inline>
+
+Arguments:
+  <table>                Target table name
+  <json_file_or_inline>  Path to JSON/JSONL file or inline JSON
+
+Options:
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg table upsert
+Upsert JSON rows into a table
+
+Usage: fg table upsert [OPTIONS] <table> <json_file_or_inline>
+
+Arguments:
+  <table>                Target table name
+  <json_file_or_inline>  Path to JSON/JSONL file or inline JSON
+
+Options:
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg table delete
+Delete rows from a table by --id or --where predicate
+
+Usage: fg table delete [OPTIONS] <table>
+
+Arguments:
+  <table>  Target table name
+
+Options:
+      --id <id>            Row _id(s) to delete
+      --where <where>      SQL WHERE predicate for rows to delete
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg table trace
+Trace a row's provenance, errors, and logs
+
+Usage: fg table trace [OPTIONS] --id <id> <table>
+
+Arguments:
+  <table>  Table name
+
+Options:
+      --id <id>            Row _id to trace
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg job
+Manage and inspect jobs (wait, cancel, retry, tag, errors, graph)
+
+Usage: fg job <COMMAND>
 
 Commands:
-  set   Set a secret
-  rm    Remove a secret
-  help  Print this message or the help of the given subcommand(s)
+  wait    Wait for a job to finish
+  cancel  Cancel a running job
+  retry   Retry a job's failed rows
+  errors  Summarize a job's recorded failures
+  graph   Show what each step of a job read, wrote and waited for
+  tag     Pin and tag a job version
+  help    Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
-== fg secret set
-Set a secret
+== fg job wait
+Wait for a job to finish
 
-Usage: fg secret set [OPTIONS] <name>
+Usage: fg job wait [OPTIONS] <job>
 
 Arguments:
-  <name>  
+  <job>  Job ID
 
 Options:
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
+      --timeout <timeout>  Timeout in seconds
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
   -h, --help               Print help
-== fg secret rm
-Remove a secret
+== fg job cancel
+Cancel a running job
 
-Usage: fg secret rm [OPTIONS] <name>
+Usage: fg job cancel [OPTIONS] <job>
+
+Arguments:
+  <job>  Job ID
+
+Options:
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg job retry
+Retry a job's failed rows
+
+Usage: fg job retry [OPTIONS] <job>
+
+Arguments:
+  <job>  Job ID to retry
+
+Options:
+      --only-errors        Retry only rows that errored
+      --workers <workers>  Override worker count
+      --filter <filter>    SQL filter predicate on rows to retry
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg job tag
+Pin and tag a job version
+
+Usage: fg job tag [OPTIONS] <job> <name>
+
+Arguments:
+  <job>   Job ID
+  <name>  Tag name
+
+Options:
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg job errors
+Summarize a job's recorded failures
+
+Usage: fg job errors [OPTIONS] [job]
+
+Arguments:
+  [job]  Job ID (defaults to latest job)
+
+Options:
+      --group-by <group-by>  Group errors by exception type or dataset [possible values: exception, dataset]
+      --limit <limit>        Maximum number of rows to display
+      --project <project>    Project name [env: FG_PROJECT=]
+      --store <store>        Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>    Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>    Profile name from fg.toml [env: FG_PROFILE=]
+      --json                 Output machine-readable JSON
+  -h, --help                 Print help
+== fg job graph
+Show what each step of a job read, wrote and waited for
+
+Usage: fg job graph [OPTIONS] [job]
+
+Arguments:
+  [job]  Job ID (defaults to latest job)
+
+Options:
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg cluster
+Manage coordinator, nodes, and cluster health
+
+Usage: fg cluster <COMMAND>
+
+Commands:
+  rm      Remove a node from the cluster
+  token   Print a cluster join token
+  doctor  Check cluster health
+  update  Update the cluster to a new version
+  server  Run the coordinator
+  node    Run a worker node
+  add     Add a worker node over SSH
+  top     Show workers by state and each running job's progress
+  nodes   Show the nodes: health, resources and version
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+== fg cluster server
+Run the coordinator
+
+Usage: fg cluster server [OPTIONS] --store <store>
+
+Options:
+      --store <store>                          Store URI for catalog and tables [env: FG_STORE=]
+      --force-takeover                         Take over an active store lock
+      --snapshot-interval <snapshot-interval>  Catalog snapshot interval [default: 60s]
+  -h, --help                                   Print help
+== fg cluster node
+Run a worker node
+
+Usage: fg cluster node [OPTIONS] [COMMAND]
+
+Commands:
+  join  Join the cluster a join URI names
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+      --connect <connect>  Coordinator URL to connect to [env: FG_CLUSTER=]
+      --runtime <runtime>  Worker runtime (process, docker)
+      --policy <policy>    Scheduling policy label
+      --memory <memory>    Memory budget for workers (e.g. 16GB)
+      --check              Check host dependencies and exit
+  -h, --help               Print help
+== fg cluster add
+Add a worker node over SSH
+
+Usage: fg cluster add [OPTIONS] --cluster <cluster> <target>
+
+Arguments:
+  <target>  SSH destination (user@host)
+
+Options:
+      --cluster <cluster>  Coordinator URL [env: FG_CLUSTER=]
+      --project <project>  Project name [env: FG_PROJECT=]
+  -h, --help               Print help
+== fg cluster rm
+Remove a node from the cluster
+
+Usage: fg cluster rm [OPTIONS] <node>
+
+Arguments:
+  <node>  
+
+Options:
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg cluster token
+Print a cluster join token
+
+Usage: fg cluster token [OPTIONS]
+
+Options:
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg cluster nodes
+Show the nodes: health, resources and version
+
+Usage: fg cluster nodes [OPTIONS]
+
+Options:
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg cluster top
+Show workers by state and each running job's progress
+
+Usage: fg cluster top [OPTIONS] [job]
+
+Arguments:
+  [job]  Job ID (defaults to latest job)
+
+Options:
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg cluster doctor
+Check cluster health
+
+Usage: fg cluster doctor [OPTIONS]
+
+Options:
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg cluster update
+Update the cluster to a new version
+
+Usage: fg cluster update [OPTIONS] <version>
+
+Arguments:
+  <version>  
+
+Options:
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg worker
+Manage worker pools and manual workers
+
+Usage: fg worker <COMMAND>
+
+Commands:
+  stop   Stop a worker
+  scale  Scale a worker
+  start  Start a manual worker for NAME's ops until `fg worker stop NAME`
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+== fg worker start
+Start a manual worker for NAME's ops until `fg worker stop NAME`
+
+Usage: fg worker start --connect <connect> <name>
+
+Arguments:
+  <name>  Worker pool name
+
+Options:
+      --connect <connect>  Coordinator URL [env: FG_CLUSTER=]
+  -h, --help               Print help
+== fg worker stop
+Stop a worker
+
+Usage: fg worker stop [OPTIONS] <name>
 
 Arguments:
   <name>  
 
 Options:
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg worker scale
+Scale a worker
+
+Usage: fg worker scale [OPTIONS] <name> <count>
+
+Arguments:
+  <name>   
+  <count>  
+
+Options:
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
   -h, --help               Print help
 == fg store
+Configure storage backends and garbage collection
+
 Usage: fg store <COMMAND>
 
 Commands:
   set    Set a store
   ls     List stores
   unset  Unset a store
+  gc     Collect unreferenced blobs and old versions (or node per-cell cache with --cache)
   help   Print this message or the help of the given subcommand(s)
 
 Options:
@@ -205,10 +602,11 @@ Options:
       --secret-key-stdin         
       --allow-http               
       --default                  
-      --project <project>        [env: FG_PROJECT=]
-      --store <store>            [env: FG_STORE=]
-      --cluster <cluster>        [env: FG_CLUSTER=]
-      --json                     
+      --project <project>        Project name [env: FG_PROJECT=]
+      --store <store>            Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>        Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>        Profile name from fg.toml [env: FG_PROFILE=]
+      --json                     Output machine-readable JSON
   -h, --help                     Print help
 == fg store ls
 List stores
@@ -217,10 +615,11 @@ Usage: fg store ls [OPTIONS]
 
 Options:
       --org <org>          
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
   -h, --help               Print help
 == fg store unset
 Unset a store
@@ -232,12 +631,117 @@ Arguments:
 
 Options:
       --org <org>          
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg store gc
+Collect unreferenced blobs and old versions (or node per-cell cache with --cache)
+
+Usage: fg store gc [OPTIONS] [target]
+
+Arguments:
+  [target]  Optional target table or scope
+
+Options:
+      --cache              Collect node per-cell caches instead of store garbage
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg secret
+Manage encrypted secrets (set, rm)
+
+Usage: fg secret <COMMAND>
+
+Commands:
+  set   Set a secret
+  rm    Remove a secret
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+== fg secret set
+Set a secret
+
+Usage: fg secret set [OPTIONS] <name>
+
+Arguments:
+  <name>  
+
+Options:
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg secret rm
+Remove a secret
+
+Usage: fg secret rm [OPTIONS] <name>
+
+Arguments:
+  <name>  
+
+Options:
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg token
+Manage auth tokens (create, revoke)
+
+Usage: fg token <COMMAND>
+
+Commands:
+  create  Create a token
+  revoke  Revoke a token
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+== fg token create
+Create a token
+
+Usage: fg token create [OPTIONS]
+
+Options:
+      --org <org>          
+      --node               
+      --owner              
+      --hosts <hosts>      
+      --policy <policy>    
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
+  -h, --help               Print help
+== fg token revoke
+Revoke a token
+
+Usage: fg token revoke [OPTIONS] <id>
+
+Arguments:
+  <id>  
+
+Options:
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
   -h, --help               Print help
 == fg project
+Manage projects and table sharing
+
 Usage: fg project <COMMAND>
 
 Commands:
@@ -255,211 +759,9 @@ Arguments:
   <name>  
 
 Options:
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
-  -h, --help               Print help
-== fg worker
-Usage: fg worker <COMMAND>
-
-Commands:
-  stop   Stop a worker
-  scale  Scale a worker
-  start  Start a worker by hand: a node that runs only NAME's ops, until `fg worker stop NAME`
-  help   Print this message or the help of the given subcommand(s)
-
-Options:
-  -h, --help  Print help
-== fg worker stop
-Stop a worker
-
-Usage: fg worker stop [OPTIONS] <name>
-
-Arguments:
-  <name>  
-
-Options:
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
-  -h, --help               Print help
-== fg worker scale
-Scale a worker
-
-Usage: fg worker scale [OPTIONS] <name> <count>
-
-Arguments:
-  <name>   
-  <count>  
-
-Options:
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
-  -h, --help               Print help
-== fg worker start
-Start a worker by hand: a node that runs only NAME's ops, until `fg worker stop NAME`
-
-Usage: fg worker start --connect <connect> <name>
-
-Arguments:
-  <name>  
-
-Options:
-      --connect <connect>  [env: FG_CLUSTER=]
-  -h, --help               Print help
-== fg update
-Update the cluster
-
-Usage: fg update [OPTIONS] <version>
-
-Arguments:
-  <version>  
-
-Options:
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
-  -h, --help               Print help
-== fg gc
-Collect garbage
-
-Usage: fg gc [OPTIONS] [target]
-
-Arguments:
-  [target]  
-
-Options:
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
-  -h, --help               Print help
-== fg retry
-Retry a job's failures
-
-Usage: fg retry [OPTIONS] <job>
-
-Arguments:
-  <job>  
-
-Options:
-      --only-errors        
-      --workers <workers>  
-      --filter <filter>    
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
-  -h, --help               Print help
-== fg doctor
-Check the cluster
-
-Usage: fg doctor [OPTIONS]
-
-Options:
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
-  -h, --help               Print help
-== fg cache
-Usage: fg cache <COMMAND>
-
-Commands:
-  gc    Collect a node's cache
-  help  Print this message or the help of the given subcommand(s)
-
-Options:
-  -h, --help  Print help
-== fg cache gc
-Collect a node's cache
-
-Usage: fg cache gc [OPTIONS]
-
-Options:
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
-  -h, --help               Print help
-== fg cluster
-Usage: fg cluster <COMMAND>
-
-Commands:
-  rm     Remove a node
-  token  Print a join token
-  add    Add a node over ssh
-  help   Print this message or the help of the given subcommand(s)
-
-Options:
-  -h, --help  Print help
-== fg cluster rm
-Remove a node
-
-Usage: fg cluster rm [OPTIONS] <node>
-
-Arguments:
-  <node>  
-
-Options:
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
-  -h, --help               Print help
-== fg cluster token
-Print a join token
-
-Usage: fg cluster token [OPTIONS]
-
-Options:
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
-  -h, --help               Print help
-== fg server
-Run the coordinator
-
-Usage: fg server [OPTIONS] --store <store>
-
-Options:
-      --store <store>                          [env: FG_STORE=]
-      --force-takeover                         
-      --snapshot-interval <snapshot-interval>  [default: 60s]
-  -h, --help                                   Print help
-== fg node
-Run a node
-
-Usage: fg node [OPTIONS] [COMMAND]
-
-Commands:
-  join  Join the cluster a join URI names
-  help  Print this message or the help of the given subcommand(s)
-
-Options:
-      --connect <connect>  [env: FG_CLUSTER=]
-      --runtime <runtime>  
-      --policy <policy>    
-      --memory <memory>    
-      --check              
-  -h, --help               Print help
-== fg top
-Show workers by state and each running job's progress
-
-Usage: fg top [OPTIONS] [job]
-
-Arguments:
-  [job]  
-
-Options:
-      --project <project>  [env: FG_PROJECT=]
-      --store <store>      [env: FG_STORE=]
-      --cluster <cluster>  [env: FG_CLUSTER=]
-      --json               
+      --project <project>  Project name [env: FG_PROJECT=]
+      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
+      --json               Output machine-readable JSON
   -h, --help               Print help

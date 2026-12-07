@@ -158,19 +158,34 @@ function parseTrunFile(trunPath) {
   return data;
 }
 
-function discoverTrunFiles(roots, maxDepth = 8) {
+const discoverCache = new Map();
+const DISCOVER_TTL_MS = 30000;
+const EXTRA_EXCLUDED = new Set(["scratch", "store", ".fieldgraph", "build", "dist", "data", "datasets"]);
+
+function discoverTrunFiles(roots, maxDepth = 5) {
+  const normRoots = (roots || []).filter(Boolean).map((r) => path.resolve(r));
+  const key = `${maxDepth}:${normRoots.join("|")}`;
+  const hit = discoverCache.get(key);
+  if (hit && Date.now() - hit.at < DISCOVER_TTL_MS) {
+    return hit.files;
+  }
   const found = new Set();
   const walk = (dir, depth) => {
     if (depth > maxDepth) return;
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const ent of entries) {
-      if (ent.isDirectory() && !isExcludedDir(ent.name)) walk(path.join(dir, ent.name), depth + 1);
-      else if (ent.isFile() && ent.name.endsWith(".trun")) found.add(path.resolve(dir, ent.name));
+      if (ent.isDirectory() && !isExcludedDir(ent.name) && !EXTRA_EXCLUDED.has(ent.name)) {
+        walk(path.join(dir, ent.name), depth + 1);
+      } else if (ent.isFile() && ent.name.endsWith(".trun")) {
+        found.add(path.resolve(dir, ent.name));
+      }
     }
   };
-  for (const r of roots || []) if (r) walk(path.resolve(r), 0);
-  return Array.from(found).sort();
+  for (const r of normRoots) walk(r, 0);
+  const files = Array.from(found).sort();
+  discoverCache.set(key, { at: Date.now(), files });
+  return files;
 }
 
 function resolveTrunForFile(activeFilePath, workspaceRoots) {

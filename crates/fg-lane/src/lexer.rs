@@ -51,7 +51,7 @@ pub enum TokenKind {
     Eq,
     TildeEq,
     DollarEq,
-    StarEq,
+    DollarTildeEq,
     Colon,
     Dot,
     DotDotDot,
@@ -186,9 +186,12 @@ impl<'a> Lexer<'a> {
                 (b'`', _) => TokenKind::SqlTemplate(self.lex_sql_template(start)?),
                 (b'0'..=b'9', _) => self.lex_number(start)?,
                 (c, _) if c.is_ascii_alphabetic() || c == b'_' => self.lex_ident(),
+                (b'$', Some(b'~')) if self.src.get(self.pos + 2) == Some(&b'=') => {
+                    self.bump();
+                    self.two(TokenKind::DollarTildeEq)
+                }
                 (b'~', Some(b'=')) => self.two(TokenKind::TildeEq),
                 (b'$', Some(b'=')) => self.two(TokenKind::DollarEq),
-                (b'*', Some(b'=')) => self.two(TokenKind::StarEq),
                 (b'.', Some(b'.')) if self.src.get(self.pos + 2) == Some(&b'.') => {
                     self.bump();
                     self.two(TokenKind::DotDotDot)

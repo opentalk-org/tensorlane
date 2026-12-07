@@ -28,6 +28,7 @@ pub struct RunSpec {
 pub struct Lowered {
     pub project: Option<String>,
     pub default_store: Option<String>,
+    pub fallback_stores: Vec<String>,
     pub graph: GraphSpec,
     pub workers: Vec<WorkerDef>,
     pub tables: Vec<TableInit>,
@@ -35,6 +36,7 @@ pub struct Lowered {
     pub runs: BTreeMap<String, RunSpec>,
     pub tags: Vec<String>,
     pub table_names: BTreeMap<String, String>,
+    pub table_options: BTreeMap<String, TableOptions>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,9 +64,13 @@ pub struct PlanReport {
     pub new_nodes: usize,
 }
 
-/// Deterministic BLAKE3 key for a SQL view from its normalized SQL text and bound params.
+/// Deterministic BLAKE3 key for a SQL view from its AST-canonical SQL text and bound params.
 pub fn sql_view_key(sql: &str, params: &str) -> Key {
-    let norm_sql: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    use lance::deps::datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    let norm_sql = match Parser::parse_sql(&GenericDialect {}, sql).as_deref() {
+        Ok([one]) => one.to_string(),
+        _ => sql.split_whitespace().collect::<Vec<_>>().join(" "),
+    };
     let norm_params = match params.trim() { "" | "null" | "{}" => "{}", other => other };
     Key::derive(Domain::Recipe, &[b"sql_view", norm_sql.as_bytes(), norm_params.as_bytes()])
 }
@@ -245,11 +251,13 @@ pub(crate) fn is_untyped_dict(ty: &str) -> bool {
         let p = part.trim();
         if matches!(
             p,
-            "dict" | "Dict" | "Any" | "any" | "dict[str,Any]" | "Dict[str,Any]" | "Mapping[str,Any]"
+            "dict" | "Dict" | "Any" | "any" | "object"
+                | "dict[str,Any]" | "Dict[str,Any]" | "Mapping[str,Any]"
+                | "dict[str,object]" | "Dict[str,object]" | "Mapping[str,object]"
         ) {
             return true;
         }
-        for wrap in ["Iterator[", "Iterable[", "Generator[", "list[", "List[", "Sequence[", "Optional["] {
+        for wrap in ["Iterator[", "Iterable[", "Generator[", "list[", "List[", "Sequence[", "Optional[", "NotRequired["] {
             if let Some(inner) = p.strip_prefix(wrap).and_then(|s| s.strip_suffix(']')) {
                 let first = inner.split(',').next().unwrap_or(inner);
                 if is_untyped_dict(first) {
@@ -340,11 +348,7 @@ fn check_expr_sql(expr: &Expr, strict: bool, diags: &mut Vec<crate::check::Diag>
                 });
             }
         }
-        Expr::TableBlock(tb, _) => {
-            for s in &tb.sources {
-                check_expr_sql(&s.expr, strict, diags);
-            }
-        }
+        Expr::TableBlock(tb, _) => tb.sources.iter().for_each(|s| check_expr_sql(&s.expr, strict, diags)),
         Expr::Loop { body, .. } => check_sql_hygiene(body, strict, diags),
         _ => {}
     }

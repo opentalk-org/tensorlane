@@ -60,7 +60,8 @@ function maskNonCode(text) {
       }
       continue;
     }
-    if (ch === "/" && next === "*") {
+    const prev = i > 0 ? chars[i - 1] : "";
+    if (ch === "/" && next === "*" && !/[A-Za-z0-9_.\-]/.test(prev)) {
       chars[i] = " ";
       chars[i + 1] = " ";
       i += 2;
@@ -281,7 +282,7 @@ function parseTableBlock(text, masked, blockStart, blockEnd, lineStarts) {
       continue;
     }
 
-    const tupleMatch = /^(\s*)\(([^)]+)\)\s*(\*=|\$=|~=|=)\s*(.*)$/.exec(rawLine);
+    const tupleMatch = /^(\s*)\(([^)]+)\)\s*(\$~=|\$=|~=|=)\s*(.*)$/.exec(rawLine);
     if (tupleMatch) {
       hasComputedCols = true;
       const indent = tupleMatch[1].length;
@@ -306,7 +307,7 @@ function parseTableBlock(text, masked, blockStart, blockEnd, lineStarts) {
       continue;
     }
 
-    const colMatch = /^(\s*)([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*([^=*$~]+?))?\s*(\*=|\$=|~=|=)\s*(.*)$/.exec(rawLine);
+    const colMatch = /^(\s*)([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*([^=*$~]+?))?\s*(\$~=|\$=|~=|=)\s*(.*)$/.exec(rawLine);
     if (colMatch) {
       hasComputedCols = true;
       const indent = colMatch[1].length;

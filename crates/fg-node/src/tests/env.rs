@@ -61,3 +61,42 @@ fn a_rank_gets_its_rank_env_from_the_region() {
     assert_eq!(env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), want);
     assert!(crate::drivers::ranks(&region(None)).is_empty(), "no rank, no rank env");
 }
+
+#[tokio::test]
+async fn prewarm_envs_starts_every_bundle_env_in_parallel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    for (k, lock) in [("a", "lock-a"), ("b", "lock-b")] {
+        let d = src.join("_fg_envs").join(k);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("uv.lock"), lock).unwrap();
+    }
+    let hash = "a".repeat(64);
+    let tar = tmp.path().join("bundles").join(format!("{hash}.tar.zst"));
+    std::fs::create_dir_all(tar.parent().unwrap()).unwrap();
+    let ok = Command::new("tar")
+        .args(["-I", "zstd", "-cf"])
+        .arg(&tar)
+        .arg("-C")
+        .arg(&src)
+        .arg("_fg_envs")
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "create test bundle tar.zst");
+    let envs = Arc::new(Envs::new(tmp.path()));
+    crate::host::prewarm_envs(envs.clone(), Some(tar), &[], "python3");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let want: Vec<String> = ["lock-a", "lock-b"]
+        .into_iter()
+        .map(|l| Key::derive(Domain::Cell, &[b"uv.lock", l.as_bytes()]).to_string())
+        .collect();
+    while std::time::Instant::now() < deadline {
+        let keys: Vec<String> = envs.builds.lock().unwrap().keys().cloned().collect();
+        if want.iter().all(|w| keys.contains(w)) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("prewarm_envs did not register both planned envs: {:?}", envs.builds.lock().unwrap().keys());
+}

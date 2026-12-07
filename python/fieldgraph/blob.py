@@ -6,6 +6,7 @@ member is `./`, unpacked on `os.fspath` so `blob / "a.txt"` reads a member.
 
 import contextlib
 import io
+import json
 import os
 import pathlib
 import shutil
@@ -191,6 +192,10 @@ class Blob(_Base):
                 os.makedirs(parent, exist_ok=True)
             if self.size is not None and self.size <= MAX_AHEAD:
                 data = self._read(0, self.size)
+                if _is_dir_manifest(data):
+                    self._materialize_manifest(data, root, part, path)
+                    self._filled = True
+                    return path
                 if not _is_dir_tar(data[:512]):
                     with open(part, "wb") as f:
                         f.write(data)
@@ -211,6 +216,12 @@ class Blob(_Base):
                     head = head or chunk[:512]
                     dst.write(chunk)
                     pos += len(chunk)
+            if _is_dir_manifest(head):
+                data = pathlib.Path(part).read_bytes()
+                os.remove(part)
+                self._materialize_manifest(data, root, part, path)
+                self._filled = True
+                return path
             if _is_dir_tar(head):
                 with tarfile.open(part) as tar:
                     tar.extractall(part + ".d", filter="data")
@@ -222,6 +233,79 @@ class Blob(_Base):
                 shutil.rmtree(part) if os.path.isdir(part) else os.remove(part)
         self._filled = True
         return path
+
+    def _materialize_manifest(self, data: bytes, root: str, part: str, path: str) -> None:
+        manifest = json.loads(data)
+        stage = part + ".d"
+        os.makedirs(stage, exist_ok=True)
+        try:
+            for entry in manifest["entries"]:
+                rel = entry["p"]
+                if os.path.isabs(rel) or ".." in rel.split("/"):
+                    raise ValueError(f"directory manifest member {rel!r} escapes root")
+                dst = os.path.join(stage, rel)
+                if entry.get("d"):
+                    os.makedirs(dst, exist_ok=True)
+                    continue
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                at_hex = entry.get("at")
+                at_bytes = bytes.fromhex(at_hex) if at_hex else None
+                member = Blob.at(root, entry["h"], at_bytes, None, self._fetch)
+                src = os.fspath(member)
+                try:
+                    os.link(src, dst)
+                except OSError:
+                    shutil.copy2(src, dst)
+            os.replace(stage, path)
+        except OSError:
+            if not os.path.isdir(path):
+                raise
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+DIR_MANIFEST_MAGIC = b'{"_fg_dir":1,"entries":['
+
+
+def _is_dir_manifest(head: bytes) -> bool:
+    return head.startswith(DIR_MANIFEST_MAGIC)
+
+
+def _hash_file(path: os.PathLike | str) -> str:
+    digest = blake3.blake3(max_threads=blake3.blake3.AUTO)
+    if os.path.getsize(path) <= 32 << 20:
+        digest.update_mmap(path)
+    else:
+        mv = memoryview(buf := bytearray(4 << 20))
+        with open(path, "rb") as f:
+            while n := f.readinto(buf):
+                digest.update(mv[:n])
+    return digest.hexdigest()
+
+
+def _dir_manifest(root: pathlib.Path, blobs: dict | None) -> tuple[str, pathlib.Path]:
+    """Directory `root` as a canonical per-file manifest (zero tar copy, hardlink-materializable)."""
+    entries: list[dict] = []
+    for p in sorted(root.rglob("*"), key=lambda x: x.relative_to(root).as_posix()):
+        rel = p.relative_to(root).as_posix()
+        if p.is_dir():
+            entries.append({"p": rel, "d": 1})
+        elif p.is_file():
+            h = _hash_file(p)
+            entries.append({"p": rel, "h": h, "s": p.stat().st_size})
+            if blobs is not None and h not in blobs:
+                blobs[h] = p
+        else:
+            raise ValueError(f"cannot store {p} in a directory blob: only files and directories")
+    raw = json.dumps({"_fg_dir": 1, "entries": entries}, separators=(",", ":"), sort_keys=True).encode()
+    dir_hash = blake3.blake3(raw).hexdigest()
+    out = pathlib.Path(tempfile.gettempdir()) / "fieldgraph-dirs" / f"{dir_hash}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if not out.is_file():
+        tmp = out.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_bytes(raw)
+        os.replace(tmp, out)
+    return dir_hash, out
 
 
 def _is_dir_tar(head: bytes) -> bool:
@@ -253,16 +337,12 @@ def cell(path, blobs: dict | None) -> dict:
     if isinstance(path, Blob):
         return {"hash": path.hash, "name": path.blob_name, "at": path.pack}
     name = pathlib.Path(path).name or None
-    path = tar_dir(pathlib.Path(path)) if os.path.isdir(path) else path
-    digest = blake3.blake3(max_threads=blake3.blake3.AUTO)
-    if os.path.getsize(path) <= 32 << 20:
-        digest.update_mmap(path)
-    else:
-        mv = memoryview(buf := bytearray(4 << 20))
-        with open(path, "rb") as f:
-            while n := f.readinto(buf):
-                digest.update(mv[:n])
-    h = digest.hexdigest()
+    if os.path.isdir(path):
+        h, manifest_path = _dir_manifest(pathlib.Path(path), blobs)
+        if blobs is not None:
+            blobs[h] = manifest_path
+        return {"hash": h, "name": name, "at": None}
+    h = _hash_file(path)
     if blobs is not None:
         blobs[h] = pathlib.Path(path)
     return {"hash": h, "name": name, "at": None}

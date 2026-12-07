@@ -1,0 +1,106 @@
+// Pipeline 3: Multi-Source Security Log Unification (Wide Payloads & Multi-Writer Merge, 14 ops)
+// Sibling Python implementation: ./p3_multisource_logs_merge.py
+
+from python("./p3_multisource_logs_merge.py") import (
+    parse_web_log_v1 as parse_web_log,
+    enrich_web_ip,
+    score_web_risk,
+    emit_canonical_web,
+    parse_auth_log,
+    enrich_auth_ip,
+    score_auth_risk,
+    emit_canonical_auth,
+    parse_db_log,
+    score_db_risk,
+    emit_canonical_db,
+    user_session_stream,
+    security_posture_value,
+)
+
+// Root table schemas & union alias owned by .tlane
+type WebLog {
+    id: str
+    ts: int
+    raw_line: str
+    headers: json
+    body_blob: str
+}
+
+type AuthLog {
+    id: str
+    ts: int
+    raw_token: str
+    context: json
+}
+
+type DbLog {
+    id: str
+    ts: int
+    raw_audit: str
+    query_plan: str
+}
+
+type LogRecord = WebLog | AuthLog | DbLog
+
+// Source 1: Web access logs (1,500 wide rows, ~3-5 KB payload)
+let web_logs $~= WebLog {
+    parsed $= parse_web_log(web_logs.raw_line, web_logs.headers, web_logs.body_blob)
+    ip_intel $= enrich_web_ip(web_logs.parsed)
+    scored $= score_web_risk(web_logs.parsed, web_logs.ip_intel)
+}
+
+let web_events $= {
+    from[key = "id"] emit_canonical_web(web_logs.ts, web_logs.scored)
+}
+
+// Source 2: Auth token logs (1,000 wide rows, later 5 updated & 5 deleted)
+let auth_logs $~= AuthLog {
+    parsed $= parse_auth_log(auth_logs.raw_token, auth_logs.context)
+    ip_intel $= enrich_auth_ip(auth_logs.parsed)
+    scored $= score_auth_risk(auth_logs.parsed, auth_logs.ip_intel)
+}
+
+let auth_events $= {
+    from[key = "id"] emit_canonical_auth(auth_logs.ts, auth_logs.scored)
+}
+
+// Source 3: DB audit logs (800 wide rows, later +150 appended)
+let db_logs $~= DbLog {
+
+    parsed $= parse_db_log(db_logs.raw_audit, db_logs.query_plan)
+    scored $= score_db_risk(db_logs.parsed)
+}
+
+let db_events $= {
+    from[key = "id"] emit_canonical_db(db_logs.ts, db_logs.scored)
+}
+
+// Multi-writer unified security events table (3 writers)
+let events $= [...web_events, ...auth_events, ...db_events]
+
+// Downstream SQL views
+let high_risk_events_view $= sql`
+    SELECT _id, _source, ts, user_id, src_ip, source_kind, action,
+           risk_score, payload_bytes, is_suspicious
+    FROM ${events}
+    WHERE risk_score >= 60.0
+`
+
+let source_risk_view $= sql`
+    SELECT
+        _source AS _id,
+        _source,
+        COUNT(*) AS ev_cnt,
+        AVG(risk_score) AS avg_risk,
+        SUM(CASE WHEN is_suspicious THEN 1 ELSE 0 END) AS susp_cnt
+    FROM ${events}
+    GROUP BY _source
+`
+
+// Cross-source per-user session timeline & lateral-movement detector
+let user_sessions $= {
+    from user_session_stream(stream(events, by = "user_id"), resume = "state")
+}
+
+// Global security posture Value op
+let posture_val $= security_posture_value(stream(events))

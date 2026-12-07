@@ -134,7 +134,7 @@ function parseTlaneDocument(text, filePath) {
   }
 
   // 3. Parse `let` bindings
-  const letRe = /(?:^|\n)([ \t]*)let\s+(?:(\([^)]+\))|([A-Za-z_][A-Za-z0-9_]*))\s*(\*=|\$=|~=|=)\s*/g;
+  const letRe = /(?:^|\n)([ \t]*)let\s+(?:(\([^)]+\))|([A-Za-z_][A-Za-z0-9_]*))\s*(\$~=|\$=|~=|=)\s*/g;
   while ((m = letRe.exec(text)) !== null) {
     const letKwStart = m.index + (m[0].startsWith("\n") ? 1 : 0) + m[1].length;
     if (masked[letKwStart] === " ") continue;

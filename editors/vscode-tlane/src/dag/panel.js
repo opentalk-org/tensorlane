@@ -45,16 +45,18 @@ async function openDagView(context, opts) {
   }
 
   const docUri = uri || vscode.Uri.file(filePath);
-  const rawText = readDocumentText(filePath, helpers);
-  const effectiveParsed =
-    parsed || (helpers.parseTlaneDocument ? helpers.parseTlaneDocument(rawText, filePath) : null);
 
   const extractOpts = {
     filePath,
-    parseTlaneDocument: helpers.parseTlaneDocument,
-    readText: (p) => readDocumentText(p, helpers),
+    getLspClient: helpers.getLspClient,
   };
-  const graphData = await extractPipelineGraph(effectiveParsed, rawText, planState, extractOpts);
+  let graphData;
+  try {
+    graphData = await extractPipelineGraph(null, null, planState, extractOpts);
+  } catch (err) {
+    vscode.window.showErrorMessage(`Could not build Fieldgraph DAG: ${err.message}`);
+    return;
+  }
 
   const existing = dagPanels.get(filePath);
   if (existing) {
@@ -103,7 +105,7 @@ async function openDagView(context, opts) {
       const latestText = readDocumentText(targetFile, helpers);
       const latestParsed = helpers.parseTlaneDocument
         ? helpers.parseTlaneDocument(latestText, targetFile)
-        : effectiveParsed;
+        : parsed || null;
       const localName = String(msg.name || "").split(".").pop();
       const resolvedTable = helpers.resolveGlobalTableName
         ? helpers.resolveGlobalTableName(targetUri, latestParsed, localName)
@@ -131,11 +133,9 @@ async function openDagView(context, opts) {
     }
 
     if (msg.type === "autoLayout") {
-      const latestText = readDocumentText(filePath, helpers);
-      const latestParsed = helpers.parseTlaneDocument
-        ? helpers.parseTlaneDocument(latestText, filePath)
-        : effectiveParsed;
-      const updated = await extractPipelineGraph(latestParsed, latestText, planState, extractOpts);
+      const currentPlanState =
+        typeof helpers.getPlanState === "function" ? helpers.getPlanState(filePath) : planState;
+      const updated = await extractPipelineGraph(null, null, currentPlanState, extractOpts);
       panel.webview.postMessage({ type: "updateGraph", graph: updated, resetPositions: true });
       return;
     }
@@ -146,11 +146,7 @@ async function openDagView(context, opts) {
       );
       if (helpers.runFgPlan && doc) {
         helpers.runFgPlan(doc, async (newState) => {
-          const latestText = readDocumentText(filePath, helpers);
-          const latestParsed = helpers.parseTlaneDocument
-            ? helpers.parseTlaneDocument(latestText, filePath)
-            : effectiveParsed;
-          const updated = await extractPipelineGraph(latestParsed, latestText, newState, extractOpts);
+          const updated = await extractPipelineGraph(null, null, newState, extractOpts);
           panel.webview.postMessage({ type: "updateGraph", graph: updated });
         });
       } else {

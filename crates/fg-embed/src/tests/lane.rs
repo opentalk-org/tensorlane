@@ -332,10 +332,11 @@ from dataclasses import dataclass
 @dataclass
 class Img:
     img: str
+    tag: str
 
 def download_images(q: str) -> Iterator[Img]:
-    yield Img(img=f"{q}_1")
-    yield Img(img=f"{q}_2")
+    yield Img(img=f"{q}_1", tag=q)
+    yield Img(img=f"{q}_2", tag=q)
 
 def resize(img: str) -> str:
     return f"small_{img}"
@@ -352,6 +353,7 @@ def resize(img: str) -> str:
 namespace img
 from python("./ops.py") import (download_images, resize)
 
+type Img {{ img: str, tag: str }}
 let queries $= {{
   from {items_lit}
 }}
@@ -676,4 +678,222 @@ fn walkdir_files(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+#[test]
+fn bundle_local_py_files_collects_sorted_and_skips_remote() {
+    let dir = tempfile::tempdir().unwrap();
+    let helpers_src = b"def scale(x: int) -> int:\n    return x * 2\n";
+    let ops_src = b"from helpers import scale\n\ndef double(x: int) -> int:\n    return scale(x)\n";
+    let extra_src = b"def bump(x: int) -> int:\n    return x + 1\n";
+
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("helpers.py"), helpers_src).unwrap();
+    std::fs::write(dir.path().join("ops.py"), ops_src).unwrap();
+    std::fs::write(dir.path().join("sub/extra.py"), extra_src).unwrap();
+
+    let lane = dir.path().join("pipe.tlane");
+    std::fs::write(
+        &lane,
+        r#"
+from python("./ops.py") import double
+from python("./sub/extra.py") import bump
+
+let items $= {
+  from [1, 2]
+  y $= double(items.value)
+  z $= bump(items.y)
+}
+"#,
+    )
+    .unwrap();
+
+    let mut report = check_file(&lane, false).unwrap();
+    let mut remote_gh = report.ops["double"].clone();
+    remote_gh.local_name = "remote_gh".into();
+    remote_gh.source = "github:org/repo@main/mod.py".into();
+    report.ops.insert("remote_gh".into(), remote_gh);
+    let mut remote_git = report.ops["double"].clone();
+    remote_git.local_name = "remote_git".into();
+    remote_git.source = "git:https://example.com/repo.git".into();
+    report.ops.insert("remote_git".into(), remote_git);
+
+    let bundled1 = bundle_local_py_files(dir.path(), &report).unwrap();
+    let bundled2 = bundle_local_py_files(dir.path(), &report).unwrap();
+    assert_eq!(bundled1, bundled2);
+    let paths: Vec<&str> = bundled1.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(paths, vec!["helpers.py", "ops.py", "sub/extra.py"]);
+    assert_eq!(bundled1[0].1, helpers_src);
+    assert_eq!(bundled1[1].1, ops_src);
+    assert_eq!(bundled1[2].1, extra_src);
+
+    let (h1, b1) = build_py_bundle_batch(dir.path(), &report).unwrap().unwrap();
+    let (h2, _) = build_py_bundle_batch(dir.path(), &report).unwrap().unwrap();
+    assert_eq!(h1, h2, "bundle hash must be deterministic");
+    assert_eq!(h1.len(), 64);
+    assert!(b1.schema().metadata().contains_key(fg_model::rpc::BLOBS));
+    let raw = b1.column_by_name("bytes").unwrap().as_binary::<i64>().value(0);
+    assert_eq!(fg_store::blobs::hash(raw), h1);
+    let tar = zstd::bulk::decompress(raw, 1 << 20).unwrap();
+    assert!(tar.windows(5).any(|w| w == b"ustar"), "bundle must be a ustar tar");
+    assert!(tar.windows(b"helpers.py".len()).any(|w| w == b"helpers.py"));
+    assert!(tar.windows(b"sub/extra.py".len()).any(|w| w == b"sub/extra.py"));
+}
+
+#[tokio::test]
+async fn run_lowered_rejects_fallback_stores_and_persists_reaches_and_remote_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_uri = dir.path().join("store").display().to_string();
+    std::fs::write(
+        dir.path().join("ops.py"),
+        "def scale(x: int) -> int:\n    return x * 2\n\ndef double(x: int) -> int:\n    return scale(x)\n",
+    )
+    .unwrap();
+    let lane = dir.path().join("pipe.tlane");
+    std::fs::write(
+        &lane,
+        r#"
+from python("./ops.py") import double
+
+let items $= {
+  from [1, 2]
+  y $= double(items.value)
+}
+"#,
+    )
+    .unwrap();
+
+    let (report, mut lowered) = lower_file(&lane, false).unwrap();
+    let embed = Embed::open(Config::at(&store_uri).await.unwrap()).await.unwrap();
+
+    // 1. Non-empty fallback_stores must return an explicit error instead of silently ignoring.
+    lowered.fallback_stores.push("s3://prod-backup@v1".into());
+    let err = run_lowered(&embed, Some(&report), &lowered, &LaneRunOpts::default()).await.unwrap_err();
+    assert!(
+        err.to_string().contains("fallback store runtime reads are not yet supported"),
+        "unexpected error: {err}"
+    );
+    lowered.fallback_stores.clear();
+
+    // 2. Local run persists op.reached JSON into fg.ops.reaches.
+    let job = run_file(&embed, &lane, LaneRunOpts::default()).await.unwrap();
+    assert_eq!(embed.wait(&job).await.unwrap(), fg_model::record::JobState::Succeeded);
+    let ops = batches_to_json(&embed.sql("SELECT name, reaches FROM fg.ops").await.unwrap()).unwrap();
+    let double_row = ops.iter().find(|r| r["name"] == "double").unwrap_or_else(|| panic!("no double in {ops:?}"));
+    let reaches = double_row["reaches"].to_string();
+    assert!(reaches.contains("scale"), "fg.ops.reaches must persist reached symbols, got {reaches}");
+
+    // 3. Remote client (catalog == None) attaches meta.bundle + blob batch to Rpc::Run.
+    let (client_link, server_link) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await.unwrap();
+    let remote = Client::new(client_link);
+    assert!(remote.is_remote());
+    let server = tokio::spawn(async move {
+        let mut got_bundle = None;
+        let mut got_blob_batch = false;
+        while let Some(s) = server_link.accept().await {
+            let Some(fg_model::wire::Msg::Rpc(rpc)) = s.recv().await.unwrap() else { continue };
+            match rpc {
+                Rpc::Run(sub) => {
+                    got_bundle = sub.meta.bundle.clone();
+                    while let Ok(Some(m)) = s.recv().await {
+                        if let fg_model::wire::Msg::Batch(b) = m
+                            && b.schema().metadata().contains_key(fg_model::rpc::BLOBS)
+                        {
+                            got_blob_batch = true;
+                        }
+                    }
+                    s.send(fg_model::wire::Msg::Reply(Reply::Job(JobId(42)))).await.unwrap();
+                    s.send(fg_model::wire::Msg::Mark(fg_model::wire::Mark::End)).await.unwrap();
+                    break;
+                }
+                _ => {
+                    while let Ok(Some(_)) = s.recv().await {}
+                    s.send(fg_model::wire::Msg::Reply(Reply::Done)).await.unwrap();
+                    s.send(fg_model::wire::Msg::Mark(fg_model::wire::Mark::End)).await.unwrap();
+                }
+            }
+        }
+        (got_bundle, got_blob_batch)
+    });
+    let rjob = run_file(&remote, &lane, LaneRunOpts::default()).await.unwrap();
+    assert_eq!(rjob, JobId(42));
+    let (bundle_hash, saw_blob) = server.await.unwrap();
+    assert_eq!(bundle_hash.as_deref().map(str::len), Some(64), "remote Rpc::Run must carry 64-hex meta.bundle");
+    assert!(saw_blob, "remote Rpc::Run must attach the bundle blob batch");
+}
+
+#[tokio::test]
+async fn prunes_unreachable_imported_tables_and_ops() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // Library repo defines `used_op`, `unused_op` (with an unresolvable PEP 723 dep!), and `unused_tbl`.
+    std::fs::write(
+        root.join("used_op.py"),
+        "def double(x: int) -> int:\n    return x * 2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("unused_op.py"),
+        "# /// script\n# dependencies = [\"definitely-nonexistent-pkg-fg-test==99.99.99\"]\n# ///\n\
+         def broken(x: int) -> int:\n    return x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("lib.tlane"),
+        "from python(\"./used_op.py\") import double\n\
+         from python(\"./unused_op.py\") import broken\n\
+         let unused_root $= [ { _id = \"u1\", x = 1 } ]\n\
+         let unused_tbl $= {\n\
+           from unused_root\n\
+           y $= broken(unused_tbl.x)\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app.tlane"),
+        "import ./lib.tlane\n\
+         let my_in $= [ { _id = \"a\", x = 21 } ]\n\
+         let my_out $= {\n\
+           from my_in\n\
+           y $= double(my_out.x)\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app.trun"),
+        "import ./app.tlane\n\
+         project(\"prune_demo\", store = \"./store\")\n\
+         run only_mine(my_out)\n",
+    )
+    .unwrap();
+
+    let store_dir = root.join("store");
+    let embed = crate::Embed::open(crate::Config::at(&store_dir.display().to_string()).await.unwrap())
+        .await
+        .unwrap();
+    embed
+        .rpc(fg_model::rpc::Rpc::Open { project: "prune_demo".into(), store: Some(store_dir.display().to_string()) }, vec![])
+        .await
+        .unwrap();
+
+    // Running `only_mine` MUST succeed without resolving `unused_op`'s broken PEP 723 dep
+    // and MUST NOT create `unused_root` or `unused_tbl` in the catalog.
+    let job = run_file(
+        &embed,
+        &root.join("app.trun"),
+        LaneRunOpts { target: Some("only_mine".into()), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    assert_eq!(embed.wait(&job).await.unwrap(), fg_model::record::JobState::Succeeded);
+
+    let tables_json = query_json_or_empty(&embed, "SELECT name FROM fg.tables").await.unwrap();
+    let names: Vec<String> = tables_json
+        .iter()
+        .filter_map(|v| v.get("name").and_then(|s| s.as_str()).map(String::from))
+        .collect();
+    assert!(!names.iter().any(|n| n.contains("unused_tbl")), "unused_tbl must not be created: {names:?}");
+    assert!(!names.iter().any(|n| n.contains("unused_root")), "unused_root must not be created: {names:?}");
+    assert!(names.iter().any(|n| n.contains("my_out")), "my_out must exist: {names:?}");
 }

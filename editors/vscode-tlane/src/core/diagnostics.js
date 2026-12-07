@@ -153,7 +153,7 @@ function runFgCheck(doc, diagnosticCollection, useTempBuffer) {
   }
 
   const args = ["check", targetFile];
-  if (strict) args.push("--strict");
+  if (!strict) args.push("--no-strict");
   const cwd = path.dirname(filePath);
 
   let launched = false;

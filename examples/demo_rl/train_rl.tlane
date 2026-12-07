@@ -60,7 +60,7 @@ actor reward_actor = RewardScorer(length_weight = 0.35, keyword_weight = 0.65)
 
 // Feedback loop for online GRPO (only the true feedback cycle lives inside `loop`).
 let rl = loop {
-  let rollouts *= {
+  let rollouts $~= {
     from generate_rollouts(stream(rl_prompts), ckpts = stream(ckpts), group_size = 4)
     reward $= reward_actor(rollouts.prompt, rollouts.response, rollouts.expected_keywords)
     (token_len, response_features) $= preprocess_rl(
@@ -87,6 +87,6 @@ let hard_prompts $= sql`
 `
 
 // Unified metrics table combining both SFT and GRPO metrics.
-let metrics    *= [...sft_split[MetricRecord], ...grpo_split[MetricRecord]]
+let metrics    $~= [...sft_split[MetricRecord], ...grpo_split[MetricRecord]]
 let final_ckpt $= latest_checkpoint(stream(ckpts))
 let report     $= eval_policy(stream(gold_eval), ckpts = stream(ckpts))

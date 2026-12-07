@@ -30,7 +30,7 @@ pub(crate) fn semantic_tokens(doc: &DocState) -> Value {
     doc.ast.iter().flat_map(|a| &a.items).for_each(|it| item_toks(&doc.text, it, &syms, &mut toks));
     for t in lex(&doc.text).into_iter().flatten() {
         let kind = match t.kind {
-            TokenKind::TildeEq | TokenKind::DollarEq | TokenKind::StarEq => 6,
+            TokenKind::TildeEq | TokenKind::DollarEq | TokenKind::DollarTildeEq => 6,
             TokenKind::Plus | TokenKind::Minus | TokenKind::Star | TokenKind::Slash => 5,
             _ => continue,
         };
@@ -57,7 +57,14 @@ fn build_syms(doc: &DocState) -> SymMap {
         r.records.keys().for_each(|n| _ = m.insert(n.clone(), (4, 0)));
         r.values.iter().for_each(|n| _ = m.insert(n.clone(), (3, 2)));
         for (n, o) in &r.ops {
-            m.insert(n.clone(), if o.symbol.is_record() { (4, 0) } else { (0, 0) });
+            let role = if o.symbol.is_record() {
+                (4, 0)
+            } else if matches!(o.symbol, crate::pyast::PySymbol::Class(_)) {
+                (1, 0)
+            } else {
+                (0, 0)
+            };
+            m.insert(n.clone(), role);
         }
     }
     for item in doc.ast.iter().flat_map(|a| &a.items) {
@@ -115,7 +122,22 @@ fn item_toks(src: &str, item: &Item, syms: &SymMap, out: &mut Vec<SemTok>) {
             push_in(src, *span, name, k, 1, out);
             expr_toks(src, value, syms, out);
         }
-        Item::ModImport { alias: None, .. } | Item::Vars { .. } | Item::Type(_) | Item::Namespace { .. } => {}
+        Item::Type(td) => {
+            push_in(src, td.span, &td.name, 4, 1, out);
+            match &td.body {
+                crate::ast::TypeBody::Record(fs) => {
+                    for f in fs {
+                        push_range(src, f.span.start, f.span.start + f.name.len(), 2, 1, out);
+                        push_types(src, f.span.start + f.name.len(), f.span.end, out);
+                    }
+                }
+                crate::ast::TypeBody::Union(vs) => {
+                    vs.iter().for_each(|v| push_in(src, td.span, v, 4, 0, out));
+                }
+            }
+        }
+        Item::Namespace { name, span } => push_end(src, *span, name, 8, 1, out),
+        Item::ModImport { alias: None, .. } | Item::Vars { .. } => {}
     }
 }
 
@@ -275,15 +297,13 @@ fn enclosing_options(prefix: &str) -> Option<&'static [&'static str]> {
                 let name =
                     &s[s.rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_').map_or(0, |p| p + 1)..];
                 return Some(match name {
-                    "tune" => {
-                        &["batch", "concurrency", "timeout", "retries", "memory", "gpu", "cpu", "cache"]
-                    }
-                    "worker" => &["ops", "gpu", "cpu", "memory", "replicas", "image", "env", "policy"],
-                    "Batch" => &["size", "max_size", "min_size", "cost", "max_cost", "timeout", "pad"],
+                    "tune" => &["batch", "concurrency", "timeout", "retries", "profile"],
+                    "worker" => &["ops", "vram", "ram", "cpu", "count", "hosts"],
+                    "Batch" => &["max_items", "max_cost", "cost", "wait"],
                     "run" => &["keep", "refresh", "limit", "follow", "tag", "scratch", "replace"],
-                    "storage" => &["format", "compression", "retention", "store"],
+                    "storage" => &["cache", "disk", "index", "store", "doc"],
                     "stream" => &["order_by", "window", "batch", "key"],
-                    "project" => &["store", "org"],
+                    "project" => &["store", "fallback"],
                     _ => return None,
                 });
             }
@@ -326,45 +346,9 @@ pub(crate) fn code_actions(doc: &DocState, params: &Value) -> Value {
     Value::Array(actions)
 }
 
-/// Canonical 4-space indentation + trimmed trailing whitespace document formatter.
+/// Canonical `.tlane`/`.trun` + embedded SQL formatter (shared with `fg fmt`).
 pub(crate) fn format_document(doc: &DocState) -> Value {
-    let (mut out, mut indent, mut in_sql) = (String::with_capacity(doc.text.len()), 0usize, false);
-    for line in doc.text.lines() {
-        let te = line.trim_end();
-        if in_sql {
-            out.extend([te, "\n"]);
-            in_sql = te.matches('`').count() % 2 == 0;
-            continue;
-        }
-        let tr = te.trim_start();
-        if tr.is_empty() {
-            out.push('\n');
-            continue;
-        }
-        let lead = usize::from(tr.starts_with(['}', ']', ')']));
-        indent = indent.saturating_sub(lead);
-        out.extend(["    ".repeat(indent).as_str(), tr, "\n"]);
-        let (mut o, mut c, mut t, mut s, mut esc, b) = (0usize, 0usize, 0usize, false, false, tr.as_bytes());
-        for (i, &ch) in b.iter().enumerate() {
-            if esc {
-                esc = false;
-            } else if s {
-                (esc, s) = (ch == b'\\', ch != b'"');
-            } else if ch == b'#' || (ch == b'/' && b.get(i + 1) == Some(&b'/')) {
-                break;
-            } else {
-                match ch {
-                    b'"' => s = true,
-                    b'`' => t += 1,
-                    b'{' | b'[' | b'(' => o += 1,
-                    b'}' | b']' | b')' => c += 1,
-                    _ => {}
-                }
-            }
-        }
-        indent = indent.saturating_add(o).saturating_sub(c.saturating_sub(lead));
-        in_sql = t % 2 == 1;
-    }
+    let out = crate::fmt::format_source(&doc.text);
     let (el, ec) = offset_to_pos(&doc.text, doc.text.len());
     json!([{ "range": { "start": { "line": 0, "character": 0 }, "end": { "line": el, "character": ec } }, "newText": out }])
 }

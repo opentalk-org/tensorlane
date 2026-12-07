@@ -4,6 +4,7 @@ mod client;
 pub mod lane;
 mod lane_seed;
 pub mod lane_status;
+pub mod py_deps;
 
 pub use arrow_array::RecordBatch;
 pub use client::{Answer, Client, Reopen, dial_cluster, unexpected};
@@ -127,6 +128,7 @@ pub struct Embed {
 struct Opener {
     config: Config,
     host: Mutex<Option<Host>>,
+    readonly: bool,
 }
 
 fn cache_root() -> PathBuf {
@@ -190,8 +192,17 @@ pub fn close_all() {
 }
 
 impl Embed {
+    /// Open a local store in read-only mode: dials an active host if one exists, otherwise
+    /// opens the coordinator in-process with zero worker nodes, zero cgroup checks, and no lock.
+    pub async fn open_readonly(mut config: Config) -> Result<Embed> {
+        config.nodes = 0;
+        let opener = Arc::new(Opener { config, host: Mutex::new(None), readonly: true });
+        let client = Client::new(opener.connect().await?);
+        Ok(Embed { client, opener })
+    }
+
     pub async fn open(config: Config) -> Result<Embed> {
-        let opener = Arc::new(Opener { config, host: Mutex::new(None) });
+        let opener = Arc::new(Opener { config, host: Mutex::new(None), readonly: false });
         {
             let mut openers = OPENERS.lock().unwrap();
             openers.retain(|o| o.strong_count() > 0);
@@ -242,6 +253,16 @@ impl Reopen for Opener {
 
 impl Opener {
     async fn connect(&self) -> Result<Link> {
+        if self.readonly {
+            if let Some(lock) = &self.config.hosting
+                && let Ok(socket) = std::fs::read_to_string(lock)
+                && !socket.trim().is_empty()
+                && let Ok(link) = Link::dial(Path::new(socket.trim())).await
+            {
+                return Ok(link);
+            }
+            return self.host_readonly().await;
+        }
         let Some(lock) = &self.config.hosting else { return self.host(None).await };
         let failed = |e: &dyn std::fmt::Display| Error::Failed(format!("{}: {e}", lock.display()));
         let start = Instant::now();
@@ -268,6 +289,28 @@ impl Opener {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    async fn host_readonly(&self) -> Result<Link> {
+        let Config { store, catalog, commit_interval, lease_ttl, .. } = self.config.clone();
+        let c = Coordinator::open(
+            store,
+            catalog,
+            fg_coordinator::Config { commit_interval, window: WINDOW, beat: Duration::from_millis(200), lease_ttl },
+        )
+        .await?;
+        let mut host = Host {
+            nodes: vec![],
+            tasks: vec![],
+            socket: None,
+            dialers: Arc::default(),
+            runtime: tokio::runtime::Handle::current(),
+            dirs: [PathBuf::new(), PathBuf::new()],
+        };
+        let (client, served) = fg_link::pair(Carrier::Mem(Faults::default())).await?;
+        host.spawn(async move { c.serve_client(served, None).await });
+        *self.host.lock().unwrap() = Some(host);
+        Ok(client)
     }
 
     async fn host(&self, lock: Option<std::fs::File>) -> Result<Link> {
@@ -355,8 +398,8 @@ async fn accept(
 }
 
 fn hash(id: String) -> u64 {
-    let h = std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default();
-    std::hash::BuildHasher::hash_one(&h, id)
+    let key = fg_model::ids::Key::derive(fg_model::ids::Domain::Link, &[id.as_bytes()]);
+    u64::from_le_bytes(key.0[..8].try_into().expect("8 bytes"))
 }
 
 fn local(dir: &Path) -> Result<(Store, PathBuf)> {

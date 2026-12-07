@@ -88,7 +88,10 @@ async fn a_call_answers_blob_gets_from_the_store_and_keeps_blob_puts() {
     assert_eq!(arrow_array::cast::AsArray::as_binary::<i32>(b.column(0)).value(0), b"234");
     assert!(matches!(w.recv().await.unwrap(), Some(Msg::Mark(Mark::End))));
     assert!(ended.await.unwrap().unwrap(), "the call's own end follows");
-    assert_eq!(puts.lock().unwrap().get(&fg_store::blobs::hash(b"abc")).map(|b| &b[..]), Some(&b"abc"[..]));
+    assert_eq!(
+        puts.lock().unwrap().get(&fg_store::blobs::hash(b"abc")).and_then(|b| b.as_mem()),
+        Some(&b"abc"[..])
+    );
 }
 
 #[tokio::test]

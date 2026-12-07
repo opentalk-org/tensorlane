@@ -190,3 +190,22 @@ def gpu_clock():
     start, end = cuda.Event(enable_timing=True), cuda.Event(enable_timing=True)
     start.record()
     return lambda: (end.record(), end.synchronize(), start.elapsed_time(end) / 1000)[2]
+
+
+def mem_stats() -> dict[str, int]:
+    """Low-overhead per-call peak RAM and CUDA VRAM snapshot in bytes."""
+    from contextlib import suppress
+
+    out: dict[str, int] = {}
+    with suppress(ImportError, OSError):
+        import resource
+
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        if rss > 0:
+            out["peak_ram_bytes"] = rss * (1 if sys.platform == "darwin" else 1024)
+    cuda = getattr(sys.modules.get("torch"), "cuda", None)
+    if cuda is not None:
+        with suppress(RuntimeError, AttributeError):
+            if cuda.is_initialized():
+                out["peak_vram_bytes"] = int(cuda.max_memory_allocated())
+    return out

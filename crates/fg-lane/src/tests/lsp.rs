@@ -156,10 +156,10 @@ class RiskSummary:
 def assess(text: str) -> RiskSummary:
     return RiskSummary(0.1, text)
 
-def compute_score(x: str) -> float:
+def compute_score(_x: str) -> float:
     return 1.0
 
-def aggregate(items: Iterator[str]) -> float:
+def aggregate(_items: Iterator[str]) -> float:
     return 0.0
 ",
     )
@@ -169,6 +169,11 @@ def aggregate(items: Iterator[str]) -> float:
     let uri = format!("file://{}", lane_path.display());
     let src = "\
 from python(\"./ops.py\") import RiskSummary, assess, compute_score, aggregate
+
+type RiskSummary {
+    score: float
+    reason: str
+}
 
 let docs $= {
     id: str
@@ -181,8 +186,9 @@ let total = aggregate(docs.id)
     let mut srv = LspServer::default();
     let open_out = srv.handle_message(&open_msg(&uri, src));
     let diags = open_out[0]["params"]["diagnostics"].as_array().unwrap();
-    assert_eq!(diags.len(), 1);
-    assert!(diags[0]["message"].as_str().unwrap().contains("stream(...)"));
+    let errors: Vec<_> = diags.iter().filter(|d| d["severity"] == 1).collect();
+    assert_eq!(errors.len(), 1, "diags: {diags:?}");
+    assert!(errors[0]["message"].as_str().unwrap().contains("stream(...)"));
 
     // Inlay hints: risk: RiskSummary, val: float, total: float
     let hints_resp = srv.handle_message(&json!({
@@ -256,4 +262,30 @@ fn formatting_indents_and_trims_whitespace() {
     }));
     let formatted = resp[0]["result"][0]["newText"].as_str().unwrap();
     assert_eq!(formatted, "let docs $= {\n    id: str\n    val ~= f(docs.id)\n}\n");
+}
+
+#[test]
+fn definition_resolves_actual_python_symbol_line_and_col() {
+    let dir = tempdir().unwrap();
+    let py_path = dir.path().join("ops.py");
+    std::fs::write(
+        &py_path,
+        "# header comment\n\ndef first(x: str) -> str:\n    return x\n\ndef target_op(x: str) -> str:\n    return x.upper()\n",
+    )
+    .unwrap();
+    let lane_path = dir.path().join("main.tlane");
+    let src = "from python(\"./ops.py\") import target_op\nlet docs $= {\n  id: str\n  y $= target_op(docs.id)\n}\n";
+    std::fs::write(&lane_path, src).unwrap();
+    let uri = format!("file://{}", lane_path.display());
+
+    let mut srv = LspServer::default();
+    srv.handle_message(&open_msg(&uri, src));
+    let def_resp = srv.handle_message(&json!({
+        "jsonrpc": "2.0", "id": 9, "method": "textDocument/definition",
+        "params": { "textDocument": { "uri": uri }, "position": { "line": 3, "character": 8 } }
+    }));
+    let res = &def_resp[0]["result"];
+    assert_eq!(res["uri"].as_str().unwrap(), format!("file://{}", py_path.display()));
+    assert_eq!(res["range"]["start"]["line"], 5);
+    assert_eq!(res["range"]["start"]["character"], 4);
 }

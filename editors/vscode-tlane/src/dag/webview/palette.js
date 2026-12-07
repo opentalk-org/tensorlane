@@ -47,12 +47,12 @@ const TYPE_COLORS = {
 };
 
 function persistenceMeta(tier) {
-  if (tier === "*=") {
+  if (tier === "$~=") {
     return {
       icon: "●",
       label: "SAVED+CACHE",
       shortLabel: "SAVED+",
-      sigil: "*=",
+      sigil: "$~=",
       color: "#34d399",
       bg: "rgba(52, 211, 153, 0.16)",
       border: "#34d399",

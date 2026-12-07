@@ -5,9 +5,42 @@ const fs = require("fs");
 const { getIdentifierContext } = require("../core/text_utils");
 const { parseTlaneDocument, loadImportedModules } = require("../core/parser");
 const { inspectPythonSymbol } = require("../core/python_inspector");
+const { lspRangeToVs } = require("./lsp_features");
+
+function mapLspLocation(loc) {
+  if (!loc || typeof loc.uri !== "string" || !loc.range) return null;
+  return new vscode.Location(vscode.Uri.parse(loc.uri), lspRangeToVs(loc.range));
+}
+
+function mapLspDefinitionResult(res) {
+  if (!res) return null;
+  if (Array.isArray(res)) {
+    const locs = res.map(mapLspLocation).filter(Boolean);
+    return locs.length > 0 ? locs : null;
+  }
+  return mapLspLocation(res);
+}
 
 class TlaneDefinitionProvider {
-  provideDefinition(doc, position) {
+  constructor(getLspClient) {
+    this.getLspClient = getLspClient;
+  }
+
+  async provideDefinition(doc, position) {
+    const lsp = this.getLspClient ? this.getLspClient() : null;
+    if (lsp && lsp.isReady()) {
+      try {
+        const res = await lsp.request("textDocument/definition", {
+          textDocument: { uri: doc.uri.toString() },
+          position: { line: position.line, character: position.character },
+        });
+        const mapped = mapLspDefinitionResult(res);
+        if (mapped) return mapped;
+      } catch {
+        // fall back to local logic below
+      }
+    }
+
     const parsed = parseTlaneDocument(doc.getText(), doc.uri.fsPath);
 
     for (const mod of parsed.modImports) {

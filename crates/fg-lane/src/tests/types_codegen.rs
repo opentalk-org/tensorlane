@@ -1,13 +1,12 @@
 use crate::ast::{Item, TypeBody, TypeExpr};
 use crate::check::check;
-use crate::codegen::{CodegenStyle, default_package_name, generate_python_package};
+use crate::codegen::{CodegenStyle, generate_python_file};
 use crate::lower::lower;
 use crate::parser::parse;
 use crate::pyast::PyField;
 use crate::resolve::{load_project, resolve_file};
 use crate::types::check_structural_compat;
 use fg_logic::ir::Node;
-use std::path::Path;
 use tempfile::tempdir;
 
 #[test]
@@ -103,12 +102,12 @@ def train_sft(rows):
             import ./types.tlane
             from python("./ops.py") import predict_mos, train_sft
 
-            let raw_clips *= Clip
-            let enriched *= Clip {
+            let raw_clips $~= Clip
+            let enriched $~= Clip {
                 utmos $= predict_mos(enriched.audio)
             }
             let sft_split = train_sft(stream(raw_clips))
-            let metrics *= {
+            let metrics $~= {
                 from sft_split[MetricRecord]
             }
         "#,
@@ -208,6 +207,17 @@ def summarize(rows: Iterator[ScoreProto]) -> float:
         r#"
             from python("./ops.py") import score_one, summarize
 
+            type ExternalAudioRow {
+                id: str
+                audio: blob
+                note: str?
+            }
+
+            type ScoreProto {
+                id: str
+                score: float
+            }
+
             type Clip {
                 id: str
                 audio: blob
@@ -216,65 +226,100 @@ def summarize(rows: Iterator[ScoreProto]) -> float:
                 score: int
             }
 
-            let clips *= Clip {
-                s $= score_one(clips)
+            let clips $~= Clip {
+                id: str
             }
             let total $= summarize(stream(clips))
         "#,
     )
     .unwrap();
     let res = load_project(&ok_tlane).unwrap();
-    check(&res, false).expect("structural subtyping should pass");
+    check(&res, false).expect("structural subtyping via stream(clips) should pass");
 
-    // Fail: missing required field `audio`
+    // Fail: passing whole table `clips` to per-row op `score_one` is rejected
+    let whole_tbl = dir.path().join("whole_tbl.tlane");
+    std::fs::write(
+        &whole_tbl,
+        r#"
+            from python("./ops.py") import score_one
+
+            type ExternalAudioRow {
+                id: str
+                audio: blob
+                note: str?
+            }
+
+            type Clip {
+                id: str
+                audio: blob
+            }
+
+            let clips $~= Clip {
+                s $= score_one(clips)
+            }
+        "#,
+    )
+    .unwrap();
+    let diags = check(&load_project(&whole_tbl).unwrap(), false).unwrap_err();
+    assert!(diags.iter().any(|d| d.message.contains("cannot pass whole table 'clips' to 'score_one'")), "{diags:?}");
+
+    // Fail: missing required field `score` on stream
     let bad_missing = dir.path().join("missing.tlane");
     std::fs::write(
         &bad_missing,
         r#"
-            from python("./ops.py") import score_one
+            from python("./ops.py") import summarize
+
+            type ScoreProto {
+                id: str
+                score: float
+            }
 
             type BadClip {
                 id: str
                 text: str
             }
 
-            let clips *= BadClip {
-                s $= score_one(clips)
+            let clips $~= BadClip {
+                id: str
             }
+            let total $= summarize(stream(clips))
         "#,
     )
     .unwrap();
     let diags = check(&load_project(&bad_missing).unwrap(), false).unwrap_err();
-    assert!(diags.iter().any(|d| d.message.contains("missing required field 'audio'")));
+    assert!(diags.iter().any(|d| d.message.contains("missing required field 'score'")), "{diags:?}");
 
-    // Fail: incompatible field type (`audio: int` vs `bytes`)
+    // Fail: incompatible field type (`score: str` vs `float`) on stream
     let bad_ty = dir.path().join("bad_ty.tlane");
     std::fs::write(
         &bad_ty,
         r#"
-            from python("./ops.py") import score_one
+            from python("./ops.py") import summarize
+
+            type ScoreProto {
+                id: str
+                score: float
+            }
 
             type WrongClip {
                 id: str
-                audio: int
+                score: str
             }
 
-            let clips *= WrongClip {
-                s $= score_one(clips)
+            let clips $~= WrongClip {
+                id: str
             }
+            let total $= summarize(stream(clips))
         "#,
     )
     .unwrap();
     let diags = check(&load_project(&bad_ty).unwrap(), false).unwrap_err();
-    assert!(diags.iter().any(|d| d.message.contains("field 'audio' has incompatible type")));
+    assert!(diags.iter().any(|d| d.message.contains("field 'score' has incompatible type")), "{diags:?}");
 }
 
 #[test]
-fn codegen_dataclass_and_typeddict_packages() {
-    assert_eq!(default_package_name(Path::new("types.tlane")), "types_pkg");
-    assert_eq!(default_package_name(Path::new("audio-data.tlane")), "audio_data_types");
-    assert_eq!(default_package_name(Path::new("audio_types.tlane")), "audio_types");
-
+fn codegen_dataclass_and_typeddict_files() {
     let dir = tempdir().unwrap();
     std::fs::write(
         dir.path().join("base.tlane"),
@@ -316,16 +361,13 @@ fn codegen_dataclass_and_typeddict_packages() {
     .unwrap();
 
     // Dataclass style
-    let out_dc = dir.path().join("out_dc");
-    let rep_dc = generate_python_package(&entry, &out_dc, Some("my_schemas"), CodegenStyle::Dataclass)
-        .expect("codegen dataclass");
-    assert_eq!(rep_dc.package, "my_schemas");
+    let out_dc = dir.path().join("out_dc/my_schemas.py");
+    let rep_dc = generate_python_file(&entry, &out_dc, CodegenStyle::Dataclass).expect("codegen dataclass");
+    assert_eq!(rep_dc.out_file, out_dc);
     assert_eq!(rep_dc.type_count, 4);
-    assert_eq!(rep_dc.files.len(), 4);
-    assert!(out_dc.join("pyproject.toml").is_file());
-    assert!(out_dc.join("my_schemas/py.typed").is_file());
+    assert!(out_dc.is_file());
 
-    let dc_py = std::fs::read_to_string(out_dc.join("my_schemas/types.py")).unwrap();
+    let dc_py = std::fs::read_to_string(&out_dc).unwrap();
     assert!(dc_py.contains("from __future__ import annotations"));
     assert!(dc_py.contains("from dataclasses import dataclass"));
     assert!(dc_py.contains("from typing import TypeAlias"));
@@ -340,17 +382,16 @@ fn codegen_dataclass_and_typeddict_packages() {
     assert!(pos_audio < pos_lang);
 
     // TypedDict style
-    let out_td = dir.path().join("out_td");
-    let rep_td =
-        generate_python_package(&entry, &out_td, None, CodegenStyle::TypedDict).expect("codegen typeddict");
-    assert_eq!(rep_td.package, "schema_types");
-    let td_py = std::fs::read_to_string(out_td.join("schema_types/types.py")).unwrap();
+    let out_td = dir.path().join("out_td/schema_types.py");
+    let rep_td = generate_python_file(&entry, &out_td, CodegenStyle::TypedDict).expect("codegen typeddict");
+    assert_eq!(rep_td.out_file, out_td);
+    let td_py = std::fs::read_to_string(&out_td).unwrap();
     assert!(td_py.contains("from typing import TypeAlias, TypedDict"));
     assert!(td_py.contains("class Clip(TypedDict):"));
     assert!(td_py.contains("    language: str | None"));
     assert!(td_py.contains("    meta: dict[str, float] | None"));
 
-    // Verify both generated packages actually import cleanly in Python
+    // Verify both generated modules actually import cleanly in Python
     let py_check = format!(
         "import sys; \
          sys.path.insert(0, {:?}); \
@@ -359,12 +400,12 @@ fn codegen_dataclass_and_typeddict_packages() {
          assert c.language is None and type(c).__name__ == 'Clip'; \
          sys.path.insert(0, {:?}); \
          import schema_types as td; \
-         assert 'Clip' in td.__all__ and 'TrainEvent' in td.__all__",
-        out_dc.display().to_string(),
-        out_td.display().to_string(),
+         assert hasattr(td, 'Clip') and hasattr(td, 'TrainEvent')",
+        out_dc.parent().unwrap().display().to_string(),
+        out_td.parent().unwrap().display().to_string(),
     );
     let status = std::process::Command::new("python3").args(["-c", &py_check]).status().expect("run python3");
-    assert!(status.success(), "generated Python packages failed to import");
+    assert!(status.success(), "generated Python modules failed to import");
 }
 
 #[test]
@@ -460,4 +501,595 @@ fn check_rejects_dict_and_undeclared_custom_types() {
         "type FetchedPage {\n  url: str\n  status: int\n}\nlet t $= {\n  id: str\n  page: FetchedPage\n  pages: list[FetchedPage]\n}\n",
     );
     assert!(ok.is_ok(), "declared custom type should pass, got {ok:?}");
+}
+
+#[test]
+fn strict_rejects_untyped_dict_and_missing_param_types() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("ops.py"),
+        r#"
+def bad_list_dict(rows: list[dict]) -> list[str]:
+    return [str(r) for r in rows]
+
+def bad_bare_dict(row: dict) -> str:
+    return str(row)
+
+def bad_missing_param(x) -> str:
+    return str(x)
+"#,
+    )
+    .unwrap();
+    let p = dir.path().join("bad.tlane");
+    std::fs::write(
+        &p,
+        r#"
+from python("./ops.py") import bad_list_dict, bad_bare_dict, bad_missing_param
+let t $= {
+  id: str
+  a $= bad_list_dict(t)
+  b $= bad_bare_dict(t)
+  c $= bad_missing_param(t.id)
+}
+"#,
+    )
+    .unwrap();
+    let diags = check(&load_project(&p).unwrap(), true).unwrap_err();
+    assert!(diags.iter().any(|d| d.message.contains("bad_list_dict") && d.message.contains("list[dict]")));
+    assert!(diags.iter().any(|d| d.message.contains("bad_bare_dict") && d.message.contains("'dict'")));
+    assert!(diags.iter().any(|d| d.message.contains("bad_missing_param") && d.message.contains("missing type annotation")));
+}
+
+#[test]
+fn strict_rejects_typeddict_total_false_and_untyped_record_fields_and_type_decl_dict_any() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("ops.py"),
+        r#"
+from typing import Any, TypedDict
+from dataclasses import dataclass
+
+class PartialRow(TypedDict, total=False):
+    id: str
+    note: str
+
+class BadTypedDict(TypedDict):
+    id: str
+    raw: dict
+    meta: Any
+    items: list[dict]
+
+@dataclass
+class BadDataclass:
+    id: str
+    payload: object
+"#,
+    )
+    .unwrap();
+    let p = dir.path().join("bad_rec.tlane");
+    std::fs::write(
+        &p,
+        r#"
+from python("./ops.py") import PartialRow, BadTypedDict, BadDataclass
+
+type BadTlane {
+  raw: dict
+  dyn_val: any
+  good_map: dict[str, int]
+}
+"#,
+    )
+    .unwrap();
+    let diags = check(&load_project(&p).unwrap(), true).unwrap_err();
+    assert!(
+        diags.iter().any(|d| d.message.contains("TypedDict 'PartialRow' uses total=False")),
+        "missing total=False error: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.message.contains("BadTypedDict") && d.message.contains("'raw'")),
+        "missing BadTypedDict.raw error: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.message.contains("BadTypedDict") && d.message.contains("'meta'")),
+        "missing BadTypedDict.meta error: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.message.contains("BadTypedDict") && d.message.contains("'items'")),
+        "missing BadTypedDict.items error: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.message.contains("BadDataclass") && d.message.contains("'payload'")),
+        "missing BadDataclass.payload error: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.message.contains("bare 'dict' is not allowed")),
+        "missing bare dict in type decl error: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.message.contains("untyped 'any' is not allowed")),
+        "missing any in type decl error: {diags:?}"
+    );
+}
+
+#[test]
+fn stale_generated_types_detects_typeddict_global_hash_and_manifest_codegen() {
+    let dir = tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    let schema = dir.path().join("schema.tlane");
+    std::fs::write(&schema, "type Item {\n  id: str\n  score: float\n}\n").unwrap();
+    let out = dir.path().join("gen/item_types.py");
+    generate_python_file(&schema, &out, CodegenStyle::TypedDict).unwrap();
+
+    std::fs::write(
+        dir.path().join("fg.toml"),
+        "[[codegen]]\nfile = \"schema.tlane\"\nout = \"gen/item_types.py\"\nstyle = \"typeddict\"\n",
+    )
+    .unwrap();
+    // Freshly generated -> check passes.
+    assert!(check(&load_project(&schema).unwrap(), true).is_ok());
+
+    // Mutate schema.tlane without regenerating -> check fails with stale generated type.
+    std::fs::write(&schema, "type Item {\n  id: str\n  score: float\n  label: str\n}\n").unwrap();
+    let diags = check(&load_project(&schema).unwrap(), true).unwrap_err();
+    assert!(
+        diags.iter().any(|d| d.message.contains("stale generated type 'Item'")),
+        "expected stale generated type error, got {diags:?}"
+    );
+}
+
+#[test]
+fn strict_multi_writer_schema_alignment() {
+    let dir = tempdir().unwrap();
+    let check_strict = |name: &str, src: &str| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, src).unwrap();
+        check(&load_project(&p).unwrap(), true)
+    };
+
+    // (a) Mismatched columns in `from [...a, ...b]` fails strict check.
+    let err = check_strict(
+        "mismatch.tlane",
+        r#"
+let a $= { id: str, text: str, score: float }
+let b $= { id: str, text: str, label: str }
+let merged $= [...a, ...b]
+"#,
+    )
+    .unwrap_err();
+    assert!(
+        err.iter().any(|d| d.message.contains("multi-writer table 'merged'") && d.message.contains("missing: score") && d.message.contains("extra: label")),
+        "expected mismatch error, got {err:?}"
+    );
+
+    // (a2) Incompatible column type on shared column fails strict check.
+    let err_ty = check_strict(
+        "mismatch_ty.tlane",
+        r#"
+let a $= { id: str, val: int }
+let b $= { id: str, val: str }
+let merged $= [...a, ...b]
+"#,
+    )
+    .unwrap_err();
+    assert!(
+        err_ty.iter().any(|d| d.message.contains("multi-writer table 'merged'") && d.message.contains("column 'val'")),
+        "expected type mismatch error, got {err_ty:?}"
+    );
+
+    // (b1) Aligned sources pass strict check.
+    assert!(
+        check_strict(
+            "aligned.tlane",
+            r#"
+let a $= { id: str, text: str, score: float }
+let b $= { id: str, text: str, score: float }
+let merged $= [...a, ...b]
+"#,
+        )
+        .is_ok()
+    );
+
+    // (b2) Explicit `type` with optional `T?` allows source omitting optional field, rejects missing required field.
+    assert!(
+        check_strict(
+            "explicit_opt.tlane",
+            r#"
+type Unified {
+  id: str
+  text: str
+  note: str?
+}
+let a $= { id: str, text: str, note: str }
+let b $= { id: str, text: str }
+let merged $= Unified {
+  from a
+  from b
+}
+"#,
+        )
+        .is_ok()
+    );
+    let err_req = check_strict(
+        "explicit_req.tlane",
+        r#"
+type Unified {
+  id: str
+  text: str
+  score: float
+}
+let a $= { id: str, text: str, score: float }
+let b $= { id: str, text: str }
+let merged $= Unified {
+  from a
+  from b
+}
+"#,
+    )
+    .unwrap_err();
+    assert!(
+        err_req.iter().any(|d| d.message.contains("multi-writer table 'merged'") && d.message.contains("missing required field 'score'")),
+        "expected missing required field error, got {err_req:?}"
+    );
+}
+
+#[test]
+fn op_hygiene_warnings_fire_on_bad_ops_and_stay_silent_on_clean_ops() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("bad_ops.py"),
+        r#"
+import functools
+import sys
+from dataclasses import dataclass
+from functools import cache, lru_cache
+from typing import TypedDict
+
+@dataclass(frozen=True)
+class BadDcResult:
+    value: float
+    status: str
+    error: str | None
+
+class BadTdResult(TypedDict):
+    text: str
+    status: str
+    error: str
+
+@cache
+def _load_model() -> object:
+    return object()
+
+def op_with_helper_cache(x: str) -> BadDcResult:
+    _ = _load_model()
+    return BadDcResult(value=float(len(x)), status="ok", error=None)
+
+@functools.lru_cache(maxsize=4)
+def op_with_direct_lru(x: str) -> str:
+    return x.upper()
+
+def _hack_path() -> None:
+    sys.path.insert(0, "/opt/vendor")
+
+def op_with_sys_path(x: str) -> str:
+    _hack_path()
+    return x
+
+def op_with_sys_modules(x: str) -> BadTdResult:
+    sys.modules["fake_mod"] = None
+    return {"text": x, "status": "ok", "error": ""}
+"#,
+    )
+    .unwrap();
+
+    let bad_tlane = dir.path().join("bad.tlane");
+    std::fs::write(
+        &bad_tlane,
+        r#"
+from python("./bad_ops.py") import op_with_helper_cache, op_with_direct_lru, op_with_sys_path, op_with_sys_modules, BadTdResult
+
+type BadDcResult {
+  text: str
+  status: str
+  error: str?
+}
+type BadTdResult {
+  text: str
+  status: str
+  error: str
+}
+
+let items $= {
+  id: str
+  text: str
+  a $= op_with_helper_cache(items.text)
+  b $= op_with_direct_lru(items.text)
+  c $= op_with_sys_path(items.text)
+  d $= op_with_sys_modules(items.text)
+}
+let typed_ref $= BadTdResult
+"#,
+    )
+    .unwrap();
+
+    let (rep, errs) = crate::check::check_partial(&load_project(&bad_tlane).unwrap(), true);
+    let err_msgs: Vec<&str> = errs.iter().map(|d| d.message.as_str()).collect();
+    assert!(
+        err_msgs.iter().any(|m| m.contains("type 'BadDcResult' embeds status/error/reason wrapper fields")),
+        "expected hard error for BadDcResult, got {err_msgs:?}"
+    );
+    assert!(
+        err_msgs.iter().any(|m| m.contains("type 'BadTdResult' embeds status/error/reason wrapper fields")),
+        "expected hard error for BadTdResult, got {err_msgs:?}"
+    );
+    let msgs: Vec<&str> = rep.warnings.iter().map(|w| w.message.as_str()).collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("op 'op_with_helper_cache' uses @cache/@lru_cache")),
+        "expected helper @cache warning, got {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("op 'op_with_direct_lru' uses @cache/@lru_cache")),
+        "expected direct @lru_cache warning, got {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("op 'op_with_sys_path' mutates sys.path/sys.modules")),
+        "expected helper sys.path warning, got {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("op 'op_with_sys_modules' mutates sys.path/sys.modules")),
+        "expected sys.modules warning, got {msgs:?}"
+    );
+    assert_eq!(
+        msgs.iter().filter(|m| m.contains("record 'BadDcResult' embeds status/error fields")).count(),
+        1,
+        "expected exactly one BadDcResult warning, got {msgs:?}"
+    );
+    assert_eq!(
+        msgs.iter().filter(|m| m.contains("record 'BadTdResult' embeds status/error fields")).count(),
+        1,
+        "expected exactly one BadTdResult warning, got {msgs:?}"
+    );
+
+    // Clean stateful op class + pure data records should emit none of these warnings.
+    std::fs::write(
+        dir.path().join("clean_ops.py"),
+        r#"
+from dataclasses import dataclass
+from functools import cached_property
+
+@dataclass(frozen=True)
+class CleanScore:
+    score: float
+    status: str
+
+class StatefulScorer:
+    def __init__(self, model_id: str = "org/model") -> None:
+        self.model_id = model_id
+
+    @cached_property
+    def tag(self) -> str:
+        return self.model_id
+
+    def __call__(self, text: str) -> CleanScore:
+        # Comments mentioning @cache or sys.path.insert must be ignored.
+        _note = "sys.modules['x'] @lru_cache"
+        return CleanScore(score=float(len(text) + len(_note)), status=self.tag)
+"#,
+    )
+    .unwrap();
+
+    let clean_tlane = dir.path().join("clean.tlane");
+    std::fs::write(
+        &clean_tlane,
+        r#"
+from python("./clean_ops.py") import StatefulScorer
+
+type CleanScore {
+  score: float
+  status: str
+}
+
+op scorer = StatefulScorer(model_id = "org/model")
+
+let items $= {
+  id: str
+  text: str
+  res $= scorer(items.text)
+}
+"#,
+    )
+    .unwrap();
+
+    let clean_rep = check(&load_project(&clean_tlane).unwrap(), true).expect("clean check");
+    let clean_msgs: Vec<&str> = clean_rep.warnings.iter().map(|w| w.message.as_str()).collect();
+    assert!(clean_msgs.is_empty(), "expected no warnings on clean ops, got {clean_msgs:?}");
+}
+
+#[test]
+fn strict_rejects_undeclared_python_op_types_and_ignores_sibling_types_py() {
+    let dir = tempdir().unwrap();
+    // Sibling types.py defines HandWritten — strict fg check must NOT auto-scrape it.
+    std::fs::write(
+        dir.path().join("types.py"),
+        "from dataclasses import dataclass\n\n@dataclass(frozen=True)\nclass HandWritten:\n    val: float\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("ops.py"),
+        "from types import HandWritten\n\ndef score(x: list[HandWritten]) -> list[HandWritten]:\n    return x\n",
+    )
+    .unwrap();
+    let bad = dir.path().join("bad.tlane");
+    std::fs::write(
+        &bad,
+        "from python(\"./ops.py\") import score\n\nlet t $= {\n  x: str\n  y $= score(t.x)\n}\n",
+    )
+    .unwrap();
+    let (_, diags) = crate::check::check_partial(&load_project(&bad).unwrap(), true);
+    assert!(
+        diags.iter().any(|d| d.message.contains("returns undeclared custom type 'HandWritten'")),
+        "expected undeclared return type error, got {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.message.contains("parameter 'x' uses undeclared custom type 'HandWritten'")),
+        "expected undeclared param type error, got {diags:?}"
+    );
+
+    let (_, diags_non_strict) = crate::check::check_partial(&load_project(&bad).unwrap(), false);
+    assert!(
+        diags_non_strict.iter().any(|d| d.message.contains("returns undeclared custom type 'HandWritten'")),
+        "even --no-strict must reject undeclared custom types, got {diags_non_strict:?}"
+    );
+
+    // Declaring `type HandWritten { ... }` with >=2 fields in .tlane makes it pass.
+    let good = dir.path().join("good.tlane");
+    std::fs::write(
+        &good,
+        "from python(\"./ops.py\") import score\n\ntype HandWritten {\n  val: float\n  tag: str\n}\n\nlet t $= {\n  x: HandWritten\n  y $= score(t.x)\n}\n",
+    )
+    .unwrap();
+    check(&load_project(&good).unwrap(), true).expect("declared .tlane type must pass strict check");
+
+    // 1-field wrapper type is rejected.
+    let one_field = dir.path().join("one_field.tlane");
+    std::fs::write(
+        &one_field,
+        "from python(\"./ops.py\") import score\n\ntype HandWritten {\n  val: float\n}\n\nlet t $= {\n  x: HandWritten\n  y $= score(t.x)\n}\n",
+    )
+    .unwrap();
+    let errs = check(&load_project(&one_field).unwrap(), true).unwrap_err();
+    assert!(
+        errs.iter().any(|d| d.message.contains("has only 1 field")),
+        "expected 1-field wrapper error, got {errs:?}"
+    );
+}
+
+#[test]
+fn type_nesting_depth_heavy_mix_and_disjoint_readers() {
+    let dir = tempdir().unwrap();
+
+    // 1. Depth 2 (Transcript -> list[Token]) is allowed; depth 3 (Outer -> Mid -> Leaf) is rejected.
+    let deep = dir.path().join("deep.tlane");
+    std::fs::write(
+        &deep,
+        r#"
+type Leaf {
+    x: int
+    y: int
+}
+type Mid {
+    a: str
+    leaf: Leaf
+}
+type Outer {
+    id: str
+    mid: Mid
+}
+"#,
+    )
+    .unwrap();
+    let errs = check(&load_project(&deep).unwrap(), true).unwrap_err();
+    assert!(
+        errs.iter().any(|d| d.message.contains("type 'Outer' has nesting depth 3 (max 2)")),
+        "expected depth-3 error, got {errs:?}"
+    );
+
+    let ok_d2 = dir.path().join("depth2.tlane");
+    std::fs::write(
+        &ok_d2,
+        r#"
+type Token {
+    word: str
+    start_s: float
+}
+type Transcript {
+    text: str
+    words: list[Token]
+}
+"#,
+    )
+    .unwrap();
+    let rep = check(&load_project(&ok_d2).unwrap(), true).expect("depth-2 must pass");
+    assert!(rep.warnings.is_empty(), "expected no warnings, got {:?}", rep.warnings);
+
+    // 2. Heavy payload mixed with >=4 other fields warns; small pair does not.
+    let heavy = dir.path().join("heavy.tlane");
+    std::fs::write(
+        &heavy,
+        r#"
+type SmallAudio {
+    audio: path
+    duration_s: float
+}
+type BloatedAudio {
+    audio: path
+    duration_s: float
+    sample_rate: int
+    speaker: str
+    dogs: int
+}
+"#,
+    )
+    .unwrap();
+    let rep = check(&load_project(&heavy).unwrap(), true).expect("heavy mix is a warning, not error");
+    assert!(
+        rep.warnings.iter().any(|w| w.message.contains("type 'BloatedAudio' mixes heavy payload")),
+        "expected heavy-mix warning, got {:?}",
+        rep.warnings
+    );
+    assert!(
+        !rep.warnings.iter().any(|w| w.message.contains("SmallAudio")),
+        "SmallAudio should not warn: {:?}",
+        rep.warnings
+    );
+
+    // 3. Disjoint field readers across downstream views warn; overlapping readers do not.
+    let disjoint = dir.path().join("disjoint.tlane");
+    std::fs::write(
+        &disjoint,
+        r#"
+type Everything {
+    audio: str
+    text: str
+    dogs: int
+}
+let rows $= {
+    id: str
+    bundle: Everything
+}
+let only_audio = sql`SELECT rec._id, rec.bundle.audio AS a FROM ${rows} rec`
+let only_dogs = sql`SELECT rec._id, rec.bundle.dogs AS d FROM ${rows} rec`
+"#,
+    )
+    .unwrap();
+    let rep = check(&load_project(&disjoint).unwrap(), true).expect("disjoint readers is a warning");
+    assert!(
+        rep.warnings.iter().any(|w| w.message.contains("column 'rows.bundle' (type 'Everything') has disjoint field readers")),
+        "expected disjoint-reader warning, got {:?}",
+        rep.warnings
+    );
+
+    let overlap = dir.path().join("overlap.tlane");
+    std::fs::write(
+        &overlap,
+        r#"
+type Metrics {
+    wer: float
+    cer: float
+    words: int
+}
+let rows $= {
+    id: str
+    m: Metrics
+}
+let v1 = sql`SELECT rec._id, rec.m.wer AS w, rec.m.cer AS c FROM ${rows} rec`
+let v2 = sql`SELECT rec._id, rec.m.wer AS w, rec.m.words AS n FROM ${rows} rec`
+"#,
+    )
+    .unwrap();
+    let rep = check(&load_project(&overlap).unwrap(), true).expect("overlapping readers must pass");
+    assert!(
+        !rep.warnings.iter().any(|w| w.message.contains("disjoint field readers")),
+        "overlapping readers should not warn: {:?}",
+        rep.warnings
+    );
 }

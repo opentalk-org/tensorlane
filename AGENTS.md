@@ -57,3 +57,11 @@ Layout: `crates/fg-*` (see docs/core-model.md §1.1), `crates/fg-testkit` (test 
 11. **Keep docs concise and present-tense.** One fact in one place; delete dead code, dead tests, and stale docs in the same change.
 12. **Reuse a library before writing a format or codec** (Arrow, `arrow-row` in memory only, Lance, `sqlx`, `serde`). Hand-write one only when no library meets the speed or layout need, and say why in the module doc.
 13. **Files are 150–400 lines: merge small modules by topic; one `src/tests/` folder per crate; no `mod.rs`.**
+14. **Verify invariants end-to-end; never rationalize loopholes.** A passing `fg check` or test suite does not prove a rule is enforced — check the actual checker/runtime path for bypasses (e.g., auto-scraping hand-written Python types, legacy fallbacks) before claiming an invariant holds or explaining away existing code as intended.
+15. **Sweep every surface on language/CLI changes.** Any syntax, option, or CLI change must update `fg-lane` (parser/checker/LSP), `fg-embed`/`fg-node`, `fg` CLI, `editors/vscode-tlane` (grammar/snippets/hover docs/commands), and `skills/fieldgraph/` in the same change.
+16. **End every implementation response with a numbered cited verification list and a numbered assumptions list.** For each implemented item, write one numbered line citing the user's request/agreement and confirming you checked and verified it was implemented (`1. "<user prompt/agreement>" - I checked and verified it was implemented: ...`), followed at the end by:
+    ```text
+    I guessed and assumed:
+    1. <assumption 1 (single line)>
+    2. <assumption 2 (single line)>
+    ```

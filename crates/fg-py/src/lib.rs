@@ -200,6 +200,16 @@ fn value_keys<'py>(py: Python<'py>, batch: PyArrowType<RecordBatch>) -> PyResult
     Ok(keys.iter().map(|k| PyBytes::new(py, &k.0)).collect())
 }
 
+/// The seed for the next chain link after checkpoint `state` (docs/contracts.md §6).
+#[pyfunction]
+fn link_seed(call_key: &str, state: &[u8]) -> PyResult<u64> {
+    let call: fg_model::ids::Key = call_key.parse().py()?;
+    let state_hash = blake3::hash(state);
+    let parts = [&call.0[..], &state_hash.as_bytes()[..fg_model::ids::WIDTH]];
+    let key = fg_model::ids::Key::derive(fg_model::ids::Domain::Link, &parts);
+    Ok(fg_logic::keys::seed(&key))
+}
+
 /// The worker's link: dials `FG_WORKER_LINK`.
 #[pyfunction]
 fn worker_link(py: Python<'_>) -> PyResult<WorkerLink> {
@@ -244,6 +254,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(copied_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(requests, m)?)?;
     m.add_function(wrap_pyfunction!(value_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(link_seed, m)?)?;
     m.add_function(wrap_pyfunction!(worker_link, m)?)?;
     m.add_function(wrap_pyfunction!(close_all, m)?)?;
     m.py().import("atexit")?.call_method1("register", (m.getattr("close_all")?,))?;

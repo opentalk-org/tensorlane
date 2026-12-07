@@ -367,6 +367,63 @@ async fn a_later_stage_keys_from_stored_value_keys_and_reads_values_only_to_call
     assert!(cell.shared().columns.iter().all(|c| c.hits.read.lock().unwrap().is_empty()), "nothing read");
 }
 
+#[tokio::test]
+async fn gpu_stage_parks_slot_between_sequential_columns() {
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    let argv = vec![
+        exe,
+        "--exact".into(),
+        "procs::tests::spawn_sets_session_deathsig_and_oom_score".into(),
+        "--test-threads=1".into(),
+    ];
+    let procs = Arc::new(
+        crate::procs::Procs::new(
+            vec![crate::procs::Launcher { lang: "t".into(), argv }],
+            std::time::Duration::ZERO,
+        )
+        .unwrap(),
+    );
+    let gpu_launch = crate::env::Launch { gpu: true, ..Default::default() };
+    let w_gpu = procs.take_in("t", &gpu_launch).await.unwrap();
+    let w_cpu = procs.take_in("t", &crate::env::Launch::default()).await.unwrap();
+    let gpu_pid = w_gpu.pid();
+    let cpu_pid = w_cpu.pid();
+
+    let (mut y, input) = rows(&[(5, 0, 1)]);
+    y.op.exec.profile = Some("gpu".into());
+    // Cover both stages so compute() exercises the post-stage park path without invoking the echo helper.
+    let mut z = Stage::new("z", OpSpec::new("g", Key([8; 16]), "t", "g"), vec!["x".into()]);
+    for st in [&mut y, &mut z] {
+        st.coverage.push(Coverage {
+            table_id: TableId(1),
+            fragment: FileId(5),
+            column_name: st.column.clone(),
+            op_key: st.op.op_key,
+            files_read: "f5".into(),
+            sample: None,
+            recipe: st.recipe(),
+        });
+    }
+    let slots_gpu = crate::slots::Slots::start(vec![w_gpu], Box::new(|| unreachable!())).pooled(procs.clone());
+    let slots_cpu = crate::slots::Slots::start(vec![w_cpu], Box::new(|| unreachable!())).pooled(procs.clone());
+    let s = store();
+    let cell = Cell::new(
+        TableId(1),
+        vec![Column::new(y, s.clone(), slots_gpu), Column::new(z, s, slots_cpu)],
+        &Default::default(),
+    );
+    cell.shared().compute(input, None).await.unwrap();
+    // GPU slot was parked into `procs` so `reap()` evicts it; CPU slot stayed attached.
+    procs.reap().await;
+    let remaining: Vec<u32> = procs.tags().into_iter().map(|t| t.pid).collect();
+    assert!(!remaining.contains(&gpu_pid), "idle GPU worker must be parked and evicted by reap()");
+    assert!(remaining.contains(&cpu_pid), "CPU worker in 2-column lease stays attached");
+    for c in &cell.shared().columns {
+        c.slots.give_back().await;
+    }
+    procs.reap().await;
+}
+
 fn store_of(cell: &Cell) -> fg_store::objstore::Store {
     cell.shared().columns[0].store.clone()
 }

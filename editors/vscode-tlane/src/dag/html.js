@@ -78,7 +78,7 @@ ${css}
   </div>
 
   <div class="legend-strip" id="legendStrip" title="Storage persistence tiers">
-    <span class="legend-pill legend-saved-cache">● SAVED+CACHE <b>*=</b></span>
+    <span class="legend-pill legend-saved-cache">● SAVED+CACHE <b>$~=</b></span>
     <span class="legend-pill legend-saved">● SAVED <b>$=</b></span>
     <span class="legend-pill legend-cached">◐ CACHED <b>~=</b></span>
     <span class="legend-pill legend-ephemeral">○ EPHEMERAL <b>=</b></span>

@@ -205,6 +205,13 @@ function parsePlanJson(stdout) {
   return { report: parsed, byNode };
 }
 
+/** @type {(() => any) | null} */
+let lspClientGetter = null;
+
+function setPlanLspClient(getter) {
+  lspClientGetter = typeof getter === "function" ? getter : null;
+}
+
 function runFgPlan(doc, onDone) {
   if (!doc || doc.languageId !== LANGUAGE_ID || doc.uri.scheme !== "file") {
     if (onDone) onDone(null);
@@ -225,6 +232,66 @@ function runFgPlan(doc, onDone) {
   if (statusBarItem && vscode.window.activeTextEditor && vscode.window.activeTextEditor.document === doc) {
     statusBarItem.text = "$(sync~spin) Fieldgraph: planning…";
     statusBarItem.show();
+  }
+
+  const finishPlan = (state) => {
+    planCache.set(filePath, state);
+    if (planFile && planFile !== filePath) {
+      planCache.set(planFile, state);
+    }
+    for (const editor of vscode.window.visibleTextEditors) {
+      const edPath = editor.document.uri.fsPath;
+      if (edPath === filePath || (planFile && edPath === planFile)) {
+        applyPlanDecorationsToEditor(editor);
+      }
+    }
+    updateStatusBarForActiveEditor();
+    codeLensEmitter.fire();
+    if (sidebarHandle && typeof sidebarHandle.refreshTables === "function") {
+      sidebarHandle.refreshTables();
+    }
+    const diffPanel = planDiffPanels.get(filePath);
+    if (diffPanel) {
+      diffPanel.webview.html = buildPlanDiffWebviewHtml(filePath, state);
+    }
+    if (planFile && planFile !== filePath) {
+      const trunPanel = planDiffPanels.get(planFile);
+      if (trunPanel) {
+        trunPanel.webview.html = buildPlanDiffWebviewHtml(planFile, state);
+      }
+    }
+    if (onDone) onDone(state);
+  };
+
+  const lsp = lspClientGetter ? lspClientGetter() : null;
+  if (lsp && lsp.isReady() && !loc.args.includes("--cluster")) {
+    lsp
+      .request("fg/plan", {
+        filePath: planFile,
+        store: loc.store || undefined,
+        project: loc.project || undefined,
+      })
+      .then((report) => {
+        if (report && Array.isArray(report.entries)) {
+          const byNode = new Map();
+          for (const e of report.entries) {
+            if (e && typeof e.node === "string") byNode.set(e.node, e);
+          }
+          finishPlan({ report, byNode, noStore: false, error: null });
+          return;
+        }
+        finishPlan({ report: null, byNode: new Map(), noStore: false, error: "Empty plan output" });
+      })
+      .catch((err) => {
+        const msg = String((err && err.message) || err || "fg plan failed");
+        finishPlan({
+          report: null,
+          byNode: new Map(),
+          noStore: /no store|project|not found|connect|store/i.test(msg),
+          error: msg.split("\n")[0],
+        });
+      });
+    return;
   }
 
   cp.execFile(fgBin, args, { cwd, timeout: 20000 }, (err, stdout, stderr) => {
@@ -252,36 +319,7 @@ function runFgPlan(doc, onDone) {
       };
     }
 
-    planCache.set(filePath, state);
-    if (planFile && planFile !== filePath) {
-      planCache.set(planFile, state);
-    }
-
-    for (const editor of vscode.window.visibleTextEditors) {
-      const edPath = editor.document.uri.fsPath;
-      if (edPath === filePath || (planFile && edPath === planFile)) {
-        applyPlanDecorationsToEditor(editor);
-      }
-    }
-    updateStatusBarForActiveEditor();
-    codeLensEmitter.fire();
-
-    if (sidebarHandle && typeof sidebarHandle.refreshTables === "function") {
-      sidebarHandle.refreshTables();
-    }
-
-    const diffPanel = planDiffPanels.get(filePath);
-    if (diffPanel) {
-      diffPanel.webview.html = buildPlanDiffWebviewHtml(filePath, state);
-    }
-    if (planFile && planFile !== filePath) {
-      const trunPanel = planDiffPanels.get(planFile);
-      if (trunPanel) {
-        trunPanel.webview.html = buildPlanDiffWebviewHtml(planFile, state);
-      }
-    }
-
-    if (onDone) onDone(state);
+    finishPlan(state);
   });
 }
 
@@ -366,6 +404,7 @@ module.exports = {
   createPlanDecorations,
   initPlanUi,
   setSidebarHandle,
+  setPlanLspClient,
   summarizeTablePlan,
   applyPlanDecorationsToEditor,
   updateStatusBarForActiveEditor,

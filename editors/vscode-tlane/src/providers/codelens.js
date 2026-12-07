@@ -44,7 +44,7 @@ class TlaneCodeLensProvider {
         item.kind === "table" || item.kind === "view"
           ? resolveGlobalTableName(doc.uri, parsed, item.name)
           : item.name;
-      if (item.kind === "table" && (item.tier === "$=" || item.tier === "*=")) {
+      if (item.kind === "table" && (item.tier === "$=" || item.tier === "$~=")) {
         const range = new vscode.Range(item.fullRange.start.line, 0, item.fullRange.start.line, 0);
         const colNames = (item.columns || []).map((c) => c.name);
 

@@ -10,51 +10,83 @@ use serde::Serialize;
 
 #[derive(Subcommand, Clone, PartialEq, Debug)]
 pub(crate) enum Cmd {
-    /// Wait for a job
-    Wait {
+    /// Run a SQL query against tables and fg.* system tables
+    Sql {
+        /// SQL query string
+        query: String,
+    },
+    /// Show a .tlane/.trun project's sync status or a job's state
+    Status {
+        /// Job ID or path to .tlane/.trun file
         job: String,
+    },
+    /// Manage tables and rows (append, upsert, delete, mv, trace)
+    #[command(subcommand)]
+    Table(Table),
+    /// Manage and inspect jobs (wait, cancel, retry, tag, errors, graph)
+    #[command(subcommand)]
+    Job(Job),
+    /// Manage coordinator, nodes, and cluster health
+    #[command(subcommand)]
+    Cluster(Cluster),
+    /// Manage worker pools and manual workers
+    #[command(subcommand)]
+    Worker(Worker),
+    /// Configure storage backends and garbage collection
+    #[command(subcommand)]
+    Store(Store),
+    /// Manage encrypted secrets (set, rm)
+    #[command(subcommand)]
+    Secret(Secret),
+    /// Manage auth tokens (create, revoke)
+    #[command(subcommand)]
+    Token(Token),
+    /// Manage projects and table sharing
+    #[command(subcommand)]
+    Project(Project),
+}
+
+#[derive(Subcommand, Clone, PartialEq, Debug)]
+pub(crate) enum Table {
+    /// Rename a table in the catalog (instant metadata-only move)
+    #[command(visible_alias = "rename")]
+    Mv {
+        /// Existing table name
+        old: String,
+        /// New table name
+        new: String,
+    },
+}
+
+#[derive(Subcommand, Clone, PartialEq, Debug)]
+pub(crate) enum Job {
+    /// Wait for a job to finish
+    Wait {
+        /// Job ID
+        job: String,
+        /// Timeout in seconds
         #[arg(long)]
         timeout: Option<f64>,
     },
-    /// Run SQL
-    Sql { query: String },
-    /// Show a job's state
-    Status { job: String },
-    /// Cancel a job
-    Cancel { job: String },
-    #[command(subcommand)]
-    Token(Token),
-    #[command(subcommand)]
-    Secret(Secret),
-    #[command(subcommand)]
-    Store(Store),
-    #[command(subcommand)]
-    Project(Project),
-    #[command(subcommand)]
-    Worker(Worker),
-    /// Update the cluster
-    Update { version: String },
-    /// Collect garbage
-    Gc { target: Option<String> },
-    /// Rename a table in the catalog (instant metadata-only move)
-    #[command(visible_alias = "rename")]
-    Mv { old: String, new: String },
-    /// Retry a job's failures
-    Retry {
+    /// Cancel a running job
+    Cancel {
+        /// Job ID
         job: String,
+    },
+    /// Retry a job's failed rows
+    Retry {
+        /// Job ID to retry
+        job: String,
+        /// Retry only rows that errored
         #[arg(long)]
         only_errors: bool,
+        /// Override worker count
         #[arg(long)]
         workers: Option<u32>,
+        /// SQL filter predicate on rows to retry
         #[arg(long)]
         filter: Option<String>,
     },
-    /// Check the cluster
-    Doctor,
-    #[command(subcommand)]
-    Cache(Cache),
-    #[command(subcommand)]
-    Cluster(Cluster),
 }
 
 #[derive(Subcommand, Clone, PartialEq, Debug)]
@@ -117,6 +149,14 @@ pub(crate) enum Store {
         #[arg(long)]
         org: Option<String>,
     },
+    /// Collect unreferenced blobs and old versions (or node per-cell cache with --cache)
+    Gc {
+        /// Optional target table or scope
+        target: Option<String>,
+        /// Collect node per-cell caches instead of store garbage
+        #[arg(long)]
+        cache: bool,
+    },
 }
 
 #[derive(Subcommand, Clone, PartialEq, Debug)]
@@ -134,17 +174,15 @@ pub(crate) enum Worker {
 }
 
 #[derive(Subcommand, Clone, PartialEq, Debug)]
-pub(crate) enum Cache {
-    /// Collect a node's cache
-    Gc,
-}
-
-#[derive(Subcommand, Clone, PartialEq, Debug)]
 pub(crate) enum Cluster {
-    /// Remove a node
+    /// Remove a node from the cluster
     Rm { node: String },
-    /// Print a join token
+    /// Print a cluster join token
     Token,
+    /// Check cluster health
+    Doctor,
+    /// Update the cluster to a new version
+    Update { version: String },
 }
 
 impl Cmd {
@@ -152,12 +190,16 @@ impl Cmd {
     pub(crate) fn rpc(self) -> Result<Rpc> {
         let id = |job: String| job.parse::<JobId>();
         Ok(match self {
-            Cmd::Wait { job, timeout } => {
-                Rpc::Wait { job: id(job)?, timeout_ms: timeout.map(|t| (t * 1e3) as u64) }
-            }
             Cmd::Sql { query } => Rpc::Sql { query, params: "null".into(), ir: None },
             Cmd::Status { job } => Rpc::Status { job: id(job)? },
-            Cmd::Cancel { job } => Rpc::Cancel { job: id(job)? },
+            Cmd::Table(Table::Mv { old, new }) => Rpc::Rename { old, new },
+            Cmd::Job(Job::Wait { job, timeout }) => {
+                Rpc::Wait { job: id(job)?, timeout_ms: timeout.map(|t| (t * 1e3) as u64) }
+            }
+            Cmd::Job(Job::Cancel { job }) => Rpc::Cancel { job: id(job)? },
+            Cmd::Job(Job::Retry { job, only_errors, workers, filter }) => {
+                Rpc::Retry { job: id(job)?, only_errors, workers, filter }
+            }
             Cmd::Token(Token::Create { org, node, owner, hosts, policy }) => {
                 let kind = match (node, owner) {
                     (true, _) => TokenKind::Node,
@@ -185,17 +227,14 @@ impl Cmd {
             }
             Cmd::Store(Store::Ls { org }) => Rpc::StoreLs { org },
             Cmd::Store(Store::Unset { target, org }) => Rpc::StoreUnset { target, org },
+            Cmd::Store(Store::Gc { target, cache }) => {
+                if cache { Rpc::CacheGc } else { Rpc::Gc { target } }
+            }
             Cmd::Project(Project::Rm { name }) => Rpc::ProjectRm { project: name },
             Cmd::Worker(Worker::Stop { name }) => Rpc::WorkerStop { name },
             Cmd::Worker(Worker::Scale { name, count }) => Rpc::WorkerScale { name, count },
-            Cmd::Update { version } => Rpc::Upgrade { version },
-            Cmd::Gc { target } => Rpc::Gc { target },
-            Cmd::Mv { old, new } => Rpc::Rename { old, new },
-            Cmd::Retry { job, only_errors, workers, filter } => {
-                Rpc::Retry { job: id(job)?, only_errors, workers, filter }
-            }
-            Cmd::Doctor => Rpc::Doctor,
-            Cmd::Cache(Cache::Gc) => Rpc::CacheGc,
+            Cmd::Cluster(Cluster::Update { version }) => Rpc::Upgrade { version },
+            Cmd::Cluster(Cluster::Doctor) => Rpc::Doctor,
             Cmd::Cluster(Cluster::Rm { node }) => Rpc::ClusterRm { node },
             Cmd::Cluster(Cluster::Token) => Rpc::ClusterToken,
         })
@@ -211,7 +250,12 @@ impl Cmd {
 
     /// Whether it acts on the cluster rather than one project.
     pub(crate) fn cluster_wide(&self) -> bool {
-        matches!(self, Cmd::Token(_) | Cmd::Store(_) | Cmd::Doctor)
+        matches!(
+            self,
+            Cmd::Token(_)
+                | Cmd::Store(Store::Set { .. } | Store::Ls { .. } | Store::Unset { .. })
+                | Cmd::Cluster(Cluster::Doctor)
+        )
     }
 }
 

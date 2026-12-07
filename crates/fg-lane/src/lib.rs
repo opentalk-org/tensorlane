@@ -5,16 +5,22 @@ pub mod check;
 pub mod codegen;
 mod dag;
 mod deploy;
+pub mod fmt;
+pub mod graph;
 pub mod lexer;
 pub mod lower;
 pub mod lsp;
 mod lsp_features;
+pub mod manifest;
 pub mod names;
 mod parse_expr;
 pub mod parser;
 mod plan;
 pub mod pyast;
+pub mod pyast_deps;
+mod pyast_parse;
 pub mod resolve;
+mod sql_types;
 pub mod status;
 pub mod tvar;
 pub mod types;
@@ -24,17 +30,18 @@ pub use ast::{
     TableBlock, Tier, TypeBody, TypeDecl, TypeExpr,
 };
 pub use check::{CheckReport, Diag, OpInfo, TableSchema, check};
-pub use codegen::{CodegenError, CodegenReport, CodegenStyle, default_package_name, generate_python_package};
+pub use codegen::{CodegenError, CodegenReport, CodegenStyle, generate_python_file};
 pub use lexer::{LexError, Token, TokenKind, lex};
 pub use lower::{
     Lowered, PlanEntry, PlanReport, PlanStatus, RunSpec, TableInit, lower, lower_with_project,
     lower_with_vars, plan_diff,
 };
+pub use manifest::{CodegenTarget, FgManifest, ProfileConfig};
 pub use names::{BindingOrigin, ResolvedTarget, qualify_table, resolve_project, resolve_target};
 pub use parser::{ParseError, parse};
 pub use pyast::{
     PyAstError, PyClass, PyField, PyFunc, PyModule, PyParam, PyRecordKind, PySymbol, inspect_file, op_key,
-    parse_python, resolve_py_source,
+    op_key_for_path, parse_python, resolve_py_source,
 };
 pub use resolve::{Error, Resolved, load_project, resolve_file};
 pub use status::{
@@ -59,3 +66,11 @@ mod status_tests;
 #[cfg(test)]
 #[path = "tests/names.rs"]
 mod names_tests;
+
+#[cfg(test)]
+#[path = "tests/pyast_deps.rs"]
+mod pyast_deps_tests;
+
+#[cfg(test)]
+#[path = "tests/manifest.rs"]
+mod manifest_tests;

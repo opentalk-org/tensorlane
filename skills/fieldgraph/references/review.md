@@ -1,33 +1,52 @@
 # Let people correct outputs
 
-Annotators fix wrong transcripts. Their corrections go in an editable table keyed by the
-clip's `_id`, and a view puts a correction before the op's output. Downstream ops read the
-view, so the next run uses the fixes, and every version stays readable: the run's
-`fg.jobs.inputs` say which corrections it trained on.
+Annotators fix wrong transcripts. Their corrections live in a typed seed/editable table
+keyed by the clip's `_id`, and a SQL view puts each human correction ahead of the model's
+output. Downstream ops read the view, so the next run uses the fixes while every previous
+version stays readable and recorded in `fg.jobs.inputs`.
 
-```python
-import fieldgraph as fg
+## 1. Typed corrections table + SQL overlay (`review.tlane`)
 
-p = fg.project("<name>", store="<store>")
-fixes = p.table("fixes", doc="Transcripts a person corrected; _id is the clip's.")
-fixes.append([{"id": "main", "text": "nine words", "by": "annotator-1"}])
-fixes.update("main", text="two words")
-final = p.view(
-    "final_text",
-    "SELECT c._id, coalesce(f.text, c.text) AS text FROM clips c LEFT JOIN fixes f ON c._id = f._id",
-    doc="Each clip's text, a person's correction first.",
-)
-job = p.run(final).wait()
-print(job.status)
+```tlane
+import ./transcribe.tlane
+
+type Fix {
+    _id: str,
+    text: str,
+    by: str,
+}
+
+let final_text $= sql`
+    SELECT
+        c._id,
+        coalesce(f.text, c.text) AS text
+    FROM ${clips} c
+    LEFT JOIN ${fixes} f ON c._id = f._id
+`
+
+let needs_review $= sql`
+    SELECT _id, text, confidence
+    FROM ${clips}
+    WHERE confidence < 0.5
+`
 ```
 
-- `append`, `update` and `delete` work on tables `p.table` made from rows or `None`.
-- While people correct, `p.run(final, follow=True)` keeps `final_text` up to date: each
-  fix commits a new version of the view, and nodes reading it in the same job get only
-  the rows that changed. `job.cancel()` stops it.
-- A review UI writes to `fixes` with the same calls. Fieldgraph has no annotation UI.
-- Which clips need review is a view too, e.g. `WHERE confidence < 0.5`.
-- Read what a job saw:
+Seed or update corrections via a `.tvar` file (e.g., `fixes = from_jsonl("./annotations/fixes.jsonl")`)
+or an external Parquet/table updated by your review UI, then run:
+
+```sh
+fg check pipeline.trun
+fg run pipeline.trun::final_text
+```
+
+## Notes
+
+- Because downstream ops read `final_text.text` instead of `clips.text`, editing a row in
+  `fixes` invalidates and recomputes **only** the downstream cells for that `_id`.
+- Which clips need human review is an ordinary SQL view (`needs_review` above).
+- Fieldgraph does not bundle an annotation UI — any review tool writes rows keyed by `_id`
+  into the `fixes` source.
+- Read the exact text a historical job saw:
 
 ```sql
 SELECT _id, text FROM final_text FOR VERSION AS OF '<job>' LIMIT 20

@@ -21,8 +21,8 @@ let hf_token = secret("HF_TOKEN")
 let seed_queries $= SeedQuery
 let gold_eval    $= GoldEval
 
-// Stored + local worker NVMe disk_cache (`*=`) for scraped raw audio.
-let raw_sources *= {
+// Stored + local worker NVMe disk_cache (`$~=`) for scraped raw audio.
+let raw_sources $~= {
   from scrape_audio(
     seed_queries.query,
     max_clips = seed_queries.max_clips,
@@ -30,10 +30,10 @@ let raw_sources *= {
   )
 }
 
-// Reusable `fn` graph macro: VAD segmentation + all 4 persistence tiers (`*=`, `$=`, `~=`, `=`).
-// = (no store), *= (store + local NVMe cache), $= (store), ~= (cache only, no persistent table).
+// Reusable `fn` graph macro: VAD segmentation + all 4 persistence tiers (`$~=`, `$=`, `~=`, `=`).
+// = (no store), $~= (store + local NVMe cache), $= (store), ~= (cache only, no persistent table).
 fn audio_qc_stage(src, min_duration) {
-  let clips *= {
+  let clips $~= {
     from vad_segment(src.audio, src.speaker_id, min_duration_s = min_duration)
 
     snr_db            $= compute_snr(clips.audio)

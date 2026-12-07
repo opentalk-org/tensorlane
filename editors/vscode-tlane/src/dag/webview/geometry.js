@@ -36,8 +36,8 @@ function primaryOutputMeta(n) {
   if (n.kind === "op") return { label: n.targetColumn || "out", color: KIND_HEADERS.op.accent, typeStr: "op" };
   if (n.isStreamSplit) return { label: "stream", color: TYPE_COLORS.table, typeStr: "stream" };
   if (n.kind === "actor") return { label: "actor", color: KIND_HEADERS.actor.accent, typeStr: "actor" };
-  if (n.kind === "view") return { label: "view", color: KIND_HEADERS.view.accent, typeStr: "view" };
-  if (isTableKind(n)) return { label: "table", color: TYPE_COLORS.table, typeStr: "table" };
+  if (n.kind === "view") return { label: "", color: KIND_HEADERS.view.accent, typeStr: "rows" };
+  if (isTableKind(n)) return { label: "", color: TYPE_COLORS.table, typeStr: "rows" };
   return { label: "value", color: KIND_HEADERS.value.accent, typeStr: "value" };
 }
 
@@ -111,9 +111,27 @@ function computeTableNodeGeometry(n, inEdges, outEdges, isCollapsed) {
     }
   }
 
-  const topRows = Math.max(tableInEdges.length, hasPrimaryOut ? 1 : 0);
-  const totalRows = Math.max(1, topRows + visibleCols.length);
   const primaryOut = primaryOutputMeta(n);
+  const tableInputs =
+    tableInEdges.length === 0
+      ? []
+      : tableInEdges.length === 1
+      ? [{ ...buildInputPortInfo(tableInEdges[0], 0), key: "__rows__" }]
+      : [
+          {
+            key: "__rows__",
+            edge: null,
+            from: null,
+            label: "from (" + tableInEdges.length + " sources)",
+            color: TYPE_COLORS.table,
+            isBackEdge: false,
+            idx: 0,
+            x: 0,
+            y: 0,
+          },
+        ];
+  const topRows = Math.max(tableInputs.length, hasPrimaryOut && primaryOut.label ? 1 : 0);
+  const totalRows = Math.max(1, topRows + visibleCols.length);
 
   n.w = TABLE_NODE_W;
   n._hasMore = hasMore;
@@ -121,7 +139,6 @@ function computeTableNodeGeometry(n, inEdges, outEdges, isCollapsed) {
   n._expandedCols = expandAll;
   n._topRows = topRows;
 
-  const tableInputs = tableInEdges.map((e, idx) => buildInputPortInfo(e, idx));
   const primaryOutput = hasPrimaryOut
     ? { key: "__primary__", label: primaryOut.label, color: primaryOut.color, isPrimary: true, x: 0, y: 0 }
     : null;
@@ -142,7 +159,7 @@ function computeTableNodeGeometry(n, inEdges, outEdges, isCollapsed) {
       primaryOutput.y = midY;
     }
     for (const c of visibleCols) {
-      const hasL = Boolean(c.isComputed || colInSet.has(c.name));
+      const hasL = colInSet.has(c.name);
       const hasR = usedOutCols.has(c.name);
       if (hasL) {
         allInputs.push({ key: "inCol:" + c.name, edge: null, label: c.name, color: KIND_HEADERS.op.accent, x: n.x, y: midY });
@@ -164,21 +181,26 @@ function computeTableNodeGeometry(n, inEdges, outEdges, isCollapsed) {
     }
     if (primaryOutput) {
       primaryOutput.x = n.x + n.w;
-      primaryOutput.y = bodyStartY + 0.5 * rowH;
+      primaryOutput.y = primaryOutput.label ? bodyStartY + 0.5 * rowH : n.y + hdrH / 2;
     }
 
     visibleCols.forEach((c, idx) => {
       const colY = bodyStartY + (topRows + idx + 0.5) * rowH;
-      const hasL = Boolean(c.isComputed || colInSet.has(c.name));
+      const hasL = colInSet.has(c.name);
       const hasR = usedOutCols.has(c.name);
       const rColor = c.typeStr
         ? socketColorForType(c.typeStr)
         : n.kind === "view"
         ? KIND_HEADERS.view.accent
         : KIND_HEADERS.table.accent;
+      const opClean = c.opName
+        ? String(c.opName).replace(/^(?:\$~=|\$=|~=\s*|=\s*)\s*/, "").replace(/\(.*\)$/, "").trim()
+        : null;
+      const opShort = opClean ? opClean.split(".").pop() : null;
       colRows.push({
         name: c.name,
         typeStr: shortTypeLabel(c.typeStr),
+        opName: opShort ? shortTypeLabel(opShort) : null,
         isComputed: Boolean(c.isComputed),
         tier: c.tier || null,
         hasLeftSocket: hasL,

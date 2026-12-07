@@ -172,13 +172,18 @@ fn arg(name: &str, p: &Param, batch: &RecordBatch, rows: &[usize]) -> Result<(Fi
             meta.insert(TEMPLATE.to_owned(), kind.to_owned());
             f.with_metadata(meta)
         };
+        let all_const = named.iter().all(|(f, _)| f.metadata().contains_key(CONSTANT));
         let (fields, arrays): (Vec<Field>, Vec<ArrayRef>) =
             named.into_iter().map(|(f, a)| (mark(f), a)).unzip();
         let array: ArrayRef = match fields.is_empty() {
             true => Arc::new(StructArray::new_empty_fields(rows.len(), None)),
             false => Arc::new(StructArray::try_new(Fields::from(fields), arrays, None)?),
         };
-        Ok(field(Meta::new(), array))
+        let mut outer = Meta::new();
+        if all_const {
+            outer.insert(CONSTANT.to_owned(), "1".to_owned());
+        }
+        Ok(field(outer, array))
     };
     match p {
         Param::Column { column, fields } => {

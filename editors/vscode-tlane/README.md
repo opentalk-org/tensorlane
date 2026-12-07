@@ -6,7 +6,7 @@ Language support for Fieldgraph `.tlane` declarative dataflow files.
 
 - **Syntax highlighting** for all `.tlane` constructs:
   - Keywords (`project`, `from`, `import`, `as`, `let`, `fn`, `return`, `loop`, `actor`, `sql`, `stream`, `tune`, `storage`, `worker`, `run`)
-  - Distinct scopes for storage assignment sigils (`*=`, `$=`, `~=`, `=`)
+  - Distinct scopes for storage assignment sigils (`$~=`, `$=`, `~=`, `=`)
   - Embedded SQL inside `` sql`...` `` and `` sql(param = val)`...` `` with `${...}` interpolations, `@"tag"` version pins, and `:param` placeholders
   - `from[key = ...]` options, `split[Type]` selectors, type annotations (`: str`, `blob?`, `list[str]`), duration literals (`50ms`, `30s`, `10m`, `2h`), and size literals (`512MB`, `24GB`, `1TB`)
   - Built-ins (`python`, `remote`, `secret`, `env`, `param`, `Batch`, `none`, `true`, `false`), comments, strings, member access (`table.col`), and function calls
