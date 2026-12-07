@@ -13,5 +13,6 @@ pub mod loops;
 pub mod order;
 pub mod refuse;
 pub mod shape;
+pub mod value_edge;
 pub mod view;
 pub mod voids;

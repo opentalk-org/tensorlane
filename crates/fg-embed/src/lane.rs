@@ -76,7 +76,12 @@ pub fn lower_file_with_vars(
 }
 
 /// Load, check, and lower a `.lane` project file with `.tvar` files and an optional project override.
-pub fn lower_file_with_project(path: &Path, strict: bool, var_files: &[PathBuf], project: Option<&str>) -> Result<(CheckReport, Lowered)> {
+pub fn lower_file_with_project(
+    path: &Path,
+    strict: bool,
+    var_files: &[PathBuf],
+    project: Option<&str>,
+) -> Result<(CheckReport, Lowered)> {
     let mut resolved = fg_lane::load_project(path).map_err(|e| Error::Invalid(e.to_string()))?;
     let extra = load_tvar_files(var_files)?;
     resolved.vars.merge(extra.clone());
@@ -125,8 +130,9 @@ pub async fn plan_lowered(
             }
         }
     };
-    if let Ok(calls) =
-        client.sql("SELECT op, op_key FROM fg.calls WHERE status IN ('succeeded', 'cached') ORDER BY finished").await
+    if let Ok(calls) = client
+        .sql("SELECT op, op_key FROM fg.calls WHERE status IN ('succeeded', 'cached') ORDER BY finished")
+        .await
     {
         collect_ops(&calls, &mut stored_ops);
     }
@@ -332,12 +338,7 @@ async fn run_lowered_in(
             && !v.starts_with('_')
             && !graph.targets.contains(&Target::Table(v.clone()))
         {
-            let rpc = Rpc::DefineView {
-                name: v.clone(),
-                sql: sql.clone(),
-                params: params.clone(),
-                ir: None,
-            };
+            let rpc = Rpc::DefineView { name: v.clone(), sql: sql.clone(), params: params.clone(), ir: None };
             let _ = client.rpc(rpc, vec![]).await;
         }
     }
@@ -345,9 +346,9 @@ async fn run_lowered_in(
         ropts.limit = Some(lim);
     }
     ropts.follow |= opts.follow;
-    ropts.keep.extend(
-        opts.keep.iter().map(|k| lowered.table_names.get(k).cloned().unwrap_or_else(|| k.clone())),
-    );
+    ropts
+        .keep
+        .extend(opts.keep.iter().map(|k| lowered.table_names.get(k).cloned().unwrap_or_else(|| k.clone())));
     ropts.refresh.extend(
         opts.refresh.iter().map(|r| lowered.table_names.get(r).cloned().unwrap_or_else(|| r.clone())),
     );
@@ -404,12 +405,7 @@ async fn run_lowered_in(
         meta.bundle = Some(hash);
         batches.push(batch);
     }
-    let submit = Submit {
-        ir: graph.encode(),
-        options: ropts,
-        workers,
-        meta,
-    };
+    let submit = Submit { ir: graph.encode(), options: ropts, workers, meta };
     match client.rpc(Rpc::Run(Box::new(submit)), batches).await?.0 {
         Reply::Job(job) => Ok(job),
         other => Err(unexpected(&other)),
@@ -474,10 +470,9 @@ async fn query_json_or_empty(client: &Client, sql: &str) -> Result<Vec<Value>> {
 
 fn node_op_name(node: &Node) -> Option<&str> {
     match node {
-        Node::Column { op, .. }
-        | Node::Rows { op, .. }
-        | Node::Value { op, .. }
-        | Node::Actor { op, .. } => Some(&op.name),
+        Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. } | Node::Actor { op, .. } => {
+            Some(&op.name)
+        }
         Node::Writer { .. } | Node::View { .. } => None,
     }
 }
@@ -549,8 +544,8 @@ fn prune_graph_to_targets(
                 push_table(s, &mut stack);
             }
             for param in node.params().values() {
-                if let fg_logic::ir::Param::Stream { table, .. }
-                | fg_logic::ir::Param::Result { table, .. } = param
+                if let fg_logic::ir::Param::Stream { table, .. } | fg_logic::ir::Param::Result { table, .. } =
+                    param
                 {
                     keep_tables.insert(table.clone());
                     push_table(table, &mut stack);
@@ -733,11 +728,8 @@ pub fn bundle_local_py_files(base_dir: &Path, report: &CheckReport) -> Result<Ve
             insert_file(&resolved)?;
         }
         if let Some((_, reached)) = fg_lane::op_key_for_path(&resolved, &op.py_name) {
-            let root = if resolved.is_dir() {
-                resolved.as_path()
-            } else {
-                resolved.parent().unwrap_or(base_dir)
-            };
+            let root =
+                if resolved.is_dir() { resolved.as_path() } else { resolved.parent().unwrap_or(base_dir) };
             for label in reached {
                 let Some((rel_file, _)) = label.rsplit_once(':') else { continue };
                 let cand = [root.join(rel_file), base_dir.join(rel_file), base.join(rel_file)]
@@ -779,7 +771,8 @@ fn build_py_bundle_batch_with_extra(
     let bytes = tar_ustar_zst(&files)?;
     let hash = fg_store::blobs::hash(&bytes);
     let h: arrow_array::ArrayRef = std::sync::Arc::new(arrow_array::StringArray::from(vec![hash.as_str()]));
-    let b: arrow_array::ArrayRef = std::sync::Arc::new(arrow_array::LargeBinaryArray::from_iter_values([bytes]));
+    let b: arrow_array::ArrayRef =
+        std::sync::Arc::new(arrow_array::LargeBinaryArray::from_iter_values([bytes]));
     let batch = crate::client::blob_frame(h, b, "")?;
     Ok(Some((hash, batch)))
 }
@@ -817,8 +810,7 @@ fn tar_ustar_zst(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
         tar.resize(tar.len() + pad, 0);
     }
     tar.resize(tar.len() + 1024, 0);
-    zstd::bulk::compress(&tar, 3)
-        .map_err(|e| Error::Failed(format!("compress python bundle: {e}")))
+    zstd::bulk::compress(&tar, 3).map_err(|e| Error::Failed(format!("compress python bundle: {e}")))
 }
 
 fn escape_sql(s: &str) -> String {

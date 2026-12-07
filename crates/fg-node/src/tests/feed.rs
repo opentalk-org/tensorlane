@@ -128,7 +128,8 @@ fn chain_calls_key_by_their_streams_and_constants() {
     // `count=2`, the op's worker count: the lease of a stream call runs all its ranks, keyed by group.
     let ops = vec![fg_model::rpc::Listing { op: "train".into(), graph: None }];
     let (name, memory, hosts, env) = (String::new(), String::new(), vec![], None);
-    let w = fg_model::rpc::WorkerDef { name, ops, env, cpu: 1.0, gpu: 0.0, vram: None, memory, count: 2, hosts };
+    let w =
+        fg_model::rpc::WorkerDef { name, ops, env, cpu: 1.0, gpu: 0.0, vram: None, memory, count: 2, hosts };
     (lease.env.workers, ir.run) = (vec![w], vec![rows]);
     lease.heads.push(("out".into(), TableId(2), None));
     let [(spec, key, Split::Ranks(2), _, _)] = &calls(&lease, &ir).unwrap()[..] else { panic!("2 ranks") };

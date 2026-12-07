@@ -24,7 +24,8 @@ impl Range {
         let pos = crate::chain::positions(batch)?;
         let below = |at: Option<&Pos>| at.map_or(0, |s| pos.iter().take_while(|p| *p <= s).count());
         let skip = below(self.seen.get(&input));
-        if skip > below(self.chain.after().get(&input)) && !self.replayed.contains(&input) && skip < pos.len() {
+        if skip > below(self.chain.after().get(&input)) && !self.replayed.contains(&input) && skip < pos.len()
+        {
             let table = &self.spec.streams[input as usize].table;
             return Err(Error::Invalid(format!("rows of {table} arrived out of table order")));
         }

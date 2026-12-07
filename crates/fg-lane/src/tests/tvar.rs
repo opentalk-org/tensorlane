@@ -256,12 +256,16 @@ let rl_batches $= collate_rl(stream(rl_prompts), batch_size = 4)
     let low = lower(&res, &rep);
 
     // Inline data tables emit TableInit.inline_rows + Lowered.seeds
-    let rl_init = low.tables.iter().find(|t| t.name == "train_rl.train_rl.rl_prompts").expect("rl_prompts TableInit");
+    let rl_init =
+        low.tables.iter().find(|t| t.name == "train_rl.train_rl.rl_prompts").expect("rl_prompts TableInit");
     assert_eq!(rl_init.inline_rows.len(), 2);
     assert_eq!(rl_init.inline_rows[0]["id"], "p_01");
-    assert!(matches!(low.seeds.get("train_rl.train_rl.rl_prompts"), Some(TableSeed::Inline(rows)) if rows.len() == 2));
+    assert!(
+        matches!(low.seeds.get("train_rl.train_rl.rl_prompts"), Some(TableSeed::Inline(rows)) if rows.len() == 2)
+    );
 
-    let lang_init = low.tables.iter().find(|t| t.name == "train_rl.train_rl.languages").expect("languages TableInit");
+    let lang_init =
+        low.tables.iter().find(|t| t.name == "train_rl.train_rl.languages").expect("languages TableInit");
     assert_eq!(lang_init.fields, vec![("code".into(), "str".into()), ("name".into(), "str".into())]);
     assert_eq!(lang_init.inline_rows.len(), 1);
     assert_eq!(lang_init.inline_rows[0]["code"], "en");
@@ -413,7 +417,9 @@ let t $= {
     let errs = check(&res, false).unwrap_err();
     let msgs: Vec<&str> = errs.iter().map(|d| d.message.as_str()).collect();
     assert!(
-        msgs.iter().any(|m| m.contains("must instantiate a stateful Python class, not call function 'synth_factory'")),
+        msgs.iter().any(
+            |m| m.contains("must instantiate a stateful Python class, not call function 'synth_factory'")
+        ),
         "expected factory rejection, got: {msgs:?}"
     );
     assert!(
@@ -454,7 +460,8 @@ fn catch_all_worker_captures_unassigned_ops() {
 
     // Duplicate catch-all worker is rejected.
     let bad = dir.path().join("bad.trun");
-    std::fs::write(&bad, "import ./pipe.tlane\nworker w1(count = 2)\nworker w2(ops = \"*\", count = 2)\n").unwrap();
+    std::fs::write(&bad, "import ./pipe.tlane\nworker w1(count = 2)\nworker w2(ops = \"*\", count = 2)\n")
+        .unwrap();
     let errs = check(&load_project(&bad).unwrap(), true).unwrap_err();
     assert!(errs.iter().any(|d| d.message.contains("duplicate catch-all worker")), "{errs:?}");
 }
@@ -496,11 +503,8 @@ fn inline_call_in_op_init_lowers_to_shared_cached_value_node_across_files() {
     )
     .unwrap();
     let entry = dir.path().join("main.tlane");
-    std::fs::write(
-        &entry,
-        "import ./adapters/* as adapters\nlet all_out $= { from [...adapters.*.out] }\n",
-    )
-    .unwrap();
+    std::fs::write(&entry, "import ./adapters/* as adapters\nlet all_out $= { from [...adapters.*.out] }\n")
+        .unwrap();
 
     let res = load_project(&entry).unwrap();
     let rep = check(&res, true).unwrap_or_else(|e| panic!("check failed: {e:?}"));

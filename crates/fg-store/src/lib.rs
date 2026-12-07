@@ -36,6 +36,11 @@ mod sqltext;
 mod stage;
 pub mod system;
 pub mod tables;
+pub mod ve_commit;
+pub mod ve_compact;
+pub mod ve_index;
+pub mod ve_sql;
+pub mod ve_store;
 mod versions;
 
 use fg_model::Error;

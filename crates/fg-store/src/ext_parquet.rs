@@ -72,6 +72,7 @@ pub fn table_schema(meta: &ExtMeta) -> Result<SchemaRef> {
 struct HttpChunkReader {
     url: String,
     len: u64,
+    etag: Option<String>,
     token: Option<String>,
     client: reqwest::Client,
 }
@@ -96,13 +97,22 @@ impl ChunkReader for HttpChunkReader {
         }
         let end = start.saturating_add(length as u64).saturating_sub(1);
         let range = format!("bytes={start}-{end}");
-        let (client, url, token) = (self.client.clone(), self.url.clone(), self.token.clone());
+        let (client, url, token, etag) =
+            (self.client.clone(), self.url.clone(), self.token.clone(), self.etag.clone());
         let fut = async move {
             let mut req = client.get(&url).header("Range", range);
+            if let Some(tag) = etag {
+                req = req.header(reqwest::header::IF_MATCH, format!("\"{tag}\""));
+            }
             if let Some(t) = token {
                 req = req.bearer_auth(t);
             }
             let resp = req.send().await.map_err(|e| parquet::errors::ParquetError::External(Box::new(e)))?;
+            if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+                return Err(parquet::errors::ParquetError::General(format!(
+                    "external parquet mutated (HTTP 412 If-Match failed) for {url}"
+                )));
+            }
             if !resp.status().is_success() {
                 return Err(parquet::errors::ParquetError::General(format!(
                     "HTTP {} reading {url}",
@@ -176,7 +186,8 @@ pub async fn probe_source(spec: &str) -> Result<Vec<(ExtMeta, u64, u64)>> {
     }
     if spec.starts_with("s3://") {
         return Err(Error::Invalid(
-            "s3:// external parquet requires an HTTPS presigned/gateway URL or local mount in this build".into(),
+            "s3:// external parquet requires an HTTPS presigned/gateway URL or local mount in this build"
+                .into(),
         ));
     }
     let clean = spec.strip_prefix("file://").unwrap_or(spec);
@@ -188,7 +199,8 @@ pub async fn probe_source(spec: &str) -> Result<Vec<(ExtMeta, u64, u64)>> {
     for p in paths {
         let meta = std::fs::metadata(&p)
             .map_err(|e| Error::Invalid(format!("stat parquet {}: {e}", p.display())))?;
-        let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+        let mtime =
+            meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
         let size = meta.len();
         let etag = format!("{size}:{mtime}");
         let file = std::fs::File::open(&p)
@@ -211,7 +223,9 @@ fn list_local_parquet(spec: &str) -> Result<Vec<PathBuf>> {
         let dir = Path::new(if dir_part.is_empty() { "." } else { dir_part });
         let (prefix, suffix) = pat.split_once('*').unwrap_or(("", ""));
         let mut out = Vec::new();
-        for ent in std::fs::read_dir(dir).map_err(|e| Error::Invalid(format!("read dir {}: {e}", dir.display())))? {
+        for ent in
+            std::fs::read_dir(dir).map_err(|e| Error::Invalid(format!("read dir {}: {e}", dir.display())))?
+        {
             let p = ent.map_err(|e| Error::Invalid(e.to_string()))?.path();
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if p.is_file() && name.starts_with(prefix) && name.ends_with(suffix) {
@@ -224,7 +238,9 @@ fn list_local_parquet(spec: &str) -> Result<Vec<PathBuf>> {
     let p = Path::new(spec);
     if p.is_dir() {
         let mut out = Vec::new();
-        for ent in std::fs::read_dir(p).map_err(|e| Error::Invalid(format!("read dir {}: {e}", p.display())))? {
+        for ent in
+            std::fs::read_dir(p).map_err(|e| Error::Invalid(format!("read dir {}: {e}", p.display())))?
+        {
             let fp = ent.map_err(|e| Error::Invalid(e.to_string()))?.path();
             if fp.is_file() && fp.extension().and_then(|s| s.to_str()) == Some("parquet") {
                 out.push(fp);
@@ -265,7 +281,8 @@ async fn probe_http_file(url: &str, known_etag: Option<(String, u64)>) -> Result
             (etag, size)
         }
     };
-    let reader = HttpChunkReader { url: url.to_string(), len: size, token, client };
+    let http_etag = (!etag.is_empty() && !etag.starts_with("size:")).then(|| etag.clone());
+    let reader = HttpChunkReader { url: url.to_string(), len: size, etag: http_etag, token, client };
     let builder = tokio::task::spawn_blocking(move || ParquetRecordBatchReaderBuilder::try_new(reader))
         .await
         .map_err(|e| Error::Failed(e.to_string()))?
@@ -442,7 +459,8 @@ pub async fn stream_shard(
                 .and_then(|s| s.parse::<u64>().ok())
                 .ok_or_else(|| Error::Invalid(format!("HEAD {uri}: missing Content-Length")))?;
         }
-        let reader = HttpChunkReader { url: uri.clone(), len, token, client };
+        let http_etag = (!meta.etag.is_empty() && !meta.etag.starts_with("size:")).then(|| meta.etag.clone());
+        let reader = HttpChunkReader { url: uri.clone(), len, etag: http_etag, token, client };
         let b = tokio::task::spawn_blocking(move || ParquetRecordBatchReaderBuilder::try_new(reader))
             .await
             .map_err(|e| Error::Failed(format!("parquet shard task: {e}")))?
@@ -499,15 +517,16 @@ fn spawn_shard_reader<T: ChunkReader + 'static>(
                     if let Some(c) = b.column_by_name(name) {
                         cols.push((name.clone(), c.clone()));
                     } else if name == "_id" {
-                        let ids: ArrayRef =
-                            if let Some(id_col) = user_id_col.and_then(|u| b.column_by_name(u)) {
-                                let s = lance::deps::datafusion::arrow::compute::cast(id_col, &DataType::Utf8)?;
-                                Arc::new(s.as_string::<i32>().clone())
-                            } else {
-                                Arc::new(StringArray::from_iter_values(
-                                    (0..n).map(|i| format!("ext_{}_{}", frag_id.0, row_off as usize + i)),
-                                ))
-                            };
+                        let ids: ArrayRef = if let Some(id_col) =
+                            user_id_col.and_then(|u| b.column_by_name(u))
+                        {
+                            let s = lance::deps::datafusion::arrow::compute::cast(id_col, &DataType::Utf8)?;
+                            Arc::new(s.as_string::<i32>().clone())
+                        } else {
+                            Arc::new(StringArray::from_iter_values(
+                                (0..n).map(|i| format!("ext_{}_{}", frag_id.0, row_off as usize + i)),
+                            ))
+                        };
                         cols.push(("_id".into(), ids));
                     } else if name == "_pos" {
                         let positions: Vec<Pos> = (0..n)
@@ -521,9 +540,8 @@ fn spawn_shard_reader<T: ChunkReader + 'static>(
                 cols.push((ADDR.into(), Arc::new(UInt64Array::from(addrs))));
                 let full = RecordBatch::try_from_iter(cols)?;
                 let out = if let Some(wanted) = row_filter.as_deref() {
-                    let take_idx: Vec<u32> = (0..n as u32)
-                        .filter(|&i| wanted.binary_search(&(row_off + i)).is_ok())
-                        .collect();
+                    let take_idx: Vec<u32> =
+                        (0..n as u32).filter(|&i| wanted.binary_search(&(row_off + i)).is_ok()).collect();
                     if !take_idx.is_empty() {
                         let idx_arr = arrow_array::UInt32Array::from(take_idx);
                         Some(lance::deps::datafusion::arrow::compute::take_record_batch(&full, &idx_arr)?)

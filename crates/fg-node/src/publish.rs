@@ -385,8 +385,8 @@ impl Publisher {
 mod blobs;
 #[path = "packs.rs"]
 mod packs;
-pub(crate) use blobs::Packed;
 pub(crate) use crate::reuse::{Flushed, Writer};
+pub(crate) use blobs::Packed;
 use blobs::Put;
 use packs::{data_file, pos_at, pos_at_row};
 

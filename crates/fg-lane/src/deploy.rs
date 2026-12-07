@@ -32,10 +32,16 @@ pub(crate) fn check_refs_and_deploy(report: &CheckReport, items: &[Item], diags:
             Item::Storage { target, .. } => check_target(report, target, "storage", diags),
             Item::Worker { name, args, span } => {
                 if find_arg(args, "gpu").is_some() {
-                    diags.push(Diag { span: *span, message: format!("worker '{name}': use 'vram = <size>' instead of 'gpu ='") });
+                    diags.push(Diag {
+                        span: *span,
+                        message: format!("worker '{name}': use 'vram = <size>' instead of 'gpu ='"),
+                    });
                 }
                 if find_arg(args, "memory").is_some() {
-                    diags.push(Diag { span: *span, message: format!("worker '{name}': use 'ram = <size>' instead of 'memory ='") });
+                    diags.push(Diag {
+                        span: *span,
+                        message: format!("worker '{name}': use 'ram = <size>' instead of 'memory ='"),
+                    });
                 }
                 if find_arg(args, "env").is_some() {
                     diags.push(Diag {
@@ -46,12 +52,17 @@ pub(crate) fn check_refs_and_deploy(report: &CheckReport, items: &[Item], diags:
                     });
                 }
                 match find_arg(args, "ops").map(|a| &a.value) {
-                    Some(Expr::List(xs, _)) => xs.iter().for_each(|x| check_target(report, x, "worker", diags)),
+                    Some(Expr::List(xs, _)) => {
+                        xs.iter().for_each(|x| check_target(report, x, "worker", diags))
+                    }
                     None | Some(Expr::Lit(Lit::Str(_), _)) => {
                         if let Some(Expr::Lit(Lit::Str(s), sp)) = find_arg(args, "ops").map(|a| &a.value)
                             && s != "*"
                         {
-                            diags.push(Diag { span: *sp, message: format!("worker '{name}' ops must be a list or \"*\"") });
+                            diags.push(Diag {
+                                span: *sp,
+                                message: format!("worker '{name}' ops must be a list or \"*\""),
+                            });
                         }
                         if catch_all_seen {
                             diags.push(Diag {
@@ -61,7 +72,10 @@ pub(crate) fn check_refs_and_deploy(report: &CheckReport, items: &[Item], diags:
                         }
                         catch_all_seen = true;
                     }
-                    Some(_) => diags.push(Diag { span: *span, message: format!("worker '{name}' ops must be a list or \"*\"") }),
+                    Some(_) => diags.push(Diag {
+                        span: *span,
+                        message: format!("worker '{name}' ops must be a list or \"*\""),
+                    }),
                 }
             }
             Item::Run { args, .. } => {
@@ -132,10 +146,7 @@ fn check_target(report: &CheckReport, expr: &Expr, kind: &str, diags: &mut Vec<D
             }
             let Expr::Ident(root, _) = base.as_ref() else {
                 if let Some(full) = expr_path(expr) {
-                    diags.push(Diag {
-                        span: *span,
-                        message: format!("unknown {kind} target '{full}'"),
-                    });
+                    diags.push(Diag { span: *span, message: format!("unknown {kind} target '{full}'") });
                 }
                 return;
             };
@@ -193,9 +204,7 @@ pub(crate) fn lower_worker(
     let num = |k| find_arg(args, k).and_then(|a| eval_num_with(&a.value, vars));
     let vram = find_arg(args, "vram").and_then(|a| eval_size_with(&a.value, vars));
     let gpu = if vram.is_some() { 1.0 } else { 0.0 };
-    let memory = find_arg(args, "ram")
-        .and_then(|a| eval_size_with(&a.value, vars))
-        .unwrap_or_default();
+    let memory = find_arg(args, "ram").and_then(|a| eval_size_with(&a.value, vars)).unwrap_or_default();
     WorkerDef {
         name: name.into(),
         ops,
@@ -261,11 +270,8 @@ fn resolve_fallback_entry(base_dir: &Path, raw: &str) -> String {
 fn collect_fallbacks(base_dir: &Path, args: &[Arg], vars: &BTreeMap<String, Expr>, out: &mut Vec<String>) {
     let Some(fb) = find_arg(args, "fallback") else { return };
     let list = eval_str_list_with(&fb.value, vars);
-    let items: Vec<String> = if list.is_empty() {
-        eval_str_with(&fb.value, vars).into_iter().collect()
-    } else {
-        list
-    };
+    let items: Vec<String> =
+        if list.is_empty() { eval_str_with(&fb.value, vars).into_iter().collect() } else { list };
     for s in items {
         let resolved = resolve_fallback_entry(base_dir, &s);
         if !out.contains(&resolved) {
@@ -301,11 +307,10 @@ pub(crate) fn parse_storage_opts(
         Some(Expr::List(xs, _)) => xs.iter().filter_map(|x| eval_str_with(x, vars)).collect(),
         _ => Vec::new(),
     };
-    let disk_cache = find_arg(args, "disk")
-        .and_then(|a| match &a.value {
-            Expr::Lit(Lit::Bool(b), _) => Some(*b),
-            _ => None,
-        });
+    let disk_cache = find_arg(args, "disk").and_then(|a| match &a.value {
+        Expr::Lit(Lit::Bool(b), _) => Some(*b),
+        _ => None,
+    });
     TableOptions {
         store: find_arg(args, "store")
             .and_then(|a| eval_str_with(&a.value, vars))
@@ -337,7 +342,9 @@ pub(crate) fn parse_run_options(
         opts.keep = xs.iter().filter_map(expr_path).map(|s| resolve(&s)).collect();
     }
     match find_arg(args, "refresh").map(|a| &a.value) {
-        Some(Expr::List(xs, _)) => opts.refresh = xs.iter().filter_map(expr_path).map(|s| resolve(&s)).collect(),
+        Some(Expr::List(xs, _)) => {
+            opts.refresh = xs.iter().filter_map(expr_path).map(|s| resolve(&s)).collect()
+        }
         Some(Expr::Record(pairs, _)) => opts.slices.extend(pairs.iter().map(|(op, v)| {
             let tbl = resolve(&expr_path(v).unwrap_or_default());
             Slice {
@@ -355,11 +362,8 @@ pub(crate) fn parse_run_options(
 /// Assign any graph ops not claimed by an explicit worker to a catch-all worker (`ops` omitted or `"*"`).
 pub(crate) fn fill_default_worker(out: &mut Lowered) {
     let Some(idx) = out.workers.iter().position(|w| w.ops.is_empty()) else { return };
-    let claimed: BTreeSet<String> = out
-        .workers
-        .iter()
-        .flat_map(|w| w.ops.iter().map(|l| l.op.clone()))
-        .collect();
+    let claimed: BTreeSet<String> =
+        out.workers.iter().flat_map(|w| w.ops.iter().map(|l| l.op.clone())).collect();
     let mut unassigned = BTreeSet::new();
     for node in out.graph.nodes.values() {
         let op = match node {

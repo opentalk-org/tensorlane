@@ -29,7 +29,10 @@ pub fn parse_python(src: &str) -> PyModule {
             if t.starts_with("def ") || t.starts_with("async def ") {
                 let (f, next) = parse_func(&lines, i, 0, &d);
                 if let Some(f) = f {
-                    m.locations.insert(f.name.clone(), (std::path::PathBuf::new(), i as u32, sym_col(lines[i], &f.name)));
+                    m.locations.insert(
+                        f.name.clone(),
+                        (std::path::PathBuf::new(), i as u32, sym_col(lines[i], &f.name)),
+                    );
                     m.symbols.insert(f.name.clone(), PySymbol::Func(f));
                 }
                 i = next;
@@ -39,7 +42,10 @@ pub fn parse_python(src: &str) -> PyModule {
                     if !bases.is_empty() {
                         class_bases.push((c.name.clone(), bases));
                     }
-                    m.locations.insert(c.name.clone(), (std::path::PathBuf::new(), i as u32, sym_col(lines[i], &c.name)));
+                    m.locations.insert(
+                        c.name.clone(),
+                        (std::path::PathBuf::new(), i as u32, sym_col(lines[i], &c.name)),
+                    );
                     m.symbols.insert(c.name.clone(), PySymbol::Class(Box::new(c)));
                 }
                 i = next;
@@ -177,7 +183,16 @@ fn parse_class(lines: &[&str], start: usize, decs: &[String]) -> (Option<PyClass
         .collect::<Vec<_>>()
         .join("\n");
     (
-        Some(PyClass { name: name.into(), kind, is_total_false, doc: docstring(body), fields, init, call, source }),
+        Some(PyClass {
+            name: name.into(),
+            kind,
+            is_total_false,
+            doc: docstring(body),
+            fields,
+            init,
+            call,
+            source,
+        }),
         base_names,
         body_end,
     )

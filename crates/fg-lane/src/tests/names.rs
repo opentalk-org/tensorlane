@@ -134,10 +134,14 @@ fn sql_view_quotes_dotted_global_table_names_and_resolve_target_works() {
     );
     assert_eq!(
         resolve_target(&low, "docs.score"),
-        ResolvedTarget::Targets([Target::Column { table: "proj.prep.docs".into(), column: "score".into() }].into())
+        ResolvedTarget::Targets(
+            [Target::Column { table: "proj.prep.docs".into(), column: "score".into() }].into()
+        )
     );
     assert_eq!(
         resolve_target(&low, "proj.prep.docs.score"),
-        ResolvedTarget::Targets([Target::Column { table: "proj.prep.docs".into(), column: "score".into() }].into())
+        ResolvedTarget::Targets(
+            [Target::Column { table: "proj.prep.docs".into(), column: "score".into() }].into()
+        )
     );
 }

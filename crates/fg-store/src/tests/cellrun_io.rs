@@ -236,7 +236,32 @@ async fn runs_that_complete_a_fragment_together_cover_it() -> Result<()> {
 async fn zstd_compresses_large_text_columns_automatically() -> Result<()> {
     let e = Env::new().await?;
     let n = 2_000usize;
-    let words = ["the", "quick", "brown", "fox", "jumps", "over", "lazy", "dog", "streaming", "dataflow", "pipeline", "dataset", "parquet", "column", "vector", "model", "alpha", "beta", "gamma", "delta", "network", "storage", "kernel", "memory"];
+    let words = [
+        "the",
+        "quick",
+        "brown",
+        "fox",
+        "jumps",
+        "over",
+        "lazy",
+        "dog",
+        "streaming",
+        "dataflow",
+        "pipeline",
+        "dataset",
+        "parquet",
+        "column",
+        "vector",
+        "model",
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "network",
+        "storage",
+        "kernel",
+        "memory",
+    ];
     let texts: ArrayRef = Arc::new(StringArray::from_iter_values((0..n).map(|i| {
         let mut s = format!("doc-{i:06} ");
         let mut x = (i as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

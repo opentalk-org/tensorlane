@@ -189,8 +189,9 @@ pub fn from_resolved(resolved: &Resolved, report: &CheckReport) -> GraphData {
 
             let (kind, is_editable_root, columns, ops) = match value {
                 Expr::TableBlock(tb, _) => {
-                    let is_edit =
-                        schema.map(|s| s.is_editable_root).unwrap_or(tb.sources.is_empty() && tb.columns.is_empty());
+                    let is_edit = schema
+                        .map(|s| s.is_editable_root)
+                        .unwrap_or(tb.sources.is_empty() && tb.columns.is_empty());
                     let cols = build_table_columns(tb, schema, *tier);
                     let ops: Vec<String> = cols.iter().filter_map(|c| c.op_name.clone()).collect();
                     (if is_edit { "editable" } else { "table" }, is_edit, cols, ops)
@@ -206,7 +207,8 @@ pub fn from_resolved(resolved: &Resolved, report: &CheckReport) -> GraphData {
                     }
                 }
             };
-            let (tuning_badges, concurrency) = tune_map.get(&name).cloned().unwrap_or_else(|| (Vec::new(), 1));
+            let (tuning_badges, concurrency) =
+                tune_map.get(&name).cloned().unwrap_or_else(|| (Vec::new(), 1));
             nodes.push(GraphNode {
                 id: name.clone(),
                 name: display_name,
@@ -236,22 +238,23 @@ pub fn from_resolved(resolved: &Resolved, report: &CheckReport) -> GraphData {
     // 3. Build deduplicated dataflow edges directly between nodes & columns.
     let mut edges = Vec::new();
     let mut seen_edges = BTreeSet::new();
-    let mut push_edge = |from: String, to: String, from_port: Option<String>, to_port: Option<String>, dep_kind: &str| {
-        if from == to || !node_ids.contains(&from) || !node_ids.contains(&to) {
-            return;
-        }
-        let key = (from.clone(), to.clone(), from_port.clone(), to_port.clone());
-        if seen_edges.insert(key) {
-            edges.push(GraphEdge {
-                from,
-                to,
-                from_port,
-                to_port,
-                dep_kind: dep_kind.into(),
-                is_back_edge: false,
-            });
-        }
-    };
+    let mut push_edge =
+        |from: String, to: String, from_port: Option<String>, to_port: Option<String>, dep_kind: &str| {
+            if from == to || !node_ids.contains(&from) || !node_ids.contains(&to) {
+                return;
+            }
+            let key = (from.clone(), to.clone(), from_port.clone(), to_port.clone());
+            if seen_edges.insert(key) {
+                edges.push(GraphEdge {
+                    from,
+                    to,
+                    from_port,
+                    to_port,
+                    dep_kind: dep_kind.into(),
+                    is_back_edge: false,
+                });
+            }
+        };
 
     // Wire exact SQL column->column lineage via DataFusion LogicalPlan.
     let mut sql_lineage_pairs: BTreeSet<(String, String)> = BTreeSet::new();
@@ -271,7 +274,13 @@ pub fn from_resolved(resolved: &Resolved, report: &CheckReport) -> GraphData {
             _ => {}
         }
         for (params, parts) in sql_blocks {
-            if let Ok(lineage) = crate::sql_types::infer_sql_lineage(params, parts, &report.tables, &report.records, &resolved.vars.scalars) {
+            if let Ok(lineage) = crate::sql_types::infer_sql_lineage(
+                params,
+                parts,
+                &report.tables,
+                &report.records,
+                &resolved.vars.scalars,
+            ) {
                 for (src_tbl, src_col, dst_col) in lineage {
                     if node_ids.contains(&src_tbl) {
                         sql_lineage_pairs.insert((src_tbl.clone(), dst.clone()));
@@ -393,7 +402,8 @@ fn build_table_columns(
         for cname in pat_names(&c.pat) {
             if !SYS_COLS.contains(&cname.as_str()) && seen.insert(cname.clone()) {
                 let ty = schema.and_then(|s| s.columns.get(&cname).cloned());
-                let resolved_op = schema.and_then(|s| s.col_ops.get(&cname).cloned()).or_else(|| op_name.clone());
+                let resolved_op =
+                    schema.and_then(|s| s.col_ops.get(&cname).cloned()).or_else(|| op_name.clone());
                 cols.push(GraphColumn {
                     name: cname,
                     kind: "computed".into(),
@@ -539,9 +549,22 @@ let scored $= {
         let g = from_resolved(&resolved, &report);
         assert!(g.nodes.iter().all(|n| n.kind != "op"), "computed columns stay inside their tables");
         let scored = g.nodes.iter().find(|n| n.id == "scored").expect("scored table");
-        assert!(scored.columns.iter().any(|c| c.name == "s1" && c.is_computed && c.op_name.as_deref() == Some("scorer")));
-        assert!(scored.columns.iter().any(|c| c.name == "s2" && c.is_computed && c.op_name.as_deref() == Some("score_fn")));
-        assert!(g.edges.iter().any(|e| e.from == "raw" && e.from_port.as_deref() == Some("outCol:text") && e.to == "filtered" && e.to_port.as_deref() == Some("inCol:text")));
+        assert!(
+            scored
+                .columns
+                .iter()
+                .any(|c| c.name == "s1" && c.is_computed && c.op_name.as_deref() == Some("scorer"))
+        );
+        assert!(
+            scored
+                .columns
+                .iter()
+                .any(|c| c.name == "s2" && c.is_computed && c.op_name.as_deref() == Some("score_fn"))
+        );
+        assert!(g.edges.iter().any(|e| e.from == "raw"
+            && e.from_port.as_deref() == Some("outCol:text")
+            && e.to == "filtered"
+            && e.to_port.as_deref() == Some("inCol:text")));
         assert!(g.edges.iter().any(|e| e.from == "filtered" && e.to == "scored"));
     }
 }

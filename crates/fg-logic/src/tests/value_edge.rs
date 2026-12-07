@@ -1,0 +1,144 @@
+use crate::value_edge::*;
+use fg_model::edge::{DoneBits, FnIndexMode};
+use fg_model::ids::{Domain, Key};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[test]
+fn keep_map_resolves_canonical_root_and_guards_cycles() {
+    let k1 = Key::derive(Domain::Op, &[b"v1"]);
+    let k2 = Key::derive(Domain::Op, &[b"v2"]);
+    let k3 = Key::derive(Domain::Op, &[b"v3"]);
+    let mut km = KeepMap::default();
+    km.insert(k2, k1);
+    km.insert(k3, k2);
+    assert_eq!(km.canon_fn(k3), k1);
+    assert_eq!(km.canon_fn(k2), k1);
+    assert_eq!(km.canon_fn(k1), k1);
+    km.insert(k1, k3); // cycle guard
+    let _ = km.canon_fn(k3);
+}
+
+#[test]
+fn fold_fn_hash_tracks_transitive_helper_and_its_packages() {
+    let mut summaries = BTreeMap::new();
+    summaries.insert(
+        "op.py".into(),
+        FileSummary {
+            path: "op.py".into(),
+            file_hash: Key::derive(Domain::Op, &[b"op"]),
+            symbols: [("score".into(), Key::derive(Domain::Op, &[b"score_ast"]))].into(),
+            refs: [("score".into(), vec![("utils.py".into(), "helper".into())])].into(),
+            imported_pkgs: ["numpy".into()].into(),
+        },
+    );
+    summaries.insert(
+        "utils.py".into(),
+        FileSummary {
+            path: "utils.py".into(),
+            file_hash: Key::derive(Domain::Op, &[b"utils"]),
+            symbols: [("helper".into(), Key::derive(Domain::Op, &[b"helper_v1"]))].into(),
+            refs: BTreeMap::new(),
+            imported_pkgs: ["scipy".into()].into(),
+        },
+    );
+    let mut lock1 = BTreeMap::from([("numpy".into(), "2.0".into()), ("scipy".into(), "1.14".into())]);
+    let h1 = fold_fn_hash("op.py", "score", &summaries, b"", &lock1).unwrap();
+
+    // Upgrading scipy (imported only by helper in utils.py) MUST change fn_hash.
+    lock1.insert("scipy".into(), "1.15".into());
+    let h2 = fold_fn_hash("op.py", "score", &summaries, b"", &lock1).unwrap();
+    assert_ne!(h1, h2);
+}
+
+#[test]
+fn single_root_check_rejects_mismatched_roots() {
+    let r1 = Key::derive(Domain::Group, &[b"a"]);
+    let r2 = Key::derive(Domain::Group, &[b"b"]);
+    assert_eq!(check_single_root(&[r1, r1]).unwrap(), r1);
+    assert!(check_single_root(&[r1, r2]).is_err());
+}
+
+#[test]
+fn sql_tier_classification_matches_v3_rules() {
+    assert_eq!(classify_sql(SqlOp::Project).tier, SqlTier::Tier1ZeroCopy);
+    let sparse_filter = classify_sql(SqlOp::Filter { selectivity: Some(0.01) });
+    assert!(sparse_filter.auto_compact_dense);
+    assert!(sparse_filter.needs_geff);
+
+    let dense_filter = classify_sql(SqlOp::Filter { selectivity: Some(0.5) });
+    assert!(!dense_filter.auto_compact_dense);
+    assert!(!dense_filter.needs_geff);
+
+    assert_eq!(
+        classify_sql(SqlOp::OrderBy { has_limit: false, order_sensitive_consumer: false }).tier,
+        SqlTier::Tier1ZeroCopy
+    );
+    assert_eq!(
+        classify_sql(SqlOp::OrderBy { has_limit: false, order_sensitive_consumer: true }).tier,
+        SqlTier::Tier4Global
+    );
+    assert_eq!(classify_sql(SqlOp::CrossJoin).tier, SqlTier::Tier4Global);
+    assert_eq!(
+        classify_sql(SqlOp::EquiJoin { right_groups: 8, is_left: false }).tier,
+        SqlTier::Tier2PerGroup
+    );
+    assert_eq!(
+        classify_sql(SqlOp::EquiJoin { right_groups: 64, is_left: false }).tier,
+        SqlTier::Tier3Incremental
+    );
+}
+
+#[test]
+fn auto_index_mode_latches_only_on_steady_state_batches() {
+    // Tiny batch (1 row, 300 us IPC) must NOT latch.
+    assert_eq!(decide_index_mode(None, None, 1, 300, true), None);
+    // Steady-state cheap batch (1000 rows, 10ms = 10 us/row) latches GroupOnly.
+    assert_eq!(decide_index_mode(None, None, 1000, 10_000, true), Some(FnIndexMode::GroupOnly));
+    // Latched mode never oscillates on later calls.
+    assert_eq!(
+        decide_index_mode(Some(FnIndexMode::GroupOnly), None, 1000, 900_000, true),
+        Some(FnIndexMode::GroupOnly)
+    );
+    // Steady-state GPU batch (64 rows, 64ms = 1000 us/row) latches ValueIndexed on S3.
+    assert_eq!(decide_index_mode(None, None, 64, 64_000, true), Some(FnIndexMode::ValueIndexed));
+}
+
+#[test]
+fn fenced_gc_waits_for_pre_tombstone_leases_before_delete() {
+    let owned = vec![("c1".into(), 0), ("c2".into(), 950), ("c3".into(), 0)];
+    let live = BTreeSet::from(["c3".into()]);
+    let mut tombstones = BTreeMap::new();
+    // Pass 1: c1 is older than retention (1000 - 0 >= 500) -> tombstoned; c2 too new; c3 live.
+    let p1 = plan_fenced_gc(&owned, &live, &tombstones, 1000, 500, Some(900));
+    assert_eq!(p1.to_tombstone, vec!["c1"]);
+    assert!(p1.to_delete.is_empty());
+
+    // Pass 2: c1 tombstoned at 1000, but an active lease started at 900 -> MUST NOT delete yet!
+    tombstones.insert("c1".into(), 1000);
+    let p2 = plan_fenced_gc(&owned, &live, &tombstones, 1100, 500, Some(900));
+    assert!(p2.to_delete.is_empty());
+
+    // Pass 3: oldest active lease started at 1050 (> 1000) -> safe to delete c1!
+    let p3 = plan_fenced_gc(&owned, &live, &tombstones, 1200, 500, Some(1050));
+    assert_eq!(p3.to_delete, vec!["c1"]);
+}
+
+#[test]
+fn size_tiered_compaction_groups_fan_in_8_and_deleted_groups() {
+    let mut groups: Vec<(u64, usize, f64)> = (0..9).map(|i| (i, 1024, 0.0)).collect();
+    groups.push((99, 64_000_000, 0.25)); // >10% deleted
+    let batches = plan_size_tiered_compaction(&groups);
+    assert_eq!(batches.len(), 2);
+    assert!(batches.contains(&vec![99]));
+    assert!(batches.contains(&(0..8).collect::<Vec<u64>>()));
+}
+
+#[test]
+fn supergroup_plan_skips_completed_bits() {
+    let gs = [Key::derive(Domain::Group, &[b"0"]), Key::derive(Domain::Group, &[b"1"])];
+    let mut bits = DoneBits::default();
+    bits.set(0);
+    assert_eq!(plan_supergroup(&gs, bits), SupergroupPlan::RunGroups(vec![(1, gs[1])]));
+    bits.set(1);
+    assert_eq!(plan_supergroup(&gs, bits), SupergroupPlan::SkipAll);
+}

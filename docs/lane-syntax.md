@@ -10,7 +10,7 @@ Fieldgraph separates pipeline **topology** (`.tlane`), **runtime/deployment** (`
 |---|---|---|
 | **`.tlane`** | Pure topology (graph structure & ops) | `import`, `from python(...) import ...`, `type`, `let`, `op`, `actor`, `fn`, `loop` |
 | **`.trun`** | Runtime & deployment manifest | `import`, `type`, `project(...)`, `vars`, `tune`, `worker`, `storage`, `run` |
-| **`.tvar`** | Scalar vars, secrets & table seeds | `name = expr` (scalars, `secret(...)`, inline row lists, `from_jsonl(...)`, `from_parquet(...)`) |
+| **`.tvar`** | Scalar vars, secrets & table seeds | `name = expr` (scalars, `secret(...)`, inline row lists, `from_jsonl(...)`, `from_parquet(...)`, `from_store(...)`) |
 
 Using a `.trun` keyword (`project`, `vars`, `tune`, `worker`, `storage`, `run`) in `.tlane`—or a `.tlane` keyword (`from python`, `let`, `op`, `actor`, `fn`) in `.trun`—is a static check error.
 
@@ -202,6 +202,7 @@ seed_queries = [
 ]
 gold_eval = from_jsonl("./gold_eval.jsonl")
 big_eval  = from_parquet("./gold_eval.parquet")
+cases     = from_store("cases")
 ```
 
 ---

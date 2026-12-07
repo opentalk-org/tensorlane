@@ -96,14 +96,8 @@ async fn stream_shard_streams_projected_and_filtered_rows() {
     let (meta, rows, _) = probed.into_iter().next().unwrap();
     assert_eq!(rows, 4);
 
-    let stream = stream_shard(
-        meta,
-        FileId(7),
-        vec!["_id".into(), "val".into()],
-        Some(vec![1, 3]),
-    )
-    .await
-    .unwrap();
+    let stream =
+        stream_shard(meta, FileId(7), vec!["_id".into(), "val".into()], Some(vec![1, 3])).await.unwrap();
     let out: Vec<RecordBatch> = stream.try_collect().await.unwrap();
     assert_eq!(out.len(), 1);
     let ids = out[0].column_by_name("_id").unwrap().as_string::<i32>();

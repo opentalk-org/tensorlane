@@ -16,6 +16,7 @@ pub enum TableSeed {
     Inline(Vec<serde_json::Value>),
     Jsonl(PathBuf),
     Parquet(String),
+    Store(String),
 }
 
 /// Parsed bindings from one or more `.tvar` files.
@@ -66,17 +67,18 @@ pub fn load_tvar_file(path: &Path) -> Result<TvarBindings, Error> {
 fn classify_seed(expr: &Expr, base_dir: &Path) -> Result<Option<TableSeed>, ParseError> {
     match expr {
         Expr::Call { callee, args, span }
-            if matches!(callee_name(callee), Some("from_jsonl" | "from_parquet")) =>
+            if matches!(callee_name(callee), Some("from_jsonl" | "from_parquet" | "from_store")) =>
         {
             let fn_name = callee_name(callee).unwrap();
             let rel = args
                 .first()
                 .and_then(|a| eval_str(&a.value))
-                .ok_or_else(|| ParseError::at(*span, format!("{fn_name}(...) requires a string path")))?;
-            Ok(Some(if fn_name == "from_jsonl" {
-                TableSeed::Jsonl(resolve_seed_path(base_dir, &rel))
-            } else {
-                TableSeed::Parquet(resolve_parquet_uri(base_dir, &rel))
+                .ok_or_else(|| ParseError::at(*span, format!("{fn_name}(...) requires a string argument")))?;
+            Ok(Some(match fn_name {
+                "from_jsonl" => TableSeed::Jsonl(resolve_seed_path(base_dir, &rel)),
+                "from_parquet" => TableSeed::Parquet(resolve_parquet_uri(base_dir, &rel)),
+                "from_store" => TableSeed::Store(rel),
+                _ => unreachable!(),
             }))
         }
         Expr::List(xs, _) if !xs.is_empty() && xs.iter().all(|e| matches!(e, Expr::Record(..))) => {

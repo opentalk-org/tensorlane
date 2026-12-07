@@ -4,7 +4,6 @@
 
 #![recursion_limit = "256"] // a lease future nests lance decoders deeper than 128 levels
 mod actor;
-mod aggregate;
 mod batcher;
 mod bucket;
 mod budget;
@@ -18,13 +17,9 @@ pub mod engine;
 mod env;
 mod expand;
 mod feed;
-mod finite;
 mod flight;
 mod gpu;
-mod groups;
 pub mod host;
-mod incr;
-mod join;
 mod lazy_bucket;
 mod parents;
 pub mod procs;
@@ -36,13 +31,10 @@ mod reuse;
 mod serve;
 mod sink;
 mod slots;
-mod spill;
 mod stages;
 mod stamp;
-mod stored;
 mod tmpdir;
 pub mod upload;
-mod view;
 mod writer;
 mod zset;
 

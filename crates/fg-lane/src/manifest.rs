@@ -248,8 +248,14 @@ fn resolve_git_spec(spec: &str) -> Result<PathBuf, String> {
     if dest.exists() {
         if refresh && !is_full_sha {
             let dest_str = dest.to_string_lossy().into_owned();
-            if run_git(&["-C", &dest_str, "fetch", "--depth", "1", "origin", &rev], &format!("refresh '{url}'")).is_ok() {
-                let _ = run_git(&["-C", &dest_str, "reset", "--hard", "FETCH_HEAD"], &format!("reset '{rev}'"));
+            if run_git(
+                &["-C", &dest_str, "fetch", "--depth", "1", "origin", &rev],
+                &format!("refresh '{url}'"),
+            )
+            .is_ok()
+            {
+                let _ =
+                    run_git(&["-C", &dest_str, "reset", "--hard", "FETCH_HEAD"], &format!("reset '{rev}'"));
             }
         }
     } else {
@@ -258,11 +264,13 @@ fn resolve_git_spec(spec: &str) -> Result<PathBuf, String> {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(".tmp-{}-{}-{seq}", &hash[..16], std::process::id()));
         let tmp_str = tmp.to_string_lossy().into_owned();
-        if run_git(&["clone", "--depth", "1", "--branch", &rev, &url, &tmp_str], &format!("clone '{url}'")).is_err() {
+        if run_git(&["clone", "--depth", "1", "--branch", &rev, &url, &tmp_str], &format!("clone '{url}'"))
+            .is_err()
+        {
             let _ = std::fs::remove_dir_all(&tmp);
-            if let Err(e) = run_git(&["clone", &url, &tmp_str], &format!("fetch '{url}'"))
-                .and_then(|()| run_git(&["-C", &tmp_str, "checkout", &rev], &format!("checkout '{rev}' for '{url}'")))
-            {
+            if let Err(e) = run_git(&["clone", &url, &tmp_str], &format!("fetch '{url}'")).and_then(|()| {
+                run_git(&["-C", &tmp_str, "checkout", &rev], &format!("checkout '{rev}' for '{url}'"))
+            }) {
                 let _ = std::fs::remove_dir_all(&tmp);
                 return Err(e);
             }
@@ -274,17 +282,29 @@ fn resolve_git_spec(spec: &str) -> Result<PathBuf, String> {
             }
         }
     }
-    Ok(match sub { Some(s) => dest.join(s), None => dest })
+    Ok(match sub {
+        Some(s) => dest.join(s),
+        None => dest,
+    })
 }
 
 fn strip_toml_comment(line: &str) -> &str {
     let (mut in_dq, mut in_sq, mut esc) = (false, false, false);
     for (i, ch) in line.char_indices() {
-        if esc { esc = false; continue; }
+        if esc {
+            esc = false;
+            continue;
+        }
         if in_dq {
-            if ch == '\\' { esc = true; } else if ch == '"' { in_dq = false; }
+            if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_dq = false;
+            }
         } else if in_sq {
-            if ch == '\'' { in_sq = false; }
+            if ch == '\'' {
+                in_sq = false;
+            }
         } else if ch == '"' {
             in_dq = true;
         } else if ch == '\'' {
@@ -305,14 +325,20 @@ fn unquote_toml(s: &str) -> String {
     };
     let (mut out, mut chars) = (String::with_capacity(inner.len()), inner.chars());
     while let Some(c) = chars.next() {
-        if c != '\\' { out.push(c); continue; }
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
         match chars.next() {
             Some('n') => out.push('\n'),
             Some('t') => out.push('\t'),
             Some('r') => out.push('\r'),
             Some('"') => out.push('"'),
             Some('\\') => out.push('\\'),
-            Some(other) => { out.push('\\'); out.push(other); }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
             None => out.push('\\'),
         }
     }

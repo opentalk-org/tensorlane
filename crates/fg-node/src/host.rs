@@ -137,7 +137,9 @@ impl Host {
                 let gpu = d.gpu > 0.0
                     || d.vram.is_some()
                     || (d.name.starts_with("auto_") && self.limits.gpus > 0)
-                    || profile.as_deref().is_some_and(|p| p.parse::<crate::budget::Profile>().ok() == Some(crate::budget::Profile::Gpu));
+                    || profile.as_deref().is_some_and(|p| {
+                        p.parse::<crate::budget::Profile>().ok() == Some(crate::budget::Profile::Gpu)
+                    });
                 if let Some(vram) = &d.vram {
                     let vbytes = crate::env::bytes(vram)?;
                     launch.vars.push(("FG_VRAM_BYTES".into(), vbytes.to_string()));
@@ -352,20 +354,37 @@ pub(crate) fn gc(host: &Host) -> Vec<PathBuf> {
     gone
 }
 
-pub(crate) fn prewarm_envs(envs: Arc<Envs>, bundle: Option<PathBuf>, workers: &[fg_model::rpc::WorkerDef], client: &str) {
+pub(crate) fn prewarm_envs(
+    envs: Arc<Envs>,
+    bundle: Option<PathBuf>,
+    workers: &[fg_model::rpc::WorkerDef],
+    client: &str,
+) {
     let client = client.to_owned();
     let spawn = |envs: &Arc<Envs>, dir: PathBuf, client: &str| {
         let (envs, client) = (envs.clone(), client.to_owned());
-        tokio::spawn(async move { let _ = envs.python(&EnvSpec::Dir(dir), &client).await; });
+        tokio::spawn(async move {
+            let _ = envs.python(&EnvSpec::Dir(dir), &client).await;
+        });
     };
-    for dir in workers.iter().filter_map(|w| w.env.as_deref().map(PathBuf::from)).filter(|d| d.join("uv.lock").is_file()) {
+    for dir in workers
+        .iter()
+        .filter_map(|w| w.env.as_deref().map(PathBuf::from))
+        .filter(|d| d.join("uv.lock").is_file())
+    {
         spawn(&envs, dir, &client);
     }
     if let Some(tar) = bundle {
         tokio::spawn(async move {
             let _hold = envs.hold(tar.clone());
             let Ok(root) = envs.bundle_env(&tar, std::path::Path::new("_fg_envs")).await else { return };
-            for dir in std::fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.join("uv.lock").is_file()) {
+            for dir in std::fs::read_dir(&root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|d| d.join("uv.lock").is_file())
+            {
                 spawn(&envs, dir, &client);
             }
         });

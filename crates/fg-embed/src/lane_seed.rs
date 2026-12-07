@@ -99,6 +99,7 @@ pub fn load_seed_batches(seed: &TableSeed) -> Result<Vec<RecordBatch>> {
         }
         TableSeed::Jsonl(path) => read_jsonl_batches(path),
         TableSeed::Parquet(spec) => read_parquet_batches(Path::new(spec)),
+        TableSeed::Store(_) => Ok(vec![]),
     }
 }
 
@@ -338,11 +339,8 @@ async fn sync_external_parquet(
             });
         }
     }
-    let retired: Vec<(fg_model::ids::TableId, fg_model::ids::FileId)> = live_ext
-        .iter()
-        .filter(|f| !kept_ids.contains(&f.id))
-        .map(|f| (tid, f.id))
-        .collect();
+    let retired: Vec<(fg_model::ids::TableId, fg_model::ids::FileId)> =
+        live_ext.iter().filter(|f| !kept_ids.contains(&f.id)).map(|f| (tid, f.id)).collect();
     if added.is_empty() && retired.is_empty() && head.is_some() {
         return Ok(true);
     }

@@ -130,7 +130,8 @@ fn copy_reached_local_py(
         if py_path.is_file() {
             copy_if_under_root(&py_path)?;
         }
-        let py_root = if py_path.is_dir() { py_path.as_path() } else { py_path.parent().unwrap_or(entry_dir) };
+        let py_root =
+            if py_path.is_dir() { py_path.as_path() } else { py_path.parent().unwrap_or(entry_dir) };
         for sym in syms {
             if let Some((_, reached)) = fg_lane::op_key_for_path(&py_path, &sym.name) {
                 for label in reached {
@@ -227,15 +228,27 @@ fn render_pruned_manifest(manifest: &FgManifest, sources: &BTreeMap<String, Stri
     }
     for (name, prof) in &manifest.profiles {
         out.push_str(&format!("\n[profiles.{}]\n", fmt_key(name)?));
-        if let Some(v) = &prof.store { out.push_str(&format!("store = {}\n", q(v)?)); }
-        if let Some(v) = &prof.cluster { out.push_str(&format!("cluster = {}\n", q(v)?)); }
-        if let Some(v) = &prof.project { out.push_str(&format!("project = {}\n", q(v)?)); }
+        if let Some(v) = &prof.store {
+            out.push_str(&format!("store = {}\n", q(v)?));
+        }
+        if let Some(v) = &prof.cluster {
+            out.push_str(&format!("cluster = {}\n", q(v)?));
+        }
+        if let Some(v) = &prof.project {
+            out.push_str(&format!("project = {}\n", q(v)?));
+        }
     }
     for cg in &manifest.codegen {
         out.push_str("\n[[codegen]]\n");
-        if !cg.file.is_empty() { out.push_str(&format!("file = {}\n", q(&cg.file)?)); }
-        if !cg.out.is_empty() { out.push_str(&format!("out = {}\n", q(&cg.out)?)); }
-        if !cg.style.is_empty() { out.push_str(&format!("style = {}\n", q(&cg.style)?)); }
+        if !cg.file.is_empty() {
+            out.push_str(&format!("file = {}\n", q(&cg.file)?));
+        }
+        if !cg.out.is_empty() {
+            out.push_str(&format!("out = {}\n", q(&cg.out)?));
+        }
+        if !cg.style.is_empty() {
+            out.push_str(&format!("style = {}\n", q(&cg.style)?));
+        }
     }
     Ok(out)
 }

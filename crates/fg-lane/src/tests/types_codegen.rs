@@ -135,7 +135,8 @@ def train_sft(rows):
     assert_eq!(met_schema.columns.get("step").map(String::as_str), Some("int"));
 
     let lowered = lower(&resolved, &report);
-    let raw_init = lowered.tables.iter().find(|t| t.name == "main.main.raw_clips").expect("raw_clips TableInit");
+    let raw_init =
+        lowered.tables.iter().find(|t| t.name == "main.main.raw_clips").expect("raw_clips TableInit");
     assert!(raw_init.options.create_only);
     assert!(raw_init.options.disk_cache == Some(true));
     assert_eq!(raw_init.fields.len(), 5);
@@ -261,7 +262,10 @@ def summarize(rows: Iterator[ScoreProto]) -> float:
     )
     .unwrap();
     let diags = check(&load_project(&whole_tbl).unwrap(), false).unwrap_err();
-    assert!(diags.iter().any(|d| d.message.contains("cannot pass whole table 'clips' to 'score_one'")), "{diags:?}");
+    assert!(
+        diags.iter().any(|d| d.message.contains("cannot pass whole table 'clips' to 'score_one'")),
+        "{diags:?}"
+    );
 
     // Fail: missing required field `score` on stream
     let bad_missing = dir.path().join("missing.tlane");
@@ -443,10 +447,7 @@ fn sql_hygiene_forbids_union_and_query_macros_and_strict_unnest() {
         false,
     )
     .unwrap_err();
-    assert!(
-        macro_err.iter().any(|d| d.message.contains("cannot return sql directly")),
-        "{macro_err:?}"
-    );
+    assert!(macro_err.iter().any(|d| d.message.contains("cannot return sql directly")), "{macro_err:?}");
 
     let unnest_src = "let a $= { id: str }\nlet v $= sql`SELECT unnest(id) AS x FROM ${a}`\n";
     assert!(write_and_check("un.tlane", unnest_src, false).is_ok());
@@ -457,7 +458,10 @@ fn sql_hygiene_forbids_union_and_query_macros_and_strict_unnest() {
     let alias_bad = "let a $= { id: str }\nlet v $= sql`SELECT s.id FROM ${a} s WHERE s.id <> ''`\n";
     assert!(write_and_check("ab.tlane", alias_bad, false).is_ok());
     let alias_err = write_and_check("ab.tlane", alias_bad, true).unwrap_err();
-    assert!(alias_err.iter().any(|d| d.message.contains("single-letter SQL table alias 's'")), "{alias_err:?}");
+    assert!(
+        alias_err.iter().any(|d| d.message.contains("single-letter SQL table alias 's'")),
+        "{alias_err:?}"
+    );
 
     // Inline SQL expression + WHERE/JOIN + string literal 'UNION' must pass even in strict mode.
     let ok_src = "let a $= { id: str }\nlet v $= sql`SELECT lower(trim(src.id)) AS x, 'UNION ALL' AS tag FROM ${a} src WHERE src.id <> ''`\n";
@@ -475,10 +479,12 @@ fn check_rejects_dict_and_undeclared_custom_types() {
     };
 
     // 1. Single flat `dict` / `dict[str, int]` is allowed; nested `dict[str, dict[...]]` & `list[dict[...]]` are rejected.
-    assert!(check_src("flat_dict.tlane", "let t $= {\n  id: str\n  meta: dict[str, int]\n  raw: dict\n}\n").is_ok());
-    for (idx, bad_ty) in ["dict[str, dict[str, int]]", "list[dict[str, int]]", "list[dict]"]
-        .iter()
-        .enumerate()
+    assert!(
+        check_src("flat_dict.tlane", "let t $= {\n  id: str\n  meta: dict[str, int]\n  raw: dict\n}\n")
+            .is_ok()
+    );
+    for (idx, bad_ty) in
+        ["dict[str, dict[str, int]]", "list[dict[str, int]]", "list[dict]"].iter().enumerate()
     {
         let src = format!("let t $= {{\n  id: str\n  meta: {bad_ty}\n}}\n");
         let err = check_src(&format!("bad_dict_{idx}.tlane"), &src).unwrap_err();
@@ -489,7 +495,8 @@ fn check_rejects_dict_and_undeclared_custom_types() {
     }
 
     // 2. Undeclared custom type `FetchedPage` or `list[FetchedPage]` is rejected.
-    let err_undecl = check_src("undecl.tlane", "let t $= {\n  id: str\n  page: FetchedPage\n}\n").unwrap_err();
+    let err_undecl =
+        check_src("undecl.tlane", "let t $= {\n  id: str\n  page: FetchedPage\n}\n").unwrap_err();
     assert!(
         err_undecl.iter().any(|d| d.message.contains("undeclared custom type 'FetchedPage'")),
         "expected undeclared custom type error, got {err_undecl:?}"
@@ -657,7 +664,9 @@ let merged $= [...a, ...b]
     )
     .unwrap_err();
     assert!(
-        err.iter().any(|d| d.message.contains("multi-writer table 'merged'") && d.message.contains("missing: score") && d.message.contains("extra: label")),
+        err.iter().any(|d| d.message.contains("multi-writer table 'merged'")
+            && d.message.contains("missing: score")
+            && d.message.contains("extra: label")),
         "expected mismatch error, got {err:?}"
     );
 
@@ -672,7 +681,9 @@ let merged $= [...a, ...b]
     )
     .unwrap_err();
     assert!(
-        err_ty.iter().any(|d| d.message.contains("multi-writer table 'merged'") && d.message.contains("column 'val'")),
+        err_ty
+            .iter()
+            .any(|d| d.message.contains("multi-writer table 'merged'") && d.message.contains("column 'val'")),
         "expected type mismatch error, got {err_ty:?}"
     );
 
@@ -727,7 +738,8 @@ let merged $= Unified {
     )
     .unwrap_err();
     assert!(
-        err_req.iter().any(|d| d.message.contains("multi-writer table 'merged'") && d.message.contains("missing required field 'score'")),
+        err_req.iter().any(|d| d.message.contains("multi-writer table 'merged'")
+            && d.message.contains("missing required field 'score'")),
         "expected missing required field error, got {err_req:?}"
     );
 }
@@ -1063,7 +1075,9 @@ let only_dogs = sql`SELECT rec._id, rec.bundle.dogs AS d FROM ${rows} rec`
     .unwrap();
     let rep = check(&load_project(&disjoint).unwrap(), true).expect("disjoint readers is a warning");
     assert!(
-        rep.warnings.iter().any(|w| w.message.contains("column 'rows.bundle' (type 'Everything') has disjoint field readers")),
+        rep.warnings.iter().any(|w| w
+            .message
+            .contains("column 'rows.bundle' (type 'Everything') has disjoint field readers")),
         "expected disjoint-reader warning, got {:?}",
         rep.warnings
     );

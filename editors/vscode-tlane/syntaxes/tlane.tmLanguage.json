@@ -533,7 +533,7 @@
         },
         {
           "name": "support.function.builtin.tlane",
-          "match": "\\b(?:python|remote|secret|env|param|from_jsonl|from_parquet)\\b(?=\\s*\\()"
+          "match": "\\b(?:python|remote|secret|env|param|from_jsonl|from_parquet|from_store)\\b(?=\\s*\\()"
         },
         {
           "name": "support.class.builtin.tlane",

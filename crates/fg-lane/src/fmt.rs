@@ -217,8 +217,19 @@ fn format_sql_block(sql: &str, base_indent: usize) -> String {
 
 fn format_sql_rest(rest: &str, base: &str, cont: &str, out: &mut String) {
     let major = [
-        "FROM ", "LEFT JOIN ", "RIGHT JOIN ", "INNER JOIN ", "FULL JOIN ", "CROSS JOIN ",
-        "JOIN ", "WHERE ", "GROUP BY ", "HAVING ", "ORDER BY ", "LIMIT ", "UNION",
+        "FROM ",
+        "LEFT JOIN ",
+        "RIGHT JOIN ",
+        "INNER JOIN ",
+        "FULL JOIN ",
+        "CROSS JOIN ",
+        "JOIN ",
+        "WHERE ",
+        "GROUP BY ",
+        "HAVING ",
+        "ORDER BY ",
+        "LIMIT ",
+        "UNION",
     ];
     for raw in rest.lines() {
         let l = raw.trim();
@@ -250,9 +261,13 @@ fn split_top_level_select(sql: &str) -> Option<(&str, &str)> {
     while i < bytes.len() {
         let ch = bytes[i];
         if in_sq {
-            if ch == b'\'' { in_sq = false; }
+            if ch == b'\'' {
+                in_sq = false;
+            }
         } else if in_dq {
-            if ch == b'"' { in_dq = false; }
+            if ch == b'"' {
+                in_dq = false;
+            }
         } else {
             match ch {
                 b'\'' => in_sq = true,
@@ -280,20 +295,38 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
     let (mut depth, mut in_sq, mut in_dq) = (0usize, false, false);
     for ch in s.chars() {
         if in_sq {
-            if ch == '\'' { in_sq = false; }
+            if ch == '\'' {
+                in_sq = false;
+            }
             cur.push(ch);
         } else if in_dq {
-            if ch == '"' { in_dq = false; }
+            if ch == '"' {
+                in_dq = false;
+            }
             cur.push(ch);
         } else {
             match ch {
-                '\'' => { in_sq = true; cur.push(ch); }
-                '"' => { in_dq = true; cur.push(ch); }
-                '(' | '[' | '{' => { depth += 1; cur.push(ch); }
-                ')' | ']' | '}' => { depth = depth.saturating_sub(1); cur.push(ch); }
+                '\'' => {
+                    in_sq = true;
+                    cur.push(ch);
+                }
+                '"' => {
+                    in_dq = true;
+                    cur.push(ch);
+                }
+                '(' | '[' | '{' => {
+                    depth += 1;
+                    cur.push(ch);
+                }
+                ')' | ']' | '}' => {
+                    depth = depth.saturating_sub(1);
+                    cur.push(ch);
+                }
                 ',' if depth == 0 => {
                     let t = cur.trim();
-                    if !t.is_empty() { parts.push(t.to_string()); }
+                    if !t.is_empty() {
+                        parts.push(t.to_string());
+                    }
                     cur.clear();
                 }
                 _ => cur.push(ch),
@@ -301,7 +334,9 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
         }
     }
     let t = cur.trim();
-    if !t.is_empty() { parts.push(t.to_string()); }
+    if !t.is_empty() {
+        parts.push(t.to_string());
+    }
     parts
 }
 
@@ -310,11 +345,15 @@ fn collapse_ws(s: &str) -> String {
     let (mut in_sq, mut in_dq, mut prev_ws) = (false, false, false);
     for ch in s.trim().chars() {
         if in_sq {
-            if ch == '\'' { in_sq = false; }
+            if ch == '\'' {
+                in_sq = false;
+            }
             out.push(ch);
             prev_ws = false;
         } else if in_dq {
-            if ch == '"' { in_dq = false; }
+            if ch == '"' {
+                in_dq = false;
+            }
             out.push(ch);
             prev_ws = false;
         } else if ch == '\'' {

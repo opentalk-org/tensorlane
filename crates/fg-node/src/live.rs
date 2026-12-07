@@ -3,7 +3,7 @@
 use super::inbox::Writers;
 use crate::engine::Event;
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array};
-use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, FieldRef, Schema};
 use datafusion::arrow::compute::{filter_record_batch, interleave, take, take_record_batch};
 use fg_model::Result;
 use fg_model::ids::{GenId, Pos, PosRange, TableId};
@@ -370,16 +370,4 @@ pub(crate) fn untyped(t: &DataType) -> bool {
         DataType::Struct(fields) => fields.is_empty() || fields.iter().any(|f| untyped(f.data_type())),
         _ => false,
     }
-}
-
-pub(crate) fn retyped(old: &SchemaRef, new: &SchemaRef) -> Result<SchemaRef> {
-    let field = |f: &FieldRef| match new.field_with_name(f.name()) {
-        Ok(n) if untyped(f.data_type()) => {
-            let ty = schema::widen(f.name(), f.data_type(), n.data_type())?;
-            Ok(Arc::new(f.as_ref().clone().with_data_type(ty).with_metadata(n.metadata().clone())))
-        }
-        _ => Ok(f.clone()),
-    };
-    let fields = old.fields().iter().map(field).collect::<Result<Vec<_>>>()?;
-    Ok(Arc::new(Schema::new_with_metadata(fields, old.metadata().clone())))
 }

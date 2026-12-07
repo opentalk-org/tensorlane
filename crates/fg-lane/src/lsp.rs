@@ -39,7 +39,9 @@ pub fn serve_stdio_with_handler(
             if let Some(id) = id {
                 let out = match res {
                     Ok(v) => ok(Some(id), v),
-                    Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": e } }),
+                    Err(e) => {
+                        json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": e } })
+                    }
                 };
                 write_message(&mut writer, &out)?;
             }
@@ -242,12 +244,7 @@ fn init_result() -> Value {
     })
 }
 
-fn analyze_doc(
-    uri: String,
-    text: String,
-    overrides: &HashMap<PathBuf, String>,
-    strict: bool,
-) -> DocState {
+fn analyze_doc(uri: String, text: String, overrides: &HashMap<PathBuf, String>, strict: bool) -> DocState {
     let mut doc = DocState { path: uri_to_path(&uri), uri, text, ast: None, report: None, diags: Vec::new() };
     let file = match parse(&doc.text) {
         Ok(f) => f,
@@ -271,7 +268,9 @@ fn analyze_doc(
         },
         _ => match resolve_file(file) {
             Ok(mut r) => {
-                if let Some(p) = &doc.path { r.entry = p.clone(); }
+                if let Some(p) = &doc.path {
+                    r.entry = p.clone();
+                }
                 r
             }
             Err(e) => {
@@ -341,12 +340,7 @@ fn hover(doc: &DocState, line: u32, ch: u32) -> Value {
             };
             (bucket, (*k).clone())
         });
-        let max_decl = fields
-            .iter()
-            .map(|(k, v, _)| k.len() + 2 + v.len())
-            .max()
-            .unwrap_or(10)
-            .min(40);
+        let max_decl = fields.iter().map(|(k, v, _)| k.len() + 2 + v.len()).max().unwrap_or(10).min(40);
         let body: Vec<String> = fields
             .into_iter()
             .map(|(k, v, op)| match op {
@@ -358,7 +352,10 @@ fn hover(doc: &DocState, line: u32, ch: u32) -> Value {
                 None => format!("  {k}: {v};"),
             })
             .collect();
-        Some(format!("**{kind}** `{word}`\n\n```typescript\ninterface {word} {{\n{}\n}}\n```", body.join("\n")))
+        Some(format!(
+            "**{kind}** `{word}`\n\n```typescript\ninterface {word} {{\n{}\n}}\n```",
+            body.join("\n")
+        ))
     } else if let Some(fs) = rep.records.get(&word) {
         let rows: Vec<_> = fs.iter().map(|f| format!("  {}: {};", f.name, f.annotation)).collect();
         Some(format!("**type** `{word}`\n\n```typescript\ninterface {word} {{\n{}\n}}\n```", rows.join("\n")))

@@ -83,9 +83,7 @@ pub(crate) fn collect_origins(
 /// `<namespace>.<table>` (and thus the same `<project>.<namespace>.<table>`).
 pub(crate) fn check_global_collisions(resolved: &Resolved, report: &CheckReport, diags: &mut Vec<Diag>) {
     let is_named_table = |flat: &str| {
-        report.tables.contains_key(flat)
-            || report.views.contains(flat)
-            || report.splits.contains(flat)
+        report.tables.contains_key(flat) || report.views.contains(flat) || report.splits.contains(flat)
     };
     let mut seen: BTreeMap<(String, String), (&Path, Span)> = BTreeMap::new();
     for (flat, origin) in &resolved.origins {
@@ -195,11 +193,7 @@ fn has_table(lowered: &Lowered, name: &str) -> bool {
 
 /// Quote a SQL identifier if it contains `.` (for `<project>.<namespace>.<table>` in DataFusion).
 pub(crate) fn quote_if_dotted(name: &str) -> String {
-    if name.contains('.') {
-        format!("\"{}\"", name.replace('"', "\"\""))
-    } else {
-        name.to_string()
-    }
+    if name.contains('.') { format!("\"{}\"", name.replace('"', "\"\"")) } else { name.to_string() }
 }
 
 /// Propagate call-site `BindingOrigin` to bindings expanded inside a `fn` body.
@@ -223,15 +217,6 @@ pub(crate) fn record_fn_origins(
             }
         }
     }
-}
-
-/// Reverse-lookup a global store name back to its local `.tlane` binding name (or itself if unmapped).
-pub(crate) fn rev_local(lowered: &Lowered, global: &str) -> String {
-    lowered
-        .table_names
-        .iter()
-        .find_map(|(l, g)| (g == global).then(|| l.clone()))
-        .unwrap_or_else(|| global.to_owned())
 }
 
 /// Pre-populate `local -> global` table/view mappings before lowering so forward references inside

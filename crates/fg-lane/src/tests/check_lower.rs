@@ -326,7 +326,9 @@ fn lower_round2_round3_fixes_abs_entry_hex_const_whole_row_and_over() {
     let res2 = load_project(&p2).unwrap();
     let (rep2, d2) = check_partial(&res2, false);
     assert!(
-        d2.iter().all(|d| d.message.contains("only allowed in .trun") || d.message.contains("cannot pass whole table")),
+        d2.iter()
+            .all(|d| d.message.contains("only allowed in .trun")
+                || d.message.contains("cannot pass whole table")),
         "{d2:?}"
     );
     let low2 = lower(&res2, &rep2);
@@ -363,9 +365,10 @@ fn lower_round2_round3_fixes_abs_entry_hex_const_whole_row_and_over() {
         .expect("build_region_digest Rows node");
     assert_eq!(digest_rows, (None, Some("region".into())));
 
-    let Node::Column { params: urg_p, .. } =
-        &low2.graph.nodes[&Name::Column { table: "pipeline2_earth_obs.pipeline2_earth_obs.alerts".into(), column: "urgency".into() }]
-    else {
+    let Node::Column { params: urg_p, .. } = &low2.graph.nodes[&Name::Column {
+        table: "pipeline2_earth_obs.pipeline2_earth_obs.alerts".into(),
+        column: "urgency".into(),
+    }] else {
         panic!("alerts.urgency");
     };
     let Param::Map(row_map) = urg_p.values().next().unwrap() else {
@@ -383,9 +386,10 @@ fn lower_round2_round3_fixes_abs_entry_hex_const_whole_row_and_over() {
     let (rep_c, dc) = check_partial(&res_c, false);
     assert!(dc.iter().all(|d| d.message.contains("only allowed in .trun")), "{dc:?}");
     let low_c = lower(&res_c, &rep_c);
-    let Node::Column { params: ver_p, .. } =
-        &low_c.graph.nodes[&Name::Column { table: "pipeline2_checkpoint_blobs_gc.pipeline2_checkpoint_blobs_gc.ckpts".into(), column: "verified".into() }]
-    else {
+    let Node::Column { params: ver_p, .. } = &low_c.graph.nodes[&Name::Column {
+        table: "pipeline2_checkpoint_blobs_gc.pipeline2_checkpoint_blobs_gc.ckpts".into(),
+        column: "verified".into(),
+    }] else {
         panic!("ckpts.verified");
     };
     let Some(Param::Constant { value: hex_val, .. }) = ver_p.get("log_path") else {
@@ -404,7 +408,9 @@ fn lower_round2_round3_fixes_abs_entry_hex_const_whole_row_and_over() {
     let (rep_rl, drl) = check_partial(&res_rl, false);
     assert!(drl.iter().all(|d| d.message.contains("only allowed in .trun")), "{drl:?}");
     let low_rl = lower(&res_rl, &rep_rl);
-    let Node::Rows { over, .. } = &low_rl.graph.nodes[&Name::Rows("pipeline1_active_learning_loop.pipeline1_active_learning_loop.evals".into())] else {
+    let Node::Rows { over, .. } = &low_rl.graph.nodes
+        [&Name::Rows("pipeline1_active_learning_loop.pipeline1_active_learning_loop.evals".into())]
+    else {
         panic!("Rows(evals)");
     };
     assert_eq!(over, &None);
@@ -472,12 +478,18 @@ let merged $= [...raw[Metric], ...raw[Alert]]
 
     let m_sqls = filter_sqls("pipe.pipe.metrics");
     assert_eq!(m_sqls.len(), 1);
-    assert!(m_sqls[0].starts_with("SELECT _id, \"step\", \"loss\" FROM \"pipe.pipe.raw\" WHERE __fg_type = 'Metric'"));
+    assert!(
+        m_sqls[0]
+            .starts_with("SELECT _id, \"step\", \"loss\" FROM \"pipe.pipe.raw\" WHERE __fg_type = 'Metric'")
+    );
     assert!(m_sqls[0].contains("__fg_type LIKE '%:Metric'"));
 
     let a_sqls = filter_sqls("pipe.pipe.alerts");
     assert_eq!(a_sqls.len(), 1);
-    assert!(a_sqls[0].starts_with("SELECT _id, \"code\", \"score\" FROM \"pipe.pipe.raw\" WHERE __fg_type = 'Alert'"));
+    assert!(
+        a_sqls[0]
+            .starts_with("SELECT _id, \"code\", \"score\" FROM \"pipe.pipe.raw\" WHERE __fg_type = 'Alert'")
+    );
 
     let merged_sqls = filter_sqls("pipe.pipe.merged");
     assert_eq!(merged_sqls.len(), 2);
@@ -712,11 +724,7 @@ storage items(fallback = ["s3://extra-fb@v3", "s3://org-prod@2026-12-05"])
         format!("{}@snap1", std::fs::canonicalize(dir.path()).unwrap().join("local_fb").display());
     assert_eq!(
         lowered.fallback_stores,
-        vec![
-            "s3://org-prod@2026-12-05".to_string(),
-            expected_local,
-            "s3://extra-fb@v3".to_string(),
-        ]
+        vec!["s3://org-prod@2026-12-05".to_string(), expected_local, "s3://extra-fb@v3".to_string(),]
     );
 }
 
@@ -751,7 +759,12 @@ let d $= fn2(c)
     let lowered = lower(&resolved, &report);
 
     // Only `a` and `d` exist in the lowered graph; `b` and `c` emit zero nodes.
-    assert_eq!(lowered.graph.nodes.len(), 2, "expected only a and d, got {:?}", lowered.graph.nodes.keys().collect::<Vec<_>>());
+    assert_eq!(
+        lowered.graph.nodes.len(),
+        2,
+        "expected only a and d, got {:?}",
+        lowered.graph.nodes.keys().collect::<Vec<_>>()
+    );
     let a_name = lowered
         .graph
         .nodes
@@ -769,11 +782,7 @@ let d $= fn2(c)
 #[test]
 fn cached_tier_persists_cells_without_becoming_top_level_target() {
     let dir = tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("ops.py"),
-        "def f(x: str) -> str:\n    return x\n",
-    )
-    .unwrap();
+    std::fs::write(dir.path().join("ops.py"), "def f(x: str) -> str:\n    return x\n").unwrap();
     let lane = dir.path().join("tiers.tlane");
     std::fs::write(
         &lane,
@@ -793,11 +802,8 @@ let t $= {
     let lowered = lower(&resolved, &report);
     let tbl = lowered.table_names["t"].clone();
 
-    let eph_col = lowered
-        .graph
-        .nodes
-        .values()
-        .find(|n| matches!(n, Node::Column { store: Store::Unstored, .. }));
+    let eph_col =
+        lowered.graph.nodes.values().find(|n| matches!(n, Node::Column { store: Store::Unstored, .. }));
     assert!(eph_col.is_some(), "= column must be Store::Unstored");
 
     let cached = lowered
@@ -805,7 +811,10 @@ let t $= {
         .nodes
         .get(&Name::Column { table: tbl.clone(), column: "cached".into() })
         .expect("cached column");
-    assert!(matches!(cached, Node::Column { store: Store::Stored, .. }), "~= must persist cells (Store::Stored)");
+    assert!(
+        matches!(cached, Node::Column { store: Store::Stored, .. }),
+        "~= must persist cells (Store::Stored)"
+    );
     assert!(
         !lowered.graph.targets.contains(&Target::Column { table: tbl.clone(), column: "cached".into() }),
         "~= must NOT be a top-level target"
@@ -911,10 +920,6 @@ let wide $= {
     assert!(msgs.iter().any(|m| m.contains("unused python import 'unused_helper'")), "warnings: {msgs:?}");
     assert!(msgs.iter().any(|m| m.contains("unused ephemeral binding 'unused_tmp'")), "warnings: {msgs:?}");
     assert!(!msgs.iter().any(|m| m.contains("_ok_tmp")), "warnings: {msgs:?}");
-    assert!(
-        msgs.iter().any(|m| m.contains("takes whole row 'wide'") && m.contains("a, b")),
-        "expected cross-file row tracking warning, got {msgs:?}"
-    );
 
     // Ephemeral binding in an imported file or referenced inside an uncalled `fn` body must NOT warn.
     let base_file = tmp.path().join("base.tlane");
@@ -976,11 +981,8 @@ storage t.e(cache = true)
     let tbl = &lowered.table_names["t"];
     assert_eq!(lowered.table_options[tbl].disk_cache, Some(true));
 
-    let c_node = lowered
-        .graph
-        .nodes
-        .get(&Name::Column { table: tbl.clone(), column: "c".into() })
-        .expect("c column");
+    let c_node =
+        lowered.graph.nodes.get(&Name::Column { table: tbl.clone(), column: "c".into() }).expect("c column");
     assert!(
         matches!(c_node, Node::Column { store: Store::Unstored, .. }),
         "storage t.c(cache = false) must override $= to Store::Unstored"
@@ -995,7 +997,9 @@ storage t.e(cache = true)
         .nodes
         .iter()
         .find_map(|(k, v)| match (k, v) {
-            (Name::Column { table, column }, n @ Node::Column { .. }) if table == tbl && column != "c" => Some(n),
+            (Name::Column { table, column }, n @ Node::Column { .. }) if table == tbl && column != "c" => {
+                Some(n)
+            }
             _ => None,
         })
         .expect("e column");

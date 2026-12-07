@@ -88,13 +88,7 @@ fn resolve_col_ref(
         .as_deref()
         .and_then(|r| alias_to_table.get(r).or_else(|| ident_to_table.get(r)))
         .cloned()
-        .or_else(|| {
-            if ident_to_table.len() == 1 {
-                ident_to_table.values().next().cloned()
-            } else {
-                None
-            }
-        })?;
+        .or_else(|| if ident_to_table.len() == 1 { ident_to_table.values().next().cloned() } else { None })?;
     Some((src_table, col.name.clone()))
 }
 
@@ -203,15 +197,14 @@ fn find_top_projection(plan: &LogicalPlan) -> Option<&lance::deps::datafusion::l
 }
 
 fn sanitize_ident(s: &str) -> String {
-    let clean: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    let clean: String =
+        s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
     if clean.is_empty() { "_t".into() } else { clean }
 }
 
 fn substitute_sql_params(sql: &str, params: &[Arg], vars: &BTreeMap<String, Expr>) -> String {
-    let map: HashMap<&str, String> = params
-        .iter()
-        .filter_map(|a| Some((a.name.as_deref()?, sql_param_literal(&a.value, vars))))
-        .collect();
+    let map: HashMap<&str, String> =
+        params.iter().filter_map(|a| Some((a.name.as_deref()?, sql_param_literal(&a.value, vars)))).collect();
     if map.is_empty() {
         return sql.to_string();
     }
@@ -272,17 +265,31 @@ fn sql_param_literal(value: &Expr, vars: &BTreeMap<String, Expr>) -> String {
         Expr::Ident(name, _) => vars.get(name).map_or_else(|| "0".into(), |v| sql_param_literal(v, vars)),
         Expr::Lit(Lit::Int(n), _) => n.to_string(),
         Expr::Lit(Lit::Float(f), _) => format!("{f:?}"),
-        Expr::Lit(Lit::Bool(b), _) => if *b { "true".into() } else { "false".into() },
+        Expr::Lit(Lit::Bool(b), _) => {
+            if *b {
+                "true".into()
+            } else {
+                "false".into()
+            }
+        }
         Expr::Lit(Lit::Str(s), _) => format!("'{}'", s.replace('\'', "''")),
         Expr::List(xs, _) => {
             let elems: Vec<String> = xs
                 .iter()
                 .map(|x| match x {
-                    Expr::Ident(name, _) => vars.get(name).map_or_else(|| "''".into(), |v| sql_param_literal(v, vars)),
+                    Expr::Ident(name, _) => {
+                        vars.get(name).map_or_else(|| "''".into(), |v| sql_param_literal(v, vars))
+                    }
                     Expr::Lit(Lit::Str(s), _) => format!("'{}'", s.replace('\'', "''")),
                     Expr::Lit(Lit::Int(n), _) => n.to_string(),
                     Expr::Lit(Lit::Float(f), _) => format!("{f:?}"),
-                    Expr::Lit(Lit::Bool(b), _) => if *b { "true".into() } else { "false".into() },
+                    Expr::Lit(Lit::Bool(b), _) => {
+                        if *b {
+                            "true".into()
+                        } else {
+                            "false".into()
+                        }
+                    }
                     _ => "''".into(),
                 })
                 .collect();
@@ -386,9 +393,19 @@ fn strip_optional(ty: &str) -> (&str, bool) {
 fn arrow_to_tlane(dt: &DataType, nullable: bool, struct_names: &HashMap<Vec<String>, String>) -> String {
     let base = match dt {
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "str".into(),
-        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
-        | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => "int".into(),
-        DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => "float".into(),
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => "int".into(),
+        DataType::Float16
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _) => "float".into(),
         DataType::Boolean => "bool".into(),
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "bytes".into(),
         DataType::Timestamp(_, _) => "timestamp".into(),
@@ -397,7 +414,9 @@ fn arrow_to_tlane(dt: &DataType, nullable: bool, struct_names: &HashMap<Vec<Stri
             format!("list[{}]", arrow_to_tlane(f.data_type(), f.is_nullable(), struct_names))
         }
         DataType::Map(entries, _) => {
-            if let DataType::Struct(fs) = entries.data_type() && fs.len() == 2 {
+            if let DataType::Struct(fs) = entries.data_type()
+                && fs.len() == 2
+            {
                 let kt = arrow_to_tlane(fs[0].data_type(), false, struct_names);
                 let vt = arrow_to_tlane(fs[1].data_type(), fs[1].is_nullable(), struct_names);
                 format!("dict[{kt}, {vt}]")
@@ -413,11 +432,7 @@ fn arrow_to_tlane(dt: &DataType, nullable: bool, struct_names: &HashMap<Vec<Stri
         DataType::Null => "None".into(),
         _ => "str".into(),
     };
-    if nullable && base != "None" && !base.ends_with('?') {
-        format!("{base}?")
-    } else {
-        base
-    }
+    if nullable && base != "None" && !base.ends_with('?') { format!("{base}?") } else { base }
 }
 
 #[cfg(test)]
@@ -445,7 +460,10 @@ mod tests {
     #[test]
     fn sql_types_fidelity_and_tvar_params() {
         let recs = BTreeMap::new();
-        assert_eq!(tlane_to_arrow("timestamp", &recs, 0), (DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None), false));
+        assert_eq!(
+            tlane_to_arrow("timestamp", &recs, 0),
+            (DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None), false)
+        );
         assert_eq!(tlane_to_arrow("date", &recs, 0), (DataType::Date32, false));
         assert_eq!(strip_optional("NotRequired[str]"), ("str", true));
         assert_eq!(strip_optional("NotRequired[int | None]"), ("int", true));
@@ -453,7 +471,10 @@ mod tests {
         assert!(matches!(tlane_to_arrow("Dict[str, int]", &recs, 0).0, DataType::Map(_, false)));
 
         let sn = HashMap::new();
-        assert_eq!(arrow_to_tlane(&DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None), false, &sn), "timestamp");
+        assert_eq!(
+            arrow_to_tlane(&DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None), false, &sn),
+            "timestamp"
+        );
         assert_eq!(arrow_to_tlane(&DataType::Date32, false, &sn), "date");
         assert_eq!(arrow_to_tlane(&DataType::Date64, true, &sn), "date?");
         assert_eq!(arrow_to_tlane(&DataType::Decimal128(10, 2), false, &sn), "float");
@@ -464,6 +485,9 @@ mod tests {
             value: Expr::Ident("min_score".into(), Span::default()),
             span: Span::default(),
         }];
-        assert_eq!(substitute_sql_params("SELECT * FROM t WHERE s >= :thresh", &params, &vars), "SELECT * FROM t WHERE s >= 0.75");
+        assert_eq!(
+            substitute_sql_params("SELECT * FROM t WHERE s >= :thresh", &params, &vars),
+            "SELECT * FROM t WHERE s >= 0.75"
+        );
     }
 }

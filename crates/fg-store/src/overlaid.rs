@@ -64,7 +64,8 @@ impl Part {
             .map(|(j, _)| self.schema.field(j).name().clone())
             .collect();
         if let Some(ext) = &self.ext {
-            return crate::ext_parquet::stream_shard(ext.clone(), self.frag_id, data, self.rows.clone()).await;
+            return crate::ext_parquet::stream_shard(ext.clone(), self.frag_id, data, self.rows.clone())
+                .await;
         }
         let ds = self.ds.as_ref().expect("lance part has dataset");
         let fragment = self.fragment.as_ref().expect("lance part has fragment");

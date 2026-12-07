@@ -188,7 +188,8 @@ pub(crate) async fn context_as(
     });
     let default = ctx.catalog("datafusion").expect("the default catalog exists");
     default.register_schema("public", tables.clone()).ctx("sql")?;
-    let all_names: Vec<String> = rows.iter().filter(|t| t.kind != TableKind::System).map(|t| t.name.clone()).collect();
+    let all_names: Vec<String> =
+        rows.iter().filter(|t| t.kind != TableKind::System).map(|t| t.name.clone()).collect();
     functions::register_dotted_catalogs(&ctx, &tables, &all_names);
     let fg = Arc::new(system::Fg::new(store.clone(), catalog.clone(), session.clone()));
     default.register_schema("fg", fg).ctx("sql")?;

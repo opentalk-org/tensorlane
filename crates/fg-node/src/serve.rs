@@ -165,7 +165,9 @@ pub(crate) async fn past_blobs(stream: &Stream, blobs: Option<&(Store, Puts)>) -
                     let (mut hasher, mut got) = (blake3::Hasher::new(), 0u64);
                     while got < put.len {
                         let Some(Msg::Batch(b)) = stream.recv().await? else {
-                            return Err(Error::Invalid("a BlobPut's bytes come as Batch [data] pieces".into()));
+                            return Err(Error::Invalid(
+                                "a BlobPut's bytes come as Batch [data] pieces".into(),
+                            ));
                         };
                         let data = b
                             .column(0)
@@ -173,7 +175,8 @@ pub(crate) async fn past_blobs(stream: &Stream, blobs: Option<&(Store, Puts)>) -
                             .ok_or_else(|| Error::Invalid("a blob piece is not binary".into()))?;
                         for d in data.iter().flatten() {
                             hasher.update(d);
-                            tmp.write_all(d).map_err(|e| Error::Failed(format!("staging blob write: {e}")))?;
+                            tmp.write_all(d)
+                                .map_err(|e| Error::Failed(format!("staging blob write: {e}")))?;
                             got += d.len() as u64;
                         }
                     }
@@ -187,7 +190,9 @@ pub(crate) async fn past_blobs(stream: &Stream, blobs: Option<&(Store, Puts)>) -
                     let mut bytes = Vec::with_capacity(put.len as usize);
                     while (bytes.len() as u64) < put.len {
                         let Some(Msg::Batch(b)) = stream.recv().await? else {
-                            return Err(Error::Invalid("a BlobPut's bytes come as Batch [data] pieces".into()));
+                            return Err(Error::Invalid(
+                                "a BlobPut's bytes come as Batch [data] pieces".into(),
+                            ));
                         };
                         let data = b
                             .column(0)

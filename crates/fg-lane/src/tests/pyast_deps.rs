@@ -70,11 +70,8 @@ fn module_alias_import_walks_only_called_attribute() {
         "def used(x: int) -> int:\n    return x + 1\n\ndef unused(x: int) -> int:\n    return x - 1\n",
     )
     .unwrap();
-    fs::write(
-        root.join("ops.py"),
-        "import lib as l\n\ndef my_op(x: int) -> int:\n    return l.used(x)\n",
-    )
-    .unwrap();
+    fs::write(root.join("ops.py"), "import lib as l\n\ndef my_op(x: int) -> int:\n    return l.used(x)\n")
+        .unwrap();
 
     let (k1, reached) = op_key_for_path(&root.join("ops.py"), "my_op").unwrap();
     assert_eq!(reached, vec!["lib.py:used", "ops.py:my_op"]);
@@ -145,7 +142,8 @@ fn pep723_requires_python_and_tool_uv_change_op_key() {
 fn pep723_ignores_ambient_uv_lock() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
-    fs::write(root.join("uv.lock"), "version = 1\n[[package]]\nname = \"numpy\"\nversion = \"1.26.4\"\n").unwrap();
+    fs::write(root.join("uv.lock"), "version = 1\n[[package]]\nname = \"numpy\"\nversion = \"1.26.4\"\n")
+        .unwrap();
     fs::write(
         root.join("script.py"),
         "# /// script\n# dependencies = [\"numpy>=1.26\"]\n# ///\n\n\
@@ -154,7 +152,8 @@ fn pep723_ignores_ambient_uv_lock() {
     .unwrap();
     let (k1, _) = op_key_for_path(&root.join("script.py"), "my_op").unwrap();
 
-    fs::write(root.join("uv.lock"), "version = 1\n[[package]]\nname = \"numpy\"\nversion = \"2.0.0\"\n").unwrap();
+    fs::write(root.join("uv.lock"), "version = 1\n[[package]]\nname = \"numpy\"\nversion = \"2.0.0\"\n")
+        .unwrap();
     let (k2, _) = op_key_for_path(&root.join("script.py"), "my_op").unwrap();
     assert_eq!(k1, k2);
 }

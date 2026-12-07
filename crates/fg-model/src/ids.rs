@@ -157,13 +157,33 @@ pub enum Domain {
     Index,
     /// Recipe keys: an op key under its call-site constants.
     Recipe,
+    /// Value-edge content-addressed group hash.
+    Group,
+    /// Value-edge supergroup hash (256 groups).
+    Supergroup,
+    /// Value-edge transformation edge hash.
+    Edge,
+    /// Value-edge composed WHERE mask hash.
+    Mask,
 }
 
 impl Domain {
     /// The tags in variant order.
     pub fn tag(self) -> &'static [u8] {
-        let tags: [&[u8]; 8] =
-            [b"fg-op", b"fg-cell", b"fg-id", b"fg-stamp", b"fg-link", b"fg-input", b"fg-index", b"fg-recipe"];
+        let tags: [&[u8]; 12] = [
+            b"fg-op",
+            b"fg-cell",
+            b"fg-id",
+            b"fg-stamp",
+            b"fg-link",
+            b"fg-input",
+            b"fg-index",
+            b"fg-recipe",
+            b"fg-group",
+            b"fg-supergroup",
+            b"fg-edge",
+            b"fg-mask",
+        ];
         tags[self as usize]
     }
 }

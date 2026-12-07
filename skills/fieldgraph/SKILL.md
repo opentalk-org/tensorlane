@@ -18,7 +18,7 @@ Pipelines are declared in **`.tlane`**, configured for execution in **`.trun`**,
 | `fg.toml` | **Source & manifest config** | `[sources]` (`name = "./path"` or `github:org/repo@sha`), `[profiles.*]`, `[[codegen]]` |
 | `*.tlane` | **Topology** (portable, no cluster/env config) | `namespace`, `import`, `from python("src:path.py") import ...`, `type`, `op`, `actor`, `fn`, `let` |
 | `*.trun` | **Runtime manifest** (where/how to run) | `import`, `vars`, `project(...)`, `tune`, `storage`, `worker`, `run` |
-| `*.tvar` | **Environment & data seeds** (dev/prod swap) | Scalars, `secret("ENV")`, inline tables, `.jsonl` seeds, zero-copy `.parquet` roots |
+| `*.tvar` | **Environment & data seeds** (dev/prod swap) | Scalars, `secret("ENV")`, inline tables, `.jsonl` seeds, zero-copy `.parquet` roots, `from_store("name")` mutable sources |
 
 ### Tiers & Tables
 - `=` (`Ephemeral`) — RAM only, recomputed on a new run, not a target.

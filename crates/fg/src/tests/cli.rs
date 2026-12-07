@@ -78,7 +78,8 @@ fn cli_help_and_errors_are_golden() {
         assert!(help.contains(top), "{top} in help");
     }
     let mut fg = commands(Command::new("fg"));
-    let wait = fg.find_subcommand_mut("job").unwrap().find_subcommand_mut("wait").unwrap().render_help().to_string();
+    let wait =
+        fg.find_subcommand_mut("job").unwrap().find_subcommand_mut("wait").unwrap().render_help().to_string();
     assert!(wait.contains("<job>") && wait.contains("--timeout <timeout>"), "{wait}");
     let rpc = cmd(&["job", "wait", "job-3", "--timeout", "1.5"]).rpc().unwrap();
     assert_eq!(rpc, Rpc::Wait { job: "job-3".parse().unwrap(), timeout_ms: Some(1500) });

@@ -89,12 +89,20 @@ impl Publisher {
             async move { rx.await.unwrap_or_else(|_| Err("stream pack dropped".into())) }.boxed().shared();
         self.packed.lock().unwrap().insert(hash.to_owned(), (span, put.clone(), None));
         let (store, h) = (store.clone(), hash.to_owned());
-        tokio::spawn(async move { let _ = tx.send(crate::serve::stream_pack(store, id, h, path).await); });
+        tokio::spawn(async move {
+            let _ = tx.send(crate::serve::stream_pack(store, id, h, path).await);
+        });
         self.landing.push((0, id, put));
         Ok(span)
     }
 
-    async fn pack_dir_manifest(&mut self, store: &Store, hash: &str, bytes: Vec<u8>, puts: &Puts) -> Result<Span> {
+    async fn pack_dir_manifest(
+        &mut self,
+        store: &Store,
+        hash: &str,
+        bytes: Vec<u8>,
+        puts: &Puts,
+    ) -> Result<Span> {
         let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
             return self.pack(store, hash, bytes).await;
         };
@@ -171,7 +179,9 @@ impl Publisher {
                             .and_then(|h| Some((h, puts.lock().unwrap().remove(h)?)));
                         if let Some((h, staged)) = put {
                             span = Some(match staged {
-                                StagedBlob::Mem(bytes) if bytes.starts_with(b"{\"_fg_dir\":1,\"entries\":[") => {
+                                StagedBlob::Mem(bytes)
+                                    if bytes.starts_with(b"{\"_fg_dir\":1,\"entries\":[") =>
+                                {
                                     self.pack_dir_manifest(store, h, bytes, puts).await?
                                 }
                                 StagedBlob::Mem(bytes) => self.pack(store, h, bytes).await?,

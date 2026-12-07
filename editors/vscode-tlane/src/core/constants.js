@@ -41,6 +41,7 @@ const TLANE_BUILTINS = [
   "param",
   "from_jsonl",
   "from_parquet",
+  "from_store",
   "Batch",
   "none",
   "true",

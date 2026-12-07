@@ -404,8 +404,10 @@ async fn gpu_stage_parks_slot_between_sequential_columns() {
             recipe: st.recipe(),
         });
     }
-    let slots_gpu = crate::slots::Slots::start(vec![w_gpu], Box::new(|| unreachable!())).pooled(procs.clone());
-    let slots_cpu = crate::slots::Slots::start(vec![w_cpu], Box::new(|| unreachable!())).pooled(procs.clone());
+    let slots_gpu =
+        crate::slots::Slots::start(vec![w_gpu], Box::new(|| unreachable!())).pooled(procs.clone());
+    let slots_cpu =
+        crate::slots::Slots::start(vec![w_cpu], Box::new(|| unreachable!())).pooled(procs.clone());
     let s = store();
     let cell = Cell::new(
         TableId(1),

@@ -5,6 +5,7 @@ pub mod lane;
 mod lane_seed;
 pub mod lane_status;
 pub mod py_deps;
+pub mod ve_engine;
 
 pub use arrow_array::RecordBatch;
 pub use client::{Answer, Client, Reopen, dial_cluster, unexpected};
@@ -52,7 +53,10 @@ fn default_python() -> String {
             return cand.display().to_string();
         }
     }
-    let seeds = [std::env::current_dir().ok(), std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from))];
+    let seeds = [
+        std::env::current_dir().ok(),
+        std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)),
+    ];
     for start in seeds.into_iter().flatten() {
         let mut dir = Some(start.as_path());
         while let Some(d) = dir {
@@ -296,7 +300,12 @@ impl Opener {
         let c = Coordinator::open(
             store,
             catalog,
-            fg_coordinator::Config { commit_interval, window: WINDOW, beat: Duration::from_millis(200), lease_ttl },
+            fg_coordinator::Config {
+                commit_interval,
+                window: WINDOW,
+                beat: Duration::from_millis(200),
+                lease_ttl,
+            },
         )
         .await?;
         let mut host = Host {

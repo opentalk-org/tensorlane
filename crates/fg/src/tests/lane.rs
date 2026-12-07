@@ -90,10 +90,9 @@ fn parses_trace_tag_and_mutation_commands() {
     let m = parse(&["table", "upsert", "items", "rows.json", "--project", "p"]).unwrap();
     assert_eq!(m.subcommand_matches("table").unwrap().subcommand_name(), Some("upsert"));
 
-    let m = parse(&[
-        "table", "delete", "items", "--id", "a", "--id", "b", "--where", "x > 5", "--project", "p",
-    ])
-    .unwrap();
+    let m =
+        parse(&["table", "delete", "items", "--id", "a", "--id", "b", "--where", "x > 5", "--project", "p"])
+            .unwrap();
     let sub = m.subcommand_matches("table").unwrap().subcommand_matches("delete").unwrap();
     assert_eq!(collect_strings(sub, "id"), vec!["a", "b"]);
     assert_eq!(sub.get_one::<String>("where").unwrap(), "x > 5");
@@ -126,8 +125,9 @@ fn parses_var_file_on_check_plan_and_run() {
 
 #[test]
 fn parses_check_no_invalidate_and_codegen_all() {
-    let m = parse(&["check", "pipe.tlane", "--no-invalidate", "--project", "p", "--store", "/tmp/s", "--json"])
-        .unwrap();
+    let m =
+        parse(&["check", "pipe.tlane", "--no-invalidate", "--project", "p", "--store", "/tmp/s", "--json"])
+            .unwrap();
     let (name, sub) = m.subcommand().unwrap();
     assert_eq!(name, "check");
     assert!(sub.get_flag("no_invalidate"));

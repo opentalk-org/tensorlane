@@ -120,11 +120,7 @@ fn named_source_resolves_python_modules_via_resolve_py_source() {
 
     fs::write(shared.join("ops.py"), "def score(x: str) -> int:\n    return len(x)\n").unwrap();
     fs::write(shared.join("pkg/__init__.py"), "def clean(x: str) -> str:\n    return x.strip()\n").unwrap();
-    fs::write(
-        app.join("fg.toml"),
-        format!("[sources]\nshared = \"{}\"\n", shared.display()),
-    )
-    .unwrap();
+    fs::write(app.join("fg.toml"), format!("[sources]\nshared = \"{}\"\n", shared.display())).unwrap();
 
     let p1 = resolve_py_source("shared:ops.py", &app).unwrap();
     assert_eq!(p1, shared.join("ops.py"));
@@ -157,11 +153,7 @@ fn named_source_resolves_cross_repo_tlane_and_py_imports() {
         "type Clip { id: str\n text: str }\nlet clips $= Clip { id: str\n text: str }\n",
     )
     .unwrap();
-    fs::write(
-        app.join("fg.toml"),
-        "[sources]\nshared = \"../shared_repo\"\n",
-    )
-    .unwrap();
+    fs::write(app.join("fg.toml"), "[sources]\nshared = \"../shared_repo\"\n").unwrap();
     fs::write(
         app.join("pipeline.tlane"),
         "import \"shared:audio.tlane\" as audio\n\
@@ -178,10 +170,7 @@ fn named_source_resolves_cross_repo_tlane_and_py_imports() {
     let report = check(&resolved, true).unwrap();
     assert!(report.tables.contains_key("audio.clips"));
     assert!(report.tables.contains_key("scored"));
-    assert_eq!(
-        report.tables["scored"].columns.get("s").map(String::as_str),
-        Some("int")
-    );
+    assert_eq!(report.tables["scored"].columns.get("s").map(String::as_str), Some("int"));
 }
 
 #[test]

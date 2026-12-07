@@ -134,6 +134,11 @@ const SYNTAX_HOVER_DOCS = {
     desc: "Loads table seed rows from a Parquet file in a `.tvar` file.",
     example: 'big_eval = from_parquet("./gold_eval.parquet")',
   },
+  from_store: {
+    title: "Built-in `from_store(...)`",
+    desc: "Binds a mutable Fieldgraph-managed root source (`fg append` / `fg upsert` / `fg delete`) in a `.tvar` file.",
+    example: 'cases = from_store("cases")',
+  },
   trun: {
     title: "File Format `.trun`",
     desc: "Runtime & deployment manifest (`import`, `project`, `vars`, `tune`, `worker`, `storage`, `run`) — never invalidates cache keys.",
@@ -141,7 +146,7 @@ const SYNTAX_HOVER_DOCS = {
   },
   tvar: {
     title: "File Format `.tvar`",
-    desc: "Environment-specific scalar variables, `secret(...)` bindings, and table seeds (inline rows, `from_jsonl`, `from_parquet`).",
+    desc: "Environment-specific scalar variables, `secret(...)` bindings, and table seeds (inline rows, `from_jsonl`, `from_parquet`, `from_store`).",
     example: 'gpu_count = 0\ngold_eval = from_jsonl("./gold_eval.jsonl")',
   },
   Batch: {

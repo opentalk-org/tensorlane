@@ -248,7 +248,13 @@ impl OverlayTable {
         })
     }
 
-    fn part(&self, f: Fragment, projection: Vec<usize>, addr: bool, rows: Option<Vec<u32>>) -> DfResult<Part> {
+    fn part(
+        &self,
+        f: Fragment,
+        projection: Vec<usize>,
+        addr: bool,
+        rows: Option<Vec<u32>>,
+    ) -> DfResult<Part> {
         let id = FileId(f.id);
         self.make_part(Some(f), id, None, projection, addr, rows)
     }
@@ -288,7 +294,8 @@ impl OverlayTable {
                 .collect::<Result<_>>()?,
         };
         if self.ds.is_none()
-            && let Some(file) = self.files.iter().find(|f| f.id == id && f.fragment == id && f.retired.is_none())
+            && let Some(file) =
+                self.files.iter().find(|f| f.id == id && f.fragment == id && f.retired.is_none())
             && let Some(ext) = crate::ext_parquet::parse_ext(file)
         {
             return self.ext_part(file, ext, projection, true, rows).map_err(df_error);
@@ -398,7 +405,9 @@ impl TableProvider for OverlayTable {
                 .into_iter()
                 .filter_map(|f| match &rows {
                     None => Some(self.part(f, columns.clone(), addr, None)),
-                    Some(rows) => rows.get(&FileId(f.id)).map(|r| self.part(f, columns.clone(), addr, r.clone())),
+                    Some(rows) => {
+                        rows.get(&FileId(f.id)).map(|r| self.part(f, columns.clone(), addr, r.clone()))
+                    }
                 })
                 .collect::<DfResult<_>>()?
         } else {
@@ -409,7 +418,9 @@ impl TableProvider for OverlayTable {
                     let ext = crate::ext_parquet::parse_ext(f)?;
                     match &rows {
                         None => Some(self.ext_part(f, ext, columns.clone(), addr, None)),
-                        Some(rows) => rows.get(&f.id).map(|r| self.ext_part(f, ext, columns.clone(), addr, r.clone())),
+                        Some(rows) => {
+                            rows.get(&f.id).map(|r| self.ext_part(f, ext, columns.clone(), addr, r.clone()))
+                        }
                     }
                 })
                 .collect::<DfResult<_>>()?

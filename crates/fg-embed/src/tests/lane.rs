@@ -605,7 +605,8 @@ let docs $= {
         let l = batches_to_json(&embed.sql("SELECT * FROM fg.logs").await.unwrap()).unwrap();
         panic!("j1 failed ({st1:?}): errors={e:?} logs={l:?}");
     }
-    let rows1 = batches_to_json(&embed.sql("SELECT id, x, y FROM demo.pq.docs ORDER BY id").await.unwrap()).unwrap();
+    let rows1 =
+        batches_to_json(&embed.sql("SELECT id, x, y FROM demo.pq.docs ORDER BY id").await.unwrap()).unwrap();
     assert_eq!(rows1.len(), 2);
     assert_eq!(rows1[0]["y"], 20);
     assert_eq!(rows1[1]["y"], 40);
@@ -649,16 +650,14 @@ let docs $= {
     )
     .unwrap();
     assert_eq!(calls2[0]["r"].as_i64(), Some(1), "only shard_2 (1 row) should compute, got {calls2:?}");
-    let rows2 = batches_to_json(&embed.sql("SELECT id, y FROM demo.pq.docs ORDER BY id").await.unwrap()).unwrap();
+    let rows2 =
+        batches_to_json(&embed.sql("SELECT id, y FROM demo.pq.docs ORDER BY id").await.unwrap()).unwrap();
     assert_eq!(rows2.len(), 3);
     assert_eq!(rows2[2]["y"], 60);
 
     // 4. Read-only guard: Rpc::Append on external Parquet table fails loudly!
     let extra = json_to_batch(r#"[{"id":"d","x":40}]"#).unwrap();
-    let err = embed
-        .rpc(Rpc::Append { table: "demo.pq.docs".into() }, vec![extra])
-        .await
-        .unwrap_err();
+    let err = embed.rpc(Rpc::Append { table: "demo.pq.docs".into() }, vec![extra]).await.unwrap_err();
     assert!(
         err.to_string().contains("external Parquet table (read-only)"),
         "expected read-only guard error, got: {err}"
@@ -779,7 +778,8 @@ let items $= {
     let job = run_file(&embed, &lane, LaneRunOpts::default()).await.unwrap();
     assert_eq!(embed.wait(&job).await.unwrap(), fg_model::record::JobState::Succeeded);
     let ops = batches_to_json(&embed.sql("SELECT name, reaches FROM fg.ops").await.unwrap()).unwrap();
-    let double_row = ops.iter().find(|r| r["name"] == "double").unwrap_or_else(|| panic!("no double in {ops:?}"));
+    let double_row =
+        ops.iter().find(|r| r["name"] == "double").unwrap_or_else(|| panic!("no double in {ops:?}"));
     let reaches = double_row["reaches"].to_string();
     assert!(reaches.contains("scale"), "fg.ops.reaches must persist reached symbols, got {reaches}");
 
@@ -818,7 +818,11 @@ let items $= {
     let rjob = run_file(&remote, &lane, LaneRunOpts::default()).await.unwrap();
     assert_eq!(rjob, JobId(42));
     let (bundle_hash, saw_blob) = server.await.unwrap();
-    assert_eq!(bundle_hash.as_deref().map(str::len), Some(64), "remote Rpc::Run must carry 64-hex meta.bundle");
+    assert_eq!(
+        bundle_hash.as_deref().map(str::len),
+        Some(64),
+        "remote Rpc::Run must carry 64-hex meta.bundle"
+    );
     assert!(saw_blob, "remote Rpc::Run must attach the bundle blob batch");
 }
 
@@ -828,11 +832,7 @@ async fn prunes_unreachable_imported_tables_and_ops() {
     let root = dir.path();
 
     // Library repo defines `used_op`, `unused_op` (with an unresolvable PEP 723 dep!), and `unused_tbl`.
-    std::fs::write(
-        root.join("used_op.py"),
-        "def double(x: int) -> int:\n    return x * 2\n",
-    )
-    .unwrap();
+    std::fs::write(root.join("used_op.py"), "def double(x: int) -> int:\n    return x * 2\n").unwrap();
     std::fs::write(
         root.join("unused_op.py"),
         "# /// script\n# dependencies = [\"definitely-nonexistent-pkg-fg-test==99.99.99\"]\n# ///\n\
@@ -869,11 +869,16 @@ async fn prunes_unreachable_imported_tables_and_ops() {
     .unwrap();
 
     let store_dir = root.join("store");
-    let embed = crate::Embed::open(crate::Config::at(&store_dir.display().to_string()).await.unwrap())
-        .await
-        .unwrap();
+    let embed =
+        crate::Embed::open(crate::Config::at(&store_dir.display().to_string()).await.unwrap()).await.unwrap();
     embed
-        .rpc(fg_model::rpc::Rpc::Open { project: "prune_demo".into(), store: Some(store_dir.display().to_string()) }, vec![])
+        .rpc(
+            fg_model::rpc::Rpc::Open {
+                project: "prune_demo".into(),
+                store: Some(store_dir.display().to_string()),
+            },
+            vec![],
+        )
         .await
         .unwrap();
 
@@ -889,10 +894,8 @@ async fn prunes_unreachable_imported_tables_and_ops() {
     assert_eq!(embed.wait(&job).await.unwrap(), fg_model::record::JobState::Succeeded);
 
     let tables_json = query_json_or_empty(&embed, "SELECT name FROM fg.tables").await.unwrap();
-    let names: Vec<String> = tables_json
-        .iter()
-        .filter_map(|v| v.get("name").and_then(|s| s.as_str()).map(String::from))
-        .collect();
+    let names: Vec<String> =
+        tables_json.iter().filter_map(|v| v.get("name").and_then(|s| s.as_str()).map(String::from)).collect();
     assert!(!names.iter().any(|n| n.contains("unused_tbl")), "unused_tbl must not be created: {names:?}");
     assert!(!names.iter().any(|n| n.contains("unused_root")), "unused_root must not be created: {names:?}");
     assert!(names.iter().any(|n| n.contains("my_out")), "my_out must exist: {names:?}");

@@ -4,8 +4,10 @@ use crate::dag::{brace_delta, is_ident, strip_py_line};
 use crate::pyast::{PyModule, PySymbol, parse_python};
 use fg_logic::keys;
 use fg_model::ids::Key;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 #[derive(Clone)]
 enum PyImport {
@@ -22,9 +24,16 @@ struct ParsedFile {
 struct Walker {
     root: PathBuf,
     proj: PathBuf,
-    cache: BTreeMap<PathBuf, ParsedFile>,
+    cache: BTreeMap<PathBuf, Arc<ParsedFile>>,
     seen: BTreeSet<(PathBuf, String)>,
     q: VecDeque<(PathBuf, String)>,
+}
+
+type ParseMemo = Mutex<HashMap<PathBuf, (u128, u64, Arc<ParsedFile>)>>;
+
+fn parse_memo() -> &'static ParseMemo {
+    static MEMO: OnceLock<ParseMemo> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 impl Walker {
@@ -32,15 +41,22 @@ impl Walker {
         if self.cache.contains_key(p) {
             return true;
         }
+        let Ok(meta) = std::fs::metadata(p) else { return false };
+        let mtime =
+            meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+        let size = meta.len();
+        if let Some(hit) = parse_memo().lock().unwrap().get(p).filter(|e| e.0 == mtime && e.1 == size) {
+            self.cache.insert(p.to_path_buf(), hit.2.clone());
+            return true;
+        }
         let Ok(raw) = std::fs::read_to_string(p) else { return false };
-        self.cache.insert(
-            p.to_path_buf(),
-            ParsedFile {
-                module: parse_python(&raw),
-                imports: parse_imports(&raw, true),
-                pep723_block: parse_pep723_block(&raw),
-            },
-        );
+        let parsed = Arc::new(ParsedFile {
+            module: parse_python(&raw),
+            imports: parse_imports(&raw, true),
+            pep723_block: parse_pep723_block(&raw),
+        });
+        parse_memo().lock().unwrap().insert(p.to_path_buf(), (mtime, size, parsed.clone()));
+        self.cache.insert(p.to_path_buf(), parsed);
         true
     }
 
@@ -97,10 +113,9 @@ pub fn op_key_for_path(path: &Path, symbol_name: &str) -> Option<(Key, Vec<Strin
         vec![path.to_path_buf()]
     };
     files.sort();
-    let entry = files
-        .into_iter()
-        .map(|p| norm_path(&p))
-        .find(|p| w.load(p) && w.cache.get(p).is_some_and(|pf| pf.module.symbols.contains_key(symbol_name)))?;
+    let entry = files.into_iter().map(|p| norm_path(&p)).find(|p| {
+        w.load(p) && w.cache.get(p).is_some_and(|pf| pf.module.symbols.contains_key(symbol_name))
+    })?;
     w.enqueue(&entry, symbol_name);
 
     let mut reached_files = BTreeSet::new();
@@ -108,8 +123,7 @@ pub fn op_key_for_path(path: &Path, symbol_name: &str) -> Option<(Key, Vec<Strin
         reached_files.insert(file.clone());
         let Some(src) = sym_src(w.cache.get(&file)?, &sym).map(str::to_owned) else { continue };
         let in_body = parse_imports(&src, false);
-        let imps: Vec<PyImport> =
-            w.cache.get(&file)?.imports.iter().cloned().chain(in_body).collect();
+        let imps: Vec<PyImport> = w.cache.get(&file)?.imports.iter().cloned().chain(in_body).collect();
         let (idents, dotted) = scan_refs(&src);
         idents.iter().for_each(|id| w.enqueue(&file, id));
         for imp in &imps {
@@ -169,7 +183,14 @@ pub fn op_key_for_path(path: &Path, symbol_name: &str) -> Option<(Key, Vec<Strin
         PySymbol::Func(f) => format!("fn:{}:{}", f.is_async, f.is_generator),
         PySymbol::Class(c) => format!("cls:{:?}:{}", c.kind, root_sym.is_generator()),
     };
-    Some((keys::op_key(code_h.finalize().as_bytes(), dep.as_ref().map_or(&[][..], |d| &d[..]), shape.as_bytes()), reached))
+    Some((
+        keys::op_key(
+            code_h.finalize().as_bytes(),
+            dep.as_ref().map_or(&[][..], |d| &d[..]),
+            shape.as_bytes(),
+        ),
+        reached,
+    ))
 }
 
 fn sym_src<'a>(pf: &'a ParsedFile, name: &str) -> Option<&'a str> {
@@ -220,7 +241,8 @@ fn parse_imports(src: &str, top_only: bool) -> Vec<PyImport> {
         }
         if let Some(rest) = stmt.strip_prefix("import ") {
             for p in rest.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let (m, a) = p.split_once(" as ").map_or((p, None), |(m, a)| (m.trim(), Some(a.trim().into())));
+                let (m, a) =
+                    p.split_once(" as ").map_or((p, None), |(m, a)| (m.trim(), Some(a.trim().into())));
                 if !m.is_empty() {
                     out.push(PyImport::Module { module: m.into(), alias: a });
                 }
@@ -233,7 +255,12 @@ fn parse_imports(src: &str, top_only: bool) -> Vec<PyImport> {
             for p in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 let (o, a) = p.split_once(" as ").map_or((p, p), |(o, a)| (o.trim(), a.trim()));
                 if !o.is_empty() {
-                    out.push(PyImport::From { level, module: module.clone(), orig: o.into(), alias: a.into() });
+                    out.push(PyImport::From {
+                        level,
+                        module: module.clone(),
+                        orig: o.into(),
+                        alias: a.into(),
+                    });
                 }
             }
         }

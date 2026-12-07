@@ -51,7 +51,8 @@ pub fn generate_python_file(
     if let Some(parent) = out_file.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).map_err(|source| CodegenError::Io { path: parent.to_path_buf(), source })?;
+        std::fs::create_dir_all(parent)
+            .map_err(|source| CodegenError::Io { path: parent.to_path_buf(), source })?;
     }
     write_file(out_file, &render_types_py(&decls, style))?;
     Ok(CodegenReport { out_file: out_file.to_path_buf(), type_count: decls.len() })

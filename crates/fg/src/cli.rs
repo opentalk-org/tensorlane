@@ -10,10 +10,12 @@ use serde::Serialize;
 
 #[derive(Subcommand, Clone, PartialEq, Debug)]
 pub(crate) enum Cmd {
-    /// Run a SQL query against tables and fg.* system tables
+    /// Run a SQL query against tables and fg.* system tables (optionally scoped by a .trun/.tlane file)
     Sql {
-        /// SQL query string
+        /// SQL query string, or a .trun/.tlane file when followed by a query
         query: String,
+        /// SQL query string when the first argument is a .trun/.tlane file
+        sql: Option<String>,
     },
     /// Show a .tlane/.trun project's sync status or a job's state
     Status {
@@ -156,6 +158,15 @@ pub(crate) enum Store {
         /// Collect node per-cell caches instead of store garbage
         #[arg(long)]
         cache: bool,
+        /// Retention window before tombstoning (e.g. 7d, 24h, 0s)
+        #[arg(long)]
+        older_than: Option<String>,
+        /// Report what would be tombstoned/deleted without mutating storage
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum number of containers to process in this pass
+        #[arg(long)]
+        budget: Option<u64>,
     },
 }
 
@@ -190,7 +201,9 @@ impl Cmd {
     pub(crate) fn rpc(self) -> Result<Rpc> {
         let id = |job: String| job.parse::<JobId>();
         Ok(match self {
-            Cmd::Sql { query } => Rpc::Sql { query, params: "null".into(), ir: None },
+            Cmd::Sql { query, sql } => {
+                Rpc::Sql { query: sql.unwrap_or(query), params: "null".into(), ir: None }
+            }
             Cmd::Status { job } => Rpc::Status { job: id(job)? },
             Cmd::Table(Table::Mv { old, new }) => Rpc::Rename { old, new },
             Cmd::Job(Job::Wait { job, timeout }) => {
@@ -227,8 +240,12 @@ impl Cmd {
             }
             Cmd::Store(Store::Ls { org }) => Rpc::StoreLs { org },
             Cmd::Store(Store::Unset { target, org }) => Rpc::StoreUnset { target, org },
-            Cmd::Store(Store::Gc { target, cache }) => {
-                if cache { Rpc::CacheGc } else { Rpc::Gc { target } }
+            Cmd::Store(Store::Gc { target, cache, .. }) => {
+                if cache {
+                    Rpc::CacheGc
+                } else {
+                    Rpc::Gc { target }
+                }
             }
             Cmd::Project(Project::Rm { name }) => Rpc::ProjectRm { project: name },
             Cmd::Worker(Worker::Stop { name }) => Rpc::WorkerStop { name },

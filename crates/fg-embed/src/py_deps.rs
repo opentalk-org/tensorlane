@@ -63,9 +63,7 @@ pub fn parse_pep723(src: &str) -> Option<ScriptDeps> {
         let t = raw.trim();
         if t.starts_with('[') && t.ends_with(']') {
             in_deps = false;
-            in_tool_uv = t == "[tool.uv]"
-                || t.starts_with("[tool.uv.")
-                || t.starts_with("[[tool.uv.");
+            in_tool_uv = t == "[tool.uv]" || t.starts_with("[tool.uv.") || t.starts_with("[[tool.uv.");
             if in_tool_uv && t != "[tool.uv]" {
                 tool_uv.push_str(raw);
                 tool_uv.push('\n');
@@ -200,8 +198,7 @@ fn lock_cache_root() -> PathBuf {
     {
         return PathBuf::from(xdg).join("fieldgraph/uv-locks");
     }
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
-        .join(".cache/fieldgraph/uv-locks")
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".cache/fieldgraph/uv-locks")
 }
 
 /// Greedily merges ops with compatible PEP 723 dependencies into the fewest possible `uv` envs.

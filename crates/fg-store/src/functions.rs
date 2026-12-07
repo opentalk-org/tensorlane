@@ -162,7 +162,9 @@ pub(crate) fn register_dotted_catalogs(
 
     #[async_trait::async_trait]
     impl SchemaProvider for NsSchema {
-        fn table_names(&self) -> Vec<String> { self.short_names.clone() }
+        fn table_names(&self) -> Vec<String> {
+            self.short_names.clone()
+        }
         async fn table(&self, name: &str) -> datafusion::error::Result<Option<Arc<dyn TableProvider>>> {
             self.public.table(&format!("{}{name}", self.prefix)).await
         }
@@ -177,8 +179,12 @@ pub(crate) fn register_dotted_catalogs(
     }
 
     impl CatalogProvider for ProjCatalog {
-        fn schema_names(&self) -> Vec<String> { self.schemas.keys().cloned().collect() }
-        fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> { self.schemas.get(name).cloned() }
+        fn schema_names(&self) -> Vec<String> {
+            self.schemas.keys().cloned().collect()
+        }
+        fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
+            self.schemas.get(name).cloned()
+        }
     }
 
     let mut grouped: BTreeMap<&str, BTreeMap<&str, Vec<String>>> = BTreeMap::new();

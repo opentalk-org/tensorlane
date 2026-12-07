@@ -130,10 +130,7 @@ pub fn resolve_py_source(spec: &str, base_dir: &Path) -> Result<PathBuf, PyAstEr
     }
     let py = PathBuf::from(format!("{}.py", base.display()));
     let pyi = PathBuf::from(format!("{}.pyi", base.display()));
-    [base, py, pyi]
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| PyAstError::NotFound(spec.into()))
+    [base, py, pyi].into_iter().find(|p| p.is_file()).ok_or_else(|| PyAstError::NotFound(spec.into()))
 }
 
 /// Read and inspect a `.py`/`.pyi` file or directory of Python modules.

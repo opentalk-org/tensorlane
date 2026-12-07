@@ -24,10 +24,19 @@ pub(crate) fn located(c: Command) -> Command {
         Arg::new(n).long(n).env(env).global(true).help(help)
     };
     c.arg(opt("project", "FG_PROJECT", "Project name"))
-        .arg(opt("store", "FG_STORE", "Local or S3 store URI (conflicts with --cluster)").conflicts_with("cluster"))
+        .arg(
+            opt("store", "FG_STORE", "Local or S3 store URI (conflicts with --cluster)")
+                .conflicts_with("cluster"),
+        )
         .arg(opt("cluster", "FG_CLUSTER", "Cluster coordinator URL"))
         .arg(opt("profile", "FG_PROFILE", "Profile name from fg.toml"))
-        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).global(true).help("Output machine-readable JSON"))
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .global(true)
+                .help("Output machine-readable JSON"),
+        )
 }
 
 /// `root` with the client commands of `Cmd`.
@@ -65,16 +74,37 @@ const LISTEN: &str = "0.0.0.0:7700";
 fn root() -> Command {
     let server = Command::new("server")
         .about("Run the coordinator")
-        .arg(Arg::new("store").long("store").env("FG_STORE").required(true).help("Store URI for catalog and tables"))
-        .arg(Arg::new("force-takeover").long("force-takeover").action(ArgAction::SetTrue).help("Take over an active store lock"))
-        .arg(Arg::new("snapshot-interval").long("snapshot-interval").default_value("60s").help("Catalog snapshot interval"));
+        .arg(
+            Arg::new("store")
+                .long("store")
+                .env("FG_STORE")
+                .required(true)
+                .help("Store URI for catalog and tables"),
+        )
+        .arg(
+            Arg::new("force-takeover")
+                .long("force-takeover")
+                .action(ArgAction::SetTrue)
+                .help("Take over an active store lock"),
+        )
+        .arg(
+            Arg::new("snapshot-interval")
+                .long("snapshot-interval")
+                .default_value("60s")
+                .help("Catalog snapshot interval"),
+        );
     let node = Command::new("node")
         .about("Run a worker node")
         .arg(Arg::new("connect").long("connect").env("FG_CLUSTER").help("Coordinator URL to connect to"))
         .arg(Arg::new("runtime").long("runtime").help("Worker runtime (process, docker)"))
         .arg(Arg::new("policy").long("policy").help("Scheduling policy label"))
         .arg(Arg::new("memory").long("memory").help("Memory budget for workers (e.g. 16GB)"))
-        .arg(Arg::new("check").long("check").action(ArgAction::SetTrue).help("Check host dependencies and exit"))
+        .arg(
+            Arg::new("check")
+                .long("check")
+                .action(ArgAction::SetTrue)
+                .help("Check host dependencies and exit"),
+        )
         .subcommand(
             Command::new("join")
                 .about("Join the cluster a join URI names")
@@ -203,7 +233,9 @@ async fn connect_mode(m: &ArgMatches, cluster_wide: bool, readonly: bool) -> Res
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let manifest = fg_lane::FgManifest::load(&cwd);
         let p = manifest.profiles.get(&name).ok_or_else(|| {
-            Error::Invalid(format!("unknown profile '{name}' (not defined under [profiles.{name}] in fg.toml)"))
+            Error::Invalid(format!(
+                "unknown profile '{name}' (not defined under [profiles.{name}] in fg.toml)"
+            ))
         })?;
         Some(p.clone())
     } else {

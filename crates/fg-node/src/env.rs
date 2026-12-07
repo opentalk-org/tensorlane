@@ -151,7 +151,9 @@ impl Envs {
             .file_name()
             .and_then(|s| s.to_str())
             .and_then(|s| s.strip_suffix(".tar.zst"))
-            .ok_or_else(|| Error::Invalid(format!("unexpected bundle filename: {}", bundle_tar.display())))?;
+            .ok_or_else(|| {
+            Error::Invalid(format!("unexpected bundle filename: {}", bundle_tar.display()))
+        })?;
         let target = self.dir.join("bundles").join(format!("{stem}.d"));
         let cell = self.builds.lock().unwrap().entry(format!("unpack:{stem}")).or_default().clone();
         let (tar_path, dst) = (bundle_tar.to_path_buf(), target.clone());
@@ -171,7 +173,10 @@ impl Envs {
                         .map_err(|e| format!("tar extract bundle: {e}"))?;
                     if !out.status.success() {
                         let _ = std::fs::remove_dir_all(&tmp);
-                        return Err(format!("tar extract bundle failed: {}", String::from_utf8_lossy(&out.stderr)));
+                        return Err(format!(
+                            "tar extract bundle failed: {}",
+                            String::from_utf8_lossy(&out.stderr)
+                        ));
                     }
                     match std::fs::rename(&tmp, &dst) {
                         Ok(()) => Ok(dst),
@@ -357,8 +362,7 @@ fn build(project: &Path, client: &str, root: &Path, target: &Path) -> Result<Pat
             let mut pip = Command::new("uv");
             pip.args(["pip", "install", "--quiet", "--python"]).arg(tmp.join("bin/python"));
             run(pip.args(["blake3", "pyarrow", "numpy"]), &format!("{what} worker deps"))?;
-            std::fs::write(site.join("_fieldgraph.pth"), fg_only.as_os_str().as_encoded_bytes())
-                .map_err(io)
+            std::fs::write(site.join("_fieldgraph.pth"), fg_only.as_os_str().as_encoded_bytes()).map_err(io)
         } else {
             let lib = root.join("fglib");
             std::fs::create_dir_all(&lib).map_err(io)?;

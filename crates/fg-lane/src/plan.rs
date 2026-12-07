@@ -71,7 +71,10 @@ pub fn sql_view_key(sql: &str, params: &str) -> Key {
         Ok([one]) => one.to_string(),
         _ => sql.split_whitespace().collect::<Vec<_>>().join(" "),
     };
-    let norm_params = match params.trim() { "" | "null" | "{}" => "{}", other => other };
+    let norm_params = match params.trim() {
+        "" | "null" | "{}" => "{}",
+        other => other,
+    };
     Key::derive(Domain::Recipe, &[b"sql_view", norm_sql.as_bytes(), norm_params.as_bytes()])
 }
 
@@ -89,11 +92,17 @@ pub fn plan_diff(
     let mut plan = PlanReport::default();
 
     for (name, node) in &lowered.graph.nodes {
-        if selected.as_ref().is_some_and(|sel| !sel.contains(name)) { continue; }
+        if selected.as_ref().is_some_and(|sel| !sel.contains(name)) {
+            continue;
+        }
         let (label, rec_id) = match name {
-            Name::Column { table, column } => (format!("{table}.{column}"), (table.as_str(), column.as_str())),
+            Name::Column { table, column } => {
+                (format!("{table}.{column}"), (table.as_str(), column.as_str()))
+            }
             Name::Rows(t) | Name::View(t) | Name::Actor(t) | Name::Value(t) => (t.clone(), (t.as_str(), "")),
-            Name::Writer { table, source } => (format!("{table}<-{source}"), (table.as_str(), source.as_str())),
+            Name::Writer { table, source } => {
+                (format!("{table}<-{source}"), (table.as_str(), source.as_str()))
+            }
         };
         let (op_opt, rkey_opt) = match node {
             Node::Column { op, params, constants, .. }
@@ -109,7 +118,9 @@ pub fn plan_diff(
             (Some(op), Some(rk)) => match (ops_map.get(op.name.as_str()), rec_map.get(&rec_id)) {
                 (None, None) => PlanStatus::New,
                 (Some(&sk), _) if sk != op.op_key => PlanStatus::StaleOp,
-                (_, Some(&sr)) if sr != Key::default() && sr != op.op_key && sr != rk => PlanStatus::StaleRecipe,
+                (_, Some(&sr)) if sr != Key::default() && sr != op.op_key && sr != rk => {
+                    PlanStatus::StaleRecipe
+                }
                 _ => PlanStatus::Cached,
             },
             (None, Some(sk)) => match rec_map.get(&rec_id) {
@@ -130,8 +141,11 @@ pub fn plan_diff(
             PlanStatus::New => plan.new_nodes += 1,
         }
         plan.entries.push(PlanEntry {
-            node: label, op_name: op_opt.map(|o| o.name.clone()),
-            op_key: op_opt.map(|o| o.op_key), recipe_key: rkey_opt, status,
+            node: label,
+            op_name: op_opt.map(|o| o.name.clone()),
+            op_key: op_opt.map(|o| o.op_key),
+            recipe_key: rkey_opt,
+            status,
         });
     }
     plan
@@ -155,9 +169,15 @@ fn select_plan_nodes(lowered: &Lowered, t: &str) -> BTreeSet<Name> {
     };
     for tgt in &targets {
         match tgt {
-            Target::Column { table, column } => { _ = roots.insert(Name::Column { table: table.clone(), column: column.clone() }); }
-            Target::Value(v) => { _ = roots.insert(Name::Value(v.clone())); }
-            Target::Writer { table, source } => { _ = roots.insert(Name::Writer { table: table.clone(), source: source.clone() }); }
+            Target::Column { table, column } => {
+                _ = roots.insert(Name::Column { table: table.clone(), column: column.clone() });
+            }
+            Target::Value(v) => {
+                _ = roots.insert(Name::Value(v.clone()));
+            }
+            Target::Writer { table, source } => {
+                _ = roots.insert(Name::Writer { table: table.clone(), source: source.clone() });
+            }
             Target::Table(tbl) => add_table(tbl, &mut roots),
         }
     }
@@ -251,13 +271,30 @@ pub(crate) fn is_untyped_dict(ty: &str) -> bool {
         let p = part.trim();
         if matches!(
             p,
-            "dict" | "Dict" | "Any" | "any" | "object"
-                | "dict[str,Any]" | "Dict[str,Any]" | "Mapping[str,Any]"
-                | "dict[str,object]" | "Dict[str,object]" | "Mapping[str,object]"
+            "dict"
+                | "Dict"
+                | "Any"
+                | "any"
+                | "object"
+                | "dict[str,Any]"
+                | "Dict[str,Any]"
+                | "Mapping[str,Any]"
+                | "dict[str,object]"
+                | "Dict[str,object]"
+                | "Mapping[str,object]"
         ) {
             return true;
         }
-        for wrap in ["Iterator[", "Iterable[", "Generator[", "list[", "List[", "Sequence[", "Optional[", "NotRequired["] {
+        for wrap in [
+            "Iterator[",
+            "Iterable[",
+            "Generator[",
+            "list[",
+            "List[",
+            "Sequence[",
+            "Optional[",
+            "NotRequired[",
+        ] {
             if let Some(inner) = p.strip_prefix(wrap).and_then(|s| s.strip_suffix(']')) {
                 let first = inner.split(',').next().unwrap_or(inner);
                 if is_untyped_dict(first) {
@@ -312,7 +349,11 @@ pub(crate) fn check_sql_fn_macro(name: &str, ret: Option<&Expr>, diags: &mut Vec
 }
 
 /// Enforce SQL view hygiene: forbid `UNION` and query-stitching `sql` `fn` macros (and `UNNEST`/`LATERAL` in strict mode).
-pub(crate) fn check_sql_hygiene(items: &[crate::ast::Item], strict: bool, diags: &mut Vec<crate::check::Diag>) {
+pub(crate) fn check_sql_hygiene(
+    items: &[crate::ast::Item],
+    strict: bool,
+    diags: &mut Vec<crate::check::Diag>,
+) {
     for item in items {
         match item {
             crate::ast::Item::Fn { name, body, ret, .. } => {
@@ -368,15 +409,25 @@ fn clean_sql_upper(parts: &[SqlPart]) -> String {
             out.push(' ');
             i += 1;
             while i < b.len() {
-                if b[i] == b'\'' && b.get(i + 1) == Some(&b'\'') { i += 2; continue; }
-                if b[i] == b'\'' { i += 1; break; }
+                if b[i] == b'\'' && b.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
                 i += 1;
             }
         } else if b[i] == b'-' && b.get(i + 1) == Some(&b'-') {
-            while i < b.len() && b[i] != b'\n' { i += 1; }
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
         } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
             i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') { i += 1; }
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
             i = (i + 2).min(b.len());
         } else {
             out.push((b[i] as char).to_ascii_uppercase());
@@ -394,7 +445,9 @@ fn has_kw(up: &str, kw: &str) -> bool {
         let pre = abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
         let end = abs + kw.len();
         let post = end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
-        if pre && post { return true; }
+        if pre && post {
+            return true;
+        }
         start = abs + 1;
     }
     false

@@ -1,0 +1,11 @@
+CREATE TABLE IF NOT EXISTS ve_meta (key TEXT PRIMARY KEY, val INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS ve_supergroup_done (supergroup TEXT NOT NULL, canon_fn TEXT NOT NULL, mask TEXT NOT NULL, del_seq INTEGER NOT NULL, done_bits BLOB NOT NULL, PRIMARY KEY (supergroup, canon_fn, mask, del_seq));
+CREATE TABLE IF NOT EXISTS ve_supergroup_epacks (supergroup TEXT NOT NULL, edge TEXT NOT NULL, epack_ref TEXT NOT NULL, PRIMARY KEY (supergroup, edge));
+CREATE TABLE IF NOT EXISTS ve_key_map_runs (map_id TEXT NOT NULL, level INTEGER NOT NULL, run_ref TEXT NOT NULL, PRIMARY KEY (map_id, run_ref));
+CREATE TABLE IF NOT EXISTS ve_pack_redirect (old_pack_id INTEGER PRIMARY KEY, new_pack_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS ve_fn_keep (new_fn TEXT PRIMARY KEY, old_fn TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ve_fn_index_mode (canon_fn TEXT PRIMARY KEY, mode TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ve_sources (source_id TEXT NOT NULL, seq INTEGER NOT NULL, group_hash TEXT NOT NULL, del_seq INTEGER NOT NULL, del_bitmap BLOB, del_ref TEXT, PRIMARY KEY (source_id, seq));
+CREATE TABLE IF NOT EXISTS ve_runs (run_id TEXT PRIMARY KEY, project TEXT NOT NULL, snapshot_inline BLOB, snapshot_path TEXT, pinned INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS ve_external_pins (owner_project TEXT NOT NULL, container_ref TEXT NOT NULL, held_by_project TEXT NOT NULL, PRIMARY KEY (owner_project, container_ref, held_by_project));
+CREATE TABLE IF NOT EXISTS ve_tombstones (container_ref TEXT PRIMARY KEY, tombstoned_at INTEGER NOT NULL);

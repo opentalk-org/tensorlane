@@ -196,7 +196,9 @@ fn lex_and_parse_all_tier_sigils_and_reject_star_eq() {
     let sigils: Vec<_> = toks
         .iter()
         .map(|t| &t.kind)
-        .filter(|k| matches!(k, TokenKind::Eq | TokenKind::TildeEq | TokenKind::DollarEq | TokenKind::DollarTildeEq))
+        .filter(|k| {
+            matches!(k, TokenKind::Eq | TokenKind::TildeEq | TokenKind::DollarEq | TokenKind::DollarTildeEq)
+        })
         .collect();
     assert_eq!(
         sigils,

@@ -325,7 +325,20 @@ impl Procs {
         let (exit, serving) =
             (exited.get_ref().try_clone().map_err(|e| failed(&e))?, Mutex::new(launch.clone()));
         let tag = Arc::new(Tag {
-            name, lang, serving, pid, limit, rss, oom, draining, using, killed, foreign, exit, out, reaped,
+            name,
+            lang,
+            serving,
+            pid,
+            limit,
+            rss,
+            oom,
+            draining,
+            using,
+            killed,
+            foreign,
+            exit,
+            out,
+            reaped,
         });
         self.shared.tags.lock().unwrap().push(Arc::downgrade(&tag));
         self.shared.started.notify_one();

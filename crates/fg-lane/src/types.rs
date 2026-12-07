@@ -210,9 +210,13 @@ fn validate_item_types(
                 fs.iter().for_each(|f| validate_type_expr(&f.ty, f.span, false, true, declared, diags));
             }
             Item::Let { value: Expr::TableBlock(tb, _), .. } => {
-                tb.fields.iter().for_each(|f| validate_type_expr(&f.ty, f.span, false, false, declared, diags));
+                tb.fields
+                    .iter()
+                    .for_each(|f| validate_type_expr(&f.ty, f.span, false, false, declared, diags));
             }
-            Item::Let { value: Expr::Loop { body, .. }, .. } => validate_item_types(body, declared, report, diags),
+            Item::Let { value: Expr::Loop { body, .. }, .. } => {
+                validate_item_types(body, declared, report, diags)
+            }
             _ => {}
         }
     }
@@ -274,7 +278,9 @@ fn validate_type_expr(
 ) {
     let bad_dict = || Diag {
         span,
-        message: "nested or list-wrapped dict is not allowed — declare a named 'type Name { ... }' record instead".into(),
+        message:
+            "nested or list-wrapped dict is not allowed — declare a named 'type Name { ... }' record instead"
+                .into(),
     };
     match ty {
         TypeExpr::Dict(_, _) if nested => diags.push(bad_dict()),
@@ -302,7 +308,25 @@ fn validate_type_expr(
         }
         TypeExpr::Named(n) => {
             let tail = n.rsplit_once('.').map_or(n.as_str(), |(_, t)| t);
-            let builtin = matches!(n.as_str(), "str"|"int"|"float"|"bool"|"bytes"|"blob"|"json"|"tensor"|"dict"|"any"|"none"|"None"|"path"|"Path"|"timestamp"|"date");
+            let builtin = matches!(
+                n.as_str(),
+                "str"
+                    | "int"
+                    | "float"
+                    | "bool"
+                    | "bytes"
+                    | "blob"
+                    | "json"
+                    | "tensor"
+                    | "dict"
+                    | "any"
+                    | "none"
+                    | "None"
+                    | "path"
+                    | "Path"
+                    | "timestamp"
+                    | "date"
+            );
             if !builtin && !declared.contains(n.as_str()) && !declared.contains(tail) {
                 diags.push(Diag { span, message: format!("undeclared custom type '{n}' — declare 'type {tail} {{ ... }}' in .tlane and run 'fg codegen'") });
             }

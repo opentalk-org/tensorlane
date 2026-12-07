@@ -9,9 +9,6 @@ use bytes::Bytes;
 use fg_model::ids::TableId;
 use fg_model::{Error, Result};
 use futures::TryStreamExt;
-use lance::table::format::Manifest;
-use lance_table::io::commit::ManifestNamingScheme;
-use lance_table::io::manifest::read_manifest;
 use object_store::{ObjectStoreExt, path::Path};
 use serde::{Deserialize, Serialize};
 use sqlx::{Connection, SqliteConnection, query, query_as, sqlite::SqliteConnectOptions};
@@ -44,50 +41,6 @@ fn unpack(packed: &[u8]) -> std::io::Result<Vec<u8>> {
         .flatten()
         .ok_or_else(|| std::io::Error::other("snapshot frame has no size"))?;
     zstd::bulk::decompress(packed, size as usize)
-}
-
-pub(crate) struct Past {
-    pub(crate) table: TableId,
-    pub(crate) version: u64,
-    pub(crate) round: Option<u64>,
-    pub(crate) tables: Option<usize>,
-    pub(crate) job: Option<fg_model::ids::JobId>,
-    pub(crate) edits: Vec<(TableId, CatalogEdit)>,
-    pub(crate) manifest: Manifest,
-}
-
-pub(crate) fn manifest_path(store: &Store, t: TableId, v: u64) -> Path {
-    ManifestNamingScheme::V2.manifest_path(&Path::from(store.table_path(t)), v)
-}
-
-pub(crate) async fn past(store: &Store, t: TableId, from: u64) -> Result<Vec<Past>> {
-    let dir = Path::from(format!("{}/_versions", store.table_path(t)));
-    let listed: Vec<_> = store.lance().inner.list(Some(&dir)).try_collect().await.ctx("versions")?;
-    let version = |m: &object_store::ObjectMeta| {
-        let name = m.location.filename().filter(|n| n.ends_with(".manifest"))?;
-        Some((ManifestNamingScheme::V2.parse_version(name)?, m.size))
-    };
-    let mut versions: Vec<(u64, u64)> = listed.iter().filter_map(version).filter(|v| v.0 > from).collect();
-    versions.sort_unstable();
-    let run = versions.into_iter().zip(from + 1..).take_while(|((v, _), want)| v == want).map(|(v, _)| v);
-    futures::future::try_join_all(run.map(|(version, size)| past_one(store, t, version, size))).await
-}
-
-async fn past_one(store: &Store, table: TableId, version: u64, size: u64) -> Result<Past> {
-    let path = manifest_path(store, table, version);
-    let manifest = read_manifest(store.lance(), &path, Some(size)).await.ctx("manifest")?;
-    let meta = |k: &str| manifest.table_metadata.get(k).map(String::as_str);
-    let (round, tables, job) = (
-        meta("fg.round").and_then(|r| r.parse().ok()),
-        meta("fg.tables").and_then(|n| n.parse().ok()),
-        meta("fg.job").and_then(|j| j.parse().ok()),
-    );
-    let edits = meta("fg.catalog")
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|e| Error::Corrupt(format!("{path}: fg.catalog: {e}")))?
-        .unwrap_or_default();
-    Ok(Past { table, version, round, tables, job, edits, manifest })
 }
 
 async fn head(store: &Store) -> Result<Option<(u64, object_store::UpdateVersion)>> {
@@ -196,15 +149,6 @@ fn edits_path(round: u64) -> Path {
 pub async fn log(store: &Store, round: u64, edits: &[(TableId, CatalogEdit)]) -> Result<()> {
     let body = serde_json::to_vec(edits).map_err(|e| Error::Invalid(format!("edit log: {e}")))?;
     store.put(&edits_path(round), Bytes::from(body)).await
-}
-
-pub(crate) async fn logged(store: &Store, from: u64) -> Result<Vec<(u64, Vec<(TableId, CatalogEdit)>)>> {
-    let read = |(round, path): (u64, Path)| async move {
-        let bytes = whole(store, &path).await?;
-        let edits = serde_json::from_slice(&bytes).map_err(|e| Error::Corrupt(format!("{path}: {e}")))?;
-        Ok::<_, Error>((round, edits))
-    };
-    futures::future::try_join_all(listed(store).await?.into_iter().filter(|r| r.0 >= from).map(read)).await
 }
 
 async fn whole(store: &Store, path: &Path) -> Result<Bytes> {

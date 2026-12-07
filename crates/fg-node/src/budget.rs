@@ -55,9 +55,8 @@ impl Limits {
             }
             writable |= v2 && access(&base.join(path).join("cgroup.subtree_control"));
         }
-        let info = (!writable).then(|| {
-            "INFO no writable cgroup: ram= is enforced by watching worker process trees".to_owned()
-        });
+        let info = (!writable)
+            .then(|| "INFO no writable cgroup: ram= is enforced by watching worker process trees".to_owned());
         (Limits { cpus, memory: mem, gpus: 0, writable }, info)
     }
 

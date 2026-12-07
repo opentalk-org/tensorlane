@@ -1,10 +1,8 @@
 //! `_pos`-ordered fragment merge and `follow=True` watch.
 
 use super::live::{Edge, forward};
-use crate::aggregate::Source;
 use crate::engine::{Event, InputSpec, Lease};
-use crate::spill::consolidate;
-use crate::zset::weighted;
+use crate::zset::{Source, consolidate, weighted};
 use arrow_array::{BooleanArray, RecordBatch, cast::AsArray, types::UInt64Type};
 use fg_model::ids::{FileId, Pos, PosRange, TableId};
 use fg_model::record::{File, Recipe};

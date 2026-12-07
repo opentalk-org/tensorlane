@@ -36,9 +36,7 @@ impl Edges {
             fg_logic::diagram::diagram(&plan.graph, &plan.selection, &plan.views, &tables, &BTreeMap::new());
         let table = |id: &str| {
             let base = id.split('<').next().unwrap_or(id);
-            ids.get(base)
-                .or_else(|| base.rsplit_once('.').and_then(|(t, _)| ids.get(t)))
-                .copied()
+            ids.get(base).or_else(|| base.rsplit_once('.').and_then(|(t, _)| ids.get(t))).copied()
         };
         let leased: BTreeMap<String, TableId> =
             all().flat_map(|t| t.names.iter().map(|n| (fg_logic::diagram::id(n), t.t))).collect();

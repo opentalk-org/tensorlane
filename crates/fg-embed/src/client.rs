@@ -30,7 +30,14 @@ pub struct Client {
 impl Client {
     pub fn new(link: Link) -> Client {
         let (link, relink) = (Mutex::new(Arc::new(link)), tokio::sync::Mutex::new(()));
-        Client { link, relink, reopen: None, next: AtomicU64::new(0), sent_blobs: Default::default(), catalog: None }
+        Client {
+            link,
+            relink,
+            reopen: None,
+            next: AtomicU64::new(0),
+            sent_blobs: Default::default(),
+            catalog: None,
+        }
     }
     pub fn reopening(link: Link, reopen: Arc<dyn Reopen>) -> Client {
         Client { reopen: Some(reopen), ..Client::new(link) }
