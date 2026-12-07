@@ -57,7 +57,7 @@ fn every_command_parses_to_one_rpc_and_stubs_follow_the_table() {
 #[test]
 fn cli_help_and_errors_are_golden() {
     assert!(parse(&["nope"]).is_err(), "unknown commands are refused");
-    for rpc_only in ["logs", "pin", "progress"] {
+    for rpc_only in ["logs", "progress"] {
         assert!(parse(&[rpc_only, "job-1"]).is_err(), "{rpc_only} is a client call, not in cli.md");
     }
     assert!(
@@ -105,4 +105,34 @@ fn sql_rows_print_as_table_csv_or_json() {
     assert_eq!(rows(Format::Table, &[]).unwrap(), "", "no batches, no output");
     let bad = Format::from_env(Some("xml")).unwrap_err().to_string();
     assert!(bad.contains("FG_SQL_FORMAT") && bad.contains("table, csv or json"), "{bad}");
+}
+
+#[test]
+fn parses_store_gc_ve_flags() {
+    let parsed =
+        cmd(&["store", "gc", "--older-than", "7d", "--dry-run", "--budget", "30s", "--max-bytes", "1GB"]);
+    assert_eq!(
+        parsed,
+        Cmd::Store(Store::Gc {
+            target: None,
+            cache: false,
+            older_than: Some("7d".into()),
+            dry_run: true,
+            budget: Some("30s".into()),
+            max_bytes: Some("1GB".into()),
+        })
+    );
+
+    let count_budget = cmd(&["store", "gc", "--budget", "500", "--max-bytes", "512MB"]);
+    assert_eq!(
+        count_budget,
+        Cmd::Store(Store::Gc {
+            target: None,
+            cache: false,
+            older_than: None,
+            dry_run: false,
+            budget: Some("500".into()),
+            max_bytes: Some("512MB".into()),
+        })
+    );
 }

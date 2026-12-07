@@ -1,10 +1,15 @@
 use crate::objstore::Store;
 use crate::ve_commit::VeCatalog;
+use crate::ve_compact::repack_sparse_blob_pack;
 use crate::ve_store::*;
 use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
+use fg_model::edge::{
+    BLOB_INLINE_MAX, BLOB_PACK_MAX, MAX_GROUP_ROWS, MIN_GROUP_ROWS, deletion_path, run_path, stats_path,
+};
 use fg_model::ids::{Domain, Key};
+use object_store::{ObjectStoreExt, path::Path};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -26,9 +31,10 @@ fn sample_batch() -> RecordBatch {
 }
 
 #[tokio::test]
-async fn group_epack_stats_and_blob_hint_fallback_roundtrip() {
+async fn group_epack_parquet_stats_masks_and_blob_pack_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
+    let cat = VeCatalog::open_memory().await.unwrap();
 
     // 1. Group write + read + zone-map stats
     let batch = sample_batch();
@@ -39,7 +45,7 @@ async fn group_epack_stats_and_blob_hint_fallback_roundtrip() {
     let back = read_group(&store, g).await.unwrap();
     assert_eq!(back[0].num_rows(), 3);
 
-    // 2. Write-time .epack co-packing (1 PUT for multiple tiny edges)
+    // 2. Write-time .epack co-packing + range-GET read
     let e1 = Key::derive(Domain::Edge, &[b"e1"]);
     let e2 = Key::derive(Domain::Edge, &[b"e2"]);
     let raw = encode_batch(&batch).unwrap();
@@ -51,65 +57,142 @@ async fn group_epack_stats_and_blob_hint_fallback_roundtrip() {
     let got = read_epack_edge(&store, &epack_ref, e2, g).await.unwrap();
     assert_eq!(got[0].num_rows(), 3);
 
-    // 3. Supergroup stats roundtrip
+    // 3. Supergroup stats written as real Parquet (PAR1 magic) and roundtripped
     let sg = Key::derive(Domain::Supergroup, &[&g.0]);
     write_supergroup_stats(&store, sg, e1, &[stats.clone()]).await.unwrap();
+    let pq_bytes = store.inner.get(&Path::from(stats_path(sg, e1))).await.unwrap().bytes().await.unwrap();
+    assert!(pq_bytes.starts_with(b"PAR1"), "expected Parquet magic in stats file");
     let loaded = read_supergroup_stats(&store, sg, e1).await.unwrap();
     assert_eq!(loaded, vec![stats]);
 
-    // 4. 32B BlobDesc hint direct read + fallback to blob_index after repack
-    let data = Bytes::from_static(b"audio-bytes-payload");
-    let desc = write_heavy_blob(&store, 7, data.clone()).await.unwrap();
-    assert_eq!(read_heavy_blob(&store, desc, &BTreeMap::new()).await.unwrap(), data);
+    // 4. Multi-blob BlobPackWriter: <=64 KiB inline, 64 KiB..=4 MiB packed, >4 MiB standalone
+    let mut pw = BlobPackWriter::new(7);
+    let small = Bytes::from(vec![1u8; 1024]);
+    assert!(matches!(pw.add(&store, small).await.unwrap(), StoredBlob::Inline(_)));
+    let med1 = Bytes::from(vec![0xAAu8; BLOB_INLINE_MAX + 512]);
+    let med2 = Bytes::from(vec![0xBBu8; BLOB_INLINE_MAX + 1024]);
+    let StoredBlob::External(d1) = pw.add(&store, med1.clone()).await.unwrap() else {
+        panic!("expected packed")
+    };
+    let StoredBlob::External(d2) = pw.add(&store, med2.clone()).await.unwrap() else {
+        panic!("expected packed")
+    };
+    let big = Bytes::from(vec![0xCCu8; BLOB_PACK_MAX + 16]);
+    let StoredBlob::External(d_big) = pw.add(&store, big.clone()).await.unwrap() else {
+        panic!("expected standalone")
+    };
+    assert!(d_big.is_standalone());
+    let (pack_path, _idx) = pw.finish(&store).await.unwrap();
+    assert!(pack_path.starts_with("blobs/07/") && pack_path.ends_with(".pack"));
+    assert_eq!(read_heavy_blob(&store, d1, &BTreeMap::new(), None).await.unwrap(), med1);
+    assert_eq!(read_heavy_blob(&store, d2, &BTreeMap::new(), None).await.unwrap(), med2);
+    assert_eq!(read_heavy_blob(&store, d_big, &BTreeMap::new(), None).await.unwrap(), big);
 
-    // Simulate repack: pack 7 deleted, moved to pack 9 in blob_index!
-    store.inner.delete(&object_store::path::Path::from("blobs/p7.pack")).await.unwrap();
-    let desc_new = write_heavy_blob(&store, 9, data.clone()).await.unwrap();
-    let blob_index = BTreeMap::from([(desc.blob_hash, (9u64, 0u32, desc_new.hint_len))]);
-    assert_eq!(read_heavy_blob(&store, desc, &blob_index).await.unwrap(), data);
+    // 5. Simulate repack: delete pack 7, repack into pack 9 with pack_redirect + persisted blob_index
+    store.inner.delete(&Path::from(blob_pack_path(7))).await.unwrap();
+    repack_sparse_blob_pack(&store, &cat, 7, 9, &[(d2.blob_hash, med2.clone())], 500).await.unwrap();
+    assert_eq!(read_heavy_blob(&store, d2, &BTreeMap::new(), Some(&cat)).await.unwrap(), med2);
+
+    // 6. Persisted masks/<mask_hash>.lance (Zstd bitset) & Zstd delta-encoded spilled deletions
+    let mh = Key::derive(Domain::Mask, &[b"m1"]);
+    let bits = vec![true, false, true, true, false, false, true, false, true];
+    write_mask(&store, mh, &bits).await.unwrap();
+    let (got_bits, live_count) = read_mask(&store, mh).await.unwrap();
+    assert_eq!(got_bits, bits);
+    assert_eq!(live_count, 5);
+
+    let offs: Vec<u32> = vec![10, 2, 100, 10, 5000, 42];
+    let dh = write_spilled_deletion(&store, &offs).await.unwrap();
+    let raw_del = store.inner.get(&Path::from(deletion_path(dh))).await.unwrap().bytes().await.unwrap();
+    assert!(raw_del.starts_with(b"FGDZ"), "expected FGDZ zstd delta deletion magic");
+    assert_eq!(read_spilled_deletion(&store, dh).await.unwrap(), vec![2, 10, 42, 100, 5000]);
 }
 
 #[tokio::test]
-async fn fenced_gc_dry_run_tombstone_and_post_lease_delete() {
+async fn fenced_gc_budgeted_run_parquet_split_and_orphan_age() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
     let cat = VeCatalog::open_memory().await.unwrap();
 
-    let (g_dead, _) = write_group(&store, &sample_batch()).await.unwrap();
-    let dead_path = fg_model::edge::group_path(g_dead);
-    let owned = vec![(dead_path.clone(), 0i64)];
+    let (g_dead1, _) = write_group(&store, &sample_batch()).await.unwrap();
+    let batch2 = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        vec![Arc::new(Int64Array::from(vec![99, 100]))],
+    )
+    .unwrap();
+    let (g_dead2, _) = write_group(&store, &batch2).await.unwrap();
+    let p1 = fg_model::edge::group_path(g_dead1);
+    let p2 = fg_model::edge::group_path(g_dead2);
+    let owned = vec![(p1.clone(), 0i64), (p2.clone(), 0i64)];
     let live = BTreeSet::new();
 
-    // Dry run reports without deleting or tombstoning
+    // Dry run reports without mutating
     let dry = execute_fenced_gc(&store, &cat, &owned, &live, 1000, 500, None, true).await.unwrap();
-    assert_eq!(dry.tombstoned, vec![dead_path.clone()]);
+    assert_eq!(dry.tombstoned.len(), 2);
     assert!(cat.tombstones().await.unwrap().is_empty());
 
-    // Pass 1: tombstones dead_path (file still exists on disk)
+    // Pass 1: tombstones both
     let r1 = execute_fenced_gc(&store, &cat, &owned, &live, 1000, 500, Some(900), false).await.unwrap();
-    assert_eq!(r1.tombstoned, vec![dead_path.clone()]);
+    assert_eq!(r1.tombstoned.len(), 2);
     assert!(r1.deleted.is_empty());
-    assert!(read_group(&store, g_dead).await.is_ok());
 
-    // Pass 2 (after pre-tombstone leases finished): deletes file!
-    let r2 = execute_fenced_gc(&store, &cat, &owned, &live, 1200, 500, Some(1050), false).await.unwrap();
-    assert_eq!(r2.deleted, vec![dead_path]);
-    assert!(read_group(&store, g_dead).await.is_err());
+    // Pass 2 with max_containers = Some(1): deletes only 1 container!
+    let r2 =
+        execute_fenced_gc_budgeted(&store, &cat, &owned, &live, 1200, 500, Some(1050), false, None, Some(1))
+            .await
+            .unwrap();
+    assert_eq!(r2.deleted.len(), 1);
+    // Pass 3 deletes remaining container
+    let remaining: Vec<_> = owned.iter().filter(|(p, _)| !r2.deleted.contains(p)).cloned().collect();
+    let r3 = execute_fenced_gc_budgeted(
+        &store,
+        &cat,
+        &remaining,
+        &live,
+        1300,
+        500,
+        Some(1050),
+        false,
+        Some(1 << 20),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r3.deleted.len(), 1);
+    assert!(read_group(&store, g_dead1).await.is_err());
+    assert!(read_group(&store, g_dead2).await.is_err());
 
-    // Inline (<=4 KiB) vs spilled (>4 KiB) run snapshots + byte-bounded split + orphan sweep
+    // Inline (<=4 KiB) vs spilled (>4 KiB) Parquet run snapshots
     let small = b"{\"clips\":[\"g1\"]}".to_vec();
     record_run_snapshot(&store, &cat, "run-1", "demo", small.clone(), true, 1300).await.unwrap();
     assert_eq!(load_run_snapshot(&store, &cat, "run-1").await.unwrap(), Some(small));
     let big = vec![b'x'; 5000];
     record_run_snapshot(&store, &cat, "run-2", "demo", big.clone(), false, 1400).await.unwrap();
+    let run_raw = store.inner.get(&Path::from(run_path("run-2"))).await.unwrap().bytes().await.unwrap();
+    assert!(run_raw.starts_with(b"PAR1"), "expected Parquet magic in spilled run snapshot");
     assert_eq!(load_run_snapshot(&store, &cat, "run-2").await.unwrap(), Some(big));
 
+    // split_byte_bounded respects MIN_GROUP_ROWS and caps at MAX_GROUP_ROWS
     let by_rows = split_byte_bounded(&sample_batch(), 1024, 2);
     assert_eq!(by_rows.len(), 2);
     assert_eq!(by_rows[0].num_rows() + by_rows[1].num_rows(), 3);
     assert_eq!(split_byte_bounded(&sample_batch(), 16, 10).len(), 3);
+    let large_col = Int64Array::from_iter_values(0..(MIN_GROUP_ROWS as i64 * 2 + 10));
+    let large_batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)])),
+        vec![Arc::new(large_col)],
+    )
+    .unwrap();
+    let splits = split_byte_bounded(&large_batch, 16, MAX_GROUP_ROWS + 500);
+    assert_eq!(splits[0].num_rows(), MIN_GROUP_ROWS);
 
+    // sweep_orphans respects min_age_ms
     let (g_orphan, _) = write_group(&store, &sample_batch()).await.unwrap();
-    let swept = sweep_orphans(&store, "groups", &BTreeSet::new(), 10).await.unwrap();
+    let now_ms =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let skipped = sweep_orphans(&store, "groups", &BTreeSet::new(), 10, 60_000, now_ms).await.unwrap();
+    assert!(skipped.is_empty(), "fresh orphan should not be swept before min_age_ms");
+    let swept =
+        sweep_orphans(&store, "groups", &BTreeSet::new(), 10, 60_000, now_ms + 120_000).await.unwrap();
     assert!(swept.contains(&fg_model::edge::group_path(g_orphan)));
 }

@@ -30,17 +30,8 @@ fn snapshot_path(seq: u64) -> Path {
 fn latest_path() -> Path {
     Path::from("_catalog/snapshots/latest")
 }
-
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(f).await.ctx("snapshot")?.ctx("snapshot")
-}
-
-fn unpack(packed: &[u8]) -> std::io::Result<Vec<u8>> {
-    let size = zstd::zstd_safe::get_frame_content_size(packed)
-        .ok()
-        .flatten()
-        .ok_or_else(|| std::io::Error::other("snapshot frame has no size"))?;
-    zstd::bulk::decompress(packed, size as usize)
 }
 
 async fn head(store: &Store) -> Result<Option<(u64, object_store::UpdateVersion)>> {
@@ -106,7 +97,8 @@ async fn upload_snapshot(cat: &Catalog, store: &Store, seq: u64, covered: u64, c
     if !old.is_empty() {
         store.delete(old).await?;
     }
-    raise(cat, &[("pruned", covered)]).await
+    let n = i64::try_from(covered).map_err(|_| Error::Invalid(format!("counter pruned: {covered}")))?;
+    on!(cat, p => query(RAISE).bind("pruned").bind(n).execute(p).await.map(|_| ()).ctx("catalog"))
 }
 
 #[derive(Debug)]
@@ -176,20 +168,6 @@ pub(crate) async fn counter(cat: &Catalog, name: &str) -> Result<u64> {
 pub(crate) const RAISE: &str = "INSERT INTO counters (name, next) VALUES ($1, $2) ON CONFLICT (name)
     DO UPDATE SET next = CASE WHEN counters.next < excluded.next THEN excluded.next ELSE counters.next END";
 
-pub(crate) async fn raise(cat: &Catalog, counters: &[(&str, u64)]) -> Result<()> {
-    let mut next = Vec::with_capacity(counters.len());
-    for &(name, n) in counters {
-        next.push((name, i64::try_from(n).map_err(|_| Error::Invalid(format!("counter {name}: {n}")))?));
-    }
-    on!(cat, p => {
-        let mut tx = p.begin().await.ctx("catalog")?;
-        for (name, n) in &next {
-            query(RAISE).bind(*name).bind(*n).execute(&mut *tx).await.ctx("catalog")?;
-        }
-        tx.commit().await.ctx("catalog")
-    })
-}
-
 pub async fn restore(store: &Store, dir: &FsPath) -> Result<Option<PathBuf>> {
     let Some(newest) = newest(store).await? else { return Ok(None) };
     restore_at(store, dir, newest).await.map(Some)
@@ -197,12 +175,12 @@ pub async fn restore(store: &Store, dir: &FsPath) -> Result<Option<PathBuf>> {
 
 async fn restore_at(store: &Store, dir: &FsPath, Newest { seq, packed }: Newest) -> Result<PathBuf> {
     let packed = match packed {
-        Some(packed) => packed,
+        Some(p) => p,
         None => whole(store, &snapshot_path(seq)).await?,
     };
-    let file = dir.join("catalog.sqlite");
-    let target = file.clone();
-    blocking(move || std::fs::write(&target, unpack(&packed)?)).await?;
+    let raw = crate::ve_store::zstd_unpack(&packed)?;
+    let (file, target) = (dir.join("catalog.sqlite"), dir.join("catalog.sqlite"));
+    blocking(move || std::fs::write(&target, raw)).await?;
     let mut db = SqliteConnection::connect(&format!("sqlite://{}", file.display())).await.ctx("restore")?;
     let (check,): (String,) = query_as("PRAGMA quick_check").fetch_one(&mut db).await.ctx("restore")?;
     if check != "ok" {

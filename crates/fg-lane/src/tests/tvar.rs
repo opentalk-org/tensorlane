@@ -588,3 +588,23 @@ fn unlowerable_call_in_op_args_is_check_error() {
         "expected generator inline call error, got {msgs:?}"
     );
 }
+
+#[test]
+fn from_store_seed_parses_and_lowers() {
+    let dir = tempdir().unwrap();
+    let tvar_path = dir.path().join("prod.tvar");
+    std::fs::write(&tvar_path, "clips = from_store(\"clips\")\n").unwrap();
+
+    let parsed = load_tvar_file(&tvar_path).unwrap();
+    assert_eq!(parsed.tables.get("clips"), Some(&TableSeed::Store("clips".into())));
+
+    std::fs::write(dir.path().join("pipe.tlane"), "let clips $= { id: str, text: str }\n").unwrap();
+    let trun = dir.path().join("prod.trun");
+    std::fs::write(&trun, "import ./pipe.tlane\nvars ./prod.tvar\nproject(\"demo\")\nrun prod(clips)\n")
+        .unwrap();
+
+    let res = load_project(&trun).unwrap();
+    let rep = check(&res, true).unwrap_or_else(|e| panic!("check failed: {e:?}"));
+    let low = lower(&res, &rep);
+    assert_eq!(low.seeds.get("demo.pipe.clips"), Some(&TableSeed::Store("clips".into())));
+}

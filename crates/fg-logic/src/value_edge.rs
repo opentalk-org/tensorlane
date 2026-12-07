@@ -1,7 +1,8 @@
 //! Pure Value-Edge planning, canonical `--keep`, SQL tiering, auto-indexing, and fenced GC rules.
 
 use fg_model::edge::{
-    AUTO_INDEX_LOCAL_US, AUTO_INDEX_REMOTE_US, DoneBits, FnIndexMode, GroupEff, SUPERGROUP_SIZE,
+    AUTO_INDEX_LOCAL_US, AUTO_INDEX_REMOTE_US, DoneBits, FnIndexMode, GroupEff, MAX_GROUP_ROWS,
+    SUPERGROUP_SIZE,
 };
 use fg_model::ids::{Domain, Key};
 use fg_model::{Error, Result};
@@ -180,9 +181,15 @@ pub enum SqlOp {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SqlTier {
     Tier1ZeroCopy,
+    OrderByLazy,
     Tier2PerGroup,
     Tier3Incremental,
     Tier4Global,
+}
+
+/// Promotes lazy read-time `ORDER BY` to `Tier4Global` when `LIMIT` is present or rows exceed one group.
+pub fn promote_order_by_tier(has_limit: bool, est_rows: u64) -> SqlTier {
+    if has_limit || est_rows > MAX_GROUP_ROWS as u64 { SqlTier::Tier4Global } else { SqlTier::OrderByLazy }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -245,6 +252,63 @@ pub fn decide_index_mode(
     let us_per_row = worker_us / rows_in;
     let threshold = if remote_store { AUTO_INDEX_REMOTE_US } else { AUTO_INDEX_LOCAL_US };
     Some(if us_per_row >= threshold { FnIndexMode::ValueIndexed } else { FnIndexMode::GroupOnly })
+}
+
+/// Hysteresis state transition requiring 2 consecutive steady-state batches before flipping `FnIndexMode`.
+pub fn decide_index_mode_hysteresis(
+    current: FnIndexMode,
+    streak: u8,
+    avg_us: u64,
+    batch_rows: u64,
+) -> (FnIndexMode, u8) {
+    if batch_rows == 0 || (batch_rows < 64 && avg_us.saturating_mul(batch_rows) < 10_000) {
+        return (current, streak);
+    }
+    let desired =
+        if avg_us >= AUTO_INDEX_REMOTE_US { FnIndexMode::ValueIndexed } else { FnIndexMode::GroupOnly };
+    if desired == current {
+        (current, 0)
+    } else if streak.saturating_add(1) >= 2 {
+        (desired, 0)
+    } else {
+        (current, streak + 1)
+    }
+}
+
+/// Fast 64-byte (512-bit) Bloom filter for Tier 2 right-join edit pruning.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct BloomFilter64(pub [u64; 8]);
+
+impl BloomFilter64 {
+    fn probes(bytes: &[u8]) -> [usize; 4] {
+        let h = blake3::hash(bytes);
+        let b = h.as_bytes();
+        [
+            (u16::from_le_bytes([b[0], b[1]]) as usize) & 511,
+            (u16::from_le_bytes([b[2], b[3]]) as usize) & 511,
+            (u16::from_le_bytes([b[4], b[5]]) as usize) & 511,
+            (u16::from_le_bytes([b[6], b[7]]) as usize) & 511,
+        ]
+    }
+
+    pub fn insert_bytes(&mut self, bytes: &[u8]) {
+        for bit in Self::probes(bytes) {
+            self.0[bit >> 6] |= 1u64 << (bit & 63);
+        }
+    }
+
+    pub fn may_contain_bytes(&self, bytes: &[u8]) -> bool {
+        Self::probes(bytes).into_iter().all(|bit| (self.0[bit >> 6] >> (bit & 63)) & 1 == 1)
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.0.iter().zip(other.0.iter()).any(|(a, b)| (a & b) != 0)
+    }
+}
+
+/// Section 1 partial-failure folding threshold: fold after 8 partial runs per `(edge, G)`.
+pub fn needs_partial_failure_fold(partial_run_count: usize) -> bool {
+    partial_run_count >= 8
 }
 
 /// Follows `pack_redirect(old -> new)` chains safely for GC liveness.

@@ -265,27 +265,38 @@ pub(crate) async fn send_blob(
         }
         return stream.send(Msg::Mark(Mark::End)).await;
     }
-    let (at, span) = match at {
-        Some(at) => (at, blob_span(&at)),
-        None => {
-            let span = fg_store::blobs::locate_any(store, &hash)
-                .await?
-                .ok_or_else(|| Error::NotFound(format!("blob {hash}")))?;
-            (fg_model::formats::blob_at(span), span)
-        }
+    let (at, len, src) = if let Some(at) = at {
+        let span = blob_span(&at);
+        (at, span.len, Err(span))
+    } else if let Some((p, len)) = standalone_blob(store, &hash).await? {
+        ([0; 16], len, Ok(p))
+    } else {
+        let span = fg_store::blobs::locate_any(store, &hash)
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("blob {hash}")))?;
+        (fg_model::formats::blob_at(span), span.len, Err(span))
     };
-    let range = range.start.min(span.len)..range.end.min(span.len);
-    stream.send(Msg::BlobInfo(BlobInfo { hash, at, len: span.len })).await?;
+    let range = range.start.min(len)..range.end.min(len);
+    stream.send(Msg::BlobInfo(BlobInfo { hash, at, len })).await?;
     let mut from = range.start;
     while from < range.end {
         let to = (from + PIECE).min(range.end);
-        let bytes = fg_store::blobs::read(store, span, from..to).await?;
+        let bytes = match &src {
+            Ok(path) => store.get(path, from..to).await?,
+            Err(span) => fg_store::blobs::read(store, *span, from..to).await?,
+        };
         let lengths = OffsetBuffer::from_lengths([bytes.len()]);
         let data: ArrayRef = Arc::new(BinaryArray::new(lengths, Buffer::from(bytes), None));
         stream.send(Msg::Batch(RecordBatch::try_from_iter([("data", data)])?)).await?;
         from = to;
     }
     stream.send(Msg::Mark(Mark::End)).await
+}
+
+async fn standalone_blob(store: &Store, hash: &str) -> Result<Option<(object_store::path::Path, u64)>> {
+    let Ok(k) = fg_store::blobs::key(hash) else { return Ok(None) };
+    let path = object_store::path::Path::from(fg_model::edge::blob_standalone_path(k));
+    Ok(store.head(&path).await?.map(|len| (path, len)))
 }
 
 pub(crate) type ActorAsk = (ActorCall, oneshot::Sender<Msg>);

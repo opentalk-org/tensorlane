@@ -1,396 +1,391 @@
 //! End-to-end Value-Edge runtime engine wiring `fg-model`, `fg-logic`, `fg-store`, and `fg-lane`.
 
-use arrow_array::{Array, RecordBatch, StringArray};
-use arrow_schema::SchemaRef;
+use arrow_array::{Array, RecordBatch, StringArray, UInt32Array};
+use arrow_schema::{Field, Schema, SchemaRef};
+use arrow_select::{concat::concat_batches, take::take_record_batch};
 use fg_lane::tvar::{TableSeed, TvarBindings};
-use fg_logic::value_edge::{
-    SupergroupPlan, all_mask, edge_hash, plan_size_tiered_compaction, plan_supergroup, supergroup_hash,
+use fg_logic::value_edge::*;
+use fg_model::{Error, Result, edge::*, ids::Domain, ids::Key};
+use fg_store::{objstore::Store, ve_commit::*, ve_index::*, ve_sql::*, ve_store::*};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Instant,
 };
-use fg_model::edge::{ChildEndOffsets, CommitOp, GroupStats, IndexValue};
-use fg_model::ids::{Domain, Key};
-use fg_model::{Error, Result};
-use fg_store::objstore::Store;
-use fg_store::ve_commit::VeCatalog;
-use fg_store::ve_compact::compact_source_groups;
-use fg_store::ve_index::{LsmRun, probe_lsm_batch, write_lsm_run};
-use fg_store::ve_sql::{EdgeSource, VeGroupBinding, VeTableSpec, propagate_parent_deletions, query_ve_sql};
-use fg_store::ve_store::{
-    GcReport, compute_group_stats, encode_batch, execute_fenced_gc, read_group, write_edge, write_group,
-};
-use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) type PartialEntry = (usize, EdgeFailureBitmap, Option<RecordBatch>);
+pub(crate) type SgPlanRow = (Key, Vec<Key>, DoneBits);
+type SgPlan = (Key, Key, Vec<SourceGroup>, Vec<SgPlanRow>);
+type RB = RecordBatch;
+type GStat = (Key, GroupStats);
+type EdgeMap = BTreeMap<String, Key>;
+type Dels = Vec<(u64, Vec<u32>)>;
+type Ops = Vec<CommitOp>;
+type Idx = Vec<(Key, IndexValue)>;
+type Ctx<'a> = (&'a str, u64, i64);
+type Bindings = Vec<VeGroupBinding>;
+type BatchFn<'a> = &'a mut dyn FnMut(&RB) -> Result<RB>;
+type OptRB<'a> = Option<&'a RB>;
 
 /// Self-contained Value-Edge execution engine over an object `Store` + `VeCatalog`.
 #[derive(Clone)]
 pub struct VeEngine {
     pub store: Store,
     pub catalog: VeCatalog,
+    pub(crate) group_epacks: Arc<Mutex<BTreeMap<(Key, Key), String>>>,
+    pub(crate) fn_streaks: Arc<Mutex<BTreeMap<Key, u8>>>,
+    pub(crate) partial_runs: Arc<Mutex<BTreeMap<(Key, Key), PartialEntry>>>,
+    pub(crate) table_schemas: Arc<Mutex<BTreeMap<String, (SchemaRef, Vec<String>)>>>,
+}
+
+pub(crate) fn supergroup_key(src: &str, slot: usize, ch: &[Key]) -> Key {
+    let tail = || Key::derive(Domain::Supergroup, &[src.as_bytes(), &(slot as u64).to_le_bytes()]);
+    if ch.len() == SUPERGROUP_SIZE { supergroup_hash(ch) } else { tail() }
+}
+pub(crate) fn base_stats_edge(src: &str) -> Key {
+    Key::derive(Domain::Edge, &[b"__base_stats__", src.as_bytes()])
+}
+pub(crate) fn extract_id_col(b: &RB) -> Option<Vec<String>> {
+    let idx = b.schema().index_of("_id").or_else(|_| b.schema().index_of("id")).ok()?;
+    let arr = b.column(idx).as_any().downcast_ref::<StringArray>()?;
+    Some((0..arr.len()).map(|i| arr.value(i).to_owned()).collect())
+}
+pub(crate) fn row_input_key(b: &RB, row: usize) -> Result<Key> {
+    if let Some(a) = b.column(0).as_any().downcast_ref::<StringArray>() {
+        return Ok(Key::derive(Domain::Cell, &[a.value(row).as_bytes()]));
+    }
+    Ok(Key::derive(Domain::Cell, &[&encode_batch(&b.slice(row, 1))?]))
 }
 
 impl VeEngine {
     pub fn new(store: Store, catalog: VeCatalog) -> Self {
-        Self { store, catalog }
+        let (group_epacks, fn_streaks, partial_runs, table_schemas) = Default::default();
+        Self { store, catalog, group_epacks, fn_streaks, partial_runs, table_schemas }
     }
-
     pub async fn open(store_uri: &str) -> Result<Self> {
-        let store = Store::connect(store_uri, &[])?;
-        let base = store_uri.strip_prefix("file://").unwrap_or(store_uri);
-        let cat_path = std::path::Path::new(base).join("_catalog/ve_catalog.sqlite");
-        let catalog = VeCatalog::open(&cat_path.display().to_string()).await?;
-        catalog.takeover_and_replay(&store, "cli", 0).await?;
-        Ok(Self { store, catalog })
-    }
-
-    /// Validates that `var_name` is bound to `from_store("<id>")` in `.tvar` (refuses derived or
-    /// read-only targets), writes a new group, and appends it via `_commits/<seq>.cbor`.
-    pub async fn append_from_tvar(
-        &self,
-        tvar: &TvarBindings,
-        var_name: &str,
-        batch: &RecordBatch,
-        now_ms: i64,
-    ) -> Result<(Key, GroupStats)> {
-        let source_id = match tvar.tables.get(var_name) {
-            Some(TableSeed::Store(id)) => id.as_str(),
-            Some(_) => {
-                return Err(Error::Invalid(format!(
-                    "cannot append to read-only source `{var_name}` (not bound via from_store(...))"
-                )));
-            }
-            None => {
-                return Err(Error::Invalid(format!(
-                    "cannot append to `{var_name}`: not a mutable from_store(...) root input"
-                )));
-            }
+        let (uri, base) = if store_uri.contains("://") {
+            (store_uri.to_owned(), store_uri.strip_prefix("file://").unwrap_or(store_uri).to_owned())
+        } else {
+            let p = Path::new(store_uri);
+            let _ = std::fs::create_dir_all(p);
+            let s = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string();
+            (format!("file://{s}"), s)
         };
-        let (group, stats) = write_group(&self.store, batch).await?;
-        let next_seq = self.catalog.source_groups(source_id).await?.last().map_or(1, |g| g.seq + 1);
-        self.catalog
-            .commit(
-                &self.store,
-                vec![CommitOp::AppendSource { source_id: source_id.to_owned(), seq: next_seq, group }],
-                now_ms,
-            )
-            .await?;
-        Ok((group, stats))
+        let (store, cat_dir) = (Store::connect(&uri, &[])?, Path::new(&base).join("_catalog"));
+        let _ = std::fs::create_dir_all(&cat_dir);
+        let cat = VeCatalog::open(&cat_dir.join("ve_catalog.sqlite").display().to_string()).await?;
+        cat.takeover_and_replay(&store, "cli", 0).await?;
+        Ok(Self::new(store, cat))
     }
-
-    /// Upsert/delete rows in `source_id`: attaches inline deletion bitmap to old group(s) (O(1),
-    /// 0 GETs on old group) and appends `delta_batch` as a new `G_delta` group (1 PUT).
-    pub async fn upsert_source(
-        &self,
-        source_id: &str,
-        deletions: Vec<(u64, Vec<u32>)>, // (group_seq, deleted_offsets)
-        delta_batch: Option<&RecordBatch>,
-        now_ms: i64,
-    ) -> Result<Option<Key>> {
-        let existing = self.catalog.source_groups(source_id).await?;
-        let mut ops = Vec::new();
-        for (seq, offs) in deletions {
-            let cur = existing
-                .iter()
-                .find(|g| g.seq == seq)
-                .ok_or_else(|| Error::NotFound(format!("source {source_id} group seq {seq}")))?;
-            ops.push(CommitOp::DeleteRows {
-                source_id: source_id.to_owned(),
-                seq,
-                del_seq: cur.del_seq + 1,
-                added_offsets: offs,
-                spilled_hash: None,
-            });
+    pub(crate) async fn commit_ops(&self, ops: Ops, now: i64) -> Result<()> {
+        if !ops.is_empty() {
+            self.catalog.commit(&self.store, ops, now).await?;
         }
-        let mut delta_key = None;
-        if let Some(batch) = delta_batch {
-            let (g, _) = write_group(&self.store, batch).await?;
-            let next_seq = existing.last().map_or(1, |g| g.seq + 1);
-            ops.push(CommitOp::AppendSource { source_id: source_id.to_owned(), seq: next_seq, group: g });
-            delta_key = Some(g);
-        }
-        self.catalog.commit(&self.store, ops, now_ms).await?;
-        Ok(delta_key)
-    }
-
-    /// Executes a `1->1` op over `source_id` using 32-byte `supergroup_done` O(1) skip + `--keep`
-    /// canonical root resolution (`canon_fn`). Returns `(edge_hash, computed_rows)`.
-    pub async fn run_1to1<F>(
-        &self,
-        source_id: &str,
-        fn_hash: Key,
-        now_ms: i64,
-        mut compute: F,
-    ) -> Result<(Key, usize)>
-    where
-        F: FnMut(&RecordBatch) -> Result<RecordBatch>,
-    {
-        let keep = self.catalog.keep_map().await?;
-        let canon = keep.canon_fn(fn_hash);
-        let mask = all_mask();
-        let groups = self.catalog.source_groups(source_id).await?;
-        if groups.is_empty() {
-            return Ok((edge_hash(canon, &[], mask), 0));
-        }
-        let g_keys: Vec<Key> = groups.iter().map(|g| g.group).collect();
-        let edge =
-            edge_hash(canon, &[Key::derive(fg_model::ids::Domain::Group, &[source_id.as_bytes()])], mask);
-        let mut computed_rows = 0usize;
-        let mut commit_ops = Vec::new();
-
-        for (slot_idx, chunk) in g_keys.chunks(fg_model::edge::SUPERGROUP_SIZE).enumerate() {
-            // Sealed 256-group supergroups key on their content supergroup_hash; the growing tail
-            // supergroup keys on `(source_id, slot_idx)` so appending `G_delta` hits prior groups in O(1)!
-            let sg = if chunk.len() == fg_model::edge::SUPERGROUP_SIZE {
-                supergroup_hash(chunk)
-            } else {
-                Key::derive(
-                    fg_model::ids::Domain::Supergroup,
-                    &[source_id.as_bytes(), &(slot_idx as u64).to_le_bytes()],
-                )
-            };
-            let mut done_bits = self.catalog.supergroup_done(sg, canon, mask, 0).await?;
-            if let SupergroupPlan::RunGroups(missing) = plan_supergroup(chunk, done_bits) {
-                for (idx, g) in missing {
-                    let input = read_group(&self.store, g).await?;
-                    if let Some(batch) = input.first() {
-                        let out = compute(batch)?;
-                        computed_rows += out.num_rows();
-                        write_edge(&self.store, edge, g, &out).await?;
-                    }
-                    done_bits.set(idx);
-                }
-                commit_ops.push(CommitOp::SetSupergroupDone {
-                    supergroup: sg,
-                    canon_fn: canon,
-                    mask,
-                    del_seq: 0,
-                    done_bits,
-                });
-            }
-        }
-        if !commit_ops.is_empty() {
-            self.catalog.commit(&self.store, commit_ops, now_ms).await?;
-        }
-        Ok((edge, computed_rows))
-    }
-
-    /// Registers a `--keep` alias (`new_fn -> old_fn`) durably in `_commits/` + catalog.
-    pub async fn keep_fn(&self, new_fn: Key, old_fn: Key, now_ms: i64) -> Result<()> {
-        self.catalog.commit(&self.store, vec![CommitOp::SetFnKeep { new_fn, old_fn }], now_ms).await?;
         Ok(())
     }
-
-    /// Queries a source + derived edges with DataFusion SQL (respecting deletion bitmaps & masks).
-    pub async fn query_source_sql(
-        &self,
-        table_name: &str,
-        source_id: &str,
-        schema: SchemaRef,
-        base_cols: Vec<String>,
-        derived_edges: BTreeMap<String, Key>,
-        sql: &str,
-    ) -> Result<Vec<RecordBatch>> {
-        let groups = self.catalog.source_groups(source_id).await?;
-        let mut bindings = Vec::with_capacity(groups.len());
-        for sg in groups {
-            let mut stats = BTreeMap::new();
-            let base = read_group(&self.store, sg.group).await?;
-            if let Some(b) = base.first() {
-                stats.insert(
-                    base_cols.first().cloned().unwrap_or_default(),
-                    compute_group_stats(sg.group, b, 0),
-                );
+    pub(crate) async fn flush_lsm(&self, map: String, s: &str, t: i64, v: Idx) -> Result<Option<CommitOp>> {
+        if v.is_empty() {
+            return Ok(None);
+        }
+        let run_ref = format!("index/{map}/l0_{s}_{t}.lsm");
+        write_lsm_run(&self.store, &run_ref, &LsmRun::build(0, v)).await?;
+        Ok(Some(CommitOp::RegisterKeyMapRun { map_id: map, level: 0, run_ref }))
+    }
+    async fn sg_stats(&self, sg: Key, edge: Key) -> BTreeMap<Key, GroupStats> {
+        let v = read_supergroup_stats(&self.store, sg, edge).await.unwrap_or_default();
+        v.into_iter().map(|s| (s.group, s)).collect()
+    }
+    async fn save_stats(&self, sg: Key, edge: Key, ch: &[Key], m: &BTreeMap<Key, GroupStats>) -> Result<()> {
+        let ord: Vec<_> = ch.iter().filter_map(|g| m.get(g).cloned()).collect();
+        if !ord.is_empty() {
+            write_supergroup_stats(&self.store, sg, edge, &ord).await?;
+        }
+        Ok(())
+    }
+    pub(crate) async fn load_supergroup_plan(&self, src: &str, fn_h: Key) -> Result<SgPlan> {
+        let (canon, mask) = (self.catalog.keep_map().await?.canon_fn(fn_h), all_mask());
+        let groups = self.catalog.source_groups(src).await?;
+        if groups.is_empty() {
+            return Ok((canon, edge_hash(canon, &[], mask), groups, Vec::new()));
+        }
+        let edge = edge_hash(canon, &[Key::derive(Domain::Group, &[src.as_bytes()])], mask);
+        let gk: Vec<Key> = groups.iter().map(|g| g.group).collect();
+        let f = |(s, c): (usize, &[Key])| (supergroup_key(src, s, c), c.to_vec());
+        let sg_ch: Vec<_> = gk.chunks(SUPERGROUP_SIZE).enumerate().map(f).collect();
+        let keys: Vec<_> = sg_ch.iter().map(|(sg, _)| (*sg, canon, mask, 0u64)).collect();
+        let done = self.catalog.supergroup_done_batch(&keys).await?;
+        Ok((canon, edge, groups, sg_ch.into_iter().zip(done).map(|((sg, c), db)| (sg, c, db)).collect()))
+    }
+    async fn commit_chunks(&self, (s, mut q, t): Ctx<'_>, mut o: Ops, b: OptRB<'_>) -> Result<Option<GStat>> {
+        let (mut first, mut new_st, mut id_w) = (None, BTreeMap::new(), Vec::new());
+        if let Some(batch) = b {
+            for sub in split_byte_bounded(batch, TARGET_GROUP_BYTES, MAX_GROUP_ROWS) {
+                let (group, st) = write_group(&self.store, &sub).await?;
+                first.get_or_insert((group, st.clone()));
+                new_st.insert(group, st);
+                o.push(CommitOp::AppendSource { source_id: s.to_owned(), seq: q, group });
+                id_w.extend(extract_id_col(&sub).map(|ids| (q, ids)));
+                q += 1;
             }
-            let edge_overrides =
-                derived_edges.iter().map(|(col, &e)| (col.clone(), EdgeSource::EdgeFile(e))).collect();
-            bindings.push(VeGroupBinding {
-                group: sg.group,
-                del_bitmap: sg.del_bitmap,
-                mask_bits: None,
-                stats,
-                edge_overrides,
-            });
         }
-        let spec = VeTableSpec { schema, base_cols, groups: bindings };
-        let tables = BTreeMap::from([(table_name.to_owned(), spec)]);
-        query_ve_sql(&self.store, &tables, sql).await
-    }
-
-    /// Runs 2-phase fenced GC with retention & dry-run guardrails.
-    pub async fn gc(
-        &self,
-        owned: &[(String, i64)],
-        live: &BTreeSet<String>,
-        now_ms: i64,
-        retention_ms: i64,
-        active_min_lease_ms: Option<i64>,
-        dry_run: bool,
-    ) -> Result<GcReport> {
-        execute_fenced_gc(
-            &self.store,
-            &self.catalog,
-            owned,
-            live,
-            now_ms,
-            retention_ms,
-            active_min_lease_ms,
-            dry_run,
-        )
-        .await
-    }
-
-    /// Runs Phase 2 size-tiered fan-in-8 & `>10%` deleted group compaction on `source_id`,
-    /// folding all `live_edges` atomically with `del_seq` CAS (0 recomputation).
-    pub async fn compact_source(&self, source_id: &str, live_edges: &[Key], now_ms: i64) -> Result<Vec<Key>> {
-        let groups = self.catalog.source_groups(source_id).await?;
-        let mut sized = Vec::with_capacity(groups.len());
-        for sg in &groups {
-            let batches = read_group(&self.store, sg.group).await?;
-            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-            let bytes: usize = batches.iter().map(|b| encode_batch(b).map(|v| v.len()).unwrap_or(0)).sum();
-            let del_ratio = if rows == 0 { 0.0 } else { sg.del_bitmap.count() as f64 / rows as f64 };
-            sized.push((sg.seq, bytes, del_ratio));
+        self.commit_ops(o, t).await?;
+        for (seq, ids) in id_w {
+            let r: Vec<&str> = ids.iter().map(String::as_str).collect();
+            write_id_lsm(&self.store, &self.catalog, s, seq, &r, t).await?;
         }
-        let mut compacted = Vec::new();
-        for batch_seqs in plan_size_tiered_compaction(&sized) {
-            let g_clean =
-                compact_source_groups(&self.store, &self.catalog, source_id, &batch_seqs, live_edges, now_ms)
-                    .await?;
-            compacted.push(g_clean);
-        }
-        Ok(compacted)
-    }
-
-    /// Executes a value-indexed `1->1` string op across `source_id`: probes global `index/<canon_fn>/`
-    /// so identical values from *different* sources (`a` vs `b`) compute ONCE and reuse inline hits!
-    pub async fn run_1to1_global_dedup<F>(
-        &self,
-        source_id: &str,
-        col_idx: usize,
-        out_col: &str,
-        fn_hash: Key,
-        now_ms: i64,
-        mut compute_one: F,
-    ) -> Result<(Key, usize)>
-    where
-        F: FnMut(&str) -> String,
-    {
-        let keep = self.catalog.keep_map().await?;
-        let canon = keep.canon_fn(fn_hash);
-        let mask = all_mask();
-        let map_id = canon.to_string();
-        let existing_runs: Vec<String> =
-            self.catalog.key_map_runs(&map_id).await?.into_iter().map(|(_, r)| r).collect();
-        let groups = self.catalog.source_groups(source_id).await?;
-        let edge = edge_hash(canon, &[Key::derive(Domain::Group, &[source_id.as_bytes()])], mask);
-        let mut computed = 0usize;
-        let mut new_entries = Vec::new();
-
-        for sg in &groups {
-            let batches = read_group(&self.store, sg.group).await?;
-            let Some(batch) = batches.first() else { continue };
-            let strs = batch
-                .column(col_idx)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| Error::Invalid("expected Utf8 column for global dedup".into()))?;
-            let keys: Vec<Key> =
-                (0..strs.len()).map(|i| Key::derive(Domain::Cell, &[strs.value(i).as_bytes()])).collect();
-            let hits = probe_lsm_batch(&self.store, &existing_runs, &BTreeMap::new(), &keys).await?;
-            let mut outputs = Vec::with_capacity(strs.len());
-            for (i, &k) in keys.iter().enumerate() {
-                if let Some(IndexValue::Inline(bytes)) = hits.get(&k) {
-                    outputs.push(String::from_utf8(bytes.clone()).unwrap_or_default());
-                } else {
-                    let val = compute_one(strs.value(i));
-                    computed += 1;
-                    if val.len() <= fg_model::edge::INDEX_INLINE_MAX {
-                        new_entries.push((k, IndexValue::Inline(val.as_bytes().to_vec())));
-                    }
-                    outputs.push(val);
+        if !new_st.is_empty() {
+            let gk: Vec<Key> = self.catalog.source_groups(s).await?.iter().map(|g| g.group).collect();
+            let edge = base_stats_edge(s);
+            for (slot, ch) in gk.chunks(SUPERGROUP_SIZE).enumerate() {
+                if ch.iter().any(|k| new_st.contains_key(k)) {
+                    let sg = supergroup_key(s, slot, ch);
+                    let mut by_g = self.sg_stats(sg, edge).await;
+                    by_g.extend(ch.iter().filter_map(|g| new_st.get(g).map(|st| (*g, st.clone()))));
+                    self.save_stats(sg, edge, ch, &by_g).await?;
                 }
             }
-            let out_schema = std::sync::Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-                out_col,
-                arrow_schema::DataType::Utf8,
-                false,
-            )]));
-            let out_batch =
-                RecordBatch::try_new(out_schema, vec![std::sync::Arc::new(StringArray::from(outputs))])?;
-            write_edge(&self.store, edge, sg.group, &out_batch).await?;
         }
-
-        if !new_entries.is_empty() {
-            let run_ref = format!("index/{map_id}/l0_{source_id}_{now_ms}.lsm");
-            write_lsm_run(&self.store, &run_ref, &LsmRun::build(0, new_entries)).await?;
-            self.catalog
-                .commit(&self.store, vec![CommitOp::RegisterKeyMapRun { map_id, level: 0, run_ref }], now_ms)
-                .await?;
+        Ok(first)
+    }
+    pub async fn append_from_tvar(&self, tv: &TvarBindings, v: &str, b: &RB, t: i64) -> Result<GStat> {
+        let src = match tv.tables.get(v) {
+            Some(TableSeed::Store(id)) => id.as_str(),
+            Some(_) => return Err(Error::Invalid(format!("cannot append to read-only source `{v}`"))),
+            None => return Err(Error::Invalid(format!("cannot append to `{v}`: not from_store(...)"))),
+        };
+        let next = self.catalog.source_groups(src).await?.last().map_or(1, |g| g.seq + 1);
+        let msg = || Error::Invalid(format!("cannot append empty batch to `{v}`"));
+        self.commit_chunks((src, next, t), vec![], Some(b)).await?.ok_or_else(msg)
+    }
+    pub async fn upsert_source(&self, src: &str, d: Dels, b: Option<&RB>, t: i64) -> Result<Option<Key>> {
+        let existing = self.catalog.source_groups(src).await?;
+        let mut by_seq: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+        d.into_iter().for_each(|(s, o)| by_seq.entry(s).or_default().extend(o));
+        if let Some(batch) = b
+            && let Some(ids) = extract_id_col(batch)
+        {
+            let r: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let hits = probe_id_lsm(&self.store, &self.catalog, src, &BTreeMap::new(), &r).await?;
+            hits.values().for_each(|&(s, row)| by_seq.entry(s).or_default().push(row));
         }
+        let mut ops = Vec::new();
+        for (seq, mut added_offsets) in by_seq {
+            added_offsets.sort_unstable();
+            added_offsets.dedup();
+            let err = || Error::NotFound(format!("source {src} group seq {seq}"));
+            let del_seq = existing.iter().find(|g| g.seq == seq).ok_or_else(err)?.del_seq + 1;
+            let source_id = src.to_owned();
+            ops.push(CommitOp::DeleteRows { source_id, seq, del_seq, added_offsets, spilled_hash: None });
+        }
+        let next = existing.last().map_or(1, |g| g.seq + 1);
+        Ok(self.commit_chunks((src, next, t), ops, b).await?.map(|(k, _)| k))
+    }
+    pub async fn delete_source(&self, src: &str, ids: &[&str], now: i64) -> Result<usize> {
+        let hits = probe_id_lsm(&self.store, &self.catalog, src, &BTreeMap::new(), ids).await?;
+        let mut by_seq: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+        hits.values().for_each(|&(s, r)| by_seq.entry(s).or_default().push(r));
+        self.upsert_source(src, by_seq.into_iter().collect(), None, now).await?;
+        Ok(hits.len())
+    }
+    pub async fn update_fn_index_mode(&self, f: Key, us: u64, n: u64, t: i64) -> Result<(FnIndexMode, u8)> {
+        let cur = self.catalog.fn_index_mode(f).await?.unwrap_or(FnIndexMode::GroupOnly);
+        let streak = self.fn_streaks.lock().unwrap().get(&f).copied().unwrap_or(0);
+        let (next, ns) = decide_index_mode_hysteresis(cur, streak, us, n);
+        self.fn_streaks.lock().unwrap().insert(f, ns);
+        if next != cur {
+            self.commit_ops(vec![CommitOp::SetFnIndexMode { canon_fn: f, mode: next }], t).await?;
+        }
+        Ok((next, ns))
+    }
+    pub async fn run_1to1<F: FnMut(&RB) -> Result<RB>>(
+        &self,
+        src: &str,
+        fh: Key,
+        t: i64,
+        mut f: F,
+    ) -> Result<(Key, usize)> {
+        let (canon_fn, edge, _, plan) = self.load_supergroup_plan(src, fh).await?;
+        let (mask, map_id) = (all_mask(), canon_fn.to_string());
+        let mut mode = self.catalog.fn_index_mode(canon_fn).await?.unwrap_or(FnIndexMode::GroupOnly);
+        let runs: Vec<_> = self.catalog.key_map_runs(&map_id).await?.into_iter().map(|(_, r)| r).collect();
+        let (mut computed, mut ops, mut new_idx) = (0usize, Vec::new(), Vec::new());
+        let (mut epack, mut ep_groups) = (EpackBuilder::default(), Vec::new());
+        for (supergroup, ch, mut done_bits) in plan {
+            let SupergroupPlan::RunGroups(missing) = plan_supergroup(&ch, done_bits) else { continue };
+            let mut sg_st = self.sg_stats(supergroup, edge).await;
+            for (idx, g) in missing {
+                if let Some(b) = read_group(&self.store, g).await?.first() {
+                    let t0 = Instant::now();
+                    let (out, n) = self.probe(b, mode, &runs, &mut f).await?;
+                    computed += n;
+                    if n > 0 {
+                        let us = t0.elapsed().as_micros() as u64 / n as u64;
+                        mode = self.update_fn_index_mode(canon_fn, us, n as u64, t).await?.0;
+                    }
+                    sg_st.insert(g, compute_group_stats(g, &out, 0));
+                    let raw = encode_batch(&out)?;
+                    if EpackBuilder::should_pack(raw.len()) && mode != FnIndexMode::ValueIndexed {
+                        epack.add(edge, g, &raw);
+                        ep_groups.push((supergroup, g));
+                    } else {
+                        let (ef, _) = write_edge(&self.store, edge, g, &out).await?;
+                        if mode == FnIndexMode::ValueIndexed {
+                            for r in 0..b.num_rows() {
+                                let (edge_file, row) = (ef.clone(), r as u32);
+                                new_idx.push((
+                                    row_input_key(b, r)?,
+                                    IndexValue::EdgeRef { edge_file, row, count: 1 },
+                                ));
+                            }
+                        }
+                    }
+                }
+                done_bits.set(idx);
+            }
+            self.save_stats(supergroup, edge, &ch, &sg_st).await?;
+            ops.push(CommitOp::SetSupergroupDone { supergroup, canon_fn, mask, del_seq: 0, done_bits });
+        }
+        if !epack.is_empty() {
+            let ep = epack.finish(&self.store, self.catalog.last_commit_seq().await? + 1).await?;
+            let (mut seen, mut guard) = (BTreeSet::new(), self.group_epacks.lock().unwrap());
+            for (supergroup, g) in ep_groups {
+                guard.insert((edge, g), ep.clone());
+                if seen.insert(supergroup) {
+                    ops.push(CommitOp::SetSupergroupEpack { supergroup, edge, epack_ref: ep.clone() });
+                }
+            }
+        }
+        ops.extend(self.flush_lsm(map_id, src, t, new_idx).await?);
+        self.commit_ops(ops, t).await?;
         Ok((edge, computed))
     }
-
-    /// Propagates parent deletions in `source_id` through `1->N` `ChildEndOffsets` in O(deleted).
-    pub fn propagate_1ton_deletes(&self, offsets: &ChildEndOffsets, deleted_parents: &[u32]) -> Vec<u32> {
-        propagate_parent_deletions(offsets, deleted_parents)
-    }
-
-    /// Executes a real Python op (`py_file::symbol`) over `source_id` using `pyast_deps` for
-    /// transitive `fn_hash`, 32-byte `supergroup_done` O(1) skip, and steady-state `decide_index_mode`.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn run_1to1_python(
-        &self,
-        source_id: &str,
-        py_file: &std::path::Path,
-        symbol: &str,
-        in_col: usize,
-        out_col: &str,
-        now_ms: i64,
-    ) -> Result<(Key, usize)> {
-        let (fn_hash, _) = fg_lane::op_key_for_path(py_file, symbol)
-            .ok_or_else(|| Error::Plan(format!("cannot hash python op {symbol} in {}", py_file.display())))?;
-        let py_path = py_file.to_path_buf();
-        let sym = symbol.to_owned();
-        let out_name = out_col.to_owned();
-        self.run_1to1(source_id, fn_hash, now_ms, move |batch| {
-            let strs = batch
-                .column(in_col)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| Error::Invalid("expected Utf8 input column".into()))?;
-            let vals: Vec<&str> = (0..strs.len()).map(|i| strs.value(i)).collect();
-            let payload = serde_json::to_string(&vals).map_err(|e| Error::Failed(e.to_string()))?;
-            let script = "import importlib.util, json, sys\n\
-                spec = importlib.util.spec_from_file_location('m', sys.argv[1])\n\
-                mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n\
-                fn = getattr(mod, sys.argv[2])\n\
-                xs = json.loads(sys.stdin.read())\n\
-                print(json.dumps([fn(x) for x in xs]))";
-            let mut child = std::process::Command::new("python3")
-                .args(["-c", script, &py_path.display().to_string(), &sym])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| Error::Failed(format!("spawn python3: {e}")))?;
-            use std::io::Write;
-            child
-                .stdin
-                .as_mut()
-                .unwrap()
-                .write_all(payload.as_bytes())
-                .map_err(|e| Error::Failed(e.to_string()))?;
-            let out = child.wait_with_output().map_err(|e| Error::Failed(e.to_string()))?;
-            if !out.status.success() {
-                return Err(Error::Failed(String::from_utf8_lossy(&out.stderr).into_owned()));
+    async fn probe(&self, b: &RB, m: FnIndexMode, r: &[String], f: BatchFn<'_>) -> Result<(RB, usize)> {
+        if m != FnIndexMode::ValueIndexed || r.is_empty() || b.num_rows() == 0 {
+            let out = f(b)?;
+            return Ok((out.clone(), out.num_rows()));
+        }
+        let keys: Vec<Key> = (0..b.num_rows()).map(|i| row_input_key(b, i)).collect::<Result<_>>()?;
+        let hits = probe_lsm_batch(&self.store, r, &BTreeMap::new(), &keys).await?;
+        let (mut res, mut miss) = (vec![None; b.num_rows()], Vec::new());
+        for (i, k) in keys.iter().enumerate() {
+            if let Some(v @ IndexValue::EdgeRef { .. }) = hits.get(k)
+                && let Some(rb) = resolve_edge_ref(&self.store, v).await?
+            {
+                res[i] = Some(rb);
+            } else {
+                miss.push(i as u32);
             }
-            let res: Vec<String> =
-                serde_json::from_slice(&out.stdout).map_err(|e| Error::Failed(e.to_string()))?;
-            let schema = std::sync::Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-                &out_name,
-                arrow_schema::DataType::Utf8,
-                false,
-            )]));
-            Ok(RecordBatch::try_new(schema, vec![std::sync::Arc::new(StringArray::from(res))])?)
-        })
-        .await
+        }
+        let n = miss.len();
+        if n == b.num_rows() {
+            return Ok((f(b)?, n));
+        }
+        if n > 0 {
+            let sub = f(&take_record_batch(b, &UInt32Array::from(miss.clone()))?)?;
+            miss.iter().enumerate().for_each(|(p, &o)| res[o as usize] = Some(sub.slice(p, 1)));
+        }
+        let parts: Vec<_> = res.into_iter().flatten().collect();
+        Ok((concat_batches(&parts[0].schema(), &parts)?, n))
+    }
+    pub async fn keep_fn(&self, new_fn: Key, old_fn: Key, now_ms: i64) -> Result<()> {
+        self.commit_ops(vec![CommitOp::SetFnKeep { new_fn, old_fn }], now_ms).await
+    }
+    pub(crate) async fn build_group_bindings(&self, s: &str, b: &[String], e: &EdgeMap) -> Result<Bindings> {
+        let groups = self.catalog.source_groups(s).await?;
+        let gk: Vec<Key> = groups.iter().map(|g| g.group).collect();
+        let (mut base_st, mut edge_st) = (BTreeMap::new(), BTreeMap::new());
+        for (slot, ch) in gk.chunks(SUPERGROUP_SIZE).enumerate() {
+            let sg = supergroup_key(s, slot, ch);
+            base_st.extend(self.sg_stats(sg, base_stats_edge(s)).await);
+            for (c, &ek) in e {
+                edge_st.extend(self.sg_stats(sg, ek).await.into_iter().map(|(g, st)| ((c.clone(), g), st)));
+            }
+        }
+        let ep = self.group_epacks.lock().unwrap().clone();
+        let mut out = Vec::with_capacity(groups.len());
+        for sg in groups {
+            let (group, del_bitmap, mut stats, mut edge_overrides) =
+                (sg.group, sg.del_bitmap, BTreeMap::new(), BTreeMap::new());
+            stats.extend(b.first().and_then(|c| base_st.get(&group).map(|st| (c.clone(), st.clone()))));
+            for (c, &edge) in e {
+                stats.extend(edge_st.get(&(c.clone(), group)).map(|st| (c.clone(), st.clone())));
+                let mk = |r: &String| EdgeSource::Epack { epack_ref: r.clone(), edge };
+                edge_overrides
+                    .insert(c.clone(), ep.get(&(edge, group)).map_or(EdgeSource::EdgeFile(edge), mk));
+            }
+            out.push(VeGroupBinding { group, del_bitmap, mask_bits: None, stats, edge_overrides });
+        }
+        Ok(out)
+    }
+    pub async fn query_source_sql(
+        &self,
+        tbl: &str,
+        src: &str,
+        schema: SchemaRef,
+        base_cols: Vec<String>,
+        ed: EdgeMap,
+        sql: &str,
+    ) -> Result<Vec<RB>> {
+        self.table_schemas.lock().unwrap().insert(tbl.to_owned(), (schema.clone(), base_cols.clone()));
+        let groups = self.build_group_bindings(src, &base_cols, &ed).await?;
+        let t = BTreeMap::from([(tbl.to_owned(), VeTableSpec { schema, base_cols, groups })]);
+        query_ve_sql(&self.store, &t, sql).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn snapshot_run(
+        &self,
+        id: &str,
+        proj: &str,
+        tbl: &str,
+        src: &str,
+        base: &[String],
+        ed: &EdgeMap,
+        pin: bool,
+        t: i64,
+    ) -> Result<()> {
+        let snap: VeRunSnapshot =
+            BTreeMap::from([(tbl.to_owned(), self.build_group_bindings(src, base, ed).await?)]);
+        let payload = serde_json::to_vec(&snap).map_err(|e| Error::Failed(e.to_string()))?;
+        record_run_snapshot(&self.store, &self.catalog, id, proj, payload, pin, t).await
+    }
+    pub async fn query_sql_at_version(&self, run_id: &str, sql: &str) -> Result<Vec<RB>> {
+        let raw = load_run_snapshot(&self.store, &self.catalog, run_id).await?;
+        let raw = raw.ok_or_else(|| Error::NotFound(run_id.to_owned()))?;
+        let snap: VeRunSnapshot = serde_json::from_slice(&raw).map_err(|e| Error::Corrupt(e.to_string()))?;
+        let cached = self.table_schemas.lock().unwrap().clone();
+        let mut tables: VeTables = BTreeMap::new();
+        for (tbl, bindings) in &snap {
+            let (schema, base_cols) = if let Some(s) = cached.get(tbl) {
+                s.clone()
+            } else {
+                let first =
+                    bindings.first().ok_or_else(|| Error::NotFound(format!("empty snapshot {tbl}")))?;
+                let (mut fields, mut bcols) = (Vec::<Field>::new(), Vec::new());
+                if let Some(b) = read_group(&self.store, first.group).await?.first() {
+                    bcols.extend(b.schema().fields().iter().map(|f| f.name().clone()));
+                    fields.extend(b.schema().fields().iter().map(|f| f.as_ref().clone()));
+                }
+                let g = first.group;
+                for (col, src) in &first.edge_overrides {
+                    let bs = match src {
+                        EdgeSource::EdgeFile(e) => read_edge(&self.store, *e, g).await?,
+                        EdgeSource::Epack { epack_ref: r, edge: e } => {
+                            read_epack_edge(&self.store, r, *e, g).await?
+                        }
+                    };
+                    if let Some(b) = bs.first() {
+                        let sc = b.schema();
+                        fields.push(sc.field(sc.index_of(col).unwrap_or(0)).clone().with_name(col));
+                    }
+                }
+                (Arc::new(Schema::new(fields)), bcols)
+            };
+            tables.insert(tbl.clone(), VeTableSpec { schema, base_cols, groups: vec![] });
+        }
+        let has = sql.to_ascii_uppercase().contains("FOR VERSION AS OF");
+        let ver = if has { sql.to_owned() } else { format!("{sql} FOR VERSION AS OF '{run_id}'") };
+        query_ve_sql_at_version(&self.store, &self.catalog, &tables, &ver).await
     }
 }
 

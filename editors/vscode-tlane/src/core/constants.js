@@ -4,6 +4,8 @@ const vscode = require("vscode");
 
 const LANGUAGE_ID = "tlane";
 
+const TUNE_CACHE_MODES = ["value", "group"];
+
 const TIER_LABELS = {
   "$~=": "$~= stored + local NVMe disk cache",
   "$=": "$= stored",
@@ -159,6 +161,7 @@ const MOD_READONLY = 1 << 1;
 
 module.exports = {
   LANGUAGE_ID,
+  TUNE_CACHE_MODES,
   TIER_LABELS,
   TLANE_KEYWORDS,
   TLANE_BUILTINS,

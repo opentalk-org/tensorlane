@@ -105,3 +105,36 @@ async fn stream_shard_streams_projected_and_filtered_rows() {
     assert_eq!((ids.value(0), ids.value(1)), ("20", "40"));
     assert_eq!(vals.values(), &[200, 400]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn object_store_chunk_reader_enforces_if_match_etag() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1, 2, 3]))]).unwrap();
+    let mut buf = Vec::new();
+    {
+        let mut w = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    }
+    let path = ObjPath::from("data/part-0.parquet");
+    let put_res = store.put(&path, object_store::PutPayload::from(Bytes::from(buf.clone()))).await.unwrap();
+    let etag = put_res.e_tag.expect("in-memory store returns e_tag");
+
+    let meta_in = store.head(&path).await.unwrap();
+    let (meta, rows, size) = probe_s3_obj(store.clone(), "test-bucket", meta_in).await.unwrap();
+    assert_eq!(rows, 3);
+    assert_eq!(size, buf.len() as u64);
+    assert_eq!(meta.uri, "s3://test-bucket/data/part-0.parquet");
+
+    // Mutate object -> stale ETag must fail If-Match!
+    store.put(&path, object_store::PutPayload::from(Bytes::from(buf))).await.unwrap();
+    let stale_reader = RemoteReader { src: RemoteSrc::S3 { store, path }, len: size, etag: Some(etag) };
+    let err = tokio::task::spawn_blocking(move || ParquetRecordBatchReaderBuilder::try_new(stale_reader))
+        .await
+        .unwrap()
+        .err()
+        .expect("expected If-Match error");
+    assert!(err.to_string().contains("If-Match"), "expected If-Match error, got: {err}");
+}

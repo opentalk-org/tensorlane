@@ -91,3 +91,55 @@ fn group_stats_prunes_f64_and_i64() {
     assert!(!s.may_match_i64_eq(5));
     assert!(s.may_match_i64_eq(25));
 }
+
+#[test]
+fn edge_failure_bitmap_roundtrips_sparse_and_dense() {
+    // Sparse: 1000 rows (125B dense), 2 failures -> 9 + 8 = 17B sparse encoding.
+    let mut sparse = EdgeFailureBitmap::new(1000);
+    assert_eq!(sparse.failed_count(), 0);
+    sparse.set_failed(3);
+    sparse.set_failed(999);
+    assert!(sparse.is_failed(3));
+    assert!(sparse.is_failed(999));
+    assert!(!sparse.is_failed(4));
+    assert!(!sparse.is_failed(1000));
+    assert_eq!(sparse.failed_count(), 2);
+    assert_eq!(sparse.failed_rows(), vec![3, 999]);
+    let enc_sparse = sparse.to_bytes();
+    assert_eq!(enc_sparse[0], 0);
+    assert_eq!(EdgeFailureBitmap::from_bytes(&enc_sparse).unwrap(), sparse);
+
+    // Dense: 16 rows (2B dense), 10 failures -> dense 1-bit bitmap encoding.
+    let mut dense = EdgeFailureBitmap::new(16);
+    for r in 0..10 {
+        dense.set_failed(r);
+    }
+    let enc_dense = dense.to_bytes();
+    assert_eq!(enc_dense[0], 1);
+    assert_eq!(EdgeFailureBitmap::from_bytes(&enc_dense).unwrap(), dense);
+    assert!(EdgeFailureBitmap::from_bytes(&[0, 1, 0]).is_err());
+    assert!(EdgeFailureBitmap::from_bytes(&[9, 1, 0, 0, 0]).is_err());
+}
+
+#[test]
+fn cache_mode_gc_budget_snapshot_and_lease_root_fences() {
+    assert_eq!(CacheMode::default(), CacheMode::Auto);
+    let budget = GcBudget { max_containers: Some(50), max_bytes: Some(1024), max_duration_ms: Some(5000) };
+    let b_json = serde_json::to_vec(&budget).unwrap();
+    assert_eq!(serde_json::from_slice::<GcBudget>(&b_json).unwrap(), budget);
+
+    let snap = RunSnapshotEntry {
+        source_id: "cases".into(),
+        supergroups: vec![Key::derive(Domain::Supergroup, &[b"sg1"])],
+        edges: vec![("score".into(), Key::derive(Domain::Edge, &[b"e1"]))],
+    };
+    let s_json = serde_json::to_vec(&snap).unwrap();
+    assert_eq!(serde_json::from_slice::<RunSnapshotEntry>(&s_json).unwrap(), snap);
+
+    let mut state = crate::wire::LeaseState::default();
+    assert!(state.root_fences.is_empty());
+    state.root_fences.push(("index/fn1".into(), vec![1, 2, 3, 4]));
+    let l_json = serde_json::to_vec(&state).unwrap();
+    let back: crate::wire::LeaseState = serde_json::from_slice(&l_json).unwrap();
+    assert_eq!(back.root_fences, vec![("index/fn1".into(), vec![1, 2, 3, 4])]);
+}

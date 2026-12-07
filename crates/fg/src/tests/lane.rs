@@ -278,3 +278,116 @@ fn parses_and_runs_export_and_prod_lockout() {
     assert!(full_toml.contains("[profiles.dev]"), "{full_toml}");
     assert!(full_toml.contains("[[codegen]]"), "{full_toml}");
 }
+
+#[test]
+fn parses_pin_unpin_and_ve_store_gc() {
+    let m = parse(&["pin", "run-42", "--store", "/tmp/ve", "--json"]).unwrap();
+    let (name, sub) = m.subcommand().unwrap();
+    assert_eq!(name, "pin");
+    assert_eq!(sub.get_one::<String>("run_id").unwrap(), "run-42");
+    assert_eq!(sub.get_one::<String>("store").unwrap(), "/tmp/ve");
+    assert!(sub.get_flag("json"));
+    assert!(parse(&["pin"]).is_err(), "run_id is required for pin");
+
+    let m = parse(&["unpin", "run-42", "--project", "p"]).unwrap();
+    let (name, sub) = m.subcommand().unwrap();
+    assert_eq!(name, "unpin");
+    assert_eq!(sub.get_one::<String>("run_id").unwrap(), "run-42");
+    assert_eq!(sub.get_one::<String>("project").unwrap(), "p");
+    assert!(parse(&["unpin"]).is_err(), "run_id is required for unpin");
+
+    let m =
+        parse(&["store", "gc", "--older-than", "7d", "--dry-run", "--budget", "30s", "--max-bytes", "1GB"])
+            .unwrap();
+    let sub = m.subcommand_matches("store").unwrap().subcommand_matches("gc").unwrap();
+    assert_eq!(sub.get_one::<String>("older_than").map(String::as_str), Some("7d"));
+    assert!(sub.get_flag("dry_run"));
+    assert_eq!(sub.get_one::<String>("budget").map(String::as_str), Some("30s"));
+    assert_eq!(sub.get_one::<String>("max_bytes").map(String::as_str), Some("1GB"));
+}
+
+#[test]
+fn parses_duration_ms_size_bytes_and_gc_budget() {
+    assert_eq!(parse_duration_ms("0s").unwrap(), 0);
+    assert_eq!(parse_duration_ms("250ms").unwrap(), 250);
+    assert_eq!(parse_duration_ms("30s").unwrap(), 30_000);
+    assert_eq!(parse_duration_ms("5m").unwrap(), 300_000);
+    assert_eq!(parse_duration_ms("24h").unwrap(), 86_400_000);
+    assert_eq!(parse_duration_ms("7d").unwrap(), 7 * 86_400_000);
+    assert!(parse_duration_ms("-5s").is_err());
+    assert!(parse_duration_ms("10w").is_err());
+    assert!(parse_duration_ms("abc").is_err());
+
+    assert_eq!(parse_size_bytes("1048576").unwrap(), 1_048_576);
+    assert_eq!(parse_size_bytes("64B").unwrap(), 64);
+    assert_eq!(parse_size_bytes("64KB").unwrap(), 64 * 1024);
+    assert_eq!(parse_size_bytes("512MB").unwrap(), 512 * 1024 * 1024);
+    assert_eq!(parse_size_bytes("1GB").unwrap(), 1024 * 1024 * 1024);
+    assert_eq!(parse_size_bytes("2gib").unwrap(), 2 * 1024 * 1024 * 1024);
+    assert_eq!(parse_size_bytes("1TB").unwrap(), 1024u64.pow(4));
+    assert!(parse_size_bytes("").is_err());
+    assert!(parse_size_bytes("1PB").is_err());
+
+    let dur_budget = parse_gc_budget(Some("30s"), Some("1GB")).unwrap();
+    assert_eq!(
+        dur_budget,
+        fg_model::edge::GcBudget {
+            max_containers: None,
+            max_bytes: Some(1024 * 1024 * 1024),
+            max_duration_ms: Some(30_000),
+        }
+    );
+    let cnt_budget = parse_gc_budget(Some("250"), Some("512MB")).unwrap();
+    assert_eq!(
+        cnt_budget,
+        fg_model::edge::GcBudget {
+            max_containers: Some(250),
+            max_bytes: Some(512 * 1024 * 1024),
+            max_duration_ms: None,
+        }
+    );
+}
+
+#[test]
+fn extracts_version_as_of_and_guards_from_store_targets() {
+    assert_eq!(
+        extract_version_as_of("SELECT text, mos FROM clips FOR VERSION AS OF 'run-1' WHERE mos > 4"),
+        Some("run-1".into())
+    );
+    assert_eq!(
+        extract_version_as_of("select * from clips for  version as of \"run-2\";"),
+        Some("run-2".into())
+    );
+    assert_eq!(extract_version_as_of("SELECT * FROM clips FOR VERSION AS OF run_3"), Some("run_3".into()));
+    assert_eq!(extract_version_as_of("SELECT 'FOR VERSION AS OF fake' FROM clips"), None);
+    assert_eq!(extract_version_as_of("SELECT * FROM clips WHERE x > 1"), None);
+
+    assert_eq!(resolve_mutable_table_target("items", "append").unwrap(), "items");
+
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("vars.tvar"),
+        "mutable_cases = from_store(\"cases\")\nro_cases = from_jsonl(\"./dev.jsonl\")\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("pipe.tlane"),
+        "let mutable_cases $= { _id: str, text: str }\nlet ro_cases $= { _id: str, text: str }\nlet derived $= {\n  from mutable_cases\n}\n",
+    )
+    .unwrap();
+    let trun = tmp.path().join("pipe.trun");
+    std::fs::write(&trun, "import ./pipe.tlane\nvars ./vars.tvar\n").unwrap();
+
+    let ok = resolve_mutable_table_target(&format!("{}::mutable_cases", trun.display()), "append").unwrap();
+    assert!(ok.ends_with("mutable_cases"), "{ok}");
+
+    let ro_err = resolve_mutable_table_target(&format!("{}::ro_cases", trun.display()), "upsert")
+        .unwrap_err()
+        .to_string();
+    assert!(ro_err.contains("read-only"), "{ro_err}");
+
+    let der_err = resolve_mutable_table_target(&format!("{}::derived", trun.display()), "delete")
+        .unwrap_err()
+        .to_string();
+    assert!(der_err.contains("derived") || der_err.contains("from_store"), "{der_err}");
+}

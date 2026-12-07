@@ -4,7 +4,7 @@ Fieldgraph: streaming dataflow & ML pipeline runtime
 Usage: fg <COMMAND>
 
 Commands:
-  sql      Run a SQL query against tables and fg.* system tables
+  sql      Run a SQL query against tables and fg.* system tables (optionally scoped by a .trun/.tlane file)
   status   Show a .tlane/.trun project's sync status or a job's state
   table    Manage tables and rows (append, upsert, delete, mv, trace)
   job      Manage and inspect jobs (wait, cancel, retry, tag, errors, graph)
@@ -19,6 +19,8 @@ Commands:
   plan     Show cache-hit, stale, and new steps for a .tlane/.trun target
   explain  Explain why a .tlane/.trun target is stale or will recompute
   run      Execute a .tlane/.trun file or target
+  pin      Pin a run snapshot so garbage collection retains it
+  unpin    Unpin a previously pinned run snapshot
   codegen  Generate a Python types file from .tlane type declarations
   export   Export a self-contained .tlane/.trun project bundle with a pruned fg.toml
   help     Print this message or the help of the given subcommand(s)
@@ -35,9 +37,9 @@ Arguments:
   <file.tlane|file.trun>  
 
 Options:
-      --no-strict            Disable strict type and SQL hygiene checks (not recommended)
+      --no-strict            Disable strict type and SQL hygiene checks
       --fix                  Format .tlane/.trun files in place before checking
-      --no-invalidate        Fail if any op key differs from the stored catalog
+      --no-invalidate        Fail if any op key differs from stored catalog
       --envs                 Resolve and print each worker environment and its ops
       --var-file <var_file>  Override variables/seeds from a .tvar file
       --project <project>    Project name [env: FG_PROJECT=]
@@ -52,7 +54,7 @@ Format .tlane/.trun files and embedded SQL blocks
 Usage: fg fmt [OPTIONS] <file_or_dir>...
 
 Arguments:
-  <file_or_dir>...  Files or directories to format
+  <file_or_dir>...  
 
 Options:
       --check  Check if files are formatted without modifying them
@@ -96,10 +98,10 @@ Execute a .tlane/.trun file or target
 Usage: fg run [OPTIONS] <file.trun[::target]>
 
 Arguments:
-  <file.trun[::target]>  Pipeline file and optional ::target
+  <file.trun[::target]>  
 
 Options:
-      --limit <limit>        Limit rows processed per root table
+      --limit <limit>        
       --follow               Keep running in streaming follow mode
       --keep <keep>          Keep existing cached values for listed tables/columns
       --refresh <refresh>    Force recompute for listed tables/columns
@@ -130,12 +132,13 @@ Options:
       --var-file <var_file>  Override variables/seeds from a .tvar file
   -h, --help                 Print help
 == fg sql
-Run a SQL query against tables and fg.* system tables
+Run a SQL query against tables and fg.* system tables (optionally scoped by a .trun/.tlane file)
 
-Usage: fg sql [OPTIONS] <query>
+Usage: fg sql [OPTIONS] <query> [sql]
 
 Arguments:
-  <query>  SQL query string
+  <query>  SQL query string, or a .trun/.tlane file when followed by a query
+  [sql]    SQL query string when the first argument is a .trun/.tlane file
 
 Options:
       --project <project>  Project name [env: FG_PROJECT=]
@@ -150,11 +153,11 @@ Generate a Python types file from .tlane type declarations
 Usage: fg codegen [OPTIONS] [file]
 
 Arguments:
-  [file]  Input .tlane/.trun file
+  [file]  
 
 Options:
-      --out <out>      Output .py file path
-      --style <style>  Generated Python record style [default: dataclass] [possible values: dataclass, typeddict]
+      --out <out>      
+      --style <style>  [default: dataclass] [possible values: dataclass, typeddict]
       --all            Run all [[codegen]] entries configured in fg.toml
   -h, --help           Print help
 == fg export
@@ -163,10 +166,10 @@ Export a self-contained .tlane/.trun project bundle with a pruned fg.toml
 Usage: fg export [OPTIONS] --out <out> <file>
 
 Arguments:
-  <file>  Entry .tlane/.trun file
+  <file>  
 
 Options:
-      --out <out>    Output directory for exported bundle
+      --out <out>    
       --allow-local  Allow exporting while fg.local.toml overrides are active
   -h, --help         Print help
 == fg table
@@ -206,8 +209,8 @@ Append JSON rows to a table
 Usage: fg table append [OPTIONS] <table> <json_file_or_inline>
 
 Arguments:
-  <table>                Target table name
-  <json_file_or_inline>  Path to JSON/JSONL file or inline JSON
+  <table>                
+  <json_file_or_inline>  
 
 Options:
       --project <project>  Project name [env: FG_PROJECT=]
@@ -222,8 +225,8 @@ Upsert JSON rows into a table
 Usage: fg table upsert [OPTIONS] <table> <json_file_or_inline>
 
 Arguments:
-  <table>                Target table name
-  <json_file_or_inline>  Path to JSON/JSONL file or inline JSON
+  <table>                
+  <json_file_or_inline>  
 
 Options:
       --project <project>  Project name [env: FG_PROJECT=]
@@ -238,7 +241,7 @@ Delete rows from a table by --id or --where predicate
 Usage: fg table delete [OPTIONS] <table>
 
 Arguments:
-  <table>  Target table name
+  <table>  
 
 Options:
       --id <id>            Row _id(s) to delete
@@ -255,10 +258,10 @@ Trace a row's provenance, errors, and logs
 Usage: fg table trace [OPTIONS] --id <id> <table>
 
 Arguments:
-  <table>  Table name
+  <table>  
 
 Options:
-      --id <id>            Row _id to trace
+      --id <id>            
       --project <project>  Project name [env: FG_PROJECT=]
       --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
       --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
@@ -336,8 +339,8 @@ Pin and tag a job version
 Usage: fg job tag [OPTIONS] <job> <name>
 
 Arguments:
-  <job>   Job ID
-  <name>  Tag name
+  <job>   
+  <name>  
 
 Options:
       --project <project>  Project name [env: FG_PROJECT=]
@@ -646,13 +649,17 @@ Arguments:
   [target]  Optional target table or scope
 
 Options:
-      --cache              Collect node per-cell caches instead of store garbage
-      --project <project>  Project name [env: FG_PROJECT=]
-      --store <store>      Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
-      --cluster <cluster>  Cluster coordinator URL [env: FG_CLUSTER=]
-      --profile <profile>  Profile name from fg.toml [env: FG_PROFILE=]
-      --json               Output machine-readable JSON
-  -h, --help               Print help
+      --cache                    Collect node per-cell caches instead of store garbage
+      --older-than <older_than>  Retention window before tombstoning (e.g. 7d, 24h, 0s)
+      --dry-run                  Report what would be tombstoned/deleted without mutating storage
+      --budget <budget>          Sweep budget: duration (e.g. 30s, 5m) or max container count
+      --max-bytes <max_bytes>    Maximum bytes to process in this pass (e.g. 1GB, 512MB, 1048576)
+      --project <project>        Project name [env: FG_PROJECT=]
+      --store <store>            Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>        Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>        Profile name from fg.toml [env: FG_PROFILE=]
+      --json                     Output machine-readable JSON
+  -h, --help                     Print help
 == fg secret
 Manage encrypted secrets (set, rm)
 

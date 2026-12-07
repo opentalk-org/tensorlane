@@ -24,54 +24,40 @@ pub struct GroupEff {
     pub group: Key,
     pub del_seq: u64,
 }
-
 impl GroupEff {
     pub fn new(group: Key, del_seq: u64) -> Self {
         Self { group, del_seq }
     }
     pub fn digest(&self) -> Key {
-        let seq = self.del_seq.to_le_bytes();
-        Key::derive(Domain::Group, &[&self.group.0, &seq])
+        Key::derive(Domain::Group, &[&self.group.0, &self.del_seq.to_le_bytes()])
     }
 }
 
 /// 256-bit completion bitmask for one supergroup (32 bytes in `_catalog.sqlite`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct DoneBits(pub [u8; 32]);
-
 impl DoneBits {
     pub fn get(&self, idx: usize) -> bool {
-        debug_assert!(idx < SUPERGROUP_SIZE);
         (self.0[idx / 8] >> (idx % 8)) & 1 == 1
     }
-
     pub fn set(&mut self, idx: usize) {
-        debug_assert!(idx < SUPERGROUP_SIZE);
         self.0[idx / 8] |= 1 << (idx % 8);
     }
-
     pub fn clear(&mut self, idx: usize) {
-        debug_assert!(idx < SUPERGROUP_SIZE);
         self.0[idx / 8] &= !(1 << (idx % 8));
     }
-
     pub fn count_ones(&self) -> usize {
         self.0.iter().map(|b| b.count_ones() as usize).sum()
     }
-
     pub fn is_complete(&self, len: usize) -> bool {
-        debug_assert!(len <= SUPERGROUP_SIZE);
         (0..len).all(|i| self.get(i))
     }
-
     pub fn missing(&self, len: usize) -> Vec<usize> {
-        debug_assert!(len <= SUPERGROUP_SIZE);
         (0..len).filter(|&i| !self.get(i)).collect()
     }
 }
 
-/// 32-byte blob descriptor: authoritative 16B `blob_hash` + non-authoritative physical pack hint.
-/// `hint_pack_id == 0` indicates a standalone `blobs/<blob_hash>.blob` object (>4 MiB).
+/// 32-byte blob descriptor: authoritative 16B `blob_hash` + physical pack hint (`hint_pack_id == 0` = standalone).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub struct BlobDesc {
     pub blob_hash: Key,
@@ -79,22 +65,17 @@ pub struct BlobDesc {
     pub hint_off: u32,
     pub hint_len: u32,
 }
-
 impl BlobDesc {
     pub const SIZE: usize = 32;
-
     pub fn standalone(blob_hash: Key, len: u32) -> Self {
         Self { blob_hash, hint_pack_id: 0, hint_off: 0, hint_len: len }
     }
-
     pub fn packed(blob_hash: Key, pack_id: u64, off: u32, len: u32) -> Self {
         Self { blob_hash, hint_pack_id: pack_id, hint_off: off, hint_len: len }
     }
-
     pub fn is_standalone(&self) -> bool {
         self.hint_pack_id == 0
     }
-
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut out = [0u8; Self::SIZE];
         out[0..16].copy_from_slice(&self.blob_hash.0);
@@ -103,15 +84,12 @@ impl BlobDesc {
         out[28..32].copy_from_slice(&self.hint_len.to_le_bytes());
         out
     }
-
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
         if b.len() != Self::SIZE {
             return Err(Error::Corrupt(format!("blob desc len {} != 32", b.len())));
         }
-        let mut hash = [0u8; 16];
-        hash.copy_from_slice(&b[0..16]);
         Ok(Self {
-            blob_hash: Key(hash),
+            blob_hash: Key(b[0..16].try_into().unwrap()),
             hint_pack_id: u64::from_le_bytes(b[16..24].try_into().unwrap()),
             hint_off: u32::from_le_bytes(b[24..28].try_into().unwrap()),
             hint_len: u32::from_le_bytes(b[28..32].try_into().unwrap()),
@@ -144,18 +122,15 @@ pub enum DelBitmap {
         count: u32,
     },
 }
-
 impl DelBitmap {
     pub fn from_offsets(mut offs: Vec<u32>) -> Self {
         offs.sort_unstable();
         offs.dedup();
         if offs.is_empty() { Self::Empty } else { Self::Inline(offs) }
     }
-
     pub fn is_empty(&self) -> bool {
         matches!(self, Self::Empty)
     }
-
     pub fn count(&self) -> usize {
         match self {
             Self::Empty => 0,
@@ -163,7 +138,6 @@ impl DelBitmap {
             Self::Spilled { count, .. } => *count as usize,
         }
     }
-
     pub fn contains_inline(&self, row: u32) -> Option<bool> {
         match self {
             Self::Empty => Some(false),
@@ -171,7 +145,6 @@ impl DelBitmap {
             Self::Spilled { .. } => None,
         }
     }
-
     pub fn needs_spill(&self) -> bool {
         matches!(self, Self::Inline(v) if v.len() * 4 > INLINE_DEL_BITMAP_MAX)
     }
@@ -180,24 +153,23 @@ impl DelBitmap {
 /// Dense prefix-sum array for O(1) `parent_row_idx -> [start, end)` `1->N` deletion propagation.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct ChildEndOffsets(pub Vec<u64>);
-
 impl ChildEndOffsets {
     pub fn from_counts(counts: &[u32]) -> Self {
-        let mut out = Vec::with_capacity(counts.len());
         let mut acc = 0u64;
-        for &c in counts {
-            acc += u64::from(c);
-            out.push(acc);
-        }
-        Self(out)
+        Self(
+            counts
+                .iter()
+                .map(|&c| {
+                    acc += u64::from(c);
+                    acc
+                })
+                .collect(),
+        )
     }
-
     pub fn slice(&self, parent_row: usize) -> Option<(u64, u64)> {
         let end = *self.0.get(parent_row)?;
-        let start = if parent_row == 0 { 0 } else { self.0[parent_row - 1] };
-        Some((start, end))
+        Some((if parent_row == 0 { 0 } else { self.0[parent_row - 1] }, end))
     }
-
     pub fn total_children(&self) -> u64 {
         self.0.last().copied().unwrap_or(0)
     }
@@ -217,7 +189,6 @@ pub struct GroupStats {
     pub min_str: Option<String>,
     pub max_str: Option<String>,
 }
-
 impl GroupStats {
     pub fn may_match_f64_gt(&self, threshold: f64) -> bool {
         self.max_f64.is_none_or(|m| m > threshold)
@@ -226,15 +197,11 @@ impl GroupStats {
         self.min_f64.is_none_or(|m| m < threshold)
     }
     pub fn may_match_i64_eq(&self, target: i64) -> bool {
-        match (self.min_i64, self.max_i64) {
-            (Some(lo), Some(hi)) => target >= lo && target <= hi,
-            _ => true,
-        }
+        self.min_i64.zip(self.max_i64).is_none_or(|(lo, hi)| (lo..=hi).contains(&target))
     }
 }
 
 /// Global-seq durable commit record written to `_commits/<seq:012>.cbor` via `If-None-Match`.
-/// `epoch` lives inside the payload (never the S3 key) so takeover fences zombie coordinators.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct CommitRecord {
     pub seq: u64,
@@ -242,7 +209,6 @@ pub struct CommitRecord {
     pub timestamp_ms: i64,
     pub ops: Vec<CommitOp>,
 }
-
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum CommitOp {
     EpochFence {
@@ -263,7 +229,7 @@ pub enum CommitOp {
     },
     CompactSource {
         source_id: String,
-        old_seqs: Vec<(u64, u64)>, // (seq, expected_del_seq) CAS guard
+        old_seqs: Vec<(u64, u64)>,
         new_seq: u64,
         new_group: Key,
     },
@@ -321,34 +287,102 @@ pub enum CommitOp {
     },
 }
 
-/// Canonical object-store paths for the Value-Edge layout.
-pub fn commit_path(seq: u64) -> String {
-    format!("_commits/{seq:012}.cbor")
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum CacheMode {
+    #[default]
+    Auto,
+    Value,
+    Group,
 }
-pub fn group_path(group: Key) -> String {
-    format!("groups/{group}.lance")
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct GcBudget {
+    pub max_containers: Option<usize>,
+    pub max_bytes: Option<u64>,
+    pub max_duration_ms: Option<u64>,
 }
-pub fn deletion_path(hash: Key) -> String {
-    format!("deletions/{hash}.roaring")
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct RunSnapshotEntry {
+    pub source_id: String,
+    pub supergroups: Vec<Key>,
+    pub edges: Vec<(String, Key)>,
 }
-pub fn edge_path(edge: Key, group: Key) -> String {
-    format!("edges/{edge}/{group}.lance")
+
+/// 1-bit per-row failure bitmap with automatic sparse `row_idx` or dense byte encoding.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct EdgeFailureBitmap {
+    pub row_count: u32,
+    bits: Vec<u8>,
 }
-pub fn epack_path(round_id: u64) -> String {
-    format!("epacks/{round_id:012}.epack")
+impl EdgeFailureBitmap {
+    pub fn new(row_count: usize) -> Self {
+        Self { row_count: row_count as u32, bits: vec![0u8; row_count.div_ceil(8)] }
+    }
+    pub fn set_failed(&mut self, row: usize) {
+        if row >= self.row_count as usize {
+            (self.row_count, _) = ((row + 1) as u32, self.bits.resize((row + 1).div_ceil(8), 0));
+        }
+        self.bits[row / 8] |= 1 << (row % 8);
+    }
+    pub fn is_failed(&self, row: usize) -> bool {
+        row < self.row_count as usize && ((self.bits[row / 8] >> (row % 8)) & 1 == 1)
+    }
+    pub fn failed_count(&self) -> usize {
+        self.bits.iter().map(|b| b.count_ones() as usize).sum()
+    }
+    pub fn failed_rows(&self) -> Vec<u32> {
+        (0..self.row_count as usize).filter(|&r| self.is_failed(r)).map(|r| r as u32).collect()
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let (failed, sparse) = (self.failed_count(), 4 + self.failed_count() * 4 < self.bits.len());
+        let mut out = vec![u8::from(!sparse)];
+        out.extend_from_slice(&self.row_count.to_le_bytes());
+        if sparse {
+            out.extend_from_slice(&(failed as u32).to_le_bytes());
+            out.extend(self.failed_rows().into_iter().flat_map(u32::to_le_bytes));
+        } else {
+            out.extend_from_slice(&self.bits);
+        }
+        out
+    }
+    pub fn from_bytes(b: &[u8]) -> Result<Self> {
+        let u32_le = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap());
+        if b.len() < 5 {
+            return Err(Error::Corrupt("failure bitmap too short".into()));
+        }
+        let row_count = u32_le(&b[1..5]);
+        match b[0] {
+            0 if b.len() >= 9 && b.len() == 9 + u32_le(&b[5..9]) as usize * 4 => {
+                let mut out = Self::new(row_count as usize);
+                for row in b[9..].chunks_exact(4).map(|c| u32_le(c) as usize) {
+                    if row >= row_count as usize {
+                        return Err(Error::Corrupt(format!("failed row {row} >= {row_count}")));
+                    }
+                    out.set_failed(row);
+                }
+                Ok(out)
+            }
+            1 if b.len() == 5 + (row_count as usize).div_ceil(8) => {
+                Ok(Self { row_count, bits: b[5..].to_vec() })
+            }
+            t => Err(Error::Corrupt(format!("corrupt failure bitmap tag {t} len {}", b.len()))),
+        }
+    }
 }
-pub fn mask_path(mask: Key) -> String {
-    format!("masks/{mask}.lance")
+
+macro_rules! path_fn {
+    ($name:ident($($p:ident: $t:ty),*) => $fmt:literal) => {
+        pub fn $name($($p: $t),*) -> String { format!($fmt) }
+    };
 }
-pub fn stats_path(supergroup: Key, edge: Key) -> String {
-    format!("stats/{supergroup}_{edge}.parquet")
-}
-pub fn blob_standalone_path(blob_hash: Key) -> String {
-    format!("blobs/{blob_hash}.blob")
-}
-pub fn run_path(run_id: &str) -> String {
-    format!("runs/{run_id}.parquet")
-}
+path_fn!(commit_path(seq: u64) => "_commits/{seq:012}.cbor");
+path_fn!(group_path(group: Key) => "groups/{group}.lance");
+path_fn!(deletion_path(hash: Key) => "deletions/{hash}.roaring");
+path_fn!(edge_path(edge: Key, group: Key) => "edges/{edge}/{group}.lance");
+path_fn!(epack_path(round_id: u64) => "epacks/{round_id:012}.epack");
+path_fn!(mask_path(mask: Key) => "masks/{mask}.lance");
+path_fn!(stats_path(supergroup: Key, edge: Key) => "stats/{supergroup}_{edge}.parquet");
+path_fn!(blob_standalone_path(blob_hash: Key) => "blobs/{blob_hash}.blob");
+path_fn!(run_path(run_id: &str) => "runs/{run_id}.parquet");
 
 #[cfg(test)]
 #[path = "tests/edge.rs"]

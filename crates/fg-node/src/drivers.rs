@@ -1,43 +1,67 @@
 //! Stored-view driver setup, worker slots, rank env, and stored-row voiding.
-
-use crate::engine::{Driver, Event, InputSpec, Lease, Node, Sink};
-use crate::env::{EnvSpec, Held, Launch};
-use crate::procs::{Slots, Start};
-use crate::{cell::ADDR, host::Host};
-use arrow_array::types::{Int64Type, UInt64Type};
-use arrow_array::{ArrayRef, BooleanArray, RecordBatch, StringArray, cast::AsArray};
+use crate::{cell::ADDR, engine::*, env::*, host::Host, procs::Slots};
+use arrow_array::types::Int64Type;
+use arrow_array::{ArrayRef, BooleanArray, FixedSizeBinaryArray, RecordBatch, StringArray, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema};
+use df::arrow::compute::filter_record_batch;
+use df::arrow::ipc::{reader::StreamReader, writer::StreamWriter};
+use df::physical_plan::{stream::RecordBatchStreamAdapter, streaming::PartitionStream};
+use df::{catalog::streaming::StreamingTable, error::DataFusionError as DfErr};
 use fg_logic::ir::{LeaseIr, Name, Node as IrNode, OpSpec};
-use fg_model::ids::{FileId, Pos, PosRange, TableId, pos_type};
 use fg_model::wire::{Env, Mark, Msg};
-use fg_model::{Error, Result, record::File};
+use fg_model::{Error, Result, ids::*, record::File};
 use fg_store::tables::{FragmentReader, provider, scan_after};
 use futures::{StreamExt, TryStreamExt, future::BoxFuture};
-use lance::deps::datafusion::arrow::compute::{cast, filter_record_batch};
-use lance::deps::datafusion::prelude::{SessionConfig, SessionContext};
-use lance::deps::datafusion::{catalog::MemorySchemaProvider, common::TableReference, datasource::MemTable};
-use std::collections::{BTreeMap, BTreeSet};
-use std::{path::Path, sync::Arc};
-
-fn df_err(e: lance::deps::datafusion::error::DataFusionError) -> Error {
+use lance::deps::datafusion as df;
+use std::{collections::*, fs::File as FsFile, path::*, sync::Arc};
+type Spilled = (PathBuf, Arc<Schema>, Vec<PosRange>);
+type Live = (TableId, df::common::TableReference, Option<Arc<Schema>>, Vec<RecordBatch>, Vec<Spilled>);
+type Out = Option<(TableId, u64)>;
+type Rs<'a> = &'a [PosRange];
+type OkB = Result<Vec<bool>>;
+fn df_err(e: DfErr) -> Error {
     Error::Invalid(format!("view: {e}"))
 }
-
-/// Compact DataFusion SQL view driver (replaces the 2,700L Z-set view engine).
-pub(crate) async fn view(n: &Node, l: &Lease, ir: &LeaseIr, _: &Path) -> Result<Vec<Box<dyn Driver>>> {
+fn ex(e: impl std::fmt::Display) -> DfErr {
+    DfErr::Execution(e.to_string())
+}
+#[derive(Debug)]
+struct SpillStream(Arc<Schema>, Vec<Spilled>, Vec<RecordBatch>);
+impl PartitionStream for SpillStream {
+    fn schema(&self) -> &Arc<Schema> {
+        &self.0
+    }
+    fn execute(&self, _: Arc<df::execution::TaskContext>) -> df::execution::SendableRecordBatchStream {
+        let (sc, sc2) = (self.0.clone(), self.0.clone());
+        let disk = self.1.clone().into_iter().flat_map(move |(p, _, vs)| {
+            let sc = sc.clone();
+            match FsFile::open(&p).map_err(ex).and_then(|f| StreamReader::try_new(f, None).map_err(ex)) {
+                Ok(r) => Box::new(r.filter_map(move |b| {
+                    let b = b.map_err(Error::from).and_then(|b| align(filter_voids(b, &vs)?, &sc));
+                    b.map(|b| (b.num_rows() > 0).then_some(b)).transpose().map(|r| r.map_err(ex))
+                })) as Box<dyn Iterator<Item = _> + Send>,
+                Err(e) => Box::new(std::iter::once(Err(e))),
+            }
+        });
+        let all = disk.chain(self.2.clone().into_iter().map(move |b| align(b, &sc2).map_err(ex)));
+        Box::pin(RecordBatchStreamAdapter::new(self.0.clone(), futures::stream::iter(all)))
+    }
+}
+/// Bounded streaming DataFusion SQL view driver (spills to Arrow IPC above `VIEW_MEM_BUDGET`).
+pub(crate) async fn view(n: &Node, l: &Lease, ir: &LeaseIr, dir: &Path) -> Result<Vec<Box<dyn Driver>>> {
     let mut out: Vec<Box<dyn Driver>> = vec![];
     for name in &ir.run {
-        let (Name::View(v), Some(IrNode::View { sql, params })) = (name, ir.graph.nodes.get(name)) else {
-            continue;
-        };
+        let Some(IrNode::View { sql, params }) = ir.graph.nodes.get(name) else { continue };
+        let Name::View(v) = name else { continue };
         let table = l.heads.iter().find(|h| h.0 == *v).map_or(l.table, |h| h.1);
         let output = l.lance.iter().find(|x| x.0 == table).map(|x| (table, x.1));
         let sql = fg_store::sql::rewrite(sql, &fg_store::sql::Params::from_json(params)?)?;
-        let cfg = SessionConfig::new()
+        let cfg = df::prelude::SessionConfig::new()
+            .with_target_partitions(1)
             .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false)
             .set_bool("datafusion.sql_parser.enable_ident_normalization", false);
-        let ctx = SessionContext::new_with_config(cfg);
-        let fg = Arc::new(MemorySchemaProvider::new());
+        let ctx = df::prelude::SessionContext::new_with_config(cfg);
+        let fg = Arc::new(df::catalog::MemorySchemaProvider::new());
         ctx.catalog("datafusion").unwrap().register_schema("fg", fg).map_err(df_err)?;
         let stmt = ctx.state().sql_to_statement(&sql, &Default::default()).map_err(df_err)?;
         let mut live = vec![];
@@ -47,91 +71,99 @@ pub(crate) async fn view(n: &Node, l: &Lease, ir: &LeaseIr, _: &Path) -> Result<
             let &(_, t, head) = h.ok_or_else(|| Error::Invalid(format!("no head of {tn}")))?;
             let sib = ir.run.iter().any(|rn| rn != name && rn.table() == Some(tn.as_str()));
             if (l.inputs.iter().any(|i| i.table == t) || sib) && !tn.contains('@') && !tn.starts_with("fg.") {
-                live.push((t, r, None));
+                live.push((t, r, None, vec![], vec![]));
                 continue;
             }
             let hs = l.heads.iter().filter(|h| h.2.is_some()).zip(&l.lance);
             let lance = hs.into_iter().find(|(h, _)| h.0 == tn).map(|(_, x)| x.1).or(head);
             let st = &l.state;
-            let ok = |f: &&File| {
-                f.table_id == t
-                    && head.is_none_or(|v| f.version <= v && f.retired.is_none_or(|r| r as u64 > v))
-            };
-            let files = st.files.iter().filter(ok).cloned().collect();
+            let lv = |f: &File| head.is_none_or(|v| f.version <= v && f.retired.is_none_or(|r| r as u64 > v));
+            let files = st.files.iter().filter(|f| f.table_id == t && lv(f)).cloned().collect();
             let recipes = st.recipes.iter().filter(|rc| rc.table_id == t).cloned().collect();
-            let dec =
-                st.declared.iter().filter(|d| d.0 == t).map(|(_, a, b)| (a.clone(), b.clone())).collect();
+            let dec = st.declared.iter().filter(|d| d.0 == t).map(|d| (d.1.clone(), d.2.clone())).collect();
             let p = provider(&n.store, t, lance, files, recipes, &dec).await?;
             let p = if tn.starts_with("fg.") { fg_store::system::full(&tn, p)? } else { p };
             ctx.register_table(r, p).map_err(df_err)?;
         }
         let row = |n: &Name| matches!(ir.graph.nodes.get(n), Some(IrNode::Rows { over: None, .. }));
-        let stream = (l.options.follow || ir.run.iter().any(|r| r != name && row(r))).then(BTreeSet::new);
-        let (ids, bufs, row_i) = ((table, output, l.blocks.start), BTreeMap::new(), 0);
-        out.push(Box::new(SimpleViewDriver { ids, ctx, sql, live, bufs, row_i, stream }));
+        let stream = (l.options.follow || ir.run.iter().any(|r| r != name && row(r))).then(Default::default);
+        let ids = (table, output, l.blocks.start, 0, 0, ctx, sql, 0, dir.to_path_buf());
+        out.push(Box::new(SimpleViewDriver { ids, live, stream }));
     }
     Ok(out)
 }
-
 struct SimpleViewDriver {
-    ids: (TableId, Out, i64),
-    ctx: SessionContext,
-    sql: String,
-    live: Vec<(TableId, TableReference, Option<Arc<Schema>>)>,
-    bufs: BTreeMap<TableId, Vec<RecordBatch>>,
-    row_i: i64,
-    stream: Option<BTreeSet<String>>,
+    ids: (TableId, Out, i64, u64, i64, df::prelude::SessionContext, String, usize, PathBuf),
+    live: Vec<Live>,
+    stream: Option<(BTreeSet<String>, VecDeque<String>)>,
 }
-
 impl SimpleViewDriver {
-    async fn eval(&mut self, sink: &mut Sink, is_final: bool) -> Result<()> {
-        let drain = is_final || self.live.len() == 1;
-        for (t, r, empty) in &mut self.live {
-            let raw = if drain { self.bufs.remove(t) } else { self.bufs.get(t).cloned() }.unwrap_or_default();
-            let (schema, parts) = merge_batches(raw, empty)?;
-            *empty = Some(schema.clone());
-            let mem = Arc::new(MemTable::try_new(schema, vec![parts]).map_err(df_err)?);
-            let _ = self.ctx.deregister_table(r.clone());
-            self.ctx.register_table(r.clone(), mem).map_err(df_err)?;
+    fn spill(&mut self) -> Result<()> {
+        for (t, _, emp, mem, spilled) in &mut self.live {
+            let false = mem.is_empty() else { continue };
+            let sc = merged_schema(emp, &[], mem)?;
+            (*emp = Some(sc.clone()), self.ids.3 += 1);
+            let path = self.ids.8.join(format!("view_{}_{}_{}.ipc", self.ids.0.0, t.0, self.ids.3));
+            let f = FsFile::create(&path).map_err(|e| Error::Failed(format!("view spill: {e}")))?;
+            let mut w = StreamWriter::try_new(std::io::BufWriter::new(f), &sc)?;
+            std::mem::take(mem).into_iter().try_for_each(|b| Ok::<_, Error>(w.write(&align(b, &sc)?)?))?;
+            (w.finish()?, spilled.push((path, sc, vec![])));
         }
-        let need_empty = is_final && self.stream.as_ref().is_none_or(BTreeSet::is_empty);
-        let bs = match self.ctx.sql(&self.sql).await {
+        (self.ids.7 = 0, Ok(())).1
+    }
+    async fn eval(&mut self, sink: &mut Sink, is_final: bool) -> Result<()> {
+        let (drain, mut unlink) = (is_final || self.live.len() == 1, vec![]);
+        for (_, r, empty, mem, sp) in &mut self.live {
+            let (m, s) = if drain {
+                let sz: usize = mem.iter().map(RecordBatch::get_array_memory_size).sum();
+                self.ids.7 = self.ids.7.saturating_sub(sz);
+                (unlink.extend(sp.iter().map(|x| x.0.clone())), (std::mem::take(mem), std::mem::take(sp))).1
+            } else {
+                (mem.clone(), sp.clone())
+            };
+            let sc = merged_schema(empty, &s, &m)?;
+            let st: Arc<dyn PartitionStream> = Arc::new(SpillStream(sc.clone(), s, m));
+            let tbl = Arc::new(StreamingTable::try_new(sc.clone(), vec![st]).map_err(df_err)?);
+            (*empty = Some(sc), drop(self.ids.5.deregister_table(r.clone())));
+            self.ids.5.register_table(r.clone(), tbl).map_err(df_err)?;
+        }
+        let need_empty = is_final && self.stream.as_ref().is_none_or(|s| s.0.is_empty());
+        let (mut max_pos, mut emitted) = (None, false);
+        let empty_sc = match self.ids.5.sql(&self.ids.6).await {
             Ok(f) => {
-                let s = Arc::new(f.schema().as_arrow().clone());
-                let mut v: Vec<_> =
-                    f.collect().await.map_err(df_err)?.into_iter().filter(|b| b.num_rows() > 0).collect();
-                if v.is_empty() && need_empty {
-                    v.push(RecordBatch::new_empty(s));
+                let sc = Arc::new(f.schema().as_arrow().clone());
+                let mut rows = f.execute_stream().await.map_err(df_err)?;
+                while let Some(b) = rows.try_next().await.map_err(df_err)? {
+                    let false = b.num_rows() == 0 else { continue };
+                    let b = ensure_sys_cols(&b, self.ids.2, &mut self.ids.4)?;
+                    let b = self.stream.as_mut().map_or(Ok(b.clone()), |s| dedup_emitted(&b, s))?;
+                    let true = (b.num_rows() > 0 || is_final) else { continue };
+                    emitted = true;
+                    if let Some(p) = (b.num_rows() > 0).then(|| b.column_by_name("_pos")).flatten() {
+                        max_pos = max_pos.max(Pos::from_arrow(p.as_list::<i32>())?.into_iter().max());
+                    }
+                    let file = sink.rows(&b).await?;
+                    sink.downstream(Msg::Rows { batch: crate::sink::addressed((file, 0), &b)?, file }).await;
                 }
-                v
+                sc
             }
-            Err(e) if e.to_string().contains("__fg_type") || self.sql.contains("__fg_type") => {
-                need_empty.then(|| RecordBatch::new_empty(sys_schema())).into_iter().collect()
-            }
+            Err(e) if e.to_string().contains("__fg_type") || self.ids.6.contains("__fg_type") => sys_schema(),
             Err(e) => return Err(df_err(e)),
         };
-        let mut max_pos: Option<Pos> = None;
-        for b in bs {
-            let out = ensure_sys_cols(&b, self.ids.2, &mut self.row_i)?;
-            let out = if let Some(seen) = &mut self.stream { dedup_emitted(&out, seen)? } else { out };
-            if out.num_rows() > 0 || is_final {
-                if let Some(p) = (out.num_rows() > 0).then(|| out.column_by_name("_pos")).flatten() {
-                    max_pos = max_pos.max(Pos::from_arrow(p.as_list::<i32>())?.into_iter().max());
-                }
-                let file = sink.rows(&out).await?;
-                sink.downstream(Msg::Rows { batch: crate::sink::addressed((file, 0), &out)?, file }).await;
-            }
+        if !emitted && need_empty {
+            let b = ensure_sys_cols(&RecordBatch::new_empty(empty_sc), self.ids.2, &mut self.ids.4)?;
+            let file = sink.rows(&b).await?;
+            sink.downstream(Msg::Rows { batch: crate::sink::addressed((file, 0), &b)?, file }).await;
         }
         if let Some(p) = max_pos.filter(|_| self.stream.is_some() && !is_final) {
             sink.downstream(Msg::Mark(Mark::Advanced(p))).await;
         }
-        Ok(())
+        (unlink.iter().for_each(|p| drop(std::fs::remove_file(p))), Ok(())).1
     }
 }
-
 impl Driver for SimpleViewDriver {
     fn inputs(&self) -> Vec<InputSpec> {
-        self.live.iter().map(|(t, _, _)| InputSpec { table: *t, ordered: true, columns: vec![] }).collect()
+        self.live.iter().map(|x| InputSpec { table: x.0, ordered: true, columns: vec![] }).collect()
     }
     fn writes(&self) -> Option<TableId> {
         Some(self.ids.0)
@@ -139,33 +171,32 @@ impl Driver for SimpleViewDriver {
     fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             match ev.msg {
-                Msg::Rows { batch, file } => {
+                Msg::Rows { batch: b, file } => {
                     sink.read(&[file]);
-                    if batch.num_rows() > 0 {
-                        self.bufs.entry(ev.table).or_default().push(batch);
-                        if self.stream.is_some() {
-                            self.eval(sink, false).await?;
-                        }
-                    } else if let Some(x) = self.live.iter_mut().find(|x| x.0 == ev.table) {
-                        x.2.get_or_insert_with(|| batch.schema());
+                    let Some(x) = self.live.iter_mut().find(|x| x.0 == ev.table) else { return Ok(()) };
+                    let true = b.num_rows() > 0 else { return (x.2.get_or_insert(b.schema()), Ok(())).1 };
+                    (self.ids.7 += b.get_array_memory_size(), x.3.push(b));
+                    (self.ids.7 > (64 << 20)).then(|| self.spill()).transpose()?;
+                    if self.stream.is_some() {
+                        self.eval(sink, false).await?;
                     }
                 }
                 Msg::Void(rs) if !rs.is_empty() => {
-                    if let Some(bs) = self.bufs.get_mut(&ev.table) {
-                        if let Some((b, x)) = bs.first().zip(self.live.iter_mut().find(|x| x.0 == ev.table)) {
-                            x.2.get_or_insert_with(|| b.schema());
-                        }
-                        let kept: Vec<_> =
-                            bs.drain(..).map(|b| filter_voids(b, &rs)).collect::<Result<_>>()?;
-                        *bs = kept.into_iter().filter(|b| b.num_rows() > 0).collect();
-                    }
+                    let Some(x) = self.live.iter_mut().find(|x| x.0 == ev.table) else { return Ok(()) };
+                    x.2 = x.2.take().or_else(|| x.3.first().map(RecordBatch::schema));
+                    let old: usize = x.3.iter().map(RecordBatch::get_array_memory_size).sum();
+                    let kept: Vec<_> = x.3.drain(..).map(|b| filter_voids(b, &rs)).collect::<Result<_>>()?;
+                    x.3 = kept.into_iter().filter(|b| b.num_rows() > 0).collect();
+                    let new: usize = x.3.iter().map(RecordBatch::get_array_memory_size).sum();
+                    self.ids.7 = self.ids.7.saturating_sub(old) + new;
+                    x.4.iter_mut().for_each(|s| s.2.extend(rs.iter().cloned()));
                 }
                 _ => {}
             }
             Ok(())
         })
     }
-    fn round<'a>(&'a mut self, _sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+    fn round<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Ok(()) })
     }
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
@@ -175,92 +206,70 @@ impl Driver for SimpleViewDriver {
                 void_stored(sink, self.ids.1.take(), &all, |_| true).await?;
                 sink.downstream(Msg::Void(all)).await;
             }
-            if self.stream.as_ref().is_none_or(BTreeSet::is_empty) {
+            if self.stream.as_ref().is_none_or(|s| s.0.is_empty()) {
                 self.eval(sink, true).await?;
             }
-            sink.downstream(Msg::Mark(Mark::End)).await;
-            Ok(())
+            (sink.downstream(Msg::Mark(Mark::End)).await, Ok(())).1
         })
     }
 }
-
 fn sys_schema() -> Arc<Schema> {
     let f = |n, t| Field::new(n, t, false);
     Arc::new(Schema::new(vec![f("_id", DataType::Utf8), f("_pos", pos_type())]))
 }
-
-fn dedup_emitted(b: &RecordBatch, seen: &mut BTreeSet<String>) -> Result<RecordBatch> {
+fn dedup_emitted(b: &RecordBatch, seen: &mut (BTreeSet<String>, VecDeque<String>)) -> Result<RecordBatch> {
     let Some(col) = b.column_by_name("_id") else { return Ok(b.clone()) };
-    let ids = cast(col, &DataType::Utf8)?;
-    let keep: Vec<_> =
-        (0..b.num_rows()).map(|i| seen.insert(ids.as_string::<i32>().value(i).into())).collect();
+    let ids = df::arrow::compute::cast(col, &DataType::Utf8)?;
+    let mut ok = |s: &str| {
+        let true = seen.0.insert(s.into()) else { return false };
+        seen.1.push_back(s.into());
+        ((seen.1.len() > 100_000).then(|| seen.1.pop_front().map(|o| seen.0.remove(&o))), true).1
+    };
+    let keep: Vec<_> = (0..b.num_rows()).map(|i| ok(ids.as_string::<i32>().value(i))).collect();
     Ok(if keep.iter().all(|&k| k) { b.clone() } else { filter_record_batch(b, &BooleanArray::from(keep))? })
 }
-
-fn merge_batches(
-    raw: Vec<RecordBatch>,
-    emp: &Option<Arc<Schema>>,
-) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
-    let false = raw.is_empty() else { return Ok((emp.clone().unwrap_or_else(sys_schema), vec![])) };
-    let ss = emp.iter().map(|s| s.as_ref().clone()).chain(raw.iter().map(|b| b.schema().as_ref().clone()));
+fn merged_schema(emp: &Option<Arc<Schema>>, sp: &[Spilled], mem: &[RecordBatch]) -> Result<Arc<Schema>> {
+    let false = (sp.is_empty() && mem.is_empty()) else { return Ok(emp.clone().unwrap_or_else(sys_schema)) };
+    let s = |x: &Arc<Schema>| (**x).clone();
+    let ss = emp.iter().map(s).chain(sp.iter().map(|x| s(&x.1))).chain(mem.iter().map(|b| s(&b.schema())));
     let m = Schema::try_merge(ss)?;
-    let nul = |f: &Arc<Field>| f.is_nullable() || raw.iter().any(|b| b.column_by_name(f.name()).is_none());
-    let fs: Vec<_> = m.fields().iter().map(|f| Arc::new(f.as_ref().clone().with_nullable(nul(f)))).collect();
-    let schema = Arc::new(Schema::new(fs));
-    let mut parts = Vec::with_capacity(raw.len());
-    for b in raw {
-        let col = |f: &Arc<Field>| match b.column_by_name(f.name()) {
-            Some(c) => fg_store::schema::cast(f.name(), c, f.data_type()),
-            None => Ok(arrow_array::new_null_array(f.data_type(), b.num_rows())),
-        };
-        let cs = schema.fields().iter().map(col).collect::<Result<_>>()?;
-        parts.push(RecordBatch::try_new(schema.clone(), cs)?);
-    }
-    Ok((schema, parts))
+    let f = |f: &Arc<Field>| {
+        let n = f.is_nullable() || sp.iter().any(|x| x.1.field_with_name(f.name()).is_err());
+        Arc::new((**f).clone().with_nullable(n || mem.iter().any(|b| b.column_by_name(f.name()).is_none())))
+    };
+    Ok(Arc::new(Schema::new(m.fields().iter().map(f).collect::<Vec<_>>())))
 }
-
+fn align(b: RecordBatch, schema: &Arc<Schema>) -> Result<RecordBatch> {
+    let col = |f: &Arc<Field>| match b.column_by_name(f.name()) {
+        Some(c) => fg_store::schema::cast(f.name(), c, f.data_type()),
+        None => Ok(arrow_array::new_null_array(f.data_type(), b.num_rows())),
+    };
+    Ok(RecordBatch::try_new(schema.clone(), schema.fields().iter().map(col).collect::<Result<_>>()?)?)
+}
 fn filter_voids(b: RecordBatch, rs: &[PosRange]) -> Result<RecordBatch> {
-    let Some(p) = b.column_by_name("_pos") else { return Ok(b) };
+    let (false, Some(p)) = (rs.is_empty(), b.column_by_name("_pos")) else { return Ok(b) };
     let ps = Pos::from_arrow(p.as_list::<i32>())?;
     let k = BooleanArray::from_iter(ps.iter().map(|p| Some(!rs.iter().any(|r| r.contains(p)))));
     Ok(filter_record_batch(&b, &k)?)
 }
-
-fn ensure_sys_cols(b: &RecordBatch, block: i64, row_i: &mut i64) -> Result<RecordBatch> {
-    let (n, mut fs, mut cs) = (b.num_rows(), b.schema().fields().to_vec(), b.columns().to_vec());
-    if b.column_by_name("_id").is_none() {
-        let ids = StringArray::from_iter_values((0..n).map(|i| format!("v_{}", *row_i + i as i64)));
-        fs.push(Arc::new(Field::new("_id", DataType::Utf8, false)));
-        cs.push(Arc::new(ids) as ArrayRef);
-    }
-    if b.column_by_name("_pos").is_none() {
-        let ps: Vec<Pos> = (0..n).map(|i| Pos(vec![block, *row_i + i as i64])).collect();
-        fs.push(Arc::new(Field::new("_pos", pos_type(), false)));
-        cs.push(Arc::new(Pos::to_arrow(&ps)));
-    }
+fn ensure_sys_cols(b: &RecordBatch, blk: i64, row_i: &mut i64) -> Result<RecordBatch> {
+    let (n, mut fs, mut cs, r0) = (b.num_rows(), b.schema().fields().to_vec(), b.columns().to_vec(), *row_i);
+    let mut add = |name, dt, col: ArrayRef| (fs.push(Arc::new(Field::new(name, dt, false))), cs.push(col));
+    let id = || StringArray::from_iter_values((0..n).map(|i| format!("v_{}", r0 + i as i64)));
+    let ps = || Pos::to_arrow(&(0..n).map(|i| Pos(vec![blk, r0 + i as i64])).collect::<Vec<_>>());
+    let k = |i| Some(Key::derive(Domain::Stamp, &[&blk.to_le_bytes(), &(r0 + i as i64).to_le_bytes()]).0);
+    let _ = b.column_by_name("_id").is_none().then(|| add("_id", DataType::Utf8, Arc::new(id())));
+    let _ = b.column_by_name("_pos").is_none().then(|| add("_pos", pos_type(), Arc::new(ps())));
     if b.column_by_name("__fg_h").is_none() {
-        let dt = DataType::FixedSizeBinary(16);
-        let hs: ArrayRef = if n == 0 {
-            arrow_array::new_empty_array(&dt)
-        } else {
-            let k = |i| {
-                let (a, b) = (block.to_le_bytes(), (*row_i + i as i64).to_le_bytes());
-                fg_model::ids::Key::derive(fg_model::ids::Domain::Stamp, &[&a, &b]).0
-            };
-            Arc::new(arrow_array::FixedSizeBinaryArray::try_from_iter((0..n).map(k))?)
-        };
-        fs.push(Arc::new(Field::new("__fg_h", dt, false)));
-        cs.push(hs);
+        let hs = Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size((0..n).map(k), 16)?);
+        add("__fg_h", DataType::FixedSizeBinary(16), hs);
     }
-    *row_i += n as i64;
-    Ok(RecordBatch::try_new(Arc::new(Schema::new(fs)), cs)?)
+    (*row_i += n as i64, Ok(RecordBatch::try_new(Arc::new(Schema::new(fs)), cs)?)).1
 }
-
 pub(crate) fn under(rank: i64, r: PosRange) -> PosRange {
     let p = |p: Pos| Pos([&[rank][..], &p.0].concat());
     PosRange { lo: p(r.lo), hi: Some(r.hi.map(p).unwrap_or(Pos(vec![rank + 1]))) }
 }
-
 pub(crate) async fn slots(nd: &Node, l: &Lease, op: &OpSpec, n: usize, warm: bool) -> Result<Slots<'static>> {
     if let Err(e) = nd.host.guard.admit(&op.name, &op.op_key) {
         return refusing(e.to_string()).await;
@@ -274,102 +283,78 @@ pub(crate) async fn slots(nd: &Node, l: &Lease, op: &OpSpec, n: usize, warm: boo
     if !lazy && warm {
         launched(&at).await?;
     }
-    let (procs, lang) = (nd.procs.clone(), op.lang.clone());
-    let start: Start = Box::new(move || {
-        let (procs, lang, at) = (procs.clone(), lang.clone(), at.clone());
-        Box::pin(async move { procs.take_in(&lang, &launched(&at).await?).await })
+    let (p, lang) = (nd.procs.clone(), op.lang.clone());
+    let start: crate::procs::Start = Box::new(move || {
+        let (p, lang, at) = (p.clone(), lang.clone(), at.clone());
+        Box::pin(async move { p.take_in(&lang, &launched(&at).await?).await })
     });
     let (p, g, sc) = (nd.procs.clone(), host.gate.clone(), nd.procs.shared.clone());
-    let s = Slots::starting(n.max(1), usize::from(!lazy && warm), start)
-        .depth(op.exec.concurrency.max(1) * 4)
-        .blobs(nd.store.clone(), nd.puts.clone())
-        .tmp(host.tmp.clone());
+    let s =
+        Slots::starting(n.max(1), usize::from(!lazy && warm), start).depth(op.exec.concurrency.max(1) * 4);
+    let s = s.blobs(nd.store.clone(), nd.puts.clone()).tmp(host.tmp.clone());
     let s = s.pooled(p).gate(g).scaled(sc, name).op(&op.name);
-    if let Some(i) = crate::stamp::init(op)? {
-        s.instance(i.instance, i);
-    }
-    Ok(s)
+    (crate::stamp::init(op)?.into_iter().for_each(|i| s.instance(i.instance, i)), Ok(s)).1
 }
-
 type EnvArgs = (fg_store::objstore::Store, Env, OpSpec, String, Vec<(String, String)>);
 type Launched = (Arc<Host>, EnvArgs, tokio::sync::OnceCell<(Launch, Vec<Held>)>);
-
 async fn launched((host, (store, env, op, client, ranks), once): &Launched) -> Result<Launch> {
     let f = || async {
         let (mut l, held) = host.launch(store, env, op, client).await?;
-        l.vars.extend(ranks.iter().cloned());
-        Ok::<_, Error>((l, held))
+        (l.vars.extend(ranks.iter().cloned()), Ok::<_, Error>((l, held))).1
     };
     Ok(once.get_or_try_init(f).await?.0.clone())
 }
-
 async fn refusing(why: String) -> Result<Slots<'static>> {
     let (slot, worker) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await?;
     tokio::spawn(async move {
-        while let Some(call) = worker.accept().await {
-            let message = why.clone();
-            tokio::spawn(async move {
-                drop(call.recv().await);
-                let e = Msg::Error { type_name: "PermissionDenied".into(), message, traceback: "".into() };
-                drop(call.send(e).await);
-            });
+        while let Some(c) = worker.accept().await {
+            let m = why.clone();
+            let e = Msg::Error { type_name: "PermissionDenied".into(), message: m, traceback: "".into() };
+            tokio::spawn(async move { (drop(c.recv().await), drop(c.send(e).await)) });
         }
     });
     Ok(Slots::over(vec![slot]))
 }
-
 pub(crate) fn ranks(region: &fg_model::wire::Region) -> Vec<(String, String)> {
     let (Some((r, w)), Some(m)) = (region.rank, region.peers.first()) else { return vec![] };
-    let host = |p: &String| p.rsplit_once(':').map_or(p.clone(), |(h, _)| h.to_string());
-    let mine = region.peers.get(r as usize).map(host);
+    fn host(p: &str) -> &str {
+        p.rsplit_once(':').map_or(p, |(h, _)| h)
+    }
+    let mine = region.peers.get(r as usize).map(|p| host(p));
     let loc = region.peers[..r as usize].iter().filter(|p| Some(host(p)) == mine).count();
     let (a, p) = m.rsplit_once(':').unwrap_or((m, ""));
     let ks = ["RANK", "WORLD_SIZE", "LOCAL_RANK", "PEERS", "MASTER_ADDR", "MASTER_PORT"];
     let vs = [r.to_string(), w.to_string(), loc.to_string(), region.peers.join(","), a.into(), p.into()];
     ks.into_iter().map(str::to_owned).zip(vs).collect()
 }
-
 pub(crate) fn slice_in_range(p: &[i64], r: &PosRange) -> bool {
     p >= r.lo.0.as_slice() && r.hi.as_ref().is_none_or(|h| p < h.0.as_slice())
 }
-
 pub(crate) fn span_overlaps(f: &File, ranges: &[PosRange]) -> bool {
     let Ok((lo, hi)) = serde_json::from_str::<(Pos, Pos)>(&f.span) else { return true };
     ranges.iter().any(|r| hi >= r.lo && r.hi.as_ref().is_none_or(|h| lo < *h))
 }
-
 fn addr_pos(b: &RecordBatch) -> Result<(&[u64], &arrow_array::ListArray)> {
     let bad = || Error::Invalid("a scan without _rowaddr or _pos".into());
     let (a, p) = b.column_by_name(ADDR).zip(b.column_by_name("_pos")).ok_or_else(bad)?;
-    Ok((a.as_primitive::<UInt64Type>().values(), p.as_list::<i32>()))
+    Ok((a.as_primitive::<arrow_array::types::UInt64Type>().values(), p.as_list::<i32>()))
 }
-
-type Out = Option<(TableId, u64)>;
-type Rs<'a> = &'a [PosRange];
-type Hits = Result<Vec<bool>>;
-
-pub(crate) async fn void_stored_hits(
-    s: &mut Sink,
-    o: Out,
-    r: Rs<'_>,
-    mut f: impl FnMut(u64) -> bool,
-) -> Hits {
-    let mut hits = vec![false; r.len()];
-    let Some((t, v)) = o.filter(|_| !r.is_empty()) else { return Ok(hits) };
+pub(crate) async fn void_stored_hits(s: &mut Sink, o: Out, r: Rs<'_>, mut f: impl FnMut(u64) -> bool) -> OkB {
+    let mut hs = vec![false; r.len()];
+    let Some((t, v)) = o.filter(|_| !r.is_empty()) else { return Ok(hs) };
     if let Some((_, files)) = s.own_lance.get(&t).cloned() {
         let frags: Vec<_> = files.iter().filter(|x| span_overlaps(x, r)).map(|x| x.id).collect();
-        let false = frags.is_empty() else { return Ok(hits) };
+        let false = frags.is_empty() else { return Ok(hs) };
         let rdr = Arc::new(FragmentReader::open(&s.store, t, v, files, (vec![], &BTreeMap::new())).await?);
         let mut by_lo: Vec<_> = r.iter().enumerate().collect();
-        by_lo.sort_by(|a, b| a.1.lo.cmp(&b.1.lo));
+        by_lo.sort_by_key(|x| &x.1.lo);
         let disj = by_lo.windows(2).all(|w| w[0].1.hi.as_ref().is_some_and(|h| h <= &w[1].1.lo));
         let cols: BTreeSet<String> = ["_pos".into()].into();
         let futs = frags.into_iter().map(|fid| {
             let (rdr, cols, by_lo) = (rdr.clone(), cols.clone(), &by_lo);
             async move {
                 let (mut rows, mut found) = (rdr.read(fid, Some(&cols)).await?, vec![]);
-                while let Some(b) = rows.next().await {
-                    let b = b?;
+                while let Some(b) = rows.try_next().await? {
                     let (addrs, list) = addr_pos(&b)?;
                     let (v, o) = (list.values().as_primitive::<Int64Type>().values(), list.value_offsets());
                     for (i, &a) in addrs.iter().enumerate() {
@@ -384,30 +369,26 @@ pub(crate) async fn void_stored_hits(
         });
         for (fid, fs) in futures::stream::iter(futs).buffer_unordered(16).try_collect::<Vec<_>>().await? {
             let o: Vec<_> =
-                fs.into_iter().filter_map(|(a, i)| (hits[i] = true, f(a).then_some(a as u32)).1).collect();
-            let false = o.is_empty() else { continue };
-            s.void(fid, o);
+                fs.into_iter().filter_map(|(a, i)| (hs[i] = true, f(a).then_some(a as u32)).1).collect();
+            let _ = (!o.is_empty()).then(|| s.void(fid, o));
         }
-        return Ok(hits);
+        return Ok(hs);
     }
     for (idx, range) in r.iter().enumerate() {
         let mut rows = scan_after(&s.store, t, v, Some(&range.lo), &[ADDR, "_pos"]).await?;
         let mut gone: BTreeMap<FileId, Vec<u32>> = BTreeMap::new();
-        'scan: while let Some(b) = rows.next().await {
-            let b = b?;
+        'scan: while let Some(b) = rows.try_next().await? {
             let (addrs, list) = addr_pos(&b)?;
             for (&a, p) in addrs.iter().zip(Pos::from_arrow(list)?) {
                 let true = range.contains(&p) else { break 'scan };
-                hits[idx] = true;
-                let true = f(a) else { continue };
+                let true = (hs[idx] = true, f(a)).1 else { continue };
                 gone.entry(FileId(a >> 32)).or_default().push(a as u32);
             }
         }
         gone.into_iter().for_each(|(fid, o)| s.void(fid, o));
     }
-    Ok(hits)
+    Ok(hs)
 }
-
 pub(crate) async fn void_stored(s: &mut Sink, o: Out, r: Rs<'_>, f: impl FnMut(u64) -> bool) -> Result<()> {
     void_stored_hits(s, o, r, f).await.map(drop)
 }

@@ -136,6 +136,9 @@ pub struct LeaseState {
     pub declared: Vec<(TableId, String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub view_since: Vec<(TableId, u64, u64)>,
+    /// 2-level index root fence blocks (`<= 64 KiB` each) carried in coordinator grants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub root_fences: Vec<(String, Vec<u8>)>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

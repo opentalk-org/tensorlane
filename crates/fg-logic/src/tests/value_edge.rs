@@ -142,3 +142,55 @@ fn supergroup_plan_skips_completed_bits() {
     bits.set(1);
     assert_eq!(plan_supergroup(&gs, bits), SupergroupPlan::SkipAll);
 }
+
+#[test]
+fn index_mode_hysteresis_requires_two_consecutive_steady_batches() {
+    // Noisy tiny batch does not advance streak.
+    assert_eq!(decide_index_mode_hysteresis(FnIndexMode::GroupOnly, 0, 2000, 1), (FnIndexMode::GroupOnly, 0));
+    // First steady-state expensive batch advances streak to 1 without flipping.
+    let (m, s) = decide_index_mode_hysteresis(FnIndexMode::GroupOnly, 0, 800, 64);
+    assert_eq!((m, s), (FnIndexMode::GroupOnly, 1));
+    // Cheap steady-state batch resets streak to 0.
+    assert_eq!(decide_index_mode_hysteresis(m, s, 100, 64), (FnIndexMode::GroupOnly, 0));
+    // Two consecutive expensive steady-state batches latch ValueIndexed.
+    let (m, s) = decide_index_mode_hysteresis(FnIndexMode::GroupOnly, 0, 600, 128);
+    assert_eq!((m, s), (FnIndexMode::GroupOnly, 1));
+    let (m, s) = decide_index_mode_hysteresis(m, s, 700, 128);
+    assert_eq!((m, s), (FnIndexMode::ValueIndexed, 0));
+    // Single cheap blip does not oscillate back.
+    assert_eq!(decide_index_mode_hysteresis(m, s, 50, 128), (FnIndexMode::ValueIndexed, 1));
+}
+
+#[test]
+fn bloom_filter_64_tracks_membership_and_overlaps() {
+    assert_eq!(std::mem::size_of::<BloomFilter64>(), 64);
+    let mut left = BloomFilter64::default();
+    let mut right_disjoint = BloomFilter64::default();
+    let mut right_shared = BloomFilter64::default();
+    assert!(!left.overlaps(&right_disjoint));
+
+    left.insert_bytes(b"key-alpha");
+    left.insert_bytes(b"key-beta");
+    assert!(left.may_contain_bytes(b"key-alpha"));
+    assert!(left.may_contain_bytes(b"key-beta"));
+    assert!(!left.may_contain_bytes(b"key-gamma"));
+
+    right_shared.insert_bytes(b"key-beta");
+    assert!(left.overlaps(&right_shared));
+
+    right_disjoint.insert_bytes(b"key-zzz-only");
+    assert!(!right_disjoint.may_contain_bytes(b"key-alpha"));
+}
+
+#[test]
+fn partial_failure_fold_and_order_by_tier_promotion() {
+    assert!(!needs_partial_failure_fold(0));
+    assert!(!needs_partial_failure_fold(7));
+    assert!(needs_partial_failure_fold(8));
+    assert!(needs_partial_failure_fold(12));
+
+    assert_eq!(promote_order_by_tier(false, 10_000), SqlTier::OrderByLazy);
+    assert_eq!(promote_order_by_tier(false, 2_000_000), SqlTier::OrderByLazy);
+    assert_eq!(promote_order_by_tier(false, 2_000_001), SqlTier::Tier4Global);
+    assert_eq!(promote_order_by_tier(true, 100), SqlTier::Tier4Global);
+}

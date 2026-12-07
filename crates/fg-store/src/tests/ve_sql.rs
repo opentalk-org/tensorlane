@@ -1,37 +1,33 @@
 use crate::objstore::Store;
+use crate::ve_commit::VeCatalog;
 use crate::ve_sql::*;
-use crate::ve_store::{compute_group_stats, write_edge, write_group};
-use arrow_array::{Float64Array, RecordBatch, StringArray};
+use crate::ve_store::{compute_group_stats, read_group, record_run_snapshot, write_edge, write_group};
+use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
-use fg_model::edge::DelBitmap;
+use fg_model::edge::{DelBitmap, GroupStats};
 use fg_model::ids::{Domain, Key};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[tokio::test]
-async fn sql_zips_edges_prunes_by_zone_map_and_applies_deletions() {
+async fn sql_provider_projection_pushdown_zone_map_pruning_and_fast_count() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
 
-    // Group 1: low mos (max 3.5), 2 rows
-    let base_schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
-    let b1 = RecordBatch::try_new(base_schema.clone(), vec![Arc::new(StringArray::from(vec!["cat", "dog"]))])
-        .unwrap();
-    let (g1, _) = write_group(&store, &b1).await.unwrap();
-
-    let mos_schema = Arc::new(Schema::new(vec![Field::new("mos", DataType::Float64, false)]));
-    let m1 =
-        RecordBatch::try_new(mos_schema.clone(), vec![Arc::new(Float64Array::from(vec![3.1, 3.5]))]).unwrap();
-    let edge_mos = Key::derive(Domain::Edge, &[b"mos"]);
-    write_edge(&store, edge_mos, g1, &m1).await.unwrap();
-    let st1 = compute_group_stats(g1, &m1, 0);
+    // Group 1: low mos (max 3.5) — intentionally NOT written to store so any read would fail!
+    let g1 = Key::derive(Domain::Group, &[b"pruned_group_1"]);
+    let missing_edge = Key::derive(Domain::Edge, &[b"missing_mos"]);
+    let st1 =
+        GroupStats { group: g1, row_count: 2, min_f64: Some(3.1), max_f64: Some(3.5), ..Default::default() };
 
     // Group 2: high mos (max 4.8), 2 rows, row 0 deleted!
+    let base_schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
     let b2 = RecordBatch::try_new(base_schema.clone(), vec![Arc::new(StringArray::from(vec!["fox", "owl"]))])
         .unwrap();
     let (g2, _) = write_group(&store, &b2).await.unwrap();
-    let m2 =
-        RecordBatch::try_new(mos_schema.clone(), vec![Arc::new(Float64Array::from(vec![4.2, 4.8]))]).unwrap();
+    let mos_schema = Arc::new(Schema::new(vec![Field::new("mos", DataType::Float64, false)]));
+    let m2 = RecordBatch::try_new(mos_schema, vec![Arc::new(Float64Array::from(vec![4.2, 4.8]))]).unwrap();
+    let edge_mos = Key::derive(Domain::Edge, &[b"mos"]);
     write_edge(&store, edge_mos, g2, &m2).await.unwrap();
     let st2 = compute_group_stats(g2, &m2, 0);
 
@@ -40,7 +36,7 @@ async fn sql_zips_edges_prunes_by_zone_map_and_applies_deletions() {
         Field::new("mos", DataType::Float64, false),
     ]));
     let spec = VeTableSpec {
-        schema: full_schema,
+        schema: full_schema.clone(),
         base_cols: vec!["text".into()],
         groups: vec![
             VeGroupBinding {
@@ -48,7 +44,7 @@ async fn sql_zips_edges_prunes_by_zone_map_and_applies_deletions() {
                 del_bitmap: DelBitmap::Empty,
                 mask_bits: None,
                 stats: BTreeMap::from([("mos".into(), st1)]),
-                edge_overrides: BTreeMap::from([("mos".into(), EdgeSource::EdgeFile(edge_mos))]),
+                edge_overrides: BTreeMap::from([("mos".into(), EdgeSource::EdgeFile(missing_edge))]),
             },
             VeGroupBinding {
                 group: g2,
@@ -60,25 +56,106 @@ async fn sql_zips_edges_prunes_by_zone_map_and_applies_deletions() {
         ],
     };
 
-    // Fast RAM COUNT(*) skips deleted row 0 of g2 -> 2 + 1 = 3
+    // Tier 1 fast_count fast path in query_ve_sql answers COUNT(*) in RAM without touching g1!
     assert_eq!(spec.fast_count(), Some(3));
+    let tables = BTreeMap::from([("clips".into(), spec.clone())]);
+    let cnt = query_ve_sql(&store, &tables, "SELECT COUNT(*) FROM clips").await.unwrap();
+    let cnt_val = cnt[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+    assert_eq!(cnt_val, 3);
 
-    // Zone-map pruning (mos > 4.0) skips g1 completely and returns only "owl" (4.8)!
-    let pruned =
-        spec.scan_projected(&store, Some(&["text".into(), "mos".into()]), Some(("mos", 4.0))).await.unwrap();
-    assert_eq!(pruned.len(), 1);
-    assert_eq!(pruned[0].num_rows(), 1);
-    let texts = pruned[0].column(0).as_any().downcast_ref::<StringArray>().unwrap();
-    assert_eq!(texts.value(0), "owl");
-
-    // Full DataFusion SQL query sees 3 live rows and computes AVG(mos) over live rows only.
-    let tables = BTreeMap::from([("clips".into(), spec)]);
+    // VeTableProvider zone-map pruning skips g1 completely (0 GETs on missing g1) and returns only "owl"!
     let res = query_ve_sql(&store, &tables, "SELECT text FROM clips WHERE mos > 4.0").await.unwrap();
     assert_eq!(res[0].num_rows(), 1);
+    assert_eq!(res[0].column(0).as_any().downcast_ref::<StringArray>().unwrap().value(0), "owl");
+
+    // VeTableProvider projection pushdown: selecting ONLY `text` on g2 never touches a missing `mos` edge!
+    let proj_spec = VeTableSpec {
+        schema: full_schema,
+        base_cols: vec!["text".into()],
+        groups: vec![VeGroupBinding {
+            group: g2,
+            del_bitmap: DelBitmap::from_offsets(vec![0]),
+            mask_bits: None,
+            stats: BTreeMap::new(),
+            edge_overrides: BTreeMap::from([("mos".into(), EdgeSource::EdgeFile(missing_edge))]),
+        }],
+    };
+    let proj_tables = BTreeMap::from([("clips".into(), proj_spec)]);
+    let proj_res = query_ve_sql(&store, &proj_tables, "SELECT text FROM clips").await.unwrap();
+    assert_eq!(proj_res[0].num_rows(), 1);
+    assert_eq!(proj_res[0].column(0).as_any().downcast_ref::<StringArray>().unwrap().value(0), "owl");
+}
+
+#[tokio::test]
+async fn sql_time_travel_for_version_as_of_and_dense_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
+    let cat = VeCatalog::open_memory().await.unwrap();
+
+    let schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
+    let b1 = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec!["v1_a", "v1_b"]))])
+        .unwrap();
+    let (g1, st1) = write_group(&store, &b1).await.unwrap();
+    let b2 =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec!["v2_only"]))]).unwrap();
+    let (g2, st2) = write_group(&store, &b2).await.unwrap();
+
+    let g1_bind = VeGroupBinding {
+        group: g1,
+        del_bitmap: DelBitmap::Empty,
+        mask_bits: None,
+        stats: BTreeMap::from([("text".into(), st1)]),
+        edge_overrides: BTreeMap::new(),
+    };
+    let snap: VeRunSnapshot = BTreeMap::from([("clips".into(), vec![g1_bind])]);
+    record_run_snapshot(&store, &cat, "run-1", "proj", serde_json::to_vec(&snap).unwrap(), false, 100)
+        .await
+        .unwrap();
+
+    // Current table points to g2 ("v2_only"), while FOR VERSION AS OF 'run-1' reads g1 ("v1_a", "v1_b").
+    let cur_tables = BTreeMap::from([(
+        "clips".into(),
+        VeTableSpec {
+            schema: schema.clone(),
+            base_cols: vec!["text".into()],
+            groups: vec![VeGroupBinding {
+                group: g2,
+                del_bitmap: DelBitmap::Empty,
+                mask_bits: None,
+                stats: BTreeMap::from([("text".into(), st2)]),
+                edge_overrides: BTreeMap::new(),
+            }],
+        },
+    )]);
+    let hist = query_ve_sql_at_version(
+        &store,
+        &cat,
+        &cur_tables,
+        "SELECT text FROM clips FOR VERSION AS OF 'run-1'",
+    )
+    .await
+    .unwrap();
+    let vals: Vec<&str> = hist
+        .iter()
+        .flat_map(|b| {
+            let a = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+            (0..a.len()).map(|i| a.value(i)).collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(vals, vec!["v1_a", "v1_b"]);
+
+    // <5% dense compaction helper writes a compact dense group for selective masks.
+    let big_vals: Vec<String> = (0..100).map(|i| format!("row_{i}")).collect();
+    let big = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(big_vals))]).unwrap();
+    let mask = ComposedMask::evaluate(None, 100, |i| i == 7 || i == 42);
+    assert!(mask.needs_dense_compaction);
+    let (dense_g, dense_st) = compact_dense_group(&store, &big, &mask).await.unwrap().unwrap();
+    assert_eq!(dense_st.row_count, 2);
+    assert_eq!(read_group(&store, dense_g).await.unwrap()[0].num_rows(), 2);
 }
 
 #[test]
-fn parent_deletions_masks_and_partial_aggs() {
+fn parent_deletions_masks_partial_aggs_partitioned_state_and_bloom_join() {
     let offs = fg_model::edge::ChildEndOffsets::from_counts(&[2, 3, 1, 4]);
     assert_eq!(propagate_parent_deletions(&offs, &[1, 3]), vec![2, 3, 4, 6, 7, 8, 9]);
 
@@ -100,6 +177,23 @@ fn parent_deletions_masks_and_partial_aggs() {
     let mut b = PartialAgg::default();
     b.apply_insert(f64::NAN);
     assert_eq!(b.apply_delete(f64::NAN), AggUpdate::NeedsRecompute);
+
+    // P-bucket Stage-2 PartitionedAggState + HAVING filter.
+    let mut state = PartitionedAggState::new(8);
+    state.apply_insert("en", 2.0);
+    state.apply_insert("en", 4.0);
+    state.apply_insert("en", 6.0);
+    state.apply_insert("pl", 1.0);
+    assert_eq!(state.apply_delete("en", 4.0), AggUpdate::Updated);
+    let mut extra = PartialAgg::default();
+    extra.apply_insert(10.0);
+    state.merge_partial("en", &extra);
+    let en = state.get("en").unwrap();
+    assert_eq!(en.count, 3);
+    assert_eq!(en.avg(), Some(6.0));
+    let high = state.having(|agg| agg.avg().is_some_and(|v| v > 5.0));
+    assert_eq!(high.len(), 1);
+    assert_eq!(high[0].0, "en");
 
     let d1 = local_pre_dedup(["en", "en", "pl"]);
     let d2 = local_pre_dedup(["pl", "de"]);

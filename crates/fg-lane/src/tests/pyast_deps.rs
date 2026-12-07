@@ -157,3 +157,37 @@ fn pep723_ignores_ambient_uv_lock() {
     let (k2, _) = op_key_for_path(&root.join("script.py"), "my_op").unwrap();
     assert_eq!(k1, k2);
 }
+
+#[test]
+fn reformatting_and_moving_file_keeps_op_key_identical() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(root.join("ops.py"), "def my_op(x: int, y: int) -> int:\n    return x + y\n").unwrap();
+    let (k1, _) = op_key_for_path(&root.join("ops.py"), "my_op").unwrap();
+
+    let nested = root.join("sub").join("deep");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(
+        nested.join("moved_ops.py"),
+        "# leading comment\ndef my_op(\n    x: int,\n    y: int\n) -> int:\n  # inline comment\n\n  return x+y  # trailing\n",
+    )
+    .unwrap();
+    let (k2, _) = op_key_for_path(&nested.join("moved_ops.py"), "my_op").unwrap();
+    assert_eq!(k1, k2, "reformatting whitespace/comments and moving file must keep fn_hash identical");
+}
+
+#[test]
+fn uv_lock_package_version_change_updates_op_key() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(root.join("uv.lock"), "version = 1\n[[package]]\nname = \"numpy\"\nversion = \"1.26.4\"\n")
+        .unwrap();
+    fs::write(root.join("ops.py"), "import numpy as np\n\ndef my_op(x: int) -> int:\n    return x + 1\n")
+        .unwrap();
+    let (k1, _) = op_key_for_path(&root.join("ops.py"), "my_op").unwrap();
+
+    fs::write(root.join("uv.lock"), "version = 1\n[[package]]\nname = \"numpy\"\nversion = \"2.0.0\"\n")
+        .unwrap();
+    let (k2, _) = op_key_for_path(&root.join("ops.py"), "my_op").unwrap();
+    assert_ne!(k1, k2, "changing reached uv.lock package version must invalidate fn_hash");
+}

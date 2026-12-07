@@ -99,7 +99,9 @@ pub fn load_seed_batches(seed: &TableSeed) -> Result<Vec<RecordBatch>> {
         }
         TableSeed::Jsonl(path) => read_jsonl_batches(path),
         TableSeed::Parquet(spec) => read_parquet_batches(Path::new(spec)),
-        TableSeed::Store(_) => Ok(vec![]),
+        TableSeed::Store(ptr) => Err(Error::Invalid(format!(
+            "from_store({ptr:?}) is a mutable store pointer resolved at runtime, not static seed batches"
+        ))),
     }
 }
 
@@ -384,6 +386,33 @@ pub(crate) async fn seed_tables(client: &Client, lowered: &Lowered, replace: &[S
         if let TableSeed::Parquet(spec) = seed
             && sync_external_parquet(client, table_name, spec, should_replace).await?
         {
+            continue;
+        }
+        if let TableSeed::Store(ptr) = seed {
+            let target = ptr.trim();
+            if target.is_empty() {
+                return Err(Error::Invalid(format!("from_store(...) pointer for `{table_name}` is empty")));
+            }
+            // Resolve store pointer without overwriting existing mutated rows: declare if missing.
+            topts.create_only = true;
+            let exists = |n: &str| format!("SELECT 1 FROM \"{}\" LIMIT 0", n.replace('"', "\"\""));
+            if client.sql(&exists(target)).await.is_err() {
+                let _ = client
+                    .rpc(Rpc::Declare { table: target.to_owned(), options: topts.clone() }, vec![])
+                    .await;
+            }
+            if target != table_name && client.sql(&exists(table_name)).await.is_err() {
+                let rows = client
+                    .sql(&format!("SELECT * FROM \"{}\"", target.replace('"', "\"\"")))
+                    .await
+                    .unwrap_or_default();
+                let rpc = if rows.is_empty() {
+                    Rpc::Declare { table: table_name.clone(), options: topts }
+                } else {
+                    Rpc::Define { table: table_name.clone(), options: topts }
+                };
+                let _ = client.rpc(rpc, rows).await;
+            }
             continue;
         }
         topts.create_only = !should_replace;

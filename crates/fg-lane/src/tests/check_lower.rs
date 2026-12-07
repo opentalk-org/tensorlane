@@ -1029,3 +1029,80 @@ fn worker_rejects_removed_env_gpu_and_memory_args() {
     assert!(msgs.iter().any(|m| m.contains("vram = <size>")), "expected gpu error, got {msgs:?}");
     assert!(msgs.iter().any(|m| m.contains("ram = <size>")), "expected memory error, got {msgs:?}");
 }
+
+#[test]
+fn transitive_cross_root_one_to_one_rejected_and_same_root_allowed() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("ops.py"), "def combine(a: str, b: str) -> str:\n    return a + b\n")
+        .unwrap();
+
+    let bad = dir.path().join("bad.tlane");
+    std::fs::write(
+        &bad,
+        r#"
+from python("./ops.py") import combine
+let a $= { id: str, x: str }
+let b $= { id: str, y: str }
+let va $= sql`SELECT _id, x FROM ${a}`
+let vb $= sql`SELECT _id, y FROM ${b}`
+let derived $= {
+    from va
+    z $= combine(derived.x, vb.y)
+}
+"#,
+    )
+    .unwrap();
+    let errs = check(&load_project(&bad).unwrap(), true).unwrap_err();
+    assert!(
+        errs.iter().any(|d| d.message.contains("share one root group lineage")),
+        "expected cross-root 1->1 rejection, got {errs:?}"
+    );
+
+    let ok = dir.path().join("ok.tlane");
+    std::fs::write(
+        &ok,
+        r#"
+from python("./ops.py") import combine
+let a $= { id: str, x: str }
+let va $= sql`SELECT _id, x FROM ${a}`
+let derived $= {
+    from va
+    z $= combine(derived.x, a.x)
+}
+"#,
+    )
+    .unwrap();
+    check(&load_project(&ok).unwrap(), true).unwrap_or_else(|e| panic!("same-root check failed: {e:?}"));
+}
+
+#[test]
+fn tune_cache_mode_accepts_value_and_group_and_rejects_invalid() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("ops.py"),
+        "def f(x: str) -> str:\n    return x\ndef g(x: str) -> str:\n    return x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("pipe.tlane"),
+        "from python(\"./ops.py\") import f, g\nlet t $= {\n  x: str\n  a $= f(t.x)\n  b $= g(t.a)\n}\n",
+    )
+    .unwrap();
+
+    let ok_trun = dir.path().join("ok.trun");
+    std::fs::write(
+        &ok_trun,
+        "import ./pipe.tlane\ntune f(cache = \"value\")\ntune g(cache = \"group\")\nrun r(t)\n",
+    )
+    .unwrap();
+    check(&load_project(&ok_trun).unwrap(), true)
+        .unwrap_or_else(|e| panic!("valid tune cache failed: {e:?}"));
+
+    let bad_trun = dir.path().join("bad.trun");
+    std::fs::write(&bad_trun, "import ./pipe.tlane\ntune f(cache = \"bad\")\nrun r(t)\n").unwrap();
+    let errs = check(&load_project(&bad_trun).unwrap(), true).unwrap_err();
+    assert!(
+        errs.iter().any(|d| d.message.contains("invalid tune cache mode 'bad'")),
+        "expected invalid cache mode error, got {errs:?}"
+    );
+}

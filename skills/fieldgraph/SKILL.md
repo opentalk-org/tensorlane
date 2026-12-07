@@ -25,7 +25,7 @@ Pipelines are declared in **`.tlane`**, configured for execution in **`.trun`**,
 - `~=` (`Cached`) — persists cells when reached by a downstream target so later runs cache-hit; not a top-level target.
 - `$=` (`Stored`) — stored in project store + cached + top-level target.
 - `$~=` (`DiskCached`) — stored + cached + local worker NVMe disk cache (large media/audio/embeddings).
-- Per-environment storage override in `.trun`: `storage target(cache = true|false, disk = true|false, index = [...])` overrides caching and disk persistence without editing `.tlane` or invalidating op keys.
+- Per-environment storage/cache override in `.trun`: `storage target(cache = true|false, disk = true|false, index = [...])` and `tune op(cache = "value" | "group")` override caching/indexing without editing `.tlane` or invalidating op keys.
 - Multi-writer union: `from [...table_a, ...table_b]` merges rows from multiple sources into one table.
 - Reuse `.tlane` `fn` macros instead of copy-pasting dozens of near-identical `.tlane` files.
 
@@ -201,7 +201,7 @@ vars ./dev.tvar
 
 project("my-project", store = env("FG_STORE", default = "./store"))
 
-tune transcribe(batch = Batch(max_items = 32, wait = 100ms))
+tune transcribe(batch = Batch(max_items = 32, wait = 100ms), cache = "value")
 storage clips(cache = true, disk = true, index = ["model", "speaker"])
 
 worker gpu_models(ops = [transcribe], vram = 8GB, ram = 16GB)

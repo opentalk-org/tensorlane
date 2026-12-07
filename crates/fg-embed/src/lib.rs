@@ -6,6 +6,7 @@ mod lane_seed;
 pub mod lane_status;
 pub mod py_deps;
 pub mod ve_engine;
+pub mod ve_shapes;
 
 pub use arrow_array::RecordBatch;
 pub use client::{Answer, Client, Reopen, dial_cluster, unexpected};

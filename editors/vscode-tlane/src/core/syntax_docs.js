@@ -79,8 +79,8 @@ const SYNTAX_HOVER_DOCS = {
   },
   tune: {
     title: "Keyword `tune`",
-    desc: "Configures execution options (batching, concurrency, retries) for an op without invalidating its cache key.",
-    example: "tune embed_chunks(batch = Batch(max_items = 32), concurrency = 4)",
+    desc: 'Configures execution options (batching, concurrency, retries, `cache = "value" | "group"`) for an op without invalidating its cache key.',
+    example: 'tune embed_chunks(batch = Batch(max_items = 32), concurrency = 4, cache = "value")',
   },
   storage: {
     title: "Keyword `storage`",
@@ -136,7 +136,7 @@ const SYNTAX_HOVER_DOCS = {
   },
   from_store: {
     title: "Built-in `from_store(...)`",
-    desc: "Binds a mutable Fieldgraph-managed root source (`fg append` / `fg upsert` / `fg delete`) in a `.tvar` file.",
+    desc: "Binds a mutable Fieldgraph-managed root source (`fg table append` / `fg table upsert` / `fg table delete`) in a `.tvar` file.",
     example: 'cases = from_store("cases")',
   },
   trun: {
@@ -315,9 +315,9 @@ const SYNTAX_HOVER_DOCS = {
     example: 'storage recordings(doc = "Canonical deduplicated audio recordings")',
   },
   cache: {
-    title: "Option `cache` (`storage`)",
-    desc: "Overrides per-target caching in `.trun` (`cache = true | false`) without editing `.tlane` or invalidating op keys.",
-    example: "storage clips(cache = true, disk = true)",
+    title: "Option `cache` (`tune` / `storage`)",
+    desc: 'In `tune`: overrides auto value-indexing (`cache = "value"` for per-value global index, `cache = "group"` for group-only skip). In `storage`: overrides per-target caching (`cache = true | false`). Never invalidates op keys.',
+    example: 'tune embed(cache = "value")\nstorage clips(cache = true, disk = true)',
   },
   disk: {
     title: "Option `disk` (`storage`)",

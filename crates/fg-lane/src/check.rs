@@ -1,21 +1,23 @@
 //! Static type, shape, column, and deploy-target checker for resolved `.lane` projects.
-
-use crate::ast::{Arg, ColDef, Expr, Item, Lit, Pattern, Span, TableBlock};
+use crate::ast::{
+    Arg, ColDef, Expr, FromSource, Item, Lit, Pattern, Span, SqlPart, TableBlock, Tier, TypeBody, TypeExpr,
+};
 use crate::deploy::check_refs_and_deploy;
 use crate::plan::{callee_name, fmt_type, is_untyped_dict};
 use crate::pyast::{PyField, PyModule, PySymbol, inspect_file, op_key, resolve_py_source};
 use crate::resolve::Resolved;
 use crate::tvar::check_ext_items;
 use fg_model::ids::Key;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+
+type FieldReads = BTreeMap<(String, String), BTreeMap<String, BTreeSet<String>>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diag {
     pub span: Span,
     pub message: String,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpInfo {
     pub local_name: String,
@@ -26,7 +28,6 @@ pub struct OpInfo {
     pub reached: Vec<String>,
     pub symbol: PySymbol,
 }
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TableSchema {
     pub columns: BTreeMap<String, String>,
@@ -35,7 +36,6 @@ pub struct TableSchema {
     pub is_editable_root: bool,
     pub writers: Vec<String>,
 }
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckReport {
     pub ops: BTreeMap<String, OpInfo>,
@@ -48,14 +48,12 @@ pub struct CheckReport {
     pub loops: BTreeSet<String>,
     pub warnings: Vec<Diag>,
 }
-
 /// Statically check a resolved `.lane` project: inspect Python imports, verify op shapes,
 /// `table.col` references, tuple unpacks, `split[Type]` selectors, and deploy targets.
 pub fn check(resolved: &Resolved, strict: bool) -> Result<CheckReport, Vec<Diag>> {
     let (report, diags) = check_partial(resolved, strict);
     if diags.is_empty() { Ok(report) } else { Err(diags) }
 }
-
 /// Like [`check`], but always returns the partial [`CheckReport`] alongside any diagnostics.
 pub fn check_partial(resolved: &Resolved, strict: bool) -> (CheckReport, Vec<Diag>) {
     let base = resolved.entry.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -64,11 +62,19 @@ pub fn check_partial(resolved: &Resolved, strict: bool) -> (CheckReport, Vec<Dia
         strict,
         vars: resolved.vars.scalars.clone(),
         report: CheckReport::default(),
-        tlane_types: BTreeSet::new(),
+        tlane_types: resolved
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Type(td) => Some(td.name.clone()),
+                _ => None,
+            })
+            .collect(),
         mod_records: BTreeMap::new(),
         py_modules: HashMap::new(),
         py_paths: HashMap::new(),
         py_schema_hashes: BTreeMap::new(),
+        root_of: BTreeMap::new(),
         called_ops: Vec::new(),
         diags: resolved.diags.clone(),
     };
@@ -76,11 +82,6 @@ pub fn check_partial(resolved: &Resolved, strict: bool) -> (CheckReport, Vec<Dia
         check_ext_items(&resolved.entry, &resolved.items, &mut c.diags);
     }
     c.report.values.extend(resolved.vars.scalars.keys().cloned());
-    for item in &resolved.items {
-        if let Item::Type(td) = item {
-            c.tlane_types.insert(td.name.clone());
-        }
-    }
     crate::types::register_type_decls(&resolved.items, &mut c.report, &mut c.diags);
     c.inspect_imports(&resolved.items);
     c.check_stale_generated_types(&resolved.items);
@@ -91,12 +92,9 @@ pub fn check_partial(resolved: &Resolved, strict: bool) -> (CheckReport, Vec<Dia
     c.check_disjoint_struct_readers(&resolved.items);
     crate::plan::check_sql_hygiene(&resolved.items, strict, &mut c.diags);
     crate::names::check_global_collisions(resolved, &c.report, &mut c.diags);
-    for (k, v) in c.mod_records {
-        c.report.records.entry(k).or_insert(v);
-    }
+    c.mod_records.into_iter().for_each(|(k, v)| _ = c.report.records.entry(k).or_insert(v));
     (c.report, c.diags)
 }
-
 struct Checker {
     base_dir: PathBuf,
     strict: bool,
@@ -107,15 +105,43 @@ struct Checker {
     py_modules: HashMap<String, PyModule>,
     py_paths: HashMap<String, PathBuf>,
     py_schema_hashes: BTreeMap<String, (String, Span)>,
+    root_of: BTreeMap<String, String>,
     called_ops: Vec<(OpInfo, Vec<Arg>, Span)>,
     diags: Vec<Diag>,
 }
-
 impl Checker {
     fn err(&mut self, span: Span, msg: impl Into<String>) {
         self.diags.push(Diag { span, message: msg.into() });
     }
-
+    fn warn(&mut self, span: Span, msg: impl Into<String>) {
+        self.report.warnings.push(Diag { span, message: msg.into() });
+    }
+    fn resolve_root<'a>(&'a self, mut name: &'a str) -> &'a str {
+        let mut seen = BTreeSet::new();
+        while let Some(parent) = self.root_of.get(name) {
+            if !seen.insert(name) {
+                break;
+            }
+            name = parent.as_str();
+        }
+        name
+    }
+    fn sql_single_root(&self, parts: &[SqlPart]) -> Option<String> {
+        let mut refs = BTreeSet::new();
+        for part in parts {
+            let SqlPart::Interp(e) = part else { continue };
+            match e {
+                Expr::Ident(n, _) => _ = refs.insert(self.resolve_root(n).to_string()),
+                Expr::VersionAt { base, .. } => {
+                    if let Expr::Ident(n, _) = base.as_ref() {
+                        refs.insert(self.resolve_root(n).to_string());
+                    }
+                }
+                _ => return None,
+            }
+        }
+        (refs.len() == 1).then(|| refs.into_iter().next().unwrap())
+    }
     fn inspect_imports(&mut self, items: &[Item]) {
         let mut cache: HashMap<PathBuf, PyModule> = HashMap::new();
         for item in items {
@@ -132,14 +158,14 @@ impl Checker {
                     continue;
                 }
             };
-            let mut type_candidates = Vec::new();
-            if let Some(dir) = path.parent() {
-                type_candidates.push(dir.join("types.py"));
-                if let Some(parent) = dir.parent() {
-                    type_candidates.push(parent.join("types.py"));
-                }
-            }
-            for sib in type_candidates.into_iter().filter(|p| p.is_file() && *p != path) {
+            let sibs = path
+                .parent()
+                .into_iter()
+                .flat_map(|d| [Some(d), d.parent()])
+                .flatten()
+                .map(|d| d.join("types.py"))
+                .filter(|p| p.is_file() && *p != path);
+            for sib in sibs {
                 if !cache.contains_key(&sib)
                     && let Ok(m) = inspect_file(&sib)
                 {
@@ -161,32 +187,28 @@ impl Checker {
                     continue;
                 };
                 let local = sym.local_name().to_string();
-                if let PySymbol::Class(cls) = py_sym
-                    && let Some(h) = extract_fg_schema_hash(&cls.source)
-                {
-                    self.py_schema_hashes.insert(sym.name.clone(), (h, sym.span));
-                }
-                if let PySymbol::Class(cls) = py_sym
-                    && py_sym.is_record()
-                {
-                    if !self.tlane_types.contains(&cls.name) {
-                        self.err(
-                            sym.span,
-                            format!(
-                                "undeclared custom type '{}' — declare 'type {} {{ ... }}' in .tlane and run 'fg codegen'",
-                                cls.name, cls.name
-                            ),
-                        );
+                if let PySymbol::Class(cls) = py_sym {
+                    if let Some(h) = extract_fg_schema_hash(&cls.source) {
+                        self.py_schema_hashes.insert(sym.name.clone(), (h, sym.span));
                     }
-                    if self.strict {
-                        if cls.kind == crate::pyast::PyRecordKind::TypedDict && cls.is_total_false {
+                    if py_sym.is_record() {
+                        if !self.tlane_types.contains(&cls.name) {
                             self.err(
                                 sym.span,
-                                format!("TypedDict '{}' uses total=False; declare explicit required fields or 'T | None' instead", cls.name),
+                                format!(
+                                    "undeclared custom type '{}' — declare 'type {} {{ ... }}' in .tlane and run 'fg codegen'",
+                                    cls.name, cls.name
+                                ),
                             );
                         }
-                        for f in &cls.fields {
-                            if is_untyped_dict(&f.annotation) {
+                        if self.strict {
+                            if cls.kind == crate::pyast::PyRecordKind::TypedDict && cls.is_total_false {
+                                self.err(
+                                    sym.span,
+                                    format!("TypedDict '{}' uses total=False; declare explicit required fields or 'T | None' instead", cls.name),
+                                );
+                            }
+                            for f in cls.fields.iter().filter(|f| is_untyped_dict(&f.annotation)) {
                                 self.err(
                                     sym.span,
                                     format!(
@@ -197,7 +219,8 @@ impl Checker {
                             }
                         }
                     }
-                } else {
+                }
+                if !py_sym.is_record() {
                     if let Some(ty) = py_sym.return_type() {
                         if self.strict && is_untyped_dict(ty) {
                             self.err(
@@ -210,9 +233,7 @@ impl Checker {
                             for undecl in crate::types::undeclared_py_types(ty, &self.tlane_types) {
                                 self.err(
                                     sym.span,
-                                    format!(
-                                        "op '{local}' returns undeclared custom type '{undecl}' — declare 'type {undecl} {{ ... }}' in .tlane and run 'fg codegen'"
-                                    ),
+                                    format!("op '{local}' returns undeclared custom type '{undecl}' — declare 'type {undecl} {{ ... }}' in .tlane and run 'fg codegen'"),
                                 );
                             }
                         }
@@ -247,22 +268,23 @@ impl Checker {
                         }
                     }
                 }
-                let (key, reached) = crate::pyast::op_key_for_path(&path, &sym.name)
+                let (op_key, reached) = crate::pyast::op_key_for_path(&path, &sym.name)
                     .unwrap_or_else(|| (op_key(module, &sym.name).unwrap_or_default(), Vec::new()));
-                let info = OpInfo {
-                    local_name: local.clone(),
-                    py_name: sym.name.clone(),
-                    source: source.clone(),
-                    resolved_path: path.clone(),
-                    op_key: key,
-                    reached,
-                    symbol: py_sym.clone(),
-                };
-                self.report.ops.insert(local, info);
+                self.report.ops.insert(
+                    local.clone(),
+                    OpInfo {
+                        local_name: local,
+                        py_name: sym.name.clone(),
+                        source: source.clone(),
+                        resolved_path: path.clone(),
+                        op_key,
+                        reached,
+                        symbol: py_sym.clone(),
+                    },
+                );
             }
         }
     }
-
     fn collect_bindings(&mut self, items: &[Item]) {
         for item in items {
             match item {
@@ -277,6 +299,11 @@ impl Checker {
                         }
                         Expr::Sql { params, parts, .. } => {
                             self.report.views.extend(names.iter().cloned());
+                            if let Some(root) = self.sql_single_root(parts)
+                                && root != names[0]
+                            {
+                                self.root_of.insert(names[0].clone(), root);
+                            }
                             let recs = self.all_records();
                             if let Ok(cols) = crate::sql_types::infer_sql_schema(
                                 params,
@@ -293,12 +320,15 @@ impl Checker {
                         }
                         Expr::List(xs, _) => {
                             let mut s = TableSchema::default();
-                            for row in xs {
-                                if let Expr::Record(pairs, _) = row {
-                                    for (k, v) in pairs {
-                                        s.columns.entry(k.clone()).or_insert_with(|| infer_lit_ty(v).into());
-                                    }
-                                }
+                            for (k, v) in xs
+                                .iter()
+                                .filter_map(|r| match r {
+                                    Expr::Record(ps, _) => Some(ps),
+                                    _ => None,
+                                })
+                                .flatten()
+                            {
+                                s.columns.entry(k.clone()).or_insert_with(|| infer_lit_ty(v).into());
                             }
                             if !s.columns.is_empty() {
                                 self.report.tables.insert(names[0].clone(), s);
@@ -324,17 +354,19 @@ impl Checker {
                         }
                         Expr::Ident(src, _) => {
                             let dst = &names[0];
+                            let root = self.resolve_root(src).to_string();
+                            if root != *dst {
+                                self.root_of.insert(dst.clone(), root);
+                            }
                             if let Some(ts) = self.report.tables.get(src).cloned() {
                                 self.report.tables.insert(dst.clone(), ts);
                             }
-                            if self.report.views.contains(src) {
-                                self.report.views.insert(dst.clone());
-                            }
-                            if self.report.splits.contains(src) {
-                                self.report.splits.insert(dst.clone());
-                            }
-                            if self.report.actors.contains(src) {
-                                self.report.actors.insert(dst.clone());
+                            for set in
+                                [&mut self.report.views, &mut self.report.splits, &mut self.report.actors]
+                            {
+                                if set.contains(src) {
+                                    set.insert(dst.clone());
+                                }
                             }
                             if self.report.values.contains(src) || !self.report.tables.contains_key(src) {
                                 self.report.values.insert(dst.clone());
@@ -347,7 +379,6 @@ impl Checker {
             }
         }
     }
-
     fn register_op_decl(&mut self, name: &str, value: &Expr, span: Span, is_actor: bool) {
         let kw = if is_actor { "actor" } else { "op" };
         if is_actor {
@@ -359,7 +390,7 @@ impl Checker {
         let Some(mut info) = self.report.ops.get(cname).cloned() else {
             return self.err(span, format!("unknown {kw} callee '{cname}' in `{kw} {name}`"));
         };
-        if matches!(info.symbol, crate::pyast::PySymbol::Func(_)) {
+        if matches!(info.symbol, PySymbol::Func(_)) {
             self.err(
                 span,
                 format!(
@@ -375,7 +406,29 @@ impl Checker {
         info.local_name = name.into();
         self.report.ops.insert(name.into(), info);
     }
-
+    fn add_table_src(
+        &self,
+        name: &str,
+        span: Span,
+        s: &mut TableSchema,
+        src_roots: &mut BTreeSet<String>,
+        src_schemas: &mut Vec<(String, Span, BTreeMap<String, String>)>,
+    ) {
+        src_roots.insert(self.resolve_root(name).to_string());
+        if let Some(up) = self.report.tables.get(name)
+            && !up.is_open
+        {
+            src_schemas.push((name.to_string(), span, up.columns.clone()));
+        }
+        s.writers.push(name.into());
+        match self.report.tables.get(name) {
+            Some(up) => {
+                s.columns.extend(up.columns.clone());
+                s.is_open |= up.is_open;
+            }
+            None => s.is_open = true,
+        }
+    }
     fn check_table(&mut self, table: &str, tb: &TableBlock) -> TableSchema {
         let mut s = TableSchema { is_editable_root: tb.sources.is_empty(), ..Default::default() };
         s.columns
@@ -393,39 +446,29 @@ impl Checker {
             }
             s.columns.insert(f.name.clone(), ty);
         }
-        let mut src_schemas: Vec<(String, Span, BTreeMap<String, String>)> = Vec::new();
+        let (mut src_schemas, mut src_roots) = (Vec::new(), BTreeSet::new());
         for src in &tb.sources {
             match &src.expr {
                 Expr::List(..) => _ = s.columns.insert("value".into(), "any".into()),
                 Expr::Ident(n, _) => {
-                    if let Some(up) = self.report.tables.get(n)
-                        && !up.is_open
-                    {
-                        src_schemas.push((n.clone(), src.span, up.columns.clone()));
-                    }
-                    self.inherit_writer(n, &mut s);
+                    self.add_table_src(n, src.span, &mut s, &mut src_roots, &mut src_schemas)
                 }
-                Expr::VersionAt { base, .. } => {
-                    if let Expr::Ident(n, _) = base.as_ref() {
-                        if let Some(up) = self.report.tables.get(n)
-                            && !up.is_open
-                        {
-                            src_schemas.push((n.clone(), src.span, up.columns.clone()));
-                        }
-                        self.inherit_writer(n, &mut s);
-                    } else {
-                        s.is_open = true;
+                Expr::VersionAt { base, .. } => match base.as_ref() {
+                    Expr::Ident(n, _) => {
+                        self.add_table_src(n, src.span, &mut s, &mut src_roots, &mut src_schemas)
                     }
-                }
+                    _ => s.is_open = true,
+                },
                 Expr::Index { base, index, span } => {
                     if let Expr::Ident(b, _) = base.as_ref() {
-                        s.writers.push(b.clone());
+                        (src_roots.insert(self.resolve_root(b).to_string()), s.writers.push(b.clone()));
                     }
                     match index.as_ref() {
                         Expr::Ident(ty, _) if self.report.records.contains_key(ty) => {
-                            let fs = &self.report.records[ty];
-                            let cols: BTreeMap<String, String> =
-                                fs.iter().map(|f| (f.name.clone(), f.annotation.clone())).collect();
+                            let cols: BTreeMap<_, _> = self.report.records[ty]
+                                .iter()
+                                .map(|f| (f.name.clone(), f.annotation.clone()))
+                                .collect();
                             src_schemas.push((ty.clone(), src.span, cols.clone()));
                             s.columns.extend(cols);
                         }
@@ -460,7 +503,7 @@ impl Checker {
                     self.check_stream_args(&op, args, None, *span);
                     match op.symbol.return_type().and_then(|r| self.record_fields(r)) {
                         Some(fs) => {
-                            let cols: BTreeMap<String, String> =
+                            let cols: BTreeMap<_, _> =
                                 fs.into_iter().map(|f| (f.name, f.annotation)).collect();
                             src_schemas.push((op.local_name.clone(), src.span, cols.clone()));
                             s.columns.extend(cols);
@@ -469,6 +512,9 @@ impl Checker {
                     }
                 }
                 Expr::Sql { params, parts, .. } => {
+                    if let Some(r) = self.sql_single_root(parts) {
+                        src_roots.insert(r);
+                    }
                     let recs = self.all_records();
                     match crate::sql_types::infer_sql_schema(
                         params,
@@ -486,31 +532,17 @@ impl Checker {
                     }
                 }
                 Expr::Field { .. } => {
-                    if let Some(p) = crate::plan::expr_path(&src.expr) {
-                        let leaf = p.rsplit('.').next().unwrap_or(&p);
+                    let hit = crate::plan::expr_path(&src.expr).and_then(|p| {
+                        let leaf = p.rsplit('.').next().unwrap_or(&p).to_string();
                         if self.report.tables.contains_key(&p) {
-                            if !self.report.tables[&p].is_open {
-                                src_schemas.push((
-                                    p.clone(),
-                                    src.span,
-                                    self.report.tables[&p].columns.clone(),
-                                ));
-                            }
-                            self.inherit_writer(&p, &mut s);
-                        } else if self.report.tables.contains_key(leaf) {
-                            if !self.report.tables[leaf].is_open {
-                                src_schemas.push((
-                                    leaf.into(),
-                                    src.span,
-                                    self.report.tables[leaf].columns.clone(),
-                                ));
-                            }
-                            self.inherit_writer(leaf, &mut s);
+                            Some(p)
                         } else {
-                            s.is_open = true;
+                            self.report.tables.contains_key(&leaf).then_some(leaf)
                         }
-                    } else {
-                        s.is_open = true;
+                    });
+                    match hit {
+                        Some(n) => self.add_table_src(&n, src.span, &mut s, &mut src_roots, &mut src_schemas),
+                        None => s.is_open = true,
                     }
                 }
                 _ => s.is_open = true,
@@ -526,19 +558,15 @@ impl Checker {
                 }
             }
         }
+        if tb.sources.len() == 1
+            && src_roots.len() == 1
+            && let Some(root) = src_roots.into_iter().next()
+            && root != table
+        {
+            self.root_of.insert(table.to_string(), root);
+        }
         tb.columns.iter().for_each(|c| self.check_col(table, c, &mut s));
         s
-    }
-
-    fn inherit_writer(&self, name: &str, s: &mut TableSchema) {
-        s.writers.push(name.into());
-        match self.report.tables.get(name) {
-            Some(up) => {
-                s.columns.extend(up.columns.clone());
-                s.is_open |= up.is_open;
-            }
-            None => s.is_open = true,
-        }
     }
 
     fn check_multi_writer_alignment(
@@ -549,46 +577,40 @@ impl Checker {
     ) {
         let is_sys = |c: &str| c.starts_with('_') || c == "id";
         if !tb.fields.is_empty() {
-            let expected: Vec<PyField> = tb
+            let expected: Vec<_> = tb
                 .fields
                 .iter()
                 .filter(|f| !is_sys(&f.name))
                 .map(|f| PyField { name: f.name.clone(), annotation: fmt_type(&f.ty) })
                 .collect();
             for (src_name, src_span, cols) in src_schemas {
-                let actual: Vec<PyField> = cols
+                let actual: Vec<_> = cols
                     .iter()
                     .filter(|(k, _)| !is_sys(k))
                     .map(|(k, v)| PyField { name: k.clone(), annotation: v.clone() })
                     .collect();
                 if let Err(errs) = crate::types::check_structural_compat(&actual, &expected) {
-                    for e in errs {
-                        self.err(
-                            *src_span,
-                            format!("multi-writer table '{table}': source '{src_name}': {e}"),
-                        );
-                    }
+                    errs.into_iter().for_each(|e| {
+                        self.err(*src_span, format!("multi-writer table '{table}': source '{src_name}': {e}"))
+                    });
                 }
             }
             return;
         }
-        if src_schemas.len() < 2 {
-            return;
-        }
-        let (ref_name, _, ref_cols) = &src_schemas[0];
+        let Some((ref_name, _, ref_cols)) = (src_schemas.len() >= 2).then(|| &src_schemas[0]) else { return };
         let ref_set: BTreeSet<&str> = ref_cols.keys().map(String::as_str).filter(|c| !is_sys(c)).collect();
         for (src_name, src_span, cols) in &src_schemas[1..] {
             let cur_set: BTreeSet<&str> = cols.keys().map(String::as_str).filter(|c| !is_sys(c)).collect();
-            let missing: Vec<&str> = ref_set.difference(&cur_set).copied().collect();
-            let extra: Vec<&str> = cur_set.difference(&ref_set).copied().collect();
+            let missing: Vec<_> = ref_set.difference(&cur_set).copied().collect();
+            let extra: Vec<_> = cur_set.difference(&ref_set).copied().collect();
             if !missing.is_empty() || !extra.is_empty() {
-                let mut parts = Vec::new();
-                if !missing.is_empty() {
-                    parts.push(format!("missing: {}", missing.join(", ")));
-                }
-                if !extra.is_empty() {
-                    parts.push(format!("extra: {}", extra.join(", ")));
-                }
+                let parts: Vec<_> = [
+                    (!missing.is_empty()).then(|| format!("missing: {}", missing.join(", "))),
+                    (!extra.is_empty()).then(|| format!("extra: {}", extra.join(", "))),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
                 self.err(
                     *src_span,
                     format!(
@@ -612,7 +634,6 @@ impl Checker {
             }
         }
     }
-
     fn check_col(&mut self, table: &str, col: &ColDef, s: &mut TableSchema) {
         let op = match &col.value {
             Expr::Call { callee, args, span } => {
@@ -632,8 +653,7 @@ impl Checker {
         };
         match &col.pat {
             Pattern::Ident(n, _) => {
-                let raw = op.as_ref().and_then(|o| o.symbol.return_type()).unwrap_or("any");
-                let ty = unwrap_batch_ret(raw);
+                let ty = unwrap_batch_ret(op.as_ref().and_then(|o| o.symbol.return_type()).unwrap_or("any"));
                 s.columns.insert(n.clone(), ty.into());
                 if let Some(ref o) = op {
                     s.col_ops.insert(n.clone(), format!("{} {}(...)", tier_str(col.tier), o.local_name));
@@ -663,7 +683,6 @@ impl Checker {
             }
         }
     }
-
     fn check_unpack_ret(&mut self, ret: &str, names: &[&str], span: Span) {
         if matches!(ret, "int" | "str" | "float" | "bool" | "bytes" | "None") {
             self.err(span, format!("cannot unpack scalar return '{ret}' into {} columns", names.len()));
@@ -672,7 +691,7 @@ impl Checker {
                 self.err(span, format!("unpacked field '{n}' not found on record '{ret}'"));
             }
         } else if let Some(inner) = ret.strip_prefix("tuple[").and_then(|x| x.strip_suffix(']')) {
-            let elems: Vec<&str> = inner.split(',').map(str::trim).collect();
+            let elems: Vec<_> = inner.split(',').map(str::trim).collect();
             if !elems.contains(&"...") && elems.len() != names.len() {
                 self.err(
                     span,
@@ -681,7 +700,6 @@ impl Checker {
             }
         }
     }
-
     fn check_stream_args(
         &mut self,
         op: &OpInfo,
@@ -692,16 +710,16 @@ impl Checker {
         self.called_ops.push((op.clone(), args.to_vec(), call_span));
         self.check_no_op_args(args, &op.local_name, false);
         let params = op.symbol.params();
-        let mut roots: Vec<String> = Vec::new();
+        let mut roots = Vec::new();
         for (i, a) in args.iter().enumerate() {
             let p =
                 a.name.as_deref().map_or_else(|| params.get(i), |kw| params.iter().find(|p| p.name == kw));
-            let needs_stream = p.and_then(|p| p.annotation.as_deref()).is_some_and(is_stream_ann);
-            if needs_stream && !matches!(a.value, Expr::Stream { .. }) {
-                let pname = &p.unwrap().name;
+            if p.and_then(|p| p.annotation.as_deref()).is_some_and(is_stream_ann)
+                && !matches!(a.value, Expr::Stream { .. })
+            {
                 self.err(
                     a.span,
-                    format!("parameter '{pname}' of '{}' requires `stream(...)`", op.local_name),
+                    format!("parameter '{}' of '{}' requires `stream(...)`", p.unwrap().name, op.local_name),
                 );
             } else if let Expr::Ident(tbl, sp) = &a.value
                 && (cur.is_some_and(|(n, _)| n == tbl) || self.report.tables.contains_key(tbl))
@@ -717,27 +735,21 @@ impl Checker {
                 && let Expr::Ident(tbl, _) = base.as_ref()
                 && (cur.is_some_and(|(n, _)| n == tbl) || self.report.tables.contains_key(tbl))
             {
-                roots.push(tbl.clone());
+                roots.push(self.resolve_root(tbl).to_string());
             }
         }
         if !roots.is_empty() && !args.iter().any(|a| matches!(a.value, Expr::Stream { .. })) {
-            let keys: Vec<fg_model::ids::Key> = roots
-                .iter()
-                .map(|r| fg_model::ids::Key::derive(fg_model::ids::Domain::Group, &[r.as_bytes()]))
-                .collect();
+            let keys: Vec<_> =
+                roots.iter().map(|r| Key::derive(fg_model::ids::Domain::Group, &[r.as_bytes()])).collect();
             if let Err(msg) = fg_logic::value_edge::check_single_root(&keys) {
                 self.err(call_span, format!("op '{}': {msg}", op.local_name));
             }
         }
         crate::types::check_call_structural(&self.report, &self.mod_records, cur, op, args, &mut self.diags);
     }
-
     fn check_no_op_args(&mut self, args: &[Arg], target: &str, in_init: bool) {
-        for a in args {
-            self.check_expr_no_op(&a.value, target, in_init);
-        }
+        args.iter().for_each(|a| self.check_expr_no_op(&a.value, target, in_init));
     }
-
     fn check_expr_no_op(&mut self, e: &Expr, target: &str, in_init: bool) {
         match e {
             Expr::Ident(id, sp)
@@ -764,21 +776,21 @@ impl Checker {
                     let inline_op = self.report.ops[cname].clone();
                     if inline_op.symbol.is_generator() || self.report.actors.contains(cname) {
                         self.err(
-                                *span,
-                                format!("generator/actor op '{cname}' cannot be called inline inside arguments of '{target}'"),
-                            );
+                            *span,
+                            format!("generator/actor op '{cname}' cannot be called inline inside arguments of '{target}'"),
+                        );
                     } else {
                         self.called_ops.push((inline_op, args.clone(), *span));
                         self.check_no_op_args(args, cname, in_init);
                     }
                 }
-                other => {
-                    let label = other.unwrap_or("<expr>");
-                    self.err(
-                            *span,
-                            format!("call '{label}(...)' inside arguments of '{target}' cannot be lowered (unknown op)"),
-                        );
-                }
+                other => self.err(
+                    *span,
+                    format!(
+                        "call '{}(...)' inside arguments of '{target}' cannot be lowered (unknown op)",
+                        other.unwrap_or("<expr>")
+                    ),
+                ),
             },
             Expr::List(xs, _) | Expr::Tuple(xs, _) => {
                 xs.iter().for_each(|x| self.check_expr_no_op(x, target, in_init))
@@ -787,11 +799,10 @@ impl Checker {
             _ => {}
         }
     }
-
     fn propagate_sql_col_ops(
         &self,
         params: &[Arg],
-        parts: &[crate::ast::SqlPart],
+        parts: &[SqlPart],
         recs: &BTreeMap<String, Vec<PyField>>,
         dst: &mut TableSchema,
     ) {
@@ -801,8 +812,7 @@ impl Checker {
             return;
         };
         for (src_tbl, src_col, dst_col) in lineage {
-            let upstream = self.report.tables.get(&src_tbl).and_then(|t| t.col_ops.get(&src_col));
-            let label = match upstream {
+            let label = match self.report.tables.get(&src_tbl).and_then(|t| t.col_ops.get(&src_col)) {
                 Some(op) if !op.starts_with("<- ") => format!("<- {src_tbl}.{src_col} ({op})"),
                 Some(op) => op.clone(),
                 None => format!("<- {src_tbl}.{src_col}"),
@@ -810,27 +820,21 @@ impl Checker {
             dst.col_ops.entry(dst_col).or_insert(label);
         }
     }
-
     fn all_records(&self) -> BTreeMap<String, Vec<PyField>> {
         let mut all = self.mod_records.clone();
         all.extend(self.report.records.clone());
         all
     }
-
     fn record_fields(&self, ret: &str) -> Option<Vec<PyField>> {
         self.report.records.get(ret.trim()).cloned().or_else(|| {
             let inner = ret.split_once('[')?.1.rsplit_once(']')?.0;
             self.report.records.get(inner.split(',').next()?.trim()).cloned()
         })
     }
-
     fn check_stale_generated_types(&mut self, items: &[Item]) {
         let manifest = crate::manifest::FgManifest::load(&self.base_dir);
         let root = manifest.root.as_deref().unwrap_or(&self.base_dir);
-        for cg in &manifest.codegen {
-            if cg.out.is_empty() {
-                continue;
-            }
+        for cg in manifest.codegen.iter().filter(|c| !c.out.is_empty()) {
             let out_file =
                 if Path::new(&cg.out).is_absolute() { PathBuf::from(&cg.out) } else { root.join(&cg.out) };
             if out_file.is_file()
@@ -841,29 +845,23 @@ impl Checker {
         }
         for item in items {
             if let Item::Type(td) = item
-                && let crate::ast::TypeBody::Record(fields) = &td.body
+                && let TypeBody::Record(fields) = &td.body
                 && let Some((actual, span)) = self.py_schema_hashes.get(&td.name).cloned()
+                && actual != crate::codegen::schema_hash(fields)
             {
-                let expected = crate::codegen::schema_hash(fields);
-                if actual != expected {
-                    let report_span = if span.line > 0 { span } else { td.span };
-                    self.err(
-                        report_span,
-                        format!("stale generated type '{}' — run 'fg codegen' to refresh", td.name),
-                    );
-                }
+                self.err(
+                    if span.line > 0 { span } else { td.span },
+                    format!("stale generated type '{}' — run 'fg codegen' to refresh", td.name),
+                );
             }
         }
     }
-
     fn check_op_hygiene_warnings(&mut self, items: &[Item]) {
-        let mut warned_cache: BTreeSet<String> = BTreeSet::new();
-        let mut warned_sys_path: BTreeSet<String> = BTreeSet::new();
+        let (mut warned_cache, mut warned_sys_path) = (BTreeSet::new(), BTreeSet::new());
+        let mut warns = Vec::new();
         for (op, _args, call_span) in &self.called_ops {
-            let module = self.py_modules.get(&op.source);
-            let sources = collect_op_and_helper_sources(op, module);
             let (mut uses_cache, mut mutates_sys) = (false, false);
-            for src in sources {
+            for src in collect_op_and_helper_sources(op, self.py_modules.get(&op.source)) {
                 let clean = strip_py_comments_and_strings(src);
                 uses_cache |= has_cache_decorator(&clean);
                 mutates_sys |= has_sys_path_mutation(&clean);
@@ -872,107 +870,86 @@ impl Checker {
                 }
             }
             if uses_cache && warned_cache.insert(op.local_name.clone()) {
-                self.report.warnings.push(Diag {
-                    span: *call_span,
-                    message: format!(
+                warns.push((
+                    *call_span,
+                    format!(
                         "op '{}' uses @cache/@lru_cache — use a stateful op class (__init__ + __call__) so Fieldgraph manages lifecycle and VRAM",
                         op.local_name
                     ),
-                });
+                ));
             }
             if mutates_sys && warned_sys_path.insert(op.local_name.clone()) {
-                self.report.warnings.push(Diag {
-                    span: *call_span,
-                    message: format!(
+                warns.push((
+                    *call_span,
+                    format!(
                         "op '{}' mutates sys.path/sys.modules at runtime — declare dependencies in the file's PEP 723 '# /// script' header instead",
                         op.local_name
                     ),
-                });
+                ));
             }
         }
-        let mut warned_records: BTreeSet<String> = BTreeSet::new();
+        let mut warned_records = BTreeSet::new();
         for item in items {
             let Item::PyImport { source, items: syms, span } = item else { continue };
             let Some(module) = self.py_modules.get(source) else { continue };
-            for sym in syms {
-                if let Some(py_sym @ PySymbol::Class(cls)) = module.symbols.get(&sym.name)
-                    && py_sym.is_record()
-                    && has_status_and_error(&cls.fields)
-                    && warned_records.insert(cls.name.clone())
-                {
-                    self.report.warnings.push(Diag {
-                        span: sym.span,
-                        message: format!(
-                            "record '{}' embeds status/error fields — filter invalid rows in SQL and let real errors raise into fg.errors",
-                            cls.name
-                        ),
-                    });
-                }
-            }
-            for py_sym in module.symbols.values() {
+            let all_syms = syms
+                .iter()
+                .filter_map(|s| Some((module.symbols.get(&s.name)?, s.span)))
+                .chain(module.symbols.values().map(|s| (s, *span)));
+            for (py_sym, sp) in all_syms {
                 if let PySymbol::Class(cls) = py_sym
                     && py_sym.is_record()
                     && has_status_and_error(&cls.fields)
                     && warned_records.insert(cls.name.clone())
                 {
-                    self.report.warnings.push(Diag {
-                        span: *span,
-                        message: format!(
+                    warns.push((
+                        sp,
+                        format!(
                             "record '{}' embeds status/error fields — filter invalid rows in SQL and let real errors raise into fg.errors",
                             cls.name
                         ),
-                    });
+                    ));
                 }
             }
         }
+        warns.into_iter().for_each(|(sp, msg)| self.warn(sp, msg));
     }
-
     fn check_unused_data_lint(&mut self, resolved: &Resolved) {
-        let mut warned_unused: BTreeSet<(String, String)> = BTreeSet::new();
-        let calls = std::mem::take(&mut self.called_ops);
-        for (op, _args, call_span) in calls {
+        let mut warned_unused = BTreeSet::new();
+        for (op, _args, call_span) in std::mem::take(&mut self.called_ops) {
             let Some(func) = op.symbol.as_callable() else { continue };
             let clean_body = strip_py_comments_and_strings(&py_func_body(&func.source));
-            if clean_body.trim() != "..." {
-                for p in &func.params {
-                    let pname = p.name.trim_start_matches('*');
-                    if pname.is_empty() || pname == "self" || pname == "cls" || pname.starts_with('_') {
-                        continue;
-                    }
-                    if !ident_used_in_py(&clean_body, pname)
-                        && warned_unused.insert((op.local_name.clone(), pname.to_string()))
-                    {
-                        self.report.warnings.push(Diag {
-                            span: call_span,
-                            message: format!(
-                                "unused parameter '{pname}' in op '{}' — prefix with '_' if intentional",
-                                op.local_name
-                            ),
-                        });
-                    }
+            let false = clean_body.trim() == "..." else { continue };
+            for pname in func.params.iter().map(|p| p.name.trim_start_matches('*')) {
+                if !pname.is_empty()
+                    && !matches!(pname, "self" | "cls")
+                    && !pname.starts_with('_')
+                    && !ident_used_in_py(&clean_body, pname)
+                    && warned_unused.insert((op.local_name.clone(), pname.to_string()))
+                {
+                    self.warn(
+                        call_span,
+                        format!(
+                            "unused parameter '{pname}' in op '{}' — prefix with '_' if intentional",
+                            op.local_name
+                        ),
+                    );
                 }
             }
         }
         check_unused_tlane_bindings(resolved, &mut self.report.warnings);
     }
-
     fn check_disjoint_struct_readers(&mut self, items: &[Item]) {
-        // (table, col) -> (consumer_name -> accessed fields)
-        let mut reads: BTreeMap<(String, String), BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
-        let mut col_spans: BTreeMap<(String, String), Span> = BTreeMap::new();
+        let (mut reads, mut col_spans) = (FieldReads::new(), BTreeMap::new());
         collect_struct_field_reads(items, &self.report.tables, &mut reads, &mut col_spans);
-
         for ((tbl, col), consumers) in reads {
             let Some(ty_raw) = self.report.tables.get(&tbl).and_then(|t| t.columns.get(&col)) else {
                 continue;
             };
             let ty_name = ty_raw.trim().trim_end_matches('?').trim_end_matches("| None").trim();
-            let Some(fields) = self.report.records.get(ty_name) else { continue };
-            if fields.len() < 2 {
-                continue;
-            }
+            let Some(fields) = self.report.records.get(ty_name).filter(|fs| fs.len() >= 2) else { continue };
             let valid: BTreeSet<&str> = fields.iter().map(|f| f.name.as_str()).collect();
-            let filtered: Vec<(&String, BTreeSet<&str>)> = consumers
+            let filtered: Vec<_> = consumers
                 .iter()
                 .map(|(c, fs)| {
                     (c, fs.iter().map(String::as_str).filter(|f| valid.contains(f)).collect::<BTreeSet<_>>())
@@ -982,19 +959,16 @@ impl Checker {
             'pair: for i in 0..filtered.len() {
                 for j in (i + 1)..filtered.len() {
                     if filtered[i].1.is_disjoint(&filtered[j].1) {
-                        let f1: Vec<&str> = filtered[i].1.iter().copied().collect();
-                        let f2: Vec<&str> = filtered[j].1.iter().copied().collect();
+                        let join = |s: &BTreeSet<&str>| s.iter().copied().collect::<Vec<_>>().join(", ");
                         let span = col_spans.get(&(tbl.clone(), col.clone())).copied().unwrap_or_default();
-                        self.report.warnings.push(Diag {
-                            span,
-                            message: format!(
-                                "column '{tbl}.{col}' (type '{ty_name}') has disjoint field readers ('{}' reads {{{}}} vs '{}' reads {{{}}}) — split into sibling table columns so each consumer only hashes and reads what it needs",
-                                filtered[i].0,
-                                f1.join(", "),
-                                filtered[j].0,
-                                f2.join(", "),
-                            ),
-                        });
+                        let message = format!(
+                            "column '{tbl}.{col}' (type '{ty_name}') has disjoint field readers ('{}' reads {{{}}} vs '{}' reads {{{}}}) — split into sibling table columns so each consumer only hashes and reads what it needs",
+                            filtered[i].0,
+                            join(&filtered[i].1),
+                            filtered[j].0,
+                            join(&filtered[j].1),
+                        );
+                        self.report.warnings.push(Diag { span, message });
                         break 'pair;
                     }
                 }
@@ -1002,176 +976,133 @@ impl Checker {
         }
     }
 }
-
 fn collect_struct_field_reads(
     items: &[Item],
     tables: &BTreeMap<String, TableSchema>,
-    reads: &mut BTreeMap<(String, String), BTreeMap<String, BTreeSet<String>>>,
+    reads: &mut FieldReads,
     col_spans: &mut BTreeMap<(String, String), Span>,
 ) {
     for item in items {
         let Item::Let { pat, value, .. } = item else { continue };
-        let names = pat.bound_names();
-        let owner = names.first().copied().unwrap_or("_");
+        let owner = pat.bound_names().first().copied().unwrap_or("_");
         match value {
             Expr::TableBlock(tb, _) => {
                 let single_from = match tb.sources.as_slice() {
-                    [crate::ast::FromSource { expr: Expr::Ident(t, _), .. }] => Some(t.as_str()),
+                    [FromSource { expr: Expr::Ident(t, _), .. }] => Some(t.as_str()),
                     _ => None,
                 };
-                for f in &tb.fields {
-                    col_spans.entry((owner.to_string(), f.name.clone())).or_insert(f.span);
-                }
+                tb.fields
+                    .iter()
+                    .for_each(|f| _ = col_spans.entry((owner.into(), f.name.clone())).or_insert(f.span));
                 for c in &tb.columns {
                     let cname = c.pat.bound_names().first().copied().unwrap_or("_");
-                    col_spans.entry((owner.to_string(), cname.to_string())).or_insert(c.span);
-                    let consumer = format!("{owner}.{cname}");
-                    collect_expr_field_reads(&c.value, single_from, owner, tables, &consumer, reads);
+                    col_spans.entry((owner.into(), cname.into())).or_insert(c.span);
+                    collect_expr_field_reads(
+                        &c.value,
+                        single_from,
+                        owner,
+                        tables,
+                        &format!("{owner}.{cname}"),
+                        reads,
+                    );
                 }
             }
-            Expr::Sql { parts, .. } => {
-                collect_sql_field_reads(parts, owner, tables, reads);
-            }
+            Expr::Sql { parts, .. } => collect_sql_field_reads(parts, owner, tables, reads),
             Expr::Loop { body, .. } => collect_struct_field_reads(body, tables, reads, col_spans),
             other => collect_expr_field_reads(other, None, owner, tables, owner, reads),
         }
     }
 }
-
 fn collect_expr_field_reads(
     expr: &Expr,
     single_from: Option<&str>,
     self_tbl: &str,
     tables: &BTreeMap<String, TableSchema>,
     consumer: &str,
-    reads: &mut BTreeMap<(String, String), BTreeMap<String, BTreeSet<String>>>,
+    reads: &mut FieldReads,
 ) {
     match expr {
         Expr::Field { base: inner, field, .. } => {
-            if let Expr::Field { base, field: col, .. } = inner.as_ref()
-                && let Expr::Ident(tbl, _) = base.as_ref()
-                && tables.contains_key(tbl)
-            {
-                reads
-                    .entry((tbl.clone(), col.clone()))
-                    .or_default()
-                    .entry(consumer.to_string())
-                    .or_default()
-                    .insert(field.clone());
-                return;
-            }
-            if let Expr::Ident(col, _) = inner.as_ref() {
-                let target_tbl = if tables.get(self_tbl).is_some_and(|t| t.columns.contains_key(col)) {
-                    Some(self_tbl)
-                } else {
-                    single_from.filter(|t| tables.get(*t).is_some_and(|s| s.columns.contains_key(col)))
-                };
-                if let Some(tbl) = target_tbl {
-                    reads
-                        .entry((tbl.to_string(), col.clone()))
-                        .or_default()
-                        .entry(consumer.to_string())
-                        .or_default()
-                        .insert(field.clone());
-                    return;
+            let target = match inner.as_ref() {
+                Expr::Field { base, field: col, .. } => match base.as_ref() {
+                    Expr::Ident(tbl, _) if tables.contains_key(tbl) => Some((tbl.clone(), col.clone())),
+                    _ => None,
+                },
+                Expr::Ident(col, _) => {
+                    let tbl = if tables.get(self_tbl).is_some_and(|t| t.columns.contains_key(col)) {
+                        Some(self_tbl)
+                    } else {
+                        single_from.filter(|t| tables.get(*t).is_some_and(|s| s.columns.contains_key(col)))
+                    };
+                    tbl.map(|t| (t.to_string(), col.clone()))
                 }
+                _ => None,
+            };
+            if let Some(key) = target {
+                reads.entry(key).or_default().entry(consumer.to_string()).or_default().insert(field.clone());
+                return;
             }
             collect_expr_field_reads(inner, single_from, self_tbl, tables, consumer, reads);
         }
         Expr::Call { callee, args, .. } => {
             collect_expr_field_reads(callee, single_from, self_tbl, tables, consumer, reads);
-            for a in args {
-                collect_expr_field_reads(&a.value, single_from, self_tbl, tables, consumer, reads);
-            }
-        }
-        Expr::List(xs, _) | Expr::Tuple(xs, _) => {
-            xs.iter()
-                .for_each(|x| collect_expr_field_reads(x, single_from, self_tbl, tables, consumer, reads));
-        }
-        Expr::Record(xs, _) => {
-            xs.iter().for_each(|(_, v)| {
-                collect_expr_field_reads(v, single_from, self_tbl, tables, consumer, reads)
+            args.iter().for_each(|a| {
+                collect_expr_field_reads(&a.value, single_from, self_tbl, tables, consumer, reads)
             });
         }
-        Expr::BinOp { lhs: a, rhs: b, .. } => {
-            collect_expr_field_reads(a, single_from, self_tbl, tables, consumer, reads);
-            collect_expr_field_reads(b, single_from, self_tbl, tables, consumer, reads);
-        }
-        Expr::Index { base: a, index: b, .. } => {
+        Expr::List(xs, _) | Expr::Tuple(xs, _) => xs
+            .iter()
+            .for_each(|x| collect_expr_field_reads(x, single_from, self_tbl, tables, consumer, reads)),
+        Expr::Record(xs, _) => xs
+            .iter()
+            .for_each(|(_, v)| collect_expr_field_reads(v, single_from, self_tbl, tables, consumer, reads)),
+        Expr::BinOp { lhs: a, rhs: b, .. } | Expr::Index { base: a, index: b, .. } => {
             collect_expr_field_reads(a, single_from, self_tbl, tables, consumer, reads);
             collect_expr_field_reads(b, single_from, self_tbl, tables, consumer, reads);
         }
         _ => {}
     }
 }
-
+const SQL_ALIAS_KWS: &str =
+    "ON WHERE JOIN LEFT RIGHT INNER OUTER CROSS GROUP ORDER LIMIT HAVING UNION SELECT FROM";
 fn collect_sql_field_reads(
-    parts: &[crate::ast::SqlPart],
+    parts: &[SqlPart],
     consumer: &str,
     tables: &BTreeMap<String, TableSchema>,
-    reads: &mut BTreeMap<(String, String), BTreeMap<String, BTreeSet<String>>>,
+    reads: &mut FieldReads,
 ) {
-    let mut aliases: BTreeMap<String, String> = BTreeMap::new();
-    let mut full_sql = String::new();
+    let (mut aliases, mut full_sql) = (BTreeMap::new(), String::new());
     for (idx, part) in parts.iter().enumerate() {
         match part {
-            crate::ast::SqlPart::Text(s) => full_sql.push_str(s),
-            crate::ast::SqlPart::Interp(expr) => {
-                if let Expr::Ident(tbl, _) = expr
-                    && tables.contains_key(tbl)
-                {
-                    // Check next literal for optional `[AS] <alias>`
-                    if let Some(crate::ast::SqlPart::Text(next)) = parts.get(idx + 1) {
-                        let mut toks = next.split_whitespace();
-                        if let Some(first) = toks.next() {
-                            let cand =
-                                if first.eq_ignore_ascii_case("AS") { toks.next() } else { Some(first) };
-                            if let Some(a) = cand {
-                                let a = a.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-                                let kw = matches!(
-                                    a.to_ascii_uppercase().as_str(),
-                                    "" | "ON"
-                                        | "WHERE"
-                                        | "JOIN"
-                                        | "LEFT"
-                                        | "RIGHT"
-                                        | "INNER"
-                                        | "OUTER"
-                                        | "CROSS"
-                                        | "GROUP"
-                                        | "ORDER"
-                                        | "LIMIT"
-                                        | "HAVING"
-                                        | "UNION"
-                                        | "SELECT"
-                                        | "FROM"
-                                );
-                                if !kw {
-                                    aliases.insert(a.to_string(), tbl.clone());
-                                }
-                            }
-                        }
+            SqlPart::Text(s) => full_sql.push_str(s),
+            SqlPart::Interp(Expr::Ident(tbl, _)) if tables.contains_key(tbl) => {
+                if let Some(SqlPart::Text(next)) = parts.get(idx + 1) {
+                    let mut toks = next.split_whitespace();
+                    let cand = toks
+                        .next()
+                        .and_then(|f| if f.eq_ignore_ascii_case("AS") { toks.next() } else { Some(f) });
+                    if let Some(a) =
+                        cand.map(|c| c.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_'))
+                        && !a.is_empty()
+                        && !SQL_ALIAS_KWS.split(' ').any(|k| k.eq_ignore_ascii_case(a))
+                    {
+                        aliases.insert(a.to_string(), tbl.clone());
                     }
-                    aliases.entry(tbl.clone()).or_insert_with(|| tbl.clone());
-                    full_sql.push_str(tbl);
                 }
+                (aliases.entry(tbl.clone()).or_insert_with(|| tbl.clone()), full_sql.push_str(tbl));
             }
+            SqlPart::Interp(_) => {}
         }
     }
     if aliases.is_empty() {
         return;
     }
     // Scan for `<alias>.<col>.<field>` tokens outside single-quoted SQL strings.
-    let bytes = full_sql.as_bytes();
-    let mut i = 0;
-    let mut in_sq = false;
+    let (bytes, mut i, mut in_sq) = (full_sql.as_bytes(), 0, false);
     while i < bytes.len() {
         if bytes[i] == b'\'' {
-            in_sq = !in_sq;
-            i += 1;
-            continue;
-        }
-        if !in_sq && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            (in_sq = !in_sq, i += 1);
+        } else if !in_sq && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
             let start = i;
             while i < bytes.len()
                 && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
@@ -1194,127 +1125,88 @@ fn collect_sql_field_reads(
         }
     }
 }
-
+fn unquote(s: &str) -> Option<&str> {
+    s.strip_prefix('"').and_then(|x| x.strip_suffix('"')).or_else(|| s.strip_prefix('\'')?.strip_suffix('\''))
+}
 fn collect_module_schema_hashes(
     module: &PyModule,
     span: Span,
     overwrite: bool,
     out: &mut BTreeMap<String, (String, Span)>,
 ) {
-    let mut insert = |name: String, hash: String| {
-        if overwrite {
-            out.insert(name, (hash, span));
-        } else {
-            out.entry(name).or_insert((hash, span));
-        }
+    let mut put = |k: String, h: String| {
+        if overwrite { _ = out.insert(k, (h, span)) } else { _ = out.entry(k).or_insert((h, span)) }
     };
     for (name, sym) in &module.symbols {
         if let PySymbol::Class(cls) = sym
             && let Some(h) = extract_fg_schema_hash(&cls.source)
         {
-            insert(name.clone(), h);
+            put(name.clone(), h);
         }
     }
     for (k, v) in &module.globals {
-        if let Some(type_name) = k.strip_prefix("_FG_SCHEMA_HASH_")
-            && let Some((_, rhs)) = v.split_once('=')
+        if let Some(ty) = k.strip_prefix("_FG_SCHEMA_HASH_")
+            && let Some(h) = v.split_once('=').and_then(|(_, r)| unquote(r.trim()))
         {
-            let val = rhs.trim();
-            if let Some(h) = val
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-            {
-                insert(type_name.to_string(), h.to_string());
-            }
+            put(ty.to_string(), h.to_string());
         }
     }
 }
-
 fn extract_fg_schema_hash(source: &str) -> Option<String> {
-    for line in source.lines() {
+    source.lines().find_map(|line| {
         let stripped = crate::dag::strip_py_line(line, false);
-        let t = stripped.trim();
-        if let Some(rest) = t.strip_prefix("__fg_schema_hash__")
-            && rest.starts_with(|c: char| c.is_whitespace() || c == ':' || c == '=')
-            && let Some((_, rhs)) = rest.split_once('=')
-        {
-            let v = rhs.trim();
-            if let Some(s) = v
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-            {
-                return Some(s.to_string());
-            }
-        }
-    }
-    None
+        let rest = stripped.trim().strip_prefix("__fg_schema_hash__")?;
+        rest.starts_with(|c: char| c.is_whitespace() || c == ':' || c == '=').then_some(())?;
+        unquote(rest.split_once('=')?.1.trim()).map(str::to_string)
+    })
 }
-
 fn py_func_body(source: &str) -> String {
     let (mut in_header, mut past_header, mut depth, mut out) = (false, false, 0i32, String::new());
     for line in source.lines() {
         if past_header {
-            out.push_str(line);
-            out.push('\n');
+            (out.push_str(line), out.push('\n'));
             continue;
         }
-        let trimmed = line.trim_start();
         if !in_header {
-            if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
-                in_header = true;
-            } else {
-                continue;
-            }
+            let t = line.trim_start();
+            let true = (t.starts_with("def ") || t.starts_with("async def ")) else { continue };
+            in_header = true;
         }
         let (mut q, mut esc) = (0u8, false);
         for (idx, ch) in line.char_indices() {
             if q != 0 {
-                if esc {
-                    esc = false;
-                } else if ch == '\\' {
-                    esc = true;
-                } else if ch.is_ascii() && ch as u8 == q {
-                    q = 0;
+                (esc, q) = match (esc, ch) {
+                    (true, _) => (false, q),
+                    (false, '\\') => (true, q),
+                    (false, c) if c.is_ascii() && c as u8 == q => (false, 0),
+                    _ => (false, q),
+                };
+                continue;
+            }
+            match ch {
+                '#' => break,
+                '\'' | '"' => q = ch as u8,
+                ':' if depth == 0 => {
+                    (past_header = true, out.push_str(&line[idx + 1..]), out.push('\n'));
+                    break;
                 }
-                continue;
+                _ => depth += crate::dag::brace_delta(ch),
             }
-            if ch == '#' {
-                break;
-            }
-            if ch == '\'' || ch == '"' {
-                q = ch as u8;
-                continue;
-            }
-            if ch == ':' && depth == 0 {
-                past_header = true;
-                out.push_str(&line[idx + 1..]);
-                out.push('\n');
-                break;
-            }
-            depth += crate::dag::brace_delta(ch);
         }
     }
     out
 }
-
 fn strip_py_comments_and_strings(src: &str) -> String {
-    let b = src.as_bytes();
-    let (mut out, mut i) = (String::with_capacity(src.len()), 0);
+    let (b, mut out, mut i) = (src.as_bytes(), String::with_capacity(src.len()), 0);
     while i < b.len() {
         if b[i] == b'#' {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
+            i = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |k| i + k);
             continue;
         }
         if b[i] == b'\'' || b[i] == b'"' {
-            let is_f = has_f_prefix(b, i);
-            let q = b[i];
-            let triple = i + 2 < b.len() && b[i + 1] == q && b[i + 2] == q;
-            i += if triple { 3 } else { 1 };
-            out.push(' ');
+            let (is_f, q) = (has_f_prefix(b, i), b[i]);
+            let n = if b[i..].starts_with(&[q, q, q]) { 3 } else { 1 };
+            (i += n, out.push(' '));
             let mut brace = 0usize;
             while i < b.len() {
                 if b[i] == b'\\' {
@@ -1324,40 +1216,25 @@ fn strip_py_comments_and_strings(src: &str) -> String {
                     }
                     continue;
                 }
-                if triple {
-                    if i + 2 < b.len() && b[i] == q && b[i + 1] == q && b[i + 2] == q {
-                        i += 3;
-                        break;
-                    }
-                } else if b[i] == q {
-                    i += 1;
+                if b[i..].starts_with(&[q; 3][..n]) {
+                    i += n;
                     break;
                 }
-                if is_f {
-                    if b[i] == b'{' {
-                        if i + 1 < b.len() && b[i + 1] == b'{' {
-                            i += 2;
-                            continue;
-                        }
-                        brace += 1;
-                        out.push(' ');
-                        i += 1;
-                        continue;
-                    } else if b[i] == b'}' && brace > 0 {
-                        brace -= 1;
-                        out.push(' ');
-                        i += 1;
-                        continue;
-                    } else if brace > 0 {
-                        let ch = src[i..].chars().next().unwrap();
-                        out.push(ch);
-                        i += ch.len_utf8();
-                        continue;
+                if is_f && b[i] == b'{' {
+                    if b.get(i + 1) == Some(&b'{') {
+                        i += 2;
+                    } else {
+                        (brace += 1, out.push(' '), i += 1);
                     }
+                    continue;
+                }
+                if is_f && b[i] == b'}' && brace > 0 {
+                    (brace -= 1, out.push(' '), i += 1);
+                    continue;
                 }
                 let ch = src[i..].chars().next().unwrap();
-                if ch == '\n' {
-                    out.push('\n');
+                if (is_f && brace > 0) || ch == '\n' {
+                    out.push(ch);
                 }
                 i += ch.len_utf8();
             }
@@ -1365,37 +1242,28 @@ fn strip_py_comments_and_strings(src: &str) -> String {
             continue;
         }
         let ch = src[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        (out.push(ch), i += ch.len_utf8());
     }
     out
 }
-
 fn has_f_prefix(b: &[u8], quote_pos: usize) -> bool {
-    let mut s = quote_pos;
-    while s > 0 && b[s - 1].is_ascii_alphabetic() {
-        s -= 1;
-    }
+    let s = (0..quote_pos).rev().take_while(|&i| b[i].is_ascii_alphabetic()).last().unwrap_or(quote_pos);
     let pref = &b[s..quote_pos];
-    if pref.is_empty() || pref.len() > 2 || (s > 0 && (b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_'))
-    {
-        return false;
-    }
-    pref.iter().all(|c| matches!(c.to_ascii_lowercase(), b'f' | b'r' | b'b' | b'u'))
+    !pref.is_empty()
+        && pref.len() <= 2
+        && (s == 0 || (!b[s - 1].is_ascii_alphanumeric() && b[s - 1] != b'_'))
+        && pref.iter().all(|c| matches!(c.to_ascii_lowercase(), b'f' | b'r' | b'b' | b'u'))
         && pref.iter().any(|c| c.eq_ignore_ascii_case(&b'f'))
 }
-
 fn ident_used_in_py(clean_body: &str, ident: &str) -> bool {
-    let b = clean_body.as_bytes();
-    let mut i = 0;
+    let (b, mut i) = (clean_body.as_bytes(), 0);
     while i < b.len() {
         if b[i].is_ascii_alphabetic() || b[i] == b'_' {
             let s = i;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
             }
-            let dotted = s > 0 && b[s - 1] == b'.';
-            if !dotted && &clean_body[s..i] == ident {
+            if !(s > 0 && b[s - 1] == b'.') && &clean_body[s..i] == ident {
                 return true;
             }
         } else {
@@ -1404,92 +1272,68 @@ fn ident_used_in_py(clean_body: &str, ident: &str) -> bool {
     }
     false
 }
-
-fn is_imported_module(entry: &std::path::Path) -> bool {
+fn is_imported_module(entry: &Path) -> bool {
     if entry.extension().and_then(|e| e.to_str()) != Some("tlane") {
         return false;
     }
-    let Some(file_name) = entry.file_name().and_then(|n| n.to_str()) else { return false };
-    let Some(dir) = entry.parent() else { return false };
+    let (Some(file_name), Some(dir)) = (entry.file_name().and_then(|n| n.to_str()), entry.parent()) else {
+        return false;
+    };
     let mut dirs = vec![dir.to_path_buf()];
     if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            if e.path().is_dir() {
-                dirs.push(e.path());
-            }
-        }
+        dirs.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
     }
-    for d in dirs {
-        let Ok(rd) = std::fs::read_dir(d) else { continue };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p == entry {
-                continue;
-            }
-            if !matches!(p.extension().and_then(|x| x.to_str()), Some("tlane" | "trun")) {
-                continue;
-            }
-            if let Ok(src) = std::fs::read_to_string(&p)
-                && src.lines().any(|l| l.trim_start().starts_with("import ") && l.contains(file_name))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    dirs.into_iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().any(|e| {
+        let p = e.path();
+        p != entry
+            && matches!(p.extension().and_then(|x| x.to_str()), Some("tlane" | "trun"))
+            && std::fs::read_to_string(&p).is_ok_and(|src| {
+                src.lines().any(|l| l.trim_start().starts_with("import ") && l.contains(file_name))
+            })
+    })
 }
-
 fn check_unused_tlane_bindings(resolved: &Resolved, warnings: &mut Vec<Diag>) {
     let mut used = resolved.fn_referenced.clone();
     collect_used_idents(&resolved.items, &mut used);
     let has_entry = !resolved.entry.as_os_str().is_empty();
     let exported_module = has_entry && is_imported_module(&resolved.entry);
-    let imported: BTreeSet<&str> = if has_entry {
-        resolved.origins.iter().filter(|(_, o)| o.file != resolved.entry).map(|(k, _)| k.as_str()).collect()
-    } else {
-        BTreeSet::new()
-    };
+    let imported: BTreeSet<&str> = resolved
+        .origins
+        .iter()
+        .filter(|(_, o)| has_entry && o.file != resolved.entry)
+        .map(|(k, _)| k.as_str())
+        .collect();
     for item in &resolved.items {
         match item {
-            Item::PyImport { items: syms, .. } => {
-                for sym in syms {
-                    let name = sym.local_name();
-                    if !name.starts_with('_') && !used.contains(name) {
-                        warnings
-                            .push(Diag { span: sym.span, message: format!("unused python import '{name}'") });
-                    }
-                }
-            }
-            Item::Let { pat, tier: crate::ast::Tier::Ephemeral, .. } if !exported_module => {
-                for name in pat.bound_names() {
-                    if !name.starts_with('_') && !used.contains(name) && !imported.contains(name) {
-                        warnings.push(Diag {
-                            span: pat.span(),
-                            message: format!(
-                                "unused ephemeral binding '{name}' — prefix with '_' if intentional"
-                            ),
-                        });
-                    }
-                }
-            }
+            Item::PyImport { items: syms, .. } => warnings.extend(
+                syms.iter()
+                    .filter(|s| !s.local_name().starts_with('_') && !used.contains(s.local_name()))
+                    .map(|s| Diag {
+                        span: s.span,
+                        message: format!("unused python import '{}'", s.local_name()),
+                    }),
+            ),
+            Item::Let { pat, tier: Tier::Ephemeral, .. } if !exported_module => warnings.extend(
+                pat.bound_names()
+                    .into_iter()
+                    .filter(|n| !n.starts_with('_') && !used.contains(*n) && !imported.contains(n))
+                    .map(|n| Diag {
+                        span: pat.span(),
+                        message: format!("unused ephemeral binding '{n}' — prefix with '_' if intentional"),
+                    }),
+            ),
             _ => {}
         }
     }
 }
-
 pub(crate) fn collect_used_idents(items: &[Item], out: &mut BTreeSet<String>) {
     for item in items {
         match item {
-            Item::Let { pat, value, .. } => {
-                collect_pat_types(pat, out);
-                collect_expr_idents(value, out);
-            }
+            Item::Let { pat, value, .. } => (collect_pat_types(pat, out), collect_expr_idents(value, out)).0,
             Item::OpDecl { value, .. } | Item::ActorDecl { value, .. } => collect_expr_idents(value, out),
             Item::Fn { body, ret, .. } => {
                 collect_used_idents(body, out);
-                if let Some(r) = ret {
-                    collect_expr_idents(r, out);
-                }
+                ret.iter().for_each(|r| collect_expr_idents(r, out));
             }
             Item::Tune { targets, args, .. } => {
                 targets.iter().for_each(|e| collect_expr_idents(e, out));
@@ -1503,16 +1347,13 @@ pub(crate) fn collect_used_idents(items: &[Item], out: &mut BTreeSet<String>) {
                 args.iter().for_each(|a| collect_expr_idents(&a.value, out));
             }
             Item::Type(td) => match &td.body {
-                crate::ast::TypeBody::Record(fs) => fs.iter().for_each(|f| collect_type_idents(&f.ty, out)),
-                crate::ast::TypeBody::Union(vs) => vs.iter().for_each(|v| {
-                    out.insert(v.clone());
-                }),
+                TypeBody::Record(fs) => fs.iter().for_each(|f| collect_type_idents(&f.ty, out)),
+                TypeBody::Union(vs) => out.extend(vs.iter().cloned()),
             },
             _ => {}
         }
     }
 }
-
 fn collect_pat_types(pat: &Pattern, out: &mut BTreeSet<String>) {
     match pat {
         Pattern::Typed { ty, .. } => collect_type_idents(ty, out),
@@ -1520,83 +1361,62 @@ fn collect_pat_types(pat: &Pattern, out: &mut BTreeSet<String>) {
         Pattern::Ident(..) => {}
     }
 }
-
-fn collect_type_idents(ty: &crate::ast::TypeExpr, out: &mut BTreeSet<String>) {
+fn collect_type_idents(ty: &TypeExpr, out: &mut BTreeSet<String>) {
     match ty {
-        crate::ast::TypeExpr::Named(n) => {
+        TypeExpr::Named(n) => {
             out.insert(n.clone());
             if let Some((_, tail)) = n.rsplit_once('.') {
                 out.insert(tail.to_string());
             }
         }
-        crate::ast::TypeExpr::List(i) | crate::ast::TypeExpr::Optional(i) => collect_type_idents(i, out),
-        crate::ast::TypeExpr::Dict(k, v) => {
-            collect_type_idents(k, out);
-            collect_type_idents(v, out);
-        }
+        TypeExpr::List(i) | TypeExpr::Optional(i) => collect_type_idents(i, out),
+        TypeExpr::Dict(k, v) => (collect_type_idents(k, out), collect_type_idents(v, out)).0,
     }
 }
-
 pub(crate) fn collect_expr_idents(expr: &Expr, out: &mut BTreeSet<String>) {
     match expr {
-        Expr::Ident(n, _) => {
-            out.insert(n.clone());
+        Expr::Ident(n, _) => _ = out.insert(n.clone()),
+        Expr::Field { base: a, .. } | Expr::VersionAt { base: a, .. } | Expr::Spread(a, _) => {
+            collect_expr_idents(a, out)
         }
-        Expr::Field { base, .. } | Expr::VersionAt { base, .. } => collect_expr_idents(base, out),
-        Expr::Index { base, index, .. } => {
-            collect_expr_idents(base, out);
-            collect_expr_idents(index, out);
+        Expr::Index { base: a, index: b, .. } | Expr::BinOp { lhs: a, rhs: b, .. } => {
+            (collect_expr_idents(a, out), collect_expr_idents(b, out)).0
         }
-        Expr::Call { callee, args, .. } | Expr::Actor { callee, args, .. } => {
-            collect_expr_idents(callee, out);
-            args.iter().for_each(|a| collect_expr_idents(&a.value, out));
-        }
-        Expr::Stream { target, args, .. } => {
-            collect_expr_idents(target, out);
-            args.iter().for_each(|a| collect_expr_idents(&a.value, out));
+        Expr::Call { callee: a, args, .. }
+        | Expr::Actor { callee: a, args, .. }
+        | Expr::Stream { target: a, args, .. } => {
+            collect_expr_idents(a, out);
+            args.iter().for_each(|x| collect_expr_idents(&x.value, out));
         }
         Expr::Loop { body, ret, .. } => {
             collect_used_idents(body, out);
-            if let Some(r) = ret {
-                collect_expr_idents(r, out);
-            }
+            ret.iter().for_each(|r| collect_expr_idents(r, out));
         }
         Expr::Sql { params, parts, .. } => {
             params.iter().for_each(|a| collect_expr_idents(&a.value, out));
             for p in parts {
-                if let crate::ast::SqlPart::Interp(e) = p {
+                if let SqlPart::Interp(e) = p {
                     collect_expr_idents(e, out);
                 }
             }
         }
         Expr::TableBlock(tb, _) => {
-            if let Some(bt) = &tb.base_type {
-                out.insert(bt.clone());
-            }
+            out.extend(tb.base_type.iter().cloned());
             for s in &tb.sources {
-                if let Some(k) = &s.key {
-                    collect_expr_idents(k, out);
-                }
+                s.key.iter().for_each(|k| collect_expr_idents(k, out));
                 collect_expr_idents(&s.expr, out);
             }
             tb.fields.iter().for_each(|f| collect_type_idents(&f.ty, out));
-            for c in &tb.columns {
-                collect_pat_types(&c.pat, out);
-                collect_expr_idents(&c.value, out);
-            }
+            tb.columns
+                .iter()
+                .for_each(|c| (collect_pat_types(&c.pat, out), collect_expr_idents(&c.value, out)).0);
             tb.inline_rows.iter().for_each(|r| collect_expr_idents(r, out));
         }
-        Expr::Spread(inner, _) => collect_expr_idents(inner, out),
         Expr::List(xs, _) | Expr::Tuple(xs, _) => xs.iter().for_each(|x| collect_expr_idents(x, out)),
         Expr::Record(xs, _) => xs.iter().for_each(|(_, v)| collect_expr_idents(v, out)),
-        Expr::BinOp { lhs, rhs, .. } => {
-            collect_expr_idents(lhs, out);
-            collect_expr_idents(rhs, out);
-        }
         Expr::Lit(..) => {}
     }
 }
-
 fn collect_op_and_helper_sources<'a>(op: &'a OpInfo, module: Option<&'a PyModule>) -> Vec<&'a str> {
     let root_src = match &op.symbol {
         PySymbol::Func(f) => f.source.as_str(),
@@ -1604,8 +1424,7 @@ fn collect_op_and_helper_sources<'a>(op: &'a OpInfo, module: Option<&'a PyModule
     };
     let mut out = vec![root_src];
     let Some(m) = module else { return out };
-    let mut seen: BTreeSet<&str> = BTreeSet::from([op.py_name.as_str()]);
-    let mut queue: std::collections::VecDeque<&str> = std::collections::VecDeque::from([root_src]);
+    let (mut seen, mut queue) = (BTreeSet::from([op.py_name.as_str()]), VecDeque::from([root_src]));
     while let Some(src) = queue.pop_front() {
         for id in
             src.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|s| crate::dag::is_ident(s))
@@ -1619,17 +1438,14 @@ fn collect_op_and_helper_sources<'a>(op: &'a OpInfo, module: Option<&'a PyModule
                 None => m.globals.get(id).map(String::as_str),
             };
             if let Some(s) = next {
-                out.push(s);
-                queue.push_back(s);
+                (out.push(s), queue.push_back(s));
             }
         }
     }
     out
 }
-
 fn has_cache_decorator(clean: &str) -> bool {
-    const PATS: &[&str] = &["@cache", "@functools.cache", "@lru_cache", "@functools.lru_cache"];
-    PATS.iter().any(|pat| {
+    ["@cache", "@functools.cache", "@lru_cache", "@functools.lru_cache"].iter().any(|pat| {
         clean.match_indices(pat).any(|(idx, _)| {
             clean[idx + pat.len()..]
                 .as_bytes()
@@ -1638,33 +1454,27 @@ fn has_cache_decorator(clean: &str) -> bool {
         })
     })
 }
-
 fn has_sys_path_mutation(clean: &str) -> bool {
     clean.contains("sys.path.insert") || clean.contains("sys.path.append") || clean.contains("sys.modules[")
 }
-
 fn has_status_and_error(fields: &[PyField]) -> bool {
     fields.iter().any(|f| f.name == "status") && fields.iter().any(|f| f.name == "error")
 }
-
-fn tier_str(t: crate::ast::Tier) -> &'static str {
+fn tier_str(t: Tier) -> &'static str {
     match t {
-        crate::ast::Tier::Stored => "$=",
-        crate::ast::Tier::DiskCached => "$~=",
-        crate::ast::Tier::Cached => "~=",
-        crate::ast::Tier::Ephemeral => "=",
+        Tier::Stored => "$=",
+        Tier::DiskCached => "$~=",
+        Tier::Cached => "~=",
+        Tier::Ephemeral => "=",
     }
 }
-
 fn unwrap_batch_ret(ret: &str) -> &str {
     let t = ret.trim().trim_matches('"').trim_matches('\'');
     t.strip_prefix("list[").and_then(|s| s.strip_suffix(']')).map(str::trim).unwrap_or(t)
 }
-
 fn is_stream_ann(ann: &str) -> bool {
     matches!(ann.trim().split('[').next().unwrap_or(""), "Iterator" | "Iterable" | "Generator")
 }
-
 fn infer_lit_ty(e: &Expr) -> &'static str {
     match e {
         Expr::Lit(Lit::Str(_), _) => "str",

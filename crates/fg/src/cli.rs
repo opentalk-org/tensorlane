@@ -164,9 +164,12 @@ pub(crate) enum Store {
         /// Report what would be tombstoned/deleted without mutating storage
         #[arg(long)]
         dry_run: bool,
-        /// Maximum number of containers to process in this pass
+        /// Sweep budget: duration (e.g. 30s, 5m) or max container count
         #[arg(long)]
-        budget: Option<u64>,
+        budget: Option<String>,
+        /// Maximum bytes to process in this pass (e.g. 1GB, 512MB, 1048576)
+        #[arg(long)]
+        max_bytes: Option<String>,
     },
 }
 

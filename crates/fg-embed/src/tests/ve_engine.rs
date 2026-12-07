@@ -2,9 +2,11 @@ use crate::ve_engine::VeEngine;
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use fg_lane::tvar::parse_tvar;
+use fg_model::edge::{EdgeFailureBitmap, FnIndexMode, GcBudget};
 use fg_model::ids::{Domain, Key};
 use fg_store::objstore::Store;
 use fg_store::ve_commit::VeCatalog;
+use fg_store::ve_index::probe_id_lsm;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -24,8 +26,26 @@ fn make_cases(rows: &[(&str, i64)]) -> RecordBatch {
     .unwrap()
 }
 
+fn make_id_cases(rows: &[(&str, &str, i64)]) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("_id", DataType::Utf8, false),
+        Field::new("text", DataType::Utf8, false),
+        Field::new("x", DataType::Int64, false),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(rows.iter().map(|r| r.0).collect::<Vec<_>>())),
+            Arc::new(StringArray::from(rows.iter().map(|r| r.1).collect::<Vec<_>>())),
+            Arc::new(Int64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>())),
+        ],
+    )
+    .unwrap()
+}
+
 fn double_x(b: &RecordBatch) -> fg_model::Result<RecordBatch> {
-    let xs = b.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+    let col = b.schema().index_of("x").unwrap_or(1);
+    let xs = b.column(col).as_any().downcast_ref::<Int64Array>().unwrap();
     let ys: Vec<i64> = xs.iter().map(|v| v.unwrap() * 2).collect();
     let schema = Arc::new(Schema::new(vec![Field::new("y", DataType::Int64, false)]));
     Ok(RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(ys))])?)
@@ -46,10 +66,11 @@ async fn end_to_end_value_edge_append_upsert_keep_sql_recovery_and_gc() {
     assert!(eng.append_from_tvar(&tvar, "derived", &b1, 100).await.is_err());
     let (g1, _) = eng.append_from_tvar(&tvar, "cases", &b1, 100).await.unwrap();
 
-    // 2. Initial 1->1 run computes 3 rows; rerun skips in O(1) (0 rows computed)!
+    // 2. Initial 1->1 run computes 3 rows (packed into .epack < 256 KiB); rerun skips in O(1)!
     let fn_v1 = Key::derive(Domain::Op, &[b"double_v1"]);
     let (e1, n1) = eng.run_1to1("cases", fn_v1, 200, double_x).await.unwrap();
     assert_eq!(n1, 3);
+    assert!(eng.catalog.all_live_containers().await.unwrap().iter().any(|c| c.ends_with(".epack")));
     let (_, n2) = eng.run_1to1("cases", fn_v1, 250, double_x).await.unwrap();
     assert_eq!(n2, 0);
 
@@ -126,12 +147,10 @@ async fn cross_source_global_dedup_and_size_tiered_compaction() {
     let (_, comp_a) =
         eng.run_1to1_global_dedup("a", 0, "up", upper_fn, 120, str::to_uppercase).await.unwrap();
     assert_eq!(comp_a, 3);
-    // Independent source `b` has ["cat", "dog"] -> 0 rows computed via global index!
     let (edge_b, comp_b) =
         eng.run_1to1_global_dedup("b", 0, "up", upper_fn, 130, str::to_uppercase).await.unwrap();
     assert_eq!(comp_b, 0);
 
-    // Delete 1 of 2 rows in `b` (50% > 10% threshold) -> Phase 2 compaction folds `b` + `edge_b`!
     eng.upsert_source("b", vec![(1, vec![0])], None, 140).await.unwrap();
     let compacted = eng.compact_source("b", &[edge_b], 150).await.unwrap();
     assert_eq!(compacted.len(), 1);
@@ -152,8 +171,7 @@ async fn cross_source_global_dedup_and_size_tiered_compaction() {
         .await
         .unwrap();
     assert_eq!(res[0].num_rows(), 1);
-    let up = res[0].column(1).as_any().downcast_ref::<StringArray>().unwrap();
-    assert_eq!(up.value(0), "DOG");
+    assert_eq!(res[0].column(1).as_any().downcast_ref::<StringArray>().unwrap().value(0), "DOG");
 }
 
 #[tokio::test]
@@ -169,14 +187,11 @@ async fn python_op_end_to_end_and_code_change_invalidation() {
     let tvar = parse_tvar("cases = from_store(\"cases\")\n", dir.path()).unwrap();
     eng.append_from_tvar(&tvar, "cases", &make_cases(&[("cat", 1), ("dog", 2)]), 100).await.unwrap();
 
-    // Run 1: executes real python3 op -> 2 rows computed
     let (e1, n1) = eng.run_1to1_python("cases", &py_file, "shout", 0, "loud", 200).await.unwrap();
     assert_eq!(n1, 2);
-    // Run 2: same python code -> O(1) supergroup_done skip (0 rows computed!)
     let (_, n2) = eng.run_1to1_python("cases", &py_file, "shout", 0, "loud", 250).await.unwrap();
     assert_eq!(n2, 0);
 
-    // Edit python code -> fn_hash changes -> recomputes with new edge hash!
     std::fs::write(&py_file, "def shout(s: str) -> str:\n    return s.upper() + '!'\n").unwrap();
     let (e2, n3) = eng.run_1to1_python("cases", &py_file, "shout", 0, "loud", 300).await.unwrap();
     assert_ne!(e1, e2);
@@ -199,4 +214,237 @@ async fn python_op_end_to_end_and_code_change_invalidation() {
         .unwrap();
     let loud = res[0].column(0).as_any().downcast_ref::<StringArray>().unwrap();
     assert_eq!((loud.value(0), loud.value(1)), ("CAT!", "DOG!"));
+}
+
+#[tokio::test]
+async fn hysteresis_latch_value_index_fallback_and_id_lsm_upsert_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
+    let cat = VeCatalog::open_memory().await.unwrap();
+    let eng = VeEngine::new(store, cat);
+
+    let tvar = parse_tvar("a = from_store(\"a\")\nb = from_store(\"b\")\n", Path::new(".")).unwrap();
+    let slow_fn = Key::derive(Domain::Op, &[b"slow_op"]);
+
+    // 1. Auto-index hysteresis requires 2 consecutive steady-state batches to latch ValueIndexed
+    let (m1, s1) = eng.update_fn_index_mode(slow_fn, 1_000, 100, 10).await.unwrap();
+    assert_eq!((m1, s1), (FnIndexMode::GroupOnly, 1));
+    assert_eq!(eng.catalog.fn_index_mode(slow_fn).await.unwrap(), None);
+    let (m2, s2) = eng.update_fn_index_mode(slow_fn, 1_000, 100, 20).await.unwrap();
+    assert_eq!((m2, s2), (FnIndexMode::ValueIndexed, 0));
+    assert_eq!(eng.catalog.fn_index_mode(slow_fn).await.unwrap(), Some(FnIndexMode::ValueIndexed));
+
+    // 2. Run on `a` populates EdgeRef LSM; run on `b` (misses done_bits) reuses hits via resolve_edge_ref!
+    eng.append_from_tvar(&tvar, "a", &make_cases(&[("cat", 10), ("dog", 20)]), 30).await.unwrap();
+    let (_, n_a) = eng.run_1to1("a", slow_fn, 40, double_x).await.unwrap();
+    assert_eq!(n_a, 2);
+
+    eng.append_from_tvar(&tvar, "b", &make_cases(&[("cat", 10), ("owl", 30)]), 50).await.unwrap();
+    let (e_b, n_b) = eng.run_1to1("b", slow_fn, 60, double_x).await.unwrap();
+    assert_eq!(n_b, 1); // "cat" hit via probe_lsm_batch + resolve_edge_ref; only "owl" computed!
+
+    let sc = Arc::new(Schema::new(vec![
+        Field::new("text", DataType::Utf8, false),
+        Field::new("y", DataType::Int64, false),
+    ]));
+    let out = eng
+        .query_source_sql(
+            "b",
+            "b",
+            sc,
+            vec!["text".into()],
+            BTreeMap::from([("y".into(), e_b)]),
+            "SELECT text, y FROM b ORDER BY y",
+        )
+        .await
+        .unwrap();
+    let ys = out[0].column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!((ys.value(0), ys.value(1)), (20, 60));
+
+    // 3. _id LSM write on append + auto-delete on upsert_source + delete_source by _id
+    let tvar_id = parse_tvar("items = from_store(\"items\")\n", Path::new(".")).unwrap();
+    eng.append_from_tvar(&tvar_id, "items", &make_id_cases(&[("id1", "cat", 1), ("id2", "dog", 2)]), 70)
+        .await
+        .unwrap();
+    let hits =
+        probe_id_lsm(&eng.store, &eng.catalog, "items", &BTreeMap::new(), &["id1", "id2"]).await.unwrap();
+    assert_eq!(hits.get("id1"), Some(&(1, 0)));
+    assert_eq!(hits.get("id2"), Some(&(1, 1)));
+
+    // Upsert id2 without explicit deletion offsets -> _id LSM finds (1, 1) automatically!
+    eng.upsert_source("items", vec![], Some(&make_id_cases(&[("id2", "wolf", 20)])), 80).await.unwrap();
+    let del_count = eng.delete_source("items", &["id1"], 90).await.unwrap();
+    assert_eq!(del_count, 1);
+
+    let id_sc = Arc::new(Schema::new(vec![
+        Field::new("_id", DataType::Utf8, false),
+        Field::new("text", DataType::Utf8, false),
+        Field::new("x", DataType::Int64, false),
+    ]));
+    let res = eng
+        .query_source_sql(
+            "items",
+            "items",
+            id_sc,
+            vec!["_id".into(), "text".into(), "x".into()],
+            BTreeMap::new(),
+            "SELECT _id, text, x FROM items",
+        )
+        .await
+        .unwrap();
+    assert_eq!(res[0].num_rows(), 1);
+    assert_eq!(res[0].column(1).as_any().downcast_ref::<StringArray>().unwrap().value(0), "wolf");
+}
+
+#[tokio::test]
+async fn compute_shapes_1ton_nto1_ntom_by_and_partial_failure_folding() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
+    let cat = VeCatalog::open_memory().await.unwrap();
+    let eng = VeEngine::new(store, cat);
+
+    let tvar = parse_tvar("docs = from_store(\"docs\")\n", Path::new(".")).unwrap();
+    eng.append_from_tvar(&tvar, "docs", &make_cases(&[("a", 10), ("b", 20)]), 10).await.unwrap();
+    // Mark parent row 0 deleted before 1->N expansion -> child deletions propagate via ChildEndOffsets!
+    eng.upsert_source("docs", vec![(1, vec![0])], None, 15).await.unwrap();
+
+    // 1. 1->N
+    let split_fn = Key::derive(Domain::Op, &[b"split"]);
+    let (_, n_children, offs) = eng
+        .run_1ton("docs", "chunks", split_fn, 20, |b| {
+            let mut vals = Vec::new();
+            let mut counts = Vec::new();
+            let xs = b.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+            for i in 0..xs.len() {
+                vals.push(xs.value(i));
+                vals.push(xs.value(i) + 1);
+                counts.push(2u32);
+            }
+            let sc = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+            Ok((RecordBatch::try_new(sc, vec![Arc::new(Int64Array::from(vals))])?, counts))
+        })
+        .await
+        .unwrap();
+    assert_eq!(n_children, 4);
+    assert_eq!(offs[&1].total_children(), 4);
+    let chunk_groups = eng.catalog.source_groups("chunks").await.unwrap();
+    assert_eq!(chunk_groups[0].del_bitmap.count(), 2); // children [0, 1] of deleted parent 0 masked!
+
+    // 2. N->1 reduction with chain-of-links checkpointing
+    let tvar_num = parse_tvar("nums = from_store(\"nums\")\n", Path::new(".")).unwrap();
+    eng.append_from_tvar(&tvar_num, "nums", &make_cases(&[("k1", 5), ("k2", 15)]), 30).await.unwrap();
+    let sum_fn = Key::derive(Domain::Op, &[b"sum_all"]);
+    let reduce = |prev: Option<&RecordBatch>, batch: &RecordBatch| {
+        let base = prev.map_or(0i64, |p| p.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0));
+        let xs = batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+        let sum: i64 = base + xs.iter().map(|v| v.unwrap()).sum::<i64>();
+        let sc = Arc::new(Schema::new(vec![Field::new("total", DataType::Int64, false)]));
+        Ok(RecordBatch::try_new(sc, vec![Arc::new(Int64Array::from(vec![sum]))])?)
+    };
+    let (_, st1, comp1) = eng.run_nto1("nums", sum_fn, 40, reduce).await.unwrap();
+    assert_eq!(comp1, 1);
+    assert_eq!(st1.unwrap().column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 20);
+    // Append second group -> resumes from group 1 checkpoint (computes only 1 group!)
+    eng.append_from_tvar(&tvar_num, "nums", &make_cases(&[("k1", 30)]), 50).await.unwrap();
+    let (_, st2, comp2) = eng.run_nto1("nums", sum_fn, 60, reduce).await.unwrap();
+    assert_eq!(comp2, 1);
+    assert_eq!(st2.unwrap().column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 50);
+
+    // 3. N->M partitioned by `text`
+    let by_fn = Key::derive(Domain::Op, &[b"by_key"]);
+    let xform = |_k: &str, b: &RecordBatch| {
+        let xs = b.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+        let sum: i64 = xs.iter().map(|v| v.unwrap()).sum();
+        let sc = Arc::new(Schema::new(vec![Field::new("s", DataType::Int64, false)]));
+        Ok(RecordBatch::try_new(sc, vec![Arc::new(Int64Array::from(vec![sum]))])?)
+    };
+    let (_, out1, p1) = eng.run_ntom_by("nums", "text", by_fn, 70, xform).await.unwrap();
+    assert_eq!(p1, 2); // k1 and k2
+    assert_eq!(out1["k1"].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 35);
+    // Append only to k2 -> k1 hits cache, only k2 recomputes!
+    eng.append_from_tvar(&tvar_num, "nums", &make_cases(&[("k2", 10)]), 80).await.unwrap();
+    let (_, out2, p2) = eng.run_ntom_by("nums", "text", by_fn, 90, xform).await.unwrap();
+    assert_eq!(p2, 1);
+    assert_eq!(out2["k2"].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 25);
+
+    // 4. EdgeFailureBitmap 8-run partial-failure folding before setting done_bits[i] = 1
+    let flaky_fn = Key::derive(Domain::Op, &[b"flaky"]);
+    for attempt in 1..=8 {
+        let r = eng
+            .run_1to1_partial("nums", flaky_fn, 100 + attempt, |b| {
+                let mut bm = EdgeFailureBitmap::new(b.num_rows());
+                bm.set_failed(0);
+                Ok((double_x(b)?, bm))
+            })
+            .await
+            .unwrap();
+        assert!(r.failed_rows > 0);
+        assert_eq!(r.folded, attempt == 8);
+    }
+    // 9th run succeeds with 0 failures -> sets done_bits[i] = 1; 10th run skips in O(1)!
+    let ok_res = eng
+        .run_1to1_partial("nums", flaky_fn, 200, |b| Ok((double_x(b)?, EdgeFailureBitmap::new(b.num_rows()))))
+        .await
+        .unwrap();
+    assert_eq!(ok_res.failed_rows, 0);
+    let skip_res = eng
+        .run_1to1_partial("nums", flaky_fn, 210, |b| Ok((double_x(b)?, EdgeFailureBitmap::new(b.num_rows()))))
+        .await
+        .unwrap();
+    assert_eq!(skip_res.computed_rows, 0);
+}
+
+#[tokio::test]
+async fn gc_live_global_pin_run_and_query_sql_at_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
+    let cat = VeCatalog::open_memory().await.unwrap();
+    let eng = VeEngine::new(store, cat);
+
+    let tvar = parse_tvar("cases = from_store(\"cases\")\n", Path::new(".")).unwrap();
+    eng.append_from_tvar(&tvar, "cases", &make_cases(&[("cat", 10), ("dog", 20)]), 100).await.unwrap();
+    let fn_v1 = Key::derive(Domain::Op, &[b"dbl_ver"]);
+    let (e1, _) = eng.run_1to1("cases", fn_v1, 110, double_x).await.unwrap();
+
+    // Record & pin run-1 snapshot before mutating `cases`
+    eng.snapshot_run(
+        "run-1",
+        "demo",
+        "cases",
+        "cases",
+        &["text".into(), "x".into()],
+        &BTreeMap::from([("y".into(), e1)]),
+        false,
+        120,
+    )
+    .await
+    .unwrap();
+    eng.pin_run("run-1", true, 125).await.unwrap();
+    assert!(eng.catalog.run_snapshot("run-1").await.unwrap().unwrap().2);
+
+    // Mutate `cases` by appending a new group
+    eng.append_from_tvar(&tvar, "cases", &make_cases(&[("fox", 30)]), 130).await.unwrap();
+    eng.run_1to1("cases", fn_v1, 140, double_x).await.unwrap();
+
+    // Historical query FOR VERSION AS OF 'run-1' sees only the original 2 rows!
+    let hist = eng.query_sql_at_version("run-1", "SELECT text, y FROM cases ORDER BY y").await.unwrap();
+    assert_eq!(hist.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    let ys = hist[0].column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!((ys.value(0), ys.value(1)), (20, 40));
+
+    // Plant an unreferenced dead group file and run gc_live_global (dry-run then Phase 1a + 1b)
+    let dead = dir.path().join("groups/dead_orphan.lance");
+    std::fs::write(&dead, b"dead").unwrap();
+    let far_future = i64::MAX / 4;
+    let dry = eng.gc_live_global(far_future, 0, None, GcBudget::default(), true).await.unwrap();
+    assert!(dry.tombstoned.contains(&"groups/dead_orphan.lance".to_owned()));
+    assert!(dead.exists());
+
+    // Phase 1a tombstones dead file; Phase 1b deletes it once leases finish
+    let p1 =
+        eng.gc_live_global(far_future, 0, Some(far_future - 1), GcBudget::default(), false).await.unwrap();
+    assert!(p1.tombstoned.contains(&"groups/dead_orphan.lance".to_owned()));
+    let p2 = eng.gc_live_global(far_future + 10, 0, None, GcBudget::default(), false).await.unwrap();
+    assert!(p2.deleted.contains(&"groups/dead_orphan.lance".to_owned()));
+    assert!(!dead.exists());
 }
