@@ -13,6 +13,11 @@ type Doc {
   text: str
 }
 
+type Word {
+  pos: int
+  word: str
+}
+
 let docs $~= Doc
 
 let words $= {

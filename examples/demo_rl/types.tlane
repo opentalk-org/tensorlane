@@ -62,5 +62,97 @@ type EvalReport {
   wer:        float
 }
 
+type RawSourceRecord {
+  id:         str
+  url:        str
+  speaker_id: str
+  audio:      bytes
+  duration_s: float
+  source_tag: str
+}
+
+type VadClipRecord {
+  id:         str
+  speaker_id: str
+  audio:      bytes
+  duration_s: float
+  start_s:    float
+  end_s:      float
+}
+
+type TeacherLabel {
+  transcript: str
+  cer:        float
+}
+
+type CuratedClipRecord {
+  id:         str
+  speaker_id: str
+  audio:      bytes
+  duration_s: float
+  snr_db:     float
+  transcript: str
+  clean_text: str
+  cer:        float
+  embedding:  list[float]
+}
+
+type SftSample {
+  frame_energies: list[float]
+  token_ids:      list[int]
+  target_vec:     list[float]
+}
+
+type SftBatch {
+  id:           str
+  batch_size:   int
+  mean_energy:  float
+  token_counts: list[int]
+  features:     list[float]
+  target_vec:   list[float]
+}
+
+type HardPromptRecord {
+  id:                str
+  prompt:            str
+  expected_keywords: list[str]
+  difficulty:        float
+}
+
+type EvalRow {
+  id:         str
+  audio:      bytes
+  reference:  str
+  speaker_id: str
+  domain:     str
+}
+
+type RolloutRecord {
+  id:                str
+  prompt_id:         str
+  prompt:            str
+  expected_keywords: list[str]
+  candidate_idx:     int
+  response:          str
+  policy_features:   list[float]
+}
+
+type RlSample {
+  prompt_id:         str
+  token_len:         int
+  response_features: list[float]
+  reward:            float
+}
+
+type RlBatch {
+  id:          str
+  prompt_ids:  list[str]
+  batch_size:  int
+  advantages:  list[float]
+  mean_reward: float
+  features:    list[float]
+  token_lens:  list[int]
+}
+
 type TrainEvent = RunRecord | MetricRecord | CheckpointRecord
 type GrpoEvent  = CheckpointRecord | MetricRecord

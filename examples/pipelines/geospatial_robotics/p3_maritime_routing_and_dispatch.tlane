@@ -44,6 +44,20 @@ type AisBeacon {
     corridor_deg: float
 }
 
+type AisPosition { progress_frac: float, remaining_nm: float, actual_knots: float, lat: float, lon: float }
+type PortWeather { wave_m: float, wind_kt: float, port_congestion_h: float, storm_advisory: bool }
+type SanctionsResult { cleared: bool, risk_pts: int, screening_ref: str }
+type FuelBurn { hours_at_sea: float, fuel_mt: float, co2_mt: float }
+type EtaWindow { eta_hours: float, delay_hours: float, model_ver: int }
+type ManifestContainer { id: str, vessel_id: str, dest_port: str, commodity: str, weight_tons: float, declared_value_usd: float, hazmat_code: str, reefer: bool }
+type StowagePlan { stow_tier: str, stability_cost: float, batch_fit: int }
+type VesselCargoSummary { id: str, vessel_id: str, dest_port: str, container_count: int, total_weight_tons: float, total_duty_usd: float, hazmat_count: int }
+type FleetKpiSummary { vessels: int, containers: int, total_weight_tons: float, avg_vessel_weight_tons: float, total_duty_usd: float }
+type BerthPriority { id: str, vessel_id: str, dest_port: str, cranes_needed: int, priority: str, weight_vs_fleet: float }
+type SlotAllocation { slot_id: str, vessel_id: str, port: str, cranes: int }
+type EnrichedBeacon { heading_error_deg: float, underway: bool, speed_bucket: str }
+type VoyagePlanRow { id: str, vessel_id: str, dest_port: str, teu_capacity: int, ais: AisPosition, weather: PortWeather, sanctions: SanctionsResult }
+
 # ── Stage A: Vessels & co-located voyage planning graph ───────────────────────
 
 let vessels $~= Vessel {

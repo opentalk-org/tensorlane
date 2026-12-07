@@ -24,14 +24,14 @@ worker raster_workers(
         patch_severity,
     ],
     cpu = 1,
-    memory = 512MB,
+    ram = 512MB,
     count = 2,
 )
-worker stream_baseline(ops = [regional_baseline], cpu = 0.5, memory = 256MB, count = 1)
-worker stream_tracker(ops = [temporal_change_tracker], cpu = 0.5, memory = 256MB, count = 1)
-worker stream_risk(ops = [region_risk_summary], cpu = 0.5, memory = 256MB, count = 1)
-worker dem_io(ops = [elevation_fetch], cpu = 0.5, memory = 256MB, count = 1)
-worker anomaly_pool(ops = [anomaly_detector], cpu = 0.5, memory = 256MB, count = 1)
+worker stream_baseline(ops = [regional_baseline], cpu = 0.5, ram = 256MB, count = 1)
+worker stream_tracker(ops = [temporal_change_tracker], cpu = 0.5, ram = 256MB, count = 1)
+worker stream_risk(ops = [region_risk_summary], cpu = 0.5, ram = 256MB, count = 1)
+worker dem_io(ops = [elevation_fetch], cpu = 0.5, ram = 256MB, count = 1)
+worker anomaly_pool(ops = [anomaly_detector], cpu = 0.5, ram = 256MB, count = 1)
 
 run p2_phase1_batch_split(scenes.cal, scenes.dem, weather_stations, parcels)
 run p2_phase2_graph(scenes.analysis)

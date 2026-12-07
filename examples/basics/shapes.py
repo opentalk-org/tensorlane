@@ -13,13 +13,14 @@ TRUN_PATH = str(Path(__file__).resolve().parent / "shapes.trun")
 
 @dataclasses.dataclass
 class Word:
+    pos: int
     word: str
 
 
 def words(text: str) -> Iterator[Word]:
     """One row per word of a document."""
-    for w in text.split():
-        yield Word(w)
+    for pos, w in enumerate(text.split()):
+        yield Word(pos, w)
 
 
 def shout(word: str) -> str:

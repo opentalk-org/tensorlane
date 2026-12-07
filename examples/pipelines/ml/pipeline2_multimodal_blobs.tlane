@@ -22,11 +22,47 @@ type MediaAsset {
 
 type ZipItem {
   id: str
+  label: str
 }
 
 type CanaryBlob {
   id: str
   f: blob
+}
+
+type RangeReadInfo {
+  end_pos: int
+  stat_size: int
+  full_len: int
+  head_hex: str
+  tail_hex: str
+  mid_hex: str
+  full_sha: str
+}
+
+type NestedAsset {
+  orig: path?
+  copies: list[path]
+}
+
+type DirBlobInfo {
+  scene: str
+  fps: int
+  f0_len: int
+  f0_sha: str
+}
+
+type ChunkPayload {
+  blob: path
+  size: int
+  sha: str
+}
+
+type MediaChunk {
+  chunk_id: str
+  media_id: str
+  idx: int
+  payload: ChunkPayload
 }
 
 let media $~= MediaAsset {

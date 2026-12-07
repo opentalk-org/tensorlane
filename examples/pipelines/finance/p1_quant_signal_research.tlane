@@ -38,6 +38,54 @@ type MarketBar {
     bid_ask_bps: float
 }
 
+type BarStreamRow {
+    id: str
+    ticker: str
+    bar_idx: int
+    close_px: float
+    ret: float
+    log_vol: float
+    spread_cost: float
+}
+
+type EmaState {
+    fast: dict[str, float]
+    slow: dict[str, float]
+    var: dict[str, float]
+}
+
+type EmaBar {
+    id: str
+    bar_id: str
+    ticker: str
+    bar_idx: int
+    close_px: float
+    ret: float
+    log_vol: float
+    spread_cost: float
+    momentum: float
+    ewma_vol: float
+}
+
+type TradeSignal {
+    ticker: str
+    bar_idx: int
+    leg: str
+    side: str
+    qty: float
+    ref_px: float
+    bar_ret: float
+    alpha: float
+}
+
+type SharpeSummary {
+    n_trades: int
+    sharpe: float
+    win_rate: float
+    total_pnl: float
+    max_dd: float
+}
+
 // Reference ticker metadata (seeded by make_meta_rows())
 let meta $~= TickerMeta
 

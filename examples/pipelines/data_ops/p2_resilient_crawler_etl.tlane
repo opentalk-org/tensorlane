@@ -15,13 +15,40 @@ from python("./p2_resilient_crawler_etl.py") import (
     diagnose_bad_url,
 )
 
-// Root table schema owned by .tlane
+// Root table & op schemas owned by .tlane
 type CrawlUrl {
     id: str
     url: str
     behavior: str
     size_hint: str
     attempt_dir: str
+}
+
+type FetchedPage {
+    status: int
+    html: str
+    layout: str
+    domain: str
+    latency_ms: float
+}
+
+type ParsedHtml {
+    title: str
+    body: str
+    hrefs: list[str]
+    layout: str
+}
+
+type ExtractedLink {
+    link_idx: int
+    source_domain: str
+    target_url: str
+}
+
+type BadUrlDiagnosis {
+    url: str
+    op_name: str
+    action: str
 }
 
 // Seed URLs with simulated crawl behaviors (seeded by generate_urls(1000))

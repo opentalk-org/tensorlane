@@ -17,12 +17,50 @@ from python("./p3_live_ticket_triage.py") import (
     audit_reclassification,
 )
 
-// Root table schema owned by .tlane
+// Root table & op schemas owned by .tlane
 type Ticket {
     id: str
     subject: str
     body: str
     customer_tier: str
+}
+
+type NormalizedTicket {
+    subject: str
+    body: str
+    tier: str
+    char_len: int
+}
+
+type TicketClassification {
+    category: str
+    team: str
+    confidence: float
+}
+
+type TicketTag {
+    raw_tag: str
+    team: str
+}
+
+type TicketStreamRow {
+    _id: str
+    is_spam: bool
+    team: str
+    priority: str
+}
+
+type TeamCounterState {
+    total: int
+    high_pri: int
+}
+
+type TeamCounterEvent {
+    id: str
+    team: str
+    ticket_id: str
+    running_total: int
+    running_high_pri: int
 }
 
 // Live editable support ticket stream (seeded with 30 tickets, mutated via append/update/delete)
@@ -41,7 +79,6 @@ let tickets $~= Ticket {
         tickets.team,
         tickets.priority,
         tickets.sla_mins,
-        tickets.draft,
     )
 }
 

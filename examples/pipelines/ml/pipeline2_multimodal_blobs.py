@@ -195,7 +195,7 @@ def main() -> None:
         p = fg.project("p2_multimodal_blobs", store=os.path.join(tmp, "store"))
         ns = "p2_multimodal_blobs.pipeline2_multimodal_blobs"
         p.append(f"{ns}.media", rows)
-        p.append(f"{ns}.zip_test", [{"id": "z1"}])
+        p.append(f"{ns}.zip_test", [{"id": "z1", "label": "smoke"}])
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk

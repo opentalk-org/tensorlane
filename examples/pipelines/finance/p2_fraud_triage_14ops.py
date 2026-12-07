@@ -401,9 +401,26 @@ def score_line_item(sku: list[str], unit_usd: list[float]) -> list[float]:
     return out
 
 
+class VelocityOrderRow(TypedDict):
+    id: str
+    merchant: str
+    amount_cents: int | None
+    order_ts: int | None
+
+
+class PortfolioOrderRow(TypedDict):
+    triage: str | None
+    fraud_score: float | None
+
+
+class LineItemSummaryRow(TypedDict):
+    item_risk: float | None
+    unit_usd: float | None
+
+
 # 13. Stateful by="merchant" velocity stream with resume checkpointing
 def merchant_velocity(
-    rows: Iterator[dict], state: VelocityState = FRESH_VEL
+    rows: Iterator[VelocityOrderRow], state: VelocityState = FRESH_VEL
 ) -> Iterator[VelocityEvent | VelocityState]:
     cnt = state.count
     rolling = state.rolling_usd
@@ -429,7 +446,7 @@ def merchant_velocity(
 
 
 # 14. Summary Value over orders
-def portfolio_summary(rows: Iterator[dict]) -> PortfolioSummary:
+def portfolio_summary(rows: Iterator[PortfolioOrderRow]) -> PortfolioSummary:
     counts = {"approve": 0, "review": 0, "block": 0, "gateway_error": 0}
     total = 0
     score_sum = 0.0
@@ -448,7 +465,7 @@ def portfolio_summary(rows: Iterator[dict]) -> PortfolioSummary:
 
 
 # 15. Summary Value over line_items
-def line_item_summary(rows: Iterator[dict]) -> LineItemSummary:
+def line_item_summary(rows: Iterator[LineItemSummaryRow]) -> LineItemSummary:
     n = 0
     high_risk = 0
     tot_usd = 0.0

@@ -18,6 +18,20 @@ type LabDraw {
     units: str
 }
 
+type NormAssay {
+    conc_ug_l: float
+    dose_per_kg: float
+    valid_weight: bool
+}
+
+type PkClearance {
+    ke: float
+    half_life_h: float
+    auc_est: float
+    clearance_l_h: float
+    imputed: bool
+}
+
 # Editable root table (seeded with 60 draws by make_lab_rows(60) in Python)
 let lab_draws $~= LabDraw {
     norm $= normalize_assay(

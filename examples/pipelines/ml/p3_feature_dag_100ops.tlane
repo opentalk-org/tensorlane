@@ -86,6 +86,62 @@ type FeatureOrder {
     hist_amts: list[int]
 }
 
+type DeviceEmbedVec {
+    ua: str
+    emb: list[float]
+    norm: float
+}
+
+type PayHistoryProfile {
+    method: str
+    avg: float
+    max: int
+    deltas: list[float]
+    curve: list[float]
+}
+
+type DevicePack {
+    score: float
+    ua: str
+    emb: list[float]
+}
+
+type FullFeaturePack {
+    ua: str
+    s_a: float
+    s_c: float
+    s_g: float
+    emb: list[float]
+}
+
+type AuditReasonV1 {
+    version: str
+    decision: str
+    ens: float
+    pol: float
+    ua: str
+    top_emb: list[float]
+}
+
+type PortfolioOrderRow {
+    l03: str?
+    l01: float?
+}
+
+type PortfolioValue {
+    rows: int
+    counts: dict[str, int]
+    mean_ens: float
+}
+
+type HighRiskAlert {
+    id: str
+    order_id: str
+    merchant: str
+    decision: str
+    score: float
+}
+
 // Editable root table (seeded by make_orders(600), later appended +20 rows)
 let orders $~= FeatureOrder {
 

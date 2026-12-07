@@ -46,6 +46,15 @@ type SectorBeacon {
     prox_nm: float
 }
 
+type AirportState { airport: str, seen: int, cum_delay: int, severe_count: int }
+type DelayAlert { id: str, airport: str, flight_id: str, cum_delay: int, severity_level: str, event_seq: int }
+type CrewAssignment { flight_id: str, crew_id: str, new_duty_hours: float }
+type SectorState { counts: dict[str, int], high_risk: int }
+type SectorMetric { id: str, sector: str, flight_id: str, packets_seen: int, high_risk_count: int }
+type FlowControlState { round_num: int, spacing_sec: int }
+type FlowCommand { id: str, round_num: int, spacing_sec: int }
+type FlightTelemetry { id: str, round_num: int, congestion: float }
+
 # ── Stage 1: Per-row flight telemetry (6 ops) ─────────────────────────────────
 
 let flight_events $~= FlightEvent {

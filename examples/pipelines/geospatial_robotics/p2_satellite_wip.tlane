@@ -36,6 +36,12 @@ type SatelliteTile {
     poison_mode: str
 }
 
+type WeatherContext { rain_mm: float, temp_c: float, et0: float }
+type SpectralIndices { ndvi: float, ndwi: float, n_bytes: float }
+type ParcelRow { id: str, tile_id: str, region: str, crop_type: str, parcel_ndvi: float, parcel_moisture: float, parcel_flood: float, acreage: float }
+type BasinInputRow { parcel_yield_forecast: float, parcel_irrigation_plan: str }
+type BasinReport { total_parcels: int, total_yield_tons: float, drainage_count: int, irrigate_count: int }
+
 let tiles $~= SatelliteTile {
     weather $= fetch_weather_context(tiles.id, tiles.lat, tiles.lon, tiles.captured_day)
     spectral $= compute_ndvi_batch(tiles.raster)

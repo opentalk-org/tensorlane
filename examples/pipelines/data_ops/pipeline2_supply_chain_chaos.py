@@ -56,7 +56,7 @@ def pack_skewed_raw(ids: list[str], weight_cost: list[float]) -> list[SkewedPack
     ]
 
 
-def pack_computed_cost(ids: list[str], computed_cost: list[float]) -> list[float]:
+def pack_computed_cost(computed_cost: list[float]) -> list[float]:
     return [round(c * 2.0, 4) for c in computed_cost]
 
 

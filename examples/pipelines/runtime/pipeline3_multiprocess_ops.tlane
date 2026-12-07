@@ -18,6 +18,20 @@ type Shipment {
   manifest: blob
 }
 
+type ShipmentLeg {
+  id: str
+  ship_id: str
+  leg: str
+  alloc_kg: float
+}
+
+type ShipmentRow {
+  id: str
+  weight_kg: float
+  distance_km: float
+  manifest: blob
+}
+
 let shipments $~= Shipment {
   risk_score $= compute_risk(shipments.weight_kg, shipments.distance_km)
   manifest_summary $= summarize_manifest(shipments.manifest)

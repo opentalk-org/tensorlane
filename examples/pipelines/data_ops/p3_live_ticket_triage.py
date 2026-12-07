@@ -171,6 +171,13 @@ class TicketTag(TypedDict):
     team: str
 
 
+class TicketStreamRow(TypedDict):
+    _id: str
+    is_spam: bool
+    team: str
+    priority: str
+
+
 class TeamCounterEvent(TypedDict):
     id: str
     team: str
@@ -291,36 +298,37 @@ async def draft_reply(kb_article: str, priority: str, team: str) -> str:
 
 @dataclasses.dataclass
 class TeamCounterState:
-    counts: dict[str, dict[str, int]]
+    total: int
+    high_pri: int
 
 
-FRESH_TEAM_STATE = TeamCounterState({})
+FRESH_TEAM_STATE = TeamCounterState(total=0, high_pri=0)
 
 
 def team_ticket_counter(
-    rows: Iterator[dict], state: TeamCounterState = FRESH_TEAM_STATE
+    rows: Iterator[TicketStreamRow], state: TeamCounterState = FRESH_TEAM_STATE
 ) -> Iterator[TeamCounterEvent | TeamCounterState]:
     """by='team' streaming counter tracking running ticket & high-priority totals per team."""
-    acc = {k: dict(v) for k, v in state.counts.items()}
+    total = state.total
+    high_pri = state.high_pri
     for r in rows:
         if r.get("is_spam"):
             continue
         team = str(r["team"])
-        cur = acc.setdefault(team, {"total": 0, "high_pri": 0})
-        cur["total"] += 1
+        total += 1
         if r["priority"] in ("P0", "P1"):
-            cur["high_pri"] += 1
+            high_pri += 1
         yield {
             "id": f"cnt-{team}-{r['_id']}",
             "team": team,
             "ticket_id": r["_id"],
-            "running_total": cur["total"],
-            "running_high_pri": cur["high_pri"],
+            "running_total": total,
+            "running_high_pri": high_pri,
         }
-        yield TeamCounterState({k: dict(v) for k, v in acc.items()})
+        yield TeamCounterState(total=total, high_pri=high_pri)
 
 
-async def audit_reclassification(team: str, priority: str, sla_mins: int, draft: str) -> str:
+async def audit_reclassification(team: str, priority: str, sla_mins: int) -> str:
     """Single-use WIP audit op verifying SLA alignment after classifier overwrite."""
     if priority == "P0" and sla_mins > 30:
         return f"AUDIT_WARN:{team}:{priority}:sla={sla_mins}"

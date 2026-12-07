@@ -146,6 +146,57 @@ pub async fn locate(store: &Store, runs: &[Run], hashes: &[Key]) -> Result<Vec<O
     keymap::lookup::<Span>(store, runs, hashes).await
 }
 
+/// Locates `hash` across all `blobs/p*.pack` files in `store`, newest pack id first.
+pub async fn locate_any(store: &Store, hash: &str) -> Result<Option<Span>> {
+    use futures::TryStreamExt;
+    use object_store::ObjectStore;
+    let target = key(hash)?;
+    let mut packs: Vec<(u64, Path, u64)> = store
+        .inner
+        .list(Some(&Path::from("blobs")))
+        .try_filter_map(|m| async move {
+            let id = m
+                .location
+                .filename()
+                .and_then(|n| n.strip_prefix('p')?.strip_suffix(".pack")?.parse::<u64>().ok());
+            Ok(id.filter(|_| m.size >= formats::TRAILER as u64).map(|id| (id, m.location, m.size)))
+        })
+        .try_collect()
+        .await
+        .map_err(crate::objstore::store_error)?;
+    packs.sort_by(|a, b| b.0.cmp(&a.0));
+    let runs: Vec<Run> = try_join_all(packs.into_iter().map(|(_, path, size)| async move {
+        let want = (64u64 << 10).min(size);
+        let end = match store.get(&path, size - want..size).await {
+            Ok(b) => b,
+            Err(Error::NotFound(_)) => return Ok::<_, Error>(None),
+            Err(e) => return Err(e),
+        };
+        let Ok(flen) = formats::Footer::len(&end).map(|n| n as u64) else { return Ok(None) };
+        if flen > size {
+            return Ok(None);
+        }
+        let end = if flen > want {
+            match store.get(&path, size - flen..size).await {
+                Ok(b) => b,
+                Err(Error::NotFound(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        } else {
+            end
+        };
+        let Ok(footer) = formats::Footer::decode::<Span>(&end) else { return Ok(None) };
+        let body = footer.ranges().map(|r| r.end).max().unwrap_or(0);
+        let Some(start) = size.checked_sub(body + flen) else { return Ok(None) };
+        Ok(Some(Run { path, tail: start..size }))
+    }))
+    .await?
+    .into_iter()
+    .flatten()
+    .collect();
+    Ok(locate(store, &runs, &[target]).await?.pop().flatten())
+}
+
 pub async fn read(store: &Store, span: Span, range: Range<u64>) -> Result<Bytes> {
     let range = range.start.min(span.len)..range.end.min(span.len);
     if range.is_empty() {

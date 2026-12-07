@@ -13,212 +13,106 @@ use std::path::{Path, PathBuf};
 
 /// Add `.lane` and table-editing subcommands to `root`.
 pub(crate) fn commands(root: Command, located: impl Fn(Command) -> Command) -> Command {
-    let var_file = || {
-        Arg::new("var_file")
-            .long("var-file")
-            .action(ArgAction::Append)
-            .help("Override variables/seeds from a .tvar file")
+    let flag = |id: &'static str, long: &'static str, help: &'static str| {
+        Arg::new(id).long(long).action(ArgAction::SetTrue).help(help)
     };
-
+    let list = |id: &'static str, long: &'static str, help: &'static str| {
+        Arg::new(id).long(long).action(ArgAction::Append).help(help)
+    };
+    let vf = || list("var_file", "var-file", "Override variables/seeds from a .tvar file");
     let check = located(
         Command::new("check")
             .about("Statically check a .tlane/.trun project")
             .arg(Arg::new("file").value_name("file.tlane|file.trun").required(true))
-            .arg(
-                Arg::new("no_strict")
-                    .long("no-strict")
-                    .action(ArgAction::SetTrue)
-                    .help("Disable strict type and SQL hygiene checks (not recommended)"),
-            )
-            .arg(
-                Arg::new("fix")
-                    .long("fix")
-                    .action(ArgAction::SetTrue)
-                    .help("Format .tlane/.trun files in place before checking"),
-            )
-            .arg(
-                Arg::new("no_invalidate")
-                    .long("no-invalidate")
-                    .action(ArgAction::SetTrue)
-                    .help("Fail if any op key differs from the stored catalog"),
-            )
-            .arg(
-                Arg::new("envs")
-                    .long("envs")
-                    .action(ArgAction::SetTrue)
-                    .help("Resolve and print each worker environment and its ops"),
-            )
-            .arg(var_file()),
+            .arg(flag("no_strict", "no-strict", "Disable strict type and SQL hygiene checks"))
+            .arg(flag("fix", "fix", "Format .tlane/.trun files in place before checking"))
+            .arg(flag("no_invalidate", "no-invalidate", "Fail if any op key differs from stored catalog"))
+            .arg(flag("envs", "envs", "Resolve and print each worker environment and its ops"))
+            .arg(vf()),
     );
-
     let fmt = Command::new("fmt")
         .about("Format .tlane/.trun files and embedded SQL blocks")
-        .arg(
-            Arg::new("paths")
-                .value_name("file_or_dir")
-                .num_args(1..)
-                .required(true)
-                .help("Files or directories to format"),
-        )
-        .arg(
-            Arg::new("check")
-                .long("check")
-                .action(ArgAction::SetTrue)
-                .help("Check if files are formatted without modifying them"),
-        );
-
+        .arg(Arg::new("paths").value_name("file_or_dir").num_args(1..).required(true))
+        .arg(flag("check", "check", "Check if files are formatted without modifying them"));
     let plan = located(
         Command::new("plan")
             .about("Show cache-hit, stale, and new steps for a .tlane/.trun target")
             .arg(Arg::new("spec").value_name("file.trun[::target]").required(true))
-            .arg(
-                Arg::new("all")
-                    .long("all")
-                    .action(ArgAction::SetTrue)
-                    .help("Include internal plumbing nodes"),
-            )
-            .arg(var_file()),
+            .arg(flag("all", "all", "Include internal plumbing nodes"))
+            .arg(vf()),
     );
-
     let run = located(
         Command::new("run")
             .about("Execute a .tlane/.trun file or target")
-            .arg(
-                Arg::new("spec")
-                    .value_name("file.trun[::target]")
-                    .required(true)
-                    .help("Pipeline file and optional ::target"),
-            )
-            .arg(
-                Arg::new("limit")
-                    .long("limit")
-                    .value_parser(clap::value_parser!(u64))
-                    .help("Limit rows processed per root table"),
-            )
-            .arg(
-                Arg::new("follow")
-                    .long("follow")
-                    .action(ArgAction::SetTrue)
-                    .help("Keep running in streaming follow mode"),
-            )
-            .arg(
-                Arg::new("keep")
-                    .long("keep")
-                    .action(ArgAction::Append)
-                    .help("Keep existing cached values for listed tables/columns"),
-            )
-            .arg(
-                Arg::new("refresh")
-                    .long("refresh")
-                    .action(ArgAction::Append)
-                    .help("Force recompute for listed tables/columns"),
-            )
+            .arg(Arg::new("spec").value_name("file.trun[::target]").required(true))
+            .arg(Arg::new("limit").long("limit").value_parser(clap::value_parser!(u64)))
+            .arg(flag("follow", "follow", "Keep running in streaming follow mode"))
+            .arg(list("keep", "keep", "Keep existing cached values for listed tables/columns"))
+            .arg(list("refresh", "refresh", "Force recompute for listed tables/columns"))
             .arg(Arg::new("tag").long("tag").help("Tag the resulting job version"))
-            .arg(
-                Arg::new("scratch")
-                    .long("scratch")
-                    .action(ArgAction::SetTrue)
-                    .help("Run in an isolated temporary store"),
-            )
-            .arg(
-                Arg::new("replace")
-                    .long("replace")
-                    .action(ArgAction::Append)
-                    .help("Replace target table rows"),
-            )
-            .arg(var_file()),
+            .arg(flag("scratch", "scratch", "Run in an isolated temporary store"))
+            .arg(list("replace", "replace", "Replace target table rows"))
+            .arg(vf()),
     );
-
     let trace = located(
         Command::new("trace")
             .about("Trace a row's provenance, errors, and logs")
-            .arg(Arg::new("table").required(true).help("Table name"))
-            .arg(Arg::new("id").long("id").required(true).help("Row _id to trace")),
+            .arg(Arg::new("table").required(true))
+            .arg(Arg::new("id").long("id").required(true)),
     );
-
     let tag = located(
         Command::new("tag")
             .about("Pin and tag a job version")
-            .arg(Arg::new("job").required(true).help("Job ID"))
-            .arg(Arg::new("name").required(true).help("Tag name")),
+            .arg(Arg::new("job").required(true))
+            .arg(Arg::new("name").required(true)),
     );
-
-    let append = located(
-        Command::new("append")
-            .about("Append JSON rows to a table")
-            .arg(Arg::new("table").required(true).help("Target table name"))
-            .arg(
-                Arg::new("json_input")
-                    .value_name("json_file_or_inline")
-                    .required(true)
-                    .help("Path to JSON/JSONL file or inline JSON"),
-            ),
+    let json_cmd = |name: &'static str, about: &'static str| {
+        located(
+            Command::new(name)
+                .about(about)
+                .arg(Arg::new("table").required(true))
+                .arg(Arg::new("json_input").value_name("json_file_or_inline").required(true)),
+        )
+    };
+    let (append, upsert) = (
+        json_cmd("append", "Append JSON rows to a table"),
+        json_cmd("upsert", "Upsert JSON rows into a table"),
     );
-
-    let upsert = located(
-        Command::new("upsert")
-            .about("Upsert JSON rows into a table")
-            .arg(Arg::new("table").required(true).help("Target table name"))
-            .arg(
-                Arg::new("json_input")
-                    .value_name("json_file_or_inline")
-                    .required(true)
-                    .help("Path to JSON/JSONL file or inline JSON"),
-            ),
-    );
-
     let delete = located(
         Command::new("delete")
             .about("Delete rows from a table by --id or --where predicate")
-            .arg(Arg::new("table").required(true).help("Target table name"))
-            .arg(Arg::new("id").long("id").action(ArgAction::Append).help("Row _id(s) to delete"))
+            .arg(Arg::new("table").required(true))
+            .arg(list("id", "id", "Row _id(s) to delete"))
             .arg(Arg::new("where").long("where").help("SQL WHERE predicate for rows to delete")),
     );
-
-    let lsp = Command::new("lsp").hide(true).about("Start .tlane Language Server over stdio").arg(
-        Arg::new("no_strict")
-            .long("no-strict")
-            .action(ArgAction::SetTrue)
-            .help("Disable strict type and SQL hygiene checks (not recommended)"),
-    );
-
+    let lsp = Command::new("lsp").hide(true).about("Start .tlane Language Server over stdio").arg(flag(
+        "no_strict",
+        "no-strict",
+        "Disable strict type and SQL hygiene checks",
+    ));
     let codegen = Command::new("codegen")
         .about("Generate a Python types file from .tlane type declarations")
-        .arg(Arg::new("file").required_unless_present("all").help("Input .tlane/.trun file"))
-        .arg(Arg::new("out").long("out").required_unless_present("all").help("Output .py file path"))
+        .arg(Arg::new("file").required_unless_present("all"))
+        .arg(Arg::new("out").long("out").required_unless_present("all"))
         .arg(
             Arg::new("style")
                 .long("style")
                 .default_value("dataclass")
-                .value_parser(["dataclass", "typeddict"])
-                .help("Generated Python record style"),
+                .value_parser(["dataclass", "typeddict"]),
         )
-        .arg(
-            Arg::new("all")
-                .long("all")
-                .action(ArgAction::SetTrue)
-                .help("Run all [[codegen]] entries configured in fg.toml"),
-        );
-
+        .arg(flag("all", "all", "Run all [[codegen]] entries configured in fg.toml"));
     let export = Command::new("export")
         .about("Export a self-contained .tlane/.trun project bundle with a pruned fg.toml")
-        .arg(Arg::new("file").required(true).help("Entry .tlane/.trun file"))
-        .arg(Arg::new("out").long("out").required(true).help("Output directory for exported bundle"))
-        .arg(
-            Arg::new("allow_local")
-                .long("allow-local")
-                .action(ArgAction::SetTrue)
-                .help("Allow exporting while fg.local.toml overrides are active"),
-        );
-
+        .arg(Arg::new("file").required(true))
+        .arg(Arg::new("out").long("out").required(true))
+        .arg(flag("allow_local", "allow-local", "Allow exporting while fg.local.toml overrides are active"));
     let explain = located(
         Command::new("explain")
             .about("Explain why a .tlane/.trun target is stale or will recompute")
             .arg(Arg::new("spec").value_name("file.trun::target").required(true))
-            .arg(var_file()),
+            .arg(vf()),
     );
-
-    root.mut_subcommand("status", |s| s.arg(var_file()))
+    root.mut_subcommand("status", |s| s.arg(vf()))
         .mut_subcommand("table", |t| {
             t.subcommand(append).subcommand(upsert).subcommand(delete).subcommand(trace)
         })
@@ -303,18 +197,9 @@ fn cmd_codegen(m: &ArgMatches) -> Result<i32> {
             if entry.file.is_empty() || entry.out.is_empty() {
                 return Err(Error::Invalid("[[codegen]] entry in fg.toml missing 'file' or 'out'".into()));
             }
-            let file_path = if Path::new(&entry.file).is_absolute() {
-                PathBuf::from(&entry.file)
-            } else {
-                base.join(&entry.file)
-            };
-            let out_path = if Path::new(&entry.out).is_absolute() {
-                PathBuf::from(&entry.out)
-            } else {
-                base.join(&entry.out)
-            };
+            let abs = |p: &str| if Path::new(p).is_absolute() { PathBuf::from(p) } else { base.join(p) };
             let style = fg_lane::CodegenStyle::parse(&entry.style).map_err(Error::Invalid)?;
-            let rep = fg_lane::generate_python_file(&file_path, &out_path, style)
+            let rep = fg_lane::generate_python_file(&abs(&entry.file), &abs(&entry.out), style)
                 .map_err(|e| Error::Failed(e.to_string()))?;
             println!("generated {} types -> {}", rep.type_count, rep.out_file.display());
         }
@@ -353,6 +238,8 @@ async fn cmd_check(m: &ArgMatches) -> Result<i32> {
             eprintln!("warning: {}:{}: {}", w.span.line, w.span.col, w.message);
         }
     }
+    let (ops, tables, values, views, actors) =
+        (report.ops.len(), report.tables.len(), report.values.len(), report.views.len(), report.actors.len());
     if m.get_flag("no_invalidate") {
         let (conn, project, _) = connect_for_lane_meta(m, Path::new(file), &var_files, true).await?;
         let (_, lowered) =
@@ -365,53 +252,35 @@ async fn cmd_check(m: &ArgMatches) -> Result<i32> {
                 .filter(|e| matches!(e.status, PlanStatus::StaleOp | PlanStatus::StaleRecipe))
                 .collect();
             if m.get_flag("json") {
-                let inv_json: Vec<serde_json::Value> = stale
+                let inv: Vec<_> = stale
                     .iter()
                     .map(|e| {
-                        let status = match e.status {
-                            PlanStatus::StaleOp => "stale_op",
-                            PlanStatus::StaleRecipe => "stale_recipe",
-                            _ => "stale",
-                        };
-                        json!({ "node": e.node, "op": e.op_name, "status": status })
+                        let s = if e.status == PlanStatus::StaleOp { "stale_op" } else { "stale_recipe" };
+                        json!({ "node": e.node, "op": e.op_name, "status": s })
                     })
                     .collect();
-                let out = json!({
-                    "ok": false,
-                    "ops": report.ops.len(),
-                    "tables": report.tables.len(),
-                    "values": report.values.len(),
-                    "views": report.views.len(),
-                    "actors": report.actors.len(),
-                    "warnings": warnings_json,
-                    "invalidated": inv_json,
-                });
-                println!("{out}");
+                println!(
+                    "{}",
+                    json!({ "ok": false, "ops": ops, "tables": tables, "values": values, "views": views, "actors": actors, "warnings": warnings_json, "invalidated": inv })
+                );
             } else {
                 for e in &stale {
-                    let kind = match e.status {
-                        PlanStatus::StaleOp => "stale(op)",
-                        PlanStatus::StaleRecipe => "stale(recipe)",
-                        _ => "stale",
-                    };
+                    let k = if e.status == PlanStatus::StaleOp { "stale(op)" } else { "stale(recipe)" };
                     match &e.op_name {
-                        Some(op) => eprintln!("invalidated: {} [{kind}] (op: {op})", e.node),
-                        None => eprintln!("invalidated: {} [{kind}]", e.node),
+                        Some(op) => eprintln!("invalidated: {} [{k}] (op: {op})", e.node),
+                        None => eprintln!("invalidated: {} [{k}]", e.node),
                     }
                 }
             }
             return Ok(1);
         }
     }
-    let show_envs = m.get_flag("envs");
-    let resolved_envs = if show_envs {
+    let resolved_envs = if m.get_flag("envs") {
         let (_, lowered_for_envs) = lane::lower_file_with_vars(Path::new(file), strict, &var_files)?;
         let reachable = lane::reachable_ops_for_lowered(&lowered_for_envs);
         let mut env_report = report.clone();
         if !reachable.is_empty() {
-            env_report
-                .ops
-                .retain(|name, info| reachable.contains(name) || reachable.contains(&info.local_name));
+            env_report.ops.retain(|n, info| reachable.contains(n) || reachable.contains(&info.local_name));
         }
         let base_dir =
             Path::new(file).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -420,39 +289,16 @@ async fn cmd_check(m: &ArgMatches) -> Result<i32> {
         None
     };
     if m.get_flag("json") {
-        let mut out = json!({
-            "ok": true,
-            "ops": report.ops.len(),
-            "tables": report.tables.len(),
-            "values": report.values.len(),
-            "views": report.views.len(),
-            "actors": report.actors.len(),
-            "warnings": warnings_json,
-        });
+        let mut out = json!({ "ok": true, "ops": ops, "tables": tables, "values": values, "views": views, "actors": actors, "warnings": warnings_json });
         if let Some(envs) = &resolved_envs {
             out["envs_count"] = json!(envs.len());
-            out["envs"] = json!(
-                envs.iter()
-                    .map(|e| json!({
-                        "key": e.key,
-                        "source": e.source,
-                        "requires_python": e.requires_python,
-                        "dep_count": e.dep_count,
-                        "ops": e.ops,
-                    }))
-                    .collect::<Vec<_>>()
-            );
+            out["envs"] = json!(envs.iter().map(|e| json!({ "key": e.key, "source": e.source, "requires_python": e.requires_python, "dep_count": e.dep_count, "ops": e.ops })).collect::<Vec<_>>());
         }
         println!("{out}");
     } else if let Some(envs) = &resolved_envs {
         println!(
-            "ok: {} ops, {} tables, {} values, {} views, {} actors, {} envs",
-            report.ops.len(),
-            report.tables.len(),
-            report.values.len(),
-            report.views.len(),
-            report.actors.len(),
-            envs.len(),
+            "ok: {ops} ops, {tables} tables, {values} values, {views} views, {actors} actors, {} envs",
+            envs.len()
         );
         for e in envs {
             let py = e.requires_python.as_deref().unwrap_or("default");
@@ -467,14 +313,7 @@ async fn cmd_check(m: &ArgMatches) -> Result<i32> {
             );
         }
     } else {
-        println!(
-            "ok: {} ops, {} tables, {} values, {} views, {} actors",
-            report.ops.len(),
-            report.tables.len(),
-            report.values.len(),
-            report.views.len(),
-            report.actors.len(),
-        );
+        println!("ok: {ops} ops, {tables} tables, {values} values, {views} views, {actors} actors");
     }
     Ok(0)
 }
@@ -562,31 +401,34 @@ async fn cmd_plan(m: &ArgMatches) -> Result<i32> {
     let w_node = visible.iter().map(|e| e.node.len()).max().unwrap_or(4).max(4);
     let w_op = visible.iter().map(|e| e.op_name.as_deref().unwrap_or("-").len()).max().unwrap_or(2).max(2);
     println!("{:<w_node$}  {:<w_op$}  STATUS", "NODE", "OP");
+    let (mut c, mut s, mut n) = (0usize, 0usize, 0usize);
     for entry in &visible {
         let status = match entry.status {
-            PlanStatus::Cached => "cached",
-            PlanStatus::StaleOp => "stale(op)",
-            PlanStatus::StaleRecipe => "stale(recipe)",
-            PlanStatus::New => "new",
+            PlanStatus::Cached => {
+                c += 1;
+                "cached"
+            }
+            PlanStatus::StaleOp => {
+                s += 1;
+                "stale(op)"
+            }
+            PlanStatus::StaleRecipe => {
+                s += 1;
+                "stale(recipe)"
+            }
+            PlanStatus::New => {
+                n += 1;
+                "new"
+            }
         };
-        let op = entry.op_name.as_deref().unwrap_or("-");
-        println!("{:<w_node$}  {:<w_op$}  {status}", entry.node, op);
+        println!("{:<w_node$}  {:<w_op$}  {status}", entry.node, entry.op_name.as_deref().unwrap_or("-"));
     }
-    let (mut c, mut s, mut n) = (0usize, 0usize, 0usize);
-    for e in &visible {
-        match e.status {
-            PlanStatus::Cached => c += 1,
-            PlanStatus::StaleOp | PlanStatus::StaleRecipe => s += 1,
-            PlanStatus::New => n += 1,
-        }
-    }
-    if hidden > 0 {
-        println!(
-            "summary: {c} cached, {s} stale, {n} new ({hidden} internal nodes hidden; use --all to show)"
-        );
+    let extra = if hidden > 0 {
+        format!(" ({hidden} internal nodes hidden; use --all to show)")
     } else {
-        println!("summary: {c} cached, {s} stale, {n} new");
-    }
+        String::new()
+    };
+    println!("summary: {c} cached, {s} stale, {n} new{extra}");
     Ok(0)
 }
 
@@ -918,19 +760,11 @@ async fn handle_lsp_custom(
 
 fn parse_duration_ms(s: &str) -> Result<i64> {
     let s = s.trim();
-    let (num, mul) = if let Some(n) = s.strip_suffix("ms") {
-        (n, 1i64)
-    } else if let Some(n) = s.strip_suffix('s') {
-        (n, 1_000)
-    } else if let Some(n) = s.strip_suffix('m') {
-        (n, 60_000)
-    } else if let Some(n) = s.strip_suffix('h') {
-        (n, 3_600_000)
-    } else if let Some(n) = s.strip_suffix('d') {
-        (n, 86_400_000)
-    } else {
-        return Err(Error::Invalid(format!("invalid duration '{s}' (use e.g. 7d, 24h, 60s)")));
-    };
+    let units = [("ms", 1i64), ("s", 1_000), ("m", 60_000), ("h", 3_600_000), ("d", 86_400_000)];
+    let (num, mul) = units
+        .iter()
+        .find_map(|&(suf, m)| s.strip_suffix(suf).map(|n| (n, m)))
+        .ok_or_else(|| Error::Invalid(format!("invalid duration '{s}' (use e.g. 7d, 24h, 60s)")))?;
     let v: i64 = num.parse().map_err(|_| Error::Invalid(format!("invalid duration '{s}'")))?;
     Ok(v.saturating_mul(mul))
 }
@@ -939,19 +773,16 @@ async fn cmd_scoped_sql(m: &ArgMatches) -> Result<i32> {
     let file = PathBuf::from(m.get_one::<String>("query").expect("query"));
     let mut sql = m.get_one::<String>("sql").expect("sql").clone();
     let (_, lowered) = lane::lower_file_with_vars(&file, false, &[])?;
-    let mut pairs: Vec<(&String, &String)> = lowered.table_names.iter().collect();
+    let mut pairs: Vec<_> = lowered.table_names.iter().collect();
     pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-    for (local, qualified) in pairs {
+    for (l, q) in pairs {
         sql = sql
-            .replace(&format!("FROM {local}"), &format!("FROM \"{qualified}\""))
-            .replace(&format!("JOIN {local}"), &format!("JOIN \"{qualified}\""));
+            .replace(&format!("FROM {l}"), &format!("FROM \"{q}\""))
+            .replace(&format!("JOIN {l}"), &format!("JOIN \"{q}\""));
     }
-    let format = crate::cli::Format::from_env(std::env::var("FG_SQL_FORMAT").ok().as_deref())?;
-    let (_, batches) = crate::connect_readonly(m, false)
-        .await?
-        .rpc(Rpc::Sql { query: sql, params: "null".into(), ir: None }, vec![])
-        .await?;
-    let out = crate::cli::rows(format, &batches)?;
+    let fmt = crate::cli::Format::from_env(std::env::var("FG_SQL_FORMAT").ok().as_deref())?;
+    let rpc = Rpc::Sql { query: sql, params: "null".into(), ir: None };
+    let out = crate::cli::rows(fmt, &crate::connect_readonly(m, false).await?.rpc(rpc, vec![]).await?.1)?;
     if !out.is_empty() {
         println!("{out}");
     }
@@ -959,25 +790,27 @@ async fn cmd_scoped_sql(m: &ArgMatches) -> Result<i32> {
 }
 
 async fn cmd_ve_gc(m: &ArgMatches) -> Result<i32> {
-    let retention_ms = match m.get_one::<String>("older_than") {
-        Some(s) => parse_duration_ms(s)?,
-        None => 7 * 86_400_000,
-    };
-    let dry_run = m.get_flag("dry_run");
-    let budget = m.get_one::<u64>("budget").copied();
-    let project = m.get_one::<String>("project").cloned().unwrap_or_else(|| "default".into());
-    let store_uri = m
+    let ret = m
+        .get_one::<String>("older_than")
+        .map(|s| parse_duration_ms(s))
+        .transpose()?
+        .unwrap_or(7 * 86_400_000);
+    let (dry, budget) = (m.get_flag("dry_run"), m.get_one::<u64>("budget").copied());
+    let proj = m.get_one::<String>("project").cloned().unwrap_or_else(|| "default".into());
+    let uri = m
         .get_one::<String>("store")
         .cloned()
         .or_else(|| std::env::var("FG_STORE").ok().filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| crate::home().join(".fieldgraph").join(&project).display().to_string());
-    let engine = fg_embed::ve_engine::VeEngine::open(&store_uri).await?;
-    let now_ms = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as i64;
-    let rep = engine.gc(&[], &std::collections::BTreeSet::new(), now_ms, retention_ms, None, dry_run).await?;
+        .unwrap_or_else(|| crate::home().join(".fieldgraph").join(&proj).display().to_string());
+    let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as i64;
+    let rep = fg_embed::ve_engine::VeEngine::open(&uri)
+        .await?
+        .gc(&[], &Default::default(), now, ret, None, dry)
+        .await?;
     let cap = |v: &[String]| budget.map_or(v.len(), |b| v.len().min(b as usize));
     println!(
         "{}tombstoned {} containers, deleted {} containers",
-        if dry_run { "[dry-run] " } else { "" },
+        if dry { "[dry-run] " } else { "" },
         cap(&rep.tombstoned),
         cap(&rep.deleted)
     );

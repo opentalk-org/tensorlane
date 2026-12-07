@@ -23,6 +23,150 @@ type Alert {
     raw_payload: str
 }
 
+type ParsedAlert {
+    id: str
+    alert_id: str
+    host: str
+    ts: int
+    metric: str
+    value: float
+    threshold: float
+    service: str
+    env: str
+    code: str
+}
+
+type EnrichedAlert {
+    id: str
+    alert_id: str
+    host: str
+    ts: int
+    metric: str
+    value: float
+    threshold: float
+    service: str
+    env: str
+    code: str
+    owner_team: str
+    tier: int
+    region: str
+    sla_minutes: int
+}
+
+type FingerprintedAlert {
+    id: str
+    alert_id: str
+    fingerprint: str
+    ts: int
+    metric: str
+    value: float
+    threshold: float
+    service: str
+    env: str
+    code: str
+    owner_team: str
+    tier: int
+    sla_minutes: int
+}
+
+type ScoredAlert {
+    id: str
+    alert_id: str
+    fingerprint: str
+    ts: int
+    metric: str
+    service: str
+    env: str
+    owner_team: str
+    tier: int
+    sla_minutes: int
+    score: float
+}
+
+type ClassifiedAlert {
+    id: str
+    alert_id: str
+    fingerprint: str
+    ts: int
+    metric: str
+    service: str
+    env: str
+    owner_team: str
+    tier: int
+    sla_minutes: int
+    score: float
+    priority: str
+    page_oncall: bool
+}
+
+type DedupState {
+    last_ts: int
+    last_score: float
+    emitted: int
+}
+
+type DedupedAlert {
+    id: str
+    alert_id: str
+    fingerprint: str
+    service: str
+    metric: str
+    env: str
+    owner_team: str
+    tier: int
+    sla_minutes: int
+    score: float
+    priority: str
+    page_oncall: bool
+    ts: int
+}
+
+type AffectedService {
+    id: str
+    alert_id: str
+    root_service: str
+    impacted_service: str
+    hop: int
+    priority: str
+    base_score: float
+    owner_team: str
+}
+
+type BlastRadius {
+    id: str
+    alert_id: str
+    impacted_service: str
+    hop: int
+    base_score: float
+    priority: str
+    owner_team: str
+    impact_score: float
+    customer_visible: bool
+}
+
+type EscalationSummary {
+    deduped: int
+    p1: int
+    p2: int
+    paged: int
+    total_hi: int
+    top_services: dict[str, int]
+}
+
+type SlaBreachSummary {
+    teams_impacted: int
+    customer_visible_events: int
+    max_impact_score: float
+    by_team: dict[str, int]
+}
+
+type IncidentSummary {
+    total: int
+    open_or_escalated: int
+    resolved: int
+    call_count: int
+}
+
 // Editable root table (seeded by make_alerts(0, 2000), later appended +200)
 let alerts $~= Alert
 

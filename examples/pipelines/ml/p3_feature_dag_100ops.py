@@ -207,6 +207,11 @@ class AuditReasonV2(TypedDict):
     top_emb: list[float]
 
 
+class PortfolioOrderRow(TypedDict):
+    l03: str | None
+    l01: float | None
+
+
 class PortfolioValue(TypedDict):
     rows: int
     counts: dict[str, int]
@@ -492,7 +497,7 @@ def r14_policy_hist(x4: list[float], x9: list[float]) -> list[float]:
 def r15_policy_geo_strict(x5: list[float], x7: list[float]) -> list[float]:
     return [round(0.55 * a + 0.45 * b, 2) for a, b in zip(x5, x7)]
 
-def r16_policy_pack_check(pk: list[dict]) -> list[float]:
+def r16_policy_pack_check(pk: list[FullFeaturePack]) -> list[float]:
     return [round((p["s_a"] + p["s_c"] + p["s_g"]) / 3.0, 2) for p in pk]
 
 
@@ -560,7 +565,7 @@ def l04_audit_reason_v2(
         for e, p, d, k in zip(ens, pol, dec, pk)
     ]
 
-def l05_portfolio_value(rows: Iterator[dict]) -> PortfolioValue:
+def l05_portfolio_value(rows: Iterator[PortfolioOrderRow]) -> PortfolioValue:
     counts = {"approve": 0, "review": 0, "block": 0}
     n = 0
     tot = 0.0

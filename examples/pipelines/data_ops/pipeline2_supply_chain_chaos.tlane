@@ -49,13 +49,40 @@ type SupplyOrder {
   qty: int
 }
 
+type SkewedPackResult {
+  id: str
+  cost: float
+  batch_len: int
+  fee: float
+}
+
+type OrderValidation {
+  sku: str
+  qty: int
+  valid: bool
+}
+
+type CustomsInfo {
+  sku: str
+  mode: str
+  cost: float
+  savings: float
+}
+
+type ShipmentLeg {
+  sku: str
+  leg: str
+  mode: str
+  cost: float
+}
+
 let marker_dir = "/tmp/fg_p2_supply_markers"
 
 // Subtest 1: Skewed costs + computed cost + callable cost
 let parcels $~= Parcel {
   computed_cost $= compute_dynamic_cost(parcels.weight_kg, parcels.priority)
   raw_res $= pack_skewed_raw(parcels.id, parcels.weight_cost)
-  comp_res $= pack_computed_cost(parcels.id, parcels.computed_cost)
+  comp_res $= pack_computed_cost(parcels.computed_cost)
   call_res $= pack_callable_cost(parcels.id, parcels.weight_kg, parcels.fragile)
 }
 

@@ -31,6 +31,85 @@ type ClinicalSample {
     n_calls_seed: int
 }
 
+type SampleQcMetrics {
+    qc_pass: bool
+    qc_grade: str
+    usable_depth: float
+}
+
+type CalledVariant {
+    variant_id: str
+    sample_id: str
+    cohort: str
+    panel: str
+    gene: str
+    chrom: str
+    pos: int
+    ref: str
+    alt: str
+    vaf: float
+    qual: float
+}
+
+type NormalizedAllele {
+    vtype: str
+    allele_len_delta: int
+    norm_pos: int
+}
+
+type GeneLocus {
+    exon: int
+    coding: bool
+    domain: str
+    vtype: str
+}
+
+type SiftPrediction {
+    sift: float
+    impl: str
+}
+
+type TranscriptAnnotation {
+    tx_id: str
+    variant_id: str
+    sample_id: str
+    gene: str
+    chrom: str
+    pos: int
+    ref: str
+    alt: str
+    cadd_score: float
+    transcript: str
+    canonical: bool
+    effect: str
+}
+
+type AcmgCriteria {
+    tags: list[str]
+    score_weight: int
+}
+
+type ActionabilityAudit {
+    actionable: bool
+    review_queue: str
+    note_len: int
+}
+
+type GeneBurdenRow {
+    id: str
+    gene: str
+    variant_count: int
+    high_cadd_count: int
+    max_cadd: float
+}
+
+type CohortReleaseRow {
+    id: str
+    tier: str
+    transcript_count: int
+    share: float
+}
+
 let samples $~= ClinicalSample {
     qc $= qc_sample_metrics(samples.mean_depth, samples.q30_rate)
 }

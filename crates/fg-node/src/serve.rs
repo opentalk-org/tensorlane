@@ -265,8 +265,15 @@ pub(crate) async fn send_blob(
         }
         return stream.send(Msg::Mark(Mark::End)).await;
     }
-    let at = at.ok_or_else(|| Error::NotFound(format!("blob {hash}: the request names no pack location")))?;
-    let span = blob_span(&at);
+    let (at, span) = match at {
+        Some(at) => (at, blob_span(&at)),
+        None => {
+            let span = fg_store::blobs::locate_any(store, &hash)
+                .await?
+                .ok_or_else(|| Error::NotFound(format!("blob {hash}")))?;
+            (fg_model::formats::blob_at(span), span)
+        }
+    };
     let range = range.start.min(span.len)..range.end.min(span.len);
     stream.send(Msg::BlobInfo(BlobInfo { hash, at, len: span.len })).await?;
     let mut from = range.start;

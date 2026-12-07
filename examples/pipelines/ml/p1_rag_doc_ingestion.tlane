@@ -26,6 +26,33 @@ type Document {
     size_bytes: int
 }
 
+type EnrichedMetadata {
+    domain: str
+    author_tier: str
+    priority_weight: float
+    lang_tag: str
+}
+
+type DocChunk {
+    chunk_idx: int
+    doc_type: str
+    doc_title: str
+    raw_chunk: str
+}
+
+type ChunkStatsRow {
+    token_count: int
+    quality: float
+    tier: str
+}
+
+type CorpusStats {
+    total_chunks: int
+    total_tokens: int
+    avg_quality: float
+    tiers: dict[str, int]
+}
+
 // Raw variable-size documents with blob paths and headers (seeded by generate_docs(260), +20 appended)
 let docs $~= Document {
     mime $= mime_detect(docs.file_path, docs.header)

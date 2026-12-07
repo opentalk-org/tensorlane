@@ -2,8 +2,8 @@
 
 import ./pipeline1_adtech_graph_composition.tlane
 
-worker graph_pool(ops = [normalize_bid, enrich_event_record, attribute_campaign, triage_alert], count = 2, memory = 512MB)
-worker fraud_pool(ops = [score_fraud], count = 1, memory = 512MB)
+worker graph_pool(ops = [normalize_bid, enrich_event_record, attribute_campaign, triage_alert], count = 2, ram = 512MB)
+worker fraud_pool(ops = [score_fraud], count = 1, ram = 512MB)
 
 run phase1_attribution(
   us_staged,

@@ -31,9 +31,9 @@ storage curated_clips(
 
 worker gpu_pool(
   ops    = [transcribe_teacher, embed_speaker, train_sft, generate_rollouts, grpo_step],
-  gpu    = env("GPU_PER_WORKER", default = gpu_per_worker),
+  vram   = env("GPU_VRAM", default = gpu_vram),
   cpu    = 2,
-  memory = env("GPU_MEM", default = gpu_mem),
+  ram    = env("GPU_MEM", default = gpu_mem),
   count  = env("GPU_COUNT", default = gpu_count),
 )
 
@@ -52,7 +52,7 @@ worker cpu_pool(
     eval_policy,
   ],
   cpu    = 2,
-  memory = 2GB,
+  ram    = 2GB,
   count  = 1,
 )
 

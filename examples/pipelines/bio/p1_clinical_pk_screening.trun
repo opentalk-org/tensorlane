@@ -6,7 +6,7 @@ tune estimate_pk_clearance(retries = 3)
 
 worker cpu_default(
     ops = [normalize_assay, estimate_pk_clearance, flag_toxicity_risk],
-    memory = 512MB,
+    ram = 512MB,
     count = 2,
 )
 

@@ -166,10 +166,8 @@ def make_readings(start_idx: int, count: int, n_devices: int = 40) -> list[dict]
                     "firmware": f"v2.{d % 4}.{step % 3}",
                     "rssi": -55 - (i % 35),
                     "battery_pct": round(max(5.0, 100.0 - (step % 90)), 2),
-                    "flags": {
-                        "overheat": base_temp > 58.0,
-                        "low_batt": (100.0 - (step % 90)) < 20.0,
-                    },
+                    "overheat": base_temp > 58.0,
+                    "low_batt": (100.0 - (step % 90)) < 20.0,
                 },
             }
         )
@@ -177,6 +175,29 @@ def make_readings(start_idx: int, count: int, n_devices: int = 40) -> list[dict]
 
 
 # ── Ops (14 total including views & values) ─────────────────────────────────────
+
+
+class SensorDiag(TypedDict):
+    firmware: str
+    rssi: int
+    battery_pct: float
+    overheat: bool
+    low_batt: bool
+
+
+class ReadingStreamRow(TypedDict):
+    id: str
+    device_id: str
+    ts: int
+    composite_risk: float | None
+
+
+class DeviceEnrichedRow(TypedDict):
+    device_id: str
+    zone: str
+    reading_count: int
+    avg_risk: float | None
+    anomaly_rows: int | None
 
 
 class DecodedPacket(TypedDict):
@@ -258,20 +279,21 @@ def calibrate_vib(raw_vib: float, voltage: float, decoded: DecodedPacket | None)
     return round(raw_vib * scale, 4)
 
 
-def extract_diag_score(diag: dict) -> DiagScore:
+def extract_diag_score(diag: SensorDiag) -> DiagScore:
     """Op 4: 1->1 nested struct feature extraction."""
     rssi = diag["rssi"]
     batt = diag["battery_pct"]
-    flags = diag["flags"]
+    overheat = diag["overheat"]
+    low_batt = diag["low_batt"]
     penalty = 0.0
-    if flags["overheat"]:
+    if overheat:
         penalty += 0.45
-    if flags["low_batt"]:
+    if low_batt:
         penalty += 0.25
     if rssi < -80:
         penalty += 0.15
     health = max(0.0, round(1.0 - penalty - max(0.0, (80.0 - batt) * 0.003), 4))
-    return {"health": health, "rssi": rssi, "flagged": bool(flags["overheat"] or flags["low_batt"])}
+    return {"health": health, "rssi": rssi, "flagged": bool(overheat or low_batt)}
 
 
 def batch_fft_features(
@@ -379,7 +401,7 @@ FRESH_ROLL = RollState(window=[], count=0, anomalies=0)
 
 
 def device_rolling_anomaly(
-    rows: Iterator[dict], state: RollState = FRESH_ROLL
+    rows: Iterator[ReadingStreamRow], state: RollState = FRESH_ROLL
 ) -> Iterator[RollingAlert | RollState]:
     """Op 9: by='device_id' streaming rolling-window (W=20) z-score detector with checkpoints."""
     win = list(state.window)
@@ -417,7 +439,7 @@ def device_rolling_anomaly(
     yield RollState(window=list(win), count=cnt, anomalies=anom_cnt)
 
 
-def fleet_health_summary(rows: Iterator[dict]) -> FleetHealthSummary:
+def fleet_health_summary(rows: Iterator[DeviceEnrichedRow]) -> FleetHealthSummary:
     """Op 13: Global fleet-health Value op consuming device_enriched_view."""
     devs = list(rows)
     if not devs:
@@ -443,7 +465,7 @@ def fleet_health_summary(rows: Iterator[dict]) -> FleetHealthSummary:
     }
 
 
-def zone_risk_report(rows: Iterator[dict]) -> dict[str, ZoneRiskEntry]:
+def zone_risk_report(rows: Iterator[DeviceEnrichedRow]) -> dict[str, ZoneRiskEntry]:
     """Op 14 (single-use WIP op): Ad-hoc per-zone risk breakdown."""
     zones: dict[str, dict] = {}
     for r in rows:

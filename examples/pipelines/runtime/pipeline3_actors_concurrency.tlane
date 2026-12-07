@@ -8,12 +8,23 @@ from python("./pipeline3_actors_concurrency.py") import (
   OrderBookActor as TimedOrderBookActor,
   ResumableRiskActor,
   slow_risk_v1,
-  slow_risk_v2,
 )
 
 type JobInput {
   id: str
   x: int
+}
+
+type OrderBookSnapshot {
+  seq: int
+  cash: int
+  open: int
+}
+
+type RiskStateView {
+  balances: dict[str, int]
+  seq: int
+  pid: int
 }
 
 // Stateful actors (Tests 1-6)

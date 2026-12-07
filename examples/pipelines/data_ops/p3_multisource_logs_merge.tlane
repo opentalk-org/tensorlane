@@ -17,20 +17,36 @@ from python("./p3_multisource_logs_merge.py") import (
     security_posture_value,
 )
 
-// Root table schemas & union alias owned by .tlane
+// Root table & op schemas owned by .tlane
+type WebHeaders {
+    user_agent: str
+    host: str
+    x_forwarded_for: str
+    tls_version: str
+    tls_cipher: str
+    tls_ja3: str
+}
+
 type WebLog {
     id: str
     ts: int
     raw_line: str
-    headers: json
+    headers: WebHeaders
     body_blob: str
+}
+
+type AuthContext {
+    idp: str
+    device_trust: str
+    country: str
+    asn: int
 }
 
 type AuthLog {
     id: str
     ts: int
     raw_token: str
-    context: json
+    context: AuthContext
 }
 
 type DbLog {
@@ -41,6 +57,95 @@ type DbLog {
 }
 
 type LogRecord = WebLog | AuthLog | DbLog
+
+type ParsedWebLog {
+    src_ip: str
+    user_id: str
+    method: str
+    path: str
+    status: int
+    latency_ms: int
+    ua: str
+    payload_bytes: int
+}
+
+type WebIpIntel {
+    threat_score: float
+    is_tor_exit: bool
+}
+
+type ScoredEvent {
+    user_id: str
+    src_ip: str
+    action: str
+    risk_score: float
+    payload_bytes: int
+    is_suspicious: bool
+}
+
+type ParsedAuthLog {
+    user_id: str
+    src_ip: str
+    action: str
+    mfa: bool
+    device_trust: str
+    country: str
+    payload_bytes: int
+}
+
+type AuthIpIntel {
+    threat_score: float
+    geo_anomaly: bool
+}
+
+type ParsedDbLog {
+    user_id: str
+    src_ip: str
+    db_op: str
+    rows_scanned: int
+    touches_secrets: bool
+    payload_bytes: int
+}
+
+type CanonicalEvent {
+    id: str
+    ts: int
+    user_id: str
+    src_ip: str
+    source_kind: str
+    action: str
+    risk_score: float
+    payload_bytes: int
+    is_suspicious: bool
+}
+
+type UserSessionState {
+    seen_sources: list[str]
+    events: int
+    max_risk: float
+    suspicious_cnt: int
+    total_bytes: int
+}
+
+type UserSessionAlert {
+    id: str
+    user_id: str
+    latest_source: str
+    sources_touched: int
+    events_in_session: int
+    suspicious_cnt: int
+    max_risk: float
+    total_kb: float
+}
+
+type SecurityPosture {
+    total_events: int
+    high_risk_events: int
+    distinct_risky_users: int
+    by_source: dict[str, int]
+    total_payload_mb: float
+    max_risk: float
+}
 
 // Source 1: Web access logs (1,500 wide rows, ~3-5 KB payload)
 let web_logs $~= WebLog {

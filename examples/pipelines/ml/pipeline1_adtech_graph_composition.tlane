@@ -54,6 +54,26 @@ type AttributionState {
   seen: int
 }
 
+type BidInfo {
+  usd: float
+  region: str
+  high_value: bool
+}
+
+type EnrichedEvent {
+  event_type: str
+  campaign_id: str
+  region: str
+  usd: float
+  risk: float
+  revenue_usd: float
+}
+
+type StagedEvent {
+  campaign_id: str
+  enriched: EnrichedEvent
+}
+
 type AttributionEvent = ImpressionMetric | ConversionMetric | FraudAlert | AttributionState
 
 fn regional_pipeline(events_tbl) {
@@ -88,7 +108,7 @@ fn regional_pipeline(events_tbl) {
 
   let triage $= {
     from alerts
-    value $= triage_alert(alerts)
+    value $= triage_alert(alerts.region, alerts.campaign_id, alerts.severity, alerts.max_risk)
   }
 
   return (staged, impressions, conversions, alerts, triage, raw_stream)

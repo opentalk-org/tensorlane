@@ -152,6 +152,57 @@ type VariantInput {
     aa_alt: str
 }
 
+type QcVariantRow {
+    id: str
+    patient_id: str
+    chrom: str
+    pos: int
+    ref: str
+    alt: str
+    flank_seq: str
+    depth: int
+    qual: float
+    gnomad_af: float
+    cadd_raw: float
+    gene: str
+    transcript_pos: int
+    exon_dist: int
+    aa_ref: str
+    aa_alt: str
+    gc_content: float
+    allele_balance: float
+    depth_confidence: float
+    indel_severity: float
+    qc_score: float
+}
+
+type GeneFinding {
+    id: str
+    variant_id: str
+    patient_id: str
+    gene: str
+    acmg_cls: str
+    cal_prob: float
+    actionability: float
+    therapy: str
+    rank_in_variant: int
+}
+
+type GeneFindingRow {
+    gf_evidence_tier: str
+    gf_trial_eligible: bool
+    gf_net_benefit: float
+    gene: str
+}
+
+type CohortSummary {
+    total_findings: int
+    tier1_count: int
+    trial_eligible_count: int
+    mean_net_benefit: float
+    top_genes: list[str]
+}
+
 let patients $~= Patient
 
 # Stage 1: Variant QC & Sequence Feature Extraction (12 ops)

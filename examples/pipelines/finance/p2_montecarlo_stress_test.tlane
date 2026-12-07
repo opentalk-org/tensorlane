@@ -28,6 +28,27 @@ type Portfolio {
     divisor: float
 }
 
+type McScenario {
+    pf_id: str
+    scen_idx: int
+    shock_regime: str
+    risk_budget: float
+    returns: list[float]
+}
+
+type VarMetrics {
+    var95: float
+    var99: float
+    cvar99: float
+}
+
+type PortfolioBookSummary {
+    n_portfolios: int
+    mean_peak_sev: float
+    max_peak_sev: float
+    p90_peak_sev: float
+}
+
 // 80 portfolios with variable scenario fanout 10..300 (seeded by make_portfolios())
 let portfolios $~= Portfolio {
 

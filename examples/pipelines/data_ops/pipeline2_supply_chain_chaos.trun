@@ -14,7 +14,7 @@ tune flaky_timeout_batch(batch = Batch(max_items = 4, wait = 20ms), timeout = 60
 worker tight_pool(
   ops = [stage1_validate, stage2a_air, stage2b_sea, stage3_customs, stage4_expand],
   count = 1,
-  memory = 512MB,
+  ram = 512MB,
 )
 
 run subtest1_skewed(parcels)

@@ -33,7 +33,7 @@ class LedgerLeg(TypedDict):
     abs_cents: int
 
 
-def risk_classify(notional_cents: int, currency: str, fee_tier: str) -> RiskInfo:
+def risk_classify(notional_cents: int, _currency: str, fee_tier: str) -> RiskInfo:
     """1->1 computed column returning structured risk & fee info."""
     bps_map = {"VIP": 5, "STD": 15, "RETAIL": 30}
     bps = bps_map.get(fee_tier, 25)

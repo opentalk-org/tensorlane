@@ -31,12 +31,19 @@ op score_pathogenicity = PathogenicityScorerV2(
 
 # ── Root table schemas & bindings ─────────────────────────────────────────────
 
+type SeqMeta {
+    instrument: str
+    flowcell: str
+    read_len: int
+    target_depth: int
+}
+
 type WesSample {
     id: str
     patient_code: str
     panel: str
     raw_reads_blob: bytes
-    seq_meta: json
+    seq_meta: SeqMeta
 }
 
 type GenePanelRule {
@@ -46,6 +53,108 @@ type GenePanelRule {
     clinical_tier: str
     inheritance: str
     pathogenic_cutoff: float
+}
+
+type DecompressQc {
+    raw_bytes: int
+    gc_frac: float
+    comp_ratio: float
+    read_count: int
+    digest: str
+    qc_pass: bool
+}
+
+type ChromDepth {
+    chrom: str
+    depth: float
+}
+
+type AlignmentMetrics {
+    trimmed_bytes: int
+    mapped_pct: float
+    mean_depth: float
+    chrom_depths: list[ChromDepth]
+    align_sig: str
+}
+
+type VariantCall {
+    id: str
+    sample_id: str
+    panel: str
+    chrom: str
+    pos: int
+    gene: str
+    ref: str
+    alt: str
+    alt_reads: int
+    ref_reads: int
+    map_qual: float
+}
+
+type AlleleFreq {
+    vaf: float
+    total_depth: int
+    strand_bias: float
+    high_conf: bool
+}
+
+type ConsequenceAnnotation {
+    consequence: str
+    is_lof: bool
+    hgvs_tag: str
+}
+
+type StructuralEvent {
+    id: str
+    sample_id: str
+    chrom: str
+    gene: str
+    sv_type: str
+    length_kb: float
+    copy_number: int
+}
+
+type SvImpact {
+    score: float
+    disruptive: bool
+}
+
+type ClinicalFinding {
+    id: str
+    sample_id: str
+    chrom: str
+    gene: str
+    finding_type: str
+    severity_score: float
+}
+
+type ChromBurden {
+    id: str
+    chrom: str
+    variant_count: int
+    high_path_count: int
+    mean_pathogenicity: float
+}
+
+type ChromState {
+    chrom: str
+    count: int
+    sum_path: float
+    high_count: int
+}
+
+type CohortAlleleStats {
+    total_variants: int
+    mean_vaf: float
+    mean_pathogenicity: float
+    high_conf_variants: int
+}
+
+type SampleReport {
+    id: str
+    sample_id: str
+    panel: str
+    report_json: str
 }
 
 let samples $~= WesSample {

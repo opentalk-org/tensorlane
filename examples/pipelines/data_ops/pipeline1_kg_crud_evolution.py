@@ -18,9 +18,9 @@ TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 # ── Pure-Python Ops ─────────────────────────────────────────────────────────────
 
 
-class DocMeta(TypedDict, total=False):
+class DocMeta(TypedDict):
     author: str
-    dept: str
+    dept: str | None
     tier: int | None
 
 
@@ -57,7 +57,7 @@ class KgEdge(TypedDict):
     seq: int
 
 
-def normalize_doc(doc_id: str, body: str | None, meta: DocMeta | None) -> NormalizedDoc:
+def normalize_doc(body: str | None, meta: DocMeta | None) -> NormalizedDoc:
     text = (body or "").strip().lower()
     author = (meta or {}).get("author", "unknown")
     dept = (meta or {}).get("dept", "none")
@@ -71,7 +71,7 @@ def normalize_doc(doc_id: str, body: str | None, meta: DocMeta | None) -> Normal
     }
 
 
-def compute_fingerprint(doc_id: str, norm: NormalizedDoc, score: float | None, tags: list[str] | None) -> str:
+def compute_fingerprint(norm: NormalizedDoc, score: float | None, tags: list[str] | None) -> str:
     t_repr = ",".join(
         f"{x.get('k', '')}:{x.get('w', '')}" if isinstance(x, dict) else str(x)
         for x in (tags or [])

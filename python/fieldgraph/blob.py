@@ -250,7 +250,7 @@ class Blob(_Base):
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 at_hex = entry.get("at")
                 at_bytes = bytes.fromhex(at_hex) if at_hex else None
-                member = Blob.at(root, entry["h"], at_bytes, None, self._fetch)
+                member = Blob.at(os.path.dirname(root), entry["h"], at_bytes, None, self._fetch)
                 src = os.fspath(member)
                 try:
                     os.link(src, dst)

@@ -141,22 +141,6 @@ fn read_parquet_batches(path: &Path) -> Result<Vec<RecordBatch>> {
 
 pub use crate::lane_status::check_overwrite_guards;
 
-/// Return the primary table name for a resolved target spec (used by `preview`).
-pub(crate) fn first_resolved_table(lowered: &Lowered, spec: &str) -> String {
-    let pick = |t: &fg_logic::ir::Target| match t {
-        fg_logic::ir::Target::Table(s)
-        | fg_logic::ir::Target::Value(s)
-        | fg_logic::ir::Target::Writer { table: s, .. } => s.clone(),
-        fg_logic::ir::Target::Column { table, .. } => table.clone(),
-    };
-    match fg_lane::resolve_target(lowered, spec) {
-        fg_lane::ResolvedTarget::Targets(ts) => ts.iter().next().map(pick).unwrap_or_else(|| spec.to_owned()),
-        fg_lane::ResolvedTarget::Run(r) => {
-            lowered.runs[&r].targets.iter().next().map(pick).unwrap_or_else(|| spec.to_owned())
-        }
-    }
-}
-
 /// Assign deterministic `_id`s to inline literal rows (preserving explicit `_id`/`id`, otherwise
 /// content-hashing the canonical JSON row with BLAKE3 and disambiguating exact duplicates).
 fn prepare_inline_rows(rows: &[Value]) -> Vec<(String, Value)> {

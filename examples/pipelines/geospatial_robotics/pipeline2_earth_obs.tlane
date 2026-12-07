@@ -84,7 +84,7 @@ fn alerts_pipeline_graph(src_tbl) {
     let crop_alerts $= {
         from raw[CropAlert]
 
-        urgency $= score_alert_urgency(crop_alerts)
+        urgency $= score_alert_urgency(crop_alerts.severity, crop_alerts.score)
         payload $= dispatch_alert_payload(
             crop_alerts.parcel_id,
             crop_alerts.code,

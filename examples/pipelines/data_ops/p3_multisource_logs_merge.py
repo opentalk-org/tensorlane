@@ -135,7 +135,9 @@ def make_web_logs(start: int, count: int) -> list[dict]:
                     "user_agent": "sqlmap/1.7" if susp else "Mozilla/5.0 Chrome/120.0",
                     "host": "api.corp.internal",
                     "x_forwarded_for": ip,
-                    "tls": {"version": "TLS1.3", "cipher": "AES256-GCM", "ja3": f"ja3-{i % 19:02d}"},
+                    "tls_version": "TLS1.3",
+                    "tls_cipher": "AES256-GCM",
+                    "tls_ja3": f"ja3-{i % 19:02d}",
                 },
                 "body_blob": f"{{\"req_id\":{i},\"pad\":\"{pad_base[:1800 + (i % 600)]}\"}}",
             }
@@ -172,7 +174,8 @@ def make_auth_logs(start: int, count: int) -> list[dict]:
                 "context": {
                     "idp": "okta-prod",
                     "device_trust": "unmanaged" if susp else "corp-mdm",
-                    "geo": {"country": "RU" if susp else "US", "asn": 64512 + (i % 40)},
+                    "country": "RU" if susp else "US",
+                    "asn": 64512 + (i % 40),
                 },
             }
         )
@@ -216,6 +219,22 @@ def make_db_logs(start: int, count: int) -> list[dict]:
 
 
 # ── Per-Source Ops ──────────────────────────────────────────────────────────────
+
+
+class WebHeaders(TypedDict):
+    user_agent: str
+    host: str
+    x_forwarded_for: str
+    tls_version: str
+    tls_cipher: str
+    tls_ja3: str
+
+
+class AuthContext(TypedDict):
+    idp: str
+    device_trust: str
+    country: str
+    asn: int
 
 
 class ParsedWebLog(TypedDict):
@@ -299,7 +318,7 @@ class SecurityPosture(TypedDict):
     max_risk: float
 
 
-def parse_web_log_v1(raw_line: str, headers: dict, body_blob: str) -> ParsedWebLog:
+def parse_web_log_v1(raw_line: str, headers: WebHeaders, body_blob: str) -> ParsedWebLog:
     """Op 1 (v1): Parse web access log line."""
     parts = raw_line.split()
     if len(parts) < 6:
@@ -316,7 +335,7 @@ def parse_web_log_v1(raw_line: str, headers: dict, body_blob: str) -> ParsedWebL
     }
 
 
-def parse_web_log_v2(raw_line: str, headers: dict, body_blob: str) -> ParsedWebLog:
+def parse_web_log_v2(raw_line: str, headers: WebHeaders, body_blob: str) -> ParsedWebLog:
     """Op 1 (v2 overwritten during WIP): Also flags admin path prefix explicitly."""
     parts = raw_line.split()
     if len(parts) < 6:
@@ -366,7 +385,7 @@ def score_web_risk(parsed: ParsedWebLog | None, ip_intel: WebIpIntel | None) -> 
     }
 
 
-def parse_auth_log(raw_token: str, context: dict) -> ParsedAuthLog:
+def parse_auth_log(raw_token: str, context: AuthContext) -> ParsedAuthLog:
     """Op 5: Parse auth token JSON + context."""
     obj = json.loads(raw_token)
     return {
@@ -375,7 +394,7 @@ def parse_auth_log(raw_token: str, context: dict) -> ParsedAuthLog:
         "action": str(obj["action"]),
         "mfa": bool(obj["mfa"]),
         "device_trust": context["device_trust"],
-        "country": context["geo"]["country"],
+        "country": context["country"],
         "payload_bytes": len(raw_token),
     }
 
@@ -518,7 +537,7 @@ FRESH_SESSION = UserSessionState(
 
 
 def user_session_stream(
-    rows: Iterator[dict], state: UserSessionState = FRESH_SESSION
+    rows: Iterator[CanonicalEvent], state: UserSessionState = FRESH_SESSION
 ) -> Iterator[UserSessionAlert | UserSessionState]:
     """Op 13: by='user_id' cross-source session timeline & lateral-movement detector."""
     sources = set(state.seen_sources)
@@ -567,7 +586,7 @@ def user_session_stream(
     )
 
 
-def security_posture_value(rows: Iterator[dict]) -> SecurityPosture:
+def security_posture_value(rows: Iterator[CanonicalEvent]) -> SecurityPosture:
     """Op 15: Global Value op summarizing high-risk events across all 3 sources."""
     by_src: dict[str, int] = {}
     users: set[str] = set()

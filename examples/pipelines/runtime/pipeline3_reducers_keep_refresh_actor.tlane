@@ -41,6 +41,34 @@ type SensorReading {
   corrupt: bool
 }
 
+type FeatureStats {
+  mean: float
+  std: float
+  n: int
+  min_x: float
+  max_x: float
+}
+
+type CalibParams {
+  center: float
+  scale: float
+  n: int
+}
+
+type NormalizedFeature {
+  z: float
+  v_norm: tensor
+  ver: str
+}
+
+type ExpandedChunk {
+  id: str
+  parent_id: str
+  idx: int
+  score: int
+  ver: str
+}
+
 let log_path = "/tmp/fg_p3_red_events.log"
 let actor_log_path = "/tmp/fg_p3_red_actor.log"
 

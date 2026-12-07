@@ -57,6 +57,71 @@ type DrugRule {
     clinical_note: str
 }
 
+type ParsedHgvs {
+    chrom_num: int
+    variant_type: str
+    length_delta: int
+    is_snv: bool
+    hgvs_key: str
+}
+
+type QcMetrics {
+    vaf: float
+    qc_score: float
+    qc_pass: bool
+}
+
+type ConsequenceScore {
+    impact_score: float
+    consequence_class: str
+}
+
+type PathogenicityScore {
+    score: float
+    acmg_class: str
+    actionable: bool
+}
+
+type ClinvarAnnotation {
+    clinvar_stars: int
+    clinvar_sig: str
+    reviewed: bool
+}
+
+type ProteinDomain {
+    domain_id: str
+    ddg_kcal: float
+    in_active_site: bool
+}
+
+type CohortRiskSummary {
+    total_candidates: int
+    mean_path_score: float
+    mean_gene_risk: float
+    top_pathway: str
+}
+
+type DosingRec {
+    rec_id: str
+    variant_id: str
+    gene: str
+    pos: int
+    alt: str
+    hgvs_key: str
+    consequence_class: str
+    priority: float
+    evidence_stars: int
+}
+
+type GeneBurden {
+    id: str
+    gene: str
+    rec_count: int
+    unique_variants: int
+    max_priority: float
+    mean_priority: float
+}
+
 let variants $~= VariantCall {
     parsed $= parse_hgvs(variants.chrom, variants.pos, variants.ref, variants.alt)
     qc $= qc_metrics(variants.depth, variants.alt_reads, variants.qual, variants.mq)
@@ -96,6 +161,7 @@ let gene_summary $= sql`
 let high_impact_candidates $= sql`
     SELECT
         var._id AS _id,
+        var.__fg_h AS __fg_h,
         var.gene AS gene,
         var.pos AS pos,
         var.alt AS alt,

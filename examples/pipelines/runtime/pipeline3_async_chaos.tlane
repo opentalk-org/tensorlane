@@ -14,6 +14,21 @@ type AsyncDoc {
   text: str
 }
 
+type EnrichedDoc {
+  doc_id: str
+  cat: str
+  score: int
+  tag: str
+}
+
+type Finding {
+  fid: str
+  doc_id: str
+  category: str
+  label: str
+  score: int
+}
+
 let docs $~= AsyncDoc {
   enriched $= enrich_doc(docs.id, docs.category, docs.text)
 }

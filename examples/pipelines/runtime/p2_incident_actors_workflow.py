@@ -285,7 +285,7 @@ class EscalationSummary(TypedDict):
     p2: int
     paged: int
     total_hi: int
-    top_services: list[tuple[str, int]]
+    top_services: dict[str, int]
 
 
 class SlaBreachSummary(TypedDict):
@@ -497,7 +497,7 @@ FRESH_DEDUP = DedupState(last_ts=0, last_score=-1.0, emitted=0)
 
 
 def dedup_alerts_stream(
-    rows: Iterator[dict], state: DedupState = FRESH_DEDUP
+    rows: Iterator[ClassifiedAlert], state: DedupState = FRESH_DEDUP
 ) -> Iterator[DedupedAlert | DedupState]:
     """Op 6: by='fingerprint' stream deduplicator with 180s suppression window."""
     last_ts = state.last_ts
@@ -591,7 +591,7 @@ def estimate_blast_radius(
     }
 
 
-def escalation_stream_agg(rows: Iterator[dict]) -> EscalationSummary:
+def escalation_stream_agg(rows: Iterator[ClassifiedAlert]) -> EscalationSummary:
     """Op 12: Stream -> Value summary of high-severity alerts from deduped_alerts."""
     p1 = 0
     p2 = 0
@@ -612,7 +612,7 @@ def escalation_stream_agg(rows: Iterator[dict]) -> EscalationSummary:
             paged += 1
         svc = r["service"]
         by_svc[svc] = by_svc.get(svc, 0) + 1
-    top_svc = sorted(by_svc.items(), key=lambda kv: -kv[1])[:3]
+    top_svc = dict(sorted(by_svc.items(), key=lambda kv: -kv[1])[:3])
     return {
         "deduped": total_dd,
         "p1": p1,
@@ -623,7 +623,7 @@ def escalation_stream_agg(rows: Iterator[dict]) -> EscalationSummary:
     }
 
 
-def sla_breach_summary(rows: Iterator[dict]) -> SlaBreachSummary:
+def sla_breach_summary(rows: Iterator[BlastRadius]) -> SlaBreachSummary:
     """Op 13 (single-use WIP op): Summarize customer-visible blast radius across teams."""
     by_team: dict[str, int] = {}
     cust_vis = 0

@@ -25,12 +25,12 @@ worker row_pool(
         dosing_recommendations,
     ],
     cpu = 1,
-    memory = 512MB,
+    ram = 512MB,
     count = 2,
 )
-worker stream_cohort(ops = [cohort_risk_summary], cpu = 0.5, memory = 256MB, count = 1)
-worker stream_burden(ops = [gene_burden_rank], cpu = 0.5, memory = 256MB, count = 1)
-worker io_pool(ops = [clinvar_enrich], cpu = 0.5, memory = 256MB, count = 1)
+worker stream_cohort(ops = [cohort_risk_summary], cpu = 0.5, ram = 256MB, count = 1)
+worker stream_burden(ops = [gene_burden_rank], cpu = 0.5, ram = 256MB, count = 1)
+worker io_pool(ops = [clinvar_enrich], cpu = 0.5, ram = 256MB, count = 1)
 
 run p1_stage_a(variants, gene_panel, drug_rules, gene_summary, high_impact_candidates)
 run p1_stage_b(cohort_val, dosing_recs, gene_burden)

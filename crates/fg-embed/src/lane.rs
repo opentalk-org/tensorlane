@@ -1,6 +1,6 @@
 //! Shared `.lane` check, plan, run, preview, trace, and JSON-batch helpers for `fg` CLI and `fg-py`.
 
-use crate::lane_seed::{first_resolved_table, seed_tables};
+use crate::lane_seed::seed_tables;
 use crate::{Client, Config, Embed, unexpected};
 use arrow_array::Array;
 use arrow_array::cast::AsArray;
@@ -200,44 +200,6 @@ pub async fn run_lowered_scratch(
     Ok(job)
 }
 
-/// Run a target in scratch mode on `limit` rows (or specific `_id`s) and return rows and errors as JSON.
-pub async fn preview(client: &Client, target_spec: &str, limit: usize, ids: Vec<String>) -> Result<Value> {
-    let (path, target) = split_target_spec(target_spec);
-    let (_, lowered) = lower_file(&path, false)?;
-    let target_name = target
-        .or_else(|| first_target_name(&lowered))
-        .ok_or_else(|| Error::Invalid("preview requires a target (e.g. file.lane::table)".into()))?;
-    let table_name = first_resolved_table(&lowered, &target_name);
-
-    let (_tmp, scratch) = open_scratch(lowered.project.as_deref()).await?;
-    seed_scratch_roots(client, &scratch, &lowered, limit, &ids).await?;
-
-    let opts = LaneRunOpts {
-        target: Some(target_name.clone()),
-        limit: ids.is_empty().then_some(limit as u64),
-        scratch: true,
-        ..Default::default()
-    };
-    let job = run_lowered(&scratch, None, &lowered, &opts).await?;
-    let state = scratch.wait(&job).await?;
-
-    let rows =
-        query_json_or_empty(&scratch, &format!("SELECT * FROM {} LIMIT {limit}", quote_ident(&table_name)))
-            .await?;
-    let err_sql = format!(
-        "SELECT job, op, call, attempts, error_type, message, traceback, time, _id \
-         FROM fg.errors WHERE job = '{job}' ORDER BY time"
-    );
-    let errors = query_json_or_empty(&scratch, &err_sql).await?;
-    Ok(json!({
-        "job": job.to_string(),
-        "state": format!("{state:?}").to_lowercase(),
-        "target": target_name,
-        "rows": rows,
-        "errors": errors,
-    }))
-}
-
 /// Trace a single row's provenance (`_id, _pos, _job, _parent, _call`), `fg.errors`, and `fg.logs`.
 pub async fn trace_row(client: &Client, table: &str, row_id: &str) -> Result<Value> {
     let (q_table, esc_id) = (quote_ident(table), escape_sql(row_id));
@@ -342,6 +304,15 @@ async fn run_lowered_in(
             let _ = client.rpc(rpc, vec![]).await;
         }
     }
+    for (name, node) in &lowered.graph.nodes {
+        if let (Name::View(v), Node::View { sql, params }) = (name, node)
+            && !v.starts_with('_')
+            && !graph.nodes.contains_key(name)
+        {
+            let rpc = Rpc::DefineView { name: v.clone(), sql: sql.clone(), params: params.clone(), ir: None };
+            let _ = client.rpc(rpc, vec![]).await;
+        }
+    }
     if let Some(lim) = opts.limit {
         ropts.limit = Some(lim);
     }
@@ -419,49 +390,6 @@ async fn open_scratch(project: Option<&str>) -> Result<(tempfile::TempDir, Embed
     let proj = project.unwrap_or("scratch").to_owned();
     embed.rpc(Rpc::Open { project: proj, store: Some(store) }, vec![]).await?;
     Ok((dir, embed))
-}
-
-async fn seed_scratch_roots(
-    prod: &Client,
-    scratch: &Embed,
-    lowered: &Lowered,
-    limit: usize,
-    ids: &[String],
-) -> Result<()> {
-    for tinit in &lowered.tables {
-        if !tinit.literal_rows.is_empty() || lowered.seeds.contains_key(&tinit.name) {
-            continue;
-        }
-        let q = quote_ident(&tinit.name);
-        let sql = if ids.is_empty() {
-            format!("SELECT * FROM {q} LIMIT {limit}")
-        } else {
-            let list = ids.iter().map(|i| format!("'{}'", escape_sql(i))).collect::<Vec<_>>().join(", ");
-            format!("SELECT * FROM {q} WHERE _id IN ({list})")
-        };
-        let rows = query_json_or_empty(prod, &sql).await?;
-        if rows.is_empty() {
-            continue;
-        }
-        let cleaned: Vec<Value> = rows
-            .into_iter()
-            .map(|mut v| {
-                if let Some(m) = v.as_object_mut() {
-                    if !m.contains_key("id")
-                        && let Some(id) = m.get("_id").cloned()
-                    {
-                        m.insert("id".into(), id);
-                    }
-                    m.retain(|k, _| !k.starts_with('_'));
-                }
-                v
-            })
-            .collect();
-        let batch = json_values_to_batch(&cleaned)?;
-        let rpc = Rpc::Define { table: tinit.name.clone(), options: tinit.options.clone() };
-        scratch.rpc(rpc, vec![batch]).await?;
-    }
-    Ok(())
 }
 
 async fn query_json_or_empty(client: &Client, sql: &str) -> Result<Vec<Value>> {
@@ -622,14 +550,6 @@ fn prune_report(report: &CheckReport, reachable_ops: &BTreeSet<String>) -> Check
     let mut out = report.clone();
     out.ops.retain(|name, info| reachable_ops.contains(name) || reachable_ops.contains(&info.local_name));
     out
-}
-
-fn first_target_name(lowered: &Lowered) -> Option<String> {
-    lowered.graph.targets.iter().next().map(|t| match t {
-        Target::Table(s) | Target::Value(s) => s.clone(),
-        Target::Column { table, column } => format!("{table}.{column}"),
-        Target::Writer { table, .. } => table.clone(),
-    })
 }
 
 fn format_diags(diags: Vec<fg_lane::Diag>) -> Error {

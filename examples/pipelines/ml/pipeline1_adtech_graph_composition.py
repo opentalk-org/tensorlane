@@ -71,14 +71,8 @@ class EnrichedEvent(TypedDict):
 
 
 class StagedEvent(TypedDict):
-    enriched: EnrichedEvent
-
-
-class FraudAlertRow(TypedDict):
-    region: str
     campaign_id: str
-    severity: str
-    max_risk: float
+    enriched: EnrichedEvent
 
 
 # ── Ops ─────────────────────────────────────────────────────────────────────────
@@ -199,9 +193,9 @@ def attribute_campaign(
         )
 
 
-def triage_alert(alert: FraudAlertRow) -> str:
-    """Consumes FraudAlert rows directly as a dict."""
-    return f"{alert['region']}|{alert['campaign_id']}|{alert['severity']}|{alert['max_risk']:.2f}"
+def triage_alert(region: str, campaign_id: str, severity: str, max_risk: float) -> str:
+    """Format FraudAlert fields for triage."""
+    return f"{region}|{campaign_id}|{severity}|{max_risk:.2f}"
 
 
 # ── Seed Helpers ────────────────────────────────────────────────────────────────

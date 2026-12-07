@@ -16,6 +16,25 @@ type Shipment {
     weight_kg: float
 }
 
+type HsClassification {
+    hs_code: str
+    chapter: str
+    effective_rate: float
+    schedule_ver: str
+}
+
+type ShipmentAuditRow {
+    declared_value_usd: float
+    duty: float
+}
+
+type ExposureAudit {
+    shipment_count: int
+    total_value_usd: float
+    total_duty_usd: float
+    high_duty_count: int
+}
+
 # Editable root table (seeded with 120 rows by make_shipments(120) in Python)
 let shipments $~= Shipment {
     hs $= classify_hs(shipments.description, shipments.origin_country)

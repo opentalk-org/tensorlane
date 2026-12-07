@@ -103,8 +103,18 @@ class SharpeSummary(TypedDict):
     max_dd: float
 
 
+class BarStreamRow(TypedDict):
+    id: str
+    ticker: str
+    bar_idx: int
+    close_px: float
+    ret: float
+    log_vol: float
+    spread_cost: float
+
+
 def ema_vol_stream(
-    rows: Iterator[dict], state: EmaState = FRESH_EMA
+    rows: Iterator[BarStreamRow], state: EmaState = FRESH_EMA
 ) -> Iterator[EmaBar | EmaState]:
     """Stateful per-ticker fast/slow EMA and EWMA volatility stream."""
     fast = dict(state.fast)

@@ -402,10 +402,10 @@ def _generate_crop_alerts(
         )
 
 
-def _score_alert_urgency(alert: dict[str, object]) -> float:
-    """Takes a Table.of(CropAlert) bound directly as a row dict argument!"""
-    sev_w = {"high": 1.5, "medium": 1.0, "low": 0.4}[alert["severity"]]
-    return round(float(alert["score"]) * sev_w * 100.0, 2)
+def _score_alert_urgency(severity: str, score: float) -> float:
+    """Scores alert urgency from severity and score."""
+    sev_w = {"high": 1.5, "medium": 1.0, "low": 0.4}[severity]
+    return round(float(score) * sev_w * 100.0, 2)
 
 
 def _dispatch_alert_payload(parcel_id: str, code: str, severity: str, urgency: float) -> bytes:

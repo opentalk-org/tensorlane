@@ -15,7 +15,7 @@ from python("./p1_iot_telemetry_20k.py") import (
     zone_risk_report,
 )
 
-// Root table schemas owned by .tlane
+// Root table & op schemas owned by .tlane
 type Device {
     id: str
     device_id: str
@@ -23,6 +23,14 @@ type Device {
     model: str
     temp_offset: float
     vib_scale: float
+}
+
+type SensorDiag {
+    firmware: str
+    rssi: int
+    battery_pct: float
+    overheat: bool
+    low_batt: bool
 }
 
 type SensorReading {
@@ -33,7 +41,75 @@ type SensorReading {
     raw_vib: float
     voltage: float
     packet_hex: str
-    diag: json
+    diag: SensorDiag
+}
+
+type DecodedPacket {
+    ok: bool
+    recovered: bool
+    crc: int
+}
+
+type DiagScore {
+    health: float
+    rssi: int
+    flagged: bool
+}
+
+type FftFeatures {
+    temp_dev: float
+    vib_dev: float
+    spectral_energy: float
+}
+
+type AnomalyFlag {
+    is_anomaly: bool
+    severity: str
+}
+
+type ReadingStreamRow {
+    id: str
+    device_id: str
+    ts: int
+    composite_risk: float?
+}
+
+type RollState {
+    window: list[float]
+    count: int
+    anomalies: int
+}
+
+type RollingAlert {
+    id: str
+    device_id: str
+    ts: int
+    risk: float
+    roll_mean: float
+    z_score: float
+    seq_in_dev: int
+}
+
+type DeviceEnrichedRow {
+    device_id: str
+    zone: str
+    reading_count: int
+    avg_risk: float?
+    anomaly_rows: int?
+}
+
+type FleetHealthSummary {
+    devices: int
+    total_readings: int
+    total_anomalies: int
+    fleet_score: float
+    worst_zone: str
+}
+
+type ZoneRiskEntry {
+    devices: int
+    anomalies: int
+    avg_risk: float
 }
 
 // Editable root table (seeded by make_devices(40))

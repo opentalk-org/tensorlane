@@ -33,6 +33,22 @@ type Trade {
   fee_tier: str
 }
 
+type RiskInfo {
+  fee_cents: int
+  risk_band: str
+}
+
+type LedgerLeg {
+  id: str
+  trade_id: str
+  account_id: str
+  counterparty_id: str
+  leg_type: str
+  currency: str
+  signed_cents: int
+  abs_cents: int
+}
+
 let accounts $~= Account
 let fx_rates $~= FxRate
 

@@ -292,6 +292,12 @@ class DocChunk(TypedDict):
     raw_chunk: str
 
 
+class ChunkStatsRow(TypedDict):
+    token_count: int
+    quality: float
+    tier: str
+
+
 class CorpusStats(TypedDict):
     total_chunks: int
     total_tokens: int
@@ -407,7 +413,7 @@ async def assign_tier(quality: float, token_count: int) -> str:
     return "drop"
 
 
-def corpus_stats(rows: Iterable[dict]) -> CorpusStats:
+def corpus_stats(rows: Iterable[ChunkStatsRow]) -> CorpusStats:
     """Stream N->1 Value op computing corpus-wide chunk statistics."""
     total_chunks = 0
     total_tokens = 0

@@ -18,7 +18,7 @@ worker bio_rows(
         flag_actionable,
     ],
     cpu = 0.25,
-    memory = 256MB,
+    ram = 256MB,
     count = 2,
 )
 worker bio_expand(
@@ -30,11 +30,11 @@ worker bio_expand(
         generate_sample_report,
     ],
     cpu = 0.25,
-    memory = 256MB,
+    ram = 256MB,
     count = 2,
 )
-worker bio_stream(ops = [per_chrom_burden], cpu = 0.25, memory = 256MB, count = 2)
-worker bio_reduce(ops = [cohort_allele_stats], cpu = 0.25, memory = 256MB, count = 1)
+worker bio_stream(ops = [per_chrom_burden], cpu = 0.25, ram = 256MB, count = 2)
+worker bio_reduce(ops = [cohort_allele_stats], cpu = 0.25, ram = 256MB, count = 1)
 
 run p2_dev_limit12(
     samples.qc,

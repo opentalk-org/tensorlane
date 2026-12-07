@@ -45,6 +45,94 @@ type FraudOrder {
     is_new_account: bool
 }
 
+type NormalizedOrder {
+    amount_usd: float
+    unit_usd: float
+    country_norm: str
+    is_crypto: bool
+}
+
+type ParsedPayment {
+    bin_prefix: str
+    avs_mismatch: bool
+    cvv_mismatch: bool
+    pay_risk: float
+}
+
+type DeviceFeatures {
+    fp_hash: str
+    buckets: list[int]
+    norm_sq: int
+}
+
+type IpIntel {
+    ip_country: str
+    is_vpn: bool
+    is_tor: bool
+    ip_score: float
+    latency_ms: float
+}
+
+type GatewayCheck {
+    gw_ok: bool
+    auth_code: str
+    gw_risk: float
+}
+
+type LineItem {
+    id: str
+    order_id: str
+    merchant: str
+    sku: str
+    unit_usd: float
+    idx: int
+}
+
+type VelocityState {
+    count: int
+    rolling_usd: float
+    last_ts: int
+}
+
+type VelocityOrderRow {
+    id: str
+    merchant: str
+    amount_cents: int?
+    order_ts: int?
+}
+
+type VelocityEvent {
+    id: str
+    merchant: str
+    order_id: str
+    seq: int
+    rolling_usd: float
+    dt_s: int
+    burst_ratio: float
+}
+
+type PortfolioOrderRow {
+    triage: str?
+    fraud_score: float?
+}
+
+type PortfolioSummary {
+    total: int
+    counts: dict[str, int]
+    mean_fraud_score: float
+}
+
+type LineItemSummaryRow {
+    item_risk: float?
+    unit_usd: float?
+}
+
+type LineItemSummary {
+    line_items: int
+    high_risk_items: int
+    total_unit_usd: float
+}
+
 // Editable merchant lookup table (seeded by make_merchants(40))
 let merchants $~= Merchant {
     tier $= merchant_tier(

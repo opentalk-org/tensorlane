@@ -39,7 +39,7 @@ fn audio_qc_stage(src, min_duration) {
     snr_db            $= compute_snr(clips.audio)
     (transcript, cer) $= transcribe_teacher(clips.audio, clips.speaker_id)
     clean_text         = normalize_text(clips.transcript)
-    embedding         $= embed_speaker(clips.audio)
+    embedding: list[float] $= embed_speaker(clips.audio)
     aux_snr           ~= compute_snr(clips.audio)
   }
   let summary $= summarize_qc(stream(clips))

@@ -19,15 +19,15 @@ worker fleet_rows(
         route_optimizer,
     ],
     cpu = 1,
-    memory = 512MB,
+    ram = 512MB,
     count = 2,
 )
-worker fleet_streams(ops = [fleet_health], cpu = 0.5, memory = 256MB, count = 1)
-worker actor_pool(ops = [charging_scheduler], cpu = 0.5, memory = 256MB, count = 1)
+worker fleet_streams(ops = [fleet_health], cpu = 0.5, ram = 256MB, count = 1)
+worker actor_pool(ops = [charging_scheduler], cpu = 0.5, ram = 256MB, count = 1)
 worker live_row_pool(
     ops = [classify_mission, dispatch_score, mission_dispatch_expand],
     cpu = 0.5,
-    memory = 256MB,
+    ram = 256MB,
     count = 1,
 )
 

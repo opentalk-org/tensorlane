@@ -31,6 +31,24 @@ type Sample {
     split_bucket: int
 }
 
+type ValSplitRow {
+    label_id: int
+    pred_prob: float
+    pred_label: int
+}
+
+type AccuracyEval {
+    n_val: int
+    accuracy: float
+    pred_dist: dict[int, int]
+}
+
+type CalibrationEval {
+    n_val: int
+    brier: float
+    logloss: float
+}
+
 // 2,000 ML text + numeric training examples (seeded by make_samples(2000), mutated via append/update/delete)
 let samples $~= Sample {
 

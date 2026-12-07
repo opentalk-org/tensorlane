@@ -134,6 +134,12 @@ def pred_class(pred_prob: float) -> int:
     return 1
 
 
+class ValSplitRow(TypedDict):
+    label_id: int
+    pred_prob: float
+    pred_label: int
+
+
 class AccuracyEval(TypedDict):
     n_val: int
     accuracy: float
@@ -146,7 +152,7 @@ class CalibrationEval(TypedDict):
     logloss: float
 
 
-def eval_accuracy(rows: Iterable[dict]) -> AccuracyEval:
+def eval_accuracy(rows: Iterable[ValSplitRow]) -> AccuracyEval:
     """Validation accuracy and macro-class counts Value op."""
     total = 0
     correct = 0
@@ -165,7 +171,7 @@ def eval_accuracy(rows: Iterable[dict]) -> AccuracyEval:
     }
 
 
-def eval_calibration_ok(rows: Iterable[dict]) -> CalibrationEval:
+def eval_calibration_ok(rows: Iterable[ValSplitRow]) -> CalibrationEval:
     """Validation Brier score and binary-positive log-loss Value op."""
     n = 0
     brier = 0.0
@@ -183,7 +189,7 @@ def eval_calibration_ok(rows: Iterable[dict]) -> CalibrationEval:
     }
 
 
-def eval_calibration_crash(rows: Iterable[dict]) -> CalibrationEval:
+def eval_calibration_crash(rows: Iterable[ValSplitRow]) -> CalibrationEval:
     """Deliberately buggy calibration op that crashes mid-reduction."""
     n = 0
     for _ in rows:
