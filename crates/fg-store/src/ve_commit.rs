@@ -1,9 +1,8 @@
 //! Durable global-seq `_commits/<seq:012>.cbor` log + O(Supergroups) Value-Edge catalog.
 
-use crate::Ctx;
 use crate::objstore::{Store, store_error};
-use crate::ve_compact::extract_snapshot_refs;
-use crate::ve_store as vs;
+use crate::ve_compact::{cbor_decode, cbor_encode, extract_snapshot_refs};
+use crate::{Ctx, ve_store as vs};
 use bytes::Bytes;
 use fg_logic::value_edge::{KeepMap, resolve_pack_redirect};
 use fg_model::{Error, Result, edge::*, ids::Key};
@@ -13,12 +12,19 @@ use sqlx::{Row, query, raw_sql, sqlite::*};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 const VE_SCHEMA: &str = include_str!("ve_schema.sql");
-const COMMIT_MAGIC: &[u8; 4] = b"FGCB";
 type RunSnap = (Option<Vec<u8>>, Option<String>, bool);
+pub(crate) fn encode_commit(record: &CommitRecord) -> Result<Vec<u8>> {
+    Ok(cbor_encode(&serde_json::to_value(record).ctx("encode commit")?))
+}
+pub fn decode_commit(b: &[u8]) -> Result<CommitRecord> {
+    match b.strip_prefix(b"FGCB") {
+        Some(z) => serde_json::from_slice(&vs::zstd_unpack(z)?).ctx("decode commit"),
+        None if b.first() == Some(&b'{') => serde_json::from_slice(b).ctx("decode commit"),
+        None => serde_json::from_value(cbor_decode(b)?).ctx("decode commit"),
+    }
+}
 fn merge_offsets(base: &mut Vec<u32>, add: &[u32]) {
-    base.extend_from_slice(add);
-    base.sort_unstable();
-    base.dedup();
+    (base.extend_from_slice(add), base.sort_unstable(), base.dedup());
 }
 fn parse_del_ref(s: &str) -> Result<(Key, u32)> {
     let Some((h, c)) = s.split_once('#') else { return Ok((s.parse()?, 0)) };
@@ -75,8 +81,7 @@ impl VeCatalog {
         let spilled = self.maybe_spill_deletions(store, &mut ops).await?;
         let seq = self.last_commit_seq().await? + 1;
         let record = CommitRecord { seq, epoch: self.epoch().await?, timestamp_ms: now_ms, ops };
-        let raw = vs::zstd_pack(&serde_json::to_vec(&record).ctx("encode commit")?)?;
-        let payload = PutPayload::from(Bytes::from([COMMIT_MAGIC.as_slice(), &raw].concat()));
+        let payload = PutPayload::from(Bytes::from(encode_commit(&record)?));
         let (p, opts) = (Path::from(commit_path(seq)), PutOptions::from(PutMode::Create));
         store.inner.put_opts(&p, payload, opts).await.map_err(|e| match e {
             object_store::Error::AlreadyExists { .. } => Error::Conflict(format!("commit seq {seq} fenced")),
@@ -86,27 +91,25 @@ impl VeCatalog {
         Ok(record)
     }
     async fn maybe_spill_deletions(&self, st: &Store, ops: &mut [CommitOp]) -> Result<BTreeMap<Key, u32>> {
+        use CommitOp::DeleteRows;
         let q = "SELECT del_bitmap, del_ref FROM ve_sources WHERE source_id=?1 AND seq=?2";
         let mut counts = BTreeMap::new();
         for op in ops.iter_mut() {
-            if let CommitOp::DeleteRows {
-                source_id: s, seq, added_offsets: a, spilled_hash: sp @ None, ..
-            } = op
-            {
-                let r = query(q).bind(&*s).bind(*seq as i64).fetch_optional(&self.pool).await.ctx("del")?;
-                let mut offs =
-                    match r.map(|r| (r.get::<Option<String>, _>(1), r.get::<Option<Vec<u8>>, _>(0))) {
-                        Some((Some(h), _)) => vs::read_spilled_deletion(st, parse_del_ref(&h)?.0).await?,
-                        Some((None, Some(b))) => vs::decode_roaring(&b)?,
-                        _ => Vec::new(),
-                    };
-                merge_offsets(&mut offs, a);
-                let cap = INLINE_DEL_BITMAP_MAX;
-                if offs.len() * 4 > cap || vs::encode_roaring(&offs)?.len() > cap {
-                    let h = vs::write_spilled_deletion(st, &offs).await?;
-                    counts.insert(h, offs.len() as u32);
-                    (*sp, *a) = (Some(h), Vec::new());
-                }
+            let DeleteRows { source_id: s, seq, added_offsets: a, spilled_hash: sp @ None, .. } = op else {
+                continue;
+            };
+            let r = query(q).bind(&*s).bind(*seq as i64).fetch_optional(&self.pool).await.ctx("del")?;
+            let mut offs = match r.map(|r| (r.get::<Option<String>, _>(1), r.get::<Option<Vec<u8>>, _>(0))) {
+                Some((Some(h), _)) => vs::read_spilled_deletion(st, parse_del_ref(&h)?.0).await?,
+                Some((None, Some(b))) => vs::decode_roaring(&b)?,
+                _ => Vec::new(),
+            };
+            merge_offsets(&mut offs, a);
+            let cap = INLINE_DEL_BITMAP_MAX;
+            if offs.len() * 4 > cap || vs::encode_roaring(&offs)?.len() > cap {
+                let h = vs::write_spilled_deletion(st, &offs).await?;
+                counts.insert(h, offs.len() as u32);
+                (*sp, *a) = (Some(h), Vec::new());
             }
         }
         Ok(counts)
@@ -123,13 +126,11 @@ impl VeCatalog {
         keys.sort_by_key(|(seq, _)| *seq);
         for (_, path) in keys {
             let b = store.inner.get(&path).await.map_err(store_error)?.bytes().await.map_err(store_error)?;
-            let raw = b.strip_prefix(COMMIT_MAGIC).map(vs::zstd_unpack).transpose()?;
-            let rec = serde_json::from_slice(raw.as_deref().unwrap_or(&b)).ctx("decode commit")?;
-            self.apply_record(store, &rec, &BTreeMap::new()).await?;
+            self.apply_record(store, &decode_commit(&b)?, &BTreeMap::new()).await?;
         }
         let next = self.epoch().await? + 1;
-        let op = CommitOp::EpochFence { new_epoch: next, holder: holder.to_owned() };
-        self.commit(store, vec![op], now_ms).await?;
+        self.commit(store, vec![CommitOp::EpochFence { new_epoch: next, holder: holder.into() }], now_ms)
+            .await?;
         Ok(next)
     }
     async fn ensure_live(&self, c: &str) -> Result<()> {
@@ -257,10 +258,9 @@ impl VeCatalog {
     pub async fn supergroup_done_batch(&self, keys: &[(Key, Key, Key, u64)]) -> Result<Vec<DoneBits>> {
         let mut found: BTreeMap<(String, String, String, u64), DoneBits> = BTreeMap::new();
         for chunk in keys.chunks(200) {
-            let ph = vec!["(?,?,?,?)"; chunk.len()].join(",");
-            let sql = format!(
-                "SELECT supergroup,canon_fn,mask,del_seq,done_bits FROM ve_supergroup_done WHERE (supergroup,canon_fn,mask,del_seq) IN (VALUES {ph})"
-            );
+            let (ph, cols) = (vec!["(?,?,?,?)"; chunk.len()].join(","), "supergroup,canon_fn,mask,del_seq");
+            let sql =
+                format!("SELECT {cols},done_bits FROM ve_supergroup_done WHERE ({cols}) IN (VALUES {ph})");
             let mut q = query(sqlx::AssertSqlSafe(sql));
             for &(sg, f, m, ds) in chunk {
                 q = q.bind(sg.to_string()).bind(f.to_string()).bind(m.to_string()).bind(ds as i64);
@@ -331,9 +331,9 @@ impl VeCatalog {
                 (None, Some(b)) => DelBitmap::from_offsets(vs::decode_roaring(&b)?),
                 _ => DelBitmap::Empty,
             };
-            let (seq, group, del_seq) =
+            let (seq, g, del_seq) =
                 (r.get::<i64, _>(0) as u64, r.get::<String, _>(1).parse()?, r.get::<i64, _>(2) as u64);
-            out.push(SourceGroup { seq, group, del_seq, del_bitmap });
+            out.push(SourceGroup { seq, group: g, del_seq, del_bitmap });
         }
         Ok(out)
     }
@@ -345,8 +345,8 @@ impl VeCatalog {
         Ok(map)
     }
     pub async fn tombstones(&self) -> Result<BTreeMap<String, i64>> {
-        let rs = self.all("SELECT container_ref, tombstoned_at FROM ve_tombstones").await?;
-        Ok(rs.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+        let q = "SELECT container_ref, tombstoned_at FROM ve_tombstones";
+        Ok(self.all(q).await?.into_iter().map(|r| (r.get(0), r.get(1))).collect())
     }
     pub async fn is_tombstoned(&self, c: &str) -> Result<bool> {
         Ok(self.one("SELECT 1 FROM ve_tombstones WHERE container_ref=?1", c).await?.is_some())
@@ -372,17 +372,17 @@ impl VeCatalog {
         let q = "SELECT snapshot_inline, snapshot_path, pinned FROM ve_runs WHERE run_id=?1";
         Ok(self.one(q, run_id).await?.map(|r| (r.get(0), r.get(1), r.get::<i64, _>(2) != 0)))
     }
-    pub async fn register_lease(&self, id: &str, started_ms: i64, expires_ms: i64) -> Result<()> {
+    pub async fn register_lease(&self, id: &str, s: i64, e: i64) -> Result<()> {
         let q = "INSERT OR REPLACE INTO ve_leases VALUES (?1,?2,?3)";
-        query(q).bind(id).bind(started_ms).bind(expires_ms).execute(&self.pool).await.ctx("lease").map(|_| ())
+        query(q).bind(id).bind(s).bind(e).execute(&self.pool).await.ctx("lease").map(|_| ())
     }
     pub async fn release_lease(&self, id: &str) -> Result<()> {
         let q = "DELETE FROM ve_leases WHERE lease_id=?1";
         query(q).bind(id).execute(&self.pool).await.ctx("lease").map(|_| ())
     }
-    pub async fn min_active_lease_start_ms(&self, now_ms: i64) -> Result<Option<i64>> {
+    pub async fn min_active_lease_start_ms(&self, now: i64) -> Result<Option<i64>> {
         let q = "SELECT MIN(started_ms) FROM ve_leases WHERE expires_ms>?1";
-        Ok(query(q).bind(now_ms).fetch_one(&self.pool).await.ctx("lease")?.get(0))
+        Ok(query(q).bind(now).fetch_one(&self.pool).await.ctx("lease")?.get(0))
     }
     pub async fn acquire_store_lock(&self, h: &str, ep: u64, now: i64, ttl: i64) -> Result<bool> {
         let q = "INSERT INTO ve_store_lock VALUES (1,?1,?2,?3) ON CONFLICT(id) DO UPDATE \

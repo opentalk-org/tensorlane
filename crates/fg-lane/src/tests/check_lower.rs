@@ -1184,3 +1184,47 @@ let v $= sql`
         "expected WITH RECURSIVE error, got {errs:?}"
     );
 }
+
+#[test]
+fn lowered_edge_hashes_deterministic_and_sensitive_to_op_changes() {
+    let dir = tempdir().unwrap();
+    let py = dir.path().join("ops.py");
+    let lane = dir.path().join("pipe.tlane");
+    std::fs::write(
+        &py,
+        "def inc(x: int) -> int:\n    return x + 1\ndef agg(xs: Iterator[int]) -> int:\n    return 0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &lane,
+        "from python(\"./ops.py\") import inc, agg\nlet t $= {\n  x: int\n  y $= inc(t.x)\n}\nlet total $= agg(stream(t))\n",
+    )
+    .unwrap();
+
+    let lower_once = || {
+        let res = load_project(&lane).unwrap();
+        let rep = check(&res, false).unwrap();
+        lower(&res, &rep)
+    };
+    let low1 = lower_once();
+    let low2 = lower_once();
+    let col_key = format!("{}.y", low1.table_names["t"]);
+    let Node::Column { op, .. } =
+        &low1.graph.nodes[&Name::Column { table: low1.table_names["t"].clone(), column: "y".into() }]
+    else {
+        panic!("expected derived column y");
+    };
+    let expected =
+        fg_model::ids::Key::derive(fg_model::ids::Domain::Edge, &[col_key.as_bytes(), &op.op_key.0]);
+    assert_eq!(low1.edge_hashes.get(&col_key), Some(&expected));
+    assert_eq!(low1.edge_hashes, low2.edge_hashes);
+    assert!(low1.edge_hashes.contains_key("total"));
+
+    std::fs::write(
+        &py,
+        "def inc(x: int) -> int:\n    return x + 2\ndef agg(xs: Iterator[int]) -> int:\n    return 0\n",
+    )
+    .unwrap();
+    let low3 = lower_once();
+    assert_ne!(low1.edge_hashes.get(&col_key), low3.edge_hashes.get(&col_key));
+}

@@ -99,9 +99,7 @@ impl VeEngine {
             let p = OPath::from(commit_path(seq));
             let Ok(Some(sz)) = self.store.head(&p).await else { continue };
             let Ok(raw) = self.store.get(&p, 0..sz).await else { continue };
-            let dec = raw.strip_prefix(b"FGCB").and_then(|b| zstd::bulk::decompress(b, 4 << 20).ok());
-            let raw = dec.as_deref().unwrap_or(&raw);
-            let Ok(rec) = serde_json::from_slice::<CommitRecord>(raw) else { continue };
+            let Ok(rec) = fg_store::ve_commit::decode_commit(&raw) else { continue };
             for op in rec.ops.into_iter().rev() {
                 if let CommitOp::RecordRun { run_id: id, project, .. } = op
                     && id == run_id

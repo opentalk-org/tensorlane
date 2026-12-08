@@ -36,6 +36,7 @@ pub struct Lowered {
     pub table_names: BTreeMap<String, String>,
     pub table_options: BTreeMap<String, TableOptions>,
     pub op_cache_modes: BTreeMap<String, CacheMode>,
+    pub edge_hashes: BTreeMap<String, Key>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlanStatus {

@@ -1,9 +1,10 @@
 use crate::objstore::Store;
-use crate::ve_commit::VeCatalog;
-use crate::ve_store::{blob_pack_path, read_spilled_deletion, record_run_snapshot};
+use crate::ve_commit::{VeCatalog, decode_commit, encode_commit};
+use crate::ve_store::{blob_pack_path, read_spilled_deletion, record_run_snapshot, zstd_pack};
 use bytes::Bytes;
 use fg_model::edge::{
-    CommitOp, CommitRecord, DelBitmap, DoneBits, RunSnapshotEntry, commit_path, edge_path, group_path,
+    CommitOp, CommitRecord, DelBitmap, DoneBits, FnIndexMode, RunSnapshotEntry, commit_path, edge_path,
+    group_path,
 };
 use fg_model::ids::{Domain, Key};
 use object_store::{ObjectStoreExt, PutPayload, path::Path};
@@ -37,21 +38,23 @@ async fn commit_log_replays_after_crash_and_fences_split_brain() {
     .await
     .unwrap();
 
-    // Verify FGCB + Zstd binary frame on disk.
+    // Verify real RFC 8949 CBOR map header on disk (major type 5, not JSON).
     let raw = store.inner.get(&Path::from(commit_path(1))).await.unwrap().bytes().await.unwrap();
-    assert!(raw.starts_with(b"FGCB"), "expected FGCB zstd frame");
+    assert_eq!(raw[0] >> 5, 5, "expected RFC 8949 CBOR map header");
+    assert_ne!(raw[0], b'{', "commit must not be JSON");
 
-    // Also write a legacy plain-JSON commit at seq=2 to verify backwards-compat replay.
+    // Also write a legacy FGCB Zstd-JSON commit at seq=2 to verify backwards-compat replay.
     let legacy = CommitRecord {
         seq: 2,
         epoch: 0,
         timestamp_ms: 1500,
         ops: vec![CommitOp::SetFnKeep { new_fn: Key::derive(Domain::Op, &[b"upper_v2"]), old_fn: fn1 }],
     };
-    let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+    let legacy_bytes =
+        [b"FGCB".as_slice(), &zstd_pack(&serde_json::to_vec(&legacy).unwrap()).unwrap()].concat();
     store.inner.put(&Path::from(commit_path(2)), PutPayload::from(Bytes::from(legacy_bytes))).await.unwrap();
 
-    // Fresh catalog simulates SQLite loss: takeover replays both FGCB and legacy JSON, then writes EpochFence!
+    // Fresh catalog simulates SQLite loss: takeover replays both CBOR and legacy FGCB, then writes EpochFence!
     let cat2 = VeCatalog::open_memory().await.unwrap();
     let epoch = cat2.takeover_and_replay(&store, "host-b", 2000).await.unwrap();
     assert_eq!(epoch, 1);
@@ -74,58 +77,36 @@ async fn compaction_cas_rejects_concurrent_delete() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
     let cat = VeCatalog::open_memory().await.unwrap();
-    let g1 = Key::derive(Domain::Group, &[b"g1"]);
-    let g2 = Key::derive(Domain::Group, &[b"g2"]);
-
+    let (g1, g2) = (Key::derive(Domain::Group, &[b"g1"]), Key::derive(Domain::Group, &[b"g2"]));
     cat.commit(&store, vec![CommitOp::AppendSource { source_id: "cases".into(), seq: 1, group: g1 }], 100)
         .await
         .unwrap();
-    cat.commit(
-        &store,
-        vec![CommitOp::DeleteRows {
-            source_id: "cases".into(),
-            seq: 1,
-            del_seq: 1,
-            added_offsets: vec![5, 42],
-            spilled_hash: None,
-        }],
-        200,
-    )
-    .await
-    .unwrap();
-    let gs_del = cat.source_groups("cases").await.unwrap();
-    assert_eq!(gs_del[0].del_bitmap, DelBitmap::Inline(vec![5, 42]));
-
-    let err = cat
-        .commit(
-            &store,
-            vec![CommitOp::CompactSource {
-                source_id: "cases".into(),
-                old_seqs: vec![(1, 0)],
-                new_seq: 2,
-                new_group: g2,
-            }],
-            300,
-        )
-        .await
-        .unwrap_err();
+    let del = CommitOp::DeleteRows {
+        source_id: "cases".into(),
+        seq: 1,
+        del_seq: 1,
+        added_offsets: vec![5, 42],
+        spilled_hash: None,
+    };
+    cat.commit(&store, vec![del], 200).await.unwrap();
+    assert_eq!(cat.source_groups("cases").await.unwrap()[0].del_bitmap, DelBitmap::Inline(vec![5, 42]));
+    let bad = CommitOp::CompactSource {
+        source_id: "cases".into(),
+        old_seqs: vec![(1, 0)],
+        new_seq: 2,
+        new_group: g2,
+    };
+    let err = cat.commit(&store, vec![bad], 300).await.unwrap_err();
     assert!(matches!(err, fg_model::Error::Conflict(_)));
-
-    cat.commit(
-        &store,
-        vec![CommitOp::CompactSource {
-            source_id: "cases".into(),
-            old_seqs: vec![(1, 1)],
-            new_seq: 2,
-            new_group: g2,
-        }],
-        400,
-    )
-    .await
-    .unwrap();
+    let ok = CommitOp::CompactSource {
+        source_id: "cases".into(),
+        old_seqs: vec![(1, 1)],
+        new_seq: 2,
+        new_group: g2,
+    };
+    cat.commit(&store, vec![ok], 400).await.unwrap();
     let groups = cat.source_groups("cases").await.unwrap();
-    assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].group, g2);
+    assert_eq!((groups.len(), groups[0].group), (1, g2));
 }
 
 #[tokio::test]
@@ -133,28 +114,20 @@ async fn tombstoned_containers_rejected_across_all_commit_ops() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
     let cat = VeCatalog::open_memory().await.unwrap();
-
-    let g_live = Key::derive(Domain::Group, &[b"live"]);
-    let g_dead = Key::derive(Domain::Group, &[b"dead"]);
-    let sg = Key::derive(Domain::Supergroup, &[&g_live.0]);
-    let edge = Key::derive(Domain::Edge, &[b"e"]);
-
+    let (g_live, g_dead) = (Key::derive(Domain::Group, &[b"live"]), Key::derive(Domain::Group, &[b"dead"]));
+    let (sg, edge) = (Key::derive(Domain::Supergroup, &[&g_live.0]), Key::derive(Domain::Edge, &[b"e"]));
     cat.commit(&store, vec![CommitOp::AppendSource { source_id: "s".into(), seq: 1, group: g_live }], 100)
         .await
         .unwrap();
-    cat.commit(
-        &store,
-        vec![
-            CommitOp::Tombstone { container_ref: "blobs/p1.pack".into(), tombstoned_at_ms: 500 },
-            CommitOp::Tombstone { container_ref: group_path(g_dead), tombstoned_at_ms: 500 },
-            CommitOp::Tombstone { container_ref: "epacks/000000000001.epack".into(), tombstoned_at_ms: 500 },
-            CommitOp::Tombstone { container_ref: "runs/r1.parquet".into(), tombstoned_at_ms: 500 },
-        ],
-        500,
-    )
-    .await
-    .unwrap();
-
+    let ts = [
+        "blobs/p1.pack".into(),
+        group_path(g_dead),
+        "epacks/000000000001.epack".into(),
+        "runs/r1.parquet".into(),
+    ];
+    let ops =
+        ts.into_iter().map(|c| CommitOp::Tombstone { container_ref: c, tombstoned_at_ms: 500 }).collect();
+    cat.commit(&store, ops, 500).await.unwrap();
     let rejected_ops = vec![
         CommitOp::SetExternalPin {
             owner_project: "a".into(),
@@ -368,4 +341,69 @@ async fn leases_and_store_lock_lifecycle() {
     assert!(cat.acquire_store_lock("coord-b", 1, 1800, 500).await.unwrap()); // expired -> acquired
     assert!(cat.acquire_store_lock("coord-c", 2, 1900, 500).await.unwrap()); // higher epoch fences
     assert!(!cat.acquire_store_lock("coord-c", 1, 1950, 500).await.unwrap()); // stale epoch rejected
+}
+
+#[tokio::test]
+async fn cbor_commit_header_and_all_commit_op_variants_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
+    let cat = VeCatalog::open_memory().await.unwrap();
+    let (k1, k2, k3) = (
+        Key::derive(Domain::Group, &[b"a"]),
+        Key::derive(Domain::Op, &[b"b"]),
+        Key::derive(Domain::Edge, &[b"c"]),
+    );
+    let mut bits = DoneBits::default();
+    bits.set(255);
+    let ops = vec![
+        CommitOp::EpochFence { new_epoch: 7, holder: "n1".into() },
+        CommitOp::AppendSource { source_id: "s".into(), seq: 1, group: k1 },
+        CommitOp::DeleteRows {
+            source_id: "s".into(),
+            seq: 1,
+            del_seq: 2,
+            added_offsets: vec![0, 24, 300, 70000],
+            spilled_hash: Some(k2),
+        },
+        CommitOp::CompactSource { source_id: "s".into(), old_seqs: vec![(1, 2)], new_seq: 3, new_group: k1 },
+        CommitOp::SetSupergroupDone { supergroup: k1, canon_fn: k2, mask: k3, del_seq: 0, done_bits: bits },
+        CommitOp::SetSupergroupEpack {
+            supergroup: k1,
+            edge: k3,
+            epack_ref: "epacks/000000000001.epack".into(),
+        },
+        CommitOp::RegisterKeyMapRun { map_id: "m".into(), level: 2, run_ref: "index/m/r.lsm".into() },
+        CommitOp::DropKeyMapRuns { map_id: "m".into(), run_refs: vec!["index/m/r.lsm".into()] },
+        CommitOp::SetPackRedirect { old_pack_id: 1, new_pack_id: u64::MAX - 1 },
+        CommitOp::SetFnKeep { new_fn: k2, old_fn: k3 },
+        CommitOp::SetFnIndexMode { canon_fn: k2, mode: FnIndexMode::ValueIndexed },
+        CommitOp::RecordRun {
+            run_id: "r".into(),
+            project: "p".into(),
+            snapshot_inline: Some(vec![1, 2, 3]),
+            snapshot_path: None,
+            pinned: true,
+        },
+        CommitOp::SetExternalPin {
+            owner_project: "a".into(),
+            container_ref: "blobs/p1.pack".into(),
+            held_by_project: "b".into(),
+        },
+        CommitOp::ClearExternalPins { held_by_project: "b".into() },
+        CommitOp::Tombstone { container_ref: "blobs/p2.pack".into(), tombstoned_at_ms: -42 },
+    ];
+    let rec = CommitRecord { seq: 1, epoch: 3, timestamp_ms: -1_000_000, ops };
+    let enc = encode_commit(&rec).unwrap();
+    assert_eq!(enc[0] >> 5, 5);
+    assert_ne!(enc[0], b'{');
+    assert_eq!(decode_commit(&enc).unwrap(), rec);
+    // Also verify on-disk _commits/000000000001.cbor written by VeCatalog::commit.
+    cat.commit(&store, vec![CommitOp::AppendSource { source_id: "s".into(), seq: 1, group: k1 }], 42)
+        .await
+        .unwrap();
+    let disk =
+        store.inner.get(&Path::from("_commits/000000000001.cbor")).await.unwrap().bytes().await.unwrap();
+    assert_eq!(disk[0] >> 5, 5);
+    assert_ne!(disk[0], b'{');
+    assert_eq!(decode_commit(&disk).unwrap().seq, 1);
 }

@@ -11,7 +11,7 @@ use crate::plan::*;
 use crate::resolve::Resolved;
 use crate::tvar::{TableSeed, TvarBindings, eval_str_with, expr_to_json_with};
 use fg_logic::ir::{Exec, Name, Node, OpSpec, Param, Store, Target};
-use fg_model::ids::Key;
+use fg_model::ids::{Domain, Key};
 use fg_model::rpc::TableOptions;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -90,9 +90,20 @@ pub fn lower_with_project(
     for (k, seed) in vars.tables {
         out.seeds.insert(out.table_names.get(&k).cloned().unwrap_or(k), seed);
     }
+    for (name, node) in &out.graph.nodes {
+        let (Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) = node else {
+            continue;
+        };
+        let node_name = match name {
+            Name::Column { table, column } => format!("{table}.{column}"),
+            Name::Rows(t) | Name::Value(t) => t.clone(),
+            _ => continue,
+        };
+        let edge_hash = Key::derive(Domain::Edge, &[node_name.as_bytes(), &op.op_key.0]);
+        out.edge_hashes.insert(node_name, edge_hash);
+    }
     out
 }
-
 struct Lowerer<'a> {
     base_dir: PathBuf,
     report: &'a CheckReport,
@@ -112,7 +123,6 @@ impl Lowerer<'_> {
             self.st.out.graph.groups.entry(g.clone()).or_default().insert(n);
         }
     }
-
     fn lower_items(&mut self, items: &[Item]) {
         for item in items {
             match item {
@@ -123,7 +133,6 @@ impl Lowerer<'_> {
             }
         }
     }
-
     fn lower_op_decl(&mut self, name: &str, value: &Expr, is_actor: bool) {
         let (cname, args) = match value {
             Expr::Call { callee, args, .. } => (callee_name(callee).unwrap_or(name), args.as_slice()),
@@ -137,7 +146,6 @@ impl Lowerer<'_> {
             self.emit(Name::Actor(name.into()), Node::Actor { op, params, constants }, None);
         }
     }
-
     fn lower_let(&mut self, pat: &Pattern, tier: Tier, value: &Expr) {
         let logical = pat.bound_names()[0].to_string();
         if let Expr::Ident(src, _) = value {
@@ -353,7 +361,6 @@ impl Lowerer<'_> {
         self.st.defined_cols.insert(logical.into(), base);
         tb.columns.iter().for_each(|col| self.lower_col(logical, table, col));
     }
-
     fn emit_writer(&mut self, table: &str, s: &str) {
         self.st.writers_by_src.entry(s.into()).or_default().push(table.into());
         self.emit(
@@ -362,7 +369,6 @@ impl Lowerer<'_> {
             None,
         );
     }
-
     fn col_store_and_target(&self, logical: &str, col_name: &str, tier: Tier) -> (Store, bool) {
         let ov = self
             .st
@@ -370,20 +376,9 @@ impl Lowerer<'_> {
             .get(&format!("{logical}.{col_name}"))
             .or_else(|| self.st.cache_overrides.get(logical))
             .copied();
-        let store = match ov {
-            Some(true) => Store::Stored,
-            Some(false) => Store::Unstored,
-            None => {
-                if tier.is_cached() {
-                    Store::Stored
-                } else {
-                    Store::Unstored
-                }
-            }
-        };
+        let store = if ov.unwrap_or_else(|| tier.is_cached()) { Store::Stored } else { Store::Unstored };
         (store, tier.is_stored() && ov != Some(false))
     }
-
     fn lower_col(&mut self, logical: &str, table: &str, col: &ColDef) {
         let proj = OpSpec::new("_project", Key::default(), "python", "fieldgraph.calls:_project");
         let (op, params, constants) = match &col.value {
