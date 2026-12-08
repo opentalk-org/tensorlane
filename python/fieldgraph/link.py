@@ -141,8 +141,8 @@ class Inbox:
 class Stream:
     """A stream parameter: each `iter()` is a new pass."""
 
-    def __init__(self, inbox: Inbox, param: str):
-        self.inbox, self.param = inbox, param
+    def __init__(self, inbox: Inbox, param: str, yields: bool = True):
+        self.inbox, self.param, self.yields = inbox, param, yields
 
     def __iter__(self):
         inbox, param = self.inbox, self.param
@@ -178,11 +178,15 @@ class Stream:
             if seen is not None and kept is not None:
                 seen += [dict(r) if type(r) is dict else r for r in rows]
             consumed = inbox.consumed
-            c = consumed[param]
-            for r in rows:
-                c += 1
-                consumed[param] = c
-                yield r
+            if not self.yields:
+                yield from rows
+                consumed[param] += len(rows)
+            else:
+                c = consumed[param]
+                for r in rows:
+                    c += 1
+                    consumed[param] = c
+                    yield r
             if meta["Input"]["end"]:
                 inbox.consumed[param] += 1
                 if seen is not None and kept is not None:

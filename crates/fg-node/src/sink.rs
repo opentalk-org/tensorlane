@@ -300,6 +300,8 @@ impl Sink {
 
     pub(crate) async fn publish(&mut self, round: Round) -> Result<()> {
         self.lines()?;
+        self.publisher.seal()?;
+        self.publisher.siblings.iter_mut().try_for_each(Publisher::seal)?;
         self.publisher.write_records(&self.store).await?;
         self.publisher.publish_all(round).await
     }
@@ -309,6 +311,8 @@ impl Sink {
             logs.settle(LOG_WAIT).await;
         }
         self.lines()?;
+        self.publisher.seal()?;
+        self.publisher.siblings.iter_mut().try_for_each(Publisher::seal)?;
         self.publisher.write_records(&self.store).await?;
         let siblings = std::mem::take(&mut self.publisher.siblings);
         let (unused, used) = siblings.into_iter().partition(|p: &Publisher| p.seq() == 0 && p.is_idle());

@@ -179,6 +179,7 @@ impl LoopDriver {
             sink.emit_voids().await?;
             sink.downstream(Msg::Mark(Mark::End)).await;
         }
+        drop(reply);
         self.host.give_back().await;
         self.done = true;
         Ok(())
