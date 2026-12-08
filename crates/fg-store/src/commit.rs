@@ -74,7 +74,7 @@ impl StoreCatalog {
         query(sql).bind(k).fetch_optional(&self.pool).await.ctx("query")
     }
     async fn meta_u64(&self, key: &str) -> Result<u64> {
-        let r = self.one("SELECT val FROM ve_meta WHERE key=?1", key).await?;
+        let r = self.one("SELECT val FROM commit_meta WHERE key=?1", key).await?;
         Ok(r.map_or(0, |r| r.get::<i64, _>(0) as u64))
     }
     pub async fn last_commit_seq(&self) -> Result<u64> {
@@ -116,7 +116,7 @@ impl StoreCatalog {
     }
     async fn maybe_spill_deletions(&self, st: &Store, ops: &mut [CommitOp]) -> Result<BTreeMap<Key, u32>> {
         use CommitOp::DeleteRows;
-        let q = "SELECT del_bitmap, del_ref FROM ve_sources WHERE source_id=?1 AND seq=?2";
+        let q = "SELECT del_bitmap, del_ref FROM sources WHERE source_id=?1 AND seq=?2";
         let mut counts = BTreeMap::new();
         for op in ops.iter_mut() {
             let DeleteRows { source_id: s, seq, added_offsets: a, spilled_hash: sp @ None, .. } = op else {
@@ -169,7 +169,7 @@ impl StoreCatalog {
     }
     async fn validate_pre_commit(&self, ops: &[CommitOp]) -> Result<()> {
         use CommitOp::*;
-        let cas_q = "SELECT del_seq FROM ve_sources WHERE source_id=?1 AND seq=?2";
+        let cas_q = "SELECT del_seq FROM sources WHERE source_id=?1 AND seq=?2";
         for op in ops {
             match op {
                 AppendSource { group, .. } => self.ensure_live(&group_path(*group)).await?,
@@ -205,10 +205,10 @@ impl StoreCatalog {
         let mut tx = self.pool.begin().await.ctx("begin ve tx")?;
         macro_rules! ex { ($sql:expr $(, $a:expr)*) => {{ query($sql)$(.bind($a))*.execute(&mut *tx).await.ctx("ve")?; }}; }
         macro_rules! rep { ($t:literal, $v:literal $(, $a:expr)*) => { ex!(concat!("INSERT OR REPLACE INTO ", $t, " VALUES (", $v, ")"), $($a),*) }; }
-        let (src_ins, k) = ("INSERT INTO ve_sources VALUES (?1,?2,?3,0,NULL,NULL)", |x: &Key| x.to_string());
+        let (src_ins, k) = ("INSERT INTO sources VALUES (?1,?2,?3,0,NULL,NULL)", |x: &Key| x.to_string());
         for op in &rec.ops {
             match op {
-                EpochFence { new_epoch: e, .. } => rep!("ve_meta", "'epoch',?1", *e as i64),
+                EpochFence { new_epoch: e, .. } => rep!("commit_meta", "'epoch',?1", *e as i64),
                 AppendSource { source_id: s, seq, group: g } => ex!(src_ins, s, *seq as i64, k(g)),
                 DeleteRows { source_id: s, seq, del_seq: d, added_offsets: add, spilled_hash: sp } => {
                     let (blob, spill) = match sp {
@@ -220,7 +220,7 @@ impl StoreCatalog {
                             (None, Some(format!("{h}#{c}")))
                         }
                         None => {
-                            let q = "SELECT del_bitmap FROM ve_sources WHERE source_id=?1 AND seq=?2";
+                            let q = "SELECT del_bitmap FROM sources WHERE source_id=?1 AND seq=?2";
                             let r = query(q).bind(s).bind(*seq as i64).fetch_optional(&mut *tx).await;
                             let b = r.ctx("rb")?.and_then(|r| r.get::<Option<Vec<u8>>, _>(0));
                             let mut offs = b.map(|b| vs::decode_roaring(&b)).transpose()?.unwrap_or_default();
@@ -228,52 +228,52 @@ impl StoreCatalog {
                             (Some(vs::encode_roaring(&offs)?), None)
                         }
                     };
-                    let q = "UPDATE ve_sources SET del_seq=?1,del_bitmap=?2,del_ref=?3 WHERE source_id=?4 AND seq=?5";
+                    let q = "UPDATE sources SET del_seq=?1,del_bitmap=?2,del_ref=?3 WHERE source_id=?4 AND seq=?5";
                     ex!(q, *d as i64, blob, spill, s, *seq as i64)
                 }
                 CompactSource { source_id: s, old_seqs, new_seq, new_group: g } => {
                     for &(o, _) in old_seqs {
-                        ex!("DELETE FROM ve_sources WHERE source_id=?1 AND seq=?2", s, o as i64)
+                        ex!("DELETE FROM sources WHERE source_id=?1 AND seq=?2", s, o as i64)
                     }
                     ex!(src_ins, s, *new_seq as i64, k(g))
                 }
                 SetSupergroupDone { supergroup: s, canon_fn: f, mask: m, del_seq: d, done_bits: b } => {
-                    rep!("ve_supergroup_done", "?1,?2,?3,?4,?5", k(s), k(f), k(m), *d as i64, b.0.as_slice())
+                    rep!("supergroup_done", "?1,?2,?3,?4,?5", k(s), k(f), k(m), *d as i64, b.0.as_slice())
                 }
                 SetSupergroupEpack { supergroup: s, edge: e, epack_ref: r } => {
-                    rep!("ve_supergroup_epacks", "?1,?2,?3", k(s), k(e), r)
+                    rep!("supergroup_epacks", "?1,?2,?3", k(s), k(e), r)
                 }
                 RegisterKeyMapRun { map_id: m, level: l, run_ref: r } => {
-                    rep!("ve_key_map_runs", "?1,?2,?3", m, *l as i64, r)
+                    rep!("key_map_runs", "?1,?2,?3", m, *l as i64, r)
                 }
                 DropKeyMapRuns { map_id: m, run_refs } => {
                     for r in run_refs {
-                        ex!("DELETE FROM ve_key_map_runs WHERE map_id=?1 AND run_ref=?2", m, r);
+                        ex!("DELETE FROM key_map_runs WHERE map_id=?1 AND run_ref=?2", m, r);
                     }
                 }
                 SetPackRedirect { old_pack_id: o, new_pack_id: n } => {
-                    rep!("ve_pack_redirect", "?1,?2", *o as i64, *n as i64)
+                    rep!("pack_redirect", "?1,?2", *o as i64, *n as i64)
                 }
-                SetFnKeep { new_fn: n, old_fn: o } => rep!("ve_fn_keep", "?1,?2", k(n), k(o)),
+                SetFnKeep { new_fn: n, old_fn: o } => rep!("fn_keep", "?1,?2", k(n), k(o)),
                 SetFnIndexMode { canon_fn: f, mode } => {
                     let m = if matches!(mode, FnIndexMode::ValueIndexed) { "value" } else { "group" };
-                    rep!("ve_fn_index_mode", "?1,?2", k(f), m)
+                    rep!("fn_index_mode", "?1,?2", k(f), m)
                 }
                 RecordRun { run_id: r, project: p, snapshot_inline: i, snapshot_path: sp, pinned } => {
-                    rep!("ve_runs", "?1,?2,?3,?4,?5", r, p, i.as_deref(), sp.as_deref(), i64::from(*pinned))
+                    rep!("runs", "?1,?2,?3,?4,?5", r, p, i.as_deref(), sp.as_deref(), i64::from(*pinned))
                 }
                 SetExternalPin { owner_project: o, container_ref: c, held_by_project: h } => {
-                    ex!("INSERT OR IGNORE INTO ve_external_pins VALUES (?1,?2,?3)", o, c, h)
+                    ex!("INSERT OR IGNORE INTO external_pins VALUES (?1,?2,?3)", o, c, h)
                 }
                 ClearExternalPins { held_by_project: h } => {
-                    ex!("DELETE FROM ve_external_pins WHERE held_by_project=?1", h)
+                    ex!("DELETE FROM external_pins WHERE held_by_project=?1", h)
                 }
                 Tombstone { container_ref: c, tombstoned_at_ms: t } => {
-                    ex!("INSERT OR IGNORE INTO ve_tombstones VALUES (?1,?2)", c, *t)
+                    ex!("INSERT OR IGNORE INTO tombstones VALUES (?1,?2)", c, *t)
                 }
             }
         }
-        rep!("ve_meta", "'last_commit_seq',?1", rec.seq as i64);
+        rep!("commit_meta", "'last_commit_seq',?1", rec.seq as i64);
         tx.commit().await.ctx("commit ve tx")
     }
     pub async fn supergroup_done(&self, sg: Key, f: Key, m: Key, ds: u64) -> Result<DoneBits> {
@@ -283,8 +283,7 @@ impl StoreCatalog {
         let mut found: BTreeMap<(String, String, String, u64), DoneBits> = BTreeMap::new();
         for chunk in keys.chunks(200) {
             let (ph, cols) = (vec!["(?,?,?,?)"; chunk.len()].join(","), "supergroup,canon_fn,mask,del_seq");
-            let sql =
-                format!("SELECT {cols},done_bits FROM ve_supergroup_done WHERE ({cols}) IN (VALUES {ph})");
+            let sql = format!("SELECT {cols},done_bits FROM supergroup_done WHERE ({cols}) IN (VALUES {ph})");
             let mut q = query(sqlx::AssertSqlSafe(sql));
             for &(sg, f, m, ds) in chunk {
                 q = q.bind(sg.to_string()).bind(f.to_string()).bind(m.to_string()).bind(ds as i64);
@@ -308,17 +307,17 @@ impl StoreCatalog {
     }
     async fn live_containers_inner(&self, store: Option<&Store>) -> Result<BTreeSet<String>> {
         let mut live = BTreeSet::new();
-        for r in self.all("SELECT group_hash, del_ref FROM ve_sources").await? {
+        for r in self.all("SELECT group_hash, del_ref FROM sources").await? {
             live.insert(group_path(r.get::<String, _>(0).parse()?));
             if let Some(h) = r.get::<Option<String>, _>(1) {
                 live.insert(deletion_path(parse_del_ref(&h)?.0));
             }
         }
-        let u = "SELECT epack_ref FROM ve_supergroup_epacks UNION ALL SELECT run_ref FROM ve_key_map_runs \
-                 UNION ALL SELECT snapshot_path FROM ve_runs WHERE snapshot_path IS NOT NULL \
-                 UNION ALL SELECT container_ref FROM ve_external_pins";
+        let u = "SELECT epack_ref FROM supergroup_epacks UNION ALL SELECT run_ref FROM key_map_runs \
+                 UNION ALL SELECT snapshot_path FROM runs WHERE snapshot_path IS NOT NULL \
+                 UNION ALL SELECT container_ref FROM external_pins";
         live.extend(self.all(u).await?.into_iter().map(|r| r.get::<String, _>(0)));
-        for r in self.all("SELECT run_id, snapshot_inline, snapshot_path FROM ve_runs").await? {
+        for r in self.all("SELECT run_id, snapshot_inline, snapshot_path FROM runs").await? {
             if let Some(b) = match (r.get::<Option<Vec<u8>>, _>(1), r.get::<Option<String>, _>(2), store) {
                 (Some(b), _, _) => Some(b),
                 (None, Some(_), Some(st)) => {
@@ -335,19 +334,19 @@ impl StoreCatalog {
         Ok(live)
     }
     pub async fn supergroup_epacks(&self, sg: &str) -> Result<BTreeMap<String, String>> {
-        let q = "SELECT edge, epack_ref FROM ve_supergroup_epacks WHERE supergroup=?1";
+        let q = "SELECT edge, epack_ref FROM supergroup_epacks WHERE supergroup=?1";
         Ok(self.all_k(q, sg).await?.into_iter().map(|r| (r.get(0), r.get(1))).collect())
     }
     pub async fn prune_tombstones(&self, refs: &[String]) -> Result<()> {
         let mut tx = self.pool.begin().await.ctx("prune")?;
-        let q = "DELETE FROM ve_tombstones WHERE container_ref=?1";
+        let q = "DELETE FROM tombstones WHERE container_ref=?1";
         for r in refs {
             query(q).bind(r).execute(&mut *tx).await.ctx("prune")?;
         }
         tx.commit().await.ctx("prune")
     }
     pub async fn source_groups(&self, source_id: &str) -> Result<Vec<SourceGroup>> {
-        let q = "SELECT seq, group_hash, del_seq, del_bitmap, del_ref FROM ve_sources WHERE source_id=?1 ORDER BY seq ASC";
+        let q = "SELECT seq, group_hash, del_seq, del_bitmap, del_ref FROM sources WHERE source_id=?1 ORDER BY seq ASC";
         let mut out = Vec::new();
         for r in self.all_k(q, source_id).await? {
             let del_bitmap = match (r.get::<Option<String>, _>(4), r.get::<Option<Vec<u8>>, _>(3)) {

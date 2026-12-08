@@ -2,15 +2,23 @@
 
 pub mod ast;
 pub mod check;
+mod check_imports;
+mod check_lint;
+mod check_reads;
+mod check_table;
 pub mod codegen;
 mod dag;
 mod deploy;
+mod deploy_check;
 pub mod fmt;
 pub mod graph;
+mod graph_edges;
 pub mod lexer;
 pub mod lower;
+mod lower_table;
 pub mod lsp;
 mod lsp_features;
+mod lsp_nav;
 pub mod manifest;
 pub mod names;
 mod parse_expr;
@@ -20,10 +28,13 @@ pub mod pyast;
 pub mod pyast_deps;
 mod pyast_parse;
 pub mod resolve;
+mod resolve_expand;
+mod sql_arrow;
 mod sql_types;
 pub mod status;
 pub mod tvar;
 pub mod types;
+mod types_compat;
 
 pub use ast::{
     Arg, BinOp, ColDef, Expr, File, FromSource, Item, Lit, Pattern, PyImportItem, SchemaField, Span, SqlPart,

@@ -3,6 +3,7 @@
 #![recursion_limit = "256"] // restoring a catalog nests futures over lance reads deeper than 128
 
 mod cli;
+mod cli_fmt;
 mod export;
 mod fleet;
 mod lane;

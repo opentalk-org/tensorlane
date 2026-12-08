@@ -358,3 +358,33 @@ pub(crate) fn apply_aliases(m: &mut PyModule, aliases: &BTreeMap<String, String>
         }
     }
 }
+
+pub(crate) fn parse_pep723_block(raw: &str) -> Vec<String> {
+    let mut lines = raw.lines();
+    if !lines.any(|l| l.trim_end() == "# /// script") {
+        return Vec::new();
+    }
+    lines
+        .take_while(|l| l.trim_end() != "# ///")
+        .map(|l| {
+            crate::dag::strip_py_line(
+                l.strip_prefix("# ").or_else(|| l.strip_prefix('#')).unwrap_or(""),
+                false,
+            )
+        })
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub(crate) fn norm_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir if out.pop() => {}
+            other => out.push(other),
+        }
+    }
+    out
+}

@@ -277,23 +277,18 @@ pub(crate) fn call(
     args: RecordBatch,
     params: &[(String, Param)],
 ) -> Call {
-    let (op_key, seed, lang, entry) = (op.op_key, keys::seed(&key), op.lang.clone(), op.entry.clone());
-    let instance = (!op.init.is_empty()).then(|| instance_key(op));
-    let streams =
-        params.iter().filter(|p| matches!(p.1, Param::Stream { .. })).map(|p| p.0.clone()).collect();
-    let (method, tmpdir, batch) = (None, String::new(), op.exec.batch.is_some());
     Call {
-        op_key,
+        op_key: op.op_key,
         call_key: key,
-        seed,
-        lang,
-        entry,
+        seed: keys::seed(&key),
+        lang: op.lang.clone(),
+        entry: op.entry.clone(),
         args,
-        instance,
-        method,
-        streams,
-        tmpdir,
-        batch,
+        instance: (!op.init.is_empty()).then(|| instance_key(op)),
+        method: None,
+        streams: params.iter().filter(|p| matches!(p.1, Param::Stream { .. })).map(|p| p.0.clone()).collect(),
+        tmpdir: String::new(),
+        batch: op.exec.batch.is_some(),
         bundle: None,
     }
 }
@@ -380,12 +375,8 @@ pub(crate) fn typed(body: RecordBatch) -> Result<RecordBatch> {
 
 fn kinded(body: RecordBatch, kind: Option<String>) -> Result<RecordBatch> {
     let Some(kind) = kind else { return Ok(body) };
-    with_column(
-        &body,
-        "__fg_type",
-        Default::default(),
-        Arc::new(StringArray::from(vec![kind; body.num_rows()])),
-    )
+    let col = Arc::new(StringArray::from(vec![kind; body.num_rows()]));
+    with_column(&body, "__fg_type", Default::default(), col)
 }
 
 pub(crate) fn seeded(args: RecordBatch, keys: impl Iterator<Item = Key>) -> Result<RecordBatch> {

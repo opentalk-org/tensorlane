@@ -126,13 +126,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
     lex_with_offset(src, 1, 1, 0)
 }
 /// Tokenize a slice of source starting at an explicit line/column/byte offset.
-pub fn lex_with_offset(
-    src: &str,
-    line: usize,
-    col: usize,
-    base_offset: usize,
-) -> Result<Vec<Token>, LexError> {
-    Lexer { src: src.as_bytes(), pos: 0, line, col, base_offset }.run()
+pub fn lex_with_offset(src: &str, line: usize, col: usize, base: usize) -> Result<Vec<Token>, LexError> {
+    Lexer { src: src.as_bytes(), pos: 0, line, col, base_offset: base }.run()
 }
 struct Lexer<'a> {
     src: &'a [u8],
@@ -187,14 +182,12 @@ impl<'a> Lexer<'a> {
                 (b'0'..=b'9', _) => self.lex_number(start)?,
                 (c, _) if c.is_ascii_alphabetic() || c == b'_' => self.lex_ident(),
                 (b'$', Some(b'~')) if self.src.get(self.pos + 2) == Some(&b'=') => {
-                    self.bump();
-                    self.two(TokenKind::DollarTildeEq)
+                    self.take_n(3, TokenKind::DollarTildeEq)
                 }
-                (b'~', Some(b'=')) => self.two(TokenKind::TildeEq),
-                (b'$', Some(b'=')) => self.two(TokenKind::DollarEq),
+                (b'~', Some(b'=')) => self.take_n(2, TokenKind::TildeEq),
+                (b'$', Some(b'=')) => self.take_n(2, TokenKind::DollarEq),
                 (b'.', Some(b'.')) if self.src.get(self.pos + 2) == Some(&b'.') => {
-                    self.bump();
-                    self.two(TokenKind::DotDotDot)
+                    self.take_n(3, TokenKind::DotDotDot)
                 }
                 _ => self.lex_punct(start)?,
             };
@@ -202,9 +195,10 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn two(&mut self, k: TokenKind) -> TokenKind {
-        self.bump();
-        self.bump();
+    fn take_n(&mut self, n: usize, k: TokenKind) -> TokenKind {
+        for _ in 0..n {
+            self.bump();
+        }
         k
     }
     fn skip_ws_and_comments(&mut self) -> Result<(), LexError> {
@@ -217,7 +211,7 @@ impl<'a> Lexer<'a> {
                 (Some(b'/'), Some(b'/')) | (Some(b'#'), _) => self.eat_while(|b| b != b'\n'),
                 (Some(b'/'), Some(b'*')) if !prev_path => {
                     let start = self.here();
-                    self.two(TokenKind::Eof);
+                    self.take_n(2, TokenKind::Eof);
                     while let Some(b) = self.bump() {
                         if b == b'*' && self.peek() == Some(b'/') {
                             self.bump();
@@ -231,28 +225,34 @@ impl<'a> Lexer<'a> {
         }
     }
     fn lex_punct(&mut self, start: (usize, usize, usize)) -> Result<TokenKind, LexError> {
+        use TokenKind as K;
+        const BYTES: &[u8] = b"=:.,;?|(){}[]@*+-/";
+        const KINDS: &[K] = &[
+            K::Eq,
+            K::Colon,
+            K::Dot,
+            K::Comma,
+            K::Semi,
+            K::Question,
+            K::Pipe,
+            K::LParen,
+            K::RParen,
+            K::LBrace,
+            K::RBrace,
+            K::LBracket,
+            K::RBracket,
+            K::At,
+            K::Star,
+            K::Plus,
+            K::Minus,
+            K::Slash,
+        ];
         let c = self.bump().unwrap();
-        Ok(match c {
-            b'=' => TokenKind::Eq,
-            b':' => TokenKind::Colon,
-            b'.' => TokenKind::Dot,
-            b',' => TokenKind::Comma,
-            b';' => TokenKind::Semi,
-            b'?' => TokenKind::Question,
-            b'|' => TokenKind::Pipe,
-            b'(' => TokenKind::LParen,
-            b')' => TokenKind::RParen,
-            b'{' => TokenKind::LBrace,
-            b'}' => TokenKind::RBrace,
-            b'[' => TokenKind::LBracket,
-            b']' => TokenKind::RBracket,
-            b'@' => TokenKind::At,
-            b'*' => TokenKind::Star,
-            b'+' => TokenKind::Plus,
-            b'-' => TokenKind::Minus,
-            b'/' => TokenKind::Slash,
-            _ => return Err(LexError::new(self.span_from(start), format!("unexpected '{}'", c as char))),
-        })
+        BYTES
+            .iter()
+            .position(|&b| b == c)
+            .map(|i| KINDS[i].clone())
+            .ok_or_else(|| LexError::new(self.span_from(start), format!("unexpected '{}'", c as char)))
     }
     fn eat_while(&mut self, pred: impl Fn(u8) -> bool) {
         while self.peek().is_some_and(&pred) {
@@ -271,18 +271,17 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 let esc =
                     self.bump().ok_or_else(|| LexError::new(self.span_from(start), "unterminated escape"))?;
-                let ch = match esc {
-                    b'"' => '"',
-                    b'\\' => '\\',
-                    b'n' => '\n',
-                    b'r' => '\r',
-                    b't' => '\t',
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
                     c => {
                         out.push('\\');
-                        c as char
+                        out.push(c as char);
                     }
-                };
-                out.push(ch);
+                }
             } else {
                 self.push_utf8(&mut out);
             }
@@ -304,7 +303,7 @@ impl<'a> Lexer<'a> {
                 if !text.is_empty() {
                     parts.push(RawSqlPart::Text(std::mem::take(&mut text)));
                 }
-                self.two(TokenKind::Eof);
+                self.take_n(2, TokenKind::Eof);
                 parts.push(self.lex_sql_interp()?);
             } else {
                 self.push_utf8(&mut text);
@@ -316,29 +315,23 @@ impl<'a> Lexer<'a> {
     fn lex_sql_interp(&mut self) -> Result<RawSqlPart, LexError> {
         let (start, body_start, mut depth, mut quote) = (self.here(), self.pos, 1usize, 0u8);
         while let Some(c) = self.peek() {
-            if quote != 0 {
+            if quote == 0 && c == b'}' && depth == 1 {
+                let raw = std::str::from_utf8(&self.src[body_start..self.pos]).unwrap_or_default();
+                let span = self.span_from(start);
                 self.bump();
+                return Ok(RawSqlPart::Interp(raw.into(), span));
+            }
+            self.bump();
+            if quote != 0 {
                 if quote == b'"' && c == b'\\' {
                     self.bump();
                 } else if c == quote {
                     quote = 0;
                 }
-            } else if c == b'"' || c == b'\'' {
+            } else if matches!(c, b'"' | b'\'') {
                 quote = c;
-                self.bump();
-            } else if c == b'{' {
-                depth += 1;
-                self.bump();
-            } else if c == b'}' && depth == 1 {
-                let (span, raw) = (
-                    self.span_from(start),
-                    std::str::from_utf8(&self.src[body_start..self.pos]).unwrap_or_default(),
-                );
-                self.bump();
-                return Ok(RawSqlPart::Interp(raw.into(), span));
             } else {
-                depth -= usize::from(c == b'}');
-                self.bump();
+                depth = depth + usize::from(c == b'{') - usize::from(c == b'}');
             }
         }
         Err(LexError::new(self.span_from(start), "unterminated `${...}` in SQL template"))
@@ -389,13 +382,14 @@ impl<'a> Lexer<'a> {
 }
 
 fn parse_unit(v: u64, unit: &str, span: Span) -> Result<TokenKind, LexError> {
-    let dur = [("ms", 1), ("s", 1_000), ("m", 60_000), ("h", 3_600_000)];
-    let sz = [("B", 1), ("KB", 1 << 10), ("MB", 1 << 20), ("GB", 1 << 30), ("TB", 1 << 40)];
-    if let Some((_, m)) = dur.iter().find(|(u, _)| *u == unit) {
+    const DUR: &[(&str, u64)] = &[("ms", 1), ("s", 1_000), ("m", 60_000), ("h", 3_600_000)];
+    const SZ: &[(&str, u64)] =
+        &[("B", 1), ("KB", 1 << 10), ("MB", 1 << 20), ("GB", 1 << 30), ("TB", 1 << 40)];
+    if let Some((_, m)) = DUR.iter().find(|(u, _)| *u == unit) {
         return Ok(TokenKind::DurationMs(v.saturating_mul(*m)));
     }
-    if let Some((_, m)) = sz.iter().find(|(u, _)| *u == unit) {
-        return Ok(TokenKind::SizeBytes(v.saturating_mul(*m)));
-    }
-    Err(LexError::new(span, format!("unknown unit '{unit}'")))
+    SZ.iter()
+        .find(|(u, _)| *u == unit)
+        .map(|(_, m)| TokenKind::SizeBytes(v.saturating_mul(*m)))
+        .ok_or_else(|| LexError::new(span, format!("unknown unit '{unit}'")))
 }

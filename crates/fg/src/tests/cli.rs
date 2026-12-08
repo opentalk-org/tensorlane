@@ -1,7 +1,8 @@
 use super::*;
 use crate::commands;
 use clap::{Arg, ArgMatches, Command, FromArgMatches};
-use fg_model::rpc::TABLE;
+use fg_model::record::JobState;
+use fg_model::rpc::{Reply, TABLE};
 
 fn parse(args: &[&str]) -> std::result::Result<ArgMatches, clap::Error> {
     commands(Command::new("fg")).try_get_matches_from([&["fg"], args].concat())

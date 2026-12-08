@@ -1,10 +1,10 @@
 //! Cross-file Python symbol reachability and PEP 723 `# /// script` dependency hashing.
 use crate::dag::{brace_delta, is_ident, strip_py_line};
-use crate::pyast::{PyModule, PySymbol, parse_python};
+use crate::pyast::{PyModule, PySymbol, norm_path, parse_pep723_block, parse_python};
 use fg_logic::value_edge::{FileSummary, fold_fn_hash};
 use fg_model::ids::{Domain, Key};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
@@ -196,7 +196,8 @@ pub fn op_key_for_path(path: &Path, symbol_name: &str) -> Option<(Key, Vec<Strin
     let mut pep_h = (blake3::Hasher::new(), false);
     pep_h.0.update(b"pep723\0");
     for l in reached_files.iter().filter_map(|f| w.cache.get(f)).flat_map(|pf| &pf.2) {
-        (pep_h.0.update(l.as_bytes()).update(b"\n"), pep_h.1 = true);
+        pep_h.0.update(l.as_bytes()).update(b"\n");
+        pep_h.1 = true;
     }
     let dep = pep_h.1.then(|| *pep_h.0.finalize().as_bytes());
     let shape = match w.cache.get(&entry)?.0.symbols.get(symbol_name)? {
@@ -221,7 +222,8 @@ fn normalize_py_source(src: &str) -> Vec<u8> {
         if at_sol && depth == 0 {
             let (mut ind, mut j) = (0usize, i);
             while j < b.len() && matches!(b[j], b' ' | b'\t') {
-                (ind += if b[j] == b'\t' { 4 } else { 1 }, j += 1);
+                ind += if b[j] == b'\t' { 4 } else { 1 };
+                j += 1;
             }
             if j >= b.len() || matches!(b[j], b'\n' | b'\r' | b'#') {
                 i = b[j..].iter().position(|&c| c == b'\n').map_or(b.len(), |k| j + k + 1);
@@ -232,7 +234,8 @@ fn normalize_py_source(src: &str) -> Vec<u8> {
                 indents.push(ind);
             } else {
                 while indents.len() > 1 && ind < *indents.last().unwrap() {
-                    (indents.pop(), push(&mut out, b"\x01OUT"));
+                    indents.pop();
+                    push(&mut out, b"\x01OUT");
                 }
             }
             (i, at_sol) = (j, false);
@@ -265,7 +268,8 @@ fn normalize_py_source(src: &str) -> Vec<u8> {
                     .iter()
                     .position(|c| !c.is_ascii_alphanumeric() && *c != b'_')
                     .map_or(b.len(), |k| i + k);
-                (push(&mut out, &b[i..e]), i = e);
+                push(&mut out, &b[i..e]);
+                i = e;
             }
             c => {
                 depth = match c {
@@ -274,12 +278,14 @@ fn normalize_py_source(src: &str) -> Vec<u8> {
                     _ => depth,
                 };
                 let len = if i + 1 < b.len() && OP2.iter().any(|o| *o == &b[i..i + 2]) { 2 } else { 1 };
-                (push(&mut out, &b[i..i + len]), i += len);
+                push(&mut out, &b[i..i + len]);
+                i += len;
             }
         }
     }
     while indents.len() > 1 {
-        (indents.pop(), push(&mut out, b"\x01OUT"));
+        indents.pop();
+        push(&mut out, b"\x01OUT");
     }
     out
 }
@@ -295,7 +301,8 @@ fn parse_uv_lock(raw: &str) -> BTreeMap<String, String> {
     let flush = |pkgs: &mut BTreeMap<String, String>, name: &mut Option<String>, ver: &mut Option<String>| {
         if let (Some(n), Some(v)) = (name.take(), ver.take()) {
             let low = n.to_ascii_lowercase();
-            (pkgs.insert(low.replace(['-', '.'], "_"), v.clone()), pkgs.insert(low, v));
+            pkgs.insert(low.replace(['-', '.'], "_"), v.clone());
+            pkgs.insert(low, v);
         }
     };
     let val = |s: &str| {
@@ -303,7 +310,8 @@ fn parse_uv_lock(raw: &str) -> BTreeMap<String, String> {
     };
     for line in raw.lines().map(str::trim) {
         if line == "[[package]]" || line.starts_with('[') {
-            (flush(&mut pkgs, &mut name, &mut ver), in_pkg = line == "[[package]]");
+            flush(&mut pkgs, &mut name, &mut ver);
+            in_pkg = line == "[[package]]";
         } else if in_pkg {
             name = line.strip_prefix("name").and_then(val).or(name);
             ver = line.strip_prefix("version").and_then(val).or(ver);
@@ -348,47 +356,30 @@ fn parse_imports(src: &str, top_only: bool) -> Vec<PyImport> {
         while depth > 0 && i < lines.len() {
             let next = strip_py_line(lines[i], false);
             depth += next.chars().map(brace_delta).sum::<i32>();
-            (stmt.push(' '), stmt.push_str(next.trim()), i += 1);
+            stmt.push_str(&format!(" {}", next.trim()));
+            i += 1;
         }
         if let Some(rest) = stmt.strip_prefix("import ") {
             for p in rest.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 let (m, a) =
                     p.split_once(" as ").map_or((p, None), |(m, a)| (m.trim(), Some(a.trim().into())));
-                let _ = (!m.is_empty()).then(|| out.push(PyImport::Mod(m.into(), a)));
+                if !m.is_empty() {
+                    out.push(PyImport::Mod(m.into(), a));
+                }
             }
         } else if let Some((lhs, rhs)) = stmt.strip_prefix("from ").and_then(|r| r.split_once(" import ")) {
             let lhs = lhs.trim();
             let level = lhs.bytes().take_while(|&b| b == b'.').count();
             let module = lhs[level..].trim().to_string();
-            let inner = rhs.trim().trim_start_matches('(').trim_end_matches(')');
-            for p in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            for p in
+                rhs.trim().trim_matches(&['(', ')'][..]).split(',').map(str::trim).filter(|s| !s.is_empty())
+            {
                 let (o, a) = p.split_once(" as ").map_or((p, p), |(o, a)| (o.trim(), a.trim()));
-                let _ = (!o.is_empty())
-                    .then(|| out.push(PyImport::From(level, module.clone(), o.into(), a.into())));
+                if !o.is_empty() {
+                    out.push(PyImport::From(level, module.clone(), o.into(), a.into()));
+                }
             }
         }
     }
     out
-}
-fn parse_pep723_block(raw: &str) -> Vec<String> {
-    let mut lines = raw.lines();
-    let true = lines.any(|l| l.trim_end() == "# /// script") else { return Vec::new() };
-    lines
-        .take_while(|l| l.trim_end() != "# ///")
-        .filter_map(|l| {
-            let body = l.strip_prefix("# ").or_else(|| l.strip_prefix('#')).unwrap_or("");
-            let trimmed = strip_py_line(body, false);
-            (!trimmed.trim().is_empty()).then(|| trimmed.trim().to_owned())
-        })
-        .collect()
-}
-fn norm_path(path: &Path) -> PathBuf {
-    path.components().fold(PathBuf::new(), |mut out, c| {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir if out.pop() => {}
-            other => out.push(other),
-        }
-        out
-    })
 }

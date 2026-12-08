@@ -113,12 +113,9 @@ impl Node {
             return Err(Error::Invalid(format!("nodes run compactions, not {op:?}")));
         };
         let t = lease.table;
-        let _v = lease
-            .lance
-            .iter()
-            .find(|l| l.0 == t)
-            .map(|l| l.1)
-            .ok_or_else(|| Error::Invalid("a compaction lease names its table's Lance version".into()))?;
+        if !lease.lance.iter().any(|l| l.0 == t) {
+            return Err(Error::Invalid("a compaction lease names its table's Lance version".into()));
+        }
         let files: Vec<_> = lease
             .state
             .files
@@ -171,13 +168,14 @@ impl Node {
         p.probed(lease.heads.iter().find(|h| h.1 == lease.table).and_then(|h| h.2).unwrap_or(0));
         p.probe = crate::sink::Probe::of(&self.store, &lease, &ir.graph);
         p.index = lease.options.index.clone();
-        if let Some(ext) = lease
-            .state
-            .files
-            .iter()
-            .filter(|f| f.table_id == lease.table && f.id == f.fragment && f.retired.is_none())
-            .find_map(fg_store::ext_parquet::parse_ext)
-        {
+        let active = |t| {
+            lease
+                .state
+                .files
+                .iter()
+                .filter(move |f| f.table_id == t && f.id == f.fragment && f.retired.is_none())
+        };
+        if let Some(ext) = active(lease.table).find_map(fg_store::ext_parquet::parse_ext) {
             let stored = fg_store::ext_parquet::table_schema(&ext)?;
             p.types = stored.fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
         } else if let Some(&(t, v)) = lease.lance.iter().find(|l| l.0 == lease.table) {
@@ -256,13 +254,7 @@ impl Node {
         let mut sink = Sink::new(self.store.clone(), p, rows, self.interval);
         (sink.puts, sink.internal.1) = (self.puts.clone(), relayed);
         for &(t, lance) in &lease.lance {
-            let fs: Vec<_> = lease
-                .state
-                .files
-                .iter()
-                .filter(|f| f.table_id == t && f.id == f.fragment && f.retired.is_none())
-                .cloned()
-                .collect();
+            let fs: Vec<_> = active(t).cloned().collect();
             if !fs.is_empty() {
                 sink.own_lance.insert(t, (lance, fs));
             }
@@ -279,9 +271,7 @@ impl Node {
         let control = tokio::spawn(answer(control, at.0, queue, replies, (followers, notices)));
         let done = drive(drivers, (feed, &lease.options.live), sink, (&outbox, self.deadline)).await;
         control.abort();
-        for push in pushes {
-            drop(push.await);
-        }
+        futures::future::join_all(pushes).await;
         self.procs.reap().await;
         done
     }

@@ -197,12 +197,10 @@ impl Procs {
         self.tags()
             .into_iter()
             .map(|t| {
-                let status = if t.draining.load(Relaxed) {
-                    "draining"
-                } else if idle.contains(&t.pid) {
-                    "idle"
-                } else {
-                    "running"
+                let status = match (t.draining.load(Relaxed), idle.contains(&t.pid)) {
+                    (true, _) => "draining",
+                    (_, true) => "idle",
+                    _ => "running",
                 };
                 let ops = t.serving.lock().unwrap().op.iter().cloned().collect();
                 WorkerState { name: t.name.clone(), process: t.pid, alive: true, status: status.into(), ops }
@@ -223,21 +221,18 @@ impl Procs {
     }
 
     async fn stop(&self, which: impl Fn(&Instant, &Worker) -> bool) {
-        let gone: Vec<Worker> = {
+        let gone: Vec<_> = {
             let mut pool = self.pool.lock().unwrap();
             let (gone, kept) = std::mem::take(&mut *pool).into_iter().partition(|(at, w)| which(at, w));
             *pool = kept;
-            gone.into_iter().map(|(_, w)| w).collect()
+            gone
         };
-        futures::future::join_all(gone.into_iter().map(Worker::kill)).await;
+        futures::future::join_all(gone.into_iter().map(|(_, w)| w.kill())).await;
     }
 
     pub(crate) fn interpreter(&self, lang: &str) -> String {
-        self.launchers
-            .iter()
-            .find(|l| l.lang == lang)
-            .and_then(|l| l.argv.first().cloned())
-            .unwrap_or_default()
+        let f = self.launchers.iter().find(|l| l.lang == lang);
+        f.and_then(|l| l.argv.first().cloned()).unwrap_or_default()
     }
 
     pub async fn take(&self, lang: &str) -> Result<Worker> {
@@ -290,9 +285,7 @@ impl Procs {
         let socket = self.dir.path().join(format!("w{}.sock", self.spawned.fetch_add(1, Relaxed)));
         let listener = Listener::bind(&socket, Carrier::Memfd).await?;
         let mut cmd = Command::new(launch.python.as_deref().unwrap_or(launcher.argv[0].as_ref()));
-        for k in &launch.hidden {
-            cmd.env_remove(k);
-        }
+        launch.hidden.iter().for_each(|k| _ = cmd.env_remove(k));
         cmd.args(&launcher.argv[1..]).envs(launch.vars.iter().cloned()).env(fg_link::WORKER_ENV, &socket);
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         unsafe { cmd.pre_exec(crate::budget::isolate) };
@@ -301,8 +294,9 @@ impl Procs {
         let (name, tail) =
             (launch.name.clone().unwrap_or_else(|| lang.to_owned()), Arc::<WorkerOut>::default());
         let who = (name.clone(), child.id());
-        let _ =
-            child.stdout.take().map(|o| tokio::spawn(capture(o.into(), "stdout", who.clone(), tail.clone())));
+        drop(
+            child.stdout.take().map(|o| tokio::spawn(capture(o.into(), "stdout", who.clone(), tail.clone()))),
+        );
         let err = child.stderr.take().map(|e| tokio::spawn(capture(e.into(), "stderr", who, tail.clone())));
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) };
         let fd = (fd >= 0)

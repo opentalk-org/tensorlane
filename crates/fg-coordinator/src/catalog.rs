@@ -134,7 +134,6 @@ impl Catalog {
 
     pub async fn fail_unfinished(&self) -> Result<u64> {
         let now = crate::jobs::now();
-        let _ = self.ve.fail_unfinished_jobs(now.0).await;
         let r = query(
             "UPDATE jobs SET status='failed', finished=?1, error=COALESCE(error,'coordinator restarted') \
              WHERE status IN ('queued','running')",

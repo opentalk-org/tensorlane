@@ -50,31 +50,28 @@ impl Parser {
     }
 
     pub(crate) fn parse_expr(&mut self) -> Result<Expr, ParseError> {
-        self.parse_add()
-    }
-    fn parse_add(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_mul()?;
-        while let Some(op) = match self.peek().kind {
+        self.parse_binop(Self::parse_mul, |k| match k {
             TokenKind::Plus => Some(BinOp::Add),
             TokenKind::Minus => Some(BinOp::Sub),
             _ => None,
-        } {
-            self.bump();
-            let rhs = self.parse_mul()?;
-            let span = lhs.span().merge(rhs.span());
-            lhs = Expr::BinOp { op, lhs: Box::new(lhs), rhs: Box::new(rhs), span };
-        }
-        Ok(lhs)
+        })
     }
     fn parse_mul(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_unary()?;
-        while let Some(op) = match self.peek().kind {
+        self.parse_binop(Self::parse_unary, |k| match k {
             TokenKind::Star => Some(BinOp::Mul),
             TokenKind::Slash => Some(BinOp::Div),
             _ => None,
-        } {
+        })
+    }
+    fn parse_binop(
+        &mut self,
+        next: fn(&mut Self) -> Result<Expr, ParseError>,
+        op_of: fn(&TokenKind) -> Option<BinOp>,
+    ) -> Result<Expr, ParseError> {
+        let mut lhs = next(self)?;
+        while let Some(op) = op_of(&self.peek().kind) {
             self.bump();
-            let rhs = self.parse_unary()?;
+            let rhs = next(self)?;
             let span = lhs.span().merge(rhs.span());
             lhs = Expr::BinOp { op, lhs: Box::new(lhs), rhs: Box::new(rhs), span };
         }
@@ -89,12 +86,10 @@ impl Parser {
         Ok(match rhs {
             Expr::Lit(Lit::Int(v), _) => Expr::Lit(Lit::Int(-v), span),
             Expr::Lit(Lit::Float(v), _) => Expr::Lit(Lit::Float(-v), span),
-            other => Expr::BinOp {
-                op: BinOp::Sub,
-                lhs: Box::new(Expr::Lit(Lit::Int(0), start)),
-                rhs: Box::new(other),
-                span,
-            },
+            other => {
+                let lhs = Box::new(Expr::Lit(Lit::Int(0), start));
+                Expr::BinOp { op: BinOp::Sub, lhs, rhs: Box::new(other), span }
+            }
         })
     }
 
@@ -380,16 +375,16 @@ impl Parser {
         let is_key = self.at(&TokenKind::LBracket)
             && self.peek_at(1).is_some_and(|t| t.kind.as_name() == Some("key"))
             && self.peek_at(2).is_some_and(|t| t.kind == TokenKind::Eq);
-        let key = if is_key {
-            for _ in 0..3 {
-                self.bump();
-            }
-            let k = self.parse_expr()?;
-            self.expect(&TokenKind::RBracket)?;
-            Some(k)
-        } else {
-            None
-        };
+        let key = is_key
+            .then(|| {
+                (0..3).for_each(|_| {
+                    self.bump();
+                });
+                let k = self.parse_expr()?;
+                self.expect(&TokenKind::RBracket)?;
+                Ok::<_, ParseError>(k)
+            })
+            .transpose()?;
         let expr = self.parse_expr()?;
         Ok(FromSource { key, span: start.merge(expr.span()), expr })
     }

@@ -287,42 +287,42 @@ impl StoreCatalog {
     pub async fn keep_map(&self) -> Result<fg_logic::value_edge::KeepMap> {
         use sqlx::Row;
         let mut map = fg_logic::value_edge::KeepMap::default();
-        for r in self.all("SELECT new_fn, old_fn FROM ve_fn_keep").await? {
+        for r in self.all("SELECT new_fn, old_fn FROM fn_keep").await? {
             map.insert(r.get::<String, _>(0).parse()?, r.get::<String, _>(1).parse()?);
         }
         Ok(map)
     }
     pub async fn tombstones(&self) -> Result<BTreeMap<String, i64>> {
         use sqlx::Row;
-        let rs = self.all("SELECT container_ref, tombstoned_at FROM ve_tombstones").await?;
+        let rs = self.all("SELECT container_ref, tombstoned_at FROM tombstones").await?;
         Ok(rs.into_iter().map(|r| (r.get(0), r.get(1))).collect())
     }
     pub async fn is_tombstoned(&self, c: &str) -> Result<bool> {
-        Ok(self.one("SELECT 1 FROM ve_tombstones WHERE container_ref=?1", c).await?.is_some())
+        Ok(self.one("SELECT 1 FROM tombstones WHERE container_ref=?1", c).await?.is_some())
     }
     pub async fn key_map_runs(&self, map_id: &str) -> Result<Vec<(u8, String)>> {
         use sqlx::Row;
-        let q = "SELECT level, run_ref FROM ve_key_map_runs WHERE map_id=?1 ORDER BY level, run_ref";
+        let q = "SELECT level, run_ref FROM key_map_runs WHERE map_id=?1 ORDER BY level, run_ref";
         Ok(self.all_k(q, map_id).await?.into_iter().map(|r| (r.get::<i64, _>(0) as u8, r.get(1))).collect())
     }
     pub async fn pack_redirects(&self) -> Result<BTreeMap<u64, u64>> {
         use sqlx::Row;
-        let rs = self.all("SELECT old_pack_id, new_pack_id FROM ve_pack_redirect").await?;
+        let rs = self.all("SELECT old_pack_id, new_pack_id FROM pack_redirect").await?;
         Ok(rs.into_iter().map(|r| (r.get::<i64, _>(0) as u64, r.get::<i64, _>(1) as u64)).collect())
     }
     pub async fn external_pins(&self) -> Result<BTreeSet<String>> {
         use sqlx::Row;
-        let rs = self.all("SELECT container_ref FROM ve_external_pins").await?;
+        let rs = self.all("SELECT container_ref FROM external_pins").await?;
         Ok(rs.into_iter().map(|r| r.get(0)).collect())
     }
     pub async fn fn_index_mode(&self, f: Key) -> Result<Option<FnIndexMode>> {
         use {FnIndexMode::*, sqlx::Row};
-        let r = self.one("SELECT mode FROM ve_fn_index_mode WHERE canon_fn=?1", &f.to_string()).await?;
+        let r = self.one("SELECT mode FROM fn_index_mode WHERE canon_fn=?1", &f.to_string()).await?;
         Ok(r.map(|r| if r.get::<String, _>(0) == "value" { ValueIndexed } else { GroupOnly }))
     }
     pub async fn run_snapshot(&self, run_id: &str) -> Result<Option<crate::commit::RunSnap>> {
         use sqlx::Row;
-        let q = "SELECT snapshot_inline, snapshot_path, pinned FROM ve_runs WHERE run_id=?1";
+        let q = "SELECT snapshot_inline, snapshot_path, pinned FROM runs WHERE run_id=?1";
         Ok(self.one(q, run_id).await?.map(|r| (r.get(0), r.get(1), r.get::<i64, _>(2) != 0)))
     }
 }

@@ -358,7 +358,8 @@ pub(crate) fn clean_sql_upper(parts: &[SqlPart]) -> String {
     let (b, mut out, mut i) = (raw.as_bytes(), String::with_capacity(raw.len()), 0);
     while i < b.len() {
         if b[i] == b'\'' {
-            (out.push(' '), i += 1);
+            out.push(' ');
+            i += 1;
             while i < b.len() {
                 if b[i..].starts_with(b"''") {
                     i += 2;
@@ -375,7 +376,8 @@ pub(crate) fn clean_sql_upper(parts: &[SqlPart]) -> String {
             out.push(' ');
             i = b[i + 2..].windows(2).position(|w| w == b"*/").map_or(b.len(), |k| i + k + 4);
         } else {
-            (out.push((b[i] as char).to_ascii_uppercase()), i += 1);
+            out.push((b[i] as char).to_ascii_uppercase());
+            i += 1;
         }
     }
     out

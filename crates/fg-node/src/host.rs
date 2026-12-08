@@ -98,26 +98,20 @@ impl Host {
     ) -> Result<(Launch, Vec<Held>)> {
         self.guard.admit(&op.name, &op.op_key)?;
         let def = crate::env::select(&env.workers, &op.name)?;
-        let mut held: Vec<Held> = vec![];
-        let mut bundle_path: Option<PathBuf> = None;
+        let (mut held, mut bundle_path) = (vec![], None);
         if let Some(hash) = &env.bundle {
             let bytes = env.bundle_bytes.as_ref().map(|(Carried::Read(b) | Carried::Put(b))| b);
             let bundle = self.envs.bundle(store, hash, env.bundle_at, bytes).await?;
             held.push(self.envs.hold(bundle.clone()));
-            prewarm_envs(self.envs.clone(), Some(bundle.clone()), &env.workers, client);
             bundle_path = Some(bundle);
-        } else {
-            prewarm_envs(self.envs.clone(), None, &env.workers, client);
         }
+        prewarm_envs(self.envs.clone(), bundle_path.clone(), &env.workers, client);
         let python = match EnvSpec::parse(def.and_then(|d| d.env.as_deref()))? {
             EnvSpec::Client => None,
             EnvSpec::Dir(dir) => {
-                let resolved = if !dir.join("uv.lock").is_file()
-                    && let Some(tar) = bundle_path.as_deref()
-                {
-                    self.envs.bundle_env(tar, &dir).await?
-                } else {
-                    dir
+                let resolved = match bundle_path.as_deref().filter(|_| !dir.join("uv.lock").is_file()) {
+                    Some(tar) => self.envs.bundle_env(tar, &dir).await?,
+                    None => dir,
                 };
                 Some(self.envs.python(&EnvSpec::Dir(resolved), client).await?)
             }
@@ -134,15 +128,13 @@ impl Host {
         }
         match (def, &op.exec.profile) {
             (Some(d), profile) => {
+                let is_gpu = |p: &str| matches!(p.parse(), Ok(crate::budget::Profile::Gpu));
                 let gpu = d.gpu > 0.0
                     || d.vram.is_some()
                     || (d.name.starts_with("auto_") && self.limits.gpus > 0)
-                    || profile.as_deref().is_some_and(|p| {
-                        p.parse::<crate::budget::Profile>().ok() == Some(crate::budget::Profile::Gpu)
-                    });
+                    || profile.as_deref().is_some_and(is_gpu);
                 if let Some(vram) = &d.vram {
-                    let vbytes = crate::env::bytes(vram)?;
-                    launch.vars.push(("FG_VRAM_BYTES".into(), vbytes.to_string()));
+                    launch.vars.push(("FG_VRAM_BYTES".into(), crate::env::bytes(vram)?.to_string()));
                 }
                 let mem = if d.memory.is_empty() { 0 } else { crate::env::bytes(&d.memory)? };
                 (launch.memory, launch.gpu) = (mem, gpu);
@@ -311,12 +303,6 @@ async fn listen(
 ) {
     let mut notices = Some(notices);
     loop {
-        let next = async {
-            match notices.as_mut() {
-                Some(n) => n.recv().await,
-                None => std::future::pending().await,
-            }
-        };
         tokio::select! {
             msg = stream.recv() => match msg {
                 Ok(Some(Msg::Fence(f))) if f.generation == generation => return,
@@ -328,7 +314,7 @@ async fn listen(
                 Ok(None) | Err(_) => return,
             },
             Some(answer) = answers.recv() => drop(stream.send(answer).await),
-            notice = next => match notice {
+            notice = async { notices.as_mut().unwrap().recv().await }, if notices.is_some() => match notice {
                 Ok(n) => drop(control.try_send(Msg::Notice(n))),
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => notices = None,
@@ -363,25 +349,19 @@ pub(crate) fn prewarm_envs(
             let _ = envs.python(&EnvSpec::Dir(dir), &client).await;
         });
     };
-    for dir in workers
-        .iter()
-        .filter_map(|w| w.env.as_deref().map(PathBuf::from))
-        .filter(|d| d.join("uv.lock").is_file())
-    {
-        spawn(&envs, dir, &client);
+    for dir in workers.iter().filter_map(|w| w.env.as_deref().map(PathBuf::from)) {
+        if dir.join("uv.lock").is_file() {
+            spawn(&envs, dir, &client);
+        }
     }
     if let Some(tar) = bundle {
         tokio::spawn(async move {
             let _hold = envs.hold(tar.clone());
             let Ok(root) = envs.bundle_env(&tar, std::path::Path::new("_fg_envs")).await else { return };
-            for dir in std::fs::read_dir(&root)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-                .filter(|d| d.join("uv.lock").is_file())
-            {
-                spawn(&envs, dir, &client);
+            for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+                if e.path().join("uv.lock").is_file() {
+                    spawn(&envs, e.path(), &client);
+                }
             }
         });
     }

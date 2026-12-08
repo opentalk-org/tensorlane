@@ -4,7 +4,7 @@ use crate::{Run, Shared, blocks::IdGrant, edges, facts, options, system};
 use fg_logic::ir::{LeaseIr, Name, Node};
 use fg_logic::refuse::PlanError;
 use fg_model::ids::{GenId, JobId, Key, TableId};
-use fg_model::record::{Args, Job, JobState, Recipe, Time};
+use fg_model::record::{Args, Job, JobState, Time};
 use fg_model::rpc::Submit;
 use fg_model::wire::{Lease, Work};
 use fg_model::{Error, Result};
@@ -56,9 +56,7 @@ pub fn next(state: JobState, event: &Event) -> JobState {
     match (state, event) {
         (s, _) if terminal(s) => s,
         (Queued, Event::Start) => Running,
-        (Running, Event::End(ops)) if ops.iter().any(|c| c.failed > 0 && c.done == 0 && c.cached == 0) => {
-            Failed
-        }
+        (Running, Event::End(ops)) if ops.iter().any(|c| c.failed > 0 && c.done | c.cached == 0) => Failed,
         (Running, Event::End(ops)) if ops.iter().any(|c| c.failed > 0) => Partial,
         (Running, Event::End(_)) => Succeeded,
         (_, Event::Fail(..)) => Failed,
@@ -104,8 +102,7 @@ impl Jobs {
         tx.send_replace(status);
         inner.ended.push_back(job);
         while inner.ended.len() > KEPT {
-            let old = inner.ended.pop_front().expect("over KEPT");
-            inner.states.remove(&old);
+            drop(inner.ended.pop_front().and_then(|old| inner.states.remove(&old)));
         }
         state
     }
@@ -216,15 +213,13 @@ impl Shared {
         let again =
             (!edited.is_empty() || !later.is_empty()).then(|| (Arc::new(submit.clone()), edited, later));
         self.runs.lock().unwrap().insert(job, Run::new(record, open, counts, ops, edges, again));
-        let mut groups = Vec::with_capacity(grants.len());
-        for group in grants {
-            let mut ls = Vec::with_capacity(group.len());
-            for (lease, ids) in group {
-                self.intake.lock().unwrap().lease(lease.generation, job, ids);
-                ls.push(lease);
-            }
-            groups.push(ls);
-        }
+        let groups = {
+            let mut intake = self.intake.lock().unwrap();
+            grants
+                .into_iter()
+                .map(|g| g.into_iter().map(|(l, ids)| (intake.lease(l.generation, job, ids), l).1).collect())
+                .collect()
+        };
         self.grant_groups(groups).await;
         Ok(job)
     }
@@ -299,13 +294,12 @@ impl Shared {
         for (t, recipes) in ready {
             let current = self.catalog.recipes(t).await?;
             for (col, op_key, recipe, args) in recipes {
-                let same = |r: &&Recipe| &r.column_name == col && r.recipe == *recipe && &r.args == args;
-                if !current.iter().any(|r| same(&r)) {
-                    let op = facts::ops(submit, job).into_iter().find(|o| o.op_key == *op_key);
-                    let d = self.define(t, (col, args), (*op_key, *recipe), (job, op), &mut floor).await?;
-                    edits.extend(d);
-                    changed.push(t);
+                if current.iter().any(|r| &r.column_name == col && r.recipe == *recipe && &r.args == args) {
+                    continue;
                 }
+                let op = facts::ops(submit, job).into_iter().find(|o| o.op_key == *op_key);
+                edits.extend(self.define(t, (col, args), (*op_key, *recipe), (job, op), &mut floor).await?);
+                changed.push(t);
             }
         }
         let (made, unlogged) = self.blocks.system_rows().await?;
@@ -357,18 +351,16 @@ impl Shared {
                 (facts::env(&plan.graph, &names, submit), facts::live_inputs(plan, &names, &outputs, t));
             let n = crate::groups::size(&plan.graph, &names, &env.workers);
             let (op_keys, ticket) = (facts::op_keys(&plan.graph, &names), crate::chains::ticket(&names));
-            let bundle_fut =
-                async { if let Some(h) = &env.bundle { self.blob_at(h).await } else { Ok(None) } };
             let (bundle_at, options, state) = futures::try_join!(
-                bundle_fut,
+                async { if let Some(h) = &env.bundle { self.blob_at(h).await } else { Ok(None) } },
                 options::lease_options((&self.store, &self.catalog, t, &submit.options), &plan.graph, &names),
                 facts::lease_state(&self.catalog, t, &heads, &columns, &op_keys),
             )?;
-            let per_row = facts::columns_of(&plan.graph, &names).is_some()
+            let per_row = n == 1
+                && !submit.options.follow
                 && head.is_some()
                 && submit.options.limit.is_none()
-                && n == 1
-                && !submit.options.follow;
+                && facts::columns_of(&plan.graph, &names).is_some();
             let s = (&state.files[..], &state.coverage[..], &state.recipes[..]);
             let fragments = per_row.then(|| system::lacking_fragments(plan, (t, &names), &submit.options, s));
             if let Some(hash) = &env.bundle {
