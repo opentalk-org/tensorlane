@@ -59,7 +59,7 @@ impl Catalog {
 
     pub async fn has_external_files(&self, t: TableId) -> Result<bool> {
         let row = sqlx::query(
-            "SELECT 1 FROM files WHERE table_id = ?1 AND retired IS NULL AND extra LIKE '%ext_parquet%' LIMIT 1",
+            "SELECT 1 FROM files WHERE table_id = ?1 AND retired IS NULL AND instr(extra, 'ext_parquet') > 0 LIMIT 1",
         )
                 .bind(t.0 as i64)
                 .fetch_optional(&self.pool)

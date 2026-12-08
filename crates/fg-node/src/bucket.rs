@@ -17,7 +17,7 @@ use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-pub(crate) const P: u32 = 64;
+pub(crate) const P: u32 = 256;
 
 pub(crate) struct Buckets {
     spec: Spec,

@@ -33,6 +33,7 @@ mod blobs;
 pub mod catalog;
 mod catalog_ops;
 mod catalog_put;
+mod frag_cache;
 mod gc;
 mod scan;
 mod sql_srv;

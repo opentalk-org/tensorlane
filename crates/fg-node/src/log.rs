@@ -2,7 +2,7 @@
 
 use crate::scan::{attach_addr, fragment_file};
 use crate::storage::{FileRef, group_key, one_batch, write_indexed};
-use arrow_array::{ArrayRef, BooleanArray, ListArray, RecordBatch, UInt64Array};
+use arrow_array::{Array, ArrayRef, BooleanArray, ListArray, RecordBatch, UInt64Array, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use df::arrow::compute::{concat_batches, filter_record_batch};
 use fg_model::edge::{CommitOp, DelBitmap, commit_path};
@@ -276,11 +276,16 @@ pub(crate) async fn version_diff(store: &Store, t: TableId, old: u64, now: u64) 
             Err(_) => one_batch(store::read_group(store, g).await?)?,
         };
         if let Some(list) = b.column_by_name("_pos").and_then(|c| c.as_any().downcast_ref::<ListArray>()) {
-            let pos = Pos::from_arrow(list)?;
-            for off in newly {
-                if let Some(p) = pos.get(off as usize) {
-                    deleted.push((RowAddr::new(fid, off), p.clone()));
-                }
+            let (vals, offs) = (
+                list.values().as_primitive::<arrow_array::types::Int64Type>().values(),
+                list.value_offsets(),
+            );
+            for off in newly.into_iter().filter(|&o| (o as usize) < list.len()) {
+                let i = off as usize;
+                deleted.push((
+                    RowAddr::new(fid, off),
+                    Pos(vals[offs[i] as usize..offs[i + 1] as usize].to_vec()),
+                ));
             }
         }
     }
@@ -295,20 +300,28 @@ async fn read_filtered_group(
     after: Option<&Pos>,
     cols: &[String],
 ) -> Result<Option<RecordBatch>> {
-    let mut b = attach_addr(one_batch(store::read_group(store, g).await?)?, fid)?;
-    let dels = deleted_offsets(store, del).await?;
-    let mut mask = if dels.is_empty() {
-        None
-    } else {
-        Some((0..b.num_rows() as u32).map(|i| dels.binary_search(&i).is_err()).collect::<Vec<_>>())
+    let mut proj: Vec<&str> = cols.iter().map(String::as_str).filter(|c| *c != crate::cell::ADDR).collect();
+    if after.is_some() && !proj.contains(&"_pos") {
+        proj.push("_pos");
+    }
+    let raw = match store::read_group_projected(store, g, &proj).await {
+        Ok(bs) => one_batch(bs)?,
+        Err(_) => one_batch(store::read_group(store, g).await?)?,
     };
+    let mut b = attach_addr(raw, fid)?;
+    let dels = deleted_offsets(store, del).await?;
+    let mut mask = (!dels.is_empty())
+        .then(|| (0..b.num_rows() as u32).map(|i| dels.binary_search(&i).is_err()).collect::<Vec<_>>());
     if let Some(lo) = after
         && let Some(list) = b.column_by_name("_pos").and_then(|c| c.as_any().downcast_ref::<ListArray>())
     {
-        let pos_ok: Vec<bool> = Pos::from_arrow(list)?.into_iter().map(|p| p >= *lo).collect();
+        let (vals, offs) =
+            (list.values().as_primitive::<arrow_array::types::Int64Type>().values(), list.value_offsets());
+        let pos_ok =
+            (0..list.len()).map(|i| &vals[offs[i] as usize..offs[i + 1] as usize] >= lo.0.as_slice());
         mask = Some(match mask {
             Some(m) => m.into_iter().zip(pos_ok).map(|(a, b)| a && b).collect(),
-            None => pos_ok,
+            None => pos_ok.collect(),
         });
     }
     if let Some(keep) = mask {
@@ -317,8 +330,7 @@ async fn read_filtered_group(
     if b.num_rows() == 0 {
         return Ok(None);
     }
-    let refs: Vec<&str> = cols.iter().map(String::as_str).collect();
-    Ok(Some(project_cols(&b, &refs)?))
+    Ok(Some(project_cols(&b, &cols.iter().map(String::as_str).collect::<Vec<_>>())?))
 }
 
 pub(crate) async fn scan_after(
@@ -366,33 +378,4 @@ pub(crate) async fn compact_fragments(
 }
 
 #[cfg(test)]
-pub(crate) async fn commit_fragment(
-    store: &Store,
-    cat: &commit::StoreCatalog,
-    table: TableId,
-    id: FileId,
-    rows: &RecordBatch,
-) -> Result<(File, u64)> {
-    let f = crate::storage::write_fragment(store, table, id, rows).await?;
-    let op =
-        CommitOp::AppendSource { source_id: format!("t{}", table.0), seq: id.0, group: group_key(table, id) };
-    let v = cat.commit(store, vec![op], 0).await?.seq;
-    let span = f.span.as_ref().and_then(|s| serde_json::to_string(s).ok()).unwrap_or_default();
-    let rec = File {
-        table_id: table,
-        id,
-        fragment: id,
-        column_name: None,
-        op_key: None,
-        value_type: None,
-        version: v,
-        rows: f.rows,
-        tail_start: f.tail.start,
-        tail_end: f.tail.end,
-        size: f.size,
-        retired: None,
-        extra: String::new(),
-        span,
-    };
-    Ok((rec, v))
-}
+pub(crate) use crate::zset::commit_fragment;

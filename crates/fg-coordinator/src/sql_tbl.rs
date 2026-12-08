@@ -45,17 +45,12 @@ pub(crate) async fn table_schema_with(
     }
     let recipes = catalog.recipes(t).await?;
     if !recipes.is_empty() {
-        for cf in catalog.files(t, v).await?.iter().filter(|f| f.id != f.fragment && f.retired.is_none()) {
-            let Some(col) = cf.column_name.as_deref() else { continue };
-            let stale = recipes
-                .iter()
-                .rev()
-                .find(|r| r.column_name == col)
-                .is_some_and(|r| Some(r.op_key) != cf.op_key);
+        for (col, opk, vt) in catalog.cell_value_types(t, v).await? {
+            let stale =
+                recipes.iter().rev().find(|r| r.column_name == col).is_some_and(|r| Some(r.op_key) != opk);
             if !stale
-                && !fields.iter().any(|f| f.name() == col)
-                && let Some(Ok(f)) =
-                    cf.value_type.as_deref().map(|vt| fg_store::schema::field_of(col, Some(vt)))
+                && !fields.iter().any(|f| *f.name() == col)
+                && let Some(Ok(f)) = vt.as_deref().map(|vt| fg_store::schema::field_of(&col, Some(vt)))
             {
                 fields.push(f);
             }

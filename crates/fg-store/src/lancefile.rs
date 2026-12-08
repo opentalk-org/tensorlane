@@ -141,7 +141,7 @@ pub async fn probe_lsm_slice(
     let (ft, whole) = match hit {
         Some(hit) => hit,
         None => {
-            let t0 = slice.end.saturating_sub(65536).max(slice.start);
+            let t0 = slice.end.saturating_sub(262144).max(slice.start);
             let tail = store.get(path, t0..slice.end).await?;
             if tail.len() < 8 || &tail[tail.len() - 4..] != LSM_MAGIC {
                 return Err(fg_model::Error::Corrupt("invalid FGLM magic".into()));
@@ -173,17 +173,42 @@ pub async fn probe_lsm_slice(
         by_blk.entry(bi).or_default().push(k);
     }
     let mut found = std::collections::BTreeMap::new();
-    for (bi, bkeys) in by_blk {
+    let futs = by_blk.into_iter().map(|(bi, bkeys)| {
         let (_, off, len) = ft.block_fences[bi];
-        let blk = store.get(path, slice.start + off as u64..slice.start + (off + len) as u64).await?;
-        let es = decode_lsm_block(&blk)?;
-        for k in bkeys {
-            if let Ok(i) = es.binary_search_by_key(&k, |(ek, _)| *ek) {
-                found.insert(k, es[i].1.clone());
+        let range = slice.start + off as u64..slice.start + (off + len) as u64;
+        async move {
+            let blk = store.get(path, range).await?;
+            let es = decode_lsm_block(&blk)?;
+            let mut hits = Vec::new();
+            for k in bkeys {
+                if let Ok(i) = es.binary_search_by_key(&k, |(ek, _)| *ek) {
+                    hits.push((k, es[i].1.clone()));
+                }
             }
+            Ok::<_, fg_model::Error>(hits)
         }
+    });
+    use futures::{StreamExt, TryStreamExt};
+    let all: Vec<_> = futures::stream::iter(futs).buffer_unordered(16).try_collect().await?;
+    for hits in all {
+        found.extend(hits);
     }
     Ok(found)
+}
+
+/// Returns `Some(Some(k))` if the cached FGLM footer has `entry_count == 1`, `Some(None)` if
+/// cached with `entry_count != 1`, or `None` if not yet in `FT_CACHE`.
+pub fn cached_footer_single(
+    store: &Store,
+    path: &Path,
+    slice: std::ops::Range<u64>,
+) -> Option<Option<fg_model::ids::Key>> {
+    let cache = FT_CACHE.get_or_init(Default::default).lock().unwrap();
+    let (s, e, ft, _) = cache.get(store.url().as_str())?.get(path.as_ref())?;
+    if *s != slice.start || *e != slice.end {
+        return None;
+    }
+    Some((ft.entry_count == 1).then_some(ft.min_key))
 }
 
 /// Probes many FGLM slices (newest-first) with a single lock over the footer cache.
@@ -197,11 +222,17 @@ pub async fn probe_lsm_slices(
         return Ok(out);
     }
     let url = store.url().as_str();
-    let mut pending: Vec<usize> = Vec::new();
+    let prepped: Vec<(u64, u64)> = keys.iter().map(|&k| crate::index::bloom_prep(k)).collect();
+    let mut remaining = keys.len();
+    type HitKeys = Vec<(usize, fg_model::ids::Key)>;
+    let mut pending: Vec<(usize, Option<HitKeys>)> = Vec::new();
     {
         let cache = FT_CACHE.get_or_init(Default::default).lock().unwrap();
         let by_path = cache.get(url);
         for (ri, (path, slice)) in runs.iter().enumerate().rev() {
+            if remaining == 0 {
+                break;
+            }
             if slice.end.saturating_sub(slice.start) < 16 {
                 continue;
             }
@@ -209,50 +240,69 @@ pub async fn probe_lsm_slices(
             let Some((_, _, ft, whole)) =
                 by_path.and_then(|m| m.get(pstr)).filter(|(s, e, _, _)| *s == slice.start && *e == slice.end)
             else {
-                pending.push(ri);
+                pending.push((ri, None));
                 continue;
             };
-            if ft.block_fences.is_empty() {
+            if ft.block_fences.is_empty() || ft.entry_count == 0 {
                 continue;
             }
-            let mut hit = false;
-            for (ki, &k) in keys.iter().enumerate() {
-                if out[ki].is_none() && ft.may_contain(k) {
-                    hit = true;
-                    break;
+            let (min_k, max_k, bits) = (ft.min_key, ft.max_key, ft.bloom_bits.as_slice());
+            let mut hit_keys: Vec<(usize, fg_model::ids::Key)> = Vec::new();
+            for (ki, (&k, &(h1, m))) in keys.iter().zip(&prepped).enumerate() {
+                if out[ki].is_none()
+                    && k >= min_k
+                    && k <= max_k
+                    && crate::index::bloom_hit_prepped(bits, h1, m)
+                {
+                    hit_keys.push((ki, k));
                 }
             }
-            if !hit {
+            if hit_keys.is_empty() {
                 continue;
             }
             if let Some(w) = whole {
-                let need: Vec<_> =
-                    keys.iter().enumerate().filter(|(i, _)| out[*i].is_none()).map(|(_, &k)| k).collect();
+                let need: Vec<_> = hit_keys.iter().map(|&(_, k)| k).collect();
                 if let Ok(found) = ft_decode_cached(ft, w, &need) {
-                    for (ki, k) in keys.iter().enumerate() {
-                        if out[ki].is_none()
-                            && let Some(v) = found.get(k)
-                        {
+                    for (ki, k) in hit_keys {
+                        if let Some(v) = found.get(&k) {
                             out[ki] = Some(v.clone());
+                            remaining -= 1;
                         }
                     }
                 }
             } else {
-                pending.push(ri);
+                pending.push((ri, Some(hit_keys)));
             }
         }
     }
-    if !pending.is_empty() && out.iter().any(Option::is_none) {
-        let futs = pending.into_iter().map(|ri| async move {
+    if !pending.is_empty() && remaining > 0 {
+        let futs = pending.into_iter().map(|(ri, only)| async move {
             let (path, slice) = &runs[ri];
-            probe_lsm_slice(store, path, slice.clone(), keys).await.ok()
+            match only {
+                Some(hks) => {
+                    let ks: Vec<_> = hks.iter().map(|&(_, k)| k).collect();
+                    let found = probe_lsm_slice(store, path, slice.clone(), &ks).await.ok()?;
+                    Some((Some(hks), found))
+                }
+                None => Some((None, probe_lsm_slice(store, path, slice.clone(), keys).await.ok()?)),
+            }
         });
-        for hits in futures::future::join_all(futs).await.into_iter().flatten() {
-            for (ki, k) in keys.iter().enumerate() {
-                if out[ki].is_none()
-                    && let Some(v) = hits.get(k)
-                {
-                    out[ki] = Some(v.clone());
+        for (only, hits) in futures::future::join_all(futs).await.into_iter().flatten() {
+            if let Some(hks) = only {
+                for (ki, k) in hks {
+                    if out[ki].is_none()
+                        && let Some(v) = hits.get(&k)
+                    {
+                        out[ki] = Some(v.clone());
+                    }
+                }
+            } else {
+                for (ki, k) in keys.iter().enumerate() {
+                    if out[ki].is_none()
+                        && let Some(v) = hits.get(k)
+                    {
+                        out[ki] = Some(v.clone());
+                    }
                 }
             }
         }

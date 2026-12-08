@@ -288,6 +288,33 @@ pub(crate) fn raised(reply: Option<&RecordBatch>) -> Option<Vec<Option<String>>>
     Some((0..reply.num_rows()).map(row).collect())
 }
 
+pub(crate) async fn fanout_actor(
+    fan_rx: tokio::sync::oneshot::Receiver<Msg>,
+    txs: Vec<(usize, tokio::sync::oneshot::Sender<Msg>)>,
+) {
+    let Ok(msg) = fan_rx.await else { return };
+    match msg {
+        Msg::Return(r) => {
+            let errs = raised(Some(&r.body));
+            let mut off = 0usize;
+            for (n, tx) in txs {
+                let part = r.body.slice(off, n.min(r.body.num_rows().saturating_sub(off)));
+                let res = errs
+                    .as_ref()
+                    .and_then(|es| es.get(off).and_then(|e| e.clone()))
+                    .map_or(Ok(part), |e| Err(fg_model::Error::Failed(e)));
+                drop(tx.send(answer(res)));
+                off += n;
+            }
+        }
+        other => {
+            for (_, tx) in txs {
+                drop(tx.send(other.clone()));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "tests/ranks.rs"]
 mod tests;

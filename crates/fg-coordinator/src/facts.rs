@@ -239,8 +239,7 @@ pub async fn lease_state(
                 }));
             }
         } else if first {
-            let col = |c: &Coverage| recipes.iter().any(|r| r.column_name == c.column_name);
-            state.coverage.extend(coverage.into_iter().filter(|c| !col(c)));
+            state.coverage.extend(coverage);
         }
         state.files.extend(files.into_iter().filter(|f| seen_files.insert(f.id)));
         if first {

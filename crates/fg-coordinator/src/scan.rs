@@ -3,12 +3,11 @@
 
 use crate::catalog::Catalog;
 pub(crate) use crate::stage::{rename_field, retype, rewrite_all};
-use crate::tables::{group_key, keymap_lookup, read_fragment};
+use crate::tables::{group_key, read_fragment};
 use arrow_array::{ArrayRef, BooleanArray, ListArray, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use fg_model::Result;
 use fg_model::edge::{CommitOp, CommitRecord, DelBitmap, commit_path};
-use fg_model::formats::Row;
 use fg_model::ids::{FileId, Key, Pos, RowAddr, TableId};
 use fg_model::record::File;
 use fg_store::objstore::Store;
@@ -162,7 +161,7 @@ pub(crate) async fn filter_deleted(
 
 pub(crate) async fn fragment_schema(store: &Store, catalog: &Catalog, t: TableId) -> Result<Option<Schema>> {
     let Some(h) = catalog.head(t).await? else { return Ok(None) };
-    Ok(catalog.fragment_runs_and_schema(store, t, h).await?.1)
+    catalog.fragment_schema_cached(store, t, h).await
 }
 
 pub(crate) async fn id_addrs(
@@ -175,10 +174,12 @@ pub(crate) async fn id_addrs(
         return Ok(vec![]);
     }
     let Some(h) = catalog.head(t).await? else { return Ok(vec![]) };
-    let (runs, _) = catalog.fragment_runs_and_schema(store, t, h).await?;
     let keys: Vec<Key> = ids.iter().map(|id| index::id_key(id)).collect();
-    let found = keymap_lookup::<Row>(store, &runs, &keys).await?;
+    let found = catalog.lookup_ids(store, t, h, &keys).await?;
     let fids: BTreeSet<FileId> = found.iter().flatten().map(|r| r.file).collect();
+    if fids.is_empty() {
+        return Ok(vec![]);
+    }
     let del = deleted(store, catalog, t, &fids).await?;
     let mut out = Vec::new();
     for r in found.into_iter().flatten() {

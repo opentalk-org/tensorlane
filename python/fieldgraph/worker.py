@@ -360,9 +360,12 @@ async def serve_stream(recv, send, send_file=None) -> None:
     threaded = False
     if isinstance(first[0], dict) and "Call" in first[0]:
         with contextlib.suppress(Exception):  # a load error is answered by run()
-            o = load_op(first[0]["Call"]["entry"])
-            fn = getattr(o.fn, first[0]["Call"].get("method") or "__call__") if o.is_class else o.fn
-            threaded = not (inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn))
+            call = first[0]["Call"]
+            o = load_op(call["entry"])
+            fn = getattr(o.fn, call.get("method") or "__call__") if o.is_class else o.fn
+            is_async = inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn)
+            has_stream = bool(call.get("streams")) or inspect.isgeneratorfunction(fn)
+            threaded = not is_async and has_stream
     if not threaded:
         return await run()
     loop, done = asyncio.get_running_loop(), asyncio.get_running_loop().create_future()

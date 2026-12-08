@@ -188,12 +188,21 @@ pub(crate) async fn stage(
         let has_cells =
             c.files.iter().any(|f| matches!(f.kind, FileKind::Cells { whole: true, failed: 0, .. }));
         let mut all_files = if has_cells || changes.len() > 1 {
-            match base {
-                Some(b) => b.files.clone(),
-                None => match from {
-                    Some(v) => catalog.files(c.table, v).await?,
-                    None => vec![],
-                },
+            match (base, from) {
+                (Some(b), _) => b.files.clone(),
+                (None, Some(v)) if changes.len() == 1 => {
+                    let fids: BTreeSet<_> = c
+                        .files
+                        .iter()
+                        .filter_map(|f| match f.kind {
+                            FileKind::Cells { fragment, .. } => Some(fragment),
+                            _ => None,
+                        })
+                        .collect();
+                    catalog.files_for_fragments(c.table, v, &fids).await?
+                }
+                (None, Some(v)) => catalog.files(c.table, v).await?,
+                (None, None) => vec![],
             }
         } else {
             vec![]

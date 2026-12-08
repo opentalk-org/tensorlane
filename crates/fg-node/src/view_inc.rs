@@ -26,10 +26,8 @@ use fg_store::{compact::probe_lsm_slices, objstore::Store};
 use futures::{TryStreamExt, future::BoxFuture};
 use lance::deps::datafusion as df;
 use object_store::path::Path as ObjPath;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Debug)]
 struct MemStream(Arc<Schema>, Vec<RecordBatch>);
@@ -215,7 +213,12 @@ impl IncViewDriver {
         Ok(by_file)
     }
 
-    async fn fetch_by_ids(&self, tid: TableId, ids: &BTreeSet<String>) -> Result<Vec<RecordBatch>> {
+    async fn fetch_by_ids(
+        &self,
+        tid: TableId,
+        ids: &BTreeSet<String>,
+        cols: Option<&BTreeSet<String>>,
+    ) -> Result<Vec<RecordBatch>> {
         if ids.is_empty() {
             return Ok(vec![]);
         }
@@ -233,7 +236,7 @@ impl IncViewDriver {
         for (fid, mut offs) in by_file {
             offs.sort_unstable();
             offs.dedup();
-            out.extend(rdr.take_fragment(fid, &offs, None).await?);
+            out.extend(rdr.take_fragment(fid, &offs, cols).await?);
         }
         Ok(out)
     }
@@ -351,7 +354,17 @@ impl Driver for IncViewDriver {
                     };
                     let need_r: BTreeSet<String> =
                         col_strs(&l_bs, &fk).difference(&col_strs(&r_live, "_id")).cloned().collect();
-                    let mut r_bs = self.fetch_by_ids(right, &need_r).await?;
+                    let rcols = (!self.sql.contains('*')).then(|| {
+                        let mut cs: BTreeSet<String> = ["_id".into(), "_pos".into()].into();
+                        cs.extend(
+                            self.sql
+                                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                                .filter(|t| !t.is_empty())
+                                .map(str::to_owned),
+                        );
+                        cs
+                    });
+                    let mut r_bs = self.fetch_by_ids(right, &need_r, rcols.as_ref()).await?;
                     r_bs.extend(r_live);
                     let has = !l_bs.is_empty() && !r_bs.is_empty();
                     if has {

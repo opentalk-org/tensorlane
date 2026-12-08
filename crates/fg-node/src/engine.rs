@@ -301,6 +301,7 @@ async fn stages(
     let wake = Arc::new(tokio::sync::Notify::new());
     let woken: Vec<usize> = (0..drivers.len()).filter(|&i| drivers[i].wake_on(wake.clone())).collect();
     wake.notify_one();
+    let mut dirty = false;
     while finished.contains(&false) {
         let waiting = std::time::Instant::now();
         let takes = (0..drivers.len()).all(|i| finished[i] || drivers[i].takes());
@@ -311,10 +312,20 @@ async fn stages(
                     drivers[i].wake(sink).await?;
                     crate::feed::route(drivers, &reads, sink, i).await?;
                 }
+                if dirty && open && feed.is_empty() && drivers.iter().enumerate().all(|(i, d)| finished[i] || d.idle()) {
+                    for i in (0..drivers.len()).filter(|&i| !finished[i]) {
+                        sink.target(drivers[i].writes());
+                        drivers[i].round(sink).await?;
+                        crate::feed::route(drivers, &reads, sink, i).await?;
+                    }
+                    sink.publish(Round::Interval).await?;
+                    dirty = false;
+                }
             }
             ev = feed.recv(), if open && takes => match ev {
                 Some(ev) => {
                     let ev = ev?;
+                    dirty = true;
                     _ = matches!(ev.msg, Msg::Mark(fg_model::wire::Mark::End)) && ends.insert(ev.table);
                     crate::feed::starved(drivers, &reads, sink, ev.table, waiting.elapsed());
                     sink.starting = sink.started(&ev);
@@ -334,6 +345,7 @@ async fn stages(
                     crate::feed::route(drivers, &reads, sink, i).await?;
                 }
                 sink.publish(Round::Interval).await?;
+                dirty = false;
             }
         }
         while let Some(i) = (0..drivers.len()).find(|&i| {

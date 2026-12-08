@@ -69,7 +69,9 @@ impl Session {
     pub fn answered(&mut self, reply: Result<RecordBatch>) {
         let Some((seq, rows, method, bytes, tx)) = self.pending.pop_front() else { return };
         (self.bytes, self.sent) = (self.bytes - bytes, self.sent.saturating_sub(1));
-        self.since.extend((seq..seq + rows as u64).map(|s| (s, method.clone())));
+        if self.resume {
+            self.since.extend((seq..seq + rows as u64).map(|s| (s, method.clone())));
+        }
         drop(tx.send(reply));
     }
 
@@ -256,17 +258,21 @@ impl Actor {
                 self.write_logs(sink).await?;
                 sink.flush().await?;
             }
+            let mut raw = vec![];
             while let Ok(ask) = asks.try_recv() {
-                queue.push_back(self.take(ask));
+                raw.push(ask);
             }
+            self.enqueue(raw, &mut queue)?;
             let (generation, args) = (self.session.generation, queue.iter().map(|q| q.0.clone()).collect());
             if self.next(args, sink).await? {
                 sink.commit().await?;
             }
             if self.session.generation != generation {
+                let mut raw = vec![];
                 while let Ok(ask) = asks.try_recv() {
-                    queue.push_back(self.take(ask));
+                    raw.push(ask);
                 }
+                self.enqueue(raw, &mut queue)?;
                 self.session.fail("the actor's process died");
             }
             while let Some(Ok(reply)) = queue.front_mut().map(|q| q.1.try_recv()) {
@@ -278,6 +284,40 @@ impl Actor {
         self.cancel();
         for (_, mut reply, tx) in queue {
             drop(tx.send(answer(reply.try_recv().unwrap_or_else(|_| Err(Error::Failed("dropped".into()))))));
+        }
+        Ok(())
+    }
+
+    fn enqueue(
+        &mut self,
+        raw: Vec<(ActorCall, oneshot::Sender<Msg>)>,
+        queue: &mut VecDeque<Taken>,
+    ) -> Result<()> {
+        if self.session.resume || raw.len() <= 1 {
+            raw.into_iter().for_each(|a| queue.push_back(self.take(a)));
+            return Ok(());
+        }
+        let mut it = raw.into_iter().peekable();
+        while let Some((first, tx0)) = it.next() {
+            let (method, schema) = (first.method.clone(), first.body.schema());
+            let (mut bodies, mut txs) = (vec![first.body], vec![(0usize, tx0)]);
+            txs[0].0 = bodies[0].num_rows();
+            while bodies.len() < 256
+                && it.peek().is_some_and(|(c, _)| c.method == method && c.body.schema() == schema)
+            {
+                let (c, tx) = it.next().unwrap();
+                txs.push((c.body.num_rows(), tx));
+                bodies.push(c.body);
+            }
+            if txs.len() == 1 {
+                let call = ActorCall { seq: first.seq, method, body: bodies.pop().unwrap() };
+                queue.push_back(self.take((call, txs.pop().unwrap().1)));
+                continue;
+            }
+            let body = lance::deps::datafusion::arrow::compute::concat_batches(&schema, &bodies)?;
+            let (fan_tx, fan_rx) = oneshot::channel();
+            tokio::spawn(crate::ranks::fanout_actor(fan_rx, txs));
+            queue.push_back(self.take((ActorCall { seq: first.seq, method, body }, fan_tx)));
         }
         Ok(())
     }

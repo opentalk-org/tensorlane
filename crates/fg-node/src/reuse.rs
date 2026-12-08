@@ -27,13 +27,11 @@ enum Refresh {
     All,
     Ids(BTreeSet<String>),
 }
-
 #[derive(Clone)]
 pub(crate) enum Action {
     Skip,
     Run(Option<Prior>),
 }
-
 #[derive(Default)]
 pub(crate) struct Reuse {
     covered: BTreeMap<FileId, (u64, u64, bool)>,
@@ -81,8 +79,10 @@ impl Reuse {
         let read_ops = crate::stages::transitive_ops(spec.over, &reads, &lease.state.recipes);
         let dirty =
             |k: &Key| lease.options.refresh.contains(k) || lease.options.slice.iter().any(|s| s.0 == *k);
-        if lease.inputs.iter().any(|i| i.table == spec.over) || read_ops.iter().any(dirty) {
+        if read_ops.iter().any(dirty) {
             covered.clear();
+        } else if lease.inputs.iter().any(|i| i.table == spec.over) {
+            crate::zset::retain_live_covered(&mut covered, lease, spec.over, &reads);
         }
         let slice: BTreeSet<String> =
             lease.options.slice.iter().filter(|s| s.0 == op).flat_map(|s| s.1.iter().cloned()).collect();
@@ -237,15 +237,8 @@ impl Reuse {
             .enumerate()
             .map(|(k, r)| {
                 let a = addrs.value(r);
-                (
-                    r,
-                    Head {
-                        id: ids[r].clone(),
-                        pos: positions[r].clone(),
-                        call: calls[k],
-                        at: Row { file: FileId(a >> 32), row: a as u32 },
-                    },
-                )
+                let at = Row { file: FileId(a >> 32), row: a as u32 };
+                (r, Head { id: ids[r].clone(), pos: positions[r].clone(), call: calls[k], at })
             })
             .collect())
     }
@@ -253,10 +246,9 @@ impl Reuse {
     pub(crate) fn deleted(&mut self) -> Vec<PosRange> {
         std::mem::take(&mut self.voids)
     }
-
     pub(crate) fn moved(&mut self, old: u64, moved: &[(FileId, String)]) {
-        for (f, _) in moved.iter().filter(|m| self.reads.contains(&m.1)) {
-            if self.covered.get(f).is_some_and(|c| c.0 == old) {
+        for (f, c) in moved {
+            if self.reads.contains(c) && self.covered.get(f).is_some_and(|x| x.0 == old) {
                 self.covered.remove(f);
             }
         }
@@ -264,6 +256,14 @@ impl Reuse {
 
     async fn open_stale(&mut self, sink: &Sink, (t, v): (TableId, u64), start: Option<&Pos>) -> Result<()> {
         if self.stale.is_none() {
+            if let Some(lo) = start
+                && let Some((_, fs)) = sink.own_lance.get(&t)
+                && !fs
+                    .iter()
+                    .any(|f| serde_json::from_str::<(Pos, Pos)>(&f.span).map_or(true, |(_, hi)| hi >= *lo))
+            {
+                return Ok(());
+            }
             let cols = &[ADDR, "_pos", "__fg_h"];
             let rows = crate::storage::scan_after(&sink.store, t, v, start, cols).await?;
             self.stale = Some(Stale { rows, held: VecDeque::new() });

@@ -300,6 +300,13 @@ pub(crate) async fn failed_cells(
         .filter(|r| r.table_id == table && cols.is_none_or(|c| c.contains(&r.column_name)))
         .map(|r| (r.column_name.as_str(), r.op_key))
         .collect();
+    let covered: BTreeSet<(fg_model::ids::FileId, &str, fg_model::ids::Key)> = lease
+        .state
+        .coverage
+        .iter()
+        .filter(|c| c.table_id == table)
+        .map(|c| (c.fragment, c.column_name.as_str(), c.op_key))
+        .collect();
     let mut files: Vec<_> = lease
         .state
         .files
@@ -307,7 +314,10 @@ pub(crate) async fn failed_cells(
         .filter(|f| {
             f.table_id == table
                 && f.retired.is_none()
-                && f.column_name.as_deref().is_some_and(|c| recs.get(c) == f.op_key.as_ref())
+                && f.column_name.as_deref().is_some_and(|c| {
+                    recs.get(c) == f.op_key.as_ref()
+                        && !f.op_key.is_some_and(|k| covered.contains(&(f.fragment, c, k)))
+                })
         })
         .collect();
     files.sort_by_key(|f| (f.version, f.id));

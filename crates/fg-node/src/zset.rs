@@ -155,3 +155,57 @@ pub(crate) fn parse_equi_join(sel: &Select) -> Option<(String, String, String)> 
         None
     }
 }
+
+pub(crate) fn retain_live_covered(
+    covered: &mut std::collections::BTreeMap<fg_model::ids::FileId, (u64, u64, bool)>,
+    lease: &fg_model::lease::Lease,
+    over: fg_model::ids::TableId,
+    reads: &std::collections::BTreeSet<String>,
+) {
+    for col in crate::stages::transitive_cols(over, reads, &lease.state.recipes) {
+        if let Some(rec) =
+            lease.state.recipes.iter().rev().find(|r| r.table_id == over && r.column_name == col)
+        {
+            covered.retain(|f, _| {
+                lease.state.coverage.iter().any(|c| {
+                    c.table_id == over && c.column_name == col && c.op_key == rec.op_key && c.fragment == *f
+                })
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn commit_fragment(
+    store: &fg_store::objstore::Store,
+    cat: &fg_store::commit::StoreCatalog,
+    table: fg_model::ids::TableId,
+    id: fg_model::ids::FileId,
+    rows: &RecordBatch,
+) -> Result<(fg_model::record::File, u64)> {
+    let f = crate::storage::write_fragment(store, table, id, rows).await?;
+    let op = fg_model::edge::CommitOp::AppendSource {
+        source_id: format!("t{}", table.0),
+        seq: id.0,
+        group: crate::storage::group_key(table, id),
+    };
+    let v = cat.commit(store, vec![op], 0).await?.seq;
+    let span = f.span.as_ref().and_then(|s| serde_json::to_string(s).ok()).unwrap_or_default();
+    let rec = fg_model::record::File {
+        table_id: table,
+        id,
+        fragment: id,
+        column_name: None,
+        op_key: None,
+        value_type: None,
+        version: v,
+        rows: f.rows,
+        tail_start: f.tail.start,
+        tail_end: f.tail.end,
+        size: f.size,
+        retired: None,
+        extra: String::new(),
+        span,
+    };
+    Ok((rec, v))
+}

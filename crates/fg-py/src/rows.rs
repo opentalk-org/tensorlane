@@ -85,8 +85,14 @@ pub(crate) fn call_rows(
             let mut f = finished.lock().unwrap();
             let (from, to) = (f.sent, f.values.len());
             f.sent = to;
-            let take = |v: &[Py<PyAny>]| v[from..to].iter().map(|x| x.clone_ref(py)).collect::<Vec<_>>();
-            (take(&f.values), (!f.errors.is_empty()).then(|| take(&f.errors)))
+            if from == 0 && w.done.load(Relaxed) {
+                let vs = std::mem::take(&mut f.values);
+                let es = (!f.errors.is_empty()).then(|| std::mem::take(&mut f.errors));
+                (vs, es)
+            } else {
+                let take = |v: &[Py<PyAny>]| v[from..to].iter().map(|x| x.clone_ref(py)).collect::<Vec<_>>();
+                (take(&f.values), (!f.errors.is_empty()).then(|| take(&f.errors)))
+            }
         };
         match values.is_empty() && !empty {
             true => Ok(()),

@@ -1,0 +1,218 @@
+//! Incremental per-table fragment run, schema, and single-row `_id` lookup cache.
+
+use crate::catalog::Catalog;
+use crate::catalog_put::failed;
+use crate::tables::Run;
+use arrow_schema::{Field, Schema};
+use fg_model::Result;
+use fg_model::formats::Row;
+use fg_model::ids::{FileId, Key, TableId};
+use fg_store::objstore::Store;
+use sqlx::Row as SqlRow;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+
+struct FragCache {
+    head: u64,
+    runs: Vec<Run>,
+    schema: Option<Schema>,
+    last_json: Option<String>,
+    singles: HashMap<Key, usize>,
+    multis: Vec<usize>,
+    indexed: usize,
+}
+
+static FRAG_CACHE: OnceLock<Mutex<HashMap<(String, TableId), FragCache>>> = OnceLock::new();
+
+impl Catalog {
+    async fn refresh_frag_cache(&self, store: &Store, t: TableId, h: u64) -> Result<()> {
+        let key = (store.url().as_str().to_owned(), t);
+        let cached_head = FRAG_CACHE.get_or_init(Default::default).lock().unwrap().get(&key).map(|c| c.head);
+        if cached_head == Some(h) {
+            return Ok(());
+        }
+        if let Some(ch) = cached_head
+            && h > ch
+        {
+            let any_ret: Option<(i64,)> = sqlx::query_as(
+                "SELECT 1 FROM files WHERE table_id = ?1 AND retired IS NOT NULL AND retired > ?2 AND retired <= ?3 LIMIT 1",
+            )
+            .bind(t.0 as i64)
+            .bind(ch as i64)
+            .bind(h as i64)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(failed("frag_delta_ret"))?;
+            if any_ret.is_none() {
+                let rows = sqlx::query(
+                    "SELECT id, tail_start, tail_end, value_type, extra FROM files WHERE table_id = ?1 AND id = fragment AND version > ?2 AND version <= ?3 AND (retired IS NULL OR retired > ?3) ORDER BY id",
+                )
+                .bind(t.0 as i64)
+                .bind(ch as i64)
+                .bind(h as i64)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(failed("frag_delta"))?;
+                let mut g = FRAG_CACHE.get_or_init(Default::default).lock().unwrap();
+                if let Some(c) = g.get_mut(&key).filter(|c| c.head == ch) {
+                    let mut ok = true;
+                    for r in rows {
+                        let extra: String = r.get(4);
+                        if extra.contains("ext_parquet") {
+                            ok = false;
+                            break;
+                        }
+                        let fid = FileId(r.get::<i64, _>(0) as u64);
+                        let (ts, te) = (r.get::<i64, _>(1) as u64, r.get::<i64, _>(2) as u64);
+                        c.runs.push(Run { path: crate::tables::group_obj_path(t, fid), tail: ts..te });
+                        let vt: Option<String> = r.get(3);
+                        if vt.as_deref() != c.last_json.as_deref() {
+                            if let Some(ref json) = vt
+                                && let Ok(sc) = serde_json::from_str::<Schema>(json)
+                            {
+                                c.schema = Some(match c.schema.take() {
+                                    Some(prev) => merge_two_schemas(prev, sc),
+                                    None => sc,
+                                });
+                                c.last_json = vt;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        c.head = h;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let files = self.files(t, h).await?;
+        let mut runs = Vec::new();
+        let mut schemas = Vec::new();
+        let mut seen_json = HashSet::new();
+        let mut last_json = None;
+        for f in files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()) {
+            runs.push(Run { path: crate::tables::group_obj_path(t, f.id), tail: f.tail_start..f.tail_end });
+            if let Some(meta) = fg_store::ext_parquet::parse_ext(f) {
+                schemas.push(fg_store::ext_parquet::table_schema(&meta)?.as_ref().clone());
+            } else if let Some(json) = f.value_type.as_deref() {
+                last_json = Some(json.to_owned());
+                if seen_json.insert(json)
+                    && let Ok(sc) = serde_json::from_str::<Schema>(json)
+                {
+                    schemas.push(sc);
+                }
+            }
+        }
+        if schemas.is_empty()
+            && let Some(f) = files.iter().rev().find(|f| f.id == f.fragment && f.retired.is_none())
+            && let Ok(b) = crate::tables::read_fragment(store, t, f.id).await
+        {
+            schemas.push(b.schema().as_ref().clone());
+        }
+        let schema = schemas.into_iter().reduce(merge_two_schemas);
+        let entry = FragCache {
+            head: h,
+            runs,
+            schema,
+            last_json,
+            singles: Default::default(),
+            multis: Vec::new(),
+            indexed: 0,
+        };
+        let mut g = FRAG_CACHE.get_or_init(Default::default).lock().unwrap();
+        if g.len() > 256 {
+            g.clear();
+        }
+        g.insert(key, entry);
+        Ok(())
+    }
+
+    pub(crate) async fn fragment_schema_cached(
+        &self,
+        store: &Store,
+        t: TableId,
+        h: u64,
+    ) -> Result<Option<Schema>> {
+        self.refresh_frag_cache(store, t, h).await?;
+        let key = (store.url().as_str().to_owned(), t);
+        let g = FRAG_CACHE.get_or_init(Default::default).lock().unwrap();
+        Ok(g.get(&key).and_then(|c| c.schema.clone()))
+    }
+
+    pub(crate) async fn lookup_ids(
+        &self,
+        store: &Store,
+        t: TableId,
+        h: u64,
+        keys: &[Key],
+    ) -> Result<Vec<Option<Row>>> {
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+        self.refresh_frag_cache(store, t, h).await?;
+        let key = (store.url().as_str().to_owned(), t);
+        let need: Vec<Run> = {
+            let mut g = FRAG_CACHE.get_or_init(Default::default).lock().unwrap();
+            let Some(c) = g.get_mut(&key).filter(|c| c.head == h) else {
+                return Ok(vec![None; keys.len()]);
+            };
+            let mut uncached = Vec::new();
+            while c.indexed < c.runs.len() {
+                let i = c.indexed;
+                if c.runs[i].tail.end.saturating_sub(c.runs[i].tail.start) < 16 {
+                    c.indexed += 1;
+                    continue;
+                }
+                match fg_store::lancefile::cached_footer_single(
+                    store,
+                    &c.runs[i].path,
+                    c.runs[i].tail.clone(),
+                ) {
+                    Some(Some(k)) => {
+                        c.singles.insert(k, i);
+                        c.indexed += 1;
+                    }
+                    Some(None) => {
+                        c.multis.push(i);
+                        c.indexed += 1;
+                    }
+                    None => {
+                        uncached.extend(i..c.runs.len());
+                        break;
+                    }
+                }
+            }
+            let mut idxs: Vec<usize> = c.multis.clone();
+            for k in keys {
+                if let Some(&ri) = c.singles.get(k) {
+                    idxs.push(ri);
+                }
+            }
+            idxs.extend(uncached);
+            idxs.sort_unstable();
+            idxs.dedup();
+            idxs.into_iter().map(|i| c.runs[i].clone()).collect()
+        };
+        if need.is_empty() {
+            return Ok(vec![None; keys.len()]);
+        }
+        crate::tables::keymap_lookup::<Row>(store, &need, keys).await
+    }
+}
+
+fn merge_two_schemas(merged: Schema, s: Schema) -> Schema {
+    let mut fs: Vec<Field> = merged.fields().iter().map(|f| (**f).clone()).collect();
+    for f in s.fields() {
+        if let Some(g) = fs.iter_mut().find(|g| g.name() == f.name()) {
+            if let Ok(dt) = fg_store::schema::widen(f.name(), g.data_type(), f.data_type()) {
+                *g = g.clone().with_data_type(dt);
+            }
+        } else {
+            fs.push((**f).clone());
+        }
+    }
+    Schema::new(fs)
+}

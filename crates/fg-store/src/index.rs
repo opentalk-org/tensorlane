@@ -76,35 +76,45 @@ impl LsmRun {
 fn fence_hit(count: u64, min_key: Key, max_key: Key, bloom: &[u8], key: Key) -> bool {
     count > 0 && key >= min_key && key <= max_key && bloom_check(bloom, key)
 }
-fn bloom_h(k: Key) -> (u64, u64) {
-    (u64::from_le_bytes(k.0[..8].try_into().unwrap()), u64::from_le_bytes(k.0[8..].try_into().unwrap()) | 1)
+pub fn bloom_prep(k: Key) -> (u64, u64) {
+    let h1 = u64::from_le_bytes(k.0[..8].try_into().unwrap());
+    let h2 = u64::from_le_bytes(k.0[8..].try_into().unwrap());
+    let m = (1u64 << ((h1 >> 58) & 63))
+        | (1u64 << (h2 & 63))
+        | (1u64 << ((h2 >> 6) & 63))
+        | (1u64 << ((h2 >> 12) & 63))
+        | (1u64 << ((h2 >> 18) & 63))
+        | (1u64 << ((h2 >> 24) & 63));
+    (h1, m)
+}
+#[inline]
+pub fn bloom_hit_prepped(bits: &[u8], h1: u64, mask: u64) -> bool {
+    if bits.len() < 8 {
+        return true;
+    }
+    let nwords = bits.len() >> 3;
+    let wi = (h1 as usize) & (nwords - 1);
+    let off = wi << 3;
+    let w = u64::from_le_bytes(bits[off..off + 8].try_into().unwrap());
+    (w & mask) == mask
 }
 fn bloom_build(entries: &[(Key, IndexValue)]) -> Vec<u8> {
     if entries.is_empty() {
         return Vec::new();
     }
-    let bytes = (entries.len() * 20).div_ceil(8).next_power_of_two().clamp(8, 2 * 1024 * 1024);
-    let (mut bits, mask) = (vec![0u8; bytes], (bytes * 8 - 1) as u64);
+    let bytes = (entries.len() * 4).next_power_of_two().clamp(8, 2 * 1024 * 1024);
+    let (mut bits, nmask) = (vec![0u8; bytes], (bytes >> 3) - 1);
     for &(k, _) in entries {
-        let (h1, h2) = bloom_h(k);
-        for i in 0..7u64 {
-            let h = h1.wrapping_add(h2.wrapping_mul(i)) & mask;
-            bits[(h >> 3) as usize] |= 1 << (h & 7);
-        }
+        let (h1, m) = bloom_prep(k);
+        let off = ((h1 as usize) & nmask) << 3;
+        let w = u64::from_le_bytes(bits[off..off + 8].try_into().unwrap()) | m;
+        bits[off..off + 8].copy_from_slice(&w.to_le_bytes());
     }
     bits
 }
 fn bloom_check(bits: &[u8], key: Key) -> bool {
-    if bits.is_empty() {
-        return true;
-    }
-    let (nbits, (h1, h2)) = ((bits.len() * 8) as u64, bloom_h(key));
-    let pow2 = nbits.is_power_of_two();
-    (0..7u64).all(|i| {
-        let raw = h1.wrapping_add(h2.wrapping_mul(i));
-        let h = if pow2 { raw & (nbits - 1) } else { raw % nbits };
-        (bits[(h >> 3) as usize] >> (h & 7)) & 1 == 1
-    })
+    let (h1, m) = bloom_prep(key);
+    bloom_hit_prepped(bits, h1, m)
 }
 fn entry_bytes(v: &IndexValue) -> usize {
     match v {
