@@ -7,27 +7,29 @@ _os.environ.setdefault("JE_ARROW_MALLOC_CONF", "background_thread:false")
 # pyarrow loads numpy, whose idle OpenBLAS threads spin ~0.3 CPU-s per process; 4 is its shortest wait.
 _os.environ.setdefault("OPENBLAS_THREAD_TIMEOUT", "4")
 
-from fieldgraph.actors import Actor, Future
-from fieldgraph.project import (
-    Job,
-    PermissionDenied,
-    Project,
-    RecipeConflict,
-    Result,
-    TableExistsError,
-    VersionGone,
-    project,
-)
+_EXPORTS = {
+    "Actor": "fieldgraph.actors",
+    "Future": "fieldgraph.actors",
+    "Job": "fieldgraph.project",
+    "PermissionDenied": "fieldgraph.project",
+    "Project": "fieldgraph.project",
+    "RecipeConflict": "fieldgraph.project",
+    "Result": "fieldgraph.project",
+    "TableExistsError": "fieldgraph.project",
+    "VersionGone": "fieldgraph.project",
+    "project": "fieldgraph.project",
+}
 
-__all__ = [
-    "Actor",
-    "Future",
-    "Job",
-    "PermissionDenied",
-    "Project",
-    "RecipeConflict",
-    "Result",
-    "TableExistsError",
-    "VersionGone",
-    "project",
-]
+
+def __getattr__(name: str):
+    mod = _EXPORTS.get(name)
+    if mod is None:
+        raise AttributeError(f"module 'fieldgraph' has no attribute {name!r}")
+    import importlib
+
+    val = getattr(importlib.import_module(mod), name)
+    globals()[name] = val
+    return val
+
+
+__all__ = list(_EXPORTS)

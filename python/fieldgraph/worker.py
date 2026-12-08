@@ -17,9 +17,16 @@ import traceback
 import types
 import typing
 
-from fieldgraph import _native, blob, tensor
+from fieldgraph import _native, blob
 from fieldgraph.calls import Finished, Gives, LoadedOp, Yields, checkpoint, load_op, turn
 from fieldgraph.link import END, QUICK, SEEDS, SLOW, Inbox, Stream, native, seed_all, state_value
+
+
+def _tensor():
+    from fieldgraph import tensor
+
+    return tensor
+
 
 _TMPDIR: contextvars.ContextVar[str | None] = contextvars.ContextVar("fg_tmpdir", default=None)
 _gettempdir = tempfile.gettempdir
@@ -83,6 +90,8 @@ async def _settle(out, emit):
             emit(x)
         return None
     if inspect.isgenerator(out):
+        if hasattr(emit, "put_gen"):
+            return emit.put_gen(out)
         while True:
             try:
                 emit(next(out))
@@ -155,34 +164,77 @@ async def _call(inbox: Inbox, call: dict, args) -> tuple | None:
         if n > 1 and not streams:
             gives.watch()
         whole = o.yields or set(columns) <= once  # constants only: value or stream call (N→1)
+        fast_gen = (
+            o.yields
+            and not states
+            and resume is None
+            and inspect.isgeneratorfunction(fn)
+            and not (streams and n == 1)
+        )
         try:
-            for i, r in enumerate(rows):
-                if not gives.take(i):
-                    break
-                if seeds:
-                    seed_all(seeds[i])
-                yields.row = i
-                if whole:
+            if fast_gen:
+                col_vals = list(columns.values())
+                one_col = len(col_vals) == 1
+                pos_ok = False
+                with contextlib.suppress(TypeError, ValueError):
+                    ps = list(inspect.signature(fn).parameters.values())
+                    kinds = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                    pos_ok = len(names) <= len(ps) and all(
+                        p.name == nm and p.kind in kinds for p, nm in zip(ps, names)
+                    )
+                if one_col and pos_ok and not streams:
+                    c0 = col_vals[0]
+                    for i, v0 in enumerate(c0):
+                        if not (i & 63) and not gives.take(i):
+                            break
+                        if seeds:
+                            seed_all(seeds[i])
+                        yields.row = i
+                        yields.put_gen(fn(v0))
+                elif pos_ok and col_vals:
+                    for i, tup in enumerate(zip(*col_vals, strict=True)):
+                        if not (i & 63) and not gives.take(i):
+                            break
+                        if seeds:
+                            seed_all(seeds[i])
+                        yields.row = i
+                        yields.put_gen(fn(*tup, **streams) if streams else fn(*tup))
+                else:
+                    for i, r in enumerate(rows):
+                        if not (i & 63) and not gives.take(i):
+                            break
+                        if seeds:
+                            seed_all(seeds[i])
+                        yields.row = i
+                        yields.put_gen(fn(**r, **streams) if streams else fn(**r))
+            else:
+                for i, r in enumerate(rows):
+                    if not gives.take(i):
+                        break
+                    if seeds:
+                        seed_all(seeds[i])
+                    yields.row = i
+                    if whole:
+                        try:
+                            value = await _invoke(fn, {**r, **streams}, yields)
+                        except BaseException:
+                            yields.stop.set(), yields.flush()
+                            raise
+                        if streams and n == 1 or value is not None or not o.yields:
+                            yields.flush()
+                            if n == 1 and not o.yields:
+                                return (i, value)
+                            inbox.reply({"Return": {"row": i, "read": inbox.read()}}, {"value": [value]})
+                        continue
                     try:
-                        value = await _invoke(fn, {**r, **streams}, yields)
-                    except BaseException:
-                        yields.stop.set(), yields.flush()
-                        raise
-                    if streams and n == 1 or value is not None or not o.yields:
-                        yields.flush()
-                        if n == 1 and not o.yields:
-                            return (i, value)
-                        inbox.reply({"Return": {"row": i, "read": inbox.read()}}, {"value": [value]})
-                    continue
-                try:
-                    value, error = fn(**r, **streams), None
-                    value = value if type(value) in _PLAIN else await _settle(value, yields)
-                except Exception as e:
-                    if n == 1 or isinstance(e, MemoryError):
-                        finished.stop.set()
-                        raise
-                    value, error = None, json.dumps(_error(e)["Error"])
-                finished.add(value, error)
+                        value, error = fn(**r, **streams), None
+                        value = value if type(value) in _PLAIN else await _settle(value, yields)
+                    except Exception as e:
+                        if n == 1 or isinstance(e, MemoryError):
+                            finished.stop.set()
+                            raise
+                        value, error = None, json.dumps(_error(e)["Error"])
+                    finished.add(value, error)
         finally:
             gives.stop.set()
         yields.stop.set(), yields.flush()
@@ -223,7 +275,16 @@ def _batch_values(o: LoadedOp, values, rows: int):
 
 
 def _send_stats(inbox: Inbox, start: float, gpu: float = 0.0, **extra) -> None:
-    inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": gpu, **tensor.mem_stats(), **extra}})
+    inbox.send(
+        {
+            "Stats": {
+                "worker_s": time.perf_counter() - start,
+                "gpu_seconds": gpu,
+                **_tensor().mem_stats(),
+                **extra,
+            }
+        }
+    )
 
 
 async def _actor(inbox: Inbox, o: LoadedOp, inst, meta, body, call_key: str) -> None:
@@ -326,7 +387,7 @@ async def _serve(inbox: Inbox) -> None:
         async with turn(call, o, inbox) as runs:
             if not runs:
                 return _mark(key, "end")
-            start, gpu, marked = time.perf_counter(), tensor.gpu_clock(), True
+            start, gpu, marked = time.perf_counter(), _tensor().gpu_clock(), True
             with _marked(key):
                 ret = await _call(inbox, call, body)
             if ret is not None:

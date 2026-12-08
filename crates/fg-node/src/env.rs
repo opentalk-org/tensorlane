@@ -136,6 +136,18 @@ impl Envs {
                 .and_then(|()| std::fs::rename(&tmp, &target))
                 .map_err(|e| e.to_string())?;
             drop(std::fs::remove_dir(tmp.parent().expect("a staging dir")));
+            let dir = self.dir.join("bundles").join(hash);
+            if !dir.is_dir()
+                && let Ok(st) = staging(&dir)
+            {
+                if extract_tar_zst(&bytes, &st).is_ok() {
+                    if std::fs::rename(&st, &dir).is_err() {
+                        let _ = std::fs::remove_dir_all(&st);
+                    }
+                } else {
+                    let _ = std::fs::remove_dir_all(&st);
+                }
+            }
             Ok(target.clone())
         };
         let got = cell.get_or_init(|| fetch).await.clone().map_err(Error::Failed);
@@ -154,7 +166,7 @@ impl Envs {
             .ok_or_else(|| {
             Error::Invalid(format!("unexpected bundle filename: {}", bundle_tar.display()))
         })?;
-        let target = self.dir.join("bundles").join(format!("{stem}.d"));
+        let target = self.dir.join("bundles").join(stem);
         let cell = self.builds.lock().unwrap().entry(format!("unpack:{stem}")).or_default().clone();
         let (tar_path, dst) = (bundle_tar.to_path_buf(), target.clone());
         let unpacked = cell
@@ -164,19 +176,24 @@ impl Envs {
                         return Ok(dst);
                     }
                     let tmp = staging(&dst).map_err(|e| e.to_string())?;
-                    let out = Command::new("tar")
-                        .args(["-I", "zstd", "-xf"])
-                        .arg(&tar_path)
-                        .arg("-C")
-                        .arg(&tmp)
-                        .output()
-                        .map_err(|e| format!("tar extract bundle: {e}"))?;
-                    if !out.status.success() {
+                    let fast = std::fs::read(&tar_path).ok().and_then(|b| extract_tar_zst(&b, &tmp).ok());
+                    if fast.is_none() {
                         let _ = std::fs::remove_dir_all(&tmp);
-                        return Err(format!(
-                            "tar extract bundle failed: {}",
-                            String::from_utf8_lossy(&out.stderr)
-                        ));
+                        let _ = std::fs::create_dir_all(&tmp);
+                        let out = Command::new("tar")
+                            .args(["-I", "zstd", "-xf"])
+                            .arg(&tar_path)
+                            .arg("-C")
+                            .arg(&tmp)
+                            .output()
+                            .map_err(|e| format!("tar extract bundle: {e}"))?;
+                        if !out.status.success() {
+                            let _ = std::fs::remove_dir_all(&tmp);
+                            return Err(format!(
+                                "tar extract bundle failed: {}",
+                                String::from_utf8_lossy(&out.stderr)
+                            ));
+                        }
                     }
                     match std::fs::rename(&tmp, &dst) {
                         Ok(()) => Ok(dst),
@@ -293,4 +310,44 @@ impl Guard {
         };
         std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).filter(|k| hide(k)).collect()
     }
+}
+
+fn extract_tar_zst(zst: &[u8], dst: &Path) -> std::result::Result<(), String> {
+    let raw = zstd::bulk::decompress(zst, 64 << 20).map_err(|e| e.to_string())?;
+    let mut off = 0usize;
+    while off + 512 <= raw.len() {
+        let hdr = &raw[off..off + 512];
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        fn cstr(s: &[u8]) -> std::result::Result<&str, String> {
+            let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+            std::str::from_utf8(&s[..end]).map_err(|e| e.to_string())
+        }
+        let (name, prefix) = (cstr(&hdr[..100])?, cstr(&hdr[345..500])?);
+        let rel = if prefix.is_empty() { name.to_owned() } else { format!("{prefix}/{name}") };
+        let rel = rel.trim_start_matches("./");
+        let sz_s = cstr(&hdr[124..136])?.trim_matches(|c: char| c == ' ' || c == '\0');
+        let size = usize::from_str_radix(sz_s, 8).map_err(|e| e.to_string())?;
+        let kind = hdr[156];
+        off += 512;
+        if off + size > raw.len() || rel.starts_with('/') || rel.split('/').any(|p| p == "..") {
+            return Err("invalid tar member".into());
+        }
+        if !rel.is_empty() {
+            let out = dst.join(rel);
+            match kind {
+                b'5' => std::fs::create_dir_all(&out).map_err(|e| e.to_string())?,
+                b'0' | 0 => {
+                    if let Some(p) = out.parent() {
+                        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                    }
+                    std::fs::write(&out, &raw[off..off + size]).map_err(|e| e.to_string())?;
+                }
+                _ => return Err("unsupported tar entry".into()),
+            }
+        }
+        off += size.div_ceil(512) * 512;
+    }
+    Ok(())
 }

@@ -17,7 +17,6 @@ import uuid
 from collections.abc import Callable
 
 import blake3
-import pyarrow as pa
 
 MAIN = "__fg_main__"
 _bundle: list[str] = []
@@ -31,6 +30,8 @@ def use_bundle(bundle_path: str | None) -> bool:
     if not os.path.isdir(out):
         stage = os.path.join(os.path.dirname(out), f".{os.path.basename(out)}.{os.getpid()}")
         try:
+            import pyarrow as pa
+
             os.makedirs(stage, exist_ok=True)
             with (
                 pa.OSFile(bundle_path) as f,
@@ -73,7 +74,7 @@ def _pack_fd(at: bytes) -> tuple[int, int, int] | None:
         return None
     u = lambda s, e: int.from_bytes(at[s:e], "little")
     pack, off, size = u(0, 4), u(4, 10), u(10, 16)
-    key = f"{pack_dir}/{pack & 0xff:02x}/{pack:016x}.pack"
+    key = f"{pack_dir}/{pack & 0xFF:02x}/{pack:016x}.pack"
     if (fd := _PACK_FDS.get(key)) is None:
         try:
             fd = os.open(key, os.O_RDONLY)

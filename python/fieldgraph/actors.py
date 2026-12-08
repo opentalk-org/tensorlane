@@ -84,4 +84,5 @@ class Future:
             raise remote_error(*err)
         val = row.get("value")
         self._done = (val,)
+        self._reply = None
         return val

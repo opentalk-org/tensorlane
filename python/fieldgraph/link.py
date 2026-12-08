@@ -8,10 +8,21 @@ import sys
 import tempfile
 import time
 
-import pyarrow as pa
-
-from fieldgraph import _native, codec, tensor
+from fieldgraph import _native
 from fieldgraph.blob import Blob
+
+
+def _codec():
+    from fieldgraph import codec
+
+    return codec
+
+
+def _tensor():
+    from fieldgraph import tensor
+
+    return tensor
+
 
 PUT, CHUNK, QUICK, SLOW, KEEP = 8 << 20, 8192, 0.025, 0.2, 16 << 20
 END = {"Mark": "End"}
@@ -30,11 +41,14 @@ def native(stream) -> tuple:
 
 
 def state_bytes(v, blobs: dict | None = None) -> bytes:
-    return codec.ipc(codec.encode({"state": [v]}, blobs))
+    c = _codec()
+    return c.ipc(c.encode({"state": [v]}, blobs))
 
 
 def state_value(data: bytes, blob=None):
-    return codec.decode(pa.ipc.open_stream(pa.py_buffer(data)).read_next_batch(), blob)[0]["state"]
+    import pyarrow as pa
+
+    return _codec().decode(pa.ipc.open_stream(pa.py_buffer(data)).read_next_batch(), blob)[0]["state"]
 
 
 class Inbox:
@@ -53,9 +67,9 @@ class Inbox:
         while (got := self.recv()) is not None:
             meta, body = got
             if isinstance(meta, dict) and "Device" in meta:
-                self.devices[meta["Device"]["id"]] = tensor.open_ref(meta["Device"])
+                self.devices[meta["Device"]["id"]] = _tensor().open_ref(meta["Device"])
             elif isinstance(meta, dict) and "Release" in meta:
-                tensor.release(meta["Release"])
+                _tensor().release(meta["Release"])
             elif want(meta):
                 return meta, body
             else:
@@ -65,13 +79,15 @@ class Inbox:
     def blob(self):
         return functools.partial(Blob.at, self.tmp, fetch=self.fetch)
 
-    def rows(self, batch: pa.RecordBatch | None) -> list[dict]:
+    def rows(self, batch) -> list[dict]:
         if batch is None:
             return []
-        return codec.decode(batch, self.blob(), lambda i: self.devices[i][0])
+        return _codec().decode(batch, self.blob(), lambda i: self.devices[i][0])
 
-    def columns(self, batch: pa.RecordBatch | None) -> dict[str, list]:
-        return {} if batch is None else codec.decode_columns(batch, self.blob(), lambda i: self.devices[i][0])
+    def columns(self, batch) -> dict[str, list]:
+        return (
+            {} if batch is None else _codec().decode_columns(batch, self.blob(), lambda i: self.devices[i][0])
+        )
 
     def fetch(self, hash: str, at: bytes | None, start: int, end: int) -> tuple[bytes, int]:
         began = time.perf_counter()
@@ -89,7 +105,7 @@ class Inbox:
         self, meta, columns: dict, schema_meta: dict | None = None, declared: dict | None = None
     ) -> None:
         blobs, devices = {}, []
-        batch = codec.encode(columns, blobs, devices, declared or {})
+        batch = _codec().encode(columns, blobs, devices, declared or {})
         for path in blobs.values():
             self.send_file(str(path), PUT)
         for ref in devices:
@@ -104,8 +120,9 @@ class Inbox:
             if len(values) <= 1:
                 raise
             blobs, devices = {}, []
-            packed = [codec.ipc(codec.encode({"value": [v]}, blobs, devices)) for v in values]
-            batch = codec.encode({"__fg_poly": packed, **raised})
+            c = _codec()
+            packed = [c.ipc(c.encode({"value": [v]}, blobs, devices)) for v in values]
+            batch = c.encode({"__fg_poly": packed, **raised})
             for path in blobs.values():
                 self.send_file(str(path), PUT)
             for ref in devices:
@@ -117,7 +134,7 @@ class Inbox:
 
     def close(self) -> None:
         for ref_id, (_, dev) in self.devices.items():
-            tensor.close_ref(dev), self.send({"Release": ref_id})
+            _tensor().close_ref(dev), self.send({"Release": ref_id})
         self.devices.clear()
 
 
@@ -221,12 +238,18 @@ _RANDOM, _PENDING = _lazy(random, "_inst", [random]), {}
 SEEDS = [_current, _RANDOM]
 
 
+_HOOK_INSTALLED = False
+
+
 def seed_all(seed: int) -> None:
-    if _HOOK not in sys.meta_path:
-        sys.meta_path.insert(0, _HOOK)
-        for name in ("numpy", "torch"):
-            if name in sys.modules:
-                _seed(name)
+    global _HOOK_INSTALLED
+    if not _HOOK_INSTALLED:
+        _HOOK_INSTALLED = True
+        if _HOOK not in sys.meta_path:
+            sys.meta_path.insert(0, _HOOK)
+            for name in ("numpy", "torch"):
+                if name in sys.modules:
+                    _seed(name)
     for s in SEEDS:
         if type(s) is list:
             s[0] = seed

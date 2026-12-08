@@ -41,7 +41,7 @@ pub struct Peer {
 }
 
 const TOKEN_MAX: usize = 1024;
-const STRIPES: u8 = 22;
+const STRIPES: u8 = 32;
 const CHUNK: usize = 1 << 20;
 const CHUNK_HEAD: usize = 12;
 const PENDING: usize = 32 << 20;
@@ -197,7 +197,7 @@ fn start(conns: Vec<Box<dyn Conn>>, side: u64, peer: Peer) -> Link {
             let (mut w, mut rx) = (write, srx);
             while let Some(chunk) = rx.recv().await {
                 room.notify_one();
-                if w.write_all(&chunk).await.is_err() || (rx.is_empty() && w.flush().await.is_err()) {
+                if w.write_all(&chunk).await.is_err() || w.flush().await.is_err() {
                     break;
                 }
             }

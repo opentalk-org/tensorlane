@@ -18,10 +18,15 @@ import typing
 import urllib.parse
 from collections import abc
 
-import pyarrow as pa
-
-from fieldgraph import blob, codec
+from fieldgraph import blob
 from fieldgraph.link import CHUNK, PUT, QUICK, SLOW, Inbox, link_seed, seed_all, state_bytes
+
+
+def _codec():
+    from fieldgraph import codec
+
+    return codec
+
 
 _RUNNING: dict = {}
 HELD_S, YIELD_BYTES = 0.05, 4 << 20
@@ -48,7 +53,7 @@ class LoadedOp:
             hint = None if self.is_class or self.yields else typing.get_type_hints(self.fn).get("return")
         except Exception:  # noqa: BLE001 (an unresolvable annotation declares nothing)
             return None
-        return codec.declared(hint)
+        return _codec().declared(hint)
 
 
 def _load_py_file(path: str):
@@ -232,6 +237,45 @@ class Yields:
         self._watched = True
         every(self.stop, self.flush)
 
+    def put_gen(self, gen):
+        if self.resume is not None:
+            while True:
+                try:
+                    self(next(gen))
+                except StopIteration as stop:
+                    return stop.value
+        items, rows, row = self.items, self.rows, self.row
+        while True:
+            try:
+                v = next(gen)
+            except StopIteration as stop:
+                return stop.value
+            t, n = type(v), len(items)
+            if n and (
+                t is not self.kind
+                or self.bytes >= YIELD_BYTES
+                or ((n <= 4 or not (n & 255)) and time.monotonic() - self.since > HELD_S)
+            ):
+                self.flush()
+                items, rows, n = self.items, self.rows, 0
+            if not n:
+                self.since, self.kind = time.monotonic(), t
+            items.append(v)
+            rows.append(row)
+            if t is dict:
+                if n & 15 == 0:
+                    sz = 64
+                    for x in v.values():
+                        tx = type(x)
+                        if tx is bytes or tx is str:
+                            sz += len(x)
+                        elif tx is not int and tx is not float and x is not None:
+                            sz += getattr(x, "nbytes", 0) or sys.getsizeof(x)
+                    self._avg_sz = sz
+                self.bytes += getattr(self, "_avg_sz", 64)
+            else:
+                self.bytes += 64
+
     def __call__(self, v) -> None:
         if self._watched:
             with self.lock:
@@ -273,12 +317,13 @@ class Yields:
             if not self.items:
                 return
             records = self.kind is dict or hasattr(self.items[0], "__dataclass_fields__")
-            columns = codec.columns(self.items) if records else {"value": self.items}
+            c = _codec()
+            columns = c.columns(self.items) if records else {"value": self.items}
             if self.rows[0] != self.rows[-1]:
                 columns["__fg_row"] = self.rows
-            tag = {b"fg.type": codec.type_tag(self.kind).encode()}
+            tag = {b"fg.type": c.type_tag(self.kind).encode()}
             hints = typing.get_type_hints(self.kind) if dataclasses.is_dataclass(self.kind) else {}
-            declared = {n: codec.declared(h, n) for n, h in hints.items()}
+            declared = {n: c.declared(h, n) for n, h in hints.items()}
             meta = {"Yield": {"row": self.rows[0], "read": self.inbox.read()}}
             self.inbox.reply(meta, columns, tag, declared)
             self.items, self.rows, self.bytes = [], [], 0
@@ -289,6 +334,8 @@ def checkpoint(inbox: Inbox, row: int, state, call_key: str) -> None:
     data = state_bytes(state, blobs)
     for path in blobs.values():
         inbox.send_file(str(path), PUT)
+    import pyarrow as pa
+
     batch = pa.record_batch({"state": pa.array([data], pa.large_binary())})
     inbox.send({"Checkpoint": {"row": row, "read": inbox.read()}}, batch)
     seed_all(link_seed(call_key, data))

@@ -62,9 +62,7 @@ impl<'a> Column<'a> {
             (crate::stages::covered(&stage), crate::stages::Hits::new(&store, &stage.cache));
         let per_row_timeout = stage.op.exec.batch.is_none() && stage.op.exec.timeout_ms.is_some();
         let queued = if per_row_timeout { 1 } else { batcher::QUEUED };
-        let initial = if per_row_timeout { 1 } else { 64 };
-        let limit =
-            Limit::with_rows(stage.slots * stage.op.exec.concurrency.max(1) as usize * queued, initial);
+        let limit = Limit::with_rows(stage.slots * stage.op.exec.concurrency.max(1) as usize * queued, 1);
         let (policy, args) = (stage.policy(), crate::records::CallArgs::of(&stage.params));
         let (sliced, only, read_hits) = (BTreeSet::new(), false, true.into());
         Column { stage, store, slots, covered, hits, policy, limit, sliced, only, read_hits, args }

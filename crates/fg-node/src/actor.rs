@@ -115,13 +115,14 @@ pub(crate) struct Actor {
     chain: Chain,
     pub(crate) stream: Option<Arc<dyn Reply>>,
     logs: Vec<PendingLog>,
+    calls: Vec<crate::records::CallRecord>,
 }
 
 impl Actor {
     pub fn new(op: OpSpec, init: RecordBatch, resume: bool, host: Arc<dyn Host>, start: Start) -> Actor {
         let (chain, mut session) = (Chain::open(op.op_key, ChainKind::Actor, 0, start), Session::new(resume));
         session.state = chain.state.clone();
-        Actor { session, op, init, host, chain, stream: None, logs: vec![] }
+        Actor { session, op, init, host, chain, stream: None, logs: vec![], calls: vec![] }
     }
 
     pub async fn next(&mut self, args: Vec<RecordBatch>, sink: &mut dyn Sink) -> Result<bool> {
@@ -138,10 +139,15 @@ impl Actor {
             Ok(reply) => Ok(sink.landed(reply).await?),
             Err(e) => Err(e),
         };
-        let (key, at, ok) = (self.chain.call_key, (started, crate::records::micros()), reply.is_ok());
-        let call = crate::records::CallRecord { key, attempt, rows: (n, n), at, ok, stats: None, cached: 0 };
-        let calls = crate::records::calls(&self.op, &crate::records::CallArgs::of(&[]), &[call])?;
-        calls.into_iter().for_each(|c| sink.put(Out::Calls(c)));
+        self.calls.push(crate::records::CallRecord {
+            key: self.chain.call_key,
+            attempt,
+            rows: (n, n),
+            at: (started, crate::records::micros()),
+            ok: reply.is_ok(),
+            stats: None,
+            cached: 0,
+        });
         let (ok_r, err_r) = (reply.as_ref().ok().cloned(), reply.as_ref().err().map(ToString::to_string));
         self.logs.push((seq, method, first, ok_r, err_r));
         self.session.answered(reply);
@@ -150,7 +156,6 @@ impl Actor {
         }
         Ok(state.is_some())
     }
-
     async fn attempt(&mut self, args: Vec<RecordBatch>) -> Result<Tried> {
         let timeout = self.op.exec.timeout_ms.map(std::time::Duration::from_millis);
         let mut attempts = 1;
@@ -195,11 +200,8 @@ impl Actor {
                         }
                     },
                     Some(Msg::Error { type_name, message, traceback }) => {
-                        return Ok((
-                            Err(Error::Failed(format!("{type_name}\n{message}\n{traceback}"))),
-                            None,
-                            attempts,
-                        ));
+                        let e = Error::Failed(format!("{type_name}\n{message}\n{traceback}"));
+                        return Ok((Err(e), None, attempts));
                     }
                     Some(Msg::Checkpoint(c)) => state = Some(c.body),
                     Some(_) => {}
@@ -226,6 +228,12 @@ impl Actor {
     }
 
     async fn write_logs(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        if !self.calls.is_empty() {
+            let cs = std::mem::take(&mut self.calls);
+            crate::records::calls(&self.op, &crate::records::CallArgs::of(&[]), &cs)?
+                .into_iter()
+                .for_each(|c| sink.put(Out::Calls(c)));
+        }
         let (block, key) = (self.chain.block, self.chain.call_key);
         write(&mut self.logs, (block, key), sink).await?.into_iter().for_each(|loc| self.chain.wrote(loc));
         Ok(())
@@ -235,27 +243,17 @@ impl Actor {
         let mut queue = VecDeque::new();
         loop {
             let mut raw = vec![];
+            if self.logs.len() >= 512 || (!queue.is_empty() && sink.due().now_or_never().is_some()) {
+                self.write_logs(sink).await?;
+                sink.flush().await?;
+            }
             if queue.is_empty() {
                 let broken = crate::ranks::broken(self.stream.clone());
                 tokio::select! {
-                    ask = asks.recv() => match ask {
-                        Some(ask) => raw.push(ask),
-                        None => break,
-                    },
-                    () = broken => {
-                        self.crashed();
-                        self.stream = Some(self.open().await?.into());
-                        continue;
-                    }
-                    () = sink.due() => {
-                        self.write_logs(sink).await?;
-                        sink.flush().await?;
-                        continue;
-                    }
+                    ask = asks.recv() => match ask { Some(a) => raw.push(a), None => break },
+                    () = broken => { self.crashed(); self.stream = Some(self.open().await?.into()); continue; }
+                    () = sink.due() => { self.write_logs(sink).await?; sink.flush().await?; continue; }
                 }
-            } else if self.logs.len() >= 32 || sink.due().now_or_never().is_some() {
-                self.write_logs(sink).await?;
-                sink.flush().await?;
             }
             while let Ok(ask) = asks.try_recv() {
                 raw.push(ask);
@@ -324,11 +322,9 @@ impl Actor {
         let (bytes, rows) = (call.body.get_array_memory_size(), call.body.num_rows().max(1));
         (call.body, self.session.send(&call.method, bytes, rows), tx)
     }
-
     fn crashed(&mut self) {
         (self.stream, self.chain.state) = (None, self.session.crashed().resume);
     }
-
     pub fn cancel(&mut self) {
         self.stream = None;
         self.session.cancel();
