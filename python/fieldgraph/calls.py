@@ -229,7 +229,7 @@ class Yields:
     """Batches consecutive same-type yields, flushing on type change, size, age, or checkpoint."""
 
     def __init__(self, inbox: Inbox, resume, call_key: str):
-        self.inbox, self.row, self.resume, self.call_key = inbox, 0, resume, call_key
+        self.inbox, self.row, self.first_row, self.resume, self.call_key = inbox, 0, 0, resume, call_key
         self.kind, self.items, self.rows, self.since, self.bytes = None, [], [], 0.0, 0
         self.lock, self.stop, self._watched = threading.RLock(), threading.Event(), False
 
@@ -245,7 +245,9 @@ class Yields:
                 except StopIteration as stop:
                     return stop.value
         items, rows, row, avg, cur_bytes = self.items, self.rows, self.row, 64, self.bytes
-        same_row = not rows or rows[0] == row
+        same_row = not rows and (not items or self.first_row == row)
+        if not same_row and not rows and items:
+            rows.extend([self.first_row] * len(items))
         while True:
             try:
                 v = next(gen)
@@ -262,7 +264,7 @@ class Yields:
                 self.flush()
                 items, rows, n, cur_bytes, same_row = self.items, self.rows, 0, 0, True
             if not n:
-                self.since, self.kind, cur_bytes, same_row = time.monotonic(), t, 0, True
+                self.since, self.kind, self.first_row, cur_bytes, same_row = time.monotonic(), t, row, 0, True
             items.append(v)
             if not same_row:
                 rows.append(row)
@@ -328,7 +330,9 @@ class Yields:
             tag = {b"fg.type": c.type_tag(self.kind).encode()}
             hints = typing.get_type_hints(self.kind) if dataclasses.is_dataclass(self.kind) else {}
             declared = {n: c.declared(h, n) for n, h in hints.items()}
-            meta = {"Yield": {"row": self.rows[0] if self.rows else self.row, "read": self.inbox.read()}}
+            meta = {
+                "Yield": {"row": self.rows[0] if self.rows else self.first_row, "read": self.inbox.read()}
+            }
             self.inbox.reply(meta, columns, tag, declared)
             self.items.clear()
             self.rows.clear()
