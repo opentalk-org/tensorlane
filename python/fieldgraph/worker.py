@@ -11,7 +11,6 @@ import json
 import os
 import sys
 import tempfile
-import threading
 import time
 import traceback
 import types
@@ -292,8 +291,8 @@ async def _actor(inbox: Inbox, o: LoadedOp, inst, meta, body, call_key: str) -> 
     resume = _resume_type(o)
     while meta is not None and meta != END:
         fn = getattr(inst, meta["ActorCall"]["method"])
-        if resume is None:
-            await _actor_rows(inbox, o, fn, body, call_key)
+        if resume is None or body.num_rows > 1:
+            await _actor_rows(inbox, o, fn, body, call_key, resume)
         else:
             for attempt in range(1, o.retries + 1):
                 start, replied = time.perf_counter(), False
@@ -318,7 +317,7 @@ async def _actor(inbox: Inbox, o: LoadedOp, inst, meta, body, call_key: str) -> 
         meta, body = inbox.take()
 
 
-async def _actor_rows(inbox: Inbox, o: LoadedOp, fn, body, call_key: str) -> None:
+async def _actor_rows(inbox: Inbox, o: LoadedOp, fn, body, call_key: str, resume=None) -> None:
     start, raw, values, errors = time.perf_counter(), inbox.columns(body), [], None
     if list(raw) == ["_0"] and raw["_0"] == [None] and not inspect.signature(fn).parameters:
         raw = {}
@@ -332,6 +331,8 @@ async def _actor_rows(inbox: Inbox, o: LoadedOp, fn, body, call_key: str) -> Non
                     out = fn(row) if one else fn(*row)
                     if type(out) not in _PLAIN and inspect.isawaitable(out):
                         out = await out
+                    if resume is not None and isinstance(out, resume):
+                        checkpoint(inbox, i, out, call_key)
                     values.append(out)
                     if errors:
                         errors[0].append(None), errors[1].append(None), errors[2].append(None)
@@ -437,8 +438,20 @@ async def serve_stream(recv, send, send_file=None) -> None:
         finally:
             loop.call_soon_threadsafe(done.set_result, None)
 
-    threading.Thread(target=run_thread, daemon=True).start()
+    _run_threaded(run_thread)
     await done
+
+
+_stream_pool = None
+
+
+def _run_threaded(fn) -> None:
+    global _stream_pool
+    if _stream_pool is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _stream_pool = ThreadPoolExecutor(max_workers=16)
+    _stream_pool.submit(fn)
 
 
 async def serve(accept) -> None:

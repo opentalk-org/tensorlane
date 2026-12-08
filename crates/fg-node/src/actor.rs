@@ -289,7 +289,7 @@ impl Actor {
         raw: Vec<(ActorCall, oneshot::Sender<Msg>)>,
         queue: &mut VecDeque<Taken>,
     ) -> Result<()> {
-        if self.session.resume || raw.len() <= 1 {
+        if raw.len() <= 1 {
             raw.into_iter().for_each(|a| queue.push_back(self.take(a)));
             return Ok(());
         }

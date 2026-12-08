@@ -79,38 +79,37 @@ pub(crate) fn edge_obj_path(table: TableId, file: FileId) -> Path {
 }
 
 pub(crate) fn id_keys(col: &dyn Array) -> Result<Vec<Key>> {
+    use rayon::prelude::*;
     let owned;
-    let strs = match col.as_string_opt::<i32>() {
+    let s = match col.as_string_opt::<i32>() {
         Some(s) => s,
-        None => {
-            owned = cast(col, &DataType::Utf8)?;
-            owned.as_string::<i32>()
-        }
+        None => (owned = cast(col, &DataType::Utf8)?, owned.as_string::<i32>()).1,
     };
-    Ok((0..strs.len()).map(|i| fg_store::index::id_key(strs.value(i))).collect())
+    let f = |i| fg_store::index::id_key(s.value(i));
+    Ok(if s.len() >= 4096 {
+        (0..s.len()).into_par_iter().map(f).collect()
+    } else {
+        (0..s.len()).map(f).collect()
+    })
 }
 
 pub(crate) fn keep_reads(col: &str, fragment: FileId, recipes: &[Recipe], files: &[File]) -> String {
     let args = recipes.iter().find(|r| r.column_name == col).map(|r| &r.args.0[..]).unwrap_or(&[]);
-    let mut parts = vec![format!("f{}", fragment.0)];
-    let mut cells: Vec<u64> = files
-        .iter()
-        .filter(|f| {
-            f.fragment == fragment
-                && f.id != f.fragment
-                && f.retired.is_none()
-                && f.column_name.as_deref().is_some_and(|c| args.iter().any(|a| a == c))
-        })
-        .filter(|f| {
-            let c = f.column_name.as_deref().unwrap();
-            recipes.iter().find(|r| r.column_name == c).is_none_or(|r| Some(r.op_key) == f.op_key)
-        })
-        .map(|f| f.id.0)
-        .collect();
-    cells.sort_unstable();
-    cells.dedup();
-    parts.extend(cells.into_iter().map(|id| format!("c{id}")));
-    parts.join(",")
+    let ok = |f: &&File| {
+        f.fragment == fragment
+            && f.id != f.fragment
+            && f.retired.is_none()
+            && f.column_name.as_deref().is_some_and(|c| {
+                args.iter().any(|a| a == c)
+                    && recipes.iter().find(|r| r.column_name == c).is_none_or(|r| Some(r.op_key) == f.op_key)
+            })
+    };
+    let mut cells: Vec<u64> = files.iter().filter(ok).map(|f| f.id.0).collect();
+    (cells.sort_unstable(), cells.dedup());
+    std::iter::once(format!("f{}", fragment.0))
+        .chain(cells.into_iter().map(|id| format!("c{id}")))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 pub(crate) fn dataset_rows(

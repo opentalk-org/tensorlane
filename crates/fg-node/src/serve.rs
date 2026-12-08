@@ -338,16 +338,25 @@ async fn calls(actors: &Actors, stream: &Stream, name: &str, ticket: &str) -> Re
     let gone = || Error::NotFound(format!("actor {name}: not hosted on this node"));
     let (order, mut answers) = mpsc::channel::<oneshot::Receiver<Msg>>(crate::actor::CALLS);
     let forward = async move {
+        let mut cached = None;
         while let Some(msg) = stream.recv().await? {
             let Msg::ActorCall(call) = msg else {
                 return Err(Error::Invalid("actor streams take ActorCall".into()));
             };
-            let asks = match actors.hosted(name).await.ok_or_else(gone)? {
-                (_, t, asks) if t == ticket => asks,
-                _ => return Err(Error::Invalid(format!("actor {name}: wrong ticket"))),
+            let asks = match &cached {
+                Some(a) => a,
+                None => {
+                    let a = match actors.hosted(name).await.ok_or_else(gone)? {
+                        (_, t, asks) if t == ticket => asks,
+                        _ => return Err(Error::Invalid(format!("actor {name}: wrong ticket"))),
+                    };
+                    cached.insert(a)
+                }
             };
             let (reply, answer) = oneshot::channel();
-            asks.send((call, reply)).await.map_err(|_| gone())?;
+            if asks.send((call, reply)).await.is_err() {
+                return Err(gone());
+            }
             order.send(answer).await.map_err(|_| gone())?;
         }
         Ok(())

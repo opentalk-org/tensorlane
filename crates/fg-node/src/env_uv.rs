@@ -90,15 +90,22 @@ pub(crate) fn build(project: &Path, client: &str, root: &Path, target: &Path) ->
     let (tmp, what) = (staging(target)?, format!("env {}", project.display()));
     let built = (|| {
         let (exe, paths) = launcher(client)?;
+        let pyproj = std::fs::read_to_string(project.join("pyproject.toml")).ok();
         let pin_py = !project.join(".python-version").exists()
-            && !std::fs::read_to_string(project.join("pyproject.toml")).is_ok_and(|s| {
+            && !pyproj.as_deref().is_some_and(|s| {
                 s.contains("requires-python")
                     && !s.contains(">=3.11")
                     && !s.contains(">=3.12")
                     && !s.contains(">=3.13")
             });
         let mut sync = Command::new("uv");
-        sync.args(["sync", "--no-config", "--frozen", "--no-install-project"]);
+        sync.args(["sync", "--no-config", "--frozen", "--no-install-project", "--no-python-downloads"]);
+        if pyproj
+            .as_deref()
+            .is_some_and(|s| s.contains("file://") && !s.contains("http://") && !s.contains("https://"))
+        {
+            sync.arg("--offline");
+        }
         if pin_py {
             sync.args(["--python", &exe]);
         }

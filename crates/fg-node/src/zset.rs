@@ -175,6 +175,122 @@ pub(crate) fn retain_live_covered(
     }
 }
 
+use lance::deps::datafusion as dfn;
+
+pub(crate) fn view_ctx() -> Result<dfn::prelude::SessionContext> {
+    use dfn::catalog::{
+        CatalogProvider, CatalogProviderList, MemoryCatalogProvider as Mc, MemoryCatalogProviderList as Mcl,
+        MemorySchemaProvider as Ms,
+    };
+    static BASE: std::sync::OnceLock<dfn::prelude::SessionContext> = std::sync::OnceLock::new();
+    let base = BASE.get_or_init(|| {
+        let cfg = dfn::prelude::SessionConfig::new()
+            .with_target_partitions(1)
+            .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false)
+            .set_bool("datafusion.sql_parser.enable_ident_normalization", false);
+        dfn::prelude::SessionContext::new_with_config(cfg)
+    });
+    let (cat, list) = (Arc::new(Mc::new()), Arc::new(Mcl::new()));
+    cat.register_schema("public", Arc::new(Ms::new())).map_err(df)?;
+    cat.register_schema("fg", Arc::new(Ms::new())).map_err(df)?;
+    list.register_catalog("datafusion".into(), cat);
+    Ok(dfn::prelude::SessionContext::new_with_state(
+        dfn::execution::SessionStateBuilder::new_from_existing(base.state()).with_catalog_list(list).build(),
+    ))
+}
+
+#[derive(Debug)]
+pub(crate) struct LazyTable {
+    pub(crate) schema: arrow_schema::SchemaRef,
+    pub(crate) reader: Arc<crate::scan::FragmentReader>,
+    pub(crate) frags: Vec<fg_model::ids::FileId>,
+}
+
+#[async_trait::async_trait]
+impl dfn::catalog::TableProvider for LazyTable {
+    fn schema(&self) -> arrow_schema::SchemaRef {
+        self.schema.clone()
+    }
+    fn table_type(&self) -> dfn::datasource::TableType {
+        dfn::datasource::TableType::Base
+    }
+    async fn scan(
+        &self,
+        _: &dyn dfn::catalog::Session,
+        projection: Option<&Vec<usize>>,
+        _: &[dfn::prelude::Expr],
+        limit: Option<usize>,
+    ) -> dfn::error::Result<Arc<dyn dfn::physical_plan::ExecutionPlan>> {
+        let (schema, cols) = match projection {
+            Some(p) => {
+                let s = Arc::new(self.schema.project(p)?);
+                let c = s.fields().iter().map(|f| f.name().clone()).collect();
+                (s, Some(c))
+            }
+            None => (self.schema.clone(), None),
+        };
+        let st = crate::scan::lazy_stream(schema.clone(), self.reader.clone(), self.frags.clone(), cols);
+        Ok(Arc::new(dfn::physical_plan::streaming::StreamingTableExec::try_new(
+            schema,
+            vec![st],
+            None,
+            vec![],
+            false,
+            limit,
+        )?))
+    }
+}
+
+pub(crate) fn pos_list(rows: &[crate::sink::Id]) -> arrow_array::ListArray {
+    let (mut flat, mut offs) = (Vec::with_capacity(rows.len() * 3), Vec::with_capacity(rows.len() + 1));
+    offs.push(0i32);
+    rows.iter().for_each(|r| (flat.extend_from_slice(&r.1.0), offs.push(flat.len() as i32)).1);
+    arrow_array::ListArray::new(
+        Arc::new(arrow_schema::Field::new("item", arrow_schema::DataType::Int64, true)),
+        lance::deps::datafusion::arrow::buffer::OffsetBuffer::new(offs.into()),
+        Arc::new(arrow_array::Int64Array::from(flat)),
+        None,
+    )
+}
+
+pub(crate) fn has_blob(s: &arrow_schema::Schema) -> bool {
+    fn check(dt: &arrow_schema::DataType) -> bool {
+        match dt {
+            arrow_schema::DataType::Struct(fs) => {
+                fg_model::formats::is_blob(fs) || fs.iter().any(|f| check(f.data_type()))
+            }
+            arrow_schema::DataType::List(f) | arrow_schema::DataType::LargeList(f) => check(f.data_type()),
+            _ => false,
+        }
+    }
+    s.fields().iter().any(|f| check(f.data_type()))
+}
+
+pub(crate) fn text(batch: &RecordBatch, column: &str, row: usize) -> Option<String> {
+    let b = dfn::arrow::compute::cast(batch.column_by_name(column)?, &arrow_schema::DataType::Utf8).ok()?;
+    Some(b.as_string::<i32>().value(row).to_owned())
+}
+
+pub(crate) fn cell_file(f: &crate::storage::FileRef) -> Result<fg_model::wire::CellFile> {
+    let crate::storage::FileKind::Cells { fragment, column, op_key, failed, .. } = f.kind.clone() else {
+        unreachable!("cellrun_io writes cell runs")
+    };
+    let value_type = fg_store::schema::field_text(f.schema.field_with_name(&column)?);
+    let (id, rows, size, tail) = (f.id, f.rows, f.size, f.tail.clone());
+    Ok(fg_model::wire::CellFile {
+        id,
+        fragment,
+        column,
+        op_key,
+        value_type,
+        rows,
+        failed,
+        size,
+        tail,
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 pub(crate) async fn commit_fragment(
     store: &fg_store::objstore::Store,

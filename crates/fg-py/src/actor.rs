@@ -246,11 +246,15 @@ impl ActorReply {
     /// Returns `(True, scalar)` for plain scalar replies, or `(False, RecordBatch)` otherwise.
     #[pyo3(signature = (timeout=None))]
     fn result_fast(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<(bool, Py<PyAny>)> {
-        let wait = Duration::from_secs_f64(timeout.unwrap_or(f64::MAX / 4.0).clamp(0.0, 1e9));
-        let reply = self.reply.clone();
-        let val = match block(py, async move { tokio::time::timeout(wait, reply).await }) {
-            Err(_) => return Err(PyTimeoutError::new_err("the actor call is still running")),
-            Ok(got) => got.map_err(FieldgraphError::new_err)?,
+        let val = if let Some(got) = self.reply.peek() {
+            got.clone().map_err(FieldgraphError::new_err)?
+        } else {
+            let wait = Duration::from_secs_f64(timeout.unwrap_or(f64::MAX / 4.0).clamp(0.0, 1e9));
+            let reply = self.reply.clone();
+            match block(py, async move { tokio::time::timeout(wait, reply).await }) {
+                Err(_) => return Err(PyTimeoutError::new_err("the actor call is still running")),
+                Ok(got) => got.map_err(FieldgraphError::new_err)?,
+            }
         };
         let obj = match val {
             ReplyVal::Int(v) => return Ok((true, v.into_py_any(py)?)),

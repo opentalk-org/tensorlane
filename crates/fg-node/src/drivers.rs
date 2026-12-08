@@ -1,7 +1,7 @@
 //! Stored-view driver setup, worker slots, rank env, and stored-row voiding.
 use crate::{cell::ADDR, engine::*, env::*, host::Host, procs::Slots, storage::*, zset::df as df_err};
 use arrow_array::types::Int64Type;
-use arrow_array::{ArrayRef, BooleanArray, FixedSizeBinaryArray, RecordBatch, StringArray, cast::AsArray};
+use arrow_array::{ArrayRef, BooleanArray, RecordBatch, StringArray, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema};
 use df::arrow::compute::filter_record_batch;
 use df::arrow::ipc::{reader::StreamReader, writer::StreamWriter};
@@ -52,13 +52,7 @@ pub(crate) async fn view(n: &Node, l: &Lease, ir: &LeaseIr, dir: &Path) -> Resul
         let table = l.heads.iter().find(|h| h.0 == *v).map_or(l.table, |h| h.1);
         let output = l.lance.iter().find(|x| x.0 == table).map(|x| (table, x.1));
         let sql = fg_store::sqltext::rewrite(sql, &fg_store::sqltext::Params::from_json(params)?)?;
-        let cfg = df::prelude::SessionConfig::new()
-            .with_target_partitions(1)
-            .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false)
-            .set_bool("datafusion.sql_parser.enable_ident_normalization", false);
-        let ctx = df::prelude::SessionContext::new_with_config(cfg);
-        let fg = Arc::new(df::catalog::MemorySchemaProvider::new());
-        ctx.catalog("datafusion").unwrap().register_schema("fg", fg).map_err(df_err)?;
+        let ctx = crate::zset::view_ctx()?;
         let stmt = ctx.state().sql_to_statement(&sql, &Default::default()).map_err(df_err)?;
         let row = |n: &Name| matches!(ir.graph.nodes.get(n), Some(IrNode::Rows { over: None, .. }));
         let stream = (l.options.follow
@@ -278,14 +272,14 @@ pub(crate) fn filter_voids(b: RecordBatch, rs: &[PosRange]) -> Result<RecordBatc
 pub(crate) fn ensure_sys_cols(b: &RecordBatch, blk: i64, row_i: &mut i64) -> Result<RecordBatch> {
     let (n, mut fs, mut cs, r0) = (b.num_rows(), b.schema().fields().to_vec(), b.columns().to_vec(), *row_i);
     let mut add = |name, dt, col: ArrayRef| (fs.push(Arc::new(Field::new(name, dt, false))), cs.push(col));
-    let id = || StringArray::from_iter_values((0..n).map(|i| format!("v_{}", r0 + i as i64)));
-    let ps = || Pos::to_arrow(&(0..n).map(|i| Pos(vec![blk, r0 + i as i64])).collect::<Vec<_>>());
-    let k = |i| Some(Key::derive(Domain::Stamp, &[&blk.to_le_bytes(), &(r0 + i as i64).to_le_bytes()]).0);
-    let _ = b.column_by_name("_id").is_none().then(|| add("_id", DataType::Utf8, Arc::new(id())));
-    let _ = b.column_by_name("_pos").is_none().then(|| add("_pos", pos_type(), Arc::new(ps())));
+    let id = || Arc::new(StringArray::from_iter_values((0..n).map(|i| format!("v_{}", r0 + i as i64))));
+    let _ = b.column_by_name("_id").is_none().then(|| add("_id", DataType::Utf8, id()));
+    let _ = b
+        .column_by_name("_pos")
+        .is_none()
+        .then(|| add("_pos", pos_type(), crate::records::pos_col(n, &[blk], r0)));
     if b.column_by_name("__fg_h").is_none() {
-        let hs = Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size((0..n).map(k), 16)?);
-        add("__fg_h", DataType::FixedSizeBinary(16), hs);
+        add("__fg_h", DataType::FixedSizeBinary(16), crate::records::view_stamps(n, blk, r0)?);
     }
     (*row_i += n as i64, Ok(RecordBatch::try_new(Arc::new(Schema::new(fs)), cs)?)).1
 }

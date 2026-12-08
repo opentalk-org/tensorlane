@@ -130,7 +130,7 @@ pub fn uv_lock_cached(pyproject: &str) -> Result<String> {
     let tmp = tempfile::tempdir().map_err(err("uv lock tempdir"))?;
     std::fs::write(tmp.path().join("pyproject.toml"), pyproject).map_err(err("write pyproject.toml"))?;
     let mut cmd = Command::new("uv");
-    cmd.args(["lock", "--no-config", "--project"]).arg(tmp.path());
+    cmd.args(["lock", "--no-config", "--no-python-downloads", "--project"]).arg(tmp.path());
     if pyproject.contains("file://") && !pyproject.contains("http://") && !pyproject.contains("https://") {
         cmd.arg("--offline");
     }

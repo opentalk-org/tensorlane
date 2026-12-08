@@ -9,7 +9,7 @@ use crate::storage::{group_key, one_batch, read_cell_run};
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use df::arrow::compute::{filter_record_batch, take as arrow_take};
-use df::catalog::{TableProvider, streaming::StreamingTable};
+use df::catalog::TableProvider;
 use df::error::DataFusionError;
 use df::physical_plan::{stream::RecordBatchStreamAdapter, streaming::PartitionStream};
 use fg_model::ids::{FileId, Key, RowAddr, TableId};
@@ -182,25 +182,8 @@ impl FragmentReader {
             }
             None => fragment_file(&self.store, self.table, fid).await?,
         };
-        let mut batch = apply_overlays(attach_addr(raw, fid)?, &overlays, cols)?;
-        let missing: Vec<&str> = self
-            .recipes
-            .iter()
-            .map(|r| r.column_name.as_str())
-            .filter(|c| cols.is_none_or(|req| req.contains(*c)) && batch.column_by_name(c).is_none())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        if !missing.is_empty() {
-            let n = batch.num_rows();
-            let mut fs: Vec<_> = batch.schema().fields().iter().cloned().collect();
-            let mut cs = batch.columns().to_vec();
-            for col in missing {
-                fs.push(Arc::new(Field::new(col, DataType::Null, true)));
-                cs.push(arrow_array::new_null_array(&DataType::Null, n));
-            }
-            batch = RecordBatch::try_new(Arc::new(Schema::new(fs)), cs)?;
-        }
+        let mut batch =
+            fill_missing(apply_overlays(attach_addr(raw, fid)?, &overlays, cols)?, &self.recipes, cols)?;
         let dels = log::fragment_deletes(&self.store, self.table, self.v, fid).await?;
         if !dels.is_empty() && batch.num_rows() > 0 {
             let mask: Vec<bool> =
@@ -240,26 +223,11 @@ impl FragmentReader {
             fields.push(Arc::new(Field::new("_rowaddr", DataType::UInt64, false)));
             cs.push(Arc::new(UInt64Array::from(addrs)));
         }
-        let mut batch =
-            apply_overlays(RecordBatch::try_new(Arc::new(Schema::new(fields)), cs)?, &overlays, cols)?;
-        let missing: Vec<&str> = self
-            .recipes
-            .iter()
-            .map(|r| r.column_name.as_str())
-            .filter(|c| cols.is_none_or(|req| req.contains(*c)) && batch.column_by_name(c).is_none())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        if !missing.is_empty() {
-            let n = batch.num_rows();
-            let mut fs: Vec<_> = batch.schema().fields().iter().cloned().collect();
-            let mut cs = batch.columns().to_vec();
-            for col in missing {
-                fs.push(Arc::new(Field::new(col, DataType::Null, true)));
-                cs.push(arrow_array::new_null_array(&DataType::Null, n));
-            }
-            batch = RecordBatch::try_new(Arc::new(Schema::new(fs)), cs)?;
-        }
+        let batch = fill_missing(
+            apply_overlays(RecordBatch::try_new(Arc::new(Schema::new(fields)), cs)?, &overlays, cols)?,
+            &self.recipes,
+            cols,
+        )?;
         Ok(vec![batch])
     }
 }
@@ -293,6 +261,7 @@ struct LazyTableStream {
     schema: SchemaRef,
     reader: Arc<FragmentReader>,
     frags: Vec<FileId>,
+    cols: Option<BTreeSet<String>>,
 }
 
 fn align_batch(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
@@ -334,13 +303,14 @@ impl PartitionStream for LazyTableStream {
         &self.schema
     }
     fn execute(&self, _: Arc<df::execution::TaskContext>) -> df::execution::SendableRecordBatchStream {
-        let (reader, frags, schema) = (self.reader.clone(), self.frags.clone(), self.schema.clone());
+        let (reader, frags, schema, cols) =
+            (self.reader.clone(), self.frags.clone(), self.schema.clone(), self.cols.clone());
         let s = futures::stream::iter(frags)
             .then(move |fid| {
-                let (reader, schema) = (reader.clone(), schema.clone());
+                let (reader, schema, cols) = (reader.clone(), schema.clone(), cols.clone());
                 async move {
                     let ext = |e: Error| DataFusionError::External(Box::new(e));
-                    match reader.read(fid, None).await {
+                    match reader.read(fid, cols.as_ref()).await {
                         Ok(st) => {
                             st.map(move |r| r.and_then(|b| align_batch(b, &schema)).map_err(ext)).boxed()
                         }
@@ -352,6 +322,36 @@ impl PartitionStream for LazyTableStream {
             .fuse();
         Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), s))
     }
+}
+
+fn fill_missing(
+    batch: RecordBatch,
+    recipes: &[Recipe],
+    cols: Option<&BTreeSet<String>>,
+) -> Result<RecordBatch> {
+    let missing: BTreeSet<&str> = recipes
+        .iter()
+        .map(|r| r.column_name.as_str())
+        .filter(|c| cols.is_none_or(|req| req.contains(*c)) && batch.column_by_name(c).is_none())
+        .collect();
+    if missing.is_empty() {
+        return Ok(batch);
+    }
+    let (n, mut fs, mut cs) = (batch.num_rows(), batch.schema().fields().to_vec(), batch.columns().to_vec());
+    for col in missing {
+        fs.push(Arc::new(Field::new(col, DataType::Null, true)));
+        cs.push(arrow_array::new_null_array(&DataType::Null, n));
+    }
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fs)), cs)?)
+}
+
+pub(crate) fn lazy_stream(
+    schema: SchemaRef,
+    reader: Arc<FragmentReader>,
+    frags: Vec<FileId>,
+    cols: Option<BTreeSet<String>>,
+) -> Arc<dyn PartitionStream> {
+    Arc::new(LazyTableStream { schema, reader, frags, cols })
 }
 
 pub(crate) async fn provider(
@@ -385,9 +385,7 @@ pub(crate) async fn provider(
                 .collect::<Result<Vec<_>>>()?,
         )
     });
-    let st: Arc<dyn PartitionStream> =
-        Arc::new(LazyTableStream { schema: schema.clone(), reader: rdr, frags });
-    Ok(Arc::new(StreamingTable::try_new(schema, vec![st]).map_err(|e| Error::Failed(e.to_string()))?))
+    Ok(Arc::new(crate::zset::LazyTable { schema, reader: rdr, frags }))
 }
 
 pub(crate) fn system_full(_name: &str, p: Arc<dyn TableProvider>) -> Result<Arc<dyn TableProvider>> {

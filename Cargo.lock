@@ -2156,6 +2156,7 @@ version = "0.5.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
+ "async-trait",
  "blake3",
  "bytes",
  "fg-link",
@@ -2172,6 +2173,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "zstd 0.13.6",
 ]
 
 [[package]]

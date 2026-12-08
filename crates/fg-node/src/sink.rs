@@ -1,12 +1,12 @@
 //! The engine's `Sink` (core-model §5): publishes parts and routes rows downstream.
 
 use crate::publish::{Flushed, Publisher};
-use crate::storage::{self, FileKind, FileRef};
+use crate::storage;
 use crate::{engine::Event, feed::Queue};
-use arrow_array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, UInt32Array, UInt64Array, cast::AsArray};
+use arrow_array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::DataType;
 use fg_model::ids::{FileId, Key, Pos, RowAddr, TableId, ids_schema};
-use fg_model::wire::{CellFile, ChainRecord, LinkRecord, Msg, ParentRecord, Round, ValueRecord};
+use fg_model::wire::{ChainRecord, LinkRecord, Msg, ParentRecord, Round, ValueRecord};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -90,6 +90,9 @@ impl Sink {
     }
 
     pub(crate) async fn pack_batch(&mut self, batch: &RecordBatch) -> Result<RecordBatch> {
+        if !crate::zset::has_blob(&batch.schema()) {
+            return Ok(batch.clone());
+        }
         let (mut cols, mut changed) = (Vec::with_capacity(batch.num_columns()), false);
         for c in batch.columns() {
             let next = self.publisher.put_blobs(&self.store, c.clone(), &self.puts).await?;
@@ -357,11 +360,13 @@ pub(crate) fn ids((mut rows, batches): (Vec<Id>, Vec<(FileId, RecordBatch)>)) ->
         return Err(Error::Invalid(format!("_id {id} written twice, {first} and {second}")));
     }
     let id = FixedSizeBinaryArray::try_from_sparse_iter_with_size(rows.iter().map(|r| Some(r.0.0)), 16)?;
-    let pos = Pos::to_arrow(&rows.iter().map(|r| r.1.clone()).collect::<Vec<_>>());
+    let pos = crate::zset::pos_list(&rows);
     let file = UInt64Array::from_iter_values(rows.iter().map(|r| r.2.0));
     let row = UInt32Array::from_iter_values(rows.iter().map(|r| r.3));
-    let columns: Vec<ArrayRef> = vec![Arc::new(id), Arc::new(pos), Arc::new(file), Arc::new(row)];
-    Ok(RecordBatch::try_new(Arc::new(ids_schema()), columns)?)
+    Ok(RecordBatch::try_new(
+        Arc::new(ids_schema()),
+        vec![Arc::new(id), Arc::new(pos), Arc::new(file), Arc::new(row)],
+    )?)
 }
 
 /// Prepends `_rowaddr` for `rows` written at `(file, first)`.
@@ -382,17 +387,4 @@ pub(crate) fn named(r: &Id, batches: &[(FileId, RecordBatch)]) -> (String, Strin
     (text("_id").unwrap_or_else(|| format!("{:?}", r.0)), by)
 }
 
-pub(crate) fn text(batch: &RecordBatch, column: &str, row: usize) -> Option<String> {
-    let b =
-        lance::deps::datafusion::arrow::compute::cast(batch.column_by_name(column)?, &DataType::Utf8).ok()?;
-    Some(b.as_string::<i32>().value(row).to_owned())
-}
-
-pub(crate) fn cell_file(f: &FileRef) -> Result<CellFile> {
-    let FileKind::Cells { fragment, column, op_key, failed, .. } = f.kind.clone() else {
-        unreachable!("cellrun_io writes cell runs")
-    };
-    let value_type = fg_store::schema::field_text(f.schema.field_with_name(&column)?);
-    let (id, rows, size, tail) = (f.id, f.rows, f.size, f.tail.clone());
-    Ok(CellFile { id, fragment, column, op_key, value_type, rows, failed, size, tail, ..Default::default() })
-}
+pub(crate) use crate::zset::{cell_file, text};

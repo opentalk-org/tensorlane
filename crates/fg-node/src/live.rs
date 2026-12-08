@@ -346,6 +346,9 @@ pub(crate) async fn forward(
 }
 
 pub(crate) fn cast_up(types: &mut BTreeMap<String, DataType>, rows: &RecordBatch) -> Result<RecordBatch> {
+    if rows.schema().fields().iter().all(|f| types.get(f.name()) == Some(f.data_type())) {
+        return Ok(rows.clone());
+    }
     let (mut fields, mut columns) = (vec![], vec![]);
     for (f, c) in rows.schema().fields().iter().zip(rows.columns()) {
         let have = types.entry(f.name().clone()).or_insert_with(|| f.data_type().clone());
