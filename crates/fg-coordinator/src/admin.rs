@@ -246,15 +246,16 @@ impl Shared {
                     written.push(t.name);
                 }
             }
-            match fg_store::gc::drop_job(&self.store, &self.catalog, job).await {
-                Ok(()) | Err(Error::NotFound(_)) => {}
-                Err(e) => return Err(e),
+            if let Err(e) = fg_store::gc::drop_job(&self.store, &self.catalog, job).await
+                && !matches!(e, Error::NotFound(_))
+            {
+                return Err(e);
             }
             let mut report = GcReport { jobs_forgotten: 1, ..Default::default() };
             for t in written {
                 let r = Box::pin(self.gc(Some(t))).await?;
-                (report.versions_removed, report.bytes_removed) =
-                    (report.versions_removed + r.versions_removed, report.bytes_removed + r.bytes_removed);
+                report.versions_removed += r.versions_removed;
+                report.bytes_removed += r.bytes_removed;
                 report.columns_dropped.extend(r.columns_dropped);
             }
             return Ok(report);
@@ -264,23 +265,24 @@ impl Shared {
         let before = if target.is_some() { now } else { now.saturating_sub(window.as_micros() as u64) };
         let q = Query { filter: Some("pinned = ?".into()), binds: vec![true.into()], ..Default::default() };
         let pinned = self.catalog.rows::<Job>(q).await?.into_iter().map(|j| j.id).collect();
-        let mut reading: Vec<_> = {
-            let fleet = self.fleet.lock().unwrap();
-            fleet
-                .leases
-                .values()
-                .flat_map(|h| &h.lease.heads)
-                .filter_map(|(_, t, v)| Some((*t, (*v)?)))
-                .collect()
-        };
+        let mut reading: Vec<_> = self
+            .fleet
+            .lock()
+            .unwrap()
+            .leases
+            .values()
+            .flat_map(|h| &h.lease.heads)
+            .filter_map(|(_, t, v)| Some((*t, (*v)?)))
+            .collect();
         reading.extend(fg_store::sql::view_pins(&self.catalog).await?);
         let grace = self.config.lease_ttl.as_micros() as u64;
-        fg_store::gc::sweep(
-            &self.store,
-            &self.catalog,
-            &fg_store::gc::GcPlan { target, before, pinned, reading, grace },
-        )
-        .await
+        let has_leases = !self.fleet.lock().unwrap().leases.is_empty();
+        let plan = fg_store::gc::GcPlan { target, before, pinned, reading, grace };
+        let rep = fg_store::gc::sweep(&self.store, &self.catalog, &plan).await?;
+        let (now_ms, w_ms) = ((now / 1000) as i64, window.as_millis() as i64);
+        let lease = has_leases.then_some(now_ms - self.config.lease_ttl.as_millis() as i64);
+        fg_store::ve_compact::gc_if_present(&self.store, now_ms, w_ms, lease).await;
+        Ok(rep)
     }
 
     pub(crate) async fn retry(
