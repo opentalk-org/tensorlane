@@ -331,7 +331,6 @@ fn resolve_ve_store(base: &Path, low: &Lowered) -> Option<String> {
 fn now_ms() -> i64 {
     std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as i64
 }
-/// Snapshot non-system tables of a live `fg run` into `VeEngine` for `fg pin` / `FOR VERSION AS OF`.
 pub async fn snapshot_live_run(client: &Client, base: &Path, lowered: &Lowered, job: JobId) {
     let Some(res) = resolve_ve_store(base, lowered) else { return };
     if let Ok(ve) = crate::ve_engine::VeEngine::open(&res).await {
@@ -411,6 +410,9 @@ async fn record_ve_run_metadata(
     keep: &[String],
     job: JobId,
 ) {
+    if keep.is_empty() && lowered.op_cache_modes.is_empty() && lowered.default_store.is_none() {
+        return;
+    }
     let Some(resolved) = resolve_ve_store(base, lowered) else { return };
     let Ok(ve) = crate::ve_engine::VeEngine::open(&resolved).await else { return };
     let now = now_ms();
@@ -597,8 +599,6 @@ fn format_diags(diags: Vec<fg_lane::Diag>) -> Error {
     Error::Invalid(diags.into_iter().map(f).collect::<Vec<_>>().join("\n"))
 }
 
-/// Collects all local `.py` files referenced by `report.ops` (plus transitively reached local
-/// imports via `fg_lane::op_key_for_path`), skipping `github:`/`git:` remote sources.
 pub fn bundle_local_py_files(base_dir: &Path, report: &CheckReport) -> Result<Vec<(String, Vec<u8>)>> {
     let bc = std::fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
     let base = bc.ancestors().find(|a| a.join("fg.toml").is_file()).map(Path::to_path_buf).unwrap_or(bc);
