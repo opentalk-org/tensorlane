@@ -362,7 +362,7 @@ fn extracts_version_as_of_and_guards_from_store_targets() {
     assert_eq!(extract_version_as_of("SELECT 'FOR VERSION AS OF fake' FROM clips"), None);
     assert_eq!(extract_version_as_of("SELECT * FROM clips WHERE x > 1"), None);
 
-    assert_eq!(resolve_mutable_table_target("items", "append").unwrap(), "items");
+    assert_eq!(resolve_mutable_table_target("items", "append").unwrap(), ("items".into(), None));
 
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -378,8 +378,10 @@ fn extracts_version_as_of_and_guards_from_store_targets() {
     let trun = tmp.path().join("pipe.trun");
     std::fs::write(&trun, "import ./pipe.tlane\nvars ./vars.tvar\n").unwrap();
 
-    let ok = resolve_mutable_table_target(&format!("{}::mutable_cases", trun.display()), "append").unwrap();
+    let (ok, ptr) =
+        resolve_mutable_table_target(&format!("{}::mutable_cases", trun.display()), "append").unwrap();
     assert!(ok.ends_with("mutable_cases"), "{ok}");
+    assert_eq!(ptr.as_deref(), Some("cases"));
 
     let ro_err = resolve_mutable_table_target(&format!("{}::ro_cases", trun.display()), "upsert")
         .unwrap_err()
@@ -390,6 +392,23 @@ fn extracts_version_as_of_and_guards_from_store_targets() {
         .unwrap_err()
         .to_string();
     assert!(der_err.contains("derived") || der_err.contains("from_store"), "{der_err}");
+}
+
+#[test]
+fn resolve_mutable_table_target_returns_from_store_pointer_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("vars.tvar"), "raw_docs = from_store(\"docs_v1\")\n").unwrap();
+    std::fs::write(tmp.path().join("pipe.tlane"), "let raw_docs $= { _id: str, body: str }\n").unwrap();
+    let trun = tmp.path().join("pipe.trun");
+    std::fs::write(&trun, "import ./pipe.tlane\nvars ./vars.tvar\n").unwrap();
+
+    let spec = format!("{}::raw_docs", trun.display());
+    for op in ["append", "upsert", "delete"] {
+        let (qualified, ptr) = resolve_mutable_table_target(&spec, op).unwrap();
+        assert!(qualified.ends_with("raw_docs"), "{qualified}");
+        assert_eq!(ptr.as_deref(), Some("docs_v1"));
+    }
+    assert_eq!(resolve_mutable_table_target("plain_tbl", "upsert").unwrap(), ("plain_tbl".into(), None));
 }
 
 #[test]

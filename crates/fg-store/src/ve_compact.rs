@@ -41,6 +41,7 @@ pub async fn execute_fenced_gc(
     active_min_lease_start_ms: Option<i64>,
     dry_run: bool,
 ) -> Result<GcReport> {
+    let b = GcBudget::default();
     execute_fenced_gc_budgeted(
         store,
         catalog,
@@ -50,13 +51,12 @@ pub async fn execute_fenced_gc(
         retention_ms,
         active_min_lease_start_ms,
         dry_run,
-        GcBudget::default(),
+        b,
     )
     .await
 }
 
-/// Executes Phase 1 of 2-Phase Fenced GC with optional `GcBudget` (`max_bytes`, `max_containers`,
-/// `max_duration_ms`), batched `store.delete(paths)`, and post-delete tombstone pruning.
+/// Executes Phase 1 of 2-Phase Fenced GC with optional `GcBudget`, batched deletes, and tombstone pruning.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_fenced_gc_budgeted(
     store: &Store,
@@ -129,13 +129,13 @@ pub async fn sweep_orphans(
 ) -> Result<Vec<String>> {
     let start = Instant::now();
     let timed_out = || max_duration_ms.is_some_and(|ms| start.elapsed().as_millis() as u64 >= ms);
+    let parse = |m: object_store::ObjectMeta| async move {
+        Ok((now_ms.saturating_sub(m.last_modified.timestamp_millis()) > min_age_ms).then_some(m.location))
+    };
     let locs: Vec<Path> = store
         .inner
         .list(Some(&Path::from(prefix)))
-        .try_filter_map(|m| async move {
-            let old = now_ms.saturating_sub(m.last_modified.timestamp_millis()) > min_age_ms;
-            Ok(old.then_some(m.location))
-        })
+        .try_filter_map(parse)
         .try_collect()
         .await
         .map_err(store_error)?;
@@ -153,6 +153,27 @@ pub async fn sweep_orphans(
         store.delete(to_del).await?;
     }
     Ok(deleted)
+}
+
+/// Deletes `_commits/<s:012>.cbor` objects with `s < seq` after a SQLite snapshot upload.
+pub async fn truncate_commits_before(store: &Store, seq: u64) -> Result<usize> {
+    let parse = |m: object_store::ObjectMeta| async move {
+        let s =
+            m.location.filename().and_then(|n| n.strip_suffix(".cbor")).and_then(|s| s.parse::<u64>().ok());
+        Ok(s.filter(|&s| s < seq).map(|_| m.location))
+    };
+    let paths: Vec<Path> = store
+        .inner
+        .list(Some(&Path::from("_commits")))
+        .try_filter_map(parse)
+        .try_collect()
+        .await
+        .map_err(store_error)?;
+    let n = paths.len();
+    if n > 0 {
+        store.delete(paths).await?;
+    }
+    Ok(n)
 }
 
 async fn filter_live_rows(store: &Store, batch: &RecordBatch, del: &DelBitmap) -> Result<RecordBatch> {
@@ -188,16 +209,12 @@ pub async fn compact_source_groups(
     let all = catalog.source_groups(source_id).await?;
     let mut selected = Vec::with_capacity(seqs.len());
     for &seq in seqs {
-        let sg = all
-            .iter()
-            .find(|g| g.seq == seq)
-            .ok_or_else(|| Error::NotFound(format!("source {source_id} seq {seq}")))?;
-        selected.push(sg.clone());
+        let sg = all.iter().find(|g| g.seq == seq);
+        selected.push(sg.ok_or_else(|| Error::NotFound(format!("source {source_id} seq {seq}")))?.clone());
     }
     if selected.is_empty() {
         return Err(Error::Invalid("compact_source_groups requires at least one group".into()));
     }
-
     let mut base_batches = Vec::with_capacity(selected.len());
     for sg in &selected {
         for b in read_group(store, sg.group).await? {
@@ -207,16 +224,13 @@ pub async fn compact_source_groups(
             }
         }
     }
-    let schema = base_batches
-        .first()
-        .ok_or_else(|| Error::Invalid("cannot compact into empty group".into()))?
-        .schema();
-    let merged_base = lance::deps::datafusion::arrow::compute::concat_batches(&schema, &base_batches)
+    let first =
+        base_batches.first().ok_or_else(|| Error::Invalid("cannot compact into empty group".into()))?;
+    let merged_base = lance::deps::datafusion::arrow::compute::concat_batches(&first.schema(), &base_batches)
         .map_err(Error::from)?;
     let (new_group, base_stats) = write_group(store, &merged_base).await?;
     let sg_key = supergroup_hash(&[new_group]);
     write_supergroup_stats(store, sg_key, new_group, &[base_stats]).await?;
-
     for &edge in live_edges {
         let mut edge_batches = Vec::with_capacity(selected.len());
         for sg in &selected {
@@ -228,24 +242,18 @@ pub async fn compact_source_groups(
             }
         }
         if let Some(first) = edge_batches.first() {
-            let es = first.schema();
-            let merged_edge = lance::deps::datafusion::arrow::compute::concat_batches(&es, &edge_batches)
-                .map_err(Error::from)?;
-            write_edge(store, edge, new_group, &merged_edge).await?;
-            let edge_stats = compute_group_stats(new_group, &merged_edge, 0);
-            write_supergroup_stats(store, sg_key, edge, &[edge_stats]).await?;
+            let merged =
+                lance::deps::datafusion::arrow::compute::concat_batches(&first.schema(), &edge_batches)
+                    .map_err(Error::from)?;
+            write_edge(store, edge, new_group, &merged).await?;
+            let stats = compute_group_stats(new_group, &merged, 0);
+            write_supergroup_stats(store, sg_key, edge, &[stats]).await?;
         }
     }
-
-    let old_seqs: Vec<(u64, u64)> = selected.iter().map(|s| (s.seq, s.del_seq)).collect();
+    let old_seqs = selected.iter().map(|s| (s.seq, s.del_seq)).collect();
     let new_seq = all.last().map_or(1, |g| g.seq + 1);
-    catalog
-        .commit(
-            store,
-            vec![CommitOp::CompactSource { source_id: source_id.to_owned(), old_seqs, new_seq, new_group }],
-            now_ms,
-        )
-        .await?;
+    let op = CommitOp::CompactSource { source_id: source_id.to_owned(), old_seqs, new_seq, new_group };
+    catalog.commit(store, vec![op], now_ms).await?;
     Ok(new_group)
 }
 
@@ -285,15 +293,12 @@ pub async fn repack_sparse_epack(
         updated_pairs.insert((sg, edge));
     }
     let new_epack_ref = builder.finish(store, new_round_id).await?;
-    let ops = updated_pairs
-        .into_iter()
-        .map(|(supergroup, edge)| CommitOp::SetSupergroupEpack {
-            supergroup,
-            edge,
-            epack_ref: new_epack_ref.clone(),
-        })
-        .collect();
-    catalog.commit(store, ops, now_ms).await?;
+    let mk = |(supergroup, edge)| CommitOp::SetSupergroupEpack {
+        supergroup,
+        edge,
+        epack_ref: new_epack_ref.clone(),
+    };
+    catalog.commit(store, updated_pairs.into_iter().map(mk).collect(), now_ms).await?;
     Ok(new_epack_ref)
 }
 
@@ -323,21 +328,13 @@ pub async fn repack_sparse_blob_pack(
     }
     let pack_path = blob_pack_path(new_pack_id);
     put_with_tail_json(store, &pack_path, pack_buf, &tail_index).await?;
-
     let idx_ref = format!("index/blob_index/p{new_pack_id}.lsm");
-    let run = LsmRun::build(0, index_entries);
-    write_lsm_run(store, &idx_ref, &run).await?;
-
-    catalog
-        .commit(
-            store,
-            vec![
-                CommitOp::SetPackRedirect { old_pack_id, new_pack_id },
-                CommitOp::RegisterKeyMapRun { map_id: "blob_index".into(), level: 0, run_ref: idx_ref },
-            ],
-            now_ms,
-        )
-        .await?;
+    write_lsm_run(store, &idx_ref, &LsmRun::build(0, index_entries)).await?;
+    let ops = vec![
+        CommitOp::SetPackRedirect { old_pack_id, new_pack_id },
+        CommitOp::RegisterKeyMapRun { map_id: "blob_index".into(), level: 0, run_ref: idx_ref },
+    ];
+    catalog.commit(store, ops, now_ms).await?;
     Ok(pack_path)
 }
 

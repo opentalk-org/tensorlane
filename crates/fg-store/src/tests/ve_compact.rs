@@ -117,3 +117,28 @@ async fn find_sparse_packs_and_repack_sparse_epack() {
     assert_eq!(got[0].num_rows(), 2);
     assert!(cat.all_live_containers().await.unwrap().contains(&new_ref));
 }
+
+#[tokio::test]
+async fn truncate_commits_before_deletes_only_older_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
+    let cat = VeCatalog::open_memory().await.unwrap();
+    assert_eq!(truncate_commits_before(&store, 5).await.unwrap(), 0);
+
+    for seq in 1u64..=4 {
+        let g = Key::derive(Domain::Group, &[&seq.to_le_bytes()]);
+        cat.commit(&store, vec![CommitOp::AppendSource { source_id: "s".into(), seq, group: g }], 100)
+            .await
+            .unwrap();
+    }
+    assert_eq!(truncate_commits_before(&store, 3).await.unwrap(), 2);
+    for seq in 1..=2 {
+        let p = object_store::path::Path::from(fg_model::edge::commit_path(seq));
+        assert!(store.head(&p).await.unwrap().is_none(), "seq {seq} should be deleted");
+    }
+    for seq in 3..=4 {
+        let p = object_store::path::Path::from(fg_model::edge::commit_path(seq));
+        assert!(store.head(&p).await.unwrap().is_some(), "seq {seq} should remain");
+    }
+    assert_eq!(truncate_commits_before(&store, 3).await.unwrap(), 0);
+}

@@ -9,3 +9,5 @@ CREATE TABLE IF NOT EXISTS ve_sources (source_id TEXT NOT NULL, seq INTEGER NOT 
 CREATE TABLE IF NOT EXISTS ve_runs (run_id TEXT PRIMARY KEY, project TEXT NOT NULL, snapshot_inline BLOB, snapshot_path TEXT, pinned INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS ve_external_pins (owner_project TEXT NOT NULL, container_ref TEXT NOT NULL, held_by_project TEXT NOT NULL, PRIMARY KEY (owner_project, container_ref, held_by_project));
 CREATE TABLE IF NOT EXISTS ve_tombstones (container_ref TEXT PRIMARY KEY, tombstoned_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS ve_leases (lease_id TEXT PRIMARY KEY, started_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS ve_store_lock (id INTEGER PRIMARY KEY, holder TEXT NOT NULL, epoch INTEGER NOT NULL, expires_ms INTEGER NOT NULL);

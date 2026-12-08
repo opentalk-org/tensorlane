@@ -347,3 +347,25 @@ async fn live_containers_parses_inline_and_spilled_runs_and_guards_redirect_and_
     assert!(!cat.is_tombstoned(&dead_pack).await.unwrap());
     assert!(cat.ensure_containers_live(&[dead_pack]).await.is_ok());
 }
+
+#[tokio::test]
+async fn leases_and_store_lock_lifecycle() {
+    let cat = VeCatalog::open_memory().await.unwrap();
+    assert_eq!(cat.min_active_lease_start_ms(1000).await.unwrap(), None);
+
+    cat.register_lease("l1", 100, 500).await.unwrap(); // expired at 1000
+    cat.register_lease("l2", 300, 1500).await.unwrap();
+    cat.register_lease("l3", 200, 1200).await.unwrap();
+    assert_eq!(cat.min_active_lease_start_ms(1000).await.unwrap(), Some(200));
+    assert_eq!(cat.min_active_lease_start_ms(1200).await.unwrap(), Some(300));
+    cat.release_lease("l2").await.unwrap();
+    assert_eq!(cat.min_active_lease_start_ms(1200).await.unwrap(), None);
+
+    assert!(cat.acquire_store_lock("coord-a", 1, 1000, 500).await.unwrap());
+    assert!(!cat.acquire_store_lock("coord-b", 1, 1200, 500).await.unwrap());
+    assert!(cat.acquire_store_lock("coord-a", 1, 1300, 500).await.unwrap()); // renews to 1800
+    assert!(!cat.acquire_store_lock("coord-b", 1, 1600, 500).await.unwrap());
+    assert!(cat.acquire_store_lock("coord-b", 1, 1800, 500).await.unwrap()); // expired -> acquired
+    assert!(cat.acquire_store_lock("coord-c", 2, 1900, 500).await.unwrap()); // higher epoch fences
+    assert!(!cat.acquire_store_lock("coord-c", 1, 1950, 500).await.unwrap()); // stale epoch rejected
+}
