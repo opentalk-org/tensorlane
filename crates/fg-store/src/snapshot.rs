@@ -97,6 +97,7 @@ async fn upload_snapshot(cat: &Catalog, store: &Store, seq: u64, covered: u64, c
     if !old.is_empty() {
         store.delete(old).await?;
     }
+    let _ = crate::ve_compact::truncate_commits_before(store, covered).await;
     let n = i64::try_from(covered).map_err(|_| Error::Invalid(format!("counter pruned: {covered}")))?;
     on!(cat, p => query(RAISE).bind("pruned").bind(n).execute(p).await.map(|_| ()).ctx("catalog"))
 }

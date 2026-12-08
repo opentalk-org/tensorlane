@@ -1,5 +1,5 @@
 use super::*;
-use arrow_array::Int64Array;
+use arrow_array::{Int64Array, cast::AsArray};
 use futures::TryStreamExt;
 use parquet::arrow::ArrowWriter;
 
@@ -95,6 +95,13 @@ async fn stream_shard_streams_projected_and_filtered_rows() {
     assert_eq!(probed.len(), 1);
     let (meta, rows, _) = probed.into_iter().next().unwrap();
     assert_eq!(rows, 4);
+    assert!(!meta.footer_hash.is_empty() && !meta.group_hash.is_empty());
+    let fk: Key = meta.footer_hash.parse().unwrap();
+    assert_eq!(
+        meta.group_hash,
+        fg_logic::value_edge::parquet_group_hash(&meta.uri, &meta.etag, meta.size, meta.mtime, 0, fk)
+            .to_string()
+    );
 
     let stream =
         stream_shard(meta, FileId(7), vec!["_id".into(), "val".into()], Some(vec![1, 3])).await.unwrap();
@@ -127,6 +134,13 @@ async fn object_store_chunk_reader_enforces_if_match_etag() {
     assert_eq!(rows, 3);
     assert_eq!(size, buf.len() as u64);
     assert_eq!(meta.uri, "s3://test-bucket/data/part-0.parquet");
+    assert!(!meta.footer_hash.is_empty() && !meta.group_hash.is_empty());
+    let fk: Key = meta.footer_hash.parse().unwrap();
+    assert_eq!(
+        meta.group_hash,
+        fg_logic::value_edge::parquet_group_hash(&meta.uri, &meta.etag, meta.size, meta.mtime, 0, fk)
+            .to_string()
+    );
 
     // Mutate object -> stale ETag must fail If-Match!
     store.put(&path, object_store::PutPayload::from(Bytes::from(buf))).await.unwrap();

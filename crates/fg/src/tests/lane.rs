@@ -463,3 +463,56 @@ fn store_gc_defaults_to_ve_gc_unless_cluster_or_cache() {
     );
     assert_eq!(gc_sub(&["store", "gc", "--cache"]), (false, None, false, None, None));
 }
+
+#[tokio::test]
+async fn live_scoped_sql_uses_ve_engine_with_fast_count_and_fallback() {
+    use arrow_array::Array;
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("ve_store");
+    std::fs::write(tmp.path().join("vars.tvar"), "clips = from_store(\"cases\")\n").unwrap();
+    std::fs::write(tmp.path().join("pipe.tlane"), "let clips $= { _id: str, text: str, score: float }\n")
+        .unwrap();
+    let trun = tmp.path().join("pipe.trun");
+    std::fs::write(&trun, "import ./pipe.tlane\nvars ./vars.tvar\n").unwrap();
+
+    let (_, low) = lane::lower_file_with_vars(&trun, false, &[]).unwrap();
+    let ve = VeEngine::open(store_dir.to_str().unwrap()).await.unwrap();
+    assert!(try_ve_tables(&ve, &low).await.is_none(), "empty VE store must fall back");
+
+    let batch = lane::json_to_batch(
+        r#"[{"_id":"r1","text":"hi","score":2.0},{"_id":"r2","text":"great","score":4.8}]"#,
+    )
+    .unwrap();
+    let tv = TvarBindings {
+        tables: [("cases".into(), TableSeed::Store("cases".into()))].into(),
+        ..Default::default()
+    };
+    ve.append_from_tvar(&tv, "cases", &batch, 100).await.unwrap();
+
+    let vt = try_ve_tables(&ve, &low).await.expect("live VE tables should resolve");
+    assert_eq!(vt["clips"].fast_count(), Some(2), "supergroup stats must enable fast_count");
+
+    let cnt_bs = query_ve_sql(&ve.store, &vt, "SELECT COUNT(*) FROM clips").await.unwrap();
+    let cnt_arr = cnt_bs[0].column(0).as_any().downcast_ref::<arrow_array::Int64Array>().unwrap();
+    assert_eq!(cnt_arr.value(0), 2);
+
+    let filt = query_ve_sql(&ve.store, &vt, "SELECT text FROM clips WHERE score > 4.0").await.unwrap();
+    let txt = filt[0].column(0).as_any().downcast_ref::<arrow_array::StringArray>().unwrap();
+    assert_eq!(txt.len(), 1);
+    assert_eq!(txt.value(0), "great");
+
+    // Unregistered table errors cleanly so cmd_scoped_sql falls back to Rpc::Sql.
+    assert!(query_ve_sql(&ve.store, &vt, "SELECT * FROM missing_tbl").await.is_err());
+
+    // End-to-end cmd_scoped_sql succeeds directly on the live VE store (no Lance/SQLite catalog needed).
+    let m = parse(&[
+        "sql",
+        trun.to_str().unwrap(),
+        "SELECT COUNT(*) FROM clips",
+        "--store",
+        store_dir.to_str().unwrap(),
+    ])
+    .unwrap();
+    let (_, sub) = m.subcommand().unwrap();
+    assert_eq!(cmd_scoped_sql(sub).await.unwrap(), 0);
+}

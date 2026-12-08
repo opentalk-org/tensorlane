@@ -4,7 +4,7 @@ use crate::{Ctx, objstore::store_error, overlay::ADDR};
 use arrow_array::{ArrayRef, RecordBatch, StringArray, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
-use fg_model::ids::{FileId, Pos, RowAddr, pos_type};
+use fg_model::ids::{Domain, FileId, Key, Pos, RowAddr, pos_type};
 use fg_model::{Error, Result, record::File};
 use futures::stream::{self, BoxStream, StreamExt};
 use futures::{TryStreamExt, future::try_join_all};
@@ -14,7 +14,7 @@ use object_store::{Error as ObjErr, GetOptions, ObjectStore, ObjectStoreExt, pat
 use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
 use parquet::errors::{ParquetError as PqErr, Result as PqRes};
 use parquet::file::reader::{ChunkReader, Length};
-use reqwest::{StatusCode, header};
+use reqwest::header;
 use serde_json::{Value, from_str};
 use std::path::{Path, PathBuf};
 use std::{io::Cursor, sync::Arc, time::UNIX_EPOCH};
@@ -26,6 +26,14 @@ pub struct ExtMeta {
     pub uri: String,
     pub etag: String,
     pub schema_json: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub mtime: i64,
+    #[serde(default)]
+    pub footer_hash: String,
+    #[serde(default)]
+    pub group_hash: String,
 }
 pub fn encode_ext(meta: &ExtMeta) -> String {
     serde_json::json!({ "ext_parquet": meta }).to_string()
@@ -40,10 +48,8 @@ pub fn is_external(file: &File) -> bool {
 pub fn table_schema(meta: &ExtMeta) -> Result<SchemaRef> {
     let raw: Schema =
         from_str(&meta.schema_json).map_err(|e| Error::Corrupt(format!("external parquet schema: {e}")))?;
-    let synth = [("_id", DataType::Utf8), ("_pos", pos_type())]
-        .into_iter()
-        .filter(|(n, _)| raw.index_of(n).is_err())
-        .map(|(n, t)| Field::new(n, t, false));
+    let synth = [("_id", DataType::Utf8), ("_pos", pos_type())].into_iter();
+    let synth = synth.filter(|(n, _)| raw.index_of(n).is_err()).map(|(n, t)| Field::new(n, t, false));
     Ok(Arc::new(Schema::new(synth.chain(raw.fields().iter().map(|x| (**x).clone())).collect::<Vec<_>>())))
 }
 fn inv(e: impl std::fmt::Display) -> Error {
@@ -56,13 +62,16 @@ async fn open_reader<T: ChunkReader + 'static>(r: T, uri: &str) -> Result<PqBuil
     let b = tokio::task::spawn_blocking(move || PqBuilder::try_new(r)).await.ctx("parquet task")?;
     b.map_err(|e| inv(format!("parquet footer {uri}: {e}")))
 }
-fn finish_meta<T: ChunkReader>(b: &PqBuilder<T>, uri: String, etag: String, size: u64) -> Result<ShardMeta> {
+fn finish_meta<T: ChunkReader>(b: &PqBuilder<T>, uri: String, m: (String, u64, i64)) -> Result<ShardMeta> {
     let rows = b.metadata().file_metadata().num_rows().max(0) as u64;
     let schema_json = serde_json::to_string(b.schema().as_ref()).ctx("encode schema")?;
-    Ok((ExtMeta { uri, etag, schema_json }, rows, size))
+    let fk = Key::derive(Domain::Group, &[schema_json.as_bytes(), &rows.to_le_bytes()]);
+    let group_hash = fg_logic::value_edge::parquet_group_hash(&uri, &m.0, m.1, m.2, 0, fk).to_string();
+    let (etag, size, mtime, footer_hash) = (m.0, m.1, m.2, fk.to_string());
+    Ok((ExtMeta { uri, etag, schema_json, size, mtime, footer_hash, group_hash }, rows, size))
 }
-async fn probe_remote(src: RemoteSrc, uri: String, tag: (String, Option<String>, u64)) -> Result<ShardMeta> {
-    finish_meta(&open_reader(RemoteReader { src, len: tag.2, etag: tag.1 }, &uri).await?, uri, tag.0, tag.2)
+async fn probe_remote(s: RemoteSrc, uri: String, t: (String, Option<String>, u64, i64)) -> Result<ShardMeta> {
+    finish_meta(&open_reader(RemoteReader { src: s, len: t.2, etag: t.1 }, &uri).await?, uri, (t.0, t.2, t.3))
 }
 #[derive(Clone)]
 enum RemoteSrc {
@@ -93,16 +102,12 @@ impl ChunkReader for RemoteReader {
         let em = |s| PqErr::General(format!("external parquet mutated {s}"));
         let fut = async move {
             match src {
-                RemoteSrc::Http { url, token, client } => {
-                    let req = client.get(&url).header("Range", format!("bytes={start}-{}", end_ex - 1));
-                    let req =
-                        etag.into_iter().fold(req, |r, t| r.header(header::IF_MATCH, format!("\"{t}\"")));
-                    let r =
-                        token.into_iter().fold(req, |r, t| r.bearer_auth(t)).send().await.map_err(pq_ext)?;
+                RemoteSrc::Http { url, token: tok, client: c } => {
+                    let q = c.get(&url).header("Range", format!("bytes={start}-{}", end_ex - 1));
+                    let q = etag.into_iter().fold(q, |r, t| r.header(header::IF_MATCH, format!("\"{t}\"")));
+                    let r = tok.into_iter().fold(q, |r, t| r.bearer_auth(t)).send().await.map_err(pq_ext)?;
                     match r.status() {
-                        StatusCode::PRECONDITION_FAILED => {
-                            Err(em(format!("(HTTP 412 If-Match failed) for {url}")))
-                        }
+                        s if s.as_u16() == 412 => Err(em(format!("(HTTP 412 If-Match failed) for {url}"))),
                         s if !s.is_success() => Err(PqErr::General(format!("HTTP {s} reading {url}"))),
                         _ => r.bytes().await.map_err(pq_ext),
                     }
@@ -133,7 +138,8 @@ async fn probe_s3_obj(s: Arc<dyn ObjectStore>, bkt: &str, m: object_store::Objec
     let tag = m.e_tag.as_deref().filter(|x| !x.is_empty()).map(str::to_owned);
     let etag = tag.as_deref().map_or_else(|| format!("size:{}", m.size), |x| x.trim_matches('"').into());
     let uri = format!("s3://{bkt}/{}", m.location.as_ref());
-    probe_remote(RemoteSrc::S3 { store: s, path: m.location }, uri, (etag, tag, m.size)).await
+    let mt = m.last_modified.timestamp_nanos_opt().unwrap_or(0);
+    probe_remote(RemoteSrc::S3 { store: s, path: m.location }, uri, (etag, tag, m.size, mt)).await
 }
 async fn probe_s3(spec: &str) -> Result<Vec<ShardMeta>> {
     let (store, bucket, key) = connect_s3(spec)?;
@@ -169,9 +175,8 @@ async fn http_head(c: &reqwest::Client, url: &str, tok: Option<&str>) -> Result<
         return Err(Error::NotFound(format!("HEAD {url}: HTTP {}", r.status())));
     }
     let h = |k| r.headers().get(k).and_then(|v| v.to_str().ok());
-    let sz = h(header::CONTENT_LENGTH)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| inv(format!("HEAD {url}: missing Content-Length")))?;
+    let sz = h(header::CONTENT_LENGTH).and_then(|s| s.parse().ok());
+    let sz = sz.ok_or_else(|| inv(format!("HEAD {url}: missing Content-Length")))?;
     Ok((h(header::ETAG).map_or_else(|| format!("size:{sz}"), |s| s.trim_matches('"').into()), sz))
 }
 fn parse_hf_parts(rest: &str) -> Option<(&'static str, &'static str, &str, &str, &str, &str)> {
@@ -230,7 +235,7 @@ pub async fn probe_source(spec: &str) -> Result<Vec<ShardMeta>> {
         let mt = m.modified().ok().map_or(0, |t| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
         let b = PqBuilder::try_new(std::fs::File::open(&p).map_err(inv)?).map_err(inv)?;
         let uri = std::fs::canonicalize(&p).unwrap_or(p).display().to_string();
-        out.push(finish_meta(&b, uri, format!("{}:{mt}", m.len()), m.len())?);
+        out.push(finish_meta(&b, uri, (format!("{}:{mt}", m.len()), m.len(), mt as i64))?);
     }
     Ok(out)
 }
@@ -238,7 +243,7 @@ async fn probe_http_file(url: String, known: Option<(String, u64)>) -> Result<Sh
     let (c, tok) = (reqwest::Client::new(), hf_token_for(&url));
     let (etag, size) = if let Some(p) = known { p } else { http_head(&c, &url, tok.as_deref()).await? };
     let tag = (!etag.is_empty() && !etag.starts_with("size:")).then(|| etag.clone());
-    probe_remote(RemoteSrc::Http { url: url.clone(), token: tok, client: c }, url, (etag, tag, size)).await
+    probe_remote(RemoteSrc::Http { url: url.clone(), token: tok, client: c }, url, (etag, tag, size, 0)).await
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HfTreeQuery {
@@ -281,9 +286,8 @@ pub(crate) fn glob_match(pattern: &str, path: &str) -> bool {
 }
 async fn probe_hf(rest: &str) -> Result<Vec<ShardMeta>> {
     let q = parse_hf_tree_query(rest)?;
-    let req = reqwest::Client::new().get(&q.api_url);
-    let r =
-        hf_token_for(&q.api_url).into_iter().fold(req, |r, t| r.bearer_auth(t)).send().await.ctx("HF API")?;
+    let (u, c) = (&q.api_url, reqwest::Client::new());
+    let r = hf_token_for(u).into_iter().fold(c.get(u), |r, t| r.bearer_auth(t)).send().await.ctx("HF API")?;
     if !r.status().is_success() {
         return Err(Error::NotFound(format!("HF API {}: HTTP {}", q.api_url, r.status())));
     }
@@ -349,20 +353,16 @@ fn spawn_shard<T: ChunkReader + 'static>(
                 let (n, cur) = (b.num_rows(), off);
                 off += n as u32;
                 let mut cols = Vec::with_capacity(proj.len() + 1);
+                let id = |i| format!("ext_{}_{}", fid.0, cur + i as u32);
+                let pos = |i| Pos(vec![fid.0 as i64, (cur as usize + i) as i64]);
                 for name in &proj {
                     let col: ArrayRef = match (b.column_by_name(name), name.as_str()) {
                         (Some(c), _) => c.clone(),
                         (None, "_id") => match uid.and_then(|u| b.column_by_name(u)) {
                             Some(c) => cast(c, &DataType::Utf8)?,
-                            None => Arc::new(StringArray::from_iter_values(
-                                (0..n).map(|i| format!("ext_{}_{}", fid.0, cur as usize + i)),
-                            )),
+                            None => Arc::new(StringArray::from_iter_values((0..n).map(id))),
                         },
-                        (None, "_pos") => {
-                            let p: Vec<_> =
-                                (0..n).map(|i| Pos(vec![fid.0 as i64, (cur as usize + i) as i64])).collect();
-                            Arc::new(Pos::to_arrow(&p))
-                        }
+                        (None, "_pos") => Arc::new(Pos::to_arrow(&(0..n).map(pos).collect::<Vec<_>>())),
                         _ => continue,
                     };
                     cols.push((name.clone(), col));
@@ -371,8 +371,7 @@ fn spawn_shard<T: ChunkReader + 'static>(
                 cols.push((ADDR.into(), Arc::new(UInt64Array::from(addrs))));
                 let full = RecordBatch::try_from_iter(cols)?;
                 let out = if let Some(w) = filter.as_deref() {
-                    let idx: Vec<_> =
-                        (0..n as u32).filter(|&i| w.binary_search(&(cur + i)).is_ok()).collect();
+                    let idx: Vec<_> = (0..n as u32).filter(|i| w.binary_search(&(cur + i)).is_ok()).collect();
                     (!idx.is_empty())
                         .then(|| take_record_batch(&full, &UInt32Array::from(idx)))
                         .transpose()?
@@ -391,8 +390,6 @@ fn spawn_shard<T: ChunkReader + 'static>(
     });
     Ok(stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|x| (x, rx)) }).boxed())
 }
-#[cfg(test)]
-use arrow_array::cast::AsArray;
 #[cfg(test)]
 #[path = "tests/ext_parquet.rs"]
 mod tests;

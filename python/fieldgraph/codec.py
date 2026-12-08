@@ -217,8 +217,9 @@ def _field(name: str, values: list, path: str, hint: pa.DataType | None = None) 
         keys, mapped = _field("key", _flat(present), f"{path}.key"), hint is not None and pt.is_map(hint)
         if not mapped and (pt.is_string(keys.type) or pt.is_string_view(keys.type) or pt.is_null(keys.type)):
             sub = {f.name: f.type for f in hint} if hint is not None and pt.is_struct(hint) else {}
-            ks = dict.fromkeys(_flat(present))
-            fs = [_field(k, [v.get(k) for v in present], f"{path}.{k}", sub.get(k)) for k in ks]
+            fs = []
+            for k in dict.fromkeys(_flat(present)):
+                fs.append(_field(k, [v.get(k) for v in present], f"{path}.{k}", sub.get(k)))
             return pa.field(name, pa.struct(fs))
         vals = _flat(map(methodcaller("values"), present))
         items = _field("value", vals, f"{path}[]", hint.item_type if mapped else None)
@@ -261,12 +262,11 @@ def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
     if pt.is_struct(t):
         if not len(t):
             return pa.array([None if v is None else {} for v in values], t)
-        if _template(t):
-            gs = [itemgetter(int(f.name)) for f in t]
-        else:
-            m = isinstance(next(iter(present), None), Mapping)
-            gs = [methodcaller("get", f.name) if m else attrgetter(f.name) for f in t]
-        kids = [_build([None if v is None else g(v) for v in values], f, blobs) for g, f in zip(gs, t)]
+        tmpl, m = _template(t), isinstance(next(iter(present), None), Mapping)
+        kids = []
+        for f in t:
+            g = itemgetter(int(f.name)) if tmpl else methodcaller("get", f.name) if m else attrgetter(f.name)
+            kids.append(_build([None if v is None else g(v) for v in values], f, blobs))
         return pa.StructArray.from_arrays(kids, fields=list(t), mask=mask)
     if pt.is_map(t):
         keys, at = _build(_flat(present), t.key_field, blobs), _offsets([len(v or ()) for v in values])
