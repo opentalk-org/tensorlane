@@ -238,7 +238,7 @@ class Yields:
         every(self.stop, self.flush)
 
     def put_gen(self, gen):
-        if self.resume is not None:
+        if self._watched or self.resume is not None:
             while True:
                 try:
                     self(next(gen))
@@ -262,7 +262,7 @@ class Yields:
                 self.flush()
                 items, rows, n, cur_bytes, same_row = self.items, self.rows, 0, 0, True
             if not n:
-                self.since, self.kind = time.monotonic(), t
+                self.since, self.kind, cur_bytes, same_row = time.monotonic(), t, 0, True
             items.append(v)
             if not same_row:
                 rows.append(row)
@@ -330,7 +330,9 @@ class Yields:
             declared = {n: c.declared(h, n) for n, h in hints.items()}
             meta = {"Yield": {"row": self.rows[0] if self.rows else self.row, "read": self.inbox.read()}}
             self.inbox.reply(meta, columns, tag, declared)
-            self.items, self.rows, self.bytes = [], [], 0
+            self.items.clear()
+            self.rows.clear()
+            self.bytes = 0
 
 
 def checkpoint(inbox: Inbox, row: int, state, call_key: str) -> None:

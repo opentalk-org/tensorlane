@@ -2,7 +2,7 @@
 
 pub(crate) use crate::bucket::{Event, Host, Out, Sink, Spec, Stream};
 pub(crate) use crate::records::ipc;
-use arrow_array::builder::{FixedSizeBinaryBuilder, StringBuilder};
+use arrow_array::builder::StringBuilder;
 use arrow_array::{
     Array, ArrayRef, LargeBinaryArray, ListArray, RecordBatch, RecordBatchOptions, StructArray, UInt32Array,
     UInt64Array, cast::AsArray,
@@ -191,20 +191,13 @@ impl Chain {
     pub fn place(&mut self, body: RecordBatch, at: Option<(&str, u32)>, key: &str) -> Result<RecordBatch> {
         let n = body.num_rows();
         let keyed = body.column_by_name(key).map(|k| cast(k, &DataType::Utf8)).transpose()?;
-        let (mut stamps, mut pos) = (FixedSizeBinaryBuilder::with_capacity(n, 16), Vec::with_capacity(n));
         let prefix: Vec<i64> = match self.bucket {
             Some(b) => [self.latest.as_ref().map_or(&[NEG_INF][..], |p| &p.0), &[b as i64]].concat(),
             None => vec![self.block, self.k as i64],
         };
-        let running = self.digest.running();
-        for _ in 0..n {
-            let mut p = Vec::with_capacity(prefix.len() + 1);
-            p.extend_from_slice(&prefix);
-            p.push(self.i as i64);
-            pos.push(Pos(p));
-            stamps.append_value(fg_logic::keys::yield_stamp(&self.prev_key, &running, self.i).0)?;
-            self.i += 1;
-        }
+        let (start_i, running, prev) = (self.i, self.digest.running(), self.prev_key);
+        self.i += n as u64;
+        let (pos_arr, stamps_arr) = crate::records::yield_cols(n, &prefix, start_i, (prev, running))?;
         let own = |f: &Arc<Field>| {
             !(["_id", "_pos", "_cursor", "_rowaddr"].contains(&f.name().as_str())
                 || (f.name().starts_with("__fg") && f.name() != "__fg_type"))
@@ -216,14 +209,22 @@ impl Chain {
             fields.push(Arc::new(Field::new(name, col.data_type().clone(), false)));
             cols.push(col);
         };
-        let id = |p: &Pos| p.0.iter().map(i64::to_string).collect::<Vec<_>>().join(".");
-        let given = |j: usize| keyed.as_ref().map(|k| k.as_string::<i32>()).filter(|k| k.is_valid(j));
-        let ids = pos.iter().enumerate().map(|(j, p)| {
-            Some(given(j).map_or_else(|| format!("{}/{}", self.call_key, id(p)), |k| k.value(j).into()))
-        });
-        add("_id", Arc::new(arrow_array::StringArray::from_iter(ids)));
-        add("_pos", Arc::new(Pos::to_arrow(&pos)));
-        add("__fg_h", Arc::new(stamps.finish()));
+        let id_arr: ArrayRef = match keyed.as_ref() {
+            Some(k) if k.null_count() == 0 => k.clone(),
+            _ => {
+                let pfx = prefix.iter().map(i64::to_string).collect::<Vec<_>>().join(".");
+                let ks = keyed.as_ref().map(|k| k.as_string::<i32>());
+                Arc::new(arrow_array::StringArray::from_iter((0..n).map(|j| {
+                    Some(match ks.filter(|k| k.is_valid(j)) {
+                        Some(k) => k.value(j).to_owned(),
+                        None => format!("{}/{pfx}.{}", self.call_key, start_i + j as u64),
+                    })
+                })))
+            }
+        };
+        add("_id", id_arr);
+        add("_pos", pos_arr);
+        add("__fg_h", stamps_arr);
         if let Some((table, pass)) = at {
             let Some(DataType::Struct(f)) = row_column("_cursor") else { unreachable!("a struct column") };
             let mut tables = StringBuilder::new();

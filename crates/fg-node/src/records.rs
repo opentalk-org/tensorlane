@@ -339,3 +339,38 @@ pub(crate) fn sorted((mut run, mut refs, whole): Flushed) -> Result<Flushed> {
     refs.sort_by_key(|r| r.0);
     Ok((run, refs, whole))
 }
+
+pub(crate) fn yield_cols(
+    n: usize,
+    prefix: &[i64],
+    start_i: u64,
+    (prev, running): (Key, [u8; 16]),
+) -> Result<(ArrayRef, ArrayRef)> {
+    use lance::deps::datafusion::arrow::buffer::{Buffer, OffsetBuffer};
+    use rayon::prelude::*;
+    let mut raw = vec![0u8; n * 16];
+    if n >= 4096 {
+        raw.par_chunks_mut(16).enumerate().for_each(|(j, dst)| {
+            dst.copy_from_slice(&fg_logic::keys::yield_stamp(&prev, &running, start_i + j as u64).0);
+        });
+    } else {
+        for (j, dst) in raw.chunks_exact_mut(16).enumerate() {
+            dst.copy_from_slice(&fg_logic::keys::yield_stamp(&prev, &running, start_i + j as u64).0);
+        }
+    }
+    let stamps: ArrayRef =
+        Arc::new(arrow_array::FixedSizeBinaryArray::try_new(16, Buffer::from_vec(raw), None)?);
+    let (w, mut flat) = (prefix.len() + 1, Vec::with_capacity(n * (prefix.len() + 1)));
+    for j in 0..n {
+        flat.extend_from_slice(prefix);
+        flat.push((start_i + j as u64) as i64);
+    }
+    let offsets = OffsetBuffer::new((0..=n).map(|j| (j * w) as i32).collect::<Vec<i32>>().into());
+    let pos: ArrayRef = Arc::new(arrow_array::ListArray::new(
+        Arc::new(arrow_schema::Field::new("item", arrow_schema::DataType::Int64, false)),
+        offsets,
+        Arc::new(arrow_array::Int64Array::from(flat)),
+        None,
+    ));
+    Ok((pos, stamps))
+}

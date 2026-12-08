@@ -31,6 +31,7 @@ pub(crate) struct Sink {
     pub(crate) held: Duration,
     pub(crate) own_lance: BTreeMap<TableId, (u64, Vec<fg_model::record::File>)>,
     voided_own: Vec<(FileId, Vec<u32>)>,
+    pub(crate) follow: bool,
 }
 
 const LOG_WAIT: Duration = Duration::from_secs(1);
@@ -62,6 +63,7 @@ impl Sink {
             held,
             own_lance: BTreeMap::new(),
             voided_own: vec![],
+            follow: false,
         }
     }
 

@@ -9,6 +9,7 @@ use fg_model::ids::{Domain, Key, Pos};
 use fg_model::wire::{Input, Mark, Msg};
 use fg_model::{Error, Result};
 use futures::stream::{BoxStream, StreamExt};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -356,9 +357,23 @@ pub(crate) fn row_stamps(batch: &RecordBatch) -> Result<ArrayRef> {
         .iter()
         .map(|(_, i)| fg_logic::keys::value_keys(batch.column(*i).as_ref()))
         .collect::<Result<Vec<_>>>()?;
-    let (stamps, mut out, mut parts) =
-        (raw.as_fixed_size_binary(), FixedSizeBinaryBuilder::with_capacity(batch.num_rows(), 16), vec![]);
-    for r in 0..batch.num_rows() {
+    let (stamps, n) = (raw.as_fixed_size_binary(), batch.num_rows());
+    if n >= 4096 {
+        let mut buf = vec![0u8; n * 16];
+        buf.par_chunks_mut(16).enumerate().for_each(|(r, dst)| {
+            let mut parts: Vec<&[u8]> = Vec::with_capacity(keys.len() + 1);
+            parts.push(stamps.value(r));
+            parts.extend(keys.iter().map(|k| k[r].0.as_slice()));
+            dst.copy_from_slice(&Key::derive(Domain::Stamp, &parts).0);
+        });
+        return Ok(Arc::new(arrow_array::FixedSizeBinaryArray::try_new(
+            16,
+            lance::deps::datafusion::arrow::buffer::Buffer::from_vec(buf),
+            None,
+        )?));
+    }
+    let (mut out, mut parts) = (FixedSizeBinaryBuilder::with_capacity(n, 16), vec![]);
+    for r in 0..n {
         parts.clear();
         parts.push(stamps.value(r));
         parts.extend(keys.iter().map(|k| k[r].0.as_slice()));

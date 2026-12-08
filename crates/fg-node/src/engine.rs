@@ -246,7 +246,7 @@ impl Node {
             (0..drivers.len()).filter_map(ext).filter_map(makers).collect()
         };
         let mut sink = Sink::new(self.store.clone(), p, rows, self.interval);
-        (sink.puts, sink.internal.1) = (self.puts.clone(), relayed);
+        (sink.puts, sink.internal.1, sink.follow) = (self.puts.clone(), relayed, lease.options.follow);
         for &(t, lance) in &lease.lance {
             let fs: Vec<_> = active(t).cloned().collect();
             if !fs.is_empty() {
@@ -312,7 +312,8 @@ async fn stages(
                     drivers[i].wake(sink).await?;
                     crate::feed::route(drivers, &reads, sink, i).await?;
                 }
-                if dirty && open && feed.is_empty() && drivers.iter().enumerate().all(|(i, d)| finished[i] || d.idle()) {
+                let idle = sink.follow && dirty && open && feed.is_empty();
+                if idle && drivers.iter().enumerate().all(|(i, d)| finished[i] || d.idle()) {
                     for i in (0..drivers.len()).filter(|&i| !finished[i]) {
                         sink.target(drivers[i].writes());
                         drivers[i].round(sink).await?;
