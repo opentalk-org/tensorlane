@@ -148,9 +148,7 @@ impl Node {
         out: mpsc::Sender<Msg>,
     ) -> Result<Vec<(TableId, u64)>> {
         if lease.options.disk_cache {
-            for p in ["groups", "edges", "_commits"] {
-                self.store.keep_local(p, true);
-            }
+            ["groups", "edges", "_commits"].into_iter().for_each(|p| self.store.keep_local(p, true));
         }
         let generation = lease.generation;
         let publish = async |t: TableId| link.open(&format!("publish/{}/{}", generation.0, t.0)).await;
@@ -181,8 +179,11 @@ impl Node {
             *p.bundle.lock().unwrap() = Some((self.store.clone(), hash.clone(), b.0.clone()));
         }
         let mut calls = vec![];
-        for to in
-            [crate::storage::CALLS, crate::storage::LOGS].into_iter().filter_map(|n| records_to(&lease, n))
+        let py =
+            ir.run.iter().any(|n| !matches!(ir.graph.nodes.get(n), Some(fg_logic::ir::Node::View { .. })));
+        for to in (if py { &[crate::storage::CALLS, crate::storage::LOGS][..] } else { &[] })
+            .iter()
+            .filter_map(|n| records_to(&lease, n))
         {
             let mut o = Publisher::new(lease.generation, to.2, publish(to.2).await?, outbox.sibling());
             (o.errors_to, o.bundle) = (Some(to), p.bundle.clone());
@@ -388,10 +389,8 @@ pub(crate) async fn answer(
             }
             (Msg::Notice(n), _) => drop(notices.send(n).await),
             (Msg::Steal(s), Some(replies)) if s.generation == generation => {
-                let gave = Region {
-                    fragments: Some(queue.steal(&s.take.fragments.unwrap_or_default())),
-                    ..Region::default()
-                };
+                let fragments = Some(queue.steal(&s.take.fragments.unwrap_or_default()));
+                let gave = Region { fragments, ..Default::default() };
                 drop(replies.send(Msg::Stolen(Stolen { generation, gave, read_to: vec![] })).await);
             }
             _ => {}

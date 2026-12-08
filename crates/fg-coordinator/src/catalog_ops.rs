@@ -5,7 +5,7 @@ use crate::catalog::Catalog;
 use crate::catalog_put::{CatalogEdit, failed};
 use fg_model::fleet::{Chain, Op};
 use fg_model::ids::{JobId, Key, TableId};
-use fg_model::record::{Args, Coverage, File, Job, Recipe, TableKind};
+use fg_model::record::{Args, Coverage, File, Job, Recipe, TableKind, Version};
 use fg_model::{Error, Result};
 use sqlx::{Row, query, query_as};
 
@@ -239,5 +239,31 @@ impl Catalog {
         let mut row = self.table_row(t).await?;
         row.definition = Some(definition);
         Ok((t, CatalogEdit::Table(row)))
+    }
+
+    pub async fn lance_version(&self, t: TableId, v: u64) -> Result<Option<u64>> {
+        let r = query("SELECT lance FROM versions WHERE table_id=?1 AND version=?2")
+            .bind(t)
+            .bind(v as i64)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(failed("lance_version"))?;
+        Ok(r.map(|r| match r.get::<i64, _>(0) as u64 {
+            0 => v,
+            l => l,
+        }))
+    }
+
+    pub async fn versions(&self, t: TableId) -> Result<Vec<Version>> {
+        self.versions_after(t, 0).await
+    }
+
+    pub async fn versions_after(&self, t: TableId, after: u64) -> Result<Vec<Version>> {
+        query_as::<_, Version>("SELECT * FROM versions WHERE table_id=?1 AND version>?2 ORDER BY version ASC")
+            .bind(t)
+            .bind(after as i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(failed("versions_after"))
     }
 }

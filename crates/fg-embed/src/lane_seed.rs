@@ -299,7 +299,12 @@ async fn sync_external_parquet(
 }
 
 /// Declare and seed root tables from `lowered.tables` and `lowered.seeds`.
-pub(crate) async fn seed_tables(client: &Client, lowered: &Lowered, replace: &[String]) -> Result<()> {
+pub(crate) async fn seed_tables(
+    client: &Client,
+    lowered: &Lowered,
+    replace: &[String],
+    existing: &BTreeSet<String>,
+) -> Result<()> {
     let replace_set: BTreeSet<String> = replace
         .iter()
         .flat_map(|n| [n.clone(), lowered.table_names.get(n).cloned().unwrap_or_else(|| n.clone())])
@@ -310,6 +315,9 @@ pub(crate) async fn seed_tables(client: &Client, lowered: &Lowered, replace: &[S
         }
         let should_replace = replace_set.contains(&tinit.name);
         if tinit.literal_rows.is_empty() {
+            if !should_replace && existing.contains(&tinit.name) {
+                continue;
+            }
             let mut topts = tinit.options.clone();
             topts.create_only = !should_replace;
             client.rpc(Rpc::Declare { table: tinit.name.clone(), options: topts }, vec![]).await?;

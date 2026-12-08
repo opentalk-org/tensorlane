@@ -9,7 +9,7 @@ use fg_model::edge::{CommitOp, CommitRecord};
 use fg_model::ids::{FileId, JobId, Key, RowAddr, TableId};
 use fg_model::record::{Coverage, File, Head, TableKind, VersionKind};
 use fg_model::{Error, Result};
-use fg_store::commit::{StoreCatalog, put_commit};
+use fg_store::commit::put_commit;
 use fg_store::objstore::Store;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -33,7 +33,6 @@ pub type Bases = BTreeMap<TableId, Base>;
 pub struct Staged {
     pub record: RoundRecord,
     pub next: Bases,
-    ve: StoreCatalog,
     commit: Option<(CommitRecord, BTreeMap<Key, u32>)>,
 }
 
@@ -43,10 +42,8 @@ impl Staged {
     }
 
     pub async fn record(&self, store: &Store, catalog: &Catalog) -> Result<()> {
-        if let Some((rec, spilled)) = &self.commit {
-            self.ve.apply_staged(store, rec, spilled).await?;
-        }
-        catalog.commit(&self.record).await
+        let ve = self.commit.as_ref().map(|(rec, spilled)| (store, rec, spilled));
+        catalog.commit_with_ve(&self.record, ve).await
     }
 
     pub async fn land(&self, store: &Store) -> Result<()> {
@@ -264,7 +261,7 @@ pub(crate) async fn stage(
             b.head.lance = seq;
         }
     }
-    Ok(Staged { record, next, ve: catalog.ve().clone(), commit })
+    Ok(Staged { record, next, commit })
 }
 
 async fn put_rewritten(

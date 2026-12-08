@@ -225,8 +225,8 @@ pub async fn check_overwrite_guards(
     lowered: &fg_lane::Lowered,
     replace: &[String],
     refresh: &[String],
-) -> Result<()> {
-    let Some(cat) = client.catalog() else { return Ok(()) };
+) -> Result<BTreeSet<String>> {
+    let Some(cat) = client.catalog() else { return Ok(BTreeSet::new()) };
     let existing: BTreeMap<String, TableKind> =
         cat.tables().await?.into_iter().map(|t| (t.name, t.kind)).collect();
     let allowed: BTreeSet<String> = replace
@@ -245,5 +245,5 @@ pub async fn check_overwrite_guards(
             )));
         }
     }
-    Ok(())
+    Ok(existing.into_keys().collect())
 }

@@ -251,8 +251,8 @@ async fn run_lowered_in(
     let (pruned_low, pruned_rep) =
         (prune_lowered(lowered, &reach_tbls), report.map(|r| prune_report(r, &reach_ops)));
     let active_rep = pruned_rep.as_ref();
-    check_overwrite_guards(client, &pruned_low, &opts.replace, &opts.refresh).await?;
-    seed_tables(client, &pruned_low, &opts.replace).await?;
+    let existing = check_overwrite_guards(client, &pruned_low, &opts.replace, &opts.refresh).await?;
+    seed_tables(client, &pruned_low, &opts.replace, &existing).await?;
     for (name, node) in &graph.nodes {
         if let (Name::Writer { table, source }, Node::Writer { column, .. }) = (name, node) {
             let mut mini = GraphSpec::default();

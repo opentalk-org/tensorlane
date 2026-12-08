@@ -214,8 +214,18 @@ impl StoreCatalog {
         Ok(())
     }
     async fn apply_record(&self, st: &Store, rec: &CommitRecord, sp_cnt: &BTreeMap<Key, u32>) -> Result<()> {
-        use CommitOp::*;
         let mut tx = self.pool.begin().await.ctx("begin ve tx")?;
+        self.apply_record_tx(&mut tx, st, rec, sp_cnt).await?;
+        tx.commit().await.ctx("commit ve tx")
+    }
+    pub async fn apply_record_tx(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        st: &Store,
+        rec: &CommitRecord,
+        sp_cnt: &BTreeMap<Key, u32>,
+    ) -> Result<()> {
+        use CommitOp::*;
         macro_rules! ex { ($sql:expr $(, $a:expr)*) => {{ query($sql)$(.bind($a))*.execute(&mut *tx).await.ctx("ve")?; }}; }
         macro_rules! rep { ($t:literal, $v:literal $(, $a:expr)*) => { ex!(concat!("INSERT OR REPLACE INTO ", $t, " VALUES (", $v, ")"), $($a),*) }; }
         let (src_ins, k) = ("INSERT INTO sources VALUES (?1,?2,?3,0,NULL,NULL)", |x: &Key| x.to_string());
@@ -287,7 +297,7 @@ impl StoreCatalog {
             }
         }
         rep!("commit_meta", "'last_commit_seq',?1", rec.seq as i64);
-        tx.commit().await.ctx("commit ve tx")
+        Ok(())
     }
     pub async fn supergroup_done(&self, sg: Key, f: Key, m: Key, ds: u64) -> Result<DoneBits> {
         Ok(self.supergroup_done_batch(&[(sg, f, m, ds)]).await?.into_iter().next().unwrap_or_default())

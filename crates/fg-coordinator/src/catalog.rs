@@ -266,33 +266,19 @@ impl Catalog {
             .map_err(failed("head_row"))
     }
 
-    pub async fn lance_version(&self, t: TableId, v: u64) -> Result<Option<u64>> {
-        let r = query("SELECT lance FROM versions WHERE table_id=?1 AND version=?2")
-            .bind(t)
-            .bind(v as i64)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(failed("lance_version"))?;
-        Ok(r.map(|r| {
-            let l = r.get::<i64, _>(0) as u64;
-            if l == 0 { v } else { l }
-        }))
-    }
-
-    pub async fn versions(&self, t: TableId) -> Result<Vec<Version>> {
-        self.versions_after(t, 0).await
-    }
-
-    pub async fn versions_after(&self, t: TableId, after: u64) -> Result<Vec<Version>> {
-        query_as::<_, Version>("SELECT * FROM versions WHERE table_id=?1 AND version>?2 ORDER BY version ASC")
-            .bind(t)
-            .bind(after as i64)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(failed("versions_after"))
-    }
-
     pub(crate) async fn commit(&self, rec: &RoundRecord) -> Result<()> {
+        self.commit_with_ve(rec, None).await
+    }
+
+    pub(crate) async fn commit_with_ve(
+        &self,
+        rec: &RoundRecord,
+        ve: Option<(
+            &fg_store::objstore::Store,
+            &fg_model::edge::CommitRecord,
+            &BTreeMap<fg_model::ids::Key, u32>,
+        )>,
+    ) -> Result<()> {
         for p in &rec.packs {
             let path = fg_store::store::blob_pack_path(p.id.0);
             if self.ve.is_tombstoned(&path).await? {
@@ -300,6 +286,9 @@ impl Catalog {
             }
         }
         let mut tx = self.pool.begin().await.map_err(failed("commit tx"))?;
+        if let Some((store, crecord, spilled)) = ve {
+            self.ve.apply_record_tx(&mut tx, store, crecord, spilled).await?;
+        }
         let now = crate::jobs::now();
         let mut heads: BTreeMap<TableId, u64> = BTreeMap::new();
         for a in &rec.advances {
