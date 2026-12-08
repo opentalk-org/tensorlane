@@ -147,9 +147,11 @@ pub(crate) fn warm(root: &str, dirs: Vec<String>) -> Warm {
 /// reports itself).
 pub(crate) async fn restored(root: &str, name: &str) -> Result<Config> {
     let config = Config::at(root).await?;
-    let claimed = fg_store::lease::claim(&config.store, name).await;
-    drop(claimed);
     let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as i64;
-    config.catalog.ve().takeover_and_replay(&config.store, name, now).await?;
+    let (_, replay) = tokio::join!(
+        fg_store::lease::claim(&config.store, name),
+        config.catalog.ve().takeover_and_replay(&config.store, name, now),
+    );
+    replay?;
     Ok(config)
 }

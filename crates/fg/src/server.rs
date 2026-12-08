@@ -10,16 +10,17 @@ use std::path::Path;
 /// Client and node ports of `fg server`; `FG_LISTEN=<host>:0` binds both to free ports (tests).
 const LISTEN: &str = "0.0.0.0:7700";
 
-fn local_store_dirs(store: &str) -> Vec<String> {
+async fn store_dirs(store: &str, obj: &fg_store::objstore::Store) -> Vec<String> {
     let base = store.strip_prefix("file://").unwrap_or(store);
-    if base.contains("://") {
-        return vec![];
+    if !base.contains("://") {
+        let Ok(rd) = std::fs::read_dir(Path::new(base)) else { return vec![] };
+        return rd
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
     }
-    let Ok(rd) = std::fs::read_dir(Path::new(base)) else { return vec![] };
-    rd.filter_map(|e| e.ok())
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect()
+    obj.top_prefixes().await
 }
 
 pub(crate) async fn server(m: &ArgMatches) -> Result<()> {
@@ -37,10 +38,11 @@ pub(crate) async fn server(m: &ArgMatches) -> Result<()> {
     let id = coordinator_id()?;
     let holder =
         fg_store::lease::Holder { id: id.clone(), addr: clients.addr(), clock: fg_store::lease::wall() };
-    let (lease, warm) = futures::join!(fg_store::lease::acquire(&config.store, holder, force), async {
-        Ok::<_, Error>(fleet::warm(store, local_store_dirs(store)))
-    });
-    let (lease, warm) = (std::sync::Arc::new(lease?), warm?);
+    let (lease, dirs) = futures::join!(
+        fg_store::lease::acquire(&config.store, holder, force),
+        store_dirs(store, &config.store)
+    );
+    let (lease, warm) = (std::sync::Arc::new(lease?), fleet::warm(store, dirs));
     let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as i64;
     config.catalog.ve().takeover_and_replay(&config.store, &id, now).await?;
     let (cat, owned) = (config.catalog.clone(), config.store.clone());

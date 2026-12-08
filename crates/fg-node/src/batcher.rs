@@ -206,10 +206,23 @@ impl Drop for Permit<'_> {
 }
 
 impl Limit {
+    #[cfg(test)]
     pub(crate) fn new(max: usize) -> Limit {
+        Self::with_rows(max, 1)
+    }
+
+    pub(crate) fn with_rows(max: usize, initial: usize) -> Limit {
         let max = max.max(1);
         let (state, freed, done) = (Mutex::new((max, 0)), Notify::new(), Notify::new());
-        Limit { max, state, freed, done, rows: 1.into(), growing: false.into(), cap: usize::MAX.into() }
+        Limit {
+            max,
+            state,
+            freed,
+            done,
+            rows: initial.max(1).into(),
+            growing: false.into(),
+            cap: usize::MAX.into(),
+        }
     }
 
     pub(crate) async fn wait_done(&self) {

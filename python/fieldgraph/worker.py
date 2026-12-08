@@ -364,7 +364,7 @@ async def serve_stream(recv, send, send_file=None) -> None:
             o = load_op(call["entry"])
             fn = getattr(o.fn, call.get("method") or "__call__") if o.is_class else o.fn
             is_async = inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn)
-            has_stream = bool(call.get("streams")) or inspect.isgeneratorfunction(fn)
+            has_stream = bool(call.get("streams"))
             threaded = not is_async and has_stream
     if not threaded:
         return await run()

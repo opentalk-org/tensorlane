@@ -70,7 +70,8 @@ impl Expand {
             (spec.op.exec.retries.max(1), spec.op.exec.timeout_ms.map(std::time::Duration::from_millis));
         let parents =
             Arc::new(Parents::new(spec, slots, Policy { retries, timeout, backoff: Default::default() }));
-        let (permits, limit) = (Arc::new(Semaphore::new(in_flight.max(1))), Arc::new(batcher::Limit::new(1)));
+        let (permits, limit) =
+            (Arc::new(Semaphore::new(in_flight.max(1))), Arc::new(batcher::Limit::with_rows(1, 64)));
         let out = mpsc::channel((in_flight.max(1) * AHEAD).max(64));
         let (live, ordered, s) = (true, false, State::default());
         Expand { parents, permits, out, output, reuse, limit, live, ordered, s }

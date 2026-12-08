@@ -106,9 +106,7 @@ impl Session {
         Restart { generation: self.generation, resume: self.state.clone().filter(|_| self.resume) }
     }
 }
-
 type PendingLog = (u64, String, RecordBatch, Option<RecordBatch>, Option<String>);
-
 pub(crate) struct Actor {
     pub session: Session,
     op: OpSpec,
@@ -236,11 +234,12 @@ impl Actor {
     pub async fn serve(&mut self, mut asks: Asks, sink: &mut dyn Sink) -> Result<()> {
         let mut queue = VecDeque::new();
         loop {
+            let mut raw = vec![];
             if queue.is_empty() {
                 let broken = crate::ranks::broken(self.stream.clone());
                 tokio::select! {
                     ask = asks.recv() => match ask {
-                        Some(ask) => queue.push_back(self.take(ask)),
+                        Some(ask) => raw.push(ask),
                         None => break,
                     },
                     () = broken => {
@@ -254,11 +253,10 @@ impl Actor {
                         continue;
                     }
                 }
-            } else if sink.due().now_or_never().is_some() {
+            } else if self.logs.len() >= 32 || sink.due().now_or_never().is_some() {
                 self.write_logs(sink).await?;
                 sink.flush().await?;
             }
-            let mut raw = vec![];
             while let Ok(ask) = asks.try_recv() {
                 raw.push(ask);
             }
@@ -268,11 +266,11 @@ impl Actor {
                 sink.commit().await?;
             }
             if self.session.generation != generation {
-                let mut raw = vec![];
+                let mut more = vec![];
                 while let Ok(ask) = asks.try_recv() {
-                    raw.push(ask);
+                    more.push(ask);
                 }
-                self.enqueue(raw, &mut queue)?;
+                self.enqueue(more, &mut queue)?;
                 self.session.fail("the actor's process died");
             }
             while let Some(Ok(reply)) = queue.front_mut().map(|q| q.1.try_recv()) {

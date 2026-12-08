@@ -167,8 +167,12 @@ pub(crate) async fn lease_types(
     if let Some(ext) = active().find_map(fg_store::ext_parquet::parse_ext) {
         add(&mut out, fg_store::ext_parquet::table_schema(&ext)?.as_ref());
     } else {
+        let mut seen = std::collections::HashSet::new();
         for f in active() {
-            if let Some(Ok(s)) = f.value_type.as_deref().map(serde_json::from_str::<Schema>) {
+            if let Some(vt) = f.value_type.as_deref()
+                && seen.insert(vt)
+                && let Ok(s) = serde_json::from_str::<Schema>(vt)
+            {
                 add(&mut out, &s);
             }
         }

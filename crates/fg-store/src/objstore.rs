@@ -174,7 +174,7 @@ impl Store {
     pub async fn put(&self, path: &Path, bytes: Bytes) -> Result<()> {
         let held = (bytes.len() as u64).min(WINDOW_FLOOR) as u32;
         let _permit = self.window.acquire_many(held).await.expect("window never closes");
-        match &pieces(bytes.len())[..] {
+        let res = match &pieces(bytes.len())[..] {
             [_] => self
                 .outage(|| async {
                     self.inner.put(path, PutPayload::from(bytes.clone())).await.map_err(store_error)
@@ -192,7 +192,16 @@ impl Store {
                     }
                 }
             }
+        };
+        if res.is_ok()
+            && let Some(c) = &self.cache
+            && (path.as_ref().starts_with("groups/")
+                || path.as_ref().starts_with("edges/")
+                || path.as_ref().starts_with("blobs/"))
+        {
+            c.put(&crate::local::whole(path), &bytes);
         }
+        res
     }
 
     pub fn sink(&self, path: Path) -> Sink {
@@ -213,7 +222,9 @@ impl Store {
     }
 
     pub(crate) fn cached(&self, path: &Path, r: Range<u64>) -> Option<Bytes> {
-        self.cache.as_ref()?.get(&format!("{path}@{}-{}", r.start, r.end))
+        let c = self.cache.as_ref()?;
+        c.read(&crate::local::whole(path), r.clone())
+            .or_else(|| c.get(&format!("{path}@{}-{}", r.start, r.end)))
     }
 
     pub(crate) fn cache(&self, path: &Path, r: Range<u64>, bytes: &[u8]) {
@@ -222,6 +233,14 @@ impl Store {
         {
             c.put(&format!("{path}@{}-{}", r.start, r.end), bytes);
         }
+    }
+
+    pub async fn top_prefixes(&self) -> Vec<String> {
+        let Ok(list) = self.inner.list_with_delimiter(None).await else { return vec![] };
+        list.common_prefixes
+            .into_iter()
+            .filter_map(|p| p.as_ref().trim_matches('/').split('/').next().map(str::to_owned))
+            .collect()
     }
 
     pub async fn delete(&self, paths: Vec<Path>) -> Result<()> {

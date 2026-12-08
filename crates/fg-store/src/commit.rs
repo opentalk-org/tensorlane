@@ -154,8 +154,15 @@ impl StoreCatalog {
         let stream = store.inner.list(Some(&Path::from("_commits"))).try_filter_map(parse);
         let mut keys: Vec<(u64, Path)> = stream.try_collect().await.map_err(store_error)?;
         keys.sort_by_key(|(seq, _)| *seq);
-        for (_, path) in keys {
-            let b = store.inner.get(&path).await.map_err(store_error)?.bytes().await.map_err(store_error)?;
+        use futures::StreamExt;
+        let fetched: Vec<bytes::Bytes> = futures::stream::iter(keys)
+            .map(|(_, path)| async move {
+                store.inner.get(&path).await.map_err(store_error)?.bytes().await.map_err(store_error)
+            })
+            .buffered(16)
+            .try_collect()
+            .await?;
+        for b in fetched {
             self.apply_record(store, &decode_commit(&b)?, &BTreeMap::new()).await?;
         }
         let next = self.epoch().await? + 1;
