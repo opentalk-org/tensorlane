@@ -320,9 +320,6 @@ impl Driver for Expand {
             let selected = self.reuse.select(&self.parents.spec, file, &batch, &self.s.vet.0)?;
             let deleted = self.reuse.deleted();
             self.void(deleted, sink).await?;
-            if selected.len() >= 1024 {
-                self.parents.slots.warm(4);
-            }
             let mut run = Vec::with_capacity(selected.len());
             for (r, head) in selected {
                 if let Some(i) = self.s.vet.0.iter().position(|rg| rg.contains(&head.pos)) {
@@ -342,12 +339,14 @@ impl Driver for Expand {
             if !orphans.is_empty() {
                 sink.downstream(Msg::Void(orphans)).await;
             }
+            let cap =
+                self.limit.rows().min(if run.len() >= 1024 { (run.len() / 4).max(256) } else { usize::MAX });
             for ((r, head), act) in run.into_iter().zip(actions) {
                 let crate::reuse::Action::Run(prior) = act else { continue };
                 prior.map(|p| self.s.priors.insert(head.pos.clone(), p));
                 let tx = crate::parents::Tx::new(head.pos.clone(), self.out.0.clone(), self.s.wake.clone());
                 self.s.pending.push(Parent::new(batch.slice(r, 1), head, tx));
-                if self.s.pending.len() >= self.limit.rows() {
+                if self.s.pending.len() >= cap {
                     self.launch(sink).await?;
                 }
             }

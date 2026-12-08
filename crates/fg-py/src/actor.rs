@@ -44,7 +44,8 @@ type OwedReply = (Vec<SlotTx>, [OwnedSemaphorePermit; 2]);
 struct Session {
     _links: Vec<Link>,
     send_tx: mpsc::Sender<Queued>,
-    hold: Arc<crate::Hold>,
+    conn: Py<PyAny>,
+    _hold: Arc<crate::Hold>,
 }
 
 fn int1_schema() -> Arc<arrow_schema::Schema> {
@@ -82,7 +83,7 @@ fn fanout_reply(got: std::result::Result<Msg, String>, txs: Vec<SlotTx>) {
 }
 
 impl Session {
-    async fn open(name: &str, routes: Vec<ActorRoute>) -> Result<Session> {
+    async fn open(name: &str, routes: Vec<ActorRoute>, conn: Py<PyAny>) -> Result<Session> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let (mut links, mut streams) = (vec![], vec![]);
         for (r, route) in routes.into_iter().enumerate() {
@@ -173,16 +174,10 @@ impl Session {
                 }
             }
         });
-        Ok(Session { _links: links, send_tx, hold: Arc::new(crate::Hold::new()) })
+        Ok(Session { _links: links, send_tx, conn, _hold: Arc::new(crate::Hold::new()) })
     }
 
-    fn submit(
-        &self,
-        py: Python<'_>,
-        method: Arc<str>,
-        args: CallArgs,
-        conn: Py<PyAny>,
-    ) -> Result<ActorReply> {
+    fn submit(self: &Arc<Self>, py: Python<'_>, method: Arc<str>, args: CallArgs) -> Result<ActorReply> {
         let slot = ReplySlot::new();
         match self.send_tx.try_send(Queued::Call(method, args, SlotTx(Some(slot.clone())))) {
             Ok(()) => {}
@@ -194,7 +189,7 @@ impl Session {
                 return Err(Error::Failed("the actor session is closed".into()));
             }
         }
-        Ok(ActorReply { slot, conn, _hold: self.hold.clone() })
+        Ok(ActorReply { slot, session: self.clone() })
     }
 
     async fn close(&self) {
@@ -233,7 +228,7 @@ impl Sessions {
                 );
                 let session = block(py, async {
                     match client.rpc_blobs(rpc, &blobs, vec![]).await?.0 {
-                        Reply::Actor(routes) => Session::open(name, routes).await,
+                        Reply::Actor(routes) => Session::open(name, routes, conn).await,
                         other => Err(fg_embed::unexpected(&other)),
                     }
                 });
@@ -242,7 +237,7 @@ impl Sessions {
                 session
             }
         };
-        let sent = session.submit(py, Arc::from(method), CallArgs::Batch(args), conn);
+        let sent = session.submit(py, Arc::from(method), CallArgs::Batch(args));
         if sent.is_err() {
             self.0.lock().unwrap().retain(|_, s| !Arc::ptr_eq(s, &session));
         }
@@ -253,11 +248,11 @@ impl Sessions {
         &self,
         name: &str,
         method: String,
-        conn: Py<PyAny>,
+        _conn: Py<PyAny>,
         fallback: Py<PyAny>,
     ) -> Option<ActorMethod> {
         let session = self.0.lock().unwrap().get(name).cloned()?;
-        Some(ActorMethod { session, method: Arc::from(method), conn, fallback })
+        Some(ActorMethod { session, method: Arc::from(method), fallback })
     }
 
     /// `Actor.stop`: ends the session's stream, then waits until the actor stopped.
@@ -279,7 +274,6 @@ pub(crate) use crate::blobs::plain_args;
 pub(crate) struct ActorMethod {
     session: Arc<Session>,
     method: Arc<str>,
-    conn: Py<PyAny>,
     fallback: Py<PyAny>,
 }
 
@@ -296,16 +290,14 @@ impl ActorMethod {
             let v = args.get_item(0)?;
             if !v.is_instance_of::<PyBool>()
                 && let Ok(n) = v.extract::<i64>()
-                && let Ok(r) =
-                    self.session.submit(py, self.method.clone(), CallArgs::Int1(n), self.conn.clone_ref(py))
+                && let Ok(r) = self.session.submit(py, self.method.clone(), CallArgs::Int1(n))
             {
                 return r.into_py_any(py);
             }
         }
         if kwargs.is_none_or(|k| k.is_empty())
             && let Some(b) = plain_args(args)
-            && let Ok(r) =
-                self.session.submit(py, self.method.clone(), CallArgs::Batch(b), self.conn.clone_ref(py))
+            && let Ok(r) = self.session.submit(py, self.method.clone(), CallArgs::Batch(b))
         {
             return r.into_py_any(py);
         }
@@ -317,8 +309,7 @@ impl ActorMethod {
 #[pyclass(name = "Future", frozen)]
 pub(crate) struct ActorReply {
     slot: Arc<ReplySlot>,
-    conn: Py<PyAny>,
-    _hold: Arc<crate::Hold>,
+    session: Arc<Session>,
 }
 
 fn reply_to_py(py: Python<'_>, conn: &Py<PyAny>, val: &ReplyVal) -> PyResult<Py<PyAny>> {
@@ -366,7 +357,7 @@ impl ActorReply {
         };
         if let Some(got) = self.slot.val.get() {
             return match got {
-                Ok(v) => reply_to_py(py, &self.conn, v),
+                Ok(v) => reply_to_py(py, &self.session.conn, v),
                 Err(e) => Err(FieldgraphError::new_err(e.clone())),
             };
         }
@@ -376,6 +367,6 @@ impl ActorReply {
             Err(_) => return Err(PyTimeoutError::new_err("the actor call is still running")),
             Ok(got) => got.map_err(FieldgraphError::new_err)?,
         };
-        reply_to_py(py, &self.conn, &val)
+        reply_to_py(py, &self.session.conn, &val)
     }
 }

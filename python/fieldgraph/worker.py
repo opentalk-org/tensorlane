@@ -190,6 +190,15 @@ async def _call(inbox: Inbox, call: dict, args) -> tuple | None:
                             seed_all(seeds[i])
                         yields.row = i
                         yields.put_gen(fn(v0))
+                elif one_col and pos_ok and len(streams) == 1:
+                    c0, s0 = col_vals[0], next(iter(streams.values()))
+                    for i, v0 in enumerate(c0):
+                        if not (i & 63) and not gives.take(i):
+                            break
+                        if seeds:
+                            seed_all(seeds[i])
+                        yields.row = i
+                        yields.put_gen(fn(v0, s0))
                 elif pos_ok and col_vals:
                     for i, tup in enumerate(zip(*col_vals, strict=True)):
                         if not (i & 63) and not gives.take(i):

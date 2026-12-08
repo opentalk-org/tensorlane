@@ -71,8 +71,9 @@ def _fast_array(values: list, t: type) -> pa.Array | None:
         bs = [s.encode() for s in values] if t is str else values
         if len(data := b"".join(bs)) >= 1 << 31:
             return None
-        offs = np.zeros(n + 1, np.int32)
-        np.cumsum([len(b) for b in bs], out=offs[1:])
+        offs = np.empty(n + 1, np.int32)
+        offs[0] = 0
+        np.cumsum(np.fromiter(map(len, bs), dtype=np.int32, count=n), out=offs[1:])
         return _buf(_SCALARS[t], n, offs, data)
     return None
 
@@ -158,10 +159,14 @@ def _fill(inferred: pa.Field, decl: pa.Field | None) -> pa.Field:
 
 def columns(rows: list) -> dict[str, list]:
     """Records (mappings, or objects whose attributes are the fields) as named columns."""
-    if rows and type(rows[0]) is dict:
+    if rows and type(rows[0]) is dict and set(map(type, rows)) == {dict}:
         keys = rows[0].keys()
-        if all(type(r) is dict and r.keys() == keys for r in rows):
-            return {k: list(map(itemgetter(k), rows)) for k in keys}
+        n = len(keys)
+        if all(len(r) == n for r in rows):
+            try:
+                return {k: list(map(itemgetter(k), rows)) for k in keys}
+            except KeyError:
+                pass
     if not all(type(r) is dict for r in rows):
         rows = [r if isinstance(r, Mapping) else vars(r) for r in rows]
     return {n: list(map(methodcaller("get", n), rows)) for n in dict.fromkeys(_flat(rows))}

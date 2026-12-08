@@ -74,18 +74,26 @@ impl ReplyVal {
 
 pub(crate) struct ReplySlot {
     pub(crate) val: OnceLock<ReplyRes>,
+    waiting: std::sync::atomic::AtomicBool,
     notify: tokio::sync::Notify,
 }
 impl ReplySlot {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self { val: OnceLock::new(), notify: tokio::sync::Notify::new() })
+        Arc::new(Self {
+            val: OnceLock::new(),
+            waiting: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        })
     }
     pub(crate) fn set(&self, v: ReplyRes) {
         let _ = self.val.set(v);
-        self.notify.notify_waiters();
+        if self.waiting.load(std::sync::atomic::Ordering::SeqCst) {
+            self.notify.notify_waiters();
+        }
     }
     pub(crate) async fn wait(&self) -> ReplyRes {
         loop {
+            self.waiting.store(true, std::sync::atomic::Ordering::SeqCst);
             let n = self.notify.notified();
             if let Some(v) = self.val.get() {
                 return v.clone();
