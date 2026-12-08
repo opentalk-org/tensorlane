@@ -180,7 +180,7 @@ impl Checker {
                                 self.root_of.insert(names[0].clone(), root);
                             }
                             let recs = self.all_records();
-                            if let Ok(cols) = crate::sql_types::infer_sql_schema(
+                            if let Ok((cols, lineage)) = crate::sql_types::infer_sql_schema_and_lineage(
                                 params,
                                 parts,
                                 &self.report.tables,
@@ -189,7 +189,7 @@ impl Checker {
                             ) {
                                 let mut s = TableSchema { columns: cols, ..Default::default() };
                                 s.columns.entry("_id".into()).or_insert_with(|| "str".into());
-                                self.propagate_sql_col_ops(params, parts, &recs, &mut s);
+                                self.apply_sql_lineage(lineage, &mut s);
                                 self.report.tables.insert(names[0].clone(), s);
                             }
                         }
@@ -283,18 +283,7 @@ impl Checker {
         self.report.ops.insert(name.into(), info);
     }
 
-    pub(crate) fn propagate_sql_col_ops(
-        &self,
-        params: &[Arg],
-        parts: &[SqlPart],
-        recs: &BTreeMap<String, Vec<PyField>>,
-        dst: &mut TableSchema,
-    ) {
-        let Ok(lineage) =
-            crate::sql_types::infer_sql_lineage(params, parts, &self.report.tables, recs, &self.vars)
-        else {
-            return;
-        };
+    pub(crate) fn apply_sql_lineage(&self, lineage: Vec<(String, String, String)>, dst: &mut TableSchema) {
         for (src_tbl, src_col, dst_col) in lineage {
             let label = match self.report.tables.get(&src_tbl).and_then(|t| t.col_ops.get(&src_col)) {
                 Some(op) if !op.starts_with("<- ") => format!("<- {src_tbl}.{src_col} ({op})"),

@@ -123,7 +123,8 @@ pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
             .transpose()?;
         st.declared = declared.map(|f| f.data_type().clone());
         let workers = lease.env.workers.iter().find(|w| w.ops.iter().any(|l| l.op == op.name));
-        st.slots = workers.map_or(1, |w| w.count.max(1) as usize);
+        let default_slots = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8));
+        st.slots = workers.map_or(default_slots, |w| w.count.max(1) as usize);
         stages.push(st);
     }
     Ok(stages)

@@ -15,15 +15,27 @@ use lance::deps::datafusion::prelude::SessionContext;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-/// Infer the output column types of a `sql\`...\`` expression by planning it with DataFusion
-/// against zero-row Arrow schemas of the referenced upstream tables.
-pub(crate) fn infer_sql_schema(
+pub(crate) type SqlLineage = Vec<(String, String, String)>;
+pub(crate) type SqlSchemaAndLineage = (BTreeMap<String, String>, SqlLineage);
+
+pub(crate) fn infer_sql_lineage(
     params: &[Arg],
     parts: &[SqlPart],
     tables: &BTreeMap<String, TableSchema>,
     records: &BTreeMap<String, Vec<PyField>>,
     vars: &BTreeMap<String, Expr>,
-) -> Result<BTreeMap<String, String>, String> {
+) -> Result<SqlLineage, String> {
+    infer_sql_schema_and_lineage(params, parts, tables, records, vars).map(|(_, l)| l)
+}
+
+/// Infer both output column types and exact column lineage from a single DataFusion `LogicalPlan`.
+pub(crate) fn infer_sql_schema_and_lineage(
+    params: &[Arg],
+    parts: &[SqlPart],
+    tables: &BTreeMap<String, TableSchema>,
+    records: &BTreeMap<String, Vec<PyField>>,
+    vars: &BTreeMap<String, Expr>,
+) -> Result<SqlSchemaAndLineage, String> {
     let mut struct_names: HashMap<Vec<String>, String> = HashMap::new();
     for (name, fs) in records {
         if !fs.is_empty() {
@@ -32,34 +44,28 @@ pub(crate) fn infer_sql_schema(
             struct_names.entry(keys).or_insert_with(|| name.clone());
         }
     }
-
-    let plan = build_sql_plan(params, parts, tables, records, vars)?.0;
-    let mut out = BTreeMap::new();
+    let (plan, ident_to_table) = build_sql_plan(params, parts, tables, records, vars)?;
+    let mut cols = BTreeMap::new();
     for field in plan.schema().fields() {
         let name = field.name().clone();
         let ty = arrow_to_tlane(field.data_type(), field.is_nullable(), &struct_names);
-        out.insert(name, ty);
+        cols.insert(name, ty);
     }
-    Ok(out)
+    let lineage = extract_lineage(&plan, &ident_to_table);
+    Ok((cols, lineage))
 }
 
-/// Extract exact column-to-column lineage `(src_table, src_col, dst_col)` from DataFusion's
-/// `LogicalPlan` for a `sql\`...\`` expression.
-pub(crate) fn infer_sql_lineage(
-    params: &[Arg],
-    parts: &[SqlPart],
-    tables: &BTreeMap<String, TableSchema>,
-    records: &BTreeMap<String, Vec<PyField>>,
-    vars: &BTreeMap<String, Expr>,
-) -> Result<Vec<(String, String, String)>, String> {
-    let (plan, ident_to_table) = build_sql_plan(params, parts, tables, records, vars)?;
+fn extract_lineage(
+    plan: &LogicalPlan,
+    ident_to_table: &HashMap<String, String>,
+) -> Vec<(String, String, String)> {
     let mut alias_to_table = HashMap::<String, String>::new();
-    collect_plan_aliases(&plan, &ident_to_table, &mut alias_to_table);
+    collect_plan_aliases(plan, ident_to_table, &mut alias_to_table);
     let mut agg_cols = HashMap::<String, Vec<(String, String)>>::new();
-    collect_aggregate_lineage(&plan, &alias_to_table, &ident_to_table, &mut agg_cols);
+    collect_aggregate_lineage(plan, &alias_to_table, ident_to_table, &mut agg_cols);
 
     let mut edges = BTreeSet::new();
-    if let Some(proj) = find_top_projection(&plan) {
+    if let Some(proj) = find_top_projection(plan) {
         for (field, expr) in proj.schema.fields().iter().zip(&proj.expr) {
             let dst_col = field.name();
             for col in expr.column_refs() {
@@ -69,13 +75,13 @@ pub(crate) fn infer_sql_lineage(
                     }
                     continue;
                 }
-                if let Some((st, sc)) = resolve_col_ref(col, &alias_to_table, &ident_to_table) {
+                if let Some((st, sc)) = resolve_col_ref(col, &alias_to_table, ident_to_table) {
                     edges.insert((st, sc, dst_col.clone()));
                 }
             }
         }
     }
-    Ok(edges.into_iter().collect())
+    edges.into_iter().collect()
 }
 
 fn resolve_col_ref(

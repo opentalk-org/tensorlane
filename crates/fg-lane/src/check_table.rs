@@ -119,17 +119,17 @@ impl Checker {
                         src_roots.insert(r);
                     }
                     let recs = self.all_records();
-                    match crate::sql_types::infer_sql_schema(
+                    match crate::sql_types::infer_sql_schema_and_lineage(
                         params,
                         parts,
                         &self.report.tables,
                         &recs,
                         &self.vars,
                     ) {
-                        Ok(cols) => {
+                        Ok((cols, lineage)) => {
                             src_schemas.push(("sql".into(), src.span, cols.clone()));
                             s.columns.extend(cols);
-                            self.propagate_sql_col_ops(params, parts, &recs, &mut s);
+                            self.apply_sql_lineage(lineage, &mut s);
                         }
                         Err(_) => s.is_open = true,
                     }
