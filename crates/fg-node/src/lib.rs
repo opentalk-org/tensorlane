@@ -38,6 +38,7 @@ mod stamp;
 pub mod storage;
 mod tmpdir;
 pub mod upload;
+mod view_inc;
 mod writer;
 mod zset;
 

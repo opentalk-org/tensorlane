@@ -1,6 +1,5 @@
 //! Stored-view driver setup, worker slots, rank env, and stored-row voiding.
-use crate::storage::{FragmentReader, provider, scan_after};
-use crate::{cell::ADDR, engine::*, env::*, host::Host, procs::Slots};
+use crate::{cell::ADDR, engine::*, env::*, host::Host, procs::Slots, storage::*, zset::df as df_err};
 use arrow_array::types::Int64Type;
 use arrow_array::{ArrayRef, BooleanArray, FixedSizeBinaryArray, RecordBatch, StringArray, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema};
@@ -19,9 +18,6 @@ type Live = (TableId, df::common::TableReference, Option<Arc<Schema>>, Vec<Recor
 type Out = Option<(TableId, u64)>;
 type Rs<'a> = &'a [PosRange];
 type OkB = Result<Vec<bool>>;
-fn df_err(e: DfErr) -> Error {
-    Error::Invalid(format!("view: {e}"))
-}
 fn ex(e: impl std::fmt::Display) -> DfErr {
     DfErr::Execution(e.to_string())
 }
@@ -64,13 +60,34 @@ pub(crate) async fn view(n: &Node, l: &Lease, ir: &LeaseIr, dir: &Path) -> Resul
         let fg = Arc::new(df::catalog::MemorySchemaProvider::new());
         ctx.catalog("datafusion").unwrap().register_schema("fg", fg).map_err(df_err)?;
         let stmt = ctx.state().sql_to_statement(&sql, &Default::default()).map_err(df_err)?;
-        let mut live = vec![];
+        let row = |n: &Name| matches!(ir.graph.nodes.get(n), Some(IrNode::Rows { over: None, .. }));
+        let stream = (l.options.follow
+            || ir.run.iter().any(|r| r != name && row(r) && ir.graph.deps(r).contains(name)))
+        .then(Default::default);
+        let mut all_refs = vec![];
         for r in ctx.state().resolve_table_references(&stmt).map_err(df_err)? {
             let tn = r.schema().map_or(r.table().to_owned(), |s| format!("{s}.{}", r.table()));
-            let h = l.heads.iter().find(|h| h.0 == tn);
-            let &(_, t, head) = h.ok_or_else(|| Error::Invalid(format!("no head of {tn}")))?;
+            let &(_, t, head) = l
+                .heads
+                .iter()
+                .find(|h| h.0 == tn)
+                .ok_or_else(|| Error::Invalid(format!("no head of {tn}")))?;
             let sib = ir.run.iter().any(|rn| rn != name && rn.table() == Some(tn.as_str()));
-            if (l.inputs.iter().any(|i| i.table == t) || sib) && !tn.contains('@') && !tn.starts_with("fg.") {
+            let is_live =
+                (l.inputs.iter().any(|i| i.table == t) || sib) && !tn.contains('@') && !tn.starts_with("fg.");
+            all_refs.push((t, r, is_live, tn, head));
+        }
+        let inc_refs: Vec<_> = all_refs.iter().map(|x| (x.0, x.1.clone(), x.2)).collect();
+        if stream.is_none()
+            && let Some(inc) =
+                crate::view_inc::try_build((n, l), (&ctx, &stmt, &sql), &inc_refs, (table, output))
+        {
+            out.push(inc);
+            continue;
+        }
+        let mut live = vec![];
+        for (t, r, is_live, tn, head) in all_refs {
+            if is_live {
                 live.push((t, r, None, vec![], vec![]));
                 continue;
             }
@@ -85,8 +102,6 @@ pub(crate) async fn view(n: &Node, l: &Lease, ir: &LeaseIr, dir: &Path) -> Resul
             let p = if tn.starts_with("fg.") { crate::storage::system_full(&tn, p)? } else { p };
             ctx.register_table(r, p).map_err(df_err)?;
         }
-        let row = |n: &Name| matches!(ir.graph.nodes.get(n), Some(IrNode::Rows { over: None, .. }));
-        let stream = (l.options.follow || ir.run.iter().any(|r| r != name && row(r))).then(Default::default);
         let ids = (table, output, l.blocks.start, 0, 0, ctx, sql, 0, dir.to_path_buf());
         out.push(Box::new(SimpleViewDriver { ids, live, stream }));
     }
@@ -232,7 +247,11 @@ fn dedup_emitted(b: &RecordBatch, seen: &mut (BTreeSet<String>, VecDeque<String>
     let keep: Vec<_> = (0..b.num_rows()).map(|i| ok(ids.as_string::<i32>().value(i))).collect();
     Ok(if keep.iter().all(|&k| k) { b.clone() } else { filter_record_batch(b, &BooleanArray::from(keep))? })
 }
-fn merged_schema(emp: &Option<Arc<Schema>>, sp: &[Spilled], mem: &[RecordBatch]) -> Result<Arc<Schema>> {
+pub(crate) fn merged_schema(
+    emp: &Option<Arc<Schema>>,
+    sp: &[Spilled],
+    mem: &[RecordBatch],
+) -> Result<Arc<Schema>> {
     let false = (sp.is_empty() && mem.is_empty()) else { return Ok(emp.clone().unwrap_or_else(sys_schema)) };
     let s = |x: &Arc<Schema>| (**x).clone();
     let ss = emp.iter().map(s).chain(sp.iter().map(|x| s(&x.1))).chain(mem.iter().map(|b| s(&b.schema())));
@@ -243,20 +262,20 @@ fn merged_schema(emp: &Option<Arc<Schema>>, sp: &[Spilled], mem: &[RecordBatch])
     };
     Ok(Arc::new(Schema::new(m.fields().iter().map(f).collect::<Vec<_>>())))
 }
-fn align(b: RecordBatch, schema: &Arc<Schema>) -> Result<RecordBatch> {
+pub(crate) fn align(b: RecordBatch, schema: &Arc<Schema>) -> Result<RecordBatch> {
     let col = |f: &Arc<Field>| match b.column_by_name(f.name()) {
         Some(c) => fg_store::schema::cast(f.name(), c, f.data_type()),
         None => Ok(arrow_array::new_null_array(f.data_type(), b.num_rows())),
     };
     Ok(RecordBatch::try_new(schema.clone(), schema.fields().iter().map(col).collect::<Result<_>>()?)?)
 }
-fn filter_voids(b: RecordBatch, rs: &[PosRange]) -> Result<RecordBatch> {
+pub(crate) fn filter_voids(b: RecordBatch, rs: &[PosRange]) -> Result<RecordBatch> {
     let (false, Some(p)) = (rs.is_empty(), b.column_by_name("_pos")) else { return Ok(b) };
     let ps = Pos::from_arrow(p.as_list::<i32>())?;
     let k = BooleanArray::from_iter(ps.iter().map(|p| Some(!rs.iter().any(|r| r.contains(p)))));
     Ok(filter_record_batch(&b, &k)?)
 }
-fn ensure_sys_cols(b: &RecordBatch, blk: i64, row_i: &mut i64) -> Result<RecordBatch> {
+pub(crate) fn ensure_sys_cols(b: &RecordBatch, blk: i64, row_i: &mut i64) -> Result<RecordBatch> {
     let (n, mut fs, mut cs, r0) = (b.num_rows(), b.schema().fields().to_vec(), b.columns().to_vec(), *row_i);
     let mut add = |name, dt, col: ArrayRef| (fs.push(Arc::new(Field::new(name, dt, false))), cs.push(col));
     let id = || StringArray::from_iter_values((0..n).map(|i| format!("v_{}", r0 + i as i64)));
@@ -319,25 +338,7 @@ async fn refusing(why: String) -> Result<Slots<'static>> {
     });
     Ok(Slots::over(vec![slot]))
 }
-pub(crate) fn ranks(region: &fg_model::wire::Region) -> Vec<(String, String)> {
-    let (Some((r, w)), Some(m)) = (region.rank, region.peers.first()) else { return vec![] };
-    fn host(p: &str) -> &str {
-        p.rsplit_once(':').map_or(p, |(h, _)| h)
-    }
-    let mine = region.peers.get(r as usize).map(|p| host(p));
-    let loc = region.peers[..r as usize].iter().filter(|p| Some(host(p)) == mine).count();
-    let (a, p) = m.rsplit_once(':').unwrap_or((m, ""));
-    let ks = ["RANK", "WORLD_SIZE", "LOCAL_RANK", "PEERS", "MASTER_ADDR", "MASTER_PORT"];
-    let vs = [r.to_string(), w.to_string(), loc.to_string(), region.peers.join(","), a.into(), p.into()];
-    ks.into_iter().map(str::to_owned).zip(vs).collect()
-}
-pub(crate) fn slice_in_range(p: &[i64], r: &PosRange) -> bool {
-    p >= r.lo.0.as_slice() && r.hi.as_ref().is_none_or(|h| p < h.0.as_slice())
-}
-pub(crate) fn span_overlaps(f: &File, ranges: &[PosRange]) -> bool {
-    let Ok((lo, hi)) = serde_json::from_str::<(Pos, Pos)>(&f.span) else { return true };
-    ranges.iter().any(|r| hi >= r.lo && r.hi.as_ref().is_none_or(|h| lo < *h))
-}
+pub(crate) use crate::zset::{ranks, slice_in_range, span_overlaps};
 fn addr_pos(b: &RecordBatch) -> Result<(&[u64], &arrow_array::ListArray)> {
     let bad = || Error::Invalid("a scan without _rowaddr or _pos".into());
     let (a, p) = b.column_by_name(ADDR).zip(b.column_by_name("_pos")).ok_or_else(bad)?;

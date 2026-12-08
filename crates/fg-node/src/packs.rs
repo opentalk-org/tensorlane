@@ -265,14 +265,30 @@ impl Publisher {
     }
 }
 
+type PackFut = futures::future::Shared<futures::future::BoxFuture<'static, Option<bytes::Bytes>>>;
+static PACK_INFLIGHT: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(String, u64), PackFut>>,
+> = std::sync::OnceLock::new();
+
+pub(crate) async fn cached_pack_range(
+    store: &Store,
+    pid: u64,
+    r: std::ops::Range<u64>,
+) -> Option<bytes::Bytes> {
+    let key = (store.url().as_str().to_owned(), pid);
+    let fut = PACK_INFLIGHT.get_or_init(Default::default).lock().unwrap().get(&key).cloned()?;
+    let bytes = fut.await?;
+    let (s, e) = (r.start as usize, r.end as usize);
+    (e <= bytes.len()).then(|| bytes.slice(s..e))
+}
+
 pub(crate) fn prefetch_packs(store: &Store, batch: &arrow_array::RecordBatch) {
     if store.local_packs().is_some() {
         return;
     }
     use arrow_array::{Array, cast::AsArray};
-    use std::collections::{BTreeSet, HashSet};
-    use std::sync::{Mutex, OnceLock};
-    static SEEN: OnceLock<Mutex<HashSet<(String, u64)>>> = OnceLock::new();
+    use futures::FutureExt;
+    use std::collections::BTreeSet;
     fn collect(a: &dyn Array, out: &mut BTreeSet<u64>) {
         if let Some(s) = a.as_struct_opt() {
             if s.num_columns() == 3
@@ -297,18 +313,17 @@ pub(crate) fn prefetch_packs(store: &Store, batch: &arrow_array::RecordBatch) {
     let mut packs = BTreeSet::new();
     batch.columns().iter().for_each(|c| collect(c.as_ref(), &mut packs));
     let url = store.url().to_string();
-    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    let seen = PACK_INFLIGHT.get_or_init(Default::default);
     let mut g = seen.lock().unwrap();
     for pid in packs {
-        if g.len() > 2048 {
+        if g.len() > 256 {
             g.clear();
         }
-        if g.insert((url.clone(), pid)) {
+        g.entry((url.clone(), pid)).or_insert_with(|| {
             let s = store.clone();
             let p = object_store::path::Path::from(fg_store::store::blob_pack_path(pid));
-            tokio::spawn(async move {
-                let _ = s.get_whole(&p).await;
-            });
-        }
+            let handle = tokio::spawn(async move { s.get_whole(&p).await.ok() });
+            async move { handle.await.ok().flatten() }.boxed().shared()
+        });
     }
 }

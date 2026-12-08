@@ -70,3 +70,88 @@ pub(crate) fn consolidate(rows: &RecordBatch) -> Result<RecordBatch> {
     let columns = kept.columns().iter().enumerate().map(|(i, c)| if i == at { w.clone() } else { c.clone() });
     Ok(RecordBatch::try_new(schema, columns.collect())?)
 }
+
+pub(crate) fn ranks(region: &fg_model::wire::Region) -> Vec<(String, String)> {
+    let (Some((r, w)), Some(m)) = (region.rank, region.peers.first()) else { return vec![] };
+    fn host(p: &str) -> &str {
+        p.rsplit_once(':').map_or(p, |(h, _)| h)
+    }
+    let mine = region.peers.get(r as usize).map(|p| host(p));
+    let loc = region.peers[..r as usize].iter().filter(|p| Some(host(p)) == mine).count();
+    let (a, p) = m.rsplit_once(':').unwrap_or((m, ""));
+    let ks = ["RANK", "WORLD_SIZE", "LOCAL_RANK", "PEERS", "MASTER_ADDR", "MASTER_PORT"];
+    let vs = [r.to_string(), w.to_string(), loc.to_string(), region.peers.join(","), a.into(), p.into()];
+    ks.into_iter().map(str::to_owned).zip(vs).collect()
+}
+
+pub(crate) fn slice_in_range(p: &[i64], r: &fg_model::ids::PosRange) -> bool {
+    p >= r.lo.0.as_slice() && r.hi.as_ref().is_none_or(|h| p < h.0.as_slice())
+}
+
+pub(crate) fn span_overlaps(f: &fg_model::record::File, ranges: &[fg_model::ids::PosRange]) -> bool {
+    let Ok((lo, hi)) = serde_json::from_str::<(Pos, Pos)>(&f.span) else { return true };
+    ranges.iter().any(|r| hi >= r.lo && r.hi.as_ref().is_none_or(|h| lo < *h))
+}
+
+use lance::deps::datafusion::sql::sqlparser::ast::{
+    BinaryOperator, Expr, JoinConstraint, JoinOperator, Select, SelectItem, TableFactor,
+};
+
+pub(crate) fn has_agg_or_window(e: &Expr) -> bool {
+    const AGGS: &[&str] =
+        &["count", "sum", "avg", "mean", "min", "max", "array_agg", "string_agg", "median", "stddev", "var"];
+    match e {
+        Expr::Function(f) => {
+            f.over.is_some() || AGGS.contains(&f.name.to_string().to_ascii_lowercase().as_str())
+        }
+        Expr::BinaryOp { left, right, .. } => has_agg_or_window(left) || has_agg_or_window(right),
+        Expr::UnaryOp { expr, .. } | Expr::Nested(expr) | Expr::Cast { expr, .. } => has_agg_or_window(expr),
+        _ => false,
+    }
+}
+
+pub(crate) fn selects_id(sel: &Select) -> bool {
+    sel.projection.iter().any(|p| match p {
+        SelectItem::UnnamedExpr(Expr::Identifier(i)) => i.value == "_id",
+        SelectItem::UnnamedExpr(Expr::CompoundIdentifier(ps)) => ps.last().is_some_and(|i| i.value == "_id"),
+        SelectItem::ExprWithAlias { alias, .. } => alias.value == "_id",
+        _ => false,
+    })
+}
+
+fn table_alias(tf: &TableFactor) -> Option<(String, Option<String>)> {
+    let TableFactor::Table { name, alias, .. } = tf else { return None };
+    let raw = name
+        .0
+        .iter()
+        .map(|i| i.as_ident().map_or_else(|| i.to_string(), |x| x.value.clone()))
+        .collect::<Vec<_>>()
+        .join(".");
+    Some((raw, alias.as_ref().map(|a| a.name.value.clone())))
+}
+
+pub(crate) fn parse_equi_join(sel: &Select) -> Option<(String, String, String)> {
+    let [twj] = sel.from.as_slice() else { return None };
+    let [join] = twj.joins.as_slice() else { return None };
+    let (JoinOperator::Inner(JoinConstraint::On(Expr::BinaryOp { left, op: BinaryOperator::Eq, right }))
+    | JoinOperator::Join(JoinConstraint::On(Expr::BinaryOp { left, op: BinaryOperator::Eq, right }))) =
+        &join.join_operator
+    else {
+        return None;
+    };
+    let ((lt, la), (rt, ra)) = (table_alias(&twj.relation)?, table_alias(&join.relation)?);
+    let qual = |e: &Expr| match e {
+        Expr::CompoundIdentifier(ps) if ps.len() == 2 => Some((ps[0].value.clone(), ps[1].value.clone())),
+        _ => None,
+    };
+    let ((q1, c1), (q2, c2)) = (qual(left)?, qual(right)?);
+    let is_l = |q: &str| la.as_deref() == Some(q) || lt == q;
+    let is_r = |q: &str| ra.as_deref() == Some(q) || rt == q;
+    if is_r(&q1) && c1 == "_id" && is_l(&q2) {
+        Some((lt, rt, c2))
+    } else if is_l(&q1) && is_r(&q2) && c2 == "_id" {
+        Some((lt, rt, c1))
+    } else {
+        None
+    }
+}

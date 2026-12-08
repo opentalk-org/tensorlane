@@ -11,7 +11,7 @@ use fg_model::part::MapKind;
 use fg_model::record::{File, TableKind};
 use fg_model::wire::TailRun;
 use fg_model::{Error, Result};
-use fg_store::index::{LsmRun, encode_lsm_run, probe_lsm_slice};
+use fg_store::index::{LsmRun, encode_lsm_run};
 use fg_store::lance_write::{encode_lance, write_lance};
 use fg_store::objstore::Store;
 use fg_store::store;
@@ -153,26 +153,18 @@ pub(crate) async fn keymap_lookup<P: Payload>(
     runs: &[Run],
     keys: &[Key],
 ) -> Result<Vec<Option<P>>> {
-    let mut out = vec![None; keys.len()];
     if keys.is_empty() || runs.is_empty() {
-        return Ok(out);
+        return Ok(vec![None; keys.len()]);
     }
-    let futs = runs
-        .iter()
-        .rev()
-        .filter(|r| !r.tail.is_empty())
-        .map(|run| async move { probe_lsm_slice(store, &run.path, run.tail.clone(), keys).await.ok() });
-    for hits in futures::future::join_all(futs).await.into_iter().flatten() {
-        for (i, k) in keys.iter().enumerate() {
-            if out[i].is_none()
-                && let Some(IndexValue::Inline(b)) = hits.get(k)
-                && b.len() == P::WIDTH
-            {
-                out[i] = Some(P::get(b));
-            }
-        }
-    }
-    Ok(out)
+    let slices: Vec<(&Path, std::ops::Range<u64>)> = runs.iter().map(|r| (&r.path, r.tail.clone())).collect();
+    let raw = fg_store::compact::probe_lsm_slices(store, &slices, keys).await?;
+    Ok(raw
+        .into_iter()
+        .map(|v| match v {
+            Some(IndexValue::Inline(b)) if b.len() == P::WIDTH => Some(P::get(&b)),
+            _ => None,
+        })
+        .collect())
 }
 
 pub(crate) fn one_batch(mut bs: Vec<RecordBatch>) -> Result<RecordBatch> {

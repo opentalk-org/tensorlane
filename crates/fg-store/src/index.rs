@@ -1,12 +1,14 @@
 //! Value-Edge LSM indexes (`FGLM`): 2-level range-GET footers, L1+ `<= 32 B` inlining, and byte sharding.
-use crate::commit::StoreCatalog;
 pub use crate::compact::probe_lsm_slice;
-use crate::objstore::{Store, store_error};
-use crate::store::{decode_batches, zstd_pack, zstd_unpack};
+use crate::{
+    commit::StoreCatalog,
+    objstore::{Store, store_error},
+    store::{decode_batches, zstd_pack, zstd_unpack},
+};
 use arrow_array::{BinaryArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
-use fg_model::{Error, Result, edge::*, ids::Domain, ids::Key};
+use fg_model::{Error, Result, edge::*, ids::Key};
 use object_store::{ObjectStoreExt, path::Path};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, collections::BTreeSet, ops::Range, sync::Arc};
@@ -74,29 +76,35 @@ impl LsmRun {
 fn fence_hit(count: u64, min_key: Key, max_key: Key, bloom: &[u8], key: Key) -> bool {
     count > 0 && key >= min_key && key <= max_key && bloom_check(bloom, key)
 }
+fn bloom_h(k: Key) -> (u64, u64) {
+    (u64::from_le_bytes(k.0[..8].try_into().unwrap()), u64::from_le_bytes(k.0[8..].try_into().unwrap()) | 1)
+}
 fn bloom_build(entries: &[(Key, IndexValue)]) -> Vec<u8> {
     if entries.is_empty() {
         return Vec::new();
     }
-    let bytes = (entries.len() * 12).div_ceil(8).clamp(8, 2 * 1024 * 1024);
-    let (mut bits, nbits) = (vec![0u8; bytes], (bytes * 8) as u64);
-    for (k, _) in entries {
-        for h in bloom_hashes(*k, nbits) {
-            bits[(h / 8) as usize] |= 1 << (h % 8);
+    let bytes = (entries.len() * 20).div_ceil(8).next_power_of_two().clamp(8, 2 * 1024 * 1024);
+    let (mut bits, mask) = (vec![0u8; bytes], (bytes * 8 - 1) as u64);
+    for &(k, _) in entries {
+        let (h1, h2) = bloom_h(k);
+        for i in 0..7u64 {
+            let h = h1.wrapping_add(h2.wrapping_mul(i)) & mask;
+            bits[(h >> 3) as usize] |= 1 << (h & 7);
         }
     }
     bits
 }
 fn bloom_check(bits: &[u8], key: Key) -> bool {
-    let h = bloom_hashes(key, (bits.len() * 8) as u64);
-    bits.is_empty() || h.into_iter().all(|h| (bits[(h / 8) as usize] >> (h % 8)) & 1 == 1)
-}
-fn bloom_hashes(key: Key, nbits: u64) -> [u64; 7] {
-    let (h1, h2) = (
-        u64::from_le_bytes(key.0[0..8].try_into().unwrap()),
-        u64::from_le_bytes(key.0[8..16].try_into().unwrap()) | 1,
-    );
-    std::array::from_fn(|i| h1.wrapping_add(h2.wrapping_mul(i as u64)) % nbits)
+    if bits.is_empty() {
+        return true;
+    }
+    let (nbits, (h1, h2)) = ((bits.len() * 8) as u64, bloom_h(key));
+    let pow2 = nbits.is_power_of_two();
+    (0..7u64).all(|i| {
+        let raw = h1.wrapping_add(h2.wrapping_mul(i));
+        let h = if pow2 { raw & (nbits - 1) } else { raw % nbits };
+        (bits[(h >> 3) as usize] >> (h & 7)) & 1 == 1
+    })
 }
 fn entry_bytes(v: &IndexValue) -> usize {
     match v {
@@ -354,45 +362,7 @@ pub async fn compact_lsm_runs<F: FnMut(&str, u32, u32) -> Option<Vec<u8>>>(
     cat.commit(s, ops, now_ms).await?;
     Ok(fences)
 }
-pub fn encode_id_loc(group_seq: u64, row_idx: u32) -> IndexValue {
-    IndexValue::Inline([group_seq.to_le_bytes().as_slice(), &row_idx.to_le_bytes()].concat())
-}
-pub fn decode_id_loc(v: &IndexValue) -> Result<(u64, u32)> {
-    let IndexValue::Inline(b) = v else { return Err(Error::Corrupt("invalid _id payload".into())) };
-    let b: &[u8; 12] = b.as_slice().try_into().map_err(|_| Error::Corrupt("bad _id len".into()))?;
-    Ok((u64::from_le_bytes(b[0..8].try_into().unwrap()), u32::from_le_bytes(b[8..12].try_into().unwrap())))
-}
-pub fn id_key(id: &str) -> Key {
-    Key::derive(Domain::Id, &[id.as_bytes()])
-}
-pub async fn write_id_lsm(
-    s: &Store,
-    cat: &StoreCatalog,
-    src: &str,
-    seq: u64,
-    ids: &[&str],
-    now_ms: i64,
-) -> Result<RootFence> {
-    let es = ids.iter().enumerate().map(|(r, id)| (id_key(id), encode_id_loc(seq, r as u32))).collect();
-    let (map_id, run_ref) = (format!("_id/{src}"), format!("index/_id/{src}/l0_g{seq:08}_{now_ms}.lsm"));
-    let fence = write_lsm_run(s, &run_ref, &LsmRun::build(0, es)).await?;
-    cat.commit(s, vec![CommitOp::RegisterKeyMapRun { map_id, level: 0, run_ref }], now_ms).await?;
-    Ok(fence)
-}
-pub async fn probe_id_lsm(
-    s: &Store,
-    cat: &StoreCatalog,
-    src: &str,
-    fences: &BTreeMap<String, RootFence>,
-    ids: &[&str],
-) -> Result<BTreeMap<String, (u64, u32)>> {
-    let runs: Vec<String> =
-        cat.key_map_runs(&format!("_id/{src}")).await?.into_iter().map(|(_, r)| r).collect();
-    let keys: Vec<Key> = ids.iter().map(|&id| id_key(id)).collect();
-    let hits = probe_lsm_batch(s, &runs, fences, &keys).await?;
-    let dec = |(&id, k): (&&str, Key)| hits.get(&k).map(|v| Ok((id.to_owned(), decode_id_loc(v)?)));
-    ids.iter().zip(keys).filter_map(dec).collect()
-}
+pub use crate::compact::{decode_id_loc, encode_id_loc, id_key, probe_id_lsm, write_id_lsm};
 #[cfg(test)]
 #[path = "tests/index.rs"]
 mod tests;

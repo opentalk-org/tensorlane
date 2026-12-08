@@ -351,6 +351,11 @@ pub(crate) async fn read_blob_with_key(
         let key = key.ok_or_else(|| Error::NotFound("standalone blob requires key".into()))?;
         return store.get(&Path::from(fg_model::edge::blob_standalone_path(key)), r).await;
     }
+    if let Some(hit) =
+        super::packs::cached_pack_range(store, span.pack.0, span.off + r.start..span.off + r.end).await
+    {
+        return Ok(hit);
+    }
     if span.off + span.len <= u32::MAX as u64 {
         let desc = fg_model::edge::BlobDesc::packed(
             key.unwrap_or_default(),

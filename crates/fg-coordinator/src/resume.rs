@@ -39,24 +39,24 @@ pub(crate) async fn fill(
     let (chains, reset) = starts_in(s, lease, op_keys).await?;
     lease.state.chains = chains;
     lease.state.stale.extend(reset);
-    if let [n @ Name::View(v)] = names
-        && let Some(Node::View { sql, params }) = plan.graph.nodes.get(n)
-    {
-        let reads = plan.views.get(v);
-        let wave_tables: BTreeSet<&str> = lease
-            .inputs
-            .iter()
-            .filter_map(|i| lease.heads.iter().find(|h| h.1 == i.table).map(|h| h.0.as_str()))
-            .collect();
-        let recomputing_col = reads.is_some_and(|rs| {
-            plan.selection.run.iter().any(|m| {
-                matches!(m, Name::Column { table, .. } if rs.contains(table) && wave_tables.contains(table.as_str()))
-            })
-        });
-        if !recomputing_col {
-            lease.state.view_since = view_since(&s.catalog, lease.table, (sql, params), reads).await?;
+    for n in names {
+        if let Name::View(v) = n
+            && let Some(Node::View { sql, params }) = plan.graph.nodes.get(n)
+        {
+            let tid = lease.heads.iter().find(|h| h.0 == *v).map_or(lease.table, |h| h.1);
+            let reads = plan.views.get(v);
+            let is_col = |m: &Name| matches!(m, Name::Column { table, .. } if reads.is_some_and(|rs| rs.contains(table)));
+            if lease.state.stale.is_empty() || !plan.selection.run.iter().any(is_col) {
+                for vs in view_since(&s.catalog, tid, (sql, params), reads).await? {
+                    if !lease.state.view_since.iter().any(|x| x.0 == vs.0) {
+                        lease.state.view_since.push(vs);
+                    }
+                }
+            }
         }
-    } else if names.iter().all(|n| matches!(n, Name::Rows(_) | Name::Writer { .. }))
+    }
+    if lease.state.view_since.is_empty()
+        && names.iter().all(|n| matches!(n, Name::Rows(_) | Name::Writer { .. }))
         && names.iter().filter(|n| matches!(n, Name::Rows(_))).count() == 1
         && let Some((op_key, input_name)) = names.iter().find_map(|n| match plan.graph.nodes.get(n) {
             Some(node @ Node::Rows { over: None, by: Some(_), op, .. }) if node.streams().len() == 1 => {

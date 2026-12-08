@@ -3,7 +3,7 @@
 
 use crate::catalog::Catalog;
 pub(crate) use crate::stage::{rename_field, retype, rewrite_all};
-use crate::tables::{Run, group_key, group_obj_path, keymap_lookup, read_fragment};
+use crate::tables::{group_key, keymap_lookup, read_fragment};
 use arrow_array::{ArrayRef, BooleanArray, ListArray, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use fg_model::Result;
@@ -12,7 +12,7 @@ use fg_model::formats::Row;
 use fg_model::ids::{FileId, Key, Pos, RowAddr, TableId};
 use fg_model::record::File;
 use fg_store::objstore::Store;
-use fg_store::{commit, ext_parquet, index, store};
+use fg_store::{commit, index, store};
 use futures::stream::{BoxStream, StreamExt};
 use lance::deps::datafusion::arrow::compute::{concat_batches, filter_record_batch};
 use object_store::path::Path;
@@ -162,43 +162,7 @@ pub(crate) async fn filter_deleted(
 
 pub(crate) async fn fragment_schema(store: &Store, catalog: &Catalog, t: TableId) -> Result<Option<Schema>> {
     let Some(h) = catalog.head(t).await? else { return Ok(None) };
-    let files = catalog.files(t, h).await?;
-    let mut schemas = Vec::new();
-    let mut seen_json = std::collections::HashSet::new();
-    for f in files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()) {
-        if let Some(meta) = ext_parquet::parse_ext(f) {
-            schemas.push(ext_parquet::table_schema(&meta)?.as_ref().clone());
-        } else if let Some(json) = f.value_type.as_deref()
-            && seen_json.insert(json)
-            && let Ok(sc) = serde_json::from_str::<Schema>(json)
-        {
-            schemas.push(sc);
-        }
-    }
-    if schemas.is_empty()
-        && let Some(f) = files.iter().rev().find(|f| f.id == f.fragment && f.retired.is_none())
-        && let Ok(b) = read_fragment(store, t, f.id).await
-    {
-        schemas.push(b.schema().as_ref().clone());
-    }
-    if schemas.is_empty() {
-        return Ok(None);
-    }
-    let mut merged = schemas.remove(0);
-    for s in schemas {
-        let mut fs: Vec<Field> = merged.fields().iter().map(|f| (**f).clone()).collect();
-        for f in s.fields() {
-            if let Some(g) = fs.iter_mut().find(|g| g.name() == f.name()) {
-                if let Ok(dt) = fg_store::schema::widen(f.name(), g.data_type(), f.data_type()) {
-                    *g = g.clone().with_data_type(dt);
-                }
-            } else {
-                fs.push((**f).clone());
-            }
-        }
-        merged = Schema::new(fs);
-    }
-    Ok(Some(merged))
+    Ok(catalog.fragment_runs_and_schema(store, t, h).await?.1)
 }
 
 pub(crate) async fn id_addrs(
@@ -211,10 +175,7 @@ pub(crate) async fn id_addrs(
         return Ok(vec![]);
     }
     let Some(h) = catalog.head(t).await? else { return Ok(vec![]) };
-    let files = catalog.files(t, h).await?;
-    let frags: Vec<&File> = files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()).collect();
-    let runs: Vec<Run> =
-        frags.iter().map(|f| Run { path: group_obj_path(t, f.id), tail: f.tail_start..f.tail_end }).collect();
+    let (runs, _) = catalog.fragment_runs_and_schema(store, t, h).await?;
     let keys: Vec<Key> = ids.iter().map(|id| index::id_key(id)).collect();
     let found = keymap_lookup::<Row>(store, &runs, &keys).await?;
     let fids: BTreeSet<FileId> = found.iter().flatten().map(|r| r.file).collect();

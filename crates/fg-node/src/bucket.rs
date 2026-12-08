@@ -106,8 +106,10 @@ impl Buckets {
     }
 
     pub async fn finish(&mut self, sink: &mut dyn Sink) -> Result<()> {
-        for r in self.ranges.values_mut() {
-            r.finish(sink).await?;
+        let mut keys: Vec<u32> = self.ranges.keys().copied().collect();
+        keys.sort_by(|a, b| self.ranges[a].seen_pos().cmp(&self.ranges[b].seen_pos()).then(a.cmp(b)));
+        for k in keys {
+            self.ranges.get_mut(&k).expect("bucket").finish(sink).await?;
         }
         Ok(())
     }

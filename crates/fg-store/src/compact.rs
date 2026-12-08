@@ -338,63 +338,48 @@ pub fn left_join_affected_groups(left: &[(Key, BTreeSet<Key>)], changed: &BTreeS
     let hit = |ks: &BTreeSet<Key>| ks.iter().any(|k| bloom.may_contain_bytes(&k.0) && changed.contains(k));
     left.iter().filter(|(_, ks)| hit(ks)).map(|(g, _)| *g).collect()
 }
-pub async fn probe_lsm_slice(
-    store: &Store,
-    path: &Path,
-    slice: std::ops::Range<u64>,
-    keys: &[Key],
-) -> Result<BTreeMap<Key, IndexValue>> {
-    use crate::index::{LSM_MAGIC, LsmFooter, decode_lsm_block, parse_lsm_footer};
-    use std::sync::{Arc, Mutex, OnceLock};
-    if keys.is_empty() || slice.end.saturating_sub(slice.start) < 16 {
-        return Ok(BTreeMap::new());
-    }
-    type FtCache = std::collections::HashMap<(String, String, u64, u64), (Arc<LsmFooter>, Option<Bytes>)>;
-    static FT: OnceLock<Mutex<FtCache>> = OnceLock::new();
-    let ck = (store.url().as_str().to_owned(), path.to_string(), slice.start, slice.end);
-    let (ft, whole) = match { FT.get_or_init(Default::default).lock().unwrap().get(&ck).cloned() } {
-        Some(hit) => hit,
-        None => {
-            let t0 = slice.end.saturating_sub(65536).max(slice.start);
-            let tail = store.get(path, t0..slice.end).await?;
-            if tail.len() < 8 || &tail[tail.len() - 4..] != LSM_MAGIC {
-                return Err(Error::Corrupt("invalid FGLM magic".into()));
-            }
-            let flen = u32::from_le_bytes(tail[tail.len() - 8..tail.len() - 4].try_into().unwrap()) as u64;
-            let fstart = slice.end.checked_sub(8 + flen).ok_or_else(|| Error::Corrupt("bad FGLM".into()))?;
-            let fb = if fstart >= t0 {
-                tail.slice((fstart - t0) as usize..tail.len() - 8)
-            } else {
-                store.get(path, fstart..slice.end - 8).await?
-            };
-            let entry = (Arc::new(parse_lsm_footer(&fb)?), (t0 == slice.start).then_some(tail));
-            let mut g = FT.get_or_init(Default::default).lock().unwrap();
-            let _ = (g.len() >= 4096).then(|| g.clear());
-            g.insert(ck, entry.clone());
-            entry
-        }
-    };
-    let mut by_blk: BTreeMap<usize, Vec<Key>> = BTreeMap::new();
-    for &k in keys.iter().filter(|&&k| !ft.block_fences.is_empty() && ft.may_contain(k)) {
-        let bi = ft.block_fences.partition_point(|(fk, _, _)| *fk <= k).saturating_sub(1);
-        by_blk.entry(bi).or_default().push(k);
-    }
-    let mut found = BTreeMap::new();
-    for (bi, bkeys) in by_blk {
-        let (_, off, len) = ft.block_fences[bi];
-        let blk = match &whole {
-            Some(b) => b.slice(off as usize..(off + len) as usize),
-            None => store.get(path, slice.start + off as u64..slice.start + (off + len) as u64).await?,
-        };
-        let es = decode_lsm_block(&blk)?;
-        for k in bkeys {
-            if let Ok(i) = es.binary_search_by_key(&k, |(ek, _)| *ek) {
-                found.insert(k, es[i].1.clone());
-            }
-        }
-    }
-    Ok(found)
+pub fn encode_id_loc(group_seq: u64, row_idx: u32) -> fg_model::edge::IndexValue {
+    fg_model::edge::IndexValue::Inline([group_seq.to_le_bytes().as_slice(), &row_idx.to_le_bytes()].concat())
 }
+pub fn decode_id_loc(v: &fg_model::edge::IndexValue) -> Result<(u64, u32)> {
+    let fg_model::edge::IndexValue::Inline(b) = v else {
+        return Err(Error::Corrupt("invalid _id payload".into()));
+    };
+    let b: &[u8; 12] = b.as_slice().try_into().map_err(|_| Error::Corrupt("bad _id len".into()))?;
+    Ok((u64::from_le_bytes(b[0..8].try_into().unwrap()), u32::from_le_bytes(b[8..12].try_into().unwrap())))
+}
+pub fn id_key(id: &str) -> Key {
+    Key::derive(fg_model::ids::Domain::Id, &[id.as_bytes()])
+}
+pub async fn write_id_lsm(
+    s: &Store,
+    cat: &StoreCatalog,
+    src: &str,
+    seq: u64,
+    ids: &[&str],
+    now_ms: i64,
+) -> Result<crate::index::RootFence> {
+    let es = ids.iter().enumerate().map(|(r, id)| (id_key(id), encode_id_loc(seq, r as u32))).collect();
+    let (map_id, run_ref) = (format!("_id/{src}"), format!("index/_id/{src}/l0_g{seq:08}_{now_ms}.lsm"));
+    let fence = crate::index::write_lsm_run(s, &run_ref, &crate::index::LsmRun::build(0, es)).await?;
+    cat.commit(s, vec![CommitOp::RegisterKeyMapRun { map_id, level: 0, run_ref }], now_ms).await?;
+    Ok(fence)
+}
+pub async fn probe_id_lsm(
+    s: &Store,
+    cat: &StoreCatalog,
+    src: &str,
+    fences: &BTreeMap<String, crate::index::RootFence>,
+    ids: &[&str],
+) -> Result<BTreeMap<String, (u64, u32)>> {
+    let runs: Vec<String> =
+        cat.key_map_runs(&format!("_id/{src}")).await?.into_iter().map(|(_, r)| r).collect();
+    let keys: Vec<Key> = ids.iter().map(|&id| id_key(id)).collect();
+    let hits = crate::index::probe_lsm_batch(s, &runs, fences, &keys).await?;
+    let dec = |(&id, k): (&&str, Key)| hits.get(&k).map(|v| Ok((id.to_owned(), decode_id_loc(v)?)));
+    ids.iter().zip(keys).filter_map(dec).collect()
+}
+pub use crate::lancefile::{probe_lsm_slice, probe_lsm_slices};
 #[cfg(test)]
 #[path = "tests/compact.rs"]
 mod tests;

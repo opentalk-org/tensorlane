@@ -15,7 +15,6 @@ use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, atomic::Ordering::Relaxed};
 use tokio::sync::oneshot;
-
 type Heard = oneshot::Receiver<()>;
 const IN_FLIGHT: usize = 8;
 pub const ADDR: &str = "_rowaddr";
@@ -31,12 +30,10 @@ struct Out {
     routed: Vec<Msg>,
     wake: Option<Arc<tokio::sync::Notify>>,
 }
-
 struct Shared {
     columns: Vec<Column<'static>>,
     out: Mutex<Out>,
 }
-
 impl Shared {
     fn routed(&self, msg: Msg) {
         let mut out = self.out.lock().unwrap();
@@ -284,14 +281,16 @@ impl Driver for Cell {
             match ev.msg {
                 Msg::Rows { batch, file } => {
                     sink.read(&[file]);
+                    crate::storage::prefetch_blobs(&sink.store, &batch);
                     let mut start = sink.starting.take();
                     let (probe, mut at) = (shared.columns[0].probed(&batch).await?, 0);
                     let (misses, bytes) =
                         (probe.hits.iter().filter(|h| h.is_none()).count(), batch.get_array_memory_size());
-                    let want =
-                        if misses > 0 { (misses / 512).max((bytes / (2 << 20)).min(misses)) } else { 0 };
-                    if want > 0 {
-                        shared.columns[0].slots.warm(want);
+                    if misses > 0 {
+                        let want = (misses / 512).max((bytes / (2 << 20)).min(misses));
+                        if want > 0 {
+                            shared.columns[0].slots.warm(want);
+                        }
                     }
                     let huge = bytes >= 32 << 20;
                     while at < batch.num_rows() {

@@ -63,6 +63,10 @@ pub(crate) struct Range {
 }
 
 impl Range {
+    pub(crate) fn seen_pos(&self) -> Option<&Pos> {
+        self.seen.values().max()
+    }
+
     pub fn new(spec: Spec, host: Arc<dyn Host>, start: Start) -> Range {
         let hit = start.links.iter().any(|l| l.k + 1 == start.from && l.state.is_none());
         let past = start.links.iter().filter(|l| l.k < start.from).cloned().collect();

@@ -43,20 +43,22 @@ pub(crate) async fn table_schema_with(
             fields.push(Field::new(n, dt, nu));
         }
     }
-    let files = catalog.files(t, v).await?;
     let recipes = catalog.recipes(t).await?;
-    for cf in files.iter().filter(|f| f.id != f.fragment && f.retired.is_none()) {
-        let Some(col) = cf.column_name.as_deref() else { continue };
-        if recipes.iter().rev().find(|r| r.column_name == col).is_some_and(|r| Some(r.op_key) != cf.op_key) {
-            continue;
-        }
-        if fields.iter().any(|f| f.name() == col) {
-            continue;
-        }
-        if let Some(vt) = cf.value_type.as_deref()
-            && let Ok(f) = fg_store::schema::field_of(col, Some(vt))
-        {
-            fields.push(f);
+    if !recipes.is_empty() {
+        for cf in catalog.files(t, v).await?.iter().filter(|f| f.id != f.fragment && f.retired.is_none()) {
+            let Some(col) = cf.column_name.as_deref() else { continue };
+            let stale = recipes
+                .iter()
+                .rev()
+                .find(|r| r.column_name == col)
+                .is_some_and(|r| Some(r.op_key) != cf.op_key);
+            if !stale
+                && !fields.iter().any(|f| f.name() == col)
+                && let Some(Ok(f)) =
+                    cf.value_type.as_deref().map(|vt| fg_store::schema::field_of(col, Some(vt)))
+            {
+                fields.push(f);
+            }
         }
     }
     for (col, op_key) in pending_cols
