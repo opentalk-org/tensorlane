@@ -297,7 +297,7 @@ fn enclosing_options(prefix: &str) -> Option<&'static [&'static str]> {
                 let name =
                     &s[s.rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_').map_or(0, |p| p + 1)..];
                 return Some(match name {
-                    "tune" => &["batch", "concurrency", "timeout", "retries", "profile"],
+                    "tune" => &["batch", "concurrency", "timeout", "retries", "profile", "cache"],
                     "worker" => &["ops", "vram", "ram", "cpu", "count", "hosts"],
                     "Batch" => &["max_items", "max_cost", "cost", "wait"],
                     "run" => &["keep", "refresh", "limit", "follow", "tag", "scratch", "replace"],

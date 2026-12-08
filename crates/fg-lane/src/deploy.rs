@@ -6,6 +6,7 @@ use crate::plan::{Lowered, RunSpec, callee_name, expr_path, find_arg, is_call_op
 use crate::pyast::PyParam;
 use crate::tvar::{eval_num_with, eval_size_with, eval_str_list_with, eval_str_with};
 use fg_logic::ir::{BatchSpec, Exec, Node, OpSpec, Param, Store, Target};
+use fg_model::edge::CacheMode;
 use fg_model::ids::{Domain, Key};
 use fg_model::rpc::{Listing, RunOptions, Slice, SliceRows, TableOptions, WorkerDef};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -340,6 +341,13 @@ pub(crate) fn fill_default_worker(out: &mut Lowered) {
         .collect();
     out.workers[idx].ops = unassigned.into_iter().map(|op| Listing { op, graph: None }).collect();
 }
+fn parse_cache_mode(args: &[Arg], vars: &BTreeMap<String, Expr>) -> Option<CacheMode> {
+    match find_arg(args, "cache").and_then(|a| eval_str_with(&a.value, vars)).as_deref() {
+        Some("value") => Some(CacheMode::Value),
+        Some("group") => Some(CacheMode::Group),
+        _ => None,
+    }
+}
 pub(crate) fn collect_deploy_config(
     base_dir: &Path,
     items: &[Item],
@@ -360,14 +368,21 @@ pub(crate) fn collect_deploy_config(
                 collect_fallbacks(base_dir, args, vars, &mut out.fallback_stores);
             }
             Item::Tune { targets, args, .. } => {
-                let e = parse_exec(args, vars);
-                targets.iter().filter_map(expr_path).for_each(|n| _ = tunes.insert(n, e.clone()));
+                let (e, cm) = (parse_exec(args, vars), parse_cache_mode(args, vars));
+                for n in targets.iter().filter_map(expr_path) {
+                    if let Some(m) = cm {
+                        out.op_cache_modes.insert(n.clone(), m);
+                    }
+                    tunes.insert(n, e.clone());
+                }
             }
             Item::Storage { target, args, .. } => {
                 if let Some(n) = expr_path(target) {
                     storage.insert(n.clone(), parse_storage_opts(base_dir, args, vars));
                     if let Some(Expr::Lit(Lit::Bool(b), _)) = find_arg(args, "cache").map(|a| &a.value) {
                         cache_overrides.insert(n, *b);
+                    } else if let Some(m) = parse_cache_mode(args, vars) {
+                        out.op_cache_modes.insert(n, m);
                     }
                 }
                 collect_fallbacks(base_dir, args, vars, &mut out.fallback_stores);

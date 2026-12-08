@@ -5,6 +5,7 @@
 use crate::objstore::{Store, store_error};
 use crate::ve_commit::VeCatalog;
 use crate::ve_index::{LsmRun, write_lsm_run};
+use crate::ve_sql::{EdgeSource, VeRunSnapshot};
 use crate::ve_store::{
     EpackBuilder, blob_pack_path, compute_group_stats, encode_batch, put_with_tail_json, read_edge,
     read_epack_edge, read_group, read_spilled_deletion, write_edge, write_group, write_supergroup_stats,
@@ -12,12 +13,15 @@ use crate::ve_store::{
 use arrow_array::{BooleanArray, RecordBatch};
 use bytes::Bytes;
 use fg_logic::value_edge::{plan_fenced_gc, supergroup_hash};
-use fg_model::edge::{CommitOp, DelBitmap, IndexValue};
+use fg_model::edge::{
+    CommitOp, DelBitmap, GcBudget, IndexValue, RunSnapshotEntry, deletion_path, edge_path, group_path,
+};
 use fg_model::ids::Key;
 use fg_model::{Error, Result};
 use futures::TryStreamExt;
 use object_store::{ObjectStore, path::Path};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GcReport {
@@ -46,14 +50,13 @@ pub async fn execute_fenced_gc(
         retention_ms,
         active_min_lease_start_ms,
         dry_run,
-        None,
-        None,
+        GcBudget::default(),
     )
     .await
 }
 
-/// Executes Phase 1 of 2-Phase Fenced GC with optional `max_bytes` / `max_containers` caps
-/// and batched `store.delete(paths)`.
+/// Executes Phase 1 of 2-Phase Fenced GC with optional `GcBudget` (`max_bytes`, `max_containers`,
+/// `max_duration_ms`), batched `store.delete(paths)`, and post-delete tombstone pruning.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_fenced_gc_budgeted(
     store: &Store,
@@ -64,26 +67,32 @@ pub async fn execute_fenced_gc_budgeted(
     retention_ms: i64,
     active_min_lease_start_ms: Option<i64>,
     dry_run: bool,
-    max_bytes: Option<u64>,
-    max_containers: Option<usize>,
+    budget: GcBudget,
 ) -> Result<GcReport> {
+    let start = Instant::now();
+    let timed_out = || budget.max_duration_ms.is_some_and(|ms| start.elapsed().as_millis() as u64 >= ms);
     let tombstones = catalog.tombstones().await?;
     let mut live_with_pins = live.clone();
     live_with_pins.extend(catalog.external_pins().await?);
     let plan =
         plan_fenced_gc(owned, &live_with_pins, &tombstones, now_ms, retention_ms, active_min_lease_start_ms);
     let mut to_delete = plan.to_delete;
-    if let Some(cap) = max_containers {
+    if let Some(cap) = budget.max_containers {
         to_delete.truncate(cap);
     }
-    if let Some(budget) = max_bytes {
+    if budget.max_bytes.is_some() || budget.max_duration_ms.is_some() {
         let (mut kept, mut used) = (Vec::new(), 0u64);
         for p in to_delete {
-            let sz = store.head(&Path::from(p.as_str())).await?.unwrap_or(0);
-            if used.saturating_add(sz) > budget {
+            if timed_out() {
                 break;
             }
-            used += sz;
+            if let Some(max_b) = budget.max_bytes {
+                let sz = store.head(&Path::from(p.as_str())).await?.unwrap_or(0);
+                if used.saturating_add(sz) > max_b {
+                    break;
+                }
+                used += sz;
+            }
             kept.push(p);
         }
         to_delete = kept;
@@ -91,7 +100,7 @@ pub async fn execute_fenced_gc_budgeted(
     if dry_run {
         return Ok(GcReport { tombstoned: plan.to_tombstone, deleted: to_delete });
     }
-    if !plan.to_tombstone.is_empty() {
+    if !plan.to_tombstone.is_empty() && !timed_out() {
         let ops = plan
             .to_tombstone
             .iter()
@@ -99,8 +108,11 @@ pub async fn execute_fenced_gc_budgeted(
             .collect();
         catalog.commit(store, ops, now_ms).await?;
     }
-    if !to_delete.is_empty() {
+    if !to_delete.is_empty() && !timed_out() {
         store.delete(to_delete.iter().map(|p| Path::from(p.as_str())).collect()).await?;
+        catalog.prune_tombstones(&to_delete).await?;
+    } else if timed_out() {
+        to_delete.clear();
     }
     Ok(GcReport { tombstoned: plan.to_tombstone, deleted: to_delete })
 }
@@ -113,7 +125,10 @@ pub async fn sweep_orphans(
     max_deletes: usize,
     min_age_ms: i64,
     now_ms: i64,
+    max_duration_ms: Option<u64>,
 ) -> Result<Vec<String>> {
+    let start = Instant::now();
+    let timed_out = || max_duration_ms.is_some_and(|ms| start.elapsed().as_millis() as u64 >= ms);
     let locs: Vec<Path> = store
         .inner
         .list(Some(&Path::from(prefix)))
@@ -124,8 +139,15 @@ pub async fn sweep_orphans(
         .try_collect()
         .await
         .map_err(store_error)?;
-    let to_del: Vec<Path> =
-        locs.into_iter().filter(|l| !known.contains(&l.to_string())).take(max_deletes).collect();
+    let mut to_del = Vec::new();
+    for l in locs {
+        if to_del.len() >= max_deletes || timed_out() {
+            break;
+        }
+        if !known.contains(&l.to_string()) {
+            to_del.push(l);
+        }
+    }
     let deleted: Vec<String> = to_del.iter().map(ToString::to_string).collect();
     if !to_del.is_empty() {
         store.delete(to_del).await?;
@@ -317,6 +339,30 @@ pub async fn repack_sparse_blob_pack(
         )
         .await?;
     Ok(pack_path)
+}
+
+pub(crate) fn extract_snapshot_refs(raw: &[u8], live: &mut BTreeSet<String>) {
+    if let Ok(entries) = serde_json::from_slice::<Vec<RunSnapshotEntry>>(raw) {
+        for e in entries {
+            live.extend(e.supergroups.iter().map(|&g| group_path(g)));
+            for &g in &e.supergroups {
+                live.extend(e.edges.iter().map(|&(_, k)| edge_path(k, g)));
+            }
+            let p = |(n, _): (String, _)| (n.starts_with("epacks/") || n.starts_with("edges/")).then_some(n);
+            live.extend(e.edges.into_iter().filter_map(p));
+        }
+    } else if let Ok(snap) = serde_json::from_slice::<VeRunSnapshot>(raw) {
+        for b in snap.into_values().flatten() {
+            live.insert(group_path(b.group));
+            if let DelBitmap::Spilled { hash, .. } = b.del_bitmap {
+                live.insert(deletion_path(hash));
+            }
+            live.extend(b.edge_overrides.into_values().map(|s| match s {
+                EdgeSource::EdgeFile(e) => edge_path(e, b.group),
+                EdgeSource::Epack { epack_ref, .. } => epack_ref,
+            }));
+        }
+    }
 }
 
 #[cfg(test)]

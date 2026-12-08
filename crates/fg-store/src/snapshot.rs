@@ -221,7 +221,15 @@ pub async fn recover(cat: Catalog, store: &Store, newest: Option<Newest>) -> Res
         return Err(Error::Invalid(format!("restore wrote {restored:?}, the catalog is {file:?}")));
     }
     let cat = Catalog::open(file.to_str().ok_or_else(|| Error::Invalid(format!("{file:?}")))?).await?;
-    crate::reconcile::reconcile(store, &cat).await?;
+    let mut covered = counter(&cat, "rounds").await?;
+    for (round, path) in listed(store).await? {
+        if round >= covered {
+            let edits: Vec<(TableId, CatalogEdit)> = serde_json::from_slice(&whole(store, &path).await?)
+                .map_err(|e| Error::Corrupt(e.to_string()))?;
+            cat.commit(&crate::catalog::RoundRecord { edits, ..Default::default() }).await?;
+            covered = round + 1;
+        }
+    }
     Ok(cat)
 }
 

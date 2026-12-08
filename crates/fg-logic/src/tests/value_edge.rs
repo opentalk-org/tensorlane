@@ -1,5 +1,5 @@
 use crate::value_edge::*;
-use fg_model::edge::{DoneBits, FnIndexMode};
+use fg_model::edge::{CacheMode, DoneBits, FnIndexMode};
 use fg_model::ids::{Domain, Key};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -71,7 +71,7 @@ fn sql_tier_classification_matches_v3_rules() {
 
     assert_eq!(
         classify_sql(SqlOp::OrderBy { has_limit: false, order_sensitive_consumer: false }).tier,
-        SqlTier::Tier1ZeroCopy
+        SqlTier::OrderByLazy
     );
     assert_eq!(
         classify_sql(SqlOp::OrderBy { has_limit: false, order_sensitive_consumer: true }).tier,
@@ -145,20 +145,37 @@ fn supergroup_plan_skips_completed_bits() {
 
 #[test]
 fn index_mode_hysteresis_requires_two_consecutive_steady_batches() {
+    // Explicit CacheMode overrides take effect immediately even on tiny batches.
+    assert_eq!(
+        decide_index_mode_hysteresis(FnIndexMode::GroupOnly, 1, 1, 1, true, Some(CacheMode::Value)),
+        (FnIndexMode::ValueIndexed, 0)
+    );
+    assert_eq!(
+        decide_index_mode_hysteresis(FnIndexMode::ValueIndexed, 1, 9000, 1, false, Some(CacheMode::Group)),
+        (FnIndexMode::GroupOnly, 0)
+    );
     // Noisy tiny batch does not advance streak.
-    assert_eq!(decide_index_mode_hysteresis(FnIndexMode::GroupOnly, 0, 2000, 1), (FnIndexMode::GroupOnly, 0));
+    assert_eq!(
+        decide_index_mode_hysteresis(FnIndexMode::GroupOnly, 0, 2000, 1, true, None),
+        (FnIndexMode::GroupOnly, 0)
+    );
     // First steady-state expensive batch advances streak to 1 without flipping.
-    let (m, s) = decide_index_mode_hysteresis(FnIndexMode::GroupOnly, 0, 800, 64);
+    let (m, s) = decide_index_mode_hysteresis(FnIndexMode::GroupOnly, 0, 800, 64, true, None);
     assert_eq!((m, s), (FnIndexMode::GroupOnly, 1));
     // Cheap steady-state batch resets streak to 0.
-    assert_eq!(decide_index_mode_hysteresis(m, s, 100, 64), (FnIndexMode::GroupOnly, 0));
-    // Two consecutive expensive steady-state batches latch ValueIndexed.
-    let (m, s) = decide_index_mode_hysteresis(FnIndexMode::GroupOnly, 0, 600, 128);
+    assert_eq!(decide_index_mode_hysteresis(m, s, 100, 64, true, None), (FnIndexMode::GroupOnly, 0));
+    // Two consecutive expensive steady-state batches latch ValueIndexed (remote 500 us threshold).
+    let (m, s) =
+        decide_index_mode_hysteresis(FnIndexMode::GroupOnly, 0, 600, 128, true, Some(CacheMode::Auto));
     assert_eq!((m, s), (FnIndexMode::GroupOnly, 1));
-    let (m, s) = decide_index_mode_hysteresis(m, s, 700, 128);
+    let (m, s) = decide_index_mode_hysteresis(m, s, 700, 128, true, Some(CacheMode::Auto));
     assert_eq!((m, s), (FnIndexMode::ValueIndexed, 0));
     // Single cheap blip does not oscillate back.
-    assert_eq!(decide_index_mode_hysteresis(m, s, 50, 128), (FnIndexMode::ValueIndexed, 1));
+    assert_eq!(decide_index_mode_hysteresis(m, s, 50, 128, true, None), (FnIndexMode::ValueIndexed, 1));
+    // Local store uses 50 us threshold (100 us is expensive locally, cheap remotely).
+    let (m, s) = decide_index_mode_hysteresis(FnIndexMode::GroupOnly, 0, 100, 128, false, None);
+    assert_eq!((m, s), (FnIndexMode::GroupOnly, 1));
+    assert_eq!(decide_index_mode_hysteresis(m, s, 100, 128, false, None), (FnIndexMode::ValueIndexed, 0));
 }
 
 #[test]

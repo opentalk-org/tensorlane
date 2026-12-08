@@ -391,3 +391,56 @@ fn extracts_version_as_of_and_guards_from_store_targets() {
         .to_string();
     assert!(der_err.contains("derived") || der_err.contains("from_store"), "{der_err}");
 }
+
+#[test]
+fn rewrites_scoped_sql_tables_case_insensitively_and_safely() {
+    let tables = std::collections::BTreeMap::from([
+        ("clips".to_owned(), "proj.clips".to_owned()),
+        ("scores".to_owned(), "proj.scores".to_owned()),
+        ("fg".to_owned(), "proj.fg".to_owned()),
+    ]);
+
+    assert_eq!(
+        rewrite_scoped_tables("select * from   clips  left join\tscores on clips.id = scores.id", &tables),
+        "select * from   \"proj.clips\"  left join\t\"proj.scores\" on clips.id = scores.id"
+    );
+    assert_eq!(
+        rewrite_scoped_tables("SELECT 'from clips', \"join scores\" FROM\n  CLIPS", &tables),
+        "SELECT 'from clips', \"join scores\" FROM\n  \"proj.clips\""
+    );
+    assert_eq!(
+        rewrite_scoped_tables("SELECT * FROM clips_v2 JOIN my_scores ON clips_v2.id = my_scores.id", &tables),
+        "SELECT * FROM clips_v2 JOIN my_scores ON clips_v2.id = my_scores.id"
+    );
+    assert_eq!(
+        rewrite_scoped_tables("SELECT t.from FROM (SELECT * FROM clips) c JOIN fg.tables t ON 1=1", &tables),
+        "SELECT t.from FROM (SELECT * FROM \"proj.clips\") c JOIN fg.tables t ON 1=1"
+    );
+    assert_eq!(
+        rewrite_scoped_tables("SELECT * -- from clips\nFROM /* join scores */ clips", &tables),
+        "SELECT * -- from clips\nFROM /* join scores */ \"proj.clips\""
+    );
+}
+
+#[test]
+fn store_gc_defaults_to_ve_gc_unless_cluster_or_cache() {
+    let gc_sub = |args: &[&str]| {
+        let m = parse(args).unwrap();
+        let sub = m.subcommand_matches("store").unwrap().subcommand_matches("gc").unwrap();
+        (
+            is_ve_gc(sub),
+            sub.get_one::<String>("older_than").cloned(),
+            sub.get_flag("dry_run"),
+            sub.get_one::<String>("budget").cloned(),
+            sub.get_one::<String>("max_bytes").cloned(),
+        )
+    };
+
+    assert_eq!(gc_sub(&["store", "gc"]), (true, None, false, None, None));
+    assert_eq!(gc_sub(&["store", "gc", "--store", "/tmp/ve"]), (true, None, false, None, None));
+    assert_eq!(
+        gc_sub(&["store", "gc", "--cluster", "http://127.0.0.1:7700"]),
+        (false, None, false, None, None)
+    );
+    assert_eq!(gc_sub(&["store", "gc", "--cache"]), (false, None, false, None, None));
+}

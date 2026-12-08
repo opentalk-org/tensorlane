@@ -206,7 +206,10 @@ let filtered $= sql`SELECT _id, id, x FROM ${items} WHERE x > 5`
             .unwrap();
     assert_eq!(exp_sql.bucket, fg_lane::DriftBucket::Stale);
     assert!(
-        exp_sql.root_causes.iter().any(|c| c.reason.contains("SQL view definition changed")),
+        exp_sql
+            .root_causes
+            .iter()
+            .any(|c| c.reason.contains("SQL view definition changed") || c.reason == "stalerecipe"),
         "{:?}",
         exp_sql.root_causes
     );

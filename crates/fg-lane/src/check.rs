@@ -127,20 +127,29 @@ impl Checker {
         name
     }
     fn sql_single_root(&self, parts: &[SqlPart]) -> Option<String> {
-        let mut refs = BTreeSet::new();
+        let up = crate::plan::clean_sql_upper(parts);
+        if crate::plan::has_kw(&up, "JOIN")
+            || crate::plan::has_kw(&up, "DISTINCT")
+            || crate::plan::has_kw(&up, "LIMIT")
+            || crate::plan::has_kw_seq(&up, &["GROUP", "BY"])
+        {
+            return None;
+        }
+        let (mut raw_refs, mut roots) = (BTreeSet::new(), BTreeSet::new());
         for part in parts {
             let SqlPart::Interp(e) = part else { continue };
-            match e {
-                Expr::Ident(n, _) => _ = refs.insert(self.resolve_root(n).to_string()),
-                Expr::VersionAt { base, .. } => {
-                    if let Expr::Ident(n, _) = base.as_ref() {
-                        refs.insert(self.resolve_root(n).to_string());
-                    }
-                }
+            let name = match e {
+                Expr::Ident(n, _) => n,
+                Expr::VersionAt { base, .. } => match base.as_ref() {
+                    Expr::Ident(n, _) => n,
+                    _ => return None,
+                },
                 _ => return None,
-            }
+            };
+            raw_refs.insert(name.as_str());
+            roots.insert(self.resolve_root(name).to_string());
         }
-        (refs.len() == 1).then(|| refs.into_iter().next().unwrap())
+        (raw_refs.len() == 1 && roots.len() == 1).then(|| roots.into_iter().next().unwrap())
     }
     fn inspect_imports(&mut self, items: &[Item]) {
         let mut cache: HashMap<PathBuf, PyModule> = HashMap::new();
@@ -731,8 +740,8 @@ impl Checker {
                         op.local_name
                     ),
                 );
-            } else if let Expr::Field { base, .. } = &a.value
-                && let Expr::Ident(tbl, _) = base.as_ref()
+            } else if matches!(a.value, Expr::Field { .. })
+                && let Some(tbl) = crate::dag::root_ident(&a.value)
                 && (cur.is_some_and(|(n, _)| n == tbl) || self.report.tables.contains_key(tbl))
             {
                 roots.push(self.resolve_root(tbl).to_string());

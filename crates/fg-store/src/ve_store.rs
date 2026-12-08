@@ -1,5 +1,4 @@
-//! Value-Edge storage: groups, edges, range-GET `.epack`s, multi-blob `.pack`s,
-//! Parquet supergroup stats & run snapshots, and Zstd masks/deletions.
+//! Value-Edge storage: groups, edges, `.epack`s, `.pack`s, Parquet stats/snapshots, masks, deletions, offsets.
 
 use crate::Ctx;
 use crate::objstore::{Store, store_error};
@@ -9,27 +8,22 @@ use arrow_array::{Array, BinaryArray, Float64Array, Int64Array, RecordBatch, Str
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use fg_logic::value_edge::resolve_pack_redirect;
-use fg_model::edge::*;
-use fg_model::ids::{Domain, Key};
-use fg_model::{Error, Result};
+use fg_model::{Error, Result, edge::*, ids::Domain, ids::Key};
 use lance::deps::datafusion::arrow::ipc::{reader::FileReader, writer::FileWriter};
 use object_store::{ObjectStoreExt, path::Path};
 use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
-use std::collections::BTreeMap;
-use std::io::Cursor;
-use std::sync::Arc;
+use std::{collections::BTreeMap, io::Cursor, sync::Arc};
 
 pub use crate::ve_compact::{GcReport, execute_fenced_gc, execute_fenced_gc_budgeted, sweep_orphans};
 const DEL_ZSTD_MAGIC: &[u8; 4] = b"FGDZ";
+const CHILD_OFF_MAGIC: &[u8; 4] = b"FGCO";
 type BlobIdx = BTreeMap<Key, (u64, u32, u32)>;
 pub(crate) fn zstd_pack(raw: &[u8]) -> Result<Vec<u8>> {
     zstd::bulk::compress(raw, 3).ctx("zstd compress")
 }
 pub(crate) fn zstd_unpack(packed: &[u8]) -> Result<Vec<u8>> {
-    let sz = zstd::zstd_safe::get_frame_content_size(packed)
-        .ok()
-        .flatten()
-        .ok_or_else(|| Error::Corrupt("zstd frame missing size".into()))?;
+    let sz = zstd::zstd_safe::get_frame_content_size(packed).ok().flatten();
+    let sz = sz.ok_or_else(|| Error::Corrupt("zstd frame missing size".into()))?;
     zstd::bulk::decompress(packed, sz as usize).ctx("zstd decompress")
 }
 async fn get_all(store: &Store, path: &str) -> Result<Bytes> {
@@ -49,10 +43,8 @@ pub(crate) async fn put_with_tail_json<T: serde::Serialize>(
 }
 async fn read_tail_json<T: serde::de::DeserializeOwned>(store: &Store, path: &Path) -> Result<T> {
     let size = store.head(path).await?.ok_or_else(|| Error::NotFound(path.to_string()))?;
-    if size < 4 {
-        return Err(Error::Corrupt(format!("truncated footer in {path}")));
-    }
-    let tail_start = size.saturating_sub(4096);
+    let tail_start = size.checked_sub(4).ok_or_else(|| Error::Corrupt(format!("truncated {path}")))?;
+    let tail_start = tail_start.saturating_sub(4092);
     let tail = store.inner.get_range(path, tail_start..size).await.map_err(store_error)?;
     let flen = u32::from_le_bytes(tail[tail.len() - 4..].try_into().unwrap()) as u64;
     let fstart = size.checked_sub(4 + flen).ok_or_else(|| Error::Corrupt("bad footer len".into()))?;
@@ -78,19 +70,16 @@ fn read_parquet_blob(raw: Bytes) -> Result<Option<Vec<u8>>> {
     }
     let mut r = ParquetRecordBatchReaderBuilder::try_new(raw).ctx("pq open")?.build().ctx("pq")?;
     let Some(b) = r.next().transpose().ctx("pq batch")? else { return Ok(None) };
-    let arr =
-        b.column(0).as_any().downcast_ref::<BinaryArray>().ok_or_else(|| Error::Corrupt("pq col".into()))?;
-    Ok(Some(arr.value(0).to_vec()))
+    let a = b.column(0).as_any().downcast_ref::<BinaryArray>().ok_or_else(|| Error::Corrupt("pq".into()))?;
+    Ok(Some(a.value(0).to_vec()))
 }
 pub fn blob_pack_path(pack_id: u64) -> String {
     format!("blobs/{:02x}/{pack_id:016x}.pack", pack_id & 0xff)
 }
 pub fn parse_blob_pack_id(path: &str) -> Option<u64> {
     let rest = path.strip_prefix("blobs/")?.strip_suffix(".pack")?;
-    if let Some(dec) = rest.strip_prefix('p') {
-        return dec.parse::<u64>().ok();
-    }
-    u64::from_str_radix(rest.split_once('/')?.1, 16).ok()
+    rest.strip_prefix('p')
+        .map_or_else(|| u64::from_str_radix(rest.split_once('/')?.1, 16).ok(), |d| d.parse().ok())
 }
 pub fn encode_batch(batch: &RecordBatch) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
@@ -111,8 +100,8 @@ pub fn compute_group_stats(group: Key, batch: &RecordBatch, col_idx: usize) -> G
             if !v.is_finite() {
                 s.non_finite_count += 1;
             } else {
-                s.min_f64 = Some(s.min_f64.map_or(v, |m| m.min(v)));
-                s.max_f64 = Some(s.max_f64.map_or(v, |m| m.max(v)));
+                (s.min_f64, s.max_f64) =
+                    (Some(s.min_f64.map_or(v, |m| m.min(v))), Some(s.max_f64.map_or(v, |m| m.max(v))));
             }
         }
     } else if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
@@ -128,6 +117,14 @@ pub fn compute_group_stats(group: Key, batch: &RecordBatch, col_idx: usize) -> G
         (s.min_str, s.max_str) = (lo.map(str::to_owned), hi.map(str::to_owned));
     }
     s
+}
+pub fn compute_all_group_stats(group: Key, batch: &RecordBatch) -> BTreeMap<String, GroupStats> {
+    let sc = batch.schema();
+    sc.fields()
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name().clone(), compute_group_stats(group, batch, i)))
+        .collect()
 }
 pub async fn write_group(store: &Store, batch: &RecordBatch) -> Result<(Key, GroupStats)> {
     let raw = encode_batch(batch)?;
@@ -229,39 +226,38 @@ pub async fn write_heavy_blob(store: &Store, pack_id: u64, data: Bytes) -> Resul
     }
     Ok(desc)
 }
-/// Reads heavy media via 1-RTT `BlobDesc` hint, falling back on `NotFound` to `blob_index`,
-/// persisted `blob_index` LSM runs, and `pack_redirect` tail lookup.
+/// Reads heavy media via 1-RTT `BlobDesc` hint, falling back to `blob_index` / `pack_redirect`.
 pub async fn read_heavy_blob(
     s: &Store,
-    desc: BlobDesc,
+    d: BlobDesc,
     idx: &BlobIdx,
     cat: Option<&VeCatalog>,
 ) -> Result<Bytes> {
-    if desc.is_standalone() {
-        return get_all(s, &blob_standalone_path(desc.blob_hash)).await;
+    if d.is_standalone() {
+        return get_all(s, &blob_standalone_path(d.blob_hash)).await;
     }
     let rng = |off: u32, len: u32| off as u64..(off + len) as u64;
-    let hint = Path::from(blob_pack_path(desc.hint_pack_id));
-    match s.inner.get_range(&hint, rng(desc.hint_off, desc.hint_len)).await {
+    let hint = Path::from(blob_pack_path(d.hint_pack_id));
+    match s.inner.get_range(&hint, rng(d.hint_off, d.hint_len)).await {
         Ok(bytes) => return Ok(bytes),
         Err(object_store::Error::NotFound { .. }) => {}
         Err(e) => return Err(store_error(e)),
     }
-    let mut loc = idx.get(&desc.blob_hash).copied();
+    let mut loc = idx.get(&d.blob_hash).copied();
     if loc.is_none()
         && let Some(cat) = cat
     {
         let redir = cat.pack_redirects().await?;
-        let tgt = resolve_pack_redirect(desc.hint_pack_id, &redir);
-        if tgt != desc.hint_pack_id
+        let tgt = resolve_pack_redirect(d.hint_pack_id, &redir);
+        if tgt != d.hint_pack_id
             && let Ok(t) = read_tail_json::<BlobIdx>(s, &Path::from(blob_pack_path(tgt))).await
         {
-            loc = t.get(&desc.blob_hash).copied();
+            loc = t.get(&d.blob_hash).copied();
         }
         if loc.is_none() {
             for (_, run_ref) in cat.key_map_runs("blob_index").await?.into_iter().rev() {
                 if let Some(run) = read_lsm_run(s, &run_ref).await?
-                    && let Some(IndexValue::Inline(b)) = run.lookup(desc.blob_hash)
+                    && let Some(IndexValue::Inline(b)) = run.lookup(d.blob_hash)
                     && b.len() == 16
                 {
                     let u32_le = |x: &[u8]| u32::from_le_bytes(x.try_into().unwrap());
@@ -272,7 +268,7 @@ pub async fn read_heavy_blob(
             }
         }
     }
-    let (pid, off, len) = loc.ok_or_else(|| Error::NotFound(format!("blob {}", desc.blob_hash)))?;
+    let (pid, off, len) = loc.ok_or_else(|| Error::NotFound(format!("blob {}", d.blob_hash)))?;
     s.inner.get_range(&Path::from(blob_pack_path(pid)), rng(off, len)).await.map_err(store_error)
 }
 pub async fn write_supergroup_stats(s: &Store, sg: Key, edge: Key, stats: &[GroupStats]) -> Result<String> {
@@ -303,10 +299,8 @@ pub async fn read_mask(store: &Store, mask_hash: Key) -> Result<(Vec<bool>, u32)
     if raw.len() < 8 {
         return Err(Error::Corrupt("truncated mask".into()));
     }
-    let (len, live) = (
-        u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize,
-        u32::from_le_bytes(raw[4..8].try_into().unwrap()),
-    );
+    let u32_le = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap());
+    let (len, live) = (u32_le(&raw[0..4]) as usize, u32_le(&raw[4..8]));
     if raw.len() < 8 + len.div_ceil(8) {
         return Err(Error::Corrupt("truncated mask bits".into()));
     }
@@ -317,15 +311,9 @@ pub async fn write_spilled_deletion(store: &Store, offsets: &[u32]) -> Result<Ke
     sorted.sort_unstable();
     sorted.dedup();
     let mut prev = 0u32;
-    let deltas: Vec<u8> = sorted
-        .into_iter()
-        .flat_map(|v| {
-            let d = v - prev;
-            prev = v;
-            d.to_le_bytes()
-        })
-        .collect();
-    let encoded = [DEL_ZSTD_MAGIC.as_slice(), &zstd_pack(&deltas)?].concat();
+    let d: Vec<u8> =
+        sorted.into_iter().flat_map(|v| (v - std::mem::replace(&mut prev, v)).to_le_bytes()).collect();
+    let encoded = [DEL_ZSTD_MAGIC.as_slice(), &zstd_pack(&d)?].concat();
     let hash = Key::derive(Domain::Mask, &[&encoded]);
     store.put(&Path::from(deletion_path(hash)), Bytes::from(encoded)).await?;
     Ok(hash)
@@ -337,13 +325,35 @@ pub async fn read_spilled_deletion(store: &Store, hash: Key) -> Result<Vec<u32>>
         return Ok(raw.chunks_exact(4).map(u32_le).collect());
     };
     let mut acc = 0u32;
-    Ok(zstd_unpack(rest)?
-        .chunks_exact(4)
-        .map(|c| {
-            acc = acc.wrapping_add(u32_le(c));
-            acc
-        })
-        .collect())
+    let mut out = Vec::new();
+    for c in zstd_unpack(rest)?.chunks_exact(4) {
+        acc = acc.wrapping_add(u32_le(c));
+        out.push(acc);
+    }
+    Ok(out)
+}
+pub fn child_offsets_path(edge: Key, group: Key) -> String {
+    format!("edges/{edge}/{group}.offsets")
+}
+pub async fn write_child_offsets(s: &Store, edge: Key, group: Key, offs: &ChildEndOffsets) -> Result<String> {
+    let (mut prev, mut d) = (0u64, Vec::with_capacity(offs.0.len() * 8));
+    for &v in &offs.0 {
+        d.extend_from_slice(&v.saturating_sub(std::mem::replace(&mut prev, v)).to_le_bytes());
+    }
+    let p = child_offsets_path(edge, group);
+    let raw = [CHILD_OFF_MAGIC.as_slice(), &zstd_pack(&d)?].concat();
+    s.put(&Path::from(p.as_str()), Bytes::from(raw)).await?;
+    Ok(p)
+}
+pub async fn read_child_offsets(store: &Store, edge: Key, group: Key) -> Result<ChildEndOffsets> {
+    let raw = get_all(store, &child_offsets_path(edge, group)).await?;
+    let rest = raw.strip_prefix(CHILD_OFF_MAGIC).ok_or_else(|| Error::Corrupt("bad FGCO magic".into()))?;
+    let (mut acc, mut vals) = (0u64, Vec::new());
+    for c in zstd_unpack(rest)?.chunks_exact(8) {
+        acc = acc.wrapping_add(u64::from_le_bytes(c.try_into().unwrap()));
+        vals.push(acc);
+    }
+    Ok(ChildEndOffsets(vals))
 }
 pub fn split_byte_bounded(batch: &RecordBatch, target_bytes: usize, max_rows: usize) -> Vec<RecordBatch> {
     let n = batch.num_rows();
@@ -356,8 +366,8 @@ pub fn split_byte_bounded(batch: &RecordBatch, target_bytes: usize, max_rows: us
     (0..n).step_by(rows).map(|off| batch.slice(off, (n - off).min(rows))).collect()
 }
 pub async fn record_run_snapshot(
-    store: &Store,
-    catalog: &VeCatalog,
+    s: &Store,
+    cat: &VeCatalog,
     run_id: &str,
     project: &str,
     payload: Vec<u8>,
@@ -368,26 +378,20 @@ pub async fn record_run_snapshot(
         (Some(payload), None)
     } else {
         let p = run_path(run_id);
-        write_parquet_blob(store, &p, &payload).await?;
+        write_parquet_blob(s, &p, &payload).await?;
         (None, Some(p))
     };
-    let op = CommitOp::RecordRun {
-        run_id: run_id.into(),
-        project: project.into(),
-        snapshot_inline,
-        snapshot_path,
-        pinned,
-    };
-    catalog.commit(store, vec![op], now_ms).await?;
+    let (run_id, project) = (run_id.into(), project.into());
+    let op = CommitOp::RecordRun { run_id, project, snapshot_inline, snapshot_path, pinned };
+    cat.commit(s, vec![op], now_ms).await?;
     Ok(())
 }
-pub async fn load_run_snapshot(store: &Store, catalog: &VeCatalog, run_id: &str) -> Result<Option<Vec<u8>>> {
-    let Some((inline, path, _)) = catalog.run_snapshot(run_id).await? else { return Ok(None) };
-    if inline.is_some() {
-        return Ok(inline);
+pub async fn load_run_snapshot(s: &Store, cat: &VeCatalog, run_id: &str) -> Result<Option<Vec<u8>>> {
+    match cat.run_snapshot(run_id).await? {
+        Some((Some(inline), _, _)) => Ok(Some(inline)),
+        Some((None, Some(p), _)) => read_parquet_blob(get_all(s, &p).await?),
+        _ => Ok(None),
     }
-    let Some(p) = path else { return Ok(None) };
-    read_parquet_blob(get_all(store, &p).await?)
 }
 
 #[cfg(test)]

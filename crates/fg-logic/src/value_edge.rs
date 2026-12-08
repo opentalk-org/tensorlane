@@ -1,7 +1,7 @@
 //! Pure Value-Edge planning, canonical `--keep`, SQL tiering, auto-indexing, and fenced GC rules.
 
 use fg_model::edge::{
-    AUTO_INDEX_LOCAL_US, AUTO_INDEX_REMOTE_US, DoneBits, FnIndexMode, GroupEff, MAX_GROUP_ROWS,
+    AUTO_INDEX_LOCAL_US, AUTO_INDEX_REMOTE_US, CacheMode, DoneBits, FnIndexMode, GroupEff, MAX_GROUP_ROWS,
     SUPERGROUP_SIZE,
 };
 use fg_model::ids::{Domain, Key};
@@ -209,7 +209,7 @@ pub fn classify_sql(op: SqlOp) -> SqlPlan {
             SqlPlan { tier: SqlTier::Tier1ZeroCopy, needs_geff: compact, auto_compact_dense: compact }
         }
         SqlOp::OrderBy { has_limit: false, order_sensitive_consumer: false } => {
-            SqlPlan { tier: SqlTier::Tier1ZeroCopy, needs_geff: false, auto_compact_dense: false }
+            SqlPlan { tier: SqlTier::OrderByLazy, needs_geff: false, auto_compact_dense: false }
         }
         SqlOp::OrderBy { .. } | SqlOp::CrossJoin | SqlOp::FullOuterOrSubquery => {
             SqlPlan { tier: SqlTier::Tier4Global, needs_geff: true, auto_compact_dense: false }
@@ -260,12 +260,19 @@ pub fn decide_index_mode_hysteresis(
     streak: u8,
     avg_us: u64,
     batch_rows: u64,
+    is_remote: bool,
+    override_mode: Option<CacheMode>,
 ) -> (FnIndexMode, u8) {
+    match override_mode {
+        Some(CacheMode::Value) => return (FnIndexMode::ValueIndexed, 0),
+        Some(CacheMode::Group) => return (FnIndexMode::GroupOnly, 0),
+        Some(CacheMode::Auto) | None => {}
+    }
     if batch_rows == 0 || (batch_rows < 64 && avg_us.saturating_mul(batch_rows) < 10_000) {
         return (current, streak);
     }
-    let desired =
-        if avg_us >= AUTO_INDEX_REMOTE_US { FnIndexMode::ValueIndexed } else { FnIndexMode::GroupOnly };
+    let thresh = if is_remote { AUTO_INDEX_REMOTE_US } else { AUTO_INDEX_LOCAL_US };
+    let desired = if avg_us >= thresh { FnIndexMode::ValueIndexed } else { FnIndexMode::GroupOnly };
     if desired == current {
         (current, 0)
     } else if streak.saturating_add(1) >= 2 {

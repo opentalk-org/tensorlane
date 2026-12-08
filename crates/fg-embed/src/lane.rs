@@ -146,7 +146,7 @@ pub async fn plan_lowered(
         } else {
             uri.to_owned()
         };
-        stored_recipes.extend(crate::lane_status::load_stored_view_keys(&res).await);
+        stored_recipes.extend(crate::lane_status::load_stored_view_keys(&res, None, &mut []).await);
     }
     Ok(fg_lane::plan_diff(low, tgt, &stored_ops, &stored_recipes))
 }
@@ -361,6 +361,26 @@ async fn record_ve_run_metadata(
                 let old_fn = *prev.get(&info.local_name).or_else(|| prev.get(full))?;
                 (m && old_fn != info.op_key)
                     .then_some(fg_model::edge::CommitOp::SetFnKeep { new_fn: info.op_key, old_fn })
+            })
+            .collect();
+        let _ = ve.commit_ops(ops, now).await;
+    }
+    if !lowered.op_cache_modes.is_empty()
+        && let Some(rep) = rep
+    {
+        let km = ve.catalog.keep_map().await.unwrap_or_default();
+        let ops: Vec<_> = rep
+            .ops
+            .iter()
+            .filter_map(|(full, info)| {
+                let cm =
+                    lowered.op_cache_modes.get(full).or_else(|| lowered.op_cache_modes.get(&info.local_name));
+                let mode = match cm {
+                    Some(fg_model::edge::CacheMode::Value) => fg_model::edge::FnIndexMode::ValueIndexed,
+                    Some(fg_model::edge::CacheMode::Group) => fg_model::edge::FnIndexMode::GroupOnly,
+                    _ => return None,
+                };
+                Some(fg_model::edge::CommitOp::SetFnIndexMode { canon_fn: km.canon_fn(info.op_key), mode })
             })
             .collect();
         let _ = ve.commit_ops(ops, now).await;

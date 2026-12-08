@@ -8,58 +8,35 @@ use fg_model::ids::JobId;
 use fg_model::rpc::Rpc;
 use fg_model::{Error, Result};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+
+fn inv(m: impl Into<String>) -> Error {
+    Error::Invalid(m.into())
+}
+fn fail(m: impl std::fmt::Display) -> Error {
+    Error::Failed(m.to_string())
+}
 
 /// Add `.lane` and table-editing subcommands to `root`.
 pub(crate) fn commands(root: Command, located: impl Fn(Command) -> Command) -> Command {
-    let flag = |id, l, h| Arg::new(id).long(l).action(ArgAction::SetTrue).help(h);
-    let list = |id, l, h| Arg::new(id).long(l).action(ArgAction::Append).help(h);
+    let f = |id, l, h| Arg::new(id).long(l).action(ArgAction::SetTrue).help(h);
+    let ls = |id, l, h| Arg::new(id).long(l).action(ArgAction::Append).help(h);
     let (req, cmd) = (|id| Arg::new(id).required(true), |n, a| Command::new(n).about(a));
-    let vf = || list("var_file", "var-file", "Override variables/seeds from a .tvar file");
-    let json_cmd =
+    let vf = || ls("var_file", "var-file", "Override variables/seeds from a .tvar file");
+    let jc =
         |n, a| located(cmd(n, a).args([req("table"), req("json_input").value_name("json_file_or_inline")]));
-    let pin_cmd = |n, a| located(cmd(n, a).arg(req("run_id")));
-    let no_strict = || flag("no_strict", "no-strict", "Disable strict type and SQL hygiene checks");
-    let check = located(cmd("check", "Statically check a .tlane/.trun project").args([
-        req("file").value_name("file.tlane|file.trun"),
-        no_strict(),
-        flag("fix", "fix", "Format .tlane/.trun files in place before checking"),
-        flag("no_invalidate", "no-invalidate", "Fail if any op key differs from stored catalog"),
-        flag("envs", "envs", "Resolve and print each worker environment and its ops"),
-        vf(),
-    ]));
-    let run = located(cmd("run", "Execute a .tlane/.trun file or target").args([
-        req("spec").value_name("file.trun[::target]"),
-        Arg::new("limit").long("limit").value_parser(clap::value_parser!(u64)),
-        flag("follow", "follow", "Keep running in streaming follow mode"),
-        list("keep", "keep", "Keep existing cached values for listed tables/columns"),
-        list("refresh", "refresh", "Force recompute for listed tables/columns"),
-        Arg::new("tag").long("tag").help("Tag the resulting job version"),
-        flag("scratch", "scratch", "Run in an isolated temporary store"),
-        list("replace", "replace", "Replace target table rows"),
-        vf(),
-    ]));
-    let codegen = cmd("codegen", "Generate a Python types file from .tlane type declarations").args([
-        Arg::new("file").required_unless_present("all"),
-        Arg::new("out").long("out").required_unless_present("all"),
-        Arg::new("style").long("style").default_value("dataclass").value_parser(["dataclass", "typeddict"]),
-        flag("all", "all", "Run all [[codegen]] entries configured in fg.toml"),
-    ]);
-    let export = cmd("export", "Export a self-contained .tlane/.trun project bundle with a pruned fg.toml")
-        .args([
-            req("file"),
-            req("out").long("out"),
-            flag("allow_local", "allow-local", "Allow exporting while fg.local.toml overrides are active"),
-        ]);
+    let ns = || f("no_strict", "no-strict", "Disable strict type and SQL hygiene checks");
+    let st =
+        Arg::new("style").long("style").default_value("dataclass").value_parser(["dataclass", "typeddict"]);
     root.mut_subcommand("status", |s| s.arg(vf()))
         .mut_subcommand("table", |t| {
             t.subcommands([
-                json_cmd("append", "Append JSON rows to a table"),
-                json_cmd("upsert", "Upsert JSON rows into a table"),
+                jc("append", "Append JSON rows to a table"),
+                jc("upsert", "Upsert JSON rows into a table"),
                 located(cmd("delete", "Delete rows from a table by --id or --where predicate").args([
                     req("table"),
-                    list("id", "id", "Row _id(s) to delete"),
+                    ls("id", "id", "Row _id(s) to delete"),
                     Arg::new("where").long("where").help("SQL WHERE predicate for rows to delete"),
                 ])),
                 located(
@@ -72,80 +49,117 @@ pub(crate) fn commands(root: Command, located: impl Fn(Command) -> Command) -> C
             j.subcommand(located(cmd("tag", "Pin and tag a job version").args([req("job"), req("name")])))
         })
         .subcommands([
-            check,
+            located(cmd("check", "Statically check a .tlane/.trun project").args([
+                req("file").value_name("file.tlane|file.trun"),
+                ns(),
+                f("fix", "fix", "Format .tlane/.trun files in place before checking"),
+                f("no_invalidate", "no-invalidate", "Fail if any op key differs from stored catalog"),
+                f("envs", "envs", "Resolve and print each worker environment and its ops"),
+                vf(),
+            ])),
             cmd("fmt", "Format .tlane/.trun files and embedded SQL blocks").args([
                 req("paths").value_name("file_or_dir").num_args(1..),
-                flag("check", "check", "Check if files are formatted without modifying them"),
+                f("check", "check", "Check if files are formatted without modifying them"),
             ]),
             located(cmd("plan", "Show cache-hit, stale, and new steps for a .tlane/.trun target").args([
                 req("spec").value_name("file.trun[::target]"),
-                flag("all", "all", "Include internal plumbing nodes"),
+                f("all", "all", "Include internal plumbing nodes"),
                 vf(),
             ])),
             located(
                 cmd("explain", "Explain why a .tlane/.trun target is stale or will recompute")
                     .args([req("spec").value_name("file.trun::target"), vf()]),
             ),
-            run,
-            pin_cmd("pin", "Pin a run snapshot so garbage collection retains it"),
-            pin_cmd("unpin", "Unpin a previously pinned run snapshot"),
-            cmd("lsp", "Start .tlane Language Server over stdio").hide(true).arg(no_strict()),
-            codegen,
-            export,
+            located(cmd("run", "Execute a .tlane/.trun file or target").args([
+                req("spec").value_name("file.trun[::target]"),
+                Arg::new("limit").long("limit").value_parser(clap::value_parser!(u64)),
+                f("follow", "follow", "Keep running in streaming follow mode"),
+                ls("keep", "keep", "Keep existing cached values for listed tables/columns"),
+                ls("refresh", "refresh", "Force recompute for listed tables/columns"),
+                Arg::new("tag").long("tag").help("Tag the resulting job version"),
+                f("scratch", "scratch", "Run in an isolated temporary store"),
+                ls("replace", "replace", "Replace target table rows"),
+                vf(),
+            ])),
+            located(cmd("pin", "Pin a run snapshot so garbage collection retains it").arg(req("run_id"))),
+            located(cmd("unpin", "Unpin a previously pinned run snapshot").arg(req("run_id"))),
+            cmd("lsp", "Start .tlane Language Server over stdio").hide(true).arg(ns()),
+            cmd("codegen", "Generate a Python types file from .tlane type declarations").args([
+                Arg::new("file").required_unless_present("all"),
+                Arg::new("out").long("out").required_unless_present("all"),
+                st,
+                f("all", "all", "Run all [[codegen]] entries configured in fg.toml"),
+            ]),
+            cmd("export", "Export a self-contained .tlane/.trun project bundle with a pruned fg.toml").args(
+                [
+                    req("file"),
+                    req("out").long("out"),
+                    f(
+                        "allow_local",
+                        "allow-local",
+                        "Allow exporting while fg.local.toml overrides are active",
+                    ),
+                ],
+            ),
         ])
 }
-
 /// Dispatch one of the `.tlane` / edit subcommands; returns `Ok(None)` if `m` is another command.
 pub(crate) async fn dispatch(m: &ArgMatches) -> Result<Option<i32>> {
-    match m.subcommand() {
-        Some(("sql", sub)) if sub.get_one::<String>("sql").is_some() => Ok(Some(cmd_scoped_sql(sub).await?)),
-        Some(("store", s))
-            if matches!(s.subcommand(), Some(("gc", sub))
-                if sub.get_flag("dry_run") || ["older_than", "budget", "max_bytes"].iter().any(|k| sub.get_one::<String>(k).is_some())) =>
-        {
-            Ok(Some(cmd_ve_gc(s.subcommand().unwrap().1).await?))
+    let code = match m.subcommand() {
+        Some(("sql", sub)) if sub.get_one::<String>("sql").is_some() => cmd_scoped_sql(sub).await?,
+        Some(("store", s)) if matches!(s.subcommand(), Some(("gc", sub)) if is_ve_gc(sub)) => {
+            cmd_ve_gc(s.subcommand().unwrap().1).await?
         }
-        Some(("pin", sub)) => Ok(Some(cmd_pin(sub, true).await?)),
-        Some(("unpin", sub)) => Ok(Some(cmd_pin(sub, false).await?)),
-        Some(("check", sub)) => Ok(Some(cmd_check(sub).await?)),
-        Some(("fmt", sub)) => Ok(Some(cmd_fmt(sub)?)),
-        Some(("status", sub)) if is_lane_status(sub) => Ok(Some(cmd_status(sub).await?)),
-        Some(("plan", sub)) => Ok(Some(cmd_plan(sub).await?)),
-        Some(("explain", sub)) => Ok(Some(cmd_explain(sub).await?)),
-        Some(("run", sub)) => Ok(Some(cmd_run(sub).await?)),
+        Some(("pin", sub)) => cmd_pin(sub, true).await?,
+        Some(("unpin", sub)) => cmd_pin(sub, false).await?,
+        Some(("check", sub)) => cmd_check(sub).await?,
+        Some(("fmt", sub)) => cmd_fmt(sub)?,
+        Some(("status", sub)) if is_lane_status(sub) => cmd_status(sub).await?,
+        Some(("plan", sub)) => cmd_plan(sub).await?,
+        Some(("explain", sub)) => cmd_explain(sub).await?,
+        Some(("run", sub)) => cmd_run(sub).await?,
         Some(("job", j)) => match j.subcommand() {
-            Some(("tag", sub)) => Ok(Some(cmd_tag(sub).await?)),
-            _ => Ok(None),
+            Some(("tag", sub)) => {
+                let (job, name): (JobId, _) = (req_str(sub, "job").parse()?, req_str(sub, "name"));
+                crate::connect(sub, false).await?.tag(job, name).await?;
+                print_json_or(sub, json!({ "job": job.to_string(), "tag": name }), || {
+                    format!("tagged {job} as {name}")
+                })?
+            }
+            _ => return Ok(None),
         },
         Some(("table", t)) => match t.subcommand() {
-            Some(("trace", sub)) => Ok(Some(cmd_trace(sub).await?)),
-            Some(("append", sub)) => Ok(Some(cmd_write(sub, false).await?)),
-            Some(("upsert", sub)) => Ok(Some(cmd_write(sub, true).await?)),
-            Some(("delete", sub)) => Ok(Some(cmd_delete(sub).await?)),
-            _ => Ok(None),
+            Some(("trace", sub)) => {
+                let c = crate::connect_readonly(sub, false).await?;
+                print_pretty_json(&lane::trace_row(&c, req_str(sub, "table"), req_str(sub, "id")).await?)?
+            }
+            Some(("append", sub)) => cmd_write(sub, false).await?,
+            Some(("upsert", sub)) => cmd_write(sub, true).await?,
+            Some(("delete", sub)) => cmd_delete(sub).await?,
+            _ => return Ok(None),
         },
         Some(("lsp", sub)) => {
             let (strict, rt, mut cache) =
                 (!sub.get_flag("no_strict"), tokio::runtime::Handle::current(), HashMap::new());
             tokio::task::block_in_place(|| {
-                fg_lane::lsp::serve_stdio_with_handler(strict, |method, params| {
-                    matches!(method, "fg/plan" | "fg/status" | "fg/sql")
-                        .then(|| rt.block_on(handle_lsp_custom(method, params, &mut cache)))
+                fg_lane::lsp::serve_stdio_with_handler(strict, |m, p| {
+                    matches!(m, "fg/plan" | "fg/status" | "fg/sql")
+                        .then(|| rt.block_on(handle_lsp_custom(m, p, &mut cache)).map_err(|e| e.to_string()))
                 })
             })
-            .map_err(|e| Error::Failed(e.to_string()))?;
-            Ok(Some(0))
+            .map_err(fail)?;
+            0
         }
-        Some(("codegen", sub)) => Ok(Some(cmd_codegen(sub)?)),
-        Some(("export", sub)) => Ok(Some(crate::export::cmd_export(sub)?)),
-        _ => Ok(None),
-    }
+        Some(("codegen", sub)) => cmd_codegen(sub)?,
+        Some(("export", sub)) => crate::export::cmd_export(sub)?,
+        _ => return Ok(None),
+    };
+    Ok(Some(code))
 }
-
 fn cmd_codegen(m: &ArgMatches) -> Result<i32> {
     let run_one = |file: &Path, out: &Path, style: &str| -> Result<()> {
         let st = fg_lane::CodegenStyle::parse(style).map_err(Error::Invalid)?;
-        let rep = fg_lane::generate_python_file(file, out, st).map_err(|e| Error::Failed(e.to_string()))?;
+        let rep = fg_lane::generate_python_file(file, out, st).map_err(fail)?;
         println!("generated {} types -> {}", rep.type_count, rep.out_file.display());
         Ok(())
     };
@@ -153,61 +167,56 @@ fn cmd_codegen(m: &ArgMatches) -> Result<i32> {
         run_one(Path::new(req_str(m, "file")), Path::new(req_str(m, "out")), req_str(m, "style"))?;
         return Ok(0);
     }
-    let cwd = std::env::current_dir().map_err(|e| Error::Failed(format!("cwd: {e}")))?;
+    let cwd = std::env::current_dir().map_err(|e| fail(format!("cwd: {e}")))?;
     let manifest = fg_lane::FgManifest::load(&cwd);
-    let err = || Error::Invalid("fg.toml not found in current or parent directories".into());
-    let base = manifest.root.as_deref().ok_or_else(err)?;
+    let base =
+        manifest.root.as_deref().ok_or_else(|| inv("fg.toml not found in current or parent directories"))?;
     if manifest.codegen.is_empty() {
-        return Err(Error::Invalid(format!("no [[codegen]] entries found in {}/fg.toml", base.display())));
+        return Err(inv(format!("no [[codegen]] entries found in {}/fg.toml", base.display())));
     }
     for e in &manifest.codegen {
         if e.file.is_empty() || e.out.is_empty() {
-            return Err(Error::Invalid("[[codegen]] entry in fg.toml missing 'file' or 'out'".into()));
+            return Err(inv("[[codegen]] entry in fg.toml missing 'file' or 'out'"));
         }
         let abs = |p: &str| if Path::new(p).is_absolute() { PathBuf::from(p) } else { base.join(p) };
         run_one(&abs(&e.file), &abs(&e.out), &e.style)?;
     }
     Ok(0)
 }
-
 async fn cmd_check(m: &ArgMatches) -> Result<i32> {
     let (file, as_json) = (Path::new(req_str(m, "file")), m.get_flag("json"));
     if m.get_flag("fix") {
-        let targets =
-            fg_lane::load_project(file).map(|r| r.files).unwrap_or_else(|_| vec![file.to_path_buf()]);
-        let changed = format_paths(&targets, false)?;
-        if changed > 0 && !as_json {
-            println!("formatted {changed} file(s)");
+        let fs = fg_lane::load_project(file).map(|r| r.files).unwrap_or_else(|_| vec![file.to_path_buf()]);
+        let n = format_paths(&fs, false)?;
+        if n > 0 && !as_json {
+            println!("formatted {n} file(s)");
         }
     }
-    let (strict, var_files) = (!m.get_flag("no_strict"), collect_paths(m, "var_file"));
-    let report = lane::check_file_with_vars(file, strict, &var_files)?;
-    let wj: Vec<_> = report
-        .warnings
-        .iter()
-        .map(|w| json!({ "line": w.span.line, "col": w.span.col, "message": w.message }))
-        .collect();
-    if !as_json {
-        for w in &report.warnings {
+    let (strict, vf) = (!m.get_flag("no_strict"), collect_paths(m, "var_file"));
+    let report = lane::check_file_with_vars(file, strict, &vf)?;
+    let mut wj = Vec::with_capacity(report.warnings.len());
+    for w in &report.warnings {
+        if !as_json {
             eprintln!("warning: {}:{}: {}", w.span.line, w.span.col, w.message);
         }
+        wj.push(json!({"line": w.span.line, "col": w.span.col, "message": w.message}));
     }
     let (ops, tables, values, views, actors) =
         (report.ops.len(), report.tables.len(), report.values.len(), report.views.len(), report.actors.len());
-    let summary = |ok: bool| json!({ "ok": ok, "ops": ops, "tables": tables, "values": values, "views": views, "actors": actors, "warnings": wj });
+    let mut out = json!({ "ok": true, "ops": ops, "tables": tables, "values": values, "views": views, "actors": actors, "warnings": wj });
     if m.get_flag("no_invalidate") {
-        let (conn, project, _) = connect_for_lane_meta(m, file, &var_files, true).await?;
-        let (_, lowered) = lane::lower_file_with_project(file, strict, &var_files, Some(&project))?;
-        let plan = lane::plan_lowered(&conn, &lowered, file.parent(), None).await?;
-        if plan.stale > 0 {
-            let stale: Vec<_> = plan
-                .entries
-                .iter()
-                .filter(|e| matches!(e.status, PlanStatus::StaleOp | PlanStatus::StaleRecipe))
-                .collect();
+        let (conn, proj, _) = connect_for_lane_meta(m, file, &vf, true).await?;
+        let (_, low) = lane::lower_file_with_project(file, strict, &vf, Some(&proj))?;
+        let plan = lane::plan_lowered(&conn, &low, file.parent(), None).await?;
+        let is_stale = |e: &&fg_embed::lane::PlanEntry| {
+            matches!(e.status, PlanStatus::StaleOp | PlanStatus::StaleRecipe)
+        };
+        let stale: Vec<_> = plan.entries.iter().filter(is_stale).collect();
+        if !stale.is_empty() {
             if as_json {
-                let mut out = summary(false);
-                out["invalidated"] = json!(stale.iter().map(|e| json!({ "node": e.node, "op": e.op_name, "status": if e.status == PlanStatus::StaleOp { "stale_op" } else { "stale_recipe" } })).collect::<Vec<_>>());
+                let sj = |e: &&fg_embed::lane::PlanEntry| json!({"node": e.node, "op": e.op_name, "status": if e.status == PlanStatus::StaleOp { "stale_op" } else { "stale_recipe" }});
+                (out["ok"], out["invalidated"]) =
+                    (json!(false), json!(stale.iter().map(sj).collect::<Vec<_>>()));
                 println!("{out}");
             } else {
                 for e in &stale {
@@ -219,54 +228,47 @@ async fn cmd_check(m: &ArgMatches) -> Result<i32> {
             return Ok(1);
         }
     }
-    let resolved_envs = if m.get_flag("envs") {
-        let (_, lowered) = lane::lower_file_with_vars(file, strict, &var_files)?;
-        let reach = lane::reachable_ops_for_lowered(&lowered);
-        let mut env_rep = report.clone();
+    let mut envs = None;
+    if m.get_flag("envs") {
+        let (_, low) = lane::lower_file_with_vars(file, strict, &vf)?;
+        let reach = lane::reachable_ops_for_lowered(&low);
+        let mut rep = report.clone();
         if !reach.is_empty() {
-            env_rep.ops.retain(|n, info| reach.contains(n) || reach.contains(&info.local_name));
+            rep.ops.retain(|n, i| reach.contains(n) || reach.contains(&i.local_name));
         }
         let base = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        Some(fg_embed::py_deps::inspect_job_envs(base, &env_rep, &lowered.workers)?)
-    } else {
-        None
-    };
+        envs = Some(fg_embed::py_deps::inspect_job_envs(base, &rep, &low.workers)?);
+    }
     if as_json {
-        let mut out = summary(true);
-        if let Some(envs) = &resolved_envs {
-            out["envs_count"] = json!(envs.len());
-            out["envs"] = json!(envs.iter().map(|e| json!({ "key": e.key, "source": e.source, "requires_python": e.requires_python, "dep_count": e.dep_count, "ops": e.ops })).collect::<Vec<_>>());
+        if let Some(es) = &envs {
+            out["envs_count"] = json!(es.len());
+            out["envs"] = json!(es.iter().map(|e| json!({"key": e.key, "source": e.source, "requires_python": e.requires_python, "dep_count": e.dep_count, "ops": e.ops})).collect::<Vec<_>>());
         }
         println!("{out}");
     } else {
-        let ok = format!("ok: {ops} ops, {tables} tables, {values} values, {views} views, {actors} actors");
-        if let Some(envs) = &resolved_envs {
-            println!("{ok}, {} envs", envs.len());
-            for e in envs {
-                let py = e.requires_python.as_deref().unwrap_or("default");
-                let (k, s, d, n, j) = (&e.key, &e.source, e.dep_count, e.ops.len(), e.ops.join(", "));
-                println!("  env {k} ({s}, py {py}, {d} deps, {n} ops): {j}");
-            }
-        } else {
-            println!("{ok}");
+        let ext = envs.as_ref().map_or_else(String::new, |es| format!(", {} envs", es.len()));
+        println!("ok: {ops} ops, {tables} tables, {values} values, {views} views, {actors} actors{ext}");
+        for e in envs.iter().flatten() {
+            let py = e.requires_python.as_deref().unwrap_or("default");
+            let (k, s, d, n, j) = (&e.key, &e.source, e.dep_count, e.ops.len(), e.ops.join(", "));
+            println!("  env {k} ({s}, py {py}, {d} deps, {n} ops): {j}");
         }
     }
     Ok(0)
 }
-
 fn cmd_fmt(m: &ArgMatches) -> Result<i32> {
-    let (check_only, mut files) = (m.get_flag("check"), Vec::new());
+    let (check, mut files) = (m.get_flag("check"), Vec::new());
     for p in m.get_many::<String>("paths").expect("required") {
         collect_lane_files(Path::new(p), &mut files)?;
     }
     files.sort();
     files.dedup();
-    let changed = format_paths(&files, check_only)?;
-    if check_only {
-        return Ok(i32::from(changed > 0));
+    let n = format_paths(&files, check)?;
+    if check {
+        return Ok(i32::from(n > 0));
     }
-    let msg = if changed > 0 {
-        format!("formatted {changed} file(s)")
+    let msg = if n > 0 {
+        format!("formatted {n} file(s)")
     } else {
         format!("already formatted ({} file(s))", files.len())
     };
@@ -278,16 +280,15 @@ fn collect_lane_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         return Ok(out.push(path.to_path_buf()));
     }
     if !path.is_dir() {
-        return Err(Error::Invalid(format!("path not found: {}", path.display())));
+        return Err(inv(format!("path not found: {}", path.display())));
     }
-    let mut entries: Vec<_> = std::fs::read_dir(path)
-        .map_err(|e| Error::Failed(format!("read_dir {}: {e}", path.display())))?
-        .filter_map(|e| e.ok())
+    let mut ps: Vec<_> = std::fs::read_dir(path)
+        .map_err(|e| fail(format!("read_dir {}: {e}", path.display())))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
         .collect();
-    entries.sort_by_key(|e| e.path());
-    for e in entries {
-        let (p, n) = (e.path(), e.file_name());
-        let ns = n.to_string_lossy();
+    ps.sort();
+    for p in ps {
+        let ns = p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
         if p.is_dir()
             && !ns.starts_with('.')
             && !matches!(ns.as_ref(), "target" | "node_modules" | "__pycache__")
@@ -301,17 +302,15 @@ fn collect_lane_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 }
 fn format_paths(files: &[PathBuf], check_only: bool) -> Result<usize> {
     let mut changed = 0usize;
-    for path in files {
-        let src = std::fs::read_to_string(path)
-            .map_err(|e| Error::Failed(format!("read {}: {e}", path.display())))?;
+    for p in files {
+        let src = std::fs::read_to_string(p).map_err(|e| fail(format!("read {}: {e}", p.display())))?;
         let fmt = fg_lane::fmt::format_source(&src);
         if fmt != src {
             changed += 1;
             if check_only {
-                println!("{}", path.display());
+                println!("{}", p.display());
             } else {
-                std::fs::write(path, &fmt)
-                    .map_err(|e| Error::Failed(format!("write {}: {e}", path.display())))?;
+                std::fs::write(p, &fmt).map_err(|e| fail(format!("write {}: {e}", p.display())))?;
             }
         }
     }
@@ -320,13 +319,18 @@ fn format_paths(files: &[PathBuf], check_only: bool) -> Result<usize> {
 async fn cmd_plan(m: &ArgMatches) -> Result<i32> {
     let ((path, tgt), vf) = (lane::split_target_spec(req_str(m, "spec")), collect_paths(m, "var_file"));
     let conn = connect_for_lane_meta(m, &path, &vf, true).await?.0;
-    let report = lane::plan_file_with_vars(&conn, &path, tgt.as_deref(), &vf).await?;
+    let rep = lane::plan_file_with_vars(&conn, &path, tgt.as_deref(), &vf).await?;
     if m.get_flag("json") {
-        return print_pretty_json(&report);
+        return print_pretty_json(&rep);
     }
-    let show_all = m.get_flag("all");
-    let vis: Vec<_> = report.entries.iter().filter(|e| show_all || !is_internal_plan_node(e)).collect();
-    let hidden = report.entries.len().saturating_sub(vis.len());
+    let all = m.get_flag("all");
+    let vis_ok = |e: &&fg_embed::lane::PlanEntry| {
+        let l = e.node.rsplit('.').next().unwrap_or(&e.node);
+        all || (e.op_name.as_deref() != Some("_project")
+            && !e.node.contains("<-")
+            && !(l.starts_with('_') && l.len() >= 9 && l[1..].bytes().all(|b| b.is_ascii_hexdigit())))
+    };
+    let vis: Vec<_> = rep.entries.iter().filter(vis_ok).collect();
     let wn = vis.iter().map(|e| e.node.len()).max().unwrap_or(4).max(4);
     let wo = vis.iter().map(|e| e.op_name.as_deref().unwrap_or("-").len()).max().unwrap_or(2).max(2);
     println!("{:<wn$}  {:<wo$}  STATUS", "NODE", "OP");
@@ -341,19 +345,10 @@ async fn cmd_plan(m: &ArgMatches) -> Result<i32> {
         c[i] += 1;
         println!("{:<wn$}  {:<wo$}  {st}", e.node, e.op_name.as_deref().unwrap_or("-"));
     }
-    let ext = if hidden > 0 {
-        format!(" ({hidden} internal nodes hidden; use --all to show)")
-    } else {
-        String::new()
-    };
+    let h = rep.entries.len().saturating_sub(vis.len());
+    let ext = if h > 0 { format!(" ({h} internal nodes hidden; use --all to show)") } else { String::new() };
     println!("summary: {} cached, {} stale, {} new{ext}", c[0], c[1], c[2]);
     Ok(0)
-}
-fn is_internal_plan_node(e: &fg_embed::lane::PlanEntry) -> bool {
-    let leaf = e.node.rsplit('.').next().unwrap_or(&e.node);
-    e.op_name.as_deref() == Some("_project")
-        || e.node.contains("<-")
-        || (leaf.starts_with('_') && leaf.len() >= 9 && leaf[1..].bytes().all(|b| b.is_ascii_hexdigit()))
 }
 fn manifest_for(path: &Path) -> fg_lane::FgManifest {
     let base = std::fs::canonicalize(path)
@@ -366,8 +361,8 @@ fn manifest_for(path: &Path) -> fg_lane::FgManifest {
 }
 fn check_prod_lockout(path: &Path, opts: &LaneRunOpts) -> Result<()> {
     if !opts.scratch && opts.tag.is_some() && manifest_for(path).has_local_overrides() {
-        return Err(Error::Invalid(
-            "refusing tagged/prod run while fg.local.toml overrides are active (remove fg.local.toml or run with --scratch)".into(),
+        return Err(inv(
+            "refusing tagged/prod run while fg.local.toml overrides are active (remove fg.local.toml or run with --scratch)",
         ));
     }
     Ok(())
@@ -386,27 +381,18 @@ async fn cmd_run(m: &ArgMatches) -> Result<i32> {
         let job = lane::run_file(&conn, &path, opts).await?;
         let state = conn.wait(&job).await?;
         if state != fg_model::record::JobState::Succeeded {
-            return Err(Error::Failed(format!("job {job} finished with status {state:?}")));
+            return Err(fail(format!("job {job} finished with status {state:?}")));
         }
         job
     };
     print_json_or(m, json!({ "job": job.to_string() }), || format!("{job}"))
-}
-async fn cmd_trace(m: &ArgMatches) -> Result<i32> {
-    let c = crate::connect_readonly(m, false).await?;
-    print_pretty_json(&lane::trace_row(&c, req_str(m, "table"), req_str(m, "id")).await?)
-}
-async fn cmd_tag(m: &ArgMatches) -> Result<i32> {
-    let (job, name): (JobId, _) = (req_str(m, "job").parse()?, req_str(m, "name"));
-    crate::connect(m, false).await?.tag(job, name).await?;
-    print_json_or(m, json!({ "job": job.to_string(), "tag": name }), || format!("tagged {job} as {name}"))
 }
 async fn cmd_write(m: &ArgMatches, upsert: bool) -> Result<i32> {
     let verb = if upsert { "upsert" } else { "append" };
     let table = resolve_mutable_table_target(req_str(m, "table"), verb)?;
     let inp = req_str(m, "json_input");
     let text = if Path::new(inp).is_file() {
-        std::fs::read_to_string(inp).map_err(|e| Error::Invalid(format!("read {inp}: {e}")))?
+        std::fs::read_to_string(inp).map_err(|e| inv(format!("read {inp}: {e}")))?
     } else {
         inp.to_owned()
     };
@@ -421,7 +407,7 @@ async fn cmd_delete(m: &ArgMatches) -> Result<i32> {
     let table = resolve_mutable_table_target(req_str(m, "table"), "delete")?;
     let (ids, where_pred) = (collect_strings(m, "id"), m.get_one::<String>("where").cloned());
     if ids.is_empty() && where_pred.is_none() {
-        return Err(Error::Invalid("fg table delete requires at least one --id or --where".into()));
+        return Err(inv("fg table delete requires at least one --id or --where"));
     }
     let conn = crate::connect(m, false).await?;
     if !ids.is_empty() {
@@ -434,7 +420,6 @@ async fn cmd_delete(m: &ArgMatches) -> Result<i32> {
         format!("deleted from {table}")
     })
 }
-
 pub(crate) fn parse_run_opts(m: &ArgMatches, target: Option<String>) -> LaneRunOpts {
     LaneRunOpts {
         project: m.get_one::<String>("project").cloned(),
@@ -449,7 +434,6 @@ pub(crate) fn parse_run_opts(m: &ArgMatches, target: Option<String>) -> LaneRunO
         var_files: collect_paths(m, "var_file"),
     }
 }
-
 fn req_str<'a>(m: &'a ArgMatches, id: &str) -> &'a str {
     m.get_one::<String>(id).expect("required")
 }
@@ -469,41 +453,32 @@ fn stem_or_default(p: &Path) -> String {
     p.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("default").to_owned()
 }
 fn print_pretty_json(v: &impl serde::Serialize) -> Result<i32> {
-    println!("{}", serde_json::to_string_pretty(v).map_err(|e| Error::Failed(e.to_string()))?);
+    println!("{}", serde_json::to_string_pretty(v).map_err(fail)?);
     Ok(0)
 }
 fn print_json_or(m: &ArgMatches, j: Value, text: impl FnOnce() -> String) -> Result<i32> {
-    if m.get_flag("json") {
-        println!("{j}");
-    } else {
-        println!("{}", text());
-    }
+    println!("{}", if m.get_flag("json") { j.to_string() } else { text() });
     Ok(0)
 }
-
-async fn cmd_status(m: &ArgMatches) -> Result<i32> {
-    let (path, var_files) = (PathBuf::from(req_str(m, "job")), collect_paths(m, "var_file"));
-    let (conn, project, store) = connect_for_lane_meta(m, &path, &var_files, true).await?;
-    let rep = lane_status::status_file_with_vars(&conn, &path, &var_files, &store, &project).await?;
+fn print_report(m: &ArgMatches, rep: &impl serde::Serialize, fmt: impl FnOnce() -> String) -> Result<i32> {
     if m.get_flag("json") {
-        print_pretty_json(&rep)
-    } else {
-        println!("{}", lane_status::format_status_report(&rep));
-        Ok(0)
+        return print_pretty_json(rep);
     }
+    println!("{}", fmt());
+    Ok(0)
 }
-
+async fn cmd_status(m: &ArgMatches) -> Result<i32> {
+    let (path, vf) = (PathBuf::from(req_str(m, "job")), collect_paths(m, "var_file"));
+    let (conn, proj, store) = connect_for_lane_meta(m, &path, &vf, true).await?;
+    let rep = lane_status::status_file_with_vars(&conn, &path, &vf, &store, &proj).await?;
+    print_report(m, &rep, || lane_status::format_status_report(&rep))
+}
 async fn cmd_explain(m: &ArgMatches) -> Result<i32> {
     let ((path, tgt), vf) = (lane::split_target_spec(req_str(m, "spec")), collect_paths(m, "var_file"));
-    let tgt = tgt.ok_or_else(|| Error::Invalid("fg explain requires <file>::<target>".into()))?;
+    let tgt = tgt.ok_or_else(|| inv("fg explain requires <file>::<target>"))?;
     let (conn, proj, store) = connect_for_lane_meta(m, &path, &vf, true).await?;
     let rep = lane_status::explain_file_with_vars(&conn, &path, &tgt, &vf, &store, &proj).await?;
-    if m.get_flag("json") {
-        print_pretty_json(&rep)
-    } else {
-        println!("{}", lane_status::format_explain_report(&rep));
-        Ok(0)
-    }
+    print_report(m, &rep, || lane_status::format_explain_report(&rep))
 }
 fn is_lane_status(m: &ArgMatches) -> bool {
     let arg = m.get_one::<String>("job").map(String::as_str).unwrap_or_default();
@@ -513,10 +488,29 @@ fn is_lane_status(m: &ArgMatches) -> bool {
 }
 fn resolve_profile(m: &ArgMatches, path: &Path) -> Result<Option<fg_lane::ProfileConfig>> {
     let Some(name) = m.get_one::<String>("profile") else { return Ok(None) };
-    let err = || {
-        Error::Invalid(format!("unknown profile '{name}' (not defined under [profiles.{name}] in fg.toml)"))
-    };
+    let err = || inv(format!("unknown profile '{name}' (not defined under [profiles.{name}] in fg.toml)"));
     Ok(Some(manifest_for(path).profiles.get(name).cloned().ok_or_else(err)?))
+}
+fn resolve_store(
+    p: &Path,
+    vf: &[PathBuf],
+    opt: (Option<String>, Option<String>),
+    lower: bool,
+) -> Result<(String, String)> {
+    let (pr, st) = opt;
+    if let (Some(proj), false) = (pr.as_ref(), lower) {
+        return Ok((proj.clone(), st.or_else(env_store).unwrap_or_else(|| default_store(proj))));
+    }
+    let (_, low) = lane::lower_file_with_vars(p, false, vf)?;
+    let proj = pr.or(low.project).unwrap_or_else(|| stem_or_default(p));
+    let store = st.or(low.default_store).or_else(env_store).unwrap_or_else(|| default_store(&proj));
+    Ok((proj, store))
+}
+async fn open_local(store: &str, proj: &str, ro: bool) -> Result<Embed> {
+    let cfg = Config::at(store).await?;
+    let local = if ro { Embed::open_readonly(cfg).await? } else { Embed::open(cfg).await? };
+    local.rpc(Rpc::Open { project: proj.to_owned(), store: Some(store.to_owned()) }, vec![]).await?;
+    Ok(local)
 }
 async fn connect_for_lane_meta(
     m: &ArgMatches,
@@ -538,93 +532,57 @@ async fn connect_for_lane_meta(
         let client = fg_embed::Client::new(fg_embed::dial_cluster(&cluster, Some(&proj)).await?);
         return Ok((crate::Conn::Cluster(client), proj, cluster));
     }
-    let (proj, store) = match pr {
-        Some(proj) => (proj.clone(), st.or_else(env_store).unwrap_or_else(|| default_store(&proj))),
-        None => {
-            let (_, low) = lane::lower_file_with_vars(p, false, vf)?;
-            let proj = low.project.unwrap_or_else(|| stem_or_default(p));
-            let store = st.or(low.default_store).or_else(env_store).unwrap_or_else(|| default_store(&proj));
-            (proj, store)
-        }
-    };
-    let cfg = Config::at(&store).await?;
-    let local = if ro { Embed::open_readonly(cfg).await? } else { Embed::open(cfg).await? };
-    local.rpc(Rpc::Open { project: proj.clone(), store: Some(store.clone()) }, vec![]).await?;
-    Ok((crate::Conn::Local(local), proj, store))
+    let (proj, store) = resolve_store(p, vf, (pr, st), false)?;
+    Ok((crate::Conn::Local(open_local(&store, &proj, ro).await?), proj, store))
 }
 async fn handle_lsp_custom(
     method: &str,
     params: &Value,
     cache: &mut HashMap<(String, String), Embed>,
-) -> std::result::Result<Value, String> {
-    let (se, sp) = (|e: Error| e.to_string(), |k| params.get(k).and_then(Value::as_str));
-    let path = Path::new(sp("filePath").ok_or("missing filePath")?);
-    let vf: Vec<_> = params
-        .get("varFiles")
-        .and_then(Value::as_array)
+) -> Result<Value> {
+    let sp = |k| params.get(k).and_then(Value::as_str);
+    let path = Path::new(sp("filePath").ok_or_else(|| inv("missing filePath"))?);
+    let vf: Vec<_> = params["varFiles"]
+        .as_array()
         .map(|a| a.iter().filter_map(|x| x.as_str().map(PathBuf::from)).collect())
         .unwrap_or_default();
-    let (_, low) = lane::lower_file_with_vars(path, false, &vf).map_err(se)?;
-    let proj = sp("project").map(str::to_owned).or(low.project).unwrap_or_else(|| stem_or_default(path));
-    let store = sp("store")
-        .map(str::to_owned)
-        .or(low.default_store)
-        .or_else(env_store)
-        .unwrap_or_else(|| default_store(&proj));
+    let (proj, store) =
+        resolve_store(path, &vf, (sp("project").map(str::to_owned), sp("store").map(str::to_owned)), true)?;
     let key = (store.clone(), proj.clone());
     if !cache.contains_key(&key) {
-        let local = Embed::open_readonly(Config::at(&store).await.map_err(se)?).await.map_err(se)?;
-        local
-            .rpc(Rpc::Open { project: proj.clone(), store: Some(store.clone()) }, vec![])
-            .await
-            .map_err(se)?;
-        cache.insert(key.clone(), local);
+        cache.insert(key.clone(), open_local(&store, &proj, true).await?);
     }
-    let c = &cache[&key];
-    let to_v = |v: serde_json::Result<Value>| v.map_err(|e| e.to_string());
+    let (c, to_v) = (&cache[&key], |v: serde_json::Result<Value>| v.map_err(fail));
     match method {
-        "fg/plan" => to_v(serde_json::to_value(
-            lane::plan_file_with_vars(c, path, sp("target"), &vf).await.map_err(se)?,
-        )),
-        "fg/status" => to_v(serde_json::to_value(
-            lane_status::status_file_with_vars(c, path, &vf, &store, &proj).await.map_err(se)?,
-        )),
+        "fg/plan" => to_v(serde_json::to_value(lane::plan_file_with_vars(c, path, sp("target"), &vf).await?)),
+        "fg/status" => {
+            to_v(serde_json::to_value(lane_status::status_file_with_vars(c, path, &vf, &store, &proj).await?))
+        }
         "fg/sql" => {
-            let query = sp("query").ok_or("missing query")?.into();
-            let (_, bs) =
-                c.rpc(Rpc::Sql { query, params: "null".into(), ir: None }, vec![]).await.map_err(se)?;
-            let nd = crate::cli::rows(crate::cli::Format::Json, &bs).map_err(se)?;
-            let rows: Vec<Value> = nd
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .filter_map(|l| serde_json::from_str(l).ok())
-                .collect();
+            let query = sp("query").ok_or_else(|| inv("missing query"))?.into();
+            let (_, bs) = c.rpc(Rpc::Sql { query, params: "null".into(), ir: None }, vec![]).await?;
+            let nd = crate::cli::rows(crate::cli::Format::Json, &bs)?;
+            let rows: Vec<Value> = nd.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
             Ok(json!({ "rows": rows }))
         }
-        _ => Err(format!("unknown method: {method}")),
+        _ => Err(inv(format!("unknown method: {method}"))),
     }
 }
-
 pub(crate) fn parse_duration_ms(s: &str) -> Result<i64> {
     let s = s.trim();
-    let units = [("ms", 1i64), ("s", 1_000), ("m", 60_000), ("h", 3_600_000), ("d", 86_400_000)];
-    let (num, mul) = units
+    let (num, mul) = [("ms", 1i64), ("s", 1_000), ("m", 60_000), ("h", 3_600_000), ("d", 86_400_000)]
         .iter()
         .find_map(|&(suf, m)| s.strip_suffix(suf).map(|n| (n.trim(), m)))
-        .ok_or_else(|| Error::Invalid(format!("invalid duration '{s}' (use e.g. 7d, 24h, 60s)")))?;
-    let v: i64 = num.parse().map_err(|_| Error::Invalid(format!("invalid duration '{s}'")))?;
+        .ok_or_else(|| inv(format!("invalid duration '{s}' (use e.g. 7d, 24h, 60s)")))?;
+    let v: i64 = num.parse().map_err(|_| inv(format!("invalid duration '{s}'")))?;
     if v < 0 {
-        return Err(Error::Invalid(format!("negative duration '{s}'")));
+        return Err(inv(format!("negative duration '{s}'")));
     }
     Ok(v.saturating_mul(mul))
 }
-
 pub(crate) fn parse_size_bytes(s: &str) -> Result<u64> {
     let raw = s.trim();
-    if raw.is_empty() {
-        return Err(Error::Invalid("empty byte size".into()));
-    }
-    if let Ok(v) = raw.parse::<u64>() {
+    if let Ok(v) = raw.parse() {
         return Ok(v);
     }
     let lo = raw.to_ascii_lowercase();
@@ -637,79 +595,83 @@ pub(crate) fn parse_size_bytes(s: &str) -> Result<u64> {
         .iter()
         .find_map(find)
         .or_else(|| lo.strip_suffix('b').map(|n| (n.trim(), 1)))
-        .ok_or_else(|| Error::Invalid(format!("invalid byte size '{s}' (use e.g. 1GB, 512MB, 1048576)")))?;
-    Ok(num
-        .parse::<u64>()
-        .map_err(|_| Error::Invalid(format!("invalid byte size '{s}'")))?
-        .saturating_mul(mul))
+        .ok_or_else(|| inv(format!("invalid byte size '{s}' (use e.g. 1GB, 512MB, 1048576)")))?;
+    Ok(num.parse::<u64>().map_err(|_| inv(format!("invalid byte size '{s}'")))?.saturating_mul(mul))
 }
 pub(crate) fn parse_gc_budget(
     budget: Option<&str>,
     max_bytes: Option<&str>,
 ) -> Result<fg_model::edge::GcBudget> {
     let mut out = fg_model::edge::GcBudget::default();
+    out.max_bytes = max_bytes.map(parse_size_bytes).transpose()?;
     if let Some(b) = budget.map(str::trim) {
-        if let Ok(c) = b.parse::<usize>() {
-            out.max_containers = Some(c);
-        } else {
-            out.max_duration_ms = Some(parse_duration_ms(b)? as u64);
+        match b.parse() {
+            Ok(c) => out.max_containers = Some(c),
+            Err(_) => out.max_duration_ms = Some(parse_duration_ms(b)? as u64),
         }
-    }
-    if let Some(sz) = max_bytes {
-        out.max_bytes = Some(parse_size_bytes(sz)?);
     }
     Ok(out)
 }
+fn next_sql_span(sql: &str, i: usize) -> (usize, bool) {
+    let (b, id) = (sql.as_bytes(), |c: u8| c.is_ascii_alphanumeric() || c == b'_');
+    match b[i] {
+        c if id(c) => (b[i..].iter().position(|&x| !id(x)).map_or(b.len(), |p| i + p), true),
+        c @ (b'\'' | b'"') => {
+            let mut j = i + 1;
+            while let Some(&x) = b.get(j) {
+                j += 1;
+                if x == c {
+                    if b.get(j) == Some(&c) {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            (j, false)
+        }
+        b'-' if b.get(i + 1) == Some(&b'-') => {
+            (b[i + 2..].iter().position(|&x| x == b'\n').map_or(b.len(), |p| i + 3 + p), false)
+        }
+        b'/' if b.get(i + 1) == Some(&b'*') => {
+            (b[i + 2..].windows(2).position(|w| w == b"*/").map_or(b.len(), |p| i + 4 + p), false)
+        }
+        _ => (i + sql[i..].chars().next().unwrap().len_utf8(), false),
+    }
+}
 pub(crate) fn extract_version_as_of(sql: &str) -> Option<String> {
-    let (b, mut i, mut m) = (sql.as_bytes(), 0usize, 0usize);
+    let (b, mut i, mut m) = (sql.as_bytes(), 0, 0);
     const KW: [&str; 4] = ["for", "version", "as", "of"];
-    while let Some(&c) = b.get(i) {
-        if c.is_ascii_whitespace() {
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() {
             i += 1;
             continue;
         }
+        let (e, ident) = next_sql_span(sql, i);
         if m == 4 {
-            let (s, e) = if matches!(c, b'\'' | b'"') {
-                (i + 1, b[i + 1..].iter().position(|&x| x == c).map_or(b.len(), |p| i + 1 + p))
+            let stop = |&x: &u8| x.is_ascii_whitespace() || b";),".contains(&x);
+            let end = if matches!(b[i], b'\'' | b'"') {
+                e
             } else {
-                (
-                    i,
-                    b[i..]
-                        .iter()
-                        .position(|&x| x.is_ascii_whitespace() || matches!(x, b';' | b')' | b','))
-                        .map_or(b.len(), |p| i + p),
-                )
+                b[i..].iter().position(stop).map_or(b.len(), |p| i + p)
             };
-            let id = sql[s..e].trim();
+            let id = sql[i..end].trim_matches(['\'', '"']).trim();
             return (!id.is_empty()).then(|| id.to_owned());
         }
-        if c.is_ascii_alphanumeric() || c == b'_' {
-            let e = b[i..]
-                .iter()
-                .position(|&x| !x.is_ascii_alphanumeric() && x != b'_')
-                .map_or(b.len(), |p| i + p);
-            let tok = &sql[i..e];
-            m = if tok.eq_ignore_ascii_case(KW[m]) {
-                m + 1
-            } else {
-                usize::from(tok.eq_ignore_ascii_case(KW[0]))
-            };
-            i = e;
+        let t = &sql[i..e];
+        m = if ident && t.eq_ignore_ascii_case(KW[m]) {
+            m + 1
         } else {
-            i = if matches!(c, b'\'' | b'"') {
-                b[i + 1..].iter().position(|&x| x == c).map_or(b.len(), |p| i + p + 2)
-            } else {
-                i + 1
-            };
-            m = 0;
-        }
+            usize::from(ident && t.eq_ignore_ascii_case(KW[0]))
+        };
+        i = e;
     }
     None
 }
 pub(crate) fn resolve_mutable_table_target(table: &str, op: &str) -> Result<String> {
     let Some((file, var)) = table.split_once("::") else { return Ok(table.to_owned()) };
     if file.is_empty() || var.is_empty() {
-        return Err(Error::Invalid(format!("invalid table target '{table}' (expected <file.trun>::<var>)")));
+        return Err(inv(format!("invalid table target '{table}' (expected <file.trun>::<var>)")));
     }
     let (_, lowered) = lane::lower_file_with_vars(Path::new(file), false, &[])?;
     let qualified = lowered.table_names.get(var).cloned().unwrap_or_else(|| var.to_owned());
@@ -717,7 +679,7 @@ pub(crate) fn resolve_mutable_table_target(table: &str, op: &str) -> Result<Stri
         Some(fg_lane::tvar::TableSeed::Store(_)) => Ok(qualified),
         seed => {
             let kind = if seed.is_some() { "read-only" } else { "derived or unbound" };
-            Err(Error::Invalid(format!(
+            Err(inv(format!(
                 "cannot {op} to {kind} target '{var}' in {file} (must be bound via from_store(...) in .tvar)"
             )))
         }
@@ -737,8 +699,37 @@ async fn cmd_pin(m: &ArgMatches, pinned: bool) -> Result<i32> {
         format!("{} {run_id}", if pinned { "pinned" } else { "unpinned" })
     })
 }
+pub(crate) fn is_ve_gc(sub: &ArgMatches) -> bool {
+    !sub.get_flag("cache") && sub.get_one::<String>("cluster").is_none()
+}
+pub(crate) fn rewrite_scoped_tables(sql: &str, tables: &BTreeMap<String, String>) -> String {
+    let (b, mut i, mut expect, mut out) = (sql.as_bytes(), 0, false, String::with_capacity(sql.len()));
+    let find = |t: &str| {
+        tables.get(t).or_else(|| tables.iter().find(|(k, _)| k.eq_ignore_ascii_case(t)).map(|(_, v)| v))
+    };
+    let kw = |t: &str| t.eq_ignore_ascii_case("from") || t.eq_ignore_ascii_case("join");
+    while i < b.len() {
+        let (e, ident) = if b[i].is_ascii_whitespace() { (i + 1, false) } else { next_sql_span(sql, i) };
+        let tok = &sql[i..e];
+        if ident
+            && expect
+            && b.get(e) != Some(&b'.')
+            && let Some(q) = find(tok)
+        {
+            out.push_str(&format!("\"{q}\""));
+            expect = false;
+        } else {
+            out.push_str(tok);
+            if !b[i].is_ascii_whitespace() && !tok.starts_with("--") && !tok.starts_with("/*") {
+                expect = ident && (i == 0 || b[i - 1] != b'.') && kw(tok);
+            }
+        }
+        i = e;
+    }
+    out
+}
 async fn cmd_scoped_sql(m: &ArgMatches) -> Result<i32> {
-    let (file, mut sql) = (PathBuf::from(req_str(m, "query")), req_str(m, "sql").to_owned());
+    let (file, sql) = (PathBuf::from(req_str(m, "query")), req_str(m, "sql").to_owned());
     let fmt = crate::cli::Format::from_env(std::env::var("FG_SQL_FORMAT").ok().as_deref())?;
     let batches = if let Some(run_id) = extract_version_as_of(&sql) {
         let lower_st =
@@ -747,14 +738,8 @@ async fn cmd_scoped_sql(m: &ArgMatches) -> Result<i32> {
         fg_embed::ve_engine::VeEngine::open(&uri).await?.query_sql_at_version(&run_id, &sql).await?
     } else {
         let (_, lowered) = lane::lower_file_with_vars(&file, false, &[])?;
-        let mut pairs: Vec<_> = lowered.table_names.iter().collect();
-        pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        for (l, q) in pairs {
-            sql = sql
-                .replace(&format!("FROM {l}"), &format!("FROM \"{q}\""))
-                .replace(&format!("JOIN {l}"), &format!("JOIN \"{q}\""));
-        }
-        let rpc = Rpc::Sql { query: sql, params: "null".into(), ir: None };
+        let query = rewrite_scoped_tables(&sql, &lowered.table_names);
+        let rpc = Rpc::Sql { query, params: "null".into(), ir: None };
         crate::connect_readonly(m, false).await?.rpc(rpc, vec![]).await?.1
     };
     let out = crate::cli::rows(fmt, &batches)?;
@@ -766,16 +751,20 @@ async fn cmd_scoped_sql(m: &ArgMatches) -> Result<i32> {
 async fn cmd_ve_gc(m: &ArgMatches) -> Result<i32> {
     let opt = |k| m.get_one::<String>(k).map(String::as_str);
     let ret = opt("older_than").map(parse_duration_ms).transpose()?.unwrap_or(7 * 86_400_000);
-    let (dry, budget) = (m.get_flag("dry_run"), parse_gc_budget(opt("budget"), opt("max_bytes"))?);
-    let ve = fg_embed::ve_engine::VeEngine::open(&ve_store_uri(m)).await?;
+    let (dry, budget, uri) =
+        (m.get_flag("dry_run"), parse_gc_budget(opt("budget"), opt("max_bytes"))?, ve_store_uri(m));
+    let ve = fg_embed::ve_engine::VeEngine::open(&uri).await?;
     let rep = ve.gc_live_global(now_ms(), ret, None, budget, dry).await?;
-    let (t, d) = (rep.tombstoned.len(), rep.deleted.len());
-    let pfx = if dry { "[dry-run] " } else { "" };
+    let base = uri.strip_prefix("file://").unwrap_or(&uri);
+    if !dry && !base.contains("://") && Path::new(base).join("_catalog/catalog.sqlite").is_file() {
+        let target = m.get_one::<String>("target").cloned();
+        let _ = crate::connect(m, false).await?.rpc(Rpc::Gc { target }, vec![]).await?;
+    }
+    let (t, d, pfx) = (rep.tombstoned.len(), rep.deleted.len(), if dry { "[dry-run] " } else { "" });
     print_json_or(m, json!({ "dry_run": dry, "tombstoned": t, "deleted": d }), || {
         format!("{pfx}tombstoned {t} containers, deleted {d} containers")
     })
 }
-
 #[cfg(test)]
 #[path = "tests/lane.rs"]
 mod tests;

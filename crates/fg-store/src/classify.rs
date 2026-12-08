@@ -1,4 +1,4 @@
-//! View classification over DataFusion's unoptimized logical plan: RowLocal vs SetBased vs Refused.
+//! View SQL planning, dependency extraction, and schema checking over DataFusion.
 
 use crate::catalog::Catalog;
 use arrow_schema::{Field, Schema};
@@ -6,126 +6,12 @@ use fg_model::record::{Table, TableKind};
 use fg_model::{Error, Result};
 use lance::deps::datafusion::catalog::{Session, TableProvider};
 use lance::deps::datafusion::common::tree_node::TreeNode;
-use lance::deps::datafusion::common::{DFSchema, DataFusionError, ScalarValue, TableReference};
+use lance::deps::datafusion::common::{DataFusionError, ScalarValue, TableReference};
 use lance::deps::datafusion::datasource::{MemTable, TableType, ViewTable, provider_as_source};
-use lance::deps::datafusion::logical_expr::{
-    Distinct, Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, Projection, ident, lit,
-};
+use lance::deps::datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Projection, ident, lit};
 use lance::deps::datafusion::prelude::SessionContext;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ViewClass {
-    RowLocal { driving: Vec<String>, lookups: Vec<String> },
-    SetBased { groups: Vec<String> },
-    Refused(String),
-}
-
-fn set(groups: Vec<String>) -> ViewClass {
-    ViewClass::SetBased { groups }
-}
-
-fn lookup(plan: &LogicalPlan) -> Option<String> {
-    match plan {
-        LogicalPlan::TableScan(s) => Some(s.table_name.table().to_owned()),
-        LogicalPlan::Projection(p) => lookup(&p.input),
-        LogicalPlan::SubqueryAlias(a) => lookup(&a.input),
-        LogicalPlan::Filter(f) if !has_subquery(&f.predicate) => lookup(&f.input),
-        _ => None,
-    }
-}
-
-fn has_subquery(e: &Expr) -> bool {
-    let sub = |e: &Expr| Ok(matches!(e, Expr::InSubquery(_) | Expr::Exists(_) | Expr::ScalarSubquery(_)));
-    e.exists(sub).unwrap_or(true)
-}
-
-fn name(e: &Expr) -> String {
-    match e {
-        Expr::Column(c) => c.name.clone(),
-        Expr::Alias(a) => a.name.clone(),
-        e => e.schema_name().to_string(),
-    }
-}
-
-fn has_equi(j: &Join) -> bool {
-    fn eq(e: &Expr, l: &DFSchema, r: &DFSchema) -> bool {
-        match e {
-            Expr::BinaryExpr(b) if b.op == Operator::And => eq(&b.left, l, r) || eq(&b.right, l, r),
-            Expr::BinaryExpr(b) if b.op == Operator::Eq => {
-                let (lc, rc) = (b.left.column_refs(), b.right.column_refs());
-                let on =
-                    |cs: &std::collections::HashSet<&lance::deps::datafusion::common::Column>,
-                     s: &DFSchema| !cs.is_empty() && cs.iter().all(|c| s.has_column(c));
-                (on(&lc, l) && on(&rc, r)) || (on(&lc, r) && on(&rc, l))
-            }
-            _ => false,
-        }
-    }
-    !j.on.is_empty() || j.filter.as_ref().is_some_and(|f| eq(f, j.left.schema(), j.right.schema()))
-}
-
-fn partitions(e: &Expr) -> Vec<String> {
-    match e {
-        Expr::Alias(a) => partitions(&a.expr),
-        Expr::WindowFunction(w) => w.params.partition_by.iter().map(name).collect(),
-        _ => vec![],
-    }
-}
-
-pub fn classify(plan: &LogicalPlan) -> ViewClass {
-    use LogicalPlan as P;
-    match plan {
-        P::TableScan(s) => {
-            ViewClass::RowLocal { driving: vec![s.table_name.table().to_owned()], lookups: vec![] }
-        }
-        P::Projection(p) => classify(&p.input),
-        P::SubqueryAlias(a) => classify(&a.input),
-        P::Unnest(u) => classify(&u.input),
-        P::Repartition(r) => classify(&r.input),
-        P::Filter(f) if has_subquery(&f.predicate) => set(vec![]),
-        P::Filter(f) => classify(&f.input),
-        P::Sort(s) if s.fetch.is_none() => classify(&s.input),
-        P::Sort(_) | P::Limit(_) => set(vec![]),
-        P::Aggregate(a) => {
-            set(a.schema.fields()[..a.group_expr.len()].iter().map(|f| f.name().clone()).collect())
-        }
-        P::Distinct(Distinct::All(input)) => {
-            set(input.schema().fields().iter().map(|f| f.name().clone()).collect())
-        }
-        P::Distinct(Distinct::On(on)) => set(on.on_expr.iter().map(name).collect()),
-        P::Window(w) => {
-            set(w.window_expr.iter().flat_map(partitions).collect::<BTreeSet<_>>().into_iter().collect())
-        }
-        P::Union(u) => {
-            let (mut driving, mut lookups) = (vec![], vec![]);
-            for arm in &u.inputs {
-                match classify(arm) {
-                    ViewClass::RowLocal { driving: d, lookups: l } => {
-                        (driving.extend(d), lookups.extend(l)).1
-                    }
-                    ViewClass::SetBased { .. } => return set(vec![]),
-                    refused => return refused,
-                }
-            }
-            ViewClass::RowLocal { driving, lookups }
-        }
-        P::Join(j) => match (j.join_type, classify(&j.left), lookup(&j.right)) {
-            (JoinType::Inner | JoinType::Left, ViewClass::RowLocal { driving, mut lookups }, Some(right))
-                if has_equi(j) && !driving.contains(&right) && !lookups.contains(&right) =>
-            {
-                lookups.push(right);
-                ViewClass::RowLocal { driving, lookups }
-            }
-            (_, refused @ ViewClass::Refused(_), _) => refused,
-            _ => set(vec![]),
-        },
-        P::EmptyRelation(_) | P::Values(_) => ViewClass::Refused("a view reads no table".into()),
-        P::RecursiveQuery(_) => ViewClass::Refused("recursive views are not supported".into()),
-        other => ViewClass::Refused(format!("a view must be a query, not {}", other.display())),
-    }
-}
 
 /// The tables a view's SQL reads with `params` bound: user tables and stored system datasets; a read
 /// `FOR VERSION AS OF v` is `table@v` (`sqltext::rewrite`).

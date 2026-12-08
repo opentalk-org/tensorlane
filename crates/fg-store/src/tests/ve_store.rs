@@ -6,7 +6,8 @@ use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use fg_model::edge::{
-    BLOB_INLINE_MAX, BLOB_PACK_MAX, MAX_GROUP_ROWS, MIN_GROUP_ROWS, deletion_path, run_path, stats_path,
+    BLOB_INLINE_MAX, BLOB_PACK_MAX, ChildEndOffsets, GcBudget, MAX_GROUP_ROWS, MIN_GROUP_ROWS, deletion_path,
+    run_path, stats_path,
 };
 use fg_model::ids::{Domain, Key};
 use object_store::{ObjectStoreExt, path::Path};
@@ -44,6 +45,14 @@ async fn group_epack_parquet_stats_masks_and_blob_pack_roundtrip() {
     assert_eq!(stats.max_f64, Some(4.8));
     let back = read_group(&store, g).await.unwrap();
     assert_eq!(back[0].num_rows(), 3);
+
+    // 1b. compute_all_group_stats covers ALL columns (mos, id, text)
+    let all_stats = compute_all_group_stats(g, &batch);
+    assert_eq!(all_stats["mos"].min_f64, Some(3.5));
+    assert_eq!(all_stats["id"].min_i64, Some(1));
+    assert_eq!(all_stats["id"].max_i64, Some(3));
+    assert_eq!(all_stats["text"].min_str.as_deref(), Some("cat"));
+    assert_eq!(all_stats["text"].max_str.as_deref(), Some("fox"));
 
     // 2. Write-time .epack co-packing + range-GET read
     let e1 = Key::derive(Domain::Edge, &[b"e1"]);
@@ -106,6 +115,13 @@ async fn group_epack_parquet_stats_masks_and_blob_pack_roundtrip() {
     let raw_del = store.inner.get(&Path::from(deletion_path(dh))).await.unwrap().bytes().await.unwrap();
     assert!(raw_del.starts_with(b"FGDZ"), "expected FGDZ zstd delta deletion magic");
     assert_eq!(read_spilled_deletion(&store, dh).await.unwrap(), vec![2, 10, 42, 100, 5000]);
+
+    // 7. Persisted ChildEndOffsets (FGCO + Zstd delta-u64)
+    let co = ChildEndOffsets::from_counts(&[2, 0, 5, 1, 100]);
+    let co_path = write_child_offsets(&store, e1, g, &co).await.unwrap();
+    let raw_co = store.inner.get(&Path::from(co_path)).await.unwrap().bytes().await.unwrap();
+    assert!(raw_co.starts_with(b"FGCO"), "expected FGCO magic");
+    assert_eq!(read_child_offsets(&store, e1, g).await.unwrap(), co);
 }
 
 #[tokio::test]
@@ -136,13 +152,39 @@ async fn fenced_gc_budgeted_run_parquet_split_and_orphan_age() {
     assert_eq!(r1.tombstoned.len(), 2);
     assert!(r1.deleted.is_empty());
 
-    // Pass 2 with max_containers = Some(1): deletes only 1 container!
-    let r2 =
-        execute_fenced_gc_budgeted(&store, &cat, &owned, &live, 1200, 500, Some(1050), false, None, Some(1))
-            .await
-            .unwrap();
+    // Pass 2a with max_duration_ms = Some(0): stops immediately without deleting.
+    let r_zero = execute_fenced_gc_budgeted(
+        &store,
+        &cat,
+        &owned,
+        &live,
+        1200,
+        500,
+        Some(1050),
+        false,
+        GcBudget { max_duration_ms: Some(0), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    assert!(r_zero.deleted.is_empty());
+
+    // Pass 2b with max_containers = Some(1): deletes only 1 container and prunes its tombstone!
+    let r2 = execute_fenced_gc_budgeted(
+        &store,
+        &cat,
+        &owned,
+        &live,
+        1200,
+        500,
+        Some(1050),
+        false,
+        GcBudget { max_containers: Some(1), ..Default::default() },
+    )
+    .await
+    .unwrap();
     assert_eq!(r2.deleted.len(), 1);
-    // Pass 3 deletes remaining container
+    assert_eq!(cat.tombstones().await.unwrap().len(), 1);
+    // Pass 3 deletes remaining container and prunes the last tombstone
     let remaining: Vec<_> = owned.iter().filter(|(p, _)| !r2.deleted.contains(p)).cloned().collect();
     let r3 = execute_fenced_gc_budgeted(
         &store,
@@ -153,12 +195,12 @@ async fn fenced_gc_budgeted_run_parquet_split_and_orphan_age() {
         500,
         Some(1050),
         false,
-        Some(1 << 20),
-        None,
+        GcBudget { max_bytes: Some(1 << 20), ..Default::default() },
     )
     .await
     .unwrap();
     assert_eq!(r3.deleted.len(), 1);
+    assert!(cat.tombstones().await.unwrap().is_empty());
     assert!(read_group(&store, g_dead1).await.is_err());
     assert!(read_group(&store, g_dead2).await.is_err());
 
@@ -186,13 +228,17 @@ async fn fenced_gc_budgeted_run_parquet_split_and_orphan_age() {
     let splits = split_byte_bounded(&large_batch, 16, MAX_GROUP_ROWS + 500);
     assert_eq!(splits[0].num_rows(), MIN_GROUP_ROWS);
 
-    // sweep_orphans respects min_age_ms
+    // sweep_orphans respects min_age_ms and max_duration_ms
     let (g_orphan, _) = write_group(&store, &sample_batch()).await.unwrap();
     let now_ms =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
-    let skipped = sweep_orphans(&store, "groups", &BTreeSet::new(), 10, 60_000, now_ms).await.unwrap();
+    let skipped = sweep_orphans(&store, "groups", &BTreeSet::new(), 10, 60_000, now_ms, None).await.unwrap();
     assert!(skipped.is_empty(), "fresh orphan should not be swept before min_age_ms");
+    let timed_out = sweep_orphans(&store, "groups", &BTreeSet::new(), 10, 60_000, now_ms + 120_000, Some(0))
+        .await
+        .unwrap();
+    assert!(timed_out.is_empty(), "zero duration budget should sweep nothing");
     let swept =
-        sweep_orphans(&store, "groups", &BTreeSet::new(), 10, 60_000, now_ms + 120_000).await.unwrap();
+        sweep_orphans(&store, "groups", &BTreeSet::new(), 10, 60_000, now_ms + 120_000, None).await.unwrap();
     assert!(swept.contains(&fg_model::edge::group_path(g_orphan)));
 }

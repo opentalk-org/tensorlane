@@ -2,12 +2,11 @@
 
 use crate::Ctx;
 use crate::objstore::{Store, store_error};
+use crate::ve_compact::extract_snapshot_refs;
 use crate::ve_store as vs;
 use bytes::Bytes;
 use fg_logic::value_edge::{KeepMap, resolve_pack_redirect};
-use fg_model::edge::*;
-use fg_model::ids::Key;
-use fg_model::{Error, Result};
+use fg_model::{Error, Result, edge::*, ids::Key};
 use futures::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, path::Path};
 use sqlx::{Row, query, raw_sql, sqlite::*};
@@ -22,11 +21,8 @@ fn encode_commit(rec: &CommitRecord) -> Result<Vec<u8>> {
     Ok([COMMIT_MAGIC.as_slice(), &vs::zstd_pack(&serde_json::to_vec(rec).ctx("encode commit")?)?].concat())
 }
 fn decode_commit(bytes: &[u8]) -> Result<CommitRecord> {
-    let raw = match bytes.strip_prefix(COMMIT_MAGIC) {
-        Some(rest) => vs::zstd_unpack(rest)?,
-        None => return serde_json::from_slice(bytes).ctx("decode commit"),
-    };
-    serde_json::from_slice(&raw).ctx("decode commit")
+    let raw = bytes.strip_prefix(COMMIT_MAGIC).map(vs::zstd_unpack).transpose()?;
+    serde_json::from_slice(raw.as_deref().unwrap_or(bytes)).ctx("decode commit")
 }
 fn decode_u32_le(b: &[u8]) -> Vec<u32> {
     b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
@@ -36,7 +32,12 @@ fn merge_offsets(base: &mut Vec<u32>, add: &[u32]) {
     base.sort_unstable();
     base.dedup();
 }
-
+fn parse_del_ref(s: &str) -> Result<(Key, u32)> {
+    match s.split_once('#') {
+        Some((h, c)) => Ok((h.parse()?, c.parse().map_err(|_| Error::Corrupt("bad del count".into()))?)),
+        None => Ok((s.parse()?, 0)),
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceGroup {
     pub seq: u64,
@@ -53,29 +54,30 @@ impl VeCatalog {
         raw_sql(VE_SCHEMA).execute(&pool).await.ctx("init ve schema")?;
         Ok(Self { pool })
     }
-    pub async fn open(sqlite_path: &str) -> Result<Self> {
-        let opts = SqliteConnectOptions::from_str(&format!("sqlite://{sqlite_path}"))
-            .ctx("parse ve url")?
+    pub async fn open(path: &str) -> Result<Self> {
+        let o = SqliteConnectOptions::from_str(&format!("sqlite://{path}")).ctx("ve url")?;
+        let o = o
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal);
-        Self::init(SqlitePoolOptions::new().max_connections(4).connect_with(opts).await.ctx("open ve")?).await
+        Self::init(SqlitePoolOptions::new().max_connections(4).connect_with(o).await.ctx("open ve")?).await
     }
     pub async fn open_memory() -> Result<Self> {
-        Self::init(SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.ctx("ve")?)
-            .await
+        let p = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.ctx("ve")?;
+        Self::init(p).await
     }
     async fn all(&self, sql: &'static str) -> Result<Vec<SqliteRow>> {
         query(sql).fetch_all(&self.pool).await.ctx("ve query")
+    }
+    async fn all_k(&self, sql: &'static str, k: &str) -> Result<Vec<SqliteRow>> {
+        query(sql).bind(k).fetch_all(&self.pool).await.ctx("ve query")
     }
     async fn one(&self, sql: &'static str, k: &str) -> Result<Option<SqliteRow>> {
         query(sql).bind(k).fetch_optional(&self.pool).await.ctx("ve query")
     }
     async fn meta_u64(&self, key: &str) -> Result<u64> {
-        Ok(self
-            .one("SELECT val FROM ve_meta WHERE key=?1", key)
-            .await?
-            .map_or(0, |r| r.get::<i64, _>(0) as u64))
+        let r = self.one("SELECT val FROM ve_meta WHERE key=?1", key).await?;
+        Ok(r.map_or(0, |r| r.get::<i64, _>(0) as u64))
     }
     pub async fn last_commit_seq(&self) -> Result<u64> {
         self.meta_u64("last_commit_seq").await
@@ -83,45 +85,45 @@ impl VeCatalog {
     pub async fn epoch(&self) -> Result<u64> {
         self.meta_u64("epoch").await
     }
-    /// Validates CAS & non-tombstone guards, auto-spills large deletions, writes `_commits/<seq>.cbor`
-    /// via `If-None-Match`, then applies ops atomically in one SQLite tx.
+    /// Validates CAS & tombstones, auto-spills deletions, writes `_commits/<seq>.cbor`, applies in SQLite.
     pub async fn commit(&self, store: &Store, mut ops: Vec<CommitOp>, now_ms: i64) -> Result<CommitRecord> {
         self.validate_pre_commit(&ops).await?;
-        self.maybe_spill_deletions(store, &mut ops).await?;
+        let spilled = self.maybe_spill_deletions(store, &mut ops).await?;
         let seq = self.last_commit_seq().await? + 1;
         let record = CommitRecord { seq, epoch: self.epoch().await?, timestamp_ms: now_ms, ops };
         let payload = PutPayload::from(Bytes::from(encode_commit(&record)?));
-        let opts = PutOptions::from(PutMode::Create);
-        store.inner.put_opts(&Path::from(commit_path(seq)), payload, opts).await.map_err(|e| match e {
+        let (p, opts) = (Path::from(commit_path(seq)), PutOptions::from(PutMode::Create));
+        store.inner.put_opts(&p, payload, opts).await.map_err(|e| match e {
             object_store::Error::AlreadyExists { .. } => Error::Conflict(format!("commit seq {seq} fenced")),
             other => store_error(other),
         })?;
-        self.apply_record(&record).await?;
+        self.apply_record(store, &record, &spilled).await?;
         Ok(record)
     }
-    async fn maybe_spill_deletions(&self, store: &Store, ops: &mut [CommitOp]) -> Result<()> {
+    async fn maybe_spill_deletions(&self, st: &Store, ops: &mut [CommitOp]) -> Result<BTreeMap<Key, u32>> {
         let q = "SELECT del_bitmap, del_ref FROM ve_sources WHERE source_id=?1 AND seq=?2";
+        let mut counts = BTreeMap::new();
         for op in ops.iter_mut() {
-            let CommitOp::DeleteRows { source_id, seq, added_offsets, spilled_hash, .. } = op else {
+            let CommitOp::DeleteRows { source_id, seq, added_offsets, spilled_hash: sp @ None, .. } = op
+            else {
                 continue;
             };
-            if spilled_hash.is_some() {
-                continue;
-            }
             let r =
                 query(q).bind(&*source_id).bind(*seq as i64).fetch_optional(&self.pool).await.ctx("del")?;
             let mut offs = match r.map(|r| (r.get::<Option<String>, _>(1), r.get::<Option<Vec<u8>>, _>(0))) {
-                Some((Some(h), _)) => vs::read_spilled_deletion(store, h.parse()?).await?,
+                Some((Some(h), _)) => vs::read_spilled_deletion(st, parse_del_ref(&h)?.0).await?,
                 Some((None, Some(b))) => decode_u32_le(&b),
                 _ => Vec::new(),
             };
             merge_offsets(&mut offs, added_offsets);
             if offs.len() * 4 > INLINE_DEL_BITMAP_MAX {
-                *spilled_hash = Some(vs::write_spilled_deletion(store, &offs).await?);
+                let h = vs::write_spilled_deletion(st, &offs).await?;
+                counts.insert(h, offs.len() as u32);
+                *sp = Some(h);
                 added_offsets.clear();
             }
         }
-        Ok(())
+        Ok(counts)
     }
     /// Replays `_commits/` after `last_commit_seq`, then writes `EpochFence` at `max_seq + 1`.
     pub async fn takeover_and_replay(&self, store: &Store, holder: &str, now_ms: i64) -> Result<u64> {
@@ -130,26 +132,25 @@ impl VeCatalog {
             let s = m.location.filename().and_then(|n| n.strip_suffix(".cbor")).and_then(|s| s.parse().ok());
             Ok(s.filter(|&seq| seq > after).map(|seq| (seq, m.location)))
         };
-        let mut keys: Vec<(u64, Path)> = store
-            .inner
-            .list(Some(&Path::from("_commits")))
-            .try_filter_map(parse)
-            .try_collect()
-            .await
-            .map_err(store_error)?;
+        let stream = store.inner.list(Some(&Path::from("_commits"))).try_filter_map(parse);
+        let mut keys: Vec<(u64, Path)> = stream.try_collect().await.map_err(store_error)?;
         keys.sort_by_key(|(seq, _)| *seq);
         for (_, path) in keys {
             let b = store.inner.get(&path).await.map_err(store_error)?.bytes().await.map_err(store_error)?;
-            self.apply_record(&decode_commit(&b)?).await?;
+            self.apply_record(store, &decode_commit(&b)?, &BTreeMap::new()).await?;
         }
-        let next_epoch = self.epoch().await? + 1;
-        let fence = CommitOp::EpochFence { new_epoch: next_epoch, holder: holder.to_owned() };
-        self.commit(store, vec![fence], now_ms).await?;
-        Ok(next_epoch)
+        let next = self.epoch().await? + 1;
+        let op = CommitOp::EpochFence { new_epoch: next, holder: holder.to_owned() };
+        self.commit(store, vec![op], now_ms).await?;
+        Ok(next)
     }
     async fn ensure_live(&self, c: &str) -> Result<()> {
-        if self.is_tombstoned(c).await? {
-            return Err(Error::Conflict(format!("cannot reference tombstoned container {c}")));
+        let ok = !self.is_tombstoned(c).await?;
+        ok.then_some(()).ok_or_else(|| Error::Conflict(format!("cannot reference tombstoned container {c}")))
+    }
+    pub async fn ensure_containers_live(&self, refs: &[String]) -> Result<()> {
+        for r in refs {
+            self.ensure_live(r).await?;
         }
         Ok(())
     }
@@ -159,28 +160,25 @@ impl VeCatalog {
         for op in ops {
             match op {
                 AppendSource { group, .. } => self.ensure_live(&group_path(*group)).await?,
-                CompactSource { source_id, old_seqs, new_group, .. } => {
+                CompactSource { source_id: s, old_seqs, new_group, .. } => {
                     self.ensure_live(&group_path(*new_group)).await?;
                     for &(seq, exp) in old_seqs {
-                        let r =
-                            query(cas_q).bind(source_id).bind(seq as i64).fetch_optional(&self.pool).await;
+                        let r = query(cas_q).bind(s).bind(seq as i64).fetch_optional(&self.pool).await;
                         let act = r.ctx("cas")?.map(|r| r.get::<i64, _>(0) as u64);
                         if act != Some(exp) {
-                            let m = format!(
-                                "compaction CAS mismatch on {source_id}[{seq}]: expected {exp}, got {act:?}"
-                            );
-                            return Err(Error::Conflict(m));
+                            return Err(Error::Conflict(format!("CAS {s}[{seq}]: {exp} != {act:?}")));
                         }
                     }
                 }
+                SetPackRedirect { new_pack_id: p, .. } => self.ensure_live(&vs::blob_pack_path(*p)).await?,
                 SetSupergroupEpack { epack_ref: r, .. }
                 | RegisterKeyMapRun { run_ref: r, .. }
                 | SetExternalPin { container_ref: r, .. } => self.ensure_live(r).await?,
-                RecordRun { snapshot_inline, snapshot_path, .. } => {
-                    if snapshot_inline.as_ref().is_some_and(|b| b.len() > INLINE_SNAPSHOT_MAX) {
+                RecordRun { snapshot_inline: i, snapshot_path: sp, .. } => {
+                    if i.as_ref().is_some_and(|b| b.len() > INLINE_SNAPSHOT_MAX) {
                         return Err(Error::Invalid(format!("inline snapshot > {INLINE_SNAPSHOT_MAX}B")));
                     }
-                    if let Some(p) = snapshot_path {
+                    if let Some(p) = sp {
                         self.ensure_live(p).await?;
                     }
                 }
@@ -189,8 +187,7 @@ impl VeCatalog {
         }
         Ok(())
     }
-
-    async fn apply_record(&self, rec: &CommitRecord) -> Result<()> {
+    async fn apply_record(&self, st: &Store, rec: &CommitRecord, sp_cnt: &BTreeMap<Key, u32>) -> Result<()> {
         use CommitOp::*;
         let mut tx = self.pool.begin().await.ctx("begin ve tx")?;
         macro_rules! ex {
@@ -208,17 +205,18 @@ impl VeCatalog {
                 AppendSource { source_id: s, seq, group: g } => ex!(src_ins, s, *seq as i64, k(g)),
                 DeleteRows { source_id: s, seq, del_seq: d, added_offsets: add, spilled_hash: sp } => {
                     let (blob, spill) = match sp {
-                        Some(h) => (None, Some(k(h))),
+                        Some(h) => {
+                            let c = match sp_cnt.get(h) {
+                                Some(&c) => c,
+                                None => vs::read_spilled_deletion(st, *h).await.map_or(0, |v| v.len() as u32),
+                            };
+                            (None, Some(format!("{h}#{c}")))
+                        }
                         None => {
                             let q = "SELECT del_bitmap FROM ve_sources WHERE source_id=?1 AND seq=?2";
-                            let r = query(q)
-                                .bind(s)
-                                .bind(*seq as i64)
-                                .fetch_optional(&mut *tx)
-                                .await
-                                .ctx("rb")?;
-                            let b = r.and_then(|r| r.get::<Option<Vec<u8>>, _>(0));
-                            let mut offs = b.map(|b| decode_u32_le(&b)).unwrap_or_default();
+                            let r = query(q).bind(s).bind(*seq as i64).fetch_optional(&mut *tx).await;
+                            let b = r.ctx("rb")?.and_then(|r| r.get::<Option<Vec<u8>>, _>(0));
+                            let mut offs = b.map_or_else(Vec::new, |b| decode_u32_le(&b));
                             merge_offsets(&mut offs, add);
                             (Some(offs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()), None)
                         }
@@ -232,18 +230,18 @@ impl VeCatalog {
                     }
                     ex!(src_ins, s, *new_seq as i64, k(g))
                 }
-                SetSupergroupDone { supergroup: sg, canon_fn: f, mask: m, del_seq: d, done_bits: b } => {
-                    rep!("ve_supergroup_done", "?1,?2,?3,?4,?5", k(sg), k(f), k(m), *d as i64, b.0.as_slice())
+                SetSupergroupDone { supergroup: s, canon_fn: f, mask: m, del_seq: d, done_bits: b } => {
+                    rep!("ve_supergroup_done", "?1,?2,?3,?4,?5", k(s), k(f), k(m), *d as i64, b.0.as_slice())
                 }
-                SetSupergroupEpack { supergroup: sg, edge: e, epack_ref: r } => {
-                    rep!("ve_supergroup_epacks", "?1,?2,?3", k(sg), k(e), r)
+                SetSupergroupEpack { supergroup: s, edge: e, epack_ref: r } => {
+                    rep!("ve_supergroup_epacks", "?1,?2,?3", k(s), k(e), r)
                 }
                 RegisterKeyMapRun { map_id: m, level: l, run_ref: r } => {
                     rep!("ve_key_map_runs", "?1,?2,?3", m, *l as i64, r)
                 }
                 DropKeyMapRuns { map_id: m, run_refs } => {
                     for r in run_refs {
-                        ex!("DELETE FROM ve_key_map_runs WHERE map_id=?1 AND run_ref=?2", m, r)
+                        ex!("DELETE FROM ve_key_map_runs WHERE map_id=?1 AND run_ref=?2", m, r);
                     }
                 }
                 SetPackRedirect { old_pack_id: o, new_pack_id: n } => {
@@ -251,12 +249,8 @@ impl VeCatalog {
                 }
                 SetFnKeep { new_fn: n, old_fn: o } => rep!("ve_fn_keep", "?1,?2", k(n), k(o)),
                 SetFnIndexMode { canon_fn: f, mode } => {
-                    rep!(
-                        "ve_fn_index_mode",
-                        "?1,?2",
-                        k(f),
-                        if matches!(mode, FnIndexMode::ValueIndexed) { "value" } else { "group" }
-                    )
+                    let m = if matches!(mode, FnIndexMode::ValueIndexed) { "value" } else { "group" };
+                    rep!("ve_fn_index_mode", "?1,?2", k(f), m)
                 }
                 RecordRun { run_id: r, project: p, snapshot_inline: i, snapshot_path: sp, pinned } => {
                     rep!("ve_runs", "?1,?2,?3,?4,?5", r, p, i.as_deref(), sp.as_deref(), i64::from(*pinned))
@@ -273,8 +267,7 @@ impl VeCatalog {
             }
         }
         rep!("ve_meta", "'last_commit_seq',?1", rec.seq as i64);
-        tx.commit().await.ctx("commit ve tx")?;
-        Ok(())
+        tx.commit().await.ctx("commit ve tx")
     }
 
     pub async fn supergroup_done(&self, sg: Key, f: Key, m: Key, ds: u64) -> Result<DoneBits> {
@@ -293,59 +286,76 @@ impl VeCatalog {
                 q = q.bind(sg.to_string()).bind(f.to_string()).bind(m.to_string()).bind(ds as i64);
             }
             for r in q.fetch_all(&self.pool).await.ctx("sg batch")? {
-                let b = r
-                    .get::<Vec<u8>, _>(4)
-                    .try_into()
-                    .map_err(|_| Error::Corrupt("done_bits != 32B".into()))?;
+                let raw: Vec<u8> = r.get(4);
+                let b = raw.try_into().map_err(|_| Error::Corrupt("done_bits != 32B".into()))?;
                 found.insert((r.get(0), r.get(1), r.get(2), r.get::<i64, _>(3) as u64), DoneBits(b));
             }
         }
-        let get = |&(sg, f, m, ds): &(Key, Key, Key, u64)| {
-            found.get(&(sg.to_string(), f.to_string(), m.to_string(), ds)).copied().unwrap_or_default()
+        let get = |&(s, f, m, d): &(Key, Key, Key, u64)| {
+            found.get(&(s.to_string(), f.to_string(), m.to_string(), d)).copied().unwrap_or_default()
         };
         Ok(keys.iter().map(get).collect())
     }
     pub async fn all_live_containers(&self) -> Result<BTreeSet<String>> {
+        self.live_containers_inner(None).await
+    }
+    pub async fn all_live_containers_with_store(&self, store: &Store) -> Result<BTreeSet<String>> {
+        self.live_containers_inner(Some(store)).await
+    }
+    async fn live_containers_inner(&self, store: Option<&Store>) -> Result<BTreeSet<String>> {
         let mut live = BTreeSet::new();
         for r in self.all("SELECT group_hash, del_ref FROM ve_sources").await? {
             live.insert(group_path(r.get::<String, _>(0).parse()?));
             if let Some(h) = r.get::<Option<String>, _>(1) {
-                live.insert(deletion_path(h.parse()?));
+                live.insert(deletion_path(parse_del_ref(&h)?.0));
             }
         }
         let u = "SELECT epack_ref FROM ve_supergroup_epacks UNION ALL SELECT run_ref FROM ve_key_map_runs \
                  UNION ALL SELECT snapshot_path FROM ve_runs WHERE snapshot_path IS NOT NULL \
                  UNION ALL SELECT container_ref FROM ve_external_pins";
         live.extend(self.all(u).await?.into_iter().map(|r| r.get::<String, _>(0)));
-        let redir = self.pack_redirects().await?;
-        if !redir.is_empty() {
-            let ex: Vec<_> = live
-                .iter()
-                .filter_map(|c| vs::parse_blob_pack_id(c))
-                .map(|id| vs::blob_pack_path(resolve_pack_redirect(id, &redir)))
-                .collect();
-            live.extend(ex);
+        for r in self.all("SELECT run_id, snapshot_inline, snapshot_path FROM ve_runs").await? {
+            if let Some(b) = match (r.get::<Option<Vec<u8>>, _>(1), r.get::<Option<String>, _>(2), store) {
+                (Some(b), _, _) => Some(b),
+                (None, Some(_), Some(st)) => {
+                    vs::load_run_snapshot(st, self, &r.get::<String, _>(0)).await.ok().flatten()
+                }
+                _ => None,
+            } {
+                extract_snapshot_refs(&b, &mut live);
+            }
         }
+        let redir = self.pack_redirects().await?;
+        let ex: Vec<_> = live.iter().filter_map(|c| vs::parse_blob_pack_id(c)).collect();
+        live.extend(ex.into_iter().map(|id| vs::blob_pack_path(resolve_pack_redirect(id, &redir))));
         Ok(live)
+    }
+    pub async fn supergroup_epacks(&self, sg: &str) -> Result<BTreeMap<String, String>> {
+        let q = "SELECT edge, epack_ref FROM ve_supergroup_epacks WHERE supergroup=?1";
+        Ok(self.all_k(q, sg).await?.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+    pub async fn prune_tombstones(&self, refs: &[String]) -> Result<()> {
+        let (mut tx, q) =
+            (self.pool.begin().await.ctx("prune")?, "DELETE FROM ve_tombstones WHERE container_ref=?1");
+        for r in refs {
+            query(q).bind(r).execute(&mut *tx).await.ctx("prune")?;
+        }
+        tx.commit().await.ctx("prune")
     }
     pub async fn source_groups(&self, source_id: &str) -> Result<Vec<SourceGroup>> {
         let q = "SELECT seq, group_hash, del_seq, del_bitmap, del_ref FROM ve_sources WHERE source_id=?1 ORDER BY seq ASC";
-        let rows = query(q).bind(source_id).fetch_all(&self.pool).await.ctx("src")?;
-        rows.into_iter()
-            .map(|r| {
-                let del_bitmap = match (r.get::<Option<String>, _>(4), r.get::<Option<Vec<u8>>, _>(3)) {
-                    (Some(h), _) => DelBitmap::Spilled { hash: h.parse()?, count: 0 },
-                    (None, Some(b)) => DelBitmap::from_offsets(decode_u32_le(&b)),
-                    _ => DelBitmap::Empty,
-                };
-                Ok(SourceGroup {
-                    seq: r.get::<i64, _>(0) as u64,
-                    group: r.get::<String, _>(1).parse()?,
-                    del_seq: r.get::<i64, _>(2) as u64,
-                    del_bitmap,
-                })
-            })
-            .collect()
+        let mut out = Vec::new();
+        for r in self.all_k(q, source_id).await? {
+            let del_bitmap = match (r.get::<Option<String>, _>(4), r.get::<Option<Vec<u8>>, _>(3)) {
+                (Some(h), _) => parse_del_ref(&h).map(|(hash, count)| DelBitmap::Spilled { hash, count })?,
+                (None, Some(b)) => DelBitmap::from_offsets(decode_u32_le(&b)),
+                _ => DelBitmap::Empty,
+            };
+            let (seq, group, del_seq) =
+                (r.get::<i64, _>(0) as u64, r.get::<String, _>(1).parse()?, r.get::<i64, _>(2) as u64);
+            out.push(SourceGroup { seq, group, del_seq, del_bitmap });
+        }
+        Ok(out)
     }
     pub async fn keep_map(&self) -> Result<KeepMap> {
         let mut map = KeepMap::default();
@@ -363,8 +373,7 @@ impl VeCatalog {
     }
     pub async fn key_map_runs(&self, map_id: &str) -> Result<Vec<(u8, String)>> {
         let q = "SELECT level, run_ref FROM ve_key_map_runs WHERE map_id=?1 ORDER BY level, run_ref";
-        let rs = query(q).bind(map_id).fetch_all(&self.pool).await.ctx("km")?;
-        Ok(rs.into_iter().map(|r| (r.get::<i64, _>(0) as u8, r.get(1))).collect())
+        Ok(self.all_k(q, map_id).await?.into_iter().map(|r| (r.get::<i64, _>(0) as u8, r.get(1))).collect())
     }
     pub async fn pack_redirects(&self) -> Result<BTreeMap<u64, u64>> {
         let rs = self.all("SELECT old_pack_id, new_pack_id FROM ve_pack_redirect").await?;
@@ -385,7 +394,6 @@ impl VeCatalog {
         Ok(self.one(q, run_id).await?.map(|r| (r.get(0), r.get(1), r.get::<i64, _>(2) != 0)))
     }
 }
-
 #[cfg(test)]
 #[path = "tests/ve_commit.rs"]
 mod tests;

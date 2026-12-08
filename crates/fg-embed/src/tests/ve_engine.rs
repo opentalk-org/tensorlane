@@ -2,11 +2,12 @@ use crate::ve_engine::VeEngine;
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use fg_lane::tvar::parse_tvar;
-use fg_model::edge::{EdgeFailureBitmap, FnIndexMode, GcBudget};
+use fg_model::edge::{CacheMode, CommitOp, EdgeFailureBitmap, FnIndexMode, GcBudget, IndexValue};
 use fg_model::ids::{Domain, Key};
 use fg_store::objstore::Store;
 use fg_store::ve_commit::VeCatalog;
-use fg_store::ve_index::probe_id_lsm;
+use fg_store::ve_index::{LsmRun, probe_id_lsm, write_lsm_run};
+use fg_store::ve_store::{encode_batch, read_edge};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -227,12 +228,19 @@ async fn hysteresis_latch_value_index_fallback_and_id_lsm_upsert_delete() {
     let slow_fn = Key::derive(Domain::Op, &[b"slow_op"]);
 
     // 1. Auto-index hysteresis requires 2 consecutive steady-state batches to latch ValueIndexed
-    let (m1, s1) = eng.update_fn_index_mode(slow_fn, 1_000, 100, 10).await.unwrap();
+    let (m1, s1) = eng.update_fn_index_mode(slow_fn, 1_000, 100, None, 10).await.unwrap();
     assert_eq!((m1, s1), (FnIndexMode::GroupOnly, 1));
     assert_eq!(eng.catalog.fn_index_mode(slow_fn).await.unwrap(), None);
-    let (m2, s2) = eng.update_fn_index_mode(slow_fn, 1_000, 100, 20).await.unwrap();
+    let (m2, s2) = eng.update_fn_index_mode(slow_fn, 1_000, 100, None, 20).await.unwrap();
     assert_eq!((m2, s2), (FnIndexMode::ValueIndexed, 0));
     assert_eq!(eng.catalog.fn_index_mode(slow_fn).await.unwrap(), Some(FnIndexMode::ValueIndexed));
+
+    // Explicit CacheMode::Group / CacheMode::Value overrides flip immediately
+    let ov_fn = Key::derive(Domain::Op, &[b"ov_op"]);
+    let (mv, sv) = eng.update_fn_index_mode(ov_fn, 1, 1, Some(CacheMode::Value), 22).await.unwrap();
+    assert_eq!((mv, sv), (FnIndexMode::ValueIndexed, 0));
+    let (mg, sg) = eng.update_fn_index_mode(ov_fn, 99_999, 100, Some(CacheMode::Group), 24).await.unwrap();
+    assert_eq!((mg, sg), (FnIndexMode::GroupOnly, 0));
 
     // 2. Run on `a` populates EdgeRef LSM; run on `b` (misses done_bits) reuses hits via resolve_edge_ref!
     eng.append_from_tvar(&tvar, "a", &make_cases(&[("cat", 10), ("dog", 20)]), 30).await.unwrap();
@@ -447,4 +455,128 @@ async fn gc_live_global_pin_run_and_query_sql_at_version() {
     let p2 = eng.gc_live_global(far_future + 10, 0, None, GcBudget::default(), false).await.unwrap();
     assert!(p2.deleted.contains(&"groups/dead_orphan.lance".to_owned()));
     assert!(!dead.exists());
+}
+
+#[tokio::test]
+async fn audit_fixes_epack_restart_fences_inline_pin_project_offsets_partial_fold_stats_and_lsm() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = format!("file://{}", dir.path().display());
+    let eng = VeEngine::open(&uri).await.unwrap();
+    let tvar = parse_tvar("t = from_store(\"t\")\nu = from_store(\"u\")\n", Path::new(".")).unwrap();
+    let (g1, _) =
+        eng.append_from_tvar(&tvar, "t", &make_cases(&[("cat", 10), ("dog", 20)]), 10).await.unwrap();
+
+    // 1. Multi-column base stats cover ALL columns ("text" AND "x"), not just col 0
+    let bindings =
+        eng.build_group_bindings("t", &["text".into(), "x".into()], &BTreeMap::new()).await.unwrap();
+    assert_eq!(bindings[0].stats["text"].min_str.as_deref(), Some("cat"));
+    assert_eq!(bindings[0].stats["x"].min_i64, Some(10));
+    assert_eq!(bindings[0].stats["x"].max_i64, Some(20));
+
+    // 2. .epack pointers survive restart via VeCatalog::supergroup_epacks
+    let fn1 = Key::derive(Domain::Op, &[b"epack_fn"]);
+    let (e1, _) = eng.run_1to1("t", fn1, 20, double_x).await.unwrap();
+    let eng_restarted = VeEngine::new(eng.store.clone(), eng.catalog.clone());
+    assert!(eng_restarted.c.epacks.lock().unwrap().is_empty());
+    let sc = Arc::new(Schema::new(vec![
+        Field::new("text", DataType::Utf8, false),
+        Field::new("y", DataType::Int64, false),
+    ]));
+    let rows = eng_restarted
+        .query_source_sql(
+            "t",
+            "t",
+            sc,
+            vec!["text".into()],
+            BTreeMap::from([("y".into(), e1)]),
+            "SELECT y FROM t ORDER BY y",
+        )
+        .await
+        .unwrap();
+    let ys = rows[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!((ys.value(0), ys.value(1)), (20, 40));
+
+    // 3. pin_run preserves project even on a fresh VeEngine with empty in-memory projects map
+    eng.snapshot_run(
+        "r-proj",
+        "myproj",
+        "t",
+        "t",
+        &["text".into()],
+        &BTreeMap::from([("y".into(), e1)]),
+        false,
+        30,
+    )
+    .await
+    .unwrap();
+    eng_restarted.pin_run("r-proj", true, 35).await.unwrap();
+    assert_eq!(eng_restarted.lookup_run_project("r-proj").await, "myproj");
+
+    // 4. ChildEndOffsets persisted to disk in run_1ton & read by propagate_1ton_deletes(..., None, ...)
+    let split_fn = Key::derive(Domain::Op, &[b"split_disk"]);
+    let (e_1ton, _, _) = eng
+        .run_1ton("t", "t_out", split_fn, 40, |b| {
+            let xs = b.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+            let vals: Vec<i64> = xs.iter().flat_map(|v| [v.unwrap(), v.unwrap() + 1]).collect();
+            let sc = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+            Ok((RecordBatch::try_new(sc, vec![Arc::new(Int64Array::from(vals))])?, vec![2; xs.len()]))
+        })
+        .await
+        .unwrap();
+    let del_children = eng.propagate_1ton_deletes(e_1ton, g1, None, &[0]).await.unwrap();
+    assert_eq!(del_children, vec![0, 1]);
+
+    // 5. Partial-failure retry merges prior succeeded rows instead of discarding them
+    let pf_fn = Key::derive(Domain::Op, &[b"pf_merge"]);
+    let make_y = |ys: &[i64]| {
+        let sc = Arc::new(Schema::new(vec![Field::new("y", DataType::Int64, false)]));
+        RecordBatch::try_new(sc, vec![Arc::new(Int64Array::from(ys.to_vec()))]).unwrap()
+    };
+    let r1 = eng
+        .run_1to1_partial("t", pf_fn, 50, |_| {
+            let mut bm = EdgeFailureBitmap::new(2);
+            bm.set_failed(0); // row 0 fails, row 1 succeeds with 200
+            Ok((make_y(&[-1, 200]), bm))
+        })
+        .await
+        .unwrap();
+    assert_eq!(r1.failed_rows, 1);
+    let r2 = eng
+        .run_1to1_partial("t", pf_fn, 55, |_| {
+            let mut bm = EdgeFailureBitmap::new(2);
+            bm.set_failed(1); // row 0 now succeeds with 100; row 1 was already succeeded in r1!
+            Ok((make_y(&[100, -999]), bm))
+        })
+        .await
+        .unwrap();
+    assert_eq!(r2.failed_rows, 0);
+    let merged = read_edge(&eng.store, r2.edge, g1).await.unwrap();
+    let my = merged[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!((my.value(0), my.value(1)), (100, 200));
+
+    // 6. Inline IndexValue hit in VeEngine::probe + RootFence caching + compact_lsm
+    let inl_fn = Key::derive(Domain::Op, &[b"inline_probe"]);
+    eng.update_fn_index_mode(inl_fn, 1, 1, Some(CacheMode::Value), 60).await.unwrap();
+    let cat_key = Key::derive(Domain::Cell, &[b"cat"]);
+    let cat_val = encode_batch(&make_y(&[777])).unwrap();
+    let run_ref = format!("index/{inl_fn}/l0_seed_60.lsm");
+    let run = LsmRun::build(0, vec![(cat_key, IndexValue::Inline(cat_val))]);
+    write_lsm_run(&eng.store, &run_ref, &run).await.unwrap();
+    eng.commit_ops(vec![CommitOp::RegisterKeyMapRun { map_id: inl_fn.to_string(), level: 0, run_ref }], 61)
+        .await
+        .unwrap();
+    eng.append_from_tvar(&tvar, "u", &make_cases(&[("cat", 10), ("owl", 30)]), 62).await.unwrap();
+    let (e_inl, comp_u) = eng.run_1to1("u", inl_fn, 63, double_x).await.unwrap();
+    assert_eq!(comp_u, 1); // "cat" hit via IndexValue::Inline (0-GET), only "owl" computed!
+    assert!(!eng.c.fences.lock().unwrap().is_empty());
+    let u_grp = eng.catalog.source_groups("u").await.unwrap()[0].group;
+    let u_edge = read_edge(&eng.store, e_inl, u_grp).await.unwrap();
+    let uy = u_edge[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!((uy.value(0), uy.value(1)), (777, 60));
+
+    // 7. VeEngine::compact_lsm compacts runs and caches returned RootFences
+    let l1_fences =
+        eng.compact_lsm(&inl_fn.to_string(), 1, 1024, 70, |_, _, _| Some(b"ok".to_vec())).await.unwrap();
+    assert!(!l1_fences.is_empty());
+    assert!(eng.c.fences.lock().unwrap().contains_key(&l1_fences[0].run_ref));
 }

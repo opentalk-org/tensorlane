@@ -1,8 +1,10 @@
 use crate::objstore::Store;
 use crate::ve_commit::VeCatalog;
-use crate::ve_store::{blob_pack_path, read_spilled_deletion};
+use crate::ve_store::{blob_pack_path, read_spilled_deletion, record_run_snapshot};
 use bytes::Bytes;
-use fg_model::edge::{CommitOp, CommitRecord, DelBitmap, DoneBits, commit_path, group_path};
+use fg_model::edge::{
+    CommitOp, CommitRecord, DelBitmap, DoneBits, RunSnapshotEntry, commit_path, edge_path, group_path,
+};
 use fg_model::ids::{Domain, Key};
 use object_store::{ObjectStoreExt, PutPayload, path::Path};
 
@@ -247,10 +249,15 @@ async fn delete_rows_auto_spills_above_4kib_and_batch_done_and_live_containers()
     .unwrap();
 
     let groups = cat.source_groups("s").await.unwrap();
-    let DelBitmap::Spilled { hash, .. } = groups[0].del_bitmap else {
+    let DelBitmap::Spilled { hash, count } = groups[0].del_bitmap else {
         panic!("expected spilled deletion bitmap, got {:?}", groups[0].del_bitmap);
     };
+    assert_eq!(count, 1025);
     assert_eq!(read_spilled_deletion(&store, hash).await.unwrap(), offsets);
+
+    // supergroup_epacks reloads epack pointers by supergroup hash.
+    let epacks = cat.supergroup_epacks(&sg1.to_string()).await.unwrap();
+    assert_eq!(epacks.get(&fn1.to_string()).map(String::as_str), Some("epacks/000000000009.epack"));
 
     // Batched supergroup_done lookup (2 hits + 1 miss, preserving order).
     let sg_miss = Key::derive(Domain::Supergroup, &[b"miss"]);
@@ -269,4 +276,72 @@ async fn delete_rows_auto_spills_above_4kib_and_batch_done_and_live_containers()
     assert!(live.contains("runs/run-9.parquet"));
     assert!(live.contains(&blob_pack_path(10)));
     assert!(live.contains(&blob_pack_path(20)));
+}
+
+#[tokio::test]
+async fn live_containers_parses_inline_and_spilled_runs_and_guards_redirect_and_prunes_tombstones() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
+    let cat = VeCatalog::open_memory().await.unwrap();
+
+    let g_in = Key::derive(Domain::Group, &[b"snap_inline_g"]);
+    let e_in = Key::derive(Domain::Edge, &[b"snap_inline_e"]);
+    let g_sp = Key::derive(Domain::Group, &[b"snap_spilled_g"]);
+    let e_sp = Key::derive(Domain::Edge, &[b"snap_spilled_e"]);
+
+    // Inline run snapshot (Vec<RunSnapshotEntry>)
+    let inline_entries = vec![RunSnapshotEntry {
+        source_id: "src".into(),
+        supergroups: vec![g_in],
+        edges: vec![("col".into(), e_in), ("epacks/000000000077.epack".into(), e_in)],
+    }];
+    record_run_snapshot(&store, &cat, "run-in", "p", serde_json::to_vec(&inline_entries).unwrap(), true, 10)
+        .await
+        .unwrap();
+
+    // Spilled run snapshot (> 4 KiB Parquet)
+    let mut spilled_entries = vec![RunSnapshotEntry {
+        source_id: "src".into(),
+        supergroups: vec![g_sp],
+        edges: vec![("col".into(), e_sp)],
+    }];
+    for i in 0..80 {
+        spilled_entries.push(RunSnapshotEntry {
+            source_id: format!("pad-{i:04}-{}", "x".repeat(40)),
+            supergroups: vec![],
+            edges: vec![],
+        });
+    }
+    let spilled_bytes = serde_json::to_vec(&spilled_entries).unwrap();
+    assert!(spilled_bytes.len() > fg_model::edge::INLINE_SNAPSHOT_MAX);
+    record_run_snapshot(&store, &cat, "run-sp", "p", spilled_bytes, true, 20).await.unwrap();
+
+    let live_inline = cat.all_live_containers().await.unwrap();
+    assert!(live_inline.contains(&group_path(g_in)));
+    assert!(live_inline.contains(&edge_path(e_in, g_in)));
+    assert!(live_inline.contains("epacks/000000000077.epack"));
+
+    let live_full = cat.all_live_containers_with_store(&store).await.unwrap();
+    assert!(live_full.contains(&group_path(g_sp)));
+    assert!(live_full.contains(&edge_path(e_sp, g_sp)));
+
+    // SetPackRedirect to a tombstoned new_pack_id must fail; ensure_containers_live must fail; prune_tombstones clears it.
+    let dead_pack = blob_pack_path(99);
+    cat.commit(
+        &store,
+        vec![CommitOp::Tombstone { container_ref: dead_pack.clone(), tombstoned_at_ms: 30 }],
+        30,
+    )
+    .await
+    .unwrap();
+    let err = cat
+        .commit(&store, vec![CommitOp::SetPackRedirect { old_pack_id: 1, new_pack_id: 99 }], 40)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, fg_model::Error::Conflict(_)));
+    assert!(cat.ensure_containers_live(&[dead_pack.clone()]).await.is_err());
+
+    cat.prune_tombstones(&[dead_pack.clone()]).await.unwrap();
+    assert!(!cat.is_tombstoned(&dead_pack).await.unwrap());
+    assert!(cat.ensure_containers_live(&[dead_pack]).await.is_ok());
 }

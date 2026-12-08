@@ -237,9 +237,9 @@ pub struct CallStats {
     /// Seconds the call waited on its blob reads (`fg.calls.blob_s`).
     #[serde(default)]
     pub blob_s: f64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_ram_bytes: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_vram_bytes: Option<u64>,
 }
 

@@ -9,7 +9,7 @@ use df::common::ScalarValue as Sv;
 use df::error::DataFusionError as DfErr;
 use df::logical_expr::{BinaryExpr, Expr, Operator as Op, TableProviderFilterPushDown as Push};
 use df::physical_plan::streaming::{PartitionStream, StreamingTableExec};
-use fg_logic::value_edge::{SqlOp, classify_sql};
+use fg_logic::value_edge::{BloomFilter64, SqlOp, classify_sql};
 use fg_model::edge::{ChildEndOffsets, DelBitmap, GroupStats};
 use fg_model::ids::{Domain, Key};
 use fg_model::{Error, Result};
@@ -387,9 +387,9 @@ pub fn merge_distinct(parts: &[BTreeSet<String>]) -> BTreeSet<String> {
     parts.iter().flat_map(|s| s.iter().cloned()).collect()
 }
 pub fn left_join_affected_groups(left: &[(Key, BTreeSet<Key>)], changed: &BTreeSet<Key>) -> Vec<Key> {
-    let bit = |k: Key| (1u128 << (k.0[0] & 127)) | (1u128 << (k.0[8] & 127));
-    let bloom = changed.iter().fold(0u128, |m, &k| m | bit(k));
-    let hit = |ks: &BTreeSet<Key>| ks.iter().any(|&k| bloom & bit(k) == bit(k) && changed.contains(&k));
+    let mut bloom = BloomFilter64::default();
+    changed.iter().for_each(|k| bloom.insert_bytes(&k.0));
+    let hit = |ks: &BTreeSet<Key>| ks.iter().any(|k| bloom.may_contain_bytes(&k.0) && changed.contains(k));
     left.iter().filter(|(_, ks)| hit(ks)).map(|(g, _)| *g).collect()
 }
 #[cfg(test)]

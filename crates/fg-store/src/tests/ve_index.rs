@@ -1,8 +1,8 @@
 use crate::objstore::Store;
 use crate::ve_commit::VeCatalog;
 use crate::ve_index::*;
-use crate::ve_store::write_edge;
-use arrow_array::{Float64Array, RecordBatch, StringArray};
+use crate::ve_store::{encode_batch, write_edge};
+use arrow_array::{BinaryArray, Float64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use fg_model::edge::{CommitOp, IndexValue};
 use fg_model::ids::{Domain, Key};
@@ -156,6 +156,50 @@ async fn resolve_edge_ref_reads_exact_slice_and_handles_missing() {
 
     let missing = IndexValue::EdgeRef { edge_file: "edges/gone.lance".into(), row: 0, count: 1 };
     assert!(resolve_edge_ref(&store, &missing).await.unwrap().is_none());
+
+    // Inline raw bytes resolve directly with 0 GETs.
+    let raw_inline = IndexValue::Inline(vec![1, 2, 3, 4]);
+    let rb_raw = resolve_edge_ref(&store, &raw_inline).await.unwrap().unwrap();
+    assert_eq!(rb_raw.num_rows(), 1);
+    assert_eq!(rb_raw.column(0).as_any().downcast_ref::<BinaryArray>().unwrap().value(0), &[1, 2, 3, 4]);
+
+    // Inline Arrow IPC batch resolves directly with 0 GETs.
+    let ipc_inline = IndexValue::Inline(encode_batch(&batch.slice(0, 1)).unwrap());
+    let rb_ipc = resolve_edge_ref(&store, &ipc_inline).await.unwrap().unwrap();
+    assert_eq!(rb_ipc.num_rows(), 1);
+    assert_eq!(rb_ipc.column(0).as_any().downcast_ref::<StringArray>().unwrap().value(0), "a");
+}
+
+#[tokio::test]
+async fn multi_block_lsm_range_get_probes_only_matching_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
+
+    let entries: Vec<(Key, IndexValue)> = (0u32..200)
+        .map(|i| {
+            (Key::derive(Domain::Cell, &[&i.to_le_bytes()]), IndexValue::Inline(i.to_le_bytes().to_vec()))
+        })
+        .collect();
+    let run = LsmRun::build(1, entries);
+    let encoded = encode_lsm_run(&run).unwrap();
+    let footer = decode_lsm_footer(&encoded).unwrap();
+    assert_eq!(footer.block_fences.len(), 4); // ceil(200 / 64) = 4 independent Zstd blocks
+    assert_eq!(decode_lsm_run(&encoded).unwrap(), run);
+
+    let fence = write_lsm_run(&store, "index/multi/l1.lsm", &run).await.unwrap();
+    let fences = BTreeMap::from([(fence.run_ref.clone(), fence)]);
+    let k_first = run.entries[0].0;
+    let k_mid = run.entries[100].0;
+    let k_last = run.entries[199].0;
+    let k_miss = Key::derive(Domain::Cell, &[b"not-present"]);
+    let hits =
+        probe_lsm_batch(&store, &["index/multi/l1.lsm".into()], &fences, &[k_first, k_mid, k_last, k_miss])
+            .await
+            .unwrap();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits.get(&k_first), Some(&run.entries[0].1));
+    assert_eq!(hits.get(&k_mid), Some(&run.entries[100].1));
+    assert_eq!(hits.get(&k_last), Some(&run.entries[199].1));
 }
 
 #[tokio::test]

@@ -3,6 +3,7 @@ use crate::ast::{Arg, Expr, SqlPart, TypeExpr};
 use crate::tvar::{TableSeed, eval_str_with, expr_to_json_with};
 use fg_logic::ir::{GraphSpec, Name, Node, Target};
 use fg_logic::keys;
+use fg_model::edge::CacheMode;
 use fg_model::ids::{Domain, Key};
 use fg_model::rpc::{RunOptions, TableOptions, WorkerDef};
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,7 @@ pub struct Lowered {
     pub tags: Vec<String>,
     pub table_names: BTreeMap<String, String>,
     pub table_options: BTreeMap<String, TableOptions>,
+    pub op_cache_modes: BTreeMap<String, CacheMode>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlanStatus {
@@ -320,6 +322,12 @@ fn check_expr_sql(expr: &Expr, strict: bool, diags: &mut Vec<crate::check::Diag>
                     message: "UNION is not allowed in sql views — define each branch as its own table/view and combine them with a multi-writer spread: let x $= [...a, ...b]".into(),
                 });
             }
+            if has_kw_seq(&up, &["WITH", "RECURSIVE"]) {
+                diags.push(crate::check::Diag {
+                    span: *span,
+                    message: "WITH RECURSIVE CTEs are not allowed in sql views — model iterative refinement with a `loop { ... }` block instead".into(),
+                });
+            }
             if strict && (has_kw(&up, "UNNEST") || has_kw(&up, "LATERAL")) {
                 diags.push(crate::check::Diag {
                     span: *span,
@@ -338,7 +346,7 @@ fn check_expr_sql(expr: &Expr, strict: bool, diags: &mut Vec<crate::check::Diag>
         _ => {}
     }
 }
-fn clean_sql_upper(parts: &[SqlPart]) -> String {
+pub(crate) fn clean_sql_upper(parts: &[SqlPart]) -> String {
     let raw: String = parts
         .iter()
         .filter_map(|p| match p {
@@ -363,6 +371,7 @@ fn clean_sql_upper(parts: &[SqlPart]) -> String {
         } else if b[i..].starts_with(b"--") {
             i = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |k| i + k);
         } else if b[i..].starts_with(b"/*") {
+            out.push(' ');
             i = b[i + 2..].windows(2).position(|w| w == b"*/").map_or(b.len(), |k| i + k + 4);
         } else {
             (out.push((b[i] as char).to_ascii_uppercase()), i += 1);
@@ -370,8 +379,13 @@ fn clean_sql_upper(parts: &[SqlPart]) -> String {
     }
     out
 }
-fn has_kw(up: &str, kw: &str) -> bool {
+pub(crate) fn has_kw(up: &str, kw: &str) -> bool {
     let (b, is_w) = (up.as_bytes(), |c: u8| c.is_ascii_alphanumeric() || c == b'_');
     up.match_indices(kw)
         .any(|(s, _)| (s == 0 || !is_w(b[s - 1])) && (s + kw.len() == b.len() || !is_w(b[s + kw.len()])))
+}
+pub(crate) fn has_kw_seq(up: &str, kws: &[&str]) -> bool {
+    let toks: Vec<&str> =
+        up.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|s| !s.is_empty()).collect();
+    toks.windows(kws.len()).any(|w| w == kws)
 }

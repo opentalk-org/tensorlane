@@ -112,7 +112,7 @@ async fn failure_records_are_the_errors_dataset() -> Result<()> {
     let names = |b: &RecordBatch| b.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
     let contract = "job,op,call,attempts,error_type,message,traceback,time,_id";
     let calls = "id,job,op,op_key,call_key,partition,worker,attempt,started,finished,status,rows_in,rows_out,\
-                 rows_cached,cursor,gpu_seconds,wait_s,blob_s,worker_s,transfer_s,bytes_in,bytes_out,args,_id";
+                 rows_cached,cursor,gpu_seconds,wait_s,blob_s,worker_s,transfer_s,bytes_in,bytes_out,peak_ram_bytes,peak_vram_bytes,args,_id";
     let logs = "job,op,worker,process,time,stream,line,_id";
     for (name, columns) in [("errors", contract), ("calls", calls), ("logs", logs)] {
         let q = format!("SELECT * FROM fg.{name}");

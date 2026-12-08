@@ -371,13 +371,9 @@ fn lower_round2_round3_fixes_abs_entry_hex_const_whole_row_and_over() {
     }] else {
         panic!("alerts.urgency");
     };
-    let Param::Map(row_map) = urg_p.values().next().unwrap() else {
-        panic!("expected Param::Map for whole-row arg, got {urg_p:?}");
-    };
     assert!(
-        row_map.contains_key("severity")
-            && !row_map.contains_key("urgency")
-            && !row_map.contains_key("payload")
+        urg_p.contains_key("severity") && !urg_p.contains_key("urgency") && !urg_p.contains_key("payload"),
+        "expected minimal-input params for alerts.urgency, got {urg_p:?}"
     );
 
     // 2. pipeline2_checkpoint_blobs_gc: const let bindings lowered to hex Arrow IPC Param::Constant
@@ -1095,8 +1091,11 @@ fn tune_cache_mode_accepts_value_and_group_and_rejects_invalid() {
         "import ./pipe.tlane\ntune f(cache = \"value\")\ntune g(cache = \"group\")\nrun r(t)\n",
     )
     .unwrap();
-    check(&load_project(&ok_trun).unwrap(), true)
-        .unwrap_or_else(|e| panic!("valid tune cache failed: {e:?}"));
+    let res = load_project(&ok_trun).unwrap();
+    let rep = check(&res, true).unwrap_or_else(|e| panic!("valid tune cache failed: {e:?}"));
+    let low = lower(&res, &rep);
+    assert_eq!(low.op_cache_modes.get("f"), Some(&fg_model::edge::CacheMode::Value));
+    assert_eq!(low.op_cache_modes.get("g"), Some(&fg_model::edge::CacheMode::Group));
 
     let bad_trun = dir.path().join("bad.trun");
     std::fs::write(&bad_trun, "import ./pipe.tlane\ntune f(cache = \"bad\")\nrun r(t)\n").unwrap();
@@ -1104,5 +1103,84 @@ fn tune_cache_mode_accepts_value_and_group_and_rejects_invalid() {
     assert!(
         errs.iter().any(|d| d.message.contains("invalid tune cache mode 'bad'")),
         "expected invalid cache mode error, got {errs:?}"
+    );
+}
+
+#[test]
+fn nested_field_cross_root_and_group_by_lineage_break_rejected() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("ops.py"),
+        "def combine(x: float, y: float) -> float:\n    return x + y\n",
+    )
+    .unwrap();
+
+    // 1. Nested field `a.score.x` vs `b.y` must be caught as cross-root
+    let nested = dir.path().join("nested.tlane");
+    std::fs::write(
+        &nested,
+        r#"
+from python("./ops.py") import combine
+type Score { x: float, y: float }
+let a $= { id: str, score: Score }
+let b $= { id: str, y: float }
+let derived $= {
+    from b
+    z $= combine(a.score.x, derived.y)
+}
+"#,
+    )
+    .unwrap();
+    let errs = check(&load_project(&nested).unwrap(), true).unwrap_err();
+    assert!(
+        errs.iter().any(|d| d.message.contains("share one root group lineage")),
+        "expected nested field cross-root rejection, got {errs:?}"
+    );
+
+    // 2. SQL view with GROUP BY breaks root lineage (cannot 1->1 combine with source root `a`)
+    let grouped = dir.path().join("grouped.tlane");
+    std::fs::write(
+        &grouped,
+        r#"
+from python("./ops.py") import combine
+let a $= { id: str, grp: str, v: float }
+let agg $= sql`SELECT grp, AVG(v) AS avg_v FROM ${a} GROUP BY grp`
+let derived $= {
+    from agg
+    z $= combine(derived.avg_v, a.v)
+}
+"#,
+    )
+    .unwrap();
+    let errs2 = check(&load_project(&grouped).unwrap(), true).unwrap_err();
+    assert!(
+        errs2.iter().any(|d| d.message.contains("share one root group lineage")),
+        "expected GROUP BY lineage break rejection, got {errs2:?}"
+    );
+}
+
+#[test]
+fn with_recursive_cte_rejected_at_check_time() {
+    let dir = tempdir().unwrap();
+    let rec = dir.path().join("rec.tlane");
+    std::fs::write(
+        &rec,
+        r#"
+let a $= { id: str, n: int }
+let v $= sql`
+    with recursive cnt(x) AS (
+        SELECT 1
+        UNION ALL
+        SELECT x + 1 FROM cnt WHERE x < 5
+    )
+    SELECT x FROM cnt
+`
+"#,
+    )
+    .unwrap();
+    let errs = check(&load_project(&rec).unwrap(), false).unwrap_err();
+    assert!(
+        errs.iter().any(|d| d.message.contains("WITH RECURSIVE")),
+        "expected WITH RECURSIVE error, got {errs:?}"
     );
 }

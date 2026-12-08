@@ -134,8 +134,8 @@ pub fn build_status_report(
         seen.insert(name.as_str());
         let st = store_map.get(name.as_str()).copied();
         let entry = plan_map.get(name.as_str()).copied();
-        let (bucket, reason) = classify(st, entry);
-        let key = Key::derive(Domain::Edge, &[name.as_bytes(), kind.as_bytes()]).to_string();
+        let (bucket, reason) = classify(st, entry, &store_map);
+        let key = node_build_key(name, kind, entry, st, &store_map);
         let row = TableStatusEntry {
             name: name.clone(),
             kind: kind.clone(),
@@ -197,7 +197,7 @@ pub fn build_explain_report(
         store_tables.iter().map(|t| (t.name.as_str(), t)).collect();
     let st = store_map.get(resolved_name).copied();
     let entry = plan.entries.iter().find(|e| e.node == resolved_name);
-    let (bucket, reason) = classify(st, entry);
+    let (bucket, reason) = classify(st, entry, &store_map);
     let mut root_causes = Vec::new();
     let (mut cached, mut total) = (0, 0);
     for e in &plan.entries {
@@ -238,16 +238,64 @@ pub fn build_explain_report(
         root_causes,
         cached_upstream: cached,
         total_upstream: total,
-        build_key: Some(Key::derive(Domain::Edge, &[resolved_name.as_bytes()]).to_string()),
+        build_key: Some(node_build_key(
+            resolved_name,
+            st.map_or("", |s| s.kind.as_str()),
+            entry,
+            st,
+            &store_map,
+        )),
     }
 }
 
-fn classify(st: Option<&StoreTableInfo>, entry: Option<&PlanEntry>) -> (DriftBucket, Option<String>) {
+fn node_build_key(
+    name: &str,
+    kind: &str,
+    entry: Option<&PlanEntry>,
+    st: Option<&StoreTableInfo>,
+    store_map: &HashMap<&str, &StoreTableInfo>,
+) -> String {
+    let mut parts: Vec<Vec<u8>> = vec![name.as_bytes().to_vec(), kind.as_bytes().to_vec()];
+    if let Some(e) = entry {
+        if let Some(k) = e.op_key {
+            parts.push(k.0.to_vec());
+        }
+        if let Some(k) = e.recipe_key {
+            parts.push(k.0.to_vec());
+        }
+    }
+    if let Some(s) = st {
+        for src in s.input_versions.keys() {
+            let v = store_map.get(src.as_str()).and_then(|t| t.version).unwrap_or(0);
+            parts.push(format!("{src}:{v}").into_bytes());
+        }
+    }
+    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    Key::derive(Domain::Edge, &refs).to_string()
+}
+
+fn classify(
+    st: Option<&StoreTableInfo>,
+    entry: Option<&PlanEntry>,
+    store_map: &HashMap<&str, &StoreTableInfo>,
+) -> (DriftBucket, Option<String>) {
     match (st, entry) {
         (None, _) => (DriftBucket::NotRun, Some("not materialized yet".into())),
         (Some(_), Some(e)) if e.status != PlanStatus::Cached => {
             (DriftBucket::Stale, Some(format!("{:?}", e.status).to_lowercase()))
         }
-        (Some(_), _) => (DriftBucket::InSync, None),
+        (Some(s), _) => {
+            for (src, &v_old) in &s.input_versions {
+                if let Some(v_new) = store_map.get(src.as_str()).and_then(|t| t.version)
+                    && v_new > v_old
+                {
+                    return (
+                        DriftBucket::Stale,
+                        Some(format!("root table '{src}' changed (v{v_old} -> v{v_new})")),
+                    );
+                }
+            }
+            (DriftBucket::InSync, None)
+        }
     }
 }

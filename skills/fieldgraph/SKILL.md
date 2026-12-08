@@ -221,8 +221,13 @@ fg run pipeline.trun::all                   # run named target (--var-file prod.
 fg run --keep my_op pipeline.trun::all      # preserve cached cells after a semantics-preserving refactor
 fg status pipeline.trun                     # in-sync / stale / not-run status
 fg explain pipeline.trun::clips             # why a target will recompute
+fg sql pipeline.trun "SELECT text, mos FROM clips FOR VERSION AS OF 'run-1' WHERE mos > 4"
 fg sql "SELECT name, kind, rows FROM fg.tables ORDER BY name LIMIT 50"
 fg sql "SELECT op, avg(worker_s) AS s, max(peak_ram_bytes)/1e6 AS ram_mb, max(peak_vram_bytes)/1e6 AS vram_mb FROM fg.calls GROUP BY op"
+fg table append|upsert|delete pipeline.trun::cases ...   # mutate from_store(...) root tables
+fg pin <run_id> [--project <name>]          # protect a run snapshot from GC
+fg unpin <run_id> [--project <name>]        # release a pinned run snapshot
+fg store gc --older-than 7d --dry-run --budget 30s --max-bytes 1GB  # garbage-collect unpinned store data
 fg codegen --all                            # regenerate typed Python stubs from .tlane types
 fg export pipeline.trun --out ./bundle      # portable self-contained bundle
 ```

@@ -84,9 +84,17 @@
       "  batch   = Batch(max_items = ${2:64}, wait = ${3:50ms}),",
       "  retries = ${4:3},",
       "  timeout = ${5:30s},",
+      "  cache   = \"${6|value,group|}\",",
       ")"
     ],
-    "description": "Configure batching, retries, and timeout for an op"
+    "description": "Configure batching, retries, timeout, and cache mode for an op"
+  },
+  "Mutable Store Root": {
+    "prefix": "from_store",
+    "body": [
+      "${1:table_name} = from_store(\"${2:store_table}\")"
+    ],
+    "description": "Bind a mutable store-backed root table in a .tvar file"
   },
   "Run Preset": {
     "prefix": "run",

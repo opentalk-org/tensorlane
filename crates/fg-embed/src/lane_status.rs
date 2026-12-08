@@ -87,7 +87,7 @@ async fn query_store_and_plan(
             }
         }
     }
-    let mut stored_recipes = load_stored_view_keys(store_uri).await;
+    let mut stored_recipes = load_stored_view_keys(store_uri, Some(lowered), &mut store_tables).await;
     if let Ok(batches) = client.sql("SELECT table_name, column_name, key FROM fg.recipes").await {
         for b in &batches {
             let (ts, cs, ks) = (
@@ -109,7 +109,11 @@ async fn query_store_and_plan(
     Ok((store_tables, plan))
 }
 
-pub(crate) async fn load_stored_view_keys(store_uri: &str) -> Vec<(String, String, Key)> {
+pub(crate) async fn load_stored_view_keys(
+    store_uri: &str,
+    lowered: Option<&Lowered>,
+    store_tables: &mut [StoreTableInfo],
+) -> Vec<(String, String, Key)> {
     let cat_path = if let Some(p) = store_uri.strip_prefix("file://") {
         Path::new(p).join("_catalog/catalog.sqlite")
     } else if !store_uri.contains("://") {
@@ -121,16 +125,62 @@ pub(crate) async fn load_stored_view_keys(store_uri: &str) -> Vec<(String, Strin
         return vec![];
     };
     let Ok(tables) = cat.tables().await else { return vec![] };
-    tables
-        .into_iter()
-        .filter(|t| t.kind == TableKind::View && t.dropped.is_none())
-        .filter_map(|t| {
-            let v: serde_json::Value = serde_json::from_str(t.definition.as_deref()?).ok()?;
-            let sql = v.get("sql")?.as_str()?;
-            let params = v.get("params").and_then(|s| s.as_str()).unwrap_or("{}");
-            Some((t.name, String::new(), sql_view_key(sql, params)))
-        })
-        .collect()
+    let mut versions_by_name = BTreeMap::new();
+    for t in &tables {
+        if t.dropped.is_none()
+            && let Ok(vs) = cat.versions(t.id).await
+        {
+            versions_by_name.insert(t.name.clone(), vs);
+        }
+    }
+    let mut out = Vec::new();
+    for t in &tables {
+        if t.dropped.is_some() {
+            continue;
+        }
+        let vs = versions_by_name.get(&t.name);
+        let latest = vs.and_then(|v| v.last());
+        let mut inp = BTreeMap::new();
+        if t.kind == TableKind::View
+            && let Some(def) = t.definition.as_deref()
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(def)
+        {
+            if let Some(sql) = v.get("sql").and_then(|s| s.as_str()) {
+                let params = v.get("params").and_then(|s| s.as_str()).unwrap_or("{}");
+                out.push((t.name.clone(), String::new(), sql_view_key(sql, params)));
+            }
+            let mut reads: Vec<String> = v
+                .get("reads")
+                .and_then(|r| r.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default();
+            if reads.is_empty()
+                && let Some(low) = lowered
+                && let Some(fg_logic::ir::Node::View { sql, .. }) =
+                    low.graph.nodes.get(&fg_logic::ir::Name::View(t.name.clone()))
+            {
+                for k in versions_by_name.keys() {
+                    if k != &t.name && sql.contains(k.as_str()) {
+                        reads.push(k.clone());
+                    }
+                }
+            }
+            if let Some(lv) = latest {
+                for r in &reads {
+                    if let Some(svs) = versions_by_name.get(r.as_str())
+                        && let Some(sv) = svs.iter().rev().find(|x| x.committed <= lv.committed)
+                    {
+                        inp.insert(r.clone(), sv.version);
+                    }
+                }
+            }
+        }
+        if let Some(st) = store_tables.iter_mut().find(|s| s.name == t.name) {
+            st.version = latest.map(|v| v.version);
+            st.input_versions = inp;
+        }
+    }
+    out
 }
 
 fn read_opt_i64(col: &dyn Array, row: usize) -> Option<i64> {
