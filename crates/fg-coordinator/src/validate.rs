@@ -48,6 +48,9 @@ pub struct Ids {
 }
 
 pub fn ids(committed: &[(JobId, &[(Key, At)])], parts: &[(JobId, &[(Key, At)])], own: &[&[Loc]]) -> Ids {
+    if committed.is_empty() && parts.len() == 1 && !parts[0].1.windows(2).any(|w| w[0].0 == w[1].0) {
+        return Ids::default();
+    }
     let all = committed.iter().chain(parts);
     let tagged: Vec<Vec<_>> = all
         .clone()
@@ -100,16 +103,16 @@ pub type Hits = BTreeMap<TableId, Vec<(JobId, Vec<(Key, At)>)>>;
 
 pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Loc>]) -> Result<(Hits, u64)> {
     let owned: BTreeSet<FileId> = own.iter().flatten().map(|l| l.file).collect();
-    let mut by_table: BTreeMap<TableId, (u64, Vec<Key>)> = BTreeMap::new();
+    let mut by_table: BTreeMap<TableId, (u64, Vec<&[(Key, At)]>)> = BTreeMap::new();
     for ((_, t), ps) in taken {
         for p in ps.iter().filter(|p| !p.ids.is_empty()) {
             let e = by_table.entry(*t).or_insert((u64::MAX, vec![]));
             e.0 = e.0.min(p.probed);
-            e.1.extend(p.ids.iter().map(|r| r.0));
+            e.1.push(&p.ids);
         }
     }
     let (mut out, mut read) = (Hits::new(), 0);
-    for (t, (probed, keys)) in by_table {
+    for (t, (probed, slices)) in by_table {
         let Some(head) = catalog.head(t).await? else { continue };
         let files = catalog.files(t, head).await?;
         let new = |f: &&File| (f.version > probed || owned.contains(&f.id)) && f.column_name.is_none();
@@ -117,7 +120,8 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Lo
         if newer.is_empty() {
             continue;
         }
-        let keys: Vec<_> = BTreeSet::from_iter(keys).into_iter().collect();
+        let keys: Vec<_> =
+            BTreeSet::from_iter(slices.into_iter().flatten().map(|r| r.0)).into_iter().collect();
         let run = |f: &&File| Run {
             path: tables::file_path(store, t, &format!("f{}", f.id.0)),
             tail: f.tail_start..f.tail_end,

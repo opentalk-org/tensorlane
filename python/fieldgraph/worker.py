@@ -138,7 +138,10 @@ async def _call(inbox: Inbox, call: dict, args) -> tuple | None:
         return None
     columns = inbox.columns(args)
     states, seeds, _ = (columns.pop(k, None) for k in ("__fg_resume", "__fg_seed", "__fg_rank"))
-    streams, finished = {s: Stream(inbox, s, o.yields) for s in inbox.streams}, Finished(inbox, o.returns)
+    streams, finished = (
+        {s: Stream(inbox, s, resume is None) for s in inbox.streams},
+        Finished(inbox, o.returns),
+    )
     n = len(next(iter(columns.values()), [None]))
     if call.get("batch"):
         kwargs = {k: v[0] if k in once else v for k, v in columns.items() if v}
