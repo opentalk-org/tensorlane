@@ -219,7 +219,7 @@ impl Publisher {
         };
         let keys = rows.column_by_name("_id").map(|c| storage::id_keys(c)).transpose()?;
         let list = rows.column_by_name("_pos").and_then(|p| p.as_any().downcast_ref());
-        let positions = list.map(Pos::from_arrow).transpose()?;
+        let positions = list.map(crate::zset::fast_pos_from_arrow).transpose()?;
         if let (Some(ks), Some(positions)) = (keys.as_ref(), positions) {
             self.ids.0.extend(ks.iter().copied().zip(positions).zip(0..).map(|((k, p), r)| (k, p, id, r)));
             let cols: Vec<_> = ["_id", "_parent"].iter().flat_map(|c| rows.schema().index_of(c)).collect();
@@ -367,9 +367,11 @@ impl Publisher {
             return Ok(Some(out));
         }
         if self.ids.0.iter().any(|r| r.2 == file) {
-            let map: BTreeMap<u32, &Pos> =
+            let map: BTreeMap<u32, &crate::zset::FastPos> =
                 self.ids.0.iter().filter(|r| r.2 == file).map(|r| (r.3, &r.1)).collect();
-            return Ok(Some(offsets.iter().filter_map(|o| map.get(o).map(|p| (*p).clone())).collect()));
+            return Ok(Some(
+                offsets.iter().filter_map(|o| map.get(o).map(|p| Pos(p.as_slice().to_vec()))).collect(),
+            ));
         }
         Ok(None)
     }

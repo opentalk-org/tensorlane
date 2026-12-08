@@ -177,25 +177,34 @@ pub(crate) fn retain_live_covered(
 
 use lance::deps::datafusion as dfn;
 
-pub(crate) fn view_ctx() -> Result<dfn::prelude::SessionContext> {
-    use dfn::catalog::{
-        CatalogProvider, CatalogProviderList, MemoryCatalogProvider as Mc, MemoryCatalogProviderList as Mcl,
-        MemorySchemaProvider as Ms,
-    };
+pub fn warm_ctx() {
+    let _ = base_view_ctx();
+}
+
+fn base_view_ctx() -> &'static dfn::prelude::SessionContext {
     static BASE: std::sync::OnceLock<dfn::prelude::SessionContext> = std::sync::OnceLock::new();
-    let base = BASE.get_or_init(|| {
+    BASE.get_or_init(|| {
         let cfg = dfn::prelude::SessionConfig::new()
             .with_target_partitions(1)
             .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false)
             .set_bool("datafusion.sql_parser.enable_ident_normalization", false);
         dfn::prelude::SessionContext::new_with_config(cfg)
-    });
+    })
+}
+
+pub(crate) fn view_ctx() -> Result<dfn::prelude::SessionContext> {
+    use dfn::catalog::{
+        CatalogProvider, CatalogProviderList, MemoryCatalogProvider as Mc, MemoryCatalogProviderList as Mcl,
+        MemorySchemaProvider as Ms,
+    };
     let (cat, list) = (Arc::new(Mc::new()), Arc::new(Mcl::new()));
     cat.register_schema("public", Arc::new(Ms::new())).map_err(df)?;
     cat.register_schema("fg", Arc::new(Ms::new())).map_err(df)?;
     list.register_catalog("datafusion".into(), cat);
     Ok(dfn::prelude::SessionContext::new_with_state(
-        dfn::execution::SessionStateBuilder::new_from_existing(base.state()).with_catalog_list(list).build(),
+        dfn::execution::SessionStateBuilder::new_from_existing(base_view_ctx().state())
+            .with_catalog_list(list)
+            .build(),
     ))
 }
 
@@ -241,10 +250,65 @@ impl dfn::catalog::TableProvider for LazyTable {
     }
 }
 
+#[derive(Clone, Debug, Eq)]
+pub(crate) enum FastPos {
+    Inline([i64; 4], u8),
+    Heap(Vec<i64>),
+}
+
+impl FastPos {
+    pub(crate) fn as_slice(&self) -> &[i64] {
+        match self {
+            Self::Inline(a, n) => &a[..*n as usize],
+            Self::Heap(v) => v,
+        }
+    }
+    pub(crate) fn from_slice(s: &[i64]) -> Self {
+        if s.len() <= 4 {
+            let mut a = [0i64; 4];
+            a[..s.len()].copy_from_slice(s);
+            Self::Inline(a, s.len() as u8)
+        } else {
+            Self::Heap(s.to_vec())
+        }
+    }
+}
+
+impl PartialEq for FastPos {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+impl PartialOrd for FastPos {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for FastPos {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+pub(crate) fn fast_pos_from_arrow(list: &arrow_array::ListArray) -> Result<Vec<FastPos>> {
+    use arrow_array::Array;
+    let vals = list
+        .values()
+        .as_primitive_opt::<arrow_array::types::Int64Type>()
+        .ok_or_else(|| fg_model::Error::Invalid("bad _pos values".into()))?
+        .values();
+    let offs = list.value_offsets();
+    let mut out = Vec::with_capacity(list.len());
+    for i in 0..list.len() {
+        out.push(FastPos::from_slice(&vals[offs[i] as usize..offs[i + 1] as usize]));
+    }
+    Ok(out)
+}
+
 pub(crate) fn pos_list(rows: &[crate::sink::Id]) -> arrow_array::ListArray {
     let (mut flat, mut offs) = (Vec::with_capacity(rows.len() * 3), Vec::with_capacity(rows.len() + 1));
     offs.push(0i32);
-    rows.iter().for_each(|r| (flat.extend_from_slice(&r.1.0), offs.push(flat.len() as i32)).1);
+    rows.iter().for_each(|r| (flat.extend_from_slice(r.1.as_slice()), offs.push(flat.len() as i32)).1);
     arrow_array::ListArray::new(
         Arc::new(arrow_schema::Field::new("item", arrow_schema::DataType::Int64, true)),
         lance::deps::datafusion::arrow::buffer::OffsetBuffer::new(offs.into()),

@@ -123,6 +123,30 @@ fn collect_aggregate_lineage(
     }
 }
 
+pub fn warm_ctx() {
+    let _ = base_ctx();
+}
+
+fn base_ctx() -> &'static SessionContext {
+    static BASE: std::sync::OnceLock<SessionContext> = std::sync::OnceLock::new();
+    BASE.get_or_init(SessionContext::new)
+}
+
+fn plan_ctx() -> SessionContext {
+    use lance::deps::datafusion::catalog::{
+        CatalogProvider, CatalogProviderList, MemoryCatalogProvider, MemoryCatalogProviderList,
+        MemorySchemaProvider,
+    };
+    let (cat, list) = (Arc::new(MemoryCatalogProvider::new()), Arc::new(MemoryCatalogProviderList::new()));
+    let _ = cat.register_schema("public", Arc::new(MemorySchemaProvider::new()));
+    list.register_catalog("datafusion".into(), cat);
+    SessionContext::new_with_state(
+        lance::deps::datafusion::execution::SessionStateBuilder::new_from_existing(base_ctx().state())
+            .with_catalog_list(list)
+            .build(),
+    )
+}
+
 fn build_sql_plan(
     params: &[Arg],
     parts: &[SqlPart],
@@ -130,7 +154,7 @@ fn build_sql_plan(
     records: &BTreeMap<String, Vec<PyField>>,
     vars: &BTreeMap<String, Expr>,
 ) -> Result<(LogicalPlan, HashMap<String, String>), String> {
-    let ctx = SessionContext::new();
+    let ctx = plan_ctx();
     let mut sql = String::new();
     let mut ident_to_table = HashMap::<String, String>::new();
     for part in parts {

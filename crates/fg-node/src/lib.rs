@@ -47,3 +47,4 @@ pub use engine::{Lease, Node};
 pub use env::Guard;
 pub use host::{NodeConfig, check};
 pub use procs::Launcher;
+pub use zset::warm_ctx;

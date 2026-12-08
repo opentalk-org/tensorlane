@@ -31,6 +31,7 @@ pub mod resolve;
 mod resolve_expand;
 mod sql_arrow;
 mod sql_types;
+pub use sql_types::warm_ctx;
 pub mod status;
 pub mod tvar;
 pub mod types;

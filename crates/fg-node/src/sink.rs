@@ -349,7 +349,7 @@ impl Publisher {
     }
 }
 
-pub(crate) type Id = (Key, Pos, FileId, u32);
+pub(crate) type Id = (Key, crate::zset::FastPos, FileId, u32);
 
 /// Builds the sorted `Ids` body, deduping same-position emits and rejecting duplicate `_id`s.
 pub(crate) fn ids((mut rows, batches): (Vec<Id>, Vec<(FileId, RecordBatch)>)) -> Result<RecordBatch> {
@@ -388,7 +388,7 @@ pub(crate) fn addressed((file, first): (FileId, u32), rows: &RecordBatch) -> Res
 
 pub(crate) fn named(r: &Id, batches: &[(FileId, RecordBatch)]) -> (String, String) {
     let text = |c: &str| text(&batches.iter().find(|b| b.0 == r.2)?.1, c, r.3 as usize);
-    let by = text("_parent").map_or(format!("at {:?}", r.1.0), |p| format!("by parent {p}"));
+    let by = text("_parent").map_or(format!("at {:?}", r.1.as_slice()), |p| format!("by parent {p}"));
     (text("_id").unwrap_or_else(|| format!("{:?}", r.0)), by)
 }
 
