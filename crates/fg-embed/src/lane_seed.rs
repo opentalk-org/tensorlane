@@ -232,28 +232,25 @@ async fn sync_external_parquet(
         }
     }
     let to = head.unwrap_or(0) + 1;
-    let mut kept_ids: BTreeSet<fg_model::ids::FileId> = BTreeSet::new();
-    let mut to_add: Vec<(fg_store::ext_parquet::ExtMeta, u64, u64)> = Vec::new();
-    let mut total_rows: u64 = 0;
+    let (mut kept, mut to_add, mut total_rows) = (BTreeSet::new(), Vec::new(), 0u64);
     for (meta, rows, size) in shards {
         total_rows += rows;
         if let Some(prev) = keep_by_key.get(&(meta.uri.clone(), meta.etag.clone())) {
-            kept_ids.insert(prev.id);
+            kept.insert(prev.id);
         } else {
             to_add.push((meta, rows, size));
         }
     }
-    let mut added: Vec<fg_model::record::File> = Vec::with_capacity(to_add.len());
+    let mut files = Vec::with_capacity(to_add.len());
     if !to_add.is_empty() {
-        let range = cat.reserve("files", to_add.len() as u64).await?;
-        for (raw_id, (meta, rows, size)) in range.zip(to_add) {
+        for (raw_id, (meta, rows, size)) in cat.reserve("files", to_add.len() as u64).await?.zip(to_add) {
             let fid = fg_model::ids::FileId(raw_id);
             let span = serde_json::to_string(&(
                 fg_model::ids::Pos(vec![fid.0 as i64, 0]),
                 fg_model::ids::Pos(vec![fid.0 as i64, rows.saturating_sub(1) as i64]),
             ))
             .unwrap_or_default();
-            added.push(fg_model::record::File {
+            files.push(fg_model::record::File {
                 table_id: tid,
                 id: fid,
                 fragment: fid,
@@ -271,14 +268,12 @@ async fn sync_external_parquet(
             });
         }
     }
-    let retired: Vec<(fg_model::ids::TableId, fg_model::ids::FileId)> =
-        live_ext.iter().filter(|f| !kept_ids.contains(&f.id)).map(|f| (tid, f.id)).collect();
-    if added.is_empty() && retired.is_empty() && head.is_some() {
+    let retired: Vec<_> = live_ext.iter().filter(|f| !kept.contains(&f.id)).map(|f| (tid, f.id)).collect();
+    if files.is_empty() && retired.is_empty() && head.is_some() {
         return Ok(true);
     }
-    let round_id = cat.reserve("rounds", 1).await?.start;
     let round = fg_store::catalog::RoundRecord {
-        round: round_id,
+        round: cat.reserve("rounds", 1).await?.start,
         advances: vec![fg_store::catalog::Advance {
             table: tid,
             from: head,
@@ -287,7 +282,7 @@ async fn sync_external_parquet(
             kind: fg_model::record::VersionKind::Edit,
             rows: total_rows,
             job: None,
-            files: added,
+            files,
             coverage: vec![],
         }],
         retired,
@@ -317,57 +312,48 @@ pub(crate) async fn seed_tables(client: &Client, lowered: &Lowered, replace: &[S
                 .await?;
         }
     }
-    for (table_name, seed) in &lowered.seeds {
-        let mut topts = lowered
-            .tables
-            .iter()
-            .find(|t| &t.name == table_name)
-            .map(|t| t.options.clone())
-            .unwrap_or_default();
-        let should_replace = replace_set.contains(table_name);
-        if let TableSeed::Inline(rows) = seed {
-            sync_inline_rows(client, table_name, topts, rows, should_replace).await?;
-            continue;
-        }
-        if let TableSeed::Parquet(spec) = seed
-            && sync_external_parquet(client, table_name, spec, should_replace).await?
-        {
-            continue;
-        }
-        if let TableSeed::Store(ptr) = seed {
-            let target = ptr.trim();
-            if target.is_empty() {
-                return Err(Error::Invalid(format!("from_store(...) pointer for `{table_name}` is empty")));
+    for (name, seed) in &lowered.seeds {
+        let mut topts =
+            lowered.tables.iter().find(|t| &t.name == name).map(|t| t.options.clone()).unwrap_or_default();
+        let rep = replace_set.contains(name);
+        match seed {
+            TableSeed::Inline(rows) => {
+                sync_inline_rows(client, name, topts, rows, rep).await?;
+                continue;
             }
-            // Resolve store pointer without overwriting existing mutated rows: declare if missing.
-            topts.create_only = true;
-            let exists = |n: &str| format!("SELECT 1 FROM \"{}\" LIMIT 0", n.replace('"', "\"\""));
-            if client.sql(&exists(target)).await.is_err() {
-                let _ = client
-                    .rpc(Rpc::Declare { table: target.to_owned(), options: topts.clone() }, vec![])
-                    .await;
+            TableSeed::Parquet(spec) if sync_external_parquet(client, name, spec, rep).await? => continue,
+            TableSeed::Store(ptr) => {
+                let target = ptr.trim();
+                if target.is_empty() {
+                    return Err(Error::Invalid(format!("from_store(...) pointer for `{name}` is empty")));
+                }
+                topts.create_only = true;
+                let q = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+                if client.sql(&format!("SELECT 1 FROM {} LIMIT 0", q(target))).await.is_err() {
+                    let _ = client
+                        .rpc(Rpc::Declare { table: target.into(), options: topts.clone() }, vec![])
+                        .await;
+                }
+                if target != name && client.sql(&format!("SELECT 1 FROM {} LIMIT 0", q(name))).await.is_err()
+                {
+                    let rows = client.sql(&format!("SELECT * FROM {}", q(target))).await.unwrap_or_default();
+                    let rpc = if rows.is_empty() {
+                        Rpc::Declare { table: name.clone(), options: topts }
+                    } else {
+                        Rpc::Define { table: name.clone(), options: topts }
+                    };
+                    let _ = client.rpc(rpc, rows).await;
+                }
+                continue;
             }
-            if target != table_name && client.sql(&exists(table_name)).await.is_err() {
-                let rows = client
-                    .sql(&format!("SELECT * FROM \"{}\"", target.replace('"', "\"\"")))
-                    .await
-                    .unwrap_or_default();
-                let rpc = if rows.is_empty() {
-                    Rpc::Declare { table: table_name.clone(), options: topts }
-                } else {
-                    Rpc::Define { table: table_name.clone(), options: topts }
-                };
-                let _ = client.rpc(rpc, rows).await;
-            }
-            continue;
+            _ => {}
         }
-        topts.create_only = !should_replace;
+        topts.create_only = !rep;
         let batches = load_seed_batches(seed)?;
         if batches.is_empty() {
-            client.rpc(Rpc::Declare { table: table_name.clone(), options: topts }, vec![]).await?;
-        } else if let Err(e) =
-            client.rpc(Rpc::Define { table: table_name.clone(), options: topts }, batches).await
-            && (should_replace || !e.to_string().contains("already exists"))
+            client.rpc(Rpc::Declare { table: name.clone(), options: topts }, vec![]).await?;
+        } else if let Err(e) = client.rpc(Rpc::Define { table: name.clone(), options: topts }, batches).await
+            && (rep || !e.to_string().contains("already exists"))
         {
             return Err(e);
         }

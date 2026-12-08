@@ -1,4 +1,4 @@
-"""Tensors: Arrow layout (`list<T>` for 1-D, `struct<data, shape>` else), CUDA IPC refs, GPU clock."""
+"""Tensors: Arrow layout (`list<T>`/`fixed_size_list<T>[N]` for 1-D, `struct<data, shape>` else), CUDA IPC."""
 
 import ctypes
 import functools
@@ -16,8 +16,8 @@ _ids = itertools.count(1)
 _held: dict[int, object] = {}
 
 
-def storage(dtype: np.dtype, vector: bool) -> pa.DataType:
-    data = pa.list_(pa.from_numpy_dtype(dtype))
+def storage(dtype: np.dtype, vector: bool, size: int | None = None) -> pa.DataType:
+    data = pa.list_(pa.from_numpy_dtype(dtype), size if vector and size is not None else -1)
     return data if vector else pa.struct([("data", data), ("shape", pa.list_(pa.int64()))])
 
 
@@ -26,6 +26,12 @@ def _offsets(sizes: list[int]) -> pa.Array:
 
 
 def column(flat: np.ndarray, shapes: list[tuple | None], t: pa.DataType, mask=None) -> pa.Array:
+    if pa.types.is_fixed_size_list(t):
+        if mask is not None:
+            out = np.zeros((len(shapes), t.list_size), flat.dtype)
+            out[[i for i, s in enumerate(shapes) if s is not None]] = flat.reshape(-1, t.list_size)
+            flat = out.reshape(-1)
+        return pa.FixedSizeListArray.from_arrays(pa.array(flat, t.value_type), type=t, mask=mask)
     sizes = _offsets([0 if s is None else math.prod(s) for s in shapes])
     if pa.types.is_list(t):
         return pa.ListArray.from_arrays(sizes, pa.array(flat), type=t, mask=mask)
@@ -41,7 +47,7 @@ def build(values: list, present: list, t: pa.DataType, mask) -> pa.Array:
     arrays = [host(v) for v in present]
     it = iter(arrays)
     shapes = [None if v is None else next(it).shape for v in values]
-    data = t if pa.types.is_list(t) else t.field("data").type
+    data = t if pa.types.is_list(t) or pa.types.is_fixed_size_list(t) else t.field("data").type
     empty = np.empty(0, data.value_type.to_pandas_dtype())
     return column(np.concatenate([a.reshape(-1) for a in arrays]) if arrays else empty, shapes, t, mask)
 
@@ -58,6 +64,8 @@ def decode(arr: pa.Array, torch: bool) -> list:
 
 
 def stacked(rows: np.ndarray, t: pa.DataType) -> pa.Array:
+    if pa.types.is_fixed_size_list(t):
+        return pa.FixedSizeListArray.from_arrays(pa.array(rows.reshape(-1), t.value_type), type=t)
     n, shape = len(rows), rows.shape[1:]
     sizes = pa.array(np.arange(n + 1, dtype=np.int32) * math.prod(shape))
     vec = pa.types.is_list(t)
@@ -70,6 +78,13 @@ def stacked(rows: np.ndarray, t: pa.DataType) -> pa.Array:
 
 
 def views(arr: pa.Array) -> list:
+    if pa.types.is_fixed_size_list(arr.type):
+        size = arr.type.list_size
+        flat = arr.values.slice(arr.offset * size, len(arr) * size).to_numpy(zero_copy_only=False)
+        grid = flat.reshape(len(arr), size)
+        if not arr.null_count:
+            return list(grid)
+        return [None if n else grid[i] for i, n in enumerate(arr.is_null().to_pylist())]
     vector = pa.types.is_list(arr.type)
     data, shape = (arr, None) if vector else arr.flatten()
     flat = data.flatten().to_numpy(zero_copy_only=False)

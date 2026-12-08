@@ -60,7 +60,9 @@ pub(crate) fn row_input_key(b: &RB, row: usize) -> Result<Key> {
     }
     Ok(Key::derive(Domain::Cell, &[&encode_batch(&b.slice(row, 1))?]))
 }
-
+fn lsm_tail(e: Idx) -> Result<Vec<u8>> {
+    if e.is_empty() { Ok(vec![]) } else { encode_lsm_run(&LsmRun::build(0, e)) }
+}
 impl VeEngine {
     pub fn new(store: Store, catalog: VeCatalog) -> Self {
         Self { store, catalog, c: Arc::default() }
@@ -134,16 +136,17 @@ impl VeEngine {
         Ok((canon, edge, groups, sg_ch.into_iter().zip(done).map(|((sg, c), db)| (sg, c, db)).collect()))
     }
     async fn commit_chunks(&self, (s, mut q, t): Ctx<'_>, mut o: Ops, b: OptRB<'_>) -> Result<Option<GStat>> {
-        let (mut first, mut id_w, mut new_st) =
-            (None, vec![], BTreeMap::<String, BTreeMap<Key, GroupStats>>::new());
+        let (mut first, mut id_w, mut new_st) = (None, vec![], BTreeMap::<_, BTreeMap<_, _>>::new());
         for sub in b.into_iter().flat_map(|b| split_byte_bounded(b, TARGET_GROUP_BYTES, MAX_GROUP_ROWS)) {
-            let (group, st) = write_group(&self.store, &sub).await?;
-            first.get_or_insert((group, st));
-            for (c, cs) in compute_all_group_stats(group, &sub) {
-                new_st.entry(c).or_default().insert(group, cs);
+            let ids = extract_id_col(&sub);
+            let es = ids.iter().flatten().enumerate().map(|(r, id)| (id_key(id), encode_id_loc(q, r as u32)));
+            let (g, st, _, _) = write_group_with_tail(&self.store, &sub, &lsm_tail(es.collect())?).await?;
+            first.get_or_insert((g, st));
+            for (c, cs) in compute_all_group_stats(g, &sub) {
+                new_st.entry(c).or_default().insert(g, cs);
             }
-            o.push(CommitOp::AppendSource { source_id: s.to_owned(), seq: q, group });
-            id_w.extend(extract_id_col(&sub).map(|ids| (q, ids)));
+            o.push(CommitOp::AppendSource { source_id: s.to_owned(), seq: q, group: g });
+            id_w.extend(ids.map(|v| (q, v)));
             q += 1;
         }
         self.commit_ops(o, t).await?;
@@ -152,18 +155,18 @@ impl VeEngine {
             let f = write_id_lsm(&self.store, &self.catalog, s, seq, &r, t).await?;
             self.c.fences.lock().unwrap().insert(f.run_ref.clone(), f);
         }
-        if !new_st.is_empty() {
-            let gk: Vec<Key> = self.catalog.source_groups(s).await?.iter().map(|g| g.group).collect();
-            for (col, cst) in &new_st {
-                let edge = base_col_stats_edge(s, col);
-                for (slot, ch) in gk.chunks(SUPERGROUP_SIZE).enumerate() {
-                    if ch.iter().any(|k| cst.contains_key(k)) {
-                        let sg = supergroup_key(s, slot, ch);
-                        let mut by_g = self.sg_stats(sg, edge).await;
-                        by_g.extend(ch.iter().filter_map(|g| cst.get(g).map(|st| (*g, st.clone()))));
-                        self.save_stats(sg, edge, ch, &by_g).await?;
-                    }
-                }
+        if new_st.is_empty() {
+            return Ok(first);
+        }
+        let gk: Vec<Key> = self.catalog.source_groups(s).await?.iter().map(|g| g.group).collect();
+        for (col, cst) in &new_st {
+            let edge = base_col_stats_edge(s, col);
+            for (slot, ch) in gk.chunks(SUPERGROUP_SIZE).enumerate() {
+                let Some(_) = ch.iter().find(|k| cst.contains_key(k)) else { continue };
+                let sg = supergroup_key(s, slot, ch);
+                let mut by_g = self.sg_stats(sg, edge).await;
+                by_g.extend(ch.iter().filter_map(|g| cst.get(g).map(|st| (*g, st.clone()))));
+                self.save_stats(sg, edge, ch, &by_g).await?;
             }
         }
         Ok(first)
@@ -188,10 +191,9 @@ impl VeEngine {
         d.into_iter().for_each(|(s, o)| by_seq.entry(s).or_default().extend(o));
         if let Some(ids) = b.and_then(extract_id_col) {
             let r: Vec<&str> = ids.iter().map(String::as_str).collect();
-            self.probe_id_hits(src, &r)
-                .await?
-                .values()
-                .for_each(|&(s, w)| by_seq.entry(s).or_default().push(w));
+            for &(s, w) in self.probe_id_hits(src, &r).await?.values() {
+                by_seq.entry(s).or_default().push(w);
+            }
         }
         for (seq, mut added_offsets) in by_seq {
             added_offsets.sort_unstable();
@@ -225,8 +227,7 @@ impl VeEngine {
         let (canon_fn, edge, _, plan) = self.load_supergroup_plan(src, fh).await?;
         let (mask, map_id) = (all_mask(), canon_fn.to_string());
         let mut mode = self.catalog.fn_index_mode(canon_fn).await?.unwrap_or(FnIndexMode::GroupOnly);
-        let (runs, mut computed, mut ops, mut new_idx) =
-            (self.map_runs(&map_id).await?, 0usize, vec![], vec![]);
+        let (runs, mut computed, mut ops, mut new_idx) = (self.map_runs(&map_id).await?, 0, vec![], vec![]);
         let (mut epack, mut ep_groups) = (EpackBuilder::default(), Vec::new());
         for (supergroup, ch, mut done_bits) in plan {
             let SupergroupPlan::RunGroups(missing) = plan_supergroup(&ch, done_bits) else { continue };
@@ -247,11 +248,13 @@ impl VeEngine {
                     epack.add(edge, g, &raw);
                     ep_groups.push((supergroup, g));
                 } else {
-                    let (ef, _) = write_edge(&self.store, edge, g, &out).await?;
+                    let (ef, mut g_idx) = (edge_path(edge, g), Vec::new());
                     for r in 0..if mode == FnIndexMode::ValueIndexed { b.num_rows() } else { 0 } {
                         let v = IndexValue::EdgeRef { edge_file: ef.clone(), row: r as u32, count: 1 };
-                        new_idx.push((row_input_key(&b, r)?, v));
+                        g_idx.push((row_input_key(&b, r)?, v));
                     }
+                    write_edge_with_tail(&self.store, edge, g, &out, &lsm_tail(g_idx.clone())?).await?;
+                    new_idx.extend(g_idx);
                 }
             }
             self.save_stats(supergroup, edge, &ch, &sg_st).await?;
@@ -278,11 +281,10 @@ impl VeEngine {
         let hits = probe_lsm_batch(&self.store, r, &self.load_fences(r).await, &keys).await?;
         let (mut res, mut miss) = (vec![None; b.num_rows()], Vec::new());
         for (i, k) in keys.iter().enumerate() {
-            if let Some(v) = hits.get(k)
-                && let Some(rb) = resolve_edge_ref(&self.store, v).await?
-            {
-                res[i] = Some(rb);
-            } else {
+            if let Some(v) = hits.get(k) {
+                res[i] = resolve_edge_ref(&self.store, v).await?;
+            }
+            if res[i].is_none() {
                 miss.push(i as u32);
             }
         }
@@ -322,9 +324,9 @@ impl VeEngine {
         for sg in groups {
             let (group, del_bitmap, mut stats, mut edge_overrides) =
                 (sg.group, sg.del_bitmap, BTreeMap::new(), BTreeMap::new());
-            stats.extend(
-                b.iter().filter_map(|c| base_st.get(&(c.clone(), group)).map(|s| (c.clone(), s.clone()))),
-            );
+            for c in b {
+                stats.extend(base_st.get(&(c.clone(), group)).map(|s| (c.clone(), s.clone())));
+            }
             for (c, &edge) in e {
                 stats.extend(edge_st.get(&(c.clone(), group)).map(|st| (c.clone(), st.clone())));
                 let mk = |r: &String| EdgeSource::Epack { epack_ref: r.clone(), edge };
@@ -384,10 +386,8 @@ impl VeEngine {
                     fds.push(sc.field(sc.index_of(col).unwrap_or(0)).clone().with_name(col));
                 }
             }
-            tables.insert(
-                tbl.clone(),
-                VeTableSpec { schema: Arc::new(Schema::new(fds)), base_cols, groups: vec![] },
-            );
+            let schema = Arc::new(Schema::new(fds));
+            tables.insert(tbl.clone(), VeTableSpec { schema, base_cols, groups: vec![] });
         }
         let has = sql.to_ascii_uppercase().contains("FOR VERSION AS OF");
         let ver = if has { sql.to_owned() } else { format!("{sql} FOR VERSION AS OF '{run_id}'") };

@@ -1,5 +1,4 @@
-//! Value-Edge compute shape drivers (`1->1` partial-failure folding, global dedup, Python op,
-//! `1->N`, `N->1`, partitioned `N->M`), compaction, and global fenced GC on `VeEngine`.
+//! Value-Edge compute shapes (`1->1` partial, dedup, Python, `1->N`, `N->1`, `N->M`), compaction, GC, blobs.
 use crate::ve_engine::VeEngine;
 use arrow_array::{Array, BooleanArray, Int64Array, RecordBatch, StringArray, UInt32Array};
 use arrow_schema::{DataType, Field, Schema};
@@ -15,10 +14,9 @@ type Bm = EdgeFailureBitmap;
 type Owned = [(String, i64)];
 type StrSet = BTreeSet<String>;
 type GcRes = Result<GcReport>;
-type OffMap = BTreeMap<u64, ChildEndOffsets>;
 type NtoM = Result<(Key, BTreeMap<String, RB>, usize)>;
 type KeyN = Result<(Key, usize)>;
-type OneToN = Result<(Key, usize, OffMap)>;
+type OneToN = Result<(Key, usize, BTreeMap<u64, ChildEndOffsets>)>;
 type OptOff<'a> = Option<&'a ChildEndOffsets>;
 type OptRB = Result<(Key, Option<RB>, usize)>;
 type Fences = Result<Vec<RootFence>>;
@@ -89,7 +87,6 @@ async fn list_store_owned(store: &Store, prefixes: &[&str]) -> Result<Vec<(Strin
     }
     Ok(out)
 }
-
 impl VeEngine {
     async fn read_edge_one(&self, edge: Key, g: Key) -> Option<RB> {
         read_edge(&self.store, edge, g).await.ok()?.into_iter().next()
@@ -103,9 +100,8 @@ impl VeEngine {
             let Ok(Some(sz)) = self.store.head(&p).await else { continue };
             let Ok(raw) = self.store.get(&p, 0..sz).await else { continue };
             let dec = raw.strip_prefix(b"FGCB").and_then(|b| zstd::bulk::decompress(b, 4 << 20).ok());
-            let Ok(rec) = serde_json::from_slice::<CommitRecord>(dec.as_deref().unwrap_or(&raw)) else {
-                continue;
-            };
+            let raw = dec.as_deref().unwrap_or(&raw);
+            let Ok(rec) = serde_json::from_slice::<CommitRecord>(raw) else { continue };
             for op in rec.ops.into_iter().rev() {
                 if let CommitOp::RecordRun { run_id: id, project, .. } = op
                     && id == run_id
@@ -120,9 +116,8 @@ impl VeEngine {
     fn bump_partial(&self, key: (Key, Key), rows: usize, bm: Bm, out: RB) -> bool {
         let mut gd = self.c.partial.lock().unwrap();
         let e = gd.entry(key).or_insert_with(|| (0, Bm::new(rows), None));
-        (e.0, e.1, e.2) = (e.0 + 1, bm, Some(out));
-        let fl = needs_partial_failure_fold(e.0);
-        e.0 = if fl { 1 } else { e.0 };
+        let fl = needs_partial_failure_fold(e.0 + 1);
+        *e = (if fl { 1 } else { e.0 + 1 }, bm, Some(out));
         fl
     }
     pub async fn run_1to1_partial<F>(&self, s: &str, fh: Key, t: i64, mut f: F) -> Result<PartialRunResult>
@@ -169,8 +164,7 @@ impl VeEngine {
     {
         let (canon_fn, edge, groups, plan) = self.load_supergroup_plan(s, fh).await?;
         let mut next_seq = self.catalog.source_groups(out_s).await?.last().map_or(1, |g| g.seq + 1);
-        let (mut children_n, mut offsets_map, mut ops, mask) =
-            (0usize, BTreeMap::new(), Vec::new(), all_mask());
+        let (mut children_n, mut offsets_map, mut ops, mask) = (0, BTreeMap::new(), vec![], all_mask());
         for (slot, (supergroup, ch, mut done_bits)) in plan.into_iter().enumerate() {
             let SupergroupPlan::RunGroups(missing) = plan_supergroup(&ch, done_bits) else { continue };
             for (idx, g) in missing {
@@ -330,20 +324,11 @@ impl VeEngine {
             None => Ok(propagate_parent_deletions(&read_child_offsets(&self.store, e, g).await?, d)),
         }
     }
-    pub async fn run_1to1_global_dedup<F>(
-        &self,
-        s: &str,
-        c: usize,
-        o: &str,
-        fh: Key,
-        t: i64,
-        mut f: F,
-    ) -> KeyN
+    pub async fn run_1to1_global_dedup<F>(&self, s: &str, c: usize, o: &str, k: Key, t: i64, mut f: F) -> KeyN
     where
         F: FnMut(&str) -> String,
     {
-        let (canon, mut computed, mut new_entries) =
-            (self.catalog.keep_map().await?.canon_fn(fh), 0usize, vec![]);
+        let (canon, mut computed, mut new_entries) = (self.catalog.keep_map().await?.canon_fn(k), 0, vec![]);
         let (map_id, runs) = (canon.to_string(), self.map_runs(&canon.to_string()).await?);
         let fences = self.load_fences(&runs).await;
         let edge = edge_hash(canon, &[Key::derive(Domain::Group, &[s.as_bytes()])], all_mask());
@@ -360,10 +345,9 @@ impl VeEngine {
                 } else {
                     let val = f(strs.value(i));
                     computed += 1;
-                    new_entries.extend(
-                        (val.len() <= INDEX_INLINE_MAX)
-                            .then(|| (k, IndexValue::Inline(val.as_bytes().to_vec()))),
-                    );
+                    if val.len() <= INDEX_INLINE_MAX {
+                        new_entries.push((k, IndexValue::Inline(val.as_bytes().to_vec())));
+                    }
                     outputs.push(val);
                 }
             }
@@ -374,15 +358,19 @@ impl VeEngine {
     }
     #[allow(clippy::too_many_arguments)]
     pub async fn run_1to1_python(&self, s: &str, py: &Path, sym: &str, ci: usize, oc: &str, t: i64) -> KeyN {
-        let (fh, _) = fg_lane::op_key_for_path(py, sym)
-            .ok_or_else(|| Error::Plan(format!("cannot hash python op {sym} in {}", py.display())))?;
+        let (fh, _) = fg_lane::op_key_for_path(py, sym).ok_or_else(|| Error::Plan(format!("op {sym}")))?;
         let (py, sym, out_name) = (py.display().to_string(), sym.to_owned(), oc.to_owned());
         self.run_1to1(s, fh, t, move |b| {
             let strs = utf8_col(b, ci)?;
             let vals: Vec<_> = (0..strs.len()).map(|i| strs.value(i)).collect();
             let (mut cmd, p) = (Command::new("python3"), Stdio::piped);
-            cmd.args(["-c", PY_RUNNER, &py, &sym]).stdin(p()).stdout(p()).stderr(p());
-            let mut ch = cmd.spawn().map_err(|e| Error::Failed(format!("spawn python3: {e}")))?;
+            let mut ch = cmd
+                .args(["-c", PY_RUNNER, &py, &sym])
+                .stdin(p())
+                .stdout(p())
+                .stderr(p())
+                .spawn()
+                .map_err(err_f)?;
             let json = serde_json::to_string(&vals).map_err(err_f)?;
             ch.stdin.as_mut().unwrap().write_all(json.as_bytes()).map_err(err_f)?;
             let out = ch.wait_with_output().map_err(err_f)?;
@@ -392,5 +380,17 @@ impl VeEngine {
             utf8_batch(&out_name, serde_json::from_slice(&out.stdout).map_err(err_f)?)
         })
         .await
+    }
+    pub async fn store_heavy_blobs(&self, blobs: &[&[u8]]) -> Result<Vec<StoredBlob>> {
+        let pid = u64::from_le_bytes(Key::derive(Domain::Cell, blobs).0[..8].try_into().unwrap()).max(1);
+        let (mut w, mut out) = (BlobPackWriter::new(pid), Vec::with_capacity(blobs.len()));
+        for &b in blobs {
+            out.push(w.add(&self.store, b.to_vec().into()).await?);
+        }
+        let _ = if !w.is_empty() { Some(w.finish(&self.store).await?) } else { None };
+        Ok(out)
+    }
+    pub async fn read_heavy_blob(&self, desc: &BlobDesc) -> Result<Vec<u8>> {
+        Ok(read_heavy_blob(&self.store, *desc, &BTreeMap::new(), Some(&self.catalog)).await?.to_vec())
     }
 }

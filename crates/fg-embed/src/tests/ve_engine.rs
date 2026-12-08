@@ -622,3 +622,71 @@ async fn live_run_ve_snapshot_pin_and_version_as_of() {
     ve2.pin_run(&run_id, false, 1010).await.unwrap();
     assert!(!ve2.catalog.run_snapshot(&run_id).await.unwrap().unwrap().2);
 }
+
+fn extract_fglm_tail(raw: &[u8]) -> &[u8] {
+    let start = raw.windows(4).position(|w| w == b"FGLM").expect("missing FGLM tail start");
+    let end = raw.windows(4).rposition(|w| w == b"FGLM").expect("missing FGLM tail end") + 4;
+    &raw[start..end]
+}
+
+#[tokio::test]
+async fn embedded_lance_tails_and_heavy_blob_tiers() {
+    use fg_model::edge::{
+        BLOB_INLINE_MAX, BLOB_PACK_MAX, BlobDesc, blob_standalone_path, edge_path, group_path,
+    };
+    use fg_store::ve_index::{decode_id_loc, decode_lsm_run, id_key};
+    use fg_store::ve_store::{StoredBlob, blob_pack_path};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
+    let cat = VeCatalog::open_memory().await.unwrap();
+    let eng = VeEngine::new(store, cat);
+
+    // 1. Embedded _id tail inside groups/<hash>.lance (1 PUT)
+    let tvar = parse_tvar("items = from_store(\"items\")\n", Path::new(".")).unwrap();
+    let batch = make_id_cases(&[("id-a", "cat", 10), ("id-b", "dog", 20)]);
+    let (g, _) = eng.append_from_tvar(&tvar, "items", &batch, 10).await.unwrap();
+    let raw_g = std::fs::read(dir.path().join(group_path(g))).unwrap();
+    assert!(raw_g.ends_with(b"LANC"));
+    let g_run = decode_lsm_run(extract_fglm_tail(&raw_g)).unwrap();
+    assert_eq!(decode_id_loc(g_run.lookup(id_key("id-a")).unwrap()).unwrap(), (1, 0));
+    assert_eq!(decode_id_loc(g_run.lookup(id_key("id-b")).unwrap()).unwrap(), (1, 1));
+
+    // 2. Embedded sorted (in_hash -> row_idx) tail inside edges/<edge>/<group>.lance (1 PUT)
+    let fn_val = Key::derive(Domain::Op, &[b"tail_val_indexed"]);
+    eng.update_fn_index_mode(fn_val, 1, 1, Some(CacheMode::Value), 20).await.unwrap();
+    let (edge, computed) = eng.run_1to1("items", fn_val, 30, double_x).await.unwrap();
+    assert_eq!(computed, 2);
+    let ep = edge_path(edge, g);
+    let raw_e = std::fs::read(dir.path().join(&ep)).unwrap();
+    assert!(raw_e.ends_with(b"LANC"));
+    let e_run = decode_lsm_run(extract_fglm_tail(&raw_e)).unwrap();
+    assert_eq!(e_run.entries.len(), 2);
+    let k0 = crate::ve_engine::row_input_key(&batch, 0).unwrap();
+    let k1 = crate::ve_engine::row_input_key(&batch, 1).unwrap();
+    assert_eq!(e_run.lookup(k0), Some(&IndexValue::EdgeRef { edge_file: ep.clone(), row: 0, count: 1 }));
+    assert_eq!(e_run.lookup(k1), Some(&IndexValue::EdgeRef { edge_file: ep, row: 1, count: 1 }));
+
+    // 3. BlobPackWriter + 32B BlobDesc across inline (<=64 KiB), packed (64 KiB..=4 MiB), standalone (>4 MiB)
+    let small = vec![0x11u8; 1024];
+    let medium = vec![0x22u8; BLOB_INLINE_MAX + 512];
+    let large = vec![0x33u8; BLOB_PACK_MAX + 16];
+    let stored = eng.store_heavy_blobs(&[&small, &medium, &large]).await.unwrap();
+    assert_eq!(stored.len(), 3);
+
+    match &stored[0] {
+        StoredBlob::Inline(b) => assert_eq!(b.as_ref(), small.as_slice()),
+        other => panic!("expected Inline, got {other:?}"),
+    }
+    let StoredBlob::External(d_med) = stored[1] else { panic!("expected packed External") };
+    assert!(!d_med.is_standalone());
+    assert_eq!(BlobDesc::from_bytes(&d_med.to_bytes()).unwrap(), d_med);
+    assert!(dir.path().join(blob_pack_path(d_med.hint_pack_id)).exists());
+    assert_eq!(eng.read_heavy_blob(&d_med).await.unwrap(), medium);
+
+    let StoredBlob::External(d_big) = stored[2] else { panic!("expected standalone External") };
+    assert!(d_big.is_standalone());
+    assert_eq!(BlobDesc::from_bytes(&d_big.to_bytes()).unwrap(), d_big);
+    assert!(dir.path().join(blob_standalone_path(d_big.blob_hash)).exists());
+    assert_eq!(eng.read_heavy_blob(&d_big).await.unwrap(), large);
+}

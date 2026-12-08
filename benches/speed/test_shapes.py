@@ -31,6 +31,7 @@ N = itertools.count(1000)
 @dataclasses.dataclass
 class Seen:
     n: int = 0
+    last: str = ""
 
 
 def add(x: int, y: int) -> int:
@@ -50,7 +51,7 @@ def members(f) -> Iterator[dict]:
 
 def counted(xs: Iterator[dict], seen: Seen = Seen()) -> Iterator[dict | Seen]:  # noqa: B008
     for r in xs:
-        seen = Seen(seen.n + 1)
+        seen = Seen(seen.n + 1, r["id"])
         yield {"id": r["id"], "s": seen.n}
         yield seen
 
@@ -138,6 +139,7 @@ def resumed(p, tmp: Path, edit=lambda p, tbl: None) -> tuple[str, str]:
     tlane = (
         f'from python("{HERE}") import (counted)\n'
         "type Row {\n  id: str\n  x: int\n}\n"
+        "type Seen {\n  n: int\n  last: str\n}\n"
         f"let src{i} $~= Row\n"
         f'let r{i} $= {{ from counted(stream(src{i}), resume = "seen") }}\n'
     )
