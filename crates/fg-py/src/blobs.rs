@@ -72,6 +72,59 @@ impl ReplyVal {
     }
 }
 
+pub(crate) enum BatchOut {
+    Ints(Int64Array),
+    Rows(Vec<ReplyVal>),
+}
+
+pub(crate) struct BatchSlot {
+    pub(crate) vals: OnceLock<std::result::Result<BatchOut, String>>,
+    waiting: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl BatchSlot {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            vals: OnceLock::new(),
+            waiting: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+    pub(crate) fn set(&self, v: std::result::Result<BatchOut, String>) {
+        let _ = self.vals.set(v);
+        if self.waiting.load(std::sync::atomic::Ordering::SeqCst) {
+            self.notify.notify_waiters();
+        }
+    }
+    pub(crate) async fn wait(&self) {
+        loop {
+            self.waiting.store(true, std::sync::atomic::Ordering::SeqCst);
+            let n = self.notify.notified();
+            if self.vals.get().is_some() {
+                return;
+            }
+            n.await;
+        }
+    }
+}
+
+pub(crate) struct BatchTx(pub(crate) Option<Arc<BatchSlot>>);
+impl BatchTx {
+    pub(crate) fn send(mut self, v: std::result::Result<BatchOut, String>) {
+        if let Some(s) = self.0.take() {
+            s.set(v);
+        }
+    }
+}
+impl Drop for BatchTx {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take() {
+            s.set(Err("the actor session ended".into()));
+        }
+    }
+}
+
 pub(crate) struct ReplySlot {
     pub(crate) val: OnceLock<ReplyRes>,
     waiting: std::sync::atomic::AtomicBool,
@@ -114,6 +167,66 @@ impl Drop for SlotTx {
     fn drop(&mut self) {
         if let Some(s) = self.0.take() {
             s.set(Err("the actor session ended".into()));
+        }
+    }
+}
+
+pub(crate) enum OwedTx {
+    Batch(BatchTx, usize),
+    One(SlotTx),
+}
+
+pub(crate) fn deliver_reply(got: std::result::Result<Msg, String>, owed: OwedTx) {
+    match owed {
+        OwedTx::One(tx) => tx.send(got.and_then(ReplyVal::from_msg)),
+        OwedTx::Batch(tx, n) => match got {
+            Ok(Msg::Return(r)) if r.body.num_rows() == n => {
+                if r.body.num_columns() == 1
+                    && r.body.schema().field(0).name() == "value"
+                    && r.body.schema().field(0).metadata().is_empty()
+                    && let Some(a) = r.body.column(0).as_any().downcast_ref::<Int64Array>()
+                    && a.null_count() == 0
+                {
+                    tx.send(Ok(BatchOut::Ints(a.clone())));
+                } else {
+                    tx.send(Ok(BatchOut::Rows((0..n).map(|i| ReplyVal::from_row(&r.body, i)).collect())));
+                }
+            }
+            Ok(Msg::Error { type_name, message, traceback }) => {
+                tx.send(Ok(BatchOut::Rows(vec![ReplyVal::Err(type_name, message, traceback); n])));
+            }
+            Ok(other) => tx.send(Err(format!("actor reply: unexpected {other:?}"))),
+            Err(e) => tx.send(Err(e)),
+        },
+    }
+}
+
+pub(crate) fn reply_to_py(py: Python<'_>, conn: &Py<PyAny>, val: &ReplyVal) -> PyResult<Py<PyAny>> {
+    use arrow_pyarrow::PyArrowType;
+    use pyo3::IntoPyObjectExt;
+    match val {
+        ReplyVal::Int(v) => (*v).into_py_any(py),
+        ReplyVal::Float(v) => (*v).into_py_any(py),
+        ReplyVal::Bool(v) => (*v).into_py_any(py),
+        ReplyVal::Str(v) => v.as_str().into_py_any(py),
+        ReplyVal::Null => Ok(py.None()),
+        ReplyVal::Err(t, m, tb) => {
+            let err = py.import("fieldgraph.worker")?.call_method1("remote_error", (t, m, tb))?;
+            Err(PyErr::from_value(err))
+        }
+        ReplyVal::Batch(b) => {
+            let rows = conn.bind(py).call_method1("_decode", (PyArrowType(b.clone()),))?;
+            let row = rows.get_item(0)?;
+            if let Ok(tn) = row.get_item("type_name")
+                && !tn.is_none()
+            {
+                let err = py.import("fieldgraph.worker")?.call_method1(
+                    "remote_error",
+                    (tn, row.get_item("message")?, row.get_item("traceback")?),
+                )?;
+                return Err(PyErr::from_value(err));
+            }
+            Ok(row.get_item("value")?.unbind())
         }
     }
 }

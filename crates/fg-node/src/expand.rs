@@ -339,8 +339,7 @@ impl Driver for Expand {
             if !orphans.is_empty() {
                 sink.downstream(Msg::Void(orphans)).await;
             }
-            let cap =
-                self.limit.rows().min(if run.len() >= 1024 { (run.len() / 4).max(256) } else { usize::MAX });
+            let cap = if run.len() >= 1024 { (run.len() / 4).clamp(256, 2500) } else { self.limit.rows() };
             for ((r, head), act) in run.into_iter().zip(actions) {
                 let crate::reuse::Action::Run(prior) = act else { continue };
                 prior.map(|p| self.s.priors.insert(head.pos.clone(), p));

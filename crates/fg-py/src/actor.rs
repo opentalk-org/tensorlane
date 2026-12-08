@@ -5,11 +5,10 @@
 //! oversized call waits until it is alone). Closing the streams ends the session after the calls
 //! sent: `actor_stop` then waits until the actor's log is committed.
 
-use crate::blobs::{ReplyRes, ReplySlot, ReplyVal, SlotTx};
+use crate::blobs::{BatchOut, BatchSlot, BatchTx, OwedTx, ReplySlot, SlotTx, deliver_reply, reply_to_py};
 use crate::block;
 use crate::errors::{FieldgraphError, Raise};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
-use arrow_pyarrow::PyArrowType;
 use fg_embed::Client as Rpcs;
 use fg_link::Link;
 use fg_model::rpc::ActorRoute;
@@ -19,7 +18,7 @@ use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyTimeoutError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyTuple};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,23 +26,26 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 const CALLS: usize = 64;
 const BYTES: usize = 64 << 20;
-const QUEUE: usize = 8192;
-
-pub(crate) enum CallArgs {
-    Int1(i64),
-    Batch(RecordBatch),
-}
+const BATCH_MAX: usize = 2048;
 
 enum Queued {
-    Call(Arc<str>, CallArgs, SlotTx),
+    Ints(Arc<str>, Vec<i64>, BatchTx),
+    Batch(Arc<str>, RecordBatch, SlotTx),
     Close(oneshot::Sender<()>),
 }
 
-type OwedReply = (Vec<SlotTx>, [OwnedSemaphorePermit; 2]);
+type OwedReply = (OwedTx, [OwnedSemaphorePermit; 2]);
+
+struct PendingInt {
+    method: Arc<str>,
+    ints: Vec<i64>,
+    slot: Arc<BatchSlot>,
+}
 
 struct Session {
     _links: Vec<Link>,
     send_tx: mpsc::Sender<Queued>,
+    pending: Mutex<Option<PendingInt>>,
     conn: Py<PyAny>,
     _hold: Arc<crate::Hold>,
 }
@@ -58,28 +60,6 @@ fn int1_schema() -> Arc<arrow_schema::Schema> {
         )]))
     })
     .clone()
-}
-
-fn fanout_reply(got: std::result::Result<Msg, String>, txs: Vec<SlotTx>) {
-    if txs.len() == 1 {
-        txs.into_iter().next().unwrap().send(got.and_then(ReplyVal::from_msg));
-        return;
-    }
-    match got {
-        Ok(Msg::Return(r)) if r.body.num_rows() == txs.len() => {
-            txs.into_iter().enumerate().for_each(|(i, tx)| tx.send(Ok(ReplyVal::from_row(&r.body, i))));
-        }
-        Ok(Msg::Error { type_name, message, traceback }) => {
-            txs.into_iter().for_each(|tx| {
-                tx.send(Ok(ReplyVal::Err(type_name.clone(), message.clone(), traceback.clone())))
-            });
-        }
-        Ok(other) => {
-            let e = format!("actor reply: unexpected {other:?}");
-            txs.into_iter().for_each(|tx| tx.send(Err(e.clone())));
-        }
-        Err(e) => txs.into_iter().for_each(|tx| tx.send(Err(e.clone()))),
-    }
 }
 
 impl Session {
@@ -105,30 +85,22 @@ impl Session {
         }
         let (owed, mut replies) = mpsc::unbounded_channel::<OwedReply>();
         tokio::spawn(async move {
-            while let Some((txs, permits)) = replies.recv().await {
+            while let Some((tx, permits)) = replies.recv().await {
                 let got = reader
                     .recv()
                     .await
                     .and_then(|m| m.ok_or_else(|| Error::Failed("the actor's node ended its stream".into())))
                     .map_err(|e| e.to_string());
                 drop(permits);
-                fanout_reply(got, txs);
+                deliver_reply(got, tx);
             }
         });
-        let (send_tx, mut send_rx) = mpsc::channel::<Queued>(QUEUE);
+        let (send_tx, mut send_rx) = mpsc::channel::<Queued>(CALLS);
         let limits = [Arc::new(Semaphore::new(CALLS)), Arc::new(Semaphore::new(BYTES))];
         tokio::spawn(async move {
-            let (mut seq, mut buf) = (0u64, VecDeque::new());
-            loop {
-                if buf.is_empty() {
-                    let Some(first) = send_rx.recv().await else { break };
-                    buf.push_back(first);
-                }
-                while buf.len() < QUEUE {
-                    let Ok(item) = send_rx.try_recv() else { break };
-                    buf.push_back(item);
-                }
-                match buf.pop_front().unwrap() {
+            let mut seq = 0u64;
+            while let Some(item) = send_rx.recv().await {
+                match item {
                     Queued::Close(done) => {
                         for s in &streams {
                             s.close().await;
@@ -136,63 +108,119 @@ impl Session {
                         let _ = done.send(());
                         break;
                     }
-                    Queued::Call(method, first, tx0) => {
-                        let (body, txs) = match first {
-                            CallArgs::Int1(v0) => {
-                                let (mut ints, mut txs) = (vec![v0], vec![tx0]);
-                                while ints.len() < QUEUE
-                                    && matches!(buf.front(), Some(Queued::Call(m, CallArgs::Int1(_), _)) if m == &method)
-                                {
-                                    if let Some(Queued::Call(_, CallArgs::Int1(v), tx)) = buf.pop_front() {
-                                        (ints.push(v), txs.push(tx));
-                                    }
-                                }
-                                let arr: ArrayRef = Arc::new(Int64Array::from(ints));
-                                (RecordBatch::try_new(int1_schema(), vec![arr]).unwrap(), txs)
-                            }
-                            CallArgs::Batch(b0) => (b0, vec![tx0]),
-                        };
+                    Queued::Ints(method, ints, tx) => {
+                        let n = ints.len();
+                        let arr: ArrayRef = Arc::new(Int64Array::from(ints));
+                        let body = RecordBatch::try_new(int1_schema(), vec![arr]).unwrap();
                         let bytes = body.get_array_memory_size().clamp(1, BYTES) as u32;
                         let Ok(one) = limits[0].clone().acquire_owned().await else { break };
                         let Ok(size) = limits[1].clone().acquire_many_owned(bytes).await else { break };
-                        if owed.send((txs, [one, size])).is_err() {
+                        if owed.send((OwedTx::Batch(tx, n), [one, size])).is_err() {
                             break;
                         }
                         let call = Msg::ActorCall(ActorCall { seq, method: method.to_string(), body });
                         seq += 1;
-                        let mut ok = true;
-                        for s in &streams {
-                            if s.send(call.clone()).await.is_err() {
-                                ok = false;
-                                break;
-                            }
+                        if futures::future::try_join_all(streams.iter().map(|s| s.send(call.clone())))
+                            .await
+                            .is_err()
+                        {
+                            break;
                         }
-                        if !ok {
+                    }
+                    Queued::Batch(method, body, tx) => {
+                        let bytes = body.get_array_memory_size().clamp(1, BYTES) as u32;
+                        let Ok(one) = limits[0].clone().acquire_owned().await else { break };
+                        let Ok(size) = limits[1].clone().acquire_many_owned(bytes).await else { break };
+                        if owed.send((OwedTx::One(tx), [one, size])).is_err() {
+                            break;
+                        }
+                        let call = Msg::ActorCall(ActorCall { seq, method: method.to_string(), body });
+                        seq += 1;
+                        if futures::future::try_join_all(streams.iter().map(|s| s.send(call.clone())))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
                 }
             }
         });
-        Ok(Session { _links: links, send_tx, conn, _hold: Arc::new(crate::Hold::new()) })
+        Ok(Session {
+            _links: links,
+            send_tx,
+            pending: Mutex::new(None),
+            conn,
+            _hold: Arc::new(crate::Hold::new()),
+        })
     }
 
-    fn submit(self: &Arc<Self>, py: Python<'_>, method: Arc<str>, args: CallArgs) -> Result<ActorReply> {
-        let slot = ReplySlot::new();
-        match self.send_tx.try_send(Queued::Call(method, args, SlotTx(Some(slot.clone())))) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(item)) => {
-                block(py, self.send_tx.send(item))
-                    .map_err(|_| Error::Failed("the actor session is closed".into()))?;
-            }
+    fn send_queued(&self, py: Python<'_>, item: Queued) -> Result<()> {
+        match self.send_tx.try_send(item) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(item)) => block(py, self.send_tx.send(item))
+                .map_err(|_| Error::Failed("the actor session is closed".into())),
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                return Err(Error::Failed("the actor session is closed".into()));
+                Err(Error::Failed("the actor session is closed".into()))
             }
         }
-        Ok(ActorReply { slot, session: self.clone() })
+    }
+
+    fn flush_pending(&self, py: Python<'_>) -> Result<()> {
+        let taken = self.pending.lock().unwrap().take();
+        if let Some(p) = taken {
+            self.send_queued(py, Queued::Ints(p.method, p.ints, BatchTx(Some(p.slot))))?;
+        }
+        Ok(())
+    }
+
+    fn submit_int(self: &Arc<Self>, py: Python<'_>, method: &Arc<str>, v: i64) -> Result<ActorReply> {
+        let mut flush = None;
+        let (slot, idx) = {
+            let mut g = self.pending.lock().unwrap();
+            if let Some(p) = g.as_mut()
+                && p.method.as_ref() == method.as_ref()
+                && p.ints.len() < BATCH_MAX
+            {
+                let idx = p.ints.len() as u32;
+                p.ints.push(v);
+                let slot = p.slot.clone();
+                if p.ints.len() >= BATCH_MAX {
+                    flush = g.take();
+                }
+                (slot, idx)
+            } else {
+                flush = g.take();
+                let slot = BatchSlot::new();
+                let mut ints = Vec::with_capacity(64);
+                ints.push(v);
+                *g = Some(PendingInt { method: method.clone(), ints, slot: slot.clone() });
+                (slot, 0)
+            }
+        };
+        if let Some(p) = flush {
+            self.send_queued(py, Queued::Ints(p.method, p.ints, BatchTx(Some(p.slot))))?;
+        }
+        Ok(ActorReply { kind: ReplyKind::Batched(slot, idx), session: self.clone() })
+    }
+
+    fn submit_batch(
+        self: &Arc<Self>,
+        py: Python<'_>,
+        method: Arc<str>,
+        body: RecordBatch,
+    ) -> Result<ActorReply> {
+        self.flush_pending(py)?;
+        let slot = ReplySlot::new();
+        self.send_queued(py, Queued::Batch(method, body, SlotTx(Some(slot.clone()))))?;
+        Ok(ActorReply { kind: ReplyKind::One(slot), session: self.clone() })
     }
 
     async fn close(&self) {
+        let taken = self.pending.lock().unwrap().take();
+        if let Some(p) = taken {
+            let _ = self.send_tx.send(Queued::Ints(p.method, p.ints, BatchTx(Some(p.slot)))).await;
+        }
         let (tx, rx) = oneshot::channel();
         if self.send_tx.send(Queued::Close(tx)).await.is_ok() {
             let _ = rx.await;
@@ -237,7 +265,7 @@ impl Sessions {
                 session
             }
         };
-        let sent = session.submit(py, Arc::from(method), CallArgs::Batch(args));
+        let sent = session.submit_batch(py, Arc::from(method), args);
         if sent.is_err() {
             self.0.lock().unwrap().retain(|_, s| !Arc::ptr_eq(s, &session));
         }
@@ -290,14 +318,14 @@ impl ActorMethod {
             let v = args.get_item(0)?;
             if !v.is_instance_of::<PyBool>()
                 && let Ok(n) = v.extract::<i64>()
-                && let Ok(r) = self.session.submit(py, self.method.clone(), CallArgs::Int1(n))
+                && let Ok(r) = self.session.submit_int(py, &self.method, n)
             {
                 return r.into_py_any(py);
             }
         }
         if kwargs.is_none_or(|k| k.is_empty())
             && let Some(b) = plain_args(args)
-            && let Ok(r) = self.session.submit(py, self.method.clone(), CallArgs::Batch(b))
+            && let Ok(r) = self.session.submit_batch(py, self.method.clone(), b)
         {
             return r.into_py_any(py);
         }
@@ -305,39 +333,16 @@ impl ActorMethod {
     }
 }
 
+enum ReplyKind {
+    One(Arc<ReplySlot>),
+    Batched(Arc<BatchSlot>, u32),
+}
+
 /// The reply of one actor call (`Future`); several threads may wait for it.
 #[pyclass(name = "Future", frozen)]
 pub(crate) struct ActorReply {
-    slot: Arc<ReplySlot>,
+    kind: ReplyKind,
     session: Arc<Session>,
-}
-
-fn reply_to_py(py: Python<'_>, conn: &Py<PyAny>, val: &ReplyVal) -> PyResult<Py<PyAny>> {
-    match val {
-        ReplyVal::Int(v) => (*v).into_py_any(py),
-        ReplyVal::Float(v) => (*v).into_py_any(py),
-        ReplyVal::Bool(v) => (*v).into_py_any(py),
-        ReplyVal::Str(v) => v.as_str().into_py_any(py),
-        ReplyVal::Null => Ok(py.None()),
-        ReplyVal::Err(t, m, tb) => {
-            let err = py.import("fieldgraph.worker")?.call_method1("remote_error", (t, m, tb))?;
-            Err(PyErr::from_value(err))
-        }
-        ReplyVal::Batch(b) => {
-            let rows = conn.bind(py).call_method1("_decode", (PyArrowType(b.clone()),))?;
-            let row = rows.get_item(0)?;
-            if let Ok(tn) = row.get_item("type_name")
-                && !tn.is_none()
-            {
-                let err = py.import("fieldgraph.worker")?.call_method1(
-                    "remote_error",
-                    (tn, row.get_item("message")?, row.get_item("traceback")?),
-                )?;
-                return Err(PyErr::from_value(err));
-            }
-            Ok(row.get_item("value")?.unbind())
-        }
-    }
 }
 
 #[pymethods]
@@ -355,18 +360,39 @@ impl ActorReply {
                 PyTypeError::new_err(format!("timeout is float | None, not {}", tn.as_deref().unwrap_or("?")))
             })?),
         };
-        if let Some(got) = self.slot.val.get() {
-            return match got {
-                Ok(v) => reply_to_py(py, &self.session.conn, v),
-                Err(e) => Err(FieldgraphError::new_err(e.clone())),
-            };
+        match &self.kind {
+            ReplyKind::Batched(slot, idx) => {
+                if slot.vals.get().is_none() {
+                    self.session.flush_pending(py).py()?;
+                    if slot.vals.get().is_none() {
+                        let wait = Duration::from_secs_f64(secs.unwrap_or(f64::MAX / 4.0).clamp(0.0, 1e9));
+                        let s = slot.clone();
+                        if block(py, async move { tokio::time::timeout(wait, s.wait()).await }).is_err() {
+                            return Err(PyTimeoutError::new_err("the actor call is still running"));
+                        }
+                    }
+                }
+                match slot.vals.get().unwrap() {
+                    Ok(BatchOut::Ints(a)) => a.value(*idx as usize).into_py_any(py),
+                    Ok(BatchOut::Rows(rs)) => reply_to_py(py, &self.session.conn, &rs[*idx as usize]),
+                    Err(e) => Err(FieldgraphError::new_err(e.clone())),
+                }
+            }
+            ReplyKind::One(slot) => {
+                if let Some(got) = slot.val.get() {
+                    return match got {
+                        Ok(v) => reply_to_py(py, &self.session.conn, v),
+                        Err(e) => Err(FieldgraphError::new_err(e.clone())),
+                    };
+                }
+                let wait = Duration::from_secs_f64(secs.unwrap_or(f64::MAX / 4.0).clamp(0.0, 1e9));
+                let s = slot.clone();
+                let val = match block(py, async move { tokio::time::timeout(wait, s.wait()).await }) {
+                    Err(_) => return Err(PyTimeoutError::new_err("the actor call is still running")),
+                    Ok(got) => got.map_err(FieldgraphError::new_err)?,
+                };
+                reply_to_py(py, &self.session.conn, &val)
+            }
         }
-        let wait = Duration::from_secs_f64(secs.unwrap_or(f64::MAX / 4.0).clamp(0.0, 1e9));
-        let slot = self.slot.clone();
-        let val = match block(py, async move { tokio::time::timeout(wait, slot.wait()).await }) {
-            Err(_) => return Err(PyTimeoutError::new_err("the actor call is still running")),
-            Ok(got) => got.map_err(FieldgraphError::new_err)?,
-        };
-        reply_to_py(py, &self.session.conn, &val)
     }
 }
