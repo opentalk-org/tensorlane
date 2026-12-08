@@ -325,23 +325,40 @@ async def _actor_rows(inbox: Inbox, o: LoadedOp, fn, body, call_key: str, resume
     one = len(cols) == 1
     items = cols[0] if one else (zip(*cols, strict=True) if cols else [()])
     with _marked(call_key):
-        for i, row in enumerate(items):
-            for attempt in range(1, o.retries + 1):
-                try:
-                    out = fn(row) if one else fn(*row)
-                    if type(out) not in _PLAIN and inspect.isawaitable(out):
-                        out = await out
-                    if resume is not None and isinstance(out, resume):
-                        checkpoint(inbox, i, out, call_key)
-                    values.append(out)
-                    if errors:
-                        errors[0].append(None), errors[1].append(None), errors[2].append(None)
-                    break
-                except Exception as e:  # noqa: BLE001 (a raised call answers with its error)
-                    if attempt == o.retries:
-                        errors = errors or ([None] * i, [None] * i, [None] * i)
-                        t, m, tb = _error(e)["Error"].values()
-                        values.append(None), errors[0].append(t), errors[1].append(m), errors[2].append(tb)
+        if (
+            one
+            and resume is None
+            and o.retries <= 1
+            and len(cols[0]) > 1
+            and not inspect.iscoroutinefunction(fn)
+        ):
+            try:
+                values = [fn(v) for v in cols[0]]
+            except Exception:  # noqa: BLE001 (fall back to per-row error capture)
+                values = []
+        if not values:
+            for i, row in enumerate(items):
+                for attempt in range(1, o.retries + 1):
+                    try:
+                        out = fn(row) if one else fn(*row)
+                        if type(out) not in _PLAIN and inspect.isawaitable(out):
+                            out = await out
+                        if resume is not None and isinstance(out, resume):
+                            checkpoint(inbox, i, out, call_key)
+                        values.append(out)
+                        if errors:
+                            errors[0].append(None), errors[1].append(None), errors[2].append(None)
+                        break
+                    except Exception as e:  # noqa: BLE001 (a raised call answers with its error)
+                        if attempt == o.retries:
+                            errors = errors or ([None] * i, [None] * i, [None] * i)
+                            t, m, tb = _error(e)["Error"].values()
+                            (
+                                values.append(None),
+                                errors[0].append(t),
+                                errors[1].append(m),
+                                errors[2].append(tb),
+                            )
     raised = dict(zip(("type_name", "message", "traceback"), errors)) if errors else {}
     inbox.reply_actor(values, raised)
     _send_stats(inbox, start)
@@ -434,7 +451,7 @@ async def serve_stream(recv, send, send_file=None) -> None:
 
     def run_thread() -> None:
         try:
-            asyncio.run(run())
+            _thread_loop().run_until_complete(run())
         finally:
             loop.call_soon_threadsafe(done.set_result, None)
 
@@ -443,6 +460,20 @@ async def serve_stream(recv, send, send_file=None) -> None:
 
 
 _stream_pool = None
+_thread_local = None
+
+
+def _thread_loop():
+    global _thread_local
+    if _thread_local is None:
+        import threading
+
+        _thread_local = threading.local()
+    lp = getattr(_thread_local, "loop", None)
+    if lp is None or lp.is_closed():
+        lp = asyncio.new_event_loop()
+        _thread_local.loop = lp
+    return lp
 
 
 def _run_threaded(fn) -> None:

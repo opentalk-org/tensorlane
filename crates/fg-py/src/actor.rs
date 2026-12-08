@@ -27,7 +27,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 const CALLS: usize = 64;
 const BYTES: usize = 64 << 20;
-const QUEUE: usize = 4096;
+const QUEUE: usize = 8192;
 
 pub(crate) enum CallArgs {
     Int1(i64),
@@ -35,7 +35,7 @@ pub(crate) enum CallArgs {
 }
 
 enum Queued {
-    Call(String, CallArgs, SlotTx),
+    Call(Arc<str>, CallArgs, SlotTx),
     Close(oneshot::Sender<()>),
 }
 
@@ -157,7 +157,7 @@ impl Session {
                         if owed.send((txs, [one, size])).is_err() {
                             break;
                         }
-                        let call = Msg::ActorCall(ActorCall { seq, method, body });
+                        let call = Msg::ActorCall(ActorCall { seq, method: method.to_string(), body });
                         seq += 1;
                         let mut ok = true;
                         for s in &streams {
@@ -176,7 +176,13 @@ impl Session {
         Ok(Session { _links: links, send_tx, hold: Arc::new(crate::Hold::new()) })
     }
 
-    fn submit(&self, py: Python<'_>, method: String, args: CallArgs, conn: Py<PyAny>) -> Result<ActorReply> {
+    fn submit(
+        &self,
+        py: Python<'_>,
+        method: Arc<str>,
+        args: CallArgs,
+        conn: Py<PyAny>,
+    ) -> Result<ActorReply> {
         let slot = ReplySlot::new();
         match self.send_tx.try_send(Queued::Call(method, args, SlotTx(Some(slot.clone())))) {
             Ok(()) => {}
@@ -236,7 +242,7 @@ impl Sessions {
                 session
             }
         };
-        let sent = session.submit(py, method, CallArgs::Batch(args), conn);
+        let sent = session.submit(py, Arc::from(method), CallArgs::Batch(args), conn);
         if sent.is_err() {
             self.0.lock().unwrap().retain(|_, s| !Arc::ptr_eq(s, &session));
         }
@@ -251,7 +257,7 @@ impl Sessions {
         fallback: Py<PyAny>,
     ) -> Option<ActorMethod> {
         let session = self.0.lock().unwrap().get(name).cloned()?;
-        Some(ActorMethod { session, method, conn, fallback })
+        Some(ActorMethod { session, method: Arc::from(method), conn, fallback })
     }
 
     /// `Actor.stop`: ends the session's stream, then waits until the actor stopped.
@@ -272,7 +278,7 @@ pub(crate) use crate::blobs::plain_args;
 #[pyclass(frozen)]
 pub(crate) struct ActorMethod {
     session: Arc<Session>,
-    method: String,
+    method: Arc<str>,
     conn: Py<PyAny>,
     fallback: Py<PyAny>,
 }
@@ -315,6 +321,34 @@ pub(crate) struct ActorReply {
     _hold: Arc<crate::Hold>,
 }
 
+fn reply_to_py(py: Python<'_>, conn: &Py<PyAny>, val: &ReplyVal) -> PyResult<Py<PyAny>> {
+    match val {
+        ReplyVal::Int(v) => (*v).into_py_any(py),
+        ReplyVal::Float(v) => (*v).into_py_any(py),
+        ReplyVal::Bool(v) => (*v).into_py_any(py),
+        ReplyVal::Str(v) => v.as_str().into_py_any(py),
+        ReplyVal::Null => Ok(py.None()),
+        ReplyVal::Err(t, m, tb) => {
+            let err = py.import("fieldgraph.worker")?.call_method1("remote_error", (t, m, tb))?;
+            Err(PyErr::from_value(err))
+        }
+        ReplyVal::Batch(b) => {
+            let rows = conn.bind(py).call_method1("_decode", (PyArrowType(b.clone()),))?;
+            let row = rows.get_item(0)?;
+            if let Ok(tn) = row.get_item("type_name")
+                && !tn.is_none()
+            {
+                let err = py.import("fieldgraph.worker")?.call_method1(
+                    "remote_error",
+                    (tn, row.get_item("message")?, row.get_item("traceback")?),
+                )?;
+                return Err(PyErr::from_value(err));
+            }
+            Ok(row.get_item("value")?.unbind())
+        }
+    }
+}
+
 #[pymethods]
 impl ActorReply {
     #[pyo3(signature = (timeout=None))]
@@ -330,40 +364,18 @@ impl ActorReply {
                 PyTypeError::new_err(format!("timeout is float | None, not {}", tn.as_deref().unwrap_or("?")))
             })?),
         };
-        let val = if let Some(got) = self.slot.val.get() {
-            got.clone().map_err(FieldgraphError::new_err)?
-        } else {
-            let wait = Duration::from_secs_f64(secs.unwrap_or(f64::MAX / 4.0).clamp(0.0, 1e9));
-            let slot = self.slot.clone();
-            match block(py, async move { tokio::time::timeout(wait, slot.wait()).await }) {
-                Err(_) => return Err(PyTimeoutError::new_err("the actor call is still running")),
-                Ok(got) => got.map_err(FieldgraphError::new_err)?,
-            }
-        };
-        match val {
-            ReplyVal::Int(v) => v.into_py_any(py),
-            ReplyVal::Float(v) => v.into_py_any(py),
-            ReplyVal::Bool(v) => v.into_py_any(py),
-            ReplyVal::Str(v) => v.into_py_any(py),
-            ReplyVal::Null => Ok(py.None()),
-            ReplyVal::Err(t, m, tb) => {
-                let err = py.import("fieldgraph.worker")?.call_method1("remote_error", (t, m, tb))?;
-                Err(PyErr::from_value(err))
-            }
-            ReplyVal::Batch(b) => {
-                let rows = self.conn.bind(py).call_method1("_decode", (PyArrowType(b),))?;
-                let row = rows.get_item(0)?;
-                if let Ok(tn) = row.get_item("type_name")
-                    && !tn.is_none()
-                {
-                    let err = py.import("fieldgraph.worker")?.call_method1(
-                        "remote_error",
-                        (tn, row.get_item("message")?, row.get_item("traceback")?),
-                    )?;
-                    return Err(PyErr::from_value(err));
-                }
-                Ok(row.get_item("value")?.unbind())
-            }
+        if let Some(got) = self.slot.val.get() {
+            return match got {
+                Ok(v) => reply_to_py(py, &self.conn, v),
+                Err(e) => Err(FieldgraphError::new_err(e.clone())),
+            };
         }
+        let wait = Duration::from_secs_f64(secs.unwrap_or(f64::MAX / 4.0).clamp(0.0, 1e9));
+        let slot = self.slot.clone();
+        let val = match block(py, async move { tokio::time::timeout(wait, slot.wait()).await }) {
+            Err(_) => return Err(PyTimeoutError::new_err("the actor call is still running")),
+            Ok(got) => got.map_err(FieldgraphError::new_err)?,
+        };
+        reply_to_py(py, &self.conn, &val)
     }
 }

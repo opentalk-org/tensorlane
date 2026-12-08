@@ -58,7 +58,8 @@ pub(crate) async fn build(
             .diffed(&node.store, lease, &spec)
             .await?;
         let worker = lease.env.workers.iter().find(|w| w.ops.iter().any(|l| l.op == spec.op.name));
-        let workers = worker.map_or(1, |w| w.count.max(1) as usize);
+        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 4));
+        let workers = worker.map_or(default_workers, |w| w.count.max(1) as usize);
         let warm = !reuse.short_circuits(lease, &spec);
         let slots = slots(node, lease, &spec.op, workers, warm).await?.fed(feeds(node, lease, &spec.params)?);
         let v = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
