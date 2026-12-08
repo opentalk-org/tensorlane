@@ -273,7 +273,7 @@ impl Runtime {
         Ok((PyBytes::new(py, &data), len))
     }
 
-    #[pyo3(signature = (name, ir, method, args, idle_s=None, blobs=None, workers=None))]
+    #[pyo3(signature = (name, ir, method, args, conn, idle_s=None, blobs=None, workers=None))]
     #[allow(clippy::too_many_arguments)]
     fn actor_call(
         &self,
@@ -282,15 +282,16 @@ impl Runtime {
         ir: Vec<u8>,
         method: String,
         args: PyArrowType<RecordBatch>,
+        conn: Py<PyAny>,
         idle_s: Option<u64>,
         blobs: Option<&Bound<PyDict>>,
         workers: Option<&Bound<PyList>>,
     ) -> PyResult<crate::actor::ActorReply> {
         let workers = workers.into_iter().flatten().map(|w| worker(w.cast()?)).collect::<PyResult<_>>()?;
-        self.actors.call(py, self.client(), (name, ir, idle_s, workers), method, args.0, blobs)
+        self.actors.call(py, self.client(), (name, ir, idle_s, workers), method, args.0, blobs, conn)
     }
 
-    #[pyo3(signature = (name, ir, method, args, idle_s=None, blobs=None, workers=None))]
+    #[pyo3(signature = (name, ir, method, args, conn, idle_s=None, blobs=None, workers=None))]
     #[allow(clippy::too_many_arguments)]
     fn actor_call_plain(
         &self,
@@ -299,23 +300,24 @@ impl Runtime {
         ir: Vec<u8>,
         method: String,
         args: &Bound<pyo3::types::PyTuple>,
+        conn: Py<PyAny>,
         idle_s: Option<u64>,
         blobs: Option<&Bound<PyDict>>,
         workers: Option<&Bound<PyList>>,
     ) -> PyResult<Option<crate::actor::ActorReply>> {
         let Some(batch) = crate::actor::plain_args(args) else { return Ok(None) };
         let workers = workers.into_iter().flatten().map(|w| worker(w.cast()?)).collect::<PyResult<_>>()?;
-        self.actors.call(py, self.client(), (name, ir, idle_s, workers), method, batch, blobs).map(Some)
+        self.actors.call(py, self.client(), (name, ir, idle_s, workers), method, batch, blobs, conn).map(Some)
     }
 
-    fn actor_call_int(
+    fn actor_method(
         &self,
-        py: Python<'_>,
         name: &str,
         method: String,
-        arg: i64,
-    ) -> PyResult<Option<crate::actor::ActorReply>> {
-        self.actors.call_open_int(py, name, method, arg)
+        conn: Py<PyAny>,
+        fallback: Py<PyAny>,
+    ) -> Option<crate::actor::ActorMethod> {
+        self.actors.bind_method(name, method, conn, fallback)
     }
 
     fn actor_stop(&self, py: Python<'_>, name: String) -> PyResult<()> {

@@ -353,7 +353,12 @@ pub(crate) type Id = (Key, Pos, FileId, u32);
 
 /// Builds the sorted `Ids` body, deduping same-position emits and rejecting duplicate `_id`s.
 pub(crate) fn ids((mut rows, batches): (Vec<Id>, Vec<(FileId, RecordBatch)>)) -> Result<RecordBatch> {
-    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    use rayon::prelude::*;
+    if rows.len() >= 4096 {
+        rows.par_sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    } else {
+        rows.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    }
     rows.dedup_by(|b, a| (a.0, &a.1) == (b.0, &b.1));
     if let Some(w) = rows.windows(2).find(|w| w[0].0 == w[1].0) {
         let ((id, first), (_, second)) = (named(&w[0], &batches), named(&w[1], &batches));

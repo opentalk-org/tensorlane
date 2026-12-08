@@ -192,7 +192,9 @@ impl Shared {
         let (g, table) = (lease.generation, lease.table);
         let Ok(tables) = self.catalog.tables().await else { return };
         lease.state.stores = tables.into_iter().filter_map(|t| Some((t.id, t.store?))).collect();
-        lease.state.manifests = crate::scan::manifest_files(&self.store, &lease.lance).await;
+        if !lease.lance.is_empty() {
+            lease.state.manifests = crate::scan::manifest_files(&self.store, &lease.lance).await;
+        }
         populate_root_fences(&mut lease.state);
         let node = self.fleet.lock().unwrap().leases.get(&g).map(|h| h.node);
         if let Some(h) = lease.env.bundle.as_deref()

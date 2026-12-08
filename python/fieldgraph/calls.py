@@ -256,7 +256,7 @@ class Yields:
             if n and (
                 t is not self.kind
                 or cur_bytes >= YIELD_BYTES
-                or ((n <= 4 or not (n & 255)) and time.monotonic() - self.since > HELD_S)
+                or (not (n & 255) and time.monotonic() - self.since > HELD_S)
             ):
                 self.bytes = cur_bytes
                 self.flush()

@@ -3,7 +3,7 @@
 //! link (contracts.md `GetBlob`: the coordinator answers as a node answers its peers).
 
 use arrow_array::{
-    ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, cast::AsArray,
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, cast::AsArray,
 };
 use fg_embed::Client;
 use fg_model::wire::{BlobGet, Mark, Msg, Reply, Rpc};
@@ -12,8 +12,103 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyString, PyTuple};
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, OnceLock};
+
+#[derive(Clone)]
+pub(crate) enum ReplyVal {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Null,
+    Batch(RecordBatch),
+    Err(String, String, String),
+}
+
+pub(crate) type ReplyRes = std::result::Result<ReplyVal, String>;
+
+impl ReplyVal {
+    pub(crate) fn from_row(b: &RecordBatch, i: usize) -> Self {
+        if let (Some(t), Some(m), Some(tb)) = (
+            b.column_by_name("type_name").and_then(|c| c.as_any().downcast_ref::<StringArray>()),
+            b.column_by_name("message").and_then(|c| c.as_any().downcast_ref::<StringArray>()),
+            b.column_by_name("traceback").and_then(|c| c.as_any().downcast_ref::<StringArray>()),
+        ) && t.is_valid(i)
+        {
+            return Self::Err(t.value(i).to_owned(), m.value(i).to_owned(), tb.value(i).to_owned());
+        }
+        if let Ok(idx) = b.schema().index_of("value")
+            && b.schema().field(idx).metadata().is_empty()
+            && (b.num_columns() == 1 || b.column_by_name("type_name").is_some())
+        {
+            let c = b.column(idx);
+            if c.is_null(i) {
+                return Self::Null;
+            }
+            if let Some(a) = c.as_any().downcast_ref::<Int64Array>() {
+                return Self::Int(a.value(i));
+            }
+            if let Some(a) = c.as_any().downcast_ref::<Float64Array>() {
+                return Self::Float(a.value(i));
+            }
+            if let Some(a) = c.as_any().downcast_ref::<BooleanArray>() {
+                return Self::Bool(a.value(i));
+            }
+            if let Some(a) = c.as_any().downcast_ref::<StringArray>() {
+                return Self::Str(a.value(i).to_owned());
+            }
+        }
+        Self::Batch(b.slice(i, 1))
+    }
+
+    pub(crate) fn from_msg(msg: Msg) -> ReplyRes {
+        match msg {
+            Msg::Return(r) if r.body.num_rows() == 1 => Ok(Self::from_row(&r.body, 0)),
+            Msg::Return(r) => Ok(Self::Batch(r.body)),
+            Msg::Error { type_name, message, traceback } => Ok(Self::Err(type_name, message, traceback)),
+            other => Err(format!("actor reply: unexpected {other:?}")),
+        }
+    }
+}
+
+pub(crate) struct ReplySlot {
+    pub(crate) val: OnceLock<ReplyRes>,
+    notify: tokio::sync::Notify,
+}
+impl ReplySlot {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self { val: OnceLock::new(), notify: tokio::sync::Notify::new() })
+    }
+    pub(crate) fn set(&self, v: ReplyRes) {
+        let _ = self.val.set(v);
+        self.notify.notify_waiters();
+    }
+    pub(crate) async fn wait(&self) -> ReplyRes {
+        loop {
+            let n = self.notify.notified();
+            if let Some(v) = self.val.get() {
+                return v.clone();
+            }
+            n.await;
+        }
+    }
+}
+pub(crate) struct SlotTx(pub(crate) Option<Arc<ReplySlot>>);
+impl SlotTx {
+    pub(crate) fn send(mut self, v: ReplyRes) {
+        if let Some(s) = self.0.take() {
+            s.set(v);
+        }
+    }
+}
+impl Drop for SlotTx {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take() {
+            s.set(Err("the actor session ended".into()));
+        }
+    }
+}
 
 /// Builds a 1-row `RecordBatch` for plain positional scalar args, or `None` to fall back to PyArrow.
 pub(crate) fn plain_args(args: &Bound<'_, PyTuple>) -> Option<RecordBatch> {

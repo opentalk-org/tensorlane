@@ -5,21 +5,20 @@
 //! oversized call waits until it is alone). Closing the streams ends the session after the calls
 //! sent: `actor_stop` then waits until the actor's log is committed.
 
+use crate::blobs::{ReplyRes, ReplySlot, ReplyVal, SlotTx};
 use crate::block;
 use crate::errors::{FieldgraphError, Raise};
-use arrow_array::{Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use arrow_pyarrow::PyArrowType;
 use fg_embed::Client as Rpcs;
 use fg_link::Link;
 use fg_model::rpc::ActorRoute;
 use fg_model::wire::{ActorCall, Msg, Reply, Rpc};
 use fg_model::{Error, Result};
-use futures::FutureExt;
-use futures::future::{BoxFuture, Shared};
 use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::PyTimeoutError;
+use pyo3::exceptions::{PyTimeoutError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBool, PyDict, PyTuple};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -28,62 +27,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 const CALLS: usize = 64;
 const BYTES: usize = 64 << 20;
-const QUEUE: usize = 512;
-
-#[derive(Clone)]
-enum ReplyVal {
-    Int(i64),
-    Float(f64),
-    Bool(bool),
-    Str(String),
-    Null,
-    Batch(RecordBatch),
-    Err(String, String, String),
-}
-
-impl ReplyVal {
-    fn from_row(b: &RecordBatch, i: usize) -> Self {
-        if let (Some(t), Some(m), Some(tb)) = (
-            b.column_by_name("type_name").and_then(|c| c.as_any().downcast_ref::<StringArray>()),
-            b.column_by_name("message").and_then(|c| c.as_any().downcast_ref::<StringArray>()),
-            b.column_by_name("traceback").and_then(|c| c.as_any().downcast_ref::<StringArray>()),
-        ) && t.is_valid(i)
-        {
-            return Self::Err(t.value(i).to_owned(), m.value(i).to_owned(), tb.value(i).to_owned());
-        }
-        if let Some(idx) = b.schema().index_of("value").ok()
-            && b.schema().field(idx).metadata().is_empty()
-            && (b.num_columns() == 1 || b.column_by_name("type_name").is_some())
-        {
-            let c = b.column(idx);
-            if c.is_null(i) {
-                return Self::Null;
-            }
-            if let Some(a) = c.as_any().downcast_ref::<Int64Array>() {
-                return Self::Int(a.value(i));
-            }
-            if let Some(a) = c.as_any().downcast_ref::<Float64Array>() {
-                return Self::Float(a.value(i));
-            }
-            if let Some(a) = c.as_any().downcast_ref::<BooleanArray>() {
-                return Self::Bool(a.value(i));
-            }
-            if let Some(a) = c.as_any().downcast_ref::<StringArray>() {
-                return Self::Str(a.value(i).to_owned());
-            }
-        }
-        Self::Batch(b.slice(i, 1))
-    }
-
-    fn from_msg(msg: Msg) -> std::result::Result<Self, String> {
-        match msg {
-            Msg::Return(r) if r.body.num_rows() == 1 => Ok(Self::from_row(&r.body, 0)),
-            Msg::Return(r) => Ok(Self::Batch(r.body)),
-            Msg::Error { type_name, message, traceback } => Ok(Self::Err(type_name, message, traceback)),
-            other => Err(format!("actor reply: unexpected {other:?}")),
-        }
-    }
-}
+const QUEUE: usize = 4096;
 
 pub(crate) enum CallArgs {
     Int1(i64),
@@ -91,12 +35,11 @@ pub(crate) enum CallArgs {
 }
 
 enum Queued {
-    Call(String, CallArgs, oneshot::Sender<ReplyRes>),
+    Call(String, CallArgs, SlotTx),
     Close(oneshot::Sender<()>),
 }
 
-type ReplyRes = std::result::Result<ReplyVal, String>;
-type OwedReply = (Vec<oneshot::Sender<ReplyRes>>, [OwnedSemaphorePermit; 2]);
+type OwedReply = (Vec<SlotTx>, [OwnedSemaphorePermit; 2]);
 
 struct Session {
     _links: Vec<Link>,
@@ -116,26 +59,25 @@ fn int1_schema() -> Arc<arrow_schema::Schema> {
     .clone()
 }
 
-fn fanout_reply(got: std::result::Result<Msg, String>, txs: Vec<oneshot::Sender<ReplyRes>>) {
+fn fanout_reply(got: std::result::Result<Msg, String>, txs: Vec<SlotTx>) {
     if txs.len() == 1 {
-        let tx = txs.into_iter().next().unwrap();
-        drop(tx.send(got.and_then(ReplyVal::from_msg)));
+        txs.into_iter().next().unwrap().send(got.and_then(ReplyVal::from_msg));
         return;
     }
     match got {
         Ok(Msg::Return(r)) if r.body.num_rows() == txs.len() => {
-            txs.into_iter().enumerate().for_each(|(i, tx)| drop(tx.send(Ok(ReplyVal::from_row(&r.body, i)))));
+            txs.into_iter().enumerate().for_each(|(i, tx)| tx.send(Ok(ReplyVal::from_row(&r.body, i))));
         }
         Ok(Msg::Error { type_name, message, traceback }) => {
             txs.into_iter().for_each(|tx| {
-                drop(tx.send(Ok(ReplyVal::Err(type_name.clone(), message.clone(), traceback.clone()))))
+                tx.send(Ok(ReplyVal::Err(type_name.clone(), message.clone(), traceback.clone())))
             });
         }
         Ok(other) => {
             let e = format!("actor reply: unexpected {other:?}");
-            txs.into_iter().for_each(|tx| drop(tx.send(Err(e.clone()))));
+            txs.into_iter().for_each(|tx| tx.send(Err(e.clone())));
         }
-        Err(e) => txs.into_iter().for_each(|tx| drop(tx.send(Err(e.clone())))),
+        Err(e) => txs.into_iter().for_each(|tx| tx.send(Err(e.clone()))),
     }
 }
 
@@ -234,9 +176,9 @@ impl Session {
         Ok(Session { _links: links, send_tx, hold: Arc::new(crate::Hold::new()) })
     }
 
-    fn submit(&self, py: Python<'_>, method: String, args: CallArgs) -> Result<ActorReply> {
-        let (tx, rx) = oneshot::channel();
-        match self.send_tx.try_send(Queued::Call(method, args, tx)) {
+    fn submit(&self, py: Python<'_>, method: String, args: CallArgs, conn: Py<PyAny>) -> Result<ActorReply> {
+        let slot = ReplySlot::new();
+        match self.send_tx.try_send(Queued::Call(method, args, SlotTx(Some(slot.clone())))) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(item)) => {
                 block(py, self.send_tx.send(item))
@@ -246,9 +188,7 @@ impl Session {
                 return Err(Error::Failed("the actor session is closed".into()));
             }
         }
-        let gone = |_| "the actor session ended".to_string();
-        let reply = async move { rx.await.map_err(gone)? };
-        Ok(ActorReply { reply: reply.boxed().shared(), _hold: self.hold.clone() })
+        Ok(ActorReply { slot, conn, _hold: self.hold.clone() })
     }
 
     async fn close(&self) {
@@ -274,6 +214,7 @@ impl Sessions {
         method: String,
         args: RecordBatch,
         blobs: Option<&Bound<PyDict>>,
+        conn: Py<PyAny>,
     ) -> PyResult<ActorReply> {
         let open = self.0.lock().unwrap().get(name).cloned();
         let session = match open {
@@ -295,27 +236,22 @@ impl Sessions {
                 session
             }
         };
-        let sent = session.submit(py, method, CallArgs::Batch(args));
+        let sent = session.submit(py, method, CallArgs::Batch(args), conn);
         if sent.is_err() {
             self.0.lock().unwrap().retain(|_, s| !Arc::ptr_eq(s, &session));
         }
         sent.py()
     }
 
-    pub(crate) fn call_open_int(
+    pub(crate) fn bind_method(
         &self,
-        py: Python<'_>,
         name: &str,
         method: String,
-        arg: i64,
-    ) -> PyResult<Option<ActorReply>> {
-        let Some(session) = self.0.lock().unwrap().get(name).cloned() else { return Ok(None) };
-        let sent = session.submit(py, method, CallArgs::Int1(arg));
-        if sent.is_err() {
-            self.0.lock().unwrap().retain(|_, s| !Arc::ptr_eq(s, &session));
-            return Ok(None);
-        }
-        sent.py().map(Some)
+        conn: Py<PyAny>,
+        fallback: Py<PyAny>,
+    ) -> Option<ActorMethod> {
+        let session = self.0.lock().unwrap().get(name).cloned()?;
+        Some(ActorMethod { session, method, conn, fallback })
     }
 
     /// `Actor.stop`: ends the session's stream, then waits until the actor stopped.
@@ -333,61 +269,101 @@ impl Sessions {
 
 pub(crate) use crate::blobs::plain_args;
 
-/// The reply of one actor call (`Future`); several threads may wait for it.
 #[pyclass(frozen)]
+pub(crate) struct ActorMethod {
+    session: Arc<Session>,
+    method: String,
+    conn: Py<PyAny>,
+    fallback: Py<PyAny>,
+}
+
+#[pymethods]
+impl ActorMethod {
+    #[pyo3(signature = (*args, **kwargs))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        if kwargs.is_none_or(|k| k.is_empty()) && args.len() == 1 {
+            let v = args.get_item(0)?;
+            if !v.is_instance_of::<PyBool>()
+                && let Ok(n) = v.extract::<i64>()
+                && let Ok(r) =
+                    self.session.submit(py, self.method.clone(), CallArgs::Int1(n), self.conn.clone_ref(py))
+            {
+                return r.into_py_any(py);
+            }
+        }
+        if kwargs.is_none_or(|k| k.is_empty())
+            && let Some(b) = plain_args(args)
+            && let Ok(r) =
+                self.session.submit(py, self.method.clone(), CallArgs::Batch(b), self.conn.clone_ref(py))
+        {
+            return r.into_py_any(py);
+        }
+        self.fallback.call(py, args, kwargs)
+    }
+}
+
+/// The reply of one actor call (`Future`); several threads may wait for it.
+#[pyclass(name = "Future", frozen)]
 pub(crate) struct ActorReply {
-    reply: Shared<BoxFuture<'static, std::result::Result<ReplyVal, String>>>,
+    slot: Arc<ReplySlot>,
+    conn: Py<PyAny>,
     _hold: Arc<crate::Hold>,
 }
 
 #[pymethods]
 impl ActorReply {
-    /// Returns `(True, scalar)` for plain scalar replies, or `(False, RecordBatch)` otherwise.
     #[pyo3(signature = (timeout=None))]
-    fn result_fast(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<(bool, Py<PyAny>)> {
-        let val = if let Some(got) = self.reply.peek() {
+    fn result(&self, py: Python<'_>, timeout: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        let secs = match timeout {
+            None => None,
+            Some(t) if t.is_none() => None,
+            Some(t) if t.is_instance_of::<PyBool>() => {
+                return Err(PyTypeError::new_err("timeout is float | None, not bool"));
+            }
+            Some(t) => Some(t.extract::<f64>().map_err(|_| {
+                let tn = t.get_type().name().ok().and_then(|s| s.to_str().ok().map(str::to_owned));
+                PyTypeError::new_err(format!("timeout is float | None, not {}", tn.as_deref().unwrap_or("?")))
+            })?),
+        };
+        let val = if let Some(got) = self.slot.val.get() {
             got.clone().map_err(FieldgraphError::new_err)?
         } else {
-            let wait = Duration::from_secs_f64(timeout.unwrap_or(f64::MAX / 4.0).clamp(0.0, 1e9));
-            let reply = self.reply.clone();
-            match block(py, async move { tokio::time::timeout(wait, reply).await }) {
+            let wait = Duration::from_secs_f64(secs.unwrap_or(f64::MAX / 4.0).clamp(0.0, 1e9));
+            let slot = self.slot.clone();
+            match block(py, async move { tokio::time::timeout(wait, slot.wait()).await }) {
                 Err(_) => return Err(PyTimeoutError::new_err("the actor call is still running")),
                 Ok(got) => got.map_err(FieldgraphError::new_err)?,
             }
         };
-        let obj = match val {
-            ReplyVal::Int(v) => return Ok((true, v.into_py_any(py)?)),
-            ReplyVal::Float(v) => return Ok((true, v.into_py_any(py)?)),
-            ReplyVal::Bool(v) => return Ok((true, v.into_py_any(py)?)),
-            ReplyVal::Str(v) => return Ok((true, v.into_py_any(py)?)),
-            ReplyVal::Null => return Ok((true, py.None())),
-            ReplyVal::Batch(b) => PyArrowType(b).into_py_any(py)?,
+        match val {
+            ReplyVal::Int(v) => v.into_py_any(py),
+            ReplyVal::Float(v) => v.into_py_any(py),
+            ReplyVal::Bool(v) => v.into_py_any(py),
+            ReplyVal::Str(v) => v.into_py_any(py),
+            ReplyVal::Null => Ok(py.None()),
             ReplyVal::Err(t, m, tb) => {
-                let text = |s: String| Arc::new(StringArray::from(vec![s])) as ArrayRef;
-                let b = RecordBatch::try_from_iter([
-                    ("type_name", text(t)),
-                    ("message", text(m)),
-                    ("traceback", text(tb)),
-                ])
-                .map_err(|e| FieldgraphError::new_err(e.to_string()))?;
-                PyArrowType(b).into_py_any(py)?
+                let err = py.import("fieldgraph.worker")?.call_method1("remote_error", (t, m, tb))?;
+                Err(PyErr::from_value(err))
             }
-        };
-        Ok((false, obj))
-    }
-
-    /// The reply as one row: `value`, or the raised `type_name`, `message` and `traceback`.
-    #[pyo3(signature = (timeout=None))]
-    fn result(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<PyArrowType<RecordBatch>> {
-        let (fast, obj) = self.result_fast(py, timeout)?;
-        if !fast {
-            return obj.extract(py);
+            ReplyVal::Batch(b) => {
+                let rows = self.conn.bind(py).call_method1("_decode", (PyArrowType(b),))?;
+                let row = rows.get_item(0)?;
+                if let Ok(tn) = row.get_item("type_name")
+                    && !tn.is_none()
+                {
+                    let err = py.import("fieldgraph.worker")?.call_method1(
+                        "remote_error",
+                        (tn, row.get_item("message")?, row.get_item("traceback")?),
+                    )?;
+                    return Err(PyErr::from_value(err));
+                }
+                Ok(row.get_item("value")?.unbind())
+            }
         }
-        let b = RecordBatch::try_from_iter([(
-            "value",
-            Arc::new(StringArray::from(vec![obj.to_string()])) as ArrayRef,
-        )])
-        .map_err(|e| FieldgraphError::new_err(e.to_string()))?;
-        Ok(PyArrowType(b))
     }
 }

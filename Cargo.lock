@@ -2222,6 +2222,7 @@ dependencies = [
  "lance-io",
  "object_store 0.14.2",
  "parquet",
+ "rayon",
  "reqwest 0.13.5",
  "roaring",
  "rustls",

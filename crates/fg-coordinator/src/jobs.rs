@@ -206,9 +206,6 @@ impl Shared {
             self.settle_job(job, JobState::Succeeded, None, Ok(()));
             return Ok(job);
         }
-        if !edits.is_empty() {
-            crate::blocks::defer(self, edits).await?;
-        }
         let open = grants.iter().map(Vec::len).sum();
         let again =
             (!edited.is_empty() || !later.is_empty()).then(|| (Arc::new(submit.clone()), edited, later));
@@ -220,7 +217,12 @@ impl Shared {
                 .map(|g| g.into_iter().map(|(l, ids)| (intake.lease(l.generation, job, ids), l).1).collect())
                 .collect()
         };
-        self.grant_groups(groups).await;
+        if edits.is_empty() {
+            self.grant_groups(groups).await;
+        } else {
+            let (res, ()) = futures::join!(crate::blocks::defer(self, edits), self.grant_groups(groups));
+            res?;
+        }
         Ok(job)
     }
 

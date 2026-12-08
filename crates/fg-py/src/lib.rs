@@ -248,6 +248,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Batches>()?;
     m.add_class::<Lines>()?;
     m.add_class::<actor::ActorReply>()?;
+    m.add_class::<actor::ActorMethod>()?;
     m.add_class::<WorkerLink>()?;
     m.add_class::<CallStream>()?;
     m.add_function(wrap_pyfunction!(rows::call_rows, m)?)?;

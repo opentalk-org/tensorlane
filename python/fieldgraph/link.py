@@ -148,10 +148,20 @@ class Stream:
         inbox, param = self.inbox, self.param
         inbox.consumed[param], kept = 0, inbox.kept
         if kept is not None and param in kept:
-            for r in kept[param]:
-                inbox.consumed[param] += 1
-                yield dict(r) if type(r) is dict else r
-            inbox.consumed[param] += 1
+            items = kept[param]
+            consumed = inbox.consumed
+            c = 0
+            if items and type(items[0]) is dict:
+                for r in items:
+                    c += 1
+                    consumed[param] = c
+                    yield r.copy()
+            else:
+                for r in items:
+                    c += 1
+                    consumed[param] = c
+                    yield r
+            consumed[param] = c + 1
             return
         n = inbox.passes[param] = inbox.passes.get(param, -1) + 1
         inbox.send({"Pass": {"param": param}})

@@ -57,7 +57,12 @@ pub struct LsmRun {
 }
 impl LsmRun {
     pub fn build(level: u8, mut entries: Vec<(Key, IndexValue)>) -> Self {
-        entries.sort_by_key(|a| a.0);
+        use rayon::prelude::*;
+        if entries.len() >= 4096 {
+            entries.par_sort_unstable_by_key(|a| a.0);
+        } else {
+            entries.sort_unstable_by_key(|a| a.0);
+        }
         entries.dedup_by(|a, b| a.0 == b.0);
         let (min_key, max_key) =
             entries.first().zip(entries.last()).map_or((Key::default(), Key::default()), |(a, b)| (a.0, b.0));
@@ -142,10 +147,8 @@ fn take_key(buf: &mut &[u8]) -> Result<Key> {
     Ok(Key(take(buf, 16)?.try_into().unwrap()))
 }
 pub fn encode_lsm_run(run: &LsmRun) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(64 + run.entries.len() * 24);
-    out.extend_from_slice(LSM_MAGIC);
-    let mut fences = Vec::with_capacity(run.entries.len().div_ceil(BLOCK_FENCE_STRIDE));
-    for chunk in run.entries.chunks(BLOCK_FENCE_STRIDE) {
+    use rayon::prelude::*;
+    let encode_chunk = |chunk: &[(Key, IndexValue)]| -> Result<(Key, Vec<u8>)> {
         let mut plain = Vec::with_capacity(4 + chunk.len() * 32);
         plain.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
         for (k, v) in chunk {
@@ -154,14 +157,25 @@ pub fn encode_lsm_run(run: &LsmRun) -> Result<Vec<u8>> {
                 IndexValue::Inline(b) => put_tagged(&mut plain, 0, b),
                 IndexValue::EdgeRef { edge_file, row, count } => {
                     put_tagged(&mut plain, 1, edge_file.as_bytes());
-                    plain.extend_from_slice(&[row.to_le_bytes(), count.to_le_bytes()].concat());
+                    plain.extend_from_slice(&row.to_le_bytes());
+                    plain.extend_from_slice(&count.to_le_bytes());
                 }
             }
         }
-        let blk = zstd_pack(&plain)?;
+        Ok((chunk[0].0, zstd_pack(&plain)?))
+    };
+    let blocks: Vec<(Key, Vec<u8>)> = if run.entries.len() >= 4096 {
+        run.entries.par_chunks(BLOCK_FENCE_STRIDE).map(encode_chunk).collect::<Result<_>>()?
+    } else {
+        run.entries.chunks(BLOCK_FENCE_STRIDE).map(encode_chunk).collect::<Result<_>>()?
+    };
+    let mut out = Vec::with_capacity(64 + blocks.iter().map(|(_, b)| b.len()).sum::<usize>());
+    out.extend_from_slice(LSM_MAGIC);
+    let mut fences = Vec::with_capacity(blocks.len());
+    for (k0, blk) in blocks {
         let (off, len) = (out.len() as u32, blk.len() as u32);
         out.extend_from_slice(&blk);
-        fences.push((chunk[0].0, off, len));
+        fences.push((k0, off, len));
     }
     let (mut f, n) = (vec![run.level], run.entries.len() as u64);
     f.extend_from_slice(&[run.min_key.0.as_slice(), &run.max_key.0, &n.to_le_bytes()].concat());
