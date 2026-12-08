@@ -227,7 +227,7 @@ impl Chain {
         add("__fg_h", stamps_arr);
         if let Some((table, pass)) = at {
             let Some(DataType::Struct(f)) = row_column("_cursor") else { unreachable!("a struct column") };
-            let mut tables = StringBuilder::new();
+            let mut tables = StringBuilder::with_capacity(n, n * table.len());
             (0..n).for_each(|_| tables.append_value(table));
             let offset = self.offsets.get(&0).copied().unwrap_or(0);
             let cols: Vec<ArrayRef> = vec![

@@ -336,10 +336,7 @@ impl Fill {
         self.held.insert(parent.1);
         self.owners.push((parent.0, parent.1, parent.2, first, rows.num_rows() as u32));
         self.size = (self.size.0 + rows.num_rows(), self.size.1 + stamp::bytes(&rows));
-        self.rows.push(rows);
-        if self.rows.len() >= 256 {
-            self.rows = vec![concat_batches(&self.rows[0].schema(), &self.rows)?];
-        }
+        crate::records::hold(&mut self.rows, rows);
         Ok(self.size.0 >= stamp::CHUNK_ROWS || self.size.1 >= stamp::CHUNK_BYTES)
     }
 
@@ -361,7 +358,7 @@ impl Fill {
             self.owners.iter().for_each(|o| (offs.push(off), off += o.4).1);
             let mut order: Vec<usize> = (0..self.owners.len()).collect();
             let k = |i: usize| (&self.owners[i].0, self.owners[i].3);
-            order.sort_by(|&a, &b| k(a).cmp(&k(b)));
+            order.sort_unstable_by(|&a, &b| k(a).cmp(&k(b)));
             let idx: Vec<u32> = order.iter().flat_map(|&i| offs[i]..offs[i] + self.owners[i].4).collect();
             rows = take_record_batch(&rows, &arrow_array::UInt32Array::from(idx))?;
             self.owners = order.into_iter().map(|i| self.owners[i].clone()).collect();
