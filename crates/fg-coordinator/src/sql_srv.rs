@@ -107,6 +107,10 @@ pub(crate) async fn context_with(
             && let Ok(v) = serde_json::from_str::<classify::StoredView>(def)
         {
             views.push((t.name.clone(), v.sql, v.params));
+        } else if t.kind != TableKind::View {
+            let p = crate::sql_tbl::empty_provider()?;
+            let _ = ctx.register_table(table_ref(&t.name), p);
+            names.push(t.name.clone());
         }
     }
     if let Some(pub_sc) = ctx.catalog("datafusion").and_then(|c| c.schema("public")) {

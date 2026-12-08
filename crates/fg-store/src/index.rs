@@ -1,5 +1,6 @@
 //! Value-Edge LSM indexes (`FGLM`): 2-level range-GET footers, L1+ `<= 32 B` inlining, and byte sharding.
 use crate::commit::StoreCatalog;
+pub use crate::compact::probe_lsm_slice;
 use crate::objstore::{Store, store_error};
 use crate::store::{decode_batches, zstd_pack, zstd_unpack};
 use arrow_array::{BinaryArray, RecordBatch};
@@ -77,7 +78,7 @@ fn bloom_build(entries: &[(Key, IndexValue)]) -> Vec<u8> {
     if entries.is_empty() {
         return Vec::new();
     }
-    let bytes = (entries.len() * 10).div_ceil(8).clamp(8, 32 * 1024);
+    let bytes = (entries.len() * 12).div_ceil(8).clamp(8, 32 * 1024);
     let (mut bits, nbits) = (vec![0u8; bytes], (bytes * 8) as u64);
     for (k, _) in entries {
         for h in bloom_hashes(*k, nbits) {
@@ -90,12 +91,12 @@ fn bloom_check(bits: &[u8], key: Key) -> bool {
     let h = bloom_hashes(key, (bits.len() * 8) as u64);
     bits.is_empty() || h.into_iter().all(|h| (bits[(h / 8) as usize] >> (h % 8)) & 1 == 1)
 }
-fn bloom_hashes(key: Key, nbits: u64) -> [u64; 3] {
+fn bloom_hashes(key: Key, nbits: u64) -> [u64; 7] {
     let (h1, h2) = (
         u64::from_le_bytes(key.0[0..8].try_into().unwrap()),
-        u64::from_le_bytes(key.0[8..16].try_into().unwrap()),
+        u64::from_le_bytes(key.0[8..16].try_into().unwrap()) | 1,
     );
-    [h1 % nbits, h2 % nbits, h1.wrapping_add(h2.wrapping_mul(31)) % nbits]
+    std::array::from_fn(|i| h1.wrapping_add(h2.wrapping_mul(i as u64)) % nbits)
 }
 fn entry_bytes(v: &IndexValue) -> usize {
     match v {
@@ -154,7 +155,7 @@ pub fn encode_lsm_run(run: &LsmRun) -> Result<Vec<u8>> {
     out.extend_from_slice(&[f.as_slice(), &(f.len() as u32).to_le_bytes(), LSM_MAGIC].concat());
     Ok(out)
 }
-fn parse_lsm_footer(mut f: &[u8]) -> Result<LsmFooter> {
+pub(crate) fn parse_lsm_footer(mut f: &[u8]) -> Result<LsmFooter> {
     let (level, min_key, max_key) = (take(&mut f, 1)?[0], take_key(&mut f)?, take_key(&mut f)?);
     let (entry_count, blen) = (u64::from_le_bytes(take(&mut f, 8)?.try_into().unwrap()), take_u32(&mut f)?);
     let bloom_bits = take(&mut f, blen as usize)?.to_vec();
@@ -172,7 +173,7 @@ pub fn decode_lsm_footer(raw: &[u8]) -> Result<LsmFooter> {
     let fstart = raw.len().checked_sub(8 + flen).ok_or_else(|| Error::Corrupt("bad FGLM footer".into()))?;
     parse_lsm_footer(&raw[fstart..raw.len() - 8])
 }
-fn decode_lsm_block(raw_blk: &[u8]) -> Result<Vec<(Key, IndexValue)>> {
+pub(crate) fn decode_lsm_block(raw_blk: &[u8]) -> Result<Vec<(Key, IndexValue)>> {
     let plain = zstd_unpack(raw_blk)?;
     let mut p = plain.as_slice();
     let mut entries = Vec::with_capacity(take_u32(&mut p)? as usize);

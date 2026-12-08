@@ -59,11 +59,15 @@ pub(crate) async fn table_schema_with(
             fields.push(f);
         }
     }
-    for (col, op_key) in pending_cols {
+    for (col, op_key) in pending_cols
+        .iter()
+        .map(|(c, k)| (c.as_str(), *k))
+        .chain(recipes.iter().rev().map(|r| (r.column_name.as_str(), r.op_key)))
+    {
         if fields.iter().any(|f| f.name() == col) {
             continue;
         }
-        let field = match catalog.op(*op_key).await.ok().flatten().and_then(|o| o.returns) {
+        let field = match catalog.op(op_key).await.ok().flatten().and_then(|o| o.returns) {
             Some(ret) => fg_store::schema::field_of(col, Some(ret.as_str()))
                 .unwrap_or_else(|_| Field::new(col, DataType::Null, true)),
             None => Field::new(col, DataType::Null, true),
@@ -314,6 +318,13 @@ pub(crate) fn table_provider_with_schema(
         schema: schema.clone(),
     });
     Ok(Arc::new(StreamingTable::try_new(schema, vec![st]).map_err(|e| Error::Failed(e.to_string()))?))
+}
+
+pub(crate) fn empty_provider() -> Result<Arc<dyn TableProvider>> {
+    let sc = Arc::new(Schema::new(vec![Field::new("_id", DataType::Utf8, false)]));
+    let st: Arc<dyn PartitionStream> =
+        Arc::new(BatchStream(sc.clone(), vec![RecordBatch::new_empty(sc.clone())]));
+    Ok(Arc::new(StreamingTable::try_new(sc, vec![st]).map_err(|e| Error::Failed(e.to_string()))?))
 }
 
 pub(crate) async fn table_provider(

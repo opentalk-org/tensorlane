@@ -237,6 +237,19 @@ pub async fn upsert(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()>
     let keyed = keyed(rows)?;
     let row_ids = ids(&keyed)?;
     let old = read(cx, t, &row_ids).await?;
+    let all_cols = old.num_rows() == 0
+        || old
+            .schema()
+            .fields()
+            .iter()
+            .filter(|f| user(f.name()))
+            .all(|f| keyed.schema().index_of(f.name()).is_ok());
+    if all_cols {
+        let typed = crate::literal::typed(cx, (t, table), &keyed).await?;
+        let block = cx.blocks.block(t).await?;
+        let new = positioned(&typed, block, 0)?;
+        return commit(cx, written(cx, t, &old, (new, block)).await?).await;
+    }
     let existing: std::collections::BTreeSet<&str> = ids(&old)?.into_iter().collect();
     let (mut to_update, mut to_append) = (vec![], vec![]);
     for (i, id) in row_ids.iter().enumerate() {

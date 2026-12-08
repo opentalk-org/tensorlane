@@ -11,7 +11,7 @@ use fg_model::part::MapKind;
 use fg_model::record::{File, TableKind};
 use fg_model::wire::TailRun;
 use fg_model::{Error, Result};
-use fg_store::index::{LsmRun, decode_lsm_run, encode_lsm_run};
+use fg_store::index::{LsmRun, encode_lsm_run, probe_lsm_slice};
 use fg_store::lance_write::{encode_lance, write_lance};
 use fg_store::objstore::Store;
 use fg_store::store;
@@ -153,34 +153,17 @@ pub(crate) async fn keymap_lookup<P: Payload>(
     runs: &[Run],
     keys: &[Key],
 ) -> Result<Vec<Option<P>>> {
-    type RunCache = std::collections::HashMap<(String, String, u64, u64), Arc<LsmRun>>;
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<RunCache>> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let root = store.url().as_str().to_owned();
     let mut out = vec![None; keys.len()];
     for run in runs.iter().rev() {
-        if run.tail.is_empty() || out.iter().all(Option::is_some) {
+        let need: Vec<Key> =
+            keys.iter().enumerate().filter(|(i, _)| out[*i].is_none()).map(|(_, &k)| k).collect();
+        if run.tail.is_empty() || need.is_empty() {
             continue;
         }
-        let ck = (root.clone(), run.path.to_string(), run.tail.start, run.tail.end);
-        let lsm = { cache.lock().unwrap().get(&ck).cloned() };
-        let lsm = match lsm {
-            Some(hit) => hit,
-            None => {
-                let Ok(raw) = store.get(&run.path, run.tail.clone()).await else { continue };
-                let Ok(dec) = decode_lsm_run(&raw) else { continue };
-                let arc = Arc::new(dec);
-                let mut g = cache.lock().unwrap();
-                if g.len() >= 4096 {
-                    g.clear();
-                }
-                g.insert(ck, arc.clone());
-                arc
-            }
-        };
+        let Ok(hits) = probe_lsm_slice(store, &run.path, run.tail.clone(), &need).await else { continue };
         for (i, k) in keys.iter().enumerate() {
             if out[i].is_none()
-                && let Some(IndexValue::Inline(b)) = lsm.lookup(*k)
+                && let Some(IndexValue::Inline(b)) = hits.get(k)
                 && b.len() == P::WIDTH
             {
                 out[i] = Some(P::get(b));

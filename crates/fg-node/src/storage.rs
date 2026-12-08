@@ -12,7 +12,7 @@ use fg_model::part::MapKind;
 use fg_model::record::{File, Recipe};
 use fg_model::wire::TailRun;
 use fg_model::{Error, Result};
-use fg_store::index::{LsmRun, decode_lsm_run, encode_lsm_run};
+use fg_store::index::{LsmRun, encode_lsm_run, probe_lsm_slice};
 use fg_store::objstore::Store;
 use fg_store::{lance_write::write_lance, store};
 use lance::deps::datafusion::arrow::compute::{cast, concat, concat_batches};
@@ -156,14 +156,15 @@ pub(crate) async fn keymap_lookup<P: Payload>(
 ) -> Result<Vec<Option<P>>> {
     let mut out = vec![None; keys.len()];
     for run in runs.iter().rev() {
-        if run.tail.is_empty() || out.iter().all(Option::is_some) {
+        let need: Vec<Key> =
+            keys.iter().enumerate().filter(|(i, _)| out[*i].is_none()).map(|(_, &k)| k).collect();
+        if run.tail.is_empty() || need.is_empty() {
             continue;
         }
-        let raw = store.get(&run.path, run.tail.clone()).await?;
-        let lsm = decode_lsm_run(&raw)?;
+        let hits = probe_lsm_slice(store, &run.path, run.tail.clone(), &need).await?;
         for (i, k) in keys.iter().enumerate() {
             if out[i].is_none()
-                && let Some(IndexValue::Inline(b)) = lsm.lookup(*k)
+                && let Some(IndexValue::Inline(b)) = hits.get(k)
                 && b.len() == P::WIDTH
             {
                 out[i] = Some(P::get(b));

@@ -259,7 +259,7 @@ pub enum Guard {
 }
 
 const CREDENTIALS: [&str; 6] = ["AWS_", "AZURE_", "GOOGLE_", "FG_STORE", "FG_TOKEN", "FG_SEAL_KEY"];
-const BASE: &str = "PATH HOME USER LOGNAME SHELL LANG LC_ TERM TMPDIR TZ XDG_ UV_ PYTHON VIRTUAL_ENV CUDA_ LD_LIBRARY_PATH FG_";
+const BASE: &str = "PATH HOME USER LOGNAME SHELL LANG LC_ TERM TMPDIR TZ XDG_ UV_ PYTHON VIRTUAL_ENV CUDA_ LD_LIBRARY_PATH NIX_LD NIX_LD_ FG_";
 
 impl Guard {
     pub fn node(policy: Option<&str>) -> Result<Guard> {
