@@ -2,14 +2,43 @@
 //! marked `rpc::BLOBS`, and ranged reads of a stored blob over one `blob/<n>` stream of the client's
 //! link (contracts.md `GetBlob`: the coordinator answers as a node answers its peers).
 
-use arrow_array::cast::AsArray;
+use arrow_array::{
+    ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, cast::AsArray,
+};
 use fg_embed::Client;
 use fg_model::wire::{BlobGet, Mark, Msg, Reply, Rpc};
 use fg_model::{Error, Result};
 use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyFloat, PyInt, PyString, PyTuple};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+
+/// Builds a 1-row `RecordBatch` for plain positional scalar args, or `None` to fall back to PyArrow.
+pub(crate) fn plain_args(args: &Bound<'_, PyTuple>) -> Option<RecordBatch> {
+    if args.is_empty() {
+        return None;
+    }
+    let mut cols: Vec<(String, ArrayRef)> = Vec::with_capacity(args.len());
+    for (i, v) in args.iter().enumerate() {
+        let arr: ArrayRef = if v.is_none() {
+            Arc::new(arrow_array::NullArray::new(1))
+        } else if v.is_instance_of::<PyBool>() {
+            Arc::new(BooleanArray::from(vec![v.extract::<bool>().ok()?]))
+        } else if v.is_instance_of::<PyInt>() {
+            Arc::new(Int64Array::from(vec![v.extract::<i64>().ok()?]))
+        } else if v.is_instance_of::<PyFloat>() {
+            Arc::new(Float64Array::from(vec![v.extract::<f64>().ok()?]))
+        } else if v.is_instance_of::<PyString>() {
+            Arc::new(StringArray::from(vec![v.extract::<String>().ok()?]))
+        } else {
+            return None;
+        };
+        cols.push((format!("_{i}"), arr));
+    }
+    RecordBatch::try_from_iter(cols).ok()
+}
 
 /// `{hash: path}` as `(hash, path)` pairs to stream into an RPC.
 pub(crate) fn blob_paths(blobs: Option<&Bound<pyo3::types::PyDict>>) -> PyResult<Vec<(String, PathBuf)>> {

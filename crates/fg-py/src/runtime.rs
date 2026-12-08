@@ -308,6 +308,16 @@ impl Runtime {
         self.actors.call(py, self.client(), (name, ir, idle_s, workers), method, batch, blobs).map(Some)
     }
 
+    fn actor_call_int(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        method: String,
+        arg: i64,
+    ) -> PyResult<Option<crate::actor::ActorReply>> {
+        self.actors.call_open_int(py, name, method, arg)
+    }
+
     fn actor_stop(&self, py: Python<'_>, name: String) -> PyResult<()> {
         self.actors.stop(py, self.client(), name)
     }

@@ -36,6 +36,10 @@ class Actor:
             raise AttributeError(method)
 
         def call(*args: Any, **kwargs: Any) -> Future:
+            if self._open and not kwargs and len(args) == 1 and type(args[0]) is int:
+                reply = self._conn._rt.actor_call_int(self._name, method, args[0])
+                if reply is not None:
+                    return Future(self._conn, reply)
             if not kwargs and args and all(type(v) in _PLAIN for v in args):
                 with self._lock:
                     self._open = True
