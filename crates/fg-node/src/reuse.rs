@@ -138,7 +138,7 @@ impl Reuse {
         let live = live_fragments(&lease.state.files, spec.over);
         let olds: BTreeSet<u64> = self.covered.values().map(|c| c.0).filter(|v| *v < now).collect();
         for old in olds {
-            let diff = fg_store::tables::version_diff(store, spec.over, old, now).await?;
+            let diff = crate::storage::version_diff(store, spec.over, old, now).await?;
             let then = |f: FileId| self.covered.get(&f).is_some_and(|c| c.0 == old);
             let gone = diff.deleted.into_iter().filter(|d| then(d.0.file()));
             self.voids.extend(gone.map(|d| PosRange::children(under(spec.rank, d.1))));
@@ -265,7 +265,7 @@ impl Reuse {
     async fn open_stale(&mut self, sink: &Sink, (t, v): (TableId, u64), start: Option<&Pos>) -> Result<()> {
         if self.stale.is_none() {
             let cols = &[ADDR, "_pos", "__fg_h"];
-            let rows = fg_store::tables::scan_after(&sink.store, t, v, start, cols).await?;
+            let rows = crate::storage::scan_after(&sink.store, t, v, start, cols).await?;
             self.stale = Some(Stale { rows, held: VecDeque::new() });
         }
         Ok(())

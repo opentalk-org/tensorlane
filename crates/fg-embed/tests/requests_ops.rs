@@ -7,11 +7,12 @@
 //! row and its cell to the 8th. Each row is exactly its target.
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use fg_coordinator::Catalog;
 use fg_embed::{Config, Embed};
 use fg_link::{Fault, Link};
 use fg_logic::ir::{BatchSpec, GraphSpec, OpSpec};
 use fg_model::{ids::Key, record::JobState, wire::Mark, wire::Msg, wire::Reply, wire::Rpc};
-use fg_store::{catalog::Catalog, lease, objstore::Store, snapshot};
+use fg_store::{commit::StoreCatalog, lease, objstore::Store};
 use fg_testkit::{Counts, TempStore, eventually, transactions};
 use std::{sync::Arc, time::Duration};
 
@@ -79,19 +80,19 @@ async fn ops_requests_match_requests_md() {
         let (before, after) = match row {
             "restore" => {
                 let cat = Catalog::open(db.to_str().unwrap()).await.unwrap();
-                let seq = cat.reserve("snapshots", 1).await.unwrap().start;
-                snapshot::snapshot(&cat, &store(), seq).await.unwrap();
+                cat.ve().snapshot_sqlite(&store()).await.unwrap();
                 run().await; // the round after the snapshot: `t`'s cell run and a `fg.calls` fragment
                 drop(p);
                 s.faults.take_requests();
                 let (fresh, store) = (TempStore::default(), store());
                 let to = fresh.dir.path().join("catalog.sqlite");
-                let empty = Catalog::open(to.to_str().unwrap()).await.unwrap();
                 let holder = lease::Holder { id: "fresh".into(), addr: String::new(), clock: lease::wall() };
-                let (held, newest) =
-                    futures::join!(lease::acquire(&store, holder, false), snapshot::newest(&store));
-                let (_held, newest) = (held.unwrap(), newest.unwrap());
-                let restored = snapshot::recover(empty, &store, newest).await.unwrap();
+                let (held, ok) = futures::join!(
+                    lease::acquire(&store, holder, false),
+                    StoreCatalog::restore_sqlite(&store, &to)
+                );
+                let (_held, _) = (held.unwrap(), ok.unwrap());
+                let restored = Catalog::open(to.to_str().unwrap()).await.unwrap();
                 assert!(restored.table_id("t").await.unwrap().is_some(), "the snapshot's table is back");
                 ((Counts::default(), [0; 5], vec![]), state(&s, &to, None))
             }

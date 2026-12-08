@@ -1,11 +1,11 @@
 //! Persisted monotonic counters (jobs, gens, position blocks, rounds, file/table ids) and deferred catalog edits.
 
+use crate::catalog::{Catalog, RoundRecord as Record};
+use crate::catalog_put::{CatalogEdit, PROJECT};
+use crate::tables::{CALLS, ERRORS, LOGS};
 use fg_model::Result;
 use fg_model::ids::{FileId, GenId, JobId, TableId};
 use fg_model::record::{Table, TableKind};
-use fg_store::catalog::{Catalog, RoundRecord as Record};
-use fg_store::reconcile::{CatalogEdit, PROJECT};
-use fg_store::system::{CALLS, ERRORS, LOGS};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -32,7 +32,7 @@ impl Counter {
         match self {
             Counter::Job => "jobs".into(),
             Counter::Gen => "gens".into(),
-            Counter::Block(t) => fg_store::tables::block_counter(t),
+            Counter::Block(t) => crate::tables::block_counter(t),
             Counter::Round => "rounds".into(),
             Counter::Files => "files".into(),
             Counter::Table => "tables".into(),
@@ -333,7 +333,7 @@ async fn flush_with(s: &crate::Shared, edits: Edits) -> Result<()> {
     }
     let round = s.blocks.round().await?;
     let all = [&q.edits[..], &edits[..]].concat();
-    fg_store::snapshot::log(&s.store, round, &all).await?;
+    crate::gc::snapshot::log(&s.store, round, &all).await?;
     s.catalog.commit(&Record { edits, logged: Some(round), ..Default::default() }).await?;
     q.edits.clear();
     q.since = None;

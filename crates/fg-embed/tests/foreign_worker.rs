@@ -1,10 +1,11 @@
 //! A worker in another language: this test binary, re-executed under the `rust-test` tag.
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_array::{cast::AsArray, types::Int64Type};
+use fg_coordinator::Catalog;
 use fg_embed::{Config, Embed};
 use fg_logic::ir::{GraphSpec, OpSpec};
 use fg_model::{ids::Key, record::JobState, wire::Mark, wire::Msg};
-use fg_store::{catalog::Catalog, objstore::Store};
+use fg_store::objstore::Store;
 use fg_testkit::TempStore;
 use std::sync::Arc;
 const TEST: &str = "a_non_python_worker_serves_calls";

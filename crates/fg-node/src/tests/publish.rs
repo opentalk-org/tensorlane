@@ -1,13 +1,13 @@
 use super::*;
 use crate::engine::tests::{DEADLINE, double, start, store, worker};
 use crate::engine::{Driver, Event, InputSpec, Sink, drive};
+use crate::storage::CellWriter;
 use crate::upload::Window;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, Int64Array, StringArray};
 use fg_link::{Carrier, Faults, Link, pair};
 use fg_model::ids::{GenId, Key, TableId, ids_schema};
 use fg_model::wire::{DataFile, ErrorKind, Landed, Refused};
-use fg_store::cellrun_io::CellWriter;
 use futures::future::BoxFuture;
 use std::time::Duration;
 
@@ -45,7 +45,7 @@ async fn parts_carry_refs_voids_records_and_open_deps() {
     let names = ["_id", "column", "error_type", "message", "traceback"];
     let error = |c: &str| -> ArrayRef { Arc::new(StringArray::from(vec![c])) };
     let errors = RecordBatch::try_from_iter(names.map(|n| (n, error(n)))).unwrap();
-    p.errors_to = Some((fg_store::system::ERRORS, fg_model::ids::JobId(7), TableId(9), (4, 0)));
+    p.errors_to = Some((crate::storage::ERRORS, fg_model::ids::JobId(7), TableId(9), (4, 0)));
     p.fail(errors.clone());
     p.write_errors(&store()).await.unwrap();
     assert_eq!(p.publish(Round::Interval).await.unwrap(), 1);
@@ -84,7 +84,7 @@ async fn records_of_the_publishers_own_table_are_its_files() {
     };
     let args = crate::records::CallArgs::of(&[]);
     let calls = crate::records::calls(&op, &args, &[call]).unwrap().unwrap();
-    p.errors_to = Some((fg_store::system::CALLS, fg_model::ids::JobId(7), TableId(3), (4, 0)));
+    p.errors_to = Some((crate::storage::CALLS, fg_model::ids::JobId(7), TableId(3), (4, 0)));
     p.fail(calls);
     p.write_errors(&store()).await.unwrap();
     p.publish(Round::Now).await.unwrap();
@@ -209,7 +209,7 @@ async fn a_checkpoint_publishes_before_its_put_lands() {
     let (one, two) = (next(&stream).await, next(&stream).await);
     let (new, span) = (one.packs[0].id, packed.lock().unwrap()[&hash].0);
     assert_eq!((one.seq, two.seq, one.pending.len(), span.pack, new != pack), (1, 2, 0, new, true));
-    assert_eq!(&fg_store::blobs::read(&store, span, 0..9).await.unwrap()[..], b"state");
+    assert_eq!(&crate::storage::read_blob(&store, span, 0..9).await.unwrap()[..], b"state");
     stream.send(Msg::Ack { seq: 2, ids: 0..0, blocks: 0..0, siblings: vec![] }).await.unwrap();
     settled.await.unwrap().unwrap();
 }
@@ -231,7 +231,7 @@ async fn the_files_of_one_part_upload_in_parallel_and_join_it_at_publish() {
     let errors =
         ["_id", "column", "error_type", "message", "traceback"].map(|n| (n, StringArray::from(vec![n])));
     let errors = errors.map(|(n, c)| (n, Arc::new(c) as ArrayRef));
-    p.errors_to = Some((fg_store::system::ERRORS, fg_model::ids::JobId(7), TableId(9), (4, 0)));
+    p.errors_to = Some((crate::storage::ERRORS, fg_model::ids::JobId(7), TableId(9), (4, 0)));
     p.fail(RecordBatch::try_from_iter(errors).unwrap());
     tokio::time::timeout(soon, p.write_errors(&store)).await.expect("records' PUT runs on").unwrap();
     fg_testkit::eventually(soon, async || s.faults.blocked() == 4).await;

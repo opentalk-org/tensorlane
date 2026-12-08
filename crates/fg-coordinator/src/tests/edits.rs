@@ -1,9 +1,10 @@
 use super::*;
+use crate::catalog::Catalog;
 use crate::leases::tests::coordinator;
 use arrow_array::{ArrayRef, Int64Array, StringArray};
 use fg_link::{Carrier, Faults, pair};
 use fg_model::wire::{Msg, Rpc};
-use fg_store::{catalog::Catalog, objstore::Store};
+use fg_store::objstore::Store;
 use futures::future::BoxFuture;
 use std::sync::Arc;
 
@@ -101,7 +102,7 @@ async fn single_row_edits_read_only_their_rows_fragment() {
         }
     }
     let q = "SELECT CAST(string_agg(concat(_id, x), ',' ORDER BY _pos) AS VARCHAR) FROM t";
-    let all = fg_store::sql::query(&store, &catalog, q).await.unwrap();
+    let all = crate::sql_srv::query(&store, &catalog, q).await.unwrap();
     assert_eq!(all[0].column(0).as_string::<i32>().value(0), "a1,b2,c9");
 }
 
@@ -124,7 +125,7 @@ async fn written_rows_carry_their_row_stamp() {
         assert_eq!(at, ids.value(i) != "a", "row {i} at {p:?}: an update keeps the position, not the stamp");
     }
     assert_eq!(pos.len(), 3);
-    crate::literal::rewrite(&cx, t, &fg_store::tables::Reshape::Recompute(&[])).await.unwrap();
+    crate::literal::rewrite(&cx, t, &crate::tables::Reshape::Recompute(&[])).await.unwrap();
     let after = read(&cx, t, &["a", "b", "c"]).await.unwrap();
     let after = after.column_by_name("__fg_h").unwrap().as_fixed_size_binary();
     assert!((0..3).all(|i| after.value(i) != h.value(i)), "a renamed input restamps: streams read anew");
@@ -190,7 +191,7 @@ async fn an_all_null_column_takes_the_type_of_its_first_values() {
     let b = RecordBatch::try_new(Arc::new(schema), vec![id("b"), Arc::new(StringArray::from(vec!["x"]))])
         .unwrap();
     append(&cx, "t", &b).await.expect("an all-null column takes its first type");
-    let got = fg_store::sql::query(&store, &catalog, "SELECT _id, f FROM t ORDER BY _id").await.unwrap();
+    let got = crate::sql_srv::query(&store, &catalog, "SELECT _id, f FROM t ORDER BY _id").await.unwrap();
     assert_eq!(got[0].schema().field(1).metadata(), &tag, "the codec tag comes with the type");
     let f = got.iter().flat_map(|b| b.column(1).as_any().downcast_ref::<StringArray>().unwrap().iter());
     assert_eq!(
@@ -269,7 +270,7 @@ async fn small_client_blobs_pack_together() {
     use arrow_array::{ArrayRef, LargeBinaryArray, StringArray};
     let (c, store) = coordinator().await;
     let payloads: Vec<Vec<u8>> = (0..50u8).map(|i| vec![i; 64]).collect();
-    let hashes: Vec<String> = payloads.iter().map(|p| fg_store::blobs::hash(p)).collect();
+    let hashes: Vec<String> = payloads.iter().map(|p| crate::blobs::hash(p)).collect();
     let h: ArrayRef = Arc::new(StringArray::from(hashes.clone()));
     let b: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(payloads.iter()));
     let batch = RecordBatch::try_from_iter([("hash", h), ("bytes", b)]).unwrap();
@@ -284,7 +285,7 @@ async fn small_client_blobs_pack_together() {
     assert_eq!(puts.len(), 1, "50 small client blobs share one pack PUT, got {}", puts.len());
     for (i, hash) in hashes.iter().enumerate() {
         let span = fg_model::formats::blob_span(&c.0.blob_at(hash).await.unwrap().expect("remembered"));
-        let got = fg_store::blobs::read(&c.0.store, span, 0..64).await.unwrap();
+        let got = crate::blobs::read(&c.0.store, span, 0..64).await.unwrap();
         assert_eq!(got.as_ref(), payloads[i].as_slice());
     }
 }
@@ -345,7 +346,7 @@ async fn tag_pins_job_and_resolves_for_version_as_of() {
     let head = c.0.catalog.head(t).await.unwrap().unwrap();
     let files = c.0.catalog.files(t, head).await.unwrap();
     let lance = c.0.catalog.lance_version(t, head).await.unwrap().unwrap_or(head);
-    let adv = fg_store::catalog::Advance {
+    let adv = crate::catalog::Advance {
         table: t,
         from: Some(head),
         to: head + 1,
@@ -357,7 +358,7 @@ async fn tag_pins_job_and_resolves_for_version_as_of() {
         coverage: vec![],
     };
     c.0.catalog
-        .commit(&fg_store::catalog::RoundRecord { round: 1, advances: vec![adv], ..Default::default() })
+        .commit(&crate::catalog::RoundRecord { round: 1, advances: vec![adv], ..Default::default() })
         .await
         .unwrap();
     c.control(Rpc::Append { table: "t".into() }, vec![rows(&["c"], &[("x", &[99])])]).await.unwrap();

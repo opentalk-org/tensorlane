@@ -4,12 +4,13 @@ use arrow_array::builder::{ListBuilder, NullBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{ArrayRef, Float64Array, Int64Array, ListArray, RecordBatch, StringArray};
+use fg_coordinator::Catalog;
 use fg_embed::{Config, Embed};
 use fg_link::Link;
 use fg_logic::ir::{GraphSpec, OpSpec};
 use fg_model::{ids::Key, record::JobState, wire::Mark, wire::Msg};
 use fg_node::Launcher;
-use fg_store::{catalog::Catalog, objstore::Store};
+use fg_store::objstore::Store;
 use fg_testkit::TempStore;
 use std::sync::Arc;
 

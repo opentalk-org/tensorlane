@@ -328,7 +328,7 @@ impl crate::bucket::Host for Calls {
                 return Ok(bytes.to_vec());
             }
             put.await.map_err(|e| Error::Failed(format!("checkpoint {hash}: {e}")))?;
-            Ok(fg_store::blobs::read(&self.store, span, 0..span.len).await?.to_vec())
+            Ok(crate::storage::read_blob(&self.store, span, 0..span.len).await?.to_vec())
         })
     }
     fn give_back(&self) -> BoxFuture<'_, ()> {
@@ -342,10 +342,10 @@ impl crate::bucket::Host for Calls {
         if let Some(v) = self.watched.lock().unwrap().get(&table).copied().filter(|&v| v > lease_v) {
             let store = self.store.clone();
             return futures::stream::once(async move {
-                let schema = arrow_schema::Schema::from(&store.manifest(table, v).await?.schema);
+                let schema = crate::storage::table_schema(&store, table, v).await?;
                 let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
                 let cols: Vec<&str> = names.iter().map(String::as_str).collect();
-                let rows = fg_store::tables::scan_after(&store, table, v, None, &cols).await?;
+                let rows = crate::storage::scan_after(&store, table, v, None, &cols).await?;
                 Ok::<_, Error>(
                     rows.map(|r| r.map(|batch| Msg::Rows { batch, file: FileId(0) }))
                         .chain(futures::stream::once(async { Ok(Msg::Mark(fg_model::wire::Mark::End)) })),
@@ -373,7 +373,7 @@ pub(crate) async fn checkpoint(store: &Store, chains: &[ChainStart], hash: &str)
         .find_map(|l| l.state_at)
         .ok_or_else(|| Error::NotFound(format!("checkpoint {hash}")))?;
     let span = fg_model::formats::blob_span(&at);
-    Ok(fg_store::blobs::read(store, span, 0..span.len).await?.to_vec())
+    Ok(crate::storage::read_blob(store, span, 0..span.len).await?.to_vec())
 }
 
 #[cfg(test)]

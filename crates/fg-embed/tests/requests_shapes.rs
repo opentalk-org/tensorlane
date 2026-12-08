@@ -4,13 +4,14 @@
 
 use arrow_array::{ArrayRef, Int64Array, LargeBinaryArray, RecordBatch, StringArray};
 use arrow_array::{cast::AsArray, types::Int64Type};
+use fg_coordinator::Catalog;
 use fg_embed::{Config, Embed};
 use fg_link::{Link, Stream};
 use fg_logic::ir::{GraphSpec, Name, Node, OpSpec, Param, Target};
 use fg_model::ids::Key;
 use fg_model::rpc::{Rpc, TableOptions};
 use fg_model::wire::{Call, Checkpoint, Input, Mark, Msg, Pass, Return, Yield};
-use fg_store::{catalog::Catalog, objstore::Store};
+use fg_store::objstore::Store;
 use fg_testkit::{Counts, TempStore, transactions};
 use std::{collections::BTreeMap, sync::Arc};
 

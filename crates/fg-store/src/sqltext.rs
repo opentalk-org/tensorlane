@@ -162,12 +162,12 @@ pub fn rewrite(sql: &str, params: &Params) -> Result<String> {
     Ok(out.iter().map(text).collect())
 }
 
-pub(crate) fn read_only(what: &dyn std::fmt::Display) -> Error {
+pub fn read_only(what: &dyn std::fmt::Display) -> Error {
     Error::Invalid(format!("SQL is read-only: {what}"))
 }
 
 /// The query a statement or its `EXPLAIN` runs; others are refused or left to `verify_plan`.
-pub(crate) fn gate(statement: &mut DfStatement) -> Result<Option<&mut Statement>> {
+pub fn gate(statement: &mut DfStatement) -> Result<Option<&mut Statement>> {
     if let DfStatement::Statement(s) = statement
         && !matches!(**s, Statement::Query(_))
     {
@@ -184,7 +184,7 @@ pub(crate) fn gate(statement: &mut DfStatement) -> Result<Option<&mut Statement>
 /// Leaves the system columns (`_`-prefixed but `_id`; of `fg.*` only `_pos`) of stored tables out of
 /// every `*` and `t.*` (sql.md): each is planned alone over the same `FROM` and replaced by its columns.
 /// Columns of a `WITH` name or subquery stay; a `*` that does not plan alone stays as written.
-pub(crate) async fn hide_system(ctx: &SessionContext, s: &mut Statement) {
+pub async fn hide_system(ctx: &SessionContext, s: &mut Statement) {
     if let Statement::Query(q) = s {
         query(&ctx.state(), q, &[]).await;
     }

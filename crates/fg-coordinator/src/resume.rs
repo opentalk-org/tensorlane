@@ -1,6 +1,6 @@
 //! Chain resume (F3/F4), stale chain replacement, and incremental view/`by=` cursors.
 
-use crate::Shared;
+use crate::{Shared, catalog::Catalog, scan, sql_srv::classify};
 use arrow_array::cast::AsArray;
 use fg_logic::{
     chain::Change,
@@ -17,7 +17,6 @@ use fg_model::{
     record::{ChainKind, ChainStatus, Coverage, JobState, Query, Time},
     wire::Work,
 };
-use fg_store::catalog::Catalog;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Stale = (TableId, ChainRecord, Vec<Loc>);
@@ -222,12 +221,12 @@ async fn changes(
         if from == to {
             return Ok(None);
         }
-        let diff = fg_store::tables::version_diff(&s.store, t, from, to).await?;
+        let diff = scan::version_diff(&s.store, t, from, to).await?;
         let producer = i as u32;
         out.extend(diff.deleted.into_iter().map(|d| Change { producer, at: d.1, deleted: true }));
         let mut at: Vec<Pos> = vec![];
         for f in diff.added {
-            let first = fg_store::tables::take(&s.store, t, to, &[RowAddr::new(f, 0)], &["_pos"]).await?;
+            let first = scan::take(&s.store, t, to, &[RowAddr::new(f, 0)], &["_pos"]).await?;
             let list = first.column(0).as_list_opt::<i32>().ok_or_else(|| Error::Corrupt("_pos".into()))?;
             at.extend(Pos::from_arrow(list)?);
         }
@@ -262,8 +261,7 @@ pub(crate) async fn expanded(catalog: &Catalog, done: &[(JobId, &Expanded)]) -> 
 }
 
 async fn view_last(cat: &Catalog, t: TableId, (sql, params): (&str, &str)) -> Result<Option<(JobId, Time)>> {
-    let def =
-        serde_json::to_string(&fg_store::classify::StoredView { sql: sql.into(), params: params.into() });
+    let def = serde_json::to_string(&classify::StoredView { sql: sql.into(), params: params.into() });
     let Some(job) = cat.versions(t).await?.pop().and_then(|v| v.job) else { return Ok(None) };
     let started = cat.job(job).await?.and_then(|j| j.started);
     let same = cat.table_row(t).await.ok().and_then(|r| r.definition) == def.ok();

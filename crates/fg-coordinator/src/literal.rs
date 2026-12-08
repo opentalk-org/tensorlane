@@ -1,8 +1,13 @@
 //! Literal sync (R1-6): compares incoming literal frames against stored rows in `_pos` order and rewrites the tail.
 
 use crate::Shared;
+use crate::catalog::Catalog;
 use crate::edits::{Ctx, Held, addrs, commit, drop_column, hold, ordered};
+use crate::gc::compact;
 use crate::rows::*;
+use crate::scan;
+use crate::sql_srv as sql;
+use crate::tables::{self as tables, Change, FileRef};
 use crate::validate::{Fit, fit};
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema};
@@ -11,8 +16,7 @@ use fg_model::ids::{Key, Pos, RowAddr, TableId};
 use fg_model::rpc::TableOptions;
 use fg_model::wire::{Mark, Msg};
 use fg_model::{Error, Result};
-use fg_store::tables::{self, Change, FileRef};
-use fg_store::{catalog::Catalog, keymap, objstore::Store};
+use fg_store::objstore::Store;
 use futures::stream::{BoxStream, FuturesOrdered};
 use futures::{StreamExt, TryStreamExt};
 use lance::deps::datafusion::arrow::compute::concat_batches;
@@ -72,8 +76,7 @@ pub(crate) async fn define(
         let _lock = s.locks.lock([t]).await;
         if s.catalog.head_row(t).await?.is_some() {
             let q = format!("SELECT count(*) FROM \"{}\"", table.replace('"', "\"\""));
-            let rows =
-                fg_store::sql::query_with(&s.store, &s.catalog, &q, &fg_store::sql::Params::None).await?;
+            let rows = sql::query_with(&s.store, &s.catalog, &q, &sql::Params::None).await?;
             let existing = rows
                 .first()
                 .and_then(|b| {
@@ -93,7 +96,7 @@ pub(crate) async fn define(
     let _lock = s.locks.lock([t]).await;
     let cx = Ctx { store: &s.store, catalog: &s.catalog, blocks: &s.blocks };
     let rows = Box::pin(futures::stream::once(async { Ok(first) }).chain(rows));
-    let synced = fg_store::objstore::deferring(sync_seeded(&cx, table, rows)).await?;
+    let synced = tables::deferring(sync_seeded(&cx, table, rows)).await?;
     crate::blocks::make(s, t).await?;
     if let Some(seed) = synced {
         s.edited(t).await;
@@ -115,7 +118,7 @@ async fn sync_seeded(cx: &Ctx<'_>, table: &str, mut rows: Frames<'_>) -> Result<
     let t = cx.blocks.defined(table, fg_model::record::TableKind::Editable).await?;
     let Some(first) = rows.try_next().await? else { return Ok(None) };
     if first.num_rows() > 0 {
-        let stored = fg_store::schema::fragment_schema(cx.store, cx.catalog, t).await?;
+        let stored = scan::fragment_schema(cx.store, cx.catalog, t).await?;
         let retyped = |f: &Field, c: &arrow_array::ArrayRef| {
             let (have, dt) = (f.data_type(), c.data_type());
             let join = fg_store::schema::widen(f.name(), have, dt).ok();
@@ -148,7 +151,7 @@ async fn sync_seeded(cx: &Ctx<'_>, table: &str, mut rows: Frames<'_>) -> Result<
             let keys = tables::id_keys(tail.column_by_name("_id").expect("keyed"))?;
             seen.check(cx, t, (&sync.at, &sync.first_held), &tail, &keys).await?;
             seen.writing.push_back(keys);
-            writes.push_back(fg_store::compact::reinsert_files(cx.store, cx.catalog, edit));
+            writes.push_back(compact::reinsert_files(cx.store, cx.catalog, edit));
             while writes.len() >= WRITES {
                 files.extend(seen.written(writes.next().await.expect("a write in flight")?));
             }
@@ -175,7 +178,7 @@ async fn sync_seeded(cx: &Ctx<'_>, table: &str, mut rows: Frames<'_>) -> Result<
 
 #[derive(Default)]
 struct Seen {
-    runs: Vec<keymap::Run>,
+    runs: Vec<tables::Run>,
     writing: VecDeque<Vec<Key>>,
 }
 
@@ -190,7 +193,7 @@ impl Seen {
     ) -> Result<()> {
         let (ids, repeated) =
             (ids(tail)?, |id: &str| Error::Invalid(format!("the literal repeats the id {id:?}")));
-        let written = keymap::lookup::<Row>(cx.store, &self.runs, keys).await?;
+        let written = tables::keymap_lookup::<Row>(cx.store, &self.runs, keys).await?;
         let writing = |k: &Key| self.writing.iter().any(|w| w.contains(k));
         if let Some(i) = (0..keys.len()).find(|&i| written[i].is_some() || writing(&keys[i])) {
             return Err(repeated(ids[i]));
@@ -209,7 +212,7 @@ impl Seen {
 
     fn written(&mut self, files: Vec<FileRef>) -> Vec<FileRef> {
         self.writing.pop_front();
-        self.runs.extend(files.first().map(keymap::Run::from));
+        self.runs.extend(files.first().map(tables::Run::from));
         files
     }
 }
@@ -306,9 +309,9 @@ impl Sync {
 }
 
 async fn table_schema(store: &Store, catalog: &Catalog, table: &str) -> Result<arrow_schema::SchemaRef> {
-    let ctx = fg_store::sql::context(store, catalog).await?;
+    let ctx = sql::context(store, catalog).await?;
     let provider = ctx
-        .table_provider(fg_store::sql::table_ref(table))
+        .table_provider(sql::table_ref(table))
         .await
         .map_err(|e| Error::Failed(format!("table {table}: {e}")))?;
     Ok(provider.schema())
@@ -363,7 +366,7 @@ async fn retype_nulls(
     let new: Vec<_> = rows.fields().iter().filter(|f| f.data_type() != &Null && null(f.name())).collect();
     let retype = async |mut lance| {
         for f in &new {
-            lance = tables::retype(store, t, lance, f.name(), f).await?;
+            lance = scan::retype(store, catalog, t, lance, f.name(), f).await?;
         }
         Ok(lance)
     };
@@ -383,7 +386,7 @@ async fn widen(cx: &Ctx<'_>, t: TableId, stored: &Schema, rows: &RecordBatch) ->
 }
 
 pub(crate) async fn rewrite(cx: &Ctx<'_>, t: TableId, reshape: &tables::Reshape<'_>) -> Result<()> {
-    tables::rewrite_all(cx.store, cx.catalog, t, reshape, async |n| cx.blocks.files(n).await).await
+    scan::rewrite_all(cx.store, cx.catalog, t, reshape, async |n| cx.blocks.files(n).await).await
 }
 
 #[cfg(test)]

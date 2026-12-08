@@ -136,7 +136,7 @@ pub(crate) async fn stream_pack(
     path: Arc<tempfile::TempPath>,
 ) -> std::result::Result<fg_model::wire::PackFile, String> {
     use tokio::io::AsyncReadExt;
-    let mut sp = fg_store::blobs::StreamPack::new(&store, id, hash).map_err(|e| e.to_string())?;
+    let mut sp = crate::storage::StreamPack::new(&store, id, hash).map_err(|e| e.to_string())?;
     let mut file = tokio::fs::File::open(&*path).await.map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; PIECE as usize];
     loop {
@@ -158,7 +158,7 @@ pub(crate) async fn past_blobs(stream: &Stream, blobs: Option<&(Store, Puts)>) -
                 }
             }
             (Some(Msg::BlobPut(put)), Some((_, puts))) => {
-                if put.len > fg_store::blobs::OWN_PACK as u64 {
+                if put.len > fg_model::edge::BLOB_PACK_MAX as u64 {
                     use std::io::Write;
                     let mut tmp = tempfile::NamedTempFile::new()
                         .map_err(|e| Error::Failed(format!("staging large blob: {e}")))?;
@@ -200,7 +200,7 @@ pub(crate) async fn past_blobs(stream: &Stream, blobs: Option<&(Store, Puts)>) -
                             .ok_or_else(|| Error::Invalid("a blob piece is not binary".into()))?;
                         data.iter().flatten().for_each(|d| bytes.extend_from_slice(d));
                     }
-                    let hash = fg_store::blobs::hash(&bytes);
+                    let hash = fg_store::store::blob_hash(&bytes);
                     if put.hash.as_ref().is_some_and(|h| *h != hash) {
                         return Err(Error::Invalid(format!("a BlobPut of {hash} named another hash")));
                     }
@@ -265,38 +265,28 @@ pub(crate) async fn send_blob(
         }
         return stream.send(Msg::Mark(Mark::End)).await;
     }
-    let (at, len, src) = if let Some(at) = at {
-        let span = blob_span(&at);
-        (at, span.len, Err(span))
-    } else if let Some((p, len)) = standalone_blob(store, &hash).await? {
-        ([0; 16], len, Ok(p))
-    } else {
-        let span = fg_store::blobs::locate_any(store, &hash)
-            .await?
-            .ok_or_else(|| Error::NotFound(format!("blob {hash}")))?;
-        (fg_model::formats::blob_at(span), span.len, Err(span))
+    let key = crate::storage::blob_key(&hash).ok();
+    let (at, span) = match at.map(|a| (a, blob_span(&a))) {
+        Some((a, s)) if s.pack.0 != 0 || s.len > 0 => (a, s),
+        _ => {
+            let s = crate::storage::locate_blob(store, &hash)
+                .await?
+                .ok_or_else(|| Error::NotFound(format!("blob {hash}")))?;
+            (fg_model::formats::blob_at(s), s)
+        }
     };
-    let range = range.start.min(len)..range.end.min(len);
-    stream.send(Msg::BlobInfo(BlobInfo { hash, at, len })).await?;
+    let range = range.start.min(span.len)..range.end.min(span.len);
+    stream.send(Msg::BlobInfo(BlobInfo { hash, at, len: span.len })).await?;
     let mut from = range.start;
     while from < range.end {
         let to = (from + PIECE).min(range.end);
-        let bytes = match &src {
-            Ok(path) => store.get(path, from..to).await?,
-            Err(span) => fg_store::blobs::read(store, *span, from..to).await?,
-        };
+        let bytes = crate::publish::blobs::read_blob_with_key(store, key, span, from..to).await?;
         let lengths = OffsetBuffer::from_lengths([bytes.len()]);
         let data: ArrayRef = Arc::new(BinaryArray::new(lengths, Buffer::from(bytes), None));
         stream.send(Msg::Batch(RecordBatch::try_from_iter([("data", data)])?)).await?;
         from = to;
     }
     stream.send(Msg::Mark(Mark::End)).await
-}
-
-async fn standalone_blob(store: &Store, hash: &str) -> Result<Option<(object_store::path::Path, u64)>> {
-    let Ok(k) = fg_store::blobs::key(hash) else { return Ok(None) };
-    let path = object_store::path::Path::from(fg_model::edge::blob_standalone_path(k));
-    Ok(store.head(&path).await?.map(|len| (path, len)))
 }
 
 pub(crate) type ActorAsk = (ActorCall, oneshot::Sender<Msg>);

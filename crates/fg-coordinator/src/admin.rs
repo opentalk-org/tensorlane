@@ -1,7 +1,11 @@
 //! Operations: sealing key, secrets/stores, tokens, GC, retry, doctor, and `drop cache:<op>`.
 
 use crate::Shared;
+use crate::catalog::RoundRecord;
+use crate::catalog_put::{CatalogEdit, PROJECT};
+use crate::gc::gc;
 use crate::jobs::ControlError;
+use crate::sql_srv;
 use arrow_array::{RecordBatch, cast::AsArray};
 use fg_model::fleet::{Op, Project, Secret, StoreRow, Token};
 use fg_model::ids::{JobId, TableId};
@@ -12,8 +16,6 @@ use fg_model::rpc::{
 use fg_model::wire::Reply;
 use fg_model::{Error, Result};
 use fg_store::auth;
-use fg_store::catalog::RoundRecord;
-use fg_store::reconcile::{CatalogEdit, PROJECT};
 use fg_store::seal::{seal, unseal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -120,8 +122,7 @@ impl Shared {
         if name.is_empty() {
             return Err(Error::Invalid("a secret name is nonempty".into()));
         }
-        let (sealed, org) =
-            (seal(self.key()?, body(rows)?.as_bytes()), fg_store::serve::org(&self.catalog).await?);
+        let (sealed, org) = (seal(self.key()?, body(rows)?.as_bytes()), sql_srv::org(&self.catalog).await?);
         let q = Query {
             filter: Some("org = ? AND name = ?".into()),
             binds: vec![org.clone().into(), name.into()],
@@ -141,7 +142,7 @@ impl Shared {
     ) -> Result<()> {
         let secret_sealed =
             if rows.is_empty() { None } else { Some(seal(self.key()?, body(rows)?.as_bytes())) };
-        let org = if let Some(o) = org { o.to_owned() } else { fg_store::serve::org(&self.catalog).await? };
+        let org = if let Some(o) = org { o.to_owned() } else { sql_srv::org(&self.catalog).await? };
         let StoreOptions { endpoint, region, access_key, allow_http, default: is_default } = o;
         let row = StoreRow {
             org,
@@ -246,7 +247,7 @@ impl Shared {
                     written.push(t.name);
                 }
             }
-            if let Err(e) = fg_store::gc::drop_job(&self.store, &self.catalog, job).await
+            if let Err(e) = gc::drop_job(&self.store, &self.catalog, job).await
                 && !matches!(e, Error::NotFound(_))
             {
                 return Err(e);
@@ -274,14 +275,14 @@ impl Shared {
             .flat_map(|h| &h.lease.heads)
             .filter_map(|(_, t, v)| Some((*t, (*v)?)))
             .collect();
-        reading.extend(fg_store::sql::view_pins(&self.catalog).await?);
+        reading.extend(sql_srv::view_pins(&self.catalog).await?);
         let grace = self.config.lease_ttl.as_micros() as u64;
         let has_leases = !self.fleet.lock().unwrap().leases.is_empty();
-        let plan = fg_store::gc::GcPlan { target, before, pinned, reading, grace };
-        let rep = fg_store::gc::sweep(&self.store, &self.catalog, &plan).await?;
+        let plan = gc::GcPlan { target, before, pinned, reading, grace };
+        let rep = gc::sweep(&self.store, &self.catalog, &plan).await?;
         let (now_ms, w_ms) = ((now / 1000) as i64, window.as_millis() as i64);
         let lease = has_leases.then_some(now_ms - self.config.lease_ttl.as_millis() as i64);
-        fg_store::ve_compact::gc_if_present(&self.store, now_ms, w_ms, lease).await;
+        fg_store::compact::gc_if_present(&self.store, now_ms, w_ms, lease).await;
         Ok(rep)
     }
 

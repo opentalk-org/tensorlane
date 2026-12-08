@@ -1,11 +1,12 @@
 //! Publisher part sender, checkpoint packs (O-R9), and transient-refusal repack/resend.
 
 use super::{Entry, Publisher, Put};
+use crate::storage::{self, FileRef, PackWriter};
 use crate::upload::Outbox;
 use fg_link::Stream;
 use fg_model::wire::{DataFile, ErrorKind, Ids, Landed, Msg, Part, Refused};
 use fg_model::{Error, Result, formats, formats::Span, ids::FileId};
-use fg_store::{blobs::PackWriter, objstore::Store, tables::FileRef};
+use fg_store::objstore::Store;
 use futures::FutureExt;
 use lance::deps::datafusion::arrow::compute::concat_batches;
 use std::collections::VecDeque;
@@ -93,7 +94,7 @@ impl Publisher {
         let norm: Vec<_> = std::mem::take(&mut self.errors)
             .into_iter()
             .map(|b| {
-                let r = fg_store::system::dataset_rows(name, &b, job, at)?;
+                let r = storage::dataset_rows(name, &b, job, at)?;
                 (at.1 += r.num_rows() as i64, Ok::<_, Error>(r)).1
             })
             .collect::<Result<_>>()?;
@@ -102,7 +103,7 @@ impl Publisher {
             (self.room(rows.get_array_memory_size() as u64).await?, t == self.table(), store.clone());
         self.errors_to = Some((name, job, t, at));
         let write = async move {
-            let f = data_file(id, fg_store::tables::write_fragment(&store, t, id, &rows).await?);
+            let f = data_file(id, storage::write_fragment(&store, t, id, &rows).await?);
             Ok(if own { Entry::File(f) } else { Entry::Record(f) })
         };
         self.writing.push((id, tokio::spawn(write)));
@@ -218,10 +219,9 @@ impl Publisher {
     async fn recast(&mut self, part: &mut Part) -> Result<()> {
         let Some(store) = self.store.clone() else { return Ok(()) };
         for f in &mut part.files {
-            let rows = fg_store::tables::fragment_file(&store, self.table, f.id, f.size).await?;
+            let rows = storage::fragment_file(&store, self.table, f.id).await?;
             let rows = crate::feed::live::cast_up(&mut self.types, &rows)?;
-            let written =
-                fg_store::tables::write_indexed(&store, self.table, f.id, &rows, (&self.index, &[])).await?;
+            let written = storage::write_indexed(&store, self.table, f.id, &rows, &self.index).await?;
             *f = super::data_file(f.id, written);
         }
         Ok(())
@@ -243,11 +243,11 @@ impl Publisher {
             for (hash, (span, _, mem)) in found {
                 let bytes = match mem {
                     Some(m) => m.to_vec().into(),
-                    None => fg_store::blobs::read(&store, span, 0..span.len).await?,
+                    None => storage::read_blob(&store, span, 0..span.len).await?,
                 };
                 let s = Span { pack: new_id, off: w.len() as u64, len: bytes.len() as u64 };
                 moved.push((hash.clone(), s));
-                w.push(fg_store::blobs::key(&hash)?, bytes);
+                w.push(storage::blob_key(&hash)?, bytes);
             }
             *pack = w.finish(&store).await?;
             let done: Put = futures::future::ready(Ok(pack.clone())).boxed().shared();

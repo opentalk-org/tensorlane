@@ -290,7 +290,7 @@ impl Driver for Writer {
 
 pub(crate) struct Probe {
     store: fg_store::objstore::Store,
-    runs: Vec<fg_store::keymap::Run>,
+    runs: Vec<crate::storage::Run>,
     table: (TableId, u64),
     voided: std::collections::BTreeSet<(FileId, u32)>,
 }
@@ -305,10 +305,8 @@ impl Probe {
             graph.nodes.values().any(|n| matches!(n, fg_logic::ir::Node::Rows { over: Some(_), .. }));
         let lance = lease.lance.iter().find(|l| l.0 == lease.table).filter(|_| expands)?.1;
         let ids = lease.state.id_runs.iter().filter(|r| r.table == lease.table);
-        let path = |r: &fg_model::lease::RunRef| {
-            fg_store::tables::file_path(store, r.table, &format!("f{}", r.file.0))
-        };
-        let runs = ids.map(|r| fg_store::keymap::Run { path: path(r), tail: r.tail.clone() }).collect();
+        let path = |r: &fg_model::lease::RunRef| crate::storage::group_obj_path(r.table, r.file);
+        let runs = ids.map(|r| crate::storage::Run { path: path(r), tail: r.tail.clone() }).collect();
         Some(Probe { store: store.clone(), runs, table: (lease.table, lance), voided: Default::default() })
     }
 
@@ -327,7 +325,7 @@ impl Probe {
         let mut keys: Vec<Key> = rows.iter().map(|r| r.0).collect();
         keys.sort();
         keys.dedup();
-        let found = fg_store::keymap::lookup::<Row>(&self.store, &self.runs, &keys).await?;
+        let found = crate::storage::keymap_lookup::<Row>(&self.store, &self.runs, &keys).await?;
         let live = |r: &Row| !self.voided.contains(&(r.file, r.row));
         let hits: Vec<(Key, Row)> =
             keys.into_iter().zip(found).filter_map(|(k, r)| Some((k, r.filter(live)?))).collect();
@@ -336,10 +334,9 @@ impl Probe {
         }
         let by_key: std::collections::HashMap<Key, Row> = hits.iter().copied().collect();
         let addrs: Vec<RowAddr> = hits.iter().map(|h| RowAddr::new(h.1.file, h.1.row)).collect();
-        let old =
-            fg_store::tables::take(&self.store, self.table.0, self.table.1, &addrs, &["_id", "_parent"])
-                .await?;
-        let taken = old.column_by_name("_id").map(|c| fg_store::tables::id_keys(c)).transpose()?;
+        let old = crate::storage::take(&self.store, self.table.0, self.table.1, &addrs, &["_id", "_parent"])
+            .await?;
+        let taken = old.column_by_name("_id").map(|c| crate::storage::id_keys(c)).transpose()?;
         let mut upserts: std::collections::BTreeMap<FileId, Vec<u32>> = Default::default();
         for (i, key) in taken.into_iter().flatten().enumerate() {
             let Some(new) = rows.iter().find(|r| r.0 == key) else { continue };

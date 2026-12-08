@@ -137,7 +137,7 @@ pub fn field_of(column: &str, text: Option<&str>) -> Result<Field> {
     Ok(f.with_name(column))
 }
 
-pub(crate) fn retyped(
+pub fn retyped(
     mut schema: lance::datatypes::Schema,
     c: &Field,
     replaced: &[fg_model::ids::FileId],
@@ -182,7 +182,7 @@ fn lance_err(e: impl std::fmt::Display) -> Error {
     Error::Invalid(format!("schema: {e}"))
 }
 
-pub(crate) fn keep_ids(new: &mut lance::datatypes::Field, old: &lance::datatypes::Field, next: &mut i32) {
+pub fn keep_ids(new: &mut lance::datatypes::Field, old: &lance::datatypes::Field, next: &mut i32) {
     if old.data_type() == DataType::Null
         && new.data_type() != DataType::Null
         && (old.parent_id < 0 || !new.children.is_empty())
@@ -201,16 +201,6 @@ pub(crate) fn keep_ids(new: &mut lance::datatypes::Field, old: &lance::datatypes
 fn fresh_ids(f: &mut lance::datatypes::Field, parent: i32, next: &mut i32) {
     (f.id, f.parent_id, *next) = (*next, parent, *next + 1);
     f.children.iter_mut().for_each(|c| fresh_ids(c, f.id, next));
-}
-
-pub async fn fragment_schema(
-    store: &crate::objstore::Store,
-    catalog: &crate::catalog::Catalog,
-    t: fg_model::ids::TableId,
-) -> Result<Option<Schema>> {
-    let Some(h) = catalog.head_row(t).await? else { return Ok(None) };
-    let m = store.manifest(t, if h.lance == 0 { h.version } else { h.lance }).await?;
-    Ok(Some(Schema::from(&m.schema)))
 }
 
 #[cfg(test)]

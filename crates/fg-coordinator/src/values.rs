@@ -1,5 +1,9 @@
 //! Values (N→1 results) as stored and as leases read them (`p.get`, `with_values`), plus `HeadCache`.
 
+use crate::blobs;
+use crate::catalog::Catalog;
+use crate::sql_srv as sql;
+use crate::tables::Change;
 use arrow_array::{ArrayRef, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use fg_logic::ir::{GraphSpec, Name, Node, Param};
@@ -8,7 +12,7 @@ use fg_model::ids::{Domain, JobId, Key, TableId};
 use fg_model::part::ValueAt;
 use fg_model::record::{Args, Query};
 use fg_model::{Error, Result};
-use fg_store::{catalog::Catalog, objstore::Store, sql, tables::Change};
+use fg_store::objstore::Store;
 use lance::deps::datafusion::arrow::ipc::writer::StreamWriter;
 use lance::deps::datafusion::prelude::SessionContext;
 use std::collections::{BTreeMap, HashMap};
@@ -29,7 +33,7 @@ pub(crate) async fn read_value(s: &crate::Shared, row: ValueRow) -> Result<(Fiel
         (None, blob) => {
             let blob = blob.as_deref().ok_or_else(|| Error::Corrupt(format!("value {}", row.name)))?;
             let span = fg_model::formats::blob_span(&s.blob_info(blob).await?.at);
-            fg_store::blobs::read(&s.store, span, 0..span.len).await?
+            blobs::read(&s.store, span, 0..span.len).await?
         }
     };
     let mut read = StreamReader::try_new(std::io::Cursor::new(bytes), None)?;

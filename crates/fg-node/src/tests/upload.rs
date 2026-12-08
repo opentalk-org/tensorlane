@@ -66,7 +66,7 @@ async fn a_sibling_short_of_ids_publishes_every_table_so_the_refill_comes() {
     let open = async |t: u64| node.open(&format!("publish/1/{t}")).await.unwrap();
     let mut p1 = Publisher::new(GenId(1), TableId(1), open(1).await, outbox.clone());
     let mut p2 = Publisher::new(GenId(1), TableId(2), open(2).await, outbox.sibling());
-    let to = Some((fg_store::system::ERRORS, fg_model::ids::JobId(7), TableId(9), (0, 0)));
+    let to = Some((crate::storage::ERRORS, fg_model::ids::JobId(7), TableId(9), (0, 0)));
     (p1.errors_to, p2.errors_to) = (to, to);
     let names = ["_id", "column", "error_type", "message", "traceback"];
     let text = |c: &str| -> ArrayRef { Arc::new(arrow_array::StringArray::from(vec![c])) };
@@ -103,7 +103,7 @@ async fn a_sibling_short_of_window_publishes_every_table_so_room_comes() {
     let open = async |t: u64| node.open(&format!("publish/1/{t}")).await.unwrap();
     let p1 = Publisher::new(GenId(1), TableId(1), open(1).await, outbox.clone());
     let mut p2 = Publisher::new(GenId(1), TableId(2), open(2).await, outbox.sibling());
-    p2.errors_to = Some((fg_store::system::ERRORS, fg_model::ids::JobId(7), TableId(9), (0, 0)));
+    p2.errors_to = Some((crate::storage::ERRORS, fg_model::ids::JobId(7), TableId(9), (0, 0)));
     let names = ["_id", "column", "error_type", "message", "traceback"];
     let text = |c: &str| -> ArrayRef { Arc::new(arrow_array::StringArray::from(vec![c])) };
     let errors = RecordBatch::try_from_iter(names.map(|n| (n, text(n)))).unwrap();
@@ -111,7 +111,7 @@ async fn a_sibling_short_of_window_publishes_every_table_so_room_comes() {
     let mut sink = Sink::new(store.clone(), p1, mpsc::channel(1).0, Duration::from_secs(60));
     sink.tables(vec![(p2, mpsc::channel(1).0)], Default::default());
     let big = vec![0x42u8; 2048];
-    let hash = fg_store::blobs::hash(&big);
+    let hash = fg_store::store::blob_hash(&big);
     sink.publisher.checkpoint(&store, &hash, big).await.unwrap();
     sink.publisher.siblings[0].fail(errors);
     for _ in 0..2 {
@@ -226,9 +226,9 @@ async fn a_follower_set_after_rows_went_out_gets_no_edge() {
 async fn a_stored_checkpoint_is_read_from_its_span() {
     let s = fg_testkit::TempStore::default();
     let store = fg_store::objstore::Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
-    let (bytes, hash) = (b"state".to_vec(), fg_store::blobs::hash(b"state"));
-    let mut pack = fg_store::blobs::PackWriter::new(FileId(3));
-    pack.push(fg_store::blobs::key(&hash).unwrap(), bytes.clone().into());
+    let (bytes, hash) = (b"state".to_vec(), fg_store::store::blob_hash(b"state"));
+    let mut pack = crate::storage::PackWriter::new(FileId(3));
+    pack.push(crate::storage::blob_key(&hash).unwrap(), bytes.clone().into());
     pack.finish(&store).await.unwrap();
     let span = fg_model::formats::Span { pack: FileId(3), off: 0, len: 5 };
     let (call_key, k, key, prev_state, input_digest) =

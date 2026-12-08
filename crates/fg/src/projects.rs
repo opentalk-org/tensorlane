@@ -11,20 +11,20 @@
 //!
 //! Every TCP link passes the cluster's token check before it is routed.
 
-use fg_coordinator::Coordinator;
+use fg_coordinator::{Catalog, Coordinator};
 use fg_embed::Config;
 use fg_link::{Link, Listener, Stream};
 use fg_model::fleet::Project;
 use fg_model::record::Query;
 use fg_model::wire::{Msg, Reply};
 use fg_model::{Error, Result};
-use fg_store::catalog::Catalog;
-use fg_store::serve::LOCAL_ORG;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use tokio::sync::broadcast;
+
+const LOCAL_ORG: &str = "local";
 
 /// Opened projects that a node may not have heard of yet; one that falls behind hears them all.
 const NEWS: usize = 64;
@@ -113,7 +113,7 @@ impl Projects {
         let row = match listed.into_iter().next() {
             Some(row) => row,
             None => {
-                let id = self.catalog.reserve("projects", 1).await?.start as i64;
+                let id = self.catalog.reserve_many(&[("projects".into(), 1)]).await?[0].start as i64;
                 let created = fg_coordinator::jobs::now();
                 let (org, name, store) = (org.into(), name.into(), root.into());
                 let row = Project { id, org, name, store, created, opened: None };
@@ -125,7 +125,7 @@ impl Projects {
     }
 
     /// The catalogs and stores of the open projects, for snapshots.
-    pub(crate) async fn configs(&self) -> Vec<(fg_store::catalog::Catalog, fg_store::objstore::Store)> {
+    pub(crate) async fn configs(&self) -> Vec<(Catalog, fg_store::objstore::Store)> {
         let open = self.open.lock().await;
         open.values().map(|(_, c)| (c.catalog.clone(), c.store.clone())).collect()
     }
@@ -233,60 +233,39 @@ impl std::fmt::Debug for Projects {
     }
 }
 
-impl fg_store::serve::Fleet for Projects {
-    fn catalog(&self) -> &Catalog {
-        &self.catalog
+#[async_trait::async_trait]
+impl fg_coordinator::Fleet for Projects {
+    async fn join(&self) -> Result<String> {
+        crate::fleet::join(self).await
     }
 
-    fn join(&self) -> futures::future::BoxFuture<'_, Result<String>> {
-        Box::pin(crate::fleet::join(self))
+    async fn forget(&self, cert: &str) -> Result<()> {
+        crate::fleet::forget(self, cert).await
     }
 
-    fn forget<'a>(&'a self, cert: &'a str) -> futures::future::BoxFuture<'a, Result<()>> {
-        Box::pin(crate::fleet::forget(self, cert))
+    async fn update(&self, version: &str) -> Result<String> {
+        crate::fleet::update(self, version).await
     }
 
-    fn update<'a>(&'a self, version: &'a str) -> futures::future::BoxFuture<'a, Result<String>> {
-        Box::pin(crate::fleet::update(self, version))
-    }
-
-    fn project<'a>(
-        &'a self,
-        org: &'a str,
-        name: &'a str,
-    ) -> futures::future::BoxFuture<'a, Result<Option<(fg_store::objstore::Store, Catalog)>>> {
-        Box::pin(async move {
-            let (filter, binds) = (Some("org = ? AND name = ?".to_owned()), vec![org.into(), name.into()]);
-            let q = Query { filter, binds, ..Default::default() };
-            let Some(row) = self.catalog.rows::<Project>(q).await?.pop() else { return Ok(None) };
-            let key = joined(org, name);
-            if let Some((_, c)) = self.open.lock().await.get(&key) {
-                return Ok(Some((c.store.clone(), c.catalog.clone())));
+    async fn remove(&self, org: &str, name: &str) -> Result<()> {
+        let (filter, binds) = (Some("org = ? AND name = ?".to_owned()), vec![org.into(), name.into()]);
+        let q = Query { filter, binds, ..Default::default() };
+        let Some(row) = self.catalog.rows::<Project>(q.clone()).await?.pop() else {
+            return Err(Error::NotFound(format!("project {name:?}")));
+        };
+        self.catalog.delete::<Project>(q).await?;
+        let key = joined(org, name);
+        let open = self.open.lock().await.remove(&key);
+        tokio::spawn(async move {
+            if let Some((c, _)) = open {
+                let _ = c.shutdown().await;
             }
-            let config = Config::at(&row.store).await?;
-            Ok(Some((config.store, config.catalog)))
-        })
-    }
-
-    fn remove<'a>(&'a self, org: &'a str, name: &'a str) -> futures::future::BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let (filter, binds) = (Some("org = ? AND name = ?".to_owned()), vec![org.into(), name.into()]);
-            let q = Query { filter, binds, ..Default::default() };
-            let Some(row) = self.catalog.rows::<Project>(q.clone()).await?.pop() else {
-                return Err(Error::NotFound(format!("project {name:?}")));
-            };
-            self.catalog.delete::<Project>(q).await?;
-            let key = joined(org, name);
-            let open = self.open.lock().await.remove(&key);
-            // After the reply: the coordinator stops, then its store's objects go.
-            tokio::spawn(async move {
-                if let Some((c, _)) = open {
-                    let _ = c.shutdown().await;
-                }
-                let _ = fg_store::placement::remove_all(&row.store).await;
-            });
-            Ok(())
-        })
+            let p = row.store.strip_prefix("file://").unwrap_or(&row.store);
+            if !p.contains("://") {
+                let _ = std::fs::remove_dir_all(p);
+            }
+        });
+        Ok(())
     }
 }
 

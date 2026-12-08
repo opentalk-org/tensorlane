@@ -121,7 +121,7 @@ pub(crate) async fn load_stored_view_keys(
     } else {
         return vec![];
     };
-    let Ok(cat) = fg_store::catalog::Catalog::open(&cat_path.display().to_string()).await else {
+    let Ok(cat) = fg_coordinator::Catalog::open(&cat_path.display().to_string()).await else {
         return vec![];
     };
     let Ok(tables) = cat.tables().await else { return vec![] };

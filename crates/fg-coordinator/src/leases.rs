@@ -108,7 +108,7 @@ impl Fleet {
         out
     }
 
-    fn wire(&self, lease: &mut Lease) {
+    pub(crate) fn wire(&self, lease: &mut Lease) {
         lease.followers = self.followers(lease.table);
         for input in &mut lease.inputs {
             let writes = |h: &&Held| crate::facts::writes(&h.lease).contains(&input.table);
@@ -192,7 +192,7 @@ impl Shared {
         let (g, table) = (lease.generation, lease.table);
         let Ok(tables) = self.catalog.tables().await else { return };
         lease.state.stores = tables.into_iter().filter_map(|t| Some((t.id, t.store?))).collect();
-        lease.state.manifests = fg_store::tables::manifest_files(&self.store, &lease.lance).await;
+        lease.state.manifests = crate::scan::manifest_files(&self.store, &lease.lance).await;
         populate_root_fences(&mut lease.state);
         let node = self.fleet.lock().unwrap().leases.get(&g).map(|h| h.node);
         if let Some(h) = lease.env.bundle.as_deref()
@@ -206,6 +206,7 @@ impl Shared {
         let fenced = {
             let mut fleet = self.fleet.lock().unwrap();
             fleet.sending.insert(g, stream.clone());
+            fleet.wire(&mut lease);
             !fleet.leases.contains_key(&g) || matches!(fleet.stealing.get(&g), Some(Stealing::Fenced))
         };
         if fenced {

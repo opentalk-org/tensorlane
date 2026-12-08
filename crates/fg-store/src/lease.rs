@@ -261,7 +261,7 @@ impl StoreLease {
 }
 
 /// Claims the store root for `project`: the marker `_fieldgraph.json` records the layout version
-/// (4) and the one project the root holds; another project fails naming the owner.
+/// (5) and the one project the root holds; another project fails naming the owner.
 pub async fn claim(store: &Store, project: &str) -> Result<()> {
     if store.claimed.get().is_some_and(|p| p == project) {
         return Ok(()); // requests.md `open.cluster`: a held root is not read again
@@ -273,7 +273,7 @@ pub async fn claim(store: &Store, project: &str) -> Result<()> {
 
 async fn claim_marker(store: &Store, project: &str) -> Result<()> {
     let (marker, inner) = (Path::from("_fieldgraph.json"), store.lance().inner.clone());
-    let mine = Bytes::from(serde_json::json!({ "layout": 4, "project": project }).to_string());
+    let mine = Bytes::from(serde_json::json!({ "layout": 5, "project": project }).to_string());
     // One round trip: the read ‖ a create only if still missing, so of two first openers one
     // holds the root. A loser that read before the winner wrote reads again.
     let (inner, marker) = (inner.as_ref(), &marker);

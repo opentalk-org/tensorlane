@@ -1,15 +1,17 @@
 //! Commit rounds: closure selection, validation, pipelined manifest/catalog commits, acks, and notices.
 
 use crate::Shared;
+use crate::catalog::RoundRecord;
+use crate::gc::compact;
 use crate::intake::{Intake, Pending, StreamId};
 pub use crate::pipeline::Flight;
+use crate::tables::{self as tables, Bases, Change, ERRORS, FileKind, FileRef};
 use crate::validate::{self, Cast, landed, provides, value_type};
 use arrow_schema::Schema;
 use fg_logic::commit;
 use fg_model::Result;
 use fg_model::ids::{FileId, JobId, Key, RowAddr, TableId};
 use fg_model::wire::{DataFile, ErrorKind, Part, Round};
-use fg_store::tables::{self, Change, FileKind, FileRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 use std::time::Duration;
@@ -127,7 +129,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     let held: BTreeSet<TableId> = taken.iter().map(|(id, _)| id.1).collect();
     let own: Vec<TableId> = held.iter().copied().filter(|t| !tickets.has(*t)).collect();
     let mut guards: BTreeMap<TableId, _> = own.iter().copied().zip(s.locks.lock(own.clone()).await).collect();
-    let (kept, mut bases) = (crate::resume::kept(s, &taken), fg_store::tables::Bases::new());
+    let (kept, mut bases) = (crate::resume::kept(s, &taken), Bases::new());
     let (hits, stored, unindexable, (yielding, mut compact_files)) = tokio::join!(
         validate::hits(&s.store, &s.catalog, &taken, &kept),
         validate::stored(s, &taken),
@@ -253,7 +255,7 @@ async fn commit_parts(
     jobs: &HashMap<StreamId, JobId>,
     deletes: &BTreeMap<TableId, Vec<RowAddr>>,
     (pre_moves, compact_files): (
-        &mut BTreeMap<TableId, fg_store::compact::Moves>,
+        &mut BTreeMap<TableId, compact::Moves>,
         &mut BTreeMap<TableId, Vec<fg_model::record::File>>,
     ),
     (tickets, bases, guards, open): crate::pipeline::Chain<'_>,
@@ -275,7 +277,7 @@ async fn commit_parts(
     let errors: Vec<_> =
         by_table.values().flatten().flat_map(|(j, p)| p.errors.iter().map(move |f| (*j, f))).collect();
     if let Some((job, _)) = errors.first() {
-        let t = fg_store::system::system_table(&s.catalog, fg_store::system::ERRORS).await?;
+        let t = tables::system_table(&s.catalog, ERRORS).await?;
         let files = errors.iter().map(|(_, f)| fragment(s, t, f)).collect::<Result<_>>()?;
         changes.push(Change { table: t, files, deletes: vec![], job: Some(*job) });
     }
@@ -285,7 +287,7 @@ async fn commit_parts(
         .flat_map(|(id, ps)| ps.iter().flat_map(move |p| p.part.packs.iter().map(move |f| (id.1, p, f))))
         .map(|(t, p, f)| crate::rows::pack_row((p.part.bundle != Some(f.id)).then_some(t), f))
         .collect();
-    let mut record = fg_store::catalog::RoundRecord { packs, retired, links, ..Default::default() };
+    let mut record = RoundRecord { packs, retired, links, ..Default::default() };
     for (id, ps) in kept {
         for p in ps {
             let (chains, links) = crate::chains::rows(id.1, jobs[id], &p.part, crate::jobs::now())?;

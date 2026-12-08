@@ -1,10 +1,11 @@
 //! Cell calls over real workers (this test binary, re-executed under the `rust-test` tag): out of
 //! memory, and commits while a row is still running.
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, cast::AsArray, types::Int64Type};
+use fg_coordinator::Catalog;
 use fg_embed::{Config, Embed};
 use fg_logic::ir::{BatchSpec, GraphSpec, OpSpec};
 use fg_model::{ids::Key, record::JobState, wire::Mark, wire::Msg};
-use fg_store::{catalog::Catalog, objstore::Store};
+use fg_store::objstore::Store;
 use std::{io::Write, process::Command, sync::Arc};
 const TEST: &str = "oom_sources_classify_alike";
 const SIZES: &str = "FG_TEST_OOM_SIZES";

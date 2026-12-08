@@ -1,25 +1,27 @@
 //! Local mode: coordinator and node wired in-process; first opener hosts via `host.lock`, later ones dial its socket.
 
 mod client;
+mod config;
+pub mod engine;
 pub mod lane;
+mod lane_bundle;
 mod lane_seed;
 pub mod lane_status;
+mod lane_store;
 pub mod py_deps;
-pub mod ve_engine;
-pub mod ve_shapes;
+pub mod shapes;
 
 pub use arrow_array::RecordBatch;
 pub use client::{Answer, Client, Reopen, dial_cluster, unexpected};
+pub use config::{Config, reads_itself, secret};
 pub use fg_node::Launcher;
-pub use fg_store::classify::reads_itself;
 
-use arrow_array::ArrayRef;
+use config::{cache_root, hash};
 use fg_coordinator::Coordinator;
 use fg_link::{Carrier, Faults, Link, Listener};
 use fg_model::config::Mode;
 use fg_model::{Error, Result};
 use fg_node::{Node, NodeConfig};
-use fg_store::{catalog::Catalog, objstore::Store};
 use futures::future::BoxFuture;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -28,102 +30,7 @@ use tokio::task::AbortHandle;
 
 const DIAL: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_millis(200);
-const LEASE_TTL: Duration = Duration::from_secs(15);
 const WINDOW: u64 = 64 << 20;
-
-#[derive(Clone)]
-pub struct Config {
-    pub store: Store,
-    pub catalog: Catalog,
-    pub launchers: Vec<Launcher>,
-    pub commit_interval: Duration,
-    pub nodes: usize,
-    pub lease_ttl: Duration,
-    pub hosting: Option<PathBuf>,
-}
-
-fn default_python() -> String {
-    if let Ok(p) = std::env::var("FG_PYTHON")
-        && !p.trim().is_empty()
-    {
-        return p;
-    }
-    if let Ok(v) = std::env::var("VIRTUAL_ENV") {
-        let cand = PathBuf::from(v).join("bin/python3");
-        if cand.is_file() {
-            return cand.display().to_string();
-        }
-    }
-    let seeds = [
-        std::env::current_dir().ok(),
-        std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)),
-    ];
-    for start in seeds.into_iter().flatten() {
-        let mut dir = Some(start.as_path());
-        while let Some(d) = dir {
-            for rel in [".venv/bin/python3", "python/.venv/bin/python3"] {
-                let cand = d.join(rel);
-                if cand.is_file() {
-                    return cand.display().to_string();
-                }
-            }
-            dir = d.parent();
-        }
-    }
-    "python3".into()
-}
-
-impl Config {
-    pub fn new(store: Store, catalog: Catalog) -> Config {
-        let env = fg_model::Config::from_env(Mode::Normal, |k| std::env::var(k).ok());
-        let commit_interval = env.map_or(Duration::from_secs(10), |c| c.commit_interval);
-        let launchers = vec![Launcher::python(&default_python())];
-        Config { store, catalog, launchers, commit_interval, nodes: 1, hosting: None, lease_ttl: LEASE_TTL }
-    }
-
-    pub async fn project(name: &str, store: Option<&str>) -> Result<Config> {
-        let var = |k: &str| std::env::var(k).ok();
-        let home = PathBuf::from(var("HOME").unwrap_or_default());
-        let location =
-            store.map_or_else(|| home.join(".fieldgraph").join(name).display().to_string(), str::to_owned);
-        let cache = cache_root().join("fieldgraph").join(name);
-        std::fs::create_dir_all(&cache).map_err(|e| Error::Failed(format!("{}: {e}", cache.display())))?;
-        if var("FG_NO_REGISTRY").as_deref() != Some("1") {
-            let (path, line) = (home.join(".fieldgraph/projects"), format!("{name}\t{location}"));
-            let _ = std::fs::create_dir_all(home.join(".fieldgraph"));
-            let lock = std::fs::File::create(home.join(".fieldgraph/projects.lock"));
-            let _held = lock.as_ref().map(std::fs::File::lock);
-            let known = std::fs::read_to_string(&path).unwrap_or_default();
-            if !known.lines().any(|l| l == line) {
-                let _ = std::fs::write(&path, format!("{known}{line}\n"));
-            }
-        }
-        Config::at(&location).await
-    }
-
-    pub async fn at(location: &str) -> Result<Config> {
-        let bad = |e: &dyn std::fmt::Display| Error::Invalid(format!("store {location}: {e}"));
-        let (store, catalog): (Store, PathBuf) = match location.split_once("://") {
-            Some(("s3", _)) => {
-                let eps: std::collections::BTreeMap<_, _> =
-                    std::env::vars().filter(|(k, _)| k.contains("ENDPOINT")).collect();
-                let dir = cache_root()
-                    .join("fieldgraph")
-                    .join(format!("{:016x}", hash(format!("{location} {eps:?}"))));
-                let budget = fg_model::Config::from_env(Mode::Normal, |k| std::env::var(k).ok())?.disk_cache;
-                let ranges = fg_store::objstore::DiskCache::open(&dir.join("ranges"), budget)?;
-                (Store::connect(location, &[])?.with_disk_cache(ranges), dir)
-            }
-            Some(("file", path)) => local(Path::new(path)).map_err(|e| bad(&e))?,
-            Some((scheme, _)) => return Err(bad(&format!("unknown scheme {scheme}"))),
-            None => local(Path::new(location)).map_err(|e| bad(&e))?,
-        };
-        std::fs::create_dir_all(&catalog).map_err(|e| bad(&e))?;
-        let hosting = catalog.join("host.lock");
-        let catalog = Catalog::open(&catalog.join("catalog.sqlite").display().to_string()).await?;
-        Ok(Config { hosting: Some(hosting), ..Config::new(store, catalog) })
-    }
-}
 
 pub struct Embed {
     client: Client,
@@ -134,11 +41,6 @@ struct Opener {
     config: Config,
     host: Mutex<Option<Host>>,
     readonly: bool,
-}
-
-fn cache_root() -> PathBuf {
-    let home = || PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache");
-    std::env::var("XDG_CACHE_HOME").map_or_else(|_| home(), PathBuf::from)
 }
 
 struct Host {
@@ -218,7 +120,7 @@ impl Embed {
             true => Client::reopening(link, opener.clone()),
             false => Client::new(link),
         }
-        .with_catalog(opener.config.catalog.clone());
+        .with_local(opener.config.catalog.clone(), opener.config.store.clone());
         Ok(Embed { client, opener })
     }
 
@@ -407,26 +309,7 @@ async fn accept(
     }
 }
 
-fn hash(id: String) -> u64 {
-    let key = fg_model::ids::Key::derive(fg_model::ids::Domain::Link, &[id.as_bytes()]);
-    u64::from_le_bytes(key.0[..8].try_into().expect("8 bytes"))
-}
-
-fn local(dir: &Path) -> Result<(Store, PathBuf)> {
-    let io = |e: std::io::Error| Error::Invalid(e.to_string());
-    std::fs::create_dir_all(dir).map_err(io)?;
-    let dir = dir.canonicalize().map_err(io)?;
-    let fs = object_store::local::LocalFileSystem::new_with_prefix(&dir)
-        .map_err(|e| Error::Invalid(e.to_string()))?;
-    Ok((Store::new(Arc::new(fs), &format!("file://{}", dir.display()))?, dir.join("_catalog")))
-}
-
 fn nonce() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-pub fn secret(value: &str) -> RecordBatch {
-    let value: ArrayRef = Arc::new(arrow_array::StringArray::from(vec![value]));
-    RecordBatch::try_from_iter([("value", value)]).expect("one column")
 }

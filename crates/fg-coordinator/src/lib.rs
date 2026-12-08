@@ -29,9 +29,23 @@ pub mod round;
 mod rows;
 mod server;
 pub use server::serve;
+mod blobs;
+pub mod catalog;
+mod catalog_ops;
+mod catalog_put;
+mod gc;
+mod scan;
+mod sql_srv;
+mod sql_tbl;
+mod stage;
+mod sys_tbl;
 mod system;
+mod tables;
 pub mod validate;
 mod values;
+
+pub use catalog::Catalog;
+pub use sql_srv::Fleet;
 
 use arrow_array::RecordBatch;
 use blocks::Blocks;
@@ -40,7 +54,7 @@ use fg_model::Result;
 use fg_model::ids::{GenId, JobId, Key, TableId};
 use fg_model::record::JobState;
 use fg_model::wire::{Ended, ErrorKind, Notice, Outcome, Reply, Rpc};
-use fg_store::{catalog::Catalog, objstore::Store};
+use fg_store::objstore::Store;
 use intake::Intake;
 pub use jobs::ControlError;
 use jobs::{Count, Event, Jobs};
@@ -120,7 +134,7 @@ pub(crate) struct Shared {
     wake: Arc<Notify>,
     hellos: Notify,
     node_gcs: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<String>>>,
-    projects: OnceLock<Arc<dyn fg_store::serve::Fleet>>,
+    projects: OnceLock<Arc<dyn Fleet>>,
     closed: AtomicBool,
     started: AtomicU64,
     ended: AtomicU64,
@@ -143,7 +157,7 @@ impl Coordinator {
     /// Starts the coordinator over a store and catalog, failing unfinished jobs from prior hosts.
     pub async fn open(store: Store, catalog: Catalog, config: Config) -> Result<Coordinator> {
         catalog.fail_unfinished().await?;
-        fg_store::placement::load(&store, &catalog).await?;
+        gc::placement::load(&store, &catalog).await?;
         let blocks = Blocks::new(catalog.clone());
         let s = Arc::new(Shared {
             store,
@@ -190,7 +204,7 @@ impl Coordinator {
         Ok(self.0.status(job, control::Wait::End).await?.0)
     }
 
-    pub fn set_projects(&self, projects: Arc<dyn fg_store::serve::Fleet>) {
+    pub fn set_projects(&self, projects: Arc<dyn Fleet>) {
         let _ = self.0.projects.set(projects);
     }
 
@@ -331,16 +345,16 @@ impl Shared {
         let Some(location) = location else { return Ok(()) };
         let t = match self.catalog.table_id(name).await? {
             None => {
-                fg_store::placement::open(location).await?;
+                gc::placement::open(location).await?;
                 self.blocks.table(name, fg_model::record::TableKind::Editable).await?
             }
-            Some(t) if fg_store::placement::placed(&self.catalog, t).await?.as_deref() == Some(location) => {
+            Some(t) if gc::placement::placed(&self.catalog, t).await?.as_deref() == Some(location) => {
                 return Ok(());
             }
             Some(_) => self.idle(name).await?,
         };
         let _lock = self.locks.lock([t]).await;
-        fg_store::placement::place(&self.store, &self.catalog, t, location).await
+        gc::placement::place(&self.store, &self.catalog, t, location).await
     }
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use fg_store::catalog::Catalog;
+use crate::catalog::Catalog;
 
 async fn catalog(dir: &tempfile::TempDir) -> Catalog {
     Catalog::open(dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap()
@@ -62,20 +62,19 @@ async fn each_writer_keeps_its_own_rank_and_leases_get_fresh_blocks() {
 
 #[tokio::test]
 async fn unrecorded_edits_reach_the_edit_log_within_their_bound_and_an_ack_waits_for_it() {
-    use fg_store::reconcile::{CatalogEdit as E, PROJECT};
+    use crate::catalog_put::{CatalogEdit as E, PROJECT};
     let (c, store) = crate::leases::tests::coordinator().await;
-    let log = store.dir.path().join("_catalog/edits");
-    let objects = || std::fs::read_dir(&log).map_or(0, |d| d.count());
+    let pending = async || c.0.blocks.unrecorded.lock().await.edits.len();
     let (token, _) = fg_store::auth::mint(fg_model::rpc::TokenKind::Client, None, &[], None);
     store.faults.take_requests();
     let since = std::time::Instant::now();
     defer(&c.0, vec![(PROJECT, E::Token(token.clone()))]).await.unwrap();
-    assert_eq!((store.faults.take_requests(), objects()), (vec![], 0), "a deferred edit waits");
-    fg_testkit::eventually(UNRECORDED_FOR * 5, async || objects() == 1).await;
+    assert_eq!((store.faults.take_requests(), pending().await), (vec![], 1), "a deferred edit waits");
+    fg_testkit::eventually(UNRECORDED_FOR * 5, async || pending().await == 0).await;
     assert!(since.elapsed() >= UNRECORDED_FOR, "recorded once the bound passed, not before");
     let revoked = fg_model::fleet::Token { revoked: Some(crate::jobs::now()), ..token };
     edit(&c.0, vec![(PROJECT, E::Token(revoked))]).await.unwrap();
-    assert_eq!(objects(), 2, "an admin edit is in the store when its call returns");
+    assert_eq!(pending().await, 0, "an admin edit is flushed when its call returns");
 }
 
 #[tokio::test]
@@ -84,7 +83,7 @@ async fn a_run_bundle_no_pack_holds_is_put_by_the_lease_it_rides_not_by_the_run(
     use fg_model::{ids::GenId, wire::Carried};
     let (c, store) = crate::leases::tests::coordinator().await;
     let bytes = b"a zstd tar".as_slice();
-    let hash = fg_store::blobs::hash(bytes);
+    let hash = crate::blobs::hash(bytes);
     let hashes: ArrayRef = std::sync::Arc::new(StringArray::from(vec![hash.as_str()]));
     let data: ArrayRef = std::sync::Arc::new(LargeBinaryArray::from_vec(vec![bytes]));
     let rows = arrow_array::RecordBatch::try_from_iter([("hash", hashes), ("bytes", data)]).unwrap();
@@ -129,7 +128,7 @@ async fn a_job_cancelled_before_any_output_still_stores_its_bundle() {
     let at = c.0.blob_at(&crate::leases::tests::bundle()).await.unwrap().expect("run history holds the code");
     let span = fg_model::formats::blob_span(&at);
     assert_eq!(
-        &fg_store::blobs::read(&c.0.store, span, 0..span.len).await.unwrap()[..],
+        &crate::blobs::read(&c.0.store, span, 0..span.len).await.unwrap()[..],
         crate::leases::tests::BUNDLE
     );
 }
@@ -163,25 +162,22 @@ async fn a_round_notice_carries_the_manifests_of_followed_tables_only() {
 
 #[tokio::test]
 async fn an_edit_round_carries_the_unrecorded_project_edits() {
-    use fg_store::reconcile::{CatalogEdit as E, PROJECT};
-    let (c, store) = crate::leases::tests::coordinator().await;
-    let log = store.dir.path().join("_catalog/edits");
+    use crate::catalog_put::{CatalogEdit as E, PROJECT};
+    let (c, _store) = crate::leases::tests::coordinator().await;
     let (token, _) = fg_store::auth::mint(fg_model::rpc::TokenKind::Client, None, &[], None);
     defer(&c.0, vec![(PROJECT, E::Token(token))]).await.unwrap(); // as a define's client packs
     let id: arrow_array::ArrayRef = std::sync::Arc::new(arrow_array::StringArray::from(vec!["a"]));
     let rows = arrow_array::RecordBatch::try_from_iter([("_id", id)]).unwrap();
     let frames = Box::pin(futures::stream::iter([Ok(rows)]));
     crate::literal::define(&c.0, "t", &Default::default(), frames).await.unwrap();
-    flush(&c.0).await.unwrap();
-    assert_eq!(std::fs::read_dir(&log).map_or(0, |d| d.count()), 0, "the define's manifest holds them");
+    assert!(c.0.blocks.unrecorded.lock().await.edits.is_empty(), "the define's round carried them");
 }
 
 #[tokio::test]
 async fn unrecorded_edits_wait_one_commit_interval_more_for_a_due_round() {
-    use fg_store::reconcile::{CatalogEdit as E, PROJECT};
-    let (c, store) = crate::leases::tests::coordinator().await;
-    let log = store.dir.path().join("_catalog/edits");
-    let objects = || std::fs::read_dir(&log).map_or(0, |d| d.count());
+    use crate::catalog_put::{CatalogEdit as E, PROJECT};
+    let (c, _store) = crate::leases::tests::coordinator().await;
+    let pending = async || c.0.blocks.unrecorded.lock().await.edits.len();
     let (token, _) = fg_store::auth::mint(fg_model::rpc::TokenKind::Client, None, &[], None);
     defer(&c.0, vec![(PROJECT, E::Token(token))]).await.unwrap();
     let mut grant = IdGrant::default();
@@ -190,7 +186,7 @@ async fn unrecorded_edits_wait_one_commit_interval_more_for_a_due_round() {
     c.0.intake.lock().unwrap().accept(crate::intake::tests::part(1, 7, 1, &[15])).unwrap();
     c.0.blocks.unrecorded.lock().await.since = Some(std::time::Instant::now() - UNRECORDED_FOR);
     flush_old(&c.0).await.unwrap();
-    assert_eq!(objects(), 0, "the round its parts are due in carries them");
+    assert_eq!(pending().await, 1, "the round its parts are due in carries them");
     c.0.intake.lock().unwrap().drop_pending(GenId(1));
     let lease = fg_model::lease::Lease::new(
         JobId(1),
@@ -201,10 +197,10 @@ async fn unrecorded_edits_wait_one_commit_interval_more_for_a_due_round() {
     );
     c.0.fleet.lock().unwrap().leases.insert(GenId(1), crate::leases::Held { node: 1, stream: None, lease });
     flush_old(&c.0).await.unwrap();
-    assert_eq!(objects(), 0, "a running lease's round carries them too");
+    assert_eq!(pending().await, 1, "a running lease's round carries them too");
     c.0.fleet.lock().unwrap().leases.clear();
     flush_old(&c.0).await.unwrap();
-    assert_eq!(objects(), 1, "with no round due, the log takes them past the bound");
+    assert_eq!(pending().await, 0, "with no round due, the log takes them past the bound");
 }
 
 #[tokio::test]
@@ -229,7 +225,7 @@ async fn a_submit_makes_the_system_tables_without_logging_their_rows() {
     let (c, _store) = crate::leases::tests::coordinator().await;
     crate::leases::tests::run(&c).await; // cold: its lease waits for a node
     let mut made = vec![];
-    for name in [fg_store::system::ERRORS, fg_store::system::CALLS, fg_store::system::LOGS] {
+    for name in [crate::tables::ERRORS, crate::tables::CALLS, crate::tables::LOGS] {
         made.push(c.0.catalog.table_id(name).await.unwrap().expect("made with the submit"));
     }
     // A table's first manifest carries its row; one never written is not logged (contracts.md §8.16),

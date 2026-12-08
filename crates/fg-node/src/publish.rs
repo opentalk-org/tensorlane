@@ -1,5 +1,6 @@
 //! Publisher (core-model §3): writes fragments/cell runs to object store and publishes parts on `(generation, table)`.
 
+use crate::storage::{self, FileKind, FileRef, Ref};
 use crate::upload::{Held, Outbox};
 use arrow_array::RecordBatch;
 use fg_link::Stream;
@@ -9,11 +10,7 @@ use fg_model::ids::{FileId, GenId, JobId, Key, Pos, TableId};
 use fg_model::wire::{
     CellFile, ChainRecord, Ids, LinkRecord, Msg, ParentRecord, Part, Refused, Round, ValueRecord,
 };
-use fg_store::{
-    cellrun_io::Ref,
-    objstore::Store,
-    tables::{FileKind, FileRef},
-};
+use fg_store::objstore::Store;
 use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -216,7 +213,7 @@ impl Publisher {
 
     fn sealed(&mut self, id: FileId, batches: Vec<RecordBatch>) -> Result<()> {
         let rows = lance::deps::datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
-        let keys = rows.column_by_name("_id").map(|c| fg_store::tables::id_keys(c)).transpose()?;
+        let keys = rows.column_by_name("_id").map(|c| storage::id_keys(c)).transpose()?;
         let list = rows.column_by_name("_pos").and_then(|p| p.as_any().downcast_ref());
         let positions = list.map(Pos::from_arrow).transpose()?;
         if let (Some(keys), Some(positions)) = (keys, positions) {
@@ -226,7 +223,7 @@ impl Publisher {
             self.ids.1.push((id, take_record_batch(&rows.project(&cols)?, &all)?));
         }
         let (store, t, index) = (self.store.clone().expect("appended"), self.table, self.index.clone());
-        let write = async move { fg_store::tables::write_indexed(&store, t, id, &rows, (&index, &[])).await };
+        let write = async move { storage::write_indexed(&store, t, id, &rows, &index).await };
         self.writing.push((id, tokio::spawn(async move { Ok(Entry::File(data_file(id, write.await?))) })));
         Ok(())
     }
@@ -241,7 +238,7 @@ impl Publisher {
         let bytes = run.values.get_array_memory_size() as u64 + 21 * run.keys.len() as u64;
         let (id, store, t, refs) = (self.room(bytes).await?, store.clone(), self.table, refs.to_vec());
         let write = async move {
-            let file = fg_store::cellrun_io::write_with_refs(&store, t, id, &run, &refs).await?;
+            let file = storage::write_cell_run(&store, t, id, &run, &refs).await?;
             let mut cell = crate::sink::cell_file(&file)?;
             (cell.refs, cell.recipe, cell.reads, cell.whole) =
                 (refs.len() as u64, recipe, vec![run.fragment], whole);
@@ -382,7 +379,7 @@ impl Publisher {
 }
 
 #[path = "blobs.rs"]
-mod blobs;
+pub(crate) mod blobs;
 #[path = "packs.rs"]
 mod packs;
 pub(crate) use crate::reuse::{Flushed, Writer};

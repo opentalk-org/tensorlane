@@ -1,201 +1,286 @@
-use super::*;
-use serde_json::json;
+use crate::commit::StoreCatalog;
+use crate::objstore::Store;
+use crate::sql::*;
+use crate::store::{compute_group_stats, read_group, record_run_snapshot, write_edge, write_group};
+use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use fg_model::edge::{DelBitmap, GroupStats};
+use fg_model::ids::{Domain, Key};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[tokio::test]
-async fn rewrite_versions_and_params() {
-    let named = json!({"n": 3, "who": "o'k", "on": true});
-    let named = Params::Named(named.as_object().unwrap().clone());
-    let positional = Params::Positional(vec![json!(1.5), json!(null)]);
-    let none = &Params::None;
-    let cases = [
-        ("SELECT * FROM t FOR VERSION AS OF 3", none, r#"SELECT * FROM "t@3""#),
-        ("select x from t for version as of 'job-7'", none, r#"select x from "t@job-7""#),
-        ("SELECT * FROM t FOR VERSION AS OF 'call-9' , u", none, r#"SELECT * FROM "t@call-9" , u"#),
-        ("SELECT * FROM t FOR VERSION AS OF 'best'", none, r#"SELECT * FROM "t@best""#),
-        ("SELECT n = :n AND who = :who AND :on", &named, "SELECT n = 3 AND who = 'o''k' AND TRUE"),
-        ("SELECT $1, $2", &positional, "SELECT 1.5, NULL"),
-        ("SELECT ?, ?", &positional, "SELECT 1.5, NULL"),
-        ("SELECT x::int, 'a''b'", none, "SELECT x::int, 'a''b'"),
-        // Placeholders only where the tokenizer sees one: never in strings, comments or slices.
-        ("SELECT ':n', '$1', '?' -- :n $1 ?\n, 1", &named, "SELECT ':n', '$1', '?' -- :n $1 ?\n, 1"),
-        (
-            "SELECT a[1:n], a[:n] FROM t WHERE x IN (:n, :n)",
-            &named,
-            "SELECT a[1:n], a[:n] FROM t WHERE x IN (3, 3)",
-        ),
-        ("SELECT * FROM public.t FOR VERSION AS OF 3", none, r#"SELECT * FROM public."t@3""#),
-        (r#"SELECT * FROM t FOR VERSION AS OF 'a"b'"#, none, r#"SELECT * FROM "t@a""b""#),
-    ];
-    for (sql, params, want) in cases {
-        assert_eq!(rewrite(sql, params).unwrap(), want, "{sql}");
-    }
-    assert!(rewrite("SELECT :missing", &named).is_err());
-    assert!(rewrite("SELECT * FROM t FOR VERSION AS OF x", none).is_err());
-    let pinned = crate::sqltext::pinned("SELECT * FROM t FOR VERSION AS OF 2 JOIN u ON $1", &positional);
-    assert_eq!(pinned.unwrap(), [("t".to_owned(), "2".to_owned())], "what GC keeps for a stored view");
-    assert!(matches!(Params::from_json("[1]"), Ok(Params::Positional(_))) && Params::from_json("3").is_err());
-    let s = fg_testkit::TempStore::default();
-    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
-    let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
-    catalog.create_table("t").await.unwrap();
-    let writes = ["CREATE TABLE z AS SELECT 1", "INSERT INTO t VALUES (1, 2)", "DELETE FROM t", "SET x = 1"];
-    for q in writes.into_iter().chain(["EXPLAIN DELETE FROM t", "SHOW TABLES", "DESCRIBE t"]) {
-        let err = query(&store, &catalog, q).await.unwrap_err().to_string();
-        let named = q.trim_start_matches("EXPLAIN ").split_whitespace().take(2).all(|w| err.contains(w));
-        assert!(err.contains("SQL is read-only") && named, "non-queries are rejected, named: {q}: {err}");
-    }
-    assert!(!query(&store, &catalog, "EXPLAIN ANALYZE SELECT * FROM t").await.unwrap().is_empty());
-    let cases = [
-        ("SELECT * FROM t", "_id"),
-        ("SELECT _job, * FROM t", "_job,_id"),
-        ("EXPLAIN SELECT * FROM t", "plan_type,plan"),
-        ("SELECT *, _pos FROM t AS a ORDER BY _pos", "_id,_pos"),
-        ("SELECT a.* FROM t a JOIN fg.tables USING (_id)", "_id"),
-        ("WITH t AS (SELECT _pos FROM t) SELECT * FROM t", "_pos"),
-        ("SELECT table_name FROM information_schema.tables", "table_name"),
-        (
-            "SELECT * FROM (SELECT * FROM fg.versions) EXCEPT SELECT * FROM fg.versions",
-            "table_name,version,job,committed,rows,_id",
-        ),
-    ];
-    for (q, want) in cases {
-        let df = plan(&store, &catalog, &Default::default(), q, none).await.unwrap();
-        let fields: Vec<&str> = df.schema().fields().iter().map(|f| f.name().as_str()).collect();
-        assert_eq!(fields.join(","), want, "{q}");
-    }
-    // `*` hides system columns over any FROM item the planner resolves (R1-13).
-    catalog.create_table("Upper").await.unwrap();
-    let anywhere = [
-        "SELECT * FROM (t JOIN fg.tables USING (_id))",
-        "SELECT * FROM (SELECT * FROM t)",
-        "SELECT * FROM t CROSS JOIN unnest(make_array(1, 2))",
-        "SELECT * FROM public.t",
-        "SELECT * FROM datafusion.public.t",
-        r#"SELECT * FROM "Upper""#,
-        r#"SELECT u.* FROM "Upper" AS u"#,
-        "SELECT * FROM Upper", // names match as written, as `p.get` and `p.table` name them
-    ];
-    for q in anywhere {
-        let df = plan(&store, &catalog, &Default::default(), q, none).await.unwrap();
-        let shown: Vec<&str> = df.schema().fields().iter().map(|f| f.name().as_str()).collect();
-        assert!(
-            shown.contains(&"_id") && shown.iter().all(|f| !f.starts_with('_') || *f == "_id"),
-            "{q}: {shown:?}"
-        );
-    }
-}
+async fn sql_provider_projection_pushdown_zone_map_pruning_and_fast_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
 
-#[test]
-fn a_blob_column_reads_as_its_hash() {
-    use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, Int64Array, StringArray, StructArray};
-    use arrow_schema::{DataType, Field, Fields, Schema};
-    use std::sync::Arc;
-    let fields = Fields::from(vec![
-        Field::new("hash", DataType::Utf8, true),
-        Field::new("name", DataType::Utf8, true),
-        Field::new("at", DataType::FixedSizeBinary(16), true),
-    ]);
-    let at = FixedSizeBinaryArray::try_from_sparse_iter_with_size([Some([1u8; 16]), None].into_iter(), 16)
+    // Group 1: low mos (max 3.5) — intentionally NOT written to store so any read would fail!
+    let g1 = Key::derive(Domain::Group, &[b"pruned_group_1"]);
+    let missing_edge = Key::derive(Domain::Edge, &[b"missing_mos"]);
+    let st1 =
+        GroupStats { group: g1, row_count: 2, min_f64: Some(3.1), max_f64: Some(3.5), ..Default::default() };
+
+    // Group 2: high mos (max 4.8), 2 rows, row 0 deleted!
+    let base_schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
+    let b2 = RecordBatch::try_new(base_schema.clone(), vec![Arc::new(StringArray::from(vec!["fox", "owl"]))])
         .unwrap();
-    let hashes: ArrayRef = Arc::new(StringArray::from(vec![Some("ab"), None]));
-    let names: ArrayRef = Arc::new(StringArray::from(vec![Some("a.zip"), None]));
-    let blob =
-        StructArray::new(fields.clone(), vec![hashes, names, Arc::new(at)], Some(vec![true, false].into()));
-    let tag = std::collections::HashMap::from([("fg".to_owned(), "blob".to_owned())]);
-    let f = Field::new("f", DataType::Struct(fields), true).with_metadata(tag);
-    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true), f]));
-    let x: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
-    let batch = RecordBatch::try_new(schema, vec![x.clone(), Arc::new(blob)]).unwrap();
-    let out = blob_hashes(batch).unwrap();
-    assert_eq!(out.schema().field(1), &Field::new("f", DataType::Utf8, true), "no struct, no tag");
-    assert_eq!((out.column(0), out.column(1).is_null(1)), (&x, true));
-    assert_eq!(out.column(1).as_any().downcast_ref::<StringArray>().unwrap().value(0), "ab");
-}
+    let (g2, _) = write_group(&store, &b2).await.unwrap();
+    let mos_schema = Arc::new(Schema::new(vec![Field::new("mos", DataType::Float64, false)]));
+    let m2 = RecordBatch::try_new(mos_schema, vec![Arc::new(Float64Array::from(vec![4.2, 4.8]))]).unwrap();
+    let edge_mos = Key::derive(Domain::Edge, &[b"mos"]);
+    write_edge(&store, edge_mos, g2, &m2).await.unwrap();
+    let st2 = compute_group_stats(g2, &m2, 0);
 
-#[test]
-fn a_table_ref_keeps_case_and_puts_system_tables_in_fg() {
-    // Parts writing `fg.calls` were validated against a bare `"fg.calls"`, a table no session has.
-    use datafusion::common::TableReference;
-    assert_eq!(table_ref("fg.calls"), TableReference::partial("fg", "calls"));
-    assert_eq!(table_ref("Tin"), TableReference::bare("Tin"));
-}
+    let full_schema = Arc::new(Schema::new(vec![
+        Field::new("text", DataType::Utf8, false),
+        Field::new("mos", DataType::Float64, false),
+    ]));
+    let spec = TableSpec {
+        schema: full_schema.clone(),
+        base_cols: vec!["text".into()],
+        groups: vec![
+            GroupBinding {
+                group: g1,
+                del_bitmap: DelBitmap::Empty,
+                mask_bits: None,
+                stats: BTreeMap::from([("mos".into(), st1)]),
+                edge_overrides: BTreeMap::from([("mos".into(), EdgeSource::EdgeFile(missing_edge))]),
+            },
+            GroupBinding {
+                group: g2,
+                del_bitmap: DelBitmap::from_offsets(vec![0]), // "fox" deleted!
+                mask_bits: None,
+                stats: BTreeMap::from([("mos".into(), st2)]),
+                edge_overrides: BTreeMap::from([("mos".into(), EdgeSource::EdgeFile(edge_mos))]),
+            },
+        ],
+    };
 
-#[test]
-fn a_view_is_its_canonical_statement() {
-    let plain = canonical("SELECT _id, x FROM t", &Params::None).unwrap();
-    let reformatted = "-- Rows of t.\nselect _id,\n       x  FROM t  -- all of them\n";
-    assert_eq!(canonical(reformatted, &Params::None).unwrap(), plain, "whitespace, comments, keyword case");
-    let pinned = canonical(
-        "SELECT _id FROM Tin FOR VERSION AS OF $1 WHERE x > $2",
-        &Params::from_json("[3, 1]").unwrap(),
-    );
-    assert_eq!(pinned.unwrap(), r#"SELECT _id FROM "Tin@3" WHERE x > 1"#, "names as written, params bound");
-    assert!(canonical("SELECT 1; SELECT 2", &Params::None).is_err());
+    // Tier 1 fast_count fast path in query_ve_sql answers COUNT(*) in RAM without touching g1!
+    assert_eq!(spec.fast_count(), Some(3));
+    let tables = BTreeMap::from([("clips".into(), spec.clone())]);
+    let cnt = query_ve_sql(&store, &tables, "SELECT COUNT(*) FROM clips").await.unwrap();
+    let cnt_val = cnt[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+    assert_eq!(cnt_val, 3);
+
+    // GroupTableProvider zone-map pruning skips g1 completely (0 GETs on missing g1) and returns only "owl"!
+    let res = query_ve_sql(&store, &tables, "SELECT text FROM clips WHERE mos > 4.0").await.unwrap();
+    assert_eq!(res[0].num_rows(), 1);
+    assert_eq!(res[0].column(0).as_any().downcast_ref::<StringArray>().unwrap().value(0), "owl");
+
+    // GroupTableProvider projection pushdown: selecting ONLY `text` on g2 never touches a missing `mos` edge!
+    let proj_spec = TableSpec {
+        schema: full_schema,
+        base_cols: vec!["text".into()],
+        groups: vec![GroupBinding {
+            group: g2,
+            del_bitmap: DelBitmap::from_offsets(vec![0]),
+            mask_bits: None,
+            stats: BTreeMap::new(),
+            edge_overrides: BTreeMap::from([("mos".into(), EdgeSource::EdgeFile(missing_edge))]),
+        }],
+    };
+    let proj_tables = BTreeMap::from([("clips".into(), proj_spec)]);
+    let proj_res = query_ve_sql(&store, &proj_tables, "SELECT text FROM clips").await.unwrap();
+    assert_eq!(proj_res[0].num_rows(), 1);
+    assert_eq!(proj_res[0].column(0).as_any().downcast_ref::<StringArray>().unwrap().value(0), "owl");
 }
 
 #[tokio::test]
-async fn an_ordered_scan_reads_its_fragments_concurrently_and_merges_them_without_copying() {
-    // 2 MiB that do not compress.
-    let noise = |seed: i64| {
-        let mut x = seed as u64 * 2654435761 + 1;
-        (0..1 << 21)
-            .map(|_| {
-                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                (x >> 56) as u8
-            })
-            .collect::<Vec<u8>>()
+async fn sql_time_travel_for_version_as_of_and_dense_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
+    let cat = StoreCatalog::open_memory().await.unwrap();
+
+    let schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
+    let b1 = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec!["v1_a", "v1_b"]))])
+        .unwrap();
+    let (g1, st1) = write_group(&store, &b1).await.unwrap();
+    let b2 =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec!["v2_only"]))]).unwrap();
+    let (g2, st2) = write_group(&store, &b2).await.unwrap();
+
+    let g1_bind = GroupBinding {
+        group: g1,
+        del_bitmap: DelBitmap::Empty,
+        mask_bits: None,
+        stats: BTreeMap::from([("text".into(), st1)]),
+        edge_overrides: BTreeMap::new(),
     };
-    // A scan in `_pos` order must not pay a round trip per fragment (a 64 MiB literal is 3) nor
-    // copy fragments that are already in order, and fragments out of order still read sorted.
-    let s = fg_testkit::TempStore::default();
-    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
-    let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
-    let rows = |at: Vec<i64>| {
-        let id: arrow_array::ArrayRef =
-            Arc::new(arrow_array::StringArray::from_iter_values(at.iter().map(|i| format!("r{i}"))));
-        let pos: Vec<fg_model::ids::Pos> = at.iter().map(|i| fg_model::ids::Pos(vec![0, *i])).collect();
-        let pos: arrow_array::ArrayRef = Arc::new(fg_model::ids::Pos::to_arrow(&pos));
-        let b: arrow_array::ArrayRef =
-            Arc::new(arrow_array::BinaryArray::from_iter_values(at.iter().map(|i| noise(*i))));
-        RecordBatch::try_from_iter([("_id", id), ("_pos", pos), ("b", b)]).unwrap()
+    let snap: RunSnapshot = BTreeMap::from([("clips".into(), vec![g1_bind])]);
+    record_run_snapshot(&store, &cat, "run-1", "proj", serde_json::to_vec(&snap).unwrap(), false, 100)
+        .await
+        .unwrap();
+
+    // Current table points to g2 ("v2_only"), while FOR VERSION AS OF 'run-1' reads g1 ("v1_a", "v1_b").
+    let cur_tables = BTreeMap::from([(
+        "clips".into(),
+        TableSpec {
+            schema: schema.clone(),
+            base_cols: vec!["text".into()],
+            groups: vec![GroupBinding {
+                group: g2,
+                del_bitmap: DelBitmap::Empty,
+                mask_bits: None,
+                stats: BTreeMap::from([("text".into(), st2)]),
+                edge_overrides: BTreeMap::new(),
+            }],
+        },
+    )]);
+    let hist = query_ve_sql_at_version(
+        &store,
+        &cat,
+        &cur_tables,
+        "SELECT text FROM clips FOR VERSION AS OF 'run-1'",
+    )
+    .await
+    .unwrap();
+    let vals: Vec<&str> = hist
+        .iter()
+        .flat_map(|b| {
+            let a = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+            (0..a.len()).map(|i| a.value(i)).collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(vals, vec!["v1_a", "v1_b"]);
+
+    // <5% dense compaction helper writes a compact dense group for selective masks.
+    let big_vals: Vec<String> = (0..100).map(|i| format!("row_{i}")).collect();
+    let big = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(big_vals))]).unwrap();
+    let mask = ComposedMask::evaluate(None, 100, |i| i == 7 || i == 42);
+    assert!(mask.needs_dense_compaction);
+    let (dense_g, dense_st) = compact_dense_group(&store, &big, &mask).await.unwrap().unwrap();
+    assert_eq!(dense_st.row_count, 2);
+    assert_eq!(read_group(&store, dense_g).await.unwrap()[0].num_rows(), 2);
+}
+
+#[test]
+fn parent_deletions_masks_partial_aggs_partitioned_state_and_bloom_join() {
+    let offs = fg_model::edge::ChildEndOffsets::from_counts(&[2, 3, 1, 4]);
+    assert_eq!(propagate_parent_deletions(&offs, &[1, 3]), vec![2, 3, 4, 6, 7, 8, 9]);
+
+    let parent = vec![true, false, true, false, false, false, false, false, false, false];
+    let mut evaluated = Vec::new();
+    let m = ComposedMask::evaluate(Some(&parent), 100, |i| {
+        evaluated.push(i);
+        i == 2
+    });
+    assert_eq!(evaluated, vec![0, 2]);
+    assert!(m.needs_dense_compaction);
+
+    let mut a = PartialAgg::default();
+    for v in [1.0, 2.0, 3.0, 4.0] {
+        a.apply_insert(v);
+    }
+    assert_eq!(a.apply_delete(2.0), AggUpdate::Updated);
+    assert_eq!(a.apply_delete(4.0), AggUpdate::NeedsRecompute);
+    let mut b = PartialAgg::default();
+    b.apply_insert(f64::NAN);
+    assert_eq!(b.apply_delete(f64::NAN), AggUpdate::NeedsRecompute);
+
+    // P-bucket Stage-2 PartitionedAggState + HAVING filter.
+    let mut state = PartitionedAggState::new(8);
+    state.apply_insert("en", 2.0);
+    state.apply_insert("en", 4.0);
+    state.apply_insert("en", 6.0);
+    state.apply_insert("pl", 1.0);
+    assert_eq!(state.apply_delete("en", 4.0), AggUpdate::Updated);
+    let mut extra = PartialAgg::default();
+    extra.apply_insert(10.0);
+    state.merge_partial("en", &extra);
+    let en = state.get("en").unwrap();
+    assert_eq!(en.count, 3);
+    assert_eq!(en.avg(), Some(6.0));
+    let high = state.having(|agg| agg.avg().is_some_and(|v| v > 5.0));
+    assert_eq!(high.len(), 1);
+    assert_eq!(high[0].0, "en");
+
+    let d1 = local_pre_dedup(["en", "en", "pl"]);
+    let d2 = local_pre_dedup(["pl", "de"]);
+    assert_eq!(merge_distinct(&[d1, d2]).len(), 3);
+
+    let g1 = Key::derive(Domain::Group, &[b"g1"]);
+    let g2 = Key::derive(Domain::Group, &[b"g2"]);
+    let k_alice = Key::derive(Domain::Id, &[b"alice"]);
+    let k_bob = Key::derive(Domain::Id, &[b"bob"]);
+    let affected =
+        left_join_affected_groups(&[(g1, [k_alice].into()), (g2, [k_bob].into())], &[k_bob].into());
+    assert_eq!(affected, vec![g2]);
+}
+
+#[tokio::test]
+async fn sql_functions_dotted_catalogs_and_multibatch_epack_concat() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
+
+    // Base group with 2 base columns; we will project only `meta` to exercise read_group_projected.
+    let base_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("meta", DataType::Utf8, false),
+    ]));
+    let base = RecordBatch::try_new(
+        base_schema,
+        vec![
+            Arc::new(Int64Array::from(vec![10, 20, 30])),
+            Arc::new(StringArray::from(vec![r#"{"k":"a"}"#, r#"{"k":"b"}"#, r#"{"k":"c"}"#])),
+        ],
+    )
+    .unwrap();
+    let (g, _) = write_group(&store, &base).await.unwrap();
+
+    // Multi-batch IPC payload (2 batches: 2 rows + 1 row = 3 rows) packed into an .epack!
+    let score_sc = Arc::new(Schema::new(vec![Field::new("score", DataType::Int64, false)]));
+    let s1 =
+        RecordBatch::try_new(score_sc.clone(), vec![Arc::new(Int64Array::from(vec![100, 200]))]).unwrap();
+    let s2 = RecordBatch::try_new(score_sc.clone(), vec![Arc::new(Int64Array::from(vec![300]))]).unwrap();
+    let mut ipc_buf = Vec::new();
+    {
+        let mut w =
+            lance::deps::datafusion::arrow::ipc::writer::FileWriter::try_new(&mut ipc_buf, score_sc.as_ref())
+                .unwrap();
+        w.write(&s1).unwrap();
+        w.write(&s2).unwrap();
+        w.finish().unwrap();
+    }
+    let edge_score = Key::derive(Domain::Edge, &[b"score"]);
+    let mut eb = crate::store::EpackBuilder::default();
+    eb.add(edge_score, g, &ipc_buf);
+    let epack_ref = eb.finish(&store, 1).await.unwrap();
+
+    let full_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("meta", DataType::Utf8, false),
+        Field::new("score", DataType::Int64, false),
+    ]));
+    let spec = TableSpec {
+        schema: full_schema,
+        base_cols: vec!["id".into(), "meta".into()],
+        groups: vec![GroupBinding {
+            group: g,
+            del_bitmap: DelBitmap::Empty,
+            mask_bits: None,
+            stats: BTreeMap::new(),
+            edge_overrides: BTreeMap::from([(
+                "score".into(),
+                EdgeSource::Epack { epack_ref, edge: edge_score },
+            )]),
+        }],
     };
-    let mixed = vec![
-        (20..24).collect(),
-        (0..16).step_by(2).collect(),
-        (1..16).step_by(2).collect(),
-        (16..20).collect(),
-    ];
-    let three = vec![(0..8).collect(), (8..16).collect(), (16..24).collect()];
-    for (name, parts) in [("one", vec![(0..24).collect::<Vec<i64>>()]), ("three", three), ("mixed", mixed)] {
-        let t = catalog.create_table(name).await.unwrap();
-        let mut files = vec![];
-        for (i, at) in parts.into_iter().enumerate() {
-            let id = fg_model::ids::FileId(16 + i as u64);
-            files.push(crate::tables::write_fragment(&store, t, id, &rows(at)).await.unwrap());
-        }
-        let change = crate::tables::Change { table: t, files, deletes: vec![], job: None };
-        crate::commit::commit(&store, &catalog, &[change]).await.unwrap();
-    }
-    let plan = query(&store, &catalog, "EXPLAIN SELECT b FROM three ORDER BY _pos").await.unwrap();
-    let plan =
-        lance::deps::datafusion::arrow::util::pretty::pretty_format_batches(&plan).unwrap().to_string();
-    assert!(!plan.contains("SortPreservingMergeExec") && !plan.contains("SortExec"), "{plan}");
-    let got = query(&store, &catalog, "SELECT _id FROM mixed ORDER BY _pos").await.unwrap();
-    let got = lance::deps::datafusion::arrow::compute::concat_batches(&got[0].schema(), &got).unwrap();
-    let want: Vec<String> = (0..24).map(|i| format!("r{i}")).collect();
-    assert_eq!(
-        got.column(0).as_any().downcast_ref::<arrow_array::StringArray>().unwrap(),
-        &arrow_array::StringArray::from(want)
-    );
-    let rtt = std::time::Duration::from_millis(100);
-    s.faults.inject(fg_testkit::Op::Get, "tables/", fg_testkit::Action::Delay(rtt));
-    let mut serial = vec![];
-    for name in ["one", "three"] {
-        let (node, start) =
-            (Store::new(Arc::new(s.faults.clone()), &s.url).unwrap(), std::time::Instant::now());
-        let got = query(&node, &catalog, &format!("SELECT b FROM {name} ORDER BY _pos")).await.unwrap();
-        assert_eq!(got.iter().map(RecordBatch::num_rows).sum::<usize>(), 24);
-        serial.push((start.elapsed().as_millis() + rtt.as_millis() / 2) / rtt.as_millis());
-    }
-    assert!(serial[1] <= serial[0], "round trips in a row, 1 fragment vs 3: {serial:?}");
+    let tables = BTreeMap::from([("proj.ns.items".into(), spec)]);
+
+    // 3-part unquoted dotted catalog + JSON ->> + multi-batch epack concat + IN (subquery) in projection!
+    let res = query_ve_sql(
+        &store,
+        &tables,
+        "SELECT meta ->> 'k' AS k, score, score IN (SELECT 200) AS is_200 FROM proj.ns.items ORDER BY score",
+    )
+    .await
+    .unwrap();
+    assert_eq!(res[0].num_rows(), 3);
+    let ks = res[0].column(0).as_any().downcast_ref::<StringArray>().unwrap();
+    let ss = res[0].column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+    let is200 = res[0].column(2).as_any().downcast_ref::<arrow_array::BooleanArray>().unwrap();
+    assert_eq!((ks.value(0), ks.value(1), ks.value(2)), ("a", "b", "c"));
+    assert_eq!((ss.value(0), ss.value(1), ss.value(2)), (100, 200, 300));
+    assert_eq!((is200.value(0), is200.value(1), is200.value(2)), (false, true, false));
 }

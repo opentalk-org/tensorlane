@@ -1,0 +1,387 @@
+//! Value-Edge SQL serving over `StoreCatalog`, `fg_store::sqltext`, `fg_store::functions`,
+//! and DataFusion streaming table providers.
+
+use crate::{
+    catalog::Catalog,
+    literal::Frames,
+    sql_tbl::{table_provider, table_schema_with},
+    sys_tbl::register_system_tables,
+};
+use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
+use df::{
+    common::TableReference,
+    prelude::{SessionConfig, SessionContext},
+};
+use fg_logic::ir::{GraphSpec, Name, Node};
+use fg_model::{
+    Error, Result,
+    ids::{JobId, Key, TableId},
+    record::TableKind,
+};
+use fg_store::{auth::Grant, functions, objstore::Store, sqltext};
+use futures::StreamExt;
+use lance::deps::datafusion as df;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+pub(crate) use fg_store::sqltext::Params;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Pending {
+    pub(crate) columns: Vec<(TableId, String, Key)>,
+    pub(crate) views: Vec<(String, String, String)>,
+}
+
+pub use crate::tables::Fleet;
+pub(crate) use crate::tables::{LeaseSet, NodeLease};
+
+pub(crate) async fn org(_catalog: &Catalog) -> Result<String> {
+    Ok("local".into())
+}
+
+pub(crate) fn table_ref(name: &str) -> TableReference {
+    match name.strip_prefix("fg.") {
+        Some(t) => TableReference::partial("fg", t),
+        None => TableReference::bare(name),
+    }
+}
+
+pub(crate) fn canonical(sql: &str, params: &Params) -> Result<String> {
+    sqltext::rewrite(sql, params)
+}
+
+pub(crate) async fn version(catalog: &Catalog, t: TableId, table: &str, v: &str) -> Result<u64> {
+    let trimmed = v.strip_prefix('v').unwrap_or(v);
+    if let Ok(n) = trimmed.parse::<u64>() {
+        return Ok(n);
+    }
+    if let Ok(Some(job_str)) = catalog.ve().tag_job(v).await
+        && let Ok(jid) = job_str.parse::<JobId>()
+    {
+        let vs = catalog.versions(t).await?;
+        if let Some(found) = vs.iter().rev().find(|x| x.job == Some(jid)) {
+            return Ok(found.version);
+        }
+    }
+    Err(Error::NotFound(format!("{table}@{v}")))
+}
+
+pub(crate) async fn table_schema(store: &Store, catalog: &Catalog, t: TableId, v: u64) -> Result<SchemaRef> {
+    table_schema_with(store, catalog, t, v, &[]).await
+}
+
+pub(crate) async fn context_with(
+    store: &Store,
+    catalog: &Catalog,
+    pending: &Pending,
+    leases: &[NodeLease],
+) -> Result<SessionContext> {
+    let cfg = SessionConfig::new().set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false);
+    let mut ctx = SessionContext::new_with_config(cfg);
+    functions::register(&mut ctx)?;
+    let _ = ctx.sql("CREATE SCHEMA IF NOT EXISTS fg").await;
+    register_system_tables(&ctx, store, catalog, leases).await?;
+    let tables = catalog.tables().await?;
+    let mut names = Vec::new();
+    let mut views = Vec::new();
+    for t in &tables {
+        if t.kind == TableKind::System {
+            continue;
+        }
+        if let Some(h) = catalog.head(t.id).await? {
+            let pcols: Vec<(String, Key)> = pending
+                .columns
+                .iter()
+                .filter(|(tid, _, _)| *tid == t.id)
+                .map(|(_, c, k)| (c.clone(), *k))
+                .collect();
+            let p = table_provider(store, catalog, t.id, h, &pcols).await?;
+            let _ = ctx.register_table(table_ref(&t.name), p);
+            names.push(t.name.clone());
+            continue;
+        }
+        if t.kind == TableKind::View
+            && let Some(def) = &t.definition
+            && let Ok(v) = serde_json::from_str::<classify::StoredView>(def)
+        {
+            views.push((t.name.clone(), v.sql, v.params));
+        }
+    }
+    if let Some(pub_sc) = ctx.catalog("datafusion").and_then(|c| c.schema("public")) {
+        functions::register_dotted_catalogs(&ctx, &pub_sc, &names);
+    }
+    views.extend(pending.views.iter().cloned());
+    let mut left: Vec<(String, String, String)> = views;
+    for _ in 0..8 {
+        if left.is_empty() {
+            break;
+        }
+        let mut next_left = Vec::new();
+        let before = left.len();
+        for (name, sql, params) in left {
+            let p = Params::from_json(&params).unwrap_or(Params::None);
+            let _ = register_pinned(&ctx, store, catalog, &sql, &p).await;
+            let ok = match sqltext::rewrite(&sql, &p) {
+                Ok(rewritten) => ctx
+                    .sql(&format!("CREATE OR REPLACE VIEW \"{}\" AS {rewritten}", name.replace('"', "\"\"")))
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            };
+            if ok {
+                names.push(name);
+                if let Some(pub_sc) = ctx.catalog("datafusion").and_then(|c| c.schema("public")) {
+                    functions::register_dotted_catalogs(&ctx, &pub_sc, &names);
+                }
+            } else {
+                next_left.push((name, sql, params));
+            }
+        }
+        left = next_left;
+        if left.len() == before {
+            break;
+        }
+    }
+    if let Some(pub_sc) = ctx.catalog("datafusion").and_then(|c| c.schema("public")) {
+        functions::register_dotted_catalogs(&ctx, &pub_sc, &names);
+    }
+    Ok(ctx)
+}
+
+pub(crate) async fn context(store: &Store, catalog: &Catalog) -> Result<SessionContext> {
+    context_with(store, catalog, &Pending::default(), &[]).await
+}
+
+async fn gate_sql(ctx: &SessionContext, sql: &str, hide: bool) -> Result<String> {
+    let mut stmts = df::sql::parser::DFParser::parse_sql(sql).map_err(|e| Error::Invalid(e.to_string()))?;
+    if stmts.len() != 1 {
+        return Err(Error::Invalid("expected a single SQL statement".into()));
+    }
+    let mut stmt = stmts.pop_front().unwrap();
+    if let Some(inner) = sqltext::gate(&mut stmt)?
+        && hide
+    {
+        sqltext::hide_system(ctx, inner).await;
+    }
+    Ok(stmt.to_string())
+}
+
+async fn register_pinned(
+    ctx: &SessionContext,
+    store: &Store,
+    catalog: &Catalog,
+    sql: &str,
+    params: &Params,
+) -> Result<()> {
+    for (tbl, ver) in sqltext::pinned(sql, params)? {
+        let Some(tid) = catalog.table_id(&tbl).await? else { continue };
+        let vnum = version(catalog, tid, &tbl, &ver).await?;
+        let p = table_provider(store, catalog, tid, vnum, &[]).await?;
+        let _ = ctx.register_table(TableReference::bare(format!("{tbl}@{ver}")), p);
+    }
+    Ok(())
+}
+
+pub(crate) async fn query_with(
+    store: &Store,
+    catalog: &Catalog,
+    sql: &str,
+    params: &Params,
+) -> Result<Vec<RecordBatch>> {
+    let ctx = context(store, catalog).await?;
+    register_pinned(&ctx, store, catalog, sql, params).await?;
+    let text = gate_sql(&ctx, &sqltext::rewrite(sql, params)?, false).await?;
+    let df = ctx.sql(&text).await.map_err(|e| Error::Invalid(e.to_string()))?;
+    df.collect().await.map_err(|e| Error::Failed(e.to_string()))
+}
+
+pub(crate) async fn query(store: &Store, catalog: &Catalog, sql: &str) -> Result<Vec<RecordBatch>> {
+    query_with(store, catalog, sql, &Params::None).await
+}
+
+fn ensure_schema(
+    schema: arrow_schema::SchemaRef,
+    stream: df::execution::SendableRecordBatchStream,
+) -> Frames<'static> {
+    let s = stream.map(|r| r.map_err(|e| Error::Failed(e.to_string())));
+    futures::stream::unfold((Some(s), Some(schema), false), |(st, sc, saw)| async move {
+        let mut st = st?;
+        match st.next().await {
+            Some(item) => Some((item, (Some(st), sc, true))),
+            None if !saw => Some((Ok(RecordBatch::new_empty(sc?)), (None, None, true))),
+            None => None,
+        }
+    })
+    .boxed()
+}
+
+async fn serve_inner(
+    (store, catalog): (&Store, &Catalog),
+    sql: &str,
+    params: &Params,
+    leases: &[NodeLease],
+    pending: &Pending,
+    gate: bool,
+) -> Result<Frames<'static>> {
+    let ctx = context_with(store, catalog, pending, leases).await?;
+    register_pinned(&ctx, store, catalog, sql, params).await?;
+    let rewritten = sqltext::rewrite(sql, params)?;
+    let text = if gate { gate_sql(&ctx, &rewritten, true).await? } else { rewritten };
+    let df = ctx.sql(&text).await.map_err(|e| Error::Invalid(e.to_string()))?;
+    let schema = Arc::new(df.schema().as_arrow().clone());
+    let stream = df.execute_stream().await.map_err(|e| Error::Failed(e.to_string()))?;
+    Ok(ensure_schema(schema, stream))
+}
+
+pub(crate) async fn serve_sql(
+    sc: (&Store, &Catalog),
+    _: &Grant,
+    sql: &str,
+    params: &Params,
+    leases: &[NodeLease],
+    pending: &Pending,
+    _: Option<&Arc<dyn Fleet>>,
+) -> Result<Frames<'static>> {
+    serve_inner(sc, sql, params, leases, pending, true).await
+}
+
+pub(crate) async fn serve_raw(
+    sc: (&Store, &Catalog),
+    _: &Grant,
+    sql: &str,
+    params: &Params,
+    leases: &[NodeLease],
+    pending: &Pending,
+    _: Option<&Arc<dyn Fleet>>,
+) -> Result<Frames<'static>> {
+    serve_inner(sc, sql, params, leases, pending, false).await
+}
+
+pub(crate) async fn define_view_as(
+    store: &Store,
+    catalog: &Catalog,
+    pending: &Pending,
+    name: &str,
+    sql: &str,
+    params: &str,
+) -> Result<(TableId, crate::catalog_put::CatalogEdit)> {
+    let p = Params::from_json(params)?;
+    let ctx = context_with(store, catalog, pending, &[]).await?;
+    let text = gate_sql(&ctx, &sqltext::rewrite(sql, &p)?, false).await?;
+    if let Err(e) = ctx.sql(&text).await {
+        let msg = e.to_string();
+        let unpop = msg.contains("not found")
+            && (catalog.tables().await?.iter().any(|t| msg.contains(&t.name))
+                || pending.views.iter().any(|(n, _, _)| msg.contains(n)));
+        if !unpop {
+            return Err(Error::Invalid(msg));
+        }
+    }
+    let def = classify::StoredView { sql: sql.into(), params: params.into() };
+    let definition = serde_json::to_string(&def).map_err(|e| Error::Invalid(e.to_string()))?;
+    catalog.viewed(name, definition).await
+}
+
+pub(crate) async fn view_pins(catalog: &Catalog) -> Result<BTreeSet<(TableId, u64)>> {
+    let mut out = BTreeSet::new();
+    for t in catalog.tables().await?.into_iter().filter(|t| t.kind == TableKind::View) {
+        let Some(def) = t.definition.as_deref() else { continue };
+        let Ok(v) = serde_json::from_str::<classify::StoredView>(def) else { continue };
+        let p = Params::from_json(&v.params).unwrap_or(Params::None);
+        for (tbl, ver) in sqltext::pinned(&v.sql, &p).unwrap_or_default() {
+            if let Ok(Some(tid)) = catalog.table_id(&tbl).await
+                && let Ok(vnum) = version(catalog, tid, &tbl, &ver).await
+            {
+                out.insert((tid, vnum));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) mod classify {
+    use super::*;
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub(crate) struct StoredView {
+        pub(crate) sql: String,
+        pub(crate) params: String,
+    }
+
+    pub(crate) fn view_reads(sql: &str, params: &Params, _ctx: &SessionContext) -> Result<BTreeSet<String>> {
+        let text = sqltext::rewrite(sql, params)?;
+        let dialect = df::sql::sqlparser::dialect::GenericDialect {};
+        let stmts = df::sql::sqlparser::parser::Parser::parse_sql(&dialect, &text)
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        let mut out = BTreeSet::new();
+        for stmt in &stmts {
+            let _ = df::sql::sqlparser::ast::visit_relations(stmt, |rel| {
+                let name = rel
+                    .0
+                    .iter()
+                    .map(|i| i.to_string().trim_matches('"').to_owned())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if !name.is_empty() {
+                    out.insert(name);
+                }
+                std::ops::ControlFlow::<()>::Continue(())
+            });
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn check_views(
+        store: &Store,
+        catalog: &Catalog,
+        graph: &GraphSpec,
+        _heads: &(dyn Fn(&str) -> Option<TableId> + Sync),
+    ) -> Result<BTreeMap<String, BTreeSet<(String, String)>>> {
+        let mut pending = Pending::default();
+        for (name, node) in &graph.nodes {
+            match (name, node) {
+                (Name::View(v), Node::View { sql, params }) => {
+                    pending.views.push((v.clone(), sql.clone(), params.clone()));
+                }
+                (Name::Column { table, column }, Node::Column { op, .. }) => {
+                    if let Some(tid) = catalog.table_id(table).await? {
+                        pending.columns.push((tid, column.clone(), op.op_key));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = context_with(store, catalog, &pending, &[]).await?;
+        let mut out = BTreeMap::new();
+        for (name, node) in &graph.nodes {
+            if let (Name::View(v), Node::View { sql, params }) = (name, node) {
+                let p = Params::from_json(params)?;
+                let _ = register_pinned(&ctx, store, catalog, sql, &p).await;
+                let reads = view_reads(sql, &p, &ctx)?;
+                let produced = |r: &str| {
+                    graph.nodes.keys().any(|n| {
+                        matches!(n, Name::Rows(t) | Name::Actor(t) | Name::View(t) | Name::Writer { table: t, .. } if t == r)
+                    })
+                };
+                let unborn = reads
+                    .iter()
+                    .any(|r| r != v && produced(r) && ctx.table_exist(table_ref(r)).ok() == Some(false));
+                let text = gate_sql(&ctx, &sqltext::rewrite(sql, &p)?, false).await?;
+                let cols = match ctx.sql(&text).await {
+                    Ok(df) => df
+                        .logical_plan()
+                        .schema()
+                        .iter()
+                        .filter_map(|(q, f)| Some((q?.table().to_owned(), f.name().clone())))
+                        .collect(),
+                    Err(_) if unborn => BTreeSet::new(),
+                    Err(e) => return Err(Error::Invalid(e.to_string())),
+                };
+                out.insert(v.clone(), cols);
+            }
+        }
+        Ok(out)
+    }
+}

@@ -18,9 +18,9 @@ async fn forget(remote: &InMemory, path: &Path) {
 async fn kept_uploads_are_read_from_disk() {
     let dir = tempfile::tempdir().unwrap();
     let (remote, local) = layer(dir.path(), 1 << 20);
-    local.keep(TableId(7), true);
+    local.keep("groups/", true);
     let (put, parts, other) =
-        (Path::from("tables/7/data/c1"), Path::from("tables/7/data/c2"), Path::from("tables/8/data/c1"));
+        (Path::from("groups/ab/g1.lance"), Path::from("groups/cd/g2.lance"), Path::from("edges/e1/g1.lance"));
     local.put(&put, PutPayload::from(&b"0123456789"[..])).await.unwrap();
     let mut upload = local.put_multipart(&parts).await.unwrap();
     upload.put_part(PutPayload::from(&b"abc"[..])).await.unwrap();
@@ -35,7 +35,7 @@ async fn kept_uploads_are_read_from_disk() {
     assert_eq!(local.head(&parts).await.unwrap().size, 7);
     let got = local.get_ranges(&parts, &[0..1, 5..7]).await.unwrap();
     assert_eq!(got.iter().map(|b| b.as_ref()).collect::<Vec<_>>(), [&b"a"[..], b"fg"]);
-    assert!(local.get_range(&other, 0..1).await.is_err(), "an unkept table's upload is not held");
+    assert!(local.get_range(&other, 0..1).await.is_err(), "an unkept prefix's upload is not held");
     local.delete(&put).await.unwrap();
     assert!(local.get_range(&put, 0..1).await.is_err(), "a delete drops the disk copy");
 }
@@ -44,12 +44,12 @@ async fn kept_uploads_are_read_from_disk() {
 async fn unkept_tables_and_aborted_uploads_leave_nothing_on_disk() {
     let dir = tempfile::tempdir().unwrap();
     let (remote, local) = layer(dir.path(), 1 << 20);
-    local.keep(TableId(7), true);
-    local.keep(TableId(7), false);
-    let path = Path::from("tables/7/data/c1");
+    local.keep("epacks", true);
+    local.keep("epacks/", false);
+    let path = Path::from("epacks/000000000001.epack");
     local.put(&path, PutPayload::from(&b"0123"[..])).await.unwrap();
-    local.keep(TableId(7), true);
-    let aborted = Path::from("tables/7/data/c2");
+    local.keep("blobs", true);
+    let aborted = Path::from("blobs/01/0000000000000001.pack");
     let mut upload = local.put_multipart(&aborted).await.unwrap();
     upload.put_part(PutPayload::from(&b"abc"[..])).await.unwrap();
     upload.abort().await.unwrap();
@@ -62,9 +62,9 @@ async fn unkept_tables_and_aborted_uploads_leave_nothing_on_disk() {
 async fn held_files_count_against_the_budget_and_survive_a_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let (remote, local) = layer(dir.path(), 10);
-    local.keep(TableId(7), true);
+    local.keep("edges/e1", true);
     let (a, b, big) =
-        (Path::from("tables/7/data/a"), Path::from("tables/7/data/b"), Path::from("tables/7/data/big"));
+        (Path::from("edges/e1/a.lance"), Path::from("edges/e1/b.lance"), Path::from("edges/e1/big.lance"));
     local.put(&a, PutPayload::from(&b"aaaaaa"[..])).await.unwrap();
     local.put(&b, PutPayload::from(&b"bbbbbb"[..])).await.unwrap(); // evicts a
     local.put(&big, PutPayload::from(&[0u8; 11][..])).await.unwrap(); // above the budget: not held

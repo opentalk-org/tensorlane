@@ -201,7 +201,7 @@ impl<'a> Slots<'a> {
         let dir = self.tmp.as_ref().map(|t| t.call()).transpose()?;
         call.tmpdir = dir.as_ref().map(|d| d.path().display().to_string()).unwrap_or_default();
         if let Some((store, _)) = &self.blobs {
-            fg_store::blobs::ahead(store, &call.args);
+            crate::storage::prefetch_blobs(store, &call.args);
         }
         let init = call.instance.and_then(|k| Some((k, self.instances.lock().unwrap().get(&k)?.clone())));
         let mut stream = self.open(init, Some(Msg::Call(Box::new(call))), turn).await?;

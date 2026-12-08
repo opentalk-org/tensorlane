@@ -9,7 +9,7 @@ use fg_model::ids::Key;
 use fg_model::ids::{GenId, JobId};
 use fg_model::record::ChainKind;
 use fg_model::wire::{Mark, Work};
-use fg_store::catalog::Catalog;
+use fg_store::commit::StoreCatalog;
 use std::{sync::Arc, time::Duration};
 
 pub(crate) fn rows(ids: &[&str], pos: &[i64]) -> RecordBatch {
@@ -29,20 +29,18 @@ fn with_x(ids: &[&str], pos: &[i64], x: Vec<Option<i64>>) -> RecordBatch {
 pub(crate) async fn committed(names: &[&str]) -> (fg_testkit::TempStore, Store, Lease) {
     let s = fg_testkit::TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
-    let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    let catalog = StoreCatalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
     let ir = LeaseIr { graph: GraphSpec::default(), run: vec![], read: vec![] };
     let mut lease = Lease::new(JobId(1), GenId(1), TableId(99), Work::Graph(ir.encode()), 1..9);
     for (i, name) in names.iter().enumerate() {
-        let t = catalog.create_table(name).await.unwrap();
+        let t = TableId(i as u64 + 1);
         let committed = with_x(&["a", "b"], &[1, 2], vec![Some(1), None]);
-        let f = fg_store::tables::write_fragment(&store, t, FileId(16 + i as u64 * 10), &committed)
-            .await
-            .unwrap();
-        let change = fg_store::tables::Change { table: t, files: vec![f], deletes: vec![], job: None };
-        fg_store::tables::commit(&store, &catalog, &[change]).await.unwrap();
-        let v = catalog.head(t).await.unwrap().unwrap();
+        let (rec, v) =
+            crate::storage::commit_fragment(&store, &catalog, t, FileId(16 + i as u64 * 10), &committed)
+                .await
+                .unwrap();
         lease.heads.push((name.to_string(), t, Some(v)));
-        lease.state.files.extend(catalog.files(t, v).await.unwrap());
+        lease.state.files.push(rec);
         let producers = vec![(GenId(5 + i as u64), String::new())];
         lease.inputs.push(fg_model::lease::LiveInput { table: t, ordered: true, producers });
     }
@@ -304,10 +302,10 @@ async fn every_live_side_of_a_join_waits_for_its_cells() {
 #[tokio::test]
 async fn a_read_row_takes_a_cell_its_writer_found_in_a_cache_run() {
     let (_s, store, lease, drivers) = cell_feed().await;
-    let mut w = fg_store::cellrun_io::CellWriter::new("y", Key([3; 16]));
+    let mut w = crate::storage::CellWriter::new("y", Key([3; 16]));
     w.push(FileId(4), &[0], &[Key([4; 16])], &[], Arc::new(Int64Array::from(vec![42]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
-    let f = fg_store::cellrun_io::write(&store, TableId(1), FileId(40), &run).await.unwrap();
+    let f = crate::storage::write_cell_run(&store, TableId(1), FileId(40), &run, &[]).await.unwrap();
     let run = crate::engine::tests::cache(f.tail.clone(), run.op_key);
     let (live, input) = mpsc::channel(8);
     let (mut events, _) = feed(store, &lease, &drivers, (input, false, None), _s.dir.path()).unwrap();
@@ -365,20 +363,24 @@ async fn a_writer_voiding_read_rows_sends_them_again_after_its_void() {
 #[tokio::test]
 async fn a_followed_append_is_read_once_when_accepted_and_skipped_at_its_commit() {
     let (s, store, mut lease) = committed(&["t"]).await;
-    let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    let catalog = StoreCatalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
     let t = lease.inputs[0].table;
-    let lance = async || catalog.head_row(t).await.unwrap().map_or(0, |h| h.lance);
+    let lance = async || catalog.last_commit_seq().await.unwrap();
     lease.lance = vec![(t, lance().await)];
     let names: std::collections::BTreeSet<String> = ["_id", "_pos", "x"].map(String::from).into();
     let watch =
         || merge::Watch::new(store.clone(), &lease, vec![(t, merge::Reads::Plain, Some(names.clone()))]);
     let (mut early, mut late) = (watch(), watch());
     let c = with_x(&["c"], &[3], vec![Some(7)]);
-    let f = fg_store::tables::write_fragment(&store, t, FileId(40), &c).await.unwrap();
+    let f = crate::storage::write_fragment(&store, t, FileId(40), &c).await.unwrap();
     let accepted = Notice { accepted: vec![(t, vec![(FileId(40), f.size)])], ..Notice::default() };
     let read = early.edits(&accepted).await.unwrap();
-    let change = fg_store::tables::Change { table: t, files: vec![f], deletes: vec![], job: None };
-    fg_store::tables::commit(&store, &catalog, &[change]).await.unwrap();
+    let op = fg_model::edge::CommitOp::AppendSource {
+        source_id: format!("t{}", t.0),
+        seq: 40,
+        group: crate::storage::group_key(t, FileId(40)),
+    };
+    catalog.commit(&store, vec![op], 0).await.unwrap();
     let commit = Notice { lance: vec![(t, lance().await)], ..Notice::default() };
     let rows = |evs: Vec<Event>| {
         let rows = evs.into_iter().filter_map(|e| match e.msg {

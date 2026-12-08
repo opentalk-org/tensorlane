@@ -79,7 +79,7 @@ async fn a_literal_repeating_an_id_in_its_last_frame_is_refused() {
         RecordBatch::try_from_iter([("_id", id), ("x", Arc::new(StringArray::from_iter_values(x)) as _)]);
     super::sync(&cx, "kept", frames(vec![text.unwrap()])).await.unwrap();
     let kept = c.0.catalog.table_id("kept").await.unwrap().unwrap();
-    let stored = fg_store::schema::fragment_schema(cx.store, cx.catalog, kept).await.unwrap().unwrap();
+    let stored = crate::scan::fragment_schema(cx.store, cx.catalog, kept).await.unwrap().unwrap();
     assert_eq!(stored.field_with_name("x").unwrap().data_type(), &arrow_schema::DataType::Utf8);
 }
 

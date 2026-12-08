@@ -216,13 +216,16 @@ impl Shared {
         let again =
             (!edited.is_empty() || !later.is_empty()).then(|| (Arc::new(submit.clone()), edited, later));
         self.runs.lock().unwrap().insert(job, Run::new(record, open, counts, ops, edges, again));
+        let mut groups = Vec::with_capacity(grants.len());
         for group in grants {
-            let leases = group.into_iter().map(|(lease, ids)| {
+            let mut ls = Vec::with_capacity(group.len());
+            for (lease, ids) in group {
                 self.intake.lock().unwrap().lease(lease.generation, job, ids);
-                lease
-            });
-            self.grant_group(leases.collect()).await;
+                ls.push(lease);
+            }
+            groups.push(ls);
         }
+        self.grant_groups(groups).await;
         Ok(job)
     }
 

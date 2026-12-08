@@ -50,7 +50,7 @@ async fn a_part_that_read_a_failed_append_early_is_dropped_and_relet() {
     let (lease_stream, l) = lease(&n).await;
     let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
     let mut notices = c.0.notices.subscribe();
-    s.faults.inject(fg_testkit::Op::Put, &format!("tables/{}/_versions", t.0), fg_testkit::Action::Deny);
+    s.faults.inject(fg_testkit::Op::Put, "_commits/", fg_testkit::Action::Deny);
     let (id, x): (arrow_array::ArrayRef, arrow_array::ArrayRef) = (
         std::sync::Arc::new(arrow_array::StringArray::from(vec!["c"])),
         std::sync::Arc::new(arrow_array::Int64Array::from(vec![3])),

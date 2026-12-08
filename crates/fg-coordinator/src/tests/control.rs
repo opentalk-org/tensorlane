@@ -1,5 +1,6 @@
 use super::*;
 use crate::admin::retention;
+use crate::catalog::{Advance, RoundRecord};
 use crate::leases::tests::{coordinator, run};
 use fg_link::{Carrier, Faults, pair};
 use fg_logic::ir::{GraphSpec, OpSpec};
@@ -8,7 +9,6 @@ use fg_model::record::{Coverage, File, VersionKind};
 use fg_model::wire::{ErrorKind, Mark, Msg, Subscribe};
 use fg_model::{fleet::Token, record::Query, rpc::TokenKind};
 use fg_store::auth;
-use fg_store::catalog::{Advance, RoundRecord};
 
 /// Records that every fragment of `t` has `y` under the op key `run` uses, as a round would.
 async fn cover(s: &Shared) {
@@ -34,7 +34,7 @@ async fn cover(s: &Shared) {
     let (from, to, kind, files) = (Some(v), v + 1, VersionKind::Job, vec![file]);
     let advance = Advance { table: t, from, to, lance: None, kind, rows: 0, job: None, files, coverage };
     s.catalog.commit(&RoundRecord { round: 1, advances: vec![advance], ..Default::default() }).await.unwrap();
-    let change = fg_store::tables::Change { table: t, files: vec![], deletes: vec![], job: None };
+    let change = crate::tables::Change { table: t, files: vec![], deletes: vec![], job: None };
     s.facts.committed(&[change], &[(t, v + 1)].into());
 }
 
@@ -133,7 +133,7 @@ async fn column_and_table_renames_drops_and_deletes() {
     let before: Vec<FileId> = live().await.iter().map(|f| f.id).collect();
     ask(rename("x", "w")).await.unwrap(); // an input column: its Lance field, in place
     assert!(live().await.iter().all(|f| !before.contains(&f.id)), "fresh ids: every reader of t recomputes");
-    let stored = fg_store::schema::fragment_schema(&s.store, &s.catalog, t).await.unwrap().unwrap();
+    let stored = crate::scan::fragment_schema(&s.store, &s.catalog, t).await.unwrap().unwrap();
     assert!(stored.field_with_name("w").is_ok() && stored.field_with_name("x").is_err(), "{stored:?}");
     ask(Rpc::DeleteRecipe { table: "t".into(), column: "z".into() }).await.unwrap();
     assert!(s.catalog.recipes(t).await.unwrap().is_empty());
@@ -192,7 +192,7 @@ async fn a_client_locates_a_blob_and_reads_a_range_of_it() {
     tokio::spawn(async move { served.serve_client(client, None).await });
     let bytes = crate::leases::tests::BUNDLE;
     c.0.put_blobs(&[crate::leases::tests::blob_rows(bytes)], false).await.unwrap();
-    let hash = fg_store::blobs::hash(bytes);
+    let hash = crate::blobs::hash(bytes);
     let got = c.control(Rpc::GetBlob { hash: hash.clone() }, vec![]).await.unwrap().reply;
     let Reply::Blob(info) = got else { panic!("{got:?}") };
     assert_eq!((info.hash.as_str(), info.len), (hash.as_str(), bytes.len() as u64));
@@ -220,7 +220,7 @@ async fn client_append_by_write_grant() {
     };
     let f = format!("f{}", w.ids.start);
     assert!(
-        w.puts.iter().any(|(n, put)| *n == f && put.ends_with(&format!("/{f}.lance")))
+        w.puts.iter().any(|(n, put)| *n == f && put.starts_with("groups/") && put.ends_with(".lance"))
             && w.blocks.end == w.blocks.start + 1
     );
     let (client, link) = pair(Carrier::Mem(Faults::default())).await.unwrap();
@@ -330,15 +330,13 @@ async fn retry_selection_and_doctor_checks() {
     };
     let (mine, other) =
         (records(vec!["r1", "r2"], vec!["x is 3", "boom"]), records(vec!["r8", "r9"], vec!["x is 4", "x"]));
-    let t = fg_store::system::system_table(&c.0.catalog, fg_store::system::ERRORS).await.unwrap();
+    let t = crate::tables::system_table(&c.0.catalog, crate::tables::ERRORS).await.unwrap();
     let mut files = vec![];
     for (i, (job, records)) in [(job, &mine), (JobId(99), &other)].into_iter().enumerate() {
-        let rows = fg_store::system::dataset_rows("fg.errors", records, job, (1, 2 * i as i64)).unwrap();
-        files.push(
-            fg_store::tables::write_fragment(&c.0.store, t, FileId(90 + i as u64), &rows).await.unwrap(),
-        );
+        let rows = crate::tables::dataset_rows("fg.errors", records, job, (1, 2 * i as i64)).unwrap();
+        files.push(crate::tables::write_fragment(&c.0.store, t, FileId(90 + i as u64), &rows).await.unwrap());
     }
-    let change = fg_store::tables::Change { table: t, files, deletes: vec![], job: Some(job) };
+    let change = crate::tables::Change { table: t, files, deletes: vec![], job: Some(job) };
     let (cx, one) = ((&c.0.store, &c.0.catalog, &c.0.blocks), [t].into());
     crate::pipeline::commit_round(cx.0, cx.1, cx.2, &[change], Default::default(), &one).await.unwrap();
     let filter = Some("message LIKE 'x is%'".into());

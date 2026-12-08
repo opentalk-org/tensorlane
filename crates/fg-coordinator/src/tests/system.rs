@@ -125,7 +125,7 @@ async fn a_per_row_lease_computes_only_the_fragments_its_columns_lack() {
     assert_eq!(c.0.computes(&plan, (t, &names[..]), head, &run).await.unwrap(), all, "none is covered");
     let read = crate::options::read_at(&plan, &names).unwrap();
     let (column_name, recipe) = read[0].clone();
-    let files_read = fg_store::keep::reads(&column_name, all[0], &[], &files);
+    let files_read = crate::gc::keep::reads(&column_name, all[0], &[], &files);
     let (fragment, sample) = (all[0], None);
     let row = Coverage { table_id: t, fragment, column_name, op_key, files_read, sample, recipe };
     cat.put(&[row]).await.unwrap();

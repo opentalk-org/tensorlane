@@ -1,0 +1,192 @@
+//! Query and mutation helpers on `catalog::Catalog` (files, recipes, jobs, ops, keeps, coverage,
+//! cell runs, chains, ranks, tags, table edits).
+
+use crate::catalog::Catalog;
+use crate::catalog_put::{CatalogEdit, failed};
+use fg_model::fleet::{Chain, Op};
+use fg_model::ids::{JobId, Key, TableId};
+use fg_model::record::{Args, Coverage, File, Job, Recipe, TableKind};
+use fg_model::{Error, Result};
+use sqlx::{Row, query, query_as};
+
+impl Catalog {
+    pub async fn files(&self, t: TableId, v: u64) -> Result<Vec<File>> {
+        query_as::<_, File>(
+            "SELECT * FROM files WHERE table_id=?1 AND version<=?2 AND (retired IS NULL OR retired>?2) ORDER BY id",
+        )
+        .bind(t)
+        .bind(v as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed("files"))
+    }
+
+    pub async fn recipes(&self, t: TableId) -> Result<Vec<Recipe>> {
+        query_as::<_, Recipe>(
+            "SELECT * FROM recipes WHERE table_id=?1 AND removed IS NULL ORDER BY defined ASC",
+        )
+        .bind(t)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed("recipes"))
+    }
+
+    pub async fn set_recipe(&self, t: TableId, col: &str, op_key: Key, args: &Args) -> Result<()> {
+        let r = Recipe {
+            table_id: t,
+            column_name: col.into(),
+            op_key,
+            job: None,
+            defined: crate::jobs::now(),
+            args: args.clone(),
+            recipe: Key::default(),
+            removed: None,
+        };
+        self.put(&[r]).await
+    }
+
+    pub async fn job(&self, id: JobId) -> Result<Option<Job>> {
+        query_as::<_, Job>("SELECT * FROM jobs WHERE id=?1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(failed("job"))
+    }
+
+    pub async fn op(&self, op_key: Key) -> Result<Option<Op>> {
+        query_as::<_, Op>("SELECT * FROM ops WHERE op_key=?1 LIMIT 1")
+            .bind(op_key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(failed("op"))
+    }
+
+    pub async fn keeps(&self, op_key: Key) -> Result<Vec<Key>> {
+        let rows = query("SELECT kept_key FROM keeps WHERE op_key=?1")
+            .bind(op_key)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(failed("keeps"))?;
+        rows.into_iter().map(|r| r.get::<String, _>(0).parse::<Key>()).collect()
+    }
+
+    pub async fn coverage(&self, t: TableId) -> Result<Vec<Coverage>> {
+        query_as::<_, Coverage>("SELECT * FROM coverage WHERE table_id=?1")
+            .bind(t)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(failed("coverage"))
+    }
+
+    pub async fn drop_coverage(&self, t: TableId, col: &str) -> Result<()> {
+        query("DELETE FROM coverage WHERE table_id=?1 AND column_name=?2")
+            .bind(t)
+            .bind(col)
+            .execute(&self.pool)
+            .await
+            .map_err(failed("drop_coverage"))?;
+        Ok(())
+    }
+
+    pub async fn cell_runs(&self, keys: &[Key]) -> Result<Vec<File>> {
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+        let ph = vec!["?"; keys.len()].join(",");
+        let sql = format!("SELECT * FROM files WHERE op_key IN ({ph}) AND retired IS NULL");
+        let mut q = query_as::<_, File>(sqlx::AssertSqlSafe(sql));
+        for k in keys {
+            q = q.bind(*k);
+        }
+        q.fetch_all(&self.pool).await.map_err(failed("cell_runs"))
+    }
+
+    pub async fn column_cell_runs(&self, op_key: Key) -> Result<Vec<File>> {
+        self.cell_runs(&[op_key]).await
+    }
+
+    pub async fn chains(&self, keys: &[Key]) -> Result<Vec<Chain>> {
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+        let ph = vec!["?"; keys.len()].join(",");
+        let sql = format!("SELECT * FROM chains WHERE call_key IN ({ph})");
+        let mut q = query_as::<_, Chain>(sqlx::AssertSqlSafe(sql));
+        for k in keys {
+            q = q.bind(*k);
+        }
+        q.fetch_all(&self.pool).await.map_err(failed("chains"))
+    }
+
+    pub async fn rank(&self, t: TableId, name: &str) -> Result<i64> {
+        let r = query("SELECT rank FROM writers WHERE table_id=?1 AND name=?2")
+            .bind(t)
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(failed("rank"))?;
+        if let Some(r) = r {
+            return Ok(r.get(0));
+        }
+        let key = format!("rank:{}:{}", t.0, name);
+        let r = query("SELECT value FROM meta WHERE key=?1")
+            .bind(&key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(failed("rank meta"))?;
+        if let Some(r) = r {
+            return Ok(r.get::<String, _>(0).parse().unwrap_or(1));
+        }
+        let next = self.reserve_many(&[(format!("ranks:{}", t.0), 1)]).await?[0].start as i64;
+        query("INSERT OR REPLACE INTO meta VALUES (?1, ?2)")
+            .bind(&key)
+            .bind(next.to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(failed("rank save"))?;
+        Ok(next)
+    }
+
+    pub async fn set_tag(&self, tag: &str, job: JobId) -> Result<()> {
+        let _ = self.ve().set_tag(tag, &job.to_string()).await;
+        query("INSERT OR REPLACE INTO tags VALUES (?1, ?2)")
+            .bind(tag)
+            .bind(job)
+            .execute(&self.pool)
+            .await
+            .map_err(failed("set_tag"))?;
+        Ok(())
+    }
+
+    pub async fn recent_job_irs(&self) -> Result<Vec<String>> {
+        let rows = query("SELECT ir FROM jobs WHERE ir IS NOT NULL ORDER BY submitted DESC LIMIT 64")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(failed("recent_job_irs"))?;
+        Ok(rows.into_iter().map(|r| r.get(0)).collect())
+    }
+
+    pub(crate) async fn renamed(&self, old: &str, new: &str) -> Result<(TableId, CatalogEdit)> {
+        if self.table_id(new).await?.is_some() {
+            return Err(Error::Conflict(format!("table {new:?} already exists")));
+        }
+        let t = self.table_id(old).await?.ok_or_else(|| Error::NotFound(format!("table {old:?}")))?;
+        let mut row = self.table_row(t).await?;
+        row.name = new.into();
+        Ok((t, CatalogEdit::Table(row)))
+    }
+
+    pub(crate) async fn dropped(&self, name: &str) -> Result<(TableId, CatalogEdit)> {
+        let t = self.table_id(name).await?.ok_or_else(|| Error::NotFound(format!("table {name:?}")))?;
+        let mut row = self.table_row(t).await?;
+        row.dropped = Some(crate::jobs::now());
+        Ok((t, CatalogEdit::Table(row)))
+    }
+
+    pub(crate) async fn viewed(&self, name: &str, definition: String) -> Result<(TableId, CatalogEdit)> {
+        let t = self.table(name, TableKind::View).await?;
+        let mut row = self.table_row(t).await?;
+        row.definition = Some(definition);
+        Ok((t, CatalogEdit::Table(row)))
+    }
+}

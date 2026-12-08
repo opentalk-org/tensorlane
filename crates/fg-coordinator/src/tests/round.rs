@@ -184,7 +184,7 @@ async fn a_round_validates_only_while_it_holds_its_tables() {
 async fn a_compaction_keeps_a_job_void_committed_after_it_read() {
     // A job's void of a row the compaction read, committed before the compaction's round: the
     // rewrite brought the row back.
-    use fg_store::tables::{Change, FileKind};
+    use crate::tables::{Change, FileKind};
     let (c, _s) = crate::leases::tests::coordinator().await; // t: a, b
     let (s, x) = (&c.0, Arc::new(arrow_array::Int64Array::from(vec![3, 4])) as arrow_array::ArrayRef);
     let id = Arc::new(arrow_array::StringArray::from(vec!["c", "d"])) as arrow_array::ArrayRef;
@@ -197,7 +197,7 @@ async fn a_compaction_keeps_a_job_void_committed_after_it_read() {
     let fragments: Vec<FileId> = files.iter().filter(|f| f.id == f.fragment).map(|f| f.id).collect();
     let ids = 1 << 30..(1 << 30) + 8;
     let done =
-        fg_store::compact::compact(&s.store, t, read.unwrap(), &files, ids.clone(), &[]).await.unwrap();
+        crate::gc::compact::compact(&s.store, t, read.unwrap(), &files, ids.clone(), &[]).await.unwrap();
     let void =
         Change { table: t, files: vec![], deletes: vec![RowAddr::new(fragments[0], 0)], job: Some(JobId(7)) };
     crate::pipeline::commit_round(&s.store, &s.catalog, &s.blocks, &[void], Default::default(), &[t].into())

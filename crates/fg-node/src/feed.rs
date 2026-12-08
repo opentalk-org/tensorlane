@@ -219,7 +219,7 @@ fn committed(
     };
     let recipes = state.recipes.iter().filter(|r| r.table_id == t).cloned().collect::<Vec<_>>();
     let keeps: Arc<BTreeMap<_, _>> = Arc::new(state.keeps.iter().cloned().collect());
-    let reader = Arc::new(tokio::sync::OnceCell::<fg_store::tables::FragmentReader>::new());
+    let reader = Arc::new(tokio::sync::OnceCell::<crate::storage::FragmentReader>::new());
     let (columns, next) = (i.columns.clone(), |q: Queue| async move { q.next().await.map(|f| (f, q)) });
     let open = futures::stream::unfold(queue.clone(), next).map(move |f| {
         let (store, files, recipes, columns, keeps, reader) =
@@ -227,7 +227,7 @@ fn committed(
         async move {
             let r = reader
                 .get_or_try_init(|| {
-                    fg_store::tables::FragmentReader::open(&store, t, v, files, (recipes, &keeps))
+                    crate::storage::FragmentReader::open(&store, t, v, files, (recipes, &keeps))
                 })
                 .await?;
             let rows = r.read(f, columns.as_ref()).await?;

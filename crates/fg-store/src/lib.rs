@@ -1,47 +1,27 @@
-//! Storage I/O: object store, disk cache, Lance tables, cell runs, key maps, coverage, catalog,
-//! SQL with the recipe overlay, system tables.
+//! Pure Value-Edge storage I/O: object store, disk cache, Lance v2.2 group/edge files,
+//! external Parquet roots, Value-Edge catalog/compaction/index/SQL, leases, auth, and sealing.
 
 #[cfg(debug_assertions)]
 extern crate fg_deps_dylib;
 
 pub mod auth;
-pub mod blobs;
-pub mod catalog;
-pub mod cellrun_io;
-pub mod classify;
-mod commit;
+pub mod commit;
 pub mod compact;
-mod diskcache;
+pub mod diskcache;
 pub mod ext_parquet;
-mod functions;
-pub mod gc;
+pub mod fleet;
+pub mod functions;
 pub mod index;
-pub mod keep;
-pub mod keymap;
-mod lancefile;
+pub mod lance_write;
+pub mod lancefile;
 pub mod lease;
-mod local;
+pub mod local;
 pub mod objstore;
-mod overlaid;
-mod overlay;
-pub mod placement;
-pub mod reconcile;
-pub mod records;
 pub mod schema;
 pub mod seal;
-pub mod serve;
-pub mod snapshot;
 pub mod sql;
-mod sqltext;
-mod stage;
-pub mod system;
-pub mod tables;
-pub mod ve_commit;
-pub mod ve_compact;
-pub mod ve_index;
-pub mod ve_sql;
-pub mod ve_store;
-mod versions;
+pub mod sqltext;
+pub mod store;
 
 use fg_model::Error;
 use std::fmt::Display;

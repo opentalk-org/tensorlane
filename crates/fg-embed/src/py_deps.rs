@@ -117,7 +117,7 @@ pub fn synthesize_pyproject(deps: &ScriptDeps) -> String {
 /// Resolves `pyproject.toml` to a `uv.lock` via `uv lock`, cached on disk by content hash.
 pub fn uv_lock_cached(pyproject: &str) -> Result<String> {
     let err = |m: &'static str| move |e: std::io::Error| Error::Failed(format!("{m}: {e}"));
-    let cache_dir = lock_cache_root().join(fg_store::blobs::hash(pyproject.as_bytes()));
+    let cache_dir = lock_cache_root().join(fg_store::store::blob_hash(pyproject.as_bytes()));
     let (lock_p, conf_p) = (cache_dir.join("uv.lock"), cache_dir.join("conflict"));
     if lock_p.is_file() {
         return std::fs::read_to_string(&lock_p).map_err(err("read cached uv.lock"));
@@ -154,12 +154,14 @@ fn lock_cache_root() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".cache/fieldgraph/uv-locks")
 }
 
+type ScriptBucket = BTreeMap<(Option<String>, String), Vec<(String, ScriptDeps)>>;
+
 /// Greedily merges ops with compatible PEP 723 dependencies into the fewest possible `uv` envs.
 pub fn merge_script_envs<F: FnMut(&str) -> Result<String>>(
     ops: &BTreeMap<String, ScriptDeps>,
     mut locker: F,
 ) -> Result<Vec<MergedEnv>> {
-    let mut by_bucket: BTreeMap<(Option<String>, String), Vec<(String, ScriptDeps)>> = BTreeMap::new();
+    let mut by_bucket: ScriptBucket = BTreeMap::new();
     for (op, d) in ops {
         by_bucket
             .entry((d.requires_python.clone(), d.tool_uv.trim().to_owned()))
@@ -194,7 +196,7 @@ pub fn merge_script_envs<F: FnMut(&str) -> Result<String>>(
             }
         }
         for (ops, _, pyproject, uv_lock) in clusters {
-            let key = fg_store::blobs::hash(uv_lock.as_bytes())[..16].to_owned();
+            let key = fg_store::store::blob_hash(uv_lock.as_bytes())[..16].to_owned();
             out.push(MergedEnv { key, ops, pyproject, uv_lock });
         }
     }
@@ -240,7 +242,7 @@ pub fn resolve_job_envs(base: &Path, report: &CheckReport, workers: &mut Vec<Wor
         let Some(dir) = find_env_lock_dir(env_str, &root, base) else { continue };
         let lock = std::fs::read(dir.join("uv.lock"))
             .map_err(|e| Error::Failed(format!("read {}/uv.lock: {e}", dir.display())))?;
-        let rel = format!("_fg_envs/{}", &fg_store::blobs::hash(&lock)[..16]);
+        let rel = format!("_fg_envs/{}", &fg_store::store::blob_hash(&lock)[..16]);
         files.push((format!("{rel}/uv.lock"), lock));
         if let Ok(pyp) = std::fs::read(dir.join("pyproject.toml")) {
             files.push((format!("{rel}/pyproject.toml"), pyp));
@@ -305,7 +307,7 @@ pub fn inspect_job_envs(base: &Path, report: &CheckReport, workers: &[WorkerDef]
         explicit.extend(w.ops.iter().map(|l| l.op.clone()));
         let key = find_env_lock_dir(env_str, &root, base)
             .and_then(|d| std::fs::read(d.join("uv.lock")).ok())
-            .map(|b| fg_store::blobs::hash(&b)[..16].to_owned())
+            .map(|b| fg_store::store::blob_hash(&b)[..16].to_owned())
             .unwrap_or_else(|| env_str.to_owned());
         seen.entry(key)
             .or_insert_with(|| (env_str.to_owned(), vec![]))

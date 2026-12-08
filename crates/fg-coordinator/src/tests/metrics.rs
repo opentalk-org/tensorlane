@@ -80,7 +80,7 @@ async fn an_ended_jobs_progress_survives_a_restart() {
     c.shutdown().await.unwrap();
     let store = fg_store::objstore::Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
     let catalog =
-        fg_store::catalog::Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+        crate::catalog::Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
     let ms = Duration::from_millis;
     let config =
         crate::Config { commit_interval: ms(50), window: 1 << 20, beat: ms(200), lease_ttl: ms(600) };

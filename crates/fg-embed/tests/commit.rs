@@ -2,12 +2,13 @@
 
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_array::{cast::AsArray, types::Int64Type};
+use fg_coordinator::Catalog;
 use fg_embed::{Config, Embed};
 use fg_link::{Fault, Link};
 use fg_logic::ir::{GraphSpec, OpSpec};
 use fg_model::{ids::Key, record::JobState, wire::Mark, wire::Msg};
 use fg_node::Launcher;
-use fg_store::{catalog::Catalog, objstore::Store};
+use fg_store::objstore::Store;
 use fg_testkit::{Op, Request, TempStore, eventually};
 use std::{sync::Arc, time::Duration, time::SystemTime};
 
@@ -64,7 +65,7 @@ async fn worker() {
 struct Env {
     s: TempStore,
     cat: Catalog,
-    store: Store,
+    _store: Store,
     p: Embed,
 }
 /// A local project whose `rust-test` workers re-execute `test`.
@@ -81,7 +82,7 @@ async fn open(test: &str, commit_interval: Duration) -> Env {
     config.launchers = vec![Launcher { lang, argv }];
     config.commit_interval = commit_interval;
     let p = Embed::open(config).await.unwrap();
-    Env { s, cat, store, p }
+    Env { s, cat, _store: store, p }
 }
 /// A graph with column `y = stamp(x)` on `table`.
 fn stamp(table: &str) -> GraphSpec {
@@ -120,7 +121,7 @@ impl Env {
     }
     async fn dir(&self, table: &str) -> String {
         let t = self.cat.table_id(table).await.unwrap().unwrap();
-        format!("{}/", self.store.table_path(t))
+        format!("tables/t{}/", t.0)
     }
 }
 

@@ -2,12 +2,14 @@
 
 use crate::Shared;
 use crate::blocks::{Blocks, CHUNK, Counter, Edits, Set};
+use crate::catalog::{Catalog, RoundRecord as Record};
+use crate::catalog_put::{CatalogEdit, PROJECT};
 use crate::intake::Pending;
+use crate::sql_srv as sql;
+use crate::tables::{self as tables, Base, Bases, Change};
 use crate::validate::{At, Hits, Stored};
 use fg_model::ids::{JobId, Key, RowAddr, TableId};
 use fg_model::{Error, Result};
-use fg_store::catalog::{Catalog, RoundRecord as Record};
-use fg_store::tables::{Bases, Change};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use tokio::sync::{OwnedMutexGuard, watch};
@@ -16,7 +18,7 @@ const DEPTH: usize = 2;
 
 #[derive(Default)]
 struct Link {
-    base: Option<(u64, fg_store::tables::Base)>,
+    base: Option<(u64, Base)>,
     sides: Vec<(JobId, Vec<(Key, At)>)>,
     gone: BTreeSet<RowAddr>,
     schemas: Vec<arrow_schema::Schema>,
@@ -167,7 +169,7 @@ pub(crate) async fn commit<'a>(
     guards: &mut Guards,
 ) -> Result<u64> {
     let (workers, shown) = crate::metrics::changed_workers(s, |_| true);
-    let (round, edited, mine, mut stage) =
+    let (round, edited, mine, stage) =
         stage_round(&s.store, &s.catalog, &s.blocks, changes, Record { workers, ..record }, tables, bases)
             .await?;
     let done = async {
@@ -236,10 +238,10 @@ pub(crate) async fn commit_round(
     record: Record,
     tables: &Set,
 ) -> Result<(u64, Set)> {
-    let (round, edited, mine, mut staged) =
+    let (round, edited, mine, staged) =
         stage_round(store, catalog, blocks, changes, record, tables, &Bases::new()).await?;
     let done = async {
-        futures::try_join!(staged.land(store), fg_store::objstore::landed())?;
+        futures::try_join!(staged.land(store), tables::landed())?;
         staged.record(store, catalog).await
     };
     match done.await {
@@ -259,12 +261,11 @@ pub(crate) async fn stage_round(
     mut record: Record,
     tables: &Set,
     bases: &Bases,
-) -> Result<(u64, Set, Edits, fg_store::tables::Staged)> {
+) -> Result<(u64, Set, Edits, tables::Staged)> {
     let carrier = changes.first().map(|c| c.table);
     let (round, mine) = {
         let mut q = blocks.unrecorded.lock().await;
-        let rides =
-            |t: &TableId| tables.contains(t) || (carrier.is_some() && *t == fg_store::reconcile::PROJECT);
+        let rides = |t: &TableId| tables.contains(t) || (carrier.is_some() && *t == PROJECT);
         let (mine, rest): (Edits, Edits) =
             std::mem::take(&mut q.edits).into_iter().partition(|e| rides(&e.0));
         if rest.is_empty() {
@@ -272,16 +273,15 @@ pub(crate) async fn stage_round(
         }
         q.edits = rest;
         for t in changes.iter().filter_map(|c| q.made.get(&c.table)) {
-            record.edits.push((t.id, fg_store::reconcile::CatalogEdit::Table(t.clone())));
+            record.edits.push((t.id, CatalogEdit::Table(t.clone())));
             record.counters.push((Counter::Block(t.id).name(), CHUNK + 1));
         }
         (blocks.round().await?, mine)
     };
     let edited: Set = mine.iter().chain(&record.edits).map(|e| e.0).collect();
-    let carried =
-        |(t, e): (TableId, _)| (if t == fg_store::reconcile::PROJECT { carrier.unwrap_or(t) } else { t }, e);
+    let carried = |(t, e): (TableId, _)| (if t == PROJECT { carrier.unwrap_or(t) } else { t }, e);
     record.edits = mine.iter().cloned().chain(std::mem::take(&mut record.edits)).map(carried).collect();
-    match fg_store::tables::stage(store, catalog, changes, Record { round, ..record }, bases).await {
+    match tables::stage(store, catalog, changes, Record { round, ..record }, bases).await {
         Ok(staged) => Ok((round, edited, mine, staged)),
         Err(e) => Err(unstage(blocks, mine, e).await),
     }
@@ -311,9 +311,10 @@ pub(crate) async fn drawn(
         .collect();
     for t in tables.into_iter().filter(|t| plan.heads.get(*t).is_some_and(|h| h.1.is_some())) {
         let q = format!("SELECT * FROM \"{}\" LIMIT 2", t.replace('"', "\"\""));
-        let batches = fg_store::sql::query(&s.store, &s.catalog, &q).await?;
+        let batches = sql::query(&s.store, &s.catalog, &q).await?;
         let mut w = fg_deps_dylib::fg_deps::arrow_json::ArrayWriter::new(vec![]);
-        (w.write_batches(&batches.iter().collect::<Vec<_>>())?, w.finish()?);
+        w.write_batches(&batches.iter().collect::<Vec<_>>())?;
+        w.finish()?;
         previews.insert(t.to_owned(), serde_json::from_slice(&w.into_inner()).unwrap_or_default());
     }
     let mut stored = BTreeMap::new();

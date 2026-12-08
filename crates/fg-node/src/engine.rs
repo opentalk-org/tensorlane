@@ -113,7 +113,7 @@ impl Node {
             return Err(Error::Invalid(format!("nodes run compactions, not {op:?}")));
         };
         let t = lease.table;
-        let v = lease
+        let _v = lease
             .lance
             .iter()
             .find(|l| l.0 == t)
@@ -126,11 +126,16 @@ impl Node {
             .filter(|f| f.table_id == t && fragments.contains(&f.fragment))
             .cloned()
             .collect();
-        let done =
-            fg_store::compact::compact(&self.store, t, v, &files, lease.ids.clone(), &lease.options.index);
+        let done = crate::storage::compact_fragments(
+            &self.store,
+            t,
+            &files,
+            lease.ids.clone(),
+            &lease.options.index,
+        );
         let outbox = Outbox::new(self.window.clone(), lease.ids.clone());
         let mut p = Publisher::new(lease.generation, t, s, outbox);
-        done.await?.written.into_iter().try_for_each(|f| p.written(f))?;
+        done.await?.into_iter().try_for_each(|f| p.written(f))?;
         p.next.last = Some(1);
         p.publish(Round::Now).await?;
         p.settled().await?;
@@ -145,10 +150,11 @@ impl Node {
         link: &fg_link::Link,
         out: mpsc::Sender<Msg>,
     ) -> Result<Vec<(TableId, u64)>> {
-        for (t, location) in &lease.state.stores {
-            fg_store::placement::route(&self.store, *t, location).await?;
+        if lease.options.disk_cache {
+            for p in ["groups", "edges", "_commits"] {
+                self.store.keep_local(p, true);
+            }
         }
-        self.store.keep_local(lease.table, lease.options.disk_cache);
         let generation = lease.generation;
         let publish = async |t: TableId| link.open(&format!("publish/{}/{}", generation.0, t.0)).await;
         let bytes = match &lease.work {
@@ -175,17 +181,16 @@ impl Node {
             let stored = fg_store::ext_parquet::table_schema(&ext)?;
             p.types = stored.fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
         } else if let Some(&(t, v)) = lease.lance.iter().find(|l| l.0 == lease.table) {
-            let stored = arrow_schema::Schema::from(&self.store.manifest(t, v).await?.schema);
+            let stored = crate::storage::table_schema(&self.store, t, v).await?;
             p.types = stored.fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
         }
-        p.errors_to = records_to(&lease, fg_store::system::ERRORS);
+        p.errors_to = records_to(&lease, crate::storage::ERRORS);
         if let (Some(hash), Some(Carried::Put(b))) = (&lease.env.bundle, &lease.env.bundle_bytes) {
             *p.bundle.lock().unwrap() = Some((self.store.clone(), hash.clone(), b.0.clone()));
         }
         let mut calls = vec![];
-        for to in [fg_store::system::CALLS, fg_store::system::LOGS]
-            .into_iter()
-            .filter_map(|n| records_to(&lease, n))
+        for to in
+            [crate::storage::CALLS, crate::storage::LOGS].into_iter().filter_map(|n| records_to(&lease, n))
         {
             let mut o = Publisher::new(lease.generation, to.2, publish(to.2).await?, outbox.sibling());
             (o.errors_to, o.bundle) = (Some(to), p.bundle.clone());

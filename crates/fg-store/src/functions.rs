@@ -25,7 +25,7 @@ use fg_model::Result;
 use lance::deps::datafusion;
 use std::sync::Arc;
 
-pub(crate) fn register(ctx: &mut SessionContext) -> Result<()> {
+pub fn register(ctx: &mut SessionContext) -> Result<()> {
     SessionContext::register_udf(ctx, ScalarUDF::from(MapConcat::default()));
     ctx.register_expr_planner(Arc::new(JsonArrows)).ctx("sql")?;
     ctx.add_analyzer_rule(Arc::new(InListOfSubquery));
@@ -145,7 +145,7 @@ impl AnalyzerRule for InListOfSubquery {
 
 /// Register DataFusion `CatalogProvider` + `SchemaProvider` entries for 3-part `<proj>.<ns>.<table>`
 /// names so both `SELECT * FROM proj.ns.tbl` (unquoted) and `SELECT * FROM "proj.ns.tbl"` work.
-pub(crate) fn register_dotted_catalogs(
+pub fn register_dotted_catalogs(
     ctx: &SessionContext,
     public: &Arc<dyn datafusion::catalog::SchemaProvider>,
     names: &[String],

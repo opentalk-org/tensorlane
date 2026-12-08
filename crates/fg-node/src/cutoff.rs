@@ -231,7 +231,7 @@ pub(crate) async fn prior_hashes(
     if total == 0 {
         return Ok(vec![None; groups.len()]);
     }
-    let schema = arrow_schema::Schema::from(&store.manifest(t, v).await?.schema);
+    let schema = crate::storage::table_schema(store, t, v).await?;
     let mut user_cols: Vec<String> =
         schema.fields().iter().map(|f| f.name().clone()).filter(|n| !is_system_col(n)).collect();
     user_cols.sort();
@@ -256,7 +256,7 @@ pub(crate) async fn prior_hashes(
     let all_addrs: Vec<RowAddr> =
         groups.iter().flat_map(|g| g.iter().map(|&a| RowAddr::new(FileId(a >> 32), a as u32))).collect();
     let col_refs: Vec<&str> = user_cols.iter().map(String::as_str).collect();
-    let taken = fg_store::tables::take(store, t, v, &all_addrs, &col_refs).await?;
+    let taken = crate::storage::take(store, t, v, &all_addrs, &col_refs).await?;
     let mut out = Vec::with_capacity(groups.len());
     let mut offset = 0usize;
     for addrs in groups {

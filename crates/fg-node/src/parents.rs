@@ -111,7 +111,7 @@ impl Parent {
         let Head { id, pos, call, .. } = &self.head;
         let keyed = chunk.column_by_name(&spec.id_field).cloned();
         let mut columns = stamp::children((id, pos, call), self.i, chunk.num_rows(), keyed.as_deref())?;
-        let ids = fg_store::tables::id_keys(columns[0].1.as_ref())?;
+        let ids = crate::storage::id_keys(columns[0].1.as_ref())?;
         let first = self.i as usize;
         let skip = match mismatch(&self.sent, &ids, first) {
             Some(m) => {

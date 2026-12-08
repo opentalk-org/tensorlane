@@ -1,304 +1,343 @@
-//! Fragment compaction, cell-run folding, metadata schema renames/retypes, and row re-insert.
+//! Phase 1 Fenced GC + Phase 2 Layout Optimization (compaction, sparse pack repacking) + RFC 8949 CBOR.
 
-use crate::catalog::Catalog;
-use crate::commit::{Change, commit};
-pub use crate::lancefile::{Moves, moved, rebased};
-use crate::objstore::Store;
-use crate::overlay::{Columns, OverlayTable};
-use crate::tables::{FileRef, write_indexed};
-use crate::{Ctx, cellrun_io};
-use arrow_array::{RecordBatch, cast::AsArray, types::UInt64Type};
-use arrow_schema::{DataType, Field, Schema};
-use fg_model::formats::CellRun;
-use fg_model::ids::{FileId, Key, RowAddr, TableId};
-use fg_model::record::File;
-use fg_model::{Error, Result};
-use futures::{TryStreamExt, future::try_join_all};
-use lance::dataset::transaction::{Operation, Transaction};
-use lance::deps::datafusion::arrow::compute::concat_batches;
-use std::collections::BTreeMap;
-use std::ops::Range;
-use std::sync::Arc;
+use crate::commit::{SourceGroup, StoreCatalog};
+use crate::index::{LsmRun, write_lsm_run};
+use crate::objstore::{Store, store_error};
+use crate::sql::{EdgeSource, RunSnapshot};
+use crate::store::*;
+use arrow_array::{BooleanArray, RecordBatch};
+use bytes::Bytes;
+use fg_logic::value_edge::{plan_fenced_gc, supergroup_hash};
+use fg_model::{Error, Result, edge::*, ids::Key};
+use futures::TryStreamExt;
+use lance::deps::datafusion::arrow::compute::{concat_batches, filter_record_batch};
+use object_store::{ObjectStore, path::Path};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
-pub const TARGET: usize = 2_000_000;
-pub const FOLD: usize = 8;
-pub const TARGET_BIG: usize = 4_000_000;
-const BIG_MANIFEST: u64 = 200_000;
-pub const BUDGET: u64 = 256 << 20;
-const TIER: u64 = 8;
-
-pub struct Compacted {
-    pub written: Vec<FileRef>,
-    pub replaced: Vec<FileId>,
+pub use crate::lance_write::{decode_commit, put_commit};
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GcReport {
+    pub tombstoned: Vec<String>,
+    pub deleted: Vec<String>,
 }
-pub enum Reshape<'a> {
-    Keep,
-    Cast(&'a str, &'a DataType),
-    Recompute(&'a [String]),
-}
-pub async fn compact(
-    store: &Store,
-    t: TableId,
-    v: u64,
-    frags: &[File],
-    ids: Range<u64>,
-    index: &[String],
-) -> Result<Compacted> {
-    rewrite(store, t, v, frags, ids, index, &Reshape::Keep).await
-}
-async fn rewrite(
+/// Executes Phase 1 of 2-Phase Fenced GC (unbounded).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_fenced_gc(
     s: &Store,
-    t: TableId,
-    v: u64,
-    frags: &[File],
-    ids: Range<u64>,
-    index: &[String],
-    reshape: &Reshape<'_>,
-) -> Result<Compacted> {
-    let tbl = OverlayTable::new(s, t, Some(v), vec![], vec![], crate::overlay::PLAIN).await?;
-    let mut fs: Vec<&File> = frags.iter().filter(|f| f.id == f.fragment).collect();
-    fs.sort_by_key(|f| f.id);
-    let rds =
-        fs.iter().map(|f| async { tbl.read(f.id, Columns::Data, None).await?.try_collect::<Vec<_>>().await });
-    let batches: Vec<RecordBatch> = try_join_all(rds).await?.into_iter().flatten().collect();
-    let Some(first) = batches.first() else {
-        return Ok(Compacted { written: vec![], replaced: frags.iter().map(|f| f.id).collect() });
-    };
-    let rows = concat_batches(&first.schema(), &batches)?;
-    let at = rows.num_columns() - 1;
-    let vals = rows.column(at).as_primitive::<UInt64Type>().values();
-    let old: Vec<RowAddr> = vals.iter().map(|a| RowAddr::new(FileId(a >> 32), *a as u32)).collect();
-    let mut data = rows.project(&(0..at).collect::<Vec<_>>())?;
-    if let Reshape::Recompute(_) = reshape
-        && let Ok(i) = data.schema().index_of("__fg_h")
-    {
-        let it = data.column(i).as_fixed_size_binary().iter();
-        let new = it.map(|h| Key::derive(fg_model::ids::Domain::Stamp, &[h.unwrap_or_default()]).0);
-        let mut cols = data.columns().to_vec();
-        cols[i] = Arc::new(arrow_array::FixedSizeBinaryArray::try_from_iter(new)?);
-        data = RecordBatch::try_new(data.schema(), cols)?;
-    }
-    if let Reshape::Cast(col, to) = *reshape {
-        let i = data.schema().index_of(col).ctx("widen")?;
-        let mut fields: Vec<Field> = data.schema().fields().iter().map(|f| f.as_ref().clone()).collect();
-        fields[i] = fields[i].clone().with_data_type(to.clone());
-        let mut cols = data.columns().to_vec();
-        cols[i] = crate::schema::cast(col, &cols[i], to)?;
-        data = RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?;
-    }
-    let mut next = ids.clone();
-    let mut id = || {
-        next.next().map(FileId).ok_or_else(|| Error::Invalid(format!("compaction ran out of ids {ids:?}")))
-    };
-    let n = data.num_rows();
-    let chunks: Vec<_> =
-        (0..n).step_by(TARGET).map(|p| Ok((id()?, p..(p + TARGET).min(n)))).collect::<Result<_>>()?;
-    let mut cf: Vec<&File> = frags.iter().filter(|f| f.id != f.fragment).collect();
-    cf.sort_by_key(|f| f.id.0);
-    let runs = try_join_all(cf.into_iter().map(|f| cellrun_io::read_cached(s, f))).await?;
-    let mut by_op: BTreeMap<(String, Key), Vec<CellRun>> = BTreeMap::new();
-    let drop = |c: &String| matches!(reshape, Reshape::Recompute(cs) if cs.contains(c));
-    for r in runs.iter().filter(|r| !drop(&r.column)) {
-        by_op.entry((r.column.clone(), r.op_key)).or_default().push(CellRun::clone(r));
-    }
-    let mut cells = vec![];
-    for (frag, range) in &chunks {
-        for ((col, op), rs) in &by_op {
-            let pick = |i: usize| Some(((i - range.start) as u32, cellrun_io::cell(rs, old[i], *op)?));
-            let picked: Vec<_> = range.clone().filter_map(pick).collect();
-            if !picked.is_empty() {
-                cells.push((id()?, cellrun_io::gather(*frag, col, *op, rs, &picked)?));
+    c: &StoreCatalog,
+    owned: &[(String, i64)],
+    live: &BTreeSet<String>,
+    now: i64,
+    ret: i64,
+    lease: Option<i64>,
+    dry: bool,
+) -> Result<GcReport> {
+    execute_fenced_gc_budgeted(s, c, owned, live, now, ret, lease, dry, GcBudget::default()).await
+}
+/// Executes Phase 1 of 2-Phase Fenced GC with optional `GcBudget`, batched deletes, and tombstone pruning.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_fenced_gc_budgeted(
+    s: &Store,
+    c: &StoreCatalog,
+    owned: &[(String, i64)],
+    live: &BTreeSet<String>,
+    now: i64,
+    ret: i64,
+    lease: Option<i64>,
+    dry: bool,
+    b: GcBudget,
+) -> Result<GcReport> {
+    let t0 = Instant::now();
+    let timeout = || b.max_duration_ms.is_some_and(|ms| t0.elapsed().as_millis() as u64 >= ms);
+    let mut live_pins = live.clone();
+    live_pins.extend(c.external_pins().await?);
+    let plan = plan_fenced_gc(owned, &live_pins, &c.tombstones().await?, now, ret, lease);
+    let mut del = plan.to_delete;
+    del.truncate(b.max_containers.unwrap_or(usize::MAX));
+    if b.max_bytes.is_some() || b.max_duration_ms.is_some() {
+        let (mut kept, mut used) = (Vec::new(), 0u64);
+        for p in del {
+            let sz = match b.max_bytes {
+                Some(_) => s.head(&Path::from(p.as_str())).await?.unwrap_or(0),
+                None => 0,
+            };
+            if timeout() || b.max_bytes.is_some_and(|m| used.saturating_add(sz) > m) {
+                break;
             }
+            used += sz;
+            kept.push(p);
         }
+        del = kept;
     }
-    let on = |f: FileId| cells.iter().filter(|c| c.1.fragment == f).map(|c| c.1.clone()).collect::<Vec<_>>();
-    let ons: Vec<_> = chunks.iter().map(|(f, _)| on(*f)).collect();
-    let wr = chunks
-        .iter()
-        .zip(&ons)
-        .map(|((f, r), on)| write_indexed(s, t, *f, &data.slice(r.start, r.len()), (index, on)));
-    let fl = cells.iter().map(|(id, run)| cellrun_io::write(s, t, *id, run));
-    let (wr, fl) = futures::try_join!(try_join_all(wr), try_join_all(fl))?;
-    Ok(Compacted {
-        written: wr.into_iter().chain(fl).collect(),
-        replaced: frags.iter().map(|f| f.id).collect(),
-    })
-}
-pub async fn rewrite_all(
-    store: &Store,
-    catalog: &Catalog,
-    t: TableId,
-    reshape: &Reshape<'_>,
-    ids: impl AsyncFnOnce(u64) -> Result<Range<u64>>,
-) -> Result<()> {
-    let Some(h) = catalog.head_row(t).await? else { return Ok(()) };
-    let (v, fs) = (if h.lance == 0 { h.version } else { h.lance }, catalog.files(t, h.version).await?);
-    let idx: Vec<String> = serde_json::from_str(&catalog.table_row(t).await?.index_cols).unwrap_or_default();
-    let (mut written, mut retired, mut next) = (vec![], vec![], ids(need(&fs)).await?.start);
-    for f in fs.iter().filter(|f| f.id == f.fragment) {
-        let grp: Vec<File> = fs.iter().filter(|g| g.fragment == f.id).cloned().collect();
-        let n = need(&grp);
-        let done = rewrite(store, t, v, &grp, next..next + n, &idx, reshape).await?;
-        next += n;
-        written.extend(done.written);
-        retired.extend(done.replaced.into_iter().map(|r| (t, r)));
+    if dry {
+        return Ok(GcReport { tombstoned: plan.to_tombstone, deleted: del });
     }
-    let ch = Change { table: t, files: written, deletes: vec![], job: None };
-    let rec = crate::catalog::RoundRecord { retired, ..Default::default() };
-    crate::commit::commit_with(store, catalog, &[ch], rec).await
+    if !plan.to_tombstone.is_empty() && !timeout() {
+        let mk = |r: &String| CommitOp::Tombstone { container_ref: r.clone(), tombstoned_at_ms: now };
+        c.commit(s, plan.to_tombstone.iter().map(mk).collect(), now).await?;
+    }
+    if !del.is_empty() && !timeout() {
+        s.delete(del.iter().map(|p| Path::from(p.as_str())).collect()).await?;
+        c.prune_tombstones(&del).await?;
+    } else if timeout() {
+        del.clear();
+    }
+    Ok(GcReport { tombstoned: plan.to_tombstone, deleted: del })
 }
-fn need(fs: &[File]) -> u64 {
-    fs.iter().map(|f| if f.id == f.fragment { f.rows.div_ceil(TARGET as u64).max(1) } else { 1 }).sum()
-}
-pub fn plan(files: &[File], manifest: u64) -> Vec<Vec<FileId>> {
-    let target = if manifest > BIG_MANIFEST { TARGET_BIG } else { TARGET } as u64;
-    let of = |id: FileId| files.iter().filter(move |f| f.fragment == id);
-    let mut groups = vec![];
-    let mut keep = |g: Vec<FileId>| {
-        if g.len() > 1 || (g.len() == 1 && worth(&of(g[0]).cloned().collect::<Vec<_>>())) {
-            groups.push(g);
-        }
+/// Sweeps uncommitted orphan objects under `prefix` not in `known` whose age exceeds `min_age_ms`.
+pub async fn sweep_orphans(
+    s: &Store,
+    prefix: &str,
+    known: &BTreeSet<String>,
+    max_del: usize,
+    min_age: i64,
+    now: i64,
+    max_ms: Option<u64>,
+) -> Result<Vec<String>> {
+    let t0 = Instant::now();
+    let timeout = || max_ms.is_some_and(|ms| t0.elapsed().as_millis() as u64 >= ms);
+    let parse = |m: object_store::ObjectMeta| async move {
+        Ok((now.saturating_sub(m.last_modified.timestamp_millis()) > min_age).then_some(m.location))
     };
-    let mut tiers: BTreeMap<u32, Vec<&File>> = BTreeMap::new();
-    for f in files.iter().filter(|f| f.id == f.fragment) {
-        tiers.entry(f.rows.max(1).ilog(TIER)).or_default().push(f);
+    let st = s.inner.list(Some(&Path::from(prefix))).try_filter_map(parse);
+    let locs: Vec<Path> = st.try_collect().await.map_err(store_error)?;
+    let f = |l: &Path| !known.contains(&l.to_string());
+    let del: Vec<Path> = locs.into_iter().take_while(|_| !timeout()).filter(f).take(max_del).collect();
+    let out = del.iter().map(ToString::to_string).collect();
+    if !del.is_empty() {
+        s.delete(del).await?;
     }
-    for frags in tiers.into_values() {
-        let (mut grp, mut rows, mut bytes) = (vec![], 0, 0);
-        for f in frags {
-            let sz: u64 = of(f.id).map(|f| f.size).sum();
-            if !grp.is_empty() && (rows + f.rows > target || bytes + sz > BUDGET) {
-                keep(std::mem::take(&mut grp));
-                (rows, bytes) = (0, 0);
-            }
-            grp.push(f.id);
-            (rows, bytes) = (rows + f.rows, bytes + sz);
-        }
-        if !grp.is_empty() {
-            keep(grp);
+    Ok(out)
+}
+/// Deletes `_commits/<s:012>.cbor` objects with `s < seq` after a SQLite snapshot upload.
+pub async fn truncate_commits_before(store: &Store, seq: u64) -> Result<usize> {
+    let parse = |m: object_store::ObjectMeta| async move {
+        let s = m.location.filename().and_then(|n| n.strip_suffix(".cbor")).and_then(|s| s.parse().ok());
+        Ok(s.filter(|&s: &u64| s < seq).map(|_| m.location))
+    };
+    let st = store.inner.list(Some(&Path::from("_commits"))).try_filter_map(parse);
+    let paths: Vec<Path> = st.try_collect().await.map_err(store_error)?;
+    let n = paths.len();
+    if n > 0 {
+        store.delete(paths).await?;
+    }
+    Ok(n)
+}
+async fn filter_live_rows(store: &Store, batch: &RecordBatch, del: &DelBitmap) -> Result<RecordBatch> {
+    if del.is_empty() {
+        return Ok(batch.clone());
+    }
+    let spilled = match del {
+        DelBitmap::Spilled { hash, .. } => Some(read_spilled_deletion(store, *hash).await?),
+        _ => None,
+    };
+    let keep = (0..batch.num_rows()).map(|i| match &spilled {
+        Some(v) => v.binary_search(&(i as u32)).is_err(),
+        None => del.contains_inline(i as u32) == Some(false),
+    });
+    filter_record_batch(batch, &BooleanArray::from(keep.collect::<Vec<_>>())).map_err(Error::from)
+}
+async fn collect_live(s: &Store, sel: &[SourceGroup], edge: Option<Key>) -> Result<Vec<RecordBatch>> {
+    let mut out = Vec::with_capacity(sel.len());
+    for sg in sel {
+        let bs = match edge {
+            Some(e) => read_edge(s, e, sg.group).await?,
+            None => read_group(s, sg.group).await?,
+        };
+        for b in bs {
+            let live = filter_live_rows(s, &b, &sg.del_bitmap).await?;
+            live.num_rows().gt(&0).then(|| out.push(live));
         }
     }
-    groups
+    Ok(out)
 }
-pub fn worth(files: &[File]) -> bool {
-    let mut per: BTreeMap<&str, usize> = BTreeMap::new();
-    files.iter().filter_map(|f| f.column_name.as_deref()).for_each(|c| *per.entry(c).or_default() += 1);
-    per.values().any(|n| *n > FOLD)
+/// Fenced size-tiered compaction of `seqs` in `source_id` with `del_seq` CAS & edge folding.
+pub async fn compact_source_groups(
+    s: &Store,
+    c: &StoreCatalog,
+    src: &str,
+    seqs: &[u64],
+    edges: &[Key],
+    now: i64,
+) -> Result<Key> {
+    let all = c.source_groups(src).await?;
+    let pick = |&seq| {
+        all.iter()
+            .find(|g| g.seq == seq)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("source {src} seq {seq}")))
+    };
+    let sel: Vec<_> = seqs.iter().map(pick).collect::<Result<_>>()?;
+    if sel.is_empty() {
+        return Err(Error::Invalid("compact_source_groups requires at least one group".into()));
+    }
+    let base = collect_live(s, &sel, None).await?;
+    let first = base.first().ok_or_else(|| Error::Invalid("cannot compact into empty group".into()))?;
+    let (new_group, st) = write_group(s, &concat_batches(&first.schema(), &base)?).await?;
+    let sg_key = supergroup_hash(&[new_group]);
+    write_supergroup_stats(s, sg_key, new_group, &[st]).await?;
+    for &edge in edges {
+        let eb = collect_live(s, &sel, Some(edge)).await?;
+        if let Some(first) = eb.first() {
+            let m = concat_batches(&first.schema(), &eb)?;
+            write_edge(s, edge, new_group, &m).await?;
+            write_supergroup_stats(s, sg_key, edge, &[compute_group_stats(new_group, &m, 0)]).await?;
+        }
+    }
+    let old_seqs = sel.iter().map(|g| (g.seq, g.del_seq)).collect();
+    let new_seq = all.last().map_or(1, |g| g.seq + 1);
+    let op = CommitOp::CompactSource { source_id: src.to_owned(), old_seqs, new_seq, new_group };
+    c.commit(s, vec![op], now).await?;
+    Ok(new_group)
 }
-async fn commit_op(s: &Store, t: TableId, m: &lance::table::format::Manifest, op: Operation) -> Result<u64> {
-    let base = object_store::path::Path::from(s.table_path(t));
-    let tx = Transaction::new(m.version, op, None);
-    Ok(crate::stage::put_manifest(s, &base, tx, Some(m), None, &[]).await?.version)
+/// Selects `.pack` / `.epack` containers with strictly `> 50%` dead bytes (`(pack_ref, total, live)`).
+pub fn find_sparse_packs(packs: &[(String, u64, u64)]) -> Vec<String> {
+    let dead = |(_, t, l): &&(String, u64, u64)| *t > 0 && t.saturating_sub(*l) * 2 > *t;
+    packs.iter().filter(dead).map(|(p, _, _)| p.clone()).collect()
 }
-pub async fn rename_field(
-    store: &Store,
-    t: TableId,
-    lance: u64,
+/// Repacks live `(supergroup, edge, group)` entries from a sparse `.epack` into `new_round_id`.
+pub async fn repack_sparse_epack(
+    s: &Store,
+    c: &StoreCatalog,
     old: &str,
-    new: Option<&str>,
-) -> Result<u64> {
-    let m = store.manifest(t, lance).await?;
-    let mut schema = m.schema.clone();
-    let id = schema.field_id(old).map_err(|_| Error::NotFound(format!("column {old}")))?;
-    match new {
-        Some(new) if schema.field(new).is_some() => {
-            return Err(Error::Invalid(format!("column {new} exists")));
-        }
-        Some(new) => schema.mut_field_by_id(id).expect("found by name").name = new.to_owned(),
-        None => {
-            let kept: Vec<&str> =
-                schema.fields.iter().map(|f| f.name.as_str()).filter(|n| *n != old).collect();
-            schema = schema.project(&kept).ctx("schema")?;
-        }
+    round: u64,
+    live: &[(Key, Key, Key)],
+    now: i64,
+) -> Result<String> {
+    if live.is_empty() {
+        return Err(Error::Invalid("repack_sparse_epack requires at least one live entry".into()));
     }
-    commit_op(store, t, &m, Operation::Project { schema, preserves_nullability: true }).await
-}
-pub async fn retype(store: &Store, t: TableId, lance: u64, column: &str, to: &Field) -> Result<u64> {
-    let m = store.manifest(t, lance).await?;
-    let at = m.schema.fields.iter().position(|f| f.name == column);
-    let at = at.ok_or_else(|| Error::NotFound(format!("column {column}")))?;
-    if m.schema.fields[at].data_type() != DataType::Null {
-        return Err(Error::Invalid(format!(
-            "column {column} holds values; only an all-null column is retyped"
-        )));
+    let (mut builder, mut pairs) = (EpackBuilder::default(), BTreeSet::new());
+    for &(sg, edge, group) in live {
+        let batch = match read_epack_edge(s, old, edge, group).await?.as_slice() {
+            [] => continue,
+            [one] => one.clone(),
+            many => concat_batches(&many[0].schema(), many)?,
+        };
+        builder.add(edge, group, &encode_batch(&batch)?);
+        pairs.insert((sg, edge));
     }
-    let kept: Vec<&str> = m.schema.fields.iter().map(|f| f.name.as_str()).filter(|n| *n != column).collect();
-    let new = Schema::new(vec![to.clone().with_name(column).with_nullable(true)]);
-    let mut schema = m.schema.project(&kept).ctx("schema")?.merge(&new).ctx("schema")?;
-    schema.try_set_field_id(Some(m.max_field_id())).ctx("schema")?;
-    let field = schema.fields.pop().expect("the merged field comes last");
-    schema.fields.insert(at, field);
-    commit_op(store, t, &m, Operation::Project { schema, preserves_nullability: true }).await
+    let epack_ref = builder.finish(s, round).await?;
+    let mk =
+        |(supergroup, edge)| CommitOp::SetSupergroupEpack { supergroup, edge, epack_ref: epack_ref.clone() };
+    c.commit(s, pairs.into_iter().map(mk).collect(), now).await?;
+    Ok(epack_ref)
 }
-
-#[derive(Clone, Debug)]
-pub struct Carry {
-    pub from: RowAddr,
-    pub to: u32,
-    pub column: String,
+/// Repacks live blobs from `old_pack_id` into `new_pack_id`, updating `blob_index` & `pack_redirect`.
+pub async fn repack_sparse_blob_pack(
+    s: &Store,
+    c: &StoreCatalog,
+    old_pack_id: u64,
+    new_pack_id: u64,
+    live: &[(Key, Bytes)],
+    now: i64,
+) -> Result<String> {
+    let (mut buf, mut tail, mut entries) = (Vec::new(), BTreeMap::new(), Vec::with_capacity(live.len()));
+    for (hash, bytes) in live {
+        let (off, len) = (buf.len() as u32, bytes.len() as u32);
+        buf.extend_from_slice(bytes);
+        tail.insert(*hash, (new_pack_id, off, len));
+        let p = [new_pack_id.to_le_bytes().as_slice(), &off.to_le_bytes(), &len.to_le_bytes()].concat();
+        entries.push((*hash, IndexValue::Inline(p)));
+    }
+    let pack_path = blob_pack_path(new_pack_id);
+    put_with_tail_json(s, &pack_path, buf, &tail).await?;
+    let idx_ref = format!("index/blob_index/p{new_pack_id}.lsm");
+    write_lsm_run(s, &idx_ref, &LsmRun::build(0, entries)).await?;
+    let ops = vec![
+        CommitOp::SetPackRedirect { old_pack_id, new_pack_id },
+        CommitOp::RegisterKeyMapRun { map_id: "blob_index".into(), level: 0, run_ref: idx_ref },
+    ];
+    c.commit(s, ops, now).await?;
+    Ok(pack_path)
 }
-#[derive(Clone, Debug)]
-pub struct Reinsert {
-    pub table: TableId,
-    pub delete: Vec<RowAddr>,
-    pub rows: RecordBatch,
-    pub carry: Vec<Carry>,
-    pub ids: Range<u64>,
-    pub index: Vec<String>,
-}
-pub async fn reinsert(store: &Store, catalog: &Catalog, e: Reinsert) -> Result<Vec<FileRef>> {
-    let (t, delete) = (e.table, e.delete.clone());
-    let written = reinsert_files(store, catalog, e).await?;
-    let ch = Change { table: t, files: written.clone(), deletes: delete, job: None };
-    commit(store, catalog, &[ch]).await?;
-    Ok(written)
-}
-pub async fn reinsert_files(store: &Store, catalog: &Catalog, e: Reinsert) -> Result<Vec<FileRef>> {
-    let (t, mut ids) = (e.table, e.ids.clone().map(FileId));
-    let mut next = || ids.next().ok_or_else(|| Error::Invalid("re-insert: out of file ids".into()));
-    let fragment = next()?;
-    let (recipes, files) = match (e.carry.is_empty(), catalog.head(t).await?) {
-        (false, Some(head)) => futures::try_join!(catalog.recipes(t), catalog.files(t, head))?,
-        _ => Default::default(),
-    };
-    let mut cols: BTreeMap<&str, Vec<&Carry>> = BTreeMap::new();
-    e.carry.iter().for_each(|c| cols.entry(&c.column).or_default().push(c));
-    let mut reads = vec![];
-    for (col, carry) in &cols {
-        let rec = recipes.iter().find(|r| r.column_name == *col);
-        let op = rec.ok_or_else(|| Error::Invalid(format!("no recipe for {col}")))?.op_key;
-        let on =
-            |f: &&File| f.column_name.as_deref() == Some(*col) && f.op_key == Some(op) && f.id != f.fragment;
-        for f in files.iter().filter(on) {
-            let offs: Vec<u32> =
-                carry.iter().filter(|c| c.from.file() == f.fragment).map(|c| c.from.offset()).collect();
-            if !offs.is_empty() {
-                reads
-                    .push(async move { Ok::<_, Error>((*col, cellrun_io::read_at(store, f, &offs).await?)) });
+pub(crate) fn extract_snapshot_refs(raw: &[u8], live: &mut BTreeSet<String>) {
+    if let Ok(entries) = serde_json::from_slice::<Vec<RunSnapshotEntry>>(raw) {
+        for e in entries {
+            for &g in &e.supergroups {
+                live.insert(group_path(g));
+                live.extend(e.edges.iter().map(|&(_, k)| edge_path(k, g)));
             }
+            let p = |(n, _): (String, _)| (n.starts_with("epacks/") || n.starts_with("edges/")).then_some(n);
+            live.extend(e.edges.into_iter().filter_map(p));
+        }
+    } else if let Ok(snap) = serde_json::from_slice::<RunSnapshot>(raw) {
+        for b in snap.into_values().flatten() {
+            live.insert(group_path(b.group));
+            if let DelBitmap::Spilled { hash, .. } = b.del_bitmap {
+                live.insert(deletion_path(hash));
+            }
+            live.extend(b.edge_overrides.into_values().map(|s| match s {
+                EdgeSource::EdgeFile(e) => edge_path(e, b.group),
+                EdgeSource::Epack { epack_ref, .. } => epack_ref,
+            }));
         }
     }
-    let read: Vec<(&str, CellRun)> = try_join_all(reads).await?;
-    let mut gathered = vec![];
-    for (col, mut carry) in cols {
-        let runs: Vec<CellRun> = read.iter().filter(|r| r.0 == col).map(|r| r.1.clone()).collect();
-        let op = runs.first().map(|r| r.op_key);
-        carry.sort_by_key(|c| c.to);
-        let pick = |c: &&Carry| Some((c.to, cellrun_io::cell(&runs, c.from, op?)?));
-        let picked: Vec<_> = carry.iter().filter_map(pick).collect();
-        if let (Some(op), false) = (op, picked.is_empty()) {
-            gathered.push((next()?, cellrun_io::gather(fragment, col, op, &runs, &picked)?));
-        }
-    }
-    let writes = gathered.iter().map(|(id, run)| cellrun_io::write(store, t, *id, run));
-    let cells: Vec<CellRun> = gathered.iter().map(|g| g.1.clone()).collect();
-    let (data, runs) = futures::try_join!(
-        write_indexed(store, t, fragment, &e.rows, (&e.index, &cells)),
-        try_join_all(writes)
-    )?;
-    Ok(std::iter::once(data).chain(runs).collect())
 }
-
+pub async fn gc_if_present(s: &Store, now: i64, win: i64, lease: Option<i64>) {
+    let p = s.local_packs().and_then(|d| d.parent().map(|r| r.join("_catalog/catalog.sqlite")));
+    let Some(p) = p.filter(|p| p.is_file()) else { return };
+    let Ok(c) = StoreCatalog::open(&p.display().to_string()).await else { return };
+    let Ok(live) = c.all_live_containers_with_store(s).await else { return };
+    let l = lease.or(c.min_active_lease_start_ms(now).await.ok().flatten());
+    let _ = execute_fenced_gc_budgeted(s, &c, &[], &live, now, win, l, false, Default::default()).await;
+}
+impl StoreCatalog {
+    pub async fn keep_map(&self) -> Result<fg_logic::value_edge::KeepMap> {
+        use sqlx::Row;
+        let mut map = fg_logic::value_edge::KeepMap::default();
+        for r in self.all("SELECT new_fn, old_fn FROM ve_fn_keep").await? {
+            map.insert(r.get::<String, _>(0).parse()?, r.get::<String, _>(1).parse()?);
+        }
+        Ok(map)
+    }
+    pub async fn tombstones(&self) -> Result<BTreeMap<String, i64>> {
+        use sqlx::Row;
+        let rs = self.all("SELECT container_ref, tombstoned_at FROM ve_tombstones").await?;
+        Ok(rs.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+    pub async fn is_tombstoned(&self, c: &str) -> Result<bool> {
+        Ok(self.one("SELECT 1 FROM ve_tombstones WHERE container_ref=?1", c).await?.is_some())
+    }
+    pub async fn key_map_runs(&self, map_id: &str) -> Result<Vec<(u8, String)>> {
+        use sqlx::Row;
+        let q = "SELECT level, run_ref FROM ve_key_map_runs WHERE map_id=?1 ORDER BY level, run_ref";
+        Ok(self.all_k(q, map_id).await?.into_iter().map(|r| (r.get::<i64, _>(0) as u8, r.get(1))).collect())
+    }
+    pub async fn pack_redirects(&self) -> Result<BTreeMap<u64, u64>> {
+        use sqlx::Row;
+        let rs = self.all("SELECT old_pack_id, new_pack_id FROM ve_pack_redirect").await?;
+        Ok(rs.into_iter().map(|r| (r.get::<i64, _>(0) as u64, r.get::<i64, _>(1) as u64)).collect())
+    }
+    pub async fn external_pins(&self) -> Result<BTreeSet<String>> {
+        use sqlx::Row;
+        let rs = self.all("SELECT container_ref FROM ve_external_pins").await?;
+        Ok(rs.into_iter().map(|r| r.get(0)).collect())
+    }
+    pub async fn fn_index_mode(&self, f: Key) -> Result<Option<FnIndexMode>> {
+        use {FnIndexMode::*, sqlx::Row};
+        let r = self.one("SELECT mode FROM ve_fn_index_mode WHERE canon_fn=?1", &f.to_string()).await?;
+        Ok(r.map(|r| if r.get::<String, _>(0) == "value" { ValueIndexed } else { GroupOnly }))
+    }
+    pub async fn run_snapshot(&self, run_id: &str) -> Result<Option<crate::commit::RunSnap>> {
+        use sqlx::Row;
+        let q = "SELECT snapshot_inline, snapshot_path, pinned FROM ve_runs WHERE run_id=?1";
+        Ok(self.one(q, run_id).await?.map(|r| (r.get(0), r.get(1), r.get::<i64, _>(2) != 0)))
+    }
+}
+pub fn local_pre_dedup<'a>(vals: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+    vals.into_iter().map(str::to_owned).collect()
+}
+pub fn merge_distinct(parts: &[BTreeSet<String>]) -> BTreeSet<String> {
+    parts.iter().flat_map(|s| s.iter().cloned()).collect()
+}
+pub fn left_join_affected_groups(left: &[(Key, BTreeSet<Key>)], changed: &BTreeSet<Key>) -> Vec<Key> {
+    let mut bloom = fg_logic::value_edge::BloomFilter64::default();
+    changed.iter().for_each(|k| bloom.insert_bytes(&k.0));
+    let hit = |ks: &BTreeSet<Key>| ks.iter().any(|k| bloom.may_contain_bytes(&k.0) && changed.contains(k));
+    left.iter().filter(|(_, ks)| hit(ks)).map(|(g, _)| *g).collect()
+}
 #[cfg(test)]
 #[path = "tests/compact.rs"]
 mod tests;

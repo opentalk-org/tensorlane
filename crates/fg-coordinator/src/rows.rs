@@ -1,5 +1,7 @@
 //! Checked and shaped edit rows: keys, reserved names, `_pos`, row stamps, schema conformance.
 
+use crate::blobs::{self, StreamPack};
+use crate::catalog_put::{CatalogEdit, PROJECT};
 pub(crate) use crate::chains::Pack;
 use crate::literal::Frames;
 use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, RecordBatch, cast::AsArray};
@@ -8,8 +10,6 @@ use fg_deps_dylib::fg_deps::bytes::Bytes;
 use fg_model::formats::blob_at;
 use fg_model::ids::{FileId, Pos, TableId};
 use fg_model::{Error, Result};
-use fg_store::blobs::StreamPack;
-use fg_store::reconcile::{CatalogEdit, PROJECT};
 use futures::TryStreamExt;
 use lance::deps::datafusion::arrow::compute::{cast, concat_batches};
 use std::collections::{BTreeSet, HashMap};
@@ -110,7 +110,7 @@ pub(crate) fn blob_rows(rows: &[RecordBatch]) -> Result<Vec<(&str, &[u8])>> {
             return Err(Error::Invalid("run blobs are rows of `hash` utf8 and `bytes` large_binary".into()));
         };
         for (hash, data) in hashes.iter().zip(bytes.iter()).filter_map(|(h, d)| Some((h?, d?))) {
-            if fg_store::blobs::hash(data) != hash {
+            if blobs::hash(data) != hash {
                 return Err(Error::Invalid(format!("blob {hash} does not hash to its name")));
             }
             out.push((hash, data));

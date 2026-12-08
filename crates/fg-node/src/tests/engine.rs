@@ -127,10 +127,10 @@ async fn hits_are_never_reemitted() {
     let keys =
         crate::stamp::cell_keys(&st.op.op_key, &st.constants, (&st.params, &[]), &input, &Default::default())
             .unwrap();
-    let mut w = fg_store::cellrun_io::CellWriter::new("y", st.op.op_key);
+    let mut w = crate::storage::CellWriter::new("y", st.op.op_key);
     w.push(FileId(4), &[0], &keys[..1], &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
-    let f = fg_store::cellrun_io::write(&store, TableId(1), FileId(40), &run).await.unwrap();
+    let f = crate::storage::write_cell_run(&store, TableId(1), FileId(40), &run, &[]).await.unwrap();
     st.cache.push(cache(f.tail.clone(), run.op_key));
     let (tx, mut out, c, _) = start(vec![(st, vec![worker(&Faults::default(), double).await])], store).await;
     tx.send(Msg::Rows { batch: input, file: FileId(5) }).await.unwrap();

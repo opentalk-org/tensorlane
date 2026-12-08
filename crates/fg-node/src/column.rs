@@ -2,6 +2,7 @@
 
 use crate::batcher::{self, Failure, Limit, Meta, Policy};
 use crate::flight::{Answer, Running, Tries};
+use crate::storage::Ref;
 use crate::{
     cell::{ADDR, Probed},
     procs::Slots,
@@ -18,7 +19,7 @@ use fg_model::{
     formats::Loc,
     ids::{FileId, Key},
 };
-use fg_store::{cellrun_io::Ref, objstore::Store, schema};
+use fg_store::{objstore::Store, schema};
 use futures::future::BoxFuture;
 use lance::deps::datafusion::arrow::compute::{interleave, take};
 use std::collections::{BTreeMap, BTreeSet};
@@ -288,7 +289,7 @@ impl<'a> Column<'a> {
             self.slots.warm(misses.len() / 512);
         }
         if !misses.is_empty() && stamp::has_blob(batch.schema_ref()) {
-            fg_store::blobs::ahead(&self.store, &stamp::args(&st.params, batch, &misses)?);
+            crate::storage::prefetch_blobs(&self.store, &stamp::args(&st.params, batch, &misses)?);
         }
         Ok(Probed { open, keys, hits })
     }

@@ -118,7 +118,7 @@ impl Edge {
                         h.rows.iter().cloned().partition(|r| at.contains_key(&r.0));
                     let pairs: Vec<(usize, u32)> = now.iter().map(|(p, r)| (at[p], *r)).collect();
                     if !pairs.is_empty() {
-                        let run = fg_store::cellrun_io::read(store, &h.run).await?;
+                        let run = crate::storage::read_cell_run(store, &h.run).await?;
                         let rows = UInt32Array::from_iter_values(pairs.iter().map(|p| p.1));
                         let live = RecordBatch::try_from_iter([(
                             h.column.as_str(),

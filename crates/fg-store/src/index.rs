@@ -1,306 +1,397 @@
-//! `index=` key-map runs: 8-byte order-preserving prefix + 8-byte value key, point/range lookups, and filter pushdown.
-
-use crate::keymap::{self, Run};
-use crate::objstore::Store;
-use crate::tables::{deletions, file_path, id_keys};
-use arrow_array::{Array, ArrayRef, cast::AsArray, types::Float64Type, types::Int64Type, types::UInt64Type};
-use arrow_schema::DataType;
-use fg_model::formats::{self, PAGE, Row, Span};
-use fg_model::ids::{FileId, Key, TableId};
-use fg_model::part::{MapKind, TailRun};
-use fg_model::record::File;
-use fg_model::{Error, Result};
-use futures::future::try_join_all;
-use lance::Dataset;
-use lance::deps::datafusion::arrow::compute::cast;
-use lance::deps::datafusion::common::ScalarValue;
-use lance::deps::datafusion::logical_expr::{BinaryExpr, Expr, Operator};
-use std::collections::BTreeMap;
-use std::ops::Range;
-
-fn prefixes(col: &dyn Array) -> Result<Vec<Option<[u8; 8]>>> {
-    let pad = |b: &[u8]| {
-        let mut p = [0u8; 8];
-        p[..b.len().min(8)].copy_from_slice(&b[..b.len().min(8)]);
-        p
-    };
-    Ok(match col.data_type() {
-        DataType::Boolean => col.as_boolean().iter().map(|v| v.map(|v| pad(&[1 + v as u8]))).collect(),
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => cast(col, &DataType::Utf8)?
-            .as_string::<i32>()
-            .iter()
-            .map(|v| v.map(|v| pad(v.as_bytes())))
-            .collect(),
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
-            cast(col, &DataType::Binary)?.as_binary::<i32>().iter().map(|v| v.map(pad)).collect()
-        }
-        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-            cast(col, &DataType::UInt64)?
-                .as_primitive::<UInt64Type>()
-                .iter()
-                .map(|v| v.map(u64::to_be_bytes))
-                .collect()
-        }
-        t if t.is_floating() => {
-            let order = |f: f64| {
-                let b = f.to_bits();
-                (if b >> 63 == 1 { !b } else { b ^ 1 << 63 }).to_be_bytes()
-            };
-            cast(col, &DataType::Float64)?
-                .as_primitive::<Float64Type>()
-                .iter()
-                .map(|v| v.map(order))
-                .collect()
-        }
-        t if t.is_integer() || t.is_temporal() => {
-            let flip = |i: i64| ((i as u64) ^ 1 << 63).to_be_bytes();
-            cast(col, &DataType::Int64)?.as_primitive::<Int64Type>().iter().map(|v| v.map(flip)).collect()
-        }
-        t => return Err(Error::Invalid(format!("index= over a {t} column"))),
-    })
+//! Value-Edge LSM indexes (`FGLM`): 2-level range-GET footers, L1+ `<= 32 B` inlining, and byte sharding.
+use crate::commit::StoreCatalog;
+use crate::objstore::{Store, store_error};
+use crate::store::{decode_batches, zstd_pack, zstd_unpack};
+use arrow_array::{BinaryArray, RecordBatch};
+use arrow_schema::{DataType, Field, Schema};
+use bytes::Bytes;
+use fg_model::{Error, Result, edge::*, ids::Domain, ids::Key};
+use object_store::{ObjectStoreExt, path::Path};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, collections::BTreeSet, ops::Range, sync::Arc};
+pub const LSM_MAGIC: &[u8; 4] = b"FGLM";
+pub const ROOT_FENCE_MAX_BYTES: usize = 64 * 1024;
+pub const DEFAULT_SHARD_BYTES: usize = 64 * 1024 * 1024;
+const BLOCK_FENCE_STRIDE: usize = 64;
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootFence {
+    pub run_ref: String,
+    pub min_key: Key,
+    pub max_key: Key,
+    pub entry_count: u64,
+    pub bloom_bits: Vec<u8>,
 }
-
-pub fn indexable(t: &DataType) -> Result<()> {
-    prefixes(arrow_array::new_empty_array(t).as_ref()).map(|_| ())
+impl RootFence {
+    pub fn may_contain(&self, key: Key) -> bool {
+        fence_hit(self.entry_count, self.min_key, self.max_key, &self.bloom_bits, key)
+    }
 }
-
-pub fn index_keys(col: &dyn Array) -> Result<Vec<Option<Key>>> {
-    let hashes = fg_logic::keys::value_keys(col)?;
-    let key = |(p, h): (Option<[u8; 8]>, Key)| {
-        p.map(|p| Key([p, h.0[..8].try_into().unwrap()].concat().try_into().unwrap()))
-    };
-    Ok(prefixes(col)?.into_iter().zip(hashes).map(key).collect())
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LsmFooter {
+    pub level: u8,
+    pub min_key: Key,
+    pub max_key: Key,
+    pub entry_count: u64,
+    pub bloom_bits: Vec<u8>,
+    pub block_fences: Vec<(Key, u32, u32)>,
 }
-
-pub fn encode(parts: &[(&dyn Array, &[u32])], file: FileId) -> Result<(Vec<u8>, usize)> {
-    let mut rows: BTreeMap<Key, Vec<u32>> = BTreeMap::new();
-    for (col, at) in parts {
-        for (row, key) in at.iter().zip(index_keys(*col)?) {
-            key.into_iter().for_each(|k| rows.entry(k).or_default().push(*row));
+impl LsmFooter {
+    pub fn may_contain(&self, key: Key) -> bool {
+        fence_hit(self.entry_count, self.min_key, self.max_key, &self.bloom_bits, key)
+    }
+    pub fn matches_root_fence(&self, f: &RootFence) -> bool {
+        (self.min_key, self.max_key, self.entry_count) == (f.min_key, f.max_key, f.entry_count)
+            && self.bloom_bits == f.bloom_bits
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LsmRun {
+    pub level: u8,
+    pub min_key: Key,
+    pub max_key: Key,
+    pub bloom_bits: Vec<u8>,
+    pub entries: Vec<(Key, IndexValue)>,
+}
+impl LsmRun {
+    pub fn build(level: u8, mut entries: Vec<(Key, IndexValue)>) -> Self {
+        entries.sort_by_key(|a| a.0);
+        entries.dedup_by(|a, b| a.0 == b.0);
+        let (min_key, max_key) =
+            entries.first().zip(entries.last()).map_or((Key::default(), Key::default()), |(a, b)| (a.0, b.0));
+        Self { level, min_key, max_key, bloom_bits: bloom_build(&entries), entries }
+    }
+    pub fn root_fence(&self, run_ref: String) -> RootFence {
+        let (min_key, max_key, entry_count) = (self.min_key, self.max_key, self.entries.len() as u64);
+        RootFence { run_ref, min_key, max_key, entry_count, bloom_bits: self.bloom_bits.clone() }
+    }
+    pub fn lookup(&self, key: Key) -> Option<&IndexValue> {
+        fence_hit(self.entries.len() as u64, self.min_key, self.max_key, &self.bloom_bits, key)
+            .then(|| self.entries.binary_search_by_key(&key, |(k, _)| *k).ok().map(|i| &self.entries[i].1))
+            .flatten()
+    }
+}
+fn fence_hit(count: u64, min_key: Key, max_key: Key, bloom: &[u8], key: Key) -> bool {
+    count > 0 && key >= min_key && key <= max_key && bloom_check(bloom, key)
+}
+fn bloom_build(entries: &[(Key, IndexValue)]) -> Vec<u8> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let bytes = (entries.len() * 10).div_ceil(8).clamp(8, 32 * 1024);
+    let (mut bits, nbits) = (vec![0u8; bytes], (bytes * 8) as u64);
+    for (k, _) in entries {
+        for h in bloom_hashes(*k, nbits) {
+            bits[(h / 8) as usize] |= 1 << (h % 8);
         }
     }
-    rows.values_mut().for_each(|r| (r.sort(), r.dedup()).1);
-    let (mut postings, mut entries) = (vec![], Vec::with_capacity(rows.len()));
-    for (key, rows) in &rows {
-        let (off, len) = match rows[..] {
-            [row] => (u64::from(row), 1),
-            _ => {
-                rows.iter().for_each(|r| postings.extend(r.to_le_bytes()));
-                (postings.len() as u64, rows.len() as u64)
+    bits
+}
+fn bloom_check(bits: &[u8], key: Key) -> bool {
+    let h = bloom_hashes(key, (bits.len() * 8) as u64);
+    bits.is_empty() || h.into_iter().all(|h| (bits[(h / 8) as usize] >> (h % 8)) & 1 == 1)
+}
+fn bloom_hashes(key: Key, nbits: u64) -> [u64; 3] {
+    let (h1, h2) = (
+        u64::from_le_bytes(key.0[0..8].try_into().unwrap()),
+        u64::from_le_bytes(key.0[8..16].try_into().unwrap()),
+    );
+    [h1 % nbits, h2 % nbits, h1.wrapping_add(h2.wrapping_mul(31)) % nbits]
+}
+fn entry_bytes(v: &IndexValue) -> usize {
+    match v {
+        IndexValue::Inline(b) => 21 + b.len(),
+        IndexValue::EdgeRef { edge_file, .. } => 29 + edge_file.len(),
+    }
+}
+fn put_bytes(buf: &mut Vec<u8>, b: &[u8]) {
+    buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    buf.extend_from_slice(b);
+}
+fn put_tagged(buf: &mut Vec<u8>, tag: u8, b: &[u8]) {
+    buf.push(tag);
+    put_bytes(buf, b);
+}
+fn take<'a>(buf: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+    let (h, t) = buf.split_at_checked(n).ok_or_else(|| Error::Corrupt("truncated FGLM".into()))?;
+    *buf = t;
+    Ok(h)
+}
+fn take_u32(buf: &mut &[u8]) -> Result<u32> {
+    Ok(u32::from_le_bytes(take(buf, 4)?.try_into().unwrap()))
+}
+fn take_key(buf: &mut &[u8]) -> Result<Key> {
+    Ok(Key(take(buf, 16)?.try_into().unwrap()))
+}
+pub fn encode_lsm_run(run: &LsmRun) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(64 + run.entries.len() * 24);
+    out.extend_from_slice(LSM_MAGIC);
+    let mut fences = Vec::with_capacity(run.entries.len().div_ceil(BLOCK_FENCE_STRIDE));
+    for chunk in run.entries.chunks(BLOCK_FENCE_STRIDE) {
+        let mut plain = Vec::with_capacity(4 + chunk.len() * 32);
+        plain.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+        for (k, v) in chunk {
+            plain.extend_from_slice(&k.0);
+            match v {
+                IndexValue::Inline(b) => put_tagged(&mut plain, 0, b),
+                IndexValue::EdgeRef { edge_file, row, count } => {
+                    put_tagged(&mut plain, 1, edge_file.as_bytes());
+                    plain.extend_from_slice(&[row.to_le_bytes(), count.to_le_bytes()].concat());
+                }
             }
-        };
-        entries.push((*key, Span { pack: file, off, len }));
-    }
-    let end = postings.len() as u64;
-    entries.iter_mut().filter(|e| e.1.len > 1).for_each(|e| e.1.off = end - e.1.off + 4 * e.1.len);
-    let start = postings.len();
-    postings.extend(formats::encode(&entries)?);
-    Ok((postings, start))
-}
-
-pub async fn find(store: &Store, run: &Run, keys: &[Key]) -> Result<Vec<u32>> {
-    let spans = keymap::lookup::<Span>(store, std::slice::from_ref(run), keys).await?;
-    rows_of(store, run, spans.into_iter().flatten().collect()).await
-}
-
-pub fn bounds(lo: Option<&dyn Array>, hi: Option<&dyn Array>) -> Result<(Key, Key)> {
-    let prefix = |a: Option<&dyn Array>, open: u8| match a {
-        Some(a) => {
-            prefixes(a)?.first().copied().flatten().ok_or_else(|| Error::Invalid("a null bound".into()))
         }
-        None => Ok([open; 8]),
-    };
-    let key = |p: [u8; 8], fill: u8| Key([p, [fill; 8]].concat().try_into().unwrap());
-    Ok((key(prefix(lo, 0)?, 0), key(prefix(hi, 0xff)?, 0xff)))
-}
-
-pub async fn range(store: &Store, run: &Run, lo: Key, hi: Key) -> Result<Vec<u32>> {
-    let (footer, _) = keymap::footer::<Span>(store, run, PAGE as u64).await?;
-    let first = fg_logic::commit::page(&footer, &lo).unwrap_or(0);
-    let Some(last) = fg_logic::commit::page(&footer, &hi) else { return Ok(vec![]) };
-    let pages = (first..=last).map(|i| {
-        let r = footer.page(i);
-        store.get(&run.path, run.tail.start + r.start..run.tail.start + r.end)
-    });
-    let mut spans = vec![];
-    for page in try_join_all(pages).await? {
-        let entries = formats::decode_page::<Span>(&page)?;
-        spans.extend(entries.into_iter().filter(|(k, _)| lo <= *k && *k <= hi).map(|e| e.1));
+        let blk = zstd_pack(&plain)?;
+        let (off, len) = (out.len() as u32, blk.len() as u32);
+        out.extend_from_slice(&blk);
+        fences.push((chunk[0].0, off, len));
     }
-    rows_of(store, run, spans).await
-}
-
-async fn rows_of(store: &Store, run: &Run, spans: Vec<Span>) -> Result<Vec<u32>> {
-    let (one, many): (Vec<Span>, Vec<Span>) = spans.into_iter().partition(|s| s.len == 1);
-    let read = many.iter().map(|s| {
-        let at = run.tail.start - s.off;
-        async move { store.get(&run.path, at..at + 4 * s.len).await }
-    });
-    let mut rows: Vec<u32> = one.iter().map(|s| s.off as u32).collect();
-    for bytes in try_join_all(read).await? {
-        rows.extend(bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)));
+    let (mut f, n) = (vec![run.level], run.entries.len() as u64);
+    f.extend_from_slice(&[run.min_key.0.as_slice(), &run.max_key.0, &n.to_le_bytes()].concat());
+    put_bytes(&mut f, &run.bloom_bits);
+    f.extend_from_slice(&(fences.len() as u32).to_le_bytes());
+    for (fk, off, len) in fences {
+        f.extend_from_slice(&[fk.0.as_slice(), &off.to_le_bytes(), &len.to_le_bytes()].concat());
     }
-    rows.sort();
-    rows.dedup();
-    Ok(rows)
+    out.extend_from_slice(&[f.as_slice(), &(f.len() as u32).to_le_bytes(), LSM_MAGIC].concat());
+    Ok(out)
 }
-
-pub(crate) type Hits = BTreeMap<FileId, Option<Vec<u32>>>;
-
-fn index_run(f: &File, column: &str) -> Option<Range<u64>> {
-    let extra: Vec<TailRun> = serde_json::from_str(&f.extra).ok()?;
-    extra
-        .into_iter()
-        .find(|r| matches!(&r.map, MapKind::Index { column: c, .. } if c == column))
-        .map(|r| r.range)
+fn parse_lsm_footer(mut f: &[u8]) -> Result<LsmFooter> {
+    let (level, min_key, max_key) = (take(&mut f, 1)?[0], take_key(&mut f)?, take_key(&mut f)?);
+    let (entry_count, blen) = (u64::from_le_bytes(take(&mut f, 8)?.try_into().unwrap()), take_u32(&mut f)?);
+    let bloom_bits = take(&mut f, blen as usize)?.to_vec();
+    let mut block_fences = Vec::with_capacity(take_u32(&mut f)? as usize);
+    for _ in 0..block_fences.capacity() {
+        block_fences.push((take_key(&mut f)?, take_u32(&mut f)?, take_u32(&mut f)?));
+    }
+    Ok(LsmFooter { level, min_key, max_key, entry_count, bloom_bits, block_fences })
 }
-
-pub fn has_run(f: &File, column: &str) -> bool {
-    index_run(f, column).is_some()
+pub fn decode_lsm_footer(raw: &[u8]) -> Result<LsmFooter> {
+    if raw.len() < 16 || &raw[..4] != LSM_MAGIC || &raw[raw.len() - 4..] != LSM_MAGIC {
+        return Err(Error::Corrupt("invalid FGLM magic".into()));
+    }
+    let flen = u32::from_le_bytes(raw[raw.len() - 8..raw.len() - 4].try_into().unwrap()) as usize;
+    let fstart = raw.len().checked_sub(8 + flen).ok_or_else(|| Error::Corrupt("bad FGLM footer".into()))?;
+    parse_lsm_footer(&raw[fstart..raw.len() - 8])
 }
-
-pub(crate) fn indexed(files: &[File], column: &str) -> bool {
-    column == "_id" || files.iter().any(|f| index_run(f, column).is_some())
+fn decode_lsm_block(raw_blk: &[u8]) -> Result<Vec<(Key, IndexValue)>> {
+    let plain = zstd_unpack(raw_blk)?;
+    let mut p = plain.as_slice();
+    let mut entries = Vec::with_capacity(take_u32(&mut p)? as usize);
+    for _ in 0..entries.capacity() {
+        let (key, tag, len) = (take_key(&mut p)?, take(&mut p, 1)?[0], take_u32(&mut p)? as usize);
+        let bytes = take(&mut p, len)?;
+        let val = match tag {
+            0 => IndexValue::Inline(bytes.to_vec()),
+            1 => {
+                let s = std::str::from_utf8(bytes).map_err(|_| Error::Corrupt("utf8".into()))?.to_owned();
+                IndexValue::EdgeRef { edge_file: s, row: take_u32(&mut p)?, count: take_u32(&mut p)? }
+            }
+            _ => return Err(Error::Corrupt(format!("unknown FGLM tag {tag}"))),
+        };
+        entries.push((key, val));
+    }
+    Ok(entries)
 }
-
-pub(crate) enum Lookup<T> {
-    Values(T),
-    Range(Option<T>, Option<T>),
+pub fn decode_lsm_run(raw: &[u8]) -> Result<LsmRun> {
+    let footer = decode_lsm_footer(raw)?;
+    let mut entries = Vec::with_capacity(footer.entry_count as usize);
+    for &(_, off, len) in &footer.block_fences {
+        let end = (off as usize).saturating_add(len as usize);
+        let blk = raw.get(off as usize..end).filter(|_| end <= raw.len() - 8);
+        entries.extend(decode_lsm_block(blk.ok_or_else(|| Error::Corrupt("bad FGLM block".into()))?)?);
+    }
+    if entries.len() as u64 != footer.entry_count {
+        return Err(Error::Corrupt("FGLM entry count mismatch".into()));
+    }
+    let LsmFooter { level, min_key, max_key, bloom_bits, .. } = footer;
+    Ok(LsmRun { level, min_key, max_key, bloom_bits, entries })
 }
-
-pub(crate) async fn hits(
+fn opt_res<T>(r: object_store::Result<T>) -> Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(object_store::Error::NotFound { .. }) => Ok(None),
+        Err(e) => Err(store_error(e)),
+    }
+}
+async fn get_optional(store: &Store, path: &str) -> Result<Option<Bytes>> {
+    let Some(res) = opt_res(store.inner.get(&Path::from(path)).await)? else { return Ok(None) };
+    Ok(Some(res.bytes().await.map_err(store_error)?))
+}
+async fn get_range_opt(store: &Store, path: &Path, range: Range<u64>) -> Result<Option<Bytes>> {
+    opt_res(store.inner.get_range(path, range).await)
+}
+async fn read_lsm_footer_range(store: &Store, path: &Path) -> Result<Option<LsmFooter>> {
+    let Some(size) = store.head(path).await? else { return Ok(None) };
+    let tail_start =
+        size.checked_sub(16).ok_or_else(|| Error::Corrupt("truncated FGLM".into()))?.saturating_sub(4080);
+    let Some(tail) = get_range_opt(store, path, tail_start..size).await? else { return Ok(None) };
+    if &tail[tail.len() - 4..] != LSM_MAGIC {
+        return Err(Error::Corrupt("invalid FGLM magic".into()));
+    }
+    let flen = u32::from_le_bytes(tail[tail.len() - 8..tail.len() - 4].try_into().unwrap()) as u64;
+    let fstart = size.checked_sub(8 + flen).ok_or_else(|| Error::Corrupt("bad FGLM footer".into()))?;
+    if fstart >= tail_start {
+        return Ok(Some(parse_lsm_footer(&tail[(fstart - tail_start) as usize..tail.len() - 8])?));
+    }
+    get_range_opt(store, path, fstart..size - 8).await?.map(|fb| parse_lsm_footer(&fb)).transpose()
+}
+pub async fn write_lsm_run(store: &Store, run_ref: &str, run: &LsmRun) -> Result<RootFence> {
+    store.put(&Path::from(run_ref), Bytes::from(encode_lsm_run(run)?)).await?;
+    Ok(run.root_fence(run_ref.to_owned()))
+}
+pub async fn read_lsm_run(store: &Store, run_ref: &str) -> Result<Option<LsmRun>> {
+    get_optional(store, run_ref).await?.map(|b| decode_lsm_run(&b)).transpose()
+}
+pub async fn probe_lsm_batch(
     store: &Store,
-    t: TableId,
-    ds: &Dataset,
-    files: &[File],
-    column: &str,
-    lookup: Lookup<&dyn Array>,
-) -> Result<Hits> {
-    let live_ids: std::collections::HashSet<u64> = ds.fragments().iter().map(|g| g.id).collect();
-    let fragments: Vec<&File> =
-        files.iter().filter(|f| f.id == f.fragment && live_ids.contains(&f.id.0)).collect();
-    let path = |f: &File| file_path(store, t, &format!("f{}", f.id.0));
-    let found: Vec<(FileId, Option<Vec<u32>>)> = if let (Lookup::Values(values), "_id") = (&lookup, column) {
-        let runs: Vec<Run> =
-            fragments.iter().rev().map(|f| Run { path: path(f), tail: f.tail_start..f.tail_end }).collect();
-        let mut found: BTreeMap<FileId, Vec<u32>> = BTreeMap::new();
-        for row in keymap::lookup::<Row>(store, &runs, &id_keys(*values)?).await?.into_iter().flatten() {
-            found.entry(row.file).or_default().push(row.row);
+    runs: &[String],
+    fences: &BTreeMap<String, RootFence>,
+    keys: &[Key],
+) -> Result<BTreeMap<Key, IndexValue>> {
+    let mut rem = keys.to_vec();
+    rem.sort_unstable();
+    rem.dedup();
+    let mut found = BTreeMap::new();
+    for run_ref in runs.iter().rev() {
+        let fence = fences.get(run_ref);
+        if rem.is_empty() || fence.is_some_and(|f| !rem.iter().any(|&k| f.may_contain(k))) {
+            continue;
         }
-        found.into_iter().map(|(f, rows)| (f, Some(rows))).collect()
-    } else {
-        let (keys, between) = match lookup {
-            Lookup::Values(values) => (index_keys(values)?.into_iter().flatten().collect(), None),
-            Lookup::Range(lo, hi) => (vec![], Some(bounds(lo, hi)?)),
-        };
-        let probe = fragments.iter().map(|f| {
-            let (run, keys) = (index_run(f, column).map(|tail| Run { path: path(f), tail }), &keys);
-            async move {
-                let rows = match (run, between) {
-                    (Some(run), None) => Some(find(store, &run, keys).await?),
-                    (Some(run), Some((lo, hi))) => Some(range(store, &run, lo, hi).await?),
-                    (None, _) => None,
-                };
-                Ok::<_, Error>((f.id, rows))
-            }
-        });
-        try_join_all(probe).await?
-    };
-    let live = found.into_iter().map(|(id, rows)| async move {
-        let Some(mut rows) = rows else { return Ok::<_, Error>((id, None)) };
-        let f = ds.fragments().iter().find(|f| f.id == id.0).expect("probed runs are live");
-        let deleted = deletions(store, t, f).await?;
-        rows.retain(|o| !deleted.as_ref().is_some_and(|d| d.contains(*o)));
-        rows.sort();
-        rows.dedup();
-        Ok((id, Some(rows)))
-    });
-    let found: Hits = try_join_all(live)
-        .await?
-        .into_iter()
-        .filter(|(_, rows)| rows.as_ref().is_none_or(|r| !r.is_empty()))
-        .collect();
-    for f in fragments.iter().filter(|f| (1..=1 << 20).contains(&f.size) && found.contains_key(&f.id)) {
-        store.local.read_whole(&path(f));
+        let path = Path::from(run_ref.as_str());
+        let Some(ft) = read_lsm_footer_range(store, &path).await? else { continue };
+        if fence.is_some_and(|f| !ft.matches_root_fence(f)) {
+            return Err(Error::Corrupt(format!("root fence mismatch for {run_ref}")));
+        }
+        if ft.block_fences.is_empty() {
+            continue;
+        }
+        let blk = |&k: &Key| ft.block_fences.partition_point(|(fk, _, _)| *fk <= k).saturating_sub(1);
+        let blk_ids: BTreeSet<usize> = rem.iter().filter(|&&k| ft.may_contain(k)).map(blk).collect();
+        for bi in blk_ids {
+            let (_, off, len) = ft.block_fences[bi];
+            let rng = off as u64..(off + len) as u64;
+            let Some(raw) = get_range_opt(store, &path, rng).await? else { continue };
+            let es = decode_lsm_block(&raw)?;
+            rem.retain(|&k| {
+                es.binary_search_by_key(&k, |(ek, _)| *ek).map(|i| found.insert(k, es[i].1.clone())).is_err()
+            });
+        }
     }
     Ok(found)
 }
-
-pub(crate) async fn typed_hits(
-    store: &Store,
-    t: TableId,
-    ds: &Dataset,
-    files: &[File],
-    column: &str,
-    ty: &DataType,
-    lookup: Lookup<Vec<ScalarValue>>,
-) -> Result<Hits> {
-    let array = |v: Vec<ScalarValue>| -> Result<ArrayRef> {
-        Ok(cast(&ScalarValue::iter_to_array(v).map_err(|e| Error::Invalid(e.to_string()))?, ty)?)
-    };
-    match lookup {
-        Lookup::Values(v) => hits(store, t, ds, files, column, Lookup::Values(&*array(v)?)).await,
-        Lookup::Range(lo, hi) => {
-            let (lo, hi) = (lo.map(array).transpose()?, hi.map(array).transpose()?);
-            hits(store, t, ds, files, column, Lookup::Range(lo.as_deref(), hi.as_deref())).await
+pub async fn resolve_edge_ref(store: &Store, edge_ref: &IndexValue) -> Result<Option<RecordBatch>> {
+    let IndexValue::EdgeRef { edge_file, row, count } = edge_ref else {
+        let IndexValue::Inline(bytes) = edge_ref else { unreachable!() };
+        if bytes.starts_with(b"ARROW1") {
+            return Ok(decode_batches(bytes)?.into_iter().next());
         }
+        let sc = Arc::new(Schema::new(vec![Field::new("value", DataType::Binary, false)]));
+        let arr = Arc::new(BinaryArray::from_vec(vec![bytes.as_slice()]));
+        return Ok(Some(RecordBatch::try_new(sc, vec![arr])?));
+    };
+    let Some(bytes) = get_optional(store, edge_file).await? else { return Ok(None) };
+    let batches = decode_batches(&bytes)?;
+    let merged = match batches.as_slice() {
+        [] => return Err(Error::Corrupt(format!("empty edge {edge_file}"))),
+        [one] => one.clone(),
+        many => lance::deps::datafusion::arrow::compute::concat_batches(&many[0].schema(), many)?,
+    };
+    let (start, len) = (*row as usize, *count as usize);
+    if start.saturating_add(len) > merged.num_rows() {
+        return Err(Error::Corrupt(format!("EdgeRef {edge_file}[{start}..+{len}] out of bounds")));
     }
+    Ok(Some(merged.slice(start, len)))
 }
-
-pub(crate) fn both(a: Hits, b: &Hits) -> Hits {
-    let pick = |(f, x): (FileId, Option<Vec<u32>>)| {
-        let rows = match (x, b.get(&f)?) {
-            (x, None) => x,
-            (None, y) => y.clone(),
-            (Some(x), Some(y)) => Some(x.into_iter().filter(|o| y.binary_search(o).is_ok()).collect()),
-        };
-        rows.as_ref().is_none_or(|r: &Vec<u32>| !r.is_empty()).then_some((f, rows))
-    };
-    a.into_iter().filter_map(pick).collect()
-}
-
-pub(crate) fn lookup_of(e: &Expr) -> Option<(String, Lookup<Vec<ScalarValue>>)> {
-    let lit = |e: &Expr| match e {
-        Expr::Literal(v, _) if !v.is_null() => Some(v.clone()),
-        _ => None,
-    };
-    let col = |e: &Expr| match e {
-        Expr::Column(c) => Some(c.name.clone()),
-        _ => None,
-    };
-    let range = |c: String, lo: Option<ScalarValue>, hi: Option<ScalarValue>| {
-        (c != "_id").then(|| (c, Lookup::Range(lo.map(|v| vec![v]), hi.map(|v| vec![v]))))
-    };
-    match e {
-        Expr::BinaryExpr(BinaryExpr { left, op, right }) if op.swap().is_some() && *op != Operator::NotEq => {
-            let (c, v, op) = match (col(left), col(right)) {
-                (Some(c), None) => (c, lit(right)?, *op),
-                (None, Some(c)) => (c, lit(left)?, op.swap()?),
-                _ => return None,
-            };
-            match op {
-                Operator::Eq => Some((c, Lookup::Values(vec![v]))),
-                Operator::Gt | Operator::GtEq => range(c, Some(v), None),
-                Operator::Lt | Operator::LtEq => range(c, None, Some(v)),
-                _ => None,
-            }
-        }
-        Expr::Between(b) if !b.negated => range(col(&b.expr)?, Some(lit(&b.low)?), Some(lit(&b.high)?)),
-        Expr::InList(l) if !l.negated => {
-            Some((col(&l.expr)?, Lookup::Values(l.list.iter().map(lit).collect::<Option<_>>()?)))
-        }
-        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Or, right }) => {
-            match (lookup_of(left)?, lookup_of(right)?) {
-                ((a, Lookup::Values(x)), (b, Lookup::Values(y))) => {
-                    (a == b).then(|| (a, Lookup::Values([x, y].concat())))
+#[allow(clippy::too_many_arguments)]
+pub async fn compact_lsm_runs<F: FnMut(&str, u32, u32) -> Option<Vec<u8>>>(
+    s: &Store,
+    cat: &StoreCatalog,
+    map_id: &str,
+    lvl: u8,
+    max_b: usize,
+    tomb: &BTreeSet<String>,
+    now_ms: i64,
+    mut f: F,
+) -> Result<Vec<RootFence>> {
+    let runs = cat.key_map_runs(map_id).await?;
+    if runs.is_empty() {
+        return Ok(vec![]);
+    }
+    let (mut merged, old_refs): (BTreeMap<_, _>, Vec<_>) =
+        (BTreeMap::new(), runs.iter().map(|(_, r)| r.clone()).collect());
+    for (_, run_ref) in &runs {
+        let Some(run) = read_lsm_run(s, run_ref).await? else { continue };
+        for (k, v) in run.entries {
+            let v = match v {
+                IndexValue::EdgeRef { ref edge_file, .. } if tomb.contains(edge_file) => continue,
+                IndexValue::EdgeRef { ref edge_file, row, count } => {
+                    let b = f(edge_file, row, count).filter(|b| b.len() <= INDEX_INLINE_MAX);
+                    b.map_or(v, IndexValue::Inline)
                 }
-                _ => None,
-            }
+                other => other,
+            };
+            merged.insert(k, v);
         }
-        _ => None,
     }
+    let (max_b, mut shards, mut cur, mut cur_b) = (max_b.max(1), Vec::new(), Vec::new(), 0);
+    for (k, v) in merged {
+        let sz = entry_bytes(&v);
+        if !cur.is_empty() && cur_b + sz > max_b {
+            shards.push(std::mem::take(&mut cur));
+            cur_b = 0;
+        }
+        cur.push((k, v));
+        cur_b += sz;
+    }
+    shards.extend((!cur.is_empty()).then_some(cur));
+    let (mut fences, mut ops) = (Vec::with_capacity(shards.len()), Vec::with_capacity(shards.len() + 1));
+    for (idx, chunk) in shards.into_iter().enumerate() {
+        let run_ref = format!("index/{map_id}/l{lvl}_s{idx:06}_{now_ms}.lsm");
+        fences.push(write_lsm_run(s, &run_ref, &LsmRun::build(lvl, chunk)).await?);
+        ops.push(CommitOp::RegisterKeyMapRun { map_id: map_id.to_owned(), level: lvl, run_ref });
+    }
+    ops.push(CommitOp::DropKeyMapRuns { map_id: map_id.to_owned(), run_refs: old_refs });
+    cat.commit(s, ops, now_ms).await?;
+    Ok(fences)
 }
-
+pub fn encode_id_loc(group_seq: u64, row_idx: u32) -> IndexValue {
+    IndexValue::Inline([group_seq.to_le_bytes().as_slice(), &row_idx.to_le_bytes()].concat())
+}
+pub fn decode_id_loc(v: &IndexValue) -> Result<(u64, u32)> {
+    let IndexValue::Inline(b) = v else { return Err(Error::Corrupt("invalid _id payload".into())) };
+    let b: &[u8; 12] = b.as_slice().try_into().map_err(|_| Error::Corrupt("bad _id len".into()))?;
+    Ok((u64::from_le_bytes(b[0..8].try_into().unwrap()), u32::from_le_bytes(b[8..12].try_into().unwrap())))
+}
+pub fn id_key(id: &str) -> Key {
+    Key::derive(Domain::Id, &[id.as_bytes()])
+}
+pub async fn write_id_lsm(
+    s: &Store,
+    cat: &StoreCatalog,
+    src: &str,
+    seq: u64,
+    ids: &[&str],
+    now_ms: i64,
+) -> Result<RootFence> {
+    let es = ids.iter().enumerate().map(|(r, id)| (id_key(id), encode_id_loc(seq, r as u32))).collect();
+    let (map_id, run_ref) = (format!("_id/{src}"), format!("index/_id/{src}/l0_g{seq:08}_{now_ms}.lsm"));
+    let fence = write_lsm_run(s, &run_ref, &LsmRun::build(0, es)).await?;
+    cat.commit(s, vec![CommitOp::RegisterKeyMapRun { map_id, level: 0, run_ref }], now_ms).await?;
+    Ok(fence)
+}
+pub async fn probe_id_lsm(
+    s: &Store,
+    cat: &StoreCatalog,
+    src: &str,
+    fences: &BTreeMap<String, RootFence>,
+    ids: &[&str],
+) -> Result<BTreeMap<String, (u64, u32)>> {
+    let runs: Vec<String> =
+        cat.key_map_runs(&format!("_id/{src}")).await?.into_iter().map(|(_, r)| r).collect();
+    let keys: Vec<Key> = ids.iter().map(|&id| id_key(id)).collect();
+    let hits = probe_lsm_batch(s, &runs, fences, &keys).await?;
+    let dec = |(&id, k): (&&str, Key)| hits.get(&k).map(|v| Ok((id.to_owned(), decode_id_loc(v)?)));
+    ids.iter().zip(keys).filter_map(dec).collect()
+}
 #[cfg(test)]
 #[path = "tests/index.rs"]
 mod tests;

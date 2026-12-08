@@ -86,7 +86,7 @@ fn auto_merge_combines_compatible_and_splits_conflicting_ops() {
         if pyproject.contains("torch==2.8.0") && pyproject.contains("torch==2.4.0") {
             return Err(fg_model::Error::Failed("conflict: torch".into()));
         }
-        Ok(format!("# lock for {}\n", fg_store::blobs::hash(pyproject.as_bytes())))
+        Ok(format!("# lock for {}\n", fg_store::store::blob_hash(pyproject.as_bytes())))
     };
 
     let envs = merge_script_envs(&ops, fake_lock).unwrap();

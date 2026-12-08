@@ -18,6 +18,7 @@ arrow-json.workspace = true
 arrow-schema.workspace = true
 arrow-select.workspace = true
 futures.workspace = true
+lance.workspace = true
 object_store.workspace = true
 parquet.workspace = true
 reqwest.workspace = true

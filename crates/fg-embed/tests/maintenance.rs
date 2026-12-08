@@ -4,13 +4,14 @@
 
 use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use fg_coordinator::Catalog;
 use fg_embed::{Config, Embed};
 use fg_link::Link;
 use fg_logic::ir::{GraphSpec, OpSpec};
 use fg_model::rpc::{Rpc, TableOptions};
 use fg_model::{ids::Key, ids::TableId, record::File, record::JobState, wire::Mark, wire::Msg};
 use fg_node::Launcher;
-use fg_store::{catalog::Catalog, objstore::Store};
+use fg_store::objstore::Store;
 use fg_testkit::{Action, Op, TempStore, eventually};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 

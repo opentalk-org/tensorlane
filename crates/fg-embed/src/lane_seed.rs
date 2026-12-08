@@ -243,7 +243,8 @@ async fn sync_external_parquet(
     }
     let mut files = Vec::with_capacity(to_add.len());
     if !to_add.is_empty() {
-        for (raw_id, (meta, rows, size)) in cat.reserve("files", to_add.len() as u64).await?.zip(to_add) {
+        let ids = cat.reserve_many(&[("files".into(), to_add.len() as u64)]).await?;
+        for (raw_id, (meta, rows, size)) in ids[0].clone().zip(to_add) {
             let fid = fg_model::ids::FileId(raw_id);
             let span = serde_json::to_string(&(
                 fg_model::ids::Pos(vec![fid.0 as i64, 0]),
@@ -268,27 +269,32 @@ async fn sync_external_parquet(
             });
         }
     }
-    let retired: Vec<_> = live_ext.iter().filter(|f| !kept.contains(&f.id)).map(|f| (tid, f.id)).collect();
-    if files.is_empty() && retired.is_empty() && head.is_some() {
+    let mut retired_files = Vec::new();
+    for mut f in live_ext {
+        if !kept.contains(&f.id) {
+            f.retired = Some(to as i64);
+            retired_files.push(f);
+        }
+    }
+    if files.is_empty() && retired_files.is_empty() && head.is_some() {
         return Ok(true);
     }
-    let round = fg_store::catalog::RoundRecord {
-        round: cat.reserve("rounds", 1).await?.start,
-        advances: vec![fg_store::catalog::Advance {
-            table: tid,
-            from: head,
-            to,
-            lance: None,
-            kind: fg_model::record::VersionKind::Edit,
-            rows: total_rows,
-            job: None,
-            files,
-            coverage: vec![],
-        }],
-        retired,
-        ..Default::default()
+    let round_id = cat.reserve_many(&[("rounds".into(), 1)]).await?[0].start;
+    files.extend(retired_files);
+    cat.put(&files).await?;
+    let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as i64;
+    let ver = fg_model::record::Version {
+        table_id: tid,
+        version: to,
+        job: None,
+        committed: fg_model::record::Time(now),
+        rows: total_rows,
+        lance: 0,
+        kind: fg_model::record::VersionKind::Edit,
+        round: Some(round_id as i64),
     };
-    cat.commit(&round).await?;
+    cat.put(&[ver]).await?;
+    cat.put(&[fg_model::record::Head { table_id: tid, version: to, lance: 0 }]).await?;
     Ok(true)
 }
 

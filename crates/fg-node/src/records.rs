@@ -54,7 +54,7 @@ pub(crate) async fn open_values(
             .and_then(|a| a.value(0).try_into().ok())
             .ok_or_else(|| Error::Corrupt("value address".into()))?;
         let span = fg_model::formats::blob_span(&at);
-        let bytes = fg_store::blobs::read(store, span, 0..span.len).await?;
+        let bytes = crate::storage::read_blob(store, span, 0..span.len).await?;
         let mut read = StreamReader::try_new(std::io::Cursor::new(bytes), None)?;
         let batch = read.next().ok_or_else(|| Error::Corrupt("value: no rows".into()))??;
         let (meta, array) = crate::stamp::leaf(&batch, "value", &fields)?;
@@ -259,11 +259,11 @@ pub(crate) fn records(
     ])?))
 }
 
-pub(crate) type Flushed = (fg_model::formats::CellRun, Vec<(usize, fg_store::cellrun_io::Ref)>, bool);
+pub(crate) type Flushed = (fg_model::formats::CellRun, Vec<(usize, crate::storage::Ref)>, bool);
 
 pub(crate) struct Writer {
-    cells: fg_store::cellrun_io::CellWriter,
-    refs: std::collections::BTreeMap<fg_model::ids::FileId, (usize, Vec<(usize, fg_store::cellrun_io::Ref)>)>,
+    cells: crate::storage::CellWriter,
+    refs: std::collections::BTreeMap<fg_model::ids::FileId, (usize, Vec<(usize, crate::storage::Ref)>)>,
     left: std::collections::BTreeMap<fg_model::ids::FileId, u64>,
 }
 
@@ -273,11 +273,7 @@ impl Writer {
         op_key: Key,
         left: std::collections::BTreeMap<fg_model::ids::FileId, u64>,
     ) -> Writer {
-        Writer {
-            cells: fg_store::cellrun_io::CellWriter::new(column, op_key),
-            refs: Default::default(),
-            left,
-        }
+        Writer { cells: crate::storage::CellWriter::new(column, op_key), refs: Default::default(), left }
     }
 
     pub(crate) fn round(&mut self) -> Result<Vec<Flushed>> {

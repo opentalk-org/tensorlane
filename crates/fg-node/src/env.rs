@@ -123,12 +123,12 @@ impl Envs {
             }
             let bytes = match (carried, at) {
                 (Some(b), _) => b.0.clone().into(),
-                (None, Some(at)) => fg_store::blobs::read(store, blob_span(&at), 0..u64::MAX)
+                (None, Some(at)) => crate::storage::read_blob(store, blob_span(&at), 0..u64::MAX)
                     .await
                     .map_err(|e| e.to_string())?,
                 (None, None) => return Err(format!("the lease names bundle {hash} but not where it is")),
             };
-            if fg_store::blobs::hash(&bytes) != hash {
+            if fg_store::store::blob_hash(&bytes) != hash {
                 return Err(format!("bundle {hash}: the stored bytes have another hash"));
             }
             let tmp = staging(&target).map_err(|e| e.to_string())?.join("b");

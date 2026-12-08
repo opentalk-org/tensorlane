@@ -1,12 +1,12 @@
 use super::*;
 use crate::engine::tests::{cache, column, double, store, worker};
+use crate::storage::{self, CellWriter, Ref};
 use arrow_array::{ArrayRef, Int64Array, StringArray, UInt64Array, cast::AsArray, types::Int64Type};
 use fg_link::Faults;
 use fg_logic::ir::{OpSpec, Param};
 use fg_model::formats::CellRun;
 use fg_model::ids::{FileId, Pos, RowAddr};
 use fg_model::record::Coverage;
-use fg_store::cellrun_io::{self, CellWriter, Ref};
 
 /// Rows `(fragment, offset, x)` with `_id` `r<x>` and `_pos` `[x]`, and the stage `y = double(x)` under `Key([7; 16])`.
 pub(crate) fn rows(rows: &[(u64, u32, i64)]) -> (Stage, RecordBatch) {
@@ -75,7 +75,7 @@ async fn hits_are_references_to_the_run_holding_the_value() {
     let mut w = CellWriter::new("y", st.op.op_key);
     w.push(FileId(4), &[0], &keys[..1], &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
-    let f = cellrun_io::write(&store, TableId(1), FileId(40), &run).await.unwrap();
+    let f = storage::write_cell_run(&store, TableId(1), FileId(40), &run, &[]).await.unwrap();
     st.cache.push(cache(f.tail.clone(), run.op_key));
     let d = column(st, vec![worker(&Faults::default(), double).await], store);
     let done = d.compute(input, (&Default::default(), &Default::default())).await.unwrap();
@@ -93,7 +93,7 @@ async fn a_row_the_new_key_misses_hits_the_cell_of_a_kept_key() {
     let mut w = CellWriter::new("y", old);
     w.push(FileId(4), &[0], &kept.unwrap()[..1], &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
-    let f = cellrun_io::write(&store, TableId(1), FileId(40), &run).await.unwrap();
+    let f = storage::write_cell_run(&store, TableId(1), FileId(40), &run, &[]).await.unwrap();
     st.keys.push(old);
     st.cache.push(cache(f.tail.clone(), old));
     let d = column(st, vec![worker(&Faults::default(), double).await], store);
@@ -112,7 +112,7 @@ async fn a_hit_no_one_in_the_lease_reads_is_a_reference_never_read() {
     let mut w = CellWriter::new("y", st.op.op_key);
     w.push(FileId(4), &[0], &keys, &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
-    let f = cellrun_io::write(&store, TableId(1), FileId(40), &run).await.unwrap();
+    let f = storage::write_cell_run(&store, TableId(1), FileId(40), &run, &[]).await.unwrap();
     let mut file = cache(f.tail.clone(), run.op_key);
     let typed = arrow_schema::Field::new("y", arrow_schema::DataType::Int64, true);
     file.value_type = Some(serde_json::to_string(&typed).unwrap());
@@ -143,7 +143,7 @@ async fn the_hit_cache_holds_runs_within_its_budget() {
             values: Arc::new(Int64Array::from(vec![2 * (i as i64 + 1)])),
             value_meta: Default::default(),
         };
-        let f = cellrun_io::write(&store, TableId(1), FileId(id), &run).await.unwrap();
+        let f = storage::write_cell_run(&store, TableId(1), FileId(id), &run, &[]).await.unwrap();
         let mut file = cache(f.tail, run.op_key);
         file.id = FileId(id);
         st.cache.push(file);
@@ -187,7 +187,7 @@ async fn hits_never_cut_a_slice() {
     let mut w = CellWriter::new("y", st.op.op_key);
     w.push(FileId(4), &[0, 1], &keys[..2], &[], Arc::new(Int64Array::from(vec![2, 4]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
-    let f = cellrun_io::write(&store, TableId(1), FileId(40), &run).await.unwrap();
+    let f = storage::write_cell_run(&store, TableId(1), FileId(40), &run, &[]).await.unwrap();
     st.cache.push(cache(f.tail.clone(), run.op_key));
     let d = column(st, vec![worker(&Faults::default(), |_| panic!("no call")).await], store);
     let cuts = |p: Probed, per: usize, n: usize| {
@@ -324,7 +324,7 @@ async fn a_later_stage_keys_from_stored_value_keys_and_reads_values_only_to_call
     let mut w = CellWriter::new("y", y.op.op_key);
     w.push(FileId(4), &[0], &keys, &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
-    let f = cellrun_io::write(&store, TableId(1), FileId(40), &run).await.unwrap();
+    let f = storage::write_cell_run(&store, TableId(1), FileId(40), &run, &[]).await.unwrap();
     let mut file = cache(f.tail.clone(), run.op_key);
     let typed = arrow_schema::Field::new("y", arrow_schema::DataType::Int64, true);
     (file.value_type, file.size) = (Some(serde_json::to_string(&typed).unwrap()), f.size);
@@ -345,7 +345,7 @@ async fn a_later_stage_keys_from_stored_value_keys_and_reads_values_only_to_call
     let mut w = CellWriter::new("z", Key([8; 16]));
     w.push(FileId(4), &[0], &again, &[], Arc::new(Int64Array::from(vec![4]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
-    let f = cellrun_io::write(&store_of(&cell), TableId(1), FileId(41), &run).await.unwrap();
+    let f = storage::write_cell_run(&store_of(&cell), TableId(1), FileId(41), &run, &[]).await.unwrap();
     let (mut y, mut z) =
         (rows(&[(5, 0, 1)]).0, Stage::new("z", OpSpec::new("g", Key([8; 16]), "t", "g"), vec!["y".into()]));
     y.cache = cell.shared().columns[0].stage.cache.clone();

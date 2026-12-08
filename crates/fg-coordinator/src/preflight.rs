@@ -324,7 +324,7 @@ impl crate::Shared {
 
     async fn stores_answer(&self) -> Result<String, String> {
         use fg_model::fleet::StoreRow;
-        within(fg_store::placement::probe(&self.store))
+        within(crate::gc::placement::probe(&self.store))
             .await
             .map_err(|e| format!("the project store: {e}"))?;
         let rows = self.catalog.rows::<StoreRow>(Default::default()).await.map_err(|e| e.to_string())?;
@@ -342,7 +342,7 @@ impl crate::Shared {
             ];
             let opts: Vec<_> = pairs.iter().filter_map(|(k, v)| Some((*k, v.as_deref()?))).collect();
             let store = fg_store::objstore::Store::connect(&row.target, &opts);
-            within(async { fg_store::placement::probe(&store?).await })
+            within(async { crate::gc::placement::probe(&store?).await })
                 .await
                 .map_err(|e| format!("{}: {e}", row.target))?;
         }

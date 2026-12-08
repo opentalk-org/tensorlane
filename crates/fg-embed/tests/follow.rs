@@ -1,11 +1,12 @@
 //! `follow=True` views: notices become feed events in commit order.
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, cast::AsArray};
+use fg_coordinator::Catalog;
 use fg_embed::{Config, Embed};
 use fg_link::Fault;
 use fg_logic::ir::GraphSpec;
 use fg_model::{rpc::RunOptions, rpc::Submit, wire::Reply, wire::Rpc};
-use fg_store::{catalog::Catalog, objstore::Store};
+use fg_store::objstore::Store;
 use fg_testkit::{TempStore, eventually};
 use std::{sync::Arc, time::Duration};
 

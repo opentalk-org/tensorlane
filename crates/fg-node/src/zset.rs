@@ -1,5 +1,5 @@
 //! Minimal weighted-batch helpers (`positions`, `weighted`, `consolidate`, `Source`) for `merge` & `sink`.
-//! (Superseded incremental Z-set view maintenance is replaced by Value-Edge Tier 1–4 SQL in `ve_sql.rs`.)
+//! (Superseded incremental Z-set view maintenance is replaced by Value-Edge Tier 1–4 SQL in `sql.rs`.)
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int8Type;

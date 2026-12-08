@@ -2,13 +2,14 @@
 
 use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use fg_coordinator::Catalog;
 use fg_embed::{Config, Embed};
 use fg_link::{Fault, Link};
 use fg_logic::ir::{GraphSpec, OpSpec};
 use fg_model::rpc::Rpc;
 use fg_model::{ids::JobId, ids::Key, record::JobState, wire::Mark, wire::Msg};
 use fg_node::Launcher;
-use fg_store::{catalog::Catalog, objstore::Store};
+use fg_store::objstore::Store;
 use fg_testkit::{TempStore, eventually};
 use std::{sync::Arc, time::Duration};
 

@@ -2,6 +2,7 @@
 //! binary as a `rust-test` worker.
 use arrow_array::{ArrayRef, Int64Array, LargeBinaryArray, RecordBatch, StringArray};
 use arrow_array::{cast::AsArray, types::Int64Type};
+use fg_coordinator::Catalog;
 use fg_embed::{Config, Embed};
 use fg_link::{Link, Stream};
 use fg_logic::ir::{GraphSpec, Name, Node, OpSpec, Param, Target};
@@ -9,7 +10,7 @@ use fg_model::rpc::{Reply, Rpc, RunOptions, Submit};
 use fg_model::wire::{Checkpoint, Input, Mark, Msg, Pass, Return, Yield};
 use fg_model::{ids::Key, record::JobState};
 use fg_node::Launcher;
-use fg_store::{catalog::Catalog, objstore::Store};
+use fg_store::objstore::Store;
 use fg_testkit::{TempStore, eventually};
 use std::{collections::BTreeMap, sync::Arc, time::Duration, time::SystemTime};
 const DEADLINE: Duration = Duration::from_secs(20);

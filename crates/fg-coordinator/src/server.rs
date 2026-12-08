@@ -313,7 +313,7 @@ impl Shared {
         }
         self.followed(&heads);
         let read: Vec<_> = lance.iter().filter(|v| self.follows(v.0, None, &[])).copied().collect();
-        let files = fg_store::tables::manifest_files(&self.store, &read).await;
+        let files = crate::scan::manifest_files(&self.store, &read).await;
         {
             let mut held = self.manifests.lock().unwrap();
             held.extend(files);

@@ -1,6 +1,11 @@
 //! Fact phases of planning (core-model §5, F1/F2), from catalog and head cache (never row data).
 
+use crate::catalog::Catalog;
+use crate::gc::keep;
 use crate::jobs::ControlError;
+use crate::scan;
+use crate::sql_srv::{self as sql, Params, classify};
+use crate::tables as system;
 pub use crate::values::HeadCache;
 use fg_logic::ir::{GraphSpec, Name, Node, Selection};
 use fg_logic::refuse::{self, Facts, Recorded};
@@ -10,8 +15,7 @@ use fg_model::record::{Coverage, File, Job, JobState, Recipe};
 use fg_model::rpc::{RunOptions, Submit, WorkerDef};
 use fg_model::wire::{Env, Lease, LeaseState, LiveInput, RunRef, Work};
 use fg_model::{Error, Result};
-use fg_store::sql::{self, Params};
-use fg_store::{catalog::Catalog, objstore::Store, system};
+use fg_store::objstore::Store;
 use futures::future::try_join_all;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tokio::sync::OnceCell;
@@ -48,7 +52,7 @@ pub async fn plan(
             (Name::View(v), Node::View { sql, params }) => {
                 *sql = sql::canonical(sql, &Params::from_json(params)?)?;
                 let ctx = ctx.get_or_try_init(|| sql::context(store, catalog)).await?;
-                let reads = fg_store::classify::view_reads(sql, &Params::None, ctx)?;
+                let reads = classify::view_reads(sql, &Params::None, ctx)?;
                 names.extend(reads.iter().cloned());
                 facts.view_reads.insert(v.clone(), reads);
             }
@@ -104,7 +108,7 @@ pub async fn plan(
                 })
             };
             let todo: Vec<File> = files.into_iter().filter(|f| cols.iter().any(|c| !hit(f.id, c))).collect();
-            fg_store::tables::prefetch(store, &todo);
+            scan::prefetch(store, &todo);
         }
     }
     let schemas = heads.iter().map(|(n, &(t, h))| cache.schema_of(store, catalog, &ctx, t, n, h));
@@ -128,8 +132,7 @@ pub async fn plan(
             *rank = Some(catalog.rank(*t, source).await?);
         }
     }
-    facts.view_cols =
-        fg_store::classify::check_views(store, catalog, &graph, &|t| heads.get(t).map(|h| h.0)).await?;
+    facts.view_cols = classify::check_views(store, catalog, &graph, &|t| heads.get(t).map(|h| h.0)).await?;
     let mut selection =
         graph.select_stored(|t| heads.get(t).is_some_and(|h| h.1.is_some()), &facts.view_reads);
     fg_logic::loops::include(&mut selection, &fg_logic::loops::components(&graph, &facts.view_reads));
@@ -199,7 +202,7 @@ pub fn lacking(fs: &[File], cov: &[Coverage], columns: &[(String, Key)], rs: &[R
     let by: HashMap<_, _> = cov.iter().map(|c| ((c.fragment, c.column_name.as_str()), c)).collect();
     let covers = |f: FileId, (col, key): &(String, Key)| {
         by.get(&(f, col.as_str()))
-            .is_some_and(|c| c.recipe == *key && c.files_read == fg_store::keep::reads(col, f, rs, fs))
+            .is_some_and(|c| c.recipe == *key && c.files_read == keep::reads(col, f, rs, fs))
     };
     fs.iter()
         .filter(|f| f.column_name.is_none() && !columns.iter().all(|c| covers(f.id, c)))
@@ -241,7 +244,7 @@ pub async fn lease_state(
         }
         state.files.extend(files.into_iter().filter(|f| seen_files.insert(f.id)));
         if first {
-            let declared = fg_store::keep::declared(catalog, &recipes).await?;
+            let declared = keep::declared(catalog, &recipes).await?;
             state.declared.extend(declared.into_iter().map(|(c, f)| (*t, c, f)));
             state.recipes.extend(recipes);
         }
@@ -376,7 +379,7 @@ pub fn record(id: JobId, status: JobState, submitted: fg_model::record::Time) ->
 
 /// Catalog edits for `record` and its not-yet-recorded ops (`fg.ops` only adds rows).
 pub(crate) async fn job_edits(cx: &Catalog, record: &Job, submit: &Submit) -> Result<crate::blocks::Edits> {
-    use fg_store::reconcile::{CatalogEdit as E, PROJECT};
+    use crate::catalog_put::{CatalogEdit as E, PROJECT};
     let new =
         try_join_all(ops(submit, record.id).into_iter().map(|o| async {
             Ok::<_, Error>(cx.op(o.op_key).await?.is_none().then_some((PROJECT, E::Op(o))))

@@ -1,6 +1,7 @@
 //! Run options (`keep=`, `LeaseOptions`, `stored_recipes`), unchanged detection, and claim reuse.
 
 use crate::jobs::{ControlError, Target};
+use crate::{catalog::Catalog, sql_srv as sql};
 use arrow_array::cast::AsArray;
 use fg_logic::ir::{GraphSpec, Name, Node, OpSpec, Param, Target as IrTarget};
 use fg_logic::keys;
@@ -9,7 +10,7 @@ use fg_model::lease::LeaseOptions;
 use fg_model::record::{Coverage, File, Recipe, TableKind};
 use fg_model::rpc::{RunOptions, Slice, SliceRows, Submit};
 use fg_model::{Error, Result};
-use fg_store::{catalog::Catalog, objstore::Store};
+use fg_store::objstore::Store;
 use futures::future::BoxFuture;
 use lance::deps::datafusion::arrow::compute::cast;
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,9 +77,8 @@ async fn slices(
     for name in names {
         let Some(op) = op_of(graph, name) else { continue };
         for slice in slices.iter().filter(|s| s.op == op.name) {
-            let params = fg_store::sql::Params::from_json(&slice.params)?;
-            let (mut values, batches) =
-                (vec![], fg_store::sql::query_with(store, catalog, &slice.sql, &params).await?);
+            let params = sql::Params::from_json(&slice.params)?;
+            let (mut values, batches) = (vec![], sql::query_with(store, catalog, &slice.sql, &params).await?);
             for b in batches.iter().filter(|b| b.num_columns() > 0) {
                 let text = cast(b.column(0), &arrow_schema::DataType::Utf8)?;
                 values.extend(AsArray::as_string::<i32>(&text).iter().flatten().map(String::from));

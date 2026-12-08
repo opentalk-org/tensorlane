@@ -10,7 +10,7 @@ use fg_link::{Carrier, Faults, Link, pair};
 use fg_logic::ir::{OpSpec, Param};
 use fg_model::ids::{FileId, GenId};
 use fg_model::wire::{Part, Yield};
-use fg_store::catalog::Catalog;
+use fg_store::commit::StoreCatalog;
 use fg_store::objstore::Store;
 use std::time::Duration;
 
@@ -110,7 +110,7 @@ async fn sink(store: Store) -> (Sink, Link, mpsc::Receiver<Msg>, (Arc<Outbox>, L
     let (node, coordinator) = pair(Carrier::Mem(Faults::default())).await.unwrap();
     let outbox = Outbox::new(Window::new(1 << 30), 1..99);
     let mut p = Publisher::new(GenId(1), TableId(2), node.open("publish").await.unwrap(), outbox.clone());
-    p.errors_to = Some((fg_store::system::ERRORS, fg_model::ids::JobId(1), TableId(9), (4, 0)));
+    p.errors_to = Some((crate::storage::ERRORS, fg_model::ids::JobId(1), TableId(9), (4, 0)));
     let (out, downstream) = mpsc::channel(64);
     (Sink::new(store, p, out, Duration::from_secs(3600)), coordinator, downstream, (outbox, node))
 }
@@ -198,16 +198,14 @@ async fn parents_stream_chunks_in_order_and_a_retry_rewrites_nothing_it_sent() {
 async fn a_deleted_parent_voids_its_children_running_ended_or_committed() {
     let s = fg_testkit::TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
-    let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
-    let t = catalog.create_table("out").await.unwrap();
+    let catalog = StoreCatalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    let t = TableId(1);
     let pos: Vec<Pos> = [[1, 0], [2, 7], [3, 0], [4, 0]].iter().map(|p| Pos(p.to_vec())).collect();
     let ids: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c", "d"]));
     let rows =
         RecordBatch::try_from_iter([("_id", ids), ("_pos", Arc::new(Pos::to_arrow(&pos)) as ArrayRef)]);
-    let f = fg_store::tables::write_fragment(&store, t, FileId(16), &rows.unwrap()).await.unwrap();
-    let change = fg_store::tables::Change { table: t, files: vec![f], deletes: vec![], job: None };
-    fg_store::tables::commit(&store, &catalog, &[change]).await.unwrap();
-    let v = catalog.head(t).await.unwrap().unwrap();
+    let (_, v) =
+        crate::storage::commit_fragment(&store, &catalog, t, FileId(16), &rows.unwrap()).await.unwrap();
     let (st, _) = crate::cell::tests::rows(&[]);
     let (op, params, id_field) = (st.op, st.params, "id".into());
     let spec = spec(op, params, id_field);

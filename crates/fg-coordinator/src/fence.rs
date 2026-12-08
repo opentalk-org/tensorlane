@@ -1,5 +1,6 @@
 //! Generation fencing, relet scheduling, job termination, and round edit collection.
 
+use crate::catalog_put::{CatalogEdit, PROJECT};
 use crate::jobs::{Count, Event};
 use crate::{Shared, facts, leases::Stealing, round::Trigger};
 use fg_logic::fence::{Dep, Producer, cascade};
@@ -8,7 +9,6 @@ use fg_model::Result;
 use fg_model::ids::{FileId, GenId, JobId, TableId};
 use fg_model::record::{Job, JobState};
 use fg_model::wire::{Fence, Lease, Msg, Notice, Work};
-use fg_store::reconcile::{CatalogEdit, PROJECT};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 
@@ -273,9 +273,9 @@ impl Shared {
     }
 
     pub(crate) async fn record_failure(&self, job: JobId, why: &str, op: Option<&str>) -> Result<()> {
+        use crate::tables::{self, Change, ERRORS};
         use arrow_array::{ArrayRef, RecordBatch, StringArray};
-        use fg_store::{system::ERRORS, tables::Change};
-        let t = fg_store::system::system_table(&self.catalog, ERRORS).await?;
+        let t = tables::system_table(&self.catalog, ERRORS).await?;
         let text = |v: &str| Arc::new(StringArray::from(vec![v.to_owned()])) as ArrayRef;
         let records = RecordBatch::try_from_iter([
             ("_id", text(&job.to_string())),
@@ -284,9 +284,9 @@ impl Shared {
             ("op", Arc::new(StringArray::from(vec![op])) as ArrayRef),
         ])?;
         let block = self.blocks.block(t).await?;
-        let rows = fg_store::system::dataset_rows(ERRORS, &records, job, (block, 0))?;
+        let rows = tables::dataset_rows(ERRORS, &records, job, (block, 0))?;
         let id = FileId(self.blocks.files(1).await?.start);
-        let file = fg_store::tables::write_fragment(&self.store, t, id, &rows).await?;
+        let file = tables::write_fragment(&self.store, t, id, &rows).await?;
         let _lock = self.locks.lock([t]).await;
         let change = Change { table: t, files: vec![file], deletes: vec![], job: Some(job) };
         crate::pipeline::commit_tables(self, &[change], Default::default(), &[t].into()).await.map(drop)

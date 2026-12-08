@@ -54,8 +54,7 @@ fn call_records_carry_op_key_status_and_constant_args() -> Result<()> {
         (text("peak_ram_bytes", 1), text("peak_vram_bytes", 1), text("peak_ram_bytes", 0)),
         ((512u64 << 20).to_string(), (1024u64 << 20).to_string(), "".into())
     );
-    let stored =
-        fg_store::system::dataset_rows(fg_store::system::CALLS, &got, fg_model::ids::JobId(5), (1, 0))?;
+    let stored = crate::storage::dataset_rows(crate::storage::CALLS, &got, fg_model::ids::JobId(5), (1, 0))?;
     assert_eq!(stored.num_rows(), 2);
     assert_eq!(text("rows_cached", 1), "0", "a worker call answers from no cache");
     let hits = calls(&op, &args, &[CallRecord { cached: 4, ..call(1, true) }])?.expect("one record");
@@ -130,7 +129,7 @@ async fn a_leases_output_lines_become_fg_logs_rows_inside_calls_by_op() -> Resul
         (0..got.num_rows()).map(|i| (text("op", i), text("line", i), text("process", i))).collect();
     let row = |op: &str, l: &str| (op.to_owned(), l.to_owned(), "7".to_owned());
     assert_eq!(rows, [row("", "booting"), row("loud", "oops"), row("", "idle")], "outside a call: no op");
-    fg_store::system::dataset_rows(fg_store::system::LOGS, &got, fg_model::ids::JobId(5), (1, 0))?;
+    crate::storage::dataset_rows(crate::storage::LOGS, &got, fg_model::ids::JobId(5), (1, 0))?;
     let next = Arc::new(LeaseLogs::default());
     out.line(line(Some("K"), "stdout", "late")); // after the reply, before another stage holds it
     out.own((next.clone(), "other".into()));
@@ -166,9 +165,9 @@ async fn a_blob_value_constant_opens_to_the_value_through_its_field_path() {
     let bytes =
         crate::records::ipc(&RecordBatch::try_from_iter([("value", Arc::new(value) as ArrayRef)]).unwrap())
             .unwrap();
-    let (hash, len) = (fg_store::blobs::hash(&bytes), bytes.len() as u64);
-    let mut pack = fg_store::blobs::PackWriter::new(fg_model::ids::FileId(1));
-    pack.push(fg_store::blobs::key(&hash).unwrap(), bytes.into());
+    let (hash, len) = (fg_store::store::blob_hash(&bytes), bytes.len() as u64);
+    let mut pack = crate::storage::PackWriter::new(fg_model::ids::FileId(1));
+    pack.push(crate::storage::blob_key(&hash).unwrap(), bytes.into());
     pack.finish(&store).await.unwrap();
     let at =
         fg_model::formats::blob_at(fg_model::formats::Span { pack: fg_model::ids::FileId(1), off: 0, len });

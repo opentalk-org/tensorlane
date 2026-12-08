@@ -17,7 +17,7 @@ pub(crate) async fn coordinator() -> (Coordinator, fg_testkit::TempStore) {
     let s = fg_testkit::TempStore::default();
     let store = fg_store::objstore::Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
     let catalog =
-        fg_store::catalog::Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+        crate::catalog::Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
     let ms = Duration::from_millis;
     let config = Config { commit_interval: ms(50), window: 1 << 20, beat: ms(200), lease_ttl: ms(600) };
     let c = Coordinator::open(store, catalog, config).await.unwrap();
@@ -71,12 +71,12 @@ pub(crate) async fn hello(node: &Link, name: &str, beat: bool) -> Arc<Stream> {
 /// A bundle's bytes and its BLAKE3-256 hash (64 hex).
 pub(crate) const BUNDLE: &[u8] = b"a bundle";
 pub(crate) fn bundle() -> String {
-    fg_store::blobs::hash(BUNDLE)
+    crate::blobs::hash(BUNDLE)
 }
 
 /// The request rows of `run(..., blobs=)`: `hash`, `bytes`.
 pub(crate) fn blob_rows(data: &[u8]) -> RecordBatch {
-    let hash: ArrayRef = Arc::new(StringArray::from(vec![fg_store::blobs::hash(data)]));
+    let hash: ArrayRef = Arc::new(StringArray::from(vec![crate::blobs::hash(data)]));
     let bytes: ArrayRef = Arc::new(arrow_array::LargeBinaryArray::from(vec![data]));
     RecordBatch::try_from_iter([("hash", hash), ("bytes", bytes)]).unwrap()
 }
@@ -131,8 +131,7 @@ async fn lease_generation_rules() {
     assert!(put && l1.env.bundle_at.is_none(), "{:?}", l1.env.bundle_at);
     let mut g = GraphSpec::default();
     g.column("t", "z", &OpSpec::new("g", Key([8; 16]), "python", "m:g"), &["x"]);
-    let meta =
-        fg_model::rpc::JobMeta { bundle: Some(fg_store::blobs::hash(b"unsent")), ..Default::default() };
+    let meta = fg_model::rpc::JobMeta { bundle: Some(crate::blobs::hash(b"unsent")), ..Default::default() };
     let unsent = Submit { ir: g.encode(), meta, ..Submit::default() };
     let why = c.control(Rpc::Run(Box::new(unsent)), vec![]).await.unwrap_err().to_string();
     assert!(why.contains("was not sent with the run"), "{why}");

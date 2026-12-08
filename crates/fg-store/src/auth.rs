@@ -142,7 +142,9 @@ pub fn mint(kind: TokenKind, org: Option<&str>, hosts: &[String], policy: Option
         hosts,
         policy: policy.map(str::to_owned),
         secret_hash: digest(&secret),
-        created: crate::catalog::now(),
+        created: fg_model::record::Time(
+            std::time::SystemTime::UNIX_EPOCH.elapsed().expect("clock after 1970").as_micros() as i64,
+        ),
         revoked: None,
     };
     (token, secret)

@@ -3,11 +3,12 @@
 //! stored 1→1 op with `max_items=1`. Each row is exactly its target.
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use fg_coordinator::Catalog;
 use fg_embed::{Config, Embed};
 use fg_link::{Fault, Link};
 use fg_logic::ir::{BatchSpec, GraphSpec, OpSpec};
 use fg_model::{ids::Key, wire::Mark, wire::Msg, wire::Rpc};
-use fg_store::{catalog::Catalog, objstore::Store};
+use fg_store::objstore::Store;
 use fg_testkit::{Action, Counts, Op, TempStore, eventually, transactions};
 use std::{sync::Arc, time::Duration};
 

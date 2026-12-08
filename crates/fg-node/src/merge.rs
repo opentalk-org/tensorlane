@@ -2,6 +2,7 @@
 
 use super::live::{Edge, forward};
 use crate::engine::{Event, InputSpec, Lease};
+use crate::storage as tables;
 use crate::zset::{Source, consolidate, weighted};
 use arrow_array::{BooleanArray, RecordBatch, cast::AsArray, types::UInt64Type};
 use fg_model::ids::{FileId, Pos, PosRange, TableId};
@@ -9,7 +10,6 @@ use fg_model::record::{File, Recipe};
 use fg_model::wire::{Mark, Msg, Notice};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
-use fg_store::tables;
 use futures::{StreamExt, TryStreamExt, future::BoxFuture, future::try_join_all, stream::BoxStream};
 use lance::deps::datafusion::arrow::compute::{concat_batches, filter_record_batch};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -123,7 +123,6 @@ pub(crate) struct Watch {
     store: Store,
     lease: Lease,
     tables: Vec<(TableId, u64, Reads, Option<BTreeSet<String>>)>,
-    pins: BTreeMap<TableId, fg_store::objstore::Pins>,
     early: BTreeSet<FileId>,
     watched: Watched,
 }
@@ -136,15 +135,7 @@ impl Watch {
     ) -> Watch {
         let read = |t: TableId| lease.lance.iter().find(|l| l.0 == t).map_or(0, |l| l.1);
         let tables: Vec<_> = inputs.into_iter().map(|(t, w, c)| (t, read(t), w, c)).collect();
-        let pins = tables.iter().map(|w| (w.0, store.pin_manifests(&[(w.0, w.1)]))).collect();
-        Watch {
-            store,
-            lease: lease.clone(),
-            tables,
-            pins,
-            early: BTreeSet::new(),
-            watched: Default::default(),
-        }
+        Watch { store, lease: lease.clone(), tables, early: BTreeSet::new(), watched: Default::default() }
     }
 
     pub(crate) fn watched(mut self, watched: Watched) -> Watch {
@@ -219,7 +210,6 @@ impl Watch {
                 }
             }
             *read = new;
-            self.pins.insert(t, self.store.pin_manifests(&[(t, new)]));
         }
         Ok(out)
     }

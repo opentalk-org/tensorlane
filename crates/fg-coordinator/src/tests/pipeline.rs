@@ -59,7 +59,7 @@ impl Writer {
             ("x", Arc::new(arrow_array::Int64Array::from(vec![seq as i64]))),
         ])
         .unwrap();
-        let f = fg_store::tables::write_fragment(&s.store, self.t, id, &rows).await.unwrap();
+        let f = crate::tables::write_fragment(&s.store, self.t, id, &rows).await.unwrap();
         let columns = f.schema.fields().iter().map(|c| (c.name().clone(), fg_store::schema::field_text(c)));
         let (rows, size, tail, extra, columns) = (f.rows, f.size, f.tail, f.extra, columns.collect());
         let file = fg_model::wire::DataFile { id, rows, size, tail, columns, extra, span: None };
@@ -80,10 +80,10 @@ impl Writer {
         true
     }
 
-    /// The manifest path of Lance version `ahead` past the head's.
+    /// The commit path `ahead` past the last committed global seq.
     async fn manifest(&self, ahead: u64) -> String {
-        let lance = self.c.0.catalog.lance_version(self.t, self.before).await.unwrap().unwrap();
-        format!("tables/{}/_versions/{}", self.t.0, u64::MAX - (lance + ahead))
+        let seq = self.c.0.catalog.ve().last_commit_seq().await.unwrap();
+        format!("_commits/{:012}.cbor", seq + ahead)
     }
 }
 
@@ -93,7 +93,7 @@ async fn a_rounds_manifest_put_starts_while_the_previous_rounds_is_in_flight() {
     // lands; both record in round order, at consecutive versions.
     let r = Writer::new().await;
     let (s, faults, t) = (&r.c.0, &r.store.faults, r.t);
-    let manifests = format!("tables/{}/_versions", t.0);
+    let manifests = "_commits/".to_string();
     faults.inject(fg_testkit::Op::Put, &manifests, fg_testkit::Action::Block);
     r.send(2).await;
     Writer::within(async || faults.blocked() >= 1).await; // part 3 needs a round of its own
@@ -219,7 +219,7 @@ async fn a_round_whose_store_stays_unavailable_fails_instead_of_refusing_forever
     // The store answers every manifest PUT "unavailable" (its client's retries spent): a transient
     // refusal would have the writer send the part again, round after round; it is refused for good.
     let r = Writer::new().await;
-    let manifests = format!("tables/{}/_versions", r.t.0);
+    let manifests = "_commits/".to_string();
     r.store.faults.inject(fg_testkit::Op::Put, &manifests, fg_testkit::Action::Unavailable);
     r.send(2).await;
     let refused = tokio::time::timeout(Duration::from_secs(60), async {
@@ -243,13 +243,10 @@ fn stage(
     tickets: &super::Tickets,
     guards: &mut super::Guards,
 ) {
-    let schema = lance::datatypes::Schema::try_from(&arrow_schema::Schema::empty()).unwrap();
-    let format = lance::table::format::DataStorageFormat::default();
-    let manifest = lance::table::format::Manifest::new(schema, Arc::new(vec![]), format, Default::default());
     let head = fg_model::record::Head { table_id: t, version, lance: version };
-    let base = fg_store::tables::Base { head, manifest: Arc::new(manifest), files: vec![] };
+    let base = crate::tables::Base { head, files: vec![] };
     let (job, deletes) = (|_: &crate::intake::StreamId| fg_model::ids::JobId(1), Default::default());
-    let next = fg_store::tables::Bases::from([(t, base)]);
+    let next = crate::tables::Bases::from([(t, base)]);
     let staged = super::Staged { next, kept: &[], job: &job, deletes: &deletes, changes: &[], open: true };
     links.staged(staged, tickets, guards);
 }

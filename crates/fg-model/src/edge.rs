@@ -353,7 +353,7 @@ impl EdgeFailureBitmap {
         match b[0] {
             0 if b.len() >= 9 && b.len() == 9 + u32_le(&b[5..9]) as usize * 4 => {
                 let mut out = Self::new(row_count as usize);
-                for row in b[9..].chunks_exact(4).map(|c| u32_le(c) as usize) {
+                for row in b[9..].as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c) as usize) {
                     if row >= row_count as usize {
                         return Err(Error::Corrupt(format!("failed row {row} >= {row_count}")));
                     }

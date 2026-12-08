@@ -1,8 +1,9 @@
 use arrow_array::{ArrayRef, Int64Array, LargeBinaryArray, RecordBatch, cast::AsArray, types::Int64Type};
+use fg_coordinator::Catalog;
 use fg_embed::{Config, Embed};
 use fg_logic::ir::{GraphSpec, Name, Node, OpSpec, Param, Target};
 use fg_model::{fleet::LinkRow, ids::Key, record::JobState, record::Query, rpc::Rpc, wire::*};
-use fg_store::{catalog::Catalog, objstore::Store};
+use fg_store::objstore::Store;
 use fg_testkit::TempStore;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 /// `trainer`: policy 0, then a policy and a checkpoint per sample, up to 6; `actor`: a sample per policy.

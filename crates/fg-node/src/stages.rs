@@ -3,6 +3,7 @@
 use crate::batcher::Policy;
 use crate::engine::Lease;
 use crate::expand::Spec;
+use crate::storage::{self, Ref, Run};
 use arrow_array::{Array, ArrayRef, new_null_array};
 use arrow_schema::Field;
 use fg_logic::commit::{CellLoc, Decision, per_row};
@@ -13,8 +14,6 @@ use fg_model::ids::{FileId, FileName, Key};
 use fg_model::record::{Coverage, File};
 use fg_model::wire::RunRef;
 use fg_model::{Error, Result};
-use fg_store::cellrun_io::{self, Ref};
-use fg_store::keymap::{self, Run};
 use fg_store::objstore::Store;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -106,7 +105,7 @@ pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
         let empty = vec![];
         let now = |c: &Coverage| {
             let fs = by_frag.get(&c.fragment).unwrap_or(&empty);
-            fg_store::keep::reads(&c.column_name, c.fragment, &state.recipes, fs)
+            storage::keep_reads(&c.column_name, c.fragment, &state.recipes, fs)
         };
         let open = |c: &Coverage| upstream.iter().any(|u| !u.contains(&c.fragment)) || c.files_read != now(c);
         st.coverage.retain(|c| c.column_name != *column || !open(c));
@@ -225,11 +224,9 @@ pub(crate) struct Hits {
 }
 
 impl Hits {
-    pub(crate) fn new(store: &Store, cache: &[File]) -> Hits {
-        let run = |f: &File| Run {
-            path: format!("{}/data/c{}.lance", store.table_path(f.table_id), f.id.0).into(),
-            tail: f.tail_start..f.tail_end,
-        };
+    pub(crate) fn new(_store: &Store, cache: &[File]) -> Hits {
+        let run =
+            |f: &File| Run { path: storage::edge_obj_path(f.table_id, f.id), tail: f.tail_start..f.tail_end };
         Hits {
             cache: cache.to_vec(),
             runs: cache.iter().map(run).collect(),
@@ -241,7 +238,7 @@ impl Hits {
     pub(crate) async fn probe(&self, store: &Store, keys: &[Key]) -> Result<Vec<Option<CellLoc>>> {
         match self.runs.is_empty() || keys.is_empty() {
             true => Ok(vec![None; keys.len()]),
-            false => keymap::lookup::<CellLoc>(store, &self.runs, keys).await,
+            false => storage::keymap_lookup::<CellLoc>(store, &self.runs, keys).await,
         }
     }
 
@@ -259,7 +256,7 @@ impl Hits {
         let wanted: Vec<&File> =
             wanted.into_values().filter(|f| (read || typed(f).is_none()) && !held(f.id)).collect();
         let got =
-            futures::future::try_join_all(wanted.iter().map(|f| cellrun_io::read_own(store, f))).await?;
+            futures::future::try_join_all(wanted.iter().map(|f| storage::read_cell_run(store, f))).await?;
         let mut held = self.read.lock().unwrap();
         held.extend(wanted.iter().zip(got).map(|(f, run)| (f.id, Arc::new(run))));
         let value = |l: &Loc| {

@@ -1,17 +1,20 @@
 //! Control RPC handler for local mode and `rpc/<n>` streams.
 
+use crate::catalog_put::CatalogEdit;
 use crate::jobs::ControlError;
 use crate::literal::Frames;
+use crate::sql_srv::{self as sql, Fleet, Params, Pending};
+use crate::tables::{self as tables};
 use crate::{ControlAnswer, Shared};
 use arrow_array::RecordBatch;
 use fg_logic::ir::{GraphSpec, Name, Node};
 use fg_model::fleet::{Secret, StoreRow};
 use fg_model::ids::{JobId, TableId};
+use fg_model::record::Record as Row;
 use fg_model::record::{JobState, TableKind};
 use fg_model::wire::{Reply, Rpc};
 use fg_model::{Error, Result};
-use fg_store::sql::{self, Params};
-use fg_store::{auth::Grant, reconcile::CatalogEdit, records::Row, serve::Pending, tables};
+use fg_store::auth::Grant;
 use futures::TryStreamExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +32,7 @@ fn reply(reply: Reply) -> Answer {
     Ok(ControlAnswer { reply, rows: vec![] })
 }
 
-fn fleet(s: &Shared) -> Result<&Arc<dyn fg_store::serve::Fleet>> {
+fn fleet(s: &Shared) -> Result<&Arc<dyn Fleet>> {
     s.projects.get().ok_or_else(|| Error::Invalid("this needs a cluster (`fg server`)".into()))
 }
 
@@ -41,7 +44,7 @@ fn done(res: Result<()>) -> Answer {
 async fn edit(s: &Shared, name: &str, f: impl Future<Output = Result<()>>) -> Answer {
     let t = s.table(name).await?;
     let _lock = s.locks.lock([t]).await;
-    fg_store::objstore::deferring(f).await?;
+    tables::deferring(f).await?;
     s.edited(t).await;
     rows(vec![])
 }
@@ -116,7 +119,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             let (batch, t) = (crate::rows::edit_rows(s, batches).await?, s.table(&table).await?);
             {
                 let _lock = s.locks.lock([t]).await;
-                fg_store::objstore::deferring(s.append(&cx, &table, &batch)).await?;
+                tables::deferring(s.append(&cx, &table, &batch)).await?;
             }
             if (s.notices.receiver_count() > 0 || s.follows(t, None, &[]))
                 && let Ok(Some(head)) = s.catalog.head_row(t).await
@@ -211,7 +214,9 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
                             .cloned()
                             .collect();
                         crate::literal::rewrite(&cx, t, &tables::Reshape::Recompute(&stale)).await?;
-                        let ren = async |l| tables::rename_field(&s.store, t, l, &old, Some(&new)).await;
+                        let ren = async |l| {
+                            crate::scan::rename_field(&s.store, &s.catalog, t, l, &old, Some(&new)).await
+                        };
                         crate::edits::schema_edit(&s.catalog, t, ren).await?;
                         s.edited(t).await;
                     }
@@ -231,7 +236,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             reply(Reply::Done)
         }
         Rpc::Drop { name } if let Ok(job) = name.parse::<JobId>() => {
-            done(fg_store::gc::drop_job(&s.store, &s.catalog, job).await)
+            done(crate::gc::gc::drop_job(&s.store, &s.catalog, job).await)
         }
         Rpc::Drop { name } if name.starts_with("cache:") => reply(s.drop_cache(&name[6..]).await?),
         Rpc::Drop { name } => {
@@ -317,19 +322,13 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
 
 impl Shared {
     pub(crate) async fn serve_query(&self, q: &Query, grant: &Grant) -> Result<Frames<'static>> {
-        let org = fg_store::serve::org(&self.catalog).await?;
+        let org = sql::org(&self.catalog).await?;
         let leases = self.fleet.lock().unwrap().node_leases(&org, "local");
         let pending = pending(self, q.ir.as_deref()).await?;
         let at = (&self.store, &self.catalog);
         match q.raw {
-            true => {
-                fg_store::serve::serve_raw(at, grant, &q.sql, &q.p, &leases, &pending, self.projects.get())
-                    .await
-            }
-            false => {
-                fg_store::serve::serve_sql(at, grant, &q.sql, &q.p, &leases, &pending, self.projects.get())
-                    .await
-            }
+            true => sql::serve_raw(at, grant, &q.sql, &q.p, &leases, &pending, self.projects.get()).await,
+            false => sql::serve_sql(at, grant, &q.sql, &q.p, &leases, &pending, self.projects.get()).await,
         }
     }
 
@@ -371,7 +370,7 @@ impl Shared {
     }
 
     pub(crate) async fn unset<R: Row>(&self, column: &str, name: &str, org: Option<&str>) -> Result<()> {
-        let org = if let Some(o) = org { o.to_owned() } else { fg_store::serve::org(&self.catalog).await? };
+        let org = if let Some(o) = org { o.to_owned() } else { sql::org(&self.catalog).await? };
         let (filter, binds) = (Some(format!("org = ? AND {column} = ?")), vec![org.into(), name.into()]);
         let q = fg_model::record::Query { filter, binds, ..Default::default() };
         match self.catalog.delete::<R>(q).await? {

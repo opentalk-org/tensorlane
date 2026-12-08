@@ -1,13 +1,13 @@
 //! `fg.edges` diagram edges and counters (`Part.edges`), plus lease grant ordering (`readers_first`).
 
+use crate::catalog::Catalog;
+use crate::catalog_put::{CatalogEdit, PROJECT};
 use crate::facts::Plan;
 use crate::jobs::{Count, Target, TargetKey};
 use fg_model::fleet::Edge;
 use fg_model::ids::{JobId, TableId};
 use fg_model::part::{EdgeTime, Part};
 use fg_model::wire::Lease;
-use fg_store::catalog::Catalog;
-use fg_store::reconcile::{CatalogEdit, PROJECT};
 use std::collections::{BTreeMap, BTreeSet};
 
 struct Line {
@@ -123,7 +123,7 @@ pub(crate) async fn known(
     let total = (!files.is_empty()).then(|| fragments().map(|f| f.rows).sum());
     let holds = |f: &File, col: &str, key: Key| {
         let held = |c: &&Coverage| c.fragment == f.id && c.column_name == col;
-        let reads = || fg_store::keep::reads(col, f.id, &recipes, &files);
+        let reads = || crate::gc::keep::reads(col, f.id, &recipes, &files);
         coverage.iter().find(held).is_some_and(|c| c.recipe == key && c.files_read == reads())
     };
     let count = |r: &(String, _, Key, _)| {
@@ -204,9 +204,11 @@ pub(crate) fn later(
             || (t.names.iter().any(|n| matches!(n, Name::View(_)))
                 && crate::facts::live_inputs(plan, &t.names, live, t.t).len() > 1)
     };
-    let unordered: BTreeSet<TableId> = (!follow)
-        .then(|| targets.iter().filter(|t| unord(t)).filter_map(|t| live.get(&t.table).copied()).collect())
-        .unwrap_or_default();
+    let unordered: BTreeSet<TableId> = if !follow {
+        targets.iter().filter(|t| unord(t)).filter_map(|t| live.get(&t.table).copied()).collect()
+    } else {
+        BTreeSet::new()
+    };
     let reads_unord = |t: &Target| {
         !unordered.is_empty()
             && crate::facts::live_inputs(plan, &t.names, live, t.t)

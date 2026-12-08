@@ -137,7 +137,7 @@ async fn a_job_whose_store_is_lost_settles_failed_within_one_outage() {
     use fg_model::wire::{Ended, ErrorKind, Failure, Outcome};
     let outcome = Outcome::Failed(Failure { kind: ErrorKind::Failed, message: "S3 is gone".into() });
     stream.send(Msg::Ended(Ended { generation: l.generation, last: vec![], outcome })).await.unwrap();
-    let within = fg_store::tables::OUTAGE.deadline + std::time::Duration::from_secs(5);
+    let within = crate::tables::OUTAGE.deadline + std::time::Duration::from_secs(5);
     let status = c.0.status(job, crate::control::Wait::End);
     let settled = tokio::time::timeout(within, status).await.expect("settled within one outage");
     let (state, why) = settled.unwrap();
@@ -153,7 +153,7 @@ async fn a_round_naming_a_retired_pack_is_refused_for_a_rewrite() {
     let n = node(&c).await;
     let (_lease, l) = lease(&n).await;
     // A writer's pack that no file names: a whole GC sweep marks it, and a round naming it is refused.
-    use fg_store::blobs::{PackWriter, hash, key};
+    use crate::blobs::{PackWriter, hash, key};
     let (mut pack, (table, generation)) = (PackWriter::new(FileId(7777)), (l.table, l.generation));
     pack.push(key(&hash(b"x")).unwrap(), fg_deps_dylib::fg_deps::bytes::Bytes::from_static(b"x"));
     let packs = vec![pack.finish(&c.0.store).await.unwrap()];
@@ -167,8 +167,8 @@ async fn a_round_naming_a_retired_pack_is_refused_for_a_rewrite() {
     // Reusing a live pack, again and again, commits.
     assert!(matches!(answer(1).await, Msg::Ack { seq: 1, .. }));
     assert!(matches!(answer(2).await, Msg::Ack { seq: 2, .. }));
-    let plan = fg_store::gc::GcPlan { grace: u64::MAX / 2, ..Default::default() };
-    fg_store::gc::sweep(&c.0.store, &c.0.catalog, &plan).await.unwrap();
+    let plan = crate::gc::gc::GcPlan { grace: u64::MAX / 2, ..Default::default() };
+    crate::gc::gc::sweep(&c.0.store, &c.0.catalog, &plan).await.unwrap();
     let Msg::Refused(r) = answer(3).await else { panic!("a refusal") };
     assert_eq!((r.seq, r.kind), (3, fg_model::wire::ErrorKind::Transient), "{r:?}");
     // The writer sends it again: the stream takes seq 3 again, and (still marked) refuses it again.
@@ -183,12 +183,12 @@ async fn a_failed_start_records_its_failure_or_says_it_could_not() {
     let unsent = || {
         let mut g = fg_logic::ir::GraphSpec::default();
         g.column("t", "y", &fg_logic::ir::OpSpec::new("f", Key([7; 16]), "python", "m:f"), &["x"]);
-        let bundle = Some(fg_store::blobs::hash(b"never sent"));
+        let bundle = Some(crate::blobs::hash(b"never sent"));
         let meta = fg_model::rpc::JobMeta { bundle, ..Default::default() };
         Rpc::Run(Box::new(fg_model::rpc::Submit { ir: g.encode(), meta, ..Default::default() }))
     };
-    let t = fg_store::system::system_table(&c.0.catalog, fg_store::system::ERRORS).await.unwrap();
-    let errors = format!("tables/{}/", t.0);
+    let t = crate::tables::system_table(&c.0.catalog, crate::tables::ERRORS).await.unwrap();
+    let errors = "groups/".to_owned();
     s.faults.inject(Op::Put, &errors, Action::Deny);
     let e = c.control(unsent(), vec![]).await.unwrap_err().to_string();
     assert!(e.contains("was not sent") && e.contains("not recorded"), "a lost record is reported: {e}");

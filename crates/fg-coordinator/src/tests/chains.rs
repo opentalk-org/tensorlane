@@ -1,9 +1,9 @@
+use crate::blobs::{PackWriter, hash, key};
 use crate::leases::tests::{coordinator, lease, node, run};
 use fg_model::ids::{FileId, Key};
 use fg_model::part::{ChainRecord, LinkRecord};
 use fg_model::record::{ChainKind, ChainStatus};
 use fg_model::wire::{Ended, Msg, Outcome, Part};
-use fg_store::blobs::{PackWriter, hash, key};
 
 #[tokio::test]
 async fn a_rerun_starts_its_stored_chains_where_they_stopped() {

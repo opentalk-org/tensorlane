@@ -6,9 +6,9 @@ use fg_model::ids::FileId;
 async fn bundle_is_fetched_once_checked_and_held_against_gc() {
     let (s, dir) = (fg_testkit::TempStore::default(), tempfile::tempdir().unwrap());
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
-    let (bytes, hash) = (b"a zstd tar".to_vec(), fg_store::blobs::hash(b"a zstd tar"));
-    let mut pack = fg_store::blobs::PackWriter::new(FileId(3));
-    pack.push(fg_store::blobs::key(&hash).unwrap(), bytes.clone().into());
+    let (bytes, hash) = (b"a zstd tar".to_vec(), fg_store::store::blob_hash(b"a zstd tar"));
+    let mut pack = crate::storage::PackWriter::new(FileId(3));
+    pack.push(crate::storage::blob_key(&hash).unwrap(), bytes.clone().into());
     pack.finish(&store).await.unwrap();
     let at = blob_at(Span { pack: FileId(3), off: 0, len: bytes.len() as u64 });
     let envs = Arc::new(Envs::new(dir.path()));
@@ -22,7 +22,7 @@ async fn bundle_is_fetched_once_checked_and_held_against_gc() {
     let wrong = envs.bundle(&store, &"0".repeat(64), Some(at), None).await.is_err(); // the bytes must match the hash
     assert!(wrong && envs.bundle(&store, "../x", Some(at), None).await.is_err());
     let (other, nowhere) =
-        (fg_store::blobs::hash(b"carried"), blob_at(Span { pack: FileId(9), off: 0, len: 7 }));
+        (fg_store::store::blob_hash(b"carried"), blob_at(Span { pack: FileId(9), off: 0, len: 7 }));
     let carried = |b: &[u8]| Some(fg_model::lease::Base64(b.to_vec()));
     let got = envs.bundle(&store, &other, Some(nowhere), carried(b"carried").as_ref()).await.unwrap();
     assert_eq!(std::fs::read(&got).unwrap(), b"carried", "the lease's bytes, with no store read");

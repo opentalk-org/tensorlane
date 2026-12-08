@@ -300,7 +300,7 @@ pub(crate) type SystemTables = Vec<(bool, TableId)>;
 pub(crate) fn system_tables<'a>(s: &crate::Shared, gens: impl Iterator<Item = &'a GenId>) -> SystemTables {
     let fleet = s.fleet.lock().unwrap();
     gens.filter_map(|g| fleet.leases.get(g))
-        .flat_map(|h| h.lease.system.iter().map(|(n, t, _)| (n == fg_store::system::ERRORS, *t)))
+        .flat_map(|h| h.lease.system.iter().map(|(n, t, _)| (n == crate::tables::ERRORS, *t)))
         .collect()
 }
 
@@ -339,7 +339,7 @@ impl crate::Run {
 }
 
 impl crate::leases::Fleet {
-    pub(crate) fn node_leases(&self, org: &str, project: &str) -> Vec<fg_store::serve::NodeLease> {
+    pub(crate) fn node_leases(&self, org: &str, project: &str) -> Vec<crate::sql_srv::NodeLease> {
         let lease = |h: &crate::leases::Held| {
             let r = &h.lease.region;
             let ids = r.fragments.iter().flatten().map(|i| i.0 as u32);
@@ -347,10 +347,10 @@ impl crate::leases::Fleet {
                 [("rank", r.rank), ("bucket", r.bucket), ("fragments", ids.clone().min().zip(ids.max()))]
                     .into_iter()
                     .filter_map(|(name, x)| {
-                        x.map(|(lo, hi)| fg_store::serve::LeaseSet { set: name.into(), lo, hi })
+                        x.map(|(lo, hi)| crate::sql_srv::LeaseSet { set: name.into(), lo, hi })
                     })
                     .collect();
-            fg_store::serve::NodeLease {
+            crate::sql_srv::NodeLease {
                 node: self.addr(h.node).0,
                 org: org.to_owned(),
                 project: project.to_owned(),

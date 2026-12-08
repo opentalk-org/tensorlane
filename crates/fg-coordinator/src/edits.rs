@@ -1,8 +1,14 @@
 //! Editable-table edits: append, update, delete, schema edits, and client write grants.
 
 use crate::blocks::{Blocks, IdGrant};
+use crate::catalog::{Advance, Catalog, RoundRecord};
+use crate::catalog_put::CatalogEdit;
+use crate::gc::compact;
 use crate::pipeline::commit_round;
 use crate::rows::*;
+use crate::scan;
+use crate::sql_srv as sql;
+use crate::tables::{self as tables, Carry, Change, Reinsert};
 use arrow_array::cast::AsArray;
 use arrow_array::{RecordBatch, UInt32Array};
 use arrow_schema::Schema;
@@ -10,10 +16,7 @@ use fg_model::ids::{FileId, GenId, RowAddr, TableId};
 use fg_model::record::{Query, Recipe, TableKind};
 use fg_model::rpc::WriteGrant;
 use fg_model::{Error, Result};
-use fg_store::catalog::{Advance, Catalog, RoundRecord};
 use fg_store::objstore::Store;
-use fg_store::reconcile::CatalogEdit;
-use fg_store::tables::{self, Carry, Change, Reinsert};
 use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,7 +29,7 @@ pub struct Ctx<'a> {
 
 /// Visible rows of `ids` in `t` with `_rowaddr` in `_pos` order via the `_id` key map.
 pub(crate) async fn read(cx: &Ctx<'_>, t: TableId, ids: &[&str]) -> Result<RecordBatch> {
-    let all = if ids.is_empty() { None } else { tables::by_id(cx.store, cx.catalog, t, ids).await? };
+    let all = if ids.is_empty() { None } else { scan::by_id(cx.store, cx.catalog, t, ids).await? };
     let Some(all) = all.filter(|a| a.num_rows() > 0) else {
         return Ok(RecordBatch::new_empty(Arc::new(Schema::empty())));
     };
@@ -59,7 +62,7 @@ async fn written(
     if new.num_rows() > 0 {
         let recipes = cx.catalog.recipes(t).await?;
         let edit = reinsert(cx, t, (&new, block, 0), (std::slice::from_ref(old), &at), &recipes).await?;
-        files = fg_store::compact::reinsert_files(cx.store, cx.catalog, edit).await?;
+        files = compact::reinsert_files(cx.store, cx.catalog, edit).await?;
     }
     Ok(Change { table: t, files, deletes: addrs(old), job: None })
 }
@@ -88,7 +91,7 @@ pub(crate) async fn reinsert(
             carry.push(Carry { from, to: j as u32, column: column.into() });
         }
     }
-    let schema = fg_store::schema::fragment_schema(cx.store, cx.catalog, t).await?;
+    let schema = scan::fragment_schema(cx.store, cx.catalog, t).await?;
     let rows = conform(stamped(rows.clone(), block, from)?, schema)?;
     let ids = cx.blocks.files(1 + recipes.len() as u64).await?;
     let mut index: Vec<String> = match cx.catalog.table_row(t).await {
@@ -121,7 +124,7 @@ async fn editable(catalog: &Catalog, table: &str) -> Result<TableId> {
 
 pub async fn drop_column(cx: &Ctx<'_>, table: &str, column: &str) -> Result<()> {
     let t = cx.blocks.table(table, TableKind::Editable).await?;
-    let drop = async |lance| tables::rename_field(cx.store, t, lance, column, None).await;
+    let drop = async |lance| scan::rename_field(cx.store, cx.catalog, t, lance, column, None).await;
     match schema_edit(cx.catalog, t, drop).await? {
         true => Ok(()),
         false => Err(Error::NotFound(format!("column {table}.{column}"))),
@@ -149,17 +152,17 @@ pub(crate) async fn ordered(
     t: TableId,
 ) -> Result<Option<futures::stream::BoxStream<'static, Result<RecordBatch>>>> {
     let (Some(head), Some(schema)) =
-        (cx.catalog.head(t).await?, fg_store::schema::fragment_schema(cx.store, cx.catalog, t).await?)
+        (cx.catalog.head(t).await?, scan::fragment_schema(cx.store, cx.catalog, t).await?)
     else {
         return Ok(None);
     };
     let v =
         cx.catalog.lance_version(t, head).await?.ok_or_else(|| Error::Corrupt(format!("{t:?}@{head}")))?;
-    fg_store::objstore::prefetch(cx.store, &cx.catalog.files(t, head).await?);
+    scan::prefetch(cx.store, &cx.catalog.files(t, head).await?);
     let data = |n: &&str| *n == "_id" || *n == "_pos" || user(n);
     let mut columns: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).filter(data).collect();
     columns.push("_rowaddr");
-    Ok(Some(tables::scan_after(cx.store, t, v, None, &columns).await?))
+    Ok(Some(scan::scan_after(cx.store, cx.catalog, t, v, None, &columns).await?))
 }
 
 pub async fn append(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {
@@ -217,7 +220,7 @@ pub(crate) async fn commit(cx: &Ctx<'_>, change: Change) -> Result<()> {
 pub async fn delete(cx: &Ctx<'_>, table: &str, ids: &[String]) -> Result<()> {
     let t = editable(cx.catalog, table).await?;
     let wanted: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let mut deletes = tables::id_addrs(cx.store, cx.catalog, t, &wanted).await?;
+    let mut deletes = scan::id_addrs(cx.store, cx.catalog, t, &wanted).await?;
     if deletes.len() < wanted.iter().collect::<std::collections::BTreeSet<_>>().len() {
         let old = read(cx, t, &wanted).await?;
         found(ids, &old)?;
@@ -256,7 +259,7 @@ pub async fn upsert(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()>
 pub async fn delete_where(cx: &Ctx<'_>, table: &str, predicate: &str) -> Result<bool> {
     let _ = editable(cx.catalog, table).await?;
     let q = format!("SELECT _id FROM \"{}\" WHERE ({predicate})", table.replace('"', "\"\""));
-    let batches = fg_store::sql::query_with(cx.store, cx.catalog, &q, &fg_store::sql::Params::None).await?;
+    let batches = sql::query_with(cx.store, cx.catalog, &q, &sql::Params::None).await?;
     let mut del = vec![];
     for b in &batches {
         if b.num_rows() > 0 {
@@ -279,7 +282,7 @@ impl crate::Shared {
         let t = self.table(table).await?;
         let _lock = self.locks.lock([t]).await;
         let prev = self.catalog.head(t).await?;
-        if fg_store::objstore::deferring(f).await?
+        if tables::deferring(f).await?
             && let Ok(Some(head)) = self.catalog.head_row(t).await
         {
             self.facts.bumped(t, prev, head.version);

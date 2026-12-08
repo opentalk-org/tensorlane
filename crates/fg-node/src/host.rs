@@ -264,12 +264,10 @@ async fn beat(node: Arc<Node>, host: Arc<Host>, stream: Arc<Stream>, every: Dura
     }
 }
 
-async fn forward(stream: Stream, to: broadcast::Sender<Notice>, store: Store) {
+async fn forward(stream: Stream, to: broadcast::Sender<Notice>, _store: Store) {
     while let Ok(Some(msg)) = stream.recv().await {
-        if let Msg::Notice(mut n) = msg {
-            let held = fg_store::tables::hold_manifests(&store, &std::mem::take(&mut n.manifests)).await;
-            n.lance.iter().for_each(|&(t, v)| store.release_manifests(t, v));
-            drop((held, to.send(n)));
+        if let Msg::Notice(n) = msg {
+            drop(to.send(n));
         }
     }
 }
@@ -282,8 +280,6 @@ async fn lease(
     notices: broadcast::Receiver<Notice>,
 ) {
     let Ok(Some(Msg::Lease(lease))) = stream.recv().await else { return };
-    let _pins = node.store.pin_manifests(&lease.lance);
-    drop(fg_store::tables::hold_manifests(&node.store, &lease.state.manifests).await);
     let generation = lease.generation;
     let (input, events) = mpsc::channel(QUEUE);
     let live = (!lease.inputs.is_empty() || crate::ranks::dealt(&lease)).then_some(input);

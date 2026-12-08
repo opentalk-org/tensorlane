@@ -235,50 +235,70 @@ impl Shared {
         Ok(ranks.into_iter().map(|r| r.0).collect())
     }
 
-    pub(crate) async fn grant_group(self: &Arc<Self>, leases: Vec<Lease>) {
-        let job = leases[0].job;
-        let mut leases = match self.split(leases).await {
-            Ok(split) => split,
-            Err(e) => return self.fail(job, format!("spreading the ranks over nodes: {e}")).await,
-        };
-        let (links, parts) = {
-            let mut fleet = self.fleet.lock().unwrap();
-            let parts = if let [one] = &mut leases[..] { Self::spread_count(&fleet, one) } else { vec![] };
-            let Some(nodes) = fleet.pick_all(&leases) else {
-                fleet.waiting.push_back(leases);
-                return;
-            };
-            if leases.len() > 1 || world(&leases[0]) > 1 || crate::facts::writes(&leases[0]).len() > 1 {
-                fleet.groups.push(leases.iter().map(|l| l.generation).collect());
+    pub(crate) async fn grant_groups(self: &Arc<Self>, groups: Vec<Vec<Lease>>) {
+        let mut ready = Vec::with_capacity(groups.len());
+        for leases in groups {
+            let job = leases[0].job;
+            match self.split(leases).await {
+                Ok(split) => ready.push(split),
+                Err(e) => return self.fail(job, format!("spreading the ranks over nodes: {e}")).await,
             }
-            let start = u64::from_str_radix(&fg_store::auth::random_hex(8), 16).unwrap_or(0);
-            let free = |p: u16| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok();
-            let peers = peers(&leases, nodes.iter().map(|n| fleet.addr(*n).1), (start, free));
-            let rows = |l: &Lease| l.region.rank.is_some() && l.region.session.is_none() && leases.len() > 1;
-            let deal = |(n, l): (&u64, &Lease)| {
-                let (node, addr) = fleet.addr(*n);
-                fg_model::lease::Follower { generation: l.generation, node, addr }
-            };
-            let deal: Vec<_> =
-                if rows(&leases[0]) { nodes.iter().zip(&leases).map(deal).collect() } else { vec![] };
-            for l in leases.iter_mut().filter(|l| l.region.rank.is_some() || world(l) > 1) {
-                (l.region.peers, l.region.deal) = (peers.clone(), deal.clone());
-            }
-            (nodes.iter().zip(&mut leases).map(|(n, l)| fleet.hold(*n, l)).collect::<Vec<_>>(), parts)
-        };
-        let dealt: Vec<_> =
-            leases.iter().filter(|l| !l.region.deal.is_empty()).map(|l| l.generation).collect();
-        self.intake.lock().unwrap().group(&dealt);
-        let read: BTreeSet<TableId> = leases.iter().flat_map(|l| &l.inputs).map(|i| i.table).collect();
-        let granted: Vec<_> = leases.iter().map(|l| (l.generation, crate::facts::writes(l))).collect();
-        let sends: Vec<_> =
-            links.into_iter().zip(leases).map(|(k, l)| self.clone().send_lease(k, l)).collect();
-        tokio::spawn(futures::StreamExt::for_each(futures::stream::iter(sends), |send| send));
-        self.send_followers(&read).await;
-        self.announce(&granted).await;
-        for part in parts {
-            self.grant_part(part).await;
         }
+        let mut held = Vec::with_capacity(ready.len());
+        {
+            let mut fleet = self.fleet.lock().unwrap();
+            for mut leases in ready {
+                let parts =
+                    if let [one] = &mut leases[..] { Self::spread_count(&fleet, one) } else { vec![] };
+                let Some(nodes) = fleet.pick_all(&leases) else {
+                    fleet.waiting.push_back(leases);
+                    continue;
+                };
+                if leases.len() > 1 || world(&leases[0]) > 1 || crate::facts::writes(&leases[0]).len() > 1 {
+                    fleet.groups.push(leases.iter().map(|l| l.generation).collect());
+                }
+                let start = u64::from_str_radix(&fg_store::auth::random_hex(8), 16).unwrap_or(0);
+                let free = |p: u16| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok();
+                let peers = peers(&leases, nodes.iter().map(|n| fleet.addr(*n).1), (start, free));
+                let rows =
+                    |l: &Lease| l.region.rank.is_some() && l.region.session.is_none() && leases.len() > 1;
+                let deal = |(n, l): (&u64, &Lease)| {
+                    let (node, addr) = fleet.addr(*n);
+                    fg_model::lease::Follower { generation: l.generation, node, addr }
+                };
+                let deal: Vec<_> =
+                    if rows(&leases[0]) { nodes.iter().zip(&leases).map(deal).collect() } else { vec![] };
+                for l in leases.iter_mut().filter(|l| l.region.rank.is_some() || world(l) > 1) {
+                    (l.region.peers, l.region.deal) = (peers.clone(), deal.clone());
+                }
+                let links = nodes.iter().zip(&mut leases).map(|(n, l)| fleet.hold(*n, l)).collect::<Vec<_>>();
+                held.push((links, leases, parts));
+            }
+            for (_, leases, _) in &mut held {
+                for l in leases.iter_mut() {
+                    fleet.wire(l);
+                }
+            }
+        }
+        for (links, leases, parts) in held {
+            let dealt: Vec<_> =
+                leases.iter().filter(|l| !l.region.deal.is_empty()).map(|l| l.generation).collect();
+            self.intake.lock().unwrap().group(&dealt);
+            let read: BTreeSet<TableId> = leases.iter().flat_map(|l| &l.inputs).map(|i| i.table).collect();
+            let granted: Vec<_> = leases.iter().map(|l| (l.generation, crate::facts::writes(l))).collect();
+            let sends: Vec<_> =
+                links.into_iter().zip(leases).map(|(k, l)| self.clone().send_lease(k, l)).collect();
+            tokio::spawn(futures::StreamExt::for_each(futures::stream::iter(sends), |send| send));
+            self.send_followers(&read).await;
+            self.announce(&granted).await;
+            for part in parts {
+                self.grant_part(part).await;
+            }
+        }
+    }
+
+    pub(crate) async fn grant_group(self: &Arc<Self>, leases: Vec<Lease>) {
+        self.grant_groups(vec![leases]).await;
     }
 
     pub(crate) async fn rank_failed(&self, g: GenId, f: &fg_model::wire::Failure) -> bool {
@@ -344,9 +364,8 @@ impl Shared {
             self.intake.lock().unwrap().lease(l.generation, job, ids.clone());
         }
         let started = !grants.is_empty();
-        for group in grants {
-            self.grant_group(group.into_iter().map(|g| g.0).collect()).await;
-        }
+        let groups = grants.into_iter().map(|g| g.into_iter().map(|x| x.0).collect()).collect();
+        self.grant_groups(groups).await;
         Ok(started)
     }
 }

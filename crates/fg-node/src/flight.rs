@@ -290,7 +290,7 @@ pub(crate) async fn failed_cells(
     let mut per_col: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
     for f in files {
         let col = f.column_name.as_deref().unwrap();
-        if let Ok(run) = fg_store::cellrun_io::read(store, f).await {
+        if let Ok(run) = crate::storage::read_cell_run(store, f).await {
             let set = per_col.entry(col).or_default();
             for &o in &run.offsets {
                 set.remove(&u64::from(fg_model::ids::RowAddr::new(f.fragment, o)));

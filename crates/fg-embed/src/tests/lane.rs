@@ -278,7 +278,12 @@ let high $= sql`SELECT rec._id, rec.x FROM ${items} rec WHERE rec.x > 15`
     let job_b = run_file(&embed, &lane, LaneRunOpts { project: Some("proj_b".into()), ..Default::default() })
         .await
         .unwrap();
-    assert_eq!(embed.wait(&job_b).await.unwrap(), fg_model::record::JobState::Succeeded);
+    let state_b = embed.wait(&job_b).await.unwrap();
+    if state_b != fg_model::record::JobState::Succeeded {
+        let j = batches_to_json(&embed.sql("SELECT * FROM fg.jobs").await.unwrap()).unwrap();
+        let e = batches_to_json(&embed.sql("SELECT * FROM fg.errors").await.unwrap()).unwrap();
+        panic!("job_b failed ({state_b:?}): jobs={j:?} errors={e:?}");
+    }
 
     // Unquoted 3-part SQL AND quoted SQL both resolve cleanly!
     let rows_unquoted =
@@ -639,7 +644,10 @@ let docs $= {
     .unwrap()[0]["n"]
         .as_i64()
         .unwrap();
-    assert_eq!(v1, v2, "unchanged external Parquet glob must not bump version");
+    let vers = batches_to_json(
+        &embed.sql("SELECT version, kind, job, rows FROM fg.versions WHERE table_name = 'demo.pq.docs' ORDER BY version").await.unwrap(),
+    ).unwrap();
+    assert_eq!(v1, v2, "unchanged external Parquet glob must not bump version: {vers:?}");
 
     // 3. Add shard_2.parquet -> ONLY shard_2 runs double (1 new row), shard_1 = 0 work!
     write_pq("shard_2.parquet", r#"[{"id":"c","x":30}]"#);
@@ -735,7 +743,7 @@ let items $= {
     assert_eq!(h1.len(), 64);
     assert!(b1.schema().metadata().contains_key(fg_model::rpc::BLOBS));
     let raw = b1.column_by_name("bytes").unwrap().as_binary::<i64>().value(0);
-    assert_eq!(fg_store::blobs::hash(raw), h1);
+    assert_eq!(fg_store::store::blob_hash(raw), h1);
     let tar = zstd::bulk::decompress(raw, 1 << 20).unwrap();
     assert!(tar.windows(5).any(|w| w == b"ustar"), "bundle must be a ustar tar");
     assert!(tar.windows(b"helpers.py".len()).any(|w| w == b"helpers.py"));

@@ -379,7 +379,7 @@ pub fn plan_size_tiered_compaction(groups: &[(u64, usize, f64)]) -> Vec<Vec<u64>
         buckets.entry(tier).or_default().push(seq);
     }
     for (_, seqs) in buckets {
-        for chunk in seqs.chunks_exact(8) {
+        for chunk in seqs.as_chunks::<8>().0 {
             batches.push(chunk.to_vec());
         }
     }

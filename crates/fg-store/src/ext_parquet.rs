@@ -1,6 +1,8 @@
 //! Zero-copy external Parquet roots: local files/dirs/globs, `s3://`, `https://`, and `hf://`.
 
-use crate::{Ctx, objstore::store_error, overlay::ADDR};
+use crate::{Ctx, objstore::store_error};
+
+const ADDR: &str = "_rowaddr";
 use arrow_array::{ArrayRef, RecordBatch, StringArray, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
@@ -132,7 +134,7 @@ fn connect_s3(spec: &str) -> Result<(Arc<dyn ObjectStore>, String, String)> {
         u.host_str().filter(|h| !h.is_empty()).ok_or_else(|| inv(format!("missing bucket in {spec}")))?;
     let root = url::Url::parse(&format!("s3://{bkt}")).map_err(inv)?;
     let env = std::env::vars().filter(|(k, _)| k.starts_with("AWS_")).map(|(k, v)| (k.to_lowercase(), v));
-    Ok((crate::stage::s3(&root, env)?.into(), bkt.to_owned(), u.path().trim_start_matches('/').to_owned()))
+    Ok((crate::objstore::s3(&root, env)?.into(), bkt.to_owned(), u.path().trim_start_matches('/').to_owned()))
 }
 async fn probe_s3_obj(s: Arc<dyn ObjectStore>, bkt: &str, m: object_store::ObjectMeta) -> Result<ShardMeta> {
     let tag = m.e_tag.as_deref().filter(|x| !x.is_empty()).map(str::to_owned);

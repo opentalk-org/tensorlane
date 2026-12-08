@@ -1,8 +1,14 @@
 //! Writers, views, `index=`, and early-noticed appends.
 
 use crate::Shared;
+use crate::catalog::Catalog;
+use crate::catalog_put::CatalogEdit;
+use crate::gc::index;
 use crate::intake::{Pending, StreamId};
 use crate::leases::Held;
+use crate::scan;
+use crate::sql_srv::{self as sql, Params, classify};
+use crate::tables::{Change, FileKind, FileRef};
 use arrow_array::{RecordBatch, cast::AsArray};
 use arrow_schema::DataType;
 use fg_logic::ir::{GraphSpec, Name, Node};
@@ -12,7 +18,7 @@ use fg_model::record::{File, Query, Table, TableKind};
 use fg_model::rpc::JobMeta;
 use fg_model::wire::Reply;
 use fg_model::{Error, Result};
-use fg_store::{catalog::Catalog, index, schema::field_of, sql::Params};
+use fg_store::schema::field_of;
 use lance::deps::datafusion::prelude::SessionContext;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -59,7 +65,7 @@ impl Shared {
             table.index_cols = serde_json::to_string(&options.index).expect("names serialize");
         }
         if table != before {
-            crate::blocks::edit(self, vec![(t, fg_store::reconcile::CatalogEdit::Table(table))]).await?;
+            crate::blocks::edit(self, vec![(t, CatalogEdit::Table(table))]).await?;
         }
         if index {
             self.maintain([t].into()).await;
@@ -72,16 +78,15 @@ impl Shared {
         name: &str,
         sql: &str,
         params: &str,
-        pending: &fg_store::serve::Pending,
+        pending: &sql::Pending,
     ) -> Result<Reply> {
-        let edit =
-            fg_store::sql::define_view_as(&self.store, &self.catalog, pending, name, sql, params).await?;
+        let edit = sql::define_view_as(&self.store, &self.catalog, pending, name, sql, params).await?;
         crate::blocks::edit(self, vec![edit]).await?;
         Ok(Reply::Done)
     }
 
     pub(crate) async fn stored_view(&self, t: TableId, name: &str, sql: &str, params: &str) -> Result<()> {
-        let def = fg_store::classify::StoredView { sql: sql.into(), params: params.into() };
+        let def = classify::StoredView { sql: sql.into(), params: params.into() };
         let definition = serde_json::to_string(&def).map_err(|e| Error::Invalid(e.to_string()))?;
         let current = self.catalog.table_row(t).await.ok().and_then(|x| x.definition);
         if self.catalog.head(t).await?.is_some() || current.as_ref() == Some(&definition) {
@@ -235,7 +240,7 @@ pub(crate) async fn writers(catalog: &Catalog, graph: &mut GraphSpec, meta: &mut
     for n in graph.nodes.values() {
         if let Node::View { sql, params } = n {
             let ctx = ctx.get_or_insert_with(SessionContext::new);
-            reads.extend(fg_store::classify::view_reads(sql, &Params::from_json(params)?, ctx)?);
+            reads.extend(classify::view_reads(sql, &Params::from_json(params)?, ctx)?);
         }
         let over = if let Node::Rows { over: Some(t), .. } = n { Some(t.clone()) } else { None };
         reads.extend(n.streams().into_iter().map(String::from).chain(over));
@@ -267,8 +272,7 @@ pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Re
         ..Default::default()
     };
     for mut w in cx.catalog.rows::<Writer>(q).await? {
-        let (mut deletes, mut rows) =
-            (vec![], fg_store::tables::addressed(cx.store, cx.catalog, w.table_id).await?);
+        let (mut deletes, mut rows) = (vec![], scan::addressed(cx.store, cx.catalog, w.table_id).await?);
         while let Some(b) = rows.try_next().await? {
             let (Some(a), Some(p)) = (b.column_by_name("_rowaddr"), b.column_by_name("_pos")) else {
                 continue;
@@ -278,11 +282,7 @@ pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Re
             let ours = pos.iter().zip(a.values()).filter(|(p, _)| p.0.first() == Some(&w.rank));
             deletes.extend(ours.map(|(_, a)| fg_model::ids::RowAddr::new(FileId(a >> 32), *a as u32)));
         }
-        crate::edits::commit(
-            cx,
-            fg_store::tables::Change { table: w.table_id, files: vec![], deletes, job: None },
-        )
-        .await?;
+        crate::edits::commit(cx, Change { table: w.table_id, files: vec![], deletes, job: None }).await?;
         w.dropped = Some(crate::jobs::now());
         cx.catalog.put(&[w]).await?;
     }
@@ -302,13 +302,13 @@ impl Shared {
             None => None,
         };
         let change = crate::edits::appended(cx, table, rows).await?;
-        let frag = |f: &&fg_store::tables::FileRef| f.kind == fg_store::tables::FileKind::Fragment;
+        let frag = |f: &&FileRef| f.kind == FileKind::Fragment;
         let schema = change.files.iter().find(frag).map(|f| f.schema.clone());
         let early: Vec<_> = change.files.iter().filter(frag).map(|f| (f.id, f.size)).collect();
         let lost: BTreeSet<_> = early.iter().map(|f| f.0).collect();
         let followed = !early.is_empty() && self.follows(change.table, None, &[]);
         if followed {
-            fg_store::objstore::landed().await?;
+            crate::tables::landed().await?;
             self.intake.lock().unwrap().editing.extend(&lost);
             self.notify(fg_model::wire::Notice {
                 accepted: vec![(change.table, early)],

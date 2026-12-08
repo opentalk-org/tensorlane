@@ -18,10 +18,11 @@ const CONSTANT: &str = "fg.constant";
 const TYPE: &str = "fg.type";
 
 pub(crate) fn leaf(batch: &RecordBatch, column: &str, fields: &[String]) -> Result<(Meta, ArrayRef)> {
-    let i = batch
-        .schema()
-        .index_of(column)
-        .map_err(|_| Error::Invalid(format!("rows without argument column {column}")))?;
+    let i = batch.schema().index_of(column).map_err(|_| {
+        let sc = batch.schema();
+        let names: Vec<_> = sc.fields().iter().map(|f| f.name().as_str()).collect();
+        Error::Invalid(format!("rows without argument column {column} (have: {names:?})"))
+    })?;
     let (mut meta, mut array) = (batch.schema().field(i).metadata().clone(), batch.column(i).clone());
     for f in fields {
         let s = array.as_struct_opt().ok_or_else(|| Error::Invalid(format!("{column}.{f}: not a struct")))?;

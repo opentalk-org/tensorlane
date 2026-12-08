@@ -1,0 +1,168 @@
+//! Pure Value-Edge 3-tier blob helpers for coordinator (`blobs/<hex>/<id:016x>.pack`, `blobs/<hash>.blob`),
+//! matching `fg-node/src/blobs.rs` byte-for-byte.
+
+use bytes::Bytes;
+use fg_model::edge::{BlobDesc, blob_standalone_path};
+use fg_model::formats::Span;
+use fg_model::ids::{Domain, FileId, Key};
+use fg_model::wire::PackFile;
+use fg_model::{Error, Result};
+use fg_store::objstore::{Sink, Store};
+use fg_store::store::{blob_hash, blob_pack_path, read_heavy_blob_range};
+use object_store::path::Path;
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+#[derive(Clone, Debug)]
+pub(crate) struct PackRun {
+    pub(crate) path: Path,
+    pub(crate) tail: Range<u64>,
+}
+
+pub(crate) fn hash(bytes: &[u8]) -> String {
+    blob_hash(bytes)
+}
+
+pub(crate) fn key(hash: &str) -> Result<Key> {
+    if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut raw = [0u8; 16];
+        for (i, slot) in raw.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16)
+                .map_err(|_| Error::Invalid(format!("blob hash {hash:?}")))?;
+        }
+        return Ok(Key(raw));
+    }
+    Ok(Key::derive(Domain::Cell, &[hash.as_bytes()]))
+}
+
+pub(crate) fn run(p: &PackFile) -> PackRun {
+    PackRun { path: Path::from(blob_pack_path(p.id.0)), tail: p.tail.clone() }
+}
+
+type PackIndex = BTreeMap<Key, (u64, u64, u64)>;
+
+fn encode_pack_tail(index: &PackIndex) -> Result<Vec<u8>> {
+    let mut tail = serde_json::to_vec(index).map_err(|e| Error::Failed(e.to_string()))?;
+    let n = u32::try_from(tail.len()).map_err(|_| Error::Invalid("pack tail > 4G".into()))?;
+    tail.extend_from_slice(&n.to_le_bytes());
+    Ok(tail)
+}
+
+pub(crate) struct PackWriter {
+    id: FileId,
+    buf: Vec<u8>,
+    index: PackIndex,
+}
+
+impl PackWriter {
+    pub(crate) fn new(id: FileId) -> Self {
+        Self { id, buf: Vec::new(), index: BTreeMap::new() }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    pub(crate) fn push(&mut self, key: Key, bytes: Bytes) -> Option<Bytes> {
+        if !self.buf.is_empty() && self.buf.len() + bytes.len() > (64 << 20) {
+            return Some(bytes);
+        }
+        let (off, len) = (self.buf.len() as u64, bytes.len() as u64);
+        self.buf.extend_from_slice(&bytes);
+        self.index.insert(key, (self.id.0, off, len));
+        None
+    }
+
+    pub(crate) async fn finish(mut self, store: &Store) -> Result<PackFile> {
+        let data_len = self.buf.len() as u64;
+        self.buf.extend_from_slice(&encode_pack_tail(&self.index)?);
+        let size = self.buf.len() as u64;
+        let path = Path::from(blob_pack_path(self.id.0));
+        store.put(&path, Bytes::from(self.buf)).await?;
+        Ok(PackFile { id: self.id, size, tail: data_len..size })
+    }
+}
+
+pub(crate) struct StreamPack {
+    id: FileId,
+    key: Key,
+    sink: Sink,
+}
+
+impl StreamPack {
+    pub(crate) fn new(store: &Store, id: FileId, hash: String) -> Result<Self> {
+        let key = key(&hash)?;
+        let sink = store.sink(Path::from(blob_pack_path(id.0)));
+        Ok(Self { id, key, sink })
+    }
+
+    pub(crate) async fn push(&mut self, bytes: Bytes) -> Result<()> {
+        self.sink.write_bytes(bytes).await
+    }
+
+    pub(crate) async fn finish(mut self, _store: &Store) -> Result<(PackFile, Span)> {
+        let len = self.sink.len();
+        let idx: PackIndex = BTreeMap::from([(self.key, (self.id.0, 0, len))]);
+        self.sink.write(&encode_pack_tail(&idx)?).await?;
+        let size = self.sink.finish().await?;
+        Ok((PackFile { id: self.id, size, tail: len..size }, Span { pack: self.id, off: 0, len }))
+    }
+}
+
+pub(crate) async fn read(store: &Store, span: Span, range: Range<u64>) -> Result<Bytes> {
+    read_with_key(store, None, span, range).await
+}
+
+#[allow(dead_code)]
+pub(crate) async fn read_with_key(
+    store: &Store,
+    key: Option<Key>,
+    span: Span,
+    range: Range<u64>,
+) -> Result<Bytes> {
+    let r = range.start.min(span.len)..range.end.min(span.len);
+    if r.is_empty() {
+        return Ok(Bytes::new());
+    }
+    if span.pack.0 == 0 {
+        let key = key.ok_or_else(|| Error::NotFound("standalone blob requires key".into()))?;
+        return store.get(&Path::from(blob_standalone_path(key)), r).await;
+    }
+    if span.off + span.len <= u32::MAX as u64 {
+        let desc = BlobDesc::packed(key.unwrap_or_default(), span.pack.0, span.off as u32, span.len as u32);
+        return Ok(Bytes::from(read_heavy_blob_range(store, None, &desc, r).await?));
+    }
+    let path = Path::from(blob_pack_path(span.pack.0));
+    store.get(&path, span.off + r.start..span.off + r.end).await
+}
+
+pub(crate) async fn locate(store: &Store, runs: &[PackRun], keys: &[Key]) -> Result<Vec<Option<Span>>> {
+    let mut out = vec![None; keys.len()];
+    for run in runs.iter().rev() {
+        if run.tail.end.saturating_sub(run.tail.start) < 4 || out.iter().all(Option::is_some) {
+            continue;
+        }
+        let Ok(raw) = store.get(&run.path, run.tail.clone()).await else { continue };
+        let body = if raw.len() >= 4 { &raw[..raw.len() - 4] } else { &raw[..] };
+        let Ok(idx) = serde_json::from_slice::<PackIndex>(body) else { continue };
+        for (i, k) in keys.iter().enumerate() {
+            if out[i].is_none()
+                && let Some(&(pid, off, len)) = idx.get(k)
+            {
+                out[i] = Some(Span { pack: FileId(pid), off, len });
+            }
+        }
+    }
+    for (i, k) in keys.iter().enumerate() {
+        if out[i].is_none()
+            && let Some(len) = store.head(&Path::from(blob_standalone_path(*k))).await?
+        {
+            out[i] = Some(Span { pack: FileId(0), off: 0, len });
+        }
+    }
+    Ok(out)
+}

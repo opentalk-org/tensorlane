@@ -1,4 +1,5 @@
 //! Stored-view driver setup, worker slots, rank env, and stored-row voiding.
+use crate::storage::{FragmentReader, provider, scan_after};
 use crate::{cell::ADDR, engine::*, env::*, host::Host, procs::Slots};
 use arrow_array::types::Int64Type;
 use arrow_array::{ArrayRef, BooleanArray, FixedSizeBinaryArray, RecordBatch, StringArray, cast::AsArray};
@@ -10,7 +11,6 @@ use df::{catalog::streaming::StreamingTable, error::DataFusionError as DfErr};
 use fg_logic::ir::{LeaseIr, Name, Node as IrNode, OpSpec};
 use fg_model::wire::{Env, Mark, Msg};
 use fg_model::{Error, Result, ids::*, record::File};
-use fg_store::tables::{FragmentReader, provider, scan_after};
 use futures::{StreamExt, TryStreamExt, future::BoxFuture};
 use lance::deps::datafusion as df;
 use std::{collections::*, fs::File as FsFile, path::*, sync::Arc};
@@ -55,7 +55,7 @@ pub(crate) async fn view(n: &Node, l: &Lease, ir: &LeaseIr, dir: &Path) -> Resul
         let Name::View(v) = name else { continue };
         let table = l.heads.iter().find(|h| h.0 == *v).map_or(l.table, |h| h.1);
         let output = l.lance.iter().find(|x| x.0 == table).map(|x| (table, x.1));
-        let sql = fg_store::sql::rewrite(sql, &fg_store::sql::Params::from_json(params)?)?;
+        let sql = fg_store::sqltext::rewrite(sql, &fg_store::sqltext::Params::from_json(params)?)?;
         let cfg = df::prelude::SessionConfig::new()
             .with_target_partitions(1)
             .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false)
@@ -82,7 +82,7 @@ pub(crate) async fn view(n: &Node, l: &Lease, ir: &LeaseIr, dir: &Path) -> Resul
             let recipes = st.recipes.iter().filter(|rc| rc.table_id == t).cloned().collect();
             let dec = st.declared.iter().filter(|d| d.0 == t).map(|d| (d.1.clone(), d.2.clone())).collect();
             let p = provider(&n.store, t, lance, files, recipes, &dec).await?;
-            let p = if tn.starts_with("fg.") { fg_store::system::full(&tn, p)? } else { p };
+            let p = if tn.starts_with("fg.") { crate::storage::system_full(&tn, p)? } else { p };
             ctx.register_table(r, p).map_err(df_err)?;
         }
         let row = |n: &Name| matches!(ir.graph.nodes.get(n), Some(IrNode::Rows { over: None, .. }));
@@ -102,12 +102,14 @@ impl SimpleViewDriver {
         for (t, _, emp, mem, spilled) in &mut self.live {
             let false = mem.is_empty() else { continue };
             let sc = merged_schema(emp, &[], mem)?;
-            (*emp = Some(sc.clone()), self.ids.3 += 1);
+            *emp = Some(sc.clone());
+            self.ids.3 += 1;
             let path = self.ids.8.join(format!("view_{}_{}_{}.ipc", self.ids.0.0, t.0, self.ids.3));
             let f = FsFile::create(&path).map_err(|e| Error::Failed(format!("view spill: {e}")))?;
             let mut w = StreamWriter::try_new(std::io::BufWriter::new(f), &sc)?;
             std::mem::take(mem).into_iter().try_for_each(|b| Ok::<_, Error>(w.write(&align(b, &sc)?)?))?;
-            (w.finish()?, spilled.push((path, sc, vec![])));
+            w.finish()?;
+            spilled.push((path, sc, vec![]));
         }
         (self.ids.7 = 0, Ok(())).1
     }
@@ -124,7 +126,8 @@ impl SimpleViewDriver {
             let sc = merged_schema(empty, &s, &m)?;
             let st: Arc<dyn PartitionStream> = Arc::new(SpillStream(sc.clone(), s, m));
             let tbl = Arc::new(StreamingTable::try_new(sc.clone(), vec![st]).map_err(df_err)?);
-            (*empty = Some(sc), drop(self.ids.5.deregister_table(r.clone())));
+            *empty = Some(sc);
+            drop(self.ids.5.deregister_table(r.clone()));
             self.ids.5.register_table(r.clone(), tbl).map_err(df_err)?;
         }
         let need_empty = is_final && self.stream.as_ref().is_none_or(|s| s.0.is_empty());
@@ -175,7 +178,8 @@ impl Driver for SimpleViewDriver {
                     sink.read(&[file]);
                     let Some(x) = self.live.iter_mut().find(|x| x.0 == ev.table) else { return Ok(()) };
                     let true = b.num_rows() > 0 else { return (x.2.get_or_insert(b.schema()), Ok(())).1 };
-                    (self.ids.7 += b.get_array_memory_size(), x.3.push(b));
+                    self.ids.7 += b.get_array_memory_size();
+                    x.3.push(b);
                     (self.ids.7 > (64 << 20)).then(|| self.spill()).transpose()?;
                     if self.stream.is_some() {
                         self.eval(sink, false).await?;

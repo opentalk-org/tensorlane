@@ -24,7 +24,8 @@ pub struct Client {
     reopen: Option<Arc<dyn Reopen>>,
     pub next: AtomicU64,
     sent_blobs: Mutex<VecDeque<String>>,
-    catalog: Option<fg_store::catalog::Catalog>,
+    catalog: Option<fg_coordinator::Catalog>,
+    store: Option<fg_store::objstore::Store>,
 }
 
 impl Client {
@@ -37,17 +38,26 @@ impl Client {
             next: AtomicU64::new(0),
             sent_blobs: Default::default(),
             catalog: None,
+            store: None,
         }
     }
     pub fn reopening(link: Link, reopen: Arc<dyn Reopen>) -> Client {
         Client { reopen: Some(reopen), ..Client::new(link) }
     }
-    pub(crate) fn with_catalog(mut self, catalog: fg_store::catalog::Catalog) -> Self {
+    pub(crate) fn with_local(
+        mut self,
+        catalog: fg_coordinator::Catalog,
+        store: fg_store::objstore::Store,
+    ) -> Self {
         self.catalog = Some(catalog);
+        self.store = Some(store);
         self
     }
-    pub(crate) fn catalog(&self) -> Option<&fg_store::catalog::Catalog> {
+    pub(crate) fn catalog(&self) -> Option<&fg_coordinator::Catalog> {
         self.catalog.as_ref()
+    }
+    pub(crate) fn store(&self) -> Option<&fg_store::objstore::Store> {
+        self.store.as_ref()
     }
     pub fn is_remote(&self) -> bool {
         self.catalog.is_none()
@@ -205,12 +215,14 @@ fn repeatable(rpc: &Rpc) -> bool {
         || matches!(rpc, Open { .. } | Define { .. } | Declare { .. } | Logs { .. } | Progress { .. })
 }
 
+const OWN_PACK: u64 = 4 << 20;
+
 async fn send_blobs(stream: &Stream, blobs: Blobs<'_>) -> Result<()> {
     let (mut small_h, mut small_b, mut large) = (vec![], vec![], vec![]);
     for (hash, path) in blobs {
         let err = |e| Error::Failed(format!("blob {path:?}: {e}"));
         let len = std::fs::metadata(path).map_err(err)?.len();
-        if len <= fg_store::blobs::OWN_PACK as u64 {
+        if len <= OWN_PACK {
             small_h.push(hash.as_str());
             small_b.push(std::fs::read(path).map_err(err)?);
         } else {

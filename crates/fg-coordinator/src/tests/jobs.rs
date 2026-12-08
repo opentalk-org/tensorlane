@@ -1,6 +1,6 @@
 use super::*;
+use crate::catalog::Catalog;
 use JobState::*;
-use fg_store::catalog::Catalog;
 
 fn end(ops: &[(u64, u64)]) -> Event {
     Event::End(ops.iter().map(|&(done, failed)| Count { done, failed, ..Count::default() }).collect())
@@ -56,7 +56,7 @@ async fn each_gen_gets_fresh_system_blocks() {
     let (a, b) = (c.0.system_blocks().await.unwrap(), c.0.system_blocks().await.unwrap());
     let names: Vec<&str> = a.iter().map(|s| s.0.as_str()).collect();
     assert_eq!(names, ["fg.errors", "fg.calls", "fg.logs"]);
-    assert_eq!(a[0].1, fg_store::system::system_table(&c.0.catalog, "fg.errors").await.unwrap());
+    assert_eq!(a[0].1, crate::tables::system_table(&c.0.catalog, "fg.errors").await.unwrap());
     assert!(
         a.iter().zip(&b).all(|(a, b)| a.1 == b.1 && a.2 < b.2),
         "a block per gen: positions never repeat"

@@ -19,6 +19,7 @@ fg-embed.workspace = true
 fg-logic.workspace = true
 fg-lane.workspace = true
 arrow-json.workspace = true
+async-trait.workspace = true
 base64.workspace = true
 clap.workspace = true
 futures.workspace = true

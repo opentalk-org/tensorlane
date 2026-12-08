@@ -60,9 +60,9 @@ async fn a_call_answers_blob_gets_from_the_store_and_keeps_blob_puts() {
     let s = fg_testkit::TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
     let bytes = b"0123456789".to_vec();
-    let hash = fg_store::blobs::hash(&bytes);
-    let mut pack = fg_store::blobs::PackWriter::new(fg_model::ids::FileId(1));
-    pack.push(fg_store::blobs::key(&hash).unwrap(), bytes.into());
+    let hash = fg_store::store::blob_hash(&bytes);
+    let mut pack = crate::storage::PackWriter::new(fg_model::ids::FileId(1));
+    pack.push(crate::storage::blob_key(&hash).unwrap(), bytes.into());
     pack.finish(&store).await.unwrap();
     let at = fg_model::formats::blob_at(fg_model::formats::Span {
         pack: fg_model::ids::FileId(1),
@@ -89,7 +89,7 @@ async fn a_call_answers_blob_gets_from_the_store_and_keeps_blob_puts() {
     assert!(matches!(w.recv().await.unwrap(), Some(Msg::Mark(Mark::End))));
     assert!(ended.await.unwrap().unwrap(), "the call's own end follows");
     assert_eq!(
-        puts.lock().unwrap().get(&fg_store::blobs::hash(b"abc")).and_then(|b| b.as_mem()),
+        puts.lock().unwrap().get(&fg_store::store::blob_hash(b"abc")).and_then(|b| b.as_mem()),
         Some(&b"abc"[..])
     );
 }

@@ -1,6 +1,9 @@
 //! Round validation before any PUT: `_id` merge-join, type compatibility, widen/recast planning.
 
+use crate::catalog::Catalog;
 use crate::intake::{Pending, StreamId, Taken};
+use crate::scan;
+use crate::tables::{self as tables, Run};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt32Type, UInt64Type};
 use arrow_schema::{DataType, Field, Schema};
@@ -10,8 +13,7 @@ use fg_model::ids::{FileId, JobId, Key, Pos, RowAddr, TableId};
 use fg_model::record::{File, Query, Version};
 use fg_model::wire::{Ids as IdsMsg, Part};
 use fg_model::{Error, Result};
-use fg_store::keymap::{self, Run};
-use fg_store::{catalog::Catalog, objstore::Store, tables};
+use fg_store::objstore::Store;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -121,10 +123,10 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Lo
             tail: f.tail_start..f.tail_end,
         };
         let runs: Vec<Run> = newer.iter().map(run).collect();
-        let mut found = keymap::lookup::<Row>(store, &runs, &keys).await?;
+        let mut found = tables::keymap_lookup::<Row>(store, &runs, &keys).await?;
         let version: BTreeMap<FileId, u64> = newer.iter().map(|f| (f.id, f.version)).collect();
         let files = found.iter().flatten().map(|r| r.file).collect();
-        let del = tables::deleted(store, catalog, t, &files).await?;
+        let del = scan::deleted(store, catalog, t, &files).await?;
         found.iter_mut().for_each(|r| *r = r.take().filter(|r| !del(RowAddr::new(r.file, r.row))));
         let hit: Vec<_> = keys.into_iter().zip(found).filter_map(|(k, r)| Some((k, r?))).collect();
         let versions: BTreeSet<u64> = hit.iter().filter_map(|(_, r)| version.get(&r.file).copied()).collect();

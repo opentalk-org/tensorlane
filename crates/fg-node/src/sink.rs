@@ -1,16 +1,14 @@
 //! The engine's `Sink` (core-model §5): publishes parts and routes rows downstream.
 
 use crate::publish::{Flushed, Publisher};
+use crate::storage::{self, FileKind, FileRef};
 use crate::{engine::Event, feed::Queue};
 use arrow_array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, UInt32Array, UInt64Array, cast::AsArray};
 use arrow_schema::DataType;
 use fg_model::ids::{FileId, Key, Pos, RowAddr, TableId, ids_schema};
 use fg_model::wire::{CellFile, ChainRecord, LinkRecord, Msg, ParentRecord, Round, ValueRecord};
 use fg_model::{Error, Result};
-use fg_store::{
-    objstore::Store,
-    tables::{FileKind, FileRef},
-};
+use fg_store::objstore::Store;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
@@ -153,9 +151,9 @@ impl Sink {
                     self.publisher.flush().await?;
                     flushed = true;
                 }
-                let path = fg_store::tables::file_path(&self.store, table, &format!("f{}", f.0));
-                if let Some(size) = self.store.head(&path).await? {
-                    let batch = fg_store::tables::fragment_file(&self.store, table, f, size).await?;
+                let path = storage::group_obj_path(table, f);
+                if self.store.head(&path).await?.is_some() {
+                    let batch = storage::fragment_file(&self.store, table, f).await?;
                     let all = crate::zset::positions(&batch)?;
                     positions.extend(offs.into_iter().filter_map(|o| all.get(o as usize).cloned()));
                 }
@@ -164,7 +162,7 @@ impl Sink {
         if !from_lance.is_empty()
             && let Some((lance, _)) = own
         {
-            let batch = fg_store::tables::take(&self.store, table, lance, &from_lance, &["_pos"]).await?;
+            let batch = storage::take(&self.store, table, lance, &from_lance, &["_pos"]).await?;
             if batch.num_rows() > 0 {
                 positions.extend(crate::zset::positions(&batch)?);
             }
@@ -209,7 +207,7 @@ impl Sink {
                 bytes = crate::records::ipc(&p)?;
             }
         }
-        let hash = fg_store::blobs::hash(&bytes);
+        let hash = fg_store::store::blob_hash(&bytes);
         Ok((hash.clone(), self.publisher.pack(&self.store, &hash, bytes).await?))
     }
 
@@ -243,24 +241,24 @@ impl Sink {
     }
 
     pub(crate) fn error(&mut self, batch: RecordBatch) {
-        self.record(fg_store::system::ERRORS, batch)
+        self.record(storage::ERRORS, batch)
     }
 
     pub(crate) fn call(&mut self, batch: RecordBatch) {
-        self.record(fg_store::system::CALLS, batch)
+        self.record(storage::CALLS, batch)
     }
 
     fn lines(&mut self) -> Result<bool> {
         let lines = self.logs.as_ref().map(|l| l.take());
         let batch = lines.map(|(lines, dropped)| crate::records::logs(lines, dropped)).transpose()?.flatten();
-        Ok(batch.map(|b| self.record(fg_store::system::LOGS, b)).is_some())
+        Ok(batch.map(|b| self.record(storage::LOGS, b)).is_some())
     }
 
     fn record(&mut self, dataset: &str, batch: RecordBatch) {
         let ours = |p: &Publisher| p.errors_to.is_some_and(|e| e.0 == dataset);
         if let Some(p) = self.publisher.siblings.iter_mut().find(|p| ours(p)) {
             p.fail(batch);
-        } else if ours(&self.publisher) || dataset == fg_store::system::ERRORS {
+        } else if ours(&self.publisher) || dataset == storage::ERRORS {
             self.publisher.fail(batch);
         }
     }

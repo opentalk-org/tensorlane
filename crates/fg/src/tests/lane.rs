@@ -1,5 +1,8 @@
 use super::*;
 use crate::root;
+use fg_embed::engine::Engine;
+use fg_lane::tvar::{TableSeed, TvarBindings};
+use fg_store::sql::query_ve_sql;
 
 fn parse(args: &[&str]) -> std::result::Result<ArgMatches, clap::Error> {
     root().try_get_matches_from([&["fg"], args].concat())
@@ -468,7 +471,7 @@ fn store_gc_defaults_to_ve_gc_unless_cluster_or_cache() {
 async fn live_scoped_sql_uses_ve_engine_with_fast_count_and_fallback() {
     use arrow_array::Array;
     let tmp = tempfile::tempdir().unwrap();
-    let store_dir = tmp.path().join("ve_store");
+    let store_dir = tmp.path().join("store");
     std::fs::write(tmp.path().join("vars.tvar"), "clips = from_store(\"cases\")\n").unwrap();
     std::fs::write(tmp.path().join("pipe.tlane"), "let clips $= { _id: str, text: str, score: float }\n")
         .unwrap();
@@ -476,7 +479,7 @@ async fn live_scoped_sql_uses_ve_engine_with_fast_count_and_fallback() {
     std::fs::write(&trun, "import ./pipe.tlane\nvars ./vars.tvar\n").unwrap();
 
     let (_, low) = lane::lower_file_with_vars(&trun, false, &[]).unwrap();
-    let ve = VeEngine::open(store_dir.to_str().unwrap()).await.unwrap();
+    let ve = Engine::open(store_dir.to_str().unwrap()).await.unwrap();
     assert!(try_ve_tables(&ve, &low).await.is_none(), "empty VE store must fall back");
 
     let batch = lane::json_to_batch(

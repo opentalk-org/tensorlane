@@ -146,12 +146,10 @@ pub(crate) fn warm(root: &str, dirs: Vec<String>) -> Warm {
 /// root claimed meanwhile (`lease::claim`, which `Rpc::Open` then finds held, or else claims and
 /// reports itself).
 pub(crate) async fn restored(root: &str, name: &str) -> Result<Config> {
-    let mut config = Config::at(root).await?;
-    let (newest, claimed) = futures::join!(
-        fg_store::snapshot::newest(&config.store),
-        fg_store::lease::claim(&config.store, name)
-    );
+    let config = Config::at(root).await?;
+    let claimed = fg_store::lease::claim(&config.store, name).await;
     drop(claimed);
-    config.catalog = fg_store::snapshot::recover(config.catalog, &config.store, newest?).await?;
+    let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as i64;
+    config.catalog.ve().takeover_and_replay(&config.store, name, now).await?;
     Ok(config)
 }

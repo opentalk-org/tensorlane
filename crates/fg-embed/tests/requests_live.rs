@@ -7,13 +7,14 @@
 
 use arrow_array::{ArrayRef, Int64Array, LargeBinaryArray, RecordBatch, StringArray};
 use arrow_array::{cast::AsArray, types::Int64Type};
+use fg_coordinator::Catalog;
 use fg_embed::{Config, Embed};
 use fg_link::Link;
 use fg_logic::ir::{BatchSpec, GraphSpec, Name, Node, OpSpec};
 use fg_model::ids::Key;
 use fg_model::rpc::{RunOptions, Submit};
 use fg_model::wire::{ActorCall, CallStats, Checkpoint, Mark, Msg, Reply, Return, Rpc};
-use fg_store::{catalog::Catalog, objstore::Store};
+use fg_store::objstore::Store;
 use fg_testkit::{Counts, TempStore, eventually, transactions};
 use std::{sync::Arc, time::Duration};
 

@@ -5,6 +5,9 @@ async fn a_store_root_holds_one_project() {
     let s = fg_testkit::TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
     claim(&store, "a").await.unwrap();
+    let marker = store.inner.get(&Path::from("_fieldgraph.json")).await.unwrap().bytes().await.unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&marker).unwrap();
+    assert_eq!(doc["layout"], 5);
     drop(s.faults.take_requests());
     claim(&store, "a").await.unwrap();
     assert!(s.faults.take_requests().is_empty(), "a root claimed here is not read again");

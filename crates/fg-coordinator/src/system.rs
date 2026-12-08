@@ -1,6 +1,9 @@
 //! System-op scheduling (compaction & `drop cache:<op>`).
 
+use crate::catalog_put::{CatalogEdit, PROJECT};
+use crate::gc::{compact, index};
 use crate::intake::{Pending, StreamId};
+use crate::tables::FileRef;
 use crate::{Run, Shared, blocks::IdGrant, facts, jobs::Target, jobs::now};
 use arrow_array::RecordBatch;
 use fg_logic::ir::Name;
@@ -10,8 +13,6 @@ use fg_model::lease::{Lease, SystemOp, Work};
 use fg_model::record::{Coverage, File, Job, JobState, Query, Recipe, Version, VersionKind};
 use fg_model::rpc::{Rpc, RunOptions};
 use fg_model::{Error, Result};
-use fg_store::tables::FileRef;
-use fg_store::{compact, index};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -127,7 +128,7 @@ impl Shared {
             Run::new(record.clone(), 1, Default::default(), Default::default(), Default::default(), None);
         self.runs.lock().unwrap().insert(job, run);
         self.intake.lock().unwrap().lease(g, job, ids);
-        let this = (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record));
+        let this = (PROJECT, CatalogEdit::Job(record));
         crate::blocks::defer(self, vec![this]).await?;
         self.grant_group(vec![lease]).await;
         Ok(())

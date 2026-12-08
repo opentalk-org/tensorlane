@@ -1,7 +1,7 @@
 //! Stored chains, actor sessions, and blob pack storage/serving.
 
-use crate::Shared;
 use crate::rows::{blob_rows, pack_row};
+use crate::{Shared, blobs, catalog_put::CatalogEdit, catalog_put::PROJECT, tables::pos_key};
 use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, cast::AsArray};
 use fg_deps_dylib::fg_deps::bytes::Bytes;
 use fg_link::Stream;
@@ -15,12 +15,7 @@ use fg_model::record::{Query, Time};
 use fg_model::rpc::{ActorRoute, JobMeta, Submit};
 use fg_model::wire::{self, BlobGet, BlobInfo, Mark, Msg};
 use fg_model::{Error, Result};
-use fg_store::blobs::PackWriter;
-use fg_store::reconcile::{CatalogEdit, PROJECT};
-use fg_store::records::pos_key;
-use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 const BLOBS: usize = 1024;
 const CARRIED: usize = 8;
@@ -108,16 +103,15 @@ impl Shared {
 
     async fn upload_packs(&self, blobs: Vec<(&str, &[u8])>) -> Result<()> {
         let mut id = FileId(self.blocks.files(1).await?.start);
-        let (mut pack, mut spans, mut edits, mut done) = (PackWriter::new(id), vec![], vec![], vec![]);
+        let (mut pack, mut spans, mut edits, mut done) = (blobs::PackWriter::new(id), vec![], vec![], vec![]);
         for (hash, data) in blobs {
-            let (k, bytes, len) =
-                (fg_store::blobs::key(hash)?, Bytes::copy_from_slice(data), data.len() as u64);
+            let (k, bytes, len) = (blobs::key(hash)?, Bytes::copy_from_slice(data), data.len() as u64);
             let off = pack.len() as u64;
             if let Some(bytes) = pack.push(k, bytes) {
                 edits.push((PROJECT, CatalogEdit::Pack(pack_row(None, &pack.finish(&self.store).await?))));
                 done.extend(std::mem::take(&mut spans));
                 id = FileId(self.blocks.files(1).await?.start);
-                pack = PackWriter::new(id);
+                pack = blobs::PackWriter::new(id);
                 pack.push(k, bytes);
                 spans.push((hash, Span { pack: id, off: 0, len }));
             } else {
@@ -211,15 +205,13 @@ impl Shared {
         let packs = self.catalog.rows::<fg_model::fleet::Pack>(q).await?;
         let runs: Vec<_> = packs
             .iter()
-            .map(|p| {
-                fg_store::blobs::run(&PackFile { id: p.id, size: p.size, tail: p.tail_start..p.tail_end })
-            })
+            .map(|p| blobs::run(&PackFile { id: p.id, size: p.size, tail: p.tail_start..p.tail_end }))
             .collect();
         if runs.is_empty() {
             return Ok(known);
         }
-        let keys = missing.iter().map(|h| fg_store::blobs::key(h)).collect::<Result<Vec<_>>>()?;
-        let mut found = fg_store::blobs::locate(&self.store, &runs, &keys).await?.into_iter().zip(missing);
+        let keys = missing.iter().map(|h| blobs::key(h)).collect::<Result<Vec<_>>>()?;
+        let mut found = blobs::locate(&self.store, &runs, &keys).await?.into_iter().zip(missing);
         let fill = |k: Option<[u8; 16]>| {
             k.or_else(|| {
                 let (span, hash) = found.next()?;
@@ -379,7 +371,7 @@ pub(crate) async fn serve_blobs(s: &Shared, stream: &Stream) {
         let (mut from, end) = (get.range.start.min(span.len), get.range.end.min(span.len));
         while from < end {
             let to = (from + (1 << 20)).min(end);
-            stream.send(Msg::Batch(piece(&fg_store::blobs::read(&s.store, span, from..to).await?)?)).await?;
+            stream.send(Msg::Batch(piece(&blobs::read(&s.store, span, from..to).await?)?)).await?;
             from = to;
         }
         stream.send(Msg::Mark(Mark::End)).await

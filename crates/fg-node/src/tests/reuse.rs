@@ -220,7 +220,7 @@ async fn covered_cursor_skips_prefix_and_opens_only_appended_fragment() {
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
     use fg_model::record::File;
     use fg_model::wire::{Mark, Msg};
-    use fg_store::catalog::Catalog;
+    use fg_store::commit::StoreCatalog;
     use std::sync::Arc;
     use tokio::sync::mpsc;
 
@@ -229,8 +229,8 @@ async fn covered_cursor_skips_prefix_and_opens_only_appended_fragment() {
     let mine = fg_logic::keys::recipe_key(&s.op.op_key, &[], &binding);
     let tmp = fg_testkit::TempStore::default();
     let store = Store::new(Arc::new(tmp.faults.clone()), &tmp.url).unwrap();
-    let catalog = Catalog::open(tmp.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
-    let t_in = catalog.create_table("src").await.unwrap();
+    let catalog = StoreCatalog::open(tmp.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    let t_in = TableId(1);
     let make_spec = || {
         let mut s = spec();
         s.over = t_in;
@@ -244,10 +244,8 @@ async fn covered_cursor_skips_prefix_and_opens_only_appended_fragment() {
     let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![201])]));
     let x: ArrayRef = Arc::new(Int64Array::from(vec![201]));
     let batch = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos), ("x", x)]).unwrap();
-    let f201 = fg_store::tables::write_fragment(&store, t_in, FileId(201), &batch).await.unwrap();
-    let change = fg_store::tables::Change { table: t_in, files: vec![f201], deletes: vec![], job: None };
-    fg_store::tables::commit(&store, &catalog, &[change]).await.unwrap();
-    let v = catalog.head(t_in).await.unwrap().unwrap();
+    let (f201, v) =
+        crate::storage::commit_fragment(&store, &catalog, t_in, FileId(201), &batch).await.unwrap();
 
     let n = 200u64;
     let fake_file = |id: u64| File {
@@ -279,7 +277,7 @@ async fn covered_cursor_skips_prefix_and_opens_only_appended_fragment() {
     let mut l = Lease::new(JobId(1), GenId(1), TableId(2), Work::Graph(vec![]), 0..1);
     l.lance = vec![(t_in, v)];
     l.heads = vec![("src".into(), t_in, Some(v))];
-    l.state.files = (1..=n).map(fake_file).chain(catalog.files(t_in, v).await.unwrap()).collect();
+    l.state.files = (1..=n).map(fake_file).chain(std::iter::once(f201)).collect();
     l.state.coverage = (1..=n).map(cover).collect();
 
     let reuse = Reuse::of(&l, &s).diffed(&store, &l, &s).await.unwrap();
@@ -340,15 +338,15 @@ async fn run_cutoff_case(
     use arrow_array::{ArrayRef, FixedSizeBinaryArray, Int64Array, RecordBatch, StringArray};
     use fg_link::{Carrier, Faults, pair};
     use fg_model::wire::{Mark, Msg, Yield};
-    use fg_store::catalog::Catalog;
+    use fg_store::commit::StoreCatalog;
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::mpsc;
 
     let tmp = fg_testkit::TempStore::default();
     let store = Store::new(Arc::new(tmp.faults.clone()), &tmp.url).unwrap();
-    let catalog = Catalog::open(tmp.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
-    let out_table = catalog.create_table("children").await.unwrap();
+    let catalog = StoreCatalog::open(tmp.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    let out_table = TableId(2);
 
     // Commit prior children from old op_key = Key([1; 16]):
     // parent 0 (pos [0]) -> [10, 20], parent 1 (pos [1]) -> [30].
@@ -370,10 +368,8 @@ async fn run_cutoff_case(
         ("v", Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrayRef),
     ])
     .unwrap();
-    let f = fg_store::tables::write_fragment(&store, out_table, FileId(16), &prior_rows).await.unwrap();
-    let change = fg_store::tables::Change { table: out_table, files: vec![f], deletes: vec![], job: None };
-    fg_store::tables::commit(&store, &catalog, &[change]).await.unwrap();
-    let out_v = catalog.head(out_table).await.unwrap().unwrap();
+    let (_, out_v) =
+        crate::storage::commit_fragment(&store, &catalog, out_table, FileId(16), &prior_rows).await.unwrap();
 
     // Worker for new op_key = Key([2; 16]): yields `emit_p0` for x=0 and `emit_p1` for x=1.
     let (node, worker) = pair(Carrier::Mem(Faults::default())).await.unwrap();

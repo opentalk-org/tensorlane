@@ -1,385 +1,367 @@
-//! Commit round: builds Lance manifests (inline deletions, O-D1 skips cell-only manifests) and catalog advances.
+//! Durable global-seq `_commits/<seq:012>.cbor` log + O(Supergroups) Value-Edge catalog.
 
-use crate::Ctx;
-use crate::catalog::{Advance, Catalog, RoundRecord, on};
-use crate::objstore::Store;
-use crate::reconcile::CatalogEdit;
-use crate::stage::{Base, Bases, Built, Tags, build_manifest, stage};
-use crate::tables::{FileKind, FileRef, VERSION, deletions};
-use crate::{cellrun_io, keep};
-use fg_model::ids::{FileId, JobId, RowAddr, TableId};
-use fg_model::record::{File, Head, Recipe, VersionKind};
-use fg_model::{Error, Result};
-use futures::future::try_join_all;
-use lance::dataset::transaction::{Operation, RewriteGroup, Transaction};
-use lance::datatypes::Schema;
-use lance::table::format::{DataFile, Fragment, Manifest};
-use lance_core::utils::deletion::DeletionVector;
-use lance_table::io::deletion::write_deletion_file;
-use object_store::path::Path;
-use std::collections::{BTreeMap, HashSet};
-use std::num::NonZero;
+use crate::compact::extract_snapshot_refs;
+pub use crate::compact::{decode_commit, put_commit};
+#[cfg(test)]
+pub(crate) use crate::lance_write::encode_commit;
+use crate::objstore::{Store, store_error};
+use crate::{Ctx, store as vs};
+use fg_logic::value_edge::resolve_pack_redirect;
+use fg_model::{Error, Result, edge::*, ids::Key};
+use futures::TryStreamExt;
+use object_store::{ObjectStore, ObjectStoreExt, path::Path};
+use sqlx::{Row, query, raw_sql, sqlite::*};
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
 use std::sync::Arc;
-
-const INLINE_DELETIONS: usize = 64 << 10;
-
-#[derive(Clone, Debug)]
-pub struct Change {
-    pub table: TableId,
-    pub files: Vec<FileRef>,
-    pub deletes: Vec<RowAddr>,
-    pub job: Option<JobId>,
+use std::sync::atomic::{AtomicU64, Ordering};
+const SCHEMA_SQL: &str = include_str!("schema.sql");
+pub(crate) type RunSnap = (Option<Vec<u8>>, Option<String>, bool);
+fn merge_offsets(base: &mut Vec<u32>, add: &[u32]) {
+    base.extend_from_slice(add);
+    base.sort_unstable();
+    base.dedup();
 }
-
-pub async fn commit(store: &Store, catalog: &Catalog, round: &[Change]) -> Result<()> {
-    commit_with(store, catalog, round, RoundRecord::default()).await
+fn parse_del_ref(s: &str) -> Result<(Key, u32)> {
+    let Some((h, c)) = s.split_once('#') else { return Ok((s.parse()?, 0)) };
+    Ok((h.parse()?, c.parse().map_err(|_| Error::Corrupt("bad del count".into()))?))
 }
-
-pub async fn commit_with(
-    store: &Store,
-    catalog: &Catalog,
-    round: &[Change],
-    record: RoundRecord,
-) -> Result<()> {
-    let mut staged = stage(store, catalog, round, record, &Bases::new()).await?;
-    staged.land(store).await?;
-    staged.record(store, catalog).await
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceGroup {
+    pub seq: u64,
+    pub group: Key,
+    pub del_seq: u64,
+    pub del_bitmap: DelBitmap,
 }
-
-pub(crate) async fn retired_packs(catalog: &Catalog, record: &RoundRecord) -> Result<()> {
-    if record.packs.is_empty() {
-        return Ok(());
+#[derive(Clone)]
+pub struct StoreCatalog {
+    pub(crate) pool: SqlitePool,
+    pub(crate) commit_lock: Arc<tokio::sync::Mutex<()>>,
+    next_seq: Arc<AtomicU64>,
+}
+impl StoreCatalog {
+    async fn init(pool: SqlitePool) -> Result<Self> {
+        raw_sql(SCHEMA_SQL).execute(&pool).await.ctx("init schema")?;
+        Ok(Self {
+            pool,
+            commit_lock: Arc::new(tokio::sync::Mutex::new(())),
+            next_seq: Arc::new(AtomicU64::new(0)),
+        })
     }
-    let keys: Vec<String> = record.packs.iter().map(|p| format!("'{}{}'", crate::gc::MARK, p.id.0)).collect();
-    let sql = format!("SELECT key FROM meta WHERE key IN ({})", keys.join(","));
-    let marked: Vec<String> =
-        on!(catalog, p => sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_all(p).await)
-            .ctx(&catalog.name)?;
-    match marked.first() {
-        Some(k) => Err(Error::Transient(format!("{k}: retired by GC; upload its blobs again"))),
-        None => Ok(()),
+    pub async fn open(path: &str) -> Result<Self> {
+        let o = SqliteConnectOptions::from_str(&format!("sqlite://{path}")).ctx("ve url")?;
+        let o = o
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(std::time::Duration::from_secs(10));
+        Self::init(SqlitePoolOptions::new().max_connections(1).connect_with(o).await.ctx("open ve")?).await
     }
-}
-
-async fn void_new(store: &Store, c: &Change, read: u64, new: &mut Vec<Fragment>) -> Result<Vec<RowAddr>> {
-    let (mut own, mut rest): (BTreeMap<u64, Vec<u32>>, Vec<RowAddr>) = (BTreeMap::new(), vec![]);
-    for a in &c.deletes {
-        match new.iter().any(|f| f.id == a.file().0) {
-            true => own.entry(a.file().0).or_default().push(a.offset()),
-            false => rest.push(*a),
-        }
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
     }
-    let base = Path::from(store.table_path(c.table));
-    for f in new.iter_mut() {
-        let Some(offsets) = own.remove(&f.id) else { continue };
-        let dv: DeletionVector = offsets.into_iter().collect();
-        f.deletion_file = write_deletion_file(&base, f.id, read, &dv, store.lance(), INLINE_DELETIONS)
-            .await
-            .ctx("deletions")?;
+    pub async fn open_memory() -> Result<Self> {
+        let p = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.ctx("ve")?;
+        Self::init(p).await
     }
-    new.retain(|f| f.deletion_file.as_ref().and_then(|d| d.num_deleted_rows) != f.physical_rows);
-    Ok(rest)
-}
-
-async fn operation(
-    store: &Store,
-    c: &Change,
-    old: &Manifest,
-    new: Vec<Fragment>,
-    replaced: &[FileId],
-    deletes: &[RowAddr],
-) -> Result<Operation> {
-    let old_fragments: Vec<Fragment> =
-        old.fragments.iter().filter(|f| replaced.contains(&FileId(f.id))).cloned().collect();
-    if !old_fragments.is_empty() {
-        if !deletes.is_empty() {
-            return Err(Error::Invalid("a round that replaces fragments deletes no rows".into()));
-        }
-        let groups = vec![RewriteGroup { old_fragments, new_fragments: new }];
-        return Ok(Operation::Rewrite { groups, rewritten_indices: vec![], frag_reuse_index: None });
+    pub(crate) async fn all(&self, sql: &'static str) -> Result<Vec<SqliteRow>> {
+        query(sql).fetch_all(&self.pool).await.ctx("query")
     }
-    let mut by: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
-    deletes.iter().for_each(|a| by.entry(a.file().0).or_default().push(a.offset()));
-    let base = Path::from(store.table_path(c.table));
-    let vectors = by.into_iter().map(|(id, offsets)| {
-        let base = base.clone();
-        async move {
-            let mut meta = old
-                .fragments
-                .iter()
-                .find(|f| f.id == id)
-                .ok_or_else(|| Error::NotFound(format!("fragment {id}")))?
-                .clone();
-            let had = deletions(store, c.table, &meta).await?;
-            let dv: DeletionVector = had.iter().flat_map(|dv| dv.to_sorted_iter()).chain(offsets).collect();
-            if Some(dv.len()) == meta.physical_rows {
-                return Ok::<_, Error>(Err(id));
-            }
-            meta.deletion_file =
-                write_deletion_file(&base, id, old.version, &dv, store.lance(), INLINE_DELETIONS)
-                    .await
-                    .ctx("deletions")?;
-            Ok(Ok(meta))
-        }
-    });
-    let (updated, removed): (Vec<_>, Vec<_>) =
-        try_join_all(vectors).await?.into_iter().partition(|v| v.is_ok());
-    let (updated, removed): (Vec<Fragment>, Vec<u64>) =
-        (updated.into_iter().flatten().collect(), removed.into_iter().filter_map(|r| r.err()).collect());
-    Ok(match updated.is_empty() && removed.is_empty() {
-        true => Operation::Append { fragments: new },
-        false => Operation::Update {
-            removed_fragment_ids: removed,
-            updated_fragments: updated,
-            new_fragments: new,
-            fields_modified: vec![],
-            compacted_sstables: vec![],
-            mem_wal_dir_id: None,
-            fields_for_preserving_frag_bitmap: vec![],
-            update_mode: None,
-            inserted_rows_filter: None,
-            updated_fragment_offsets: None,
-        },
-    })
-}
-
-pub(crate) async fn step(
-    store: &Store,
-    catalog: &Catalog,
-    c: &Change,
-    replaced: Vec<FileId>,
-    (tags, mut edits): (Tags, Vec<(TableId, CatalogEdit)>),
-    on: Option<&Base>,
-) -> Result<Step> {
-    let head =
-        async { if let Some(b) = on { Ok(Some(b.head.clone())) } else { catalog.head_row(c.table).await } };
-    let (head, recipes) = futures::try_join!(head, catalog.recipes(c.table))?;
-    let old_at = async |v: u64| {
-        if let Some(b) = on { Ok(b.manifest.clone()) } else { store.manifest(c.table, v).await }
-    };
-    let fragments: Vec<&FileRef> = c.files.iter().filter(|f| f.kind == FileKind::Fragment).collect();
-    let cells_only = fragments.is_empty() && c.deletes.is_empty();
-    let mut widening = None;
-    let mut ext_files: Vec<fg_model::record::File> = vec![];
-    let (old, manifest) = match head {
-        Some(Head { version, lance, .. }) if cells_only && edits.is_empty() => {
-            let cur_files = catalog.files(c.table, version).await?;
-            if cur_files.iter().any(crate::ext_parquet::is_external) {
-                ext_files = cur_files;
-                (None, None)
-            } else {
-                (Some(old_at(if lance == 0 { version } else { lance }).await?), None)
-            }
-        }
-        Some(Head { version, lance, .. }) if cells_only => {
-            let cur_files = catalog.files(c.table, version).await?;
-            if cur_files.iter().any(crate::ext_parquet::is_external) {
-                ext_files = cur_files;
-                (None, None)
-            } else {
-                let old = old_at(if lance == 0 { version } else { lance }).await?;
-                let op = Operation::Project { schema: old.schema.clone(), preserves_nullability: true };
-                (
-                    Some(old.clone()),
-                    Some(build_manifest(Transaction::new(old.version, op, None), Some(&old), tags, &edits)?),
-                )
-            }
-        }
-        Some(Head { version, lance, .. }) => {
-            let old = old_at(if lance == 0 { version } else { lance }).await?;
-            let (old, wider) = widened(old, &fragments, &replaced)?;
-            widening = wider;
-            let mut new = fragments.iter().map(|f| data_file(&old.schema, f)).collect::<Result<Vec<_>>>()?;
-            let rest = void_new(store, c, old.version, &mut new).await?;
-            let op = match cells_only {
-                true => Operation::Project { schema: old.schema.clone(), preserves_nullability: true },
-                false => operation(store, c, &old, new, &replaced, &rest).await?,
+    pub(crate) async fn all_k(&self, sql: &'static str, k: &str) -> Result<Vec<SqliteRow>> {
+        query(sql).bind(k).fetch_all(&self.pool).await.ctx("query")
+    }
+    pub(crate) async fn one(&self, sql: &'static str, k: &str) -> Result<Option<SqliteRow>> {
+        query(sql).bind(k).fetch_optional(&self.pool).await.ctx("query")
+    }
+    async fn meta_u64(&self, key: &str) -> Result<u64> {
+        let r = self.one("SELECT val FROM ve_meta WHERE key=?1", key).await?;
+        Ok(r.map_or(0, |r| r.get::<i64, _>(0) as u64))
+    }
+    pub async fn last_commit_seq(&self) -> Result<u64> {
+        self.meta_u64("last_commit_seq").await
+    }
+    pub async fn epoch(&self) -> Result<u64> {
+        self.meta_u64("epoch").await
+    }
+    /// Validates CAS & tombstones, auto-spills deletions, and reserves the next monotonic commit seq.
+    pub async fn stage_commit(
+        &self,
+        store: &Store,
+        mut ops: Vec<CommitOp>,
+        now_ms: i64,
+    ) -> Result<(CommitRecord, BTreeMap<Key, u32>)> {
+        let _guard = self.commit_lock.lock().await;
+        self.validate_pre_commit(&ops).await?;
+        let spilled = self.maybe_spill_deletions(store, &mut ops).await?;
+        let seq = self.next_seq.load(Ordering::Relaxed).max(self.last_commit_seq().await?) + 1;
+        self.next_seq.store(seq, Ordering::Relaxed);
+        Ok((CommitRecord { seq, epoch: self.epoch().await?, timestamp_ms: now_ms, ops }, spilled))
+    }
+    /// Applies a previously staged and landed commit record into SQLite.
+    pub async fn apply_staged(
+        &self,
+        store: &Store,
+        record: &CommitRecord,
+        spilled: &BTreeMap<Key, u32>,
+    ) -> Result<()> {
+        let _guard = self.commit_lock.lock().await;
+        self.apply_record(store, record, spilled).await
+    }
+    /// Validates CAS & tombstones, auto-spills deletions, writes `_commits/<seq>.cbor`, applies in SQLite.
+    pub async fn commit(&self, store: &Store, ops: Vec<CommitOp>, now_ms: i64) -> Result<CommitRecord> {
+        let (record, spilled) = self.stage_commit(store, ops, now_ms).await?;
+        put_commit(store, &record).await?;
+        self.apply_staged(store, &record, &spilled).await?;
+        Ok(record)
+    }
+    async fn maybe_spill_deletions(&self, st: &Store, ops: &mut [CommitOp]) -> Result<BTreeMap<Key, u32>> {
+        use CommitOp::DeleteRows;
+        let q = "SELECT del_bitmap, del_ref FROM ve_sources WHERE source_id=?1 AND seq=?2";
+        let mut counts = BTreeMap::new();
+        for op in ops.iter_mut() {
+            let DeleteRows { source_id: s, seq, added_offsets: a, spilled_hash: sp @ None, .. } = op else {
+                continue;
             };
-            (
-                Some(old.clone()),
-                Some(build_manifest(Transaction::new(old.version, op, None), Some(&old), tags, &edits)?),
-            )
-        }
-        None => {
-            let made = edits
-                .iter()
-                .position(|e| e.0 == c.table && matches!(e.1, CatalogEdit::Table(_)))
-                .map(|i| edits.remove(i).1);
-            let created = creation(catalog, c.table, made, &recipes).await?;
-            edits.splice(0..0, created.into_iter().map(|e| (c.table, e)));
-            let first =
-                fragments.first().ok_or_else(|| Error::Invalid("a new table needs a fragment".into()))?;
-            let mut schema = Schema::try_from(first.schema.as_ref()).ctx("schema")?;
-            for f in &fragments[1..] {
-                schema = schema.merge(&extra(&schema, f)).ctx("schema")?;
-                for col in f.schema.fields() {
-                    schema = crate::schema::retyped(schema, col, &[])?;
-                }
+            let r = query(q).bind(&*s).bind(*seq as i64).fetch_optional(&self.pool).await.ctx("del")?;
+            let mut offs = match r.map(|r| (r.get::<Option<String>, _>(1), r.get::<Option<Vec<u8>>, _>(0))) {
+                Some((Some(h), _)) => vs::read_spilled_deletion(st, parse_del_ref(&h)?.0).await?,
+                Some((None, Some(b))) => vs::decode_roaring(&b)?,
+                _ => Vec::new(),
+            };
+            merge_offsets(&mut offs, a);
+            let cap = INLINE_DEL_BITMAP_MAX;
+            if offs.len() * 4 > cap || vs::encode_roaring(&offs)?.len() > cap {
+                let h = vs::write_spilled_deletion(st, &offs).await?;
+                counts.insert(h, offs.len() as u32);
+                (*sp, *a) = (Some(h), Vec::new());
             }
-            relax(&mut schema, &fragments);
-            schema.set_field_id(None);
-            let mut fragments =
-                fragments.iter().map(|f| data_file(&schema, f)).collect::<Result<Vec<_>>>()?;
-            if !void_new(store, c, 0, &mut fragments).await?.is_empty() {
-                return Err(Error::Invalid("a table's first commit deletes only rows it writes".into()));
-            }
-            let op =
-                Operation::Overwrite { fragments, schema, config_upsert_values: None, initial_bases: None };
-            (None, Some(build_manifest(Transaction::new(0, op, None), None, tags, &edits)?))
         }
-    };
-    let to = if let Some(h) = &head { h.version + 1 } else { catalog.first_version(c.table).await? };
-    let lance_head = manifest.as_ref().map(|m| &m.0).or(old.as_deref());
-    let rows_of = |id: FileId| match lance_head {
-        Some(m) => m.fragments.iter().rev().find(|f| f.id == id.0).and_then(|f| f.physical_rows),
-        None => ext_files.iter().find(|f| f.id == id && f.fragment == id).map(|f| f.rows as usize),
-    };
-    let (mut files, mut coverage, mut parts) = (vec![], vec![], vec![]);
-    for f in &c.files {
-        files.push(file_row(c.table, f, to)?);
-        let cur = recipes
-            .iter()
-            .find(|r| Some(&r.column_name) == f.column().as_ref() && Some(r.op_key) == f.op_key());
-        let recipe = cur.map(|r| r.recipe).or(f.op_key());
-        let rows = rows_of(f.fragment()).map(|r| r as u64);
-        let covered = rows.zip(recipe).and_then(|(rows, r)| cellrun_io::coverage(c.table, f, rows, r, None));
-        let part = covered.is_none() && matches!(f.kind, FileKind::Cells { failed: 0, .. });
-        parts.extend(rows.zip(recipe).filter(|_| part).map(|(n, r)| (f, n, r)));
-        coverage.extend(covered);
+        Ok(counts)
     }
-    if !coverage.is_empty() || !parts.is_empty() {
-        let before = match (on, &head) {
-            (Some(b), _) => b.files.clone(),
-            (None, Some(h)) => catalog.files(c.table, h.version).await?,
-            (None, None) => vec![],
+    /// Replays `_commits/` after `last_commit_seq`, then writes `EpochFence` at `max_seq + 1`.
+    pub async fn takeover_and_replay(&self, store: &Store, holder: &str, now_ms: i64) -> Result<u64> {
+        let after = self.last_commit_seq().await?;
+        let parse = |m: object_store::ObjectMeta| async move {
+            let s = m.location.filename().and_then(|n| n.strip_suffix(".cbor")).and_then(|s| s.parse().ok());
+            Ok(s.filter(|&seq| seq > after).map(|seq| (seq, m.location)))
         };
-        let live: Vec<_> =
-            before.into_iter().chain(files.clone()).filter(|f| !replaced.contains(&f.fragment)).collect();
-        for (f, rows, recipe) in parts {
-            let had = coverage
-                .iter()
-                .any(|v| v.fragment == f.fragment() && Some(&v.column_name) == f.column().as_ref());
-            if !had && keep::together(store, f, &live, rows).await? {
-                let mut last = f.clone();
-                if let FileKind::Cells { whole, .. } = &mut last.kind {
-                    *whole = true;
+        let stream = store.inner.list(Some(&Path::from("_commits"))).try_filter_map(parse);
+        let mut keys: Vec<(u64, Path)> = stream.try_collect().await.map_err(store_error)?;
+        keys.sort_by_key(|(seq, _)| *seq);
+        for (_, path) in keys {
+            let b = store.inner.get(&path).await.map_err(store_error)?.bytes().await.map_err(store_error)?;
+            self.apply_record(store, &decode_commit(&b)?, &BTreeMap::new()).await?;
+        }
+        let next = self.epoch().await? + 1;
+        self.commit(store, vec![CommitOp::EpochFence { new_epoch: next, holder: holder.into() }], now_ms)
+            .await?;
+        Ok(next)
+    }
+    async fn ensure_live(&self, c: &str) -> Result<()> {
+        let ok = !self.is_tombstoned(c).await?;
+        ok.then_some(()).ok_or_else(|| Error::Conflict(format!("cannot reference tombstoned container {c}")))
+    }
+    pub async fn ensure_containers_live(&self, refs: &[String]) -> Result<()> {
+        for r in refs {
+            self.ensure_live(r).await?;
+        }
+        Ok(())
+    }
+    async fn validate_pre_commit(&self, ops: &[CommitOp]) -> Result<()> {
+        use CommitOp::*;
+        let cas_q = "SELECT del_seq FROM ve_sources WHERE source_id=?1 AND seq=?2";
+        for op in ops {
+            match op {
+                AppendSource { group, .. } => self.ensure_live(&group_path(*group)).await?,
+                CompactSource { source_id: s, old_seqs, new_group, .. } => {
+                    self.ensure_live(&group_path(*new_group)).await?;
+                    for &(seq, exp) in old_seqs {
+                        let r = query(cas_q).bind(s).bind(seq as i64).fetch_optional(&self.pool).await;
+                        let act = r.ctx("cas")?.map(|r| r.get::<i64, _>(0) as u64);
+                        if act != Some(exp) {
+                            return Err(Error::Conflict(format!("CAS {s}[{seq}]: {exp} != {act:?}")));
+                        }
+                    }
                 }
-                coverage.extend(cellrun_io::coverage(c.table, &last, rows, recipe, None));
+                SetPackRedirect { new_pack_id: p, .. } => self.ensure_live(&vs::blob_pack_path(*p)).await?,
+                SetSupergroupEpack { epack_ref: r, .. }
+                | RegisterKeyMapRun { run_ref: r, .. }
+                | SetExternalPin { container_ref: r, .. } => self.ensure_live(r).await?,
+                RecordRun { snapshot_inline: i, snapshot_path: sp, .. } => {
+                    if i.as_ref().is_some_and(|b| b.len() > INLINE_SNAPSHOT_MAX) {
+                        return Err(Error::Invalid(format!("inline snapshot > {INLINE_SNAPSHOT_MAX}B")));
+                    }
+                    if let Some(p) = sp {
+                        self.ensure_live(p).await?;
+                    }
+                }
+                _ => {}
             }
         }
-        coverage
-            .iter_mut()
-            .for_each(|v| v.files_read = keep::reads(&v.column_name, v.fragment, &recipes, &live));
+        Ok(())
     }
-    let (kind, rows) = match (replaced.is_empty(), c.job) {
-        (false, _) => (VersionKind::System, 0),
-        (true, None) if cells_only && c.files.is_empty() => (VersionKind::System, 0),
-        (true, Some(_)) => (VersionKind::Job, fragments.iter().map(|f| f.rows).sum()),
-        (true, None) => (VersionKind::Edit, fragments.iter().map(|f| f.rows).sum()),
-    };
-    let (from, lance) = (head.map(|h| h.version), manifest.as_ref().map(|m| m.0.version));
-    let advance = Advance { table: c.table, from, to, lance, kind, rows, job: c.job, files, coverage };
-    let gone = if c.deletes.is_empty() {
-        vec![]
-    } else {
-        let kept: HashSet<u64> = manifest.iter().flat_map(|m| m.0.fragments.iter().map(|f| f.id)).collect();
-        let rep: HashSet<FileId> = replaced.iter().copied().collect();
-        old.iter()
-            .flat_map(|o| o.fragments.iter().map(|f| f.id))
-            .chain(fragments.iter().map(|f| f.id.0))
-            .filter(|id| manifest.is_some() && !kept.contains(id))
-            .map(FileId)
-            .filter(|id| !rep.contains(id))
-            .collect()
-    };
-    Ok((advance, old, [widening, manifest], gone))
-}
-
-pub(crate) type Step = (Advance, Option<Arc<Manifest>>, [Option<Built>; 2], Vec<FileId>);
-
-pub(crate) fn file_row(t: TableId, f: &FileRef, version: u64) -> Result<File> {
-    let column = f.column();
-    let value_type = column.as_ref().map(|c| f.schema.field_with_name(c).map(crate::schema::field_text));
-    Ok(File {
-        table_id: t,
-        id: f.id,
-        fragment: f.fragment(),
-        op_key: f.op_key(),
-        column_name: column,
-        value_type: value_type.transpose()?,
-        version,
-        rows: f.rows,
-        tail_start: f.tail.start,
-        tail_end: f.tail.end,
-        size: f.size,
-        retired: None,
-        extra: serde_json::to_string(&f.extra).expect("tail runs serialize"),
-        span: f
-            .span
-            .as_ref()
-            .map_or_else(String::new, |s| serde_json::to_string(s).expect("positions serialize")),
-    })
-}
-
-fn extra(table: &Schema, f: &FileRef) -> arrow_schema::Schema {
-    let new = f.schema.fields().iter().filter(|c| table.field(c.name()).is_none());
-    arrow_schema::Schema::new(new.map(|c| c.as_ref().clone().with_nullable(true)).collect::<Vec<_>>())
-}
-
-fn relax(schema: &mut Schema, fragments: &[&FileRef]) {
-    for c in &mut schema.fields {
-        c.nullable |= fragments.iter().any(|f| f.schema.field_with_name(&c.name).is_err());
-    }
-}
-
-fn widened(
-    old: Arc<Manifest>,
-    fragments: &[&FileRef],
-    replaced: &[FileId],
-) -> Result<(Arc<Manifest>, Option<Built>)> {
-    let mut schema = old.schema.clone();
-    for f in fragments {
-        schema = schema.merge(&extra(&schema, f)).ctx("schema")?;
-        for c in f.schema.fields() {
-            schema = crate::schema::retyped(schema, c, replaced)?;
+    async fn apply_record(&self, st: &Store, rec: &CommitRecord, sp_cnt: &BTreeMap<Key, u32>) -> Result<()> {
+        use CommitOp::*;
+        let mut tx = self.pool.begin().await.ctx("begin ve tx")?;
+        macro_rules! ex { ($sql:expr $(, $a:expr)*) => {{ query($sql)$(.bind($a))*.execute(&mut *tx).await.ctx("ve")?; }}; }
+        macro_rules! rep { ($t:literal, $v:literal $(, $a:expr)*) => { ex!(concat!("INSERT OR REPLACE INTO ", $t, " VALUES (", $v, ")"), $($a),*) }; }
+        let (src_ins, k) = ("INSERT INTO ve_sources VALUES (?1,?2,?3,0,NULL,NULL)", |x: &Key| x.to_string());
+        for op in &rec.ops {
+            match op {
+                EpochFence { new_epoch: e, .. } => rep!("ve_meta", "'epoch',?1", *e as i64),
+                AppendSource { source_id: s, seq, group: g } => ex!(src_ins, s, *seq as i64, k(g)),
+                DeleteRows { source_id: s, seq, del_seq: d, added_offsets: add, spilled_hash: sp } => {
+                    let (blob, spill) = match sp {
+                        Some(h) => {
+                            let c = match sp_cnt.get(h) {
+                                Some(&c) => c,
+                                None => vs::read_spilled_deletion(st, *h).await.map_or(0, |v| v.len() as u32),
+                            };
+                            (None, Some(format!("{h}#{c}")))
+                        }
+                        None => {
+                            let q = "SELECT del_bitmap FROM ve_sources WHERE source_id=?1 AND seq=?2";
+                            let r = query(q).bind(s).bind(*seq as i64).fetch_optional(&mut *tx).await;
+                            let b = r.ctx("rb")?.and_then(|r| r.get::<Option<Vec<u8>>, _>(0));
+                            let mut offs = b.map(|b| vs::decode_roaring(&b)).transpose()?.unwrap_or_default();
+                            merge_offsets(&mut offs, add);
+                            (Some(vs::encode_roaring(&offs)?), None)
+                        }
+                    };
+                    let q = "UPDATE ve_sources SET del_seq=?1,del_bitmap=?2,del_ref=?3 WHERE source_id=?4 AND seq=?5";
+                    ex!(q, *d as i64, blob, spill, s, *seq as i64)
+                }
+                CompactSource { source_id: s, old_seqs, new_seq, new_group: g } => {
+                    for &(o, _) in old_seqs {
+                        ex!("DELETE FROM ve_sources WHERE source_id=?1 AND seq=?2", s, o as i64)
+                    }
+                    ex!(src_ins, s, *new_seq as i64, k(g))
+                }
+                SetSupergroupDone { supergroup: s, canon_fn: f, mask: m, del_seq: d, done_bits: b } => {
+                    rep!("ve_supergroup_done", "?1,?2,?3,?4,?5", k(s), k(f), k(m), *d as i64, b.0.as_slice())
+                }
+                SetSupergroupEpack { supergroup: s, edge: e, epack_ref: r } => {
+                    rep!("ve_supergroup_epacks", "?1,?2,?3", k(s), k(e), r)
+                }
+                RegisterKeyMapRun { map_id: m, level: l, run_ref: r } => {
+                    rep!("ve_key_map_runs", "?1,?2,?3", m, *l as i64, r)
+                }
+                DropKeyMapRuns { map_id: m, run_refs } => {
+                    for r in run_refs {
+                        ex!("DELETE FROM ve_key_map_runs WHERE map_id=?1 AND run_ref=?2", m, r);
+                    }
+                }
+                SetPackRedirect { old_pack_id: o, new_pack_id: n } => {
+                    rep!("ve_pack_redirect", "?1,?2", *o as i64, *n as i64)
+                }
+                SetFnKeep { new_fn: n, old_fn: o } => rep!("ve_fn_keep", "?1,?2", k(n), k(o)),
+                SetFnIndexMode { canon_fn: f, mode } => {
+                    let m = if matches!(mode, FnIndexMode::ValueIndexed) { "value" } else { "group" };
+                    rep!("ve_fn_index_mode", "?1,?2", k(f), m)
+                }
+                RecordRun { run_id: r, project: p, snapshot_inline: i, snapshot_path: sp, pinned } => {
+                    rep!("ve_runs", "?1,?2,?3,?4,?5", r, p, i.as_deref(), sp.as_deref(), i64::from(*pinned))
+                }
+                SetExternalPin { owner_project: o, container_ref: c, held_by_project: h } => {
+                    ex!("INSERT OR IGNORE INTO ve_external_pins VALUES (?1,?2,?3)", o, c, h)
+                }
+                ClearExternalPins { held_by_project: h } => {
+                    ex!("DELETE FROM ve_external_pins WHERE held_by_project=?1", h)
+                }
+                Tombstone { container_ref: c, tombstoned_at_ms: t } => {
+                    ex!("INSERT OR IGNORE INTO ve_tombstones VALUES (?1,?2)", c, *t)
+                }
+            }
         }
+        rep!("ve_meta", "'last_commit_seq',?1", rec.seq as i64);
+        tx.commit().await.ctx("commit ve tx")
     }
-    relax(&mut schema, fragments);
-    if schema == old.schema {
-        return Ok((old, None));
+    pub async fn supergroup_done(&self, sg: Key, f: Key, m: Key, ds: u64) -> Result<DoneBits> {
+        Ok(self.supergroup_done_batch(&[(sg, f, m, ds)]).await?.into_iter().next().unwrap_or_default())
     }
-    schema.try_set_field_id(Some(old.max_field_id())).ctx("schema")?;
-    let op = Operation::Project { schema, preserves_nullability: true };
-    let built = build_manifest(Transaction::new(old.version, op, None), Some(&old), None, &[])?;
-    Ok((Arc::new(built.0.clone()), Some(built)))
-}
-
-fn data_file(table: &Schema, f: &FileRef) -> Result<Fragment> {
-    let names: Vec<&str> = f.schema.fields().iter().map(|c| c.name().as_str()).collect();
-    let mut table = table.project(&names).ctx("schema")?;
-    table.fields.sort_by_key(|c| names.iter().position(|n| *n == c.name));
-    let (fields, columns) = lance_file::versions::data_file_columns(VERSION, &table);
-    let name = f.path.filename().expect("file paths have names");
-    let mut fragment = Fragment::new(f.id.0);
-    fragment.files = vec![DataFile::new(name, fields, columns, VERSION, NonZero::new(f.size), None)];
-    fragment.physical_rows = Some(f.rows as usize);
-    Ok(fragment)
-}
-
-async fn creation(
-    cat: &Catalog,
-    t: TableId,
-    made: Option<CatalogEdit>,
-    recipes: &[Recipe],
-) -> Result<Vec<CatalogEdit>> {
-    let row = match made {
-        Some(row) => row,
-        None => CatalogEdit::Table(cat.table_row(t).await?),
-    };
-    let mut edits = vec![row];
-    for r in recipes {
-        edits.extend(cat.op(r.op_key).await?.map(CatalogEdit::Op));
-        edits.push(CatalogEdit::Recipe(r.clone()));
+    pub async fn supergroup_done_batch(&self, keys: &[(Key, Key, Key, u64)]) -> Result<Vec<DoneBits>> {
+        let mut found: BTreeMap<(String, String, String, u64), DoneBits> = BTreeMap::new();
+        for chunk in keys.chunks(200) {
+            let (ph, cols) = (vec!["(?,?,?,?)"; chunk.len()].join(","), "supergroup,canon_fn,mask,del_seq");
+            let sql =
+                format!("SELECT {cols},done_bits FROM ve_supergroup_done WHERE ({cols}) IN (VALUES {ph})");
+            let mut q = query(sqlx::AssertSqlSafe(sql));
+            for &(sg, f, m, ds) in chunk {
+                q = q.bind(sg.to_string()).bind(f.to_string()).bind(m.to_string()).bind(ds as i64);
+            }
+            for r in q.fetch_all(&self.pool).await.ctx("sg batch")? {
+                let raw: Vec<u8> = r.get(4);
+                let b = raw.try_into().map_err(|_| Error::Corrupt("done_bits != 32B".into()))?;
+                found.insert((r.get(0), r.get(1), r.get(2), r.get::<i64, _>(3) as u64), DoneBits(b));
+            }
+        }
+        let get = |&(s, f, m, d): &(Key, Key, Key, u64)| {
+            found.get(&(s.to_string(), f.to_string(), m.to_string(), d)).copied().unwrap_or_default()
+        };
+        Ok(keys.iter().map(get).collect())
     }
-    Ok(edits)
+    pub async fn all_live_containers(&self) -> Result<BTreeSet<String>> {
+        self.live_containers_inner(None).await
+    }
+    pub async fn all_live_containers_with_store(&self, store: &Store) -> Result<BTreeSet<String>> {
+        self.live_containers_inner(Some(store)).await
+    }
+    async fn live_containers_inner(&self, store: Option<&Store>) -> Result<BTreeSet<String>> {
+        let mut live = BTreeSet::new();
+        for r in self.all("SELECT group_hash, del_ref FROM ve_sources").await? {
+            live.insert(group_path(r.get::<String, _>(0).parse()?));
+            if let Some(h) = r.get::<Option<String>, _>(1) {
+                live.insert(deletion_path(parse_del_ref(&h)?.0));
+            }
+        }
+        let u = "SELECT epack_ref FROM ve_supergroup_epacks UNION ALL SELECT run_ref FROM ve_key_map_runs \
+                 UNION ALL SELECT snapshot_path FROM ve_runs WHERE snapshot_path IS NOT NULL \
+                 UNION ALL SELECT container_ref FROM ve_external_pins";
+        live.extend(self.all(u).await?.into_iter().map(|r| r.get::<String, _>(0)));
+        for r in self.all("SELECT run_id, snapshot_inline, snapshot_path FROM ve_runs").await? {
+            if let Some(b) = match (r.get::<Option<Vec<u8>>, _>(1), r.get::<Option<String>, _>(2), store) {
+                (Some(b), _, _) => Some(b),
+                (None, Some(_), Some(st)) => {
+                    vs::load_run_snapshot(st, self, &r.get::<String, _>(0)).await.ok().flatten()
+                }
+                _ => None,
+            } {
+                extract_snapshot_refs(&b, &mut live);
+            }
+        }
+        let redir = self.pack_redirects().await?;
+        let ex: Vec<_> = live.iter().filter_map(|c| vs::parse_blob_pack_id(c)).collect();
+        live.extend(ex.into_iter().map(|id| vs::blob_pack_path(resolve_pack_redirect(id, &redir))));
+        Ok(live)
+    }
+    pub async fn supergroup_epacks(&self, sg: &str) -> Result<BTreeMap<String, String>> {
+        let q = "SELECT edge, epack_ref FROM ve_supergroup_epacks WHERE supergroup=?1";
+        Ok(self.all_k(q, sg).await?.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+    pub async fn prune_tombstones(&self, refs: &[String]) -> Result<()> {
+        let mut tx = self.pool.begin().await.ctx("prune")?;
+        let q = "DELETE FROM ve_tombstones WHERE container_ref=?1";
+        for r in refs {
+            query(q).bind(r).execute(&mut *tx).await.ctx("prune")?;
+        }
+        tx.commit().await.ctx("prune")
+    }
+    pub async fn source_groups(&self, source_id: &str) -> Result<Vec<SourceGroup>> {
+        let q = "SELECT seq, group_hash, del_seq, del_bitmap, del_ref FROM ve_sources WHERE source_id=?1 ORDER BY seq ASC";
+        let mut out = Vec::new();
+        for r in self.all_k(q, source_id).await? {
+            let del_bitmap = match (r.get::<Option<String>, _>(4), r.get::<Option<Vec<u8>>, _>(3)) {
+                (Some(h), _) => parse_del_ref(&h).map(|(hash, count)| DelBitmap::Spilled { hash, count })?,
+                (None, Some(b)) => DelBitmap::from_offsets(vs::decode_roaring(&b)?),
+                _ => DelBitmap::Empty,
+            };
+            let (seq, g, del_seq) =
+                (r.get::<i64, _>(0) as u64, r.get::<String, _>(1).parse()?, r.get::<i64, _>(2) as u64);
+            out.push(SourceGroup { seq, group: g, del_seq, del_bitmap });
+        }
+        Ok(out)
+    }
 }
+#[cfg(test)]
+#[path = "tests/commit.rs"]
+mod tests;
