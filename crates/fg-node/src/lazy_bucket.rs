@@ -261,3 +261,19 @@ fn align_and_sort(parts: Vec<RecordBatch>, live_from: usize) -> Result<RecordBat
     let idx = UInt32Array::from(order.into_iter().map(|(i, _)| i as u32).collect::<Vec<_>>());
     Ok(take_record_batch(&all, &idx)?)
 }
+
+pub(crate) fn split_buckets(
+    batch: &RecordBatch,
+    runs: Vec<(u32, usize, usize)>,
+) -> Result<Vec<(u32, RecordBatch)>> {
+    use rayon::prelude::*;
+    let mut rows: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (b, start, len) in runs {
+        rows.entry(b).or_default().extend(start as u32..(start + len) as u32);
+    }
+    rows.into_iter()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|(b, t)| Ok((b, take_record_batch(batch, &UInt32Array::from(t))?)))
+        .collect()
+}

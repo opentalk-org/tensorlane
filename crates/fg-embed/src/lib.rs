@@ -111,10 +111,8 @@ impl Embed {
     pub async fn open(config: Config) -> Result<Embed> {
         static WARMED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         WARMED.get_or_init(|| {
-            std::thread::spawn(|| {
-                fg_lane::warm_ctx();
-                fg_node::warm_ctx();
-            });
+            std::thread::spawn(fg_lane::warm_ctx);
+            std::thread::spawn(fg_node::warm_ctx);
         });
         let opener = Arc::new(Opener { config, host: Mutex::new(None), readonly: false });
         {

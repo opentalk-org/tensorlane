@@ -4,7 +4,7 @@ use crate::chain::Start;
 pub(crate) use crate::chain::resumed;
 use crate::engine::{self, Driver, InputSpec};
 use crate::range::Range;
-use arrow_array::{RecordBatch, UInt32Array};
+use arrow_array::RecordBatch;
 use fg_logic::{ir::OpSpec, keys::bucket_key};
 use fg_model::ids::{FileId, Key, TableId};
 use fg_model::part::{ChainRecord, LinkRecord, ValueRecord};
@@ -13,7 +13,6 @@ use fg_model::wire::{Call, Init, Mark, Msg};
 use fg_model::{Error, Result, formats::Loc};
 use futures::future::BoxFuture;
 use futures::stream::{BoxStream, StreamExt};
-use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -86,12 +85,7 @@ impl Buckets {
         {
             self.range(b).feed(Event::Rows { input, batch, file }, sink).await?;
         } else {
-            let mut rows: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-            for (b, start, len) in runs {
-                rows.entry(b).or_default().extend(start as u32..(start + len) as u32);
-            }
-            for (b, take) in rows {
-                let batch = take_record_batch(&batch, &UInt32Array::from(take))?;
+            for (b, batch) in crate::lazy_bucket::split_buckets(&batch, runs)? {
                 self.range(b).feed(Event::Rows { input, batch, file }, sink).await?;
             }
         }
