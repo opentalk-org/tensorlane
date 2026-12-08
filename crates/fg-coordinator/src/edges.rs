@@ -119,12 +119,13 @@ pub(crate) async fn known(
     let t = target.t;
     let (files, coverage, recipes) =
         futures::try_join!(catalog.files(t, v), catalog.coverage(t), catalog.recipes(t)).unwrap_or_default();
+    let cov_by: std::collections::HashMap<_, &Coverage> =
+        coverage.iter().map(|c| ((c.fragment, c.column_name.as_str()), c)).collect();
     let fragments = || files.iter().filter(|f| f.column_name.is_none());
     let total = (!files.is_empty()).then(|| fragments().map(|f| f.rows).sum());
     let holds = |f: &File, col: &str, key: Key| {
-        let held = |c: &&Coverage| c.fragment == f.id && c.column_name == col;
         let reads = || crate::gc::keep::reads(col, f.id, &recipes, &files);
-        coverage.iter().find(held).is_some_and(|c| c.recipe == key && c.files_read == reads())
+        cov_by.get(&(f.id, col)).is_some_and(|c| c.recipe == key && c.files_read == reads())
     };
     let count = |r: &(String, _, Key, _)| {
         let cached = fragments().filter(|&f| !rerun && holds(f, &r.0, r.2)).map(|f| f.rows).sum();

@@ -220,13 +220,14 @@ impl Publisher {
         let keys = rows.column_by_name("_id").map(|c| storage::id_keys(c)).transpose()?;
         let list = rows.column_by_name("_pos").and_then(|p| p.as_any().downcast_ref());
         let positions = list.map(Pos::from_arrow).transpose()?;
-        if let (Some(keys), Some(positions)) = (keys, positions) {
-            self.ids.0.extend(keys.into_iter().zip(positions).zip(0..).map(|((k, p), r)| (k, p, id, r)));
+        if let (Some(ks), Some(positions)) = (keys.as_ref(), positions) {
+            self.ids.0.extend(ks.iter().copied().zip(positions).zip(0..).map(|((k, p), r)| (k, p, id, r)));
             let cols: Vec<_> = ["_id", "_parent"].iter().flat_map(|c| rows.schema().index_of(c)).collect();
             self.ids.1.push((id, rows.project(&cols)?));
         }
         let (store, t, index) = (self.store.clone().expect("appended"), self.table, self.index.clone());
-        let write = async move { storage::write_indexed(&store, t, id, &rows, &index).await };
+        let write =
+            async move { storage::write_indexed_keys(&store, t, id, &rows, &index, keys.as_deref()).await };
         self.writing.push((id, tokio::spawn(async move { Ok(Entry::File(data_file(id, write.await?))) })));
         Ok(())
     }

@@ -153,11 +153,7 @@ async fn sampled_table(catalog: &Catalog, t: TableId, head: Option<u64>) -> Resu
     if cur.lance == 0 || cur.lance == cur.version {
         return Ok(false);
     }
-    let all = catalog.versions_after(t, 0).await?;
-    let Some(writer) = all.iter().find(|r| r.lance == cur.lance && r.lance > 0) else {
-        return Ok(false);
-    };
-    let Some(job) = writer.job else { return Ok(false) };
+    let Some(job) = catalog.version_job_for_lance(t, cur.lance).await? else { return Ok(false) };
     Ok(crate::resume::limit(catalog, job).await?.is_some())
 }
 

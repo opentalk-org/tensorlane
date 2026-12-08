@@ -318,7 +318,7 @@ async fn stages(
                         drivers[i].round(sink).await?;
                         crate::feed::route(drivers, &reads, sink, i).await?;
                     }
-                    sink.publish(Round::Interval).await?;
+                    sink.publish(Round::Now).await?;
                     dirty = false;
                 }
             }

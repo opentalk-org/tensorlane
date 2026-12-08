@@ -135,7 +135,12 @@ pub fn resolve_py_source(spec: &str, base_dir: &Path) -> Result<PathBuf, PyAstEr
 
 /// Read and inspect a `.py`/`.pyi` file or directory of Python modules.
 pub fn inspect_file(path: &Path) -> Result<PyModule, PyAstError> {
-    let mut files = if path.is_dir() {
+    if path.is_file()
+        && let Some(m) = crate::pyast_deps::inspect_cached(path)
+    {
+        return Ok(m);
+    }
+    let mut files: Vec<PathBuf> = if path.is_dir() {
         let ok = |p: &PathBuf| matches!(p.extension().and_then(|s| s.to_str()), Some("py" | "pyi"));
         std::fs::read_dir(path)
             .map_err(io_err(path))?
@@ -148,12 +153,17 @@ pub fn inspect_file(path: &Path) -> Result<PyModule, PyAstError> {
     files.sort();
     let mut out = PyModule::default();
     for fp in files {
-        let sub = parse_python(&std::fs::read_to_string(&fp).map_err(io_err(&fp))?);
+        let sub = match crate::pyast_deps::inspect_cached(&fp) {
+            Some(m) => m,
+            None => {
+                let mut m = parse_python(&std::fs::read_to_string(&fp).map_err(io_err(&fp))?);
+                m.locations.values_mut().for_each(|(p, _, _)| *p = fp.clone());
+                m
+            }
+        };
         out.symbols.extend(sub.symbols);
         out.globals.extend(sub.globals);
-        for (name, (_, line, col)) in sub.locations {
-            out.locations.insert(name, (fp.clone(), line, col));
-        }
+        out.locations.extend(sub.locations);
     }
     Ok(out)
 }

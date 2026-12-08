@@ -60,7 +60,7 @@ impl StoreCatalog {
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(std::time::Duration::from_secs(10));
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(o).await.ctx("open ve")?;
-        let _ = raw_sql("PRAGMA wal_autocheckpoint = 64").execute(&pool).await;
+        let _ = raw_sql("PRAGMA wal_autocheckpoint = 4000").execute(&pool).await;
         Self::init(pool, Some(path.to_string())).await
     }
     pub fn pool(&self) -> &SqlitePool {

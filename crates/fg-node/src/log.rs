@@ -2,7 +2,7 @@
 
 use crate::scan::{attach_addr, fragment_file};
 use crate::storage::{FileRef, group_key, one_batch, write_indexed};
-use arrow_array::{Array, ArrayRef, BooleanArray, ListArray, RecordBatch, UInt64Array, cast::AsArray};
+use arrow_array::{Array, BooleanArray, ListArray, RecordBatch, UInt64Array, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use df::arrow::compute::{concat_batches, filter_record_batch};
 use fg_model::edge::{CommitOp, DelBitmap, commit_path};
@@ -168,13 +168,12 @@ pub(crate) async fn lease_types(
         add(&mut out, fg_store::ext_parquet::table_schema(&ext)?.as_ref());
     } else {
         let mut seen = std::collections::HashSet::new();
-        for f in active() {
-            if let Some(vt) = f.value_type.as_deref()
-                && seen.insert(vt)
-                && let Ok(s) = serde_json::from_str::<Schema>(vt)
-            {
-                add(&mut out, &s);
-            }
+        for s in active()
+            .filter_map(|f| f.value_type.as_deref())
+            .filter(|vt| seen.insert(*vt))
+            .filter_map(|vt| serde_json::from_str::<Schema>(vt).ok())
+        {
+            add(&mut out, &s);
         }
         if out.is_empty()
             && let Some(&(t, v)) = lease.lance.iter().find(|l| l.0 == lease.table)
@@ -190,8 +189,7 @@ fn attach_addrs(b: RecordBatch, fid: FileId, rows: &[u32]) -> Result<RecordBatch
         return Ok(b);
     }
     let addrs: Vec<u64> = rows.iter().map(|&r| u64::from(RowAddr::new(fid, r))).collect();
-    let mut fields: Vec<Arc<Field>> = b.schema().fields().iter().cloned().collect();
-    let mut cols: Vec<ArrayRef> = b.columns().to_vec();
+    let (mut fields, mut cols) = (b.schema().fields().to_vec(), b.columns().to_vec());
     fields.push(Arc::new(Field::new("_rowaddr", DataType::UInt64, false)));
     cols.push(Arc::new(UInt64Array::from(addrs)));
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?)
@@ -201,8 +199,7 @@ fn project_cols(b: &RecordBatch, cols: &[&str]) -> Result<RecordBatch> {
     if cols.is_empty() {
         return Ok(b.clone());
     }
-    let idxs: Vec<usize> = cols.iter().filter_map(|c| b.schema().index_of(c).ok()).collect();
-    Ok(b.project(&idxs)?)
+    Ok(b.project(&cols.iter().filter_map(|c| b.schema().index_of(c).ok()).collect::<Vec<_>>())?)
 }
 
 pub(crate) async fn take(
@@ -367,19 +364,37 @@ pub(crate) async fn compact_fragments(
     mut ids: Range<u64>,
     index: &[String],
 ) -> Result<Vec<FileRef>> {
-    let frags: Vec<FileId> =
-        files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()).map(|f| f.id).collect();
-    if frags.is_empty() {
+    let mut bs = Vec::new();
+    for f in files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()) {
+        bs.push(fragment_file(store, table, f.id).await?);
+    }
+    if bs.is_empty() {
         return Ok(vec![]);
     }
-    let mut bs = Vec::with_capacity(frags.len());
-    for fid in frags {
-        bs.push(fragment_file(store, table, fid).await?);
-    }
-    let merged = concat_batches(&bs[0].schema(), &bs)?;
     let id = FileId(ids.next().ok_or_else(|| Error::Invalid("compaction needs an output file id".into()))?);
-    Ok(vec![write_indexed(store, table, id, &merged, index).await?])
+    Ok(vec![write_indexed(store, table, id, &concat_batches(&bs[0].schema(), &bs)?, index).await?])
 }
 
 #[cfg(test)]
 pub(crate) use crate::zset::commit_fragment;
+pub(super) fn infer_fields(
+    files: &[File],
+    merge: fn(&mut Vec<Arc<Field>>, &Schema),
+) -> Result<Vec<Arc<Field>>> {
+    let (mut fields, mut seen) = (Vec::new(), std::collections::HashSet::new());
+    for f in files.iter().filter(|f| f.retired.is_none()) {
+        if f.id == f.fragment {
+            if let Some(m) = fg_store::ext_parquet::parse_ext(f) {
+                merge(&mut fields, fg_store::ext_parquet::table_schema(&m)?.as_ref());
+            } else if let Some(j) = f.value_type.as_deref().filter(|j| seen.insert((*j).to_owned())) {
+                let _ = serde_json::from_str::<Schema>(j).map(|sc| merge(&mut fields, &sc));
+            }
+        } else if let (Some(c), Some(vt)) = (f.column_name.as_deref(), f.value_type.as_deref())
+            && seen.insert(format!("{c}:{vt}"))
+        {
+            let _ = fg_store::schema::field_of(c, Some(vt))
+                .map(|fld| merge(&mut fields, &Schema::new(vec![fld])));
+        }
+    }
+    Ok(fields)
+}

@@ -20,9 +20,20 @@ struct FragCache {
     singles: HashMap<Key, usize>,
     multis: Vec<usize>,
     indexed: usize,
+    known_ids: Option<HashSet<Key>>,
 }
 
+type WrittenIds = HashMap<(String, TableId, FileId), Vec<Key>>;
 static FRAG_CACHE: OnceLock<Mutex<HashMap<(String, TableId), FragCache>>> = OnceLock::new();
+static WRITTEN_IDS: OnceLock<Mutex<WrittenIds>> = OnceLock::new();
+
+pub(crate) fn stash_written_ids(store: &Store, t: TableId, fid: FileId, keys: Vec<Key>) {
+    let mut g = WRITTEN_IDS.get_or_init(Default::default).lock().unwrap();
+    if g.len() > 256 {
+        g.clear();
+    }
+    g.insert((store.url().as_str().to_owned(), t, fid), keys);
+}
 
 impl Catalog {
     async fn refresh_frag_cache(&self, store: &Store, t: TableId, h: u64) -> Result<()> {
@@ -65,6 +76,13 @@ impl Catalog {
                         let fid = FileId(r.get::<i64, _>(0) as u64);
                         let (ts, te) = (r.get::<i64, _>(1) as u64, r.get::<i64, _>(2) as u64);
                         c.runs.push(Run { path: crate::tables::group_obj_path(t, fid), tail: ts..te });
+                        if let Some(ref mut set) = c.known_ids {
+                            let wk = (key.0.clone(), t, fid);
+                            match WRITTEN_IDS.get_or_init(Default::default).lock().unwrap().remove(&wk) {
+                                Some(ks) if set.len() + ks.len() <= 2_000_000 => set.extend(ks),
+                                _ => c.known_ids = None,
+                            }
+                        }
                         let vt: Option<String> = r.get(3);
                         if vt.as_deref() != c.last_json.as_deref() {
                             if let Some(ref json) = vt
@@ -113,6 +131,21 @@ impl Catalog {
             schemas.push(b.schema().as_ref().clone());
         }
         let schema = schemas.into_iter().reduce(merge_two_schemas);
+        let mut known_ids = Some(HashSet::new());
+        {
+            let mut wg = WRITTEN_IDS.get_or_init(Default::default).lock().unwrap();
+            for f in files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()) {
+                if let Some(ref mut set) = known_ids {
+                    if f.rows == 0 {
+                        continue;
+                    }
+                    match wg.remove(&(key.0.clone(), t, f.id)) {
+                        Some(ks) if set.len() + ks.len() <= 2_000_000 => set.extend(ks),
+                        _ => known_ids = None,
+                    }
+                }
+            }
+        }
         let entry = FragCache {
             head: h,
             runs,
@@ -121,6 +154,7 @@ impl Catalog {
             singles: Default::default(),
             multis: Vec::new(),
             indexed: 0,
+            known_ids,
         };
         let mut g = FRAG_CACHE.get_or_init(Default::default).lock().unwrap();
         if g.len() > 256 {
@@ -159,6 +193,11 @@ impl Catalog {
             let Some(c) = g.get_mut(&key).filter(|c| c.head == h) else {
                 return Ok(vec![None; keys.len()]);
             };
+            if let Some(ref set) = c.known_ids
+                && !keys.iter().any(|k| set.contains(k))
+            {
+                return Ok(vec![None; keys.len()]);
+            }
             let mut uncached = Vec::new();
             while c.indexed < c.runs.len() {
                 let i = c.indexed;

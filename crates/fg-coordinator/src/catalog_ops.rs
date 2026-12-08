@@ -60,6 +60,18 @@ impl Catalog {
         .map_err(failed("files"))
     }
 
+    pub async fn version_job_for_lance(&self, t: TableId, lance: u64) -> Result<Option<JobId>> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT job FROM versions WHERE table_id=?1 AND lance=?2 AND job IS NOT NULL ORDER BY version ASC LIMIT 1",
+        )
+        .bind(t)
+        .bind(lance as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(failed("version_job_for_lance"))?;
+        Ok(row.and_then(|(j,)| j).and_then(|j| j.parse::<JobId>().ok()))
+    }
+
     pub async fn recipes(&self, t: TableId) -> Result<Vec<Recipe>> {
         query_as::<_, Recipe>(
             "SELECT * FROM recipes WHERE table_id=?1 AND removed IS NULL ORDER BY defined ASC",

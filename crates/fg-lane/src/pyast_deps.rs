@@ -43,9 +43,17 @@ fn cached<T>(m: &Memo<T>, p: &Path, parse: impl FnOnce(&str) -> T) -> Option<Arc
     let val = Arc::new(parse(&std::fs::read_to_string(p).ok()?));
     (map.lock().unwrap().insert(p.to_path_buf(), (st, val.clone())), Some(val)).1
 }
+static PARSE: Memo<ParsedFile> = OnceLock::new();
+
+pub(crate) fn inspect_cached(p: &Path) -> Option<crate::pyast::PyModule> {
+    let f = |r: &str| ParsedFile(parse_python(r), parse_imports(r, true), parse_pep723_block(r));
+    let mut m = cached(&PARSE, p, f)?.0.clone();
+    m.locations.values_mut().for_each(|(fp, _, _)| *fp = p.to_path_buf());
+    Some(m)
+}
+
 impl Walker {
     fn load(&mut self, p: &Path) -> bool {
-        static PARSE: Memo<ParsedFile> = OnceLock::new();
         let false = self.cache.contains_key(p) else { return true };
         let f = |r: &str| ParsedFile(parse_python(r), parse_imports(r, true), parse_pep723_block(r));
         let Some(pf) = cached(&PARSE, p, f) else { return false };
@@ -206,8 +214,10 @@ pub fn op_key_for_path(path: &Path, symbol_name: &str) -> Option<(Key, Vec<Strin
     };
     let init = [shape.as_bytes(), &[0], dep.as_ref().map_or(&[][..], |d| d)].concat();
     let dir = entry.parent().unwrap_or(&w.root);
-    let lock = if dep.is_some() { BTreeMap::new() } else { (*load_uv_lock(dir)).clone() };
-    Some((fold_fn_hash(&file_keys[&entry].0, symbol_name, &summaries, &init, &lock).ok()?, reached))
+    let empty_lock = BTreeMap::new();
+    let loaded_lock = dep.is_none().then(|| load_uv_lock(dir));
+    let lock = loaded_lock.as_deref().unwrap_or(&empty_lock);
+    Some((fold_fn_hash(&file_keys[&entry].0, symbol_name, &summaries, &init, lock).ok()?, reached))
 }
 const OP2: [&[u8; 2]; 19] = [
     b"==", b"!=", b"<=", b">=", b"->", b":=", b"**", b"//", b"<<", b">>", b"+=", b"-=", b"*=", b"/=", b"%=",

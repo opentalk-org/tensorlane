@@ -6,7 +6,7 @@ use crate::objstore::{Store, store_error};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use fg_model::Result;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance::deps::datafusion::arrow::compute::concat_batches;
 use lance::io::ObjectStore as LanceStore;
 use lance_core::cache::LanceCache;
@@ -287,7 +287,9 @@ pub async fn probe_lsm_slices(
                 None => Some((None, probe_lsm_slice(store, path, slice.clone(), keys).await.ok()?)),
             }
         });
-        for (only, hits) in futures::future::join_all(futs).await.into_iter().flatten() {
+        for (only, hits) in
+            futures::stream::iter(futs).buffer_unordered(32).collect::<Vec<_>>().await.into_iter().flatten()
+        {
             if let Some(hks) = only {
                 for (ki, k) in hks {
                     if out[ki].is_none()

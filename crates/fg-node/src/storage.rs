@@ -314,16 +314,8 @@ pub(crate) async fn write_cell_run(
         op_key: run.op_key,
         failed: run.failed.len() as u64,
     };
-    Ok(FileRef {
-        id,
-        kind,
-        schema: batch.schema(),
-        rows: batch.num_rows() as u64,
-        size: size as u64,
-        tail: tr,
-        extra: vec![],
-        span: None,
-    })
+    let (schema, rows, size) = (batch.schema(), batch.num_rows() as u64, size as u64);
+    Ok(FileRef { id, kind, schema, rows, size, tail: tr, extra: vec![], span: None })
 }
 
 pub(crate) async fn read_cell_run(store: &Store, f: &File) -> Result<CellRun> {
@@ -340,41 +332,52 @@ pub(crate) fn one_batch(mut bs: Vec<RecordBatch>) -> Result<RecordBatch> {
 }
 
 fn pos_span(rows: &RecordBatch) -> Option<(Pos, Pos)> {
-    let list = rows.column_by_name("_pos")?.as_any().downcast_ref::<ListArray>()?;
-    let n = rows.num_rows();
-    if n == 0 {
-        return None;
-    }
-    let lo = Pos::from_arrow(&list.slice(0, 1)).ok()?.pop()?;
-    let hi = Pos::from_arrow(&list.slice(n - 1, 1)).ok()?.pop()?;
-    Some((lo, hi))
+    let (list, n) = (rows.column_by_name("_pos")?.as_any().downcast_ref::<ListArray>()?, rows.num_rows());
+    (n > 0).then(|| {
+        Some((
+            Pos::from_arrow(&list.slice(0, 1)).ok()?.pop()?,
+            Pos::from_arrow(&list.slice(n - 1, 1)).ok()?.pop()?,
+        ))
+    })?
 }
 
 pub(crate) async fn write_fragment(s: &Store, t: TableId, id: FileId, rows: &RecordBatch) -> Result<FileRef> {
-    write_indexed(s, t, id, rows, &[]).await
+    write_indexed_keys(s, t, id, rows, &[], None).await
 }
-
 pub(crate) async fn write_indexed(
+    s: &Store,
+    t: TableId,
+    id: FileId,
+    r: &RecordBatch,
+    ix: &[String],
+) -> Result<FileRef> {
+    write_indexed_keys(s, t, id, r, ix, None).await
+}
+pub(crate) async fn write_indexed_keys(
     store: &Store,
     table: TableId,
     id: FileId,
     rows: &RecordBatch,
     index: &[String],
+    pre_ids: Option<&[Key]>,
 ) -> Result<FileRef> {
-    let row_tail = |arr: &dyn Array| -> Result<Vec<u8>> {
-        let es: Vec<_> = id_keys(arr)?
-            .into_iter()
-            .enumerate()
-            .map(|(r, k)| (k, Row { file: id, row: r as u32 }))
-            .collect();
-        encode_tail(&es)
+    let encode_ks = |ks: &[Key]| {
+        encode_tail(
+            &ks.iter().enumerate().map(|(r, &k)| (k, Row { file: id, row: r as u32 })).collect::<Vec<_>>(),
+        )
     };
-    let mut buf = rows.column_by_name("_id").map(|c| row_tail(c.as_ref())).transpose()?.unwrap_or_default();
-    let id_len = buf.len() as u64;
-    let mut rel_extra = Vec::new();
+    let mut buf = match pre_ids {
+        Some(ks) => encode_ks(ks)?,
+        None => rows
+            .column_by_name("_id")
+            .map(|c| encode_ks(&id_keys(c.as_ref())?))
+            .transpose()?
+            .unwrap_or_default(),
+    };
+    let (id_len, mut rel_extra) = (buf.len() as u64, Vec::new());
     for col in index {
         let Some(arr) = rows.column_by_name(col) else { continue };
-        let (enc, off) = (row_tail(arr.as_ref())?, buf.len() as u64);
+        let (enc, off) = (encode_ks(&id_keys(arr.as_ref())?)?, buf.len() as u64);
         buf.extend_from_slice(&enc);
         rel_extra.push((col.clone(), off..buf.len() as u64));
     }
@@ -386,14 +389,12 @@ pub(crate) async fn write_indexed(
             range: tr.start + r.start..tr.start + r.end,
         })
         .collect();
-    Ok(FileRef {
-        id,
-        kind: FileKind::Fragment,
-        schema: rows.schema(),
-        rows: rows.num_rows() as u64,
-        size,
-        tail: tr.start..tr.start + id_len,
-        extra,
-        span: pos_span(rows),
-    })
+    let (kind, schema, n, tail, span) = (
+        FileKind::Fragment,
+        rows.schema(),
+        rows.num_rows() as u64,
+        tr.start..tr.start + id_len,
+        pos_span(rows),
+    );
+    Ok(FileRef { id, kind, schema, rows: n, size, tail, extra, span })
 }

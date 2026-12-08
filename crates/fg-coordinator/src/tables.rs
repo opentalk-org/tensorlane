@@ -199,11 +199,10 @@ pub(crate) async fn write_indexed(
 ) -> Result<FileRef> {
     let mut buf = match rows.column_by_name("_id") {
         Some(c) => {
-            let es: Vec<_> = id_keys(c)?
-                .into_iter()
-                .enumerate()
-                .map(|(r, k)| (k, Row { file: id, row: r as u32 }))
-                .collect();
+            let ks = id_keys(c)?;
+            let es: Vec<_> =
+                ks.iter().enumerate().map(|(r, &k)| (k, Row { file: id, row: r as u32 })).collect();
+            crate::frag_cache::stash_written_ids(store, table, id, ks);
             encode_tail(&es)?
         }
         None => vec![],

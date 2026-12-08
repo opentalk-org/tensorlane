@@ -315,15 +315,16 @@ fn align_batch(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
 
 fn merge_fields(fields: &mut Vec<Arc<Field>>, schema: &Schema) {
     for f in schema.fields() {
+        let nul = || Arc::new(f.as_ref().clone().with_nullable(true));
         match fields.iter().position(|x| x.name() == f.name()) {
             Some(i) if *fields[i].data_type() == DataType::Null && *f.data_type() != DataType::Null => {
-                fields[i] = Arc::new(f.as_ref().clone().with_nullable(true));
+                fields[i] = nul();
             }
             Some(i) if !fields[i].is_nullable() && f.is_nullable() => {
                 fields[i] = Arc::new(fields[i].as_ref().clone().with_nullable(true));
             }
             Some(_) => {}
-            None => fields.push(Arc::new(f.as_ref().clone().with_nullable(true))),
+            None => fields.push(nul()),
         }
     }
 }
@@ -338,17 +339,12 @@ impl PartitionStream for LazyTableStream {
             .then(move |fid| {
                 let (reader, schema) = (reader.clone(), schema.clone());
                 async move {
+                    let ext = |e: Error| DataFusionError::External(Box::new(e));
                     match reader.read(fid, None).await {
-                        Ok(st) => st
-                            .map(move |r| {
-                                r.and_then(|b| align_batch(b, &schema))
-                                    .map_err(|e| DataFusionError::External(Box::new(e)))
-                            })
-                            .boxed(),
-                        Err(e) => {
-                            futures::stream::once(async move { Err(DataFusionError::External(Box::new(e))) })
-                                .boxed()
+                        Ok(st) => {
+                            st.map(move |r| r.and_then(|b| align_batch(b, &schema)).map_err(ext)).boxed()
                         }
+                        Err(e) => futures::stream::once(async move { Err(ext(e)) }).boxed(),
                     }
                 }
             })
@@ -368,24 +364,27 @@ pub(crate) async fn provider(
 ) -> Result<Arc<dyn TableProvider>> {
     let frags: Vec<FileId> =
         files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()).map(|f| f.id).collect();
+    let mut fields = log::infer_fields(&files, merge_fields)?;
     let rdr = Arc::new(
         FragmentReader::open(store, table, v.unwrap_or(0), files, (recipes, &BTreeMap::new())).await?,
     );
-    let mut fields: Vec<Arc<Field>> = Vec::new();
-    for &fid in &frags {
-        if let Some(b) = rdr.read(fid, None).await?.try_next().await? {
-            merge_fields(&mut fields, b.schema().as_ref());
+    if fields.is_empty() {
+        for &fid in &frags {
+            if let Some(b) = rdr.read(fid, None).await?.try_next().await? {
+                merge_fields(&mut fields, b.schema().as_ref());
+            }
         }
     }
-    let schema = if !fields.is_empty() {
-        Arc::new(Schema::new(fields))
+    let schema = Arc::new(if !fields.is_empty() {
+        Schema::new(fields)
     } else {
-        let fs = declared
-            .iter()
-            .map(|(n, t)| Ok(Arc::new(fg_store::schema::field_of(n, Some(t.as_str()))?)))
-            .collect::<Result<Vec<_>>>()?;
-        Arc::new(Schema::new(fs))
-    };
+        Schema::new(
+            declared
+                .iter()
+                .map(|(n, t)| Ok(Arc::new(fg_store::schema::field_of(n, Some(t.as_str()))?)))
+                .collect::<Result<Vec<_>>>()?,
+        )
+    });
     let st: Arc<dyn PartitionStream> =
         Arc::new(LazyTableStream { schema: schema.clone(), reader: rdr, frags });
     Ok(Arc::new(StreamingTable::try_new(schema, vec![st]).map_err(|e| Error::Failed(e.to_string()))?))
