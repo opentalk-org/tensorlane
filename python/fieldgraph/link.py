@@ -167,8 +167,11 @@ class Stream:
             seen = seen if size <= KEEP else None
             if seen is not None and kept is not None:
                 seen += [dict(r) if type(r) is dict else r for r in rows]
+            consumed = inbox.consumed
+            c = consumed[param]
             for r in rows:
-                inbox.consumed[param] += 1
+                c += 1
+                consumed[param] = c
                 yield r
             if meta["Input"]["end"]:
                 inbox.consumed[param] += 1

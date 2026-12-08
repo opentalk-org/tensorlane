@@ -244,24 +244,28 @@ class Yields:
                     self(next(gen))
                 except StopIteration as stop:
                     return stop.value
-        items, rows, row = self.items, self.rows, self.row
+        items, rows, row, avg, cur_bytes = self.items, self.rows, self.row, 64, self.bytes
+        same_row = not rows or rows[0] == row
         while True:
             try:
                 v = next(gen)
             except StopIteration as stop:
+                self.bytes = cur_bytes
                 return stop.value
             t, n = type(v), len(items)
             if n and (
                 t is not self.kind
-                or self.bytes >= YIELD_BYTES
+                or cur_bytes >= YIELD_BYTES
                 or ((n <= 4 or not (n & 255)) and time.monotonic() - self.since > HELD_S)
             ):
+                self.bytes = cur_bytes
                 self.flush()
-                items, rows, n = self.items, self.rows, 0
+                items, rows, n, cur_bytes, same_row = self.items, self.rows, 0, 0, True
             if not n:
                 self.since, self.kind = time.monotonic(), t
             items.append(v)
-            rows.append(row)
+            if not same_row:
+                rows.append(row)
             if t is dict:
                 if n & 15 == 0:
                     sz = 64
@@ -271,10 +275,10 @@ class Yields:
                             sz += len(x)
                         elif tx is not int and tx is not float and x is not None:
                             sz += getattr(x, "nbytes", 0) or sys.getsizeof(x)
-                    self._avg_sz = sz
-                self.bytes += getattr(self, "_avg_sz", 64)
+                    avg = sz
+                cur_bytes += avg
             else:
-                self.bytes += 64
+                cur_bytes += 64
 
     def __call__(self, v) -> None:
         if self._watched:
@@ -319,12 +323,12 @@ class Yields:
             records = self.kind is dict or hasattr(self.items[0], "__dataclass_fields__")
             c = _codec()
             columns = c.columns(self.items) if records else {"value": self.items}
-            if self.rows[0] != self.rows[-1]:
+            if self.rows and self.rows[0] != self.rows[-1]:
                 columns["__fg_row"] = self.rows
             tag = {b"fg.type": c.type_tag(self.kind).encode()}
             hints = typing.get_type_hints(self.kind) if dataclasses.is_dataclass(self.kind) else {}
             declared = {n: c.declared(h, n) for n, h in hints.items()}
-            meta = {"Yield": {"row": self.rows[0], "read": self.inbox.read()}}
+            meta = {"Yield": {"row": self.rows[0] if self.rows else self.row, "read": self.inbox.read()}}
             self.inbox.reply(meta, columns, tag, declared)
             self.items, self.rows, self.bytes = [], [], 0
 

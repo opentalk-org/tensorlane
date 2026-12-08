@@ -89,9 +89,16 @@ impl<'a> Column<'a> {
             st.op.exec.batch.as_ref().and_then(|b| b.cost.as_deref()).and_then(|c| batch.column_by_name(c));
         let costs = cost.map(|c| batcher::costs(&take(c, &rows(&misses), None)?)).transpose()?;
         let per_row_timeout = st.op.exec.batch.is_none() && self.policy.timeout.is_some();
+        let rows_per = if per_row_timeout {
+            1
+        } else if misses.len() >= 256 {
+            misses.len()
+        } else {
+            self.limit.rows()
+        };
         let groups = batcher::pack(
             misses.len(),
-            if per_row_timeout { 1 } else { self.limit.rows() },
+            rows_per,
             costs.as_deref(),
             self.limit.capped(st.op.exec.batch.as_ref()).as_ref(),
         );
