@@ -14,8 +14,6 @@ mod ssh;
 mod tls;
 mod views;
 
-pub(crate) use server::snapshots;
-
 use clap::{Arg, ArgAction, ArgMatches, Command, Subcommand};
 use fg_embed::{Client, Config, Embed};
 use fg_model::{Error, Result};

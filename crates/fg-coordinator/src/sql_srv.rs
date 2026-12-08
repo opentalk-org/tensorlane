@@ -349,6 +349,9 @@ pub(crate) mod classify {
         graph: &GraphSpec,
         _heads: &(dyn Fn(&str) -> Option<TableId> + Sync),
     ) -> Result<BTreeMap<String, BTreeSet<(String, String)>>> {
+        if !graph.nodes.values().any(|n| matches!(n, Node::View { .. })) {
+            return Ok(BTreeMap::new());
+        }
         let mut pending = Pending::default();
         for (name, node) in &graph.nodes {
             match (name, node) {

@@ -158,7 +158,10 @@ pub(crate) async fn keymap_lookup<P: Payload>(
     for run in runs.iter().rev() {
         let need: Vec<Key> =
             keys.iter().enumerate().filter(|(i, _)| out[*i].is_none()).map(|(_, &k)| k).collect();
-        if run.tail.is_empty() || need.is_empty() {
+        if need.is_empty() {
+            break;
+        }
+        if run.tail.is_empty() {
             continue;
         }
         let hits = probe_lsm_slice(store, &run.path, run.tail.clone(), &need).await?;

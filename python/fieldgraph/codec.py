@@ -158,6 +158,10 @@ def _fill(inferred: pa.Field, decl: pa.Field | None) -> pa.Field:
 
 def columns(rows: list) -> dict[str, list]:
     """Records (mappings, or objects whose attributes are the fields) as named columns."""
+    if rows and type(rows[0]) is dict:
+        keys = rows[0].keys()
+        if all(type(r) is dict and r.keys() == keys for r in rows):
+            return {k: list(map(itemgetter(k), rows)) for k in keys}
     if not all(type(r) is dict for r in rows):
         rows = [r if isinstance(r, Mapping) else vars(r) for r in rows]
     return {n: list(map(methodcaller("get", n), rows)) for n in dict.fromkeys(_flat(rows))}

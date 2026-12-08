@@ -218,6 +218,7 @@ type Hit = (ArrayRef, Ref, Meta);
 
 pub(crate) struct Hits {
     pub(crate) cache: Vec<File>,
+    cache_by_id: std::collections::HashMap<FileId, usize>,
     runs: Vec<Run>,
     pub(crate) read: Mutex<VecDeque<(FileId, Arc<CellRun>)>>,
     pub(crate) budget: usize,
@@ -227,8 +228,10 @@ impl Hits {
     pub(crate) fn new(_store: &Store, cache: &[File]) -> Hits {
         let run =
             |f: &File| Run { path: storage::edge_obj_path(f.table_id, f.id), tail: f.tail_start..f.tail_end };
+        let cache_by_id = cache.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
         Hits {
             cache: cache.to_vec(),
+            cache_by_id,
             runs: cache.iter().map(run).collect(),
             read: Mutex::default(),
             budget: HIT_BUDGET,
@@ -244,31 +247,37 @@ impl Hits {
 
     pub(crate) async fn values(&self, store: &Store, locs: &[Loc], read: bool) -> Result<Vec<Hit>> {
         let file = |id: FileId| {
-            self.cache
-                .iter()
-                .find(|f| f.id == id)
+            self.cache_by_id
+                .get(&id)
+                .map(|&i| &self.cache[i])
                 .ok_or_else(|| Error::Corrupt(format!("cache entry in unknown file c{}", id.0)))
         };
         let typed = |f: &File| f.value_type.as_deref().and_then(|t| serde_json::from_str::<Field>(t).ok());
-        let held = |id: FileId| self.read.lock().unwrap().iter().any(|r| r.0 == id);
+        let held_has = |id: FileId| self.read.lock().unwrap().iter().any(|r| r.0 == id);
         let wanted: BTreeMap<FileId, &File> =
             locs.iter().map(|l| Ok((l.file, file(l.file)?))).collect::<Result<_>>()?;
         let wanted: Vec<&File> =
-            wanted.into_values().filter(|f| (read || typed(f).is_none()) && !held(f.id)).collect();
+            wanted.into_values().filter(|f| (read || typed(f).is_none()) && !held_has(f.id)).collect();
         let got =
             futures::future::try_join_all(wanted.iter().map(|f| storage::read_cell_run(store, f))).await?;
         let mut held = self.read.lock().unwrap();
         held.extend(wanted.iter().zip(got).map(|(f, run)| (f.id, Arc::new(run))));
-        let value = |l: &Loc| {
+        let held_map: std::collections::HashMap<FileId, &Arc<CellRun>> =
+            held.iter().map(|(id, r)| (*id, r)).collect();
+        let mut types: std::collections::HashMap<FileId, Option<Field>> = Default::default();
+        let mut out = Vec::with_capacity(locs.len());
+        for l in locs {
             let f = file(l.file)?;
             let at = Ref { table: f.table_id, file: f.id, row: l.row };
-            Ok(match (held.iter().find(|r| r.0 == l.file), typed(f)) {
-                (Some((_, r)), _) => (r.values.slice(l.row as usize, l.n as usize), at, r.value_meta.clone()),
-                (None, Some(t)) => (new_null_array(t.data_type(), l.n as usize), at, t.metadata().clone()),
-                (None, None) => return Err(Error::Corrupt(format!("run c{} read, not held", f.id.0))),
-            })
-        };
-        let out = locs.iter().map(value).collect::<Result<Vec<_>>>()?;
+            let hit = match held_map.get(&l.file) {
+                Some(r) => (r.values.slice(l.row as usize, l.n as usize), at, r.value_meta.clone()),
+                None => match types.entry(l.file).or_insert_with(|| typed(f)) {
+                    Some(t) => (new_null_array(t.data_type(), l.n as usize), at, t.metadata().clone()),
+                    None => return Err(Error::Corrupt(format!("run c{} read, not held", f.id.0))),
+                },
+            };
+            out.push(hit);
+        }
         let size = |r: &(FileId, Arc<CellRun>)| r.1.values.get_array_memory_size();
         let mut bytes: usize = held.iter().map(size).sum();
         while bytes > self.budget && held.len() > 1 {

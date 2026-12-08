@@ -313,3 +313,5 @@ CREATE INDEX IF NOT EXISTS files_table_version ON files (table_id, version, reti
 CREATE INDEX IF NOT EXISTS files_table_retired ON files (table_id, retired, version);
 CREATE INDEX IF NOT EXISTS files_computed ON files (table_id, version, column_name) WHERE column_name IS NOT NULL;
 CREATE INDEX IF NOT EXISTS files_ext ON files (table_id) WHERE retired IS NULL AND instr(extra, 'ext_parquet') > 0;
+CREATE INDEX IF NOT EXISTS files_op_key ON files (op_key) WHERE retired IS NULL;
+CREATE INDEX IF NOT EXISTS files_table_fragment ON files (table_id, fragment, version);

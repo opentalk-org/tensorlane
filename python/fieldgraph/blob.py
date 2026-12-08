@@ -163,7 +163,7 @@ class Blob(_Base):
         if self._filled or "r" not in mode:
             return open(self._local, mode, buffering, encoding, errors, newline)
         raw = _Raw(self)
-        reader = io.BufferedReader(raw, (64 << 10) if raw._local is not None else READ_AHEAD)
+        reader = io.BufferedReader(raw, (1 << 20) if raw._local is not None else READ_AHEAD)
         return reader if "b" in mode else io.TextIOWrapper(reader, encoding, errors, newline)
 
     def read_bytes(self) -> bytes:

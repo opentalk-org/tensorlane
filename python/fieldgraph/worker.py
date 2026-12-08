@@ -123,11 +123,11 @@ async def _call(inbox: Inbox, call: dict, args) -> tuple | None:
     resume = _resume_type(o)
     seed_all(call["seed"])
     inbox.streams = list(call.get("streams", o.streams))
-    sync = threading.current_thread() is not threading.main_thread()  # `serve_stream` threads sync calls
+    is_async = inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn)
     named = args.schema if args is not None else ()
     once = {f.name for f in named if b"fg.constant" in (f.metadata or {})}
     non_const = {f.name for f in named} - {"__fg_seed", "__fg_rank"}
-    plain = sync and not (call.get("batch") or o.yields or inbox.streams) and args is not None
+    plain = not (is_async or call.get("batch") or o.yields or inbox.streams) and args is not None
     if plain and args.schema.get_field_index("__fg_resume") == -1 and not (non_const <= once):
         finished, n, nb = Finished(inbox, o.returns), args.num_rows, args.nbytes
         step = max(64, (1 << 20) // max(1, nb // n)) if n > 128 and nb > (2 << 20) else max(1, n)

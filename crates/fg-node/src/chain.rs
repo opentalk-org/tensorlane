@@ -191,14 +191,17 @@ impl Chain {
     pub fn place(&mut self, body: RecordBatch, at: Option<(&str, u32)>, key: &str) -> Result<RecordBatch> {
         let n = body.num_rows();
         let keyed = body.column_by_name(key).map(|k| cast(k, &DataType::Utf8)).transpose()?;
-        let (mut stamps, mut pos) = (FixedSizeBinaryBuilder::with_capacity(n, 16), vec![]);
+        let (mut stamps, mut pos) = (FixedSizeBinaryBuilder::with_capacity(n, 16), Vec::with_capacity(n));
+        let prefix: Vec<i64> = match self.bucket {
+            Some(b) => [self.latest.as_ref().map_or(&[NEG_INF][..], |p| &p.0), &[b as i64]].concat(),
+            None => vec![self.block, self.k as i64],
+        };
+        let running = self.digest.running();
         for _ in 0..n {
-            let prefix = match self.bucket {
-                Some(b) => [self.latest.as_ref().map_or(&[NEG_INF][..], |p| &p.0), &[b as i64]].concat(),
-                None => vec![self.block, self.k as i64],
-            };
-            pos.push(Pos(prefix).child(self.i as i64));
-            let running = self.digest.running();
+            let mut p = Vec::with_capacity(prefix.len() + 1);
+            p.extend_from_slice(&prefix);
+            p.push(self.i as i64);
+            pos.push(Pos(p));
             stamps.append_value(fg_logic::keys::yield_stamp(&self.prev_key, &running, self.i).0)?;
             self.i += 1;
         }

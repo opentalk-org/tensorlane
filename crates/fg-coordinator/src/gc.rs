@@ -55,6 +55,9 @@ pub(crate) mod keep {
 
     pub(crate) fn reads(col: &str, fragment: FileId, recipes: &[Recipe], files: &[File]) -> String {
         let args = recipes.iter().find(|r| r.column_name == col).map(|r| &r.args.0[..]).unwrap_or(&[]);
+        if !args.iter().any(|a| recipes.iter().any(|r| r.column_name == *a)) {
+            return format!("f{}", fragment.0);
+        }
         let mut parts = vec![format!("f{}", fragment.0)];
         let mut cells: Vec<u64> = files
             .iter()

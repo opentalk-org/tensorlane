@@ -9,7 +9,6 @@ use fg_model::ids::{Domain, Key, Pos};
 use fg_model::wire::{Input, Mark, Msg};
 use fg_model::{Error, Result};
 use futures::stream::{BoxStream, StreamExt};
-use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -80,8 +79,7 @@ impl Range {
                     ("_pos", batch.column(pos).clone()),
                     ("__fg_h", row_stamps(batch)?),
                 ])?;
-                let rows = arrow_array::UInt32Array::from_iter_values(0..batch.num_rows() as u32);
-                Event::Rows { input: *input, batch: take_record_batch(&batch, &rows)?, file: *file }
+                Event::Rows { input: *input, batch, file: *file }
             }
             ev => ev.clone(),
         };

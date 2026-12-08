@@ -94,11 +94,10 @@ impl Projects {
         };
         self.list(key, &root, &config.catalog).await?;
         let (store, catalog) = (config.store.clone(), config.catalog.clone());
-        let c = Coordinator::open(store.clone(), catalog.clone(), self.config.clone()).await?;
+        let c = Coordinator::open(store, catalog, self.config.clone()).await?;
         c.set_projects(self.clone());
         open.insert(key.to_owned(), (c.clone(), config));
         drop(open);
-        tokio::spawn(crate::snapshots(vec![(catalog, store)])); // a catalog snapshots as it opens
         let _ = self.news.send(key.to_owned());
         c.hellos(self.listening.load(Relaxed), tokio::time::Instant::now() + self.config.lease_ttl).await;
         Ok(c)
