@@ -166,7 +166,7 @@ lane = pathlib.Path(sys.argv[3]) / "cold.tlane"
 lane.write_text(
     f'from python({waits_py}) import (heavy)\\n'
     f'type Row {{ id: str\\n x: int }}\\n'
-    f'let t *= Row {{\\n    y $= heavy(t.x, {json.dumps(sys.argv[3])}, {json.dumps(sys.argv[4])})\\n}}\\n'
+    f'let t $~= Row {{\\n    y $= heavy(t.x, {json.dumps(sys.argv[3])}, {json.dumps(sys.argv[4])})\\n}}\\n'
 )
 p = fg.project("cold", store=sys.argv[2])
 p.replace("cold.cold.t", rows(100))
@@ -187,7 +187,7 @@ lane = pathlib.Path(sys.argv[3]).parent / "ctrlc.tlane"
 lane.write_text(
     f'from python({waits_py}) import (held)\\n'
     f'type Row {{ id: str\\n x: int }}\\n'
-    f'let t *= Row {{\\n    y $= held(t.x, {json.dumps(sys.argv[3])})\\n}}\\n'
+    f'let t $~= Row {{\\n    y $= held(t.x, {json.dumps(sys.argv[3])})\\n}}\\n'
 )
 p = fg.project("ctrlc", **dict([sys.argv[2].split("=", 1)]))
 p.replace("ctrlc.ctrlc.t", rows(16))

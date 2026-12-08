@@ -580,3 +580,45 @@ async fn audit_fixes_epack_restart_fences_inline_pin_project_offsets_partial_fol
     assert!(!l1_fences.is_empty());
     assert!(eng.c.fences.lock().unwrap().contains_key(&l1_fences[0].run_ref));
 }
+
+#[tokio::test]
+async fn live_run_ve_snapshot_pin_and_version_as_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_uri = dir.path().join("store").display().to_string();
+    let tlane = dir.path().join("pipe.tlane");
+    std::fs::write(
+        &tlane,
+        "let items $= [{ id: \"1\", x: 10 }, { id: \"2\", x: 3 }]\n\
+         let filtered $= sql`SELECT _id, id, x FROM ${items} WHERE x > 5`\n",
+    )
+    .unwrap();
+    let lane = dir.path().join("pipe.trun");
+    std::fs::write(
+        &lane,
+        format!("import ./pipe.tlane\nproject(\"demo\", store = \"{store_uri}\")\nrun main(filtered)\n"),
+    )
+    .unwrap();
+
+    let embed = crate::Embed::open(crate::Config::at(&store_uri).await.unwrap()).await.unwrap();
+    let opts = crate::lane::LaneRunOpts { project: Some("demo".into()), ..Default::default() };
+    let job = crate::lane::run_file(&embed, &lane, opts).await.unwrap();
+    assert_eq!(embed.wait(&job).await.unwrap(), fg_model::record::JobState::Succeeded);
+
+    let run_id = job.to_string();
+    let ve = VeEngine::open(&store_uri).await.unwrap();
+    ve.pin_run(&run_id, true, 1000).await.unwrap();
+    assert!(ve.catalog.run_snapshot(&run_id).await.unwrap().unwrap().2);
+    let rows = ve.query_sql_at_version(&run_id, "SELECT id, x FROM items ORDER BY x").await.unwrap();
+    assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    let xs = rows[0].column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!((xs.value(0), xs.value(1)), (3, 10));
+
+    let (_, lowered) = crate::lane::lower_file_with_project(&lane, false, &[], Some("demo")).unwrap();
+    crate::lane::snapshot_live_run(&embed, dir.path(), &lowered, job).await;
+    let ve2 = VeEngine::open(&store_uri).await.unwrap();
+    let filt = ve2.query_sql_at_version(&run_id, "SELECT id, x FROM filtered").await.unwrap();
+    assert_eq!(filt.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    assert_eq!(filt[0].column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 10);
+    ve2.pin_run(&run_id, false, 1010).await.unwrap();
+    assert!(!ve2.catalog.run_snapshot(&run_id).await.unwrap().unwrap().2);
+}

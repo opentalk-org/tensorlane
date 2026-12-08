@@ -243,7 +243,8 @@ pub async fn query_ve_sql(store: &Store, tables: &VeTables, sql: &str) -> Batche
     let ctx = df::prelude::SessionContext::new();
     for (name, spec) in tables {
         let p = Arc::new(VeTableProvider { store: store.clone(), spec: spec.clone() });
-        ctx.register_table(name.as_str(), p).map_err(|e| Error::Failed(e.to_string()))?;
+        let tr = df::common::TableReference::bare(name.as_str());
+        ctx.register_table(tr, p).map_err(|e| Error::Failed(e.to_string()))?;
     }
     let df = ctx.sql(sql).await.map_err(|e| Error::Invalid(e.to_string()))?;
     df.collect().await.map_err(|e| Error::Failed(e.to_string()))

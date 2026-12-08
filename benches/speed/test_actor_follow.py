@@ -60,7 +60,7 @@ def following(p, tmp: Path, views: int):
             "namespace base\n"
             f'from python("{SHAPES_PY}") import (one)\n'
             "type Row {\n  id: str\n  x: int\n}\n"
-            "let t *= Row { y $= one(t.x) }\n" + vdefs
+            "let t $~= Row { y $= one(t.x) }\n" + vdefs
         )
         targets_list = ", ".join(["t.y", *(f"v{i}" for i in range(views))])
         trun = f"import ./follow_{views}.tlane\nrun live({targets_list})\n"
@@ -106,7 +106,7 @@ def round_trips(row: str, case, proxy, monkeypatch, tmp_path: Path) -> None:
             "base",
             f'from python("{SHAPES_PY}") import (one)\n'
             "type Row {\n  id: str\n  x: int\n}\n"
-            "let t *= Row { y $= one(t.x) }\n",
+            "let t $~= Row { y $= one(t.x) }\n",
         )
         assert p.run_lane(base_lane, target="t.y").wait(60).status == "succeeded"
         measured = rtts(proxy, lambda: act(p, state["s"]), setup=lambda: state.update(s=setup(p, tmp_path)))

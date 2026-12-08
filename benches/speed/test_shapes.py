@@ -105,8 +105,8 @@ def fanin(p, tmp: Path) -> tuple[str, str]:
     tlane = (
         f'from python("{HERE}") import (merged)\n'
         "type Row {\n  id: str\n  x: int\n}\n"
-        f"let a{i} *= Row\n"
-        f"let b{i} *= Row\n"
+        f"let a{i} $~= Row\n"
+        f"let b{i} $~= Row\n"
         f"let ab{i} $= {{ from merged(stream(a{i}), stream(b{i})) }}\n"
     )
     return write_lane(tmp, ns, tlane), f"ab{i}"
@@ -125,7 +125,7 @@ def expand_cold(p, tmp: Path) -> tuple[str, str]:
         "namespace base\n"
         f'from python("{SHAPES_PY}") import (one, kids)\n'
         "type Row {\n  id: str\n  x: int\n}\n"
-        "let t *= Row { y $= one(t.x) }\n"
+        "let t $~= Row { y $= one(t.x) }\n"
         f"let e{i} $= {{ from[key = none] kids(t.x) }}\n"
     )
     return write_lane(tmp, f"exp{i}", tlane), f"e{i}"
@@ -138,7 +138,7 @@ def resumed(p, tmp: Path, edit=lambda p, tbl: None) -> tuple[str, str]:
     tlane = (
         f'from python("{HERE}") import (counted)\n'
         "type Row {\n  id: str\n  x: int\n}\n"
-        f"let src{i} *= Row\n"
+        f"let src{i} $~= Row\n"
         f'let r{i} $= {{ from counted(stream(src{i}), resume = "seen") }}\n'
     )
     spec = (write_lane(tmp, ns, tlane), f"r{i}")
@@ -153,8 +153,8 @@ def expansion(p, tar: Path, tmp: Path) -> tuple[str, str]:
     p.replace(f"speed.{ns}.x{i}", [{"id": "a", "f": tar}])
     tlane = (
         f'from python("{HERE}") import (members)\n'
-        "type BlobRow {\n  id: str\n  f: any\n}\n"
-        f"let x{i} *= BlobRow\n"
+        "type BlobRow {\n  id: str\n  f: path\n}\n"
+        f"let x{i} $~= BlobRow\n"
         f"let m{i} $= {{ from members(x{i}.f) }}\n"
     )
     return write_lane(tmp, ns, tlane), f"m{i}"
@@ -177,7 +177,7 @@ def round_trips(row: str, case, proxy, monkeypatch, tmp_path: Path) -> None:
             "base",
             f'from python("{SHAPES_PY}") import (one)\n'
             "type Row {\n  id: str\n  x: int\n}\n"
-            "let t *= Row { y $= one(t.x) }\n",
+            "let t $~= Row { y $= one(t.x) }\n",
         )
         RUN(p, (base_lane, "t.y"))
         measured = rtts(proxy, lambda: act(p, state["s"]), setup=lambda: state.update(s=setup(p, tmp_path)))
@@ -262,7 +262,7 @@ def test_ordered_merge_under_skew(monkeypatch, tmp_path):
         "skew",
         f'from python("{HERE}") import (skewed, ordered)\n'
         "type Row {\n  id: str\n  x: int\n}\n"
-        "let t *= Row { y $= skewed(t.x) }\n"
+        "let t $~= Row { y $= skewed(t.x) }\n"
         "let o $= { from ordered(stream(t)) }\n",
     )
     job = p.run_lane(lane)
@@ -285,8 +285,8 @@ def test_cell_run_overlay_read_cost(monkeypatch, tmp_path):
         "overlay",
         f'from python("{HERE}") import (add)\n'
         "type Row {\n  id: str\n  x: int\n}\n"
-        "let t *= Row { y $= add(t.x, t.x) }\n"
-        "let flat *= Row { y $= add(flat.x, flat.x) }\n",
+        "let t $~= Row { y $= add(t.x, t.x) }\n"
+        "let flat $~= Row { y $= add(flat.x, flat.x) }\n",
     )
     trun = "import ./overlay.tlane\nrun both(t.y, flat.y)\n"
     rpath = tmp_path / "overlay.trun"

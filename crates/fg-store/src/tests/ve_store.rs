@@ -37,14 +37,34 @@ async fn group_epack_parquet_stats_masks_and_blob_pack_roundtrip() {
     let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
     let cat = VeCatalog::open_memory().await.unwrap();
 
-    // 1. Group write + read + zone-map stats
+    // 1. Group write + read + zone-map stats (real Lance columnar file ending in LANC!)
     let batch = sample_batch();
     let (g, stats) = write_group(&store, &batch).await.unwrap();
+    let raw_g =
+        store.inner.get(&Path::from(fg_model::edge::group_path(g))).await.unwrap().bytes().await.unwrap();
+    assert!(raw_g.ends_with(b"LANC"), "expected real Lance columnar group file");
     assert_eq!(stats.row_count, 3);
     assert_eq!(stats.min_f64, Some(3.5));
     assert_eq!(stats.max_f64, Some(4.8));
     let back = read_group(&store, g).await.unwrap();
     assert_eq!(back[0].num_rows(), 3);
+    let proj = read_group_projected(&store, g, &["id"]).await.unwrap();
+    assert_eq!(proj[0].num_columns(), 1);
+    assert_eq!(proj[0].schema().field(0).name(), "id");
+
+    // 1a. write_group_with_tail + write_edge_with_tail embed tail bytes in 1 PUT (real Lance)
+    let e0 = Key::derive(Domain::Edge, &[b"e0"]);
+    let (g_tail, _, g_tr, _) = write_group_with_tail(&store, &batch, b"gtail").await.unwrap();
+    assert_eq!(g_tr.end - g_tr.start, 5);
+    assert_eq!(
+        store.get(&Path::from(fg_model::edge::group_path(g_tail)), g_tr).await.unwrap(),
+        &b"gtail"[..]
+    );
+    let (ep_path, _, e_tr) = write_edge_with_tail(&store, e0, g, &batch, b"etail").await.unwrap();
+    let raw_e = store.inner.get(&Path::from(ep_path.as_str())).await.unwrap().bytes().await.unwrap();
+    assert!(raw_e.ends_with(b"LANC"), "expected real Lance columnar edge file");
+    assert_eq!(store.get(&Path::from(ep_path.as_str()), e_tr).await.unwrap(), &b"etail"[..]);
+    assert_eq!(read_edge(&store, e0, g).await.unwrap()[0].num_rows(), 3);
 
     // 1b. compute_all_group_stats covers ALL columns (mos, id, text)
     let all_stats = compute_all_group_stats(g, &batch);
@@ -66,11 +86,18 @@ async fn group_epack_parquet_stats_masks_and_blob_pack_roundtrip() {
     let got = read_epack_edge(&store, &epack_ref, e2, g).await.unwrap();
     assert_eq!(got[0].num_rows(), 3);
 
-    // 3. Supergroup stats written as real Parquet (PAR1 magic) and roundtripped
+    // 3. Supergroup stats written as real typed columnar Parquet (PAR1 magic) and roundtripped
     let sg = Key::derive(Domain::Supergroup, &[&g.0]);
-    write_supergroup_stats(&store, sg, e1, &[stats.clone()]).await.unwrap();
+    write_supergroup_stats(&store, sg, e1, std::slice::from_ref(&stats)).await.unwrap();
     let pq_bytes = store.inner.get(&Path::from(stats_path(sg, e1))).await.unwrap().bytes().await.unwrap();
     assert!(pq_bytes.starts_with(b"PAR1"), "expected Parquet magic in stats file");
+    let st_schema = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(pq_bytes)
+        .unwrap()
+        .schema()
+        .clone();
+    assert_eq!(st_schema.field(0).name(), "group");
+    assert_eq!(st_schema.field(1).name(), "rows");
+    assert_eq!(st_schema.field(4).name(), "min_f64");
     let loaded = read_supergroup_stats(&store, sg, e1).await.unwrap();
     assert_eq!(loaded, vec![stats]);
 
@@ -113,7 +140,8 @@ async fn group_epack_parquet_stats_masks_and_blob_pack_roundtrip() {
     let offs: Vec<u32> = vec![10, 2, 100, 10, 5000, 42];
     let dh = write_spilled_deletion(&store, &offs).await.unwrap();
     let raw_del = store.inner.get(&Path::from(deletion_path(dh))).await.unwrap().bytes().await.unwrap();
-    assert!(raw_del.starts_with(b"FGDZ"), "expected FGDZ zstd delta deletion magic");
+    let bm = roaring::RoaringBitmap::deserialize_from(&raw_del[..]).expect("expected real RoaringBitmap");
+    assert_eq!(bm.iter().collect::<Vec<u32>>(), vec![2, 10, 42, 100, 5000]);
     assert_eq!(read_spilled_deletion(&store, dh).await.unwrap(), vec![2, 10, 42, 100, 5000]);
 
     // 7. Persisted ChildEndOffsets (FGCO + Zstd delta-u64)
@@ -212,6 +240,12 @@ async fn fenced_gc_budgeted_run_parquet_split_and_orphan_age() {
     record_run_snapshot(&store, &cat, "run-2", "demo", big.clone(), false, 1400).await.unwrap();
     let run_raw = store.inner.get(&Path::from(run_path("run-2"))).await.unwrap().bytes().await.unwrap();
     assert!(run_raw.starts_with(b"PAR1"), "expected Parquet magic in spilled run snapshot");
+    let run_schema = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(run_raw)
+        .unwrap()
+        .schema()
+        .clone();
+    let col_names: Vec<&str> = run_schema.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(col_names, vec!["table_name", "group_hash", "rows", "base_cols", "edges_json", "epack_ref"]);
     assert_eq!(load_run_snapshot(&store, &cat, "run-2").await.unwrap(), Some(big));
 
     // split_byte_bounded respects MIN_GROUP_ROWS and caps at MAX_GROUP_ROWS

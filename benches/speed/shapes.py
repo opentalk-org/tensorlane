@@ -152,7 +152,7 @@ def define(shape: str, p, n: int, tmp: Path):
         a.add(0).result(30)  # calls/s of a running session
         return lambda: [c.result(30) for c in list(map(a.add, [1] * n))]
     if shape == "follow":
-        path = _write_lane(tmp, "shape", imp("one") + row_ty + "let t *= Row { y $= one(t.x) }\n")
+        path = _write_lane(tmp, "shape", imp("one") + row_ty + "let t $~= Row { y $= one(t.x) }\n")
         assert p.run_lane(path, target="t.y").wait(60).status == "succeeded"
         job = p.run_lane(path, target="t.y", follow=True)
         done = lambda: sum(r["done"] + r["cached"] for r in job.progress().to_pylist())
@@ -171,7 +171,7 @@ def define(shape: str, p, n: int, tmp: Path):
         )
         return run_lane(_write_lane(tmp, "shape", tlane), target="samples")
     if shape == "ranks":
-        tlane = imp("ranked") + row_ty + "let t *= Row\nlet ro $= { from ranked(stream(t.x)) }\n"
+        tlane = imp("ranked") + row_ty + "let t $~= Row\nlet ro $= { from ranked(stream(t.x)) }\n"
         trun = "import ./shape.tlane\nworker ranks(ops = [ranked], count = 2)\nrun main(ro)\n"
         return run_lane(_write_lane(tmp, "shape", tlane, trun), target="main")
     if shape == "blobs":
@@ -179,59 +179,59 @@ def define(shape: str, p, n: int, tmp: Path):
         [f.write_bytes(bytes([i % 256]) * 4096) for i, f in enumerate(files)]
         p.replace("matrix.shape.b", [{"id": str(i), "f": f} for i, f in enumerate(files)])
         tlane = (
-            imp("head") + "type BlobRow {\n  id: str\n  f: any\n}\nlet b *= BlobRow { head $= head(b.f) }\n"
+            imp("head") + "type BlobRow {\n  id: str\n  f: path\n}\nlet b $~= BlobRow { head $= head(b.f) }\n"
         )
         return run_lane(_write_lane(tmp, "shape", tlane), target="b.head")
     if shape == "batch":
-        tlane = imp("halves") + row_ty + "let t *= Row { b $= halves(t.x) }\n"
+        tlane = imp("halves") + row_ty + "let t $~= Row { b $= halves(t.x) }\n"
         trun = "import ./shape.tlane\ntune halves(batch = Batch(max_items = 4096))\nrun main(t.b)\n"
         return run_lane(_write_lane(tmp, "shape", tlane, trun), target="main")
 
     row_fn = "same" if B else "one"
     specs = {
-        "row": (imp(row_fn) + row_ty + f"let t *= Row {{ y $= {row_fn}(t.x) }}\n", "t.y"),
-        "expand": (imp("kids") + row_ty + "let t *= Row\nlet o $= { from[key = none] kids(t.x) }\n", "o"),
-        "reduce": (imp("total") + row_ty + "let t *= Row\nlet total_val $= total(stream(t))\n", "total_val"),
-        "stream": (imp("pairs") + row_ty + "let t *= Row\nlet o $= { from pairs(stream(t)) }\n", "o"),
+        "row": (imp(row_fn) + row_ty + f"let t $~= Row {{ y $= {row_fn}(t.x) }}\n", "t.y"),
+        "expand": (imp("kids") + row_ty + "let t $~= Row\nlet o $= { from[key = none] kids(t.x) }\n", "o"),
+        "reduce": (imp("total") + row_ty + "let t $~= Row\nlet total_val $= total(stream(t))\n", "total_val"),
+        "stream": (imp("pairs") + row_ty + "let t $~= Row\nlet o $= { from pairs(stream(t)) }\n", "o"),
         "row_stream": (
             imp("below")
             + row_ty
             + small_ty
-            + "let s *= Small\nlet t *= Row { z $= below(t.x, stream(s)) }\n",
+            + "let s $~= Small\nlet t $~= Row { z $= below(t.x, stream(s)) }\n",
             "t.z",
         ),
         "expand_stream": (
             imp("matches")
             + row_ty
             + small_ty
-            + "let s *= Small\nlet t *= Row\nlet e $= { from[key = none] matches(t.x, stream(s)) }\n",
+            + "let s $~= Small\nlet t $~= Row\nlet e $= { from[key = none] matches(t.x, stream(s)) }\n",
             "e",
         ),
         "value": (imp("const") + f"let v $= const({n})\n", "v"),
         "source": (imp("count_to") + f"let src $= {{ from count_to({n}) }}\n", "src"),
         "set_view": (
-            row_ty + "let t *= Row\nlet g $= sql`SELECT k AS _id, count(*) AS n FROM ${t} GROUP BY k`\n",
+            row_ty + "let t $~= Row\nlet g $= sql`SELECT k AS _id, count(*) AS n FROM ${t} GROUP BY k`\n",
             "g",
         ),
         "row_view": (
-            row_ty + "let t *= Row\nlet w $= sql`SELECT _id, x * 2 AS z FROM ${t}`\n",
+            row_ty + "let t $~= Row\nlet w $= sql`SELECT _id, x * 2 AS z FROM ${t}`\n",
             "w",
         ),
         "live_join": (
             row_ty
             + small_ty
-            + "let t *= Row\nlet s *= Small\n"
+            + "let t $~= Row\nlet s $~= Small\n"
             + "let j $= sql`SELECT t._id, t.x, s.x AS sx FROM ${t} t JOIN ${s} s ON s._id = t.k`\n",
             "j",
         ),
         "by": (
-            imp("running") + row_ty + 'let t *= Row\nlet byo $= { from running(stream(t, by = "k")) }\n',
+            imp("running") + row_ty + 'let t $~= Row\nlet byo $= { from running(stream(t, by = "k")) }\n',
             "byo",
         ),
         "chain": (
             imp("relay")
             + row_ty
-            + "let t *= Row\n"
+            + "let t $~= Row\n"
             + "let ca $= { from relay(stream(t)) }\n"
             + "let cb $= { from relay(stream(ca)) }\n"
             + "let cc $= { from relay(stream(cb)) }\n",
@@ -357,7 +357,7 @@ def child(shape: str, n: int, store: str, tmp: str, phase: str) -> None:
             "warm",
             f'from python("{SHAPES_PY}") import (one)\n'
             "type Warm {\n  id: str\n  x: int\n}\n"
-            "let warm *= Warm { y $= one(warm.x) }\n",
+            "let warm $~= Warm { y $= one(warm.x) }\n",
         )
         assert p.run_lane(warm_lane, target="warm.y").wait(60).status == "succeeded"
     act = define(shape, p, n, Path(tmp))

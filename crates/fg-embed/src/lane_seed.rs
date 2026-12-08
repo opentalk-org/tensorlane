@@ -15,36 +15,29 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Load and merge zero or more `.tvar` files in order (later files override earlier ones).
 pub fn load_tvar_files(paths: &[PathBuf]) -> Result<TvarBindings> {
     let mut merged = TvarBindings::default();
     for path in paths {
-        let vars = fg_lane::load_tvar_file(path).map_err(|e| Error::Invalid(e.to_string()))?;
-        merged.merge(vars);
+        merged.merge(fg_lane::load_tvar_file(path).map_err(|e| Error::Invalid(e.to_string()))?);
     }
     Ok(merged)
 }
-
-/// Convert JSON text (object, array of objects, or JSON lines) into an Arrow `RecordBatch`.
 pub fn json_to_batch(input: &str) -> Result<RecordBatch> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
+    let t = input.trim();
+    if t.is_empty() {
         return Err(Error::Invalid("JSON input is empty".into()));
     }
-    let values: Vec<Value> = match serde_json::from_str::<Value>(trimmed) {
+    let values: Vec<Value> = match serde_json::from_str::<Value>(t) {
         Ok(Value::Array(arr)) => arr,
         Ok(v @ Value::Object(_)) => vec![v],
-        _ => trimmed
+        _ => t
             .lines()
             .filter(|l| !l.trim().is_empty())
             .map(|l| serde_json::from_str(l).map_err(|e| Error::Invalid(format!("JSON line: {e}"))))
-            .collect::<Result<Vec<Value>>>()?,
+            .collect::<Result<_>>()?,
     };
     json_values_to_batch(&values)
 }
-
-/// Convert a non-empty slice of JSON values into an Arrow `RecordBatch`.
-/// Primitive values are wrapped as `{"value": v}` (matching `.lane` literal root tables).
 pub fn json_values_to_batch(values: &[Value]) -> Result<RecordBatch> {
     if values.is_empty() {
         return Err(Error::Invalid("JSON input has no rows".into()));
@@ -65,120 +58,87 @@ pub fn json_values_to_batch(values: &[Value]) -> Result<RecordBatch> {
         .build(Cursor::new(&ndjson))
         .map_err(|e| Error::Invalid(format!("read JSON batch: {e}")))?;
     let batches: Vec<RecordBatch> = reader
-        .collect::<std::result::Result<Vec<_>, _>>()
+        .collect::<std::result::Result<_, _>>()
         .map_err(|e| Error::Invalid(format!("decode JSON batch: {e}")))?;
     arrow_select::concat::concat_batches(&schema, &batches).map_err(Into::into)
 }
-
-/// Convert Arrow `RecordBatch`es into JSON objects (preserving explicit nulls).
 pub fn batches_to_json(batches: &[RecordBatch]) -> Result<Vec<Value>> {
     let mut buf = Vec::new();
-    let mut writer = arrow_json::WriterBuilder::new()
+    let mut w = arrow_json::WriterBuilder::new()
         .with_explicit_nulls(true)
         .build::<_, arrow_json::writer::LineDelimited>(&mut buf);
     for b in batches {
-        writer.write(b)?;
+        w.write(b)?;
     }
-    writer.finish()?;
-    let text = String::from_utf8(buf).map_err(|e| Error::Failed(format!("json utf8: {e}")))?;
-    text.lines()
+    w.finish()?;
+    String::from_utf8(buf)
+        .map_err(|e| Error::Failed(format!("json utf8: {e}")))?
+        .lines()
         .filter(|l| !l.is_empty())
         .map(|l| serde_json::from_str(l).map_err(|e| Error::Failed(format!("json decode: {e}"))))
         .collect()
 }
-
-/// Read Arrow `RecordBatch`es for a `TableSeed` (`Inline`, `Jsonl`, or `Parquet`).
 pub fn load_seed_batches(seed: &TableSeed) -> Result<Vec<RecordBatch>> {
     match seed {
         TableSeed::Inline(rows) => {
-            if rows.is_empty() {
-                Ok(vec![])
-            } else {
-                Ok(vec![json_values_to_batch(rows)?])
-            }
+            Ok(if rows.is_empty() { vec![] } else { vec![json_values_to_batch(rows)?] })
         }
         TableSeed::Jsonl(path) => read_jsonl_batches(path),
         TableSeed::Parquet(spec) => read_parquet_batches(Path::new(spec)),
-        TableSeed::Store(ptr) => Err(Error::Invalid(format!(
-            "from_store({ptr:?}) is a mutable store pointer resolved at runtime, not static seed batches"
-        ))),
+        TableSeed::Store(ptr) => Err(Error::Invalid(format!("from_store({ptr:?}) is resolved at runtime"))),
     }
 }
-
 fn read_jsonl_batches(path: &Path) -> Result<Vec<RecordBatch>> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| Error::Invalid(format!("read JSONL seed {}: {e}", path.display())))?;
-    let values: Vec<Value> = text
+    let text =
+        std::fs::read_to_string(path).map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
+    let vals: Vec<Value> = text
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| {
-            serde_json::from_str(l)
-                .map_err(|e| Error::Invalid(format!("parse JSONL seed {}: {e}", path.display())))
-        })
+        .map(|l| serde_json::from_str(l).map_err(|e| Error::Invalid(format!("{}: {e}", path.display()))))
         .collect::<Result<_>>()?;
-    if values.is_empty() {
-        return Ok(vec![]);
-    }
-    Ok(vec![json_values_to_batch(&values)?])
+    Ok(if vals.is_empty() { vec![] } else { vec![json_values_to_batch(&vals)?] })
 }
-
 fn read_parquet_batches(path: &Path) -> Result<Vec<RecordBatch>> {
-    let file =
-        File::open(path).map_err(|e| Error::Invalid(format!("open Parquet seed {}: {e}", path.display())))?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
-        .map_err(|e| Error::Invalid(format!("read Parquet seed {}: {e}", path.display())))?;
-    let reader = builder
-        .build()
-        .map_err(|e| Error::Invalid(format!("build Parquet reader {}: {e}", path.display())))?;
-    let mut batches = Vec::new();
-    for batch in reader {
-        let batch =
-            batch.map_err(|e| Error::Invalid(format!("decode Parquet seed {}: {e}", path.display())))?;
-        if batch.num_rows() > 0 {
-            batches.push(batch);
-        }
-    }
-    Ok(batches)
+    let inv = |e: &dyn std::fmt::Display| Error::Invalid(format!("{}: {e}", path.display()));
+    let file = File::open(path).map_err(|e| inv(&e))?;
+    let reader =
+        ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| inv(&e))?.build().map_err(|e| inv(&e))?;
+    reader
+        .filter_map(|b| match b {
+            Ok(b) if b.num_rows() > 0 => Some(Ok(b)),
+            Ok(_) => None,
+            Err(e) => Some(Err(inv(&e))),
+        })
+        .collect()
 }
-
 pub use crate::lane_status::check_overwrite_guards;
-
-/// Assign deterministic `_id`s to inline literal rows (preserving explicit `_id`/`id`, otherwise
-/// content-hashing the canonical JSON row with BLAKE3 and disambiguating exact duplicates).
 fn prepare_inline_rows(rows: &[Value]) -> Vec<(String, Value)> {
-    let mut dup_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut out = Vec::with_capacity(rows.len());
+    let (mut dups, mut out) = (BTreeMap::<String, usize>::new(), Vec::with_capacity(rows.len()));
     for v in rows {
         let mut obj = match v {
             Value::Object(m) => m.clone(),
             other => Map::from_iter([("value".into(), other.clone())]),
         };
-        let has_sys_id = obj.get("_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
-        let has_user_id = obj.get("id").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
-        let id = if has_sys_id {
-            obj.get("_id").and_then(Value::as_str).unwrap().to_string()
-        } else if has_user_id {
-            obj.get("id").and_then(Value::as_str).unwrap().to_string()
-        } else {
-            let canon = serde_json::to_string(&obj).unwrap_or_default();
-            let base = format!("lit_{}", Key::derive(Domain::Id, &[canon.as_bytes()]));
-            let count = dup_counts.entry(base.clone()).or_insert(0);
-            *count += 1;
-            let generated = if *count == 1 { base } else { format!("{base}#{}", *count) };
-            obj.insert("_id".into(), Value::String(generated.clone()));
-            generated
-        };
+        let pick = |k| obj.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        let id = pick("_id").or_else(|| pick("id")).unwrap_or_else(|| {
+            let base = format!(
+                "lit_{}",
+                Key::derive(Domain::Id, &[serde_json::to_string(&obj).unwrap_or_default().as_bytes()])
+            );
+            let c = dups.entry(base.clone()).or_insert(0);
+            *c += 1;
+            let gid = if *c == 1 { base } else { format!("{base}#{c}") };
+            obj.insert("_id".into(), Value::String(gid.clone()));
+            gid
+        });
         out.push((id, Value::Object(obj)));
     }
     out
 }
-
 fn inline_row_matches(existing: &Map<String, Value>, desired: &Map<String, Value>) -> bool {
     desired.iter().filter(|(k, _)| k.as_str() != "_id").all(|(k, v)| existing.get(k) == Some(v))
 }
 
-/// Incrementally sync an inline literal or `.tvar` inline seed table against the store:
-/// appends only new rows, upserts only changed rows, deletes only removed rows, and does 0 writes on no-op.
 async fn sync_inline_rows(
     client: &Client,
     table_name: &str,
@@ -188,67 +148,57 @@ async fn sync_inline_rows(
 ) -> Result<()> {
     let prepared = prepare_inline_rows(rows);
     let quoted = format!("\"{}\"", table_name.replace('"', "\"\""));
-    let existing_batches =
+    let existing =
         if should_replace { None } else { client.sql(&format!("SELECT * FROM {quoted}")).await.ok() };
-
-    let Some(batches) = existing_batches else {
+    let Some(batches) = existing else {
         topts.create_only = false;
-        if prepared.is_empty() {
-            client.rpc(Rpc::Declare { table: table_name.to_string(), options: topts }, vec![]).await?;
+        let (rpc, bs) = if prepared.is_empty() {
+            (Rpc::Declare { table: table_name.into(), options: topts }, vec![])
         } else {
             let vals: Vec<Value> = prepared.into_iter().map(|(_, v)| v).collect();
-            let batch = json_values_to_batch(&vals)?;
-            client.rpc(Rpc::Define { table: table_name.to_string(), options: topts }, vec![batch]).await?;
-        }
+            (Rpc::Define { table: table_name.into(), options: topts }, vec![json_values_to_batch(&vals)?])
+        };
+        client.rpc(rpc, bs).await?;
         return Ok(());
     };
-
-    let existing_json = batches_to_json(&batches)?;
-    let mut existing_by_id: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
-    for row in existing_json {
+    let mut by_id = BTreeMap::<String, Map<String, Value>>::new();
+    for row in batches_to_json(&batches)? {
         if let Value::Object(m) = row
             && let Some(id) = m.get("_id").and_then(Value::as_str)
         {
-            existing_by_id.insert(id.to_string(), m);
+            by_id.insert(id.to_owned(), m);
         }
     }
-
-    let mut desired_ids: BTreeSet<String> = BTreeSet::new();
-    let mut to_append: Vec<Value> = Vec::new();
-    let mut to_upsert: Vec<Value> = Vec::new();
+    let (mut desired, mut to_append, mut to_upsert) = (BTreeSet::new(), vec![], vec![]);
     for (id, val) in &prepared {
-        desired_ids.insert(id.clone());
-        match existing_by_id.get(id) {
+        desired.insert(id.clone());
+        match by_id.get(id) {
             None => to_append.push(val.clone()),
-            Some(prev) => {
-                if let Value::Object(des) = val
-                    && !inline_row_matches(prev, des)
-                {
-                    to_upsert.push(val.clone());
-                }
+            Some(prev) if matches!(val, Value::Object(d) if !inline_row_matches(prev, d)) => {
+                to_upsert.push(val.clone())
             }
+            _ => {}
         }
     }
-    let to_delete: Vec<String> =
-        existing_by_id.keys().filter(|id| !desired_ids.contains(*id)).cloned().collect();
-
+    let to_delete: Vec<String> = by_id.keys().filter(|id| !desired.contains(*id)).cloned().collect();
     if !to_delete.is_empty() {
-        client.rpc(Rpc::Delete { table: table_name.to_string(), ids: to_delete }, vec![]).await?;
+        client.rpc(Rpc::Delete { table: table_name.into(), ids: to_delete }, vec![]).await?;
     }
-    if !to_append.is_empty() {
-        let batch = json_values_to_batch(&to_append)?;
-        if client.rpc(Rpc::Append { table: table_name.to_string() }, vec![batch]).await.is_err() {
-            // Schema evolved (e.g. new inline column) -> redefine cleanly.
-            topts.create_only = false;
-            let vals: Vec<Value> = prepared.into_iter().map(|(_, v)| v).collect();
-            let full = json_values_to_batch(&vals)?;
-            client.rpc(Rpc::Define { table: table_name.to_string(), options: topts }, vec![full]).await?;
-            return Ok(());
-        }
+    if !to_append.is_empty()
+        && client
+            .rpc(Rpc::Append { table: table_name.into() }, vec![json_values_to_batch(&to_append)?])
+            .await
+            .is_err()
+    {
+        topts.create_only = false;
+        let vals: Vec<Value> = prepared.into_iter().map(|(_, v)| v).collect();
+        client
+            .rpc(Rpc::Define { table: table_name.into(), options: topts }, vec![json_values_to_batch(&vals)?])
+            .await?;
+        return Ok(());
     }
     if !to_upsert.is_empty() {
-        let batch = json_values_to_batch(&to_upsert)?;
-        client.rpc(Rpc::Upsert { table: table_name.to_string() }, vec![batch]).await?;
+        client.rpc(Rpc::Upsert { table: table_name.into() }, vec![json_values_to_batch(&to_upsert)?]).await?;
     }
     Ok(())
 }
@@ -268,12 +218,8 @@ async fn sync_external_parquet(
         None => cat.create_table(table_name).await?,
     };
     let head = cat.head(tid).await?;
-    let existing = match head {
-        Some(h) => cat.files(tid, h).await?,
-        None => vec![],
-    };
-    let mut keep_by_key: BTreeMap<(String, String), fg_model::record::File> = BTreeMap::new();
-    let mut live_ext: Vec<fg_model::record::File> = Vec::new();
+    let existing = if let Some(h) = head { cat.files(tid, h).await? } else { vec![] };
+    let (mut keep_by_key, mut live_ext) = (BTreeMap::new(), Vec::new());
     for f in existing {
         if f.id == f.fragment
             && f.retired.is_none()

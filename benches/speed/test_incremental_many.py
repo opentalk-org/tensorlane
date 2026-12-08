@@ -77,7 +77,7 @@ type Row {{
   g: int
 }}
 
-let t *= Row {{
+let t $~= Row {{
   y $= plus(t.x)
 }}
 """
@@ -144,7 +144,7 @@ type Row {{
   g: int
 }}
 
-let warm *= Row {{
+let warm $~= Row {{
   y $= warm(warm.x)
 }}
 """
@@ -168,7 +168,7 @@ type Row {{
   g: int
 }}
 
-let t *= Row {{
+let t $~= Row {{
 {chr(10).join(cols)}
 }}
 """
@@ -232,7 +232,7 @@ type Wide {{
 {fields}
 }}
 
-let t *= Wide {{
+let t $~= Wide {{
   y $= total([{args}])
 }}
 """
@@ -245,7 +245,7 @@ type Cell {{
   b: bytes
 }}
 
-let t *= Cell {{
+let t $~= Cell {{
   y $= size(t.b)
 }}
 """

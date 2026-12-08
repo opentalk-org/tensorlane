@@ -35,6 +35,7 @@ parquet.workspace = true
 rayon.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true
+roaring.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

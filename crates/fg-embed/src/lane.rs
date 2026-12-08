@@ -312,6 +312,97 @@ async fn run_lowered_in(
         other => Err(unexpected(&other)),
     }
 }
+fn resolve_ve_store(base: &Path, low: &Lowered) -> Option<String> {
+    let home = || {
+        let p = low.project.as_deref()?;
+        std::env::var("HOME").ok().map(|h| Path::new(&h).join(".fieldgraph").join(p).display().to_string())
+    };
+    let raw = low
+        .default_store
+        .clone()
+        .or_else(|| std::env::var("FG_STORE").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(home)?;
+    if ["http://", "https://"].iter().any(|p| raw.starts_with(p)) {
+        return None;
+    }
+    let rel = !raw.contains("://") && Path::new(&raw).is_relative();
+    Some(if rel { base.join(&raw).display().to_string() } else { raw })
+}
+fn now_ms() -> i64 {
+    std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as i64
+}
+/// Snapshot non-system tables of a live `fg run` into `VeEngine` for `fg pin` / `FOR VERSION AS OF`.
+pub async fn snapshot_live_run(client: &Client, base: &Path, lowered: &Lowered, job: JobId) {
+    let Some(res) = resolve_ve_store(base, lowered) else { return };
+    if let Ok(ve) = crate::ve_engine::VeEngine::open(&res).await {
+        snapshot_ve_tables(&ve, client, lowered, job, now_ms(), true).await;
+    }
+}
+async fn snapshot_ve_tables(
+    ve: &crate::ve_engine::VeEngine,
+    client: &Client,
+    low: &Lowered,
+    job: JobId,
+    now: i64,
+    prefer_live: bool,
+) {
+    let ok = |t: &str| !t.starts_with("fg.") && !t.starts_with('_');
+    let mut tbls: BTreeMap<String, String> = low
+        .seeds
+        .iter()
+        .filter(|(t, _)| ok(t))
+        .map(|(t, s)| (t.clone(), if let TableSeed::Store(u) = s { u.clone() } else { t.clone() }))
+        .collect();
+    for t in low.tables.iter().filter(|t| ok(&t.name)) {
+        tbls.entry(t.name.clone()).or_insert_with(|| t.name.clone());
+    }
+    for n in low.graph.nodes.keys() {
+        if let fg_logic::ir::Name::View(v) = n
+            && ok(v)
+        {
+            tbls.entry(v.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    let mut snap: fg_store::ve_sql::VeRunSnapshot = BTreeMap::new();
+    for (tbl, src) in tbls {
+        let empty = BTreeMap::new();
+        let mut b = if prefer_live {
+            vec![]
+        } else {
+            ve.build_group_bindings(&src, &[], &empty).await.unwrap_or_default()
+        };
+        if b.is_empty()
+            && let Ok(bs) = client.sql(&format!("SELECT * FROM {} LIMIT 10000", quote_ident(&tbl))).await
+        {
+            let tgt = if prefer_live { format!("{src}@{job}") } else { src.clone() };
+            let mut cols = vec![];
+            for batch in bs.iter().filter(|b| b.num_rows() > 0) {
+                if cols.is_empty() {
+                    cols = batch.schema().fields().iter().map(|f| f.name().clone()).collect();
+                }
+                let _ = ve.upsert_source(&tgt, vec![], Some(batch), now).await;
+            }
+            if !cols.is_empty() {
+                b = ve.build_group_bindings(&tgt, &cols, &empty).await.unwrap_or_default();
+            }
+        }
+        if b.is_empty() && prefer_live {
+            b = ve.build_group_bindings(&src, &[], &empty).await.unwrap_or_default();
+        }
+        if !b.is_empty() {
+            snap.insert(tbl.clone(), b.clone());
+            for (loc, _) in low.table_names.iter().filter(|(l, s)| *s == &tbl && *l != &tbl) {
+                snap.entry(loc.clone()).or_insert_with(|| b.clone());
+            }
+        }
+    }
+    if let Ok(p) = serde_json::to_vec(&snap) {
+        let (jid, proj) = (job.to_string(), low.project.as_deref().unwrap_or("default"));
+        let pinned = ve.catalog.run_snapshot(&jid).await.ok().flatten().is_some_and(|x| x.2);
+        let _ =
+            fg_store::ve_store::record_run_snapshot(&ve.store, &ve.catalog, &jid, proj, p, pinned, now).await;
+    }
+}
 async fn record_ve_run_metadata(
     client: &Client,
     base: &Path,
@@ -320,32 +411,9 @@ async fn record_ve_run_metadata(
     keep: &[String],
     job: JobId,
 ) {
-    let proj = lowered.project.as_deref().unwrap_or("default");
-    let home_st = || {
-        lowered.project.as_deref().and_then(|p| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| Path::new(&h).join(".fieldgraph").join(p).display().to_string())
-        })
-    };
-    let Some(raw) = lowered
-        .default_store
-        .clone()
-        .or_else(|| std::env::var("FG_STORE").ok().filter(|s| !s.trim().is_empty()))
-        .or_else(home_st)
-    else {
-        return;
-    };
-    if ["s3://", "gs://", "http://", "https://", "az://"].iter().any(|p| raw.starts_with(p)) {
-        return;
-    }
-    let resolved = if !raw.contains("://") && Path::new(&raw).is_relative() {
-        base.join(&raw).display().to_string()
-    } else {
-        raw
-    };
+    let Some(resolved) = resolve_ve_store(base, lowered) else { return };
     let Ok(ve) = crate::ve_engine::VeEngine::open(&resolved).await else { return };
-    let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as i64;
+    let now = now_ms();
     if !keep.is_empty()
         && let Some(rep) = rep
         && let Ok(bs) = client.sql("SELECT name, op_key FROM fg.ops WHERE current = true").await
@@ -385,19 +453,7 @@ async fn record_ve_run_metadata(
             .collect();
         let _ = ve.commit_ops(ops, now).await;
     }
-    let mut snap: fg_store::ve_sql::VeRunSnapshot = BTreeMap::new();
-    for (tbl, seed) in &lowered.seeds {
-        if let TableSeed::Store(src) = seed
-            && let Ok(b) = ve.build_group_bindings(src, &[], &BTreeMap::new()).await
-        {
-            snap.insert(tbl.clone(), b);
-        }
-    }
-    if let Ok(p) = serde_json::to_vec(&snap) {
-        let jid = job.to_string();
-        let _ =
-            fg_store::ve_store::record_run_snapshot(&ve.store, &ve.catalog, &jid, proj, p, false, now).await;
-    }
+    snapshot_ve_tables(&ve, client, lowered, job, now, false).await;
 }
 
 async fn open_scratch(project: Option<&str>) -> Result<(tempfile::TempDir, Embed)> {

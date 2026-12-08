@@ -193,6 +193,7 @@ impl Shared {
         let Ok(tables) = self.catalog.tables().await else { return };
         lease.state.stores = tables.into_iter().filter_map(|t| Some((t.id, t.store?))).collect();
         lease.state.manifests = fg_store::tables::manifest_files(&self.store, &lease.lance).await;
+        populate_root_fences(&mut lease.state);
         let node = self.fleet.lock().unwrap().leases.get(&g).map(|h| h.node);
         if let Some(h) = lease.env.bundle.as_deref()
             && lease.env.bundle_at.is_none()
@@ -310,6 +311,20 @@ impl Shared {
     pub(crate) fn lease_stream(&self, g: GenId) -> Option<Arc<Stream>> {
         self.fleet.lock().unwrap().leases.get(&g).and_then(|h| h.stream.clone())
     }
+}
+
+fn populate_root_fences(s: &mut fg_model::wire::LeaseState) {
+    s.root_fences.clear();
+    let enc = |r: &fg_model::wire::RunRef| {
+        let v = serde_json::json!({
+            "file_id": r.file.0, "tail_start": r.tail.start, "tail_end": r.tail.end, "rows": r.rows
+        });
+        serde_json::to_vec(&v).ok().filter(|b| b.len() <= 65_536)
+    };
+    let ids = s.id_runs.iter().map(|r| (format!("_id/{}/{}", r.table.0, r.file.0), r));
+    let cache =
+        s.cache.iter().flat_map(|(k, rs)| rs.iter().map(move |r| (format!("cache/{k}/{}", r.file.0), r)));
+    s.root_fences.extend(ids.chain(cache).filter_map(|(k, r)| Some((k, enc(r)?))));
 }
 
 async fn send_all(sends: Vec<(Arc<Stream>, Msg)>) {

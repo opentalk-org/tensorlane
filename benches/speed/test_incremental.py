@@ -170,7 +170,7 @@ type Row {{
   g: int
 }}
 
-let t *= Row {{
+let t $~= Row {{
   y $= plus(t.x)
 }}
 """
@@ -302,7 +302,7 @@ type Row {{
   g: int
 }}
 
-let t *= Row {{
+let t $~= Row {{
   y $= plus(t.x)
 }}
 
@@ -385,7 +385,7 @@ type Row {{
   g: int
 }}
 
-let t *= Row {{
+let t $~= Row {{
   a $= first(t.x)
   b $= mid(t.a)
   c $= last(t.b)
@@ -419,11 +419,11 @@ type Row {{
   g: int
 }}
 
-let clean *= Row {{
+let clean $~= Row {{
   y $= tagged(clean.x, "{logs[0]}")
 }}
 
-let lossy *= Row {{
+let lossy $~= Row {{
   y $= tagged(lossy.x, "{logs[1]}")
 }}
 """

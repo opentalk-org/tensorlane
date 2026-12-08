@@ -94,7 +94,7 @@ def test_per_row_overhead_vs_plain_script(monkeypatch, tmp_path):
     lane.write_text(
         'from python("./ops.py") import (one)\n'
         "type Row { id: str\n x: int }\n"
-        "let t *= Row {\n    y $= one(t.x)\n}\n"
+        "let t $~= Row {\n    y $= one(t.x)\n}\n"
     )
     p.replace("speed.pipe.t", [{"id": str(i), "x": i} for i in range(n)])
     start = time.perf_counter()

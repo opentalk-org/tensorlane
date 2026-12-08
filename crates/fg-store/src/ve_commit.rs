@@ -24,9 +24,6 @@ fn decode_commit(bytes: &[u8]) -> Result<CommitRecord> {
     let raw = bytes.strip_prefix(COMMIT_MAGIC).map(vs::zstd_unpack).transpose()?;
     serde_json::from_slice(raw.as_deref().unwrap_or(bytes)).ctx("decode commit")
 }
-fn decode_u32_le(b: &[u8]) -> Vec<u32> {
-    b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
-}
 fn merge_offsets(base: &mut Vec<u32>, add: &[u32]) {
     base.extend_from_slice(add);
     base.sort_unstable();
@@ -112,11 +109,13 @@ impl VeCatalog {
                 query(q).bind(&*source_id).bind(*seq as i64).fetch_optional(&self.pool).await.ctx("del")?;
             let mut offs = match r.map(|r| (r.get::<Option<String>, _>(1), r.get::<Option<Vec<u8>>, _>(0))) {
                 Some((Some(h), _)) => vs::read_spilled_deletion(st, parse_del_ref(&h)?.0).await?,
-                Some((None, Some(b))) => decode_u32_le(&b),
+                Some((None, Some(b))) => vs::decode_roaring(&b)?,
                 _ => Vec::new(),
             };
             merge_offsets(&mut offs, added_offsets);
-            if offs.len() * 4 > INLINE_DEL_BITMAP_MAX {
+            if offs.len() * 4 > INLINE_DEL_BITMAP_MAX
+                || vs::encode_roaring(&offs)?.len() > INLINE_DEL_BITMAP_MAX
+            {
                 let h = vs::write_spilled_deletion(st, &offs).await?;
                 counts.insert(h, offs.len() as u32);
                 *sp = Some(h);
@@ -216,9 +215,9 @@ impl VeCatalog {
                             let q = "SELECT del_bitmap FROM ve_sources WHERE source_id=?1 AND seq=?2";
                             let r = query(q).bind(s).bind(*seq as i64).fetch_optional(&mut *tx).await;
                             let b = r.ctx("rb")?.and_then(|r| r.get::<Option<Vec<u8>>, _>(0));
-                            let mut offs = b.map_or_else(Vec::new, |b| decode_u32_le(&b));
+                            let mut offs = b.map(|b| vs::decode_roaring(&b)).transpose()?.unwrap_or_default();
                             merge_offsets(&mut offs, add);
-                            (Some(offs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()), None)
+                            (Some(vs::encode_roaring(&offs)?), None)
                         }
                     };
                     let q = "UPDATE ve_sources SET del_seq=?1,del_bitmap=?2,del_ref=?3 WHERE source_id=?4 AND seq=?5";
@@ -348,7 +347,7 @@ impl VeCatalog {
         for r in self.all_k(q, source_id).await? {
             let del_bitmap = match (r.get::<Option<String>, _>(4), r.get::<Option<Vec<u8>>, _>(3)) {
                 (Some(h), _) => parse_del_ref(&h).map(|(hash, count)| DelBitmap::Spilled { hash, count })?,
-                (None, Some(b)) => DelBitmap::from_offsets(decode_u32_le(&b)),
+                (None, Some(b)) => DelBitmap::from_offsets(vs::decode_roaring(&b)?),
                 _ => DelBitmap::Empty,
             };
             let (seq, group, del_seq) =

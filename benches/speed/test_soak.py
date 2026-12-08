@@ -211,7 +211,7 @@ def test_a_follow_job_stays_flat_for_ten_minutes(tmp_path, monkeypatch):
             "soak",
             f'from python("{HERE}") import (double)\n'
             "type Row {\n  id: str\n  x: int\n}\n"
-            "let t *= Row { y $= double(t.x) }\n",
+            "let t $~= Row { y $= double(t.x) }\n",
         )
         job = p.run_lane(lane, target="t.y", follow=True)
         start, n, due = time.monotonic(), 1, 0.0
@@ -301,7 +301,7 @@ def test_an_idle_cluster_is_quiet(tmp_path, monkeypatch):
             "idle",
             f'from python("{HERE}") import (double)\n'
             "type Row {\n  id: str\n  x: int\n}\n"
-            "let t *= Row { y $= double(t.x) }\n",
+            "let t $~= Row { y $= double(t.x) }\n",
         )
         assert p.run_lane(lane, target="t.y").wait(120).status == "succeeded"
         roots = [c.procs["server"].pid, *nodes]
@@ -370,9 +370,9 @@ def test_workers_recycled_many_times_leak_nothing(tmp_path, monkeypatch):
         tlane = (
             f'from python("{HERE}") import (double as d{i})\n'
             "type Row {\n  id: str\n  x: int\n}\n"
-            f"let t{i} *= Row {{ y $= d{i}(t{i}.x) }}\n"
+            f"let t{i} $~= Row {{ y $= d{i}(t{i}.x) }}\n"
         )
-        trun = f"import ./{ns}.tlane\nworker w{i}(ops = [d{i}], memory = 256MB)\nrun main(t{i}.y)\n"
+        trun = f"import ./{ns}.tlane\nworker w{i}(ops = [d{i}], ram = 256MB)\nrun main(t{i}.y)\n"
         path = write_lane(tmp_path, ns, tlane, trun)
         assert p.run_lane(path, target="main").wait(60).status == "succeeded", i
 
@@ -437,7 +437,7 @@ def runs(tmp_path_factory) -> list[dict]:
                 "inc",
                 f'from python("{HERE}") import (double)\n'
                 "type Row {\n  id: str\n  x: int\n}\n"
-                "let t *= Row { y $= double(t.x) }\n",
+                "let t $~= Row { y $= double(t.x) }\n",
             )
             assert p.run_lane(lane, target="t.y").wait(300).status == "succeeded"
             for k in range(1, RUNS + 1):

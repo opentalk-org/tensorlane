@@ -141,7 +141,7 @@ def test_first_row_warm(s3, monkeypatch, tmp_path):  # noqa: F811
     lane.write_text(
         f"from python({waits_py}) import (heavy)\n"
         "type Row { id: str\n x: int }\n"
-        f"let t *= Row {{\n    y $= heavy(t.x, {json.dumps(str(tmp_path))}, {json.dumps(name)})\n}}\n"
+        f"let t $~= Row {{\n    y $= heavy(t.x, {json.dumps(str(tmp_path))}, {json.dumps(name)})\n}}\n"
     )
     p.replace("warm.warm.t", rows(100))
     assert p.run_lane(str(lane)).wait(60).status == "succeeded"  # warms the workers and their import
@@ -177,7 +177,7 @@ def test_one_row_job_end_to_end(s3, monkeypatch, tmp_path):  # noqa: F811
     lane.write_text(
         f"from python({waits_py}) import (inc)\n"
         "type Row { id: str\n x: int }\n"
-        "let t *= Row {\n    y $= inc(t.x)\n}\n"
+        "let t $~= Row {\n    y $= inc(t.x)\n}\n"
     )
     state, results = {}, {}
     p.replace("one.w.t", rows(1))
@@ -217,12 +217,12 @@ def test_cancel_stops_every_worker_quickly(home, tmp_path, monkeypatch):
     lane.write_text(
         f"from python({waits_py}) import (spin)\n"
         "type Row { id: str\n x: int }\n"
-        "let t *= Row\n"
+        "let t $~= Row\n"
         f"let o $= {{\n    from spin(t.x, {json.dumps(str(gate))})\n}}\n"
     )
     trun = tmp_path / "cancel.trun"
     trun.write_text(
-        "import ./cancel.tlane\nworker w(ops = [spin], count = 8, cpu = 0.5, memory = 1GB)\nrun main(o)\n"
+        "import ./cancel.tlane\nworker w(ops = [spin], count = 8, cpu = 0.5, ram = 1GB)\nrun main(o)\n"
     )
     p.replace("cancel.cancel.t", rows(20_000))
     job = p.run_lane(str(trun), target="main")
@@ -294,13 +294,13 @@ def test_definition_errors_fail_before_any_worker(home, tmp_path):
     bad_col.write_text(
         f"from python({waits_py}) import (inc)\n"
         "type Row { id: str\n x: int }\n"
-        "let t *= Row {\n    y $= inc(t.xx)\n}\n"
+        "let t $~= Row {\n    y $= inc(t.xx)\n}\n"
     )
     bad_type = tmp_path / "bad_type.tlane"
     bad_type.write_text(
         f"from python({waits_py}) import (inc)\n"
         "type Row { id: str\n x: str }\n"
-        "let s *= Row {\n    y $= inc(s.x)\n}\n"
+        "let s $~= Row {\n    y $= inc(s.x)\n}\n"
     )
     missing_tbl = tmp_path / "missing_tbl.tlane"
     missing_tbl.write_text("let v $= sql`SELECT _id, x FROM nope`\n")
@@ -337,22 +337,23 @@ def test_first_run_of_a_new_environment(home, tmp_path, monkeypatch):
         env_ = {**os.environ, "UV_CACHE_DIR": str(tmp_path / cache)}
         subprocess.run(["uv", *args], check=True, capture_output=True, env=env_, timeout=60)
 
-    waits_py = json.dumps(str(HERE / "waits.py"))
+    pkg_op = tmp_path / "pkg_op.py"
+    pkg_op.write_text(
+        f"# /// script\n# requires-python = {json.dumps(py)}\n# {deps}\n# ///\n"
+        "import importlib\n\n\ndef pkg_version(x: int) -> str:\n"
+        '    return importlib.import_module("fglatency_pkg").VERSION\n'
+    )
 
     def first_run(p, op: str) -> float:
         stem = f"{p.name}_{op}"
         lane = tmp_path / f"{stem}.tlane"
         lane.write_text(
-            f"from python({waits_py}) import (pkg_version as {op})\n"
+            f'from python("./pkg_op.py") import (pkg_version as {op})\n'
             "type Row { id: str\n x: int }\n"
-            f"let t *= Row {{\n    {op} $= {op}(t.x)\n}}\n"
+            f"let t $~= Row {{\n    {op} $= {op}(t.x)\n}}\n"
         )
         trun = tmp_path / f"{stem}.trun"
-        trun.write_text(
-            f"import ./{stem}.tlane\n"
-            f"worker w{op}(ops = [{op}], env = {json.dumps(str(env))})\n"
-            f"run main(t.{op})\n"
-        )
+        trun.write_text(f"import ./{stem}.tlane\nworker w{op}(ops = [{op}])\nrun main(t.{op})\n")
         p.replace(f"{p.name}.{stem}.t", rows(1))
         start = time.perf_counter()
         assert p.run_lane(str(trun), target="main").wait(120).status == "succeeded"
@@ -394,7 +395,7 @@ def test_a_joining_node_takes_its_first_lease_quickly(home, tmp_path, monkeypatc
             lane.write_text(
                 f"from python({waits_py}) import (held)\n"
                 "type Row { id: str\n x: int }\n"
-                f"let t *= Row {{\n    y $= held(t.x, {json.dumps(str(gate))})\n}}\n"
+                f"let t $~= Row {{\n    y $= held(t.x, {json.dumps(str(gate))})\n}}\n"
             )
             p.replace(f"{p.name}.join.t", rows(4))
             job = p.run_lane(str(lane))

@@ -34,13 +34,13 @@ def _make_lane(name: str, chain: bool = False) -> Path:
         src = (
             'from python("./ops.py") import (f, g)\n'
             "type Row { id: str\n x: int }\n"
-            "let t *= Row {\n    y $= f(t.x)\n    z $= g(t.y)\n}\n"
+            "let t $~= Row {\n    y $= f(t.x)\n    z $= g(t.y)\n}\n"
         )
     else:
         src = (
             'from python("./ops.py") import (f)\n'
             "type Row { id: str\n x: int }\n"
-            "let t *= Row {\n    y $= f(t.x)\n}\n"
+            "let t $~= Row {\n    y $= f(t.x)\n}\n"
         )
     lane.write_text(src)
     return lane

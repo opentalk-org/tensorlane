@@ -2,7 +2,6 @@
 
 use crate::Ctx;
 use crate::catalog::Catalog;
-use crate::objstore::Store;
 use fg_model::ids::TableId;
 use fg_model::record::{Recipe, Table};
 use fg_model::{Error, Result};
@@ -129,9 +128,4 @@ impl Catalog {
             CatalogEdit::Table(Table { dropped: Some(crate::catalog::now()), ..self.table_row(t).await? }),
         ))
     }
-}
-
-/// Value-Edge recovery replays `_commits/<seq:012>.cbor` via `ve_commit::VeCatalog::takeover_and_replay`.
-pub async fn reconcile(_store: &Store, _cat: &Catalog) -> Result<u64> {
-    Ok(0)
 }

@@ -93,6 +93,8 @@ async fn compaction_cas_rejects_concurrent_delete() {
     )
     .await
     .unwrap();
+    let gs_del = cat.source_groups("cases").await.unwrap();
+    assert_eq!(gs_del[0].del_bitmap, DelBitmap::Inline(vec![5, 42]));
 
     let err = cat
         .commit(
@@ -339,9 +341,9 @@ async fn live_containers_parses_inline_and_spilled_runs_and_guards_redirect_and_
         .await
         .unwrap_err();
     assert!(matches!(err, fg_model::Error::Conflict(_)));
-    assert!(cat.ensure_containers_live(&[dead_pack.clone()]).await.is_err());
+    assert!(cat.ensure_containers_live(std::slice::from_ref(&dead_pack)).await.is_err());
 
-    cat.prune_tombstones(&[dead_pack.clone()]).await.unwrap();
+    cat.prune_tombstones(std::slice::from_ref(&dead_pack)).await.unwrap();
     assert!(!cat.is_tombstoned(&dead_pack).await.unwrap());
     assert!(cat.ensure_containers_live(&[dead_pack]).await.is_ok());
 }
