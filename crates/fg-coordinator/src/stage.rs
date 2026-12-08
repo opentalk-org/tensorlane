@@ -7,7 +7,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::DataType;
 use fg_model::edge::{CommitOp, CommitRecord};
 use fg_model::ids::{FileId, JobId, Key, RowAddr, TableId};
-use fg_model::record::{Coverage, File, Head, VersionKind};
+use fg_model::record::{Coverage, File, Head, TableKind, VersionKind};
 use fg_model::{Error, Result};
 use fg_store::commit::{StoreCatalog, put_commit};
 use fg_store::objstore::Store;
@@ -120,13 +120,14 @@ pub(crate) async fn stage(
             (None, _) => 1,
         };
         let src = format!("t{}", c.table.0);
+        let is_sys = matches!(catalog.table_row(c.table).await, Ok(r) if r.kind == TableKind::System);
         let mut files = Vec::with_capacity(c.files.len());
         let mut rows = 0u64;
         for f in &c.files {
             let (fragment, column_name, op_key, value_type) = match &f.kind {
                 FileKind::Fragment => {
                     rows += f.rows;
-                    if !catalog.has_source_seq(&src, f.id.0).await {
+                    if !is_sys && !catalog.has_source_seq(&src, f.id.0).await {
                         ops.push(CommitOp::AppendSource {
                             source_id: src.clone(),
                             seq: f.id.0,
@@ -187,10 +188,10 @@ pub(crate) async fn stage(
         let mut coverage = Vec::new();
         let has_cells =
             c.files.iter().any(|f| matches!(f.kind, FileKind::Cells { whole: true, failed: 0, .. }));
-        let mut all_files = if has_cells || changes.len() > 1 {
+        let mut all_files = if has_cells {
             match (base, from) {
                 (Some(b), _) => b.files.clone(),
-                (None, Some(v)) if changes.len() == 1 => {
+                (None, Some(v)) => {
                     let fids: BTreeSet<_> = c
                         .files
                         .iter()
@@ -201,13 +202,12 @@ pub(crate) async fn stage(
                         .collect();
                     catalog.files_for_fragments(c.table, v, &fids).await?
                 }
-                (None, Some(v)) => catalog.files(c.table, v).await?,
                 (None, None) => vec![],
             }
         } else {
             vec![]
         };
-        if has_cells || changes.len() > 1 {
+        if has_cells {
             all_files.extend(files.iter().cloned());
         }
         if has_cells {

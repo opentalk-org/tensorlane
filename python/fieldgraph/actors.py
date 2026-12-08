@@ -8,6 +8,7 @@ from typing import Any, Self
 from fieldgraph import codec
 
 ERROR = ("type_name", "message", "traceback")
+_PLAIN = {type(None), bool, int, float, str}
 
 
 class Actor:
@@ -35,6 +36,14 @@ class Actor:
             raise AttributeError(method)
 
         def call(*args: Any, **kwargs: Any) -> Future:
+            if not kwargs and args and all(type(v) in _PLAIN for v in args):
+                with self._lock:
+                    self._open = True
+                    reply = self._conn._rt.actor_call_plain(
+                        self._name, self._ir, method, args, self._idle, self._blobs, self._workers
+                    )
+                if reply is not None:
+                    return Future(self._conn, reply)
             cols: dict[str, list[Any]] = {f"_{i}": [v] for i, v in enumerate(args)}
             for k, v in kwargs.items():
                 cols[k] = [v]
@@ -76,7 +85,12 @@ class Future:
             raise TypeError(f"timeout is float | None, not {type(timeout).__name__}")
         if self._done:
             return self._done[0]
-        row = self._conn._decode(self._reply.result(timeout))[0]
+        fast, raw = self._reply.result_fast(timeout)
+        if fast:
+            self._done = (raw,)
+            self._reply = None
+            return raw
+        row = self._conn._decode(raw)[0]
         err = tuple(row.get(k) for k in ERROR)
         if err[0] is not None:
             from fieldgraph.worker import remote_error

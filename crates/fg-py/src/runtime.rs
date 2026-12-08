@@ -290,6 +290,24 @@ impl Runtime {
         self.actors.call(py, self.client(), (name, ir, idle_s, workers), method, args.0, blobs)
     }
 
+    #[pyo3(signature = (name, ir, method, args, idle_s=None, blobs=None, workers=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn actor_call_plain(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        ir: Vec<u8>,
+        method: String,
+        args: &Bound<pyo3::types::PyTuple>,
+        idle_s: Option<u64>,
+        blobs: Option<&Bound<PyDict>>,
+        workers: Option<&Bound<PyList>>,
+    ) -> PyResult<Option<crate::actor::ActorReply>> {
+        let Some(batch) = crate::actor::plain_args(args) else { return Ok(None) };
+        let workers = workers.into_iter().flatten().map(|w| worker(w.cast()?)).collect::<PyResult<_>>()?;
+        self.actors.call(py, self.client(), (name, ir, idle_s, workers), method, batch, blobs).map(Some)
+    }
+
     fn actor_stop(&self, py: Python<'_>, name: String) -> PyResult<()> {
         self.actors.stop(py, self.client(), name)
     }

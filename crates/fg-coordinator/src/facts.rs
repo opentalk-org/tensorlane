@@ -86,7 +86,7 @@ pub async fn plan(
             facts.columns.insert((name.clone(), r.column_name), rec);
         }
     }
-    if opts.is_some() {
+    if opts.is_some() && store.local_packs().is_none() {
         for (name, &(t, head)) in &heads {
             let Some(v) = head.filter(|&v| !cache.has(t, Some(v))) else { continue };
             let (files, cov, recs) =
@@ -145,9 +145,18 @@ pub async fn plan(
 
 async fn sampled_table(catalog: &Catalog, t: TableId, head: Option<u64>) -> Result<bool> {
     let Some(v) = head else { return Ok(false) };
-    let rows = catalog.versions_after(t, 0).await?;
+    let rows = catalog.versions_after(t, v.saturating_sub(1)).await?;
     let Some(cur) = rows.iter().find(|r| r.version == v) else { return Ok(false) };
-    let writer = rows.iter().find(|r| r.lance == cur.lance && r.lance > 0).unwrap_or(cur);
+    if let Some(job) = cur.job {
+        return Ok(crate::resume::limit(catalog, job).await?.is_some());
+    }
+    if cur.lance == 0 || cur.lance == cur.version {
+        return Ok(false);
+    }
+    let all = catalog.versions_after(t, 0).await?;
+    let Some(writer) = all.iter().find(|r| r.lance == cur.lance && r.lance > 0) else {
+        return Ok(false);
+    };
     let Some(job) = writer.job else { return Ok(false) };
     Ok(crate::resume::limit(catalog, job).await?.is_some())
 }
