@@ -317,10 +317,13 @@ impl Shared {
 fn populate_root_fences(s: &mut fg_model::wire::LeaseState) {
     s.root_fences.clear();
     let enc = |r: &fg_model::wire::RunRef| {
-        let v = serde_json::json!({
-            "file_id": r.file.0, "tail_start": r.tail.start, "tail_end": r.tail.end, "rows": r.rows
-        });
-        serde_json::to_vec(&v).ok().filter(|b| b.len() <= 65_536)
+        Some(
+            format!(
+                "{{\"file_id\":{},\"tail_start\":{},\"tail_end\":{},\"rows\":{}}}",
+                r.file.0, r.tail.start, r.tail.end, r.rows
+            )
+            .into_bytes(),
+        )
     };
     let ids = s.id_runs.iter().map(|r| (format!("_id/{}/{}", r.table.0, r.file.0), r));
     let cache =

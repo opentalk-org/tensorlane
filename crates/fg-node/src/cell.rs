@@ -176,7 +176,6 @@ impl Cell {
         self.full = full;
         self
     }
-
     async fn permit(&mut self, sink: &mut Sink) -> Result<Permit> {
         loop {
             tokio::select! {
@@ -286,18 +285,19 @@ impl Driver for Cell {
                     let (probe, mut at) = (shared.columns[0].probed(&batch).await?, 0);
                     let (misses, bytes) =
                         (probe.hits.iter().filter(|h| h.is_none()).count(), batch.get_array_memory_size());
-                    if misses > 0 {
-                        let want = (misses / 512).max((bytes / (2 << 20)).min(misses));
-                        if want > 0 {
-                            shared.columns[0].slots.warm(want);
-                        }
+                    let want = (misses / 512).max((bytes / (2 << 20)).min(misses));
+                    if misses > 0 && want > 0 {
+                        shared.columns[0].slots.warm(want);
                     }
                     let huge = bytes >= 32 << 20;
+                    let slots = shared.columns.iter().map(|c| c.stage.slots).max().unwrap_or(1).max(1);
+                    let (lo, hi) =
+                        if misses >= 1000 { (512, (misses / slots).max(512)) } else { (1, usize::MAX) };
                     while at < batch.num_rows() {
                         let permit = self.permit(sink).await?;
                         let per = shared.columns.iter().map(|c| c.per_call()).max().unwrap_or(1);
-                        let (cut, probed) =
-                            probe.cut(at, per.min(crate::batcher::fit(&batch)), batch.num_rows());
+                        let cap = per.clamp(lo, hi).min(crate::batcher::fit(&batch));
+                        let (cut, probed) = probe.cut(at, cap, batch.num_rows());
                         at = cut.end;
                         let rows = batch.slice(cut.start, cut.len());
                         let (edge, tee) = (edge.clone(), routes.then(|| shared.clone()));
