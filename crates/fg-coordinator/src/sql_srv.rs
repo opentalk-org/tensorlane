@@ -9,10 +9,7 @@ use crate::{
 };
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
-use df::{
-    common::TableReference,
-    prelude::{SessionConfig, SessionContext},
-};
+use df::{common::TableReference, prelude::SessionContext};
 use fg_logic::ir::{GraphSpec, Name, Node};
 use fg_model::{
     Error, Result,
@@ -88,10 +85,7 @@ async fn context_for(
     leases: &[NodeLease],
     want: Option<&BTreeSet<String>>,
 ) -> Result<SessionContext> {
-    let cfg = SessionConfig::new().set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false);
-    let mut ctx = SessionContext::new_with_config(cfg);
-    functions::register(&mut ctx)?;
-    let _ = ctx.sql("CREATE SCHEMA IF NOT EXISTS fg").await;
+    let ctx = fg_store::sql::new_ctx();
     let tables = catalog.tables().await?;
     let mut views: Vec<(String, String, String)> = tables
         .iter()

@@ -167,6 +167,7 @@ type AsrScore {
 # ///
 from my_types import AsrScore  # generated via `fg codegen --all`
 
+
 class TranscribeAndScore:
     def __init__(self) -> None:
         self.model = load_asr()

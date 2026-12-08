@@ -1,13 +1,12 @@
 //! The engine (core-model §5): runs a lease's drivers over its feed and upload window.
 
-use crate::feed::Queue;
 use crate::host::{Host, NodeConfig};
 use crate::procs::Procs;
 use crate::publish::Publisher;
 use crate::upload::{Outbox, Window};
 use fg_logic::ir::LeaseIr;
-use fg_model::ids::{GenId, JobId, PosRange, TableId};
-use fg_model::wire::{Carried, Follower, Msg, Notice, Region, Round, Stolen, SystemOp, Work};
+use fg_model::ids::{JobId, PosRange, TableId};
+use fg_model::wire::{Carried, Msg, Round, SystemOp, Work};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
 use futures::future::BoxFuture;
@@ -65,6 +64,9 @@ pub(crate) trait Driver: Send {
     }
     fn writes(&self) -> Option<TableId> {
         None
+    }
+    fn extra_writes(&self) -> &[TableId] {
+        &[]
     }
     fn emits(&self) -> bool {
         true
@@ -178,13 +180,10 @@ impl Node {
         if let (Some(hash), Some(Carried::Put(b))) = (&lease.env.bundle, &lease.env.bundle_bytes) {
             *p.bundle.lock().unwrap() = Some((self.store.clone(), hash.clone(), b.0.clone()));
         }
-        let mut calls = vec![];
+        let (mut calls, sys) = (vec![], &[crate::storage::CALLS, crate::storage::LOGS][..]);
         let py =
             ir.run.iter().any(|n| !matches!(ir.graph.nodes.get(n), Some(fg_logic::ir::Node::View { .. })));
-        for to in (if py { &[crate::storage::CALLS, crate::storage::LOGS][..] } else { &[] })
-            .iter()
-            .filter_map(|n| records_to(&lease, n))
-        {
+        for to in (if py { sys } else { &[] }).iter().filter_map(|n| records_to(&lease, n)) {
             let mut o = Publisher::new(lease.generation, to.2, publish(to.2).await?, outbox.sibling());
             (o.errors_to, o.bundle) = (Some(to), p.bundle.clone());
             calls.push(o);
@@ -211,17 +210,25 @@ impl Node {
         let watched = (lease.options.follow || !lease.options.live.is_empty()).then_some((watched, versions));
         let (feed, (first, queue)) =
             crate::feed::feed(self.store.clone(), &lease, &drivers, (input, gated, watched), dir.path())?;
-        let at = (lease.generation, lease.table);
-        let (mut pushes, mut followers) = (vec![], BTreeMap::new());
+        let (at, mut pushes, mut followers, rows_q) =
+            ((lease.generation, lease.table), vec![], BTreeMap::new(), QUEUE);
         let mut edge = |table: TableId, out: mpsc::Sender<Msg>, queue: usize| {
-            let ((rows, pushed), (to, set)) = (mpsc::channel(queue), mpsc::channel(QUEUE));
-            let dial = Arc::new(crate::upload::dial);
-            pushes.push(tokio::spawn(crate::upload::push((at.0, table), dial, pushed, set, out)));
+            let ((rows, pushed), (to, set)) = (mpsc::channel(queue), mpsc::channel(rows_q));
+            pushes.push(tokio::spawn(crate::upload::push(
+                (at.0, table),
+                Arc::new(crate::upload::dial),
+                pushed,
+                set,
+                out,
+            )));
             followers.insert(table, to);
             rows
         };
         let rows = edge(lease.table, out, 1);
-        let writes: BTreeSet<TableId> = drivers.iter().filter_map(|d| d.writes()).collect();
+        let writes: BTreeSet<TableId> = drivers
+            .iter()
+            .flat_map(|d| d.writes().into_iter().chain(d.extra_writes().iter().copied()))
+            .collect();
         let mut others = vec![];
         for &t in writes.iter().filter(|t| **t != lease.table) {
             let mut o = Publisher::new(lease.generation, t, publish(t).await?, outbox.sibling());
@@ -365,6 +372,7 @@ async fn stages(
     sink.settle_all().await
 }
 
+pub(crate) use crate::loop_run::answer;
 pub(crate) use crate::sink::Sink;
 
 fn records_to(lease: &Lease, name: &'static str) -> Option<(&'static str, JobId, TableId, (i64, i64))> {
@@ -374,26 +382,3 @@ fn records_to(lease: &Lease, name: &'static str) -> Option<(&'static str, JobId,
 #[cfg(test)]
 #[path = "tests/engine.rs"]
 pub(crate) mod tests;
-
-pub(crate) async fn answer(
-    mut control: mpsc::Receiver<Msg>,
-    generation: GenId,
-    queue: Queue,
-    replies: Option<mpsc::Sender<Msg>>,
-    (followers, notices): (BTreeMap<TableId, mpsc::Sender<Vec<Follower>>>, mpsc::Sender<Notice>),
-) {
-    while let Some(msg) = control.recv().await {
-        match (msg, &replies) {
-            (Msg::Followers(f), _) if followers.contains_key(&f.table) => {
-                drop(followers[&f.table].try_send(f.followers))
-            }
-            (Msg::Notice(n), _) => drop(notices.send(n).await),
-            (Msg::Steal(s), Some(replies)) if s.generation == generation => {
-                let fragments = Some(queue.steal(&s.take.fragments.unwrap_or_default()));
-                let gave = Region { fragments, ..Default::default() };
-                drop(replies.send(Msg::Stolen(Stolen { generation, gave, read_to: vec![] })).await);
-            }
-            _ => {}
-        }
-    }
-}

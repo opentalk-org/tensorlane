@@ -235,8 +235,7 @@ pub async fn query_ve_sql(store: &Store, tables: &TableSpecs, sql: &str) -> Batc
         let sc = Arc::new(Schema::new(vec![Field::new(col, DataType::Int64, false)]));
         return Ok(vec![RecordBatch::try_new(sc, vec![Arc::new(Int64Array::from(vec![cnt as i64]))])?]);
     }
-    let mut ctx = df::prelude::SessionContext::new();
-    crate::functions::register(&mut ctx)?;
+    let ctx = new_ctx();
     for (name, spec) in tables {
         let p = Arc::new(GroupTableProvider { store: store.clone(), spec: spec.clone() });
         ctx.register_table(df::common::TableReference::bare(name.as_str()), p).ctx("sql")?;
@@ -250,6 +249,8 @@ pub async fn query_ve_sql(store: &Store, tables: &TableSpecs, sql: &str) -> Batc
     }
     ctx.sql(sql).await.map_err(|e| Error::Invalid(e.to_string()))?.collect().await.ctx("sql")
 }
+pub use crate::functions::{base_state, new_ctx, warm_ctx};
+
 pub async fn query_ve_sql_at_version(
     st: &Store,
     cat: &StoreCatalog,

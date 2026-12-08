@@ -62,9 +62,6 @@ impl Shared {
         fn pick(free: &[File]) -> Option<Vec<FileId>> {
             compact::plan(free, 8_192).into_iter().find(|g| g.len() >= AT || g.len() == 1)
         }
-        if self.fleet.lock().unwrap().nodes.is_empty() {
-            return Ok(());
-        }
         let Some(held) = self.held(t) else { return Ok(()) };
         let Some(head) = self.catalog.head(t).await? else { return Ok(()) };
         let files = self.catalog.files(t, head).await?;

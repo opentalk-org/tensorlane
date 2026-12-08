@@ -22,6 +22,7 @@ mod flight;
 mod gpu;
 pub mod host;
 mod lazy_bucket;
+mod loop_run;
 mod parents;
 pub mod procs;
 pub mod publish;

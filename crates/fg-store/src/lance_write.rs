@@ -101,15 +101,26 @@ pub async fn write_lance(
     batch: &RecordBatch,
     tail: &[u8],
 ) -> Result<(Range<u64>, u64)> {
+    write_lance_tail(store, path, batch, std::future::ready(Ok(Bytes::copy_from_slice(tail)))).await
+}
+
+pub async fn write_lance_tail(
+    store: &Store,
+    path: Path,
+    batch: &RecordBatch,
+    tail: impl std::future::Future<Output = Result<Bytes>>,
+) -> Result<(Range<u64>, u64)> {
     let schema = lance::datatypes::Schema::try_from(batch.schema().as_ref()).ctx("schema")?;
     let upload = Upload { sink: Some(store.sink(path)), pending: vec![] };
     let mut w = lance_file::versions::create_writer(VERSION, Box::new(upload), schema, Default::default())
         .ctx("write")?;
     w.write_batch(batch).await.ctx("write")?;
     let start = w.tell().await.ctx("write")?;
-    w.add_global_buffer(Bytes::copy_from_slice(tail)).await.ctx("write")?;
+    let tail = tail.await?;
+    let len = tail.len() as u64;
+    w.add_global_buffer(tail).await.ctx("write")?;
     let size = w.finish().await.ctx("write")?.size_bytes;
-    Ok((start..start + tail.len() as u64, size))
+    Ok((start..start + len, size))
 }
 
 /// Minimal RFC 8949 CBOR codec over `serde_json::Value` (no CBOR crate in offline `Cargo.lock`).

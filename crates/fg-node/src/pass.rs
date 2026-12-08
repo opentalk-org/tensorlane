@@ -381,3 +381,20 @@ pub(crate) fn row_stamps(batch: &RecordBatch) -> Result<ArrayRef> {
     }
     Ok(Arc::new(out.finish()))
 }
+impl Range {
+    pub async fn finish(&mut self, sink: &mut dyn super::Sink) -> Result<()> {
+        self.close(sink).await?;
+        while self.running() {
+            self.replies(sink, Some(u32::MAX)).await?;
+        }
+        Ok(())
+    }
+    pub(crate) async fn close(&mut self, sink: &mut dyn super::Sink) -> Result<()> {
+        for i in 0..self.spec.streams.len() as u32 {
+            if !self.ended.contains(&i) {
+                self.feed(Event::End { input: i }, sink).await?;
+            }
+        }
+        self.round(sink).await
+    }
+}

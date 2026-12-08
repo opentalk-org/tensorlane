@@ -15,7 +15,7 @@ use std::{collections::BTreeMap, collections::BTreeSet, ops::Range, sync::Arc};
 pub const LSM_MAGIC: &[u8; 4] = b"FGLM";
 pub const ROOT_FENCE_MAX_BYTES: usize = 64 * 1024;
 pub const DEFAULT_SHARD_BYTES: usize = 64 * 1024 * 1024;
-const BLOCK_FENCE_STRIDE: usize = 64;
+const BLOCK_FENCE_STRIDE: usize = 256;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootFence {
     pub run_ref: String,

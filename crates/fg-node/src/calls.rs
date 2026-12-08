@@ -5,7 +5,7 @@ use crate::bucket::{self, Buckets};
 use crate::chain::{Spec as ChainSpec, Start, Stream as ChainStream};
 use crate::engine::{Driver, Event, InputSpec, Lease, Node, Sink};
 use crate::range::{Range, pass::Feeds};
-use crate::{cell::Cell, drivers::slots, feed::merge::Watched, publish::Packed, ranks::Ranks};
+use crate::{cell::Cell, drivers::slots, feed::merge::Watched, publish::Packed};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use fg_logic::{ir::LeaseIr, ir::Name, ir::Node as IrNode, ir::Param, keys};
@@ -26,18 +26,25 @@ pub(crate) async fn actor(
             continue;
         };
         let params: Vec<(String, Param)> = params.clone().into_iter().collect();
-        let init = crate::stamp::args(&params, &crate::stamp::one_row()?, &[0])?;
-        let call_key = keys::cell_key(&op.op_key, &constants.0, &[]);
-        let call = (packed, vec![], Default::default());
-        let mut host: Arc<dyn bucket::Host> = Arc::new(calls_on(node, lease, op, call, 1).await?);
+        let (init, call_key) = (
+            crate::stamp::args(&params, &crate::stamp::one_row()?, &[0])?,
+            keys::cell_key(&op.op_key, &constants.0, &[]),
+        );
+        let mut host: Arc<dyn bucket::Host> =
+            Arc::new(calls_on(node, lease, op, (packed, vec![], Default::default()), 1).await?);
         if lease.region.rank.is_some() {
             host = Arc::new(crate::ranks::Once(host, Default::default()));
         }
         let start = Start { block: lease.blocks.start, ..start(lease, call_key, lease.blocks.start) };
-        let actor = Actor::new(op.clone(), init, true, host, start);
-        let ticket = lease.region.session.clone().unwrap_or_default();
-        let rank = lease.region.rank.filter(|r| r.0 > 0);
-        let named = rank.map_or_else(|| named.clone(), |r| format!("{named}@{}", r.0));
+        let (actor, ticket) = (
+            Actor::new(op.clone(), init, true, host, start),
+            lease.region.session.clone().unwrap_or_default(),
+        );
+        let named = lease
+            .region
+            .rank
+            .filter(|r| r.0 > 0)
+            .map_or_else(|| named.clone(), |r| format!("{named}@{}", r.0));
         return Ok(Some((actor, node.host.actors.open(&named, lease.generation, &ticket))));
     }
     Ok(None)
@@ -118,7 +125,11 @@ pub(crate) async fn chains(
     (packed, watched): (&Packed, Watched),
 ) -> Result<Vec<Box<dyn Driver>>> {
     let mut drivers: Vec<Box<dyn Driver>> = vec![];
-    for (spec, call_key, split, writes, block) in calls(lease, ir)? {
+    let cs = calls(lease, ir)?;
+    if let Some(d) = crate::loop_run::try_build(node, lease, &cs, (packed, &watched)).await? {
+        return Ok(vec![d]);
+    }
+    for (spec, call_key, split, writes, block) in cs {
         let (processes, open) = match split {
             Split::By(_, n) => (n, bucket::P.div_ceil(n)),
             Split::Ranks(_) => (0, 1),
@@ -138,10 +149,13 @@ pub(crate) async fn chains(
             ),
             Split::By(by, _) => {
                 let lazy = crate::lazy_bucket::LazyBucket::for_stream(&node.store, lease, &spec, &by);
-                let b = Buckets::new(spec, hosts, call_key, &by, block, starts());
-                Box::new(b.lazy(lazy).with_failed(failed))
+                Box::new(
+                    Buckets::new(spec, hosts, call_key, &by, block, starts()).lazy(lazy).with_failed(failed),
+                )
             }
-            Split::Ranks(n) => ranks(node, lease, (spec, call_key, n), (packed, watched.clone())).await?,
+            Split::Ranks(n) => {
+                crate::ranks::build(node, lease, (spec, call_key, n), (packed, watched.clone())).await?
+            }
         };
         drivers.push(match (writes, value) {
             (None, false) => driver,
@@ -149,36 +163,6 @@ pub(crate) async fn chains(
         });
     }
     Ok(drivers)
-}
-
-async fn ranks(
-    node: &Node,
-    lease: &Lease,
-    (spec, key, n): (ChainSpec, Key, u32),
-    (packed, watched): (&Packed, Watched),
-) -> Result<Box<dyn Driver>> {
-    let mine: Vec<u32> = lease.region.rank.map_or_else(|| (0..n).collect(), |r| vec![r.0]);
-    if lease.blocks.end - lease.blocks.start < mine.len() as i64 {
-        return Err(Error::Invalid(format!("a count={n} lease needs a block per rank")));
-    }
-    let mut here = vec![];
-    for (i, &r) in mine.iter().enumerate() {
-        let mut ranked = lease.clone();
-        ranked.region.rank = Some((r, n));
-        let call = (packed, bucket::inputs(&spec), watched.clone());
-        let host = Arc::new(calls_on(node, &ranked, &spec.op, call, 1).await?);
-        let key = keys::bucket_key(&key, r);
-        let stored = lease.state.chains.iter().any(|s| s.call_key == key);
-        let (mut from, value) =
-            (start(lease, key, lease.blocks.start), spec.value.clone().filter(|_| r == 0));
-        from.block += if stored { 0 } else { i as i64 };
-        here.push((r, Range::new(ChainSpec { value, ..spec.clone() }, host, from)));
-    }
-    Ok(if crate::ranks::dealt(lease) {
-        Box::new(here.remove(0).1)
-    } else {
-        Box::new(Ranks::new(here, lease, n))
-    })
 }
 
 pub(crate) fn outs(drivers: &[Box<dyn Driver>], table: TableId) -> Vec<Option<TableId>> {
@@ -255,7 +239,7 @@ fn feeds(node: &Node, lease: &Lease, params: &[(String, Param)]) -> Result<Optio
     Ok((!streams.is_empty()).then(|| Arc::new(Feeds { streams, store, lease })))
 }
 
-async fn calls_on(
+pub(crate) async fn calls_on(
     node: &Node,
     lease: &Lease,
     op: &fg_logic::ir::OpSpec,
@@ -307,14 +291,14 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
         let ext = |t: &str| tables.len() < 2 || !tables.contains(t);
         let (mut streams, mut others, mut keys) = (vec![], vec![], vec![]);
         for (param, p) in params {
-            let Some(s) = stream(lease, param, p).transpose()? else {
-                others.push((param.clone(), p.clone()));
-                continue;
-            };
-            if ext(s.table.as_str()) {
-                keys.push(keys::stream_key(s.id, s.columns.first().map(String::as_str)));
+            match stream(lease, param, p).transpose()? {
+                None => others.push((param.clone(), p.clone())),
+                Some(s) => {
+                    ext(s.table.as_str())
+                        .then(|| keys.push(keys::stream_key(s.id, s.columns.first().map(String::as_str))));
+                    streams.push(s);
+                }
             }
-            streams.push(s);
         }
         let member = |t: &str| Key::derive(fg_model::ids::Domain::Cell, &[b"loop member", t.as_bytes()]);
         keys.extend(table.filter(|_| tables.len() > 1).map(member));
@@ -343,8 +327,11 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
             (_, false) => ChainKind::Stream,
         };
         let single = matches!(name, Name::Rows(_)) && !matches!(split, Split::By(..)) && writes.is_some();
-        let rows = name.table().filter(|_| single).map(String::from);
-        let (op, value, retries) = (op.clone(), value.cloned().or(rows), op.exec.retries.saturating_sub(1));
+        let (op, value, retries) = (
+            op.clone(),
+            value.cloned().or_else(|| name.table().filter(|_| single).map(String::from)),
+            op.exec.retries.saturating_sub(1),
+        );
         let refresh = lease.options.refresh.contains(&op.op_key);
         let node = |s: &str, t: &str| ir.graph.nodes.get(&Name::Writer { table: t.into(), source: s.into() });
         let rank = match (name, table) {
@@ -354,9 +341,8 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
             },
             _ => lease.blocks.start,
         };
-        let block = rank.max(lease.blocks.start);
         let spec = ChainSpec { op, kind, streams, args, read_version, value, key, retries, refresh };
-        calls.push((spec, call_key, split, writes, block));
+        calls.push((spec, call_key, split, writes, rank.max(lease.blocks.start)));
     }
     Ok(calls)
 }

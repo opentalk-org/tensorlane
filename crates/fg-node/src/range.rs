@@ -66,16 +66,15 @@ impl Range {
     pub(crate) fn seen_pos(&self) -> Option<&Pos> {
         self.seen.values().max()
     }
-
     pub fn new(spec: Spec, host: Arc<dyn Host>, start: Start) -> Range {
         let hit = start.links.iter().any(|l| l.k + 1 == start.from && l.state.is_none());
         let past = start.links.iter().filter(|l| l.k < start.from).cloned().collect();
         let chain = Chain::open(spec.op.op_key, spec.kind, spec.read_version, start);
-        let check = !spec.refresh && !spec.streams.is_empty();
-        let cutoff = chain.candidate().filter(|_| check).map(Cutoff::Hashing);
+        let cutoff =
+            chain.candidate().filter(|_| !spec.refresh && !spec.streams.is_empty()).map(Cutoff::Hashing);
         let status = if hit { ChainStatus::Returned } else { ChainStatus::Open };
         let (seen, held) = (chain.after().clone(), Some((VecDeque::new(), 0)));
-        let (replayed, ended, edits, mark, frontier) = Default::default();
+        let (replayed, ended, edits, mark, frontier, by) = Default::default();
         let (run, attempts, ooms, restarts, hold, back, wake, defer_yields, deferred, failed_cells) =
             (None, 0, 0, 0, HOLD, None, None, false, VecDeque::new(), Default::default());
         Range {
@@ -102,7 +101,7 @@ impl Range {
             defer_yields,
             deferred,
             failed_cells,
-            by: None,
+            by,
         }
     }
 
@@ -181,13 +180,17 @@ impl Range {
         let Some(run) = self.run.as_ref() else { return Ok(()) };
         let (call, pass, param) =
             (run.call.clone(), run.passes[&input], self.spec.streams[input as usize].param.clone());
-        self.keep(&ev)?;
-        let (end, body) = match ev {
-            Event::Rows { batch, .. } => (false, self.spec.streams[input as usize].worker_rows(batch)?),
+        let (end, body) = match &ev {
+            Event::Rows { batch, .. } => {
+                (false, self.spec.streams[input as usize].worker_rows(batch.clone())?)
+            }
             Event::End { .. } => (true, RecordBatch::new_empty(Arc::new(Schema::empty()))),
         };
         match call.send(Msg::Input(Input { param, pass, end, body })).await {
-            Ok(()) => self.replies(sink, None).await.map(drop),
+            Ok(()) => {
+                self.keep(&ev)?;
+                self.replies(sink, None).await.map(drop)
+            }
             Err(e) => self.failed(e, sink).await,
         }
     }
@@ -197,6 +200,7 @@ impl Range {
         let (op, streams) = (&self.spec.op, self.spec.streams.iter().map(|s| s.param.clone()).collect());
         let (call_key, seed, lang, entry) =
             (self.chain.call_key, self.chain.seed(), op.lang.clone(), op.entry.clone());
+        let instance = (!op.init.is_empty()).then(|| crate::stamp::instance_key(op));
         let call = Call {
             op_key: op.op_key,
             call_key,
@@ -204,7 +208,7 @@ impl Range {
             lang,
             entry,
             args,
-            instance: (!op.init.is_empty()).then(|| crate::stamp::instance_key(op)),
+            instance,
             method: None,
             streams,
             tmpdir: String::new(),
@@ -216,9 +220,20 @@ impl Range {
         let (tx, replies) = mpsc::channel(1);
         let (weak, task) =
             (tx.downgrade(), pass::reader(call.clone(), tx, self.wake.clone(), op.exec.timeout_ms));
-        let (sent, taken, read, tasks) = (VecDeque::new(), BTreeMap::new(), vec![], vec![task]);
-        let (passes, bytes, over, waiting) = (BTreeMap::new(), 0, BTreeMap::new(), BTreeMap::new());
-        self.run = Some(Run { call, replies, passes, sent, bytes, over, taken, read, weak, tasks, waiting });
+        let (passes, sent, bytes, over, taken, read, waiting) = Default::default();
+        self.run = Some(Run {
+            call,
+            replies,
+            passes,
+            sent,
+            bytes,
+            over,
+            taken,
+            read,
+            weak,
+            tasks: vec![task],
+            waiting,
+        });
         Ok(())
     }
 
@@ -334,8 +349,8 @@ impl Range {
 
     async fn failed(&mut self, e: Error, sink: &mut dyn Sink) -> Result<()> {
         self.run = None;
-        let lost = !matches!(e, Error::Failed(_));
-        if self.spec.kind == ChainKind::Group || self.spec.kind == ChainKind::Loop && lost {
+        let user = matches!(e, Error::Failed(_));
+        if self.spec.kind == ChainKind::Group || self.spec.kind == ChainKind::Loop && !user {
             if self.spec.kind == ChainKind::Loop {
                 let open = self.chain.reopen();
                 self.void(open, sink);
@@ -344,14 +359,12 @@ impl Range {
             return Err(Error::Transient(format!("a member of the group failed: {e}")));
         }
         (self.attempts, self.ooms) = (self.attempts + 1, self.ooms + matches!(e, Error::Oom(_)) as u32);
-        let user = matches!(e, Error::Failed(_));
         if self.ooms < 2 && (!user && self.attempts < 3 || self.attempts <= self.spec.retries) {
             return Box::pin(self.restart(sink)).await;
         }
         sink.put(Out::Error(error_row(&self.chain.call_key.to_string(), &self.spec.op.name, &e)?));
         let open = self.chain.reopen();
-        self.void(open, sink);
-        self.done(ChainStatus::Failed, sink)
+        (self.void(open, sink), self.done(ChainStatus::Failed, sink)).1
     }
 
     pub async fn round(&mut self, sink: &mut dyn Sink) -> Result<()> {
@@ -362,23 +375,6 @@ impl Range {
             self.start().await?;
         }
         self.replies(sink, None).await.map(drop)
-    }
-
-    pub async fn finish(&mut self, sink: &mut dyn Sink) -> Result<()> {
-        self.close(sink).await?;
-        while self.running() {
-            self.replies(sink, Some(u32::MAX)).await?;
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn close(&mut self, sink: &mut dyn Sink) -> Result<()> {
-        for i in 0..self.spec.streams.len() as u32 {
-            if !self.ended.contains(&i) {
-                self.feed(Event::End { input: i }, sink).await?;
-            }
-        }
-        self.round(sink).await
     }
 
     pub(crate) fn running(&self) -> bool {

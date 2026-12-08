@@ -37,7 +37,13 @@ macro_rules! def_fn {
 def_fn!(fn u32_le(x: &[u8]) -> u32 => u32::from_le_bytes(x.try_into().unwrap()));
 def_fn!(fn epack_of(v: &EdgeSource) -> Option<&str> => match v { EdgeSource::Epack { epack_ref, .. } => Some(epack_ref), _ => None });
 def_fn!(fn run_row(t: &str, g: &str, r: u64, c: &str, e: &str, ep: &str) -> Value => json!({"table_name": t, "group_hash": g, "rows": r, "base_cols": c, "edges_json": e, "epack_ref": ep}));
-def_fn!(pub(crate) fn zstd_pack(raw: &[u8]) -> Res<Vec<u8>> => zstd::bulk::compress(raw, 1).ctx("zstd"));
+pub(crate) fn zstd_pack(raw: &[u8]) -> Res<Vec<u8>> {
+    thread_local! {
+        static CC: std::cell::RefCell<zstd::bulk::Compressor<'static>> =
+            std::cell::RefCell::new(zstd::bulk::Compressor::new(1).expect("zstd"));
+    }
+    CC.with(|c| c.borrow_mut().compress(raw).ctx("zstd"))
+}
 def_fn!(pub(crate) fn decode_roaring(b: &[u8]) -> Res<Vec<u32>> => Ok(RoaringBitmap::deserialize_from(b).ctx("roaring")?.iter().collect()));
 def_fn!(pub fn blob_hash(bytes: &[u8]) -> String => blake3::hash(bytes).to_hex().to_string());
 def_fn!(pub fn blob_pack_path(id: u64) -> String => format!("blobs/{:02x}/{id:016x}.pack", id & 0xff));

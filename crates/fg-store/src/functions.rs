@@ -213,6 +213,41 @@ pub fn register_dotted_catalogs(
     }
 }
 
+pub fn warm_ctx() {
+    let _ = base_ctx();
+}
+
+pub fn base_state() -> lance::deps::datafusion::execution::SessionState {
+    base_ctx().state()
+}
+
+fn base_ctx() -> &'static SessionContext {
+    static BASE: std::sync::OnceLock<SessionContext> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
+        let cfg = lance::deps::datafusion::prelude::SessionConfig::new()
+            .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false);
+        let mut ctx = SessionContext::new_with_config(cfg);
+        let _ = register(&mut ctx);
+        ctx
+    })
+}
+
+pub fn new_ctx() -> SessionContext {
+    use lance::deps::datafusion::catalog::{
+        CatalogProvider, CatalogProviderList, MemoryCatalogProvider as Mc, MemoryCatalogProviderList as Mcl,
+        MemorySchemaProvider as Ms,
+    };
+    let (cat, list) = (Arc::new(Mc::new()), Arc::new(Mcl::new()));
+    let _ = cat.register_schema("public", Arc::new(Ms::new()));
+    let _ = cat.register_schema("fg", Arc::new(Ms::new()));
+    list.register_catalog("datafusion".into(), cat);
+    SessionContext::new_with_state(
+        lance::deps::datafusion::execution::SessionStateBuilder::new_from_existing(base_state())
+            .with_catalog_list(list)
+            .build(),
+    )
+}
+
 #[cfg(test)]
 #[path = "tests/functions.rs"]
 mod tests;

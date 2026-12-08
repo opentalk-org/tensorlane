@@ -50,12 +50,15 @@ Prefer primitives (`Path`, `bytes`, `str`, `int`, `float`, `list[float]`) at op 
 ```python
 from typing import Any, TypedDict
 
+
 class ClipMeta(TypedDict, total=False):
     text: str
     speaker: str
 
+
 def _as_dict(row: Any) -> dict[str, Any]:
     return row if isinstance(row, dict) else vars(row)
+
 
 def score(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{"wer": compute_wer(_as_dict(r).get("text", ""))} for r in rows]
@@ -65,11 +68,13 @@ def score(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 ```python
 from dataclasses import dataclass
 
+
 @dataclass(frozen=True)
 class WerScore:
     wer: float
     substitutions: int
     ref_words: int | None  # explicitly nullable when optional
+
 
 def score(ref_text: list[str], hyp_text: list[str]) -> list[WerScore]:
     return [compute_wer(r, h) for r, h in zip(ref_text, hyp_text, strict=True)]
@@ -99,11 +104,13 @@ class ScoreRow:
 class MosScore:
     utmos: float
 
+
 @dataclass(frozen=True)
 class AsrMetrics:
     transcript: str
     wer: float
     cer: float
+
 
 @dataclass(frozen=True)
 class AcousticMetrics:
@@ -130,18 +137,18 @@ Cached op outputs feed downstream cache keys. Putting wall-clock timings, timest
 ```python
 @dataclass(frozen=True)
 class GeneratedAudio:
-    wav_path: str       # tempfile.mkdtemp(...) path — different every run & breaks on remote workers
-    elapsed_s: float    # wall-clock time — poisons every downstream cache key!
-    created_at: str     # timestamp — non-deterministic
+    wav_path: str  # tempfile.mkdtemp(...) path — different every run & breaks on remote workers
+    elapsed_s: float  # wall-clock time — poisons every downstream cache key!
+    created_at: str  # timestamp — non-deterministic
 ```
 
 ### Good (deterministic bytes/Blob; timing comes from `fg.calls`)
 ```python
 @dataclass(frozen=True)
 class GeneratedAudio:
-    audio_wav: bytes    # or Path written inside the op's scratch dir and returned as Blob
+    audio_wav: bytes  # or Path written inside the op's scratch dir and returned as Blob
     sample_rate: int
-    duration_s: float   # deterministic function of sample count / sample_rate
+    duration_s: float  # deterministic function of sample count / sample_rate
 ```
 
 Read execution timing from `fg.calls.worker_s` via `fg sql`, never by embedding `time.perf_counter()` into table data.
@@ -264,9 +271,11 @@ from functools import cache
 MODEL_ID = "org/model-v1"
 BATCH_ROWS = 16
 
+
 @cache
 def _load_model():
     return HeavyGpuModel.from_pretrained(MODEL_ID).to("cuda")
+
 
 def embed(payloads: list[bytes]) -> list[Embedding]:
     out = []
@@ -312,8 +321,9 @@ Returned values are cached as valid results forever. Embedding `status`/`reason`
 @dataclass(frozen=True)
 class InferenceResult:
     text: str
-    status: str        # anti-pattern: wrapper status/error fields
+    status: str  # anti-pattern: wrapper status/error fields
     error: str | None
+
 
 def transcribe(payload: bytes | None) -> InferenceResult:
     if payload is None:
@@ -329,6 +339,7 @@ def transcribe(payload: bytes | None) -> InferenceResult:
 @dataclass(frozen=True)
 class Transcript:
     text: str
+
 
 def transcribe(payload: bytes) -> Transcript:
     return Transcript(text=call_api(payload))
@@ -433,10 +444,12 @@ Mutating `sys.path` or `sys.modules` at runtime or running `git clone`/`git chec
 ```python
 import sys
 
+
 def run_vendor_model(payload: bytes) -> float:
     repo = ensure_git_checkout("https://github.com/org/vendor-lib", rev="abc123")
     sys.path.insert(0, str(repo))
     import vendor_lib
+
     return vendor_lib.score(payload)
 ```
 
@@ -449,6 +462,7 @@ def run_vendor_model(payload: bytes) -> float:
 # ]
 # ///
 import vendor_lib
+
 
 class VendorScorer:
     def __init__(self, checkpoint: str = "org/vendor-v1") -> None:

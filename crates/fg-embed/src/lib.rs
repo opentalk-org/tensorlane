@@ -98,6 +98,14 @@ pub fn close_all() {
     }
 }
 
+pub fn warm_ctx() {
+    static WARMED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    WARMED.get_or_init(|| {
+        std::thread::spawn(fg_lane::warm_ctx);
+        std::thread::spawn(fg_node::warm_ctx);
+    });
+}
+
 impl Embed {
     /// Open a local store in read-only mode: dials an active host if one exists, otherwise
     /// opens the coordinator in-process with zero worker nodes, zero cgroup checks, and no lock.
@@ -109,11 +117,7 @@ impl Embed {
     }
 
     pub async fn open(config: Config) -> Result<Embed> {
-        static WARMED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        WARMED.get_or_init(|| {
-            std::thread::spawn(fg_lane::warm_ctx);
-            std::thread::spawn(fg_node::warm_ctx);
-        });
+        warm_ctx();
         let opener = Arc::new(Opener { config, host: Mutex::new(None), readonly: false });
         {
             let mut openers = OPENERS.lock().unwrap();

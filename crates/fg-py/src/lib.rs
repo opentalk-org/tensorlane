@@ -241,6 +241,7 @@ fn close_all(py: Python<'_>) {
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    fg_embed::warm_ctx();
     m.add("PlanningError", m.py().get_type::<errors::PlanningError>())?;
     m.add("FieldgraphError", m.py().get_type::<errors::FieldgraphError>())?;
     m.add_class::<runtime::Runtime>()?;

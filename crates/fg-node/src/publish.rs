@@ -387,7 +387,7 @@ impl Publisher {
 #[path = "blobs.rs"]
 pub(crate) mod blobs;
 #[path = "packs.rs"]
-mod packs;
+pub(crate) mod packs;
 pub(crate) use crate::reuse::{Flushed, Writer};
 pub(crate) use blobs::Packed;
 use blobs::Put;

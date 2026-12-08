@@ -327,3 +327,31 @@ pub(crate) fn prefetch_packs(store: &Store, batch: &arrow_array::RecordBatch) {
         });
     }
 }
+
+pub(crate) async fn keymap_lookup<P: fg_model::formats::Payload>(
+    store: &Store,
+    runs: &[crate::storage::Run],
+    keys: &[fg_model::ids::Key],
+) -> Result<Vec<Option<P>>> {
+    let mut out = vec![None; keys.len()];
+    for run in runs.iter().rev() {
+        let need: Vec<_> =
+            keys.iter().enumerate().filter(|(i, _)| out[*i].is_none()).map(|(_, &k)| k).collect();
+        if need.is_empty() {
+            break;
+        }
+        if run.tail.is_empty() {
+            continue;
+        }
+        let hits = fg_store::index::probe_lsm_slice(store, &run.path, run.tail.clone(), &need).await?;
+        for (i, k) in keys.iter().enumerate() {
+            if out[i].is_none()
+                && let Some(fg_model::edge::IndexValue::Inline(b)) = hits.get(k)
+                && b.len() == P::WIDTH
+            {
+                out[i] = Some(P::get(b));
+            }
+        }
+    }
+    Ok(out)
+}

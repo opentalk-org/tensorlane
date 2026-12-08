@@ -96,6 +96,7 @@ from pathlib import Path
 from typing import Literal
 import torch
 
+
 class FastBatchOp:
     """Reusable, batched, offline-reproducible GPU op (zero downloads, zero @cache)."""
 

@@ -315,6 +315,34 @@ pub(crate) async fn fanout_actor(
     }
 }
 
+pub(crate) async fn build(
+    node: &crate::engine::Node,
+    lease: &crate::engine::Lease,
+    (spec, key, n): (crate::chain::Spec, fg_model::ids::Key, u32),
+    (packed, watched): (&crate::publish::Packed, crate::feed::merge::Watched),
+) -> Result<Box<dyn Driver>> {
+    let mine: Vec<u32> = lease.region.rank.map_or_else(|| (0..n).collect(), |r| vec![r.0]);
+    if lease.blocks.end - lease.blocks.start < mine.len() as i64 {
+        return Err(fg_model::Error::Invalid(format!("a count={n} lease needs a block per rank")));
+    }
+    let futs = mine.iter().enumerate().map(|(i, &r)| {
+        let (mut ranked, spec, watched) = (lease.clone(), spec.clone(), watched.clone());
+        ranked.region.rank = Some((r, n));
+        async move {
+            let call = (packed, crate::bucket::inputs(&spec), watched);
+            let host = Arc::new(crate::calls::calls_on(node, &ranked, &spec.op, call, 1).await?);
+            let key = fg_logic::keys::bucket_key(&key, r);
+            let stored = lease.state.chains.iter().any(|s| s.call_key == key);
+            let (mut from, value) =
+                (crate::calls::start(lease, key, lease.blocks.start), spec.value.clone().filter(|_| r == 0));
+            from.block += if stored { 0 } else { i as i64 };
+            Ok::<_, fg_model::Error>((r, Range::new(crate::chain::Spec { value, ..spec }, host, from)))
+        }
+    });
+    let mut here = futures::future::try_join_all(futs).await?;
+    Ok(if dealt(lease) { Box::new(here.remove(0).1) } else { Box::new(Ranks::new(here, lease, n)) })
+}
+
 #[cfg(test)]
 #[path = "tests/ranks.rs"]
 mod tests;

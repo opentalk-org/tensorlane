@@ -409,6 +409,15 @@ async def _serve(inbox: Inbox) -> None:
         _TMPDIR.set(td)
         inbox.tmp = td
     key, marked = call["call_key"], False
+    if call["entry"] == "__fg_loop__":
+        from fieldgraph.loop_run import run_loop
+
+        start, gpu = time.perf_counter(), _tensor().gpu_clock()
+        with _marked(key):
+            run_loop(inbox, body)
+        inbox.close()
+        _send_stats(inbox, start, gpu(), blob_s=inbox.blob_s)
+        return
     try:
         o = load_op(call["entry"])
         async with turn(call, o, inbox) as runs:
