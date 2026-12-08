@@ -81,11 +81,10 @@ impl Buckets {
             return Ok(());
         };
         let runs = crate::lazy_bucket::bucket_runs(&batch, &self.by)?;
-        if runs.len() * 8 <= batch.num_rows() {
-            for (b, start, len) in runs {
-                let slice = batch.slice(start, len);
-                self.range(b).feed(Event::Rows { input, batch: slice, file }, sink).await?;
-            }
+        if let &[(b, 0, len)] = runs.as_slice()
+            && len == batch.num_rows()
+        {
+            self.range(b).feed(Event::Rows { input, batch, file }, sink).await?;
         } else {
             let mut rows: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
             for (b, start, len) in runs {

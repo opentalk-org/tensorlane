@@ -308,27 +308,18 @@ impl Sync {
     }
 }
 
-async fn table_schema(store: &Store, catalog: &Catalog, table: &str) -> Result<arrow_schema::SchemaRef> {
-    let ctx = sql::context(store, catalog).await?;
-    let provider = ctx
-        .table_provider(sql::table_ref(table))
-        .await
-        .map_err(|e| Error::Failed(format!("table {table}: {e}")))?;
-    Ok(provider.schema())
-}
-
 pub(crate) async fn typed(
     cx: &Ctx<'_>,
-    (t, table): (TableId, &str),
+    (t, _table): (TableId, &str),
     rows: &RecordBatch,
 ) -> Result<RecordBatch> {
     let (store, catalog) = (cx.store, cx.catalog);
-    if catalog.head(t).await?.is_none() {
-        return Ok(rows.clone());
-    }
-    let mut stored = table_schema(store, catalog, table).await?;
-    if retype_nulls(store, catalog, t, &stored, &rows.schema()).await? | widen(cx, t, &stored, rows).await? {
-        stored = table_schema(store, catalog, table).await?;
+    let Some(v) = catalog.head(t).await? else { return Ok(rows.clone()) };
+    let mut stored = sql::table_schema(store, catalog, t, v).await?;
+    if retype_nulls(store, catalog, t, &stored, &rows.schema()).await? | widen(cx, t, &stored, rows).await?
+        && let Some(v2) = catalog.head(t).await?
+    {
+        stored = sql::table_schema(store, catalog, t, v2).await?;
     }
     let (mut fields, mut columns) = (vec![], vec![]);
     for (f, c) in rows.schema().fields().iter().zip(rows.columns()) {

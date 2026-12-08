@@ -93,7 +93,8 @@ pub(crate) async fn reinsert(
     }
     let schema = scan::fragment_schema(cx.store, cx.catalog, t).await?;
     let rows = conform(stamped(rows.clone(), block, from)?, schema)?;
-    let ids = cx.blocks.files(1 + recipes.len() as u64).await?;
+    let n_chunks = rows.num_rows().div_ceil(50_000).max(1) as u64;
+    let ids = cx.blocks.files(n_chunks + recipes.len() as u64).await?;
     let mut index: Vec<String> = match cx.catalog.table_row(t).await {
         Ok(row) => serde_json::from_str(&row.index_cols).unwrap_or_default(),
         Err(Error::NotFound(_)) => vec![],
@@ -107,9 +108,7 @@ async fn editable(catalog: &Catalog, table: &str) -> Result<TableId> {
     let t = catalog.table_id(table).await?.ok_or_else(|| Error::NotFound(format!("table {table:?}")))?;
     match catalog.table_row(t).await?.kind {
         TableKind::Editable => {
-            if let Some(h) = catalog.head(t).await?
-                && catalog.files(t, h).await?.iter().any(fg_store::ext_parquet::is_external)
-            {
+            if catalog.has_external_files(t).await? {
                 return Err(Error::Invalid(format!(
                     "table {table:?} is an external Parquet table (read-only): modify the source Parquet files and re-run"
                 )));

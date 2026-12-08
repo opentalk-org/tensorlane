@@ -314,3 +314,51 @@ async fn columns(
     }
     Some(out)
 }
+
+/// Returns the set of relation names referenced by `sql` (e.g. `fg.tables`, `a.b.t`), or `None` if unparseable.
+pub fn referenced_tables(sql: &str) -> Option<std::collections::BTreeSet<String>> {
+    use datafusion::sql::sqlparser::ast::visit_relations;
+    use std::ops::ControlFlow;
+    let stmts = datafusion::sql::parser::DFParser::parse_sql(sql).ok()?;
+    let mut out = std::collections::BTreeSet::new();
+    for stmt in stmts {
+        if let DfStatement::Statement(s) = stmt {
+            let _ = visit_relations(&*s, |rel| {
+                let raw = rel
+                    .0
+                    .iter()
+                    .map(|i| i.as_ident().map_or_else(|| i.to_string(), |id| id.value.clone()))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                out.insert(raw.to_lowercase());
+                out.insert(raw);
+                ControlFlow::<()>::Continue(())
+            });
+        }
+    }
+    Some(out)
+}
+
+/// Transitively expands `want` with relation names referenced by any matching `(name, sql, params)` view.
+pub fn expand_views(
+    want: &std::collections::BTreeSet<String>,
+    views: &[(String, String, String)],
+) -> std::collections::BTreeSet<String> {
+    let mut set = want.clone();
+    loop {
+        let before = set.len();
+        for (name, sql, params) in views {
+            if set.contains(name) || set.contains(&name.to_lowercase()) {
+                let p = Params::from_json(params).unwrap_or(Params::None);
+                if let Ok(rw) = rewrite(sql, &p)
+                    && let Some(deps) = referenced_tables(&rw)
+                {
+                    set.extend(deps);
+                }
+            }
+        }
+        if set.len() == before {
+            return set;
+        }
+    }
+}

@@ -209,6 +209,59 @@ impl FragmentReader {
         }
         Ok(futures::stream::once(async move { Ok(batch) }).boxed())
     }
+
+    pub(crate) async fn take_fragment(
+        &self,
+        fid: FileId,
+        offsets: &[u32],
+        cols: Option<&BTreeSet<String>>,
+    ) -> Result<Vec<RecordBatch>> {
+        if offsets.is_empty() {
+            return Ok(vec![]);
+        }
+        let overlays = self.load_overlays(fid, cols).await?;
+        let g = group_key(self.table, fid);
+        let base: Vec<&str> = match cols {
+            Some(req) => req
+                .iter()
+                .map(String::as_str)
+                .filter(|c| *c != "_rowaddr" && !overlays.iter().any(|o| o.col == *c))
+                .collect(),
+            None => vec![],
+        };
+        let raw = match store::take_group_rows(&self.store, g, offsets, &base).await {
+            Ok(b) => b,
+            Err(_) => store::take_group_rows(&self.store, g, offsets, &[]).await?,
+        };
+        let mut fields: Vec<_> = raw.schema().fields().iter().cloned().collect();
+        let mut cs = raw.columns().to_vec();
+        if raw.column_by_name("_rowaddr").is_none() {
+            let addrs: Vec<u64> = offsets.iter().map(|&o| u64::from(RowAddr::new(fid, o))).collect();
+            fields.push(Arc::new(Field::new("_rowaddr", DataType::UInt64, false)));
+            cs.push(Arc::new(UInt64Array::from(addrs)));
+        }
+        let mut batch =
+            apply_overlays(RecordBatch::try_new(Arc::new(Schema::new(fields)), cs)?, &overlays, cols)?;
+        let missing: Vec<&str> = self
+            .recipes
+            .iter()
+            .map(|r| r.column_name.as_str())
+            .filter(|c| cols.is_none_or(|req| req.contains(*c)) && batch.column_by_name(c).is_none())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !missing.is_empty() {
+            let n = batch.num_rows();
+            let mut fs: Vec<_> = batch.schema().fields().iter().cloned().collect();
+            let mut cs = batch.columns().to_vec();
+            for col in missing {
+                fs.push(Arc::new(Field::new(col, DataType::Null, true)));
+                cs.push(arrow_array::new_null_array(&DataType::Null, n));
+            }
+            batch = RecordBatch::try_new(Arc::new(Schema::new(fs)), cs)?;
+        }
+        Ok(vec![batch])
+    }
 }
 
 pub(crate) async fn fragment_rows(

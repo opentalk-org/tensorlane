@@ -91,10 +91,14 @@ pub(crate) fn build(project: &Path, client: &str, root: &Path, target: &Path) ->
     let built = (|| {
         let (exe, paths) = launcher(client)?;
         let pin_py = !project.join(".python-version").exists()
-            && !std::fs::read_to_string(project.join("pyproject.toml"))
-                .is_ok_and(|s| s.contains("requires-python"));
+            && !std::fs::read_to_string(project.join("pyproject.toml")).is_ok_and(|s| {
+                s.contains("requires-python")
+                    && !s.contains(">=3.11")
+                    && !s.contains(">=3.12")
+                    && !s.contains(">=3.13")
+            });
         let mut sync = Command::new("uv");
-        sync.args(["sync", "--frozen", "--no-install-project"]);
+        sync.args(["sync", "--no-config", "--frozen", "--no-install-project"]);
         if pin_py {
             sync.args(["--python", &exe]);
         }
@@ -108,7 +112,16 @@ pub(crate) fn build(project: &Path, client: &str, root: &Path, target: &Path) ->
             .find(|p| p.is_dir())
             .ok_or_else(|| Error::Failed(format!("{what}: no site-packages")))?;
         let io = |e: std::io::Error| Error::Failed(format!("{what}: {e}"));
-        if !pin_py {
+        let venv_py = site.parent().and_then(|p| p.file_name()).map(|n| n.to_os_string());
+        let same_py = pin_py
+            || paths.iter().any(|p| {
+                p.ancestors()
+                    .find(|a| a.file_name().is_some_and(|n| n == "site-packages"))
+                    .and_then(|s| s.parent())
+                    .and_then(|d| d.file_name())
+                    .is_some_and(|n| venv_py.as_deref() == Some(n))
+            });
+        if !same_py {
             // Different Python minor version than launcher: only expose pure-Python `fieldgraph`,
             // and ensure worker C-extension deps (`blake3`, `pyarrow`) match the env's Python ABI.
             let fg_only = root.join("fglib-pure");

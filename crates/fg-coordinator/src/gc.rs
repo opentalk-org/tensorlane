@@ -162,8 +162,21 @@ pub(crate) mod compact {
         _catalog: &Catalog,
         mut edit: Reinsert,
     ) -> Result<Vec<FileRef>> {
-        let id = FileId(edit.ids.next().ok_or_else(|| Error::Invalid("reinsert out of file ids".into()))?);
-        Ok(vec![write_indexed(store, edit.table, id, &edit.rows, &edit.index).await?])
+        const CHUNK: usize = 50_000;
+        if edit.rows.num_rows() <= CHUNK {
+            let id =
+                FileId(edit.ids.next().ok_or_else(|| Error::Invalid("reinsert out of file ids".into()))?);
+            return Ok(vec![write_indexed(store, edit.table, id, &edit.rows, &edit.index).await?]);
+        }
+        let mut out = Vec::with_capacity(edit.rows.num_rows().div_ceil(CHUNK));
+        for offset in (0..edit.rows.num_rows()).step_by(CHUNK) {
+            let len = CHUNK.min(edit.rows.num_rows() - offset);
+            let slice = edit.rows.slice(offset, len);
+            let id =
+                FileId(edit.ids.next().ok_or_else(|| Error::Invalid("reinsert out of file ids".into()))?);
+            out.push(write_indexed(store, edit.table, id, &slice, &edit.index).await?);
+        }
+        Ok(out)
     }
 
     pub(crate) async fn moved(

@@ -387,6 +387,8 @@ pub(crate) async fn locate_blob(store: &Store, hash: &str) -> Result<Option<Span
     Ok(None)
 }
 
-pub(crate) fn prefetch_blobs(_store: &Store, batch: &arrow_array::RecordBatch) {
-    let _ = holds_blobs(batch.schema_ref());
+pub(crate) fn prefetch_blobs(store: &Store, batch: &arrow_array::RecordBatch) {
+    if holds_blobs(batch.schema_ref()) {
+        super::packs::prefetch_packs(store, batch);
+    }
 }

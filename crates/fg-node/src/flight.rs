@@ -176,6 +176,8 @@ pub(crate) struct Ordered {
     n: u32,
     tail: Option<oneshot::Receiver<()>>,
     tasks: VecDeque<JoinHandle<Result<()>>>,
+    open: Arc<std::sync::atomic::AtomicUsize>,
+    wake: Option<Arc<tokio::sync::Notify>>,
 }
 
 const AHEAD: u32 = 8;
@@ -185,7 +187,18 @@ impl Ordered {
     pub(crate) fn new(n: usize) -> Ordered {
         let n = n as u32;
         let permits = (Arc::new(Semaphore::new(n as usize)), Arc::new(Semaphore::new((AHEAD * n) as usize)));
-        Ordered { permits, n, tail: None, tasks: VecDeque::new() }
+        Ordered {
+            permits,
+            n,
+            tail: None,
+            tasks: VecDeque::new(),
+            open: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            wake: None,
+        }
+    }
+
+    pub(crate) fn wake_on(&mut self, wake: Arc<tokio::sync::Notify>) {
+        self.wake = Some(wake);
     }
 
     pub(crate) fn idle(&self) -> impl Future<Output = ()> + Send + 'static {
@@ -209,6 +222,8 @@ impl Ordered {
     ) {
         let (done, next) = oneshot::channel();
         let before = self.tail.replace(next);
+        self.open.fetch_add(1, std::sync::atomic::Ordering::Release);
+        let (open, wake) = (self.open.clone(), self.wake.clone());
         self.tasks.push_back(tokio::spawn(async move {
             let out = work.await;
             drop(permit);
@@ -220,8 +235,17 @@ impl Ordered {
                 Err(e) => Err(e),
             };
             drop((done.send(()), held));
+            if open.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1
+                && let Some(w) = wake
+            {
+                w.notify_one();
+            }
             released
         }));
+    }
+
+    pub(crate) fn is_idle(&self) -> bool {
+        self.open.load(std::sync::atomic::Ordering::Acquire) == 0
     }
 
     pub(crate) async fn reap(&mut self, all: bool) -> Result<()> {

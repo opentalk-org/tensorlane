@@ -3,9 +3,9 @@
 
 use crate::catalog::Catalog;
 pub(crate) use crate::stage::{rename_field, retype, rewrite_all};
-use crate::tables::{Run, group_obj_path, keymap_lookup, read_fragment};
-use arrow_array::{BooleanArray, ListArray, RecordBatch, UInt32Array, UInt64Array};
-use arrow_schema::{Field, Schema};
+use crate::tables::{Run, group_key, group_obj_path, keymap_lookup, read_fragment};
+use arrow_array::{ArrayRef, BooleanArray, ListArray, RecordBatch, UInt64Array};
+use arrow_schema::{DataType, Field, Schema};
 use fg_model::Result;
 use fg_model::edge::{CommitOp, CommitRecord, DelBitmap, commit_path};
 use fg_model::formats::Row;
@@ -14,7 +14,7 @@ use fg_model::record::File;
 use fg_store::objstore::Store;
 use fg_store::{commit, ext_parquet, index, store};
 use futures::stream::{BoxStream, StreamExt};
-use lance::deps::datafusion::arrow::compute::{concat_batches, filter_record_batch, take_record_batch};
+use lance::deps::datafusion::arrow::compute::{concat_batches, filter_record_batch};
 use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -164,10 +164,12 @@ pub(crate) async fn fragment_schema(store: &Store, catalog: &Catalog, t: TableId
     let Some(h) = catalog.head(t).await? else { return Ok(None) };
     let files = catalog.files(t, h).await?;
     let mut schemas = Vec::new();
+    let mut seen_json = std::collections::HashSet::new();
     for f in files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()) {
         if let Some(meta) = ext_parquet::parse_ext(f) {
             schemas.push(ext_parquet::table_schema(&meta)?.as_ref().clone());
         } else if let Some(json) = f.value_type.as_deref()
+            && seen_json.insert(json)
             && let Ok(sc) = serde_json::from_str::<Schema>(json)
         {
             schemas.push(sc);
@@ -251,16 +253,32 @@ pub(crate) async fn take(
     if addrs.is_empty() {
         return Ok(RecordBatch::new_empty(Arc::new(Schema::empty())));
     }
-    let mut cache: BTreeMap<FileId, RecordBatch> = BTreeMap::new();
-    let mut parts = Vec::with_capacity(addrs.len());
-    for a in addrs {
-        let fid = a.file();
-        if let std::collections::btree_map::Entry::Vacant(e) = cache.entry(fid) {
-            let b = attach_addr(read_fragment(store, table, fid).await?, fid)?;
-            e.insert(project_cols(&b, cols)?);
-        }
-        parts.push(take_record_batch(&cache[&fid], &UInt32Array::from(vec![u64::from(*a) as u32]))?);
+    let mut by_file: BTreeMap<FileId, Vec<(usize, u32)>> = BTreeMap::new();
+    for (pos, a) in addrs.iter().enumerate() {
+        by_file.entry(a.file()).or_default().push((pos, u64::from(*a) as u32));
     }
+    let lance_cols: Vec<&str> = cols.iter().copied().filter(|&c| c != "_rowaddr").collect();
+    let mut taken: Vec<(usize, RecordBatch)> = Vec::with_capacity(addrs.len());
+    for (fid, items) in by_file {
+        let rows: Vec<u32> = items.iter().map(|&(_, r)| r).collect();
+        let b = store::take_group_rows(store, group_key(table, fid), &rows, &lance_cols).await?;
+        let addrs_col: Vec<u64> = rows.iter().map(|&r| u64::from(RowAddr::new(fid, r))).collect();
+        let b = if b.schema().index_of("_rowaddr").is_ok() {
+            b
+        } else {
+            let mut fields: Vec<Arc<Field>> = b.schema().fields().iter().cloned().collect();
+            let mut cs: Vec<ArrayRef> = b.columns().to_vec();
+            fields.push(Arc::new(Field::new("_rowaddr", DataType::UInt64, false)));
+            cs.push(Arc::new(UInt64Array::from(addrs_col)));
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), cs)?
+        };
+        let b = project_cols(&b, cols)?;
+        for (idx, (pos, _)) in items.into_iter().enumerate() {
+            taken.push((pos, b.slice(idx, 1)));
+        }
+    }
+    taken.sort_by_key(|(pos, _)| *pos);
+    let parts: Vec<RecordBatch> = taken.into_iter().map(|(_, b)| b).collect();
     Ok(concat_batches(&parts[0].schema(), &parts)?)
 }
 

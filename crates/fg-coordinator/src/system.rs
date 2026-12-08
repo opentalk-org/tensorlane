@@ -60,7 +60,7 @@ impl Shared {
             fs.iter().filter(|f| !h.contains(&f.fragment)).cloned().collect()
         }
         fn pick(free: &[File]) -> Option<Vec<FileId>> {
-            compact::plan(free, 0).into_iter().find(|g| g.len() >= AT || g.len() == 1)
+            compact::plan(free, 32_768).into_iter().find(|g| g.len() >= AT || g.len() == 1)
         }
         let Some(held) = self.held(t) else { return Ok(()) };
         let Some(head) = self.catalog.head(t).await? else { return Ok(()) };

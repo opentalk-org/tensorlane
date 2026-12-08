@@ -2,9 +2,9 @@
 
 use crate::scan::{attach_addr, fragment_file};
 use crate::storage::{FileRef, group_key, one_batch, write_indexed};
-use arrow_array::{BooleanArray, ListArray, RecordBatch, UInt32Array};
-use arrow_schema::{Schema, SchemaRef};
-use df::arrow::compute::{concat_batches, filter_record_batch, take_record_batch};
+use arrow_array::{ArrayRef, BooleanArray, ListArray, RecordBatch, UInt64Array};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use df::arrow::compute::{concat_batches, filter_record_batch};
 use fg_model::edge::{CommitOp, DelBitmap, commit_path};
 use fg_model::ids::{FileId, Key, Pos, RowAddr, TableId};
 use fg_model::record::File;
@@ -144,9 +144,53 @@ pub(crate) async fn fragment_deletes(store: &Store, table: TableId, v: u64, fid:
 
 pub(crate) async fn table_schema(store: &Store, table: TableId, v: u64) -> Result<SchemaRef> {
     if let Some((_, g, _)) = table_groups(store, table, v).await?.first() {
-        return Ok(one_batch(store::read_group(store, *g).await?)?.schema());
+        return store::read_group_schema(store, *g).await;
     }
     Ok(Arc::new(Schema::empty()))
+}
+
+pub(crate) async fn lease_types(
+    store: &Store,
+    lease: &fg_model::wire::Lease,
+) -> Result<BTreeMap<String, DataType>> {
+    let mut out = BTreeMap::new();
+    let add = |m: &mut BTreeMap<String, DataType>, s: &Schema| {
+        m.extend(s.fields().iter().map(|f| (f.name().clone(), f.data_type().clone())));
+    };
+    let active = || {
+        lease
+            .state
+            .files
+            .iter()
+            .filter(|f| f.table_id == lease.table && f.id == f.fragment && f.retired.is_none())
+    };
+    if let Some(ext) = active().find_map(fg_store::ext_parquet::parse_ext) {
+        add(&mut out, fg_store::ext_parquet::table_schema(&ext)?.as_ref());
+    } else {
+        for f in active() {
+            if let Some(Ok(s)) = f.value_type.as_deref().map(serde_json::from_str::<Schema>) {
+                add(&mut out, &s);
+            }
+        }
+        if out.is_empty()
+            && let Some(&(t, v)) = lease.lance.iter().find(|l| l.0 == lease.table)
+        {
+            add(&mut out, table_schema(store, t, v).await?.as_ref());
+        }
+    }
+    Ok(out)
+}
+
+fn attach_addrs(b: RecordBatch, fid: FileId, rows: &[u32]) -> Result<RecordBatch> {
+    if b.schema().index_of("_rowaddr").is_ok() {
+        return Ok(b);
+    }
+    let addrs: Vec<u64> = rows.iter().map(|&r| u64::from(RowAddr::new(fid, r))).collect();
+    let mut fields: Vec<Arc<Field>> = b.schema().fields().iter().cloned().collect();
+    let mut cols: Vec<ArrayRef> = b.columns().to_vec();
+    fields.push(Arc::new(Field::new("_rowaddr", DataType::UInt64, false)));
+    cols.push(Arc::new(UInt64Array::from(addrs)));
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?)
 }
 
 fn project_cols(b: &RecordBatch, cols: &[&str]) -> Result<RecordBatch> {
@@ -169,26 +213,36 @@ pub(crate) async fn take(
     }
     let groups: BTreeMap<FileId, (Key, DelBitmap)> =
         table_groups(store, table, v).await?.into_iter().map(|(f, g, d)| (f, (g, d))).collect();
-    let mut cache: BTreeMap<FileId, (RecordBatch, Vec<u32>)> = BTreeMap::new();
-    let mut parts = Vec::with_capacity(addrs.len());
-    for a in addrs {
-        let (fid, row) = (a.file(), u64::from(*a) as u32);
-        if let std::collections::btree_map::Entry::Vacant(e) = cache.entry(fid) {
-            let (g, del) =
-                groups.get(&fid).cloned().unwrap_or_else(|| (group_key(table, fid), DelBitmap::Empty));
-            let b = attach_addr(one_batch(store::read_group(store, g).await?)?, fid)?;
-            e.insert((project_cols(&b, cols)?, deleted_offsets(store, &del).await?));
-        }
-        let (batch, dels) = &cache[&fid];
-        if dels.binary_search(&row).is_ok() {
+    let mut by_file: BTreeMap<FileId, Vec<(usize, u32)>> = BTreeMap::new();
+    for (pos, a) in addrs.iter().enumerate() {
+        by_file.entry(a.file()).or_default().push((pos, u64::from(*a) as u32));
+    }
+    let lance_cols: Vec<&str> = cols.iter().copied().filter(|&c| c != "_rowaddr").collect();
+    let mut taken: Vec<(usize, RecordBatch)> = Vec::new();
+    let mut fallback_schema = None;
+    for (fid, items) in by_file {
+        let (g, del) = groups.get(&fid).cloned().unwrap_or_else(|| (group_key(table, fid), DelBitmap::Empty));
+        let dels = deleted_offsets(store, &del).await?;
+        let live: Vec<(usize, u32)> =
+            items.into_iter().filter(|(_, r)| dels.binary_search(r).is_err()).collect();
+        if live.is_empty() {
+            if fallback_schema.is_none() {
+                fallback_schema = store::read_group_schema(store, g).await.ok();
+            }
             continue;
         }
-        parts.push(take_record_batch(batch, &UInt32Array::from(vec![row]))?);
+        let rows: Vec<u32> = live.iter().map(|&(_, r)| r).collect();
+        let b = store::take_group_rows(store, g, &rows, &lance_cols).await?;
+        let b = project_cols(&attach_addrs(b, fid, &rows)?, cols)?;
+        for (idx, (pos, _)) in live.into_iter().enumerate() {
+            taken.push((pos, b.slice(idx, 1)));
+        }
     }
-    if parts.is_empty() {
-        let schema = cache.values().next().map_or_else(|| Arc::new(Schema::empty()), |(b, _)| b.schema());
-        return Ok(RecordBatch::new_empty(schema));
+    if taken.is_empty() {
+        return Ok(RecordBatch::new_empty(fallback_schema.unwrap_or_else(|| Arc::new(Schema::empty()))));
     }
+    taken.sort_by_key(|(pos, _)| *pos);
+    let parts: Vec<RecordBatch> = taken.into_iter().map(|(_, b)| b).collect();
     Ok(concat_batches(&parts[0].schema(), &parts)?)
 }
 

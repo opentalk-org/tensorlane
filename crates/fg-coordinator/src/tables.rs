@@ -154,13 +154,15 @@ pub(crate) async fn keymap_lookup<P: Payload>(
     keys: &[Key],
 ) -> Result<Vec<Option<P>>> {
     let mut out = vec![None; keys.len()];
-    for run in runs.iter().rev() {
-        let need: Vec<Key> =
-            keys.iter().enumerate().filter(|(i, _)| out[*i].is_none()).map(|(_, &k)| k).collect();
-        if run.tail.is_empty() || need.is_empty() {
-            continue;
-        }
-        let Ok(hits) = probe_lsm_slice(store, &run.path, run.tail.clone(), &need).await else { continue };
+    if keys.is_empty() || runs.is_empty() {
+        return Ok(out);
+    }
+    let futs = runs
+        .iter()
+        .rev()
+        .filter(|r| !r.tail.is_empty())
+        .map(|run| async move { probe_lsm_slice(store, &run.path, run.tail.clone(), keys).await.ok() });
+    for hits in futures::future::join_all(futs).await.into_iter().flatten() {
         for (i, k) in keys.iter().enumerate() {
             if out[i].is_none()
                 && let Some(IndexValue::Inline(b)) = hits.get(k)
@@ -341,4 +343,25 @@ pub(crate) fn parse_schema(spec: &str) -> SchemaRef {
         })
         .collect();
     Arc::new(Schema::new(fs))
+}
+
+pub(crate) fn reg_versions(
+    ctx: &lance::deps::datafusion::prelude::SessionContext,
+    vs: &[fg_model::record::Version],
+    names: &std::collections::HashMap<TableId, String>,
+) -> Result<()> {
+    use crate::sys_tbl::{arr, opt_str, reg, str_col, ts_col};
+    reg(
+        ctx,
+        "versions",
+        "table_name utf8, version i64, job utf8?, committed ts?, rows i64, kind utf8",
+        vec![
+            str_col(vs.iter().map(|v| names.get(&v.table_id).map_or("", String::as_str))),
+            arr::<arrow_array::Int64Array, _>(vs.iter().map(|v| Some(v.version as i64))),
+            opt_str(vs.iter().map(|v| v.job.map(|j| j.to_string()))),
+            ts_col(vs.iter().map(|v| Some(v.committed.0))),
+            arr::<arrow_array::Int64Array, _>(vs.iter().map(|v| Some(v.rows as i64))),
+            str_col(vs.iter().map(|v| format!("{:?}", v.kind).to_lowercase())),
+        ],
+    )
 }

@@ -121,11 +121,22 @@ fn run<'py>(
     let n = columns.first().map_or(1, |c| c.len());
     let (mut lists, mut fns, mut synced) = (vec![], vec![], 0usize);
     let kwargs = (!positional || columns.len() > 2).then(|| PyDict::new(py));
+    let mut local: Vec<(Py<PyAny>, Option<Py<PyAny>>)> = Vec::with_capacity(n.min(256));
+    let flush = |py: Python<'py>, local: &mut Vec<(Py<PyAny>, Option<Py<PyAny>>)>| {
+        if !local.is_empty() {
+            let mut g = finished.lock().unwrap();
+            for (v, e) in local.drain(..) {
+                g.push(py, v, e);
+            }
+        }
+    };
     for i in 0..n {
         if i >= w.n.load(Relaxed) {
             break; // given up: the node calls the rest elsewhere
         }
-        w.since.store(w.start.elapsed().as_nanos() as u64, Relaxed);
+        if i & 63 == 0 {
+            w.since.store(w.start.elapsed().as_nanos() as u64, Relaxed);
+        }
         w.at.store(i, Relaxed);
         if let Some(seed) = seeds.map(|s| s[i]) {
             if slots.len() != synced {
@@ -162,12 +173,17 @@ fn run<'py>(
                     || e.is_instance_of::<PyMemoryError>(py)
                     || !e.is_instance_of::<PyException>(py) =>
             {
+                flush(py, &mut local);
                 return Err(e);
             }
             Err(e) => (py.None(), Some(error.call1((e.into_value(py),))?.unbind())),
         };
-        finished.lock().unwrap().push(py, value, err);
+        local.push((value, err));
+        if local.len() >= 256 {
+            flush(py, &mut local);
+        }
     }
+    flush(py, &mut local);
     Ok(())
 }
 

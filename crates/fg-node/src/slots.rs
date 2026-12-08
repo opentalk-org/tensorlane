@@ -96,10 +96,7 @@ impl<'a> Slots<'a> {
             .unwrap_or(0);
         let budget = self.pool.as_ref().map_or(0, |p| p.shared.watched.lock().unwrap().budget);
         let want = want.min(crate::budget::rss_cap(budget, max_rss));
-        let cold0 = slots.first().is_some_and(|s| {
-            s.1.try_lock().is_ok_and(|g| g.starting.as_ref().is_some_and(|h| !h.is_finished()))
-        });
-        for (i, s) in slots.iter().take(want).enumerate() {
+        for s in slots.iter().take(want) {
             if let Ok(mut slot) = s.1.try_lock()
                 && slot.lazy
                 && slot.starting.is_none()
@@ -107,13 +104,9 @@ impl<'a> Slots<'a> {
                 && slot.down.is_none()
             {
                 slot.lazy = false;
-                let (fut, wait) = (start(), (cold0 && i > 0).then(|| std::time::Duration::from_millis(30)));
-                slot.starting = Some(tokio::spawn(async move {
-                    if let Some(d) = wait {
-                        tokio::time::sleep(d).await;
-                    }
-                    fut.await.inspect(|w| _ = w.tag.enter(None))
-                }));
+                let fut = start();
+                slot.starting =
+                    Some(tokio::spawn(async move { fut.await.inspect(|w| _ = w.tag.enter(None)) }));
             }
         }
     }

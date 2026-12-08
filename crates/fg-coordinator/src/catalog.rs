@@ -53,7 +53,30 @@ pub struct Catalog {
 impl Catalog {
     async fn init(ve: StoreCatalog, pool: SqlitePool) -> Result<Self> {
         raw_sql(SQLITE_SCHEMA).execute(&pool).await.map_err(failed("init schema"))?;
+        let _ = raw_sql("PRAGMA wal_checkpoint(TRUNCATE)").execute(&pool).await;
         Ok(Self { ve, pool })
+    }
+
+    pub async fn has_external_files(&self, t: TableId) -> Result<bool> {
+        let row = sqlx::query(
+            "SELECT 1 FROM files WHERE table_id = ?1 AND retired IS NULL AND extra LIKE '%ext_parquet%' LIMIT 1",
+        )
+                .bind(t.0 as i64)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(failed("ext"))?;
+        Ok(row.is_some())
+    }
+
+    pub async fn has_source_seq(&self, src: &str, seq: u64) -> bool {
+        sqlx::query("SELECT 1 FROM sources WHERE source_id = ?1 AND seq = ?2 LIMIT 1")
+            .bind(src)
+            .bind(seq as i64)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     pub async fn open(path: &str) -> Result<Self> {

@@ -186,18 +186,23 @@ impl Range {
             };
             while let Some(msg) = rows.next().await {
                 let ev = match msg? {
-                    Msg::Rows { batch, file } => Event::Rows { input: i, batch, file },
+                    Msg::Rows { mut batch, file } => {
+                        if let (Some(b), Some(by)) = (self.chain.bucket, self.by.as_deref()) {
+                            batch = crate::lazy_bucket::filter_bucket(&batch, by, b)?;
+                            if batch.num_rows() == 0 {
+                                continue;
+                            }
+                        }
+                        Event::Rows { input: i, batch, file }
+                    }
                     Msg::Mark(Mark::End) if self.ended.contains(&i) => Event::End { input: i },
                     _ => continue,
                 };
                 Box::pin(self.feed(ev, sink)).await?;
             }
             if fed.get(&i) > self.seen.get(&i) {
-                return Err(Error::Failed(format!(
-                    "a restart past {} MiB lost live rows of {}",
-                    HOLD >> 20,
-                    s.table
-                )));
+                let (mb, tbl) = (HOLD >> 20, &s.table);
+                return Err(Error::Failed(format!("a restart past {mb} MiB lost live rows of {tbl}")));
             }
         }
         Ok(())

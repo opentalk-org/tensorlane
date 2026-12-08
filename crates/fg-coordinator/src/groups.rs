@@ -85,19 +85,34 @@ impl Shared {
                 return;
             }
             match this.relet(part).await {
-                Ok(lease) => this.grant_group(vec![lease]).await,
+                Ok(lease) => this.grant_groups_inner(vec![vec![lease]], false).await,
                 Err(e) => this.fail(job, format!("a part of gen {}: {e}", g.0)).await,
             }
         })
     }
 
-    fn spread_count(fleet: &crate::leases::Fleet, lease: &mut Lease) -> Vec<Lease> {
+    fn spread_count(fleet: &crate::leases::Fleet, lease: &mut Lease, split_idle: bool) -> Vec<Lease> {
         let whole = Procs::of(lease) == Procs::One || world(lease) > 1;
-        if whole || fleet.pick_all(std::slice::from_ref(lease)).is_some() {
+        if whole {
             return vec![];
         }
         let offers: Vec<_> = fleet.offers().into_iter().map(|o| o.1).collect();
-        let counts: Vec<u32> = shares(&offers, &lease.env.workers, VERSION).iter().map(|s| s.1).collect();
+        let counts: Vec<u32> = if fleet.pick_all(std::slice::from_ref(lease)).is_some() {
+            let n_frags = lease.region.fragments.as_ref().map_or(0, Vec::len);
+            let fit = offers
+                .iter()
+                .filter(|(o, h)| {
+                    *h == 0 && crate::placement::fits(o, &lease.env.workers, Procs::of(lease), VERSION)
+                })
+                .count();
+            if !split_idle || fit < 2 || n_frags < 2 {
+                return vec![];
+            }
+            let max_c = lease.env.workers.iter().map(|w| w.count).max().unwrap_or(1).max(1);
+            vec![max_c; fit.min(n_frags)]
+        } else {
+            shares(&offers, &lease.env.workers, VERSION).iter().map(|s| s.1).collect()
+        };
         let share = |mut l: Lease, n: u32| {
             l.env.workers.iter_mut().for_each(|w| w.count = w.count.clamp(1, n));
             l
@@ -236,6 +251,10 @@ impl Shared {
     }
 
     pub(crate) async fn grant_groups(self: &Arc<Self>, groups: Vec<Vec<Lease>>) {
+        self.grant_groups_inner(groups, true).await;
+    }
+
+    async fn grant_groups_inner(self: &Arc<Self>, groups: Vec<Vec<Lease>>, split_idle: bool) {
         let mut ready = Vec::with_capacity(groups.len());
         for leases in groups {
             let job = leases[0].job;
@@ -248,8 +267,11 @@ impl Shared {
         {
             let mut fleet = self.fleet.lock().unwrap();
             for mut leases in ready {
-                let parts =
-                    if let [one] = &mut leases[..] { Self::spread_count(&fleet, one) } else { vec![] };
+                let parts = if let [one] = &mut leases[..] {
+                    Self::spread_count(&fleet, one, split_idle)
+                } else {
+                    vec![]
+                };
                 let Some(nodes) = fleet.pick_all(&leases) else {
                     fleet.waiting.push_back(leases);
                     continue;

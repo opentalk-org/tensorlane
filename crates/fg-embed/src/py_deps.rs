@@ -129,11 +129,12 @@ pub fn uv_lock_cached(pyproject: &str) -> Result<String> {
     }
     let tmp = tempfile::tempdir().map_err(err("uv lock tempdir"))?;
     std::fs::write(tmp.path().join("pyproject.toml"), pyproject).map_err(err("write pyproject.toml"))?;
-    let out = Command::new("uv")
-        .args(["lock", "--project"])
-        .arg(tmp.path())
-        .output()
-        .map_err(err("spawn uv lock"))?;
+    let mut cmd = Command::new("uv");
+    cmd.args(["lock", "--no-config", "--project"]).arg(tmp.path());
+    if pyproject.contains("file://") && !pyproject.contains("http://") && !pyproject.contains("https://") {
+        cmd.arg("--offline");
+    }
+    let out = cmd.output().map_err(err("spawn uv lock"))?;
     let _ = std::fs::create_dir_all(&cache_dir);
     if !out.status.success() {
         let msg = format!("uv lock failed: {}", String::from_utf8_lossy(&out.stderr).trim());

@@ -11,7 +11,7 @@ use fg_model::wire::{
     CellFile, ChainRecord, Ids, LinkRecord, Msg, ParentRecord, Part, Refused, Round, ValueRecord,
 };
 use fg_store::objstore::Store;
-use lance::deps::datafusion::arrow::compute::take_record_batch;
+use lance::deps::datafusion::arrow::compute::concat_batches;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -211,16 +211,19 @@ impl Publisher {
         Ok(())
     }
 
-    fn sealed(&mut self, id: FileId, batches: Vec<RecordBatch>) -> Result<()> {
-        let rows = lance::deps::datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    fn sealed(&mut self, id: FileId, mut batches: Vec<RecordBatch>) -> Result<()> {
+        let rows = if batches.len() == 1 {
+            batches.pop().unwrap()
+        } else {
+            concat_batches(&batches[0].schema(), &batches)?
+        };
         let keys = rows.column_by_name("_id").map(|c| storage::id_keys(c)).transpose()?;
         let list = rows.column_by_name("_pos").and_then(|p| p.as_any().downcast_ref());
         let positions = list.map(Pos::from_arrow).transpose()?;
         if let (Some(keys), Some(positions)) = (keys, positions) {
             self.ids.0.extend(keys.into_iter().zip(positions).zip(0..).map(|((k, p), r)| (k, p, id, r)));
             let cols: Vec<_> = ["_id", "_parent"].iter().flat_map(|c| rows.schema().index_of(c)).collect();
-            let all = arrow_array::UInt32Array::from_iter_values(0..rows.num_rows() as u32);
-            self.ids.1.push((id, take_record_batch(&rows.project(&cols)?, &all)?));
+            self.ids.1.push((id, rows.project(&cols)?));
         }
         let (store, t, index) = (self.store.clone().expect("appended"), self.table, self.index.clone());
         let write = async move { storage::write_indexed(&store, t, id, &rows, &index).await };

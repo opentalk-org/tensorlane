@@ -48,10 +48,33 @@ fn memory() -> (Arc<InMemory>, LanceStore) {
     (m, lance)
 }
 
+pub(crate) async fn open_lazy(store: &Store, path: &Path) -> Result<FileReader> {
+    let sz = store.head(path).await?.ok_or_else(|| fg_model::Error::NotFound(path.to_string()))?;
+    open(store, path, sz).await
+}
+
 pub(crate) async fn read(reader: &FileReader, params: ReadBatchParams) -> Result<RecordBatch> {
     let stream = reader.read_stream(params, 64 * 1024, 4, FilterExpression::no_filter()).await.ctx("read")?;
     let batches: Vec<RecordBatch> = stream.try_collect().await.ctx("read")?;
     Ok(concat_batches(&Arc::new(Schema::from(reader.schema().as_ref())), &batches)?)
+}
+
+pub(crate) async fn read_indices(reader: &FileReader, indices: &[u32], cols: &[&str]) -> Result<RecordBatch> {
+    let params = ReadBatchParams::Indices(arrow_array::UInt32Array::from(indices.to_vec()));
+    if cols.is_empty() {
+        return read(reader, params).await;
+    }
+    let p = lance_file::versions::reader_projection_from_column_names(VERSION, reader.schema(), cols)
+        .ctx("projection")?;
+    let schema = Arc::new(Schema::from(p.schema.as_ref()));
+    let batches: Vec<RecordBatch> = reader
+        .read_stream_projected(params, 64 * 1024, 4, p, FilterExpression::no_filter())
+        .await
+        .ctx("read")?
+        .try_collect()
+        .await
+        .ctx("read")?;
+    Ok(concat_batches(&schema, &batches)?)
 }
 
 pub(crate) async fn read_columns(reader: &FileReader, names: &[&str]) -> Result<RecordBatch> {

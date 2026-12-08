@@ -23,23 +23,24 @@ use lance::deps::datafusion as df;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-fn str_col<S: AsRef<str>>(it: impl IntoIterator<Item = S>) -> ArrayRef {
+pub(crate) fn str_col<S: AsRef<str>>(it: impl IntoIterator<Item = S>) -> ArrayRef {
     Arc::new(StringArray::from_iter_values(it))
 }
-fn opt_str<S: AsRef<str>>(it: impl IntoIterator<Item = Option<S>>) -> ArrayRef {
+pub(crate) fn opt_str<S: AsRef<str>>(it: impl IntoIterator<Item = Option<S>>) -> ArrayRef {
     Arc::new(StringArray::from_iter(it))
 }
-fn ts_col(it: impl IntoIterator<Item = Option<i64>>) -> ArrayRef {
+pub(crate) fn ts_col(it: impl IntoIterator<Item = Option<i64>>) -> ArrayRef {
     Arc::new(TimestampMicrosecondArray::from_iter(it).with_timezone("UTC"))
 }
-fn arr<A: arrow_array::Array + FromIterator<T> + 'static, T>(it: impl IntoIterator<Item = T>) -> ArrayRef {
+pub(crate) fn arr<A: arrow_array::Array + FromIterator<T> + 'static, T>(
+    it: impl IntoIterator<Item = T>,
+) -> ArrayRef {
     Arc::new(it.into_iter().collect::<A>())
 }
 
-fn reg(ctx: &SessionContext, name: &str, spec: &str, cols: Vec<ArrayRef>) -> Result<()> {
+pub(crate) fn reg(ctx: &SessionContext, name: &str, spec: &str, cols: Vec<ArrayRef>) -> Result<()> {
     reg_sc(ctx, name, sc(spec), cols)
 }
-
 fn reg_sc(ctx: &SessionContext, name: &str, schema: SchemaRef, cols: Vec<ArrayRef>) -> Result<()> {
     let b = RecordBatch::try_new(schema.clone(), cols)?;
     let st: Arc<dyn PartitionStream> = Arc::new(BatchStream(schema.clone(), vec![b]));
@@ -53,22 +54,42 @@ pub(crate) async fn register_system_tables(
     store: &Store,
     catalog: &Catalog,
     leases: &[NodeLease],
+    want: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<()> {
-    let tables = catalog.tables().await?;
+    let need = |n: &str| want.is_none_or(|w| w.contains(&format!("fg.{n}")));
+    let any = |ns: &[&str]| ns.iter().any(|n| need(n));
+    let q = Query::default;
+    let tables =
+        if any(&["tables", "ops", "versions", "recipes"]) { catalog.tables().await? } else { vec![] };
     let names: HashMap<TableId, String> = tables.iter().map(|t| (t.id, t.name.clone())).collect();
-    let recipes = catalog.rows::<Recipe>(Query::default()).await?;
-    let heads: HashMap<TableId, Head> =
-        catalog.rows::<Head>(Query::default()).await?.into_iter().map(|h| (h.table_id, h)).collect();
-    let versions = catalog.rows::<Version>(Query::default()).await?;
-    let files = catalog.rows::<File>(Query::default()).await?;
-    reg_tables(ctx, &tables, &heads, &versions, &files)?;
-    reg_ops(ctx, catalog, &recipes, &names).await?;
-    reg_jobs(ctx, catalog).await?;
-    reg_versions(ctx, &versions, &names)?;
-    reg_recipes(ctx, &recipes, &names)?;
-    reg_nodes_workers(ctx, catalog, leases).await?;
-    reg_edges_values_projects(ctx, catalog).await?;
-    register_system_datasets(ctx, store, catalog).await
+    let recipes = if any(&["ops", "recipes"]) { catalog.rows::<Recipe>(q()).await? } else { vec![] };
+    let versions = if any(&["tables", "versions"]) { catalog.rows::<Version>(q()).await? } else { vec![] };
+    if need("tables") {
+        let heads = catalog.rows::<Head>(q()).await?.into_iter().map(|h| (h.table_id, h)).collect();
+        reg_tables(ctx, &tables, &heads, &versions, &catalog.rows::<File>(q()).await?)?;
+    }
+    if need("ops") {
+        reg_ops(ctx, catalog, &recipes, &names).await?;
+    }
+    if need("jobs") {
+        reg_jobs(ctx, catalog).await?;
+    }
+    if need("versions") {
+        crate::tables::reg_versions(ctx, &versions, &names)?;
+    }
+    if need("recipes") {
+        reg_recipes(ctx, &recipes, &names)?;
+    }
+    if any(&["nodes", "workers", "leases"]) {
+        reg_nodes_workers(ctx, catalog, leases).await?;
+    }
+    if any(&["edges", "values", "projects"]) {
+        reg_edges_values_projects(ctx, catalog).await?;
+    }
+    if any(&["calls", "errors", "logs"]) {
+        register_system_datasets(ctx, store, catalog).await?;
+    }
+    Ok(())
 }
 
 fn reg_tables(
@@ -210,22 +231,6 @@ async fn reg_jobs(ctx: &SessionContext, catalog: &Catalog) -> Result<()> {
             opt_str(js.iter().map(|j| j.git_dirty_hash.as_deref())),
             opt_str(js.iter().map(|j| j.client_host.as_deref())),
             str_col(js.iter().map(|j| j.inputs.as_str())),
-        ],
-    )
-}
-
-fn reg_versions(ctx: &SessionContext, vs: &[Version], names: &HashMap<TableId, String>) -> Result<()> {
-    reg(
-        ctx,
-        "versions",
-        "table_name utf8, version i64, job utf8?, committed ts?, rows i64, kind utf8",
-        vec![
-            str_col(vs.iter().map(|v| names.get(&v.table_id).map_or("", String::as_str))),
-            arr::<Int64Array, _>(vs.iter().map(|v| Some(v.version as i64))),
-            opt_str(vs.iter().map(|v| v.job.map(|j| j.to_string()))),
-            ts_col(vs.iter().map(|v| Some(v.committed.0))),
-            arr::<Int64Array, _>(vs.iter().map(|v| Some(v.rows as i64))),
-            str_col(vs.iter().map(|v| format!("{:?}", v.kind).to_lowercase())),
         ],
     )
 }

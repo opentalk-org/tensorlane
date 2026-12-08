@@ -366,7 +366,6 @@ impl Fill {
             rows = take_record_batch(&rows, &arrow_array::UInt32Array::from(idx))?;
             self.owners = order.into_iter().map(|i| self.owners[i].clone()).collect();
         }
-        let rows = sink.pack_batch(&rows).await?;
         let (file, base) = (sink.rows(&rows).await?, 0);
         sink.downstream(Msg::Rows { batch: crate::sink::addressed((file, base), &rows)?, file }).await;
         let done = std::mem::take(&mut self.done);

@@ -128,7 +128,7 @@ impl Store {
 
     pub fn with_disk_cache(mut self, cache: DiskCache) -> Store {
         self.local.set_cache(cache.clone());
-        for p in ["groups", "edges", "_commits"] {
+        for p in ["groups", "edges", "_commits", "blobs"] {
             self.local.keep(p, true);
         }
         self.cache = Some(cache);

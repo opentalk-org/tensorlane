@@ -46,10 +46,34 @@ impl StoreCatalog {
     /// Snapshots SQLite via `VACUUM INTO`, Zstd-compresses to `_catalog/snapshot.sqlite.zst`,
     /// and truncates `_commits/` strictly before `last_commit_seq`.
     pub async fn snapshot_sqlite(&self, store: &Store) -> Result<u64> {
+        let cur = self.last_commit_seq().await?;
+        if cur == self.last_snapped.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(cur);
+        }
         let tmp =
             std::env::temp_dir().join(format!("fg-snap-{}-{}.sqlite", std::process::id(), random_hex(8)));
         let tmp_str = tmp.to_string_lossy().into_owned();
-        let last_seq = {
+        let last_seq = if let Some(ref db_path) = self.db_path {
+            use sqlx::{Connection, sqlite::SqliteConnectOptions};
+            use std::str::FromStr;
+            let opts = SqliteConnectOptions::from_str(&format!("sqlite://{db_path}"))
+                .ctx("snap url")?
+                .read_only(true)
+                .busy_timeout(std::time::Duration::from_secs(10));
+            let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.ctx("snap conn")?;
+            let seq = query("SELECT val FROM commit_meta WHERE key='last_commit_seq'")
+                .fetch_optional(&mut conn)
+                .await
+                .ctx("snap seq")?
+                .map_or(0, |r| r.get::<i64, _>(0) as u64);
+            let res = query("VACUUM INTO ?1").bind(&tmp_str).execute(&mut conn).await;
+            drop(conn);
+            if let Err(e) = res {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(e).ctx("vacuum snapshot");
+            }
+            seq
+        } else {
             let _guard = self.commit_lock.lock().await;
             let res = query("VACUUM INTO ?1").bind(&tmp_str).execute(&self.pool).await;
             if let Err(e) = res {
@@ -60,8 +84,12 @@ impl StoreCatalog {
         };
         let raw = tokio::fs::read(&tmp).await;
         let _ = tokio::fs::remove_file(&tmp).await;
-        let packed = zstd_pack(&raw.ctx("read snapshot")?)?;
+        let raw = raw.ctx("read snapshot")?;
+        let packed = tokio::task::spawn_blocking(move || zstd_pack(&raw))
+            .await
+            .map_err(|e| fg_model::Error::Failed(e.to_string()))??;
         store.put(&ObjPath::from(SNAPSHOT_PATH), Bytes::from(packed)).await?;
+        self.last_snapped.store(last_seq, std::sync::atomic::Ordering::Relaxed);
         if last_seq > 0 {
             truncate_commits_before(store, last_seq).await?;
         }

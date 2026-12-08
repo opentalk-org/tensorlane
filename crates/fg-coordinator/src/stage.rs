@@ -120,15 +120,13 @@ pub(crate) async fn stage(
             (None, _) => 1,
         };
         let src = format!("t{}", c.table.0);
-        let existing: BTreeSet<u64> =
-            catalog.ve().source_groups(&src).await.unwrap_or_default().into_iter().map(|g| g.seq).collect();
         let mut files = Vec::with_capacity(c.files.len());
         let mut rows = 0u64;
         for f in &c.files {
             let (fragment, column_name, op_key, value_type) = match &f.kind {
                 FileKind::Fragment => {
                     rows += f.rows;
-                    if !existing.contains(&f.id.0) {
+                    if !catalog.has_source_seq(&src, f.id.0).await {
                         ops.push(CommitOp::AppendSource {
                             source_id: src.clone(),
                             seq: f.id.0,
@@ -186,17 +184,23 @@ pub(crate) async fn stage(
             Some(_) => VersionKind::Job,
             None => VersionKind::Edit,
         };
-        let mut all_files = match base {
-            Some(b) => b.files.clone(),
-            None => match from {
-                Some(v) => catalog.files(c.table, v).await?,
-                None => vec![],
-            },
-        };
-        all_files.extend(files.iter().cloned());
         let mut coverage = Vec::new();
         let has_cells =
             c.files.iter().any(|f| matches!(f.kind, FileKind::Cells { whole: true, failed: 0, .. }));
+        let mut all_files = if has_cells || changes.len() > 1 {
+            match base {
+                Some(b) => b.files.clone(),
+                None => match from {
+                    Some(v) => catalog.files(c.table, v).await?,
+                    None => vec![],
+                },
+            }
+        } else {
+            vec![]
+        };
+        if has_cells || changes.len() > 1 {
+            all_files.extend(files.iter().cloned());
+        }
         if has_cells {
             let recipes = catalog.recipes(c.table).await?;
             for f in &c.files {

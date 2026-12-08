@@ -73,7 +73,7 @@ def _pack_fd(at: bytes) -> tuple[int, int, int] | None:
         return None
     u = lambda s, e: int.from_bytes(at[s:e], "little")
     pack, off, size = u(0, 4), u(4, 10), u(10, 16)
-    key = f"{pack_dir}/p{pack}.pack"
+    key = f"{pack_dir}/{pack & 0xff:02x}/{pack:016x}.pack"
     if (fd := _PACK_FDS.get(key)) is None:
         try:
             fd = os.open(key, os.O_RDONLY)
@@ -106,8 +106,11 @@ class _Raw(io.RawIOBase):
             fd, off, size = self._local
             if (rem := size - self.pos) <= 0:
                 return 0
-            mv = memoryview(b)
-            n = os.preadv(fd, [mv[: min(len(mv), rem)]], off + self.pos)
+            if len(b) <= rem:
+                n = os.preadv(fd, (b,), off + self.pos)
+            else:
+                mv = memoryview(b)
+                n = os.preadv(fd, (mv[:rem],), off + self.pos)
             self.pos += n
             return n
         if self.blob.size is not None and self.pos >= self.blob.size:
@@ -159,7 +162,7 @@ class Blob(_Base):
         if self._filled or "r" not in mode:
             return open(self._local, mode, buffering, encoding, errors, newline)
         raw = _Raw(self)
-        reader = io.BufferedReader(raw, MAX_AHEAD if raw._local is not None else READ_AHEAD)
+        reader = io.BufferedReader(raw, (64 << 10) if raw._local is not None else READ_AHEAD)
         return reader if "b" in mode else io.TextIOWrapper(reader, encoding, errors, newline)
 
     def read_bytes(self) -> bytes:

@@ -175,13 +175,7 @@ impl Node {
                 .iter()
                 .filter(move |f| f.table_id == t && f.id == f.fragment && f.retired.is_none())
         };
-        if let Some(ext) = active(lease.table).find_map(fg_store::ext_parquet::parse_ext) {
-            let stored = fg_store::ext_parquet::table_schema(&ext)?;
-            p.types = stored.fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
-        } else if let Some(&(t, v)) = lease.lance.iter().find(|l| l.0 == lease.table) {
-            let stored = crate::storage::table_schema(&self.store, t, v).await?;
-            p.types = stored.fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
-        }
+        p.types = crate::scan::lease_types(&self.store, &lease).await?;
         p.errors_to = records_to(&lease, crate::storage::ERRORS);
         if let (Some(hash), Some(Carried::Put(b))) = (&lease.env.bundle, &lease.env.bundle_bytes) {
             *p.bundle.lock().unwrap() = Some((self.store.clone(), hash.clone(), b.0.clone()));

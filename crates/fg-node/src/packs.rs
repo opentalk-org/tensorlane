@@ -264,3 +264,51 @@ impl Publisher {
         Ok(())
     }
 }
+
+pub(crate) fn prefetch_packs(store: &Store, batch: &arrow_array::RecordBatch) {
+    if store.local_packs().is_some() {
+        return;
+    }
+    use arrow_array::{Array, cast::AsArray};
+    use std::collections::{BTreeSet, HashSet};
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<(String, u64)>>> = OnceLock::new();
+    fn collect(a: &dyn Array, out: &mut BTreeSet<u64>) {
+        if let Some(s) = a.as_struct_opt() {
+            if s.num_columns() == 3
+                && s.fields()[2].name() == "at"
+                && let Some(ats) = s.column(2).as_fixed_size_binary_opt()
+            {
+                for i in 0..ats.len() {
+                    if ats.is_valid(i) && ats.value(i).len() >= 4 {
+                        let pid = u64::from(u32::from_le_bytes(ats.value(i)[0..4].try_into().unwrap()));
+                        if pid > 0 {
+                            out.insert(pid);
+                        }
+                    }
+                }
+            } else {
+                s.columns().iter().for_each(|c| collect(c.as_ref(), out));
+            }
+        } else if let Some(l) = a.as_list_opt::<i32>() {
+            collect(l.values().as_ref(), out);
+        }
+    }
+    let mut packs = BTreeSet::new();
+    batch.columns().iter().for_each(|c| collect(c.as_ref(), &mut packs));
+    let url = store.url().to_string();
+    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut g = seen.lock().unwrap();
+    for pid in packs {
+        if g.len() > 2048 {
+            g.clear();
+        }
+        if g.insert((url.clone(), pid)) {
+            let s = store.clone();
+            let p = object_store::path::Path::from(fg_store::store::blob_pack_path(pid));
+            tokio::spawn(async move {
+                let _ = s.get_whole(&p).await;
+            });
+        }
+    }
+}

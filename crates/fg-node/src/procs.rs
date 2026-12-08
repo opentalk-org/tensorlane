@@ -242,7 +242,7 @@ impl Procs {
     pub(crate) async fn take_in(&self, lang: &str, launch: &Launch) -> Result<Worker> {
         let reused = {
             let mut pool = self.pool.lock().unwrap();
-            let bare = |l: &Launch| Launch { op: None, bundle: None, ..l.clone() };
+            let bare = |l: &Launch| Launch { op: None, bundle: None, name: None, ..l.clone() };
             let same =
                 |w: &Worker| w.tag.lang == lang && bare(&w.tag.serving.lock().unwrap()) == bare(launch);
             pool.iter().position(|(_, w)| same(w)).map(|i| pool.swap_remove(i).1)

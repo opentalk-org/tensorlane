@@ -78,7 +78,7 @@ fn bloom_build(entries: &[(Key, IndexValue)]) -> Vec<u8> {
     if entries.is_empty() {
         return Vec::new();
     }
-    let bytes = (entries.len() * 12).div_ceil(8).clamp(8, 32 * 1024);
+    let bytes = (entries.len() * 12).div_ceil(8).clamp(8, 2 * 1024 * 1024);
     let (mut bits, nbits) = (vec![0u8; bytes], (bytes * 8) as u64);
     for (k, _) in entries {
         for h in bloom_hashes(*k, nbits) {

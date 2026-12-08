@@ -22,7 +22,6 @@ pub const ADDR: &str = "_rowaddr";
 pub(crate) use crate::column::{Column, Computed, rows};
 pub(crate) use crate::stages::Probed;
 pub use crate::stages::Stage;
-
 #[derive(Default)]
 struct Out {
     writers: Vec<Option<Writer>>,
@@ -122,19 +121,16 @@ impl Shared {
             }
         }
         stages.iter().enumerate().try_for_each(|(i, c)| self.cells(i, c))?;
-        let (mut out, mut computed) = (self.out.lock().unwrap(), BTreeSet::<u32>::new());
         let mut batch = stages.last().expect("a lease has stages").batch.clone();
-        let mut failed: Vec<Vec<&str>> = vec![vec![]; batch.num_rows()];
+        let n_rows = batch.num_rows();
+        let (mut out, mut computed, mut n_comp) = (self.out.lock().unwrap(), vec![false; n_rows], 0usize);
+        let mut failed: Vec<Vec<&str>> = vec![vec![]; n_rows];
+        let mut mark = |r: usize| n_comp += usize::from(!std::mem::replace(&mut computed[r], true));
         for c in &stages {
             out.errors.extend(c.errors.clone());
             out.calls.extend(c.calls.clone());
-            computed.extend(&c.computed);
-            for (r, _, fail, _) in &c.cells {
-                if *fail {
-                    failed[*r].push(&c.column);
-                    computed.insert(*r as u32);
-                }
-            }
+            c.computed.iter().for_each(|&r| mark(r as usize));
+            c.cells.iter().filter(|x| x.2).for_each(|x| (failed[x.0].push(&c.column), mark(x.0)).1);
         }
         if failed.iter().any(|f| !f.is_empty()) {
             let arr = arrow_array::StringArray::from_iter(
@@ -142,9 +138,13 @@ impl Shared {
             );
             batch = stamp::with_column(&batch, "__fg_failed", Default::default(), Arc::new(arr))?;
         }
-        let computed = match computed.len() == batch.num_rows() {
-            true => batch.clone(),
-            false => take_record_batch(&batch, &UInt32Array::from_iter_values(computed))?,
+        let computed = if n_comp == n_rows {
+            batch.clone()
+        } else {
+            let idx = UInt32Array::from_iter_values(
+                computed.into_iter().enumerate().filter_map(|(i, b)| b.then_some(i as u32)),
+            );
+            take_record_batch(&batch, &idx)?
         };
         Ok((computed, batch, hits))
     }
@@ -345,6 +345,21 @@ impl Driver for Cell {
         })
     }
 
+    fn idle(&self) -> bool {
+        self.order.is_idle()
+    }
+
+    fn wake<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let first = sink.publisher.seq() == 0;
+            self.drain(sink, first).await?;
+            if first && !sink.publisher.is_idle() {
+                sink.publish(Round::Now).await?;
+            }
+            Ok(())
+        })
+    }
+
     fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(self.drain(sink, true))
     }
@@ -354,6 +369,7 @@ impl Driver for Cell {
     }
 
     fn wake_on(&mut self, wake: Arc<tokio::sync::Notify>) -> bool {
+        self.order.wake_on(wake.clone());
         self.shared().out.lock().unwrap().wake = Some(wake);
         true
     }

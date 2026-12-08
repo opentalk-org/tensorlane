@@ -78,67 +78,74 @@ pub(crate) async fn context_with(
     pending: &Pending,
     leases: &[NodeLease],
 ) -> Result<SessionContext> {
+    context_for(store, catalog, pending, leases, None).await
+}
+
+async fn context_for(
+    store: &Store,
+    catalog: &Catalog,
+    pending: &Pending,
+    leases: &[NodeLease],
+    want: Option<&BTreeSet<String>>,
+) -> Result<SessionContext> {
     let cfg = SessionConfig::new().set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false);
     let mut ctx = SessionContext::new_with_config(cfg);
     functions::register(&mut ctx)?;
     let _ = ctx.sql("CREATE SCHEMA IF NOT EXISTS fg").await;
-    register_system_tables(&ctx, store, catalog, leases).await?;
     let tables = catalog.tables().await?;
-    let mut names = Vec::new();
-    let mut views = Vec::new();
-    for t in &tables {
-        if t.kind == TableKind::System {
-            continue;
-        }
-        if let Some(h) = catalog.head(t.id).await? {
-            let pcols: Vec<(String, Key)> = pending
-                .columns
-                .iter()
-                .filter(|(tid, _, _)| *tid == t.id)
-                .map(|(_, c, k)| (c.clone(), *k))
-                .collect();
-            let p = table_provider(store, catalog, t.id, h, &pcols).await?;
-            let _ = ctx.register_table(table_ref(&t.name), p);
-            names.push(t.name.clone());
-            continue;
-        }
-        if t.kind == TableKind::View
-            && let Some(def) = &t.definition
-            && let Ok(v) = serde_json::from_str::<classify::StoredView>(def)
-        {
-            views.push((t.name.clone(), v.sql, v.params));
-        } else if t.kind != TableKind::View {
-            let p = crate::sql_tbl::empty_provider()?;
-            let _ = ctx.register_table(table_ref(&t.name), p);
-            names.push(t.name.clone());
-        }
-    }
-    if let Some(pub_sc) = ctx.catalog("datafusion").and_then(|c| c.schema("public")) {
-        functions::register_dotted_catalogs(&ctx, &pub_sc, &names);
-    }
+    let mut views: Vec<(String, String, String)> = tables
+        .iter()
+        .filter(|t| t.kind == TableKind::View)
+        .filter_map(|t| {
+            serde_json::from_str::<classify::StoredView>(t.definition.as_deref()?)
+                .ok()
+                .map(|v| (t.name.clone(), v.sql, v.params))
+        })
+        .collect();
     views.extend(pending.views.iter().cloned());
-    let mut left: Vec<(String, String, String)> = views;
+    let needed = want.map(|w| sqltext::expand_views(w, &views));
+    let wants = |n: &str| needed.as_ref().is_none_or(|s| s.contains(n) || s.contains(&n.to_lowercase()));
+    register_system_tables(&ctx, store, catalog, leases, needed.as_ref()).await?;
+    let mut names = Vec::new();
+    for t in tables.iter().filter(|t| t.kind != TableKind::System && wants(&t.name)) {
+        if let Some(h) = catalog.head(t.id).await? {
+            let pcols: Vec<_> =
+                pending.columns.iter().filter(|x| x.0 == t.id).map(|x| (x.1.clone(), x.2)).collect();
+            let _ = ctx
+                .register_table(table_ref(&t.name), table_provider(store, catalog, t.id, h, &pcols).await?);
+            names.push(t.name.clone());
+            views.retain(|(n, _, _)| n != &t.name);
+        } else if t.kind != TableKind::View {
+            let _ = ctx.register_table(table_ref(&t.name), crate::sql_tbl::empty_provider()?);
+            names.push(t.name.clone());
+        }
+    }
+    let reg_dots = |ns: &[String]| {
+        if let Some(sc) = ctx.catalog("datafusion").and_then(|c| c.schema("public")) {
+            functions::register_dotted_catalogs(&ctx, &sc, ns);
+        }
+    };
+    reg_dots(&names);
+    views.retain(|(n, _, _)| wants(n));
+    let mut left = views;
     for _ in 0..8 {
         if left.is_empty() {
             break;
         }
-        let mut next_left = Vec::new();
-        let before = left.len();
+        let (before, mut next_left) = (left.len(), Vec::new());
         for (name, sql, params) in left {
             let p = Params::from_json(&params).unwrap_or(Params::None);
             let _ = register_pinned(&ctx, store, catalog, &sql, &p).await;
             let ok = match sqltext::rewrite(&sql, &p) {
-                Ok(rewritten) => ctx
-                    .sql(&format!("CREATE OR REPLACE VIEW \"{}\" AS {rewritten}", name.replace('"', "\"\"")))
-                    .await
-                    .is_ok(),
+                Ok(rw) => {
+                    let q = format!("CREATE OR REPLACE VIEW \"{}\" AS {rw}", name.replace('"', "\"\""));
+                    ctx.sql(&q).await.is_ok()
+                }
                 Err(_) => false,
             };
             if ok {
                 names.push(name);
-                if let Some(pub_sc) = ctx.catalog("datafusion").and_then(|c| c.schema("public")) {
-                    functions::register_dotted_catalogs(&ctx, &pub_sc, &names);
-                }
+                reg_dots(&names);
             } else {
                 next_left.push((name, sql, params));
             }
@@ -148,9 +155,7 @@ pub(crate) async fn context_with(
             break;
         }
     }
-    if let Some(pub_sc) = ctx.catalog("datafusion").and_then(|c| c.schema("public")) {
-        functions::register_dotted_catalogs(&ctx, &pub_sc, &names);
-    }
+    reg_dots(&names);
     Ok(ctx)
 }
 
@@ -229,9 +234,10 @@ async fn serve_inner(
     pending: &Pending,
     gate: bool,
 ) -> Result<Frames<'static>> {
-    let ctx = context_with(store, catalog, pending, leases).await?;
-    register_pinned(&ctx, store, catalog, sql, params).await?;
     let rewritten = sqltext::rewrite(sql, params)?;
+    let want = sqltext::referenced_tables(&rewritten);
+    let ctx = context_for(store, catalog, pending, leases, want.as_ref()).await?;
+    register_pinned(&ctx, store, catalog, sql, params).await?;
     let text = if gate { gate_sql(&ctx, &rewritten, true).await? } else { rewritten };
     let df = ctx.sql(&text).await.map_err(|e| Error::Invalid(e.to_string()))?;
     let schema = Arc::new(df.schema().as_arrow().clone());

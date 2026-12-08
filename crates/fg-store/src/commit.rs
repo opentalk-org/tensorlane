@@ -37,14 +37,18 @@ pub struct SourceGroup {
 pub struct StoreCatalog {
     pub(crate) pool: SqlitePool,
     pub(crate) commit_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) db_path: Option<String>,
+    pub(crate) last_snapped: Arc<AtomicU64>,
     next_seq: Arc<AtomicU64>,
 }
 impl StoreCatalog {
-    async fn init(pool: SqlitePool) -> Result<Self> {
+    async fn init(pool: SqlitePool, db_path: Option<String>) -> Result<Self> {
         raw_sql(SCHEMA_SQL).execute(&pool).await.ctx("init schema")?;
         Ok(Self {
             pool,
             commit_lock: Arc::new(tokio::sync::Mutex::new(())),
+            db_path,
+            last_snapped: Arc::new(AtomicU64::new(u64::MAX)),
             next_seq: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -55,14 +59,16 @@ impl StoreCatalog {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(std::time::Duration::from_secs(10));
-        Self::init(SqlitePoolOptions::new().max_connections(1).connect_with(o).await.ctx("open ve")?).await
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(o).await.ctx("open ve")?;
+        let _ = raw_sql("PRAGMA wal_autocheckpoint = 64").execute(&pool).await;
+        Self::init(pool, Some(path.to_string())).await
     }
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
     pub async fn open_memory() -> Result<Self> {
         let p = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.ctx("ve")?;
-        Self::init(p).await
+        Self::init(p, None).await
     }
     pub(crate) async fn all(&self, sql: &'static str) -> Result<Vec<SqliteRow>> {
         query(sql).fetch_all(&self.pool).await.ctx("query")
