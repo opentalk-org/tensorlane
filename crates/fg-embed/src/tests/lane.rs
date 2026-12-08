@@ -150,8 +150,8 @@ async fn load_tvar_and_seed_tables_inline_jsonl_parquet() {
     let lowered = Lowered { seeds: merged.tables, ..Default::default() };
 
     // Seeding twice must be idempotent (replace semantics).
-    crate::lane_seed::seed_tables(&embed, &lowered, &[]).await.unwrap();
-    crate::lane_seed::seed_tables(&embed, &lowered, &[]).await.unwrap();
+    crate::lane_seed::seed_tables(&embed, &lowered, &[], &Default::default()).await.unwrap();
+    crate::lane_seed::seed_tables(&embed, &lowered, &[], &Default::default()).await.unwrap();
 
     let docs = batches_to_json(&embed.sql("SELECT id, text FROM docs ORDER BY id").await.unwrap()).unwrap();
     assert_eq!(docs.len(), 2);

@@ -105,7 +105,8 @@ pub(crate) fn keep_reads(col: &str, fragment: FileId, recipes: &[Recipe], files:
             })
     };
     let mut cells: Vec<u64> = files.iter().filter(ok).map(|f| f.id.0).collect();
-    (cells.sort_unstable(), cells.dedup());
+    cells.sort_unstable();
+    cells.dedup();
     std::iter::once(format!("f{}", fragment.0))
         .chain(cells.into_iter().map(|id| format!("c{id}")))
         .collect::<Vec<_>>()

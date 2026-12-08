@@ -370,7 +370,7 @@ pub(crate) fn yield_cols(
             dst.copy_from_slice(&fg_logic::keys::yield_stamp(&prev, &running, start_i + j as u64).0);
         });
     } else {
-        for (j, dst) in raw.chunks_exact_mut(16).enumerate() {
+        for (j, dst) in raw.as_chunks_mut::<16>().0.iter_mut().enumerate() {
             dst.copy_from_slice(&fg_logic::keys::yield_stamp(&prev, &running, start_i + j as u64).0);
         }
     }
@@ -391,7 +391,7 @@ pub(crate) fn view_stamps(n: usize, blk: i64, r0: i64) -> Result<ArrayRef> {
     if n >= 4096 {
         raw.par_chunks_mut(16).enumerate().for_each(|(i, dst)| one(i, dst));
     } else {
-        raw.chunks_exact_mut(16).enumerate().for_each(|(i, dst)| one(i, dst));
+        raw.as_chunks_mut::<16>().0.iter_mut().enumerate().for_each(|(i, dst)| one(i, dst));
     }
     Ok(Arc::new(arrow_array::FixedSizeBinaryArray::try_new(16, Buffer::from_vec(raw), None)?))
 }
