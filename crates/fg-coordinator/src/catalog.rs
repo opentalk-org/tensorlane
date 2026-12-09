@@ -168,24 +168,22 @@ impl Catalog {
     }
 
     pub async fn fail_unfinished(&self) -> Result<u64> {
-        let now = crate::jobs::now();
-        let r = query(
-            "UPDATE jobs SET status='failed', finished=?1, error=COALESCE(error,'coordinator restarted') \
-             WHERE status IN ('queued','running')",
-        )
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(failed("fail_unfinished"))?;
-        Ok(r.rows_affected())
+        let q = "UPDATE jobs SET status='failed', finished=?1, error=COALESCE(error,'coordinator restarted') WHERE status IN ('queued','running')";
+        let n = query(q)
+            .bind(crate::jobs::now())
+            .execute(&self.pool)
+            .await
+            .map_err(failed("fail_unfinished"))?
+            .rows_affected();
+        if n > 0 {
+            self.ve.mark_dirty();
+        }
+        Ok(n)
     }
 
     pub async fn table_id(&self, name: &str) -> Result<Option<TableId>> {
-        let r = query("SELECT id FROM tables WHERE name=?1 AND dropped IS NULL")
-            .bind(name)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(failed("table_id"))?;
+        let q = "SELECT id FROM tables WHERE name=?1 AND dropped IS NULL";
+        let r = query(q).bind(name).fetch_optional(&self.pool).await.map_err(failed("table_id"))?;
         Ok(r.map(|r| TableId(r.get::<i64, _>(0) as u64)))
     }
 
@@ -264,6 +262,7 @@ impl Catalog {
             out.push(reserve_tx(&mut tx, name, *n).await?);
         }
         tx.commit().await.map_err(failed("reserve commit"))?;
+        self.ve.mark_dirty();
         Ok(out)
     }
 

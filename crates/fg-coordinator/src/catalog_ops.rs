@@ -136,6 +136,7 @@ impl Catalog {
             .execute(&self.pool)
             .await
             .map_err(failed("drop_coverage"))?;
+        self.ve().mark_dirty();
         Ok(())
     }
 
@@ -195,17 +196,14 @@ impl Catalog {
             .execute(&self.pool)
             .await
             .map_err(failed("rank save"))?;
+        self.ve().mark_dirty();
         Ok(next)
     }
 
     pub async fn set_tag(&self, tag: &str, job: JobId) -> Result<()> {
-        let _ = self.ve().set_tag(tag, &job.to_string()).await;
-        query("INSERT OR REPLACE INTO tags VALUES (?1, ?2)")
-            .bind(tag)
-            .bind(job)
-            .execute(&self.pool)
-            .await
-            .map_err(failed("set_tag"))?;
+        let q = "INSERT OR REPLACE INTO tags VALUES (?1, ?2)";
+        query(q).bind(tag).bind(job).execute(&self.pool).await.map_err(failed("set_tag"))?;
+        self.ve().mark_dirty();
         Ok(())
     }
 
@@ -286,8 +284,11 @@ impl Catalog {
         }
         let mask = fg_logic::value_edge::all_mask();
         for a in advances {
+            let q_stats = "INSERT INTO group_stats VALUES (?1,?2,?3,?4,?5) \
+                ON CONFLICT(table_id,file_id,col) DO UPDATE \
+                SET min_val=MIN(min_val,excluded.min_val), max_val=MAX(max_val,excluded.max_val)";
             for (fid, col, lo, hi) in &a.stats {
-                query("INSERT OR REPLACE INTO group_stats VALUES (?1,?2,?3,?4,?5)")
+                query(q_stats)
                     .bind(a.table)
                     .bind(*fid)
                     .bind(col)
@@ -301,12 +302,8 @@ impl Catalog {
                 continue;
             }
             let src = format!("t{}", a.table.0);
-            let rows =
-                query("SELECT seq, group_hash, del_seq FROM sources WHERE source_id=?1 ORDER BY seq ASC")
-                    .bind(&src)
-                    .fetch_all(&mut *tx)
-                    .await
-                    .map_err(failed("ve_sources"))?;
+            let q_src = "SELECT seq, group_hash, del_seq FROM sources WHERE source_id=?1 ORDER BY seq ASC";
+            let rows = query(q_src).bind(&src).fetch_all(&mut *tx).await.map_err(failed("ve_sources"))?;
             let sgs: Vec<(u64, Key, u64)> = rows
                 .into_iter()
                 .filter_map(|r| {

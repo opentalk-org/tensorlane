@@ -226,11 +226,19 @@ impl Lowerer<'_> {
                 }
                 let pn = Name::Column { table: table.into(), column: parent.clone() };
                 self.emit(pn, Node::Column { op, params, constants, store: Store::Unstored }, None);
-                for f in names {
+                for (fi, f) in names.into_iter().enumerate() {
                     let (store, is_tgt) = self.col_store_and_target(logical, f, col.tier);
+                    let col_name = if col.tier == Tier::Ephemeral {
+                        let h = format!("{parent}_f{fi}");
+                        self.st.eph_col.insert((logical.into(), f.into()), h.clone());
+                        h
+                    } else {
+                        f.into()
+                    };
                     let node = proj_field_node(&proj, &parent, f, store);
-                    let tgt = is_tgt.then(|| Target::Column { table: table.into(), column: f.into() });
-                    self.emit(Name::Column { table: table.into(), column: f.into() }, node, tgt);
+                    let tgt =
+                        is_tgt.then(|| Target::Column { table: table.into(), column: col_name.clone() });
+                    self.emit(Name::Column { table: table.into(), column: col_name }, node, tgt);
                 }
             }
         }

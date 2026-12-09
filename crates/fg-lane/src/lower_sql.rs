@@ -147,7 +147,7 @@ pub(crate) fn canonicalize_view_sql(
     };
 
     let mut out = String::with_capacity(sql.len());
-    let (mut i, mut expect_tbl, mut after_as) = (0, false, false);
+    let (mut i, mut expect_tbl, mut after_as, mut expect_alias) = (0, false, false, false);
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace() {
             if !out.ends_with(' ') && !out.is_empty() {
@@ -160,7 +160,7 @@ pub(crate) fn canonicalize_view_sql(
             let start = i;
             i = skip_sql_string(bytes, i);
             out.push_str(&sql[start..i]);
-            after_as = false;
+            (after_as, expect_alias) = (false, false);
             continue;
         }
         if bytes[i] == b'"' {
@@ -169,16 +169,18 @@ pub(crate) fn canonicalize_view_sql(
             let name = &sql[start..end];
             if expect_tbl {
                 out.push_str(&resolve_table_hash(name, graph, memo, visiting, roots));
-                expect_tbl = false;
-            } else if after_as {
+                (expect_tbl, expect_alias) = (false, true);
+            } else if after_as || (expect_alias && aliases.contains_key(name)) {
                 out.push_str("__alias__");
-                after_as = false;
+                (after_as, expect_alias) = (false, false);
             } else if let Some(ch) = resolve_col(None, name, memo, visiting, roots) {
                 out.push_str(&ch);
+                expect_alias = false;
             } else {
                 out.push('"');
                 out.push_str(name);
                 out.push('"');
+                expect_alias = false;
             }
             i = (end + 1).min(bytes.len());
             continue;
@@ -189,12 +191,13 @@ pub(crate) fn canonicalize_view_sql(
                 i += 1;
             }
             let tok = &sql[start..i];
+            let up = tok.to_ascii_uppercase();
             if expect_tbl {
                 out.push_str(&resolve_table_hash(tok, graph, memo, visiting, roots));
-                expect_tbl = false;
-            } else if after_as {
+                (expect_tbl, expect_alias) = (false, true);
+            } else if after_as || (expect_alias && up != "AS" && aliases.contains_key(tok)) {
                 out.push_str("__alias__");
-                after_as = false;
+                (after_as, expect_alias) = (false, false);
             } else if let Some((t, c)) = tok.split_once('.') {
                 let real_t = aliases
                     .get(t)
@@ -208,20 +211,25 @@ pub(crate) fn canonicalize_view_sql(
                     out.push('.');
                     out.push_str(&ch);
                 } else {
-                    out.push_str(&tok.to_ascii_uppercase());
+                    out.push_str(&up);
                 }
+                expect_alias = false;
             } else if let Some(ch) = resolve_col(None, tok, memo, visiting, roots) {
                 out.push_str(&ch);
+                expect_alias = false;
             } else {
-                let up = tok.to_ascii_uppercase();
                 expect_tbl = up == "FROM" || up == "JOIN";
                 after_as = up == "AS";
+                if !after_as {
+                    expect_alias = false;
+                }
                 out.push_str(&up);
             }
             continue;
         }
         let ch = sql[i..].chars().next().unwrap();
         out.push(ch);
+        (after_as, expect_alias) = (false, false);
         i += ch.len_utf8();
     }
     out

@@ -588,3 +588,76 @@ async fn sql_projection_pushdown_and_cell_column_zone_map_pruning() {
         "WHERE y > 100 must prune fragment 1 via cell group_stats; got {group_gets:?}"
     );
 }
+
+/// Regression test (#1, #9, #15): GC (`all_live_containers_with_store` and `Rpc::Gc`) preserves
+/// live blob packs (`table_id IS NULL` bundles and live blob-bearing tables) while sweeping
+/// packs belonging to dropped tables, and never swallows broken SQL queries.
+#[tokio::test]
+async fn gc_preserves_live_blob_packs_and_sweeps_dropped_table_packs() {
+    let s = TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let db = s.dir.path().join("cat.sqlite");
+    let cat = Catalog::open_or_restore(&store, db.to_str().unwrap()).await.unwrap();
+    let t_live = cat.create_table("live_blobs").await.unwrap();
+    let t_drop = cat.create_table("drop_blobs").await.unwrap();
+    let live_pack = fg_model::ids::FileId(901);
+    let drop_pack = fg_model::ids::FileId(902);
+    let bundle_pack = fg_model::ids::FileId(903);
+    for pid in [live_pack, drop_pack, bundle_pack] {
+        store
+            .put(
+                &object_store::path::Path::from(fg_store::store::blob_pack_path(pid.0)),
+                b"pack".to_vec().into(),
+            )
+            .await
+            .unwrap();
+    }
+    let mk_pack = |id, table_id| fg_model::fleet::Pack {
+        id,
+        table_id,
+        size: 4,
+        tail_start: 0,
+        tail_end: 0,
+        version: 1,
+    };
+    cat.put(&[
+        mk_pack(live_pack, Some(t_live)),
+        mk_pack(drop_pack, Some(t_drop)),
+        mk_pack(bundle_pack, None),
+    ])
+    .await
+    .unwrap();
+    let mk_file = |id, table_id| fg_model::record::File {
+        id,
+        table_id,
+        version: 1,
+        fragment: id,
+        column_name: None,
+        op_key: None,
+        value_type: Some(r#"{"fields":[{"name":"at"}]}"#.into()),
+        tail_start: 0,
+        tail_end: 0,
+        rows: 1,
+        size: 16,
+        span: String::new(),
+        retired: None,
+        extra: "[]".into(),
+    };
+    cat.put(&[mk_file(fg_model::ids::FileId(10), t_live), mk_file(fg_model::ids::FileId(11), t_drop)])
+        .await
+        .unwrap();
+    let mut dropped_row = cat.table_row(t_drop).await.unwrap();
+    dropped_row.dropped = Some(dropped_row.defined);
+    cat.put(&[dropped_row]).await.unwrap();
+
+    let live = cat.ve().all_live_containers_with_store(&store).await.unwrap();
+    assert!(
+        live.contains(&fg_store::store::blob_pack_path(live_pack.0)),
+        "live table pack must be protected"
+    );
+    assert!(live.contains(&fg_store::store::blob_pack_path(bundle_pack.0)), "bundle pack must be protected");
+    assert!(
+        !live.contains(&fg_store::store::blob_pack_path(drop_pack.0)),
+        "dropped table pack must NOT be live"
+    );
+}

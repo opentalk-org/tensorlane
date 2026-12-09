@@ -277,30 +277,30 @@ pub(crate) mod gc {
 
     pub(crate) async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<GcReport> {
         let now_ms = crate::jobs::now().0 / 1000;
-        let ret_ms = (plan.grace as i64).saturating_mul(1000);
+        let ret_ms = (plan.grace / 1000) as i64;
         let mut live = catalog.ve().all_live_containers_with_store(store).await?;
         let mut owned_map: BTreeMap<String, i64> = live.iter().map(|c| (c.clone(), 0)).collect();
-        let live_tables: BTreeSet<TableId> = sqlx::query_scalar(
-            "SELECT DISTINCT f.table_id FROM files f JOIN tables t ON t.id = f.table_id \
+        let err = |w| move |e: sqlx::Error| Error::Failed(format!("gc {w}: {e}"));
+        let q_live = "SELECT DISTINCT f.table_id FROM files f JOIN tables t ON t.id = f.table_id \
              WHERE f.retired IS NULL AND t.dropped IS NULL AND f.value_type LIKE '%\"at\"%' \
              UNION SELECT DISTINCT c.table_id FROM chains c JOIN links l ON l.call_key = c.call_key \
-             JOIN tables t ON t.id = c.table_id WHERE t.dropped IS NULL AND l.state_at IS NOT NULL \
-             UNION SELECT DISTINCT v.table_id FROM \"values\" v JOIN tables t ON t.id = v.table_id \
-             WHERE t.dropped IS NULL AND v.blob IS NOT NULL",
-        )
-        .fetch_all(&catalog.pool)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|id: i64| TableId(id as u64))
-        .collect();
-        let active_tables: BTreeSet<TableId> =
+             JOIN tables t ON t.id = c.table_id WHERE t.dropped IS NULL AND l.state_at IS NOT NULL";
+        let tids = |rs: Vec<i64>| rs.into_iter().map(|id| TableId(id as u64)).collect::<BTreeSet<_>>();
+        let live_tables = tids(sqlx::query_scalar(q_live).fetch_all(&catalog.pool).await.map_err(err("lt"))?);
+        let active_tables = tids(
             sqlx::query_scalar("SELECT id FROM tables WHERE dropped IS NULL")
                 .fetch_all(&catalog.pool)
                 .await
-                .unwrap_or_default()
+                .map_err(err("at"))?,
+        );
+        let val_packs: BTreeSet<u64> =
+            sqlx::query_scalar::<_, String>("SELECT blob FROM \"values\" WHERE blob IS NOT NULL")
+                .fetch_all(&catalog.pool)
+                .await
+                .map_err(err("vb"))?
                 .into_iter()
-                .map(|id: i64| TableId(id as u64))
+                .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .filter_map(|v| v.get("pack").and_then(|x| x.as_u64()).filter(|&p| p > 0))
                 .collect();
         for f in catalog.rows::<File>(Query::default()).await? {
             let p = if f.id == f.fragment {
@@ -317,7 +317,7 @@ pub(crate) mod gc {
         for p in &packs {
             let path = fg_store::store::blob_pack_path(p.id.0);
             owned_map.entry(path.clone()).or_insert(0);
-            if p.table_id.is_none_or(|t| live_tables.contains(&t)) {
+            if p.table_id.is_none_or(|t| live_tables.contains(&t)) || val_packs.contains(&p.id.0) {
                 live.insert(path);
             }
         }
@@ -353,13 +353,12 @@ pub(crate) mod gc {
                 plan.reading.iter().filter(|(tid, _)| *tid == t).map(|(_, v)| *v).collect();
             for v in catalog.versions(t).await? {
                 if v.version < head && !reading.contains(&v.version) {
-                    versions_removed += catalog
-                        .delete::<fg_model::record::Version>(Query {
-                            filter: Some("table_id = ? AND version = ?".into()),
-                            binds: vec![t.0.into(), v.version.into()],
-                            ..Default::default()
-                        })
-                        .await?;
+                    let q = Query {
+                        filter: Some("table_id = ? AND version = ?".into()),
+                        binds: vec![t.0.into(), v.version.into()],
+                        ..Default::default()
+                    };
+                    versions_removed += catalog.delete::<fg_model::record::Version>(q).await?;
                 }
             }
         }

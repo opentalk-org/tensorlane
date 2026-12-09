@@ -63,7 +63,7 @@ pub fn closure(intake: &Intake, flight: &Flight) -> Vec<(StreamId, usize)> {
 
 fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAddr]) -> Result<Change> {
     let mut change = Change { table, files: vec![], deletes: upserts.to_vec(), job: Some(parts[0].0) };
-    let path = |name: String| tables::file_path(&s.store, table, &name);
+    let fallback = |name: String| tables::file_path(&s.store, table, &name);
     for (job, p) in parts {
         change.job = change.job.filter(|j| j == job);
         for f in &p.files {
@@ -74,13 +74,16 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
             let recipe = Some(c.recipe).filter(|k| *k != Key::default());
             let kind = FileKind::Cells { fragment, column, op_key, failed, whole: c.whole, recipe };
             let schema = Arc::new(Schema::new(vec![value_type(&c.column, &c.value_type)?]));
-            let (id, path, tail) = (c.id, path(format!("c{}", c.id.0)), c.tail.clone());
-            let (extra, rows, size) = (c.extra.clone(), c.rows, c.size);
-            let stats = c
-                .stats
-                .iter()
-                .map(|(col, lo, hi)| (col.clone(), f64::from_bits(*lo), f64::from_bits(*hi)))
-                .collect();
+            let ep = |tr: &fg_model::part::TailRun| match tr.map {
+                fg_model::part::MapKind::Edge { edge, group } => {
+                    Some(object_store::path::Path::from(fg_model::edge::edge_path(edge, group)))
+                }
+                _ => None,
+            };
+            let path = c.extra.iter().find_map(ep).unwrap_or_else(|| fallback(format!("c{}", c.id.0)));
+            let stats =
+                c.stats.iter().map(|(k, l, h)| (k.clone(), f64::from_bits(*l), f64::from_bits(*h))).collect();
+            let (id, tail, extra, rows, size) = (c.id, c.tail.clone(), c.extra.clone(), c.rows, c.size);
             change.files.push(FileRef { id, kind, path, tail, extra, rows, size, schema, span: None, stats });
         }
         for (fragment, offsets) in &p.voids {

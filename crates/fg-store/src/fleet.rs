@@ -48,8 +48,10 @@ impl StoreCatalog {
     /// and truncates `_commits/` strictly before `last_commit_seq`.
     pub async fn snapshot_sqlite(&self, store: &Store) -> Result<u64> {
         let cur = self.last_commit_seq().await?;
-        let dirty = self.dirty.load(std::sync::atomic::Ordering::Acquire);
-        if !dirty && cur == self.last_snapped.load(std::sync::atomic::Ordering::Relaxed) {
+        let dgen = self.dirty_gen.load(std::sync::atomic::Ordering::Acquire);
+        if dgen == self.snapped_gen.load(std::sync::atomic::Ordering::Acquire)
+            && cur == self.last_snapped.load(std::sync::atomic::Ordering::Relaxed)
+        {
             return Ok(cur);
         }
         let tmp =
@@ -71,7 +73,7 @@ impl StoreCatalog {
             .await
             .map_err(|e| fg_model::Error::Failed(e.to_string()))??;
         store.put(&ObjPath::from(SNAPSHOT_PATH), Bytes::from(packed)).await?;
-        self.dirty.store(false, std::sync::atomic::Ordering::Release);
+        self.snapped_gen.store(dgen, std::sync::atomic::Ordering::Release);
         self.last_snapped.store(last_seq, std::sync::atomic::Ordering::Relaxed);
         if last_seq > 0 {
             truncate_commits_before(store, last_seq).await?;
@@ -175,9 +177,7 @@ impl StoreCatalog {
              OR table_id IN (SELECT DISTINCT f.table_id FROM files f JOIN tables t ON t.id = f.table_id \
                              WHERE f.retired IS NULL AND t.dropped IS NULL AND f.value_type LIKE '%\"at\"%') \
              OR table_id IN (SELECT DISTINCT c.table_id FROM chains c JOIN links l ON l.call_key = c.call_key \
-                             JOIN tables t ON t.id = c.table_id WHERE t.dropped IS NULL AND l.state_at IS NOT NULL) \
-             OR table_id IN (SELECT DISTINCT v.table_id FROM \"values\" v JOIN tables t ON t.id = v.table_id \
-                             WHERE t.dropped IS NULL AND v.blob IS NOT NULL)",
+                             JOIN tables t ON t.id = c.table_id WHERE t.dropped IS NULL AND l.state_at IS NOT NULL)",
         )
         .fetch_all(&self.pool)
         .await
@@ -186,13 +186,31 @@ impl StoreCatalog {
                 live.insert(crate::store::blob_pack_path(r.get::<i64, _>(0) as u64));
             }
         }
+        if let Ok(rows) =
+            query("SELECT blob FROM \"values\" WHERE blob IS NOT NULL").fetch_all(&self.pool).await
+        {
+            for r in rows {
+                let raw: String = r.get(0);
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && let Some(pid) = v.get("pack").and_then(|x| x.as_u64()).filter(|&p| p > 0)
+                {
+                    live.insert(crate::store::blob_pack_path(pid));
+                }
+            }
+        }
     }
 
     /// Pins or unpins a recorded run snapshot in `_commits/` + `runs`.
     pub async fn pin_run(&self, store: &Store, run_id: &str, pinned: bool, now: i64) -> Result<()> {
-        let Some((inl, sp, _)) = self.run_snapshot(run_id).await? else {
+        let Some((mut inl, mut sp, _)) = self.run_snapshot(run_id).await? else {
             return Err(fg_model::Error::NotFound(format!("run `{run_id}`")));
         };
+        if let Some(raw) = inl.as_ref().filter(|b| b.len() > fg_model::edge::INLINE_SNAPSHOT_MAX) {
+            let path = format!("_runs/{run_id}.cbor");
+            store.put(&ObjPath::from(path.as_str()), Bytes::copy_from_slice(raw)).await?;
+            inl = None;
+            sp = Some(path);
+        }
         let op = fg_model::edge::CommitOp::RecordRun {
             run_id: run_id.into(),
             project: "default".into(),
