@@ -288,14 +288,6 @@ pub(crate) fn extract_snapshot_refs(raw: &[u8], live: &mut BTreeSet<String>) {
         }
     }
 }
-pub async fn gc_if_present(s: &Store, now: i64, win: i64, lease: Option<i64>) {
-    let p = s.local_packs().and_then(|d| d.parent().map(|r| r.join("_catalog/catalog.sqlite")));
-    let Some(p) = p.filter(|p| p.is_file()) else { return };
-    let Ok(c) = StoreCatalog::open(&p.display().to_string()).await else { return };
-    let Ok(live) = c.all_live_containers_with_store(s).await else { return };
-    let l = lease.or(c.min_active_lease_start_ms(now).await.ok().flatten());
-    let _ = execute_fenced_gc_budgeted(s, &c, &[], &live, now, win, l, false, Default::default()).await;
-}
 impl StoreCatalog {
     pub async fn keep_map(&self) -> Result<fg_logic::value_edge::KeepMap> {
         use sqlx::Row;

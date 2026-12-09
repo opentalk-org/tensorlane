@@ -2,14 +2,11 @@
 
 mod client;
 mod config;
-pub mod engine;
 pub mod lane;
 mod lane_bundle;
 mod lane_seed;
 pub mod lane_status;
-mod lane_store;
 pub mod py_deps;
-pub mod shapes;
 
 pub use arrow_array::RecordBatch;
 pub use client::{Answer, Client, Reopen, dial_cluster, unexpected};

@@ -6,16 +6,10 @@ use crate::lane::{
 };
 use clap::ArgMatches;
 use fg_embed::lane;
-use fg_embed::{Config, Embed, engine::Engine, lane_status as ls};
-use fg_lane::tvar::{TableSeed, TvarBindings};
-use fg_model::edge::{GcBudget, SUPERGROUP_SIZE as SG_SZ};
-use fg_model::{
-    Result,
-    ids::{Domain, Key},
-    rpc::Rpc,
-};
-use fg_store::sql::{GroupBinding, TableSpec, TableSpecs, query_ve_sql};
-use fg_store::store::{read_group, read_supergroup_stats};
+use fg_embed::{Config, Embed, lane_status as ls};
+use fg_lane::tvar::TableSeed;
+use fg_model::edge::GcBudget;
+use fg_model::{Result, rpc::Rpc};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -24,38 +18,21 @@ pub(crate) type MetaConn = (crate::Conn, String, String);
 pub(crate) type EmbedCache = HashMap<(String, String), Embed>;
 pub(crate) type OptStr = Option<String>;
 
-pub(crate) async fn open_ve_for_store<'a>(
-    m: &ArgMatches,
-    ptr: &'a Option<String>,
-) -> Option<(Engine, &'a str)> {
-    let p = ptr.as_deref().filter(|_| m.get_one::<String>("cluster").is_none())?;
-    Some((Engine::open(&store_uri(m)).await.ok()?, p))
-}
-
 pub(crate) async fn cmd_write(m: &ArgMatches, upsert: bool) -> Result<i32> {
     let verb = if upsert { "upsert" } else { "append" };
-    let (table, store_ptr) = resolve_mutable_table_target(req_str(m, "table"), verb)?;
+    let (table, _) = resolve_mutable_table_target(req_str(m, "table"), verb)?;
     let (inp, t) = (req_str(m, "json_input"), table.clone());
     let rd = |p| std::fs::read_to_string(p).map_err(|e| inv(format!("read {p}: {e}")));
     let text = if Path::new(inp).is_file() { rd(inp)? } else { inp.to_owned() };
     let batch = lane::json_to_batch(&text)?;
     let (rows, rpc) =
         (batch.num_rows(), if upsert { Rpc::Upsert { table: t } } else { Rpc::Append { table: t } });
-    crate::connect(m, false).await?.rpc(rpc, vec![batch.clone()]).await?;
-    if let Some((ve, ptr)) = open_ve_for_store(m, &store_ptr).await {
-        if upsert {
-            let _ = ve.upsert_source(ptr, vec![], Some(&batch), now_ms()).await;
-        } else {
-            let tables = [(ptr.into(), TableSeed::Store(ptr.into()))].into();
-            let tv = TvarBindings { tables, ..Default::default() };
-            let _ = ve.append_from_tvar(&tv, ptr, &batch, now_ms()).await;
-        }
-    }
+    crate::connect(m, false).await?.rpc(rpc, vec![batch]).await?;
     print_json_or(m, json!({ "rows": rows }), || format!("{verb}ed {rows} rows -> {table}"))
 }
 
 pub(crate) async fn cmd_delete(m: &ArgMatches) -> Result<i32> {
-    let (table, store_ptr) = resolve_mutable_table_target(req_str(m, "table"), "delete")?;
+    let (table, _) = resolve_mutable_table_target(req_str(m, "table"), "delete")?;
     let (ids, where_pred) = (collect_strings(m, "id"), m.get_one::<String>("where").cloned());
     if ids.is_empty() && where_pred.is_none() {
         return Err(inv("fg table delete requires at least one --id or --where"));
@@ -66,11 +43,6 @@ pub(crate) async fn cmd_delete(m: &ArgMatches) -> Result<i32> {
     }
     if let Some(ref predicate) = where_pred {
         conn.rpc(Rpc::DeleteWhere { table: table.clone(), predicate: predicate.clone() }, vec![]).await?;
-    }
-    if !ids.is_empty()
-        && let Some((ve, ptr)) = open_ve_for_store(m, &store_ptr).await
-    {
-        let _ = ve.delete_source(ptr, &ids.iter().map(String::as_str).collect::<Vec<_>>(), now_ms()).await;
     }
     let j = json!({ "table": table, "deleted_ids": ids.len(), "where": where_pred });
     print_json_or(m, j, || format!("deleted from {table}"))
@@ -232,29 +204,6 @@ fn next_sql_span(sql: &str, i: usize) -> (usize, bool) {
     }
 }
 
-pub(crate) fn extract_version_as_of(sql: &str) -> Option<String> {
-    let (b, mut i, mut m) = (sql.as_bytes(), 0, 0);
-    const KW: [&str; 4] = ["for", "version", "as", "of"];
-    while i < b.len() {
-        if b[i].is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        let (e, ident) = next_sql_span(sql, i);
-        if m == 4 {
-            let stop = |&x: &u8| x.is_ascii_whitespace() || b";),".contains(&x);
-            let pos = || b[i..].iter().position(stop).map_or(b.len(), |p| i + p);
-            let end = if matches!(b[i], b'\'' | b'"') { e } else { pos() };
-            let id = sql[i..end].trim_matches(['\'', '"']).trim();
-            return (!id.is_empty()).then(|| id.to_owned());
-        }
-        let eq = |k| ident && sql[i..e].eq_ignore_ascii_case(k);
-        m = if eq(KW[m]) { m + 1 } else { usize::from(eq(KW[0])) };
-        i = e;
-    }
-    None
-}
-
 pub(crate) fn resolve_mutable_table_target(table: &str, op: &str) -> Result<(String, Option<String>)> {
     let Some((file, var)) = table.split_once("::") else { return Ok((table.to_owned(), None)) };
     if file.is_empty() || var.is_empty() {
@@ -282,7 +231,8 @@ pub(crate) fn now_ms() -> i64 {
 
 pub(crate) async fn cmd_pin(m: &ArgMatches, pinned: bool) -> Result<i32> {
     let id = req_str(m, "run_id");
-    Engine::open(&store_uri(m)).await?.pin_run(id, pinned, now_ms()).await?;
+    let cfg = Config::at(&store_uri(m)).await?;
+    cfg.catalog.ve().pin_run(&cfg.store, id, pinned, now_ms()).await?;
     let v = if pinned { "pinned" } else { "unpinned" };
     print_json_or(m, json!({ "run_id": id, "pinned": pinned }), || format!("{v} {id}"))
 }
@@ -314,71 +264,14 @@ pub(crate) fn rewrite_scoped_tables(sql: &str, tables: &BTreeMap<String, String>
     out
 }
 
-pub(crate) async fn try_ve_tables(ve: &Engine, low: &fg_lane::Lowered) -> Option<TableSpecs> {
-    let mut out = BTreeMap::new();
-    for (local, qual) in &low.table_names {
-        let c = match low.seeds.get(qual).or_else(|| low.seeds.get(local)) {
-            Some(TableSeed::Store(p)) => p.as_str(),
-            _ => local.as_str(),
-        };
-        let mut gs = ve.catalog.source_groups(c).await.unwrap_or_default();
-        if gs.is_empty() && c != qual {
-            gs = ve.catalog.source_groups(qual).await.unwrap_or_default();
-        }
-        let Some(g0) = gs.first().map(|g| g.group) else { continue };
-        let rb = read_group(&ve.store, g0).await.ok().and_then(|v| v.into_iter().next());
-        let Some(rb) = rb else { continue };
-        let (sc, gk) = (rb.schema(), gs.iter().map(|g| g.group).collect::<Vec<_>>());
-        let bc: Vec<String> = sc.fields().iter().map(|f| f.name().clone()).collect();
-        let mut st: BTreeMap<Key, BTreeMap<String, _>> = BTreeMap::new();
-        for ch in gk.chunks(SG_SZ) {
-            let sg = if ch.len() == SG_SZ || ch.is_empty() {
-                fg_logic::value_edge::supergroup_hash(ch)
-            } else {
-                Key::derive(Domain::Supergroup, &[b"tail", &ch[0].0])
-            };
-            for col in &bc {
-                let e = Key::derive(Domain::Edge, &[b"__base_stats__", col.as_bytes()]);
-                for s in read_supergroup_stats(&ve.store, sg, e).await.unwrap_or_default() {
-                    st.entry(s.group).or_default().insert(col.clone(), s);
-                }
-            }
-        }
-        let mk = |g: fg_store::commit::SourceGroup| {
-            let (group, del_bitmap, stats) = (g.group, g.del_bitmap, st.remove(&g.group).unwrap_or_default());
-            GroupBinding { group, del_bitmap, mask_bits: None, stats, edge_overrides: BTreeMap::new() }
-        };
-        let groups = gs.into_iter().map(mk).collect();
-        out.insert(local.clone(), TableSpec { schema: sc, base_cols: bc, groups });
-    }
-    (!out.is_empty()).then_some(out)
-}
-
 pub(crate) async fn cmd_scoped_sql(m: &ArgMatches) -> Result<i32> {
     let (file, sql) = (PathBuf::from(req_str(m, "query")), req_str(m, "sql").to_owned());
     let fmt = crate::cli::Format::from_env(std::env::var("FG_SQL_FORMAT").ok().as_deref())?;
-    let uri = |s: OptStr| m.get_one::<String>("store").cloned().or(s).unwrap_or_else(|| store_uri(m));
-    let batches = if let Some(run_id) = extract_version_as_of(&sql) {
-        let st = lane::lower_file_with_vars(&file, false, &[]).ok().and_then(|(_, l)| l.default_store);
-        Engine::open(&uri(st)).await?.query_sql_at_version(&run_id, &sql).await?
-    } else {
-        let low = lane::lower_file_with_vars(&file, false, &[])?.1;
-        let mut bs = None;
-        if m.get_one::<String>("cluster").is_none()
-            && let Ok(ve) = Engine::open(&uri(low.default_store.clone())).await
-            && let Some(vt) = try_ve_tables(&ve, &low).await
-        {
-            bs = query_ve_sql(&ve.store, &vt, &sql).await.ok();
-        }
-        match bs {
-            Some(b) => b,
-            None => {
-                let query = rewrite_scoped_tables(&sql, &low.table_names);
-                let rpc = Rpc::Sql { query, params: "null".into(), ir: None };
-                crate::connect_readonly(m, false).await?.rpc(rpc, vec![]).await?.1
-            }
-        }
-    };
+    let low = lane::lower_file_with_vars(&file, false, &[])?.1;
+    let query = rewrite_scoped_tables(&sql, &low.table_names);
+    let rpc = Rpc::Sql { query, params: "null".into(), ir: None };
+    let (conn, _, _) = connect_for_lane_meta(m, &file, &[], true).await?;
+    let batches = conn.rpc(rpc, vec![]).await?.1;
     let out = crate::cli::rows(fmt, &batches)?;
     print!("{out}{}", if out.is_empty() { "" } else { "\n" });
     Ok(0)
@@ -389,9 +282,9 @@ pub(crate) async fn cmd_ve_gc(m: &ArgMatches) -> Result<i32> {
     let ret = opt("older_than").map(parse_duration_ms).transpose()?.unwrap_or(7 * 86_400_000);
     let (dry, budget, uri) =
         (m.get_flag("dry_run"), parse_gc_budget(opt("budget"), opt("max_bytes"))?, store_uri(m));
-    let (ve, now) = (Engine::open(&uri).await?, now_ms());
-    let lease = ve.catalog.min_active_lease_start_ms(now).await.ok().flatten();
-    let rep = ve.gc_live_global(now, ret, lease, budget, dry).await?;
+    let (cfg, now) = (Config::at(&uri).await?, now_ms());
+    let lease = cfg.catalog.ve().min_active_lease_start_ms(now).await.ok().flatten();
+    let rep = cfg.catalog.ve().gc_live_global(&cfg.store, now, ret, lease, budget, dry).await?;
     let (t, d, pfx) = (rep.tombstoned.len(), rep.deleted.len(), if dry { "[dry-run] " } else { "" });
     let j = json!({ "dry_run": dry, "tombstoned": t, "deleted": d });
     print_json_or(m, j, || format!("{pfx}tombstoned {t} containers, deleted {d} containers"))

@@ -147,6 +147,46 @@ impl StoreCatalog {
             }
         }
     }
+
+    /// Pins or unpins a recorded run snapshot in `_commits/` + `runs`.
+    pub async fn pin_run(&self, store: &Store, run_id: &str, pinned: bool, now: i64) -> Result<()> {
+        let Some((inl, sp, _)) = self.run_snapshot(run_id).await? else {
+            return Err(fg_model::Error::NotFound(format!("run `{run_id}`")));
+        };
+        let op = fg_model::edge::CommitOp::RecordRun {
+            run_id: run_id.into(),
+            project: "default".into(),
+            snapshot_inline: inl,
+            snapshot_path: sp,
+            pinned,
+        };
+        self.commit(store, vec![op], now).await.map(|_| ())
+    }
+
+    /// 2-phase fenced global GC over `groups/`, `edges/`, `epacks/`, `blobs/`, `deletions/`
+    /// against the unified catalog's live container set.
+    pub async fn gc_live_global(
+        &self,
+        store: &Store,
+        now: i64,
+        ret: i64,
+        lease: Option<i64>,
+        budget: fg_model::edge::GcBudget,
+        dry: bool,
+    ) -> Result<crate::compact::GcReport> {
+        use futures::TryStreamExt;
+        let mut owned = Vec::new();
+        for pfx in ["groups", "edges", "epacks", "blobs", "deletions"] {
+            let st = store.inner.list(Some(&ObjPath::from(pfx)));
+            let items: Vec<_> = st.try_collect().await.map_err(store_error)?;
+            for m in items {
+                owned.push((m.location.to_string(), m.last_modified.timestamp_millis()));
+            }
+        }
+        let live = self.all_live_containers_with_store(store).await?;
+        let l = lease.or(self.min_active_lease_start_ms(now).await.ok().flatten());
+        crate::compact::execute_fenced_gc_budgeted(store, self, &owned, &live, now, ret, l, dry, budget).await
+    }
 }
 
 #[cfg(test)]

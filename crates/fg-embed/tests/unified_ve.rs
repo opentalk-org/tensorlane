@@ -119,12 +119,11 @@ async fn gc_never_deletes_live_coordinator_edges_or_groups() {
 
     // Now run VE GC with retention = 0ms (aggressive sweep) on the same store & catalog!
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
-    let eng =
-        fg_embed::engine::Engine::new(store, Catalog::open(db.to_str().unwrap()).await.unwrap().ve().clone());
+    let cat = Catalog::open(db.to_str().unwrap()).await.unwrap();
     let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64 + 60_000;
-    let _ = eng.gc_live_global(now, 0, None, Default::default(), false).await.unwrap();
+    let _ = cat.ve().gc_live_global(&store, now, 0, None, Default::default(), false).await.unwrap();
     // Run a second pass past tombstone grace so any wrongly tombstoned live files get physically deleted!
-    let _ = eng.gc_live_global(now + 60_000, 0, None, Default::default(), false).await.unwrap();
+    let _ = cat.ve().gc_live_global(&store, now + 60_000, 0, None, Default::default(), false).await.unwrap();
 
     // Re-open fresh Embed against the same store & catalog (bypassing any in-memory cache) and read `t.y`!
     drop(p);

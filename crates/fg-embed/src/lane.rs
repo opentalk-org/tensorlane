@@ -4,7 +4,6 @@ use crate::lane_bundle::{
     build_py_bundle_batch_with_extra, prune_graph_to_targets, prune_lowered, prune_report,
 };
 use crate::lane_seed::seed_tables;
-use crate::lane_store::record_ve_run_metadata;
 use crate::{Client, Config, Embed, unexpected};
 use arrow_array::{Array, RecordBatch, cast::AsArray};
 use fg_logic::ir::{GraphSpec, Name, Node, Target};
@@ -22,7 +21,6 @@ pub use crate::lane_seed::{
     batches_to_json, check_overwrite_guards, json_to_batch, json_values_to_batch, load_seed_batches,
     load_tvar_files,
 };
-pub use crate::lane_store::snapshot_live_run;
 pub use fg_lane::{CheckReport, Lowered, PlanEntry, PlanReport, PlanStatus, TableSeed, TvarBindings};
 
 /// Options controlling `.lane` execution (`fg run` and Python `.lane` runner).
@@ -318,15 +316,9 @@ async fn run_lowered_in(
         meta.bundle = Some(h);
         batches.push(b);
     }
-    let keep_targets = ropts.keep.clone();
     let submit = Submit { ir: graph.encode(), options: ropts, workers, meta };
     match client.rpc(Rpc::Run(Box::new(submit)), batches).await?.0 {
-        Reply::Job(job) => {
-            if !client.is_remote() {
-                record_ve_run_metadata(client, base, &pruned_low, active_rep, &keep_targets, job).await;
-            }
-            Ok(job)
-        }
+        Reply::Job(job) => Ok(job),
         other => Err(unexpected(&other)),
     }
 }

@@ -277,12 +277,8 @@ impl Shared {
             .collect();
         reading.extend(sql_srv::view_pins(&self.catalog).await?);
         let grace = self.config.lease_ttl.as_micros() as u64;
-        let has_leases = !self.fleet.lock().unwrap().leases.is_empty();
         let plan = gc::GcPlan { target, before, pinned, reading, grace };
         let rep = gc::sweep(&self.store, &self.catalog, &plan).await?;
-        let (now_ms, w_ms) = ((now / 1000) as i64, window.as_millis() as i64);
-        let lease = has_leases.then_some(now_ms - self.config.lease_ttl.as_millis() as i64);
-        fg_store::compact::gc_if_present(&self.store, now_ms, w_ms, lease).await;
         Ok(rep)
     }
 

@@ -1,8 +1,6 @@
 use super::*;
 use crate::root;
-use fg_embed::engine::Engine;
-use fg_lane::tvar::{TableSeed, TvarBindings};
-use fg_store::sql::query_ve_sql;
+use fg_embed::{Config, Embed};
 
 fn parse(args: &[&str]) -> std::result::Result<ArgMatches, clap::Error> {
     root().try_get_matches_from([&["fg"], args].concat())
@@ -352,19 +350,7 @@ fn parses_duration_ms_size_bytes_and_gc_budget() {
 }
 
 #[test]
-fn extracts_version_as_of_and_guards_from_store_targets() {
-    assert_eq!(
-        extract_version_as_of("SELECT text, mos FROM clips FOR VERSION AS OF 'run-1' WHERE mos > 4"),
-        Some("run-1".into())
-    );
-    assert_eq!(
-        extract_version_as_of("select * from clips for  version as of \"run-2\";"),
-        Some("run-2".into())
-    );
-    assert_eq!(extract_version_as_of("SELECT * FROM clips FOR VERSION AS OF run_3"), Some("run_3".into()));
-    assert_eq!(extract_version_as_of("SELECT 'FOR VERSION AS OF fake' FROM clips"), None);
-    assert_eq!(extract_version_as_of("SELECT * FROM clips WHERE x > 1"), None);
-
+fn guards_from_store_targets() {
     assert_eq!(resolve_mutable_table_target("items", "append").unwrap(), ("items".into(), None));
 
     let tmp = tempfile::tempdir().unwrap();
@@ -468,8 +454,7 @@ fn store_gc_defaults_to_ve_gc_unless_cluster_or_cache() {
 }
 
 #[tokio::test]
-async fn live_scoped_sql_uses_ve_engine_with_fast_count_and_fallback() {
-    use arrow_array::Array;
+async fn live_scoped_sql_uses_unified_runtime() {
     let tmp = tempfile::tempdir().unwrap();
     let store_dir = tmp.path().join("store");
     std::fs::write(tmp.path().join("vars.tvar"), "clips = from_store(\"cases\")\n").unwrap();
@@ -479,35 +464,17 @@ async fn live_scoped_sql_uses_ve_engine_with_fast_count_and_fallback() {
     std::fs::write(&trun, "import ./pipe.tlane\nvars ./vars.tvar\n").unwrap();
 
     let (_, low) = lane::lower_file_with_vars(&trun, false, &[]).unwrap();
-    let ve = Engine::open(store_dir.to_str().unwrap()).await.unwrap();
-    assert!(try_ve_tables(&ve, &low).await.is_none(), "empty VE store must fall back");
-
+    let qual = low.table_names["clips"].clone();
     let batch = lane::json_to_batch(
         r#"[{"_id":"r1","text":"hi","score":2.0},{"_id":"r2","text":"great","score":4.8}]"#,
     )
     .unwrap();
-    let tv = TvarBindings {
-        tables: [("cases".into(), TableSeed::Store("cases".into()))].into(),
-        ..Default::default()
-    };
-    ve.append_from_tvar(&tv, "cases", &batch, 100).await.unwrap();
+    let p = Embed::open(Config::at(store_dir.to_str().unwrap()).await.unwrap()).await.unwrap();
+    p.rpc(fg_model::rpc::Rpc::Define { table: qual, options: Default::default() }, vec![batch])
+        .await
+        .unwrap();
+    drop(p);
 
-    let vt = try_ve_tables(&ve, &low).await.expect("live VE tables should resolve");
-    assert_eq!(vt["clips"].fast_count(), Some(2), "supergroup stats must enable fast_count");
-
-    let cnt_bs = query_ve_sql(&ve.store, &vt, "SELECT COUNT(*) FROM clips").await.unwrap();
-    let cnt_arr = cnt_bs[0].column(0).as_any().downcast_ref::<arrow_array::Int64Array>().unwrap();
-    assert_eq!(cnt_arr.value(0), 2);
-
-    let filt = query_ve_sql(&ve.store, &vt, "SELECT text FROM clips WHERE score > 4.0").await.unwrap();
-    let txt = filt[0].column(0).as_any().downcast_ref::<arrow_array::StringArray>().unwrap();
-    assert_eq!(txt.len(), 1);
-    assert_eq!(txt.value(0), "great");
-
-    // Unregistered table errors cleanly so cmd_scoped_sql falls back to Rpc::Sql.
-    assert!(query_ve_sql(&ve.store, &vt, "SELECT * FROM missing_tbl").await.is_err());
-
-    // End-to-end cmd_scoped_sql succeeds directly on the live VE store (no Lance/SQLite catalog needed).
     let m = parse(&[
         "sql",
         trun.to_str().unwrap(),
