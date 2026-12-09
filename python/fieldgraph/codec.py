@@ -162,7 +162,7 @@ def columns(rows: list) -> dict[str, list]:
     if rows and type(rows[0]) is dict and set(map(type, rows)) == {dict}:
         keys = rows[0].keys()
         n = len(keys)
-        if all(len(r) == n for r in rows):
+        if set(map(len, rows)) == {n}:
             try:
                 return {k: list(map(itemgetter(k), rows)) for k in keys}
             except KeyError:
@@ -255,7 +255,7 @@ def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
     if not tag and t == pa.null():
         return pa.nulls(len(values), pa.null())
     py = None if tag or not values else _BY_PA.get(t)
-    if py and all(type(v) is py for v in values) and (fast := _fast_array(values, py)) is not None:
+    if py and set(map(type, values)) == {py} and (fast := _fast_array(values, py)) is not None:
         return fast
     if not (tag or pt.is_nested(t)):
         a = pa.array(values, t.value_type).dictionary_encode() if pt.is_dictionary(t) else pa.array(values, t)

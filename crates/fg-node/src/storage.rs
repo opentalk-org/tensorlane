@@ -380,3 +380,16 @@ pub(crate) async fn write_indexed_keys(
     );
     Ok(FileRef { id, kind, schema, rows: n, size, tail, extra, span })
 }
+
+pub(crate) fn addressed((file, first): (FileId, u32), rows: &RecordBatch) -> Result<RecordBatch> {
+    let n = first + rows.num_rows() as u32;
+    let addr = arrow_array::UInt64Array::from_iter_values(
+        (first..n).map(|o| u64::from(fg_model::ids::RowAddr::new(file, o))),
+    );
+    let (schema, at) = (rows.schema(), crate::cell::ADDR);
+    let kept = schema.fields().iter().cloned().zip(rows.columns().to_vec()).filter(|c| c.0.name() != at);
+    let addr = (Arc::new(arrow_schema::Field::new(at, DataType::UInt64, true)), Arc::new(addr) as ArrayRef);
+    let (fields, columns): (Vec<_>, Vec<_>) = std::iter::once(addr).chain(kept).unzip();
+    let schema = arrow_schema::Schema::new_with_metadata(fields, schema.metadata().clone());
+    Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
+}

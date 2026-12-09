@@ -206,8 +206,13 @@ pub fn decode_lsm_footer(raw: &[u8]) -> Result<LsmFooter> {
     parse_lsm_footer(&raw[fstart..raw.len() - 8])
 }
 pub(crate) fn decode_lsm_block(raw_blk: &[u8]) -> Result<Vec<(Key, IndexValue)>> {
-    let plain = zstd_unpack(raw_blk)?;
-    let mut p = plain.as_slice();
+    let owned;
+    let mut p = if raw_blk.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        owned = zstd_unpack(raw_blk)?;
+        owned.as_slice()
+    } else {
+        raw_blk
+    };
     let mut entries = Vec::with_capacity(take_u32(&mut p)? as usize);
     for _ in 0..entries.capacity() {
         let (key, tag, len) = (take_key(&mut p)?, take(&mut p, 1)?[0], take_u32(&mut p)? as usize);

@@ -3,8 +3,7 @@
 use crate::publish::{Flushed, Publisher};
 use crate::storage;
 use crate::{engine::Event, feed::Queue};
-use arrow_array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, UInt32Array, UInt64Array};
-use arrow_schema::DataType;
+use arrow_array::{FixedSizeBinaryArray, RecordBatch, UInt32Array, UInt64Array};
 use fg_model::ids::{FileId, Key, Pos, RowAddr, TableId, ids_schema};
 use fg_model::wire::{ChainRecord, LinkRecord, Msg, ParentRecord, Round, ValueRecord};
 use fg_model::{Error, Result};
@@ -369,27 +368,25 @@ pub(crate) fn ids((mut rows, batches): (Vec<Id>, Vec<(FileId, RecordBatch)>)) ->
         let ((id, first), (_, second)) = (named(&w[0], &batches), named(&w[1], &batches));
         return Err(Error::Invalid(format!("_id {id} written twice, {first} and {second}")));
     }
-    let id = FixedSizeBinaryArray::try_from_sparse_iter_with_size(rows.iter().map(|r| Some(r.0.0)), 16)?;
-    let pos = crate::zset::pos_list(&rows);
-    let file = UInt64Array::from_iter_values(rows.iter().map(|r| r.2.0));
-    let row = UInt32Array::from_iter_values(rows.iter().map(|r| r.3));
+    let (mut raw, pos, file, row) = (
+        Vec::with_capacity(rows.len() * 16),
+        crate::zset::pos_list(&rows),
+        UInt64Array::from_iter_values(rows.iter().map(|r| r.2.0)),
+        UInt32Array::from_iter_values(rows.iter().map(|r| r.3)),
+    );
+    rows.iter().for_each(|r| raw.extend_from_slice(&r.0.0));
+    let id = FixedSizeBinaryArray::try_new(
+        16,
+        lance::deps::datafusion::arrow::buffer::Buffer::from_vec(raw),
+        None,
+    )?;
     Ok(RecordBatch::try_new(
         Arc::new(ids_schema()),
         vec![Arc::new(id), Arc::new(pos), Arc::new(file), Arc::new(row)],
     )?)
 }
 
-/// Prepends `_rowaddr` for `rows` written at `(file, first)`.
-pub(crate) fn addressed((file, first): (FileId, u32), rows: &RecordBatch) -> Result<RecordBatch> {
-    let n = first + rows.num_rows() as u32;
-    let addr = UInt64Array::from_iter_values((first..n).map(|o| u64::from(RowAddr::new(file, o))));
-    let (schema, at) = (rows.schema(), crate::cell::ADDR);
-    let kept = schema.fields().iter().cloned().zip(rows.columns().to_vec()).filter(|c| c.0.name() != at);
-    let addr = (Arc::new(arrow_schema::Field::new(at, DataType::UInt64, true)), Arc::new(addr) as ArrayRef);
-    let (fields, columns): (Vec<_>, Vec<_>) = std::iter::once(addr).chain(kept).unzip();
-    let schema = arrow_schema::Schema::new_with_metadata(fields, schema.metadata().clone());
-    Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
-}
+pub(crate) use crate::storage::addressed;
 
 pub(crate) fn named(r: &Id, batches: &[(FileId, RecordBatch)]) -> (String, String) {
     let text = |c: &str| text(&batches.iter().find(|b| b.0 == r.2)?.1, c, r.3 as usize);

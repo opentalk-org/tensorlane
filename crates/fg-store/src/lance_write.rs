@@ -253,7 +253,6 @@ pub async fn put_commit(store: &Store, record: &CommitRecord) -> Result<()> {
 /// Zero-alloc FGLM L0 tail encoder for `(Key -> Row { file_id, row })` fragment indexes.
 pub fn encode_row_lsm_run(file_id: u64, keys: &[fg_model::ids::Key]) -> Result<Vec<u8>> {
     use crate::index::{LSM_MAGIC, bloom_prep};
-    use crate::store::zstd_pack;
     use rayon::prelude::*;
     if keys.is_empty() {
         return Ok(vec![]);
@@ -286,7 +285,7 @@ pub fn encode_row_lsm_run(file_id: u64, keys: &[fg_model::ids::Key]) -> Result<V
             plain.extend_from_slice(&fid);
             plain.extend_from_slice(&row.to_le_bytes());
         }
-        Ok((chunk[0].0, zstd_pack(&plain)?))
+        Ok((chunk[0].0, plain))
     };
     let blocks: Vec<_> = if n >= 4096 {
         entries.par_chunks(256).map(enc_chunk).collect::<Result<_>>()?
