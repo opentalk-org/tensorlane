@@ -222,7 +222,7 @@ impl StoreCatalog {
         let mut inl: Option<Vec<u8>> = row.get(1);
         let mut sp: Option<String> = row.get(2);
         if let Some(raw) = inl.as_ref().filter(|b| b.len() > fg_model::edge::INLINE_SNAPSHOT_MAX) {
-            let path = format!("_runs/{run_id}.cbor");
+            let path = format!("runs/{run_id}.cbor");
             store.put(&ObjPath::from(path.as_str()), Bytes::copy_from_slice(raw)).await?;
             inl = None;
             sp = Some(path);
@@ -250,7 +250,10 @@ impl StoreCatalog {
     ) -> Result<crate::compact::GcReport> {
         let owned = list_owned_prefixes(store, &["groups", "edges", "epacks", "blobs", "deletions"]).await?;
         let live = self.all_live_containers_with_store(store).await?;
-        let l = lease.or(self.min_active_lease_start_ms(now).await.ok().flatten());
+        let l = match lease {
+            Some(v) => Some(v),
+            None => self.min_active_lease_start_ms(now).await?,
+        };
         crate::compact::execute_fenced_gc_budgeted(store, self, &owned, &live, now, ret, l, dry, budget).await
     }
 }

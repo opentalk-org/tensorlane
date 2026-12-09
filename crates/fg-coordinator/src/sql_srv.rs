@@ -46,7 +46,7 @@ pub(crate) async fn version(catalog: &Catalog, t: TableId, table: &str, v: &str)
     if let Ok(n) = trimmed.parse::<u64>() {
         return Ok(n);
     }
-    if let Ok(Some(job_str)) = catalog.ve().tag_job(v).await
+    if let Some(job_str) = catalog.ve().tag_job(v).await?
         && let Ok(jid) = job_str.parse::<JobId>()
     {
         let vs = catalog.versions(t).await?;

@@ -65,3 +65,4 @@ Layout: `crates/fg-*` (see docs/core-model.md §1.1), `crates/fg-testkit` (test 
     1. <assumption 1 (single line)>
     2. <assumption 2 (single line)>
     ```
+17. **Mandatory pre-report verification & zero silent skips on milestones.** Never report a milestone complete until an independent full-read verifier (checked with random verbatim line quotes verified against disk) returns 0 FAIL / 0 PARTIAL on all milestone items. Never skip a checklist item into `I guessed and assumed` — if it conflicts with an existing test, stop and report the conflict. After any manual `/compact` or automatic context compaction, re-read the active plan and spec from disk before writing code.

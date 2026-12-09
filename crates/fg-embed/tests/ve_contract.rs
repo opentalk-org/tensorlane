@@ -11,7 +11,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// Gate 1 (M3): `_catalog.sqlite` must contain ZERO legacy table-catalog tables
-/// (`tables`, `heads`, `versions`, `files`, `recipes`, `coverage`, `writers`).
+/// (`tables`, `heads`, `versions`, `files`, `recipes`, `coverage`, `writers`, `keeps`)
+/// AND ZERO `table_id` columns across all remaining tables.
 #[tokio::test]
 #[ignore = "M3: legacy catalog tables deleted in M3"]
 async fn gate_1_sqlite_has_zero_legacy_tables() {
@@ -24,16 +25,28 @@ async fn gate_1_sqlite_has_zero_legacy_tables() {
         .fetch_all(cat.ve().pool())
         .await
         .unwrap();
-    let forbidden = ["tables", "heads", "versions", "files", "recipes", "coverage", "writers"];
+    let forbidden = ["tables", "heads", "versions", "files", "recipes", "coverage", "writers", "keeps"];
     let found: Vec<&str> = forbidden.iter().copied().filter(|f| names.iter().any(|n| n == f)).collect();
     assert!(found.is_empty(), "legacy catalog tables still present in SQLite: {found:?}");
+    for tbl in &names {
+        let cols: Vec<(i64, String)> = sqlx::query_as("SELECT cid, name FROM pragma_table_info(?1)")
+            .bind(tbl)
+            .fetch_all(cat.ve().pool())
+            .await
+            .unwrap();
+        assert!(
+            !cols.iter().any(|(_, c)| c == "table_id"),
+            "legacy `table_id` column still present in table `{tbl}`: {cols:?}"
+        );
+    }
 }
 
-/// Gate 2a (M1): Renaming EVERY identifier in `.tlane` (table names, root column names, derived
-/// column names, ephemeral columns, ephemeral tuples, inline calls, ephemeral SQL views, derived
-/// SQL views with implicit & explicit aliases and quoted `"d"."col"` refs, and whole-row calls)
-/// must produce 100% IDENTICAL `edge_hashes`, distinct non-suffixed `_e_<hash>` IDs for distinct
-/// root columns, and structurally hashed ephemeral SQL views.
+/// Gate 2a (M1): Renaming EVERY identifier in `.tlane` — including reversing alphabetical order
+/// of root columns (`x`, `z` -> `z_first`, `a_second`), derived columns, ephemeral columns,
+/// positional tuples, inline calls, ephemeral SQL views, derived SQL views with implicit & explicit
+/// aliases, quoted `"d"."z"` AND mixed `d."z"` refs — must produce 100% IDENTICAL `edge_hashes`,
+/// distinct non-suffixed `_e_<hash>` IDs for distinct root columns, structurally hashed ephemeral
+/// SQL views, and populated `Lowered::ve_tables` (`source_id`, `root_cols`, `derived_edges`, `view_sql`).
 #[test]
 fn gate_2a_full_rename_produces_identical_edge_hashes_and_zero_name_leaks() {
     let dir = tempfile::tempdir().unwrap();
@@ -62,7 +75,7 @@ fn gate_2a_full_rename_produces_identical_edge_hashes_and_zero_name_leaks() {
              u $= dbl(docs.p1)\n\
              v $= dbl(docs.q1)\n\
          }\n\
-         let eph_v = sql`SELECT d._id, d.x, d.y, \"d\".\"z\", 'from docs' AS tag FROM ${docs} d`\n\
+         let eph_v = sql`SELECT d._id, d.x, d.y, \"d\".\"z\", d.\"x\", 'from docs' AS tag FROM ${docs} d`\n\
          let summary $= sql`SELECT e._id, e.y FROM ${eph_v} AS e`\n\
          let inline_v $= tag_val(tag_val(1))\n",
     )
@@ -74,18 +87,18 @@ fn gate_2a_full_rename_produces_identical_edge_hashes_and_zero_name_leaks() {
         "from python(\"./ops.py\") import dbl, pair, tag_val\n\
          let items $= {\n\
              _id: str\n\
-             val: int\n\
-             other: int\n\
-             scratch_1 = dbl(items.val)\n\
-             scratch_2 = dbl(items.other)\n\
-             (r1, r2) = pair(items.val)\n\
-             (s1, s2) = pair(items.other)\n\
+             z_first: int\n\
+             a_second: int\n\
+             scratch_1 = dbl(items.z_first)\n\
+             scratch_2 = dbl(items.a_second)\n\
+             (r1, r2) = pair(items.z_first)\n\
+             (s1, s2) = pair(items.a_second)\n\
              out $= dbl(items.scratch_1)\n\
              out2 $= dbl(items.scratch_2)\n\
              out3 $= dbl(items.r1)\n\
              out4 $= dbl(items.s1)\n\
          }\n\
-         let tmp_view = sql`SELECT a._id, a.val, a.out, \"a\".\"other\", 'from docs' AS label FROM ${items} a`\n\
+         let tmp_view = sql`SELECT a._id, a.z_first, a.out, \"a\".\"a_second\", a.\"z_first\", 'from docs' AS label FROM ${items} a`\n\
          let report $= sql`SELECT t._id, t.out FROM ${tmp_view} AS t`\n\
          let inline_renamed $= tag_val(tag_val(1))\n",
     )
@@ -156,15 +169,29 @@ fn gate_2a_full_rename_produces_identical_edge_hashes_and_zero_name_leaks() {
         .collect();
     assert_eq!(vals1, vals2, "inline call value IDs must be identical across rename");
 
-    // 4. Every single structural edge_hash (derived cols, ephemerals, ephemeral SQL view, final SQL view, values) must match!
+    // 4. Every single structural edge_hash must match 100% across full rename (incl. reversed alphabetical order)!
     let h1: BTreeSet<_> = l1.edge_hashes.values().copied().collect();
     let h2: BTreeSet<_> = l2.edge_hashes.values().copied().collect();
     assert_eq!(h1, h2, "ALL structural edge_hashes must be 100% identical across full rename");
 
-    // 5. Lowered::ve_tables must expose source_id, root ordinals, and derived edge_hashes!
-    assert!(!l1.ve_tables.is_empty(), "Lowered::ve_tables must be populated");
+    // 5. Lowered::ve_tables must expose source_id, root_cols, derived_edges, and view_sql!
     let vt1 = l1.ve_tables.values().find(|t| !t.root_cols.is_empty()).expect("root ve_table");
     assert_eq!(vt1.root_cols, vec![("x".into(), 0), ("z".into(), 1)]);
+    assert!(!vt1.source_id.is_empty(), "VeTableDef.source_id must be non-empty");
+    assert!(vt1.derived_edges.contains_key("y") && vt1.derived_edges.contains_key("w"));
+    assert!(
+        l1.ve_tables.values().any(|t| t.view_sql.is_some()),
+        "VeTableDef.view_sql must be populated for SQL views"
+    );
+
+    // 6. plan_diff SQL view recipe_key must be name-independent!
+    let p1 = fg_lane::plan_diff(&l1, None, &[], &[]);
+    let p2 = fg_lane::plan_diff(&l2, None, &[], &[]);
+    let vkeys = |p: &fg_lane::PlanReport| -> BTreeSet<_> {
+        p.entries.iter().filter(|e| e.op_name.is_none()).filter_map(|e| e.recipe_key).collect()
+    };
+    assert!(!vkeys(&p1).is_empty(), "plan_diff must produce SQL view recipe_keys");
+    assert_eq!(vkeys(&p1), vkeys(&p2), "plan_diff SQL view recipe_keys must be identical across rename");
 }
 
 /// Gate 2b (M2): Running a renamed `.tlane` against the same store must do 0 worker calls
@@ -183,9 +210,9 @@ async fn gate_3_sql_resolves_purely_from_tlane_edge_map() {
     todo!("Implemented and enabled in Milestone 2");
 }
 
-/// Gate 4 (M1): Every object written to the store lives strictly under VE prefixes
-/// (`_commits/`, `groups/`, `edges/`, `epacks/`, `masks/`, `stats/`, `blobs/`, `index/`, `runs/`,
-/// `deletions/`, `_catalog/`), with zero legacy `tables/` or `manifests/` paths.
+/// Gate 4 (M1): Every object written to the store (commits, groups, edges, blobs, snapshots)
+/// lives strictly under VE prefixes (`_commits/`, `groups/`, `edges/`, `epacks/`, `masks/`,
+/// `stats/`, `blobs/`, `index/`, `runs/`, `deletions/`, `_catalog/`) — zero legacy paths.
 #[tokio::test]
 async fn gate_4_store_contains_only_ve_prefixes() {
     let s = TempStore::default();
@@ -193,7 +220,29 @@ async fn gate_4_store_contains_only_ve_prefixes() {
     let db = s.dir.path().join("_catalog/catalog.sqlite");
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
     let cat = Catalog::open_or_restore(&store, db.to_str().unwrap()).await.unwrap();
-    let _ = cat.ve().snapshot_sqlite(&store).await.unwrap();
+    let g = fg_model::ids::Key::derive(fg_model::ids::Domain::Group, &[b"gate4"]);
+    let e = fg_model::ids::Key::derive(fg_model::ids::Domain::Edge, &[b"gate4"]);
+    store
+        .put(&object_store::path::Path::from(fg_model::edge::group_path(g)), b"grp".to_vec().into())
+        .await
+        .unwrap();
+    store
+        .put(&object_store::path::Path::from(fg_model::edge::edge_path(e, g)), b"edg".to_vec().into())
+        .await
+        .unwrap();
+    store
+        .put(&object_store::path::Path::from(fg_store::store::blob_pack_path(7)), b"pk".to_vec().into())
+        .await
+        .unwrap();
+    cat.ve()
+        .commit(
+            &store,
+            vec![fg_model::edge::CommitOp::AppendSource { source_id: "cases".into(), seq: 1, group: g }],
+            1_000,
+        )
+        .await
+        .unwrap();
+    cat.ve().snapshot_sqlite(&store).await.unwrap();
     let allowed = [
         "_commits/",
         "groups/",
@@ -204,11 +253,11 @@ async fn gate_4_store_contains_only_ve_prefixes() {
         "blobs/",
         "index/",
         "runs/",
-        "_runs/",
         "deletions/",
         "_catalog/",
     ];
-    let listed = fg_store::fleet::list_owned_prefixes(&store, &[""]).await.unwrap_or_default();
+    let listed = fg_store::fleet::list_owned_prefixes(&store, &[""]).await.unwrap();
+    assert!(listed.len() >= 5, "expected real VE objects in store, got {listed:?}");
     for (path, _) in &listed {
         assert!(
             allowed.iter().any(|p| path.starts_with(p)),
@@ -218,7 +267,7 @@ async fn gate_4_store_contains_only_ve_prefixes() {
 }
 
 /// Gate 5 (M1): Deleting local SQLite and calling `Catalog::open_or_restore` recovers committed
-/// VE state, and `all_live_containers_with_store` preserves live/bundle packs while excluding
+/// VE state, AND `all_live_containers_with_store` preserves live/bundle packs while excluding
 /// dropped-table packs.
 #[tokio::test]
 async fn gate_5_crash_restore_and_gc_preserve_live_packs() {
@@ -236,6 +285,37 @@ async fn gate_5_crash_restore_and_gc_preserve_live_packs() {
         )
         .await
         .unwrap();
+    let t_live = cat.create_table("live_t").await.unwrap();
+    let t_drop = cat.create_table("drop_t").await.unwrap();
+    let mk_pack = |id, table_id| fg_model::fleet::Pack {
+        id: fg_model::ids::FileId(id),
+        table_id,
+        size: 4,
+        tail_start: 0,
+        tail_end: 0,
+        version: 1,
+    };
+    cat.put(&[mk_pack(801, Some(t_live)), mk_pack(802, Some(t_drop)), mk_pack(803, None)]).await.unwrap();
+    let mk_file = |id, table_id| fg_model::record::File {
+        id: fg_model::ids::FileId(id),
+        table_id,
+        version: 1,
+        fragment: fg_model::ids::FileId(id),
+        column_name: None,
+        op_key: None,
+        value_type: Some(r#"{"fields":[{"name":"at"}]}"#.into()),
+        tail_start: 0,
+        tail_end: 0,
+        rows: 1,
+        size: 16,
+        span: String::new(),
+        retired: None,
+        extra: "[]".into(),
+    };
+    cat.put(&[mk_file(20, t_live), mk_file(21, t_drop)]).await.unwrap();
+    let mut dropped_row = cat.table_row(t_drop).await.unwrap();
+    dropped_row.dropped = Some(dropped_row.defined);
+    cat.put(&[dropped_row]).await.unwrap();
     cat.ve().snapshot_sqlite(&store).await.unwrap();
     drop(cat);
     for suf in ["", "-wal", "-shm"] {
@@ -245,34 +325,53 @@ async fn gate_5_crash_restore_and_gc_preserve_live_packs() {
     let sgs = restored.ve().source_groups("cases").await.unwrap();
     assert_eq!(sgs.len(), 1);
     assert_eq!(sgs[0].group, g);
+
+    let live = restored.ve().all_live_containers_with_store(&store).await.unwrap();
+    assert!(live.contains(&fg_store::store::blob_pack_path(801)), "live table pack must survive GC");
+    assert!(live.contains(&fg_store::store::blob_pack_path(803)), "bundle pack must survive GC");
+    assert!(!live.contains(&fg_store::store::blob_pack_path(802)), "dropped table pack must NOT be live");
 }
 
-/// Gate 6 (M1): Zero swallowed SQLite queries (`let _ = ...query(` or `if let Ok(...query(`)
-/// in `crates/fg-store/src/` and `crates/fg-coordinator/src/`.
+/// Gate 6 (M1): Zero swallowed SQLite/DB errors (`let _ = query`, `if let Ok(query`, or
+/// `.await.ok()` / `.await.unwrap_or_default()` on DB calls) in `fg-store` and `fg-coordinator`.
 #[test]
 fn gate_6_zero_swallowed_sqlite_errors_in_product_code() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let mut bad = Vec::new();
-    for krate in ["fg-store", "fg-coordinator"] {
-        let src = root.join(krate).join("src");
-        for entry in std::fs::read_dir(&src).unwrap() {
+    fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
             let p = entry.unwrap().path();
-            if p.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&p).unwrap();
-            for (idx, line) in text.lines().enumerate() {
-                let t = line.trim();
-                let swallowed_let = t.starts_with("let _ =")
-                    && (t.contains("query(") || t.contains("sqlx::query("))
-                    && !t.contains("PRAGMA");
-                let swallowed_if =
-                    t.starts_with("if let Ok(") && (t.contains("query(") || t.contains("sqlx::query("));
-                if swallowed_let || swallowed_if {
-                    bad.push(format!("{}:{}: {t}", p.display(), idx + 1));
+            if p.is_dir() {
+                if p.file_name().and_then(|n| n.to_str()) != Some("tests") {
+                    walk(&p, out);
                 }
+            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(p);
             }
         }
     }
-    assert!(bad.is_empty(), "swallowed SQLite queries found in product code:\n{}", bad.join("\n"));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files = Vec::new();
+    for krate in ["fg-store", "fg-coordinator"] {
+        walk(&root.join(krate).join("src"), &mut files);
+    }
+    assert!(!files.is_empty());
+    let db_calls =
+        ["min_active_lease_start_ms(", "keep_map(", "last_commit_seq(", "tag_job(", "catalog.files("];
+    let mut bad = Vec::new();
+    for p in files {
+        let text = std::fs::read_to_string(&p).unwrap();
+        for (idx, line) in text.lines().enumerate() {
+            let t = line.trim();
+            let swallowed_let = t.starts_with("let _ =")
+                && (t.contains("query(") || t.contains("sqlx::query("))
+                && !t.contains("PRAGMA");
+            let swallowed_if = t.starts_with("if let Ok(")
+                && (t.contains("query(") || t.contains("sqlx::query(") || t.contains("tag_job("));
+            let swallowed_db = db_calls.iter().any(|c| t.contains(c))
+                && (t.contains(".await.ok()") || t.contains(".await.unwrap_or"));
+            if swallowed_let || swallowed_if || swallowed_db {
+                bad.push(format!("{}:{}: {t}", p.display(), idx + 1));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "swallowed SQLite/DB errors found in product code:\n{}", bad.join("\n"));
 }

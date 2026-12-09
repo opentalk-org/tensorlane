@@ -62,7 +62,7 @@ pub(crate) async fn table_groups(
         return Ok(vec![]);
     }
     let src = format!("t{}", table.0);
-    let last_seq = catalog.ve().last_commit_seq().await.unwrap_or(0);
+    let last_seq = catalog.ve().last_commit_seq().await?;
     if v >= last_seq && last_seq > 0 {
         let sgs = catalog.ve().source_groups(&src).await?;
         if !sgs.is_empty() {

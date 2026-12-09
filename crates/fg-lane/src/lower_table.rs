@@ -295,8 +295,8 @@ impl Lowerer<'_> {
         bind_args_with_sig(&sig, args, |e| self.lower_param(e, table))
     }
 
-    fn lower_inline_call(&mut self, cname: &str, args: &[Arg]) -> Param {
-        let (params, constants) = self.bind_params(cname, args, None);
+    fn lower_inline_call(&mut self, cname: &str, args: &[Arg], table: Option<&str>) -> Param {
+        let (params, constants) = self.bind_params(cname, args, table);
         let op = self.make_op(cname, args);
         let val_name = crate::lower_hash::structural_call_id(
             &op,
@@ -304,7 +304,7 @@ impl Lowerer<'_> {
             &params,
             "val",
             &self.st.out.graph,
-            None,
+            table,
             &mut self.st.roots,
         );
         self.st.out.graph.nodes.entry(Name::Value(val_name.clone())).or_insert(Node::Value {
@@ -354,7 +354,7 @@ impl Lowerer<'_> {
                 if callee_name(callee).is_some_and(|c| self.report.ops.contains_key(c)) =>
             {
                 let cname = callee_name(callee).unwrap().to_string();
-                self.lower_inline_call(&cname, args)
+                self.lower_inline_call(&cname, args, table)
             }
             Expr::List(xs, _) | Expr::Tuple(xs, _) => {
                 Param::List(xs.iter().map(|x| self.lower_param(x, table)).collect())

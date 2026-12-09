@@ -64,13 +64,19 @@ pub struct PlanReport {
     pub stale: usize,
     pub new_nodes: usize,
 }
-/// Deterministic BLAKE3 key for a SQL view from its AST-canonical SQL text and bound params.
+/// Deterministic BLAKE3 key for a SQL view from its AST-canonical, name-independent SQL & params.
 pub fn sql_view_key(sql: &str, params: &str) -> Key {
+    sql_view_key_in_graph(sql, params, &GraphSpec::default())
+}
+fn sql_view_key_in_graph(sql: &str, params: &str, graph: &GraphSpec) -> Key {
     use lance::deps::datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let norm_sql = match Parser::parse_sql(&GenericDialect {}, sql).as_deref() {
+    let parsed = match Parser::parse_sql(&GenericDialect {}, sql).as_deref() {
         Ok([one]) => one.to_string(),
         _ => sql.split_whitespace().collect::<Vec<_>>().join(" "),
     };
+    let (mut memo, mut visiting, mut roots) = (BTreeMap::new(), BTreeSet::new(), BTreeMap::new());
+    let norm_sql =
+        crate::lower_sql::canonicalize_view_sql(&parsed, graph, &mut memo, &mut visiting, &mut roots);
     let norm_params = if matches!(params.trim(), "" | "null" | "{}") { "{}" } else { params.trim() };
     Key::derive(Domain::Recipe, &[b"sql_view", norm_sql.as_bytes(), norm_params.as_bytes()])
 }
@@ -100,7 +106,7 @@ pub fn plan_diff(
             | Node::Actor { op, params, constants } => {
                 (Some(op), Some(keys::recipe_key(&op.op_key, &constants.0, &keys::binding(params.values()))))
             }
-            Node::View { sql, params } => (None, Some(sql_view_key(sql, params))),
+            Node::View { sql, params } => (None, Some(sql_view_key_in_graph(sql, params, &lowered.graph))),
             Node::Writer { .. } => (None, None),
         };
         let status = match (op_opt, rkey_opt) {

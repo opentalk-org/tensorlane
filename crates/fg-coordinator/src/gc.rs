@@ -190,7 +190,7 @@ pub(crate) mod compact {
         written: &[FileRef],
     ) -> Result<Moves> {
         let head = catalog.head(t).await?.unwrap_or(0);
-        let cur = catalog.files(t, head).await.unwrap_or_default();
+        let cur = catalog.files(t, head).await?;
         let mut by_id: BTreeMap<String, RowAddr> = BTreeMap::new();
         for &fid in replaced {
             let g = cur

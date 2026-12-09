@@ -232,11 +232,35 @@ pub(crate) fn canonicalize_view_sql(
         }
         if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
             let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.')) {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || (bytes[i] == b'.' && bytes.get(i + 1) != Some(&b'"')))
+            {
                 i += 1;
             }
             let tok = &sql[start..i];
             let up = tok.to_ascii_uppercase();
+            if !expect_tbl && !after_as && bytes.get(i) == Some(&b'.') && bytes.get(i + 1) == Some(&b'"') {
+                let real_t = aliases
+                    .get(tok)
+                    .map(String::as_str)
+                    .or_else(|| ref_tables.iter().find(|rt| rt.as_str() == tok).map(String::as_str));
+                if let Some(rt) = real_t {
+                    let cs = i + 2;
+                    let ce = bytes[cs..].iter().position(|&b| b == b'"').map_or(bytes.len(), |p| cs + p);
+                    let col = &sql[cs..ce];
+                    let th = resolve_table_hash(rt, graph, memo, visiting, roots);
+                    let ch = resolve_col(Some(rt), col, memo, visiting, roots)
+                        .unwrap_or_else(|| col.to_ascii_uppercase());
+                    out.push_str(&th);
+                    out.push('.');
+                    out.push_str(&ch);
+                    expect_alias = false;
+                    i = (ce + 1).min(bytes.len());
+                    continue;
+                }
+            }
             if expect_tbl {
                 out.push_str(&resolve_table_hash(tok, graph, memo, visiting, roots));
                 (expect_tbl, expect_alias) = (false, true);

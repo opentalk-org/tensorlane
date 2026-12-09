@@ -181,13 +181,27 @@ fn hash_param(
         Param::Map(ps) => {
             buf.extend(b"map{");
             let all_cols = !ps.is_empty() && ps.values().all(|v| matches!(v, Param::Column { .. }));
-            for (k, x) in ps {
-                if !all_cols {
+            if all_cols {
+                let mut entries: Vec<Vec<u8>> = ps
+                    .values()
+                    .map(|x| {
+                        let mut eb = Vec::new();
+                        hash_param(x, owner_table, graph, memo, visiting, roots, &mut eb);
+                        eb
+                    })
+                    .collect();
+                entries.sort();
+                for eb in entries {
+                    buf.extend(eb);
+                    buf.push(b',');
+                }
+            } else {
+                for (k, x) in ps {
                     buf.extend(k.as_bytes());
                     buf.push(b':');
+                    hash_param(x, owner_table, graph, memo, visiting, roots, buf);
+                    buf.push(b',');
                 }
-                hash_param(x, owner_table, graph, memo, visiting, roots, buf);
-                buf.push(b',');
             }
             buf.push(b'}');
         }
