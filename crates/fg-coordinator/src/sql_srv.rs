@@ -1,6 +1,5 @@
 //! Value-Edge SQL serving over `StoreCatalog`, `fg_store::sqltext`, `fg_store::functions`,
 //! and DataFusion streaming table providers.
-
 use crate::{
     catalog::Catalog,
     literal::Frames,
@@ -16,15 +15,13 @@ use fg_model::{
     ids::{JobId, Key, TableId},
     record::TableKind,
 };
+pub(crate) use fg_store::sqltext::Params;
 use fg_store::{auth::Grant, functions, objstore::Store, sqltext};
 use futures::StreamExt;
 use lance::deps::datafusion as df;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-
-pub(crate) use fg_store::sqltext::Params;
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Pending {
     pub(crate) columns: Vec<(TableId, String, Key)>,
@@ -340,7 +337,7 @@ pub(crate) mod classify {
         store: &Store,
         catalog: &Catalog,
         graph: &GraphSpec,
-        _heads: &(dyn Fn(&str) -> Option<TableId> + Sync),
+        heads: &(dyn Fn(&str) -> Option<TableId> + Sync),
     ) -> Result<BTreeMap<String, BTreeSet<(String, String)>>> {
         if !graph.nodes.values().any(|n| matches!(n, Node::View { .. })) {
             return Ok(BTreeMap::new());
@@ -378,9 +375,11 @@ pub(crate) mod classify {
                         matches!(n, Name::Rows(t) | Name::Actor(t) | Name::View(t) | Name::Writer { table: t, .. } if t == r)
                     })
                 };
-                let unborn = reads
-                    .iter()
-                    .any(|r| r != v && produced(r) && ctx.table_exist(table_ref(r)).ok() == Some(false));
+                let unborn = reads.iter().any(|r| {
+                    r != v
+                        && produced(r)
+                        && (heads(r).is_none() || ctx.table_exist(table_ref(r)).ok() == Some(false))
+                });
                 let text = gate_sql(&ctx, &sqltext::rewrite(sql, &p)?, false).await?;
                 let cols = match ctx.sql(&text).await {
                     Ok(df) => df

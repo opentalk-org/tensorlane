@@ -6,8 +6,8 @@ use crate::catalog::Catalog;
 use crate::sql_srv::NodeLease;
 use crate::sql_tbl::{BatchStream, parse_schema as sc, register_system_datasets};
 use arrow_array::{
-    ArrayRef, BooleanArray, Float64Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
-    TimestampMicrosecondArray, UInt64Array,
+    ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    UInt64Array,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use df::catalog::streaming::StreamingTable;
@@ -277,29 +277,7 @@ async fn reg_nodes_workers(ctx: &SessionContext, catalog: &Catalog, leases: &[No
     )?;
     let ns = catalog.rows::<Node>(Query { order: Some("id".into()), ..Default::default() }).await?;
     let host_by: HashMap<&str, &str> = ns.iter().map(|n| (n.id.as_str(), n.host.as_str())).collect();
-    let lf = sc("generation i64, job utf8, org utf8, project utf8").fields().clone();
-    let item = Arc::new(Field::new("item", DataType::Struct(lf.clone()), true));
-    let (mut offs, mut gens, mut nj, mut orgs, mut projs) = (vec![0i32], vec![], vec![], vec![], vec![]);
-    for n in &ns {
-        for l in leases.iter().filter(|l| l.node == n.id || l.node.starts_with(&format!("{}:", n.id))) {
-            gens.push(l.generation as i64);
-            nj.push(l.job.to_string());
-            orgs.push(l.org.clone());
-            projs.push(l.project.clone());
-        }
-        offs.push(gens.len() as i32);
-    }
-    let st = StructArray::try_new(
-        lf,
-        vec![arr::<Int64Array, _>(gens.into_iter().map(Some)), str_col(nj), str_col(orgs), str_col(projs)],
-        None,
-    )?;
-    let list = ListArray::try_new(
-        item.clone(),
-        df::arrow::buffer::OffsetBuffer::new(offs.into()),
-        Arc::new(st),
-        None,
-    )?;
+    let (item, list) = crate::frag_cache::leases_list(&ns, leases)?;
     let s = "id utf8, host utf8, labels utf8, cpu f64, gpu f64, memory utf8, \
              budget utf8, started ts, alive bool, version utf8";
     let mut nfs: Vec<Field> = sc(s).fields().iter().map(|f| (**f).clone()).collect();
@@ -318,7 +296,7 @@ async fn reg_nodes_workers(ctx: &SessionContext, catalog: &Catalog, leases: &[No
             str_col(ns.iter().map(|n| n.budget.as_str())),
             ts_col(ns.iter().map(|n| Some(n.started.0))),
             arr::<BooleanArray, _>(ns.iter().map(|n| Some(n.alive))),
-            Arc::new(list),
+            list,
             str_col(ns.iter().map(|n| n.version.as_str())),
         ],
     )?;

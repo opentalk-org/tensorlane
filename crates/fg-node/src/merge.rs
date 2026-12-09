@@ -341,6 +341,54 @@ impl Source for Stored {
     }
 }
 
+pub(crate) async fn replace_emitted(
+    (store, tid, head_lance, files): (&Store, TableId, u64, &[fg_model::record::File]),
+    by_file: &std::collections::BTreeMap<fg_model::ids::FileId, Vec<u32>>,
+    keeps: &std::collections::BTreeMap<fg_model::ids::Key, Vec<fg_model::ids::Key>>,
+    b: RecordBatch,
+    sink: &mut crate::engine::Sink,
+) -> Result<RecordBatch> {
+    use arrow_array::{Array, cast::AsArray};
+    for (&fid, offs) in by_file {
+        sink.void(fid, offs.clone());
+    }
+    let Ok(pos_idx) = b.schema().index_of("_pos") else { return Ok(b) };
+    let Some(ids) = b.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()) else { return Ok(b) };
+    let rdr =
+        crate::scan::FragmentReader::open(store, tid, head_lance, files.to_vec(), (vec![], keeps)).await?;
+    let cols: std::collections::BTreeSet<String> = ["_id".into(), "_pos".into()].into();
+    let mut old_pos: std::collections::HashMap<String, Pos> = Default::default();
+    for (&fid, offs) in by_file {
+        let mut o = offs.clone();
+        o.sort_unstable();
+        o.dedup();
+        for ob in rdr.take_fragment(fid, &o, Some(&cols)).await? {
+            let ps = crate::chain::positions(&ob)?;
+            if let Some(oids) = ob.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()) {
+                for (i, p) in ps.into_iter().enumerate() {
+                    if !oids.is_null(i) {
+                        old_pos.insert(oids.value(i).to_owned(), p);
+                    }
+                }
+            }
+        }
+    }
+    if old_pos.is_empty() {
+        return Ok(b);
+    }
+    let mut ps = crate::chain::positions(&b)?;
+    for (i, p) in ps.iter_mut().enumerate() {
+        if !ids.is_null(i)
+            && let Some(op) = old_pos.get(ids.value(i))
+        {
+            *p = op.clone();
+        }
+    }
+    let mut cs = b.columns().to_vec();
+    cs[pos_idx] = std::sync::Arc::new(Pos::to_arrow(&ps));
+    Ok(RecordBatch::try_new(b.schema(), cs)?)
+}
+
 #[cfg(test)]
 #[path = "tests/merge.rs"]
 mod tests;

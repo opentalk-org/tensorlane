@@ -1,5 +1,4 @@
 //! Multi-pass stream forwarding and overflow hashing for `Range` and per-row/1→N calls.
-
 use super::{HOLD, Range};
 use crate::chain::Event;
 use crate::range::Reply;
@@ -14,7 +13,6 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
-
 impl Range {
     pub(crate) fn takes(&self) -> bool {
         self.spec.streams.len() > 1 || self.run.as_ref().is_none_or(|r| r.waiting.is_empty())
@@ -76,8 +74,9 @@ impl Range {
                     .schema()
                     .index_of("_pos")
                     .map_err(|e| Error::Invalid(format!("a chain input needs {e}")))?;
+                let ps = Pos::from_arrow(batch.column(pos).as_list::<i32>())?;
                 let batch = RecordBatch::try_from_iter([
-                    ("_pos", batch.column(pos).clone()),
+                    ("_pos", Arc::new(Pos::to_arrow(&ps)) as ArrayRef),
                     ("__fg_h", row_stamps(batch)?),
                 ])?;
                 Event::Rows { input: *input, batch, file: *file }

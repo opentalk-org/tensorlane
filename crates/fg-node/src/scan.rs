@@ -361,6 +361,7 @@ pub(crate) async fn provider(
     files: Vec<File>,
     recipes: Vec<Recipe>,
     declared: &BTreeMap<String, String>,
+    parallel: bool,
 ) -> Result<Arc<dyn TableProvider>> {
     let frags: Vec<FileId> =
         files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()).map(|f| f.id).collect();
@@ -385,7 +386,7 @@ pub(crate) async fn provider(
                 .collect::<Result<Vec<_>>>()?,
         )
     });
-    Ok(Arc::new(crate::zset::LazyTable { schema, reader: rdr, frags }))
+    Ok(Arc::new(crate::zset::LazyTable { schema, reader: rdr, frags, parallel }))
 }
 
 pub(crate) fn system_full(_name: &str, p: Arc<dyn TableProvider>) -> Result<Arc<dyn TableProvider>> {

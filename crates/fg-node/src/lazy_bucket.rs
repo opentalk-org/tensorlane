@@ -215,6 +215,8 @@ impl LazyBucket {
                             }
                         }
                     }
+                    addrs.sort_unstable();
+                    addrs.dedup();
                     r.take_fragment(f.id, &addrs, out_cols.as_ref()).await
                 }
             })
@@ -276,4 +278,26 @@ pub(crate) fn split_buckets(
         .into_par_iter()
         .map(|(b, t)| Ok((b, take_record_batch(batch, &UInt32Array::from(t))?)))
         .collect()
+}
+
+#[derive(Debug)]
+pub(crate) struct MemStream(pub(crate) Arc<arrow_schema::Schema>, pub(crate) Vec<RecordBatch>);
+impl lance::deps::datafusion::physical_plan::streaming::PartitionStream for MemStream {
+    fn schema(&self) -> &Arc<arrow_schema::Schema> {
+        &self.0
+    }
+    fn execute(
+        &self,
+        _: Arc<lance::deps::datafusion::execution::TaskContext>,
+    ) -> lance::deps::datafusion::physical_plan::SendableRecordBatchStream {
+        let sc = self.0.clone();
+        let it = self.1.clone().into_iter().map(move |b| {
+            crate::drivers::align(b, &sc)
+                .map_err(|e| lance::deps::datafusion::error::DataFusionError::Execution(e.to_string()))
+        });
+        Box::pin(lance::deps::datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+            self.0.clone(),
+            futures::stream::iter(it),
+        ))
+    }
 }

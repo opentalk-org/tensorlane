@@ -1,17 +1,15 @@
 //! Incremental `RowView` and `EquiJoin` drivers backed by `lease.state.view_since`.
-
+use crate::lazy_bucket::MemStream;
 use crate::zset::{has_agg_or_window, parse_equi_join, selects_id};
 use crate::{
-    drivers::{align, ensure_sys_cols, filter_voids, merged_schema, span_overlaps},
+    drivers::{ensure_sys_cols, filter_voids, merged_schema, span_overlaps},
     engine::{Driver, Event, InputSpec, Lease, Node, Sink},
     scan::FragmentReader,
 };
 use arrow_array::{Array, RecordBatch, cast::AsArray};
-use arrow_schema::Schema;
 use df::catalog::streaming::StreamingTable;
 use df::common::TableReference;
-use df::error::DataFusionError as DfErr;
-use df::physical_plan::{stream::RecordBatchStreamAdapter, streaming::PartitionStream};
+use df::physical_plan::streaming::PartitionStream;
 use df::sql::parser::Statement as DfStmt;
 use df::sql::sqlparser::ast::{GroupByExpr, SelectItem, SetExpr, Statement};
 use fg_model::{
@@ -28,24 +26,6 @@ use lance::deps::datafusion as df;
 use object_store::path::Path as ObjPath;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-
-#[derive(Debug)]
-struct MemStream(Arc<Schema>, Vec<RecordBatch>);
-impl PartitionStream for MemStream {
-    fn schema(&self) -> &Arc<Schema> {
-        &self.0
-    }
-    fn execute(&self, _: Arc<df::execution::TaskContext>) -> df::execution::SendableRecordBatchStream {
-        let sc = self.0.clone();
-        let it = self
-            .1
-            .clone()
-            .into_iter()
-            .map(move |b| align(b, &sc).map_err(|e| DfErr::Execution(e.to_string())));
-        Box::pin(RecordBatchStreamAdapter::new(self.0.clone(), futures::stream::iter(it)))
-    }
-}
-
 enum Mode {
     Row { inp: TableId, tref: TableReference },
     Join { left: TableId, ltref: TableReference, right: TableId, rtref: TableReference, fk: String },
@@ -376,24 +356,43 @@ impl Driver for IncViewDriver {
             };
             if has_work {
                 let df = self.ctx.sql(&self.sql).await.map_err(Self::df_err)?;
-                let mut rows = df.execute_stream().await.map_err(Self::df_err)?;
+                let (mut rows, own) = (
+                    df.execute_stream().await.map_err(Self::df_err)?,
+                    sink.own_lance.get(&self.output.0).cloned(),
+                );
                 while let Some(b) = rows.try_next().await.map_err(|e| Error::Invalid(e.to_string()))? {
                     if b.num_rows() == 0 {
                         continue;
                     }
-                    let b = ensure_sys_cols(&b, self.block, &mut self.row_i)?;
+                    let mut b = ensure_sys_cols(&b, self.block, &mut self.row_i)?;
+                    let mut ids = BTreeSet::new();
                     if let Some(c) = b.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()) {
                         (0..c.len()).filter(|&i| !c.is_null(i)).for_each(|i| {
-                            emitted_ids.insert(c.value(i).to_owned());
+                            ids.insert(c.value(i).to_owned());
                         });
                     }
+                    if let Some((hl, ref own_files)) = own
+                        && !ids.is_empty()
+                    {
+                        let by = self.probe_ids(self.output.0, own_files, &ids).await?;
+                        if !by.is_empty() {
+                            b = crate::feed::merge::replace_emitted(
+                                (&self.store, self.output.0, hl, own_files),
+                                &by,
+                                &self.keeps,
+                                b,
+                                sink,
+                            )
+                            .await?;
+                        }
+                    }
+                    emitted_ids.extend(ids);
                     let file = sink.rows(&b).await?;
                     sink.downstream(Msg::Rows { batch: crate::sink::addressed((file, 0), &b)?, file }).await;
                 }
             }
             self.void_deleted_ids(sink, void_inp, &emitted_ids).await?;
-            sink.downstream(Msg::Mark(Mark::End)).await;
-            Ok(())
+            (sink.downstream(Msg::Mark(Mark::End)).await, Ok(())).1
         })
     }
 }

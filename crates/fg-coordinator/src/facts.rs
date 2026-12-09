@@ -131,7 +131,9 @@ pub async fn plan(
             *rank = Some(catalog.rank(*t, source).await?);
         }
     }
-    facts.view_cols = classify::check_views(store, catalog, &graph, &|t| heads.get(t).map(|h| h.0)).await?;
+    facts.view_cols =
+        classify::check_views(store, catalog, &graph, &|t| heads.get(t).and_then(|h| h.1.map(|_| h.0)))
+            .await?;
     let mut selection =
         graph.select_stored(|t| heads.get(t).is_some_and(|h| h.1.is_some()), &facts.view_reads);
     fg_logic::loops::include(&mut selection, &fg_logic::loops::components(&graph, &facts.view_reads));
@@ -144,6 +146,9 @@ pub async fn plan(
 
 async fn sampled_table(catalog: &Catalog, t: TableId, head: Option<u64>) -> Result<bool> {
     let Some(v) = head else { return Ok(false) };
+    if catalog.table_row(t).await?.kind == fg_model::record::TableKind::Editable {
+        return Ok(false);
+    }
     let rows = catalog.versions_after(t, v.saturating_sub(1)).await?;
     let Some(cur) = rows.iter().find(|r| r.version == v) else { return Ok(false) };
     if let Some(job) = cur.job {

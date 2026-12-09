@@ -35,6 +35,11 @@ pub(crate) fn stash_written_ids(store: &Store, t: TableId, fid: FileId, keys: Ve
     g.insert((store.url().as_str().to_owned(), t, fid), keys);
 }
 
+pub(crate) fn invalidate_frag_cache(store: &Store, t: TableId) {
+    let key = (store.url().as_str().to_owned(), t);
+    FRAG_CACHE.get_or_init(Default::default).lock().unwrap().remove(&key);
+}
+
 impl Catalog {
     async fn refresh_frag_cache(&self, store: &Store, t: TableId, h: u64) -> Result<()> {
         let key = (store.url().as_str().to_owned(), t);
@@ -244,14 +249,87 @@ impl Catalog {
 
 fn merge_two_schemas(merged: Schema, s: Schema) -> Schema {
     let mut fs: Vec<Field> = merged.fields().iter().map(|f| (**f).clone()).collect();
+    for g in &mut fs {
+        if s.field_with_name(g.name()).is_err() {
+            *g = g.clone().with_nullable(true);
+        }
+    }
     for f in s.fields() {
         if let Some(g) = fs.iter_mut().find(|g| g.name() == f.name()) {
-            if let Ok(dt) = fg_store::schema::widen(f.name(), g.data_type(), f.data_type()) {
-                *g = g.clone().with_data_type(dt);
-            }
+            let dt = fg_store::schema::widen(f.name(), g.data_type(), f.data_type())
+                .unwrap_or_else(|_| g.data_type().clone());
+            *g = g.clone().with_data_type(dt).with_nullable(g.is_nullable() || f.is_nullable());
         } else {
-            fs.push((**f).clone());
+            fs.push((**f).clone().with_nullable(true));
         }
     }
     Schema::new(fs)
+}
+
+pub(crate) fn leases_list(
+    ns: &[fg_model::fleet::Node],
+    leases: &[crate::tables::NodeLease],
+) -> Result<(std::sync::Arc<Field>, arrow_array::ArrayRef)> {
+    use arrow_array::{ArrayRef, Int64Array, ListArray, StringArray, StructArray};
+    use arrow_schema::DataType;
+    use lance::deps::datafusion::arrow::buffer::OffsetBuffer;
+    use std::sync::Arc;
+    let sf = Arc::new(Schema::new(vec![
+        Field::new("set", DataType::Utf8, true),
+        Field::new("lo", DataType::Int64, true),
+        Field::new("hi", DataType::Int64, true),
+    ]));
+    let s_item = Arc::new(Field::new("item", DataType::Struct(sf.fields().clone()), true));
+    let lf = arrow_schema::Fields::from(vec![
+        Field::new("generation", DataType::Int64, true),
+        Field::new("job", DataType::Utf8, true),
+        Field::new("org", DataType::Utf8, true),
+        Field::new("project", DataType::Utf8, true),
+        Field::new("sets", DataType::List(s_item.clone()), false),
+    ]);
+    let item = Arc::new(Field::new("item", DataType::Struct(lf.clone()), true));
+    let (mut offs, mut soffs) = (vec![0i32], vec![0i32]);
+    let (mut gens, mut nj, mut orgs, mut projs) = (vec![], vec![], vec![], vec![]);
+    let (mut s_set, mut s_lo, mut s_hi) = (vec![], vec![], vec![]);
+    for n in ns {
+        for l in leases.iter().filter(|l| l.node == n.id || l.node.starts_with(&format!("{}:", n.id))) {
+            gens.push(Some(l.generation as i64));
+            nj.push(l.job.to_string());
+            orgs.push(l.org.clone());
+            projs.push(l.project.clone());
+            for s in &l.sets {
+                s_set.push(s.set.clone());
+                s_lo.push(Some(s.lo as i64));
+                s_hi.push(Some(s.hi as i64));
+            }
+            soffs.push(s_set.len() as i32);
+        }
+        offs.push(gens.len() as i32);
+    }
+    let s_st = StructArray::try_new(
+        sf.fields().clone(),
+        vec![
+            Arc::new(StringArray::from(s_set)) as ArrayRef,
+            Arc::new(Int64Array::from(s_lo)),
+            Arc::new(Int64Array::from(s_hi)),
+        ],
+        None,
+    )?;
+    let sets_col: ArrayRef =
+        Arc::new(ListArray::try_new(s_item, OffsetBuffer::new(soffs.into()), Arc::new(s_st), None)?);
+    let st = StructArray::try_new(
+        lf,
+        vec![
+            Arc::new(Int64Array::from(gens)) as ArrayRef,
+            Arc::new(StringArray::from(nj)),
+            Arc::new(StringArray::from(orgs)),
+            Arc::new(StringArray::from(projs)),
+            sets_col,
+        ],
+        None,
+    )?;
+    Ok((
+        item.clone(),
+        Arc::new(ListArray::try_new(item, OffsetBuffer::new(offs.into()), Arc::new(st), None)?),
+    ))
 }

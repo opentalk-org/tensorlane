@@ -27,7 +27,10 @@ def __getattr__(name: str):
         raise AttributeError(f"module 'fieldgraph' has no attribute {name!r}")
     import importlib
 
-    val = getattr(importlib.import_module(mod), name)
+    m = importlib.import_module(mod)
+    if mod == "fieldgraph.project":
+        globals()["project"] = m.project
+    val = getattr(m, name)
     globals()[name] = val
     return val
 

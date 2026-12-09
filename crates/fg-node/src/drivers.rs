@@ -52,11 +52,23 @@ pub(crate) async fn view(n: &Node, l: &Lease, ir: &LeaseIr, dir: &Path) -> Resul
         let table = l.heads.iter().find(|h| h.0 == *v).map_or(l.table, |h| h.1);
         let output = l.lance.iter().find(|x| x.0 == table).map(|x| (table, x.1));
         let sql = fg_store::sqltext::rewrite(sql, &fg_store::sqltext::Params::from_json(params)?)?;
-        let ctx = crate::zset::view_ctx()?;
+        let mut ctx = crate::zset::view_ctx(false)?;
         let stmt = ctx.state().sql_to_statement(&sql, &Default::default()).map_err(df_err)?;
+        let par = {
+            use df::sql::{
+                parser::Statement::Statement as DfS,
+                sqlparser::ast::{GroupByExpr, SetExpr, Statement::Query},
+            };
+            matches!(&stmt, DfS(b) if matches!(b.as_ref(), Query(q) if q.order_by.is_some() || matches!(q.body.as_ref(), SetExpr::Select(s) if matches!(&s.group_by, GroupByExpr::Expressions(e, _) if !e.is_empty()) || s.projection.iter().any(|p| matches!(p, df::sql::sqlparser::ast::SelectItem::UnnamedExpr(e) | df::sql::sqlparser::ast::SelectItem::ExprWithAlias { expr: e, .. } if crate::zset::has_agg_or_window(e))))))
+        };
+        if par {
+            ctx = crate::zset::view_ctx(true)?;
+        }
         let row = |n: &Name| matches!(ir.graph.nodes.get(n), Some(IrNode::Rows { over: None, .. }));
+        let w2s =
+            |n: &Name| matches!(ir.graph.nodes.get(n), Some(IrNode::Writer { .. })) && ir.run.iter().any(row);
         let stream = (l.options.follow
-            || ir.run.iter().any(|r| r != name && row(r) && ir.graph.deps(r).contains(name)))
+            || ir.run.iter().any(|r| r != name && (row(r) || w2s(r)) && ir.graph.deps(r).contains(name)))
         .then(Default::default);
         let mut all_refs = vec![];
         for r in ctx.state().resolve_table_references(&stmt).map_err(df_err)? {
@@ -92,7 +104,7 @@ pub(crate) async fn view(n: &Node, l: &Lease, ir: &LeaseIr, dir: &Path) -> Resul
             let files = st.files.iter().filter(|f| f.table_id == t && lv(f)).cloned().collect();
             let recipes = st.recipes.iter().filter(|rc| rc.table_id == t).cloned().collect();
             let dec = st.declared.iter().filter(|d| d.0 == t).map(|d| (d.1.clone(), d.2.clone())).collect();
-            let p = provider(&n.store, t, lance, files, recipes, &dec).await?;
+            let p = provider(&n.store, t, lance, files, recipes, &dec, par).await?;
             let p = if tn.starts_with("fg.") { crate::storage::system_full(&tn, p)? } else { p };
             ctx.register_table(r, p).map_err(df_err)?;
         }
@@ -151,11 +163,13 @@ impl SimpleViewDriver {
                     let b = self.stream.as_mut().map_or(Ok(b.clone()), |s| dedup_emitted(&b, s))?;
                     let true = (b.num_rows() > 0 || is_final) else { continue };
                     emitted = true;
-                    if let Some(p) = (b.num_rows() > 0).then(|| b.column_by_name("_pos")).flatten() {
+                    if self.stream.is_some()
+                        && !is_final
+                        && let Some(p) = (b.num_rows() > 0).then(|| b.column_by_name("_pos")).flatten()
+                    {
                         max_pos = max_pos.max(Pos::from_arrow(p.as_list::<i32>())?.into_iter().max());
                     }
-                    let file = sink.rows(&b).await?;
-                    sink.downstream(Msg::Rows { batch: crate::sink::addressed((file, 0), &b)?, file }).await;
+                    crate::ranks::emit_view_batch(sink, &b).await?;
                 }
                 sc
             }
@@ -241,21 +255,7 @@ fn dedup_emitted(b: &RecordBatch, seen: &mut (BTreeSet<String>, VecDeque<String>
     let keep: Vec<_> = (0..b.num_rows()).map(|i| ok(ids.as_string::<i32>().value(i))).collect();
     Ok(if keep.iter().all(|&k| k) { b.clone() } else { filter_record_batch(b, &BooleanArray::from(keep))? })
 }
-pub(crate) fn merged_schema(
-    emp: &Option<Arc<Schema>>,
-    sp: &[Spilled],
-    mem: &[RecordBatch],
-) -> Result<Arc<Schema>> {
-    let false = (sp.is_empty() && mem.is_empty()) else { return Ok(emp.clone().unwrap_or_else(sys_schema)) };
-    let s = |x: &Arc<Schema>| (**x).clone();
-    let ss = emp.iter().map(s).chain(sp.iter().map(|x| s(&x.1))).chain(mem.iter().map(|b| s(&b.schema())));
-    let m = Schema::try_merge(ss)?;
-    let f = |f: &Arc<Field>| {
-        let n = f.is_nullable() || sp.iter().any(|x| x.1.field_with_name(f.name()).is_err());
-        Arc::new((**f).clone().with_nullable(n || mem.iter().any(|b| b.column_by_name(f.name()).is_none())))
-    };
-    Ok(Arc::new(Schema::new(m.fields().iter().map(f).collect::<Vec<_>>())))
-}
+pub(crate) use crate::writer::merged_schema;
 pub(crate) fn align(b: RecordBatch, schema: &Arc<Schema>) -> Result<RecordBatch> {
     let col = |f: &Arc<Field>| match b.column_by_name(f.name()) {
         Some(c) => fg_store::schema::cast(f.name(), c, f.data_type()),

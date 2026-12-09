@@ -159,7 +159,10 @@ async def _call(inbox: Inbox, call: dict, args) -> tuple | None:
             )
         finished.watch(n > 1 and not (o.yields or streams))
         inbox.kept = {} if n > 1 else None
-        yields, gives = Yields(inbox, resume, call["call_key"], o.has_ret, n == 1), Gives(inbox, n)
+        yields, gives = (
+            Yields(inbox, resume, call["call_key"], o.has_ret, n == 1 and not streams),
+            Gives(inbox, n),
+        )
         inbox.waiting = yields.flush
         if o.yields and not streams and n > 1:
             yields.watch()

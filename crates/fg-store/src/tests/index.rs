@@ -175,7 +175,7 @@ async fn multi_block_lsm_range_get_probes_only_matching_blocks() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
 
-    let entries: Vec<(Key, IndexValue)> = (0u32..200)
+    let entries: Vec<(Key, IndexValue)> = (0u32..800)
         .map(|i| {
             (Key::derive(Domain::Cell, &[&i.to_le_bytes()]), IndexValue::Inline(i.to_le_bytes().to_vec()))
         })
@@ -183,14 +183,14 @@ async fn multi_block_lsm_range_get_probes_only_matching_blocks() {
     let run = LsmRun::build(1, entries);
     let encoded = encode_lsm_run(&run).unwrap();
     let footer = decode_lsm_footer(&encoded).unwrap();
-    assert_eq!(footer.block_fences.len(), 4); // ceil(200 / 64) = 4 independent Zstd blocks
+    assert_eq!(footer.block_fences.len(), 4); // ceil(800 / 256) = 4 independent blocks
     assert_eq!(decode_lsm_run(&encoded).unwrap(), run);
 
     let fence = write_lsm_run(&store, "index/multi/l1.lsm", &run).await.unwrap();
     let fences = BTreeMap::from([(fence.run_ref.clone(), fence)]);
     let k_first = run.entries[0].0;
-    let k_mid = run.entries[100].0;
-    let k_last = run.entries[199].0;
+    let k_mid = run.entries[400].0;
+    let k_last = run.entries[799].0;
     let k_miss = Key::derive(Domain::Cell, &[b"not-present"]);
     let hits =
         probe_lsm_batch(&store, &["index/multi/l1.lsm".into()], &fences, &[k_first, k_mid, k_last, k_miss])
@@ -198,8 +198,8 @@ async fn multi_block_lsm_range_get_probes_only_matching_blocks() {
             .unwrap();
     assert_eq!(hits.len(), 3);
     assert_eq!(hits.get(&k_first), Some(&run.entries[0].1));
-    assert_eq!(hits.get(&k_mid), Some(&run.entries[100].1));
-    assert_eq!(hits.get(&k_last), Some(&run.entries[199].1));
+    assert_eq!(hits.get(&k_mid), Some(&run.entries[400].1));
+    assert_eq!(hits.get(&k_last), Some(&run.entries[799].1));
 }
 
 #[tokio::test]

@@ -352,7 +352,7 @@ impl Driver for Cell {
         Box::pin(async move {
             let first = sink.publisher.seq() == 0;
             self.drain(sink, first).await?;
-            if first && !sink.publisher.is_idle() {
+            if first && sink.publisher.has_pending() {
                 sink.publish(Round::Now).await?;
             }
             Ok(())

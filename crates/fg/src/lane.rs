@@ -1,6 +1,5 @@
 //! `.lane` CLI subcommands and interactive debugging / table-mutation primitives:
 //! `check`, `plan`, `run`, `preview`, `trace`, `tag`, `append`, `upsert`, and `delete`.
-
 use crate::lane_run::*;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use fg_embed::lane::{self, LaneRunOpts, PlanEntry, PlanStatus};
@@ -8,7 +7,6 @@ use fg_model::{Error, Result, ids::JobId};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-
 pub(crate) fn inv(m: impl Into<String>) -> Error {
     Error::Invalid(m.into())
 }
@@ -94,7 +92,11 @@ pub(crate) fn commands(root: Command, located: impl Fn(Command) -> Command) -> C
                 [
                     req("file"),
                     req("out").long("out"),
-                    f("allow_local", "allow-local", "Allow exporting with fg.local.toml overrides"),
+                    f(
+                        "allow_local",
+                        "allow-local",
+                        "Allow exporting while fg.local.toml overrides are active",
+                    ),
                 ],
             ),
         ])

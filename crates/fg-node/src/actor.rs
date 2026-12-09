@@ -289,7 +289,7 @@ impl Actor {
         raw: Vec<(ActorCall, oneshot::Sender<Msg>)>,
         queue: &mut VecDeque<Taken>,
     ) -> Result<()> {
-        if raw.len() <= 1 {
+        if raw.len() < 8 {
             raw.into_iter().for_each(|a| queue.push_back(self.take(a)));
             return Ok(());
         }
@@ -360,7 +360,7 @@ fn format_log(
     let shown = |a: Option<ArrayRef>| -> Result<Vec<Option<String>>> {
         let Some(a) = a.filter(|a| !a.is_empty()) else { return Ok(vec![None; n]) };
         let f = ArrayFormatter::try_new(&a, &FormatOptions::default())?;
-        Ok((0..n).map(|i| Some(f.value(i).to_string())).collect())
+        Ok((0..n).map(|i| (i < a.len()).then(|| f.value(i).to_string())).collect())
     };
     let pos: Vec<Pos> = seqs.iter().map(|&q| Pos(vec![block, q as i64])).collect();
     let stamps = seqs.iter().map(|&q| row_stamp(block, q).0);

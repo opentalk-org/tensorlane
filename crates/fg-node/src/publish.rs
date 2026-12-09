@@ -1,5 +1,4 @@
 //! Publisher (core-model §3): writes fragments/cell runs to object store and publishes parts on `(generation, table)`.
-
 use crate::storage::{self, FileKind, FileRef, Ref};
 use crate::upload::{Held, Outbox};
 use arrow_array::RecordBatch;
@@ -15,13 +14,11 @@ use lance::deps::datafusion::arrow::compute::concat_batches;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::mpsc;
-
 pub(crate) enum Entry {
     File(fg_model::wire::DataFile),
     Cell(CellFile),
     Record(fg_model::wire::DataFile),
 }
-
 type Owed = Arc<std::sync::Mutex<Option<(Store, String, Vec<u8>)>>>;
 
 pub struct Publisher {
@@ -223,7 +220,11 @@ impl Publisher {
         if let (Some(ks), Some(positions)) = (keys.as_ref(), positions) {
             self.ids.0.extend(ks.iter().copied().zip(positions).zip(0..).map(|((k, p), r)| (k, p, id, r)));
             let cols: Vec<_> = ["_id", "_parent"].iter().flat_map(|c| rows.schema().index_of(c)).collect();
-            self.ids.1.push((id, rows.project(&cols)?));
+            let p = rows.project(&cols)?;
+            let cp = |c: &arrow_array::ArrayRef| -> arrow_array::ArrayRef {
+                Arc::new(arrow_array::StringArray::from_iter(arrow_array::cast::AsArray::as_string::<i32>(c)))
+            };
+            self.ids.1.push((id, RecordBatch::try_new(p.schema(), p.columns().iter().map(cp).collect())?));
         }
         let (store, t, index) = (self.store.clone().expect("appended"), self.table, self.index.clone());
         let write =

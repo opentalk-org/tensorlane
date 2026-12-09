@@ -363,6 +363,30 @@ pub(crate) fn prewarm(p: &Arc<crate::procs::Procs>, lang: &str, l: &crate::env::
     });
 }
 
+pub(crate) fn by_workers(lease: &crate::engine::Lease, streams: &[crate::chain::Stream], n: u32) -> u32 {
+    if n > 1 {
+        return n;
+    }
+    let rows: u64 = lease
+        .state
+        .files
+        .iter()
+        .filter(|f| f.id == f.fragment && f.retired.is_none() && streams.iter().any(|s| s.id == f.table_id))
+        .map(|f| f.rows)
+        .sum();
+    if rows >= 65_536 { std::thread::available_parallelism().map_or(4, |p| p.get()).min(4) as u32 } else { 1 }
+}
+
+pub(crate) async fn emit_view_batch(sink: &mut Sink, b: &RecordBatch) -> Result<()> {
+    for off in (0..b.num_rows().max(1)).step_by(131_072) {
+        let c =
+            if b.num_rows() <= 131_072 { b.clone() } else { b.slice(off, (b.num_rows() - off).min(131_072)) };
+        let file = sink.rows(&c).await?;
+        sink.downstream(Msg::Rows { batch: crate::sink::addressed((file, 0), &c)?, file }).await;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "tests/ranks.rs"]
 mod tests;

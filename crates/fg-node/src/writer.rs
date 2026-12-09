@@ -353,3 +353,34 @@ impl Probe {
         Ok(upserts.into_iter().collect())
     }
 }
+
+pub(crate) fn merged_schema(
+    emp: &Option<Arc<arrow_schema::Schema>>,
+    sp: &[(std::path::PathBuf, Arc<arrow_schema::Schema>, Vec<PosRange>)],
+    mem: &[RecordBatch],
+) -> Result<Arc<arrow_schema::Schema>> {
+    use arrow_schema::{DataType, Field, Schema};
+    if sp.is_empty() && mem.is_empty() {
+        return Ok(emp.clone().unwrap_or_else(|| {
+            let f = |n, t| Field::new(n, t, false);
+            Arc::new(Schema::new(vec![f("_id", DataType::Utf8), f("_pos", fg_model::ids::pos_type())]))
+        }));
+    }
+    let mut fs: Vec<Field> = Vec::new();
+    for s in emp.iter().chain(sp.iter().map(|x| &x.1)).chain(mem.iter().map(|b| b.schema_ref())) {
+        for f in s.fields() {
+            if let Some(g) = fs.iter_mut().find(|g| g.name() == f.name()) {
+                let dt = fg_store::schema::widen(f.name(), g.data_type(), f.data_type())?;
+                *g = g.clone().with_data_type(dt).with_nullable(g.is_nullable() || f.is_nullable());
+            } else {
+                fs.push((**f).clone());
+            }
+        }
+    }
+    let miss = |n: &str| {
+        sp.iter().any(|x| x.1.field_with_name(n).is_err())
+            || mem.iter().any(|b| b.column_by_name(n).is_none())
+    };
+    fs.iter_mut().filter(|f| miss(f.name())).for_each(|f| *f = f.clone().with_nullable(true));
+    Ok(Arc::new(Schema::new(fs)))
+}

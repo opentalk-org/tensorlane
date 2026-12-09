@@ -277,6 +277,8 @@ async fn apply_overlays(
                     .map(|a| {
                         if *a.data_type() == DataType::Null {
                             arrow_array::new_null_array(&t, a.len())
+                        } else if a.data_type() != &t {
+                            fg_store::schema::cast(col, &a, &t).unwrap_or(a)
                         } else {
                             a
                         }

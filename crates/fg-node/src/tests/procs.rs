@@ -224,7 +224,11 @@ async fn idle_workers_never_hold_the_node_past_its_cap() {
     // Workers of different launches (implicit workers are named after their ops) never reuse
     // each other, and idle ones stay for a minute: without a cap they pile up.
     let procs = procs(Duration::from_secs(60)).capped(2);
-    let launch = |n: &str| crate::env::Launch { name: Some(n.into()), ..Default::default() };
+    let launch = |n: &str| crate::env::Launch {
+        name: Some(n.into()),
+        vars: vec![("FG_TEST_W".into(), n.into())],
+        ..Default::default()
+    };
     for n in ["a", "b", "c", "d"] {
         let w = procs.take_in("t", &launch(n)).await.unwrap();
         procs.give(w);
@@ -240,7 +244,11 @@ async fn idle_workers_never_hold_the_node_past_its_cap() {
 
 #[tokio::test]
 async fn idle_workers_exit_with_no_lease_and_one_process_keeps_one_cap() {
-    let launch = |n: &str| crate::env::Launch { name: Some(n.into()), ..Default::default() };
+    let launch = |n: &str| crate::env::Launch {
+        name: Some(n.into()),
+        vars: vec![("FG_TEST_W".into(), n.into())],
+        ..Default::default()
+    };
     let quick = Arc::new(procs(Duration::from_millis(100)));
     crate::budget::tend_every(&quick, usize::MAX);
     let pid = quick.take("t").await.map(|w| (w.pid(), quick.give(w)).0).unwrap();

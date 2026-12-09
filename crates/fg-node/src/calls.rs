@@ -131,16 +131,25 @@ pub(crate) async fn chains(
     }
     for (spec, call_key, split, writes, block) in cs {
         let (processes, open) = match split {
-            Split::By(_, n) => (n, bucket::P.div_ceil(n)),
+            Split::By(_, n) => {
+                let n = crate::ranks::by_workers(lease, &spec.streams, n);
+                (n, bucket::P.div_ceil(n))
+            }
             Split::Ranks(_) => (0, 1),
             Split::One => (1, 1),
         };
         let value = spec.value.is_some();
-        let mut hosts: Vec<Arc<dyn bucket::Host>> = vec![];
-        for _ in 0..processes {
-            let call = (packed, bucket::inputs(&spec), watched.clone());
-            hosts.push(Arc::new(calls_on(node, lease, &spec.op, call, open).await?));
-        }
+        let futs =
+            (0..processes).map(|_| {
+                let call = (packed, bucket::inputs(&spec), watched.clone());
+                let op = &spec.op;
+                async move {
+                    Ok::<_, Error>(
+                        Arc::new(calls_on(node, lease, op, call, open).await?) as Arc<dyn bucket::Host>
+                    )
+                }
+            });
+        let hosts: Vec<Arc<dyn bucket::Host>> = futures::future::try_join_all(futs).await?;
         let failed = crate::flight::failed_map(&node.store, lease, &spec.streams).await?;
         let starts = || lease.state.chains.iter().cloned().map(Into::into).collect();
         let driver: Box<dyn Driver> = match split {

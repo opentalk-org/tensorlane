@@ -274,7 +274,9 @@ async fn put_rewritten(
     let wf = crate::tables::write_indexed(store, t, f.id, next, &[]).await?;
     f.value_type = serde_json::to_string(wf.schema.as_ref()).ok();
     (f.tail_start, f.tail_end, f.size) = (wf.tail.start, wf.tail.end, wf.size);
-    catalog.put(&[f]).await
+    catalog.put(&[f]).await?;
+    crate::frag_cache::invalidate_frag_cache(store, t);
+    Ok(())
 }
 
 pub(crate) async fn rename_field(

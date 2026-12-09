@@ -152,36 +152,44 @@ impl Parent {
 
 /// Calls a group of parents together; hands off behind slow parents and retries failed tails individually.
 pub(crate) async fn group(parents: &Parents, mut group: Vec<Parent>, limit: &batcher::Limit) -> Result<()> {
-    let started = std::time::Instant::now();
-    if group.len() == 1 {
-        parent(parents, group.pop().expect("one parent")).await?;
-        limit.timed(1, started.elapsed());
-        return Ok(());
+    let mut failed_tasks = Vec::new();
+    while !group.is_empty() {
+        let started = std::time::Instant::now();
+        if group.len() == 1 {
+            parent(parents, group.pop().expect("one parent")).await?;
+            limit.timed(1, started.elapsed());
+            break;
+        }
+        let run = Running::new(group.len());
+        let mut fresh: Vec<_> = group.iter().map(|p| (p.row.clone(), p.head.clone(), p.tx.clone())).collect();
+        let rest = async {
+            let handed: Vec<_> =
+                fresh.drain(run.handed().await).map(|(r, h, tx)| Parent::new(r, h, tx)).collect();
+            futures::future::try_join_all(handed.into_iter().map(|p| parent(parents, p))).await.map(drop)
+        };
+        let called = async {
+            let got = call(parents, &mut group, Some(&run)).await;
+            (run.end(), got).1
+        };
+        let (got, rest) = tokio::join!(called, rest);
+        rest?;
+        let Some((at, fault)) = got? else {
+            limit.timed(group.len(), started.elapsed());
+            break;
+        };
+        match &fault {
+            Fault::Oom(..) => limit.oom(),
+            f if f.timed_out() => limit.restart(),
+            _ => {}
+        }
+        let mut tail: Vec<Parent> = group.into_iter().skip(at).collect();
+        let mut bad = tail.remove(0);
+        bad.again();
+        failed_tasks.push(parent(parents, bad));
+        tail.iter_mut().for_each(Parent::again);
+        group = tail;
     }
-    let run = Running::new(group.len());
-    let mut fresh: Vec<_> = group.iter().map(|p| (p.row.clone(), p.head.clone(), p.tx.clone())).collect();
-    let rest = async {
-        let handed: Vec<_> =
-            fresh.drain(run.handed().await).map(|(r, h, tx)| Parent::new(r, h, tx)).collect();
-        futures::future::try_join_all(handed.into_iter().map(|p| parent(parents, p))).await.map(drop)
-    };
-    let called = async {
-        let got = call(parents, &mut group, Some(&run)).await;
-        (run.end(), got).1
-    };
-    let (got, rest) = tokio::join!(called, rest);
-    rest?;
-    let Some((at, fault)) = got? else {
-        limit.timed(group.len(), started.elapsed());
-        return Ok(());
-    };
-    match &fault {
-        Fault::Oom(..) => limit.oom(),
-        f if f.timed_out() => limit.restart(),
-        _ => {}
-    }
-    let alone = group.into_iter().skip(at).map(|mut p| (p.again(), parent(parents, p)).1);
-    futures::future::try_join_all(alone).await.map(drop)
+    futures::future::try_join_all(failed_tasks).await.map(drop)
 }
 
 async fn parent(parents: &Parents, p: Parent) -> Result<()> {

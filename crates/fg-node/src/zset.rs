@@ -1,6 +1,5 @@
 //! Minimal weighted-batch helpers (`positions`, `weighted`, `consolidate`, `Source`) for `merge` & `sink`.
 //! (Superseded incremental Z-set view maintenance is replaced by Value-Edge Tier 1–4 SQL in `sql.rs`.)
-
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int8Type;
 use arrow_array::{ArrayRef, Int8Array, RecordBatch, UInt32Array};
@@ -13,19 +12,15 @@ use lance::deps::datafusion::arrow::compute::take_record_batch;
 use lance::deps::datafusion::arrow::row::{OwnedRow, RowConverter, SortField};
 use std::collections::HashMap;
 use std::sync::Arc;
-
 pub(crate) const WEIGHT: &str = "__fg_weight";
 pub(crate) const POS: &str = "_pos";
-
 #[allow(dead_code)]
 pub(crate) trait Source: Send + Sync {
     fn scan(&self) -> BoxFuture<'_, Result<BoxStream<'static, Result<RecordBatch>>>>;
 }
-
 pub(crate) fn df(e: impl std::fmt::Display) -> Error {
     Error::Invalid(format!("view: {e}"))
 }
-
 pub(crate) fn weights(chunk: &RecordBatch) -> Result<Vec<i8>> {
     match chunk.column_by_name(WEIGHT) {
         Some(w) => {
@@ -34,7 +29,6 @@ pub(crate) fn weights(chunk: &RecordBatch) -> Result<Vec<i8>> {
         None => Ok(vec![1; chunk.num_rows()]),
     }
 }
-
 pub(crate) fn weighted(batch: &RecordBatch, w: &[i8]) -> Result<RecordBatch> {
     let keep: Vec<usize> =
         (0..batch.num_columns()).filter(|&i| batch.schema().field(i).name() != WEIGHT).collect();
@@ -44,7 +38,6 @@ pub(crate) fn weighted(batch: &RecordBatch, w: &[i8]) -> Result<RecordBatch> {
     cols.push(Arc::new(Int8Array::from(w.to_vec())));
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?)
 }
-
 pub(crate) fn positions(chunk: &RecordBatch) -> Result<Vec<Pos>> {
     let pos = chunk.column_by_name(POS).ok_or_else(|| df("rows without _pos"))?;
     Pos::from_arrow(pos.as_list::<i32>())
@@ -179,14 +172,19 @@ use lance::deps::datafusion as dfn;
 
 pub fn warm_ctx() {
     fg_store::sql::warm_ctx();
-    let _ = view_base();
+    let _ = (view_base(false), view_base(true));
 }
-
-fn view_base() -> &'static dfn::execution::SessionState {
-    static BASE: std::sync::OnceLock<dfn::execution::SessionState> = std::sync::OnceLock::new();
-    BASE.get_or_init(|| {
+fn view_base(parallel: bool) -> &'static dfn::execution::SessionState {
+    static SEQ: std::sync::OnceLock<dfn::execution::SessionState> = std::sync::OnceLock::new();
+    static PAR: std::sync::OnceLock<dfn::execution::SessionState> = std::sync::OnceLock::new();
+    (if parallel { &PAR } else { &SEQ }).get_or_init(|| {
+        let p = if parallel {
+            std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8)
+        } else {
+            1
+        };
         let cfg = dfn::prelude::SessionConfig::new()
-            .with_target_partitions(1)
+            .with_target_partitions(p)
             .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false)
             .set_bool("datafusion.sql_parser.enable_ident_normalization", false);
         dfn::execution::SessionStateBuilder::new_from_existing(fg_store::sql::base_state())
@@ -195,7 +193,7 @@ fn view_base() -> &'static dfn::execution::SessionState {
     })
 }
 
-pub(crate) fn view_ctx() -> Result<dfn::prelude::SessionContext> {
+pub(crate) fn view_ctx(parallel: bool) -> Result<dfn::prelude::SessionContext> {
     use dfn::catalog::{
         CatalogProvider, CatalogProviderList, MemoryCatalogProvider as Mc, MemoryCatalogProviderList as Mcl,
         MemorySchemaProvider as Ms,
@@ -205,7 +203,7 @@ pub(crate) fn view_ctx() -> Result<dfn::prelude::SessionContext> {
     cat.register_schema("fg", Arc::new(Ms::new())).map_err(df)?;
     list.register_catalog("datafusion".into(), cat);
     Ok(dfn::prelude::SessionContext::new_with_state(
-        dfn::execution::SessionStateBuilder::new_from_existing(view_base().clone())
+        dfn::execution::SessionStateBuilder::new_from_existing(view_base(parallel).clone())
             .with_catalog_list(list)
             .build(),
     ))
@@ -216,6 +214,7 @@ pub(crate) struct LazyTable {
     pub(crate) schema: arrow_schema::SchemaRef,
     pub(crate) reader: Arc<crate::scan::FragmentReader>,
     pub(crate) frags: Vec<fg_model::ids::FileId>,
+    pub(crate) parallel: bool,
 }
 
 #[async_trait::async_trait]
@@ -241,10 +240,16 @@ impl dfn::catalog::TableProvider for LazyTable {
             }
             None => (self.schema.clone(), None),
         };
-        let st = crate::scan::lazy_stream(schema.clone(), self.reader.clone(), self.frags.clone(), cols);
+        let mk = |c: Vec<_>| crate::scan::lazy_stream(schema.clone(), self.reader.clone(), c, cols.clone());
+        let p = if self.parallel { self.frags.len().clamp(1, 4) } else { 1 };
+        let streams = if p == 1 {
+            vec![mk(self.frags.clone())]
+        } else {
+            self.frags.chunks(self.frags.len().div_ceil(p)).map(|c| mk(c.to_vec())).collect()
+        };
         Ok(Arc::new(dfn::physical_plan::streaming::StreamingTableExec::try_new(
             schema,
-            vec![st],
+            streams,
             None,
             vec![],
             false,

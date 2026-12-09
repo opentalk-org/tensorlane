@@ -217,9 +217,9 @@ pub async fn probe_lsm_slices(
     runs: &[(&Path, std::ops::Range<u64>)],
     keys: &[fg_model::ids::Key],
 ) -> Result<Vec<Option<fg_model::edge::IndexValue>>> {
-    let mut out: Vec<Option<fg_model::edge::IndexValue>> = vec![None; keys.len()];
+    let mut out: Vec<Option<(usize, fg_model::edge::IndexValue)>> = vec![None; keys.len()];
     if keys.is_empty() || runs.is_empty() {
-        return Ok(out);
+        return Ok(vec![None; keys.len()]);
     }
     let url = store.url().as_str();
     let prepped: Vec<(u64, u64)> = keys.iter().map(|&k| crate::index::bloom_prep(k)).collect();
@@ -230,7 +230,7 @@ pub async fn probe_lsm_slices(
         let cache = FT_CACHE.get_or_init(Default::default).lock().unwrap();
         let by_path = cache.get(url);
         for (ri, (path, slice)) in runs.iter().enumerate().rev() {
-            if remaining == 0 {
+            if remaining == 0 && pending.is_empty() {
                 break;
             }
             if slice.end.saturating_sub(slice.start) < 16 {
@@ -265,7 +265,7 @@ pub async fn probe_lsm_slices(
                 if let Ok(found) = ft_decode_cached(ft, w, &need) {
                     for (ki, k) in hit_keys {
                         if let Some(v) = found.get(&k) {
-                            out[ki] = Some(v.clone());
+                            out[ki] = Some((ri, v.clone()));
                             remaining -= 1;
                         }
                     }
@@ -275,39 +275,39 @@ pub async fn probe_lsm_slices(
             }
         }
     }
-    if !pending.is_empty() && remaining > 0 {
+    if !pending.is_empty() {
         let futs = pending.into_iter().map(|(ri, only)| async move {
             let (path, slice) = &runs[ri];
             match only {
                 Some(hks) => {
                     let ks: Vec<_> = hks.iter().map(|&(_, k)| k).collect();
                     let found = probe_lsm_slice(store, path, slice.clone(), &ks).await.ok()?;
-                    Some((Some(hks), found))
+                    Some((ri, Some(hks), found))
                 }
-                None => Some((None, probe_lsm_slice(store, path, slice.clone(), keys).await.ok()?)),
+                None => Some((ri, None, probe_lsm_slice(store, path, slice.clone(), keys).await.ok()?)),
             }
         });
-        for (only, hits) in
-            futures::stream::iter(futs).buffer_unordered(32).collect::<Vec<_>>().await.into_iter().flatten()
+        for (ri, only, hits) in
+            futures::stream::iter(futs).buffered(32).collect::<Vec<_>>().await.into_iter().flatten()
         {
             if let Some(hks) = only {
                 for (ki, k) in hks {
-                    if out[ki].is_none()
+                    if out[ki].as_ref().is_none_or(|(p, _)| ri > *p)
                         && let Some(v) = hits.get(&k)
                     {
-                        out[ki] = Some(v.clone());
+                        out[ki] = Some((ri, v.clone()));
                     }
                 }
             } else {
                 for (ki, k) in keys.iter().enumerate() {
-                    if out[ki].is_none()
+                    if out[ki].as_ref().is_none_or(|(p, _)| ri > *p)
                         && let Some(v) = hits.get(k)
                     {
-                        out[ki] = Some(v.clone());
+                        out[ki] = Some((ri, v.clone()));
                     }
                 }
             }
         }
     }
-    Ok(out)
+    Ok(out.into_iter().map(|o| o.map(|(_, v)| v)).collect())
 }
