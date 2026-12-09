@@ -103,7 +103,8 @@ pub type Hits = BTreeMap<TableId, Vec<(JobId, Vec<(Key, At)>)>>;
 
 pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Loc>]) -> Result<(Hits, u64)> {
     let owned: BTreeSet<FileId> = own.iter().flatten().map(|l| l.file).collect();
-    let mut by_table: BTreeMap<TableId, (u64, Vec<&[(Key, At)]>)> = BTreeMap::new();
+    type TableSlices<'a> = BTreeMap<TableId, (u64, Vec<&'a [(Key, At)]>)>;
+    let mut by_table: TableSlices<'_> = BTreeMap::new();
     for ((_, t), ps) in taken {
         for p in ps.iter().filter(|p| !p.ids.is_empty()) {
             let e = by_table.entry(*t).or_insert((u64::MAX, vec![]));

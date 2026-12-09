@@ -6,7 +6,7 @@
 use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, StringArray, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use fg_model::edge::{IndexValue, edge_path, group_path};
-use fg_model::formats::{CellRun, Payload, Row};
+use fg_model::formats::{CellRun, Payload};
 use fg_model::ids::{Domain, FileId, JobId, Key, Pos, TableId};
 use fg_model::part::MapKind;
 use fg_model::record::{File, Recipe};
@@ -313,9 +313,7 @@ fn pos_span(rows: &RecordBatch) -> Option<(Pos, Pos)> {
 }
 
 fn encode_rows(id: FileId, ks: &[Key]) -> Result<Vec<u8>> {
-    encode_tail(
-        &ks.iter().enumerate().map(|(r, &k)| (k, Row { file: id, row: r as u32 })).collect::<Vec<_>>(),
-    )
+    fg_store::lance_write::encode_row_lsm_run(id.0, ks)
 }
 pub(crate) async fn write_fragment(s: &Store, t: TableId, id: FileId, rows: &RecordBatch) -> Result<FileRef> {
     write_indexed_keys(s, t, id, rows, &[], None).await

@@ -17,7 +17,7 @@ from fieldgraph import codec
 from fieldgraph.calls import load_op
 from fieldgraph.link import Inbox, seed_all
 
-BATCH = 4096
+BATCH = 16384
 
 
 class _Pipe:
@@ -77,6 +77,8 @@ def run_loop(inbox: Inbox, body: pa.RecordBatch) -> None:
     active = [False] * n
     gens: list = [None] * n
 
+    single_sink: list[collections.deque | None] = [None] * n
+
     def step(i: int) -> bool:
         if done[i] or active[i]:
             return False
@@ -93,8 +95,12 @@ def run_loop(inbox: Inbox, body: pa.RecordBatch) -> None:
         active[i] = False
         out = outs[i]
         out.append(row)
-        for q, cols in sinks[i]:
-            q.append(_project(row, cols) if cols else row)
+        sq = single_sink[i]
+        if sq is not None:
+            sq.append(row)
+        else:
+            for q, cols in sinks[i]:
+                q.append(_project(row, cols) if cols else row)
         if len(out) >= BATCH:
             _flush(inbox, i, out)
         return True
@@ -115,6 +121,10 @@ def run_loop(inbox: Inbox, body: pa.RecordBatch) -> None:
             kwargs[s["param"]] = pipe
         seed_all(m["seed"])
         gens[i] = o.fn(**kwargs)
+
+    for i in range(n):
+        if len(sinks[i]) == 1 and not sinks[i][0][1]:
+            single_sink[i] = sinks[i][0][0]
 
     progress = True
     while progress:

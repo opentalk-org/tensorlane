@@ -249,3 +249,73 @@ pub async fn put_commit(store: &Store, record: &CommitRecord) -> Result<()> {
         .await;
     r.map_err(|e| if let Error::Transient(m) = e { Error::Failed(m) } else { e })
 }
+
+/// Zero-alloc FGLM L0 tail encoder for `(Key -> Row { file_id, row })` fragment indexes.
+pub fn encode_row_lsm_run(file_id: u64, keys: &[fg_model::ids::Key]) -> Result<Vec<u8>> {
+    use crate::index::{LSM_MAGIC, bloom_prep};
+    use crate::store::zstd_pack;
+    use rayon::prelude::*;
+    if keys.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut entries: Vec<(fg_model::ids::Key, u32)> =
+        keys.iter().enumerate().map(|(r, &k)| (k, r as u32)).collect();
+    if entries.len() >= 4096 {
+        entries.par_sort_unstable_by_key(|a| a.0);
+    } else {
+        entries.sort_unstable_by_key(|a| a.0);
+    }
+    entries.dedup_by(|a, b| a.0 == b.0);
+    let (min_key, max_key, n) = (entries[0].0, entries[entries.len() - 1].0, entries.len());
+    let bloom_bytes = (n * 4).next_power_of_two().clamp(8, 2 * 1024 * 1024);
+    let (mut bloom, nmask) = (vec![0u8; bloom_bytes], (bloom_bytes >> 3) - 1);
+    for &(k, _) in &entries {
+        let (h1, m) = bloom_prep(k);
+        let off = ((h1 as usize) & nmask) << 3;
+        let w = u64::from_le_bytes(bloom[off..off + 8].try_into().unwrap()) | m;
+        bloom[off..off + 8].copy_from_slice(&w.to_le_bytes());
+    }
+    let fid = file_id.to_le_bytes();
+    let enc_chunk = |chunk: &[(fg_model::ids::Key, u32)]| -> Result<(fg_model::ids::Key, Vec<u8>)> {
+        let mut plain = Vec::with_capacity(4 + chunk.len() * 33);
+        plain.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+        for &(k, row) in chunk {
+            plain.extend_from_slice(&k.0);
+            plain.push(0);
+            plain.extend_from_slice(&12u32.to_le_bytes());
+            plain.extend_from_slice(&fid);
+            plain.extend_from_slice(&row.to_le_bytes());
+        }
+        Ok((chunk[0].0, zstd_pack(&plain)?))
+    };
+    let blocks: Vec<_> = if n >= 4096 {
+        entries.par_chunks(256).map(enc_chunk).collect::<Result<_>>()?
+    } else {
+        entries.chunks(256).map(enc_chunk).collect::<Result<_>>()?
+    };
+    let mut out = Vec::with_capacity(64 + blocks.iter().map(|(_, b)| b.len()).sum::<usize>());
+    out.extend_from_slice(LSM_MAGIC);
+    let mut fences = Vec::with_capacity(blocks.len());
+    for (k0, blk) in blocks {
+        let (off, len) = (out.len() as u32, blk.len() as u32);
+        out.extend_from_slice(&blk);
+        fences.push((k0, off, len));
+    }
+    let mut f = Vec::with_capacity(48 + bloom.len() + fences.len() * 24);
+    f.push(0);
+    f.extend_from_slice(&min_key.0);
+    f.extend_from_slice(&max_key.0);
+    f.extend_from_slice(&(n as u64).to_le_bytes());
+    f.extend_from_slice(&(bloom.len() as u32).to_le_bytes());
+    f.extend_from_slice(&bloom);
+    f.extend_from_slice(&(fences.len() as u32).to_le_bytes());
+    for (fk, off, len) in fences {
+        f.extend_from_slice(&fk.0);
+        f.extend_from_slice(&off.to_le_bytes());
+        f.extend_from_slice(&len.to_le_bytes());
+    }
+    out.extend_from_slice(&f);
+    out.extend_from_slice(&(f.len() as u32).to_le_bytes());
+    out.extend_from_slice(LSM_MAGIC);
+    Ok(out)
+}

@@ -5,13 +5,12 @@ use crate::catalog::Catalog;
 use arrow_array::{Array, ListArray, RecordBatch, StringArray, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use fg_model::edge::{IndexValue, edge_path, group_path};
-use fg_model::formats::{CellRun, Payload, Row};
+use fg_model::formats::{CellRun, Payload};
 use fg_model::ids::{Domain, FileId, JobId, Key, Pos, TableId};
 use fg_model::part::MapKind;
 use fg_model::record::{File, TableKind};
 use fg_model::wire::TailRun;
 use fg_model::{Error, Result};
-use fg_store::index::{LsmRun, encode_lsm_run};
 use fg_store::lance_write::{encode_lance, write_lance};
 use fg_store::objstore::Store;
 use fg_store::store;
@@ -133,21 +132,6 @@ pub(crate) fn id_keys(col: &dyn Array) -> Result<Vec<Key>> {
     Ok((0..strs.len()).map(|i| fg_store::index::id_key(strs.value(i))).collect())
 }
 
-pub(crate) fn encode_tail<P: Payload>(entries: &[(Key, P)]) -> Result<Vec<u8>> {
-    if entries.is_empty() {
-        return Ok(vec![]);
-    }
-    let es = entries
-        .iter()
-        .map(|(k, p)| {
-            let mut b = Vec::with_capacity(P::WIDTH);
-            p.put(&mut b);
-            (*k, IndexValue::Inline(b))
-        })
-        .collect();
-    encode_lsm_run(&LsmRun::build(0, es))
-}
-
 pub(crate) async fn keymap_lookup<P: Payload>(
     store: &Store,
     runs: &[Run],
@@ -200,10 +184,9 @@ pub(crate) async fn write_indexed(
     let mut buf = match rows.column_by_name("_id") {
         Some(c) => {
             let ks = id_keys(c)?;
-            let es: Vec<_> =
-                ks.iter().enumerate().map(|(r, &k)| (k, Row { file: id, row: r as u32 })).collect();
+            let enc = fg_store::lance_write::encode_row_lsm_run(id.0, &ks)?;
             crate::frag_cache::stash_written_ids(store, table, id, ks);
-            encode_tail(&es)?
+            enc
         }
         None => vec![],
     };
@@ -211,12 +194,7 @@ pub(crate) async fn write_indexed(
     let mut rel_extra = Vec::new();
     for col in index {
         let Some(arr) = rows.column_by_name(col) else { continue };
-        let es: Vec<_> = id_keys(arr)?
-            .into_iter()
-            .enumerate()
-            .map(|(r, k)| (k, Row { file: id, row: r as u32 }))
-            .collect();
-        let enc = encode_tail(&es)?;
+        let enc = fg_store::lance_write::encode_row_lsm_run(id.0, &id_keys(arr)?)?;
         let off = buf.len() as u64;
         buf.extend_from_slice(&enc);
         rel_extra.push((col.clone(), off..buf.len() as u64));
