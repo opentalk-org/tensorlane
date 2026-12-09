@@ -124,21 +124,27 @@ async fn live_requests_match_requests_md() {
         let p = Embed::open(config).await.unwrap();
         let rpc = async |r, b| p.rpc(r, b).await.unwrap().0;
         let (before, after) = if live {
-            rpc(Rpc::Define { table: "t".into(), options: Default::default() }, rows(0..100)).await;
+            rpc(Rpc::Define { table: "t".into(), options: Default::default() }, rows(0..99)).await;
             let views = if row == "follow.views5" { 5 } else { 0 };
             rpc(follow(views), vec![]).await;
-            // Warm: every row of `t.y` and of each view is committed.
+            // Warm: every row of `t.y` and of each view is committed, plus one warm-up append so
+            // the node's commit-log cache is caught up before the measured append.
             let mut counts = vec!["SELECT CAST(count(y) AS BIGINT) FROM t".to_string()];
             counts.extend((0..views).map(|i| format!("SELECT CAST(count(w) AS BIGINT) FROM v{i}")));
-            eventually(deadline, async || {
-                for q in &counts {
-                    if n(&p, q).await != 100 {
-                        return false;
+            let wait_n = async |want: i64| {
+                eventually(deadline, async || {
+                    for q in &counts {
+                        if n(&p, q).await != want {
+                            return false;
+                        }
                     }
-                }
-                true
-            })
-            .await;
+                    true
+                })
+                .await;
+            };
+            wait_n(99).await;
+            rpc(Rpc::Append { table: "t".into() }, rows(99..100)).await;
+            wait_n(100).await;
             // The views' heads, read from the catalog: no store request and no write.
             let cat = Catalog::open(db.to_str().unwrap()).await.unwrap();
             let heads = async || {

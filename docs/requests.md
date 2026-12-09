@@ -144,7 +144,7 @@ The fixtures are:
 | --- | --- | --- | --- | --- | --- | --- |
 | `follow.append.local` | P2 · 2 | append PUTs 1 → node reads `f2` 1 → f → PUT 1 → round 1 | G3 P4 tx2 M5 | 3 / 4 + interval | — | VE follow append (G3 P4 tx2 M5) |
 | `follow.append.cluster` | P2 · 5.5 | ½ → 1 → notice ½ → 1 → PUT 1 → publish ½ → round 1 → notice ½ | G1 P6 tx2 M4 | 5 / 6 + interval | — | as above |
-| `follow.views5.local` | G1 P5 · 2 | as `follow.append`; Z-set deltas pass 5 views in memory; one round commits all 5 | G14 P10 tx3 M16 | 3 / 4 + interval | — | VE follow 5 views (G14 P10 tx3 M16) |
+| `follow.views5.local` | G1 P5 · 2 | as `follow.append`; Z-set deltas pass 5 views in memory; one round commits all 5 | G8 P10 tx3 M16 | 3 / 4 + interval | — | VE follow 5 views (G8 P10 tx3 M16) |
 | `follow.views5.cluster` | G1 P5 · 5.5 | as `follow.append` | G1 P16 tx2 M14 | 5 / 6 + interval | — | as above |
 | `blob.cached.local` | 0 · 0 | worker → node disk cache | — | 0 / 0 (< 1 ms) | — | none |
 | `blob.cached.cluster` | 0 · 0 | as local | — | 0 / 0 (< 1 ms) | — | none |

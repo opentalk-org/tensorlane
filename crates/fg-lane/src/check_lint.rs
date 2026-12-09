@@ -168,7 +168,17 @@ fn is_imported_module(entry: &Path) -> bool {
     };
     let mut dirs = vec![dir.to_path_buf()];
     if let Ok(rd) = std::fs::read_dir(dir) {
-        dirs.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+        dirs.extend(
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                            !n.starts_with('.') && !matches!(n, "target" | "node_modules" | "__pycache__")
+                        })
+                })
+                .take(64),
+        );
     }
     dirs.into_iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().any(|e| {
         let p = e.path();
