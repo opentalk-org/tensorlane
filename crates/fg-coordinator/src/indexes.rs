@@ -19,7 +19,6 @@ use fg_model::rpc::JobMeta;
 use fg_model::wire::Reply;
 use fg_model::{Error, Result};
 use fg_store::schema::field_of;
-use lance::deps::datafusion::prelude::SessionContext;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -236,11 +235,10 @@ pub(crate) async fn with_writers(
 }
 
 pub(crate) async fn writers(catalog: &Catalog, graph: &mut GraphSpec, meta: &mut JobMeta) -> Result<bool> {
-    let (mut ctx, mut reads, mut found) = (None::<SessionContext>, BTreeSet::new(), vec![]);
+    let (mut reads, mut found) = (BTreeSet::new(), vec![]);
     for n in graph.nodes.values() {
         if let Node::View { sql, params } = n {
-            let ctx = ctx.get_or_insert_with(SessionContext::new);
-            reads.extend(classify::view_reads(sql, &Params::from_json(params)?, ctx)?);
+            reads.extend(classify::view_reads(sql, &Params::from_json(params)?)?);
         }
         let over = if let Node::Rows { over: Some(t), .. } = n { Some(t.clone()) } else { None };
         reads.extend(n.streams().into_iter().map(String::from).chain(over));

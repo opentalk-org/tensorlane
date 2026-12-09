@@ -9,6 +9,7 @@ import hashlib
 import importlib
 import importlib.util
 import inspect
+import itertools
 import pathlib
 import pickle
 import sys
@@ -46,6 +47,7 @@ class LoadedOp:
     concurrency: int
     resume: str | None
     init: dict | None = None
+    has_ret: bool = True
 
     @functools.cached_property
     def returns(self):
@@ -139,8 +141,21 @@ def load_op(entry: str) -> LoadedOp:
     is_stream = lambda a: (typing.get_origin(a) or a) in _STREAMS
     streams = tuple(p.name for p in params if is_stream(hints.get(p.name, p.annotation)))
     yields = inspect.isgeneratorfunction(target) or inspect.isasyncgenfunction(target)
+    has_ret = False
+    if yields and inspect.isgeneratorfunction(target):
+        import dis
+
+        ins = list(dis.get_instructions(target))
+        has_ret = any(
+            (i.opname == "RETURN_CONST" and i.argval is not None)
+            or (
+                i.opname == "RETURN_VALUE"
+                and (idx == 0 or ins[idx - 1].opname != "LOAD_CONST" or ins[idx - 1].argval is not None)
+            )
+            for idx, i in enumerate(ins)
+        )
     name = getattr(fn, "__qualname__", qualname)
-    return LoadedOp(fn, name, is_class, yields, streams, retries, concurrency, resume)
+    return LoadedOp(fn, name, is_class, yields, streams, retries, concurrency, resume, has_ret=has_ret)
 
 
 @contextlib.asynccontextmanager
@@ -228,10 +243,16 @@ class Gives:
 class Yields:
     """Batches consecutive same-type yields, flushing on type change, size, age, or checkpoint."""
 
-    def __init__(self, inbox: Inbox, resume, call_key: str):
+    def __init__(self, inbox: Inbox, resume, call_key: str, has_ret: bool = True, single: bool = False):
         self.inbox, self.row, self.first_row, self.resume, self.call_key = inbox, 0, 0, resume, call_key
         self.kind, self.items, self.rows, self.since, self.bytes = None, [], [], 0.0, 0
-        self.lock, self.stop, self._watched = threading.RLock(), threading.Event(), False
+        self.lock, self.stop, self._watched, self.has_ret, self.single = (
+            threading.RLock(),
+            threading.Event(),
+            False,
+            has_ret,
+            single,
+        )
 
     def watch(self) -> None:
         self._watched = True
@@ -244,6 +265,37 @@ class Yields:
                     self(next(gen))
                 except StopIteration as stop:
                     return stop.value
+        if self.single and not self.has_ret and not self.items:
+            try:
+                first = next(gen)
+            except StopIteration:
+                return None
+            sz = 64
+            if type(first) is dict:
+                for x in first.values():
+                    tx = type(x)
+                    if tx is bytes or tx is str:
+                        sz += len(x)
+                    elif tx is not int and tx is not float and x is not None:
+                        sz += getattr(x, "nbytes", 0) or sys.getsizeof(x)
+            batch = max(1, min(16384, YIELD_BYTES // max(sz, 64)))
+            chunk = [first]
+            if batch > 1:
+                chunk.extend(itertools.islice(gen, batch - 1))
+            while True:
+                types = set(map(type, chunk))
+                if len(types) == 1:
+                    self.items, self.rows, self.kind, self.first_row = chunk, [], next(iter(types)), self.row
+                    self.flush()
+                else:
+                    for v in chunk:
+                        self._put(v)
+                    self.flush()
+                if len(chunk) < batch:
+                    return None
+                chunk = list(itertools.islice(gen, batch))
+                if not chunk:
+                    return None
         items, rows, row, avg, cur_bytes = self.items, self.rows, self.row, 64, self.bytes
         same_row = not rows and (not items or self.first_row == row)
         if not same_row and not rows and items:

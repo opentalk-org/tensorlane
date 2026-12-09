@@ -313,7 +313,7 @@ pub(crate) mod classify {
         pub(crate) params: String,
     }
 
-    pub(crate) fn view_reads(sql: &str, params: &Params, _ctx: &SessionContext) -> Result<BTreeSet<String>> {
+    pub(crate) fn view_reads(sql: &str, params: &Params) -> Result<BTreeSet<String>> {
         let text = sqltext::rewrite(sql, params)?;
         let dialect = df::sql::sqlparser::dialect::GenericDialect {};
         let stmts = df::sql::sqlparser::parser::Parser::parse_sql(&dialect, &text)
@@ -372,7 +372,7 @@ pub(crate) mod classify {
             if let (Name::View(v), Node::View { sql, params }) = (name, node) {
                 let p = Params::from_json(params)?;
                 let _ = register_pinned(&ctx, store, catalog, sql, &p).await;
-                let reads = view_reads(sql, &p, &ctx)?;
+                let reads = view_reads(sql, &p)?;
                 let produced = |r: &str| {
                     graph.nodes.keys().any(|n| {
                         matches!(n, Name::Rows(t) | Name::Actor(t) | Name::View(t) | Name::Writer { table: t, .. } if t == r)

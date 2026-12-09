@@ -51,8 +51,7 @@ pub async fn plan(
             }
             (Name::View(v), Node::View { sql, params }) => {
                 *sql = sql::canonical(sql, &Params::from_json(params)?)?;
-                let ctx = ctx.get_or_try_init(|| sql::context(store, catalog)).await?;
-                let reads = classify::view_reads(sql, &Params::None, ctx)?;
+                let reads = classify::view_reads(sql, &Params::None)?;
                 names.extend(reads.iter().cloned());
                 facts.view_reads.insert(v.clone(), reads);
             }
