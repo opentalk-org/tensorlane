@@ -295,7 +295,8 @@ pub(crate) async fn slots(nd: &Node, l: &Lease, op: &OpSpec, n: usize, warm: boo
     let lazy = !matches!(EnvSpec::parse(def.and_then(|d| d.env.as_deref()))?, EnvSpec::Client);
     let name = def.map(|d| d.name.clone()).or_else(|| op.exec.profile.as_ref().map(|_| op.name.clone()));
     let (host, client, rs) = (nd.host.clone(), nd.procs.interpreter(&op.lang), ranks(&l.region));
-    let env = (nd.store.clone(), l.env.clone(), op.clone(), client, rs);
+    let (launch_rs, call_rs) = if op.lang == "python" { (vec![], rs) } else { (rs, vec![]) };
+    let env = (nd.store.clone(), l.env.clone(), op.clone(), client, launch_rs);
     let at: Arc<Launched> = Arc::new((host.clone(), env, Default::default()));
     if !lazy && warm {
         launched(&at).await?;
@@ -303,13 +304,17 @@ pub(crate) async fn slots(nd: &Node, l: &Lease, op: &OpSpec, n: usize, warm: boo
     let (p, lang) = (nd.procs.clone(), op.lang.clone());
     let start: crate::procs::Start = Box::new(move || {
         let (p, lang, at) = (p.clone(), lang.clone(), at.clone());
-        Box::pin(async move { p.take_in(&lang, &launched(&at).await?).await })
+        Box::pin(async move {
+            let l = launched(&at).await?;
+            crate::ranks::prewarm(&p, &lang, &l);
+            p.take_in(&lang, &l).await
+        })
     });
     let (p, g, sc) = (nd.procs.clone(), host.gate.clone(), nd.procs.shared.clone());
     let s =
         Slots::starting(n.max(1), usize::from(!lazy && warm), start).depth(op.exec.concurrency.max(1) * 4);
     let s = s.blobs(nd.store.clone(), nd.puts.clone()).tmp(host.tmp.clone());
-    let s = s.pooled(p).gate(g).scaled(sc, name).op(&op.name);
+    let s = s.pooled(p).gate(g).scaled(sc, name).op(&op.name).env(call_rs);
     (crate::stamp::init(op)?.into_iter().for_each(|i| s.instance(i.instance, i)), Ok(s)).1
 }
 type EnvArgs = (fg_store::objstore::Store, Env, OpSpec, String, Vec<(String, String)>);

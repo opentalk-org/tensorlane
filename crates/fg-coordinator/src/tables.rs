@@ -334,3 +334,53 @@ pub(crate) fn reg_versions(
         ],
     )
 }
+
+pub(crate) async fn fast_check_view(
+    store: &fg_store::objstore::Store,
+    catalog: &crate::catalog::Catalog,
+    graph: &fg_logic::ir::GraphSpec,
+) -> Result<Option<std::collections::BTreeMap<String, std::collections::BTreeSet<(String, String)>>>> {
+    use fg_logic::ir::{Name, Node};
+    use fg_store::sqltext::{self, Params};
+    use lance::deps::datafusion::datasource::empty::EmptyTable;
+    let mut views = graph.nodes.iter().filter_map(|(n, nd)| match (n, nd) {
+        (Name::View(v), Node::View { sql, params }) => Some((v, sql, params)),
+        _ => None,
+    });
+    let (Some((v, sql, params)), None) = (views.next(), views.next()) else { return Ok(None) };
+    if graph.nodes.values().any(|n| matches!(n, Node::Column { .. })) {
+        return Ok(None);
+    }
+    let p = Params::from_json(params)?;
+    if !sqltext::pinned(sql, &p)?.is_empty() {
+        return Ok(None);
+    }
+    let rw = sqltext::rewrite(sql, &p)?;
+    let Some(refs) = sqltext::referenced_tables(&rw) else { return Ok(None) };
+    if refs.is_empty() || refs.iter().any(|r| r.starts_with("fg.") || r.contains('@')) {
+        return Ok(None);
+    }
+    let mut schemas = Vec::with_capacity(refs.len());
+    for r in &refs {
+        let Some(tid) = catalog.table_id(r).await? else { return Ok(None) };
+        let Some(h) = catalog.head(tid).await? else { return Ok(None) };
+        schemas.push((r.clone(), crate::sql_tbl::table_schema_with(store, catalog, tid, h, &[]).await?));
+    }
+    let ctx = fg_store::functions::plan_ctx().lock().await;
+    for (name, schema) in &schemas {
+        let tbl = std::sync::Arc::new(EmptyTable::new(schema.clone()));
+        let _ = ctx.register_table(crate::sql_srv::table_ref(name), tbl);
+    }
+    let names: Vec<String> = schemas.iter().map(|(n, _)| n.clone()).collect();
+    if let Some(sc) = ctx.catalog("datafusion").and_then(|c| c.schema("public")) {
+        fg_store::functions::register_dotted_catalogs(&ctx, &sc, &names);
+    }
+    let plan = ctx.state().create_logical_plan(&rw).await;
+    for (name, _) in &schemas {
+        let _ = ctx.deregister_table(crate::sql_srv::table_ref(name));
+    }
+    let Ok(plan) = plan else { return Ok(None) };
+    let cols =
+        plan.schema().iter().filter_map(|(q, f)| Some((q?.table().to_owned(), f.name().clone()))).collect();
+    Ok(Some([(v.clone(), cols)].into_iter().collect()))
+}

@@ -105,6 +105,10 @@ impl Driver for Ranks {
                 }
                 self.wake.notified().await;
             }
+            let hosts: Vec<_> = self.here.iter().map(|r| r.1.host.clone()).collect();
+            for h in hosts {
+                h.give_back().await;
+            }
             sink.downstream(Msg::Mark(fg_model::wire::Mark::End)).await;
             Ok(())
         })
@@ -341,6 +345,22 @@ pub(crate) async fn build(
     });
     let mut here = futures::future::try_join_all(futs).await?;
     Ok(if dealt(lease) { Box::new(here.remove(0).1) } else { Box::new(Ranks::new(here, lease, n)) })
+}
+
+pub(crate) fn prewarm(p: &Arc<crate::procs::Procs>, lang: &str, l: &crate::env::Launch) {
+    let ok = lang == "python" && p.cap >= 4 && l.python.is_none() && l.hidden.is_empty() && !l.gpu;
+    if !ok || p.tags().len() + p.shared.starting.load(Relaxed) >= 1 {
+        return;
+    }
+    let (p, lang, l) = (p.clone(), lang.to_owned(), l.clone());
+    p.shared.starting.fetch_add(1, Relaxed);
+    tokio::spawn(async move {
+        let w = p.spawn(&lang, &l).await;
+        p.shared.starting.fetch_sub(1, Relaxed);
+        if let Ok(w) = w {
+            p.give(w);
+        }
+    });
 }
 
 #[cfg(test)]

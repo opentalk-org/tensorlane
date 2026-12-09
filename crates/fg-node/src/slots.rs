@@ -48,6 +48,7 @@ pub(crate) struct Slots<'a> {
     logs: Option<crate::tmpdir::Owner>,
     pool: Option<Arc<Procs>>,
     feeds: Option<Arc<crate::range::pass::Feeds>>,
+    env: Vec<(String, String)>,
     _borrow: PhantomData<&'a ()>,
 }
 
@@ -125,6 +126,9 @@ impl<'a> Slots<'a> {
     pub(crate) fn op(mut self, op: &str) -> Slots<'a> {
         (self.logs = crate::tmpdir::lease_logs().map(|l| (l, Arc::from(op))), self).1
     }
+    pub(crate) fn env(mut self, env: Vec<(String, String)>) -> Slots<'a> {
+        (self.env = env, self).1
+    }
 
     pub(crate) fn depth(mut self, n: u32) -> Slots<'a> {
         self.depth = n.max(1);
@@ -163,23 +167,18 @@ impl<'a> Slots<'a> {
     pub(crate) fn tmp(mut self, tmp: Arc<Tmp>) -> Slots<'a> {
         (self.tmp = Some(tmp), self).1
     }
-
     pub(crate) fn blobs(mut self, store: Store, puts: crate::serve::Puts) -> Slots<'a> {
         (self.blobs = Some((store, puts)), self).1
     }
-
     pub(crate) fn fed(mut self, feeds: Option<Arc<crate::range::pass::Feeds>>) -> Slots<'a> {
         (self.feeds = feeds, self).1
     }
-
     pub(crate) fn pooled(mut self, procs: Arc<Procs>) -> Slots<'a> {
         (self.pool = Some(procs), self).1
     }
-
     pub(crate) fn gate(mut self, gate: Gate) -> Slots<'a> {
         (self.gate = Some(gate), self).1
     }
-
     pub(crate) fn instance(&self, key: Key, init: Init) {
         self.instances.lock().unwrap().insert(key, init);
     }
@@ -252,10 +251,18 @@ impl<'a> Slots<'a> {
             |e: Error| (lost.store(true, Relaxed), Error::Transient(format!("the worker is lost: {e}"))).1;
         let stream = link.open(&format!("call/{}", CALLS.fetch_add(1, Relaxed))).await.map_err(lose)?;
         let bundle = tag.as_ref().and_then(|t| t.serving.lock().unwrap().bundle.clone());
+        let env_json = (!self.env.is_empty()).then(|| {
+            let map: BTreeMap<&str, &str> = self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            serde_json::to_string(&map).expect("env map serializes")
+        });
         for mut m in init.map(|i| Msg::Init(i.1)).into_iter().chain(call) {
             match &mut m {
-                Msg::Init(i) => i.bundle.clone_from(&bundle),
-                Msg::Call(c) => c.bundle.clone_from(&bundle),
+                Msg::Init(i) => {
+                    (i.bundle.clone_from(&bundle), env_json.as_deref().map(|e| attach_env(&mut i.body, e))).0
+                }
+                Msg::Call(c) => {
+                    (c.bundle.clone_from(&bundle), env_json.as_deref().map(|e| attach_env(&mut c.args, e))).0
+                }
                 _ => {}
             }
             stream.send(m).await.map_err(lose)?;
@@ -374,6 +381,16 @@ impl<'a> Slots<'a> {
                 procs.give(w);
             }
         }
+    }
+}
+
+fn attach_env(batch: &mut arrow_array::RecordBatch, env_json: &str) {
+    let mut meta = batch.schema().metadata().clone();
+    meta.insert("fg.env".into(), env_json.to_owned());
+    let schema = Arc::new(batch.schema().as_ref().clone().with_metadata(meta));
+    let opts = arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    if let Ok(b) = arrow_array::RecordBatch::try_new_with_options(schema, batch.columns().to_vec(), &opts) {
+        *batch = b;
     }
 }
 

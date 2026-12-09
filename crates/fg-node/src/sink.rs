@@ -318,12 +318,13 @@ impl Sink {
         self.publisher.next.last = n;
         self.publish(Round::Now).await?;
         let mut last = vec![];
-        self.publisher.settled().await?;
-        last.push((self.publisher.table(), self.publisher.seq()));
-        for p in &mut self.publisher.siblings {
+        let mut sibs = std::mem::take(&mut self.publisher.siblings);
+        let futs = std::iter::once(&mut self.publisher).chain(sibs.iter_mut()).map(|p| async move {
             p.settled().await?;
-            last.push((p.table(), p.seq()));
-        }
+            Ok::<_, Error>((p.table(), p.seq()))
+        });
+        last.extend(futures::future::try_join_all(futs).await?);
+        self.publisher.siblings = sibs;
         self.publisher.siblings.extend(unused);
         last.sort();
         Ok(last)
@@ -338,12 +339,16 @@ impl Publisher {
         let sends = |i: usize, p: &Publisher| (i == 0 && round == Round::Now) || p.next.last.is_some();
         let busy: Vec<bool> = all.iter().enumerate().map(|(i, p)| sends(i, p) || !p.is_idle()).collect();
         let provides: Vec<Vec<FileId>> = all.iter().map(|p| p.provides()).collect();
-        let mut done = Ok(());
         for (i, p) in all.iter_mut().enumerate().filter(|(i, _)| busy[*i]) {
             let others = provides.iter().enumerate().filter(|(j, _)| *j != i && busy[*j]);
             p.read(&others.flat_map(|(_, f)| f.clone()).collect::<Vec<_>>());
-            done = done.and(p.publish(round).await.map(drop));
         }
+        let futs = all
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| busy[*i])
+            .map(|(_, p)| async move { p.publish(round).await.map(drop) });
+        let done = futures::future::try_join_all(futs).await.map(drop);
         self.siblings = siblings;
         done
     }

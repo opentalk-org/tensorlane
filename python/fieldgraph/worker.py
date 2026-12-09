@@ -391,52 +391,74 @@ def _marked(call_key: str):
         _mark(call_key, "end")
 
 
+@contextlib.contextmanager
+def _call_env(body):
+    raw = body.schema.metadata.get(b"fg.env") if body is not None and body.schema.metadata else None
+    if not raw:
+        yield
+        return
+    updates = json.loads(raw)
+    prev = {k: os.environ.get(k) for k in updates}
+    os.environ.update(updates)
+    try:
+        yield
+    finally:
+        for k, v in prev.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 async def _serve(inbox: Inbox) -> None:
     meta, body = inbox.take()
     inst = None
-    while isinstance(meta, dict) and "Init" in meta:
-        init = meta["Init"]
-        o = load_op(init["entry"])
-        args = (inbox.rows(body) or [dict(o.init or {})])[0]
-        with _marked(init["instance"]):
-            inst = _instances[init["instance"]] = _construct(o, args, init["seed"], inbox.blob())
-        meta, body = inbox.take()
-    if isinstance(meta, dict) and "ActorCall" in meta:
-        if inst is None:
-            raise RuntimeError("an actor stream starts with Init")
-        return await _actor(inbox, o, inst, meta, body, init["instance"])
-    if not (isinstance(meta, dict) and "Call" in meta):
-        return
-    call = meta["Call"]
-    if td := call.get("tmpdir"):
-        _TMPDIR.set(td)
-        inbox.tmp = td
-    key, marked = call["call_key"], False
-    if call["entry"] == "__fg_loop__":
-        from fieldgraph.loop_run import run_loop
+    with contextlib.ExitStack() as env_stack:
+        while isinstance(meta, dict) and "Init" in meta:
+            init = meta["Init"]
+            env_stack.enter_context(_call_env(body))
+            o = load_op(init["entry"])
+            args = (inbox.rows(body) or [dict(o.init or {})])[0]
+            with _marked(init["instance"]):
+                inst = _instances[init["instance"]] = _construct(o, args, init["seed"], inbox.blob())
+            meta, body = inbox.take()
+        if isinstance(meta, dict) and "ActorCall" in meta:
+            if inst is None:
+                raise RuntimeError("an actor stream starts with Init")
+            return await _actor(inbox, o, inst, meta, body, init["instance"])
+        if not (isinstance(meta, dict) and "Call" in meta):
+            return
+        env_stack.enter_context(_call_env(body))
+        call = meta["Call"]
+        if td := call.get("tmpdir"):
+            _TMPDIR.set(td)
+            inbox.tmp = td
+        key, marked = call["call_key"], False
+        if call["entry"] == "__fg_loop__":
+            from fieldgraph.loop_run import run_loop
 
-        start, gpu = time.perf_counter(), _tensor().gpu_clock()
-        with _marked(key):
-            run_loop(inbox, body)
-        inbox.close()
-        _send_stats(inbox, start, gpu(), blob_s=inbox.blob_s)
-        return
-    try:
-        o = load_op(call["entry"])
-        async with turn(call, o, inbox) as runs:
-            if not runs:
-                return _mark(key, "end")
-            start, gpu, marked = time.perf_counter(), _tensor().gpu_clock(), True
+            start, gpu = time.perf_counter(), _tensor().gpu_clock()
             with _marked(key):
-                ret = await _call(inbox, call, body)
-            if ret is not None:
-                inbox.reply({"Return": {"row": ret[0], "read": inbox.read()}}, {"value": [ret[1]]})
-    except BaseException:
-        if not marked:
-            _mark(key, "end")
-        raise
-    inbox.close()  # device refs are released before Stats, which comes last
-    _send_stats(inbox, start, gpu(), blob_s=inbox.blob_s)
+                run_loop(inbox, body)
+            inbox.close()
+            _send_stats(inbox, start, gpu(), blob_s=inbox.blob_s)
+            return
+        try:
+            o = load_op(call["entry"])
+            async with turn(call, o, inbox) as runs:
+                if not runs:
+                    return _mark(key, "end")
+                start, gpu, marked = time.perf_counter(), _tensor().gpu_clock(), True
+                with _marked(key):
+                    ret = await _call(inbox, call, body)
+                if ret is not None:
+                    inbox.reply({"Return": {"row": ret[0], "read": inbox.read()}}, {"value": [ret[1]]})
+        except BaseException:
+            if not marked:
+                _mark(key, "end")
+            raise
+        inbox.close()  # device refs are released before Stats, which comes last
+        _send_stats(inbox, start, gpu(), blob_s=inbox.blob_s)
 
 
 async def serve_stream(recv, send, send_file=None) -> None:

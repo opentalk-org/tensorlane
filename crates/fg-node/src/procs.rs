@@ -245,7 +245,7 @@ impl Procs {
             let bare = |l: &Launch| Launch { op: None, bundle: None, name: None, ..l.clone() };
             let same =
                 |w: &Worker| w.tag.lang == lang && bare(&w.tag.serving.lock().unwrap()) == bare(launch);
-            pool.iter().position(|(_, w)| same(w)).map(|i| pool.swap_remove(i).1)
+            pool.iter().rposition(|(_, w)| same(w)).map(|i| pool.swap_remove(i).1)
         };
         if let Some(w) = reused {
             w.tag.serving.lock().unwrap().clone_from(launch);
@@ -279,7 +279,7 @@ impl Procs {
         self.stop(|at, w| at.elapsed() >= idle(w) && self.kept.get() != Some(&w.tag.name)).await;
     }
 
-    async fn spawn(&self, lang: &str, launch: &Launch) -> Result<Worker> {
+    pub(crate) async fn spawn(&self, lang: &str, launch: &Launch) -> Result<Worker> {
         let launcher = self.launchers.iter().find(|l| l.lang == lang);
         let launcher = launcher.ok_or_else(|| Error::Invalid(format!("no worker launcher for {lang:?}")))?;
         let socket = self.dir.path().join(format!("w{}.sock", self.spawned.fetch_add(1, Relaxed)));

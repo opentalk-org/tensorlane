@@ -138,6 +138,10 @@ impl Host {
                 }
                 let mem = if d.memory.is_empty() { 0 } else { crate::env::bytes(&d.memory)? };
                 (launch.memory, launch.gpu) = (mem, gpu);
+                if d.cpu <= 1.0 && !gpu {
+                    let p = crate::budget::default_profile(profile.as_deref(), self.limits.gpus)?;
+                    launch.vars.extend(crate::budget::size(p, &self.limits, self.budget)?.env);
+                }
             }
             (None, profile) => {
                 let parsed = crate::budget::default_profile(profile.as_deref(), self.limits.gpus)?;

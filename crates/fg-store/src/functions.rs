@@ -215,6 +215,12 @@ pub fn register_dotted_catalogs(
 
 pub fn warm_ctx() {
     let _ = base_ctx();
+    let _ = plan_ctx();
+}
+
+pub fn plan_ctx() -> &'static tokio::sync::Mutex<SessionContext> {
+    static CTX: std::sync::OnceLock<tokio::sync::Mutex<SessionContext>> = std::sync::OnceLock::new();
+    CTX.get_or_init(|| tokio::sync::Mutex::new(new_ctx()))
 }
 
 pub fn base_state() -> lance::deps::datafusion::execution::SessionState {

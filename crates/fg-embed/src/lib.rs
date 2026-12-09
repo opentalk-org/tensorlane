@@ -101,8 +101,8 @@ pub fn close_all() {
 pub fn warm_ctx() {
     static WARMED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     WARMED.get_or_init(|| {
-        std::thread::spawn(fg_lane::warm_ctx);
-        std::thread::spawn(fg_node::warm_ctx);
+        fg_lane::set_base_state(fg_store::sql::base_state);
+        std::thread::spawn(fg_store::sql::warm_ctx);
     });
 }
 

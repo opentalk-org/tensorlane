@@ -123,28 +123,42 @@ fn collect_aggregate_lineage(
     }
 }
 
+static PROVIDER: std::sync::OnceLock<fn() -> lance::deps::datafusion::execution::SessionState> =
+    std::sync::OnceLock::new();
+
+pub fn set_base_state(f: fn() -> lance::deps::datafusion::execution::SessionState) {
+    let _ = PROVIDER.set(f);
+}
+
 pub fn warm_ctx() {
-    let _ = base_ctx();
+    let _ = shared_plan_ctx();
 }
 
-fn base_ctx() -> &'static SessionContext {
+fn base_state() -> lance::deps::datafusion::execution::SessionState {
+    if let Some(f) = PROVIDER.get() {
+        return f();
+    }
     static BASE: std::sync::OnceLock<SessionContext> = std::sync::OnceLock::new();
-    BASE.get_or_init(SessionContext::new)
+    BASE.get_or_init(SessionContext::new).state()
 }
 
-fn plan_ctx() -> SessionContext {
-    use lance::deps::datafusion::catalog::{
-        CatalogProvider, CatalogProviderList, MemoryCatalogProvider, MemoryCatalogProviderList,
-        MemorySchemaProvider,
-    };
-    let (cat, list) = (Arc::new(MemoryCatalogProvider::new()), Arc::new(MemoryCatalogProviderList::new()));
-    let _ = cat.register_schema("public", Arc::new(MemorySchemaProvider::new()));
-    list.register_catalog("datafusion".into(), cat);
-    SessionContext::new_with_state(
-        lance::deps::datafusion::execution::SessionStateBuilder::new_from_existing(base_ctx().state())
-            .with_catalog_list(list)
-            .build(),
-    )
+fn shared_plan_ctx() -> &'static std::sync::Mutex<SessionContext> {
+    static CTX: std::sync::OnceLock<std::sync::Mutex<SessionContext>> = std::sync::OnceLock::new();
+    CTX.get_or_init(|| {
+        use lance::deps::datafusion::catalog::{
+            CatalogProvider, CatalogProviderList, MemoryCatalogProvider, MemoryCatalogProviderList,
+            MemorySchemaProvider,
+        };
+        let (cat, list) =
+            (Arc::new(MemoryCatalogProvider::new()), Arc::new(MemoryCatalogProviderList::new()));
+        let _ = cat.register_schema("public", Arc::new(MemorySchemaProvider::new()));
+        list.register_catalog("datafusion".into(), cat);
+        std::sync::Mutex::new(SessionContext::new_with_state(
+            lance::deps::datafusion::execution::SessionStateBuilder::new_from_existing(base_state())
+                .with_catalog_list(list)
+                .build(),
+        ))
+    })
 }
 
 fn build_sql_plan(
@@ -154,9 +168,9 @@ fn build_sql_plan(
     records: &BTreeMap<String, Vec<PyField>>,
     vars: &BTreeMap<String, Expr>,
 ) -> Result<(LogicalPlan, HashMap<String, String>), String> {
-    let ctx = plan_ctx();
     let mut sql = String::new();
     let mut ident_to_table = HashMap::<String, String>::new();
+    let mut reg: Vec<(String, Arc<EmptyTable>)> = Vec::new();
     for part in parts {
         match part {
             SqlPart::Text(t) => sql.push_str(t),
@@ -171,7 +185,7 @@ fn build_sql_plan(
                     let ident = sanitize_ident(table_key);
                     if !ident_to_table.contains_key(&ident) {
                         let arrow = table_to_arrow_schema(schema, records);
-                        let _ = ctx.register_table(&ident, Arc::new(EmptyTable::new(Arc::new(arrow))));
+                        reg.push((ident.clone(), Arc::new(EmptyTable::new(Arc::new(arrow)))));
                         ident_to_table.insert(ident.clone(), table_key.to_owned());
                     }
                     sql.push_str(&ident);
@@ -182,8 +196,15 @@ fn build_sql_plan(
         }
     }
     let sql = substitute_sql_params(&sql, params, vars);
-    let plan = block_on(ctx.state().create_logical_plan(&sql)).map_err(|e| e.to_string())?;
-    Ok((plan, ident_to_table))
+    let ctx = shared_plan_ctx().lock().unwrap();
+    for (ident, tbl) in &reg {
+        let _ = ctx.register_table(ident, tbl.clone());
+    }
+    let res = block_on(ctx.state().create_logical_plan(&sql)).map_err(|e| e.to_string());
+    for (ident, _) in &reg {
+        let _ = ctx.deregister_table(ident);
+    }
+    Ok((res?, ident_to_table))
 }
 
 fn collect_plan_aliases(

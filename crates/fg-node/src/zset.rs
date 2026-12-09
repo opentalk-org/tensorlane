@@ -179,6 +179,20 @@ use lance::deps::datafusion as dfn;
 
 pub fn warm_ctx() {
     fg_store::sql::warm_ctx();
+    let _ = view_base();
+}
+
+fn view_base() -> &'static dfn::execution::SessionState {
+    static BASE: std::sync::OnceLock<dfn::execution::SessionState> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
+        let cfg = dfn::prelude::SessionConfig::new()
+            .with_target_partitions(1)
+            .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false)
+            .set_bool("datafusion.sql_parser.enable_ident_normalization", false);
+        dfn::execution::SessionStateBuilder::new_from_existing(fg_store::sql::base_state())
+            .with_config(cfg)
+            .build()
+    })
 }
 
 pub(crate) fn view_ctx() -> Result<dfn::prelude::SessionContext> {
@@ -190,13 +204,8 @@ pub(crate) fn view_ctx() -> Result<dfn::prelude::SessionContext> {
     cat.register_schema("public", Arc::new(Ms::new())).map_err(df)?;
     cat.register_schema("fg", Arc::new(Ms::new())).map_err(df)?;
     list.register_catalog("datafusion".into(), cat);
-    let cfg = dfn::prelude::SessionConfig::new()
-        .with_target_partitions(1)
-        .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false)
-        .set_bool("datafusion.sql_parser.enable_ident_normalization", false);
     Ok(dfn::prelude::SessionContext::new_with_state(
-        dfn::execution::SessionStateBuilder::new_from_existing(fg_store::sql::base_state())
-            .with_config(cfg)
+        dfn::execution::SessionStateBuilder::new_from_existing(view_base().clone())
             .with_catalog_list(list)
             .build(),
     ))

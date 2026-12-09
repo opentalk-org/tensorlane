@@ -156,7 +156,6 @@ async fn context_for(
 pub(crate) async fn context(store: &Store, catalog: &Catalog) -> Result<SessionContext> {
     context_with(store, catalog, &Pending::default(), &[]).await
 }
-
 async fn gate_sql(ctx: &SessionContext, sql: &str, hide: bool) -> Result<String> {
     let mut stmts = df::sql::parser::DFParser::parse_sql(sql).map_err(|e| Error::Invalid(e.to_string()))?;
     if stmts.len() != 1 {
@@ -345,12 +344,18 @@ pub(crate) mod classify {
     ) -> Result<BTreeMap<String, BTreeSet<(String, String)>>> {
         if !graph.nodes.values().any(|n| matches!(n, Node::View { .. })) {
             return Ok(BTreeMap::new());
+        } else if let Some(fast) = crate::tables::fast_check_view(store, catalog, graph).await? {
+            return Ok(fast);
         }
-        let mut pending = Pending::default();
+        let (mut pending, mut want, mut n_views) = (Pending::default(), BTreeSet::new(), 0usize);
         for (name, node) in &graph.nodes {
             match (name, node) {
                 (Name::View(v), Node::View { sql, params }) => {
+                    n_views += 1;
                     pending.views.push((v.clone(), sql.clone(), params.clone()));
+                    if let Ok(rw) = Params::from_json(params).and_then(|p| sqltext::rewrite(sql, &p)) {
+                        want.extend(sqltext::referenced_tables(&rw).unwrap_or_default());
+                    }
                 }
                 (Name::Column { table, column }, Node::Column { op, .. }) => {
                     if let Some(tid) = catalog.table_id(table).await? {
@@ -360,7 +365,8 @@ pub(crate) mod classify {
                 _ => {}
             }
         }
-        let ctx = context_with(store, catalog, &pending, &[]).await?;
+        (n_views <= 1).then(|| pending.views.clear());
+        let ctx = context_for(store, catalog, &pending, &[], (!want.is_empty()).then_some(&want)).await?;
         let mut out = BTreeMap::new();
         for (name, node) in &graph.nodes {
             if let (Name::View(v), Node::View { sql, params }) = (name, node) {
