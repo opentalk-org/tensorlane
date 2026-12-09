@@ -196,8 +196,8 @@ impl Engine {
         F: FnMut(Option<&RB>, &RB) -> Result<RB>,
     {
         let canon = self.catalog.keep_map().await?.canon_fn(fh);
-        let edge = edge_hash(canon, &[Key::derive(Domain::Group, &[s.as_bytes()])], all_mask());
-        let mut prev = Key::derive(Domain::Edge, &[b"__nto1_init__", s.as_bytes()]);
+        let edge = edge_hash(canon, &[Key::derive(Domain::Group, &[b"__nto1__"])], all_mask());
+        let mut prev = Key::derive(Domain::Edge, &[b"__nto1_init__"]);
         let (mut state, mut computed) = (None::<RB>, 0usize);
         for sg in &self.catalog.source_groups(s).await? {
             let link =
@@ -224,7 +224,7 @@ impl Engine {
     {
         let canon = self.catalog.keep_map().await?.canon_fn(fh);
         let edge =
-            edge_hash(canon, &[Key::derive(Domain::Group, &[s.as_bytes(), by.as_bytes()])], all_mask());
+            edge_hash(canon, &[Key::derive(Domain::Group, &[b"__ntom_by__", by.as_bytes()])], all_mask());
         let mut live_batches = Vec::new();
         for sg in &self.catalog.source_groups(s).await? {
             for b in read_group(&self.store, sg.group).await? {
@@ -329,7 +329,7 @@ impl Engine {
         let (canon, mut computed, mut new_entries) = (self.catalog.keep_map().await?.canon_fn(k), 0, vec![]);
         let (map_id, runs) = (canon.to_string(), self.map_runs(&canon.to_string()).await?);
         let fences = self.load_fences(&runs).await;
-        let edge = edge_hash(canon, &[Key::derive(Domain::Group, &[s.as_bytes()])], all_mask());
+        let edge = edge_hash(canon, &[], all_mask());
         for sg in &self.catalog.source_groups(s).await? {
             let Some(b) = read_group(&self.store, sg.group).await?.into_iter().next() else { continue };
             let strs = utf8_col(&b, c)?;

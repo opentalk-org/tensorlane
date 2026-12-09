@@ -1,10 +1,10 @@
 //! End-to-end Value-Edge runtime engine wiring `fg-model`, `fg-logic`, `fg-store`, and `fg-lane`.
-use arrow_array::{Array, RecordBatch, StringArray, UInt32Array};
+use arrow_array::{RecordBatch, UInt32Array};
 use arrow_schema::{Field, Schema, SchemaRef};
 use arrow_select::{concat::concat_batches, take::take_record_batch};
 use fg_lane::tvar::{TableSeed, TvarBindings};
 use fg_logic::value_edge::*;
-use fg_model::{Error, Result, edge::*, ids::Domain, ids::Key};
+use fg_model::{Error, Result, edge::*, ids::Key};
 use fg_store::{commit::*, index::*, objstore::Store, sql::*, store::*};
 use std::{collections::BTreeMap, collections::BTreeSet, path::Path, sync::Arc, sync::Mutex, time::Instant};
 pub(crate) type PartialEntry = (usize, EdgeFailureBitmap, Option<RecordBatch>);
@@ -42,27 +42,9 @@ pub struct Engine {
     pub catalog: StoreCatalog,
     pub(crate) c: Arc<GroupCache>,
 }
-pub(crate) fn supergroup_key(src: &str, slot: usize, ch: &[Key]) -> Key {
-    let tail = || Key::derive(Domain::Supergroup, &[src.as_bytes(), &(slot as u64).to_le_bytes()]);
-    if ch.len() == SUPERGROUP_SIZE { supergroup_hash(ch) } else { tail() }
-}
-pub(crate) fn base_col_stats_edge(src: &str, col: &str) -> Key {
-    Key::derive(Domain::Edge, &[b"__base_stats__", src.as_bytes(), col.as_bytes()])
-}
-pub(crate) fn extract_id_col(b: &RB) -> Option<SCols> {
-    let idx = b.schema().index_of("_id").or_else(|_| b.schema().index_of("id")).ok()?;
-    let arr = b.column(idx).as_any().downcast_ref::<StringArray>()?;
-    Some((0..arr.len()).map(|i| arr.value(i).to_owned()).collect())
-}
-pub(crate) fn row_input_key(b: &RB, row: usize) -> Result<Key> {
-    if let Some(a) = b.column(0).as_any().downcast_ref::<StringArray>() {
-        return Ok(Key::derive(Domain::Cell, &[a.value(row).as_bytes()]));
-    }
-    Ok(Key::derive(Domain::Cell, &[&encode_batch(&b.slice(row, 1))?]))
-}
-fn lsm_tail(e: Idx) -> Result<Vec<u8>> {
-    if e.is_empty() { Ok(vec![]) } else { encode_lsm_run(&LsmRun::build(0, e)) }
-}
+pub(crate) use crate::lane_store::{
+    base_col_stats_edge, extract_id_col, lsm_tail, row_input_key, supergroup_key,
+};
 impl Engine {
     pub fn new(store: Store, catalog: StoreCatalog) -> Self {
         Self { store, catalog, c: Arc::default() }
@@ -76,16 +58,17 @@ impl Engine {
             (format!("file://{s}"), s)
         };
         let (store, dir) = (Store::connect(&uri, &[])?, Path::new(&base).join("_catalog"));
-        let _ = std::fs::create_dir_all(&dir);
-        let cat = StoreCatalog::open(&dir.join("catalog.sqlite").display().to_string()).await?;
+        let db = (std::fs::create_dir_all(&dir), dir.join("catalog.sqlite")).1;
+        let _ = db.exists() || StoreCatalog::restore_sqlite(&store, &db).await?;
+        let cat = StoreCatalog::open(&db.display().to_string()).await?;
         cat.takeover_and_replay(&store, "cli", 0).await?;
         Ok(Self::new(store, cat))
     }
     pub(crate) async fn commit_ops(&self, ops: Ops, now: i64) -> Result<()> {
-        if !ops.is_empty() {
-            self.catalog.commit(&self.store, ops, now).await?;
+        match ops.is_empty() {
+            true => Ok(()),
+            false => self.catalog.commit(&self.store, ops, now).await.map(|_| ()),
         }
-        Ok(())
     }
     pub(crate) async fn map_runs(&self, map_id: &str) -> Result<SCols> {
         Ok(self.catalog.key_map_runs(map_id).await?.into_iter().map(|(_, r)| r).collect())
@@ -102,17 +85,19 @@ impl Engine {
         map
     }
     pub(crate) async fn flush_lsm(&self, map: String, s: &str, t: i64, v: Idx) -> Result<Option<CommitOp>> {
-        if v.is_empty() {
-            return Ok(None);
-        }
+        let false = v.is_empty() else { return Ok(None) };
         let run_ref = format!("index/{map}/l0_{s}_{t}.lsm");
         let f = write_lsm_run(&self.store, &run_ref, &LsmRun::build(0, v)).await?;
         self.c.fences.lock().unwrap().insert(run_ref.clone(), f);
         Ok(Some(CommitOp::RegisterKeyMapRun { map_id: map, level: 0, run_ref }))
     }
     async fn sg_stats(&self, sg: Key, edge: Key) -> BTreeMap<Key, GroupStats> {
-        let v = read_supergroup_stats(&self.store, sg, edge).await.unwrap_or_default();
-        v.into_iter().map(|s| (s.group, s)).collect()
+        read_supergroup_stats(&self.store, sg, edge)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| (s.group, s))
+            .collect()
     }
     async fn save_stats(&self, sg: Key, edge: Key, ch: &[Key], m: &BTreeMap<Key, GroupStats>) -> Result<()> {
         let ord: Vec<_> = ch.iter().filter_map(|g| m.get(g).cloned()).collect();
@@ -127,7 +112,7 @@ impl Engine {
         if groups.is_empty() {
             return Ok((canon, edge_hash(canon, &[], mask), groups, Vec::new()));
         }
-        let edge = edge_hash(canon, &[Key::derive(Domain::Group, &[src.as_bytes()])], mask);
+        let edge = edge_hash(canon, &[], mask);
         let gk: Vec<Key> = groups.iter().map(|g| g.group).collect();
         let mk = |(s, c): (usize, &[Key])| (supergroup_key(src, s, c), c.to_vec());
         let sg_ch: Vec<_> = gk.chunks(SUPERGROUP_SIZE).enumerate().map(mk).collect();

@@ -87,19 +87,169 @@ pub fn lower_with_project(
     for (k, seed) in vars.tables {
         out.seeds.insert(out.table_names.get(&k).cloned().unwrap_or(k), seed);
     }
-    for (name, node) in &out.graph.nodes {
-        let (Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) = node else {
-            continue;
+    compute_structural_edge_hashes(&out.graph, &mut out.edge_hashes);
+    out
+}
+
+fn compute_structural_edge_hashes(graph: &fg_logic::ir::GraphSpec, out: &mut BTreeMap<String, Key>) {
+    let mut memo: BTreeMap<Name, Key> = BTreeMap::new();
+    let mut visiting: std::collections::BTreeSet<Name> = std::collections::BTreeSet::new();
+    fn hash_param(
+        p: &Param,
+        owner_table: Option<&str>,
+        graph: &fg_logic::ir::GraphSpec,
+        memo: &mut BTreeMap<Name, Key>,
+        visiting: &mut std::collections::BTreeSet<Name>,
+        buf: &mut Vec<u8>,
+    ) {
+        match p {
+            Param::Column { column, fields } => {
+                buf.extend(b"col:");
+                let up = owner_table
+                    .map(|t| Name::Column { table: t.into(), column: column.clone() })
+                    .filter(|n| graph.nodes.contains_key(n));
+                if let Some(n) = up {
+                    buf.extend(hash_node(&n, graph, memo, visiting).0);
+                } else {
+                    buf.extend(b"root");
+                }
+                for f in fields {
+                    buf.push(b'.');
+                    buf.extend(f.as_bytes());
+                }
+            }
+            Param::Value { value, fields } => {
+                buf.extend(b"val:");
+                let n = Name::Value(value.clone());
+                if graph.nodes.contains_key(&n) {
+                    buf.extend(hash_node(&n, graph, memo, visiting).0);
+                } else {
+                    buf.extend(b"root");
+                }
+                for f in fields {
+                    buf.push(b'.');
+                    buf.extend(f.as_bytes());
+                }
+            }
+            Param::List(ps) => {
+                buf.extend(b"list[");
+                for x in ps {
+                    hash_param(x, owner_table, graph, memo, visiting, buf);
+                    buf.push(b',');
+                }
+                buf.push(b']');
+            }
+            Param::Map(ps) => {
+                buf.extend(b"map{");
+                for (k, x) in ps {
+                    buf.extend(k.as_bytes());
+                    buf.push(b':');
+                    hash_param(x, owner_table, graph, memo, visiting, buf);
+                    buf.push(b',');
+                }
+                buf.push(b'}');
+            }
+            Param::Constant { hash, .. } => {
+                buf.extend(b"const:");
+                buf.extend(hash.0);
+            }
+            Param::Stream { table, column, fields } => {
+                buf.extend(b"stream:");
+                let up = column
+                    .as_ref()
+                    .map(|c| Name::Column { table: table.clone(), column: c.clone() })
+                    .filter(|n| graph.nodes.contains_key(n))
+                    .or_else(|| {
+                        [Name::Rows(table.clone()), Name::View(table.clone())]
+                            .into_iter()
+                            .find(|n| graph.nodes.contains_key(n))
+                    });
+                if let Some(n) = up {
+                    buf.extend(hash_node(&n, graph, memo, visiting).0);
+                } else {
+                    buf.extend(b"root");
+                }
+                for f in fields {
+                    buf.push(b'.');
+                    buf.extend(f.as_bytes());
+                }
+            }
+            Param::Result { table, fields } => {
+                buf.extend(b"res:");
+                let up = [Name::Rows(table.clone()), Name::View(table.clone()), Name::Value(table.clone())]
+                    .into_iter()
+                    .find(|n| graph.nodes.contains_key(n));
+                if let Some(n) = up {
+                    buf.extend(hash_node(&n, graph, memo, visiting).0);
+                } else {
+                    buf.extend(b"root");
+                }
+                for f in fields {
+                    buf.push(b'.');
+                    buf.extend(f.as_bytes());
+                }
+            }
+            Param::Secret(s) => {
+                buf.extend(b"secret:");
+                buf.extend(s.as_bytes());
+            }
+        }
+    }
+    fn hash_node(
+        name: &Name,
+        graph: &fg_logic::ir::GraphSpec,
+        memo: &mut BTreeMap<Name, Key>,
+        visiting: &mut std::collections::BTreeSet<Name>,
+    ) -> Key {
+        if let Some(&k) = memo.get(name) {
+            return k;
+        }
+        if !visiting.insert(name.clone()) {
+            return Key::derive(Domain::Edge, &[b"cycle"]);
+        }
+        let owner = match name {
+            Name::Column { table, .. } | Name::Writer { table, .. } => Some(table.as_str()),
+            Name::Rows(t) | Name::View(t) => Some(t.as_str()),
+            _ => None,
         };
+        let mut buf = Vec::new();
+        match graph.nodes.get(name) {
+            Some(
+                Node::Column { op, params, constants, .. }
+                | Node::Rows { op, params, constants, .. }
+                | Node::Value { op, params, constants }
+                | Node::Actor { op, params, constants },
+            ) => {
+                buf.extend(op.op_key.0);
+                buf.extend(constants.0);
+                for (k, p) in params {
+                    buf.extend(k.as_bytes());
+                    buf.push(b'=');
+                    hash_param(p, owner, graph, memo, visiting, &mut buf);
+                    buf.push(b';');
+                }
+            }
+            Some(Node::View { sql, params }) => {
+                buf.extend(b"view:");
+                buf.extend(sql.as_bytes());
+                buf.extend(params.as_bytes());
+            }
+            _ => buf.extend(b"other"),
+        }
+        visiting.remove(name);
+        let key = Key::derive(Domain::Edge, &[&buf]);
+        memo.insert(name.clone(), key);
+        key
+    }
+    for (name, node) in &graph.nodes {
+        let (Node::Column { .. } | Node::Rows { .. } | Node::Value { .. }) = node else { continue };
         let node_name = match name {
             Name::Column { table, column } => format!("{table}.{column}"),
             Name::Rows(t) | Name::Value(t) => t.clone(),
             _ => continue,
         };
-        let edge_hash = Key::derive(Domain::Edge, &[node_name.as_bytes(), &op.op_key.0]);
-        out.edge_hashes.insert(node_name, edge_hash);
+        out.insert(node_name, hash_node(name, graph, &mut memo, &mut visiting));
     }
-    out
 }
 pub(crate) struct Lowerer<'a> {
     pub(crate) base_dir: PathBuf,

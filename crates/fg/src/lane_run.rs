@@ -321,9 +321,9 @@ pub(crate) async fn try_ve_tables(ve: &Engine, low: &fg_lane::Lowered) -> Option
             Some(TableSeed::Store(p)) => p.as_str(),
             _ => local.as_str(),
         };
-        let (mut gs, mut src) = (ve.catalog.source_groups(c).await.unwrap_or_default(), c);
-        if gs.is_empty() && src != qual {
-            (gs, src) = (ve.catalog.source_groups(qual).await.unwrap_or_default(), qual.as_str());
+        let mut gs = ve.catalog.source_groups(c).await.unwrap_or_default();
+        if gs.is_empty() && c != qual {
+            gs = ve.catalog.source_groups(qual).await.unwrap_or_default();
         }
         let Some(g0) = gs.first().map(|g| g.group) else { continue };
         let rb = read_group(&ve.store, g0).await.ok().and_then(|v| v.into_iter().next());
@@ -331,11 +331,14 @@ pub(crate) async fn try_ve_tables(ve: &Engine, low: &fg_lane::Lowered) -> Option
         let (sc, gk) = (rb.schema(), gs.iter().map(|g| g.group).collect::<Vec<_>>());
         let bc: Vec<String> = sc.fields().iter().map(|f| f.name().clone()).collect();
         let mut st: BTreeMap<Key, BTreeMap<String, _>> = BTreeMap::new();
-        for (slot, ch) in gk.chunks(SG_SZ).enumerate() {
-            let tail = || Key::derive(Domain::Supergroup, &[src.as_bytes(), &(slot as u64).to_le_bytes()]);
-            let sg = if ch.len() == SG_SZ { fg_logic::value_edge::supergroup_hash(ch) } else { tail() };
+        for ch in gk.chunks(SG_SZ) {
+            let sg = if ch.len() == SG_SZ || ch.is_empty() {
+                fg_logic::value_edge::supergroup_hash(ch)
+            } else {
+                Key::derive(Domain::Supergroup, &[b"tail", &ch[0].0])
+            };
             for col in &bc {
-                let e = Key::derive(Domain::Edge, &[b"__base_stats__", src.as_bytes(), col.as_bytes()]);
+                let e = Key::derive(Domain::Edge, &[b"__base_stats__", col.as_bytes()]);
                 for s in read_supergroup_stats(&ve.store, sg, e).await.unwrap_or_default() {
                     st.entry(s.group).or_default().insert(col.clone(), s);
                 }

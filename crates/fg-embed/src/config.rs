@@ -101,7 +101,8 @@ impl Config {
         };
         std::fs::create_dir_all(&catalog).map_err(|e| bad(&e))?;
         let hosting = catalog.join("host.lock");
-        let catalog = Catalog::open(&catalog.join("catalog.sqlite").display().to_string()).await?;
+        let db_path = catalog.join("catalog.sqlite").display().to_string();
+        let catalog = Catalog::open_or_restore(&store, &db_path).await?;
         Ok(Config { hosting: Some(hosting), ..Config::new(store, catalog) })
     }
 }

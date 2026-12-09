@@ -249,7 +249,7 @@ put_row!(Pack, "INSERT OR REPLACE INTO packs VALUES (?1,?2,?3,?4,?5,?6)", |s| [
     s.tail_end as i64,
     s.version as i64
 ]);
-put_row!(Run, "INSERT OR REPLACE INTO runs VALUES (?1,?2,?3,?4,?5,?6,?7)", |s| [
+put_row!(Run, "INSERT OR REPLACE INTO lsm_runs VALUES (?1,?2,?3,?4,?5,?6,?7)", |s| [
     &s.map,
     s.id,
     s.tier,

@@ -229,7 +229,7 @@ records! {
     LinkRow: "links" ["call_key", "k"];
     ValueRow: "values" ["project_id", "name"];
     Pack: "packs" ["id"];
-    Run: "runs" ["map", "id"];
+    Run: "lsm_runs" ["map", "id"];
     Node: "nodes" ["id"];
     Worker: "workers" ["node_id", "process"];
     Token: "tokens" ["id"];

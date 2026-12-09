@@ -85,6 +85,19 @@ impl Catalog {
         Self::init(ve, pool).await
     }
 
+    /// Restores `_catalog/snapshot.sqlite.zst` when `path` does not exist yet, opens the unified
+    /// catalog, and replays any `_commits/` newer than the snapshot.
+    pub async fn open_or_restore(store: &fg_store::objstore::Store, path: &str) -> Result<Self> {
+        let p = std::path::Path::new(path);
+        let restored = if !p.exists() { StoreCatalog::restore_sqlite(store, p).await? } else { false };
+        let cat = Self::open(path).await?;
+        if restored {
+            let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as i64;
+            cat.ve().takeover_and_replay(store, "restore", now).await?;
+        }
+        Ok(cat)
+    }
+
     pub async fn open_memory() -> Result<Self> {
         let ve = StoreCatalog::open_memory().await?;
         let pool = SqlitePoolOptions::new()

@@ -259,11 +259,15 @@ pub async fn query_ve_sql_at_version(
 ) -> Batches {
     let kw = "FOR VERSION AS OF";
     let Some(p) = sql.to_ascii_uppercase().find(kw) else { return query_ve_sql(st, tables, sql).await };
-    let a = &sql[p + kw.len()..];
-    let Some(q1) = a.find('\'') else { return query_ve_sql(st, tables, sql).await };
-    let Some(q2) = a[q1 + 1..].find('\'') else { return query_ve_sql(st, tables, sql).await };
-    let run_id = &a[q1 + 1..q1 + 1 + q2];
-    let clean = format!("{} {}", sql[..p].trim_end(), sql[p + kw.len() + q1 + q2 + 2..].trim_start());
+    let a = sql[p + kw.len()..].trim_start();
+    let (run_id, rest) = if let Some(q) = a.chars().next().filter(|&c| c == '\'' || c == '"') {
+        let Some(end) = a[1..].find(q) else { return query_ve_sql(st, tables, sql).await };
+        (&a[1..1 + end], &a[2 + end..])
+    } else {
+        let end = a.find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')')).unwrap_or(a.len());
+        (&a[..end], &a[end..])
+    };
+    let clean = format!("{} {}", sql[..p].trim_end(), rest.trim_start());
     let raw = load_run_snapshot(st, cat, run_id).await?.ok_or_else(|| Error::NotFound(run_id.into()))?;
     let mut resolved = tables.clone();
     for (n, g) in serde_json::from_slice::<RunSnapshot>(&raw).ctx("decode run snapshot")? {

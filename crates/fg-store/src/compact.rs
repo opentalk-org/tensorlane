@@ -177,18 +177,31 @@ pub async fn compact_source_groups(
     let (new_group, st) = write_group(s, &concat_batches(&first.schema(), &base)?).await?;
     let sg_key = supergroup_hash(&[new_group]);
     write_supergroup_stats(s, sg_key, new_group, &[st]).await?;
+    let mut folded = Vec::new();
     for &edge in edges {
         let eb = collect_live(s, &sel, Some(edge)).await?;
         if let Some(first) = eb.first() {
             let m = concat_batches(&first.schema(), &eb)?;
             write_edge(s, edge, new_group, &m).await?;
             write_supergroup_stats(s, sg_key, edge, &[compute_group_stats(new_group, &m, 0)]).await?;
+            folded.push(edge);
         }
     }
     let old_seqs = sel.iter().map(|g| (g.seq, g.del_seq)).collect();
     let new_seq = all.last().map_or(1, |g| g.seq + 1);
-    let op = CommitOp::CompactSource { source_id: src.to_owned(), old_seqs, new_seq, new_group };
-    c.commit(s, vec![op], now).await?;
+    let mut ops = vec![CommitOp::CompactSource { source_id: src.to_owned(), old_seqs, new_seq, new_group }];
+    let mut bits = fg_model::edge::DoneBits::default();
+    bits.set(0);
+    for edge in folded {
+        ops.push(CommitOp::SetSupergroupDone {
+            supergroup: sg_key,
+            canon_fn: edge,
+            mask: fg_logic::value_edge::all_mask(),
+            del_seq: 0,
+            done_bits: bits,
+        });
+    }
+    c.commit(s, ops, now).await?;
     Ok(new_group)
 }
 /// Selects `.pack` / `.epack` containers with strictly `> 50%` dead bytes (`(pack_ref, total, live)`).

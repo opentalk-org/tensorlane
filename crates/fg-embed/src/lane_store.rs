@@ -2,10 +2,45 @@
 
 use crate::Client;
 use crate::lane::{extract_name_keys, quote_ident};
+use arrow_array::Array;
 use fg_lane::{CheckReport, Lowered, TableSeed};
-use fg_model::ids::{JobId, Key};
+use fg_model::ids::{Domain, JobId, Key};
 use std::collections::BTreeMap;
 use std::path::Path;
+
+pub(crate) fn supergroup_key(_src: &str, _slot: usize, ch: &[Key]) -> Key {
+    match ch.first() {
+        Some(g0) if ch.len() < fg_model::edge::SUPERGROUP_SIZE => {
+            Key::derive(Domain::Supergroup, &[b"tail", &g0.0])
+        }
+        _ => fg_logic::value_edge::supergroup_hash(ch),
+    }
+}
+
+pub(crate) fn base_col_stats_edge(_src: &str, col: &str) -> Key {
+    Key::derive(Domain::Edge, &[b"__base_stats__", col.as_bytes()])
+}
+
+pub(crate) fn extract_id_col(b: &arrow_array::RecordBatch) -> Option<Vec<String>> {
+    let idx = b.schema().index_of("_id").or_else(|_| b.schema().index_of("id")).ok()?;
+    let arr = b.column(idx).as_any().downcast_ref::<arrow_array::StringArray>()?;
+    Some((0..arr.len()).map(|i| arr.value(i).to_owned()).collect())
+}
+
+pub(crate) fn row_input_key(b: &arrow_array::RecordBatch, row: usize) -> fg_model::Result<Key> {
+    if let Some(a) = b.column(0).as_any().downcast_ref::<arrow_array::StringArray>() {
+        return Ok(Key::derive(Domain::Cell, &[a.value(row).as_bytes()]));
+    }
+    Ok(Key::derive(Domain::Cell, &[&fg_store::store::encode_batch(&b.slice(row, 1))?]))
+}
+
+pub(crate) fn lsm_tail(e: Vec<(Key, fg_model::edge::IndexValue)>) -> fg_model::Result<Vec<u8>> {
+    if e.is_empty() {
+        Ok(vec![])
+    } else {
+        fg_store::index::encode_lsm_run(&fg_store::index::LsmRun::build(0, e))
+    }
+}
 
 fn resolve_ve_store(base: &Path, low: &Lowered) -> Option<String> {
     let home = || {
@@ -76,7 +111,7 @@ async fn snapshot_ve_tables(
             ve.build_group_bindings(&src, &[], &empty).await.unwrap_or_default()
         };
         if b.is_empty()
-            && let Ok(bs) = client.sql(&format!("SELECT * FROM {} LIMIT 10000", quote_ident(&tbl))).await
+            && let Ok(bs) = client.sql(&format!("SELECT * FROM {}", quote_ident(&tbl))).await
         {
             let tgt = if prefer_live { format!("{src}@{job}") } else { src.clone() };
             let mut cols = vec![];

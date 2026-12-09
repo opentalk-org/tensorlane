@@ -37,17 +37,15 @@ pub struct SourceGroup {
 pub struct StoreCatalog {
     pub(crate) pool: SqlitePool,
     pub(crate) commit_lock: Arc<tokio::sync::Mutex<()>>,
-    pub(crate) db_path: Option<String>,
     pub(crate) last_snapped: Arc<AtomicU64>,
     next_seq: Arc<AtomicU64>,
 }
 impl StoreCatalog {
-    async fn init(pool: SqlitePool, db_path: Option<String>) -> Result<Self> {
+    async fn init(pool: SqlitePool) -> Result<Self> {
         raw_sql(SCHEMA_SQL).execute(&pool).await.ctx("init schema")?;
         Ok(Self {
             pool,
             commit_lock: Arc::new(tokio::sync::Mutex::new(())),
-            db_path,
             last_snapped: Arc::new(AtomicU64::new(u64::MAX)),
             next_seq: Arc::new(AtomicU64::new(0)),
         })
@@ -61,14 +59,14 @@ impl StoreCatalog {
             .busy_timeout(std::time::Duration::from_secs(10));
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(o).await.ctx("open ve")?;
         let _ = raw_sql("PRAGMA wal_autocheckpoint = 4000").execute(&pool).await;
-        Self::init(pool, Some(path.to_string())).await
+        Self::init(pool).await
     }
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
     pub async fn open_memory() -> Result<Self> {
         let p = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.ctx("ve")?;
-        Self::init(p, None).await
+        Self::init(p).await
     }
     pub(crate) async fn all(&self, sql: &'static str) -> Result<Vec<SqliteRow>> {
         query(sql).fetch_all(&self.pool).await.ctx("query")
@@ -228,7 +226,8 @@ impl StoreCatalog {
         use CommitOp::*;
         macro_rules! ex { ($sql:expr $(, $a:expr)*) => {{ query($sql)$(.bind($a))*.execute(&mut *tx).await.ctx("ve")?; }}; }
         macro_rules! rep { ($t:literal, $v:literal $(, $a:expr)*) => { ex!(concat!("INSERT OR REPLACE INTO ", $t, " VALUES (", $v, ")"), $($a),*) }; }
-        let (src_ins, k) = ("INSERT INTO sources VALUES (?1,?2,?3,0,NULL,NULL)", |x: &Key| x.to_string());
+        let (src_ins, k) =
+            ("INSERT OR REPLACE INTO sources VALUES (?1,?2,?3,0,NULL,NULL)", |x: &Key| x.to_string());
         for op in &rec.ops {
             match op {
                 EpochFence { new_epoch: e, .. } => rep!("commit_meta", "'epoch',?1", *e as i64),
@@ -351,6 +350,7 @@ impl StoreCatalog {
                 extract_snapshot_refs(&b, &mut live);
             }
         }
+        self.add_coordinator_live(&mut live).await;
         let redir = self.pack_redirects().await?;
         let ex: Vec<_> = live.iter().filter_map(|c| vs::parse_blob_pack_id(c)).collect();
         live.extend(ex.into_iter().map(|id| vs::blob_pack_path(resolve_pack_redirect(id, &redir))));

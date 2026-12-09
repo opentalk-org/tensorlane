@@ -53,27 +53,7 @@ impl StoreCatalog {
         let tmp =
             std::env::temp_dir().join(format!("fg-snap-{}-{}.sqlite", std::process::id(), random_hex(8)));
         let tmp_str = tmp.to_string_lossy().into_owned();
-        let last_seq = if let Some(ref db_path) = self.db_path {
-            use sqlx::{Connection, sqlite::SqliteConnectOptions};
-            use std::str::FromStr;
-            let opts = SqliteConnectOptions::from_str(&format!("sqlite://{db_path}"))
-                .ctx("snap url")?
-                .read_only(true)
-                .busy_timeout(std::time::Duration::from_secs(10));
-            let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.ctx("snap conn")?;
-            let seq = query("SELECT val FROM commit_meta WHERE key='last_commit_seq'")
-                .fetch_optional(&mut conn)
-                .await
-                .ctx("snap seq")?
-                .map_or(0, |r| r.get::<i64, _>(0) as u64);
-            let res = query("VACUUM INTO ?1").bind(&tmp_str).execute(&mut conn).await;
-            drop(conn);
-            if let Err(e) = res {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                return Err(e).ctx("vacuum snapshot");
-            }
-            seq
-        } else {
+        let last_seq = {
             let _guard = self.commit_lock.lock().await;
             let res = query("VACUUM INTO ?1").bind(&tmp_str).execute(&self.pool).await;
             if let Err(e) = res {
@@ -139,6 +119,33 @@ impl StoreCatalog {
         let exp = now.saturating_add(ttl);
         let r = query(q).bind(h).bind(ep as i64).bind(exp).bind(now).execute(&self.pool).await;
         Ok(r.ctx("store lock")?.rows_affected() > 0)
+    }
+
+    /// Adds live coordinator-tracked `files` (groups & cell edges) and `packs` from the unified catalog DB.
+    pub(crate) async fn add_coordinator_live(&self, live: &mut std::collections::BTreeSet<String>) {
+        use fg_model::edge::{edge_path, group_path};
+        use fg_model::ids::{Domain, Key};
+        if let Ok(rows) = query("SELECT table_id, id, fragment FROM files WHERE retired IS NULL")
+            .fetch_all(&self.pool)
+            .await
+        {
+            for r in rows {
+                let (t, id, frag) =
+                    (r.get::<i64, _>(0) as u64, r.get::<i64, _>(1) as u64, r.get::<i64, _>(2) as u64);
+                let gk = Key::derive(Domain::Group, &[&t.to_le_bytes(), &id.to_le_bytes()]);
+                if id == frag {
+                    live.insert(group_path(gk));
+                } else {
+                    let ek = Key::derive(Domain::Cell, &[&t.to_le_bytes(), &id.to_le_bytes()]);
+                    live.insert(edge_path(ek, gk));
+                }
+            }
+        }
+        if let Ok(rows) = query("SELECT id FROM packs WHERE table_id IS NULL").fetch_all(&self.pool).await {
+            for r in rows {
+                live.insert(crate::store::blob_pack_path(r.get::<i64, _>(0) as u64));
+            }
+        }
     }
 }
 
