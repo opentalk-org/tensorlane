@@ -239,3 +239,75 @@ pub(crate) async fn answer(
         }
     }
 }
+
+pub(crate) fn dedup_emitted(
+    b: &arrow_array::RecordBatch,
+    seen: &mut (std::collections::BTreeSet<String>, std::collections::VecDeque<String>),
+) -> Result<arrow_array::RecordBatch> {
+    use arrow_array::{BooleanArray, cast::AsArray};
+    use lance::deps::datafusion::arrow::compute::{cast, filter_record_batch};
+    let Some(col) = b.column_by_name("_id") else { return Ok(b.clone()) };
+    let ids = cast(col, &arrow_schema::DataType::Utf8)?;
+    let mut ok = |s: &str| {
+        let true = seen.0.insert(s.into()) else { return false };
+        seen.1.push_back(s.into());
+        ((seen.1.len() > 100_000).then(|| seen.1.pop_front().map(|o| seen.0.remove(&o))), true).1
+    };
+    let keep: Vec<_> = (0..b.num_rows()).map(|i| ok(ids.as_string::<i32>().value(i))).collect();
+    Ok(if keep.iter().all(|&k| k) { b.clone() } else { filter_record_batch(b, &BooleanArray::from(keep))? })
+}
+
+pub(crate) fn align(
+    b: arrow_array::RecordBatch,
+    schema: &std::sync::Arc<arrow_schema::Schema>,
+) -> Result<arrow_array::RecordBatch> {
+    let col = |f: &std::sync::Arc<arrow_schema::Field>| match b.column_by_name(f.name()) {
+        Some(c) => fg_store::schema::cast(f.name(), c, f.data_type()),
+        None => Ok(arrow_array::new_null_array(f.data_type(), b.num_rows())),
+    };
+    Ok(arrow_array::RecordBatch::try_new(
+        schema.clone(),
+        schema.fields().iter().map(col).collect::<Result<_>>()?,
+    )?)
+}
+
+pub(crate) fn filter_voids(
+    b: arrow_array::RecordBatch,
+    rs: &[fg_model::ids::PosRange],
+) -> Result<arrow_array::RecordBatch> {
+    use arrow_array::{BooleanArray, cast::AsArray};
+    let (false, Some(p)) = (rs.is_empty(), b.column_by_name("_pos")) else { return Ok(b) };
+    let ps = fg_model::ids::Pos::from_arrow(p.as_list::<i32>())?;
+    let k = BooleanArray::from_iter(ps.iter().map(|p| Some(!rs.iter().any(|r| r.contains(p)))));
+    Ok(lance::deps::datafusion::arrow::compute::filter_record_batch(&b, &k)?)
+}
+
+pub(crate) fn sys_schema() -> std::sync::Arc<arrow_schema::Schema> {
+    let f = |n, t| arrow_schema::Field::new(n, t, false);
+    std::sync::Arc::new(arrow_schema::Schema::new(vec![
+        f("_id", arrow_schema::DataType::Utf8),
+        f("_pos", fg_model::ids::pos_type()),
+    ]))
+}
+
+pub(crate) fn ensure_sys_cols(
+    b: &arrow_array::RecordBatch,
+    blk: i64,
+    row_i: &mut i64,
+) -> Result<arrow_array::RecordBatch> {
+    use arrow_array::{ArrayRef, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use std::sync::Arc;
+    let (n, mut fs, mut cs, r0) = (b.num_rows(), b.schema().fields().to_vec(), b.columns().to_vec(), *row_i);
+    let mut add = |name, dt, col: ArrayRef| (fs.push(Arc::new(Field::new(name, dt, false))), cs.push(col));
+    let id = || Arc::new(StringArray::from_iter_values((0..n).map(|i| format!("v_{}", r0 + i as i64))));
+    let _ = b.column_by_name("_id").is_none().then(|| add("_id", DataType::Utf8, id()));
+    let _ = b
+        .column_by_name("_pos")
+        .is_none()
+        .then(|| add("_pos", fg_model::ids::pos_type(), crate::records::pos_col(n, &[blk], r0)));
+    if b.column_by_name("__fg_h").is_none() {
+        add("__fg_h", DataType::FixedSizeBinary(16), crate::records::view_stamps(n, blk, r0)?);
+    }
+    (*row_i += n as i64, Ok(RecordBatch::try_new(Arc::new(Schema::new(fs)), cs)?)).1
+}

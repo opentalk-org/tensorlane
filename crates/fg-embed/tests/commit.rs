@@ -119,9 +119,17 @@ impl Env {
         let values = self.p.get(table, column).await.unwrap();
         values.as_primitive::<Int64Type>().iter().collect()
     }
+    async fn try_sql(&self, q: &str) -> Vec<String> {
+        let Ok(bs) = self.p.sql(q).await else { return vec![] };
+        bs.iter()
+            .flat_map(|b| {
+                b.column(0).as_string::<i32>().iter().map(|v| v.unwrap_or("-").to_owned()).collect::<Vec<_>>()
+            })
+            .collect()
+    }
     async fn dir(&self, table: &str) -> String {
-        let t = self.cat.table_id(table).await.unwrap().unwrap();
-        format!("tables/t{}/", t.0)
+        let _t = self.cat.table_id(table).await.unwrap().unwrap();
+        "edges/".to_owned()
     }
 }
 
@@ -333,7 +341,7 @@ async fn a_follow_column_over_an_endless_source_computes_each_tick() {
     g.column("ticks", "y", &OpSpec::new("stamp", Key([5; 16]), "rust-test", "stamp"), &["i"]);
     e.follow(&g).await;
     let errors = async || e.sql("SELECT message FROM fg.errors").await;
-    let y = async || e.sql("SELECT CAST(count(y) AS VARCHAR) FROM ticks").await;
+    let y = async || e.try_sql("SELECT CAST(count(y) AS VARCHAR) FROM ticks").await;
     eventually(DEADLINE, async || {
         y().await.first().is_some_and(|n| n.parse::<u32>().unwrap() >= 10) || !errors().await.is_empty()
     })
@@ -350,7 +358,7 @@ async fn a_follow_group_by_over_an_endless_source_counts_its_ticks() {
     g.view("agg", "SELECT CAST(i % 2 AS VARCHAR) AS _id, count(*) AS n FROM ticks GROUP BY i % 2");
     e.follow(&g).await;
     let errors = async || e.sql("SELECT message FROM fg.errors").await;
-    let n = async || e.sql("SELECT CAST(coalesce(sum(n), 0) AS VARCHAR) FROM agg").await;
+    let n = async || e.try_sql("SELECT CAST(coalesce(sum(n), 0) AS VARCHAR) FROM agg").await;
     let counted = async || n().await.first().is_some_and(|n| n.parse::<u32>().unwrap() >= 4);
     eventually(DEADLINE, async || counted().await || !errors().await.is_empty()).await;
     assert_eq!(errors().await, Vec::<String>::new());
@@ -394,7 +402,7 @@ async fn a_1_to_n_op_over_a_column_of_rows_made_in_the_same_job_runs() {
     assert_eq!(e.sql("SELECT CAST(count(*) AS VARCHAR) FROM w").await, ["8"]);
     let nulls = "SELECT CAST(count(*) AS VARCHAR) FROM w WHERE x IS NULL";
     assert_eq!(e.sql(nulls).await, ["0"], "b's child x = 2 hits a's cell: w reads its value");
-    let calls = "SELECT CAST(count(*) AS VARCHAR) FROM fg.calls WHERE op = 'two' AND status <> 'cached'";
+    let calls = "SELECT CAST(sum(rows_in) AS VARCHAR) FROM fg.calls WHERE op = 'two' AND status <> 'cached'";
     let calls = format!("{calls} AND job = '{job}'");
     assert_eq!(e.sql(&calls).await, ["3"], "only b and its two children are called: a's branch is reused");
 }

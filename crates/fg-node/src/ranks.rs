@@ -377,14 +377,19 @@ pub(crate) fn by_workers(lease: &crate::engine::Lease, streams: &[crate::chain::
     if rows >= 65_536 { std::thread::available_parallelism().map_or(4, |p| p.get()).min(4) as u32 } else { 1 }
 }
 
-pub(crate) async fn emit_view_batch(sink: &mut Sink, b: &RecordBatch) -> Result<()> {
+pub(crate) async fn emit_view_batch(
+    sink: &mut Sink,
+    b: &RecordBatch,
+) -> Result<Vec<(fg_model::ids::FileId, u32)>> {
+    let mut files = Vec::new();
     for off in (0..b.num_rows().max(1)).step_by(131_072) {
         let c =
             if b.num_rows() <= 131_072 { b.clone() } else { b.slice(off, (b.num_rows() - off).min(131_072)) };
         let file = sink.rows(&c).await?;
+        files.push((file, c.num_rows() as u32));
         sink.downstream(Msg::Rows { batch: crate::sink::addressed((file, 0), &c)?, file }).await;
     }
-    Ok(())
+    Ok(files)
 }
 
 #[cfg(test)]

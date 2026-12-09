@@ -316,7 +316,7 @@ pub(crate) fn table_provider_with_schema(
         pending_cols: pending_cols.to_vec(),
         schema: schema.clone(),
     });
-    Ok(Arc::new(StreamingTable::try_new(schema, vec![st]).map_err(|e| Error::Failed(e.to_string()))?))
+    Ok(Arc::new(crate::blobs::VeTable { schema, stream: st }))
 }
 
 pub(crate) fn empty_provider() -> Result<Arc<dyn TableProvider>> {

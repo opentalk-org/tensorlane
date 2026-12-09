@@ -166,3 +166,110 @@ pub(crate) async fn locate(store: &Store, runs: &[PackRun], keys: &[Key]) -> Res
     }
     Ok(out)
 }
+
+#[derive(Debug)]
+pub(crate) struct VeTable {
+    pub(crate) schema: arrow_schema::SchemaRef,
+    pub(crate) stream: std::sync::Arc<dyn lance::deps::datafusion::physical_plan::streaming::PartitionStream>,
+}
+
+#[derive(Debug)]
+struct FilteredStream {
+    schema: arrow_schema::SchemaRef,
+    inner: std::sync::Arc<dyn lance::deps::datafusion::physical_plan::streaming::PartitionStream>,
+    eqs: Vec<(String, lance::deps::datafusion::scalar::ScalarValue)>,
+}
+
+impl lance::deps::datafusion::physical_plan::streaming::PartitionStream for FilteredStream {
+    fn schema(&self) -> &arrow_schema::SchemaRef {
+        &self.schema
+    }
+    fn execute(
+        &self,
+        ctx: std::sync::Arc<lance::deps::datafusion::execution::TaskContext>,
+    ) -> lance::deps::datafusion::physical_plan::SendableRecordBatchStream {
+        use futures::StreamExt;
+        use lance::deps::datafusion::{
+            arrow::compute::filter_record_batch, error::DataFusionError,
+            physical_plan::stream::RecordBatchStreamAdapter,
+        };
+        let eqs = self.eqs.clone();
+        let s = self.inner.execute(ctx).filter_map(move |res| {
+            let eqs = eqs.clone();
+            async move {
+                let mut b = match res {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e)),
+                };
+                for (col, lit) in &eqs {
+                    let Some(arr) = b.column_by_name(col) else { continue };
+                    let Ok(rhs) = lit.to_array_of_size(b.num_rows()) else { continue };
+                    let Ok(mask) = lance::deps::datafusion::arrow::compute::kernels::cmp::eq(arr, &rhs)
+                    else {
+                        continue;
+                    };
+                    match filter_record_batch(&b, &mask) {
+                        Ok(nb) => b = nb,
+                        Err(e) => return Some(Err(DataFusionError::ArrowError(Box::new(e), None))),
+                    }
+                }
+                (b.num_rows() > 0).then_some(Ok(b))
+            }
+        });
+        Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), s))
+    }
+}
+
+#[async_trait::async_trait]
+impl lance::deps::datafusion::catalog::TableProvider for VeTable {
+    fn schema(&self) -> arrow_schema::SchemaRef {
+        self.schema.clone()
+    }
+    fn table_type(&self) -> lance::deps::datafusion::datasource::TableType {
+        lance::deps::datafusion::datasource::TableType::Base
+    }
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&lance::deps::datafusion::prelude::Expr],
+    ) -> lance::deps::datafusion::error::Result<
+        Vec<lance::deps::datafusion::logical_expr::TableProviderFilterPushDown>,
+    > {
+        Ok(vec![lance::deps::datafusion::logical_expr::TableProviderFilterPushDown::Inexact; filters.len()])
+    }
+    async fn scan(
+        &self,
+        state: &dyn lance::deps::datafusion::catalog::Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[lance::deps::datafusion::prelude::Expr],
+        limit: Option<usize>,
+    ) -> lance::deps::datafusion::error::Result<
+        std::sync::Arc<dyn lance::deps::datafusion::physical_plan::ExecutionPlan>,
+    > {
+        use lance::deps::datafusion::{
+            catalog::streaming::StreamingTable,
+            logical_expr::{BinaryExpr, Expr, Operator},
+        };
+        let mut eqs = Vec::new();
+        for f in filters {
+            if let Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) = f {
+                match (left.as_ref(), right.as_ref()) {
+                    (Expr::Column(c), Expr::Literal(v, _)) | (Expr::Literal(v, _), Expr::Column(c)) => {
+                        eqs.push((c.name.clone(), v.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let st: std::sync::Arc<dyn lance::deps::datafusion::physical_plan::streaming::PartitionStream> =
+            if eqs.is_empty() {
+                self.stream.clone()
+            } else {
+                std::sync::Arc::new(FilteredStream {
+                    schema: self.schema.clone(),
+                    inner: self.stream.clone(),
+                    eqs,
+                })
+            };
+        StreamingTable::try_new(self.schema.clone(), vec![st])?.scan(state, projection, &[], limit).await
+    }
+}

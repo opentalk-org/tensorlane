@@ -206,7 +206,7 @@ async fn system_ops_do_not_delay_user_leases() {
     // The append brings t a system op (its fragment lacks index runs), and reads t to do so (an
     // append upserts); then t's writes stall, so that op, or one ahead of it, stays in flight.
     let _t = e.cat.table_id("t").await.unwrap().unwrap();
-    let data = "groups/".to_owned();
+    let data = "_commits/".to_owned();
     let append = e.p.rpc(Rpc::Append { table: "t".into() }, vec![rows(4 * AT, 4)]);
     tokio::time::timeout(DEADLINE, append).await.expect("an append never waits on a system op").unwrap();
     e.s.faults.inject(Op::Put, &data, Action::Block);

@@ -364,3 +364,37 @@ pub(crate) async fn compact_cells(
     }
     Ok(out)
 }
+
+pub(crate) fn sort_by_left_pos(b: RecordBatch, left: &[RecordBatch]) -> Result<RecordBatch> {
+    if b.num_rows() <= 1 || left.is_empty() {
+        return Ok(b);
+    }
+    let Some(ids) =
+        b.column_by_name("_id").and_then(|c| c.as_any().downcast_ref::<arrow_array::StringArray>())
+    else {
+        return Ok(b);
+    };
+    let mut pos_by: std::collections::HashMap<String, fg_model::ids::Pos> = Default::default();
+    for lb in left {
+        let Ok(ps) = crate::chain::positions(lb) else { continue };
+        if let Some(lids) =
+            lb.column_by_name("_id").and_then(|c| c.as_any().downcast_ref::<arrow_array::StringArray>())
+        {
+            for (i, p) in ps.into_iter().enumerate() {
+                if !arrow_array::Array::is_null(lids, i) {
+                    pos_by.insert(lids.value(i).to_owned(), p);
+                }
+            }
+        }
+    }
+    if pos_by.is_empty() {
+        return Ok(b);
+    }
+    let mut order: Vec<u32> = (0..b.num_rows() as u32).collect();
+    order.sort_by(|&a, &c| {
+        let pa = (!arrow_array::Array::is_null(ids, a as usize)).then(|| pos_by.get(ids.value(a as usize)));
+        let pc = (!arrow_array::Array::is_null(ids, c as usize)).then(|| pos_by.get(ids.value(c as usize)));
+        pa.flatten().cmp(&pc.flatten())
+    });
+    Ok(take_record_batch(&b, &UInt32Array::from(order))?)
+}

@@ -1,9 +1,8 @@
 //! Stored-view driver setup, worker slots, rank env, and stored-row voiding.
 use crate::{cell::ADDR, engine::*, env::*, host::Host, procs::Slots, storage::*, zset::df as df_err};
 use arrow_array::types::Int64Type;
-use arrow_array::{ArrayRef, BooleanArray, RecordBatch, StringArray, cast::AsArray};
-use arrow_schema::{DataType, Field, Schema};
-use df::arrow::compute::filter_record_batch;
+use arrow_array::{RecordBatch, cast::AsArray};
+use arrow_schema::Schema;
 use df::arrow::ipc::{reader::StreamReader, writer::StreamWriter};
 use df::physical_plan::{stream::RecordBatchStreamAdapter, streaming::PartitionStream};
 use df::{catalog::streaming::StreamingTable, error::DataFusionError as DfErr};
@@ -67,9 +66,10 @@ pub(crate) async fn view(n: &Node, l: &Lease, ir: &LeaseIr, dir: &Path) -> Resul
         let row = |n: &Name| matches!(ir.graph.nodes.get(n), Some(IrNode::Rows { over: None, .. }));
         let w2s =
             |n: &Name| matches!(ir.graph.nodes.get(n), Some(IrNode::Writer { .. })) && ir.run.iter().any(row);
-        let stream = (l.options.follow
-            || ir.run.iter().any(|r| r != name && (row(r) || w2s(r)) && ir.graph.deps(r).contains(name)))
+        let stream = (!l.options.follow
+            && ir.run.iter().any(|r| r != name && (row(r) || w2s(r)) && ir.graph.deps(r).contains(name)))
         .then(Default::default);
+        let follow = l.options.follow.then(|| (false, Vec::new()));
         let mut all_refs = vec![];
         for r in ctx.state().resolve_table_references(&stmt).map_err(df_err)? {
             let tn = r.schema().map_or(r.table().to_owned(), |s| format!("{s}.{}", r.table()));
@@ -79,8 +79,9 @@ pub(crate) async fn view(n: &Node, l: &Lease, ir: &LeaseIr, dir: &Path) -> Resul
                 .find(|h| h.0 == tn)
                 .ok_or_else(|| Error::Invalid(format!("no head of {tn}")))?;
             let sib = ir.run.iter().any(|rn| rn != name && rn.table() == Some(tn.as_str()));
-            let is_live =
-                (l.inputs.iter().any(|i| i.table == t) || sib) && !tn.contains('@') && !tn.starts_with("fg.");
+            let is_live = !tn.contains('@')
+                && (l.options.follow
+                    || ((l.inputs.iter().any(|i| i.table == t) || sib) && !tn.starts_with("fg.")));
             all_refs.push((t, r, is_live, tn, head));
         }
         let inc_refs: Vec<_> = all_refs.iter().map(|x| (x.0, x.1.clone(), x.2)).collect();
@@ -109,7 +110,7 @@ pub(crate) async fn view(n: &Node, l: &Lease, ir: &LeaseIr, dir: &Path) -> Resul
             ctx.register_table(r, p).map_err(df_err)?;
         }
         let ids = (table, output, l.blocks.start, 0, 0, ctx, sql, 0, dir.to_path_buf());
-        out.push(Box::new(SimpleViewDriver { ids, live, stream }));
+        out.push(Box::new(SimpleViewDriver { ids, live, stream, follow }));
     }
     Ok(out)
 }
@@ -117,6 +118,7 @@ struct SimpleViewDriver {
     ids: (TableId, Out, i64, u64, i64, df::prelude::SessionContext, String, usize, PathBuf),
     live: Vec<Live>,
     stream: Option<(BTreeSet<String>, VecDeque<String>)>,
+    follow: Option<(bool, Vec<(FileId, u32)>)>,
 }
 impl SimpleViewDriver {
     fn spill(&mut self) -> Result<()> {
@@ -135,7 +137,9 @@ impl SimpleViewDriver {
         (self.ids.7 = 0, Ok(())).1
     }
     async fn eval(&mut self, sink: &mut Sink, is_final: bool) -> Result<()> {
-        let (drain, mut unlink) = (is_final || self.live.len() == 1, vec![]);
+        let sort_join = self.live.len() >= 2 && self.stream.is_none();
+        let left_mem = if sort_join { self.live[0].3.clone() } else { vec![] };
+        let (drain, mut unlink) = ((is_final || self.live.len() == 1) && self.follow.is_none(), vec![]);
         for (_, r, empty, mem, sp) in &mut self.live {
             let (m, s) = if drain {
                 let sz: usize = mem.iter().map(RecordBatch::get_array_memory_size).sum();
@@ -157,8 +161,25 @@ impl SimpleViewDriver {
             Ok(f) => {
                 let sc = Arc::new(f.schema().as_arrow().clone());
                 let mut rows = f.execute_stream().await.map_err(df_err)?;
+                let mut collected = Vec::new();
                 while let Some(b) = rows.try_next().await.map_err(df_err)? {
-                    let false = b.num_rows() == 0 else { continue };
+                    if b.num_rows() > 0 {
+                        collected.push(b);
+                    }
+                }
+                if !collected.is_empty() {
+                    let all = if collected.len() == 1 {
+                        collected.pop().unwrap()
+                    } else {
+                        df::arrow::compute::concat_batches(&collected[0].schema(), &collected)?
+                    };
+                    collected = vec![if sort_join {
+                        crate::lazy_bucket::sort_by_left_pos(all, &left_mem)?
+                    } else {
+                        all
+                    }];
+                }
+                for b in collected {
                     let b = ensure_sys_cols(&b, self.ids.2, &mut self.ids.4)?;
                     let b = self.stream.as_mut().map_or(Ok(b.clone()), |s| dedup_emitted(&b, s))?;
                     let true = (b.num_rows() > 0 || is_final) else { continue };
@@ -169,7 +190,10 @@ impl SimpleViewDriver {
                     {
                         max_pos = max_pos.max(Pos::from_arrow(p.as_list::<i32>())?.into_iter().max());
                     }
-                    crate::ranks::emit_view_batch(sink, &b).await?;
+                    let written = crate::ranks::emit_view_batch(sink, &b).await?;
+                    if let Some((_, ef)) = &mut self.follow {
+                        ef.extend(written);
+                    }
                 }
                 sc
             }
@@ -204,7 +228,9 @@ impl Driver for SimpleViewDriver {
                     self.ids.7 += b.get_array_memory_size();
                     x.3.push(b);
                     (self.ids.7 > (64 << 20)).then(|| self.spill()).transpose()?;
-                    if self.stream.is_some() {
+                    if let Some((dirty, _)) = &mut self.follow {
+                        *dirty = true;
+                    } else if self.stream.is_some() {
                         self.eval(sink, false).await?;
                     }
                 }
@@ -217,14 +243,31 @@ impl Driver for SimpleViewDriver {
                     let new: usize = x.3.iter().map(RecordBatch::get_array_memory_size).sum();
                     self.ids.7 = self.ids.7.saturating_sub(old) + new;
                     x.4.iter_mut().for_each(|s| s.2.extend(rs.iter().cloned()));
+                    if let Some((dirty, _)) = &mut self.follow {
+                        *dirty = true;
+                    }
                 }
                 _ => {}
             }
             Ok(())
         })
     }
-    fn round<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async { Ok(()) })
+    fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let Some((dirty, emitted)) = &mut self.follow else { return Ok(()) };
+            if !std::mem::replace(dirty, false) {
+                return Ok(());
+            }
+            let prev = std::mem::take(emitted);
+            if self.ids.1.is_some() {
+                let all = vec![PosRange { lo: Pos(vec![]), hi: None }];
+                void_stored(sink, self.ids.1.take(), &all, |_| true).await?;
+            }
+            for (fid, n) in prev {
+                sink.void(fid, (0..n).collect());
+            }
+            self.eval(sink, false).await
+        })
     }
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
@@ -240,49 +283,8 @@ impl Driver for SimpleViewDriver {
         })
     }
 }
-fn sys_schema() -> Arc<Schema> {
-    let f = |n, t| Field::new(n, t, false);
-    Arc::new(Schema::new(vec![f("_id", DataType::Utf8), f("_pos", pos_type())]))
-}
-fn dedup_emitted(b: &RecordBatch, seen: &mut (BTreeSet<String>, VecDeque<String>)) -> Result<RecordBatch> {
-    let Some(col) = b.column_by_name("_id") else { return Ok(b.clone()) };
-    let ids = df::arrow::compute::cast(col, &DataType::Utf8)?;
-    let mut ok = |s: &str| {
-        let true = seen.0.insert(s.into()) else { return false };
-        seen.1.push_back(s.into());
-        ((seen.1.len() > 100_000).then(|| seen.1.pop_front().map(|o| seen.0.remove(&o))), true).1
-    };
-    let keep: Vec<_> = (0..b.num_rows()).map(|i| ok(ids.as_string::<i32>().value(i))).collect();
-    Ok(if keep.iter().all(|&k| k) { b.clone() } else { filter_record_batch(b, &BooleanArray::from(keep))? })
-}
+pub(crate) use crate::loop_run::{align, dedup_emitted, ensure_sys_cols, filter_voids, sys_schema};
 pub(crate) use crate::writer::merged_schema;
-pub(crate) fn align(b: RecordBatch, schema: &Arc<Schema>) -> Result<RecordBatch> {
-    let col = |f: &Arc<Field>| match b.column_by_name(f.name()) {
-        Some(c) => fg_store::schema::cast(f.name(), c, f.data_type()),
-        None => Ok(arrow_array::new_null_array(f.data_type(), b.num_rows())),
-    };
-    Ok(RecordBatch::try_new(schema.clone(), schema.fields().iter().map(col).collect::<Result<_>>()?)?)
-}
-pub(crate) fn filter_voids(b: RecordBatch, rs: &[PosRange]) -> Result<RecordBatch> {
-    let (false, Some(p)) = (rs.is_empty(), b.column_by_name("_pos")) else { return Ok(b) };
-    let ps = Pos::from_arrow(p.as_list::<i32>())?;
-    let k = BooleanArray::from_iter(ps.iter().map(|p| Some(!rs.iter().any(|r| r.contains(p)))));
-    Ok(filter_record_batch(&b, &k)?)
-}
-pub(crate) fn ensure_sys_cols(b: &RecordBatch, blk: i64, row_i: &mut i64) -> Result<RecordBatch> {
-    let (n, mut fs, mut cs, r0) = (b.num_rows(), b.schema().fields().to_vec(), b.columns().to_vec(), *row_i);
-    let mut add = |name, dt, col: ArrayRef| (fs.push(Arc::new(Field::new(name, dt, false))), cs.push(col));
-    let id = || Arc::new(StringArray::from_iter_values((0..n).map(|i| format!("v_{}", r0 + i as i64))));
-    let _ = b.column_by_name("_id").is_none().then(|| add("_id", DataType::Utf8, id()));
-    let _ = b
-        .column_by_name("_pos")
-        .is_none()
-        .then(|| add("_pos", pos_type(), crate::records::pos_col(n, &[blk], r0)));
-    if b.column_by_name("__fg_h").is_none() {
-        add("__fg_h", DataType::FixedSizeBinary(16), crate::records::view_stamps(n, blk, r0)?);
-    }
-    (*row_i += n as i64, Ok(RecordBatch::try_new(Arc::new(Schema::new(fs)), cs)?)).1
-}
 pub(crate) fn under(rank: i64, r: PosRange) -> PosRange {
     let p = |p: Pos| Pos([&[rank][..], &p.0].concat());
     PosRange { lo: p(r.lo), hi: Some(r.hi.map(p).unwrap_or(Pos(vec![rank + 1]))) }
