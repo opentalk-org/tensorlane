@@ -354,7 +354,15 @@ fn gate_6_zero_swallowed_sqlite_errors_in_product_code() {
         walk(&root.join(krate).join("src"), &mut files);
     }
     assert!(!files.is_empty());
-    let db_calls = ["min_active_lease_start_ms(", "keep_map(", "last_commit_seq(", "tag_job(", ".files("];
+    let db_calls = [
+        "min_active_lease_start_ms(",
+        "keep_map(",
+        "last_commit_seq(",
+        "tag_job(",
+        ".files(",
+        "source_groups(",
+        "supergroup_done_batch(",
+    ];
     let mut bad = Vec::new();
     for p in files {
         let text = std::fs::read_to_string(&p).unwrap();
@@ -370,7 +378,11 @@ fn gate_6_zero_swallowed_sqlite_errors_in_product_code() {
                 && (s.contains(".await .unwrap_or")
                     || s.contains(".await.unwrap_or")
                     || s.contains(".await .ok()")
-                    || s.contains(".await.ok()"));
+                    || s.contains(".await.ok()")
+                    || s.contains(".await .is_ok_and(")
+                    || s.contains(".await.is_ok_and(")
+                    || ((s.starts_with("let Ok(") || s.contains("} let Ok(") || s.contains("if let Ok("))
+                        && !s.contains(".await?")));
             if swallowed_let || swallowed_if || swallowed_db {
                 bad.push(format!("{}: {}", p.display(), &s[..s.len().min(120)]));
             }

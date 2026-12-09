@@ -233,11 +233,11 @@ pub(crate) async fn ve_supergroup_all_done(
     cat: &crate::catalog::Catalog,
     table: fg_model::ids::TableId,
     op_keys: &[fg_model::ids::Key],
-) -> bool {
+) -> fg_model::Result<bool> {
     use fg_model::ids::{Domain, Key};
-    let Ok(sgs) = cat.ve().source_groups(&format!("t{}", table.0)).await else { return false };
+    let sgs = cat.ve().source_groups(&format!("t{}", table.0)).await?;
     if op_keys.is_empty() || sgs.is_empty() {
-        return false;
+        return Ok(false);
     }
     let (mask, sz) = (fg_logic::value_edge::all_mask(), fg_model::edge::SUPERGROUP_SIZE);
     let gk: Vec<_> = sgs.iter().map(|g| g.group).collect();
@@ -256,10 +256,8 @@ pub(crate) async fn ve_supergroup_all_done(
     for &k in op_keys {
         chunks.iter().for_each(|&(sg, len)| (req.push((sg, k, mask, 0u64)), lens.push(len)).1);
     }
-    cat.ve()
-        .supergroup_done_batch(&req)
-        .await
-        .is_ok_and(|d| d.into_iter().zip(lens).all(|(b, l)| b.is_complete(l)))
+    let done = cat.ve().supergroup_done_batch(&req).await?;
+    Ok(done.into_iter().zip(lens).all(|(b, l)| b.is_complete(l)))
 }
 
 pub(crate) fn numeric_stats(rows: &arrow_array::RecordBatch) -> Vec<(String, f64, f64)> {

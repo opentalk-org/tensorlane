@@ -390,7 +390,7 @@ impl crate::Shared {
             .collect();
         let ve_done = cur_ok
             && names.iter().all(|n| plan.graph.deps(n).is_empty())
-            && crate::placement::ve_supergroup_all_done(cat, t, &rec_keys).await;
+            && crate::placement::ve_supergroup_all_done(cat, t, &rec_keys).await?;
         Ok(ve_done || crate::facts::covered(&f, &c, &columns, &r))
     }
 }
