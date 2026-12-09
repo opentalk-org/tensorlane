@@ -32,7 +32,8 @@ async fn cover(s: &Shared) {
         recipe: fg_logic::keys::recipe_key(&op_key, &[0; 16], &fg_logic::keys::binding([&x])),
     }];
     let (from, to, kind, files) = (Some(v), v + 1, VersionKind::Job, vec![file]);
-    let advance = Advance { table: t, from, to, lance: None, kind, rows: 0, job: None, files, coverage };
+    let advance =
+        Advance { table: t, from, to, lance: None, kind, rows: 0, job: None, files, coverage, stats: vec![] };
     s.catalog.commit(&RoundRecord { round: 1, advances: vec![advance], ..Default::default() }).await.unwrap();
     let change = crate::tables::Change { table: t, files: vec![], deletes: vec![], job: None };
     s.facts.committed(&[change], &[(t, v + 1)].into());

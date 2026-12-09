@@ -227,8 +227,11 @@ pub(crate) struct Hits {
 
 impl Hits {
     pub(crate) fn new(_store: &Store, cache: &[File]) -> Hits {
-        let run =
-            |f: &File| Run { path: storage::edge_obj_path(f.table_id, f.id), tail: f.tail_start..f.tail_end };
+        let run = |f: &File| Run {
+            file: f.id,
+            path: storage::edge_obj_path(f.table_id, f.id),
+            tail: f.tail_start..f.tail_end,
+        };
         let cache_by_id = cache.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
         Hits {
             cache: cache.to_vec(),

@@ -286,7 +286,7 @@ impl Shared {
         let mut out = BTreeMap::new();
         for (t, read, replaced, written) in self.compact_parts(taken, false).unwrap_or_default() {
             if let Some(read) = read
-                && let Ok(m) = compact::moved(&self.store, t, read, &replaced, &written).await
+                && let Ok(m) = compact::moved(&self.store, &self.catalog, t, read, &replaced, &written).await
             {
                 out.insert(t, m);
             }
@@ -312,7 +312,7 @@ impl Shared {
             let Some(read) = read else { continue };
             let moves = match pre.remove(&t) {
                 Some(m) => m,
-                None => compact::moved(&self.store, t, read, &replaced, &written).await?,
+                None => compact::moved(&self.store, &self.catalog, t, read, &replaced, &written).await?,
             };
             let q = Query {
                 filter: Some(format!("call_key IN (SELECT call_key FROM chains WHERE table_id = {})", t.0)),

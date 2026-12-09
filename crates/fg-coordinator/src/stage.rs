@@ -1,8 +1,10 @@
 //! Pure Value-Edge round staging (`Base`, `Staged`, `Change`, `stage`) committing `_commits/<seq:012>.cbor`
 //! via `StoreCatalog::commit` with pipelined per-table staging manifests.
 
-use crate::catalog::{Advance, Catalog, RoundRecord};
-use crate::tables::{FileKind, FileRef, group_key};
+use crate::{
+    catalog::{Advance, Catalog, RoundRecord},
+    tables::{FileKind, FileRef},
+};
 use arrow_array::RecordBatch;
 use arrow_schema::DataType;
 use fg_model::{
@@ -12,8 +14,10 @@ use fg_model::{
     record::*,
 };
 use fg_store::{commit::put_commit, objstore::Store};
-use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 #[derive(Clone, Debug)]
 pub struct Change {
@@ -129,7 +133,7 @@ pub(crate) async fn stage(
                         ops.push(CommitOp::AppendSource {
                             source_id: src.clone(),
                             seq: f.id.0,
-                            group: group_key(c.table, f.id),
+                            group: crate::tables::ref_group_key(c.table, f),
                         });
                     }
                     (f.id, None, None, serde_json::to_string(f.schema.as_ref()).ok())
@@ -228,6 +232,11 @@ pub(crate) async fn stage(
             }
         }
         next.insert(c.table, Base { head: Head { table_id: c.table, version: to, lance }, files: all_files });
+        let stats: Vec<_> = c
+            .files
+            .iter()
+            .flat_map(|f| f.stats.iter().map(move |(col, lo, hi)| (f.id, col.clone(), *lo, *hi)))
+            .collect();
         record.advances.push(Advance {
             table: c.table,
             from,
@@ -238,6 +247,7 @@ pub(crate) async fn stage(
             job: c.job,
             files,
             coverage,
+            stats,
         });
     }
     let commit = if ops.is_empty() {
@@ -263,75 +273,6 @@ pub(crate) async fn stage(
     Ok(Staged { record, next, commit })
 }
 
-async fn put_rewritten(
-    store: &Store,
-    catalog: &Catalog,
-    t: TableId,
-    mut f: File,
-    next: &RecordBatch,
-) -> Result<()> {
-    let wf = crate::tables::write_indexed(store, t, f.id, next, &[]).await?;
-    f.value_type = serde_json::to_string(wf.schema.as_ref()).ok();
-    (f.tail_start, f.tail_end, f.size) = (wf.tail.start, wf.tail.end, wf.size);
-    catalog.put(&[f]).await?;
-    crate::frag_cache::invalidate_frag_cache(store, t);
-    Ok(())
-}
-
-pub(crate) async fn rename_field(
-    store: &Store,
-    catalog: &Catalog,
-    t: TableId,
-    lance: u64,
-    from: &str,
-    to: Option<&str>,
-) -> Result<u64> {
-    let Some(h) = catalog.head(t).await? else { return Ok(lance) };
-    for f in catalog.files(t, h).await?.into_iter().filter(|f| f.id == f.fragment && f.retired.is_none()) {
-        let b = crate::tables::read_fragment(store, t, f.id).await?;
-        if b.schema().index_of(from).is_err() {
-            continue;
-        }
-        let (mut fields, mut cols) = (Vec::new(), Vec::new());
-        for (i, field) in b.schema().fields().iter().enumerate() {
-            if field.name() == from {
-                if let Some(new_name) = to {
-                    fields.push(std::sync::Arc::new((**field).clone().with_name(new_name)));
-                    cols.push(b.column(i).clone());
-                }
-            } else {
-                fields.push(field.clone());
-                cols.push(b.column(i).clone());
-            }
-        }
-        let next = RecordBatch::try_new(std::sync::Arc::new(arrow_schema::Schema::new(fields)), cols)?;
-        put_rewritten(store, catalog, t, f, &next).await?;
-    }
-    Ok(lance + 1)
-}
-
-pub(crate) async fn retype(
-    store: &Store,
-    catalog: &Catalog,
-    t: TableId,
-    lance: u64,
-    col: &str,
-    field: &arrow_schema::Field,
-) -> Result<u64> {
-    let Some(h) = catalog.head(t).await? else { return Ok(lance) };
-    for f in catalog.files(t, h).await?.into_iter().filter(|f| f.id == f.fragment && f.retired.is_none()) {
-        let b = crate::tables::read_fragment(store, t, f.id).await?;
-        let Ok(idx) = b.schema().index_of(col) else { continue };
-        let cast = fg_store::schema::cast(col, b.column(idx).as_ref(), field.data_type())?;
-        let (mut fields, mut cols) =
-            (b.schema().fields().iter().cloned().collect::<Vec<_>>(), b.columns().to_vec());
-        (fields[idx], cols[idx]) = (std::sync::Arc::new(field.clone()), cast);
-        let next = RecordBatch::try_new(std::sync::Arc::new(arrow_schema::Schema::new(fields)), cols)?;
-        put_rewritten(store, catalog, t, f, &next).await?;
-    }
-    Ok(lance + 1)
-}
-
 pub(crate) async fn rewrite_all<F, Fut>(
     store: &Store,
     catalog: &Catalog,
@@ -353,10 +294,10 @@ where
     if frags.is_empty() {
         return Ok(());
     }
-    let mut ids = alloc_ids(frags.len() as u64).await?;
-    let (mut new_files, mut retired) = (Vec::new(), Vec::new());
+    let (mut ids, mut new_files, mut retired) =
+        (alloc_ids(frags.len() as u64).await?, Vec::new(), Vec::new());
     for f in frags {
-        let raw = crate::tables::read_fragment(store, t, f.id).await?;
+        let raw = crate::tables::read_fragment_file(store, &f).await?;
         let b = crate::scan::filter_deleted(store, catalog, t, f.id, raw).await?;
         if b.num_rows() == 0 {
             retired.push((t, f.id));
@@ -374,13 +315,11 @@ where
             }
             Reshape::Recompute(_) if b.schema().index_of("__fg_h").is_ok() => {
                 let (idx, seed) = (b.schema().index_of("__fg_h").unwrap(), crate::jobs::now().0);
-                let mut builder =
-                    arrow_array::builder::FixedSizeBinaryBuilder::with_capacity(b.num_rows(), 16);
-                for i in 0..b.num_rows() {
-                    builder.append_value(fg_logic::keys::row_stamp(seed, i as u64).0)?;
-                }
+                let arr = arrow_array::FixedSizeBinaryArray::try_from_iter(
+                    (0..b.num_rows()).map(|i| fg_logic::keys::row_stamp(seed, i as u64).0),
+                )?;
                 let mut cs = b.columns().to_vec();
-                cs[idx] = std::sync::Arc::new(builder.finish());
+                cs[idx] = std::sync::Arc::new(arr);
                 RecordBatch::try_new(b.schema(), cs)?
             }
             _ => b,
@@ -389,9 +328,9 @@ where
         new_files.push(crate::tables::write_indexed(store, t, nid, &next, &[]).await?);
         retired.push((t, f.id));
     }
-    let change = Change { table: t, files: new_files, deletes: vec![], job: None };
+    let ch = [Change { table: t, files: new_files, deletes: vec![], job: None }];
     let staged =
-        stage(store, catalog, &[change], RoundRecord { retired, ..Default::default() }, &Default::default())
+        stage(store, catalog, &ch, RoundRecord { retired, ..Default::default() }, &Default::default())
             .await?;
     staged.land(store).await?;
     staged.record(store, catalog).await

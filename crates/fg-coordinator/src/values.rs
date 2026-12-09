@@ -310,3 +310,80 @@ impl HeadCache {
         self.0.lock().unwrap().remove(&t);
     }
 }
+
+pub(crate) async fn register_system_datasets(
+    ctx: &lance::deps::datafusion::prelude::SessionContext,
+    store: &fg_store::objstore::Store,
+    catalog: &crate::catalog::Catalog,
+) -> Result<()> {
+    use crate::sql_tbl::{BatchStream, parse_schema, table_provider_with_schema, table_schema_with};
+    use crate::tables::{CALLS, ERRORS, LOGS};
+    use arrow_array::RecordBatch;
+    use arrow_schema::{Field, Schema};
+    use lance::deps::datafusion::{
+        catalog::{TableProvider, streaming::StreamingTable},
+        common::TableReference,
+        physical_plan::streaming::PartitionStream,
+    };
+    let specs = [
+        (
+            ERRORS,
+            "job utf8?, op utf8?, call utf8?, attempts u32?, error_type utf8?, message utf8?, traceback utf8?, time ts?, _id utf8?, _pos pos?",
+        ),
+        (
+            CALLS,
+            "id utf8?, job utf8?, op utf8?, op_key utf8?, call_key utf8?, partition u32?, worker utf8?, attempt u32?, started ts?, finished ts?, status utf8?, rows_in u64?, rows_out u64?, rows_cached u64?, cursor utf8?, gpu_seconds f64?, wait_s f64?, blob_s f64?, worker_s f64?, transfer_s f64?, bytes_in u64?, bytes_out u64?, peak_ram_bytes u64?, peak_vram_bytes u64?, args utf8?, _id utf8?, _pos pos?",
+        ),
+        (
+            LOGS,
+            "job utf8?, op utf8?, worker utf8?, process utf8?, time ts?, stream utf8?, line utf8?, _id utf8?, _pos pos?",
+        ),
+    ];
+    for (full, cols) in specs {
+        let (short, canon) = (full.trim_start_matches("fg."), parse_schema(cols));
+        let head = match catalog.table_id(full).await? {
+            Some(t) => catalog.head(t).await?.map(|v| (t, v)),
+            None => None,
+        };
+        let p: std::sync::Arc<dyn TableProvider> = match head {
+            None => {
+                let st: std::sync::Arc<dyn PartitionStream> = std::sync::Arc::new(BatchStream(
+                    canon.clone(),
+                    vec![RecordBatch::new_empty(canon.clone())],
+                ));
+                std::sync::Arc::new(
+                    StreamingTable::try_new(canon, vec![st]).map_err(|e| Error::Failed(e.to_string()))?,
+                )
+            }
+            Some((t, v)) => {
+                let stored = table_schema_with(store, catalog, t, v, &[]).await?;
+                let by_name: BTreeMap<_, _> =
+                    stored.fields().iter().map(|f| (f.name().as_str(), f.as_ref())).collect();
+                let mut fields: Vec<Field> = canon
+                    .fields()
+                    .iter()
+                    .map(|cf| match by_name.get(cf.name().as_str()) {
+                        Some(sf) => (*sf).clone().with_nullable(sf.is_nullable() || cf.is_nullable()),
+                        None => (**cf).clone(),
+                    })
+                    .collect();
+                for sf in stored.fields() {
+                    if !fields.iter().any(|f| f.name() == sf.name()) {
+                        fields.push((**sf).clone().with_nullable(true));
+                    }
+                }
+                table_provider_with_schema(
+                    store,
+                    catalog,
+                    t,
+                    v,
+                    &[],
+                    std::sync::Arc::new(Schema::new(fields)),
+                )?
+            }
+        };
+        ctx.register_table(TableReference::partial("fg", short), p)
+            .map_err(|e| Error::Failed(e.to_string()))?;
+    }
+    Ok(())
+}

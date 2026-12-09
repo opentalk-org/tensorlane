@@ -305,8 +305,12 @@ impl Probe {
             graph.nodes.values().any(|n| matches!(n, fg_logic::ir::Node::Rows { over: Some(_), .. }));
         let lance = lease.lance.iter().find(|l| l.0 == lease.table).filter(|_| expands)?.1;
         let ids = lease.state.id_runs.iter().filter(|r| r.table == lease.table);
-        let path = |r: &fg_model::lease::RunRef| crate::storage::group_obj_path(r.table, r.file);
-        let runs = ids.map(|r| crate::storage::Run { path: path(r), tail: r.tail.clone() }).collect();
+        let path = |r: &fg_model::lease::RunRef| {
+            let g = r.group_hash.unwrap_or_else(|| crate::storage::group_key(r.table, r.file));
+            object_store::path::Path::from(fg_model::edge::group_path(g))
+        };
+        let runs =
+            ids.map(|r| crate::storage::Run { file: r.file, path: path(r), tail: r.tail.clone() }).collect();
         Some(Probe { store: store.clone(), runs, table: (lease.table, lance), voided: Default::default() })
     }
 
@@ -325,7 +329,7 @@ impl Probe {
         let mut keys: Vec<Key> = rows.iter().map(|r| r.0).collect();
         keys.sort();
         keys.dedup();
-        let found = crate::storage::keymap_lookup::<Row>(&self.store, &self.runs, &keys).await?;
+        let found = crate::storage::keymap_lookup_rows(&self.store, &self.runs, &keys).await?;
         let live = |r: &Row| !self.voided.contains(&(r.file, r.row));
         let hits: Vec<(Key, Row)> =
             keys.into_iter().zip(found).filter_map(|(k, r)| Some((k, r.filter(live)?))).collect();

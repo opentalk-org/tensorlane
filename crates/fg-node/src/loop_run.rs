@@ -311,3 +311,48 @@ pub(crate) fn ensure_sys_cols(
     }
     (*row_i += n as i64, Ok(RecordBatch::try_new(Arc::new(Schema::new(fs)), cs)?)).1
 }
+
+pub(crate) fn infer_fields(
+    files: &[fg_model::record::File],
+    merge: fn(&mut Vec<std::sync::Arc<arrow_schema::Field>>, &arrow_schema::Schema),
+) -> Result<Vec<std::sync::Arc<arrow_schema::Field>>> {
+    let (mut fields, mut seen) = (Vec::new(), std::collections::HashSet::new());
+    for f in files.iter().filter(|f| f.retired.is_none()) {
+        if f.id == f.fragment {
+            if let Some(m) = fg_store::ext_parquet::parse_ext(f) {
+                merge(&mut fields, fg_store::ext_parquet::table_schema(&m)?.as_ref());
+            } else if let Some(j) = f.value_type.as_deref().filter(|j| seen.insert((*j).to_owned())) {
+                let _ = serde_json::from_str::<arrow_schema::Schema>(j).map(|sc| merge(&mut fields, &sc));
+            }
+        } else if let (Some(c), Some(vt)) = (f.column_name.as_deref(), f.value_type.as_deref())
+            && seen.insert(format!("{c}:{vt}"))
+            && let Ok(fld) = fg_store::schema::field_of(c, Some(vt))
+        {
+            merge(&mut fields, &arrow_schema::Schema::new(vec![fld]));
+        }
+    }
+    Ok(fields)
+}
+
+pub(crate) fn align_batch(
+    batch: arrow_array::RecordBatch,
+    schema: &arrow_schema::SchemaRef,
+) -> Result<arrow_array::RecordBatch> {
+    if batch.schema() == *schema {
+        return Ok(batch);
+    }
+    let n = batch.num_rows();
+    let cols: Vec<arrow_array::ArrayRef> = schema
+        .fields()
+        .iter()
+        .map(|f| match batch.column_by_name(f.name()) {
+            Some(c) if c.data_type() == f.data_type() => Ok(c.clone()),
+            Some(c) if *c.data_type() == arrow_schema::DataType::Null => {
+                Ok(arrow_array::new_null_array(f.data_type(), n))
+            }
+            Some(c) => Ok(lance::deps::datafusion::arrow::compute::cast(c.as_ref(), f.data_type())?),
+            None => Ok(arrow_array::new_null_array(f.data_type(), n)),
+        })
+        .collect::<Result<_>>()?;
+    Ok(arrow_array::RecordBatch::try_new(schema.clone(), cols)?)
+}

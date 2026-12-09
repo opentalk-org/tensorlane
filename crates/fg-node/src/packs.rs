@@ -216,10 +216,29 @@ impl Publisher {
         Ok(())
     }
 
+    pub(crate) fn group_of(&self, file: FileId) -> Option<fg_model::ids::Key> {
+        self.unacked.lock().unwrap().iter().rev().find_map(|(_, p)| {
+            p.files.iter().find(|f| f.id == file).and_then(|f| {
+                f.extra.iter().find_map(|e| match e.map {
+                    fg_model::part::MapKind::Group(k) => Some(k),
+                    _ => None,
+                })
+            })
+        })
+    }
+
     async fn recast(&mut self, part: &mut Part) -> Result<()> {
         let Some(store) = self.store.clone() else { return Ok(()) };
         for f in &mut part.files {
-            let rows = storage::fragment_file(&store, self.table, f.id).await?;
+            let g = f
+                .extra
+                .iter()
+                .find_map(|e| match e.map {
+                    fg_model::part::MapKind::Group(k) => Some(k),
+                    _ => None,
+                })
+                .unwrap_or_else(|| storage::group_key(self.table, f.id));
+            let rows = storage::one_batch(fg_store::store::read_group(&store, g).await?)?;
             let rows = crate::feed::live::cast_up(&mut self.types, &rows)?;
             let written = storage::write_indexed(&store, self.table, f.id, &rows, &self.index).await?;
             *f = super::data_file(f.id, written);
@@ -326,6 +345,30 @@ pub(crate) fn prefetch_packs(store: &Store, batch: &arrow_array::RecordBatch) {
             async move { handle.await.ok().flatten() }.boxed().shared()
         });
     }
+}
+
+pub(crate) async fn keymap_lookup_rows(
+    store: &Store,
+    runs: &[crate::storage::Run],
+    keys: &[fg_model::ids::Key],
+) -> Result<Vec<Option<fg_model::formats::Row>>> {
+    let slices: Vec<_> = runs.iter().map(|r| (&r.path, r.tail.clone())).collect();
+    let hits = fg_store::lancefile::probe_lsm_slices_indexed(store, &slices, keys).await?;
+    Ok(hits
+        .into_iter()
+        .map(|h| match h {
+            Some((ri, fg_model::edge::IndexValue::Inline(b)))
+                if b.len() == <fg_model::formats::Row as fg_model::formats::Payload>::WIDTH =>
+            {
+                let mut r = <fg_model::formats::Row as fg_model::formats::Payload>::get(&b);
+                if r.file == FileId(0) {
+                    r.file = runs[ri].file;
+                }
+                Some(r)
+            }
+            _ => None,
+        })
+        .collect())
 }
 
 pub(crate) async fn keymap_lookup<P: fg_model::formats::Payload>(

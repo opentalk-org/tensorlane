@@ -125,19 +125,28 @@ impl StoreCatalog {
     pub(crate) async fn add_coordinator_live(&self, live: &mut std::collections::BTreeSet<String>) {
         use fg_model::edge::{edge_path, group_path};
         use fg_model::ids::{Domain, Key};
-        if let Ok(rows) = query("SELECT table_id, id, fragment FROM files WHERE retired IS NULL")
+        if let Ok(rows) = query("SELECT table_id, id, fragment, extra FROM files WHERE retired IS NULL")
             .fetch_all(&self.pool)
             .await
         {
             for r in rows {
                 let (t, id, frag) =
                     (r.get::<i64, _>(0) as u64, r.get::<i64, _>(1) as u64, r.get::<i64, _>(2) as u64);
-                let gk = Key::derive(Domain::Group, &[&t.to_le_bytes(), &id.to_le_bytes()]);
+                let extra: String = r.get(3);
+                let gh = serde_json::from_str::<Vec<fg_model::part::TailRun>>(&extra)
+                    .ok()
+                    .and_then(|rs| {
+                        rs.into_iter().find_map(|tr| match tr.map {
+                            fg_model::part::MapKind::Group(k) => Some(k),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_else(|| Key::derive(Domain::Group, &[&t.to_le_bytes(), &id.to_le_bytes()]));
                 if id == frag {
-                    live.insert(group_path(gk));
+                    live.insert(group_path(gh));
                 } else {
                     let ek = Key::derive(Domain::Cell, &[&t.to_le_bytes(), &id.to_le_bytes()]);
-                    live.insert(edge_path(ek, gk));
+                    live.insert(edge_path(ek, gh));
                 }
             }
         }

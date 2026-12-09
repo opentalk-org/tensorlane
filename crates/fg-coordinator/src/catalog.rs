@@ -26,6 +26,7 @@ pub(crate) struct Advance {
     pub(crate) job: Option<JobId>,
     pub(crate) files: Vec<File>,
     pub(crate) coverage: Vec<Coverage>,
+    pub(crate) stats: Vec<(FileId, String, f64, f64)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -383,18 +384,17 @@ impl Catalog {
 }
 
 async fn reserve_tx(tx: &mut sqlx::SqliteConnection, name: &str, n: u64) -> Result<Range<u64>> {
-    let cur: u64 = query("SELECT next FROM counters WHERE name=?1")
+    let cur = query("SELECT next FROM counters WHERE name=?1")
         .bind(name)
         .fetch_optional(&mut *tx)
         .await
         .map_err(failed("reserve"))?
         .map_or(1u64, |r| r.get::<i64, _>(0) as u64);
-    let end = cur + n;
     query("INSERT OR REPLACE INTO counters VALUES (?1, ?2)")
         .bind(name)
-        .bind(end as i64)
+        .bind((cur + n) as i64)
         .execute(&mut *tx)
         .await
         .map_err(failed("reserve"))?;
-    Ok(cur..end)
+    Ok(cur..cur + n)
 }

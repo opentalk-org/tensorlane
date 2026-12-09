@@ -228,9 +228,17 @@ pub async fn probe_lsm_slices(
     runs: &[(&Path, std::ops::Range<u64>)],
     keys: &[fg_model::ids::Key],
 ) -> Result<Vec<Option<fg_model::edge::IndexValue>>> {
+    Ok(probe_lsm_slices_indexed(store, runs, keys).await?.into_iter().map(|o| o.map(|(_, v)| v)).collect())
+}
+
+pub async fn probe_lsm_slices_indexed(
+    store: &Store,
+    runs: &[(&Path, std::ops::Range<u64>)],
+    keys: &[fg_model::ids::Key],
+) -> Result<Vec<Option<(usize, fg_model::edge::IndexValue)>>> {
     let mut out: Vec<Option<(usize, fg_model::edge::IndexValue)>> = vec![None; keys.len()];
     if keys.is_empty() || runs.is_empty() {
-        return Ok(vec![None; keys.len()]);
+        return Ok(out);
     }
     let url = store.url().as_str();
     let prepped: Vec<(u64, u64)> = keys.iter().map(|&k| crate::index::bloom_prep(k)).collect();
@@ -320,5 +328,5 @@ pub async fn probe_lsm_slices(
             }
         }
     }
-    Ok(out.into_iter().map(|o| o.map(|(_, v)| v)).collect())
+    Ok(out)
 }

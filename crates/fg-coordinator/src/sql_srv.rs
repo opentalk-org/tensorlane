@@ -340,7 +340,7 @@ pub(crate) mod classify {
     ) -> Result<BTreeMap<String, BTreeSet<(String, String)>>> {
         if !graph.nodes.values().any(|n| matches!(n, Node::View { .. })) {
             return Ok(BTreeMap::new());
-        } else if let Some(fast) = crate::tables::fast_check_view(store, catalog, graph).await? {
+        } else if let Some(fast) = crate::placement::fast_check_view(store, catalog, graph).await? {
             return Ok(fast);
         }
         let (mut pending, mut want, mut n_views) = (Pending::default(), BTreeSet::new(), 0usize);

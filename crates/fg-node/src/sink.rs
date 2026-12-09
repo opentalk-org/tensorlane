@@ -155,9 +155,10 @@ impl Sink {
                     self.publisher.flush().await?;
                     flushed = true;
                 }
-                let path = storage::group_obj_path(table, f);
+                let g = self.publisher.group_of(f).unwrap_or_else(|| storage::group_key(table, f));
+                let path = object_store::path::Path::from(fg_model::edge::group_path(g));
                 if self.store.head(&path).await?.is_some() {
-                    let batch = storage::fragment_file(&self.store, table, f).await?;
+                    let batch = storage::one_batch(fg_store::store::read_group(&self.store, g).await?)?;
                     let all = crate::zset::positions(&batch)?;
                     positions.extend(offs.into_iter().filter_map(|o| all.get(o as usize).cloned()));
                 }

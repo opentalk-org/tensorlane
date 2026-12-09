@@ -4,17 +4,15 @@
 use crate::{
     catalog::Catalog,
     scan::{attach_addr, deleted, fragment_schema},
-    tables::{CALLS, ERRORS, LOGS, read_cell_run, read_fragment},
+    tables::read_cell_run,
 };
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use df::{
     arrow::compute::{concat, concat_batches, filter_record_batch, take as arrow_take},
     catalog::{TableProvider, streaming::StreamingTable},
-    common::TableReference,
     error::DataFusionError,
     physical_plan::{stream::RecordBatchStreamAdapter, streaming::PartitionStream},
-    prelude::SessionContext,
 };
 use fg_model::{
     Error, Result,
@@ -87,13 +85,28 @@ impl PartitionStream for BatchStream {
     }
 }
 
-struct LazyVeStream {
-    store: Store,
-    catalog: Catalog,
-    table: TableId,
-    version: u64,
-    pending_cols: Vec<(String, Key)>,
-    schema: SchemaRef,
+pub(crate) struct LazyVeStream {
+    pub(crate) store: Store,
+    pub(crate) catalog: Catalog,
+    pub(crate) table: TableId,
+    pub(crate) version: u64,
+    pub(crate) pending_cols: Vec<(String, Key)>,
+    pub(crate) schema: SchemaRef,
+    pub(crate) zone_preds: Vec<(String, u8, f64)>,
+}
+
+impl LazyVeStream {
+    pub(crate) fn with_preds(&self, zone_preds: Vec<(String, u8, f64)>) -> Arc<dyn PartitionStream> {
+        Arc::new(Self {
+            store: self.store.clone(),
+            catalog: self.catalog.clone(),
+            table: self.table,
+            version: self.version,
+            pending_cols: self.pending_cols.clone(),
+            schema: self.schema.clone(),
+            zone_preds,
+        })
+    }
 }
 
 impl std::fmt::Debug for LazyVeStream {
@@ -106,7 +119,6 @@ type DelFn = Arc<dyn Fn(RowAddr) -> bool + Send + Sync>;
 
 struct StreamState {
     store: Store,
-    table: TableId,
     frags: std::vec::IntoIter<File>,
     files: Arc<Vec<File>>,
     recipes: Arc<Vec<Recipe>>,
@@ -121,19 +133,23 @@ impl PartitionStream for LazyVeStream {
         &self.schema
     }
     fn execute(&self, _: Arc<df::execution::TaskContext>) -> df::execution::SendableRecordBatchStream {
-        let (store, catalog, t, v, pending_cols, schema) = (
+        let (store, catalog, t, v, pending_cols, schema, zone_preds) = (
             self.store.clone(),
             self.catalog.clone(),
             self.table,
             self.version,
             self.pending_cols.clone(),
             self.schema.clone(),
+            self.zone_preds.clone(),
         );
         let init = async move {
             let files = catalog.files(t, v).await.map_err(|e| DataFusionError::External(e.into()))?;
             let recipes = catalog.recipes(t).await.map_err(|e| DataFusionError::External(e.into()))?;
-            let frags: Vec<File> =
+            let mut frags: Vec<File> =
                 files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()).cloned().collect();
+            if !zone_preds.is_empty() && !frags.is_empty() {
+                crate::frag_cache::prune_frags_by_stats(&catalog, t, &zone_preds, &mut frags).await;
+            }
             let fids: BTreeSet<FileId> = frags.iter().map(|f| f.id).collect();
             let del_fn =
                 deleted(&store, &catalog, t, &fids).await.map_err(|e| DataFusionError::External(e.into()))?;
@@ -146,7 +162,6 @@ impl PartitionStream for LazyVeStream {
                 .collect();
             let state = StreamState {
                 store,
-                table: t,
                 frags: frags.into_iter(),
                 files: Arc::new(files),
                 recipes: Arc::new(recipes),
@@ -188,7 +203,7 @@ async fn load_fragment_batch(st: &StreamState, f: &File) -> Result<Option<Record
         }
         attach_addr(concat_batches(&bs[0].schema(), &bs)?, f.id)?
     } else {
-        attach_addr(read_fragment(&st.store, st.table, f.id).await?, f.id)?
+        attach_addr(crate::tables::read_fragment_file(&st.store, f).await?, f.id)?
     };
     let addrs_pre = b.column_by_name("_rowaddr").and_then(|c| c.as_any().downcast_ref::<UInt64Array>());
     let keep: Vec<bool> = (0..b.num_rows())
@@ -308,13 +323,14 @@ pub(crate) fn table_provider_with_schema(
     pending_cols: &[(String, Key)],
     schema: SchemaRef,
 ) -> Result<Arc<dyn TableProvider>> {
-    let st: Arc<dyn PartitionStream> = Arc::new(LazyVeStream {
+    let st = Arc::new(LazyVeStream {
         store: store.clone(),
         catalog: catalog.clone(),
         table: t,
         version: v,
         pending_cols: pending_cols.to_vec(),
         schema: schema.clone(),
+        zone_preds: vec![],
     });
     Ok(Arc::new(crate::blobs::VeTable { schema, stream: st, meta: Some((catalog.clone(), t, v)) }))
 }
@@ -338,60 +354,4 @@ pub(crate) async fn table_provider(
 }
 
 pub(crate) use crate::tables::parse_schema;
-
-pub(crate) async fn register_system_datasets(
-    ctx: &SessionContext,
-    store: &Store,
-    catalog: &Catalog,
-) -> Result<()> {
-    let specs = [
-        (
-            ERRORS,
-            "job utf8?, op utf8?, call utf8?, attempts u32?, error_type utf8?, message utf8?, traceback utf8?, time ts?, _id utf8?, _pos pos?",
-        ),
-        (
-            CALLS,
-            "id utf8?, job utf8?, op utf8?, op_key utf8?, call_key utf8?, partition u32?, worker utf8?, attempt u32?, started ts?, finished ts?, status utf8?, rows_in u64?, rows_out u64?, rows_cached u64?, cursor utf8?, gpu_seconds f64?, wait_s f64?, blob_s f64?, worker_s f64?, transfer_s f64?, bytes_in u64?, bytes_out u64?, peak_ram_bytes u64?, peak_vram_bytes u64?, args utf8?, _id utf8?, _pos pos?",
-        ),
-        (
-            LOGS,
-            "job utf8?, op utf8?, worker utf8?, process utf8?, time ts?, stream utf8?, line utf8?, _id utf8?, _pos pos?",
-        ),
-    ];
-    for (full, cols) in specs {
-        let (short, canon) = (full.trim_start_matches("fg."), parse_schema(cols));
-        let head = match catalog.table_id(full).await? {
-            Some(t) => catalog.head(t).await?.map(|v| (t, v)),
-            None => None,
-        };
-        let p: Arc<dyn TableProvider> = match head {
-            None => {
-                let st: Arc<dyn PartitionStream> =
-                    Arc::new(BatchStream(canon.clone(), vec![RecordBatch::new_empty(canon.clone())]));
-                Arc::new(StreamingTable::try_new(canon, vec![st]).map_err(|e| Error::Failed(e.to_string()))?)
-            }
-            Some((t, v)) => {
-                let stored = table_schema_with(store, catalog, t, v, &[]).await?;
-                let by_name: BTreeMap<_, _> =
-                    stored.fields().iter().map(|f| (f.name().as_str(), f.as_ref())).collect();
-                let mut fields: Vec<Field> = canon
-                    .fields()
-                    .iter()
-                    .map(|cf| match by_name.get(cf.name().as_str()) {
-                        Some(sf) => (*sf).clone().with_nullable(sf.is_nullable() || cf.is_nullable()),
-                        None => (**cf).clone(),
-                    })
-                    .collect();
-                for sf in stored.fields() {
-                    if !fields.iter().any(|f| f.name() == sf.name()) {
-                        fields.push((**sf).clone().with_nullable(true));
-                    }
-                }
-                table_provider_with_schema(store, catalog, t, v, &[], Arc::new(Schema::new(fields)))?
-            }
-        };
-        ctx.register_table(TableReference::partial("fg", short), p)
-            .map_err(|e| Error::Failed(e.to_string()))?;
-    }
-    Ok(())
-}
+pub(crate) use crate::values::register_system_datasets;

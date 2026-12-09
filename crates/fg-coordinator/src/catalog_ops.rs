@@ -284,6 +284,16 @@ impl Catalog {
         }
         let mask = fg_logic::value_edge::all_mask();
         for a in advances {
+            for (fid, col, lo, hi) in &a.stats {
+                let _ = query("INSERT OR REPLACE INTO group_stats VALUES (?1,?2,?3,?4,?5)")
+                    .bind(a.table)
+                    .bind(*fid)
+                    .bind(col)
+                    .bind(*lo)
+                    .bind(*hi)
+                    .execute(&mut *tx)
+                    .await;
+            }
             if a.coverage.is_empty() && a.job.is_none() {
                 continue;
             }
@@ -322,8 +332,10 @@ impl Catalog {
                     let canon = km.canon_fn(c.op_key);
                     let col_done =
                         Key::derive(fg_model::ids::Domain::Edge, &[&c.recipe.0, c.column_name.as_bytes()]);
+                    let tbl_done =
+                        Key::derive(fg_model::ids::Domain::Edge, &[&a.table.0.to_le_bytes(), &canon.0]);
                     if let Ok(old_rs) = query(
-                        "SELECT DISTINCT recipe FROM recipes WHERE table_id=?1 AND column_name=?2 AND recipe != ?3",
+                        "SELECT DISTINCT recipe, op_key FROM recipes WHERE table_id=?1 AND column_name=?2 AND recipe != ?3",
                     )
                     .bind(a.table)
                     .bind(&c.column_name)
@@ -333,30 +345,23 @@ impl Catalog {
                     {
                         for r in old_rs {
                             if let Ok(ork) = r.try_get::<Key, _>(0) {
-                                let stale = Key::derive(
-                                    fg_model::ids::Domain::Edge,
-                                    &[&ork.0, c.column_name.as_bytes()],
-                                );
+                                let stale = Key::derive(fg_model::ids::Domain::Edge, &[&ork.0, c.column_name.as_bytes()]);
                                 let _ = query("DELETE FROM supergroup_done WHERE supergroup=?1 AND canon_fn=?2")
-                                    .bind(sg.to_string())
-                                    .bind(stale.to_string())
-                                    .execute(&mut *tx)
-                                    .await;
+                                    .bind(sg.to_string()).bind(stale.to_string()).execute(&mut *tx).await;
+                            }
+                            if let Ok(ook) = r.try_get::<Key, _>(1) {
+                                let st = Key::derive(fg_model::ids::Domain::Edge, &[&a.table.0.to_le_bytes(), &km.canon_fn(ook).0]);
+                                let _ = query("DELETE FROM supergroup_done WHERE supergroup=?1 AND canon_fn=?2")
+                                    .bind(sg.to_string()).bind(st.to_string()).execute(&mut *tx).await;
                             }
                         }
                     }
-                    for done_key in [canon, col_done] {
+                    for done_key in [canon, col_done, tbl_done] {
                         let cur: Option<Vec<u8>> = query(
                             "SELECT done_bits FROM supergroup_done WHERE supergroup=?1 AND canon_fn=?2 AND mask=?3 AND del_seq=0",
                         )
-                        .bind(sg.to_string())
-                        .bind(done_key.to_string())
-                        .bind(mask.to_string())
-                        .fetch_optional(&mut *tx)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|r| r.get(0));
+                        .bind(sg.to_string()).bind(done_key.to_string()).bind(mask.to_string())
+                        .fetch_optional(&mut *tx).await.ok().flatten().map(|r| r.get(0));
                         let mut bits = cur
                             .and_then(|b| b.try_into().ok().map(fg_model::edge::DoneBits))
                             .unwrap_or_default();
@@ -371,15 +376,15 @@ impl Catalog {
                     }
                 }
             }
-            if let Some(jid) = a.job {
-                let snap: Vec<(u64, String, u64)> = sgs.iter().map(|g| (g.0, g.1.to_string(), g.2)).collect();
-                if let Ok(raw) = serde_json::to_vec(&snap) {
-                    let _ = query("INSERT OR IGNORE INTO runs VALUES (?1, 'default', ?2, NULL, 0)")
-                        .bind(jid.to_string())
-                        .bind(raw)
-                        .execute(&mut *tx)
-                        .await;
-                }
+            if let Some(jid) = a.job
+                && let Ok(raw) =
+                    serde_json::to_vec(&sgs.iter().map(|g| (g.0, g.1.to_string(), g.2)).collect::<Vec<_>>())
+            {
+                let _ = query("INSERT OR IGNORE INTO runs VALUES (?1, 'default', ?2, NULL, 0)")
+                    .bind(jid.to_string())
+                    .bind(raw)
+                    .execute(&mut *tx)
+                    .await;
             }
         }
     }

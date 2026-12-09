@@ -2,7 +2,7 @@
 
 use crate::catalog::Catalog;
 use crate::catalog_put::CatalogEdit;
-use crate::tables::{FileRef, Reinsert, edge_obj_path, group_obj_path, read_fragment, write_indexed};
+use crate::tables::{FileRef, Reinsert, edge_obj_path, file_group_key, ref_group_key, write_indexed};
 use arrow_schema::DataType;
 use fg_model::fleet::Op;
 use fg_model::formats::Loc;
@@ -145,14 +145,13 @@ pub(crate) mod compact {
         mut ids: Range<u64>,
         index: &[String],
     ) -> Result<Compacted> {
-        let frags: Vec<FileId> =
-            files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()).map(|f| f.id).collect();
+        let frags: Vec<&File> = files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()).collect();
         if frags.is_empty() {
             return Ok(Compacted::default());
         }
         let mut bs = Vec::with_capacity(frags.len());
-        for fid in frags {
-            bs.push(read_fragment(store, table, fid).await?);
+        for f in frags {
+            bs.push(crate::tables::read_fragment_file(store, f).await?);
         }
         let merged = concat_batches(&bs[0].schema(), &bs)?;
         let id =
@@ -184,14 +183,23 @@ pub(crate) mod compact {
 
     pub(crate) async fn moved(
         store: &Store,
+        catalog: &Catalog,
         t: TableId,
         _v: u64,
         replaced: &[FileId],
         written: &[FileRef],
     ) -> Result<Moves> {
+        let head = catalog.head(t).await?.unwrap_or(0);
+        let cur = catalog.files(t, head).await.unwrap_or_default();
         let mut by_id: BTreeMap<String, RowAddr> = BTreeMap::new();
         for &fid in replaced {
-            let Ok(b) = read_fragment(store, t, fid).await else { continue };
+            let g = cur
+                .iter()
+                .find(|f| f.id == fid)
+                .map(file_group_key)
+                .unwrap_or_else(|| crate::tables::group_key(t, fid));
+            let Ok(bs) = fg_store::store::read_group(store, g).await else { continue };
+            let Ok(b) = crate::tables::one_batch(bs) else { continue };
             let Some(ids) =
                 b.column_by_name("_id").and_then(|c| c.as_any().downcast_ref::<arrow_array::StringArray>())
             else {
@@ -205,7 +213,8 @@ pub(crate) mod compact {
         }
         let mut map = BTreeMap::new();
         for f in written {
-            let Ok(b) = read_fragment(store, t, f.id).await else { continue };
+            let Ok(bs) = fg_store::store::read_group(store, ref_group_key(t, f)).await else { continue };
+            let Ok(b) = crate::tables::one_batch(bs) else { continue };
             let Some(ids) =
                 b.column_by_name("_id").and_then(|c| c.as_any().downcast_ref::<arrow_array::StringArray>())
             else {
@@ -277,7 +286,7 @@ pub(crate) mod gc {
         let mut owned_map: BTreeMap<String, i64> = live.iter().map(|c| (c.clone(), 0)).collect();
         for f in catalog.rows::<File>(Query::default()).await? {
             let p = if f.id == f.fragment {
-                group_obj_path(f.table_id, f.id)
+                object_store::path::Path::from(fg_model::edge::group_path(crate::tables::file_group_key(&f)))
             } else {
                 edge_obj_path(f.table_id, f.id)
             }

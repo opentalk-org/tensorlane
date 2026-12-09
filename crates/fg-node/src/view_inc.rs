@@ -20,7 +20,7 @@ use fg_model::{
     record::{File, Recipe},
     wire::{Mark, Msg},
 };
-use fg_store::{compact::probe_lsm_slices, objstore::Store};
+use fg_store::objstore::Store;
 use futures::{TryStreamExt, future::BoxFuture};
 use lance::deps::datafusion as df;
 use object_store::path::Path as ObjPath;
@@ -166,28 +166,27 @@ impl IncViewDriver {
         Ok(bs)
     }
 
-    async fn probe_ids(
-        &self,
-        tid: TableId,
-        files: &[File],
-        ids: &BTreeSet<String>,
-    ) -> Result<BTreeMap<FileId, Vec<u32>>> {
+    async fn probe_ids(&self, files: &[File], ids: &BTreeSet<String>) -> Result<BTreeMap<FileId, Vec<u32>>> {
         let paths: Vec<_> = files
             .iter()
             .filter(|f| f.id == f.fragment && f.retired.is_none())
             .map(|f| {
-                (ObjPath::from(group_path(crate::storage::group_key(tid, f.id))), f.tail_start..f.tail_end)
+                (f.id, ObjPath::from(group_path(crate::storage::file_group_key(f))), f.tail_start..f.tail_end)
             })
             .collect();
-        let slices: Vec<_> = paths.iter().map(|(p, r)| (p, r.clone())).collect();
+        let slices: Vec<_> = paths.iter().map(|(_, p, r)| (p, r.clone())).collect();
         let keys: Vec<Key> = ids.iter().map(|id| fg_store::index::id_key(id)).collect();
         let mut by_file: BTreeMap<FileId, Vec<u32>> = BTreeMap::new();
-        for v in probe_lsm_slices(&self.store, &slices, &keys).await?.into_iter().flatten() {
+        let raw = fg_store::lancefile::probe_lsm_slices_indexed(&self.store, &slices, &keys).await?;
+        for (ri, v) in raw.into_iter().flatten() {
             if let IndexValue::Inline(b) = v
                 && b.len() == Row::WIDTH
             {
                 let r = Row::get(&b);
-                by_file.entry(r.file).or_default().push(r.row);
+                by_file
+                    .entry(if r.file == FileId(0) { paths[ri].0 } else { r.file })
+                    .or_default()
+                    .push(r.row);
             }
         }
         Ok(by_file)
@@ -199,13 +198,12 @@ impl IncViewDriver {
         ids: &BTreeSet<String>,
         cols: Option<&BTreeSet<String>>,
     ) -> Result<Vec<RecordBatch>> {
-        if ids.is_empty() {
-            return Ok(vec![]);
-        }
-        let Some(&(_, _, head_lance, ref files, ref recipes)) = self.files_by.get(&tid) else {
+        let Some(&(_, _, head_lance, ref files, ref recipes)) =
+            (!ids.is_empty()).then(|| self.files_by.get(&tid)).flatten()
+        else {
             return Ok(vec![]);
         };
-        let by_file = self.probe_ids(tid, files, ids).await?;
+        let by_file = self.probe_ids(files, ids).await?;
         if by_file.is_empty() {
             return Ok(vec![]);
         }
@@ -261,7 +259,7 @@ impl IncViewDriver {
         if let Some((_, own_files)) =
             (!gone_ids.is_empty()).then(|| sink.own_lance.get(&self.output.0).cloned()).flatten()
         {
-            for (fid, offs) in self.probe_ids(self.output.0, &own_files, &gone_ids).await? {
+            for (fid, offs) in self.probe_ids(&own_files, &gone_ids).await? {
                 sink.void(fid, offs);
             }
         }
@@ -365,16 +363,17 @@ impl Driver for IncViewDriver {
                         continue;
                     }
                     let mut b = ensure_sys_cols(&b, self.block, &mut self.row_i)?;
-                    let mut ids = BTreeSet::new();
-                    if let Some(c) = b.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()) {
-                        (0..c.len()).filter(|&i| !c.is_null(i)).for_each(|i| {
-                            ids.insert(c.value(i).to_owned());
-                        });
-                    }
+                    let ids: BTreeSet<String> = b
+                        .column_by_name("_id")
+                        .and_then(|c| c.as_string_opt::<i32>())
+                        .map(|c| {
+                            (0..c.len()).filter(|&i| !c.is_null(i)).map(|i| c.value(i).to_owned()).collect()
+                        })
+                        .unwrap_or_default();
                     if let Some((hl, ref own_files)) = own
                         && !ids.is_empty()
                     {
-                        let by = self.probe_ids(self.output.0, own_files, &ids).await?;
+                        let by = self.probe_ids(own_files, &ids).await?;
                         if !by.is_empty() {
                             b = crate::feed::merge::replace_emitted(
                                 (&self.store, self.output.0, hl, own_files),

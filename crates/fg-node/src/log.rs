@@ -1,21 +1,24 @@
 //! Value-Edge commit-log replay cache, `DelBitmap` merging/filtering, `take`, `version_diff`, and streaming `scan_after`.
-use crate::scan::{attach_addr, fragment_file};
+use crate::scan::{attach_addr, read_fragment_file};
 use crate::storage::{FileRef, group_key, one_batch, write_indexed};
 use arrow_array::{Array, BooleanArray, ListArray, RecordBatch, UInt64Array, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use df::arrow::compute::{concat_batches, filter_record_batch};
-use fg_model::edge::{CommitOp, DelBitmap, commit_path};
-use fg_model::ids::{FileId, Key, Pos, RowAddr, TableId};
-use fg_model::record::File;
-use fg_model::{Error, Result};
-use fg_store::objstore::Store;
-use fg_store::{commit, store};
+use fg_model::{
+    Error, Result,
+    edge::{CommitOp, DelBitmap, commit_path},
+    ids::{FileId, Key, Pos, RowAddr, TableId},
+    record::File,
+};
+use fg_store::{commit, objstore::Store, store};
 use futures::{StreamExt, stream::BoxStream};
 use lance::deps::datafusion as df;
 use object_store::path::Path;
-use std::collections::{BTreeMap, HashMap};
-use std::ops::{Range, RangeInclusive};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::{Range, RangeInclusive},
+    sync::{Arc, Mutex, OnceLock},
+};
 #[derive(Clone, Debug, Default)]
 pub(crate) struct VersionDiff {
     pub(crate) added: Vec<FileId>,
@@ -75,7 +78,11 @@ async fn fetch_commits(store: &Store, range: RangeInclusive<u64>) -> Result<Vec<
     Ok(out)
 }
 
-async fn table_groups(store: &Store, table: TableId, v: u64) -> Result<Vec<(FileId, Key, DelBitmap)>> {
+pub(super) async fn table_groups(
+    store: &Store,
+    table: TableId,
+    v: u64,
+) -> Result<Vec<(FileId, Key, DelBitmap)>> {
     if v == 0 {
         return Ok(vec![]);
     }
@@ -361,7 +368,7 @@ pub(crate) async fn compact_fragments(
 ) -> Result<Vec<FileRef>> {
     let (mut bs, mut offs, mut total) = (Vec::new(), std::collections::BTreeMap::new(), 0u32);
     for f in files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()) {
-        let b = fragment_file(store, table, f.id).await?;
+        let b = read_fragment_file(store, f).await?;
         offs.insert(f.id, total);
         total += b.num_rows() as u32;
         bs.push(b);
@@ -377,24 +384,3 @@ pub(crate) async fn compact_fragments(
 
 #[cfg(test)]
 pub(crate) use crate::zset::commit_fragment;
-pub(super) fn infer_fields(
-    files: &[File],
-    merge: fn(&mut Vec<Arc<Field>>, &Schema),
-) -> Result<Vec<Arc<Field>>> {
-    let (mut fields, mut seen) = (Vec::new(), std::collections::HashSet::new());
-    for f in files.iter().filter(|f| f.retired.is_none()) {
-        if f.id == f.fragment {
-            if let Some(m) = fg_store::ext_parquet::parse_ext(f) {
-                merge(&mut fields, fg_store::ext_parquet::table_schema(&m)?.as_ref());
-            } else if let Some(j) = f.value_type.as_deref().filter(|j| seen.insert((*j).to_owned())) {
-                let _ = serde_json::from_str::<Schema>(j).map(|sc| merge(&mut fields, &sc));
-            }
-        } else if let (Some(c), Some(vt)) = (f.column_name.as_deref(), f.value_type.as_deref())
-            && seen.insert(format!("{c}:{vt}"))
-        {
-            let _ = fg_store::schema::field_of(c, Some(vt))
-                .map(|fld| merge(&mut fields, &Schema::new(vec![fld])));
-        }
-    }
-    Ok(fields)
-}

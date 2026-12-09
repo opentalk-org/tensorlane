@@ -356,6 +356,7 @@ async fn tag_pins_job_and_resolves_for_version_as_of() {
         job: Some(job),
         files,
         coverage: vec![],
+        stats: vec![],
     };
     c.0.catalog
         .commit(&crate::catalog::RoundRecord { round: 1, advances: vec![adv], ..Default::default() })

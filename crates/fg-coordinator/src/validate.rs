@@ -124,11 +124,12 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Lo
         let keys: Vec<_> =
             BTreeSet::from_iter(slices.into_iter().flatten().map(|r| r.0)).into_iter().collect();
         let run = |f: &&File| Run {
-            path: tables::file_path(store, t, &format!("f{}", f.id.0)),
+            file: f.id,
+            path: object_store::path::Path::from(fg_model::edge::group_path(tables::file_group_key(f))),
             tail: f.tail_start..f.tail_end,
         };
         let runs: Vec<Run> = newer.iter().map(run).collect();
-        let mut found = tables::keymap_lookup::<Row>(store, &runs, &keys).await?;
+        let mut found = tables::keymap_lookup_rows(store, &runs, &keys).await?;
         let version: BTreeMap<FileId, u64> = newer.iter().map(|f| (f.id, f.version)).collect();
         let files = found.iter().flatten().map(|r| r.file).collect();
         let del = scan::deleted(store, catalog, t, &files).await?;

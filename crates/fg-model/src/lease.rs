@@ -174,12 +174,14 @@ pub struct RunRef {
     pub size: u64,
     pub value_type: Option<String>,
     pub rows: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_hash: Option<Key>,
 }
 
 impl RunRef {
     pub fn of(f: &File) -> RunRef {
-        let (tail, value_type) = (f.tail_start..f.tail_end, f.value_type.clone());
-        RunRef { table: f.table_id, file: f.id, tail, size: f.size, value_type, rows: f.rows }
+        let (tail, value_type, group_hash) = (f.tail_start..f.tail_end, f.value_type.clone(), f.group_hash());
+        RunRef { table: f.table_id, file: f.id, tail, size: f.size, value_type, rows: f.rows, group_hash }
     }
 }
 

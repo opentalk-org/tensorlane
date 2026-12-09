@@ -143,7 +143,18 @@ pub(crate) async fn schema_edit(
 
 pub(crate) fn edit_advance(t: TableId, head: u64, lance: Option<u64>) -> Advance {
     let (from, to, kind) = (Some(head), head + 1, fg_model::record::VersionKind::Edit);
-    Advance { table: t, from, to, lance, kind, rows: 0, job: None, files: vec![], coverage: vec![] }
+    Advance {
+        table: t,
+        from,
+        to,
+        lance,
+        kind,
+        rows: 0,
+        job: None,
+        files: vec![],
+        coverage: vec![],
+        stats: vec![],
+    }
 }
 
 pub(crate) async fn ordered(

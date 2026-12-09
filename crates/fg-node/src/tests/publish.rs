@@ -113,7 +113,9 @@ async fn new_rows_are_files_and_their_ids_go_before_the_part() {
     assert_eq!(hashes, want, "sorted, one per id: emit dedupe drops the second b");
     let [file] = &part.files[..] else { panic!("one fragment") };
     assert_eq!((file.id, file.rows, part.cells.len()), (f, 3, 0));
-    assert!(file.columns.iter().any(|c| c.0 == "_pos") && file.extra.len() == 1, "{:?}", file.extra);
+    let ix_count =
+        file.extra.iter().filter(|e| matches!(e.map, fg_model::part::MapKind::Index { .. })).count();
+    assert!(file.columns.iter().any(|c| c.0 == "_pos") && ix_count == 1, "{:?}", file.extra);
     let (mut p, _coordinator, _node) = publisher().await; // an `_id` at two positions fails (O6)
     let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![1, 0]), Pos(vec![1, 1]), Pos(vec![1, 2])]));
     let parent: ArrayRef = Arc::new(StringArray::from(vec!["p", "q", "r"]));

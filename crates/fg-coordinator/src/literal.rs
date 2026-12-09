@@ -11,7 +11,6 @@ use crate::tables::{self as tables, Change, FileRef};
 use crate::validate::{Fit, fit};
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema};
-use fg_model::formats::Row;
 use fg_model::ids::{Key, Pos, RowAddr, TableId};
 use fg_model::rpc::TableOptions;
 use fg_model::wire::{Mark, Msg};
@@ -193,7 +192,7 @@ impl Seen {
     ) -> Result<()> {
         let (ids, repeated) =
             (ids(tail)?, |id: &str| Error::Invalid(format!("the literal repeats the id {id:?}")));
-        let written = tables::keymap_lookup::<Row>(cx.store, &self.runs, keys).await?;
+        let written = tables::keymap_lookup_rows(cx.store, &self.runs, keys).await?;
         let writing = |k: &Key| self.writing.iter().any(|w| w.contains(k));
         if let Some(i) = (0..keys.len()).find(|&i| written[i].is_some() || writing(&keys[i])) {
             return Err(repeated(ids[i]));

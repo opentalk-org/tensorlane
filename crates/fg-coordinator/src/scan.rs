@@ -2,8 +2,9 @@
 //! `scan_after`, `addressed`, `rename_field`, `retype`, and `rewrite_all`.
 
 use crate::catalog::Catalog;
-pub(crate) use crate::stage::{rename_field, retype, rewrite_all};
-use crate::tables::{group_key, read_fragment};
+pub(crate) use crate::rows::{rename_field, retype};
+pub(crate) use crate::stage::rewrite_all;
+use crate::tables::group_key;
 use arrow_array::{ArrayRef, BooleanArray, ListArray, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use fg_model::Result;
@@ -210,13 +211,14 @@ pub(crate) async fn by_id(
         return Ok(None);
     }
     let Some(h) = catalog.head(t).await? else { return Ok(None) };
-    Ok(Some(take(store, t, h, &addrs, &[]).await?))
+    Ok(Some(take(store, catalog, t, h, &addrs, &[]).await?))
 }
 
 pub(crate) async fn take(
     store: &Store,
+    catalog: &Catalog,
     table: TableId,
-    _v: u64,
+    v: u64,
     addrs: &[RowAddr],
     cols: &[&str],
 ) -> Result<RecordBatch> {
@@ -227,11 +229,20 @@ pub(crate) async fn take(
     for (pos, a) in addrs.iter().enumerate() {
         by_file.entry(a.file()).or_default().push((pos, u64::from(*a) as u32));
     }
+    let gmap: HashMap<FileId, Key> = catalog
+        .files(table, v)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| f.id == f.fragment)
+        .map(|f| (f.id, crate::tables::file_group_key(&f)))
+        .collect();
     let lance_cols: Vec<&str> = cols.iter().copied().filter(|&c| c != "_rowaddr").collect();
     let mut taken: Vec<(usize, RecordBatch)> = Vec::with_capacity(addrs.len());
     for (fid, items) in by_file {
         let rows: Vec<u32> = items.iter().map(|&(_, r)| r).collect();
-        let b = store::take_group_rows(store, group_key(table, fid), &rows, &lance_cols).await?;
+        let gk = gmap.get(&fid).copied().unwrap_or_else(|| group_key(table, fid));
+        let b = store::take_group_rows(store, gk, &rows, &lance_cols).await?;
         let addrs_col: Vec<u64> = rows.iter().map(|&r| u64::from(RowAddr::new(fid, r))).collect();
         let b = if b.schema().index_of("_rowaddr").is_ok() {
             b
@@ -274,7 +285,7 @@ pub(crate) async fn version_diff(
     let after = table_groups(store, catalog, t, now).await?;
     let mut added = Vec::new();
     let mut deleted = Vec::new();
-    for (fid, _, after_del) in after {
+    for (fid, g, after_del) in after {
         if !before.contains_key(&fid) {
             added.push(fid);
         }
@@ -285,7 +296,7 @@ pub(crate) async fn version_diff(
         };
         let newly: Vec<u32> = after_offs.difference(&before_offs).copied().collect();
         if !newly.is_empty() {
-            let b = read_fragment(store, t, fid).await?;
+            let b = crate::tables::one_batch(store::read_group(store, g).await?)?;
             if let Some(list) = b.column_by_name("_pos").and_then(|c| c.as_any().downcast_ref::<ListArray>())
             {
                 for off in newly {
@@ -323,7 +334,7 @@ pub(crate) async fn scan_after(
         loop {
             let f = frags.next()?;
             let res = async {
-                let mut b = attach_addr(read_fragment(&store, table, f.id).await?, f.id)?;
+                let mut b = attach_addr(crate::tables::read_fragment_file(&store, &f).await?, f.id)?;
                 let keep: Vec<bool> = (0..b.num_rows()).map(|i| !del(RowAddr::new(f.id, i as u32))).collect();
                 if !keep.iter().all(|&k| k) {
                     b = filter_record_batch(&b, &BooleanArray::from(keep))?;

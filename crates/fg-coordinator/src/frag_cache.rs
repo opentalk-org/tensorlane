@@ -80,7 +80,20 @@ impl Catalog {
                         }
                         let fid = FileId(r.get::<i64, _>(0) as u64);
                         let (ts, te) = (r.get::<i64, _>(1) as u64, r.get::<i64, _>(2) as u64);
-                        c.runs.push(Run { path: crate::tables::group_obj_path(t, fid), tail: ts..te });
+                        let gh = serde_json::from_str::<Vec<fg_model::part::TailRun>>(&extra)
+                            .ok()
+                            .and_then(|rs| {
+                                rs.into_iter().find_map(|tr| match tr.map {
+                                    fg_model::part::MapKind::Group(k) => Some(k),
+                                    _ => None,
+                                })
+                            })
+                            .unwrap_or_else(|| crate::tables::group_key(t, fid));
+                        c.runs.push(Run {
+                            file: fid,
+                            path: object_store::path::Path::from(fg_model::edge::group_path(gh)),
+                            tail: ts..te,
+                        });
                         if let Some(ref mut set) = c.known_ids {
                             let wk = (key.0.clone(), t, fid);
                             match WRITTEN_IDS.get_or_init(Default::default).lock().unwrap().remove(&wk) {
@@ -117,7 +130,9 @@ impl Catalog {
         let mut seen_json = HashSet::new();
         let mut last_json = None;
         for f in files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()) {
-            runs.push(Run { path: crate::tables::group_obj_path(t, f.id), tail: f.tail_start..f.tail_end });
+            let path =
+                object_store::path::Path::from(fg_model::edge::group_path(crate::tables::file_group_key(f)));
+            runs.push(Run { file: f.id, path, tail: f.tail_start..f.tail_end });
             if let Some(meta) = fg_store::ext_parquet::parse_ext(f) {
                 schemas.push(fg_store::ext_parquet::table_schema(&meta)?.as_ref().clone());
             } else if let Some(json) = f.value_type.as_deref() {
@@ -131,7 +146,7 @@ impl Catalog {
         }
         if schemas.is_empty()
             && let Some(f) = files.iter().rev().find(|f| f.id == f.fragment && f.retired.is_none())
-            && let Ok(b) = crate::tables::read_fragment(store, t, f.id).await
+            && let Ok(b) = crate::tables::read_fragment_file(store, f).await
         {
             schemas.push(b.schema().as_ref().clone());
         }
@@ -243,7 +258,7 @@ impl Catalog {
         if need.is_empty() {
             return Ok(vec![None; keys.len()]);
         }
-        crate::tables::keymap_lookup::<Row>(store, &need, keys).await
+        crate::tables::keymap_lookup_rows(store, &need, keys).await
     }
 }
 
@@ -332,4 +347,38 @@ pub(crate) fn leases_list(
         item.clone(),
         Arc::new(ListArray::try_new(item, OffsetBuffer::new(offs.into()), Arc::new(st), None)?),
     ))
+}
+
+pub(crate) async fn prune_frags_by_stats(
+    cat: &crate::catalog::Catalog,
+    t: fg_model::ids::TableId,
+    preds: &[(String, u8, f64)],
+    frags: &mut Vec<fg_model::record::File>,
+) {
+    use sqlx::Row;
+    let Ok(rows) = sqlx::query("SELECT file_id, col, min_val, max_val FROM group_stats WHERE table_id = ?1")
+        .bind(t)
+        .fetch_all(cat.ve().pool())
+        .await
+    else {
+        return;
+    };
+    let map: std::collections::HashMap<(u64, String), (f64, f64)> =
+        rows.into_iter().map(|r| ((r.get::<i64, _>(0) as u64, r.get(1)), (r.get(2), r.get(3)))).collect();
+    if map.is_empty() {
+        return;
+    }
+    frags.retain(|f| {
+        preds.iter().all(|(col, op, val)| {
+            let Some(&(lo, hi)) = map.get(&(f.id.0, col.clone())) else { return true };
+            match op {
+                0 => *val >= lo && *val <= hi,
+                1 => hi > *val,
+                2 => hi >= *val,
+                3 => lo < *val,
+                4 => lo <= *val,
+                _ => true,
+            }
+        })
+    });
 }

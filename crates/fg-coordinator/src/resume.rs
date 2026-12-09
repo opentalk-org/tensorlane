@@ -217,7 +217,7 @@ async fn changes(
         out.extend(diff.deleted.into_iter().map(|d| Change { producer, at: d.1, deleted: true }));
         let mut at: Vec<Pos> = vec![];
         for f in diff.added {
-            let first = scan::take(&s.store, t, to, &[RowAddr::new(f, 0)], &["_pos"]).await?;
+            let first = scan::take(&s.store, &s.catalog, t, now, &[RowAddr::new(f, 0)], &["_pos"]).await?;
             let list = first.column(0).as_list_opt::<i32>().ok_or_else(|| Error::Corrupt("_pos".into()))?;
             at.extend(Pos::from_arrow(list)?);
         }

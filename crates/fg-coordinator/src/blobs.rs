@@ -169,7 +169,7 @@ pub(crate) async fn locate(store: &Store, runs: &[PackRun], keys: &[Key]) -> Res
 
 pub(crate) struct VeTable {
     pub(crate) schema: arrow_schema::SchemaRef,
-    pub(crate) stream: std::sync::Arc<dyn lance::deps::datafusion::physical_plan::streaming::PartitionStream>,
+    pub(crate) stream: std::sync::Arc<crate::sql_tbl::LazyVeStream>,
     pub(crate) meta: Option<(crate::catalog::Catalog, fg_model::ids::TableId, u64)>,
 }
 
@@ -271,35 +271,55 @@ impl lance::deps::datafusion::catalog::TableProvider for VeTable {
                     .await;
             }
         }
-        let mut eqs = Vec::new();
+        let (mut eqs, mut zone_preds) = (Vec::new(), Vec::new());
         for f in filters {
-            if let Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) = f {
-                match (left.as_ref(), right.as_ref()) {
-                    (Expr::Column(c), Expr::Literal(v, _)) | (Expr::Literal(v, _), Expr::Column(c)) => {
-                        eqs.push((c.name.clone(), v.clone()));
+            if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = f {
+                let to_f64 = |v: &lance::deps::datafusion::scalar::ScalarValue| match v {
+                    lance::deps::datafusion::scalar::ScalarValue::Int64(Some(n)) => Some(*n as f64),
+                    lance::deps::datafusion::scalar::ScalarValue::Int32(Some(n)) => Some(*n as f64),
+                    lance::deps::datafusion::scalar::ScalarValue::UInt64(Some(n)) => Some(*n as f64),
+                    lance::deps::datafusion::scalar::ScalarValue::Float64(Some(n)) if n.is_finite() => {
+                        Some(*n)
                     }
-                    _ => {}
+                    lance::deps::datafusion::scalar::ScalarValue::Float32(Some(n)) if n.is_finite() => {
+                        Some(*n as f64)
+                    }
+                    _ => None,
+                };
+                let (col, lit, flipped) = match (left.as_ref(), right.as_ref()) {
+                    (Expr::Column(c), Expr::Literal(v, _)) => (c.name.clone(), v, false),
+                    (Expr::Literal(v, _), Expr::Column(c)) => (c.name.clone(), v, true),
+                    _ => continue,
+                };
+                if *op == Operator::Eq {
+                    eqs.push((col.clone(), lit.clone()));
+                }
+                let code = match (*op, flipped) {
+                    (Operator::Eq, _) => Some(0u8),
+                    (Operator::Gt, false) | (Operator::Lt, true) => Some(1),
+                    (Operator::GtEq, false) | (Operator::LtEq, true) => Some(2),
+                    (Operator::Lt, false) | (Operator::Gt, true) => Some(3),
+                    (Operator::LtEq, false) | (Operator::GtEq, true) => Some(4),
+                    _ => None,
+                };
+                if let (Some(c), Some(n)) = (code, to_f64(lit)) {
+                    zone_preds.push((col, c, n));
                 }
             }
         }
-        let st: std::sync::Arc<dyn lance::deps::datafusion::physical_plan::streaming::PartitionStream> =
-            if eqs.is_empty() {
-                self.stream.clone()
-            } else {
-                std::sync::Arc::new(FilteredStream {
-                    schema: self.schema.clone(),
-                    inner: self.stream.clone(),
-                    eqs,
-                })
-            };
+        let base: std::sync::Arc<dyn lance::deps::datafusion::physical_plan::streaming::PartitionStream> =
+            if zone_preds.is_empty() { self.stream.clone() } else { self.stream.with_preds(zone_preds) };
+        let st = if eqs.is_empty() {
+            base
+        } else {
+            std::sync::Arc::new(FilteredStream { schema: self.schema.clone(), inner: base, eqs })
+        };
         StreamingTable::try_new(self.schema.clone(), vec![st])?.scan(state, projection, &[], limit).await
     }
 }
 
 async fn fast_live_count(cat: &crate::catalog::Catalog, t: fg_model::ids::TableId, v: u64) -> Option<usize> {
-    if cat.head(t).await.ok().flatten() != Some(v) {
-        return None;
-    }
+    let v = (cat.head(t).await.ok().flatten() == Some(v)).then_some(v)?;
     let files = cat.files(t, v).await.ok()?;
     let frags: Vec<_> = files.iter().filter(|f| f.column_name.is_none()).collect();
     if frags.iter().any(|f| f.extra.contains("ext_parquet")) {
@@ -307,17 +327,15 @@ async fn fast_live_count(cat: &crate::catalog::Catalog, t: fg_model::ids::TableI
     }
     let total: u64 = frags.iter().map(|f| f.rows).sum();
     let sgs = cat.ve().source_groups(&format!("t{}", t.0)).await.ok()?;
-    let mut del = 0u64;
-    for sg in &sgs {
-        if !frags.iter().any(|f| f.id.0 == sg.seq) {
-            continue;
-        }
-        match &sg.del_bitmap {
-            fg_model::edge::DelBitmap::Empty => {}
-            fg_model::edge::DelBitmap::Inline(v) => del += v.len() as u64,
-            fg_model::edge::DelBitmap::Spilled { count, .. } => del += *count as u64,
-        }
-    }
+    let del: u64 = sgs
+        .iter()
+        .filter(|sg| frags.iter().any(|f| f.id.0 == sg.seq))
+        .map(|sg| match &sg.del_bitmap {
+            fg_model::edge::DelBitmap::Empty => 0,
+            fg_model::edge::DelBitmap::Inline(v) => v.len() as u64,
+            fg_model::edge::DelBitmap::Spilled { count, .. } => *count as u64,
+        })
+        .sum();
     Some(total.saturating_sub(del) as usize)
 }
 
@@ -327,9 +345,11 @@ pub(crate) async fn ve_supergroup_all_done(
     table: fg_model::ids::TableId,
     op_keys: &[fg_model::ids::Key],
 ) -> bool {
-    let false = op_keys.is_empty() else { return false };
+    use fg_model::ids::{Domain, Key};
     let Ok(sgs) = cat.ve().source_groups(&format!("t{}", table.0)).await else { return false };
-    let false = sgs.is_empty() else { return false };
+    if op_keys.is_empty() || sgs.is_empty() {
+        return false;
+    }
     let (km, mask, sz) = (
         cat.ve().keep_map().await.unwrap_or_default(),
         fg_logic::value_edge::all_mask(),
@@ -342,39 +362,20 @@ pub(crate) async fn ve_supergroup_all_done(
             let sg = if ch.len() == sz {
                 fg_logic::value_edge::supergroup_hash(ch)
             } else {
-                fg_model::ids::Key::derive(fg_model::ids::Domain::Supergroup, &[b"tail", &ch[0].0])
+                Key::derive(Domain::Supergroup, &[b"tail", &ch[0].0])
             };
             (sg, ch.len())
         })
         .collect();
-    let (mut req, mut lens) =
-        (Vec::with_capacity(chunks.len() * op_keys.len()), Vec::with_capacity(chunks.len() * op_keys.len()));
+    let (mut req, mut lens) = (Vec::new(), Vec::new());
     for &k in op_keys {
-        let canon = km.canon_fn(k);
-        chunks.iter().for_each(|&(sg, len)| (req.push((sg, canon, mask, 0u64)), lens.push(len)).1);
+        let tdk = Key::derive(Domain::Edge, &[&table.0.to_le_bytes(), &km.canon_fn(k).0]);
+        chunks.iter().for_each(|&(sg, len)| (req.push((sg, tdk, mask, 0u64)), lens.push(len)).1);
     }
     cat.ve()
         .supergroup_done_batch(&req)
         .await
         .is_ok_and(|d| d.into_iter().zip(lens).all(|(b, l)| b.is_complete(l)))
-}
-
-pub(crate) async fn drop_supergroup_done(cat: &crate::catalog::Catalog, op_keys: &[fg_model::ids::Key]) {
-    let km = cat.ve().keep_map().await.unwrap_or_default();
-    let mut del: Vec<String> =
-        op_keys.iter().flat_map(|&k| [k.to_string(), km.canon_fn(k).to_string()]).collect();
-    if let Ok(rs) = cat.rows::<fg_model::record::Recipe>(Default::default()).await {
-        del.extend(rs.into_iter().filter(|r| op_keys.contains(&r.op_key)).map(|r| {
-            fg_model::ids::Key::derive(fg_model::ids::Domain::Edge, &[&r.recipe.0, r.column_name.as_bytes()])
-                .to_string()
-        }));
-    }
-    for k in del {
-        let _ = sqlx::query("DELETE FROM supergroup_done WHERE canon_fn = ?1")
-            .bind(k)
-            .execute(cat.ve().pool())
-            .await;
-    }
 }
 
 pub(crate) fn after(

@@ -375,10 +375,11 @@ pub(crate) async fn commit_fragment(
     let op = fg_model::edge::CommitOp::AppendSource {
         source_id: format!("t{}", table.0),
         seq: id.0,
-        group: crate::storage::group_key(table, id),
+        group: crate::storage::ref_group_key(table, &f),
     };
     let v = cat.commit(store, vec![op], 0).await?.seq;
     let span = f.span.as_ref().and_then(|s| serde_json::to_string(s).ok()).unwrap_or_default();
+    let extra = serde_json::to_string(&f.extra).unwrap_or_default();
     let rec = fg_model::record::File {
         table_id: table,
         id,
@@ -392,7 +393,7 @@ pub(crate) async fn commit_fragment(
         tail_end: f.tail.end,
         size: f.size,
         retired: None,
-        extra: String::new(),
+        extra,
         span,
     };
     Ok((rec, v))

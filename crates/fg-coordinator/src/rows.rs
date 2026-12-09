@@ -294,3 +294,80 @@ pub(crate) fn pack_row(table_id: Option<TableId>, f: &fg_model::part::PackFile) 
     let (id, size, tail_start, tail_end) = (f.id, f.size, f.tail.start, f.tail.end);
     fg_model::fleet::Pack { id, table_id, size, tail_start, tail_end, version: 0 }
 }
+
+async fn put_rewritten(
+    store: &fg_store::objstore::Store,
+    catalog: &crate::catalog::Catalog,
+    t: TableId,
+    mut f: fg_model::record::File,
+    next: &RecordBatch,
+) -> Result<()> {
+    let wf = crate::tables::write_indexed(store, t, f.id, next, &[]).await?;
+    let gh = crate::tables::ref_group_key(t, &wf);
+    f.value_type = serde_json::to_string(wf.schema.as_ref()).ok();
+    f.extra = serde_json::to_string(&wf.extra).unwrap_or_default();
+    (f.tail_start, f.tail_end, f.size) = (wf.tail.start, wf.tail.end, wf.size);
+    let fid = f.id.0 as i64;
+    catalog.put(&[f]).await?;
+    let _ = sqlx::query("UPDATE sources SET group_hash = ?1 WHERE source_id = ?2 AND seq = ?3")
+        .bind(gh.to_string())
+        .bind(format!("t{}", t.0))
+        .bind(fid)
+        .execute(catalog.ve().pool())
+        .await;
+    crate::frag_cache::invalidate_frag_cache(store, t);
+    Ok(())
+}
+
+pub(crate) async fn rename_field(
+    store: &fg_store::objstore::Store,
+    catalog: &crate::catalog::Catalog,
+    t: TableId,
+    lance: u64,
+    from: &str,
+    to: Option<&str>,
+) -> Result<u64> {
+    let Some(h) = catalog.head(t).await? else { return Ok(lance) };
+    for f in catalog.files(t, h).await?.into_iter().filter(|f| f.id == f.fragment && f.retired.is_none()) {
+        let b = crate::tables::read_fragment_file(store, &f).await?;
+        if b.schema().index_of(from).is_err() {
+            continue;
+        }
+        let (mut fields, mut cols) = (Vec::new(), Vec::new());
+        for (i, field) in b.schema().fields().iter().enumerate() {
+            if field.name() == from {
+                if let Some(new_name) = to {
+                    fields.push(Arc::new((**field).clone().with_name(new_name)));
+                    cols.push(b.column(i).clone());
+                }
+            } else {
+                fields.push(field.clone());
+                cols.push(b.column(i).clone());
+            }
+        }
+        put_rewritten(store, catalog, t, f, &RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?)
+            .await?;
+    }
+    Ok(lance + 1)
+}
+
+pub(crate) async fn retype(
+    store: &fg_store::objstore::Store,
+    catalog: &crate::catalog::Catalog,
+    t: TableId,
+    lance: u64,
+    col: &str,
+    field: &Field,
+) -> Result<u64> {
+    let Some(h) = catalog.head(t).await? else { return Ok(lance) };
+    for f in catalog.files(t, h).await?.into_iter().filter(|f| f.id == f.fragment && f.retired.is_none()) {
+        let b = crate::tables::read_fragment_file(store, &f).await?;
+        let Ok(idx) = b.schema().index_of(col) else { continue };
+        let cast = fg_store::schema::cast(col, b.column(idx).as_ref(), field.data_type())?;
+        let (mut fs, mut cs) =
+            (b.schema().fields().iter().cloned().collect::<Vec<_>>(), b.columns().to_vec());
+        (fs[idx], cs[idx]) = (Arc::new(field.clone()), cast);
+        put_rewritten(store, catalog, t, f, &RecordBatch::try_new(Arc::new(Schema::new(fs)), cs)?).await?;
+    }
+    Ok(lance + 1)
+}

@@ -368,17 +368,33 @@ async fn a_followed_append_is_read_once_when_accepted_and_skipped_at_its_commit(
     let lance = async || catalog.last_commit_seq().await.unwrap();
     lease.lance = vec![(t, lance().await)];
     let names: std::collections::BTreeSet<String> = ["_id", "_pos", "x"].map(String::from).into();
+    let c = with_x(&["c"], &[3], vec![Some(7)]);
+    let f = crate::storage::write_fragment(&store, t, FileId(40), &c).await.unwrap();
+    lease.state.files.push(fg_model::record::File {
+        table_id: t,
+        id: FileId(40),
+        fragment: FileId(40),
+        column_name: None,
+        op_key: None,
+        value_type: None,
+        version: 2,
+        rows: f.rows,
+        tail_start: f.tail.start,
+        tail_end: f.tail.end,
+        size: f.size,
+        retired: None,
+        extra: serde_json::to_string(&f.extra).unwrap(),
+        span: String::new(),
+    });
     let watch =
         || merge::Watch::new(store.clone(), &lease, vec![(t, merge::Reads::Plain, Some(names.clone()))]);
     let (mut early, mut late) = (watch(), watch());
-    let c = with_x(&["c"], &[3], vec![Some(7)]);
-    let f = crate::storage::write_fragment(&store, t, FileId(40), &c).await.unwrap();
     let accepted = Notice { accepted: vec![(t, vec![(FileId(40), f.size)])], ..Notice::default() };
     let read = early.edits(&accepted).await.unwrap();
     let op = fg_model::edge::CommitOp::AppendSource {
         source_id: format!("t{}", t.0),
         seq: 40,
-        group: crate::storage::group_key(t, FileId(40)),
+        group: crate::storage::ref_group_key(t, &f),
     };
     catalog.commit(&store, vec![op], 0).await.unwrap();
     let commit = Notice { lance: vec![(t, lance().await)], ..Notice::default() };

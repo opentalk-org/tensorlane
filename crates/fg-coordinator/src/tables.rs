@@ -11,7 +11,7 @@ use fg_model::part::MapKind;
 use fg_model::record::{File, TableKind};
 use fg_model::wire::TailRun;
 use fg_model::{Error, Result};
-use fg_store::lance_write::{encode_lance, write_lance};
+use fg_store::lance_write::encode_lance;
 use fg_store::objstore::Store;
 use fg_store::store;
 use lance::deps::datafusion::arrow::compute::{cast, concat_batches};
@@ -60,17 +60,19 @@ pub struct FileRef {
     pub tail: Range<u64>,
     pub extra: Vec<TailRun>,
     pub span: Option<(Pos, Pos)>,
+    pub stats: Vec<(String, f64, f64)>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Run {
+    pub(crate) file: FileId,
     pub(crate) path: Path,
     pub(crate) tail: Range<u64>,
 }
 
 impl From<&FileRef> for Run {
     fn from(f: &FileRef) -> Self {
-        Self { path: f.path.clone(), tail: f.tail.clone() }
+        Self { file: f.id, path: f.path.clone(), tail: f.tail.clone() }
     }
 }
 
@@ -132,20 +134,44 @@ pub(crate) fn id_keys(col: &dyn Array) -> Result<Vec<Key>> {
     Ok((0..strs.len()).map(|i| fg_store::index::id_key(strs.value(i))).collect())
 }
 
-pub(crate) async fn keymap_lookup<P: Payload>(
+pub(crate) fn file_group_key(f: &File) -> Key {
+    f.group_hash().unwrap_or_else(|| group_key(f.table_id, f.id))
+}
+
+pub(crate) fn ref_group_key(table: TableId, f: &FileRef) -> Key {
+    f.extra
+        .iter()
+        .find_map(|tr| match tr.map {
+            MapKind::Group(k) => Some(k),
+            _ => None,
+        })
+        .unwrap_or_else(|| group_key(table, f.id))
+}
+
+pub(crate) async fn read_fragment_file(store: &Store, f: &File) -> Result<RecordBatch> {
+    one_batch(store::read_group(store, file_group_key(f)).await?)
+}
+
+pub(crate) async fn keymap_lookup_rows(
     store: &Store,
     runs: &[Run],
     keys: &[Key],
-) -> Result<Vec<Option<P>>> {
+) -> Result<Vec<Option<fg_model::formats::Row>>> {
     if keys.is_empty() || runs.is_empty() {
         return Ok(vec![None; keys.len()]);
     }
     let slices: Vec<(&Path, std::ops::Range<u64>)> = runs.iter().map(|r| (&r.path, r.tail.clone())).collect();
-    let raw = fg_store::compact::probe_lsm_slices(store, &slices, keys).await?;
+    let raw = fg_store::lancefile::probe_lsm_slices_indexed(store, &slices, keys).await?;
     Ok(raw
         .into_iter()
         .map(|v| match v {
-            Some(IndexValue::Inline(b)) if b.len() == P::WIDTH => Some(P::get(&b)),
+            Some((ri, IndexValue::Inline(b))) if b.len() == fg_model::formats::Row::WIDTH => {
+                let mut r = fg_model::formats::Row::get(&b);
+                if r.file == FileId(0) {
+                    r.file = runs[ri].file;
+                }
+                Some(r)
+            }
             _ => None,
         })
         .collect())
@@ -184,7 +210,7 @@ pub(crate) async fn write_indexed(
     let mut buf = match rows.column_by_name("_id") {
         Some(c) => {
             let ks = id_keys(c)?;
-            let enc = fg_store::lance_write::encode_row_lsm_run(id.0, &ks)?;
+            let enc = fg_store::lance_write::encode_row_lsm_run(0, &ks)?;
             crate::frag_cache::stash_written_ids(store, table, id, ks);
             enc
         }
@@ -194,28 +220,29 @@ pub(crate) async fn write_indexed(
     let mut rel_extra = Vec::new();
     for col in index {
         let Some(arr) = rows.column_by_name(col) else { continue };
-        let enc = fg_store::lance_write::encode_row_lsm_run(id.0, &id_keys(arr)?)?;
+        let enc = fg_store::lance_write::encode_row_lsm_run(0, &id_keys(arr)?)?;
         let off = buf.len() as u64;
         buf.extend_from_slice(&enc);
         rel_extra.push((col.clone(), off..buf.len() as u64));
     }
-    let path = group_obj_path(table, id);
-    let (tr, size) = if DEFERRED.try_with(|_| ()).is_ok() {
-        let (bytes, tr, size) = encode_lance(rows, &buf).await?;
+    let (bytes, tr, size) = encode_lance(rows, &buf).await?;
+    let gh = Key::derive(Domain::Group, &[&bytes]);
+    let path = Path::from(group_path(gh));
+    if DEFERRED.try_with(|_| ()).is_ok() {
         let (s, p) = (store.clone(), path.clone());
         let h = tokio::spawn(async move { s.put(&p, bytes).await });
         let _ = DEFERRED.try_with(|m| m.lock().unwrap().push(h));
-        (tr, size)
     } else {
-        write_lance(store, path.clone(), rows, &buf).await?
-    };
-    let extra = rel_extra
+        store.put(&path, bytes).await?;
+    }
+    let mut extra: Vec<TailRun> = rel_extra
         .into_iter()
         .map(|(column, r)| TailRun {
             map: MapKind::Index { table, column },
             range: tr.start + r.start..tr.start + r.end,
         })
         .collect();
+    extra.push(TailRun { map: MapKind::Group(gh), range: 0..0 });
     Ok(FileRef {
         id,
         path,
@@ -226,11 +253,41 @@ pub(crate) async fn write_indexed(
         tail: tr.start..tr.start + id_len,
         extra,
         span: pos_span(rows),
+        stats: numeric_stats(rows),
     })
 }
 
-pub(crate) async fn read_fragment(store: &Store, table: TableId, file: FileId) -> Result<RecordBatch> {
-    one_batch(store::read_group(store, group_key(table, file)).await?)
+fn numeric_stats(rows: &RecordBatch) -> Vec<(String, f64, f64)> {
+    use arrow_array::types::*;
+    let mm = |it: Box<dyn Iterator<Item = f64> + '_>| {
+        it.filter(|v| v.is_finite())
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)))
+    };
+    rows.schema()
+        .fields()
+        .iter()
+        .zip(rows.columns())
+        .filter(|(f, _)| !f.name().starts_with('_'))
+        .filter_map(|(f, c)| {
+            let (lo, hi) = match c.data_type() {
+                DataType::Int64 => {
+                    mm(Box::new(c.as_primitive::<Int64Type>().iter().flatten().map(|v| v as f64)))
+                }
+                DataType::Int32 => {
+                    mm(Box::new(c.as_primitive::<Int32Type>().iter().flatten().map(|v| v as f64)))
+                }
+                DataType::UInt64 => {
+                    mm(Box::new(c.as_primitive::<UInt64Type>().iter().flatten().map(|v| v as f64)))
+                }
+                DataType::Float64 => mm(Box::new(c.as_primitive::<Float64Type>().iter().flatten())),
+                DataType::Float32 => {
+                    mm(Box::new(c.as_primitive::<Float32Type>().iter().flatten().map(|v| v as f64)))
+                }
+                _ => return None,
+            };
+            (lo <= hi).then(|| (f.name().clone(), lo, hi))
+        })
+        .collect()
 }
 
 pub(crate) async fn read_cell_run(store: &Store, f: &File) -> Result<CellRun> {
@@ -333,54 +390,4 @@ pub(crate) fn reg_versions(
             str_col(vs.iter().map(|v| format!("{:?}", v.kind).to_lowercase())),
         ],
     )
-}
-
-pub(crate) async fn fast_check_view(
-    store: &fg_store::objstore::Store,
-    catalog: &crate::catalog::Catalog,
-    graph: &fg_logic::ir::GraphSpec,
-) -> Result<Option<std::collections::BTreeMap<String, std::collections::BTreeSet<(String, String)>>>> {
-    use fg_logic::ir::{Name, Node};
-    use fg_store::sqltext::{self, Params};
-    use lance::deps::datafusion::datasource::empty::EmptyTable;
-    let mut views = graph.nodes.iter().filter_map(|(n, nd)| match (n, nd) {
-        (Name::View(v), Node::View { sql, params }) => Some((v, sql, params)),
-        _ => None,
-    });
-    let (Some((v, sql, params)), None) = (views.next(), views.next()) else { return Ok(None) };
-    if graph.nodes.values().any(|n| matches!(n, Node::Column { .. })) {
-        return Ok(None);
-    }
-    let p = Params::from_json(params)?;
-    if !sqltext::pinned(sql, &p)?.is_empty() {
-        return Ok(None);
-    }
-    let rw = sqltext::rewrite(sql, &p)?;
-    let Some(refs) = sqltext::referenced_tables(&rw) else { return Ok(None) };
-    if refs.is_empty() || refs.iter().any(|r| r.starts_with("fg.") || r.contains('@')) {
-        return Ok(None);
-    }
-    let mut schemas = Vec::with_capacity(refs.len());
-    for r in &refs {
-        let Some(tid) = catalog.table_id(r).await? else { return Ok(None) };
-        let Some(h) = catalog.head(tid).await? else { return Ok(None) };
-        schemas.push((r.clone(), crate::sql_tbl::table_schema_with(store, catalog, tid, h, &[]).await?));
-    }
-    let ctx = fg_store::functions::plan_ctx().lock().await;
-    for (name, schema) in &schemas {
-        let tbl = std::sync::Arc::new(EmptyTable::new(schema.clone()));
-        let _ = ctx.register_table(crate::sql_srv::table_ref(name), tbl);
-    }
-    let names: Vec<String> = schemas.iter().map(|(n, _)| n.clone()).collect();
-    if let Some(sc) = ctx.catalog("datafusion").and_then(|c| c.schema("public")) {
-        fg_store::functions::register_dotted_catalogs(&ctx, &sc, &names);
-    }
-    let plan = ctx.state().create_logical_plan(&rw).await;
-    for (name, _) in &schemas {
-        let _ = ctx.deregister_table(crate::sql_srv::table_ref(name));
-    }
-    let Ok(plan) = plan else { return Ok(None) };
-    let cols =
-        plan.schema().iter().filter_map(|(q, f)| Some((q?.table().to_owned(), f.name().clone()))).collect();
-    Ok(Some([(v.clone(), cols)].into_iter().collect()))
 }

@@ -460,3 +460,65 @@ async fn fast_count_answers_with_zero_store_gets_including_after_delete() {
     let gets2 = s.faults.take_requests().into_iter().filter(|r| matches!(r.op, fg_testkit::Op::Get)).count();
     assert_eq!(gets2, 0, "SELECT COUNT(*) FROM t after delete must still do 0 store GETs");
 }
+
+/// Verifies per-group `group_stats` zone-map pruning skips non-matching fragments with 0 store GETs.
+#[tokio::test]
+async fn zone_map_pruning_skips_non_matching_fragments_with_zero_gets() {
+    let s = TempStore::default();
+    let db = s.dir.path().join("catalog.sqlite");
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let cfg =
+        Config::new(store.clone(), Catalog::open_or_restore(&store, db.to_str().unwrap()).await.unwrap());
+    let p = Embed::open(cfg).await.unwrap();
+
+    // Fragment 1: x in 0..10; Fragment 2: x in 100..110.
+    p.rpc(Rpc::Define { table: "t".into(), options: Default::default() }, rows(0..10)).await.unwrap();
+    p.rpc(Rpc::Append { table: "t".into() }, rows(100..110)).await.unwrap();
+
+    let _ = s.faults.take_requests();
+    let bs = p.sql("SELECT SUM(x) FROM t WHERE x > 50").await.unwrap();
+    assert_eq!(bs[0].column(0).as_primitive::<Int64Type>().value(0), 1045);
+    let group_gets: Vec<_> = s
+        .faults
+        .take_requests()
+        .into_iter()
+        .filter(|r| matches!(r.op, fg_testkit::Op::Get) && r.path.starts_with("groups/"))
+        .collect();
+    assert_eq!(
+        group_gets.len(),
+        1,
+        "only the matching fragment (x in 100..110) must be read; got {group_gets:?}"
+    );
+}
+
+/// Verifies `groups/<content_hash>.lance` is truly content-addressed: two tables with identical rows
+/// share ONE physical Lance object on the store, and deleting a row in `t1` leaves `t2` intact.
+#[tokio::test]
+async fn identical_tables_share_one_content_addressed_group_object() {
+    let s = TempStore::default();
+    let db = s.dir.path().join("catalog.sqlite");
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let cfg =
+        Config::new(store.clone(), Catalog::open_or_restore(&store, db.to_str().unwrap()).await.unwrap());
+    let p = Embed::open(cfg).await.unwrap();
+
+    p.rpc(Rpc::Define { table: "t1".into(), options: Default::default() }, rows(0..10)).await.unwrap();
+    p.rpc(Rpc::Define { table: "t2".into(), options: Default::default() }, rows(0..10)).await.unwrap();
+
+    let groups: Vec<_> = std::fs::read_dir(s.dir.path().join("groups"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.file_name()))
+        .collect();
+    assert_eq!(
+        groups.len(),
+        1,
+        "t1 and t2 with identical rows must share exactly 1 content-addressed groups/<hash>.lance; got {groups:?}"
+    );
+
+    // Deleting k0 from t1 must not affect t2.
+    p.rpc(Rpc::Delete { table: "t1".into(), ids: vec!["k0".into()] }, vec![]).await.unwrap();
+    let c1 = p.sql("SELECT CAST(COUNT(*) AS BIGINT) FROM t1").await.unwrap();
+    let c2 = p.sql("SELECT CAST(COUNT(*) AS BIGINT) FROM t2").await.unwrap();
+    assert_eq!(c1[0].column(0).as_primitive::<Int64Type>().value(0), 9);
+    assert_eq!(c2[0].column(0).as_primitive::<Int64Type>().value(0), 10);
+}

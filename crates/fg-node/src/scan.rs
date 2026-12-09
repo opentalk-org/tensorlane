@@ -5,7 +5,7 @@ mod log;
 
 pub(crate) use log::*;
 
-use crate::storage::{group_key, one_batch, read_cell_run};
+use crate::storage::{file_group_key, group_key, one_batch, read_cell_run};
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use df::arrow::compute::{filter_record_batch, take as arrow_take};
@@ -22,20 +22,21 @@ use lance::deps::datafusion as df;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-pub(crate) async fn fragment_file(store: &Store, table: TableId, file: FileId) -> Result<RecordBatch> {
-    one_batch(store::read_group(store, group_key(table, file)).await?)
+pub(crate) async fn read_fragment_file(store: &Store, f: &File) -> Result<RecordBatch> {
+    one_batch(store::read_group(store, file_group_key(f)).await?)
 }
 
 pub(super) fn attach_addr(b: RecordBatch, fid: FileId) -> Result<RecordBatch> {
     if b.column_by_name("_rowaddr").is_some() {
         return Ok(b);
     }
-    let addrs: Vec<u64> = (0..b.num_rows()).map(|i| u64::from(RowAddr::new(fid, i as u32))).collect();
-    let mut fields: Vec<_> = b.schema().fields().iter().cloned().collect();
-    fields.push(Arc::new(Field::new("_rowaddr", DataType::UInt64, false)));
+    let mut fs: Vec<_> = b.schema().fields().iter().cloned().collect();
     let mut cols = b.columns().to_vec();
-    cols.push(Arc::new(UInt64Array::from(addrs)));
-    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?)
+    fs.push(Arc::new(Field::new("_rowaddr", DataType::UInt64, false)));
+    cols.push(Arc::new(UInt64Array::from_iter_values(
+        (0..b.num_rows()).map(|i| u64::from(RowAddr::new(fid, i as u32))),
+    )));
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fs)), cols)?)
 }
 
 struct CellOverlay {
@@ -142,6 +143,14 @@ impl FragmentReader {
         Ok(out)
     }
 
+    async fn resolve_group(&self, fid: FileId) -> Key {
+        if let Some(gh) = self.files.iter().find(|f| f.id == fid).and_then(File::group_hash) {
+            return gh;
+        }
+        let gs = log::table_groups(&self.store, self.table, self.v).await.ok().unwrap_or_default();
+        gs.into_iter().find(|(id, _, _)| *id == fid).map_or_else(|| group_key(self.table, fid), |(_, g, _)| g)
+    }
+
     pub(crate) async fn read(
         &self,
         fid: FileId,
@@ -163,24 +172,19 @@ impl FragmentReader {
                 })
                 .boxed());
         }
-        let g = group_key(self.table, fid);
-        let raw = match cols {
-            Some(req) => {
-                let base: Vec<&str> = req
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|c| *c != "_rowaddr" && !overlays.iter().any(|o| o.col == *c))
-                    .collect();
-                if !base.is_empty() {
-                    match store::read_group_projected(&self.store, g, &base).await {
-                        Ok(bs) => one_batch(bs)?,
-                        Err(_) => fragment_file(&self.store, self.table, fid).await?,
-                    }
-                } else {
-                    fragment_file(&self.store, self.table, fid).await?
-                }
-            }
-            None => fragment_file(&self.store, self.table, fid).await?,
+        let g = self.resolve_group(fid).await;
+        let base: Vec<&str> = cols
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .filter(|c| *c != "_rowaddr" && !overlays.iter().any(|o| o.col == *c))
+            .collect();
+        let raw = if !base.is_empty()
+            && let Ok(bs) = store::read_group_projected(&self.store, g, &base).await
+        {
+            one_batch(bs)?
+        } else {
+            one_batch(store::read_group(&self.store, g).await?)?
         };
         let mut batch =
             fill_missing(apply_overlays(attach_addr(raw, fid)?, &overlays, cols)?, &self.recipes, cols)?;
@@ -203,7 +207,7 @@ impl FragmentReader {
             return Ok(vec![]);
         }
         let overlays = self.load_overlays(fid, cols).await?;
-        let g = group_key(self.table, fid);
+        let g = self.resolve_group(fid).await;
         let base: Vec<&str> = match cols {
             Some(req) => req
                 .iter()
@@ -216,19 +220,18 @@ impl FragmentReader {
             Ok(b) => b,
             Err(_) => store::take_group_rows(&self.store, g, offsets, &[]).await?,
         };
-        let mut fields: Vec<_> = raw.schema().fields().iter().cloned().collect();
-        let mut cs = raw.columns().to_vec();
-        if raw.column_by_name("_rowaddr").is_none() {
-            let addrs: Vec<u64> = offsets.iter().map(|&o| u64::from(RowAddr::new(fid, o))).collect();
-            fields.push(Arc::new(Field::new("_rowaddr", DataType::UInt64, false)));
-            cs.push(Arc::new(UInt64Array::from(addrs)));
-        }
-        let batch = fill_missing(
-            apply_overlays(RecordBatch::try_new(Arc::new(Schema::new(fields)), cs)?, &overlays, cols)?,
-            &self.recipes,
-            cols,
-        )?;
-        Ok(vec![batch])
+        let raw = if raw.column_by_name("_rowaddr").is_none() {
+            let mut fs: Vec<_> = raw.schema().fields().iter().cloned().collect();
+            let mut cs = raw.columns().to_vec();
+            fs.push(Arc::new(Field::new("_rowaddr", DataType::UInt64, false)));
+            cs.push(Arc::new(UInt64Array::from_iter_values(
+                offsets.iter().map(|&o| u64::from(RowAddr::new(fid, o))),
+            )));
+            RecordBatch::try_new(Arc::new(Schema::new(fs)), cs)?
+        } else {
+            raw
+        };
+        Ok(vec![fill_missing(apply_overlays(raw, &overlays, cols)?, &self.recipes, cols)?])
     }
 }
 
@@ -238,22 +241,26 @@ pub(crate) async fn fragment_rows(
     v: u64,
     f: FileId,
     files: Vec<File>,
-    (recipes, keeps): (Vec<Recipe>, &BTreeMap<Key, Vec<Key>>),
+    rk: (Vec<Recipe>, &BTreeMap<Key, Vec<Key>>),
     cols: Option<&[String]>,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-    let rdr = FragmentReader::open(store, table, v, files, (recipes, keeps)).await?;
-    let set: Option<BTreeSet<String>> = cols.map(|c| c.iter().cloned().collect());
-    rdr.read(f, set.as_ref()).await
+    let rdr = FragmentReader::open(store, table, v, files, rk).await?;
+    rdr.read(f, cols.map(|c| c.iter().cloned().collect::<BTreeSet<_>>()).as_ref()).await
 }
 
 pub(crate) async fn accepted(
     store: &Store,
-    (table, fid, _size): (TableId, FileId, u64),
-    (_v, files, recipes): (Option<u64>, Vec<File>, Vec<Recipe>),
+    (table, fid, _): (TableId, FileId, u64),
+    (_, files, recipes): (Option<u64>, Vec<File>, Vec<Recipe>),
     cols: &[String],
 ) -> Result<RecordBatch> {
-    let s = fragment_rows(store, table, 0, fid, files, (recipes, &BTreeMap::new()), Some(cols)).await?;
-    one_batch(s.try_collect().await?)
+    let true = files.iter().any(|f| f.id == fid) else { return Err(Error::NotFound(format!("f{}", fid.0))) };
+    one_batch(
+        fragment_rows(store, table, 0, fid, files, (recipes, &BTreeMap::new()), Some(cols))
+            .await?
+            .try_collect()
+            .await?,
+    )
 }
 
 #[derive(Debug)]
@@ -264,23 +271,7 @@ struct LazyTableStream {
     cols: Option<BTreeSet<String>>,
 }
 
-fn align_batch(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
-    if batch.schema() == *schema {
-        return Ok(batch);
-    }
-    let n = batch.num_rows();
-    let cols: Vec<ArrayRef> = schema
-        .fields()
-        .iter()
-        .map(|f| match batch.column_by_name(f.name()) {
-            Some(c) if c.data_type() == f.data_type() => Ok(c.clone()),
-            Some(c) if *c.data_type() == DataType::Null => Ok(arrow_array::new_null_array(f.data_type(), n)),
-            Some(c) => Ok(df::arrow::compute::cast(c.as_ref(), f.data_type())?),
-            None => Ok(arrow_array::new_null_array(f.data_type(), n)),
-        })
-        .collect::<Result<_>>()?;
-    Ok(RecordBatch::try_new(schema.clone(), cols)?)
-}
+use crate::loop_run::align_batch;
 
 fn merge_fields(fields: &mut Vec<Arc<Field>>, schema: &Schema) {
     for f in schema.fields() {
@@ -365,7 +356,7 @@ pub(crate) async fn provider(
 ) -> Result<Arc<dyn TableProvider>> {
     let frags: Vec<FileId> =
         files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()).map(|f| f.id).collect();
-    let mut fields = log::infer_fields(&files, merge_fields)?;
+    let mut fields = crate::loop_run::infer_fields(&files, merge_fields)?;
     let rdr = Arc::new(
         FragmentReader::open(store, table, v.unwrap_or(0), files, (recipes, &BTreeMap::new())).await?,
     );

@@ -211,6 +211,17 @@ pub struct File {
     pub span: String,
 }
 
+impl File {
+    /// Returns the content-addressed `groups/<hash>.lance` key recorded in `extra`, if present.
+    pub fn group_hash(&self) -> Option<Key> {
+        let runs: Vec<crate::part::TailRun> = serde_json::from_str(&self.extra).ok()?;
+        runs.into_iter().find_map(|r| match r.map {
+            crate::part::MapKind::Group(k) => Some(k),
+            _ => None,
+        })
+    }
+}
+
 /// Every row of `fragment` has a cell of `column_name` under `op_key`, from `files_read` (comma list).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Coverage {

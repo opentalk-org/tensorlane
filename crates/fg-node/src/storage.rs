@@ -14,7 +14,7 @@ use fg_model::wire::TailRun;
 use fg_model::{Error, Result};
 use fg_store::index::{LsmRun, encode_lsm_run};
 use fg_store::objstore::Store;
-use fg_store::{lance_write::write_lance_tail, store};
+use fg_store::{lance_write::encode_lance, store};
 use lance::deps::datafusion::arrow::compute::{cast, concat, concat_batches};
 use object_store::path::Path;
 use std::collections::BTreeMap;
@@ -58,6 +58,7 @@ pub struct Ref {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Run {
+    pub(crate) file: FileId,
     pub(crate) path: Path,
     pub(crate) tail: Range<u64>,
 }
@@ -65,8 +66,18 @@ pub(crate) struct Run {
 pub(crate) fn group_key(table: TableId, file: FileId) -> Key {
     Key::derive(Domain::Group, &[&table.0.to_le_bytes(), &file.0.to_le_bytes()])
 }
-pub(crate) fn group_obj_path(table: TableId, file: FileId) -> Path {
-    Path::from(group_path(group_key(table, file)))
+pub(crate) fn file_group_key(f: &File) -> Key {
+    f.group_hash().unwrap_or_else(|| group_key(f.table_id, f.id))
+}
+#[cfg(test)]
+pub(crate) fn ref_group_key(table: TableId, f: &FileRef) -> Key {
+    f.extra
+        .iter()
+        .find_map(|e| match e.map {
+            MapKind::Group(k) => Some(k),
+            _ => None,
+        })
+        .unwrap_or_else(|| group_key(table, f.id))
 }
 pub(crate) fn edge_key(table: TableId, file: FileId) -> Key {
     Key::derive(Domain::Cell, &[&table.0.to_le_bytes(), &file.0.to_le_bytes()])
@@ -145,7 +156,7 @@ fn encode_tail<P: Payload>(entries: &[(Key, P)]) -> Result<Vec<u8>> {
     encode_lsm_run(&LsmRun::build(0, es))
 }
 
-pub(crate) use crate::publish::packs::keymap_lookup;
+pub(crate) use crate::publish::packs::{keymap_lookup, keymap_lookup_rows};
 
 type CellBuf = (Vec<u32>, Vec<Key>, Vec<u32>, Vec<ArrayRef>);
 
@@ -303,17 +314,9 @@ pub(crate) fn one_batch(mut bs: Vec<RecordBatch>) -> Result<RecordBatch> {
 }
 
 fn pos_span(rows: &RecordBatch) -> Option<(Pos, Pos)> {
-    let (list, n) = (rows.column_by_name("_pos")?.as_any().downcast_ref::<ListArray>()?, rows.num_rows());
-    (n > 0).then(|| {
-        Some((
-            Pos::from_arrow(&list.slice(0, 1)).ok()?.pop()?,
-            Pos::from_arrow(&list.slice(n - 1, 1)).ok()?.pop()?,
-        ))
-    })?
-}
-
-fn encode_rows(id: FileId, ks: &[Key]) -> Result<Vec<u8>> {
-    fg_store::lance_write::encode_row_lsm_run(id.0, ks)
+    let (l, n) = (rows.column_by_name("_pos")?.as_any().downcast_ref::<ListArray>()?, rows.num_rows());
+    let at = |i| Pos::from_arrow(&l.slice(i, 1)).ok()?.pop();
+    (n > 0).then(|| Some((at(0)?, at(n - 1)?)))?
 }
 pub(crate) async fn write_fragment(s: &Store, t: TableId, id: FileId, rows: &RecordBatch) -> Result<FileRef> {
     write_indexed_keys(s, t, id, rows, &[], None).await
@@ -345,40 +348,41 @@ pub(crate) async fn write_indexed_keys(
     );
     type TailOut = (Vec<u8>, u64, Vec<(String, Range<u64>)>);
     let task = tokio::task::spawn_blocking(move || -> Result<TailOut> {
+        let enc = |ks: &[Key]| fg_store::lance_write::encode_row_lsm_run(0, ks);
         let mut buf = match pre {
-            Some(ks) => encode_rows(id, &ks)?,
-            None => id_col.map(|c| encode_rows(id, &id_keys(c.as_ref())?)).transpose()?.unwrap_or_default(),
+            Some(ks) => enc(&ks)?,
+            None => id_col.map(|c| enc(&id_keys(c.as_ref())?)).transpose()?.unwrap_or_default(),
         };
         let (id_len, mut rel) = (buf.len() as u64, Vec::with_capacity(ix.len()));
         for (col, arr) in ix {
-            let (e, off) = (encode_rows(id, &id_keys(arr.as_ref())?)?, buf.len() as u64);
+            let (e, off) = (enc(&id_keys(arr.as_ref())?)?, buf.len() as u64);
             buf.extend_from_slice(&e);
             rel.push((col, off..buf.len() as u64));
         }
         Ok((buf, id_len, rel))
     });
-    let mut meta = None;
-    let tail_fut = async {
-        let (buf, id_len, rel) = task.await.map_err(|e| Error::Failed(format!("tail task: {e}")))??;
-        (meta = Some((id_len, rel)), Ok(bytes::Bytes::from(buf))).1
-    };
-    let (tr, size) = write_lance_tail(store, group_obj_path(table, id), rows, tail_fut).await?;
-    let (id_len, rel) = meta.expect("tail resolved");
-    let extra = rel
+    let (buf, id_len, rel) = task.await.map_err(|e| Error::Failed(format!("tail task: {e}")))??;
+    let (bytes, tr, size) = encode_lance(rows, &buf).await?;
+    let gh = Key::derive(Domain::Group, &[&bytes]);
+    store.put(&Path::from(group_path(gh)), bytes).await?;
+    let mut extra: Vec<TailRun> = rel
         .into_iter()
         .map(|(column, r)| TailRun {
             map: MapKind::Index { table, column },
             range: tr.start + r.start..tr.start + r.end,
         })
         .collect();
-    let (kind, schema, n, tail, span) = (
-        FileKind::Fragment,
-        rows.schema(),
-        rows.num_rows() as u64,
-        tr.start..tr.start + id_len,
-        pos_span(rows),
-    );
-    Ok(FileRef { id, kind, schema, rows: n, size, tail, extra, span })
+    extra.push(TailRun { map: MapKind::Group(gh), range: 0..0 });
+    Ok(FileRef {
+        id,
+        kind: FileKind::Fragment,
+        schema: rows.schema(),
+        rows: rows.num_rows() as u64,
+        size,
+        tail: tr.start..tr.start + id_len,
+        extra,
+        span: pos_span(rows),
+    })
 }
 
 pub(crate) fn addressed((file, first): (FileId, u32), rows: &RecordBatch) -> Result<RecordBatch> {

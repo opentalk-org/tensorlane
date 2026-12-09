@@ -156,7 +156,12 @@ pub enum MapKind {
     Id(TableId),
     Cache(Key),
     Blob,
-    Index { table: TableId, column: String },
+    Index {
+        table: TableId,
+        column: String,
+    },
+    /// Content-addressed group hash (`groups/<key>.lance`) recorded on a fragment file.
+    Group(Key),
 }
 
 /// A blob pack `p<id>`.
