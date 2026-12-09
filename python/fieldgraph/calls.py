@@ -283,6 +283,7 @@ class Yields:
             if batch > 1:
                 chunk.extend(itertools.islice(gen, batch - 1))
             while True:
+                n_chunk = len(chunk)
                 types = set(map(type, chunk))
                 if len(types) == 1:
                     self.items, self.rows, self.kind, self.first_row = chunk, [], next(iter(types)), self.row
@@ -291,7 +292,7 @@ class Yields:
                     for v in chunk:
                         self._put(v)
                     self.flush()
-                if len(chunk) < batch:
+                if n_chunk < batch:
                     return None
                 chunk = list(itertools.islice(gen, batch))
                 if not chunk:
