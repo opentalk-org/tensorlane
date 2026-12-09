@@ -303,3 +303,24 @@ pub(crate) fn canonicalize_view_sql(
     }
     out
 }
+
+pub(crate) fn sql_view_key_in_graph(
+    sql: &str,
+    params: &str,
+    graph: &GraphSpec,
+    ve_tables: &BTreeMap<String, crate::lower_hash::VeTableDef>,
+) -> Key {
+    use lance::deps::datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    let parsed = match Parser::parse_sql(&GenericDialect {}, sql).as_deref() {
+        Ok([one]) => one.to_string(),
+        _ => sql.split_whitespace().collect::<Vec<_>>().join(" "),
+    };
+    let mut roots: BTreeMap<(String, String), usize> = ve_tables
+        .iter()
+        .flat_map(|(t, vt)| vt.root_cols.iter().map(move |(c, o)| ((t.clone(), c.clone()), *o)))
+        .collect();
+    let (mut memo, mut visiting) = (BTreeMap::new(), BTreeSet::new());
+    let norm_sql = canonicalize_view_sql(&parsed, graph, &mut memo, &mut visiting, &mut roots);
+    let norm_params = if matches!(params.trim(), "" | "null" | "{}") { "{}" } else { params.trim() };
+    Key::derive(fg_model::ids::Domain::Recipe, &[b"sql_view", norm_sql.as_bytes(), norm_params.as_bytes()])
+}

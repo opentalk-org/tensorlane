@@ -4,7 +4,7 @@ use crate::tvar::{TableSeed, eval_str_with, expr_to_json_with};
 use fg_logic::ir::{GraphSpec, Name, Node, Target};
 use fg_logic::keys;
 use fg_model::edge::CacheMode;
-use fg_model::ids::{Domain, Key};
+use fg_model::ids::Key;
 use fg_model::rpc::{RunOptions, TableOptions, WorkerDef};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -66,19 +66,7 @@ pub struct PlanReport {
 }
 /// Deterministic BLAKE3 key for a SQL view from its AST-canonical, name-independent SQL & params.
 pub fn sql_view_key(sql: &str, params: &str) -> Key {
-    sql_view_key_in_graph(sql, params, &GraphSpec::default())
-}
-fn sql_view_key_in_graph(sql: &str, params: &str, graph: &GraphSpec) -> Key {
-    use lance::deps::datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let parsed = match Parser::parse_sql(&GenericDialect {}, sql).as_deref() {
-        Ok([one]) => one.to_string(),
-        _ => sql.split_whitespace().collect::<Vec<_>>().join(" "),
-    };
-    let (mut memo, mut visiting, mut roots) = (BTreeMap::new(), BTreeSet::new(), BTreeMap::new());
-    let norm_sql =
-        crate::lower_sql::canonicalize_view_sql(&parsed, graph, &mut memo, &mut visiting, &mut roots);
-    let norm_params = if matches!(params.trim(), "" | "null" | "{}") { "{}" } else { params.trim() };
-    Key::derive(Domain::Recipe, &[b"sql_view", norm_sql.as_bytes(), norm_params.as_bytes()])
+    crate::lower_sql::sql_view_key_in_graph(sql, params, &GraphSpec::default(), &BTreeMap::new())
 }
 /// Compute static cache-hit vs stale status per node without starting any workers.
 pub fn plan_diff(
@@ -106,7 +94,15 @@ pub fn plan_diff(
             | Node::Actor { op, params, constants } => {
                 (Some(op), Some(keys::recipe_key(&op.op_key, &constants.0, &keys::binding(params.values()))))
             }
-            Node::View { sql, params } => (None, Some(sql_view_key_in_graph(sql, params, &lowered.graph))),
+            Node::View { sql, params } => (
+                None,
+                Some(crate::lower_sql::sql_view_key_in_graph(
+                    sql,
+                    params,
+                    &lowered.graph,
+                    &lowered.ve_tables,
+                )),
+            ),
             Node::Writer { .. } => (None, None),
         };
         let status = match (op_opt, rkey_opt) {

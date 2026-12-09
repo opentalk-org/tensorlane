@@ -258,7 +258,9 @@ impl lance::deps::datafusion::catalog::TableProvider for VeTable {
         if projection.is_some_and(Vec::is_empty)
             && filters.is_empty()
             && let Some((cat, t, v)) = &self.meta
-            && let Some(cnt) = fast_live_count(cat, *t, *v).await
+            && let Some(cnt) = fast_live_count(cat, *t, *v)
+                .await
+                .map_err(|e| lance::deps::datafusion::error::DataFusionError::External(Box::new(e)))?
         {
             let empty_sc = std::sync::Arc::new(arrow_schema::Schema::empty());
             let opts = arrow_array::RecordBatchOptions::new().with_row_count(Some(cnt));
@@ -349,15 +351,21 @@ impl lance::deps::datafusion::catalog::TableProvider for VeTable {
     }
 }
 
-async fn fast_live_count(cat: &crate::catalog::Catalog, t: fg_model::ids::TableId, v: u64) -> Option<usize> {
-    let v = (cat.head(t).await.ok().flatten() == Some(v)).then_some(v)?;
-    let files = cat.files(t, v).await.ok()?;
+async fn fast_live_count(
+    cat: &crate::catalog::Catalog,
+    t: fg_model::ids::TableId,
+    v: u64,
+) -> fg_model::Result<Option<usize>> {
+    if cat.head(t).await? != Some(v) {
+        return Ok(None);
+    }
+    let files = cat.files(t, v).await?;
     let frags: Vec<_> = files.iter().filter(|f| f.column_name.is_none()).collect();
     if frags.iter().any(|f| f.extra.contains("ext_parquet")) {
-        return None;
+        return Ok(None);
     }
     let total: u64 = frags.iter().map(|f| f.rows).sum();
-    let sgs = cat.ve().source_groups(&format!("t{}", t.0)).await.ok()?;
+    let sgs = cat.ve().source_groups(&format!("t{}", t.0)).await?;
     let del: u64 = sgs
         .iter()
         .filter(|sg| frags.iter().any(|f| f.id.0 == sg.seq))
@@ -367,7 +375,7 @@ async fn fast_live_count(cat: &crate::catalog::Catalog, t: fg_model::ids::TableI
             fg_model::edge::DelBitmap::Spilled { count, .. } => *count as u64,
         })
         .sum();
-    Some(total.saturating_sub(del) as usize)
+    Ok(Some(total.saturating_sub(del) as usize))
 }
 
 pub(crate) fn after(

@@ -346,17 +346,17 @@ pub(crate) async fn record_run_snapshot_tx(
         supergroups: sgs.iter().map(|g| g.1).collect(),
         edges,
     });
-    if let Ok(raw) = serde_json::to_vec(&entries) {
-        query(
-            "INSERT INTO runs VALUES (?1, 'default', ?2, NULL, 0) \
-             ON CONFLICT(run_id) DO UPDATE SET snapshot_inline = excluded.snapshot_inline",
-        )
-        .bind(jid.to_string())
-        .bind(raw)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| fg_model::Error::Failed(format!("write_run: {e}")))?;
-    }
+    let raw =
+        serde_json::to_vec(&entries).map_err(|e| fg_model::Error::Failed(format!("encode_run: {e}")))?;
+    query(
+        "INSERT INTO runs VALUES (?1, 'default', ?2, NULL, 0) \
+         ON CONFLICT(run_id) DO UPDATE SET snapshot_inline = excluded.snapshot_inline",
+    )
+    .bind(jid.to_string())
+    .bind(raw)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| fg_model::Error::Failed(format!("write_run: {e}")))?;
     Ok(())
 }
 

@@ -354,22 +354,25 @@ fn gate_6_zero_swallowed_sqlite_errors_in_product_code() {
         walk(&root.join(krate).join("src"), &mut files);
     }
     assert!(!files.is_empty());
-    let db_calls =
-        ["min_active_lease_start_ms(", "keep_map(", "last_commit_seq(", "tag_job(", "catalog.files("];
+    let db_calls = ["min_active_lease_start_ms(", "keep_map(", "last_commit_seq(", "tag_job(", ".files("];
     let mut bad = Vec::new();
     for p in files {
         let text = std::fs::read_to_string(&p).unwrap();
-        for (idx, line) in text.lines().enumerate() {
-            let t = line.trim();
-            let swallowed_let = t.starts_with("let _ =")
-                && (t.contains("query(") || t.contains("sqlx::query("))
-                && !t.contains("PRAGMA");
-            let swallowed_if = t.starts_with("if let Ok(")
-                && (t.contains("query(") || t.contains("sqlx::query(") || t.contains("tag_job("));
-            let swallowed_db = db_calls.iter().any(|c| t.contains(c))
-                && (t.contains(".await.ok()") || t.contains(".await.unwrap_or"));
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for stmt in flat.split(';') {
+            let s = stmt.trim();
+            let swallowed_let = (s.starts_with("let _ =") || s.contains(" let _ ="))
+                && (s.contains("query(") || s.contains("sqlx::query("))
+                && !s.contains("PRAGMA");
+            let swallowed_if = (s.starts_with("if let Ok(") || s.contains(" if let Ok("))
+                && (s.contains("query(") || s.contains("sqlx::query(") || s.contains("tag_job("));
+            let swallowed_db = db_calls.iter().any(|c| s.contains(c))
+                && (s.contains(".await .unwrap_or")
+                    || s.contains(".await.unwrap_or")
+                    || s.contains(".await .ok()")
+                    || s.contains(".await.ok()"));
             if swallowed_let || swallowed_if || swallowed_db {
-                bad.push(format!("{}:{}: {t}", p.display(), idx + 1));
+                bad.push(format!("{}: {}", p.display(), &s[..s.len().min(120)]));
             }
         }
     }

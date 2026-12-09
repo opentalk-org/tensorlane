@@ -231,8 +231,7 @@ pub(crate) async fn take(
     }
     let gmap: HashMap<FileId, Key> = catalog
         .files(table, v)
-        .await
-        .unwrap_or_default()
+        .await?
         .into_iter()
         .filter(|f| f.id == f.fragment)
         .map(|f| (f.id, crate::tables::file_group_key(&f)))
