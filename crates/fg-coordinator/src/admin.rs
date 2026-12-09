@@ -382,11 +382,10 @@ async fn drop_supergroup_done(cat: &crate::catalog::Catalog, op_keys: &[fg_model
     let mut del: Vec<String> =
         op_keys.iter().flat_map(|&k| [k.to_string(), km.canon_fn(k).to_string()]).collect();
     if let Ok(rs) = cat.rows::<fg_model::record::Recipe>(Default::default()).await {
-        for r in rs.into_iter().filter(|r| op_keys.contains(&r.op_key)) {
-            let c = km.canon_fn(r.op_key);
-            del.push(Key::derive(Domain::Edge, &[&r.recipe.0, r.column_name.as_bytes()]).to_string());
-            del.push(Key::derive(Domain::Edge, &[&r.table_id.0.to_le_bytes(), &c.0]).to_string());
-        }
+        del.extend(rs.into_iter().filter(|r| op_keys.contains(&r.op_key)).map(|r| {
+            Key::derive(Domain::Edge, &[&r.table_id.0.to_le_bytes(), &r.recipe.0, r.column_name.as_bytes()])
+                .to_string()
+        }));
     }
     for k in del {
         let _ = sqlx::query("DELETE FROM supergroup_done WHERE canon_fn = ?1")
@@ -394,4 +393,5 @@ async fn drop_supergroup_done(cat: &crate::catalog::Catalog, op_keys: &[fg_model
             .execute(cat.ve().pool())
             .await;
     }
+    cat.ve().mark_dirty();
 }

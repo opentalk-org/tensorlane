@@ -137,6 +137,13 @@ pub(crate) fn id_keys(col: &dyn Array) -> Result<Vec<Key>> {
 pub(crate) fn file_group_key(f: &File) -> Key {
     f.group_hash().unwrap_or_else(|| group_key(f.table_id, f.id))
 }
+pub(crate) fn file_edge_keys(f: &File) -> (Key, Key) {
+    f.edge_keys().unwrap_or_else(|| (edge_key(f.table_id, f.id), group_key(f.table_id, f.id)))
+}
+pub(crate) fn file_edge_path(f: &File) -> Path {
+    let (ek, gk) = file_edge_keys(f);
+    Path::from(edge_path(ek, gk))
+}
 
 pub(crate) fn ref_group_key(table: TableId, f: &FileRef) -> Key {
     f.extra
@@ -253,45 +260,13 @@ pub(crate) async fn write_indexed(
         tail: tr.start..tr.start + id_len,
         extra,
         span: pos_span(rows),
-        stats: numeric_stats(rows),
+        stats: crate::placement::numeric_stats(rows),
     })
 }
 
-fn numeric_stats(rows: &RecordBatch) -> Vec<(String, f64, f64)> {
-    use arrow_array::types::*;
-    let mm = |it: Box<dyn Iterator<Item = f64> + '_>| {
-        it.filter(|v| v.is_finite())
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)))
-    };
-    rows.schema()
-        .fields()
-        .iter()
-        .zip(rows.columns())
-        .filter(|(f, _)| !f.name().starts_with('_'))
-        .filter_map(|(f, c)| {
-            let (lo, hi) = match c.data_type() {
-                DataType::Int64 => {
-                    mm(Box::new(c.as_primitive::<Int64Type>().iter().flatten().map(|v| v as f64)))
-                }
-                DataType::Int32 => {
-                    mm(Box::new(c.as_primitive::<Int32Type>().iter().flatten().map(|v| v as f64)))
-                }
-                DataType::UInt64 => {
-                    mm(Box::new(c.as_primitive::<UInt64Type>().iter().flatten().map(|v| v as f64)))
-                }
-                DataType::Float64 => mm(Box::new(c.as_primitive::<Float64Type>().iter().flatten())),
-                DataType::Float32 => {
-                    mm(Box::new(c.as_primitive::<Float32Type>().iter().flatten().map(|v| v as f64)))
-                }
-                _ => return None,
-            };
-            (lo <= hi).then(|| (f.name().clone(), lo, hi))
-        })
-        .collect()
-}
-
 pub(crate) async fn read_cell_run(store: &Store, f: &File) -> Result<CellRun> {
-    let bs = store::read_edge(store, edge_key(f.table_id, f.id), group_key(f.table_id, f.id)).await?;
+    let (ek, gk) = file_edge_keys(f);
+    let bs = store::read_edge(store, ek, gk).await?;
     CellRun::from_batch(&one_batch(bs)?)
 }
 

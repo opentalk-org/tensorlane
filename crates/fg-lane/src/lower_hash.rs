@@ -15,6 +15,7 @@ pub(crate) fn structural_call_id(
 ) -> String {
     let mut memo = BTreeMap::new();
     let mut visiting = BTreeSet::new();
+    let mut roots = BTreeMap::new();
     let mut buf = Vec::new();
     buf.extend(tag.as_bytes());
     buf.push(b':');
@@ -23,7 +24,7 @@ pub(crate) fn structural_call_id(
     for (k, p) in params {
         buf.extend(k.as_bytes());
         buf.push(b'=');
-        hash_param(p, owner_table, graph, &mut memo, &mut visiting, &mut buf);
+        hash_param(p, owner_table, graph, &mut memo, &mut visiting, &mut roots, &mut buf);
         buf.push(b';');
     }
     let key = Key::derive(Domain::Edge, &[&buf]);
@@ -33,8 +34,7 @@ pub(crate) fn structural_call_id(
 /// Computes pure bottom-up structural `edge_hashes` for every derived node in `graph`.
 /// Renaming any `.tlane` variable, table, column, ephemeral binding, or view never changes its hash.
 pub(crate) fn compute_structural_edge_hashes(graph: &GraphSpec, out: &mut BTreeMap<String, Key>) {
-    let mut memo: BTreeMap<Name, Key> = BTreeMap::new();
-    let mut visiting: BTreeSet<Name> = BTreeSet::new();
+    let (mut memo, mut visiting, mut roots) = (BTreeMap::new(), BTreeSet::new(), BTreeMap::new());
     for (name, node) in &graph.nodes {
         let (Node::Column { .. } | Node::Rows { .. } | Node::Value { .. } | Node::View { .. }) = node else {
             continue;
@@ -44,8 +44,18 @@ pub(crate) fn compute_structural_edge_hashes(graph: &GraphSpec, out: &mut BTreeM
             Name::Rows(t) | Name::Value(t) | Name::View(t) => t.clone(),
             _ => continue,
         };
-        out.insert(node_name, hash_node(name, graph, &mut memo, &mut visiting));
+        out.insert(node_name, hash_node(name, graph, &mut memo, &mut visiting, &mut roots));
     }
+}
+
+fn root_ord(roots: &mut BTreeMap<(String, String), usize>, table: &str, col: &str) -> usize {
+    let key = (table.to_owned(), col.to_owned());
+    if let Some(&ord) = roots.get(&key) {
+        return ord;
+    }
+    let ord = roots.keys().filter(|(t, _)| t == table).count();
+    roots.insert(key, ord);
+    ord
 }
 
 fn hash_param(
@@ -54,6 +64,7 @@ fn hash_param(
     graph: &GraphSpec,
     memo: &mut BTreeMap<Name, Key>,
     visiting: &mut BTreeSet<Name>,
+    roots: &mut BTreeMap<(String, String), usize>,
     buf: &mut Vec<u8>,
 ) {
     match p {
@@ -63,9 +74,10 @@ fn hash_param(
                 .map(|t| Name::Column { table: t.into(), column: column.clone() })
                 .filter(|n| graph.nodes.contains_key(n));
             if let Some(n) = up {
-                buf.extend(hash_node(&n, graph, memo, visiting).0);
+                buf.extend(hash_node(&n, graph, memo, visiting, roots).0);
             } else {
-                buf.extend(b"root");
+                let ord = root_ord(roots, owner_table.unwrap_or(""), column);
+                buf.extend(format!("root#{ord}").as_bytes());
             }
             for f in fields {
                 buf.push(b'.');
@@ -76,9 +88,10 @@ fn hash_param(
             buf.extend(b"val:");
             let n = Name::Value(value.clone());
             if graph.nodes.contains_key(&n) {
-                buf.extend(hash_node(&n, graph, memo, visiting).0);
+                buf.extend(hash_node(&n, graph, memo, visiting, roots).0);
             } else {
-                buf.extend(b"root");
+                let ord = root_ord(roots, "__val__", value);
+                buf.extend(format!("root#{ord}").as_bytes());
             }
             for f in fields {
                 buf.push(b'.');
@@ -88,7 +101,7 @@ fn hash_param(
         Param::List(ps) => {
             buf.extend(b"list[");
             for x in ps {
-                hash_param(x, owner_table, graph, memo, visiting, buf);
+                hash_param(x, owner_table, graph, memo, visiting, roots, buf);
                 buf.push(b',');
             }
             buf.push(b']');
@@ -98,7 +111,7 @@ fn hash_param(
             for (k, x) in ps {
                 buf.extend(k.as_bytes());
                 buf.push(b':');
-                hash_param(x, owner_table, graph, memo, visiting, buf);
+                hash_param(x, owner_table, graph, memo, visiting, roots, buf);
                 buf.push(b',');
             }
             buf.push(b'}');
@@ -119,9 +132,10 @@ fn hash_param(
                         .find(|n| graph.nodes.contains_key(n))
                 });
             if let Some(n) = up {
-                buf.extend(hash_node(&n, graph, memo, visiting).0);
+                buf.extend(hash_node(&n, graph, memo, visiting, roots).0);
             } else {
-                buf.extend(b"root");
+                let ord = root_ord(roots, table, column.as_deref().unwrap_or("*"));
+                buf.extend(format!("root#{ord}").as_bytes());
             }
             for f in fields {
                 buf.push(b'.');
@@ -134,9 +148,10 @@ fn hash_param(
                 .into_iter()
                 .find(|n| graph.nodes.contains_key(n));
             if let Some(n) = up {
-                buf.extend(hash_node(&n, graph, memo, visiting).0);
+                buf.extend(hash_node(&n, graph, memo, visiting, roots).0);
             } else {
-                buf.extend(b"root");
+                let ord = root_ord(roots, table, "*");
+                buf.extend(format!("root#{ord}").as_bytes());
             }
             for f in fields {
                 buf.push(b'.');
@@ -150,18 +165,103 @@ fn hash_param(
     }
 }
 
-/// Canonicalizes SQL view text by replacing table names after `FROM`/`JOIN` with upstream structural hashes
-/// (or `"__root__"`) so renaming an upstream table or view never changes the view's structural hash.
+fn resolve_table_hash(
+    name: &str,
+    graph: &GraphSpec,
+    memo: &mut BTreeMap<Name, Key>,
+    visiting: &mut BTreeSet<Name>,
+    roots: &mut BTreeMap<(String, String), usize>,
+) -> String {
+    let up = [Name::Rows(name.into()), Name::View(name.into())]
+        .into_iter()
+        .find(|n| graph.nodes.contains_key(n))
+        .or_else(|| {
+            graph.nodes.keys().find(|n| matches!(n, Name::Writer { table, .. } if table == name)).cloned()
+        });
+    match up {
+        Some(n) => hash_node(&n, graph, memo, visiting, roots).to_string(),
+        None => "__root__".into(),
+    }
+}
+
+/// Canonicalizes SQL view text by replacing table names, qualified `tbl.col`, and derived column
+/// references with structural hashes (while skipping SQL string literals verbatim).
 fn canonicalize_view_sql(
     sql: &str,
     graph: &GraphSpec,
     memo: &mut BTreeMap<Name, Key>,
     visiting: &mut BTreeSet<Name>,
+    roots: &mut BTreeMap<(String, String), usize>,
 ) -> String {
-    let mut out = String::with_capacity(sql.len());
-    let mut expect_tbl = false;
+    // Pass 1: collect referenced table names after FROM/JOIN (skipping single-quoted strings).
+    let mut ref_tables: Vec<String> = Vec::new();
     let bytes = sql.as_bytes();
-    let mut i = 0;
+    let (mut i, mut expect_tbl) = (0, false);
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'\'') {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            let end = bytes[start..].iter().position(|&b| b == b'"').map_or(bytes.len(), |p| start + p);
+            if expect_tbl {
+                ref_tables.push(sql[start..end].to_owned());
+                expect_tbl = false;
+            }
+            i = (end + 1).min(bytes.len());
+            continue;
+        }
+        if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.')) {
+                i += 1;
+            }
+            let tok = &sql[start..i];
+            if expect_tbl {
+                ref_tables.push(tok.to_owned());
+                expect_tbl = false;
+            } else {
+                let up = tok.to_ascii_uppercase();
+                expect_tbl = up == "FROM" || up == "JOIN";
+            }
+            continue;
+        }
+        i += sql[i..].chars().next().unwrap().len_utf8();
+    }
+    let resolve_col = |tbl: Option<&str>,
+                       col: &str,
+                       memo: &mut BTreeMap<Name, Key>,
+                       visiting: &mut BTreeSet<Name>,
+                       roots: &mut BTreeMap<(String, String), usize>|
+     -> Option<String> {
+        let candidates: Vec<&str> = match tbl {
+            Some(t) => vec![t],
+            None => ref_tables.iter().map(String::as_str).collect(),
+        };
+        for t in candidates {
+            let n = Name::Column { table: t.into(), column: col.into() };
+            if graph.nodes.contains_key(&n) {
+                return Some(hash_node(&n, graph, memo, visiting, roots).to_string());
+            }
+        }
+        None
+    };
+
+    // Pass 2: emit canonicalized SQL.
+    let mut out = String::with_capacity(sql.len());
+    let (mut i, mut expect_tbl, mut after_as) = (0, false, false);
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace() {
             if !out.ends_with(' ') && !out.is_empty() {
@@ -170,19 +270,36 @@ fn canonicalize_view_sql(
             i += 1;
             continue;
         }
+        if bytes[i] == b'\'' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'\'') {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            after_as = false;
+            continue;
+        }
         if bytes[i] == b'"' {
             let start = i + 1;
             let end = bytes[start..].iter().position(|&b| b == b'"').map_or(bytes.len(), |p| start + p);
             let name = &sql[start..end];
             if expect_tbl {
-                let up = [Name::Rows(name.into()), Name::View(name.into())]
-                    .into_iter()
-                    .find(|n| graph.nodes.contains_key(n));
-                match up {
-                    Some(n) => out.push_str(&hash_node(&n, graph, memo, visiting).to_string()),
-                    None => out.push_str("__root__"),
-                }
+                out.push_str(&resolve_table_hash(name, graph, memo, visiting, roots));
                 expect_tbl = false;
+            } else if after_as {
+                out.push_str("__alias__");
+                after_as = false;
+            } else if let Some(ch) = resolve_col(None, name, memo, visiting, roots) {
+                out.push_str(&ch);
             } else {
                 out.push('"');
                 out.push_str(name);
@@ -198,17 +315,28 @@ fn canonicalize_view_sql(
             }
             let tok = &sql[start..i];
             if expect_tbl {
-                let up = [Name::Rows(tok.into()), Name::View(tok.into())]
-                    .into_iter()
-                    .find(|n| graph.nodes.contains_key(n));
-                match up {
-                    Some(n) => out.push_str(&hash_node(&n, graph, memo, visiting).to_string()),
-                    None => out.push_str("__root__"),
-                }
+                out.push_str(&resolve_table_hash(tok, graph, memo, visiting, roots));
                 expect_tbl = false;
+            } else if after_as {
+                out.push_str("__alias__");
+                after_as = false;
+            } else if let Some((t, c)) = tok.split_once('.') {
+                if ref_tables.iter().any(|rt| rt == t) {
+                    let th = resolve_table_hash(t, graph, memo, visiting, roots);
+                    let ch = resolve_col(Some(t), c, memo, visiting, roots)
+                        .unwrap_or_else(|| c.to_ascii_uppercase());
+                    out.push_str(&th);
+                    out.push('.');
+                    out.push_str(&ch);
+                } else {
+                    out.push_str(&tok.to_ascii_uppercase());
+                }
+            } else if let Some(ch) = resolve_col(None, tok, memo, visiting, roots) {
+                out.push_str(&ch);
             } else {
                 let up = tok.to_ascii_uppercase();
                 expect_tbl = up == "FROM" || up == "JOIN";
+                after_as = up == "AS";
                 out.push_str(&up);
             }
             continue;
@@ -225,6 +353,7 @@ fn hash_node(
     graph: &GraphSpec,
     memo: &mut BTreeMap<Name, Key>,
     visiting: &mut BTreeSet<Name>,
+    roots: &mut BTreeMap<(String, String), usize>,
 ) -> Key {
     if let Some(&k) = memo.get(name) {
         return k;
@@ -250,13 +379,13 @@ fn hash_node(
             for (k, p) in params {
                 buf.extend(k.as_bytes());
                 buf.push(b'=');
-                hash_param(p, owner, graph, memo, visiting, &mut buf);
+                hash_param(p, owner, graph, memo, visiting, roots, &mut buf);
                 buf.push(b';');
             }
         }
         Some(Node::View { sql, params }) => {
             buf.extend(b"view:");
-            buf.extend(canonicalize_view_sql(sql, graph, memo, visiting).as_bytes());
+            buf.extend(canonicalize_view_sql(sql, graph, memo, visiting, roots).as_bytes());
             buf.extend(params.as_bytes());
         }
         _ => buf.extend(b"other"),

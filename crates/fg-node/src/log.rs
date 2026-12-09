@@ -383,4 +383,4 @@ pub(crate) async fn compact_fragments(
 }
 
 #[cfg(test)]
-pub(crate) use crate::zset::commit_fragment;
+pub(crate) use crate::batcher::commit_fragment;

@@ -174,7 +174,16 @@ fn cache_file(r: &RunRef, op_key: Key, column: &str) -> File {
         tail_end: r.tail.end,
         size: r.size,
         retired: None,
-        extra: String::new(),
+        extra: r
+            .edge_keys
+            .map(|(edge, group)| {
+                serde_json::to_string(&[fg_model::part::TailRun {
+                    map: fg_model::part::MapKind::Edge { edge, group },
+                    range: 0..0,
+                }])
+                .unwrap_or_default()
+            })
+            .unwrap_or_default(),
         span: String::new(),
     }
 }
@@ -227,11 +236,8 @@ pub(crate) struct Hits {
 
 impl Hits {
     pub(crate) fn new(_store: &Store, cache: &[File]) -> Hits {
-        let run = |f: &File| Run {
-            file: f.id,
-            path: storage::edge_obj_path(f.table_id, f.id),
-            tail: f.tail_start..f.tail_end,
-        };
+        let run =
+            |f: &File| Run { file: f.id, path: storage::file_edge_path(f), tail: f.tail_start..f.tail_end };
         let cache_by_id = cache.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
         Hits {
             cache: cache.to_vec(),
@@ -272,7 +278,8 @@ impl Hits {
         let mut out = Vec::with_capacity(locs.len());
         for l in locs {
             let f = file(l.file)?;
-            let at = Ref { table: f.table_id, file: f.id, row: l.row };
+            let at =
+                Ref { table: f.table_id, file: f.id, row: l.row, edge: Some(storage::file_edge_keys(f)) };
             let hit = match held_map.get(&l.file) {
                 Some(r) => (r.values.slice(l.row as usize, l.n as usize), at, r.value_meta.clone()),
                 None => match types.entry(l.file).or_insert_with(|| typed(f)) {

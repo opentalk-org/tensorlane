@@ -15,7 +15,7 @@ use fg_model::{Error, Result};
 use fg_store::index::{LsmRun, encode_lsm_run};
 use fg_store::objstore::Store;
 use fg_store::{lance_write::encode_lance, store};
-use lance::deps::datafusion::arrow::compute::{cast, concat, concat_batches};
+use lance::deps::datafusion::arrow::compute::{cast, concat_batches};
 use object_store::path::Path;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -47,6 +47,7 @@ pub struct FileRef {
     pub tail: Range<u64>,
     pub extra: Vec<TailRun>,
     pub span: Option<(Pos, Pos)>,
+    pub stats: Vec<(String, u64, u64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,6 +55,7 @@ pub struct Ref {
     pub table: TableId,
     pub file: FileId,
     pub row: u32,
+    pub edge: Option<(Key, Key)>,
 }
 
 #[derive(Clone, Debug)]
@@ -79,11 +81,15 @@ pub(crate) fn ref_group_key(table: TableId, f: &FileRef) -> Key {
         })
         .unwrap_or_else(|| group_key(table, f.id))
 }
+pub(crate) fn file_edge_keys(f: &File) -> (Key, Key) {
+    f.edge_keys().unwrap_or_else(|| (edge_key(f.table_id, f.id), group_key(f.table_id, f.id)))
+}
+pub(crate) fn file_edge_path(f: &File) -> Path {
+    let (ek, gk) = file_edge_keys(f);
+    Path::from(edge_path(ek, gk))
+}
 pub(crate) fn edge_key(table: TableId, file: FileId) -> Key {
     Key::derive(Domain::Cell, &[&table.0.to_le_bytes(), &file.0.to_le_bytes()])
-}
-pub(crate) fn edge_obj_path(table: TableId, file: FileId) -> Path {
-    Path::from(edge_path(edge_key(table, file), group_key(table, file)))
 }
 
 pub(crate) fn id_keys(col: &dyn Array) -> Result<Vec<Key>> {
@@ -156,7 +162,9 @@ fn encode_tail<P: Payload>(entries: &[(Key, P)]) -> Result<Vec<u8>> {
     encode_lsm_run(&LsmRun::build(0, es))
 }
 
-pub(crate) use crate::publish::packs::{keymap_lookup, keymap_lookup_rows};
+pub(crate) use crate::loop_run::concat_widened;
+pub(crate) use crate::publish::packs::keymap_lookup;
+pub(crate) use crate::tmpdir::keymap_lookup_rows;
 
 type CellBuf = (Vec<u32>, Vec<Key>, Vec<u32>, Vec<ArrayRef>);
 
@@ -206,52 +214,6 @@ impl CellWriter {
     }
 }
 
-fn widen_type(a: DataType, b: DataType) -> DataType {
-    match (a, b) {
-        (DataType::Null, x) | (x, DataType::Null) => x,
-        (DataType::List(fa), DataType::List(fb)) => DataType::List(Arc::new(Field::new(
-            fa.name(),
-            widen_type(fa.data_type().clone(), fb.data_type().clone()),
-            true,
-        ))),
-        (DataType::LargeList(fa), DataType::LargeList(fb)) => DataType::LargeList(Arc::new(Field::new(
-            fa.name(),
-            widen_type(fa.data_type().clone(), fb.data_type().clone()),
-            true,
-        ))),
-        (DataType::Struct(fa), DataType::Struct(fb)) if fa.len() == fb.len() => DataType::Struct(
-            fa.iter()
-                .zip(fb.iter())
-                .map(|(x, y)| {
-                    Arc::new(Field::new(
-                        x.name(),
-                        widen_type(x.data_type().clone(), y.data_type().clone()),
-                        x.is_nullable() || y.is_nullable(),
-                    ))
-                })
-                .collect(),
-        ),
-        (x, _) => x,
-    }
-}
-
-pub(crate) fn concat_widened(vals: &[ArrayRef]) -> Result<ArrayRef> {
-    if vals.len() == 1 {
-        return Ok(vals[0].clone());
-    }
-    let dt = vals.iter().map(|a| a.data_type().clone()).reduce(widen_type).unwrap();
-    let norm: Vec<ArrayRef> = vals
-        .iter()
-        .map(|a| match a.data_type() {
-            t if *t == dt => Ok(a.clone()),
-            DataType::Null => Ok(arrow_array::new_null_array(&dt, a.len())),
-            _ => Ok(cast(a.as_ref(), &dt)?),
-        })
-        .collect::<Result<_>>()?;
-    let refs: Vec<&dyn Array> = norm.iter().map(ArrayRef::as_ref).collect();
-    Ok(concat(&refs)?)
-}
-
 async fn resolve_refs(store: &Store, run: &CellRun, refs: &[(usize, Ref)]) -> Result<CellRun> {
     if refs.is_empty() {
         return Ok(run.clone());
@@ -259,7 +221,8 @@ async fn resolve_refs(store: &Store, run: &CellRun, refs: &[(usize, Ref)]) -> Re
     let mut loaded: BTreeMap<(TableId, FileId), ArrayRef> = BTreeMap::new();
     for (_, r) in refs {
         if let std::collections::btree_map::Entry::Vacant(e) = loaded.entry((r.table, r.file)) {
-            match store::read_edge(store, edge_key(r.table, r.file), group_key(r.table, r.file)).await {
+            let (ek, gk) = r.edge.unwrap_or_else(|| (edge_key(r.table, r.file), group_key(r.table, r.file)));
+            match store::read_edge(store, ek, gk).await {
                 Ok(bs) => _ = e.insert(CellRun::from_batch(&one_batch(bs)?)?.values),
                 Err(Error::NotFound(_)) => {}
                 Err(err) => return Err(err),
@@ -280,7 +243,7 @@ async fn resolve_refs(store: &Store, run: &CellRun, refs: &[(usize, Ref)]) -> Re
 
 pub(crate) async fn write_cell_run(
     store: &Store,
-    table: TableId,
+    _table: TableId,
     id: FileId,
     run: &CellRun,
     refs: &[(usize, Ref)],
@@ -288,20 +251,24 @@ pub(crate) async fn write_cell_run(
     let run = resolve_refs(store, run, refs).await?;
     let batch = run.to_batch()?;
     let tail = encode_tail(&fg_logic::commit::entries(&run, id)?)?;
-    let (_, size, tr) =
-        store::write_edge_with_tail(store, edge_key(table, id), group_key(table, id), &batch, &tail).await?;
+    let (bytes, tr, size) = encode_lance(&batch, &tail).await?;
+    let (ek, gk) = (run.op_key, Key::derive(Domain::Group, &[&bytes]));
+    store.put(&Path::from(edge_path(ek, gk)), bytes).await?;
     let kind = FileKind::Cells {
         fragment: run.fragment,
         column: run.column.clone(),
         op_key: run.op_key,
         failed: run.failed.len() as u64,
     };
-    let (schema, rows, size) = (batch.schema(), batch.num_rows() as u64, size as u64);
-    Ok(FileRef { id, kind, schema, rows, size, tail: tr, extra: vec![], span: None })
+    let stats = crate::tmpdir::array_numeric_stats(&run.column, run.values.as_ref()).into_iter().collect();
+    let (schema, rows) = (batch.schema(), batch.num_rows() as u64);
+    let extra = vec![TailRun { map: MapKind::Edge { edge: ek, group: gk }, range: 0..0 }];
+    Ok(FileRef { id, kind, schema, rows, size, tail: tr, extra, span: None, stats })
 }
 
 pub(crate) async fn read_cell_run(store: &Store, f: &File) -> Result<CellRun> {
-    let bs = store::read_edge(store, edge_key(f.table_id, f.id), group_key(f.table_id, f.id)).await?;
+    let (ek, gk) = file_edge_keys(f);
+    let bs = store::read_edge(store, ek, gk).await?;
     CellRun::from_batch(&one_batch(bs)?)
 }
 
@@ -382,6 +349,7 @@ pub(crate) async fn write_indexed_keys(
         tail: tr.start..tr.start + id_len,
         extra,
         span: pos_span(rows),
+        stats: crate::tmpdir::batch_numeric_stats(rows),
     })
 }
 

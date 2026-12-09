@@ -306,7 +306,7 @@ async fn a_read_row_takes_a_cell_its_writer_found_in_a_cache_run() {
     w.push(FileId(4), &[0], &[Key([4; 16])], &[], Arc::new(Int64Array::from(vec![42]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
     let f = crate::storage::write_cell_run(&store, TableId(1), FileId(40), &run, &[]).await.unwrap();
-    let run = crate::engine::tests::cache(f.tail.clone(), run.op_key);
+    let run = crate::engine::tests::cache(&f, run.op_key);
     let (live, input) = mpsc::channel(8);
     let (mut events, _) = feed(store, &lease, &drivers, (input, false, None), _s.dir.path()).unwrap();
     // The writer sends no row for 2: its cell was a hit, named by the notice.

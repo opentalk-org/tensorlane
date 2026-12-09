@@ -76,18 +76,12 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
             let schema = Arc::new(Schema::new(vec![value_type(&c.column, &c.value_type)?]));
             let (id, path, tail) = (c.id, path(format!("c{}", c.id.0)), c.tail.clone());
             let (extra, rows, size) = (c.extra.clone(), c.rows, c.size);
-            change.files.push(FileRef {
-                id,
-                kind,
-                path,
-                tail,
-                extra,
-                rows,
-                size,
-                schema,
-                span: None,
-                stats: vec![],
-            });
+            let stats = c
+                .stats
+                .iter()
+                .map(|(col, lo, hi)| (col.clone(), f64::from_bits(*lo), f64::from_bits(*hi)))
+                .collect();
+            change.files.push(FileRef { id, kind, path, tail, extra, rows, size, schema, span: None, stats });
         }
         for (fragment, offsets) in &p.voids {
             change.deletes.extend(offsets.iter().map(|o| RowAddr::new(*fragment, *o)));
@@ -96,13 +90,23 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
     Ok(change)
 }
 
-pub(crate) fn fragment(s: &Shared, table: TableId, f: &DataFile) -> Result<FileRef> {
+pub(crate) fn fragment(_s: &Shared, table: TableId, f: &DataFile) -> Result<FileRef> {
     let schema =
         Arc::new(Schema::new(f.columns.iter().map(|(n, t)| value_type(n, t)).collect::<Result<Vec<_>>>()?));
-    let path = tables::file_path(&s.store, table, &format!("f{}", f.id.0));
+    let gh = f
+        .extra
+        .iter()
+        .find_map(|tr| match tr.map {
+            fg_model::part::MapKind::Group(k) => Some(k),
+            _ => None,
+        })
+        .unwrap_or_else(|| tables::group_key(table, f.id));
+    let path = object_store::path::Path::from(fg_model::edge::group_path(gh));
+    let stats =
+        f.stats.iter().map(|(col, lo, hi)| (col.clone(), f64::from_bits(*lo), f64::from_bits(*hi))).collect();
     let (id, kind, tail, extra, rows, size) =
         (f.id, FileKind::Fragment, f.tail.clone(), f.extra.clone(), f.rows, f.size);
-    Ok(FileRef { id, kind, path, tail, extra, rows, size, schema, span: f.span.clone(), stats: vec![] })
+    Ok(FileRef { id, kind, path, tail, extra, rows, size, schema, span: f.span.clone(), stats })
 }
 
 fn take(s: &Shared) -> (Vec<(StreamId, Vec<Pending>)>, crate::pipeline::Tickets) {

@@ -10,7 +10,6 @@ use fg_model::record::{
 };
 use fg_model::{Error, Result};
 use fg_store::commit::StoreCatalog;
-use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::{FromRow, Row, SqlitePool, query, query_as, raw_sql};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -90,9 +89,12 @@ impl Catalog {
     /// catalog, and replays any `_commits/` newer than the snapshot.
     pub async fn open_or_restore(store: &fg_store::objstore::Store, path: &str) -> Result<Self> {
         let p = std::path::Path::new(path);
-        let restored = if !p.exists() { StoreCatalog::restore_sqlite(store, p).await? } else { false };
+        let existed = p.exists();
+        if !existed {
+            let _ = StoreCatalog::restore_sqlite(store, p).await?;
+        }
         let cat = Self::open(path).await?;
-        if restored {
+        if !existed {
             let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as i64;
             cat.ve().takeover_and_replay(store, "restore", now).await?;
         }
@@ -100,21 +102,11 @@ impl Catalog {
     }
 
     pub async fn open_memory() -> Result<Self> {
-        let ve = StoreCatalog::open_memory().await?;
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .map_err(failed("mem"))?;
-        Self::init(ve, pool).await
+        Self::from_store(StoreCatalog::open_memory().await?).await
     }
 
     pub async fn from_store(ve: StoreCatalog) -> Result<Self> {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .map_err(failed("mem"))?;
+        let pool = ve.pool().clone();
         Self::init(ve, pool).await
     }
 
@@ -339,9 +331,15 @@ impl Catalog {
             }
             heads.insert(a.table, a.to);
         }
-        self.record_ve_round_meta_tx(&mut tx, &rec.advances).await;
+        self.record_ve_round_meta_tx(&mut tx, &rec.advances).await?;
         for &(t, fid) in &rec.retired {
             retire_file(&mut tx, fid, heads.get(&t).copied().unwrap_or(0)).await?;
+            query("DELETE FROM sources WHERE source_id=?1 AND seq=?2")
+                .bind(format!("t{}", t.0))
+                .bind(fid.0 as i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed("retire_source"))?;
         }
         for p in &rec.packs {
             p.put_tx(&mut tx).await?;
@@ -379,7 +377,9 @@ impl Catalog {
                 .await
                 .map_err(failed("logged"))?;
         }
-        tx.commit().await.map_err(failed("commit"))
+        tx.commit().await.map_err(failed("commit"))?;
+        self.ve.mark_dirty();
+        Ok(())
     }
 }
 

@@ -272,7 +272,9 @@ pub(crate) fn extract_snapshot_refs(raw: &[u8], live: &mut BTreeSet<String>) {
                 live.insert(group_path(g));
                 live.extend(e.edges.iter().map(|&(_, k)| edge_path(k, g)));
             }
-            let p = |(n, _): (String, _)| (n.starts_with("epacks/") || n.starts_with("edges/")).then_some(n);
+            let p = |(n, _): (String, _)| {
+                (n.starts_with("epacks/") || n.starts_with("edges/") || n.starts_with("blobs/")).then_some(n)
+            };
             live.extend(e.edges.into_iter().filter_map(p));
         }
     } else if let Ok(snap) = serde_json::from_slice::<RunSnapshot>(raw) {

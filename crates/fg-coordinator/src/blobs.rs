@@ -307,14 +307,39 @@ impl lance::deps::datafusion::catalog::TableProvider for VeTable {
                 }
             }
         }
-        let base: std::sync::Arc<dyn lance::deps::datafusion::physical_plan::streaming::PartitionStream> =
-            if zone_preds.is_empty() { self.stream.clone() } else { self.stream.with_preds(zone_preds) };
+        let (scan_schema, outer_proj, base): (
+            arrow_schema::SchemaRef,
+            Option<Vec<usize>>,
+            std::sync::Arc<dyn lance::deps::datafusion::physical_plan::streaming::PartitionStream>,
+        ) = if let Some(idxs) = projection {
+            let mut inner_idxs = idxs.clone();
+            for (c, _) in &eqs {
+                if let Ok(i) = self.schema.index_of(c)
+                    && !inner_idxs.contains(&i)
+                {
+                    inner_idxs.push(i);
+                }
+            }
+            let proj_schema = std::sync::Arc::new(self.schema.project(&inner_idxs)?);
+            let proj_cols: std::collections::BTreeSet<String> =
+                proj_schema.fields().iter().map(|f| f.name().clone()).collect();
+            let remap: Vec<usize> = (0..idxs.len()).collect();
+            (
+                proj_schema.clone(),
+                Some(remap),
+                self.stream.with_scan(zone_preds, Some(proj_cols), proj_schema),
+            )
+        } else if !zone_preds.is_empty() {
+            (self.schema.clone(), None, self.stream.with_scan(zone_preds, None, self.schema.clone()))
+        } else {
+            (self.schema.clone(), None, self.stream.clone())
+        };
         let st = if eqs.is_empty() {
             base
         } else {
-            std::sync::Arc::new(FilteredStream { schema: self.schema.clone(), inner: base, eqs })
+            std::sync::Arc::new(FilteredStream { schema: scan_schema.clone(), inner: base, eqs })
         };
-        StreamingTable::try_new(self.schema.clone(), vec![st])?.scan(state, projection, &[], limit).await
+        StreamingTable::try_new(scan_schema, vec![st])?.scan(state, outer_proj.as_ref(), &[], limit).await
     }
 }
 
@@ -337,45 +362,6 @@ async fn fast_live_count(cat: &crate::catalog::Catalog, t: fg_model::ids::TableI
         })
         .sum();
     Some(total.saturating_sub(del) as usize)
-}
-
-/// O(1) supergroup completion check via `supergroup_done_batch` (1 catalog query).
-pub(crate) async fn ve_supergroup_all_done(
-    cat: &crate::catalog::Catalog,
-    table: fg_model::ids::TableId,
-    op_keys: &[fg_model::ids::Key],
-) -> bool {
-    use fg_model::ids::{Domain, Key};
-    let Ok(sgs) = cat.ve().source_groups(&format!("t{}", table.0)).await else { return false };
-    if op_keys.is_empty() || sgs.is_empty() {
-        return false;
-    }
-    let (km, mask, sz) = (
-        cat.ve().keep_map().await.unwrap_or_default(),
-        fg_logic::value_edge::all_mask(),
-        fg_model::edge::SUPERGROUP_SIZE,
-    );
-    let gk: Vec<_> = sgs.iter().map(|g| g.group).collect();
-    let chunks: Vec<_> = gk
-        .chunks(sz)
-        .map(|ch| {
-            let sg = if ch.len() == sz {
-                fg_logic::value_edge::supergroup_hash(ch)
-            } else {
-                Key::derive(Domain::Supergroup, &[b"tail", &ch[0].0])
-            };
-            (sg, ch.len())
-        })
-        .collect();
-    let (mut req, mut lens) = (Vec::new(), Vec::new());
-    for &k in op_keys {
-        let tdk = Key::derive(Domain::Edge, &[&table.0.to_le_bytes(), &km.canon_fn(k).0]);
-        chunks.iter().for_each(|&(sg, len)| (req.push((sg, tdk, mask, 0u64)), lens.push(len)).1);
-    }
-    cat.ve()
-        .supergroup_done_batch(&req)
-        .await
-        .is_ok_and(|d| d.into_iter().zip(lens).all(|(b, l)| b.is_complete(l)))
 }
 
 pub(crate) fn after(

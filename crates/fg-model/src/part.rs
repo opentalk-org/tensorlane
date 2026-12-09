@@ -94,6 +94,8 @@ pub struct CellFile {
     /// The fragment and cell runs read: `coverage.files_read`.
     pub reads: Vec<FileId>,
     pub extra: Vec<TailRun>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stats: Vec<(String, u64, u64)>,
 }
 
 /// A written fragment `f<id>`; `columns` are its fields' names and Arrow fields as JSON.
@@ -108,6 +110,8 @@ pub struct DataFile {
     /// Its first and last `_pos` (its rows are in `_pos` order): readers order fragments unopened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span: Option<(Pos, Pos)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stats: Vec<(String, u64, u64)>,
 }
 
 /// When a part wants its round.
@@ -162,6 +166,11 @@ pub enum MapKind {
     },
     /// Content-addressed group hash (`groups/<key>.lance`) recorded on a fragment file.
     Group(Key),
+    /// Content-addressed cell edge `(edge, group)` (`edges/<edge>/<group>.lance`) on a cell file.
+    Edge {
+        edge: Key,
+        group: Key,
+    },
 }
 
 /// A blob pack `p<id>`.

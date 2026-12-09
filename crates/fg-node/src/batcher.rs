@@ -322,5 +322,41 @@ pub(crate) fn fit(batch: &arrow_array::RecordBatch) -> usize {
 }
 
 #[cfg(test)]
+pub(crate) async fn commit_fragment(
+    store: &fg_store::objstore::Store,
+    cat: &fg_store::commit::StoreCatalog,
+    table: fg_model::ids::TableId,
+    id: fg_model::ids::FileId,
+    rows: &arrow_array::RecordBatch,
+) -> fg_model::Result<(fg_model::record::File, u64)> {
+    let f = crate::storage::write_fragment(store, table, id, rows).await?;
+    let op = fg_model::edge::CommitOp::AppendSource {
+        source_id: format!("t{}", table.0),
+        seq: id.0,
+        group: crate::storage::ref_group_key(table, &f),
+    };
+    let v = cat.commit(store, vec![op], 0).await?.seq;
+    let span = f.span.as_ref().and_then(|s| serde_json::to_string(s).ok()).unwrap_or_default();
+    let extra = serde_json::to_string(&f.extra).unwrap_or_default();
+    let rec = fg_model::record::File {
+        table_id: table,
+        id,
+        fragment: id,
+        column_name: None,
+        op_key: None,
+        value_type: None,
+        version: v,
+        rows: f.rows,
+        tail_start: f.tail.start,
+        tail_end: f.tail.end,
+        size: f.size,
+        retired: None,
+        extra,
+        span,
+    };
+    Ok((rec, v))
+}
+
+#[cfg(test)]
 #[path = "tests/batcher.rs"]
 mod tests;

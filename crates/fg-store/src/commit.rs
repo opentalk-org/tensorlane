@@ -14,7 +14,7 @@ use sqlx::{Row, query, raw_sql, sqlite::*};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 pub(crate) type RunSnap = (Option<Vec<u8>>, Option<String>, bool);
 fn merge_offsets(base: &mut Vec<u32>, add: &[u32]) {
@@ -38,6 +38,7 @@ pub struct StoreCatalog {
     pub(crate) pool: SqlitePool,
     pub(crate) commit_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) last_snapped: Arc<AtomicU64>,
+    pub(crate) dirty: Arc<AtomicBool>,
     next_seq: Arc<AtomicU64>,
 }
 impl StoreCatalog {
@@ -47,8 +48,12 @@ impl StoreCatalog {
             pool,
             commit_lock: Arc::new(tokio::sync::Mutex::new(())),
             last_snapped: Arc::new(AtomicU64::new(u64::MAX)),
+            dirty: Arc::new(AtomicBool::new(false)),
             next_seq: Arc::new(AtomicU64::new(0)),
         })
+    }
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
     }
     pub async fn open(path: &str) -> Result<Self> {
         let o = SqliteConnectOptions::from_str(&format!("sqlite://{path}")).ctx("ve url")?;
@@ -336,10 +341,10 @@ impl StoreCatalog {
             }
         }
         let u = "SELECT epack_ref FROM supergroup_epacks UNION ALL SELECT run_ref FROM key_map_runs \
-                 UNION ALL SELECT snapshot_path FROM runs WHERE snapshot_path IS NOT NULL \
+                 UNION ALL SELECT snapshot_path FROM runs WHERE snapshot_path IS NOT NULL AND pinned = 1 \
                  UNION ALL SELECT container_ref FROM external_pins";
         live.extend(self.all(u).await?.into_iter().map(|r| r.get::<String, _>(0)));
-        for r in self.all("SELECT run_id, snapshot_inline, snapshot_path FROM runs").await? {
+        for r in self.all("SELECT run_id, snapshot_inline, snapshot_path FROM runs WHERE pinned = 1").await? {
             if let Some(b) = match (r.get::<Option<Vec<u8>>, _>(1), r.get::<Option<String>, _>(2), store) {
                 (Some(b), _, _) => Some(b),
                 (None, Some(_), Some(st)) => {

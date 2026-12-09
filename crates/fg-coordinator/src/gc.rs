@@ -2,7 +2,7 @@
 
 use crate::catalog::Catalog;
 use crate::catalog_put::CatalogEdit;
-use crate::tables::{FileRef, Reinsert, edge_obj_path, file_group_key, ref_group_key, write_indexed};
+use crate::tables::{FileRef, Reinsert, file_edge_path, file_group_key, ref_group_key, write_indexed};
 use arrow_schema::DataType;
 use fg_model::fleet::Op;
 use fg_model::formats::Loc;
@@ -284,23 +284,27 @@ pub(crate) mod gc {
         let ret_ms = (plan.grace as i64).saturating_mul(1000);
         let mut live = catalog.ve().all_live_containers_with_store(store).await?;
         let mut owned_map: BTreeMap<String, i64> = live.iter().map(|c| (c.clone(), 0)).collect();
+        let mut live_tables: BTreeSet<TableId> = BTreeSet::new();
         for f in catalog.rows::<File>(Query::default()).await? {
             let p = if f.id == f.fragment {
                 object_store::path::Path::from(fg_model::edge::group_path(crate::tables::file_group_key(&f)))
             } else {
-                edge_obj_path(f.table_id, f.id)
+                file_edge_path(&f)
             }
             .to_string();
             owned_map.entry(p.clone()).or_insert(0);
             if f.retired.is_none() {
                 live.insert(p);
+                if f.value_type.as_deref().is_some_and(|vt| vt.contains("\"at\"")) {
+                    live_tables.insert(f.table_id);
+                }
             }
         }
         let packs = catalog.rows::<fg_model::fleet::Pack>(Query::default()).await?;
         for p in &packs {
             let path = fg_store::store::blob_pack_path(p.id.0);
             owned_map.entry(path.clone()).or_insert(0);
-            if p.table_id.is_none() {
+            if p.table_id.is_none_or(|t| live_tables.contains(&t)) {
                 live.insert(path);
             }
         }
@@ -313,7 +317,7 @@ pub(crate) mod gc {
                 .await?;
         let mut tombstones = Vec::new();
         for p in &packs {
-            if p.table_id.is_some() {
+            if p.table_id.is_some_and(|t| !live_tables.contains(&t)) {
                 let path = fg_store::store::blob_pack_path(p.id.0);
                 if !live.contains(&path) && !catalog.ve().is_tombstoned(&path).await? {
                     tombstones.push(fg_model::edge::CommitOp::Tombstone {

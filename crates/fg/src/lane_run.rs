@@ -277,6 +277,22 @@ pub(crate) async fn cmd_scoped_sql(m: &ArgMatches) -> Result<i32> {
     Ok(0)
 }
 
+pub(crate) async fn cmd_store_gc(sub: &ArgMatches) -> Result<Option<i32>> {
+    if is_ve_gc(sub) {
+        return Ok(Some(cmd_ve_gc(sub).await?));
+    }
+    if sub.get_one::<String>("older_than").is_some()
+        || sub.get_flag("dry_run")
+        || sub.get_one::<String>("budget").is_some()
+        || sub.get_one::<String>("max_bytes").is_some()
+    {
+        return Err(fg_model::Error::Invalid(
+            "--older-than, --dry-run, --budget, and --max-bytes require store-level GC (omit --cluster/--cache)".into(),
+        ));
+    }
+    Ok(None)
+}
+
 pub(crate) async fn cmd_ve_gc(m: &ArgMatches) -> Result<i32> {
     let opt = |k| m.get_one::<String>(k).map(String::as_str);
     let ret = opt("older_than").map(parse_duration_ms).transpose()?.unwrap_or(7 * 86_400_000);

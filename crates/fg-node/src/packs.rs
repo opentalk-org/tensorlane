@@ -71,7 +71,16 @@ pub(crate) async fn sender(
 pub(crate) fn data_file(id: FileId, f: FileRef) -> DataFile {
     let columns =
         f.schema.fields().iter().map(|c| (c.name().clone(), fg_store::schema::field_text(c))).collect();
-    DataFile { id, rows: f.rows, size: f.size, tail: f.tail, columns, extra: f.extra, span: f.span }
+    DataFile {
+        id,
+        rows: f.rows,
+        size: f.size,
+        tail: f.tail,
+        columns,
+        extra: f.extra,
+        span: f.span,
+        stats: f.stats,
+    }
 }
 
 pub(super) fn pos_at(rows: &arrow_array::RecordBatch, last: bool) -> Option<fg_model::ids::Pos> {
@@ -345,30 +354,6 @@ pub(crate) fn prefetch_packs(store: &Store, batch: &arrow_array::RecordBatch) {
             async move { handle.await.ok().flatten() }.boxed().shared()
         });
     }
-}
-
-pub(crate) async fn keymap_lookup_rows(
-    store: &Store,
-    runs: &[crate::storage::Run],
-    keys: &[fg_model::ids::Key],
-) -> Result<Vec<Option<fg_model::formats::Row>>> {
-    let slices: Vec<_> = runs.iter().map(|r| (&r.path, r.tail.clone())).collect();
-    let hits = fg_store::lancefile::probe_lsm_slices_indexed(store, &slices, keys).await?;
-    Ok(hits
-        .into_iter()
-        .map(|h| match h {
-            Some((ri, fg_model::edge::IndexValue::Inline(b)))
-                if b.len() == <fg_model::formats::Row as fg_model::formats::Payload>::WIDTH =>
-            {
-                let mut r = <fg_model::formats::Row as fg_model::formats::Payload>::get(&b);
-                if r.file == FileId(0) {
-                    r.file = runs[ri].file;
-                }
-                Some(r)
-            }
-            _ => None,
-        })
-        .collect())
 }
 
 pub(crate) async fn keymap_lookup<P: fg_model::formats::Payload>(

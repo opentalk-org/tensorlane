@@ -356,3 +356,22 @@ pub(crate) fn align_batch(
         .collect::<Result<_>>()?;
     Ok(arrow_array::RecordBatch::try_new(schema.clone(), cols)?)
 }
+
+pub(crate) fn concat_widened(vals: &[arrow_array::ArrayRef]) -> Result<arrow_array::ArrayRef> {
+    use arrow_array::{Array, ArrayRef};
+    use arrow_schema::DataType;
+    if vals.len() == 1 {
+        return Ok(vals[0].clone());
+    }
+    let dt = vals.iter().map(|a| a.data_type().clone()).reduce(crate::tmpdir::widen_type).unwrap();
+    let norm: Vec<ArrayRef> = vals
+        .iter()
+        .map(|a| match a.data_type() {
+            t if *t == dt => Ok(a.clone()),
+            DataType::Null => Ok(arrow_array::new_null_array(&dt, a.len())),
+            _ => Ok(lance::deps::datafusion::arrow::compute::cast(a.as_ref(), &dt)?),
+        })
+        .collect::<Result<_>>()?;
+    let refs: Vec<&dyn Array> = norm.iter().map(ArrayRef::as_ref).collect();
+    Ok(lance::deps::datafusion::arrow::compute::concat(&refs)?)
+}

@@ -188,10 +188,13 @@ fn tlane_lower_hashes_are_independent_of_variable_names() {
          let docs $= {\n\
              _id: str\n\
              x: int\n\
+             z: int\n\
              tmp = dbl(docs.x)\n\
+             tmp2 = dbl(docs.z)\n\
              y $= dbl(docs.tmp)\n\
+             w $= dbl(docs.tmp2)\n\
          }\n\
-         let summary $= sql`SELECT _id, y FROM $docs`\n",
+         let summary $= sql`SELECT _id, y, 'from docs' AS tag FROM ${docs}`\n",
     )
     .unwrap();
 
@@ -202,10 +205,13 @@ fn tlane_lower_hashes_are_independent_of_variable_names() {
          let items $= {\n\
              _id: str\n\
              val: int\n\
+             other: int\n\
              scratch = dbl(items.val)\n\
+             scratch2 = dbl(items.other)\n\
              out $= dbl(items.scratch)\n\
+             out2 $= dbl(items.scratch2)\n\
          }\n\
-         let report $= sql`SELECT _id, out FROM $items`\n",
+         let report $= sql`SELECT _id, out, 'from docs' AS label FROM ${items}`\n",
     )
     .unwrap();
 
@@ -238,14 +244,15 @@ fn tlane_lower_hashes_are_independent_of_variable_names() {
     assert!(!eph1.is_empty(), "expected ephemeral column IDs");
     assert_eq!(eph1, eph2, "ephemeral column IDs must NOT depend on .tlane variable names");
 
-    let mut h1: Vec<Key> =
-        l1.edge_hashes.iter().filter(|(k, _)| !k.ends_with("summary")).map(|(_, v)| *v).collect();
-    let mut h2: Vec<Key> =
-        l2.edge_hashes.iter().filter(|(k, _)| !k.ends_with("report")).map(|(_, v)| *v).collect();
+    let mut h1: Vec<Key> = l1.edge_hashes.values().copied().collect();
+    let mut h2: Vec<Key> = l2.edge_hashes.values().copied().collect();
     h1.sort();
     h2.sort();
     assert!(!h1.is_empty(), "expected non-empty edge hashes");
-    assert_eq!(h1, h2, "renaming .tlane table/column/ephemeral variables must NOT change edge_hashes");
+    assert_eq!(
+        h1, h2,
+        "renaming .tlane table/column/ephemeral/view variables must NOT change ANY edge_hashes"
+    );
 }
 
 /// Bug #4/#9: Renaming an output column (`y -> z`) or moving to a renamed table/input column (`t2.val -> t2.out`)
@@ -521,4 +528,63 @@ async fn identical_tables_share_one_content_addressed_group_object() {
     let c2 = p.sql("SELECT CAST(COUNT(*) AS BIGINT) FROM t2").await.unwrap();
     assert_eq!(c1[0].column(0).as_primitive::<Int64Type>().value(0), 9);
     assert_eq!(c2[0].column(0).as_primitive::<Int64Type>().value(0), 10);
+}
+
+/// Verifies SQL projection pushdown skips unrequested cell-run `edges/` (0 edge GETs for `SELECT _id`)
+/// AND cell-column `group_stats` prunes non-matching fragments (`WHERE y > 100`).
+#[tokio::test]
+async fn sql_projection_pushdown_and_cell_column_zone_map_pruning() {
+    worker().await;
+    let s = TempStore::default();
+    let db = s.dir.path().join("catalog.sqlite");
+    let p = open_embed(&s, &db, "sql_projection_pushdown_and_cell_column_zone_map_pruning").await;
+
+    p.rpc(Rpc::Define { table: "t".into(), options: Default::default() }, rows(0..10)).await.unwrap();
+    p.rpc(Rpc::Append { table: "t".into() }, rows(100..110)).await.unwrap();
+    let mut g = GraphSpec::default();
+    let f = OpSpec::new("f", Key([42; 16]), "rust-test", "f");
+    g.column("t", "y", &f, &["x"]);
+    p.rpc(
+        Rpc::Run(Box::new(Submit { ir: g.encode(), options: RunOptions::default(), ..Default::default() })),
+        vec![],
+    )
+    .await
+    .unwrap();
+    eventually(Duration::from_secs(10), async || {
+        p.sql("SELECT CAST(count(y) AS BIGINT) FROM t")
+            .await
+            .ok()
+            .and_then(|bs| Some(bs.first()?.column(0).as_primitive::<Int64Type>().value(0)))
+            == Some(20)
+    })
+    .await;
+
+    // 1. Projection pushdown: SELECT _id FROM t must do 0 GETs on edges/!
+    let _ = s.faults.take_requests();
+    let bs = p.sql("SELECT _id FROM t").await.unwrap();
+    let total_rows: usize = bs.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 20);
+    let edge_gets: Vec<_> = s
+        .faults
+        .take_requests()
+        .into_iter()
+        .filter(|r| matches!(r.op, fg_testkit::Op::Get) && r.path.starts_with("edges/"))
+        .collect();
+    assert!(edge_gets.is_empty(), "SELECT _id must NOT read edges/; got {edge_gets:?}");
+
+    // 2. Cell-column zone-map pruning: WHERE y > 100 must skip fragment 1 (y in 0..18) and read only 1 group + 1 edge!
+    let _ = s.faults.take_requests();
+    let bs2 = p.sql("SELECT SUM(y) FROM t WHERE y > 100").await.unwrap();
+    assert_eq!(bs2[0].column(0).as_primitive::<Int64Type>().value(0), 2090);
+    let group_gets: Vec<_> = s
+        .faults
+        .take_requests()
+        .into_iter()
+        .filter(|r| matches!(r.op, fg_testkit::Op::Get) && r.path.starts_with("groups/"))
+        .collect();
+    assert_eq!(
+        group_gets.len(),
+        1,
+        "WHERE y > 100 must prune fragment 1 via cell group_stats; got {group_gets:?}"
+    );
 }

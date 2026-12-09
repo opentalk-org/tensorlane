@@ -235,7 +235,13 @@ pub(crate) async fn stage(
         let stats: Vec<_> = c
             .files
             .iter()
-            .flat_map(|f| f.stats.iter().map(move |(col, lo, hi)| (f.id, col.clone(), *lo, *hi)))
+            .flat_map(|f| {
+                let fid = match f.kind {
+                    FileKind::Fragment => f.id,
+                    FileKind::Cells { fragment, .. } => fragment,
+                };
+                f.stats.iter().map(move |(col, lo, hi)| (fid, col.clone(), *lo, *hi))
+            })
             .collect();
         record.advances.push(Advance {
             table: c.table,

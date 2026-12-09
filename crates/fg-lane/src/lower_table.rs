@@ -179,7 +179,7 @@ impl Lowerer<'_> {
             Pattern::Ident(name, _) | Pattern::Typed { name, .. } => {
                 let (store, is_tgt) = self.col_store_and_target(logical, name, col.tier);
                 let col_name = if col.tier == Tier::Ephemeral {
-                    let h = crate::lower_hash::structural_call_id(
+                    let base = crate::lower_hash::structural_call_id(
                         &op,
                         &constants,
                         &params,
@@ -187,6 +187,15 @@ impl Lowerer<'_> {
                         &self.st.out.graph,
                         Some(table),
                     );
+                    let mut h = base.clone();
+                    let mut n_try = 1usize;
+                    while let Some(Node::Column { params: prev, .. }) =
+                        self.st.out.graph.nodes.get(&Name::Column { table: table.into(), column: h.clone() })
+                        && prev != &params
+                    {
+                        h = format!("{base}_{n_try}");
+                        n_try += 1;
+                    }
                     self.st.eph_col.insert((logical.into(), name.clone()), h.clone());
                     h
                 } else {

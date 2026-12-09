@@ -131,7 +131,7 @@ async fn hits_are_never_reemitted() {
     w.push(FileId(4), &[0], &keys[..1], &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
     let f = crate::storage::write_cell_run(&store, TableId(1), FileId(40), &run, &[]).await.unwrap();
-    st.cache.push(cache(f.tail.clone(), run.op_key));
+    st.cache.push(cache(&f, run.op_key));
     let (tx, mut out, c, _) = start(vec![(st, vec![worker(&Faults::default(), double).await])], store).await;
     tx.send(Msg::Rows { batch: input, file: FileId(5) }).await.unwrap();
     tx.send(Msg::Mark(Mark::End)).await.unwrap();
@@ -149,9 +149,9 @@ async fn hits_are_never_reemitted() {
 }
 
 /// Cache run `c40` of table 1 on fragment 4.
-pub(crate) fn cache(tail: std::ops::Range<u64>, op_key: fg_model::ids::Key) -> File {
+pub(crate) fn cache(f: &crate::storage::FileRef, op_key: fg_model::ids::Key) -> File {
     let (table_id, id, fragment, column_name) = (TableId(1), FileId(40), FileId(4), Some("y".into()));
-    let (tail_start, tail_end, extra) = (tail.start, tail.end, String::new());
+    let (tail_start, tail_end, extra) = (f.tail.start, f.tail.end, serde_json::to_string(&f.extra).unwrap());
     let (op_key, value_type, version, rows, size, retired) = (Some(op_key), None, 1, 1, 0, None);
     File {
         table_id,

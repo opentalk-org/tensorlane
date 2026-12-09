@@ -39,7 +39,7 @@ async fn next(s: &Stream) -> Part {
 async fn parts_carry_refs_voids_records_and_open_deps() {
     let (mut p, coordinator, _node) = publisher().await;
     let ((), ()) = (p.read(&[FileId(2), FileId(4)]), p.notice(&[FileId(2)]));
-    let hit = Ref { table: TableId(1), file: FileId(40), row: 0 };
+    let hit = Ref { table: TableId(1), file: FileId(40), row: 0, edge: None };
     p.write(&store(), run(&[0, 1, 2], &[]), &[(1, hit)], (Key([2; 16]), false)).await.unwrap();
     p.void(FileId(5), vec![7]);
     let names = ["_id", "column", "error_type", "message", "traceback"];

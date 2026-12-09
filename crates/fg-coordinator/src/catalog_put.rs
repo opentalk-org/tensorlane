@@ -316,7 +316,12 @@ put_row!(Edge, "INSERT OR REPLACE INTO edges VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,
 
 pub(crate) async fn apply_edit(tx: &mut SqliteConnection, table: TableId, edit: &CatalogEdit) -> Result<()> {
     match edit {
-        CatalogEdit::Table(r) => r.put_tx(tx).await,
+        CatalogEdit::Table(r) => {
+            if r.dropped.is_some() {
+                ex!(tx, "DELETE FROM sources WHERE source_id=?1", format!("t{}", r.id.0))?;
+            }
+            r.put_tx(tx).await
+        }
         CatalogEdit::Job(r) => r.put_tx(tx).await,
         CatalogEdit::Op(r) => r.put_tx(tx).await,
         CatalogEdit::Recipe(r) => {

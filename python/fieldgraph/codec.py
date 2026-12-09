@@ -8,14 +8,12 @@ import dataclasses
 import datetime as dt
 import decimal
 import functools
-import importlib
 import itertools
-import sys
 import types
 import typing
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from operator import attrgetter, itemgetter, methodcaller
-from pathlib import Path, PurePath
+from pathlib import PurePath
 
 import numpy as np
 import pyarrow as pa
@@ -23,8 +21,18 @@ from pyarrow import types as pt
 
 from fieldgraph import blob, tensor
 from fieldgraph.blob import MAIN
+from fieldgraph.codec_decode import (
+    DEVICE,
+    TAG,
+    _plain,  # noqa: F401
+    _tag,
+    _template,
+    decode,  # noqa: F401
+    decode_columns,  # noqa: F401
+    shred_flat_structs,  # noqa: F401
+    unshred_flat_structs,  # noqa: F401
+)
 
-TAG, DEVICE = b"fg", b"fg.device"
 BLOB = pa.struct([("hash", pa.string()), ("name", pa.string()), ("at", pa.binary(16))])  # O-D3
 _LEAVES = (bool, int, float, str, bytes, dt.date, dt.time, dt.timedelta, decimal.Decimal, np.generic)
 _SCALARS = {bool: pa.bool_(), int: pa.int64(), float: pa.float64(), str: pa.string(), bytes: pa.binary()}
@@ -33,10 +41,6 @@ _NUM_KINDS = ((bool, np.bool_), "b"), ((int, np.integer), "i"), ((float, np.floa
 _NUM_TYPES = {frozenset("b"): pa.bool_(), frozenset("i"): pa.int64()}
 _NUM_TYPES |= {frozenset(k): pa.float64() for k in ("f", "if")}
 _torch, _tensor, _host, _dtype = tensor.is_torch, tensor.is_tensor, tensor.host, tensor.dtype
-
-
-def _tag(field: pa.Field) -> str:
-    return (field.metadata or {}).get(TAG, b"").decode()
 
 
 def _buf(dt: pa.DataType, n: int, *bufs) -> pa.Array:
@@ -58,7 +62,6 @@ def type_tag(cls: type) -> str:
 
 
 def _fast_array(values: list, t: type) -> pa.Array | None:
-    """Builds a primitive/string/binary Arrow array via buffers (avoids PyArrow's lazy pandas import)."""
     n = len(values)
     if t is int or t is float:
         try:
@@ -161,8 +164,7 @@ def columns(rows: list) -> dict[str, list]:
     """Records (mappings, or objects whose attributes are the fields) as named columns."""
     if rows and type(rows[0]) is dict and set(map(type, rows)) == {dict}:
         keys = rows[0].keys()
-        n = len(keys)
-        if set(map(len, rows)) == {n}:
+        if set(map(len, rows)) == {len(keys)}:
             try:
                 return {k: list(map(itemgetter(k), rows)) for k in keys}
             except KeyError:
@@ -188,9 +190,11 @@ def encode_rows(rows: list, blobs: dict | None = None) -> pa.RecordBatch:
 def _category(v):
     if isinstance(v, PurePath | list | tuple):
         return "path" if isinstance(v, PurePath) else "list"
-    if _tensor(v):
-        return ("tensor", _dtype(v))
-    return v.type if isinstance(v, pa.Scalar) else dict if isinstance(v, dict) else type(v)
+    return (
+        ("tensor", _dtype(v))
+        if _tensor(v)
+        else (v.type if isinstance(v, pa.Scalar) else dict if isinstance(v, dict) else type(v))
+    )
 
 
 def _tensor_field(n: str, dt: np.dtype, th: bool, vec: bool) -> pa.Field:
@@ -212,8 +216,9 @@ def _field(name: str, values: list, path: str, hint: pa.DataType | None = None) 
             return pa.field(name, number)
     kind = _category(first)
     if (odd := next((v for v in present if _category(v) != kind), None)) is not None:
-        msg = f"cannot encode {type(odd).__qualname__} in {path}: {type(first).__qualname__} came first"
-        raise TypeError(msg)
+        raise TypeError(
+            f"cannot encode {type(odd).__qualname__} in {path}: {type(first).__qualname__} came first"
+        )
     if kind == "path":
         return pa.field(name, BLOB, metadata={TAG: b"blob"})
     if kind == "list":
@@ -223,18 +228,26 @@ def _field(name: str, values: list, path: str, hint: pa.DataType | None = None) 
         except TypeError:  # mixed items: positional fields as a List template (K10)
             if len({len(v) for v in present}) != 1:
                 raise
-            ig = itemgetter
-            items = [_field(str(i), list(map(ig(i), present)), f"{path}[{i}]") for i in range(len(first))]
-            tagged = [f.with_metadata({**(f.metadata or {}), b"fg.template": b"list"}) for f in items]
-            return pa.field(name, pa.struct(tagged))
+            items = [
+                _field(str(i), list(map(itemgetter(i), present)), f"{path}[{i}]") for i in range(len(first))
+            ]
+            return pa.field(
+                name,
+                pa.struct([f.with_metadata({**(f.metadata or {}), b"fg.template": b"list"}) for f in items]),
+            )
     if kind is dict:
         keys, mapped = _field("key", _flat(present), f"{path}.key"), hint is not None and pt.is_map(hint)
         if not mapped and (pt.is_string(keys.type) or pt.is_string_view(keys.type) or pt.is_null(keys.type)):
             sub = {f.name: f.type for f in hint} if hint is not None and pt.is_struct(hint) else {}
-            fs = []
-            for k in dict.fromkeys(_flat(present)):
-                fs.append(_field(k, [v.get(k) for v in present], f"{path}.{k}", sub.get(k)))
-            return pa.field(name, pa.struct(fs))
+            return pa.field(
+                name,
+                pa.struct(
+                    [
+                        _field(k, [v.get(k) for v in present], f"{path}.{k}", sub.get(k))
+                        for k in dict.fromkeys(_flat(present))
+                    ]
+                ),
+            )
         vals = _flat(map(methodcaller("values"), present))
         items = _field("value", vals, f"{path}[]", hint.item_type if mapped else None)
         return pa.field(name, pa.map_(pa.string() if pt.is_null(keys.type) else keys.type, items))
@@ -244,8 +257,10 @@ def _field(name: str, values: list, path: str, hint: pa.DataType | None = None) 
         return pa.field(name, kind)
     if dataclasses.is_dataclass(first):
         cls, hints = type(first), _hints(type(first))
-        fs = [f.name for f in dataclasses.fields(cls)]
-        children = [_field(n, list(map(attrgetter(n), present)), f"{path}.{n}", hints.get(n)) for n in fs]
+        children = [
+            _field(f.name, list(map(attrgetter(f.name), present)), f"{path}.{f.name}", hints.get(f.name))
+            for f in dataclasses.fields(cls)
+        ]
         return pa.field(name, pa.struct(children), metadata={TAG: type_tag(cls).encode()})
     raise TypeError(f"cannot encode {type(first).__qualname__} in {path}")
 
@@ -267,8 +282,11 @@ def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
         return a if a.type == t else a.cast(t)
     present, mask = [v for v in values if v is not None], None
     if len(present) < len(values):
-        bits = np.packbits(np.fromiter((v is None for v in values), np.uint8, len(values)), bitorder="little")
-        mask = _buf(pa.bool_(), len(values), bits)
+        mask = _buf(
+            pa.bool_(),
+            len(values),
+            np.packbits(np.fromiter((v is None for v in values), np.uint8, len(values)), bitorder="little"),
+        )
     if tag.startswith("tensor"):
         return tensor.build(values, present, t, mask)
     if tag == "blob":
@@ -277,18 +295,41 @@ def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
         if not len(t):
             return pa.array([None if v is None else {} for v in values], t)
         tmpl, m = _template(t), isinstance(next(iter(present), None), Mapping)
-        kids = []
-        for f in t:
-            g = itemgetter(int(f.name)) if tmpl else methodcaller("get", f.name) if m else attrgetter(f.name)
-            kids.append(_build([None if v is None else g(v) for v in values], f, blobs))
+        kids = [
+            _build(
+                [
+                    None
+                    if v is None
+                    else (
+                        itemgetter(int(f.name))
+                        if tmpl
+                        else methodcaller("get", f.name)
+                        if m
+                        else attrgetter(f.name)
+                    )(v)
+                    for v in values
+                ],
+                f,
+                blobs,
+            )
+            for f in t
+        ]
         return pa.StructArray.from_arrays(kids, fields=list(t), mask=mask)
     if pt.is_map(t):
-        keys, at = _build(_flat(present), t.key_field, blobs), _offsets([len(v or ()) for v in values])
-        items = _build(_flat(map(methodcaller("values"), present)), t.item_field, blobs)
-        return pa.MapArray.from_arrays(at, keys, items, type=t, mask=mask)
+        return pa.MapArray.from_arrays(
+            _offsets([len(v or ()) for v in values]),
+            _build(_flat(present), t.key_field, blobs),
+            _build(_flat(map(methodcaller("values"), present)), t.item_field, blobs),
+            type=t,
+            mask=mask,
+        )
     if pt.is_list(t):
-        child, at = _build(_flat(present), t.value_field, blobs), _offsets([len(v or ()) for v in values])
-        return pa.ListArray.from_arrays(at, child, type=t, mask=mask)
+        return pa.ListArray.from_arrays(
+            _offsets([len(v or ()) for v in values]),
+            _build(_flat(present), t.value_field, blobs),
+            type=t,
+            mask=mask,
+        )
     return pa.array(values, t)
 
 
@@ -299,115 +340,3 @@ def _hints(cls: type) -> dict[str, pa.DataType | None]:
     except Exception:  # noqa: BLE001 (an unresolvable annotation declares nothing)
         return {}
     return {name: getattr(declared(hint, name), "type", None) for name, hint in hints.items()}
-
-
-def decode(
-    batch: pa.RecordBatch,
-    blob: Callable[[str, bytes | None, str | None], Path] | None = None,
-    device: Callable[[int], object] | None = None,
-) -> list[dict]:
-    """The rows of `batch`; `blob(hash, at, name)` gives a blob's path, `device(id)` a device tensor."""
-    if all(_plain(f) for f in batch.schema):
-        return batch.to_pylist()
-    cols = decode_columns(batch, blob, device)
-    return [dict(zip(cols, row, strict=True)) for row in zip(*cols.values(), strict=True)]
-
-
-def decode_columns(batch: pa.RecordBatch, blob=None, device=None) -> dict[str, list]:
-    return {f.name: _decode(batch.column(i), f, blob, device) for i, f in enumerate(batch.schema)}
-
-
-def _values(arr: pa.Array) -> pa.Array:
-    if pt.is_dictionary(arr.type):
-        if pt.is_string_view(arr.type.value_type):
-            return arr.dictionary.cast(pa.string()).take(arr.indices).cast(pa.string_view())
-        return arr.dictionary_decode()
-    return arr.values.slice(arr.offsets[0].as_py(), arr.offsets[-1].as_py() - arr.offsets[0].as_py())
-
-
-def _split(values: list, arr: pa.Array) -> list:
-    cuts = arr.offsets.to_numpy() - arr.offsets[0].as_py()
-    return [None if n else values[cuts[i] : cuts[i + 1]] for i, n in enumerate(arr.is_null().to_pylist())]
-
-
-def _template(t: pa.StructType) -> bool:
-    return next(((f.metadata or {}).get(b"fg.template") for f in t), None) == b"list"
-
-
-def _plain(field: pa.Field) -> bool:
-    t = field.type.value_type if pt.is_dictionary(field.type) else field.type
-    ok = pt.is_string_view(t) or not pt.is_nested(t) or (pt.is_list(t) and _plain(t.value_field))
-    return not _tag(field) and ok
-
-
-def _decode(arr: pa.Array, field: pa.Field, blob, device=None) -> list:
-    t, tag = arr.type, _tag(field)
-    if _plain(field):
-        return arr.to_pylist()
-    if pt.is_dictionary(t):
-        return _decode(_values(arr), field.with_type(t.value_type), blob, device)
-    if (field.metadata or {}).get(DEVICE) == b"1":
-        return [None if i is None else device(i) for i in arr.to_pylist()]
-    if tag.startswith("tensor"):
-        return tensor.decode(arr, tag == "tensor:torch")
-    if tag == "blob":
-        return [None if b is None else blob(b["hash"], b["at"], b["name"]) for b in arr.to_pylist()]
-    if pt.is_struct(t):
-        cols, t0 = arr.flatten(), t[0].type if len(t) else None
-        same = not arr.null_count and _template(t) and t0 is not None and pt.is_primitive(t0)
-        if same and all(f.type == t0 and not c.null_count and not _tag(f) for c, f in zip(cols, t)):
-            return np.column_stack([c.to_numpy() for c in cols]).tolist()
-        nulls, kids = arr.is_null().to_pylist(), [_decode(c, f, blob) for c, f in zip(cols, t, strict=True)]
-        make = _record(tag) if tag.startswith("record:") else dict
-        rows = zip(*kids, strict=True) if kids else itertools.repeat(())
-        build = list if _template(t) else lambda r: make(**dict(zip(t.names, r)))
-        return [None if n else build(row) for n, row in zip(nulls, rows)]
-    if pt.is_map(t):
-        keys, items = _values(arr).flatten()
-        pairs = list(zip(_decode(keys, t.key_field, blob), _decode(items, t.item_field, blob), strict=True))
-        return [None if p is None else dict(p) for p in _split(pairs, arr)]
-    if pt.is_list(t):
-        return _split(_decode(_values(arr), t.value_field, blob), arr)
-    return arr.to_pylist()
-
-
-@functools.cache
-def _record(tag: str) -> type:
-    _, mod, qual = tag.split(":")
-    mod = MAIN if mod == "__main__" and MAIN in sys.modules else mod
-    try:
-        return functools.reduce(getattr, qual.split("."), importlib.import_module(mod))
-    except ModuleNotFoundError:
-        if mod.startswith("_fg_lane_"):
-            return dict
-        raise
-
-
-def shred_flat_structs(batch: pa.RecordBatch) -> pa.RecordBatch:
-    fs, arrs = [], []
-    for f, col in zip(batch.schema, batch.columns, strict=True):
-        t = f.type
-        ok = pt.is_struct(t) and len(t) and not (_tag(f) or DEVICE in (f.metadata or {}) or _template(t))
-        if ok and not any(pt.is_struct(sf.type) or "." in sf.name for sf in t):
-            fs.extend(sf.with_name(f"{f.name}.{sf.name}") for sf in t), arrs.extend(col.flatten())
-        else:
-            fs.append(f), arrs.append(col)
-    return pa.RecordBatch.from_arrays(arrs, schema=pa.schema(fs, batch.schema.metadata))
-
-
-def unshred_flat_structs(batch: pa.RecordBatch) -> pa.RecordBatch:
-    groups: dict[tuple[bool, str], list] = {}
-    for f, col in zip(batch.schema, batch.columns, strict=True):
-        root, dot, sub = f.name.partition(".")
-        groups.setdefault((bool(dot), root), []).append((f.with_name(sub) if dot else f, col))
-    fs, arrs = [], []
-    for (is_s, name), items in groups.items():
-        if not is_s:
-            fs.append(items[0][0]), arrs.append(items[0][1])
-        else:
-            subs, cols = zip(*items, strict=True)
-            nulls = batch.num_rows and any(c.null_count for c in cols)
-            mask = pa.array(np.all([c.is_null().to_numpy(False) for c in cols], axis=0)) if nulls else None
-            arr = pa.StructArray.from_arrays(list(cols), fields=list(subs), mask=mask)
-            fs.append(pa.field(name, arr.type)), arrs.append(arr)
-    return pa.RecordBatch.from_arrays(arrs, schema=pa.schema(fs, batch.schema.metadata))

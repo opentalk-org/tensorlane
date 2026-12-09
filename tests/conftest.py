@@ -147,7 +147,9 @@ class Cluster:
     def start(self, name: str) -> subprocess.Popen:
         token = {"FG_TOKEN": self.node_token} if self.node_token else {}
         return self.spawn(
-            name, [FG, "cluster", "node", "--connect", self.nodes], self.env(name, FG_STORE=self.store, **token)
+            name,
+            [FG, "cluster", "node", "--connect", self.nodes],
+            self.env(name, FG_STORE=self.store, **token),
         )
 
     def signal(self, name: str, sig: int) -> None:

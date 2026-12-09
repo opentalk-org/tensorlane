@@ -51,6 +51,8 @@ pub struct PlanEntry {
     pub op_name: Option<String>,
     pub op_key: Option<Key>,
     pub recipe_key: Option<Key>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_hash: Option<Key>,
     pub status: PlanStatus,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,11 +127,13 @@ pub fn plan_diff(
             PlanStatus::StaleOp | PlanStatus::StaleRecipe => plan.stale += 1,
             PlanStatus::New => plan.new_nodes += 1,
         }
+        let edge_hash = lowered.edge_hashes.get(&label).copied();
         plan.entries.push(PlanEntry {
             node: label,
             op_name: op_opt.map(|o| o.name.clone()),
             op_key: op_opt.map(|o| o.op_key),
             recipe_key: rkey_opt,
+            edge_hash,
             status,
         });
     }

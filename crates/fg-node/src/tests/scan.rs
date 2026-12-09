@@ -63,11 +63,16 @@ async fn multi_cellrun_merge_and_ext_parquet_overlay() {
         values: Arc::new(Int64Array::from(vals)),
         value_meta: Default::default(),
     };
-    crate::storage::write_cell_run(&store, t, FileId(10), &mk_run(vec![0, 1], vec![10, 20]), &[])
+    let c10 = crate::storage::write_cell_run(&store, t, FileId(10), &mk_run(vec![0, 1], vec![10, 20]), &[])
         .await
         .unwrap();
-    crate::storage::write_cell_run(&store, t, FileId(11), &mk_run(vec![2], vec![30]), &[]).await.unwrap();
-    let files = vec![base_file, cell_file(t, 10, fid, "y", op), cell_file(t, 11, fid, "y", op)];
+    let c11 =
+        crate::storage::write_cell_run(&store, t, FileId(11), &mk_run(vec![2], vec![30]), &[]).await.unwrap();
+    let mut f10 = cell_file(t, 10, fid, "y", op);
+    f10.extra = serde_json::to_string(&c10.extra).unwrap();
+    let mut f11 = cell_file(t, 11, fid, "y", op);
+    f11.extra = serde_json::to_string(&c11.extra).unwrap();
+    let files = vec![base_file, f10, f11];
     let rdr = FragmentReader::open(&store, t, 1, files.clone(), (vec![], &BTreeMap::new())).await.unwrap();
     let req: BTreeSet<String> = ["x".into(), "y".into()].into();
     let b = one_batch(rdr.read(fid, Some(&req)).await.unwrap().try_collect().await.unwrap()).unwrap();

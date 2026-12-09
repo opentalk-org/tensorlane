@@ -10,7 +10,7 @@ use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array, UInt6
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use df::{
     arrow::compute::{concat, concat_batches, filter_record_batch, take as arrow_take},
-    catalog::{TableProvider, streaming::StreamingTable},
+    catalog::TableProvider,
     error::DataFusionError,
     physical_plan::{stream::RecordBatchStreamAdapter, streaming::PartitionStream},
 };
@@ -93,18 +93,25 @@ pub(crate) struct LazyVeStream {
     pub(crate) pending_cols: Vec<(String, Key)>,
     pub(crate) schema: SchemaRef,
     pub(crate) zone_preds: Vec<(String, u8, f64)>,
+    pub(crate) proj_cols: Option<BTreeSet<String>>,
 }
 
 impl LazyVeStream {
-    pub(crate) fn with_preds(&self, zone_preds: Vec<(String, u8, f64)>) -> Arc<dyn PartitionStream> {
+    pub(crate) fn with_scan(
+        &self,
+        zone_preds: Vec<(String, u8, f64)>,
+        proj_cols: Option<BTreeSet<String>>,
+        schema: SchemaRef,
+    ) -> Arc<dyn PartitionStream> {
         Arc::new(Self {
             store: self.store.clone(),
             catalog: self.catalog.clone(),
             table: self.table,
             version: self.version,
             pending_cols: self.pending_cols.clone(),
-            schema: self.schema.clone(),
+            schema,
             zone_preds,
+            proj_cols,
         })
     }
 }
@@ -126,6 +133,7 @@ struct StreamState {
     schema: SchemaRef,
     del: DelFn,
     jobs: Arc<HashMap<u64, String>>,
+    proj_cols: Option<BTreeSet<String>>,
 }
 
 impl PartitionStream for LazyVeStream {
@@ -133,7 +141,7 @@ impl PartitionStream for LazyVeStream {
         &self.schema
     }
     fn execute(&self, _: Arc<df::execution::TaskContext>) -> df::execution::SendableRecordBatchStream {
-        let (store, catalog, t, v, pending_cols, schema, zone_preds) = (
+        let (store, catalog, t, v, pending_cols, schema, zone_preds, proj_cols) = (
             self.store.clone(),
             self.catalog.clone(),
             self.table,
@@ -141,12 +149,12 @@ impl PartitionStream for LazyVeStream {
             self.pending_cols.clone(),
             self.schema.clone(),
             self.zone_preds.clone(),
+            self.proj_cols.clone(),
         );
         let init = async move {
             let files = catalog.files(t, v).await.map_err(|e| DataFusionError::External(e.into()))?;
             let recipes = catalog.recipes(t).await.map_err(|e| DataFusionError::External(e.into()))?;
-            let mut frags: Vec<File> =
-                files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()).cloned().collect();
+            let mut frags: Vec<File> = files.iter().filter(|f| f.id == f.fragment).cloned().collect();
             if !zone_preds.is_empty() && !frags.is_empty() {
                 crate::frag_cache::prune_frags_by_stats(&catalog, t, &zone_preds, &mut frags).await;
             }
@@ -169,6 +177,7 @@ impl PartitionStream for LazyVeStream {
                 schema,
                 del: Arc::new(del_fn),
                 jobs: Arc::new(jobs),
+                proj_cols,
             };
             Ok::<_, DataFusionError>(
                 futures::stream::unfold(state, |mut st| async move {
@@ -192,7 +201,17 @@ impl PartitionStream for LazyVeStream {
 async fn load_fragment_batch(st: &StreamState, f: &File) -> Result<Option<RecordBatch>> {
     let mut b = if let Some(meta) = ext_parquet::parse_ext(f) {
         let sc = ext_parquet::table_schema(&meta)?;
-        let proj: Vec<String> = sc.fields().iter().map(|x| x.name().clone()).collect();
+        let proj: Vec<String> = match &st.proj_cols {
+            Some(req) => {
+                let mut p: Vec<String> =
+                    sc.fields().iter().map(|x| x.name().clone()).filter(|n| req.contains(n)).collect();
+                if p.is_empty() {
+                    p.extend(sc.fields().first().map(|f| f.name().clone()));
+                }
+                p
+            }
+            None => sc.fields().iter().map(|x| x.name().clone()).collect(),
+        };
         let bs: Vec<RecordBatch> = ext_parquet::stream_shard(meta, f.id, proj, None)
             .await?
             .map(|r| r.map_err(|e| Error::Failed(e.to_string())))
@@ -202,6 +221,29 @@ async fn load_fragment_batch(st: &StreamState, f: &File) -> Result<Option<Record
             return Ok(None);
         }
         attach_addr(concat_batches(&bs[0].schema(), &bs)?, f.id)?
+    } else if let Some(req) = &st.proj_cols {
+        let cell_cols: BTreeSet<&str> = st
+            .files
+            .iter()
+            .filter(|c| c.fragment == f.id && c.id != c.fragment)
+            .filter_map(|c| c.column_name.as_deref())
+            .collect();
+        let mut base: Vec<&str> = req
+            .iter()
+            .map(String::as_str)
+            .filter(|c| *c != "_rowaddr" && *c != "_job" && !cell_cols.contains(*c))
+            .collect();
+        if base.is_empty() {
+            base.push("_id");
+        }
+        let raw =
+            match fg_store::store::read_group_projected(&st.store, crate::tables::file_group_key(f), &base)
+                .await
+            {
+                Ok(bs) => crate::tables::one_batch(bs)?,
+                Err(_) => crate::tables::read_fragment_file(&st.store, f).await?,
+            };
+        attach_addr(raw, f.id)?
     } else {
         attach_addr(crate::tables::read_fragment_file(&st.store, f).await?, f.id)?
     };
@@ -218,7 +260,8 @@ async fn load_fragment_batch(st: &StreamState, f: &File) -> Result<Option<Record
     if b.num_rows() == 0 {
         return Ok(None);
     }
-    b = apply_overlays(&st.store, f.id, b, &st.files, &st.recipes, &st.pending_cols).await?;
+    b = apply_overlays(&st.store, f.id, b, &st.files, &st.recipes, &st.pending_cols, st.proj_cols.as_ref())
+        .await?;
     let job = st.jobs.get(&f.version).map(String::as_str);
     let cols: Vec<ArrayRef> = st
         .schema
@@ -233,20 +276,28 @@ async fn load_fragment_batch(st: &StreamState, f: &File) -> Result<Option<Record
             None => Ok(arrow_array::new_null_array(field.data_type(), b.num_rows())),
         })
         .collect::<Result<_>>()?;
+    if cols.is_empty() {
+        let opts = arrow_array::RecordBatchOptions::new().with_row_count(Some(b.num_rows()));
+        return Ok(Some(RecordBatch::try_new_with_options(st.schema.clone(), cols, &opts)?));
+    }
     Ok(Some(RecordBatch::try_new(st.schema.clone(), cols)?))
 }
 
 async fn apply_overlays(
     store: &Store,
     fid: FileId,
-    mut b: RecordBatch,
+    b: RecordBatch,
     files: &[File],
     recipes: &[Recipe],
     pending_cols: &[(String, Key)],
+    proj_cols: Option<&BTreeSet<String>>,
 ) -> Result<RecordBatch> {
     let mut by_col: BTreeMap<&str, Vec<&File>> = BTreeMap::new();
-    for cf in files.iter().filter(|c| c.fragment == fid && c.id != c.fragment && c.retired.is_none()) {
+    for cf in files.iter().filter(|c| c.fragment == fid && c.id != c.fragment) {
         let Some(col) = cf.column_name.as_deref() else { continue };
+        if proj_cols.is_some_and(|p| !p.contains(col)) {
+            continue;
+        }
         let want = pending_cols
             .iter()
             .find(|(c, _)| c == col)
@@ -289,14 +340,10 @@ async fn apply_overlays(
             let norm: Vec<ArrayRef> = match dt {
                 Some(t) => vals
                     .into_iter()
-                    .map(|a| {
-                        if *a.data_type() == DataType::Null {
-                            arrow_array::new_null_array(&t, a.len())
-                        } else if a.data_type() != &t {
-                            fg_store::schema::cast(col, &a, &t).unwrap_or(a)
-                        } else {
-                            a
-                        }
+                    .map(|a| match a.data_type() {
+                        DataType::Null => arrow_array::new_null_array(&t, a.len()),
+                        d if d != &t => fg_store::schema::cast(col, &a, &t).unwrap_or(a),
+                        _ => a,
                     })
                     .collect(),
                 None => vals,
@@ -311,8 +358,7 @@ async fn apply_overlays(
             None => (fs.push(field), cs.push(arr)),
         };
     }
-    b = RecordBatch::try_new(Arc::new(Schema::new(fs)), cs)?;
-    Ok(b)
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fs)), cs)?)
 }
 
 pub(crate) fn table_provider_with_schema(
@@ -331,15 +377,9 @@ pub(crate) fn table_provider_with_schema(
         pending_cols: pending_cols.to_vec(),
         schema: schema.clone(),
         zone_preds: vec![],
+        proj_cols: None,
     });
     Ok(Arc::new(crate::blobs::VeTable { schema, stream: st, meta: Some((catalog.clone(), t, v)) }))
-}
-
-pub(crate) fn empty_provider() -> Result<Arc<dyn TableProvider>> {
-    let sc = Arc::new(Schema::new(vec![Field::new("_id", DataType::Utf8, false)]));
-    let st: Arc<dyn PartitionStream> =
-        Arc::new(BatchStream(sc.clone(), vec![RecordBatch::new_empty(sc.clone())]));
-    Ok(Arc::new(StreamingTable::try_new(sc, vec![st]).map_err(|e| Error::Failed(e.to_string()))?))
 }
 
 pub(crate) async fn table_provider(
@@ -353,5 +393,6 @@ pub(crate) async fn table_provider(
     table_provider_with_schema(store, catalog, t, v, pending_cols, schema)
 }
 
+pub(crate) use crate::placement::empty_provider;
 pub(crate) use crate::tables::parse_schema;
 pub(crate) use crate::values::register_system_datasets;

@@ -57,7 +57,22 @@ async fn coverage_before_probe() {
     };
     st.coverage.push(c);
     // A cache run missing from the store: any probe fails.
-    let mut missing = cache(0..64, k);
+    let mut missing = fg_model::record::File {
+        table_id: TableId(1),
+        id: FileId(40),
+        fragment: FileId(4),
+        column_name: Some("y".into()),
+        op_key: Some(k),
+        value_type: None,
+        version: 1,
+        rows: 1,
+        tail_start: 0,
+        tail_end: 64,
+        size: 0,
+        retired: None,
+        extra: String::new(),
+        span: String::new(),
+    };
     (missing.id, missing.fragment) = (FileId(9), FileId(6));
     st.cache.push(missing);
     let d = column(st, vec![worker(&Faults::default(), |_| panic!("no call")).await], store());
@@ -76,14 +91,15 @@ async fn hits_are_references_to_the_run_holding_the_value() {
     w.push(FileId(4), &[0], &keys[..1], &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
     let f = storage::write_cell_run(&store, TableId(1), FileId(40), &run, &[]).await.unwrap();
-    st.cache.push(cache(f.tail.clone(), run.op_key));
+    st.cache.push(cache(&f, run.op_key));
     let d = column(st, vec![worker(&Faults::default(), double).await], store);
     let done = d.compute(input, (&Default::default(), &Default::default())).await.unwrap();
     let mut w = Writer::new("y", Key([7; 16]), Default::default());
     w.push(&done).unwrap();
     let [(run, refs, _)] = &w.round().unwrap()[..] else { panic!("one run") };
     assert_eq!(run.values.as_primitive::<Int64Type>().values(), &[2, 4], "the hit's value is read");
-    assert_eq!(refs, &[(0, Ref { table: TableId(1), file: FileId(40), row: 0 })]);
+    assert_eq!(refs.len(), 1);
+    assert_eq!((refs[0].0, refs[0].1.table, refs[0].1.file, refs[0].1.row), (0, TableId(1), FileId(40), 0));
 }
 
 #[tokio::test]
@@ -95,14 +111,19 @@ async fn a_row_the_new_key_misses_hits_the_cell_of_a_kept_key() {
     let run = w.round().unwrap().pop().unwrap();
     let f = storage::write_cell_run(&store, TableId(1), FileId(40), &run, &[]).await.unwrap();
     st.keys.push(old);
-    st.cache.push(cache(f.tail.clone(), old));
+    st.cache.push(cache(&f, old));
     let d = column(st, vec![worker(&Faults::default(), double).await], store);
     let done = d.compute(input, (&Default::default(), &Default::default())).await.unwrap();
     let mut w = Writer::new("y", Key([7; 16]), Default::default());
     w.push(&done).unwrap();
     let [(_, refs, _)] = &w.round().unwrap()[..] else { panic!("one run") };
-    let hit = Ref { table: TableId(1), file: FileId(40), row: 0 };
-    assert_eq!(refs, &[(0, hit)], "keep= reuses the cells a partial run stored (no covered fragment)");
+    let hit = Ref { table: TableId(1), file: FileId(40), row: 0, edge: None };
+    assert_eq!(refs.len(), 1);
+    assert_eq!(
+        (refs[0].0, refs[0].1.table, refs[0].1.file, refs[0].1.row),
+        (0, hit.table, hit.file, hit.row),
+        "keep= reuses the cells a partial run stored (no covered fragment)"
+    );
 }
 
 #[tokio::test]
@@ -113,7 +134,7 @@ async fn a_hit_no_one_in_the_lease_reads_is_a_reference_never_read() {
     w.push(FileId(4), &[0], &keys, &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
     let f = storage::write_cell_run(&store, TableId(1), FileId(40), &run, &[]).await.unwrap();
-    let mut file = cache(f.tail.clone(), run.op_key);
+    let mut file = cache(&f, run.op_key);
     let typed = arrow_schema::Field::new("y", arrow_schema::DataType::Int64, true);
     file.value_type = Some(serde_json::to_string(&typed).unwrap());
     st.cache.push(file);
@@ -123,7 +144,7 @@ async fn a_hit_no_one_in_the_lease_reads_is_a_reference_never_read() {
     let y = done.batch.column_by_name("y").unwrap();
     assert!(y.data_type() == &arrow_schema::DataType::Int64 && y.is_null(0), "a null of the run's type");
     assert!(d.hits.read.lock().unwrap().is_empty(), "its run is never read");
-    assert_eq!(done.cells[0].3, Some(Ref { table: TableId(1), file: FileId(40), row: 0 }));
+    assert_eq!(done.cells[0].3.map(|r| (r.table, r.file, r.row)), Some((TableId(1), FileId(40), 0)));
 }
 
 #[tokio::test]
@@ -144,7 +165,7 @@ async fn the_hit_cache_holds_runs_within_its_budget() {
             value_meta: Default::default(),
         };
         let f = storage::write_cell_run(&store, TableId(1), FileId(id), &run, &[]).await.unwrap();
-        let mut file = cache(f.tail, run.op_key);
+        let mut file = cache(&f, run.op_key);
         file.id = FileId(id);
         st.cache.push(file);
     }
@@ -188,7 +209,7 @@ async fn hits_never_cut_a_slice() {
     w.push(FileId(4), &[0, 1], &keys[..2], &[], Arc::new(Int64Array::from(vec![2, 4]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
     let f = storage::write_cell_run(&store, TableId(1), FileId(40), &run, &[]).await.unwrap();
-    st.cache.push(cache(f.tail.clone(), run.op_key));
+    st.cache.push(cache(&f, run.op_key));
     let d = column(st, vec![worker(&Faults::default(), |_| panic!("no call")).await], store);
     let cuts = |p: Probed, per: usize, n: usize| {
         let (mut at, mut got) = (0, vec![]);
@@ -221,7 +242,7 @@ fn a_fragment_s_cells_committed_out_of_order_sort_into_one_run() {
     };
     let (sorted, refs, _) = crate::reuse::sorted((
         run(vec![4, 1, 3], vec![40, 10, 30]),
-        vec![(0, Ref { table: TableId(1), file: FileId(9), row: 0 })],
+        vec![(0, Ref { table: TableId(1), file: FileId(9), row: 0, edge: None })],
         false,
     ))
     .unwrap();
@@ -325,7 +346,7 @@ async fn a_later_stage_keys_from_stored_value_keys_and_reads_values_only_to_call
     w.push(FileId(4), &[0], &keys, &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
     let f = storage::write_cell_run(&store, TableId(1), FileId(40), &run, &[]).await.unwrap();
-    let mut file = cache(f.tail.clone(), run.op_key);
+    let mut file = cache(&f, run.op_key);
     let typed = arrow_schema::Field::new("y", arrow_schema::DataType::Int64, true);
     (file.value_type, file.size) = (Some(serde_json::to_string(&typed).unwrap()), f.size);
     y.cache.push(file);
@@ -349,7 +370,7 @@ async fn a_later_stage_keys_from_stored_value_keys_and_reads_values_only_to_call
     let (mut y, mut z) =
         (rows(&[(5, 0, 1)]).0, Stage::new("z", OpSpec::new("g", Key([8; 16]), "t", "g"), vec!["y".into()]));
     y.cache = cell.shared().columns[0].stage.cache.clone();
-    let mut file = cache(f.tail.clone(), run.op_key);
+    let mut file = cache(&f, run.op_key);
     (file.id, file.value_type, file.size) =
         (FileId(41), Some(serde_json::to_string(&typed).unwrap()), f.size);
     z.cache.push(file);

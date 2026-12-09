@@ -62,26 +62,14 @@ def _load_py_file(path: str):
     """Loads a Python file by path into `sys.modules` under a deterministic module name."""
     p = pathlib.Path(path)
     if not p.is_file():
-        if not p.is_absolute():
+        rels = [p] if not p.is_absolute() else [pathlib.Path(*p.parts[i:]) for i in range(1, len(p.parts))]
+        for rel in rels:
             for root in sys.path:
-                if root:
-                    cand = pathlib.Path(root) / p
-                    if cand.is_file():
-                        p = cand
-                        break
-        else:
-            # Remote worker receiving a client absolute path: match relative suffix inside bundle roots on sys.path.
-            parts = p.parts
-            for i in range(1, len(parts)):
-                rel = pathlib.Path(*parts[i:])
-                for root in sys.path:
-                    if root:
-                        cand = pathlib.Path(root) / rel
-                        if cand.is_file():
-                            p = cand
-                            break
-                if p.is_file():
+                if root and (cand := pathlib.Path(root) / rel).is_file():
+                    p = cand
                     break
+            if p.is_file():
+                break
     abs_path = str(p.resolve())
     digest = hashlib.blake2b(abs_path.encode(), digest_size=8).hexdigest()
     mod_name = f"_fg_lane_{pathlib.Path(abs_path).stem}_{digest}"
@@ -240,6 +228,17 @@ class Gives:
         every(self.stop, give)
 
 
+def _dict_size(v: dict) -> int:
+    sz = 64
+    for x in v.values():
+        tx = type(x)
+        if tx is bytes or tx is str:
+            sz += len(x)
+        elif tx is not int and tx is not float and x is not None:
+            sz += getattr(x, "nbytes", 0) or sys.getsizeof(x)
+    return sz
+
+
 class Yields:
     """Batches consecutive same-type yields, flushing on type change, size, age, or checkpoint."""
 
@@ -270,14 +269,7 @@ class Yields:
                 first = next(gen)
             except StopIteration:
                 return None
-            sz = 64
-            if type(first) is dict:
-                for x in first.values():
-                    tx = type(x)
-                    if tx is bytes or tx is str:
-                        sz += len(x)
-                    elif tx is not int and tx is not float and x is not None:
-                        sz += getattr(x, "nbytes", 0) or sys.getsizeof(x)
+            sz = _dict_size(first) if type(first) is dict else 64
             batch = max(1, min(16384, YIELD_BYTES // max(sz, 64)))
             chunk = [first]
             if batch > 1:
@@ -323,14 +315,7 @@ class Yields:
                 rows.append(row)
             if t is dict:
                 if n & 15 == 0:
-                    sz = 64
-                    for x in v.values():
-                        tx = type(x)
-                        if tx is bytes or tx is str:
-                            sz += len(x)
-                        elif tx is not int and tx is not float and x is not None:
-                            sz += getattr(x, "nbytes", 0) or sys.getsizeof(x)
-                    avg = sz
+                    avg = _dict_size(v)
                 cur_bytes += avg
             else:
                 cur_bytes += 64
@@ -354,14 +339,7 @@ class Yields:
             self.since, self.kind = time.monotonic(), t
         self.items.append(v), self.rows.append(self.row)
         if t is dict:
-            sz = 64
-            for x in v.values():
-                tx = type(x)
-                if tx is bytes or tx is str:
-                    sz += len(x)
-                elif tx is not int and tx is not float and x is not None:
-                    sz += getattr(x, "nbytes", 0) or sys.getsizeof(x)
-            self.bytes += sz
+            self.bytes += _dict_size(v)
         else:
             vs = getattr(v, "__dict__", {0: v}).values()
             self.bytes += max(

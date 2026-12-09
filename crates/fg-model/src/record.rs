@@ -220,6 +220,15 @@ impl File {
             _ => None,
         })
     }
+
+    /// Returns the content-addressed `edges/<edge>/<group>.lance` keys recorded in `extra`, if present.
+    pub fn edge_keys(&self) -> Option<(Key, Key)> {
+        let runs: Vec<crate::part::TailRun> = serde_json::from_str(&self.extra).ok()?;
+        runs.into_iter().find_map(|r| match r.map {
+            crate::part::MapKind::Edge { edge, group } => Some((edge, group)),
+            _ => None,
+        })
+    }
 }
 
 /// Every row of `fragment` has a cell of `column_name` under `op_key`, from `files_read` (comma list).

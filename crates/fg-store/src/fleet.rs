@@ -31,6 +31,7 @@ impl StoreCatalog {
             .execute(&self.pool)
             .await
             .ctx("set_tag")?;
+        self.mark_dirty();
         Ok(())
     }
 
@@ -47,7 +48,8 @@ impl StoreCatalog {
     /// and truncates `_commits/` strictly before `last_commit_seq`.
     pub async fn snapshot_sqlite(&self, store: &Store) -> Result<u64> {
         let cur = self.last_commit_seq().await?;
-        if cur == self.last_snapped.load(std::sync::atomic::Ordering::Relaxed) {
+        let dirty = self.dirty.swap(false, std::sync::atomic::Ordering::AcqRel);
+        if !dirty && cur == self.last_snapped.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(cur);
         }
         let tmp =
@@ -133,24 +135,43 @@ impl StoreCatalog {
                 let (t, id, frag) =
                     (r.get::<i64, _>(0) as u64, r.get::<i64, _>(1) as u64, r.get::<i64, _>(2) as u64);
                 let extra: String = r.get(3);
-                let gh = serde_json::from_str::<Vec<fg_model::part::TailRun>>(&extra)
-                    .ok()
-                    .and_then(|rs| {
-                        rs.into_iter().find_map(|tr| match tr.map {
-                            fg_model::part::MapKind::Group(k) => Some(k),
-                            _ => None,
-                        })
-                    })
-                    .unwrap_or_else(|| Key::derive(Domain::Group, &[&t.to_le_bytes(), &id.to_le_bytes()]));
+                let extra_runs = serde_json::from_str::<Vec<fg_model::part::TailRun>>(&extra).ok();
                 if id == frag {
+                    let gh = extra_runs
+                        .and_then(|rs| {
+                            rs.into_iter().find_map(|tr| match tr.map {
+                                fg_model::part::MapKind::Group(k) => Some(k),
+                                _ => None,
+                            })
+                        })
+                        .unwrap_or_else(|| {
+                            Key::derive(Domain::Group, &[&t.to_le_bytes(), &id.to_le_bytes()])
+                        });
                     live.insert(group_path(gh));
                 } else {
-                    let ek = Key::derive(Domain::Cell, &[&t.to_le_bytes(), &id.to_le_bytes()]);
-                    live.insert(edge_path(ek, gh));
+                    let (ek, gk) = extra_runs
+                        .and_then(|rs| {
+                            rs.into_iter().find_map(|tr| match tr.map {
+                                fg_model::part::MapKind::Edge { edge, group } => Some((edge, group)),
+                                _ => None,
+                            })
+                        })
+                        .unwrap_or_else(|| {
+                            (
+                                Key::derive(Domain::Cell, &[&t.to_le_bytes(), &id.to_le_bytes()]),
+                                Key::derive(Domain::Group, &[&t.to_le_bytes(), &id.to_le_bytes()]),
+                            )
+                        });
+                    live.insert(edge_path(ek, gk));
                 }
             }
         }
-        if let Ok(rows) = query("SELECT id FROM packs WHERE table_id IS NULL").fetch_all(&self.pool).await {
+        if let Ok(rows) = query(
+            "SELECT id FROM packs WHERE table_id IS NULL OR table_id IN (SELECT DISTINCT table_id FROM files WHERE retired IS NULL AND value_type LIKE '%\"at\"%')",
+        )
+        .fetch_all(&self.pool)
+        .await
+        {
             for r in rows {
                 live.insert(crate::store::blob_pack_path(r.get::<i64, _>(0) as u64));
             }
@@ -183,19 +204,24 @@ impl StoreCatalog {
         budget: fg_model::edge::GcBudget,
         dry: bool,
     ) -> Result<crate::compact::GcReport> {
-        use futures::TryStreamExt;
-        let mut owned = Vec::new();
-        for pfx in ["groups", "edges", "epacks", "blobs", "deletions"] {
-            let st = store.inner.list(Some(&ObjPath::from(pfx)));
-            let items: Vec<_> = st.try_collect().await.map_err(store_error)?;
-            for m in items {
-                owned.push((m.location.to_string(), m.last_modified.timestamp_millis()));
-            }
-        }
+        let owned = list_owned_prefixes(store, &["groups", "edges", "epacks", "blobs", "deletions"]).await?;
         let live = self.all_live_containers_with_store(store).await?;
         let l = lease.or(self.min_active_lease_start_ms(now).await.ok().flatten());
         crate::compact::execute_fenced_gc_budgeted(store, self, &owned, &live, now, ret, l, dry, budget).await
     }
+}
+
+pub async fn list_owned_prefixes(store: &Store, prefixes: &[&str]) -> Result<Vec<(String, i64)>> {
+    use futures::TryStreamExt;
+    let mut owned = Vec::new();
+    for &pfx in prefixes {
+        let st = store.inner.list(Some(&ObjPath::from(pfx)));
+        let items: Vec<_> = st.try_collect().await.map_err(store_error)?;
+        for m in items {
+            owned.push((m.location.to_string(), m.last_modified.timestamp_millis()));
+        }
+    }
+    Ok(owned)
 }
 
 #[cfg(test)]

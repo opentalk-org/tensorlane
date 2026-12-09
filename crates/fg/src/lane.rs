@@ -105,8 +105,9 @@ pub(crate) fn commands(root: Command, located: impl Fn(Command) -> Command) -> C
 pub(crate) async fn dispatch(m: &ArgMatches) -> Result<Option<i32>> {
     let code = match m.subcommand() {
         Some(("sql", sub)) if sub.get_one::<String>("sql").is_some() => cmd_scoped_sql(sub).await?,
-        Some(("store", s)) if matches!(s.subcommand(), Some(("gc", sub)) if is_ve_gc(sub)) => {
-            cmd_ve_gc(s.subcommand().unwrap().1).await?
+        Some(("store", s)) if matches!(s.subcommand(), Some(("gc", _))) => {
+            let Some(code) = cmd_store_gc(s.subcommand().unwrap().1).await? else { return Ok(None) };
+            code
         }
         Some(("pin", sub)) => cmd_pin(sub, true).await?,
         Some(("unpin", sub)) => cmd_pin(sub, false).await?,

@@ -296,3 +296,105 @@ impl CallStream {
         }
     }
 }
+
+pub(crate) fn array_numeric_stats(name: &str, c: &dyn arrow_array::Array) -> Option<(String, u64, u64)> {
+    use arrow_array::{cast::AsArray, types::*};
+    use arrow_schema::DataType;
+    const SAFE_INT: f64 = 9_007_199_254_740_992.0;
+    let widen = |(lo, hi): (f64, f64)| {
+        (
+            if lo.abs() > SAFE_INT { lo.next_down() } else { lo },
+            if hi.abs() > SAFE_INT { hi.next_up() } else { hi },
+        )
+    };
+    let fold = |it: Box<dyn Iterator<Item = f64> + '_>| -> Option<(f64, f64)> {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for v in it {
+            if !v.is_finite() {
+                return None;
+            }
+            (lo, hi) = (lo.min(v), hi.max(v));
+        }
+        (lo <= hi).then_some((lo, hi))
+    };
+    let (lo, hi) = match c.data_type() {
+        DataType::Int64 => {
+            widen(fold(Box::new(c.as_primitive::<Int64Type>().iter().flatten().map(|v| v as f64)))?)
+        }
+        DataType::Int32 => fold(Box::new(c.as_primitive::<Int32Type>().iter().flatten().map(|v| v as f64)))?,
+        DataType::UInt64 => {
+            widen(fold(Box::new(c.as_primitive::<UInt64Type>().iter().flatten().map(|v| v as f64)))?)
+        }
+        DataType::Float64 => fold(Box::new(c.as_primitive::<Float64Type>().iter().flatten()))?,
+        DataType::Float32 => {
+            fold(Box::new(c.as_primitive::<Float32Type>().iter().flatten().map(|v| v as f64)))?
+        }
+        _ => return None,
+    };
+    Some((name.to_owned(), lo.to_bits(), hi.to_bits()))
+}
+
+pub(crate) fn batch_numeric_stats(rows: &arrow_array::RecordBatch) -> Vec<(String, u64, u64)> {
+    rows.schema()
+        .fields()
+        .iter()
+        .zip(rows.columns())
+        .filter(|(f, _)| !f.name().starts_with('_'))
+        .filter_map(|(f, c)| array_numeric_stats(f.name(), c.as_ref()))
+        .collect()
+}
+
+pub(crate) fn widen_type(a: arrow_schema::DataType, b: arrow_schema::DataType) -> arrow_schema::DataType {
+    use arrow_schema::{DataType, Field};
+    use std::sync::Arc;
+    match (a, b) {
+        (DataType::Null, x) | (x, DataType::Null) => x,
+        (DataType::List(fa), DataType::List(fb)) => DataType::List(Arc::new(Field::new(
+            fa.name(),
+            widen_type(fa.data_type().clone(), fb.data_type().clone()),
+            true,
+        ))),
+        (DataType::LargeList(fa), DataType::LargeList(fb)) => DataType::LargeList(Arc::new(Field::new(
+            fa.name(),
+            widen_type(fa.data_type().clone(), fb.data_type().clone()),
+            true,
+        ))),
+        (DataType::Struct(fa), DataType::Struct(fb)) if fa.len() == fb.len() => DataType::Struct(
+            fa.iter()
+                .zip(fb.iter())
+                .map(|(x, y)| {
+                    Arc::new(Field::new(
+                        x.name(),
+                        widen_type(x.data_type().clone(), y.data_type().clone()),
+                        x.is_nullable() || y.is_nullable(),
+                    ))
+                })
+                .collect(),
+        ),
+        (x, _) => x,
+    }
+}
+
+pub(crate) async fn keymap_lookup_rows(
+    store: &fg_store::objstore::Store,
+    runs: &[crate::storage::Run],
+    keys: &[fg_model::ids::Key],
+) -> Result<Vec<Option<fg_model::formats::Row>>> {
+    use fg_model::formats::{Payload, Row};
+    use fg_model::ids::FileId;
+    let slices: Vec<_> = runs.iter().map(|r| (&r.path, r.tail.clone())).collect();
+    let hits = fg_store::lancefile::probe_lsm_slices_indexed(store, &slices, keys).await?;
+    Ok(hits
+        .into_iter()
+        .map(|h| match h {
+            Some((ri, fg_model::edge::IndexValue::Inline(b))) if b.len() == Row::WIDTH => {
+                let mut r = Row::get(&b);
+                if r.file == FileId(0) {
+                    r.file = runs[ri].file;
+                }
+                Some(r)
+            }
+            _ => None,
+        })
+        .collect())
+}
