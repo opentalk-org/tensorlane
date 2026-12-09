@@ -209,6 +209,7 @@ impl Shared {
         if keys.is_empty() {
             return Err(Error::NotFound(format!("op {op:?}")));
         }
+        crate::blobs::drop_supergroup_done(&self.catalog, &keys).await;
         let mut runs = BTreeMap::<TableId, Vec<File>>::new();
         for f in self
             .catalog

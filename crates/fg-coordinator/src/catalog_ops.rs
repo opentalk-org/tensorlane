@@ -320,27 +320,55 @@ impl Catalog {
                         Key::derive(fg_model::ids::Domain::Supergroup, &[b"tail", &ch[0].0])
                     };
                     let canon = km.canon_fn(c.op_key);
-                    let cur: Option<Vec<u8>> = query(
-                        "SELECT done_bits FROM supergroup_done WHERE supergroup=?1 AND canon_fn=?2 AND mask=?3 AND del_seq=0",
+                    let col_done =
+                        Key::derive(fg_model::ids::Domain::Edge, &[&c.recipe.0, c.column_name.as_bytes()]);
+                    if let Ok(old_rs) = query(
+                        "SELECT DISTINCT recipe FROM recipes WHERE table_id=?1 AND column_name=?2 AND recipe != ?3",
                     )
-                    .bind(sg.to_string())
-                    .bind(canon.to_string())
-                    .bind(mask.to_string())
-                    .fetch_optional(&mut *tx)
+                    .bind(a.table)
+                    .bind(&c.column_name)
+                    .bind(c.recipe)
+                    .fetch_all(&mut *tx)
                     .await
-                    .ok()
-                    .flatten()
-                    .map(|r| r.get(0));
-                    let mut bits =
-                        cur.and_then(|b| b.try_into().ok().map(fg_model::edge::DoneBits)).unwrap_or_default();
-                    bits.set(bit);
-                    let _ = query("INSERT OR REPLACE INTO supergroup_done VALUES (?1,?2,?3,0,?4)")
+                    {
+                        for r in old_rs {
+                            if let Ok(ork) = r.try_get::<Key, _>(0) {
+                                let stale = Key::derive(
+                                    fg_model::ids::Domain::Edge,
+                                    &[&ork.0, c.column_name.as_bytes()],
+                                );
+                                let _ = query("DELETE FROM supergroup_done WHERE supergroup=?1 AND canon_fn=?2")
+                                    .bind(sg.to_string())
+                                    .bind(stale.to_string())
+                                    .execute(&mut *tx)
+                                    .await;
+                            }
+                        }
+                    }
+                    for done_key in [canon, col_done] {
+                        let cur: Option<Vec<u8>> = query(
+                            "SELECT done_bits FROM supergroup_done WHERE supergroup=?1 AND canon_fn=?2 AND mask=?3 AND del_seq=0",
+                        )
                         .bind(sg.to_string())
-                        .bind(canon.to_string())
+                        .bind(done_key.to_string())
                         .bind(mask.to_string())
-                        .bind(bits.0.as_slice())
-                        .execute(&mut *tx)
-                        .await;
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|r| r.get(0));
+                        let mut bits = cur
+                            .and_then(|b| b.try_into().ok().map(fg_model::edge::DoneBits))
+                            .unwrap_or_default();
+                        bits.set(bit);
+                        let _ = query("INSERT OR REPLACE INTO supergroup_done VALUES (?1,?2,?3,0,?4)")
+                            .bind(sg.to_string())
+                            .bind(done_key.to_string())
+                            .bind(mask.to_string())
+                            .bind(bits.0.as_slice())
+                            .execute(&mut *tx)
+                            .await;
+                    }
                 }
             }
             if let Some(jid) = a.job {

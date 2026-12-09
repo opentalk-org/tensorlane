@@ -167,10 +167,16 @@ pub(crate) async fn locate(store: &Store, runs: &[PackRun], keys: &[Key]) -> Res
     Ok(out)
 }
 
-#[derive(Debug)]
 pub(crate) struct VeTable {
     pub(crate) schema: arrow_schema::SchemaRef,
     pub(crate) stream: std::sync::Arc<dyn lance::deps::datafusion::physical_plan::streaming::PartitionStream>,
+    pub(crate) meta: Option<(crate::catalog::Catalog, fg_model::ids::TableId, u64)>,
+}
+
+impl std::fmt::Debug for VeTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VeTable").field("schema", &self.schema).finish()
+    }
 }
 
 #[derive(Debug)]
@@ -249,6 +255,22 @@ impl lance::deps::datafusion::catalog::TableProvider for VeTable {
             catalog::streaming::StreamingTable,
             logical_expr::{BinaryExpr, Expr, Operator},
         };
+        if projection.is_some_and(Vec::is_empty)
+            && filters.is_empty()
+            && let Some((cat, t, v)) = &self.meta
+            && let Some(cnt) = fast_live_count(cat, *t, *v).await
+        {
+            let empty_sc = std::sync::Arc::new(arrow_schema::Schema::empty());
+            let opts = arrow_array::RecordBatchOptions::new().with_row_count(Some(cnt));
+            if let Ok(b) = arrow_array::RecordBatch::try_new_with_options(empty_sc.clone(), vec![], &opts) {
+                let st: std::sync::Arc<
+                    dyn lance::deps::datafusion::physical_plan::streaming::PartitionStream,
+                > = std::sync::Arc::new(crate::sql_tbl::BatchStream(empty_sc.clone(), vec![b]));
+                return StreamingTable::try_new(empty_sc, vec![st])?
+                    .scan(state, Some(&vec![]), &[], limit)
+                    .await;
+            }
+        }
         let mut eqs = Vec::new();
         for f in filters {
             if let Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) = f {
@@ -272,4 +294,106 @@ impl lance::deps::datafusion::catalog::TableProvider for VeTable {
             };
         StreamingTable::try_new(self.schema.clone(), vec![st])?.scan(state, projection, &[], limit).await
     }
+}
+
+async fn fast_live_count(cat: &crate::catalog::Catalog, t: fg_model::ids::TableId, v: u64) -> Option<usize> {
+    if cat.head(t).await.ok().flatten() != Some(v) {
+        return None;
+    }
+    let files = cat.files(t, v).await.ok()?;
+    let frags: Vec<_> = files.iter().filter(|f| f.column_name.is_none()).collect();
+    if frags.iter().any(|f| f.extra.contains("ext_parquet")) {
+        return None;
+    }
+    let total: u64 = frags.iter().map(|f| f.rows).sum();
+    let sgs = cat.ve().source_groups(&format!("t{}", t.0)).await.ok()?;
+    let mut del = 0u64;
+    for sg in &sgs {
+        if !frags.iter().any(|f| f.id.0 == sg.seq) {
+            continue;
+        }
+        match &sg.del_bitmap {
+            fg_model::edge::DelBitmap::Empty => {}
+            fg_model::edge::DelBitmap::Inline(v) => del += v.len() as u64,
+            fg_model::edge::DelBitmap::Spilled { count, .. } => del += *count as u64,
+        }
+    }
+    Some(total.saturating_sub(del) as usize)
+}
+
+/// O(1) supergroup completion check via `supergroup_done_batch` (1 catalog query).
+pub(crate) async fn ve_supergroup_all_done(
+    cat: &crate::catalog::Catalog,
+    table: fg_model::ids::TableId,
+    op_keys: &[fg_model::ids::Key],
+) -> bool {
+    let false = op_keys.is_empty() else { return false };
+    let Ok(sgs) = cat.ve().source_groups(&format!("t{}", table.0)).await else { return false };
+    let false = sgs.is_empty() else { return false };
+    let (km, mask, sz) = (
+        cat.ve().keep_map().await.unwrap_or_default(),
+        fg_logic::value_edge::all_mask(),
+        fg_model::edge::SUPERGROUP_SIZE,
+    );
+    let gk: Vec<_> = sgs.iter().map(|g| g.group).collect();
+    let chunks: Vec<_> = gk
+        .chunks(sz)
+        .map(|ch| {
+            let sg = if ch.len() == sz {
+                fg_logic::value_edge::supergroup_hash(ch)
+            } else {
+                fg_model::ids::Key::derive(fg_model::ids::Domain::Supergroup, &[b"tail", &ch[0].0])
+            };
+            (sg, ch.len())
+        })
+        .collect();
+    let (mut req, mut lens) =
+        (Vec::with_capacity(chunks.len() * op_keys.len()), Vec::with_capacity(chunks.len() * op_keys.len()));
+    for &k in op_keys {
+        let canon = km.canon_fn(k);
+        chunks.iter().for_each(|&(sg, len)| (req.push((sg, canon, mask, 0u64)), lens.push(len)).1);
+    }
+    cat.ve()
+        .supergroup_done_batch(&req)
+        .await
+        .is_ok_and(|d| d.into_iter().zip(lens).all(|(b, l)| b.is_complete(l)))
+}
+
+pub(crate) async fn drop_supergroup_done(cat: &crate::catalog::Catalog, op_keys: &[fg_model::ids::Key]) {
+    let km = cat.ve().keep_map().await.unwrap_or_default();
+    let mut del: Vec<String> =
+        op_keys.iter().flat_map(|&k| [k.to_string(), km.canon_fn(k).to_string()]).collect();
+    if let Ok(rs) = cat.rows::<fg_model::record::Recipe>(Default::default()).await {
+        del.extend(rs.into_iter().filter(|r| op_keys.contains(&r.op_key)).map(|r| {
+            fg_model::ids::Key::derive(fg_model::ids::Domain::Edge, &[&r.recipe.0, r.column_name.as_bytes()])
+                .to_string()
+        }));
+    }
+    for k in del {
+        let _ = sqlx::query("DELETE FROM supergroup_done WHERE canon_fn = ?1")
+            .bind(k)
+            .execute(cat.ve().pool())
+            .await;
+    }
+}
+
+pub(crate) fn after(
+    w: std::sync::Weak<crate::Shared>,
+    other: fg_model::ids::JobId,
+    job: fg_model::ids::JobId,
+    run: fg_model::rpc::Submit,
+) -> futures::future::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let held = |s: &crate::Shared| s.claims.lock().unwrap().values().any(|c| c.0 == other);
+        while let Some(s) = w.upgrade().filter(|s| held(s) && !s.following().contains(&other)) {
+            if let Ok(None) = tokio::time::timeout(s.config.commit_interval, s.jobs.wait(other)).await {
+                tokio::time::sleep(s.config.commit_interval).await;
+            }
+        }
+        if let Some(s) = w.upgrade()
+            && let Err(e) = s.submit(Some(job), &run).await
+        {
+            s.settle_job(job, fg_model::record::JobState::Failed, Some(e.to_string()), Ok(()));
+        }
+    })
 }

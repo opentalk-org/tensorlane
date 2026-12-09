@@ -1,20 +1,19 @@
 //! Run options (`keep=`, `LeaseOptions`, `stored_recipes`), unchanged detection, and claim reuse.
 
-use crate::jobs::{ControlError, Target};
-use crate::{catalog::Catalog, sql_srv as sql};
+use crate::{
+    catalog::Catalog,
+    jobs::{ControlError, Target},
+    sql_srv as sql,
+};
 use arrow_array::cast::AsArray;
-use fg_logic::ir::{GraphSpec, Name, Node, OpSpec, Param, Target as IrTarget};
-use fg_logic::keys;
-use fg_model::ids::{FileId, JobId, Key, TableId};
-use fg_model::lease::LeaseOptions;
-use fg_model::record::{Coverage, File, Recipe, TableKind};
-use fg_model::rpc::{RunOptions, Slice, SliceRows, Submit};
-use fg_model::{Error, Result};
+use fg_logic::{
+    ir::{GraphSpec, Name, Node, OpSpec, Param, Target as IrTarget},
+    keys,
+};
+use fg_model::{Error, Result, ids::*, lease::LeaseOptions, record::*, rpc::*};
 use fg_store::objstore::Store;
-use futures::future::BoxFuture;
 use lance::deps::datafusion::arrow::compute::cast;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Weak;
 
 pub(crate) async fn lease_options(
     (store, catalog, t, run): (&Store, &Catalog, TableId, &RunOptions),
@@ -358,7 +357,7 @@ impl crate::Shared {
         Ok(wait)
     }
 
-    fn following(&self) -> BTreeSet<JobId> {
+    pub(crate) fn following(&self) -> BTreeSet<JobId> {
         let fleet = self.fleet.lock().unwrap();
         let leases = fleet.leases.values().map(|h| &h.lease).chain(fleet.waiting.iter().flatten());
         leases.filter(|l| l.options.follow).map(|l| l.job).collect()
@@ -378,23 +377,23 @@ impl crate::Shared {
         let head = heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
         let (Some(columns), Some(head), false) = (columns, head, run.follow) else { return Ok(false) };
         let cat = &self.catalog;
+        if refreshes(&plan.graph, names, run) {
+            return Ok(false);
+        }
         let (f, c, r) = futures::try_join!(cat.files(t, head), cat.coverage(t), cat.recipes(t))?;
-        Ok(!refreshes(&plan.graph, names, run) && crate::facts::covered(&f, &c, &columns, &r))
+        let cur_ok = columns.iter().all(|(col, k)| {
+            r.iter().rev().find(|rc| rc.column_name == *col).is_some_and(|rc| rc.recipe == *k)
+        });
+        let rec_keys: Vec<Key> =
+            columns.iter().map(|(col, k)| Key::derive(Domain::Edge, &[&k.0, col.as_bytes()])).collect();
+        if cur_ok
+            && names.iter().all(|n| plan.graph.deps(n).is_empty())
+            && crate::blobs::ve_supergroup_all_done(cat, t, &rec_keys).await
+        {
+            return Ok(true);
+        }
+        Ok(crate::facts::covered(&f, &c, &columns, &r))
     }
 }
 
-pub(crate) fn after(w: Weak<crate::Shared>, other: JobId, job: JobId, run: Submit) -> BoxFuture<'static, ()> {
-    Box::pin(async move {
-        let held = |s: &crate::Shared| s.claims.lock().unwrap().values().any(|c| c.0 == other);
-        while let Some(s) = w.upgrade().filter(|s| held(s) && !s.following().contains(&other)) {
-            if let Ok(None) = tokio::time::timeout(s.config.commit_interval, s.jobs.wait(other)).await {
-                tokio::time::sleep(s.config.commit_interval).await;
-            }
-        }
-        if let Some(s) = w.upgrade()
-            && let Err(e) = s.submit(Some(job), &run).await
-        {
-            s.settle_job(job, fg_model::record::JobState::Failed, Some(e.to_string()), Ok(()));
-        }
-    })
-}
+pub(crate) use crate::blobs::after;

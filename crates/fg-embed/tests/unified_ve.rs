@@ -431,3 +431,32 @@ async fn supergroup_done_run_snapshots_and_fn_keep_populated_by_real_jobs() {
         .sum();
     assert_eq!(calls, 10, "--keep refactor must NOT recompute any rows");
 }
+
+/// Verifies `SELECT COUNT(*) FROM t` uses VE `fast_live_count` with ZERO store GETs,
+/// both before and after `Rpc::Delete`.
+#[tokio::test]
+async fn fast_count_answers_with_zero_store_gets_including_after_delete() {
+    let s = TempStore::default();
+    let db = s.dir.path().join("catalog.sqlite");
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let cfg =
+        Config::new(store.clone(), Catalog::open_or_restore(&store, db.to_str().unwrap()).await.unwrap());
+    let p = Embed::open(cfg).await.unwrap();
+
+    p.rpc(Rpc::Define { table: "t".into(), options: Default::default() }, rows(0..10)).await.unwrap();
+    let _ = s.faults.take_requests();
+    let bs = p.sql("SELECT CAST(COUNT(*) AS BIGINT) FROM t").await.unwrap();
+    assert_eq!(bs[0].column(0).as_primitive::<Int64Type>().value(0), 10);
+    let gets = s.faults.take_requests().into_iter().filter(|r| matches!(r.op, fg_testkit::Op::Get)).count();
+    assert_eq!(gets, 0, "SELECT COUNT(*) FROM t must do 0 store GETs");
+
+    // Delete 3 rows and verify COUNT(*) still returns 7 with 0 store GETs!
+    p.rpc(Rpc::Delete { table: "t".into(), ids: vec!["k0".into(), "k5".into(), "k9".into()] }, vec![])
+        .await
+        .unwrap();
+    let _ = s.faults.take_requests();
+    let bs2 = p.sql("SELECT CAST(COUNT(*) AS BIGINT) FROM t").await.unwrap();
+    assert_eq!(bs2[0].column(0).as_primitive::<Int64Type>().value(0), 7);
+    let gets2 = s.faults.take_requests().into_iter().filter(|r| matches!(r.op, fg_testkit::Op::Get)).count();
+    assert_eq!(gets2, 0, "SELECT COUNT(*) FROM t after delete must still do 0 store GETs");
+}

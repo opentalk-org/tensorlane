@@ -133,9 +133,9 @@ The fixtures are:
 | `expand.archive.cluster` | G1 P1 · 3 | steps 1–8 | G1 P5 tx2 M4 | 5 / 5 + chunk | +1 · G 2 | as above |
 | `resume.rerun.local` | 0 · 0 | F3 and F4 from the catalog: every link hits | tx1 | 0 / 0 | — | none |
 | `resume.rerun.cluster` | 0 · 1 | submit 1 | tx1 | 1 / 1 | — | none |
-| `resume.append.local` | G2 P2 · 2 | checkpoint GET ‖ new rows 1 → yields ‖ checkpoint pack 1 → round 1 | G12 P4 H1 tx2 M4 | 3 / 3 | — | VE commit-log + 4 PUTs |
+| `resume.append.local` | G2 P2 · 2 | checkpoint GET ‖ new rows 1 → yields ‖ checkpoint pack 1 → round 1 | G10 P4 H1 tx2 M4 | 3 / 3 | — | VE commit-log + 4 PUTs |
 | `resume.append.cluster` | G2 P2 · 3 | steps 1–8 | G2 P5 tx2 M4 | 5 / 5 | — | as above |
-| `resume.edit.local` | G2 P2 · 2 | F4 takes the deleted `_pos` 1 → checkpoint ‖ input from link j 1 → PUT 1 → round (voids inline) 1 | G14 P4 H2 tx2 M4 | 4 / 4 | — | VE commit-log + 4 PUTs |
+| `resume.edit.local` | G2 P2 · 2 | F4 takes the deleted `_pos` 1 → checkpoint ‖ input from link j 1 → PUT 1 → round (voids inline) 1 | G12 P4 H2 tx2 M4 | 4 / 4 | — | VE commit-log + 4 PUTs |
 | `resume.edit.cluster` | G2 P2 · 4 | submit ½ → take 1 → steps 2–8 | G3 P5 tx2 M4 | 6 / 6 | — | as above |
 
 ## Live paths, blobs and actors

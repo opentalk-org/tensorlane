@@ -53,6 +53,7 @@ async fn load_commits(store: &Store, max_seq: u64) -> Result<Vec<Arc<CommitRecor
 
 pub(crate) async fn table_groups(
     store: &Store,
+    catalog: &Catalog,
     table: TableId,
     v: u64,
 ) -> Result<Vec<(FileId, Key, DelBitmap)>> {
@@ -60,6 +61,13 @@ pub(crate) async fn table_groups(
         return Ok(vec![]);
     }
     let src = format!("t{}", table.0);
+    let last_seq = catalog.ve().last_commit_seq().await.unwrap_or(0);
+    if v >= last_seq && last_seq > 0 {
+        let sgs = catalog.ve().source_groups(&src).await?;
+        if !sgs.is_empty() {
+            return Ok(sgs.into_iter().map(|g| (FileId(g.seq), g.group, g.del_bitmap)).collect());
+        }
+    }
     let mut map: BTreeMap<u64, (Key, DelBitmap)> = BTreeMap::new();
     for rec in load_commits(store, v).await? {
         for op in &rec.ops {
@@ -254,10 +262,16 @@ async fn del_offsets(store: &Store, del: &DelBitmap) -> Result<BTreeSet<u32>> {
     })
 }
 
-pub(crate) async fn version_diff(store: &Store, t: TableId, old: u64, now: u64) -> Result<VersionDiff> {
+pub(crate) async fn version_diff(
+    store: &Store,
+    catalog: &Catalog,
+    t: TableId,
+    old: u64,
+    now: u64,
+) -> Result<VersionDiff> {
     let before: BTreeMap<FileId, DelBitmap> =
-        table_groups(store, t, old).await?.into_iter().map(|(f, _, d)| (f, d)).collect();
-    let after = table_groups(store, t, now).await?;
+        table_groups(store, catalog, t, old).await?.into_iter().map(|(f, _, d)| (f, d)).collect();
+    let after = table_groups(store, catalog, t, now).await?;
     let mut added = Vec::new();
     let mut deleted = Vec::new();
     for (fid, _, after_del) in after {

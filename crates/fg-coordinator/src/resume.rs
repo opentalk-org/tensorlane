@@ -212,7 +212,7 @@ async fn changes(
         if from == to {
             return Ok(None);
         }
-        let diff = scan::version_diff(&s.store, t, from, to).await?;
+        let diff = scan::version_diff(&s.store, &s.catalog, t, from, to).await?;
         let producer = i as u32;
         out.extend(diff.deleted.into_iter().map(|d| Change { producer, at: d.1, deleted: true }));
         let mut at: Vec<Pos> = vec![];
