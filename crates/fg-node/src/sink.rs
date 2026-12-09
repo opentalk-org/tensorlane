@@ -216,10 +216,6 @@ impl Sink {
         Ok((hash.clone(), self.publisher.pack(&self.store, &hash, bytes).await?))
     }
 
-    pub(crate) fn link(&mut self, r: LinkRecord) {
-        self.publisher.link(r)
-    }
-
     pub(crate) fn supersede(&mut self, stale: &[(TableId, ChainRecord, Vec<fg_model::formats::Loc>)]) {
         for (table, chain, rows) in stale {
             self.target(Some(*table));
@@ -228,27 +224,24 @@ impl Sink {
         }
         self.target(None);
     }
-
+    pub(crate) fn link(&mut self, r: LinkRecord) {
+        self.publisher.link(r)
+    }
     pub(crate) fn chain(&mut self, r: ChainRecord) {
         self.publisher.chain(r)
     }
-
     pub(crate) fn parent(&mut self, r: ParentRecord) {
         self.publisher.parent(r)
     }
-
     pub(crate) fn expanded(&mut self, e: fg_model::part::Expanded) {
         self.publisher.expanded(e)
     }
-
     pub(crate) fn value(&mut self, r: ValueRecord) {
         self.publisher.value(r)
     }
-
     pub(crate) fn error(&mut self, batch: RecordBatch) {
         self.record(storage::ERRORS, batch)
     }
-
     pub(crate) fn call(&mut self, batch: RecordBatch) {
         self.record(storage::CALLS, batch)
     }
@@ -277,8 +270,15 @@ impl Sink {
         if self.internal.1.contains_key(&self.publisher.table()) {
             return;
         }
-        let at = std::time::Instant::now();
-        drop(self.edge().send(msg).await);
+        let (at, edge) = (std::time::Instant::now(), self.edge());
+        let send = edge.send(msg);
+        tokio::pin!(send);
+        loop {
+            tokio::select! {
+                _ = &mut send => break,
+                _ = self.tick.tick() => drop(self.publish(Round::Interval).await),
+            }
+        }
         self.held += at.elapsed();
     }
 
@@ -300,8 +300,6 @@ impl Sink {
 
     pub(crate) async fn publish(&mut self, round: Round) -> Result<()> {
         self.lines()?;
-        self.publisher.seal()?;
-        self.publisher.siblings.iter_mut().try_for_each(Publisher::seal)?;
         self.publisher.write_records(&self.store).await?;
         self.publisher.publish_all(round).await
     }
@@ -311,8 +309,6 @@ impl Sink {
             logs.settle(LOG_WAIT).await;
         }
         self.lines()?;
-        self.publisher.seal()?;
-        self.publisher.siblings.iter_mut().try_for_each(Publisher::seal)?;
         self.publisher.write_records(&self.store).await?;
         let siblings = std::mem::take(&mut self.publisher.siblings);
         let (unused, used) = siblings.into_iter().partition(|p: &Publisher| p.seq() == 0 && p.is_idle());

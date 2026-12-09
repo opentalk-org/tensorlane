@@ -155,13 +155,13 @@ pub(crate) async fn ordered(
     else {
         return Ok(None);
     };
-    let v =
+    let _v =
         cx.catalog.lance_version(t, head).await?.ok_or_else(|| Error::Corrupt(format!("{t:?}@{head}")))?;
     scan::prefetch(cx.store, &cx.catalog.files(t, head).await?);
     let data = |n: &&str| *n == "_id" || *n == "_pos" || user(n);
     let mut columns: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).filter(data).collect();
     columns.push("_rowaddr");
-    Ok(Some(scan::scan_after(cx.store, cx.catalog, t, v, None, &columns).await?))
+    Ok(Some(scan::scan_after(cx.store, cx.catalog, t, head, None, &columns).await?))
 }
 
 pub async fn append(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {

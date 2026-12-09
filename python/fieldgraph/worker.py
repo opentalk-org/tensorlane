@@ -139,7 +139,7 @@ async def _call(inbox: Inbox, call: dict, args) -> tuple | None:
     columns = inbox.columns(args)
     states, seeds, _ = (columns.pop(k, None) for k in ("__fg_resume", "__fg_seed", "__fg_rank"))
     streams, finished = (
-        {s: Stream(inbox, s, resume is None) for s in inbox.streams},
+        {s: Stream(inbox, s, not o.yields) for s in inbox.streams},
         Finished(inbox, o.returns),
     )
     n = len(next(iter(columns.values()), [None]))
@@ -498,12 +498,9 @@ def _thread_loop():
 
 
 def _run_threaded(fn) -> None:
-    global _stream_pool
-    if _stream_pool is None:
-        from concurrent.futures import ThreadPoolExecutor
+    import threading
 
-        _stream_pool = ThreadPoolExecutor(max_workers=16)
-    _stream_pool.submit(fn)
+    threading.Thread(target=fn, daemon=True).start()
 
 
 async def serve(accept) -> None:
