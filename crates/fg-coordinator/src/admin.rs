@@ -209,7 +209,7 @@ impl Shared {
         if keys.is_empty() {
             return Err(Error::NotFound(format!("op {op:?}")));
         }
-        drop_supergroup_done(&self.catalog, &keys).await;
+        drop_supergroup_done(&self.catalog, &keys).await?;
         let mut runs = BTreeMap::<TableId, Vec<File>>::new();
         for f in self
             .catalog
@@ -376,22 +376,25 @@ impl Shared {
     }
 }
 
-async fn drop_supergroup_done(cat: &crate::catalog::Catalog, op_keys: &[fg_model::ids::Key]) {
+async fn drop_supergroup_done(cat: &crate::catalog::Catalog, op_keys: &[fg_model::ids::Key]) -> Result<()> {
     use fg_model::ids::{Domain, Key};
-    let km = cat.ve().keep_map().await.unwrap_or_default();
+    let km = cat.ve().keep_map().await?;
     let mut del: Vec<String> =
         op_keys.iter().flat_map(|&k| [k.to_string(), km.canon_fn(k).to_string()]).collect();
-    if let Ok(rs) = cat.rows::<fg_model::record::Recipe>(Default::default()).await {
-        del.extend(rs.into_iter().filter(|r| op_keys.contains(&r.op_key)).map(|r| {
-            Key::derive(Domain::Edge, &[&r.table_id.0.to_le_bytes(), &r.recipe.0, r.column_name.as_bytes()])
-                .to_string()
-        }));
+    for r in cat.rows::<fg_model::record::Recipe>(Default::default()).await? {
+        if op_keys.contains(&r.op_key) {
+            let k = Key::derive(
+                Domain::Edge,
+                &[&r.table_id.0.to_le_bytes(), &r.recipe.0, r.column_name.as_bytes()],
+            );
+            del.push(k.to_string());
+        }
     }
+    let q = "DELETE FROM supergroup_done WHERE canon_fn = ?1";
     for k in del {
-        let _ = sqlx::query("DELETE FROM supergroup_done WHERE canon_fn = ?1")
-            .bind(k)
-            .execute(cat.ve().pool())
-            .await;
+        let r = sqlx::query(q).bind(k).execute(cat.ve().pool()).await;
+        r.map_err(|e| Error::Failed(format!("drop_supergroup_done: {e}")))?;
     }
     cat.ve().mark_dirty();
+    Ok(())
 }

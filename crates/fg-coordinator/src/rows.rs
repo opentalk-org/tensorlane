@@ -309,12 +309,13 @@ async fn put_rewritten(
     (f.tail_start, f.tail_end, f.size) = (wf.tail.start, wf.tail.end, wf.size);
     let fid = f.id.0 as i64;
     catalog.put(&[f]).await?;
-    let _ = sqlx::query("UPDATE sources SET group_hash = ?1 WHERE source_id = ?2 AND seq = ?3")
+    sqlx::query("UPDATE sources SET group_hash = ?1 WHERE source_id = ?2 AND seq = ?3")
         .bind(gh.to_string())
         .bind(format!("t{}", t.0))
         .bind(fid)
         .execute(catalog.ve().pool())
-        .await;
+        .await
+        .map_err(|e| Error::Failed(format!("update_source_hash: {e}")))?;
     crate::frag_cache::invalidate_frag_cache(store, t);
     Ok(())
 }

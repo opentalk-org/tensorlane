@@ -357,7 +357,7 @@ impl StoreCatalog {
                 extract_snapshot_refs(&b, &mut live);
             }
         }
-        self.add_coordinator_live(&mut live).await;
+        self.add_coordinator_live(&mut live).await?;
         let redir = self.pack_redirects().await?;
         let ex: Vec<_> = live.iter().filter_map(|c| vs::parse_blob_pack_id(c)).collect();
         live.extend(ex.into_iter().map(|id| vs::blob_pack_path(resolve_pack_redirect(id, &redir))));

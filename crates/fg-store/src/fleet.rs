@@ -127,52 +127,60 @@ impl StoreCatalog {
     }
 
     /// Adds live coordinator-tracked `files` (groups & cell edges) and `packs` from the unified catalog DB.
-    pub(crate) async fn add_coordinator_live(&self, live: &mut std::collections::BTreeSet<String>) {
+    pub(crate) async fn add_coordinator_live(
+        &self,
+        live: &mut std::collections::BTreeSet<String>,
+    ) -> Result<()> {
         use fg_model::edge::{edge_path, group_path};
         use fg_model::ids::{Domain, Key};
-        if let Ok(rows) = query(
+        let has_coord = query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tables'")
+            .fetch_optional(&self.pool)
+            .await
+            .ctx("check coord tables")?
+            .is_some();
+        if !has_coord {
+            return Ok(());
+        }
+        let rows = query(
             "SELECT f.table_id, f.id, f.fragment, f.extra FROM files f \
              JOIN tables t ON t.id = f.table_id WHERE f.retired IS NULL AND t.dropped IS NULL",
         )
         .fetch_all(&self.pool)
         .await
-        {
-            for r in rows {
-                let (t, id, frag) =
-                    (r.get::<i64, _>(0) as u64, r.get::<i64, _>(1) as u64, r.get::<i64, _>(2) as u64);
-                let extra: String = r.get(3);
-                let extra_runs = serde_json::from_str::<Vec<fg_model::part::TailRun>>(&extra).ok();
-                if id == frag {
-                    let gh = extra_runs
-                        .and_then(|rs| {
-                            rs.into_iter().find_map(|tr| match tr.map {
-                                fg_model::part::MapKind::Group(k) => Some(k),
-                                _ => None,
-                            })
+        .ctx("coord live files")?;
+        for r in rows {
+            let (t, id, frag) =
+                (r.get::<i64, _>(0) as u64, r.get::<i64, _>(1) as u64, r.get::<i64, _>(2) as u64);
+            let extra: String = r.get(3);
+            let extra_runs = serde_json::from_str::<Vec<fg_model::part::TailRun>>(&extra).ok();
+            if id == frag {
+                let gh = extra_runs
+                    .and_then(|rs| {
+                        rs.into_iter().find_map(|tr| match tr.map {
+                            fg_model::part::MapKind::Group(k) => Some(k),
+                            _ => None,
                         })
-                        .unwrap_or_else(|| {
-                            Key::derive(Domain::Group, &[&t.to_le_bytes(), &id.to_le_bytes()])
-                        });
-                    live.insert(group_path(gh));
-                } else {
-                    let (ek, gk) = extra_runs
-                        .and_then(|rs| {
-                            rs.into_iter().find_map(|tr| match tr.map {
-                                fg_model::part::MapKind::Edge { edge, group } => Some((edge, group)),
-                                _ => None,
-                            })
+                    })
+                    .unwrap_or_else(|| Key::derive(Domain::Group, &[&t.to_le_bytes(), &id.to_le_bytes()]));
+                live.insert(group_path(gh));
+            } else {
+                let (ek, gk) = extra_runs
+                    .and_then(|rs| {
+                        rs.into_iter().find_map(|tr| match tr.map {
+                            fg_model::part::MapKind::Edge { edge, group } => Some((edge, group)),
+                            _ => None,
                         })
-                        .unwrap_or_else(|| {
-                            (
-                                Key::derive(Domain::Cell, &[&t.to_le_bytes(), &id.to_le_bytes()]),
-                                Key::derive(Domain::Group, &[&t.to_le_bytes(), &id.to_le_bytes()]),
-                            )
-                        });
-                    live.insert(edge_path(ek, gk));
-                }
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            Key::derive(Domain::Cell, &[&t.to_le_bytes(), &id.to_le_bytes()]),
+                            Key::derive(Domain::Group, &[&t.to_le_bytes(), &id.to_le_bytes()]),
+                        )
+                    });
+                live.insert(edge_path(ek, gk));
             }
         }
-        if let Ok(rows) = query(
+        let pack_rows = query(
             "SELECT id FROM packs WHERE table_id IS NULL \
              OR table_id IN (SELECT DISTINCT f.table_id FROM files f JOIN tables t ON t.id = f.table_id \
                              WHERE f.retired IS NULL AND t.dropped IS NULL AND f.value_type LIKE '%\"at\"%') \
@@ -181,30 +189,38 @@ impl StoreCatalog {
         )
         .fetch_all(&self.pool)
         .await
-        {
-            for r in rows {
-                live.insert(crate::store::blob_pack_path(r.get::<i64, _>(0) as u64));
+        .ctx("coord live packs")?;
+        for r in pack_rows {
+            live.insert(crate::store::blob_pack_path(r.get::<i64, _>(0) as u64));
+        }
+        let val_rows = query("SELECT blob FROM \"values\" WHERE blob IS NOT NULL")
+            .fetch_all(&self.pool)
+            .await
+            .ctx("coord live values")?;
+        for r in val_rows {
+            let raw: String = r.get(0);
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(pid) = v.get("pack").and_then(|x| x.as_u64()).filter(|&p| p > 0)
+            {
+                live.insert(crate::store::blob_pack_path(pid));
             }
         }
-        if let Ok(rows) =
-            query("SELECT blob FROM \"values\" WHERE blob IS NOT NULL").fetch_all(&self.pool).await
-        {
-            for r in rows {
-                let raw: String = r.get(0);
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
-                    && let Some(pid) = v.get("pack").and_then(|x| x.as_u64()).filter(|&p| p > 0)
-                {
-                    live.insert(crate::store::blob_pack_path(pid));
-                }
-            }
-        }
+        Ok(())
     }
 
     /// Pins or unpins a recorded run snapshot in `_commits/` + `runs`.
     pub async fn pin_run(&self, store: &Store, run_id: &str, pinned: bool, now: i64) -> Result<()> {
-        let Some((mut inl, mut sp, _)) = self.run_snapshot(run_id).await? else {
+        let Some(row) = query("SELECT project, snapshot_inline, snapshot_path FROM runs WHERE run_id=?1")
+            .bind(run_id)
+            .fetch_optional(&self.pool)
+            .await
+            .ctx("pin_run")?
+        else {
             return Err(fg_model::Error::NotFound(format!("run `{run_id}`")));
         };
+        let project: String = row.get(0);
+        let mut inl: Option<Vec<u8>> = row.get(1);
+        let mut sp: Option<String> = row.get(2);
         if let Some(raw) = inl.as_ref().filter(|b| b.len() > fg_model::edge::INLINE_SNAPSHOT_MAX) {
             let path = format!("_runs/{run_id}.cbor");
             store.put(&ObjPath::from(path.as_str()), Bytes::copy_from_slice(raw)).await?;
@@ -213,7 +229,7 @@ impl StoreCatalog {
         }
         let op = fg_model::edge::CommitOp::RecordRun {
             run_id: run_id.into(),
-            project: "default".into(),
+            project,
             snapshot_inline: inl,
             snapshot_path: sp,
             pinned,

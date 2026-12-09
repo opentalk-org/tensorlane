@@ -22,6 +22,7 @@ pub struct RunSpec {
     pub targets: BTreeSet<Target>,
     pub options: RunOptions,
 }
+pub use crate::lower_hash::VeTableDef;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lowered {
     pub project: Option<String>,
@@ -37,6 +38,7 @@ pub struct Lowered {
     pub table_options: BTreeMap<String, TableOptions>,
     pub op_cache_modes: BTreeMap<String, CacheMode>,
     pub edge_hashes: BTreeMap<String, Key>,
+    pub ve_tables: BTreeMap<String, VeTableDef>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlanStatus {
@@ -127,11 +129,15 @@ pub fn plan_diff(
             PlanStatus::StaleOp | PlanStatus::StaleRecipe => plan.stale += 1,
             PlanStatus::New => plan.new_nodes += 1,
         }
-        let edge_hash = lowered.edge_hashes.get(&label).copied();
+        let (edge_hash, op_name, op_key) = (
+            lowered.edge_hashes.get(&label).copied(),
+            op_opt.map(|o| o.name.clone()),
+            op_opt.map(|o| o.op_key),
+        );
         plan.entries.push(PlanEntry {
             node: label,
-            op_name: op_opt.map(|o| o.name.clone()),
-            op_key: op_opt.map(|o| o.op_key),
+            op_name,
+            op_key,
             recipe_key: rkey_opt,
             edge_hash,
             status,
@@ -147,12 +153,12 @@ fn select_plan_nodes(lowered: &Lowered, t: &str) -> BTreeSet<Name> {
     };
     for tgt in &targets {
         match tgt {
-            Target::Column { table: t, column: c } => {
-                _ = roots.insert(Name::Column { table: t.clone(), column: c.clone() })
+            Target::Column { table, column } => {
+                _ = roots.insert(Name::Column { table: table.clone(), column: column.clone() })
             }
             Target::Value(v) => _ = roots.insert(Name::Value(v.clone())),
-            Target::Writer { table: t, source: s } => {
-                _ = roots.insert(Name::Writer { table: t.clone(), source: s.clone() })
+            Target::Writer { table, source } => {
+                _ = roots.insert(Name::Writer { table: table.clone(), source: source.clone() })
             }
             Target::Table(tbl) => roots.extend(
                 lowered
@@ -363,17 +369,7 @@ pub(crate) fn clean_sql_upper(parts: &[SqlPart]) -> String {
     while i < b.len() {
         if b[i] == b'\'' {
             out.push(' ');
-            i += 1;
-            while i < b.len() {
-                if b[i..].starts_with(b"''") {
-                    i += 2;
-                } else if b[i] == b'\'' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
+            i = crate::lower_sql::skip_sql_string(b, i);
         } else if b[i..].starts_with(b"--") {
             i = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |k| i + k);
         } else if b[i..].starts_with(b"/*") {

@@ -96,6 +96,8 @@ def _project(value=None, field: str | None = None):
         field = field["value"]
     if field is None:
         return value
+    if isinstance(value, (list, tuple)) and field.isdigit():
+        return value[int(field)]
     if isinstance(value, dict):
         return value[field]
     return getattr(value, field)

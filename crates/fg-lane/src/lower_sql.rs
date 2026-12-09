@@ -4,7 +4,11 @@ use fg_logic::ir::{GraphSpec, Name};
 use fg_model::ids::Key;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::lower_hash::hash_node;
+use crate::lower_hash::{hash_node, root_ord};
+
+fn is_sys_col(c: &str) -> bool {
+    matches!(c.to_ascii_lowercase().as_str(), "_id" | "_pos" | "_rowaddr" | "_job" | "_parent")
+}
 
 fn resolve_table_hash(
     tbl: &str,
@@ -25,7 +29,7 @@ fn resolve_table_hash(
     }
 }
 
-fn skip_sql_string(bytes: &[u8], mut i: usize) -> usize {
+pub(crate) fn skip_sql_string(bytes: &[u8], mut i: usize) -> usize {
     i += 1;
     while i < bytes.len() {
         if bytes[i] == b'\'' {
@@ -133,15 +137,26 @@ pub(crate) fn canonicalize_view_sql(
                        visiting: &mut BTreeSet<Name>,
                        roots: &mut BTreeMap<(String, String), usize>|
      -> Option<String> {
+        if is_sys_col(col) {
+            return None;
+        }
         let candidates: Vec<&str> = match tbl {
             Some(t) => vec![t],
             None => ref_tables.iter().map(String::as_str).collect(),
         };
-        for t in candidates {
-            let n = Name::Column { table: t.into(), column: col.into() };
+        for t in &candidates {
+            let n = Name::Column { table: (*t).into(), column: col.into() };
             if graph.nodes.contains_key(&n) {
                 return Some(hash_node(&n, graph, memo, visiting, roots).to_string());
             }
+        }
+        for t in &candidates {
+            if let Some(&ord) = roots.get(&((*t).to_owned(), col.to_owned())) {
+                return Some(format!("root#{ord}"));
+            }
+        }
+        if let Some(t) = tbl {
+            return Some(format!("root#{}", root_ord(roots, t, col)));
         }
         None
     };
@@ -167,6 +182,36 @@ pub(crate) fn canonicalize_view_sql(
             let start = i + 1;
             let end = bytes[start..].iter().position(|&b| b == b'"').map_or(bytes.len(), |p| start + p);
             let name = &sql[start..end];
+            let next_i = (end + 1).min(bytes.len());
+            if !expect_tbl && !after_as && bytes.get(next_i) == Some(&b'.') {
+                let real_t = aliases
+                    .get(name)
+                    .map(String::as_str)
+                    .or_else(|| ref_tables.iter().find(|rt| rt.as_str() == name).map(String::as_str));
+                if let Some(rt) = real_t {
+                    let c_start = next_i + 1;
+                    let (col, adv) = if bytes.get(c_start) == Some(&b'"') {
+                        let cs = c_start + 1;
+                        let ce = bytes[cs..].iter().position(|&b| b == b'"').map_or(bytes.len(), |p| cs + p);
+                        (&sql[cs..ce], (ce + 1).min(bytes.len()))
+                    } else {
+                        let mut ce = c_start;
+                        while ce < bytes.len() && (bytes[ce].is_ascii_alphanumeric() || bytes[ce] == b'_') {
+                            ce += 1;
+                        }
+                        (&sql[c_start..ce], ce)
+                    };
+                    let th = resolve_table_hash(rt, graph, memo, visiting, roots);
+                    let ch = resolve_col(Some(rt), col, memo, visiting, roots)
+                        .unwrap_or_else(|| col.to_ascii_uppercase());
+                    out.push_str(&th);
+                    out.push('.');
+                    out.push_str(&ch);
+                    expect_alias = false;
+                    i = adv;
+                    continue;
+                }
+            }
             if expect_tbl {
                 out.push_str(&resolve_table_hash(name, graph, memo, visiting, roots));
                 (expect_tbl, expect_alias) = (false, true);
@@ -182,7 +227,7 @@ pub(crate) fn canonicalize_view_sql(
                 out.push('"');
                 expect_alias = false;
             }
-            i = (end + 1).min(bytes.len());
+            i = next_i;
             continue;
         }
         if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {

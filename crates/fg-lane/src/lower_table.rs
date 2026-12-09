@@ -22,7 +22,13 @@ impl Lowerer<'_> {
         if tb.sources.is_empty() {
             opts.create_only = true;
             self.st.out.table_options.insert(table.into(), opts.clone());
-            let fields = tb.fields.iter().map(|f| (f.name.clone(), fmt_type(&f.ty))).collect();
+            let fields: Vec<(String, String)> =
+                tb.fields.iter().map(|f| (f.name.clone(), fmt_type(&f.ty))).collect();
+            for (name, _) in &fields {
+                if !name.starts_with('_') {
+                    crate::lower_hash::root_ord(&mut self.st.roots, table, name);
+                }
+            }
             let inline_rows: Vec<_> =
                 tb.inline_rows.iter().map(|r| expr_to_json_with(r, &self.st.vars.scalars)).collect();
             if !inline_rows.is_empty() {
@@ -105,6 +111,7 @@ impl Lowerer<'_> {
                                 &format!("w{idx}"),
                                 &self.st.out.graph,
                                 over.as_deref(),
+                                &mut self.st.roots,
                             )
                         } else {
                             table.into()
@@ -186,6 +193,7 @@ impl Lowerer<'_> {
                         "col",
                         &self.st.out.graph,
                         Some(table),
+                        &mut self.st.roots,
                     );
                     let mut h = base.clone();
                     let mut n_try = 1usize;
@@ -214,6 +222,7 @@ impl Lowerer<'_> {
                     "tup",
                     &self.st.out.graph,
                     Some(table),
+                    &mut self.st.roots,
                 );
                 let mut parent = base.clone();
                 let mut n_try = 1usize;
@@ -224,6 +233,11 @@ impl Lowerer<'_> {
                     parent = format!("{base}_{n_try}");
                     n_try += 1;
                 }
+                let is_pos_tuple = matches!(&col.value, Expr::Call { callee, .. }
+                    if callee_name(callee)
+                        .and_then(|c| self.report.ops.get(c))
+                        .and_then(|o| o.symbol.return_type())
+                        .is_some_and(|r| r.starts_with("tuple[") || r.starts_with("Tuple[")));
                 let pn = Name::Column { table: table.into(), column: parent.clone() };
                 self.emit(pn, Node::Column { op, params, constants, store: Store::Unstored }, None);
                 for (fi, f) in names.into_iter().enumerate() {
@@ -235,7 +249,8 @@ impl Lowerer<'_> {
                     } else {
                         f.into()
                     };
-                    let node = proj_field_node(&proj, &parent, f, store);
+                    let field_key = if is_pos_tuple { fi.to_string() } else { f.into() };
+                    let node = proj_field_node(&proj, &parent, &field_key, store);
                     let tgt =
                         is_tgt.then(|| Target::Column { table: table.into(), column: col_name.clone() });
                     self.emit(Name::Column { table: table.into(), column: col_name }, node, tgt);
@@ -283,17 +298,15 @@ impl Lowerer<'_> {
     fn lower_inline_call(&mut self, cname: &str, args: &[Arg]) -> Param {
         let (params, constants) = self.bind_params(cname, args, None);
         let op = self.make_op(cname, args);
-        let mut h = blake3::Hasher::new();
-        h.update(b"inline-val\0");
-        h.update(&op.op_key.0);
-        h.update(&constants.0);
-        for (k, v) in &params {
-            h.update(k.as_bytes());
-            h.update(b"=");
-            h.update(format!("{v:?}").as_bytes());
-            h.update(b"\0");
-        }
-        let val_name = format!("_v_{}", &h.finalize().to_hex()[..16]);
+        let val_name = crate::lower_hash::structural_call_id(
+            &op,
+            &constants,
+            &params,
+            "val",
+            &self.st.out.graph,
+            None,
+            &mut self.st.roots,
+        );
         self.st.out.graph.nodes.entry(Name::Value(val_name.clone())).or_insert(Node::Value {
             op,
             params,

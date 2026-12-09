@@ -29,6 +29,7 @@ pub(crate) struct State {
     pub(crate) writers_by_src: HashMap<String, Vec<String>>,
     pub(crate) multi_tables: BTreeSet<String>,
     pub(crate) group: Option<String>,
+    pub(crate) roots: BTreeMap<(String, String), usize>,
     pub(crate) out: Lowered,
 }
 
@@ -73,7 +74,7 @@ pub fn lower_with_project(
         &mut ctx.st.out.table_names,
     );
     ctx.lower_items(&resolved.items);
-    let State { eph_bind, eph_col, writers_by_src, multi_tables, vars, mut out, .. } = ctx.st;
+    let State { eph_bind, eph_col, writers_by_src, multi_tables, vars, mut roots, mut out, .. } = ctx.st;
     let rctx = RunCtx {
         report,
         eph_bind: &eph_bind,
@@ -87,7 +88,14 @@ pub fn lower_with_project(
     for (k, seed) in vars.tables {
         out.seeds.insert(out.table_names.get(&k).cloned().unwrap_or(k), seed);
     }
-    crate::lower_hash::compute_structural_edge_hashes(&out.graph, &mut out.edge_hashes);
+    crate::lower_hash::compute_structural_edge_hashes(&out.graph, &mut roots, &mut out.edge_hashes);
+    crate::lower_hash::populate_ve_tables(
+        &out.graph,
+        &out.tables,
+        &roots,
+        &out.edge_hashes,
+        &mut out.ve_tables,
+    );
     out
 }
 pub(crate) struct Lowerer<'a> {
@@ -154,9 +162,7 @@ impl Lowerer<'_> {
             || self.report.tables.contains_key(&logical)
             || self.report.views.contains(&logical)
             || self.report.splits.contains(&logical);
-        let actual = if tier == Tier::Ephemeral
-            && !matches!(value, Expr::Loop { .. } | Expr::Actor { .. } | Expr::Sql { .. })
-        {
+        let actual = if tier == Tier::Ephemeral && !matches!(value, Expr::Loop { .. } | Expr::Actor { .. }) {
             let h = match value {
                 Expr::Call { callee, args, .. } => {
                     let cname = callee_name(callee).unwrap_or("op");
@@ -170,7 +176,13 @@ impl Lowerer<'_> {
                         "let",
                         &self.st.out.graph,
                         over.as_deref(),
+                        &mut self.st.roots,
                     )
+                }
+                Expr::Sql { params, parts, .. } => {
+                    let sql = render_sql(parts, |n| self.resolve_bind(n));
+                    let pjson = sql_params_json(params, &self.st.vars.scalars);
+                    crate::lower_hash::structural_sql_id(&sql, &pjson, &self.st.out.graph, &mut self.st.roots)
                 }
                 _ => short_hash(&format!("let:expr:{:?}", self.st.out.graph.nodes.len())),
             };

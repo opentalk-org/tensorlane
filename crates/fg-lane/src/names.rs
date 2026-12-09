@@ -115,7 +115,7 @@ fn is_ephemeral_binding(items: &[Item], name: &str) -> bool {
     for item in items {
         if let Item::Let { pat, tier, value, .. } = item {
             if pat.bound_names().contains(&name) {
-                return *tier == crate::ast::Tier::Ephemeral && !matches!(value, Expr::Sql { .. });
+                return *tier == crate::ast::Tier::Ephemeral;
             }
             if let Expr::Loop { body, .. } = value
                 && is_ephemeral_binding(body, name)
@@ -237,7 +237,7 @@ pub(crate) fn prepopulate_global_names(
                 || report.tables.contains_key(logical)
                 || report.views.contains(logical)
                 || report.splits.contains(logical);
-            if is_tbl && !(*tier == crate::ast::Tier::Ephemeral && !matches!(value, Expr::Sql { .. })) {
+            if is_tbl && *tier != crate::ast::Tier::Ephemeral {
                 let (ns, raw) = origins
                     .get(logical)
                     .map_or((default_ns, logical), |o| (o.namespace.as_str(), o.raw_name.as_str()));

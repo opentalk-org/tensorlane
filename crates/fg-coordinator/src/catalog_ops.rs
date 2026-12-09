@@ -386,12 +386,14 @@ impl Catalog {
         Ok(())
     }
 
-    pub(crate) async fn record_fn_keep(&self, new_fn: Key, old_fn: Key) {
-        let _ = query("INSERT OR REPLACE INTO fn_keep VALUES (?1, ?2)")
+    pub(crate) async fn record_fn_keep(&self, new_fn: Key, old_fn: Key) -> Result<()> {
+        query("INSERT OR REPLACE INTO fn_keep VALUES (?1, ?2)")
             .bind(new_fn.to_string())
             .bind(old_fn.to_string())
             .execute(self.ve().pool())
-            .await;
+            .await
+            .map_err(failed("record_fn_keep"))?;
         self.ve().mark_dirty();
+        Ok(())
     }
 }

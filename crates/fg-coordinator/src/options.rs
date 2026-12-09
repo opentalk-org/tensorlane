@@ -61,7 +61,7 @@ pub(crate) async fn keep(
         let keep = |kept_key| fg_model::fleet::Keep { op_key, kept_key, defined: crate::jobs::now() };
         let kept: Vec<_> = std::iter::once(old).chain(catalog.keeps(old).await?).map(keep).collect();
         catalog.put(&kept).await?;
-        catalog.record_fn_keep(op_key, old).await;
+        catalog.record_fn_keep(op_key, old).await?;
     }
     Ok(())
 }
