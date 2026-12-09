@@ -266,4 +266,101 @@ impl Catalog {
             .await
             .map_err(failed("versions_after"))
     }
+
+    /// Updates `supergroup_done` bitmasks and records lightweight `runs` snapshots inside the
+    /// round's single SQLite transaction (zero extra transactions).
+    pub(crate) async fn record_ve_round_meta_tx(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        advances: &[crate::catalog::Advance],
+    ) {
+        let mut km = fg_logic::value_edge::KeepMap::default();
+        if let Ok(rs) = query("SELECT new_fn, old_fn FROM fn_keep").fetch_all(&mut *tx).await {
+            for r in rs {
+                if let (Ok(n), Ok(o)) = (r.get::<String, _>(0).parse(), r.get::<String, _>(1).parse()) {
+                    km.insert(n, o);
+                }
+            }
+        }
+        let mask = fg_logic::value_edge::all_mask();
+        for a in advances {
+            if a.coverage.is_empty() && a.job.is_none() {
+                continue;
+            }
+            let src = format!("t{}", a.table.0);
+            let Ok(rows) =
+                query("SELECT seq, group_hash, del_seq FROM sources WHERE source_id=?1 ORDER BY seq ASC")
+                    .bind(&src)
+                    .fetch_all(&mut *tx)
+                    .await
+            else {
+                continue;
+            };
+            let sgs: Vec<(u64, Key, u64)> = rows
+                .into_iter()
+                .filter_map(|r| {
+                    Some((
+                        r.get::<i64, _>(0) as u64,
+                        r.get::<String, _>(1).parse().ok()?,
+                        r.get::<i64, _>(2) as u64,
+                    ))
+                })
+                .collect();
+            if !a.coverage.is_empty() && !sgs.is_empty() {
+                let gk: Vec<Key> = sgs.iter().map(|g| g.1).collect();
+                for c in &a.coverage {
+                    let Some(pos) = sgs.iter().position(|g| g.0 == c.fragment.0) else { continue };
+                    let (slot, bit) =
+                        (pos / fg_model::edge::SUPERGROUP_SIZE, pos % fg_model::edge::SUPERGROUP_SIZE);
+                    let ch = &gk[slot * fg_model::edge::SUPERGROUP_SIZE
+                        ..((slot + 1) * fg_model::edge::SUPERGROUP_SIZE).min(gk.len())];
+                    let sg = if ch.len() == fg_model::edge::SUPERGROUP_SIZE {
+                        fg_logic::value_edge::supergroup_hash(ch)
+                    } else {
+                        Key::derive(fg_model::ids::Domain::Supergroup, &[b"tail", &ch[0].0])
+                    };
+                    let canon = km.canon_fn(c.op_key);
+                    let cur: Option<Vec<u8>> = query(
+                        "SELECT done_bits FROM supergroup_done WHERE supergroup=?1 AND canon_fn=?2 AND mask=?3 AND del_seq=0",
+                    )
+                    .bind(sg.to_string())
+                    .bind(canon.to_string())
+                    .bind(mask.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.get(0));
+                    let mut bits =
+                        cur.and_then(|b| b.try_into().ok().map(fg_model::edge::DoneBits)).unwrap_or_default();
+                    bits.set(bit);
+                    let _ = query("INSERT OR REPLACE INTO supergroup_done VALUES (?1,?2,?3,0,?4)")
+                        .bind(sg.to_string())
+                        .bind(canon.to_string())
+                        .bind(mask.to_string())
+                        .bind(bits.0.as_slice())
+                        .execute(&mut *tx)
+                        .await;
+                }
+            }
+            if let Some(jid) = a.job {
+                let snap: Vec<(u64, String, u64)> = sgs.iter().map(|g| (g.0, g.1.to_string(), g.2)).collect();
+                if let Ok(raw) = serde_json::to_vec(&snap) {
+                    let _ = query("INSERT OR IGNORE INTO runs VALUES (?1, 'default', ?2, NULL, 0)")
+                        .bind(jid.to_string())
+                        .bind(raw)
+                        .execute(&mut *tx)
+                        .await;
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn record_fn_keep(&self, new_fn: Key, old_fn: Key) {
+        let _ = query("INSERT OR REPLACE INTO fn_keep VALUES (?1, ?2)")
+            .bind(new_fn.to_string())
+            .bind(old_fn.to_string())
+            .execute(self.ve().pool())
+            .await;
+    }
 }

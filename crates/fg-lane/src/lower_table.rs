@@ -6,7 +6,7 @@ use crate::deploy::{bind_args_with_sig, build_op_spec, proj_field_node};
 use crate::lower::Lowerer;
 use crate::plan::{
     TableInit, callee_name, expr_path, find_arg, find_stream_by, fmt_type, is_call_opt, render_sql,
-    short_hash, sql_params_json, typed_split_view,
+    sql_params_json, typed_split_view,
 };
 use crate::tvar::{TableSeed, eval_str_with, expr_to_json_with};
 use fg_logic::ir::{Name, Node, OpSpec, Param, Store, Target};
@@ -95,10 +95,20 @@ impl Lowerer<'_> {
                             || "id".into(),
                             |k| eval_str_with(k, &self.st.vars.scalars).unwrap_or_default(),
                         );
-                        let rname =
-                            if multi { short_hash(&format!("{table}:w{idx}:{cname}")) } else { table.into() };
                         let (op, by) =
                             (self.make_op(cname, args), find_stream_by(args, &self.st.vars.scalars));
+                        let rname = if multi {
+                            crate::lower_hash::structural_call_id(
+                                &op,
+                                &constants,
+                                &params,
+                                &format!("w{idx}"),
+                                &self.st.out.graph,
+                                over.as_deref(),
+                            )
+                        } else {
+                            table.into()
+                        };
                         self.emit(
                             Name::Rows(rname.clone()),
                             Node::Rows { op, params, constants, over, id_field, by },
@@ -169,7 +179,14 @@ impl Lowerer<'_> {
             Pattern::Ident(name, _) | Pattern::Typed { name, .. } => {
                 let (store, is_tgt) = self.col_store_and_target(logical, name, col.tier);
                 let col_name = if col.tier == Tier::Ephemeral {
-                    let h = short_hash(&format!("{table}.{name}"));
+                    let h = crate::lower_hash::structural_call_id(
+                        &op,
+                        &constants,
+                        &params,
+                        "col",
+                        &self.st.out.graph,
+                        Some(table),
+                    );
                     self.st.eph_col.insert((logical.into(), name.clone()), h.clone());
                     h
                 } else {
@@ -181,7 +198,14 @@ impl Lowerer<'_> {
             }
             Pattern::Tuple(_, _) => {
                 let names = col.pat.bound_names();
-                let parent = short_hash(&format!("{table}.({})", names.join(",")));
+                let parent = crate::lower_hash::structural_call_id(
+                    &op,
+                    &constants,
+                    &params,
+                    "tup",
+                    &self.st.out.graph,
+                    Some(table),
+                );
                 let pn = Name::Column { table: table.into(), column: parent.clone() };
                 self.emit(pn, Node::Column { op, params, constants, store: Store::Unstored }, None);
                 for f in names {

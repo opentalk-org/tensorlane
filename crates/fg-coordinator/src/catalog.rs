@@ -282,7 +282,6 @@ impl Catalog {
     pub(crate) async fn commit(&self, rec: &RoundRecord) -> Result<()> {
         self.commit_with_ve(rec, None).await
     }
-
     pub(crate) async fn commit_with_ve(
         &self,
         rec: &RoundRecord,
@@ -339,6 +338,7 @@ impl Catalog {
             }
             heads.insert(a.table, a.to);
         }
+        self.record_ve_round_meta_tx(&mut tx, &rec.advances).await;
         for &(t, fid) in &rec.retired {
             retire_file(&mut tx, fid, heads.get(&t).copied().unwrap_or(0)).await?;
         }

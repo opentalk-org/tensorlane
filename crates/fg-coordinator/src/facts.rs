@@ -265,10 +265,11 @@ pub async fn lease_state(
         keep_keys.into_iter().map(|k| async move { Ok::<_, Error>((k, catalog.keeps(k).await?)) }),
     )
     .await?;
-    for (key, kept) in kepts {
-        if op_keys.contains(&key) {
-            keys.extend(&kept);
-        }
+    let km = catalog.ve().keep_map().await.unwrap_or_default();
+    for (key, mut kept) in kepts {
+        let canon = km.canon_fn(key);
+        let _ = (canon != key && !kept.contains(&canon)).then(|| kept.push(canon));
+        let _ = op_keys.contains(&key).then(|| keys.extend(&kept));
         state.keeps.extend(Some((key, kept)).filter(|k| !k.1.is_empty()));
     }
     let caches = try_join_all(keys.into_iter().map(|k| async move {

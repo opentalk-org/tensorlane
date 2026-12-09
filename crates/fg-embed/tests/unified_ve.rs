@@ -190,7 +190,8 @@ fn tlane_lower_hashes_are_independent_of_variable_names() {
              x: int\n\
              tmp = dbl(docs.x)\n\
              y $= dbl(docs.tmp)\n\
-         }\n",
+         }\n\
+         let summary $= sql`SELECT _id, y FROM $docs`\n",
     )
     .unwrap();
 
@@ -203,7 +204,8 @@ fn tlane_lower_hashes_are_independent_of_variable_names() {
              val: int\n\
              scratch = dbl(items.val)\n\
              out $= dbl(items.scratch)\n\
-         }\n",
+         }\n\
+         let report $= sql`SELECT _id, out FROM $items`\n",
     )
     .unwrap();
 
@@ -214,8 +216,32 @@ fn tlane_lower_hashes_are_independent_of_variable_names() {
     let l1 = fg_lane::lower(&r1, &c1);
     let l2 = fg_lane::lower(&r2, &c2);
 
-    let mut h1: Vec<Key> = l1.edge_hashes.values().copied().collect();
-    let mut h2: Vec<Key> = l2.edge_hashes.values().copied().collect();
+    // Ephemeral column node IDs must be identical despite renaming `docs.tmp` -> `items.scratch`!
+    let eph1: Vec<_> = l1
+        .graph
+        .nodes
+        .keys()
+        .filter_map(|n| match n {
+            fg_logic::ir::Name::Column { column, .. } if column.starts_with("_e_") => Some(column.clone()),
+            _ => None,
+        })
+        .collect();
+    let eph2: Vec<_> = l2
+        .graph
+        .nodes
+        .keys()
+        .filter_map(|n| match n {
+            fg_logic::ir::Name::Column { column, .. } if column.starts_with("_e_") => Some(column.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!eph1.is_empty(), "expected ephemeral column IDs");
+    assert_eq!(eph1, eph2, "ephemeral column IDs must NOT depend on .tlane variable names");
+
+    let mut h1: Vec<Key> =
+        l1.edge_hashes.iter().filter(|(k, _)| !k.ends_with("summary")).map(|(_, v)| *v).collect();
+    let mut h2: Vec<Key> =
+        l2.edge_hashes.iter().filter(|(k, _)| !k.ends_with("report")).map(|(_, v)| *v).collect();
     h1.sort();
     h2.sort();
     assert!(!h1.is_empty(), "expected non-empty edge hashes");
@@ -317,4 +343,91 @@ async fn renaming_column_or_table_reuses_cache_with_zero_recompute() {
         .filter_map(|l| l.parse::<usize>().ok())
         .sum();
     assert_eq!(calls_after_3, 10, "renaming column/table/input must reuse cache with 0 worker calls");
+}
+
+/// Verifies `supergroup_done`, `runs` snapshots (`pin_run`), and `--keep` (`fn_keep` union-find)
+/// are all populated natively by real `Embed` jobs with 0 worker recompute on kept refactors.
+#[tokio::test]
+async fn supergroup_done_run_snapshots_and_fn_keep_populated_by_real_jobs() {
+    worker().await;
+    let s = TempStore::default();
+    let db = s.dir.path().join("catalog.sqlite");
+    let call_log = s.dir.path().join("calls_keep.log");
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    let quiet = format!(
+        "FG_TEST_CALL_LOG={} exec {exe} --exact supergroup_done_run_snapshots_and_fn_keep_populated_by_real_jobs --nocapture >/dev/null 2>&1",
+        call_log.display()
+    );
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let mut cfg =
+        Config::new(store.clone(), Catalog::open_or_restore(&store, db.to_str().unwrap()).await.unwrap());
+    cfg.launchers = vec![fg_node::Launcher {
+        lang: "rust-test".into(),
+        argv: vec!["/bin/sh".into(), "-c".into(), quiet],
+    }];
+    cfg.commit_interval = Duration::from_millis(50);
+    let p = Embed::open(cfg).await.unwrap();
+
+    p.rpc(Rpc::Define { table: "t".into(), options: Default::default() }, rows(0..10)).await.unwrap();
+    let k1 = Key([11; 16]);
+    let f1 = OpSpec::new("f", k1, "rust-test", "f");
+    let mut g1 = GraphSpec::default();
+    g1.column("t", "y", &f1, &["x"]);
+    let fg_model::rpc::Reply::Job(job1) = p
+        .rpc(
+            Rpc::Run(Box::new(Submit {
+                ir: g1.encode(),
+                options: RunOptions::default(),
+                ..Default::default()
+            })),
+            vec![],
+        )
+        .await
+        .unwrap()
+        .0
+    else {
+        panic!("expected Job reply");
+    };
+    eventually(Duration::from_secs(10), async || {
+        p.sql("SELECT SUM(y) FROM t")
+            .await
+            .ok()
+            .and_then(|bs| Some(bs.first()?.column(0).as_primitive::<Int64Type>().value(0)))
+            == Some(90)
+    })
+    .await;
+
+    // 1. `supergroup_done` bit 0 must be set and `runs` snapshot must exist + be pinnable!
+    let cat = Catalog::open(db.to_str().unwrap()).await.unwrap();
+    let tid = cat.table_id("t").await.unwrap().unwrap();
+    let sgs = cat.ve().source_groups(&format!("t{}", tid.0)).await.unwrap();
+    assert!(!sgs.is_empty(), "expected VE source_groups for t");
+    let sg_key = Key::derive(fg_model::ids::Domain::Supergroup, &[b"tail", &sgs[0].group.0]);
+    let bits = cat.ve().supergroup_done(sg_key, k1, fg_logic::value_edge::all_mask(), 0).await.unwrap();
+    assert!(bits.get(0), "supergroup_done bit 0 must be set after real job commits");
+
+    let snap = cat.ve().run_snapshot(&job1.to_string()).await.unwrap();
+    assert!(snap.is_some(), "real job must record a RunSnapshot in `runs`");
+    cat.ve().pin_run(&store, &job1.to_string(), true, 1000).await.unwrap();
+    assert!(cat.ve().run_snapshot(&job1.to_string()).await.unwrap().unwrap().2, "pin_run must pin the job");
+
+    // 2. Refactor op `f` from k1 -> k2 with `keep = ["f"]`: `fn_keep` must resolve canon_fn(k2) == k1 and compute 0 rows!
+    let k2 = Key([22; 16]);
+    let f2 = OpSpec::new("f", k2, "rust-test", "f");
+    let mut g2 = GraphSpec::default();
+    g2.column("t", "y", &f2, &["x"]);
+    let opts = RunOptions { keep: vec!["f".into()], ..Default::default() };
+    p.rpc(Rpc::Run(Box::new(Submit { ir: g2.encode(), options: opts, ..Default::default() })), vec![])
+        .await
+        .unwrap();
+    eventually(Duration::from_secs(10), async || {
+        cat.ve().keep_map().await.ok().is_some_and(|km| km.canon_fn(k2) == k1)
+    })
+    .await;
+    let calls: usize = std::fs::read_to_string(&call_log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.parse::<usize>().ok())
+        .sum();
+    assert_eq!(calls, 10, "--keep refactor must NOT recompute any rows");
 }

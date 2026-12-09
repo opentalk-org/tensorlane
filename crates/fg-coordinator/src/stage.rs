@@ -5,12 +5,13 @@ use crate::catalog::{Advance, Catalog, RoundRecord};
 use crate::tables::{FileKind, FileRef, group_key};
 use arrow_array::RecordBatch;
 use arrow_schema::DataType;
-use fg_model::edge::{CommitOp, CommitRecord};
-use fg_model::ids::{FileId, JobId, Key, RowAddr, TableId};
-use fg_model::record::{Coverage, File, Head, TableKind, VersionKind};
-use fg_model::{Error, Result};
-use fg_store::commit::put_commit;
-use fg_store::objstore::Store;
+use fg_model::{
+    Error, Result,
+    edge::{CommitOp, CommitRecord},
+    ids::*,
+    record::*,
+};
+use fg_store::{commit::put_commit, objstore::Store};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
@@ -206,8 +207,6 @@ pub(crate) async fn stage(
         };
         if has_cells {
             all_files.extend(files.iter().cloned());
-        }
-        if has_cells {
             let recipes = catalog.recipes(c.table).await?;
             for f in &c.files {
                 if let FileKind::Cells { fragment, column, op_key, failed: 0, whole: true, recipe } = &f.kind

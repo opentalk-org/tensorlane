@@ -15,6 +15,7 @@ pub mod graph;
 mod graph_edges;
 pub mod lexer;
 pub mod lower;
+mod lower_hash;
 mod lower_table;
 pub mod lsp;
 mod lsp_features;

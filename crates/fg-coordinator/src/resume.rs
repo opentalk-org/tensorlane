@@ -7,16 +7,7 @@ use fg_logic::{
     decide::{self, Decision},
     ir::{LeaseIr, Name, Node},
 };
-use fg_model::{
-    Error, Result,
-    fleet::{Chain, LinkRow, Op},
-    formats::Loc,
-    ids::{JobId, Key, Pos, RowAddr, TableId},
-    lease::{ChainStart, Lease},
-    part::{ChainRecord, Expanded, LinkRecord},
-    record::{ChainKind, ChainStatus, Coverage, JobState, Query, Time},
-    wire::Work,
-};
+use fg_model::{Error, Result, fleet::*, formats::Loc, ids::*, lease::*, part::*, record::*, wire::Work};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Stale = (TableId, ChainRecord, Vec<Loc>);
@@ -261,10 +252,13 @@ pub(crate) async fn expanded(catalog: &Catalog, done: &[(JobId, &Expanded)]) -> 
 }
 
 async fn view_last(cat: &Catalog, t: TableId, (sql, params): (&str, &str)) -> Result<Option<(JobId, Time)>> {
-    let def = serde_json::to_string(&classify::StoredView { sql: sql.into(), params: params.into() });
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
     let Some(job) = cat.versions(t).await?.pop().and_then(|v| v.job) else { return Ok(None) };
-    let started = cat.job(job).await?.and_then(|j| j.started);
-    let same = cat.table_row(t).await.ok().and_then(|r| r.definition) == def.ok();
+    let (started, def) =
+        (cat.job(job).await?.and_then(|j| j.started), cat.table_row(t).await.ok().and_then(|r| r.definition));
+    let same = def
+        .and_then(|d| serde_json::from_str::<classify::StoredView>(&d).ok())
+        .is_some_and(|v| norm(&v.sql) == norm(sql) && v.params == params);
     Ok(started.filter(|_| same).map(|s| (job, s)))
 }
 
