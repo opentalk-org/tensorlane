@@ -519,10 +519,32 @@ def _thread_loop():
     return lp
 
 
+_idle_threads: list = []
+
+
 def _run_threaded(fn) -> None:
+    if _idle_threads:
+        _idle_threads.pop().put(fn)
+        return
+    import queue
     import threading
 
-    threading.Thread(target=fn, daemon=True).start()
+    q: queue.SimpleQueue = queue.SimpleQueue()
+
+    def worker() -> None:
+        cur = fn
+        while True:
+            with contextlib.suppress(BaseException):
+                cur()
+            _idle_threads.append(q)
+            try:
+                cur = q.get(timeout=30.0)
+            except queue.Empty:
+                with contextlib.suppress(ValueError):
+                    _idle_threads.remove(q)
+                return
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 async def serve(accept) -> None:
