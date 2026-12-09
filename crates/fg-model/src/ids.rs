@@ -137,9 +137,23 @@ impl FromStr for FileName {
 
 pub const WIDTH: usize = 16;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
 pub struct Key(pub [u8; WIDTH]);
+
+impl PartialOrd for Key {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Key {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        u128::from_be_bytes(self.0).cmp(&u128::from_be_bytes(other.0))
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Domain {
@@ -190,21 +204,28 @@ impl Domain {
 
 impl Key {
     /// The hash of the domain's tag and then each part, each as a u32 LE length and its bytes.
+    #[inline]
     pub fn derive(domain: Domain, parts: &[&[u8]]) -> Key {
-        // One `blake3::hash` of a packed buffer: a `Hasher` per key is ~2 KB to set up and move.
-        let all = [domain.tag()].into_iter().chain(parts.iter().copied());
-        let (mut stack, mut heap) = ([0u8; 256], vec![]);
-        let len: usize = all.clone().map(|p| 4 + p.len()).sum();
-        let buf = if len <= stack.len() {
-            &mut stack[..len]
+        let tag = domain.tag();
+        let mut len = 4 + tag.len();
+        for p in parts {
+            len += 4 + p.len();
+        }
+        let mut stack = std::mem::MaybeUninit::<[u8; 256]>::uninit();
+        let mut heap = Vec::new();
+        let buf: &mut [u8] = if len <= 256 {
+            // SAFETY: every byte in `0..len` is initialized below before `blake3::hash` reads it.
+            unsafe { std::slice::from_raw_parts_mut(stack.as_mut_ptr().cast::<u8>(), len) }
         } else {
             heap.resize(len, 0);
             &mut heap[..]
         };
-        let mut n = 0;
-        for part in all {
-            buf[n..n + 4]
-                .copy_from_slice(&u32::try_from(part.len()).expect("part under 4 GiB").to_le_bytes());
+        let mut n = 4 + tag.len();
+        buf[..4].copy_from_slice(&(tag.len() as u32).to_le_bytes());
+        buf[4..n].copy_from_slice(tag);
+        for part in parts {
+            let l = u32::try_from(part.len()).expect("part under 4 GiB");
+            buf[n..n + 4].copy_from_slice(&l.to_le_bytes());
             buf[n + 4..n + 4 + part.len()].copy_from_slice(part);
             n += 4 + part.len();
         }

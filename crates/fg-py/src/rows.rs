@@ -222,3 +222,145 @@ fn watch(
         }
     }
 }
+
+enum Col {
+    I64(arrow_array::builder::Int64Builder),
+    F64(arrow_array::builder::Float64Builder),
+    Str(arrow_array::builder::StringBuilder),
+    Bool(arrow_array::builder::BooleanBuilder),
+    Bin(arrow_array::builder::BinaryBuilder),
+}
+
+impl Col {
+    fn from_val(v: &Bound<'_, PyAny>, cap: usize) -> Option<Self> {
+        use arrow_array::builder::*;
+        use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt};
+        if v.is_exact_instance_of::<PyBool>() {
+            Some(Col::Bool(BooleanBuilder::with_capacity(cap)))
+        } else if v.is_exact_instance_of::<PyInt>() {
+            Some(Col::I64(Int64Builder::with_capacity(cap)))
+        } else if v.is_exact_instance_of::<PyFloat>() {
+            Some(Col::F64(Float64Builder::with_capacity(cap)))
+        } else if v.is_exact_instance_of::<PyString>() {
+            Some(Col::Str(StringBuilder::with_capacity(cap, cap * 12)))
+        } else if v.is_exact_instance_of::<PyBytes>() {
+            Some(Col::Bin(BinaryBuilder::with_capacity(cap, cap * 32)))
+        } else {
+            None
+        }
+    }
+    fn push(&mut self, v: &Bound<'_, PyAny>) -> bool {
+        use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt};
+        if v.is_none() {
+            match self {
+                Col::I64(b) => b.append_null(),
+                Col::F64(b) => b.append_null(),
+                Col::Str(b) => b.append_null(),
+                Col::Bool(b) => b.append_null(),
+                Col::Bin(b) => b.append_null(),
+            }
+            return true;
+        }
+        match self {
+            Col::I64(b) if v.is_exact_instance_of::<PyInt>() => {
+                v.extract::<i64>().map(|x| b.append_value(x)).is_ok()
+            }
+            Col::F64(b) if v.is_exact_instance_of::<PyFloat>() => {
+                v.extract::<f64>().map(|x| b.append_value(x)).is_ok()
+            }
+            Col::Str(b) if v.is_exact_instance_of::<PyString>() => {
+                v.cast::<PyString>().ok().and_then(|s| s.to_str().ok()).map(|s| b.append_value(s)).is_some()
+            }
+            Col::Bool(b) if v.is_exact_instance_of::<PyBool>() => {
+                v.extract::<bool>().map(|x| b.append_value(x)).is_ok()
+            }
+            Col::Bin(b) if v.is_exact_instance_of::<PyBytes>() => {
+                v.cast::<PyBytes>().ok().map(|x| b.append_value(x.as_bytes())).is_some()
+            }
+            _ => false,
+        }
+    }
+    fn finish(self) -> (arrow_schema::DataType, arrow_array::ArrayRef) {
+        use arrow_schema::DataType;
+        use std::sync::Arc;
+        match self {
+            Col::I64(mut b) => (DataType::Int64, Arc::new(b.finish())),
+            Col::F64(mut b) => (DataType::Float64, Arc::new(b.finish())),
+            Col::Str(mut b) => (DataType::Utf8, Arc::new(b.finish())),
+            Col::Bool(mut b) => (DataType::Boolean, Arc::new(b.finish())),
+            Col::Bin(mut b) => (DataType::Binary, Arc::new(b.finish())),
+        }
+    }
+}
+
+/// Fast path for homogeneous `list[dict]` with scalar values (`int|float|str|bool|bytes|None`).
+/// Returns `None` on any complex/heterogeneous value so Python falls back to `codec.encode`.
+#[pyfunction]
+#[pyo3(signature = (rows, tag=None))]
+pub(crate) fn encode_dicts(
+    rows: &Bound<'_, PyList>,
+    tag: Option<&str>,
+) -> PyResult<Option<arrow_pyarrow::PyArrowType<arrow_array::RecordBatch>>> {
+    let n = rows.len();
+    if n == 0 {
+        return Ok(None);
+    }
+    let Ok(first) = rows.get_item(0)?.cast_into::<PyDict>() else { return Ok(None) };
+    let ncols = first.len();
+    if ncols == 0 {
+        return Ok(None);
+    }
+    let mut keys: Vec<(String, Bound<'_, PyString>)> = Vec::with_capacity(ncols);
+    let mut cols: Vec<Option<Col>> = Vec::with_capacity(ncols);
+    for (k, v) in first.iter() {
+        let Ok(ks) = k.cast_into::<PyString>() else { return Ok(None) };
+        let Ok(name) = ks.to_str() else { return Ok(None) };
+        let col = if v.is_none() {
+            None
+        } else {
+            Some(match Col::from_val(&v, n) {
+                Some(c) => c,
+                None => return Ok(None),
+            })
+        };
+        keys.push((name.to_owned(), ks));
+        cols.push(col);
+    }
+    for (i, item) in rows.iter().enumerate() {
+        let Ok(d) = item.cast_into::<PyDict>() else { return Ok(None) };
+        if d.len() != ncols {
+            return Ok(None);
+        }
+        for (c, (_, ks)) in keys.iter().enumerate() {
+            let Some(v) = d.get_item(ks)? else { return Ok(None) };
+            if cols[c].is_none() && !v.is_none() {
+                let Some(mut col) = Col::from_val(&v, n) else { return Ok(None) };
+                for _ in 0..i {
+                    col.push(&v.py().None().into_bound(v.py()));
+                }
+                cols[c] = Some(col);
+            }
+            if let Some(col) = &mut cols[c]
+                && !col.push(&v)
+            {
+                return Ok(None);
+            }
+        }
+    }
+    if cols.iter().any(Option::is_none) {
+        return Ok(None);
+    }
+    let (mut fields, mut arrays) = (Vec::with_capacity(ncols), Vec::with_capacity(ncols));
+    for ((name, _), col) in keys.into_iter().zip(cols) {
+        let (dt, arr) = col.unwrap().finish();
+        fields.push(arrow_schema::Field::new(name, dt, true));
+        arrays.push(arr);
+    }
+    let meta = tag
+        .map(|t| std::collections::HashMap::from([("fg.type".to_owned(), t.to_owned())]))
+        .unwrap_or_default();
+    let schema = std::sync::Arc::new(arrow_schema::Schema::new_with_metadata(fields, meta));
+    let batch = arrow_array::RecordBatch::try_new(schema, arrays)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    Ok(Some(arrow_pyarrow::PyArrowType(batch)))
+}

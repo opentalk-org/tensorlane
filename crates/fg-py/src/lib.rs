@@ -253,6 +253,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<WorkerLink>()?;
     m.add_class::<CallStream>()?;
     m.add_function(wrap_pyfunction!(rows::call_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(rows::encode_dicts, m)?)?;
     m.add_function(wrap_pyfunction!(copied_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(requests, m)?)?;
     m.add_function(wrap_pyfunction!(value_keys, m)?)?;

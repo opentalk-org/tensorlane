@@ -177,6 +177,11 @@ def _flat(lists) -> list:
 
 
 def encode_rows(rows: list, blobs: dict | None = None) -> pa.RecordBatch:
+    if blobs is None and rows and type(rows[0]) is dict:
+        from fieldgraph import _native
+
+        if (fast := _native.encode_dicts(rows)) is not None:
+            return fast
     return encode(columns(rows), blobs)
 
 

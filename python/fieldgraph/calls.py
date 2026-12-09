@@ -374,6 +374,18 @@ class Yields:
         with self.lock:
             if not self.items:
                 return
+            meta = {
+                "Yield": {"row": self.rows[0] if self.rows else self.first_row, "read": self.inbox.read()}
+            }
+            if self.kind is dict and (not self.rows or self.rows[0] == self.rows[-1]):
+                from fieldgraph import _native
+
+                if (fast := _native.encode_dicts(self.items, "builtins:dict")) is not None:
+                    self.inbox.send(meta, fast)
+                    self.items.clear()
+                    self.rows.clear()
+                    self.bytes = 0
+                    return
             records = self.kind is dict or hasattr(self.items[0], "__dataclass_fields__")
             c = _codec()
             columns = c.columns(self.items) if records else {"value": self.items}
@@ -382,9 +394,6 @@ class Yields:
             tag = {b"fg.type": c.type_tag(self.kind).encode()}
             hints = typing.get_type_hints(self.kind) if dataclasses.is_dataclass(self.kind) else {}
             declared = {n: c.declared(h, n) for n, h in hints.items()}
-            meta = {
-                "Yield": {"row": self.rows[0] if self.rows else self.first_row, "read": self.inbox.read()}
-            }
             self.inbox.reply(meta, columns, tag, declared)
             self.items.clear()
             self.rows.clear()

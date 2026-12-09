@@ -58,6 +58,13 @@ def _flush(inbox: Inbox, idx: int, items: list) -> None:
     if not items:
         return
     kind = type(items[0])
+    if kind is dict:
+        from fieldgraph import _native
+
+        if (fast := _native.encode_dicts(items, "builtins:dict")) is not None:
+            inbox.send({"Yield": {"row": idx, "read": [idx]}}, fast)
+            items.clear()
+            return
     records = kind is dict or hasattr(items[0], "__dataclass_fields__")
     columns = codec.columns(items) if records else {"value": items}
     tag = {b"fg.type": codec.type_tag(kind).encode()}
