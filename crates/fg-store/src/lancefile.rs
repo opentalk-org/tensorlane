@@ -60,6 +60,17 @@ pub(crate) async fn read(reader: &FileReader, params: ReadBatchParams) -> Result
 }
 
 pub(crate) async fn read_indices(reader: &FileReader, indices: &[u32], cols: &[&str]) -> Result<RecordBatch> {
+    if !indices.windows(2).all(|w| w[0] < w[1]) {
+        let mut uniq = indices.to_vec();
+        uniq.sort_unstable();
+        uniq.dedup();
+        let batch = Box::pin(read_indices(reader, &uniq, cols)).await?;
+        let map: Vec<u32> = indices.iter().map(|i| uniq.binary_search(i).unwrap() as u32).collect();
+        return Ok(lance::deps::datafusion::arrow::compute::take_record_batch(
+            &batch,
+            &arrow_array::UInt32Array::from(map),
+        )?);
+    }
     let params = ReadBatchParams::Indices(arrow_array::UInt32Array::from(indices.to_vec()));
     if cols.is_empty() {
         return read(reader, params).await;

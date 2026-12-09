@@ -1,5 +1,4 @@
 //! Value-Edge commit-log replay cache, `DelBitmap` merging/filtering, `take`, `version_diff`, and streaming `scan_after`.
-
 use crate::scan::{attach_addr, fragment_file};
 use crate::storage::{FileRef, group_key, one_batch, write_indexed};
 use arrow_array::{Array, BooleanArray, ListArray, RecordBatch, UInt64Array, cast::AsArray};
@@ -17,23 +16,19 @@ use object_store::path::Path;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, Mutex, OnceLock};
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct VersionDiff {
     pub(crate) added: Vec<FileId>,
     pub(crate) deleted: Vec<(RowAddr, Pos)>,
     pub(crate) moved: Vec<(FileId, String)>,
 }
-
 type GroupMap = BTreeMap<u64, (Key, DelBitmap)>;
-
 #[derive(Default)]
 struct CommitCache {
     last_seq: u64,
     ops: BTreeMap<u64, Vec<CommitOp>>,
     tables: HashMap<String, GroupMap>,
 }
-
 static COMMIT_CACHE: OnceLock<Mutex<HashMap<String, CommitCache>>> = OnceLock::new();
 
 fn merge_del(d: &mut DelBitmap, added: &[u32], spilled: Option<Key>) {
@@ -364,15 +359,20 @@ pub(crate) async fn compact_fragments(
     mut ids: Range<u64>,
     index: &[String],
 ) -> Result<Vec<FileRef>> {
-    let mut bs = Vec::new();
+    let (mut bs, mut offs, mut total) = (Vec::new(), std::collections::BTreeMap::new(), 0u32);
     for f in files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()) {
-        bs.push(fragment_file(store, table, f.id).await?);
+        let b = fragment_file(store, table, f.id).await?;
+        offs.insert(f.id, total);
+        total += b.num_rows() as u32;
+        bs.push(b);
     }
     if bs.is_empty() {
         return Ok(vec![]);
     }
     let id = FileId(ids.next().ok_or_else(|| Error::Invalid("compaction needs an output file id".into()))?);
-    Ok(vec![write_indexed(store, table, id, &concat_batches(&bs[0].schema(), &bs)?, index).await?])
+    let mut out = vec![write_indexed(store, table, id, &concat_batches(&bs[0].schema(), &bs)?, index).await?];
+    out.extend(crate::lazy_bucket::compact_cells(store, table, files, &offs, id, &mut ids).await?);
+    Ok(out)
 }
 
 #[cfg(test)]

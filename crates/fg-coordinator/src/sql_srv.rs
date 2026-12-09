@@ -27,25 +27,20 @@ pub(crate) struct Pending {
     pub(crate) columns: Vec<(TableId, String, Key)>,
     pub(crate) views: Vec<(String, String, String)>,
 }
-
 pub use crate::tables::Fleet;
 pub(crate) use crate::tables::{LeaseSet, NodeLease};
-
 pub(crate) async fn org(_catalog: &Catalog) -> Result<String> {
     Ok("local".into())
 }
-
 pub(crate) fn table_ref(name: &str) -> TableReference {
     match name.strip_prefix("fg.") {
         Some(t) => TableReference::partial("fg", t),
         None => TableReference::bare(name),
     }
 }
-
 pub(crate) fn canonical(sql: &str, params: &Params) -> Result<String> {
     sqltext::rewrite(sql, params)
 }
-
 pub(crate) async fn version(catalog: &Catalog, t: TableId, table: &str, v: &str) -> Result<u64> {
     let trimmed = v.strip_prefix('v').unwrap_or(v);
     if let Ok(n) = trimmed.parse::<u64>() {
@@ -106,7 +101,7 @@ async fn context_for(
                 .register_table(table_ref(&t.name), table_provider(store, catalog, t.id, h, &pcols).await?);
             names.push(t.name.clone());
             views.retain(|(n, _, _)| n != &t.name);
-        } else if t.kind != TableKind::View {
+        } else if t.kind != TableKind::View || t.definition.is_none() {
             let _ = ctx.register_table(table_ref(&t.name), crate::sql_tbl::empty_provider()?);
             names.push(t.name.clone());
         }
@@ -145,6 +140,10 @@ async fn context_for(
         if left.len() == before {
             break;
         }
+    }
+    for (name, _, _) in left {
+        let _ = ctx.register_table(table_ref(&name), crate::sql_tbl::empty_provider()?);
+        names.push(name);
     }
     reg_dots(&names);
     Ok(ctx)

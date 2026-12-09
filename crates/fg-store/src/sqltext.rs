@@ -322,19 +322,25 @@ pub fn referenced_tables(sql: &str) -> Option<std::collections::BTreeSet<String>
     let stmts = datafusion::sql::parser::DFParser::parse_sql(sql).ok()?;
     let mut out = std::collections::BTreeSet::new();
     for stmt in stmts {
-        if let DfStatement::Statement(s) = stmt {
-            let _ = visit_relations(&*s, |rel| {
-                let raw = rel
-                    .0
-                    .iter()
-                    .map(|i| i.as_ident().map_or_else(|| i.to_string(), |id| id.value.clone()))
-                    .collect::<Vec<_>>()
-                    .join(".");
-                out.insert(raw.to_lowercase());
-                out.insert(raw);
-                ControlFlow::<()>::Continue(())
-            });
-        }
+        let s = match stmt {
+            DfStatement::Statement(s) => s,
+            DfStatement::Explain(e) => match *e.statement {
+                DfStatement::Statement(s) => s,
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let _ = visit_relations(&*s, |rel| {
+            let raw = rel
+                .0
+                .iter()
+                .map(|i| i.as_ident().map_or_else(|| i.to_string(), |id| id.value.clone()))
+                .collect::<Vec<_>>()
+                .join(".");
+            out.insert(raw.to_lowercase());
+            out.insert(raw);
+            ControlFlow::<()>::Continue(())
+        });
     }
     Some(out)
 }

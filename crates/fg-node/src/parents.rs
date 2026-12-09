@@ -267,7 +267,8 @@ async fn call_of(
             Ok(Err(e)) => break Fault::Lost(e.to_string()),
             Ok(Ok(None)) => {
                 ended(group);
-                for p in &mut group[at..] {
+                let from = at.min(group.len());
+                for p in &mut group[from..] {
                     p.end().await?;
                 }
                 return Ok(None);
@@ -281,7 +282,7 @@ async fn call_of(
                     if row >= group.len() || !ours(row) {
                         continue;
                     }
-                    for p in &mut group[at..row] {
+                    for p in &mut group[at.min(row)..row] {
                         p.end().await?;
                     }
                     at = at.max(row);
@@ -297,7 +298,7 @@ async fn call_of(
                 listed += b.num_rows();
             }
             Ok(Ok(Some(Msg::Stats(s)))) => *stats = Some(s),
-            Ok(Ok(Some(Msg::Gave(k)))) => drop(run.map(|r| r.gave(k as usize))),
+            Ok(Ok(Some(Msg::Gave(k)))) => drop(run.map(|r| r.gave((k as usize).max(at + 1)))),
             Ok(Ok(Some(_))) => continue,
         }
     };

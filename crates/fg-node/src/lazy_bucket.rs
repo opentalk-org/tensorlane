@@ -301,3 +301,66 @@ impl lance::deps::datafusion::physical_plan::streaming::PartitionStream for MemS
         ))
     }
 }
+
+pub(crate) async fn compact_cells(
+    store: &Store,
+    table: TableId,
+    files: &[File],
+    offs: &BTreeMap<FileId, u32>,
+    new_fid: FileId,
+    ids: &mut std::ops::Range<u64>,
+) -> Result<Vec<crate::storage::FileRef>> {
+    let mut by_col: BTreeMap<(String, Key), Vec<&File>> = BTreeMap::new();
+    for f in files.iter().filter(|f| f.id != f.fragment && f.retired.is_none()) {
+        if let (Some(col), Some(op)) = (&f.column_name, f.op_key)
+            && offs.contains_key(&f.fragment)
+        {
+            by_col.entry((col.clone(), op)).or_default().push(f);
+        }
+    }
+    let mut out = Vec::new();
+    for ((col, op), cfiles) in by_col {
+        let (mut roffs, mut rkeys, mut rvals, mut failed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut recipe, mut value_meta) = (Key::default(), std::collections::HashMap::new());
+        for cf in cfiles {
+            let base = offs[&cf.fragment];
+            let run = crate::storage::read_cell_run(store, cf).await?;
+            if recipe == Key::default() {
+                recipe = run.recipe;
+            }
+            if value_meta.is_empty() {
+                value_meta = run.value_meta;
+            }
+            roffs.extend(run.offsets.into_iter().map(|o| base + o));
+            rkeys.extend(run.keys);
+            failed.extend(run.failed.into_iter().map(|o| base + o));
+            rvals.push(run.values);
+        }
+        if rvals.is_empty() {
+            continue;
+        }
+        let values = if rvals.len() == 1 {
+            rvals.pop().unwrap()
+        } else {
+            lance::deps::datafusion::arrow::compute::concat(
+                &rvals.iter().map(arrow_array::ArrayRef::as_ref).collect::<Vec<_>>(),
+            )?
+        };
+        let cid = FileId(
+            ids.next().ok_or_else(|| fg_model::Error::Invalid("compaction out of cell file ids".into()))?,
+        );
+        let merged = fg_model::formats::CellRun {
+            column: col,
+            op_key: op,
+            fragment: new_fid,
+            offsets: roffs,
+            keys: rkeys,
+            values,
+            failed,
+            recipe,
+            value_meta,
+        };
+        out.push(crate::storage::write_cell_run(store, table, cid, &merged, &[]).await?);
+    }
+    Ok(out)
+}
