@@ -303,8 +303,8 @@ pub(crate) fn array_numeric_stats(name: &str, c: &dyn arrow_array::Array) -> Opt
     const SAFE_INT: f64 = 9_007_199_254_740_992.0;
     let widen = |(lo, hi): (f64, f64)| {
         (
-            if lo.abs() > SAFE_INT { lo.next_down() } else { lo },
-            if hi.abs() > SAFE_INT { hi.next_up() } else { hi },
+            if lo.abs() >= SAFE_INT { lo.next_down() } else { lo },
+            if hi.abs() >= SAFE_INT { hi.next_up() } else { hi },
         )
     };
     let fold = |it: Box<dyn Iterator<Item = f64> + '_>| -> Option<(f64, f64)> {

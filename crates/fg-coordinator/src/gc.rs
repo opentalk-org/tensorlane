@@ -263,20 +263,16 @@ pub(crate) mod gc {
     }
 
     pub(crate) async fn drop_job(_store: &Store, catalog: &Catalog, job: JobId) -> Result<()> {
-        let Some(j) = catalog.job(job).await? else {
-            return Err(Error::NotFound(format!("job {job}")));
-        };
+        let j = catalog.job(job).await?.ok_or_else(|| Error::NotFound(format!("job {job}")))?;
         if j.pinned {
             return Err(Error::Invalid(format!("job {job} is pinned")));
         }
-        catalog
-            .delete::<fg_model::record::Job>(Query {
-                filter: Some("id = ?".into()),
-                binds: vec![job.to_string().into()],
-                ..Default::default()
-            })
-            .await?;
-        Ok(())
+        let q = Query {
+            filter: Some("id = ?".into()),
+            binds: vec![job.to_string().into()],
+            ..Default::default()
+        };
+        catalog.delete::<fg_model::record::Job>(q).await.map(drop)
     }
 
     pub(crate) async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<GcReport> {
@@ -284,20 +280,37 @@ pub(crate) mod gc {
         let ret_ms = (plan.grace as i64).saturating_mul(1000);
         let mut live = catalog.ve().all_live_containers_with_store(store).await?;
         let mut owned_map: BTreeMap<String, i64> = live.iter().map(|c| (c.clone(), 0)).collect();
-        let mut live_tables: BTreeSet<TableId> = BTreeSet::new();
+        let live_tables: BTreeSet<TableId> = sqlx::query_scalar(
+            "SELECT DISTINCT f.table_id FROM files f JOIN tables t ON t.id = f.table_id \
+             WHERE f.retired IS NULL AND t.dropped IS NULL AND f.value_type LIKE '%\"at\"%' \
+             UNION SELECT DISTINCT c.table_id FROM chains c JOIN links l ON l.call_key = c.call_key \
+             JOIN tables t ON t.id = c.table_id WHERE t.dropped IS NULL AND l.state_at IS NOT NULL \
+             UNION SELECT DISTINCT v.table_id FROM \"values\" v JOIN tables t ON t.id = v.table_id \
+             WHERE t.dropped IS NULL AND v.blob IS NOT NULL",
+        )
+        .fetch_all(&catalog.pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|id: i64| TableId(id as u64))
+        .collect();
+        let active_tables: BTreeSet<TableId> =
+            sqlx::query_scalar("SELECT id FROM tables WHERE dropped IS NULL")
+                .fetch_all(&catalog.pool)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|id: i64| TableId(id as u64))
+                .collect();
         for f in catalog.rows::<File>(Query::default()).await? {
             let p = if f.id == f.fragment {
-                object_store::path::Path::from(fg_model::edge::group_path(crate::tables::file_group_key(&f)))
+                fg_model::edge::group_path(crate::tables::file_group_key(&f))
             } else {
-                file_edge_path(&f)
-            }
-            .to_string();
+                file_edge_path(&f).to_string()
+            };
             owned_map.entry(p.clone()).or_insert(0);
-            if f.retired.is_none() {
+            if f.retired.is_none() && active_tables.contains(&f.table_id) {
                 live.insert(p);
-                if f.value_type.as_deref().is_some_and(|vt| vt.contains("\"at\"")) {
-                    live_tables.insert(f.table_id);
-                }
             }
         }
         let packs = catalog.rows::<fg_model::fleet::Pack>(Query::default()).await?;
@@ -317,14 +330,15 @@ pub(crate) mod gc {
                 .await?;
         let mut tombstones = Vec::new();
         for p in &packs {
-            if p.table_id.is_some_and(|t| !live_tables.contains(&t)) {
-                let path = fg_store::store::blob_pack_path(p.id.0);
-                if !live.contains(&path) && !catalog.ve().is_tombstoned(&path).await? {
-                    tombstones.push(fg_model::edge::CommitOp::Tombstone {
-                        container_ref: path,
-                        tombstoned_at_ms: now_ms,
-                    });
-                }
+            let path = fg_store::store::blob_pack_path(p.id.0);
+            if p.table_id.is_some_and(|t| !live_tables.contains(&t))
+                && !live.contains(&path)
+                && !catalog.ve().is_tombstoned(&path).await?
+            {
+                tombstones.push(fg_model::edge::CommitOp::Tombstone {
+                    container_ref: path,
+                    tombstoned_at_ms: now_ms,
+                });
             }
         }
         if !tombstones.is_empty() {
@@ -361,30 +375,24 @@ pub(crate) mod placement {
     pub(crate) async fn load(_store: &Store, _catalog: &Catalog) -> Result<()> {
         Ok(())
     }
-
     pub(crate) async fn open(location: &str) -> Result<Store> {
         Store::connect(location, &[])
     }
-
     pub(crate) async fn placed(catalog: &Catalog, t: TableId) -> Result<Option<String>> {
         Ok(catalog.table_row(t).await.ok().and_then(|r| r.store))
     }
-
     pub(crate) async fn place(_store: &Store, catalog: &Catalog, t: TableId, location: &str) -> Result<()> {
         let mut row = catalog.table_row(t).await?;
         row.store = Some(location.into());
         catalog.put(&[row]).await
     }
-
     pub(crate) async fn probe(store: &Store) -> Result<()> {
-        let _ = store.head(&object_store::path::Path::from("_commits/000000000001.cbor")).await?;
-        Ok(())
+        store.head(&object_store::path::Path::from("_commits/000000000001.cbor")).await.map(drop)
     }
 }
 
 pub(crate) mod snapshot {
     use super::*;
-
     pub(crate) async fn log(_store: &Store, _round: u64, _edits: &[(TableId, CatalogEdit)]) -> Result<()> {
         Ok(())
     }

@@ -48,7 +48,7 @@ impl StoreCatalog {
     /// and truncates `_commits/` strictly before `last_commit_seq`.
     pub async fn snapshot_sqlite(&self, store: &Store) -> Result<u64> {
         let cur = self.last_commit_seq().await?;
-        let dirty = self.dirty.swap(false, std::sync::atomic::Ordering::AcqRel);
+        let dirty = self.dirty.load(std::sync::atomic::Ordering::Acquire);
         if !dirty && cur == self.last_snapped.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(cur);
         }
@@ -71,6 +71,7 @@ impl StoreCatalog {
             .await
             .map_err(|e| fg_model::Error::Failed(e.to_string()))??;
         store.put(&ObjPath::from(SNAPSHOT_PATH), Bytes::from(packed)).await?;
+        self.dirty.store(false, std::sync::atomic::Ordering::Release);
         self.last_snapped.store(last_seq, std::sync::atomic::Ordering::Relaxed);
         if last_seq > 0 {
             truncate_commits_before(store, last_seq).await?;
@@ -127,9 +128,12 @@ impl StoreCatalog {
     pub(crate) async fn add_coordinator_live(&self, live: &mut std::collections::BTreeSet<String>) {
         use fg_model::edge::{edge_path, group_path};
         use fg_model::ids::{Domain, Key};
-        if let Ok(rows) = query("SELECT table_id, id, fragment, extra FROM files WHERE retired IS NULL")
-            .fetch_all(&self.pool)
-            .await
+        if let Ok(rows) = query(
+            "SELECT f.table_id, f.id, f.fragment, f.extra FROM files f \
+             JOIN tables t ON t.id = f.table_id WHERE f.retired IS NULL AND t.dropped IS NULL",
+        )
+        .fetch_all(&self.pool)
+        .await
         {
             for r in rows {
                 let (t, id, frag) =
@@ -167,7 +171,13 @@ impl StoreCatalog {
             }
         }
         if let Ok(rows) = query(
-            "SELECT id FROM packs WHERE table_id IS NULL OR table_id IN (SELECT DISTINCT table_id FROM files WHERE retired IS NULL AND value_type LIKE '%\"at\"%')",
+            "SELECT id FROM packs WHERE table_id IS NULL \
+             OR table_id IN (SELECT DISTINCT f.table_id FROM files f JOIN tables t ON t.id = f.table_id \
+                             WHERE f.retired IS NULL AND t.dropped IS NULL AND f.value_type LIKE '%\"at\"%') \
+             OR table_id IN (SELECT DISTINCT c.table_id FROM chains c JOIN links l ON l.call_key = c.call_key \
+                             JOIN tables t ON t.id = c.table_id WHERE t.dropped IS NULL AND l.state_at IS NOT NULL) \
+             OR table_id IN (SELECT DISTINCT v.table_id FROM \"values\" v JOIN tables t ON t.id = v.table_id \
+                             WHERE t.dropped IS NULL AND v.blob IS NOT NULL)",
         )
         .fetch_all(&self.pool)
         .await

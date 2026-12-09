@@ -275,11 +275,13 @@ impl Catalog {
         advances: &[crate::catalog::Advance],
     ) -> Result<()> {
         let mut km = fg_logic::value_edge::KeepMap::default();
-        if let Ok(rs) = query("SELECT new_fn, old_fn FROM fn_keep").fetch_all(&mut *tx).await {
-            for r in rs {
-                if let (Ok(n), Ok(o)) = (r.get::<String, _>(0).parse(), r.get::<String, _>(1).parse()) {
-                    km.insert(n, o);
-                }
+        for r in query("SELECT new_fn, old_fn FROM fn_keep")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(failed("fn_keep"))?
+        {
+            if let (Ok(n), Ok(o)) = (r.get::<String, _>(0).parse(), r.get::<String, _>(1).parse()) {
+                km.insert(n, o);
             }
         }
         let mask = fg_logic::value_edge::all_mask();
@@ -299,14 +301,12 @@ impl Catalog {
                 continue;
             }
             let src = format!("t{}", a.table.0);
-            let Ok(rows) =
+            let rows =
                 query("SELECT seq, group_hash, del_seq FROM sources WHERE source_id=?1 ORDER BY seq ASC")
                     .bind(&src)
                     .fetch_all(&mut *tx)
                     .await
-            else {
-                continue;
-            };
+                    .map_err(failed("ve_sources"))?;
             let sgs: Vec<(u64, Key, u64)> = rows
                 .into_iter()
                 .filter_map(|r| {

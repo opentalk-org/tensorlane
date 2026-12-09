@@ -1,0 +1,228 @@
+//! SQL view canonicalization for variable-name-independent structural hashing.
+
+use fg_logic::ir::{GraphSpec, Name};
+use fg_model::ids::Key;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::lower_hash::hash_node;
+
+fn resolve_table_hash(
+    tbl: &str,
+    graph: &GraphSpec,
+    memo: &mut BTreeMap<Name, Key>,
+    visiting: &mut BTreeSet<Name>,
+    roots: &mut BTreeMap<(String, String), usize>,
+) -> String {
+    let up = [Name::Rows(tbl.into()), Name::View(tbl.into())]
+        .into_iter()
+        .find(|n| graph.nodes.contains_key(n))
+        .or_else(|| {
+            graph.nodes.keys().find(|n| matches!(n, Name::Writer { table, .. } if table == tbl)).cloned()
+        });
+    match up {
+        Some(n) => hash_node(&n, graph, memo, visiting, roots).to_string(),
+        None => "__root__".into(),
+    }
+}
+
+fn skip_sql_string(bytes: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i += 1;
+            if bytes.get(i) == Some(&b'\'') {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Canonicalizes SQL view text by replacing table names, table aliases, qualified `tbl.col`, and
+/// derived column references with structural hashes (while skipping SQL string literals verbatim).
+pub(crate) fn canonicalize_view_sql(
+    sql: &str,
+    graph: &GraphSpec,
+    memo: &mut BTreeMap<Name, Key>,
+    visiting: &mut BTreeSet<Name>,
+    roots: &mut BTreeMap<(String, String), usize>,
+) -> String {
+    const KW: &[&str] = &[
+        "WHERE",
+        "JOIN",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "OUTER",
+        "CROSS",
+        "ON",
+        "USING",
+        "GROUP",
+        "ORDER",
+        "LIMIT",
+        "OFFSET",
+        "HAVING",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "SELECT",
+        "FROM",
+        "SET",
+        "VALUES",
+    ];
+    let mut ref_tables: Vec<String> = Vec::new();
+    let mut aliases: BTreeMap<String, String> = BTreeMap::new();
+    let bytes = sql.as_bytes();
+    let (mut i, mut expect_tbl, mut last_tbl, mut saw_as) = (0, false, None::<String>, false);
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i = skip_sql_string(bytes, i);
+            (last_tbl, saw_as) = (None, false);
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            let end = bytes[start..].iter().position(|&b| b == b'"').map_or(bytes.len(), |p| start + p);
+            let name = sql[start..end].to_owned();
+            if expect_tbl {
+                ref_tables.push(name.clone());
+                (expect_tbl, last_tbl, saw_as) = (false, Some(name), false);
+            } else if let Some(tbl) = last_tbl.take() {
+                aliases.insert(name, tbl);
+                saw_as = false;
+            }
+            i = (end + 1).min(bytes.len());
+            continue;
+        }
+        if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.')) {
+                i += 1;
+            }
+            let tok = &sql[start..i];
+            let up = tok.to_ascii_uppercase();
+            if expect_tbl {
+                ref_tables.push(tok.to_owned());
+                (expect_tbl, last_tbl, saw_as) = (false, Some(tok.to_owned()), false);
+            } else if last_tbl.is_some() && up == "AS" {
+                saw_as = true;
+            } else if let Some(tbl) = last_tbl.take() {
+                if saw_as || !KW.contains(&up.as_str()) {
+                    aliases.insert(tok.to_owned(), tbl);
+                } else {
+                    expect_tbl = up == "FROM" || up == "JOIN";
+                }
+                saw_as = false;
+            } else {
+                expect_tbl = up == "FROM" || up == "JOIN";
+            }
+            continue;
+        }
+        if !bytes[i].is_ascii_whitespace() {
+            (last_tbl, saw_as) = (None, false);
+        }
+        i += sql[i..].chars().next().unwrap().len_utf8();
+    }
+    let resolve_col = |tbl: Option<&str>,
+                       col: &str,
+                       memo: &mut BTreeMap<Name, Key>,
+                       visiting: &mut BTreeSet<Name>,
+                       roots: &mut BTreeMap<(String, String), usize>|
+     -> Option<String> {
+        let candidates: Vec<&str> = match tbl {
+            Some(t) => vec![t],
+            None => ref_tables.iter().map(String::as_str).collect(),
+        };
+        for t in candidates {
+            let n = Name::Column { table: t.into(), column: col.into() };
+            if graph.nodes.contains_key(&n) {
+                return Some(hash_node(&n, graph, memo, visiting, roots).to_string());
+            }
+        }
+        None
+    };
+
+    let mut out = String::with_capacity(sql.len());
+    let (mut i, mut expect_tbl, mut after_as) = (0, false, false);
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            let start = i;
+            i = skip_sql_string(bytes, i);
+            out.push_str(&sql[start..i]);
+            after_as = false;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            let end = bytes[start..].iter().position(|&b| b == b'"').map_or(bytes.len(), |p| start + p);
+            let name = &sql[start..end];
+            if expect_tbl {
+                out.push_str(&resolve_table_hash(name, graph, memo, visiting, roots));
+                expect_tbl = false;
+            } else if after_as {
+                out.push_str("__alias__");
+                after_as = false;
+            } else if let Some(ch) = resolve_col(None, name, memo, visiting, roots) {
+                out.push_str(&ch);
+            } else {
+                out.push('"');
+                out.push_str(name);
+                out.push('"');
+            }
+            i = (end + 1).min(bytes.len());
+            continue;
+        }
+        if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.')) {
+                i += 1;
+            }
+            let tok = &sql[start..i];
+            if expect_tbl {
+                out.push_str(&resolve_table_hash(tok, graph, memo, visiting, roots));
+                expect_tbl = false;
+            } else if after_as {
+                out.push_str("__alias__");
+                after_as = false;
+            } else if let Some((t, c)) = tok.split_once('.') {
+                let real_t = aliases
+                    .get(t)
+                    .map(String::as_str)
+                    .or_else(|| ref_tables.iter().find(|rt| rt.as_str() == t).map(String::as_str));
+                if let Some(rt) = real_t {
+                    let th = resolve_table_hash(rt, graph, memo, visiting, roots);
+                    let ch = resolve_col(Some(rt), c, memo, visiting, roots)
+                        .unwrap_or_else(|| c.to_ascii_uppercase());
+                    out.push_str(&th);
+                    out.push('.');
+                    out.push_str(&ch);
+                } else {
+                    out.push_str(&tok.to_ascii_uppercase());
+                }
+            } else if let Some(ch) = resolve_col(None, tok, memo, visiting, roots) {
+                out.push_str(&ch);
+            } else {
+                let up = tok.to_ascii_uppercase();
+                expect_tbl = up == "FROM" || up == "JOIN";
+                after_as = up == "AS";
+                out.push_str(&up);
+            }
+            continue;
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}

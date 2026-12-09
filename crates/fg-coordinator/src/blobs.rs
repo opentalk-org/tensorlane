@@ -275,9 +275,15 @@ impl lance::deps::datafusion::catalog::TableProvider for VeTable {
         for f in filters {
             if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = f {
                 let to_f64 = |v: &lance::deps::datafusion::scalar::ScalarValue| match v {
-                    lance::deps::datafusion::scalar::ScalarValue::Int64(Some(n)) => Some(*n as f64),
+                    lance::deps::datafusion::scalar::ScalarValue::Int64(Some(n))
+                        if n.unsigned_abs() <= (1u64 << 53) =>
+                    {
+                        Some(*n as f64)
+                    }
                     lance::deps::datafusion::scalar::ScalarValue::Int32(Some(n)) => Some(*n as f64),
-                    lance::deps::datafusion::scalar::ScalarValue::UInt64(Some(n)) => Some(*n as f64),
+                    lance::deps::datafusion::scalar::ScalarValue::UInt64(Some(n)) if *n <= (1u64 << 53) => {
+                        Some(*n as f64)
+                    }
                     lance::deps::datafusion::scalar::ScalarValue::Float64(Some(n)) if n.is_finite() => {
                         Some(*n)
                     }

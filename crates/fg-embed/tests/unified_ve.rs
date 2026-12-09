@@ -194,7 +194,7 @@ fn tlane_lower_hashes_are_independent_of_variable_names() {
              y $= dbl(docs.tmp)\n\
              w $= dbl(docs.tmp2)\n\
          }\n\
-         let summary $= sql`SELECT _id, y, 'from docs' AS tag FROM ${docs}`\n",
+         let summary $= sql`SELECT d._id, d.y, 'from docs' AS tag FROM ${docs} AS d`\n",
     )
     .unwrap();
 
@@ -211,7 +211,7 @@ fn tlane_lower_hashes_are_independent_of_variable_names() {
              out $= dbl(items.scratch)\n\
              out2 $= dbl(items.scratch2)\n\
          }\n\
-         let report $= sql`SELECT _id, out, 'from docs' AS label FROM ${items}`\n",
+         let report $= sql`SELECT a._id, a.out, 'from docs' AS label FROM ${items} AS a`\n",
     )
     .unwrap();
 

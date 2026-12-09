@@ -207,7 +207,7 @@ impl Lowerer<'_> {
             }
             Pattern::Tuple(_, _) => {
                 let names = col.pat.bound_names();
-                let parent = crate::lower_hash::structural_call_id(
+                let base = crate::lower_hash::structural_call_id(
                     &op,
                     &constants,
                     &params,
@@ -215,6 +215,15 @@ impl Lowerer<'_> {
                     &self.st.out.graph,
                     Some(table),
                 );
+                let mut parent = base.clone();
+                let mut n_try = 1usize;
+                while let Some(Node::Column { params: prev, .. }) =
+                    self.st.out.graph.nodes.get(&Name::Column { table: table.into(), column: parent.clone() })
+                    && prev != &params
+                {
+                    parent = format!("{base}_{n_try}");
+                    n_try += 1;
+                }
                 let pn = Name::Column { table: table.into(), column: parent.clone() };
                 self.emit(pn, Node::Column { op, params, constants, store: Store::Unstored }, None);
                 for f in names {

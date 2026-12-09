@@ -1,4 +1,4 @@
-//! Structural, name-independent hashing for lowered `.tlane` nodes, ephemeral IDs, and SQL views.
+//! Structural, name-independent hashing for lowered `.tlane` nodes and ephemeral IDs.
 
 use fg_logic::ir::{GraphSpec, Name, Node, OpSpec, Param};
 use fg_model::ids::{Domain, Key};
@@ -165,190 +165,7 @@ fn hash_param(
     }
 }
 
-fn resolve_table_hash(
-    name: &str,
-    graph: &GraphSpec,
-    memo: &mut BTreeMap<Name, Key>,
-    visiting: &mut BTreeSet<Name>,
-    roots: &mut BTreeMap<(String, String), usize>,
-) -> String {
-    let up = [Name::Rows(name.into()), Name::View(name.into())]
-        .into_iter()
-        .find(|n| graph.nodes.contains_key(n))
-        .or_else(|| {
-            graph.nodes.keys().find(|n| matches!(n, Name::Writer { table, .. } if table == name)).cloned()
-        });
-    match up {
-        Some(n) => hash_node(&n, graph, memo, visiting, roots).to_string(),
-        None => "__root__".into(),
-    }
-}
-
-/// Canonicalizes SQL view text by replacing table names, qualified `tbl.col`, and derived column
-/// references with structural hashes (while skipping SQL string literals verbatim).
-fn canonicalize_view_sql(
-    sql: &str,
-    graph: &GraphSpec,
-    memo: &mut BTreeMap<Name, Key>,
-    visiting: &mut BTreeSet<Name>,
-    roots: &mut BTreeMap<(String, String), usize>,
-) -> String {
-    // Pass 1: collect referenced table names after FROM/JOIN (skipping single-quoted strings).
-    let mut ref_tables: Vec<String> = Vec::new();
-    let bytes = sql.as_bytes();
-    let (mut i, mut expect_tbl) = (0, false);
-    while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    i += 1;
-                    if bytes.get(i) == Some(&b'\'') {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'"' {
-            let start = i + 1;
-            let end = bytes[start..].iter().position(|&b| b == b'"').map_or(bytes.len(), |p| start + p);
-            if expect_tbl {
-                ref_tables.push(sql[start..end].to_owned());
-                expect_tbl = false;
-            }
-            i = (end + 1).min(bytes.len());
-            continue;
-        }
-        if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.')) {
-                i += 1;
-            }
-            let tok = &sql[start..i];
-            if expect_tbl {
-                ref_tables.push(tok.to_owned());
-                expect_tbl = false;
-            } else {
-                let up = tok.to_ascii_uppercase();
-                expect_tbl = up == "FROM" || up == "JOIN";
-            }
-            continue;
-        }
-        i += sql[i..].chars().next().unwrap().len_utf8();
-    }
-    let resolve_col = |tbl: Option<&str>,
-                       col: &str,
-                       memo: &mut BTreeMap<Name, Key>,
-                       visiting: &mut BTreeSet<Name>,
-                       roots: &mut BTreeMap<(String, String), usize>|
-     -> Option<String> {
-        let candidates: Vec<&str> = match tbl {
-            Some(t) => vec![t],
-            None => ref_tables.iter().map(String::as_str).collect(),
-        };
-        for t in candidates {
-            let n = Name::Column { table: t.into(), column: col.into() };
-            if graph.nodes.contains_key(&n) {
-                return Some(hash_node(&n, graph, memo, visiting, roots).to_string());
-            }
-        }
-        None
-    };
-
-    // Pass 2: emit canonicalized SQL.
-    let mut out = String::with_capacity(sql.len());
-    let (mut i, mut expect_tbl, mut after_as) = (0, false, false);
-    while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
-            if !out.ends_with(' ') && !out.is_empty() {
-                out.push(' ');
-            }
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'\'' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    i += 1;
-                    if bytes.get(i) == Some(&b'\'') {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(&sql[start..i]);
-            after_as = false;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            let start = i + 1;
-            let end = bytes[start..].iter().position(|&b| b == b'"').map_or(bytes.len(), |p| start + p);
-            let name = &sql[start..end];
-            if expect_tbl {
-                out.push_str(&resolve_table_hash(name, graph, memo, visiting, roots));
-                expect_tbl = false;
-            } else if after_as {
-                out.push_str("__alias__");
-                after_as = false;
-            } else if let Some(ch) = resolve_col(None, name, memo, visiting, roots) {
-                out.push_str(&ch);
-            } else {
-                out.push('"');
-                out.push_str(name);
-                out.push('"');
-            }
-            i = (end + 1).min(bytes.len());
-            continue;
-        }
-        if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.')) {
-                i += 1;
-            }
-            let tok = &sql[start..i];
-            if expect_tbl {
-                out.push_str(&resolve_table_hash(tok, graph, memo, visiting, roots));
-                expect_tbl = false;
-            } else if after_as {
-                out.push_str("__alias__");
-                after_as = false;
-            } else if let Some((t, c)) = tok.split_once('.') {
-                if ref_tables.iter().any(|rt| rt == t) {
-                    let th = resolve_table_hash(t, graph, memo, visiting, roots);
-                    let ch = resolve_col(Some(t), c, memo, visiting, roots)
-                        .unwrap_or_else(|| c.to_ascii_uppercase());
-                    out.push_str(&th);
-                    out.push('.');
-                    out.push_str(&ch);
-                } else {
-                    out.push_str(&tok.to_ascii_uppercase());
-                }
-            } else if let Some(ch) = resolve_col(None, tok, memo, visiting, roots) {
-                out.push_str(&ch);
-            } else {
-                let up = tok.to_ascii_uppercase();
-                expect_tbl = up == "FROM" || up == "JOIN";
-                after_as = up == "AS";
-                out.push_str(&up);
-            }
-            continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn hash_node(
+pub(crate) fn hash_node(
     name: &Name,
     graph: &GraphSpec,
     memo: &mut BTreeMap<Name, Key>,
@@ -385,7 +202,7 @@ fn hash_node(
         }
         Some(Node::View { sql, params }) => {
             buf.extend(b"view:");
-            buf.extend(canonicalize_view_sql(sql, graph, memo, visiting, roots).as_bytes());
+            buf.extend(crate::lower_sql::canonicalize_view_sql(sql, graph, memo, visiting, roots).as_bytes());
             buf.extend(params.as_bytes());
         }
         _ => buf.extend(b"other"),

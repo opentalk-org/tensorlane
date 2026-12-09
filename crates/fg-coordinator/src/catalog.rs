@@ -145,7 +145,9 @@ impl Catalog {
         for r in rows {
             r.put_tx(&mut tx).await?;
         }
-        tx.commit().await.map_err(failed("put commit"))
+        tx.commit().await.map_err(failed("put commit"))?;
+        self.ve.mark_dirty();
+        Ok(())
     }
 
     pub async fn delete<T: Record>(&self, q: Query) -> Result<u64> {
@@ -158,7 +160,11 @@ impl Catalog {
         for b in &q.binds {
             s = bind_json(s, b);
         }
-        Ok(s.execute(&self.pool).await.map_err(failed("delete"))?.rows_affected())
+        let n = s.execute(&self.pool).await.map_err(failed("delete"))?.rows_affected();
+        if n > 0 {
+            self.ve.mark_dirty();
+        }
+        Ok(n)
     }
 
     pub async fn fail_unfinished(&self) -> Result<u64> {
@@ -247,6 +253,7 @@ impl Catalog {
             }
         }
         tx.commit().await.map_err(failed("tables_of commit"))?;
+        self.ve.mark_dirty();
         Ok(out)
     }
 
@@ -363,19 +370,12 @@ impl Catalog {
             w.put_tx(&mut tx).await?;
         }
         for (name, next) in &rec.counters {
-            query("INSERT INTO counters VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET next=MAX(next,excluded.next)")
-                .bind(name)
-                .bind(*next as i64)
-                .execute(&mut *tx)
-                .await
-                .map_err(failed("counter"))?;
+            let q = "INSERT INTO counters VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET next=MAX(next,excluded.next)";
+            query(q).bind(name).bind(*next as i64).execute(&mut *tx).await.map_err(failed("counter"))?;
         }
         if let Some(r) = rec.logged {
-            query("INSERT OR REPLACE INTO meta VALUES ('logged_round', ?1)")
-                .bind(r.to_string())
-                .execute(&mut *tx)
-                .await
-                .map_err(failed("logged"))?;
+            let q = "INSERT OR REPLACE INTO meta VALUES ('logged_round', ?1)";
+            query(q).bind(r.to_string()).execute(&mut *tx).await.map_err(failed("logged"))?;
         }
         tx.commit().await.map_err(failed("commit"))?;
         self.ve.mark_dirty();
