@@ -139,7 +139,7 @@ async function openTableExplorer(context, opts) {
         "import fieldgraph as fg",
         "",
         `${callComment}p = fg.project(${projArgs.join(", ")})`,
-        `inputs = p.inputs(${JSON.stringify(effectiveTable)}${idArg})`,
+        `inputs = p.inputs(${JSON.stringify(filePath)}, ${JSON.stringify(effectiveTable)}${idArg})`,
         "print(inputs)",
       ].join("\n");
       await vscode.env.clipboard.writeText(snippet);
