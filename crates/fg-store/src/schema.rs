@@ -256,7 +256,7 @@ pub async fn build_ve_table_spec(
         } else {
             let logical = by_ord.get(&ord).copied().unwrap_or(f.name().as_str());
             fields.push((**f).clone().with_name(logical));
-            base_cols.push(format!("{logical}#{ord}"));
+            base_cols.push(if by_ord.is_empty() { f.name().clone() } else { format!("{logical}#{ord}") });
             ord += 1;
         }
     }

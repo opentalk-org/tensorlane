@@ -81,8 +81,14 @@ async fn load_group(st: &Store, base: &[String], sc: &SchemaRef, g: &GroupBindin
         !d && g.mask_bits.as_ref().is_none_or(|b| b.get(i).copied().unwrap_or(false))
     };
     if sc.fields().is_empty() {
-        let stat_n = || g.stats.values().next().map_or(0, |s| s.row_count as usize);
-        let n = (0..g.mask_bits.as_ref().map_or_else(stat_n, Vec::len)).filter(|&i| keep(i)).count();
+        let mut total = g
+            .mask_bits
+            .as_ref()
+            .map_or_else(|| g.stats.values().next().map_or(0, |s| s.row_count as usize), Vec::len);
+        if total == 0 && g.mask_bits.is_none() {
+            total = read_group(st, g.group).await?.iter().map(RecordBatch::num_rows).sum();
+        }
+        let n = (0..total).filter(|&i| keep(i)).count();
         let o = RecordBatchOptions::new().with_row_count(Some(n));
         return Ok((n > 0).then(|| RecordBatch::try_new_with_options(sc.clone(), vec![], &o)).transpose()?);
     }
@@ -242,11 +248,8 @@ pub async fn query_ve_sql(store: &Store, tables: &TableSpecs, sql: &str) -> Batc
         ctx.register_table(df::common::TableReference::bare(name.as_str()), p).ctx("sql")?;
     }
     if let Some(pub_sc) = ctx.catalog("datafusion").and_then(|c| c.schema("public")) {
-        crate::functions::register_dotted_catalogs(
-            &ctx,
-            &pub_sc,
-            &tables.keys().cloned().collect::<Vec<_>>(),
-        );
+        let ns: Vec<_> = tables.keys().cloned().collect();
+        crate::functions::register_dotted_catalogs(&ctx, &pub_sc, &ns);
     }
     ctx.sql(sql).await.map_err(|e| Error::Invalid(e.to_string()))?.collect().await.ctx("sql")
 }
@@ -386,12 +389,8 @@ impl PartitionedAggState {
         self.buckets[self.bucket_of(k)].get(k)
     }
     pub fn having<F: Fn(&PartialAgg) -> bool>(&self, pred: F) -> Vec<(String, PartialAgg)> {
-        self.buckets
-            .iter()
-            .flatten()
-            .filter(|(_, a)| a.count > 0 && pred(a))
-            .map(|(k, a)| (k.clone(), a.clone()))
-            .collect()
+        let ok = |(k, a): (&String, &PartialAgg)| (a.count > 0 && pred(a)).then(|| (k.clone(), a.clone()));
+        self.buckets.iter().flatten().filter_map(ok).collect()
     }
 }
 pub use crate::compact::{left_join_affected_groups, local_pre_dedup, merge_distinct};
