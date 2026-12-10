@@ -148,7 +148,8 @@ fn a_rank_groups_final_parts_wait_for_every_rank() {
 async fn a_failed_id_refill_is_asked_again_on_the_next_ack() {
     // lib.rs `refill` swallowed a catalog error as an empty block, after which every block was empty.
     let (c, s) = crate::leases::tests::coordinator().await;
-    let rpc = fg_model::wire::Rpc::Append { table: "t".into() };
+    let rpc =
+        fg_model::wire::Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false };
     let fg_model::wire::Reply::Write(w) = c.control(rpc, vec![]).await.unwrap().reply else { panic!() };
     crate::leases::tests::on_catalog(&s, &crate::leases::tests::break_sql("counters")).await;
     // File ids come from an in-memory chunk: the catalog is read once it runs out.

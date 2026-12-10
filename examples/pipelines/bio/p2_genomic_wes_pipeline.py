@@ -28,6 +28,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
@@ -514,7 +516,7 @@ def generate_sample_report(
 
 def summarize_calls(p: fg.Project, job_id: str) -> list[dict]:
     return p.sql(
-        """
+        _LANE, """
         SELECT op,
                count(*) AS calls,
                sum(rows_in) AS rows_in,
@@ -539,8 +541,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p2_wes_") as tmp:
         store = os.path.join(tmp, "store")
         p = fg.project("genomic_wes_pipeline", store=store)
-        p.append("genomic_wes_pipeline.p2_genomic_wes_pipeline.samples", [make_sample_row(i) for i in range(80)])
-        p.append("genomic_wes_pipeline.p2_genomic_wes_pipeline.gene_panel", make_gene_panel())
+        p.append(_LANE, "genomic_wes_pipeline.p2_genomic_wes_pipeline.samples", [make_sample_row(i) for i in range(80)])
+        p.append(_LANE, "genomic_wes_pipeline.p2_genomic_wes_pipeline.gene_panel", make_gene_panel())
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk

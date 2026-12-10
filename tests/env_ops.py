@@ -33,7 +33,7 @@ def gathered(x: int, gate: str, k: int) -> int:
 def cpus(p) -> int:
     """The node's effective CPUs (`fg.nodes.cpu`): an op with no profile has a worker slot per CPU."""
     end = time.monotonic() + 10
-    while not (got := p.sql("SELECT max(cpu) AS c FROM fg.nodes WHERE alive").to_pylist()[0]["c"]):
+    while not (got := p.sql(None, "SELECT max(cpu) AS c FROM fg.nodes WHERE alive").to_pylist()[0]["c"]):
         assert time.monotonic() < end, "no live node in fg.nodes"
         time.sleep(0.02)
     return max(1, int(got))

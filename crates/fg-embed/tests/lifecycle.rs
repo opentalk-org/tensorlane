@@ -77,7 +77,12 @@ fn dropping_the_last_handle_frees_what_the_project_held() {
             let id: ArrayRef = Arc::new(StringArray::from_iter_values((0..10).map(|i| format!("k{i}"))));
             let x: ArrayRef = Arc::new(Int64Array::from_iter_values(0..10));
             let rows = RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
-            p.rpc(Rpc::Define { table: "t".into(), options: Default::default() }, vec![rows]).await.unwrap();
+            p.rpc(
+                Rpc::Append { source_id: "t".into(), options: Default::default(), replace: true },
+                vec![rows],
+            )
+            .await
+            .unwrap();
             let mut g = GraphSpec::default();
             g.column("t", "y", &OpSpec::new("f", Key([1; 16]), "rust-test", "f"), &["x"]);
             let job = p.run(&g).await.unwrap();

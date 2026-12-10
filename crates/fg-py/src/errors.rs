@@ -5,7 +5,7 @@
 
 use fg_model::Error;
 use fg_model::ids::JobId;
-use fg_model::rpc::{Listing, TableOptions, WorkerDef};
+use fg_model::rpc::{Listing, WorkerDef};
 use pyo3::exceptions::{PyException, PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyType};
@@ -73,20 +73,11 @@ fn item<'py, T: FromPyObjectOwned<'py>>(d: &Bound<'py, PyDict>, key: &str) -> Py
     value.extract().map_err(Into::into)
 }
 
-pub(crate) fn table_options(d: &Bound<PyDict>) -> PyResult<TableOptions> {
-    let store = d.get_item("store")?.and_then(|s| s.extract::<String>().ok());
-    let index = item::<Option<Vec<String>>>(d, "index")?.unwrap_or_default();
-    let create_only = item::<Option<bool>>(d, "create_only")?.unwrap_or_default();
-    Ok(TableOptions { store, index, doc: item(d, "doc")?, disk_cache: item(d, "disk_cache")?, create_only })
-}
-
 /// A cluster's per-table store is one its nodes can open: a URL or an absolute path
 /// (definitions.md: relative local paths are rejected on a cluster).
 pub(crate) fn cluster_store(rpc: &fg_model::rpc::Rpc) -> PyResult<()> {
     use fg_model::rpc::Rpc;
-    let (Rpc::Declare { options, .. } | Rpc::Define { options, .. } | Rpc::DefineWriter { options, .. }) =
-        rpc
-    else {
+    let Rpc::Append { options, .. } = rpc else {
         return Ok(());
     };
     match options.store.as_deref() {

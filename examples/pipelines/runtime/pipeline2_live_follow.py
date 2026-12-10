@@ -12,6 +12,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
@@ -129,8 +131,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p2_live_") as tmp:
         p = fg.project("p2_live_follow", store=os.path.join(tmp, "store"))
         ns = "p2_live_follow.pipeline2_live_follow"
-        p.append(f"{ns}.orders", make_orders())
-        p.append(f"{ns}.live_orders", make_live_orders())
+        p.append(_LANE, f"{ns}.orders", make_orders())
+        p.append(_LANE, f"{ns}.live_orders", make_live_orders())
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -139,11 +141,11 @@ def main() -> None:
 
         job = p.run_lane(TRUN_PATH, target="catchup_finite").wait(60)
         assert job.status == "succeeded", (
-            f"catchup_finite failed: {job.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
+            f"catchup_finite failed: {job.status}, errors={p.sql(_LANE, 'SELECT * FROM fg.errors').to_pylist()}"
         )
-        pos = p.sql(f"SELECT * FROM {ns}.account_positions").to_pylist()
-        enr = p.sql(f"SELECT * FROM {ns}.enriched_orders").to_pylist()
-        tot = p.sql(f"SELECT * FROM {ns}.order_totals").to_pylist()
+        pos = p.sql(_LANE, f"SELECT * FROM {ns}.account_positions").to_pylist()
+        enr = p.sql(_LANE, f"SELECT * FROM {ns}.enriched_orders").to_pylist()
+        tot = p.sql(_LANE, f"SELECT * FROM {ns}.order_totals").to_pylist()
         assert len(enr) == 4
         assert len(tot) == 3
         print(

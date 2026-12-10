@@ -5,7 +5,7 @@ use fg_coordinator::Catalog;
 use fg_embed::{Config, Embed};
 use fg_link::Fault;
 use fg_logic::ir::GraphSpec;
-use fg_model::{record::JobState, rpc::Rpc};
+use fg_model::record::JobState;
 use fg_store::objstore::Store;
 use fg_testkit::{TempStore, eventually};
 use std::{sync::Arc, time::Duration};
@@ -29,17 +29,8 @@ fn rows(ids: impl Iterator<Item = String>, xs: impl Iterator<Item = i64>) -> Rec
 
 /// Lists table `table` as written by `source`, as `p.table(table, source)` does: the writer's rank
 /// is fixed at its definition.
-async fn write(p: &Embed, g: &mut GraphSpec, table: &str, source: &str) {
-    let (table, source) = (table.to_string(), source.to_string());
-    let define = Rpc::DefineWriter {
-        table: table.clone(),
-        source: source.clone(),
-        column: None,
-        options: Default::default(),
-        ir: GraphSpec::default().encode(),
-    };
-    p.rpc(define, vec![]).await.unwrap();
-    g.write(&table, &source);
+async fn write(_p: &Embed, g: &mut GraphSpec, table: &str, source: &str) {
+    g.write(table, source);
 }
 
 async fn texts(p: &Embed, q: &str) -> Vec<String> {
@@ -91,10 +82,10 @@ async fn live_join_waits_for_both_sides() {
     g.view("j", &format!("SELECT l._id, l.x + r.x AS s FROM l JOIN r ON {on}"));
     // While r's rows cannot commit, no row of j can either: an l row alone is never emitted. Parts
     // go out on `publish/<gen>/<table id>`: hold them all, then only r's.
-    let r = cat.table_id("r").await.unwrap().unwrap().0; // fg.tables names no table id
     let links = p.links();
     links.inject("publish/", Fault::Hold);
     let job = p.run(&g).await.unwrap();
+    let r = cat.table_id("r").await.unwrap().unwrap().0; // fg.tables names no table id
     let of_r = |links: &fg_link::Faults| {
         links.held_on("publish/").into_iter().find(|s| s.ends_with(&format!("/{r}")))
     };

@@ -25,6 +25,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
@@ -161,7 +163,7 @@ def make_drug_rules(inject_bad: bool = False) -> list[dict]:
                 "consequence_class": c_class,
                 "drug_name": DRUGS[i % len(DRUGS)],
                 "dose_factor": df,
-                "recommendation": f"Adjust {DRUGS[i % len(DRUGS)]} dosing for {gene} ({c_class})",
+                "clinical_note": f"Adjust {DRUGS[i % len(DRUGS)]} dosing for {gene} ({c_class})",
             }
         )
     return rows
@@ -509,9 +511,9 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p1_genomics_") as tmpdir:
         store_dir = str(Path(tmpdir) / "store")
         p = fg.project(f"genomics_pgx_{os.getpid()}", store=store_dir)
-        p.append("genomics_pgx.p1_genomics_pgx.variants", make_variants(0, 200, seed=42, inject_bad=False))
-        p.append("genomics_pgx.p1_genomics_pgx.gene_panel", make_gene_panel())
-        p.append("genomics_pgx.p1_genomics_pgx.drug_rules", make_drug_rules(inject_bad=False))
+        p.append(TRUN_PATH, "genomics_pgx.p1_genomics_pgx.variants", make_variants(0, 200, seed=42, inject_bad=False))
+        p.append(TRUN_PATH, "genomics_pgx.p1_genomics_pgx.gene_panel", make_gene_panel())
+        p.append(TRUN_PATH, "genomics_pgx.p1_genomics_pgx.drug_rules", make_drug_rules(inject_bad=False))
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk

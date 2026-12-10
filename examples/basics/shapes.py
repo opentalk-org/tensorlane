@@ -8,6 +8,8 @@ from pathlib import Path
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).resolve().parent / "shapes.trun")
 
 
@@ -37,6 +39,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_ex_shapes_") as tmp:
         p = fg.project("examples", store=str(Path(tmp) / "store"))
         p.replace(
+            _LANE,
             "examples.shapes.docs",
             [
                 {"id": "d1", "text": "hello big world"},
@@ -46,10 +49,12 @@ def main() -> None:
 
         job = p.run_lane(TRUN_PATH, target="all").wait()
         assert job.status == "succeeded", job.status
-        long_rows = p.sql("SELECT _parent, loud FROM examples.shapes.long_words ORDER BY _pos").to_pylist()
+        long_rows = p.sql(
+            _LANE, "SELECT _parent, loud FROM examples.shapes.long_words ORDER BY _pos"
+        ).to_pylist()
         print(long_rows)
         assert [r["loud"] for r in long_rows] == ["HELLO", "WORLD", "TINY"], long_rows
-        total = p.get("total")
+        total = p.get(_LANE, "total")
         assert total == 21, total
         print("total", total)
 

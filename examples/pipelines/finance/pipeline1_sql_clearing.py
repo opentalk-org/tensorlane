@@ -11,6 +11,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
@@ -106,7 +108,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p1_clearing_") as tmp:
         p = fg.project("p1_sql_clearing", store=os.path.join(tmp, "store"))
         ns = "p1_sql_clearing.pipeline1_sql_clearing"
-        p.append(f"{ns}.trades", make_initial_trades())
+        p.append(_LANE, f"{ns}.trades", make_initial_trades())
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -115,17 +117,17 @@ def main() -> None:
 
         job1 = p.run_lane(TRUN_PATH, target="wave1_all").wait(60)
         assert job1.status == "succeeded", (
-            f"wave1_all failed: {job1.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
+            f"wave1_all failed: {job1.status}, errors={p.sql(_LANE, 'SELECT * FROM fg.errors').to_pylist()}"
         )
         job2 = p.run_lane(TRUN_PATH, target="wave1_self_join").wait(60)
         assert job2.status == "succeeded", (
-            f"wave1_self_join failed: {job2.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
+            f"wave1_self_join failed: {job2.status}, errors={p.sql(_LANE, 'SELECT * FROM fg.errors').to_pylist()}"
         )
 
-        legs = p.sql(f"SELECT * FROM {ns}.ledger_legs").to_pylist()
-        bals = p.sql(f"SELECT * FROM {ns}.account_balances").to_pylist()
-        wash = p.sql(f"SELECT * FROM {ns}.wash_trade_pairs").to_pylist()
-        alerts = p.sql(f"SELECT * FROM {ns}.risk_alerts").to_pylist()
+        legs = p.sql(_LANE, f"SELECT * FROM {ns}.ledger_legs").to_pylist()
+        bals = p.sql(_LANE, f"SELECT * FROM {ns}.account_balances").to_pylist()
+        wash = p.sql(_LANE, f"SELECT * FROM {ns}.wash_trade_pairs").to_pylist()
+        alerts = p.sql(_LANE, f"SELECT * FROM {ns}.risk_alerts").to_pylist()
         print(
             f"SQL CLEARING FINISHED in {time.monotonic() - t0:.2f}s "
             f"(legs={len(legs)}, balances={len(bals)}, wash={len(wash)}, alerts={len(alerts)})"

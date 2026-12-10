@@ -176,7 +176,11 @@ def train_sft(
 def latest_checkpoint(ckpts: Iterator[CheckpointRecord]) -> CheckpointRecord:
     """N->1 Value reducer returning the highest-step checkpoint."""
     best: dict = {
-        "id": "init_ckpt_000", "stage": "init", "step": 0, "weights": [0.20, 0.20, 0.20, 0.20], "val_loss": 0.35
+        "id": "init_ckpt_000",
+        "stage": "init",
+        "step": 0,
+        "weights": [0.20, 0.20, 0.20, 0.20],
+        "val_loss": 0.35,
     }
     for ckpt in ckpts:
         step = ckpt.get("step")

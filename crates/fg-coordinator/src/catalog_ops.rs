@@ -3,10 +3,10 @@
 
 use crate::catalog::Catalog;
 use crate::catalog_put::{CatalogEdit, failed};
+use fg_model::Result;
 use fg_model::fleet::{Chain, Op};
 use fg_model::ids::{JobId, Key, TableId};
 use fg_model::record::{Args, Coverage, File, Job, Recipe, TableKind, Version};
-use fg_model::{Error, Result};
 use sqlx::{Row, query, query_as};
 
 impl Catalog {
@@ -199,23 +199,6 @@ impl Catalog {
             .await
             .map_err(failed("recent_job_irs"))?;
         Ok(rows.into_iter().map(|r| r.get(0)).collect())
-    }
-
-    pub(crate) async fn renamed(&self, old: &str, new: &str) -> Result<(TableId, CatalogEdit)> {
-        if self.table_id(new).await?.is_some() {
-            return Err(Error::Conflict(format!("table {new:?} already exists")));
-        }
-        let t = self.table_id(old).await?.ok_or_else(|| Error::NotFound(format!("table {old:?}")))?;
-        let mut row = self.table_row(t).await?;
-        row.name = new.into();
-        Ok((t, CatalogEdit::Table(row)))
-    }
-
-    pub(crate) async fn dropped(&self, name: &str) -> Result<(TableId, CatalogEdit)> {
-        let t = self.table_id(name).await?.ok_or_else(|| Error::NotFound(format!("table {name:?}")))?;
-        let mut row = self.table_row(t).await?;
-        row.dropped = Some(crate::jobs::now());
-        Ok((t, CatalogEdit::Table(row)))
     }
 
     pub(crate) async fn viewed(&self, name: &str, definition: String) -> Result<(TableId, CatalogEdit)> {

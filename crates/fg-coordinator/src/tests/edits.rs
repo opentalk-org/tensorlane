@@ -204,7 +204,8 @@ async fn an_all_null_column_takes_the_type_of_its_first_values() {
 #[tokio::test]
 async fn a_define_that_raises_leaves_no_table() {
     let (c, _s) = coordinator().await;
-    let define = |name: &str| Rpc::Define { table: name.into(), options: Default::default() };
+    let define =
+        |name: &str| Rpc::Append { source_id: name.into(), options: Default::default(), replace: true };
     let id: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
     let dup: ArrayRef = Arc::new(StringArray::from(vec!["x", "x"]));
     let reserved = RecordBatch::try_from_iter([("id", id), ("_id", dup)]).unwrap();
@@ -217,26 +218,6 @@ async fn a_define_that_raises_leaves_no_table() {
 }
 
 #[tokio::test]
-async fn dropping_an_input_column_waits_for_the_tables_lock() {
-    // R2-2: the drop wrote t's next Lance manifest with no lock, racing appends and rounds on t.
-    let (c, _store) = coordinator().await;
-    let t = c.0.table("t").await.unwrap();
-    let five = std::time::Duration::from_secs(5);
-    fg_testkit::eventually(five, async || c.0.locks.holders(t) <= 1).await; // the define's system check
-    let (head, edit) = (c.0.catalog.head(t).await.unwrap(), c.0.locks.lock([t]).await);
-    let drop_x = c.control(Rpc::DeleteRecipe { table: "t".into(), column: "x".into() }, vec![]);
-    tokio::pin!(drop_x);
-    tokio::select! {
-        r = &mut drop_x => panic!("x was dropped while t was held: {:?}", r.map(|_| ())),
-        () = fg_testkit::eventually(five, async || c.0.locks.holders(t) >= 3) => {}
-    }
-    assert_eq!(c.0.catalog.head(t).await.unwrap(), head);
-    drop(edit);
-    drop_x.await.unwrap();
-    assert_ne!(c.0.catalog.head(t).await.unwrap(), head, "then x is dropped");
-}
-
-#[tokio::test]
 async fn request_rows_past_the_cap_are_refused_unbuffered() {
     // R1-6: `rpc` kept every request batch, without bound, before handling the request.
     let (c, _store) = coordinator().await;
@@ -244,7 +225,9 @@ async fn request_rows_past_the_cap_are_refused_unbuffered() {
     let served = c.clone();
     tokio::spawn(async move { served.serve_client(client, None).await });
     let s = link.open("rpc/0").await.unwrap();
-    s.send(Msg::Rpc(Rpc::Append { table: "t".into() })).await.unwrap();
+    s.send(Msg::Rpc(Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false }))
+        .await
+        .unwrap();
     let big: arrow_array::ArrayRef = Arc::new(arrow_array::UInt8Array::from(vec![0u8; 1 << 20]));
     let batch = RecordBatch::try_from_iter([("x", big)]).unwrap();
     let mut refused = None;
@@ -298,7 +281,7 @@ async fn create_only_upsert_and_delete_where() {
     // 1. create_only refuses overwriting an already-existing non-empty table, naming its row count.
     let err = c
         .control(
-            Rpc::Define { table: "t".into(), options: create_only.clone() },
+            Rpc::Append { source_id: "t".into(), options: create_only.clone(), replace: true },
             vec![rows(&["z"], &[("x", &[9])])],
         )
         .await
@@ -308,11 +291,13 @@ async fn create_only_upsert_and_delete_where() {
 
     // create_only succeeds on a new table.
     let init = rows(&["r1", "r2"], &[("x", &[10, 20])]);
-    c.control(Rpc::Define { table: "u".into(), options: create_only.clone() }, vec![init]).await.unwrap();
+    c.control(Rpc::Append { source_id: "u".into(), options: create_only.clone(), replace: true }, vec![init])
+        .await
+        .unwrap();
 
     // 2. Upsert updates existing _id ("r2") and appends new _id ("r3").
     let up = rows(&["r2", "r3"], &[("x", &[200, 300])]);
-    c.control(Rpc::Upsert { table: "u".into() }, vec![up]).await.unwrap();
+    c.control(Rpc::Upsert { source_id: "u".into() }, vec![up]).await.unwrap();
 
     let query = |q: &str| Rpc::Sql { query: q.into(), params: "null".into(), ir: None };
     let read = async |q: &str| -> Vec<(String, i64)> {
@@ -332,9 +317,13 @@ async fn create_only_upsert_and_delete_where() {
     );
 
     // 3. DeleteWhere deletes only rows matching the predicate, and is a no-op when 0 match.
-    c.control(Rpc::DeleteWhere { table: "u".into(), predicate: "x >= 200".into() }, vec![]).await.unwrap();
+    c.control(Rpc::DeleteWhere { source_id: "u".into(), predicate: "x >= 200".into() }, vec![])
+        .await
+        .unwrap();
     assert_eq!(read("SELECT _id, x FROM u ORDER BY _id").await, vec![("r1".into(), 10)]);
-    c.control(Rpc::DeleteWhere { table: "u".into(), predicate: "x > 9999".into() }, vec![]).await.unwrap();
+    c.control(Rpc::DeleteWhere { source_id: "u".into(), predicate: "x > 9999".into() }, vec![])
+        .await
+        .unwrap();
     assert_eq!(read("SELECT _id, x FROM u ORDER BY _id").await, vec![("r1".into(), 10)]);
 }
 
@@ -362,7 +351,12 @@ async fn tag_pins_job_and_resolves_for_version_as_of() {
         .commit(&crate::catalog::RoundRecord { round: 1, advances: vec![adv], ..Default::default() })
         .await
         .unwrap();
-    c.control(Rpc::Append { table: "t".into() }, vec![rows(&["c"], &[("x", &[99])])]).await.unwrap();
+    c.control(
+        Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+        vec![rows(&["c"], &[("x", &[99])])],
+    )
+    .await
+    .unwrap();
     assert!(
         c.control(Rpc::Tag { job: fg_model::ids::JobId(9999), tag: "nope".into() }, vec![]).await.is_err()
     );

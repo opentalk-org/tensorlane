@@ -266,28 +266,28 @@ def test_worker_parity_end_to_end(p, tmp_path):
         """)
     )
     rows = [{"id": f"r{i}", "x": i} for i in range(6)]
-    items_tbl, errs_tbl = f"{p.name}.parity.items", f"{p.name}.parity.errs"
-    p.append(items_tbl, rows)
-    p.append(errs_tbl, rows)
+    lane_s = str(lane)
+    p.append(lane_s, "items", rows)
+    p.append(lane_s, "errs", rows)
 
-    assert p.run_lane(str(lane), target="items").wait(30).status == "succeeded"
-    assert p.get(f"{items_tbl}.y_sync") == p.get(f"{items_tbl}.y_async") == [i * 3 + 1 for i in range(6)]
-    first_sync = p.get(f"{items_tbl}.r_sync")
-    first_async = p.get(f"{items_tbl}.r_async")
+    assert p.run_lane(lane_s, target="items").wait(30).status == "succeeded"
+    assert p.get(lane_s, "items.y_sync") == p.get(lane_s, "items.y_async") == [i * 3 + 1 for i in range(6)]
+    first_sync = p.get(lane_s, "items.r_sync")
+    first_async = p.get(lane_s, "items.r_async")
     assert len(set(first_sync)) == 6 and len(set(first_async)) == 6
 
-    p.drop(items_tbl)
-    p.drop("cache:sync_draw")
-    p.drop("cache:async_draw")
-    p.append(items_tbl, rows)
-    assert p.run_lane(str(lane), target="items").wait(30).status == "succeeded"
-    assert p.get(f"{items_tbl}.r_sync") == first_sync
-    assert p.get(f"{items_tbl}.r_async") == first_async
+    p.gc("cache:sync_draw")
+    p.gc("cache:async_draw")
+    p.replace(lane_s, "items", rows)
+    assert p.run_lane(lane_s, target="items").wait(30).status == "succeeded"
+    assert p.get(lane_s, "items.r_sync") == first_sync
+    assert p.get(lane_s, "items.r_async") == first_async
 
-    job = p.run_lane(str(lane), target="errs").wait(30)
+    job = p.run_lane(lane_s, target="errs").wait(30)
     assert job.status == "partial"
-    assert p.get(f"{errs_tbl}.e_sync") == p.get(f"{errs_tbl}.e_async") == [0, None, 20, None, 40, None]
+    assert p.get(lane_s, "errs.e_sync") == p.get(lane_s, "errs.e_async") == [0, None, 20, None, 40, None]
     recorded = p.sql(
+        None,
         "SELECT op, error_type, message, traceback FROM fg.errors WHERE job = $1 ORDER BY op, message",
         [job.id],
     ).to_pylist()

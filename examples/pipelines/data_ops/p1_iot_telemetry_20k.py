@@ -27,6 +27,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(pathlib.Path(__file__).with_suffix(".trun"))
 
 # ── Helpers & Timing ────────────────────────────────────────────────────────────
@@ -43,7 +45,7 @@ def fmt_phase(name: str, dt: float, extra: str = "") -> None:
 
 def query_job_stats(p: fg.Project, job_id: str) -> dict:
     calls = p.sql(
-        """
+        _LANE, """
         SELECT op,
                count(*) AS n_calls,
                sum(rows_in) AS rows_in,
@@ -62,7 +64,7 @@ def query_job_stats(p: fg.Project, job_id: str) -> dict:
         [job_id],
     ).to_pylist()
     errors = p.sql(
-        """
+        _LANE, """
         SELECT op, error_type, count(*) AS n_errors, max(attempts) AS max_attempts
         FROM fg.errors
         WHERE job = $1
@@ -72,7 +74,7 @@ def query_job_stats(p: fg.Project, job_id: str) -> dict:
         [job_id],
     ).to_pylist()
     edges = p.sql(
-        """
+        _LANE, """
         SELECT op, upstream, downstream, rows_in, read, starved_s, saturated_s, blocked_s
         FROM fg.edges
         WHERE job = $1
@@ -497,8 +499,8 @@ def main() -> None:
         readings_data = make_readings(0, 20_000, 40)
         t_gen = time.perf_counter()
 
-        p.replace("iot_telemetry_20k.p1_iot_telemetry_20k.devices", devices_data)
-        p.replace("iot_telemetry_20k.p1_iot_telemetry_20k.readings", readings_data)
+        p.replace(_LANE, "iot_telemetry_20k.p1_iot_telemetry_20k.devices", devices_data)
+        p.replace(_LANE, "iot_telemetry_20k.p1_iot_telemetry_20k.readings", readings_data)
         t_ingest = time.perf_counter()
 
         chk = p.check_lane(TRUN_PATH)
@@ -532,7 +534,7 @@ def main() -> None:
 
         # Phase 5: Append 2,000 readings + incremental rerun
         t0 = time.perf_counter()
-        p.append("iot_telemetry_20k.p1_iot_telemetry_20k.readings", make_readings(20_000, 2_000, 40))
+        p.append(_LANE, "iot_telemetry_20k.p1_iot_telemetry_20k.readings", make_readings(20_000, 2_000, 40))
         dt_app = time.perf_counter() - t0
         fmt_phase("5a. Append 2,000 readings", dt_app)
         t0 = time.perf_counter()
@@ -540,7 +542,7 @@ def main() -> None:
         dt_inc = time.perf_counter() - t0
         fmt_phase("5b. Incremental Rerun", dt_inc, f"status={j_inc.status}")
 
-        jobs = p.sql("SELECT id, name, status FROM fg.jobs ORDER BY submitted").to_pylist()
+        jobs = p.sql(_LANE, "SELECT id, name, status FROM fg.jobs ORDER BY submitted").to_pylist()
         print("\n[SUMMARY] Jobs:", json.dumps(jobs, indent=2), flush=True)
         print(f"[SUMMARY] Peak Client RSS: {rss_mb():.1f} MiB", flush=True)
 

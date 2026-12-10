@@ -31,6 +31,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 FX_RATES = {"USD": 1.0, "EUR": 1.08, "GBP": 1.27, "CAD": 0.73, "JPY": 0.0067, "AUD": 0.65}
@@ -504,7 +506,7 @@ def rss_mib() -> dict:
 
 def job_stats(p: fg.Project, job_id: str) -> dict:
     calls = p.sql(
-        """
+        _LANE, """
         SELECT op,
                COUNT(*) AS n_calls,
                COALESCE(SUM(rows_in), 0) AS rows_in,
@@ -521,7 +523,7 @@ def job_stats(p: fg.Project, job_id: str) -> dict:
         [job_id],
     ).to_pylist()
     errs = p.sql(
-        "SELECT op, error_type, COUNT(*) AS n FROM fg.errors WHERE job = $1 GROUP BY op, error_type",
+        _LANE, "SELECT op, error_type, COUNT(*) AS n FROM fg.errors WHERE job = $1 GROUP BY op, error_type",
         [job_id],
     ).to_pylist()
     return {
@@ -539,8 +541,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p2_") as tmpdir:
         t0 = time.perf_counter()
         p = fg.project("p2_fraud_triage", store=tmpdir)
-        p.replace("p2_fraud_triage.p2_fraud_triage_14ops.merchants", make_merchants(40))
-        p.replace("p2_fraud_triage.p2_fraud_triage_14ops.orders", make_orders(3000, start=0))
+        p.replace(_LANE, "p2_fraud_triage.p2_fraud_triage_14ops.merchants", make_merchants(40))
+        p.replace(_LANE, "p2_fraud_triage.p2_fraud_triage_14ops.orders", make_orders(3000, start=0))
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TRUN_PATH)
@@ -580,7 +582,7 @@ def main() -> None:
 
         # 4. Incremental append 50 orders + rerun
         t0 = time.perf_counter()
-        p.append("p2_fraud_triage.p2_fraud_triage_14ops.orders", make_orders(50, start=3000))
+        p.append(_LANE, "p2_fraud_triage.p2_fraud_triage_14ops.orders", make_orders(50, start=3000))
         j_inc = p.run_lane(TRUN_PATH, target="cold_run").wait(60)
         report["phases"].append(
             {

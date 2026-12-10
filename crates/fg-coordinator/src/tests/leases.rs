@@ -24,7 +24,9 @@ pub(crate) async fn coordinator() -> (Coordinator, fg_testkit::TempStore) {
     let (id, x): (ArrayRef, ArrayRef) =
         (Arc::new(StringArray::from(vec!["a", "b"])), Arc::new(Int64Array::from(vec![1, 2])));
     let rows = RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
-    c.control(Rpc::Define { table: "t".into(), options: Default::default() }, vec![rows]).await.unwrap();
+    c.control(Rpc::Append { source_id: "t".into(), options: Default::default(), replace: true }, vec![rows])
+        .await
+        .unwrap();
     (c, s)
 }
 

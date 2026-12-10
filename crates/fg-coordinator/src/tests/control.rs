@@ -118,36 +118,6 @@ async fn warm_rerun_makes_no_lease_and_no_store_request() {
 }
 
 #[tokio::test]
-async fn column_and_table_renames_drops_and_deletes() {
-    let (c, _store) = coordinator().await;
-    let (s, t) = (&c.0, c.0.table("t").await.unwrap());
-    let args = fg_model::record::Args(vec!["x".into()]);
-    s.catalog.set_recipe(t, "y", Key([7; 16]), &args).await.unwrap();
-    let ask = async |rpc| c.control(rpc, vec![]).await.map(|a| a.reply);
-    let rename =
-        |old: &str, new: &str| Rpc::RenameColumn { table: "t".into(), old: old.into(), new: new.into() };
-    assert!(ask(rename("nope", "z")).await.is_err(), "a missing column");
-    assert!(ask(rename("y", "_id")).await.is_err(), "a system column");
-    ask(rename("y", "z")).await.unwrap();
-    assert_eq!(s.catalog.recipes(t).await.unwrap()[0].column_name, "z");
-    let live = async || s.catalog.files(t, s.catalog.head(t).await.unwrap().unwrap()).await.unwrap();
-    let before: Vec<FileId> = live().await.iter().map(|f| f.id).collect();
-    ask(rename("x", "w")).await.unwrap(); // an input column: its Lance field, in place
-    assert!(live().await.iter().all(|f| !before.contains(&f.id)), "fresh ids: every reader of t recomputes");
-    let stored = crate::scan::fragment_schema(&s.store, &s.catalog, t).await.unwrap().unwrap();
-    assert!(stored.field_with_name("w").is_ok() && stored.field_with_name("x").is_err(), "{stored:?}");
-    ask(Rpc::DeleteRecipe { table: "t".into(), column: "z".into() }).await.unwrap();
-    assert!(s.catalog.recipes(t).await.unwrap().is_empty());
-    s.claims.lock().unwrap().insert((t, "w".into()), (JobId(9), Key([1; 16])));
-    let busy = ask(Rpc::Rename { old: "t".into(), new: "u".into() }).await;
-    assert!(matches!(busy, Err(ControlError::Fault(Error::Conflict(_)))), "a running job writes t");
-    s.claims.lock().unwrap().clear();
-    ask(Rpc::Rename { old: "t".into(), new: "u".into() }).await.unwrap();
-    ask(Rpc::Drop { name: "u".into() }).await.unwrap();
-    assert_eq!(s.catalog.table_id("u").await.unwrap(), None);
-}
-
-#[tokio::test]
 async fn drop_cache_retires_the_ops_cells_so_the_next_reader_computes() {
     let (c, _store) = coordinator().await;
     let (s, t, key) = (&c.0, c.0.table("t").await.unwrap(), Key([7; 16]));
@@ -167,7 +137,8 @@ async fn drop_cache_retires_the_ops_cells_so_the_next_reader_computes() {
     };
     s.catalog.put(&[op(key, "f"), op(Key([8; 16]), "g")]).await.unwrap();
     let head = s.catalog.head(t).await.unwrap();
-    let ask = async |name: &str| c.control(Rpc::Drop { name: name.into() }, vec![]).await.map(|a| a.reply);
+    let ask =
+        async |name: &str| c.control(Rpc::Gc { target: Some(name.into()) }, vec![]).await.map(|a| a.reply);
     assert!(matches!(ask("cache:nope").await, Err(ControlError::Fault(Error::NotFound(_)))));
     ask("cache:g").await.unwrap();
     assert_eq!(s.catalog.cell_runs(&[key]).await.unwrap().len(), 1, "another op's drop keeps f's cells");
@@ -216,7 +187,12 @@ async fn a_client_locates_a_blob_and_reads_a_range_of_it() {
 #[tokio::test]
 async fn client_append_by_write_grant() {
     let (c, _store) = coordinator().await;
-    let Reply::Write(w) = c.control(Rpc::Append { table: "t".into() }, vec![]).await.unwrap().reply else {
+    let Reply::Write(w) = c
+        .control(Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false }, vec![])
+        .await
+        .unwrap()
+        .reply
+    else {
         panic!("a write grant")
     };
     let f = format!("f{}", w.ids.start);
@@ -247,7 +223,9 @@ async fn client_append_by_write_grant() {
     };
     fg_testkit::eventually(std::time::Duration::from_secs(5), ended).await;
     // A grant whose publish stream never opens ends within the lease TTL; it holds no intake.
-    let ask = || c.control(Rpc::Append { table: "t".into() }, vec![]);
+    let ask = || {
+        c.control(Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false }, vec![])
+    };
     let Reply::Write(unused) = ask().await.unwrap().reply else { panic!("a write grant") };
     let held = async || c.0.intake.lock().unwrap().job(unused.generation).is_some();
     fg_testkit::eventually(std::time::Duration::from_secs(5), async || !held().await).await;
@@ -277,26 +255,15 @@ async fn tokens_are_checked_minted_and_revoked() {
 }
 
 #[tokio::test]
-async fn a_writer_over_a_missing_input_column_is_refused_before_its_table_exists() {
+async fn check_refuses_missing_input_column() {
     let (c, _store) = coordinator().await;
     let graph = |reads: &str| {
         let (mut g, f) = (GraphSpec::default(), OpSpec::new("f", Key([7; 16]), "python", "m:f"));
         g.column("t", "y", &f, &[reads]);
         g.encode()
     };
-    let define = |reads: &str| {
-        let (table, source, column, ir) = ("o".into(), "t".into(), Some("y".into()), graph(reads));
-        Rpc::DefineWriter { table, source, column, options: Default::default(), ir }
-    };
     assert!(c.control(Rpc::Check { ir: graph("nope") }, vec![]).await.is_err(), "t[y] = f(t.nope)");
     c.control(Rpc::Check { ir: graph("x") }, vec![]).await.unwrap();
-    let refused = c.control(define("nope"), vec![]).await.is_err();
-    assert!(
-        refused && c.0.catalog.table_id("o").await.unwrap().is_none(),
-        "t has no nope: nothing is created"
-    );
-    c.control(define("x"), vec![]).await.unwrap(); // y is defined, not yet computed: definable
-    assert!(c.0.catalog.table_id("o").await.unwrap().is_some());
 }
 
 #[tokio::test]
@@ -312,7 +279,7 @@ async fn diagram_gc_and_retention() {
     let ask = async |rpc| c.control(rpc, vec![]).await.unwrap().reply;
     let Reply::Diagram(d) = ask(Rpc::Diagram { ir: g.encode() }).await else { panic!() };
     assert!(d.contains("\"t\"") || d.contains("t.y"), "{d}");
-    ask(Rpc::Delete { table: "t".into(), ids: vec!["a".into()] }).await;
+    ask(Rpc::Delete { source_id: "t".into(), ids: vec!["a".into()] }).await;
     let Reply::Gc(_report) = ask(Rpc::Gc { target: Some("t".into()) }).await else { panic!() };
 }
 
@@ -393,31 +360,4 @@ async fn secrets_and_store_keys_seal_under_the_state_key() {
         panic!()
     };
     assert!(ls.contains("s3://b") && ls.contains("\"secret\":true") && !ls.contains("SK-secret"), "{ls}");
-}
-
-#[tokio::test]
-async fn define_writer_persists_table_options() {
-    let (c, _store) = coordinator().await;
-    let mut g = GraphSpec::default();
-    g.column("t", "y", &OpSpec::new("emit", Key([4; 16]), "python", "m:emit"), &["x"]);
-    let options = fg_model::rpc::TableOptions {
-        disk_cache: Some(false),
-        doc: Some("derived table doc".into()),
-        ..Default::default()
-    };
-    c.control(
-        Rpc::DefineWriter {
-            table: "derived".into(),
-            source: "t".into(),
-            column: Some("y".into()),
-            options,
-            ir: g.encode(),
-        },
-        vec![],
-    )
-    .await
-    .unwrap();
-    let tbl = c.0.catalog.tables().await.unwrap().into_iter().find(|t| t.name == "derived").unwrap();
-    assert!(!tbl.disk_cache, "DefineWriter must persist disk_cache=false");
-    assert_eq!(tbl.doc.as_deref(), Some("derived table doc"));
 }

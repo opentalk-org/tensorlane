@@ -172,11 +172,6 @@
         "command": "tlane.showJobErrors",
         "title": "Fieldgraph: Show Job Errors",
         "icon": "$(error)"
-      },
-      {
-        "command": "tlane.renameTable",
-        "title": "Fieldgraph: Rename Table (fg table mv)",
-        "icon": "$(edit)"
       }
     ],
     "menus": {
@@ -238,11 +233,6 @@
         {
           "command": "tlane.showJobErrors",
           "when": "view == tlane.jobsView && viewItem =~ /^tlane\\.job/",
-          "group": "navigation"
-        },
-        {
-          "command": "tlane.renameTable",
-          "when": "view == tlane.tablesView && (viewItem == tlane.table || viewItem == tlane.orphan)",
           "group": "navigation"
         }
       ]

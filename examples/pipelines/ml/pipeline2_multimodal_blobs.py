@@ -14,6 +14,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
@@ -194,8 +196,8 @@ def main() -> None:
 
         p = fg.project("p2_multimodal_blobs", store=os.path.join(tmp, "store"))
         ns = "p2_multimodal_blobs.pipeline2_multimodal_blobs"
-        p.append(f"{ns}.media", rows)
-        p.append(f"{ns}.zip_test", [{"id": "z1", "label": "smoke"}])
+        p.append(_LANE, f"{ns}.media", rows)
+        p.append(_LANE, f"{ns}.zip_test", [{"id": "z1", "label": "smoke"}])
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -204,18 +206,18 @@ def main() -> None:
 
         job_a = p.run_lane(TRUN_PATH, target="phase_a").wait(60)
         assert job_a.status == "succeeded", (
-            f"phase_a failed: {job_a.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
+            f"phase_a failed: {job_a.status}, errors={p.sql(_LANE, 'SELECT * FROM fg.errors').to_pylist()}"
         )
-        m_rows = {r["_id"]: r for r in p.sql(f"SELECT * FROM {ns}.media ORDER BY _pos").to_pylist()}
+        m_rows = {r["_id"]: r for r in p.sql(_LANE, f"SELECT * FROM {ns}.media ORDER BY _pos").to_pylist()}
         for mid, raw in expected_bytes.items():
             assert m_rows[mid]["rinfo"]["full_sha"] == _sha(raw)
         assert m_rows["m_large"]["binfo"]["f0_sha"] == _sha(frame0_bytes)
 
         job_z = p.run_lane(TRUN_PATH, target="zip_check").wait(60)
         assert job_z.status == "succeeded", (
-            f"zip_check failed: {job_z.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
+            f"zip_check failed: {job_z.status}, errors={p.sql(_LANE, 'SELECT * FROM fg.errors').to_pylist()}"
         )
-        z_rows = p.sql(f"SELECT _id, txt FROM {ns}.zip_test").to_pylist()
+        z_rows = p.sql(_LANE, f"SELECT _id, txt FROM {ns}.zip_test").to_pylist()
         assert z_rows[0]["txt"] == "zip:z1"
         print(f"MULTIMODAL BLOBS FINISHED in {time.monotonic() - t0:.2f}s (media={len(m_rows)}, zip={z_rows[0]['txt']})")
 

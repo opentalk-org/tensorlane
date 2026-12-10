@@ -162,7 +162,8 @@ fn id_join_fails_same_job_duplicates_and_upserts_across_jobs() {
 async fn a_round_validates_only_while_it_holds_its_tables() {
     // R1-4: an edit holding `t` must not commit between a round's `_id` and type checks and its commit.
     let (c, _store) = crate::leases::tests::coordinator().await;
-    let rpc = fg_model::wire::Rpc::Append { table: "t".into() };
+    let rpc =
+        fg_model::wire::Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false };
     let fg_model::wire::Reply::Write(w) = c.control(rpc, vec![]).await.unwrap().reply else { panic!() };
     let edit = c.0.locks.lock([w.table]).await;
     // A part with an `_id`, which validation looks up in the table.
@@ -189,7 +190,12 @@ async fn a_compaction_keeps_a_job_void_committed_after_it_read() {
     let (s, x) = (&c.0, Arc::new(arrow_array::Int64Array::from(vec![3, 4])) as arrow_array::ArrayRef);
     let id = Arc::new(arrow_array::StringArray::from(vec!["c", "d"])) as arrow_array::ArrayRef;
     let more = arrow_array::RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
-    c.control(fg_model::rpc::Rpc::Append { table: "t".into() }, vec![more]).await.unwrap();
+    c.control(
+        fg_model::rpc::Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+        vec![more],
+    )
+    .await
+    .unwrap();
     let t = s.catalog.table_id("t").await.unwrap().unwrap();
     let head = s.catalog.head(t).await.unwrap().unwrap();
     let (files, read) =
@@ -260,7 +266,16 @@ async fn work_per_round_stays_flat_as_files_grow() {
                 Arc::new(arrow_array::StringArray::from(vec![format!("{round}-{i}")]));
             let x: arrow_array::ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![i]));
             let rows = arrow_array::RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
-            c.control(fg_model::rpc::Rpc::Append { table: "t".into() }, vec![rows]).await.unwrap();
+            c.control(
+                fg_model::rpc::Rpc::Append {
+                    source_id: "t".into(),
+                    options: Default::default(),
+                    replace: false,
+                },
+                vec![rows],
+            )
+            .await
+            .unwrap();
         }
         s.faults.take_requests();
         let taken = vec![((GenId(1), t), vec![pending(round)])];
@@ -279,7 +294,12 @@ async fn a_rounds_id_probe_reads_only_the_versions_its_ids_hit() {
         let id: arrow_array::ArrayRef = Arc::new(arrow_array::StringArray::from(vec![format!("r{i}")]));
         let x: arrow_array::ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![i]));
         let rows = arrow_array::RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
-        c.control(fg_model::rpc::Rpc::Append { table: "t".into() }, vec![rows]).await.unwrap();
+        c.control(
+            fg_model::rpc::Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+            vec![rows],
+        )
+        .await
+        .unwrap();
     }
     let ids = ["r3", "r40", "new"]
         .map(|id| (fg_logic::keys::id_hash(id), (Pos::default(), Row { file: FileId(1), row: 0 })));
@@ -304,7 +324,12 @@ async fn a_rounds_id_probe_reads_pages_only_on_a_bloom_hit() {
             Arc::new(arrow_array::StringArray::from_iter_values((0..4000).map(|i| format!("{round}-{i}"))));
         let x: arrow_array::ArrayRef = Arc::new(arrow_array::Int64Array::from_iter_values(0..4000));
         let rows = arrow_array::RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
-        c.control(fg_model::rpc::Rpc::Append { table: "t".into() }, vec![rows]).await.unwrap();
+        c.control(
+            fg_model::rpc::Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+            vec![rows],
+        )
+        .await
+        .unwrap();
         let new = (0..200).map(|i| fg_logic::keys::id_hash(&format!("new-{round}-{i}")));
         let ids = new.map(|k| (k, (Pos::default(), Row { file: FileId(1), row: 0 }))).collect();
         let part = Part { generation: GenId(1), table: t, seq: 1, ..Part::default() };
@@ -330,8 +355,13 @@ async fn a_rounds_id_probe_skips_rows_a_committed_delete_removed() {
             Arc::new(arrow_array::Int64Array::from_iter_values(0..ids.len() as i64));
         let id: arrow_array::ArrayRef = Arc::new(arrow_array::StringArray::from(ids));
         let rows = arrow_array::RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
-        c.control(fg_model::rpc::Rpc::Append { table: "t".into() }, vec![rows]).await.unwrap();
-        let delete = fg_model::rpc::Rpc::Delete { table: "t".into(), ids: vec![gone.into()] };
+        c.control(
+            fg_model::rpc::Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+            vec![rows],
+        )
+        .await
+        .unwrap();
+        let delete = fg_model::rpc::Rpc::Delete { source_id: "t".into(), ids: vec![gone.into()] };
         c.control(delete, vec![]).await.unwrap();
     }
     let ids = ["r1", "r2", "r3"]

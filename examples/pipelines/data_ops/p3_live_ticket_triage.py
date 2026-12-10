@@ -31,6 +31,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 # ── Metrics helpers ─────────────────────────────────────────────────────────────
@@ -59,7 +61,7 @@ def wait_until(pred, timeout_s: float = 25.0, poll_s: float = 0.05):
 
 def summarize_job(p: fg.Project, job: fg.Job, label: str, wall_s: float) -> dict:
     calls = p.sql(
-        """
+        _LANE, """
         SELECT op,
                count(*) AS n_calls,
                coalesce(sum(rows_in), 0) AS rows_in,
@@ -75,7 +77,7 @@ def summarize_job(p: fg.Project, job: fg.Job, label: str, wall_s: float) -> dict
         [job.id],
     ).to_pylist()
     errs = p.sql(
-        "SELECT op, error_type, count(*) AS n FROM fg.errors WHERE job = $1 GROUP BY op, error_type",
+        _LANE, "SELECT op, error_type, count(*) AS n FROM fg.errors WHERE job = $1 GROUP BY op, error_type",
         [job.id],
     ).to_pylist()
     total_calls = sum(c["n_calls"] for c in calls)
@@ -347,7 +349,7 @@ def main() -> None:
         t_def = time.perf_counter()
         init_tickets = make_tickets(0, 30, seed=7, spam_ratio=0.15)
         p = fg.project("live_ticket_triage", store=str(store_dir))
-        p.replace("live_ticket_triage.p3_live_ticket_triage.tickets", init_tickets)
+        p.replace(_LANE, "live_ticket_triage.p3_live_ticket_triage.tickets", init_tickets)
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TRUN_PATH)
@@ -360,7 +362,7 @@ def main() -> None:
         report["phases"].append(summarize_job(p, j_batch, "Phase 2: iterative_batch_reclassify", time.perf_counter() - t1))
 
         t2 = time.perf_counter()
-        p.append("live_ticket_triage.p3_live_ticket_triage.tickets", make_tickets(30, 15, seed=200, spam_ratio=0.12))
+        p.append(_LANE, "live_ticket_triage.p3_live_ticket_triage.tickets", make_tickets(30, 15, seed=200, spam_ratio=0.12))
         j_inc = p.run_lane(TRUN_PATH, target="iterative_batch_reclassify").wait(60)
         report["phases"].append(summarize_job(p, j_inc, "Phase 3: incremental_append_15", time.perf_counter() - t2))
 

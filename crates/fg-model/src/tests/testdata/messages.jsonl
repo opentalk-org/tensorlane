@@ -8,10 +8,9 @@
 {"Mark":{"Settled":9}}
 {"Device":{"id":1,"device":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"handle":[9,9],"offset":0,"len":32,"dtype":"float32","shape":[2,4],"strides":[4,1]}}
 {"Release":1}
-{"Rpc":{"Define":{"table":"t","options":{"store":null,"index":[],"doc":null,"disk_cache":null}}}}
-{"Rpc":{"Append":{"table":"t"}}}
-{"Rpc":{"Update":{"table":"t","id":"b"}}}
-{"Rpc":{"Delete":{"table":"t","ids":["a"]}}}
+{"Rpc":{"Append":{"source_id":"t"}}}
+{"Rpc":{"Update":{"source_id":"t","id":"b"}}}
+{"Rpc":{"Delete":{"source_id":"t","ids":["a"]}}}
 {"Rpc":{"Run":{"ir":[1,2],"options":{"follow":false,"refresh":["embed"],"slices":[{"op":"embed","sql":"SELECT * FROM t WHERE x > ?","params":"[1]","rows":"Also"}],"keep":["old"],"limit":5,"name":"nightly"},"workers":[{"name":"gpu","ops":[{"op":"embed","graph":null},{"op":"train","graph":"g"}],"env":"env.lock","cpu":2.5,"gpu":1.0,"memory":"8G","count":2,"hosts":["h1"]}],"meta":{"bundle":"b1","lock":"02020202020202020202020202020202","git_commit":"abc","git_dirty_hash":null,"client_host":"laptop","targets":["t"]}}}}
 {"Rpc":{"Wait":{"job":"job-3","timeout_ms":1500}}}
 {"Rpc":{"Sql":{"query":"SELECT ?","params":"[1]","ir":[1,2]}}}
@@ -25,13 +24,7 @@
 {"Ended":{"generation":1,"last":[[3,2],[4,1]],"outcome":"Done"}}
 {"Fence":{"generation":1,"frontier":[[3,2]]}}
 {"Rpc":{"Open":{"project":"p","store":null}}}
-{"Rpc":{"Declare":{"table":"t","options":{"store":"s3://b","index":["x"],"doc":"d","disk_cache":false}}}}
-{"Rpc":{"DefineWriter":{"table":"m","source":"t","column":null,"options":{"store":"s3://b","index":["x"],"doc":"d","disk_cache":false},"ir":[1]}}}
-{"Rpc":{"DefineView":{"name":"v","sql":"SELECT 1","params":"{}"}}}
-{"Rpc":{"DeleteRecipe":{"table":"t","column":"y"}}}
-{"Rpc":{"RenameColumn":{"table":"t","old":"y","new":"z"}}}
-{"Rpc":{"Rename":{"old":"t","new":"u"}}}
-{"Rpc":{"Drop":{"name":"cache:embed"}}}
+{"Rpc":{"Gc":{"target":"cache:f"}}}
 {"Rpc":{"Status":{"job":"job-3"}}}
 {"Rpc":{"Cancel":{"job":"job-3"}}}
 {"Rpc":{"Pin":{"job":"job-3"}}}

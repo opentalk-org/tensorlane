@@ -72,9 +72,8 @@ pub(crate) fn query(name: &str, m: &ArgMatches) -> Result<String> {
                  WHERE job = {job} GROUP BY error_type ORDER BY count DESC, exception{limit}"
             ),
             Some(_) => format!(
-                "SELECT d.table_name AS dataset, count(*) AS count FROM fg.errors e JOIN \
-                 (SELECT DISTINCT r.table_name, o.name FROM fg.recipes r JOIN fg.ops o ON o.op_key = r.op_key) d \
-                 ON d.name = e.op WHERE e.job = {job} GROUP BY d.table_name ORDER BY count DESC, dataset{limit}"
+                "SELECT e.op AS dataset, count(*) AS count FROM fg.errors e \
+                 WHERE e.job = {job} GROUP BY e.op ORDER BY count DESC, dataset{limit}"
             ),
             None => format!(
                 "SELECT op, error_type, message, _id, time FROM fg.errors WHERE job = {job} ORDER BY time{limit}"

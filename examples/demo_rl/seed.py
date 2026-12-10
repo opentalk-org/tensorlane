@@ -88,9 +88,10 @@ def seed_project(store: str | None = None) -> None:
         ),
     ]
 
-    p.append("seed_queries", queries)
-    p.append("gold_eval", gold_rows)
-    p.append("rl_prompts", prompts)
+    lane = str(pathlib.Path(__file__).with_name("dev.trun"))
+    p.append(lane, "seed_queries", queries)
+    p.append(lane, "gold_eval", gold_rows)
+    p.append(lane, "rl_prompts", prompts)
     print(
         f"Seeded demo_rl at {resolved_store}: "
         f"{len(queries)} queries, {len(gold_rows)} gold_eval WAVs, {len(prompts)} rl_prompts."

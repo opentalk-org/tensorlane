@@ -217,7 +217,11 @@ async fn a_part_that_read_an_append_which_then_fails_is_dropped_and_relet() {
     run(&c).await;
     let n = node(&c).await;
     let (lease_stream, l) = lease(&n).await;
-    let append = c.control(Rpc::Append { table: "t".into() }, vec![]).await.unwrap().reply;
+    let append = c
+        .control(Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false }, vec![])
+        .await
+        .unwrap()
+        .reply;
     let fg_model::wire::Reply::Write(w) = append else { panic!("a write grant") };
     let (client, link) = fg_link::pair(fg_link::Carrier::Mem(fg_link::Faults::default())).await.unwrap();
     let served = c.clone();

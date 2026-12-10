@@ -320,7 +320,7 @@ async fn gate_2b_runtime_rename_zero_worker_calls_and_o1_skip() {
         .await
         .unwrap();
     let embed = fg_embed::Embed::open(fg_embed::Config::new(store.clone(), restored.clone())).await.unwrap();
-    embed.rpc(fg_model::rpc::Rpc::Drop { name: "cache:dbl".into() }, vec![]).await.unwrap();
+    embed.rpc(fg_model::rpc::Rpc::Gc { target: Some("cache:dbl".into()) }, vec![]).await.unwrap();
     let after_drop = restored.ve().supergroup_done_batch(&[(sg, eh2, mask, 0)]).await.unwrap();
     assert!(
         !after_drop[0].is_complete(1),

@@ -133,7 +133,7 @@ async fn shape_requests_match_requests_md() {
         let define = |table: &str, index: &[&str]| {
             let options =
                 TableOptions { index: index.iter().map(|c| c.to_string()).collect(), ..Default::default() };
-            Rpc::Define { table: table.into(), options }
+            Rpc::Append { source_id: table.into(), options, replace: true }
         };
         let run = async |g: &GraphSpec| {
             let state = p.wait(&p.run(g).await.unwrap()).await.unwrap();
@@ -150,8 +150,14 @@ async fn shape_requests_match_requests_md() {
         }
         // The edit before a resumed rerun is counted by its own row (`edit.*`).
         match row {
-            "resume.append" => rpc(Rpc::Append { table: "t".into() }, rows(100..110)).await,
-            "resume.edit" => rpc(Rpc::Update { table: "t".into(), id: "k55".into() }, edited()).await,
+            "resume.append" => {
+                rpc(
+                    Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+                    rows(100..110),
+                )
+                .await
+            }
+            "resume.edit" => rpc(Rpc::Update { source_id: "t".into(), id: "k55".into() }, edited()).await,
             _ => {}
         }
         let take = |p: &Embed| {

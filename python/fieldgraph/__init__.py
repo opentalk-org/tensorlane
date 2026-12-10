@@ -13,9 +13,7 @@ _EXPORTS = {
     "Job": "fieldgraph.project",
     "PermissionDenied": "fieldgraph.project",
     "Project": "fieldgraph.project",
-    "RecipeConflict": "fieldgraph.project",
     "Result": "fieldgraph.project",
-    "TableExistsError": "fieldgraph.project",
     "VersionGone": "fieldgraph.project",
     "project": "fieldgraph.project",
 }

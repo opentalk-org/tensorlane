@@ -69,7 +69,10 @@ async fn local_requests_match_requests_md() {
     let argv = vec!["/bin/sh".into(), "-c".into(), quiet];
     let (deadline, data, mut over) = (Duration::from_secs(10), "tables/1/data/", vec![]);
     for row in ROWS.split_whitespace() {
-        let (s, append) = (TempStore::default(), Rpc::Append { table: "t".into() });
+        let (s, append) = (
+            TempStore::default(),
+            Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+        );
         let db = s.dir.path().join("catalog.sqlite");
         let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
         let mut config = Config::new(store, Catalog::open(db.to_str().unwrap()).await.unwrap());
@@ -84,7 +87,8 @@ async fn local_requests_match_requests_md() {
         eventually(deadline, async || transactions(&db) > tx).await;
         let mut opened = state(&s, &db, &p);
         opened.0.tx -= tx;
-        let define = |table: &str| Rpc::Define { table: table.into(), options: Default::default() };
+        let define =
+            |table: &str| Rpc::Append { source_id: table.into(), options: Default::default(), replace: true };
         if row != "open" {
             rpc(define("t"), rows(0..100)).await;
         }
@@ -100,8 +104,8 @@ async fn local_requests_match_requests_md() {
             "open" => (before, after) = ((Counts::default(), before.1, vec![]), Some(opened)),
             "table.create" => rpc(define("u"), rows(0..100)).await,
             "edit.append" => rpc(append, rows(100..101)).await,
-            "edit.update" => rpc(Rpc::Update { table: "t".into(), id: "k5".into() }, rows(5..6)).await,
-            "edit.delete" => rpc(Rpc::Delete { table: "t".into(), ids: vec!["k5".into()] }, vec![]).await,
+            "edit.update" => rpc(Rpc::Update { source_id: "t".into(), id: "k5".into() }, rows(5..6)).await,
+            "edit.delete" => rpc(Rpc::Delete { source_id: "t".into(), ids: vec!["k5".into()] }, vec![]).await,
             "table.sync" => rpc(define("t"), rows(1..101)).await,
             "table.same" => rpc(define("t"), rows(0..100)).await,
             "run.submit" => {

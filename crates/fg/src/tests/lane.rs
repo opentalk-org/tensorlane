@@ -471,9 +471,12 @@ async fn live_scoped_sql_uses_unified_runtime() {
     )
     .unwrap();
     let p = Embed::open(Config::at(store_dir.to_str().unwrap()).await.unwrap()).await.unwrap();
-    p.rpc(fg_model::rpc::Rpc::Define { table: src_id, options: Default::default() }, vec![batch])
-        .await
-        .unwrap();
+    p.rpc(
+        fg_model::rpc::Rpc::Append { source_id: src_id, options: Default::default(), replace: true },
+        vec![batch],
+    )
+    .await
+    .unwrap();
     drop(p);
 
     let m = parse(&[

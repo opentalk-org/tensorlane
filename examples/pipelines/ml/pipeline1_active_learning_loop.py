@@ -26,6 +26,8 @@ import numpy as np
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 # ── Dataclasses & Helpers ───────────────────────────────────────────────────────
 
 
@@ -253,7 +255,7 @@ def main() -> None:
         p = fg.project("p1_rl", store=store)
         ns = "p1_rl.pipeline1_active_learning_loop"
         seeds = make_seeds()
-        p.append(f"{ns}.seed_data", seeds)
+        p.append(_LANE, f"{ns}.seed_data", seeds)
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -263,12 +265,12 @@ def main() -> None:
         job = p.run_lane(TRUN_PATH, target="rl_initial").wait(60)
         print(f"[run rl_initial] status={job.status} in {time.monotonic() - t_start:.2f}s")
         assert job.status == "succeeded", (
-            f"job failed: {job.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
+            f"job failed: {job.status}, errors={p.sql(_LANE, 'SELECT * FROM fg.errors').to_pylist()}"
         )
 
         ref_pols, _ref_evals, ref_res = reference_simulate(seeds, max_steps=4, batch_per_step=4)
         pol_rows = p.sql(
-            f"SELECT _id, step, weights, bias FROM {ns}.policy_raw WHERE _id LIKE 'pol-%' ORDER BY _pos"
+            _LANE, f"SELECT _id, step, weights, bias FROM {ns}.policy_raw WHERE _id LIKE 'pol-%' ORDER BY _pos"
         ).to_pylist()
         assert len(pol_rows) == len(ref_pols), f"expected {len(ref_pols)} policies, got {len(pol_rows)}"
 

@@ -75,10 +75,15 @@ fn rows(from: i64, n: i64) -> RecordBatch {
 /// Table `name` (`index=` on `x`) of `fragments` fragments of 4 rows, from row `from`.
 async fn table(e: &Env, name: &str, from: i64, fragments: i64) {
     let options = TableOptions { index: vec!["x".into()], ..Default::default() };
-    let define = Rpc::Define { table: name.into(), options };
+    let define = Rpc::Append { source_id: name.into(), options, replace: true };
     e.p.rpc(define, vec![rows(from, 4)]).await.unwrap();
     for f in 1..fragments {
-        e.p.rpc(Rpc::Append { table: name.into() }, vec![rows(from + 4 * f, 4)]).await.unwrap();
+        e.p.rpc(
+            Rpc::Append { source_id: name.into(), options: Default::default(), replace: false },
+            vec![rows(from + 4 * f, 4)],
+        )
+        .await
+        .unwrap();
     }
 }
 
@@ -165,7 +170,12 @@ async fn compaction_swaps_files_and_remaps_entries_in_one_txn() {
     );
     assert!(texts(&e.p, &read).await.iter().all(|r| r == "0"), "the rerun reads nothing");
     // `_id` entries remap: appending a known id is refused, naming it, so it is found.
-    let known = e.p.rpc(Rpc::Append { table: "t".into() }, vec![rows(5, 1)]).await;
+    let known =
+        e.p.rpc(
+            Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+            vec![rows(5, 1)],
+        )
+        .await;
     assert!(known.is_err_and(|e| e.to_string().contains("r5")), "r5 is found through the new files");
     assert_eq!(count(&e.p, "t").await, 48);
     // `index=` entries remap: a lookup reads index pages, not all rows.
@@ -183,7 +193,12 @@ async fn compaction_never_touches_a_fragment_under_an_open_lease() {
     let leased: Vec<_> =
         files(&e, t).await.iter().filter(|f| f.column_name.is_none()).map(|f| f.id).collect();
     for f in 0..10 {
-        e.p.rpc(Rpc::Append { table: "t".into() }, vec![rows(100 + 4 * f, 4)]).await.unwrap();
+        e.p.rpc(
+            Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+            vec![rows(100 + 4 * f, 4)],
+        )
+        .await
+        .unwrap();
     }
     let v = compacted(&e, "t").await;
     let retired: Vec<_> = files(&e, t).await.into_iter().filter(|f| f.retired == Some(v as i64)).collect();
@@ -191,7 +206,7 @@ async fn compaction_never_touches_a_fragment_under_an_open_lease() {
     std::fs::write(&e.gate, "").unwrap();
     assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded, "the open lease commits its cells");
     // A void of a row in a fragment compaction skipped still lands.
-    e.p.rpc(Rpc::Delete { table: "t".into(), ids: vec!["r1".into()] }, vec![]).await.unwrap();
+    e.p.rpc(Rpc::Delete { source_id: "t".into(), ids: vec!["r1".into()] }, vec![]).await.unwrap();
     assert_eq!(count(&e.p, "t WHERE _id = 'r1'").await, 0);
     assert_eq!(count(&e.p, "t WHERE y IS NOT NULL").await, 7, "the lease's cells on fragments 1 and 2");
 }
@@ -205,7 +220,10 @@ async fn system_ops_do_not_delay_user_leases() {
     // The append brings t a system op (its fragment lacks index runs), and reads t to do so (an
     // append upserts); then t's writes stall, so that op, or one ahead of it, stays in flight.
     let t_grp = fg_model::edge::group_path(e.cat.ve().source_groups("t").await.unwrap()[0].group);
-    let append = e.p.rpc(Rpc::Append { table: "t".into() }, vec![rows(4 * AT, 4)]);
+    let append = e.p.rpc(
+        Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+        vec![rows(4 * AT, 4)],
+    );
     tokio::time::timeout(DEADLINE, append).await.expect("an append never waits on a system op").unwrap();
     e.s.faults.inject(Op::Get, &t_grp, Action::Block);
     eventually(DEADLINE, async || e.s.faults.blocked() > 0).await;

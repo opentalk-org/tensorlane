@@ -21,7 +21,7 @@ pub(crate) enum Cmd {
         /// Job ID or path to .tlane/.trun file
         job: String,
     },
-    /// Manage tables and rows (append, upsert, delete, mv, trace)
+    /// Manage tables and rows (append, upsert, delete, trace)
     #[command(subcommand)]
     Table(Table),
     /// Manage and inspect jobs (wait, cancel, retry, tag, errors, graph)
@@ -48,16 +48,7 @@ pub(crate) enum Cmd {
 }
 
 #[derive(Subcommand, Clone, PartialEq, Debug)]
-pub(crate) enum Table {
-    /// Rename a table in the catalog (instant metadata-only move)
-    #[command(visible_alias = "rename")]
-    Mv {
-        /// Existing table name
-        old: String,
-        /// New table name
-        new: String,
-    },
-}
+pub(crate) enum Table {}
 
 #[derive(Subcommand, Clone, PartialEq, Debug)]
 pub(crate) enum Job {
@@ -207,7 +198,7 @@ impl Cmd {
                 Rpc::Sql { query: sql.unwrap_or(query), params: "null".into(), ir: None }
             }
             Cmd::Status { job } => Rpc::Status { job: id(job)? },
-            Cmd::Table(Table::Mv { old, new }) => Rpc::Rename { old, new },
+            Cmd::Table(t) => match t {},
             Cmd::Job(Job::Wait { job, timeout }) => {
                 Rpc::Wait { job: id(job)?, timeout_ms: timeout.map(|t| (t * 1e3) as u64) }
             }

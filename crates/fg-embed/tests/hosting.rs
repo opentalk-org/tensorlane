@@ -78,7 +78,11 @@ fn a_host_that_exits_hands_over_between_requests() {
         let done = done.clone();
         async move {
             for i in 0..200 {
-                let rpc = fg_model::wire::Rpc::Append { table: "t".into() };
+                let rpc = fg_model::wire::Rpc::Append {
+                    source_id: "t".into(),
+                    options: Default::default(),
+                    replace: false,
+                };
                 other.rpc(rpc, vec![rows(&[&format!("r{i}")])]).await?;
                 done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }

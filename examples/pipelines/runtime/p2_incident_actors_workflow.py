@@ -45,6 +45,8 @@ from typing import NotRequired, TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(pathlib.Path(__file__).with_suffix(".trun"))
 
 
@@ -58,7 +60,7 @@ def fmt_phase(name: str, dt: float, extra: str = "") -> None:
 
 def query_job_stats(p: fg.Project, job_id: str) -> dict:
     calls = p.sql(
-        """
+        _LANE, """
         SELECT op,
                count(*) AS n_calls,
                sum(rows_in) AS rows_in,
@@ -75,7 +77,7 @@ def query_job_stats(p: fg.Project, job_id: str) -> dict:
         [job_id],
     ).to_pylist()
     errors = p.sql(
-        """
+        _LANE, """
         SELECT op, error_type, count(*) AS n_errors, max(attempts) AS max_attempts
         FROM fg.errors
         WHERE job = $1
@@ -750,7 +752,7 @@ def main() -> None:
 
         t0 = time.perf_counter()
         p = fg.project("incident_actors", store=store_dir)
-        p.replace("incident_actors.p2_incident_actors_workflow.alerts", make_alerts(0, 2_000))
+        p.replace(_LANE, "incident_actors.p2_incident_actors_workflow.alerts", make_alerts(0, 2_000))
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TRUN_PATH)
@@ -767,11 +769,11 @@ def main() -> None:
         print_job_stats("full_2000", j_full, query_job_stats(p, j_full.id))
 
         t0 = time.perf_counter()
-        p.append("incident_actors.p2_incident_actors_workflow.alerts", make_alerts(2_000, 200))
+        p.append(_LANE, "incident_actors.p2_incident_actors_workflow.alerts", make_alerts(2_000, 200))
         j_inc = p.run_lane(TRUN_PATH, target="full_2000").wait(60)
         fmt_phase("4. Append 200 + Incremental", time.perf_counter() - t0, f"status={j_inc.status}")
 
-        jobs = p.sql("SELECT id, name, status FROM fg.jobs ORDER BY submitted").to_pylist()
+        jobs = p.sql(_LANE, "SELECT id, name, status FROM fg.jobs ORDER BY submitted").to_pylist()
         print("\n[SUMMARY] Jobs:", json.dumps(jobs, indent=2), flush=True)
         print(f"[SUMMARY] Peak Client RSS: {rss_mb():.1f} MiB", flush=True)
 

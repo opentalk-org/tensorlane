@@ -1,51 +1,33 @@
 # Change what an op computes
 
-A transcript column counts characters and should count words. The agent edits the
-function under the same name and defines the column again. Fieldgraph gives the op a new
-key, recomputes that column and the steps downstream listed with it, and keeps the old
-results: reverting the edit later is a cache hit. A run that reads the column unlisted fails
-before it starts while the column holds the old code's cells, and names the run to make.
+Edit the Python op function in place and re-run the `.tlane`/`.trun` pipeline. Fieldgraph
+computes a new `fn_hash` from the normalized AST of reached functions + package versions,
+recomputes only affected edges, and keeps previous edges so reverting the edit is an O(1)
+cache hit.
 
 1. Find the op's code: `SELECT name, reaches[1] AS defined_by FROM fg.ops WHERE current`.
-   `defined_by` is `module.qualname=hash`. Edit that function in its file.
-2. Define the column with the edited function and run it:
+2. Edit the function in its `.py` file and run the `.tlane`/`.trun` pipeline:
 
 ```python
-from pathlib import Path
-
 import fieldgraph as fg
 
-
-def describe_text(path: Path) -> str:
-    """The number of words in a file."""
-    return f"{len(path.read_text().split())} words"
-
-
 p = fg.project("<name>", store="<store>")
-clips = p.table("clips")
-clips["text"] = fg.op(describe_text)(clips.audio)  # the same op name: its next version
-job = p.run(clips.text).wait()
+job = p.run_lane("pipeline.trun", target="clips").wait()
 print(job.status)
 ```
 
-3. Compare with the result before the edit, read at the job that wrote it (`fg.jobs`):
+3. Compare with an earlier run using `FOR VERSION AS OF`:
 
 ```sql
-SELECT cur._id, cur.text, old.text AS before FROM clips cur JOIN (SELECT _id, text FROM clips FOR VERSION AS OF '<earlier_job>') old ON cur._id = old._id LIMIT 20
+SELECT cur._id, cur.text, old.text AS before
+FROM clips cur
+JOIN (SELECT _id, text FROM clips FOR VERSION AS OF '<earlier_job>') old
+  ON cur._id = old._id
+LIMIT 20
 ```
 
-- `p.sql` reads each column under the recipe its own script defines. A session that still
-  holds the old definition reads NULL for the edited column; open the project again.
-- Keep the op's name. A new name makes a second op, and both look current to the next
-  agent.
-- Try an edit on a few rows first: `p.run(clips.text, limit=20)`. The full
-  `p.run(clips.text)` after it takes those 20 cells from the cache.
-- Changes that cannot change results keep the cache: batch size, workers, placement,
-  unrelated code and packages.
-- An edit that changes only some rows' results (a fix for Polish rows): recompute just
-  those, with the cells that read them, and keep the rest:
-  `pl = p.view("pl", "SELECT _id FROM clips WHERE lang = 'pl'", store=False)`, then
-  `p.run(clips, keep=[transcribe], refresh={transcribe: pl})`. Without `keep=` the other
-  rows recompute under the new code as usual. Per-row ops only; others refresh whole.
-- Remove what is abandoned: `del clips["text"]` removes a column's recipe and
-  `p.drop("name")` a table or view. Old versions stay readable until retention.
+- `p.sql(lane, query)` and `p.get(lane, ref)` resolve names strictly from `.tlane`/`.trun`.
+- Renaming any table or column in `.tlane` causes 0 recomputation and 0 data copy.
+- Try an edit on a few rows first: `p.run_lane("pipeline.trun", target="clips", limit=20)`.
+- Use `keep=["transcribe"]` to keep cached outputs for existing groups via `fn_keep` (`canon_fn`),
+  and `refresh=["transcribe"]` or `p.gc("cache:transcribe")` to force recomputation.

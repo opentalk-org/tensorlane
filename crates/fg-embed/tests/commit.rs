@@ -209,16 +209,6 @@ async fn late_round_orders_by_position() {
     e.define("a", &[("1", 1), ("2", 2)]).await;
     e.define("b", &[("3", 3), ("4", 4)]).await;
     let (mut from_a, mut from_b, links) = (GraphSpec::default(), GraphSpec::default(), e.p.links());
-    for source in ["a", "b"] {
-        let define = fg_model::rpc::Rpc::DefineWriter {
-            table: "merged".into(),
-            source: source.into(),
-            column: None,
-            options: Default::default(),
-            ir: GraphSpec::default().encode(),
-        };
-        e.p.rpc(define, vec![]).await.unwrap();
-    }
     from_a.write("merged", "a");
     from_b.write("merged", "b");
     // a's rows rank first, but its part (`publish/<gen>/<table>`) is held until b's commits.
@@ -244,12 +234,6 @@ async fn a_stale_writers_int_part_commits_as_float_after_another_writer_widens()
     let ids: ArrayRef = Arc::new(StringArray::from(vec!["3", "4"]));
     e.p.define("b", RecordBatch::try_from_iter([("_id", ids), ("x", floats)]).unwrap()).await.unwrap();
     let (mut from_a, mut from_b, links) = (GraphSpec::default(), GraphSpec::default(), e.p.links());
-    for source in ["a", "b"] {
-        let (table, source, ir) = ("merged".into(), source.into(), GraphSpec::default().encode());
-        let define =
-            fg_model::rpc::Rpc::DefineWriter { table, source, column: None, options: Default::default(), ir };
-        e.p.rpc(define, vec![]).await.unwrap();
-    }
     from_a.write("merged", "a");
     from_b.write("merged", "b");
     // a's lease starts on an empty table and writes ints; its part is held until b's floats commit.
@@ -282,7 +266,12 @@ async fn a_follow_join_over_a_column_takes_appended_rows() {
     let n = async || e.sql("SELECT CAST(count(z) AS VARCHAR) FROM v").await;
     eventually(DEADLINE, async || n().await == ["1"]).await;
     for table in ["t", "u"] {
-        e.p.rpc(Rpc::Append { table: table.into() }, vec![rows(&[("b", 5)])]).await.unwrap();
+        e.p.rpc(
+            Rpc::Append { source_id: table.into(), options: Default::default(), replace: false },
+            vec![rows(&[("b", 5)])],
+        )
+        .await
+        .unwrap();
     }
     eventually(DEADLINE, async || n().await == ["2"]).await;
     let failed = e.sql("SELECT CAST(count(*) AS VARCHAR) FROM fg.errors").await;
@@ -301,7 +290,7 @@ async fn a_follow_view_over_a_column_drops_a_deleted_row() {
     e.p.rpc(Rpc::Run(Box::new(submit)), vec![]).await.unwrap();
     let ids = async || e.sql("SELECT _id FROM v WHERE y IS NOT NULL ORDER BY _id").await;
     eventually(DEADLINE, async || ids().await == ["a", "b"]).await;
-    e.p.rpc(Rpc::Delete { table: "t".into(), ids: vec!["a".into()] }, vec![]).await.unwrap();
+    e.p.rpc(Rpc::Delete { source_id: "t".into(), ids: vec!["a".into()] }, vec![]).await.unwrap();
     let gone = async || ids().await == ["b"] || !e.sql("SELECT message FROM fg.errors").await.is_empty();
     eventually(DEADLINE, gone).await;
     assert_eq!(e.sql("SELECT message FROM fg.errors").await, Vec::<String>::new());
@@ -396,7 +385,12 @@ async fn a_1_to_n_op_over_a_column_of_rows_made_in_the_same_job_runs() {
     let job = e.p.run(&g).await.unwrap();
     assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded);
     assert_eq!(e.sql("SELECT CAST(count(*) AS VARCHAR) FROM w").await, ["4"], "w reads y as it is computed");
-    e.p.rpc(fg_model::wire::Rpc::Append { table: "t".into() }, vec![rows(&[("b", 2)])]).await.unwrap();
+    e.p.rpc(
+        fg_model::wire::Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+        vec![rows(&[("b", 2)])],
+    )
+    .await
+    .unwrap();
     let job = e.p.run(&g).await.unwrap();
     assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded, "a rerun takes the new row's branch");
     assert_eq!(e.sql("SELECT CAST(count(*) AS VARCHAR) FROM w").await, ["8"]);

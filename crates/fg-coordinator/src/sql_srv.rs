@@ -193,14 +193,15 @@ async fn register_pinned(
     }
     Ok(())
 }
-pub(crate) async fn query_with(
+pub(crate) async fn query_with_pending(
     store: &Store,
     catalog: &Catalog,
+    pending: &Pending,
     sql: &str,
     params: &Params,
 ) -> Result<Vec<RecordBatch>> {
-    let ctx = context(store, catalog).await?;
-    register_pinned(&ctx, store, catalog, &BTreeMap::new(), sql, params).await?;
+    let ctx = context_with(store, catalog, pending, &[]).await?;
+    register_pinned(&ctx, store, catalog, &pending.ve_tables, sql, params).await?;
     let text = gate_sql(&ctx, &sqltext::rewrite(sql, params)?, false).await?;
     ctx.sql(&text)
         .await
@@ -208,6 +209,14 @@ pub(crate) async fn query_with(
         .collect()
         .await
         .map_err(|e| Error::Failed(e.to_string()))
+}
+pub(crate) async fn query_with(
+    store: &Store,
+    catalog: &Catalog,
+    sql: &str,
+    params: &Params,
+) -> Result<Vec<RecordBatch>> {
+    query_with_pending(store, catalog, &Pending::default(), sql, params).await
 }
 pub(crate) async fn query(store: &Store, catalog: &Catalog, sql: &str) -> Result<Vec<RecordBatch>> {
     query_with(store, catalog, sql, &Params::None).await
@@ -266,30 +275,6 @@ pub(crate) async fn serve_raw(
     serve_inner(sc, sql, p, ls, pe, false).await
 }
 
-pub(crate) async fn define_view_as(
-    store: &Store,
-    catalog: &Catalog,
-    pending: &Pending,
-    name: &str,
-    sql: &str,
-    params: &str,
-) -> Result<(TableId, crate::catalog_put::CatalogEdit)> {
-    let p = Params::from_json(params)?;
-    let ctx = context_with(store, catalog, pending, &[]).await?;
-    let text = gate_sql(&ctx, &sqltext::rewrite(sql, &p)?, false).await?;
-    if let Err(e) = ctx.sql(&text).await {
-        let msg = e.to_string();
-        let unpop = msg.contains("not found")
-            && (catalog.tables().await?.iter().any(|t| msg.contains(&t.name))
-                || pending.views.iter().any(|(n, _, _)| msg.contains(n)));
-        if !unpop {
-            return Err(Error::Invalid(msg));
-        }
-    }
-    let def = classify::StoredView { sql: sql.into(), params: params.into() };
-    let definition = serde_json::to_string(&def).map_err(|e| Error::Invalid(e.to_string()))?;
-    catalog.viewed(name, definition).await
-}
 pub(crate) async fn view_pins(catalog: &Catalog) -> Result<BTreeSet<(TableId, u64)>> {
     let mut out = BTreeSet::new();
     for t in catalog.tables().await?.into_iter().filter(|t| t.kind == TableKind::View) {

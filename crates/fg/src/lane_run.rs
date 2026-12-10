@@ -25,8 +25,14 @@ pub(crate) async fn cmd_write(m: &ArgMatches, upsert: bool) -> Result<i32> {
     let rd = |p| std::fs::read_to_string(p).map_err(|e| inv(format!("read {p}: {e}")));
     let text = if Path::new(inp).is_file() { rd(inp)? } else { inp.to_owned() };
     let batch = lane::json_to_batch(&text)?;
-    let (rows, rpc) =
-        (batch.num_rows(), if upsert { Rpc::Upsert { table: t } } else { Rpc::Append { table: t } });
+    let (rows, rpc) = (
+        batch.num_rows(),
+        if upsert {
+            Rpc::Upsert { source_id: t }
+        } else {
+            Rpc::Append { source_id: t, options: Default::default(), replace: false }
+        },
+    );
     crate::connect(m, false).await?.rpc(rpc, vec![batch]).await?;
     print_json_or(m, json!({ "rows": rows }), || format!("{verb}ed {rows} rows -> {table}"))
 }
@@ -40,10 +46,10 @@ pub(crate) async fn cmd_delete(m: &ArgMatches) -> Result<i32> {
     }
     let conn = crate::connect(m, false).await?;
     if !ids.is_empty() {
-        conn.rpc(Rpc::Delete { table: table.clone(), ids: ids.clone() }, vec![]).await?;
+        conn.rpc(Rpc::Delete { source_id: table.clone(), ids: ids.clone() }, vec![]).await?;
     }
     if let Some(ref predicate) = where_pred {
-        conn.rpc(Rpc::DeleteWhere { table: table.clone(), predicate: predicate.clone() }, vec![]).await?;
+        conn.rpc(Rpc::DeleteWhere { source_id: table.clone(), predicate: predicate.clone() }, vec![]).await?;
     }
     let j = json!({ "table": table, "deleted_ids": ids.len(), "where": where_pred });
     print_json_or(m, j, || format!("deleted from {table}"))

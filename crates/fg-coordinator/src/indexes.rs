@@ -6,15 +6,14 @@ use crate::catalog_put::CatalogEdit;
 use crate::gc::index;
 use crate::intake::{Pending, StreamId};
 use crate::leases::Held;
-use crate::sql_srv::{self as sql, classify};
+use crate::sql_srv::classify;
 use crate::tables::{FileKind, FileRef};
 use arrow_array::RecordBatch;
 use arrow_schema::DataType;
-use fg_logic::ir::{GraphSpec, Name, Node};
+use fg_logic::ir::GraphSpec;
 use fg_model::ids::{FileId, GenId, JobId, TableId};
 use fg_model::record::{File, TableKind};
 use fg_model::rpc::JobMeta;
-use fg_model::wire::Reply;
 use fg_model::{Error, Result};
 use fg_store::schema::field_of;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -68,18 +67,6 @@ impl Shared {
             self.maintain([t].into()).await;
         }
         Ok(())
-    }
-
-    pub(crate) async fn define_view(
-        &self,
-        name: &str,
-        sql: &str,
-        params: &str,
-        pending: &sql::Pending,
-    ) -> Result<Reply> {
-        let edit = sql::define_view_as(&self.store, &self.catalog, pending, name, sql, params).await?;
-        crate::blocks::edit(self, vec![edit]).await?;
-        Ok(Reply::Done)
     }
 
     pub(crate) async fn stored_view(&self, t: TableId, name: &str, sql: &str, params: &str) -> Result<()> {
@@ -166,39 +153,8 @@ pub(crate) fn unindexed(files: &[File], index: &[String], stored: &BTreeSet<Stri
     (!out.is_empty()).then_some(out)
 }
 
-pub(crate) async fn define_writer(
-    catalog: &Catalog,
-    table: &str,
-    source: String,
-    _column_name: Option<String>,
-    (_ir, _bundle): (&[u8], Option<String>),
-) -> Result<()> {
-    if source == table {
-        return Err(Error::Invalid(format!("table {table} copies itself through its writers")));
-    }
-    let _ = catalog.table(table, TableKind::Op).await?;
-    Ok(())
-}
-
-pub(crate) async fn with_writers(
-    _catalog: &Catalog,
-    (table, source, column): (&str, &str, Option<String>),
-    ir: &[u8],
-) -> Result<Vec<u8>> {
-    let mut graph = GraphSpec::decode(ir)?;
-    graph.nodes.insert(
-        Name::Writer { table: table.to_owned(), source: source.to_owned() },
-        Node::Writer { column, rank: None },
-    );
-    Ok(graph.encode())
-}
-
 pub(crate) async fn writers(_catalog: &Catalog, _graph: &mut GraphSpec, _meta: &mut JobMeta) -> Result<bool> {
     Ok(false)
-}
-
-pub(crate) async fn drop_writers(_cx: &crate::edits::Ctx<'_>, _source: &str) -> Result<()> {
-    Ok(())
 }
 
 impl Shared {

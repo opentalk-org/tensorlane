@@ -153,10 +153,13 @@ async fn sync_inline_rows(
     let Some(batches) = existing else {
         topts.create_only = false;
         let (rpc, bs) = if prepared.is_empty() {
-            (Rpc::Declare { table: table_name.into(), options: topts }, vec![])
+            (Rpc::Append { source_id: table_name.into(), options: topts, replace: true }, vec![])
         } else {
             let vals: Vec<Value> = prepared.into_iter().map(|(_, v)| v).collect();
-            (Rpc::Define { table: table_name.into(), options: topts }, vec![json_values_to_batch(&vals)?])
+            (
+                Rpc::Append { source_id: table_name.into(), options: topts, replace: true },
+                vec![json_values_to_batch(&vals)?],
+            )
         };
         client.rpc(rpc, bs).await?;
         return Ok(());
@@ -182,23 +185,31 @@ async fn sync_inline_rows(
     }
     let to_delete: Vec<String> = by_id.keys().filter(|id| !desired.contains(*id)).cloned().collect();
     if !to_delete.is_empty() {
-        client.rpc(Rpc::Delete { table: table_name.into(), ids: to_delete }, vec![]).await?;
+        client.rpc(Rpc::Delete { source_id: table_name.into(), ids: to_delete }, vec![]).await?;
     }
     if !to_append.is_empty()
         && client
-            .rpc(Rpc::Append { table: table_name.into() }, vec![json_values_to_batch(&to_append)?])
+            .rpc(
+                Rpc::Append { source_id: table_name.into(), options: Default::default(), replace: false },
+                vec![json_values_to_batch(&to_append)?],
+            )
             .await
             .is_err()
     {
         topts.create_only = false;
         let vals: Vec<Value> = prepared.into_iter().map(|(_, v)| v).collect();
         client
-            .rpc(Rpc::Define { table: table_name.into(), options: topts }, vec![json_values_to_batch(&vals)?])
+            .rpc(
+                Rpc::Append { source_id: table_name.into(), options: topts, replace: true },
+                vec![json_values_to_batch(&vals)?],
+            )
             .await?;
         return Ok(());
     }
     if !to_upsert.is_empty() {
-        client.rpc(Rpc::Upsert { table: table_name.into() }, vec![json_values_to_batch(&to_upsert)?]).await?;
+        client
+            .rpc(Rpc::Upsert { source_id: table_name.into() }, vec![json_values_to_batch(&to_upsert)?])
+            .await?;
     }
     Ok(())
 }
@@ -320,7 +331,9 @@ pub(crate) async fn seed_tables(
             }
             let mut topts = tinit.options.clone();
             topts.create_only = !should_replace;
-            client.rpc(Rpc::Declare { table: tinit.name.clone(), options: topts }, vec![]).await?;
+            client
+                .rpc(Rpc::Append { source_id: tinit.name.clone(), options: topts, replace: false }, vec![])
+                .await?;
         } else {
             sync_inline_rows(client, &tinit.name, tinit.options.clone(), &tinit.literal_rows, should_replace)
                 .await?;
@@ -345,28 +358,31 @@ pub(crate) async fn seed_tables(
                 let q = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
                 if client.sql(&format!("SELECT 1 FROM {} LIMIT 0", q(target))).await.is_err() {
                     let _ = client
-                        .rpc(Rpc::Declare { table: target.into(), options: topts.clone() }, vec![])
+                        .rpc(
+                            Rpc::Append { source_id: target.into(), options: topts.clone(), replace: false },
+                            vec![],
+                        )
                         .await;
                 }
                 if target != name && client.sql(&format!("SELECT 1 FROM {} LIMIT 0", q(name))).await.is_err()
                 {
                     let rows = client.sql(&format!("SELECT * FROM {}", q(target))).await.unwrap_or_default();
-                    let rpc = if rows.is_empty() {
-                        Rpc::Declare { table: name.clone(), options: topts }
-                    } else {
-                        Rpc::Define { table: name.clone(), options: topts }
-                    };
+                    let rpc = Rpc::Append { source_id: name.clone(), options: topts, replace: false };
                     let _ = client.rpc(rpc, rows).await;
                 }
                 continue;
             }
             _ => {}
         }
+        if !rep && existing.contains(name) {
+            continue;
+        }
         topts.create_only = !rep;
         let batches = load_seed_batches(seed)?;
         if batches.is_empty() {
-            client.rpc(Rpc::Declare { table: name.clone(), options: topts }, vec![]).await?;
-        } else if let Err(e) = client.rpc(Rpc::Define { table: name.clone(), options: topts }, batches).await
+            client.rpc(Rpc::Append { source_id: name.clone(), options: topts, replace: rep }, vec![]).await?;
+        } else if let Err(e) =
+            client.rpc(Rpc::Append { source_id: name.clone(), options: topts, replace: rep }, batches).await
             && (rep || !e.to_string().contains("already exists"))
         {
             return Err(e);

@@ -71,17 +71,17 @@ impl Client {
         Ok(link)
     }
     pub async fn define(&self, table: &str, rows: RecordBatch) -> Result<()> {
-        let rpc = Rpc::Define { table: table.into(), options: Default::default() };
+        let rpc = Rpc::Append { source_id: table.into(), options: Default::default(), replace: true };
         self.rpc(rpc, vec![rows]).await.map(drop)
     }
     pub async fn update(&self, table: &str, id: &str, row: RecordBatch) -> Result<()> {
-        self.rpc(Rpc::Update { table: table.into(), id: id.into() }, vec![row]).await.map(drop)
+        self.rpc(Rpc::Update { source_id: table.into(), id: id.into() }, vec![row]).await.map(drop)
     }
     pub async fn upsert(&self, table: &str, rows: RecordBatch) -> Result<()> {
-        self.rpc(Rpc::Upsert { table: table.into() }, vec![rows]).await.map(drop)
+        self.rpc(Rpc::Upsert { source_id: table.into() }, vec![rows]).await.map(drop)
     }
     pub async fn delete_where(&self, table: &str, predicate: &str) -> Result<()> {
-        self.rpc(Rpc::DeleteWhere { table: table.into(), predicate: predicate.into() }, vec![])
+        self.rpc(Rpc::DeleteWhere { source_id: table.into(), predicate: predicate.into() }, vec![])
             .await
             .map(drop)
     }
@@ -206,7 +206,7 @@ impl Client {
 fn repeatable(rpc: &Rpc) -> bool {
     use Rpc::*;
     matches!(rpc, Sql { .. } | Get { .. } | GetValue { .. } | GetBlob { .. } | Status { .. } | Wait { .. })
-        || matches!(rpc, Open { .. } | Define { .. } | Declare { .. } | Logs { .. } | Progress { .. })
+        || matches!(rpc, Open { .. } | Logs { .. } | Progress { .. })
 }
 
 const OWN_PACK: u64 = 4 << 20;

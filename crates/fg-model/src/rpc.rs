@@ -13,26 +13,31 @@ pub const BLOBS: &str = "fg.blobs";
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Rpc {
-    Define {
-        table: String,
-        options: TableOptions,
-    },
     Append {
-        table: String,
+        #[serde(alias = "table")]
+        source_id: String,
+        #[serde(default, skip_serializing_if = "is_default_table_options")]
+        options: TableOptions,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace: bool,
     },
     Update {
-        table: String,
+        #[serde(alias = "table")]
+        source_id: String,
         id: String,
     },
     Upsert {
-        table: String,
+        #[serde(alias = "table")]
+        source_id: String,
     },
     Delete {
-        table: String,
+        #[serde(alias = "table")]
+        source_id: String,
         ids: Vec<String>,
     },
     DeleteWhere {
-        table: String,
+        #[serde(alias = "table")]
+        source_id: String,
         predicate: String,
     },
     Run(Box<Submit>),
@@ -53,40 +58,6 @@ pub enum Rpc {
     Open {
         project: String,
         store: Option<String>,
-    },
-    Declare {
-        table: String,
-        options: TableOptions,
-    },
-    DefineWriter {
-        table: String,
-        source: String,
-        column: Option<String>,
-        options: TableOptions,
-        ir: Vec<u8>,
-    },
-    DefineView {
-        name: String,
-        sql: String,
-        params: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        ir: Option<Vec<u8>>,
-    },
-    DeleteRecipe {
-        table: String,
-        column: String,
-    },
-    RenameColumn {
-        table: String,
-        old: String,
-        new: String,
-    },
-    Rename {
-        old: String,
-        new: String,
-    },
-    Drop {
-        name: String,
     },
     Status {
         job: JobId,
@@ -281,6 +252,10 @@ pub struct JobMeta {
     pub bundles: std::collections::BTreeMap<String, String>,
 }
 
+fn is_default_table_options(o: &TableOptions) -> bool {
+    *o == TableOptions::default()
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct TableOptions {
     pub store: Option<String>,
@@ -367,15 +342,12 @@ macro_rules! table {
 }
 
 table! {
-    "Define" "sync"; "Append" "append";
+    "Append" "append";
     "Update" -; "Upsert" "upsert";
     "Delete" "delete"; "DeleteWhere" "delete_where";
     "Run" -; "Wait" "wait";
     "Sql" "sql"; "Get" "get_column";
-    "Open" "open"; "Declare" -;
-    "DefineWriter" -; "DefineView" -;
-    "DeleteRecipe" -; "RenameColumn" -;
-    "Rename" "rename"; "Drop" "drop";
+    "Open" "open";
     "Status" "job_status"; "Cancel" "cancel";
     "Pin" "pin"; "Tag" "tag"; "GetValue" "get_value";
     "GetBlob" "get_blob"; "Logs" "logs";

@@ -268,38 +268,6 @@ function registerSidebarCommands(context, deps) {
         panelKey: safeJob ? `fg.errors::${safeJob}` : "fg.errors::all",
         initialSql: sql,
       });
-    }),
-
-    vscode.commands.registerCommand("tlane.renameTable", async (arg) => {
-      const oldName =
-        (arg && arg.data && arg.data.tableName) ||
-        (arg && arg.tableName) ||
-        (typeof arg === "string" ? arg : "") ||
-        (await vscode.window.showInputBox({
-          prompt: "Current global table name (<project>.<namespace>.<table>)",
-          placeHolder: "demo.hf.clips",
-        }));
-      if (!oldName || !oldName.trim()) return;
-      const newName = await vscode.window.showInputBox({
-        prompt: `Rename '${oldName.trim()}' (zero-copy fg table mv)`,
-        value: oldName.trim(),
-        validateInput: (v) =>
-          !v || !v.trim()
-            ? "New table name is required"
-            : v.trim() === oldName.trim()
-              ? "New name must differ from current name"
-              : null,
-      });
-      if (!newName || !newName.trim()) return;
-      const res = await execFg(["table", "mv", oldName.trim(), newName.trim()]);
-      if (res.err) {
-        vscode.window.showErrorMessage(
-          `fg table mv failed: ${extractFirstErrorLine(res.err, res.stdout, res.stderr)}`
-        );
-      } else {
-        vscode.window.showInformationMessage(`Renamed ${oldName.trim()} → ${newName.trim()}.`);
-        refreshTables();
-      }
     })
   );
 }

@@ -1,5 +1,5 @@
 //! Full `fg.*` catalog-backed system tables (`fg.tables`, `fg.ops`, `fg.jobs`, `fg.versions`,
-//! `fg.recipes`, `fg.leases`, `fg.nodes`, `fg.workers`, `fg.edges`, `fg.values`, `fg.projects`)
+//! `fg.leases`, `fg.nodes`, `fg.workers`, `fg.edges`, `fg.values`, `fg.projects`)
 //! and delegation to stored system datasets (`fg.errors`, `fg.calls`, `fg.logs`).
 
 use crate::catalog::Catalog;
@@ -58,10 +58,9 @@ pub(crate) async fn register_system_tables(
 ) -> Result<()> {
     let need = |n: &str| want.is_none_or(|w| w.contains(&format!("fg.{n}")));
     let any = |ns: &[&str]| ns.iter().any(|n| need(n));
-    let tables =
-        if any(&["tables", "ops", "versions", "recipes"]) { catalog.tables().await? } else { vec![] };
+    let tables = if any(&["tables", "ops", "versions"]) { catalog.tables().await? } else { vec![] };
     let names: HashMap<TableId, String> = tables.iter().map(|t| (t.id, t.name.clone())).collect();
-    let recipes = if any(&["ops", "recipes"]) { catalog.all_recipes() } else { vec![] };
+    let recipes = if need("ops") { catalog.all_recipes() } else { vec![] };
     let versions = if any(&["tables", "versions"]) { catalog.all_versions() } else { vec![] };
     if need("tables") {
         let heads = catalog.all_heads().into_iter().map(|h| (h.table_id, h)).collect();
@@ -75,9 +74,6 @@ pub(crate) async fn register_system_tables(
     }
     if need("versions") {
         crate::tables::reg_versions(ctx, &versions, &names)?;
-    }
-    if need("recipes") {
-        reg_recipes(ctx, &recipes, &names)?;
     }
     if any(&["nodes", "workers", "leases"]) {
         reg_nodes_workers(ctx, catalog, leases).await?;
@@ -228,33 +224,6 @@ async fn reg_jobs(ctx: &SessionContext, catalog: &Catalog) -> Result<()> {
             opt_str(js.iter().map(|j| j.git_dirty_hash.as_deref())),
             opt_str(js.iter().map(|j| j.client_host.as_deref())),
             str_col(js.iter().map(|j| j.inputs.as_str())),
-        ],
-    )
-}
-
-fn reg_recipes(ctx: &SessionContext, rs: &[Recipe], names: &HashMap<TableId, String>) -> Result<()> {
-    let max_d = max_recipe_defined(rs);
-    let ks: Vec<String> = rs.iter().map(|r| r.op_key.to_string()).collect();
-    reg(
-        ctx,
-        "recipes",
-        "table_name utf8, column utf8, column_name utf8, op_key utf8, key utf8, job utf8?, \
-         defined ts?, args utf8, current bool",
-        vec![
-            str_col(rs.iter().map(|r| names.get(&r.table_id).map_or("", String::as_str))),
-            str_col(rs.iter().map(|r| r.column_name.as_str())),
-            str_col(rs.iter().map(|r| r.column_name.as_str())),
-            str_col(ks.iter().map(String::as_str)),
-            str_col(ks.iter().map(String::as_str)),
-            opt_str(rs.iter().map(|r| r.job.map(|j| j.to_string()))),
-            ts_col(rs.iter().map(|r| Some(r.defined.0))),
-            str_col(rs.iter().map(|r| serde_json::to_string(&r.args.0).unwrap_or_else(|_| "[]".into()))),
-            arr::<BooleanArray, _>(rs.iter().map(|r| {
-                Some(
-                    r.removed.is_none()
-                        && max_d.get(&(r.table_id, r.column_name.as_str())) == Some(&r.defined.0),
-                )
-            })),
         ],
     )
 }

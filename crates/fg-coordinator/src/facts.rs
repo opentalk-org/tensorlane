@@ -125,10 +125,12 @@ pub async fn plan(
         return Ok(Plan { graph, selection, heads, views: facts.view_reads });
     };
     for (name, node) in &mut graph.nodes {
-        if let (Name::Writer { table, source }, Node::Writer { rank, .. }) = (name, node)
-            && let Some((t, _)) = heads.get(table)
-        {
-            *rank = Some(catalog.rank(*t, source).await?);
+        if let (Name::Writer { table, source }, Node::Writer { rank, .. }) = (name, node) {
+            let t = match heads.get(table) {
+                Some(&(t, _)) => t,
+                None => catalog.table(table, fg_model::record::TableKind::Op).await?,
+            };
+            *rank = Some(catalog.rank(t, source).await?);
         }
     }
     facts.view_cols =

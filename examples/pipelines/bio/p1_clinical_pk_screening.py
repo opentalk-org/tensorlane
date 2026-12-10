@@ -12,6 +12,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
@@ -110,7 +112,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p1_pk_") as tmp:
         store = os.path.join(tmp, "store")
         p = fg.project("clinical_pk_proto", store=store)
-        p.append("clinical_pk_proto.p1_clinical_pk_screening.lab_draws", make_lab_rows(60))
+        p.append(_LANE, "clinical_pk_proto.p1_clinical_pk_screening.lab_draws", make_lab_rows(60))
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -121,7 +123,7 @@ def main() -> None:
         job.wait(60)
         assert job.status == "succeeded", f"Expected succeeded, got {job.status}"
 
-        pk_rows = p.sql("SELECT _id, pk FROM clinical_pk_proto.p1_clinical_pk_screening.lab_draws ORDER BY _pos").to_pylist()
+        pk_rows = p.sql(_LANE, "SELECT _id, pk FROM clinical_pk_proto.p1_clinical_pk_screening.lab_draws ORDER BY _pos").to_pylist()
         assert len(pk_rows) == 60
         assert all(r["pk"] is not None for r in pk_rows)
         imputed_ids = {r["_id"] for r in pk_rows if r["pk"]["imputed"]}

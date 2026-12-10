@@ -12,6 +12,8 @@ import numpy as np
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
@@ -229,11 +231,11 @@ def main() -> None:
         p = fg.project("p3_reducers", store=os.path.join(tmp, "store"))
         ns = "p3_reducers.pipeline3_reducers_keep_refresh_actor"
         feat_rows = make_feature_rows(20)
-        p.append(f"{ns}.calib_split", feat_rows)
-        p.append(f"{ns}.raw_features", feat_rows)
-        p.append(f"{ns}.docs", [{"id": f"d{i}", "val": i + 1, "even": i % 2 == 0} for i in range(8)])
-        p.append(f"{ns}.sampled_tbl", [{"id": f"s{i}", "x": float(i)} for i in range(20)])
-        p.append(f"{ns}.sensor_data", [{"id": f"sn{i}", "x": float(i + 1), "corrupt": False} for i in range(10)])
+        p.append(_LANE, f"{ns}.calib_split", feat_rows)
+        p.append(_LANE, f"{ns}.raw_features", feat_rows)
+        p.append(_LANE, f"{ns}.docs", [{"id": f"d{i}", "val": i + 1, "even": i % 2 == 0} for i in range(8)])
+        p.append(_LANE, f"{ns}.sampled_tbl", [{"id": f"s{i}", "x": float(i)} for i in range(20)])
+        p.append(_LANE, f"{ns}.sensor_data", [{"id": f"sn{i}", "x": float(i + 1), "corrupt": False} for i in range(10)])
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -243,11 +245,11 @@ def main() -> None:
         for target in ("norm_v1", "exp_v1", "sample_10", "full_after_sample", "recovered_run"):
             job = p.run_lane(TRUN_PATH, target=target).wait(60)
             assert job.status == "succeeded", (
-                f"{target} failed: {job.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
+                f"{target} failed: {job.status}, errors={p.sql(_LANE, 'SELECT * FROM fg.errors').to_pylist()}"
             )
 
-        norm_rows = p.sql(f"SELECT _id, norm FROM {ns}.raw_features").to_pylist()
-        chunk_rows = p.sql(f"SELECT _id FROM {ns}.chunks").to_pylist()
+        norm_rows = p.sql(_LANE, f"SELECT _id, norm FROM {ns}.raw_features").to_pylist()
+        chunk_rows = p.sql(_LANE, f"SELECT _id FROM {ns}.chunks").to_pylist()
         print(
             f"REDUCERS FINISHED in {time.monotonic() - t0:.2f}s "
             f"(norm_rows={len(norm_rows)}, chunks={len(chunk_rows)})"

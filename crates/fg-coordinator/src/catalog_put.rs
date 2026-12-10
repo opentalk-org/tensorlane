@@ -4,7 +4,7 @@ use fg_model::fleet::{
     Chain, Edge, LinkRow, Node, Op, Pack, Project, Run, Secret, StoreRow, Token, ValueRow, Worker,
 };
 use fg_model::ids::{FileId, TableId};
-use fg_model::record::{Coverage, File, Head, Job, Recipe, Table, Time, Version};
+use fg_model::record::{Coverage, File, Head, Job, Recipe, Table, Version};
 use fg_model::{Error, Result};
 use sqlx::{Sqlite, SqliteConnection, query};
 use std::collections::BTreeMap;
@@ -89,8 +89,6 @@ pub(crate) enum CatalogEdit {
     Job(Job),
     Op(Op),
     Recipe(Recipe),
-    RemoveRecipe { column: String, at: Time },
-    RenameColumn { old: String, new: String },
     Pack(Pack),
     Token(Token),
     Secret(Secret),
@@ -329,7 +327,7 @@ put_row!(Edge, "INSERT OR REPLACE INTO edges VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,
 pub(crate) async fn apply_edit(
     tx: &mut SqliteConnection,
     mem: &mut SessionMem,
-    table: TableId,
+    _table: TableId,
     edit: &CatalogEdit,
 ) -> Result<()> {
     match edit {
@@ -360,31 +358,5 @@ pub(crate) async fn apply_edit(
         CatalogEdit::Secret(r) => r.put_tx(tx, mem).await,
         CatalogEdit::Store(r) => r.put_tx(tx, mem).await,
         CatalogEdit::Edge(r) => r.put_tx(tx, mem).await,
-        CatalogEdit::RemoveRecipe { column, at } => {
-            for x in &mut mem.recipes {
-                if x.table_id == table && x.column_name == *column && x.removed.is_none() {
-                    x.removed = Some(*at);
-                }
-            }
-            Ok(())
-        }
-        CatalogEdit::RenameColumn { old, new } => {
-            for x in &mut mem.recipes {
-                if x.table_id == table && x.column_name == *old {
-                    x.column_name = new.clone();
-                }
-            }
-            for f in mem.files.values_mut() {
-                if f.table_id == table && f.column_name.as_deref() == Some(old.as_str()) {
-                    f.column_name = Some(new.clone());
-                }
-            }
-            for c in &mut mem.coverage {
-                if c.table_id == table && c.column_name == *old {
-                    c.column_name = new.clone();
-                }
-            }
-            Ok(())
-        }
     }
 }

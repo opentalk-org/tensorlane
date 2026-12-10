@@ -373,7 +373,9 @@ async fn a_value_streams_lease_carries_its_stored_chain() {
         std::sync::Arc::new(arrow_array::Int64Array::from(vec![1, 2, 3])),
     );
     let rows = arrow_array::RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
-    c.control(Rpc::Define { table: "t".into(), options: Default::default() }, vec![rows]).await.unwrap();
+    c.control(Rpc::Append { source_id: "t".into(), options: Default::default(), replace: true }, vec![rows])
+        .await
+        .unwrap();
     let (job, early) = starts().await;
     assert_eq!(early, [(call_key, 1)], "a call that stopped before it read the end: still a hit");
     c.cancel(job).await;

@@ -12,6 +12,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
@@ -197,10 +199,10 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p2_supply_") as tmp:
         p = fg.project("supply_chaos_r3", store=os.path.join(tmp, "store"))
         ns = "supply_chaos_r3.pipeline2_supply_chain_chaos"
-        p.append(f"{ns}.parcels", make_parcels())
-        p.append(f"{ns}.orders", make_orders())
+        p.append(_LANE, f"{ns}.parcels", make_parcels())
+        p.append(_LANE, f"{ns}.orders", make_orders())
         p.append(
-            f"{ns}.flaky_crash_tbl",
+            _LANE, f"{ns}.flaky_crash_tbl",
             [{"id": f"fc{i}", "tag": "crash_once" if i == 2 else "ok"} for i in range(6)],
         )
 
@@ -211,19 +213,19 @@ def main() -> None:
 
         j1 = p.run_lane(TRUN_PATH, target="subtest1_skewed").wait(60)
         assert j1.status == "succeeded", (
-            f"subtest1_skewed failed: {j1.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
+            f"subtest1_skewed failed: {j1.status}, errors={p.sql(_LANE, 'SELECT * FROM fg.errors').to_pylist()}"
         )
         j2 = p.run_lane(TRUN_PATH, target="subtest3a_flaky_crash").wait(60)
         assert j2.status == "succeeded", (
-            f"subtest3a_flaky_crash failed: {j2.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
+            f"subtest3a_flaky_crash failed: {j2.status}, errors={p.sql(_LANE, 'SELECT * FROM fg.errors').to_pylist()}"
         )
         j3 = p.run_lane(TRUN_PATH, target="tight_pool_dag").wait(60)
         assert j3.status == "succeeded", (
-            f"tight_pool_dag failed: {j3.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
+            f"tight_pool_dag failed: {j3.status}, errors={p.sql(_LANE, 'SELECT * FROM fg.errors').to_pylist()}"
         )
 
-        out1 = p.sql(f"SELECT _id FROM {ns}.parcels").to_pylist()
-        legs = p.sql(f"SELECT _id FROM {ns}.legs").to_pylist()
+        out1 = p.sql(_LANE, f"SELECT _id FROM {ns}.parcels").to_pylist()
+        legs = p.sql(_LANE, f"SELECT _id FROM {ns}.legs").to_pylist()
         print(f"SUPPLY CHAIN FINISHED in {time.monotonic() - t0:.2f}s (parcels={len(out1)}, legs={len(legs)})")
 
 

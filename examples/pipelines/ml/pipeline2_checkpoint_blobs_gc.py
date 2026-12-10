@@ -15,6 +15,8 @@ import numpy as np
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
@@ -260,7 +262,7 @@ def main() -> None:
         p = fg.project("p2_trainer", store=str(tmp_path / "store"))
         ns = "p2_trainer.pipeline2_checkpoint_blobs_gc"
         rows = make_dataset_rows(assets, n=12)
-        p.append(f"{ns}.train_data", rows)
+        p.append(_LANE, f"{ns}.train_data", rows)
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -271,9 +273,9 @@ def main() -> None:
         if job1.status != "succeeded":
             job1 = p.run_lane(TRUN_PATH, target="train_v1_sigkill_resume").wait(60)
         assert job1.status == "succeeded", (
-            f"job failed: {job1.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
+            f"job failed: {job1.status}, errors={p.sql(_LANE, 'SELECT * FROM fg.errors').to_pylist()}"
         )
-        ckpts = p.sql(f"SELECT _id, epoch, verified FROM {ns}.ckpts ORDER BY _pos").to_pylist()
+        ckpts = p.sql(_LANE, f"SELECT _id, epoch, verified FROM {ns}.ckpts ORDER BY _pos").to_pylist()
         ref = reference_epochs(rows)
         assert len(ckpts) == len(ref), f"expected {len(ref)} ckpts, got {len(ckpts)}"
         print(f"CHECKPOINT BLOBS FINISHED in {time.monotonic() - t0:.2f}s (ckpts={len(ckpts)})")

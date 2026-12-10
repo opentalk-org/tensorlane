@@ -8,7 +8,7 @@ async fn table_options_persist_until_overridden() {
     let (c, _s) = coordinator().await;
     let declare = async |doc: Option<&str>, disk_cache: Option<bool>| {
         let options = TableOptions { doc: doc.map(str::to_owned), disk_cache, ..Default::default() };
-        c.control(Rpc::Declare { table: "t".into(), options }, vec![]).await.unwrap();
+        c.control(Rpc::Append { source_id: "t".into(), options, replace: false }, vec![]).await.unwrap();
         let row = c.0.catalog.tables().await.unwrap().into_iter().find(|t| t.name == "t").unwrap();
         (row.doc, row.disk_cache)
     };
@@ -41,14 +41,20 @@ async fn a_part_that_read_a_failed_append_early_is_dropped_and_relet() {
         std::sync::Arc::new(arrow_array::Int64Array::from(vec![3])),
     );
     let rows = arrow_array::RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
-    let (append, accepted) = tokio::join!(c.control(Rpc::Append { table: "t".into() }, vec![rows]), async {
-        loop {
-            let n = notices.recv().await.unwrap();
-            if let Some((table, files)) = n.accepted.first() {
-                break (*table, files.clone());
+    let (append, accepted) = tokio::join!(
+        c.control(
+            Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+            vec![rows]
+        ),
+        async {
+            loop {
+                let n = notices.recv().await.unwrap();
+                if let Some((table, files)) = n.accepted.first() {
+                    break (*table, files.clone());
+                }
             }
         }
-    });
+    );
     assert!(append.is_err(), "the denied commit fails the append");
     let [(f, size)] = accepted.1[..] else { panic!("one fragment: {accepted:?}") };
     assert!(accepted.0 == t && size > 0, "named with its size, before the commit");

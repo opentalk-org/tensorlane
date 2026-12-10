@@ -17,7 +17,7 @@ fn index(columns: &[&str]) -> TableOptions {
 #[tokio::test]
 async fn a_bad_index_column_is_refused_at_definition() {
     let (c, _store) = coordinator().await;
-    let define = |options| Rpc::Define { table: "u".into(), options };
+    let define = |options| Rpc::Append { source_id: "u".into(), options, replace: true };
     let err = c.control(define(index(&["nope"])), vec![rows(0)]).await.unwrap_err().to_string();
     assert!(err.contains("\"nope\"") && err.contains("index="), "{err}");
     let l: ArrayRef =
@@ -44,7 +44,13 @@ async fn small_fragments_get_one_compaction_and_a_failed_one_is_not_retried() {
     let (c, _store) = coordinator().await;
     for i in 0..8 {
         // The plain control path: no edit schedules on its own, so only `maintain` below does.
-        crate::control::control(&c.0, Rpc::Append { table: "t".into() }, vec![rows(10 + i)]).await.unwrap();
+        crate::control::control(
+            &c.0,
+            Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+            vec![rows(10 + i)],
+        )
+        .await
+        .unwrap();
     }
     let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
     // Two concurrent checks lease it once.
@@ -68,7 +74,13 @@ async fn a_compaction_yields_to_a_user_lease_granted_over_its_fragments() {
     use crate::leases::tests::{hello, lease, node};
     let (c, _store) = coordinator().await;
     for i in 0..8 {
-        crate::control::control(&c.0, Rpc::Append { table: "t".into() }, vec![rows(10 + i)]).await.unwrap();
+        crate::control::control(
+            &c.0,
+            Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+            vec![rows(10 + i)],
+        )
+        .await
+        .unwrap();
     }
     let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
     let n = node(&c).await;
@@ -98,9 +110,15 @@ async fn a_compaction_yields_to_a_user_lease_granted_over_its_fragments() {
     // An edit since it read may void rows of its fragments, which it would bring back: it yields.
     let gens = [(again.generation, t)];
     assert!(c.0.yields(&gens).await.is_empty());
-    crate::control::control(&c.0, Rpc::Append { table: "t".into() }, vec![rows(30)]).await.unwrap();
+    crate::control::control(
+        &c.0,
+        Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+        vec![rows(30)],
+    )
+    .await
+    .unwrap();
     assert!(c.0.yields(&gens).await.is_empty(), "an append voids none of its rows: it commits");
-    crate::control::control(&c.0, Rpc::Delete { table: "t".into(), ids: vec!["r10".into()] }, vec![])
+    crate::control::control(&c.0, Rpc::Delete { source_id: "t".into(), ids: vec!["r10".into()] }, vec![])
         .await
         .unwrap();
     assert_eq!(c.0.yields(&gens).await, [again.job], "an edit since its head");
@@ -110,7 +128,13 @@ async fn a_compaction_yields_to_a_user_lease_granted_over_its_fragments() {
 async fn a_per_row_lease_computes_only_the_fragments_its_columns_lack() {
     use fg_model::record::Coverage;
     let (c, _store) = coordinator().await;
-    crate::control::control(&c.0, Rpc::Append { table: "t".into() }, vec![rows(10)]).await.unwrap();
+    crate::control::control(
+        &c.0,
+        Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+        vec![rows(10)],
+    )
+    .await
+    .unwrap();
     let cat = &c.0.catalog;
     let t = cat.table_id("t").await.unwrap().unwrap();
     let head = cat.head(t).await.unwrap().unwrap();

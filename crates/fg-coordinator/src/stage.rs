@@ -188,8 +188,7 @@ pub(crate) async fn stage(
             None => VersionKind::Edit,
         };
         let mut coverage = Vec::new();
-        let has_cells =
-            c.files.iter().any(|f| matches!(f.kind, FileKind::Cells { whole: true, failed: 0, .. }));
+        let has_cells = c.files.iter().any(|f| matches!(f.kind, FileKind::Cells { .. }));
         let mut all_files = if has_cells {
             match (base, from) {
                 (Some(b), _) => b.files.clone(),
@@ -213,22 +212,27 @@ pub(crate) async fn stage(
             all_files.extend(files.iter().cloned());
             let recipes = catalog.recipes(c.table).await?;
             for f in &c.files {
-                if let FileKind::Cells { fragment, column, op_key, failed: 0, whole: true, recipe } = &f.kind
-                {
-                    let rec_key = recipe.unwrap_or_else(|| {
-                        recipes.iter().rev().find(|r| r.column_name == *column).map_or(*op_key, |r| r.recipe)
-                    });
-                    let files_read = crate::gc::keep::reads(column, *fragment, &recipes, &all_files);
+                if let FileKind::Cells { fragment, column, op_key, failed, whole, recipe } = &f.kind {
                     crate::tables::fold_ve_edge(store, *fragment, column, *op_key, &all_files).await?;
-                    coverage.push(Coverage {
-                        table_id: c.table,
-                        fragment: *fragment,
-                        column_name: column.clone(),
-                        op_key: *op_key,
-                        files_read,
-                        sample: None,
-                        recipe: rec_key,
-                    });
+                    if *failed == 0 && *whole {
+                        let rec_key = recipe.unwrap_or_else(|| {
+                            recipes
+                                .iter()
+                                .rev()
+                                .find(|r| r.column_name == *column)
+                                .map_or(*op_key, |r| r.recipe)
+                        });
+                        let files_read = crate::gc::keep::reads(column, *fragment, &recipes, &all_files);
+                        coverage.push(Coverage {
+                            table_id: c.table,
+                            fragment: *fragment,
+                            column_name: column.clone(),
+                            op_key: *op_key,
+                            files_read,
+                            sample: None,
+                            recipe: rec_key,
+                        });
+                    }
                 }
             }
         }

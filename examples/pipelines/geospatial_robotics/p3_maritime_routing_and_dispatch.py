@@ -27,6 +27,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
@@ -479,8 +481,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p3_maritime_") as tmp:
         store = os.path.join(tmp, "store")
         p = fg.project("maritime_routing_dispatch", store=store)
-        p.append("maritime_routing_dispatch.p3_maritime_routing_and_dispatch.vessels", [make_vessel_row(i) for i in range(240)])
-        p.append("maritime_routing_dispatch.p3_maritime_routing_and_dispatch.beacons", make_beacon_rows(10))
+        p.append(_LANE, "maritime_routing_dispatch.p3_maritime_routing_and_dispatch.vessels", [make_vessel_row(i) for i in range(240)])
+        p.append(_LANE, "maritime_routing_dispatch.p3_maritime_routing_and_dispatch.beacons", make_beacon_rows(10))
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk

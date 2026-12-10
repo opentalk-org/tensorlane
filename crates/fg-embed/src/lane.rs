@@ -6,7 +6,6 @@ use crate::lane_bundle::{
 use crate::lane_seed::seed_tables;
 use crate::{Client, Config, Embed, unexpected};
 use arrow_array::{Array, RecordBatch, cast::AsArray};
-use fg_logic::ir::{GraphSpec, Name, Node, Target};
 use fg_model::fleet::Op;
 use fg_model::ids::{JobId, Key};
 use fg_model::record::Time;
@@ -119,7 +118,6 @@ pub async fn plan_lowered(
     tgt: Option<&str>,
 ) -> Result<PlanReport> {
     let ops_b = c.sql("SELECT name, op_key FROM fg.ops WHERE current = true").await?;
-    let rec_b = c.sql("SELECT table_name, column, op_key FROM fg.recipes WHERE current = true").await?;
     let mut stored_ops = Vec::new();
     let call_sql =
         "SELECT op, op_key FROM fg.calls WHERE status IN ('succeeded', 'cached') ORDER BY finished";
@@ -128,19 +126,6 @@ pub async fn plan_lowered(
     }
     extract_name_keys(&ops_b, &mut stored_ops);
     let mut stored_recipes = Vec::new();
-    for b in &rec_b {
-        let (ts, cs, ks) =
-            (b.column(0).as_string::<i32>(), b.column(1).as_string::<i32>(), b.column(2).as_string::<i32>());
-        for i in 0..b.num_rows() {
-            if !ts.is_null(i)
-                && !cs.is_null(i)
-                && !ks.is_null(i)
-                && let Ok(k) = ks.value(i).parse::<Key>()
-            {
-                stored_recipes.push((ts.value(i).to_owned(), cs.value(i).to_owned(), k));
-            }
-        }
-    }
     if let Ok(tbls) = c.sql("SELECT name, kind, rows FROM fg.tables").await {
         for b in &tbls {
             let ns = b.column(0).as_string::<i32>();
@@ -246,31 +231,20 @@ async fn run_lowered_in(
         }
     }
     let (reach_ops, reach_tbls) = prune_graph_to_targets(&mut graph, &lowered.tables);
+    if !ropts.slices.is_empty() {
+        for (n, node) in &lowered.graph.nodes {
+            if let fg_logic::ir::Name::View(v) = n
+                && ropts.slices.iter().any(|s| s.sql.contains(v.as_str()))
+            {
+                graph.nodes.entry(n.clone()).or_insert_with(|| node.clone());
+            }
+        }
+    }
     let (pruned_low, pruned_rep) =
         (prune_lowered(lowered, &reach_tbls), report.map(|r| prune_report(r, &reach_ops)));
     let active_rep = pruned_rep.as_ref();
     let existing = check_overwrite_guards(client, &pruned_low, &opts.replace, &opts.refresh).await?;
     seed_tables(client, &pruned_low, &opts.replace, &existing).await?;
-    for (name, node) in &graph.nodes {
-        if let (Name::Writer { table, source }, Node::Writer { column, .. }) = (name, node) {
-            let mut mini = GraphSpec::default();
-            mini.nodes.insert(name.clone(), node.clone());
-            let (table, source, column) = (table.clone(), source.clone(), column.clone());
-            let options = lowered.table_options.get(&table).cloned().unwrap_or_default();
-            client
-                .rpc(Rpc::DefineWriter { table, source, column, options, ir: mini.encode() }, vec![])
-                .await?;
-        }
-    }
-    for (name, node) in &lowered.graph.nodes {
-        if let (Name::View(v), Node::View { sql, params }) = (name, node)
-            && !v.starts_with('_')
-            && !graph.targets.contains(&Target::Table(v.clone()))
-        {
-            let rpc = Rpc::DefineView { name: v.clone(), sql: sql.clone(), params: params.clone(), ir: None };
-            let _ = client.rpc(rpc, vec![]).await;
-        }
-    }
     ropts.limit = opts.limit.or(ropts.limit);
     ropts.follow |= opts.follow;
     ropts.tag = opts.tag.clone().or(ropts.tag);

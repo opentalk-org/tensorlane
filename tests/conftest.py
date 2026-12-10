@@ -192,7 +192,7 @@ class Cluster:
 
     def sql_nodes(self) -> int:
         p = self.project("probe")
-        return p.sql("SELECT count(*) AS n FROM fg.nodes WHERE alive").to_pylist()[0]["n"]
+        return p.sql(None, "SELECT count(*) AS n FROM fg.nodes WHERE alive").to_pylist()[0]["n"]
 
     def close(self) -> None:
         for proc in {id(p): p for p in [*self.spawned, *self.procs.values()]}.values():

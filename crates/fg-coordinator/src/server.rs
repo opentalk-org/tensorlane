@@ -60,8 +60,8 @@ async fn rpc(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
         return stream.fail("an rpc stream starts with Rpc").await;
     };
     let mut frames = crate::literal::frames(&stream);
-    if let Rpc::Define { table, options } = &rpc {
-        let defined = crate::literal::define(s, table, options, frames).await;
+    if let Rpc::Append { source_id, options, replace: true } = &rpc {
+        let defined = crate::literal::define(s, source_id, options, frames).await;
         let answer = defined.map(|()| crate::ControlAnswer { reply: Reply::Done, rows: vec![] });
         return answered(&stream, answer.map_err(Into::into)).await;
     }

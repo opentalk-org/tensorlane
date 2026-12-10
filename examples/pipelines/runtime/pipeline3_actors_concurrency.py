@@ -11,6 +11,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
@@ -140,8 +142,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p3_actors_") as tmp:
         p = fg.project("actors_p3", store=os.path.join(tmp, "store"))
         ns = "actors_p3.pipeline3_actors_concurrency"
-        p.append(f"{ns}.jobs_a", [{"id": f"a{i}", "x": i} for i in range(6)])
-        p.append(f"{ns}.jobs_b", [{"id": f"b{i}", "x": i + 10} for i in range(6)])
+        p.append(_LANE, f"{ns}.jobs_a", [{"id": f"a{i}", "x": i} for i in range(6)])
+        p.append(_LANE, f"{ns}.jobs_b", [{"id": f"b{i}", "x": i + 10} for i in range(6)])
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -155,8 +157,8 @@ def main() -> None:
         assert ja.status == "succeeded", f"disjoint_a failed: {ja.status}"
         assert jb.status == "succeeded", f"disjoint_b failed: {jb.status}"
 
-        ra = p.sql(f"SELECT _id, x, y FROM {ns}.jobs_a ORDER BY _pos").to_pylist()
-        rb = p.sql(f"SELECT _id, x, y FROM {ns}.jobs_b ORDER BY _pos").to_pylist()
+        ra = p.sql(_LANE, f"SELECT _id, x, y FROM {ns}.jobs_a ORDER BY _pos").to_pylist()
+        rb = p.sql(_LANE, f"SELECT _id, x, y FROM {ns}.jobs_b ORDER BY _pos").to_pylist()
         assert all(r["y"] == r["x"] * 2 for r in ra)
         assert all(r["y"] == r["x"] * 2 for r in rb)
         print(f"ACTORS CONCURRENCY FINISHED in {time.monotonic() - t0:.2f}s (jobs_a={len(ra)}, jobs_b={len(rb)})")

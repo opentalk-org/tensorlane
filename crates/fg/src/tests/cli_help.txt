@@ -6,7 +6,7 @@ Usage: fg <COMMAND>
 Commands:
   sql      Run a SQL query against tables and fg.* system tables (optionally scoped by a .trun/.tlane file)
   status   Show a .tlane/.trun project's sync status or a job's state
-  table    Manage tables and rows (append, upsert, delete, mv, trace)
+  table    Manage tables and rows (append, upsert, delete, trace)
   job      Manage and inspect jobs (wait, cancel, retry, tag, errors, graph)
   cluster  Manage coordinator, nodes, and cluster health
   worker   Manage worker pools and manual workers
@@ -173,28 +173,16 @@ Options:
       --allow-local  Allow exporting while fg.local.toml overrides are active
   -h, --help         Print help
 == fg table
-Manage tables and rows (append, upsert, delete, mv, trace)
+Manage tables and rows (append, upsert, delete, trace)
 
-Usage: fg table <COMMAND>
+Usage: fg table [OPTIONS] <COMMAND>
 
 Commands:
-  mv      Rename a table in the catalog (instant metadata-only move) [alias: rename]
   append  Append JSON rows to a table
   upsert  Upsert JSON rows into a table
   delete  Delete rows from a table by --id or --where predicate
   trace   Trace a row's provenance, errors, and logs
   help    Print this message or the help of the given subcommand(s)
-
-Options:
-  -h, --help  Print help
-== fg table mv
-Rename a table in the catalog (instant metadata-only move)
-
-Usage: fg table mv [OPTIONS] <old> <new>
-
-Arguments:
-  <old>  Existing table name
-  <new>  New table name
 
 Options:
       --project <project>  Project name [env: FG_PROJECT=]

@@ -12,6 +12,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
@@ -108,7 +110,7 @@ def main() -> None:
         blob_dir.mkdir()
         p = fg.project("enterprise_lakehouse", store=os.path.join(tmp, "store"))
         ns = "enterprise_lakehouse.pipeline3_multiprocess_ops"
-        p.append(f"{ns}.shipments", make_shipments(blob_dir, n=12, include_bad=True))
+        p.append(_LANE, f"{ns}.shipments", make_shipments(blob_dir, n=12, include_bad=True))
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -119,9 +121,9 @@ def main() -> None:
         assert job.status == "partial", (
             f"expected partial for initial_ingest (ship_bad negative weight), got {job.status}"
         )
-        legs = p.sql(f"SELECT _id FROM {ns}.shipment_legs").to_pylist()
-        hi = p.sql(f"SELECT _id FROM {ns}.high_risk_shipments").to_pylist()
-        errs = p.sql("SELECT _id, op, error_type FROM fg.errors").to_pylist()
+        legs = p.sql(_LANE, f"SELECT _id FROM {ns}.shipment_legs").to_pylist()
+        hi = p.sql(_LANE, f"SELECT _id FROM {ns}.high_risk_shipments").to_pylist()
+        errs = p.sql(_LANE, "SELECT _id, op, error_type FROM fg.errors").to_pylist()
         print(
             f"MULTIPROCESS OPS FINISHED in {time.monotonic() - t0:.2f}s "
             f"(status={job.status}, legs={len(legs)}, high_risk={len(hi)}, errors={len(errs)})"

@@ -64,7 +64,12 @@ fn rows(from: i64, n: i64) -> RecordBatch {
 async fn table(p: &Embed, fragments: i64, n: i64) {
     p.define("t", rows(0, n)).await.unwrap();
     for f in 1..fragments {
-        p.rpc(Rpc::Append { table: "t".into() }, vec![rows(f * n, n)]).await.unwrap();
+        p.rpc(
+            Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+            vec![rows(f * n, n)],
+        )
+        .await
+        .unwrap();
     }
 }
 
@@ -111,7 +116,12 @@ async fn typed_table(p: &Embed, fragments: i64, n: i64) {
     let state = p.wait(&job).await.unwrap();
     assert_eq!(state, JobState::Succeeded, "{:?}", texts(p, "SELECT message FROM fg.errors").await);
     for f in 1..fragments {
-        p.rpc(Rpc::Append { table: "t".into() }, vec![rows(f * n, n)]).await.unwrap();
+        p.rpc(
+            Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+            vec![rows(f * n, n)],
+        )
+        .await
+        .unwrap();
     }
 }
 

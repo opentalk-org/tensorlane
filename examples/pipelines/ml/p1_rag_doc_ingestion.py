@@ -26,6 +26,8 @@ import numpy as np
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 # ── Helpers for metrics & telemetry ─────────────────────────────────────────────
@@ -56,7 +58,7 @@ def current_rss_mb() -> float:
 
 def summarize_job(p: fg.Project, job: fg.Job, label: str, wall_s: float) -> dict:
     calls = p.sql(
-        """
+        _LANE, """
         SELECT op,
                count(*) AS n_calls,
                coalesce(sum(rows_in), 0) AS rows_in,
@@ -76,11 +78,11 @@ def summarize_job(p: fg.Project, job: fg.Job, label: str, wall_s: float) -> dict
         [job.id],
     ).to_pylist()
     errs = p.sql(
-        "SELECT op, error_type, count(*) AS n FROM fg.errors WHERE job = $1 GROUP BY op, error_type",
+        _LANE, "SELECT op, error_type, count(*) AS n FROM fg.errors WHERE job = $1 GROUP BY op, error_type",
         [job.id],
     ).to_pylist()
     edges = p.sql(
-        """
+        _LANE, """
         SELECT op, rows_in, read, starved_s, saturated_s, blocked_s
         FROM fg.edges
         WHERE job = $1 AND op IS NOT NULL
@@ -463,7 +465,7 @@ def main() -> None:
 
         t_def = time.perf_counter()
         p = fg.project("rag_ingestion", store=str(store_dir))
-        p.replace("rag_ingestion.p1_rag_doc_ingestion.docs", initial_docs)
+        p.replace(_LANE, "rag_ingestion.p1_rag_doc_ingestion.docs", initial_docs)
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TRUN_PATH)
@@ -495,7 +497,7 @@ def main() -> None:
 
         # Phase 4: Append 20 docs + incremental rerun
         new_docs, _ = generate_docs(blob_dir, 260, 20, seed=99)
-        p.append("rag_ingestion.p1_rag_doc_ingestion.docs", new_docs)
+        p.append(_LANE, "rag_ingestion.p1_rag_doc_ingestion.docs", new_docs)
         t3 = time.perf_counter()
         j_inc = p.run_lane(TRUN_PATH, target="cold_all").wait(60)
         report["phases"].append(summarize_job(p, j_inc, "Phase 4: incremental_append_20", time.perf_counter() - t3))

@@ -1,8 +1,8 @@
-"""Fieldgraph Python Thin Client SDK — frozen API stub.
+"""Fieldgraph Python Thin Client SDK — frozen API stub (Pure Value-Edge).
 
-Pipelines, schemas, recipes, views, actors, and workers are declared in `.lane` files.
-This SDK is the thin client for querying, mutating editable tables, calling actors,
-monitoring jobs, and interactively checking, planning, running, and debugging `.lane`
+Pipelines, schemas, views, actors, and workers are declared in `.tlane`/`.trun` files.
+This SDK is the thin client for querying, mutating `from_store` root sources, calling actors,
+monitoring jobs, and interactively checking, planning, running, and debugging `.tlane`/`.trun`
 pipelines from Python or notebooks.
 """
 
@@ -11,17 +11,11 @@ from typing import Any, Self
 
 import pyarrow as pa
 
-class TableExistsError(Exception):
-    """Raised when `p.table(name, rows)` is called on an existing table without `replace=True`."""
-
-class RecipeConflict(Exception):
-    """Two running jobs define different recipes for one column."""
-
 class VersionGone(Exception):
-    """The version a query or view names was removed by retention and `fg gc`."""
+    """The run or version a query names was removed by retention and `fg gc`."""
 
 class PermissionDenied(Exception):
-    """The token does not give access to that organization, project, job, table or blob."""
+    """The token does not give access to that organization, project, job, source or blob."""
 
 def project(
     name: str,
@@ -40,26 +34,63 @@ class Project:
 
     def sql(
         self,
+        lane: str | None,
         query: str,
         params: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> Result:
-        """Run a SQL query over tables and `fg.*` system tables. Streams Arrow batches."""
-
-    def get(self, ref: str) -> Any:
-        """Materialize a column (`"table.col"`), a stored value name, or a 64-hex blob hash."""
-
-    def table(
-        self,
-        name: str,
-        rows: Iterable[Mapping[str, Any] | Any] | None = None,
         *,
-        replace: bool = False,
-    ) -> TableHandle:
-        """Open an existing table (`rows=None`) or create/sync an editable table.
+        var_file: str | None = None,
+    ) -> Result:
+        """Run a SQL query resolving tables/columns strictly from `lane` (or `fg.*` system tables when `lane=None`)."""
 
-        When `rows` is given and the table already exists, raises `TableExistsError`
-        unless `replace=True`.
-        """
+    def get(
+        self,
+        lane: str | None,
+        ref: str,
+        *,
+        var_file: str | None = None,
+    ) -> Any:
+        """Materialize a column (`"table.col"`), a stored value name, or a 64-hex blob hash (`lane=None` allowed for blobs)."""
+
+    def append(
+        self,
+        lane: str,
+        target: str,
+        rows: Iterable[Mapping[str, Any] | Any],
+        *,
+        var_file: str | None = None,
+    ) -> None:
+        """Append new rows to a mutable root source declared in `lane` (validates schema against `.tlane`)."""
+
+    def upsert(
+        self,
+        lane: str,
+        target: str,
+        rows: Iterable[Mapping[str, Any] | Any],
+        *,
+        var_file: str | None = None,
+    ) -> None:
+        """Insert or update rows by `id` in a mutable root source declared in `lane`."""
+
+    def delete(
+        self,
+        lane: str,
+        target: str,
+        *,
+        ids: Sequence[str] | None = None,
+        where: str | None = None,
+        var_file: str | None = None,
+    ) -> None:
+        """Delete rows by `ids` or SQL `where` predicate from a mutable root source declared in `lane`."""
+
+    def replace(
+        self,
+        lane: str,
+        target: str,
+        rows: Iterable[Mapping[str, Any] | Any],
+        *,
+        var_file: str | None = None,
+    ) -> None:
+        """Replace all rows of a mutable root source declared in `lane`."""
 
     def actor(self, name: str, *, idle: str | None = "10m") -> Actor:
         """Connect to a declared actor for RPC (`actor.method(...).result()`)."""
@@ -68,10 +99,10 @@ class Project:
         """Open an existing job handle by ID."""
 
     def check_lane(self, path_or_src: str, *, strict: bool = False) -> dict[str, Any]:
-        """Parse, resolve, and statically check a `.lane` file path or inline source."""
+        """Parse, resolve, and statically check a `.tlane`/`.trun` file path or inline source."""
 
     def plan_lane(self, path_or_src: str, *, target: str | None = None) -> dict[str, Any]:
-        """Compute static cache-hit vs stale plan for a `.lane` file or source."""
+        """Compute static cache-hit vs stale plan for a `.tlane`/`.trun` file or source."""
 
     def run_lane(
         self,
@@ -85,49 +116,43 @@ class Project:
         tag: str | None = None,
         scratch: bool = False,
         replace: Sequence[str] = (),
+        var_files: Sequence[str] | None = None,
     ) -> Job:
-        """Submit a `.lane` file or inline source for execution and return a `Job`."""
+        """Submit a `.tlane`/`.trun` file or inline source for execution and return a `Job`."""
 
     def preview(
         self,
+        lane: str,
         target: str,
         *,
         limit: int = 3,
         ids: Sequence[str] | None = None,
+        var_file: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Preview decoded rows of a table (`"table"`) or column (`"table.col"`)."""
+        """Preview decoded rows of a table (`"table"`) or column (`"table.col"`) resolved via `lane`."""
 
-    def inputs(self, target: str, *, id: str) -> dict[str, Any]:
+    def inputs(
+        self,
+        lane: str,
+        target: str,
+        *,
+        id: str,
+        var_file: str | None = None,
+    ) -> dict[str, Any]:
         """Fetch decoded input columns for row `id`, materializing blobs as local `Path`s."""
 
-    def trace(self, table: str, *, id: str) -> dict[str, Any]:
-        """Fetch decoded row `id`, current recipes, and any recorded errors for `table`."""
-
-    def drop(self, name: str) -> None:
-        """Drop a table or view."""
-
-    def rename(self, old: str, new: str) -> TableHandle:
-        """Rename a table or view."""
+    def trace(
+        self,
+        lane: str,
+        target: str,
+        *,
+        id: str,
+        var_file: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch decoded row `id` and any recorded errors for `target` resolved via `lane`."""
 
     def gc(self, target: str | None = None) -> dict[str, Any]:
-        """Run garbage collection on unreferenced versions, blobs, and cache entries."""
-
-class TableHandle:
-    name: str
-
-    def append(self, rows: Iterable[Mapping[str, Any] | Any]) -> None:
-        """Append new rows to this editable table."""
-
-    def upsert(self, rows: Iterable[Mapping[str, Any] | Any]) -> None:
-        """Insert or update rows by `id` in this editable table."""
-
-    def delete(
-        self,
-        *,
-        ids: Sequence[str] | None = None,
-        where: str | None = None,
-    ) -> None:
-        """Delete rows by `ids` or by a SQL `where` predicate (provide exactly one)."""
+        """Run garbage collection on unreferenced containers, blobs, and cache entries."""
 
 class Job:
     id: str

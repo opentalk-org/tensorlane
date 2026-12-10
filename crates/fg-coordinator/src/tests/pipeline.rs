@@ -19,7 +19,18 @@ impl Writer {
     async fn new() -> Writer {
         let (c, store) = crate::leases::tests::coordinator().await; // t: a, b
         let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
-        let reply = c.control(fg_model::rpc::Rpc::Append { table: "t".into() }, vec![]).await.unwrap().reply;
+        let reply = c
+            .control(
+                fg_model::rpc::Rpc::Append {
+                    source_id: "t".into(),
+                    options: Default::default(),
+                    replace: false,
+                },
+                vec![],
+            )
+            .await
+            .unwrap()
+            .reply;
         let fg_model::wire::Reply::Write(w) = reply else { panic!("a write grant") };
         let (client, link) = fg_link::pair(fg_link::Carrier::Mem(fg_link::Faults::default())).await.unwrap();
         let served = c.clone();

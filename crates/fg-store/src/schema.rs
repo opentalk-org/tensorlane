@@ -365,14 +365,25 @@ pub async fn register_ve_tables(
     let needed = want.map(|w| crate::sqltext::expand_views(w, &views));
     let wants = |n: &str| needed.as_ref().is_none_or(|s| s.contains(n) || s.contains(&n.to_lowercase()));
     let mut names = Vec::new();
-    for (n, vt) in ve.iter().filter(|(n, vt)| vt.view_sql.is_none() && wants(n)) {
-        if let Some(spec) = build_ve_table_spec(store, cat, vt).await? {
+    let mut materialized = std::collections::BTreeSet::new();
+    for (n, vt) in ve.iter().filter(|(n, _)| wants(n)) {
+        let spec = match build_ve_table_spec(store, cat, vt).await? {
+            Some(s) => Some(s),
+            None if vt.source_id != *n => {
+                let mut alt = vt.clone();
+                alt.source_id = n.clone();
+                build_ve_table_spec(store, cat, &alt).await?
+            }
+            None => None,
+        };
+        if let Some(spec) = spec {
             let p = Arc::new(crate::sql::GroupTableProvider { store: store.clone(), spec });
             let _ = ctx.register_table(lance::deps::datafusion::common::TableReference::bare(n.as_str()), p);
             names.push(n.clone());
+            materialized.insert(n.clone());
         }
     }
-    views.retain(|(n, _, _)| wants(n));
+    views.retain(|(n, _, _)| wants(n) && !materialized.contains(n));
     Ok((names, views))
 }
 

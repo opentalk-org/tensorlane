@@ -2,7 +2,7 @@
 //! cluster). Each method is one `Rpc`; option dicts arrive in the JSON shapes of `fg_model::rpc`.
 
 use crate::blobs::blob_paths;
-use crate::errors::{FieldgraphError, Raise, job, json, table_options, worker};
+use crate::errors::{FieldgraphError, Raise, job, json, worker};
 use crate::lane::{self, RunLaneArgs};
 use crate::{Batches, Hold, Lines, block};
 use arrow_array::RecordBatch;
@@ -71,52 +71,45 @@ impl Runtime {
         Ok(Runtime { project, conn: Conn::Local(local.py()?), actors: Default::default(), hold })
     }
 
-    fn sync(
-        &self,
-        py: Python<'_>,
-        name: String,
-        rows: PyArrowType<RecordBatch>,
-        blobs: &Bound<PyDict>,
-        options: &Bound<PyDict>,
-    ) -> PyResult<()> {
-        let (blobs, options) = (blob_paths(Some(blobs))?, table_options(options)?);
-        self.done_blobs(py, Rpc::Define { table: name, options }, &blobs, frames(rows.0))
-    }
-
+    #[pyo3(signature = (source_id, rows, blobs, replace=false))]
     fn append(
         &self,
         py: Python<'_>,
-        name: String,
+        source_id: String,
         rows: PyArrowType<RecordBatch>,
         blobs: &Bound<PyDict>,
+        replace: bool,
     ) -> PyResult<()> {
-        self.done_blobs(py, Rpc::Append { table: name }, &blob_paths(Some(blobs))?, frames(rows.0))
+        let rpc = Rpc::Append { source_id, options: Default::default(), replace };
+        self.done_blobs(py, rpc, &blob_paths(Some(blobs))?, frames(rows.0))
     }
 
     fn upsert(
         &self,
         py: Python<'_>,
-        name: String,
+        source_id: String,
         rows: PyArrowType<RecordBatch>,
         blobs: &Bound<PyDict>,
     ) -> PyResult<()> {
-        self.done_blobs(py, Rpc::Upsert { table: name }, &blob_paths(Some(blobs))?, frames(rows.0))
+        self.done_blobs(py, Rpc::Upsert { source_id }, &blob_paths(Some(blobs))?, frames(rows.0))
     }
 
-    fn delete(&self, py: Python<'_>, name: String, ids: Vec<String>) -> PyResult<()> {
-        self.done(py, Rpc::Delete { table: name, ids }, vec![])
+    fn delete(&self, py: Python<'_>, source_id: String, ids: Vec<String>) -> PyResult<()> {
+        self.done(py, Rpc::Delete { source_id, ids }, vec![])
     }
 
-    fn delete_where(&self, py: Python<'_>, name: String, predicate: String) -> PyResult<()> {
-        self.done(py, Rpc::DeleteWhere { table: name, predicate }, vec![])
+    fn delete_where(&self, py: Python<'_>, source_id: String, predicate: String) -> PyResult<()> {
+        self.done(py, Rpc::DeleteWhere { source_id, predicate }, vec![])
     }
 
-    fn rename(&self, py: Python<'_>, old: String, new: String) -> PyResult<()> {
-        self.done(py, Rpc::Rename { old, new }, vec![])
-    }
-
-    fn drop(&self, py: Python<'_>, name: String) -> PyResult<()> {
-        self.done(py, Rpc::Drop { name }, vec![])
+    #[pyo3(signature = (path_or_src, var_files=vec![]))]
+    fn resolve_lane<'py>(
+        &self,
+        py: Python<'py>,
+        path_or_src: &str,
+        var_files: Vec<String>,
+    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyAny>)> {
+        lane::resolve_lane(py, self, path_or_src, var_files)
     }
 
     #[pyo3(signature = (path_or_src, strict=false))]
@@ -229,14 +222,27 @@ impl Runtime {
         Ok(d)
     }
 
-    #[pyo3(signature = (query, params=None))]
-    fn sql(&self, py: Python<'_>, query: String, params: Option<&Bound<PyAny>>) -> PyResult<Batches> {
+    #[pyo3(signature = (query, params=None, ir=None))]
+    fn sql(
+        &self,
+        py: Python<'_>,
+        query: String,
+        params: Option<&Bound<PyAny>>,
+        ir: Option<Vec<u8>>,
+    ) -> PyResult<Batches> {
         let params = params.map(json).transpose()?.unwrap_or_else(|| "null".into());
-        self.batches(py, Rpc::Sql { query, params, ir: None })
+        self.batches(py, Rpc::Sql { query, params, ir })
     }
 
-    fn get_column<'py>(&self, py: Python<'py>, table: String, column: String) -> PyResult<Bound<'py, PyAny>> {
-        let rows = self.rows(py, Rpc::Get { table, column, ir: None })?;
+    #[pyo3(signature = (table, column, ir=None))]
+    fn get_column<'py>(
+        &self,
+        py: Python<'py>,
+        table: String,
+        column: String,
+        ir: Option<Vec<u8>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let rows = self.rows(py, Rpc::Get { table, column, ir })?;
         let batches = rows.iter().map(|b| b.to_pyarrow(py)).collect::<PyResult<Vec<_>>>()?;
         let schema = rows.first().map(|b| b.schema().as_ref().to_pyarrow(py)).transpose()?;
         py.import("pyarrow")?.getattr("Table")?.call_method1("from_batches", (batches, schema))

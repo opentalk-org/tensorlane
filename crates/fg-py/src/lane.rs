@@ -3,9 +3,12 @@
 use crate::block;
 use crate::errors::{PlanningError, Raise};
 use crate::runtime::Runtime;
-use fg_embed::lane::{LaneRunOpts, load_tvar_files, plan_lowered, run_lowered, run_lowered_scratch};
+use fg_embed::lane::{
+    LaneRunOpts, TableSeed, load_tvar_files, plan_lowered, run_lowered, run_lowered_scratch,
+};
 use fg_lane::{CheckReport, Lowered, Resolved};
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -139,4 +142,65 @@ pub(crate) fn run_lane(
         block(py, run_lowered(rt.client(), Some(&report), &lowered, &opts)).py()?
     };
     Ok(job.to_string())
+}
+
+pub(crate) fn resolve_lane<'py>(
+    py: Python<'py>,
+    rt: &Runtime,
+    path_or_src: &str,
+    var_files: Vec<String>,
+) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyAny>)> {
+    let var_paths: Vec<PathBuf> = var_files.iter().map(PathBuf::from).collect();
+    let (_, mut lowered, _) = check_and_lower(path_or_src, false, &var_paths, Some(&rt.project))?;
+    let mut alias_ve = Vec::new();
+    for (local, qual) in &lowered.table_names {
+        if let Some(mut vt) = lowered.graph.ve_tables.get(qual).cloned() {
+            if !matches!(lowered.seeds.get(qual), Some(TableSeed::Store(_))) {
+                vt.source_id = qual.clone();
+                lowered.graph.ve_tables.insert(qual.clone(), vt.clone());
+            }
+            if local != qual && !lowered.graph.ve_tables.contains_key(local) {
+                alias_ve.push((local.clone(), vt));
+            }
+        }
+    }
+    for (local, vt) in alias_ve {
+        lowered.graph.ve_tables.insert(local, vt);
+    }
+    let ir = lowered.graph.encode();
+    let mut tables = serde_json::Map::new();
+    let root_map: std::collections::BTreeMap<&str, &fg_lane::TableInit> =
+        lowered.tables.iter().map(|t| (t.name.as_str(), t)).collect();
+    let make_entry = |qual: &str| {
+        let root = root_map.get(qual);
+        let seed = lowered.seeds.get(qual);
+        let source_id = match seed {
+            Some(TableSeed::Store(ptr)) => ptr.trim().to_owned(),
+            _ => qual.to_owned(),
+        };
+        let read_only = matches!(seed, Some(TableSeed::Parquet(_) | TableSeed::Jsonl(_)));
+        let fields: Vec<&str> =
+            root.map_or_else(Vec::new, |t| t.fields.iter().map(|(f, _)| f.as_str()).collect());
+        json!({
+            "qualified": qual,
+            "source_id": source_id,
+            "is_root": root.is_some(),
+            "read_only": read_only,
+            "fields": fields,
+        })
+    };
+    for (local, qual) in &lowered.table_names {
+        let val = make_entry(qual);
+        tables.insert(local.clone(), val.clone());
+        if qual != local {
+            tables.insert(qual.clone(), val);
+        }
+    }
+    for t in &lowered.tables {
+        if !tables.contains_key(&t.name) {
+            tables.insert(t.name.clone(), make_entry(&t.name));
+        }
+    }
+    let meta = json!({ "tables": tables });
+    Ok((PyBytes::new(py, &ir), to_py_dict(py, &meta)?))
 }

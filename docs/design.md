@@ -38,7 +38,7 @@ Placement, profiles, worker count for independent per-row work, batching, concur
 
 For 1→N, `keep=[op]` reuses all cached children of completed unchanged parents and runs new code for new parents. `refresh={op: slice}` selects parents and replaces their child outputs, including removal of obsolete children. Partial parents are not complete cache hits. See [cache requirements](contract/cache.md#per-parent-cache-requirements).
 
-Both SQL and `p.get(column)` must apply the same local recipe visibility. Blob decoding and result ordering can differ; freshness cannot. Retention protects pinned jobs and necessary versions while collecting expired versions, cache entries, and unreferenced blobs.
+Both `p.sql(lane, query)` and `p.get(lane, ref)` resolve tables, root columns, and derived edges strictly from `.tlane`/`.trun` (`lane`). Blob decoding and result ordering can differ; freshness cannot. Retention protects pinned runs and active leases while 2-phase fenced GC collects expired containers, cache entries, and unreferenced blobs. Renaming any table or column is a `.tlane` edit with zero recomputation and zero data copy.
 
 ## 4. Files and storage
 

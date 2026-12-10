@@ -22,6 +22,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(pathlib.Path(__file__).with_suffix(".trun"))
 
 FX_RATES = {"USD": 1.0, "EUR": 1.08, "GBP": 1.27, "CAD": 0.73, "JPY": 0.0067}
@@ -201,7 +203,7 @@ def rss_mib() -> dict:
 
 def job_stats(p: fg.Project, job_id: str) -> dict:
     calls = p.sql(
-        """
+        _LANE, """
         SELECT op,
                COUNT(*) AS n_calls,
                COALESCE(SUM(rows_in), 0) AS rows_in,
@@ -220,7 +222,7 @@ def job_stats(p: fg.Project, job_id: str) -> dict:
         [job_id],
     ).to_pylist()
     errs = p.sql(
-        "SELECT COUNT(*) AS n FROM fg.errors WHERE job = $1", [job_id]
+        _LANE, "SELECT COUNT(*) AS n FROM fg.errors WHERE job = $1", [job_id]
     ).to_pylist()[0]["n"]
     return {"calls_by_op": calls, "errors": errs}
 
@@ -231,7 +233,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p1_") as tmpdir:
         t0 = time.perf_counter()
         p = fg.project("p1_orders", store=tmpdir)
-        p.replace("p1_orders.p1_small_order_proto.orders", make_orders(200, start=0))
+        p.replace(_LANE, "p1_orders.p1_small_order_proto.orders", make_orders(200, start=0))
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TRUN_PATH)
@@ -250,8 +252,8 @@ def main() -> None:
         j_cold = p.run_lane(TRUN_PATH, target="cold_run").wait(120)
         t_cold = time.perf_counter() - t0
         t_get0 = time.perf_counter()
-        sum_v1 = p.get("summary")
-        risk_col = p.get("p1_orders.p1_small_order_proto.orders.risk")
+        sum_v1 = p.get(_LANE, "summary")
+        risk_col = p.get(_LANE, "p1_orders.p1_small_order_proto.orders.risk")
         t_get = time.perf_counter() - t_get0
         report["phases"].append(
             {
@@ -282,7 +284,7 @@ def main() -> None:
         # 4. Single-use ad-hoc p.sql
         t0 = time.perf_counter()
         adhoc = p.sql(
-            """
+            _LANE, """
             SELECT merchant,
                    COUNT(*) AS n_orders,
                    ROUND(AVG(risk['score']), 2) AS avg_score
@@ -306,7 +308,7 @@ def main() -> None:
         j_diag = p.run_lane(TRUN_PATH, target="single_use_diag").wait(120)
         t_diag_run = time.perf_counter() - t0
         t_get0 = time.perf_counter()
-        diag_vals = p.get("p1_orders.p1_small_order_proto.orders.diag")
+        diag_vals = p.get(_LANE, "p1_orders.p1_small_order_proto.orders.diag")
         t_diag_get = time.perf_counter() - t_get0
         escalations = sum(1 for x in diag_vals if x and x.startswith("ESCALATE:"))
         none_count = sum(1 for x in diag_vals if x is None)
@@ -325,12 +327,12 @@ def main() -> None:
 
         # 6. Append 10 rows + incremental rerun
         t0 = time.perf_counter()
-        p.append("p1_orders.p1_small_order_proto.orders", make_orders(10, start=200))
+        p.append(_LANE, "p1_orders.p1_small_order_proto.orders", make_orders(10, start=200))
         t_app = time.perf_counter() - t0
         t0 = time.perf_counter()
         j_inc = p.run_lane(TRUN_PATH, target="cold_run").wait(120)
         t_inc = time.perf_counter() - t0
-        sum_inc = p.get("summary")
+        sum_inc = p.get(_LANE, "summary")
         report["phases"].append(
             {
                 "phase": "append_10_and_rerun",

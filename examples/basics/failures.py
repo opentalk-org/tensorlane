@@ -6,6 +6,8 @@ from pathlib import Path
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 HERE = Path(__file__).resolve().parent
 TRUN_PATH = str(HERE / "failures.trun")
 
@@ -25,11 +27,13 @@ def half_fixed(x: int) -> float:
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_ex_failures_") as tmp:
         p = fg.project("examples", store=str(Path(tmp) / "store"))
-        p.replace("examples.failures.numbers", [{"id": str(x), "x": x} for x in range(6)])
+        p.replace(_LANE, "examples.failures.numbers", [{"id": str(x), "x": x} for x in range(6)])
 
         job = p.run_lane(TRUN_PATH, target="compute").wait()
         assert job.status == "partial", job.status
-        errs = p.sql("SELECT _id, error_type, message FROM fg.errors WHERE job = $1", [job.id]).to_pylist()
+        errs = p.sql(
+            _LANE, "SELECT _id, error_type, message FROM fg.errors WHERE job = $1", [job.id]
+        ).to_pylist()
         assert len(errs) == 1 and errs[0]["_id"] == "3", errs
         print(errs)
 
@@ -52,9 +56,11 @@ def main() -> None:
         job = p.run_lane(str(fixed_trun), target="fix_bad", keep=["half"]).wait()
         assert job.status == "succeeded", job.status
         done = p.sql(
-            "SELECT sum(rows_in) AS rows FROM fg.calls WHERE job = $1 AND op = 'half'", [job.id]
+            _LANE, "SELECT sum(rows_in) AS rows FROM fg.calls WHERE job = $1 AND op = 'half'", [job.id]
         ).to_pylist()
-        rows = p.sql("SELECT x, half FROM examples.failures.numbers ORDER BY _pos").to_pylist()
+        rows = p.sql(
+            str(fixed_trun), "SELECT x, half FROM examples.failures.numbers ORDER BY _pos"
+        ).to_pylist()
         assert done == [{"rows": 1}], done
         assert [r["half"] for r in rows] == [x / 2 for x in range(6)], rows
         print("recomputed", done, rows)

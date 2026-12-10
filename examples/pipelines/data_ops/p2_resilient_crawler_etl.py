@@ -30,6 +30,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 # ── Metrics helpers ─────────────────────────────────────────────────────────────
@@ -48,7 +50,7 @@ def rss_mb() -> float:
 
 def summarize_job(p: fg.Project, job: fg.Job, label: str, wall_s: float) -> dict:
     calls = p.sql(
-        """
+        _LANE, """
         SELECT op,
                count(*) AS n_calls,
                coalesce(sum(rows_in), 0) AS rows_in,
@@ -66,7 +68,7 @@ def summarize_job(p: fg.Project, job: fg.Job, label: str, wall_s: float) -> dict
         [job.id],
     ).to_pylist()
     errs = p.sql(
-        """
+        _LANE, """
         SELECT op, error_type, count(*) AS n, min(attempts) AS min_att, max(attempts) AS max_att
         FROM fg.errors
         WHERE job = $1
@@ -403,7 +405,7 @@ def main() -> None:
         t_def = time.perf_counter()
         url_rows = generate_urls(1000, str(attempt_dir), seed=101)
         p = fg.project("resilient_crawler", store=str(store_dir))
-        p.replace("resilient_crawler.p2_resilient_crawler_etl.urls", url_rows)
+        p.replace(_LANE, "resilient_crawler.p2_resilient_crawler_etl.urls", url_rows)
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TRUN_PATH)

@@ -102,7 +102,9 @@ async fn gc_never_deletes_live_coordinator_edges_or_groups() {
     let db = s.dir.path().join("catalog.sqlite");
     let p = open_embed(&s, &db, "gc_never_deletes_live_coordinator_edges_or_groups").await;
 
-    p.rpc(Rpc::Define { table: "t".into(), options: Default::default() }, rows(0..10)).await.unwrap();
+    p.rpc(Rpc::Append { source_id: "t".into(), options: Default::default(), replace: true }, rows(0..10))
+        .await
+        .unwrap();
     let mut g = GraphSpec::default();
     let f = OpSpec::new("f", Key([7; 16]), "rust-test", "f");
     let eh = Key::derive(fg_model::ids::Domain::Edge, &[&f.op_key.0, b"t.y"]);
@@ -160,7 +162,9 @@ async fn snapshot_restore_survives_commit_truncation_on_fresh_db() {
     let db1 = s.dir.path().join("catalog1.sqlite");
     let p = open_embed(&s, &db1, "snapshot_restore_survives_commit_truncation_on_fresh_db").await;
 
-    p.rpc(Rpc::Define { table: "t".into(), options: Default::default() }, rows(0..10)).await.unwrap();
+    p.rpc(Rpc::Append { source_id: "t".into(), options: Default::default(), replace: true }, rows(0..10))
+        .await
+        .unwrap();
     let mut g = GraphSpec::default();
     let f = OpSpec::new("f", Key([8; 16]), "rust-test", "f");
     let eh = Key::derive(fg_model::ids::Domain::Edge, &[&f.op_key.0, b"t.y"]);
@@ -314,7 +318,9 @@ async fn renaming_column_or_table_reuses_cache_with_zero_recompute() {
     let p = Embed::open(cfg).await.unwrap();
 
     // 1. Compute t.y = f(t.x) on 10 rows -> worker runs once for the 10 rows.
-    p.rpc(Rpc::Define { table: "t".into(), options: Default::default() }, rows(0..10)).await.unwrap();
+    p.rpc(Rpc::Append { source_id: "t".into(), options: Default::default(), replace: true }, rows(0..10))
+        .await
+        .unwrap();
     let f = OpSpec::new("f", Key([9; 16]), "rust-test", "f");
     let mut g1 = GraphSpec::default();
     g1.column("t", "y", &f, &["x"]);
@@ -361,7 +367,9 @@ async fn renaming_column_or_table_reuses_cache_with_zero_recompute() {
     let id: ArrayRef = Arc::new(StringArray::from_iter_values((0..10).map(|i| format!("m{i}"))));
     let val: ArrayRef = Arc::new(Int64Array::from_iter_values(0..10));
     let b2 = RecordBatch::try_from_iter([("_id", id), ("val", val)]).unwrap();
-    p.rpc(Rpc::Define { table: "t2".into(), options: Default::default() }, vec![b2]).await.unwrap();
+    p.rpc(Rpc::Append { source_id: "t2".into(), options: Default::default(), replace: true }, vec![b2])
+        .await
+        .unwrap();
     let mut g3 = GraphSpec::default();
     g3.column("t2", "out", &f, &["val"]);
     p.rpc(
@@ -410,7 +418,9 @@ async fn supergroup_done_run_snapshots_and_fn_keep_populated_by_real_jobs() {
     cfg.commit_interval = Duration::from_millis(50);
     let p = Embed::open(cfg).await.unwrap();
 
-    p.rpc(Rpc::Define { table: "t".into(), options: Default::default() }, rows(0..10)).await.unwrap();
+    p.rpc(Rpc::Append { source_id: "t".into(), options: Default::default(), replace: true }, rows(0..10))
+        .await
+        .unwrap();
     let k1 = Key([11; 16]);
     let f1 = OpSpec::new("f", k1, "rust-test", "f");
     let mut g1 = GraphSpec::default();
@@ -492,7 +502,9 @@ async fn fast_count_answers_with_zero_store_gets_including_after_delete() {
         Config::new(store.clone(), Catalog::open_or_restore(&store, db.to_str().unwrap()).await.unwrap());
     let p = Embed::open(cfg).await.unwrap();
 
-    p.rpc(Rpc::Define { table: "t".into(), options: Default::default() }, rows(0..10)).await.unwrap();
+    p.rpc(Rpc::Append { source_id: "t".into(), options: Default::default(), replace: true }, rows(0..10))
+        .await
+        .unwrap();
     let _ = s.faults.take_requests();
     let bs = p.sql("SELECT CAST(COUNT(*) AS BIGINT) FROM t").await.unwrap();
     assert_eq!(bs[0].column(0).as_primitive::<Int64Type>().value(0), 10);
@@ -500,7 +512,7 @@ async fn fast_count_answers_with_zero_store_gets_including_after_delete() {
     assert_eq!(gets, 0, "SELECT COUNT(*) FROM t must do 0 store GETs");
 
     // Delete 3 rows and verify COUNT(*) still returns 7 with 0 store GETs!
-    p.rpc(Rpc::Delete { table: "t".into(), ids: vec!["k0".into(), "k5".into(), "k9".into()] }, vec![])
+    p.rpc(Rpc::Delete { source_id: "t".into(), ids: vec!["k0".into(), "k5".into(), "k9".into()] }, vec![])
         .await
         .unwrap();
     let _ = s.faults.take_requests();
@@ -521,8 +533,12 @@ async fn zone_map_pruning_skips_non_matching_fragments_with_zero_gets() {
     let p = Embed::open(cfg).await.unwrap();
 
     // Fragment 1: x in 0..10; Fragment 2: x in 100..110.
-    p.rpc(Rpc::Define { table: "t".into(), options: Default::default() }, rows(0..10)).await.unwrap();
-    p.rpc(Rpc::Append { table: "t".into() }, rows(100..110)).await.unwrap();
+    p.rpc(Rpc::Append { source_id: "t".into(), options: Default::default(), replace: true }, rows(0..10))
+        .await
+        .unwrap();
+    p.rpc(Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false }, rows(100..110))
+        .await
+        .unwrap();
 
     let _ = s.faults.take_requests();
     let bs = p.sql("SELECT SUM(x) FROM t WHERE x > 50").await.unwrap();
@@ -551,8 +567,12 @@ async fn identical_tables_share_one_content_addressed_group_object() {
         Config::new(store.clone(), Catalog::open_or_restore(&store, db.to_str().unwrap()).await.unwrap());
     let p = Embed::open(cfg).await.unwrap();
 
-    p.rpc(Rpc::Define { table: "t1".into(), options: Default::default() }, rows(0..10)).await.unwrap();
-    p.rpc(Rpc::Define { table: "t2".into(), options: Default::default() }, rows(0..10)).await.unwrap();
+    p.rpc(Rpc::Append { source_id: "t1".into(), options: Default::default(), replace: true }, rows(0..10))
+        .await
+        .unwrap();
+    p.rpc(Rpc::Append { source_id: "t2".into(), options: Default::default(), replace: true }, rows(0..10))
+        .await
+        .unwrap();
 
     let groups: Vec<_> = std::fs::read_dir(s.dir.path().join("groups"))
         .unwrap()
@@ -565,7 +585,7 @@ async fn identical_tables_share_one_content_addressed_group_object() {
     );
 
     // Deleting k0 from t1 must not affect t2.
-    p.rpc(Rpc::Delete { table: "t1".into(), ids: vec!["k0".into()] }, vec![]).await.unwrap();
+    p.rpc(Rpc::Delete { source_id: "t1".into(), ids: vec!["k0".into()] }, vec![]).await.unwrap();
     let c1 = p.sql("SELECT CAST(COUNT(*) AS BIGINT) FROM t1").await.unwrap();
     let c2 = p.sql("SELECT CAST(COUNT(*) AS BIGINT) FROM t2").await.unwrap();
     assert_eq!(c1[0].column(0).as_primitive::<Int64Type>().value(0), 9);
@@ -581,8 +601,12 @@ async fn sql_projection_pushdown_and_cell_column_zone_map_pruning() {
     let db = s.dir.path().join("catalog.sqlite");
     let p = open_embed(&s, &db, "sql_projection_pushdown_and_cell_column_zone_map_pruning").await;
 
-    p.rpc(Rpc::Define { table: "t".into(), options: Default::default() }, rows(0..10)).await.unwrap();
-    p.rpc(Rpc::Append { table: "t".into() }, rows(100..110)).await.unwrap();
+    p.rpc(Rpc::Append { source_id: "t".into(), options: Default::default(), replace: true }, rows(0..10))
+        .await
+        .unwrap();
+    p.rpc(Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false }, rows(100..110))
+        .await
+        .unwrap();
     let mut g = GraphSpec::default();
     let f = OpSpec::new("f", Key([42; 16]), "rust-test", "f");
     g.column("t", "y", &f, &["x"]);

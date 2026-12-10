@@ -12,6 +12,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
@@ -73,7 +75,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p3_async_") as tmp:
         p = fg.project("p3_async_chaos", store=os.path.join(tmp, "store"))
         ns = "p3_async_chaos.pipeline3_async_chaos"
-        p.append(f"{ns}.docs", make_docs(32))
+        p.append(_LANE, f"{ns}.docs", make_docs(32))
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -82,11 +84,11 @@ def main() -> None:
 
         job = p.run_lane(TRUN_PATH, target="phase_a").wait(60)
         assert job.status == "succeeded", (
-            f"phase_a failed: {job.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
+            f"phase_a failed: {job.status}, errors={p.sql(_LANE, 'SELECT * FROM fg.errors').to_pylist()}"
         )
-        findings = p.sql(f"SELECT _id FROM {ns}.findings").to_pylist()
-        hp = p.sql(f"SELECT _id FROM {ns}.hp_findings").to_pylist()
-        feed = p.sql(f"SELECT _id FROM {ns}.knowledge_feed").to_pylist()
+        findings = p.sql(_LANE, f"SELECT _id FROM {ns}.findings").to_pylist()
+        hp = p.sql(_LANE, f"SELECT _id FROM {ns}.hp_findings").to_pylist()
+        feed = p.sql(_LANE, f"SELECT _id FROM {ns}.knowledge_feed").to_pylist()
         assert len(findings) == 64
         assert len(hp) == 64
         assert len(feed) == 64 + 32

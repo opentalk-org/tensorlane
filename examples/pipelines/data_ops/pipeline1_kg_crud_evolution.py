@@ -12,6 +12,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
@@ -173,7 +175,7 @@ def make_initial_docs() -> list[dict]:
 
 
 def assert_unique_ids(p: fg.Project, table_name: str) -> list[dict]:
-    rows = p.sql(f'SELECT * FROM "{table_name}" ORDER BY _pos').to_pylist()
+    rows = p.sql(_LANE, f'SELECT * FROM "{table_name}" ORDER BY _pos').to_pylist()
     ids = [r["_id"] for r in rows]
     assert len(ids) == len(set(ids)), f"Duplicate _id in {table_name}: {ids}"
     return rows
@@ -184,7 +186,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p1_kg_") as tmp:
         p = fg.project("p1_kg_crud", store=os.path.join(tmp, "store"))
         ns = "p1_kg_crud.pipeline1_kg_crud_evolution"
-        p.append(f"{ns}.docs", make_initial_docs())
+        p.append(_LANE, f"{ns}.docs", make_initial_docs())
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
@@ -193,7 +195,7 @@ def main() -> None:
 
         job = p.run_lane(TRUN_PATH, target="phase_a").wait(60)
         assert job.status == "succeeded", (
-            f"Phase A failed: {job.status}, errors={p.sql('SELECT * FROM fg.errors').to_pylist()}"
+            f"Phase A failed: {job.status}, errors={p.sql(_LANE, 'SELECT * FROM fg.errors').to_pylist()}"
         )
 
         d_rows = assert_unique_ids(p, f"{ns}.docs")

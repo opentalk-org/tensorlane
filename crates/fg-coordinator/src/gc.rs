@@ -164,18 +164,12 @@ pub(crate) mod compact {
         mut edit: Reinsert,
     ) -> Result<Vec<FileRef>> {
         const CHUNK: usize = 50_000;
-        if edit.rows.num_rows() <= CHUNK {
-            let id =
-                FileId(edit.ids.next().ok_or_else(|| Error::Invalid("reinsert out of file ids".into()))?);
-            return Ok(vec![write_indexed(store, edit.table, id, &edit.rows, &edit.index).await?]);
-        }
-        let mut out = Vec::with_capacity(edit.rows.num_rows().div_ceil(CHUNK));
+        let mut out = Vec::new();
         for offset in (0..edit.rows.num_rows()).step_by(CHUNK) {
             let len = CHUNK.min(edit.rows.num_rows() - offset);
-            let slice = edit.rows.slice(offset, len);
             let id =
                 FileId(edit.ids.next().ok_or_else(|| Error::Invalid("reinsert out of file ids".into()))?);
-            out.push(write_indexed(store, edit.table, id, &slice, &edit.index).await?);
+            out.push(write_indexed(store, edit.table, id, &edit.rows.slice(offset, len), &edit.index).await?);
         }
         Ok(out)
     }
@@ -349,9 +343,10 @@ pub(crate) async fn fold_ve_edge(
     op: Key,
     all: &[File],
 ) -> Result<()> {
-    let Some(gk) = all.iter().find(|f| f.id == frag && f.id == f.fragment).map(file_group_key) else {
+    let Some(frag_file) = all.iter().find(|f| f.id == frag && f.id == f.fragment) else {
         return Ok(());
     };
+    let (gk, frag_rows) = (file_group_key(frag_file), frag_file.rows as usize);
     let mut cs: Vec<&File> = all
         .iter()
         .filter(|f| {
@@ -375,10 +370,21 @@ pub(crate) async fn fold_ve_edge(
             run.offsets.iter().enumerate().for_each(|(i, &o)| drop(by_off.insert(o, run.values.slice(i, 1))));
         }
     }
-    if by_off.is_empty() {
+    let Some(dt) = by_off
+        .values()
+        .find(|a| !matches!(a.data_type(), arrow_schema::DataType::Null))
+        .or_else(|| by_off.values().next())
+        .map(|a| a.data_type().clone())
+    else {
         return Ok(());
-    }
-    let arrs: Vec<_> = by_off.into_values().collect();
+    };
+    let n = frag_rows.max(by_off.keys().next_back().map_or(0, |&o| o as usize + 1));
+    let arrs: Vec<_> = (0..n)
+        .map(|o| match by_off.remove(&(o as u32)) {
+            Some(a) if *a.data_type() == dt => a,
+            _ => arrow_array::new_null_array(&dt, 1),
+        })
+        .collect();
     let refs: Vec<&dyn arrow_array::Array> = arrs.iter().map(arrow_array::ArrayRef::as_ref).collect();
     let col_arr = lance::deps::datafusion::arrow::compute::concat(&refs)?;
     let sc = std::sync::Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(

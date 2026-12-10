@@ -33,6 +33,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(pathlib.Path(__file__).with_suffix(".trun"))
 
 
@@ -46,7 +48,7 @@ def fmt_phase(name: str, dt: float, extra: str = "") -> None:
 
 def query_job_stats(p: fg.Project, job_id: str) -> dict:
     calls = p.sql(
-        """
+        _LANE, """
         SELECT op,
                count(*) AS n_calls,
                sum(rows_in) AS rows_in,
@@ -65,7 +67,7 @@ def query_job_stats(p: fg.Project, job_id: str) -> dict:
         [job_id],
     ).to_pylist()
     errors = p.sql(
-        """
+        _LANE, """
         SELECT op, error_type, count(*) AS n_errors, max(attempts) AS max_attempts
         FROM fg.errors
         WHERE job = $1
@@ -625,9 +627,9 @@ def main() -> None:
 
         t0 = time.perf_counter()
         p = fg.project("security_logs_merge", store=store_dir)
-        p.replace("security_logs_merge.p3_multisource_logs_merge.web_logs", make_web_logs(0, 1_500))
-        p.replace("security_logs_merge.p3_multisource_logs_merge.auth_logs", make_auth_logs(0, 1_000))
-        p.replace("security_logs_merge.p3_multisource_logs_merge.db_logs", make_db_logs(0, 800))
+        p.replace(_LANE, "security_logs_merge.p3_multisource_logs_merge.web_logs", make_web_logs(0, 1_500))
+        p.replace(_LANE, "security_logs_merge.p3_multisource_logs_merge.auth_logs", make_auth_logs(0, 1_000))
+        p.replace(_LANE, "security_logs_merge.p3_multisource_logs_merge.db_logs", make_db_logs(0, 800))
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TRUN_PATH)
@@ -643,12 +645,12 @@ def main() -> None:
         fmt_phase("3. Warm Rerun", time.perf_counter() - t0, f"status={j_warm.status}")
 
         t0 = time.perf_counter()
-        p.delete("security_logs_merge.p3_multisource_logs_merge.auth_logs", ids=[f"auth-{k:05d}" for k in range(10, 15)])
-        p.append("security_logs_merge.p3_multisource_logs_merge.db_logs", make_db_logs(800, 150))
+        p.delete(_LANE, "security_logs_merge.p3_multisource_logs_merge.auth_logs", ids=[f"auth-{k:05d}" for k in range(10, 15)])
+        p.append(_LANE, "security_logs_merge.p3_multisource_logs_merge.db_logs", make_db_logs(800, 150))
         j_inc = p.run_lane(TRUN_PATH, target="unify_logs").wait(60)
         fmt_phase("4. Incremental Propagation", time.perf_counter() - t0, f"status={j_inc.status}")
 
-        jobs = p.sql("SELECT id, name, status FROM fg.jobs ORDER BY submitted").to_pylist()
+        jobs = p.sql(_LANE, "SELECT id, name, status FROM fg.jobs ORDER BY submitted").to_pylist()
         print("\n[SUMMARY] Jobs:", json.dumps(jobs, indent=2), flush=True)
         print(f"[SUMMARY] Peak Client RSS: {rss_mb():.1f} MiB", flush=True)
 

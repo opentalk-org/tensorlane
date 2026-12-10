@@ -72,9 +72,12 @@ async fn unstored_view_over_pending_column_plans_cleanly() {
     use fg_model::rpc::{Rpc, RunOptions, TableOptions};
     let (c, _store) = crate::leases::tests::coordinator().await;
     let batch = arrow_array::record_batch!(("id", Utf8, ["a"]), ("x", Int64, [1])).unwrap();
-    c.control(Rpc::Define { table: "t".into(), options: TableOptions::default() }, vec![batch])
-        .await
-        .unwrap();
+    c.control(
+        Rpc::Append { source_id: "t".into(), options: TableOptions::default(), replace: true },
+        vec![batch],
+    )
+    .await
+    .unwrap();
     let mut g = GraphSpec::default();
     g.column("t", "y", &OpSpec::new("f", Key([1; 16]), "python", "m:f"), &["x"]);
     g.nodes.insert(
@@ -82,21 +85,10 @@ async fn unstored_view_over_pending_column_plans_cleanly() {
         Node::View { sql: "SELECT _id, y FROM t".into(), params: "{}".into() },
     );
     let ir = g.encode();
-    c.control(
-        Rpc::DefineView {
-            name: "v".into(),
-            sql: "SELECT _id, y FROM t".into(),
-            params: "{}".into(),
-            ir: Some(ir.clone()),
-        },
-        vec![],
-    )
-    .await
-    .unwrap();
     let plan = crate::facts::plan(&c.0.store, &c.0.catalog, &c.0.facts, &ir, Some(&RunOptions::default()))
         .await
         .expect("unstored view over pending column must not fail planning");
-    assert!(plan.heads.contains_key("v"));
+    assert!(plan.views.contains_key("v"));
 }
 
 #[test]

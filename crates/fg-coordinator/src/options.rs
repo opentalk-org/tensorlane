@@ -70,12 +70,22 @@ async fn slices(
     graph: &GraphSpec,
     names: &[Name],
 ) -> Result<Vec<(Key, Vec<String>)>> {
+    let views = graph
+        .nodes
+        .iter()
+        .filter_map(|(n, node)| match (n, node) {
+            (Name::View(v), Node::View { sql, params }) => Some((v.clone(), sql.clone(), params.clone())),
+            _ => None,
+        })
+        .collect();
+    let pending = sql::Pending { views, ..Default::default() };
     let mut out = vec![];
     for name in names {
         let Some(op) = op_of(graph, name) else { continue };
         for slice in slices.iter().filter(|s| s.op == op.name) {
             let params = sql::Params::from_json(&slice.params)?;
-            let (mut values, batches) = (vec![], sql::query_with(store, catalog, &slice.sql, &params).await?);
+            let batches = sql::query_with_pending(store, catalog, &pending, &slice.sql, &params).await?;
+            let mut values = vec![];
             for b in batches.iter().filter(|b| b.num_columns() > 0) {
                 let text = cast(b.column(0), &arrow_schema::DataType::Utf8)?;
                 values.extend(AsArray::as_string::<i32>(&text).iter().flatten().map(String::from));

@@ -26,6 +26,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
@@ -322,7 +324,7 @@ def main() -> None:
         with tempfile.TemporaryDirectory(prefix="fg_p2_sat_") as tmpdir:
             store_dir = os.path.join(tmpdir, "store")
             p = fg.project("satellite_wip", store=store_dir)
-            p.append("satellite_wip.p2_satellite_wip.tiles", make_tiles(60))
+            p.append(_LANE, "satellite_wip.p2_satellite_wip.tiles", make_tiles(60))
 
             chk = p.check_lane(TRUN_PATH)
             assert chk["ok"], chk
@@ -334,7 +336,7 @@ def main() -> None:
             # 2 intentional poison rows (T0017 perm_cal_fail, T0042 batch_oom) -> partial;
             # 3 flaky_twice rows recover via retries = 3 -> 58/60 tiles succeed.
             assert job.status == "partial", f"Expected partial (2 intentional poison rows), got {job.status}"
-            ok_rows = p.sql("SELECT count(*) AS n FROM satellite_wip.p2_satellite_wip.tiles WHERE grade IS NOT NULL").to_pylist()[0]["n"]
+            ok_rows = p.sql(_LANE, "SELECT count(*) AS n FROM satellite_wip.p2_satellite_wip.tiles WHERE grade IS NOT NULL").to_pylist()[0]["n"]
             assert ok_rows == 58, f"Expected 58 healthy tiles, got {ok_rows}"
             print("=== p2_satellite_wip PASSED (58/60 healthy, 2 poison isolated) ===")
     finally:

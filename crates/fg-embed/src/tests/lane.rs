@@ -218,7 +218,13 @@ let filtered $= sql`SELECT _id, id, x FROM ${items} WHERE x > 5`
     // 3. Revert SQL edit, append a row to root table `demo.pipe.items` (v1 -> v2) -> filtered flips to Stale.
     std::fs::write(&lane, lane_v1).unwrap();
     let extra = json_to_batch(r#"[{"id": "3", "x": 42}]"#).unwrap();
-    embed.rpc(Rpc::Append { table: "demo.pipe.items".into() }, vec![extra]).await.unwrap();
+    embed
+        .rpc(
+            Rpc::Append { source_id: "demo.pipe.items".into(), options: Default::default(), replace: false },
+            vec![extra],
+        )
+        .await
+        .unwrap();
 
     let rep_root =
         crate::lane_status::status_file_with_vars(&embed, &lane, &[], &store_uri, "demo").await.unwrap();
@@ -302,16 +308,6 @@ let high $= sql`SELECT rec._id, rec.x FROM ${items} rec WHERE rec.x > 15`
         batches_to_json(&embed.sql("SELECT id, y FROM \"proj_b.hf.doubled\" ORDER BY id").await.unwrap())
             .unwrap();
     assert_eq!(rows_b.len(), 2);
-
-    // Instant metadata-only rename (`fg mv` / `Rpc::Rename`) moves table with 0 copies.
-    embed
-        .rpc(Rpc::Rename { old: "proj_b.hf.doubled".into(), new: "proj_b.hf.doubled_v2".into() }, vec![])
-        .await
-        .unwrap();
-    let moved =
-        batches_to_json(&embed.sql("SELECT id, y FROM proj_b.hf.doubled_v2 ORDER BY id").await.unwrap())
-            .unwrap();
-    assert_eq!(moved.len(), 2);
 
     // Guard #3: incompatible overwrite (root table where store has a view) is refused loudly!
     let conflict = dir.path().join("conflict.tlane");
@@ -674,7 +670,13 @@ let docs $= {
 
     // 4. Read-only guard: Rpc::Append on external Parquet table fails loudly!
     let extra = json_to_batch(r#"[{"id":"d","x":40}]"#).unwrap();
-    let err = embed.rpc(Rpc::Append { table: "demo.pq.docs".into() }, vec![extra]).await.unwrap_err();
+    let err = embed
+        .rpc(
+            Rpc::Append { source_id: "demo.pq.docs".into(), options: Default::default(), replace: false },
+            vec![extra],
+        )
+        .await
+        .unwrap_err();
     assert!(
         err.to_string().contains("external Parquet table (read-only)"),
         "expected read-only guard error, got: {err}"

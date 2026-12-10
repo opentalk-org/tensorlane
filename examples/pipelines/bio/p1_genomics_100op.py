@@ -30,6 +30,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
@@ -885,8 +887,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p1_genomics_100op_") as tmpdir:
         store_dir = os.path.join(tmpdir, "store")
         p = fg.project("genomics_100op", store=store_dir)
-        p.append("genomics_100op.p1_genomics_100op.patients", make_patients(200))
-        p.append("genomics_100op.p1_genomics_100op.variants", make_variants(300, n_patients=200))
+        p.append(_LANE, "genomics_100op.p1_genomics_100op.patients", make_patients(200))
+        p.append(_LANE, "genomics_100op.p1_genomics_100op.variants", make_variants(300, n_patients=200))
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk

@@ -76,7 +76,8 @@ async fn ops_requests_match_requests_md() {
             let job = p.run(&y()).await.unwrap();
             assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
         };
-        rpc(Rpc::Define { table: "t".into(), options: Default::default() }, rows(0..100)).await;
+        rpc(Rpc::Append { source_id: "t".into(), options: Default::default(), replace: true }, rows(0..100))
+            .await;
         let (before, after) = match row {
             "restore" => {
                 let cat = Catalog::open(db.to_str().unwrap()).await.unwrap();
@@ -98,7 +99,7 @@ async fn ops_requests_match_requests_md() {
             }
             "gc" => {
                 for i in 0..10 {
-                    rpc(Rpc::Delete { table: "t".into(), ids: vec![format!("k{i}")] }, vec![]).await;
+                    rpc(Rpc::Delete { source_id: "t".into(), ids: vec![format!("k{i}")] }, vec![]).await;
                 }
                 let before = state(&s, &db, Some(&p));
                 let gc = rpc(Rpc::Gc { target: Some("t".into()) }, vec![]).await;
@@ -107,11 +108,15 @@ async fn ops_requests_match_requests_md() {
             }
             _ => {
                 for i in 0..7 {
-                    rpc(Rpc::Append { table: "t".into() }, rows(100 + i..101 + i)).await;
+                    rpc(
+                        Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+                        rows(100 + i..101 + i),
+                    )
+                    .await;
                 }
                 run().await; // 7 one-row fragments (the define's 100 rows are another size tier): under 8
                 p.links().inject("lease/", Fault::Hold);
-                rpc(Rpc::Update { table: "t".into(), id: "k5".into() }, rows(5..6)).await;
+                rpc(Rpc::Update { source_id: "t".into(), id: "k5".into() }, rows(5..6)).await;
                 // Counted from its lease, held: its Lease is counted as it is sent.
                 eventually(deadline, async || p.links().held("lease/") == 1).await;
                 let mut before = state(&s, &db, Some(&p));

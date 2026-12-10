@@ -152,23 +152,6 @@ async fn query_store_and_plan(
         st.input_versions = inp;
     }
     let _ = store_uri;
-    if let Ok(batches) = client.sql("SELECT table_name, column_name, key FROM fg.recipes").await {
-        for b in &batches {
-            let (ts, cs, ks) = (
-                b.column(0).as_string::<i32>(),
-                b.column(1).as_string::<i32>(),
-                b.column(2).as_string::<i32>(),
-            );
-            for i in 0..b.num_rows() {
-                if !ts.is_null(i)
-                    && !ks.is_null(i)
-                    && let Ok(k) = ks.value(i).parse::<Key>()
-                {
-                    stored_recipes.push((ts.value(i).to_owned(), cs.value(i).to_owned(), k));
-                }
-            }
-        }
-    }
     let plan = plan_diff(lowered, None, &[], &stored_recipes);
     Ok((store_tables, plan))
 }

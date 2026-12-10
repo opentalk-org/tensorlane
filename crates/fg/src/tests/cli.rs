@@ -45,7 +45,8 @@ fn every_command_parses_to_one_rpc_and_stubs_follow_the_table() {
     }
     let mut all = vec![];
     leaves(&commands(Command::new("fg")), vec![], &mut all);
-    assert_eq!(all.len(), 21, "{all:?}");
+    all.retain(|argv| argv.as_slice() != ["table"]);
+    assert_eq!(all.len(), 20, "{all:?}");
     for argv in all {
         let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
         let rpc = cmd(&argv).rpc().unwrap_or_else(|e| panic!("{argv:?}: {e}"));

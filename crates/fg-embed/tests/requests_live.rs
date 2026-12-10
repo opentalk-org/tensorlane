@@ -125,7 +125,11 @@ async fn live_requests_match_requests_md() {
         let p = Embed::open(config).await.unwrap();
         let rpc = async |r, b| p.rpc(r, b).await.unwrap().0;
         let (before, after) = if live {
-            rpc(Rpc::Define { table: "t".into(), options: Default::default() }, rows(0..99)).await;
+            rpc(
+                Rpc::Append { source_id: "t".into(), options: Default::default(), replace: true },
+                rows(0..99),
+            )
+            .await;
             let views = if row == "follow.views5" { 5 } else { 0 };
             rpc(follow(views), vec![]).await;
             // Warm: every row of `t.y` and of each view is committed, plus one warm-up append so
@@ -144,7 +148,11 @@ async fn live_requests_match_requests_md() {
                 .await;
             };
             wait_n(99).await;
-            rpc(Rpc::Append { table: "t".into() }, rows(99..100)).await;
+            rpc(
+                Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+                rows(99..100),
+            )
+            .await;
             wait_n(100).await;
             // The views' heads, read from the shared catalog: no store request and no write.
             let heads = async || {
@@ -158,7 +166,11 @@ async fn live_requests_match_requests_md() {
             let was = heads().await;
             let from = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_micros() as i64;
             let before = state(&s, &db, &p);
-            rpc(Rpc::Append { table: "t".into() }, rows(100..101)).await;
+            rpc(
+                Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+                rows(100..101),
+            )
+            .await;
             // Its round's Ack comes after the round's catalog transaction and notices; the views'
             // rows may commit in a round of their own.
             eventually(deadline, async || p.links().sent("Ack") > before.1[2]).await;

@@ -109,7 +109,12 @@ async fn view_of(test: &str, op: &str) {
     };
     // Two fragments, so the view's first committed batch holds only rows below 1000.
     p.define("t", rows(0..n / 2)).await.unwrap();
-    p.rpc(fg_model::rpc::Rpc::Append { table: "t".into() }, vec![rows(n / 2..n)]).await.unwrap();
+    p.rpc(
+        fg_model::rpc::Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+        vec![rows(n / 2..n)],
+    )
+    .await
+    .unwrap();
     // A fresh column and the view reading it run in one job: the view's committed read has no
     // `o_w` yet, so each row waits for its cell on the live edge.
     let mut g = GraphSpec::default();
@@ -155,7 +160,7 @@ async fn a_view_reads_the_cell_an_update_recomputes() {
         let state = p.wait(&job).await.unwrap();
         assert_eq!(state, JobState::Succeeded, "{:?}", texts(&p, "SELECT message FROM fg.errors").await);
         // r1's x becomes 11: its cell is dropped, and the next run's view waits for the new one.
-        p.rpc(fg_model::rpc::Rpc::Update { table: "t".into(), id: "r1".into() }, vec![rows(1..2, 10)])
+        p.rpc(fg_model::rpc::Rpc::Update { source_id: "t".into(), id: "r1".into() }, vec![rows(1..2, 10)])
             .await
             .unwrap();
     }

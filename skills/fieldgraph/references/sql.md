@@ -27,7 +27,7 @@ Recent jobs:
 SELECT id, status, submitted, git_commit, targets FROM fg.jobs ORDER BY submitted DESC LIMIT 10
 ```
 
-The source a job ran, uncommitted edits included (`p.get(bundle)` returns its tar path):
+The source a job ran, uncommitted edits included (`p.get(None, bundle)` returns its tar path):
 
 ```sql
 SELECT bundle, git_commit, git_dirty_hash, client_host FROM fg.jobs WHERE id = '<job>'
@@ -42,10 +42,8 @@ SELECT bundle, git_commit, git_dirty_hash, client_host FROM fg.jobs WHERE id = '
   of the jobs nothing kept needs (`fg.jobs`, `fg.calls`, `fg.logs`, `fg.errors`).
   `p.job(id).pin()` keeps a job and its history.
 - To remove one thing now:
-  - `p.drop(job_id)`: the job's history (pinned or not); its versions raise `VersionGone`.
-  - `p.drop("cache:<op>")`: the op's cache; its next run computes again.
-  - `fg store gc NAME`: every old version of table NAME but those of pinned or running jobs;
-    `fg store gc job-…` drops the job and does this for every table it wrote.
+  - `p.gc("cache:<op>")`: invalidate the op's `supergroup_done` cache; its next run computes again.
+  - `fg store gc NAME`: sweep unreferenced containers older than retention (respecting pinned runs and active leases).
   - `fg secret rm NAME`, `fg project rm P` (refused while a job of P runs).
   - On a cluster, the owner runs `fg token revoke ID` and `fg store unset ORG`.
 - A query without `ORDER BY` returns rows in any order; `ORDER BY _pos` gives table order.

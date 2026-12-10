@@ -69,7 +69,7 @@ async fn follow_turns_commits_into_void_events() {
     follow(&p, "SELECT CAST(x AS VARCHAR) AS _id, count(*) AS n FROM t GROUP BY x").await;
     let n = "SELECT concat(_id, ':', CAST(n AS VARCHAR)) FROM v ORDER BY _id";
     eventually(DEADLINE, async || texts(&p, n).await == ["1:2", "2:1"]).await;
-    let delete = Rpc::Delete { table: "t".into(), ids: vec!["a".into(), "c".into()] };
+    let delete = Rpc::Delete { source_id: "t".into(), ids: vec!["a".into(), "c".into()] };
     p.rpc(delete, vec![]).await.unwrap();
     eventually(DEADLINE, async || texts(&p, n).await == ["1:1"]).await;
 }

@@ -14,9 +14,7 @@ pub(crate) fn structural_call_id(
     owner_table: Option<&str>,
     roots: &mut BTreeMap<(String, String), usize>,
 ) -> String {
-    let mut memo = BTreeMap::new();
-    let mut visiting = BTreeSet::new();
-    let mut buf = Vec::new();
+    let (mut memo, mut visiting, mut buf) = (BTreeMap::new(), BTreeSet::new(), Vec::new());
     buf.extend(tag.as_bytes());
     buf.push(b':');
     buf.extend(op.op_key.0);
@@ -28,11 +26,8 @@ pub(crate) fn structural_call_id(
         hash_param(p, owner_table, graph, &empty_keep, &mut memo, &mut visiting, roots, &mut buf);
         buf.push(b';');
     }
-    let key = Key::derive(Domain::Edge, &[&buf]);
-    format!("_e_{}", &key.to_string()[..10])
+    format!("_e_{}", &Key::derive(Domain::Edge, &[&buf]).to_string()[..10])
 }
-
-/// Deterministic short ID for an ephemeral SQL view (zero variable names).
 pub(crate) fn structural_sql_id(
     sql: &str,
     params: &str,
@@ -113,6 +108,12 @@ pub(crate) fn populate_ve_tables(
                 if let Some(&eh) = edge_hashes.get(&format!("{table}.{column}")) {
                     e.derived_edges.insert(column.clone(), eh);
                 }
+            }
+            (Name::Rows(t), Node::Rows { .. }) | (Name::Writer { table: t, .. }, Node::Writer { .. }) => {
+                out.entry(t.clone()).or_insert_with(|| crate::plan::VeTableDef {
+                    source_id: t.clone(),
+                    ..Default::default()
+                });
             }
             (Name::View(v), Node::View { sql, .. }) => {
                 out.entry(v.clone())

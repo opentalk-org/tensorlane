@@ -36,6 +36,8 @@ from typing import TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(pathlib.Path(__file__).with_suffix(".trun"))
 
 FX = {"USD": 1.0, "EUR": 1.08, "GBP": 1.27, "CAD": 0.73, "JPY": 0.0067}
@@ -592,7 +594,7 @@ def rss_mib() -> dict:
 
 def job_summary(p: fg.Project, job_id: str) -> dict:
     row = p.sql(
-        """
+        _LANE, """
         SELECT COUNT(DISTINCT op) AS ops_ran,
                COUNT(*) AS total_calls,
                COALESCE(SUM(rows_in), 0) AS total_rows_in,
@@ -605,7 +607,7 @@ def job_summary(p: fg.Project, job_id: str) -> dict:
         [job_id],
     ).to_pylist()[0]
     slowest = p.sql(
-        """
+        _LANE, """
         SELECT op, COUNT(*) AS calls, ROUND(COALESCE(SUM(worker_s), 0.0), 3) AS worker_s
         FROM fg.calls
         WHERE job = $1
@@ -616,7 +618,7 @@ def job_summary(p: fg.Project, job_id: str) -> dict:
         [job_id],
     ).to_pylist()
     errs = p.sql(
-        "SELECT op, COUNT(*) AS n FROM fg.errors WHERE job = $1 GROUP BY op",
+        _LANE, "SELECT op, COUNT(*) AS n FROM fg.errors WHERE job = $1 GROUP BY op",
         [job_id],
     ).to_pylist()
     return {**row, "slowest_ops": slowest, "errors": errs}
@@ -628,7 +630,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p3_") as tmpdir:
         t0 = time.perf_counter()
         p = fg.project("p3_feature_dag", store=tmpdir)
-        p.replace("p3_feature_dag.p3_feature_dag_100ops.orders", make_orders(600, start=0))
+        p.replace(_LANE, "p3_feature_dag.p3_feature_dag_100ops.orders", make_orders(600, start=0))
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TRUN_PATH)
@@ -663,7 +665,7 @@ def main() -> None:
         )
 
         t0 = time.perf_counter()
-        p.append("p3_feature_dag.p3_feature_dag_100ops.orders", make_orders(20, start=600))
+        p.append(_LANE, "p3_feature_dag.p3_feature_dag_100ops.orders", make_orders(20, start=600))
         j_inc = p.run_lane(TRUN_PATH, target="cold_102ops").wait(60)
         report["phases"].append(
             {

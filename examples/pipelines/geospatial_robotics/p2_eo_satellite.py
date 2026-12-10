@@ -33,6 +33,8 @@ import numpy as np
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(Path(__file__).with_suffix(".trun"))
 
 
@@ -498,9 +500,9 @@ def main() -> None:
         scene_rows, parcel_rows, wx_rows = generate_satellite_dataset(raw_dir, n_scenes=32)
 
         p = fg.project(f"eo_satellite_{os.getpid()}", store=store_dir)
-        p.append("eo_satellite.p2_eo_satellite.scenes", scene_rows)
-        p.append("eo_satellite.p2_eo_satellite.parcels", parcel_rows)
-        p.append("eo_satellite.p2_eo_satellite.weather_stations", wx_rows)
+        p.append(TRUN_PATH, "eo_satellite.p2_eo_satellite.scenes", scene_rows)
+        p.append(TRUN_PATH, "eo_satellite.p2_eo_satellite.parcels", parcel_rows)
+        p.append(TRUN_PATH, "eo_satellite.p2_eo_satellite.weather_stations", wx_rows)
 
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk

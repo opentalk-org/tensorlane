@@ -26,6 +26,8 @@ from typing import Any, TypedDict
 
 import fieldgraph as fg
 
+_LANE = __import__("os").path.splitext(__file__)[0] + ".tlane"
+
 TRUN_PATH = str(pathlib.Path(__file__).with_suffix(".trun"))
 
 TICKERS = [
@@ -354,8 +356,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fg_p1_") as tmpdir:
         t0 = time.perf_counter()
         p = fg.project("quant_signal_research", store=tmpdir)
-        p.replace("quant_signal_research.p1_quant_signal_research.meta", make_meta_rows())
-        p.replace("quant_signal_research.p1_quant_signal_research.bars", make_bar_rows(10_000, start_idx=0))
+        p.replace(_LANE, "quant_signal_research.p1_quant_signal_research.meta", make_meta_rows())
+        p.replace(_LANE, "quant_signal_research.p1_quant_signal_research.bars", make_bar_rows(10_000, start_idx=0))
         chk = p.check_lane(TRUN_PATH)
         assert chk["ok"], chk
         pln = p.plan_lane(TRUN_PATH)
@@ -370,11 +372,11 @@ def main() -> None:
         record("3_full_10k_run", time.perf_counter() - t0, {"status": j_full.status})
 
         t0 = time.perf_counter()
-        p.append("quant_signal_research.p1_quant_signal_research.bars", make_bar_rows(500, start_idx=10_000))
+        p.append(_LANE, "quant_signal_research.p1_quant_signal_research.bars", make_bar_rows(500, start_idx=10_000))
         j_inc = p.run_lane(TRUN_PATH, target="full_10k").wait(60)
         record("4_append_500_and_rerun", time.perf_counter() - t0, {"status": j_inc.status})
 
-        jobs_tbl = p.sql("SELECT id, name, status FROM fg.jobs ORDER BY submitted").to_pylist()
+        jobs_tbl = p.sql(_LANE, "SELECT id, name, status FROM fg.jobs ORDER BY submitted").to_pylist()
         record("5_final_sql_audit", 0.0, {"jobs_count": len(jobs_tbl)})
 
 
