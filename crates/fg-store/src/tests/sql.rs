@@ -284,3 +284,55 @@ async fn sql_functions_dotted_catalogs_and_multibatch_epack_concat() {
     assert_eq!((ss.value(0), ss.value(1), ss.value(2)), (100, 200, 300));
     assert_eq!((is200.value(0), is200.value(1), is200.value(2)), (false, true, false));
 }
+
+#[tokio::test]
+async fn count_star_without_stats_and_heterogeneous_multi_group_null_padding() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
+    let s1 = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("a", DataType::Int64, true),
+    ]));
+    let s2 = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("b", DataType::Utf8, true),
+    ]));
+    let b1 = RecordBatch::try_new(
+        s1,
+        vec![Arc::new(StringArray::from(vec!["r1", "r2"])), Arc::new(Int64Array::from(vec![10, 20]))],
+    )
+    .unwrap();
+    let b2 = RecordBatch::try_new(
+        s2,
+        vec![Arc::new(StringArray::from(vec!["r3"])), Arc::new(StringArray::from(vec!["hi"]))],
+    )
+    .unwrap();
+    let (g1, _) = write_group(&store, &b1).await.unwrap();
+    let (g2, _) = write_group(&store, &b2).await.unwrap();
+    let full = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("a", DataType::Int64, true),
+        Field::new("b", DataType::Utf8, true),
+    ]));
+    let mk = |g| GroupBinding {
+        group: g,
+        del_bitmap: DelBitmap::Empty,
+        mask_bits: None,
+        stats: BTreeMap::new(),
+        edge_overrides: BTreeMap::new(),
+    };
+    let spec = TableSpec {
+        schema: full,
+        base_cols: vec!["id".into(), "a".into(), "b".into()],
+        groups: vec![mk(g1), mk(g2)],
+    };
+    let tables = BTreeMap::from([("mixed".into(), spec)]);
+    let cnt = query_ve_sql(&store, &tables, "SELECT count(*) AS n FROM mixed").await.unwrap();
+    assert_eq!(cnt[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 3);
+    let rows = query_ve_sql(&store, &tables, "SELECT id, a, b FROM mixed ORDER BY id").await.unwrap();
+    assert_eq!(rows[0].num_rows(), 3);
+    let a = rows[0].column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+    let b = rows[0].column(2).as_any().downcast_ref::<StringArray>().unwrap();
+    assert_eq!((a.value(0), a.value(1), a.is_null(2)), (10, 20, true));
+    assert_eq!((b.is_null(0), b.is_null(1), b.value(2)), (true, true, "hi"));
+}

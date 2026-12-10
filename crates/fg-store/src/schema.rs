@@ -203,35 +203,7 @@ fn fresh_ids(f: &mut lance::datatypes::Field, parent: i32, next: &mut i32) {
     f.children.iter_mut().for_each(|c| fresh_ids(c, f.id, next));
 }
 
-/// Zero-copy positional root column remap: keeps `_`-prefixed system columns by name and maps
-/// non-system columns in file order to `(logical_name, ord)` from `.tlane`.
-pub fn remap_root_cols(
-    batch: arrow_array::RecordBatch,
-    root_cols: &[(String, usize)],
-) -> Result<arrow_array::RecordBatch> {
-    if root_cols.is_empty() {
-        return Ok(batch);
-    }
-    let by_ord: std::collections::BTreeMap<usize, &str> =
-        root_cols.iter().map(|(n, o)| (*o, n.as_str())).collect();
-    let mut ord = 0usize;
-    let fields: Vec<Field> = batch
-        .schema()
-        .fields()
-        .iter()
-        .map(|f| {
-            if f.name().starts_with('_') {
-                (**f).clone()
-            } else {
-                let name = by_ord.get(&ord).copied().unwrap_or(f.name().as_str());
-                ord += 1;
-                (**f).clone().with_name(name)
-            }
-        })
-        .collect();
-    arrow_array::RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), batch.columns().to_vec())
-        .map_err(|e| Error::Invalid(format!("remap_root_cols: {e}")))
-}
+pub use crate::functions::remap_root_cols;
 
 /// Builds a pure Value-Edge `TableSpec` directly from `StoreCatalog::source_groups` + `groups/` + `edges/`
 /// without reading legacy SQLite `tables`/`files`/`recipes`.
@@ -255,9 +227,21 @@ pub async fn build_ve_table_spec(
             base_cols.push(f.name().clone());
         } else {
             let logical = by_ord.get(&ord).copied().unwrap_or(f.name().as_str());
-            fields.push((**f).clone().with_name(logical));
+            fields.push((**f).clone().with_name(logical).with_nullable(true));
             base_cols.push(if by_ord.is_empty() { f.name().clone() } else { format!("{logical}#{ord}") });
             ord += 1;
+        }
+    }
+    if by_ord.is_empty() {
+        for sg in sgs.iter().skip(1) {
+            if let Some(b) = crate::store::read_group(store, sg.group).await.ok().and_then(|mut v| v.pop()) {
+                for f in b.schema().fields() {
+                    if !fields.iter().any(|x| x.name() == f.name()) {
+                        fields.push((**f).clone().with_nullable(true));
+                        base_cols.push(f.name().clone());
+                    }
+                }
+            }
         }
     }
     let mut edge_overrides = std::collections::BTreeMap::new();
@@ -341,9 +325,9 @@ pub async fn build_ve_run_spec(
         if let Some(col) = vt.derived_edges.keys().find(|c| *c == &col_or_path)
             && eh != fg_model::ids::Key::default()
         {
-            for g in &mut spec.groups {
+            spec.groups.iter_mut().for_each(|g| {
                 g.edge_overrides.insert(col.clone(), crate::sql::EdgeSource::EdgeFile(eh));
-            }
+            });
         }
     }
     Ok(Some(spec))

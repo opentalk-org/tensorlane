@@ -11,7 +11,6 @@ use df::{
     logical_expr::{BinaryExpr, Expr, Operator as Op, TableProviderFilterPushDown as Push},
     physical_plan::streaming::{PartitionStream, StreamingTableExec},
 };
-use fg_logic::value_edge::{SqlOp, classify_sql};
 use fg_model::{
     Error, Result,
     edge::{ChildEndOffsets, DelBitmap, GroupStats},
@@ -26,7 +25,6 @@ pub type RunSnapshot = BTreeMap<String, Vec<GroupBinding>>;
 type Batches = Result<Vec<RecordBatch>>;
 type OptBatch = Result<Option<RecordBatch>>;
 type DfPlan = df::error::Result<Arc<dyn df::physical_plan::ExecutionPlan>>;
-type DenseOut = Result<Option<(Key, GroupStats)>>;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GroupBinding {
     pub group: Key,
@@ -81,10 +79,10 @@ async fn load_group(st: &Store, base: &[String], sc: &SchemaRef, g: &GroupBindin
         !d && g.mask_bits.as_ref().is_none_or(|b| b.get(i).copied().unwrap_or(false))
     };
     if sc.fields().is_empty() {
-        let mut total = g
-            .mask_bits
-            .as_ref()
-            .map_or_else(|| g.stats.values().next().map_or(0, |s| s.row_count as usize), Vec::len);
+        let mut total = match &g.mask_bits {
+            Some(m) => m.len(),
+            None => g.stats.values().next().map_or(0, |s| s.row_count as usize),
+        };
         if total == 0 && g.mask_bits.is_none() {
             total = read_group(st, g.group).await?.iter().map(RecordBatch::num_rows).sum();
         }
@@ -105,7 +103,10 @@ async fn load_group(st: &Store, base: &[String], sc: &SchemaRef, g: &GroupBindin
         .collect();
     if !need_base.is_empty() {
         let raw = if root_ords.is_empty() {
-            read_group_projected(st, g.group, &need_base).await?
+            match read_group_projected(st, g.group, &need_base).await {
+                Ok(bs) => bs,
+                Err(_) => read_group(st, g.group).await?,
+            }
         } else {
             read_group(st, g.group).await?
         };
@@ -134,8 +135,11 @@ async fn load_group(st: &Store, base: &[String], sc: &SchemaRef, g: &GroupBindin
         }
     }
     let Some(rows) = n_rows else { return Ok(None) };
-    let mut miss = |f: &Field| cols.remove(f.name()).ok_or_else(|| Error::NotFound(f.name().clone()));
-    let arrays = sc.fields().iter().map(|f| miss(f)).collect::<Result<_>>()?;
+    let arrays = sc
+        .fields()
+        .iter()
+        .map(|f| cols.remove(f.name()).unwrap_or_else(|| arrow_array::new_null_array(f.data_type(), rows)))
+        .collect();
     let mut batch = RecordBatch::try_new(sc.clone(), arrays)?;
     if g.mask_bits.is_some() || !g.del_bitmap.is_empty() {
         batch = filter_record_batch(&batch, &BooleanArray::from((0..rows).map(keep).collect::<Vec<_>>()))?;
@@ -286,32 +290,7 @@ pub fn propagate_parent_deletions(offsets: &ChildEndOffsets, deleted: &[u32]) ->
     out.dedup();
     out
 }
-#[derive(Clone, Debug, PartialEq)]
-pub struct ComposedMask {
-    pub bits: Vec<bool>,
-    pub live_count: usize,
-    pub selectivity: f64,
-    pub needs_dense_compaction: bool,
-}
-impl ComposedMask {
-    pub fn evaluate<F: FnMut(usize) -> bool>(parent: Option<&[bool]>, total: usize, mut pred: F) -> Self {
-        let ok = |i| parent.is_none_or(|p| p.get(i).copied().unwrap_or(false)) && pred(i);
-        let bits: Vec<bool> = (0..total).map(ok).collect();
-        let live_count = bits.iter().filter(|&&b| b).count();
-        let selectivity = if total == 0 { 1.0 } else { live_count as f64 / total as f64 };
-        let compact = classify_sql(SqlOp::Filter { selectivity: Some(selectivity) }).auto_compact_dense;
-        Self { bits, live_count, selectivity, needs_dense_compaction: compact && total > 0 }
-    }
-    pub fn filter_dense(&self, batch: &RecordBatch) -> Result<RecordBatch> {
-        filter_record_batch(batch, &BooleanArray::from(self.bits.clone())).map_err(Error::from)
-    }
-}
-pub async fn compact_dense_group(st: &Store, b: &RecordBatch, m: &ComposedMask) -> DenseOut {
-    if !m.needs_dense_compaction || m.live_count == 0 {
-        return Ok(None);
-    }
-    Ok(Some(write_group(st, &m.filter_dense(b)?).await?))
-}
+pub use crate::functions::{ComposedMask, compact_dense_group};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AggUpdate {
     Updated,

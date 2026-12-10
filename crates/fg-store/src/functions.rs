@@ -281,3 +281,75 @@ pub(crate) fn pred_ok(
         _ => true,
     }
 }
+
+pub fn remap_root_cols(
+    batch: arrow_array::RecordBatch,
+    root_cols: &[(String, usize)],
+) -> fg_model::Result<arrow_array::RecordBatch> {
+    if root_cols.is_empty() {
+        return Ok(batch);
+    }
+    let by_ord: std::collections::BTreeMap<_, _> = root_cols.iter().map(|(n, o)| (*o, n.as_str())).collect();
+    let mut ord = 0usize;
+    let fields: Vec<arrow_schema::Field> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| {
+            if f.name().starts_with('_') {
+                (**f).clone()
+            } else {
+                let n = by_ord.get(&ord).copied().unwrap_or(f.name().as_str());
+                ord += 1;
+                (**f).clone().with_name(n)
+            }
+        })
+        .collect();
+    arrow_array::RecordBatch::try_new(
+        std::sync::Arc::new(arrow_schema::Schema::new(fields)),
+        batch.columns().to_vec(),
+    )
+    .map_err(|e| fg_model::Error::Invalid(format!("remap_root_cols: {e}")))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComposedMask {
+    pub bits: Vec<bool>,
+    pub live_count: usize,
+    pub selectivity: f64,
+    pub needs_dense_compaction: bool,
+}
+impl ComposedMask {
+    pub fn evaluate<F: FnMut(usize) -> bool>(parent: Option<&[bool]>, total: usize, mut pred: F) -> Self {
+        let ok = |i| parent.is_none_or(|p| p.get(i).copied().unwrap_or(false)) && pred(i);
+        let bits: Vec<bool> = (0..total).map(ok).collect();
+        let live_count = bits.iter().filter(|&&b| b).count();
+        let selectivity = if total == 0 { 1.0 } else { live_count as f64 / total as f64 };
+        let compact = fg_logic::value_edge::classify_sql(fg_logic::value_edge::SqlOp::Filter {
+            selectivity: Some(selectivity),
+        })
+        .auto_compact_dense;
+        Self { bits, live_count, selectivity, needs_dense_compaction: compact && total > 0 }
+    }
+    pub fn filter_dense(
+        &self,
+        batch: &arrow_array::RecordBatch,
+    ) -> fg_model::Result<arrow_array::RecordBatch> {
+        lance::deps::datafusion::arrow::compute::filter_record_batch(
+            batch,
+            &arrow_array::BooleanArray::from(self.bits.clone()),
+        )
+        .map_err(fg_model::Error::from)
+    }
+}
+pub async fn compact_dense_group(
+    st: &crate::objstore::Store,
+    b: &arrow_array::RecordBatch,
+    m: &ComposedMask,
+) -> fg_model::Result<Option<(fg_model::ids::Key, fg_model::edge::GroupStats)>> {
+    if !m.needs_dense_compaction || m.live_count == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(crate::store::write_group(st, &m.filter_dense(b)?).await?))
+    }
+}
