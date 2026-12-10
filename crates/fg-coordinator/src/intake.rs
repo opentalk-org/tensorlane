@@ -343,6 +343,39 @@ pub(crate) fn part_bytes(p: &Part) -> u64 {
     p.cells.iter().map(|c| c.size).chain(p.files.iter().map(|f| f.size)).sum()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Trigger {
+    Interval,
+    JobEnd,
+    Now,
+    OutboxFull,
+}
+
+pub fn trigger(part: &Part, pending: u64, window: u64) -> Option<Trigger> {
+    match part.round {
+        fg_model::wire::Round::Now => Some(Trigger::Now),
+        fg_model::wire::Round::Interval if pending >= window => Some(Trigger::OutboxFull),
+        fg_model::wire::Round::Interval => None,
+    }
+}
+
+pub fn due(
+    asked: Option<Trigger>,
+    since_last: std::time::Duration,
+    interval: std::time::Duration,
+) -> Option<Trigger> {
+    asked.or((since_last >= interval).then_some(Trigger::Interval))
+}
+
+pub(crate) fn kept(s: &crate::Shared, taken: &Taken) -> Vec<Vec<fg_model::formats::Loc>> {
+    let fleet = s.fleet.lock().unwrap();
+    let kept = |c: &fg_model::lease::ChainStart| {
+        c.links.iter().take(c.from as usize).flat_map(|l| l.rows.clone()).collect::<Vec<_>>()
+    };
+    let lease = |g| fleet.leases.get(g).map(|h| h.lease.state.chains.iter().flat_map(kept).collect());
+    taken.iter().map(|(id, _)| lease(&id.0).unwrap_or_default()).collect()
+}
+
 #[cfg(test)]
 #[path = "tests/intake.rs"]
 pub(crate) mod tests;

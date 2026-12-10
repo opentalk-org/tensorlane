@@ -56,14 +56,13 @@ async fn open(test: &str) -> Env {
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
     let path = s.dir.path().join("catalog.sqlite");
     let cat = Catalog::open(path.to_str().unwrap()).await.unwrap();
-    let mut config = Config::new(store, cat);
+    let mut config = Config::new(store, cat.clone());
     let (exe, gate) = (std::env::current_exe().unwrap().display().to_string(), s.dir.path().join("gate"));
     let argv =
         vec![exe, "--exact".into(), test.into(), "--nocapture".into(), format!("gate={}", gate.display())];
     config.launchers = vec![Launcher { lang: "rust-test".into(), argv }];
     config.commit_interval = Duration::from_millis(50);
     let p = Embed::open(config).await.unwrap();
-    let cat = Catalog::open(path.to_str().unwrap()).await.unwrap();
     Env { s, p, cat, gate }
 }
 
@@ -205,18 +204,17 @@ async fn system_ops_do_not_delay_user_leases() {
     table(&e, "t", 0, AT - 1).await;
     // The append brings t a system op (its fragment lacks index runs), and reads t to do so (an
     // append upserts); then t's writes stall, so that op, or one ahead of it, stays in flight.
-    let _t = e.cat.table_id("t").await.unwrap().unwrap();
-    let data = "_commits/".to_owned();
+    let t_grp = fg_model::edge::group_path(e.cat.ve().source_groups("t").await.unwrap()[0].group);
     let append = e.p.rpc(Rpc::Append { table: "t".into() }, vec![rows(4 * AT, 4)]);
     tokio::time::timeout(DEADLINE, append).await.expect("an append never waits on a system op").unwrap();
-    e.s.faults.inject(Op::Put, &data, Action::Block);
+    e.s.faults.inject(Op::Get, &t_grp, Action::Block);
     eventually(DEADLINE, async || e.s.faults.blocked() > 0).await;
     // A user job on `u` runs to the end meanwhile: the system lease holds no user slot.
     let job = e.p.run(&double("u")).await.unwrap();
     let done = tokio::time::timeout(DEADLINE, e.p.wait(&job)).await;
     assert_eq!(done.expect("a stalled system op delays no user lease").unwrap(), JobState::Succeeded);
     assert!(e.s.faults.blocked() > 0, "t's system op was stalled the whole time");
-    e.s.faults.clear(&data);
+    e.s.faults.clear(&t_grp);
     let running = "fg.jobs WHERE name = 'compact t' AND status = 'running'";
     eventually(DEADLINE, async || count(&e.p, running).await == 0).await; // the stalled op lands
 }

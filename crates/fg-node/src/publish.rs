@@ -1,18 +1,22 @@
 //! Publisher (core-model §3): writes fragments/cell runs to object store and publishes parts on `(generation, table)`.
-use crate::storage::{self, FileKind, FileRef, Ref};
-use crate::upload::{Held, Outbox};
+use crate::{
+    storage::{self, FileKind, FileRef, Ref},
+    upload::{Held, Outbox},
+};
 use arrow_array::RecordBatch;
 use fg_link::Stream;
-use fg_model::Result;
-use fg_model::formats::CellRun;
-use fg_model::ids::{FileId, GenId, JobId, Key, Pos, TableId};
-use fg_model::wire::{
-    CellFile, ChainRecord, Ids, LinkRecord, Msg, ParentRecord, Part, Refused, Round, ValueRecord,
+use fg_model::{
+    Result,
+    formats::CellRun,
+    ids::{FileId, GenId, JobId, Key, Pos, TableId},
+    wire::{CellFile, ChainRecord, Ids, LinkRecord, ParentRecord, Part, Refused, Round, ValueRecord},
 };
 use fg_store::objstore::Store;
 use lance::deps::datafusion::arrow::compute::concat_batches;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tokio::sync::mpsc;
 pub(crate) enum Entry {
     File(fg_model::wire::DataFile),
@@ -51,33 +55,19 @@ pub struct Publisher {
     pub index: Vec<String>,
     pub(crate) types: BTreeMap<String, arrow_schema::DataType>,
     pub(crate) siblings: Vec<Publisher>,
+    pub(crate) ve: (BTreeMap<FileId, (Key, u64)>, BTreeMap<String, Key>),
 }
 
 impl Publisher {
     pub fn new(generation: GenId, table: TableId, stream: Stream, outbox: Arc<Outbox>) -> Publisher {
         let stream = Arc::new(stream);
         outbox.join(table);
-        let (acks, ackd, (refusals, refused)) = (stream.clone(), outbox.clone(), mpsc::channel(64));
-        tokio::spawn(async move {
-            while let Ok(Some(msg)) = acks.recv().await {
-                match msg {
-                    Msg::Ack { seq, ids, siblings, .. } => {
-                        ackd.ack(seq, ids);
-                        ackd.siblings_acked(&siblings);
-                    }
-                    Msg::Refused(r) => {
-                        if refusals.send(r).await.is_err() {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
-            }
-        });
+        let refused = crate::upload::spawn_acks(stream.clone(), outbox.clone());
         let (ids, held, errors, read, committed, unacked, landing, writing, open) = Default::default();
         let (sends, rx) = mpsc::channel(packs::IN_FLIGHT);
         let sender = Some(tokio::spawn(packs::sender(rx, stream, outbox.clone(), Arc::clone(&unacked))));
         let (packed, store, stale, bundle, seq, probed, next, schema) = Default::default();
+        let (probe, errors_to, open_pack, index, types, siblings, ve) = Default::default();
         Publisher {
             generation,
             table,
@@ -86,7 +76,7 @@ impl Publisher {
             outbox,
             seq,
             probed,
-            probe: None,
+            probe,
             next,
             writing,
             open,
@@ -94,20 +84,21 @@ impl Publisher {
             schema,
             held,
             errors,
-            errors_to: None,
+            errors_to,
             read,
             committed,
             unacked,
             landing,
-            open_pack: None,
+            open_pack,
             packed,
             store,
             bundle,
             refused,
             stale,
-            index: vec![],
-            types: BTreeMap::new(),
-            siblings: vec![],
+            index,
+            types,
+            siblings,
+            ve,
         }
     }
 
@@ -242,8 +233,15 @@ impl Publisher {
     ) -> Result<()> {
         let bytes = run.values.get_array_memory_size() as u64 + 21 * run.keys.len() as u64;
         let (id, store, t, refs) = (self.room(bytes).await?, store.clone(), self.table, refs.to_vec());
+        let ek = self.ve.1.get(&run.column).copied().unwrap_or(run.op_key);
+        let gk = self
+            .ve
+            .0
+            .get(&run.fragment)
+            .filter(|(_, n)| whole && run.values.len() as u64 == *n)
+            .map(|(g, _)| *g);
         let write = async move {
-            let file = storage::write_cell_run(&store, t, id, &run, &refs).await?;
+            let file = storage::write_cell_run_at(&store, t, id, &run, &refs, Some((ek, gk))).await?;
             let mut cell = crate::sink::cell_file(&file)?;
             (cell.refs, cell.recipe, cell.reads, cell.whole) =
                 (refs.len() as u64, recipe, vec![run.fragment], whole);
@@ -376,7 +374,6 @@ impl Publisher {
         }
         Ok(None)
     }
-
     pub async fn settled(&mut self) -> Result<()> {
         self.flush().await?;
         self.land(true).await?;
@@ -384,7 +381,6 @@ impl Publisher {
         self.awaiting(async move { outbox.settled(seq).await }).await
     }
 }
-
 #[path = "blobs.rs"]
 pub(crate) mod blobs;
 #[path = "packs.rs"]
@@ -393,7 +389,6 @@ pub(crate) use crate::reuse::{Flushed, Writer};
 pub(crate) use blobs::Packed;
 use blobs::Put;
 use packs::{data_file, pos_at, pos_at_row};
-
 #[cfg(test)]
 #[path = "tests/publish.rs"]
 mod tests;

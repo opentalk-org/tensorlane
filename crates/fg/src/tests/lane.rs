@@ -465,12 +465,13 @@ async fn live_scoped_sql_uses_unified_runtime() {
 
     let (_, low) = lane::lower_file_with_vars(&trun, false, &[]).unwrap();
     let qual = low.table_names["clips"].clone();
+    let src_id = low.ve_tables[&qual].source_id.clone();
     let batch = lane::json_to_batch(
         r#"[{"_id":"r1","text":"hi","score":2.0},{"_id":"r2","text":"great","score":4.8}]"#,
     )
     .unwrap();
     let p = Embed::open(Config::at(store_dir.to_str().unwrap()).await.unwrap()).await.unwrap();
-    p.rpc(fg_model::rpc::Rpc::Define { table: qual, options: Default::default() }, vec![batch])
+    p.rpc(fg_model::rpc::Rpc::Define { table: src_id, options: Default::default() }, vec![batch])
         .await
         .unwrap();
     drop(p);

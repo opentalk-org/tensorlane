@@ -116,7 +116,8 @@ async fn live_requests_match_requests_md() {
         let s = TempStore::default();
         let db = s.dir.path().join("catalog.sqlite");
         let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
-        let mut config = Config::new(store, Catalog::open(db.to_str().unwrap()).await.unwrap());
+        let cat = Catalog::open(db.to_str().unwrap()).await.unwrap();
+        let mut config = Config::new(store, cat.clone());
         let argv = vec!["/bin/sh".into(), "-c".into(), quiet.clone()];
         config.launchers = vec![fg_node::Launcher { lang: "rust-test".into(), argv }];
         let live = row.starts_with("follow");
@@ -145,8 +146,7 @@ async fn live_requests_match_requests_md() {
             wait_n(99).await;
             rpc(Rpc::Append { table: "t".into() }, rows(99..100)).await;
             wait_n(100).await;
-            // The views' heads, read from the catalog: no store request and no write.
-            let cat = Catalog::open(db.to_str().unwrap()).await.unwrap();
+            // The views' heads, read from the shared catalog: no store request and no write.
             let heads = async || {
                 let mut heads = vec![];
                 for i in 0..views {

@@ -12,13 +12,13 @@ use std::{sync::Arc, time::Duration};
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
-async fn open() -> (TempStore, Embed) {
+async fn open() -> (TempStore, Embed, Catalog) {
     let s = TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
     let cat = Catalog::open(s.dir.path().join("catalog.sqlite").to_str().unwrap()).await.unwrap();
-    let mut config = Config::new(store, cat);
+    let mut config = Config::new(store, cat.clone());
     config.commit_interval = Duration::from_millis(50);
-    (s, Embed::open(config).await.unwrap())
+    (s, Embed::open(config).await.unwrap(), cat)
 }
 
 fn rows(ids: impl Iterator<Item = String>, xs: impl Iterator<Item = i64>) -> RecordBatch {
@@ -55,7 +55,7 @@ async fn fixed_side_join_spills_to_a_node_run() {
     if !fg_testkit::mvp(3) {
         return;
     }
-    let (_s, p) = open().await;
+    let (_s, p, _cat) = open().await;
     // 200k fixed rows: more than a view's in-memory build side, so the node spills them.
     let n = 200_000;
     p.define("names", rows((0..n).map(|i| format!("k{i}")), 0..n)).await.unwrap();
@@ -80,7 +80,7 @@ async fn live_join_waits_for_both_sides() {
     if !fg_testkit::mvp(3) {
         return;
     }
-    let (s, p) = open().await;
+    let (_s, p, cat) = open().await;
     p.define("a", rows(["1", "2", "3", "4"].map(String::from).into_iter(), 1..5)).await.unwrap();
     p.define("b", rows(["4", "2", "9"].map(String::from).into_iter(), 10..13)).await.unwrap();
     let mut g = GraphSpec::default();
@@ -91,7 +91,6 @@ async fn live_join_waits_for_both_sides() {
     g.view("j", &format!("SELECT l._id, l.x + r.x AS s FROM l JOIN r ON {on}"));
     // While r's rows cannot commit, no row of j can either: an l row alone is never emitted. Parts
     // go out on `publish/<gen>/<table id>`: hold them all, then only r's.
-    let cat = Catalog::open(s.dir.path().join("catalog.sqlite").to_str().unwrap()).await.unwrap();
     let r = cat.table_id("r").await.unwrap().unwrap().0; // fg.tables names no table id
     let links = p.links();
     links.inject("publish/", Fault::Hold);

@@ -1,13 +1,85 @@
 //! Generic SQLite upsert/bind helpers and `CatalogEdit` for `catalog::Catalog`.
 
 use fg_model::fleet::{
-    Chain, Edge, Keep, LinkRow, Node, Op, Pack, Project, Run, Secret, StoreRow, Token, ValueRow, Worker,
-    Writer,
+    Chain, Edge, LinkRow, Node, Op, Pack, Project, Run, Secret, StoreRow, Token, ValueRow, Worker,
 };
 use fg_model::ids::{FileId, TableId};
-use fg_model::record::{Coverage, File, Head, Job, Recipe, Record, Table, Time, Version};
+use fg_model::record::{Coverage, File, Head, Job, Recipe, Table, Time, Version};
 use fg_model::{Error, Result};
 use sqlx::{Sqlite, SqliteConnection, query};
+use std::collections::BTreeMap;
+
+/// Transient in-memory wire-DTO cache for `fg-node` leases during an active coordinator session.
+/// Never persisted to SQLite; durable ground truth lives strictly in pure VE tables (`sources`,
+/// `supergroup_done`, `runs`, `group_stats`, `fn_keep`, `_commits/`).
+#[derive(Clone, Default)]
+pub struct SessionMem {
+    pub(crate) tables: BTreeMap<TableId, Table>,
+    pub(crate) source_names: BTreeMap<TableId, String>,
+    pub(crate) heads: BTreeMap<TableId, Head>,
+    pub(crate) versions: BTreeMap<TableId, Vec<Version>>,
+    pub(crate) files: BTreeMap<FileId, File>,
+    pub(crate) recipes: Vec<Recipe>,
+    pub(crate) coverage: Vec<Coverage>,
+}
+
+impl SessionMem {
+    pub(crate) fn source_id(&self, t: TableId) -> String {
+        self.tables
+            .get(&t)
+            .map(|r| r.name.clone())
+            .or_else(|| self.source_names.get(&t).cloned())
+            .unwrap_or_default()
+    }
+    pub(crate) fn put_table(&mut self, r: Table) {
+        self.source_names.insert(r.id, r.name.clone());
+        self.tables.insert(r.id, r);
+    }
+    pub(crate) fn put_head(&mut self, r: Head) {
+        self.heads.insert(r.table_id, r);
+    }
+    pub(crate) fn put_version(&mut self, r: Version) {
+        let vs = self.versions.entry(r.table_id).or_default();
+        if let Some(slot) = vs.iter_mut().find(|v| v.version == r.version) {
+            *slot = r;
+        } else {
+            vs.push(r);
+            vs.sort_by_key(|v| v.version);
+        }
+    }
+    pub(crate) fn put_file(&mut self, r: File) {
+        self.files.insert(r.id, r);
+    }
+    pub(crate) fn put_recipe(&mut self, r: Recipe) {
+        if let Some(slot) = self
+            .recipes
+            .iter_mut()
+            .find(|x| x.table_id == r.table_id && x.column_name == r.column_name && x.op_key == r.op_key)
+        {
+            *slot = r;
+        } else {
+            self.recipes.push(r);
+        }
+    }
+    pub(crate) fn put_coverage(&mut self, r: Coverage) {
+        if let Some(slot) = self
+            .coverage
+            .iter_mut()
+            .find(|x| x.table_id == r.table_id && x.fragment == r.fragment && x.column_name == r.column_name)
+        {
+            *slot = r;
+        } else {
+            self.coverage.push(r);
+        }
+    }
+    pub(crate) fn retire_file(&mut self, id: FileId, ver: u64) {
+        if let Some(f) = self.files.get_mut(&id)
+            && f.retired.is_none()
+        {
+            f.retired = Some(ver as i64);
+        }
+    }
+}
 
 pub(crate) const PROJECT: TableId = TableId(0);
 
@@ -63,8 +135,8 @@ pub(crate) fn bind_json_as<'q, T>(
 }
 
 #[async_trait::async_trait]
-pub trait PutRow: Record + Sync {
-    async fn put_tx(&self, tx: &mut SqliteConnection) -> Result<()>;
+pub trait PutRow: Sync {
+    async fn put_tx(&self, tx: &mut SqliteConnection, mem: &mut SessionMem) -> Result<()>;
 }
 
 macro_rules! ex {
@@ -79,7 +151,7 @@ macro_rules! put_row {
     ($t:ty, $sql:literal, |$s:ident| [$($e:expr),+ $(,)?]) => {
         #[async_trait::async_trait]
         impl PutRow for $t {
-            async fn put_tx(&self, tx: &mut SqliteConnection) -> Result<()> {
+            async fn put_tx(&self, tx: &mut SqliteConnection, _mem: &mut SessionMem) -> Result<()> {
                 let $s = self;
                 ex!(tx, $sql $(, $e)+)
             }
@@ -87,46 +159,24 @@ macro_rules! put_row {
     };
 }
 
-put_row!(Table, "INSERT OR REPLACE INTO tables VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)", |s| [
-    s.id,
-    &s.name,
-    s.kind,
-    s.defined,
-    s.project_id,
-    &s.store,
-    &s.doc,
-    &s.index_cols,
-    s.disk_cache,
-    &s.owner,
-    &s.definition,
-    s.dropped,
-    s.literal
-]);
-put_row!(Head, "INSERT OR REPLACE INTO heads VALUES (?1,?2,?3)", |s| [
-    s.table_id,
-    s.version as i64,
-    s.lance as i64
-]);
-put_row!(Version, "INSERT OR REPLACE INTO versions VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", |s| [
-    s.table_id,
-    s.version as i64,
-    s.job,
-    s.committed,
-    s.rows as i64,
-    s.lance as i64,
-    s.kind,
-    s.round
-]);
-put_row!(Recipe, "INSERT OR REPLACE INTO recipes VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", |s| [
-    s.table_id,
-    &s.column_name,
-    s.op_key,
-    s.job,
-    s.defined,
-    &s.args,
-    &s.recipe,
-    s.removed
-]);
+macro_rules! put_mem {
+    ($t:ty, $m:ident) => {
+        #[async_trait::async_trait]
+        impl PutRow for $t {
+            async fn put_tx(&self, _tx: &mut SqliteConnection, mem: &mut SessionMem) -> Result<()> {
+                mem.$m(self.clone());
+                Ok(())
+            }
+        }
+    };
+}
+
+put_mem!(Table, put_table);
+put_mem!(Head, put_head);
+put_mem!(Version, put_version);
+put_mem!(Recipe, put_recipe);
+put_mem!(File, put_file);
+put_mem!(Coverage, put_coverage);
 put_row!(
     Job,
     "INSERT OR REPLACE INTO jobs VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
@@ -152,31 +202,6 @@ put_row!(
         &s.progress
     ]
 );
-put_row!(File, "INSERT OR REPLACE INTO files VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)", |s| [
-    s.table_id,
-    s.id,
-    s.fragment,
-    &s.column_name,
-    s.op_key,
-    &s.value_type,
-    s.version as i64,
-    s.rows as i64,
-    s.tail_start as i64,
-    s.tail_end as i64,
-    s.size as i64,
-    s.retired,
-    &s.extra,
-    &s.span
-]);
-put_row!(Coverage, "INSERT OR REPLACE INTO coverage VALUES (?1,?2,?3,?4,?5,?6,?7)", |s| [
-    s.table_id,
-    s.fragment,
-    &s.column_name,
-    s.op_key,
-    &s.files_read,
-    &s.sample,
-    &s.recipe
-]);
 put_row!(Project, "INSERT OR REPLACE INTO projects VALUES (?1,?2,?3,?4,?5,?6)", |s| [
     s.id, &s.org, &s.name, &s.store, s.created, s.opened
 ]);
@@ -193,21 +218,9 @@ put_row!(Op, "INSERT OR REPLACE INTO ops VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,
     &s.returns,
     s.defined
 ]);
-put_row!(Keep, "INSERT OR REPLACE INTO keeps VALUES (?1,?2,?3)", |s| [s.op_key, s.kept_key, s.defined]);
-put_row!(Writer, "INSERT OR REPLACE INTO writers VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", |s| [
-    s.table_id,
-    &s.name,
-    s.rank,
-    &s.source,
-    &s.column_name,
-    s.defined,
-    s.dropped,
-    &s.ir,
-    &s.bundle
-]);
 put_row!(Chain, "INSERT OR REPLACE INTO chains VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", |s| [
     s.call_key,
-    s.table_id,
+    &s.owner_edge,
     s.op_key,
     s.block,
     s.kind,
@@ -231,9 +244,8 @@ put_row!(LinkRow, "INSERT OR REPLACE INTO links VALUES (?1,?2,?3,?4,?5,?6,?7,?8,
     s.job,
     s.committed
 ]);
-put_row!(ValueRow, r#"INSERT OR REPLACE INTO "values" VALUES (?1,?2,?3,?4,?5,?6,?7,?8)"#, |s| [
-    s.project_id,
-    &s.name,
+put_row!(ValueRow, r#"INSERT OR REPLACE INTO "values" VALUES (?1,?2,?3,?4,?5,?6,?7)"#, |s| [
+    &s.edge_hash,
     s.op_key,
     s.call_key,
     &s.blob,
@@ -243,7 +255,7 @@ put_row!(ValueRow, r#"INSERT OR REPLACE INTO "values" VALUES (?1,?2,?3,?4,?5,?6,
 ]);
 put_row!(Pack, "INSERT OR REPLACE INTO packs VALUES (?1,?2,?3,?4,?5,?6)", |s| [
     s.id,
-    s.table_id,
+    &s.owner_ref,
     s.size as i64,
     s.tail_start as i64,
     s.tail_end as i64,
@@ -314,59 +326,65 @@ put_row!(Edge, "INSERT OR REPLACE INTO edges VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,
     s.blocked_s
 ]);
 
-pub(crate) async fn apply_edit(tx: &mut SqliteConnection, table: TableId, edit: &CatalogEdit) -> Result<()> {
+pub(crate) async fn apply_edit(
+    tx: &mut SqliteConnection,
+    mem: &mut SessionMem,
+    table: TableId,
+    edit: &CatalogEdit,
+) -> Result<()> {
     match edit {
         CatalogEdit::Table(r) => {
             if r.dropped.is_some() {
-                ex!(tx, "DELETE FROM sources WHERE source_id=?1", format!("t{}", r.id.0))?;
+                ex!(tx, "DELETE FROM sources WHERE source_id=?1", &r.name)?;
             }
-            r.put_tx(tx).await
+            mem.put_table(r.clone());
+            Ok(())
         }
-        CatalogEdit::Job(r) => r.put_tx(tx).await,
-        CatalogEdit::Op(r) => r.put_tx(tx).await,
+        CatalogEdit::Job(r) => r.put_tx(tx, mem).await,
+        CatalogEdit::Op(r) => r.put_tx(tx, mem).await,
         CatalogEdit::Recipe(r) => {
-            ex!(
-                tx,
-                "UPDATE recipes SET removed=?1 WHERE table_id=?2 AND column_name=?3 AND op_key!=?4 AND removed IS NULL",
-                r.defined,
-                r.table_id,
-                &r.column_name,
-                r.op_key
-            )?;
-            r.put_tx(tx).await
+            for x in &mut mem.recipes {
+                if x.table_id == r.table_id
+                    && x.column_name == r.column_name
+                    && x.op_key != r.op_key
+                    && x.removed.is_none()
+                {
+                    x.removed = Some(r.defined);
+                }
+            }
+            mem.put_recipe(r.clone());
+            Ok(())
         }
-        CatalogEdit::Pack(r) => r.put_tx(tx).await,
-        CatalogEdit::Token(r) => r.put_tx(tx).await,
-        CatalogEdit::Secret(r) => r.put_tx(tx).await,
-        CatalogEdit::Store(r) => r.put_tx(tx).await,
-        CatalogEdit::Edge(r) => r.put_tx(tx).await,
-        CatalogEdit::RemoveRecipe { column, at } => ex!(
-            tx,
-            "UPDATE recipes SET removed=?1 WHERE table_id=?2 AND column_name=?3 AND removed IS NULL",
-            *at,
-            table,
-            column
-        ),
+        CatalogEdit::Pack(r) => r.put_tx(tx, mem).await,
+        CatalogEdit::Token(r) => r.put_tx(tx, mem).await,
+        CatalogEdit::Secret(r) => r.put_tx(tx, mem).await,
+        CatalogEdit::Store(r) => r.put_tx(tx, mem).await,
+        CatalogEdit::Edge(r) => r.put_tx(tx, mem).await,
+        CatalogEdit::RemoveRecipe { column, at } => {
+            for x in &mut mem.recipes {
+                if x.table_id == table && x.column_name == *column && x.removed.is_none() {
+                    x.removed = Some(*at);
+                }
+            }
+            Ok(())
+        }
         CatalogEdit::RenameColumn { old, new } => {
-            ex!(
-                tx,
-                "UPDATE recipes SET column_name=?1 WHERE table_id=?2 AND column_name=?3",
-                new,
-                table,
-                old
-            )?;
-            ex!(tx, "UPDATE files SET column_name=?1 WHERE table_id=?2 AND column_name=?3", new, table, old)?;
-            ex!(
-                tx,
-                "UPDATE coverage SET column_name=?1 WHERE table_id=?2 AND column_name=?3",
-                new,
-                table,
-                old
-            )
+            for x in &mut mem.recipes {
+                if x.table_id == table && x.column_name == *old {
+                    x.column_name = new.clone();
+                }
+            }
+            for f in mem.files.values_mut() {
+                if f.table_id == table && f.column_name.as_deref() == Some(old.as_str()) {
+                    f.column_name = Some(new.clone());
+                }
+            }
+            for c in &mut mem.coverage {
+                if c.table_id == table && c.column_name == *old {
+                    c.column_name = new.clone();
+                }
+            }
+            Ok(())
         }
     }
-}
-
-pub(crate) async fn retire_file(tx: &mut SqliteConnection, id: FileId, ver: u64) -> Result<()> {
-    ex!(tx, "UPDATE files SET retired=?1 WHERE id=?2 AND retired IS NULL", ver as i64, id)
 }

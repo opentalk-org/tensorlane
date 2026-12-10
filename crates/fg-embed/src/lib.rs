@@ -234,6 +234,7 @@ impl Opener {
     async fn host(&self, lock: Option<std::fs::File>) -> Result<Link> {
         let Config { store, catalog, launchers, commit_interval, nodes, hosting, lease_ttl } =
             self.config.clone();
+        catalog.refresh_sources().await?;
         let beat = Duration::from_millis(200);
         let c = Coordinator::open(
             store.clone(),

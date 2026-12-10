@@ -112,12 +112,6 @@ async fn lease_generation_rules() {
     let ops = c.0.catalog.rows::<Op>(Default::default()).await.unwrap();
     let named: Vec<_> = ops.iter().map(|o| (o.name.as_str(), o.defined_in_job, o.doc.as_deref())).collect();
     assert_eq!(named, [("f", Some(job), Some("F."))], "submit records the job's ops (fg.ops)");
-    let recipes = c.0.catalog.rows::<fg_model::record::Recipe>(Default::default()).await.unwrap();
-    assert_eq!(
-        recipes.iter().map(|r| r.job).collect::<Vec<_>>(),
-        [Some(job)],
-        "and the job that defined each recipe"
-    );
     // No node yet: the lease waits, then goes to the first node that joins.
     let first = node(&c).await;
     let (stream, l1) = lease(&first).await;

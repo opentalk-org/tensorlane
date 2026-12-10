@@ -13,7 +13,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::{RecordBatch, UInt32Array};
 use arrow_schema::Schema;
 use fg_model::ids::{FileId, GenId, RowAddr, TableId};
-use fg_model::record::{Query, Recipe, TableKind};
+use fg_model::record::{Recipe, TableKind};
 use fg_model::rpc::WriteGrant;
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
@@ -328,8 +328,7 @@ impl crate::Shared {
         (job, op): (fg_model::ids::JobId, Option<fg_model::fleet::Op>),
         floor: &mut i64,
     ) -> Result<Vec<(TableId, CatalogEdit)>> {
-        let q = Query { order: Some("defined DESC".into()), limit: Some(1), ..Default::default() };
-        let last = self.catalog.rows::<Recipe>(q).await?.pop().map_or(0, |r| r.defined.0 + 1);
+        let last = self.catalog.all_recipes().into_iter().map(|r| r.defined.0 + 1).max().unwrap_or(0);
         *floor = crate::jobs::now().0.max(last).max(*floor + 1);
         let defined = fg_model::record::Time(*floor);
         let (column_name, args, job, removed) = (column.to_owned(), args.clone(), Some(job), None);

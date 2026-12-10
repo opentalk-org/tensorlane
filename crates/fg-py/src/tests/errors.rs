@@ -4,7 +4,7 @@ use super::*;
 fn native_errors_map_to_python_exceptions() {
     let s = String::from;
     let cases = [
-        (Error::Conflict(s("c")), Class::Project("RecipeConflict")),
+        (Error::Conflict(s("c")), Class::Fieldgraph),
         (Error::Gone(s("v")), Class::Project("VersionGone")),
         (Error::Denied(s("d")), Class::Project("PermissionDenied")),
         (Error::Plan(s("p")), Class::Planning),

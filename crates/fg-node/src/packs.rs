@@ -1,16 +1,24 @@
 //! Publisher part sender, checkpoint packs (O-R9), and transient-refusal repack/resend.
 
 use super::{Entry, Publisher, Put};
-use crate::storage::{self, FileRef, PackWriter};
-use crate::upload::Outbox;
+use crate::{
+    storage::{self, FileRef, PackWriter},
+    upload::Outbox,
+};
 use fg_link::Stream;
-use fg_model::wire::{DataFile, ErrorKind, Ids, Landed, Msg, Part, Refused};
-use fg_model::{Error, Result, formats, formats::Span, ids::FileId};
+use fg_model::{
+    Error, Result,
+    formats::{self, Span},
+    ids::FileId,
+    wire::{DataFile, ErrorKind, Ids, Landed, Msg, Part, Refused},
+};
 use fg_store::objstore::Store;
 use futures::FutureExt;
 use lance::deps::datafusion::arrow::compute::concat_batches;
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::mpsc;
 
 pub(crate) const IN_FLIGHT: usize = 8;

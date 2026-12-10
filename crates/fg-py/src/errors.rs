@@ -1,7 +1,7 @@
 //! Native errors as Python exceptions (docs/contract/errors.md): `Plan` → `PlanningError` (a
-//! `ValueError`), `Invalid` → `ValueError`, `NotFound` → `KeyError`, `Conflict`, `Gone` and
-//! `Denied` → `fieldgraph.project.RecipeConflict`, `VersionGone`, `PermissionDenied`; the rest →
-//! `FieldgraphError`. Also the Python arguments of `Runtime` (dicts, job ids, JSON) as Rust types.
+//! `ValueError`), `Invalid` → `ValueError`, `NotFound` → `KeyError`, `Gone` and `Denied` →
+//! `fieldgraph.project.VersionGone`, `PermissionDenied`; the rest → `FieldgraphError`. Also the
+//! Python arguments of `Runtime` (dicts, job ids, JSON) as Rust types.
 
 use fg_model::Error;
 use fg_model::ids::JobId;
@@ -28,12 +28,14 @@ pub(crate) fn class(e: &Error) -> Class {
         Error::Plan(_) => Class::Planning,
         Error::Invalid(_) => Class::Value,
         Error::NotFound(_) => Class::Key,
-        Error::Conflict(_) => Class::Project("RecipeConflict"),
         Error::Gone(_) => Class::Project("VersionGone"),
         Error::Denied(_) => Class::Project("PermissionDenied"),
-        Error::Oom(_) | Error::Transient(_) | Error::Failed(_) | Error::Corrupt(_) | Error::Arrow(_) => {
-            Class::Fieldgraph
-        }
+        Error::Conflict(_)
+        | Error::Oom(_)
+        | Error::Transient(_)
+        | Error::Failed(_)
+        | Error::Corrupt(_)
+        | Error::Arrow(_) => Class::Fieldgraph,
     }
 }
 

@@ -2,7 +2,7 @@
 //! SQLite metadata index (`fg_model::record::SQLITE_SCHEMA`) that snapshots atomically via
 //! `StoreCatalog::snapshot_sqlite` / `restore_sqlite`.
 
-use crate::catalog_put::{CatalogEdit, PutRow, apply_edit, bind_json, bind_json_as, failed, retire_file};
+use crate::catalog_put::{CatalogEdit, PutRow, SessionMem, apply_edit, bind_json, bind_json_as, failed};
 use fg_model::fleet::{Chain, LinkRow, Pack, ValueRow, Worker};
 use fg_model::ids::{FileId, JobId, TableId};
 use fg_model::record::{
@@ -48,24 +48,23 @@ pub(crate) struct RoundRecord {
 pub struct Catalog {
     ve: StoreCatalog,
     pub(crate) pool: SqlitePool,
+    pub(crate) mem: std::sync::Arc<std::sync::RwLock<SessionMem>>,
 }
 
 impl Catalog {
     async fn init(ve: StoreCatalog, pool: SqlitePool) -> Result<Self> {
         raw_sql(SQLITE_SCHEMA).execute(&pool).await.map_err(failed("init schema"))?;
         let _ = raw_sql("PRAGMA wal_checkpoint(TRUNCATE)").execute(&pool).await;
-        Ok(Self { ve, pool })
+        let mem = crate::frag_cache::hydrate_from_sources(&pool).await?;
+        Ok(Self { ve, pool, mem: std::sync::Arc::new(std::sync::RwLock::new(mem)) })
     }
 
     pub async fn has_external_files(&self, t: TableId) -> Result<bool> {
-        let row = sqlx::query(
-            "SELECT 1 FROM files INDEXED BY files_ext WHERE table_id = ?1 AND retired IS NULL AND instr(extra, 'ext_parquet') > 0 LIMIT 1",
-        )
-                .bind(t.0 as i64)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(failed("ext"))?;
-        Ok(row.is_some())
+        let mem = self.mem.read().unwrap();
+        Ok(mem
+            .files
+            .values()
+            .any(|f| f.table_id == t && f.retired.is_none() && f.extra.contains("ext_parquet")))
     }
 
     pub async fn has_source_seq(&self, src: &str, seq: u64) -> bool {
@@ -142,10 +141,12 @@ impl Catalog {
             return Ok(());
         }
         let mut tx = self.pool.begin().await.map_err(failed("put tx"))?;
+        let mut mem = self.mem.read().unwrap().clone();
         for r in rows {
-            r.put_tx(&mut tx).await?;
+            r.put_tx(&mut tx, &mut mem).await?;
         }
         tx.commit().await.map_err(failed("put commit"))?;
+        *self.mem.write().unwrap() = mem;
         self.ve.mark_dirty();
         Ok(())
     }
@@ -181,26 +182,26 @@ impl Catalog {
         Ok(n)
     }
 
+    pub(crate) fn source_id(&self, t: TableId) -> String {
+        self.mem.read().unwrap().source_id(t)
+    }
+
+    pub async fn refresh_sources(&self) -> Result<()> {
+        crate::frag_cache::refresh_from_sources(self).await
+    }
+
     pub async fn table_id(&self, name: &str) -> Result<Option<TableId>> {
-        let q = "SELECT id FROM tables WHERE name=?1 AND dropped IS NULL";
-        let r = query(q).bind(name).fetch_optional(&self.pool).await.map_err(failed("table_id"))?;
-        Ok(r.map(|r| TableId(r.get::<i64, _>(0) as u64)))
+        crate::gc::lookup_table_id(self, name).await
     }
 
     pub async fn table_row(&self, t: TableId) -> Result<Table> {
-        query_as::<_, Table>("SELECT * FROM tables WHERE id=?1")
-            .bind(t)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(failed("table_row"))?
-            .ok_or_else(|| Error::NotFound(format!("table {}", t.0)))
+        let mem = self.mem.read().unwrap();
+        mem.tables.get(&t).cloned().ok_or_else(|| Error::NotFound(format!("table {}", t.0)))
     }
 
     pub async fn tables(&self) -> Result<Vec<Table>> {
-        query_as::<_, Table>("SELECT * FROM tables WHERE dropped IS NULL ORDER BY id")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(failed("tables"))
+        let mem = self.mem.read().unwrap();
+        Ok(mem.tables.values().filter(|t| t.dropped.is_none()).cloned().collect())
     }
 
     pub async fn create_table(&self, name: &str) -> Result<TableId> {
@@ -219,15 +220,13 @@ impl Catalog {
     ) -> Result<Vec<(TableId, Option<Range<u64>>)>> {
         let mut tx = self.pool.begin().await.map_err(failed("tables_of tx"))?;
         let mut out = Vec::with_capacity(names.len());
+        let mut pending = Vec::new();
         for &name in names {
-            if let Some(r) = query("SELECT id, kind FROM tables WHERE name=?1 AND dropped IS NULL")
-                .bind(name)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(failed("tables_of"))?
-            {
-                let id = TableId(r.get::<i64, _>(0) as u64);
-                let existing: TableKind = r.get(1);
+            let found = {
+                let mem = self.mem.read().unwrap();
+                mem.tables.values().find(|t| t.name == name && t.dropped.is_none()).map(|t| (t.id, t.kind))
+            };
+            if let Some((id, existing)) = found {
                 if existing != kind {
                     return Err(Error::Invalid(format!(
                         "table {name:?} is already {existing:?}, cannot use as {kind:?}"
@@ -237,7 +236,7 @@ impl Catalog {
             } else {
                 let id = TableId(reserve_tx(&mut tx, "tables", 1).await?.start);
                 let blk = reserve_tx(&mut tx, &format!("block:{}", id.0), chunk).await?;
-                let row = Table {
+                pending.push(Table {
                     id,
                     name: name.into(),
                     kind,
@@ -245,12 +244,17 @@ impl Catalog {
                     project_id: 1,
                     index_cols: "[]".into(),
                     ..Default::default()
-                };
-                row.put_tx(&mut tx).await?;
+                });
                 out.push((id, Some(blk)));
             }
         }
         tx.commit().await.map_err(failed("tables_of commit"))?;
+        if !pending.is_empty() {
+            let mut mem = self.mem.write().unwrap();
+            for r in pending {
+                mem.put_table(r);
+            }
+        }
         self.ve.mark_dirty();
         Ok(out)
     }
@@ -271,11 +275,7 @@ impl Catalog {
     }
 
     pub async fn head_row(&self, t: TableId) -> Result<Option<Head>> {
-        query_as::<_, Head>("SELECT * FROM heads WHERE table_id=?1")
-            .bind(t)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(failed("head_row"))
+        Ok(self.mem.read().unwrap().heads.get(&t).cloned())
     }
 
     pub(crate) async fn commit(&self, rec: &RoundRecord) -> Result<()> {
@@ -301,14 +301,10 @@ impl Catalog {
             self.ve.apply_record_tx(&mut tx, store, crecord, spilled).await?;
         }
         let now = crate::jobs::now();
+        let mut mem = self.mem.read().unwrap().clone();
         let mut heads: BTreeMap<TableId, u64> = BTreeMap::new();
         for a in &rec.advances {
-            let cur = query("SELECT version FROM heads WHERE table_id=?1")
-                .bind(a.table)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(failed("head check"))?
-                .map(|r| r.get::<i64, _>(0) as u64);
+            let cur = mem.heads.get(&a.table).map(|h| h.version);
             if cur != a.from {
                 return Err(Error::Conflict(format!(
                     "table {} head is {cur:?}, expected {:?}",
@@ -316,8 +312,8 @@ impl Catalog {
                 )));
             }
             let lance = a.lance.unwrap_or(a.to);
-            Head { table_id: a.table, version: a.to, lance }.put_tx(&mut tx).await?;
-            Version {
+            mem.put_head(Head { table_id: a.table, version: a.to, lance });
+            mem.put_version(Version {
                 table_id: a.table,
                 version: a.to,
                 job: a.job,
@@ -326,47 +322,45 @@ impl Catalog {
                 lance,
                 kind: a.kind,
                 round: (rec.round > 0).then_some(rec.round as i64),
-            }
-            .put_tx(&mut tx)
-            .await?;
+            });
             for f in &a.files {
-                f.put_tx(&mut tx).await?;
+                mem.put_file(f.clone());
             }
             for c in &a.coverage {
-                c.put_tx(&mut tx).await?;
+                mem.put_coverage(c.clone());
             }
             heads.insert(a.table, a.to);
         }
         self.record_ve_round_meta_tx(&mut tx, &rec.advances).await?;
         for &(t, fid) in &rec.retired {
-            retire_file(&mut tx, fid, heads.get(&t).copied().unwrap_or(0)).await?;
+            mem.retire_file(fid, heads.get(&t).copied().unwrap_or(0));
             query("DELETE FROM sources WHERE source_id=?1 AND seq=?2")
-                .bind(format!("t{}", t.0))
+                .bind(mem.source_id(t))
                 .bind(fid.0 as i64)
                 .execute(&mut *tx)
                 .await
                 .map_err(failed("retire_source"))?;
         }
         for p in &rec.packs {
-            p.put_tx(&mut tx).await?;
+            p.put_tx(&mut tx, &mut mem).await?;
         }
         for c in &rec.chains {
-            c.put_tx(&mut tx).await?;
+            c.put_tx(&mut tx, &mut mem).await?;
         }
         for l in &rec.links {
-            l.put_tx(&mut tx).await?;
+            l.put_tx(&mut tx, &mut mem).await?;
         }
         for v in &rec.values {
-            v.put_tx(&mut tx).await?;
+            v.put_tx(&mut tx, &mut mem).await?;
         }
         for c in &rec.coverage {
-            c.put_tx(&mut tx).await?;
+            mem.put_coverage(c.clone());
         }
         for (t, e) in &rec.edits {
-            apply_edit(&mut tx, *t, e).await?;
+            apply_edit(&mut tx, &mut mem, *t, e).await?;
         }
         for w in &rec.workers {
-            w.put_tx(&mut tx).await?;
+            w.put_tx(&mut tx, &mut mem).await?;
         }
         for (name, next) in &rec.counters {
             let q = "INSERT INTO counters VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET next=MAX(next,excluded.next)";
@@ -377,6 +371,7 @@ impl Catalog {
             query(q).bind(r.to_string()).execute(&mut *tx).await.map_err(failed("logged"))?;
         }
         tx.commit().await.map_err(failed("commit"))?;
+        *self.mem.write().unwrap() = mem;
         self.ve.mark_dirty();
         Ok(())
     }

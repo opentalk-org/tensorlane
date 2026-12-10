@@ -15,18 +15,21 @@ impl Catalog {
         t: TableId,
         v: u64,
     ) -> Result<Vec<(String, Option<Key>, Option<String>)>> {
-        let rows = query(
-            "SELECT DISTINCT column_name, op_key, value_type FROM files WHERE table_id=?1 AND id!=fragment AND column_name IS NOT NULL AND version<=?2 AND (retired IS NULL OR retired>?2)",
-        )
-        .bind(t)
-        .bind(v as i64)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(failed("cell_value_types"))?;
-        Ok(rows
-            .into_iter()
-            .map(|r| (r.get(0), r.get::<Option<String>, _>(1).and_then(|s| s.parse().ok()), r.get(2)))
-            .collect())
+        let mem = self.mem.read().unwrap();
+        let mut out = Vec::new();
+        for f in mem.files.values().filter(|f| {
+            f.table_id == t
+                && f.id != f.fragment
+                && f.column_name.is_some()
+                && f.version <= v
+                && f.retired.is_none_or(|r| r > v as i64)
+        }) {
+            let item = (f.column_name.clone().unwrap(), f.op_key, f.value_type.clone());
+            if !out.contains(&item) {
+                out.push(item);
+            }
+        }
+        Ok(out)
     }
 
     pub async fn files_for_fragments(
@@ -38,48 +41,44 @@ impl Catalog {
         if frags.is_empty() {
             return Ok(vec![]);
         }
-        let ph = vec!["?"; frags.len()].join(",");
-        let sql = format!(
-            "SELECT * FROM files WHERE table_id=?1 AND version<=?2 AND (retired IS NULL OR retired>?2) AND fragment IN ({ph}) ORDER BY id"
-        );
-        let mut q = query_as::<_, File>(sqlx::AssertSqlSafe(sql)).bind(t).bind(v as i64);
-        for f in frags {
-            q = q.bind(*f);
-        }
-        q.fetch_all(&self.pool).await.map_err(failed("files_for_fragments"))
+        let mem = self.mem.read().unwrap();
+        Ok(mem
+            .files
+            .values()
+            .filter(|f| {
+                f.table_id == t
+                    && f.version <= v
+                    && f.retired.is_none_or(|r| r > v as i64)
+                    && frags.contains(&f.fragment)
+            })
+            .cloned()
+            .collect())
     }
 
     pub async fn files(&self, t: TableId, v: u64) -> Result<Vec<File>> {
-        query_as::<_, File>(
-            "SELECT * FROM files WHERE table_id=?1 AND version<=?2 AND (retired IS NULL OR retired>?2) ORDER BY id",
-        )
-        .bind(t)
-        .bind(v as i64)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(failed("files"))
+        let mem = self.mem.read().unwrap();
+        Ok(mem
+            .files
+            .values()
+            .filter(|f| f.table_id == t && f.version <= v && f.retired.is_none_or(|r| r > v as i64))
+            .cloned()
+            .collect())
     }
 
     pub async fn version_job_for_lance(&self, t: TableId, lance: u64) -> Result<Option<JobId>> {
-        let row: Option<(Option<String>,)> = sqlx::query_as(
-            "SELECT job FROM versions WHERE table_id=?1 AND lance=?2 AND job IS NOT NULL ORDER BY version ASC LIMIT 1",
-        )
-        .bind(t)
-        .bind(lance as i64)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(failed("version_job_for_lance"))?;
-        Ok(row.and_then(|(j,)| j).and_then(|j| j.parse::<JobId>().ok()))
+        let mem = self.mem.read().unwrap();
+        Ok(mem
+            .versions
+            .get(&t)
+            .and_then(|vs| vs.iter().find(|v| v.lance == lance && v.job.is_some()).and_then(|v| v.job)))
     }
 
     pub async fn recipes(&self, t: TableId) -> Result<Vec<Recipe>> {
-        query_as::<_, Recipe>(
-            "SELECT * FROM recipes WHERE table_id=?1 AND removed IS NULL ORDER BY defined ASC",
-        )
-        .bind(t)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(failed("recipes"))
+        let mem = self.mem.read().unwrap();
+        let mut out: Vec<_> =
+            mem.recipes.iter().filter(|r| r.table_id == t && r.removed.is_none()).cloned().collect();
+        out.sort_by_key(|r| r.defined);
+        Ok(out)
     }
 
     pub async fn set_recipe(&self, t: TableId, col: &str, op_key: Key, args: &Args) -> Result<()> {
@@ -113,30 +112,26 @@ impl Catalog {
     }
 
     pub async fn keeps(&self, op_key: Key) -> Result<Vec<Key>> {
-        let rows = query("SELECT kept_key FROM keeps WHERE op_key=?1")
-            .bind(op_key)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(failed("keeps"))?;
-        rows.into_iter().map(|r| r.get::<String, _>(0).parse::<Key>()).collect()
+        let km = self.ve().keep_map().await?;
+        let mut out = Vec::new();
+        let mut cur = op_key;
+        while let Some(&next) = km.0.get(&cur) {
+            if next == op_key || out.contains(&next) {
+                break;
+            }
+            out.push(next);
+            cur = next;
+        }
+        Ok(out)
     }
 
     pub async fn coverage(&self, t: TableId) -> Result<Vec<Coverage>> {
-        query_as::<_, Coverage>("SELECT * FROM coverage WHERE table_id=?1")
-            .bind(t)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(failed("coverage"))
+        let mem = self.mem.read().unwrap();
+        Ok(mem.coverage.iter().filter(|c| c.table_id == t).cloned().collect())
     }
 
     pub async fn drop_coverage(&self, t: TableId, col: &str) -> Result<()> {
-        query("DELETE FROM coverage WHERE table_id=?1 AND column_name=?2")
-            .bind(t)
-            .bind(col)
-            .execute(&self.pool)
-            .await
-            .map_err(failed("drop_coverage"))?;
-        self.ve().mark_dirty();
+        self.mem.write().unwrap().coverage.retain(|c| !(c.table_id == t && c.column_name == col));
         Ok(())
     }
 
@@ -144,13 +139,13 @@ impl Catalog {
         if keys.is_empty() {
             return Ok(vec![]);
         }
-        let ph = vec!["?"; keys.len()].join(",");
-        let sql = format!("SELECT * FROM files WHERE op_key IN ({ph}) AND retired IS NULL");
-        let mut q = query_as::<_, File>(sqlx::AssertSqlSafe(sql));
-        for k in keys {
-            q = q.bind(*k);
-        }
-        q.fetch_all(&self.pool).await.map_err(failed("cell_runs"))
+        let mem = self.mem.read().unwrap();
+        Ok(mem
+            .files
+            .values()
+            .filter(|f| f.retired.is_none() && f.op_key.is_some_and(|k| keys.contains(&k)))
+            .cloned()
+            .collect())
     }
 
     pub async fn column_cell_runs(&self, op_key: Key) -> Result<Vec<File>> {
@@ -171,15 +166,6 @@ impl Catalog {
     }
 
     pub async fn rank(&self, t: TableId, name: &str) -> Result<i64> {
-        let r = query("SELECT rank FROM writers WHERE table_id=?1 AND name=?2")
-            .bind(t)
-            .bind(name)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(failed("rank"))?;
-        if let Some(r) = r {
-            return Ok(r.get(0));
-        }
         let key = format!("rank:{}:{}", t.0, name);
         let r = query("SELECT value FROM meta WHERE key=?1")
             .bind(&key)
@@ -240,16 +226,12 @@ impl Catalog {
     }
 
     pub async fn lance_version(&self, t: TableId, v: u64) -> Result<Option<u64>> {
-        let r = query("SELECT lance FROM versions WHERE table_id=?1 AND version=?2")
-            .bind(t)
-            .bind(v as i64)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(failed("lance_version"))?;
-        Ok(r.map(|r| match r.get::<i64, _>(0) as u64 {
-            0 => v,
-            l => l,
-        }))
+        let mem = self.mem.read().unwrap();
+        Ok(mem
+            .versions
+            .get(&t)
+            .and_then(|vs| vs.iter().find(|x| x.version == v))
+            .map(|x| if x.lance == 0 { v } else { x.lance }))
     }
 
     pub async fn versions(&self, t: TableId) -> Result<Vec<Version>> {
@@ -257,12 +239,25 @@ impl Catalog {
     }
 
     pub async fn versions_after(&self, t: TableId, after: u64) -> Result<Vec<Version>> {
-        query_as::<_, Version>("SELECT * FROM versions WHERE table_id=?1 AND version>?2 ORDER BY version ASC")
-            .bind(t)
-            .bind(after as i64)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(failed("versions_after"))
+        let mem = self.mem.read().unwrap();
+        Ok(mem
+            .versions
+            .get(&t)
+            .map(|vs| vs.iter().filter(|v| v.version > after).cloned().collect())
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn all_recipes(&self) -> Vec<Recipe> {
+        self.mem.read().unwrap().recipes.clone()
+    }
+    pub(crate) fn all_versions(&self) -> Vec<Version> {
+        self.mem.read().unwrap().versions.values().flatten().cloned().collect()
+    }
+    pub(crate) fn all_heads(&self) -> Vec<fg_model::record::Head> {
+        self.mem.read().unwrap().heads.values().cloned().collect()
+    }
+    pub(crate) fn all_files(&self) -> Vec<File> {
+        self.mem.read().unwrap().files.values().cloned().collect()
     }
 
     /// Updates `supergroup_done` bitmasks and records lightweight `runs` snapshots inside the
@@ -284,24 +279,7 @@ impl Catalog {
         }
         let mask = fg_logic::value_edge::all_mask();
         for a in advances {
-            let q_stats = "INSERT INTO group_stats VALUES (?1,?2,?3,?4,?5) \
-                ON CONFLICT(table_id,file_id,col) DO UPDATE \
-                SET min_val=MIN(min_val,excluded.min_val), max_val=MAX(max_val,excluded.max_val)";
-            for (fid, col, lo, hi) in &a.stats {
-                query(q_stats)
-                    .bind(a.table)
-                    .bind(*fid)
-                    .bind(col)
-                    .bind(*lo)
-                    .bind(*hi)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(failed("group_stats"))?;
-            }
-            if a.coverage.is_empty() && a.job.is_none() {
-                continue;
-            }
-            let src = format!("t{}", a.table.0);
+            let src = self.source_id(a.table);
             let q_src = "SELECT seq, group_hash, del_seq FROM sources WHERE source_id=?1 ORDER BY seq ASC";
             let rows = query(q_src).bind(&src).fetch_all(&mut *tx).await.map_err(failed("ve_sources"))?;
             let sgs: Vec<(u64, Key, u64)> = rows
@@ -314,6 +292,27 @@ impl Catalog {
                     ))
                 })
                 .collect();
+            let q_stats = "INSERT INTO group_stats VALUES (?1,?2,?3,?4) \
+                ON CONFLICT(group_hash,edge_hash) DO UPDATE \
+                SET min_val=MIN(min_val,excluded.min_val), max_val=MAX(max_val,excluded.max_val)";
+            for (fid, col, lo, hi) in &a.stats {
+                let gh = sgs
+                    .iter()
+                    .find(|g| g.0 == fid.0)
+                    .map(|g| g.1.to_string())
+                    .unwrap_or_else(|| crate::tables::group_key(a.table, *fid).to_string());
+                query(q_stats)
+                    .bind(gh)
+                    .bind(col)
+                    .bind(*lo)
+                    .bind(*hi)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(failed("group_stats"))?;
+            }
+            if a.coverage.is_empty() && a.job.is_none() {
+                continue;
+            }
             if !a.coverage.is_empty() && !sgs.is_empty() {
                 let job_graph = match a.job {
                     Some(jid) => query("SELECT ir FROM jobs WHERE id = ?1")
@@ -325,12 +324,7 @@ impl Catalog {
                         .and_then(|b| fg_logic::ir::GraphSpec::decode(&b).ok()),
                     None => None,
                 };
-                let tname: Option<String> = query("SELECT name FROM tables WHERE id = ?1")
-                    .bind(a.table)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(failed("tname"))?
-                    .map(|r| r.get(0));
+                let tname = self.mem.read().unwrap().tables.get(&a.table).map(|t| t.name.clone());
                 let gk: Vec<Key> = sgs.iter().map(|g| g.1).collect();
                 for c in &a.coverage {
                     let Some(pos) = sgs.iter().position(|g| g.0 == c.fragment.0) else { continue };

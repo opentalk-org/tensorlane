@@ -10,7 +10,7 @@ use arrow_schema::{DataType, Field, Schema};
 use fg_logic::commit::{self, Fail, Side, Verdict};
 use fg_model::formats::{Loc, Row};
 use fg_model::ids::{FileId, JobId, Key, Pos, RowAddr, TableId};
-use fg_model::record::{File, Query, Version};
+use fg_model::record::File;
 use fg_model::wire::{Ids as IdsMsg, Part};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
@@ -136,10 +136,8 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Lo
         found.iter_mut().for_each(|r| *r = r.take().filter(|r| !del(RowAddr::new(r.file, r.row))));
         let hit: Vec<_> = keys.into_iter().zip(found).filter_map(|(k, r)| Some((k, r?))).collect();
         let versions: BTreeSet<u64> = hit.iter().filter_map(|(_, r)| version.get(&r.file).copied()).collect();
-        let filter = format!("table_id = ? AND version IN (-1{})", ",?".repeat(versions.len()));
-        let binds = std::iter::once(t.0.into()).chain(versions.iter().map(|v| (*v).into())).collect();
-        let rows =
-            catalog.rows::<Version>(Query { filter: Some(filter), binds, ..Default::default() }).await?;
+        let rows: Vec<_> =
+            catalog.versions(t).await?.into_iter().filter(|v| versions.contains(&v.version)).collect();
         read += rows.len() as u64;
         let jobs: BTreeMap<_, _> = rows.into_iter().filter_map(|v| Some((v.version, v.job?))).collect();
         let mut sides: BTreeMap<JobId, Vec<(Key, At)>> = BTreeMap::new();
@@ -338,5 +336,37 @@ pub fn plan(
             limits[s] = limits[s].min(i);
         }
         limits = limits.iter().zip(&keep).map(|(l, k)| *l.min(k)).collect();
+    }
+}
+
+pub(crate) async fn serve_blobs(s: &crate::Shared, stream: &fg_link::Stream) {
+    use arrow_array::{ArrayRef, BinaryArray, RecordBatch};
+    use fg_model::wire::{BlobGet, BlobInfo, Mark, Msg};
+    let piece = |b: &[u8]| {
+        RecordBatch::try_from_iter([(
+            "data",
+            std::sync::Arc::new(BinaryArray::from_vec(vec![b])) as ArrayRef,
+        )])
+    };
+    let serve = async |get: BlobGet| -> fg_model::Result<()> {
+        let at = if let Some(at) = get.at { at } else { s.blob_info(&get.hash).await?.at };
+        let span = fg_model::formats::blob_span(&at);
+        stream.send(Msg::BlobInfo(BlobInfo { hash: get.hash, at, len: span.len })).await?;
+        let (mut from, end) = (get.range.start.min(span.len), get.range.end.min(span.len));
+        while from < end {
+            let to = (from + (1 << 20)).min(end);
+            stream.send(Msg::Batch(piece(&crate::blobs::read(&s.store, span, from..to).await?)?)).await?;
+            from = to;
+        }
+        stream.send(Msg::Mark(Mark::End)).await
+    };
+    while let Ok(Some(msg)) = stream.recv().await {
+        let done = match msg {
+            Msg::BlobGet(get) => serve(get).await,
+            _ => Err(fg_model::Error::Invalid("blob streams take BlobGet".into())),
+        };
+        if let Err(e) = done {
+            return drop(stream.send(Msg::Failed(e.failure())).await);
+        }
     }
 }

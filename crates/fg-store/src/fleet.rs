@@ -126,66 +126,24 @@ impl StoreCatalog {
         Ok(r.ctx("store lock")?.rows_affected() > 0)
     }
 
-    /// Adds live coordinator-tracked `files` (groups & cell edges) and `packs` from the unified catalog DB.
+    /// Adds live coordinator-tracked `packs` (bundles + active sources/chains), checkpoint `links`,
+    /// and `"values"` blob packs from the unified VE catalog DB (zero legacy `tables`/`files` reads).
     pub(crate) async fn add_coordinator_live(
         &self,
         live: &mut std::collections::BTreeSet<String>,
     ) -> Result<()> {
-        use fg_model::edge::{edge_path, group_path};
-        use fg_model::ids::{Domain, Key};
-        let has_coord = query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tables'")
+        let has_packs = query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='packs'")
             .fetch_optional(&self.pool)
             .await
-            .ctx("check coord tables")?
+            .ctx("check packs table")?
             .is_some();
-        if !has_coord {
+        if !has_packs {
             return Ok(());
         }
-        let rows = query(
-            "SELECT f.table_id, f.id, f.fragment, f.extra FROM files f \
-             JOIN tables t ON t.id = f.table_id WHERE f.retired IS NULL AND t.dropped IS NULL",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .ctx("coord live files")?;
-        for r in rows {
-            let (t, id, frag) =
-                (r.get::<i64, _>(0) as u64, r.get::<i64, _>(1) as u64, r.get::<i64, _>(2) as u64);
-            let extra: String = r.get(3);
-            let extra_runs = serde_json::from_str::<Vec<fg_model::part::TailRun>>(&extra).ok();
-            if id == frag {
-                let gh = extra_runs
-                    .and_then(|rs| {
-                        rs.into_iter().find_map(|tr| match tr.map {
-                            fg_model::part::MapKind::Group(k) => Some(k),
-                            _ => None,
-                        })
-                    })
-                    .unwrap_or_else(|| Key::derive(Domain::Group, &[&t.to_le_bytes(), &id.to_le_bytes()]));
-                live.insert(group_path(gh));
-            } else {
-                let (ek, gk) = extra_runs
-                    .and_then(|rs| {
-                        rs.into_iter().find_map(|tr| match tr.map {
-                            fg_model::part::MapKind::Edge { edge, group } => Some((edge, group)),
-                            _ => None,
-                        })
-                    })
-                    .unwrap_or_else(|| {
-                        (
-                            Key::derive(Domain::Cell, &[&t.to_le_bytes(), &id.to_le_bytes()]),
-                            Key::derive(Domain::Group, &[&t.to_le_bytes(), &id.to_le_bytes()]),
-                        )
-                    });
-                live.insert(edge_path(ek, gk));
-            }
-        }
         let pack_rows = query(
-            "SELECT id FROM packs WHERE table_id IS NULL \
-             OR table_id IN (SELECT DISTINCT f.table_id FROM files f JOIN tables t ON t.id = f.table_id \
-                             WHERE f.retired IS NULL AND t.dropped IS NULL AND f.value_type LIKE '%\"at\"%') \
-             OR table_id IN (SELECT DISTINCT c.table_id FROM chains c JOIN links l ON l.call_key = c.call_key \
-                             JOIN tables t ON t.id = c.table_id WHERE t.dropped IS NULL AND l.state_at IS NOT NULL)",
+            "SELECT id FROM packs WHERE owner_ref IS NULL \
+             OR owner_ref IN (SELECT DISTINCT source_id FROM sources) \
+             OR owner_ref IN (SELECT DISTINCT owner_edge FROM chains)",
         )
         .fetch_all(&self.pool)
         .await
@@ -248,7 +206,11 @@ impl StoreCatalog {
         budget: fg_model::edge::GcBudget,
         dry: bool,
     ) -> Result<crate::compact::GcReport> {
-        let owned = list_owned_prefixes(store, &["groups", "edges", "epacks", "blobs", "deletions"]).await?;
+        let owned = list_owned_prefixes(
+            store,
+            &["groups", "edges", "epacks", "masks", "stats", "blobs", "index", "runs", "deletions"],
+        )
+        .await?;
         let live = self.all_live_containers_with_store(store).await?;
         let l = match lease {
             Some(v) => Some(v),

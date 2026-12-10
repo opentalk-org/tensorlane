@@ -14,7 +14,6 @@ use std::sync::Arc;
 /// (`tables`, `heads`, `versions`, `files`, `recipes`, `coverage`, `writers`, `keeps`)
 /// AND ZERO `table_id` columns across all remaining tables.
 #[tokio::test]
-#[ignore = "M3: legacy catalog tables deleted in M3"]
 async fn gate_1_sqlite_has_zero_legacy_tables() {
     let s = TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
@@ -443,14 +442,14 @@ async fn gate_3_sql_resolves_purely_from_tlane_edge_map() {
         .await
         .unwrap();
 
-    // Prove ZERO rows exist in legacy SQLite `tables`, `files`, `recipes`!
-    for legacy in ["tables", "files", "recipes"] {
-        let cnt: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {legacy}")))
-            .fetch_one(cat.ve().pool())
-            .await
-            .unwrap();
-        assert_eq!(cnt, 0, "legacy table {legacy} must be empty for Gate 3");
-    }
+    // Prove legacy SQLite `tables`, `files`, `recipes` do NOT even exist in `_catalog.sqlite`!
+    let legacy_cnt: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('tables','files','recipes')",
+    )
+    .fetch_one(cat.ve().pool())
+    .await
+    .unwrap();
+    assert_eq!(legacy_cnt, 0, "legacy catalog tables must not exist in SQLite for Gate 3");
 
     // Query through real Embed::rpc(Rpc::Sql { ir: Some(l2.graph.encode()) })!
     let embed = fg_embed::Embed::open(fg_embed::Config::new(store.clone(), cat.clone())).await.unwrap();
@@ -488,38 +487,46 @@ async fn gate_3_sql_resolves_purely_from_tlane_edge_map() {
     }
 }
 
-/// Gate 4 (M1): Every object written to the store (commits, groups, edges, blobs, snapshots)
-/// lives strictly under VE prefixes (`_commits/`, `groups/`, `edges/`, `epacks/`, `masks/`,
-/// `stats/`, `blobs/`, `index/`, `runs/`, `deletions/`, `_catalog/`) — zero legacy paths.
+/// Gate 4 (M3): A real end-to-end VE pipeline (`Embed::open` + data ingest + real worker job +
+/// `snapshot_sqlite`) writes EVERY object strictly under the 11 VE prefixes (`_commits/`, `groups/`,
+/// `edges/`, `epacks/`, `masks/`, `stats/`, `blobs/`, `index/`, `runs/`, `deletions/`, `_catalog/`)
+/// with ZERO legacy `tables/` or `manifests/` paths.
 #[tokio::test]
 async fn gate_4_store_contains_only_ve_prefixes() {
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
     let s = TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
     let db = s.dir.path().join("_catalog/catalog.sqlite");
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
     let cat = Catalog::open_or_restore(&store, db.to_str().unwrap()).await.unwrap();
-    let g = fg_model::ids::Key::derive(fg_model::ids::Domain::Group, &[b"gate4"]);
-    let e = fg_model::ids::Key::derive(fg_model::ids::Domain::Edge, &[b"gate4"]);
-    store
-        .put(&object_store::path::Path::from(fg_model::edge::group_path(g)), b"grp".to_vec().into())
+    let embed = fg_embed::Embed::open(fg_embed::Config::new(store.clone(), cat.clone())).await.unwrap();
+    let sc = Arc::new(Schema::new(vec![
+        Field::new("_id", DataType::Utf8, false),
+        Field::new("x", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        sc,
+        vec![
+            Arc::new(StringArray::from(vec!["r0", "r1", "r2"])),
+            Arc::new(Int64Array::from(vec![10, 20, 30])),
+        ],
+    )
+    .unwrap();
+    embed
+        .rpc(fg_model::rpc::Rpc::Define { table: "cases".into(), options: Default::default() }, vec![batch])
         .await
         .unwrap();
-    store
-        .put(&object_store::path::Path::from(fg_model::edge::edge_path(e, g)), b"edg".to_vec().into())
-        .await
-        .unwrap();
-    store
-        .put(&object_store::path::Path::from(fg_store::store::blob_pack_path(7)), b"pk".to_vec().into())
-        .await
-        .unwrap();
-    cat.ve()
-        .commit(
-            &store,
-            vec![fg_model::edge::CommitOp::AppendSource { source_id: "cases".into(), seq: 1, group: g }],
-            1_000,
-        )
-        .await
-        .unwrap();
+    let mut g = fg_logic::ir::GraphSpec::default();
+    let op = fg_logic::ir::OpSpec::new("dbl", fg_model::ids::Key([44; 16]), "python", "m:dbl");
+    g.column("cases", "y", &op, &["x"]);
+    let sub = fg_model::rpc::Submit { ir: g.encode(), ..Default::default() };
+    let fg_model::rpc::Reply::Job(job) =
+        embed.rpc(fg_model::rpc::Rpc::Run(Box::new(sub)), vec![]).await.unwrap().0
+    else {
+        panic!("expected Job reply");
+    };
+    let _ = embed.rpc(fg_model::rpc::Rpc::Wait { job, timeout_ms: Some(10_000) }, vec![]).await;
     cat.ve().snapshot_sqlite(&store).await.unwrap();
     let allowed = [
         "_commits/",
@@ -535,7 +542,9 @@ async fn gate_4_store_contains_only_ve_prefixes() {
         "_catalog/",
     ];
     let listed = fg_store::fleet::list_owned_prefixes(&store, &[""]).await.unwrap();
-    assert!(listed.len() >= 5, "expected real VE objects in store, got {listed:?}");
+    assert!(listed.iter().any(|(p, _)| p.starts_with("_commits/")), "expected _commits/: {listed:?}");
+    assert!(listed.iter().any(|(p, _)| p.starts_with("groups/")), "expected groups/: {listed:?}");
+    assert!(listed.iter().any(|(p, _)| p.starts_with("_catalog/")), "expected _catalog/: {listed:?}");
     for (path, _) in &listed {
         assert!(
             allowed.iter().any(|p| path.starts_with(p)),
@@ -544,9 +553,10 @@ async fn gate_4_store_contains_only_ve_prefixes() {
     }
 }
 
-/// Gate 5 (M1): Deleting local SQLite and calling `Catalog::open_or_restore` recovers committed
-/// VE state, AND `all_live_containers_with_store` preserves live/bundle packs while excluding
-/// dropped-table packs.
+/// Gate 5 (M3): Deleting local SQLite and calling `Catalog::open_or_restore` recovers committed
+/// VE state, `all_live_containers_with_store` preserves live/bundle/redirected/pinned-run packs
+/// while excluding unreferenced packs, and 2-phase fenced `gc_live_global` tombstones & sweeps
+/// dead containers while respecting active leases.
 #[tokio::test]
 async fn gate_5_crash_restore_and_gc_preserve_live_packs() {
     let s = TempStore::default();
@@ -554,46 +564,40 @@ async fn gate_5_crash_restore_and_gc_preserve_live_packs() {
     let db = s.dir.path().join("_catalog/catalog.sqlite");
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
     let cat = Catalog::open_or_restore(&store, db.to_str().unwrap()).await.unwrap();
-    let g = fg_model::ids::Key::derive(fg_model::ids::Domain::Group, &[b"gate5"]);
+    let g = fg_model::ids::Key::derive(fg_model::ids::Domain::Group, &[b"gate5-live"]);
+    let g_dead = fg_model::ids::Key::derive(fg_model::ids::Domain::Group, &[b"gate5-dead"]);
+    for (p, b) in [
+        (fg_model::edge::group_path(g), b"live".to_vec()),
+        (fg_model::edge::group_path(g_dead), b"dead".to_vec()),
+        (fg_store::store::blob_pack_path(801), b"p1".to_vec()),
+        (fg_store::store::blob_pack_path(802), b"p2".to_vec()),
+        (fg_store::store::blob_pack_path(803), b"p3".to_vec()),
+        (fg_store::store::blob_pack_path(804), b"p4".to_vec()),
+    ] {
+        store.put(&object_store::path::Path::from(p), b.into()).await.unwrap();
+    }
     cat.ve()
         .commit(
             &store,
-            vec![fg_model::edge::CommitOp::AppendSource { source_id: "cases".into(), seq: 1, group: g }],
+            vec![
+                fg_model::edge::CommitOp::AppendSource { source_id: "cases".into(), seq: 1, group: g },
+                fg_model::edge::CommitOp::SetPackRedirect { old_pack_id: 801, new_pack_id: 804 },
+            ],
             1_000,
         )
         .await
         .unwrap();
-    let t_live = cat.create_table("live_t").await.unwrap();
-    let t_drop = cat.create_table("drop_t").await.unwrap();
-    let mk_pack = |id, table_id| fg_model::fleet::Pack {
+    let mk_pack = |id, owner_ref: Option<&str>| fg_model::fleet::Pack {
         id: fg_model::ids::FileId(id),
-        table_id,
+        owner_ref: owner_ref.map(str::to_owned),
         size: 4,
         tail_start: 0,
         tail_end: 0,
         version: 1,
     };
-    cat.put(&[mk_pack(801, Some(t_live)), mk_pack(802, Some(t_drop)), mk_pack(803, None)]).await.unwrap();
-    let mk_file = |id, table_id| fg_model::record::File {
-        id: fg_model::ids::FileId(id),
-        table_id,
-        version: 1,
-        fragment: fg_model::ids::FileId(id),
-        column_name: None,
-        op_key: None,
-        value_type: Some(r#"{"fields":[{"name":"at"}]}"#.into()),
-        tail_start: 0,
-        tail_end: 0,
-        rows: 1,
-        size: 16,
-        span: String::new(),
-        retired: None,
-        extra: "[]".into(),
-    };
-    cat.put(&[mk_file(20, t_live), mk_file(21, t_drop)]).await.unwrap();
-    let mut dropped_row = cat.table_row(t_drop).await.unwrap();
-    dropped_row.dropped = Some(dropped_row.defined);
-    cat.put(&[dropped_row]).await.unwrap();
+    cat.put(&[mk_pack(801, Some("cases")), mk_pack(802, Some("dropped_src")), mk_pack(803, None)])
+        .await
+        .unwrap();
     cat.ve().snapshot_sqlite(&store).await.unwrap();
     drop(cat);
     for suf in ["", "-wal", "-shm"] {
@@ -605,9 +609,31 @@ async fn gate_5_crash_restore_and_gc_preserve_live_packs() {
     assert_eq!(sgs[0].group, g);
 
     let live = restored.ve().all_live_containers_with_store(&store).await.unwrap();
-    assert!(live.contains(&fg_store::store::blob_pack_path(801)), "live table pack must survive GC");
+    assert!(live.contains(&fg_store::store::blob_pack_path(801)), "live source pack must survive GC");
+    assert!(live.contains(&fg_store::store::blob_pack_path(804)), "pack_redirect target must survive GC");
     assert!(live.contains(&fg_store::store::blob_pack_path(803)), "bundle pack must survive GC");
-    assert!(!live.contains(&fg_store::store::blob_pack_path(802)), "dropped table pack must NOT be live");
+    assert!(!live.contains(&fg_store::store::blob_pack_path(802)), "dropped source pack must NOT be live");
+
+    // 2-phase fenced GC: Step 1a tombstones dead containers; active lease blocks Step 1b physical delete!
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+        + 60_000;
+    restored.ve().register_lease("reader-1", now - 1_000, now + 60_000).await.unwrap();
+    let r1 = restored
+        .ve()
+        .gc_live_global(&store, now, 0, None, fg_model::edge::GcBudget::default(), false)
+        .await
+        .unwrap();
+    assert!(!r1.tombstoned.is_empty(), "Step 1a must tombstone dead containers");
+    assert!(r1.deleted.is_empty(), "active lease must fence Step 1b physical delete");
+    // Release lease -> Step 1b physically deletes dead group & dead pack, preserving live group & packs!
+    restored.ve().release_lease("reader-1").await.unwrap();
+    let r2 = restored
+        .ve()
+        .gc_live_global(&store, now + 10_000, 0, None, fg_model::edge::GcBudget::default(), false)
+        .await
+        .unwrap();
+    assert!(r2.deleted.contains(&fg_model::edge::group_path(g_dead)), "dead group must be swept");
+    assert!(!r2.deleted.contains(&fg_model::edge::group_path(g)), "live group must NEVER be swept");
 }
 
 /// Gate 6 (M1): Zero swallowed SQLite/DB errors (`let _ = query`, `if let Ok(query`, or

@@ -257,11 +257,7 @@ const HEADROOM: u64 = 1 << 30;
 
 impl crate::Shared {
     pub(crate) async fn doctor(&self) -> Vec<fg_model::rpc::Check> {
-        use fg_model::{
-            fleet::Secret,
-            record::{File, Query},
-            rpc::Check,
-        };
+        use fg_model::{fleet::Secret, record::Query, rpc::Check};
         use std::sync::atomic::Ordering::Relaxed;
         let check = |name: &str, r: Result<String, String>| Check {
             name: name.into(),
@@ -304,9 +300,18 @@ impl crate::Shared {
         } else {
             Err(format!("no commit for 60 s: {stalled:?}"))
         };
-        let filter = "op_key IS NOT NULL AND retired IS NULL AND op_key NOT IN (SELECT op_key FROM ops)";
-        let q = Query { filter: Some(filter.into()), limit: Some(1000), ..Query::default() };
-        let orphans = self.catalog.rows::<File>(q).await.map(|f| f.len()).map_err(text);
+        let ops: std::collections::BTreeSet<_> = self
+            .catalog
+            .rows::<fg_model::fleet::Op>(Query::default())
+            .await
+            .map(|os| os.into_iter().map(|o| o.op_key).collect())
+            .unwrap_or_default();
+        let orphans: std::result::Result<usize, String> = Ok(self
+            .catalog
+            .all_files()
+            .into_iter()
+            .filter(|f| f.retired.is_none() && f.op_key.is_some_and(|k| !ops.contains(&k)))
+            .count());
         vec![
             check("store", self.stores_answer().await),
             check("coordinator", coord),

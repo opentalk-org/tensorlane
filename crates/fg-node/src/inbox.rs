@@ -332,6 +332,30 @@ impl Writers {
     }
 }
 
+pub(crate) fn spawn_acks(
+    acks: std::sync::Arc<fg_link::Stream>,
+    ackd: std::sync::Arc<crate::upload::Outbox>,
+) -> tokio::sync::mpsc::Receiver<fg_model::wire::Refused> {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    tokio::spawn(async move {
+        while let Ok(Some(msg)) = acks.recv().await {
+            match msg {
+                fg_model::wire::Msg::Ack { seq, ids, siblings, .. } => {
+                    ackd.ack(seq, ids);
+                    ackd.siblings_acked(&siblings);
+                }
+                fg_model::wire::Msg::Refused(r) => {
+                    if tx.send(r).await.is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    });
+    rx
+}
+
 #[cfg(test)]
 #[path = "tests/inbox.rs"]
 mod tests;

@@ -6,11 +6,11 @@ CREATE TABLE IF NOT EXISTS key_map_runs (map_id TEXT NOT NULL, level INTEGER NOT
 CREATE TABLE IF NOT EXISTS pack_redirect (old_pack_id INTEGER PRIMARY KEY, new_pack_id INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS fn_keep (new_fn TEXT PRIMARY KEY, old_fn TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS fn_index_mode (canon_fn TEXT PRIMARY KEY, mode TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS sources (source_id TEXT NOT NULL, seq INTEGER NOT NULL, group_hash TEXT NOT NULL, del_seq INTEGER NOT NULL, del_bitmap BLOB, del_ref TEXT, PRIMARY KEY (source_id, seq));
+CREATE TABLE IF NOT EXISTS sources (source_id TEXT NOT NULL, seq INTEGER NOT NULL, group_hash TEXT NOT NULL, del_seq INTEGER NOT NULL, del_bitmap BLOB, del_ref TEXT, ext_meta TEXT, row_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (source_id, seq));
 CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, project TEXT NOT NULL, snapshot_inline BLOB, snapshot_path TEXT, pinned INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS external_pins (owner_project TEXT NOT NULL, container_ref TEXT NOT NULL, held_by_project TEXT NOT NULL, PRIMARY KEY (owner_project, container_ref, held_by_project));
 CREATE TABLE IF NOT EXISTS tombstones (container_ref TEXT PRIMARY KEY, tombstoned_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS leases (lease_id TEXT PRIMARY KEY, started_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS store_lock (id INTEGER PRIMARY KEY, holder TEXT NOT NULL, epoch INTEGER NOT NULL, expires_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS tags (tag TEXT PRIMARY KEY, job_id TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS group_stats (table_id INTEGER NOT NULL, file_id INTEGER NOT NULL, col TEXT NOT NULL, min_val REAL NOT NULL, max_val REAL NOT NULL, PRIMARY KEY (table_id, file_id, col));
+CREATE TABLE IF NOT EXISTS group_stats (group_hash TEXT NOT NULL, edge_hash TEXT NOT NULL, min_val REAL NOT NULL, max_val REAL NOT NULL, PRIMARY KEY (group_hash, edge_hash));

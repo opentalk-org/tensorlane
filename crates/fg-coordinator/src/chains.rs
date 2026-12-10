@@ -1,36 +1,49 @@
 //! Stored chains, actor sessions, and blob pack storage/serving.
-
-use crate::rows::{blob_rows, pack_row};
-use crate::{Shared, blobs, catalog_put::CatalogEdit, catalog_put::PROJECT, tables::pos_key};
-use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, cast::AsArray};
+use crate::{
+    Shared, blobs,
+    catalog_put::{CatalogEdit, PROJECT},
+    rows::{blob_rows, pack_row},
+    tables::pos_key,
+};
+use arrow_array::{Array, ArrayRef, RecordBatch, cast::AsArray};
 use fg_deps_dylib::fg_deps::bytes::Bytes;
-use fg_link::Stream;
 use fg_logic::ir::{GraphSpec, Name, Target};
-use fg_model::fleet::{Chain, LinkRow};
-use fg_model::formats::{Span, blob_at};
-use fg_model::ids::{FileId, GenId, JobId, TableId};
-use fg_model::lease::Base64;
-use fg_model::part::{LinkRecord, PackFile, Part};
-use fg_model::record::{Query, Time};
-use fg_model::rpc::{ActorRoute, JobMeta, Submit};
-use fg_model::wire::{self, BlobGet, BlobInfo, Mark, Msg};
-use fg_model::{Error, Result};
+use fg_model::{
+    Error, Result,
+    fleet::{Chain, LinkRow},
+    formats::{Span, blob_at},
+    ids::{FileId, GenId, JobId, TableId},
+    lease::Base64,
+    part::{LinkRecord, PackFile, Part},
+    record::{Query, Time},
+    rpc::{ActorRoute, JobMeta, Submit},
+    wire::{self, BlobInfo},
+};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
-
 const BLOBS: usize = 1024;
 const CARRIED: usize = 8;
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Pack {
     Stored,
     Owed(Option<GenId>),
 }
-
-/// The catalog rows of the chains and links `part` (of table `t`, for `job`) closes.
-pub(crate) fn rows(t: TableId, job: JobId, part: &Part, now: Time) -> Result<(Vec<Chain>, Vec<LinkRow>)> {
-    let chain = |c: &fg_model::part::ChainRecord| {
-        let (call_key, op_key, block, kind, status) = (c.call_key, c.op_key, c.block, c.kind, c.status);
-        Chain { call_key, table_id: t, op_key, block, kind, status, links: c.links, job, seed: c.seed as i64 }
+/// The catalog rows of the chains and links `part` (of `owner_edge`, for `job`) closes.
+pub(crate) fn rows(
+    owner_edge: String,
+    job: JobId,
+    part: &Part,
+    now: Time,
+) -> Result<(Vec<Chain>, Vec<LinkRow>)> {
+    let chain = |c: &fg_model::part::ChainRecord| Chain {
+        call_key: c.call_key,
+        owner_edge: owner_edge.clone(),
+        op_key: c.op_key,
+        block: c.block,
+        kind: c.kind,
+        status: c.status,
+        links: c.links,
+        job,
+        seed: c.seed as i64,
     };
     let json = |e: serde_json::Error| Error::Corrupt(format!("link record: {e}"));
     let link = |l: &LinkRecord| -> Result<LinkRow> {
@@ -200,7 +213,7 @@ impl Shared {
         if missing.is_empty() {
             return Ok(known);
         }
-        let filter = matches!(packs, Packs::Client).then(|| "table_id IS NULL".into());
+        let filter = matches!(packs, Packs::Client).then(|| "owner_ref IS NULL".into());
         let q = Query { filter, order: Some("id DESC".into()), ..Query::default() };
         let packs = self.catalog.rows::<fg_model::fleet::Pack>(q).await?;
         let runs: Vec<_> = packs
@@ -360,37 +373,11 @@ impl Shared {
     }
 }
 
-pub(crate) async fn serve_blobs(s: &Shared, stream: &Stream) {
-    let piece = |b: &[u8]| {
-        RecordBatch::try_from_iter([("data", Arc::new(BinaryArray::from_vec(vec![b])) as ArrayRef)])
-    };
-    let serve = async |get: BlobGet| -> Result<()> {
-        let at = if let Some(at) = get.at { at } else { s.blob_info(&get.hash).await?.at };
-        let span = fg_model::formats::blob_span(&at);
-        stream.send(Msg::BlobInfo(BlobInfo { hash: get.hash, at, len: span.len })).await?;
-        let (mut from, end) = (get.range.start.min(span.len), get.range.end.min(span.len));
-        while from < end {
-            let to = (from + (1 << 20)).min(end);
-            stream.send(Msg::Batch(piece(&blobs::read(&s.store, span, from..to).await?)?)).await?;
-            from = to;
-        }
-        stream.send(Msg::Mark(Mark::End)).await
-    };
-    while let Ok(Some(msg)) = stream.recv().await {
-        let done = match msg {
-            Msg::BlobGet(get) => serve(get).await,
-            _ => Err(Error::Invalid("blob streams take BlobGet".into())),
-        };
-        if let Err(e) = done {
-            return drop(stream.send(Msg::Failed(e.failure())).await);
-        }
-    }
-}
+pub(crate) use crate::validate::serve_blobs;
 
 pub(crate) fn ticket(names: &[Name]) -> Option<String> {
     names.iter().any(|n| matches!(n, Name::Actor(_))).then(|| fg_store::auth::random_hex(16))
 }
-
 #[cfg(test)]
 #[path = "tests/chains.rs"]
 mod tests;

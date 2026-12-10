@@ -159,12 +159,14 @@ impl Node {
             Work::System(op) => return self.system(&lease, op, publish(lease.table).await?).await,
         };
         let mut ir = LeaseIr::decode(bytes)?;
+        crate::storage::register_lease_sources(&self.store, &lease);
         crate::calls::open_secrets(&mut ir.graph, &lease.state.secrets)?;
         crate::records::open_values(&self.store, &mut ir.graph).await?;
         let outbox = Outbox::new(self.window.clone(), lease.ids.clone());
         let mut p =
             Publisher::new(lease.generation, lease.table, publish(lease.table).await?, outbox.clone());
         p.notice(&lease.state.files.iter().map(|f| f.id).collect::<Vec<_>>());
+        p.ve = crate::batcher::lease_ve_maps(&lease, &ir.graph);
         p.probed(lease.heads.iter().find(|h| h.1 == lease.table).and_then(|h| h.2).unwrap_or(0));
         p.probe = crate::sink::Probe::of(&self.store, &lease, &ir.graph);
         p.index = lease.options.index.clone();

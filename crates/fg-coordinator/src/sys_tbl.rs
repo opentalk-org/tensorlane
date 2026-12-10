@@ -14,7 +14,7 @@ use df::catalog::streaming::StreamingTable;
 use df::common::TableReference;
 use df::physical_plan::streaming::PartitionStream;
 use df::prelude::SessionContext;
-use fg_model::fleet::{Edge, Keep, Node, Op, Project, ValueRow, Worker};
+use fg_model::fleet::{Edge, Node, Op, Project, ValueRow, Worker};
 use fg_model::ids::{Key, TableId};
 use fg_model::record::{File, Head, Job, Query, Recipe, Table, TableKind, Version};
 use fg_model::{Error, Result};
@@ -58,15 +58,14 @@ pub(crate) async fn register_system_tables(
 ) -> Result<()> {
     let need = |n: &str| want.is_none_or(|w| w.contains(&format!("fg.{n}")));
     let any = |ns: &[&str]| ns.iter().any(|n| need(n));
-    let q = Query::default;
     let tables =
         if any(&["tables", "ops", "versions", "recipes"]) { catalog.tables().await? } else { vec![] };
     let names: HashMap<TableId, String> = tables.iter().map(|t| (t.id, t.name.clone())).collect();
-    let recipes = if any(&["ops", "recipes"]) { catalog.rows::<Recipe>(q()).await? } else { vec![] };
-    let versions = if any(&["tables", "versions"]) { catalog.rows::<Version>(q()).await? } else { vec![] };
+    let recipes = if any(&["ops", "recipes"]) { catalog.all_recipes() } else { vec![] };
+    let versions = if any(&["tables", "versions"]) { catalog.all_versions() } else { vec![] };
     if need("tables") {
-        let heads = catalog.rows::<Head>(q()).await?.into_iter().map(|h| (h.table_id, h)).collect();
-        reg_tables(ctx, &tables, &heads, &versions, &catalog.rows::<File>(q()).await?)?;
+        let heads = catalog.all_heads().into_iter().map(|h| (h.table_id, h)).collect();
+        reg_tables(ctx, &tables, &heads, &versions, &catalog.all_files())?;
     }
     if need("ops") {
         reg_ops(ctx, catalog, &recipes, &names).await?;
@@ -155,10 +154,8 @@ async fn reg_ops(
     names: &HashMap<TableId, String>,
 ) -> Result<()> {
     let ops = catalog.rows::<Op>(Query { order: Some("name, defined".into()), ..Default::default() }).await?;
-    let keeps =
-        catalog.rows::<Keep>(Query { order: Some("defined ASC".into()), ..Default::default() }).await?;
     let keep_by: HashMap<Key, String> =
-        keeps.into_iter().map(|k| (k.op_key, k.kept_key.to_string())).collect();
+        catalog.ve().keep_map().await?.0.into_iter().map(|(n, o)| (n, o.to_string())).collect();
     let max_rec = max_recipe_defined(recipes);
     let (mut active, mut seen_rec): (HashMap<Key, (String, String)>, HashMap<Key, bool>) = Default::default();
     for r in recipes {
@@ -354,7 +351,7 @@ async fn reg_edges_values_projects(ctx: &SessionContext, catalog: &Catalog) -> R
         "values",
         "name utf8, op_key utf8, call_key utf8, blob utf8?, job utf8, committed ts",
         vec![
-            str_col(vs.iter().map(|v| v.name.as_str())),
+            str_col(vs.iter().map(|v| v.edge_hash.as_str())),
             str_col(vs.iter().map(|v| v.op_key.to_string())),
             str_col(vs.iter().map(|v| v.call_key.to_string())),
             opt_str(vs.iter().map(|v| v.blob.as_deref())),

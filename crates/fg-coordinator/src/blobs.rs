@@ -361,11 +361,11 @@ async fn fast_live_count(
     }
     let files = cat.files(t, v).await?;
     let frags: Vec<_> = files.iter().filter(|f| f.column_name.is_none()).collect();
-    if frags.iter().any(|f| f.extra.contains("ext_parquet")) {
+    if frags.iter().any(|f| f.rows == 0 || f.extra.contains("ext_parquet")) {
         return Ok(None);
     }
     let total: u64 = frags.iter().map(|f| f.rows).sum();
-    let sgs = cat.ve().source_groups(&format!("t{}", t.0)).await?;
+    let sgs = cat.ve().source_groups(&cat.source_id(t)).await?;
     let del: u64 = sgs
         .iter()
         .filter(|sg| frags.iter().any(|f| f.id.0 == sg.seq))

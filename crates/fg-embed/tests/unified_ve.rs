@@ -105,7 +105,19 @@ async fn gc_never_deletes_live_coordinator_edges_or_groups() {
     p.rpc(Rpc::Define { table: "t".into(), options: Default::default() }, rows(0..10)).await.unwrap();
     let mut g = GraphSpec::default();
     let f = OpSpec::new("f", Key([7; 16]), "rust-test", "f");
+    let eh = Key::derive(fg_model::ids::Domain::Edge, &[&f.op_key.0, b"t.y"]);
     g.column("t", "y", &f, &["x"]);
+    g.edge_hashes.insert("t.y".into(), eh);
+    g.ve_tables.insert(
+        "t".into(),
+        fg_model::edge::VeTableDef {
+            source_id: "t".into(),
+            root_ord: Some(0),
+            root_cols: vec![("x".into(), 0)],
+            derived_edges: [("y".into(), eh)].into_iter().collect(),
+            view_sql: None,
+        },
+    );
     let sub = Submit { ir: g.encode(), options: RunOptions::default(), ..Default::default() };
     p.rpc(Rpc::Run(Box::new(sub)), vec![]).await.unwrap();
     eventually(Duration::from_secs(10), async || {
@@ -125,10 +137,17 @@ async fn gc_never_deletes_live_coordinator_edges_or_groups() {
     // Run a second pass past tombstone grace so any wrongly tombstoned live files get physically deleted!
     let _ = cat.ve().gc_live_global(&store, now + 60_000, 0, None, Default::default(), false).await.unwrap();
 
-    // Re-open fresh Embed against the same store & catalog (bypassing any in-memory cache) and read `t.y`!
+    // Re-open fresh Embed against the same store & catalog (bypassing any in-memory cache) and read `t.y` via VE!
     drop(p);
     let p2 = open_embed(&s, &db, "gc_never_deletes_live_coordinator_edges_or_groups").await;
-    let bs = p2.sql("SELECT SUM(y) FROM t").await.expect("live table and edge must survive GC");
+    let bs = p2
+        .rpc(
+            Rpc::Sql { query: "SELECT SUM(y) FROM t".into(), params: "null".into(), ir: Some(g.encode()) },
+            vec![],
+        )
+        .await
+        .expect("live table and edge must survive GC")
+        .1;
     let sum = bs[0].column(0).as_primitive::<Int64Type>().value(0);
     assert_eq!(sum, 90, "expected sum(2*x for x in 0..10) = 90 after GC");
 }
@@ -144,7 +163,19 @@ async fn snapshot_restore_survives_commit_truncation_on_fresh_db() {
     p.rpc(Rpc::Define { table: "t".into(), options: Default::default() }, rows(0..10)).await.unwrap();
     let mut g = GraphSpec::default();
     let f = OpSpec::new("f", Key([8; 16]), "rust-test", "f");
+    let eh = Key::derive(fg_model::ids::Domain::Edge, &[&f.op_key.0, b"t.y"]);
     g.column("t", "y", &f, &["x"]);
+    g.edge_hashes.insert("t.y".into(), eh);
+    g.ve_tables.insert(
+        "t".into(),
+        fg_model::edge::VeTableDef {
+            source_id: "t".into(),
+            root_ord: Some(0),
+            root_cols: vec![("x".into(), 0)],
+            derived_edges: [("y".into(), eh)].into_iter().collect(),
+            view_sql: None,
+        },
+    );
     let sub = Submit { ir: g.encode(), options: RunOptions::default(), ..Default::default() };
     p.rpc(Rpc::Run(Box::new(sub)), vec![]).await.unwrap();
     eventually(Duration::from_secs(10), async || {
@@ -167,9 +198,13 @@ async fn snapshot_restore_survives_commit_truncation_on_fresh_db() {
     let db2 = s.dir.path().join("catalog2.sqlite");
     let p2 = open_embed(&s, &db2, "snapshot_restore_survives_commit_truncation_on_fresh_db").await;
     let bs = p2
-        .sql("SELECT SUM(y) FROM t")
+        .rpc(
+            Rpc::Sql { query: "SELECT SUM(y) FROM t".into(), params: "null".into(), ir: Some(g.encode()) },
+            vec![],
+        )
         .await
-        .expect("restored coordinator must serve pre-snapshot table & edges");
+        .expect("restored coordinator must serve pre-snapshot table & edges")
+        .1;
     let sum = bs[0].column(0).as_primitive::<Int64Type>().value(0);
     assert_eq!(sum, 90, "expected sum(y) = 90 after failover restore + commit truncation");
 }
@@ -406,13 +441,18 @@ async fn supergroup_done_run_snapshots_and_fn_keep_populated_by_real_jobs() {
 
     // 1. `supergroup_done` bit 0 must be set and `runs` snapshot must exist + be pinnable!
     let cat = Catalog::open(db.to_str().unwrap()).await.unwrap();
-    let tid = cat.table_id("t").await.unwrap().unwrap();
-    let sgs = cat.ve().source_groups(&format!("t{}", tid.0)).await.unwrap();
+    let sgs = cat.ve().source_groups("t").await.unwrap();
     assert!(!sgs.is_empty(), "expected VE source_groups for t");
     let sg_key = Key::derive(fg_model::ids::Domain::Supergroup, &[b"tail", &sgs[0].group.0]);
-    let rec = cat.recipes(tid).await.unwrap().into_iter().find(|r| r.column_name == "y").unwrap();
-    let eh = Key::derive(fg_model::ids::Domain::Edge, &[&k1.0, &rec.recipe.0]);
-    let bits = cat.ve().supergroup_done(sg_key, eh, fg_logic::value_edge::all_mask(), 0).await.unwrap();
+    let row: Option<(Vec<u8>,)> = sqlx::query_as(
+        "SELECT done_bits FROM supergroup_done WHERE supergroup = ?1 AND canon_fn = ?2 LIMIT 1",
+    )
+    .bind(sg_key.to_string())
+    .bind(k1.to_string())
+    .fetch_optional(cat.ve().pool())
+    .await
+    .unwrap();
+    let bits = fg_model::edge::DoneBits(row.expect("supergroup_done row").0.try_into().unwrap());
     assert!(bits.get(0), "supergroup_done bit 0 must be set after real job commits");
 
     let snap = cat.ve().run_snapshot(&job1.to_string()).await.unwrap();
@@ -614,43 +654,34 @@ async fn gc_preserves_live_blob_packs_and_sweeps_dropped_table_packs() {
             .await
             .unwrap();
     }
-    let mk_pack = |id, table_id| fg_model::fleet::Pack {
+    let g_live = Key::derive(fg_model::ids::Domain::Group, &[b"live-src"]);
+    cat.ve()
+        .commit(
+            &store,
+            vec![fg_model::edge::CommitOp::AppendSource {
+                source_id: format!("t{}", t_live.0),
+                seq: 1,
+                group: g_live,
+            }],
+            1_000,
+        )
+        .await
+        .unwrap();
+    let mk_pack = |id, owner_ref: Option<String>| fg_model::fleet::Pack {
         id,
-        table_id,
+        owner_ref,
         size: 4,
         tail_start: 0,
         tail_end: 0,
         version: 1,
     };
     cat.put(&[
-        mk_pack(live_pack, Some(t_live)),
-        mk_pack(drop_pack, Some(t_drop)),
+        mk_pack(live_pack, Some(format!("t{}", t_live.0))),
+        mk_pack(drop_pack, Some(format!("t{}", t_drop.0))),
         mk_pack(bundle_pack, None),
     ])
     .await
     .unwrap();
-    let mk_file = |id, table_id| fg_model::record::File {
-        id,
-        table_id,
-        version: 1,
-        fragment: id,
-        column_name: None,
-        op_key: None,
-        value_type: Some(r#"{"fields":[{"name":"at"}]}"#.into()),
-        tail_start: 0,
-        tail_end: 0,
-        rows: 1,
-        size: 16,
-        span: String::new(),
-        retired: None,
-        extra: "[]".into(),
-    };
-    cat.put(&[mk_file(fg_model::ids::FileId(10), t_live), mk_file(fg_model::ids::FileId(11), t_drop)])
-        .await
-        .unwrap();
-    let mut dropped_row = cat.table_row(t_drop).await.unwrap();
-    dropped_row.dropped = Some(dropped_row.defined);
-    cat.put(&[dropped_row]).await.unwrap();
 
     let live = cat.ve().all_live_containers_with_store(&store).await.unwrap();
     assert!(

@@ -10,7 +10,7 @@ use fg_logic::ir::Name;
 use fg_model::fleet::LinkRow;
 use fg_model::ids::{FileId, GenId, JobId, RowAddr, TableId};
 use fg_model::lease::{Lease, SystemOp, Work};
-use fg_model::record::{Coverage, File, Job, JobState, Query, Recipe, Version, VersionKind};
+use fg_model::record::{Coverage, File, Job, JobState, Query, Recipe, VersionKind};
 use fg_model::rpc::{Rpc, RunOptions};
 use fg_model::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -206,12 +206,7 @@ impl Shared {
                 continue;
             }
             let files = async { self.catalog.files(t, self.catalog.head(t).await?.unwrap_or(0)).await };
-            let q = Query {
-                filter: Some("table_id = ? AND version > ?".into()),
-                binds: vec![t.0.into(), since.into()],
-                ..Query::default()
-            };
-            let (files, versions) = tokio::join!(files, self.catalog.rows::<Version>(q));
+            let (files, versions) = tokio::join!(files, self.catalog.versions_after(t, since));
             let edited = versions.map(|vs| {
                 vs.iter().any(|v| match v.kind {
                     VersionKind::Edit => v.rows == 0,
@@ -315,7 +310,8 @@ impl Shared {
                 None => compact::moved(&self.store, &self.catalog, t, read, &replaced, &written).await?,
             };
             let q = Query {
-                filter: Some(format!("call_key IN (SELECT call_key FROM chains WHERE table_id = {})", t.0)),
+                filter: Some("call_key IN (SELECT call_key FROM chains WHERE owner_edge = ?)".into()),
+                binds: vec![self.catalog.source_id(t).into()],
                 ..Query::default()
             };
             let (rebased, link_rows) = futures::try_join!(

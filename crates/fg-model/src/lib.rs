@@ -19,7 +19,7 @@ pub mod wire;
 pub use config::{Config, Mode};
 pub use formats::Loc;
 
-/// What callers branch on. Python sees `Plan` as `PlanningError`, `Conflict` as `RecipeConflict`,
+/// What callers branch on. Python sees `Plan` as `PlanningError`, `Conflict` as `ConflictError`,
 /// `Gone` as `VersionGone`, `Denied` as `PermissionDenied`.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

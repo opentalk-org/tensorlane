@@ -149,6 +149,7 @@ impl Blocks {
             return self.table(name, kind).await;
         }
         let (t, _) = self.make(name, kind).await?;
+        self.catalog.mem.write().unwrap().source_names.insert(t.id, t.name.clone());
         q.made.insert(t.id, t.clone());
         Ok(t.id)
     }

@@ -2,7 +2,7 @@
 //! key-map runs, and the fleet (nodes, workers, tokens, secrets, stores, edges, meta). Same rules
 //! as `record.rs`: text ids and keys, times in µs, unsigned columns read through `i64`.
 
-use crate::ids::{FileId, JobId, Key, TableId};
+use crate::ids::{FileId, JobId, Key};
 use crate::record::{ChainKind, ChainStatus, Record, Time, records};
 use serde::{Deserialize, Serialize};
 
@@ -33,32 +33,9 @@ pub struct Op {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
-pub struct Keep {
-    pub op_key: Key,
-    pub kept_key: Key,
-    pub defined: Time,
-}
-
-/// `rank` is unique per table and never reused.
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
-pub struct Writer {
-    pub table_id: TableId,
-    pub name: String,
-    pub rank: i64,
-    pub source: String,
-    pub column_name: Option<String>,
-    pub defined: Time,
-    pub dropped: Option<Time>,
-    /// The graph that makes `source` (`DefineWriter`), reopened to run it from any process.
-    pub ir: Option<String>,
-    /// The hash of the code bundle `ir`'s ops run with (none for a copy of stored rows).
-    pub bundle: Option<String>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
 pub struct Chain {
     pub call_key: Key,
-    pub table_id: TableId,
+    pub owner_edge: String,
     pub op_key: Key,
     pub block: i64,
     pub kind: ChainKind,
@@ -91,8 +68,7 @@ pub struct LinkRow {
 
 #[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
 pub struct ValueRow {
-    pub project_id: i64,
-    pub name: String,
+    pub edge_hash: String,
     pub op_key: Key,
     pub call_key: Key,
     /// `ValueAt`: exactly one of `blob` and `inline` is set (the table checks it).
@@ -105,7 +81,7 @@ pub struct ValueRow {
 #[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct Pack {
     pub id: FileId,
-    pub table_id: Option<TableId>,
+    pub owner_ref: Option<String>,
     #[sqlx(try_from = "i64")]
     pub size: u64,
     #[sqlx(try_from = "i64")]
@@ -223,11 +199,9 @@ pub struct Meta {
 records! {
     Project: "projects" ["id"];
     Op: "ops" ["op_key", "name"];
-    Keep: "keeps" ["op_key", "kept_key"];
-    Writer: "writers" ["table_id", "name"];
     Chain: "chains" ["call_key"];
     LinkRow: "links" ["call_key", "k"];
-    ValueRow: "values" ["project_id", "name"];
+    ValueRow: "values" ["edge_hash"];
     Pack: "packs" ["id"];
     Run: "lsm_runs" ["map", "id"];
     Node: "nodes" ["id"];

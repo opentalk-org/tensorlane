@@ -1,5 +1,4 @@
 //! Chain resume (F3/F4), stale chain replacement, and incremental view/`by=` cursors.
-
 use crate::{Shared, catalog::Catalog, scan, sql_srv::classify};
 use arrow_array::cast::AsArray;
 use fg_logic::{
@@ -9,13 +8,11 @@ use fg_logic::{
 };
 use fg_model::{Error, Result, fleet::*, formats::Loc, ids::*, lease::*, part::*, record::*, wire::Work};
 use std::collections::{BTreeMap, BTreeSet};
-
 type Stale = (TableId, ChainRecord, Vec<Loc>);
-
-fn stale_rec(c: &Chain, rows: Vec<Loc>) -> Stale {
+fn stale_rec(tid: TableId, c: &Chain, rows: Vec<Loc>) -> Stale {
     let (call_key, op_key, block, kind, status, seed) =
         (c.call_key, c.op_key, c.block, c.kind, c.status, c.seed as u64);
-    (c.table_id, ChainRecord { call_key, op_key, block, kind, status, links: 0, seed }, rows)
+    (tid, ChainRecord { call_key, op_key, block, kind, status, links: 0, seed }, rows)
 }
 
 /// Populates `lease.state.{stale, chains, view_since}` for a new lease of `names`.
@@ -68,12 +65,16 @@ pub(crate) async fn fill(
 /// Stored chains `lease`'s tables hold under superseded/unkept keys (replaced in rank 0).
 pub(crate) async fn stale(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result<Vec<Stale>> {
     let writes = crate::facts::writes(lease);
-    let ids = writes.iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(", ");
+    let ids = writes
+        .iter()
+        .map(|t| format!("'{}'", s.catalog.source_id(*t).replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(", ");
     if op_keys.is_empty() || lease.region.rank.is_some_and(|r| r.0 > 0) {
         return Ok(vec![]);
     }
     let q = |filter: String, binds| Query { filter: Some(filter), binds, ..Query::default() };
-    let chains = format!("SELECT op_key FROM chains WHERE table_id IN ({ids}) AND links > 0");
+    let chains = format!("SELECT op_key FROM chains WHERE owner_edge IN ({ids}) AND links > 0");
     let ops = s.catalog.rows::<Op>(q(format!("op_key IN ({chains})"), vec![])).await?;
     let current: Vec<Key> =
         op_keys.iter().chain(lease.state.keeps.iter().flat_map(|k| &k.1)).copied().collect();
@@ -84,7 +85,7 @@ pub(crate) async fn stale(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result<
         named.filter(|o| op_keys.contains(&o.op_key)).map(|o| o.name.as_str()).collect();
     let old =
         |k: &Key| !current.contains(k) && ops.iter().any(|o| o.op_key == *k && names.contains(&*o.name));
-    let all = s.catalog.rows::<Chain>(q(format!("table_id IN ({ids}) AND links > 0"), vec![])).await?;
+    let all = s.catalog.rows::<Chain>(q(format!("owner_edge IN ({ids}) AND links > 0"), vec![])).await?;
     let reset = writes.len() > 1 && all.iter().any(|c| old(&c.op_key));
     let mut limits = BTreeMap::new();
     for c in all.iter().filter(|c| current.contains(&c.op_key)) {
@@ -101,7 +102,8 @@ pub(crate) async fn stale(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result<
                 serde_json::from_str(&l.rows).map_err(|e| Error::Corrupt(format!("links row: {e}")))?;
             rows.extend(loc);
         }
-        out.push(stale_rec(&c, rows));
+        let tid = s.catalog.table_id(&c.owner_edge).await?.unwrap_or(TableId(0));
+        out.push(stale_rec(tid, &c, rows));
     }
     Ok(out)
 }
@@ -112,10 +114,14 @@ pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result
 }
 
 async fn starts_in(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result<(Vec<ChainStart>, Vec<Stale>)> {
-    let ids = crate::facts::writes(lease).iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(", ");
+    let ids = crate::facts::writes(lease)
+        .iter()
+        .map(|t| format!("'{}'", s.catalog.source_id(*t).replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(", ");
     let by_t =
         |filter, order: &str| Query { filter: Some(filter), order: Some(order.into()), ..Query::default() };
-    let chains = s.catalog.rows::<Chain>(by_t(format!("table_id IN ({ids})"), "call_key")).await?;
+    let chains = s.catalog.rows::<Chain>(by_t(format!("owner_edge IN ({ids})"), "call_key")).await?;
     let kept: Vec<Key> = lease.state.keeps.iter().flat_map(|k| k.1.iter().copied()).collect();
     let ours = |c: &Chain| {
         (op_keys.contains(&c.op_key) || kept.contains(&c.op_key))
@@ -125,7 +131,7 @@ async fn starts_in(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result<(Vec<Ch
     if chains.is_empty() {
         return Ok((vec![], vec![]));
     }
-    let of_t = format!("call_key IN (SELECT call_key FROM chains WHERE table_id IN ({ids}))");
+    let of_t = format!("call_key IN (SELECT call_key FROM chains WHERE owner_edge IN ({ids}))");
     let mut links = s.catalog.rows::<LinkRow>(by_t(of_t, "call_key, k")).await?;
     let Work::Graph(ir) = &lease.work else { return Ok((vec![], vec![])) };
     let ir = LeaseIr::decode(ir)?;
@@ -171,9 +177,11 @@ async fn starts_in(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result<(Vec<Ch
     }
     let (mut out, mut reset) = (vec![], vec![]);
     for (c, cs) in items {
-        match loop_reset && c.kind == ChainKind::Loop {
-            true => reset.push(stale_rec(&c, cs.links.into_iter().flat_map(|l| l.rows).collect())),
-            false => out.push(cs),
+        if loop_reset && c.kind == ChainKind::Loop {
+            let tid = s.catalog.table_id(&c.owner_edge).await?.unwrap_or(TableId(0));
+            reset.push(stale_rec(tid, &c, cs.links.into_iter().flat_map(|l| l.rows).collect()));
+        } else {
+            out.push(cs);
         }
     }
     Ok((out, reset))
@@ -307,8 +315,8 @@ pub(crate) async fn by_since(
     input_name: &str,
 ) -> Result<Vec<(TableId, u64, u64)>> {
     let q = Query {
-        filter: Some("table_id = ? AND op_key = ?".into()),
-        binds: vec![t.0.into(), op_key.to_string().into()],
+        filter: Some("owner_edge = ? AND op_key = ?".into()),
+        binds: vec![catalog.source_id(t).into(), op_key.to_string().into()],
         ..Query::default()
     };
     let chains = catalog.rows::<Chain>(q).await?;
@@ -344,7 +352,8 @@ pub(crate) async fn returned(
         let Some(head) = catalog.head(input).await? else { return Ok(false) };
         heads.push((input, head));
     }
-    let (binds, mine) = (vec![t.0.into(), op_key.to_string().into()], "table_id = ? AND op_key = ?");
+    let (binds, mine) =
+        (vec![catalog.source_id(t).into(), op_key.to_string().into()], "owner_edge = ? AND op_key = ?");
     let last_sql = format!(
         "call_key IN (SELECT call_key FROM chains WHERE {mine}) AND k + 1 = \
         (SELECT links FROM chains c WHERE c.call_key = links.call_key)"
@@ -378,17 +387,8 @@ pub(crate) async fn returned(
     }
     Ok(true)
 }
-
 pub(crate) async fn limit(catalog: &Catalog, job: JobId) -> Result<Option<u64>> {
     let opts = catalog.job(job).await?.map(|j| j.options).unwrap_or_default();
     Ok(serde_json::from_str::<fg_model::rpc::RunOptions>(&opts).ok().and_then(|o| o.limit))
 }
-
-pub(crate) fn kept(s: &Shared, taken: &crate::intake::Taken) -> Vec<Vec<Loc>> {
-    let fleet = s.fleet.lock().unwrap();
-    let kept = |c: &ChainStart| {
-        c.links.iter().take(c.from as usize).flat_map(|l| l.rows.clone()).collect::<Vec<_>>()
-    };
-    let lease = |g| fleet.leases.get(g).map(|h| h.lease.state.chains.iter().flat_map(kept).collect());
-    taken.iter().map(|(id, _)| lease(&id.0).unwrap_or_default()).collect()
-}
+pub(crate) use crate::intake::kept;

@@ -243,16 +243,31 @@ async fn resolve_refs(store: &Store, run: &CellRun, refs: &[(usize, Ref)]) -> Re
 
 pub(crate) async fn write_cell_run(
     store: &Store,
+    table: TableId,
+    id: FileId,
+    run: &CellRun,
+    refs: &[(usize, Ref)],
+) -> Result<FileRef> {
+    write_cell_run_at(store, table, id, run, refs, None).await
+}
+
+pub(crate) async fn write_cell_run_at(
+    store: &Store,
     _table: TableId,
     id: FileId,
     run: &CellRun,
     refs: &[(usize, Ref)],
+    ve_keys: Option<(Key, Option<Key>)>,
 ) -> Result<FileRef> {
     let run = resolve_refs(store, run, refs).await?;
     let batch = run.to_batch()?;
     let tail = encode_tail(&fg_logic::commit::entries(&run, id)?)?;
     let (bytes, tr, size) = encode_lance(&batch, &tail).await?;
-    let (ek, gk) = (run.op_key, Key::derive(Domain::Group, &[&bytes]));
+    let (ek, gk) = match ve_keys {
+        Some((e, Some(g))) => (e, g),
+        Some((e, None)) => (e, Key::derive(Domain::Group, &[&bytes])),
+        None => (run.op_key, Key::derive(Domain::Group, &[&bytes])),
+    };
     store.put(&Path::from(edge_path(ek, gk)), bytes).await?;
     let kind = FileKind::Cells {
         fragment: run.fragment,

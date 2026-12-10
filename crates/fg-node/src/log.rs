@@ -33,6 +33,15 @@ struct CommitCache {
     tables: HashMap<String, GroupMap>,
 }
 static COMMIT_CACHE: OnceLock<Mutex<HashMap<String, CommitCache>>> = OnceLock::new();
+static SOURCE_NAMES: OnceLock<Mutex<HashMap<(String, TableId), String>>> = OnceLock::new();
+
+pub(crate) fn register_lease_sources(store: &Store, lease: &fg_model::wire::Lease) {
+    let sk = format!("{store:?}");
+    let mut map = SOURCE_NAMES.get_or_init(Default::default).lock().unwrap();
+    for (name, tid, _) in &lease.heads {
+        map.insert((sk.clone(), *tid), name.clone());
+    }
+}
 
 fn merge_del(d: &mut DelBitmap, added: &[u32], spilled: Option<Key>) {
     if let Some(hash) = spilled {
@@ -86,7 +95,11 @@ pub(super) async fn table_groups(
     if v == 0 {
         return Ok(vec![]);
     }
-    let (src, store_key) = (format!("t{}", table.0), format!("{store:?}"));
+    let store_key = format!("{store:?}");
+    let src = SOURCE_NAMES
+        .get()
+        .and_then(|m| m.lock().unwrap().get(&(store_key.clone(), table)).cloned())
+        .unwrap_or_else(|| format!("t{}", table.0));
     let map = if store_key.contains("memory://") {
         let mut tables = HashMap::new();
         for (_, ops) in fetch_commits(store, 1..=v).await? {

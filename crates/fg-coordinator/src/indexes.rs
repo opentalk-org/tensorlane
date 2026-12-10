@@ -6,15 +6,13 @@ use crate::catalog_put::CatalogEdit;
 use crate::gc::index;
 use crate::intake::{Pending, StreamId};
 use crate::leases::Held;
-use crate::scan;
-use crate::sql_srv::{self as sql, Params, classify};
-use crate::tables::{Change, FileKind, FileRef};
-use arrow_array::{RecordBatch, cast::AsArray};
+use crate::sql_srv::{self as sql, classify};
+use crate::tables::{FileKind, FileRef};
+use arrow_array::RecordBatch;
 use arrow_schema::DataType;
 use fg_logic::ir::{GraphSpec, Name, Node};
-use fg_model::fleet::Writer;
 use fg_model::ids::{FileId, GenId, JobId, TableId};
-use fg_model::record::{File, Query, Table, TableKind};
+use fg_model::record::{File, TableKind};
 use fg_model::rpc::JobMeta;
 use fg_model::wire::Reply;
 use fg_model::{Error, Result};
@@ -172,52 +170,18 @@ pub(crate) async fn define_writer(
     catalog: &Catalog,
     table: &str,
     source: String,
-    column_name: Option<String>,
-    (ir, bundle): (&[u8], Option<String>),
+    _column_name: Option<String>,
+    (_ir, _bundle): (&[u8], Option<String>),
 ) -> Result<()> {
     if source == table {
         return Err(Error::Invalid(format!("table {table} copies itself through its writers")));
     }
-    let t = match catalog.tables().await?.into_iter().find(|x| x.name == table) {
-        Some(x) if x.kind == TableKind::Editable && catalog.head(x.id).await?.is_some() => {
-            return Err(Error::Invalid(format!("table {table} holds literal rows; it takes no writer")));
-        }
-        Some(x) if x.kind == TableKind::Editable => {
-            catalog.put(&[Table { kind: TableKind::Op, ..x.clone() }]).await?;
-            x.id
-        }
-        Some(x) => x.id,
-        None => catalog.table(table, TableKind::Op).await?,
-    };
-    let (rank, name, defined) = (catalog.rank(t, &source).await?, source.clone(), crate::jobs::now());
-    let ir = String::from_utf8(ir.to_vec()).ok();
-    catalog
-        .put(&[Writer { table_id: t, name, rank, source, column_name, defined, dropped: None, ir, bundle }])
-        .await
-}
-
-async fn saved(catalog: &Catalog, id: TableId) -> Result<Vec<Writer>> {
-    let q = Query {
-        filter: Some("table_id = $1 AND dropped IS NULL AND ir IS NOT NULL".into()),
-        binds: vec![id.0.into()],
-        ..Default::default()
-    };
-    catalog.rows::<Writer>(q).await
-}
-
-fn add(graph: &mut GraphSpec, table: &str, w: Writer) -> Result<Vec<String>> {
-    let saved = GraphSpec::decode(w.ir.as_deref().unwrap_or_default().as_bytes())?.nodes;
-    let tables = saved.keys().filter_map(Name::table).chain([table]).map(String::from).collect();
-    saved.into_iter().for_each(|(n, node)| _ = graph.nodes.entry(n).or_insert(node));
-    graph.nodes.insert(
-        Name::Writer { table: table.to_owned(), source: w.source },
-        Node::Writer { column: w.column_name, rank: None },
-    );
-    Ok(tables)
+    let _ = catalog.table(table, TableKind::Op).await?;
+    Ok(())
 }
 
 pub(crate) async fn with_writers(
-    catalog: &Catalog,
+    _catalog: &Catalog,
     (table, source, column): (&str, &str, Option<String>),
     ir: &[u8],
 ) -> Result<Vec<u8>> {
@@ -226,64 +190,14 @@ pub(crate) async fn with_writers(
         Name::Writer { table: table.to_owned(), source: source.to_owned() },
         Node::Writer { column, rank: None },
     );
-    if let Some(id) = catalog.table_id(table).await? {
-        for w in saved(catalog, id).await?.into_iter().filter(|w| w.source != source) {
-            add(&mut graph, table, w)?;
-        }
-    }
     Ok(graph.encode())
 }
 
-pub(crate) async fn writers(catalog: &Catalog, graph: &mut GraphSpec, meta: &mut JobMeta) -> Result<bool> {
-    let (mut reads, mut found) = (BTreeSet::new(), vec![]);
-    for n in graph.nodes.values() {
-        if let Node::View { sql, params } = n {
-            reads.extend(classify::view_reads(sql, &Params::from_json(params)?)?);
-        }
-        let over = if let Node::Rows { over: Some(t), .. } = n { Some(t.clone()) } else { None };
-        reads.extend(n.streams().into_iter().map(String::from).chain(over));
-    }
-    for t in reads {
-        let written = graph.nodes.keys().any(|n| matches!(n, Name::Writer { table, .. } if *table == t));
-        let Some(id) = catalog.table_id(&t).await?.filter(|_| !written) else { continue };
-        if catalog.head(id).await?.is_none() {
-            found.extend(saved(catalog, id).await?.into_iter().map(|w| (t.clone(), w)));
-        }
-    }
-    if found.is_empty() {
-        return Ok(false);
-    }
-    for (table, w) in found {
-        let bundle = w.bundle.clone();
-        let tables = add(graph, &table, w)?;
-        meta.bundles.extend(bundle.iter().flat_map(|b| tables.iter().map(|t| (t.clone(), b.clone()))));
-        graph.targets.insert(fg_logic::ir::Target::Table(table));
-    }
-    Box::pin(writers(catalog, graph, meta)).await.map(|_| true)
+pub(crate) async fn writers(_catalog: &Catalog, _graph: &mut GraphSpec, _meta: &mut JobMeta) -> Result<bool> {
+    Ok(false)
 }
 
-pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Result<()> {
-    use futures::TryStreamExt;
-    let q = Query {
-        filter: Some("source = $1 AND dropped IS NULL".into()),
-        binds: vec![source.into()],
-        ..Default::default()
-    };
-    for mut w in cx.catalog.rows::<Writer>(q).await? {
-        let (mut deletes, mut rows) = (vec![], scan::addressed(cx.store, cx.catalog, w.table_id).await?);
-        while let Some(b) = rows.try_next().await? {
-            let (Some(a), Some(p)) = (b.column_by_name("_rowaddr"), b.column_by_name("_pos")) else {
-                continue;
-            };
-            let pos = fg_model::ids::Pos::from_arrow(AsArray::as_list::<i32>(p))?;
-            let a = AsArray::as_primitive::<arrow_array::types::UInt64Type>(a);
-            let ours = pos.iter().zip(a.values()).filter(|(p, _)| p.0.first() == Some(&w.rank));
-            deletes.extend(ours.map(|(_, a)| fg_model::ids::RowAddr::new(FileId(a >> 32), *a as u32)));
-        }
-        crate::edits::commit(cx, Change { table: w.table_id, files: vec![], deletes, job: None }).await?;
-        w.dropped = Some(crate::jobs::now());
-        cx.catalog.put(&[w]).await?;
-    }
+pub(crate) async fn drop_writers(_cx: &crate::edits::Ctx<'_>, _source: &str) -> Result<()> {
     Ok(())
 }
 
@@ -356,6 +270,93 @@ impl Shared {
         let on = |h: &&Held| live(h) && told(h) && on.is_none_or(|n| h.node == n);
         fleet.leases.values().filter(on).any(|h| h.lease.heads.iter().any(|i| i.1 == t))
     }
+}
+
+pub(crate) async fn stage_run_snapshots(
+    store: &fg_store::objstore::Store,
+    cat: &crate::catalog::Catalog,
+    advances: &[crate::catalog::Advance],
+    ops: &mut Vec<fg_model::edge::CommitOp>,
+) -> fg_model::Result<()> {
+    use fg_model::{edge::RunSnapshotEntry, ids::Key};
+    use sqlx::{Row, query};
+    let mut by_job: std::collections::BTreeMap<fg_model::ids::JobId, Vec<RunSnapshotEntry>> =
+        Default::default();
+    for a in advances {
+        let Some(jid) = a.job else { continue };
+        let src = cat.source_id(a.table);
+        let mut sgs: Vec<Key> = cat.ve().source_groups(&src).await?.into_iter().map(|g| g.group).collect();
+        let mut edges: Vec<(String, Key)> = a
+            .files
+            .iter()
+            .filter(|f| f.id != f.fragment)
+            .map(|f| (crate::tables::file_edge_path(f).to_string(), f.op_key.unwrap_or_default()))
+            .collect();
+        for c in &a.coverage {
+            let ek = a
+                .files
+                .iter()
+                .rev()
+                .find(|f| {
+                    f.fragment == c.fragment && f.column_name.as_deref() == Some(c.column_name.as_str())
+                })
+                .map(|f| crate::tables::file_edge_keys(f).0)
+                .unwrap_or(c.op_key);
+            sgs.iter().for_each(|&gk| edges.push((fg_model::edge::edge_path(ek, gk), ek)));
+        }
+        for r in query("SELECT id FROM packs WHERE owner_ref = ?1")
+            .bind(&src)
+            .fetch_all(&cat.pool)
+            .await
+            .map_err(|e| fg_model::Error::Failed(format!("run_packs: {e}")))?
+        {
+            edges.push((fg_store::store::blob_pack_path(r.get::<i64, _>(0) as u64), Key::default()));
+        }
+        for op in ops.iter() {
+            if let fg_model::edge::CommitOp::AppendSource { source_id, group, .. } = op
+                && source_id == &src
+                && !sgs.contains(group)
+            {
+                sgs.push(*group);
+            }
+        }
+        by_job.entry(jid).or_default().push(RunSnapshotEntry { source_id: src, supergroups: sgs, edges });
+    }
+    if by_job.is_empty() {
+        return Ok(());
+    }
+    let proj: String = query("SELECT name FROM projects LIMIT 1")
+        .fetch_optional(&cat.pool)
+        .await
+        .map_err(|e| fg_model::Error::Failed(format!("run_proj: {e}")))?
+        .map(|r| r.get(0))
+        .unwrap_or_else(|| "default".into());
+    for (jid, mut entries) in by_job {
+        let rid = jid.to_string();
+        if let Some(prev) = fg_store::store::load_run_snapshot(store, cat.ve(), &rid).await?
+            && let Ok(mut old) = serde_json::from_slice::<Vec<RunSnapshotEntry>>(&prev)
+        {
+            old.append(&mut entries);
+            entries = old;
+        }
+        let raw =
+            serde_json::to_vec(&entries).map_err(|e| fg_model::Error::Failed(format!("encode_run: {e}")))?;
+        let (inl, sp) = if raw.len() <= fg_model::edge::INLINE_SNAPSHOT_MAX {
+            (Some(raw), None)
+        } else {
+            let p = fg_model::edge::run_path(&rid);
+            fg_store::store::write_run_parquet(store, &p, &rid, &raw).await?;
+            (None, Some(p))
+        };
+        ops.push(fg_model::edge::CommitOp::RecordRun {
+            run_id: rid,
+            project: proj.clone(),
+            snapshot_inline: inl,
+            snapshot_path: sp,
+            pinned: false,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

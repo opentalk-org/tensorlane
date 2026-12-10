@@ -123,7 +123,8 @@ async fn load_group(st: &Store, base: &[String], sc: &SchemaRef, g: &GroupBindin
         };
         if let Some(b) = one_batch(bs)? {
             n_rows.get_or_insert(b.num_rows());
-            cols.insert(f.name().clone(), b.column(b.schema().index_of(f.name()).unwrap_or(0)).clone());
+            let idx = b.schema().index_of(f.name()).or_else(|_| b.schema().index_of("value")).unwrap_or(0);
+            cols.insert(f.name().clone(), b.column(idx).clone());
         }
     }
     let Some(rows) = n_rows else { return Ok(None) };
@@ -347,14 +348,13 @@ impl PartialAgg {
         (self.count > self.non_finite_count).then(|| self.sum / (self.count - self.non_finite_count) as f64)
     }
     pub fn merge(parts: &[PartialAgg]) -> PartialAgg {
-        let mut o = PartialAgg::default();
-        for p in parts {
+        parts.iter().fold(PartialAgg::default(), |mut o, p| {
             (o.count, o.sum, o.non_finite_count) =
                 (o.count + p.count, o.sum + p.sum, o.non_finite_count + p.non_finite_count);
             o.min = p.min.map_or(o.min, |m| Some(o.min.map_or(m, |c| c.min(m))));
             o.max = p.max.map_or(o.max, |m| Some(o.max.map_or(m, |c| c.max(m))));
-        }
-        o
+            o
+        })
     }
 }
 #[derive(Clone, Debug)]

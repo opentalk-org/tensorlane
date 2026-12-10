@@ -1,19 +1,27 @@
 //! Upload window / outbox (core-model §3, S23), live follower push (O-D5), and chain `Calls` host.
 
 use fg_link::{Link, Stream};
-use fg_model::ids::{FileId, GenId, TableId};
-use fg_model::wire::{ChainStart, Follower, Msg, Push, Round};
-use fg_model::{Error, Result};
+use fg_model::{
+    Error, Result,
+    ids::{FileId, GenId, TableId},
+    wire::{ChainStart, Follower, Msg, Push, Round},
+};
 use fg_store::objstore::Store;
-use futures::future::{BoxFuture, join_all};
-use futures::{StreamExt, TryStreamExt};
-use std::collections::{BTreeMap, VecDeque};
-use std::future::Future;
-use std::ops::Range;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
-use tokio::time::Instant;
+use futures::{
+    StreamExt, TryStreamExt,
+    future::{BoxFuture, join_all},
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    future::Future,
+    ops::Range,
+    sync::{Arc, Mutex, MutexGuard, Weak},
+    time::Duration,
+};
+use tokio::{
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
+    time::Instant,
+};
 
 #[derive(Clone)]
 pub struct Window {
@@ -375,7 +383,7 @@ pub(crate) async fn checkpoint(store: &Store, chains: &[ChainStart], hash: &str)
     let span = fg_model::formats::blob_span(&at);
     Ok(crate::storage::read_blob(store, span, 0..span.len).await?.to_vec())
 }
-
+pub(crate) use crate::feed::inbox::spawn_acks;
 #[cfg(test)]
 #[path = "tests/upload.rs"]
 mod tests;

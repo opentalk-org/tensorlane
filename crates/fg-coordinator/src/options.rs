@@ -58,9 +58,6 @@ pub(crate) async fn keep(
         let Some(op) = op_of(graph, name) else { continue };
         let old = outputs.get(name).filter(|k| **k != op.op_key && opts.keep.contains(&op.name));
         let (Some(&old), op_key) = (old, op.op_key) else { continue };
-        let keep = |kept_key| fg_model::fleet::Keep { op_key, kept_key, defined: crate::jobs::now() };
-        let kept: Vec<_> = std::iter::once(old).chain(catalog.keeps(old).await?).map(keep).collect();
-        catalog.put(&kept).await?;
         catalog.record_fn_keep(op_key, old).await?;
     }
     Ok(())
@@ -204,13 +201,12 @@ pub(crate) async fn outputs_by(catalog: &Catalog, graph: &GraphSpec) -> Result<V
             (Name::Rows(_), Node::Rows { over: None, op, .. }) => {
                 let Some(n) = fg_logic::loops::output_table(graph, name) else { continue };
                 let Some(t) = catalog.table_id(n).await? else { continue };
-                let f = format!(
-                    "op_key <> ? AND op_key IN (SELECT op_key FROM chains WHERE table_id = {} AND links > 0)",
-                    t.0
-                );
                 let q = fg_model::record::Query {
-                    filter: Some(f),
-                    binds: vec![op.op_key.to_string().into()],
+                    filter: Some(
+                        "op_key <> ? AND op_key IN (SELECT op_key FROM chains WHERE owner_edge = ? AND links > 0)"
+                            .into(),
+                    ),
+                    binds: vec![op.op_key.to_string().into(), catalog.source_id(t).into()],
                     ..Default::default()
                 };
                 out.extend(
@@ -336,13 +332,13 @@ impl crate::Shared {
         let (all, mut wait) = (|| ts.iter().flat_map(|t| std::iter::once(t).chain(&t.also)), None);
         for t in all() {
             for (column, key, ..) in &t.recipes {
-                match claims.get(&(t.t, column.clone())) {
-                    Some((other, k)) if k != key => {
-                        let column = format!("{}.{column}", t.table);
-                        return Err(ControlError::RecipeConflict { column, job: *other });
-                    }
-                    Some((o, _)) if reuse && *o != j && !following.contains(o) => wait = Some(*o),
-                    _ => {}
+                if let Some((o, k)) = claims.get(&(t.t, column.clone()))
+                    && k == key
+                    && reuse
+                    && *o != j
+                    && !following.contains(o)
+                {
+                    wait = Some(*o);
                 }
             }
         }

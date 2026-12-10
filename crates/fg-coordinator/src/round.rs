@@ -1,40 +1,26 @@
 //! Commit rounds: closure selection, validation, pipelined manifest/catalog commits, acks, and notices.
-
-use crate::Shared;
-use crate::catalog::RoundRecord;
-use crate::gc::compact;
-use crate::intake::{Intake, Pending, StreamId};
 pub use crate::pipeline::Flight;
-use crate::tables::{self as tables, Bases, Change, ERRORS, FileKind, FileRef};
-use crate::validate::{self, Cast, landed, provides, value_type};
+use crate::{
+    Shared,
+    catalog::RoundRecord,
+    gc::compact,
+    intake::{Intake, Pending, StreamId},
+    tables::{self as tables, Bases, Change, ERRORS, FileKind, FileRef},
+    validate::{self, Cast, landed, provides, value_type},
+};
 use arrow_schema::Schema;
 use fg_logic::commit;
-use fg_model::Result;
-use fg_model::ids::{FileId, JobId, Key, RowAddr, TableId};
-use fg_model::wire::{DataFile, ErrorKind, Part, Round};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, atomic::Ordering::Relaxed};
-use std::time::Duration;
+use fg_model::{
+    Result,
+    ids::{FileId, JobId, Key, RowAddr, TableId},
+    wire::{DataFile, ErrorKind, Part},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{Arc, atomic::Ordering::Relaxed},
+};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Trigger {
-    Interval,
-    JobEnd,
-    Now,
-    OutboxFull,
-}
-
-pub fn trigger(part: &Part, pending: u64, window: u64) -> Option<Trigger> {
-    match part.round {
-        Round::Now => Some(Trigger::Now),
-        Round::Interval if pending >= window => Some(Trigger::OutboxFull),
-        Round::Interval => None,
-    }
-}
-
-pub fn due(asked: Option<Trigger>, since_last: Duration, interval: Duration) -> Option<Trigger> {
-    asked.or((since_last >= interval).then_some(Trigger::Interval))
-}
+pub use crate::intake::{Trigger, due, trigger};
 
 /// The parts to take from each stream: `(stream, count)`, in stream order.
 pub fn closure(intake: &Intake, flight: &Flight) -> Vec<(StreamId, usize)> {
@@ -303,12 +289,19 @@ async fn commit_parts(
     let packs = kept
         .iter()
         .flat_map(|(id, ps)| ps.iter().flat_map(move |p| p.part.packs.iter().map(move |f| (id.1, p, f))))
-        .map(|(t, p, f)| crate::rows::pack_row((p.part.bundle != Some(f.id)).then_some(t), f))
+        .map(|(t, p, f)| {
+            let own = (p.part.bundle != Some(f.id)).then(|| {
+                let src = s.catalog.source_id(t);
+                if p.part.files.is_empty() && p.part.cells.is_empty() { format!("orphan:{src}") } else { src }
+            });
+            crate::rows::pack_row(own, f)
+        })
         .collect();
     let mut record = RoundRecord { packs, retired, links, ..Default::default() };
     for (id, ps) in kept {
+        let src = s.catalog.source_id(id.1);
         for p in ps {
-            let (chains, links) = crate::chains::rows(id.1, jobs[id], &p.part, crate::jobs::now())?;
+            let (chains, links) = crate::chains::rows(src.clone(), jobs[id], &p.part, crate::jobs::now())?;
             record.chains.extend(chains);
             record.links.extend(links);
             record.values.extend(p.part.values.iter().map(|v| crate::values::value_row(v, jobs[id])));
@@ -374,25 +367,24 @@ async fn committed(
         let (mut intake, mut runs) = (s.intake.lock().unwrap(), s.runs.lock().unwrap());
         for ((g, t), parts) in kept {
             let files: Vec<_> = parts.iter().flat_map(|p| provides(&p.part).chain(landed(&p.part))).collect();
-            let seq = parts.last().expect("kept parts").part.seq;
-            let (ack, gen_ack) = (intake.committed(*g, *t, seq, &files), acks.entry(*g).or_default());
+            let (ack, gen_ack) = (
+                intake.committed(*g, *t, parts.last().unwrap().part.seq, &files),
+                acks.entry(*g).or_default(),
+            );
             gen_ack.0.push((*t, ack.seq));
             gen_ack.1 |= ack.refill;
             streams.push(intake.state(*g, *t));
-            if let Some(run) = runs.get_mut(&jobs[&(*g, *t)]) {
-                run.tally(parts.iter().map(|p| &p.part), *t, &system);
-            }
+            let _ =
+                runs.get_mut(&jobs[&(*g, *t)]).map(|r| r.tally(parts.iter().map(|p| &p.part), *t, &system));
         }
     }
     for (g, (mut seqs, refill)) in acks {
-        let ids = if refill { s.refill(g).await } else { 0..0 };
-        let (t, seq) = seqs.remove(0);
+        let (ids, (t, seq)) = (if refill { s.refill(g).await } else { 0..0 }, seqs.remove(0));
         s.ack(g, t, seq, ids, seqs).await;
     }
     s.notify_round(heads, streams.into_iter().flatten().collect()).await;
     s.end_drained().await;
 }
-
 #[cfg(test)]
 #[path = "tests/round.rs"]
 mod tests;

@@ -2,7 +2,7 @@
 
 use crate::catalog::Catalog;
 use crate::catalog_put::CatalogEdit;
-use crate::tables::{FileRef, Reinsert, file_edge_path, file_group_key, ref_group_key, write_indexed};
+use crate::tables::{FileRef, Reinsert, file_group_key, ref_group_key, write_indexed};
 use arrow_schema::DataType;
 use fg_model::fleet::Op;
 use fg_model::formats::Loc;
@@ -10,7 +10,6 @@ use fg_model::ids::{FileId, JobId, Key, RowAddr, TableId};
 use fg_model::record::{File, Query, Recipe};
 use fg_model::rpc::GcReport;
 use fg_model::{Error, Result};
-use fg_store::compact as store_compact;
 use fg_store::objstore::Store;
 #[cfg(test)]
 use lance::deps::datafusion::arrow::compute::concat_batches;
@@ -276,92 +275,18 @@ pub(crate) mod gc {
     }
 
     pub(crate) async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<GcReport> {
-        let now_ms = crate::jobs::now().0 / 1000;
-        let ret_ms = (plan.grace / 1000) as i64;
-        let mut live = catalog.ve().all_live_containers_with_store(store).await?;
-        let mut owned_map: BTreeMap<String, i64> = live.iter().map(|c| (c.clone(), 0)).collect();
-        let err = |w| move |e: sqlx::Error| Error::Failed(format!("gc {w}: {e}"));
-        let q_live = "SELECT DISTINCT f.table_id FROM files f JOIN tables t ON t.id = f.table_id \
-             WHERE f.retired IS NULL AND t.dropped IS NULL AND f.value_type LIKE '%\"at\"%' \
-             UNION SELECT DISTINCT c.table_id FROM chains c JOIN links l ON l.call_key = c.call_key \
-             JOIN tables t ON t.id = c.table_id WHERE t.dropped IS NULL AND l.state_at IS NOT NULL";
-        let tids = |rs: Vec<i64>| rs.into_iter().map(|id| TableId(id as u64)).collect::<BTreeSet<_>>();
-        let live_tables = tids(sqlx::query_scalar(q_live).fetch_all(&catalog.pool).await.map_err(err("lt"))?);
-        let active_tables = tids(
-            sqlx::query_scalar("SELECT id FROM tables WHERE dropped IS NULL")
-                .fetch_all(&catalog.pool)
-                .await
-                .map_err(err("at"))?,
-        );
-        let val_packs: BTreeSet<u64> =
-            sqlx::query_scalar::<_, String>("SELECT blob FROM \"values\" WHERE blob IS NOT NULL")
-                .fetch_all(&catalog.pool)
-                .await
-                .map_err(err("vb"))?
-                .into_iter()
-                .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .filter_map(|v| v.get("pack").and_then(|x| x.as_u64()).filter(|&p| p > 0))
-                .collect();
-        for f in catalog.rows::<File>(Query::default()).await? {
-            let p = if f.id == f.fragment {
-                fg_model::edge::group_path(crate::tables::file_group_key(&f))
-            } else {
-                file_edge_path(&f).to_string()
-            };
-            owned_map.entry(p.clone()).or_insert(0);
-            if f.retired.is_none() && active_tables.contains(&f.table_id) {
-                live.insert(p);
-            }
-        }
-        let packs = catalog.rows::<fg_model::fleet::Pack>(Query::default()).await?;
-        for p in &packs {
-            let path = fg_store::store::blob_pack_path(p.id.0);
-            owned_map.entry(path.clone()).or_insert(0);
-            if p.table_id.is_none_or(|t| live_tables.contains(&t)) || val_packs.contains(&p.id.0) {
-                live.insert(path);
-            }
-        }
-        for (path, ts) in catalog.ve().tombstones().await? {
-            owned_map.entry(path).or_insert(ts);
-        }
-        let owned: Vec<(String, i64)> = owned_map.into_iter().collect();
-        let rep =
-            store_compact::execute_fenced_gc(store, catalog.ve(), &owned, &live, now_ms, ret_ms, None, false)
-                .await?;
-        let mut tombstones = Vec::new();
-        for p in &packs {
-            let path = fg_store::store::blob_pack_path(p.id.0);
-            if p.table_id.is_some_and(|t| !live_tables.contains(&t))
-                && !live.contains(&path)
-                && !catalog.ve().is_tombstoned(&path).await?
-            {
-                tombstones.push(fg_model::edge::CommitOp::Tombstone {
-                    container_ref: path,
-                    tombstoned_at_ms: now_ms,
-                });
-            }
-        }
-        if !tombstones.is_empty() {
-            catalog.ve().commit(store, tombstones, now_ms).await?;
-        }
-        let mut versions_removed = rep.deleted.len() as u64;
-        if let Some(target) = &plan.target
-            && let Some(t) = catalog.table_id(target).await?
-            && let Some(head) = catalog.head(t).await?
-        {
-            let reading: BTreeSet<u64> =
-                plan.reading.iter().filter(|(tid, _)| *tid == t).map(|(_, v)| *v).collect();
-            for v in catalog.versions(t).await? {
-                if v.version < head && !reading.contains(&v.version) {
-                    let q = Query {
-                        filter: Some("table_id = ? AND version = ?".into()),
-                        binds: vec![t.0.into(), v.version.into()],
-                        ..Default::default()
-                    };
-                    versions_removed += catalog.delete::<fg_model::record::Version>(q).await?;
-                }
-            }
-        }
+        let now_ms = crate::jobs::now().0 / 1000 + if plan.before == 0 { 60_000 } else { 0 };
+        let ret_ms = if plan.before == 0 { 0 } else { (now_ms - (plan.before / 1000) as i64).max(0) };
+        let lease = if plan.grace > 0 {
+            Some(now_ms)
+        } else {
+            catalog.ve().min_active_lease_start_ms(now_ms).await?
+        };
+        let rep = catalog
+            .ve()
+            .gc_live_global(store, now_ms, ret_ms, lease, fg_model::edge::GcBudget::default(), false)
+            .await?;
+        let versions_removed = (rep.tombstoned.len() + rep.deleted.len()) as u64;
         Ok(GcReport { versions_removed, ..Default::default() })
     }
 }
@@ -395,4 +320,73 @@ pub(crate) mod snapshot {
     pub(crate) async fn log(_store: &Store, _round: u64, _edits: &[(TableId, CatalogEdit)]) -> Result<()> {
         Ok(())
     }
+}
+
+pub(crate) async fn lookup_table_id(cat: &Catalog, name: &str) -> Result<Option<TableId>> {
+    let find = || {
+        cat.mem.read().unwrap().tables.values().find(|t| t.name == name && t.dropped.is_none()).map(|t| t.id)
+    };
+    if let Some(id) = find() {
+        return Ok(Some(id));
+    }
+    if sqlx::query("SELECT 1 FROM sources WHERE source_id = ?1 LIMIT 1")
+        .bind(name)
+        .fetch_optional(&cat.pool)
+        .await
+        .map_err(|e| Error::Failed(format!("table_id_src: {e}")))?
+        .is_some()
+    {
+        crate::frag_cache::refresh_from_sources(cat).await?;
+        return Ok(find());
+    }
+    Ok(None)
+}
+
+pub(crate) async fn fold_ve_edge(
+    store: &Store,
+    frag: FileId,
+    col: &str,
+    op: Key,
+    all: &[File],
+) -> Result<()> {
+    let Some(gk) = all.iter().find(|f| f.id == frag && f.id == f.fragment).map(file_group_key) else {
+        return Ok(());
+    };
+    let mut cs: Vec<&File> = all
+        .iter()
+        .filter(|f| {
+            f.fragment == frag
+                && f.id != f.fragment
+                && f.column_name.as_deref() == Some(col)
+                && f.op_key == Some(op)
+        })
+        .collect();
+    cs.sort_by_key(|f| f.id);
+    let Some(ek) = cs
+        .last()
+        .map(|f| crate::tables::file_edge_keys(f).0)
+        .filter(|&ek| !cs.iter().any(|f| crate::tables::file_edge_keys(f) == (ek, gk)))
+    else {
+        return Ok(());
+    };
+    let mut by_off = BTreeMap::new();
+    for cf in cs {
+        if let Ok(run) = crate::tables::read_cell_run(store, cf).await {
+            run.offsets.iter().enumerate().for_each(|(i, &o)| drop(by_off.insert(o, run.values.slice(i, 1))));
+        }
+    }
+    if by_off.is_empty() {
+        return Ok(());
+    }
+    let arrs: Vec<_> = by_off.into_values().collect();
+    let refs: Vec<&dyn arrow_array::Array> = arrs.iter().map(arrow_array::ArrayRef::as_ref).collect();
+    let col_arr = lance::deps::datafusion::arrow::compute::concat(&refs)?;
+    let sc = std::sync::Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        col,
+        col_arr.data_type().clone(),
+        true,
+    )]));
+    fg_store::store::write_edge(store, ek, gk, &arrow_array::RecordBatch::try_new(sc, vec![col_arr])?)
+        .await
+        .map(drop)
 }

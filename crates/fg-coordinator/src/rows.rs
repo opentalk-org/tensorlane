@@ -290,9 +290,9 @@ pub(crate) fn positions(rows: &RecordBatch) -> Result<Vec<Pos>> {
     Pos::from_arrow(pos.ok_or_else(|| Error::Corrupt("rows without _pos".into()))?)
 }
 
-pub(crate) fn pack_row(table_id: Option<TableId>, f: &fg_model::part::PackFile) -> fg_model::fleet::Pack {
+pub(crate) fn pack_row(owner_ref: Option<String>, f: &fg_model::part::PackFile) -> fg_model::fleet::Pack {
     let (id, size, tail_start, tail_end) = (f.id, f.size, f.tail.start, f.tail.end);
-    fg_model::fleet::Pack { id, table_id, size, tail_start, tail_end, version: 0 }
+    fg_model::fleet::Pack { id, owner_ref, size, tail_start, tail_end, version: 0 }
 }
 
 async fn put_rewritten(
@@ -311,7 +311,7 @@ async fn put_rewritten(
     catalog.put(&[f]).await?;
     sqlx::query("UPDATE sources SET group_hash = ?1 WHERE source_id = ?2 AND seq = ?3")
         .bind(gh.to_string())
-        .bind(format!("t{}", t.0))
+        .bind(catalog.source_id(t))
         .bind(fid)
         .execute(catalog.ve().pool())
         .await

@@ -84,19 +84,19 @@ That is 5 RTT. `p.run` returns the job id after 1 RTT. In local mode only steps 
 
 | id | plain | minimum (hops) | target | RTT | cold | gap |
 | --- | --- | --- | --- | --- | --- | --- |
-| `run.submit.local` | 0 · 0 | plan from the catalog and head cache; tx (job, recipes, generation, blocks, ids) | G3 tx1 M1 | 0 / 0 | — | VE submit (G3 tx1 M1) |
+| `run.submit.local` | 0 · 0 | plan from the catalog and head cache; tx (job, recipes, generation, blocks, ids) | G1 tx1 M1 | 0 / 0 | — | VE submit (G1 tx1 M1) |
 | `run.submit.cluster` | 0 · 0 | submit 1 | tx1 M1 | 1 / 1 | — | +1 vs plain: the coordinator holds the plan |
-| `run.cold.local` | G1 P1 · 2 | read 1 → f → cell-run PUT ‖ records 1 → records manifest 1 | G3 P2 tx3 M7 | 3 / 3 | — | VE cold run (G3 P2 tx3 M7) |
+| `run.cold.local` | G1 P1 · 2 | read 1 → f → cell-run PUT ‖ records 1 → `_commits/` PUT 1 | G3 P3 tx3 M7 | 3 / 3 | — | VE cold run (G3 P3 tx3 M7) |
 | `run.cold.cluster` | G1 P1 · 3 | steps 1–8 | G1 P4 tx2 M4 | 5 / 5 | — | +2 vs plain: placement and one commit point |
 | `run.warm.local` | 0 · 0 | coverage decides at the coordinator; no lease | tx1 | 0 / 0 | — | none |
 | `run.warm.cluster` | 0 · 1 | submit 1, whose reply carries the terminal state | tx1 | 1 / 1 | — | none |
-| `run.1pct.local` | G1 P1 · 2 | coverage skips `f1`; read `f2` 1 → probe R runs 0 → f → PUT 1 → round 1 | G4 P2 tx3 M7 | 3 / 3 | +1 · G R | VE 1pct run (G4 P2 tx3 M7) |
+| `run.1pct.local` | G1 P1 · 2 | coverage skips `f1`; read `f2` 1 → probe R runs 0 → f → PUT 1 → `_commits/` PUT 1 | G5 P3 tx3 M7 | 3 / 3 | +1 · G R | VE 1pct run (G5 P3 tx3 M7) |
 | `run.1pct.cluster` | G1 P1 · 4 | steps 1–8 + probe | G1 P3 tx2 M4 | 5 / 5 | +1 · G R | plain probes its cache table (+1); a rerun of unchanged code ships no bundle (stored once, at `run.cold`) |
-| `run.chain.local` | G1 P1 · 2 | read 1 → f → g in one lease → 2 runs ‖ 1 → round 1 | G3 P3 tx3 M7 | 3 / 3 | — | VE chain run (G3 P3 tx3 M7) |
+| `run.chain.local` | G1 P1 · 2 | read 1 → f → g in one lease → 2 runs ‖ 1 → `_commits/` PUT 1 | G3 P4 tx3 M7 | 3 / 3 | — | VE chain run (G3 P4 tx3 M7) |
 | `run.chain.cluster` | G1 P1 · 3 | steps 1–8 | G1 P5 tx3 M4 | 5 / 5 | — | as above; `g` lives in the module `run.cold` shipped, so its bundle is stored. +1 P and +1 tx: two cold workers put the job's first round over 2 s after its submit, so the submit's rows go to the edit log first (contracts.md #16) |
 | `run.fanin.local` | G2 P1 · 2 | read `a` ‖ `b` 1 → f → fragment PUT 1 → round 1 | G5 P3 tx2 M4 | 3 / 3 | — | VE commit-log + 3 PUTs |
 | `run.fanin.cluster` | G2 P1 · 3 | steps 1–8 | G2 P4 tx2 M4 | 5 / 5 | — | as above |
-| `run.first.local` | G1 P1 · 2 | read first page 1 → batch → PUT 1 → round 1 | G3 P2 tx3 M7 | 3 / 3 + interval | +1 · G R | VE first run (G3 P2 tx3 M7) |
+| `run.first.local` | G1 P1 · 2 | read first page 1 → batch → PUT 1 → `_commits/` PUT 1 | G3 P3 tx3 M7 | 3 / 3 + interval | +1 · G R | VE first run (G3 P3 tx3 M7) |
 | `run.first.cluster` | G1 P1 · 3 | steps 1–8 | G1 P4 tx2 M4 | 5 / 5 + interval | +1 · G R | as above |
 | `job.wait.local` | 0 · 0 | in process | — | 0 / 0 | — | none |
 | `job.wait.cluster` | 0 · 0 | ½ after the last commit, or 1 after the job ended | — | 1 / 1 | — | +1 vs a synchronous script |
@@ -142,9 +142,9 @@ The fixtures are:
 
 | id | plain | minimum (hops) | target | RTT | cold | gap |
 | --- | --- | --- | --- | --- | --- | --- |
-| `follow.append.local` | P2 · 2 | append PUTs 1 → node reads `f2` 1 → f → PUT 1 → round 1 | G3 P4 tx2 M5 | 3 / 4 + interval | — | VE follow append (G3 P4 tx2 M5) |
+| `follow.append.local` | P2 · 2 | append PUTs 1 → node reads `f2` 1 → f → PUT 1 → `_commits/` PUT 1 | G5 P5 tx2 M5 | 3 / 4 + interval | — | VE follow append (G5 P5 tx2 M5) |
 | `follow.append.cluster` | P2 · 5.5 | ½ → 1 → notice ½ → 1 → PUT 1 → publish ½ → round 1 → notice ½ | G1 P6 tx2 M4 | 5 / 6 + interval | — | as above |
-| `follow.views5.local` | G1 P5 · 2 | as `follow.append`; Z-set deltas pass 5 views in memory; one round commits all 5 | G8 P10 tx3 M16 | 3 / 4 + interval | — | VE follow 5 views (G8 P10 tx3 M16) |
+| `follow.views5.local` | G1 P5 · 2 | as `follow.append`; Z-set deltas pass 5 views in memory; one round commits all 5 + `_commits/` | G10 P11 tx3 M16 | 3 / 4 + interval | — | VE follow 5 views (G10 P11 tx3 M16) |
 | `follow.views5.cluster` | G1 P5 · 5.5 | as `follow.append` | G1 P16 tx2 M14 | 5 / 6 + interval | — | as above |
 | `blob.cached.local` | 0 · 0 | worker → node disk cache | — | 0 / 0 (< 1 ms) | — | none |
 | `blob.cached.cluster` | 0 · 0 | as local | — | 0 / 0 (< 1 ms) | — | none |
@@ -169,7 +169,7 @@ The fixtures are:
 | `node.loss.cluster` | G1 P1 · 3 + detect | lease expiry → Fence ½ → relet ½ → read to V 1 → PUT 1 → publish ½ → round 1 → notice ½ | G1 P4 tx2 M5 | 5 / 5 + detect | — | none; the consumer's return to the live tail adds 1 round |
 | `restore.local` | 0 · 0 | lock ‖ GET `head.json` 1 → snapshot 1 → LIST round log 1 → GET newer rounds 1 | G1 P1 | 4 / 5 + TTL | — | VE snapshot restore (G1 P1) |
 | `restore.cluster` | 0 · 1 | Postgres is durable; lock PUT 1 | P1 | 1 / 1 + TTL | — | none |
-| `gc.local` | 0 · 0 | dead files from catalog records, orphans from granted id ranges → DeleteObjects 1 | tx10 | 1 / 1 | — | VE inline deletions (D0, 10 version deletes) |
+| `gc.local` | 0 · 0 | 2-phase fenced `gc_live_global` lists 9 VE prefixes | L9 | 1 / 1 | — | VE fenced GC (L9, 0 legacy tx) |
 | `gc.cluster` | 0 · 0 | grant ½ → tx → delete 1 → publish ½ | D1 tx1 M3 | 2 / 2 | — | plain uses a lifecycle rule |
 | `compact.local` | G8 P1 · 2 | 8 fragments ‖ cell runs 1 → fragment ‖ folded run 1 → manifest 1 | G27 P3 tx1 M3 | 3 / 3 | — | VE compaction + cell remapping (P3 tx1 M3) |
 | `compact.cluster` | G8 P1 · 3 | grant ½ → as local 3 → publish ½ | G16 P3 tx1 M3 | 4 / 4 | — | none |

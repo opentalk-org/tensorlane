@@ -234,11 +234,10 @@ pub(crate) async fn ve_plan_all_done(
     use fg_logic::ir::{Name, Node};
     use fg_model::ids::{Domain, Key};
     let (km, tbl) = (cat.ve().keep_map().await?, names.first().and_then(|n| n.table()).unwrap_or(""));
-    let src =
-        graph.ve_tables.get(tbl).map(|v| v.source_id.clone()).unwrap_or_else(|| format!("t{}", table.0));
+    let src = graph.ve_tables.get(tbl).map(|v| v.source_id.clone()).unwrap_or_else(|| cat.source_id(table));
     let mut sgs = cat.ve().source_groups(&src).await?;
-    if sgs.is_empty() && src != format!("t{}", table.0) {
-        sgs = cat.ve().source_groups(&format!("t{}", table.0)).await?;
+    if sgs.is_empty() {
+        sgs = cat.ve().source_groups(&cat.source_id(table)).await?;
     }
     if columns.is_empty() || sgs.is_empty() {
         return Ok(false);
@@ -322,77 +321,7 @@ pub(crate) fn numeric_stats(rows: &arrow_array::RecordBatch) -> Vec<(String, f64
         .collect()
 }
 
-pub(crate) async fn stage_run_snapshots(
-    store: &fg_store::objstore::Store,
-    cat: &crate::catalog::Catalog,
-    advances: &[crate::catalog::Advance],
-    ops: &mut Vec<fg_model::edge::CommitOp>,
-) -> fg_model::Result<()> {
-    use fg_model::ids::Key;
-    use sqlx::{Row, query};
-    let mut by_job: std::collections::BTreeMap<fg_model::ids::JobId, Vec<fg_model::edge::RunSnapshotEntry>> =
-        Default::default();
-    for a in advances {
-        let Some(jid) = a.job else { continue };
-        let src = format!("t{}", a.table.0);
-        let sgs = cat.ve().source_groups(&src).await?;
-        let mut edges: Vec<(String, Key)> = a
-            .files
-            .iter()
-            .filter(|f| f.id != f.fragment)
-            .map(|f| (crate::tables::file_edge_path(f).to_string(), f.op_key.unwrap_or_default()))
-            .collect();
-        for r in query("SELECT id FROM packs WHERE table_id = ?1")
-            .bind(a.table)
-            .fetch_all(&cat.pool)
-            .await
-            .map_err(|e| fg_model::Error::Failed(format!("run_packs: {e}")))?
-        {
-            edges.push((fg_store::store::blob_pack_path(r.get::<i64, _>(0) as u64), Key::default()));
-        }
-        let supergroups = sgs.into_iter().map(|g| g.group).collect();
-        by_job.entry(jid).or_default().push(fg_model::edge::RunSnapshotEntry {
-            source_id: src,
-            supergroups,
-            edges,
-        });
-    }
-    if by_job.is_empty() {
-        return Ok(());
-    }
-    let proj: String = query("SELECT name FROM projects LIMIT 1")
-        .fetch_optional(&cat.pool)
-        .await
-        .map_err(|e| fg_model::Error::Failed(format!("run_proj: {e}")))?
-        .map(|r| r.get(0))
-        .unwrap_or_else(|| "default".into());
-    for (jid, mut entries) in by_job {
-        let rid = jid.to_string();
-        if let Some(prev) = fg_store::store::load_run_snapshot(store, cat.ve(), &rid).await?
-            && let Ok(mut old) = serde_json::from_slice::<Vec<fg_model::edge::RunSnapshotEntry>>(&prev)
-        {
-            old.append(&mut entries);
-            entries = old;
-        }
-        let raw =
-            serde_json::to_vec(&entries).map_err(|e| fg_model::Error::Failed(format!("encode_run: {e}")))?;
-        let (inl, sp) = if raw.len() <= fg_model::edge::INLINE_SNAPSHOT_MAX {
-            (Some(raw), None)
-        } else {
-            let p = fg_model::edge::run_path(&rid);
-            fg_store::store::write_run_parquet(store, &p, &rid, &raw).await?;
-            (None, Some(p))
-        };
-        ops.push(fg_model::edge::CommitOp::RecordRun {
-            run_id: rid,
-            project: proj.clone(),
-            snapshot_inline: inl,
-            snapshot_path: sp,
-            pinned: false,
-        });
-    }
-    Ok(())
-}
+pub(crate) use crate::indexes::stage_run_snapshots;
 pub(crate) use crate::stage::empty_provider;
 #[cfg(test)]
 #[path = "tests/placement.rs"]

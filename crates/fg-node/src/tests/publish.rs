@@ -7,6 +7,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, Int64Array, StringArray};
 use fg_link::{Carrier, Faults, Link, pair};
 use fg_model::ids::{GenId, Key, TableId, ids_schema};
+use fg_model::wire::Msg;
 use fg_model::wire::{DataFile, ErrorKind, Landed, Refused};
 use futures::future::BoxFuture;
 use std::time::Duration;

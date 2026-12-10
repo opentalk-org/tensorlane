@@ -71,15 +71,24 @@ async fn query_store_and_plan(
     store_uri: &str,
 ) -> Result<(Vec<StoreTableInfo>, PlanReport)> {
     let mut store_tables = Vec::new();
-    if let Ok(batches) = client.sql("SELECT name, kind, rows FROM fg.tables").await {
+    let mut view_defs: BTreeMap<String, String> = BTreeMap::new();
+    if let Ok(batches) = client.sql("SELECT name, kind, rows, options FROM fg.tables").await {
         for b in &batches {
-            let names = b.column(0).as_string::<i32>();
-            let kinds = b.column(1).as_string::<i32>();
+            let (names, kinds, opts) = (
+                b.column(0).as_string::<i32>(),
+                b.column(1).as_string::<i32>(),
+                b.column(3).as_string::<i32>(),
+            );
             for i in 0..b.num_rows() {
                 if !names.is_null(i) {
+                    let name = names.value(i).to_owned();
+                    let kind = if kinds.is_null(i) { "table".into() } else { kinds.value(i).to_owned() };
+                    if kind == "view" && !opts.is_null(i) {
+                        view_defs.insert(name.clone(), opts.value(i).to_owned());
+                    }
                     store_tables.push(StoreTableInfo {
-                        name: names.value(i).to_owned(),
-                        kind: if kinds.is_null(i) { "table".into() } else { kinds.value(i).to_owned() },
+                        name,
+                        kind,
                         rows: read_opt_i64(b.column(2).as_ref(), i),
                         ..Default::default()
                     });
@@ -87,7 +96,62 @@ async fn query_store_and_plan(
             }
         }
     }
-    let mut stored_recipes = load_stored_view_keys(store_uri, Some(lowered), &mut store_tables).await;
+    let mut versions_by_name: BTreeMap<String, Vec<(u64, i64)>> = BTreeMap::new();
+    if let Ok(batches) =
+        client.sql("SELECT table_name, version, CAST(committed AS BIGINT) FROM fg.versions").await
+    {
+        for b in &batches {
+            let ts = b.column(0).as_string::<i32>();
+            for i in 0..b.num_rows() {
+                if !ts.is_null(i)
+                    && let Some(ver) = read_opt_i64(b.column(1).as_ref(), i)
+                {
+                    let comm = read_opt_i64(b.column(2).as_ref(), i).unwrap_or(0);
+                    versions_by_name.entry(ts.value(i).to_owned()).or_default().push((ver as u64, comm));
+                }
+            }
+        }
+    }
+    let mut stored_recipes = Vec::new();
+    for st in &mut store_tables {
+        let latest = versions_by_name.get(&st.name).and_then(|v| v.last()).copied();
+        let mut inp = BTreeMap::new();
+        if let Some(def) = view_defs.get(&st.name)
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(def)
+        {
+            if let Some(sql) = v.get("sql").and_then(|s| s.as_str()) {
+                let params = v.get("params").and_then(|s| s.as_str()).unwrap_or("{}");
+                stored_recipes.push((st.name.clone(), String::new(), sql_view_key(sql, params)));
+            }
+            let mut reads: Vec<String> = v
+                .get("reads")
+                .and_then(|r| r.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default();
+            if reads.is_empty()
+                && let Some(fg_logic::ir::Node::View { sql, .. }) =
+                    lowered.graph.nodes.get(&fg_logic::ir::Name::View(st.name.clone()))
+            {
+                for k in versions_by_name.keys() {
+                    if k != &st.name && sql.contains(k.as_str()) {
+                        reads.push(k.clone());
+                    }
+                }
+            }
+            if let Some((_, lv_comm)) = latest {
+                for r in &reads {
+                    if let Some(svs) = versions_by_name.get(r.as_str())
+                        && let Some(&(sv_ver, _)) = svs.iter().rev().find(|(_, c)| *c <= lv_comm)
+                    {
+                        inp.insert(r.clone(), sv_ver);
+                    }
+                }
+            }
+        }
+        st.version = latest.map(|(v, _)| v);
+        st.input_versions = inp;
+    }
+    let _ = store_uri;
     if let Ok(batches) = client.sql("SELECT table_name, column_name, key FROM fg.recipes").await {
         for b in &batches {
             let (ts, cs, ks) = (

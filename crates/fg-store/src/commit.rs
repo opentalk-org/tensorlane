@@ -235,8 +235,10 @@ impl StoreCatalog {
         use CommitOp::*;
         macro_rules! ex { ($sql:expr $(, $a:expr)*) => {{ query($sql)$(.bind($a))*.execute(&mut *tx).await.ctx("ve")?; }}; }
         macro_rules! rep { ($t:literal, $v:literal $(, $a:expr)*) => { ex!(concat!("INSERT OR REPLACE INTO ", $t, " VALUES (", $v, ")"), $($a),*) }; }
-        let (src_ins, k) =
-            ("INSERT OR REPLACE INTO sources VALUES (?1,?2,?3,0,NULL,NULL)", |x: &Key| x.to_string());
+        let (src_ins, k) = (
+            "INSERT OR REPLACE INTO sources (source_id,seq,group_hash,del_seq,del_bitmap,del_ref) VALUES (?1,?2,?3,0,NULL,NULL)",
+            |x: &Key| x.to_string(),
+        );
         for op in &rec.ops {
             match op {
                 EpochFence { new_epoch: e, .. } => rep!("commit_meta", "'epoch',?1", *e as i64),
@@ -361,10 +363,10 @@ impl StoreCatalog {
             }
         }
         let u = "SELECT epack_ref FROM supergroup_epacks UNION ALL SELECT run_ref FROM key_map_runs \
-                 UNION ALL SELECT snapshot_path FROM runs WHERE snapshot_path IS NOT NULL AND pinned = 1 \
+                 UNION ALL SELECT snapshot_path FROM runs WHERE snapshot_path IS NOT NULL \
                  UNION ALL SELECT container_ref FROM external_pins";
         live.extend(self.all(u).await?.into_iter().map(|r| r.get::<String, _>(0)));
-        for r in self.all("SELECT run_id, snapshot_inline, snapshot_path FROM runs WHERE pinned = 1").await? {
+        for r in self.all("SELECT run_id, snapshot_inline, snapshot_path FROM runs").await? {
             if let Some(b) = match (r.get::<Option<Vec<u8>>, _>(1), r.get::<Option<String>, _>(2), store) {
                 (Some(b), _, _) => Some(b),
                 (None, Some(_), Some(st)) => vs::load_run_snapshot(st, self, &r.get::<String, _>(0)).await?,

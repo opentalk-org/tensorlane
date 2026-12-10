@@ -257,3 +257,27 @@ pub fn new_ctx() -> SessionContext {
 #[cfg(test)]
 #[path = "tests/functions.rs"]
 mod tests;
+
+pub(crate) fn pred_ok(
+    st: &fg_model::edge::GroupStats,
+    op: lance::deps::datafusion::logical_expr::Operator,
+    sv: &lance::deps::datafusion::common::ScalarValue,
+) -> bool {
+    use lance::deps::datafusion::{common::ScalarValue as Sv, logical_expr::Operator as Op};
+    fn r<T: PartialOrd>(lo: Option<&T>, hi: Option<&T>, op: Op, v: &T) -> bool {
+        match op {
+            Op::Gt => hi.is_none_or(|m| m > v),
+            Op::GtEq => hi.is_none_or(|m| m >= v),
+            Op::Lt => lo.is_none_or(|m| m < v),
+            Op::LtEq => lo.is_none_or(|m| m <= v),
+            Op::Eq => lo.is_none_or(|l| v >= l) && hi.is_none_or(|h| v <= h),
+            _ => true,
+        }
+    }
+    match sv {
+        Sv::Float64(Some(v)) => r(st.min_f64.as_ref(), st.max_f64.as_ref(), op, v),
+        Sv::Int64(Some(v)) => r(st.min_i64.as_ref(), st.max_i64.as_ref(), op, v),
+        Sv::Utf8(Some(s)) | Sv::Utf8View(Some(s)) => r(st.min_str.as_ref(), st.max_str.as_ref(), op, s),
+        _ => true,
+    }
+}

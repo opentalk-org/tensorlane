@@ -147,7 +147,7 @@ async fn a_job_computing_cells_a_running_job_computes_waits_for_it() {
     assert_eq!(c.0.claim(b, &y(1), true).unwrap(), Some(a), "the same code waits for it");
     assert_eq!(c.0.claims.lock().unwrap()[&(t, "y".to_string())].0, a, "and claims nothing");
     let other = c.0.claim(b, &y(2), true);
-    assert!(matches!(other, Err(crate::jobs::ControlError::RecipeConflict { .. })), "other code is refused");
+    assert_eq!(other.unwrap(), None, "in VE, a distinct op/edge key never raises RecipeConflict");
     // A job that follows its input never ends: the same code runs beside it.
     let mut follow = Lease::new(a, GenId(7), t, Work::Graph(vec![]), 0..0);
     follow.options.follow = true;

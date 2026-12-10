@@ -37,7 +37,10 @@ async fn a_rerun_starts_its_stored_chains_where_they_stopped() {
     publish.send(Msg::Part(Box::new(part))).await.unwrap();
     assert!(matches!(publish.recv().await, Ok(Some(Msg::Ack { seq: 1, .. }))));
     let stored = c.0.catalog.chains(&[call_key]).await.unwrap();
-    assert!(stored.len() == 1 && stored[0].table_id == table && stored[0].job == l.job, "{stored:?}");
+    assert!(
+        stored.len() == 1 && stored[0].owner_edge == c.0.catalog.source_id(table) && stored[0].job == l.job,
+        "{stored:?}"
+    );
     let ended = Ended { generation, last: vec![(table, 1)], outcome: Outcome::Done };
     stream.send(Msg::Ended(ended)).await.unwrap();
     c.wait(l.job).await.unwrap();
@@ -89,7 +92,7 @@ async fn a_warm_rerun_of_a_returned_stream_makes_no_lease() {
     let (kind, status) = (ChainKind::Stream, ChainStatus::Returned);
     let chain = fg_model::fleet::Chain {
         call_key,
-        table_id: r,
+        owner_edge: c.0.catalog.source_id(r),
         op_key,
         block: 0,
         kind,
@@ -187,7 +190,7 @@ async fn a_code_change_supersedes_the_old_keys_chains_rank_groups_too() {
     let (kind, status) = (ChainKind::Group, ChainStatus::Returned);
     let chain = fg_model::fleet::Chain {
         call_key,
-        table_id: r,
+        owner_edge: c.0.catalog.source_id(r),
         op_key: old,
         block: 0,
         kind,
@@ -259,8 +262,17 @@ async fn a_code_change_in_one_loop_member_restarts_every_member() {
         );
         c.0.catalog.put(&[serde_json::from_str::<fg_model::fleet::Op>(&op).unwrap()]).await.unwrap();
         let (kind, status, block, links, seed) = (ChainKind::Source, ChainStatus::Returned, 0, 1, 0);
-        let chain =
-            fg_model::fleet::Chain { call_key, table_id: t, op_key, block, kind, status, links, job, seed };
+        let chain = fg_model::fleet::Chain {
+            call_key,
+            owner_edge: c.0.catalog.source_id(t),
+            op_key,
+            block,
+            kind,
+            status,
+            links,
+            job,
+            seed,
+        };
         c.0.catalog.put(&[chain]).await.unwrap();
         let none = Key::default();
         let link = fg_model::fleet::LinkRow {
@@ -316,8 +328,17 @@ async fn a_value_streams_lease_carries_its_stored_chain() {
     c.cancel(submit().await).await;
     let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
     let (kind, status, block, links, seed) = (ChainKind::Stream, ChainStatus::Returned, 1, 1, 0);
-    let chain =
-        fg_model::fleet::Chain { call_key, table_id: t, op_key, block, kind, status, links, job, seed };
+    let chain = fg_model::fleet::Chain {
+        call_key,
+        owner_edge: c.0.catalog.source_id(t),
+        op_key,
+        block,
+        kind,
+        status,
+        links,
+        job,
+        seed,
+    };
     c.0.catalog.put(&[chain]).await.unwrap();
     let none = Key::default();
     let link = fg_model::fleet::LinkRow {

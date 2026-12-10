@@ -293,13 +293,7 @@ macro_rules! records {
 pub(crate) use records;
 
 records! {
-    Table: "tables" ["id"];
-    Head: "heads" ["table_id"];
-    Version: "versions" ["table_id", "version"];
-    Recipe: "recipes" ["table_id", "column_name", "op_key"];
     Job: "jobs" ["id"];
-    File: "files" ["id"];
-    Coverage: "coverage" ["table_id", "fragment", "column_name"];
 }
 
 #[cfg(test)]

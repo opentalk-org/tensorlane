@@ -20,8 +20,8 @@ pub(crate) type OptStr = Option<String>;
 
 pub(crate) async fn cmd_write(m: &ArgMatches, upsert: bool) -> Result<i32> {
     let verb = if upsert { "upsert" } else { "append" };
-    let (table, _) = resolve_mutable_table_target(req_str(m, "table"), verb)?;
-    let (inp, t) = (req_str(m, "json_input"), table.clone());
+    let (table, ptr) = resolve_mutable_table_target(req_str(m, "table"), verb)?;
+    let (inp, t) = (req_str(m, "json_input"), ptr.unwrap_or_else(|| table.clone()));
     let rd = |p| std::fs::read_to_string(p).map_err(|e| inv(format!("read {p}: {e}")));
     let text = if Path::new(inp).is_file() { rd(inp)? } else { inp.to_owned() };
     let batch = lane::json_to_batch(&text)?;
@@ -32,7 +32,8 @@ pub(crate) async fn cmd_write(m: &ArgMatches, upsert: bool) -> Result<i32> {
 }
 
 pub(crate) async fn cmd_delete(m: &ArgMatches) -> Result<i32> {
-    let (table, _) = resolve_mutable_table_target(req_str(m, "table"), "delete")?;
+    let (table, ptr) = resolve_mutable_table_target(req_str(m, "table"), "delete")?;
+    let table = ptr.unwrap_or(table);
     let (ids, where_pred) = (collect_strings(m, "id"), m.get_one::<String>("where").cloned());
     if ids.is_empty() && where_pred.is_none() {
         return Err(inv("fg table delete requires at least one --id or --where"));
@@ -269,7 +270,7 @@ pub(crate) async fn cmd_scoped_sql(m: &ArgMatches) -> Result<i32> {
     let fmt = crate::cli::Format::from_env(std::env::var("FG_SQL_FORMAT").ok().as_deref())?;
     let low = lane::lower_file_with_vars(&file, false, &[])?.1;
     let query = rewrite_scoped_tables(&sql, &low.table_names);
-    let rpc = Rpc::Sql { query, params: "null".into(), ir: None };
+    let rpc = Rpc::Sql { query, params: "null".into(), ir: Some(low.graph.encode()) };
     let (conn, _, _) = connect_for_lane_meta(m, &file, &[], true).await?;
     let batches = conn.rpc(rpc, vec![]).await?.1;
     let out = crate::cli::rows(fmt, &batches)?;

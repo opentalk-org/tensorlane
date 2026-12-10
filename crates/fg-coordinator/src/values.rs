@@ -21,7 +21,7 @@ use tokio::sync::OnceCell;
 
 /// The catalog row of the committed value `name`.
 pub(crate) async fn value_at(s: &crate::Shared, name: &str) -> Result<Option<ValueRow>> {
-    let q = Query { filter: Some("name = ?".into()), binds: vec![name.into()], ..Default::default() };
+    let q = Query { filter: Some("edge_hash = ?".into()), binds: vec![name.into()], ..Default::default() };
     Ok(s.catalog.rows::<ValueRow>(q).await?.into_iter().next())
 }
 
@@ -31,14 +31,14 @@ pub(crate) async fn read_value(s: &crate::Shared, row: ValueRow) -> Result<(Fiel
     let bytes = match (row.inline, &row.blob) {
         (Some(inline), _) => fg_deps_dylib::fg_deps::bytes::Bytes::from(inline),
         (None, blob) => {
-            let blob = blob.as_deref().ok_or_else(|| Error::Corrupt(format!("value {}", row.name)))?;
+            let blob = blob.as_deref().ok_or_else(|| Error::Corrupt(format!("value {}", row.edge_hash)))?;
             let span = fg_model::formats::blob_span(&s.blob_info(blob).await?.at);
             blobs::read(&s.store, span, 0..span.len).await?
         }
     };
     let mut read = StreamReader::try_new(std::io::Cursor::new(bytes), None)?;
-    let batch = read.next().ok_or_else(|| Error::Corrupt(format!("value {}: no rows", row.name)))??;
-    let i = batch.schema().index_of("value").map_err(|_| Error::Corrupt(row.name.clone()))?;
+    let batch = read.next().ok_or_else(|| Error::Corrupt(format!("value {}: no rows", row.edge_hash)))??;
+    let i = batch.schema().index_of("value").map_err(|_| Error::Corrupt(row.edge_hash.clone()))?;
     Ok((batch.schema().field(i).clone(), batch.column(i).clone()))
 }
 
@@ -67,8 +67,7 @@ pub(crate) fn value_row(v: &fg_model::part::ValueRecord, job: JobId) -> ValueRow
         ValueAt::Inline(bytes) => (None, Some(bytes.0.clone())),
     };
     ValueRow {
-        project_id: 1,
-        name: v.name.clone(),
+        edge_hash: v.name.clone(),
         op_key: v.op_key,
         call_key: v.call_key,
         blob,

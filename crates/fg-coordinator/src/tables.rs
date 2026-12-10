@@ -84,25 +84,13 @@ pub(crate) fn group_key(table: TableId, file: FileId) -> Key {
     Key::derive(Domain::Group, &[&table.0.to_le_bytes(), &file.0.to_le_bytes()])
 }
 
-pub(crate) fn group_obj_path(table: TableId, file: FileId) -> Path {
-    Path::from(group_path(group_key(table, file)))
-}
-
-pub(crate) fn edge_key(table: TableId, file: FileId) -> Key {
-    Key::derive(Domain::Cell, &[&table.0.to_le_bytes(), &file.0.to_le_bytes()])
-}
-
-pub(crate) fn edge_obj_path(table: TableId, file: FileId) -> Path {
-    Path::from(edge_path(edge_key(table, file), group_key(table, file)))
-}
-
 /// Maps logical fragment/cell/pack names (`f<id>`, `c<id>`, `p<id>`) to deterministic Value-Edge paths.
 pub(crate) fn file_path(_store: &Store, table: TableId, name: &str) -> Path {
     if let Some(id) = name.strip_prefix('f').and_then(|s| s.parse::<u64>().ok()) {
-        return group_obj_path(table, FileId(id));
+        return Path::from(group_path(group_key(table, FileId(id))));
     }
     if let Some(id) = name.strip_prefix('c').and_then(|s| s.parse::<u64>().ok()) {
-        return edge_obj_path(table, FileId(id));
+        return Path::from(edge_path(edge_key(table, FileId(id)), group_key(table, FileId(id))));
     }
     if let Some(id) = name.strip_prefix('p').and_then(|s| s.parse::<u64>().ok()) {
         return Path::from(store::blob_pack_path(id));
@@ -366,3 +354,9 @@ pub(crate) fn reg_versions(
         ],
     )
 }
+
+pub(crate) fn edge_key(table: TableId, file: FileId) -> Key {
+    Key::derive(Domain::Cell, &[&table.0.to_le_bytes(), &file.0.to_le_bytes()])
+}
+
+pub(crate) use crate::gc::fold_ve_edge;

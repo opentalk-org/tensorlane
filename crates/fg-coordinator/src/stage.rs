@@ -121,7 +121,7 @@ pub(crate) async fn stage(
             }
             (None, _) => 1,
         };
-        let src = format!("t{}", c.table.0);
+        let src = catalog.source_id(c.table);
         let is_sys = matches!(catalog.table_row(c.table).await, Ok(r) if r.kind == TableKind::System);
         let mut files = Vec::with_capacity(c.files.len());
         let mut rows = 0u64;
@@ -219,6 +219,7 @@ pub(crate) async fn stage(
                         recipes.iter().rev().find(|r| r.column_name == *column).map_or(*op_key, |r| r.recipe)
                     });
                     let files_read = crate::gc::keep::reads(column, *fragment, &recipes, &all_files);
+                    crate::tables::fold_ve_edge(store, *fragment, column, *op_key, &all_files).await?;
                     coverage.push(Coverage {
                         table_id: c.table,
                         fragment: *fragment,

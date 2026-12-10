@@ -269,22 +269,50 @@ pub async fn build_ve_table_spec(
         };
         let Some(eb) = bs.first() else { continue };
         let esc = eb.schema();
-        let Some(ef) = esc.fields().first() else { continue };
+        let Some(ef) = esc
+            .field_with_name(col)
+            .or_else(|_| esc.field_with_name("value"))
+            .ok()
+            .or_else(|| esc.fields().first().map(Arc::as_ref))
+        else {
+            continue;
+        };
         if !fields.iter().any(|f| f.name() == col) {
-            fields.push((**ef).clone().with_name(col));
+            fields.push(ef.clone().with_name(col));
         }
         edge_overrides.insert(col.clone(), crate::sql::EdgeSource::EdgeFile(eh));
     }
-    let groups = sgs
-        .into_iter()
-        .map(|sg| crate::sql::GroupBinding {
+    let rev_edges: std::collections::BTreeMap<String, String> =
+        vt.derived_edges.iter().map(|(c, eh)| (eh.to_string(), c.clone())).collect();
+    let mut groups = Vec::with_capacity(sgs.len());
+    for sg in sgs {
+        let mut stats = std::collections::BTreeMap::new();
+        for r in sqlx::query("SELECT edge_hash, min_val, max_val FROM group_stats WHERE group_hash=?1")
+            .bind(sg.group.to_string())
+            .fetch_all(cat.pool())
+            .await
+            .map_err(|e| Error::Failed(format!("ve_group_stats: {e}")))?
+        {
+            use sqlx::Row;
+            let k: String = r.get(0);
+            let col = rev_edges.get(&k).cloned().unwrap_or(k);
+            stats.insert(
+                col,
+                fg_model::edge::GroupStats {
+                    min_f64: Some(r.get(1)),
+                    max_f64: Some(r.get(2)),
+                    ..Default::default()
+                },
+            );
+        }
+        groups.push(crate::sql::GroupBinding {
             group: sg.group,
             del_bitmap: sg.del_bitmap,
             mask_bits: None,
-            stats: Default::default(),
+            stats,
             edge_overrides: edge_overrides.clone(),
-        })
-        .collect();
+        });
+    }
     Ok(Some(crate::sql::TableSpec { schema: Arc::new(arrow_schema::Schema::new(fields)), base_cols, groups }))
 }
 
@@ -309,6 +337,15 @@ pub async fn build_ve_run_spec(
     if !allow.is_empty() {
         spec.groups.retain(|g| allow.contains(&g.group));
     }
+    for (col_or_path, eh) in entry.edges {
+        if let Some(col) = vt.derived_edges.keys().find(|c| *c == &col_or_path)
+            && eh != fg_model::ids::Key::default()
+        {
+            for g in &mut spec.groups {
+                g.edge_overrides.insert(col.clone(), crate::sql::EdgeSource::EdgeFile(eh));
+            }
+        }
+    }
     Ok(Some(spec))
 }
 
@@ -321,7 +358,7 @@ pub async fn register_ve_tables(
     ve: &std::collections::BTreeMap<String, fg_model::edge::VeTableDef>,
     want: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<(Vec<String>, Vec<(String, String, String)>)> {
-    let mut views: Vec<(String, String, String)> = ve
+    let mut views: Vec<_> = ve
         .iter()
         .filter_map(|(n, vt)| vt.view_sql.as_ref().map(|s| (n.clone(), s.clone(), "{}".into())))
         .collect();
@@ -339,29 +376,7 @@ pub async fn register_ve_tables(
     Ok((names, views))
 }
 
-pub(crate) fn pred_ok(
-    st: &fg_model::edge::GroupStats,
-    op: lance::deps::datafusion::logical_expr::Operator,
-    sv: &lance::deps::datafusion::common::ScalarValue,
-) -> bool {
-    use lance::deps::datafusion::{common::ScalarValue as Sv, logical_expr::Operator as Op};
-    fn r<T: PartialOrd>(lo: Option<&T>, hi: Option<&T>, op: Op, v: &T) -> bool {
-        match op {
-            Op::Gt => hi.is_none_or(|m| m > v),
-            Op::GtEq => hi.is_none_or(|m| m >= v),
-            Op::Lt => lo.is_none_or(|m| m < v),
-            Op::LtEq => lo.is_none_or(|m| m <= v),
-            Op::Eq => lo.is_none_or(|l| v >= l) && hi.is_none_or(|h| v <= h),
-            _ => true,
-        }
-    }
-    match sv {
-        Sv::Float64(Some(v)) => r(st.min_f64.as_ref(), st.max_f64.as_ref(), op, v),
-        Sv::Int64(Some(v)) => r(st.min_i64.as_ref(), st.max_i64.as_ref(), op, v),
-        Sv::Utf8(Some(s)) | Sv::Utf8View(Some(s)) => r(st.min_str.as_ref(), st.max_str.as_ref(), op, s),
-        _ => true,
-    }
-}
+pub(crate) use crate::functions::pred_ok;
 
 #[cfg(test)]
 #[path = "tests/schema.rs"]

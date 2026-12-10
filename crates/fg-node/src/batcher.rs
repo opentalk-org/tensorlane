@@ -321,6 +321,31 @@ pub(crate) fn fit(batch: &arrow_array::RecordBatch) -> usize {
     (CALL_BYTES as u128 * batch.num_rows() as u128 / bytes as u128).max(1) as usize
 }
 
+pub(crate) fn lease_ve_maps(
+    lease: &fg_model::wire::Lease,
+    graph: &fg_logic::ir::GraphSpec,
+) -> (
+    std::collections::BTreeMap<fg_model::ids::FileId, (fg_model::ids::Key, u64)>,
+    std::collections::BTreeMap<String, fg_model::ids::Key>,
+) {
+    let gs = lease
+        .state
+        .files
+        .iter()
+        .filter(|f| f.id == f.fragment)
+        .map(|f| (f.id, (crate::storage::file_group_key(f), f.rows)))
+        .collect();
+    let es =
+        lease.heads.iter().find(|h| h.1 == lease.table).map(|h| format!("{}.", h.0)).map_or_default(|pfx| {
+            graph
+                .edge_hashes
+                .iter()
+                .filter_map(|(k, &v)| Some((k.strip_prefix(&pfx)?.to_owned(), v)))
+                .collect()
+        });
+    (gs, es)
+}
+
 #[cfg(test)]
 pub(crate) async fn commit_fragment(
     store: &fg_store::objstore::Store,

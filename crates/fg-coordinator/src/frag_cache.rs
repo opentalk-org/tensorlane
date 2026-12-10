@@ -1,14 +1,12 @@
 //! Incremental per-table fragment run, schema, and single-row `_id` lookup cache.
 
 use crate::catalog::Catalog;
-use crate::catalog_put::failed;
 use crate::tables::Run;
 use arrow_schema::{Field, Schema};
 use fg_model::Result;
 use fg_model::formats::Row;
 use fg_model::ids::{FileId, Key, TableId};
 use fg_store::objstore::Store;
-use sqlx::Row as SqlRow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
@@ -16,7 +14,6 @@ struct FragCache {
     head: u64,
     runs: Vec<Run>,
     schema: Option<Schema>,
-    last_json: Option<String>,
     singles: HashMap<Key, usize>,
     multis: Vec<usize>,
     indexed: usize,
@@ -47,101 +44,21 @@ impl Catalog {
         if cached_head == Some(h) {
             return Ok(());
         }
-        if let Some(ch) = cached_head
-            && h > ch
-        {
-            let any_ret: Option<(i64,)> = sqlx::query_as(
-                "SELECT 1 FROM files WHERE table_id = ?1 AND retired IS NOT NULL AND retired > ?2 AND retired <= ?3 LIMIT 1",
-            )
-            .bind(t.0 as i64)
-            .bind(ch as i64)
-            .bind(h as i64)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(failed("frag_delta_ret"))?;
-            if any_ret.is_none() {
-                let rows = sqlx::query(
-                    "SELECT id, tail_start, tail_end, value_type, extra FROM files WHERE table_id = ?1 AND id = fragment AND version > ?2 AND version <= ?3 AND (retired IS NULL OR retired > ?3) ORDER BY id",
-                )
-                .bind(t.0 as i64)
-                .bind(ch as i64)
-                .bind(h as i64)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(failed("frag_delta"))?;
-                let mut g = FRAG_CACHE.get_or_init(Default::default).lock().unwrap();
-                if let Some(c) = g.get_mut(&key).filter(|c| c.head == ch) {
-                    let mut ok = true;
-                    for r in rows {
-                        let extra: String = r.get(4);
-                        if extra.contains("ext_parquet") {
-                            ok = false;
-                            break;
-                        }
-                        let fid = FileId(r.get::<i64, _>(0) as u64);
-                        let (ts, te) = (r.get::<i64, _>(1) as u64, r.get::<i64, _>(2) as u64);
-                        let gh = serde_json::from_str::<Vec<fg_model::part::TailRun>>(&extra)
-                            .ok()
-                            .and_then(|rs| {
-                                rs.into_iter().find_map(|tr| match tr.map {
-                                    fg_model::part::MapKind::Group(k) => Some(k),
-                                    _ => None,
-                                })
-                            })
-                            .unwrap_or_else(|| crate::tables::group_key(t, fid));
-                        c.runs.push(Run {
-                            file: fid,
-                            path: object_store::path::Path::from(fg_model::edge::group_path(gh)),
-                            tail: ts..te,
-                        });
-                        if let Some(ref mut set) = c.known_ids {
-                            let wk = (key.0.clone(), t, fid);
-                            match WRITTEN_IDS.get_or_init(Default::default).lock().unwrap().remove(&wk) {
-                                Some(ks) if set.len() + ks.len() <= 2_000_000 => set.extend(ks),
-                                _ => c.known_ids = None,
-                            }
-                        }
-                        let vt: Option<String> = r.get(3);
-                        if vt.as_deref() != c.last_json.as_deref() {
-                            if let Some(ref json) = vt
-                                && let Ok(sc) = serde_json::from_str::<Schema>(json)
-                            {
-                                c.schema = Some(match c.schema.take() {
-                                    Some(prev) => merge_two_schemas(prev, sc),
-                                    None => sc,
-                                });
-                                c.last_json = vt;
-                            } else {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if ok {
-                        c.head = h;
-                        return Ok(());
-                    }
-                }
-            }
-        }
         let files = self.files(t, h).await?;
         let mut runs = Vec::new();
         let mut schemas = Vec::new();
         let mut seen_json = HashSet::new();
-        let mut last_json = None;
         for f in files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()) {
             let path =
                 object_store::path::Path::from(fg_model::edge::group_path(crate::tables::file_group_key(f)));
             runs.push(Run { file: f.id, path, tail: f.tail_start..f.tail_end });
             if let Some(meta) = fg_store::ext_parquet::parse_ext(f) {
                 schemas.push(fg_store::ext_parquet::table_schema(&meta)?.as_ref().clone());
-            } else if let Some(json) = f.value_type.as_deref() {
-                last_json = Some(json.to_owned());
-                if seen_json.insert(json)
-                    && let Ok(sc) = serde_json::from_str::<Schema>(json)
-                {
-                    schemas.push(sc);
-                }
+            } else if let Some(json) = f.value_type.as_deref()
+                && seen_json.insert(json)
+                && let Ok(sc) = serde_json::from_str::<Schema>(json)
+            {
+                schemas.push(sc);
             }
         }
         if schemas.is_empty()
@@ -170,7 +87,6 @@ impl Catalog {
             head: h,
             runs,
             schema,
-            last_json,
             singles: Default::default(),
             multis: Vec::new(),
             indexed: 0,
@@ -351,26 +267,26 @@ pub(crate) fn leases_list(
 
 pub(crate) async fn prune_frags_by_stats(
     cat: &crate::catalog::Catalog,
-    t: fg_model::ids::TableId,
+    _t: fg_model::ids::TableId,
     preds: &[(String, u8, f64)],
     frags: &mut Vec<fg_model::record::File>,
 ) {
     use sqlx::Row;
-    let Ok(rows) = sqlx::query("SELECT file_id, col, min_val, max_val FROM group_stats WHERE table_id = ?1")
-        .bind(t)
+    let Ok(rows) = sqlx::query("SELECT group_hash, edge_hash, min_val, max_val FROM group_stats")
         .fetch_all(cat.ve().pool())
         .await
     else {
         return;
     };
-    let map: std::collections::HashMap<(u64, String), (f64, f64)> =
-        rows.into_iter().map(|r| ((r.get::<i64, _>(0) as u64, r.get(1)), (r.get(2), r.get(3)))).collect();
+    let map: std::collections::HashMap<(String, String), (f64, f64)> =
+        rows.into_iter().map(|r| ((r.get(0), r.get(1)), (r.get(2), r.get(3)))).collect();
     if map.is_empty() {
         return;
     }
     frags.retain(|f| {
+        let gh = crate::tables::file_group_key(f).to_string();
         preds.iter().all(|(col, op, val)| {
-            let Some(&(lo, hi)) = map.get(&(f.id.0, col.clone())) else { return true };
+            let Some(&(lo, hi)) = map.get(&(gh.clone(), col.clone())) else { return true };
             match op {
                 0 => *val >= lo && *val <= hi,
                 1 => hi > *val,
@@ -381,4 +297,102 @@ pub(crate) async fn prune_frags_by_stats(
             }
         })
     });
+}
+
+pub(crate) async fn hydrate_from_sources(pool: &sqlx::SqlitePool) -> Result<crate::catalog_put::SessionMem> {
+    use fg_model::ids::{FileId, Key};
+    use fg_model::record::{File, Head, Table, TableKind, Version, VersionKind};
+    use sqlx::Row;
+    let mut mem = crate::catalog_put::SessionMem::default();
+    let rows =
+        sqlx::query("SELECT source_id, seq, group_hash, row_count FROM sources ORDER BY source_id, seq")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| fg_model::Error::Failed(format!("hydrate_sources: {e}")))?;
+    let (mut next_id, mut by_src) = (1u64, std::collections::BTreeMap::new());
+    for r in rows {
+        let (src, seq, gh, rc): (String, u64, String, u64) =
+            (r.get(0), r.get::<i64, _>(1) as u64, r.get(2), r.get::<i64, _>(3) as u64);
+        let tid = *by_src.entry(src.clone()).or_insert_with(|| {
+            let id = TableId(next_id);
+            next_id += 1;
+            mem.put_table(Table {
+                id,
+                name: src.clone(),
+                kind: TableKind::Editable,
+                defined: crate::jobs::now(),
+                project_id: 1,
+                index_cols: "[]".into(),
+                ..Default::default()
+            });
+            id
+        });
+        let fid = FileId(seq);
+        let extra = gh
+            .parse::<Key>()
+            .ok()
+            .and_then(|k| {
+                serde_json::to_string(&[fg_model::part::TailRun {
+                    map: fg_model::part::MapKind::Group(k),
+                    range: 0..0,
+                }])
+                .ok()
+            })
+            .unwrap_or_else(|| "[]".into());
+        mem.put_file(File {
+            table_id: tid,
+            id: fid,
+            fragment: fid,
+            column_name: None,
+            op_key: None,
+            value_type: None,
+            version: 1,
+            rows: rc,
+            tail_start: 0,
+            tail_end: 0,
+            size: 0,
+            retired: None,
+            extra,
+            span: String::new(),
+        });
+        mem.put_head(Head { table_id: tid, version: 1, lance: 1 });
+        mem.put_version(Version {
+            table_id: tid,
+            version: 1,
+            job: None,
+            committed: crate::jobs::now(),
+            rows: rc,
+            lance: 1,
+            kind: VersionKind::Edit,
+            round: None,
+        });
+    }
+    Ok(mem)
+}
+
+pub(crate) async fn refresh_from_sources(cat: &Catalog) -> Result<()> {
+    let fresh = hydrate_from_sources(&cat.pool).await?;
+    let mut mem = cat.mem.write().unwrap();
+    for (id, t) in fresh.tables {
+        let tid = match mem.tables.values().find(|x| x.name == t.name && x.dropped.is_none()).map(|x| x.id) {
+            Some(existing) => existing,
+            None => {
+                mem.put_table(t);
+                fresh.heads.get(&id).into_iter().for_each(|h| mem.put_head(h.clone()));
+                fresh.versions.get(&id).into_iter().flatten().for_each(|v| mem.put_version(v.clone()));
+                id
+            }
+        };
+        let live: std::collections::BTreeSet<_> =
+            fresh.files.values().filter(|f| f.table_id == id).map(|f| f.id).collect();
+        mem.files.retain(|fid, f| f.table_id != tid || f.id != f.fragment || live.contains(fid));
+        for f in fresh.files.values().filter(|f| f.table_id == id) {
+            if !mem.files.contains_key(&f.id) {
+                let mut f2 = f.clone();
+                f2.table_id = tid;
+                mem.put_file(f2);
+            }
+        }
+    }
+    Ok(())
 }

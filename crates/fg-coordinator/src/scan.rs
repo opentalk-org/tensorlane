@@ -61,7 +61,7 @@ pub(crate) async fn table_groups(
     if v == 0 {
         return Ok(vec![]);
     }
-    let src = format!("t{}", table.0);
+    let src = catalog.source_id(table);
     let last_seq = catalog.ve().last_commit_seq().await?;
     if v >= last_seq && last_seq > 0 {
         let sgs = catalog.ve().source_groups(&src).await?;
@@ -112,7 +112,7 @@ pub(crate) async fn deleted(
 ) -> Result<impl Fn(RowAddr) -> bool + use<>> {
     let mut gone = BTreeSet::new();
     if !files.is_empty() {
-        let groups = catalog.ve().source_groups(&format!("t{}", t.0)).await?;
+        let groups = catalog.ve().source_groups(&catalog.source_id(t)).await?;
         for g in groups {
             let fid = FileId(g.seq);
             if !files.contains(&fid) {
@@ -185,15 +185,31 @@ pub(crate) async fn id_addrs(
     let Some(h) = catalog.head(t).await? else { return Ok(vec![]) };
     let keys: Vec<Key> = ids.iter().map(|id| index::id_key(id)).collect();
     let found = catalog.lookup_ids(store, t, h, &keys).await?;
-    let fids: BTreeSet<FileId> = found.iter().flatten().map(|r| r.file).collect();
+    let mut fids: BTreeSet<FileId> = found.iter().flatten().map(|r| r.file).collect();
+    let mut extra = Vec::new();
+    let want: BTreeSet<&str> = ids.iter().copied().collect();
+    for f in
+        catalog.files(t, h).await?.into_iter().filter(|f| f.id == f.fragment && f.tail_start == f.tail_end)
+    {
+        if let Ok(b) = crate::tables::read_fragment_file(store, &f).await
+            && let Some(col) =
+                b.column_by_name("_id").and_then(|c| c.as_any().downcast_ref::<arrow_array::StringArray>())
+        {
+            for i in 0..b.num_rows() {
+                if want.contains(col.value(i)) {
+                    fids.insert(f.id);
+                    extra.push(RowAddr::new(f.id, i as u32));
+                }
+            }
+        }
+    }
     if fids.is_empty() {
         return Ok(vec![]);
     }
     let del = deleted(store, catalog, t, &fids).await?;
     let mut out = Vec::new();
-    for r in found.into_iter().flatten() {
-        let addr = RowAddr::new(r.file, r.row);
-        if !del(addr) {
+    for addr in found.into_iter().flatten().map(|r| RowAddr::new(r.file, r.row)).chain(extra) {
+        if !del(addr) && !out.contains(&addr) {
             out.push(addr);
         }
     }
@@ -360,15 +376,6 @@ pub(crate) async fn scan_after(
     })
     .fuse()
     .boxed())
-}
-
-pub(crate) async fn addressed(
-    store: &Store,
-    catalog: &Catalog,
-    t: TableId,
-) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-    let Some(h) = catalog.head(t).await? else { return Ok(futures::stream::empty().boxed()) };
-    scan_after(store, catalog, t, h, None, &["_rowaddr", "_pos"]).await
 }
 
 pub(crate) async fn manifest_files(

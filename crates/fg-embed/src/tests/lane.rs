@@ -423,7 +423,9 @@ let images $= {{
     // 3. Add "bird" at the START -> ONLY "bird" runs (1 download_images call, 2 resize calls)
     write_lane(r#"["bird", "dog", "cat"]"#);
     let j2 = run_once().await.unwrap();
-    assert_eq!(embed.wait(&j2).await.unwrap(), fg_model::record::JobState::Succeeded);
+    let st2 = embed.wait(&j2).await.unwrap();
+    let err2 = embed.rpc(fg_model::rpc::Rpc::Status { job: j2 }, vec![]).await.unwrap().0;
+    assert_eq!(st2, fg_model::record::JobState::Succeeded, "{err2:?}");
     let calls2 = batches_to_json(
         &embed
             .sql(&format!(
@@ -549,7 +551,9 @@ let docs $= {
     )
     .unwrap();
     let j2 = run_with_tvar().await.unwrap();
-    assert_eq!(embed.wait(&j2).await.unwrap(), fg_model::record::JobState::Succeeded);
+    let st2 = embed.wait(&j2).await.unwrap();
+    let err2 = embed.rpc(fg_model::rpc::Rpc::Status { job: j2 }, vec![]).await.unwrap().0;
+    assert_eq!(st2, fg_model::record::JobState::Succeeded, "{err2:?}");
     let rows =
         batches_to_json(&embed.sql("SELECT id, text FROM demo.tv.docs ORDER BY id").await.unwrap()).unwrap();
     assert_eq!(rows.len(), 2);
@@ -652,7 +656,9 @@ let docs $= {
     // 3. Add shard_2.parquet -> ONLY shard_2 runs double (1 new row), shard_1 = 0 work!
     write_pq("shard_2.parquet", r#"[{"id":"c","x":30}]"#);
     let j2 = run_pq().await.unwrap();
-    assert_eq!(embed.wait(&j2).await.unwrap(), fg_model::record::JobState::Succeeded);
+    let st2 = embed.wait(&j2).await.unwrap();
+    let err2 = embed.rpc(fg_model::rpc::Rpc::Status { job: j2 }, vec![]).await.unwrap().0;
+    assert_eq!(st2, fg_model::record::JobState::Succeeded, "{err2:?}");
     let calls2 = batches_to_json(
         &embed
             .sql(&format!("SELECT sum(rows_in) AS r FROM fg.calls WHERE job = '{j2}' AND status <> 'cached'"))

@@ -19,8 +19,6 @@ const KEPT: usize = 1024;
 pub enum ControlError {
     #[error(transparent)]
     Plan(#[from] PlanError),
-    #[error("{column} is defined differently by running job {job}")]
-    RecipeConflict { column: String, job: JobId },
     #[error(transparent)]
     Fault(#[from] Error),
 }
