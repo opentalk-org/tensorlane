@@ -83,3 +83,67 @@ fn an_empty_record_column_casts_to_its_type_keeping_its_length() {
     let out = cast("d", &empty, &to).unwrap();
     assert_eq!((out.len(), out.data_type()), (3, &to));
 }
+
+#[tokio::test]
+async fn ve_table_spec_discovers_derived_edges_when_first_supergroup_lacks_edge() {
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use fg_model::edge::VeTableDef;
+    use fg_model::ids::{Domain, Key};
+    use std::collections::BTreeMap;
+
+    let td = tempfile::tempdir().unwrap();
+    let store = crate::objstore::Store::connect(&format!("file://{}", td.path().display()), &[]).unwrap();
+    let cat = crate::commit::StoreCatalog::open(td.path().join("cat.db").to_str().unwrap()).await.unwrap();
+    let sc = Arc::new(Schema::new(vec![
+        Field::new("_id", DataType::Utf8, false),
+        Field::new("x", DataType::Int64, false),
+    ]));
+    let b0 = RecordBatch::try_new(
+        sc.clone(),
+        vec![Arc::new(StringArray::from(vec!["a"])), Arc::new(Int64Array::from(vec![1]))],
+    )
+    .unwrap();
+    let b1 = RecordBatch::try_new(
+        sc,
+        vec![Arc::new(StringArray::from(vec!["b"])), Arc::new(Int64Array::from(vec![2]))],
+    )
+    .unwrap();
+    let (g0, _) = crate::store::write_group(&store, &b0).await.unwrap();
+    let (g1, _) = crate::store::write_group(&store, &b1).await.unwrap();
+    let eh = Key::derive(Domain::Op, &[b"html-edge"]);
+    let eb = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("value", DataType::Utf8, false)])),
+        vec![Arc::new(StringArray::from(vec!["scraped-page"]))],
+    )
+    .unwrap();
+    crate::store::write_edge(&store, eh, g1, &eb).await.unwrap();
+    cat.commit(
+        &store,
+        vec![
+            fg_model::edge::CommitOp::AppendSource { source_id: "stories".into(), seq: 1, group: g0 },
+            fg_model::edge::CommitOp::AppendSource { source_id: "stories".into(), seq: 2, group: g1 },
+        ],
+        1000,
+    )
+    .await
+    .unwrap();
+    let vt = VeTableDef {
+        source_id: "stories".into(),
+        root_ord: Some(0),
+        root_cols: vec![("x".into(), 0)],
+        derived_edges: BTreeMap::from([("html".into(), eh)]),
+        view_sql: None,
+    };
+    let spec = build_ve_table_spec(&store, &cat, &vt).await.unwrap().expect("table spec");
+    assert!(
+        spec.schema.field_with_name("html").is_ok(),
+        "derived column html must be discovered even when sgs[0] lacks edge file; got {:?}",
+        spec.schema.fields().iter().map(|f| f.name()).collect::<Vec<_>>()
+    );
+    let ctx = crate::sql::new_ctx();
+    ctx.register_table("stories", Arc::new(crate::sql::GroupTableProvider { store, spec })).unwrap();
+    let df = ctx.sql("SELECT _id, html FROM stories ORDER BY _id").await.unwrap();
+    let batches = df.collect().await.unwrap();
+    let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(rows, 2, "must scan both supergroups without failing on missing edge in sgs[0]");
+}

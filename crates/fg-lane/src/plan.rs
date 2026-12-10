@@ -8,6 +8,7 @@ use fg_model::ids::Key;
 use fg_model::rpc::{RunOptions, TableOptions, WorkerDef};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TableInit {
@@ -39,6 +40,8 @@ pub struct Lowered {
     pub op_cache_modes: BTreeMap<String, CacheMode>,
     pub edge_hashes: BTreeMap<String, Key>,
     pub ve_tables: BTreeMap<String, VeTableDef>,
+    pub node_origin: BTreeMap<Name, (usize, Option<usize>)>,
+    pub resolved: Option<Arc<crate::resolve::Resolved>>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlanStatus {

@@ -325,7 +325,7 @@ pub(crate) fn canonicalize_view_sql(
     out
 }
 
-pub(crate) fn sql_view_key_in_graph(
+pub fn sql_view_key_in_graph(
     sql: &str,
     params: &str,
     graph: &GraphSpec,

@@ -152,7 +152,11 @@ impl Lowerer<'_> {
                 .collect()
         });
         self.st.defined_cols.insert(logical.into(), base);
-        tb.columns.iter().for_each(|col| self.lower_col(logical, table, col));
+        for (ci, col) in tb.columns.iter().enumerate() {
+            let prev = self.st.cur_col.replace(ci);
+            self.lower_col(logical, table, col);
+            self.st.cur_col = prev;
+        }
     }
 
     fn emit_writer(&mut self, table: &str, s: &str) {
@@ -314,11 +318,11 @@ impl Lowerer<'_> {
             table,
             &mut self.st.roots,
         );
-        self.st.out.graph.nodes.entry(Name::Value(val_name.clone())).or_insert(Node::Value {
-            op,
-            params,
-            constants,
-        });
+        let vn = Name::Value(val_name.clone());
+        self.st.out.graph.nodes.entry(vn.clone()).or_insert(Node::Value { op, params, constants });
+        if let Some(i) = self.st.cur_item {
+            self.st.out.node_origin.entry(vn).or_insert((i, self.st.cur_col));
+        }
         Param::Value { value: val_name, fields: vec![] }
     }
 

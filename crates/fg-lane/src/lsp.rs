@@ -339,6 +339,43 @@ pub(crate) fn uri_to_path(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(out))
 }
 
+/// Stateless single-request LSP helper for browser/HTTP IDEs.
+pub fn lsp_one_shot(uri: &str, text: &str, method: &str, line: u32, col: u32) -> String {
+    let mut srv = LspServer::new(true);
+    let open = json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": { "textDocument": { "uri": uri, "text": text } }
+    });
+    let diags_out = srv.handle_message(&open);
+    let diags = diags_out
+        .first()
+        .and_then(|v| v.pointer("/params/diagnostics"))
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    if method == "diagnostics" {
+        return diags.to_string();
+    }
+    let full = if method.contains('/') { method.to_owned() } else { format!("textDocument/{method}") };
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": full,
+        "params": {
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": col },
+            "range": { "start": { "line": line, "character": col }, "end": { "line": line, "character": col } },
+            "context": { "diagnostics": diags }
+        }
+    });
+    srv.handle_message(&req)
+        .into_iter()
+        .next()
+        .and_then(|v| v.get("result").cloned())
+        .unwrap_or(Value::Null)
+        .to_string()
+}
+
 #[cfg(test)]
 #[path = "tests/lsp.rs"]
 mod tests;

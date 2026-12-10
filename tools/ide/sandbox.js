@@ -1,0 +1,220 @@
+/* Unified Live Syntax-Highlighted Editor, Sandbox Runner & Command Palette */
+window.FG_SANDBOX = (() => {
+  const { esc, renderCode } = window.FG_EDITOR;
+
+  function gutterHtml(text) {
+    const n = (text || "").replace(/\n$/, "").split("\n").length;
+    let out = "";
+    for (let i = 1; i <= n; i++) out += `<div>${i}</div>`;
+    return out;
+  }
+
+  function hitPre(ta, ev) {
+    ta.style.pointerEvents = "none";
+    const el = document.elementFromPoint(ev.clientX, ev.clientY);
+    ta.style.pointerEvents = "";
+    return el;
+  }
+
+  function mountLiveEditor(container, text, opts) {
+    const val = text || "";
+    const editable = !!opts.editable;
+    const plan = opts.planResult;
+    const planBar = plan
+      ? `<div class="plan-bar">
+          <span class="plan-sum">
+            <span><i class="cm-dot" style="background:var(--ok)"></i>${plan.cached || 0} cached</span>
+            <span><i class="cm-dot" style="background:var(--warn)"></i>${plan.stale || 0} stale</span>
+            <span><i class="cm-dot" style="background:var(--accent)"></i>${plan.new_nodes || 0} new</span>
+          </span>
+          <button class="ghost" id="planClear" style="height:22px;padding:0 6px">Clear</button>
+        </div>`
+      : "";
+    container.innerHTML = `${planBar}<div class="ed-wrap">
+      <div class="ed-gutter" id="edGutter">${gutterHtml(val)}</div>
+      <div class="ed-main">
+        <pre class="ed-pre" id="edPre">${renderCode(val, opts)}</pre>
+        ${editable ? `<textarea class="ed-ta" id="edTa" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>` : ""}
+      </div>
+    </div>`;
+    const clr = container.querySelector("#planClear");
+    if (clr && opts.onClearPlan) clr.onclick = () => opts.onClearPlan();
+    const pre = container.querySelector("#edPre");
+    const gut = container.querySelector("#edGutter");
+    const ta = container.querySelector("#edTa");
+    if (!ta) return;
+    ta.value = val;
+
+    ta.addEventListener("input", () => {
+      const v = ta.value;
+      if (opts.onChange) opts.onChange(v);
+      gut.innerHTML = gutterHtml(v);
+      pre.innerHTML = renderCode(v, opts);
+    });
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const s = ta.selectionStart, end = ta.selectionEnd;
+        ta.value = ta.value.slice(0, s) + "  " + ta.value.slice(end);
+        ta.selectionStart = ta.selectionEnd = s + 2;
+        ta.dispatchEvent(new Event("input"));
+      }
+    });
+    ta.addEventListener("mousemove", (e) => {
+      const el = hitPre(ta, e);
+      const cl = el && el.closest(".cl-link");
+      const hov = el && el.closest(".hov");
+      ta.style.cursor = (cl || ((e.ctrlKey || e.metaKey) && hov)) ? "pointer" : "text";
+      if (opts.onHover) opts.onHover(hov, e);
+    });
+    ta.addEventListener("mouseleave", () => { if (opts.onLeave) opts.onLeave(); });
+    ta.addEventListener("mousedown", (e) => {
+      const el = hitPre(ta, e);
+      const cl = el && el.closest(".cl-link");
+      if (cl && opts.onLensClick) { e.preventDefault(); opts.onLensClick(cl); return; }
+      const hov = el && el.closest(".hov");
+      if (hov && (e.ctrlKey || e.metaKey) && opts.onGoto) { e.preventDefault(); opts.onGoto(hov); }
+    });
+  }
+
+  async function runAction(buffers, mode) {
+    const r = await fetch("/api/sandbox", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tlane: buffers.tlane || "", trun: buffers.trun || "", tvar: buffers.tvar || null, mode }),
+    });
+    const data = await r.json();
+    return { ok: r.ok && !data.error, data };
+  }
+
+  function openPalette(modalEl, items) {
+    let q = "", idx = 0;
+    const filtered = () => {
+      const s = q.trim().toLowerCase();
+      return s ? items.filter((it) => (it.label + " " + (it.sub || "")).toLowerCase().includes(s)).slice(0, 30) : items.slice(0, 30);
+    };
+    const paintPal = () => {
+      const list = filtered();
+      if (idx >= list.length) idx = Math.max(0, list.length - 1);
+      const rows = list.length
+        ? list.map((it, i) => `<div class="pal-item${i === idx ? " active" : ""}" data-pi="${i}"><span>${esc(it.label)}</span><span class="out-ln">${esc(it.sub || "")}</span></div>`).join("")
+        : '<div class="empty" style="padding:18px">No matching commands or symbols</div>';
+      const slot = modalEl.querySelector("#palList");
+      if (slot) {
+        slot.innerHTML = rows;
+        slot.querySelectorAll(".pal-item").forEach((el) => {
+          el.onclick = () => { const chosen = list[Number(el.dataset.pi)]; modalEl.style.display = "none"; if (chosen) chosen.run(); };
+        });
+      }
+    };
+    modalEl.innerHTML = `<div class="modal-box pal-box"><input id="palInput" class="pal-input" placeholder="Search commands, runs, tables, ops…" /><div id="palList" class="pal-list"></div></div>`;
+    modalEl.style.display = "flex";
+    const inp = modalEl.querySelector("#palInput");
+    paintPal(); inp.focus();
+    inp.oninput = (e) => { q = e.target.value; idx = 0; paintPal(); };
+    inp.onkeydown = (e) => {
+      const list = filtered();
+      if (e.key === "ArrowDown") { e.preventDefault(); idx = (idx + 1) % Math.max(1, list.length); paintPal(); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); idx = (idx - 1 + Math.max(1, list.length)) % Math.max(1, list.length); paintPal(); }
+      else if (e.key === "Enter" && list[idx]) { e.preventDefault(); modalEl.style.display = "none"; list[idx].run(); }
+      else if (e.key === "Escape") { modalEl.style.display = "none"; }
+    };
+    modalEl.onclick = (e) => { if (e.target === modalEl) modalEl.style.display = "none"; };
+  }
+
+  const pyFileCache = {};
+  async function fetchPySnippet(jobId, path, startLine, maxLines = 22) {
+    if (!jobId || !path) return null;
+    const key = `${jobId}:${path}`;
+    if (pyFileCache[key] === undefined) {
+      const r = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/py_source?path=${encodeURIComponent(path)}`);
+      pyFileCache[key] = r.ok ? ((await r.json()).content || "") : "";
+    }
+    const content = pyFileCache[key];
+    if (!content) return null;
+    const lines = content.split("\n");
+    let s = Math.max(0, (startLine || 1) - 1);
+    while (s > 0 && /^\s*@/.test(lines[s - 1])) s--;
+    const baseIndent = (lines[s] || "").match(/^(\s*)/)[1].length;
+    const out = [lines[s]];
+    for (let i = s + 1; i < lines.length && out.length < maxLines; i++) {
+      const l = lines[i];
+      if (l.trim() && (l.match(/^(\s*)/)[1].length <= baseIndent) && !/^\s*[@)\]}]/.test(l) && out.length > 1) break;
+      out.push(l);
+    }
+    while (out.length > 1 && !out[out.length - 1].trim()) out.pop();
+    if (s + out.length < lines.length && lines[s + out.length].trim() && (lines[s + out.length].match(/^(\s*)/)[1].length > baseIndent)) out.push("    ...");
+    return out.join("\n");
+  }
+
+  let allFullPy = false;
+
+  async function renderAllCode(container, job, syms, callbacks) {
+    const { renderCode, highlightPySnippet } = window.FG_EDITOR;
+    const opsByFile = new Map();
+    Object.values((syms && syms.ops) || {}).forEach((o) => {
+      if (!o || !o.source) return;
+      if (!opsByFile.has(o.source)) opsByFile.set(o.source, []);
+      opsByFile.get(o.source).push(o);
+    });
+    const sections = [];
+    const rawParts = [];
+    const addSec = (title, sub, lang, raw, html, pyPath) => {
+      rawParts.push(`# === ${title} ===\n${raw}`);
+      const openBtn = pyPath ? `<button class="ghost all-open" data-path="${esc(pyPath)}">Open tab</button>` : "";
+      sections.push(`<section class="all-sec">
+        <div class="all-hdr"><span><strong>${esc(title)}</strong>${sub ? ` <span class="hc-src">${esc(sub)}</span>` : ""}</span>${openBtn}</div>
+        <pre class="all-pre">${html}</pre>
+      </section>`);
+    };
+    const laneOpts = { lang: "lane", syms: syms || { tables: {}, ops: {}, types: {}, values: {}, consts: {} }, find: "", inlayHints: false, codeLens: false };
+    if (job.tlane) addSec("pipeline.tlane", "", "lane", job.tlane, renderCode(job.tlane, laneOpts));
+    if (job.trun) addSec("pipeline.trun", "", "lane", job.trun, renderCode(job.trun, laneOpts));
+    if (job.tvar) addSec("pipeline.tvar", "", "lane", job.tvar, renderCode(job.tvar, laneOpts));
+
+    container.innerHTML = `<div class="all-wrap"><div class="empty">Loading Python sources…</div></div>`;
+    for (const [path, ops] of opsByFile.entries()) {
+      const base = path.split("/").pop() || path;
+      ops.sort((a, b) => (a.py_line || 0) - (b.py_line || 0));
+      const key = `${job.id}:${path}`;
+      if (pyFileCache[key] === undefined) {
+        const r = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/py_source?path=${encodeURIComponent(path)}`);
+        pyFileCache[key] = r.ok ? ((await r.json()).content || "") : "";
+      }
+      const full = pyFileCache[key];
+      if (!full) continue;
+      if (allFullPy) {
+        addSec(base, `${ops.length} op(s) · full file`, "python", full, highlightPySnippet(full), path);
+      } else {
+        const snips = [];
+        for (const o of ops) {
+          const s = await fetchPySnippet(job.id, path, o.py_line, 200);
+          if (s) snips.push(s);
+        }
+        const joined = snips.join("\n\n");
+        if (joined) addSec(base, ops.map((o) => o.py_name || o.name).join(", "), "python", joined, highlightPySnippet(joined), path);
+      }
+    }
+    const allRaw = rawParts.join("\n\n");
+    container.innerHTML = `<div class="all-wrap">
+      <div class="all-top">
+        <div class="seg">
+          <button data-am="ops" class="${!allFullPy ? "active" : ""}">Reached ops</button>
+          <button data-am="full" class="${allFullPy ? "active" : ""}">Full Python files</button>
+        </div>
+        <button class="ghost" id="allCopyBtn">Copy all</button>
+      </div>
+      ${sections.join("") || '<div class="empty">No code recorded for this job.</div>'}
+    </div>`;
+    container.querySelectorAll("[data-am]").forEach((b) => {
+      b.onclick = () => { allFullPy = b.dataset.am === "full"; renderAllCode(container, job, syms, callbacks); };
+    });
+    const cp = container.querySelector("#allCopyBtn");
+    if (cp) cp.onclick = async () => { await navigator.clipboard.writeText(allRaw); cp.textContent = "Copied"; setTimeout(() => { cp.textContent = "Copy all"; }, 1200); };
+    container.querySelectorAll(".all-open").forEach((b) => {
+      b.onclick = () => { if (callbacks && callbacks.onOpenPy) callbacks.onOpenPy(b.dataset.path, 1); };
+    });
+  }
+
+  return { mountLiveEditor, runAction, fetchPySnippet, renderAllCode, openPalette };
+})();

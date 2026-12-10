@@ -1,126 +1,16 @@
-//! Graph pruning and local Python source bundling for `.lane` execution.
+//! Local Python source bundling and report pruning for `.lane` execution.
 
 use arrow_array::{ArrayRef, LargeBinaryArray, RecordBatch, StringArray};
 use fg_lane::{CheckReport, Lowered};
-use fg_logic::ir::{GraphSpec, Name, Node, Param, Target};
 use fg_model::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-fn node_op_name(node: &Node) -> Option<&str> {
-    match node {
-        Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. } | Node::Actor { op, .. } => {
-            Some(&op.name)
-        }
-        Node::Writer { .. } | Node::View { .. } => None,
-    }
-}
-
-pub(crate) fn prune_graph_to_targets(
-    graph: &mut GraphSpec,
-    tables: &[fg_lane::TableInit],
-) -> (BTreeSet<String>, BTreeSet<String>) {
-    let (mut by_table, mut all_tables) = (BTreeMap::<String, Vec<Name>>::new(), BTreeSet::new());
-    for n in graph.nodes.keys() {
-        if let Some(t) = n.table() {
-            all_tables.insert(t.to_owned());
-            by_table.entry(t.to_owned()).or_default().push(n.clone());
-        }
-    }
-    all_tables.extend(tables.iter().map(|t| t.name.clone()));
-    if graph.targets.is_empty() {
-        return (
-            graph.nodes.values().filter_map(|n| node_op_name(n).map(str::to_owned)).collect(),
-            all_tables,
-        );
-    }
-    let (mut keep, mut keep_tbls, mut stack) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
-    let touch = |t: &str, kt: &mut BTreeSet<String>, st: &mut Vec<Name>| {
-        kt.insert(t.to_owned());
-        if let Some(ns) = by_table.get(t) {
-            st.extend(ns.iter().cloned());
-        }
-    };
-    for tgt in &graph.targets {
-        match tgt {
-            Target::Table(t) => touch(t, &mut keep_tbls, &mut stack),
-            Target::Column { table, column } => {
-                keep_tbls.insert(table.clone());
-                stack.push(Name::Column { table: table.clone(), column: column.clone() });
-            }
-            Target::Value(v) => stack.push(Name::Value(v.clone())),
-            Target::Writer { table, source } => {
-                keep_tbls.extend([table.clone(), source.clone()]);
-                stack.push(Name::Writer { table: table.clone(), source: source.clone() });
-            }
-        }
-    }
-    while let Some(name) = stack.pop() {
-        if !keep.insert(name.clone()) {
-            continue;
-        }
-        if let Some(t) = name.table() {
-            keep_tbls.insert(t.to_owned());
-        }
-        if let Name::Writer { source, .. } = &name {
-            touch(source.split('@').next().unwrap_or(source), &mut keep_tbls, &mut stack);
-        }
-        if let Some(node) = graph.nodes.get(&name) {
-            if let Node::Rows { over: Some(t), .. } = node {
-                touch(t, &mut keep_tbls, &mut stack);
-            }
-            node.streams().iter().for_each(|s| touch(s, &mut keep_tbls, &mut stack));
-            for p in node.params().values() {
-                if let Param::Stream { table, .. } | Param::Result { table, .. } = p {
-                    touch(table, &mut keep_tbls, &mut stack);
-                }
-            }
-            if let Node::View { sql, .. } = node {
-                all_tables
-                    .iter()
-                    .filter(|t| sql.contains(t.as_str()))
-                    .for_each(|t| touch(t, &mut keep_tbls, &mut stack));
-            }
-        }
-        for dep in graph.deps(&name) {
-            if let Some(t) = dep.table() {
-                keep_tbls.insert(t.to_owned());
-            }
-            if !keep.contains(&dep) {
-                stack.push(dep);
-            }
-        }
-        if let Some(t) = name.table()
-            && let Some(ns) = by_table.get(t)
-        {
-            stack.extend(
-                ns.iter().filter(|n| !matches!(n, Name::Column { .. }) && !keep.contains(*n)).cloned(),
-            );
-        }
-    }
-    graph.nodes.retain(|n, _| keep.contains(n));
-    graph.groups.retain(|_, ms| {
-        ms.retain(|n| keep.contains(n));
-        !ms.is_empty()
-    });
-    (graph.nodes.values().filter_map(|n| node_op_name(n).map(str::to_owned)).collect(), keep_tbls)
-}
-
-pub(crate) fn prune_lowered(lowered: &Lowered, keep_tables: &BTreeSet<String>) -> Lowered {
-    let mut out = lowered.clone();
-    out.tables.retain(|t| keep_tables.contains(&t.name));
-    out.seeds.retain(|t, _| keep_tables.contains(t));
-    out.table_options.retain(|t, _| keep_tables.contains(t));
-    out
-}
-
 pub fn reachable_ops_for_lowered(lowered: &Lowered) -> BTreeSet<String> {
-    let mut g = lowered.graph.clone();
-    if !lowered.runs.is_empty() {
-        g.targets = lowered.runs.values().flat_map(|s| s.targets.iter().cloned()).collect();
-    }
-    prune_graph_to_targets(&mut g, &lowered.tables).0
+    let targets = (!lowered.runs.is_empty())
+        .then(|| lowered.runs.values().flat_map(|s| s.targets.iter().cloned()).collect());
+    fg_lane::prune_graph_to_targets(lowered, targets.as_ref(), &[]).reach_ops
 }
 
 pub(crate) fn prune_report(report: &CheckReport, reachable_ops: &BTreeSet<String>) -> CheckReport {

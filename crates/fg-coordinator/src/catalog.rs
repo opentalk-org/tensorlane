@@ -54,6 +54,7 @@ pub struct Catalog {
 impl Catalog {
     async fn init(ve: StoreCatalog, pool: SqlitePool) -> Result<Self> {
         raw_sql(SQLITE_SCHEMA).execute(&pool).await.map_err(failed("init schema"))?;
+        crate::catalog_put::migrate_jobs_columns(&pool).await?;
         let _ = raw_sql("PRAGMA wal_checkpoint(TRUNCATE)").execute(&pool).await;
         let mem = crate::frag_cache::hydrate_from_sources(&pool).await?;
         Ok(Self { ve, pool, mem: std::sync::Arc::new(std::sync::RwLock::new(mem)) })
@@ -221,10 +222,7 @@ impl Catalog {
         let mut out = Vec::with_capacity(names.len());
         let mut pending = Vec::new();
         for &name in names {
-            let found = {
-                let mem = self.mem.read().unwrap();
-                mem.tables.values().find(|t| t.name == name && t.dropped.is_none()).map(|t| (t.id, t.kind))
-            };
+            let found = self.mem.write().unwrap().resolve_table(name, kind);
             if let Some((id, existing)) = found {
                 if existing != kind {
                     return Err(Error::Invalid(format!(

@@ -318,6 +318,9 @@ impl Shared {
             git_dirty_hash: record.git_dirty_hash,
             client_host: record.client_host,
             targets: serde_json::from_str(&record.targets).unwrap_or_default(),
+            tlane: record.tlane,
+            trun: record.trun,
+            tvar: record.tvar,
             ..JobMeta::default()
         };
         self.submit(None, &Submit { ir: ir.into_bytes(), options, workers: defs, meta }).await

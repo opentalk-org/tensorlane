@@ -9,12 +9,14 @@ _os.environ.setdefault("OPENBLAS_THREAD_TIMEOUT", "4")
 
 _EXPORTS = {
     "Actor": "fieldgraph.actors",
+    "CacheManager": "fieldgraph.cache",
     "Future": "fieldgraph.actors",
     "Job": "fieldgraph.project",
     "PermissionDenied": "fieldgraph.project",
     "Project": "fieldgraph.project",
     "Result": "fieldgraph.project",
     "VersionGone": "fieldgraph.project",
+    "inspect_lane": "fieldgraph.cache",
     "project": "fieldgraph.project",
 }
 

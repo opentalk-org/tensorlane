@@ -1,8 +1,6 @@
 //! Shared `.lane` check, plan, run, preview, trace, and JSON-batch helpers for `fg` CLI and `fg-py`.
 
-use crate::lane_bundle::{
-    build_py_bundle_batch_with_extra, prune_graph_to_targets, prune_lowered, prune_report,
-};
+use crate::lane_bundle::{build_py_bundle_batch_with_extra, prune_report};
 use crate::lane_seed::seed_tables;
 use crate::{Client, Config, Embed, unexpected};
 use arrow_array::{Array, RecordBatch, cast::AsArray};
@@ -221,36 +219,29 @@ async fn run_lowered_in(
             lowered.fallback_stores
         )));
     }
-    let (mut graph, mut ropts) = (lowered.graph.clone(), RunOptions::default());
+    let (mut selected_targets, mut ropts) = (None, RunOptions::default());
     if let Some(t) = &opts.target {
         match fg_lane::resolve_target(lowered, t) {
             fg_lane::ResolvedTarget::Run(r) => {
-                (graph.targets, ropts) = (lowered.runs[&r].targets.clone(), lowered.runs[&r].options.clone())
+                selected_targets = Some(lowered.runs[&r].targets.clone());
+                ropts = lowered.runs[&r].options.clone();
             }
-            fg_lane::ResolvedTarget::Targets(ts) => graph.targets = ts,
+            fg_lane::ResolvedTarget::Targets(ts) => selected_targets = Some(ts),
         }
     }
-    let (reach_ops, reach_tbls) = prune_graph_to_targets(&mut graph, &lowered.tables);
-    if !ropts.slices.is_empty() {
-        for (n, node) in &lowered.graph.nodes {
-            if let fg_logic::ir::Name::View(v) = n
-                && ropts.slices.iter().any(|s| s.sql.contains(v.as_str()))
-            {
-                graph.nodes.entry(n.clone()).or_insert_with(|| node.clone());
-            }
-        }
-    }
-    let (pruned_low, pruned_rep) =
-        (prune_lowered(lowered, &reach_tbls), report.map(|r| prune_report(r, &reach_ops)));
+    let pruned = fg_lane::prune_graph_to_targets(lowered, selected_targets.as_ref(), &ropts.slices);
+    let (pruned_low, reach_ops) = (&pruned.lowered, &pruned.reach_ops);
+    let pruned_rep = report.map(|r| prune_report(r, reach_ops));
     let active_rep = pruned_rep.as_ref();
-    let existing = check_overwrite_guards(client, &pruned_low, &opts.replace, &opts.refresh).await?;
-    seed_tables(client, &pruned_low, &opts.replace, &existing).await?;
+    let existing = check_overwrite_guards(client, pruned_low, &opts.replace, &opts.refresh).await?;
+    seed_tables(client, pruned_low, &opts.replace, &existing).await?;
     ropts.limit = opts.limit.or(ropts.limit);
     ropts.follow |= opts.follow;
     ropts.tag = opts.tag.clone().or(ropts.tag);
     let map_n = |k: &String| lowered.table_names.get(k).cloned().unwrap_or_else(|| k.clone());
     ropts.keep.extend(opts.keep.iter().map(map_n));
     ropts.refresh.extend(opts.refresh.iter().map(map_n));
+    let snapshot = fg_lane::emit_pruned_snapshot(&pruned, report, &ropts, opts.target.as_deref());
     let mk_op = |o: &fg_lane::OpInfo| Op {
         op_key: o.op_key,
         name: o.local_name.clone(),
@@ -265,8 +256,11 @@ async fn run_lowered_in(
         defined: Time(0),
     };
     let mut meta = JobMeta {
-        targets: graph.targets.iter().map(|t| format!("{t:?}")).collect(),
+        targets: pruned_low.graph.targets.iter().map(|t| format!("{t:?}")).collect(),
         ops: active_rep.map_or_else(Vec::new, |r| r.ops.values().map(mk_op).collect()),
+        tlane: snapshot.as_ref().map(|s| s.tlane.clone()),
+        trun: snapshot.as_ref().map(|s| s.trun.clone()),
+        tvar: snapshot.and_then(|s| s.tvar),
         ..JobMeta::default()
     };
     let mut workers: Vec<_> = lowered
@@ -290,7 +284,7 @@ async fn run_lowered_in(
         meta.bundle = Some(h);
         batches.push(b);
     }
-    let submit = Submit { ir: graph.encode(), options: ropts, workers, meta };
+    let submit = Submit { ir: pruned_low.graph.encode(), options: ropts, workers, meta };
     match client.rpc(Rpc::Run(Box::new(submit)), batches).await?.0 {
         Reply::Job(job) => Ok(job),
         other => Err(unexpected(&other)),

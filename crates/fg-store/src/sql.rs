@@ -125,7 +125,11 @@ async fn load_group(st: &Store, base: &[String], sc: &SchemaRef, g: &GroupBindin
             continue;
         };
         let bs = match src {
-            EdgeSource::EdgeFile(e) => read_edge(st, *e, g.group).await?,
+            EdgeSource::EdgeFile(e) => match read_edge(st, *e, g.group).await {
+                Ok(bs) => bs,
+                Err(fg_model::Error::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            },
             EdgeSource::Epack { epack_ref, edge } => read_epack_edge(st, epack_ref, *edge, g.group).await?,
         };
         if let Some(b) = one_batch(bs)? {

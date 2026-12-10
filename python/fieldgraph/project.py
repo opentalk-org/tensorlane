@@ -1,7 +1,6 @@
 """Thin Client SDK: `Project`, `Job`, `Result`, and interactive `.tlane`/`.trun` helpers."""
 
 import atexit
-import contextlib
 import functools
 import itertools
 import json
@@ -46,10 +45,6 @@ def _name(name: str, what: str = "name") -> str:
     if bad:
         raise ValueError(f"{what} {name!r}: invalid identifier")
     return name
-
-
-def _ident(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
 
 
 def _sql_params(params: Any) -> Any:
@@ -132,6 +127,11 @@ class Result:
     def to_pylist(self) -> list[dict]:
         return self.to_arrow().to_pylist()
 
+    def take(self, max_rows: int) -> tuple[list[str], list[dict], int, bool]:
+        from fieldgraph.cache import take_result
+
+        return take_result(self, max_rows)
+
 
 class Job:
     """Handle to a submitted job."""
@@ -170,6 +170,11 @@ class Job:
     def pin(self) -> None:
         self._conn._rt.pin(self.id)
 
+    def unpin(self) -> None:
+        from fieldgraph import _native
+
+        _native.unpin_job(self._conn._rt, self.id)
+
     def tag(self, name: str) -> None:
         _typed(name=(name, str))
         self._conn._rt.tag(self.id, name)
@@ -196,8 +201,18 @@ class Project:
     def __repr__(self) -> str:
         return f"Project({self.name})"
 
+    @property
+    def cache(self):
+        from fieldgraph.cache import CacheManager
+
+        return CacheManager(self._conn)
+
     def _resolve_lane(self, lane: str, var_file: str | None) -> tuple[bytes, dict]:
         _typed(lane=(lane, str), var_file=(var_file, str | None))
+        if lane.startswith("job:"):
+            from fieldgraph.cache import resolve_lane_arg
+
+            lane = resolve_lane_arg(self, lane)
         vfs = [var_file] if var_file is not None else []
         return self._conn._rt.resolve_lane(lane, vfs)
 
@@ -318,10 +333,18 @@ class Project:
 
     def check_lane(self, path_or_src: str, *, strict: bool = False) -> dict:
         _typed(path_or_src=(path_or_src, str), strict=(strict, bool))
+        if path_or_src.startswith("job:"):
+            from fieldgraph.cache import resolve_lane_arg
+
+            path_or_src = resolve_lane_arg(self, path_or_src, remap_project=True)
         return self._conn._rt.check_lane(path_or_src, strict)
 
     def plan_lane(self, path_or_src: str, *, target: str | None = None) -> dict:
         _typed(path_or_src=(path_or_src, str), target=(target, str | None))
+        if path_or_src.startswith("job:"):
+            from fieldgraph.cache import resolve_lane_arg
+
+            path_or_src = resolve_lane_arg(self, path_or_src, remap_project=True)
         return self._conn._rt.plan_lane(path_or_src, target)
 
     def run_lane(
@@ -355,45 +378,22 @@ class Project:
         ids: Sequence[str] | None = None,
         var_file: str | None = None,
     ) -> list[dict]:
+        from fieldgraph.cache import preview_rows
+
         _typed(target=(target, str), limit=(limit, int))
-        tbl, _, col = target.partition(".")
-        q = f"SELECT {'id, ' + _ident(col) if col else '*'} FROM {_ident(tbl)}"
-        if ids is not None:
-            q += " WHERE id IN (" + ", ".join("'" + str(i).replace("'", "''") + "'" for i in ids) + ")"
-        return [
-            r for b in self.sql(lane, f"{q} LIMIT {limit}", var_file=var_file) for r in self._conn._decode(b)
-        ]
+        return preview_rows(self, lane, target, limit=limit, ids=ids, var_file=var_file)
 
     def inputs(self, lane: str, target: str, *, id: str, var_file: str | None = None) -> dict:
+        from fieldgraph.cache import input_row
+
         _typed(target=(target, str), id=(id, str))
-        tbl, _, col = target.partition(".")
-        rows = [
-            r
-            for b in self.sql(
-                lane, f"SELECT * FROM {_ident(tbl)} WHERE _id = $1 LIMIT 1", [id], var_file=var_file
-            )
-            for r in self._conn._decode(b)
-        ]
-        if not rows:
-            raise KeyError(f"{tbl}: row id {id!r} not found")
-        row = {k: _materialize(v) for k, v in rows[0].items() if not k.startswith("__fg_")}
-        if col:
-            row.pop(col, None)
-        return row
+        return input_row(self, lane, target, id=id, var_file=var_file)
 
     def trace(self, lane: str, target: str, *, id: str, var_file: str | None = None) -> dict:
+        from fieldgraph.cache import trace_row
+
         _typed(target=(target, str), id=(id, str))
-        rows = [
-            r
-            for b in self.sql(
-                lane, f"SELECT * FROM {_ident(target)} WHERE _id = $1 LIMIT 1", [id], var_file=var_file
-            )
-            for r in self._conn._decode(b)
-        ]
-        errors: list[dict] = []
-        with contextlib.suppress(Exception):
-            errors = self.sql(None, "SELECT * FROM fg.errors WHERE _id = $1", [id]).to_pylist()
-        return {"table": target, "id": id, "row": rows[0] if rows else None, "errors": errors}
+        return trace_row(self, lane, target, id, var_file=var_file)
 
     def gc(self, target: str | None = None) -> dict:
         return self._conn._rt.gc(target)

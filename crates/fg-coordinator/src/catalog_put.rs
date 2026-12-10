@@ -4,7 +4,7 @@ use fg_model::fleet::{
     Chain, Edge, LinkRow, Node, Op, Pack, Project, Run, Secret, StoreRow, Token, ValueRow, Worker,
 };
 use fg_model::ids::{FileId, TableId};
-use fg_model::record::{Coverage, File, Head, Job, Recipe, Table, Version};
+use fg_model::record::{Coverage, File, Head, Job, Recipe, Table, TableKind, Version};
 use fg_model::{Error, Result};
 use sqlx::{Sqlite, SqliteConnection, query};
 use std::collections::BTreeMap;
@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Default)]
 pub struct SessionMem {
     pub(crate) tables: BTreeMap<TableId, Table>,
+    pub(crate) hydrated_kind: std::collections::BTreeSet<TableId>,
     pub(crate) source_names: BTreeMap<TableId, String>,
     pub(crate) heads: BTreeMap<TableId, Head>,
     pub(crate) versions: BTreeMap<TableId, Vec<Version>>,
@@ -34,6 +35,13 @@ impl SessionMem {
     pub(crate) fn put_table(&mut self, r: Table) {
         self.source_names.insert(r.id, r.name.clone());
         self.tables.insert(r.id, r);
+    }
+    pub(crate) fn resolve_table(&mut self, name: &str, kind: TableKind) -> Option<(TableId, TableKind)> {
+        let t = self.tables.values_mut().find(|t| t.name == name && t.dropped.is_none())?;
+        if self.hydrated_kind.remove(&t.id) {
+            t.kind = kind;
+        }
+        Some((t.id, t.kind))
     }
     pub(crate) fn put_head(&mut self, r: Head) {
         self.heads.insert(r.table_id, r);
@@ -177,7 +185,7 @@ put_mem!(File, put_file);
 put_mem!(Coverage, put_coverage);
 put_row!(
     Job,
-    "INSERT OR REPLACE INTO jobs VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+    "INSERT OR REPLACE INTO jobs VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
     |s| [
         s.id,
         &s.name,
@@ -197,7 +205,10 @@ put_row!(
         &s.options,
         &s.workers,
         &s.error,
-        &s.progress
+        &s.progress,
+        &s.tlane,
+        &s.trun,
+        &s.tvar
     ]
 );
 put_row!(Project, "INSERT OR REPLACE INTO projects VALUES (?1,?2,?3,?4,?5,?6)", |s| [
@@ -359,4 +370,25 @@ pub(crate) async fn apply_edit(
         CatalogEdit::Store(r) => r.put_tx(tx, mem).await,
         CatalogEdit::Edge(r) => r.put_tx(tx, mem).await,
     }
+}
+
+/// Idempotently adds nullable `tlane`, `trun`, and `tvar` columns to pre-existing `jobs` tables.
+pub(crate) async fn migrate_jobs_columns(pool: &sqlx::SqlitePool) -> Result<()> {
+    let rows = sqlx::query("PRAGMA table_info(jobs)")
+        .fetch_all(pool)
+        .await
+        .map_err(failed("pragma table_info(jobs)"))?;
+    let existing: std::collections::BTreeSet<String> =
+        rows.iter().filter_map(|r| sqlx::Row::try_get::<String, _>(r, "name").ok()).collect();
+    const COLS: &[(&str, &str)] = &[
+        ("tlane", "ALTER TABLE jobs ADD COLUMN tlane TEXT"),
+        ("trun", "ALTER TABLE jobs ADD COLUMN trun TEXT"),
+        ("tvar", "ALTER TABLE jobs ADD COLUMN tvar TEXT"),
+    ];
+    for &(col, ddl) in COLS {
+        if !existing.contains(col) {
+            sqlx::query(ddl).execute(pool).await.map_err(failed("migrate jobs column"))?;
+        }
+    }
+    Ok(())
 }

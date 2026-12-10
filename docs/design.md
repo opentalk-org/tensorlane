@@ -20,7 +20,7 @@ Views express SQL transformations. Multi-writer tables share a schema and retain
 
 ## 2. Execution and recovery
 
-`p.run` executes selected targets, required unnamed dependencies, graph groups, and feedback components. Unlisted stored producers are read as committed; they do not catch up automatically. Input versions and complete job history are retained.
+`p.run` executes selected targets, required unnamed dependencies, graph groups, and feedback components. Unlisted stored producers are read as committed; they do not catch up automatically. Input versions and complete job history — including pruned `.tlane`, `.trun`, and `.tvar` snapshots of what actually executed (`fg.jobs.{tlane, trun, tvar}`) — are retained.
 
 Every execution edge is bounded. A 1→N generator emits chunks while its parent call runs, with backpressure and durable chunk progress. Expanding a 40 GB archive must not buffer all children or lose all completed chunks on interruption. Child identity, ordering, completion, retry, and invalid output tails follow the [streaming requirements](contract/streaming.md#expansion-requirements).
 
@@ -38,7 +38,7 @@ Placement, profiles, worker count for independent per-row work, batching, concur
 
 For 1→N, `keep=[op]` reuses all cached children of completed unchanged parents and runs new code for new parents. `refresh={op: slice}` selects parents and replaces their child outputs, including removal of obsolete children. Partial parents are not complete cache hits. See [cache requirements](contract/cache.md#per-parent-cache-requirements).
 
-Both `p.sql(lane, query)` and `p.get(lane, ref)` resolve tables, root columns, and derived edges strictly from `.tlane`/`.trun` (`lane`). Blob decoding and result ordering can differ; freshness cannot. Retention protects pinned runs and active leases while 2-phase fenced GC collects expired containers, cache entries, and unreferenced blobs. Renaming any table or column is a `.tlane` edit with zero recomputation and zero data copy.
+Both `p.sql(lane, query)` and `p.get(lane, ref)` resolve tables, root columns, and derived edges strictly from `.tlane`/`.trun` (`lane`). Blob decoding and result ordering can differ; freshness cannot. Retention protects active leases, pinned and tagged runs (`Pin`/`Unpin`/`Tag`), name-independent per-edge/per-group pins (`cache_pins` via `PinEdge`/`UnpinEdge`), and `external_pins`. Dollar-priced break-even GC (`CachePricing`: storage `$/GB-mo` vs. miss-only CPU/GPU/API recompute `$`, with budget and overdue modes) and surgical `CacheDrop` (with `dry_run`) reclaim heavy `edges/` and unreferenced `blobs/` while preserving lightweight run history (`fg.jobs.{tlane, trun, tvar}`, `fg.ops`, `fg.calls`, `tags`) indefinitely. Renaming any table or column is a `.tlane` edit with zero recomputation and zero data copy, and preserves `edge_hash` pins.
 
 ## 4. Files and storage
 

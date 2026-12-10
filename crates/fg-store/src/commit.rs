@@ -287,6 +287,11 @@ impl StoreCatalog {
                         *d as i64,
                         b.0.as_slice(),
                         k(f)
+                    );
+                    ex!(
+                        "INSERT INTO edge_hits VALUES (?1,?2,1) ON CONFLICT(edge_hash) DO UPDATE SET last_hit_ms=MAX(last_hit_ms,excluded.last_hit_ms),hit_count=hit_count+1",
+                        k(eh),
+                        rec.timestamp_ms
                     )
                 }
                 SetSupergroupEpack { supergroup: s, edge: e, epack_ref: r } => {
@@ -376,6 +381,9 @@ impl StoreCatalog {
             }
         }
         self.add_coordinator_live(&mut live).await?;
+        if let Some(st) = store {
+            self.extend_pinned_cache_refs(st, &mut live).await?;
+        }
         let redir = self.pack_redirects().await?;
         let ex: Vec<_> = live.iter().filter_map(|c| vs::parse_blob_pack_id(c)).collect();
         live.extend(ex.into_iter().map(|id| vs::blob_pack_path(resolve_pack_redirect(id, &redir))));

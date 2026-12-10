@@ -122,14 +122,13 @@ pub(crate) async fn stage(
             (None, _) => 1,
         };
         let src = catalog.source_id(c.table);
-        let is_sys = matches!(catalog.table_row(c.table).await, Ok(r) if r.kind == TableKind::System);
         let mut files = Vec::with_capacity(c.files.len());
         let mut rows = 0u64;
         for f in &c.files {
             let (fragment, column_name, op_key, value_type) = match &f.kind {
                 FileKind::Fragment => {
                     rows += f.rows;
-                    if !is_sys && !catalog.has_source_seq(&src, f.id.0).await? {
+                    if !catalog.has_source_seq(&src, f.id.0).await? {
                         ops.push(CommitOp::AppendSource {
                             source_id: src.clone(),
                             seq: f.id.0,

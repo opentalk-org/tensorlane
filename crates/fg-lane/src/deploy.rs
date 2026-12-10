@@ -254,9 +254,20 @@ pub(crate) fn resolve_run_targets(
     for a in args.iter().filter(|a| a.name.is_none()) {
         match &a.value {
             Expr::Field { base, field, .. } => {
-                if let Expr::Ident(tbl, _) = base.as_ref() {
+                if let Some(p) = expr_path(&a.value)
+                    && (report.tables.contains_key(&p)
+                        || report.views.contains(&p)
+                        || report.values.contains(&p))
+                {
+                    let r = resolve(&p);
+                    if report.values.contains(&p) {
+                        targets.insert(Target::Value(r));
+                    } else {
+                        targets.insert(Target::Table(r));
+                    }
+                } else if let Some(tbl) = expr_path(base) {
                     let col = eph_col.get(&(tbl.clone(), field.clone())).unwrap_or(field);
-                    targets.insert(Target::Column { table: resolve(tbl), column: col.clone() });
+                    targets.insert(Target::Column { table: resolve(&tbl), column: col.clone() });
                 }
             }
             Expr::Ident(n, _) => {

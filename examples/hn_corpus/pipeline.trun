@@ -1,0 +1,10 @@
+import "./pipeline.tlane"
+
+project("examples_showcase", store = env("FG_STORE", default = "s3://training-data-eec/fieldgraph/ide-showcase"))
+
+tune fetch_hn_story(concurrency = 16, retries = 2)
+tune fetch_article_html(concurrency = 12, retries = 1)
+tune [extract_clean_text, extract_links, count_words, score_flesch, extract_top_terms](retries = 0)
+
+run ingest(hn_stories, out_links, corpus_digest)
+run all(hn_stories, out_links, top_articles, trending_domains, corpus_digest)

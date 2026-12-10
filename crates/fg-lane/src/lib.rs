@@ -10,9 +10,12 @@ pub mod codegen;
 mod dag;
 mod deploy;
 mod deploy_check;
+pub mod emit;
+mod emit_expr;
 pub mod fmt;
 pub mod graph;
 mod graph_edges;
+pub mod inspect;
 pub mod lexer;
 pub mod lower;
 mod lower_hash;
@@ -26,6 +29,7 @@ pub mod names;
 mod parse_expr;
 pub mod parser;
 mod plan;
+pub mod prune;
 pub mod pyast;
 pub mod pyast_deps;
 mod pyast_parse;
@@ -45,14 +49,17 @@ pub use ast::{
 };
 pub use check::{CheckReport, Diag, OpInfo, TableSchema, check};
 pub use codegen::{CodegenError, CodegenReport, CodegenStyle, generate_python_file};
+pub use emit::{PrunedSnapshot, emit_pruned_snapshot};
 pub use lexer::{LexError, Token, TokenKind, lex};
 pub use lower::{
     Lowered, PlanEntry, PlanReport, PlanStatus, RunSpec, TableInit, lower, lower_with_keep,
     lower_with_project, lower_with_vars, plan_diff,
 };
+pub use lower_sql::sql_view_key_in_graph;
 pub use manifest::{CodegenTarget, FgManifest, ProfileConfig};
 pub use names::{BindingOrigin, ResolvedTarget, qualify_table, resolve_project, resolve_target};
 pub use parser::{ParseError, parse};
+pub use prune::{PrunedGraph, prune_graph_to_targets};
 pub use pyast::{
     PyAstError, PyClass, PyField, PyFunc, PyModule, PyParam, PyRecordKind, PySymbol, inspect_file, op_key,
     op_key_for_path, parse_python, resolve_py_source,
@@ -88,3 +95,7 @@ mod pyast_deps_tests;
 #[cfg(test)]
 #[path = "tests/manifest.rs"]
 mod manifest_tests;
+
+#[cfg(test)]
+#[path = "tests/prune_emit.rs"]
+mod prune_emit_tests;

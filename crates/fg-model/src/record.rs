@@ -181,6 +181,15 @@ pub struct Job {
     /// `Job.progress` once the job ended: its final counts per op (JSON).
     #[serde(default)]
     pub progress: Option<String>,
+    /// Pruned `.tlane` topology snapshot of what actually executed in this job.
+    #[serde(default)]
+    pub tlane: Option<String>,
+    /// Pruned `.trun` execution/deploy snapshot of what actually executed in this job.
+    #[serde(default)]
+    pub trun: Option<String>,
+    /// Pruned `.tvar` seed/variable bindings used by this job (if any).
+    #[serde(default)]
+    pub tvar: Option<String>,
 }
 
 /// A committed fragment (`fragment == id`) or cell run of `column_name` under `op_key` on `fragment`.

@@ -32,8 +32,11 @@ Submitted jobs and retained run metadata. Input records distinguish tables/versi
 | `bundle` | `string` | yes | Blob hash of the packed project source. |
 | `client_host` | `string` | yes | Submitting client host. |
 | `targets` | `list<string>` | yes | Submitted target names. |
-| `pinned` | `bool` | no | Retention pin flag. |
+| `pinned` | `bool` | no | Retention pin flag (toggleable via `Pin`/`Unpin`; tagged jobs in `tags` are also protected from GC). |
 | `inputs` | `list<Input>` | yes | Selected fixed inputs as list of input structs. |
+| `tlane` | `string` | yes | Pruned `.tlane` topology snapshot of what actually executed in this job. |
+| `trun` | `string` | yes | Pruned `.trun` execution/deploy snapshot of what actually executed in this job. |
+| `tvar` | `string` | yes | Pruned `.tvar` seed/variable bindings used by this job, when non-empty. |
 | `_id` | `string` | yes | Provider row identity. |
 | `_pos` | `list<int64>` | yes | Provider row position as a list of int64. |
 
@@ -249,3 +252,10 @@ Captured worker log records. Missing identity/position values are nullable.
 | `line` | `string` | yes | Log line text. |
 | `_id` | `string` | yes | Provider identity field; nullable fallback when absent from storage. |
 | `_pos` | `list<int64>` | yes | Provider position field; nullable fallback when absent from storage. |
+
+## Store Catalog Retention Tables (`cache_pins`, `edge_hits`)
+
+Stored in the Value-Edge catalog (`crates/fg-store/src/schema.sql`) and preserved across snapshots:
+
+- `cache_pins (pin_key TEXT PRIMARY KEY, kind TEXT NOT NULL, label TEXT, created_ms INTEGER NOT NULL)` — name-independent retention pins (`edge:<hex>`, `group:<hex>`, `job:<id>`) managed via `PinEdge` / `UnpinEdge`.
+- `edge_hits (edge_hash TEXT PRIMARY KEY, last_hit_ms INTEGER NOT NULL, hit_count INTEGER NOT NULL DEFAULT 1)` — per-edge last-hit timestamp and reuse counter used by dollar-priced break-even GC (`CachePricing`). GC reclaims heavy `edges/` and unreferenced `blobs/` while preserving `fg.jobs.{tlane, trun, tvar}`, `fg.ops`, `fg.calls`, and `tags` indefinitely.

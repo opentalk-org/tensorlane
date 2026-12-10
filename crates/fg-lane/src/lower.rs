@@ -29,6 +29,8 @@ pub(crate) struct State {
     pub(crate) writers_by_src: HashMap<String, Vec<String>>,
     pub(crate) multi_tables: BTreeSet<String>,
     pub(crate) group: Option<String>,
+    pub(crate) cur_item: Option<usize>,
+    pub(crate) cur_col: Option<usize>,
     pub(crate) roots: BTreeMap<(String, String), usize>,
     pub(crate) out: Lowered,
 }
@@ -117,6 +119,7 @@ pub fn lower_with_keep(
     );
     out.graph.edge_hashes = out.edge_hashes.clone();
     out.graph.ve_tables = out.ve_tables.clone();
+    out.resolved = Some(std::sync::Arc::new(resolved.clone()));
     out
 }
 pub(crate) struct Lowerer<'a> {
@@ -131,6 +134,9 @@ pub(crate) struct Lowerer<'a> {
 impl Lowerer<'_> {
     pub(crate) fn emit(&mut self, n: Name, node: Node, tgt: Option<Target>) {
         self.st.out.graph.nodes.insert(n.clone(), node);
+        if let Some(i) = self.st.cur_item {
+            self.st.out.node_origin.entry(n.clone()).or_insert((i, self.st.cur_col));
+        }
         if let Some(t) = tgt {
             self.st.out.graph.targets.insert(t);
         }
@@ -139,13 +145,22 @@ impl Lowerer<'_> {
         }
     }
     fn lower_items(&mut self, items: &[Item]) {
-        for item in items {
+        let track_top = self.st.cur_item.is_none();
+        for (idx, item) in items.iter().enumerate() {
+            if track_top {
+                self.st.cur_item = Some(idx);
+                self.st.cur_col = None;
+            }
             match item {
                 Item::OpDecl { name, value, .. } => self.lower_op_decl(name, value, false),
                 Item::ActorDecl { name, value, .. } => self.lower_op_decl(name, value, true),
                 Item::Let { pat, tier, value, .. } => self.lower_let(pat, *tier, value),
                 _ => {}
             }
+        }
+        if track_top {
+            self.st.cur_item = None;
+            self.st.cur_col = None;
         }
     }
     fn lower_op_decl(&mut self, name: &str, value: &Expr, is_actor: bool) {

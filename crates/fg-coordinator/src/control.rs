@@ -182,6 +182,17 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         Rpc::Cancel { job } => (s.stop(job, crate::jobs::Event::Cancel).await, reply(Reply::Done)).1,
         Rpc::Pin { job } => done(s.pin_job(job, None).await),
+        Rpc::Unpin { job } => done(s.unpin_job(job).await),
+        Rpc::PinEdge { pin_key, kind, label } => done(s.pin_edge(&pin_key, &kind, label.as_deref()).await),
+        Rpc::UnpinEdge { pin_key } => done(s.unpin_edge(&pin_key).await),
+        Rpc::CacheDrop { target, dry_run, force } => {
+            reply(Reply::Json(s.cache_drop(&target, dry_run, force).await?))
+        }
+        Rpc::CacheSummary { pricing_json } => {
+            reply(Reply::Json(s.cache_summary_json(pricing_json.as_deref()).await?))
+        }
+        Rpc::CacheSimulate { spec_json } => reply(Reply::Json(s.cache_simulate_json(&spec_json).await?)),
+        Rpc::CacheDollarGc { spec_json } => reply(Reply::Json(s.cache_dollar_gc_json(&spec_json).await?)),
         Rpc::Tag { job, tag } => done(s.pin_job(job, Some(&tag)).await),
         rpc @ (Rpc::Sql { .. } | Rpc::Get { .. } | Rpc::Logs { .. }) => {
             let q = query_of(&rpc).expect("a query")?;

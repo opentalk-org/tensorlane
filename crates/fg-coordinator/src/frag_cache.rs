@@ -314,10 +314,12 @@ pub(crate) async fn hydrate_from_sources(pool: &sqlx::SqlitePool) -> Result<crat
         let tid = *by_src.entry(src.clone()).or_insert_with(|| {
             let id = TableId(next_id);
             next_id += 1;
+            let is_sys = src.starts_with("fg.");
+            mem.hydrated_kind.extend((!is_sys).then_some(id));
             mem.put_table(Table {
                 id,
                 name: src.clone(),
-                kind: TableKind::Editable,
+                kind: if is_sys { TableKind::System } else { TableKind::Editable },
                 defined: crate::jobs::now(),
                 project_id: 1,
                 index_cols: "[]".into(),
@@ -375,6 +377,7 @@ pub(crate) async fn refresh_from_sources(cat: &Catalog) -> Result<()> {
         let tid = match mem.tables.values().find(|x| x.name == t.name && x.dropped.is_none()).map(|x| x.id) {
             Some(existing) => existing,
             None => {
+                mem.hydrated_kind.extend(fresh.hydrated_kind.get(&id).copied());
                 mem.put_table(t);
                 fresh.heads.get(&id).into_iter().for_each(|h| mem.put_head(h.clone()));
                 fresh.versions.get(&id).into_iter().flatten().for_each(|v| mem.put_version(v.clone()));

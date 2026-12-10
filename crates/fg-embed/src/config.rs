@@ -86,11 +86,7 @@ impl Config {
         let bad = |e: &dyn std::fmt::Display| Error::Invalid(format!("store {location}: {e}"));
         let (store, catalog): (Store, PathBuf) = match location.split_once("://") {
             Some(("s3", _)) => {
-                let eps: std::collections::BTreeMap<_, _> =
-                    std::env::vars().filter(|(k, _)| k.contains("ENDPOINT")).collect();
-                let dir = cache_root()
-                    .join("fieldgraph")
-                    .join(format!("{:016x}", hash(format!("{location} {eps:?}"))));
+                let dir = s3_catalog_dir(location);
                 let budget = fg_model::Config::from_env(Mode::Normal, |k| std::env::var(k).ok())?.disk_cache;
                 let ranges = fg_store::objstore::DiskCache::open(&dir.join("ranges"), budget)?;
                 (Store::connect(location, &[])?.with_disk_cache(ranges), dir)
@@ -105,6 +101,12 @@ impl Config {
         let catalog = Catalog::open_or_restore(&store, &db_path).await?;
         Ok(Config { hosting: Some(hosting), ..Config::new(store, catalog) })
     }
+}
+
+pub(crate) fn s3_catalog_dir(location: &str) -> PathBuf {
+    let eps: std::collections::BTreeMap<_, _> =
+        std::env::vars().filter(|(k, _)| k.contains("ENDPOINT")).collect();
+    cache_root().join("fieldgraph").join(format!("{:016x}", hash(format!("{location} {eps:?}"))))
 }
 
 pub(crate) fn cache_root() -> PathBuf {

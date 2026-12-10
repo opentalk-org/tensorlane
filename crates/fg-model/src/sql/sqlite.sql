@@ -18,6 +18,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     workers TEXT NOT NULL DEFAULT '[]',
     error TEXT,
     progress TEXT,
+    tlane TEXT,
+    trun TEXT,
+    tvar TEXT,
     PRIMARY KEY (id)
 );
 

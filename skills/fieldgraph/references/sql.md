@@ -27,10 +27,10 @@ Recent jobs:
 SELECT id, status, submitted, git_commit, targets FROM fg.jobs ORDER BY submitted DESC LIMIT 10
 ```
 
-The source a job ran, uncommitted edits included (`p.get(None, bundle)` returns its tar path):
+The source a job ran, uncommitted edits included (`p.get(None, bundle)` returns its tar path), and its pruned `.tlane`/`.trun`/`.tvar` snapshot:
 
 ```sql
-SELECT bundle, git_commit, git_dirty_hash, client_host FROM fg.jobs WHERE id = '<job>'
+SELECT bundle, git_commit, git_dirty_hash, client_host, tlane, trun, tvar FROM fg.jobs WHERE id = '<job>'
 ```
 
 - `reaches[1]` is `module.qualname=hash` of the op's function or class; the rest of

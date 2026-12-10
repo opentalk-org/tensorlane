@@ -68,6 +68,31 @@ pub enum Rpc {
     Pin {
         job: JobId,
     },
+    Unpin {
+        job: JobId,
+    },
+    PinEdge {
+        pin_key: String,
+        kind: String,
+        label: Option<String>,
+    },
+    UnpinEdge {
+        pin_key: String,
+    },
+    CacheDrop {
+        target: String,
+        dry_run: bool,
+        force: bool,
+    },
+    CacheSummary {
+        pricing_json: Option<String>,
+    },
+    CacheSimulate {
+        spec_json: String,
+    },
+    CacheDollarGc {
+        spec_json: String,
+    },
     Tag {
         job: JobId,
         tag: String,
@@ -250,6 +275,15 @@ pub struct JobMeta {
     /// The bundle of each table whose saved writer a run reopened: its leases run that code.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub bundles: std::collections::BTreeMap<String, String>,
+    /// Pruned `.tlane` topology snapshot of what actually executed in this job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tlane: Option<String>,
+    /// Pruned `.trun` execution/deploy snapshot of what actually executed in this job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trun: Option<String>,
+    /// Pruned `.tvar` seed/variable bindings used by this job (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tvar: Option<String>,
 }
 
 fn is_default_table_options(o: &TableOptions) -> bool {

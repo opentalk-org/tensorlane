@@ -246,12 +246,18 @@ pub async fn build_ve_table_spec(
     }
     let mut edge_overrides = std::collections::BTreeMap::new();
     for (col, &eh) in &vt.derived_edges {
-        let bs = match crate::store::read_edge(store, eh, sgs[0].group).await {
-            Ok(bs) => bs,
-            Err(Error::NotFound(_)) => continue,
-            Err(e) => return Err(e),
-        };
-        let Some(eb) = bs.first() else { continue };
+        let mut eb = None;
+        for sg in sgs.iter().rev() {
+            match crate::store::read_edge(store, eh, sg.group).await {
+                Ok(mut bs) if !bs.is_empty() => {
+                    eb = Some(bs.swap_remove(0));
+                    break;
+                }
+                Ok(_) | Err(Error::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        let Some(eb) = eb else { continue };
         let esc = eb.schema();
         let Some(ef) = esc
             .field_with_name(col)
@@ -262,7 +268,7 @@ pub async fn build_ve_table_spec(
             continue;
         };
         if !fields.iter().any(|f| f.name() == col) {
-            fields.push(ef.clone().with_name(col));
+            fields.push(ef.clone().with_name(col).with_nullable(true));
         }
         edge_overrides.insert(col.clone(), crate::sql::EdgeSource::EdgeFile(eh));
     }

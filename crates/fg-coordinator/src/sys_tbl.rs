@@ -206,7 +206,7 @@ async fn reg_jobs(ctx: &SessionContext, catalog: &Catalog) -> Result<()> {
         "jobs",
         "id utf8, name utf8?, status utf8, submitted ts, started ts?, finished ts?, project utf8, \
          bundle utf8?, error utf8?, pinned bool, options utf8, targets utf8, git_commit utf8?, \
-         git_dirty_hash utf8?, client_host utf8?, inputs utf8",
+         git_dirty_hash utf8?, client_host utf8?, inputs utf8, tlane utf8?, trun utf8?, tvar utf8?",
         vec![
             str_col(js.iter().map(|j| j.id.to_string())),
             opt_str(js.iter().map(|j| j.name.as_deref())),
@@ -224,6 +224,9 @@ async fn reg_jobs(ctx: &SessionContext, catalog: &Catalog) -> Result<()> {
             opt_str(js.iter().map(|j| j.git_dirty_hash.as_deref())),
             opt_str(js.iter().map(|j| j.client_host.as_deref())),
             str_col(js.iter().map(|j| j.inputs.as_str())),
+            opt_str(js.iter().map(|j| j.tlane.as_deref())),
+            opt_str(js.iter().map(|j| j.trun.as_deref())),
+            opt_str(js.iter().map(|j| j.tvar.as_deref())),
         ],
     )
 }

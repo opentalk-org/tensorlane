@@ -239,6 +239,113 @@ fn close_all(py: Python<'_>) {
     py.detach(fg_embed::close_all)
 }
 
+#[pyfunction]
+fn unpin_job(py: Python<'_>, rt: PyRef<runtime::Runtime>, id: &str) -> PyResult<()> {
+    let jid: fg_model::ids::JobId = id.parse().py()?;
+    let c = rt.client();
+    block(py, async move { c.rpc(fg_model::wire::Rpc::Unpin { job: jid }, vec![]).await }).py().map(drop)
+}
+
+#[pyfunction]
+#[pyo3(signature = (rt, pin_key, kind, label=None))]
+fn pin_edge(
+    py: Python<'_>,
+    rt: PyRef<runtime::Runtime>,
+    pin_key: String,
+    kind: String,
+    label: Option<String>,
+) -> PyResult<()> {
+    let c = rt.client();
+    block(py, async move { c.rpc(fg_model::wire::Rpc::PinEdge { pin_key, kind, label }, vec![]).await })
+        .py()
+        .map(drop)
+}
+
+#[pyfunction]
+fn unpin_edge(py: Python<'_>, rt: PyRef<runtime::Runtime>, pin_key: String) -> PyResult<()> {
+    let c = rt.client();
+    block(py, async move { c.rpc(fg_model::wire::Rpc::UnpinEdge { pin_key }, vec![]).await }).py().map(drop)
+}
+
+#[pyfunction]
+#[pyo3(signature = (rt, target, dry_run=true, force=false))]
+fn cache_drop(
+    py: Python<'_>,
+    rt: PyRef<runtime::Runtime>,
+    target: String,
+    dry_run: bool,
+    force: bool,
+) -> PyResult<String> {
+    let c = rt.client();
+    let (reply, _) =
+        block(
+            py,
+            async move { c.rpc(fg_model::wire::Rpc::CacheDrop { target, dry_run, force }, vec![]).await },
+        )
+        .py()?;
+    match reply {
+        fg_model::wire::Reply::Json(s) => Ok(s),
+        other => Err(errors::FieldgraphError::new_err(format!("cache_drop: unexpected reply {other:?}"))),
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (tlane, tvar=None))]
+fn inspect_lane<'py>(py: Python<'py>, tlane: &str, tvar: Option<&str>) -> PyResult<Bound<'py, PyAny>> {
+    let rep = fg_lane::inspect::inspect_lane_source(tlane, tvar).map_err(errors::PlanningError::new_err)?;
+    let text = serde_json::to_string(&rep).map_err(|e| errors::PlanningError::new_err(e.to_string()))?;
+    py.import("json")?.call_method1("loads", (text,))
+}
+
+#[pyfunction]
+#[pyo3(signature = (rt, pricing_json=None))]
+fn cache_summary(
+    py: Python<'_>,
+    rt: PyRef<runtime::Runtime>,
+    pricing_json: Option<String>,
+) -> PyResult<String> {
+    let c = rt.client();
+    let (reply, _) =
+        block(py, async move { c.rpc(fg_model::wire::Rpc::CacheSummary { pricing_json }, vec![]).await })
+            .py()?;
+    match reply {
+        fg_model::wire::Reply::Json(s) => Ok(s),
+        other => Err(errors::FieldgraphError::new_err(format!("cache_summary: unexpected reply {other:?}"))),
+    }
+}
+
+#[pyfunction]
+fn cache_simulate(py: Python<'_>, rt: PyRef<runtime::Runtime>, spec_json: String) -> PyResult<String> {
+    let c = rt.client();
+    let (reply, _) =
+        block(py, async move { c.rpc(fg_model::wire::Rpc::CacheSimulate { spec_json }, vec![]).await })
+            .py()?;
+    match reply {
+        fg_model::wire::Reply::Json(s) => Ok(s),
+        other => Err(errors::FieldgraphError::new_err(format!("cache_simulate: unexpected reply {other:?}"))),
+    }
+}
+
+#[pyfunction]
+fn cache_dollar_gc(py: Python<'_>, rt: PyRef<runtime::Runtime>, spec_json: String) -> PyResult<String> {
+    let c = rt.client();
+    let (reply, _) =
+        block(py, async move { c.rpc(fg_model::wire::Rpc::CacheDollarGc { spec_json }, vec![]).await })
+            .py()?;
+    match reply {
+        fg_model::wire::Reply::Json(s) => Ok(s),
+        other => {
+            Err(errors::FieldgraphError::new_err(format!("cache_dollar_gc: unexpected reply {other:?}")))
+        }
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (text, uri, method, line = 0, col = 0))]
+fn lsp_query(text: &str, uri: &str, method: &str, line: u32, col: u32) -> String {
+    fg_lane::lsp::lsp_one_shot(uri, text, method, line, col)
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     fg_embed::warm_ctx();
@@ -260,6 +367,15 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(link_seed, m)?)?;
     m.add_function(wrap_pyfunction!(worker_link, m)?)?;
     m.add_function(wrap_pyfunction!(close_all, m)?)?;
+    m.add_function(wrap_pyfunction!(unpin_job, m)?)?;
+    m.add_function(wrap_pyfunction!(pin_edge, m)?)?;
+    m.add_function(wrap_pyfunction!(unpin_edge, m)?)?;
+    m.add_function(wrap_pyfunction!(cache_drop, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_lane, m)?)?;
+    m.add_function(wrap_pyfunction!(cache_summary, m)?)?;
+    m.add_function(wrap_pyfunction!(cache_simulate, m)?)?;
+    m.add_function(wrap_pyfunction!(cache_dollar_gc, m)?)?;
+    m.add_function(wrap_pyfunction!(lsp_query, m)?)?;
     m.py().import("atexit")?.call_method1("register", (m.getattr("close_all")?,))?;
     Ok(())
 }

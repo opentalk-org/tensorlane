@@ -1,0 +1,133 @@
+"""Thin IDE actions delegating to `project.{check_lane,plan_lane,run_lane,sql,job}`."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from fieldgraph.cache import materialize_bundle
+
+
+def _ser(v: Any) -> Any:
+    return v.isoformat() if isinstance(v, datetime) else v
+
+
+def _safe_sql(project: Any, sql: str, params: list[Any], limit: int = 100) -> list[dict[str, Any]]:
+    try:
+        _, rows, _, _ = project.sql(None, sql, params).take(limit)
+        return [{k: _ser(v) for k, v in r.items()} for r in rows]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def check_job_diagnostics(project: Any, _cache_root: Path, job: dict[str, Any]) -> dict[str, Any]:
+    """Run `project.check_lane("job:<id>", strict=True)`."""
+    try:
+        rep = project.check_lane(f"job:{job['id']}", strict=True)
+        return {"ok": bool(rep.get("ok")), "diagnostics": rep.get("diagnostics", [])}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "diagnostics": [{"start": 0, "end": 0, "message": str(exc)}]}
+
+
+def plan_job_overlay(project: Any, _cache_root: Path, job: dict[str, Any]) -> dict[str, Any]:
+    """Run `project.plan_lane("job:<id>")`."""
+    try:
+        rep = project.plan_lane(f"job:{job['id']}")
+        return {
+            "entries": rep.get("entries", []),
+            "cached": int(rep.get("cached", 0)),
+            "stale": int(rep.get("stale", 0)),
+            "new_nodes": int(rep.get("new_nodes", 0)),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"entries": [], "cached": 0, "stale": 0, "new_nodes": 0, "error": str(exc)}
+
+
+def fetch_job_telemetry(project: Any, job_id: str) -> dict[str, Any]:
+    """Fetch `fg.calls`, `fg.errors`, `fg.logs`, and `fg.ops` using bound SQL parameters."""
+    calls = _safe_sql(
+        project,
+        "SELECT op, status, rows_in, rows_out, rows_cached, worker_s, finished FROM fg.calls WHERE job = $1 ORDER BY finished DESC LIMIT 100",
+        [job_id],
+    )
+    errors = _safe_sql(
+        project,
+        "SELECT op, call, attempts, error_type, message, traceback, time, _id FROM fg.errors WHERE job = $1 ORDER BY time DESC LIMIT 50",
+        [job_id],
+    )
+    logs = _safe_sql(
+        project,
+        "SELECT op, worker, time, stream, line FROM fg.logs WHERE job = $1 ORDER BY time DESC LIMIT 100",
+        [job_id],
+    )
+    ops = _safe_sql(
+        project,
+        "SELECT name, op_key, current, code_hash, reaches FROM fg.ops WHERE defined_in_job = $1 ORDER BY name LIMIT 100",
+        [job_id],
+    )
+    return {"job_id": job_id, "calls": calls, "errors": errors, "logs": logs, "ops": ops}
+
+
+def pin_job(project: Any, job_id: str) -> dict[str, Any]:
+    try:
+        project.job(job_id).pin()
+        return {"ok": True, "id": job_id, "pinned": True}
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)}
+
+
+def tag_job(project: Any, job_id: str, tag: str) -> dict[str, Any]:
+    clean = tag.strip()
+    if not clean:
+        return {"error": "tag must not be empty"}
+    try:
+        project.job(job_id).tag(clean)
+        return {"ok": True, "id": job_id, "tag": clean}
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)}
+
+
+def sandbox_check_or_run(
+    project: Any,
+    tlane: str,
+    trun: str,
+    tvar: Any,
+    mode: str = "check",
+    target: Any = None,
+) -> dict[str, Any]:
+    """Check, plan, or submit edited `.tlane`/`.trun`/`.tvar` using `materialize_bundle`."""
+    tvar_s = tvar if isinstance(tvar, str) else ""
+    target_s = target.strip() if isinstance(target, str) and target.strip() else None
+    if not tlane.strip() and not trun.strip():
+        return {"error": "tlane or trun source required"}
+    entry = materialize_bundle(project, tlane, trun, tvar_s, remap_project=True)
+    try:
+        if mode == "check":
+            return project.check_lane(entry, strict=True)
+        if mode == "plan":
+            return project.plan_lane(entry, target=target_s)
+        if mode == "run":
+            job = project.run_lane(entry, target=target_s)
+            return {"ok": True, "job_id": job.id, "status": "submitted"}
+        return {"error": f"unknown sandbox mode: {mode}"}
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)}
+
+
+def lsp_request(body: dict[str, Any]) -> dict[str, Any]:
+    """Run a stateless `fg-lane` LSP request (`diagnostics`, `completion`, `hover`, `definition`, `formatting`, `inlayHint`, `codeAction`)."""
+    import json
+
+    from fieldgraph import _native
+
+    text = str(body.get("text") or "")
+    uri = str(body.get("uri") or "file:///pipeline.tlane")
+    method = str(body.get("method") or "diagnostics")
+    line = int(body.get("line") or 0)
+    col = int(body.get("col") or 0)
+    try:
+        raw = _native.lsp_query(text, uri, method, line, col)
+        return {"result": json.loads(raw)}
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)}

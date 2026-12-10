@@ -149,10 +149,41 @@ class Project:
         id: str,
         var_file: str | None = None,
     ) -> dict[str, Any]:
-        """Fetch decoded row `id` and any recorded errors for `target` resolved via `lane`."""
+        """Fetch decoded row `id`, errors, and job logs for `target` resolved via `lane` (or `job:<id>`)."""
+
+    @property
+    def cache(self) -> CacheManager:
+        """Dollar-priced cache manager (`summary`, `simulate`, `gc`, `pin`, `unpin`, `drop`)."""
 
     def gc(self, target: str | None = None) -> dict[str, Any]:
         """Run garbage collection on unreferenced containers, blobs, and cache entries."""
+
+class CacheManager:
+    def summary(self, *, pricing: dict[str, Any] | None = None) -> dict[str, Any]: ...
+    def simulate(
+        self,
+        *,
+        mode: str = "budget",
+        max_gb: float | None = None,
+        max_usd_mo: float | None = None,
+        retention_days: float | None = None,
+        pricing: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+    def gc(
+        self,
+        *,
+        mode: str = "budget",
+        max_gb: float | None = None,
+        max_usd_mo: float | None = None,
+        retention_days: float | None = None,
+        pricing: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+    def pin(self, key: str, *, kind: str = "edge", label: str | None = None) -> None: ...
+    def unpin(self, key: str, *, kind: str = "edge") -> None: ...
+    def drop(self, target: str, *, dry_run: bool = True, force: bool = False) -> dict[str, Any]: ...
+
+def inspect_lane(tlane: str, tvar: str | None = None) -> dict[str, Any]:
+    """Parse `.tlane` (and optional `.tvar`) with `fg-lane` and return schemas, ops, values, and DAG."""
 
 class Job:
     id: str
@@ -164,6 +195,7 @@ class Job:
     def progress(self) -> Result: ...
     def logs(self, *, op: str | None = None, follow: bool = False) -> Iterator[str]: ...
     def pin(self) -> None: ...
+    def unpin(self) -> None: ...
     def tag(self, name: str) -> None: ...
 
 class Result:
@@ -171,6 +203,7 @@ class Result:
     def to_arrow(self) -> pa.Table: ...
     def to_pandas(self) -> Any: ...
     def to_pylist(self) -> list[dict[str, Any]]: ...
+    def take(self, max_rows: int) -> tuple[list[str], list[dict[str, Any]], int, bool]: ...
 
 class Actor:
     def __getattr__(self, method: str) -> Callable[..., Future]: ...

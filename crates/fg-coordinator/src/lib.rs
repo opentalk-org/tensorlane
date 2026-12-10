@@ -7,6 +7,8 @@ extern crate fg_deps_dylib;
 mod admin;
 pub use admin::{seal_key_file, sealing_key};
 pub mod blocks;
+mod cache_admin;
+mod cache_summary;
 mod chains;
 mod control;
 mod edges;

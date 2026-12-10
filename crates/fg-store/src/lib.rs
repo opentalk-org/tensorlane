@@ -5,6 +5,7 @@
 extern crate fg_deps_dylib;
 
 pub mod auth;
+pub mod cache_gc;
 pub mod commit;
 pub mod compact;
 pub mod diskcache;

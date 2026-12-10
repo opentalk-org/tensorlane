@@ -163,6 +163,12 @@ pub(crate) async fn load_stored_view_keys(
 ) -> Vec<(String, String, Key)> {
     let cat_path = if let Some(p) = store_uri.strip_prefix("file://") {
         Path::new(p).join("_catalog/catalog.sqlite")
+    } else if store_uri.starts_with("s3://") {
+        let p = crate::config::s3_catalog_dir(store_uri).join("catalog.sqlite");
+        if !p.exists() {
+            return vec![];
+        }
+        p
     } else if !store_uri.contains("://") {
         Path::new(store_uri).join("_catalog/catalog.sqlite")
     } else {
@@ -225,6 +231,28 @@ pub(crate) async fn load_stored_view_keys(
         if let Some(st) = store_tables.iter_mut().find(|s| s.name == t.name) {
             st.version = latest.map(|v| v.version);
             st.input_versions = inp;
+        }
+    }
+    let mut seen_views: std::collections::BTreeSet<String> = out.iter().map(|(n, _, _)| n.clone()).collect();
+    let jobs = cat
+        .rows::<fg_model::record::Job>(fg_model::record::Query {
+            filter: Some("status IN ('succeeded','partial') AND ir IS NOT NULL".into()),
+            order: Some("submitted DESC".into()),
+            limit: Some(200),
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_default();
+    for j in jobs {
+        let Some(ir) = j.ir.as_deref() else { continue };
+        let Ok(g) = fg_logic::ir::GraphSpec::decode(ir.as_bytes()) else { continue };
+        for (name, node) in &g.nodes {
+            if let (fg_logic::ir::Name::View(v), fg_logic::ir::Node::View { sql, params }) = (name, node)
+                && seen_views.insert(v.clone())
+            {
+                let vk = fg_lane::sql_view_key_in_graph(sql, params, &g, &g.ve_tables);
+                out.push((v.clone(), String::new(), vk));
+            }
         }
     }
     out

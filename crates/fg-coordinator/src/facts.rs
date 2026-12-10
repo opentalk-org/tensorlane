@@ -297,19 +297,16 @@ pub fn describe(id: JobId, submit: &Submit, plan: &Plan, names: &[&Name]) -> Job
     });
     let wanted = if meta.targets.is_empty() { named.collect() } else { meta.targets.clone() };
     let inputs = plan.heads.iter().map(|(n, (_, v))| serde_json::json!({"table": n, "version": v}));
-    Job {
-        name: submit.options.name.clone(),
-        git_commit: meta.git_commit.clone(),
-        git_dirty_hash: meta.git_dirty_hash.clone(),
-        bundle: meta.bundle.clone(),
-        client_host: meta.client_host.clone(),
-        ir: String::from_utf8(submit.ir.clone()).ok(),
-        targets: json(wanted.into()),
-        inputs: json(inputs.collect()),
-        options: json(serde_json::to_value(&submit.options).unwrap_or_default()),
-        workers: json(serde_json::to_value(&submit.workers).unwrap_or_default()),
-        ..record(id, JobState::Running, crate::jobs::now())
-    }
+    let mut job = record(id, JobState::Running, crate::jobs::now());
+    job.name = submit.options.name.clone();
+    (job.git_commit, job.git_dirty_hash) = (meta.git_commit.clone(), meta.git_dirty_hash.clone());
+    (job.bundle, job.client_host) = (meta.bundle.clone(), meta.client_host.clone());
+    (job.ir, job.targets, job.inputs) =
+        (String::from_utf8(submit.ir.clone()).ok(), json(wanted.into()), json(inputs.collect()));
+    job.options = json(serde_json::to_value(&submit.options).unwrap_or_default());
+    job.workers = json(serde_json::to_value(&submit.workers).unwrap_or_default());
+    (job.tlane, job.trun, job.tvar) = (meta.tlane.clone(), meta.trun.clone(), meta.tvar.clone());
+    job
 }
 
 /// Tables `names` stream, view, copy or expand that another lease of this job writes (O-D5).
@@ -380,12 +377,11 @@ pub fn env(graph: &GraphSpec, names: &[Name], submit: &Submit) -> Env {
 
 /// The `fg.jobs` record of a job.
 pub fn record(id: JobId, status: JobState, submitted: fg_model::record::Time) -> Job {
-    let finished = crate::jobs::terminal(status).then(crate::jobs::now);
-    let started = (status != JobState::Queued).then_some(submitted);
-    let mut job = Job { id, status, submitted, started, finished, project_id: 1, ..Job::default() };
-    (job.targets, job.inputs, job.options, job.workers) =
-        ("[]".into(), "[]".into(), "{}".into(), "[]".into());
-    job
+    let fin = crate::jobs::terminal(status).then(crate::jobs::now);
+    let st = (status != JobState::Queued).then_some(submitted);
+    let mut j = Job { id, status, submitted, started: st, finished: fin, project_id: 1, ..Job::default() };
+    (j.targets, j.inputs, j.options, j.workers) = ("[]".into(), "[]".into(), "{}".into(), "[]".into());
+    j
 }
 
 /// Catalog edits for `record` and its not-yet-recorded ops (`fg.ops` only adds rows).
