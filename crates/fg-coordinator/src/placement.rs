@@ -11,7 +11,6 @@ pub struct Offer {
     pub labels: Vec<String>,
     pub version: String,
 }
-
 /// Parses `memory` text (`512MB`, `2GB`, `1.5GiB`, or bytes); empty is 0.
 pub fn bytes(text: &str) -> Option<u64> {
     let t = text.trim();
@@ -22,7 +21,6 @@ pub fn bytes(text: &str) -> Option<u64> {
     let bin = [("KIB", 1), ("MIB", 2), ("GIB", 3), ("TIB", 4)].map(|(u, p)| (u, 1024f64.powi(p)));
     Some((n * dec.iter().chain(&bin).find(|u| u.0 == unit)?.1) as u64)
 }
-
 fn matches(pattern: &str, label: &str) -> bool {
     match pattern.split_once('*') {
         None => pattern == label,
@@ -31,7 +29,6 @@ fn matches(pattern: &str, label: &str) -> bool {
         }
     }
 }
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Procs {
     One,
@@ -239,7 +236,10 @@ pub(crate) async fn ve_plan_all_done(
     let (km, tbl) = (cat.ve().keep_map().await?, names.first().and_then(|n| n.table()).unwrap_or(""));
     let src =
         graph.ve_tables.get(tbl).map(|v| v.source_id.clone()).unwrap_or_else(|| format!("t{}", table.0));
-    let sgs = cat.ve().source_groups(&src).await?;
+    let mut sgs = cat.ve().source_groups(&src).await?;
+    if sgs.is_empty() && src != format!("t{}", table.0) {
+        sgs = cat.ve().source_groups(&format!("t{}", table.0)).await?;
+    }
     if columns.is_empty() || sgs.is_empty() {
         return Ok(false);
     }
@@ -322,79 +322,78 @@ pub(crate) fn numeric_stats(rows: &arrow_array::RecordBatch) -> Vec<(String, f64
         .collect()
 }
 
-pub(crate) async fn record_run_snapshot_tx(
-    tx: &mut sqlx::SqliteConnection,
-    a: &crate::catalog::Advance,
-    src: &str,
-    sgs: &[(u64, fg_model::ids::Key, u64)],
+pub(crate) async fn stage_run_snapshots(
+    store: &fg_store::objstore::Store,
+    cat: &crate::catalog::Catalog,
+    advances: &[crate::catalog::Advance],
+    ops: &mut Vec<fg_model::edge::CommitOp>,
 ) -> fg_model::Result<()> {
     use fg_model::ids::Key;
     use sqlx::{Row, query};
-    let Some(jid) = a.job else { return Ok(()) };
-    let mut edges: Vec<(String, Key)> = a
-        .files
-        .iter()
-        .filter(|f| f.id != f.fragment)
-        .map(|f| (crate::tables::file_edge_path(f).to_string(), f.op_key.unwrap_or_default()))
-        .collect();
-    for r in query("SELECT id FROM packs WHERE table_id = ?1")
-        .bind(a.table)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| fg_model::Error::Failed(format!("run_packs: {e}")))?
-    {
-        edges.push((fg_store::store::blob_pack_path(r.get::<i64, _>(0) as u64), Key::default()));
-    }
-    let mut entries: Vec<fg_model::edge::RunSnapshotEntry> =
-        query("SELECT snapshot_inline FROM runs WHERE run_id = ?1")
-            .bind(jid.to_string())
-            .fetch_optional(&mut *tx)
+    let mut by_job: std::collections::BTreeMap<fg_model::ids::JobId, Vec<fg_model::edge::RunSnapshotEntry>> =
+        Default::default();
+    for a in advances {
+        let Some(jid) = a.job else { continue };
+        let src = format!("t{}", a.table.0);
+        let sgs = cat.ve().source_groups(&src).await?;
+        let mut edges: Vec<(String, Key)> = a
+            .files
+            .iter()
+            .filter(|f| f.id != f.fragment)
+            .map(|f| (crate::tables::file_edge_path(f).to_string(), f.op_key.unwrap_or_default()))
+            .collect();
+        for r in query("SELECT id FROM packs WHERE table_id = ?1")
+            .bind(a.table)
+            .fetch_all(&cat.pool)
             .await
-            .map_err(|e| fg_model::Error::Failed(format!("read_run: {e}")))?
-            .and_then(|r| r.get::<Option<Vec<u8>>, _>(0))
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-    entries.push(fg_model::edge::RunSnapshotEntry {
-        source_id: src.to_owned(),
-        supergroups: sgs.iter().map(|g| g.1).collect(),
-        edges,
-    });
+            .map_err(|e| fg_model::Error::Failed(format!("run_packs: {e}")))?
+        {
+            edges.push((fg_store::store::blob_pack_path(r.get::<i64, _>(0) as u64), Key::default()));
+        }
+        let supergroups = sgs.into_iter().map(|g| g.group).collect();
+        by_job.entry(jid).or_default().push(fg_model::edge::RunSnapshotEntry {
+            source_id: src,
+            supergroups,
+            edges,
+        });
+    }
+    if by_job.is_empty() {
+        return Ok(());
+    }
     let proj: String = query("SELECT name FROM projects LIMIT 1")
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&cat.pool)
         .await
         .map_err(|e| fg_model::Error::Failed(format!("run_proj: {e}")))?
         .map(|r| r.get(0))
         .unwrap_or_else(|| "default".into());
-    let raw =
-        serde_json::to_vec(&entries).map_err(|e| fg_model::Error::Failed(format!("encode_run: {e}")))?;
-    query(
-        "INSERT INTO runs VALUES (?1, ?2, ?3, NULL, 0) \
-         ON CONFLICT(run_id) DO UPDATE SET project = excluded.project, snapshot_inline = excluded.snapshot_inline",
-    )
-    .bind(jid.to_string())
-    .bind(proj)
-    .bind(raw)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| fg_model::Error::Failed(format!("write_run: {e}")))?;
+    for (jid, mut entries) in by_job {
+        let rid = jid.to_string();
+        if let Some(prev) = fg_store::store::load_run_snapshot(store, cat.ve(), &rid).await?
+            && let Ok(mut old) = serde_json::from_slice::<Vec<fg_model::edge::RunSnapshotEntry>>(&prev)
+        {
+            old.append(&mut entries);
+            entries = old;
+        }
+        let raw =
+            serde_json::to_vec(&entries).map_err(|e| fg_model::Error::Failed(format!("encode_run: {e}")))?;
+        let (inl, sp) = if raw.len() <= fg_model::edge::INLINE_SNAPSHOT_MAX {
+            (Some(raw), None)
+        } else {
+            let p = fg_model::edge::run_path(&rid);
+            fg_store::store::write_run_parquet(store, &p, &rid, &raw).await?;
+            (None, Some(p))
+        };
+        ops.push(fg_model::edge::CommitOp::RecordRun {
+            run_id: rid,
+            project: proj.clone(),
+            snapshot_inline: inl,
+            snapshot_path: sp,
+            pinned: false,
+        });
+    }
     Ok(())
 }
-
-pub(crate) fn empty_provider()
--> fg_model::Result<std::sync::Arc<dyn lance::deps::datafusion::catalog::TableProvider>> {
-    use arrow_schema::{DataType, Field, Schema};
-    let sc = std::sync::Arc::new(Schema::new(vec![Field::new("_id", DataType::Utf8, false)]));
-    let st: std::sync::Arc<dyn lance::deps::datafusion::physical_plan::streaming::PartitionStream> =
-        std::sync::Arc::new(crate::sql_tbl::BatchStream(
-            sc.clone(),
-            vec![arrow_array::RecordBatch::new_empty(sc.clone())],
-        ));
-    Ok(std::sync::Arc::new(
-        lance::deps::datafusion::catalog::streaming::StreamingTable::try_new(sc, vec![st])
-            .map_err(|e| fg_model::Error::Failed(e.to_string()))?,
-    ))
-}
-
+pub(crate) use crate::stage::empty_provider;
 #[cfg(test)]
 #[path = "tests/placement.rs"]
 mod tests;

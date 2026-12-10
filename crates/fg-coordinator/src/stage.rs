@@ -256,6 +256,7 @@ pub(crate) async fn stage(
             stats,
         });
     }
+    crate::placement::stage_run_snapshots(store, catalog, &record.advances, &mut ops).await?;
     let commit = if ops.is_empty() {
         None
     } else {
@@ -340,4 +341,18 @@ where
             .await?;
     staged.land(store).await?;
     staged.record(store, catalog).await
+}
+pub(crate) fn empty_provider()
+-> fg_model::Result<std::sync::Arc<dyn lance::deps::datafusion::catalog::TableProvider>> {
+    use arrow_schema::{DataType, Field, Schema};
+    let sc = std::sync::Arc::new(Schema::new(vec![Field::new("_id", DataType::Utf8, false)]));
+    let st: std::sync::Arc<dyn lance::deps::datafusion::physical_plan::streaming::PartitionStream> =
+        std::sync::Arc::new(crate::sql_tbl::BatchStream(
+            sc.clone(),
+            vec![arrow_array::RecordBatch::new_empty(sc.clone())],
+        ));
+    Ok(std::sync::Arc::new(
+        lance::deps::datafusion::catalog::streaming::StreamingTable::try_new(sc, vec![st])
+            .map_err(|e| fg_model::Error::Failed(e.to_string()))?,
+    ))
 }

@@ -312,7 +312,7 @@ pub async fn read_mask(s: &Store, mh: Key) -> Res<(Vec<bool>, u32)> {
     }
     Ok(((0..len).map(|i| (raw[8 + i / 8] >> (i % 8)) & 1 == 1).collect(), live))
 }
-async fn write_run_parquet(s: &Store, p: &str, rid: &str, raw: &[u8]) -> Res {
+pub async fn write_run_parquet(s: &Store, p: &str, rid: &str, raw: &[u8]) -> Res {
     let mut rows = Vec::new();
     let kind = if let Ok(snap) = serde_json::from_slice::<RunSnapshot>(raw) {
         for (t, bs) in snap {

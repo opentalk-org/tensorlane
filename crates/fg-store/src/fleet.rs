@@ -271,6 +271,28 @@ impl StoreCatalog {
         }
         tx.commit().await.ctx("prune")
     }
+    pub async fn source_groups(&self, source_id: &str) -> Result<Vec<crate::commit::SourceGroup>> {
+        use fg_model::edge::DelBitmap;
+        let q = "SELECT seq, group_hash, del_seq, del_bitmap, del_ref FROM sources WHERE source_id=?1 ORDER BY seq ASC";
+        self.all_k(q, source_id)
+            .await?
+            .into_iter()
+            .map(|r| {
+                let del_bitmap = match (r.get::<Option<String>, _>(4), r.get::<Option<Vec<u8>>, _>(3)) {
+                    (Some(h), _) => crate::commit::parse_del_ref(&h)
+                        .map(|(hash, count)| DelBitmap::Spilled { hash, count })?,
+                    (None, Some(b)) => DelBitmap::from_offsets(crate::store::decode_roaring(&b)?),
+                    _ => DelBitmap::Empty,
+                };
+                Ok(crate::commit::SourceGroup {
+                    seq: r.get::<i64, _>(0) as u64,
+                    group: r.get::<String, _>(1).parse()?,
+                    del_seq: r.get::<i64, _>(2) as u64,
+                    del_bitmap,
+                })
+            })
+            .collect()
+    }
 }
 
 pub async fn list_owned_prefixes(store: &Store, prefixes: &[&str]) -> Result<Vec<(String, i64)>> {

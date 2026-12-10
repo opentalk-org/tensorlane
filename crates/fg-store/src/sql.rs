@@ -87,20 +87,29 @@ async fn load_group(st: &Store, base: &[String], sc: &SchemaRef, g: &GroupBindin
         return Ok((n > 0).then(|| RecordBatch::try_new_with_options(sc.clone(), vec![], &o)).transpose()?);
     }
     let (mut cols, mut n_rows): (BTreeMap<String, ArrayRef>, Option<usize>) = (BTreeMap::new(), None);
-    let base_map: Vec<(&str, &str)> = sc
+    let root_ords: Vec<(String, usize)> = base
+        .iter()
+        .filter_map(|b| b.split_once('#').and_then(|(n, o)| Some((n.to_owned(), o.parse().ok()?))))
+        .collect();
+    let need_base: Vec<&str> = sc
         .fields()
         .iter()
-        .filter_map(|f| base.iter().find(|b| b.split('=').next() == Some(f.name().as_str())))
-        .map(|b| b.split_once('=').unwrap_or((b.as_str(), b.as_str())))
+        .map(|f| f.name().as_str())
+        .filter(|n| base.iter().any(|b| b.split('#').next() == Some(*n)))
         .collect();
-    let need_base: Vec<&str> = base_map.iter().map(|(_, s)| *s).collect();
-    if !need_base.is_empty()
-        && let Some(b) = one_batch(read_group_projected(st, g.group, &need_base).await?)?
-    {
-        n_rows = Some(b.num_rows());
-        for &(l, s) in &base_map {
-            if let Ok(i) = b.schema().index_of(s) {
-                cols.insert(l.to_owned(), b.column(i).clone());
+    if !need_base.is_empty() {
+        let raw = if root_ords.is_empty() {
+            read_group_projected(st, g.group, &need_base).await?
+        } else {
+            read_group(st, g.group).await?
+        };
+        if let Some(b) = one_batch(raw)? {
+            let b = if root_ords.is_empty() { b } else { crate::schema::remap_root_cols(b, &root_ords)? };
+            n_rows = Some(b.num_rows());
+            for (i, f) in b.schema().fields().iter().enumerate() {
+                if need_base.contains(&f.name().as_str()) {
+                    cols.insert(f.name().clone(), b.column(i).clone());
+                }
             }
         }
     }

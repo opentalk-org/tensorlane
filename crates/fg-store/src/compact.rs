@@ -195,6 +195,7 @@ pub async fn compact_source_groups(
     for edge in folded {
         ops.push(CommitOp::SetSupergroupDone {
             supergroup: sg_key,
+            edge_hash: edge,
             canon_fn: edge,
             mask: fg_logic::value_edge::all_mask(),
             del_seq: 0,

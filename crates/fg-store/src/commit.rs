@@ -24,7 +24,7 @@ fn merge_offsets(base: &mut Vec<u32>, add: &[u32]) {
     base.sort_unstable();
     base.dedup();
 }
-fn parse_del_ref(s: &str) -> Result<(Key, u32)> {
+pub(crate) fn parse_del_ref(s: &str) -> Result<(Key, u32)> {
     let Some((h, c)) = s.split_once('#') else { return Ok((s.parse()?, 0)) };
     Ok((h.parse()?, c.parse().map_err(|_| Error::Corrupt("bad del count".into()))?))
 }
@@ -268,12 +268,19 @@ impl StoreCatalog {
                     }
                     ex!(src_ins, s, *new_seq as i64, k(g))
                 }
-                SetSupergroupDone { supergroup: s, canon_fn: f, mask: m, del_seq: d, done_bits: b } => {
+                SetSupergroupDone {
+                    supergroup: s,
+                    edge_hash: eh,
+                    canon_fn: f,
+                    mask: m,
+                    del_seq: d,
+                    done_bits: b,
+                } => {
                     rep!(
                         "supergroup_done",
                         "?1,?2,?3,?4,?5,?6",
                         k(s),
-                        k(f),
+                        k(eh),
                         k(m),
                         *d as i64,
                         b.0.as_slice(),
@@ -371,28 +378,6 @@ impl StoreCatalog {
         let ex: Vec<_> = live.iter().filter_map(|c| vs::parse_blob_pack_id(c)).collect();
         live.extend(ex.into_iter().map(|id| vs::blob_pack_path(resolve_pack_redirect(id, &redir))));
         Ok(live)
-    }
-    pub async fn source_groups(&self, source_id: &str) -> Result<Vec<SourceGroup>> {
-        let q = "SELECT seq, group_hash, del_seq, del_bitmap, del_ref FROM sources WHERE source_id=?1 ORDER BY seq ASC";
-        self.all_k(q, source_id)
-            .await?
-            .into_iter()
-            .map(|r| {
-                let del_bitmap = match (r.get::<Option<String>, _>(4), r.get::<Option<Vec<u8>>, _>(3)) {
-                    (Some(h), _) => {
-                        parse_del_ref(&h).map(|(hash, count)| DelBitmap::Spilled { hash, count })?
-                    }
-                    (None, Some(b)) => DelBitmap::from_offsets(vs::decode_roaring(&b)?),
-                    _ => DelBitmap::Empty,
-                };
-                Ok(SourceGroup {
-                    seq: r.get::<i64, _>(0) as u64,
-                    group: r.get::<String, _>(1).parse()?,
-                    del_seq: r.get::<i64, _>(2) as u64,
-                    del_bitmap,
-                })
-            })
-            .collect()
     }
 }
 #[cfg(test)]

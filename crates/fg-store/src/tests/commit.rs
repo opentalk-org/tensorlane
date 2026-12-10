@@ -25,7 +25,14 @@ async fn commit_log_replays_after_crash_and_fences_split_brain() {
         &store,
         vec![
             CommitOp::AppendSource { source_id: "cases".into(), seq: 1, group: g1 },
-            CommitOp::SetSupergroupDone { supergroup: s1, canon_fn: fn1, mask, del_seq: 0, done_bits: bits },
+            CommitOp::SetSupergroupDone {
+                supergroup: s1,
+                edge_hash: fn1,
+                canon_fn: fn1,
+                mask,
+                del_seq: 0,
+                done_bits: bits,
+            },
             CommitOp::RegisterKeyMapRun { map_id: "blob_index".into(), level: 0, run_ref: blob_pack_path(1) },
         ],
         1000,
@@ -179,8 +186,22 @@ async fn delete_rows_auto_spills_above_4kib_and_batch_done_and_live_containers()
         &store,
         vec![
             CommitOp::AppendSource { source_id: "s".into(), seq: 1, group: g1 },
-            CommitOp::SetSupergroupDone { supergroup: sg1, canon_fn: fn1, mask, del_seq: 0, done_bits: b1 },
-            CommitOp::SetSupergroupDone { supergroup: sg2, canon_fn: fn1, mask, del_seq: 0, done_bits: b2 },
+            CommitOp::SetSupergroupDone {
+                supergroup: sg1,
+                edge_hash: fn1,
+                canon_fn: fn1,
+                mask,
+                del_seq: 0,
+                done_bits: b1,
+            },
+            CommitOp::SetSupergroupDone {
+                supergroup: sg2,
+                edge_hash: fn1,
+                canon_fn: fn1,
+                mask,
+                del_seq: 0,
+                done_bits: b2,
+            },
             CommitOp::SetSupergroupEpack {
                 supergroup: sg1,
                 edge: fn1,
@@ -367,7 +388,14 @@ async fn cbor_commit_header_and_all_commit_op_variants_round_trip() {
             spilled_hash: Some(k2),
         },
         CommitOp::CompactSource { source_id: "s".into(), old_seqs: vec![(1, 2)], new_seq: 3, new_group: k1 },
-        CommitOp::SetSupergroupDone { supergroup: k1, canon_fn: k2, mask: k3, del_seq: 0, done_bits: bits },
+        CommitOp::SetSupergroupDone {
+            supergroup: k1,
+            edge_hash: k2,
+            canon_fn: k2,
+            mask: k3,
+            del_seq: 0,
+            done_bits: bits,
+        },
         CommitOp::SetSupergroupEpack {
             supergroup: k1,
             edge: k3,

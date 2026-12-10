@@ -255,18 +255,18 @@ pub async fn build_ve_table_spec(
             base_cols.push(f.name().clone());
         } else {
             let logical = by_ord.get(&ord).copied().unwrap_or(f.name().as_str());
-            ord += 1;
             fields.push((**f).clone().with_name(logical));
-            if logical == f.name().as_str() {
-                base_cols.push(logical.to_owned());
-            } else {
-                base_cols.push(format!("{logical}={}", f.name()));
-            }
+            base_cols.push(format!("{logical}#{ord}"));
+            ord += 1;
         }
     }
     let mut edge_overrides = std::collections::BTreeMap::new();
     for (col, &eh) in &vt.derived_edges {
-        let bs = crate::store::read_edge(store, eh, sgs[0].group).await?;
+        let bs = match crate::store::read_edge(store, eh, sgs[0].group).await {
+            Ok(bs) => bs,
+            Err(Error::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        };
         let Some(eb) = bs.first() else { continue };
         let esc = eb.schema();
         let Some(ef) = esc.fields().first() else { continue };

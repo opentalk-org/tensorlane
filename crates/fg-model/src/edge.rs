@@ -1,9 +1,7 @@
 //! Pure Value-Edge model layouts (docs/value-edge-model.md v3). No I/O.
-
 use crate::ids::{Domain, Key};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-
 pub const SUPERGROUP_SIZE: usize = 256;
 pub const TARGET_GROUP_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_GROUP_BYTES: usize = 128 * 1024 * 1024;
@@ -235,6 +233,7 @@ pub enum CommitOp {
     },
     SetSupergroupDone {
         supergroup: Key,
+        edge_hash: Key,
         canon_fn: Key,
         mask: Key,
         del_seq: u64,

@@ -214,8 +214,9 @@ fn gate_2a_full_rename_produces_identical_edge_hashes_and_zero_name_leaks() {
     assert_eq!(vkeys(&p1), vkeys(&p2), "plan_diff SQL view recipe_keys must be identical across rename");
 }
 
-/// Gate 2b (M2): Running a renamed `.tlane` against the same store skips via O(1) `supergroup_done`
-/// (including across `fn_keep`), and `drop_cache` invalidates via the `canon_fn` index.
+/// Gate 2b (M2): `SetSupergroupDone` persists distinct `edge_hash` + `canon_fn` across `_commits/`
+/// crash replay, renamed `.tlane` + `fn_keep` matches `edge_hash` and skips via `supergroup_done`,
+/// and real `Rpc::DropCache` (`drop_supergroup_done`) invalidates by `canon_fn` without `recipes`.
 #[tokio::test]
 async fn gate_2b_runtime_rename_zero_worker_calls_and_o1_skip() {
     let dir = tempfile::tempdir().unwrap();
@@ -231,7 +232,11 @@ async fn gate_2b_runtime_rename_zero_worker_calls_and_o1_skip() {
     std::fs::write(&v1, "docs = from_store(\"cases\")\n").unwrap();
     let f2 = dir.path().join("b.tlane");
     let v2 = dir.path().join("b.tvar");
-    std::fs::write(&f2, "from python(\"./ops2.py\") import dbl\nlet items $= { _id: str\n z_first: int\n out $= dbl(items.z_first) }\n").unwrap();
+    std::fs::write(
+        &f2,
+        "from python(\"./ops2.py\") import dbl\nlet items $= { _id: str\n z_first: int\n out $= dbl(items.z_first) }\n",
+    )
+    .unwrap();
     std::fs::write(&v2, "items = from_store(\"cases\")\n").unwrap();
 
     let (r1, r2) = (fg_lane::load_project(&f1).unwrap(), fg_lane::load_project(&f2).unwrap());
@@ -259,6 +264,7 @@ async fn gate_2b_runtime_rename_zero_worker_calls_and_o1_skip() {
     let eh1 = *vt1.derived_edges.get("y").unwrap();
     let eh2 = *vt2.derived_edges.get("out").unwrap();
     assert_eq!(eh1, eh2, "edge_hash must match across table+col rename AND fn_keep");
+    assert_ne!(eh1, old_op, "edge_hash must be distinct from bare canon_fn");
 
     let s = TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
@@ -275,9 +281,11 @@ async fn gate_2b_runtime_rename_zero_worker_calls_and_o1_skip() {
             &store,
             vec![
                 fg_model::edge::CommitOp::AppendSource { source_id: "cases".into(), seq: 1, group: g },
+                fg_model::edge::CommitOp::SetFnKeep { new_fn: new_op, old_fn: old_op },
                 fg_model::edge::CommitOp::SetSupergroupDone {
                     supergroup: sg,
-                    canon_fn: eh1,
+                    edge_hash: eh1,
+                    canon_fn: old_op,
                     mask,
                     del_seq: 0,
                     done_bits: bits,
@@ -287,27 +295,43 @@ async fn gate_2b_runtime_rename_zero_worker_calls_and_o1_skip() {
         )
         .await
         .unwrap();
-    // Renamed .tlane hits O(1) supergroup_done with 0 worker calls!
-    let done = cat.ve().supergroup_done_batch(&[(sg, eh2, mask, 0)]).await.unwrap();
-    assert!(done[0].is_complete(1), "renamed .tlane must hit O(1) supergroup_done");
-    // Update canon_fn column and verify drop_cache invalidation by canon_fn works without recipes!
-    sqlx::query("UPDATE supergroup_done SET canon_fn = ?1 WHERE edge_hash = ?2")
-        .bind(old_op.to_string())
-        .bind(eh1.to_string())
-        .execute(cat.ve().pool())
+    // Delete local SQLite and replay `_commits/` to prove BOTH edge_hash AND canon_fn survive!
+    drop(cat);
+    for suf in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suf}", db.display()));
+    }
+    let restored = Catalog::open_or_restore(&store, db.to_str().unwrap()).await.unwrap();
+    let done = restored.ve().supergroup_done_batch(&[(sg, eh2, mask, 0)]).await.unwrap();
+    assert!(done[0].is_complete(1), "replayed supergroup_done must match renamed .tlane edge_hash");
+    // Open Embed and call real Rpc::DropCache -> exercises admin.rs::drop_supergroup_done by canon_fn!
+    restored
+        .put(&[fg_model::fleet::Op {
+            op_key: old_op,
+            name: "dbl".into(),
+            code_hash: old_op.to_string(),
+            packages: None,
+            reaches: None,
+            init: None,
+            args: None,
+            defined_in_job: None,
+            doc: None,
+            returns: None,
+            defined: fg_model::record::Time(1),
+        }])
         .await
         .unwrap();
-    sqlx::query("DELETE FROM supergroup_done WHERE canon_fn = ?1")
-        .bind(km.canon_fn(new_op).to_string())
-        .execute(cat.ve().pool())
-        .await
-        .unwrap();
-    let after_drop = cat.ve().supergroup_done_batch(&[(sg, eh2, mask, 0)]).await.unwrap();
-    assert!(!after_drop[0].is_complete(1), "drop_cache by canon_fn must invalidate supergroup_done");
+    let embed = fg_embed::Embed::open(fg_embed::Config::new(store.clone(), restored.clone())).await.unwrap();
+    embed.rpc(fg_model::rpc::Rpc::Drop { name: "cache:dbl".into() }, vec![]).await.unwrap();
+    let after_drop = restored.ve().supergroup_done_batch(&[(sg, eh2, mask, 0)]).await.unwrap();
+    assert!(
+        !after_drop[0].is_complete(1),
+        "real Rpc::DropCache must invalidate supergroup_done via canon_fn index without recipes"
+    );
 }
 
-/// Gate 3 (M2): SQL resolves table/column names purely from `.tlane`'s `VeTableDef` edge map
-/// (with zero rows in legacy SQLite `tables`/`files`/`recipes`) and maps renamed root columns by ordinal.
+/// Gate 3 (M2): Real `Rpc::Sql` resolves table/column names purely from `.tlane`'s `VeTableDef`
+/// (with ZERO rows in SQLite `tables`/`files`/`recipes`), maps mixed old+renamed root groups by
+/// declaration ordinal, executes SQL views, and resolves `FOR VERSION AS OF` (inline + spilled `runs`).
 #[tokio::test]
 async fn gate_3_sql_resolves_purely_from_tlane_edge_map() {
     use arrow_array::{Int64Array, RecordBatch, StringArray};
@@ -347,26 +371,75 @@ async fn gate_3_sql_resolves_purely_from_tlane_edge_map() {
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
     let cat = Catalog::open_or_restore(&store, db.to_str().unwrap()).await.unwrap();
 
-    // Write physical group with OLD column name `x` and edge under `edge_hash`!
-    let g_sc = Arc::new(Schema::new(vec![
+    // Mixed groups: G1 has OLD physical column name `x`, G2 has RENAMED physical column name `z_first`!
+    let g1_sc = Arc::new(Schema::new(vec![
         Field::new("_id", DataType::Utf8, false),
         Field::new("x", DataType::Int64, false),
     ]));
-    let g_batch = RecordBatch::try_new(
-        g_sc,
-        vec![Arc::new(StringArray::from(vec!["a", "b", "c"])), Arc::new(Int64Array::from(vec![10, 20, 30]))],
+    let g1_b = RecordBatch::try_new(
+        g1_sc,
+        vec![Arc::new(StringArray::from(vec!["a", "b"])), Arc::new(Int64Array::from(vec![10, 20]))],
     )
     .unwrap();
-    let (gh, _) = fg_store::store::write_group(&store, &g_batch).await.unwrap();
-    let e_sc = Arc::new(Schema::new(vec![Field::new("y", DataType::Int64, false)]));
-    let e_batch = RecordBatch::try_new(e_sc, vec![Arc::new(Int64Array::from(vec![20, 40, 60]))]).unwrap();
-    fg_store::store::write_edge(&store, eh, gh, &e_batch).await.unwrap();
+    let (gh1, _) = fg_store::store::write_group(&store, &g1_b).await.unwrap();
+    let e1_sc = Arc::new(Schema::new(vec![Field::new("y", DataType::Int64, false)]));
+    let e1_b = RecordBatch::try_new(e1_sc, vec![Arc::new(Int64Array::from(vec![20, 40]))]).unwrap();
+    fg_store::store::write_edge(&store, eh, gh1, &e1_b).await.unwrap();
+
+    let g2_sc = Arc::new(Schema::new(vec![
+        Field::new("_id", DataType::Utf8, false),
+        Field::new("z_first", DataType::Int64, false),
+    ]));
+    let g2_b = RecordBatch::try_new(
+        g2_sc,
+        vec![Arc::new(StringArray::from(vec!["c"])), Arc::new(Int64Array::from(vec![30]))],
+    )
+    .unwrap();
+    let (gh2, _) = fg_store::store::write_group(&store, &g2_b).await.unwrap();
+    let e2_sc = Arc::new(Schema::new(vec![Field::new("out", DataType::Int64, false)]));
+    let e2_b = RecordBatch::try_new(e2_sc, vec![Arc::new(Int64Array::from(vec![60]))]).unwrap();
+    fg_store::store::write_edge(&store, eh, gh2, &e2_b).await.unwrap();
+
     cat.ve()
         .commit(
             &store,
-            vec![fg_model::edge::CommitOp::AppendSource { source_id: "cases".into(), seq: 1, group: gh }],
+            vec![
+                fg_model::edge::CommitOp::AppendSource { source_id: "cases".into(), seq: 1, group: gh1 },
+                fg_model::edge::CommitOp::AppendSource { source_id: "cases".into(), seq: 2, group: gh2 },
+            ],
             1_000,
         )
+        .await
+        .unwrap();
+
+    // Record both an inline run snapshot (G1 only) and a >4 KiB spilled run snapshot (G1 only)!
+    let inline_entries = vec![fg_model::edge::RunSnapshotEntry {
+        source_id: "cases".into(),
+        supergroups: vec![gh1],
+        edges: vec![],
+    }];
+    fg_store::store::record_run_snapshot(
+        &store,
+        cat.ve(),
+        "run-inline",
+        "proj",
+        serde_json::to_vec(&inline_entries).unwrap(),
+        true,
+        1_001,
+    )
+    .await
+    .unwrap();
+    let mut big_entries = inline_entries.clone();
+    for i in 0..80 {
+        big_entries.push(fg_model::edge::RunSnapshotEntry {
+            source_id: format!("pad_{i}_{}", "x".repeat(40)),
+            supergroups: vec![gh1],
+            edges: vec![],
+        });
+    }
+    let big_raw = serde_json::to_vec(&big_entries).unwrap();
+    assert!(big_raw.len() > fg_model::edge::INLINE_SNAPSHOT_MAX);
+    fg_store::store::record_run_snapshot(&store, cat.ve(), "run-spilled", "proj", big_raw, true, 1_002)
         .await
         .unwrap();
 
@@ -379,29 +452,40 @@ async fn gate_3_sql_resolves_purely_from_tlane_edge_map() {
         assert_eq!(cnt, 0, "legacy table {legacy} must be empty for Gate 3");
     }
 
-    // Query RENAMED table/columns purely via `.tlane`'s `ve_tables`!
-    let ctx = fg_store::sql::new_ctx();
-    let (names, views) =
-        fg_store::schema::register_ve_tables(&ctx, &store, cat.ve(), &l2.ve_tables, None).await.unwrap();
-    let tbl_name = names.iter().find(|n| n.ends_with(".items") || n.as_str() == "items").unwrap();
-    let bs = ctx
-        .sql(&format!("SELECT z_first, out FROM \"{tbl_name}\" ORDER BY z_first"))
-        .await
-        .unwrap()
-        .collect()
-        .await
-        .unwrap();
-    let zs: Vec<i64> = bs
-        .iter()
-        .flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().copied())
-        .collect();
-    let outs: Vec<i64> = bs
-        .iter()
-        .flat_map(|b| b.column(1).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().copied())
-        .collect();
-    assert_eq!(zs, vec![10, 20, 30], "renamed root column z_first must map by ordinal 0 from physical x");
-    assert_eq!(outs, vec![20, 40, 60], "renamed derived column out must resolve via edge_hash");
-    assert!(!views.is_empty(), "view hi must be present in VeTableDef");
+    // Query through real Embed::rpc(Rpc::Sql { ir: Some(l2.graph.encode()) })!
+    let embed = fg_embed::Embed::open(fg_embed::Config::new(store.clone(), cat.clone())).await.unwrap();
+    let ir = Some(l2.graph.encode());
+    let tbl_name = l2.ve_tables.keys().find(|n| n.ends_with(".items") || n.as_str() == "items").unwrap();
+    let view_name = l2.ve_tables.keys().find(|n| n.ends_with(".hi") || n.as_str() == "hi").unwrap();
+    let run_sql = |q: String| {
+        let (embed, ir) = (&embed, ir.clone());
+        async move {
+            embed.rpc(fg_model::rpc::Rpc::Sql { query: q, params: "[]".into(), ir }, vec![]).await.unwrap().1
+        }
+    };
+    let bs = run_sql(format!("SELECT z_first, out FROM \"{tbl_name}\" ORDER BY z_first")).await;
+    let col_i64 = |bs: &[RecordBatch], idx: usize| -> Vec<i64> {
+        bs.iter()
+            .flat_map(|b| {
+                b.column(idx).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().copied()
+            })
+            .collect()
+    };
+    assert_eq!(col_i64(&bs, 0), vec![10, 20, 30], "mixed old+renamed groups must map by ordinal 0");
+    assert_eq!(col_i64(&bs, 1), vec![20, 40, 60], "derived column out must resolve via edge_hash");
+
+    // Execute real SQL view `hi`!
+    let vbs = run_sql(format!("SELECT z_first, out FROM \"{view_name}\" ORDER BY z_first")).await;
+    assert_eq!(col_i64(&vbs, 0), vec![20, 30], "SQL view hi must filter out > 20");
+    assert_eq!(col_i64(&vbs, 1), vec![40, 60]);
+
+    // Execute FOR VERSION AS OF for BOTH inline and >4 KiB spilled runs!
+    for rid in ["run-inline", "run-spilled"] {
+        let tbs =
+            run_sql(format!("SELECT z_first FROM \"{tbl_name}\" FOR VERSION AS OF '{rid}' ORDER BY z_first"))
+                .await;
+        assert_eq!(col_i64(&tbs, 0), vec![10, 20], "FOR VERSION AS OF '{rid}' must return G1 only");
+    }
 }
 
 /// Gate 4 (M1): Every object written to the store (commits, groups, edges, blobs, snapshots)

@@ -315,6 +315,22 @@ impl Catalog {
                 })
                 .collect();
             if !a.coverage.is_empty() && !sgs.is_empty() {
+                let job_graph = match a.job {
+                    Some(jid) => query("SELECT ir FROM jobs WHERE id = ?1")
+                        .bind(jid)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(failed("job_ir"))?
+                        .and_then(|r| r.get::<Option<Vec<u8>>, _>(0))
+                        .and_then(|b| fg_logic::ir::GraphSpec::decode(&b).ok()),
+                    None => None,
+                };
+                let tname: Option<String> = query("SELECT name FROM tables WHERE id = ?1")
+                    .bind(a.table)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(failed("tname"))?
+                    .map(|r| r.get(0));
                 let gk: Vec<Key> = sgs.iter().map(|g| g.1).collect();
                 for c in &a.coverage {
                     let Some(pos) = sgs.iter().position(|g| g.0 == c.fragment.0) else { continue };
@@ -328,7 +344,13 @@ impl Catalog {
                         Key::derive(fg_model::ids::Domain::Supergroup, &[b"tail", &ch[0].0])
                     };
                     let canon = km.canon_fn(c.op_key);
-                    let edge_hash = Key::derive(fg_model::ids::Domain::Edge, &[&canon.0, &c.recipe.0]);
+                    let edge_hash = job_graph
+                        .as_ref()
+                        .zip(tname.as_deref())
+                        .and_then(|(g, tn)| g.edge_hashes.get(&format!("{tn}.{}", c.column_name)).copied())
+                        .unwrap_or_else(|| {
+                            Key::derive(fg_model::ids::Domain::Edge, &[&canon.0, &c.recipe.0])
+                        });
                     let cur: Option<Vec<u8>> = query(
                         "SELECT done_bits FROM supergroup_done WHERE supergroup=?1 AND edge_hash=?2 AND mask=?3 AND del_seq=0",
                     )
@@ -353,7 +375,6 @@ impl Catalog {
                         .map_err(failed("write_done"))?;
                 }
             }
-            crate::placement::record_run_snapshot_tx(tx, a, &src, &sgs).await?;
         }
         Ok(())
     }
