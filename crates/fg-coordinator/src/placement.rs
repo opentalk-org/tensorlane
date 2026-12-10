@@ -1,10 +1,8 @@
 //! Lease placement, node capacity accounting, fragment share cutting, and rank peer ports.
-
 use crate::leases::{Held, NodeRef, VERSION};
 use fg_model::rpc::WorkerDef;
 use fg_model::{ids::GenId, wire::Hello, wire::Lease, wire::Region};
 use std::collections::HashMap;
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Offer {
     pub cpu: f64,
@@ -229,14 +227,20 @@ pub(crate) async fn fast_check_view(
     Ok(Some([(v.clone(), cols)].into_iter().collect()))
 }
 
-pub(crate) async fn ve_supergroup_all_done(
+pub(crate) async fn ve_plan_all_done(
     cat: &crate::catalog::Catalog,
+    graph: &fg_logic::ir::GraphSpec,
     table: fg_model::ids::TableId,
-    op_keys: &[fg_model::ids::Key],
+    names: &[fg_logic::ir::Name],
+    columns: &[(String, fg_model::ids::Key)],
 ) -> fg_model::Result<bool> {
+    use fg_logic::ir::{Name, Node};
     use fg_model::ids::{Domain, Key};
-    let sgs = cat.ve().source_groups(&format!("t{}", table.0)).await?;
-    if op_keys.is_empty() || sgs.is_empty() {
+    let (km, tbl) = (cat.ve().keep_map().await?, names.first().and_then(|n| n.table()).unwrap_or(""));
+    let src =
+        graph.ve_tables.get(tbl).map(|v| v.source_id.clone()).unwrap_or_else(|| format!("t{}", table.0));
+    let sgs = cat.ve().source_groups(&src).await?;
+    if columns.is_empty() || sgs.is_empty() {
         return Ok(false);
     }
     let (mask, sz) = (fg_logic::value_edge::all_mask(), fg_model::edge::SUPERGROUP_SIZE);
@@ -253,11 +257,22 @@ pub(crate) async fn ve_supergroup_all_done(
         })
         .collect();
     let (mut req, mut lens) = (Vec::new(), Vec::new());
-    for &k in op_keys {
-        chunks.iter().for_each(|&(sg, len)| (req.push((sg, k, mask, 0u64)), lens.push(len)).1);
+    for (c, k) in columns {
+        let eh = graph.edge_hashes.get(&format!("{tbl}.{c}")).copied().unwrap_or_else(|| {
+            let opk = names
+                .iter()
+                .find_map(|n| match (n, graph.nodes.get(n)) {
+                    (Name::Column { column, .. }, Some(Node::Column { op, .. })) if column == c => {
+                        Some(km.canon_fn(op.op_key))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(*k);
+            Key::derive(Domain::Edge, &[&opk.0, &k.0])
+        });
+        chunks.iter().for_each(|&(sg, len)| (req.push((sg, eh, mask, 0u64)), lens.push(len)).1);
     }
-    let done = cat.ve().supergroup_done_batch(&req).await?;
-    Ok(done.into_iter().zip(lens).all(|(b, l)| b.is_complete(l)))
+    Ok(cat.ve().supergroup_done_batch(&req).await?.into_iter().zip(lens).all(|(b, l)| b.is_complete(l)))
 }
 
 pub(crate) fn numeric_stats(rows: &arrow_array::RecordBatch) -> Vec<(String, f64, f64)> {
@@ -344,13 +359,20 @@ pub(crate) async fn record_run_snapshot_tx(
         supergroups: sgs.iter().map(|g| g.1).collect(),
         edges,
     });
+    let proj: String = query("SELECT name FROM projects LIMIT 1")
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| fg_model::Error::Failed(format!("run_proj: {e}")))?
+        .map(|r| r.get(0))
+        .unwrap_or_else(|| "default".into());
     let raw =
         serde_json::to_vec(&entries).map_err(|e| fg_model::Error::Failed(format!("encode_run: {e}")))?;
     query(
-        "INSERT INTO runs VALUES (?1, 'default', ?2, NULL, 0) \
-         ON CONFLICT(run_id) DO UPDATE SET snapshot_inline = excluded.snapshot_inline",
+        "INSERT INTO runs VALUES (?1, ?2, ?3, NULL, 0) \
+         ON CONFLICT(run_id) DO UPDATE SET project = excluded.project, snapshot_inline = excluded.snapshot_inline",
     )
     .bind(jid.to_string())
+    .bind(proj)
     .bind(raw)
     .execute(&mut *tx)
     .await

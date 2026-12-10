@@ -4,20 +4,23 @@ use crate::{Ctx, commit::StoreCatalog, objstore::Store, store::*};
 use arrow_array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
-use df::arrow::compute::filter_record_batch;
-use df::common::ScalarValue as Sv;
-use df::error::DataFusionError as DfErr;
-use df::logical_expr::{BinaryExpr, Expr, Operator as Op, TableProviderFilterPushDown as Push};
-use df::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+use df::{
+    arrow::compute::filter_record_batch,
+    common::ScalarValue as Sv,
+    error::DataFusionError as DfErr,
+    logical_expr::{BinaryExpr, Expr, Operator as Op, TableProviderFilterPushDown as Push},
+    physical_plan::streaming::{PartitionStream, StreamingTableExec},
+};
 use fg_logic::value_edge::{SqlOp, classify_sql};
-use fg_model::edge::{ChildEndOffsets, DelBitmap, GroupStats};
-use fg_model::ids::{Domain, Key};
-use fg_model::{Error, Result};
+use fg_model::{
+    Error, Result,
+    edge::{ChildEndOffsets, DelBitmap, GroupStats},
+    ids::{Domain, Key},
+};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::deps::datafusion as df;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 pub type TableSpecs = BTreeMap<String, TableSpec>;
 pub type RunSnapshot = BTreeMap<String, Vec<GroupBinding>>;
 type Batches = Result<Vec<RecordBatch>>;
@@ -43,24 +46,7 @@ pub struct TableSpec {
     pub base_cols: Vec<String>,
     pub groups: Vec<GroupBinding>,
 }
-fn pred_ok(st: &GroupStats, op: Op, sv: &Sv) -> bool {
-    fn r<T: PartialOrd>(lo: Option<&T>, hi: Option<&T>, op: Op, v: &T) -> bool {
-        match op {
-            Op::Gt => hi.is_none_or(|m| m > v),
-            Op::GtEq => hi.is_none_or(|m| m >= v),
-            Op::Lt => lo.is_none_or(|m| m < v),
-            Op::LtEq => lo.is_none_or(|m| m <= v),
-            Op::Eq => lo.is_none_or(|l| v >= l) && hi.is_none_or(|h| v <= h),
-            _ => true,
-        }
-    }
-    match sv {
-        Sv::Float64(Some(v)) => r(st.min_f64.as_ref(), st.max_f64.as_ref(), op, v),
-        Sv::Int64(Some(v)) => r(st.min_i64.as_ref(), st.max_i64.as_ref(), op, v),
-        Sv::Utf8(Some(s)) | Sv::Utf8View(Some(s)) => r(st.min_str.as_ref(), st.max_str.as_ref(), op, s),
-        _ => true,
-    }
-}
+use crate::schema::pred_ok;
 fn zone_preds(filters: &[Expr]) -> Vec<(String, Op, Sv)> {
     let (mut out, mut stk): (Vec<_>, Vec<&Expr>) = (vec![], filters.iter().collect());
     while let Some(e) = stk.pop() {
@@ -96,20 +82,26 @@ async fn load_group(st: &Store, base: &[String], sc: &SchemaRef, g: &GroupBindin
     };
     if sc.fields().is_empty() {
         let stat_n = || g.stats.values().next().map_or(0, |s| s.row_count as usize);
-        let tot = g.mask_bits.as_ref().map_or_else(stat_n, Vec::len);
-        let n = (0..tot).filter(|&i| keep(i)).count();
+        let n = (0..g.mask_bits.as_ref().map_or_else(stat_n, Vec::len)).filter(|&i| keep(i)).count();
         let o = RecordBatchOptions::new().with_row_count(Some(n));
         return Ok((n > 0).then(|| RecordBatch::try_new_with_options(sc.clone(), vec![], &o)).transpose()?);
     }
     let (mut cols, mut n_rows): (BTreeMap<String, ArrayRef>, Option<usize>) = (BTreeMap::new(), None);
-    let need_base: Vec<&str> =
-        sc.fields().iter().map(|f| f.name().as_str()).filter(|n| base.iter().any(|b| b == n)).collect();
+    let base_map: Vec<(&str, &str)> = sc
+        .fields()
+        .iter()
+        .filter_map(|f| base.iter().find(|b| b.split('=').next() == Some(f.name().as_str())))
+        .map(|b| b.split_once('=').unwrap_or((b.as_str(), b.as_str())))
+        .collect();
+    let need_base: Vec<&str> = base_map.iter().map(|(_, s)| *s).collect();
     if !need_base.is_empty()
         && let Some(b) = one_batch(read_group_projected(st, g.group, &need_base).await?)?
     {
         n_rows = Some(b.num_rows());
-        for (i, f) in b.schema().fields().iter().enumerate() {
-            cols.insert(f.name().clone(), b.column(i).clone());
+        for &(l, s) in &base_map {
+            if let Ok(i) = b.schema().index_of(s) {
+                cols.insert(l.to_owned(), b.column(i).clone());
+            }
         }
     }
     for f in sc.fields() {
@@ -193,11 +185,10 @@ impl df::catalog::TableProvider for GroupTableProvider {
         df::logical_expr::TableType::Base
     }
     fn supports_filters_pushdown(&self, flt: &[&Expr]) -> df::error::Result<Vec<Push>> {
-        let one = |e: &&Expr| match zone_preds(&[(*e).clone()]).is_empty() {
-            true => Push::Unsupported,
-            false => Push::Inexact,
-        };
-        Ok(flt.iter().map(one).collect())
+        Ok(flt
+            .iter()
+            .map(|e| if zone_preds(&[(*e).clone()]).is_empty() { Push::Unsupported } else { Push::Inexact })
+            .collect())
     }
     async fn scan(
         &self,

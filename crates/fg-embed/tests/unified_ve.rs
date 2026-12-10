@@ -410,7 +410,9 @@ async fn supergroup_done_run_snapshots_and_fn_keep_populated_by_real_jobs() {
     let sgs = cat.ve().source_groups(&format!("t{}", tid.0)).await.unwrap();
     assert!(!sgs.is_empty(), "expected VE source_groups for t");
     let sg_key = Key::derive(fg_model::ids::Domain::Supergroup, &[b"tail", &sgs[0].group.0]);
-    let bits = cat.ve().supergroup_done(sg_key, k1, fg_logic::value_edge::all_mask(), 0).await.unwrap();
+    let rec = cat.recipes(tid).await.unwrap().into_iter().find(|r| r.column_name == "y").unwrap();
+    let eh = Key::derive(fg_model::ids::Domain::Edge, &[&k1.0, &rec.recipe.0]);
+    let bits = cat.ve().supergroup_done(sg_key, eh, fg_logic::value_edge::all_mask(), 0).await.unwrap();
     assert!(bits.get(0), "supergroup_done bit 0 must be set after real job commits");
 
     let snap = cat.ve().run_snapshot(&job1.to_string()).await.unwrap();

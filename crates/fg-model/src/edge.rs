@@ -384,6 +384,17 @@ path_fn!(stats_path(supergroup: Key, edge: Key) => "stats/{supergroup}_{edge}.pa
 path_fn!(blob_standalone_path(blob_hash: Key) => "blobs/{blob_hash}.blob");
 path_fn!(run_path(run_id: &str) => "runs/{run_id}.parquet");
 
+/// `.tlane`-resolved table definition for pure Value-Edge execution & SQL.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VeTableDef {
+    pub source_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_ord: Option<usize>,
+    pub root_cols: Vec<(String, usize)>,
+    pub derived_edges: std::collections::BTreeMap<String, Key>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_sql: Option<String>,
+}
 #[cfg(test)]
 #[path = "tests/edge.rs"]
 mod tests;

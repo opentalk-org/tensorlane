@@ -76,8 +76,13 @@ pub(crate) struct Query {
 
 async fn pending(s: &Shared, ir: Option<&[u8]>) -> Result<Pending> {
     let Some(ir) = ir else { return Ok(Pending::default()) };
+    let graph = GraphSpec::decode(ir)?;
     let mut out = Pending::default();
-    for (name, node) in GraphSpec::decode(ir)?.nodes {
+    if !graph.ve_tables.is_empty() {
+        out.ve_tables = graph.ve_tables;
+        return Ok(out);
+    }
+    for (name, node) in graph.nodes {
         match (name, node) {
             (Name::Column { table, column }, Node::Column { op, .. }) => {
                 out.columns.extend(s.catalog.table_id(&table).await?.map(|t| (t, column, op.op_key)));

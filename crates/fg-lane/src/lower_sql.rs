@@ -36,11 +36,12 @@ fn view_select_col_ord(sql: &str, col: &str) -> Option<usize> {
 fn resolve_table_hash(
     tbl: &str,
     graph: &GraphSpec,
+    keep: &fg_logic::value_edge::KeepMap,
     memo: &mut BTreeMap<Name, Key>,
     visiting: &mut BTreeSet<Name>,
     roots: &mut BTreeMap<(String, String), usize>,
 ) -> String {
-    hash_table_ref(tbl, graph, memo, visiting, roots)
+    hash_table_ref(tbl, graph, keep, memo, visiting, roots)
 }
 
 pub(crate) fn skip_sql_string(bytes: &[u8], mut i: usize) -> usize {
@@ -64,6 +65,7 @@ pub(crate) fn skip_sql_string(bytes: &[u8], mut i: usize) -> usize {
 pub(crate) fn canonicalize_view_sql(
     raw_sql: &str,
     graph: &GraphSpec,
+    keep: &fg_logic::value_edge::KeepMap,
     memo: &mut BTreeMap<Name, Key>,
     visiting: &mut BTreeSet<Name>,
     roots: &mut BTreeMap<(String, String), usize>,
@@ -165,7 +167,9 @@ pub(crate) fn canonicalize_view_sql(
             None => ref_tables.iter().map(String::as_str).collect(),
         };
         for t in &candidates {
-            if let Some(h) = resolve_table_col(t, col, graph, memo, visiting, roots, &mut BTreeSet::new()) {
+            if let Some(h) =
+                resolve_table_col(t, col, graph, keep, memo, visiting, roots, &mut BTreeSet::new())
+            {
                 return Some(h);
             }
             if let Some(fg_logic::ir::Node::View { sql: vsql, .. }) =
@@ -218,7 +222,7 @@ pub(crate) fn canonicalize_view_sql(
                         }
                         (&sql[c_start..ce], ce)
                     };
-                    let th = resolve_table_hash(rt, graph, memo, visiting, roots);
+                    let th = resolve_table_hash(rt, graph, keep, memo, visiting, roots);
                     let ch = resolve_col(Some(rt), col, memo, visiting, roots)
                         .unwrap_or_else(|| col.to_ascii_uppercase());
                     out.push_str(&th);
@@ -230,7 +234,7 @@ pub(crate) fn canonicalize_view_sql(
                 }
             }
             if expect_tbl {
-                out.push_str(&resolve_table_hash(name, graph, memo, visiting, roots));
+                out.push_str(&resolve_table_hash(name, graph, keep, memo, visiting, roots));
                 (expect_tbl, expect_alias) = (false, true);
             } else if after_as || (expect_alias && aliases.contains_key(name)) {
                 out.push_str("__alias__");
@@ -267,7 +271,7 @@ pub(crate) fn canonicalize_view_sql(
                     let cs = i + 2;
                     let ce = bytes[cs..].iter().position(|&b| b == b'"').map_or(bytes.len(), |p| cs + p);
                     let col = &sql[cs..ce];
-                    let th = resolve_table_hash(rt, graph, memo, visiting, roots);
+                    let th = resolve_table_hash(rt, graph, keep, memo, visiting, roots);
                     let ch = resolve_col(Some(rt), col, memo, visiting, roots)
                         .unwrap_or_else(|| col.to_ascii_uppercase());
                     out.push_str(&th);
@@ -279,7 +283,7 @@ pub(crate) fn canonicalize_view_sql(
                 }
             }
             if expect_tbl {
-                out.push_str(&resolve_table_hash(tok, graph, memo, visiting, roots));
+                out.push_str(&resolve_table_hash(tok, graph, keep, memo, visiting, roots));
                 (expect_tbl, expect_alias) = (false, true);
             } else if after_as || (expect_alias && up != "AS" && aliases.contains_key(tok)) {
                 out.push_str("__alias__");
@@ -290,7 +294,7 @@ pub(crate) fn canonicalize_view_sql(
                     .map(String::as_str)
                     .or_else(|| ref_tables.iter().find(|rt| rt.as_str() == t).map(String::as_str));
                 if let Some(rt) = real_t {
-                    let th = resolve_table_hash(rt, graph, memo, visiting, roots);
+                    let th = resolve_table_hash(rt, graph, keep, memo, visiting, roots);
                     let ch = resolve_col(Some(rt), c, memo, visiting, roots)
                         .unwrap_or_else(|| c.to_ascii_uppercase());
                     out.push_str(&th);
@@ -341,8 +345,9 @@ pub(crate) fn sql_view_key_in_graph(
             roots.insert(("__root_tbl__".into(), t.clone()), o);
         }
     }
-    let (mut memo, mut visiting) = (BTreeMap::new(), BTreeSet::new());
-    let norm_sql = canonicalize_view_sql(&parsed, graph, &mut memo, &mut visiting, &mut roots);
+    let (mut memo, mut visiting, empty_keep) =
+        (BTreeMap::new(), BTreeSet::new(), fg_logic::value_edge::KeepMap::default());
+    let norm_sql = canonicalize_view_sql(&parsed, graph, &empty_keep, &mut memo, &mut visiting, &mut roots);
     let norm_params = if matches!(params.trim(), "" | "null" | "{}") { "{}" } else { params.trim() };
     Key::derive(fg_model::ids::Domain::Recipe, &[b"sql_view", norm_sql.as_bytes(), norm_params.as_bytes()])
 }

@@ -1,5 +1,6 @@
 CREATE TABLE IF NOT EXISTS commit_meta (key TEXT PRIMARY KEY, val INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS supergroup_done (supergroup TEXT NOT NULL, canon_fn TEXT NOT NULL, mask TEXT NOT NULL, del_seq INTEGER NOT NULL, done_bits BLOB NOT NULL, PRIMARY KEY (supergroup, canon_fn, mask, del_seq));
+CREATE TABLE IF NOT EXISTS supergroup_done (supergroup TEXT NOT NULL, edge_hash TEXT NOT NULL, mask TEXT NOT NULL, del_seq INTEGER NOT NULL, done_bits BLOB NOT NULL, canon_fn TEXT NOT NULL DEFAULT '', PRIMARY KEY (supergroup, edge_hash, mask, del_seq));
+CREATE INDEX IF NOT EXISTS supergroup_done_fn ON supergroup_done(canon_fn);
 CREATE TABLE IF NOT EXISTS supergroup_epacks (supergroup TEXT NOT NULL, edge TEXT NOT NULL, epack_ref TEXT NOT NULL, PRIMARY KEY (supergroup, edge));
 CREATE TABLE IF NOT EXISTS key_map_runs (map_id TEXT NOT NULL, level INTEGER NOT NULL, run_ref TEXT NOT NULL, PRIMARY KEY (map_id, run_ref));
 CREATE TABLE IF NOT EXISTS pack_redirect (old_pack_id INTEGER PRIMARY KEY, new_pack_id INTEGER NOT NULL);

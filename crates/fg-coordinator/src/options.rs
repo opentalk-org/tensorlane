@@ -384,14 +384,10 @@ impl crate::Shared {
         let cur_ok = columns.iter().all(|(col, k)| {
             r.iter().rev().find(|rc| rc.column_name == *col).is_some_and(|rc| rc.recipe == *k)
         });
-        let rec_keys: Vec<Key> = columns
-            .iter()
-            .map(|(c, k)| Key::derive(Domain::Edge, &[&t.0.to_le_bytes(), &k.0, c.as_bytes()]))
-            .collect();
-        let ve_done = cur_ok
+        let ve_done = !plan.graph.edge_hashes.is_empty()
             && names.iter().all(|n| plan.graph.deps(n).is_empty())
-            && crate::placement::ve_supergroup_all_done(cat, t, &rec_keys).await?;
-        Ok(ve_done || crate::facts::covered(&f, &c, &columns, &r))
+            && crate::placement::ve_plan_all_done(cat, &plan.graph, t, names, &columns).await?;
+        Ok(ve_done || (cur_ok && crate::facts::covered(&f, &c, &columns, &r)))
     }
 }
 

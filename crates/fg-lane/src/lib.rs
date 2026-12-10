@@ -47,8 +47,8 @@ pub use check::{CheckReport, Diag, OpInfo, TableSchema, check};
 pub use codegen::{CodegenError, CodegenReport, CodegenStyle, generate_python_file};
 pub use lexer::{LexError, Token, TokenKind, lex};
 pub use lower::{
-    Lowered, PlanEntry, PlanReport, PlanStatus, RunSpec, TableInit, lower, lower_with_project,
-    lower_with_vars, plan_diff,
+    Lowered, PlanEntry, PlanReport, PlanStatus, RunSpec, TableInit, lower, lower_with_keep,
+    lower_with_project, lower_with_vars, plan_diff,
 };
 pub use manifest::{CodegenTarget, FgManifest, ProfileConfig};
 pub use names::{BindingOrigin, ResolvedTarget, qualify_table, resolve_project, resolve_target};

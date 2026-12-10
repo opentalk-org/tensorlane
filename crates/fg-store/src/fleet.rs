@@ -256,6 +256,21 @@ impl StoreCatalog {
         };
         crate::compact::execute_fenced_gc_budgeted(store, self, &owned, &live, now, ret, l, dry, budget).await
     }
+    pub async fn supergroup_epacks(&self, sg: &str) -> Result<std::collections::BTreeMap<String, String>> {
+        let q = "SELECT edge, epack_ref FROM supergroup_epacks WHERE supergroup=?1";
+        Ok(self.all_k(q, sg).await?.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+    pub async fn prune_tombstones(&self, refs: &[String]) -> Result<()> {
+        let mut tx = self.pool.begin().await.ctx("prune")?;
+        for r in refs {
+            query("DELETE FROM tombstones WHERE container_ref=?1")
+                .bind(r)
+                .execute(&mut *tx)
+                .await
+                .ctx("prune")?;
+        }
+        tx.commit().await.ctx("prune")
+    }
 }
 
 pub async fn list_owned_prefixes(store: &Store, prefixes: &[&str]) -> Result<Vec<(String, i64)>> {

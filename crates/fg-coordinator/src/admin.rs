@@ -377,20 +377,10 @@ impl Shared {
 }
 
 async fn drop_supergroup_done(cat: &crate::catalog::Catalog, op_keys: &[fg_model::ids::Key]) -> Result<()> {
-    use fg_model::ids::{Domain, Key};
     let km = cat.ve().keep_map().await?;
-    let mut del: Vec<String> =
+    let del: Vec<String> =
         op_keys.iter().flat_map(|&k| [k.to_string(), km.canon_fn(k).to_string()]).collect();
-    for r in cat.rows::<fg_model::record::Recipe>(Default::default()).await? {
-        if op_keys.contains(&r.op_key) {
-            let k = Key::derive(
-                Domain::Edge,
-                &[&r.table_id.0.to_le_bytes(), &r.recipe.0, r.column_name.as_bytes()],
-            );
-            del.push(k.to_string());
-        }
-    }
-    let q = "DELETE FROM supergroup_done WHERE canon_fn = ?1";
+    let q = "DELETE FROM supergroup_done WHERE canon_fn = ?1 OR edge_hash = ?1";
     for k in del {
         let r = sqlx::query(q).bind(k).execute(cat.ve().pool()).await;
         r.map_err(|e| Error::Failed(format!("drop_supergroup_done: {e}")))?;

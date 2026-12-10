@@ -175,6 +175,10 @@ pub struct GraphSpec {
     /// `fg.graph` groups: name → the nodes its wiring defined; omitted when empty. Not keyed.
     #[serde(with = "pairs", default, skip_serializing_if = "BTreeMap::is_empty")]
     pub groups: BTreeMap<String, BTreeSet<Name>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub edge_hashes: BTreeMap<String, Key>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ve_tables: BTreeMap<String, fg_model::edge::VeTableDef>,
 }
 
 /// What one lease runs and reads: the job's graph and node names. `wire::Work::Graph` carries

@@ -45,6 +45,15 @@ pub fn lower_with_project(
     extra_vars: &TvarBindings,
     project_override: Option<&str>,
 ) -> Lowered {
+    lower_with_keep(resolved, report, extra_vars, project_override, &fg_logic::value_edge::KeepMap::default())
+}
+pub fn lower_with_keep(
+    resolved: &Resolved,
+    report: &CheckReport,
+    extra_vars: &TvarBindings,
+    project_override: Option<&str>,
+    keep: &fg_logic::value_edge::KeepMap,
+) -> Lowered {
     let base_dir =
         resolved.entry.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
     let mut st = State { vars: resolved.vars.clone(), ..Default::default() };
@@ -88,14 +97,17 @@ pub fn lower_with_project(
     for (k, seed) in vars.tables {
         out.seeds.insert(out.table_names.get(&k).cloned().unwrap_or(k), seed);
     }
-    crate::lower_hash::compute_structural_edge_hashes(&out.graph, &mut roots, &mut out.edge_hashes);
+    crate::lower_hash::compute_structural_edge_hashes(&out.graph, keep, &mut roots, &mut out.edge_hashes);
     crate::lower_hash::populate_ve_tables(
         &out.graph,
         &out.tables,
+        &out.seeds,
         &roots,
         &out.edge_hashes,
         &mut out.ve_tables,
     );
+    out.graph.edge_hashes = out.edge_hashes.clone();
+    out.graph.ve_tables = out.ve_tables.clone();
     out
 }
 pub(crate) struct Lowerer<'a> {

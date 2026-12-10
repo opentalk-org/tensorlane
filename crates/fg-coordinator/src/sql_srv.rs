@@ -26,6 +26,7 @@ use std::sync::Arc;
 pub(crate) struct Pending {
     pub(crate) columns: Vec<(TableId, String, Key)>,
     pub(crate) views: Vec<(String, String, String)>,
+    pub(crate) ve_tables: BTreeMap<String, fg_model::edge::VeTableDef>,
 }
 pub use crate::tables::Fleet;
 pub(crate) use crate::tables::{LeaseSet, NodeLease};
@@ -60,7 +61,6 @@ pub(crate) async fn version(catalog: &Catalog, t: TableId, table: &str, v: &str)
 pub(crate) async fn table_schema(store: &Store, catalog: &Catalog, t: TableId, v: u64) -> Result<SchemaRef> {
     table_schema_with(store, catalog, t, v, &[]).await
 }
-
 pub(crate) async fn context_with(
     store: &Store,
     catalog: &Catalog,
@@ -69,7 +69,6 @@ pub(crate) async fn context_with(
 ) -> Result<SessionContext> {
     context_for(store, catalog, pending, leases, None).await
 }
-
 async fn context_for(
     store: &Store,
     catalog: &Catalog,
@@ -78,41 +77,47 @@ async fn context_for(
     want: Option<&BTreeSet<String>>,
 ) -> Result<SessionContext> {
     let ctx = fg_store::sql::new_ctx();
-    let tables = catalog.tables().await?;
-    let mut views: Vec<(String, String, String)> = tables
-        .iter()
-        .filter(|t| t.kind == TableKind::View)
-        .filter_map(|t| {
-            serde_json::from_str::<classify::StoredView>(t.definition.as_deref()?)
-                .ok()
-                .map(|v| (t.name.clone(), v.sql, v.params))
-        })
-        .collect();
-    views.extend(pending.views.iter().cloned());
-    let needed = want.map(|w| sqltext::expand_views(w, &views));
-    let wants = |n: &str| needed.as_ref().is_none_or(|s| s.contains(n) || s.contains(&n.to_lowercase()));
-    register_system_tables(&ctx, store, catalog, leases, needed.as_ref()).await?;
-    let mut names = Vec::new();
-    for t in tables.iter().filter(|t| t.kind != TableKind::System && wants(&t.name)) {
-        if let Some(h) = catalog.head(t.id).await? {
-            let pcols: Vec<_> =
-                pending.columns.iter().filter(|x| x.0 == t.id).map(|x| (x.1.clone(), x.2)).collect();
-            let _ = ctx
-                .register_table(table_ref(&t.name), table_provider(store, catalog, t.id, h, &pcols).await?);
-            names.push(t.name.clone());
-            views.retain(|(n, _, _)| n != &t.name);
-        } else if t.kind != TableKind::View || t.definition.is_none() {
-            let _ = ctx.register_table(table_ref(&t.name), crate::sql_tbl::empty_provider()?);
-            names.push(t.name.clone());
+    let (mut names, views) = if !pending.ve_tables.is_empty() {
+        register_system_tables(&ctx, store, catalog, leases, want).await?;
+        fg_store::schema::register_ve_tables(&ctx, store, catalog.ve(), &pending.ve_tables, want).await?
+    } else {
+        let tables = catalog.tables().await?;
+        let mut views: Vec<(String, String, String)> = tables
+            .iter()
+            .filter(|t| t.kind == TableKind::View)
+            .filter_map(|t| {
+                serde_json::from_str::<classify::StoredView>(t.definition.as_deref()?)
+                    .ok()
+                    .map(|v| (t.name.clone(), v.sql, v.params))
+            })
+            .chain(pending.views.iter().cloned())
+            .collect();
+        let needed = want.map(|w| sqltext::expand_views(w, &views));
+        let wants = |n: &str| needed.as_ref().is_none_or(|s| s.contains(n) || s.contains(&n.to_lowercase()));
+        register_system_tables(&ctx, store, catalog, leases, needed.as_ref()).await?;
+        let mut names = Vec::new();
+        for t in tables.iter().filter(|t| t.kind != TableKind::System && wants(&t.name)) {
+            if let Some(h) = catalog.head(t.id).await? {
+                let pc: Vec<_> =
+                    pending.columns.iter().filter(|x| x.0 == t.id).map(|x| (x.1.clone(), x.2)).collect();
+                let p = table_provider(store, catalog, t.id, h, &pc).await?;
+                let _ = ctx.register_table(table_ref(&t.name), p);
+                names.push(t.name.clone());
+                views.retain(|(n, _, _)| n != &t.name);
+            } else if t.kind != TableKind::View || t.definition.is_none() {
+                let _ = ctx.register_table(table_ref(&t.name), crate::sql_tbl::empty_provider()?);
+                names.push(t.name.clone());
+            }
         }
-    }
+        views.retain(|(n, _, _)| wants(n));
+        (names, views)
+    };
     let reg_dots = |ns: &[String]| {
         if let Some(sc) = ctx.catalog("datafusion").and_then(|c| c.schema("public")) {
             functions::register_dotted_catalogs(&ctx, &sc, ns);
         }
     };
     reg_dots(&names);
-    views.retain(|(n, _, _)| wants(n));
     let mut left = views;
     for _ in 0..8 {
         if left.is_empty() {
@@ -121,7 +126,7 @@ async fn context_for(
         let (before, mut next_left) = (left.len(), Vec::new());
         for (name, sql, params) in left {
             let p = Params::from_json(&params).unwrap_or(Params::None);
-            let _ = register_pinned(&ctx, store, catalog, &sql, &p).await;
+            let _ = register_pinned(&ctx, store, catalog, &pending.ve_tables, &sql, &p).await;
             let ok = match sqltext::rewrite(&sql, &p) {
                 Ok(rw) => {
                     let q = format!("CREATE OR REPLACE VIEW \"{}\" AS {rw}", name.replace('"', "\"\""));
@@ -148,7 +153,6 @@ async fn context_for(
     reg_dots(&names);
     Ok(ctx)
 }
-
 pub(crate) async fn context(store: &Store, catalog: &Catalog) -> Result<SessionContext> {
     context_with(store, catalog, &Pending::default(), &[]).await
 }
@@ -170,10 +174,18 @@ async fn register_pinned(
     ctx: &SessionContext,
     store: &Store,
     catalog: &Catalog,
+    ve: &BTreeMap<String, fg_model::edge::VeTableDef>,
     sql: &str,
     params: &Params,
 ) -> Result<()> {
     for (tbl, ver) in sqltext::pinned(sql, params)? {
+        if let Some(vt) = ve.get(&tbl)
+            && let Some(spec) = fg_store::schema::build_ve_run_spec(store, catalog.ve(), vt, &ver).await?
+        {
+            let p = Arc::new(fg_store::sql::GroupTableProvider { store: store.clone(), spec });
+            let _ = ctx.register_table(TableReference::bare(format!("{tbl}@{ver}")), p);
+            continue;
+        }
         let Some(tid) = catalog.table_id(&tbl).await? else { continue };
         let vnum = version(catalog, tid, &tbl, &ver).await?;
         let p = table_provider(store, catalog, tid, vnum, &[]).await?;
@@ -181,7 +193,6 @@ async fn register_pinned(
     }
     Ok(())
 }
-
 pub(crate) async fn query_with(
     store: &Store,
     catalog: &Catalog,
@@ -189,22 +200,24 @@ pub(crate) async fn query_with(
     params: &Params,
 ) -> Result<Vec<RecordBatch>> {
     let ctx = context(store, catalog).await?;
-    register_pinned(&ctx, store, catalog, sql, params).await?;
+    register_pinned(&ctx, store, catalog, &BTreeMap::new(), sql, params).await?;
     let text = gate_sql(&ctx, &sqltext::rewrite(sql, params)?, false).await?;
-    let df = ctx.sql(&text).await.map_err(|e| Error::Invalid(e.to_string()))?;
-    df.collect().await.map_err(|e| Error::Failed(e.to_string()))
+    ctx.sql(&text)
+        .await
+        .map_err(|e| Error::Invalid(e.to_string()))?
+        .collect()
+        .await
+        .map_err(|e| Error::Failed(e.to_string()))
 }
-
 pub(crate) async fn query(store: &Store, catalog: &Catalog, sql: &str) -> Result<Vec<RecordBatch>> {
     query_with(store, catalog, sql, &Params::None).await
 }
-
 fn ensure_schema(
-    schema: arrow_schema::SchemaRef,
+    sc: arrow_schema::SchemaRef,
     stream: df::execution::SendableRecordBatchStream,
 ) -> Frames<'static> {
     let s = stream.map(|r| r.map_err(|e| Error::Failed(e.to_string())));
-    futures::stream::unfold((Some(s), Some(schema), false), |(st, sc, saw)| async move {
+    futures::stream::unfold((Some(s), Some(sc), false), |(st, sc, saw)| async move {
         let mut st = st?;
         match st.next().await {
             Some(item) => Some((item, (Some(st), sc, true))),
@@ -214,7 +227,6 @@ fn ensure_schema(
     })
     .boxed()
 }
-
 async fn serve_inner(
     (store, catalog): (&Store, &Catalog),
     sql: &str,
@@ -223,39 +235,35 @@ async fn serve_inner(
     pending: &Pending,
     gate: bool,
 ) -> Result<Frames<'static>> {
-    let rewritten = sqltext::rewrite(sql, params)?;
-    let want = sqltext::referenced_tables(&rewritten);
-    let ctx = context_for(store, catalog, pending, leases, want.as_ref()).await?;
-    register_pinned(&ctx, store, catalog, sql, params).await?;
-    let text = if gate { gate_sql(&ctx, &rewritten, true).await? } else { rewritten };
+    let rw = sqltext::rewrite(sql, params)?;
+    let ctx = context_for(store, catalog, pending, leases, sqltext::referenced_tables(&rw).as_ref()).await?;
+    register_pinned(&ctx, store, catalog, &pending.ve_tables, sql, params).await?;
+    let text = if gate { gate_sql(&ctx, &rw, true).await? } else { rw };
     let df = ctx.sql(&text).await.map_err(|e| Error::Invalid(e.to_string()))?;
-    let schema = Arc::new(df.schema().as_arrow().clone());
-    let stream = df.execute_stream().await.map_err(|e| Error::Failed(e.to_string()))?;
-    Ok(ensure_schema(schema, stream))
+    let sc = Arc::new(df.schema().as_arrow().clone());
+    Ok(ensure_schema(sc, df.execute_stream().await.map_err(|e| Error::Failed(e.to_string()))?))
 }
-
 pub(crate) async fn serve_sql(
     sc: (&Store, &Catalog),
     _: &Grant,
     sql: &str,
-    params: &Params,
-    leases: &[NodeLease],
-    pending: &Pending,
+    p: &Params,
+    ls: &[NodeLease],
+    pe: &Pending,
     _: Option<&Arc<dyn Fleet>>,
 ) -> Result<Frames<'static>> {
-    serve_inner(sc, sql, params, leases, pending, true).await
+    serve_inner(sc, sql, p, ls, pe, true).await
 }
-
 pub(crate) async fn serve_raw(
     sc: (&Store, &Catalog),
     _: &Grant,
     sql: &str,
-    params: &Params,
-    leases: &[NodeLease],
-    pending: &Pending,
+    p: &Params,
+    ls: &[NodeLease],
+    pe: &Pending,
     _: Option<&Arc<dyn Fleet>>,
 ) -> Result<Frames<'static>> {
-    serve_inner(sc, sql, params, leases, pending, false).await
+    serve_inner(sc, sql, p, ls, pe, false).await
 }
 
 pub(crate) async fn define_view_as(
@@ -282,7 +290,6 @@ pub(crate) async fn define_view_as(
     let definition = serde_json::to_string(&def).map_err(|e| Error::Invalid(e.to_string()))?;
     catalog.viewed(name, definition).await
 }
-
 pub(crate) async fn view_pins(catalog: &Catalog) -> Result<BTreeSet<(TableId, u64)>> {
     let mut out = BTreeSet::new();
     for t in catalog.tables().await?.into_iter().filter(|t| t.kind == TableKind::View) {
@@ -299,30 +306,25 @@ pub(crate) async fn view_pins(catalog: &Catalog) -> Result<BTreeSet<(TableId, u6
     }
     Ok(out)
 }
-
 pub(crate) mod classify {
     use super::*;
-
     #[derive(Clone, Debug, Serialize, Deserialize)]
     pub(crate) struct StoredView {
         pub(crate) sql: String,
         pub(crate) params: String,
     }
-
     pub(crate) fn view_reads(sql: &str, params: &Params) -> Result<BTreeSet<String>> {
         let text = sqltext::rewrite(sql, params)?;
-        let dialect = df::sql::sqlparser::dialect::GenericDialect {};
-        let stmts = df::sql::sqlparser::parser::Parser::parse_sql(&dialect, &text)
-            .map_err(|e| Error::Invalid(e.to_string()))?;
+        let stmts = df::sql::sqlparser::parser::Parser::parse_sql(
+            &df::sql::sqlparser::dialect::GenericDialect {},
+            &text,
+        )
+        .map_err(|e| Error::Invalid(e.to_string()))?;
         let mut out = BTreeSet::new();
         for stmt in &stmts {
             let _ = df::sql::sqlparser::ast::visit_relations(stmt, |rel| {
-                let name = rel
-                    .0
-                    .iter()
-                    .map(|i| i.to_string().trim_matches('"').to_owned())
-                    .collect::<Vec<_>>()
-                    .join(".");
+                let n: Vec<_> = rel.0.iter().map(|i| i.to_string().trim_matches('"').to_owned()).collect();
+                let name = n.join(".");
                 if !name.is_empty() {
                     out.insert(name);
                 }
@@ -367,7 +369,7 @@ pub(crate) mod classify {
         for (name, node) in &graph.nodes {
             if let (Name::View(v), Node::View { sql, params }) = (name, node) {
                 let p = Params::from_json(params)?;
-                let _ = register_pinned(&ctx, store, catalog, sql, &p).await;
+                let _ = register_pinned(&ctx, store, catalog, &BTreeMap::new(), sql, &p).await;
                 let reads = view_reads(sql, &p)?;
                 let produced = |r: &str| {
                     graph.nodes.keys().any(|n| {

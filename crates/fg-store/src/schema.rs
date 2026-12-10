@@ -203,6 +203,166 @@ fn fresh_ids(f: &mut lance::datatypes::Field, parent: i32, next: &mut i32) {
     f.children.iter_mut().for_each(|c| fresh_ids(c, f.id, next));
 }
 
+/// Zero-copy positional root column remap: keeps `_`-prefixed system columns by name and maps
+/// non-system columns in file order to `(logical_name, ord)` from `.tlane`.
+pub fn remap_root_cols(
+    batch: arrow_array::RecordBatch,
+    root_cols: &[(String, usize)],
+) -> Result<arrow_array::RecordBatch> {
+    if root_cols.is_empty() {
+        return Ok(batch);
+    }
+    let by_ord: std::collections::BTreeMap<usize, &str> =
+        root_cols.iter().map(|(n, o)| (*o, n.as_str())).collect();
+    let mut ord = 0usize;
+    let fields: Vec<Field> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| {
+            if f.name().starts_with('_') {
+                (**f).clone()
+            } else {
+                let name = by_ord.get(&ord).copied().unwrap_or(f.name().as_str());
+                ord += 1;
+                (**f).clone().with_name(name)
+            }
+        })
+        .collect();
+    arrow_array::RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), batch.columns().to_vec())
+        .map_err(|e| Error::Invalid(format!("remap_root_cols: {e}")))
+}
+
+/// Builds a pure Value-Edge `TableSpec` directly from `StoreCatalog::source_groups` + `groups/` + `edges/`
+/// without reading legacy SQLite `tables`/`files`/`recipes`.
+pub async fn build_ve_table_spec(
+    store: &crate::objstore::Store,
+    cat: &crate::commit::StoreCatalog,
+    vt: &fg_model::edge::VeTableDef,
+) -> Result<Option<crate::sql::TableSpec>> {
+    let sgs = cat.source_groups(&vt.source_id).await?;
+    if sgs.is_empty() {
+        return Ok(None);
+    }
+    let first_bs = crate::store::read_group(store, sgs[0].group).await?;
+    let Some(first) = first_bs.first() else { return Ok(None) };
+    let by_ord: std::collections::BTreeMap<usize, &str> =
+        vt.root_cols.iter().map(|(n, o)| (*o, n.as_str())).collect();
+    let (mut fields, mut base_cols, mut ord) = (Vec::new(), Vec::new(), 0usize);
+    for f in first.schema().fields() {
+        if f.name().starts_with('_') {
+            fields.push((**f).clone());
+            base_cols.push(f.name().clone());
+        } else {
+            let logical = by_ord.get(&ord).copied().unwrap_or(f.name().as_str());
+            ord += 1;
+            fields.push((**f).clone().with_name(logical));
+            if logical == f.name().as_str() {
+                base_cols.push(logical.to_owned());
+            } else {
+                base_cols.push(format!("{logical}={}", f.name()));
+            }
+        }
+    }
+    let mut edge_overrides = std::collections::BTreeMap::new();
+    for (col, &eh) in &vt.derived_edges {
+        let bs = crate::store::read_edge(store, eh, sgs[0].group).await?;
+        let Some(eb) = bs.first() else { continue };
+        let esc = eb.schema();
+        let Some(ef) = esc.fields().first() else { continue };
+        if !fields.iter().any(|f| f.name() == col) {
+            fields.push((**ef).clone().with_name(col));
+        }
+        edge_overrides.insert(col.clone(), crate::sql::EdgeSource::EdgeFile(eh));
+    }
+    let groups = sgs
+        .into_iter()
+        .map(|sg| crate::sql::GroupBinding {
+            group: sg.group,
+            del_bitmap: sg.del_bitmap,
+            mask_bits: None,
+            stats: Default::default(),
+            edge_overrides: edge_overrides.clone(),
+        })
+        .collect();
+    Ok(Some(crate::sql::TableSpec { schema: Arc::new(arrow_schema::Schema::new(fields)), base_cols, groups }))
+}
+
+/// Resolves `FOR VERSION AS OF` directly from `runs` (inline or spilled via `load_run_snapshot`).
+pub async fn build_ve_run_spec(
+    store: &crate::objstore::Store,
+    cat: &crate::commit::StoreCatalog,
+    vt: &fg_model::edge::VeTableDef,
+    ver: &str,
+) -> Result<Option<crate::sql::TableSpec>> {
+    let run_id = cat.tag_job(ver).await?.unwrap_or_else(|| ver.to_owned());
+    let Some(raw) = crate::store::load_run_snapshot(store, cat, &run_id).await? else {
+        return Ok(None);
+    };
+    let entries: Vec<fg_model::edge::RunSnapshotEntry> =
+        serde_json::from_slice(&raw).map_err(|e| Error::Corrupt(format!("run snapshot: {e}")))?;
+    let Some(entry) = entries.into_iter().find(|e| e.source_id == vt.source_id) else {
+        return Ok(None);
+    };
+    let Some(mut spec) = build_ve_table_spec(store, cat, vt).await? else { return Ok(None) };
+    let allow: std::collections::BTreeSet<_> = entry.supergroups.into_iter().collect();
+    if !allow.is_empty() {
+        spec.groups.retain(|g| allow.contains(&g.group));
+    }
+    Ok(Some(spec))
+}
+
+/// Registers all `.tlane` VE base tables directly into a DataFusion `SessionContext`
+/// (zero reads of legacy SQLite `tables`/`files`/`recipes`) and returns `(names, views)`.
+pub async fn register_ve_tables(
+    ctx: &lance::deps::datafusion::prelude::SessionContext,
+    store: &crate::objstore::Store,
+    cat: &crate::commit::StoreCatalog,
+    ve: &std::collections::BTreeMap<String, fg_model::edge::VeTableDef>,
+    want: Option<&std::collections::BTreeSet<String>>,
+) -> Result<(Vec<String>, Vec<(String, String, String)>)> {
+    let mut views: Vec<(String, String, String)> = ve
+        .iter()
+        .filter_map(|(n, vt)| vt.view_sql.as_ref().map(|s| (n.clone(), s.clone(), "{}".into())))
+        .collect();
+    let needed = want.map(|w| crate::sqltext::expand_views(w, &views));
+    let wants = |n: &str| needed.as_ref().is_none_or(|s| s.contains(n) || s.contains(&n.to_lowercase()));
+    let mut names = Vec::new();
+    for (n, vt) in ve.iter().filter(|(n, vt)| vt.view_sql.is_none() && wants(n)) {
+        if let Some(spec) = build_ve_table_spec(store, cat, vt).await? {
+            let p = Arc::new(crate::sql::GroupTableProvider { store: store.clone(), spec });
+            let _ = ctx.register_table(lance::deps::datafusion::common::TableReference::bare(n.as_str()), p);
+            names.push(n.clone());
+        }
+    }
+    views.retain(|(n, _, _)| wants(n));
+    Ok((names, views))
+}
+
+pub(crate) fn pred_ok(
+    st: &fg_model::edge::GroupStats,
+    op: lance::deps::datafusion::logical_expr::Operator,
+    sv: &lance::deps::datafusion::common::ScalarValue,
+) -> bool {
+    use lance::deps::datafusion::{common::ScalarValue as Sv, logical_expr::Operator as Op};
+    fn r<T: PartialOrd>(lo: Option<&T>, hi: Option<&T>, op: Op, v: &T) -> bool {
+        match op {
+            Op::Gt => hi.is_none_or(|m| m > v),
+            Op::GtEq => hi.is_none_or(|m| m >= v),
+            Op::Lt => lo.is_none_or(|m| m < v),
+            Op::LtEq => lo.is_none_or(|m| m <= v),
+            Op::Eq => lo.is_none_or(|l| v >= l) && hi.is_none_or(|h| v <= h),
+            _ => true,
+        }
+    }
+    match sv {
+        Sv::Float64(Some(v)) => r(st.min_f64.as_ref(), st.max_f64.as_ref(), op, v),
+        Sv::Int64(Some(v)) => r(st.min_i64.as_ref(), st.max_i64.as_ref(), op, v),
+        Sv::Utf8(Some(s)) | Sv::Utf8View(Some(s)) => r(st.min_str.as_ref(), st.max_str.as_ref(), op, s),
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 #[path = "tests/schema.rs"]
 mod tests;

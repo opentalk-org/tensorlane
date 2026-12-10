@@ -13,8 +13,10 @@ use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use sqlx::{Row, query, raw_sql, sqlite::*};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 pub(crate) type RunSnap = (Option<Vec<u8>>, Option<String>, bool);
 fn merge_offsets(base: &mut Vec<u32>, add: &[u32]) {
@@ -267,7 +269,16 @@ impl StoreCatalog {
                     ex!(src_ins, s, *new_seq as i64, k(g))
                 }
                 SetSupergroupDone { supergroup: s, canon_fn: f, mask: m, del_seq: d, done_bits: b } => {
-                    rep!("supergroup_done", "?1,?2,?3,?4,?5", k(s), k(f), k(m), *d as i64, b.0.as_slice())
+                    rep!(
+                        "supergroup_done",
+                        "?1,?2,?3,?4,?5,?6",
+                        k(s),
+                        k(f),
+                        k(m),
+                        *d as i64,
+                        b.0.as_slice(),
+                        k(f)
+                    )
                 }
                 SetSupergroupEpack { supergroup: s, edge: e, epack_ref: r } => {
                     rep!("supergroup_epacks", "?1,?2,?3", k(s), k(e), r)
@@ -311,7 +322,7 @@ impl StoreCatalog {
     pub async fn supergroup_done_batch(&self, keys: &[(Key, Key, Key, u64)]) -> Result<Vec<DoneBits>> {
         let mut found: BTreeMap<(String, String, String, u64), DoneBits> = BTreeMap::new();
         for chunk in keys.chunks(200) {
-            let (ph, cols) = (vec!["(?,?,?,?)"; chunk.len()].join(","), "supergroup,canon_fn,mask,del_seq");
+            let (ph, cols) = (vec!["(?,?,?,?)"; chunk.len()].join(","), "supergroup,edge_hash,mask,del_seq");
             let sql = format!("SELECT {cols},done_bits FROM supergroup_done WHERE ({cols}) IN (VALUES {ph})");
             let mut q = query(sqlx::AssertSqlSafe(sql));
             for &(sg, f, m, ds) in chunk {
@@ -361,32 +372,27 @@ impl StoreCatalog {
         live.extend(ex.into_iter().map(|id| vs::blob_pack_path(resolve_pack_redirect(id, &redir))));
         Ok(live)
     }
-    pub async fn supergroup_epacks(&self, sg: &str) -> Result<BTreeMap<String, String>> {
-        let q = "SELECT edge, epack_ref FROM supergroup_epacks WHERE supergroup=?1";
-        Ok(self.all_k(q, sg).await?.into_iter().map(|r| (r.get(0), r.get(1))).collect())
-    }
-    pub async fn prune_tombstones(&self, refs: &[String]) -> Result<()> {
-        let mut tx = self.pool.begin().await.ctx("prune")?;
-        let q = "DELETE FROM tombstones WHERE container_ref=?1";
-        for r in refs {
-            query(q).bind(r).execute(&mut *tx).await.ctx("prune")?;
-        }
-        tx.commit().await.ctx("prune")
-    }
     pub async fn source_groups(&self, source_id: &str) -> Result<Vec<SourceGroup>> {
         let q = "SELECT seq, group_hash, del_seq, del_bitmap, del_ref FROM sources WHERE source_id=?1 ORDER BY seq ASC";
-        let mut out = Vec::new();
-        for r in self.all_k(q, source_id).await? {
-            let del_bitmap = match (r.get::<Option<String>, _>(4), r.get::<Option<Vec<u8>>, _>(3)) {
-                (Some(h), _) => parse_del_ref(&h).map(|(hash, count)| DelBitmap::Spilled { hash, count })?,
-                (None, Some(b)) => DelBitmap::from_offsets(vs::decode_roaring(&b)?),
-                _ => DelBitmap::Empty,
-            };
-            let (seq, g, del_seq) =
-                (r.get::<i64, _>(0) as u64, r.get::<String, _>(1).parse()?, r.get::<i64, _>(2) as u64);
-            out.push(SourceGroup { seq, group: g, del_seq, del_bitmap });
-        }
-        Ok(out)
+        self.all_k(q, source_id)
+            .await?
+            .into_iter()
+            .map(|r| {
+                let del_bitmap = match (r.get::<Option<String>, _>(4), r.get::<Option<Vec<u8>>, _>(3)) {
+                    (Some(h), _) => {
+                        parse_del_ref(&h).map(|(hash, count)| DelBitmap::Spilled { hash, count })?
+                    }
+                    (None, Some(b)) => DelBitmap::from_offsets(vs::decode_roaring(&b)?),
+                    _ => DelBitmap::Empty,
+                };
+                Ok(SourceGroup {
+                    seq: r.get::<i64, _>(0) as u64,
+                    group: r.get::<String, _>(1).parse()?,
+                    del_seq: r.get::<i64, _>(2) as u64,
+                    del_bitmap,
+                })
+            })
+            .collect()
     }
 }
 #[cfg(test)]
