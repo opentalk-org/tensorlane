@@ -82,6 +82,15 @@ pub fn lower_with_keep(
         &mut ctx.st.eph_bind,
         &mut ctx.st.out.table_names,
     );
+    for (local, seed) in &ctx.st.vars.tables {
+        if let crate::tvar::TableSeed::Store(ptr) = seed
+            && !ptr.trim().is_empty()
+        {
+            let p = ptr.trim().to_owned();
+            ctx.st.eph_bind.insert(local.clone(), p.clone());
+            ctx.st.out.table_names.insert(local.clone(), p);
+        }
+    }
     ctx.lower_items(&resolved.items);
     let State { eph_bind, eph_col, writers_by_src, multi_tables, vars, mut roots, mut out, .. } = ctx.st;
     let rctx = RunCtx {
@@ -201,11 +210,18 @@ impl Lowerer<'_> {
             self.st.eph_bind.insert(logical.clone(), h.clone());
             h
         } else if is_table_like {
-            let (ns, raw) =
-                self.origins.get(&logical).map_or((self.default_ns.as_str(), logical.as_str()), |o| {
-                    (o.namespace.as_str(), o.raw_name.as_str())
-                });
-            let g = qualify_table(&self.project, ns, raw);
+            let g = match self.st.vars.tables.get(&logical) {
+                Some(crate::tvar::TableSeed::Store(ptr)) if !ptr.trim().is_empty() => ptr.trim().to_owned(),
+                _ => {
+                    let (ns, raw) = self
+                        .origins
+                        .get(&logical)
+                        .map_or((self.default_ns.as_str(), logical.as_str()), |o| {
+                            (o.namespace.as_str(), o.raw_name.as_str())
+                        });
+                    qualify_table(&self.project, ns, raw)
+                }
+            };
             self.st.eph_bind.insert(logical.clone(), g.clone());
             self.st.out.table_names.insert(logical.clone(), g.clone());
             g

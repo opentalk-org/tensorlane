@@ -606,5 +606,6 @@ fn from_store_seed_parses_and_lowers() {
     let res = load_project(&trun).unwrap();
     let rep = check(&res, true).unwrap_or_else(|e| panic!("check failed: {e:?}"));
     let low = lower(&res, &rep);
-    assert_eq!(low.seeds.get("demo.pipe.clips"), Some(&TableSeed::Store("clips".into())));
+    assert_eq!(low.seeds.get("clips"), Some(&TableSeed::Store("clips".into())));
+    assert_eq!(low.table_names.get("clips").map(String::as_str), Some("clips"));
 }

@@ -454,7 +454,7 @@ async fn gate_3_sql_resolves_purely_from_tlane_edge_map() {
     // Query through real Embed::rpc(Rpc::Sql { ir: Some(l2.graph.encode()) })!
     let embed = fg_embed::Embed::open(fg_embed::Config::new(store.clone(), cat.clone())).await.unwrap();
     let ir = Some(l2.graph.encode());
-    let tbl_name = l2.ve_tables.keys().find(|n| n.ends_with(".items") || n.as_str() == "items").unwrap();
+    let tbl_name = &l2.table_names["items"];
     let view_name = l2.ve_tables.keys().find(|n| n.ends_with(".hi") || n.as_str() == "hi").unwrap();
     let run_sql = |q: String| {
         let (embed, ir) = (&embed, ir.clone());

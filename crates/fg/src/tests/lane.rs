@@ -369,7 +369,7 @@ fn guards_from_store_targets() {
 
     let (ok, ptr) =
         resolve_mutable_table_target(&format!("{}::mutable_cases", trun.display()), "append").unwrap();
-    assert!(ok.ends_with("mutable_cases"), "{ok}");
+    assert_eq!(ok, "cases");
     assert_eq!(ptr.as_deref(), Some("cases"));
 
     let ro_err = resolve_mutable_table_target(&format!("{}::ro_cases", trun.display()), "upsert")
@@ -394,7 +394,7 @@ fn resolve_mutable_table_target_returns_from_store_pointer_name() {
     let spec = format!("{}::raw_docs", trun.display());
     for op in ["append", "upsert", "delete"] {
         let (qualified, ptr) = resolve_mutable_table_target(&spec, op).unwrap();
-        assert!(qualified.ends_with("raw_docs"), "{qualified}");
+        assert_eq!(qualified, "docs_v1");
         assert_eq!(ptr.as_deref(), Some("docs_v1"));
     }
     assert_eq!(resolve_mutable_table_target("plain_tbl", "upsert").unwrap(), ("plain_tbl".into(), None));

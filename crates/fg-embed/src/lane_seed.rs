@@ -354,21 +354,14 @@ pub(crate) async fn seed_tables(
                 if target.is_empty() {
                     return Err(Error::Invalid(format!("from_store(...) pointer for `{name}` is empty")));
                 }
-                topts.create_only = true;
-                let q = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
-                if client.sql(&format!("SELECT 1 FROM {} LIMIT 0", q(target))).await.is_err() {
+                if !existing.contains(target) {
+                    topts.create_only = true;
                     let _ = client
                         .rpc(
                             Rpc::Append { source_id: target.into(), options: topts.clone(), replace: false },
                             vec![],
                         )
                         .await;
-                }
-                if target != name && client.sql(&format!("SELECT 1 FROM {} LIMIT 0", q(name))).await.is_err()
-                {
-                    let rows = client.sql(&format!("SELECT * FROM {}", q(target))).await.unwrap_or_default();
-                    let rpc = Rpc::Append { source_id: name.clone(), options: topts, replace: false };
-                    let _ = client.rpc(rpc, rows).await;
                 }
                 continue;
             }
