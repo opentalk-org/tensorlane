@@ -4,10 +4,33 @@ use fg_logic::ir::{GraphSpec, Name};
 use fg_model::ids::Key;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::lower_hash::{hash_node, root_ord};
+use crate::lower_hash::{hash_table_ref, resolve_table_col};
 
 fn is_sys_col(c: &str) -> bool {
     matches!(c.to_ascii_lowercase().as_str(), "_id" | "_pos" | "_rowaddr" | "_job" | "_parent")
+}
+
+fn view_select_col_ord(sql: &str, col: &str) -> Option<usize> {
+    use lance::deps::datafusion::sql::sqlparser::{
+        ast::{Expr, SelectItem, SetExpr, Statement},
+        dialect::GenericDialect,
+        parser::Parser,
+    };
+    let stmts = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [Statement::Query(q)] = stmts.as_slice() else { return None };
+    let SetExpr::Select(sel) = q.body.as_ref() else { return None };
+    for (idx, item) in sel.projection.iter().enumerate() {
+        let out_name = match item {
+            SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.as_str()),
+            SelectItem::UnnamedExpr(Expr::Identifier(id)) => Some(id.value.as_str()),
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(ids)) => ids.last().map(|i| i.value.as_str()),
+            _ => None,
+        };
+        if out_name.is_some_and(|n| n.eq_ignore_ascii_case(col)) {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 fn resolve_table_hash(
@@ -17,16 +40,7 @@ fn resolve_table_hash(
     visiting: &mut BTreeSet<Name>,
     roots: &mut BTreeMap<(String, String), usize>,
 ) -> String {
-    let up = [Name::Rows(tbl.into()), Name::View(tbl.into())]
-        .into_iter()
-        .find(|n| graph.nodes.contains_key(n))
-        .or_else(|| {
-            graph.nodes.keys().find(|n| matches!(n, Name::Writer { table, .. } if table == tbl)).cloned()
-        });
-    match up {
-        Some(n) => hash_node(&n, graph, memo, visiting, roots).to_string(),
-        None => "__root__".into(),
-    }
+    hash_table_ref(tbl, graph, memo, visiting, roots)
 }
 
 pub(crate) fn skip_sql_string(bytes: &[u8], mut i: usize) -> usize {
@@ -48,12 +62,18 @@ pub(crate) fn skip_sql_string(bytes: &[u8], mut i: usize) -> usize {
 /// Canonicalizes SQL view text by replacing table names, table aliases, qualified `tbl.col`, and
 /// derived column references with structural hashes (while skipping SQL string literals verbatim).
 pub(crate) fn canonicalize_view_sql(
-    sql: &str,
+    raw_sql: &str,
     graph: &GraphSpec,
     memo: &mut BTreeMap<Name, Key>,
     visiting: &mut BTreeSet<Name>,
     roots: &mut BTreeMap<(String, String), usize>,
 ) -> String {
+    use lance::deps::datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    let parsed_buf = match Parser::parse_sql(&GenericDialect {}, raw_sql).as_deref() {
+        Ok([one]) => Some(one.to_string()),
+        _ => None,
+    };
+    let sql = parsed_buf.as_deref().unwrap_or(raw_sql);
     const KW: &[&str] = &[
         "WHERE",
         "JOIN",
@@ -145,18 +165,15 @@ pub(crate) fn canonicalize_view_sql(
             None => ref_tables.iter().map(String::as_str).collect(),
         };
         for t in &candidates {
-            let n = Name::Column { table: (*t).into(), column: col.into() };
-            if graph.nodes.contains_key(&n) {
-                return Some(hash_node(&n, graph, memo, visiting, roots).to_string());
+            if let Some(h) = resolve_table_col(t, col, graph, memo, visiting, roots, &mut BTreeSet::new()) {
+                return Some(h);
             }
-        }
-        for t in &candidates {
-            if let Some(&ord) = roots.get(&((*t).to_owned(), col.to_owned())) {
-                return Some(format!("root#{ord}"));
+            if let Some(fg_logic::ir::Node::View { sql: vsql, .. }) =
+                graph.nodes.get(&Name::View((*t).into()))
+                && let Some(idx) = view_select_col_ord(vsql, col)
+            {
+                return Some(format!("vcol#{idx}"));
             }
-        }
-        if let Some(t) = tbl {
-            return Some(format!("root#{}", root_ord(roots, t, col)));
         }
         None
     };
@@ -319,6 +336,11 @@ pub(crate) fn sql_view_key_in_graph(
         .iter()
         .flat_map(|(t, vt)| vt.root_cols.iter().map(move |(c, o)| ((t.clone(), c.clone()), *o)))
         .collect();
+    for (t, vt) in ve_tables {
+        if let Some(o) = vt.root_ord {
+            roots.insert(("__root_tbl__".into(), t.clone()), o);
+        }
+    }
     let (mut memo, mut visiting) = (BTreeMap::new(), BTreeSet::new());
     let norm_sql = canonicalize_view_sql(&parsed, graph, &mut memo, &mut visiting, &mut roots);
     let norm_params = if matches!(params.trim(), "" | "null" | "{}") { "{}" } else { params.trim() };

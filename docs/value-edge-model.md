@@ -18,7 +18,7 @@ Fieldgraph tracks **data transformations on source values** (`value -fn> output`
 Every supergroup `S` is a fixed ordered list of up to 256 groups (`G_0..G_255`). Its completion state fits in **32 bytes (`256 bits`)** inside `_catalog.sqlite`:
 
 ```text
-supergroup_done(S, canon_fn, mask_hash) -> done_bits[32]   // 1 catalog query!
+supergroup_done(S, edge_hash, mask_hash, del_seq_or_0) -> done_bits[32]   // 1 catalog query! (edge_hash built from canon_fn(F); indexed by canon_fn for drop_cache)
   ├── all 256 bits = 1  ──► skip entire supergroup in O(1)
   └── some bit i = 0    ──► only group G_i runs:
                               if value-indexed: probe index/<canon_fn>/
@@ -133,7 +133,7 @@ No `tables/<name>/` directories. Everything is stored by hash:
 
 ### What Lives in `_catalog.sqlite` (Strictly O(Supergroups + Projects))
 
-- `supergroup_done(supergroup_hash, canon_fn, mask_hash, del_seq_or_0 -> done_bits[32])` — O(1) supergroup & per-group skip (0 S3 GETs/PUTs; ~5 MiB even for 50B embeddings × 10 ops)
+- `supergroup_done(supergroup_hash, edge_hash, mask_hash, del_seq_or_0 -> done_bits[32], canon_fn)` — O(1) supergroup & per-group skip (0 S3 GETs/PUTs; `edge_hash` built from `canon_fn(F)` prevents same-op collisions across distinct input columns; `canon_fn` indexed for `drop_cache`; ~5 MiB even for 50B embeddings × 10 ops)
 - `supergroup_epacks(supergroup_hash, edge_hash -> epack_ref)` — locates co-packed `< 256 KiB` edges at supergroup granularity
 - `key_map_runs(map_id, level, run_ref)` — durable LSM manifests for `blob_index`, `index/<canon_fn>/`, and `index/_id/<source_id>/`
 - `pack_redirect(old_pack_id -> new_pack_id)` — preserves GC liveness across `.pack` repacking
@@ -157,9 +157,9 @@ Before committing each SQLite transaction, the coordinator writes `_commits/<seq
 ### A. Execution Path (`fg run pipeline.trun::target`)
 
 ```text
-For each (supergroup S, canon_fn F, mask_hash M):
+For each (supergroup S, edge_hash E [using canon_fn F], mask_hash M):
 
-  1. Single catalog query: supergroup_done(S, F, M) -> done_bits[32]
+  1. Single catalog query: supergroup_done(S, E, M, del_seq_or_0) -> done_bits[32]
      ├── bit i == 1  ──► skip group G_i in O(1) (0 GETs, 0 PUTs)
      └── bit i == 0  ──► read input group G_i (1 RTT; grant carries 2-level index root blocks)
                          compute in_hash via BLAKE3 SIMD

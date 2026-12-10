@@ -349,9 +349,7 @@ impl StoreCatalog {
         for r in self.all("SELECT run_id, snapshot_inline, snapshot_path FROM runs WHERE pinned = 1").await? {
             if let Some(b) = match (r.get::<Option<Vec<u8>>, _>(1), r.get::<Option<String>, _>(2), store) {
                 (Some(b), _, _) => Some(b),
-                (None, Some(_), Some(st)) => {
-                    vs::load_run_snapshot(st, self, &r.get::<String, _>(0)).await.ok().flatten()
-                }
+                (None, Some(_), Some(st)) => vs::load_run_snapshot(st, self, &r.get::<String, _>(0)).await?,
                 _ => None,
             } {
                 extract_snapshot_refs(&b, &mut live);

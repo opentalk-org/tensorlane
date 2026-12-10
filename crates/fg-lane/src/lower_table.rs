@@ -21,6 +21,7 @@ impl Lowerer<'_> {
         }
         if tb.sources.is_empty() {
             opts.create_only = true;
+            crate::lower_hash::root_ord(&mut self.st.roots, "__root_tbl__", table);
             self.st.out.table_options.insert(table.into(), opts.clone());
             let fields: Vec<(String, String)> =
                 tb.fields.iter().map(|f| (f.name.clone(), fmt_type(&f.ty))).collect();
@@ -65,7 +66,13 @@ impl Lowerer<'_> {
                     Expr::Index { base, index, .. } => {
                         if let Expr::Ident(s, _) = base.as_ref() {
                             match typed_split_view(table, &self.resolve_bind(s), index, self.report) {
-                                Some((v, sql)) => {
+                                Some((_, sql)) => {
+                                    let v = crate::lower_hash::structural_sql_id(
+                                        &sql,
+                                        "{}",
+                                        &self.st.out.graph,
+                                        &mut self.st.roots,
+                                    );
                                     self.emit(
                                         Name::View(v.clone()),
                                         Node::View { sql, params: "{}".into() },

@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VeTableDef {
     pub source_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_ord: Option<usize>,
     pub root_cols: Vec<(String, usize)>,
     pub derived_edges: BTreeMap<String, Key>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,6 +94,7 @@ pub(crate) fn populate_ve_tables(
         rcols.sort_by_key(|(_, ord)| *ord);
         out.entry(t.name.clone()).or_insert_with(|| crate::plan::VeTableDef {
             source_id: t.name.clone(),
+            root_ord: roots.get(&("__root_tbl__".to_owned(), t.name.clone())).copied(),
             root_cols: rcols,
             derived_edges: BTreeMap::new(),
             view_sql: None,
@@ -130,6 +133,81 @@ pub(crate) fn root_ord(roots: &mut BTreeMap<(String, String), usize>, table: &st
     ord
 }
 
+pub(crate) fn resolve_table_col(
+    table: &str,
+    col: &str,
+    graph: &GraphSpec,
+    memo: &mut BTreeMap<Name, Key>,
+    visiting: &mut BTreeSet<Name>,
+    roots: &mut BTreeMap<(String, String), usize>,
+    seen: &mut BTreeSet<String>,
+) -> Option<String> {
+    if !seen.insert(table.to_owned()) {
+        return None;
+    }
+    let n = Name::Column { table: table.into(), column: col.into() };
+    if graph.nodes.contains_key(&n) {
+        return Some(hash_node(&n, graph, memo, visiting, roots).to_string());
+    }
+    if let Some(&ord) = roots.get(&(table.to_owned(), col.to_owned())) {
+        return Some(format!("root#{ord}"));
+    }
+    let sources: Vec<String> = graph
+        .nodes
+        .keys()
+        .filter_map(|k| match k {
+            Name::Writer { table: t, source } if t == table => Some(source.clone()),
+            _ => None,
+        })
+        .collect();
+    if sources.len() == 1 {
+        return resolve_table_col(&sources[0], col, graph, memo, visiting, roots, seen);
+    }
+    if sources.len() > 1 {
+        let mut parts: Vec<String> = sources
+            .iter()
+            .filter_map(|s| resolve_table_col(s, col, graph, memo, visiting, roots, &mut seen.clone()))
+            .collect();
+        if !parts.is_empty() {
+            parts.sort();
+            return Some(Key::derive(Domain::Edge, &[b"ucol:", parts.join(",").as_bytes()]).to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn hash_table_ref(
+    tbl: &str,
+    graph: &GraphSpec,
+    memo: &mut BTreeMap<Name, Key>,
+    visiting: &mut BTreeSet<Name>,
+    roots: &mut BTreeMap<(String, String), usize>,
+) -> String {
+    if let Some(n) =
+        [Name::Rows(tbl.into()), Name::View(tbl.into())].into_iter().find(|n| graph.nodes.contains_key(n))
+    {
+        return hash_node(&n, graph, memo, visiting, roots).to_string();
+    }
+    let writers: Vec<Name> = graph
+        .nodes
+        .keys()
+        .filter(|n| matches!(n, Name::Writer { table, .. } if table == tbl))
+        .cloned()
+        .collect();
+    if !writers.is_empty() {
+        let mut hs: Vec<String> =
+            writers.iter().map(|w| hash_node(w, graph, memo, visiting, roots).to_string()).collect();
+        hs.sort();
+        return if hs.len() == 1 {
+            hs.pop().unwrap()
+        } else {
+            Key::derive(Domain::Edge, &[b"union:", hs.join(",").as_bytes()]).to_string()
+        };
+    }
+    let ord = root_ord(roots, "__root_tbl__", tbl);
+    format!("__root#{ord}__")
+}
+
 fn hash_param(
     p: &Param,
     owner_table: Option<&str>,
@@ -142,11 +220,11 @@ fn hash_param(
     match p {
         Param::Column { column, fields } => {
             buf.extend(b"col:");
-            let up = owner_table
-                .map(|t| Name::Column { table: t.into(), column: column.clone() })
-                .filter(|n| graph.nodes.contains_key(n));
-            if let Some(n) = up {
-                buf.extend(hash_node(&n, graph, memo, visiting, roots).0);
+            let resolved = owner_table.and_then(|t| {
+                resolve_table_col(t, column, graph, memo, visiting, roots, &mut BTreeSet::new())
+            });
+            if let Some(h) = resolved {
+                buf.extend(h.as_bytes());
             } else {
                 let ord = root_ord(roots, owner_table.unwrap_or(""), column);
                 buf.extend(format!("root#{ord}").as_bytes());
@@ -294,7 +372,20 @@ pub(crate) fn hash_node(
             buf.extend(crate::lower_sql::canonicalize_view_sql(sql, graph, memo, visiting, roots).as_bytes());
             buf.extend(params.as_bytes());
         }
-        _ => buf.extend(b"other"),
+        Some(Node::Writer { column, .. }) => {
+            buf.extend(b"writer:");
+            if let Name::Writer { source, .. } = name {
+                buf.extend(hash_table_ref(source, graph, memo, visiting, roots).as_bytes());
+                if let Some(col) = column {
+                    buf.push(b'.');
+                    let ch =
+                        resolve_table_col(source, col, graph, memo, visiting, roots, &mut BTreeSet::new())
+                            .unwrap_or_else(|| format!("root#{}", root_ord(roots, source, col)));
+                    buf.extend(ch.as_bytes());
+                }
+            }
+        }
+        None => buf.extend(b"missing"),
     }
     visiting.remove(name);
     let key = Key::derive(Domain::Edge, &[&buf]);

@@ -75,8 +75,14 @@ fn gate_2a_full_rename_produces_identical_edge_hashes_and_zero_name_leaks() {
              u $= dbl(docs.p1)\n\
              v $= dbl(docs.q1)\n\
          }\n\
-         let eph_v = sql`SELECT d._id, d.x, d.y, \"d\".\"z\", d.\"x\", 'from docs' AS tag FROM ${docs} d`\n\
-         let summary $= sql`SELECT e._id, e.y FROM ${eph_v} AS e`\n\
+         let extra $= { _id: str\n k: int }\n\
+         let sub $= { from docs\n sub_y $= dbl(sub.y) }\n\
+         let both $= { from [...docs, ...extra] }\n\
+         let eph_v = sql`SELECT d._id, d.x raw_x, d.y score, \"d\".\"z\", d.\"x\", 'from docs' AS tag FROM ${docs} d`\n\
+         let summary $= sql`SELECT score, raw_x FROM ${eph_v}`\n\
+         let chained $= sql`SELECT e._id, e.score s_out FROM ${eph_v} AS e`\n\
+         let from_sub $= sql`SELECT s.sub_y FROM ${sub} s`\n\
+         let from_union $= sql`SELECT u._id FROM ${both} u`\n\
          let inline_v $= tag_val(tag_val(1))\n",
     )
     .unwrap();
@@ -98,8 +104,14 @@ fn gate_2a_full_rename_produces_identical_edge_hashes_and_zero_name_leaks() {
              out3 $= dbl(items.r1)\n\
              out4 $= dbl(items.s1)\n\
          }\n\
-         let tmp_view = sql`SELECT a._id, a.z_first, a.out, \"a\".\"a_second\", a.\"z_first\", 'from docs' AS label FROM ${items} a`\n\
-         let report $= sql`SELECT t._id, t.out FROM ${tmp_view} AS t`\n\
+         let other $= { _id: str\n m: int }\n\
+         let derived $= { from items\n derived_y $= dbl(derived.out) }\n\
+         let combined $= { from [...items, ...other] }\n\
+         let tmp_view = sql`SELECT a._id, a.z_first orig, a.out metric, \"a\".\"a_second\", a.\"z_first\", 'from docs' AS label FROM ${items} a`\n\
+         let report $= sql`SELECT metric, orig FROM ${tmp_view}`\n\
+         let chained2 $= sql`SELECT t._id, t.metric m_out FROM ${tmp_view} AS t`\n\
+         let from_der $= sql`SELECT d.derived_y FROM ${derived} d`\n\
+         let from_comb $= sql`SELECT c._id FROM ${combined} c`\n\
          let inline_renamed $= tag_val(tag_val(1))\n",
     )
     .unwrap();
@@ -175,7 +187,7 @@ fn gate_2a_full_rename_produces_identical_edge_hashes_and_zero_name_leaks() {
     assert_eq!(h1, h2, "ALL structural edge_hashes must be 100% identical across full rename");
 
     // 5. Lowered::ve_tables must expose source_id, root_cols, derived_edges, and view_sql!
-    let vt1 = l1.ve_tables.values().find(|t| !t.root_cols.is_empty()).expect("root ve_table");
+    let vt1 = l1.ve_tables.values().find(|t| t.root_cols.len() == 2).expect("root ve_table");
     assert_eq!(vt1.root_cols, vec![("x".into(), 0), ("z".into(), 1)]);
     assert!(!vt1.source_id.is_empty(), "VeTableDef.source_id must be non-empty");
     assert!(vt1.derived_edges.contains_key("y") && vt1.derived_edges.contains_key("w"));
@@ -183,6 +195,14 @@ fn gate_2a_full_rename_produces_identical_edge_hashes_and_zero_name_leaks() {
         l1.ve_tables.values().any(|t| t.view_sql.is_some()),
         "VeTableDef.view_sql must be populated for SQL views"
     );
+    // 5b. Distinct writers (`from docs` vs `[...docs, ...extra]`) must NOT collide!
+    let writer_hashes: BTreeSet<_> = l1
+        .edge_hashes
+        .iter()
+        .filter(|(k, _)| k.contains("from_sub") || k.contains("from_union"))
+        .map(|(_, v)| *v)
+        .collect();
+    assert_eq!(writer_hashes.len(), 2, "from/union writers must not collide: {writer_hashes:?}");
 
     // 6. plan_diff SQL view recipe_key must be name-independent!
     let p1 = fg_lane::plan_diff(&l1, None, &[], &[]);
@@ -362,6 +382,9 @@ fn gate_6_zero_swallowed_sqlite_errors_in_product_code() {
         ".files(",
         "source_groups(",
         "supergroup_done_batch(",
+        "load_run_snapshot(",
+        "query_scalar(",
+        "query_as(",
     ];
     let mut bad = Vec::new();
     for p in files {
@@ -369,11 +392,14 @@ fn gate_6_zero_swallowed_sqlite_errors_in_product_code() {
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
         for stmt in flat.split(';') {
             let s = stmt.trim();
-            let swallowed_let = (s.starts_with("let _ =") || s.contains(" let _ ="))
-                && (s.contains("query(") || s.contains("sqlx::query("))
-                && !s.contains("PRAGMA");
+            let has_sqlx = s.contains("query(")
+                || s.contains("sqlx::query(")
+                || s.contains("query_scalar(")
+                || s.contains("query_as(");
+            let swallowed_let =
+                (s.starts_with("let _ =") || s.contains(" let _ =")) && has_sqlx && !s.contains("PRAGMA");
             let swallowed_if = (s.starts_with("if let Ok(") || s.contains(" if let Ok("))
-                && (s.contains("query(") || s.contains("sqlx::query(") || s.contains("tag_job("));
+                && (has_sqlx || s.contains("tag_job("));
             let swallowed_db = db_calls.iter().any(|c| s.contains(c))
                 && (s.contains(".await .unwrap_or")
                     || s.contains(".await.unwrap_or")
