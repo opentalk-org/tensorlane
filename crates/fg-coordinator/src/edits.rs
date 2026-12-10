@@ -353,8 +353,14 @@ impl crate::Shared {
             }
         });
         let followers = self.fleet.lock().unwrap().followers(t);
-        let put = |name: String| (name.clone(), tables::file_path(&self.store, t, &name).to_string());
-        let puts = ids.clone().flat_map(|i| [format!("f{i}"), format!("p{i}")]).map(put).collect();
+        let puts = ids
+            .clone()
+            .flat_map(|i| {
+                let g = fg_model::edge::group_path(tables::group_key(t, FileId(i)));
+                let p = fg_store::store::blob_pack_path(i);
+                [(format!("f{i}"), g), (format!("p{i}"), p)]
+            })
+            .collect();
         Ok(WriteGrant { table: t, generation, blocks: block..block + 1, ids, followers, puts })
     }
 

@@ -270,33 +270,31 @@ pub(crate) async fn prune_frags_by_stats(
     _t: fg_model::ids::TableId,
     preds: &[(String, u8, f64)],
     frags: &mut Vec<fg_model::record::File>,
-) {
+) -> Result<()> {
     use sqlx::Row;
-    let Ok(rows) = sqlx::query("SELECT group_hash, edge_hash, min_val, max_val FROM group_stats")
+    let rows = sqlx::query("SELECT group_hash, edge_hash, min_val, max_val FROM group_stats")
         .fetch_all(cat.ve().pool())
         .await
-    else {
-        return;
-    };
+        .map_err(|e| fg_model::Error::Failed(format!("prune_group_stats: {e}")))?;
     let map: std::collections::HashMap<(String, String), (f64, f64)> =
         rows.into_iter().map(|r| ((r.get(0), r.get(1)), (r.get(2), r.get(3)))).collect();
-    if map.is_empty() {
-        return;
+    if !map.is_empty() {
+        frags.retain(|f| {
+            let gh = crate::tables::file_group_key(f).to_string();
+            preds.iter().all(|(col, op, val)| {
+                let Some(&(lo, hi)) = map.get(&(gh.clone(), col.clone())) else { return true };
+                match op {
+                    0 => *val >= lo && *val <= hi,
+                    1 => hi > *val,
+                    2 => hi >= *val,
+                    3 => lo < *val,
+                    4 => lo <= *val,
+                    _ => true,
+                }
+            })
+        });
     }
-    frags.retain(|f| {
-        let gh = crate::tables::file_group_key(f).to_string();
-        preds.iter().all(|(col, op, val)| {
-            let Some(&(lo, hi)) = map.get(&(gh.clone(), col.clone())) else { return true };
-            match op {
-                0 => *val >= lo && *val <= hi,
-                1 => hi > *val,
-                2 => hi >= *val,
-                3 => lo < *val,
-                4 => lo <= *val,
-                _ => true,
-            }
-        })
-    });
+    Ok(())
 }
 
 pub(crate) async fn hydrate_from_sources(pool: &sqlx::SqlitePool) -> Result<crate::catalog_put::SessionMem> {

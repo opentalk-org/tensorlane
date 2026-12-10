@@ -84,20 +84,6 @@ pub(crate) fn group_key(table: TableId, file: FileId) -> Key {
     Key::derive(Domain::Group, &[&table.0.to_le_bytes(), &file.0.to_le_bytes()])
 }
 
-/// Maps logical fragment/cell/pack names (`f<id>`, `c<id>`, `p<id>`) to deterministic Value-Edge paths.
-pub(crate) fn file_path(_store: &Store, table: TableId, name: &str) -> Path {
-    if let Some(id) = name.strip_prefix('f').and_then(|s| s.parse::<u64>().ok()) {
-        return Path::from(group_path(group_key(table, FileId(id))));
-    }
-    if let Some(id) = name.strip_prefix('c').and_then(|s| s.parse::<u64>().ok()) {
-        return Path::from(edge_path(edge_key(table, FileId(id)), group_key(table, FileId(id))));
-    }
-    if let Some(id) = name.strip_prefix('p').and_then(|s| s.parse::<u64>().ok()) {
-        return Path::from(store::blob_pack_path(id));
-    }
-    Path::from(format!("groups/t{}_{name}.lance", table.0))
-}
-
 pub(crate) fn pos_key(pos: &Pos) -> String {
     let mut out = String::with_capacity(pos.0.len() * 17);
     for (i, &p) in pos.0.iter().enumerate() {

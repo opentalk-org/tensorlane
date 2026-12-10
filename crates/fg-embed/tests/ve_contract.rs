@@ -487,46 +487,29 @@ async fn gate_3_sql_resolves_purely_from_tlane_edge_map() {
     }
 }
 
-/// Gate 4 (M3): A real end-to-end VE pipeline (`Embed::open` + data ingest + real worker job +
-/// `snapshot_sqlite`) writes EVERY object strictly under the 11 VE prefixes (`_commits/`, `groups/`,
-/// `edges/`, `epacks/`, `masks/`, `stats/`, `blobs/`, `index/`, `runs/`, `deletions/`, `_catalog/`)
-/// with ZERO legacy `tables/` or `manifests/` paths.
+/// Gate 4 (M3): A real end-to-end VE `.tlane` pipeline (`Embed::open` + real Python worker +
+/// `JobState::Succeeded` + `snapshot_sqlite`) writes EVERY object strictly under the 11 VE prefixes
+/// (`_commits/`, `groups/`, `edges/`, `epacks/`, `masks/`, `stats/`, `blobs/`, `index/`, `runs/`,
+/// `deletions/`, `_catalog/`) with ZERO legacy `tables/` or `manifests/` paths.
 #[tokio::test]
 async fn gate_4_store_contains_only_ve_prefixes() {
-    use arrow_array::{Int64Array, RecordBatch, StringArray};
-    use arrow_schema::{DataType, Field, Schema};
     let s = TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
     let db = s.dir.path().join("_catalog/catalog.sqlite");
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
     let cat = Catalog::open_or_restore(&store, db.to_str().unwrap()).await.unwrap();
     let embed = fg_embed::Embed::open(fg_embed::Config::new(store.clone(), cat.clone())).await.unwrap();
-    let sc = Arc::new(Schema::new(vec![
-        Field::new("_id", DataType::Utf8, false),
-        Field::new("x", DataType::Int64, false),
-    ]));
-    let batch = RecordBatch::try_new(
-        sc,
-        vec![
-            Arc::new(StringArray::from(vec!["r0", "r1", "r2"])),
-            Arc::new(Int64Array::from(vec![10, 20, 30])),
-        ],
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("ops.py"), "def dbl(x: int) -> int:\n    return x * 2\n").unwrap();
+    let lane = work.path().join("pipe.tlane");
+    std::fs::write(
+        &lane,
+        "from python(\"./ops.py\") import dbl\nlet items $= [{ _id: \"r0\", x: 10 }, { _id: \"r1\", x: 20 }]\nlet out $= { from items\n y $= dbl(items.x) }\n",
     )
     .unwrap();
-    embed
-        .rpc(fg_model::rpc::Rpc::Define { table: "cases".into(), options: Default::default() }, vec![batch])
-        .await
-        .unwrap();
-    let mut g = fg_logic::ir::GraphSpec::default();
-    let op = fg_logic::ir::OpSpec::new("dbl", fg_model::ids::Key([44; 16]), "python", "m:dbl");
-    g.column("cases", "y", &op, &["x"]);
-    let sub = fg_model::rpc::Submit { ir: g.encode(), ..Default::default() };
-    let fg_model::rpc::Reply::Job(job) =
-        embed.rpc(fg_model::rpc::Rpc::Run(Box::new(sub)), vec![]).await.unwrap().0
-    else {
-        panic!("expected Job reply");
-    };
-    let _ = embed.rpc(fg_model::rpc::Rpc::Wait { job, timeout_ms: Some(10_000) }, vec![]).await;
+    let opts = fg_embed::lane::LaneRunOpts { project: Some("g4".into()), ..Default::default() };
+    let job = fg_embed::lane::run_file(&embed, &lane, opts).await.unwrap();
+    assert_eq!(embed.wait(&job).await.unwrap(), fg_model::record::JobState::Succeeded);
     cat.ve().snapshot_sqlite(&store).await.unwrap();
     let allowed = [
         "_commits/",
@@ -544,6 +527,7 @@ async fn gate_4_store_contains_only_ve_prefixes() {
     let listed = fg_store::fleet::list_owned_prefixes(&store, &[""]).await.unwrap();
     assert!(listed.iter().any(|(p, _)| p.starts_with("_commits/")), "expected _commits/: {listed:?}");
     assert!(listed.iter().any(|(p, _)| p.starts_with("groups/")), "expected groups/: {listed:?}");
+    assert!(listed.iter().any(|(p, _)| p.starts_with("edges/")), "expected edges/: {listed:?}");
     assert!(listed.iter().any(|(p, _)| p.starts_with("_catalog/")), "expected _catalog/: {listed:?}");
     for (path, _) in &listed {
         assert!(
@@ -566,27 +550,67 @@ async fn gate_5_crash_restore_and_gc_preserve_live_packs() {
     let cat = Catalog::open_or_restore(&store, db.to_str().unwrap()).await.unwrap();
     let g = fg_model::ids::Key::derive(fg_model::ids::Domain::Group, &[b"gate5-live"]);
     let g_dead = fg_model::ids::Key::derive(fg_model::ids::Domain::Group, &[b"gate5-dead"]);
+    let g_pinned = fg_model::ids::Key::derive(fg_model::ids::Domain::Group, &[b"gate5-pinned"]);
     for (p, b) in [
         (fg_model::edge::group_path(g), b"live".to_vec()),
         (fg_model::edge::group_path(g_dead), b"dead".to_vec()),
+        (fg_model::edge::group_path(g_pinned), b"pinned".to_vec()),
         (fg_store::store::blob_pack_path(801), b"p1".to_vec()),
         (fg_store::store::blob_pack_path(802), b"p2".to_vec()),
         (fg_store::store::blob_pack_path(803), b"p3".to_vec()),
         (fg_store::store::blob_pack_path(804), b"p4".to_vec()),
+        (fg_store::store::blob_pack_path(805), b"p5".to_vec()),
+        (fg_store::store::blob_pack_path(806), b"p6".to_vec()),
     ] {
         store.put(&object_store::path::Path::from(p), b.into()).await.unwrap();
     }
+    let pin_snap = serde_json::to_vec(&vec![fg_model::edge::RunSnapshotEntry {
+        source_id: "archived".into(),
+        supergroups: vec![g_pinned],
+        edges: vec![(fg_store::store::blob_pack_path(805), fg_model::ids::Key::default())],
+    }])
+    .unwrap();
     cat.ve()
         .commit(
             &store,
             vec![
                 fg_model::edge::CommitOp::AppendSource { source_id: "cases".into(), seq: 1, group: g },
                 fg_model::edge::CommitOp::SetPackRedirect { old_pack_id: 801, new_pack_id: 804 },
+                fg_model::edge::CommitOp::RecordRun {
+                    run_id: "run-pinned".into(),
+                    project: "g5".into(),
+                    snapshot_inline: Some(pin_snap),
+                    snapshot_path: None,
+                    pinned: false,
+                },
             ],
             1_000,
         )
         .await
         .unwrap();
+    cat.ve().pin_run(&store, "run-pinned", true, 1_100).await.unwrap();
+    let ckpt_span = fg_model::formats::blob_at(fg_model::formats::Span {
+        pack: fg_model::ids::FileId(806),
+        off: 0,
+        len: 2,
+    });
+    cat.put(&[fg_model::fleet::LinkRow {
+        call_key: fg_model::ids::Key([9; 16]),
+        k: 0,
+        key: fg_model::ids::Key([1; 16]),
+        prev_state: fg_model::ids::Key([2; 16]),
+        state: Some("s".into()),
+        state_at: Some(fg_model::ids::Key(ckpt_span)),
+        input_digest: fg_model::ids::Key([3; 16]),
+        read_version: 1,
+        reads: "[]".into(),
+        read_end: String::new(),
+        rows: "[]".into(),
+        job: fg_model::ids::JobId(1),
+        committed: fg_model::record::Time(1),
+    }])
+    .await
+    .unwrap();
     let mk_pack = |id, owner_ref: Option<&str>| fg_model::fleet::Pack {
         id: fg_model::ids::FileId(id),
         owner_ref: owner_ref.map(str::to_owned),
@@ -612,6 +636,9 @@ async fn gate_5_crash_restore_and_gc_preserve_live_packs() {
     assert!(live.contains(&fg_store::store::blob_pack_path(801)), "live source pack must survive GC");
     assert!(live.contains(&fg_store::store::blob_pack_path(804)), "pack_redirect target must survive GC");
     assert!(live.contains(&fg_store::store::blob_pack_path(803)), "bundle pack must survive GC");
+    assert!(live.contains(&fg_model::edge::group_path(g_pinned)), "pinned run group must survive GC");
+    assert!(live.contains(&fg_store::store::blob_pack_path(805)), "pinned run pack must survive GC");
+    assert!(live.contains(&fg_store::store::blob_pack_path(806)), "links.state_at ckpt pack must survive GC");
     assert!(!live.contains(&fg_store::store::blob_pack_path(802)), "dropped source pack must NOT be live");
 
     // 2-phase fenced GC: Step 1a tombstones dead containers; active lease blocks Step 1b physical delete!
@@ -634,6 +661,18 @@ async fn gate_5_crash_restore_and_gc_preserve_live_packs() {
         .unwrap();
     assert!(r2.deleted.contains(&fg_model::edge::group_path(g_dead)), "dead group must be swept");
     assert!(!r2.deleted.contains(&fg_model::edge::group_path(g)), "live group must NEVER be swept");
+    assert!(
+        !r2.deleted.contains(&fg_model::edge::group_path(g_pinned)),
+        "pinned run group must NEVER be swept"
+    );
+    assert!(
+        !r2.deleted.contains(&fg_store::store::blob_pack_path(805)),
+        "pinned run pack must NEVER be swept"
+    );
+    assert!(
+        !r2.deleted.contains(&fg_store::store::blob_pack_path(806)),
+        "links.state_at pack must NEVER be swept"
+    );
 }
 
 /// Gate 6 (M1): Zero swallowed SQLite/DB errors (`let _ = query`, `if let Ok(query`, or
@@ -667,8 +706,11 @@ fn gate_6_zero_swallowed_sqlite_errors_in_product_code() {
         "source_groups(",
         "supergroup_done_batch(",
         "load_run_snapshot(",
+        "query(",
+        "sqlx::query(",
         "query_scalar(",
         "query_as(",
+        ".op(",
     ];
     let mut bad = Vec::new();
     for p in files {

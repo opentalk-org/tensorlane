@@ -49,7 +49,6 @@ pub fn closure(intake: &Intake, flight: &Flight) -> Vec<(StreamId, usize)> {
 
 fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAddr]) -> Result<Change> {
     let mut change = Change { table, files: vec![], deletes: upserts.to_vec(), job: Some(parts[0].0) };
-    let fallback = |name: String| tables::file_path(&s.store, table, &name);
     for (job, p) in parts {
         change.job = change.job.filter(|j| j == job);
         for f in &p.files {
@@ -66,7 +65,12 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
                 }
                 _ => None,
             };
-            let path = c.extra.iter().find_map(ep).unwrap_or_else(|| fallback(format!("c{}", c.id.0)));
+            let path = c.extra.iter().find_map(ep).unwrap_or_else(|| {
+                object_store::path::Path::from(fg_model::edge::edge_path(
+                    tables::edge_key(table, c.id),
+                    tables::group_key(table, c.id),
+                ))
+            });
             let stats =
                 c.stats.iter().map(|(k, l, h)| (k.clone(), f64::from_bits(*l), f64::from_bits(*h))).collect();
             let (id, tail, extra, rows, size) = (c.id, c.tail.clone(), c.extra.clone(), c.rows, c.size);

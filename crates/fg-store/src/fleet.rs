@@ -151,6 +151,18 @@ impl StoreCatalog {
         for r in pack_rows {
             live.insert(crate::store::blob_pack_path(r.get::<i64, _>(0) as u64));
         }
+        let link_rows = query("SELECT state_at FROM links WHERE state_at IS NOT NULL")
+            .fetch_all(&self.pool)
+            .await
+            .ctx("coord live links")?;
+        for r in link_rows {
+            if let Ok(k) = r.get::<String, _>(0).parse::<fg_model::ids::Key>() {
+                let sp = fg_model::formats::blob_span(&k.0);
+                if sp.pack.0 > 0 {
+                    live.insert(crate::store::blob_pack_path(sp.pack.0));
+                }
+            }
+        }
         let val_rows = query("SELECT blob FROM \"values\" WHERE blob IS NOT NULL")
             .fetch_all(&self.pool)
             .await

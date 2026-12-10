@@ -67,15 +67,14 @@ impl Catalog {
             .any(|f| f.table_id == t && f.retired.is_none() && f.extra.contains("ext_parquet")))
     }
 
-    pub async fn has_source_seq(&self, src: &str, seq: u64) -> bool {
-        sqlx::query("SELECT 1 FROM sources WHERE source_id = ?1 AND seq = ?2 LIMIT 1")
+    pub async fn has_source_seq(&self, src: &str, seq: u64) -> Result<bool> {
+        Ok(sqlx::query("SELECT 1 FROM sources WHERE source_id = ?1 AND seq = ?2 LIMIT 1")
             .bind(src)
             .bind(seq as i64)
             .fetch_optional(&self.pool)
             .await
-            .ok()
-            .flatten()
-            .is_some()
+            .map_err(failed("has_source_seq"))?
+            .is_some())
     }
 
     pub async fn open(path: &str) -> Result<Self> {

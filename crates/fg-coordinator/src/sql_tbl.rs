@@ -62,7 +62,7 @@ pub(crate) async fn table_schema_with(
         if fields.iter().any(|f| f.name() == col) {
             continue;
         }
-        let field = match catalog.op(op_key).await.ok().flatten().and_then(|o| o.returns) {
+        let field = match catalog.op(op_key).await?.and_then(|o| o.returns) {
             Some(ret) => fg_store::schema::field_of(col, Some(ret.as_str()))
                 .unwrap_or_else(|_| Field::new(col, DataType::Null, true)),
             None => Field::new(col, DataType::Null, true),
@@ -156,7 +156,9 @@ impl PartitionStream for LazyVeStream {
             let recipes = catalog.recipes(t).await.map_err(|e| DataFusionError::External(e.into()))?;
             let mut frags: Vec<File> = files.iter().filter(|f| f.id == f.fragment).cloned().collect();
             if !zone_preds.is_empty() && !frags.is_empty() {
-                crate::frag_cache::prune_frags_by_stats(&catalog, t, &zone_preds, &mut frags).await;
+                crate::frag_cache::prune_frags_by_stats(&catalog, t, &zone_preds, &mut frags)
+                    .await
+                    .map_err(|e| DataFusionError::External(e.into()))?;
             }
             let fids: BTreeSet<FileId> = frags.iter().map(|f| f.id).collect();
             let del_fn =
