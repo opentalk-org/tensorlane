@@ -139,10 +139,13 @@ def inspect_job_symbols(project: Any, job: dict[str, Any]) -> dict[str, Any]:
         info["reaches"] = str(cur_row.get("reaches") or "")
         if not info.get("doc"):
             info["doc"] = str(cur_row.get("doc") or "")
+        job_id = str(job.get("id") or "")
+        used_in_this = job_ops_used.get((job_id, local)) or job_ops_used.get((job_id, py_name)) or set()
         last_j = latest_job_for_op.get(local) or latest_job_for_op.get(py_name) or ""
         used_in_last = job_ops_used.get((last_j, local)) or job_ops_used.get((last_j, py_name)) or set()
         kept_in_last = bool(job_has_keep.get(last_j))
         vers_out: list[dict[str, Any]] = []
+        ran_ver: int | None = None
         for idx, r in enumerate(ordered_vers, 1):
             op_k = str(r.get("op_key") or "")
             op_n = str(r.get("name") or local)
@@ -150,8 +153,10 @@ def inspect_job_symbols(project: Any, job: dict[str, Any]) -> dict[str, Any]:
             r_out = int(cs.get("rows_out") or 0)
             r_cac = int(cs.get("rows_cached") or 0)
             is_cur = bool(r.get("current"))
+            if op_k in used_in_this:
+                ran_ver = idx
             is_kept_live = (not is_cur) and (r_out + r_cac) > 0 and (kept_in_last or op_k in used_in_last)
-            if is_cur or is_kept_live:
+            if is_cur or is_kept_live or op_k in used_in_this:
                 vers_out.append(
                     {
                         "ver": idx,
@@ -164,8 +169,8 @@ def inspect_job_symbols(project: Any, job: dict[str, Any]) -> dict[str, Any]:
                     }
                 )
         if ordered_vers:
-            cur_ver = next((v["ver"] for v in reversed(vers_out) if v["current"]), len(ordered_vers))
-            older_active = sum(1 for v in vers_out if not v["current"])
+            cur_ver = ran_ver or next((v["ver"] for v in reversed(vers_out) if v["current"]), len(ordered_vers))
+            older_active = 0 if ran_ver and ran_ver < len(ordered_vers) else sum(1 for v in vers_out if not v["current"] and v["ver"] < cur_ver)
             info["version"] = cur_ver
             info["older_active"] = older_active
             info["version_badge"] = f"v{cur_ver} (+{older_active})" if older_active > 0 else f"v{cur_ver}"
