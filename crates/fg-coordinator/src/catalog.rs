@@ -182,7 +182,7 @@ impl Catalog {
         Ok(n)
     }
 
-    pub(crate) fn source_id(&self, t: TableId) -> String {
+    pub fn source_id(&self, t: TableId) -> String {
         self.mem.read().unwrap().source_id(t)
     }
 

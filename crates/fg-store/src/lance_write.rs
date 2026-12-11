@@ -318,3 +318,62 @@ pub fn encode_row_lsm_run(file_id: u64, keys: &[fg_model::ids::Key]) -> Result<V
     out.extend_from_slice(LSM_MAGIC);
     Ok(out)
 }
+
+pub async fn read_group_or_ext(
+    st: &crate::objstore::Store,
+    seq: u64,
+    g: fg_model::ids::Key,
+    ext_meta: Option<&str>,
+    proj: Option<&[&str]>,
+) -> fg_model::Result<Vec<arrow_array::RecordBatch>> {
+    use futures::{StreamExt, TryStreamExt};
+    if let Some(em) = ext_meta.filter(|s| !s.is_empty()) {
+        if let Some(meta) = crate::ext_parquet::parse_ext_str(em) {
+            let sc = crate::ext_parquet::table_schema(&meta)?;
+            let mut cols: Vec<String> = sc
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .filter(|n| proj.is_none_or(|p| p.contains(&n.as_str())))
+                .collect();
+            if cols.is_empty() {
+                cols.extend(sc.fields().first().map(|f| f.name().clone()));
+            }
+            return crate::ext_parquet::stream_shard(meta, fg_model::ids::FileId(seq), cols, None)
+                .await?
+                .map(|r| r.map_err(|e| fg_model::Error::Failed(e.to_string())))
+                .try_collect()
+                .await;
+        }
+        if let Ok(runs) = serde_json::from_str::<Vec<fg_model::part::TailRun>>(em)
+            && let Some(sr) = runs.into_iter().find_map(|r| match r.map {
+                fg_model::part::MapKind::SourceRef(s) if s.virtual_copy => Some(s),
+                _ => None,
+            })
+        {
+            return Ok(crate::lancefile::read_virtual_batch(st, fg_model::ids::FileId(seq), &sr, None)
+                .await?
+                .into_iter()
+                .collect());
+        }
+    }
+    if let Some(p) = proj
+        && let Ok(bs) = crate::store::read_group_projected(st, g, p).await
+    {
+        return Ok(bs);
+    }
+    crate::store::read_group(st, g).await
+}
+
+pub async fn sg_schema(
+    store: &crate::objstore::Store,
+    sg: &crate::commit::SourceGroup,
+) -> fg_model::Result<Option<arrow_schema::SchemaRef>> {
+    if let Some(m) = sg.ext_meta.as_deref().and_then(crate::ext_parquet::parse_ext_str) {
+        return crate::ext_parquet::table_schema(&m).map(Some);
+    }
+    Ok(read_group_or_ext(store, sg.seq, sg.group, sg.ext_meta.as_deref(), None)
+        .await?
+        .first()
+        .map(|b| b.schema()))
+}

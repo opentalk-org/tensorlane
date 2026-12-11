@@ -45,6 +45,9 @@ async fn sql_provider_projection_pushdown_zone_map_pruning_and_fast_count() {
                 mask_bits: None,
                 stats: BTreeMap::from([("mos".into(), st1)]),
                 edge_overrides: BTreeMap::from([("mos".into(), EdgeSource::EdgeFile(missing_edge))]),
+                seq: 0,
+                ext_meta: None,
+                row_count: None,
             },
             GroupBinding {
                 group: g2,
@@ -52,6 +55,9 @@ async fn sql_provider_projection_pushdown_zone_map_pruning_and_fast_count() {
                 mask_bits: None,
                 stats: BTreeMap::from([("mos".into(), st2)]),
                 edge_overrides: BTreeMap::from([("mos".into(), EdgeSource::EdgeFile(edge_mos))]),
+                seq: 0,
+                ext_meta: None,
+                row_count: None,
             },
         ],
     };
@@ -78,6 +84,9 @@ async fn sql_provider_projection_pushdown_zone_map_pruning_and_fast_count() {
             mask_bits: None,
             stats: BTreeMap::new(),
             edge_overrides: BTreeMap::from([("mos".into(), EdgeSource::EdgeFile(missing_edge))]),
+            seq: 0,
+            ext_meta: None,
+            row_count: None,
         }],
     };
     let proj_tables = BTreeMap::from([("clips".into(), proj_spec)]);
@@ -106,6 +115,9 @@ async fn sql_time_travel_for_version_as_of_and_dense_compaction() {
         mask_bits: None,
         stats: BTreeMap::from([("text".into(), st1)]),
         edge_overrides: BTreeMap::new(),
+        seq: 0,
+        ext_meta: None,
+        row_count: None,
     };
     let snap: RunSnapshot = BTreeMap::from([("clips".into(), vec![g1_bind])]);
     record_run_snapshot(&store, &cat, "run-1", "proj", serde_json::to_vec(&snap).unwrap(), false, 100)
@@ -124,6 +136,9 @@ async fn sql_time_travel_for_version_as_of_and_dense_compaction() {
                 mask_bits: None,
                 stats: BTreeMap::from([("text".into(), st2)]),
                 edge_overrides: BTreeMap::new(),
+                seq: 0,
+                ext_meta: None,
+                row_count: None,
             }],
         },
     )]);
@@ -264,6 +279,9 @@ async fn sql_functions_dotted_catalogs_and_multibatch_epack_concat() {
                 "score".into(),
                 EdgeSource::Epack { epack_ref, edge: edge_score },
             )]),
+            seq: 0,
+            ext_meta: None,
+            row_count: None,
         }],
     };
     let tables = BTreeMap::from([("proj.ns.items".into(), spec)]);
@@ -320,6 +338,9 @@ async fn count_star_without_stats_and_heterogeneous_multi_group_null_padding() {
         mask_bits: None,
         stats: BTreeMap::new(),
         edge_overrides: BTreeMap::new(),
+        seq: 0,
+        ext_meta: None,
+        row_count: None,
     };
     let spec = TableSpec {
         schema: full,
@@ -382,6 +403,9 @@ async fn sparse_edge_with_failed_rows_aligns_by_rowaddr_and_null_pads() {
             mask_bits: None,
             stats: BTreeMap::new(),
             edge_overrides: BTreeMap::from([("html".into(), EdgeSource::EdgeFile(eh))]),
+            seq: 0,
+            ext_meta: None,
+            row_count: None,
         }],
     };
     let tables = BTreeMap::from([("stories".into(), spec)]);

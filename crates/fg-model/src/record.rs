@@ -226,11 +226,17 @@ pub struct File {
 impl File {
     /// Returns the content-addressed `groups/<hash>.lance` key recorded in `extra`, if present.
     pub fn group_hash(&self) -> Option<Key> {
-        let runs: Vec<crate::part::TailRun> = serde_json::from_str(&self.extra).ok()?;
-        runs.into_iter().find_map(|r| match r.map {
-            crate::part::MapKind::Group(k) => Some(k),
-            _ => None,
-        })
+        if let Ok(runs) = serde_json::from_str::<Vec<crate::part::TailRun>>(&self.extra) {
+            return runs.into_iter().find_map(|r| match r.map {
+                crate::part::MapKind::Group(k) => Some(k),
+                _ => None,
+            });
+        }
+        if self.extra.contains("ext_parquet") {
+            let v: serde_json::Value = serde_json::from_str(&self.extra).ok()?;
+            return v.get("ext_parquet")?.get("group_hash")?.as_str()?.parse().ok();
+        }
+        None
     }
 
     /// Returns the content-addressed `edges/<edge>/<group>.lance` keys recorded in `extra`, if present.

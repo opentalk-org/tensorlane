@@ -205,37 +205,50 @@ fn fresh_ids(f: &mut lance::datatypes::Field, parent: i32, next: &mut i32) {
 
 pub use crate::functions::remap_root_cols;
 
-/// Builds a pure Value-Edge `TableSpec` directly from `StoreCatalog::source_groups` + `groups/` + `edges/`
-/// without reading legacy SQLite `tables`/`files`/`recipes`.
+/// Builds a pure Value-Edge `TableSpec` from `StoreCatalog::source_groups` + `groups/` + `edges/`.
 pub async fn build_ve_table_spec(
     store: &crate::objstore::Store,
     cat: &crate::commit::StoreCatalog,
     vt: &fg_model::edge::VeTableDef,
 ) -> Result<Option<crate::sql::TableSpec>> {
     let sgs = cat.source_groups(&vt.source_id).await?;
-    if sgs.is_empty() {
-        return Ok(None);
-    }
-    let first_bs = crate::store::read_group(store, sgs[0].group).await?;
-    let Some(first) = first_bs.first() else { return Ok(None) };
-    let by_ord: std::collections::BTreeMap<usize, &str> =
-        vt.root_cols.iter().map(|(n, o)| (*o, n.as_str())).collect();
-    let (mut fields, mut base_cols, mut ord) = (Vec::new(), Vec::new(), 0usize);
-    for f in first.schema().fields() {
-        if f.name().starts_with('_') {
-            fields.push((**f).clone());
-            base_cols.push(f.name().clone());
-        } else {
-            let logical = by_ord.get(&ord).copied().unwrap_or(f.name().as_str());
-            fields.push((**f).clone().with_name(logical).with_nullable(true));
-            base_cols.push(if by_ord.is_empty() { f.name().clone() } else { format!("{logical}#{ord}") });
-            ord += 1;
+    let mut first_sc = None;
+    for sg in &sgs {
+        if let Some(sc) = crate::lance_write::sg_schema(store, sg).await? {
+            first_sc = Some(sc);
+            break;
         }
+    }
+    let Some(first_sc) = first_sc else { return Ok(None) };
+    let any_ext =
+        sgs.iter().any(|sg| sg.ext_meta.as_deref().and_then(crate::ext_parquet::parse_ext_str).is_some());
+    let by_ord: std::collections::BTreeMap<usize, &str> = if any_ext {
+        Default::default()
+    } else {
+        vt.root_cols.iter().map(|(n, o)| (*o, n.as_str())).collect()
+    };
+    let (mut fields, mut base_cols, mut ord) = (Vec::new(), Vec::new(), 0usize);
+    for f in first_sc.fields() {
+        let (logical, base) = if f.name().starts_with('_') {
+            (f.name().as_str(), f.name().clone())
+        } else {
+            let l = by_ord.get(&ord).copied().unwrap_or(f.name().as_str());
+            let b = if by_ord.is_empty() { f.name().clone() } else { format!("{l}#{ord}") };
+            ord += 1;
+            (l, b)
+        };
+        let fld = if f.name().starts_with('_') {
+            (**f).clone()
+        } else {
+            (**f).clone().with_name(logical).with_nullable(true)
+        };
+        fields.push(fld);
+        base_cols.push(base);
     }
     if by_ord.is_empty() {
         for sg in sgs.iter().skip(1) {
-            if let Some(b) = crate::store::read_group(store, sg.group).await.ok().and_then(|mut v| v.pop()) {
-                for f in b.schema().fields() {
+            if let Ok(Some(sc)) = crate::lance_write::sg_schema(store, sg).await {
+                for f in sc.fields() {
                     if !fields.iter().any(|x| x.name() == f.name()) {
                         fields.push((**f).clone().with_nullable(true));
                         base_cols.push(f.name().clone());
@@ -285,10 +298,10 @@ pub async fn build_ve_table_spec(
         {
             use sqlx::Row;
             let k: String = r.get(0);
-            let col = rev_edges.get(&k).cloned().unwrap_or(k);
             stats.insert(
-                col,
+                rev_edges.get(&k).cloned().unwrap_or(k),
                 fg_model::edge::GroupStats {
+                    row_count: sg.row_count.unwrap_or(0),
                     min_f64: Some(r.get(1)),
                     max_f64: Some(r.get(2)),
                     ..Default::default()
@@ -301,6 +314,9 @@ pub async fn build_ve_table_spec(
             mask_bits: None,
             stats,
             edge_overrides: edge_overrides.clone(),
+            seq: sg.seq,
+            ext_meta: sg.ext_meta,
+            row_count: sg.row_count,
         });
     }
     Ok(Some(crate::sql::TableSpec { schema: Arc::new(arrow_schema::Schema::new(fields)), base_cols, groups }))
@@ -376,9 +392,7 @@ pub async fn register_ve_tables(
     views.retain(|(n, _, _)| wants(n) && !materialized.contains(n));
     Ok((names, views))
 }
-
 pub(crate) use crate::functions::pred_ok;
-
 #[cfg(test)]
 #[path = "tests/schema.rs"]
 mod tests;

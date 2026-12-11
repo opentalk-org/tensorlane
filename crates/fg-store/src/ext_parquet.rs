@@ -40,9 +40,12 @@ pub struct ExtMeta {
 pub fn encode_ext(meta: &ExtMeta) -> String {
     serde_json::json!({ "ext_parquet": meta }).to_string()
 }
-pub fn parse_ext(file: &File) -> Option<ExtMeta> {
-    let v: Value = file.extra.contains("ext_parquet").then(|| from_str(&file.extra).ok())??;
+pub fn parse_ext_str(extra: &str) -> Option<ExtMeta> {
+    let v: Value = extra.contains("ext_parquet").then(|| from_str(extra).ok())??;
     serde_json::from_value(v.get("ext_parquet")?.clone()).ok()
+}
+pub fn parse_ext(file: &File) -> Option<ExtMeta> {
+    parse_ext_str(&file.extra)
 }
 pub fn is_external(file: &File) -> bool {
     parse_ext(file).is_some()

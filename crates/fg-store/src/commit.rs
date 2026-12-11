@@ -34,6 +34,8 @@ pub struct SourceGroup {
     pub group: Key,
     pub del_seq: u64,
     pub del_bitmap: DelBitmap,
+    pub ext_meta: Option<String>,
+    pub row_count: Option<u64>,
 }
 #[derive(Clone)]
 pub struct StoreCatalog {
@@ -60,8 +62,8 @@ impl StoreCatalog {
         self.dirty_gen.fetch_add(1, Ordering::Release);
     }
     pub async fn open(path: &str) -> Result<Self> {
-        let o = SqliteConnectOptions::from_str(&format!("sqlite://{path}")).ctx("ve url")?;
-        let o = o
+        let o = SqliteConnectOptions::from_str(&format!("sqlite://{path}"))
+            .ctx("ve url")?
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
@@ -243,6 +245,21 @@ impl StoreCatalog {
             match op {
                 EpochFence { new_epoch: e, .. } => rep!("commit_meta", "'epoch',?1", *e as i64),
                 AppendSource { source_id: s, seq, group: g } => ex!(src_ins, s, *seq as i64, k(g)),
+                SyncExtSource { source_id: s, upserts, retired_seqs } => {
+                    for (seq, g, em, rows) in upserts {
+                        ex!(
+                            "INSERT OR REPLACE INTO sources (source_id,seq,group_hash,del_seq,del_bitmap,del_ref,ext_meta,row_count) VALUES (?1,?2,?3,0,NULL,NULL,?4,?5)",
+                            s,
+                            *seq as i64,
+                            k(g),
+                            em,
+                            *rows as i64
+                        );
+                    }
+                    for seq in retired_seqs {
+                        ex!("DELETE FROM sources WHERE source_id=?1 AND seq=?2", s, *seq as i64);
+                    }
+                }
                 DeleteRows { source_id: s, seq, del_seq: d, added_offsets: add, spilled_hash: sp } => {
                     let (blob, spill) = match sp {
                         Some(h) => {
@@ -288,11 +305,8 @@ impl StoreCatalog {
                         b.0.as_slice(),
                         k(f)
                     );
-                    ex!(
-                        "INSERT INTO edge_hits VALUES (?1,?2,1) ON CONFLICT(edge_hash) DO UPDATE SET last_hit_ms=MAX(last_hit_ms,excluded.last_hit_ms),hit_count=hit_count+1",
-                        k(eh),
-                        rec.timestamp_ms
-                    )
+                    let hq = "INSERT INTO edge_hits VALUES (?1,?2,1) ON CONFLICT(edge_hash) DO UPDATE SET last_hit_ms=MAX(last_hit_ms,excluded.last_hit_ms),hit_count=hit_count+1";
+                    ex!(hq, k(eh), rec.timestamp_ms)
                 }
                 SetSupergroupEpack { supergroup: s, edge: e, epack_ref: r } => {
                     rep!("supergroup_epacks", "?1,?2,?3", k(s), k(e), r)
@@ -329,29 +343,6 @@ impl StoreCatalog {
         }
         rep!("commit_meta", "'last_commit_seq',?1", rec.seq as i64);
         Ok(())
-    }
-    pub async fn supergroup_done(&self, sg: Key, f: Key, m: Key, ds: u64) -> Result<DoneBits> {
-        Ok(self.supergroup_done_batch(&[(sg, f, m, ds)]).await?.into_iter().next().unwrap_or_default())
-    }
-    pub async fn supergroup_done_batch(&self, keys: &[(Key, Key, Key, u64)]) -> Result<Vec<DoneBits>> {
-        let mut found: BTreeMap<(String, String, String, u64), DoneBits> = BTreeMap::new();
-        for chunk in keys.chunks(200) {
-            let (ph, cols) = (vec!["(?,?,?,?)"; chunk.len()].join(","), "supergroup,edge_hash,mask,del_seq");
-            let sql = format!("SELECT {cols},done_bits FROM supergroup_done WHERE ({cols}) IN (VALUES {ph})");
-            let mut q = query(sqlx::AssertSqlSafe(sql));
-            for &(sg, f, m, ds) in chunk {
-                q = q.bind(sg.to_string()).bind(f.to_string()).bind(m.to_string()).bind(ds as i64);
-            }
-            for r in q.fetch_all(&self.pool).await.ctx("sg batch")? {
-                let raw: Vec<u8> = r.get(4);
-                let b = raw.try_into().map_err(|_| Error::Corrupt("done_bits != 32B".into()))?;
-                found.insert((r.get(0), r.get(1), r.get(2), r.get::<i64, _>(3) as u64), DoneBits(b));
-            }
-        }
-        let get = |&(s, f, m, d): &(Key, Key, Key, u64)| {
-            found.get(&(s.to_string(), f.to_string(), m.to_string(), d)).copied().unwrap_or_default()
-        };
-        Ok(keys.iter().map(get).collect())
     }
     pub async fn all_live_containers(&self) -> Result<BTreeSet<String>> {
         self.live_containers_inner(None).await

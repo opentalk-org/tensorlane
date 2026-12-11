@@ -291,9 +291,26 @@ async fn sync_external_parquet(
         return Ok(true);
     }
     let round_id = cat.reserve_many(&[("rounds".into(), 1)]).await?[0].start;
+    let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as i64;
+    if let Some(store) = client.store() {
+        let src_id = cat.source_id(tid);
+        let upserts: Vec<_> = files
+            .iter()
+            .map(|f| {
+                let gh = f.group_hash().unwrap_or_else(|| {
+                    fg_model::ids::Key::derive(
+                        fg_model::ids::Domain::Group,
+                        &[src_id.as_bytes(), &f.id.0.to_le_bytes()],
+                    )
+                });
+                (f.id.0, gh, f.extra.clone(), f.rows)
+            })
+            .collect();
+        let retired: Vec<u64> = retired_files.iter().map(|rf| rf.id.0).collect();
+        cat.ve().sync_ext_parquet_sources(store, &src_id, upserts, retired, now).await?;
+    }
     files.extend(retired_files);
     cat.put(&files).await?;
-    let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as i64;
     let ver = fg_model::record::Version {
         table_id: tid,
         version: to,
@@ -356,12 +373,9 @@ pub(crate) async fn seed_tables(
                 }
                 if !existing.contains(target) {
                     topts.create_only = true;
-                    let _ = client
-                        .rpc(
-                            Rpc::Append { source_id: target.into(), options: topts.clone(), replace: false },
-                            vec![],
-                        )
-                        .await;
+                    let rpc =
+                        Rpc::Append { source_id: target.into(), options: topts.clone(), replace: false };
+                    let _ = client.rpc(rpc, vec![]).await;
                 }
                 continue;
             }

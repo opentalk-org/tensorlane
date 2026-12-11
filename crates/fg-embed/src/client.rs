@@ -25,6 +25,7 @@ pub struct Client {
     pub next: AtomicU64,
     sent_blobs: Mutex<VecDeque<String>>,
     catalog: Option<fg_coordinator::Catalog>,
+    store: Option<fg_store::objstore::Store>,
 }
 
 impl Client {
@@ -37,6 +38,7 @@ impl Client {
             next: AtomicU64::new(0),
             sent_blobs: Default::default(),
             catalog: None,
+            store: None,
         }
     }
     pub fn reopening(link: Link, reopen: Arc<dyn Reopen>) -> Client {
@@ -45,13 +47,17 @@ impl Client {
     pub(crate) fn with_local(
         mut self,
         catalog: fg_coordinator::Catalog,
-        _store: fg_store::objstore::Store,
+        store: fg_store::objstore::Store,
     ) -> Self {
         self.catalog = Some(catalog);
+        self.store = Some(store);
         self
     }
     pub(crate) fn catalog(&self) -> Option<&fg_coordinator::Catalog> {
         self.catalog.as_ref()
+    }
+    pub(crate) fn store(&self) -> Option<&fg_store::objstore::Store> {
+        self.store.as_ref()
     }
     pub fn is_remote(&self) -> bool {
         self.catalog.is_none()

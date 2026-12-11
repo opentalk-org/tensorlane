@@ -15,8 +15,6 @@ pub const INLINE_SNAPSHOT_MAX: usize = 4 * 1024;
 pub const INLINE_DEL_BITMAP_MAX: usize = 4 * 1024;
 pub const AUTO_INDEX_LOCAL_US: u64 = 50;
 pub const AUTO_INDEX_REMOTE_US: u64 = 500;
-
-/// Logical group token for row-set-sensitive ops (SQL joins, GROUP BY, compacted WHERE).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 pub struct GroupEff {
     pub group: Key,
@@ -30,8 +28,6 @@ impl GroupEff {
         Key::derive(Domain::Group, &[&self.group.0, &self.del_seq.to_le_bytes()])
     }
 }
-
-/// 256-bit completion bitmask for one supergroup (32 bytes in `_catalog.sqlite`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct DoneBits(pub [u8; 32]);
 impl DoneBits {
@@ -218,6 +214,11 @@ pub enum CommitOp {
         seq: u64,
         group: Key,
     },
+    SyncExtSource {
+        source_id: String,
+        upserts: Vec<(u64, Key, String, u64)>,
+        retired_seqs: Vec<u64>,
+    },
     DeleteRows {
         source_id: String,
         seq: u64,
@@ -383,7 +384,6 @@ path_fn!(stats_path(supergroup: Key, edge: Key) => "stats/{supergroup}_{edge}.pa
 path_fn!(blob_standalone_path(blob_hash: Key) => "blobs/{blob_hash}.blob");
 path_fn!(run_path(run_id: &str) => "runs/{run_id}.parquet");
 
-/// `.tlane`-resolved table definition for pure Value-Edge execution & SQL.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VeTableDef {
     pub source_id: String,

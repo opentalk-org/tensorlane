@@ -353,3 +353,42 @@ pub async fn compact_dense_group(
         Ok(Some(crate::store::write_group(st, &m.filter_dense(b)?).await?))
     }
 }
+
+#[derive(Clone, Debug)]
+pub struct PartitionedAggState {
+    pub buckets: Vec<std::collections::BTreeMap<String, crate::sql::PartialAgg>>,
+}
+impl PartitionedAggState {
+    pub fn new(n: usize) -> Self {
+        Self { buckets: vec![std::collections::BTreeMap::new(); n.max(1)] }
+    }
+    pub fn bucket_of(&self, k: &str) -> usize {
+        let h = fg_model::ids::Key::derive(fg_model::ids::Domain::Cell, &[k.as_bytes()]);
+        (u64::from_le_bytes(h.0[0..8].try_into().unwrap()) as usize) % self.buckets.len()
+    }
+    pub fn apply_insert(&mut self, k: &str, v: f64) {
+        let b = self.bucket_of(k);
+        self.buckets[b].entry(k.to_owned()).or_default().apply_insert(v);
+    }
+    pub fn apply_delete(&mut self, k: &str, v: f64) -> crate::sql::AggUpdate {
+        let b = self.bucket_of(k);
+        self.buckets[b].get_mut(k).map_or(crate::sql::AggUpdate::NeedsRecompute, |a| a.apply_delete(v))
+    }
+    pub fn merge_partial(&mut self, k: &str, p: &crate::sql::PartialAgg) {
+        let b = self.bucket_of(k);
+        let cur = self.buckets[b].entry(k.to_owned()).or_default();
+        *cur = crate::sql::PartialAgg::merge(&[cur.clone(), p.clone()]);
+    }
+    pub fn get(&self, k: &str) -> Option<&crate::sql::PartialAgg> {
+        self.buckets[self.bucket_of(k)].get(k)
+    }
+    pub fn having<F: Fn(&crate::sql::PartialAgg) -> bool>(
+        &self,
+        pred: F,
+    ) -> Vec<(String, crate::sql::PartialAgg)> {
+        let ok = |(k, a): (&String, &crate::sql::PartialAgg)| {
+            (a.count > 0 && pred(a)).then(|| (k.clone(), a.clone()))
+        };
+        self.buckets.iter().flatten().filter_map(ok).collect()
+    }
+}

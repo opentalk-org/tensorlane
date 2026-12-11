@@ -14,7 +14,7 @@ use df::{
 use fg_model::{
     Error, Result,
     edge::{ChildEndOffsets, DelBitmap, GroupStats},
-    ids::{Domain, Key},
+    ids::Key,
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::deps::datafusion as df;
@@ -32,6 +32,12 @@ pub struct GroupBinding {
     pub mask_bits: Option<Vec<bool>>,
     pub stats: BTreeMap<String, GroupStats>,
     pub edge_overrides: BTreeMap<String, EdgeSource>,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ext_meta: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_count: Option<u64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum EdgeSource {
@@ -99,10 +105,20 @@ async fn load_group(st: &Store, base: &[String], sc: &SchemaRef, g: &GroupBindin
     if sc.fields().is_empty() {
         let mut total = match &g.mask_bits {
             Some(m) => m.len(),
-            None => g.stats.values().next().map_or(0, |s| s.row_count as usize),
+            None => g
+                .stats
+                .values()
+                .find_map(|s| (s.row_count > 0).then_some(s.row_count as usize))
+                .or_else(|| g.row_count.map(|r| r as usize))
+                .unwrap_or(0),
         };
         if total == 0 && g.mask_bits.is_none() {
-            total = read_group(st, g.group).await?.iter().map(RecordBatch::num_rows).sum();
+            total =
+                crate::lance_write::read_group_or_ext(st, g.seq, g.group, g.ext_meta.as_deref(), Some(&[]))
+                    .await?
+                    .iter()
+                    .map(RecordBatch::num_rows)
+                    .sum();
         }
         let n = (0..total).filter(|&i| keep(i)).count();
         let o = RecordBatchOptions::new().with_row_count(Some(n));
@@ -120,16 +136,16 @@ async fn load_group(st: &Store, base: &[String], sc: &SchemaRef, g: &GroupBindin
         .filter(|n| base.iter().any(|b| b.split('#').next() == Some(*n)))
         .collect();
     if !need_base.is_empty() {
-        let raw = if root_ords.is_empty() {
-            match read_group_projected(st, g.group, &need_base).await {
-                Ok(bs) => bs,
-                Err(_) => read_group(st, g.group).await?,
-            }
-        } else {
-            read_group(st, g.group).await?
-        };
+        let is_ext = g.ext_meta.as_deref().and_then(crate::ext_parquet::parse_ext_str).is_some();
+        let proj = (root_ords.is_empty() || is_ext).then_some(need_base.as_slice());
+        let raw =
+            crate::lance_write::read_group_or_ext(st, g.seq, g.group, g.ext_meta.as_deref(), proj).await?;
         if let Some(b) = one_batch(raw)? {
-            let b = if root_ords.is_empty() { b } else { crate::schema::remap_root_cols(b, &root_ords)? };
+            let b = if root_ords.is_empty() || is_ext {
+                b
+            } else {
+                crate::schema::remap_root_cols(b, &root_ords)?
+            };
             n_rows = Some(b.num_rows());
             for (i, f) in b.schema().fields().iter().enumerate() {
                 if need_base.contains(&f.name().as_str()) {
@@ -203,7 +219,14 @@ impl TableSpec {
                 acc + (0..m.len()).filter(|&i| m[i] && d.contains_inline(i as u32) == Some(false)).count()
                     as u64,
             ),
-            (d, None) => Some(acc + g.stats.values().next()?.row_count.saturating_sub(d.count() as u64)),
+            (d, None) => Some(
+                acc + g
+                    .stats
+                    .values()
+                    .find_map(|s| (s.row_count > 0).then_some(s.row_count))
+                    .or(g.row_count)?
+                    .saturating_sub(d.count() as u64),
+            ),
         })
     }
     pub async fn scan_projected(&self, s: &Store, c: Option<&[String]>, gt: Option<(&str, f64)>) -> Batches {
@@ -366,40 +389,8 @@ impl PartialAgg {
         })
     }
 }
-#[derive(Clone, Debug)]
-pub struct PartitionedAggState {
-    pub buckets: Vec<BTreeMap<String, PartialAgg>>,
-}
-impl PartitionedAggState {
-    pub fn new(n: usize) -> Self {
-        Self { buckets: vec![BTreeMap::new(); n.max(1)] }
-    }
-    pub fn bucket_of(&self, k: &str) -> usize {
-        let h = Key::derive(Domain::Cell, &[k.as_bytes()]);
-        (u64::from_le_bytes(h.0[0..8].try_into().unwrap()) as usize) % self.buckets.len()
-    }
-    pub fn apply_insert(&mut self, k: &str, v: f64) {
-        let b = self.bucket_of(k);
-        self.buckets[b].entry(k.to_owned()).or_default().apply_insert(v);
-    }
-    pub fn apply_delete(&mut self, k: &str, v: f64) -> AggUpdate {
-        let b = self.bucket_of(k);
-        self.buckets[b].get_mut(k).map_or(AggUpdate::NeedsRecompute, |a| a.apply_delete(v))
-    }
-    pub fn merge_partial(&mut self, k: &str, p: &PartialAgg) {
-        let b = self.bucket_of(k);
-        let cur = self.buckets[b].entry(k.to_owned()).or_default();
-        *cur = PartialAgg::merge(&[cur.clone(), p.clone()]);
-    }
-    pub fn get(&self, k: &str) -> Option<&PartialAgg> {
-        self.buckets[self.bucket_of(k)].get(k)
-    }
-    pub fn having<F: Fn(&PartialAgg) -> bool>(&self, pred: F) -> Vec<(String, PartialAgg)> {
-        let ok = |(k, a): (&String, &PartialAgg)| (a.count > 0 && pred(a)).then(|| (k.clone(), a.clone()));
-        self.buckets.iter().flatten().filter_map(ok).collect()
-    }
-}
 pub use crate::compact::{left_join_affected_groups, local_pre_dedup, merge_distinct};
+pub use crate::functions::PartitionedAggState;
 #[cfg(test)]
 #[path = "tests/sql.rs"]
 mod tests;

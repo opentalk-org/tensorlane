@@ -247,7 +247,7 @@ impl StoreCatalog {
     }
     pub async fn source_groups(&self, source_id: &str) -> Result<Vec<crate::commit::SourceGroup>> {
         use fg_model::edge::DelBitmap;
-        let q = "SELECT seq, group_hash, del_seq, del_bitmap, del_ref FROM sources WHERE source_id=?1 ORDER BY seq ASC";
+        let q = "SELECT seq, group_hash, del_seq, del_bitmap, del_ref, ext_meta, row_count FROM sources WHERE source_id=?1 ORDER BY seq ASC";
         self.all_k(q, source_id)
             .await?
             .into_iter()
@@ -258,14 +258,76 @@ impl StoreCatalog {
                     (None, Some(b)) => DelBitmap::from_offsets(crate::store::decode_roaring(&b)?),
                     _ => DelBitmap::Empty,
                 };
+                let ext_meta: Option<String> = r.get(5);
+                let is_ext_pq = ext_meta.as_deref().is_some_and(|e| e.contains("ext_parquet"));
+                let row_count =
+                    r.get::<Option<i64>, _>(6).map(|v| v.max(0) as u64).filter(|&n| n > 0 || is_ext_pq);
                 Ok(crate::commit::SourceGroup {
                     seq: r.get::<i64, _>(0) as u64,
                     group: r.get::<String, _>(1).parse()?,
                     del_seq: r.get::<i64, _>(2) as u64,
                     del_bitmap,
+                    ext_meta,
+                    row_count,
                 })
             })
             .collect()
+    }
+
+    pub async fn sync_ext_parquet_sources(
+        &self,
+        store: &Store,
+        source_id: &str,
+        upserts: Vec<(u64, fg_model::ids::Key, String, u64)>,
+        retired_seqs: Vec<u64>,
+        now_ms: i64,
+    ) -> Result<()> {
+        if upserts.is_empty() && retired_seqs.is_empty() {
+            return Ok(());
+        }
+        let op = fg_model::edge::CommitOp::SyncExtSource {
+            source_id: source_id.to_owned(),
+            upserts,
+            retired_seqs,
+        };
+        self.commit(store, vec![op], now_ms).await?;
+        Ok(())
+    }
+
+    pub async fn supergroup_done(
+        &self,
+        sg: fg_model::ids::Key,
+        f: fg_model::ids::Key,
+        m: fg_model::ids::Key,
+        ds: u64,
+    ) -> Result<fg_model::edge::DoneBits> {
+        Ok(self.supergroup_done_batch(&[(sg, f, m, ds)]).await?.into_iter().next().unwrap_or_default())
+    }
+
+    pub async fn supergroup_done_batch(
+        &self,
+        keys: &[(fg_model::ids::Key, fg_model::ids::Key, fg_model::ids::Key, u64)],
+    ) -> Result<Vec<fg_model::edge::DoneBits>> {
+        use fg_model::{Error, edge::DoneBits};
+        let mut found: std::collections::BTreeMap<(String, String, String, u64), DoneBits> =
+            Default::default();
+        for chunk in keys.chunks(200) {
+            let (ph, cols) = (vec!["(?,?,?,?)"; chunk.len()].join(","), "supergroup,edge_hash,mask,del_seq");
+            let sql = format!("SELECT {cols},done_bits FROM supergroup_done WHERE ({cols}) IN (VALUES {ph})");
+            let mut q = query(sqlx::AssertSqlSafe(sql));
+            for &(sg, f, m, ds) in chunk {
+                q = q.bind(sg.to_string()).bind(f.to_string()).bind(m.to_string()).bind(ds as i64);
+            }
+            for r in q.fetch_all(&self.pool).await.ctx("sg batch")? {
+                let raw: Vec<u8> = r.get(4);
+                let b = raw.try_into().map_err(|_| Error::Corrupt("done_bits != 32B".into()))?;
+                found.insert((r.get(0), r.get(1), r.get(2), r.get::<i64, _>(3) as u64), DoneBits(b));
+            }
+        }
+        let get = |&(s, f, m, d): &(fg_model::ids::Key, fg_model::ids::Key, fg_model::ids::Key, u64)| {
+            found.get(&(s.to_string(), f.to_string(), m.to_string(), d)).copied().unwrap_or_default()
+        };
+        Ok(keys.iter().map(get).collect())
     }
 }
 
