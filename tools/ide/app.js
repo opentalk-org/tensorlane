@@ -213,10 +213,12 @@
       pi.innerHTML = pr ? `<span style="color:var(--ok)">${pr.cached || 0} cached${cRows ? ` (${cRows.toLocaleString()}r)` : ""}</span>${pr.stale ? `<span style="color:var(--warn)">${pr.stale} recompute${rRows ? ` (${rRows.toLocaleString()}r)` : ""}</span>` : ""}${pr.new_nodes ? `<span style="color:var(--accent)">${pr.new_nodes} new</span>` : ""}` : "";
     }
     const draft = getDraft(job);
+    const latestUser = state.jobs.find((j) => !isSysJob(j));
+    const isHistorical = Boolean(latestUser && job.id !== latestUser.id && !isDirty(job));
     window.FG_MONACO.mount($("mainStage"), draft[state.tab] ?? "", {
       jobId: job.id, tabKey: state.tab, lang: "lane", syms: currentSyms(), inlayHints: state.inlayHints,
       flashLine: state.flashLine, cacheSummary: state.cacheSummary, editable: true, savedText: job[state.tab] ?? "",
-      planEntries: state.planResult?.entries || null,
+      isHistorical, planEntries: isHistorical ? null : (state.planResult?.entries || null),
       onOpenPy: (p, l) => openPySource(p, l),
       onLens: (act, t, extra) => handleLensClick({ dataset: { cl: act, target: t, kind: extra?.kind, key: extra?.key, pinned: extra?.pinned ? "1" : "0" } }),
       onHoverToken: (tok, ev) => handleHoverMove(tok ? { dataset: { kind: tok.kind, name: tok.name, table: tok.tbl }, _k: `${tok.kind}:${tok.tbl}:${tok.name}` } : null, ev),

@@ -99,16 +99,24 @@ def inspect_job_symbols(project: Any, job: dict[str, Any]) -> dict[str, Any]:
         for row in project.sql(None, "SELECT id, options FROM fg.jobs").to_pylist():
             opts = str(row.get("options") or "")
             job_has_keep[str(row.get("id") or "")] = '"keep":[' in opts.replace(" ", "") and '"keep":[]' not in opts.replace(" ", "")
+    job_op_stats: dict[tuple[str, str], dict[str, int]] = {}
     try:
-        q = (
-            "SELECT op, op_key, job, rows_out, rows_cached FROM fg.calls "
-            "WHERE status IN ('succeeded', 'cached')"
-        )
+        q = "SELECT op, op_key, job, status, rows_out, rows_cached FROM fg.calls"
         for row in project.sql(None, q).to_pylist():
             op_n = str(row.get("op") or "")
             op_k = str(row.get("op_key") or "")
             jid = str(row.get("job") or "")
+            st = str(row.get("status") or "").lower()
             r_out, r_cac = int(row.get("rows_out") or 0), int(row.get("rows_cached") or 0)
+            if jid:
+                jst = job_op_stats.setdefault((jid, op_n), {"out": 0, "cached": 0, "failed": 0})
+                if st == "failed":
+                    jst["failed"] += 1
+                else:
+                    jst["out"] += r_out
+                    jst["cached"] += r_cac
+            if st not in ("succeeded", "cached"):
+                continue
             agg = calls_by_op_key.setdefault((op_n, op_k), {"rows_out": 0, "rows_cached": 0, "jobs": set()})
             agg["rows_out"] += r_out
             agg["rows_cached"] += r_cac
@@ -120,6 +128,12 @@ def inspect_job_symbols(project: Any, job: dict[str, Any]) -> dict[str, Any]:
                     job_ops_used.setdefault((jid, op_n), set()).add(op_k)
     except Exception:  # noqa: BLE001
         calls_by_op_key = {}
+    job_id_cur = str(job.get("id") or "")
+    with contextlib.suppress(Exception):
+        for row in project.sql(None, "SELECT job, op FROM fg.errors").to_pylist():
+            if str(row.get("job") or "") == job_id_cur:
+                op_n = str(row.get("op") or "")
+                job_op_stats.setdefault((job_id_cur, op_n), {"out": 0, "cached": 0, "failed": 0})["failed"] += 1
     for local, info in (rep.get("ops") or {}).items():
         py_name = str(info.get("py_name") or "")
         raw_vers = op_rows_by_name.get(local) or op_rows_by_name.get(py_name) or []
@@ -175,4 +189,14 @@ def inspect_job_symbols(project: Any, job: dict[str, Any]) -> dict[str, Any]:
             info["older_active"] = older_active
             info["version_badge"] = f"v{cur_ver} (+{older_active})" if older_active > 0 else f"v{cur_ver}"
             info["versions"] = list(reversed(vers_out))
+        jst = job_op_stats.get((job_id, local)) or job_op_stats.get((job_id, py_name))
+        if jst:
+            if jst["failed"] > 0:
+                info["job_outcome"] = {"status": "failed", "failed": jst["failed"], "out": jst["out"], "cached": jst["cached"]}
+            elif jst["out"] > 0:
+                info["job_outcome"] = {"status": "computed", "out": jst["out"], "cached": jst["cached"], "failed": 0}
+            elif jst["cached"] > 0:
+                info["job_outcome"] = {"status": "cached", "out": 0, "cached": jst["cached"], "failed": 0}
+        elif str(job.get("status") or "").lower() == "succeeded":
+            info["job_outcome"] = {"status": "cached", "out": 0, "cached": 0, "failed": 0}
     return rep

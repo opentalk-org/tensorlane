@@ -334,6 +334,37 @@ window.FG_MONACO = (() => {
     return `  + new${bits.length ? " · " + bits.join(" · ") : ""}`;
   }
 
+  function applyHistoricalDecorations(m, editor, text, syms) {
+    const ops = syms?.ops || {}, lines = text.split("\n"), decos = [];
+    let curTbl = null, depth = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i], ln = i + 1;
+      const mTbl = !curTbl && l.match(/^\s*let\s+(\w+)(?:\s*:\s*[^=~$\n]+)?\s*(?:\$~?=|~?=|=)\s*(?:\w+\s+)?(\{|sql)/);
+      const mVal = !curTbl && !mTbl && l.match(/^\s*let\s+(\w+)(?:\s*:\s*[^=~$\n]+)?\s*(?:\$~?=|~?=|=)\s*(\w+)\(/);
+      let opCall = mVal ? mVal[2] : null;
+      if (mTbl && mTbl[2] === "{") { curTbl = mTbl[1]; depth = 0; }
+      if (curTbl && depth === 1) {
+        const mc = l.match(/^\s*(\w+)(?:\s*:\s*[^=~$\n]+)?\s*(?:\$~?=|~?=|=)\s*(\w+)\(/);
+        if (mc) opCall = mc[2];
+      }
+      if (curTbl) { for (const c of l) { if (c === "{") depth++; else if (c === "}") depth--; } if (depth <= 0) { curTbl = null; depth = 0; } }
+      const opInfo = opCall && ops[opCall];
+      if (!opInfo) continue;
+      const rng = new m.Range(ln, 1, ln, l.length + 1);
+      if (opInfo.version_badge) {
+        decos.push({ range: rng, options: { after: { content: opInfo.version_badge, inlineClassName: "plan-ver", cursorStops: m.editor.InjectedTextCursorStops.None } } });
+      }
+      const out = opInfo.job_outcome;
+      if (out) {
+        const isFail = out.status === "failed", isComp = out.status === "computed";
+        const cls = isFail ? "plan-tag plan-failed" : (isComp ? "plan-tag plan-new" : "plan-tag plan-cached");
+        const txt = isFail ? `⊗ failed${out.failed > 1 ? ` (${out.failed})` : ""}` : (isComp ? `✓ computed${out.out ? ` · ${out.out.toLocaleString()} rows` : ""}` : `✓ cached${out.cached ? ` · ${out.cached.toLocaleString()} rows` : ""}`);
+        decos.push({ range: rng, options: { after: { content: opInfo.version_badge ? txt : `  ${txt}`, inlineClassName: cls, cursorStops: m.editor.InjectedTextCursorStops.None } } });
+      }
+    }
+    planDecos = editor.deltaDecorations(planDecos, decos);
+  }
+
   function applyPlanDecorations(m, editor, text, planEntries, cs, savedText) {
     if (!planEntries || !planEntries.length) { planDecos = editor.deltaDecorations(planDecos, []); return; }
     const decos = [], lines = text.split("\n");
@@ -474,7 +505,8 @@ window.FG_MONACO = (() => {
       if (lensEmitter) lensEmitter.fire();
       if (opts.tabKey === "tlane") scheduleDiags(m, ed.getModel(), uri);
       else m.editor.setModelMarkers(ed.getModel(), "fg-lane", []);
-      applyPlanDecorations(m, ed, ed.getValue(), opts.planEntries, opts.cacheSummary, opts.savedText);
+      if (opts.isHistorical) applyHistoricalDecorations(m, ed, ed.getValue(), opts.syms);
+      else applyPlanDecorations(m, ed, ed.getValue(), opts.planEntries, opts.cacheSummary, opts.savedText);
       if (opts.provenance && opts.provenance.length) applyProvenanceDecorations(m, ed, ed.getValue(), opts.provenance);
     } else {
       m.editor.setModelMarkers(ed.getModel(), "fg-lane", []);
