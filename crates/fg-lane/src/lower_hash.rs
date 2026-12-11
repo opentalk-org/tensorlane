@@ -174,6 +174,7 @@ pub(crate) fn resolve_table_col(
             .collect();
         if !parts.is_empty() {
             parts.sort();
+            parts.dedup();
             return Some(Key::derive(Domain::Edge, &[b"ucol:", parts.join(",").as_bytes()]).to_string());
         }
     }

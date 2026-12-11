@@ -1221,3 +1221,44 @@ fn lowered_edge_hashes_deterministic_and_sensitive_to_op_changes() {
     let low3 = lower_once();
     assert_ne!(low1.edge_hashes.get(&col_key), low3.edge_hashes.get(&col_key));
 }
+
+#[test]
+fn union_adding_new_root_source_preserves_downstream_edge_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let py = dir.path().join("ops.py");
+    let lane = dir.path().join("p.tlane");
+    std::fs::write(&py, "def inc(x: int) -> int:\n    return x + 1\n").unwrap();
+    std::fs::write(
+        &lane,
+        "from python(\"./ops.py\") import inc\n\
+         let s1 $= { x: int, z: int }\n\
+         let s2 $= { x: int, z: int }\n\
+         let combined $= {\n  from [...s1, ...s2]\n  y $= inc(combined.x)\n  w $= inc(combined.z)\n}\n",
+    )
+    .unwrap();
+    let lower_once = || {
+        let res = load_project(&lane).unwrap();
+        let rep = check(&res, false).unwrap();
+        lower(&res, &rep)
+    };
+    let low2 = lower_once();
+    let k2 = low2.edge_hashes[&format!("{}.y", low2.table_names["combined"])];
+    let kw2 = low2.edge_hashes[&format!("{}.w", low2.table_names["combined"])];
+    assert_ne!(k2, kw2, "distinct root columns in a union must have distinct edge_hashes");
+
+    std::fs::write(
+        &lane,
+        "from python(\"./ops.py\") import inc\n\
+         let s1 $= { x: int, z: int }\n\
+         let s2 $= { x: int, z: int }\n\
+         let s3 $= { x: int, z: int }\n\
+         let combined $= {\n  from [...s1, ...s2, ...s3]\n  y $= inc(combined.x)\n  w $= inc(combined.z)\n}\n",
+    )
+    .unwrap();
+    let low3 = lower_once();
+    let k3 = low3.edge_hashes[&format!("{}.y", low3.table_names["combined"])];
+    let kw3 = low3.edge_hashes[&format!("{}.w", low3.table_names["combined"])];
+    assert_eq!(k2, k3, "adding a 3rd root source to a union must preserve downstream column edge_hash");
+    assert_eq!(kw2, kw3);
+    assert_ne!(k3, kw3);
+}

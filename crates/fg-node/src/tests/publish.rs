@@ -394,3 +394,54 @@ async fn a_lease_writing_two_tables_routes_rows_and_publishes_their_parts_togeth
     assert_eq!((*a, *b), (t1, t2), "member 2 wrote on member 1's routed row");
     assert!(fb.iter().all(|f| da.contains(f)) && fa.iter().all(|f| db.contains(f)), "{parts:?}");
 }
+
+#[tokio::test]
+async fn write_cell_run_at_skips_duplicate_put_when_same_edge_exists() {
+    let dir = fg_testkit::TempStore::default();
+    let store = Store::new(Arc::new(dir.faults.clone()), &dir.url).unwrap();
+    let (ek, gk) = (Key([0x11; 16]), Key([0x22; 16]));
+    let mut w = CellWriter::new("y", ek);
+    let vals: ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![10, 20, 30]));
+    w.push(FileId(1), &[0, 1, 2], &[Key([1; 16]), Key([2; 16]), Key([3; 16])], &[], vals).unwrap();
+    let run = w.round().unwrap().pop().unwrap();
+    let f1 =
+        crate::storage::write_cell_run_at(&store, TableId(1), FileId(2), &run, &[], Some((ek, Some(gk))))
+            .await
+            .unwrap();
+    let _ = dir.faults.take_requests();
+    let refs: Vec<(usize, crate::storage::Ref)> = (0..3)
+        .map(|i| {
+            (
+                i,
+                crate::storage::Ref {
+                    table: TableId(1),
+                    file: FileId(2),
+                    row: i as u32,
+                    edge: Some((ek, gk)),
+                },
+            )
+        })
+        .collect();
+    let f2 =
+        crate::storage::write_cell_run_at(&store, TableId(1), FileId(3), &run, &refs, Some((ek, Some(gk))))
+            .await
+            .unwrap();
+    let reqs = dir.faults.take_requests();
+    assert_eq!(
+        fg_testkit::Counts::of(&reqs).put,
+        0,
+        "100% cache hit at identical (edge, group) must not re-PUT duplicate edge file"
+    );
+    assert_eq!(f2.size, f1.size, "reused edge FileRef size must match disk");
+    assert_eq!(f2.tail, f1.tail, "reused edge FileRef tail range must match disk");
+    let path = object_store::path::Path::from(fg_model::edge::edge_path(ek, gk));
+    let probed = fg_store::lancefile::probe_lsm_slice(
+        &store,
+        &path,
+        f2.tail.clone(),
+        &[Key([1; 16]), Key([2; 16]), Key([3; 16])],
+    )
+    .await
+    .unwrap();
+    assert_eq!(probed.len(), 3, "LSM probe using reused FileRef tail must succeed for all 3 keys");
+}

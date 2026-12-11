@@ -351,11 +351,57 @@ impl Shared {
                 (facts::env(&plan.graph, &names, submit), facts::live_inputs(plan, &names, &outputs, t));
             let n = crate::groups::size(&plan.graph, &names, &env.workers);
             let (op_keys, ticket) = (facts::op_keys(&plan.graph, &names), crate::chains::ticket(&names));
-            let (bundle_at, options, state) = futures::try_join!(
+            let (bundle_at, options, mut state) = futures::try_join!(
                 async { if let Some(h) = &env.bundle { self.blob_at(h).await } else { Ok(None) } },
                 options::lease_options((&self.store, &self.catalog, t, &submit.options), &plan.graph, &names),
                 facts::lease_state(&self.catalog, t, &heads, &columns, &op_keys),
             )?;
+            if !plan.graph.edge_hashes.is_empty()
+                && !submit.options.follow
+                && submit.options.slices.is_empty()
+                && !options::refreshes(&plan.graph, &names, &submit.options)
+                && !columns.is_empty()
+                && names.iter().all(|n| plan.graph.deps(n).is_empty())
+            {
+                let done =
+                    crate::placement::ve_done_fragments(&self.catalog, &plan.graph, t, &names, &columns)
+                        .await?;
+                for (col, rec) in &columns {
+                    let opk = names
+                        .iter()
+                        .find_map(|n| match (n, plan.graph.nodes.get(n)) {
+                            (Name::Column { column, .. }, Some(Node::Column { op, .. })) if column == col => {
+                                Some(op.op_key)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(*rec);
+                    for &fid in done.get(col).into_iter().flatten() {
+                        let has_cell_file = state.files.iter().any(|f| {
+                            f.table_id == t
+                                && f.fragment == fid
+                                && f.id != f.fragment
+                                && f.retired.is_none()
+                                && f.column_name.as_deref() == Some(col.as_str())
+                                && f.op_key == Some(opk)
+                        });
+                        if has_cell_file
+                            && !state.coverage.iter().any(|c| c.fragment == fid && c.column_name == *col)
+                        {
+                            let files_read = crate::gc::keep::reads(col, fid, &state.recipes, &state.files);
+                            state.coverage.push(fg_model::record::Coverage {
+                                table_id: t,
+                                fragment: fid,
+                                column_name: col.clone(),
+                                op_key: opk,
+                                files_read,
+                                sample: None,
+                                recipe: *rec,
+                            });
+                        }
+                    }
+                }
+            }
             let per_row = n == 1
                 && !submit.options.follow
                 && head.is_some()

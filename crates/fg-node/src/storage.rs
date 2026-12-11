@@ -261,14 +261,29 @@ pub(crate) async fn write_cell_run_at(
 ) -> Result<FileRef> {
     let run = resolve_refs(store, run, refs).await?;
     let batch = run.to_batch()?;
-    let tail = encode_tail(&fg_logic::commit::entries(&run, id)?)?;
+    let exact_hit = match ve_keys {
+        Some((ek, Some(gk)))
+            if !refs.is_empty()
+                && refs.len() == run.values.len()
+                && refs.iter().enumerate().all(|(i, (idx, r))| {
+                    *idx == i && r.row == i as u32 && r.edge == Some((ek, gk)) && r.file == refs[0].1.file
+                }) =>
+        {
+            Some(refs[0].1.file)
+        }
+        _ => None,
+    };
+    let tail = encode_tail(&fg_logic::commit::entries(&run, exact_hit.unwrap_or(id))?)?;
     let (bytes, tr, size) = encode_lance(&batch, &tail).await?;
     let (ek, gk) = match ve_keys {
         Some((e, Some(g))) => (e, g),
         Some((e, None)) => (e, Key::derive(Domain::Group, &[&bytes])),
         None => (run.op_key, Key::derive(Domain::Group, &[&bytes])),
     };
-    store.put(&Path::from(edge_path(ek, gk)), bytes).await?;
+    let path = Path::from(edge_path(ek, gk));
+    if exact_hit.is_none() || store.head(&path).await? != Some(size) {
+        store.put(&path, bytes).await?;
+    }
     let kind = FileKind::Cells {
         fragment: run.fragment,
         column: run.column.clone(),

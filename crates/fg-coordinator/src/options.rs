@@ -407,7 +407,8 @@ impl crate::Shared {
         let cur_ok = columns.iter().all(|(col, k)| {
             r.iter().rev().find(|rc| rc.column_name == *col).is_some_and(|rc| rc.recipe == *k)
         });
-        let ve_done = !plan.graph.edge_hashes.is_empty()
+        let ve_done = cur_ok
+            && !plan.graph.edge_hashes.is_empty()
             && names.iter().all(|n| plan.graph.deps(n).is_empty())
             && crate::placement::ve_plan_all_done(cat, &plan.graph, t, names, &columns).await?;
         Ok(ve_done || (cur_ok && crate::facts::covered(&f, &c, &columns, &r)))

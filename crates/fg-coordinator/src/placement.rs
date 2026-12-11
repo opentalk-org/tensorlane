@@ -239,7 +239,7 @@ pub(crate) async fn ve_plan_all_done(
     if sgs.is_empty() {
         sgs = cat.ve().source_groups(&cat.source_id(table)).await?;
     }
-    if columns.is_empty() || sgs.is_empty() {
+    if columns.is_empty() || sgs.is_empty() || sgs.iter().any(|g| g.del_seq != 0) {
         return Ok(false);
     }
     let (mask, sz) = (fg_logic::value_edge::all_mask(), fg_model::edge::SUPERGROUP_SIZE);
@@ -272,6 +272,59 @@ pub(crate) async fn ve_plan_all_done(
         chunks.iter().for_each(|&(sg, len)| (req.push((sg, eh, mask, 0u64)), lens.push(len)).1);
     }
     Ok(cat.ve().supergroup_done_batch(&req).await?.into_iter().zip(lens).all(|(b, l)| b.is_complete(l)))
+}
+
+/// Returns per-column fragment `FileId`s already marked complete in `supergroup_done`
+/// so `Cell::skips()` can bypass scanning completed supergroups in O(1).
+pub(crate) async fn ve_done_fragments(
+    cat: &crate::catalog::Catalog,
+    graph: &fg_logic::ir::GraphSpec,
+    table: fg_model::ids::TableId,
+    names: &[fg_logic::ir::Name],
+    columns: &[(String, fg_model::ids::Key)],
+) -> fg_model::Result<std::collections::BTreeMap<String, std::collections::BTreeSet<fg_model::ids::FileId>>> {
+    use fg_model::ids::{Domain, FileId, Key};
+    let mut out: std::collections::BTreeMap<String, std::collections::BTreeSet<FileId>> = Default::default();
+    if graph.edge_hashes.is_empty() || columns.is_empty() {
+        return Ok(out);
+    }
+    let tbl = names.first().and_then(|n| n.table()).unwrap_or("");
+    let src = graph.ve_tables.get(tbl).map(|v| v.source_id.clone()).unwrap_or_else(|| cat.source_id(table));
+    let mut sgs = cat.ve().source_groups(&src).await?;
+    if sgs.is_empty() {
+        sgs = cat.ve().source_groups(&cat.source_id(table)).await?;
+    }
+    if sgs.is_empty() {
+        return Ok(out);
+    }
+    let (mask, sz) = (fg_logic::value_edge::all_mask(), fg_model::edge::SUPERGROUP_SIZE);
+    let gk: Vec<_> = sgs.iter().map(|g| g.group).collect();
+    let chunks: Vec<_> = gk
+        .chunks(sz)
+        .enumerate()
+        .map(|(ci, ch)| {
+            let sg = if ch.len() == sz {
+                fg_logic::value_edge::supergroup_hash(ch)
+            } else {
+                Key::derive(Domain::Supergroup, &[b"tail", &ch[0].0])
+            };
+            (sg, ci * sz, ch.len())
+        })
+        .collect();
+    for (col, _) in columns {
+        let Some(&eh) = graph.edge_hashes.get(&format!("{tbl}.{col}")) else { continue };
+        let req: Vec<_> = chunks.iter().map(|&(sg, _, _)| (sg, eh, mask, 0u64)).collect();
+        let bits = cat.ve().supergroup_done_batch(&req).await?;
+        let set = out.entry(col.clone()).or_default();
+        for (b, &(_, base, len)) in bits.into_iter().zip(&chunks) {
+            for off in 0..len {
+                if b.get(off) && sgs[base + off].del_seq == 0 {
+                    set.insert(FileId(sgs[base + off].seq));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn numeric_stats(rows: &arrow_array::RecordBatch) -> Vec<(String, f64, f64)> {
