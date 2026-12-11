@@ -543,3 +543,132 @@ async fn sql_tier1_edge_cases_deletes_empty_virtual_and_widening() {
     );
     assert_eq!(texts(&p, "SELECT CAST(count(*) AS VARCHAR) FROM mixed_u").await, ["6"]);
 }
+
+#[tokio::test]
+async fn inc_view_join_handles_right_side_update_and_delete() {
+    let (_s, p) = open("inc_view_join_handles_right_side_update_and_delete").await;
+    p.define("l", int_rows("k", 0..3)).await.unwrap();
+    p.define("r", int_rows("k", 0..3)).await.unwrap();
+
+    let mut g = GraphSpec::default();
+    g.view("jv", "SELECT l._id, l.x + r.x AS z FROM l JOIN r ON l._id = r._id");
+    let j1 = p.run(&g).await.unwrap();
+    assert_eq!(p.wait(&j1).await.unwrap(), JobState::Succeeded);
+    assert_eq!(
+        texts(&p, "SELECT _id || ':' || CAST(z AS VARCHAR) FROM jv ORDER BY _id").await,
+        ["k0:0", "k1:2", "k2:4"]
+    );
+
+    // Update ONLY right side (k1: 1 -> 100) while left side has zero delta!
+    let r_upd = RecordBatch::try_from_iter([
+        ("_id", Arc::new(StringArray::from(vec!["k1"])) as ArrayRef),
+        ("x", Arc::new(Int64Array::from(vec![100])) as ArrayRef),
+    ])
+    .unwrap();
+    p.rpc(fg_model::rpc::Rpc::Update { source_id: "r".into(), id: "k1".into() }, vec![r_upd]).await.unwrap();
+    let j2 = p.run(&g).await.unwrap();
+    assert_eq!(p.wait(&j2).await.unwrap(), JobState::Succeeded);
+    assert_eq!(
+        texts(&p, "SELECT _id || ':' || CAST(z AS VARCHAR) FROM jv ORDER BY _id").await,
+        ["k0:0", "k1:101", "k2:4"],
+        "IncViewDriver Mode::Join must pick up right-side updates"
+    );
+
+    // Delete ONLY right side (k0) while left side has zero delta!
+    p.rpc(fg_model::rpc::Rpc::Delete { source_id: "r".into(), ids: vec!["k0".into()] }, vec![])
+        .await
+        .unwrap();
+    let j3 = p.run(&g).await.unwrap();
+    assert_eq!(p.wait(&j3).await.unwrap(), JobState::Succeeded);
+    assert_eq!(
+        texts(&p, "SELECT _id || ':' || CAST(z AS VARCHAR) FROM jv ORDER BY _id").await,
+        ["k1:101", "k2:4"],
+        "IncViewDriver Mode::Join must propagate right-side deletes"
+    );
+}
+
+#[tokio::test]
+async fn inc_view_join_probes_unindexed_virtual_right_table() {
+    let (_s, p) = open("inc_view_join_probes_unindexed_virtual_right_table").await;
+    p.define("r_src", int_rows("k", 0..4)).await.unwrap();
+    let l_init = RecordBatch::try_from_iter([
+        ("_id", Arc::new(StringArray::from(vec!["r_src/k0", "r_src/k1"])) as ArrayRef),
+        ("x", Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef),
+    ])
+    .unwrap();
+    p.define("l", l_init).await.unwrap();
+
+    let mut g = GraphSpec::default();
+    g.write("r_virt", "r_src");
+    g.view("jv", "SELECT l._id, l.x + r_virt.x AS z FROM l JOIN r_virt ON l._id = r_virt._id");
+    let j1 = p.run(&g).await.unwrap();
+    assert_eq!(p.wait(&j1).await.unwrap(), JobState::Succeeded);
+    assert_eq!(
+        texts(&p, "SELECT _id || ':' || CAST(z AS VARCHAR) FROM jv ORDER BY _id").await,
+        ["r_src/k0:10", "r_src/k1:21"]
+    );
+
+    // Append to left side: IncViewDriver must probe unindexed virtual r_virt (tail_start == tail_end == 0).
+    let l_add = RecordBatch::try_from_iter([
+        ("_id", Arc::new(StringArray::from(vec!["r_src/k2"])) as ArrayRef),
+        ("x", Arc::new(Int64Array::from(vec![30])) as ArrayRef),
+    ])
+    .unwrap();
+    p.rpc(
+        fg_model::rpc::Rpc::Append { source_id: "l".into(), options: Default::default(), replace: false },
+        vec![l_add],
+    )
+    .await
+    .unwrap();
+    let j2 = p.run(&g).await.unwrap();
+    assert_eq!(p.wait(&j2).await.unwrap(), JobState::Succeeded);
+    assert_eq!(
+        texts(&p, "SELECT _id || ':' || CAST(z AS VARCHAR) FROM jv ORDER BY _id").await,
+        ["r_src/k0:10", "r_src/k1:21", "r_src/k2:32"],
+        "IncViewDriver probe_ids must find matches in unindexed virtual/ext_parquet tables"
+    );
+}
+
+#[tokio::test]
+async fn inc_view_select_star_and_fk_join_right_delete() {
+    let (_s, p) = open("inc_view_select_star_and_fk_join_right_delete").await;
+    p.define("t", int_rows("a", 0..3)).await.unwrap();
+    let mut g = GraphSpec::default();
+    g.view("v_star", "SELECT * FROM t WHERE x >= 1");
+    let j1 = p.run(&g).await.unwrap();
+    assert_eq!(p.wait(&j1).await.unwrap(), JobState::Succeeded);
+    assert_eq!(texts(&p, "SELECT _id FROM v_star ORDER BY _id").await, ["a1", "a2"]);
+    p.rpc(
+        fg_model::rpc::Rpc::Append { source_id: "t".into(), options: Default::default(), replace: false },
+        vec![int_rows("a", 3..4)],
+    )
+    .await
+    .unwrap();
+    let j2 = p.run(&g).await.unwrap();
+    assert_eq!(p.wait(&j2).await.unwrap(), JobState::Succeeded);
+    assert_eq!(texts(&p, "SELECT _id FROM v_star ORDER BY _id").await, ["a1", "a2", "a3"]);
+
+    // Non-_id FK join: right-side delete must void matching left row in view.
+    let l_rows = RecordBatch::try_from_iter([
+        ("_id", Arc::new(StringArray::from(vec!["l0", "l1"])) as ArrayRef),
+        ("rk", Arc::new(StringArray::from(vec!["r0", "r1"])) as ArrayRef),
+        ("v", Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef),
+    ])
+    .unwrap();
+    p.define("lj", l_rows).await.unwrap();
+    p.define("rj", int_rows("r", 0..2)).await.unwrap();
+    let mut gj = GraphSpec::default();
+    gj.view("jfk", "SELECT lj._id, lj.v + rj.x AS s FROM lj JOIN rj ON lj.rk = rj._id");
+    let j3 = p.run(&gj).await.unwrap();
+    assert_eq!(p.wait(&j3).await.unwrap(), JobState::Succeeded);
+    assert_eq!(
+        texts(&p, "SELECT _id || ':' || CAST(s AS VARCHAR) FROM jfk ORDER BY _id").await,
+        ["l0:10", "l1:21"]
+    );
+    p.rpc(fg_model::rpc::Rpc::Delete { source_id: "rj".into(), ids: vec!["r0".into()] }, vec![])
+        .await
+        .unwrap();
+    let j4 = p.run(&gj).await.unwrap();
+    assert_eq!(p.wait(&j4).await.unwrap(), JobState::Succeeded);
+    assert_eq!(texts(&p, "SELECT _id || ':' || CAST(s AS VARCHAR) FROM jfk ORDER BY _id").await, ["l1:21"]);
+}

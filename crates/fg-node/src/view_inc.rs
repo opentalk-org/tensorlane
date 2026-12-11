@@ -65,7 +65,11 @@ pub(crate) fn try_build(
         return None;
     }
     let SetExpr::Select(sel) = q.body.as_ref() else { return None };
-    if sel.distinct.is_some() || sel.having.is_some() || sel.qualify.is_some() || !selects_id(sel) {
+    if sel.distinct.is_some()
+        || sel.having.is_some()
+        || sel.qualify.is_some()
+        || !selects_id(sel, refs.len() == 1)
+    {
         return None;
     }
     if !matches!(&sel.group_by, GroupByExpr::Expressions(v, _) if v.is_empty()) {
@@ -166,27 +170,68 @@ impl IncViewDriver {
         Ok(bs)
     }
 
-    async fn probe_ids(&self, files: &[File], ids: &BTreeSet<String>) -> Result<BTreeMap<FileId, Vec<u32>>> {
-        let paths: Vec<_> = files
+    async fn probe_ids(
+        &self,
+        tid: TableId,
+        lance: u64,
+        files: &[File],
+        ids: &BTreeSet<String>,
+    ) -> Result<BTreeMap<FileId, Vec<u32>>> {
+        let mut by_file: BTreeMap<FileId, Vec<u32>> = BTreeMap::new();
+        let active: Vec<&File> = files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()).collect();
+        let indexed: Vec<_> = active
             .iter()
-            .filter(|f| f.id == f.fragment && f.retired.is_none())
+            .filter(|f| f.tail_end > f.tail_start)
             .map(|f| {
                 (f.id, ObjPath::from(group_path(crate::storage::file_group_key(f))), f.tail_start..f.tail_end)
             })
             .collect();
-        let slices: Vec<_> = paths.iter().map(|(_, p, r)| (p, r.clone())).collect();
-        let keys: Vec<Key> = ids.iter().map(|id| fg_store::index::id_key(id)).collect();
-        let mut by_file: BTreeMap<FileId, Vec<u32>> = BTreeMap::new();
-        let raw = fg_store::lancefile::probe_lsm_slices_indexed(&self.store, &slices, &keys).await?;
-        for (ri, v) in raw.into_iter().flatten() {
-            if let IndexValue::Inline(b) = v
-                && b.len() == Row::WIDTH
-            {
-                let r = Row::get(&b);
-                by_file
-                    .entry(if r.file == FileId(0) { paths[ri].0 } else { r.file })
-                    .or_default()
-                    .push(r.row);
+        if !indexed.is_empty() {
+            let slices: Vec<_> = indexed.iter().map(|(_, p, r)| (p, r.clone())).collect();
+            let keys: Vec<Key> = ids.iter().map(|id| fg_store::index::id_key(id)).collect();
+            let raw = fg_store::lancefile::probe_lsm_slices_indexed(&self.store, &slices, &keys).await?;
+            for (ri, v) in raw.into_iter().flatten() {
+                if let IndexValue::Inline(b) = v
+                    && b.len() == Row::WIDTH
+                {
+                    let r = Row::get(&b);
+                    by_file
+                        .entry(if r.file == FileId(0) { indexed[ri].0 } else { r.file })
+                        .or_default()
+                        .push(r.row);
+                }
+            }
+            for (&fid, offs) in &mut by_file {
+                let dels = crate::scan::log::fragment_deletes(&self.store, tid, lance, fid).await?;
+                if !dels.is_empty() {
+                    offs.retain(|o| dels.binary_search(o).is_err());
+                }
+            }
+            by_file.retain(|_, v| !v.is_empty());
+        }
+        let unindexed: Vec<FileId> =
+            active.iter().filter(|f| f.tail_end <= f.tail_start).map(|f| f.id).collect();
+        if !unindexed.is_empty() {
+            let rdr =
+                FragmentReader::open(&self.store, tid, lance, files.to_vec(), (vec![], &self.keeps)).await?;
+            let id_col: BTreeSet<String> = ["_id".into()].into();
+            for fid in unindexed {
+                let mut st = rdr.read(fid, Some(&id_col)).await?;
+                let mut base = 0u32;
+                while let Some(b) = st.try_next().await? {
+                    let addrs = b
+                        .column_by_name("_rowaddr")
+                        .and_then(|c| c.as_primitive_opt::<arrow_array::types::UInt64Type>());
+                    if let Some(col) = b.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()) {
+                        for i in 0..col.len() {
+                            if !col.is_null(i) && ids.contains(col.value(i)) {
+                                let off = addrs.map_or(base + i as u32, |a| a.value(i) as u32);
+                                by_file.entry(fid).or_default().push(off);
+                            }
+                        }
+                    }
+                    base += b.num_rows() as u32;
+                }
             }
         }
         Ok(by_file)
@@ -203,7 +248,7 @@ impl IncViewDriver {
         else {
             return Ok(vec![]);
         };
-        let by_file = self.probe_ids(files, ids).await?;
+        let by_file = self.probe_ids(tid, head_lance, files, ids).await?;
         if by_file.is_empty() {
             return Ok(vec![]);
         }
@@ -219,51 +264,118 @@ impl IncViewDriver {
         Ok(out)
     }
 
-    async fn void_deleted_ids(
-        &self,
-        sink: &mut Sink,
-        inp: TableId,
-        emitted: &BTreeSet<String>,
-    ) -> Result<()> {
-        let Some(vs) = self.voids.get(&inp).filter(|v| !v.is_empty()) else { return Ok(()) };
-        let Some(&(_, _, head_lance, ref files, ref recipes)) = self.files_by.get(&inp) else {
-            return Ok(());
+    async fn collect_deleted_ids(&self, inp: TableId) -> Result<BTreeSet<String>> {
+        let Some(&(_, since_lance, head_lance, ref files, ref recipes)) = self.files_by.get(&inp) else {
+            return Ok(BTreeSet::new());
         };
-        let hits: Vec<FileId> =
-            files.iter().filter(|f| f.id == f.fragment && span_overlaps(f, vs)).map(|f| f.id).collect();
-        if hits.is_empty() {
-            return Ok(());
-        }
-        let rdr =
-            FragmentReader::open(&self.store, inp, head_lance, files.clone(), (recipes.clone(), &self.keeps))
-                .await?;
-        let cols: BTreeSet<String> = ["_id".into(), "_pos".into()].into();
         let mut gone_ids = BTreeSet::new();
-        for fid in hits {
-            let mut st = rdr.read(fid, Some(&cols)).await?;
-            while let Some(b) = st.try_next().await? {
-                let ps = crate::chain::positions(&b)?;
-                let Some(ids) = b.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()) else {
-                    continue;
-                };
-                for (i, p) in ps.iter().enumerate() {
-                    if vs.iter().any(|vr| vr.contains(p))
-                        && !ids.is_null(i)
-                        && !emitted.contains(ids.value(i))
-                    {
-                        gone_ids.insert(ids.value(i).to_owned());
+        if let Some(vs) = self.voids.get(&inp).filter(|v| !v.is_empty()) {
+            let hits: Vec<FileId> =
+                files.iter().filter(|f| f.id == f.fragment && span_overlaps(f, vs)).map(|f| f.id).collect();
+            if !hits.is_empty() {
+                let rdr = FragmentReader::open(
+                    &self.store,
+                    inp,
+                    head_lance,
+                    files.clone(),
+                    (recipes.clone(), &self.keeps),
+                )
+                .await?;
+                let cols: BTreeSet<String> = ["_id".into(), "_pos".into()].into();
+                for fid in hits {
+                    let mut st = rdr.read(fid, Some(&cols)).await?;
+                    while let Some(b) = st.try_next().await? {
+                        let ps = crate::chain::positions(&b)?;
+                        if let Some(ids) = b.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()) {
+                            for (i, p) in ps.iter().enumerate() {
+                                if vs.iter().any(|vr| vr.contains(p)) && !ids.is_null(i) {
+                                    gone_ids.insert(ids.value(i).to_owned());
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        if let Some((_, own_files)) =
-            (!gone_ids.is_empty()).then(|| sink.own_lance.get(&self.output.0).cloned()).flatten()
+        if head_lance > since_lance {
+            let diff = crate::scan::log::version_diff(&self.store, inp, since_lance, head_lance).await?;
+            let mut by_f: BTreeMap<FileId, Vec<u32>> = BTreeMap::new();
+            for (addr, _) in diff.deleted {
+                by_f.entry(addr.file()).or_default().push(u64::from(addr) as u32);
+            }
+            if !by_f.is_empty() {
+                let rdr = FragmentReader::open(
+                    &self.store,
+                    inp,
+                    since_lance,
+                    files.clone(),
+                    (recipes.clone(), &self.keeps),
+                )
+                .await?;
+                let cols: BTreeSet<String> = ["_id".into()].into();
+                for (fid, offs) in by_f {
+                    for b in rdr.take_fragment(fid, &offs, Some(&cols)).await? {
+                        if let Some(ids) = b.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()) {
+                            for i in 0..ids.len() {
+                                if !ids.is_null(i) {
+                                    gone_ids.insert(ids.value(i).to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(gone_ids)
+    }
+
+    async fn void_own_ids(
+        &self,
+        sink: &mut Sink,
+        gone: &BTreeSet<String>,
+        emitted: &BTreeSet<String>,
+    ) -> Result<()> {
+        let to_void: BTreeSet<String> = gone.difference(emitted).cloned().collect();
+        if let Some((hl, own_files)) =
+            (!to_void.is_empty()).then(|| sink.own_lance.get(&self.output.0).cloned()).flatten()
         {
-            for (fid, offs) in self.probe_ids(&own_files, &gone_ids).await? {
+            for (fid, offs) in self.probe_ids(self.output.0, hl, &own_files, &to_void).await? {
                 sink.void(fid, offs);
             }
         }
         Ok(())
+    }
+
+    async fn left_ids_for_fk(
+        &self,
+        left: TableId,
+        fk: &str,
+        fk_vals: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
+        let Some(&(_, _, hl, ref lf, ref lr)) =
+            (!fk_vals.is_empty()).then(|| self.files_by.get(&left)).flatten()
+        else {
+            return Ok(out);
+        };
+        let rdr = FragmentReader::open(&self.store, left, hl, lf.clone(), (lr.clone(), &self.keeps)).await?;
+        let cols: BTreeSet<String> = ["_id".into(), fk.into()].into();
+        for f in lf.iter().filter(|f| f.id == f.fragment && f.retired.is_none()) {
+            let mut st = rdr.read(f.id, Some(&cols)).await?;
+            while let Some(b) = st.try_next().await? {
+                if let (Some(id_c), Some(fk_c)) = (
+                    b.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()),
+                    b.column_by_name(fk).and_then(|c| c.as_string_opt::<i32>()),
+                ) {
+                    for i in 0..b.num_rows() {
+                        if !id_c.is_null(i) && !fk_c.is_null(i) && fk_vals.contains(fk_c.value(i)) {
+                            out.insert(id_c.value(i).to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -321,7 +433,7 @@ impl Driver for IncViewDriver {
                 }
                 Mode::Join { left, ref ltref, right, ref rtref, ref fk } => {
                     let (ltref, rtref, fk) = (ltref.clone(), rtref.clone(), fk.clone());
-                    let (l_bs, r_live) = (self.delta_for(left).await?, self.delta_for(right).await?);
+                    let (mut l_bs, r_live) = (self.delta_for(left).await?, self.delta_for(right).await?);
                     let col_strs = |bs: &[RecordBatch], name: &str| -> BTreeSet<String> {
                         bs.iter()
                             .filter_map(|b| b.column_by_name(name)?.as_string_opt::<i32>())
@@ -330,8 +442,52 @@ impl Driver for IncViewDriver {
                             })
                             .collect()
                     };
+                    // Pull left rows matching right-side deltas (when right updated/inserted without left delta).
+                    let r_delta_ids = col_strs(&r_live, "_id");
+                    if !r_delta_ids.is_empty() {
+                        let have_l = col_strs(&l_bs, "_id");
+                        if fk == "_id" {
+                            let need_l: BTreeSet<String> = r_delta_ids.difference(&have_l).cloned().collect();
+                            l_bs.extend(self.fetch_by_ids(left, &need_l, None).await?);
+                        } else if let Some(&(_, _, hl, ref lf, ref lr)) = self.files_by.get(&left) {
+                            let rdr = FragmentReader::open(
+                                &self.store,
+                                left,
+                                hl,
+                                lf.clone(),
+                                (lr.clone(), &self.keeps),
+                            )
+                            .await?;
+                            for f in lf.iter().filter(|f| f.id == f.fragment && f.retired.is_none()) {
+                                let mut st = rdr.read(f.id, None).await?;
+                                while let Some(b) = st.try_next().await? {
+                                    if let Some(c) =
+                                        b.column_by_name(&fk).and_then(|c| c.as_string_opt::<i32>())
+                                    {
+                                        let id_c =
+                                            b.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>());
+                                        let mask: Vec<bool> = (0..c.len())
+                                            .map(|i| {
+                                                !c.is_null(i)
+                                                    && r_delta_ids.contains(c.value(i))
+                                                    && id_c.is_none_or(|ic| {
+                                                        ic.is_null(i) || !have_l.contains(ic.value(i))
+                                                    })
+                                            })
+                                            .collect();
+                                        if mask.iter().any(|&m| m) {
+                                            l_bs.push(df::arrow::compute::filter_record_batch(
+                                                &b,
+                                                &arrow_array::BooleanArray::from(mask),
+                                            )?);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let need_r: BTreeSet<String> =
-                        col_strs(&l_bs, &fk).difference(&col_strs(&r_live, "_id")).cloned().collect();
+                        col_strs(&l_bs, &fk).difference(&r_delta_ids).cloned().collect();
                     let rcols = (!self.sql.contains('*')).then(|| {
                         let mut cs: BTreeSet<String> = ["_id".into(), "_pos".into()].into();
                         cs.extend(
@@ -373,7 +529,7 @@ impl Driver for IncViewDriver {
                     if let Some((hl, ref own_files)) = own
                         && !ids.is_empty()
                     {
-                        let by = self.probe_ids(own_files, &ids).await?;
+                        let by = self.probe_ids(self.output.0, hl, own_files, &ids).await?;
                         if !by.is_empty() {
                             b = crate::feed::merge::replace_emitted(
                                 (&self.store, self.output.0, hl, own_files),
@@ -390,7 +546,19 @@ impl Driver for IncViewDriver {
                     sink.downstream(Msg::Rows { batch: crate::sink::addressed((file, 0), &b)?, file }).await;
                 }
             }
-            self.void_deleted_ids(sink, void_inp, &emitted_ids).await?;
+            let mut gone = self.collect_deleted_ids(void_inp).await?;
+            if let Mode::Join { left, right, ref fk, .. } = self.mode {
+                let r_gone = self.collect_deleted_ids(right).await?;
+                if !r_gone.is_empty() {
+                    if fk == "_id" {
+                        gone.extend(r_gone);
+                    } else {
+                        gone.extend(self.left_ids_for_fk(left, fk, &r_gone).await?);
+                    }
+                }
+            }
+            self.void_own_ids(sink, &gone, &emitted_ids).await?;
+            sink.emit_voids().await?;
             (sink.downstream(Msg::Mark(Mark::End)).await, Ok(())).1
         })
     }

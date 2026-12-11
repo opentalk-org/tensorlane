@@ -228,8 +228,8 @@ impl FragmentReader {
             return Ok(vec![]);
         }
         let overlays = self.load_overlays(fid, cols).await?;
-        let virt =
-            self.files.iter().find(|f| f.id == fid).and_then(File::source_ref).filter(|s| s.virtual_copy);
+        let f_meta = self.files.iter().find(|f| f.id == fid);
+        let virt = f_meta.and_then(File::source_ref).filter(|s| s.virtual_copy);
         let raw = if let Some(sr) = virt {
             let Some(b) =
                 fg_store::lancefile::read_virtual_batch(&self.store, fid, &sr, Some(offsets)).await?
@@ -237,6 +237,22 @@ impl FragmentReader {
                 return Ok(vec![]);
             };
             b
+        } else if let Some(meta) = f_meta.and_then(ext_parquet::parse_ext) {
+            let sc = ext_parquet::table_schema(&meta)?;
+            let proj: Vec<String> = sc.fields().iter().map(|f| f.name().clone()).collect();
+            let bs: Vec<RecordBatch> = ext_parquet::stream_shard(meta, fid, proj, None)
+                .await?
+                .map(|r| r.map_err(|e| Error::Failed(e.to_string())))
+                .try_collect()
+                .await?;
+            if bs.is_empty() {
+                return Ok(vec![]);
+            }
+            let b = one_batch(bs)?;
+            df::arrow::compute::take_record_batch(
+                &b,
+                &UInt32Array::from_iter_values(offsets.iter().copied()),
+            )?
         } else {
             let g = self.resolve_group(fid).await;
             let base: Vec<&str> = match cols {

@@ -103,11 +103,12 @@ pub(crate) fn has_agg_or_window(e: &Expr) -> bool {
     }
 }
 
-pub(crate) fn selects_id(sel: &Select) -> bool {
+pub(crate) fn selects_id(sel: &Select, allow_wildcard: bool) -> bool {
     sel.projection.iter().any(|p| match p {
         SelectItem::UnnamedExpr(Expr::Identifier(i)) => i.value == "_id",
         SelectItem::UnnamedExpr(Expr::CompoundIdentifier(ps)) => ps.last().is_some_and(|i| i.value == "_id"),
         SelectItem::ExprWithAlias { alias, .. } => alias.value == "_id",
+        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => allow_wildcard,
         _ => false,
     })
 }
