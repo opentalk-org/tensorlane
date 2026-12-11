@@ -208,11 +208,16 @@ window.FG_DAG = (() => {
       const a = graph.nodes.get(e.fromNode), b = graph.nodes.get(e.toNode);
       const rt = routes.get(e.id);
       if (!a || !b || !rt || !rt.path) return "";
-      const tip = `${a.title}.${e.fromPort} ${e.isStream ? "⇒ stream() ⇒" : "→"} ${b.title}.${e.toPort}${e.type ? ` · ${e.type}` : ""}`;
-      return `<g class="cg-edge-g" data-edge="${esc(e.id)}" data-from="${esc(e.fromNode)}" data-to="${esc(e.toNode)}">
+      const isTable = e.type === "rows" || e.isStream;
+      const isScalar = !isTable && String(e.fromNode || "").startsWith("val:");
+      const edgeCls = isTable ? " is-table" : (isScalar ? " is-scalar" : "");
+      const kindLbl = isTable ? (e.isStream ? "stream(table)" : "table (rows)") : (isScalar ? "scalar value" : "cell value");
+      const tip = `${a.title}.${e.fromPort} → ${b.title}.${e.toPort} · ${kindLbl}${e.type && e.type !== "rows" ? ` (${e.type})` : ""}`;
+      return `<g class="cg-edge-g${edgeCls}" data-edge="${esc(e.id)}" data-from="${esc(e.fromNode)}" data-to="${esc(e.toNode)}">
         <title>${esc(tip)}</title>
         <path class="cg-wire-hit" d="${rt.path}" />
         <path class="cg-wire" d="${rt.path}" style="--wire-color:${esc(e.color)}" />
+        ${isTable ? `<path class="cg-wire-cut" d="${rt.path}" />` : ""}
       </g>`;
     }).join("");
 
@@ -229,16 +234,19 @@ window.FG_DAG = (() => {
       const stack = n.kind === "table"
         ? `<rect class="cg-stack" x="4" y="4" width="${p.w}" height="${p.h}" rx="${rx}" />` : "";
 
+      const sock = (cx, cy, pt) => pt.type === "rows"
+        ? `<rect class="cg-sock" x="${cx - 4}" y="${cy - 4}" width="8" height="8" rx="1.5" fill="${pt.color}" />`
+        : `<circle class="cg-sock" cx="${cx}" cy="${cy}" r="3.6" fill="${pt.color}" />`;
       const inSvg = n.inPorts.map((pt, i) => {
         const cy = GB.SOCKET_TOP + (i + 0.5) * GB.SOCKET_ROW;
-        return `<circle class="cg-sock" cx="0" cy="${cy}" r="4" fill="${pt.color}" />
+        return `${sock(0, cy, pt)}
           <text class="cg-port-lbl" x="10" y="${cy + 3.5}">${esc(trunc(pt.name, 16))}</text>`;
       }).join("");
 
       const outSvg = n.outPorts.map((pt, i) => {
         const cy = GB.SOCKET_TOP + (i + 0.5) * GB.SOCKET_ROW;
         const showTy = pt.type && pt.type !== pt.name;
-        return `<circle class="cg-sock" cx="${p.w}" cy="${cy}" r="4" fill="${pt.color}" />
+        return `${sock(p.w, cy, pt)}
           <text class="cg-port-lbl cg-port-r" x="${p.w - 10}" y="${cy + 3.5}">${esc(trunc(pt.name, 15))}${showTy ? `<tspan class="cg-port-ty"> ${esc(trunc(pt.type, 8))}</tspan>` : ""}</text>`;
       }).join("");
 
@@ -267,6 +275,10 @@ window.FG_DAG = (() => {
           <span><i style="background:#39c5cf"></i>Table</span>
           <span><i style="background:var(--purple)"></i>View</span>
           <span><i style="background:var(--warn)"></i>Value</span>
+          <span class="cg-leg-sep"></span>
+          <span title="Full table / row stream edge"><svg width="18" height="8" viewBox="0 0 18 8"><line x1="0" y1="2.2" x2="18" y2="2.2" stroke="#39c5cf" stroke-width="1.4"/><line x1="0" y1="5.8" x2="18" y2="5.8" stroke="#39c5cf" stroke-width="1.4"/></svg>Table</span>
+          <span title="Per-row column / cell value edge"><svg width="18" height="8" viewBox="0 0 18 8"><line x1="0" y1="4" x2="18" y2="4" stroke="var(--fg-muted)" stroke-width="1.5"/></svg>Cell</span>
+          <span title="Scalar / reduced value edge"><svg width="18" height="8" viewBox="0 0 18 8"><line x1="0" y1="4" x2="18" y2="4" stroke="var(--warn)" stroke-width="1.5" stroke-dasharray="3.5 2.5"/></svg>Scalar</span>
         </div>
         <div style="display:flex;gap:4px">
           <button class="ghost" id="dagFit" title="Fit graph (f)">Fit</button>

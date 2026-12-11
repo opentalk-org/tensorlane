@@ -6,12 +6,17 @@
 .cg-legend { display: flex; align-items: center; gap: 12px; font-size: 11.5px; color: var(--fg-muted); }
 .cg-legend span { display: inline-flex; align-items: center; gap: 5px; }
 .cg-legend i { display: inline-block; width: 7px; height: 7px; border-radius: 2px; }
+.cg-leg-sep { width: 1px; height: 11px; background: var(--line); }
 
 .cg-edge-g { transition: opacity 0.14s ease; }
 .cg-edge-g.is-dim { opacity: 0.12; }
 .cg-wire-hit { fill: none; stroke: transparent; stroke-width: 12; cursor: pointer; }
 .cg-wire { fill: none; stroke: var(--fg-muted); stroke-width: 1.5; stroke-opacity: 0.72; transition: stroke 0.12s, stroke-width 0.12s; pointer-events: none; }
+.cg-edge-g.is-table .cg-wire { stroke: #39c5cf; stroke-width: 4.6; stroke-opacity: 0.78; }
+.cg-wire-cut { fill: none; stroke: var(--canvas); stroke-width: 1.8; pointer-events: none; }
+.cg-edge-g.is-scalar .cg-wire { stroke: var(--warn); stroke-width: 1.6; stroke-dasharray: 5 3.5; stroke-opacity: 0.85; }
 .cg-edge-g:hover .cg-wire, .cg-edge-g.is-hi .cg-wire { stroke: var(--wire-color, var(--accent)); stroke-width: 2.3; stroke-opacity: 1; }
+.cg-edge-g.is-table:hover .cg-wire, .cg-edge-g.is-table.is-hi .cg-wire { stroke: #39c5cf; stroke-width: 5.4; stroke-opacity: 1; }
 .cg-dot { pointer-events: none; }
 
 .cg-node { cursor: pointer; transition: opacity 0.14s ease; }
