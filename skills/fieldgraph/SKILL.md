@@ -235,11 +235,14 @@ run voice_eval_all(
 fg check pipeline.trun                      # strict-by-default type, SQL hygiene, and op checks
 fg check --no-invalidate pipeline.trun      # CI guard: fail if any existing op_key changed
 fg fmt lane/                                # canonical formatter (.tlane/.trun + SQL + long lists)
-fg run pipeline.trun::all --description "Full daily refresh of voice evaluation metrics"  # run named target (--var-file prod.tvar to override)
-fg run --keep my_op pipeline.trun::all      # preserve cached cells after a semantics-preserving refactor
+fg run pipeline.trun::all -m "Full daily refresh of voice evaluation metrics"  # run named target (--branch exp/v2 for experiment branch, --var-file prod.tvar to override)
+fg run --keep my_op pipeline.trun::all      # preserve cached cells after a semantics-preserving refactor (use SQL-predicated refresh slice to recompute a subset cleanly without poisoning v1)
+fg branch                                   # list named branches (fg branch -d exp/v2 to delete)
+fg log --branch main -n 20                  # inspect commit/run history
 fg status pipeline.trun                     # in-sync / stale / not-run status
 fg explain pipeline.trun::clips             # why a target will recompute
-fg sql pipeline.trun "SELECT text, mos FROM clips FOR VERSION AS OF 'run-1' WHERE mos > 4"
+fg sql pipeline.trun "SELECT m._id, m.clean, e.clean FROM \"main\".clips m JOIN \"exp/v2\".clips e ON m._id = e._id"
+fg sql "SELECT name, run_id, kind FROM fg.refs ORDER BY name"
 fg sql "SELECT name, kind, rows FROM fg.tables ORDER BY name LIMIT 50"
 fg sql "SELECT op, avg(worker_s) AS s, max(peak_ram_bytes)/1e6 AS ram_mb, max(peak_vram_bytes)/1e6 AS vram_mb FROM fg.calls GROUP BY op"
 fg table append|upsert|delete pipeline.trun::cases ...   # mutate from_store(...) root tables

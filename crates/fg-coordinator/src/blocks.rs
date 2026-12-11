@@ -356,6 +356,45 @@ pub(crate) async fn flush_old(s: &crate::Shared) -> Result<()> {
     }
 }
 
+pub(crate) async fn register_ref_schemas(
+    ctx: &lance::deps::datafusion::prelude::SessionContext,
+    store: &fg_store::objstore::Store,
+    catalog: &Catalog,
+    want: Option<&std::collections::BTreeSet<String>>,
+) -> Result<()> {
+    use fg_model::ids::JobId;
+    use lance::deps::datafusion as df;
+    let refs = catalog.ve().list_refs(None).await?;
+    let Some(cat_p) = (!refs.is_empty()).then(|| ctx.catalog("datafusion")).flatten() else { return Ok(()) };
+    let tables = catalog.tables().await?;
+    for r in refs {
+        let short = r
+            .name
+            .strip_prefix("refs/heads/")
+            .or_else(|| r.name.strip_prefix("refs/tags/"))
+            .unwrap_or(&r.name);
+        let (pfx, low) = (format!("{short}."), format!("{}.", short.to_ascii_lowercase()));
+        if want.is_some_and(|w| {
+            !w.iter().any(|n| n.starts_with(&pfx) || n.to_ascii_lowercase().starts_with(&low))
+        }) {
+            continue;
+        }
+        if cat_p.schema(short).is_none() {
+            let _ =
+                cat_p.register_schema(short, std::sync::Arc::new(df::catalog::MemorySchemaProvider::new()));
+        }
+        let job_id = r.run_id.parse::<JobId>().ok();
+        for t in tables.iter().filter(|t| t.kind != TableKind::System) {
+            if let Some((v, pin)) = crate::sys_tbl::ref_table_pins(catalog, t.id, job_id).await?
+                && let Ok(p) = crate::sql_tbl::table_provider(store, catalog, t.id, v, &pin).await
+            {
+                let _ = ctx.register_table(df::common::TableReference::partial(short, t.name.as_str()), p);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "tests/blocks.rs"]
 mod tests;

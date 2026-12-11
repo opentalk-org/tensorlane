@@ -190,3 +190,82 @@ fn render_pruned_manifest(manifest: &FgManifest, sources: &BTreeMap<String, Stri
     }
     Ok(out)
 }
+
+pub(crate) fn cmd_codegen(m: &clap::ArgMatches) -> fg_model::Result<i32> {
+    let run_one = |f: &std::path::Path, o: &std::path::Path, s: &str| -> fg_model::Result<()> {
+        let style = fg_lane::CodegenStyle::parse(s).map_err(fg_model::Error::Invalid)?;
+        let rep = fg_lane::generate_python_file(f, o, style).map_err(crate::lane::fail)?;
+        println!("generated {} types -> {}", rep.type_count, rep.out_file.display());
+        Ok(())
+    };
+    if !m.get_flag("all") {
+        run_one(
+            std::path::Path::new(crate::lane::req_str(m, "file")),
+            std::path::Path::new(crate::lane::req_str(m, "out")),
+            crate::lane::req_str(m, "style"),
+        )?;
+        return Ok(0);
+    }
+    let cwd = std::env::current_dir().map_err(|e| crate::lane::fail(format!("cwd: {e}")))?;
+    let man = fg_lane::FgManifest::load(&cwd);
+    let base = man
+        .root
+        .as_deref()
+        .ok_or_else(|| crate::lane::inv("fg.toml not found in current or parent directories"))?;
+    if man.codegen.is_empty() {
+        return Err(crate::lane::inv(format!("no [[codegen]] entries found in {}/fg.toml", base.display())));
+    }
+    for e in &man.codegen {
+        if e.file.is_empty() || e.out.is_empty() {
+            return Err(crate::lane::inv("[[codegen]] entry in fg.toml missing 'file' or 'out'"));
+        }
+        run_one(&base.join(&e.file), &base.join(&e.out), &e.style)?;
+    }
+    Ok(0)
+}
+
+pub(crate) fn collect_lane_files(
+    path: &std::path::Path,
+    out: &mut Vec<std::path::PathBuf>,
+) -> fg_model::Result<()> {
+    if path.is_file() {
+        out.push(path.to_path_buf());
+        return Ok(());
+    }
+    if !path.is_dir() {
+        return Err(crate::lane::inv(format!("path not found: {}", path.display())));
+    }
+    let rd = std::fs::read_dir(path)
+        .map_err(|e| crate::lane::fail(format!("read_dir {}: {e}", path.display())))?;
+    let mut ps: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    ps.sort();
+    let skip = |n: &str| n.starts_with('.') || matches!(n, "target" | "node_modules" | "__pycache__");
+    for p in ps {
+        let ns = p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        if p.is_dir() && !skip(&ns) {
+            collect_lane_files(&p, out)?;
+        } else if !p.is_dir() && matches!(p.extension().and_then(|e| e.to_str()), Some("tlane" | "trun")) {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn format_paths(files: &[std::path::PathBuf], check_only: bool) -> fg_model::Result<usize> {
+    let mut changed = 0usize;
+    for p in files {
+        let src = std::fs::read_to_string(p)
+            .map_err(|e| crate::lane::fail(format!("read {}: {e}", p.display())))?;
+        let fmt = fg_lane::fmt::format_source(&src);
+        if fmt != src {
+            changed += 1;
+            if check_only {
+                println!("{}", p.display());
+            } else {
+                std::fs::write(p, &fmt)
+                    .map_err(|e| crate::lane::fail(format!("write {}: {e}", p.display())))?;
+            }
+        }
+    }
+    Ok(changed)
+}

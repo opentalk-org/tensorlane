@@ -31,6 +31,7 @@ pub struct LaneRunOpts {
     pub refresh: Vec<String>,
     pub tag: Option<String>,
     pub description: Option<String>,
+    pub branch: Option<String>,
     pub scratch: bool,
     pub replace: Vec<String>,
     pub var_files: Vec<PathBuf>,
@@ -116,6 +117,16 @@ pub async fn plan_lowered(
     base: Option<&Path>,
     tgt: Option<&str>,
 ) -> Result<PlanReport> {
+    plan_lowered_on_branch(c, low, base, tgt, None).await
+}
+
+pub async fn plan_lowered_on_branch(
+    c: &Client,
+    low: &Lowered,
+    base: Option<&Path>,
+    tgt: Option<&str>,
+    branch: Option<&str>,
+) -> Result<PlanReport> {
     let ops_b = c.sql("SELECT name, op_key FROM fg.ops WHERE current = true").await?;
     let mut stored_ops = Vec::new();
     let call_sql =
@@ -135,7 +146,7 @@ pub async fn plan_lowered(
             }
         }
     }
-    crate::lane_status::load_prev_job_recipes(c, low, base, &mut stored_recipes).await;
+    crate::lane_status::load_prev_job_recipes(c, low, base, branch, &mut stored_recipes).await;
     if let Some(uri) = low.default_store.as_deref() {
         let res = if !uri.contains("://") && Path::new(uri).is_relative() {
             base.map_or_else(|| uri.to_owned(), |p| p.join(uri).display().to_string())
@@ -241,6 +252,7 @@ async fn run_lowered_in(
     ropts.follow |= opts.follow;
     ropts.tag = opts.tag.clone().or(ropts.tag);
     ropts.description = opts.description.clone().or(ropts.description);
+    ropts.branch = opts.branch.clone().or(ropts.branch);
     let map_n = |k: &String| lowered.table_names.get(k).cloned().unwrap_or_else(|| k.clone());
     ropts.keep.extend(opts.keep.iter().map(map_n));
     ropts.refresh.extend(opts.refresh.iter().map(map_n));

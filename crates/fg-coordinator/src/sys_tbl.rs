@@ -4,7 +4,7 @@
 
 use crate::catalog::Catalog;
 use crate::sql_srv::NodeLease;
-use crate::sql_tbl::{BatchStream, parse_schema as sc, register_system_datasets};
+use crate::sql_tbl::{parse_schema as sc, register_system_datasets};
 use arrow_array::{
     ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
     UInt64Array,
@@ -84,7 +84,58 @@ pub(crate) async fn register_system_tables(
     if any(&["calls", "errors", "logs"]) {
         register_system_datasets(ctx, store, catalog).await?;
     }
+    if need("refs") {
+        reg_refs(ctx, catalog).await?;
+    }
     Ok(())
+}
+
+pub(crate) use crate::sql_srv::BatchStream;
+
+pub(crate) async fn ref_table_pins(
+    catalog: &Catalog,
+    t: TableId,
+    job_id: Option<fg_model::ids::JobId>,
+) -> Result<Option<(u64, Vec<(String, Key)>)>> {
+    let vers = catalog.versions_after(t, 0).await?;
+    let ver = job_id
+        .and_then(|j| {
+            vers.iter()
+                .rev()
+                .find(|v| v.job == Some(j))
+                .or_else(|| vers.iter().rev().find(|v| v.job.is_none_or(|vj| vj <= j)))
+                .map(|v| v.version)
+        })
+        .or(catalog.head(t).await?);
+    let Some(v) = ver else { return Ok(None) };
+    let mut pins: std::collections::BTreeMap<String, (fg_model::ids::FileId, Key)> = Default::default();
+    for f in catalog.files(t, v).await?.iter().filter(|f| f.id != f.fragment) {
+        if let (Some(col), Some(k)) = (f.column_name.as_deref(), f.op_key) {
+            pins.entry(col.to_owned())
+                .and_modify(|e| {
+                    if f.id > e.0 {
+                        *e = (f.id, k);
+                    }
+                })
+                .or_insert((f.id, k));
+        }
+    }
+    Ok(Some((v, pins.into_iter().map(|(c, (_, k))| (c, k)).collect())))
+}
+
+async fn reg_refs(ctx: &SessionContext, catalog: &Catalog) -> Result<()> {
+    let refs = catalog.ve().list_refs(None).await?;
+    reg(
+        ctx,
+        "refs",
+        "name utf8, run_id utf8, kind utf8, updated_ms i64",
+        vec![
+            str_col(refs.iter().map(|r| &r.name)),
+            str_col(refs.iter().map(|r| &r.run_id)),
+            str_col(refs.iter().map(|r| &r.kind)),
+            arr::<Int64Array, _>(refs.iter().map(|r| r.updated_ms)),
+        ],
+    )
 }
 
 fn reg_tables(

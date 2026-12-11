@@ -221,17 +221,7 @@ impl Shared {
         let mut record = self.terminal(&run, &run.counts, &event);
         let (state, reason) = (record.status, record.error.clone());
         let tagged = if state == JobState::Succeeded { self.auto_tag(&mut record).await } else { Ok(()) };
-        let now_ms = crate::jobs::now().0 / 1000;
-        let (ref_name, ref_kind) = match state {
-            JobState::Succeeded => ("refs/heads/main".to_owned(), "branch"),
-            _ => (format!("refs/failed/{job}"), "failed"),
-        };
-        let reffed = self
-            .catalog
-            .ve()
-            .set_ref(&self.store, &ref_name, &job.to_string(), ref_kind, now_ms)
-            .await
-            .map(|_| ());
+        let reffed = self.set_job_ref(job, state, &record.options).await;
         if let (Some(why), Event::Fail(_, op)) = (&reason, &event) {
             let _ = self.record_failure(job, why, op.as_deref()).await;
         }
@@ -265,6 +255,31 @@ impl Shared {
                 .await?;
         }
         crate::blocks::edit(self, vec![(PROJECT, CatalogEdit::Job(record))]).await
+    }
+
+    pub(crate) async fn set_job_ref(&self, job: JobId, state: JobState, options: &str) -> Result<()> {
+        let now_ms = crate::jobs::now().0 / 1000;
+        let (ref_name, ref_kind) = match state {
+            JobState::Succeeded => {
+                let raw = serde_json::from_str::<fg_model::rpc::RunOptions>(options)
+                    .ok()
+                    .and_then(|o| o.branch)
+                    .unwrap_or_else(|| "main".into());
+                let branch = raw.trim().trim_start_matches("refs/heads/");
+                if branch.is_empty()
+                    || branch.contains("..")
+                    || branch.starts_with('/')
+                    || branch.ends_with('/')
+                    || branch.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err(fg_model::Error::Invalid(format!("invalid branch name `{raw}`")));
+                }
+                (format!("refs/heads/{branch}"), "branch")
+            }
+            _ => (format!("refs/failed/{job}"), "failed"),
+        };
+        self.catalog.ve().set_ref(&self.store, &ref_name, &job.to_string(), ref_kind, now_ms).await?;
+        Ok(())
     }
 
     pub(crate) async fn auto_tag(&self, record: &mut Job) -> Result<()> {

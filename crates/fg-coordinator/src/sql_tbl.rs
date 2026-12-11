@@ -42,11 +42,14 @@ pub(crate) async fn table_schema_with(
         }
     }
     let recipes = catalog.recipes(t).await?;
-    if !recipes.is_empty() {
+    if !recipes.is_empty() || !pending_cols.is_empty() {
         for (col, opk, vt) in catalog.cell_value_types(t, v).await? {
-            let stale =
-                recipes.iter().rev().find(|r| r.column_name == col).is_some_and(|r| Some(r.op_key) != opk);
-            if !stale
+            let want = pending_cols
+                .iter()
+                .find(|(c, _)| *c == col)
+                .map(|(_, k)| *k)
+                .or_else(|| recipes.iter().rev().find(|r| r.column_name == col).map(|r| r.op_key));
+            if !want.is_some_and(|k| Some(k) != opk)
                 && !fields.iter().any(|f| *f.name() == col)
                 && let Some(Ok(f)) = vt.as_deref().map(|vt| fg_store::schema::field_of(&col, Some(vt)))
             {
@@ -72,18 +75,7 @@ pub(crate) async fn table_schema_with(
     Ok(Arc::new(Schema::new(fields)))
 }
 
-#[derive(Debug)]
-pub(crate) struct BatchStream(pub(crate) SchemaRef, pub(crate) Vec<RecordBatch>);
-
-impl PartitionStream for BatchStream {
-    fn schema(&self) -> &SchemaRef {
-        &self.0
-    }
-    fn execute(&self, _: Arc<df::execution::TaskContext>) -> df::execution::SendableRecordBatchStream {
-        let it = self.1.clone().into_iter().map(Ok);
-        Box::pin(RecordBatchStreamAdapter::new(self.0.clone(), futures::stream::iter(it)))
-    }
-}
+pub(crate) use crate::sys_tbl::BatchStream;
 
 pub(crate) struct LazyVeStream {
     pub(crate) store: Store,

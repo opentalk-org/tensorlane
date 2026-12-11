@@ -2,18 +2,17 @@
 
 use crate::Client;
 use crate::lane_seed::load_tvar_files;
-use arrow_array::Array;
-use arrow_array::cast::AsArray;
-use arrow_array::types::{Int64Type, UInt64Type};
+use arrow_array::{
+    Array,
+    cast::AsArray,
+    types::{Int64Type, UInt64Type},
+};
 use arrow_schema::DataType;
-use fg_lane::status::sql_view_key;
 use fg_lane::{
     ExplainReport, Lowered, PlanReport, Resolved, StatusReport, StoreTableInfo, TableStatusEntry,
-    build_explain_report, build_status_report, plan_diff,
+    build_explain_report, build_status_report, plan_diff, status::sql_view_key,
 };
-use fg_model::ids::Key;
-use fg_model::record::TableKind;
-use fg_model::{Error, Result};
+use fg_model::{Error, Result, ids::Key, record::TableKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -327,10 +326,19 @@ pub(crate) async fn load_prev_job_recipes(
     c: &Client,
     low: &fg_lane::Lowered,
     base: Option<&Path>,
+    branch: Option<&str>,
     out: &mut Vec<(String, String, Key)>,
 ) {
     let q = "SELECT tlane FROM fg.jobs WHERE status IN ('succeeded', 'partial') AND tlane IS NOT NULL AND tlane != '' ORDER BY started DESC LIMIT 8";
-    let Ok(jbs) = c.sql(q).await else { return };
+    let bq = branch.map(|b| {
+        let eb = b.replace('\'', "''");
+        format!("SELECT j.tlane FROM fg.refs r JOIN fg.jobs j ON j.id = r.run_id WHERE r.name IN ('refs/heads/{eb}', 'refs/tags/{eb}', '{eb}') AND j.tlane IS NOT NULL AND j.tlane != '' LIMIT 1")
+    });
+    let mut jbs = if let Some(s) = bq { c.sql(&s).await.unwrap_or_default() } else { vec![] };
+    if !jbs.iter().any(|b| b.num_rows() > 0) {
+        let Ok(bs) = c.sql(q).await else { return };
+        jbs = bs;
+    }
     let mut snaps: Vec<String> = Vec::new();
     for b in &jbs {
         let col = b.column(0).as_string::<i32>();

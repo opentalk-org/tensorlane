@@ -19,6 +19,8 @@ Commands:
   plan     Show cache-hit, stale, and new steps for a .tlane/.trun target
   explain  Explain why a .tlane/.trun target is stale or will recompute
   run      Execute a .tlane/.trun file or target
+  branch   List or delete named branches
+  log      Show commit/run history
   pin      Pin a run snapshot so garbage collection retains it
   unpin    Unpin a previously pinned run snapshot
   codegen  Generate a Python types file from .tlane type declarations
@@ -68,6 +70,7 @@ Arguments:
   <file.trun[::target]>  
 
 Options:
+      --branch <branch>      Diff plan against this branch's HEAD
       --all                  Include internal plumbing nodes
       --var-file <var_file>  Override variables/seeds from a .tvar file
       --project <project>    Project name [env: FG_PROJECT=]
@@ -101,20 +104,22 @@ Arguments:
   <file.trun[::target]>  
 
 Options:
-      --limit <limit>        
-      --follow               Keep running in streaming follow mode
-      --keep <keep>          Keep existing cached values for listed tables/columns
-      --refresh <refresh>    Force recompute for listed tables/columns
-      --tag <tag>            Tag the resulting job version
-      --scratch              Run in an isolated temporary store
-      --replace <replace>    Replace target table rows
-      --var-file <var_file>  Override variables/seeds from a .tvar file
-      --project <project>    Project name [env: FG_PROJECT=]
-      --store <store>        Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
-      --cluster <cluster>    Cluster coordinator URL [env: FG_CLUSTER=]
-      --profile <profile>    Profile name from fg.toml [env: FG_PROFILE=]
-      --json                 Output machine-readable JSON
-  -h, --help                 Print help
+      --limit <limit>              
+      --follow                     Keep running in streaming follow mode
+      --keep <keep>                Keep existing cached values for listed tables/columns
+      --refresh <refresh>          Force recompute for listed tables/columns
+      --tag <tag>                  Tag the resulting job version
+  -m, --description <description>  Self-contained message/description of this run
+      --branch <branch>            Target branch name (default: main)
+      --scratch                    Run in an isolated temporary store
+      --replace <replace>          Replace target table rows
+      --var-file <var_file>        Override variables/seeds from a .tvar file
+      --project <project>          Project name [env: FG_PROJECT=]
+      --store <store>              Local or S3 store URI (conflicts with --cluster) [env: FG_STORE=]
+      --cluster <cluster>          Cluster coordinator URL [env: FG_CLUSTER=]
+      --profile <profile>          Profile name from fg.toml [env: FG_PROFILE=]
+      --json                       Output machine-readable JSON
+  -h, --help                       Print help
 == fg status
 Show a .tlane/.trun project's sync status or a job's state
 

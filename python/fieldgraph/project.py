@@ -13,6 +13,7 @@ from typing import Any
 import pyarrow as pa
 
 from fieldgraph import blob, codec
+from fieldgraph import cache as _cache
 from fieldgraph.actors import Actor
 from fieldgraph.codec_decode import sql_params as _sql_params
 
@@ -329,13 +330,11 @@ class Project:
             path_or_src = resolve_lane_arg(self, path_or_src, remap_project=True)
         return self._conn._rt.check_lane(path_or_src, strict)
 
-    def plan_lane(self, path_or_src: str, *, target: str | None = None) -> dict:
-        _typed(path_or_src=(path_or_src, str), target=(target, str | None))
+    def plan_lane(self, path_or_src: str, *, target: str | None = None, branch: str | None = None) -> dict:
+        _typed(path_or_src=(path_or_src, str), target=(target, str | None), branch=(branch, str | None))
         if path_or_src.startswith("job:"):
-            from fieldgraph.cache import resolve_lane_arg
-
-            path_or_src = resolve_lane_arg(self, path_or_src, remap_project=True)
-        return self._conn._rt.plan_lane(path_or_src, target)
+            path_or_src = _cache.resolve_lane_arg(self, path_or_src, remap_project=True)
+        return self._conn._rt.plan_lane(path_or_src, target, branch)
 
     def run_lane(
         self,
@@ -348,14 +347,19 @@ class Project:
         refresh: Sequence[str] = (),
         tag: str | None = None,
         description: str | None = None,
+        branch: str | None = None,
         scratch: bool = False,
         replace: Sequence[str] = (),
         var_files: Sequence[str] | None = None,
     ) -> Job:
-        _typed(path_or_src=(path_or_src, str), target=(target, str | None), follow=(follow, bool))
-        _typed(tag=(tag, str | None), description=(description, str | None), scratch=(scratch, bool))
-        vfs = list(var_files) if var_files else []
-        jid = self._conn._rt.run_lane(
+        _typed(
+            path_or_src=(path_or_src, str),
+            target=(target, str | None),
+            follow=(follow, bool),
+            scratch=(scratch, bool),
+        )
+        _typed(tag=(tag, str | None), description=(description, str | None), branch=(branch, str | None))
+        args = (
             path_or_src,
             target,
             limit,
@@ -365,10 +369,11 @@ class Project:
             tag,
             scratch,
             list(replace),
-            vfs,
+            list(var_files or ()),
             description,
+            branch,
         )
-        return Job(self._conn, jid)
+        return Job(self._conn, self._conn._rt.run_lane(*args))
 
     def preview(
         self,
@@ -379,22 +384,16 @@ class Project:
         ids: Sequence[str] | None = None,
         var_file: str | None = None,
     ) -> list[dict]:
-        from fieldgraph.cache import preview_rows
-
         _typed(target=(target, str), limit=(limit, int))
-        return preview_rows(self, lane, target, limit=limit, ids=ids, var_file=var_file)
+        return _cache.preview_rows(self, lane, target, limit=limit, ids=ids, var_file=var_file)
 
     def inputs(self, lane: str, target: str, *, id: str, var_file: str | None = None) -> dict:
-        from fieldgraph.cache import input_row
-
         _typed(target=(target, str), id=(id, str))
-        return input_row(self, lane, target, id=id, var_file=var_file)
+        return _cache.input_row(self, lane, target, id=id, var_file=var_file)
 
     def trace(self, lane: str, target: str, *, id: str, var_file: str | None = None) -> dict:
-        from fieldgraph.cache import trace_row
-
         _typed(target=(target, str), id=(id, str))
-        return trace_row(self, lane, target, id, var_file=var_file)
+        return _cache.trace_row(self, lane, target, id, var_file=var_file)
 
     def gc(self, target: str | None = None) -> dict:
         return self._conn._rt.gc(target)

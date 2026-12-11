@@ -4,7 +4,7 @@ use crate::block;
 use crate::errors::{PlanningError, Raise};
 use crate::runtime::Runtime;
 use fg_embed::lane::{
-    LaneRunOpts, TableSeed, load_tvar_files, plan_lowered, run_lowered, run_lowered_scratch,
+    LaneRunOpts, TableSeed, load_tvar_files, plan_lowered_on_branch, run_lowered, run_lowered_scratch,
 };
 use fg_lane::{CheckReport, Lowered, Resolved};
 use pyo3::prelude::*;
@@ -20,6 +20,7 @@ pub(crate) struct RunLaneArgs {
     pub(crate) refresh: Vec<String>,
     pub(crate) tag: Option<String>,
     pub(crate) description: Option<String>,
+    pub(crate) branch: Option<String>,
     pub(crate) scratch: bool,
     pub(crate) replace: Vec<String>,
     pub(crate) var_files: Vec<String>,
@@ -105,14 +106,43 @@ pub(crate) fn check_lane<'py>(
     to_py_dict(py, &out)
 }
 
+pub(crate) fn job_summary(py: Python<'_>, rt: &Runtime, id: &str) -> PyResult<()> {
+    let mut lines = vec![];
+    if let fg_model::wire::Reply::Status { error: Some(e), .. } =
+        rt.call(py, fg_model::wire::Rpc::Status { job: crate::errors::job(id)? })?
+    {
+        lines.push(format!("job {id} failed: {e}"));
+    }
+    let q = format!(
+        "SELECT concat(op, ': ', CAST(count(*) AS VARCHAR), ' rows failed, first: ', min(concat(error_type, ': ', message))) FROM fg.errors WHERE job = '{id}' GROUP BY op ORDER BY op"
+    );
+    for b in rt.rows(py, fg_model::wire::Rpc::Sql { query: q, params: "null".into(), ir: None })? {
+        let text = arrow_array::cast::AsArray::as_string_opt::<i32>(b.column(0));
+        lines.extend(text.into_iter().flat_map(|a| a.iter().flatten().map(|l| format!("job {id}: {l}"))));
+    }
+    let stderr = py.import("sys")?.getattr("stderr")?;
+    lines.iter().try_for_each(|l| stderr.call_method1("write", (format!("{l}\n"),)).map(drop))
+}
+
+pub(crate) fn frames(rows: arrow_array::RecordBatch) -> Vec<arrow_array::RecordBatch> {
+    let (n, k) = (rows.num_rows(), rows.get_array_memory_size().div_ceil(32 << 20));
+    if k <= 1 || n <= 1 {
+        return vec![rows];
+    }
+    let per = n.div_ceil(k);
+    (0..n).step_by(per).map(|i| rows.slice(i, per.min(n - i))).collect()
+}
+
 pub(crate) fn plan_lane<'py>(
     py: Python<'py>,
     rt: &Runtime,
     path_or_src: &str,
     target: Option<&str>,
+    branch: Option<&str>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (_, lowered, base_dir) = check_and_lower(path_or_src, false, &[], Some(&rt.project))?;
-    let report = block(py, plan_lowered(rt.client(), &lowered, base_dir.as_deref(), target)).py()?;
+    let report =
+        block(py, plan_lowered_on_branch(rt.client(), &lowered, base_dir.as_deref(), target, branch)).py()?;
     let val = serde_json::to_value(&report).map_err(|e| PlanningError::new_err(e.to_string()))?;
     to_py_dict(py, &val)
 }
@@ -134,6 +164,7 @@ pub(crate) fn run_lane(
         refresh: args.refresh,
         tag: args.tag,
         description: args.description,
+        branch: args.branch,
         scratch: args.scratch,
         replace: args.replace,
         var_files: var_paths,

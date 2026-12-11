@@ -151,8 +151,23 @@ async fn context_for(
         names.push(name);
     }
     reg_dots(&names);
+    crate::blocks::register_ref_schemas(&ctx, store, catalog, want).await?;
     Ok(ctx)
 }
+#[derive(Debug)]
+pub(crate) struct BatchStream(pub(crate) arrow_schema::SchemaRef, pub(crate) Vec<RecordBatch>);
+impl df::physical_plan::streaming::PartitionStream for BatchStream {
+    fn schema(&self) -> &arrow_schema::SchemaRef {
+        &self.0
+    }
+    fn execute(&self, _: Arc<df::execution::TaskContext>) -> df::execution::SendableRecordBatchStream {
+        Box::pin(df::physical_plan::stream::RecordBatchStreamAdapter::new(
+            self.0.clone(),
+            futures::stream::iter(self.1.clone().into_iter().map(Ok)),
+        ))
+    }
+}
+
 pub(crate) async fn context(store: &Store, catalog: &Catalog) -> Result<SessionContext> {
     context_with(store, catalog, &Pending::default(), &[]).await
 }

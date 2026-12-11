@@ -1,17 +1,24 @@
 //! `Runtime` (a local store, hosted here or by the first process that opened it) and `Client` (a
 //! cluster). Each method is one `Rpc`; option dicts arrive in the JSON shapes of `fg_model::rpc`.
 
-use crate::blobs::blob_paths;
-use crate::errors::{FieldgraphError, Raise, job, json, worker};
-use crate::lane::{self, RunLaneArgs};
-use crate::{Batches, Hold, Lines, block};
+use crate::{
+    Batches, Hold, Lines,
+    blobs::blob_paths,
+    block,
+    errors::{FieldgraphError, Raise, job, json, worker},
+    lane::{self, RunLaneArgs},
+};
 use arrow_array::RecordBatch;
 use arrow_pyarrow::{PyArrowType, ToPyArrow};
 use fg_embed::{Client as Rpcs, Config, Embed, unexpected};
-use fg_model::record::JobState;
-use fg_model::wire::{Reply, Rpc};
-use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use fg_model::{
+    record::JobState,
+    wire::{Reply, Rpc},
+};
+use pyo3::{
+    prelude::*,
+    types::{PyBytes, PyDict, PyList},
+};
 
 #[pyclass(subclass, frozen)]
 pub(crate) struct Runtime {
@@ -122,18 +129,19 @@ impl Runtime {
         lane::check_lane(py, path_or_src, strict)
     }
 
-    #[pyo3(signature = (path_or_src, target=None))]
+    #[pyo3(signature = (path_or_src, target=None, branch=None))]
     fn plan_lane<'py>(
         &self,
         py: Python<'py>,
         path_or_src: &str,
         target: Option<&str>,
+        branch: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        lane::plan_lane(py, self, path_or_src, target)
+        lane::plan_lane(py, self, path_or_src, target, branch)
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (path_or_src, target=None, limit=None, follow=false, keep=vec![], refresh=vec![], tag=None, scratch=false, replace=vec![], var_files=vec![], description=None))]
+    #[pyo3(signature = (path_or_src, target=None, limit=None, follow=false, keep=vec![], refresh=vec![], tag=None, scratch=false, replace=vec![], var_files=vec![], description=None, branch=None))]
     fn run_lane(
         &self,
         py: Python<'_>,
@@ -148,6 +156,7 @@ impl Runtime {
         replace: Vec<String>,
         var_files: Vec<String>,
         description: Option<String>,
+        branch: Option<String>,
     ) -> PyResult<String> {
         let args = RunLaneArgs {
             target,
@@ -157,6 +166,7 @@ impl Runtime {
             refresh,
             tag,
             description,
+            branch,
             scratch,
             replace,
             var_files,
@@ -353,19 +363,7 @@ impl Runtime {
 
     /// Failed or partial job summary on stderr: its error, then each op's count and first row error.
     fn summary(&self, py: Python<'_>, id: &str) -> PyResult<()> {
-        let mut lines = vec![];
-        if let Reply::Status { error: Some(e), .. } = self.call(py, Rpc::Status { job: job(id)? })? {
-            lines.push(format!("job {id} failed: {e}"));
-        }
-        let q = format!(
-            "SELECT concat(op, ': ', CAST(count(*) AS VARCHAR), ' rows failed, first: ', min(concat(error_type, ': ', message))) FROM fg.errors WHERE job = '{id}' GROUP BY op ORDER BY op"
-        );
-        for b in self.rows(py, Rpc::Sql { query: q, params: "null".into(), ir: None })? {
-            let text = arrow_array::cast::AsArray::as_string_opt::<i32>(b.column(0));
-            lines.extend(text.into_iter().flat_map(|a| a.iter().flatten().map(|l| format!("job {id}: {l}"))));
-        }
-        let stderr = py.import("sys")?.getattr("stderr")?;
-        lines.iter().try_for_each(|l| stderr.call_method1("write", (format!("{l}\n"),)).map(drop))
+        lane::job_summary(py, self, id)
     }
 
     pub(crate) fn done(&self, py: Python<'_>, rpc: Rpc, rows: Vec<RecordBatch>) -> PyResult<()> {
@@ -384,7 +382,7 @@ impl Runtime {
     }
 
     /// One request; ctrl-c meanwhile raises `KeyboardInterrupt`.
-    fn call(&self, py: Python<'_>, rpc: Rpc) -> PyResult<Reply> {
+    pub(crate) fn call(&self, py: Python<'_>, rpc: Rpc) -> PyResult<Reply> {
         Ok(crate::block_signals(py, self.client().rpc(rpc, vec![]))?.py()?.0)
     }
 
@@ -398,12 +396,4 @@ impl Runtime {
     }
 }
 
-/// Equal slices of at most ~32 MiB so the coordinator syncs as frames arrive (64 MiB frame cap).
-fn frames(rows: RecordBatch) -> Vec<RecordBatch> {
-    let (n, k) = (rows.num_rows(), rows.get_array_memory_size().div_ceil(32 << 20));
-    if k <= 1 || n <= 1 {
-        return vec![rows];
-    }
-    let per = n.div_ceil(k);
-    (0..n).step_by(per).map(|i| rows.slice(i, per.min(n - i))).collect()
-}
+use crate::lane::frames;

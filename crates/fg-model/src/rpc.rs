@@ -7,10 +7,7 @@ use crate::lease::Follower;
 use crate::record::JobState;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
-
-/// Marks a request batch of blobs (`hash` utf8, `bytes` large_binary): bundle or `Path` files.
 pub const BLOBS: &str = "fg.blobs";
-
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Rpc {
     Append {
@@ -222,6 +219,8 @@ pub struct RunOptions {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

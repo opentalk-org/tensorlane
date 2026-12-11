@@ -58,6 +58,7 @@ pub(crate) fn commands(root: Command, located: impl Fn(Command) -> Command) -> C
             ]),
             located(cmd("plan", "Show cache-hit, stale, and new steps for a .tlane/.trun target").args([
                 sp("file.trun[::target]"),
+                Arg::new("branch").long("branch").help("Diff plan against this branch's HEAD"),
                 f("all", "all", "Include internal plumbing nodes"),
                 vf(),
             ])),
@@ -65,18 +66,37 @@ pub(crate) fn commands(root: Command, located: impl Fn(Command) -> Command) -> C
                 cmd("explain", "Explain why a .tlane/.trun target is stale or will recompute")
                     .args([sp("file.trun::target"), vf()]),
             ),
-            located(cmd("run", "Execute a .tlane/.trun file or target").args([
-                sp("file.trun[::target]"),
-                Arg::new("limit").long("limit").value_parser(clap::value_parser!(u64)),
-                f("follow", "follow", "Keep running in streaming follow mode"),
-                ls("keep", "keep", "Keep existing cached values for listed tables/columns"),
-                ls("refresh", "refresh", "Force recompute for listed tables/columns"),
-                Arg::new("tag").long("tag").help("Tag the resulting job version"),
-                Arg::new("description").long("description").help("Self-contained description of this run"),
-                f("scratch", "scratch", "Run in an isolated temporary store"),
-                ls("replace", "replace", "Replace target table rows"),
-                vf(),
+            located(
+                cmd("run", "Execute a .tlane/.trun file or target").args([
+                    sp("file.trun[::target]"),
+                    Arg::new("limit").long("limit").value_parser(clap::value_parser!(u64)),
+                    f("follow", "follow", "Keep running in streaming follow mode"),
+                    ls("keep", "keep", "Keep existing cached values for listed tables/columns"),
+                    ls("refresh", "refresh", "Force recompute for listed tables/columns"),
+                    Arg::new("tag").long("tag").help("Tag the resulting job version"),
+                    Arg::new("description")
+                        .long("description")
+                        .short('m')
+                        .help("Self-contained message/description of this run"),
+                    Arg::new("branch").long("branch").help("Target branch name (default: main)"),
+                    f("scratch", "scratch", "Run in an isolated temporary store"),
+                    ls("replace", "replace", "Replace target table rows"),
+                    vf(),
+                ]),
+            ),
+            located(cmd("branch", "List or delete named branches").args([
+                Arg::new("delete").short('d').long("delete").help("Delete a branch ref (refuses main)"),
             ])),
+            located(
+                cmd("log", "Show commit/run history").args([
+                    Arg::new("branch").long("branch").help("Filter to a specific branch ref"),
+                    Arg::new("limit")
+                        .long("limit")
+                        .short('n')
+                        .default_value("20")
+                        .value_parser(clap::value_parser!(u64)),
+                ]),
+            ),
             located(cmd("pin", "Pin a run snapshot so garbage collection retains it").arg(req("run_id"))),
             located(cmd("unpin", "Unpin a previously pinned run snapshot").arg(req("run_id"))),
             cmd("lsp", "Start .tlane Language Server over stdio").hide(true).arg(ns()),
@@ -118,6 +138,8 @@ pub(crate) async fn dispatch(m: &ArgMatches) -> Result<Option<i32>> {
         Some(("plan", sub)) => cmd_plan(sub).await?,
         Some(("explain", sub)) => cmd_explain(sub).await?,
         Some(("run", sub)) => cmd_run(sub).await?,
+        Some(("branch", sub)) => crate::lane_run::cmd_branch(sub).await?,
+        Some(("log", sub)) => crate::lane_run::cmd_log(sub).await?,
         Some(("job", j)) if matches!(j.subcommand(), Some(("tag", _))) => {
             let sub = j.subcommand().unwrap().1;
             let (job, name): (JobId, _) = (req_str(sub, "job").parse()?, req_str(sub, "name"));
@@ -147,43 +169,17 @@ pub(crate) async fn dispatch(m: &ArgMatches) -> Result<Option<i32>> {
             tokio::task::block_in_place(|| fg_lane::lsp::serve_stdio_with_handler(st, h)).map_err(fail)?;
             0
         }
-        Some(("codegen", sub)) => cmd_codegen(sub)?,
+        Some(("codegen", sub)) => crate::export::cmd_codegen(sub)?,
         Some(("export", sub)) => crate::export::cmd_export(sub)?,
         _ => return Ok(None),
     };
     Ok(Some(code))
 }
-fn cmd_codegen(m: &ArgMatches) -> Result<i32> {
-    let run_one = |f: &Path, o: &Path, s: &str| -> Result<()> {
-        let rep =
-            fg_lane::generate_python_file(f, o, fg_lane::CodegenStyle::parse(s).map_err(Error::Invalid)?)
-                .map_err(fail)?;
-        println!("generated {} types -> {}", rep.type_count, rep.out_file.display());
-        Ok(())
-    };
-    if !m.get_flag("all") {
-        run_one(Path::new(req_str(m, "file")), Path::new(req_str(m, "out")), req_str(m, "style"))?;
-        return Ok(0);
-    }
-    let man = fg_lane::FgManifest::load(&std::env::current_dir().map_err(|e| fail(format!("cwd: {e}")))?);
-    let base =
-        man.root.as_deref().ok_or_else(|| inv("fg.toml not found in current or parent directories"))?;
-    if man.codegen.is_empty() {
-        return Err(inv(format!("no [[codegen]] entries found in {}/fg.toml", base.display())));
-    }
-    for e in &man.codegen {
-        if e.file.is_empty() || e.out.is_empty() {
-            return Err(inv("[[codegen]] entry in fg.toml missing 'file' or 'out'"));
-        }
-        run_one(&base.join(&e.file), &base.join(&e.out), &e.style)?;
-    }
-    Ok(0)
-}
 async fn cmd_check(m: &ArgMatches) -> Result<i32> {
     let (file, as_json) = (Path::new(req_str(m, "file")), m.get_flag("json"));
     if m.get_flag("fix") {
         let fs = fg_lane::load_project(file).map(|r| r.files).unwrap_or_else(|_| vec![file.to_path_buf()]);
-        let n = format_paths(&fs, false)?;
+        let n = crate::export::format_paths(&fs, false)?;
         if n > 0 && !as_json {
             println!("formatted {n} file(s)");
         }
@@ -252,11 +248,11 @@ async fn cmd_check(m: &ArgMatches) -> Result<i32> {
 fn cmd_fmt(m: &ArgMatches) -> Result<i32> {
     let (check, mut files) = (m.get_flag("check"), Vec::new());
     for p in m.get_many::<String>("paths").expect("required") {
-        collect_lane_files(Path::new(p), &mut files)?;
+        crate::export::collect_lane_files(Path::new(p), &mut files)?;
     }
     files.sort();
     files.dedup();
-    let n = format_paths(&files, check)?;
+    let n = crate::export::format_paths(&files, check)?;
     if check {
         return Ok(i32::from(n > 0));
     }
@@ -264,48 +260,12 @@ fn cmd_fmt(m: &ArgMatches) -> Result<i32> {
     println!("{}", if n > 0 { a } else { b });
     Ok(0)
 }
-fn collect_lane_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    if path.is_file() {
-        out.push(path.to_path_buf());
-        return Ok(());
-    }
-    if !path.is_dir() {
-        return Err(inv(format!("path not found: {}", path.display())));
-    }
-    let rd = std::fs::read_dir(path).map_err(|e| fail(format!("read_dir {}: {e}", path.display())))?;
-    let mut ps: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
-    ps.sort();
-    let skip = |n: &str| n.starts_with('.') || matches!(n, "target" | "node_modules" | "__pycache__");
-    for p in ps {
-        let ns = p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
-        if p.is_dir() && !skip(&ns) {
-            collect_lane_files(&p, out)?;
-        } else if !p.is_dir() && matches!(p.extension().and_then(|e| e.to_str()), Some("tlane" | "trun")) {
-            out.push(p);
-        }
-    }
-    Ok(())
-}
-fn format_paths(files: &[PathBuf], check_only: bool) -> Result<usize> {
-    let mut changed = 0usize;
-    for p in files {
-        let src = std::fs::read_to_string(p).map_err(|e| fail(format!("read {}: {e}", p.display())))?;
-        let fmt = fg_lane::fmt::format_source(&src);
-        if fmt != src {
-            changed += 1;
-            if check_only {
-                println!("{}", p.display());
-            } else {
-                std::fs::write(p, &fmt).map_err(|e| fail(format!("write {}: {e}", p.display())))?;
-            }
-        }
-    }
-    Ok(changed)
-}
 async fn cmd_plan(m: &ArgMatches) -> Result<i32> {
     let ((path, tgt), vf) = (lane::split_target_spec(req_str(m, "spec")), collect_paths(m, "var_file"));
     let conn = connect_for_lane_meta(m, &path, &vf, true).await?.0;
-    let rep = lane::plan_file_with_vars(&conn, &path, tgt.as_deref(), &vf).await?;
+    let (_, lowered) = lane::lower_file_with_vars(&path, false, &vf)?;
+    let branch = m.get_one::<String>("branch").map(String::as_str);
+    let rep = lane::plan_lowered_on_branch(&conn, &lowered, path.parent(), tgt.as_deref(), branch).await?;
     if m.get_flag("json") {
         println!("{}", serde_json::to_string_pretty(&rep).map_err(fail)?);
         return Ok(0);
@@ -364,8 +324,15 @@ async fn cmd_run(m: &ArgMatches) -> Result<i32> {
 }
 pub(crate) fn parse_run_opts(m: &ArgMatches, target: Option<String>) -> LaneRunOpts {
     let (g, f, s) = (|k| m.get_one::<String>(k).cloned(), |k| m.get_flag(k), |k| collect_strings(m, k));
-    let (project, limit, follow, tag, description, scratch) =
-        (g("project"), m.get_one("limit").copied(), f("follow"), g("tag"), g("description"), f("scratch"));
+    let (project, limit, follow, tag, description, branch, scratch) = (
+        g("project"),
+        m.get_one("limit").copied(),
+        f("follow"),
+        g("tag"),
+        g("description"),
+        g("branch"),
+        f("scratch"),
+    );
     let (keep, refresh, replace, var_files) =
         (s("keep"), s("refresh"), s("replace"), collect_paths(m, "var_file"));
     LaneRunOpts {
@@ -377,6 +344,7 @@ pub(crate) fn parse_run_opts(m: &ArgMatches, target: Option<String>) -> LaneRunO
         refresh,
         tag,
         description,
+        branch,
         scratch,
         replace,
         var_files,

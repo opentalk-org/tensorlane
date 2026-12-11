@@ -387,6 +387,7 @@ impl Shared {
             self.store_owed(record.bundle.as_deref()).await?;
             (record.status, record.finished) = (JobState::Succeeded, Some(now()));
             self.auto_tag(record).await?;
+            self.set_job_ref(record.id, record.status, &record.options).await?;
         }
         Ok((crate::edges::readers_first(grants), later, deferred))
     }

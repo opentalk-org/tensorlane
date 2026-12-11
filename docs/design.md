@@ -68,6 +68,10 @@ Status includes rolling 5- and 15-minute throughput, measured ETA, error groups,
 
 The [CLI reference](contract/cli.md) separates available commands from the required control surface: status/top, cancellation, selective retry, nodes/leases, diagnostics, cache cleanup, cluster management, and worker scaling. `Project.cancel(job)` is the requested Python counterpart to `fg cancel`; `Job.cancel()` remains the existing entry point. Monitoring does not introduce predefined training schemas.
 
+## 6a. Versioned Commits, Named Refs & Sound Overlays
+
+Every `fg run` (and `Project.run_lane(..., branch=...)`) records a commit behind a durable WAL-logged ref in `fg.refs`: succeeded runs advance `refs/heads/<branch>` (default `main`), failed/partial runs record `refs/failed/<job-id>` (preserving cached checkpoints without moving the branch head), and tagged/pinned runs record `refs/tags/<tag>`. Garbage collection walks only runs reachable from live refs, pins, and tags. `fg branch [-d <name>]` lists or deletes branch refs; `fg log [--branch <name>]` inspects commit history; `Project.plan_lane(..., branch=...)` and `fg plan --branch <name>` diff against a branch's HEAD. DataFusion SQL resolves ref-qualified schemas zero-copy over the shared object store (e.g. `FROM "main".corpus m JOIN "exp/v2".corpus e ON m._id = e._id`). Combining `keep=[op]` with a SQL-predicated `refresh` slice writes to a distinct overlay edge hash without poisoning `F_v1`'s cache or global `KeepMap`, pushing simple single-table predicates down to `fg-node` per fragment.
+
 ## 7. Access and delivery
 
 Tokens scope access to organizations. Cross-organization reads require explicit sharing. Per-project and per-table stores can belong to users while computation shares a coordinator. Join/bootstrap and catalog recovery preserve these boundaries.

@@ -101,7 +101,9 @@ class Project:
     def check_lane(self, path_or_src: str, *, strict: bool = False) -> dict[str, Any]:
         """Parse, resolve, and statically check a `.tlane`/`.trun` file path or inline source."""
 
-    def plan_lane(self, path_or_src: str, *, target: str | None = None) -> dict[str, Any]:
+    def plan_lane(
+        self, path_or_src: str, *, target: str | None = None, branch: str | None = None
+    ) -> dict[str, Any]:
         """Compute static cache-hit vs stale plan for a `.tlane`/`.trun` file or source."""
 
     def run_lane(
@@ -114,6 +116,8 @@ class Project:
         keep: Sequence[str] = (),
         refresh: Sequence[str] = (),
         tag: str | None = None,
+        description: str | None = None,
+        branch: str | None = None,
         scratch: bool = False,
         replace: Sequence[str] = (),
         var_files: Sequence[str] | None = None,

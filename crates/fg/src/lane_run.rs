@@ -312,3 +312,76 @@ pub(crate) async fn cmd_ve_gc(m: &ArgMatches) -> Result<i32> {
     let j = json!({ "dry_run": dry, "tombstoned": t, "deleted": d });
     print_json_or(m, j, || format!("{pfx}tombstoned {t} containers, deleted {d} containers"))
 }
+
+pub(crate) async fn cmd_branch(m: &ArgMatches) -> Result<i32> {
+    let uri = store_uri(m);
+    let cfg = Config::at(&uri).await?;
+    if let Some(del) = m.get_one::<String>("delete") {
+        let short = del.trim().trim_start_matches("refs/heads/");
+        if short == "main" {
+            return Err(inv("refusing to delete the default 'main' branch"));
+        }
+        let full = format!("refs/heads/{short}");
+        if cfg.catalog.ve().resolve_ref(&full).await?.is_none() {
+            return Err(inv(format!("branch '{short}' not found")));
+        }
+        cfg.catalog.ve().delete_ref(&cfg.store, &full, now_ms()).await?;
+        return print_json_or(m, json!({ "deleted": full }), || format!("deleted branch {short}"));
+    }
+    let refs = cfg.catalog.ve().list_refs(Some("branch")).await?;
+    let rows: Vec<Value> = refs
+        .iter()
+        .map(|r| {
+            json!({
+                "branch": r.name.strip_prefix("refs/heads/").unwrap_or(&r.name),
+                "ref": r.name,
+                "run_id": r.run_id,
+                "updated_ms": r.updated_ms,
+            })
+        })
+        .collect();
+    print_json_or(m, json!(rows), || {
+        if refs.is_empty() {
+            "(no branches)".into()
+        } else {
+            refs.iter()
+                .map(|r| {
+                    format!("{:<24} {}", r.name.strip_prefix("refs/heads/").unwrap_or(&r.name), r.run_id)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    })
+}
+
+pub(crate) async fn cmd_log(m: &ArgMatches) -> Result<i32> {
+    let limit = m.get_one::<u64>("limit").copied().unwrap_or(20);
+    let conn = crate::connect_readonly(m, false).await?;
+    let q = match m.get_one::<String>("branch") {
+        Some(b) => {
+            let eb = b.trim().trim_start_matches("refs/heads/").replace('\'', "''");
+            format!(
+                "SELECT j.id, j.status, COALESCE(j.description, '') AS description \
+                 FROM fg.refs r JOIN fg.jobs j ON j.id = r.run_id \
+                 WHERE r.name = 'refs/heads/{eb}' LIMIT {limit}"
+            )
+        }
+        None => format!(
+            "SELECT id, status, COALESCE(description, '') AS description \
+             FROM fg.jobs ORDER BY started DESC LIMIT {limit}"
+        ),
+    };
+    let batches = conn.sql(&q).await?;
+    let rows = lane::batches_to_json(&batches)?;
+    print_json_or(m, json!(rows), || {
+        rows.iter()
+            .map(|r| {
+                let id = r["id"].as_str().unwrap_or("-");
+                let st = r["status"].as_str().unwrap_or("-");
+                let msg = r["description"].as_str().unwrap_or("");
+                if msg.is_empty() { format!("{id:<12} {st}") } else { format!("{id:<12} {st:<10} {msg}") }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
