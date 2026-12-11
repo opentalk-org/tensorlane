@@ -139,10 +139,10 @@ pub async fn plan(
     let mut selection =
         graph.select_stored(|t| heads.get(t).is_some_and(|h| h.1.is_some()), &facts.view_reads);
     fg_logic::loops::include(&mut selection, &fg_logic::loops::components(&graph, &facts.view_reads));
-    facts.outputs.extend(crate::options::outputs_by(catalog, &graph).await?);
+    facts.outputs.extend(crate::preflight::outputs_by(catalog, &graph).await?);
     refuse::check(&graph, &selection, &facts)?;
     fg_logic::shape::check(&graph, &selection, opts, &facts)?;
-    crate::options::keep(catalog, &graph, &selection, opts, &facts.outputs).await?;
+    crate::options::keep(store, catalog, &graph, &selection, opts, &facts.outputs).await?;
     Ok(Plan { graph, selection, heads, views: facts.view_reads })
 }
 

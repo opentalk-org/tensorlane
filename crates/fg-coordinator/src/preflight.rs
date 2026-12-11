@@ -355,6 +355,41 @@ impl crate::Shared {
     }
 }
 
+pub(crate) async fn outputs_by(
+    catalog: &crate::catalog::Catalog,
+    graph: &fg_logic::ir::GraphSpec,
+) -> fg_model::Result<Vec<(fg_logic::ir::Name, fg_model::ids::Key)>> {
+    use fg_logic::ir::{Name, Node};
+    let mut out = vec![];
+    for (name, node) in &graph.nodes {
+        match (name, node) {
+            (Name::Rows(rows), Node::Rows { over: Some(over), .. }) => {
+                let Some(t) = catalog.table_id(over).await? else { continue };
+                let cov = catalog.coverage(t).await?;
+                let last = cov.iter().filter(|c| &c.column_name == rows).max_by_key(|c| c.fragment);
+                out.extend(last.map(|c| (name.clone(), c.op_key)));
+            }
+            (Name::Rows(_), Node::Rows { over: None, op, .. }) => {
+                let Some(n) = fg_logic::loops::output_table(graph, name) else { continue };
+                let Some(t) = catalog.table_id(n).await? else { continue };
+                let q = fg_model::record::Query {
+                    filter: Some(
+                        "op_key <> ? AND op_key IN (SELECT op_key FROM chains WHERE owner_edge = ? AND links > 0)"
+                            .into(),
+                    ),
+                    binds: vec![op.op_key.to_string().into(), catalog.source_id(t).into()],
+                    ..Default::default()
+                };
+                out.extend(
+                    catalog.rows::<fg_model::fleet::Op>(q).await?.last().map(|o| (name.clone(), o.op_key)),
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 #[path = "tests/preflight.rs"]
 mod tests;

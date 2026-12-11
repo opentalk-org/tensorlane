@@ -221,6 +221,17 @@ impl Shared {
         let mut record = self.terminal(&run, &run.counts, &event);
         let (state, reason) = (record.status, record.error.clone());
         let tagged = if state == JobState::Succeeded { self.auto_tag(&mut record).await } else { Ok(()) };
+        let now_ms = crate::jobs::now().0 / 1000;
+        let (ref_name, ref_kind) = match state {
+            JobState::Succeeded => ("refs/heads/main".to_owned(), "branch"),
+            _ => (format!("refs/failed/{job}"), "failed"),
+        };
+        let reffed = self
+            .catalog
+            .ve()
+            .set_ref(&self.store, &ref_name, &job.to_string(), ref_kind, now_ms)
+            .await
+            .map(|_| ());
         if let (Some(why), Event::Fail(_, op)) = (&reason, &event) {
             let _ = self.record_failure(job, why, op.as_deref()).await;
         }
@@ -232,7 +243,7 @@ impl Shared {
             let edit = (PROJECT, CatalogEdit::Job(record));
             crate::blocks::edit(self, std::iter::once(edit).chain(edges).collect()).await
         };
-        self.settle_job(job, state, reason, code.and(tagged).and(stored));
+        self.settle_job(job, state, reason, code.and(tagged).and(reffed).and(stored));
     }
 
     pub(crate) async fn pin_job(&self, job: JobId, tag: Option<&str>) -> Result<()> {
@@ -247,6 +258,11 @@ impl Shared {
         self.runs.lock().unwrap().get_mut(&job).into_iter().for_each(|r| r.record.pinned = true);
         if let Some(t) = tag {
             self.catalog.set_tag(t, job).await?;
+            let now_ms = crate::jobs::now().0 / 1000;
+            self.catalog
+                .ve()
+                .set_ref(&self.store, &format!("refs/tags/{t}"), &job.to_string(), "tag", now_ms)
+                .await?;
         }
         crate::blocks::edit(self, vec![(PROJECT, CatalogEdit::Job(record))]).await
     }
@@ -256,6 +272,11 @@ impl Shared {
         if let Some(tag) = tag.filter(|t| !t.is_empty()) {
             record.pinned = true;
             self.catalog.set_tag(&tag, record.id).await?;
+            let now_ms = crate::jobs::now().0 / 1000;
+            self.catalog
+                .ve()
+                .set_ref(&self.store, &format!("refs/tags/{tag}"), &record.id.to_string(), "tag", now_ms)
+                .await?;
         }
         Ok(())
     }

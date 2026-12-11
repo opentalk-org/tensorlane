@@ -339,6 +339,10 @@ impl StoreCatalog {
                 Tombstone { container_ref: c, tombstoned_at_ms: t } => {
                     ex!("INSERT OR IGNORE INTO tombstones VALUES (?1,?2)", c, *t)
                 }
+                SetRef { name: n, run_id: r, kind: k } => {
+                    rep!("refs", "?1,?2,?3,?4", n, r, k, rec.timestamp_ms)
+                }
+                DeleteRef { name: n } => ex!("DELETE FROM refs WHERE name=?1", n),
             }
         }
         rep!("commit_meta", "'last_commit_seq',?1", rec.seq as i64);
@@ -359,11 +363,21 @@ impl StoreCatalog {
             }
         }
         let u = "SELECT epack_ref FROM supergroup_epacks UNION ALL SELECT run_ref FROM key_map_runs \
-                 UNION ALL SELECT snapshot_path FROM runs WHERE snapshot_path IS NOT NULL \
                  UNION ALL SELECT container_ref FROM external_pins";
         live.extend(self.all(u).await?.into_iter().map(|r| r.get::<String, _>(0)));
-        for r in self.all("SELECT run_id, snapshot_inline, snapshot_path FROM runs").await? {
-            if let Some(b) = match (r.get::<Option<Vec<u8>>, _>(1), r.get::<Option<String>, _>(2), store) {
+        let has_refs = !self.all("SELECT 1 FROM refs LIMIT 1").await?.is_empty();
+        let run_q = if has_refs {
+            "SELECT run_id, snapshot_inline, snapshot_path FROM runs \
+             WHERE pinned = 1 OR run_id IN (SELECT run_id FROM refs) OR run_id IN (SELECT job_id FROM tags)"
+        } else {
+            "SELECT run_id, snapshot_inline, snapshot_path FROM runs"
+        };
+        for r in self.all(run_q).await? {
+            let path = r.get::<Option<String>, _>(2);
+            if let Some(p) = &path {
+                live.insert(p.clone());
+            }
+            if let Some(b) = match (r.get::<Option<Vec<u8>>, _>(1), path.as_deref(), store) {
                 (Some(b), _, _) => Some(b),
                 (None, Some(_), Some(st)) => vs::load_run_snapshot(st, self, &r.get::<String, _>(0)).await?,
                 _ => None,

@@ -271,6 +271,80 @@ pub async fn claim(store: &Store, project: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RefEntry {
+    pub name: String,
+    pub run_id: String,
+    pub kind: String,
+    pub updated_ms: i64,
+}
+
+impl crate::commit::StoreCatalog {
+    pub async fn set_ref(
+        &self,
+        store: &Store,
+        name: &str,
+        run_id: &str,
+        kind: &str,
+        now_ms: i64,
+    ) -> Result<()> {
+        let op = fg_model::edge::CommitOp::SetRef {
+            name: name.to_owned(),
+            run_id: run_id.to_owned(),
+            kind: kind.to_owned(),
+        };
+        self.commit(store, vec![op], now_ms).await?;
+        Ok(())
+    }
+
+    pub async fn delete_ref(&self, store: &Store, name: &str, now_ms: i64) -> Result<()> {
+        self.commit(store, vec![fg_model::edge::CommitOp::DeleteRef { name: name.to_owned() }], now_ms)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn resolve_ref(&self, name: &str) -> Result<Option<String>> {
+        let cands = [name.to_owned(), format!("refs/heads/{name}"), format!("refs/tags/{name}")];
+        for c in &cands {
+            let row = sqlx::query("SELECT run_id FROM refs WHERE name = ?1")
+                .bind(c)
+                .fetch_optional(self.pool())
+                .await
+                .map_err(|e| Error::Failed(format!("resolve_ref: {e}")))?;
+            if let Some(r) = row {
+                return Ok(Some(sqlx::Row::get(&r, 0)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn list_refs(&self, kind: Option<&str>) -> Result<Vec<RefEntry>> {
+        let rows = match kind {
+            Some(k) => {
+                sqlx::query("SELECT name, run_id, kind, updated_ms FROM refs WHERE kind = ?1 ORDER BY name")
+                    .bind(k)
+                    .fetch_all(self.pool())
+                    .await
+            }
+            None => {
+                sqlx::query("SELECT name, run_id, kind, updated_ms FROM refs ORDER BY name")
+                    .fetch_all(self.pool())
+                    .await
+            }
+        }
+        .map_err(|e| Error::Failed(format!("list_refs: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| RefEntry {
+                name: sqlx::Row::get(&r, 0),
+                run_id: sqlx::Row::get(&r, 1),
+                kind: sqlx::Row::get(&r, 2),
+                updated_ms: sqlx::Row::get(&r, 3),
+            })
+            .collect())
+    }
+}
+
 async fn claim_marker(store: &Store, project: &str) -> Result<()> {
     let (marker, inner) = (Path::from("_fieldgraph.json"), store.lance().inner.clone());
     let mine = Bytes::from(serde_json::json!({ "layout": 5, "project": project }).to_string());

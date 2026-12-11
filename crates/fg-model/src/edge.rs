@@ -91,21 +91,16 @@ impl BlobDesc {
     }
 }
 
-/// Latched per-`canon_fn` indexing mode (never oscillates per call).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum FnIndexMode {
     GroupOnly,
     ValueIndexed,
 }
-
-/// Value stored in `index/<canon_fn>/`: `<= 32 B` outputs inline at L1+, larger outputs point to an edge.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum IndexValue {
     Inline(Vec<u8>),
     EdgeRef { edge_file: String, row: u32, count: u32 },
 }
-
-/// Inline (`<= 4 KiB`) or spilled (`deletions/<hash>.roaring`) sorted deleted row offsets.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum DelBitmap {
     #[default]
@@ -144,7 +139,6 @@ impl DelBitmap {
     }
 }
 
-/// Dense prefix-sum array for O(1) `parent_row_idx -> [start, end)` `1->N` deletion propagation.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct ChildEndOffsets(pub Vec<u64>);
 impl ChildEndOffsets {
@@ -161,15 +155,13 @@ impl ChildEndOffsets {
         )
     }
     pub fn slice(&self, parent_row: usize) -> Option<(u64, u64)> {
-        let end = *self.0.get(parent_row)?;
-        Some((if parent_row == 0 { 0 } else { self.0[parent_row - 1] }, end))
+        self.0.get(parent_row).map(|&end| (parent_row.checked_sub(1).map_or(0, |i| self.0[i]), end))
     }
     pub fn total_children(&self) -> u64 {
         self.0.last().copied().unwrap_or(0)
     }
 }
 
-/// Per-group zone-map statistics aggregated into `stats/<supergroup>_<edge>.parquet`.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct GroupStats {
     pub group: Key,
@@ -284,6 +276,14 @@ pub enum CommitOp {
     Tombstone {
         container_ref: String,
         tombstoned_at_ms: i64,
+    },
+    SetRef {
+        name: String,
+        run_id: String,
+        kind: String,
+    },
+    DeleteRef {
+        name: String,
     },
 }
 

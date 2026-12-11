@@ -38,8 +38,9 @@ pub(crate) async fn lease_options(
         .collect();
     let mut live = vec![];
     for target in &graph.targets {
-        let fg_logic::ir::Target::Table(name) = target else { continue };
-        if !graph.nodes.keys().any(|n| n.table() == Some(name.as_str())) {
+        if let fg_logic::ir::Target::Table(name) = target
+            && !graph.nodes.keys().any(|n| n.table() == Some(name.as_str()))
+        {
             live.extend(catalog.table_id(name).await?);
         }
     }
@@ -48,6 +49,7 @@ pub(crate) async fn lease_options(
 }
 
 pub(crate) async fn keep(
+    store: &Store,
     catalog: &Catalog,
     graph: &GraphSpec,
     selection: &fg_logic::ir::Selection,
@@ -58,7 +60,7 @@ pub(crate) async fn keep(
         let Some(op) = op_of(graph, name) else { continue };
         let old = outputs.get(name).filter(|k| **k != op.op_key && opts.keep.contains(&op.name));
         let (Some(&old), op_key) = (old, op.op_key) else { continue };
-        catalog.record_fn_keep(op_key, old).await?;
+        catalog.record_fn_keep(store, op_key, old).await?;
     }
     Ok(())
 }
@@ -215,37 +217,6 @@ pub(crate) async fn sampled(catalog: &Catalog, r: &Recipe, head: Option<u64>) ->
     Ok(!crate::facts::covered(&f, &c, &[(r.column_name.clone(), r.recipe)], &rs))
 }
 
-pub(crate) async fn outputs_by(catalog: &Catalog, graph: &GraphSpec) -> Result<Vec<(Name, Key)>> {
-    let mut out = vec![];
-    for (name, node) in &graph.nodes {
-        match (name, node) {
-            (Name::Rows(rows), Node::Rows { over: Some(over), .. }) => {
-                let Some(t) = catalog.table_id(over).await? else { continue };
-                let cov = catalog.coverage(t).await?;
-                let last = cov.iter().filter(|c| &c.column_name == rows).max_by_key(|c| c.fragment);
-                out.extend(last.map(|c| (name.clone(), c.op_key)));
-            }
-            (Name::Rows(_), Node::Rows { over: None, op, .. }) => {
-                let Some(n) = fg_logic::loops::output_table(graph, name) else { continue };
-                let Some(t) = catalog.table_id(n).await? else { continue };
-                let q = fg_model::record::Query {
-                    filter: Some(
-                        "op_key <> ? AND op_key IN (SELECT op_key FROM chains WHERE owner_edge = ? AND links > 0)"
-                            .into(),
-                    ),
-                    binds: vec![op.op_key.to_string().into(), catalog.source_id(t).into()],
-                    ..Default::default()
-                };
-                out.extend(
-                    catalog.rows::<fg_model::fleet::Op>(q).await?.last().map(|o| (name.clone(), o.op_key)),
-                );
-            }
-            _ => {}
-        }
-    }
-    Ok(out)
-}
-
 pub(crate) fn op_of<'g>(graph: &'g GraphSpec, n: &Name) -> Option<&'g OpSpec> {
     graph.nodes.get(n).and_then(crate::op_spec)
 }
@@ -360,10 +331,7 @@ impl crate::Shared {
         for t in all() {
             for (column, key, ..) in &t.recipes {
                 if let Some((o, k)) = claims.get(&(t.t, column.clone()))
-                    && k == key
-                    && reuse
-                    && *o != j
-                    && !following.contains(o)
+                    && (k == key && reuse && *o != j && !following.contains(o))
                 {
                     wait = Some(*o);
                 }

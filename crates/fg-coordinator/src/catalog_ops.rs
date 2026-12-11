@@ -370,14 +370,14 @@ impl Catalog {
         Ok(())
     }
 
-    pub(crate) async fn record_fn_keep(&self, new_fn: Key, old_fn: Key) -> Result<()> {
-        query("INSERT OR REPLACE INTO fn_keep VALUES (?1, ?2)")
-            .bind(new_fn.to_string())
-            .bind(old_fn.to_string())
-            .execute(self.ve().pool())
-            .await
-            .map_err(failed("record_fn_keep"))?;
-        self.ve().mark_dirty();
+    pub(crate) async fn record_fn_keep(
+        &self,
+        store: &fg_store::objstore::Store,
+        new_fn: Key,
+        old_fn: Key,
+    ) -> Result<()> {
+        let now = crate::jobs::now().0 / 1000;
+        self.ve().commit(store, vec![fg_model::edge::CommitOp::SetFnKeep { new_fn, old_fn }], now).await?;
         Ok(())
     }
 }

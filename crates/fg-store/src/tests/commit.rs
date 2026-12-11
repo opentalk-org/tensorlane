@@ -420,6 +420,8 @@ async fn cbor_commit_header_and_all_commit_op_variants_round_trip() {
         },
         CommitOp::ClearExternalPins { held_by_project: "b".into() },
         CommitOp::Tombstone { container_ref: blob_pack_path(2), tombstoned_at_ms: -42 },
+        CommitOp::SetRef { name: "refs/heads/main".into(), run_id: "r".into(), kind: "branch".into() },
+        CommitOp::DeleteRef { name: "refs/heads/old".into() },
     ];
     let rec = CommitRecord { seq: 1, epoch: 3, timestamp_ms: -1_000_000, ops };
     let enc = encode_commit(&rec).unwrap();
@@ -459,4 +461,62 @@ async fn concurrent_commits_serialize_and_fleet_tables_exist() {
     assert_eq!(seqs, (1..=8).collect::<Vec<_>>());
     assert_eq!(cat.last_commit_seq().await.unwrap(), 8);
     assert_eq!(cat.source_groups("s").await.unwrap().len(), 8);
+}
+
+#[tokio::test]
+async fn refs_survive_replay_and_scope_gc_reachability() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
+    let cat = StoreCatalog::open_memory().await.unwrap();
+    let (e1, e2, e3) = (
+        Key::derive(Domain::Edge, &[b"e1"]),
+        Key::derive(Domain::Edge, &[b"e2"]),
+        Key::derive(Domain::Edge, &[b"e3"]),
+    );
+    let g1 = Key::derive(Domain::Group, &[b"g1"]);
+    let snap = |e: Key| {
+        serde_json::to_vec(&vec![fg_model::edge::RunSnapshotEntry {
+            source_id: "t".into(),
+            supergroups: vec![g1],
+            edges: vec![("c".into(), e)],
+        }])
+        .unwrap()
+    };
+    record_run_snapshot(&store, &cat, "run-1", "p", snap(e1), false, 100).await.unwrap();
+    record_run_snapshot(&store, &cat, "run-2", "p", snap(e2), false, 200).await.unwrap();
+    record_run_snapshot(&store, &cat, "run-fail", "p", snap(e3), false, 300).await.unwrap();
+    // Spilled (>64 KiB) unreferenced snapshot must also be excluded from live containers.
+    let big = vec![b' '; 70_000];
+    record_run_snapshot(&store, &cat, "run-spilled-dead", "p", big.clone(), false, 150).await.unwrap();
+    record_run_snapshot(&store, &cat, "run-spilled-live", "p", big, false, 250).await.unwrap();
+    cat.set_ref(&store, "refs/heads/main", "run-2", "branch", 200).await.unwrap();
+    cat.set_ref(&store, "refs/failed/run-fail", "run-fail", "failed", 300).await.unwrap();
+    cat.set_ref(&store, "refs/tags/v1", "run-spilled-live", "tag", 250).await.unwrap();
+
+    let live = cat.all_live_containers().await.unwrap();
+    assert!(live.contains(&fg_model::edge::edge_path(e2, g1)), "main ref keeps run-2 live");
+    assert!(live.contains(&fg_model::edge::edge_path(e3, g1)), "failed ref keeps checkpoint live");
+    assert!(!live.contains(&fg_model::edge::edge_path(e1, g1)), "unreferenced run-1 must be reclaimable");
+    assert!(!live.contains("runs/run-spilled-dead.parquet"), "unreferenced spilled snapshot is reclaimable");
+    assert!(live.contains("runs/run-spilled-live.parquet"), "tagged spilled snapshot stays live");
+
+    assert_eq!(cat.resolve_ref("main").await.unwrap().as_deref(), Some("run-2"));
+    assert_eq!(cat.resolve_ref("refs/failed/run-fail").await.unwrap().as_deref(), Some("run-fail"));
+    assert_eq!(cat.resolve_ref("v1").await.unwrap().as_deref(), Some("run-spilled-live"));
+
+    // SetFnKeep committed through WAL survives takeover_and_replay.
+    let (fn_old, fn_new) = (Key::derive(Domain::Op, &[b"fn_v1"]), Key::derive(Domain::Op, &[b"fn_v2"]));
+    cat.commit(&store, vec![CommitOp::SetFnKeep { new_fn: fn_new, old_fn: fn_old }], 350).await.unwrap();
+
+    // Replay into a fresh StoreCatalog proves refs + fn_keep survive crash/reopen.
+    let fresh = StoreCatalog::open_memory().await.unwrap();
+    fresh.takeover_and_replay(&store, "n2", 400).await.unwrap();
+    assert_eq!(fresh.resolve_ref("main").await.unwrap().as_deref(), Some("run-2"));
+    assert_eq!(fresh.list_refs(Some("branch")).await.unwrap().len(), 1);
+    assert_eq!(fresh.keep_map().await.unwrap().0.get(&fn_new), Some(&fn_old));
+
+    // Deleting a ref makes its run unreachable.
+    fresh.delete_ref(&store, "refs/failed/run-fail", 500).await.unwrap();
+    let live2 = fresh.all_live_containers().await.unwrap();
+    assert!(!live2.contains(&fg_model::edge::edge_path(e3, g1)), "deleted failed ref is reclaimable");
 }
