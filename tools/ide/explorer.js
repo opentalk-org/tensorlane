@@ -14,7 +14,7 @@ window.FG_EXPLORER = (() => {
     jobId: null, table: null, offset: 0, limit: 50, sortBy: null, sortDir: "asc",
     data: null, cell: null, reqId: 0, filter: "", colW: {},
     insTab: "cell", insFmt: "auto", fullRowCache: {}, fullLoading: false,
-    sqlOpen: false, mode: "table", query: "", scope: "lane",
+    sqlOpen: false, sqlOnly: false, mode: "table", query: "", scope: "lane",
     lastQuery: "", lastScope: "lane", history: [], running: false,
   };
 
@@ -128,11 +128,11 @@ window.FG_EXPLORER = (() => {
     const sx = prevScroll?.scrollLeft || 0, sy = prevScroll?.scrollTop || 0;
     container.innerHTML = `<div class="exp-wrap">
       <div class="exp-bar">
-        <div class="exp-pills">${tblTabs}</div>
+        <div class="exp-pills">${st.sqlOnly ? '<span class="exp-cnt" style="font-weight:600;color:var(--fg)">SQL Console</span>' : tblTabs}</div>
         <div class="exp-actions">
           <input id="expFilter" class="exp-filter" type="search" placeholder="Filter…" value="${esc(st.filter)}" />
           ${statusMeta}
-          <button class="ghost${st.sqlOpen ? " active" : ""}" id="expSqlToggle">SQL</button>
+          ${st.sqlOnly ? "" : `<button class="ghost${st.sqlOpen ? " active" : ""}" id="expSqlToggle">SQL</button>`}
           <select id="expExport" class="exp-sel" title="Export rows"><option value="">Export</option><option value="csv">CSV</option><option value="json">JSON</option></select>
         </div>
       </div>
@@ -163,7 +163,8 @@ window.FG_EXPLORER = (() => {
     };
     const limEl = container.querySelector("#expLim");
     if (limEl) limEl.onchange = () => { st.limit = Number(limEl.value); st.offset = 0; st.cell = null; fetchAndPaint(container, jobId, syms, callbacks); };
-    container.querySelector("#expSqlToggle").onclick = () => {
+    const sqlTog = container.querySelector("#expSqlToggle");
+    if (sqlTog) sqlTog.onclick = () => {
       st.sqlOpen = !st.sqlOpen;
       if (st.sqlOpen && !st.query) st.query = st.table ? `SELECT * FROM "${st.table}" LIMIT 50` : SYS_TEMPLATES[0][1];
       paint(container, jobId, syms, callbacks);
@@ -264,6 +265,7 @@ window.FG_EXPLORER = (() => {
   }
 
   function render(container, jobId, syms, focusTable, focusSqlTable, callbacks) {
+    st.sqlOnly = false;
     const names = Object.keys(syms.tables || {});
     if (st.jobId !== jobId) {
       st.jobId = jobId; st.offset = 0; st.sortBy = null; st.cell = null; st.table = null; st.mode = "table"; st.fullRowCache = {}; st.filter = "";
@@ -286,5 +288,20 @@ window.FG_EXPLORER = (() => {
     fetchAndPaint(container, jobId, syms, callbacks);
   }
 
-  return { render };
+  function renderSql(container, jobId, syms, focusSqlTable, callbacks) {
+    st.sqlOnly = true; st.sqlOpen = true; st.mode = "sql";
+    if (jobId) st.jobId = jobId;
+    if (focusSqlTable) {
+      st.scope = jobId ? "lane" : "system";
+      st.table = focusSqlTable;
+      st.query = `SELECT * FROM "${focusSqlTable}" LIMIT 50`;
+      runSql(container, jobId || "", syms || { tables: {} }, callbacks);
+      return;
+    }
+    if (!st.query) { st.scope = "system"; st.query = SYS_TEMPLATES[0][1]; }
+    else if (!jobId) st.scope = "system";
+    paint(container, jobId || "", syms || { tables: {} }, callbacks);
+  }
+
+  return { render, renderSql };
 })();

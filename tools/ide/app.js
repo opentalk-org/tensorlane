@@ -3,10 +3,12 @@
   const { esc, renderCode, renderDiff, renderSampleHtml, buildHoverHtml, quickExtractSyms } = window.FG_EDITOR;
   const $ = (id) => document.getElementById(id);
 
-  const _sp = new URLSearchParams(location.search), _initView = _sp.get("view"), _initTab = _sp.get("tab") || "tlane";
+  const _sp = new URLSearchParams(location.search), _rawView = _sp.get("view"), _rawTab = _sp.get("tab") || "tlane";
+  const _initView = (_rawView === "dag" || _rawView === "data") ? "code" : (["assets", "code", "sql", "cache", "fleet"].includes(_rawView) ? _rawView : "code");
+  const _initTab = (_rawView === "dag" || _rawView === "data") ? _rawView : _rawTab;
   const state = {
     jobs: [], selectedId: _sp.get("job") || null, compareId: null, compareMode: false,
-    view: ["assets", "code", "dag", "data", "cache", "fleet"].includes(_initView) ? _initView : "code", focusAsset: _sp.get("asset") || null,
+    view: _initView, focusAsset: _sp.get("asset") || null,
     tab: _initTab.startsWith("py:") ? "tlane" : _initTab, initPyPath: _initTab.startsWith("py:") ? _initTab.slice(3) : null,
     pyTabs: [], drafts: {}, busyRun: false, planResult: null,
     filter: "", onlyLiveRuns: _sp.get("live") === "1", liveJobs: new Set(), find: "", inlayHints: true, codeLens: true, flashLine: Number(_sp.get("line")) || null, showSysJobs: _sp.get("sys") === "1",
@@ -122,10 +124,12 @@
       tvar: svg("var(--str)", '<line x1="4" y1="9" x2="20" y2="9"/><line x1="4" y1="15" x2="20" y2="15"/><line x1="10" y1="3" x2="8" y2="21"/><line x1="16" y1="3" x2="14" y2="21"/>'),
       py: svg("var(--fn)", '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>'),
       all: svg("currentColor", '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>'),
+      dag: svg("currentColor", '<circle cx="6" cy="6" r="3"/><circle cx="18" cy="12" r="3"/><circle cx="6" cy="18" r="3"/><path d="M9 6h3a3 3 0 0 1 3 3v3M9 18h3a3 3 0 0 0 3-3v-3"/>'),
+      data: svg("currentColor", '<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="9" x2="9" y2="21"/>'),
       meta: svg("currentColor", '<circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>'),
     };
     const files = job ? [{ id: "tlane", label: "pipeline.tlane", icon: ic.tlane }, { id: "trun", label: "pipeline.trun", icon: ic.trun }, ...(job.tvar ? [{ id: "tvar", label: "pipeline.tvar", icon: ic.tvar }] : []), ...state.pyTabs.map((t) => ({ id: t.id, label: t.name, icon: ic.py, closable: true }))] : [];
-    const views = job ? [{ id: "all", label: "All Code", icon: ic.all, view: true }, { id: "meta", label: "Info", icon: ic.meta, view: true }] : [];
+    const views = job ? [{ id: "all", label: "All Code", icon: ic.all, view: true }, { id: "dag", label: "Lineage", icon: ic.dag, view: true }, { id: "data", label: "Data", icon: ic.data, view: true }, { id: "meta", label: "Info", icon: ic.meta, view: true }] : [];
     const mk = (t) => `<div class="tab${t.view ? " tab-view" : ""}${state.view === "code" && state.tab === t.id ? " active" : ""}" data-tab="${esc(t.id)}">${t.icon}${esc(t.label)}${t.closable ? `<span class="tab-close" data-close="${esc(t.id)}">×</span>` : ""}</div>`;
     $("tabStrip").innerHTML = files.map(mk).join("") + (views.length ? '<span class="tab-sep"></span>' + views.map(mk).join("") : "");
     document.querySelectorAll(".tab").forEach((el) => {
@@ -155,7 +159,7 @@
     if (metaR) $("sbRight").textContent = metaR;
     if (state.view === "fleet") {
       window.FG_MONACO?.dispose();
-      return window.FG_FLEET.render($("mainStage"), state.liveData, state.liveState || window.FG_LIVE.getState(), { onToggleLive: () => window.FG_LIVE.toggle(), onRefresh: () => window.FG_LIVE.pollNow(), onOpenJob: (jid, v) => { state.selectedId = jid; state.view = v; render(); ensureInspect(jid); }, onCancelJob: (jid) => window.FG_LIVE.cancelJob(jid) });
+      return window.FG_FLEET.render($("mainStage"), state.liveData, state.liveState || window.FG_LIVE.getState(), { onToggleLive: () => window.FG_LIVE.toggle(), onRefresh: () => window.FG_LIVE.pollNow(), onOpenJob: (jid, v) => { state.selectedId = jid; state.view = "code"; state.tab = v === "dag" ? "dag" : "tlane"; render(); ensureInspect(jid); }, onCancelJob: (jid) => window.FG_LIVE.cancelJob(jid) });
     }
     if (state.view === "cache") {
       window.FG_MONACO?.dispose();
@@ -167,30 +171,30 @@
     [".runs-pane", "#resRuns", ".outline-pane"].forEach((s) => { document.querySelector(s).style.display = isAssets ? "none" : ""; });
     if (isAssets) {
       window.FG_MONACO?.dispose();
-      const go = (j, v, t) => { if (j) state.selectedId = j; state.view = v; state.focusDataTable = t || null; state.focusSqlTable = null; state.flashLine = null; state.planResult = null; render(); if (state.selectedId) ensureInspect(state.selectedId); };
-      return window.FG_ASSETS.render($("mainStage"), state.focusAsset, { onOpenJob: (j) => go(j, "code"), onBrowseData: (j, t) => go(j, "data", t), onTraceRow: (j, t, id) => window.FG_SQL.openTraceModal($("traceModal"), j, t, id), onSelectAsset: (n) => { state.focusAsset = n; syncUrl(); }, cacheSummary: () => state.cacheSummary, onHoverToken: (j, tok, ev) => { if (j && state.selectedId !== j) state.selectedId = j; handleHoverMove(tok ? { dataset: { kind: tok.kind, name: tok.name, table: tok.tbl }, _k: `${tok.kind}:${tok.tbl}:${tok.name}` } : null, ev); }, onHoverLeave: (now) => scheduleHideHover(now), onLens: (act, t, x) => handleLensClick({ dataset: { cl: act, target: t, kind: x?.kind, key: x?.key, pinned: x?.pinned ? "1" : "0" } }) });
+      const go = (j, t, tbl) => { if (j) state.selectedId = j; state.view = "code"; state.tab = t || "tlane"; state.focusDataTable = tbl || null; state.focusSqlTable = null; state.flashLine = null; state.planResult = null; render(); if (state.selectedId) ensureInspect(state.selectedId); };
+      return window.FG_ASSETS.render($("mainStage"), state.focusAsset, { onOpenJob: (j) => go(j, "tlane"), onBrowseData: (j, t) => go(j, "data", t), onTraceRow: (j, t, id) => window.FG_SQL.openTraceModal($("traceModal"), j, t, id), onSelectAsset: (n) => { state.focusAsset = n; syncUrl(); }, cacheSummary: () => state.cacheSummary, onHoverToken: (j, tok, ev) => { if (j && state.selectedId !== j) state.selectedId = j; handleHoverMove(tok ? { dataset: { kind: tok.kind, name: tok.name, table: tok.tbl }, _k: `${tok.kind}:${tok.tbl}:${tok.name}` } : null, ev); }, onHoverLeave: (now) => scheduleHideHover(now), onLens: (act, t, x) => handleLensClick({ dataset: { cl: act, target: t, kind: x?.kind, key: x?.key, pinned: x?.pinned ? "1" : "0" } }) });
+    }
+    if (state.view === "sql") {
+      window.FG_MONACO?.dispose();
+      window.FG_EXPLORER.renderSql($("mainStage"), job?.id || "", s, state.focusSqlTable, { onTraceRow: (tbl, rowId) => job && window.FG_SQL.openTraceModal($("traceModal"), job.id, tbl, rowId) });
+      state.focusSqlTable = null; return;
     }
     if (!job) { window.FG_MONACO?.dispose(); $("mainStage").innerHTML = '<div class="empty">Select a run to inspect.</div>'; return; }
-    if (state.view === "dag") {
-      window.FG_MONACO?.dispose();
-      if (!state.cacheSummary) loadCacheSummary();
+    if (state.tab === "tvar" && !job.tvar) state.tab = "tlane";
+    $("btnResetBuf").style.display = isDirty(job) ? "" : "none";
+    $("btnRunBuf").disabled = !job || state.busyRun;
+    if (state.tab === "dag") {
+      window.FG_MONACO?.dispose(); if (!state.cacheSummary) loadCacheSummary();
       if (state.inflightInspect[job.id] && !state.syms[job.id]) return;
       window.FG_DAG.render($("mainStage"), currentSyms(), state.focusDagNode, {
         onGotoLine: (ln) => jumpToLine("tlane", ln), onOpenPy: (p, l) => openPySource(p, l),
-        onOpenData: (tbl) => { state.focusDataTable = tbl; state.focusSqlTable = null; state.view = "data"; render(); },
-        onOpenSql: (tbl) => { state.focusSqlTable = tbl; state.focusDataTable = null; state.view = "data"; render(); },
+        onOpenData: (tbl) => { state.focusDataTable = tbl; state.focusSqlTable = null; state.view = "code"; state.tab = "data"; render(); },
+        onOpenSql: (tbl) => { state.focusSqlTable = tbl; state.focusDataTable = null; state.view = "sql"; render(); },
         onPinCache: async (cp, tbl) => { await window.FG_CACHE.postJson(cp.pinned ? "/api/cache/unpin" : "/api/cache/pin", { kind: cp.kind, key: cp.key, label: tbl }); await loadCacheSummary(); },
       }, state.cacheSummary, state.liveData, job.id);
       state.focusDagNode = null; return;
     }
-    if (state.view === "data") {
-      window.FG_MONACO?.dispose();
-      window.FG_EXPLORER.render($("mainStage"), job.id, currentSyms(), state.focusDataTable, state.focusSqlTable, { onTraceRow: (tbl, rowId) => window.FG_SQL.openTraceModal($("traceModal"), job.id, tbl, rowId) });
-      state.focusDataTable = null; state.focusSqlTable = null; return;
-    }
-    if (state.tab === "tvar" && !job.tvar) state.tab = "tlane";
-    $("btnResetBuf").style.display = isDirty(job) ? "" : "none";
-    $("btnRunBuf").disabled = !job || state.busyRun;
+    if (state.tab === "data") { window.FG_MONACO?.dispose(); window.FG_EXPLORER.render($("mainStage"), job.id, currentSyms(), state.focusDataTable, state.focusSqlTable, { onTraceRow: (tbl, rowId) => window.FG_SQL.openTraceModal($("traceModal"), job.id, tbl, rowId) }); state.focusDataTable = null; state.focusSqlTable = null; return; }
     if (state.tab === "all") { window.FG_MONACO?.dispose(); return window.FG_SANDBOX.renderAllCode($("mainStage"), job, currentSyms(), { onOpenPy: (p, l) => openPySource(p, l) }); }
     if (state.tab === "meta") { window.FG_MONACO?.dispose(); $("mainStage").innerHTML = renderMeta(job); return; }
     const pyTab = state.pyTabs.find((p) => p.id === state.tab);
@@ -266,9 +270,9 @@
   }
   function handleLensClick(cl) {
     const act = cl.dataset.cl, tgt = cl.dataset.target;
-    if (act === "preview") { state.focusDataTable = tgt; state.focusSqlTable = null; state.view = "data"; render(); }
-    else if (act === "dag") { state.focusDagNode = tgt; state.view = "dag"; render(); }
-    else if (act === "sql") { state.focusSqlTable = tgt; state.focusDataTable = null; state.view = "data"; render(); }
+    if (act === "preview") { state.focusDataTable = tgt; state.focusSqlTable = null; state.view = "code"; state.tab = "data"; render(); }
+    else if (act === "dag") { state.focusDagNode = tgt; state.view = "code"; state.tab = "dag"; render(); }
+    else if (act === "sql") { state.focusSqlTable = tgt; state.focusDataTable = null; state.view = "sql"; render(); }
     else if (act === "pin" && cl.dataset.key) window.FG_CACHE.postJson(cl.dataset.pinned === "1" ? "/api/cache/unpin" : "/api/cache/pin", { kind: cl.dataset.kind, key: cl.dataset.key, label: tgt }).then(() => loadCacheSummary());
   }
   $("hoverCard").addEventListener("mouseenter", () => clearTimeout(hideTimer));
@@ -283,15 +287,17 @@
       else $("sbRight").textContent = "No cached edge found to pin";
       return;
     }
-    if (lnk.dataset.openData) { state.focusDataTable = lnk.dataset.openData; state.focusSqlTable = null; state.view = "data"; render(); return; }
-    if (lnk.dataset.openSql) { state.focusSqlTable = lnk.dataset.openSql; state.focusDataTable = null; state.view = "data"; render(); return; }
-    if (lnk.dataset.openDag) { state.focusDagNode = lnk.dataset.openDag; state.view = "dag"; render(); return; }
+    if (lnk.dataset.openData) { state.focusDataTable = lnk.dataset.openData; state.focusSqlTable = null; state.view = "code"; state.tab = "data"; render(); return; }
+    if (lnk.dataset.openSql) { state.focusSqlTable = lnk.dataset.openSql; state.focusDataTable = null; state.view = "sql"; render(); return; }
+    if (lnk.dataset.openDag) { state.focusDagNode = lnk.dataset.openDag; state.view = "code"; state.tab = "dag"; render(); return; }
     if (lnk.dataset.goto === "py") openPySource(lnk.dataset.path, Number(lnk.dataset.line));
     else jumpToLine(lnk.dataset.goto === "tvar" ? "tvar" : "tlane", Number(lnk.dataset.line));
   });
   function openCommandPalette() {
     const s = currentSyms(), items = [
-      ...[["Code", "code", "1"], ["Graph", "dag", "2"], ["Data & SQL", "data", "3"], ["Cache", "cache", "4"], ["Fleet & Workers", "fleet", "5"]].map(([l, v, k]) => ({ label: `View: ${l}`, sub: k, run: () => { state.view = v; render(); } })),
+      ...[["Data Assets", "assets", "1"], ["Runs", "code", "2"], ["SQL Console", "sql", "3"], ["Cache", "cache", "4"], ["Fleet & Workers", "fleet", "5"]].map(([l, v, k]) => ({ label: `View: ${l}`, sub: k, run: () => { state.view = v; render(); } })),
+      { label: "Run Tab: Lineage", sub: "dag", run: () => { state.view = "code"; state.tab = "dag"; render(); } },
+      { label: "Run Tab: Data", sub: "data", run: () => { state.view = "code"; state.tab = "data"; render(); } },
       { label: "Check (--strict)", sub: "check", run: () => runBuf("check") }, { label: "Run Pipeline", sub: "run", run: () => runBuf("run") },
       { label: "Export Bundle (.zip)", sub: "zip", run: () => { const j = currentJob(); if (j) window.location.href = `/api/jobs/${encodeURIComponent(j.id)}/bundle`; } },
       { label: "Toggle Logs Drawer", sub: "logs", run: () => $("btnLogs").click() }, { label: "Toggle Errors Drawer", sub: "errors", run: () => $("btnErrors").click() },
@@ -309,7 +315,7 @@
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "j") { e.preventDefault(); $("btnDrawerToggle").click(); return; }
     if (e.key === "Escape") { $("hoverCard").style.display = "none"; $("traceModal").style.display = "none"; $("cmdModal").style.display = "none"; return; }
     if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
-    const map = { "1": "code", "2": "dag", "3": "data", "4": "cache", "5": "fleet" };
+    const map = { "1": "assets", "2": "code", "3": "sql", "4": "cache", "5": "fleet" };
     if (map[e.key]) { state.view = map[e.key]; render(); return; }
     if ((e.key === "j" || e.key === "k") && state.jobs.length) {
       const idx = Math.max(0, state.jobs.findIndex((x) => x.id === state.selectedId));
@@ -367,14 +373,8 @@
   $("btnDrawerToggle").onclick = () => window.FG_PANEL.toggle($("bottomPanel"), state.selectedId, { onToggle: syncDrawerBtns });
   const wb = document.querySelector(".workbench"), applySide = (c) => { wb.classList.toggle("side-collapsed", c); $("btnSideToggle").classList.toggle("active", !c); localStorage.setItem("fg_side_col", c ? "1" : "0"); };
   applySide(localStorage.getItem("fg_side_col") === "1"); $("btnSideToggle").onclick = () => applySide(!wb.classList.contains("side-collapsed"));
-  $("btnPin").onclick = async () => {
-    const j = currentJob(); if (!j) return;
-    try { const d = await window.FG_CACHE.postJson(j.pinned ? "/api/cache/unpin" : "/api/cache/pin", { kind: "job", key: j.id }); $("sbRight").textContent = d.pinned ? `Pinned ${j.id}` : `Unpinned ${j.id}`; state.cacheSummary = null; loadData(); } catch (err) { $("sbRight").textContent = `Pin error: ${err}`; }
-  };
-  $("btnTag").onclick = async () => {
-    const j = currentJob(); const tag = j && window.prompt(`Tag for ${j.id}:`, "v1"); if (!tag) return;
-    try { const r = await fetch(`/api/jobs/${encodeURIComponent(j.id)}/tag`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tag }) }); const d = await r.json(); $("sbRight").textContent = r.ok ? `Tagged ${j.id} as ${tag}` : `Tag failed: ${d.error}`; } catch (err) { $("sbRight").textContent = `Tag error: ${err}`; }
-  };
+  $("btnPin").onclick = async () => { const j = currentJob(); if (!j) return; try { const d = await window.FG_CACHE.postJson(j.pinned ? "/api/cache/unpin" : "/api/cache/pin", { kind: "job", key: j.id }); $("sbRight").textContent = d.pinned ? `Pinned ${j.id}` : `Unpinned ${j.id}`; state.cacheSummary = null; loadData(); } catch (err) { $("sbRight").textContent = `Pin error: ${err}`; } };
+  $("btnTag").onclick = async () => { const j = currentJob(); const tag = j && window.prompt(`Tag for ${j.id}:`, "v1"); if (!tag) return; try { const r = await fetch(`/api/jobs/${encodeURIComponent(j.id)}/tag`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tag }) }); const d = await r.json(); $("sbRight").textContent = r.ok ? `Tagged ${j.id} as ${tag}` : `Tag failed: ${d.error}`; } catch (err) { $("sbRight").textContent = `Tag error: ${err}`; } };
   $("btnSysJobs").onclick = () => { state.showSysJobs = !state.showSysJobs; $("btnSysJobs").classList.toggle("active", state.showSysJobs); renderRuns(); syncUrl(); };
   $("btnLiveTblRuns").classList.toggle("active", state.onlyLiveRuns);
   $("btnLiveTblRuns").onclick = () => { state.onlyLiveRuns = !state.onlyLiveRuns; $("btnLiveTblRuns").classList.toggle("active", state.onlyLiveRuns); renderRuns(); syncUrl(); };
@@ -390,7 +390,7 @@
       if (prevSig !== nextSig) loadData();
     }
     if (state.view === "fleet") renderStage();
-    else if (state.view === "dag") window.FG_DAG.updateLive(data);
+    else if (state.view === "code" && state.tab === "dag") window.FG_DAG.updateLive(data);
     if (ls.activeCount && window.FG_PANEL.isOpen() && state.selectedId) window.FG_PANEL.load($("bottomPanel"), state.selectedId);
   }
   if (window.FG_RESIZE) window.FG_RESIZE.initShell();
