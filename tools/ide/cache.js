@@ -56,7 +56,9 @@ window.FG_CACHE = (() => {
   function rollupRows(items, summary) {
     const buckets = new Map();
     for (const it of items) {
-      const grpKey = it.kind === "group" ? it.label : (it.label.includes(".") ? it.label.split(".").slice(0, -1).join(".") : it.label);
+      const grpKey = it.kind === "group"
+        ? String(it.label || "").split(".").pop()
+        : (it.label.includes(".") ? it.label.split(".").slice(0, -1).pop() : it.label);
       if (!buckets.has(grpKey)) buckets.set(grpKey, []);
       buckets.get(grpKey).push(it);
     }
@@ -100,7 +102,7 @@ window.FG_CACHE = (() => {
     const dur = fmtDur(it.cpu_s || 0, it.gpu_s || 0);
     const recompCell = isOrphan
       ? '<span class="cm-muted">Uncommitted</span>'
-      : (isGrp ? '<span class="cm-muted">Source data</span>' : `<div>${fmtUsd(it.recompute_usd)}</div>${dur ? `<div class="cm-sub">${esc(dur)}</div>` : ""}`);
+      : (isGrp ? `<span class="cm-muted">${esc(it.table_role || "Source")}</span>` : `<div>${fmtUsd(it.recompute_usd)}</div>${dur ? `<div class="cm-sub">${esc(dur)}</div>` : ""}`);
     const beCell = isGrp ? '<span class="cm-muted">—</span>' : `<div>${fmtDays(it.breakeven_days)}</div>${breakevenBar(it.breakeven_days)}`;
     const krCell = isGrp ? '<span class="cm-muted">—</span>' : `${Number(it.keep_ratio).toFixed(2)}×`;
     return `<tr class="${child ? "cm-child-row " : ""}${it.overdue && !it.protected ? "cm-row-overdue" : ""}">
@@ -175,8 +177,9 @@ window.FG_CACHE = (() => {
       if (r.edges.length) parts.push(`${r.edges.length} derived`);
       const dur = fmtDur(r.cpu_s, r.gpu_s);
       const hasEdges = r.edges.length > 0;
+      const grpRole = r.groups.find((g) => g.table_role)?.table_role || "Source";
       const recompCell = !hasEdges
-        ? '<span class="cm-muted">Source</span>'
+        ? `<span class="cm-muted">${esc(grpRole)}</span>`
         : `<div>${fmtUsd(r.recompute_usd)}</div>${dur ? `<div class="cm-sub">${esc(dur)}</div>` : ""}`;
       const beCell = !hasEdges ? '<span class="cm-muted">—</span>' : `<div>${fmtDays(r.breakeven_days)}</div>${breakevenBar(r.breakeven_days)}`;
       const krCell = !hasEdges ? '<span class="cm-muted">—</span>' : `${Number(r.keep_ratio).toFixed(2)}×`;
@@ -215,7 +218,7 @@ window.FG_CACHE = (() => {
           <div class="cm-mix-e" style="width:${pctE.toFixed(1)}%"></div>
         </div>
         <div class="cm-mix-leg">
-          <span><i class="cm-dot cm-mix-g"></i>Sources ${fmtBytes(summary.groups_bytes)} (${pctG.toFixed(0)}%)</span>
+          <span><i class="cm-dot cm-mix-g"></i>Table rows &amp; views ${fmtBytes(summary.groups_bytes)} (${pctG.toFixed(0)}%)</span>
           <span><i class="cm-dot cm-mix-e"></i>Derived ${fmtBytes(summary.edges_bytes)} (${pctE.toFixed(0)}%)</span>
           ${summary.blobs_bytes > 0 ? `<span><i class="cm-dot cm-mix-b"></i>Shared blobs ${fmtBytes(summary.blobs_bytes)} (${pctB.toFixed(0)}%)</span>` : ""}
         </div>

@@ -2,8 +2,45 @@
 
 from __future__ import annotations
 
+import contextlib
+import re
 from typing import Any
 from urllib.parse import parse_qs
+
+import fieldgraph as fg
+
+
+def _classify_table_roles(project: Any) -> dict[str, str]:
+    """Map short table names to `'SQL view'`, `'Table rows'`, or `'Source'` from latest `.tlane`."""
+    roles: dict[str, str] = {}
+    with contextlib.suppress(Exception):
+        q = (
+            "SELECT tlane FROM fg.jobs WHERE status IN ('succeeded', 'partial') "
+            "AND tlane IS NOT NULL AND tlane != '' ORDER BY started DESC LIMIT 4"
+        )
+        for row in project.sql(None, q).to_pylist():
+            src = str(row.get("tlane") or "")
+            if not src.strip():
+                continue
+            rep = fg.inspect_lane(src, None)
+            tbls = rep.get("tables") or {}
+            lines = src.splitlines()
+            ordered = sorted(tbls.items(), key=lambda kv: kv[1].get("line") or 0)
+            for idx, (tname, tinfo) in enumerate(ordered):
+                if tname in roles:
+                    continue
+                if tinfo.get("kind") == "view":
+                    roles[tname] = "SQL view"
+                    continue
+                has_row_op = any(c.get("name") == "_id" and c.get("op") for c in (tinfo.get("columns") or []))
+                start = max(0, int(tinfo.get("line") or 1) - 1)
+                end = int(ordered[idx + 1][1].get("line") or len(lines) + 1) - 1 if idx + 1 < len(ordered) else len(lines)
+                has_from_sql = bool(re.search(r"\bfrom\s+sql`", "\n".join(lines[start:end])))
+                if tinfo.get("sources") or has_row_op or has_from_sql:
+                    roles[tname] = "Table rows"
+                else:
+                    roles[tname] = "Source"
+    return roles
 
 
 def dispatch_cache_get(
@@ -17,7 +54,13 @@ def dispatch_cache_get(
         for k in ("storage_usd_per_gb_month", "cpu_usd_per_hr", "gpu_usd_per_hr")
         if qs.get(k)
     }
-    return 200, project.cache.summary(pricing=ov or None)
+    summary = project.cache.summary(pricing=ov or None)
+    roles = _classify_table_roles(project)
+    for it in summary.get("items") or []:
+        if it.get("kind") == "group":
+            short = str(it.get("label") or "").split(".")[-1]
+            it["table_role"] = roles.get(short, "Source")
+    return 200, summary
 
 
 def _opt_float(body: dict[str, Any], key: str) -> float | None:
