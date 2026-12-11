@@ -307,19 +307,24 @@ pub(crate) fn unsettle(plan: &Plan, targets: &[Target], settled: &mut [bool]) {
     }
 }
 
-/// Whether each target takes a value another target computes, so it waits for its commit (`later`).
+/// Whether each target takes a value another target computes, or columns on a view being rewritten.
 pub(crate) fn waiting(plan: &Plan, targets: &[Target]) -> Vec<bool> {
     use fg_logic::ir::{Name, Node, Param};
     let computed = |v: &String, i: usize| {
         targets.iter().enumerate().any(|(j, t)| j != i && t.names.contains(&Name::Value(v.clone())))
     };
+    let rewriting = |tbl: &str, i: usize| {
+        targets.iter().enumerate().any(|(j, t)| j != i && t.names.contains(&Name::View(tbl.to_owned())))
+    };
     let takes = |i: usize, n: &Name| {
-        plan.graph
-            .nodes
-            .get(n)
-            .into_iter()
-            .flat_map(Node::leaves)
-            .any(|p| matches!(p, Param::Value { value, .. } if computed(value, i)))
+        matches!(n, Name::Column { table, .. } if rewriting(table, i))
+            || plan
+                .graph
+                .nodes
+                .get(n)
+                .into_iter()
+                .flat_map(Node::leaves)
+                .any(|p| matches!(p, Param::Value { value, .. } if computed(value, i)))
     };
     (0..targets.len()).map(|i| targets[i].names.iter().any(|n| takes(i, n))).collect()
 }
@@ -351,6 +356,14 @@ pub(crate) fn split(plan: &Plan, names: Vec<fg_logic::ir::Name>) -> Vec<Vec<fg_l
         || names.iter().any(|n| matches!(plan.graph.nodes.get(n), Some(Node::Rows { by: Some(_), .. })));
     let committed =
         names.iter().find_map(Name::table).is_some_and(|t| plan.heads.get(t).is_some_and(|h| h.1.is_some()));
+    if committed && names.iter().any(|n| matches!(n, Name::View(_))) {
+        let extra: Vec<_> = names
+            .iter()
+            .filter(|n| matches!(n, Name::Column { .. }) && !waits.contains(n))
+            .cloned()
+            .collect();
+        waits.extend(extra);
+    }
     let reads_col = |n: &Name| {
         plan.graph.nodes.get(n).is_some_and(|node| {
             node.params().values().any(|p| match p {
