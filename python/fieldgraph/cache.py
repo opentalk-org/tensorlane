@@ -152,11 +152,12 @@ def trace_row(
 ) -> dict[str, Any]:
     """Return `{table, id, row, errors, logs}` for one row using bound SQL parameters."""
     qt = '"' + target.replace('"', '""') + '"'
-    cands = [resolve_lane_arg(project, lane)]
+    cands: list[str] = []
     if lane.startswith("job:"):
-        remapped = resolve_lane_arg(project, lane, remap_project=True)
-        if remapped not in cands:
-            cands.append(remapped)
+        cands.append(resolve_lane_arg(project, lane, remap_project=True))
+    plain = resolve_lane_arg(project, lane)
+    if plain not in cands:
+        cands.append(plain)
     rows: list[dict[str, Any]] = []
     for lp in cands:
         try:
@@ -223,11 +224,12 @@ def sample_target(
     sort_dir: str = "asc",
 ) -> dict[str, Any]:
     """Unified preview for both SQL tables and scalar `$=` Value nodes."""
-    cands = [resolve_lane_arg(project, lane)]
+    cands: list[str] = []
     if lane.startswith("job:"):
-        remapped = resolve_lane_arg(project, lane, remap_project=True)
-        if remapped not in cands:
-            cands.append(remapped)
+        cands.append(resolve_lane_arg(project, lane, remap_project=True))
+    plain = resolve_lane_arg(project, lane)
+    if plain not in cands:
+        cands.append(plain)
     qt = '"' + target.replace('"', '""') + '"'
     lim, off, cap = max(1, min(limit, 200)), max(0, offset), max(4, min(max_len, 4000))
     lp, total, last_err = cands[0], 0, ""

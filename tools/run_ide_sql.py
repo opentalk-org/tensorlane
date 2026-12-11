@@ -76,10 +76,10 @@ def run_sql_query(
     if scope != "system" and job is not None:
         jid = f"job:{job['id']}"
         try:
-            cands = [resolve_lane_arg(project, jid)]
-            remapped = resolve_lane_arg(project, jid, remap_project=True)
-            if remapped not in cands:
-                cands.append(remapped)
+            cands = [resolve_lane_arg(project, jid, remap_project=True)]
+            plain = resolve_lane_arg(project, jid)
+            if plain not in cands:
+                cands.append(plain)
         except Exception as exc:  # noqa: BLE001
             if scope != "auto":
                 return {"error": str(exc)}
