@@ -16,7 +16,7 @@ use lance::deps::datafusion as df;
 use object_store::path::Path;
 use std::{
     collections::{BTreeMap, HashMap},
-    ops::{Range, RangeInclusive},
+    ops::Range,
     sync::{Arc, Mutex, OnceLock},
 };
 #[derive(Clone, Debug, Default)]
@@ -78,13 +78,39 @@ fn apply_commit_op(tables: &mut HashMap<String, GroupMap>, op: &CommitOp) {
     }
 }
 
-async fn fetch_commits(store: &Store, range: RangeInclusive<u64>) -> Result<Vec<(u64, Vec<CommitOp>)>> {
-    let mut out = Vec::new();
-    for seq in range {
-        let Some(bytes) = store.get_opt(&Path::from(commit_path(seq))).await? else { continue };
+async fn fetch_commits_after(store: &Store, after: u64) -> Result<Vec<(u64, Vec<CommitOp>)>> {
+    let (mut out, mut seq) = (Vec::new(), after + 1);
+    while let Some(bytes) = store.get_opt(&Path::from(commit_path(seq))).await? {
         out.push((seq, commit::decode_commit(&bytes)?.ops));
+        seq += 1;
     }
     Ok(out)
+}
+
+async fn sync_cache(store: &Store, store_key: &str, min_seq: Option<u64>) -> Result<()> {
+    let cache = COMMIT_CACHE.get_or_init(Default::default);
+    let have = cache.lock().unwrap().get(store_key).map_or(0, |c| c.last_seq);
+    if min_seq.is_some_and(|v| v <= have) {
+        return Ok(());
+    }
+    let fetched = fetch_commits_after(store, have).await?;
+    let mut all = cache.lock().unwrap();
+    let entry = all.entry(store_key.to_owned()).or_default();
+    for (seq, ops) in fetched {
+        if seq > entry.last_seq {
+            ops.iter().for_each(|op| apply_commit_op(&mut entry.tables, op));
+            entry.ops.insert(seq, ops);
+            entry.last_seq = seq;
+        }
+    }
+    Ok(())
+}
+
+fn source_name(store_key: &str, table: TableId) -> String {
+    SOURCE_NAMES
+        .get()
+        .and_then(|m| m.lock().unwrap().get(&(store_key.to_owned(), table)).cloned())
+        .unwrap_or_else(|| format!("t{}", table.0))
 }
 
 pub(super) async fn table_groups(
@@ -95,30 +121,19 @@ pub(super) async fn table_groups(
     if v == 0 {
         return Ok(vec![]);
     }
-    let store_key = format!("{store:?}");
-    let src = SOURCE_NAMES
-        .get()
-        .and_then(|m| m.lock().unwrap().get(&(store_key.clone(), table)).cloned())
-        .unwrap_or_else(|| format!("t{}", table.0));
+    let (store_key, src) = (format!("{store:?}"), source_name(&format!("{store:?}"), table));
     let map = if store_key.contains("memory://") {
         let mut tables = HashMap::new();
-        for (_, ops) in fetch_commits(store, 1..=v).await? {
-            ops.iter().for_each(|op| apply_commit_op(&mut tables, op));
+        for (cseq, ops) in fetch_commits_after(store, 0).await? {
+            if cseq <= v {
+                ops.iter().for_each(|op| apply_commit_op(&mut tables, op));
+            }
         }
         tables.remove(&src).unwrap_or_default()
     } else {
-        let cache = COMMIT_CACHE.get_or_init(Default::default);
-        let have = cache.lock().unwrap().get(&store_key).map_or(0, |c| c.last_seq);
-        let fetched = if v > have { fetch_commits(store, (have + 1)..=v).await? } else { vec![] };
-        let mut all = cache.lock().unwrap();
-        let entry = all.entry(store_key).or_default();
-        for (seq, ops) in fetched {
-            if seq > entry.last_seq {
-                ops.iter().for_each(|op| apply_commit_op(&mut entry.tables, op));
-                entry.ops.insert(seq, ops);
-                entry.last_seq = seq;
-            }
-        }
+        sync_cache(store, &store_key, Some(v)).await?;
+        let all = COMMIT_CACHE.get_or_init(Default::default).lock().unwrap();
+        let Some(entry) = all.get(&store_key) else { return Ok(vec![]) };
         if v >= entry.last_seq {
             entry.tables.get(&src).cloned().unwrap_or_default()
         } else {
@@ -149,12 +164,33 @@ pub(crate) async fn fragment_deletes(store: &Store, table: TableId, v: u64, fid:
     if v == 0 {
         return Ok(vec![]);
     }
-    for (f, _, d) in table_groups(store, table, v).await? {
-        if f == fid {
-            return deleted_offsets(store, &d).await;
+    let store_key = format!("{store:?}");
+    let src = source_name(&store_key, table);
+    let mut del = DelBitmap::Empty;
+    let fallback = format!("t{}", table.0);
+    let mut apply = |cseq: u64, ops: &[CommitOp]| {
+        for op in ops {
+            if let CommitOp::DeleteRows { source_id, seq, del_seq, added_offsets, spilled_hash } = op
+                && (*source_id == src || src == fallback)
+                && *seq == fid.0
+                && (if *del_seq > 0 { *del_seq <= v } else { cseq <= v })
+            {
+                merge_del(&mut del, added_offsets, *spilled_hash);
+            }
+        }
+    };
+    if store_key.contains("memory://") {
+        for (cseq, ops) in fetch_commits_after(store, 0).await? {
+            apply(cseq, &ops);
+        }
+    } else {
+        sync_cache(store, &store_key, None).await?;
+        let all = COMMIT_CACHE.get_or_init(Default::default).lock().unwrap();
+        if let Some(entry) = all.get(&store_key) {
+            entry.ops.iter().for_each(|(&cseq, ops)| apply(cseq, ops));
         }
     }
-    Ok(vec![])
+    deleted_offsets(store, &del).await
 }
 
 pub(crate) async fn table_schema(store: &Store, table: TableId, v: u64) -> Result<SchemaRef> {

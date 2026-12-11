@@ -304,15 +304,21 @@ pub(crate) async fn hydrate_from_sources(pool: &sqlx::SqlitePool) -> Result<crat
     use sqlx::Row;
     let mut mem = crate::catalog_put::SessionMem::default();
     let rows = sqlx::query(
-        "SELECT source_id, seq, group_hash, row_count, ext_meta FROM sources ORDER BY source_id, seq",
+        "SELECT source_id, seq, group_hash, row_count, ext_meta, del_seq FROM sources ORDER BY source_id, seq",
     )
     .fetch_all(pool)
     .await
     .map_err(|e| fg_model::Error::Failed(format!("hydrate_sources: {e}")))?;
     let (mut next_id, mut by_src) = (1u64, std::collections::BTreeMap::new());
     for r in rows {
-        let (src, seq, gh, rc, ext_meta): (String, u64, String, u64, Option<String>) =
-            (r.get(0), r.get::<i64, _>(1) as u64, r.get(2), r.get::<i64, _>(3) as u64, r.get(4));
+        let (src, seq, gh, rc, ext_meta, del_seq): (String, u64, String, u64, Option<String>, u64) = (
+            r.get(0),
+            r.get::<i64, _>(1) as u64,
+            r.get(2),
+            r.get::<i64, _>(3) as u64,
+            r.get(4),
+            r.get::<i64, _>(5).max(0) as u64,
+        );
         let tid = *by_src.entry(src.clone()).or_insert_with(|| {
             let id = TableId(next_id);
             next_id += 1;
@@ -360,14 +366,15 @@ pub(crate) async fn hydrate_from_sources(pool: &sqlx::SqlitePool) -> Result<crat
             extra,
             span: String::new(),
         });
-        mem.put_head(Head { table_id: tid, version: 1, lance: 1 });
+        let hv = mem.heads.get(&tid).map_or(1, |h| h.version).max(del_seq.max(1));
+        mem.put_head(Head { table_id: tid, version: hv, lance: hv });
         mem.put_version(Version {
             table_id: tid,
-            version: 1,
+            version: hv,
             job: None,
             committed: crate::jobs::now(),
             rows: rc,
-            lance: 1,
+            lance: hv,
             kind: VersionKind::Edit,
             round: None,
         });
