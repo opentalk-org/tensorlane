@@ -130,6 +130,11 @@ pub(crate) fn ref_group_key(table: TableId, f: &FileRef) -> Key {
 }
 
 pub(crate) async fn read_fragment_file(store: &Store, f: &File) -> Result<RecordBatch> {
+    if let Some(sr) = f.source_ref().filter(|s| s.virtual_copy) {
+        return fg_store::lancefile::read_virtual_batch(store, f.id, &sr, None)
+            .await?
+            .ok_or_else(|| Error::Corrupt("empty virtual fragment".into()));
+    }
     one_batch(store::read_group(store, file_group_key(f)).await?)
 }
 
@@ -343,6 +348,64 @@ pub(crate) fn reg_versions(
 
 pub(crate) fn edge_key(table: TableId, file: FileId) -> Key {
     Key::derive(Domain::Cell, &[&table.0.to_le_bytes(), &file.0.to_le_bytes()])
+}
+
+pub(crate) async fn writer_unchanged(
+    catalog: &crate::catalog::Catalog,
+    plan: &crate::facts::Plan,
+    (t, source, rank): (TableId, &str, i64),
+    active_ranks: &std::collections::BTreeSet<i64>,
+    run: &fg_model::rpc::RunOptions,
+) -> Result<bool> {
+    if plan.selection.run.iter().any(|n| {
+        n.table() == Some(source) && crate::options::refreshes(&plan.graph, std::slice::from_ref(n), run)
+    }) {
+        return Ok(false);
+    }
+    let (Some(src_id), Some(dst_head)) = (catalog.table_id(source).await?, catalog.head(t).await?) else {
+        return Ok(false);
+    };
+    let Some(src_head) = catalog.head(src_id).await? else { return Ok(false) };
+    let (src_files, dst_files) =
+        futures::try_join!(catalog.files(src_id, src_head), catalog.files(t, dst_head))?;
+    if src_files.iter().any(|f| f.id != f.fragment && f.retired.is_none()) {
+        return Ok(false);
+    }
+    let del_rows = sqlx::query("SELECT COUNT(*) FROM sources WHERE source_id = ?1 AND del_seq > 0")
+        .bind(catalog.source_id(src_id))
+        .fetch_one(catalog.ve().pool())
+        .await
+        .map_err(|e| Error::Failed(format!("writer_unchanged del_seq: {e}")))?;
+    if sqlx::Row::get::<i64, _>(&del_rows, 0) > 0 {
+        return Ok(false);
+    }
+    let phys_group = |f: &File| {
+        if let Some(sr) = f.source_ref().filter(|s| s.virtual_copy) {
+            return sr.source_group;
+        }
+        if let Some(meta) = fg_store::ext_parquet::parse_ext(f)
+            && let Ok(k) = meta.group_hash.parse::<Key>()
+        {
+            return k;
+        }
+        file_group_key(f)
+    };
+    let src_set: std::collections::BTreeSet<_> = src_files
+        .iter()
+        .filter(|f| f.id == f.fragment && f.retired.is_none())
+        .map(|f| (f.id, phys_group(f)))
+        .collect();
+    let mut dst_set = std::collections::BTreeSet::new();
+    for f in dst_files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()) {
+        let Some(sr) = f.source_ref().filter(|s| s.virtual_copy) else { return Ok(false) };
+        if !active_ranks.contains(&sr.rank) {
+            return Ok(false);
+        }
+        if sr.source_name == source && sr.rank == rank {
+            dst_set.insert((sr.source_file, sr.source_group));
+        }
+    }
+    Ok(src_set == dst_set)
 }
 
 pub(crate) use crate::gc::fold_ve_edge;

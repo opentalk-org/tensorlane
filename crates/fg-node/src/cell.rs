@@ -280,6 +280,10 @@ impl Driver for Cell {
             match ev.msg {
                 Msg::Rows { batch, file } => {
                     sink.read(&[file]);
+                    if let Some(n) = sink.publisher.local_rows(file) {
+                        let mut out = shared.out.lock().unwrap();
+                        out.writers.iter_mut().flatten().for_each(|w| w.add_rows(file, n));
+                    }
                     crate::storage::prefetch_blobs(&sink.store, &batch);
                     let mut start = sink.starting.take();
                     let (probe, mut at) = (shared.columns[0].probed(&batch).await?, 0);

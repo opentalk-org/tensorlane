@@ -330,3 +330,101 @@ pub async fn probe_lsm_slices_indexed(
     }
     Ok(out)
 }
+
+/// Applies `Writer` virtual-forwarding steps (`[rank] ++ _pos`, `"{source}/{_id}"`, `_parent`, `_source`)
+/// lazily to a physical source batch without duplicating its Lance group file.
+pub fn apply_virtual_steps(
+    mut batch: RecordBatch,
+    steps: &[fg_model::part::VirtualStep],
+) -> Result<RecordBatch> {
+    use arrow_array::{ArrayRef, ListArray, StringArray, cast::AsArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use fg_model::ids::Pos;
+    for step in steps {
+        let schema = batch.schema();
+        let skip = |n: &str| {
+            n == "_rowaddr" || (n.starts_with("__fg_") && n != "__fg_h") || n == "_source" || n == "_parent"
+        };
+        let (mut fields, mut cols): (Vec<Arc<Field>>, Vec<ArrayRef>) = (vec![], vec![]);
+        for (f, c) in schema.fields().iter().zip(batch.columns()).filter(|(f, _)| !skip(f.name())) {
+            let c = match f.name().as_str() {
+                "_pos" => {
+                    let list = c
+                        .as_any()
+                        .downcast_ref::<ListArray>()
+                        .ok_or_else(|| fg_model::Error::Invalid("_pos is not a position list".into()))?;
+                    let pos: Vec<Pos> = Pos::from_arrow(list)?
+                        .into_iter()
+                        .map(|p| Pos([&[step.rank][..], &p.0].concat()))
+                        .collect();
+                    Arc::new(Pos::to_arrow(&pos)) as ArrayRef
+                }
+                "_id" => {
+                    fields.push(Arc::new(Field::new("_parent", DataType::Utf8, true)));
+                    cols.push(c.clone());
+                    let ids = c
+                        .as_string::<i32>()
+                        .iter()
+                        .map(|id| id.map(|id| format!("{}/{id}", step.source_name)));
+                    Arc::new(StringArray::from_iter(ids)) as ArrayRef
+                }
+                _ => c.clone(),
+            };
+            fields.push(f.clone());
+            cols.push(c);
+        }
+        let n = batch.num_rows();
+        fields.push(Arc::new(Field::new("_source", DataType::Utf8, true)));
+        cols.push(Arc::new(StringArray::from_iter_values(std::iter::repeat_n(&step.source_name, n))));
+        let opts = arrow_array::RecordBatchOptions::new().with_row_count(Some(n));
+        batch = RecordBatch::try_new_with_options(Arc::new(Schema::new(fields)), cols, &opts)?;
+    }
+    Ok(batch)
+}
+
+/// Reads a zero-copy virtual `Writer` fragment (Lance group or `ext_parquet`) and applies its
+/// `VirtualStep` transforms lazily. Returns `Ok(None)` if an `ext_parquet` shard has 0 rows.
+pub async fn read_virtual_batch(
+    store: &Store,
+    fid: fg_model::ids::FileId,
+    sr: &fg_model::part::SourceRef,
+    offsets: Option<&[u32]>,
+) -> Result<Option<RecordBatch>> {
+    use futures::{StreamExt, TryStreamExt};
+    use lance::deps::datafusion::arrow::compute::{concat_batches, take_record_batch};
+    let raw = if let Some(ext_json) = sr.ext_parquet_json.as_deref() {
+        let meta: crate::ext_parquet::ExtMeta =
+            serde_json::from_str(ext_json).map_err(|e| fg_model::Error::Corrupt(e.to_string()))?;
+        let sc = crate::ext_parquet::table_schema(&meta)?;
+        let proj: Vec<String> = sc.fields().iter().map(|f| f.name().clone()).collect();
+        let ext_fid = sr.ext_parquet_fid.unwrap_or(fid);
+        let bs: Vec<RecordBatch> = crate::ext_parquet::stream_shard(meta, ext_fid, proj, None)
+            .await?
+            .map(|r| r.map_err(|e| fg_model::Error::Failed(e.to_string())))
+            .try_collect()
+            .await?;
+        if bs.is_empty() {
+            return Ok(None);
+        }
+        let b = if bs.len() == 1 {
+            bs.into_iter().next().unwrap()
+        } else {
+            concat_batches(&bs[0].schema(), &bs)?
+        };
+        match offsets {
+            Some(offs) => {
+                take_record_batch(&b, &arrow_array::UInt32Array::from_iter_values(offs.iter().copied()))?
+            }
+            None => b,
+        }
+    } else if let Some(offs) = offsets {
+        crate::store::take_group_rows(store, sr.source_group, offs, &[]).await?
+    } else {
+        let bs = crate::store::read_group(store, sr.source_group).await?;
+        if bs.is_empty() {
+            return Ok(None);
+        }
+        if bs.len() == 1 { bs.into_iter().next().unwrap() } else { concat_batches(&bs[0].schema(), &bs)? }
+    };
+    Ok(Some(apply_virtual_steps(raw, &sr.steps)?))
+}

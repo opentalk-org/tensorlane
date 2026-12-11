@@ -167,3 +167,270 @@ async fn a_view_reads_the_cell_an_update_recomputes() {
     let got = texts(&p, "SELECT CAST(v AS VARCHAR) FROM o ORDER BY _pos").await;
     assert_eq!(got, ["1", "12", "3", "4"]);
 }
+
+fn int_rows(prefix: &str, r: std::ops::Range<i64>) -> RecordBatch {
+    let id: ArrayRef = Arc::new(StringArray::from_iter_values(r.clone().map(|i| format!("{prefix}{i}"))));
+    let x: ArrayRef = Arc::new(Int64Array::from_iter_values(r));
+    RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap()
+}
+
+async fn active_frags(s: &TempStore, table: &str) -> Vec<fg_model::record::File> {
+    let cat = Catalog::open(s.dir.path().join("catalog.sqlite").to_str().unwrap()).await.unwrap();
+    let tid = cat.table_id(table).await.unwrap().unwrap();
+    let head = cat.head(tid).await.unwrap().unwrap();
+    cat.files(tid, head)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|f| f.id == f.fragment && f.retired.is_none())
+        .collect()
+}
+
+#[tokio::test]
+async fn writer_virtual_zero_copy_and_settlement_on_rerun() {
+    let (s, p) = open("writer_virtual_zero_copy_and_settlement_on_rerun").await;
+    p.define("s1", int_rows("a", 0..3)).await.unwrap();
+    p.define("s2", int_rows("b", 10..13)).await.unwrap();
+    let src_groups: std::collections::BTreeSet<_> = active_frags(&s, "s1")
+        .await
+        .into_iter()
+        .chain(active_frags(&s, "s2").await)
+        .filter_map(|f| f.group_hash())
+        .collect();
+
+    let mut g = GraphSpec::default();
+    g.write("combined", "s1");
+    g.write("combined", "s2");
+    g.column("combined", "y", &OpSpec::new("inc", Key([7; 16]), "rust-test", "inc"), &["x"]);
+
+    let j1 = p.run(&g).await.unwrap();
+    assert_eq!(p.wait(&j1).await.unwrap(), JobState::Succeeded);
+
+    let c_frags = active_frags(&s, "combined").await;
+    assert_eq!(c_frags.len(), 2);
+    for f in &c_frags {
+        assert_eq!(f.size, 0, "virtual Writer fragment must write 0 bytes");
+        let sr = f.source_ref().expect("virtual Writer must record SourceRef");
+        assert!(sr.virtual_copy, "expected virtual_copy=true");
+        assert!(src_groups.contains(&sr.source_group), "must reference existing source group_hash");
+    }
+
+    let got =
+        texts(&p, "SELECT _id || ':' || _source || ':' || CAST(y AS VARCHAR) FROM combined ORDER BY _pos")
+            .await;
+    assert_eq!(
+        got,
+        ["s1/a0:s1:1", "s1/a1:s1:2", "s1/a2:s1:3", "s2/b10:s2:11", "s2/b11:s2:12", "s2/b12:s2:13"]
+    );
+
+    let calls_after_j1: i64 =
+        texts(&p, "SELECT CAST(count(*) AS VARCHAR) FROM fg.calls").await[0].parse().unwrap();
+    assert!(calls_after_j1 > 0);
+
+    // Run #2 with zero changes must settle with 0 new calls and 0 new versions on `combined`.
+    let v_before =
+        texts(&p, "SELECT CAST(max(version) AS VARCHAR) FROM fg.versions WHERE table_name = 'combined'")
+            .await;
+    let j2 = p.run(&g).await.unwrap();
+    assert_eq!(
+        p.wait(&j2).await.unwrap(),
+        JobState::Succeeded,
+        "{:?}",
+        texts(&p, "SELECT message FROM fg.errors").await
+    );
+    let v_after =
+        texts(&p, "SELECT CAST(max(version) AS VARCHAR) FROM fg.versions WHERE table_name = 'combined'")
+            .await;
+    let calls_after_j2: i64 =
+        texts(&p, "SELECT CAST(count(*) AS VARCHAR) FROM fg.calls").await[0].parse().unwrap();
+    assert_eq!(calls_after_j2, calls_after_j1, "settled rerun must make 0 new op calls");
+    assert_eq!(v_after, v_before, "unchanged Writer table must settle without advancing version");
+}
+
+#[tokio::test]
+async fn writer_incremental_add_source_preserves_existing_fragments() {
+    let (s, p) = open("writer_incremental_add_source_preserves_existing_fragments").await;
+    p.define("s1", int_rows("a", 0..3)).await.unwrap();
+    p.define("s2", int_rows("b", 10..13)).await.unwrap();
+    p.define("s3", int_rows("c", 20..22)).await.unwrap();
+
+    let mut g = GraphSpec::default();
+    g.write("combined", "s1");
+    g.write("combined", "s2");
+    g.column("combined", "y", &OpSpec::new("inc", Key([8; 16]), "rust-test", "inc"), &["x"]);
+    let j1 = p.run(&g).await.unwrap();
+    assert_eq!(p.wait(&j1).await.unwrap(), JobState::Succeeded);
+    let fids_j1: std::collections::BTreeSet<_> =
+        active_frags(&s, "combined").await.into_iter().map(|f| f.id).collect();
+    assert_eq!(fids_j1.len(), 2);
+
+    // Add s3 to the union: s1 & s2 fragment FileIds must be preserved (not voided/re-copied).
+    let mut g2 = GraphSpec::default();
+    g2.write("combined", "s1");
+    g2.write("combined", "s2");
+    g2.write("combined", "s3");
+    g2.column("combined", "y", &OpSpec::new("inc", Key([8; 16]), "rust-test", "inc"), &["x"]);
+    let j2 = p.run(&g2).await.unwrap();
+    assert_eq!(
+        p.wait(&j2).await.unwrap(),
+        JobState::Succeeded,
+        "{:?}",
+        texts(&p, "SELECT message FROM fg.errors").await
+    );
+    let frags_j2 = active_frags(&s, "combined").await;
+    assert_eq!(frags_j2.len(), 3);
+    for f in &frags_j2 {
+        assert_eq!(f.size, 0, "all fragments of combined must be zero-copy virtual");
+    }
+    let fids_j2: std::collections::BTreeSet<_> = frags_j2.into_iter().map(|f| f.id).collect();
+    assert!(
+        fids_j1.is_subset(&fids_j2),
+        "existing s1/s2 fragment FileIds {fids_j1:?} must stay active in {fids_j2:?}"
+    );
+
+    let got = texts(&p, "SELECT _id || ':' || CAST(y AS VARCHAR) FROM combined ORDER BY _pos").await;
+    assert_eq!(
+        got,
+        ["s1/a0:1", "s1/a1:2", "s1/a2:3", "s2/b10:11", "s2/b11:12", "s2/b12:13", "s3/c20:21", "s3/c21:22"]
+    );
+    let j2_rows: i64 = texts(
+        &p,
+        &format!("SELECT CAST(coalesce(sum(rows_out), 0) AS VARCHAR) FROM fg.calls WHERE job = '{j2}'"),
+    )
+    .await[0]
+        .parse()
+        .unwrap();
+    assert_eq!(j2_rows, 2, "adding s3 should only compute inc for s3's 2 rows");
+}
+
+#[tokio::test]
+async fn writer_nested_virtual_from_preserves_zero_copy() {
+    let (s, p) = open("writer_nested_virtual_from_preserves_zero_copy").await;
+    p.define("s1", int_rows("a", 0..3)).await.unwrap();
+    let s1_group = active_frags(&s, "s1").await[0].group_hash().unwrap();
+
+    let mut g = GraphSpec::default();
+    g.write("mid", "s1");
+    let j1 = p.run(&g).await.unwrap();
+    assert_eq!(p.wait(&j1).await.unwrap(), JobState::Succeeded);
+
+    let mut g2 = GraphSpec::default();
+    g2.write("mid", "s1");
+    g2.write("top", "mid");
+    let j2 = p.run(&g2).await.unwrap();
+    assert_eq!(
+        p.wait(&j2).await.unwrap(),
+        JobState::Succeeded,
+        "{:?}",
+        texts(&p, "SELECT message FROM fg.errors").await
+    );
+
+    let top_frags = active_frags(&s, "top").await;
+    assert_eq!(top_frags.len(), 1);
+    assert_eq!(top_frags[0].size, 0, "nested virtual Writer must write 0 bytes");
+    let sr = top_frags[0].source_ref().expect("top must have SourceRef");
+    assert!(sr.virtual_copy && sr.source_group == s1_group && sr.steps.len() == 2);
+
+    let got = texts(
+        &p,
+        "SELECT _id || '|' || _parent || '|' || _source || '|' || CAST(x AS VARCHAR) FROM top ORDER BY _pos",
+    )
+    .await;
+    assert_eq!(got, ["mid/s1/a0|s1/a0|mid|0", "mid/s1/a1|s1/a1|mid|1", "mid/s1/a2|s1/a2|mid|2"]);
+}
+
+#[tokio::test]
+async fn writer_source_delete_and_append_then_settle() {
+    let (_s, p) = open("writer_source_delete_and_append_then_settle").await;
+    p.define("s1", int_rows("a", 0..3)).await.unwrap();
+    let mut g = GraphSpec::default();
+    g.write("combined", "s1");
+    g.column("combined", "y", &OpSpec::new("inc", Key([9; 16]), "rust-test", "inc"), &["x"]);
+
+    let j1 = p.run(&g).await.unwrap();
+    assert_eq!(p.wait(&j1).await.unwrap(), JobState::Succeeded);
+    assert_eq!(
+        texts(&p, "SELECT _id || ':' || CAST(y AS VARCHAR) FROM combined ORDER BY _pos").await,
+        ["s1/a0:1", "s1/a1:2", "s1/a2:3"]
+    );
+
+    p.rpc(
+        fg_model::rpc::Rpc::Append { source_id: "s1".into(), options: Default::default(), replace: false },
+        vec![int_rows("a", 3..5)],
+    )
+    .await
+    .unwrap();
+    let j2 = p.run(&g).await.unwrap();
+    assert_eq!(
+        p.wait(&j2).await.unwrap(),
+        JobState::Succeeded,
+        "{:?}",
+        texts(&p, "SELECT message FROM fg.errors").await
+    );
+    assert_eq!(
+        texts(&p, "SELECT _id || ':' || CAST(y AS VARCHAR) FROM combined ORDER BY _pos").await,
+        ["s1/a0:1", "s1/a1:2", "s1/a2:3", "s1/a3:4", "s1/a4:5"]
+    );
+    let v_before =
+        texts(&p, "SELECT CAST(max(version) AS VARCHAR) FROM fg.versions WHERE table_name = 'combined'")
+            .await;
+    let j3 = p.run(&g).await.unwrap();
+    assert_eq!(p.wait(&j3).await.unwrap(), JobState::Succeeded);
+    let v_after =
+        texts(&p, "SELECT CAST(max(version) AS VARCHAR) FROM fg.versions WHERE table_name = 'combined'")
+            .await;
+    assert_eq!(v_after, v_before, "rerun after append must settle without advancing version");
+
+    p.rpc(fg_model::rpc::Rpc::Delete { source_id: "s1".into(), ids: vec!["a1".into()] }, vec![])
+        .await
+        .unwrap();
+    let j4 = p.run(&g).await.unwrap();
+    assert_eq!(
+        p.wait(&j4).await.unwrap(),
+        JobState::Succeeded,
+        "{:?}",
+        texts(&p, "SELECT message FROM fg.errors").await
+    );
+    assert_eq!(
+        texts(&p, "SELECT _id || ':' || CAST(y AS VARCHAR) FROM combined ORDER BY _pos").await,
+        ["s1/a0:1", "s1/a2:3", "s1/a3:4", "s1/a4:5"]
+    );
+}
+
+#[tokio::test]
+async fn writer_removed_source_cleans_up_rows() {
+    let (_s, p) = open("writer_removed_source_cleans_up_rows").await;
+    p.define("s1", int_rows("a", 0..2)).await.unwrap();
+    p.define("s2", int_rows("b", 10..12)).await.unwrap();
+
+    let mut g1 = GraphSpec::default();
+    g1.write("combined", "s1");
+    g1.write("combined", "s2");
+    let j1 = p.run(&g1).await.unwrap();
+    assert_eq!(p.wait(&j1).await.unwrap(), JobState::Succeeded);
+    assert_eq!(
+        texts(&p, "SELECT _id FROM combined ORDER BY _pos").await,
+        ["s1/a0", "s1/a1", "s2/b10", "s2/b11"]
+    );
+
+    let mut g2 = GraphSpec::default();
+    g2.write("combined", "s1");
+    let j2 = p.run(&g2).await.unwrap();
+    assert_eq!(
+        p.wait(&j2).await.unwrap(),
+        JobState::Succeeded,
+        "{:?}",
+        texts(&p, "SELECT message FROM fg.errors").await
+    );
+    assert_eq!(texts(&p, "SELECT _id FROM combined ORDER BY _pos").await, ["s1/a0", "s1/a1"]);
+
+    let v_before =
+        texts(&p, "SELECT CAST(max(version) AS VARCHAR) FROM fg.versions WHERE table_name = 'combined'")
+            .await;
+    let j3 = p.run(&g2).await.unwrap();
+    assert_eq!(p.wait(&j3).await.unwrap(), JobState::Succeeded);
+    let v_after =
+        texts(&p, "SELECT CAST(max(version) AS VARCHAR) FROM fg.versions WHERE table_name = 'combined'")
+            .await;
+    assert_eq!(v_after, v_before, "rerun after removing source must settle");
+}

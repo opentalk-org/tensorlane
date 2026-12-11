@@ -1,7 +1,7 @@
 //! Value-Edge `FragmentReader`, multi-cellrun overlay, `ext_parquet` overlay, and streaming DataFusion provider.
 
 #[path = "log.rs"]
-mod log;
+pub(crate) mod log;
 
 pub(crate) use log::*;
 
@@ -23,6 +23,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 pub(crate) async fn read_fragment_file(store: &Store, f: &File) -> Result<RecordBatch> {
+    if let Some(sr) = f.source_ref().filter(|s| s.virtual_copy) {
+        return fg_store::lancefile::read_virtual_batch(store, f.id, &sr, None)
+            .await?
+            .ok_or_else(|| Error::Corrupt("empty virtual fragment".into()));
+    }
     one_batch(store::read_group(store, file_group_key(f)).await?)
 }
 
@@ -157,7 +162,23 @@ impl FragmentReader {
         cols: Option<&BTreeSet<String>>,
     ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let overlays = self.load_overlays(fid, cols).await?;
-        if let Some(meta) = self.files.iter().find(|f| f.id == fid).and_then(ext_parquet::parse_ext) {
+        let f_meta = self.files.iter().find(|f| f.id == fid);
+        if let Some(sr) = f_meta.and_then(File::source_ref).filter(|s| s.virtual_copy) {
+            let Some(raw) = fg_store::lancefile::read_virtual_batch(&self.store, fid, &sr, None).await?
+            else {
+                return Ok(futures::stream::empty().boxed());
+            };
+            let mut batch =
+                fill_missing(apply_overlays(attach_addr(raw, fid)?, &overlays, cols)?, &self.recipes, cols)?;
+            let dels = log::fragment_deletes(&self.store, self.table, self.v, fid).await?;
+            if !dels.is_empty() && batch.num_rows() > 0 {
+                let mask: Vec<bool> =
+                    (0..batch.num_rows() as u32).map(|i| dels.binary_search(&i).is_err()).collect();
+                batch = filter_record_batch(&batch, &BooleanArray::from(mask))?;
+            }
+            return Ok(futures::stream::once(async move { Ok(batch) }).boxed());
+        }
+        if let Some(meta) = f_meta.and_then(ext_parquet::parse_ext) {
             let sc = ext_parquet::table_schema(&meta)?;
             let proj: Vec<String> = match cols {
                 Some(c) => sc.fields().iter().map(|f| f.name().clone()).filter(|n| c.contains(n)).collect(),
@@ -207,18 +228,29 @@ impl FragmentReader {
             return Ok(vec![]);
         }
         let overlays = self.load_overlays(fid, cols).await?;
-        let g = self.resolve_group(fid).await;
-        let base: Vec<&str> = match cols {
-            Some(req) => req
-                .iter()
-                .map(String::as_str)
-                .filter(|c| *c != "_rowaddr" && !overlays.iter().any(|o| o.col == *c))
-                .collect(),
-            None => vec![],
-        };
-        let raw = match store::take_group_rows(&self.store, g, offsets, &base).await {
-            Ok(b) => b,
-            Err(_) => store::take_group_rows(&self.store, g, offsets, &[]).await?,
+        let virt =
+            self.files.iter().find(|f| f.id == fid).and_then(File::source_ref).filter(|s| s.virtual_copy);
+        let raw = if let Some(sr) = virt {
+            let Some(b) =
+                fg_store::lancefile::read_virtual_batch(&self.store, fid, &sr, Some(offsets)).await?
+            else {
+                return Ok(vec![]);
+            };
+            b
+        } else {
+            let g = self.resolve_group(fid).await;
+            let base: Vec<&str> = match cols {
+                Some(req) => req
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|c| *c != "_rowaddr" && !overlays.iter().any(|o| o.col == *c))
+                    .collect(),
+                None => vec![],
+            };
+            match store::take_group_rows(&self.store, g, offsets, &base).await {
+                Ok(b) => b,
+                Err(_) => store::take_group_rows(&self.store, g, offsets, &[]).await?,
+            }
         };
         let raw = if raw.column_by_name("_rowaddr").is_none() {
             let mut fs: Vec<_> = raw.schema().fields().iter().cloned().collect();

@@ -276,6 +276,10 @@ impl Writer {
         Writer { cells: crate::storage::CellWriter::new(column, op_key), refs: Default::default(), left }
     }
 
+    pub(crate) fn add_rows(&mut self, f: fg_model::ids::FileId, n: u64) {
+        self.left.entry(f).or_insert(n);
+    }
+
     pub(crate) fn round(&mut self) -> Result<Vec<Flushed>> {
         Ok(self.cells.round()?.into_iter().map(|r| self.flushed(r)).collect())
     }

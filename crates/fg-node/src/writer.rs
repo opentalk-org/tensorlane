@@ -34,7 +34,58 @@ pub(crate) fn writers(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Writer>> {
         let table = lease.heads.iter().find(|h| h.0 == *table).map_or(lease.table, |h| h.1);
         let output = lease.lance.iter().find(|l| l.0 == table).map(|l| (table, l.1));
         let (name, value, sent, stages) = (source.clone(), column.clone(), vec![], vec![]);
-        out.push(Writer { table, source: t, name, rank, output, sent, value, stages });
+        let stale_ranks = if out.iter().any(|w: &Writer| w.table == table) {
+            vec![]
+        } else {
+            let active: std::collections::BTreeSet<i64> = ir
+                .graph
+                .nodes
+                .iter()
+                .filter_map(|(n, nd)| match (n, nd) {
+                    (Name::Writer { table: wt, .. }, fg_logic::ir::Node::Writer { rank: Some(r), .. })
+                        if lease.heads.iter().find(|h| h.0 == *wt).map_or(lease.table, |h| h.1) == table =>
+                    {
+                        Some(*r)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let mut stale: Vec<i64> = lease
+                .state
+                .files
+                .iter()
+                .filter(|f| f.table_id == table && f.id == f.fragment && f.retired.is_none())
+                .filter_map(|f| {
+                    f.source_ref().map(|s| s.rank).or_else(|| {
+                        serde_json::from_str::<(Pos, Pos)>(&f.span)
+                            .ok()
+                            .and_then(|(lo, _)| lo.0.first().copied())
+                    })
+                })
+                .filter(|r| !active.contains(r))
+                .collect();
+            stale.sort_unstable();
+            stale.dedup();
+            stale
+        };
+        out.push(Writer {
+            table,
+            source: t,
+            name,
+            rank,
+            output,
+            initial_output: output,
+            sent,
+            value,
+            stages,
+            store: None,
+            src_lance: None,
+            src_files: Default::default(),
+            src_overlays: Default::default(),
+            existing: Default::default(),
+            kept: Default::default(),
+            stale_ranks,
+        });
     }
     Ok(out)
 }
@@ -132,17 +183,39 @@ pub(crate) struct Writer {
     name: String,
     rank: i64,
     output: Option<(TableId, u64)>,
-    /// The rows this lease wrote: positions per file.
+    initial_output: Option<(TableId, u64)>,
     sent: Vec<(FileId, Vec<Pos>)>,
-    /// A column writer's column, copied as `value`, and the stages computing it when unstored.
     value: Option<String>,
     stages: Vec<crate::cell::Column<'static>>,
+    store: Option<fg_store::objstore::Store>,
+    src_lance: Option<u64>,
+    src_files: std::collections::HashMap<FileId, fg_model::record::File>,
+    src_overlays: std::collections::HashSet<FileId>,
+    existing: std::collections::HashMap<(FileId, fg_model::ids::Key), FileId>,
+    kept: std::collections::HashSet<FileId>,
+    stale_ranks: Vec<i64>,
 }
 
 impl Writer {
-    /// The driver, computing a column writer's column first when it is unstored (it runs inside
-    /// its consumer: execution.md).
     pub(crate) async fn start(mut self, node: &Node, lease: &Lease, ir: &LeaseIr) -> Result<Box<dyn Driver>> {
+        self.store = Some(node.store.clone());
+        self.src_lance = lease.lance.iter().find(|l| l.0 == self.source).map(|l| l.1);
+        for f in lease.state.files.iter().filter(|f| f.retired.is_none()) {
+            if f.table_id == self.source {
+                if f.id == f.fragment {
+                    self.src_files.insert(f.id, f.clone());
+                } else {
+                    self.src_overlays.insert(f.fragment);
+                }
+            } else if f.table_id == self.table
+                && f.id == f.fragment
+                && let Some(sr) = f.source_ref()
+                && sr.source_name == self.name
+                && sr.rank == self.rank
+            {
+                self.existing.insert((sr.source_file, sr.source_group), f.id);
+            }
+        }
         for st in self.value.iter().flat_map(|c| unstored(ir, &self.name, c)) {
             let slots = slots(node, lease, &st.op, 1, true).await?.depth(st.op.exec.concurrency.max(1));
             self.stages.push(crate::cell::Column::new(st, node.store.clone(), slots));
@@ -150,10 +223,12 @@ impl Writer {
         Ok(Box::new(self))
     }
 
-    /// Voids every row committed under `[rank]` before the first copy: each run copies its
-    /// source whole, so a redefined or edited source replaces the writer's rows.
+    fn incremental(&self) -> bool {
+        self.value.is_none() && self.stages.is_empty() && !self.existing.is_empty()
+    }
+
     async fn clear(&mut self, sink: &mut Sink) -> Result<()> {
-        if self.output.is_some() {
+        if self.output.is_some() && !self.incremental() {
             let all = vec![PosRange { lo: Pos(vec![self.rank]), hi: Some(Pos(vec![self.rank + 1])) }];
             self.void(&all, sink).await?;
             self.output = None;
@@ -162,11 +237,102 @@ impl Writer {
         Ok(())
     }
 
+    async fn virtual_ref(&self, file: FileId) -> Result<Option<fg_model::part::SourceRef>> {
+        if self.value.is_some() || !self.stages.is_empty() || self.src_overlays.contains(&file) {
+            return Ok(None);
+        }
+        let Some(sf) = self.src_files.get(&file) else { return Ok(None) };
+        if let (Some(store), Some(v)) = (&self.store, self.src_lance)
+            && !crate::scan::log::fragment_deletes(store, self.source, v, file).await?.is_empty()
+        {
+            return Ok(None);
+        }
+        let step = fg_model::part::VirtualStep { rank: self.rank, source_name: self.name.clone() };
+        if let Some(prev) = sf.source_ref().filter(|s| s.virtual_copy) {
+            let mut steps = prev.steps;
+            steps.push(step);
+            return Ok(Some(fg_model::part::SourceRef {
+                source_table: self.source,
+                source_file: file,
+                source_group: prev.source_group,
+                source_version: 0,
+                rank: self.rank,
+                source_name: self.name.clone(),
+                virtual_copy: true,
+                steps,
+                ext_parquet_json: prev.ext_parquet_json,
+                ext_parquet_fid: prev.ext_parquet_fid,
+            }));
+        }
+        if let Some(meta) = fg_store::ext_parquet::parse_ext(sf) {
+            let gh = meta
+                .group_hash
+                .parse::<fg_model::ids::Key>()
+                .ok()
+                .or_else(|| sf.group_hash())
+                .unwrap_or_else(|| crate::storage::group_key(self.source, file));
+            return Ok(Some(fg_model::part::SourceRef {
+                source_table: self.source,
+                source_file: file,
+                source_group: gh,
+                source_version: 0,
+                rank: self.rank,
+                source_name: self.name.clone(),
+                virtual_copy: true,
+                steps: vec![step],
+                ext_parquet_json: serde_json::to_string(&meta).ok(),
+                ext_parquet_fid: Some(file),
+            }));
+        }
+        let gh = sf.group_hash().unwrap_or_else(|| crate::storage::group_key(self.source, file));
+        Ok(Some(fg_model::part::SourceRef {
+            source_table: self.source,
+            source_file: file,
+            source_group: gh,
+            source_version: 0,
+            rank: self.rank,
+            source_name: self.name.clone(),
+            virtual_copy: true,
+            steps: vec![step],
+            ext_parquet_json: None,
+            ext_parquet_fid: None,
+        }))
+    }
+
     async fn on(&mut self, ev: Event, sink: &mut Sink) -> Result<()> {
         self.clear(sink).await?;
         match ev.msg {
             Msg::Rows { batch, file } => {
                 sink.read(&[file]);
+                if let Some(sr) = self.virtual_ref(file).await? {
+                    if let Some(&dst_fid) = self.existing.get(&(file, sr.source_group)) {
+                        self.kept.insert(dst_fid);
+                        return Ok(());
+                    }
+                    let rows = self.ranked(&batch)?;
+                    if rows.num_rows() > 0 {
+                        let dst = sink.virtual_rows(&rows, sr).await?;
+                        if let Some(Some(list)) =
+                            rows.column_by_name("_pos").map(|c| c.as_any().downcast_ref::<ListArray>())
+                        {
+                            self.sent.push((dst, Pos::from_arrow(list)?));
+                        }
+                        sink.downstream(Msg::Rows {
+                            batch: crate::sink::addressed((dst, 0), &rows)?,
+                            file: dst,
+                        })
+                        .await;
+                    }
+                    return Ok(());
+                }
+                if self.incremental() {
+                    let all = vec![PosRange { lo: Pos(vec![self.rank]), hi: Some(Pos(vec![self.rank + 1])) }];
+                    let old: Vec<FileId> =
+                        self.existing.iter().filter(|((sf, _), _)| *sf == file).map(|(_, &df)| df).collect();
+                    if !old.is_empty() {
+                        void_stored(sink, self.output, &all, |a| old.contains(&FileId(a >> 32))).await?;
+                    }
+                }
                 let rows = self.ranked(&self.computed(batch, file, sink).await?)?;
                 if rows.num_rows() > 0 {
                     let file = sink.rows(&rows).await?;
@@ -184,7 +350,7 @@ impl Writer {
                 self.void(&ranges, sink).await?;
                 sink.downstream(Msg::Void(ranges)).await;
             }
-            _ => {} // its source's marks: positions not under `[rank]`; the lease's edge ends it
+            _ => {}
         }
         Ok(())
     }
@@ -214,19 +380,25 @@ impl Writer {
     /// `batch`'s copied columns, `_pos` under prefix `[rank]`, `_id` qualified, `_parent` and
     /// `_source`.
     fn ranked(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        if self.value.is_none() && self.stages.is_empty() {
+            return fg_store::lancefile::apply_virtual_steps(
+                batch.clone(),
+                &[fg_model::part::VirtualStep { rank: self.rank, source_name: self.name.clone() }],
+            );
+        }
         let schema = batch.schema();
-        let fg = |n: &str| n.starts_with("__fg_") && n != "__fg_h"; // a copy keeps its source's row stamp
-        // A column writer copies its column as `value`, and no other `value` or stage column.
+        let fg = |n: &str| n.starts_with("__fg_") && n != "__fg_h";
         let other = |n: &str| n == "value" || self.stages.iter().any(|c| c.stage.column == n);
         let other = |n: &str| self.value.as_deref().is_some_and(|v| v != n) && other(n);
         let skip = |n: &str| n == ADDR || fg(n) || n == "_source" || n == "_parent" || other(n);
-        let mut fields: Vec<Arc<Field>> = vec![];
-        let mut columns: Vec<ArrayRef> = vec![];
+        let (mut fields, mut columns): (Vec<Arc<Field>>, Vec<ArrayRef>) = (vec![], vec![]);
         for (f, c) in schema.fields().iter().zip(batch.columns()).filter(|(f, _)| !skip(f.name())) {
             let c = match f.name().as_str() {
                 "_pos" => {
-                    let list = c.as_any().downcast_ref::<ListArray>();
-                    let list = list.ok_or_else(|| Error::Invalid("_pos is not a position list".into()))?;
+                    let list = c
+                        .as_any()
+                        .downcast_ref::<ListArray>()
+                        .ok_or_else(|| Error::Invalid("_pos is not a position list".into()))?;
                     let pos =
                         Pos::from_arrow(list)?.into_iter().map(|p| Pos([&[self.rank][..], &p.0].concat()));
                     Arc::new(Pos::to_arrow(&pos.collect::<Vec<_>>())) as ArrayRef
@@ -234,9 +406,9 @@ impl Writer {
                 "_id" => {
                     fields.push(Arc::new(Field::new("_parent", DataType::Utf8, true)));
                     columns.push(c.clone());
-                    let ids =
-                        c.as_string::<i32>().iter().map(|id| id.map(|id| format!("{}/{id}", self.name)));
-                    Arc::new(StringArray::from_iter(ids)) as ArrayRef
+                    Arc::new(StringArray::from_iter(
+                        c.as_string::<i32>().iter().map(|id| id.map(|id| format!("{}/{id}", self.name))),
+                    )) as ArrayRef
                 }
                 _ => c.clone(),
             };
@@ -247,8 +419,11 @@ impl Writer {
         let n = batch.num_rows();
         fields.push(Arc::new(Field::new("_source", DataType::Utf8, true)));
         columns.push(Arc::new(StringArray::from_iter_values(std::iter::repeat_n(&self.name, n))));
-        let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(n));
-        Ok(RecordBatch::try_new_with_options(Arc::new(Schema::new(fields)), columns, &options)?)
+        Ok(RecordBatch::try_new_with_options(
+            Arc::new(Schema::new(fields)),
+            columns,
+            &arrow_array::RecordBatchOptions::new().with_row_count(Some(n)),
+        )?)
     }
 }
 
@@ -260,6 +435,9 @@ impl Driver for Writer {
         Some(self.table)
     }
     fn voids(&self, table: TableId) -> Vec<PosRange> {
+        if self.incremental() {
+            return vec![];
+        }
         self.output
             .filter(|o| o.0 == table)
             .map(|_| PosRange { lo: Pos(vec![self.rank]), hi: Some(Pos(vec![self.rank + 1])) })
@@ -273,14 +451,27 @@ impl Driver for Writer {
         Box::pin(self.clear(sink))
     }
     fn takes(&self) -> bool {
-        self.output.is_none()
+        self.output.is_none() || self.incremental()
     }
     fn wake_on(&mut self, _: Arc<tokio::sync::Notify>) -> bool {
-        self.output.is_some()
+        self.output.is_some() && !self.incremental()
     }
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.clear(sink).await?;
+            let out = self.output;
+            if self.incremental() {
+                let all = vec![PosRange { lo: Pos(vec![self.rank]), hi: Some(Pos(vec![self.rank + 1])) }];
+                let kept = &self.kept;
+                void_stored(sink, out, &all, |a| !kept.contains(&FileId(a >> 32))).await?;
+                self.output = None;
+            } else {
+                self.clear(sink).await?;
+            }
+            for r in std::mem::take(&mut self.stale_ranks) {
+                let range = vec![PosRange { lo: Pos(vec![r]), hi: Some(Pos(vec![r + 1])) }];
+                void_stored(sink, self.initial_output, &range, |_| true).await?;
+            }
+            sink.emit_voids().await?;
             sink.route(Msg::Mark(fg_model::wire::Mark::End));
             futures::future::join_all(self.stages.iter().map(|c| c.slots.give_back())).await;
             Ok(())

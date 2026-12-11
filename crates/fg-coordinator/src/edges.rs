@@ -291,13 +291,14 @@ pub(crate) fn fit_wave(
 /// Unsettles settled targets that expand, stream, or view a table another target of the job grows.
 pub(crate) fn unsettle(plan: &Plan, targets: &[Target], settled: &mut [bool]) {
     use fg_logic::ir::{Name, Node};
-    let inputs = |n: &Name| match (n, plan.graph.nodes.get(n)) {
-        (Name::View(v), _) => plan.views.get(v).into_iter().flatten().map(String::as_str).collect(),
-        (_, Some(node @ Node::Rows { over, .. })) => {
+    let inputs = |n: &Name| match plan.graph.nodes.get_key_value(n) {
+        Some((Name::View(v), _)) => plan.views.get(v).into_iter().flatten().map(String::as_str).collect(),
+        Some((Name::Writer { source, .. }, _)) => vec![source.as_str()],
+        Some((_, node @ Node::Rows { over, .. })) => {
             node.streams().into_iter().chain(over.as_deref()).collect()
         }
-        (_, Some(node)) => node.streams(),
-        (_, None) => vec![],
+        Some((_, node)) => node.streams(),
+        None => vec![],
     };
     let running = |s: &[bool], o: &str| targets.iter().zip(s).any(|(t, s)| !s && t.table == o);
     let reads = |s: &[bool], t: &Target| t.names.iter().flat_map(inputs).any(|o| running(s, o));

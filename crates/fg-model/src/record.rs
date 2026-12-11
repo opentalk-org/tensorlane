@@ -241,6 +241,15 @@ impl File {
             _ => None,
         })
     }
+
+    /// Returns the `Writer` source provenance / virtual-forwarding descriptor in `extra`, if present.
+    pub fn source_ref(&self) -> Option<crate::part::SourceRef> {
+        let runs: Vec<crate::part::TailRun> = serde_json::from_str(&self.extra).ok()?;
+        runs.into_iter().find_map(|r| match r.map {
+            crate::part::MapKind::SourceRef(s) => Some(s),
+            _ => None,
+        })
+    }
 }
 
 /// Every row of `fragment` has a cell of `column_name` under `op_key`, from `files_read` (comma list).

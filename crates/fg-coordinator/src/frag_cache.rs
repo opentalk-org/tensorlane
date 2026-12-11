@@ -61,11 +61,12 @@ impl Catalog {
                 schemas.push(sc);
             }
         }
-        if schemas.is_empty()
-            && let Some(f) = files.iter().rev().find(|f| f.id == f.fragment && f.retired.is_none())
-            && let Ok(b) = crate::tables::read_fragment_file(store, f).await
-        {
-            schemas.push(b.schema().as_ref().clone());
+        if schemas.is_empty() {
+            for f in files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()) {
+                if let Ok(b) = crate::tables::read_fragment_file(store, f).await {
+                    schemas.push(b.schema().as_ref().clone());
+                }
+            }
         }
         let schema = schemas.into_iter().reduce(merge_two_schemas);
         let mut known_ids = Some(HashSet::new());
@@ -302,15 +303,16 @@ pub(crate) async fn hydrate_from_sources(pool: &sqlx::SqlitePool) -> Result<crat
     use fg_model::record::{File, Head, Table, TableKind, Version, VersionKind};
     use sqlx::Row;
     let mut mem = crate::catalog_put::SessionMem::default();
-    let rows =
-        sqlx::query("SELECT source_id, seq, group_hash, row_count FROM sources ORDER BY source_id, seq")
-            .fetch_all(pool)
-            .await
-            .map_err(|e| fg_model::Error::Failed(format!("hydrate_sources: {e}")))?;
+    let rows = sqlx::query(
+        "SELECT source_id, seq, group_hash, row_count, ext_meta FROM sources ORDER BY source_id, seq",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| fg_model::Error::Failed(format!("hydrate_sources: {e}")))?;
     let (mut next_id, mut by_src) = (1u64, std::collections::BTreeMap::new());
     for r in rows {
-        let (src, seq, gh, rc): (String, u64, String, u64) =
-            (r.get(0), r.get::<i64, _>(1) as u64, r.get(2), r.get::<i64, _>(3) as u64);
+        let (src, seq, gh, rc, ext_meta): (String, u64, String, u64, Option<String>) =
+            (r.get(0), r.get::<i64, _>(1) as u64, r.get(2), r.get::<i64, _>(3) as u64, r.get(4));
         let tid = *by_src.entry(src.clone()).or_insert_with(|| {
             let id = TableId(next_id);
             next_id += 1;
@@ -328,17 +330,20 @@ pub(crate) async fn hydrate_from_sources(pool: &sqlx::SqlitePool) -> Result<crat
             id
         });
         let fid = FileId(seq);
-        let extra = gh
-            .parse::<Key>()
-            .ok()
-            .and_then(|k| {
-                serde_json::to_string(&[fg_model::part::TailRun {
-                    map: fg_model::part::MapKind::Group(k),
-                    range: 0..0,
-                }])
+        let extra = match ext_meta.filter(|s| !s.is_empty()) {
+            Some(em) => em,
+            None => gh
+                .parse::<Key>()
                 .ok()
-            })
-            .unwrap_or_else(|| "[]".into());
+                .and_then(|k| {
+                    serde_json::to_string(&[fg_model::part::TailRun {
+                        map: fg_model::part::MapKind::Group(k),
+                        range: 0..0,
+                    }])
+                    .ok()
+                })
+                .unwrap_or_else(|| "[]".into()),
+        };
         mem.put_file(File {
             table_id: tid,
             id: fid,

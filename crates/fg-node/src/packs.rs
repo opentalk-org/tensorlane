@@ -255,7 +255,17 @@ impl Publisher {
                     _ => None,
                 })
                 .unwrap_or_else(|| storage::group_key(self.table, f.id));
-            let rows = storage::one_batch(fg_store::store::read_group(&store, g).await?)?;
+            let sr = f.extra.iter().find_map(|e| match &e.map {
+                fg_model::part::MapKind::SourceRef(s) if s.virtual_copy => Some(s),
+                _ => None,
+            });
+            let rows = match sr {
+                Some(s) => match fg_store::lancefile::read_virtual_batch(&store, f.id, s, None).await? {
+                    Some(b) => b,
+                    None => continue,
+                },
+                None => storage::one_batch(fg_store::store::read_group(&store, g).await?)?,
+            };
             let rows = crate::feed::live::cast_up(&mut self.types, &rows)?;
             let written = storage::write_indexed(&store, self.table, f.id, &rows, &self.index).await?;
             *f = super::data_file(f.id, written);

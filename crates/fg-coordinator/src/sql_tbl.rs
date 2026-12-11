@@ -201,7 +201,12 @@ impl PartitionStream for LazyVeStream {
 }
 
 async fn load_fragment_batch(st: &StreamState, f: &File) -> Result<Option<RecordBatch>> {
-    let mut b = if let Some(meta) = ext_parquet::parse_ext(f) {
+    let mut b = if let Some(sr) = f.source_ref().filter(|s| s.virtual_copy) {
+        let Some(raw) = fg_store::lancefile::read_virtual_batch(&st.store, f.id, &sr, None).await? else {
+            return Ok(None);
+        };
+        attach_addr(raw, f.id)?
+    } else if let Some(meta) = ext_parquet::parse_ext(f) {
         let sc = ext_parquet::table_schema(&meta)?;
         let proj: Vec<String> = match &st.proj_cols {
             Some(req) => {

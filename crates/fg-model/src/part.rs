@@ -171,6 +171,35 @@ pub enum MapKind {
         edge: Key,
         group: Key,
     },
+    /// Provenance (and optional zero-copy virtual forwarding) of a `Writer` fragment.
+    SourceRef(SourceRef),
+}
+
+/// One `(rank, source_name)` wrapping step applied lazily when reading a virtual `Writer` fragment.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct VirtualStep {
+    pub rank: i64,
+    pub source_name: String,
+}
+
+/// Provenance (and optional zero-copy virtual forwarding) of a `Writer`-produced fragment.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SourceRef {
+    pub source_table: TableId,
+    pub source_file: FileId,
+    pub source_group: Key,
+    #[serde(default)]
+    pub source_version: u64,
+    pub rank: i64,
+    pub source_name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub virtual_copy: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<VirtualStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ext_parquet_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ext_parquet_fid: Option<FileId>,
 }
 
 /// A blob pack `p<id>`.

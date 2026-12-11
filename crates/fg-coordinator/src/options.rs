@@ -119,6 +119,23 @@ pub(crate) async fn unchanged(
                 (r, op, constants, over, params)
             }
             (Name::Writer { source, .. }, _) if names.contains(&Name::Rows(source.clone())) => continue,
+            (Name::Writer { table: wt, source }, Some(Node::Writer { column: None, rank: Some(rank) })) => {
+                let ranks: BTreeSet<i64> = graph
+                    .nodes
+                    .iter()
+                    .filter_map(|(n, nd)| match (n, nd) {
+                        (Name::Writer { table, .. }, Node::Writer { rank: Some(r), .. }) if table == wt => {
+                            Some(*r)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if !crate::tables::writer_unchanged(catalog, plan, (t, source, *rank), &ranks, run).await? {
+                    return Ok(false);
+                }
+                rows_ops += 1;
+                continue;
+            }
             (Name::Rows(_), Some(node @ Node::Rows { op, over: None, by: None, .. })) => {
                 let own = |n| fg_logic::loops::output_table(graph, n);
                 let loop_ts: Vec<&str> = names.iter().filter_map(own).collect();

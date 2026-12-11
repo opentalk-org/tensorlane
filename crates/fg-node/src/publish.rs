@@ -102,6 +102,10 @@ impl Publisher {
         }
     }
 
+    pub fn local_rows(&self, file: FileId) -> Option<u64> {
+        self.ve.0.get(&file).map(|(_, n)| *n)
+    }
+
     pub fn table(&self) -> TableId {
         self.table
     }
@@ -199,13 +203,8 @@ impl Publisher {
         Ok(())
     }
 
-    fn sealed(&mut self, id: FileId, mut batches: Vec<RecordBatch>) -> Result<()> {
-        let rows = if batches.len() == 1 {
-            batches.pop().unwrap()
-        } else {
-            concat_batches(&batches[0].schema(), &batches)?
-        };
-        let keys = rows.column_by_name("_id").map(|c| storage::id_keys(c)).transpose()?;
+    fn record_ids(&mut self, id: FileId, rows: &RecordBatch) -> Result<Option<Vec<Key>>> {
+        let keys = rows.column_by_name("_id").map(|c| storage::id_keys(c.as_ref())).transpose()?;
         let list = rows.column_by_name("_pos").and_then(|p| p.as_any().downcast_ref());
         let positions = list.map(crate::zset::fast_pos_from_arrow).transpose()?;
         if let (Some(ks), Some(positions)) = (keys.as_ref(), positions) {
@@ -217,6 +216,53 @@ impl Publisher {
             };
             self.ids.1.push((id, RecordBatch::try_new(p.schema(), p.columns().iter().map(cp).collect())?));
         }
+        Ok(keys)
+    }
+
+    pub async fn virtual_rows(
+        &mut self,
+        store: &Store,
+        rows: &RecordBatch,
+        sr: fg_model::part::SourceRef,
+    ) -> Result<FileId> {
+        self.seal()?;
+        self.store.get_or_insert_with(|| store.clone());
+        let id = self.room(0).await?;
+        let _ = self.record_ids(id, rows)?;
+        let span = pos_at(rows, false).zip(pos_at(rows, true));
+        let phys_g = sr.source_group;
+        let mut edge_g = Key::derive(fg_model::ids::Domain::Group, &[b"vsrc", &phys_g.0]);
+        for st in &sr.steps {
+            edge_g = Key::derive(
+                fg_model::ids::Domain::Group,
+                &[&edge_g.0, &st.rank.to_le_bytes(), st.source_name.as_bytes()],
+            );
+        }
+        self.ve.0.insert(id, (edge_g, rows.num_rows() as u64));
+        self.written(FileRef {
+            id,
+            kind: FileKind::Fragment,
+            schema: rows.schema(),
+            rows: rows.num_rows() as u64,
+            size: 0,
+            tail: 0..0,
+            extra: vec![
+                fg_model::part::TailRun { map: fg_model::part::MapKind::Group(phys_g), range: 0..0 },
+                fg_model::part::TailRun { map: fg_model::part::MapKind::SourceRef(sr), range: 0..0 },
+            ],
+            span,
+            stats: vec![],
+        })?;
+        Ok(id)
+    }
+
+    fn sealed(&mut self, id: FileId, mut batches: Vec<RecordBatch>) -> Result<()> {
+        let rows = if batches.len() == 1 {
+            batches.pop().unwrap()
+        } else {
+            concat_batches(&batches[0].schema(), &batches)?
+        };
+        let keys = self.record_ids(id, &rows)?;
         let (store, t, index) = (self.store.clone().expect("appended"), self.table, self.index.clone());
         let write =
             async move { storage::write_indexed_keys(&store, t, id, &rows, &index, keys.as_deref()).await };

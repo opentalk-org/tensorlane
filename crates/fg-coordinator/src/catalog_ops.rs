@@ -263,6 +263,20 @@ impl Catalog {
         let mask = fg_logic::value_edge::all_mask();
         for a in advances {
             let src = self.source_id(a.table);
+            for f in a.files.iter().filter(|f| f.id == f.fragment && !f.extra.is_empty()) {
+                if f.source_ref().is_some() || fg_store::ext_parquet::is_external(f) {
+                    query(
+                        "UPDATE sources SET ext_meta = ?1, row_count = ?2 WHERE source_id = ?3 AND seq = ?4",
+                    )
+                    .bind(&f.extra)
+                    .bind(f.rows as i64)
+                    .bind(&src)
+                    .bind(f.id.0 as i64)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(failed("sources_ext_meta"))?;
+                }
+            }
             let q_src = "SELECT seq, group_hash, del_seq FROM sources WHERE source_id=?1 ORDER BY seq ASC";
             let rows = query(q_src).bind(&src).fetch_all(&mut *tx).await.map_err(failed("ve_sources"))?;
             let sgs: Vec<(u64, Key, u64)> = rows

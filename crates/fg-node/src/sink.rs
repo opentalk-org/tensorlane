@@ -106,6 +106,14 @@ impl Sink {
         self.publisher.rows(&self.store, &batch).await
     }
 
+    pub(crate) async fn virtual_rows(
+        &mut self,
+        batch: &RecordBatch,
+        sr: fg_model::part::SourceRef,
+    ) -> Result<FileId> {
+        self.publisher.virtual_rows(&self.store, batch, sr).await
+    }
+
     pub(crate) async fn yields(&mut self, batch: &RecordBatch) -> Result<(FileId, u32)> {
         let batch = self.pack_batch(batch).await?;
         self.publisher.append(&self.store, &batch).await
@@ -165,11 +173,27 @@ impl Sink {
             }
         }
         if !from_lance.is_empty()
-            && let Some((lance, _)) = own
+            && let Some((lance, files)) = own
         {
-            let batch = storage::take(&self.store, table, lance, &from_lance, &["_pos"]).await?;
-            if batch.num_rows() > 0 {
-                positions.extend(crate::zset::positions(&batch)?);
+            let mut by_f: BTreeMap<FileId, Vec<u32>> = BTreeMap::new();
+            for a in from_lance {
+                by_f.entry(a.file()).or_default().push(u64::from(a) as u32);
+            }
+            let rdr = crate::scan::FragmentReader::open(
+                &self.store,
+                table,
+                lance,
+                files,
+                (vec![], &BTreeMap::new()),
+            )
+            .await?;
+            let cols: BTreeSet<String> = ["_pos".into()].into();
+            for (fid, offs) in by_f {
+                for batch in rdr.take_fragment(fid, &offs, Some(&cols)).await? {
+                    if batch.num_rows() > 0 {
+                        positions.extend(crate::zset::positions(&batch)?);
+                    }
+                }
             }
         }
         if positions.is_empty() {
