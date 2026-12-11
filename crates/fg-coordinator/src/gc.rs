@@ -343,9 +343,7 @@ pub(crate) async fn fold_ve_edge(
     op: Key,
     all: &[File],
 ) -> Result<()> {
-    let Some(frag_file) = all.iter().find(|f| f.id == frag && f.id == f.fragment) else {
-        return Ok(());
-    };
+    let Some(frag_file) = all.iter().find(|f| f.id == frag && f.id == f.fragment) else { return Ok(()) };
     let (gk, frag_rows) = (file_group_key(frag_file), frag_file.rows as usize);
     let mut cs: Vec<&File> = all
         .iter()
@@ -364,35 +362,51 @@ pub(crate) async fn fold_ve_edge(
     else {
         return Ok(());
     };
-    let mut by_off = BTreeMap::new();
+    let (mut by_off, mut recipe, mut value_meta) = (BTreeMap::new(), Key::default(), Default::default());
     for cf in cs {
         if let Ok(run) = crate::tables::read_cell_run(store, cf).await {
-            run.offsets.iter().enumerate().for_each(|(i, &o)| drop(by_off.insert(o, run.values.slice(i, 1))));
+            (recipe, value_meta) = (run.recipe, run.value_meta);
+            let fails: std::collections::BTreeSet<u32> = run.failed.into_iter().collect();
+            run.offsets.iter().enumerate().for_each(|(i, &o)| {
+                drop(by_off.insert(o, (run.values.slice(i, 1), run.keys[i], fails.contains(&o))))
+            });
         }
-    }
-    let mut dt = arrow_schema::DataType::Null;
-    for a in by_off.values() {
-        dt = fg_store::schema::widen(col, &dt, a.data_type())?;
     }
     if by_off.is_empty() {
         return Ok(());
     }
+    let dt = by_off.values().try_fold(arrow_schema::DataType::Null, |d, (a, _, _)| {
+        fg_store::schema::widen(col, &d, a.data_type())
+    })?;
     let n = frag_rows.max(by_off.keys().next_back().map_or(0, |&o| o as usize + 1));
-    let arrs: Vec<_> = (0..n)
-        .map(|o| match by_off.remove(&(o as u32)) {
-            Some(a) if *a.data_type() == dt => Ok(a),
-            Some(a) => fg_store::schema::cast(col, &a, &dt),
-            None => Ok(arrow_array::new_null_array(&dt, 1)),
-        })
-        .collect::<fg_model::Result<_>>()?;
+    let (mut arrs, mut keys, mut failed) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::new());
+    for o in 0..n as u32 {
+        match by_off.remove(&o) {
+            Some((a, k, f)) => {
+                arrs.push(if *a.data_type() == dt { a } else { fg_store::schema::cast(col, &a, &dt)? });
+                keys.push(k);
+                if f {
+                    failed.push(o);
+                }
+            }
+            None => {
+                arrs.push(arrow_array::new_null_array(&dt, 1));
+                keys.push(Key::default());
+            }
+        }
+    }
     let refs: Vec<&dyn arrow_array::Array> = arrs.iter().map(arrow_array::ArrayRef::as_ref).collect();
-    let col_arr = lance::deps::datafusion::arrow::compute::concat(&refs)?;
-    let sc = std::sync::Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-        col,
-        col_arr.data_type().clone(),
-        true,
-    )]));
-    fg_store::store::write_edge(store, ek, gk, &arrow_array::RecordBatch::try_new(sc, vec![col_arr])?)
-        .await
-        .map(drop)
+    let values = lance::deps::datafusion::arrow::compute::concat(&refs)?;
+    let run = fg_model::formats::CellRun {
+        fragment: frag,
+        column: col.into(),
+        op_key: op,
+        recipe,
+        offsets: (0..n as u32).collect(),
+        keys,
+        failed,
+        values,
+        value_meta,
+    };
+    fg_store::store::write_edge(store, ek, gk, &run.to_batch()?).await.map(drop)
 }
