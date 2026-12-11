@@ -154,43 +154,64 @@ def build_asset_recipe(
 
     recipe_tlane = "\n\n".join(sections) if sections else (base_tlane or a.get("tlane_block") or "")
 
-    # Compute inline provenance annotations (1-based line numbers in `recipe_tlane`).
+    # Compute inline version pills + clean cached status (matching Runs view).
+    def _fmt_bytes(n: int) -> str:
+        if not n:
+            return ""
+        if n >= 1073741824:
+            return f"{n / 1073741824:.2f} GB"
+        if n >= 1048576:
+            return f"{n / 1048576:.1f} MB"
+        if n >= 1024:
+            return f"{n / 1024:.1f} KB"
+        return f"{n} B"
+
+    def _ver_pill(op_name: str) -> tuple[str, bool]:
+        vers = op_meta.get(op_name, {}).get("versions") or []
+        if not vers:
+            return ("", False)
+        older = sum(1 for v in vers if not v.get("current") and (int(v.get("rows_out") or 0) + int(v.get("rows_cached") or 0)) > 0)
+        vnum = len(vers)
+        return (f"v{vnum} (+{older})" if older > 0 else f"v{vnum}", older > 0)
+
     provenance: list[dict[str, Any]] = []
     recipe_lines = recipe_tlane.splitlines()
+    cur_tbl_name: str | None = None
     for i, ln in enumerate(recipe_lines):
         mt = re.match(r"^\s*let\s+(\w+)\b", ln)
         if mt and mt.group(1) in idx:
             tname = mt.group(1)
+            cur_tbl_name = tname
             ta = idx[tname]
-            jids = [h["job_id"] for h in (ta.get("history") or [])]
             bits = []
             if ta.get("rows"):
                 bits.append(f"{ta['rows']:,} rows")
-            if jids:
-                bits.append(_fmt_jobs(jids))
-            # Check if this `let` directly calls a 1->N op (e.g. `let raw_docs $= fetch_hf_dataset(...)`).
+            if ta.get("bytes"):
+                bits.append(_fmt_bytes(int(ta["bytes"])))
             mc = re.search(r"\$?=\s*(\w+)\s*\(", ln)
             if mc and mc.group(1) in op_meta:
-                vers = op_meta[mc.group(1)].get("versions") or []
-                if vers:
-                    cur = vers[0]
-                    bits.append(f"{mc.group(1)}@{cur['op_key'][:6]}" + (f" ({len(vers)}v)" if len(vers) > 1 else ""))
-            if bits:
-                provenance.append({"line": i + 1, "label": "  · " + " · ".join(bits), "kind": "table"})
+                vtag, multi = _ver_pill(mc.group(1))
+                lbl = "✓ cached" + (" · " + " · ".join(bits) if bits else "")
+                provenance.append({"line": i + 1, "ver": vtag, "multi": multi, "label": lbl, "kind": "op"})
+            elif bits:
+                provenance.append({"line": i + 1, "label": "✓ cached · " + " · ".join(bits), "kind": "table"})
             continue
-        mc = re.match(r"^\s*\w+\s*(?:\$?=|~?=)\s*(\w+)\s*\(", ln)
-        if mc and mc.group(1) in op_meta:
-            op = mc.group(1)
-            vers = op_meta[op].get("versions") or []
-            if vers:
-                cur = vers[0]
-                vtag = f"{op}@{cur['op_key'][:6]}"
-                if len(vers) > 1:
-                    old = vers[1]
-                    vtag += f" · v{len(vers)} ({cur.get('defined_in_job') or _fmt_jobs(cur.get('jobs', []))}, replaced {old['op_key'][:6]})"
-                elif cur.get("jobs"):
-                    vtag += f" · {_fmt_jobs(cur['jobs'])}"
-                provenance.append({"line": i + 1, "label": f"  · {vtag}", "kind": "op"})
+        mc = re.match(r"^\s*(\w+)(?:\s*:\s*[^=~$\n]+)?\s*(?:\$~?=|~?=|=)\s*(\w+)\s*\(", ln)
+        if mc and mc.group(2) in op_meta:
+            col_name, op = mc.group(1), mc.group(2)
+            vtag, multi = _ver_pill(op)
+            ta = idx.get(cur_tbl_name or "") or {}
+            col_info = next((c for c in (ta.get("columns") or []) if isinstance(c, dict) and c.get("name") == col_name), {})
+            bits = []
+            r_cnt = int(col_info.get("current_rows") or 0) + int(col_info.get("stale_rows") or 0)
+            if r_cnt:
+                bits.append(f"{r_cnt:,} rows")
+            elif ta.get("rows"):
+                bits.append(f"{ta['rows']:,} rows")
+            if col_info.get("bytes"):
+                bits.append(_fmt_bytes(int(col_info["bytes"])))
+            lbl = "✓ cached" + (" · " + " · ".join(bits) if bits else "")
+            provenance.append({"line": i + 1, "ver": vtag, "multi": multi, "label": lbl, "kind": "op"})
 
     # Extract Python source for all transitive ops in pipeline order.
     raw_py = {o["name"]: o for o in extract_py_ops(base_tlane, used_ops)}

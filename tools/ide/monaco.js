@@ -349,18 +349,33 @@ window.FG_MONACO = (() => {
   function applyProvenanceDecorations(m, editor, text, prov) {
     if (!prov || !prov.length) return;
     const lines = text.split("\n");
-    const decos = prov
-      .filter((p) => p.line >= 1 && p.line <= lines.length && p.label)
-      .map((p) => ({
-        range: new m.Range(p.line, 1, p.line, lines[p.line - 1].length + 1),
+    const decos = [];
+    for (const p of prov) {
+      if (p.line < 1 || p.line > lines.length || !p.label) continue;
+      const rng = new m.Range(p.line, 1, p.line, lines[p.line - 1].length + 1);
+      if (p.ver) {
+        decos.push({
+          range: rng,
+          options: {
+            after: {
+              content: p.ver,
+              inlineClassName: p.multi ? "plan-ver plan-ver-multi" : "plan-ver",
+              cursorStops: m.editor.InjectedTextCursorStops.None,
+            },
+          },
+        });
+      }
+      decos.push({
+        range: rng,
         options: {
           after: {
-            content: p.label,
-            inlineClassName: p.kind === "op" ? "plan-tag plan-cached" : "plan-tag",
+            content: p.ver ? p.label : `  ${p.label}`,
+            inlineClassName: "plan-tag plan-cached",
             cursorStops: m.editor.InjectedTextCursorStops.None,
           },
         },
-      }));
+      });
+    }
     planDecos = editor.deltaDecorations(planDecos, decos);
   }
 
