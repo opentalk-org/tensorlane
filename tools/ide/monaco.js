@@ -322,7 +322,7 @@ window.FG_MONACO = (() => {
         const opInfo = (opCall && ctxRef?.syms?.ops?.[opCall]) || (entry?.op_name && ctxRef?.syms?.ops?.[entry.op_name]) || null;
         if (opInfo?.version_badge) {
           decos.push({
-            range: new m.Range(ln, l.length + 1, ln, l.length + 1),
+            range: new m.Range(ln, 1, ln, l.length + 1),
             options: {
               after: {
                 content: opInfo.version_badge,
