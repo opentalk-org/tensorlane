@@ -344,6 +344,41 @@ pub async fn list_owned_prefixes(store: &Store, prefixes: &[&str]) -> Result<Vec
     Ok(owned)
 }
 
+pub async fn register_ve_tables(
+    ctx: &lance::deps::datafusion::prelude::SessionContext,
+    store: &Store,
+    cat: &StoreCatalog,
+    ve: &std::collections::BTreeMap<String, fg_model::edge::VeTableDef>,
+    want: Option<&std::collections::BTreeSet<String>>,
+) -> Result<(Vec<String>, Vec<(String, String, String)>)> {
+    let mut views: Vec<_> = ve
+        .iter()
+        .filter_map(|(n, vt)| vt.view_sql.as_ref().map(|s| (n.clone(), s.clone(), "{}".into())))
+        .collect();
+    let needed = want.map(|w| crate::sqltext::expand_views(w, &views));
+    let wants = |n: &str| needed.as_ref().is_none_or(|s| s.contains(n) || s.contains(&n.to_lowercase()));
+    let (mut names, mut materialized) = (Vec::new(), std::collections::BTreeSet::new());
+    for (n, vt) in ve.iter().filter(|(n, _)| wants(n)) {
+        let spec = match crate::schema::build_ve_table_spec(store, cat, vt).await? {
+            Some(s) => Some(s),
+            None if vt.source_id != *n => {
+                let mut alt = vt.clone();
+                alt.source_id = n.clone();
+                crate::schema::build_ve_table_spec(store, cat, &alt).await?
+            }
+            None => None,
+        };
+        if let Some(spec) = spec {
+            let p = std::sync::Arc::new(crate::sql::GroupTableProvider { store: store.clone(), spec });
+            let _ = ctx.register_table(lance::deps::datafusion::common::TableReference::bare(n.as_str()), p);
+            names.push(n.clone());
+            materialized.insert(n.clone());
+        }
+    }
+    views.retain(|(n, _, _)| wants(n) && !materialized.contains(n));
+    Ok((names, views))
+}
+
 #[cfg(test)]
 #[path = "tests/fleet.rs"]
 mod tests;

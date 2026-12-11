@@ -147,3 +147,91 @@ async fn ve_table_spec_discovers_derived_edges_when_first_supergroup_lacks_edge(
     let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(rows, 2, "must scan both supergroups without failing on missing edge in sgs[0]");
 }
+
+#[test]
+fn bytes_blob_widens_casts_and_keys_ignoring_at() {
+    use arrow_array::{BinaryArray, FixedSizeBinaryArray, StringArray, StructArray};
+    use std::collections::HashMap;
+    let bb_fields = arrow_schema::Fields::from(vec![
+        Field::new("hash", DataType::Utf8, true),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("inline", DataType::Binary, true),
+        Field::new("at", DataType::FixedSizeBinary(16), true),
+    ]);
+    assert!(fg_model::formats::is_bytes_blob(&bb_fields));
+    assert!(fg_model::formats::is_any_blob(&bb_fields));
+    assert_eq!(fg_model::formats::blob_at_idx(&bb_fields), Some(3));
+
+    let bb_ty = DataType::Struct(bb_fields.clone());
+    assert_eq!(widen("audio", &DataType::Binary, &bb_ty).unwrap(), bb_ty);
+    assert_eq!(widen("audio", &bb_ty, &DataType::Binary).unwrap(), bb_ty);
+    assert_eq!(fg_logic::commit::filled(&DataType::Binary, &bb_ty), Some(bb_ty.clone()));
+
+    let before = Schema::new(vec![Field::new("audio", DataType::Binary, true)]);
+    let after = Schema::new(vec![
+        Field::new("audio", bb_ty.clone(), true)
+            .with_metadata(HashMap::from([("fg".into(), "bytes_blob".into())])),
+    ]);
+    let m = merged(&before, &after, &BTreeSet::from([&"audio".to_owned()])).unwrap();
+    assert_eq!(m.field(0).data_type(), &bb_ty);
+    assert_eq!(m.field(0).metadata().get("fg").map(String::as_str), Some("bytes_blob"));
+
+    let raw = BinaryArray::from(vec![Some(b"small".as_slice()), None, Some(b"".as_slice())]);
+    let cast_arr = cast("audio", &raw, &bb_ty).unwrap();
+    let st = cast_arr.as_any().downcast_ref::<StructArray>().unwrap();
+    assert!(st.is_valid(0) && st.is_null(1) && st.is_valid(2));
+    let inl = st.column(2).as_any().downcast_ref::<BinaryArray>().unwrap();
+    assert_eq!(inl.value(0), b"small");
+    assert_eq!(inl.value(2), b"");
+
+    // List(Binary) widens & casts recursively to List(BYTES_BLOB).
+    let list_bin_ty = DataType::List(Arc::new(Field::new("item", DataType::Binary, true)));
+    let list_bb_ty = DataType::List(Arc::new(Field::new("item", bb_ty.clone(), true)));
+    assert_eq!(widen("clips", &list_bin_ty, &list_bb_ty).unwrap(), list_bb_ty);
+    let list_arr = arrow_array::ListArray::new(
+        Arc::new(Field::new("item", DataType::Binary, true)),
+        arrow_buffer::OffsetBuffer::new(vec![0i32, 2, 3].into()),
+        Arc::new(raw),
+        None,
+    );
+    let cast_list = cast("clips", &list_arr, &list_bb_ty).unwrap();
+    let cl = cast_list.as_any().downcast_ref::<arrow_array::ListArray>().unwrap();
+    assert_eq!(cl.len(), 2);
+    assert_eq!(
+        cl.value(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap()
+            .column(2)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap()
+            .value(0),
+        b"small"
+    );
+
+    // Cell keys on BYTES_BLOB must ignore `at` (repacking never invalidates cache) and cover `hash` + `inline`.
+    let mk = |at_byte: u8| {
+        StructArray::try_new(
+            bb_fields.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![Some("deadbeef"), None])),
+                Arc::new(StringArray::from(vec![None::<&str>, None])),
+                Arc::new(BinaryArray::from(vec![None, Some(b"tiny".as_slice())])),
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                        vec![Some([at_byte; 16]), None].into_iter(),
+                        16,
+                    )
+                    .unwrap(),
+                ),
+            ],
+            None,
+        )
+        .unwrap()
+    };
+    let k1 = fg_logic::keys::value_keys(&mk(1)).unwrap();
+    let k2 = fg_logic::keys::value_keys(&mk(9)).unwrap();
+    assert_eq!(k1, k2, "changing `at` pack location must not change BYTES_BLOB cell keys");
+    assert_ne!(k1[0], k1[1]);
+}

@@ -312,7 +312,7 @@ fn keys_of(col: &dyn Array) -> Result<Vec<Key>> {
 /// How many leading fields of a struct its key covers: a blob keys without its trailing `at`.
 fn keyed_fields(t: &DataType) -> usize {
     let DataType::Struct(fs) = t else { unreachable!("called on structs") };
-    fs.len() - usize::from(fg_model::formats::is_blob(fs))
+    fs.len() - usize::from(fg_model::formats::is_any_blob(fs))
 }
 
 fn null() -> Key {

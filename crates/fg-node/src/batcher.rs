@@ -101,12 +101,11 @@ pub(crate) fn values(replies: Vec<Msg>, rows: usize) -> Answer<(Meta, ArrayRef)>
         (true, 0) => return Ok(((meta, arrow_array::new_null_array(&DataType::Null, 0)), bad)),
         (true, _) => return Err(Fault::Lost("the worker replied with no value".into())),
         (false, _) => {
-            let ty = arrays
-                .iter()
-                .map(|a| a.data_type())
-                .find(|t| **t != DataType::Null)
-                .cloned()
-                .unwrap_or(DataType::Null);
+            let mut ty = DataType::Null;
+            for a in &arrays {
+                ty = fg_store::schema::widen("value", &ty, a.data_type())
+                    .map_err(|e| Fault::Lost(e.to_string()))?;
+            }
             let cast_arrays: Vec<ArrayRef> = arrays
                 .into_iter()
                 .map(|a| match a.data_type() {

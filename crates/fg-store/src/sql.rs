@@ -178,11 +178,15 @@ async fn load_group(st: &Store, base: &[String], sc: &SchemaRef, g: &GroupBindin
     for (n, b, c) in edges_read {
         cols.insert(n, align_edge_col(&b, c, rows)?);
     }
-    let arrays = sc
+    let arrays: Vec<ArrayRef> = sc
         .fields()
         .iter()
-        .map(|f| cols.remove(f.name()).unwrap_or_else(|| arrow_array::new_null_array(f.data_type(), rows)))
-        .collect();
+        .map(|f| match cols.remove(f.name()) {
+            Some(c) if c.data_type() == f.data_type() => Ok(c),
+            Some(c) => crate::schema::cast(f.name(), &c, f.data_type()),
+            None => Ok(arrow_array::new_null_array(f.data_type(), rows)),
+        })
+        .collect::<Result<_>>()?;
     let mut batch = RecordBatch::try_new(sc.clone(), arrays)?;
     if g.mask_bits.is_some() || !g.del_bitmap.is_empty() {
         batch = filter_record_batch(&batch, &BooleanArray::from((0..rows).map(keep).collect::<Vec<_>>()))?;

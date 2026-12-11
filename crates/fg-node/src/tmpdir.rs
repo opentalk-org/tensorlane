@@ -345,34 +345,7 @@ pub(crate) fn batch_numeric_stats(rows: &arrow_array::RecordBatch) -> Vec<(Strin
 }
 
 pub(crate) fn widen_type(a: arrow_schema::DataType, b: arrow_schema::DataType) -> arrow_schema::DataType {
-    use arrow_schema::{DataType, Field};
-    use std::sync::Arc;
-    match (a, b) {
-        (DataType::Null, x) | (x, DataType::Null) => x,
-        (DataType::List(fa), DataType::List(fb)) => DataType::List(Arc::new(Field::new(
-            fa.name(),
-            widen_type(fa.data_type().clone(), fb.data_type().clone()),
-            true,
-        ))),
-        (DataType::LargeList(fa), DataType::LargeList(fb)) => DataType::LargeList(Arc::new(Field::new(
-            fa.name(),
-            widen_type(fa.data_type().clone(), fb.data_type().clone()),
-            true,
-        ))),
-        (DataType::Struct(fa), DataType::Struct(fb)) if fa.len() == fb.len() => DataType::Struct(
-            fa.iter()
-                .zip(fb.iter())
-                .map(|(x, y)| {
-                    Arc::new(Field::new(
-                        x.name(),
-                        widen_type(x.data_type().clone(), y.data_type().clone()),
-                        x.is_nullable() || y.is_nullable(),
-                    ))
-                })
-                .collect(),
-        ),
-        (x, _) => x,
-    }
+    fg_store::schema::widen("value", &a, &b).unwrap_or(a)
 }
 
 pub(crate) async fn keymap_lookup_rows(

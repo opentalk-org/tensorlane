@@ -3,8 +3,6 @@
 import atexit
 import functools
 import itertools
-import json
-import math
 import os
 import pathlib
 import re
@@ -16,6 +14,7 @@ import pyarrow as pa
 
 from fieldgraph import blob, codec
 from fieldgraph.actors import Actor
+from fieldgraph.codec_decode import sql_params as _sql_params
 
 _IDLE = re.compile(r"(\d+)([smh])")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -45,25 +44,6 @@ def _name(name: str, what: str = "name") -> str:
     if bad:
         raise ValueError(f"{what} {name!r}: invalid identifier")
     return name
-
-
-def _sql_params(params: Any) -> Any:
-    if isinstance(params, Mapping):
-        named = [(f":{k}", v) for k, v in params.items()]
-    elif isinstance(params, str) or not isinstance(params, Iterable | None):
-        raise TypeError(f"params is a sequence or a mapping, not {type(params).__name__}")
-    else:
-        named = [(f"${i}", v) for i, v in enumerate(params or (), 1)]
-    for label, top in named:
-        stack = [top]
-        while stack:
-            v = stack.pop()
-            if isinstance(v, int) and not isinstance(v, bool) and not -(2**63) <= v < 2**64:
-                raise ValueError(f"SQL parameter {label} = {v} does not fit 64 bits")
-            if isinstance(v, float) and not math.isfinite(v):
-                raise ValueError(f"SQL parameter {label} = {v} has no SQL literal")
-            stack.extend(v.values() if isinstance(v, dict) else v if isinstance(v, (list, tuple)) else ())
-    return json.loads(json.dumps(params, default=str))
 
 
 def _materialize(v: Any) -> Any:
@@ -112,8 +92,10 @@ class _Conn:
 class Result:
     """Streaming SQL query result."""
 
-    def __init__(self, open_reader: Callable[[], Iterable[pa.RecordBatch]], query: str = ""):
-        self._open, self._query = open_reader, query
+    def __init__(
+        self, open_reader: Callable[[], Iterable[pa.RecordBatch]], query: str = "", conn: _Conn | None = None
+    ):
+        self._open, self._query, self._conn = open_reader, query, conn
 
     def __iter__(self) -> Iterator[pa.RecordBatch]:
         return iter(self._open())
@@ -125,6 +107,11 @@ class Result:
         return self.to_arrow().to_pandas()
 
     def to_pylist(self) -> list[dict]:
+        if self._conn is not None:
+            out: list[dict] = []
+            for b in self:
+                out.extend(self._conn._decode(b))
+            return out
         return self.to_arrow().to_pylist()
 
     def take(self, max_rows: int) -> tuple[list[str], list[dict], int, bool]:
@@ -246,7 +233,7 @@ class Project:
         if lane is None and "fg." not in query.lower():
             raise ValueError("p.sql requires a .tlane/.trun path for non-system tables")
         ir = None if lane is None else self._resolve_lane(lane, var_file)[0]
-        return Result(lambda: self._conn._rt.sql(query, _sql_params(params), ir), query)
+        return Result(lambda: self._conn._rt.sql(query, _sql_params(params), ir), query, self._conn)
 
     def get(self, lane: str | None, ref: str, *, var_file: str | None = None) -> Any:
         _typed(lane=(lane, str | None), ref=(ref, str))
@@ -294,10 +281,13 @@ class Project:
         blobs: dict = {}
         batch = codec.encode_rows(items, blobs)
         paths = {h: str(p) for h, p in blobs.items()}
-        if mode == "upsert":
-            self._conn._rt.upsert(source_id, batch, paths)
-        else:
-            self._conn._rt.append(source_id, batch, paths, mode == "replace")
+        try:
+            if mode == "upsert":
+                self._conn._rt.upsert(source_id, batch, paths)
+            else:
+                self._conn._rt.append(source_id, batch, paths, mode == "replace")
+        finally:
+            blob.cleanup_staged(paths)
 
     def delete(
         self,
@@ -366,7 +356,17 @@ class Project:
         _typed(tag=(tag, str | None), description=(description, str | None), scratch=(scratch, bool))
         vfs = list(var_files) if var_files else []
         jid = self._conn._rt.run_lane(
-            path_or_src, target, limit, follow, list(keep), list(refresh), tag, scratch, list(replace), vfs, description
+            path_or_src,
+            target,
+            limit,
+            follow,
+            list(keep),
+            list(refresh),
+            tag,
+            scratch,
+            list(replace),
+            vfs,
+            description,
         )
         return Job(self._conn, jid)
 

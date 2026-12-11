@@ -350,7 +350,7 @@ pub(crate) fn align_batch(
             Some(c) if *c.data_type() == arrow_schema::DataType::Null => {
                 Ok(arrow_array::new_null_array(f.data_type(), n))
             }
-            Some(c) => Ok(lance::deps::datafusion::arrow::compute::cast(c.as_ref(), f.data_type())?),
+            Some(c) => fg_store::schema::cast(f.name(), c.as_ref(), f.data_type()),
             None => Ok(arrow_array::new_null_array(f.data_type(), n)),
         })
         .collect::<Result<_>>()?;
@@ -369,7 +369,7 @@ pub(crate) fn concat_widened(vals: &[arrow_array::ArrayRef]) -> Result<arrow_arr
         .map(|a| match a.data_type() {
             t if *t == dt => Ok(a.clone()),
             DataType::Null => Ok(arrow_array::new_null_array(&dt, a.len())),
-            _ => Ok(lance::deps::datafusion::arrow::compute::cast(a.as_ref(), &dt)?),
+            _ => fg_store::schema::cast("value", a.as_ref(), &dt),
         })
         .collect::<Result<_>>()?;
     let refs: Vec<&dyn Array> = norm.iter().map(ArrayRef::as_ref).collect();

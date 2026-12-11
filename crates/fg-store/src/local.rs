@@ -200,6 +200,99 @@ impl ObjectStore for Local {
     }
 }
 
+type LocalPackIndex = std::collections::BTreeMap<fg_model::ids::Key, (u64, u64, u64)>;
+
+fn read_local_pack_tail(p: &std::path::Path) -> Option<(std::ops::Range<u64>, LocalPackIndex)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(p).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    let end = file_len.checked_sub(4)?;
+    f.seek(SeekFrom::End(-4)).ok()?;
+    let mut len_buf = [0u8; 4];
+    f.read_exact(&mut len_buf).ok()?;
+    let flen = u32::from_le_bytes(len_buf) as u64;
+    let start = end.checked_sub(flen)?;
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = vec![0u8; flen as usize];
+    f.read_exact(&mut tail).ok()?;
+    Some((start..file_len, serde_json::from_slice(&tail).ok()?))
+}
+
+/// Searches local `.pack` files with an in-memory tail cache keyed by `(path, file_size)`.
+pub fn locate_local_pack_blob(
+    dir: &std::path::Path,
+    key: fg_model::ids::Key,
+) -> Option<(fg_model::formats::Span, fg_model::wire::PackFile)> {
+    type Cache = std::sync::Mutex<
+        std::collections::HashMap<(std::path::PathBuf, u64), (std::ops::Range<u64>, LocalPackIndex)>,
+    >;
+    static TAIL_CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+    let cache = TAIL_CACHE.get_or_init(Default::default);
+    for shard in std::fs::read_dir(dir).ok()?.flatten() {
+        for entry in std::fs::read_dir(shard.path()).ok().into_iter().flatten().flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("pack") {
+                continue;
+            }
+            let Ok(sz) = std::fs::metadata(&p).map(|m| m.len()) else { continue };
+            let hit = cache
+                .lock()
+                .unwrap()
+                .get(&(p.clone(), sz))
+                .map(|(t, idx)| (t.clone(), idx.get(&key).copied()));
+            let (tail, found) = match hit {
+                Some(h) => h,
+                None => {
+                    let Some((tail, idx)) = read_local_pack_tail(&p) else { continue };
+                    let found = idx.get(&key).copied();
+                    let mut g = cache.lock().unwrap();
+                    if g.len() > 2048 {
+                        g.clear();
+                    }
+                    g.insert((p, sz), (tail.clone(), idx));
+                    (tail, found)
+                }
+            };
+            if let Some((pid, off, len)) = found {
+                let id = fg_model::ids::FileId(pid);
+                return Some((
+                    fg_model::formats::Span { pack: id, off, len },
+                    fg_model::wire::PackFile { id, size: sz, tail },
+                ));
+            }
+        }
+    }
+    None
+}
+
+pub async fn build_ve_run_spec(
+    store: &crate::objstore::Store,
+    cat: &crate::commit::StoreCatalog,
+    vt: &fg_model::edge::VeTableDef,
+    ver: &str,
+) -> fg_model::Result<Option<crate::sql::TableSpec>> {
+    let run_id = cat.tag_job(ver).await?.unwrap_or_else(|| ver.to_owned());
+    let Some(raw) = crate::store::load_run_snapshot(store, cat, &run_id).await? else { return Ok(None) };
+    let entries: Vec<fg_model::edge::RunSnapshotEntry> =
+        serde_json::from_slice(&raw).map_err(|e| fg_model::Error::Corrupt(format!("run snapshot: {e}")))?;
+    let Some(entry) = entries.into_iter().find(|e| e.source_id == vt.source_id) else { return Ok(None) };
+    let Some(mut spec) = crate::schema::build_ve_table_spec(store, cat, vt).await? else { return Ok(None) };
+    let allow: std::collections::BTreeSet<_> = entry.supergroups.into_iter().collect();
+    if !allow.is_empty() {
+        spec.groups.retain(|g| allow.contains(&g.group));
+    }
+    for (col_or_path, eh) in entry.edges {
+        if let Some(col) = vt.derived_edges.keys().find(|c| *c == &col_or_path)
+            && eh != fg_model::ids::Key::default()
+        {
+            spec.groups.iter_mut().for_each(|g| {
+                g.edge_overrides.insert(col.clone(), crate::sql::EdgeSource::EdgeFile(eh));
+            });
+        }
+    }
+    Ok(Some(spec))
+}
+
 #[cfg(test)]
 #[path = "tests/local.rs"]
 mod tests;

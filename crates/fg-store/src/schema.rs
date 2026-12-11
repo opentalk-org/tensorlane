@@ -4,15 +4,18 @@ use arrow_array::{Array, ArrayRef, StructArray, new_null_array};
 use arrow_schema::{DataType, Field, Fields, Schema};
 use fg_model::{Error, Result};
 use lance::deps::datafusion::arrow::compute::{CastOptions, cast_with_options};
-use std::collections::BTreeSet;
-use std::sync::Arc;
-
+use std::{collections::BTreeSet, sync::Arc};
 pub fn widen(column: &str, a: &DataType, b: &DataType) -> Result<DataType> {
     use DataType::*;
     let bad = || Err(Error::Invalid(format!("column {column}: {a} and {b} do not widen to one type")));
     Ok(match (a, b) {
         (a, b) if a == b => a.clone(),
         (Null, t) | (t, Null) => t.clone(),
+        (Binary | LargeBinary, Struct(s)) | (Struct(s), Binary | LargeBinary)
+            if fg_model::formats::is_bytes_blob(s) =>
+        {
+            Struct(s.clone())
+        }
         (a, b) if a.is_integer() && b.is_integer() => Int64,
         (a, b) if (a.is_integer() || a.is_floating()) && (b.is_integer() || b.is_floating()) => Float64,
         (List(a), List(b)) => List(Arc::new(Field::new(
@@ -67,12 +70,52 @@ pub fn merged(
             true => fg_logic::commit::filled(a, b),
             false => widen(f.name(), a, b).ok(),
         };
-        *g = g.clone().with_data_type(t.ok_or_else(|| format!("column {} is {a} and {b}", f.name()))?);
+        let t = t.ok_or_else(|| format!("column {} is {a} and {b}", f.name()))?;
+        let meta = if g.metadata().is_empty() && !f.metadata().is_empty() {
+            f.metadata().clone()
+        } else {
+            g.metadata().clone()
+        };
+        *g = g.clone().with_data_type(t).with_metadata(meta);
     }
     Ok(Schema::new(fields))
 }
 
 pub fn cast(column: &str, values: &dyn Array, to: &DataType) -> Result<ArrayRef> {
+    if matches!(values.data_type(), DataType::Binary | DataType::LargeBinary)
+        && let DataType::Struct(fs) = to
+        && fg_model::formats::is_bytes_blob(fs)
+    {
+        let n = values.len();
+        let inline = cast(&format!("{column}.inline"), values, fs[2].data_type())?;
+        let cols = vec![
+            new_null_array(fs[0].data_type(), n),
+            new_null_array(fs[1].data_type(), n),
+            inline,
+            new_null_array(fs[3].data_type(), n),
+        ];
+        return Ok(Arc::new(StructArray::try_new_with_length(fs.clone(), cols, values.nulls().cloned(), n)?));
+    }
+    if let (DataType::List(_), DataType::List(to_f)) = (values.data_type(), to) {
+        let l = values.as_any().downcast_ref::<arrow_array::ListArray>().expect("list");
+        let v = cast(&format!("{column}[]"), l.values().as_ref(), to_f.data_type())?;
+        return Ok(Arc::new(arrow_array::ListArray::try_new(
+            to_f.clone(),
+            l.offsets().clone(),
+            v,
+            l.nulls().cloned(),
+        )?));
+    }
+    if let (DataType::LargeList(_), DataType::LargeList(to_f)) = (values.data_type(), to) {
+        let l = values.as_any().downcast_ref::<arrow_array::LargeListArray>().expect("large list");
+        let v = cast(&format!("{column}[]"), l.values().as_ref(), to_f.data_type())?;
+        return Ok(Arc::new(arrow_array::LargeListArray::try_new(
+            to_f.clone(),
+            l.offsets().clone(),
+            v,
+            l.nulls().cloned(),
+        )?));
+    }
     if let (DataType::Struct(from), DataType::Struct(fields)) = (values.data_type(), to) {
         let s = values.as_any().downcast_ref::<StructArray>().expect("struct type");
         let field = |f: &Arc<Field>| match from.find(f.name()) {
@@ -245,43 +288,70 @@ pub async fn build_ve_table_spec(
         fields.push(fld);
         base_cols.push(base);
     }
-    if by_ord.is_empty() {
-        for sg in sgs.iter().skip(1) {
-            if let Ok(Some(sc)) = crate::lance_write::sg_schema(store, sg).await {
-                for f in sc.fields() {
-                    if !fields.iter().any(|x| x.name() == f.name()) {
-                        fields.push((**f).clone().with_nullable(true));
-                        base_cols.push(f.name().clone());
+    for sg in sgs.iter().skip(1) {
+        if let Ok(Some(sc)) = crate::lance_write::sg_schema(store, sg).await {
+            let mut gord = 0usize;
+            for f in sc.fields() {
+                let logical = if f.name().starts_with('_') {
+                    f.name().as_str()
+                } else {
+                    let l = by_ord.get(&gord).copied().unwrap_or(f.name().as_str());
+                    gord += 1;
+                    l
+                };
+                if let Some(ex) = fields.iter_mut().find(|x| x.name() == logical) {
+                    if ex.data_type() != f.data_type()
+                        && let Ok(wt) = widen(logical, ex.data_type(), f.data_type())
+                    {
+                        let meta = if ex.metadata().is_empty() && !f.metadata().is_empty() {
+                            f.metadata().clone()
+                        } else {
+                            ex.metadata().clone()
+                        };
+                        *ex = ex.clone().with_data_type(wt).with_metadata(meta);
                     }
+                } else if by_ord.is_empty() {
+                    fields.push((**f).clone().with_nullable(true));
+                    base_cols.push(f.name().clone());
                 }
             }
         }
     }
     let mut edge_overrides = std::collections::BTreeMap::new();
     for (col, &eh) in &vt.derived_edges {
-        let mut eb = None;
+        let mut ef: Option<Field> = None;
         for sg in sgs.iter().rev() {
-            match crate::store::read_edge(store, eh, sg.group).await {
-                Ok(mut bs) if !bs.is_empty() => {
-                    eb = Some(bs.swap_remove(0));
-                    break;
-                }
-                Ok(_) | Err(Error::NotFound(_)) => continue,
+            let esc = match crate::store::read_edge_schema(store, eh, sg.group).await {
+                Ok(sc) => sc,
+                Err(Error::NotFound(_)) => continue,
                 Err(e) => return Err(e),
-            }
+            };
+            let Some(cand) = esc
+                .field_with_name(col)
+                .or_else(|_| esc.field_with_name("value"))
+                .ok()
+                .or_else(|| esc.fields().first().map(Arc::as_ref))
+            else {
+                continue;
+            };
+            ef = Some(match ef {
+                None => cand.clone(),
+                Some(prev) if prev.data_type() == cand.data_type() => prev,
+                Some(prev) => {
+                    let wt = widen(col, prev.data_type(), cand.data_type())
+                        .unwrap_or_else(|_| prev.data_type().clone());
+                    let meta = if prev.metadata().is_empty() && !cand.metadata().is_empty() {
+                        cand.metadata().clone()
+                    } else {
+                        prev.metadata().clone()
+                    };
+                    prev.with_data_type(wt).with_metadata(meta)
+                }
+            });
         }
-        let Some(eb) = eb else { continue };
-        let esc = eb.schema();
-        let Some(ef) = esc
-            .field_with_name(col)
-            .or_else(|_| esc.field_with_name("value"))
-            .ok()
-            .or_else(|| esc.fields().first().map(Arc::as_ref))
-        else {
-            continue;
-        };
+        let Some(ef) = ef else { continue };
         if !fields.iter().any(|f| f.name() == col) {
-            fields.push(ef.clone().with_name(col).with_nullable(true));
+            fields.push(ef.with_name(col).with_nullable(true));
         }
         edge_overrides.insert(col.clone(), crate::sql::EdgeSource::EdgeFile(eh));
     }
@@ -321,78 +391,9 @@ pub async fn build_ve_table_spec(
     }
     Ok(Some(crate::sql::TableSpec { schema: Arc::new(arrow_schema::Schema::new(fields)), base_cols, groups }))
 }
-
-/// Resolves `FOR VERSION AS OF` directly from `runs` (inline or spilled via `load_run_snapshot`).
-pub async fn build_ve_run_spec(
-    store: &crate::objstore::Store,
-    cat: &crate::commit::StoreCatalog,
-    vt: &fg_model::edge::VeTableDef,
-    ver: &str,
-) -> Result<Option<crate::sql::TableSpec>> {
-    let run_id = cat.tag_job(ver).await?.unwrap_or_else(|| ver.to_owned());
-    let Some(raw) = crate::store::load_run_snapshot(store, cat, &run_id).await? else {
-        return Ok(None);
-    };
-    let entries: Vec<fg_model::edge::RunSnapshotEntry> =
-        serde_json::from_slice(&raw).map_err(|e| Error::Corrupt(format!("run snapshot: {e}")))?;
-    let Some(entry) = entries.into_iter().find(|e| e.source_id == vt.source_id) else {
-        return Ok(None);
-    };
-    let Some(mut spec) = build_ve_table_spec(store, cat, vt).await? else { return Ok(None) };
-    let allow: std::collections::BTreeSet<_> = entry.supergroups.into_iter().collect();
-    if !allow.is_empty() {
-        spec.groups.retain(|g| allow.contains(&g.group));
-    }
-    for (col_or_path, eh) in entry.edges {
-        if let Some(col) = vt.derived_edges.keys().find(|c| *c == &col_or_path)
-            && eh != fg_model::ids::Key::default()
-        {
-            spec.groups.iter_mut().for_each(|g| {
-                g.edge_overrides.insert(col.clone(), crate::sql::EdgeSource::EdgeFile(eh));
-            });
-        }
-    }
-    Ok(Some(spec))
-}
-
-/// Registers all `.tlane` VE base tables directly into a DataFusion `SessionContext`
-/// (zero reads of legacy SQLite `tables`/`files`/`recipes`) and returns `(names, views)`.
-pub async fn register_ve_tables(
-    ctx: &lance::deps::datafusion::prelude::SessionContext,
-    store: &crate::objstore::Store,
-    cat: &crate::commit::StoreCatalog,
-    ve: &std::collections::BTreeMap<String, fg_model::edge::VeTableDef>,
-    want: Option<&std::collections::BTreeSet<String>>,
-) -> Result<(Vec<String>, Vec<(String, String, String)>)> {
-    let mut views: Vec<_> = ve
-        .iter()
-        .filter_map(|(n, vt)| vt.view_sql.as_ref().map(|s| (n.clone(), s.clone(), "{}".into())))
-        .collect();
-    let needed = want.map(|w| crate::sqltext::expand_views(w, &views));
-    let wants = |n: &str| needed.as_ref().is_none_or(|s| s.contains(n) || s.contains(&n.to_lowercase()));
-    let mut names = Vec::new();
-    let mut materialized = std::collections::BTreeSet::new();
-    for (n, vt) in ve.iter().filter(|(n, _)| wants(n)) {
-        let spec = match build_ve_table_spec(store, cat, vt).await? {
-            Some(s) => Some(s),
-            None if vt.source_id != *n => {
-                let mut alt = vt.clone();
-                alt.source_id = n.clone();
-                build_ve_table_spec(store, cat, &alt).await?
-            }
-            None => None,
-        };
-        if let Some(spec) = spec {
-            let p = Arc::new(crate::sql::GroupTableProvider { store: store.clone(), spec });
-            let _ = ctx.register_table(lance::deps::datafusion::common::TableReference::bare(n.as_str()), p);
-            names.push(n.clone());
-            materialized.insert(n.clone());
-        }
-    }
-    views.retain(|(n, _, _)| wants(n) && !materialized.contains(n));
-    Ok((names, views))
-}
+pub use crate::fleet::register_ve_tables;
 pub(crate) use crate::functions::pred_ok;
+pub use crate::local::build_ve_run_spec;
 #[cfg(test)]
 #[path = "tests/schema.rs"]
 mod tests;

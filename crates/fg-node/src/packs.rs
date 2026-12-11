@@ -337,9 +337,8 @@ pub(crate) fn prefetch_packs(store: &Store, batch: &arrow_array::RecordBatch) {
     use std::collections::BTreeSet;
     fn collect(a: &dyn Array, out: &mut BTreeSet<u64>) {
         if let Some(s) = a.as_struct_opt() {
-            if s.num_columns() == 3
-                && s.fields()[2].name() == "at"
-                && let Some(ats) = s.column(2).as_fixed_size_binary_opt()
+            if let Some(at_idx) = formats::blob_at_idx(s.fields())
+                && let Some(ats) = s.column(at_idx).as_fixed_size_binary_opt()
             {
                 for i in 0..ats.len() {
                     if ats.is_valid(i) && ats.value(i).len() >= 4 {
@@ -354,22 +353,23 @@ pub(crate) fn prefetch_packs(store: &Store, batch: &arrow_array::RecordBatch) {
             }
         } else if let Some(l) = a.as_list_opt::<i32>() {
             collect(l.values().as_ref(), out);
+        } else if let Some(l) = a.as_list_opt::<i64>() {
+            collect(l.values().as_ref(), out);
         }
     }
     let mut packs = BTreeSet::new();
     batch.columns().iter().for_each(|c| collect(c.as_ref(), &mut packs));
     let url = store.url().to_string();
-    let seen = PACK_INFLIGHT.get_or_init(Default::default);
-    let mut g = seen.lock().unwrap();
+    let mut g = PACK_INFLIGHT.get_or_init(Default::default).lock().unwrap();
     for pid in packs {
         if g.len() > 256 {
             g.clear();
         }
         g.entry((url.clone(), pid)).or_insert_with(|| {
-            let s = store.clone();
-            let p = object_store::path::Path::from(fg_store::store::blob_pack_path(pid));
-            let handle = tokio::spawn(async move { s.get_whole(&p).await.ok() });
-            async move { handle.await.ok().flatten() }.boxed().shared()
+            let (s, p) =
+                (store.clone(), object_store::path::Path::from(fg_store::store::blob_pack_path(pid)));
+            let h = tokio::spawn(async move { s.get_whole(&p).await.ok() });
+            async move { h.await.ok().flatten() }.boxed().shared()
         });
     }
 }
@@ -380,14 +380,11 @@ pub(crate) async fn keymap_lookup<P: fg_model::formats::Payload>(
     keys: &[fg_model::ids::Key],
 ) -> Result<Vec<Option<P>>> {
     let mut out = vec![None; keys.len()];
-    for run in runs.iter().rev() {
+    for run in runs.iter().rev().filter(|r| !r.tail.is_empty()) {
         let need: Vec<_> =
             keys.iter().enumerate().filter(|(i, _)| out[*i].is_none()).map(|(_, &k)| k).collect();
         if need.is_empty() {
             break;
-        }
-        if run.tail.is_empty() {
-            continue;
         }
         let hits = fg_store::index::probe_lsm_slice(store, &run.path, run.tail.clone(), &need).await?;
         for (i, k) in keys.iter().enumerate() {

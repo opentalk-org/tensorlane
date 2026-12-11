@@ -58,6 +58,7 @@ def_fn!(pub async fn take_group_rows(s: &Store, g: Key, rows: &[u32], c: &[&str]
 def_fn!(pub async fn read_group_projected(s: &Store, g: Key, c: &[&str]) -> Res<Vec<RB>> => read_lance_batches(s, &group_path(g), Some(c)).await);
 def_fn!(pub async fn write_edge(s: &Store, e: Key, g: Key, b: &RB) -> Res<(String, usize)> => write_edge_with_tail(s, e, g, b, &[]).await.map(|(p, sz, _)| (p, sz)));
 def_fn!(pub async fn read_edge(s: &Store, e: Key, g: Key) -> Res<Vec<RB>> => read_lance_batches(s, &edge_path(e, g), None).await);
+def_fn!(pub async fn read_edge_schema(s: &Store, e: Key, g: Key) -> Res<Arc<Schema>> => Ok(Arc::new(Schema::from(lf::open_lazy(s, &Path::from(edge_path(e, g))).await?.schema().as_ref()))));
 def_fn!(pub async fn read_spilled_deletion(s: &Store, h: Key) -> Res<Vec<u32>> => decode_roaring(&get_all(s, &deletion_path(h)).await?));
 def_fn!(pub async fn read_supergroup_stats(s: &Store, sg: Key, e: Key) -> Res<Vec<GroupStats>> => { let (_, mut rows) = read_pq::<Value>(get_all(s, &stats_path(sg, e)).await?)?; rename_stats(&mut rows, true); rows.into_iter().map(|v| serde_json::from_value(v).ctx("stat")).collect() });
 def_fn!(pub async fn load_run_snapshot(s: &Store, cat: &StoreCatalog, run_id: &str) -> Res<Option<Vec<u8>>> => match cat.run_snapshot(run_id).await? { Some((Some(i), _, _)) => Ok(Some(i)), Some((None, Some(p), _)) => read_run_parquet(get_all(s, &p).await?), _ => Ok(None) });

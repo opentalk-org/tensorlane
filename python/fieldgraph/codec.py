@@ -34,6 +34,14 @@ from fieldgraph.codec_decode import (
 )
 
 BLOB = pa.struct([("hash", pa.string()), ("name", pa.string()), ("at", pa.binary(16))])  # O-D3
+BYTES_BLOB = pa.struct(
+    [
+        ("hash", pa.string()),
+        ("name", pa.string()),
+        ("inline", pa.binary()),
+        ("at", pa.binary(16)),
+    ]
+)
 _LEAVES = (bool, int, float, str, bytes, dt.date, dt.time, dt.timedelta, decimal.Decimal, np.generic)
 _SCALARS = {bool: pa.bool_(), int: pa.int64(), float: pa.float64(), str: pa.string(), bytes: pa.binary()}
 _BY_PA = {v: k for k, v in _SCALARS.items()}
@@ -94,6 +102,10 @@ def encode(
         t = type(values[0]) if type(values) is list and values else None
         alt = hint is not None and (pt.is_string_view(hint.type) or pt.is_dictionary(hint.type))
         if t in _SCALARS and not alt and set(map(type, values)) == {t}:  # homogeneous scalar list: one C pass
+            if t is bytes and blobs is not None and any(len(v) > blob.BLOB_INLINE_MAX for v in values):
+                field = pa.field(name, BYTES_BLOB, metadata={TAG: b"bytes_blob"})
+                arrays.append(_build(values, field, blobs)), fields.append(field)
+                continue
             arr = _fast_array(values, t) or pa.array(values)
             arrays.append(arr), fields.append(pa.field(name, arr.type))
             continue
@@ -118,7 +130,7 @@ def encode(
             field = pa.field(name, arr.type)
         else:
             vals = values if type(values) is list else list(values)
-            field = _fill(_field(name, vals, name, hint and hint.type), hint)
+            field = _fill(_field(name, vals, name, hint and hint.type, blobs is not None), hint)
             arrays.append(_build(vals, field, blobs))
         fields.append(field)
     return pa.RecordBatch.from_arrays(arrays, schema=pa.schema(fields))
@@ -201,12 +213,16 @@ def _tensor_field(n: str, dt: np.dtype, th: bool, vec: bool) -> pa.Field:
     return pa.field(n, tensor.storage(dt, vec), metadata={TAG: b"tensor:torch" if th else b"tensor:numpy"})
 
 
-def _field(name: str, values: list, path: str, hint: pa.DataType | None = None) -> pa.Field:
+def _field(
+    name: str, values: list, path: str, hint: pa.DataType | None = None, offload: bool = False
+) -> pa.Field:
     present = [v for v in values if v is not None]
     if not present:
         return pa.field(name, pa.null())
     first, kinds = present[0], set(map(type, present))
     if len(kinds) == 1 and issubclass(type(first), _LEAVES):
+        if type(first) is bytes and offload and any(len(v) > blob.BLOB_INLINE_MAX for v in present):
+            return pa.field(name, BYTES_BLOB, metadata={TAG: b"bytes_blob"})
         return pa.field(name, _SCALARS.get(type(first)) or pa.array([first]).type)
     if len(kinds) == 1 and _tensor(first) and len({v.dtype for v in present}) == 1:
         return _tensor_field(name, _dtype(first), _torch(first), all(v.ndim == 1 for v in present))
@@ -224,12 +240,13 @@ def _field(name: str, values: list, path: str, hint: pa.DataType | None = None) 
     if kind == "list":
         try:
             item = hint.value_type if hint is not None and pt.is_list(hint) else None
-            return pa.field(name, pa.list_(_field("item", _flat(present), f"{path}[]", item)))
+            return pa.field(name, pa.list_(_field("item", _flat(present), f"{path}[]", item, offload)))
         except TypeError:  # mixed items: positional fields as a List template (K10)
             if len({len(v) for v in present}) != 1:
                 raise
             items = [
-                _field(str(i), list(map(itemgetter(i), present)), f"{path}[{i}]") for i in range(len(first))
+                _field(str(i), list(map(itemgetter(i), present)), f"{path}[{i}]", offload=offload)
+                for i in range(len(first))
             ]
             return pa.field(
                 name,
@@ -243,13 +260,13 @@ def _field(name: str, values: list, path: str, hint: pa.DataType | None = None) 
                 name,
                 pa.struct(
                     [
-                        _field(k, [v.get(k) for v in present], f"{path}.{k}", sub.get(k))
+                        _field(k, [v.get(k) for v in present], f"{path}.{k}", sub.get(k), offload)
                         for k in dict.fromkeys(_flat(present))
                     ]
                 ),
             )
         vals = _flat(map(methodcaller("values"), present))
-        items = _field("value", vals, f"{path}[]", hint.item_type if mapped else None)
+        items = _field("value", vals, f"{path}[]", hint.item_type if mapped else None, False)
         return pa.field(name, pa.map_(pa.string() if pt.is_null(keys.type) else keys.type, items))
     if isinstance(kind, tuple):
         return _tensor_field(name, kind[1], _torch(first), all(v.ndim == 1 for v in present))
@@ -258,7 +275,13 @@ def _field(name: str, values: list, path: str, hint: pa.DataType | None = None) 
     if dataclasses.is_dataclass(first):
         cls, hints = type(first), _hints(type(first))
         children = [
-            _field(f.name, list(map(attrgetter(f.name), present)), f"{path}.{f.name}", hints.get(f.name))
+            _field(
+                f.name,
+                list(map(attrgetter(f.name), present)),
+                f"{path}.{f.name}",
+                hints.get(f.name),
+                offload,
+            )
             for f in dataclasses.fields(cls)
         ]
         return pa.field(name, pa.struct(children), metadata={TAG: type_tag(cls).encode()})
@@ -291,6 +314,8 @@ def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
         return tensor.build(values, present, t, mask)
     if tag == "blob":
         return pa.array([None if v is None else blob.cell(v, blobs) for v in values], BLOB)
+    if tag == "bytes_blob":
+        return pa.array([None if v is None else blob.bytes_cell(v, blobs) for v in values], BYTES_BLOB)
     if pt.is_struct(t):
         if not len(t):
             return pa.array([None if v is None else {} for v in values], t)

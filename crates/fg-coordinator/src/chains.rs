@@ -243,8 +243,8 @@ impl Shared {
 
 fn collect_unlocated<'a>(c: &'a ArrayRef, out: &mut Vec<&'a str>) {
     if let Some(s) = c.as_struct_opt() {
-        if fg_model::formats::is_blob(s.fields()) {
-            let (hashes, ats) = (s.column(0).as_string::<i32>(), s.column(2).as_fixed_size_binary());
+        if let Some(at_idx) = fg_model::formats::blob_at_idx(s.fields()) {
+            let (hashes, ats) = (s.column(0).as_string::<i32>(), s.column(at_idx).as_fixed_size_binary());
             out.extend(
                 (0..s.len()).filter(|i| ats.is_null(*i) && hashes.is_valid(*i)).map(|i| hashes.value(i)),
             );
@@ -261,8 +261,8 @@ fn collect_unlocated<'a>(c: &'a ArrayRef, out: &mut Vec<&'a str>) {
 fn fill_located(c: &ArrayRef, found: &mut impl Iterator<Item = Option<[u8; 16]>>) -> Result<ArrayRef> {
     use arrow_array::{LargeListArray, ListArray, StructArray};
     if let Some(s) = c.as_struct_opt() {
-        let cols: Vec<ArrayRef> = if fg_model::formats::is_blob(s.fields()) {
-            let (hashes, ats) = (s.column(0).as_string::<i32>(), s.column(2).as_fixed_size_binary());
+        let cols: Vec<ArrayRef> = if let Some(at_idx) = fg_model::formats::blob_at_idx(s.fields()) {
+            let (hashes, ats) = (s.column(0).as_string::<i32>(), s.column(at_idx).as_fixed_size_binary());
             let mut at = arrow_array::builder::FixedSizeBinaryBuilder::with_capacity(s.len(), 16);
             for i in 0..s.len() {
                 match (ats.is_valid(i), hashes.is_valid(i)) {
@@ -277,7 +277,9 @@ fn fill_located(c: &ArrayRef, found: &mut impl Iterator<Item = Option<[u8; 16]>>
                     (false, false) => at.append_null(),
                 }
             }
-            vec![s.column(0).clone(), s.column(1).clone(), Arc::new(at.finish())]
+            let mut cols = s.columns().to_vec();
+            cols[at_idx] = Arc::new(at.finish());
+            cols
         } else {
             s.columns().iter().map(|ch| fill_located(ch, found)).collect::<Result<_>>()?
         };

@@ -351,11 +351,13 @@ pub(crate) async fn serve_blobs(s: &crate::Shared, stream: &fg_link::Stream) {
     let serve = async |get: BlobGet| -> fg_model::Result<()> {
         let at = if let Some(at) = get.at { at } else { s.blob_info(&get.hash).await?.at };
         let span = fg_model::formats::blob_span(&at);
+        let key = crate::blobs::key(&get.hash).ok();
         stream.send(Msg::BlobInfo(BlobInfo { hash: get.hash, at, len: span.len })).await?;
         let (mut from, end) = (get.range.start.min(span.len), get.range.end.min(span.len));
         while from < end {
             let to = (from + (1 << 20)).min(end);
-            stream.send(Msg::Batch(piece(&crate::blobs::read(&s.store, span, from..to).await?)?)).await?;
+            let chunk = crate::blobs::read_with_key(&s.store, key, span, from..to).await?;
+            stream.send(Msg::Batch(piece(&chunk)?)).await?;
             from = to;
         }
         stream.send(Msg::Mark(Mark::End)).await

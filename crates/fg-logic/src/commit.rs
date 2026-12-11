@@ -150,6 +150,11 @@ pub fn filled(a: &DataType, b: &DataType) -> Option<DataType> {
     Some(match (a, b) {
         (a, b) if a == b => a.clone(),
         (Null, t) | (t, Null) => t.clone(),
+        (Binary | LargeBinary, Struct(s)) | (Struct(s), Binary | LargeBinary)
+            if fg_model::formats::is_bytes_blob(s) =>
+        {
+            Struct(s.clone())
+        }
         (List(x), List(y)) => List(field(x, y)?.into()),
         (LargeList(x), LargeList(y)) => LargeList(field(x, y)?.into()),
         (Map(x, s), Map(y, _)) => Map(field(x, y)?.into(), *s),

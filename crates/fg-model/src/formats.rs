@@ -1,17 +1,4 @@
-//! The two file formats nodes write besides Lance fragments.
-//!
-//! **Cell runs**: the computed cells of one column on one fragment, tagged `(column, op_key)`. A
-//! run is one Arrow batch `[__fg_key: fixed_size_binary(16), <column>, __fg_failed: bool]`, one
-//! row per entry; the schema metadata `fg.cellrun` holds `{fragment, op_key, recipe, column, ranges}`
-//! as JSON, `ranges` being the row offsets as `[start, end)` pairs. A failed entry's value is null.
-//!
-//! **Key-map runs**: sorted unique 16-byte keys with fixed-width payloads. Hand-written because a
-//! prober must reach any key with two small range reads and no index load, which no Arrow or Lance
-//! layout gives. Layout: pages of `PAGE / (16 + width)` entries (key, then payload,
-//! little-endian), each page padded to `PAGE` bytes except the last; then the Bloom filter in
-//! 32-byte blocks; then the footer: the first key of each page, and the trailer: count u64, pages
-//! u32, Bloom blocks u32, payload width u32, magic `FGKM`. A prober holding the footer reads one
-//! Bloom block and one page.
+//! Cell runs & key-map runs: the two file formats nodes write besides Lance fragments.
 
 use crate::ids::{FileId, Key, WIDTH};
 use crate::{Error, Result};
@@ -132,10 +119,27 @@ impl CellRun {
 
 /// Whether a struct is a blob cell `struct<hash: utf8, name: utf8, at: fixed_size_binary(16)>`
 /// (O-D3): content hash, source file name, location. Keys cover every field but `at`.
-pub fn is_blob(fields: &arrow_schema::Fields) -> bool {
-    let (utf8, at) = (DataType::Utf8, DataType::FixedSizeBinary(16));
-    let blob = [("hash", &utf8), ("name", &utf8), ("at", &at)];
-    fields.iter().map(|f| (f.name().as_str(), f.data_type())).eq(blob)
+pub fn is_blob(f: &arrow_schema::Fields) -> bool {
+    let (u, a) = (&DataType::Utf8, &DataType::FixedSizeBinary(16));
+    f.len() == 3
+        && (f[0].name().as_str(), f[0].data_type()) == ("hash", u)
+        && (f[1].name().as_str(), f[1].data_type()) == ("name", u)
+        && (f[2].name().as_str(), f[2].data_type()) == ("at", a)
+}
+pub fn is_bytes_blob(f: &arrow_schema::Fields) -> bool {
+    let (u, a) = (&DataType::Utf8, &DataType::FixedSizeBinary(16));
+    f.len() == 4
+        && (f[0].name().as_str(), f[0].data_type()) == ("hash", u)
+        && (f[1].name().as_str(), f[1].data_type()) == ("name", u)
+        && f[2].name() == "inline"
+        && matches!(f[2].data_type(), DataType::Binary | DataType::LargeBinary)
+        && (f[3].name().as_str(), f[3].data_type()) == ("at", a)
+}
+pub fn is_any_blob(f: &arrow_schema::Fields) -> bool {
+    is_blob(f) || is_bytes_blob(f)
+}
+pub fn blob_at_idx(f: &arrow_schema::Fields) -> Option<usize> {
+    is_blob(f).then_some(2).or_else(|| is_bytes_blob(f).then_some(3))
 }
 
 /// A blob column's `at` (O-D3): pack id u32 LE ‖ offset u48 LE ‖ length u48 LE.

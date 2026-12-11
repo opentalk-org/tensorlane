@@ -47,6 +47,10 @@ impl Publisher {
         if let Some(e) = self.packed.lock().unwrap().get(hash) {
             return Ok(e.0);
         }
+        if let Some((span, pf)) = locate_blob_meta(store, hash).await? {
+            self.record_reused_pack(hash, span, pf);
+            return Ok(span);
+        }
         let (key, len) = (storage::blob_key(hash)?, bytes.len() as u64);
         let fits = self.open_pack.as_ref().is_some_and(|p| {
             len <= fg_model::edge::BLOB_PACK_MAX as u64 && p.off + len <= storage::BLOB_PACK_TARGET as u64
@@ -80,6 +84,10 @@ impl Publisher {
     ) -> Result<Span> {
         if let Some(e) = self.packed.lock().unwrap().get(hash) {
             return Ok(e.0);
+        }
+        if let Some((span, pf)) = locate_blob_meta(store, hash).await? {
+            self.record_reused_pack(hash, span, pf);
+            return Ok(span);
         }
         self.seal_pack()?;
         let (key, id) = (storage::blob_key(hash)?, self.room(len).await?);
@@ -162,6 +170,17 @@ impl Publisher {
         Ok(())
     }
 
+    fn record_reused_pack(&mut self, hash: &str, span: Span, pf: Option<PackFile>) {
+        if let Some(pf) = pf
+            && !self.next.packs.iter().any(|p| p.id == pf.id)
+        {
+            self.next.packs.push(pf);
+        }
+        let ready: Put =
+            std::future::ready(Ok(PackFile { id: span.pack, size: 0, tail: 0..0 })).boxed().shared();
+        self.packed.lock().unwrap().insert(hash.to_owned(), (span, ready, None));
+    }
+
     pub(crate) fn put_blobs<'a>(
         &'a mut self,
         store: &'a Store,
@@ -170,9 +189,10 @@ impl Publisher {
     ) -> BoxFuture<'a, Result<ArrayRef>> {
         Box::pin(async move {
             if let Some(s) = values.as_struct_opt() {
-                if formats::is_blob(s.fields()) {
-                    let (hashes, ats) = (s.column(0).as_string::<i32>(), s.column(2).as_fixed_size_binary());
-                    if ats.null_count() == s.null_count() {
+                if let Some(at_idx) = formats::blob_at_idx(s.fields()) {
+                    let (hashes, ats) =
+                        (s.column(0).as_string::<i32>(), s.column(at_idx).as_fixed_size_binary());
+                    if (0..s.len()).all(|i| hashes.is_null(i) || ats.is_valid(i)) {
                         return Ok(values);
                     }
                     let mut at = FixedSizeBinaryBuilder::with_capacity(s.len(), 16);
@@ -192,6 +212,13 @@ impl Publisher {
                                 StagedBlob::Mem(bytes) => self.pack(store, h, bytes).await?,
                                 StagedBlob::File(path, len) => self.pack_file(store, h, path, len).await?,
                             });
+                        } else if span.is_none()
+                            && ats.is_null(i)
+                            && let Some(h) = h
+                            && let Some((found, pf)) = locate_blob_meta(store, h).await?
+                        {
+                            self.record_reused_pack(h, found, pf);
+                            span = Some(found);
                         }
                         match (ats.is_valid(i), span) {
                             (true, _) => at.append_value(ats.value(i))?,
@@ -200,8 +227,8 @@ impl Publisher {
                         }
                     }
                     self.seal_pack()?;
-                    let cols =
-                        vec![s.column(0).clone(), s.column(1).clone(), Arc::new(at.finish()) as ArrayRef];
+                    let mut cols = s.columns().to_vec();
+                    cols[at_idx] = Arc::new(at.finish()) as ArrayRef;
                     return Ok(Arc::new(StructArray::try_new(s.fields().clone(), cols, s.nulls().cloned())?));
                 }
                 let (mut cols, mut changed) = (Vec::with_capacity(s.num_columns()), false);
@@ -221,6 +248,18 @@ impl Publisher {
                     let arrow_schema::DataType::List(f) = l.data_type() else { unreachable!() };
                     let f = Arc::new(f.as_ref().clone().with_data_type(next.data_type().clone()));
                     return Ok(Arc::new(arrow_array::ListArray::try_new(
+                        f,
+                        l.offsets().clone(),
+                        next,
+                        l.nulls().cloned(),
+                    )?));
+                }
+            } else if let Some(l) = values.as_list_opt::<i64>() {
+                let next = self.put_blobs(store, l.values().clone(), puts).await?;
+                if !Arc::ptr_eq(&next, l.values()) {
+                    let arrow_schema::DataType::LargeList(f) = l.data_type() else { unreachable!() };
+                    let f = Arc::new(f.as_ref().clone().with_data_type(next.data_type().clone()));
+                    return Ok(Arc::new(arrow_array::LargeListArray::try_new(
                         f,
                         l.offsets().clone(),
                         next,
@@ -249,7 +288,7 @@ pub(crate) fn holds_blobs(schema: &arrow_schema::Schema) -> bool {
     use arrow_schema::DataType;
     fn has(dt: &DataType) -> bool {
         match dt {
-            DataType::Struct(fs) => formats::is_blob(fs) || fs.iter().any(|f| has(f.data_type())),
+            DataType::Struct(fs) => formats::is_any_blob(fs) || fs.iter().any(|f| has(f.data_type())),
             DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => has(f.data_type()),
             _ => false,
         }
@@ -259,26 +298,11 @@ pub(crate) fn holds_blobs(schema: &arrow_schema::Schema) -> bool {
 
 type PackIndex = BTreeMap<Key, (u64, u64, u64)>;
 
-fn encode_pack_tail(index: &PackIndex) -> Result<Vec<u8>> {
+pub(crate) fn encode_pack_tail(index: &PackIndex) -> Result<Vec<u8>> {
     let mut tail = serde_json::to_vec(index).map_err(|e| Error::Failed(e.to_string()))?;
     let n = u32::try_from(tail.len()).map_err(|_| Error::Invalid("pack tail > 4G".into()))?;
     tail.extend_from_slice(&n.to_le_bytes());
     Ok(tail)
-}
-
-fn read_pack_tail(p: &std::path::Path) -> Option<PackIndex> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(p).ok()?;
-    let file_len = f.metadata().ok()?.len();
-    let end = file_len.checked_sub(4)?;
-    f.seek(SeekFrom::End(-4)).ok()?;
-    let mut len_buf = [0u8; 4];
-    f.read_exact(&mut len_buf).ok()?;
-    let flen = u32::from_le_bytes(len_buf) as u64;
-    f.seek(SeekFrom::Start(end.checked_sub(flen)?)).ok()?;
-    let mut tail = vec![0u8; flen as usize];
-    f.read_exact(&mut tail).ok()?;
-    serde_json::from_slice(&tail).ok()
 }
 
 pub(crate) struct PackWriter {
@@ -309,29 +333,7 @@ impl PackWriter {
     }
 }
 
-pub(crate) struct StreamPack {
-    id: FileId,
-    key: Key,
-    sink: fg_store::objstore::Sink,
-}
-
-impl StreamPack {
-    pub(crate) fn new(store: &Store, id: FileId, hash: String) -> Result<Self> {
-        let key = blob_key(&hash)?;
-        let sink = store.sink(Path::from(fg_store::store::blob_pack_path(id.0)));
-        Ok(Self { id, key, sink })
-    }
-    pub(crate) async fn push(&mut self, bytes: Bytes) -> Result<()> {
-        self.sink.write_bytes(bytes).await
-    }
-    pub(crate) async fn finish(mut self, _store: &Store) -> Result<(PackFile, Span)> {
-        let len = self.sink.len();
-        let idx: PackIndex = BTreeMap::from([(self.key, (self.id.0, 0, len))]);
-        self.sink.write(&encode_pack_tail(&idx)?).await?;
-        let size = self.sink.finish().await?;
-        Ok((PackFile { id: self.id, size, tail: len..size }, Span { pack: self.id, off: 0, len }))
-    }
-}
+pub(crate) use crate::zset::StreamPack;
 
 pub(crate) async fn read_blob(store: &Store, span: Span, range: Range<u64>) -> Result<Bytes> {
     read_blob_with_key(store, None, span, range).await
@@ -370,26 +372,21 @@ pub(crate) async fn read_blob_with_key(
 }
 
 pub(crate) async fn locate_blob(store: &Store, hash: &str) -> Result<Option<Span>> {
+    Ok(locate_blob_meta(store, hash).await?.map(|(s, _)| s))
+}
+
+async fn locate_blob_meta(store: &Store, hash: &str) -> Result<Option<(Span, Option<PackFile>)>> {
     let Ok(key) = blob_key(hash) else { return Ok(None) };
     let sp = Path::from(fg_model::edge::blob_standalone_path(key));
     if let Some(len) = store.head(&sp).await? {
-        return Ok(Some(Span { pack: FileId(0), off: 0, len }));
+        return Ok(Some((Span { pack: FileId(0), off: 0, len }, None)));
     }
     let Some(dir) = store.local_packs() else { return Ok(None) };
-    let Ok(shards) = std::fs::read_dir(&dir) else { return Ok(None) };
-    for shard in shards.flatten() {
-        let Ok(entries) = std::fs::read_dir(shard.path()) else { continue };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("pack")
-                && let Some(idx) = read_pack_tail(&p)
-                && let Some(&(pid, off, len)) = idx.get(&key)
-            {
-                return Ok(Some(Span { pack: FileId(pid), off, len }));
-            }
-        }
-    }
-    Ok(None)
+    tokio::task::spawn_blocking(move || {
+        fg_store::local::locate_local_pack_blob(&dir, key).map(|(s, pf)| (s, Some(pf)))
+    })
+    .await
+    .map_err(|e| Error::Failed(e.to_string()))
 }
 
 pub(crate) fn prefetch_blobs(store: &Store, batch: &arrow_array::RecordBatch) {

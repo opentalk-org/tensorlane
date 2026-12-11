@@ -330,7 +330,7 @@ pub(crate) fn has_blob(s: &arrow_schema::Schema) -> bool {
     fn check(dt: &arrow_schema::DataType) -> bool {
         match dt {
             arrow_schema::DataType::Struct(fs) => {
-                fg_model::formats::is_blob(fs) || fs.iter().any(|f| check(f.data_type()))
+                fg_model::formats::is_any_blob(fs) || fs.iter().any(|f| check(f.data_type()))
             }
             arrow_schema::DataType::List(f) | arrow_schema::DataType::LargeList(f) => check(f.data_type()),
             _ => false,
@@ -365,4 +365,35 @@ pub(crate) fn cell_file(f: &crate::storage::FileRef) -> Result<fg_model::wire::C
         stats,
         ..Default::default()
     })
+}
+
+pub(crate) struct StreamPack {
+    id: fg_model::ids::FileId,
+    key: fg_model::ids::Key,
+    sink: fg_store::objstore::Sink,
+}
+impl StreamPack {
+    pub(crate) fn new(
+        store: &fg_store::objstore::Store,
+        id: fg_model::ids::FileId,
+        hash: String,
+    ) -> Result<Self> {
+        let key = crate::publish::blobs::blob_key(&hash)?;
+        let path = object_store::path::Path::from(fg_store::store::blob_pack_path(id.0));
+        Ok(Self { id, key, sink: store.sink(path) })
+    }
+    pub(crate) async fn push(&mut self, bytes: bytes::Bytes) -> Result<()> {
+        self.sink.write_bytes(bytes).await
+    }
+    pub(crate) async fn finish(
+        mut self,
+        _s: &fg_store::objstore::Store,
+    ) -> Result<(fg_model::wire::PackFile, fg_model::formats::Span)> {
+        let len = self.sink.len();
+        let idx = std::collections::BTreeMap::from([(self.key, (self.id.0, 0, len))]);
+        self.sink.write(&crate::publish::blobs::encode_pack_tail(&idx)?).await?;
+        let size = self.sink.finish().await?;
+        let pf = fg_model::wire::PackFile { id: self.id, size, tail: len..size };
+        Ok((pf, fg_model::formats::Span { pack: self.id, off: 0, len }))
+    }
 }

@@ -370,21 +370,21 @@ pub(crate) async fn fold_ve_edge(
             run.offsets.iter().enumerate().for_each(|(i, &o)| drop(by_off.insert(o, run.values.slice(i, 1))));
         }
     }
-    let Some(dt) = by_off
-        .values()
-        .find(|a| !matches!(a.data_type(), arrow_schema::DataType::Null))
-        .or_else(|| by_off.values().next())
-        .map(|a| a.data_type().clone())
-    else {
+    let mut dt = arrow_schema::DataType::Null;
+    for a in by_off.values() {
+        dt = fg_store::schema::widen(col, &dt, a.data_type())?;
+    }
+    if by_off.is_empty() {
         return Ok(());
-    };
+    }
     let n = frag_rows.max(by_off.keys().next_back().map_or(0, |&o| o as usize + 1));
     let arrs: Vec<_> = (0..n)
         .map(|o| match by_off.remove(&(o as u32)) {
-            Some(a) if *a.data_type() == dt => a,
-            _ => arrow_array::new_null_array(&dt, 1),
+            Some(a) if *a.data_type() == dt => Ok(a),
+            Some(a) => fg_store::schema::cast(col, &a, &dt),
+            None => Ok(arrow_array::new_null_array(&dt, 1)),
         })
-        .collect();
+        .collect::<fg_model::Result<_>>()?;
     let refs: Vec<&dyn arrow_array::Array> = arrs.iter().map(arrow_array::ArrayRef::as_ref).collect();
     let col_arr = lance::deps::datafusion::arrow::compute::concat(&refs)?;
     let sc = std::sync::Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(

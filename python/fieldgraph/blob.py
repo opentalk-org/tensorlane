@@ -336,6 +336,32 @@ def tar_dir(root: pathlib.Path) -> pathlib.Path:
     return out
 
 
+BLOB_INLINE_MAX = 64 * 1024
+
+
+def bytes_cell(data: bytes, blobs: dict | None) -> dict:
+    """Auto-offload `bytes` > 64 KiB to content-addressed blob storage; keep smaller bytes inline."""
+    if len(data) <= BLOB_INLINE_MAX:
+        return {"hash": None, "name": None, "inline": data, "at": None}
+    h = blake3.blake3(data).hexdigest()
+    if blobs is not None and h not in blobs:
+        root = pathlib.Path(tempfile.gettempdir()) / "fieldgraph-blobs"
+        root.mkdir(parents=True, exist_ok=True)
+        dest = root / f"{h}.{uuid.uuid4().hex}.bin"
+        dest.write_bytes(data)
+        blobs[h] = dest
+    return {"hash": h, "name": None, "inline": None, "at": None}
+
+
+def cleanup_staged(paths: dict[str, str]) -> None:
+    """Remove temporary staged `bytes_blob` files after an ingest RPC completes."""
+    staged = str(pathlib.Path(tempfile.gettempdir()) / "fieldgraph-blobs")
+    for p in paths.values():
+        if p.startswith(staged):
+            with contextlib.suppress(OSError):
+                os.unlink(p)
+
+
 def cell(path, blobs: dict | None) -> dict:
     """A blob cell; a blob read in untouched keeps its hash, name and location without being read."""
     if isinstance(path, Blob):

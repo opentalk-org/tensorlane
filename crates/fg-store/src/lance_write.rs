@@ -369,11 +369,18 @@ pub async fn sg_schema(
     store: &crate::objstore::Store,
     sg: &crate::commit::SourceGroup,
 ) -> fg_model::Result<Option<arrow_schema::SchemaRef>> {
-    if let Some(m) = sg.ext_meta.as_deref().and_then(crate::ext_parquet::parse_ext_str) {
-        return crate::ext_parquet::table_schema(&m).map(Some);
+    if let Some(em) = sg.ext_meta.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(m) = crate::ext_parquet::parse_ext_str(em) {
+            return crate::ext_parquet::table_schema(&m).map(Some);
+        }
+        return Ok(read_group_or_ext(store, sg.seq, sg.group, Some(em), None)
+            .await?
+            .first()
+            .map(|b| b.schema()));
     }
-    Ok(read_group_or_ext(store, sg.seq, sg.group, sg.ext_meta.as_deref(), None)
-        .await?
-        .first()
-        .map(|b| b.schema()))
+    match crate::store::read_group_schema(store, sg.group).await {
+        Ok(sc) => Ok(Some(sc)),
+        Err(fg_model::Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
 }

@@ -264,14 +264,12 @@ put_row!(ValueRow, r#"INSERT OR REPLACE INTO "values" VALUES (?1,?2,?3,?4,?5,?6,
     s.job,
     s.committed
 ]);
-put_row!(Pack, "INSERT OR REPLACE INTO packs VALUES (?1,?2,?3,?4,?5,?6)", |s| [
-    s.id,
-    &s.owner_ref,
-    s.size as i64,
-    s.tail_start as i64,
-    s.tail_end as i64,
-    s.version as i64
-]);
+put_row!(
+    Pack,
+    "INSERT INTO packs VALUES (?1,?2,?3,?4,?5,?6) \
+     ON CONFLICT(id) DO UPDATE SET owner_ref = CASE WHEN packs.owner_ref = excluded.owner_ref THEN packs.owner_ref ELSE NULL END",
+    |s| [s.id, &s.owner_ref, s.size as i64, s.tail_start as i64, s.tail_end as i64, s.version as i64]
+);
 put_row!(Run, "INSERT OR REPLACE INTO lsm_runs VALUES (?1,?2,?3,?4,?5,?6,?7)", |s| [
     &s.map,
     s.id,
