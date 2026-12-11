@@ -331,6 +331,7 @@ fn emit_trun(
     r_args.extend(run_opts.limit.map(|l| format!("limit = {l}")));
     r_args.extend(run_opts.follow.then(|| "follow = true".into()));
     r_args.extend(run_opts.tag.as_ref().map(|t| format!("tag = {}", fmt_str_lit(t))));
+    r_args.extend(run_opts.description.as_ref().map(|d| format!("description = {}", fmt_str_lit(d))));
     let map_list = |xs: &[String]| xs.iter().map(|k| map_t(k)).collect::<Vec<_>>().join(", ");
     for (k, xs) in [("keep", &run_opts.keep), ("refresh", &run_opts.refresh)] {
         if !xs.is_empty() {

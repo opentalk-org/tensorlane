@@ -6,5 +6,17 @@ tune fetch_hn_story(concurrency = 16, retries = 2)
 tune fetch_article_html(concurrency = 12, retries = 1)
 tune [extract_clean_text, extract_links, count_words, score_flesch, extract_top_terms](retries = 0)
 
-run ingest(hn_stories, out_links, corpus_digest)
-run all(hn_stories, out_links, top_articles, trending_domains, corpus_digest)
+run ingest(
+    hn_stories,
+    out_links,
+    corpus_digest,
+    description = "Fetch top Hacker News stories, scrape article HTML, extract clean text and outbound links, and compute corpus word statistics",
+)
+run all(
+    hn_stories,
+    out_links,
+    top_articles,
+    trending_domains,
+    corpus_digest,
+    description = "Full Hacker News NLP corpus refresh: fetch top stories, scrape HTML, compute readability/TF-IDF metrics, outbound domain rankings, and corpus digest",
+)

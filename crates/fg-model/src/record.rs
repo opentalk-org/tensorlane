@@ -190,6 +190,9 @@ pub struct Job {
     /// Pruned `.tvar` seed/variable bindings used by this job (if any).
     #[serde(default)]
     pub tvar: Option<String>,
+    /// Context-free human description of what this run does.
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 /// A committed fragment (`fragment == id`) or cell run of `column_name` under `op_key` on `fragment`.

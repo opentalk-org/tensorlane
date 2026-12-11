@@ -66,6 +66,24 @@ fn zone_preds(filters: &[Expr]) -> Vec<(String, Op, Sv)> {
 fn one_batch(mut bs: Vec<RecordBatch>) -> OptBatch {
     Ok(if bs.len() <= 1 { bs.pop() } else { Some(df::arrow::compute::concat_batches(&bs[0].schema(), &bs)?) })
 }
+fn align_edge_col(b: &RecordBatch, col: ArrayRef, rows: usize) -> Result<ArrayRef> {
+    if col.len() == rows {
+        return Ok(col);
+    }
+    let mut map: Vec<Option<u32>> = vec![None; rows];
+    if let Some(a) =
+        b.column_by_name("_rowaddr").and_then(|c| c.as_any().downcast_ref::<arrow_array::UInt64Array>())
+    {
+        for (pos, &v) in a.values().iter().enumerate() {
+            if let Some(slot) = map.get_mut((v & 0xFFFF_FFFF) as usize) {
+                *slot = Some(pos as u32);
+            }
+        }
+    } else {
+        (0..col.len().min(rows)).for_each(|i| map[i] = Some(i as u32));
+    }
+    Ok(df::arrow::compute::take(col.as_ref(), &arrow_array::UInt32Array::from(map), None)?)
+}
 async fn load_group(st: &Store, base: &[String], sc: &SchemaRef, g: &GroupBinding) -> OptBatch {
     let sp = match &g.del_bitmap {
         DelBitmap::Spilled { hash, .. } => Some(read_spilled_deletion(st, *hash).await?),
@@ -120,6 +138,7 @@ async fn load_group(st: &Store, base: &[String], sc: &SchemaRef, g: &GroupBindin
             }
         }
     }
+    let mut edges_read: Vec<(String, RecordBatch, ArrayRef)> = Vec::new();
     for f in sc.fields() {
         let Some(src) = g.edge_overrides.get(f.name()).filter(|_| !cols.contains_key(f.name())) else {
             continue;
@@ -133,12 +152,16 @@ async fn load_group(st: &Store, base: &[String], sc: &SchemaRef, g: &GroupBindin
             EdgeSource::Epack { epack_ref, edge } => read_epack_edge(st, epack_ref, *edge, g.group).await?,
         };
         if let Some(b) = one_batch(bs)? {
-            n_rows.get_or_insert(b.num_rows());
-            let idx = b.schema().index_of(f.name()).or_else(|_| b.schema().index_of("value")).unwrap_or(0);
-            cols.insert(f.name().clone(), b.column(idx).clone());
+            let i = b.schema().index_of(f.name()).or_else(|_| b.schema().index_of("value")).unwrap_or(0);
+            edges_read.push((f.name().clone(), b.clone(), b.column(i).clone()));
         }
     }
-    let Some(rows) = n_rows else { return Ok(None) };
+    let Some(rows) = n_rows.or_else(|| edges_read.iter().map(|(_, b, _)| b.num_rows()).max()) else {
+        return Ok(None);
+    };
+    for (n, b, c) in edges_read {
+        cols.insert(n, align_edge_col(&b, c, rows)?);
+    }
     let arrays = sc
         .fields()
         .iter()

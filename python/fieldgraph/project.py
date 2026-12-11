@@ -357,15 +357,16 @@ class Project:
         keep: Sequence[str] = (),
         refresh: Sequence[str] = (),
         tag: str | None = None,
+        description: str | None = None,
         scratch: bool = False,
         replace: Sequence[str] = (),
         var_files: Sequence[str] | None = None,
     ) -> Job:
         _typed(path_or_src=(path_or_src, str), target=(target, str | None), follow=(follow, bool))
-        _typed(tag=(tag, str | None), scratch=(scratch, bool))
+        _typed(tag=(tag, str | None), description=(description, str | None), scratch=(scratch, bool))
         vfs = list(var_files) if var_files else []
         jid = self._conn._rt.run_lane(
-            path_or_src, target, limit, follow, list(keep), list(refresh), tag, scratch, list(replace), vfs
+            path_or_src, target, limit, follow, list(keep), list(refresh), tag, scratch, list(replace), vfs, description
         )
         return Job(self._conn, jid)
 

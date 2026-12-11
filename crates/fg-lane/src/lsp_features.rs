@@ -300,7 +300,9 @@ fn enclosing_options(prefix: &str) -> Option<&'static [&'static str]> {
                     "tune" => &["batch", "concurrency", "timeout", "retries", "profile", "cache"],
                     "worker" => &["ops", "vram", "ram", "cpu", "count", "hosts"],
                     "Batch" => &["max_items", "max_cost", "cost", "wait"],
-                    "run" => &["keep", "refresh", "limit", "follow", "tag", "scratch", "replace"],
+                    "run" => {
+                        &["description", "keep", "refresh", "limit", "follow", "tag", "scratch", "replace"]
+                    }
                     "storage" => &["cache", "disk", "index", "store", "doc"],
                     "stream" => &["order_by", "window", "batch", "key"],
                     "project" => &["store", "fallback"],

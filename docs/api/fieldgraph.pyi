@@ -114,6 +114,7 @@ class Project:
         keep: Sequence[str] = (),
         refresh: Sequence[str] = (),
         tag: str | None = None,
+        description: str | None = None,
         scratch: bool = False,
         replace: Sequence[str] = (),
         var_files: Sequence[str] | None = None,

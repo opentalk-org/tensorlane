@@ -350,6 +350,11 @@ const SYNTAX_HOVER_DOCS = {
     desc: 'Pins the job and attaches a human-readable version tag queryable via `${tbl@"tag"}` (`FOR VERSION AS OF`).',
     example: 'run baseline(mv_runs, mv_metrics, tag = "ctc-v14b-baseline")',
   },
+  description: {
+    title: "Option `description` (`run`)",
+    desc: "Self-contained, context-free explanation of what this run produces and why (stored in `fg.jobs.description` and shown in Run IDE / SQL).",
+    example: 'run hn_nlp_corpus(hn_stories, top_articles, description = "Fetch top Hacker News stories, scrape HTML, compute readability and top-term analytics")',
+  },
   scratch: {
     title: "Option `scratch` (`run`)",
     desc: "Runs against a copy-on-write temporary scratch store (reads prod zero-copy, never writes to prod tables).",

@@ -299,6 +299,7 @@ pub fn describe(id: JobId, submit: &Submit, plan: &Plan, names: &[&Name]) -> Job
     let inputs = plan.heads.iter().map(|(n, (_, v))| serde_json::json!({"table": n, "version": v}));
     let mut job = record(id, JobState::Running, crate::jobs::now());
     job.name = submit.options.name.clone();
+    job.description = submit.options.description.clone();
     (job.git_commit, job.git_dirty_hash) = (meta.git_commit.clone(), meta.git_dirty_hash.clone());
     (job.bundle, job.client_host) = (meta.bundle.clone(), meta.client_host.clone());
     (job.ir, job.targets, job.inputs) =

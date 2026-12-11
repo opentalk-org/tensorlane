@@ -22,7 +22,8 @@ Submitted jobs and retained run metadata. Input records distinguish tables/versi
 | Column | Type | Nullable | Meaning |
 | --- | --- | --- | --- |
 | `id` | `string` | no | Job identifier. |
-| `name` | `string` | yes | Name of the object. |
+| `name` | `string` | yes | Name of the run target. |
+| `description` | `string` | yes | Self-contained, context-free description of what the run does. |
 | `status` | `string` | no | Recorded lifecycle state. |
 | `submitted` | `timestamp[us, UTC]` | yes | Submission timestamp. |
 | `started` | `timestamp[us, UTC]` | yes | Start timestamp. |

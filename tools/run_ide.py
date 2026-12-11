@@ -31,6 +31,7 @@ from run_ide_actions import (
     sandbox_check_or_run,
     tag_job,
 )
+from run_ide_assets import compute_live_job_ids, dispatch_assets_get
 from run_ide_cache import dispatch_cache_get, dispatch_cache_post
 from run_ide_inspect import (
     inspect_job_symbols,
@@ -51,7 +52,7 @@ MIME_TYPES = {
 }
 
 JOBS_SQL = """
-SELECT id, name, status, submitted, started, finished,
+SELECT id, name, description, status, submitted, started, finished,
        targets, inputs, options, git_commit, git_dirty_hash,
        client_host, error, pinned, tlane, trun, tvar
 FROM fg.jobs
@@ -241,10 +242,9 @@ class RunIdeHandler(BaseHTTPRequestHandler):
         if path.startswith("/assets/"):
             return self._serve_asset(path[len("/assets/") :])
         if path == "/api/meta":
-            return self._send_json(
-                HTTPStatus.OK,
-                {"project": self.server.project_name, "store": self.server.store_label},
-            )
+            with self.server.fg_lock:
+                lj = compute_live_job_ids(self.server.fg_project)
+            return self._send_json(HTTPStatus.OK, {"project": self.server.project_name, "store": self.server.store_label, "live_jobs": lj})
         if path == "/api/jobs":
             try:
                 with self.server.fg_lock:
@@ -255,6 +255,11 @@ class RunIdeHandler(BaseHTTPRequestHandler):
         if path == "/api/live":
             with self.server.fg_lock:
                 res = dispatch_live_get(self.server.fg_project, path, parsed.query)
+            if res is not None:
+                return self._send_json(res[0], res[1])
+        if path.startswith("/api/assets"):
+            with self.server.fg_lock:
+                res = dispatch_assets_get(self.server.fg_project, path)
             if res is not None:
                 return self._send_json(res[0], res[1])
         if path.startswith("/api/cache/"):

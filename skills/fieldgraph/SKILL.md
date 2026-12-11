@@ -101,6 +101,11 @@ Pipelines are declared in **`.tlane`**, configured for execution in **`.trun`**,
     - Project explicit columns in SQL views (avoid `SELECT *` dragging dead metadata downstream).
     - Keep `batch`, `vram`, `ram`, `count` in `.trun` (`tune`/`worker`); never use removed `env =`, `gpu =`, or `memory =`.
     - Declare only the minimal packages each `.py` file actually imports in its PEP 723 `# /// script` header (never copy-paste GPU/scorer dependency dumps onto pure-CPU files), use plain literals (no `env(...)` spam), list only leaf targets in `run`, and use one catch-all CPU worker.
+13. **Always give every `run` a clear, context-free `name` and `description`.**
+    - Someone reading `fg.jobs` or the Run IDE weeks later (without opening your repo or chat history) must immediately understand **what data this run ingests, what it computes, and what it produces**.
+    - **Bad:** `run test1(out)` or `description = "fix stuff"` or `description = "run after refactor"`.
+    - **Good:** `run hn_nlp_corpus(hn_stories, top_articles, trending_domains, description = "Fetch top 50 Hacker News stories, scrape article HTML, extract clean text and outbound links, and compute readability/TF-IDF analytics")` or `run audio_vad_transcribe(recordings, description = "Run Silero VAD and Whisper v3 transcription across all newly ingested podcast and YouTube audio recordings")`.
+    - Same rule applies to CLI (`fg run --description "..."`) and Python (`p.run_lane(..., description="...")`).
 
 ---
 
@@ -207,8 +212,20 @@ storage clips(cache = true, disk = true, index = ["model", "speaker"])
 
 worker gpu_models(ops = [transcribe], vram = 8GB, ram = 16GB)
 worker cpu(count = 8)   // catch-all for remaining ops (omit `worker` on single-node runs for elastic RAM + GPU auto-expose)
-run all(voice_summary)
+run voice_eval_all(
+    voice_summary,
+    description = "Transcribe and score all voice synthesis clips with ASR WER and UTMOS, then aggregate per-model and per-speaker quality metrics",
+)
 ```
+
+### 5. Programmatic Inspection, Cache Management & Run IDE
+- **Pruned per-job snapshots:** every job records its exact executed `fg.jobs.{name, description, tlane, trun, tvar, pinned}` with `fg.toml` named Python sources canonicalized for standalone replay, inspection, and diffing.
+- **Python SDK inspection & cache APIs:**
+  - `p.inspect("job:<id>" | "pipeline.trun")` — AST symbols, tables, columns, views, values, and DAG edges.
+  - `p.plan("pipeline.trun", target="...")` — dry-run cache/recompute/new plan without executing.
+  - `p.sample("job:<id>", table, column=None, limit=25, offset=0)` & `p.trace("job:<id>", table, id=row_id)` — bounded previews and full row provenance (`row`, `errors`, `logs`).
+  - `p.cache.summary()`, `p.cache.simulate_gc(mode=..., max_gb=...)`, `p.cache.gc(...)`, `p.cache.pin(...)` / `unpin(...)`, `p.cache.drop(target, dry_run=...)` — dollar-priced break-even GC and surgical cache control (preserving `fg.jobs`, `fg.ops`, `fg.calls`, and tags).
+- **Run IDE (`tools/run_ide.py`):** browser workbench over any local or R2/S3 store with **Data Assets** (cross-run live SQL coverage, op versions, active errors, Monaco code, ELKjs lineage, live data), **Code** (Monaco editor with LSP + auto-live Plan), **Lineage** (ComfyUI column-socket ELKjs graph), **Data & SQL** (right-side inspector with custom audio waveform, video, pan/zoom image/SVG, sandboxed HTML preview, PDF, vector sparkline, JSON, Markdown, CSV, and binary hex viewers), **Cache Manager**, **Fleet & Live Workers**, and a **`Live`** runs filter showing only runs with current non-GC'd data.
 
 ---
 
@@ -218,7 +235,7 @@ run all(voice_summary)
 fg check pipeline.trun                      # strict-by-default type, SQL hygiene, and op checks
 fg check --no-invalidate pipeline.trun      # CI guard: fail if any existing op_key changed
 fg fmt lane/                                # canonical formatter (.tlane/.trun + SQL + long lists)
-fg run pipeline.trun::all                   # run named target (--var-file prod.tvar to override)
+fg run pipeline.trun::all --description "Full daily refresh of voice evaluation metrics"  # run named target (--var-file prod.tvar to override)
 fg run --keep my_op pipeline.trun::all      # preserve cached cells after a semantics-preserving refactor
 fg status pipeline.trun                     # in-sync / stale / not-run status
 fg explain pipeline.trun::clips             # why a target will recompute

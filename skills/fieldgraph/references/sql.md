@@ -21,16 +21,16 @@ One table's columns, with their types, ops and the ops' docstrings:
 SELECT c.name AS name, c.type AS type, c.op AS op, c.doc AS doc FROM (SELECT unnest(columns) AS c FROM fg.tables WHERE name = '<table>')
 ```
 
-Recent jobs:
+Recent jobs (including context-free `name` and `description`):
 
 ```sql
-SELECT id, status, submitted, git_commit, targets FROM fg.jobs ORDER BY submitted DESC LIMIT 10
+SELECT id, name, description, status, submitted, git_commit, targets FROM fg.jobs ORDER BY submitted DESC LIMIT 10
 ```
 
 The source a job ran, uncommitted edits included (`p.get(None, bundle)` returns its tar path), and its pruned `.tlane`/`.trun`/`.tvar` snapshot:
 
 ```sql
-SELECT bundle, git_commit, git_dirty_hash, client_host, tlane, trun, tvar FROM fg.jobs WHERE id = '<job>'
+SELECT name, description, bundle, git_commit, git_dirty_hash, client_host, tlane, trun, tvar FROM fg.jobs WHERE id = '<job>'
 ```
 
 - `reaches[1]` is `module.qualname=hash` of the op's function or class; the rest of

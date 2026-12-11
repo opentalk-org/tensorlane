@@ -92,6 +92,7 @@ impl SessionMem {
 pub(crate) const PROJECT: TableId = TableId(0);
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum CatalogEdit {
     Table(Table),
     Job(Job),
@@ -185,7 +186,7 @@ put_mem!(File, put_file);
 put_mem!(Coverage, put_coverage);
 put_row!(
     Job,
-    "INSERT OR REPLACE INTO jobs VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+    "INSERT OR REPLACE INTO jobs VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
     |s| [
         s.id,
         &s.name,
@@ -208,7 +209,8 @@ put_row!(
         &s.progress,
         &s.tlane,
         &s.trun,
-        &s.tvar
+        &s.tvar,
+        &s.description
     ]
 );
 put_row!(Project, "INSERT OR REPLACE INTO projects VALUES (?1,?2,?3,?4,?5,?6)", |s| [
@@ -384,6 +386,7 @@ pub(crate) async fn migrate_jobs_columns(pool: &sqlx::SqlitePool) -> Result<()> 
         ("tlane", "ALTER TABLE jobs ADD COLUMN tlane TEXT"),
         ("trun", "ALTER TABLE jobs ADD COLUMN trun TEXT"),
         ("tvar", "ALTER TABLE jobs ADD COLUMN tvar TEXT"),
+        ("description", "ALTER TABLE jobs ADD COLUMN description TEXT"),
     ];
     for &(col, ddl) in COLS {
         if !existing.contains(col) {

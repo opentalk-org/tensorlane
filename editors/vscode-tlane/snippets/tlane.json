@@ -99,7 +99,7 @@
   "Run Preset": {
     "prefix": "run",
     "body": [
-      "run ${1:preset_name}(${2:target_table}${3:, tag = \"${4:v1}\"})"
+      "run ${1:descriptive_run_name}(${2:target_table}, description = \"${3:Self-contained description of what this run ingests, computes, and outputs}\"${4:, tag = \"v1\"})"
     ],
     "description": "Define a named run preset"
   },

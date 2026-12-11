@@ -336,3 +336,60 @@ async fn count_star_without_stats_and_heterogeneous_multi_group_null_padding() {
     assert_eq!((a.value(0), a.value(1), a.is_null(2)), (10, 20, true));
     assert_eq!((b.is_null(0), b.is_null(1), b.value(2)), (true, true, "hi"));
 }
+
+#[tokio::test]
+async fn sparse_edge_with_failed_rows_aligns_by_rowaddr_and_null_pads() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!("file://{}", dir.path().display()), &[]).unwrap();
+    let base_sc = Arc::new(Schema::new(vec![
+        Field::new("_id", DataType::Utf8, false),
+        Field::new("x", DataType::Int64, false),
+    ]));
+    let base_b = RecordBatch::try_new(
+        base_sc,
+        vec![
+            Arc::new(StringArray::from(vec!["r0", "r1", "r2", "r3"])),
+            Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
+        ],
+    )
+    .unwrap();
+    let (g, _) = write_group(&store, &base_b).await.unwrap();
+    let eh = Key::derive(Domain::Op, &[b"sparse-html"]);
+    // Simulate 2 of 4 rows failing: edge file only contains offsets 0 and 3 with `_rowaddr`
+    let edge_sc = Arc::new(Schema::new(vec![
+        Field::new("_rowaddr", DataType::UInt64, false),
+        Field::new("html", DataType::Utf8, true),
+    ]));
+    let edge_b = RecordBatch::try_new(
+        edge_sc,
+        vec![
+            Arc::new(arrow_array::UInt64Array::from(vec![7u64 << 32, (7u64 << 32) | 3])),
+            Arc::new(StringArray::from(vec!["<p>zero</p>", "<p>three</p>"])),
+        ],
+    )
+    .unwrap();
+    write_edge(&store, eh, g, &edge_b).await.unwrap();
+    let spec = TableSpec {
+        schema: Arc::new(Schema::new(vec![
+            Field::new("_id", DataType::Utf8, false),
+            Field::new("x", DataType::Int64, false),
+            Field::new("html", DataType::Utf8, true),
+        ])),
+        base_cols: vec!["_id".into(), "x".into()],
+        groups: vec![GroupBinding {
+            group: g,
+            del_bitmap: DelBitmap::Empty,
+            mask_bits: None,
+            stats: BTreeMap::new(),
+            edge_overrides: BTreeMap::from([("html".into(), EdgeSource::EdgeFile(eh))]),
+        }],
+    };
+    let tables = BTreeMap::from([("stories".into(), spec)]);
+    let out = query_ve_sql(&store, &tables, "SELECT _id, html FROM stories ORDER BY _id").await.unwrap();
+    assert_eq!(out[0].num_rows(), 4);
+    let h = out[0].column(1).as_any().downcast_ref::<StringArray>().unwrap();
+    assert_eq!(
+        (h.value(0), h.is_null(1), h.is_null(2), h.value(3)),
+        ("<p>zero</p>", true, true, "<p>three</p>")
+    );
+}

@@ -72,6 +72,7 @@ pub(crate) fn commands(root: Command, located: impl Fn(Command) -> Command) -> C
                 ls("keep", "keep", "Keep existing cached values for listed tables/columns"),
                 ls("refresh", "refresh", "Force recompute for listed tables/columns"),
                 Arg::new("tag").long("tag").help("Tag the resulting job version"),
+                Arg::new("description").long("description").help("Self-contained description of this run"),
                 f("scratch", "scratch", "Run in an isolated temporary store"),
                 ls("replace", "replace", "Replace target table rows"),
                 vf(),
@@ -363,11 +364,23 @@ async fn cmd_run(m: &ArgMatches) -> Result<i32> {
 }
 pub(crate) fn parse_run_opts(m: &ArgMatches, target: Option<String>) -> LaneRunOpts {
     let (g, f, s) = (|k| m.get_one::<String>(k).cloned(), |k| m.get_flag(k), |k| collect_strings(m, k));
-    let (project, limit, follow, tag, scratch) =
-        (g("project"), m.get_one("limit").copied(), f("follow"), g("tag"), f("scratch"));
+    let (project, limit, follow, tag, description, scratch) =
+        (g("project"), m.get_one("limit").copied(), f("follow"), g("tag"), g("description"), f("scratch"));
     let (keep, refresh, replace, var_files) =
         (s("keep"), s("refresh"), s("replace"), collect_paths(m, "var_file"));
-    LaneRunOpts { project, target, limit, follow, keep, refresh, tag, scratch, replace, var_files }
+    LaneRunOpts {
+        project,
+        target,
+        limit,
+        follow,
+        keep,
+        refresh,
+        tag,
+        description,
+        scratch,
+        replace,
+        var_files,
+    }
 }
 pub(crate) fn req_str<'a>(m: &'a ArgMatches, id: &str) -> &'a str {
     m.get_one::<String>(id).expect("required")
@@ -391,8 +404,7 @@ pub(crate) fn print_report(
     rep: &impl serde::Serialize,
     fmt: impl FnOnce() -> String,
 ) -> Result<i32> {
-    let s = if m.get_flag("json") { serde_json::to_string_pretty(rep).map_err(fail)? } else { fmt() };
-    println!("{s}");
+    println!("{}", if m.get_flag("json") { serde_json::to_string_pretty(rep).map_err(fail)? } else { fmt() });
     Ok(0)
 }
 #[cfg(test)]

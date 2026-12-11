@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     tlane TEXT,
     trun TEXT,
     tvar TEXT,
+    description TEXT,
     PRIMARY KEY (id)
 );
 

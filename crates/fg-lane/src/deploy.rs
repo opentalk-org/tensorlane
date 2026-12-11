@@ -138,6 +138,7 @@ pub(crate) fn parse_run_options(
 ) -> RunOptions {
     let mut opts = RunOptions {
         name: Some(name.into()),
+        description: find_arg(args, "description").and_then(|a| eval_str_with(&a.value, vars)),
         follow: matches!(find_arg(args, "follow").map(|a| &a.value), Some(Expr::Lit(Lit::Bool(true), _))),
         limit: find_arg(args, "limit").and_then(|a| eval_num_with(&a.value, vars)).map(|n| n as u64),
         ..Default::default()

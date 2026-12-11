@@ -133,7 +133,7 @@ impl Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (path_or_src, target=None, limit=None, follow=false, keep=vec![], refresh=vec![], tag=None, scratch=false, replace=vec![], var_files=vec![]))]
+    #[pyo3(signature = (path_or_src, target=None, limit=None, follow=false, keep=vec![], refresh=vec![], tag=None, scratch=false, replace=vec![], var_files=vec![], description=None))]
     fn run_lane(
         &self,
         py: Python<'_>,
@@ -147,8 +147,20 @@ impl Runtime {
         scratch: bool,
         replace: Vec<String>,
         var_files: Vec<String>,
+        description: Option<String>,
     ) -> PyResult<String> {
-        let args = RunLaneArgs { target, limit, follow, keep, refresh, tag, scratch, replace, var_files };
+        let args = RunLaneArgs {
+            target,
+            limit,
+            follow,
+            keep,
+            refresh,
+            tag,
+            description,
+            scratch,
+            replace,
+            var_files,
+        };
         lane::run_lane(py, self, path_or_src, args)
     }
 

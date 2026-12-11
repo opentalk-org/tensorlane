@@ -30,6 +30,7 @@ pub struct LaneRunOpts {
     pub keep: Vec<String>,
     pub refresh: Vec<String>,
     pub tag: Option<String>,
+    pub description: Option<String>,
     pub scratch: bool,
     pub replace: Vec<String>,
     pub var_files: Vec<PathBuf>,
@@ -238,6 +239,7 @@ async fn run_lowered_in(
     ropts.limit = opts.limit.or(ropts.limit);
     ropts.follow |= opts.follow;
     ropts.tag = opts.tag.clone().or(ropts.tag);
+    ropts.description = opts.description.clone().or(ropts.description);
     let map_n = |k: &String| lowered.table_names.get(k).cloned().unwrap_or_else(|| k.clone());
     ropts.keep.extend(opts.keep.iter().map(map_n));
     ropts.refresh.extend(opts.refresh.iter().map(map_n));
