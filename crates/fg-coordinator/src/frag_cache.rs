@@ -21,7 +21,7 @@ struct FragCache {
 }
 
 type WrittenIds = HashMap<(String, TableId, FileId), Vec<Key>>;
-static FRAG_CACHE: OnceLock<Mutex<HashMap<(String, TableId), FragCache>>> = OnceLock::new();
+static FRAG_CACHE: OnceLock<Mutex<HashMap<(String, String), FragCache>>> = OnceLock::new();
 static WRITTEN_IDS: OnceLock<Mutex<WrittenIds>> = OnceLock::new();
 
 pub(crate) fn stash_written_ids(store: &Store, t: TableId, fid: FileId, keys: Vec<Key>) {
@@ -32,14 +32,14 @@ pub(crate) fn stash_written_ids(store: &Store, t: TableId, fid: FileId, keys: Ve
     g.insert((store.url().as_str().to_owned(), t, fid), keys);
 }
 
-pub(crate) fn invalidate_frag_cache(store: &Store, t: TableId) {
-    let key = (store.url().as_str().to_owned(), t);
-    FRAG_CACHE.get_or_init(Default::default).lock().unwrap().remove(&key);
+pub(crate) fn invalidate_frag_cache(store: &Store, _t: TableId) {
+    let url = store.url().as_str();
+    FRAG_CACHE.get_or_init(Default::default).lock().unwrap().retain(|(u, _), _| u != url);
 }
 
 impl Catalog {
     async fn refresh_frag_cache(&self, store: &Store, t: TableId, h: u64) -> Result<()> {
-        let key = (store.url().as_str().to_owned(), t);
+        let key = (store.url().as_str().to_owned(), self.source_id(t));
         let cached_head = FRAG_CACHE.get_or_init(Default::default).lock().unwrap().get(&key).map(|c| c.head);
         if cached_head == Some(h) {
             return Ok(());
@@ -108,7 +108,7 @@ impl Catalog {
         h: u64,
     ) -> Result<Option<Schema>> {
         self.refresh_frag_cache(store, t, h).await?;
-        let key = (store.url().as_str().to_owned(), t);
+        let key = (store.url().as_str().to_owned(), self.source_id(t));
         let g = FRAG_CACHE.get_or_init(Default::default).lock().unwrap();
         Ok(g.get(&key).and_then(|c| c.schema.clone()))
     }
@@ -124,7 +124,7 @@ impl Catalog {
             return Ok(vec![]);
         }
         self.refresh_frag_cache(store, t, h).await?;
-        let key = (store.url().as_str().to_owned(), t);
+        let key = (store.url().as_str().to_owned(), self.source_id(t));
         let need: Vec<Run> = {
             let mut g = FRAG_CACHE.get_or_init(Default::default).lock().unwrap();
             let Some(c) = g.get_mut(&key).filter(|c| c.head == h) else {
@@ -372,6 +372,8 @@ pub(crate) async fn hydrate_from_sources(pool: &sqlx::SqlitePool) -> Result<crat
             round: None,
         });
     }
+    FRAG_CACHE.get_or_init(Default::default).lock().unwrap().clear();
+    WRITTEN_IDS.get_or_init(Default::default).lock().unwrap().clear();
     Ok(mem)
 }
 
