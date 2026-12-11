@@ -262,6 +262,9 @@ impl Writer {
                 steps,
                 ext_parquet_json: prev.ext_parquet_json,
                 ext_parquet_fid: prev.ext_parquet_fid,
+                keep_offsets: prev.keep_offsets,
+                proj_cols: prev.proj_cols,
+                view_pos_prefix: prev.view_pos_prefix,
             }));
         }
         if let Some(meta) = fg_store::ext_parquet::parse_ext(sf) {
@@ -282,6 +285,9 @@ impl Writer {
                 steps: vec![step],
                 ext_parquet_json: serde_json::to_string(&meta).ok(),
                 ext_parquet_fid: Some(file),
+                keep_offsets: None,
+                proj_cols: vec![],
+                view_pos_prefix: None,
             }));
         }
         let gh = sf.group_hash().unwrap_or_else(|| crate::storage::group_key(self.source, file));
@@ -296,6 +302,9 @@ impl Writer {
             steps: vec![step],
             ext_parquet_json: None,
             ext_parquet_fid: None,
+            keep_offsets: None,
+            proj_cols: vec![],
+            view_pos_prefix: None,
         }))
     }
 

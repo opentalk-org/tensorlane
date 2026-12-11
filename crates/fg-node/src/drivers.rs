@@ -92,6 +92,13 @@ pub(crate) async fn view(n: &Node, l: &Lease, ir: &LeaseIr, dir: &Path) -> Resul
             out.push(inc);
             continue;
         }
+        if stream.is_none()
+            && let Some(t1) =
+                crate::view_tier1::try_build((n, l), (&ctx, &stmt, &sql), &all_refs, (table, output))
+        {
+            out.push(t1);
+            continue;
+        }
         let mut live = vec![];
         for (t, r, is_live, tn, head) in all_refs {
             if is_live {

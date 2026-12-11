@@ -40,6 +40,7 @@ pub mod storage;
 mod tmpdir;
 pub mod upload;
 mod view_inc;
+mod view_tier1;
 mod writer;
 mod zset;
 

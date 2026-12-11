@@ -390,9 +390,21 @@ pub async fn read_virtual_batch(
     sr: &fg_model::part::SourceRef,
     offsets: Option<&[u32]>,
 ) -> Result<Option<RecordBatch>> {
+    use arrow_array::{ArrayRef, ListArray};
+    use fg_model::ids::Pos;
     use futures::{StreamExt, TryStreamExt};
     use lance::deps::datafusion::arrow::compute::{concat_batches, take_record_batch};
-    let raw = if let Some(ext_json) = sr.ext_parquet_json.as_deref() {
+    let mapped_offs: Option<Vec<u32>> = match (&sr.keep_offsets, offsets) {
+        (Some(keep), Some(req)) => Some(req.iter().filter_map(|&i| keep.get(i as usize).copied()).collect()),
+        (Some(keep), None) => Some(keep.clone()),
+        (None, Some(req)) => Some(req.to_vec()),
+        (None, None) => None,
+    };
+    if mapped_offs.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(None);
+    }
+    let eff_offs = mapped_offs.as_deref();
+    let mut raw = if let Some(ext_json) = sr.ext_parquet_json.as_deref() {
         let meta: crate::ext_parquet::ExtMeta =
             serde_json::from_str(ext_json).map_err(|e| fg_model::Error::Corrupt(e.to_string()))?;
         let sc = crate::ext_parquet::table_schema(&meta)?;
@@ -411,13 +423,13 @@ pub async fn read_virtual_batch(
         } else {
             concat_batches(&bs[0].schema(), &bs)?
         };
-        match offsets {
+        match eff_offs {
             Some(offs) => {
                 take_record_batch(&b, &arrow_array::UInt32Array::from_iter_values(offs.iter().copied()))?
             }
             None => b,
         }
-    } else if let Some(offs) = offsets {
+    } else if let Some(offs) = eff_offs {
         crate::store::take_group_rows(store, sr.source_group, offs, &[]).await?
     } else {
         let bs = crate::store::read_group(store, sr.source_group).await?;
@@ -426,5 +438,30 @@ pub async fn read_virtual_batch(
         }
         if bs.len() == 1 { bs.into_iter().next().unwrap() } else { concat_batches(&bs[0].schema(), &bs)? }
     };
+    if !sr.proj_cols.is_empty() {
+        let mut idx: Vec<usize> = sr.proj_cols.iter().filter_map(|c| raw.schema().index_of(c).ok()).collect();
+        if let Ok(pi) = raw.schema().index_of("_pos")
+            && !idx.contains(&pi)
+        {
+            idx.push(pi);
+        }
+        if !idx.is_empty() {
+            raw = raw.project(&idx)?;
+        }
+    }
+    if let Some(pfx) = sr.view_pos_prefix
+        && let Ok(pi) = raw.schema().index_of("_pos")
+    {
+        let list = raw
+            .column(pi)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(|| fg_model::Error::Invalid("_pos is not a position list".into()))?;
+        let pos: Vec<Pos> =
+            Pos::from_arrow(list)?.into_iter().map(|p| Pos([&[pfx][..], &p.0].concat())).collect();
+        let mut cols = raw.columns().to_vec();
+        cols[pi] = Arc::new(Pos::to_arrow(&pos)) as ArrayRef;
+        raw = RecordBatch::try_new(raw.schema(), cols)?;
+    }
     Ok(Some(apply_virtual_steps(raw, &sr.steps)?))
 }

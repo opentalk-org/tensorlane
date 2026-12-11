@@ -454,3 +454,92 @@ async fn simple_view_streams_multi_chunk_union_without_collecting_all() {
     assert_eq!(cnt, ["140000"]);
     assert_eq!(sum, [((140_000i64 * 139_999) / 2).to_string()]);
 }
+
+#[tokio::test]
+async fn sql_tier1_where_filter_is_zero_copy_virtual_and_chains_with_writer() {
+    let (s, p) = open("sql_tier1_where_filter_is_zero_copy_virtual_and_chains_with_writer").await;
+    p.define("rec", int_rows("r", 0..20)).await.unwrap();
+    let rec_group = active_frags(&s, "rec").await[0].group_hash().unwrap();
+
+    let mut g = GraphSpec::default();
+    g.view("pl_audio", "SELECT _id, x FROM rec WHERE x >= 10");
+    let j1 = p.run(&g).await.unwrap();
+    assert_eq!(p.wait(&j1).await.unwrap(), JobState::Succeeded);
+
+    let pl_frags = active_frags(&s, "pl_audio").await;
+    assert_eq!(pl_frags.len(), 1);
+    assert_eq!(pl_frags[0].size, 0, "Tier-1 WHERE filter view (>=5% selectivity) must be zero-copy");
+    let sr = pl_frags[0].source_ref().expect("pl_audio must have SourceRef");
+    assert!(sr.virtual_copy && sr.source_group == rec_group);
+    assert_eq!(sr.keep_offsets, Some((10u32..20u32).collect()));
+
+    let mut g2 = GraphSpec::default();
+    g2.view("pl_audio", "SELECT _id, x FROM rec WHERE x >= 10");
+    g2.write("alice", "pl_audio");
+    g2.column("alice", "y", &OpSpec::new("inc", Key([0x41; 16]), "rust-test", "inc"), &["x"]);
+    let j2 = p.run(&g2).await.unwrap();
+    assert_eq!(p.wait(&j2).await.unwrap(), JobState::Succeeded);
+
+    let a_frags = active_frags(&s, "alice").await;
+    assert_eq!(a_frags.len(), 1);
+    assert_eq!(a_frags[0].size, 0, "Writer chaining over zero-copy WHERE view must stay zero-copy");
+    let got = texts(&p, "SELECT _id || ':' || CAST(y AS VARCHAR) FROM alice ORDER BY _pos").await;
+    let want: Vec<String> = (10..20).map(|i| format!("pl_audio/r{i}:{}", i + 1)).collect();
+    assert_eq!(got, want);
+}
+
+#[tokio::test]
+async fn sql_tier1_union_all_is_zero_copy_virtual() {
+    let (s, p) = open("sql_tier1_union_all_is_zero_copy_virtual").await;
+    p.define("a", int_rows("a", 0..3)).await.unwrap();
+    p.define("b", int_rows("b", 10..13)).await.unwrap();
+    let mut g = GraphSpec::default();
+    g.view("u", "SELECT _id, x FROM a UNION ALL SELECT _id, x FROM b");
+    let j = p.run(&g).await.unwrap();
+    assert_eq!(p.wait(&j).await.unwrap(), JobState::Succeeded);
+
+    let frags = active_frags(&s, "u").await;
+    assert_eq!(frags.len(), 2);
+    for f in &frags {
+        assert_eq!(f.size, 0, "Tier-1 UNION ALL view must be zero-copy virtual");
+        assert!(f.source_ref().is_some_and(|sr| sr.virtual_copy));
+    }
+    let got = texts(&p, "SELECT _id || ':' || CAST(x AS VARCHAR) FROM u ORDER BY _pos").await;
+    assert_eq!(got, ["a0:0", "a1:1", "a2:2", "b10:10", "b11:11", "b12:12"]);
+}
+
+#[tokio::test]
+async fn sql_tier1_edge_cases_deletes_empty_virtual_and_widening() {
+    let (_s, p) = open("sql_tier1_edge_cases_deletes_empty_virtual_and_widening").await;
+    p.define("src", int_rows("r", 0..5)).await.unwrap();
+    // 1. Delete r1, then run WHERE filter over deleted fragment (must not OOB or shift rows).
+    p.rpc(fg_model::rpc::Rpc::Delete { source_id: "src".into(), ids: vec!["r1".into()] }, vec![])
+        .await
+        .unwrap();
+    let mut g = GraphSpec::default();
+    g.view("filtered", "SELECT _id, x FROM src WHERE x >= 2");
+    g.view("empty_v", "SELECT _id, x FROM src WHERE x > 999");
+    g.write("mid", "src");
+    let j1 = p.run(&g).await.unwrap();
+    assert_eq!(p.wait(&j1).await.unwrap(), JobState::Succeeded);
+    assert_eq!(
+        texts(&p, "SELECT _id || ':' || CAST(x AS VARCHAR) FROM filtered ORDER BY _pos").await,
+        ["r2:2", "r3:3", "r4:4"]
+    );
+    assert_eq!(texts(&p, "SELECT CAST(count(*) AS VARCHAR) FROM empty_v").await, ["0"]);
+
+    // 2. WHERE over a virtual Writer table + mismatched-type UNION ALL (Int64 vs Float64).
+    let ids: ArrayRef = Arc::new(StringArray::from(vec!["f0", "f1"]));
+    let fs: ArrayRef = Arc::new(Float64Array::from(vec![1.5, 2.5]));
+    p.define("flts", RecordBatch::try_from_iter([("_id", ids), ("x", fs)]).unwrap()).await.unwrap();
+    let mut g2 = GraphSpec::default();
+    g2.view("mid_f", "SELECT _id, x FROM mid WHERE x >= 3");
+    g2.view("mixed_u", "SELECT _id, x FROM src UNION ALL SELECT _id, x FROM flts");
+    let j2 = p.run(&g2).await.unwrap();
+    assert_eq!(p.wait(&j2).await.unwrap(), JobState::Succeeded);
+    assert_eq!(
+        texts(&p, "SELECT _id || ':' || CAST(x AS VARCHAR) FROM mid_f ORDER BY _pos").await,
+        ["src/r3:3", "src/r4:4"]
+    );
+    assert_eq!(texts(&p, "SELECT CAST(count(*) AS VARCHAR) FROM mixed_u").await, ["6"]);
+}

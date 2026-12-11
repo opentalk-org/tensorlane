@@ -200,6 +200,12 @@ pub struct SourceRef {
     pub ext_parquet_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ext_parquet_fid: Option<FileId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_offsets: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proj_cols: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_pos_prefix: Option<i64>,
 }
 
 /// A blob pack `p<id>`.
