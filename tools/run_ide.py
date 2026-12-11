@@ -25,10 +25,13 @@ if _TOOLS_DIR not in sys.path:
 from run_ide_actions import (
     check_job_diagnostics,
     fetch_job_telemetry,
+    filter_jobs_by_project,
+    list_projects,
     lsp_request,
     pin_job,
     plan_job_overlay,
     sandbox_check_or_run,
+    switch_project,
     tag_job,
 )
 from run_ide_assets import compute_live_job_ids, dispatch_assets_get
@@ -90,6 +93,7 @@ class RunIdeServer(ThreadingHTTPServer):
         self.fg_lock = threading.Lock()
         self.store_label = store_label
         self.project_name = project_name
+        self.project_filter = project_name
         self._cache_tmp = make_cache_dir()
         self.cache_root = Path(self._cache_tmp.name)
         super().__init__(addr, RunIdeHandler)
@@ -176,6 +180,10 @@ class RunIdeHandler(BaseHTTPRequestHandler):
                     scope="system",
                 )
             return self._send_json(HTTPStatus.BAD_REQUEST if "error" in res else HTTPStatus.OK, res)
+        if path == "/api/project":
+            with self.server.fg_lock:
+                res = switch_project(self.server, str(body.get("project") or ""))
+            return self._send_json(HTTPStatus.BAD_REQUEST if "error" in res else HTTPStatus.OK, res)
         if path == "/api/lsp":
             res = lsp_request(body)
             return self._send_json(HTTPStatus.BAD_REQUEST if "error" in res else HTTPStatus.OK, res)
@@ -244,11 +252,13 @@ class RunIdeHandler(BaseHTTPRequestHandler):
         if path == "/api/meta":
             with self.server.fg_lock:
                 lj = compute_live_job_ids(self.server.fg_project)
-            return self._send_json(HTTPStatus.OK, {"project": self.server.project_name, "store": self.server.store_label, "live_jobs": lj})
+                projs = list_projects(self.server.fg_project, self.server.project_name)
+            return self._send_json(HTTPStatus.OK, {"project": self.server.project_name, "project_filter": self.server.project_filter, "projects": projs, "store": self.server.store_label, "live_jobs": lj})
         if path == "/api/jobs":
             try:
                 with self.server.fg_lock:
-                    return self._send_json(HTTPStatus.OK, {"jobs": fetch_jobs(self.server.fg_project)})
+                    jobs = filter_jobs_by_project(fetch_jobs(self.server.fg_project), self.server.project_filter)
+                    return self._send_json(HTTPStatus.OK, {"jobs": jobs})
             except RuntimeError as exc:
                 return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 

@@ -131,3 +131,58 @@ def lsp_request(body: dict[str, Any]) -> dict[str, Any]:
         return {"result": json.loads(raw)}
     except Exception as exc:  # noqa: BLE001
         return {"error": str(exc)}
+
+
+def list_projects(project: Any, current_name: str) -> list[str]:
+    """Discover all project names present in the store's `fg.tables` and `fg.jobs`."""
+    import contextlib
+    import re
+
+    projs: set[str] = {current_name} if current_name else set()
+    with contextlib.suppress(Exception):
+        for row in project.sql(None, "SELECT name FROM fg.tables").to_pylist():
+            parts = str(row.get("name") or "").split(".")
+            if len(parts) >= 3 and parts[0] and parts[0] != "fg":
+                projs.add(parts[0])
+    with contextlib.suppress(Exception):
+        for row in project.sql(None, "SELECT targets FROM fg.jobs").to_pylist():
+            for m in re.finditer(r'"([A-Za-z_]\w*)\.[A-Za-z_]\w*\.[A-Za-z_]\w*"', str(row.get("targets") or "")):
+                if m.group(1) != "fg":
+                    projs.add(m.group(1))
+    return sorted(projs)
+
+
+def filter_jobs_by_project(jobs: list[dict[str, Any]], proj_filter: str) -> list[dict[str, Any]]:
+    """Keep jobs belonging to `proj_filter` (or all jobs when `proj_filter == '__all__'`)."""
+    if not proj_filter or proj_filter == "__all__":
+        return jobs
+    prefix = f'"{proj_filter}.'
+    out: list[dict[str, Any]] = []
+    for j in jobs:
+        tgts = str(j.get("targets") or "")
+        if prefix in tgts or f" {proj_filter}." in tgts or not tgts or tgts == "[]" or '"fg.' in tgts:
+            out.append(j)
+    return out
+
+
+def switch_project(server: Any, target: str) -> dict[str, Any]:
+    """Switch the IDE server's active project or filter to `'__all__'`."""
+    import contextlib
+
+    import fieldgraph as fg
+
+    t = str(target or "").strip()
+    if not t:
+        return {"error": "project name required"}
+    if t == "__all__":
+        server.project_filter = "__all__"
+        return {"ok": True, "project": server.project_name, "project_filter": "__all__"}
+    if t in (".", "..") or any(c in t for c in "/\\\0"):
+        return {"error": f"invalid project name: {t!r}"}
+    if t != server.project_name:
+        with contextlib.suppress(Exception):
+            server.fg_project._conn.close()
+        server.fg_project = fg.project(t, store=server.store_label)
+        server.project_name = t
+    server.project_filter = t
+    return {"ok": True, "project": server.project_name, "project_filter": server.project_filter}

@@ -330,7 +330,13 @@
       const [mRes, jRes] = await Promise.all([fetch("/api/meta"), fetch("/api/jobs")]);
       if (!mRes.ok || !jRes.ok) throw new Error(`HTTP ${mRes.status}/${jRes.status}`);
       const meta = await mRes.json(), data = await jRes.json();
-      $("metaPill").textContent = meta.project; $("metaPill").title = meta.store;
+      const ps = $("projectSelect");
+      if (ps) {
+        const list = meta.projects || [meta.project], active = meta.project_filter || meta.project;
+        ps.innerHTML = list.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("") + '<option value="__all__">All projects</option>';
+        ps.value = active; ps.title = `${meta.project} · ${meta.store}`;
+        if (!ps.dataset.bound) { ps.dataset.bound = "1"; ps.onchange = async () => { await fetch("/api/project", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project: ps.value }) }); state.selectedId = null; state.syms = {}; state.samples = {}; state.cacheSummary = null; state.planResult = null; window.FG_ASSETS?.invalidate?.(); loadData(); }; }
+      }
       state.liveJobs = new Set(meta.live_jobs || []);
       state.jobs = data.jobs || [];
       if (state.selectedId && !state.jobs.some((j) => j.id === state.selectedId)) state.selectedId = null;
