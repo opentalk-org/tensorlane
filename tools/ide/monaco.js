@@ -287,20 +287,57 @@ window.FG_MONACO = (() => {
       || (entry?.op_name && items.find((i) => i.op_name === entry.op_name))
       || (tbl && items.find((i) => i.label === tbl || (i.label || "").endsWith(`.${tbl}`))) || null;
   }
-  function formatPlanLabel(st, cm) {
+  function extractDefSnippets(src) {
+    const map = new Map(), lines = String(src || "").split("\n");
+    const norm = (s) => s.replace(/\s+/g, " ").trim();
+    let curTbl = null, depth = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      const mTbl = !curTbl && l.match(/^\s*let\s+(\w+)(?:\s*:\s*[^=~$\n]+)?\s*(?:\$~?=|~?=|=)\s*(?:\w+\s+)?(\{|sql)/);
+      const mVal = !curTbl && !mTbl && l.match(/^\s*let\s+(\w+)(?:\s*:\s*[^=~$\n]+)?\s*(?:\$~?=|~?=|=)\s*(\w+)\(/);
+      if (mVal) map.set(mVal[1], norm(l));
+      if (mTbl) {
+        if (mTbl[2] === "sql") {
+          let blk = l, j = i, ticks = (l.match(/`/g) || []).length;
+          while (ticks < 2 && ++j < lines.length) { blk += "\n" + lines[j]; ticks += (lines[j].match(/`/g) || []).length; }
+          map.set(mTbl[1], norm(blk));
+        } else { curTbl = mTbl[1]; depth = 0; }
+      }
+      if (curTbl && depth === 1) {
+        const mc = l.match(/^\s*(\w+)(?:\s*:\s*[^=~$\n]+)?\s*(?:\$~?=|~?=|=)\s*(\w+)\(/);
+        if (mc) map.set(`${curTbl}.${mc[1]}`, norm(l));
+        if (/\bfrom\s+sql`/.test(l)) {
+          let blk = l, j = i, ticks = (l.match(/`/g) || []).length;
+          while (ticks < 2 && ++j < lines.length) { blk += "\n" + lines[j]; ticks += (lines[j].match(/`/g) || []).length; }
+          map.set(curTbl, norm(blk));
+        }
+      }
+      if (curTbl) { for (const c of l) { if (c === "{") depth++; else if (c === "}") depth--; } if (depth <= 0) { curTbl = null; depth = 0; } }
+    }
+    return map;
+  }
+  function staleReason(rawSt, entry, tbl, col, curMap, savedMap) {
+    if (rawSt === "staleop") return "op changed";
+    if (!savedMap || !savedMap.size) return entry?.op_name ? "args changed" : "sql changed";
+    const key = col ? `${tbl}.${col}` : tbl;
+    const cur = curMap.get(key), prev = savedMap.get(key);
+    if (cur && prev && cur !== prev) return entry?.op_name ? "args changed" : "sql changed";
+    return "upstream changed";
+  }
+  function formatPlanLabel(st, cm, reason) {
     const { fmtBytes, fmtUsd } = window.FG_CACHE || { fmtBytes: (b) => b + "B", fmtUsd: () => "" };
     const bits = [];
     if (cm?.cells > 0) bits.push(`${cm.cells.toLocaleString()} rows`);
     if (st === "cached") { if (cm?.bytes > 0) bits.push(fmtBytes(cm.bytes)); return `  ✓ cached${bits.length ? " · " + bits.join(" · ") : ""}`; }
-    if (st.startsWith("stale")) { if (cm?.recompute_usd >= 0.001) bits.push(fmtUsd(cm.recompute_usd)); return `  ↻ recompute${bits.length ? " · " + bits.join(" · ") : ""}`; }
+    if (st.startsWith("stale")) { if (cm?.recompute_usd >= 0.001) bits.push(fmtUsd(cm.recompute_usd)); return `  ↻ recompute${reason ? ` (${reason})` : ""}${bits.length ? " · " + bits.join(" · ") : ""}`; }
     if (cm?.bytes > 0) bits.push(fmtBytes(cm.bytes));
     return `  + new${bits.length ? " · " + bits.join(" · ") : ""}`;
   }
 
-  function applyPlanDecorations(m, editor, text, planEntries, cs) {
+  function applyPlanDecorations(m, editor, text, planEntries, cs, savedText) {
     if (!planEntries || !planEntries.length) { planDecos = editor.deltaDecorations(planDecos, []); return; }
-    const decos = [];
-    const lines = text.split("\n");
+    const decos = [], lines = text.split("\n");
+    const curMap = extractDefSnippets(text), savedMap = savedText ? extractDefSnippets(savedText) : null;
     let curTbl = null, depth = 0;
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i], ln = i + 1;
@@ -332,13 +369,15 @@ window.FG_MONACO = (() => {
             },
           });
         }
+        const reason = st === "stale" ? staleReason(rawSt, entry, tbl, col, curMap, savedMap) : "";
+        const lbl = formatPlanLabel(rawSt, cm, reason);
         decos.push({
           range: new m.Range(ln, 1, ln, l.length + 1),
           options: {
             isWholeLine: true,
             className: `monaco-plan-${st}`,
             linesDecorationsClassName: `monaco-gutter-${st}`,
-            after: { content: opInfo?.version_badge ? formatPlanLabel(rawSt, cm).trimStart() : formatPlanLabel(rawSt, cm), inlineClassName: `plan-tag plan-${st}`, cursorStops: m.editor.InjectedTextCursorStops.None },
+            after: { content: opInfo?.version_badge ? lbl.trimStart() : lbl, inlineClassName: `plan-tag plan-${st}`, cursorStops: m.editor.InjectedTextCursorStops.None },
           },
         });
       }
@@ -435,7 +474,7 @@ window.FG_MONACO = (() => {
       if (lensEmitter) lensEmitter.fire();
       if (opts.tabKey === "tlane") scheduleDiags(m, ed.getModel(), uri);
       else m.editor.setModelMarkers(ed.getModel(), "fg-lane", []);
-      applyPlanDecorations(m, ed, ed.getValue(), opts.planEntries, opts.cacheSummary);
+      applyPlanDecorations(m, ed, ed.getValue(), opts.planEntries, opts.cacheSummary, opts.savedText);
       if (opts.provenance && opts.provenance.length) applyProvenanceDecorations(m, ed, ed.getValue(), opts.provenance);
     } else {
       m.editor.setModelMarkers(ed.getModel(), "fg-lane", []);
