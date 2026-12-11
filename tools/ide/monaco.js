@@ -333,6 +333,24 @@ window.FG_MONACO = (() => {
     planDecos = editor.deltaDecorations(planDecos, decos);
   }
 
+  function applyProvenanceDecorations(m, editor, text, prov) {
+    if (!prov || !prov.length) return;
+    const lines = text.split("\n");
+    const decos = prov
+      .filter((p) => p.line >= 1 && p.line <= lines.length && p.label)
+      .map((p) => ({
+        range: new m.Range(p.line, 1, p.line, lines[p.line - 1].length + 1),
+        options: {
+          after: {
+            content: p.label,
+            inlineClassName: p.kind === "op" ? "plan-tag plan-cached" : "plan-tag",
+            cursorStops: m.editor.InjectedTextCursorStops.None,
+          },
+        },
+      }));
+    planDecos = editor.deltaDecorations(planDecos, decos);
+  }
+
   async function mount(container, text, opts) {
     let m;
     try { m = await ensureMonaco(); } catch { window.FG_SANDBOX.mountLiveEditor(container, text, opts); return; }
@@ -346,9 +364,9 @@ window.FG_MONACO = (() => {
         value: text || "", language: opts.lang === "python" ? "python" : "tlane",
         theme: "metrics-viewer-dark", readOnly: !opts.editable, automaticLayout: true, codeLens: true,
         hover: { enabled: false }, "semanticHighlighting.enabled": true,
-        lineNumbersMinChars: 3, lineDecorationsWidth: 16, glyphMargin: false,
+        lineNumbersMinChars: 4, lineDecorationsWidth: 20, glyphMargin: false,
         fontFamily: '"JetBrains Mono", "SFMono-Regular", ui-monospace, monospace', fontSize: 13, lineHeight: 21,
-        minimap: { enabled: false }, scrollBeyondLastLine: true, tabSize: 2,
+        minimap: { enabled: false }, scrollBeyondLastLine: false, tabSize: 2,
         renderWhitespace: "none", smoothScrolling: true, padding: { top: 12, bottom: 16 },
         inlayHints: { enabled: opts.inlayHints ? "on" : "off" },
       });
@@ -389,10 +407,12 @@ window.FG_MONACO = (() => {
       if (opts.tabKey === "tlane") scheduleDiags(m, ed.getModel(), uri);
       else m.editor.setModelMarkers(ed.getModel(), "fg-lane", []);
       applyPlanDecorations(m, ed, ed.getValue(), opts.planEntries, opts.cacheSummary);
+      if (opts.provenance && opts.provenance.length) applyProvenanceDecorations(m, ed, ed.getValue(), opts.provenance);
     } else {
       m.editor.setModelMarkers(ed.getModel(), "fg-lane", []);
       planDecos = ed.deltaDecorations(planDecos, []);
     }
+    requestAnimationFrame(() => { if (ed) ed.layout(); });
   }
 
   function dispose() { if (ed) { ed.dispose(); ed = null; lastModelKey = null; } }

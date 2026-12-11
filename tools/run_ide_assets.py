@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from run_ide_inspect import inspect_job_symbols
+from run_ide_recipe import build_asset_recipe
 
 from fieldgraph.cache import resolve_lane_arg
 
@@ -382,12 +383,13 @@ def get_asset_detail(project: Any, name: str) -> dict[str, Any] | None:
         c.setdefault("missing_rows", max(0, total - c["current_rows"] - c["failed_rows"]))
 
     py_ops = _extract_py_ops(a["latest_tlane"], a["op_names"])
+    recipe = build_asset_recipe(idx, a["name"], _extract_py_ops)
     return {
         "name": a["name"], "full_name": a["full_name"], "namespace": a["namespace"], "kind": a["kind"],
         "rows": total, "bytes": a["bytes"], "latest_job_id": a["latest_job_id"], "last_updated": a["last_updated"],
         "active_errors": a["active_errors"], "tlane_block": a["tlane_block"],
         "latest_tlane": a["latest_tlane"], "tlane_line": a["tlane_line"], "syms": a["latest_syms"],
-        "py_ops": py_ops, "columns": list(a["columns"].values()), "producers": a["producers_list"],
+        "py_ops": py_ops, **recipe, "columns": list(a["columns"].values()), "producers": a["producers_list"],
         "consumers": a["consumers_list"], "history": a["history"], "errors": a["errors"],
     }
 

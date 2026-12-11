@@ -121,9 +121,35 @@ window.FG_ASSETS = (() => {
   }
 
   function mountCode(host, d, callbacks) {
-    const ops = d.py_ops || [];
-    const files = [{ id: "tlane", label: "pipeline.tlane", lang: "lane", src: d.latest_tlane || d.tlane_block || "", line: d.tlane_line || 1 }];
-    ops.forEach((o) => files.push({ id: `op:${o.name}`, label: `${o.name}()`, lang: "python", src: o.code || "", line: 1, shortPath: `${o.path.split("/").slice(-2).join("/")}:${o.line}`, fullPath: `${o.path}:${o.line}` }));
+    const ops = (d.recipe_py_ops && d.recipe_py_ops.length) ? d.recipe_py_ops : (d.py_ops || []);
+    const hasRecipe = Boolean(d.recipe_tlane);
+    const files = [
+      {
+        id: "tlane", label: hasRecipe ? "recipe.tlane" : "pipeline.tlane", lang: "lane",
+        src: d.recipe_tlane || d.latest_tlane || d.tlane_block || "",
+        line: d.recipe_line || d.tlane_line || 1,
+        provenance: d.recipe_provenance || [],
+        shortPath: d.recipe_tables ? `${d.recipe_tables.length} tables · ${ops.length} ops` : "",
+        fullPath: d.recipe_tables ? `Transitive recipe: ${d.recipe_tables.join(" → ")}` : "",
+      },
+    ];
+    if (hasRecipe && d.latest_tlane && d.latest_tlane.trim() !== d.recipe_tlane.trim()) {
+      files.push({
+        id: "full_tlane", label: "full pipeline.tlane", lang: "lane",
+        src: d.latest_tlane, line: d.tlane_line || 1, provenance: [],
+        shortPath: d.latest_job_id || "", fullPath: `Full snapshot from ${d.latest_job_id || "latest"}`,
+      });
+    }
+    ops.forEach((o) => {
+      const nv = (o.versions || []).length;
+      const vBadge = nv > 1 ? ` (${nv}v)` : "";
+      files.push({
+        id: `op:${o.name}`, label: `${o.name}()${vBadge}`, lang: "python",
+        src: o.code || "", line: 1, provenance: [],
+        shortPath: `${o.table ? o.table + " · " : ""}${o.path.split("/").slice(-2).join("/")}:${o.line}`,
+        fullPath: `${o.path}:${o.line}`,
+      });
+    });
     const cur = files.find((f) => f.id === st.codeFile) || files[0];
     host.innerHTML = `<div class="as-code-wrap">
       <div class="as-code-bar">
@@ -136,7 +162,8 @@ window.FG_ASSETS = (() => {
     window.FG_MONACO?.mount(host.querySelector("#asMonaco"), cur.src, {
       jobId: d.latest_job_id || "asset", tabKey: `asset:${d.name}:${cur.id}`, lang: cur.lang,
       syms: d.syms || { tables: {}, ops: {}, types: {}, values: {}, consts: {}, actors: [], views: [] },
-      cacheSummary: callbacks.cacheSummary?.(), inlayHints: cur.lang === "lane", flashLine: cur.line > 1 ? cur.line : null, editable: false,
+      cacheSummary: callbacks.cacheSummary?.(), inlayHints: cur.lang === "lane",
+      provenance: cur.provenance || [], flashLine: cur.line > 1 ? cur.line : null, editable: false,
       onOpenPy: (p, l) => { const m = ops.find((o) => o.path === p && Math.abs(o.line - l) < 5) || ops.find((o) => o.path === p); if (m) { st.codeFile = `op:${m.name}`; mountCode(host, d, callbacks); } },
       onLens: (act, t, extra) => {
         if (act === "data") { st.tab = "data"; paint(host.closest("#mainStage") || host, callbacks); }
@@ -167,7 +194,7 @@ window.FG_ASSETS = (() => {
       </div>
       <div class="as-tabs">
         <button class="as-tab${st.tab === "overview" ? " active" : ""}" data-atab="overview">Overview</button>
-        <button class="as-tab${st.tab === "code" ? " active" : ""}" data-atab="code">Code (${(d.py_ops || []).length + 1})</button>
+        <button class="as-tab${st.tab === "code" ? " active" : ""}" data-atab="code">Recipe (${((d.recipe_py_ops && d.recipe_py_ops.length) ? d.recipe_py_ops : (d.py_ops || [])).length + 1})</button>
         <button class="as-tab${st.tab === "lineage" ? " active" : ""}" data-atab="lineage">Lineage</button>
         <button class="as-tab${st.tab === "data" ? " active" : ""}" data-atab="data">Data</button>
       </div>
