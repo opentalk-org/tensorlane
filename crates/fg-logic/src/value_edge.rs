@@ -23,7 +23,6 @@ impl KeepMap {
             self.0.insert(new_fn, old_fn);
         }
     }
-
     pub fn canon_fn(&self, mut k: Key) -> Key {
         let mut seen = BTreeSet::new();
         while let Some(&prev) = self.0.get(&k) {
@@ -104,12 +103,15 @@ pub fn supergroup_hash(groups: &[Key]) -> Key {
 /// Bottom-up edge hash using `canon_fn(F)` + upstream edges + composed mask.
 pub fn edge_hash(canon_fn: Key, input_edges: &[Key], mask: Key) -> Key {
     let mut parts: Vec<&[u8]> = Vec::with_capacity(input_edges.len() + 2);
-    parts.push(&canon_fn.0);
-    parts.push(&mask.0);
-    for e in input_edges {
-        parts.push(&e.0);
-    }
+    parts.extend([canon_fn.0.as_slice(), mask.0.as_slice()]);
+    parts.extend(input_edges.iter().map(|e| e.0.as_slice()));
     Key::derive(Domain::Edge, &parts)
+}
+
+/// Overlay edge hash for `keep=[op]` + SQL-predicated `refresh` (keeps `base_edge_v1` pure).
+pub fn overlay_edge_hash(base_edge_v1: Key, pred_sql: &str, fn_v2: Key) -> Key {
+    let canon: String = pred_sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    Key::derive(Domain::Edge, &[b"overlay", &base_edge_v1.0, canon.as_bytes(), &fn_v2.0])
 }
 
 /// Composed `WHERE` mask key (evaluates only over `parent_mask`-true rows).

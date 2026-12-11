@@ -27,6 +27,7 @@ pub struct Plan {
     pub selection: Selection,
     pub heads: BTreeMap<String, (TableId, Option<u64>)>,
     pub views: BTreeMap<String, BTreeSet<String>>,
+    pub overlay_keeps: BTreeMap<Key, Vec<Key>>,
 }
 
 pub async fn plan(
@@ -122,7 +123,7 @@ pub async fn plan(
         let selection = Selection { run: graph.nodes.keys().cloned().collect(), ..Selection::default() };
         refuse::check(&graph, &selection, &facts)?;
         fg_logic::shape::writers(&graph, &facts)?;
-        return Ok(Plan { graph, selection, heads, views: facts.view_reads });
+        return Ok(Plan { graph, selection, heads, views: facts.view_reads, overlay_keeps: BTreeMap::new() });
     };
     for (name, node) in &mut graph.nodes {
         if let (Name::Writer { table, source }, Node::Writer { rank, .. }) = (name, node) {
@@ -142,8 +143,9 @@ pub async fn plan(
     facts.outputs.extend(crate::preflight::outputs_by(catalog, &graph).await?);
     refuse::check(&graph, &selection, &facts)?;
     fg_logic::shape::check(&graph, &selection, opts, &facts)?;
-    crate::options::keep(store, catalog, &graph, &selection, opts, &facts.outputs).await?;
-    Ok(Plan { graph, selection, heads, views: facts.view_reads })
+    let overlay_keeps =
+        crate::options::keep(store, catalog, &mut graph, &selection, opts, &facts.outputs).await?;
+    Ok(Plan { graph, selection, heads, views: facts.view_reads, overlay_keeps })
 }
 
 async fn sampled_table(catalog: &Catalog, t: TableId, head: Option<u64>) -> Result<bool> {
@@ -260,7 +262,8 @@ pub async fn lease_state(
         }
     }
     state.recipes.extend(unborn);
-    let mut keys: BTreeSet<Key> = op_keys.iter().copied().collect();
+    let mut keys: BTreeSet<Key> =
+        op_keys.iter().copied().chain(state.recipes.iter().map(|r| r.op_key)).collect();
     let keep_keys: BTreeSet<Key> =
         keys.iter().copied().chain(state.recipes.iter().map(|r| r.op_key)).collect();
     let kepts = try_join_all(

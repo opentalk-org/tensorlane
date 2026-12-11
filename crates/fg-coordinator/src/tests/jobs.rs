@@ -1,6 +1,7 @@
 use super::*;
 use crate::catalog::Catalog;
 use JobState::*;
+use fg_model::record::Time;
 
 fn end(ops: &[(u64, u64)]) -> Event {
     Event::End(ops.iter().map(|&(done, failed)| Count { done, failed, ..Count::default() }).collect())
@@ -85,8 +86,13 @@ fn a_loop_component_is_one_target() {
         also: vec![],
     };
     let mut targets = vec![target("other", 1), target("policy", 2), target("samples", 3)];
-    let plan =
-        facts::Plan { graph, selection: Default::default(), heads: BTreeMap::new(), views: BTreeMap::new() };
+    let plan = facts::Plan {
+        graph,
+        selection: Default::default(),
+        heads: BTreeMap::new(),
+        views: BTreeMap::new(),
+        overlay_keeps: BTreeMap::new(),
+    };
     facts::fold_loops(&plan, &mut targets);
     let names: Vec<(TableId, usize)> = targets.iter().map(|t| (t.t, t.names.len())).collect();
     assert_eq!(names, [(TableId(1), 1), (TableId(2), 2)], "one lease writes both members");
@@ -175,7 +181,13 @@ fn a_stage_repeating_another_waits_for_it_and_its_readers_wait_too() {
         .collect();
     let outputs = targets.iter().map(|t| (t.table.clone(), t.t)).collect();
     let views = BTreeMap::from([("r".to_owned(), BTreeSet::from(["wired".to_owned()]))]);
-    let plan = facts::Plan { graph, selection: Default::default(), heads: BTreeMap::new(), views };
+    let plan = facts::Plan {
+        graph,
+        selection: Default::default(),
+        heads: BTreeMap::new(),
+        views,
+        overlay_keeps: BTreeMap::new(),
+    };
     let later = crate::edges::later(&plan, &targets, &outputs, false);
     let key = |i: usize| targets[i].key();
     assert_eq!(later, BTreeSet::from([key(4), key(1)]), "wired.y repeats t.y; r reads wired live");
@@ -198,8 +210,13 @@ fn a_consumer_of_a_value_the_job_computes_waits_for_it() {
         |names: Vec<Name>| Target { table: "t".into(), t: TableId(1), names, recipes: vec![], also: vec![] };
     let targets = vec![target(vec![Name::Value("total".into()), w]), target(vec![z])];
     let outputs = targets.iter().map(|t| (t.table.clone(), t.t)).collect();
-    let plan =
-        facts::Plan { graph, selection: Default::default(), heads: BTreeMap::new(), views: BTreeMap::new() };
+    let plan = facts::Plan {
+        graph,
+        selection: Default::default(),
+        heads: BTreeMap::new(),
+        views: BTreeMap::new(),
+        overlay_keeps: BTreeMap::new(),
+    };
     let later = crate::edges::later(&plan, &targets, &outputs, false);
     assert_eq!(
         later,
@@ -221,8 +238,13 @@ fn a_tables_value_consumers_and_their_readers_split_into_a_later_target() {
     let Some(Node::Column { params, .. }) = graph.nodes.get_mut(&col("z")) else { unreachable!() };
     params.insert("v".into(), Param::Value { value: "total".into(), fields: vec![] });
     let names = vec![Name::Value("total".into()), col("w"), col("z"), col("q")];
-    let mut plan =
-        facts::Plan { graph, selection: Default::default(), heads: BTreeMap::new(), views: BTreeMap::new() };
+    let mut plan = facts::Plan {
+        graph,
+        selection: Default::default(),
+        heads: BTreeMap::new(),
+        views: BTreeMap::new(),
+        overlay_keeps: BTreeMap::new(),
+    };
     plan.selection.run = names.iter().cloned().collect();
     let split = crate::edges::split(&plan, names.clone());
     assert_eq!(
@@ -370,7 +392,7 @@ async fn an_expansion_is_unchanged_until_a_column_it_reads_is_redefined() {
     let mut graph = GraphSpec::default();
     graph.nodes.insert(kids.clone(), Node::Rows { op, params, constants, over, id_field, by: None });
     let (selection, heads, views) = Default::default();
-    let plan = facts::Plan { graph, selection, heads, views };
+    let plan = facts::Plan { graph, selection, heads, views, overlay_keeps: BTreeMap::new() };
     for f in cat.files(t, head).await.unwrap().into_iter().filter(|f| f.column_name.is_none()) {
         let (column_name, op_key, files_read) = ("kids".to_owned(), Key([9; 16]), format!("v{lance}"));
         let (table_id, fragment, sample) = (t, f.id, None);

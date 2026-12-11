@@ -211,3 +211,21 @@ fn partial_failure_fold_and_order_by_tier_promotion() {
     assert_eq!(promote_order_by_tier(false, 2_000_001), SqlTier::Tier4Global);
     assert_eq!(promote_order_by_tier(true, 100), SqlTier::Tier4Global);
 }
+
+#[test]
+fn overlay_edge_hash_differs_from_base_and_v2_and_normalizes_whitespace() {
+    let fn_v1 = Key::derive(Domain::Op, &[b"clean_v1"]);
+    let fn_v2 = Key::derive(Domain::Op, &[b"clean_v2"]);
+    let inp = Key::derive(Domain::Edge, &[b"root_body"]);
+    let edge_v1 = edge_hash(fn_v1, &[inp], all_mask());
+    let edge_v2 = edge_hash(fn_v2, &[inp], all_mask());
+
+    let ov1 = overlay_edge_hash(edge_v1, "domain = 'code'", fn_v2);
+    let ov2 = overlay_edge_hash(edge_v1, "  domain   =  'code'\n", fn_v2);
+    let ov_other = overlay_edge_hash(edge_v1, "domain = 'news'", fn_v2);
+
+    assert_ne!(ov1, edge_v1, "overlay edge must not overwrite base v1 edge");
+    assert_ne!(ov1, edge_v2, "overlay edge must differ from pure v2 edge");
+    assert_eq!(ov1, ov2, "whitespace-only differences must produce identical overlay edge hash");
+    assert_ne!(ov1, ov_other, "different predicates must produce distinct overlay edge hashes");
+}

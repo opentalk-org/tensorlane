@@ -349,6 +349,52 @@ async fn lease_stream(s: Arc<Shared>, stream: Arc<Stream>) {
     }
 }
 
+pub(crate) fn pushdown_where(table: &str, slice: &fg_model::rpc::Slice) -> Option<String> {
+    if table.is_empty() || (!slice.params.is_empty() && slice.params.trim() != "{}") {
+        return None;
+    }
+    let raw = slice.sql.trim().trim_end_matches(';').trim();
+    let norm = raw.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let tbl_low = table.to_ascii_lowercase();
+    for bad in [
+        " join ",
+        " union ",
+        " except ",
+        " intersect ",
+        " group ",
+        " order ",
+        " limit ",
+        " offset ",
+        " fetch ",
+        " having ",
+    ] {
+        if norm.contains(bad) {
+            return None;
+        }
+    }
+    let where_idx = norm.find(" where ")?;
+    let tail_low = &norm[where_idx + 7..];
+    if tail_low.contains("select ")
+        || tail_low.contains(&format!("{tbl_low}."))
+        || tail_low.contains(&format!("\"{tbl_low}\"."))
+    {
+        return None;
+    }
+    let head: Vec<&str> = norm[..where_idx].split_whitespace().collect();
+    let tbl_ok = |t: &str| t == tbl_low || t == format!("\"{tbl_low}\"");
+    if !(head.len() == 4 && head[0] == "select" && head[1] == "_id" && head[2] == "from" && tbl_ok(head[3])) {
+        return None;
+    }
+    // Locate the WHERE keyword in `raw` directly so string-literal whitespace is preserved verbatim.
+    let bytes = raw.as_bytes();
+    let raw_idx = (0..bytes.len().saturating_sub(6)).find(|&i| {
+        bytes[i].is_ascii_whitespace()
+            && bytes[i + 1..i + 6].eq_ignore_ascii_case(b"where")
+            && bytes[i + 6].is_ascii_whitespace()
+    })?;
+    Some(raw[raw_idx + 6..].trim().to_owned())
+}
+
 #[cfg(test)]
 #[path = "tests/leases.rs"]
 pub(crate) mod tests;

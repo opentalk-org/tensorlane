@@ -152,6 +152,7 @@ fn unordered_multi_writer_and_bucket_readers_wait_for_commit() {
         selection: Default::default(),
         heads: BTreeMap::new(),
         views: BTreeMap::new(),
+        overlay_keeps: BTreeMap::new(),
     };
     let finite = crate::edges::later(&plan, &targets, &outputs, false);
     assert_eq!(

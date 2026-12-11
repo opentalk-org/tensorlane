@@ -97,13 +97,18 @@ pub(crate) async fn build(
         let single = stage.op.exec.batch.is_none() && stage.op.exec.timeout_ms.is_some();
         let (queued, key) = (if single { 1 } else { crate::batcher::QUEUED as u32 }, stage.op.op_key);
         let sliced = lease.options.slice.iter().filter(|s| s.0 == key).flat_map(|s| s.1.clone()).collect();
-        let warm = idx == 0 && crate::stages::needs_warm(lease, &stage, &live_frags, &sliced);
+        let sp = &lease.options.slice_predicates;
+        let preds: Vec<_> = sp.iter().filter(|s| s.0 == key).map(|s| format!("({})", s.1)).collect();
+        let slice_pred = (!preds.is_empty()).then(|| preds.join(" OR "));
+        let warm = idx == 0
+            && (slice_pred.is_some() || crate::stages::needs_warm(lease, &stage, &live_frags, &sliced));
         let slots = slots(node, lease, &stage.op, stage.slots, warm)
             .await?
             .depth(stage.op.exec.concurrency.max(1) * queued)
             .fed(feeds(node, lease, &stage.params)?);
         let mut column = crate::cell::Column::new(stage, node.store.clone(), slots);
-        (column.sliced, column.only) = (sliced, lease.options.only.contains(&key));
+        (column.sliced, column.slice_pred, column.only) =
+            (sliced, slice_pred, lease.options.only.contains(&key));
         columns.push(column);
     }
     if !columns.is_empty() {

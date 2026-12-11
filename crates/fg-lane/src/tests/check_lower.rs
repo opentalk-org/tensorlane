@@ -1262,3 +1262,24 @@ fn union_adding_new_root_source_preserves_downstream_edge_hash() {
     assert_eq!(kw2, kw3);
     assert_ne!(k3, kw3);
 }
+
+#[test]
+fn keep_with_unconditional_refresh_rejected_by_check() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ops.py"), "def inc(x: int) -> int:\n    return x + 1\n").unwrap();
+    let lane = dir.path().join("p.tlane");
+    std::fs::write(
+        &lane,
+        "from python(\"./ops.py\") import inc\n\
+         let t $= { x: int, y $= inc(t.x) }\n\
+         run r(t, keep=[inc], refresh=[inc])\n",
+    )
+    .unwrap();
+    let res = load_project(&lane).unwrap();
+    let err = check(&res, false).unwrap_err();
+    let msgs: Vec<_> = err.iter().map(|d| d.message.as_str()).collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("cannot be in both keep and unconditional refresh")),
+        "expected keep+refresh contradiction diag, got {msgs:?}"
+    );
+}

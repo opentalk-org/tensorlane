@@ -10,7 +10,7 @@ use fg_logic::{
     ir::{GraphSpec, Name, Node, OpSpec, Param, Target as IrTarget},
     keys,
 };
-use fg_model::{Error, Result, ids::*, lease::LeaseOptions, record::*, rpc::*};
+use fg_model::{Result, ids::*, lease::LeaseOptions, record::*, rpc::*};
 use fg_store::objstore::Store;
 use lance::deps::datafusion::arrow::compute::cast;
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,13 +19,20 @@ pub(crate) async fn lease_options(
     (store, catalog, t, run): (&Store, &Catalog, TableId, &RunOptions),
     graph: &GraphSpec,
     names: &[Name],
+    overlay_keeps: &BTreeMap<Key, Vec<Key>>,
 ) -> Result<LeaseOptions> {
-    let slice = slices(store, catalog, &run.slices, graph, names).await?;
+    let table = catalog.table_row(t).await.ok();
+    let tbl_name = table.as_ref().map(|x| x.name.as_str()).unwrap_or("");
+    let (slice, slice_predicates) = slices(store, catalog, tbl_name, &run.slices, graph, names).await?;
     let refresh = names
         .iter()
         .filter_map(|n| op_of(graph, n).filter(|o| run.refresh.contains(&o.name)).map(|o| o.op_key))
         .collect();
-    let table = catalog.table_row(t).await.ok();
+    let keep = names
+        .iter()
+        .filter_map(|n| op_of(graph, n))
+        .filter_map(|o| overlay_keeps.get(&o.op_key).map(|v| (o.op_key, v.clone())))
+        .collect();
     let disk_cache = table.as_ref().is_some_and(|x| x.disk_cache);
     let index = table.map(|x| serde_json::from_str(&x.index_cols).unwrap_or_default()).unwrap_or_default();
     let only_fn = |o: &&OpSpec| run.slices.iter().any(|s| s.op == o.name && s.rows == SliceRows::Only);
@@ -45,33 +52,91 @@ pub(crate) async fn lease_options(
         }
     }
     let (follow, limit) = (run.follow, run.limit);
-    Ok(LeaseOptions { follow, limit, slice, only, index, refresh, disk_cache, live, ..Default::default() })
+    Ok(LeaseOptions {
+        follow,
+        limit,
+        keep,
+        slice,
+        slice_predicates,
+        only,
+        index,
+        refresh,
+        disk_cache,
+        live,
+        ..Default::default()
+    })
 }
 
 pub(crate) async fn keep(
     store: &Store,
     catalog: &Catalog,
-    graph: &GraphSpec,
+    graph: &mut GraphSpec,
     selection: &fg_logic::ir::Selection,
     opts: &RunOptions,
     outputs: &BTreeMap<Name, Key>,
-) -> Result<()> {
+) -> Result<BTreeMap<Key, Vec<Key>>> {
+    let mut overlays: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
     for name in &selection.run {
-        let Some(op) = op_of(graph, name) else { continue };
+        let Some(op) = op_of(graph, name).cloned() else { continue };
         let old = outputs.get(name).filter(|k| **k != op.op_key && opts.keep.contains(&op.name));
         let (Some(&old), op_key) = (old, op.op_key) else { continue };
-        catalog.record_fn_keep(store, op_key, old).await?;
+        let op_slices: Vec<&str> =
+            opts.slices.iter().filter(|s| s.op == op.name).map(|s| s.sql.as_str()).collect();
+        if op_slices.is_empty() {
+            catalog.record_fn_keep(store, op_key, old).await?;
+        } else {
+            overlays.entry(op_key).or_default().push(old);
+            if let Name::Column { table, column } = name {
+                let key = format!("{table}.{column}");
+                let base = graph.edge_hashes.get(&key).copied().unwrap_or(old);
+                let ov = fg_logic::value_edge::overlay_edge_hash(base, &op_slices.join(" AND "), op_key);
+                graph.edge_hashes.insert(key, ov);
+                if let Some(vt) = graph.ve_tables.get_mut(table) {
+                    vt.derived_edges.insert(column.clone(), ov);
+                }
+                let mut dirty = BTreeSet::from([(table.clone(), column.clone())]);
+                let mut changed = true;
+                while changed {
+                    changed = false;
+                    for (dn, node) in &graph.nodes {
+                        let (Name::Column { table: dt, column: dc }, Node::Column { .. }) = (dn, node) else {
+                            continue;
+                        };
+                        if dirty.contains(&(dt.clone(), dc.clone())) {
+                            continue;
+                        }
+                        let reads_dirty = node.leaves().into_iter().any(|p| match p {
+                            Param::Column { column: pc, .. } => dirty.contains(&(dt.clone(), pc.clone())),
+                            _ => false,
+                        });
+                        if reads_dirty {
+                            let dkey = format!("{dt}.{dc}");
+                            if let Some(&deh) = graph.edge_hashes.get(&dkey) {
+                                let nov = fg_logic::value_edge::overlay_edge_hash(deh, "downstream", ov);
+                                graph.edge_hashes.insert(dkey, nov);
+                                if let Some(vt) = graph.ve_tables.get_mut(dt) {
+                                    vt.derived_edges.insert(dc.clone(), nov);
+                                }
+                            }
+                            dirty.insert((dt.clone(), dc.clone()));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
     }
-    Ok(())
+    Ok(overlays)
 }
 
 async fn slices(
     store: &Store,
     catalog: &Catalog,
+    table: &str,
     slices: &[Slice],
     graph: &GraphSpec,
     names: &[Name],
-) -> Result<Vec<(Key, Vec<String>)>> {
+) -> Result<(Vec<(Key, Vec<String>)>, Vec<(Key, String)>)> {
     let views = graph
         .nodes
         .iter()
@@ -81,10 +146,14 @@ async fn slices(
         })
         .collect();
     let pending = sql::Pending { views, ..Default::default() };
-    let mut out = vec![];
+    let (mut out, mut preds) = (vec![], vec![]);
     for name in names {
         let Some(op) = op_of(graph, name) else { continue };
         for slice in slices.iter().filter(|s| s.op == op.name) {
+            if let Some(pred) = crate::leases::pushdown_where(table, slice) {
+                preds.push((op.op_key, pred));
+                continue;
+            }
             let params = sql::Params::from_json(&slice.params)?;
             let batches = sql::query_with_pending(store, catalog, &pending, &slice.sql, &params).await?;
             let mut values = vec![];
@@ -95,7 +164,7 @@ async fn slices(
             out.push((op.op_key, values));
         }
     }
-    Ok(out)
+    Ok((out, preds))
 }
 
 pub(crate) fn read_at(plan: &crate::facts::Plan, names: &[Name]) -> Option<Vec<(String, Key)>> {
@@ -225,76 +294,6 @@ pub(crate) fn refreshes(graph: &GraphSpec, names: &[Name], run: &RunOptions) -> 
     let op = |n: &Name| op_of(graph, n).map(|o| o.name.as_str());
     let named = |o: &str| run.refresh.iter().any(|r| r == o) || run.slices.iter().any(|s| s.op == o);
     names.iter().filter_map(op).any(named)
-}
-
-pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result<Option<Submit>> {
-    let mut graph = GraphSpec::decode(&submit.ir)?;
-    let mut missing = vec![];
-    for target in &graph.targets {
-        match target {
-            IrTarget::Column { table, column } => missing.push((table.clone(), column.clone(), true)),
-            IrTarget::Table(table) => {
-                let Some(t) = catalog.table_id(table).await? else { continue };
-                missing.extend(
-                    catalog.recipes(t).await?.into_iter().map(|r| (table.clone(), r.column_name, false)),
-                );
-            }
-            _ => {}
-        }
-    }
-    missing
-        .retain(|(t, c, _)| !graph.nodes.contains_key(&Name::Column { table: t.clone(), column: c.clone() }));
-    let own = graph.nodes.values().any(|n| !matches!(n, Node::Writer { .. } | Node::View { .. }));
-    let mut filled = submit.clone();
-    if !crate::indexes::writers(catalog, &mut graph, &mut filled.meta).await? && missing.is_empty() {
-        return Ok(None);
-    }
-    let mut bundle = own.then(|| submit.meta.bundle.clone());
-    for (table, column, named) in missing {
-        let recipes = match catalog.table_id(&table).await? {
-            Some(t) => catalog.recipes(t).await?,
-            None => vec![],
-        };
-        let job = recipes.into_iter().find(|r| r.column_name == column).and_then(|r| r.job);
-        let job = if let Some(j) = job { catalog.job(j).await? } else { None };
-        let ir = job.as_ref().and_then(|j| j.ir.as_deref()).unwrap_or_default();
-        let mut saved =
-            (!ir.is_empty()).then(|| GraphSpec::decode(ir.as_bytes())).transpose()?.unwrap_or_default();
-        let name = Name::Column { table: table.clone(), column: column.clone() };
-        let (Some(job), Some(node)) = (job, saved.nodes.remove(&name)) else {
-            if named {
-                return Err(Error::Invalid(format!("column {table}.{column} has no recipe to run")));
-            }
-            continue;
-        };
-        if bundle.get_or_insert_with(|| job.bundle.clone()) != &job.bundle {
-            if !named {
-                continue;
-            }
-            return Err(Error::Invalid(format!(
-                "column {table}.{column} runs the code of {}; define its op here to run it with this code",
-                job.id
-            )));
-        }
-        let (mut todo, mut added) = (vec![(node, name)], vec![]);
-        while let Some((node, name)) = todo.pop() {
-            for leaf in node.leaves() {
-                if let Param::Column { column: c, .. } = leaf {
-                    let n = Name::Column { table: table.clone(), column: c.clone() };
-                    todo.extend(c.starts_with('_').then(|| saved.nodes.remove(&n)).flatten().map(|p| (p, n)));
-                }
-            }
-            added.push(name.clone());
-            graph.nodes.entry(name).or_insert(node);
-        }
-        for (g, members) in saved.groups {
-            for n in added.iter().filter(|n| members.contains(n)) {
-                graph.groups.entry(g.clone()).or_default().insert(n.clone());
-            }
-        }
-    }
-    (filled.ir, filled.meta.bundle) = (graph.encode(), bundle.flatten());
-    Ok(Some(filled))
 }
 
 impl crate::Shared {

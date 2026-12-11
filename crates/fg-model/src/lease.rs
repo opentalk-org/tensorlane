@@ -74,6 +74,8 @@ pub struct LeaseOptions {
     pub keep: Vec<(Key, Vec<Key>)>,
     pub refresh: Vec<Key>,
     pub slice: Vec<(Key, Vec<String>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slice_predicates: Vec<(Key, String)>,
     #[serde(default)]
     pub only: Vec<Key>,
     pub sample: Option<String>,

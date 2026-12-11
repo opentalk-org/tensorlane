@@ -315,6 +315,82 @@ pub(crate) async fn stage_run_snapshots(
     Ok(())
 }
 
+pub(crate) async fn stored_recipes(
+    catalog: &crate::catalog::Catalog,
+    submit: &fg_model::rpc::Submit,
+) -> fg_model::Result<Option<fg_model::rpc::Submit>> {
+    use fg_logic::ir::{GraphSpec, Name, Node, Param, Target as IrTarget};
+    let mut graph = GraphSpec::decode(&submit.ir)?;
+    let mut missing = vec![];
+    for target in &graph.targets {
+        match target {
+            IrTarget::Column { table, column } => missing.push((table.clone(), column.clone(), true)),
+            IrTarget::Table(table) => {
+                let Some(t) = catalog.table_id(table).await? else { continue };
+                missing.extend(
+                    catalog.recipes(t).await?.into_iter().map(|r| (table.clone(), r.column_name, false)),
+                );
+            }
+            _ => {}
+        }
+    }
+    missing
+        .retain(|(t, c, _)| !graph.nodes.contains_key(&Name::Column { table: t.clone(), column: c.clone() }));
+    let own = graph.nodes.values().any(|n| !matches!(n, Node::Writer { .. } | Node::View { .. }));
+    let mut filled = submit.clone();
+    if !writers(catalog, &mut graph, &mut filled.meta).await? && missing.is_empty() {
+        return Ok(None);
+    }
+    let mut bundle = own.then(|| submit.meta.bundle.clone());
+    for (table, column, named) in missing {
+        let recipes = match catalog.table_id(&table).await? {
+            Some(t) => catalog.recipes(t).await?,
+            None => vec![],
+        };
+        let job = recipes.into_iter().find(|r| r.column_name == column).and_then(|r| r.job);
+        let job = if let Some(j) = job { catalog.job(j).await? } else { None };
+        let ir = job.as_ref().and_then(|j| j.ir.as_deref()).unwrap_or_default();
+        let mut saved =
+            (!ir.is_empty()).then(|| GraphSpec::decode(ir.as_bytes())).transpose()?.unwrap_or_default();
+        let name = Name::Column { table: table.clone(), column: column.clone() };
+        let (Some(job), Some(node)) = (job, saved.nodes.remove(&name)) else {
+            if named {
+                return Err(fg_model::Error::Invalid(format!(
+                    "column {table}.{column} has no recipe to run"
+                )));
+            }
+            continue;
+        };
+        if bundle.get_or_insert_with(|| job.bundle.clone()) != &job.bundle {
+            if !named {
+                continue;
+            }
+            return Err(fg_model::Error::Invalid(format!(
+                "column {table}.{column} runs the code of {}; define its op here to run it with this code",
+                job.id
+            )));
+        }
+        let (mut todo, mut added) = (vec![(node, name)], vec![]);
+        while let Some((node, name)) = todo.pop() {
+            for leaf in node.leaves() {
+                if let Param::Column { column: c, .. } = leaf {
+                    let n = Name::Column { table: table.clone(), column: c.clone() };
+                    todo.extend(c.starts_with('_').then(|| saved.nodes.remove(&n)).flatten().map(|p| (p, n)));
+                }
+            }
+            added.push(name.clone());
+            graph.nodes.entry(name).or_insert(node);
+        }
+        for (g, members) in saved.groups {
+            for n in added.iter().filter(|n| members.contains(n)) {
+                graph.groups.entry(g.clone()).or_default().insert(n.clone());
+            }
+        }
+    }
+    (filled.ir, filled.meta.bundle) = (graph.encode(), bundle.flatten());
+    Ok(Some(filled))
+}
+
 #[cfg(test)]
 #[path = "tests/indexes.rs"]
 mod tests;

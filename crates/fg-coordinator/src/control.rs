@@ -231,7 +231,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         Rpc::Diagram { ir } => {
             let sub = fg_model::rpc::Submit { ir: ir.clone(), ..Default::default() };
-            let filled = crate::options::stored_recipes(&s.catalog, &sub).await?;
+            let filled = crate::indexes::stored_recipes(&s.catalog, &sub).await?;
             let ir = filled.as_ref().map_or(&ir[..], |f| &f.ir[..]);
             let plan =
                 crate::facts::plan(&s.store, &s.catalog, &s.facts, ir, Some(&Default::default())).await?;
@@ -309,6 +309,76 @@ impl Shared {
             _ => Ok(()),
         }
     }
+}
+
+pub(crate) async fn fill_ve_done_coverage(
+    catalog: &crate::catalog::Catalog,
+    graph: &fg_logic::ir::GraphSpec,
+    t: TableId,
+    names: &[fg_logic::ir::Name],
+    columns: &[(String, fg_model::ids::Key)],
+    state: &mut fg_model::wire::LeaseState,
+) -> Result<()> {
+    use fg_logic::ir::{Name, Node};
+    let done = crate::placement::ve_done_fragments(catalog, graph, t, names, columns).await?;
+    for (col, rec) in columns {
+        let opk = names
+            .iter()
+            .find_map(|n| match (n, graph.nodes.get(n)) {
+                (Name::Column { column, .. }, Some(Node::Column { op, .. })) if column == col => {
+                    Some(op.op_key)
+                }
+                _ => None,
+            })
+            .unwrap_or(*rec);
+        for &fid in done.get(col).into_iter().flatten() {
+            let has_cell_file = state.files.iter().any(|f| {
+                f.table_id == t
+                    && f.fragment == fid
+                    && f.id != f.fragment
+                    && f.retired.is_none()
+                    && f.column_name.as_deref() == Some(col.as_str())
+                    && f.op_key == Some(opk)
+            });
+            if has_cell_file && !state.coverage.iter().any(|c| c.fragment == fid && c.column_name == *col) {
+                let files_read = crate::gc::keep::reads(col, fid, &state.recipes, &state.files);
+                state.coverage.push(fg_model::record::Coverage {
+                    table_id: t,
+                    fragment: fid,
+                    column_name: col.clone(),
+                    op_key: opk,
+                    files_read,
+                    sample: None,
+                    recipe: *rec,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn terminal(state: JobState) -> bool {
+    matches!(state, JobState::Succeeded | JobState::Partial | JobState::Failed | JobState::Cancelled)
+}
+
+pub fn next(state: JobState, event: &crate::jobs::Event) -> JobState {
+    use crate::jobs::Event;
+    use JobState::*;
+    match (state, event) {
+        (s, _) if terminal(s) => s,
+        (Queued, Event::Start) => Running,
+        (Running, Event::End(ops)) if ops.iter().any(|c| c.failed > 0 && c.done | c.cached == 0) => Failed,
+        (Running, Event::End(ops)) if ops.iter().any(|c| c.failed > 0) => Partial,
+        (Running, Event::End(_)) => Succeeded,
+        (_, Event::Fail(..)) => Failed,
+        (_, Event::Cancel) => Cancelled,
+        (s, _) => s,
+    }
+}
+
+pub fn now() -> fg_model::record::Time {
+    let dur = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    fg_model::record::Time(dur.as_micros() as i64)
 }
 
 #[cfg(test)]

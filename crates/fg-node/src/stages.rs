@@ -113,6 +113,8 @@ pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
         st.cache = runs.flat_map(|(k, runs)| runs.iter().map(|r| cache_file(r, *k, column))).collect();
         if lease.options.refresh.contains(&op.op_key) {
             (st.coverage, st.cache) = (vec![], vec![]);
+        } else if lease.options.keep.iter().any(|(k, _)| *k == op.op_key) {
+            st.coverage.clear();
         }
         st.streams = streams(lease, &st.params)?;
         let declared = state

@@ -141,7 +141,7 @@ async fn a_per_row_lease_computes_only_the_fragments_its_columns_lack() {
     let (mut graph, op_key) = (fg_logic::ir::GraphSpec::default(), fg_model::ids::Key([7; 16]));
     graph.column("t", "y", &fg_logic::ir::OpSpec::new("f", op_key, "python", "m:f"), &["x"]);
     let (selection, heads, views) = Default::default();
-    let plan = facts::Plan { graph, selection, heads, views };
+    let plan = facts::Plan { graph, selection, heads, views, overlay_keeps: Default::default() };
     let (names, run) = ([Name::Column { table: "t".into(), column: "y".into() }], RunOptions::default());
     let files = cat.files(t, head).await.unwrap();
     let all: Vec<FileId> = files.iter().map(|f| f.id).collect();

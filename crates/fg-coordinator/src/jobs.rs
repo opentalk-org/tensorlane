@@ -4,13 +4,12 @@ use crate::{Run, Shared, blocks::IdGrant, edges, facts, options, system};
 use fg_logic::ir::{LeaseIr, Name, Node};
 use fg_logic::refuse::PlanError;
 use fg_model::ids::{GenId, JobId, Key, TableId};
-use fg_model::record::{Args, Job, JobState, Time};
+use fg_model::record::{Args, Job, JobState};
 use fg_model::rpc::Submit;
 use fg_model::wire::{Lease, Work};
 use fg_model::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 use tokio::sync::watch;
 
 const KEPT: usize = 1024;
@@ -45,23 +44,7 @@ pub struct Status {
     pub reason: Option<String>,
 }
 
-pub fn terminal(s: JobState) -> bool {
-    !matches!(s, JobState::Queued | JobState::Running)
-}
-
-pub fn next(state: JobState, event: &Event) -> JobState {
-    use JobState::*;
-    match (state, event) {
-        (s, _) if terminal(s) => s,
-        (Queued, Event::Start) => Running,
-        (Running, Event::End(ops)) if ops.iter().any(|c| c.failed > 0 && c.done | c.cached == 0) => Failed,
-        (Running, Event::End(ops)) if ops.iter().any(|c| c.failed > 0) => Partial,
-        (Running, Event::End(_)) => Succeeded,
-        (_, Event::Fail(..)) => Failed,
-        (_, Event::Cancel) => Cancelled,
-        (s, _) => s,
-    }
-}
+pub use crate::control::{next, now, terminal};
 
 /// Running jobs and the latest terminal ones.
 #[derive(Default)]
@@ -119,10 +102,6 @@ impl Jobs {
     }
 }
 
-pub fn now() -> Time {
-    Time(SystemTime::UNIX_EPOCH.elapsed().expect("clock after 1970").as_micros() as i64)
-}
-
 /// An output table of a job: the nodes writing it and the recipes they define.
 pub(crate) struct Target {
     pub(crate) table: String,
@@ -155,7 +134,7 @@ impl Shared {
         job: Option<JobId>,
         submit: &Submit,
     ) -> Result<JobId, ControlError> {
-        let filled = crate::options::stored_recipes(&self.catalog, submit).await?;
+        let filled = crate::indexes::stored_recipes(&self.catalog, submit).await?;
         let submit = filled.as_ref().unwrap_or(submit);
         let (plan, targets, ops) = Box::pin(self.targets(submit)).await?;
         let job = if let Some(j) = job { j } else { self.blocks.job().await? };
@@ -350,10 +329,16 @@ impl Shared {
             let (mut env, inputs) =
                 (facts::env(&plan.graph, &names, submit), facts::live_inputs(plan, &names, &outputs, t));
             let n = crate::groups::size(&plan.graph, &names, &env.workers);
-            let (op_keys, ticket) = (facts::op_keys(&plan.graph, &names), crate::chains::ticket(&names));
+            let (mut op_keys, ticket) = (facts::op_keys(&plan.graph, &names), crate::chains::ticket(&names));
+            op_keys.extend(plan.overlay_keeps.values().flatten().copied());
             let (bundle_at, options, mut state) = futures::try_join!(
                 async { if let Some(h) = &env.bundle { self.blob_at(h).await } else { Ok(None) } },
-                options::lease_options((&self.store, &self.catalog, t, &submit.options), &plan.graph, &names),
+                options::lease_options(
+                    (&self.store, &self.catalog, t, &submit.options),
+                    &plan.graph,
+                    &names,
+                    &plan.overlay_keeps,
+                ),
                 facts::lease_state(&self.catalog, t, &heads, &columns, &op_keys),
             )?;
             if !plan.graph.edge_hashes.is_empty()
@@ -363,44 +348,15 @@ impl Shared {
                 && !columns.is_empty()
                 && names.iter().all(|n| plan.graph.deps(n).is_empty())
             {
-                let done =
-                    crate::placement::ve_done_fragments(&self.catalog, &plan.graph, t, &names, &columns)
-                        .await?;
-                for (col, rec) in &columns {
-                    let opk = names
-                        .iter()
-                        .find_map(|n| match (n, plan.graph.nodes.get(n)) {
-                            (Name::Column { column, .. }, Some(Node::Column { op, .. })) if column == col => {
-                                Some(op.op_key)
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or(*rec);
-                    for &fid in done.get(col).into_iter().flatten() {
-                        let has_cell_file = state.files.iter().any(|f| {
-                            f.table_id == t
-                                && f.fragment == fid
-                                && f.id != f.fragment
-                                && f.retired.is_none()
-                                && f.column_name.as_deref() == Some(col.as_str())
-                                && f.op_key == Some(opk)
-                        });
-                        if has_cell_file
-                            && !state.coverage.iter().any(|c| c.fragment == fid && c.column_name == *col)
-                        {
-                            let files_read = crate::gc::keep::reads(col, fid, &state.recipes, &state.files);
-                            state.coverage.push(fg_model::record::Coverage {
-                                table_id: t,
-                                fragment: fid,
-                                column_name: col.clone(),
-                                op_key: opk,
-                                files_read,
-                                sample: None,
-                                recipe: *rec,
-                            });
-                        }
-                    }
-                }
+                crate::control::fill_ve_done_coverage(
+                    &self.catalog,
+                    &plan.graph,
+                    t,
+                    &names,
+                    &columns,
+                    &mut state,
+                )
+                .await?;
             }
             let per_row = n == 1
                 && !submit.options.follow

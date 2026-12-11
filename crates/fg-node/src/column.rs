@@ -42,6 +42,7 @@ pub(crate) struct Column<'a> {
     policy: Policy,
     pub(crate) limit: Limit,
     pub(crate) sliced: BTreeSet<String>,
+    pub(crate) slice_pred: Option<String>,
     pub(crate) only: bool,
     pub(crate) read_hits: std::sync::atomic::AtomicBool,
     args: crate::records::CallArgs,
@@ -64,8 +65,21 @@ impl<'a> Column<'a> {
         let queued = if per_row_timeout { 1 } else { batcher::QUEUED };
         let limit = Limit::with_rows(stage.slots * stage.op.exec.concurrency.max(1) as usize * queued, 1);
         let (policy, args) = (stage.policy(), crate::records::CallArgs::of(&stage.params));
-        let (sliced, only, read_hits) = (BTreeSet::new(), false, true.into());
-        Column { stage, store, slots, covered, hits, policy, limit, sliced, only, read_hits, args }
+        let (sliced, slice_pred, only, read_hits) = (BTreeSet::new(), None, false, true.into());
+        Column {
+            stage,
+            store,
+            slots,
+            covered,
+            hits,
+            policy,
+            limit,
+            sliced,
+            slice_pred,
+            only,
+            read_hits,
+            args,
+        }
     }
 
     pub(crate) async fn computed(
@@ -263,7 +277,14 @@ impl<'a> Column<'a> {
             .ok_or_else(|| Error::Invalid("rows without _rowaddr".into()))?
             .as_primitive::<UInt64Type>();
         let (n, ids) = (batch.num_rows(), batch.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()));
-        let sliced = |r: usize| ids.is_some_and(|ids| self.sliced.contains(ids.value(r)));
+        let pred_addrs = if let Some(pred) = &self.slice_pred {
+            eval_pred_addrs(batch, pred).await?
+        } else {
+            BTreeSet::new()
+        };
+        let sliced = |r: usize| {
+            pred_addrs.contains(&addrs.value(r)) || ids.is_some_and(|i| self.sliced.contains(i.value(r)))
+        };
         let open = |r: usize| sliced(r) || fresh.contains(&r);
         let stored = |r: usize| self.covered.contains(&FileId(addrs.value(r) >> 32));
         let covered = |r: usize| {
@@ -360,6 +381,16 @@ impl<'a> Column<'a> {
             .collect();
         Ok(Computed { batch, errors, calls: None, computed, cells, column })
     }
+}
+
+async fn eval_pred_addrs(batch: &RecordBatch, pred: &str) -> Result<BTreeSet<u64>> {
+    let ctx = fg_store::functions::new_ctx();
+    let bad =
+        |e: lance::deps::datafusion::error::DataFusionError| Error::Invalid(format!("slice `{pred}`: {e}"));
+    ctx.register_batch("__fg_frag", batch.clone()).map_err(bad)?;
+    let df = ctx.sql(&format!("SELECT {ADDR} FROM __fg_frag WHERE {pred}")).await.map_err(bad)?;
+    let out = df.collect().await.map_err(bad)?;
+    Ok(out.iter().flat_map(|b| b.column(0).as_primitive::<UInt64Type>().values().iter().copied()).collect())
 }
 
 pub(crate) fn rows(rows: &[usize]) -> UInt32Array {

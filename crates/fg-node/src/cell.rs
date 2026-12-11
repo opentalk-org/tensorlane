@@ -3,13 +3,10 @@
 use crate::engine::{Driver, Event, InputSpec, Sink};
 use crate::flight::{Ordered, Permit};
 use crate::publish::{Flushed, Writer};
-use crate::slots::Turn;
-use crate::stamp;
+use crate::{slots::Turn, stamp};
 use arrow_array::{RecordBatch, UInt32Array};
 use fg_logic::ir;
-use fg_model::ids::{FileId, Key, Pos, TableId};
-use fg_model::wire::{Hits, Mark, Msg, Round};
-use fg_model::{Error, Result};
+use fg_model::{Error, Result, ids::*, wire::*};
 use futures::future::BoxFuture;
 use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,9 +35,7 @@ impl Shared {
     fn routed(&self, msg: Msg) {
         let mut out = self.out.lock().unwrap();
         out.routed.push(msg);
-        if let Some(w) = &out.wake {
-            w.notify_one();
-        }
+        out.wake.iter().for_each(|w| w.notify_one());
     }
 
     async fn compute(
@@ -53,8 +48,8 @@ impl Shared {
         for (i, c) in self.columns.iter().enumerate() {
             let mut reads = vec![];
             stamp::leaves(&c.stage.params, &mut reads);
-            let of = |m: &BTreeMap<&str, BTreeSet<usize>>| -> BTreeSet<usize> {
-                reads.iter().flat_map(|r| m.get(r.0)).flatten().copied().collect()
+            let of = |m: &BTreeMap<&str, BTreeSet<usize>>| {
+                reads.iter().flat_map(|r| m.get(r.0)).flatten().copied().collect::<BTreeSet<usize>>()
             };
             let (skip, new) = (of(&failed), of(&fresh));
             let (p, turn) = match first.take() {
@@ -67,10 +62,9 @@ impl Shared {
             let early: Option<&crate::column::Early<'_>> =
                 (turn.is_some() && self.columns.len() == 1).then_some(&early);
             let done = c.computed(batch, &skip, p, (turn, early)).await?;
-            let gpu_profile = c.stage.op.exec.profile.as_deref().is_some_and(|p| {
-                p.parse::<crate::budget::Profile>().ok() == Some(crate::budget::Profile::Gpu)
-            });
-            if self.columns.len() > 16 || (self.columns.len() > 1 && gpu_profile) {
+            let gpu =
+                c.stage.op.exec.profile.as_deref().is_some_and(|p| p.trim_start_matches("auto-") == "gpu");
+            if self.columns.len() > 16 || (self.columns.len() > 1 && gpu) {
                 c.slots.park().await;
             } else if self.columns.len() > 1 {
                 c.slots.park_gpu().await;
@@ -249,13 +243,14 @@ impl Driver for Cell {
         let shared = self.shared();
         let mut columns = vec![ADDR.to_owned(), "_id".to_owned(), "_pos".to_owned()];
         for c in &shared.columns {
+            if c.slice_pred.is_some() {
+                return vec![InputSpec { table: self.table, ordered: true, columns: vec![] }];
+            }
             columns.push(c.stage.column.clone());
             let mut leaves = vec![];
             stamp::leaves(&c.stage.params, &mut leaves);
             columns.extend(leaves.into_iter().map(|l| l.0.to_owned()));
-            if let Some(cost) = c.stage.op.exec.batch.as_ref().and_then(|b| b.cost.as_ref()) {
-                columns.push(cost.clone());
-            }
+            columns.extend(c.stage.op.exec.batch.as_ref().and_then(|b| b.cost.clone()));
         }
         columns.dedup();
         vec![InputSpec { table: self.table, ordered: true, columns }]
@@ -265,7 +260,11 @@ impl Driver for Cell {
         let (shared, mut all) = (self.shared(), None::<BTreeSet<FileId>>);
         let stored = |c: &&Column| table == self.table && matches!(c.stage.store, ir::Store::Stored);
         for c in shared.columns.iter().filter(stored) {
-            let covered = if c.sliced.is_empty() { c.covered.clone() } else { BTreeSet::new() };
+            let covered = if c.sliced.is_empty() && c.slice_pred.is_none() {
+                c.covered.clone()
+            } else {
+                BTreeSet::new()
+            };
             all = Some(all.map_or(covered.clone(), |a| a.intersection(&covered).copied().collect()));
         }
         all.unwrap_or_default()
@@ -366,26 +365,20 @@ impl Driver for Cell {
     fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(self.drain(sink, true))
     }
-
     fn advances(&self) -> bool {
         true
     }
-
     fn wake_on(&mut self, wake: Arc<tokio::sync::Notify>) -> bool {
         self.order.wake_on(wake.clone());
         self.shared().out.lock().unwrap().wake = Some(wake);
         true
     }
-
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             loop {
                 tokio::select! {
                     () = self.order.idle() => break,
-                    _ = sink.due() => {
-                        self.drain(sink, true).await?;
-                        sink.publish(Round::Interval).await?;
-                    }
+                    _ = sink.due() => { self.drain(sink, true).await?; sink.publish(Round::Interval).await?; }
                 }
             }
             self.order.reap(true).await?;

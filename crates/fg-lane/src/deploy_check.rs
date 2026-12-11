@@ -78,8 +78,29 @@ pub(crate) fn check_refs_and_deploy(report: &CheckReport, items: &[Item], diags:
                 args.iter()
                     .filter(|a| a.name.is_none())
                     .for_each(|a| check_target(report, &a.value, "run", diags));
+                let mut kept = std::collections::BTreeSet::new();
                 if let Some(Expr::List(xs, _)) = find_arg(args, "keep").map(|a| &a.value) {
-                    xs.iter().for_each(|x| check_target(report, x, "run keep", diags));
+                    for x in xs {
+                        check_target(report, x, "run keep", diags);
+                        if let Some(path) = expr_path(x) {
+                            kept.insert(path);
+                        }
+                    }
+                }
+                if let Some(Expr::List(xs, _)) = find_arg(args, "refresh").map(|a| &a.value) {
+                    for x in xs {
+                        if let Some(path) = expr_path(x)
+                            && kept.contains(&path)
+                        {
+                            err(
+                                diags,
+                                x.span(),
+                                format!(
+                                    "op '{path}' cannot be in both keep and unconditional refresh; pass a SQL slice predicate to refresh a subset"
+                                ),
+                            );
+                        }
+                    }
                 }
             }
             _ => {}
