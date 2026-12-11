@@ -213,8 +213,7 @@
       pi.innerHTML = pr ? `<span style="color:var(--ok)">${pr.cached || 0} cached${cRows ? ` (${cRows.toLocaleString()}r)` : ""}</span>${pr.stale ? `<span style="color:var(--warn)">${pr.stale} recompute${rRows ? ` (${rRows.toLocaleString()}r)` : ""}</span>` : ""}${pr.new_nodes ? `<span style="color:var(--accent)">${pr.new_nodes} new</span>` : ""}` : "";
     }
     const draft = getDraft(job);
-    const latestUser = state.jobs.find((j) => !isSysJob(j));
-    const isHistorical = Boolean(latestUser && job.id !== latestUser.id && !isDirty(job));
+    const isHistorical = !isDirty(job);
     window.FG_MONACO.mount($("mainStage"), draft[state.tab] ?? "", {
       jobId: job.id, tabKey: state.tab, lang: "lane", syms: currentSyms(), inlayHints: state.inlayHints,
       flashLine: state.flashLine, cacheSummary: state.cacheSummary, editable: true, savedText: job[state.tab] ?? "",
