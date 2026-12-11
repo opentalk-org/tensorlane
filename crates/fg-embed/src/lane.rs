@@ -135,6 +135,7 @@ pub async fn plan_lowered(
             }
         }
     }
+    crate::lane_status::load_prev_job_recipes(c, low, base, &mut stored_recipes).await;
     if let Some(uri) = low.default_store.as_deref() {
         let res = if !uri.contains("://") && Path::new(uri).is_relative() {
             base.map_or_else(|| uri.to_owned(), |p| p.join(uri).display().to_string())

@@ -322,3 +322,71 @@ pub async fn check_overwrite_guards(
     }
     Ok(existing.into_keys().collect())
 }
+
+pub(crate) async fn load_prev_job_recipes(
+    c: &Client,
+    low: &fg_lane::Lowered,
+    base: Option<&Path>,
+    out: &mut Vec<(String, String, Key)>,
+) {
+    let q = "SELECT tlane FROM fg.jobs WHERE status IN ('succeeded', 'partial') AND tlane IS NOT NULL AND tlane != '' ORDER BY started DESC LIMIT 8";
+    let Ok(jbs) = c.sql(q).await else { return };
+    let mut snaps: Vec<String> = Vec::new();
+    for b in &jbs {
+        let col = b.column(0).as_string::<i32>();
+        for i in 0..b.num_rows() {
+            if !col.is_null(i) && !snaps.iter().any(|p| p == col.value(i)) {
+                snaps.push(col.value(i).to_owned());
+            }
+        }
+    }
+    let proj = low.project.as_deref().or_else(|| {
+        low.table_names.values().find_map(|v| {
+            let mut ps = v.split('.');
+            let (p, _, _) = (ps.next()?, ps.next()?, ps.next()?);
+            Some(p)
+        })
+    });
+    for prev_src in snaps.into_iter().rev() {
+        let Ok(file) = fg_lane::parse(&prev_src) else { continue };
+        let Ok(mut res) = fg_lane::resolve_file(file) else { continue };
+        if let Some(b) = base {
+            res.entry = b.join("<prev>.lane");
+        }
+        let Ok(rep) = fg_lane::check(&res, false) else { continue };
+        let prev = fg_lane::lower_with_project(&res, &rep, &fg_lane::TvarBindings::default(), proj);
+        for (name, node) in &prev.graph.nodes {
+            match (name, node) {
+                (
+                    fg_logic::ir::Name::Column { table, column },
+                    fg_logic::ir::Node::Column { op, params, constants, .. },
+                ) => {
+                    let rk = fg_logic::keys::recipe_key(
+                        &op.op_key,
+                        &constants.0,
+                        &fg_logic::keys::binding(params.values()),
+                    );
+                    out.push((table.clone(), column.clone(), rk));
+                }
+                (
+                    fg_logic::ir::Name::Rows(t) | fg_logic::ir::Name::Actor(t) | fg_logic::ir::Name::Value(t),
+                    fg_logic::ir::Node::Rows { op, params, constants, .. }
+                    | fg_logic::ir::Node::Actor { op, params, constants }
+                    | fg_logic::ir::Node::Value { op, params, constants },
+                ) => {
+                    let rk = fg_logic::keys::recipe_key(
+                        &op.op_key,
+                        &constants.0,
+                        &fg_logic::keys::binding(params.values()),
+                    );
+                    out.push((t.clone(), String::new(), rk));
+                }
+                (fg_logic::ir::Name::View(t), fg_logic::ir::Node::View { sql, params }) => {
+                    let sk = fg_lane::sql_view_key_in_graph(sql, params, &prev.graph, &prev.ve_tables);
+                    out.push((t.clone(), String::new(), sk));
+                }
+                _ => {}
+            }
+        }
+    }
+}
