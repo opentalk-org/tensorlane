@@ -358,7 +358,8 @@ window.FG_MONACO = (() => {
       if (out) {
         const isFail = out.status === "failed", isComp = out.status === "computed";
         const cls = isFail ? "plan-tag plan-failed" : (isComp ? "plan-tag plan-new" : "plan-tag plan-cached");
-        const txt = isFail ? `⊗ failed${out.failed > 1 ? ` (${out.failed})` : ""}` : (isComp ? `✓ computed${out.out ? ` · ${out.out.toLocaleString()} rows` : ""}` : `✓ cached${out.cached ? ` · ${out.cached.toLocaleString()} rows` : ""}`);
+        const rLbl = (n) => `${n.toLocaleString()} ${n === 1 ? "row" : "rows"}`;
+        const txt = isFail ? `⊗ failed${out.failed ? ` · ${rLbl(out.failed)}` : ""}` : (isComp ? `✓ computed${out.out ? ` · ${rLbl(out.out)}` : ""}` : `✓ cached${out.cached ? ` · ${rLbl(out.cached)}` : ""}`);
         decos.push({ range: rng, options: { after: { content: opInfo.version_badge ? txt : `  ${txt}`, inlineClassName: cls, cursorStops: m.editor.InjectedTextCursorStops.None } } });
       }
     }

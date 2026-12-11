@@ -129,11 +129,14 @@ def inspect_job_symbols(project: Any, job: dict[str, Any]) -> dict[str, Any]:
     except Exception:  # noqa: BLE001
         calls_by_op_key = {}
     job_id_cur = str(job.get("id") or "")
+    err_rows_by_op: dict[str, int] = {}
     with contextlib.suppress(Exception):
         for row in project.sql(None, "SELECT job, op FROM fg.errors").to_pylist():
             if str(row.get("job") or "") == job_id_cur:
                 op_n = str(row.get("op") or "")
-                job_op_stats.setdefault((job_id_cur, op_n), {"out": 0, "cached": 0, "failed": 0})["failed"] += 1
+                err_rows_by_op[op_n] = err_rows_by_op.get(op_n, 0) + 1
+    for op_n, cnt in err_rows_by_op.items():
+        job_op_stats.setdefault((job_id_cur, op_n), {"out": 0, "cached": 0, "failed": 0})["failed"] = cnt
     for local, info in (rep.get("ops") or {}).items():
         py_name = str(info.get("py_name") or "")
         raw_vers = op_rows_by_name.get(local) or op_rows_by_name.get(py_name) or []
