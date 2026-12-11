@@ -11,7 +11,7 @@ import fieldgraph as fg
 
 ROOT = Path(__file__).resolve().parent
 OPS_PATH = ROOT / "ops.py"
-STORE = ROOT / "store"
+STORE = os.environ.get("FG_STORE") or str(ROOT / "store")
 PROJECT = "ckpt_evolution"
 
 POS_PHRASES = [

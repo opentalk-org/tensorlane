@@ -381,12 +381,14 @@ async fn locate_blob_meta(store: &Store, hash: &str) -> Result<Option<(Span, Opt
     if let Some(len) = store.head(&sp).await? {
         return Ok(Some((Span { pack: FileId(0), off: 0, len }, None)));
     }
-    let Some(dir) = store.local_packs() else { return Ok(None) };
-    tokio::task::spawn_blocking(move || {
-        fg_store::local::locate_local_pack_blob(&dir, key).map(|(s, pf)| (s, Some(pf)))
-    })
-    .await
-    .map_err(|e| Error::Failed(e.to_string()))
+    match store.local_packs() {
+        Some(dir) => tokio::task::spawn_blocking(move || {
+            fg_store::local::locate_local_pack_blob(&dir, key).map(|(s, pf)| (s, Some(pf)))
+        })
+        .await
+        .map_err(|e| Error::Failed(e.to_string())),
+        None => Ok(fg_store::local::locate_remote_pack_blob(store, key).await?.map(|(s, pf)| (s, Some(pf)))),
+    }
 }
 
 pub(crate) fn prefetch_blobs(store: &Store, batch: &arrow_array::RecordBatch) {

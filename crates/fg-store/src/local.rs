@@ -265,6 +265,68 @@ pub fn locate_local_pack_blob(
     None
 }
 
+/// Searches remote (S3/R2/GCS/Az) `.pack` files with an in-memory tail cache keyed by `(url, path, size)`.
+pub async fn locate_remote_pack_blob(
+    store: &crate::objstore::Store,
+    key: fg_model::ids::Key,
+) -> fg_model::Result<Option<(fg_model::formats::Span, fg_model::wire::PackFile)>> {
+    type RCache = std::sync::Mutex<
+        std::collections::HashMap<(String, String, u64), (std::ops::Range<u64>, LocalPackIndex)>,
+    >;
+    static REMOTE_TAIL_CACHE: std::sync::OnceLock<RCache> = std::sync::OnceLock::new();
+    let cache = REMOTE_TAIL_CACHE.get_or_init(Default::default);
+    let url = store.url().as_str().to_owned();
+    let objs = crate::cache_gc::list_prefix_sized(store, "blobs").await?;
+    for (loc, sz, _) in objs {
+        if !loc.ends_with(".pack") || sz < 8 {
+            continue;
+        }
+        let ck = (url.clone(), loc.clone(), sz);
+        let hit = cache.lock().unwrap().get(&ck).map(|(t, idx)| (t.clone(), idx.get(&key).copied()));
+        let (tail, found) = match hit {
+            Some(h) => h,
+            None => {
+                let obj_p = Path::from(loc.as_str());
+                let win = sz.min(4096);
+                let Ok(buf) = store.get(&obj_p, sz - win..sz).await else { continue };
+                if buf.len() < 4 {
+                    continue;
+                }
+                let flen = u32::from_le_bytes(buf[buf.len() - 4..].try_into().unwrap()) as u64;
+                let Some(start) = sz.checked_sub(4).and_then(|e| e.checked_sub(flen)) else {
+                    continue;
+                };
+                let json_bytes = if start >= sz - win {
+                    let rel = (start - (sz - win)) as usize;
+                    buf.slice(rel..buf.len() - 4)
+                } else {
+                    match store.get(&obj_p, start..sz - 4).await {
+                        Ok(b) => b,
+                        Err(_) => continue,
+                    }
+                };
+                let Ok(idx) = serde_json::from_slice::<LocalPackIndex>(&json_bytes) else { continue };
+                let tail = start..sz;
+                let found = idx.get(&key).copied();
+                let mut g = cache.lock().unwrap();
+                if g.len() > 2048 {
+                    g.clear();
+                }
+                g.insert(ck, (tail.clone(), idx));
+                (tail, found)
+            }
+        };
+        if let Some((pid, off, len)) = found {
+            let id = fg_model::ids::FileId(pid);
+            return Ok(Some((
+                fg_model::formats::Span { pack: id, off, len },
+                fg_model::wire::PackFile { id, size: sz, tail },
+            )));
+        }
+    }
+    Ok(None)
+}
+
 pub async fn build_ve_run_spec(
     store: &crate::objstore::Store,
     cat: &crate::commit::StoreCatalog,

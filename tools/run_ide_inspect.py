@@ -90,14 +90,34 @@ def inspect_job_symbols(project: Any, job: dict[str, Any]) -> dict[str, Any]:
     except Exception:  # noqa: BLE001
         op_rows_by_name = {}
     calls_by_op_key: dict[tuple[str, str], dict[str, Any]] = {}
+    latest_job_for_op: dict[str, str] = {}
+    job_ops_used: dict[tuple[str, str], set[str]] = {}
+    job_has_keep: dict[str, bool] = {}
+    import contextlib
+
+    with contextlib.suppress(Exception):
+        for row in project.sql(None, "SELECT id, options FROM fg.jobs").to_pylist():
+            opts = str(row.get("options") or "")
+            job_has_keep[str(row.get("id") or "")] = '"keep":[' in opts.replace(" ", "") and '"keep":[]' not in opts.replace(" ", "")
     try:
         q = (
-            "SELECT op, op_key, SUM(rows_out) AS rows_out, SUM(rows_cached) AS rows_cached, "
-            "COUNT(DISTINCT job) AS jobs FROM fg.calls WHERE status IN ('succeeded', 'cached') "
-            "GROUP BY op, op_key"
+            "SELECT op, op_key, job, rows_out, rows_cached FROM fg.calls "
+            "WHERE status IN ('succeeded', 'cached')"
         )
         for row in project.sql(None, q).to_pylist():
-            calls_by_op_key[(str(row.get("op") or ""), str(row.get("op_key") or ""))] = row
+            op_n = str(row.get("op") or "")
+            op_k = str(row.get("op_key") or "")
+            jid = str(row.get("job") or "")
+            r_out, r_cac = int(row.get("rows_out") or 0), int(row.get("rows_cached") or 0)
+            agg = calls_by_op_key.setdefault((op_n, op_k), {"rows_out": 0, "rows_cached": 0, "jobs": set()})
+            agg["rows_out"] += r_out
+            agg["rows_cached"] += r_cac
+            if jid:
+                agg["jobs"].add(jid)
+                if _job_num(jid) > _job_num(latest_job_for_op.get(op_n, "")):
+                    latest_job_for_op[op_n] = jid
+                if r_out + r_cac > 0:
+                    job_ops_used.setdefault((jid, op_n), set()).add(op_k)
     except Exception:  # noqa: BLE001
         calls_by_op_key = {}
     for local, info in (rep.get("ops") or {}).items():
@@ -119,6 +139,9 @@ def inspect_job_symbols(project: Any, job: dict[str, Any]) -> dict[str, Any]:
         info["reaches"] = str(cur_row.get("reaches") or "")
         if not info.get("doc"):
             info["doc"] = str(cur_row.get("doc") or "")
+        last_j = latest_job_for_op.get(local) or latest_job_for_op.get(py_name) or ""
+        used_in_last = job_ops_used.get((last_j, local)) or job_ops_used.get((last_j, py_name)) or set()
+        kept_in_last = bool(job_has_keep.get(last_j))
         vers_out: list[dict[str, Any]] = []
         for idx, r in enumerate(ordered_vers, 1):
             op_k = str(r.get("op_key") or "")
@@ -127,7 +150,8 @@ def inspect_job_symbols(project: Any, job: dict[str, Any]) -> dict[str, Any]:
             r_out = int(cs.get("rows_out") or 0)
             r_cac = int(cs.get("rows_cached") or 0)
             is_cur = bool(r.get("current"))
-            if is_cur or (r_out + r_cac) > 0:
+            is_kept_live = (not is_cur) and (r_out + r_cac) > 0 and (kept_in_last or op_k in used_in_last)
+            if is_cur or is_kept_live:
                 vers_out.append(
                     {
                         "ver": idx,
@@ -136,12 +160,12 @@ def inspect_job_symbols(project: Any, job: dict[str, Any]) -> dict[str, Any]:
                         "defined_in_job": str(r.get("defined_in_job") or ""),
                         "rows_out": r_out,
                         "rows_cached": r_cac,
-                        "jobs": int(cs.get("jobs") or 0),
+                        "jobs": len(cs.get("jobs") or ()),
                     }
                 )
         if ordered_vers:
             cur_ver = next((v["ver"] for v in reversed(vers_out) if v["current"]), len(ordered_vers))
-            older_active = sum(1 for v in vers_out if not v["current"] and (v["rows_out"] + v["rows_cached"]) > 0)
+            older_active = sum(1 for v in vers_out if not v["current"])
             info["version"] = cur_ver
             info["older_active"] = older_active
             info["version_badge"] = f"v{cur_ver} (+{older_active})" if older_active > 0 else f"v{cur_ver}"
