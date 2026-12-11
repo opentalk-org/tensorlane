@@ -161,28 +161,41 @@ impl SimpleViewDriver {
             Ok(f) => {
                 let sc = Arc::new(f.schema().as_arrow().clone());
                 let mut rows = f.execute_stream().await.map_err(df_err)?;
-                let mut collected = Vec::new();
-                while let Some(b) = rows.try_next().await.map_err(df_err)? {
-                    if b.num_rows() > 0 {
-                        collected.push(b);
+                const VIEW_CHUNK_ROWS: usize = 131_072;
+                const VIEW_CHUNK_BYTES: usize = 64 << 20;
+                let (mut buf, mut buf_rows, mut buf_bytes, mut done) = (Vec::new(), 0usize, 0usize, false);
+                while !done {
+                    while let Some(b) = rows.try_next().await.map_err(df_err)? {
+                        if b.num_rows() == 0 {
+                            continue;
+                        }
+                        buf_rows += b.num_rows();
+                        buf_bytes += b.get_array_memory_size();
+                        buf.push(b);
+                        if !sort_join && (buf_rows >= VIEW_CHUNK_ROWS || buf_bytes >= VIEW_CHUNK_BYTES) {
+                            break;
+                        }
                     }
-                }
-                if !collected.is_empty() {
-                    let all = if collected.len() == 1 {
-                        collected.pop().unwrap()
+                    if buf.is_empty() {
+                        break;
+                    }
+                    if sort_join || (buf_rows < VIEW_CHUNK_ROWS && buf_bytes < VIEW_CHUNK_BYTES) {
+                        done = true;
+                    }
+                    let mut pending = std::mem::take(&mut buf);
+                    (buf_rows, buf_bytes) = (0, 0);
+                    let all = if pending.len() == 1 {
+                        pending.pop().unwrap()
                     } else {
-                        df::arrow::compute::concat_batches(&collected[0].schema(), &collected)?
+                        df::arrow::compute::concat_batches(&pending[0].schema(), &pending)?
                     };
-                    collected = vec![if sort_join {
-                        crate::lazy_bucket::sort_by_left_pos(all, &left_mem)?
-                    } else {
-                        all
-                    }];
-                }
-                for b in collected {
+                    let b =
+                        if sort_join { crate::lazy_bucket::sort_by_left_pos(all, &left_mem)? } else { all };
                     let b = ensure_sys_cols(&b, self.ids.2, &mut self.ids.4)?;
                     let b = self.stream.as_mut().map_or(Ok(b.clone()), |s| dedup_emitted(&b, s))?;
-                    let true = (b.num_rows() > 0 || is_final) else { continue };
+                    if b.num_rows() == 0 {
+                        continue;
+                    }
                     emitted = true;
                     if self.stream.is_some()
                         && !is_final

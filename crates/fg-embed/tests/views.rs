@@ -434,3 +434,23 @@ async fn writer_removed_source_cleans_up_rows() {
             .await;
     assert_eq!(v_after, v_before, "rerun after removing source must settle");
 }
+
+#[tokio::test]
+async fn simple_view_streams_multi_chunk_union_without_collecting_all() {
+    let (s, p) = open("simple_view_streams_multi_chunk_union_without_collecting_all").await;
+    // 140k rows across 2 tables exceeds VIEW_CHUNK_ROWS (131_072) so SimpleViewDriver must flush >1 chunk.
+    p.define("a", int_rows("a", 0..70_000)).await.unwrap();
+    p.define("b", int_rows("b", 70_000..140_000)).await.unwrap();
+    let mut g = GraphSpec::default();
+    g.view("u", "SELECT _id, x FROM a UNION ALL SELECT _id, x FROM b");
+    let j = p.run(&g).await.unwrap();
+    assert_eq!(p.wait(&j).await.unwrap(), JobState::Succeeded);
+    assert!(
+        active_frags(&s, "u").await.len() > 1,
+        "140k-row streaming view must flush multiple bounded fragments"
+    );
+    let cnt = texts(&p, "SELECT CAST(count(*) AS VARCHAR) FROM u").await;
+    let sum = texts(&p, "SELECT CAST(sum(x) AS VARCHAR) FROM u").await;
+    assert_eq!(cnt, ["140000"]);
+    assert_eq!(sum, [((140_000i64 * 139_999) / 2).to_string()]);
+}
