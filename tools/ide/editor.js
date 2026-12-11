@@ -329,7 +329,12 @@ window.FG_EDITOR = (() => {
       const codeHtml = cachedSample && cachedSample.pySnippet
         ? highlightPySnippet(cachedSample.pySnippet)
         : highlightHoverCode(o.signature);
-      return `<div class="hc-code" id="hcOpCode" style="margin:0 0 8px">${codeHtml}</div><div class="hc-foot"><span class="hc-link" data-goto="py" data-path="${esc(o.source)}" data-line="${o.py_line || 1}">${esc(base)}:${o.py_line || 1}</span><span class="hc-src">⌘/Ctrl+Click</span></div>`;
+      const vers = Array.isArray(o.versions) ? o.versions : [];
+      const verHtml = vers.length ? `<div class="hc-vers"><div class="hc-vers-hdr"><span>Versions</span><span class="hc-ver-badge${o.older_active ? " multi" : ""}">${esc(o.version_badge || `v${vers[0].ver}`)}</span></div>${vers.map((v) => {
+        const rows = Number(v.rows_out || 0) + Number(v.rows_cached || 0);
+        return `<div class="hc-ver-row${v.current ? " is-cur" : ""}"><span><b>v${v.ver}</b> <code>${esc((v.op_key || "").slice(0, 8))}</code>${v.current ? " · current" : " · prior (kept)"}</span><span>${rows.toLocaleString()} rows${v.defined_in_job ? ` · ${esc(v.defined_in_job)}` : ""}</span></div>`;
+      }).join("")}</div>` : "";
+      return `<div class="hc-code" id="hcOpCode" style="margin:0 0 8px">${codeHtml}</div>${verHtml}<div class="hc-foot"><span class="hc-link" data-goto="py" data-path="${esc(o.source)}" data-line="${o.py_line || 1}">${esc(base)}:${o.py_line || 1}</span><span class="hc-src">⌘/Ctrl+Click</span></div>`;
     }
     if (kind === "type" && syms.types[name]) {
       const t = syms.types[name];

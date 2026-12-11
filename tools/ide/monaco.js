@@ -304,21 +304,34 @@ window.FG_MONACO = (() => {
     let curTbl = null, depth = 0;
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i], ln = i + 1;
-      const mTbl = !curTbl && l.match(/^\s*let\s+(\w+)\s*(?:\$~?=|~?=|=)\s*(?:\w+\s+)?(\{|sql)/);
-      const mVal = !curTbl && !mTbl && l.match(/^\s*let\s+(\w+)\s*(?:\$~?=|~?=|=)\s*(\w+)\(/);
-      let entry = null, tbl = null, col = null;
+      const mTbl = !curTbl && l.match(/^\s*let\s+(\w+)(?:\s*:\s*[^=~$\n]+)?\s*(?:\$~?=|~?=|=)\s*(?:\w+\s+)?(\{|sql)/);
+      const mVal = !curTbl && !mTbl && l.match(/^\s*let\s+(\w+)(?:\s*:\s*[^=~$\n]+)?\s*(?:\$~?=|~?=|=)\s*(\w+)\(/);
+      let entry = null, tbl = null, col = null, opCall = null;
       if (mTbl) { tbl = mTbl[1]; entry = findPlanItem(planEntries, tbl, null, null); }
-      else if (mVal) { tbl = mVal[1]; entry = findPlanItem(planEntries, tbl, null, mVal[2]); }
+      else if (mVal) { tbl = mVal[1]; opCall = mVal[2]; entry = findPlanItem(planEntries, tbl, null, mVal[2]); }
       if (mTbl && mTbl[2] === "{") { curTbl = mTbl[1]; depth = 0; }
       if (curTbl && depth === 1) {
-        const mc = l.match(/^\s*(\w+)\s*(?:\$~?=|~?=|=)\s*(\w+)\(/);
-        if (mc) { tbl = curTbl; col = mc[1]; entry = findPlanItem(planEntries, curTbl, mc[1], mc[2]) || entry; }
+        const mc = l.match(/^\s*(\w+)(?:\s*:\s*[^=~$\n]+)?\s*(?:\$~?=|~?=|=)\s*(\w+)\(/);
+        if (mc) { tbl = curTbl; col = mc[1]; opCall = mc[2]; entry = findPlanItem(planEntries, curTbl, mc[1], mc[2]) || entry; }
       }
       if (curTbl) { for (const c of l) { if (c === "{") depth++; else if (c === "}") depth--; } if (depth <= 0) { curTbl = null; depth = 0; } }
       const rawSt = entry ? String(entry.status || "").toLowerCase() : null;
       const st = rawSt && rawSt.startsWith("stale") ? "stale" : rawSt;
       if (st && ["cached", "stale", "new"].includes(st)) {
         const cm = findCacheMatch(cs, entry, tbl, col);
+        const opInfo = (opCall && ctxRef?.syms?.ops?.[opCall]) || (entry?.op_name && ctxRef?.syms?.ops?.[entry.op_name]) || null;
+        if (opInfo?.version_badge) {
+          decos.push({
+            range: new m.Range(ln, l.length + 1, ln, l.length + 1),
+            options: {
+              after: {
+                content: opInfo.version_badge,
+                inlineClassName: opInfo.older_active ? "plan-ver plan-ver-multi" : "plan-ver",
+                cursorStops: m.editor.InjectedTextCursorStops.None,
+              },
+            },
+          });
+        }
         decos.push({
           range: new m.Range(ln, 1, ln, l.length + 1),
           options: {

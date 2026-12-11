@@ -76,18 +76,74 @@ def inspect_job_symbols(project: Any, job: dict[str, Any]) -> dict[str, Any]:
                 ]
                 if srcs:
                     tinfo["sources"] = list(dict.fromkeys(srcs))
-    op_meta: dict[str, dict[str, Any]] = {}
+    def _job_num(jid: Any) -> tuple[int, str]:
+        s = str(jid or "")
+        m = re.search(r"(\d+)$", s)
+        return (int(m.group(1)) if m else 0, s)
+
+    op_rows_by_name: dict[str, list[dict[str, Any]]] = {}
     try:
         for row in project.sql(
-            None, "SELECT name, op_key, reaches, doc FROM fg.ops WHERE current"
+            None, "SELECT name, op_key, current, defined_in_job, reaches, doc FROM fg.ops"
         ).to_pylist():
-            op_meta[row["name"]] = row
+            op_rows_by_name.setdefault(str(row.get("name") or ""), []).append(row)
     except Exception:  # noqa: BLE001
-        op_meta = {}
+        op_rows_by_name = {}
+    calls_by_op_key: dict[tuple[str, str], dict[str, Any]] = {}
+    try:
+        q = (
+            "SELECT op, op_key, SUM(rows_out) AS rows_out, SUM(rows_cached) AS rows_cached, "
+            "COUNT(DISTINCT job) AS jobs FROM fg.calls WHERE status IN ('succeeded', 'cached') "
+            "GROUP BY op, op_key"
+        )
+        for row in project.sql(None, q).to_pylist():
+            calls_by_op_key[(str(row.get("op") or ""), str(row.get("op_key") or ""))] = row
+    except Exception:  # noqa: BLE001
+        calls_by_op_key = {}
     for local, info in (rep.get("ops") or {}).items():
-        db = op_meta.get(local) or op_meta.get(info.get("py_name") or "") or {}
-        info["op_key"] = db.get("op_key") or ""
-        info["reaches"] = db.get("reaches") or ""
+        py_name = str(info.get("py_name") or "")
+        raw_vers = op_rows_by_name.get(local) or op_rows_by_name.get(py_name) or []
+        seen_keys: dict[str, dict[str, Any]] = {}
+        for r in raw_vers:
+            k = str(r.get("op_key") or "")
+            if k not in seen_keys or bool(r.get("current")):
+                seen_keys[k] = r
+        ordered_vers = sorted(
+            seen_keys.values(),
+            key=lambda r: (1 if r.get("current") else 0, _job_num(r.get("defined_in_job"))),
+        )
+        cur_row = next((r for r in reversed(ordered_vers) if r.get("current")), None) or (
+            ordered_vers[-1] if ordered_vers else {}
+        )
+        info["op_key"] = str(cur_row.get("op_key") or "")
+        info["reaches"] = str(cur_row.get("reaches") or "")
         if not info.get("doc"):
-            info["doc"] = db.get("doc") or ""
+            info["doc"] = str(cur_row.get("doc") or "")
+        vers_out: list[dict[str, Any]] = []
+        for idx, r in enumerate(ordered_vers, 1):
+            op_k = str(r.get("op_key") or "")
+            op_n = str(r.get("name") or local)
+            cs = calls_by_op_key.get((op_n, op_k)) or calls_by_op_key.get((local, op_k)) or {}
+            r_out = int(cs.get("rows_out") or 0)
+            r_cac = int(cs.get("rows_cached") or 0)
+            is_cur = bool(r.get("current"))
+            if is_cur or (r_out + r_cac) > 0:
+                vers_out.append(
+                    {
+                        "ver": idx,
+                        "op_key": op_k,
+                        "current": is_cur,
+                        "defined_in_job": str(r.get("defined_in_job") or ""),
+                        "rows_out": r_out,
+                        "rows_cached": r_cac,
+                        "jobs": int(cs.get("jobs") or 0),
+                    }
+                )
+        if ordered_vers:
+            cur_ver = next((v["ver"] for v in reversed(vers_out) if v["current"]), len(ordered_vers))
+            older_active = sum(1 for v in vers_out if not v["current"] and (v["rows_out"] + v["rows_cached"]) > 0)
+            info["version"] = cur_ver
+            info["older_active"] = older_active
+            info["version_badge"] = f"v{cur_ver} (+{older_active})" if older_active > 0 else f"v{cur_ver}"
+            info["versions"] = list(reversed(vers_out))
     return rep
