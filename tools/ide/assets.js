@@ -217,12 +217,15 @@ window.FG_ASSETS = (() => {
       mountCode(body, d, callbacks);
     } else if (st.tab === "lineage") {
       if (d.syms && window.FG_DAG) {
-        window.FG_DAG.render(body, d.syms, d.name, {
+        const keep = new Set(d.recipe_tables && d.recipe_tables.length ? d.recipe_tables : [d.name]);
+        const prunedTables = Object.fromEntries(Object.entries(d.syms.tables || {}).filter(([k]) => keep.has(k)));
+        const prunedSyms = { ...d.syms, tables: prunedTables, values: {} };
+        window.FG_DAG.render(body, prunedSyms, d.name, {
           onGotoLine: () => { st.tab = "code"; st.codeFile = "tlane"; paint(container, callbacks); },
           onOpenPy: () => { st.tab = "code"; paint(container, callbacks); },
           onOpenData: (tbl) => { if (tbl !== d.name) selectAsset(container, tbl, callbacks); else { st.tab = "data"; paint(container, callbacks); } },
           onOpenSql: () => { st.tab = "data"; paint(container, callbacks); },
-        }, null, null, d.latest_job_id);
+        }, null, null, `${d.latest_job_id || "asset"}:${d.name}`);
       } else {
         body.innerHTML = '<div class="empty">No lineage graph available for this asset.</div>';
       }
