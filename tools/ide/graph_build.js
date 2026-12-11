@@ -101,8 +101,46 @@ window.FG_GRAPH_BUILD = (() => {
       tableNodeFor.set(tName, baseId);
     }
 
-    // Pass 2: Op boxes for computed columns
+    // Pass 2: Op boxes for 1->N row-producing ops and computed columns
     for (const [tName, t] of Object.entries(tables)) {
+      const rowOpCol = (t.columns || []).find((c) => c.name === "_id" && isComputedCol(c));
+      if (rowOpCol) {
+        const { fn, args } = parseCallExpr(rowOpCol.op);
+        const opInfo = opsMeta[fn] || null;
+        const opId = `op:${tName}.rows`;
+        const opNode = addNode({
+          id: opId, kind: "op", title: fn || tName, opName: fn, tableName: tName, colName: "rows",
+          line: rowOpCol.line || t.line, pyPath: opInfo?.source || "", pyLine: opInfo?.py_line || 1,
+        });
+        ensurePort(opNode.outPorts, "rows", "rows", "rows");
+        args.forEach((arg) => {
+          extractRefs(arg, knownTables, knownValues, null, null).forEach((r) => {
+            if (r.kind === "col") {
+              const prod = colProducer.get(`${r.table}.${r.col}`);
+              const ty = prod?.type || (tables[r.table]?.columns || []).find((x) => x.name === r.col)?.type || "";
+              const pid = `${r.table}.${r.col}`;
+              ensurePort(opNode.inPorts, pid, r.col, ty);
+              if (prod) addEdge(prod.nodeId, prod.portId, opId, pid, ty, fn, r.isStream);
+              else {
+                const sn = nodes.get(tableNodeFor.get(r.table));
+                if (sn) { ensurePort(sn.outPorts, r.col, r.col, ty); addEdge(sn.id, r.col, opId, pid, ty, fn, r.isStream); }
+              }
+            } else if (r.kind === "table") {
+              const sn = nodes.get(tableNodeFor.get(r.table));
+              ensurePort(opNode.inPorts, r.table, r.table, "rows");
+              if (sn) {
+                const sp = sn.outPorts[0] || ensurePort(sn.outPorts, "rows", "rows", "rows");
+                addEdge(sn.id, sp.id, opId, r.table, "rows", fn);
+              }
+            }
+          });
+        });
+        const baseNode = nodes.get(`tbl:${tName}`);
+        if (baseNode) {
+          ensurePort(baseNode.inPorts, "rows", fn || "rows", "rows");
+          addEdge(opId, "rows", baseNode.id, "rows", "rows", fn);
+        }
+      }
       const cols = (t.columns || []).filter((c) => c.name !== "_id");
       const siblingCols = new Set(cols.map((c) => c.name));
       const compCols = cols.filter(isComputedCol);

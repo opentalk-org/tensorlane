@@ -57,6 +57,25 @@ def inspect_job_symbols(project: Any, job: dict[str, Any]) -> dict[str, Any]:
             "dag": {"edges": []},
         }
     rep = fg.inspect_lane(tlane, job.get("tvar"))
+    # Backfill `sources` for `from sql\`... ${tbl} ...\`` inside table blocks if AST inspect omitted them.
+    tbls = rep.get("tables") or {}
+    if tbls:
+        lines = tlane.splitlines()
+        ordered = sorted(tbls.items(), key=lambda kv: kv[1].get("line") or 0)
+        for idx, (tname, tinfo) in enumerate(ordered):
+            if tinfo.get("sources"):
+                continue
+            start = max(0, int(tinfo.get("line") or 1) - 1)
+            end = int(ordered[idx + 1][1].get("line") or len(lines) + 1) - 1 if idx + 1 < len(ordered) else len(lines)
+            block = "\n".join(lines[start:end])
+            if re.search(r"\bfrom\s+sql`", block):
+                srcs = [
+                    m.group(1)
+                    for m in re.finditer(r"\$\{([A-Za-z_]\w*)\}", block)
+                    if m.group(1) in tbls and m.group(1) != tname
+                ]
+                if srcs:
+                    tinfo["sources"] = list(dict.fromkeys(srcs))
     op_meta: dict[str, dict[str, Any]] = {}
     try:
         for row in project.sql(
