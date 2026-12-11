@@ -167,6 +167,7 @@
       return window.FG_CACHE.renderCacheView($("mainStage"), state.cacheSummary, (p) => loadCacheSummary(p));
     }
     const isAssets = state.view === "assets";
+    if (!isAssets) window.FG_ASSETS?.deactivate?.();
     $("sideAssets").style.display = isAssets ? "flex" : "none";
     [".runs-pane", "#resRuns", ".outline-pane"].forEach((s) => { document.querySelector(s).style.display = isAssets ? "none" : ""; });
     if (isAssets) {

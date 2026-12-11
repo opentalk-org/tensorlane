@@ -1,7 +1,7 @@
 /* Monaco Editor (VS Code engine) + fg-lane LSP bridge + metrics-viewer theme */
 window.FG_MONACO = (() => {
   const CDN = "https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs";
-  let loadPromise = null, registered = false, ed = null, ctxRef = null, lensEmitter = null;
+  let loadPromise = null, registered = false, ed = null, mountedContainer = null, ctxRef = null, lensEmitter = null;
   let diagTimer = null, planDecos = [], suppressChange = false, lastModelKey = null;
 
   async function lsp(method, text, uri, line = 0, col = 0) {
@@ -357,8 +357,9 @@ window.FG_MONACO = (() => {
     const uri = `file:///pipeline.${opts.tabKey || "tlane"}`;
     const modelKey = `${opts.jobId}:${opts.tabKey}:${opts.lang}`;
     ctxRef = { jobId: opts.jobId, syms: opts.syms, uri, inlayHints: opts.inlayHints, cacheSummary: opts.cacheSummary, onOpenPy: opts.onOpenPy, onLens: opts.onLens, onHoverToken: opts.onHoverToken, onHoverLeave: opts.onHoverLeave };
-    if (!container.querySelector("#monacoHost") || !ed) {
+    if (mountedContainer !== container || !container.querySelector("#monacoHost") || !ed) {
       if (ed) { ed.dispose(); ed = null; }
+      mountedContainer = container;
       container.innerHTML = `<div class="monaco-wrap"><div id="monacoHost" class="monaco-host"></div></div>`;
       ed = m.editor.create(container.querySelector("#monacoHost"), {
         value: text || "", language: opts.lang === "python" ? "python" : "tlane",
@@ -415,6 +416,6 @@ window.FG_MONACO = (() => {
     requestAnimationFrame(() => { if (ed) ed.layout(); });
   }
 
-  function dispose() { if (ed) { ed.dispose(); ed = null; lastModelKey = null; } }
+  function dispose() { if (ed) { ed.dispose(); ed = null; lastModelKey = null; mountedContainer = null; } }
   return { mount, dispose };
 })();

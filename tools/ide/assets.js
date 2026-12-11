@@ -3,7 +3,7 @@ window.FG_ASSETS = (() => {
   const { esc } = window.FG_EDITOR;
   const st = {
     list: null, selected: null, detail: null, tab: "overview", codeFile: "tlane",
-    filter: "", expandedCol: null, loading: false, reqId: 0,
+    filter: "", expandedCol: null, loading: false, reqId: 0, active: false,
   };
 
   const fmtB = (n) => (!n ? "—" : n >= 1073741824 ? `${(n / 1073741824).toFixed(2)} GB` : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`);
@@ -244,22 +244,25 @@ window.FG_ASSETS = (() => {
     paint(container, callbacks);
     try {
       const r = await fetch(`/api/assets/${encodeURIComponent(name)}`);
-      if (req !== st.reqId || !container.isConnected) return;
+      if (req !== st.reqId || !st.active || !container.isConnected) return;
       st.detail = r.ok ? await r.json() : null;
     } catch { st.detail = null; }
     st.loading = false;
-    if (container.isConnected) paint(container, callbacks);
+    if (st.active && container.isConnected) paint(container, callbacks);
   }
 
   async function render(container, focusAsset, callbacks) {
+    st.active = true;
+    const req = ++st.reqId;
     if (!st.list) {
       container.innerHTML = '<div class="empty">Loading live assets…</div>';
-      try { const r = await fetch("/api/assets"); st.list = r.ok ? ((await r.json()).assets || []) : []; } catch { st.list = []; }
+      try { const r = await fetch("/api/assets"); if (!st.active || req !== st.reqId) return; st.list = r.ok ? ((await r.json()).assets || []) : []; } catch { st.list = []; }
     }
+    if (!st.active || req !== st.reqId) return;
     const target = focusAsset || st.selected || st.list[0]?.name;
     if (target && (!st.detail || st.detail.name !== target)) await selectAsset(container, target, callbacks);
     else paint(container, callbacks);
   }
 
-  return { render, invalidate: () => { st.list = null; st.detail = null; } };
+  return { render, deactivate: () => { st.active = false; st.reqId++; }, invalidate: () => { st.list = null; st.detail = null; } };
 })();
