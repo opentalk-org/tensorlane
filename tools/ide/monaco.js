@@ -338,7 +338,7 @@ window.FG_MONACO = (() => {
             isWholeLine: true,
             className: `monaco-plan-${st}`,
             linesDecorationsClassName: `monaco-gutter-${st}`,
-            after: { content: formatPlanLabel(rawSt, cm), inlineClassName: `plan-tag plan-${st}`, cursorStops: m.editor.InjectedTextCursorStops.None },
+            after: { content: opInfo?.version_badge ? formatPlanLabel(rawSt, cm).trimStart() : formatPlanLabel(rawSt, cm), inlineClassName: `plan-tag plan-${st}`, cursorStops: m.editor.InjectedTextCursorStops.None },
           },
         });
       }
