@@ -1,19 +1,13 @@
 //! Persisted monotonic counters (jobs, gens, position blocks, rounds, file/table ids) and deferred catalog edits.
 
 use crate::{
-    catalog::{Catalog, RoundRecord as Record},
-    catalog_put::{CatalogEdit, PROJECT},
-    tables::{CALLS, ERRORS, LOGS},
+    catalog::Catalog, catalog::RoundRecord as Record, catalog_put::CatalogEdit, catalog_put::PROJECT,
+    tables::CALLS, tables::ERRORS, tables::LOGS,
 };
-use fg_model::{
-    Result,
-    ids::{FileId, GenId, JobId, TableId},
-    record::{Table, TableKind},
-};
+use fg_model::{Result, ids::FileId, ids::GenId, ids::JobId, ids::TableId, record::Table, record::TableKind};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    ops::Range,
-    time::{Duration, Instant},
+    collections::BTreeMap, collections::BTreeSet, collections::HashMap, ops::Range, time::Duration,
+    time::Instant,
 };
 use tokio::sync::{Mutex, OnceCell};
 
@@ -378,27 +372,23 @@ pub(crate) async fn register_ref_schemas(
             .strip_prefix("refs/heads/")
             .or_else(|| r.name.strip_prefix("refs/tags/"))
             .unwrap_or(&r.name);
-        let (pfx, low) = (format!("{short}."), format!("{}.", short.to_ascii_lowercase()));
-        if want.is_some_and(|w| {
-            !w.iter().any(|n| n.starts_with(&pfx) || n.to_ascii_lowercase().starts_with(&low))
-        }) {
+        let low = format!("{}.", short.to_ascii_lowercase());
+        if want.is_some_and(|w| !w.iter().any(|n| n.to_ascii_lowercase().starts_with(&low))) {
             continue;
         }
         if cat_p.schema(short).is_none() {
             let _ =
                 cat_p.register_schema(short, std::sync::Arc::new(df::catalog::MemorySchemaProvider::new()));
         }
-        let job_id = r.run_id.parse::<fg_model::ids::JobId>().ok();
+        let job_id = r.run_id.parse::<JobId>().ok();
         for t in tables.iter().filter(|t| t.kind != TableKind::System) {
             if let Some((v, pin)) = crate::sys_tbl::ref_table_pins(catalog, t.id, job_id).await?
                 && let Ok(p) = crate::sql_tbl::table_provider(store, catalog, t.id, v, &pin).await
             {
-                let reg = |n: &str, prov| {
-                    let _ = ctx.register_table(df::common::TableReference::partial(short, n), prov);
-                };
-                reg(t.name.as_str(), p.clone());
+                let _ = ctx
+                    .register_table(df::common::TableReference::partial(short, t.name.as_str()), p.clone());
                 if let Some((_, leaf)) = t.name.rsplit_once('.') {
-                    reg(leaf, p);
+                    let _ = ctx.register_table(df::common::TableReference::partial(short, leaf), p);
                 }
             }
         }

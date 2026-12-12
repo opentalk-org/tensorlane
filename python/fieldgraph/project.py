@@ -19,6 +19,7 @@ from fieldgraph.codec_decode import sql_params as _sql_params
 
 _IDLE = re.compile(r"(\d+)([smh])")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_REF_SQL = re.compile(r'\b(?:from|join)\s+"[^"]+"\.', re.IGNORECASE)
 
 
 class VersionGone(Exception):
@@ -231,7 +232,7 @@ class Project:
         var_file: str | None = None,
     ) -> Result:
         _typed(lane=(lane, str | None), query=(query, str))
-        if lane is None and "fg." not in query.lower():
+        if lane is None and "fg." not in query.lower() and not _REF_SQL.search(query):
             raise ValueError("p.sql requires a .tlane/.trun path for non-system tables")
         ir = None if lane is None else self._resolve_lane(lane, var_file)[0]
         return Result(lambda: self._conn._rt.sql(query, _sql_params(params), ir), query, self._conn)
