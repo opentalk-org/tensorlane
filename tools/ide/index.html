@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Fieldgraph Run IDE</title>
-<link rel="stylesheet" href="/assets/style.css?v=50" />
+<link rel="stylesheet" href="/assets/style.css?v=51" />
 <link rel="stylesheet" href="/assets/graph_fleet.css?v=63" />
 </head>
 <body>
@@ -45,7 +45,7 @@
       <div id="assetList" class="run-list"></div>
     </div>
     <div class="side-section runs-pane">
-      <div class="side-hdr"><span>Runs</span><span style="display:inline-flex;align-items:center;gap:6px"><button id="btnLiveTblRuns" class="ghost" style="height:20px;padding:0 6px;font-size:10.5px" title="Only runs with live non-GC'd data matching current code">Live</button><button id="btnSysJobs" class="ghost" style="height:20px;padding:0 6px;font-size:10.5px" title="Show internal compaction/system jobs">Sys</button><span id="runCount" class="side-cnt">0</span></span></div>
+      <div class="side-hdr"><span id="runsHdr">Runs</span><span style="display:inline-flex;align-items:center;gap:6px"><button id="btnLiveTblRuns" class="ghost" style="height:20px;padding:0 6px;font-size:10.5px" title="Only runs with live non-GC'd data matching current code">Live</button><button id="btnSysJobs" class="ghost" style="height:20px;padding:0 6px;font-size:10.5px" title="Show internal compaction/system jobs">Sys</button><span id="runCount" class="side-cnt">0</span></span></div>
       <div class="side-top">
         <input id="runFilter" class="search" placeholder="Filter runs…" />
         <div id="compareHint" class="compare-hint"></div>
@@ -115,8 +115,8 @@
 <script src="/assets/explorer.js?v=58"></script>
 <script src="/assets/sql.js?v=36"></script>
 <script src="/assets/panel.js?v=42"></script>
-<script src="/assets/sandbox.js?v=32"></script>
+<script src="/assets/sandbox.js?v=33"></script>
 <script src="/assets/monaco.js?v=56"></script>
-<script src="/assets/app.js?v=76"></script>
+<script src="/assets/app.js?v=77"></script>
 </body>
 </html>

@@ -221,9 +221,14 @@ window.FG_SANDBOX = (() => {
     const refs = state.refs || [];
     const byKind = (k) => refs.filter((r) => r.kind === k);
     const grp = (lbl, rs) => rs.length ? `<optgroup label="${lbl}">${rs.map((r) => `<option value="${esc(r.name)}">${esc(r.short)} (${esc(r.run_id || "")})</option>`).join("")}</optgroup>` : "";
-    bs.innerHTML = '<option value="">all refs</option>' + grp("Branches", byKind("branch")) + grp("Tags", byKind("tag")) + grp("Failed", byKind("failed"));
-    if (state.activeRef && refs.some((r) => r.name === state.activeRef)) bs.value = state.activeRef;
-    else { state.activeRef = ""; bs.value = ""; }
+    bs.innerHTML = grp("Branches", byKind("branch")) + grp("Tags", byKind("tag")) + grp("Failed", byKind("failed")) + '<option value="">all refs</option>';
+    if (state.activeRef === null || state.activeRef === undefined) {
+      const def = refs.find((r) => r.kind === "branch" && r.short === "main") || byKind("branch")[0];
+      state.activeRef = def ? def.name : "";
+    } else if (state.activeRef && !refs.some((r) => r.name === state.activeRef)) {
+      state.activeRef = "";
+    }
+    bs.value = state.activeRef;
     const syncCmp = () => {
       if (!cmpBtn) return;
       const r = (state.refs || []).find((x) => x.name === state.activeRef);
@@ -236,7 +241,9 @@ window.FG_SANDBOX = (() => {
       bs.onchange = () => {
         state.activeRef = bs.value; syncCmp();
         const r = (state.refs || []).find((x) => x.name === state.activeRef);
-        if (r && r.run_id && state.jobs.some((j) => j.id === r.run_id)) state.selectedId = r.run_id;
+        const vis = filterJobsByRef(state.jobs || [], state.refs, state.activeRef);
+        if (r && r.run_id && (state.jobs || []).some((j) => j.id === r.run_id)) state.selectedId = r.run_id;
+        else if (vis.length) state.selectedId = vis[0].id;
         cbs.onSelect();
       };
     }
@@ -281,5 +288,13 @@ window.FG_SANDBOX = (() => {
     return pills.join("");
   }
 
-  return { mountLiveEditor, runAction, fetchPySnippet, renderAllCode, openPalette, syncRefs, filterJobsByRef, refBadgesHtml };
+  function defaultJobForRef(jobs, refs, activeRef, isSysJob) {
+    const vis = filterJobsByRef(jobs || [], refs, activeRef);
+    const r = (refs || []).find((x) => x.name === activeRef);
+    if (r && r.run_id && vis.some((j) => j.id === r.run_id)) return r.run_id;
+    const hit = vis.find((j) => !isSysJob(j)) || vis[0];
+    return hit ? hit.id : null;
+  }
+
+  return { mountLiveEditor, runAction, fetchPySnippet, renderAllCode, openPalette, syncRefs, filterJobsByRef, refBadgesHtml, defaultJobForRef };
 })();

@@ -7,7 +7,7 @@
   const _initView = (_rawView === "dag" || _rawView === "data") ? "code" : (["assets", "code", "sql", "cache", "fleet"].includes(_rawView) ? _rawView : "code");
   const _initTab = (_rawView === "dag" || _rawView === "data") ? _rawView : _rawTab;
   const state = {
-    jobs: [], selectedId: _sp.get("job") || null, compareId: null, compareMode: false,
+    jobs: [], selectedId: _sp.get("job") || null, compareId: null, compareMode: false, activeRef: _sp.has("ref") ? _sp.get("ref") : null,
     view: _initView, focusAsset: _sp.get("asset") || null,
     tab: _initTab.startsWith("py:") ? "tlane" : _initTab, initPyPath: _initTab.startsWith("py:") ? _initTab.slice(3) : null,
     pyTabs: [], drafts: {}, busyRun: false, planResult: null,
@@ -18,6 +18,7 @@
   function syncUrl() {
     const p = new URLSearchParams();
     if (state.selectedId) p.set("job", state.selectedId);
+    if (state.activeRef !== null) p.set("ref", state.activeRef);
     if (state.view && state.view !== "code") p.set("view", state.view);
     if (state.view === "code" && state.tab && state.tab !== "tlane") p.set("tab", state.tab);
     if (state.view === "assets" && state.focusAsset) p.set("asset", state.focusAsset);
@@ -84,8 +85,8 @@
     const q = state.filter.trim().toLowerCase();
     const visible = window.FG_SANDBOX.filterJobsByRef(state.showSysJobs ? state.jobs : state.jobs.filter((j) => !isSysJob(j)), state.refs, state.activeRef);
     const list = visible.filter((j) => (!state.onlyLiveRuns || state.liveJobs.has(j.id)) && (!q || [j.id, j.name, j.description, j.status, j.targets, definedTables(j).join(" ")].some((v) => String(v || "").toLowerCase().includes(q))));
-    $("runCount").textContent = `${list.length}/${visible.length}`;
-    $("compareHint").textContent = state.compareMode ? "Click a 2nd run to diff" : "";
+    const ar = (state.refs || []).find((x) => x.name === state.activeRef); if ($("runsHdr")) $("runsHdr").textContent = ar ? `Runs · ${ar.short}` : "Runs";
+    $("runCount").textContent = `${list.length}/${visible.length}`; $("compareHint").textContent = state.compareMode ? "Click a 2nd run to diff" : "";
     $("runList").innerHTML = list.length ? list.map((j) => {
       const cls = j.id === state.selectedId ? "selected" : (state.compareMode && j.id === state.compareId ? "compare" : "");
       const tgts = parseTargets(j.targets), title = j.name || j.id, sub = j.description || tgts || (j.name ? j.id : "");
@@ -316,8 +317,9 @@
     const v = { "1": "assets", "2": "code", "3": "sql", "4": "cache", "5": "fleet" }[e.key];
     if (v) { state.view = v; render(); return; }
     if ((e.key === "j" || e.key === "k") && state.jobs.length) {
-      const idx = Math.max(0, state.jobs.findIndex((x) => x.id === state.selectedId));
-      state.selectedId = state.jobs[e.key === "j" ? Math.min(state.jobs.length - 1, idx + 1) : Math.max(0, idx - 1)].id;
+      const vis = window.FG_SANDBOX.filterJobsByRef(state.showSysJobs ? state.jobs : state.jobs.filter((j) => !isSysJob(j)), state.refs, state.activeRef); if (!vis.length) return;
+      const idx = Math.max(0, vis.findIndex((x) => x.id === state.selectedId));
+      state.selectedId = vis[e.key === "j" ? Math.min(vis.length - 1, idx + 1) : Math.max(0, idx - 1)].id;
       state.planResult = null; window.FG_LIVE?.pollNow(); render(); ensureInspect(state.selectedId); scheduleAutoPlan(0);
     }
   });
@@ -334,16 +336,14 @@
         ps.value = active; ps.title = `${meta.project} · ${meta.store}`;
         if (!ps.dataset.bound) { ps.dataset.bound = "1"; ps.onchange = async () => { await fetch("/api/project", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project: ps.value }) }); state.selectedId = null; state.activeRef = null; state.syms = {}; state.samples = {}; state.cacheSummary = null; state.planResult = null; window.FG_ASSETS?.invalidate?.(); loadData(); }; }
       }
-      state.refs = refData.refs || [];
+      state.liveJobs = new Set(meta.live_jobs || []); state.jobs = data.jobs || []; state.refs = refData.refs || [];
       window.FG_SANDBOX.syncRefs($("branchSelect"), $("btnCompareMain"), state, {
         onSelect: () => { state.planResult = null; render(); ensureInspect(state.selectedId); scheduleAutoPlan(0); },
         onCompare: (q) => { window.FG_EXPLORER.setQuery(q, "system"); state.view = "sql"; render(); },
       });
-      state.liveJobs = new Set(meta.live_jobs || []);
-      state.jobs = data.jobs || [];
       if (state.selectedId && !state.jobs.some((j) => j.id === state.selectedId)) state.selectedId = null;
-      const firstUser = state.jobs.find((j) => !isSysJob(j)) || state.jobs[0];
-      if (!state.selectedId && firstUser) state.selectedId = firstUser.id;
+      if (!state.selectedId) state.selectedId = window.FG_SANDBOX.defaultJobForRef(state.jobs, state.refs, state.activeRef, isSysJob);
+      else if (state.activeRef && !window.FG_SANDBOX.filterJobsByRef(state.jobs, state.refs, state.activeRef).some((j) => j.id === state.selectedId)) { state.activeRef = ""; if ($("branchSelect")) $("branchSelect").value = ""; }
       if (state.selectedId && isSysJob(currentJob() || {})) state.showSysJobs = true;
       render(); if (state.selectedId) { ensureInspect(state.selectedId); scheduleAutoPlan(0); } loadCacheSummary();
       if (state.initPyPath && state.selectedId) { const pp = state.initPyPath; state.initPyPath = null; openPySource(pp, state.flashLine || 1); }
