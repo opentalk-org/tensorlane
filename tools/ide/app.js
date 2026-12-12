@@ -82,15 +82,16 @@
   const definedTables = (j) => (j._defTbls ||= Object.keys(j.tlane ? quickExtractSyms(j.tlane).tables || {} : {}));
   function renderRuns() {
     const q = state.filter.trim().toLowerCase();
-    const visible = state.showSysJobs ? state.jobs : state.jobs.filter((j) => !isSysJob(j));
+    const visible = window.FG_SANDBOX.filterJobsByRef(state.showSysJobs ? state.jobs : state.jobs.filter((j) => !isSysJob(j)), state.refs, state.activeRef);
     const list = visible.filter((j) => (!state.onlyLiveRuns || state.liveJobs.has(j.id)) && (!q || [j.id, j.name, j.description, j.status, j.targets, definedTables(j).join(" ")].some((v) => String(v || "").toLowerCase().includes(q))));
     $("runCount").textContent = `${list.length}/${visible.length}`;
     $("compareHint").textContent = state.compareMode ? "Click a 2nd run to diff" : "";
     $("runList").innerHTML = list.length ? list.map((j) => {
       const cls = j.id === state.selectedId ? "selected" : (state.compareMode && j.id === state.compareId ? "compare" : "");
       const tgts = parseTargets(j.targets), title = j.name || j.id, sub = j.description || tgts || (j.name ? j.id : "");
+      const pills = window.FG_SANDBOX.refBadgesHtml(j, state.refs, state.activeRef);
       return `<div class="run-item ${cls}" data-id="${esc(j.id)}" title="${esc(j.id + (j.description ? " — " + j.description : "") + " · " + j.status + " · " + fmtTime(j.submitted))}">
-        <div class="run-row"><span class="run-left"><span class="sdot sdot-${esc(j.status)}"></span><span class="run-id">${esc(title)}</span></span><span class="run-time">${j.pinned ? '<span class="pin-mark">● </span>' : ""}${esc(fmtRel(j.submitted))}</span></div>
+        <div class="run-row"><span class="run-left"><span class="sdot sdot-${esc(j.status)}"></span><span class="run-id">${esc(title)}</span>${pills}</span><span class="run-time">${j.pinned ? '<span class="pin-mark">● </span>' : ""}${esc(fmtRel(j.submitted))}</span></div>
         ${sub ? `<div class="run-sub"><span class="run-targets">${esc(sub)}</span></div>` : ""}</div>`;
     }).join("") : '<div class="empty">No matching runs</div>';
     document.querySelectorAll(".run-item").forEach((el) => {

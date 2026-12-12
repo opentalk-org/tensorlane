@@ -94,6 +94,7 @@ button.ghost.active { background: var(--raised); color: var(--fg); box-shadow: i
 .sdot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
 .sdot-succeeded { background: var(--ok); } .sdot-failed { background: var(--err); } .sdot-running, .sdot-queued { background: var(--run); } .sdot-partial, .sdot-cancelled { background: var(--warn); }
 .run-id { font-family: var(--mono); font-size: 12px; font-weight: 500; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ref-pill { font-family: var(--mono); font-size: 10px; line-height: 15px; padding: 0 5px; border-radius: 3px; border: 1px solid var(--border); color: var(--muted); background: transparent; white-space: nowrap; flex-shrink: 0; }
 .run-time { font-size: 11px; color: var(--fg-muted); white-space: nowrap; flex-shrink: 0; }
 .run-sub { font-size: 11px; color: var(--fg-muted); padding-left: 15px; display: flex; justify-content: space-between; gap: 6px; }
 .run-targets { font-family: var(--mono); font-size: 11px; color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

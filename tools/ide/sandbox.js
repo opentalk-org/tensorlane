@@ -258,5 +258,28 @@ window.FG_SANDBOX = (() => {
     }
   }
 
-  return { mountLiveEditor, runAction, fetchPySnippet, renderAllCode, openPalette, syncRefs };
+  function jobBranch(j) {
+    if (j._branch !== undefined) return j._branch;
+    let b = "main";
+    try { const o = typeof j.options === "string" ? JSON.parse(j.options) : j.options; if (o && o.branch) b = String(o.branch).trim().replace(/^refs\/heads\//, "") || "main"; } catch {}
+    return (j._branch = b);
+  }
+  function filterJobsByRef(jobs, refs, activeRef) {
+    if (!activeRef) return jobs;
+    const r = (refs || []).find((x) => x.name === activeRef);
+    if (!r) return jobs;
+    if (r.kind === "branch") return jobs.filter((j) => jobBranch(j) === r.short || j.id === r.run_id);
+    return jobs.filter((j) => j.id === r.run_id);
+  }
+  function refBadgesHtml(j, refs, activeRef) {
+    const hits = (refs || []).filter((r) => r.run_id === j.id);
+    const pills = hits.map((r) => `<span class="ref-pill" title="${esc(r.name)}">${esc(r.kind === "failed" ? "failed" : r.short)}</span>`);
+    if (!pills.length && !activeRef) {
+      const b = jobBranch(j);
+      if (b && b !== "main") pills.push(`<span class="ref-pill">${esc(b)}</span>`);
+    }
+    return pills.join("");
+  }
+
+  return { mountLiveEditor, runAction, fetchPySnippet, renderAllCode, openPalette, syncRefs, filterJobsByRef, refBadgesHtml };
 })();
