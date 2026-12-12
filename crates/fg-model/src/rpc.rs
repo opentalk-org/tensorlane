@@ -221,6 +221,8 @@ pub struct RunOptions {
     pub tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_job: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -392,9 +394,7 @@ table! {
     "StoreSet" -; "StoreLs" -;
     "StoreUnset" -; "ProjectRm" -;
     "WorkerStop" -; "Upgrade" -;
-    "Gc" "gc"; "Diagram" -;
-    "Progress" "progress"; "Retry" -;
+    "Gc" "gc"; "Diagram" -; "Progress" "progress"; "Retry" -;
     "Doctor" -; "CacheGc" -;
-    "WorkerScale" -; "ClusterRm" -;
-    "ClusterToken" -;
+    "WorkerScale" -; "ClusterRm" -; "ClusterToken" -;
 }

@@ -185,6 +185,28 @@ fn branches_cross_ref_sql_and_zero_recompute_promotion() {
         let main_now = p.sql("SELECT clean FROM \"main\".corpus ORDER BY _id").await.unwrap();
         let first_val = &str_vals(main_now[0].column(0))[0];
         assert_eq!(first_val, "v2:doc0", "promoted main must now serve v2");
+
+        // Verify Git-style parent_job commit chain:
+        // j1 (main) -> None, j2 (exp/v2 branched from main) -> Some(j1), j3 (main) -> Some(j1) (NOT j2!)
+        let jbatches = p.sql("SELECT id, options FROM fg.jobs ORDER BY id").await.unwrap();
+        let mut parents = std::collections::HashMap::new();
+        for b in &jbatches {
+            for (id, opt) in str_vals(b.column(0)).into_iter().zip(str_vals(b.column(1))) {
+                let v: serde_json::Value = serde_json::from_str(&opt).unwrap_or_default();
+                parents.insert(id, v.get("parent_job").and_then(|x| x.as_str()).map(String::from));
+            }
+        }
+        assert_eq!(parents.get(&j1.to_string()).cloned().flatten(), None, "j1 is root commit");
+        assert_eq!(
+            parents.get(&j2.to_string()).cloned().flatten().as_deref(),
+            Some(j1.to_string().as_str()),
+            "exp/v2 first commit must have main's j1 as parent"
+        );
+        assert_eq!(
+            parents.get(&j3.to_string()).cloned().flatten().as_deref(),
+            Some(j1.to_string().as_str()),
+            "main's next commit must have main's j1 as parent, not exp/v2's j2"
+        );
         drop(p);
     });
 }

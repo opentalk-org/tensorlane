@@ -360,3 +360,35 @@ pub(crate) fn empty_provider()
             .map_err(|e| fg_model::Error::Failed(e.to_string()))?,
     ))
 }
+
+pub(crate) async fn describe_job(
+    catalog: &Catalog,
+    id: fg_model::ids::JobId,
+    submit: &fg_model::rpc::Submit,
+    plan: &crate::facts::Plan,
+    names: &[&fg_logic::ir::Name],
+) -> fg_model::record::Job {
+    let mut record = crate::facts::describe(id, submit, plan, names);
+    let mut opts = serde_json::from_str::<fg_model::rpc::RunOptions>(&record.options).unwrap_or_default();
+    if opts.parent_job.is_none() {
+        let b = opts
+            .branch
+            .as_deref()
+            .map(|s| s.trim().trim_start_matches("refs/heads/"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main");
+        let ve = catalog.ve();
+        let parent = match ve.resolve_ref(&format!("refs/heads/{b}")).await.ok().flatten() {
+            Some(run_id) => Some(run_id),
+            None if b != "main" => ve.resolve_ref("refs/heads/main").await.ok().flatten(),
+            None => None,
+        };
+        if let Some(p) = parent.filter(|p| p != &id.to_string()) {
+            opts.parent_job = Some(p);
+            if let Ok(s) = serde_json::to_string(&opts) {
+                record.options = s;
+            }
+        }
+    }
+    record
+}

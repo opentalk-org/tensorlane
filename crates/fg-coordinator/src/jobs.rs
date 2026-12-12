@@ -141,7 +141,7 @@ impl Shared {
         let rerun = !submit.options.refresh.is_empty() || !submit.options.slices.is_empty();
         if let Some(other) = self.claim(job, &targets, !rerun)? {
             let names: Vec<&Name> = targets.iter().flat_map(|t| &t.names).collect();
-            let record = facts::describe(job, submit, &plan, &names);
+            let record = crate::stage::describe_job(&self.catalog, job, submit, &plan, &names).await;
             crate::blocks::defer(self, facts::job_edits(&self.catalog, &record, submit).await?).await?;
             self.jobs.begin(job);
             tokio::spawn(crate::options::after(Arc::downgrade(self), other, job, submit.clone()));
@@ -157,8 +157,8 @@ impl Shared {
         }
         let edited = self.editable(&plan, &targets).await?;
         let names: Vec<&Name> = targets.iter().flat_map(|t| &t.names).collect();
-        let (mut record, edges) =
-            (facts::describe(job, submit, &plan, &names), crate::edges::Edges::of(&plan, &targets));
+        let mut record = crate::stage::describe_job(&self.catalog, job, submit, &plan, &names).await;
+        let edges = crate::edges::Edges::of(&plan, &targets);
         let mut grants = Box::pin(self.start(&mut record, &plan, targets, submit)).await;
         if grants.as_ref().is_ok_and(|g| !g.0.is_empty()) {
             grants = self.preflight(&plan.graph, &submit.workers).await.and(grants);

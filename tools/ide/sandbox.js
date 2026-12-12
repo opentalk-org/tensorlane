@@ -265,18 +265,50 @@ window.FG_SANDBOX = (() => {
     }
   }
 
-  function jobBranch(j) {
-    if (j._branch !== undefined) return j._branch;
-    let b = "main";
-    try { const o = typeof j.options === "string" ? JSON.parse(j.options) : j.options; if (o && o.branch) b = String(o.branch).trim().replace(/^refs\/heads\//, "") || "main"; } catch {}
-    return (j._branch = b);
+  function jobOpts(j) {
+    if (j._opts !== undefined) return j._opts;
+    let o = {};
+    try { o = (typeof j.options === "string" ? JSON.parse(j.options) : j.options) || {}; } catch {}
+    return (j._opts = o);
   }
+  function jobBranch(j) {
+    const o = jobOpts(j);
+    return (o.branch && String(o.branch).trim().replace(/^refs\/heads\//, "")) || "main";
+  }
+  function jobParent(j) {
+    const p = jobOpts(j).parent_job;
+    return p ? String(p) : null;
+  }
+  const jobNum = (id) => { const m = /^job-(\d+)$/.exec(String(id || "")); return m ? Number(m[1]) : Infinity; };
   function filterJobsByRef(jobs, refs, activeRef) {
     if (!activeRef) return jobs;
     const r = (refs || []).find((x) => x.name === activeRef);
     if (!r) return jobs;
-    if (r.kind === "branch") return jobs.filter((j) => jobBranch(j) === r.short || j.id === r.run_id);
-    return jobs.filter((j) => j.id === r.run_id);
+    const byId = new Map((jobs || []).map((j) => [j.id, j]));
+    const chain = new Set();
+    let cur = r.run_id, tail = null;
+    while (cur && !chain.has(cur)) {
+      chain.add(cur);
+      const j = byId.get(cur);
+      tail = cur;
+      cur = j ? jobParent(j) : null;
+    }
+    // Legacy pre-parent_job stores: include main ancestors created before a non-main branch forked.
+    const tailJob = tail && byId.get(tail);
+    if (r.kind === "branch" && r.short !== "main" && tailJob && !jobParent(tailJob)) {
+      const cut = jobNum(tail);
+      const mainRef = (refs || []).find((x) => x.kind === "branch" && x.short === "main");
+      let m = mainRef ? mainRef.run_id : null;
+      while (m && !chain.has(m)) {
+        if (jobNum(m) < cut) chain.add(m);
+        const mj = byId.get(m);
+        m = mj ? jobParent(mj) : null;
+      }
+      if (chain.size === 1) {
+        for (const j of jobs || []) if (jobBranch(j) === "main" && jobNum(j.id) < cut) chain.add(j.id);
+      }
+    }
+    return (jobs || []).filter((j) => chain.has(j.id));
   }
   function refBadgesHtml(j, refs, activeRef) {
     const hits = (refs || []).filter((r) => r.run_id === j.id);

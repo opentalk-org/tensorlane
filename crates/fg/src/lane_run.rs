@@ -355,30 +355,40 @@ pub(crate) async fn cmd_branch(m: &ArgMatches) -> Result<i32> {
 }
 
 pub(crate) async fn cmd_log(m: &ArgMatches) -> Result<i32> {
-    let limit = m.get_one::<u64>("limit").copied().unwrap_or(20);
+    let limit = m.get_one::<u64>("limit").copied().unwrap_or(20) as usize;
     let conn = crate::connect_readonly(m, false).await?;
-    let q = match m.get_one::<String>("branch") {
+    let rows = match m.get_one::<String>("branch") {
         Some(b) => {
             let eb = b.trim().trim_start_matches("refs/heads/").replace('\'', "''");
-            format!(
-                "SELECT j.id, j.status, COALESCE(j.description, '') AS description \
-                 FROM fg.refs r JOIN fg.jobs j ON j.id = r.run_id \
-                 WHERE r.name = 'refs/heads/{eb}' LIMIT {limit}"
-            )
+            let rb = conn.sql(&format!("SELECT run_id FROM fg.refs WHERE name = 'refs/heads/{eb}'")).await?;
+            let head = lane::batches_to_json(&rb)?.first().and_then(|r| r["run_id"].as_str()).map(String::from);
+            let jb = conn.sql("SELECT id, status, COALESCE(description, '') AS description, options FROM fg.jobs").await?;
+            let by_id: std::collections::HashMap<String, serde_json::Value> = lane::batches_to_json(&jb)?
+                .into_iter()
+                .filter_map(|r| Some((r["id"].as_str()?.to_owned(), r)))
+                .collect();
+            let (mut out, mut cur, mut seen) = (Vec::new(), head, std::collections::HashSet::new());
+            while let Some(id) = cur.take() {
+                if out.len() >= limit || !seen.insert(id.clone()) { break; }
+                let Some(row) = by_id.get(&id) else { break; };
+                cur = row["options"].as_str().and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                    .and_then(|v| v["parent_job"].as_str().map(String::from));
+                out.push(json!({"id": row["id"], "status": row["status"], "description": row["description"]}));
+            }
+            out
         }
-        None => format!(
-            "SELECT id, status, COALESCE(description, '') AS description \
-             FROM fg.jobs ORDER BY started DESC LIMIT {limit}"
-        ),
+        None => lane::batches_to_json(&conn.sql(&format!(
+            "SELECT id, status, COALESCE(description, '') AS description FROM fg.jobs ORDER BY started DESC LIMIT {limit}"
+        )).await?)?,
     };
-    let batches = conn.sql(&q).await?;
-    let rows = lane::batches_to_json(&batches)?;
     print_json_or(m, json!(rows), || {
         rows.iter()
             .map(|r| {
-                let id = r["id"].as_str().unwrap_or("-");
-                let st = r["status"].as_str().unwrap_or("-");
-                let msg = r["description"].as_str().unwrap_or("");
+                let (id, st, msg) = (
+                    r["id"].as_str().unwrap_or("-"),
+                    r["status"].as_str().unwrap_or("-"),
+                    r["description"].as_str().unwrap_or(""),
+                );
                 if msg.is_empty() { format!("{id:<12} {st}") } else { format!("{id:<12} {st:<10} {msg}") }
             })
             .collect::<Vec<_>>()
