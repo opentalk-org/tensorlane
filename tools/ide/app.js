@@ -298,46 +298,46 @@
   function openCommandPalette() {
     const s = currentSyms(), items = [
       ...[["Data Assets", "assets", "1"], ["Runs", "code", "2"], ["SQL Console", "sql", "3"], ["Cache", "cache", "4"], ["Fleet & Workers", "fleet", "5"]].map(([l, v, k]) => ({ label: `View: ${l}`, sub: k, run: () => { state.view = v; render(); } })),
-      { label: "Run Tab: Lineage", sub: "dag", run: () => { state.view = "code"; state.tab = "dag"; render(); } },
-      { label: "Run Tab: Data", sub: "data", run: () => { state.view = "code"; state.tab = "data"; render(); } },
+      { label: "Run Tab: Lineage", sub: "dag", run: () => { state.view = "code"; state.tab = "dag"; render(); } }, { label: "Run Tab: Data", sub: "data", run: () => { state.view = "code"; state.tab = "data"; render(); } },
       { label: "Check (--strict)", sub: "check", run: () => runBuf("check") }, { label: "Run Pipeline", sub: "run", run: () => runBuf("run") },
       { label: "Export Bundle (.zip)", sub: "zip", run: () => { const j = currentJob(); if (j) window.location.href = `/api/jobs/${encodeURIComponent(j.id)}/bundle`; } },
-      { label: "Toggle Logs Drawer", sub: "logs", run: () => $("btnLogs").click() }, { label: "Toggle Errors Drawer", sub: "errors", run: () => $("btnErrors").click() },
-      { label: "Toggle Live Polling", sub: "live", run: () => $("btnLive").click() },
+      { label: "Toggle Logs Drawer", sub: "logs", run: () => $("btnLogs").click() }, { label: "Toggle Errors Drawer", sub: "errors", run: () => $("btnErrors").click() }, { label: "Toggle Live Polling", sub: "live", run: () => $("btnLive").click() },
+      ...Object.entries(s.tables || {}).map(([k, v]) => ({ label: `Table: ${k}`, sub: `${v.kind} :${v.line}`, run: () => jumpToLine("tlane", v.line) })),
+      ...Object.entries(s.ops || {}).map(([k, v]) => ({ label: `Op: ${k}`, sub: `${v.py_name}:${v.py_line}`, run: () => openPySource(v.source, v.py_line) })),
+      ...state.jobs.slice(0, 20).map((j) => ({ label: `Run: ${j.name || j.id}`, sub: j.status, run: () => { state.selectedId = j.id; render(); ensureInspect(j.id); } })),
     ];
-    Object.entries(s.tables || {}).forEach(([k, v]) => items.push({ label: `Table: ${k}`, sub: `${v.kind} :${v.line}`, run: () => jumpToLine("tlane", v.line) }));
-    Object.entries(s.ops || {}).forEach(([k, v]) => items.push({ label: `Op: ${k}`, sub: `${v.py_name}:${v.py_line}`, run: () => openPySource(v.source, v.py_line) }));
-    state.jobs.slice(0, 20).forEach((j) => items.push({ label: `Run: ${j.name || j.id}`, sub: j.status, run: () => { state.selectedId = j.id; render(); ensureInspect(j.id); } }));
     window.FG_SANDBOX.openPalette($("cmdModal"), items);
   }
-
   window.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openCommandPalette(); return; }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") { e.preventDefault(); $("btnSideToggle").click(); return; }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "j") { e.preventDefault(); $("btnDrawerToggle").click(); return; }
-    if (e.key === "Escape") { $("hoverCard").style.display = "none"; $("traceModal").style.display = "none"; $("cmdModal").style.display = "none"; return; }
+    if ((e.ctrlKey || e.metaKey) && { k: 1, b: 1, j: 1 }[e.key.toLowerCase()]) { e.preventDefault(); ({ k: openCommandPalette, b: () => $("btnSideToggle").click(), j: () => $("btnDrawerToggle").click() }[e.key.toLowerCase()])(); return; }
+    if (e.key === "Escape") { ["hoverCard", "traceModal", "cmdModal"].forEach((id) => { $(id).style.display = "none"; }); return; }
     if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
-    const map = { "1": "assets", "2": "code", "3": "sql", "4": "cache", "5": "fleet" };
-    if (map[e.key]) { state.view = map[e.key]; render(); return; }
+    const v = { "1": "assets", "2": "code", "3": "sql", "4": "cache", "5": "fleet" }[e.key];
+    if (v) { state.view = v; render(); return; }
     if ((e.key === "j" || e.key === "k") && state.jobs.length) {
       const idx = Math.max(0, state.jobs.findIndex((x) => x.id === state.selectedId));
-      const next = e.key === "j" ? Math.min(state.jobs.length - 1, idx + 1) : Math.max(0, idx - 1);
-      state.selectedId = state.jobs[next].id; state.planResult = null; window.FG_LIVE?.pollNow(); render(); ensureInspect(state.selectedId); scheduleAutoPlan(0);
+      state.selectedId = state.jobs[e.key === "j" ? Math.min(state.jobs.length - 1, idx + 1) : Math.max(0, idx - 1)].id;
+      state.planResult = null; window.FG_LIVE?.pollNow(); render(); ensureInspect(state.selectedId); scheduleAutoPlan(0);
     }
   });
 
   async function loadData() {
     try {
-      const [mRes, jRes] = await Promise.all([fetch("/api/meta"), fetch("/api/jobs")]);
+      const [mRes, jRes, rRes] = await Promise.all([fetch("/api/meta"), fetch("/api/jobs"), fetch("/api/refs")]);
       if (!mRes.ok || !jRes.ok) throw new Error(`HTTP ${mRes.status}/${jRes.status}`);
-      const meta = await mRes.json(), data = await jRes.json();
+      const meta = await mRes.json(), data = await jRes.json(), refData = rRes.ok ? await rRes.json() : { refs: [] };
       const ps = $("projectSelect");
       if (ps) {
         const list = meta.projects || [meta.project], active = meta.project_filter || meta.project;
         ps.innerHTML = list.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("") + '<option value="__all__">All projects</option>';
         ps.value = active; ps.title = `${meta.project} · ${meta.store}`;
-        if (!ps.dataset.bound) { ps.dataset.bound = "1"; ps.onchange = async () => { await fetch("/api/project", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project: ps.value }) }); state.selectedId = null; state.syms = {}; state.samples = {}; state.cacheSummary = null; state.planResult = null; window.FG_ASSETS?.invalidate?.(); loadData(); }; }
+        if (!ps.dataset.bound) { ps.dataset.bound = "1"; ps.onchange = async () => { await fetch("/api/project", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project: ps.value }) }); state.selectedId = null; state.activeRef = null; state.syms = {}; state.samples = {}; state.cacheSummary = null; state.planResult = null; window.FG_ASSETS?.invalidate?.(); loadData(); }; }
       }
+      state.refs = refData.refs || [];
+      window.FG_SANDBOX.syncRefs($("branchSelect"), $("btnCompareMain"), state, {
+        onSelect: () => { state.planResult = null; render(); ensureInspect(state.selectedId); scheduleAutoPlan(0); },
+        onCompare: (q) => { window.FG_EXPLORER.setQuery(q, "system"); state.view = "sql"; render(); },
+      });
       state.liveJobs = new Set(meta.live_jobs || []);
       state.jobs = data.jobs || [];
       if (state.selectedId && !state.jobs.some((j) => j.id === state.selectedId)) state.selectedId = null;
@@ -348,11 +348,12 @@
       if (state.initPyPath && state.selectedId) { const pp = state.initPyPath; state.initPyPath = null; openPySource(pp, state.flashLine || 1); }
     } catch (err) { $("sbRight").textContent = `Load error: ${err}`; }
   }
+  const activeBranch = () => { const r = (state.refs || []).find((x) => x.name === state.activeRef && x.kind === "branch"); return r ? r.short : null; };
   async function runBuf(mode) {
     const job = currentJob(); if (!job || state.busyRun) return;
     state.busyRun = true; renderStage();
     try {
-      const res = await window.FG_SANDBOX.runAction(getDraft(job), mode);
+      const res = await window.FG_SANDBOX.runAction(getDraft(job), mode, activeBranch());
       if (mode === "plan" && res.ok) { state.planResult = res.data; state.view = "code"; state.tab = "tlane"; }
       else if (mode === "run" && res.ok && res.data.job_id) { state.planResult = null; $("sbRight").textContent = `Submitted ${res.data.job_id}`; setTimeout(() => { state.selectedId = res.data.job_id; state.syms = {}; state.samples = {}; loadData(); }, 900); }
       else window.FG_PANEL.showResult($("bottomPanel"), mode === "run" ? "check" : mode, res.data, { onToggle: syncDrawerBtns });
@@ -364,14 +365,12 @@
     autoPlanTimer = setTimeout(async () => {
       const job = currentJob(); if (!job || !job.tlane) { state.planResult = null; return; }
       const reqId = ++planReqId;
-      try { const res = await window.FG_SANDBOX.runAction(getDraft(job), "plan"); if (reqId === planReqId && state.selectedId === job.id && res.ok && res.data && !res.data.error) { state.planResult = res.data; if (state.view === "code") renderStage(); } } catch {}
+      try { const res = await window.FG_SANDBOX.runAction(getDraft(job), "plan", activeBranch()); if (reqId === planReqId && state.selectedId === job.id && res.ok && res.data && !res.data.error) { state.planResult = res.data; if (state.view === "code") renderStage(); } } catch {}
     }, delayMs);
   }
   document.querySelectorAll(".act-btn").forEach((b) => { b.onclick = () => { state.view = b.dataset.view; render(); }; });
-  $("runFilter").oninput = (e) => { state.filter = e.target.value; renderRuns(); };
-  $("btnRunBuf").onclick = () => runBuf("run");
+  $("runFilter").oninput = (e) => { state.filter = e.target.value; renderRuns(); }; $("btnRunBuf").onclick = () => runBuf("run"); $("btnCmd").onclick = () => openCommandPalette();
   $("btnResetBuf").onclick = () => { const j = currentJob(); if (j) { delete state.drafts[j.id]; renderStage(); scheduleAutoPlan(0); } };
-  $("btnCmd").onclick = () => openCommandPalette();
   $("btnRefresh").onclick = () => { state.syms = {}; state.samples = {}; window.FG_ASSETS?.invalidate?.(); loadData(); if (window.FG_PANEL.isOpen() && state.selectedId) window.FG_PANEL.load($("bottomPanel"), state.selectedId); };
   $("btnInlay").onclick = () => { state.inlayHints = !state.inlayHints; $("btnInlay").classList.toggle("active", state.inlayHints); $("moreMenu").style.display = "none"; renderStage(); };
   $("btnMore").onclick = (e) => { e.stopPropagation(); const m = $("moreMenu"); m.style.display = m.style.display === "none" ? "flex" : "none"; };
@@ -384,21 +383,15 @@
   $("btnPin").onclick = async () => { const j = currentJob(); if (!j) return; try { const d = await window.FG_CACHE.postJson(j.pinned ? "/api/cache/unpin" : "/api/cache/pin", { kind: "job", key: j.id }); $("sbRight").textContent = d.pinned ? `Pinned ${j.id}` : `Unpinned ${j.id}`; state.cacheSummary = null; loadData(); } catch (err) { $("sbRight").textContent = `Pin error: ${err}`; } };
   $("btnTag").onclick = async () => { const j = currentJob(); const tag = j && window.prompt(`Tag for ${j.id}:`, "v1"); if (!tag) return; try { const r = await fetch(`/api/jobs/${encodeURIComponent(j.id)}/tag`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tag }) }); const d = await r.json(); $("sbRight").textContent = r.ok ? `Tagged ${j.id} as ${tag}` : `Tag failed: ${d.error}`; } catch (err) { $("sbRight").textContent = `Tag error: ${err}`; } };
   $("btnSysJobs").onclick = () => { state.showSysJobs = !state.showSysJobs; $("btnSysJobs").classList.toggle("active", state.showSysJobs); renderRuns(); syncUrl(); };
-  $("btnLiveTblRuns").classList.toggle("active", state.onlyLiveRuns);
-  $("btnLiveTblRuns").onclick = () => { state.onlyLiveRuns = !state.onlyLiveRuns; $("btnLiveTblRuns").classList.toggle("active", state.onlyLiveRuns); renderRuns(); syncUrl(); };
+  $("btnLiveTblRuns").classList.toggle("active", state.onlyLiveRuns); $("btnLiveTblRuns").onclick = () => { state.onlyLiveRuns = !state.onlyLiveRuns; $("btnLiveTblRuns").classList.toggle("active", state.onlyLiveRuns); renderRuns(); syncUrl(); };
   $("btnLive").onclick = () => window.FG_LIVE.toggle(); $("btnCompare").onclick = () => { state.compareMode = !state.compareMode; if (!state.compareMode) state.compareId = null; $("btnCompare").classList.toggle("active", state.compareMode); render(); };
   function onLiveTick(data, ls) {
     state.liveData = data; state.liveState = ls;
-    const b = $("btnLive");
+    const b = $("btnLive"), eb = $("btnErrors"), ec = Object.values((data?.error_counts && data.error_counts[state.selectedId]) || {}).reduce((s, n) => s + Number(n || 0), 0);
     if (b) { b.textContent = ls.enabled ? (ls.activeCount ? `● Live (${ls.activeCount})` : "● Live") : "○ Paused"; b.classList.toggle("is-active", ls.enabled); }
-    const eb = $("btnErrors"), ec = Object.values((data?.error_counts && data.error_counts[state.selectedId]) || {}).reduce((s, n) => s + Number(n || 0), 0);
     if (eb) { eb.textContent = `⊗ ${ec} ${ec === 1 ? "error" : "errors"}`; eb.classList.toggle("has-err", ec > 0); }
-    if (data && Array.isArray(data.jobs)) {
-      const prevSig = state.jobs.slice(0, 10).map((j) => `${j.id}:${j.status}`).join(","), nextSig = data.jobs.slice(0, 10).map((j) => `${j.id}:${j.status}`).join(",");
-      if (prevSig !== nextSig) loadData();
-    }
-    if (state.view === "fleet") renderStage();
-    else if (state.view === "code" && state.tab === "dag") window.FG_DAG.updateLive(data);
+    if (data && Array.isArray(data.jobs) && state.jobs.slice(0, 10).map((j) => `${j.id}:${j.status}`).join(",") !== data.jobs.slice(0, 10).map((j) => `${j.id}:${j.status}`).join(",")) loadData();
+    if (state.view === "fleet") renderStage(); else if (state.view === "code" && state.tab === "dag") window.FG_DAG.updateLive(data);
     if (ls.activeCount && window.FG_PANEL.isOpen() && state.selectedId) window.FG_PANEL.load($("bottomPanel"), state.selectedId);
   }
   if (window.FG_RESIZE) window.FG_RESIZE.initShell();

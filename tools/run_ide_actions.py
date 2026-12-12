@@ -88,6 +88,52 @@ def tag_job(project: Any, job_id: str, tag: str) -> dict[str, Any]:
         return {"error": str(exc)}
 
 
+JOBS_SQL = """
+SELECT id, name, description, status, submitted, started, finished,
+       targets, inputs, options, git_commit, git_dirty_hash,
+       client_host, error, pinned, tlane, trun, tvar
+FROM fg.jobs
+ORDER BY submitted DESC
+"""
+
+
+def fetch_jobs(project: Any) -> list[dict[str, Any]]:
+    rows = project.sql(None, JOBS_SQL).to_pylist()
+    return [{k: _ser(v) for k, v in row.items()} for row in rows]
+
+
+def make_bundle_zip(job: dict[str, Any]) -> bytes:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for key, name in (("tlane", "pipeline.tlane"), ("trun", "pipeline.trun"), ("tvar", "pipeline.tvar")):
+            if job.get(key):
+                zf.writestr(name, job[key])
+    return buf.getvalue()
+
+
+def fetch_refs(project: Any) -> list[dict[str, Any]]:
+    rows = _safe_sql(
+        project, "SELECT name, run_id, kind, updated_ms FROM fg.refs ORDER BY kind, name", [], 200
+    )
+    out = []
+    for r in rows:
+        name = str(r.get("name") or "")
+        short = name.removeprefix("refs/heads/").removeprefix("refs/tags/").removeprefix("refs/failed/")
+        out.append(
+            {
+                "name": name,
+                "short": short,
+                "run_id": r.get("run_id"),
+                "kind": r.get("kind"),
+                "updated_ms": r.get("updated_ms"),
+            }
+        )
+    return out
+
+
 def sandbox_check_or_run(
     project: Any,
     tlane: str,
@@ -95,10 +141,12 @@ def sandbox_check_or_run(
     tvar: Any,
     mode: str = "check",
     target: Any = None,
+    branch: Any = None,
 ) -> dict[str, Any]:
     """Check, plan, or submit edited `.tlane`/`.trun`/`.tvar` using `materialize_bundle`."""
     tvar_s = tvar if isinstance(tvar, str) else ""
     target_s = target.strip() if isinstance(target, str) and target.strip() else None
+    branch_s = branch.strip() if isinstance(branch, str) and branch.strip() else None
     if not tlane.strip() and not trun.strip():
         return {"error": "tlane or trun source required"}
     entry = materialize_bundle(project, tlane, trun, tvar_s, remap_project=True)
@@ -106,9 +154,9 @@ def sandbox_check_or_run(
         if mode == "check":
             return project.check_lane(entry, strict=True)
         if mode == "plan":
-            return project.plan_lane(entry, target=target_s)
+            return project.plan_lane(entry, target=target_s, branch=branch_s)
         if mode == "run":
-            job = project.run_lane(entry, target=target_s)
+            job = project.run_lane(entry, target=target_s, branch=branch_s)
             return {"ok": True, "job_id": job.id, "status": "submitted"}
         return {"error": f"unknown sandbox mode: {mode}"}
     except Exception as exc:  # noqa: BLE001
@@ -146,7 +194,9 @@ def list_projects(project: Any, current_name: str) -> list[str]:
                 projs.add(parts[0])
     with contextlib.suppress(Exception):
         for row in project.sql(None, "SELECT targets FROM fg.jobs").to_pylist():
-            for m in re.finditer(r'"([A-Za-z_]\w*)\.[A-Za-z_]\w*\.[A-Za-z_]\w*"', str(row.get("targets") or "")):
+            for m in re.finditer(
+                r'"([A-Za-z_]\w*)\.[A-Za-z_]\w*\.[A-Za-z_]\w*"', str(row.get("targets") or "")
+            ):
                 if m.group(1) != "fg":
                     projs.add(m.group(1))
     return sorted(projs)

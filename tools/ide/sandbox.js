@@ -77,11 +77,11 @@ window.FG_SANDBOX = (() => {
     });
   }
 
-  async function runAction(buffers, mode) {
+  async function runAction(buffers, mode, branch) {
     const r = await fetch("/api/sandbox", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tlane: buffers.tlane || "", trun: buffers.trun || "", tvar: buffers.tvar || null, mode }),
+      body: JSON.stringify({ tlane: buffers.tlane || "", trun: buffers.trun || "", tvar: buffers.tvar || null, mode, branch: branch || null }),
     });
     const data = await r.json();
     return { ok: r.ok && !data.error, data };
@@ -216,5 +216,47 @@ window.FG_SANDBOX = (() => {
     });
   }
 
-  return { mountLiveEditor, runAction, fetchPySnippet, renderAllCode, openPalette };
+  function syncRefs(bs, cmpBtn, state, cbs) {
+    if (!bs) return;
+    const refs = state.refs || [];
+    const byKind = (k) => refs.filter((r) => r.kind === k);
+    const grp = (lbl, rs) => rs.length ? `<optgroup label="${lbl}">${rs.map((r) => `<option value="${esc(r.name)}">${esc(r.short)} (${esc(r.run_id || "")})</option>`).join("")}</optgroup>` : "";
+    bs.innerHTML = '<option value="">all refs</option>' + grp("Branches", byKind("branch")) + grp("Tags", byKind("tag")) + grp("Failed", byKind("failed"));
+    if (state.activeRef && refs.some((r) => r.name === state.activeRef)) bs.value = state.activeRef;
+    else { state.activeRef = ""; bs.value = ""; }
+    const syncCmp = () => {
+      if (!cmpBtn) return;
+      const r = (state.refs || []).find((x) => x.name === state.activeRef);
+      const hasMain = (state.refs || []).some((x) => x.kind === "branch" && x.short === "main");
+      cmpBtn.style.display = (r && !(r.kind === "branch" && r.short === "main") && hasMain) ? "" : "none";
+    };
+    syncCmp();
+    if (!bs.dataset.bound) {
+      bs.dataset.bound = "1";
+      bs.onchange = () => {
+        state.activeRef = bs.value; syncCmp();
+        const r = (state.refs || []).find((x) => x.name === state.activeRef);
+        if (r && r.run_id && state.jobs.some((j) => j.id === r.run_id)) state.selectedId = r.run_id;
+        cbs.onSelect();
+      };
+    }
+    if (cmpBtn && !cmpBtn.dataset.bound) {
+      cmpBtn.dataset.bound = "1";
+      cmpBtn.onclick = () => {
+        const r = (state.refs || []).find((x) => x.name === state.activeRef); if (!r) return;
+        const qi = (s) => '"' + String(s).replace(/"/g, '""') + '"';
+        const syms = state.syms[state.selectedId];
+        const tbl = (syms && syms.tables && Object.keys(syms.tables)[0]) || "corpus";
+        const cols = ((syms && syms.tables && syms.tables[tbl] && syms.tables[tbl].columns) || [])
+          .map((c) => c.name).filter((c) => c && c !== "_id").slice(0, 6);
+        const sel = cols.length
+          ? ["m._id", ...cols.flatMap((c) => [`m.${qi(c)} AS ${qi("main_" + c)}`, `e.${qi(c)} AS ${qi("ref_" + c)}`])].join(", ")
+          : "m._id";
+        const q = `SELECT ${sel} FROM "main".${qi(tbl)} m JOIN ${qi(r.short)}.${qi(tbl)} e ON m._id = e._id LIMIT 50`;
+        cbs.onCompare(q);
+      };
+    }
+  }
+
+  return { mountLiveEditor, runAction, fetchPySnippet, renderAllCode, openPalette, syncRefs };
 })();

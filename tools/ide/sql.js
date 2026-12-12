@@ -10,6 +10,7 @@ window.FG_SQL = (() => {
     ["fg.jobs", "SELECT id, name, status, submitted, targets FROM fg.jobs ORDER BY submitted DESC LIMIT 25"],
     ["fg.ops", "SELECT name, op_key, current, defined_in_job FROM fg.ops WHERE current ORDER BY name LIMIT 50"],
     ["fg.tables", "SELECT name, kind, rows, version FROM fg.tables ORDER BY name LIMIT 50"],
+    ["fg.refs", "SELECT name, run_id, kind, updated_ms FROM fg.refs ORDER BY kind, name"],
     ["fg.calls", "SELECT job, op, status, rows_in, rows_out, rows_cached, worker_s FROM fg.calls ORDER BY finished DESC LIMIT 30"],
     ["fg.errors", "SELECT job, op, error_type, message, _id FROM fg.errors ORDER BY time DESC LIMIT 30"],
     ["fg.logs", "SELECT job, op, stream, line FROM fg.logs ORDER BY time DESC LIMIT 40"],
@@ -154,5 +155,7 @@ window.FG_SQL = (() => {
     }
   }
 
-  return { render, openTraceModal };
+  function setQuery(q) { st.query = String(q || ""); st.lastResult = null; }
+
+  return { render, openTraceModal, setQuery };
 })();

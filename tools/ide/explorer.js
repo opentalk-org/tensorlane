@@ -5,6 +5,7 @@ window.FG_EXPLORER = (() => {
     ["fg.jobs", "SELECT id, name, status, submitted, targets FROM fg.jobs ORDER BY submitted DESC LIMIT 25"],
     ["fg.ops", "SELECT name, op_key, current, defined_in_job FROM fg.ops WHERE current ORDER BY name LIMIT 50"],
     ["fg.tables", "SELECT name, kind, rows, version FROM fg.tables ORDER BY name LIMIT 50"],
+    ["fg.refs", "SELECT name, run_id, kind, updated_ms FROM fg.refs ORDER BY kind, name"],
     ["fg.calls", "SELECT job, op, status, rows_in, rows_out, rows_cached, worker_s FROM fg.calls ORDER BY finished DESC LIMIT 30"],
     ["fg.errors", "SELECT job, op, error_type, message, _id FROM fg.errors ORDER BY time DESC LIMIT 30"],
     ["fg.logs", "SELECT job, op, stream, line FROM fg.logs ORDER BY time DESC LIMIT 40"],
@@ -288,6 +289,14 @@ window.FG_EXPLORER = (() => {
     fetchAndPaint(container, jobId, syms, callbacks);
   }
 
+  function setQuery(q, scope) {
+    st.query = String(q || "");
+    st.scope = scope || "system";
+    st.data = null;
+    st.mode = "sql";
+    st.pendingAutoRun = true;
+  }
+
   function renderSql(container, jobId, syms, focusSqlTable, callbacks) {
     st.sqlOnly = true; st.sqlOpen = true; st.mode = "sql";
     if (jobId) st.jobId = jobId;
@@ -298,10 +307,15 @@ window.FG_EXPLORER = (() => {
       runSql(container, jobId || "", syms || { tables: {} }, callbacks);
       return;
     }
+    if (st.pendingAutoRun) {
+      st.pendingAutoRun = false;
+      runSql(container, jobId || "", syms || { tables: {} }, callbacks);
+      return;
+    }
     if (!st.query) { st.scope = "system"; st.query = SYS_TEMPLATES[0][1]; }
     else if (!jobId) st.scope = "system";
     paint(container, jobId || "", syms || { tables: {} }, callbacks);
   }
 
-  return { render, renderSql };
+  return { render, renderSql, setQuery };
 })();

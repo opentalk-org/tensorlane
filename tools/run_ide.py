@@ -3,13 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import os
 import sys
 import threading
-import zipfile
-from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -25,9 +22,12 @@ if _TOOLS_DIR not in sys.path:
 from run_ide_actions import (
     check_job_diagnostics,
     fetch_job_telemetry,
+    fetch_jobs,
+    fetch_refs,
     filter_jobs_by_project,
     list_projects,
     lsp_request,
+    make_bundle_zip,
     pin_job,
     plan_job_overlay,
     sandbox_check_or_run,
@@ -53,34 +53,6 @@ MIME_TYPES = {
     ".js": "application/javascript; charset=utf-8",
     ".svg": "image/svg+xml",
 }
-
-JOBS_SQL = """
-SELECT id, name, description, status, submitted, started, finished,
-       targets, inputs, options, git_commit, git_dirty_hash,
-       client_host, error, pinned, tlane, trun, tvar
-FROM fg.jobs
-ORDER BY submitted DESC
-"""
-
-
-def _serialize_value(val: Any) -> Any:
-    return val.isoformat() if isinstance(val, datetime) else val
-
-
-def fetch_jobs(project: Any) -> list[dict[str, Any]]:
-    """Query all jobs from `fg.jobs` and return JSON-serializable dicts."""
-    rows = project.sql(None, JOBS_SQL).to_pylist()
-    return [{k: _serialize_value(v) for k, v in row.items()} for row in rows]
-
-
-def make_bundle_zip(job: dict[str, Any]) -> bytes:
-    """Pack a job's pruned `tlane`, `trun`, and optional `tvar` into an in-memory zip."""
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for key, name in (("tlane", "pipeline.tlane"), ("trun", "pipeline.trun"), ("tvar", "pipeline.tvar")):
-            if job.get(key):
-                zf.writestr(name, job[key])
-    return buf.getvalue()
 
 
 class RunIdeServer(ThreadingHTTPServer):
@@ -196,6 +168,7 @@ class RunIdeHandler(BaseHTTPRequestHandler):
                     body.get("tvar"),
                     mode=str(body.get("mode") or "check"),
                     target=body.get("target"),
+                    branch=body.get("branch"),
                 )
             return self._send_json(HTTPStatus.BAD_REQUEST if "error" in res else HTTPStatus.OK, res)
         if path.startswith("/api/live"):
@@ -253,11 +226,26 @@ class RunIdeHandler(BaseHTTPRequestHandler):
             with self.server.fg_lock:
                 lj = compute_live_job_ids(self.server.fg_project)
                 projs = list_projects(self.server.fg_project, self.server.project_name)
-            return self._send_json(HTTPStatus.OK, {"project": self.server.project_name, "project_filter": self.server.project_filter, "projects": projs, "store": self.server.store_label, "live_jobs": lj})
+            return self._send_json(
+                HTTPStatus.OK,
+                {
+                    "project": self.server.project_name,
+                    "project_filter": self.server.project_filter,
+                    "projects": projs,
+                    "store": self.server.store_label,
+                    "live_jobs": lj,
+                },
+            )
+        if path == "/api/refs":
+            with self.server.fg_lock:
+                refs = fetch_refs(self.server.fg_project)
+            return self._send_json(HTTPStatus.OK, {"refs": refs})
         if path == "/api/jobs":
             try:
                 with self.server.fg_lock:
-                    jobs = filter_jobs_by_project(fetch_jobs(self.server.fg_project), self.server.project_filter)
+                    jobs = filter_jobs_by_project(
+                        fetch_jobs(self.server.fg_project), self.server.project_filter
+                    )
                     return self._send_json(HTTPStatus.OK, {"jobs": jobs})
             except RuntimeError as exc:
                 return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
