@@ -1,14 +1,20 @@
 //! Persisted monotonic counters (jobs, gens, position blocks, rounds, file/table ids) and deferred catalog edits.
 
-use crate::catalog::{Catalog, RoundRecord as Record};
-use crate::catalog_put::{CatalogEdit, PROJECT};
-use crate::tables::{CALLS, ERRORS, LOGS};
-use fg_model::Result;
-use fg_model::ids::{FileId, GenId, JobId, TableId};
-use fg_model::record::{Table, TableKind};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::Range;
-use std::time::{Duration, Instant};
+use crate::{
+    catalog::{Catalog, RoundRecord as Record},
+    catalog_put::{CatalogEdit, PROJECT},
+    tables::{CALLS, ERRORS, LOGS},
+};
+use fg_model::{
+    Result,
+    ids::{FileId, GenId, JobId, TableId},
+    record::{Table, TableKind},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ops::Range,
+    time::{Duration, Instant},
+};
 use tokio::sync::{Mutex, OnceCell};
 
 pub(crate) const CHUNK: u64 = 1024;
@@ -362,7 +368,6 @@ pub(crate) async fn register_ref_schemas(
     catalog: &Catalog,
     want: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<()> {
-    use fg_model::ids::JobId;
     use lance::deps::datafusion as df;
     let refs = catalog.ve().list_refs(None).await?;
     let Some(cat_p) = (!refs.is_empty()).then(|| ctx.catalog("datafusion")).flatten() else { return Ok(()) };
@@ -383,12 +388,18 @@ pub(crate) async fn register_ref_schemas(
             let _ =
                 cat_p.register_schema(short, std::sync::Arc::new(df::catalog::MemorySchemaProvider::new()));
         }
-        let job_id = r.run_id.parse::<JobId>().ok();
+        let job_id = r.run_id.parse::<fg_model::ids::JobId>().ok();
         for t in tables.iter().filter(|t| t.kind != TableKind::System) {
             if let Some((v, pin)) = crate::sys_tbl::ref_table_pins(catalog, t.id, job_id).await?
                 && let Ok(p) = crate::sql_tbl::table_provider(store, catalog, t.id, v, &pin).await
             {
-                let _ = ctx.register_table(df::common::TableReference::partial(short, t.name.as_str()), p);
+                let reg = |n: &str, prov| {
+                    let _ = ctx.register_table(df::common::TableReference::partial(short, n), prov);
+                };
+                reg(t.name.as_str(), p.clone());
+                if let Some((_, leaf)) = t.name.rsplit_once('.') {
+                    reg(leaf, p);
+                }
             }
         }
     }
