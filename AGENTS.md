@@ -1,14 +1,13 @@
 Fieldgraph is a streaming dataflow and ML pipeline framework: ordered, versioned Lance tables; Python and SQL nodes that turn tables into tables; a per-cell cache; SQL over everything. The runtime is Rust; Python appears only in the client API, op-key hashing, and workers.
 
-Read [docs/design.md](docs/design.md), [docs/architecture.md](docs/architecture.md), and the frozen API stub [docs/api/fieldgraph.pyi](docs/api/fieldgraph.pyi).
+Read [docs/design.md](docs/design.md), [docs/architecture.md](docs/architecture.md), [docs/value-edge-model.md](docs/value-edge-model.md), [docs/invariants.md](docs/invariants.md), and the frozen API stub [docs/api/fieldgraph.pyi](docs/api/fieldgraph.pyi).
 
 ## Repository Layout
 
-The runtime is being rewritten from scratch at the repository root, MVP by MVP ([docs/plan.md](docs/plan.md)). The old code is outside the repository and is not a reference. Only `docs/` defines behaviour:
+Only `docs/` defines behaviour:
 
-- `docs/api/fieldgraph.pyi`: the frozen API; `docs/contract/`: required behaviour; `docs/design.md`, `docs/architecture.md`, `docs/invariants.md`: requirements.
-- `docs/core-model.md`: target design, crate layout and line budgets. `docs/plan.md`: MVP order and rules.
-- `docs/reduction/`: inventories of the old code, redesign proposals and reviews (history, not requirements).
+- `docs/design.md`, `docs/architecture.md`, `docs/value-edge-model.md`, `docs/invariants.md`: design, runtime architecture, Pure Value-Edge model, and invariants.
+- `docs/api/fieldgraph.pyi`: the frozen Python API stub.
 
 ## Core Requirements
 
@@ -28,18 +27,18 @@ cargo build
 cargo test                                       # unit (--lib) and Rust integration (--tests)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
-python3 tools/budget.py                          # line budgets: budget.toml and docs/tests.md
+python3 tools/budget.py                          # line budgets: budget.toml
 uv sync --project python                         # builds fieldgraph._native (never concurrently with cargo)
 uv run --project python pytest -n 4 tests        # Python integration
 uv run --project python ruff check . && uv run --project python ruff format --check .
 ```
 
-Layout: `crates/fg-*` (see docs/core-model.md §1.1), `crates/fg-testkit` (test helpers), `python/fieldgraph` (client and worker), `tests/` (Python integration), `benches/speed/` (opt-in speed suite).
+Layout: `crates/fg-*`, `crates/fg-testkit` (test helpers), `python/fieldgraph` (client and worker), `tests/` (Python integration), `benches/speed/` (opt-in speed suite).
 
 - **Never use git worktrees.** Work in the single checkout on `main` or a `claude/` branch.
 - **Never run `cargo` and `uv sync`/maturin concurrently.**
 - **Do not set `CARGO_HOME` or `RUSTC_WRAPPER`.**
-- **TDD with integration and unit tests**, always before the code: integration tests for the whole MVP first (`tests/` through the public API, `crates/*/tests/` across crates), then unit tests (`src/tests/<file>.rs` for each product file) before each module. See [docs/plan.md](docs/plan.md).
+- **TDD with integration and unit tests**, always before the code: integration tests first (`tests/` through the public API, `crates/*/tests/` across crates), then unit tests (`src/tests/<file>.rs` for each product file) before each module.
 - **Hard cap: 50,000 product lines** (tests excluded), max 400 lines per file. An overrun stops work for a simplification; the cap never rises.
 
 ## Coding Rules

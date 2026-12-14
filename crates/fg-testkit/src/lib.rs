@@ -220,9 +220,9 @@ impl Counts {
         }
         c
     }
-    /// The target counts of row `id` of docs/requests.md.
+    /// The target counts of row `id` of requests.txt.
     pub fn target(id: &str) -> Counts {
-        let doc = include_str!("../../../docs/requests.md");
+        let doc = include_str!("../requests.txt");
         let row = doc.lines().find(|l| l.starts_with(&format!("| `{id}` |"))).expect("a requests.md row");
         let mut c = Counts::default();
         for w in row.split('|').nth(4).unwrap().split_whitespace() {

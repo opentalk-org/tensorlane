@@ -47,8 +47,8 @@ def _make_lane(name: str, chain: bool = False) -> Path:
 
 
 def cells(row: str) -> list[str]:
-    """Row `row`'s cells in requests.md."""
-    doc = (Path(__file__).parents[2] / "docs/requests.md").read_text()
+    """Row `row`'s cells in crates/fg-testkit/requests.txt."""
+    doc = (Path(__file__).parents[2] / "crates/fg-testkit/requests.txt").read_text()
     return re.search(rf"^\| `{re.escape(row)}` \|(.*)$", doc, re.MULTILINE).group(1).split("|")
 
 

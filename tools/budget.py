@@ -57,8 +57,11 @@ def group(p: Path) -> str | None:
     return None
 
 
-def test_budgets() -> dict[str, int]:
-    text = (ROOT / "docs/tests.md").read_text()
+def test_budgets() -> dict[str, int] | None:
+    p = ROOT / "docs/tests.md"
+    if not p.is_file():
+        return None
+    text = p.read_text()
     pairs = re.findall(r"^`([^`]+\.(?:rs|py))` — \*\*([\d,]+) lines\*\*", text, re.MULTILINE)
     helpers = text.split("## Shared helpers", 1)[1].split("\n## ", 1)[0]
     pairs += re.findall(r"^\| `([^`]+)`[^|]*\| [^|]+ \| ([\d,]+) \|", helpers, re.MULTILINE)
@@ -115,15 +118,16 @@ def main() -> int:
             errors.append(f"{rel}: {n} lines > {cfg['file_max']} per file")
         if is_test(p):
             tests_total += n
-            key = (
-                rel
-                if rel in planned
-                else next((k for k in planned if rel.endswith("/" + k) or rel.startswith(k + "/")), None)
-            )
-            if key is None:
-                errors.append(f"{rel}: test file not planned in docs/tests.md")
-            else:
-                test_used[key] = test_used.get(key, 0) + n
+            if planned is not None:
+                key = (
+                    rel
+                    if rel in planned
+                    else next((k for k in planned if rel.endswith("/" + k) or rel.startswith(k + "/")), None)
+                )
+                if key is None:
+                    errors.append(f"{rel}: test file not planned in docs/tests.md")
+                else:
+                    test_used[key] = test_used.get(key, 0) + n
         elif (g := group(p)) is not None:
             if g not in cfg["product"]:
                 errors.append(f"{rel}: no budget for {g}")
