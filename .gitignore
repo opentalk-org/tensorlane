@@ -11,3 +11,8 @@ python/fieldgraph/.old-*
 
 my_store/
 .fg_demo_rl/
+
+.dnvr/
+/result*
+.envrc
+.direnv/
