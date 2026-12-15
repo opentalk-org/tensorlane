@@ -1,0 +1,4 @@
+shards = [
+    { id: "shard-00000", uri: "hf://datasets/TheAgenticDataCompany/open-yap-1k@b4b4a69af6ede56b387487bfc1404216e21a1748/shard-00000.tar" },
+    { id: "shard-00001", uri: "hf://datasets/TheAgenticDataCompany/open-yap-1k@b4b4a69af6ede56b387487bfc1404216e21a1748/shard-00001.tar" },
+]

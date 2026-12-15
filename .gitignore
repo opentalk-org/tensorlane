@@ -16,3 +16,4 @@ my_store/
 /result*
 .envrc
 .direnv/
+examples/*/store/

@@ -1,0 +1,9 @@
+import ./pipeline.tlane
+vars ./dev.tvar
+
+project("open_yap", store = env("FG_STORE", default = "./store"))
+
+run download(
+    shards,
+    description = "Download the two WebDataset shards of the Open Yap 1K sample (TheAgenticDataCompany/open-yap-1k at b4b4a69) from Hugging Face",
+)
