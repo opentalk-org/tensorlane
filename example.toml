@@ -1,0 +1,83 @@
+# Example Fieldgraph project configuration (`fg.toml`)
+# Replaces `.trun`, `.tvar`, and ad-hoc manifests with one root config file.
+
+# 1. Project & Store (anchors all virtual paths like "ops/embed.py")
+[project]
+name   = "audio_tts"
+entry  = "pipeline.tlane"
+store  = "s3://training-data-eec/fieldgraph/audio_tts"
+branch = "main"                          # default branch for `fg run` / `fg plan`
+
+# 2. Explicit Dependencies (no ../ or github: strings inside .tlane; pinned in fg.lock)
+[deps]
+utils  = { git = "https://github.com/opentalk-org/utils", rev = "v1.4.0" }
+shared = { path = "../shared_lanes" }    # imported in .tlane as "@shared/..."
+
+[python]
+requires = ">=3.12"
+lockfile = "uv.lock"
+
+# 3. Parameters & Secrets (binds values declared via `param` in .tlane)
+[vars]
+lr         = 3e-4
+model_name = "bge-m3"
+openai_key = { secret = "OPENAI_API_KEY" }
+
+# 4. External Input Bindings (for `input` tables declared in .tlane)
+[inputs]
+raw_audio = { parquet = "s3://training-data-eec/inputs/libritts/*.parquet" }
+prompts   = { jsonl = "data/prompts.jsonl" }
+
+# 5. Operational Hints (NEVER enter fn_hash — editing these triggers 0 recompute)
+[op.decode_pcm]
+store = "ephemeral"                      # stream only, 0 R2 PUTs
+
+[op.embed]
+profile     = "gpu"                      # "io" | "cpu" | "gpu"
+batch_size  = 64
+concurrency = 2
+retries     = 3
+disk_cache  = "auto"                     # "auto" (TinyLFU) | "pin" | "off"
+
+[op.label_llm]
+profile          = "io"
+concurrency      = 32
+cost_per_1k_rows = 2.50                  # feeds `fg plan` $ estimate + break-even GC
+
+[actor.reward_scorer]
+profile  = "gpu"
+memory   = "24GB"
+replicas = 2
+
+[loop.grpo_train]
+keep_checkpoints = 5
+
+# 6. Named Targets (`fg run eval` / `fg run quick`)
+[run]
+default = ["stories", "eval_run"]
+eval    = ["eval_run.metrics"]
+quick   = { targets = ["stories.vec"], refresh = "stories LIMIT 100" }
+
+# 7. Cluster / Worker Pools (omit for local single-process mode)
+[cluster]
+url = "fg://coordinator.tailnet:7750"    # or env FG_CLUSTER
+
+[worker.h100]
+match = { gpu = ">=1", memory = "48GB" }
+ops   = ["embed", "train_clf", "reward_scorer"]
+
+# 8. Retention & Break-Even GC Policy
+[gc]
+protect_branches = ["main"]
+protect_tags     = ["v*"]
+keep_history     = 3                     # last N commits on protected branches
+keep_branch_tips = "14d"                 # non-main branch HEADs
+keep_failed      = "7d"                  # salvaged checkpoints from failed/partial runs
+mode             = "budget"              # "manual" | "ttl" | "break_even" | "budget"
+max_storage      = "2TB"
+min_break_even   = "30d"                 # evict unprotected edges cheaper to recompute than 30d storage
+
+[gc.pricing]
+storage_gb_month = 0.015                 # R2 ($0.015 / GB-mo)
+cpu_hour         = 0.05
+gpu_hour         = 1.80
