@@ -1,48 +1,63 @@
-# Example Fieldgraph project configuration (`fg.toml`)
-# Replaces `.trun`, `.tvar`, and ad-hoc manifests with one root config file.
+# Example project configuration (`project.toml`)
+# Single root config inside the project's 1:1 Git repository.
 
-# 1. Project & Store (anchors all virtual paths like "ops/embed.py")
+# 1. Project Identity & Protected Git Refs
 [project]
-name   = "audio_tts"
-entry  = "pipeline.tlane"
-store  = "s3://training-data-eec/fieldgraph/audio_tts"
-branch = "main"                          # default branch for `fg run` / `fg plan`
+name                   = "audio_tts"
+entry                  = "pipeline.pipe"
+default_store          = "local"
+branch                 = "main"
+require_clean_git_refs = ["main", "v*"]  # reject dirty working tree on protected refs
 
-# 2. Explicit Dependencies (no ../ or github: strings inside .tlane; pinned in fg.lock)
+# 2. Named Stores (selects Mode A local, Mode B direct S3/R2, or Mode C server)
+[stores]
+local   = { path = "./.store", durability = "local" }
+scratch = { s3 = "s3://training-data-eec/scratch/audio_tts", region = "auto", durability = "scratch" }
+prod    = { s3 = "s3://training-data-eec/prod/audio_tts", region = "auto", durability = "durable" }
+cluster = { server = "https://pipe.team.internal", project = "audio_tts", durability = "durable" }
+
+# 3. External Git Dependencies (no ../ or host paths; SHAs pinned in lockfile)
 [deps]
-utils  = { git = "https://github.com/opentalk-org/utils", rev = "v1.4.0" }
-shared = { path = "../shared_lanes" }    # imported in .tlane as "@shared/..."
+utils = { git = "https://github.com/opentalk-org/utils", rev = "v1.4.0" }
 
+# 4. Worker Language Runtimes
 [python]
 requires = ">=3.12"
 lockfile = "uv.lock"
 
-# 3. Parameters & Secrets (binds values declared via `param` in .tlane)
+[rust]
+toolchain = "1.86"
+lockfile  = "Cargo.lock"
+profile   = "release"
+
+# 5. Parameters & Secrets (binds values declared via `param` in pipeline files)
 [vars]
 lr         = 3e-4
 model_name = "bge-m3"
 openai_key = { secret = "OPENAI_API_KEY" }
 
-# 4. External Input Bindings (for `input` tables declared in .tlane)
+# 6. External & Cross-Store Read-Only Input Bindings (for `input` tables)
 [inputs]
 raw_audio = { parquet = "s3://training-data-eec/inputs/libritts/*.parquet" }
 prompts   = { jsonl = "data/prompts.jsonl" }
+clips     = { store = "prod", ref = "main", table = "clips" }
 
-# 5. Operational Hints (NEVER enter fn_hash — editing these triggers 0 recompute)
+# 7. Operational Hints (NEVER enter op_hash — editing these triggers 0 recompute)
 [op.decode_pcm]
-store = "ephemeral"                      # stream only, 0 R2 PUTs
+store = "auto"                           # auto-route P2P ephemeral if single-consumer, >1 MiB/row, break_even < 1d
 
 [op.embed]
 profile     = "gpu"                      # "io" | "cpu" | "gpu"
 batch_size  = 64
 concurrency = 2
 retries     = 3
+timeout     = "5m"
 disk_cache  = "auto"                     # "auto" (TinyLFU) | "pin" | "off"
 
 [op.label_llm]
 profile          = "io"
 concurrency      = 32
-cost_per_1k_rows = 2.50                  # feeds `fg plan` $ estimate + break-even GC
+cost_per_1k_rows = 2.50                  # feeds `plan` $ estimate + break-even GC
 
 [actor.reward_scorer]
 profile  = "gpu"
@@ -51,31 +66,31 @@ replicas = 2
 
 [loop.grpo_train]
 keep_checkpoints = 5
+max_iters        = 200
 
-# 6. Named Targets (`fg run eval` / `fg run quick`)
+# 8. Named Run Presets (`run eval` / `run quick`)
 [run]
 default = ["stories", "eval_run"]
 eval    = ["eval_run.metrics"]
 quick   = { targets = ["stories.vec"], refresh = "stories LIMIT 100" }
 
-# 7. Cluster / Worker Pools (omit for local single-process mode)
-[cluster]
-url = "fg://coordinator.tailnet:7750"    # or env FG_CLUSTER
-
+# 9. Explicit Worker Pool Placement (overrides `profile` hints)
 [worker.h100]
 match = { gpu = ">=1", memory = "48GB" }
 ops   = ["embed", "train_clf", "reward_scorer"]
 
-# 8. Retention & Break-Even GC Policy
+# 10. Retention & Break-Even GC Policy
 [gc]
 protect_branches = ["main"]
 protect_tags     = ["v*"]
+protect_tables   = ["eval_run"]
+protect_columns  = ["stories.vec"]
 keep_history     = 3                     # last N commits on protected branches
-keep_branch_tips = "14d"                 # non-main branch HEADs
+keep_branch_tips = "14d"                 # TTL for unprotected branch HEADs
 keep_failed      = "7d"                  # salvaged checkpoints from failed/partial runs
 mode             = "budget"              # "manual" | "ttl" | "break_even" | "budget"
 max_storage      = "2TB"
-min_break_even   = "30d"                 # evict unprotected edges cheaper to recompute than 30d storage
+min_break_even   = "30d"                 # evict unprotected outputs with break_even_days < 30d
 
 [gc.pricing]
 storage_gb_month = 0.015                 # R2 ($0.015 / GB-mo)
