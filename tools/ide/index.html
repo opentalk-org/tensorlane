@@ -4,178 +4,119 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Fieldgraph Run IDE</title>
-<link rel="stylesheet" href="/assets/style.css?v=52" />
-<link rel="stylesheet" href="/assets/graph_fleet.css?v=64" />
-<link rel="stylesheet" href="/assets/workbench.css?v=1" />
+<link rel="stylesheet" href="/assets/style.css?v=51" />
+<link rel="stylesheet" href="/assets/graph_fleet.css?v=63" />
 </head>
 <body>
-<div id="wbShell" class="wb-shell">
-  <header class="wb-top">
-    <div class="wb-top-left">
-      <button id="btnToggleHistory" class="ghost icon-btn active" title="Toggle Git History (⌘B)">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
-      </button>
-      <div class="wb-logo">
-        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="2" width="5" height="5" rx="1.2"/><rect x="9" y="9" width="5" height="5" rx="1.2"/><path d="M7 4.5h3.5A1.5 1.5 0 0 1 12 6v3M4.5 7v3.5A1.5 1.5 0 0 0 6 12h3"/></svg>
-        <span>Fieldgraph</span>
-      </div>
-      <span class="wb-sep">/</span>
-      <select id="projectSelect" class="wb-select" title="Switch project"><option>loading…</option></select>
-      <span class="wb-sep">/</span>
-      <div class="wb-git-ctrl">
-        <span class="wb-pill-lbl">Branch</span>
-        <select id="branchSelect" class="wb-select wb-branch-sel" title="Active branch / ref"><option value="">all refs</option></select>
-      </div>
-      <div class="wb-git-ctrl">
-        <span class="wb-pill-lbl">Compare</span>
-        <select id="compareSelect" class="wb-select" title="Compare against branch or commit"><option value="">None</option></select>
-      </div>
+<div class="workbench">
+  <header class="topbar">
+    <div class="brand">
+      <button id="btnSideToggle" class="ghost icon-btn" title="Toggle Sidebar (⌘B)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg></button>
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="2" width="5" height="5" rx="1.2"/><rect x="9" y="9" width="5" height="5" rx="1.2"/><path d="M7 4.5h3.5A1.5 1.5 0 0 1 12 6v3M4.5 7v3.5A1.5 1.5 0 0 0 6 12h3"/></svg>
+      <span>Fieldgraph</span>
+      <span class="brand-sep">/</span>
+      <select id="projectSelect" class="proj-select" title="Switch project"><option>loading</option></select>
+      <span class="brand-sep">/</span>
+      <select id="branchSelect" class="proj-select" title="Switch branch / ref"><option value="">all refs</option></select>
+      <button id="btnCompareMain" class="ghost" style="display:none;height:22px;padding:0 8px;font-size:11px;margin-left:4px" title="Compare this ref with main via zero-copy cross-ref SQL">⇄ Compare with main</button>
     </div>
-
-    <div class="wb-top-center">
-      <button id="btnCmd" class="ghost cmd-btn" title="Command Palette (⌘K)">
-        <span>Jump to table, op, commit…</span><kbd>⌘K</kbd>
-      </button>
+    <div class="title-center">
+      <button id="btnCmd" class="ghost cmd-btn" title="Command Palette (⌘K)">Search runs, tables, ops… <kbd>⌘K</kbd></button>
     </div>
-
-    <div class="wb-top-right">
-      <div class="wb-pop-wrap">
-        <button id="btnStoragePop" class="ghost wb-stat-btn" title="Storage, Pins &amp; Break-even GC">
-          <span class="wb-dot wb-dot-accent"></span>
-          <span id="storageBadge">Storage…</span>
-        </button>
-        <div id="storagePopover" class="wb-popover wb-popover-lg" style="display:none"></div>
-      </div>
-      <div class="wb-pop-wrap">
-        <button id="btnWorkersPop" class="ghost wb-stat-btn" title="Workers &amp; Live Polling">
-          <span id="liveDot" class="wb-dot wb-dot-ok"></span>
-          <span id="liveBadge">Live</span>
-        </button>
-        <div id="workersPopover" class="wb-popover wb-popover-md" style="display:none"></div>
-      </div>
-      <span id="planPill" class="wb-plan-pill" style="display:none"></span>
-      <button id="btnResetDraft" class="ghost" style="display:none" title="Discard unsaved edits">Reset</button>
-      <button id="btnRun" class="primary wb-run-btn" title="Run / Commit to active branch">▶ Run</button>
-      <button id="btnRefresh" class="ghost icon-btn" title="Reload from store">↻</button>
+    <div class="top-actions">
+      <button id="btnLive" class="ghost live-btn is-active" title="Toggle live execution polling">● Live</button>
+      <button id="btnRefresh" class="ghost icon-btn" title="Reload runs">↻</button>
+      <button id="btnDrawerToggle" class="ghost icon-btn" title="Toggle Bottom Drawer (⌘J)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="15" x2="21" y2="15"/></svg></button>
     </div>
   </header>
 
-  <div id="wbBody" class="wb-body">
-    <aside id="paneHistory" class="wb-pane wb-history">
-      <div class="wb-pane-hdr">
-        <span id="historyTitle">Git History</span>
-        <div class="wb-hdr-tools">
-          <button id="btnFilterLive" class="wb-chip" title="Only runs with live non-GC data">Live</button>
-          <button id="btnFilterSys" class="wb-chip" title="Show internal compaction jobs">Sys</button>
-          <span id="historyCount" class="wb-count">0</span>
-        </div>
-      </div>
-      <div class="wb-search-row">
-        <input id="historySearch" class="wb-input" placeholder="Filter commits, tables, refs…" />
-      </div>
-      <div id="commitList" class="wb-commit-list"></div>
-      <div id="resHistory" class="resizer-v" title="Drag to resize Git History"></div>
-    </aside>
+  <nav class="activity-bar">
+    <button class="act-btn" data-view="assets" title="Data Assets (1)"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg></button>
+    <button class="act-btn active" data-view="code" title="Runs (2)"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></button>
+    <button class="act-btn" data-view="sql" title="SQL Console (3)"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></button>
+    <button class="act-btn" data-view="cache" title="Cache (4)"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"/></svg></button>
+    <button class="act-btn" data-view="fleet" title="Fleet &amp; Workers (5)"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg></button>
+  </nav>
 
-    <section id="paneCenter" class="wb-pane wb-center">
-      <div class="wb-center-bar">
-        <div class="wb-seg" role="tablist" aria-label="Center mode">
-          <button id="modeCode" class="wb-seg-btn active" data-mode="code">Code</button>
-          <button id="modeGraph" class="wb-seg-btn" data-mode="graph">Graph</button>
-        </div>
-        <div id="fileTabs" class="wb-file-tabs"></div>
-        <div class="wb-center-actions">
-          <button id="btnPinCommit" class="ghost wb-sm-btn" title="Pin commit against GC">Pin</button>
-          <button id="btnTagCommit" class="ghost wb-sm-btn" title="Tag commit">Tag</button>
-          <button id="btnExportZip" class="ghost wb-sm-btn" title="Download commit bundle .zip">Zip</button>
-        </div>
+  <aside class="sidebar">
+    <div id="sideAssets" class="side-section assets-side" style="display:none">
+      <div class="side-hdr"><span>Assets</span><span id="assetCount" class="side-cnt">0</span></div>
+      <div class="side-top"><input id="assetFilter" class="search" placeholder="Filter assets…" /></div>
+      <div id="assetList" class="run-list"></div>
+    </div>
+    <div class="side-section runs-pane">
+      <div class="side-hdr"><span id="runsHdr">Runs</span><span style="display:inline-flex;align-items:center;gap:6px"><button id="btnLiveTblRuns" class="ghost" style="height:20px;padding:0 6px;font-size:10.5px" title="Only runs with live non-GC'd data matching current code">Live</button><button id="btnSysJobs" class="ghost" style="height:20px;padding:0 6px;font-size:10.5px" title="Show internal compaction/system jobs">Sys</button><span id="runCount" class="side-cnt">0</span></span></div>
+      <div class="side-top">
+        <input id="runFilter" class="search" placeholder="Filter runs…" />
+        <div id="compareHint" class="compare-hint"></div>
       </div>
-      <div id="symbolStrip" class="wb-symbol-strip"></div>
-      <div id="actionBanner" class="wb-action-banner" style="display:none"></div>
-      <div id="centerStage" class="wb-center-stage">
-        <div class="empty">Select a commit from Git History.</div>
-      </div>
-      <div id="resCenter" class="resizer-v" title="Drag to resize Code / Inspector"></div>
-    </section>
+      <div id="runList" class="run-list"></div>
+    </div>
+    <div id="resRuns" class="resizer-h" title="Drag to resize Runs / Outline"></div>
+    <div class="side-section outline-pane">
+      <div class="side-hdr"><span>Outline</span><span id="outlineCount" class="side-cnt">0</span></div>
+      <div id="outlineList" class="outline-list"></div>
+    </div>
+    <div id="resSide" class="resizer-v" title="Drag to resize Sidebar"></div>
+  </aside>
 
-    <section id="paneInspector" class="wb-pane wb-inspector">
-      <div class="wb-insp-hdr">
-        <div class="wb-insp-title-wrap">
-          <span id="inspKindBadge" class="wb-kind-badge">TABLE</span>
-          <span id="inspTitle" class="wb-insp-title">Select a table or op</span>
+  <main class="center">
+    <div class="tabs-bar">
+      <div id="tabStrip" class="tabs"></div>
+      <div class="editor-tools">
+        <span id="planInline" class="plan-inline" style="display:none"></span>
+        <button id="btnResetBuf" class="ghost" style="display:none" title="Discard edits">Reset</button>
+        <button id="btnRunBuf" class="primary" title="Run pipeline">Run</button>
+        <div class="more-wrap">
+          <button id="btnMore" class="ghost icon-btn" title="Run &amp; editor actions">⋯</button>
+          <div id="moreMenu" class="more-menu" style="display:none">
+            <button id="btnInlay" class="menu-item active">Inlay Hints</button>
+            <button id="btnPin" class="menu-item">Pin Run</button>
+            <button id="btnTag" class="menu-item">Tag Run…</button>
+            <button id="btnCompare" class="menu-item">Diff Run…</button>
+          </div>
         </div>
-        <div id="inspMetaPills" class="wb-insp-pills"></div>
-      </div>
-      <div class="wb-insp-tabs">
-        <button class="wb-it-btn active" data-itab="rows">Rows</button>
-        <button class="wb-it-btn" data-itab="diff">Diff <span id="diffTabBadge" class="wb-tbadge" style="display:none"></span></button>
-        <button class="wb-it-btn" data-itab="op">Op</button>
-        <button class="wb-it-btn" data-itab="errors">Errors <span id="errTabBadge" class="wb-tbadge wb-tbadge-err" style="display:none">0</span></button>
-        <div class="wb-insp-tabs-right">
-          <button id="btnOpenInSql" class="ghost wb-sm-btn" title="Open selected target in SQL Console">SQL ↗</button>
-        </div>
-      </div>
-      <div id="inspectorBody" class="wb-insp-body">
-        <div class="empty">Click any table, column, or op in Code or Graph.</div>
-      </div>
-    </section>
-  </div>
-
-  <div id="resSql" class="resizer-h wb-sql-resizer" style="display:none" title="Drag to resize SQL Console"></div>
-  <section id="sqlDrawer" class="wb-sql-drawer" style="display:none">
-    <div class="wb-sql-hdr">
-      <div class="wb-sql-left">
-        <span class="wb-sql-title">SQL Console</span>
-        <select id="sqlScope" class="wb-select wb-select-sm" title="Query scope">
-          <option value="lane">Active commit</option>
-          <option value="system">Cross-ref / System</option>
-        </select>
-        <div id="sqlPresets" class="wb-sql-presets"></div>
-      </div>
-      <div class="wb-sql-right">
-        <span id="sqlStatus" class="wb-sql-status"></span>
-        <button id="btnRunSql" class="primary wb-sm-btn">▶ Run <kbd>⌘↵</kbd></button>
-        <button id="btnCloseSql" class="ghost icon-btn" title="Close SQL Console (Ctrl+`)">×</button>
       </div>
     </div>
-    <div class="wb-sql-split">
-      <textarea id="sqlInput" class="wb-sql-input" spellcheck="false" placeholder='SELECT * FROM "hn_stories" LIMIT 50'></textarea>
-      <div id="sqlResults" class="wb-sql-results"><div class="empty">Run a query or pick a preset above.</div></div>
+    <div id="mainStage" class="stage">
+      <div class="empty">Select a run to inspect.</div>
     </div>
-  </section>
+    <div id="resBottom" class="resizer-h bottom-resizer" title="Drag to resize Panel"></div>
+    <div id="bottomPanel" class="bottom-panel"></div>
+  </main>
 
-  <footer class="wb-status">
-    <div class="wb-status-left">
-      <span id="sbCommit">Ready</span>
-      <span class="wb-sep">·</span>
-      <span id="sbStore" class="wb-mono"></span>
+  <footer class="statusbar">
+    <div class="sb-group">
+      <span id="sbLeft"></span>
+      <span class="sb-sep"></span>
+      <button id="btnErrors" class="sb-btn err-btn" title="Open Errors drawer">⊗ 0 errors</button>
+      <button id="btnLogs" class="sb-btn" title="Open Logs drawer">≡ Logs</button>
+      <button id="btnCalls" class="sb-btn" title="Open Calls drawer">⚡ Calls</button>
     </div>
-    <div class="wb-status-right">
-      <button id="btnToggleSql" class="wb-sb-btn" title="Toggle SQL Console (Ctrl+`)">⌘` SQL Console</button>
-      <button id="btnToggleInspector" class="wb-sb-btn active" title="Toggle Inspector pane">Inspector</button>
-      <span id="sbRight" class="wb-mono"></span>
-    </div>
+    <span id="sbRight"></span>
   </footer>
 </div>
 
 <div id="hoverCard" class="hover-card"></div>
 <div id="traceModal" class="modal-backdrop"></div>
 <div id="cmdModal" class="modal-backdrop"></div>
-<div id="cellModal" class="modal-backdrop"></div>
 
-<script src="/assets/editor.js?v=22"></script>
-<script src="/assets/cache.js?v=41"></script>
-<script src="/assets/graph_build.js?v=52"></script>
-<script src="/assets/graph_layout.js?v=38"></script>
-<script src="/assets/dag.js?v=52"></script>
-<script src="/assets/live.js?v=34"></script>
-<script src="/assets/media_ui.js?v=57"></script>
-<script src="/assets/inspector.js?v=57"></script>
-<script src="/assets/sql.js?v=37"></script>
-<script src="/assets/sandbox.js?v=35"></script>
-<script src="/assets/monaco.js?v=57"></script>
-<script src="/assets/wb_storage.js?v=2"></script>
-<script src="/assets/wb_inspector.js?v=2"></script>
-<script src="/assets/workbench.js?v=2"></script>
+<script src="/assets/resize.js?v=17"></script>
+<script src="/assets/editor.js?v=21"></script>
+<script src="/assets/cache.js?v=40"></script>
+<script src="/assets/graph_build.js?v=51"></script>
+<script src="/assets/graph_layout.js?v=37"></script>
+<script src="/assets/dag.js?v=51"></script>
+<script src="/assets/fleet.js?v=40"></script>
+<script src="/assets/live.js?v=33"></script>
+<script src="/assets/assets.js?v=70"></script>
+<script src="/assets/media_ui.js?v=56"></script>
+<script src="/assets/inspector.js?v=56"></script>
+<script src="/assets/explorer.js?v=58"></script>
+<script src="/assets/sql.js?v=36"></script>
+<script src="/assets/panel.js?v=42"></script>
+<script src="/assets/sandbox.js?v=34"></script>
+<script src="/assets/monaco.js?v=56"></script>
+<script src="/assets/app.js?v=77"></script>
 </body>
 </html>
