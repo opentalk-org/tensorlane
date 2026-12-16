@@ -1,4 +1,4 @@
-"""Generated Fieldgraph schema types."""
+"""Generated TensorLane schema types."""
 
 from .types import (
     SeedQuery,

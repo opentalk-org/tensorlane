@@ -20,7 +20,7 @@ from python("./ops_train.py") import (
 let rl_prompts = [
   {
     id: "p_01",
-    prompt: "Explain how Fieldgraph avoids recomputing unchanged audio segments.",
+    prompt: "Explain how TensorLane avoids recomputing unchanged audio segments.",
     expected_keywords: ["cache", "per-cell", "op-key", "deterministic"],
     difficulty: 0.45,
   },

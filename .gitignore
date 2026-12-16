@@ -5,9 +5,7 @@ __pycache__/
 .ruff_cache/
 .pytest_cache/
 *.so
-python/fieldgraph/libfg_deps_dylib.so
 /target-speed/
-python/fieldgraph/.old-*
 
 my_store/
 .fg_demo_rl/

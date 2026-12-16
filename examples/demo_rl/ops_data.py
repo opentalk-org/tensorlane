@@ -22,7 +22,7 @@ from demo_rl_types import QcSummary
 SAMPLE_RATE = 16_000
 
 _PHRASES: tuple[str, ...] = (
-    "Fieldgraph streams typed Arrow batches across distributed workers.",
+    "TensorLane streams typed Arrow batches across distributed workers.",
     "Voice activity detection splits long recordings into clean utterances.",
     "Group relative policy optimization stabilizes online reward learning.",
     "Per cell caching avoids recomputing unchanged audio segments.",

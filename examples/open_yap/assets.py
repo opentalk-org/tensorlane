@@ -3,7 +3,7 @@
 # dependencies = ["huggingface-hub>=0.24", "hf-xet>=1.0", "hf-transfer>=0.1.8", "numpy"]
 # ///
 
-"""Preimplemented Fieldgraph op for reproducible remote asset fetching (`hf://`, `https://`, `http://`)."""
+"""Preimplemented TensorLane op for reproducible remote asset fetching (`hf://`, `https://`, `http://`)."""
 
 from __future__ import annotations
 
@@ -90,7 +90,7 @@ def _fetch_http(uri: str) -> Path:
 
 
 def asset(uri: str, files: list[str] | None = None) -> Path:
-    """Fetch a remote (`hf://`, `https://`, `http://`) asset; Fieldgraph tiers (`~=`/`$=`/`$~=`) own caching."""
+    """Fetch a remote (`hf://`, `https://`, `http://`) asset; TensorLane owns caching."""
     if uri.startswith("hf://"):
         return _fetch_hf(uri, files)
     if uri.startswith(("https://", "http://")):

@@ -1,5 +1,5 @@
 {
-  description = "Fieldgraph: the .tlane language";
+  description = "TensorLane: the .tlane language";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -30,7 +30,7 @@
         }:
         let
           python = pkgs.python313;
-          rust = pkgs.rust-bin.stable."1.99.1".default.override {
+          rust = pkgs.rust-bin.stable.latest.default.override {
             extensions = [
               "rust-src"
               "rust-analyzer"
@@ -46,7 +46,7 @@
           formatter = pkgs.nixfmt;
 
           dnvr.shells.default = {
-            description = "Fieldgraph: the .tlane language";
+            description = "TensorLane: the .tlane language";
             packages = [
               rust
               python
