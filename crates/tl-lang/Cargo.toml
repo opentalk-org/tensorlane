@@ -5,6 +5,8 @@ edition.workspace = true
 
 [dependencies]
 tl-core.workspace = true
+tl-graph.workspace = true
+tl-source.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

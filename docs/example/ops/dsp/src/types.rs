@@ -8,3 +8,19 @@ pub struct AudioClip {
     pub speaker: String,
     pub audio: Blob,
 }
+
+#[derive(Clone, Debug, Record)]
+pub struct WordRow {
+    pub word: String,
+}
+
+#[derive(Clone, Debug, Record)]
+pub struct WordCount {
+    pub total_words: i64,
+}
+
+#[derive(Clone, Debug)]
+pub enum WordEvent {
+    WordRow(WordRow),
+    WordCount(WordCount),
+}

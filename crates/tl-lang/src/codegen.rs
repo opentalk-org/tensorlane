@@ -1,11 +1,13 @@
 //! Generate type files entirely in memory. The caller chooses whether to compare or write them.
 use crate::{leaf::Sources, syntax::Item};
 use syn::visit::Visit;
-use tl_core::*;
+use tl_core::{Map, Result, Set, invalid, repo_path};
+use tl_graph::{Runtime, Schema, TypeSpec};
 
 type Records = Map<String, Schema>;
 
-pub fn generate(vfs: &dyn Vfs, modules: &Map<String, Vec<Item>>) -> Result<Map<String, String>> {
+#[cfg(test)]
+pub fn generate(vfs: &dyn tl_source::Vfs, modules: &Map<String, Vec<Item>>) -> Result<Map<String, String>> {
     generate_in(&Sources::new(vfs)?, modules)
 }
 pub(crate) fn generate_in(
@@ -162,7 +164,7 @@ fn required(ty: &TypeSpec) -> &TypeSpec {
 }
 
 fn annotation(ty: &TypeSpec, runtime: Runtime) -> String {
-    use TypeSpec::*;
+    use TypeSpec::{Blob, Bool, Bytes, Float, Int, List, Named, Nullable, Str, Tensor, Timestamp};
     let py = runtime == Runtime::Python;
     let choose = |a: &str, b: &str| if py { a.to_string() } else { b.to_string() };
     match ty {

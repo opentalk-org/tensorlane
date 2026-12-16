@@ -1,0 +1,15 @@
+[package]
+name = "tl-node"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tl-core.workspace = true
+tl-graph.workspace = true
+tl-job.workspace = true
+tl-exec.workspace = true
+tl-net.workspace = true
+
+[dev-dependencies]
+tl-work.workspace = true
+serde_json.workspace = true

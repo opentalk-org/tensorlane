@@ -2,7 +2,7 @@
 
 Canonical layout for a user pipeline repository, the 3-layer config split, GitHub-backed dependencies, Read × Write store invariants, and the Tensorlane Rust workspace + build order.
 
-**Current workspace.** Only `tl-core`, `tl-lang` and `tl-plan` are present in the Rust workspace. The folder layout, eight milestones and deployment commands below describe the full design. See the [README](../README.md) for the current build.
+**Current workspace.** All 19 Rust library boundaries are present. The compiler, planner and shared assembly can be exercised with supplied snapshots and providers. The milestones and deployment commands below describe the target system. See [crate contracts](contracts.md) for the current interfaces and the [README](../README.md) for build instructions.
 
 ---
 
@@ -107,7 +107,7 @@ Config separates cleanly by ownership and lifecycle so repo files never leak mac
 
 ## 5. Tensorlane Codebase Folder Structure & Build Order
 
-Add crates as each vertical milestone is reached. The product code budget is **75,000 lines** across all components, excluding tests. Keep each source file at or below 400 lines and `tl-core` at or below 1,200 lines. Run `python3 scripts/size.py` to check the limits and `python3 scripts/dag.py` to check the crate boundaries.
+Implement each vertical milestone against the published crate interfaces. The product code budget is **75,000 lines** across all components, excluding tests. Keep each source file at or below 400 lines and `tl-core` at or below 1,200 lines. Run `python3 scripts/size.py` to check the limits and `python3 scripts/dag.py` to check the crate boundaries.
 
 ```text
 tensorlane/
@@ -118,6 +118,7 @@ tensorlane/
 ├── docs/                           # specifications & complete example repository
 │   ├── requirements.md             # checklist of invariants & features
 │   ├── architecture.md             # crate boundaries, IR, storage layout, uploads, P2P
+│   ├── contracts.md                # public APIs, direct dependencies and a run trace
 │   ├── language.md                 # full `.tlane` syntax, types, codegen rules & EBNF
 │   ├── cli.md                      # 26-command CLI spec & end-to-end flows
 │   ├── project.md                  # repo/workspace layout, 3-layer config, workflow (this file)
@@ -125,21 +126,27 @@ tensorlane/
 │   ├── performance.md              # request ownership, speed limits and rollback rules
 │   ├── audit/                      # requirements and CLI evidence tables
 │   └── example/                    # complete showcase repo (`tl.toml`, `types.tlane`, `pipeline.tlane`, codegen types, ops; lockfiles/media fixtures omitted)
+├── contracts/                      # shared test inputs and expected results
 ├── crates/
-│   ├── tl-core/                    # Layer 0: IDs, DesiredGraph, ExecutionPlan, UnitKey/ArtifactId, traits (incl. SqlLogicalValidator)
+│   ├── tl-core/                    # errors, hashing, ordered collections and path validation
+│   ├── tl-source/                  # immutable Vfs and in-memory snapshots
+│   ├── tl-graph/                   # DesiredGraph, SourceMap, schema, lineage and port IDs
+│   ├── tl-run/                     # run, store, commit, artifact and revision identities
+│   ├── tl-work/                    # unit keys, versions, checkpoints, stages and telemetry
+│   ├── tl-job/                     # assignments, worker IDs, leases, receipts and events
 │   ├── tl-lang/                    # Layer 1 (pure): lexer, parser, sqlparser, .py/.rs AST, codegen, typecheck, lsp
-│   ├── tl-plan/                    # Layer 1 (pure): 2-step derive_keys/finalize_plan, lineage/snapshot hashes
+│   ├── tl-plan/                    # target binding, probe types, resolved state, ExecutionPlan
 │   ├── tl-repo/                    # Layer 1 (I/O): 1:1 GitVfs::at_commit, shadow refs/tl/runs/*, @deps, [deps.override], Git keep-refs
 │   ├── tl-storage/                 # Layer 1 (I/O): Local/S3/R2/GCS/HTTP/InMemory, multipart, MintPartUrls, CAS
 │   ├── tl-net/                     # Layer 1 (I/O): wire frames, memfd, Unix, TCP+TLS, credit fc, relay
-│   ├── tl-gc/                      # Layer 2: pure plan_gc() + owning-coord apply_gc() (JSON-only)
-│   ├── tl-store/                   # Layer 2: physical storage firewall, Parquet/52B blobs, 1->N range index, sync
-│   ├── tl-sql/                     # Layer 2: DataFusion context, SqlLogicalValidator impl, 13 sys tables
+│   ├── tl-gc/                      # inventory, pure plan_gc, exclusive Reclaimer contract
+│   ├── tl-store/                   # manifests, refs, catalog, artifact layout, publication and sync
+│   ├── tl-sql/                     # schema-only Logical contract, DataFusion engine, 13 sys tables
 │   ├── tl-exec/                    # Layer 2: shape state machines + uniform OpNode driver via WorkerCall
 │   ├── tl-coord/                   # Layer 2: pure select_node() + Stage-3 Run, PlanStale CAS, worker leases
 │   ├── tl-node/                    # Layer 3: uv + cache/builds/ pools, cgroups/OOM, NVMe TinyLFU, FUSE
 │   ├── tl-server/                  # Layer 3: hosts one coord per store, Git, HTTP, registry, control/, tokens, UI
-│   └── tl-cli/                     # Layer 4: single static `tl` binary + local host launcher
+│   └── tl-cli/                     # project and node assembly, command inputs and presentation
 ├── py/                             # Python worker + thin SDK (`open`, `append`/`upsert`/`delete`, `plan`/`run`/`sql`/`status`/`wait`/`cancel`)
 ├── rs-worker/                      # Rust op SDK (plain `pub fn` ops, RecordBatch in/out, Blob range, CUDA refs)
 ├── ui/                             # static Workbench HTML/CSS/JS compiled into `tl`
@@ -148,12 +155,15 @@ tensorlane/
 └── scripts/                        # crate, size, proof and evidence checks
 ```
 
-Rust integration tests live in each crate’s `tests/` directory, including CLI end-to-end tests under `crates/tl-cli/tests/`. The Python tests are in `py/tests/` and the browser tests are in `ui/tests/`.
+Rust integration tests live in each crate’s `tests/` directory. The [assembly tests](../crates/tl-cli/tests/assembly.rs) exercise local and hosted wiring. The built-binary tests below require the runtime milestones. Python tests live in `py/tests/` and browser tests in `ui/tests/`.
 
 ### Vertical Implementation Order (8 Milestones)
+
+Build the value contracts with their first consumers. `tl-source` and `tl-graph` support the compiler, `tl-run` and `tl-work` support planning, and `tl-job` supplies journal records and worker messages. The milestones below cover the implementations that use them.
+
 1. **`tl-core` → `tl-lang`:** `<1s` pure test loop over `InMemoryVfs`; full-repo parse across all `.tlane` + `.py`/`.rs` imports (`N` graphs, per-file `(path, var)` `SourceMap`), format, codegen/check, and lower `docs/example/` to `DesiredGraph`.
 2. **`tl-plan` → `tl-repo` → minimal `tl-cli`:** pure 2-step planner (`lineage_hash`/`snapshot_hash`, `plan_hash`, `WorkVolume::Dynamic`) + `GitVfs::at_commit` / `refs/tl/runs/*`; full-repo `tl check`/`fmt`/`lsp` (`semanticTokens`) + `editors/tree-sitter-tlane/` work on real repos.
-3. **`tl-storage` → `tl-store` → `tl-sql`:** physical firewall + Parquet/52B blobs + DataFusion (`tl sql` live + `SqlLogicalValidator`).
+3. **`tl-storage` → `tl-store` → `tl-sql`:** physical firewall + Parquet/52B blobs + DataFusion (`tl sql` live and `Logical::validate_view` bound to `lang::SqlLogicalValidator`).
 4. **`tl-net` (local) → `tl-exec` (core) → `py/` + `rs-worker/` → `tl-node` (local) → `tl-coord` → `tl-cli`:** usable local Mode A (`Input`/`Sql`/`Union`/`1->1`/`Source`, `memfd`, detached host, `tl plan`/`run`/`retry`/`status`).
 5. **`tl-exec` + `tl-node` (streaming):** `1->N`, `N->1`/`N->M` checkpoints, `loop`, `actor`, `follow`, `cache/index/`, `store = "auto"`.
 6. **`tl-gc`:** pure `plan_gc` + single-owner `apply_gc` (`gc/tombstones/` + orphan grace) + negative-proof TOCTOU/orphan tests.
@@ -169,7 +179,7 @@ Use one suite of scenarios and assertions for both deployments. Vary only servic
 | 4 | Start the shared suite against the built `tl` and its detached host. Exercise job assignment and completion through the node interface. In a separate transport test, round-trip the same typed requests, replies, errors and events through `tl-net` with non-default fields such as ordered cache rules and an expected plan hash. Verify the receiving handler sees every field. |
 | 5–6 | Extend those cases to every compute shape, actors, loops, `follow`, retries, checkpoints, pins and GC as they land. |
 | 7 | Replay the entire shared suite through the built CLI, a real `tl server` and a separately joined `tl node` over TLS. Use separate filesystems and caches. Make the client checkout inaccessible to both server and node. Verify the worker ran the pushed snapshot on the assigned node with scoped storage access. Disconnect the sole node, submit uncached work and verify the server cannot silently run it locally. |
-| 8 and later changes | Run affected cases in both deployments in CI. Require both results for each shared case before release, including SDK and Workbench operations. Missing, skipped or failing remote cases block release. |
+| 8 and later changes | Run affected cases in both deployments. Require both results for each shared case before release, including SDK and Workbench operations. Missing, skipped or failing remote cases block release. |
 
 Use the same committed source contents, locks, inputs and equivalent initial store state. Run real Python and Rust operations. Compare selected work, cache decisions, output rows and schemas, anonymous lineage, error categories, exit codes and branch outcomes. Check each run's unique Git commit independently. Compare plan hashes only with identical planner inputs.
 

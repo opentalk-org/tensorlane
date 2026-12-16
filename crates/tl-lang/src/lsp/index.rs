@@ -1,4 +1,4 @@
-use super::*;
+use super::{Expr, Item, Kind, Map, Result, Schema, Set, SourceMap, Token, TypeSpec, Value, runtime, syntax};
 
 pub(super) struct Definition {
     pub file: String,
@@ -15,7 +15,7 @@ pub(super) struct Index {
     pub tune: Set<usize>,
 }
 fn ty(t: &TypeSpec) -> String {
-    use TypeSpec::*;
+    use TypeSpec::{Blob, Bool, Bytes, Float, Int, List, Named, Nullable, Str, Tensor, Timestamp};
     match t {
         Str => "str".into(),
         Int => "int".into(),

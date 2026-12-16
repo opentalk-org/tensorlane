@@ -1,4 +1,4 @@
-use super::*;
+use super::{Repo, Result, Signature, basename, invalid, parent, repo_path, root, rstypes};
 use quote::ToTokens;
 use syn::{
     Expr, Lit, LitStr, Meta,

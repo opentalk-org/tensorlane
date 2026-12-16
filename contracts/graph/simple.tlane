@@ -1,0 +1,5 @@
+from "ops.py" import twice
+
+let numbers = [2, 4]
+let result = twice(numbers.value)
+tune result { batch_size = 8 }

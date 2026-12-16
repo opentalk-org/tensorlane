@@ -1,6 +1,6 @@
 //! A single compilation owns the listing, source bytes and parsed modules.
 //! Import reachability and symbol hashes still belong to each inspection.
-use super::*;
+use super::{Error, Map, Result, Vfs, invalid, python, repo_path};
 use std::cell::OnceCell;
 
 type Parsed<T> = OnceCell<Box<Result<T>>>;

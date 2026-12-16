@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
-use tl_core::*;
-use tl_lang::lsp::*;
+use tl_core::Map;
+use tl_lang::{capabilities, editor_request as request};
+use tl_source::{InMemoryVfs, Vfs};
 
 fn sources() -> InMemoryVfs {
     let mut vfs = InMemoryVfs::default();

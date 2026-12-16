@@ -1,5 +1,7 @@
 //! Static op inspection. All source bytes, including locked dependencies, come from the VFS.
-use tl_core::*;
+use tl_core::{Error, Hash, Map, Result, Set, digest, invalid, repo_path};
+use tl_graph::{Runtime, TypeSpec};
+use tl_source::Vfs;
 
 mod sources;
 pub use sources::SourceCache;
@@ -28,6 +30,7 @@ pub struct Signature {
     pub yields: bool,
 }
 
+#[cfg(test)]
 pub fn inspect(vfs: &dyn Vfs, file: &str, symbol: &str) -> Result<Signature> {
     inspect_in(&Sources::new(vfs)?, file, symbol)
 }
@@ -69,6 +72,7 @@ pub(crate) fn inspect_in(vfs: &Sources<'_>, file: &str, symbol: &str) -> Result<
 }
 
 /// Check boundary rules in helpers, manifests and scripts even without a direct import.
+#[cfg(test)]
 pub fn validate_sources(vfs: &dyn Vfs) -> Result<()> {
     validate_in(&Sources::new(vfs)?)
 }

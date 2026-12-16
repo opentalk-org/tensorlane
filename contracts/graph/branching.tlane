@@ -1,0 +1,5 @@
+from "ops.py" import expand, total
+
+let numbers = [2, 4]
+let expanded = expand(numbers.value)
+let reduced = total(stream(numbers))

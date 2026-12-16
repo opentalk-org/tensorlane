@@ -1,0 +1,87 @@
+{
+  "base": {
+    "base_git_sha": null,
+    "blob_overflow": null,
+    "blob_refs": [],
+    "branch": "",
+    "created_at": 0,
+    "deps_overridden": false,
+    "dirty_worktree": false,
+    "eviction_epoch": 0,
+    "git_sha": "",
+    "id": "",
+    "keep_map": {},
+    "metrics": {},
+    "nodes": {},
+    "ops": {},
+    "origin_stores": {},
+    "parent": null,
+    "run_id": "",
+    "run_message": "",
+    "segments": [],
+    "status": "",
+    "targets": []
+  },
+  "cached": 0,
+  "epoch": 3,
+  "plan_hash": "8df1825d658c1539688b6c751bc52e17273018a549551c3a44e6cadf032cc995",
+  "probe_artifacts": [],
+  "stages": [
+    {
+      "canonical_op_hash": "b55fdd0475dba529025887ac6a26473641f2c0de8eb611278b05ade927c6e317",
+      "checkpoints": {},
+      "lineage_hash": "ba747f24b7640b704aa681856cfb7aa91819a5055fb64581612dfd75485334a3",
+      "mask": "None",
+      "node_id": "ba747f24b7640b704aa681856cfb7aa91819a5055fb64581612dfd75485334a3",
+      "row_filter": "All",
+      "volume": {
+        "Exact": {
+          "chunks": 1,
+          "rows_upper_bound": 2
+        }
+      },
+      "work": "Source"
+    },
+    {
+      "canonical_op_hash": "118c99e7b52d7f49c29f31a90e07b2643e9cee63f1cbd9e32fd1ee076ab575d4",
+      "checkpoints": {},
+      "lineage_hash": "f8c95ddd44200ceaf1e98b66c723496a129837b6d01e94df92d7dbb039a643d1",
+      "mask": "None",
+      "node_id": "f8c95ddd44200ceaf1e98b66c723496a129837b6d01e94df92d7dbb039a643d1",
+      "row_filter": "All",
+      "volume": {
+        "Exact": {
+          "chunks": 1,
+          "rows_upper_bound": 2
+        }
+      },
+      "work": {
+        "Chunked": [
+          {
+            "artifact": null,
+            "hash": "ba747f24b7640b704aa681856cfb7aa91819a5055fb64581612dfd75485334a3",
+            "mask": null,
+            "overlay": null,
+            "rows": 2,
+            "selection": [],
+            "writer": null
+          }
+        ]
+      }
+    }
+  ],
+  "states": {
+    "ba747f24b7640b704aa681856cfb7aa91819a5055fb64581612dfd75485334a3": "New",
+    "f8c95ddd44200ceaf1e98b66c723496a129837b6d01e94df92d7dbb039a643d1": {
+      "Stale": [
+        "UpstreamChanged"
+      ]
+    }
+  },
+  "targets": [
+    {
+      "node": "f8c95ddd44200ceaf1e98b66c723496a129837b6d01e94df92d7dbb039a643d1",
+      "port": null
+    }
+  ]
+}

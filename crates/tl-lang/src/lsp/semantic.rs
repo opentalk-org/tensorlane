@@ -1,4 +1,4 @@
-use super::*;
+use super::{Kind, Result, Text, Token, Value, digest, index, json, name_at, syntax};
 use sqlparser::{
     dialect::GenericDialect,
     keywords::{Keyword, RESERVED_FOR_TABLE_ALIAS},
@@ -97,7 +97,10 @@ impl Encoder<'_> {
     }
 }
 fn keyword(k: Keyword) -> bool {
-    use Keyword::*;
+    use Keyword::{
+        AND, AS, ASC, BETWEEN, BY, CASE, DESC, DISTINCT, ELSE, EXISTS, FALSE, IN, IS, LIKE, NOT, NULL, OR,
+        OVER, SELECT, THEN, TRUE, WHEN,
+    };
     RESERVED_FOR_TABLE_ALIAS.contains(&k)
         || matches!(
             k,

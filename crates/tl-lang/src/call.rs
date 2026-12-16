@@ -1,5 +1,9 @@
-use super::*;
-use TypeSpec::*;
+use super::{
+    ActorId, ActorSpec, Arg, Binding, CallSpec, Compiler, ComputeShape, Expr, Field, InputRef, Item, Map,
+    OpKind, OpNode, PersistMode, Result, Set, Site, TypeSpec, digest, index, invalid, leaf, lineage,
+    physical, runtime, split, strip, value,
+};
+use TypeSpec::{List, Named, Str};
 use leaf::{Param, Signature};
 #[derive(Default)]
 pub struct Args {
@@ -229,7 +233,7 @@ impl Compiler<'_> {
         call.args = self.arguments(file, &sig.params, args, &mut ctx).map_err(|e| e.context(n))?;
         call.key = key;
         let stream = sig.params.iter().any(|p| p.stream);
-        use ComputeShape::*;
+        use ComputeShape::{Expand1ToN, ManyToMany, Map1To1, Reduce, Source};
         let shape = match (stream, sig.yields) {
             (true, true) => ManyToMany,
             (true, false) => Reduce,

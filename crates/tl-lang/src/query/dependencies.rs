@@ -1,7 +1,10 @@
 //! Collect possible column references before binding a source. This avoids
 //! descending into unrelated computed columns that can themselves use the
 //! view being compiled. Exact resolution and pruning happen in scope.rs.
-use super::*;
+use super::{
+    ControlFlow, Expr, JoinConstraint, JoinOperator, Map, ObjectNamePart, Result, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, Set, TableFactor, Token, Visit, Visitor, interpolate, statement,
+};
 
 #[derive(Default)]
 pub(crate) struct Dependencies {
@@ -55,7 +58,7 @@ impl Visitor for Dependencies {
             self.relation(&t.relation);
             for join in &t.joins {
                 self.relation(&join.relation);
-                use JoinOperator::*;
+                use JoinOperator::{FullOuter, Inner, Join, Left, LeftOuter, Right, RightOuter};
                 if let Join(c) | Left(c) | LeftOuter(c) | Right(c) | RightOuter(c) | Inner(c) | FullOuter(c) =
                     &join.join_operator
                     && let JoinConstraint::Using(keys) = c

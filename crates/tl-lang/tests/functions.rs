@@ -1,5 +1,7 @@
-use tl_core::*;
+use tl_core::Result;
+use tl_graph::{DesiredGraph, InputSpec, OpKind, SourceMap};
 use tl_lang::compile;
+use tl_source::InMemoryVfs;
 
 fn graph(source: &str) -> Result<(DesiredGraph, SourceMap)> {
     let mut repo = InMemoryVfs::default();

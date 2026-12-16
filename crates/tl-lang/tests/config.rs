@@ -1,5 +1,6 @@
-use tl_core::*;
-use tl_lang::config::*;
+use tl_core::digest;
+use tl_lang::{Lock, Pin, lock, parse_manifest as parse, read_manifest as read};
+use tl_source::{InMemoryVfs, Vfs};
 
 const EXAMPLE: &str = include_str!("../../../docs/example/tl.toml");
 fn fixture() -> InMemoryVfs {
@@ -37,7 +38,7 @@ fn config_defaults_and_example() {
     let cfg = read(&repo).unwrap();
     assert_eq!(cfg.run["eval"].targets, ["pipeline.tlane:eval_report"]);
     assert!(cfg.run["quick"].cache.as_deref().unwrap().starts_with("REFRESH"));
-    assert_eq!(cfg.deps["audio_prep"].store, Some(toml::Value::Boolean(true)));
+    assert_eq!(cfg.deps["audio_prep"].store, Some(tl_lang::DependencyStore::Enabled(true)));
     assert_eq!(lock(&repo, &cfg).unwrap().deps["utils"].rev, "v1.4.0");
     assert_eq!(cfg.python.unwrap().lockfile, "uv.lock");
 }

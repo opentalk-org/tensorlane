@@ -1,6 +1,8 @@
 //! Check macro bodies before expansion. Full typing needs concrete arguments,
 //! but symbol resolution and non-recursion must hold even for uncalled macros.
-use super::*;
+use super::{
+    Binding, Expr, Index, Item, Map, Result, Set, TypeSpec, invalid, names, query, runtime, split, strip,
+};
 
 impl Index {
     pub fn check_functions(&self) -> Result<()> {
@@ -110,7 +112,9 @@ impl Check<'_> {
     }
 
     fn expr(&mut self, scope: &Set<String>, e: &Expr) -> Result<()> {
-        use Expr::*;
+        use Expr::{
+            Binary, Call, List, Literal, Loop, Port, Record, Ref, Spread, Sql, Table, Tuple, Version,
+        };
         match e {
             Literal(_) => (),
             Ref(name) => self.reference(scope, name)?,

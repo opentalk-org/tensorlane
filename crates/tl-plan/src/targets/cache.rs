@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    CacheRule, ComputeShape, DesiredGraph, InputRef, Map, NodeId, OpKind, OpNode, Result, Set, SourceMap,
+    TargetPort, error, named, repo_path, statements,
+};
 use statements::Statement;
 
 // Index only logical identities. In particular, do not pair unrelated calls by
@@ -211,7 +214,7 @@ pub fn cache_rules(
     base: Option<(&DesiredGraph, &SourceMap)>,
     targets: &[TargetPort],
 ) -> Result<Vec<CacheRule>> {
-    let ids = crate::closure(graph, targets)?;
+    let ids = crate::planning::closure(graph, targets)?;
     let now = Scope::new(graph, map, &ids);
     let old = base.map(|(g, m)| Scope::new(g, m, g.nodes.keys()));
     let mut out = vec![];

@@ -1,6 +1,7 @@
 //! Tensorlane concrete syntax. The parser also records layout boundaries for the
 //! formatter, so comments and inline SQL remain byte-for-byte source text.
-use tl_core::*;
+use tl_core::{Error, Map, Result, Set, invalid};
+use tl_graph::{Field, Schema, TypeSpec};
 
 mod expr;
 mod fmt;

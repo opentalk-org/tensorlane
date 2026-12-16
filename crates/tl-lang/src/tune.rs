@@ -1,5 +1,8 @@
 //! Merge operational hints only after semantic hashes and call-site bindings exist.
-use super::*;
+use super::{
+    ActorId, Compiler, ComputeShape, DesiredGraph, Index, Item, Map, Modules, NodeId, OpKind, OpNode,
+    PersistMode, Result, Set, Site, TuneHints, invalid, key, split,
+};
 use serde_json::Value;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]

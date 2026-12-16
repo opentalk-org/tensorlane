@@ -1,4 +1,9 @@
-use super::*;
+use super::{
+    Analysis, Expr, Field, GroupByExpr, Ident, JoinConstraint, JoinOperator, Map, NamedWindowDefinition,
+    NamedWindowExpr, ObjectName, ObjectNamePart, Query, Result, Schema, SelectItem,
+    SelectItemQualifiedWildcardKind, Set, SetExpr, Source, TableAlias, TableFactor, TableWithJoins, TypeSpec,
+    invalid,
+};
 
 struct Table {
     alias: String,
@@ -83,7 +88,7 @@ impl Analysis<'_> {
             for join in &mut r.joins {
                 self.complex = true;
                 self.relation(&mut join.relation, &mut scope)?;
-                use JoinOperator::*;
+                use JoinOperator::{CrossJoin, FullOuter, Inner, Join, Left, LeftOuter, Right, RightOuter};
                 let constraint = match &mut join.join_operator {
                     Inner(c) | Join(c) | Left(c) | LeftOuter(c) => c,
                     Right(c) | RightOuter(c) | FullOuter(c) | CrossJoin(c) => {
@@ -205,7 +210,7 @@ impl Analysis<'_> {
         let mut fields = Vec::new();
         let mut aliases = Map::new();
         for item in items {
-            use SelectItem::*;
+            use SelectItem::{ExprWithAlias, QualifiedWildcard, UnnamedExpr, Wildcard};
             let (expr, name) = match item {
                 Wildcard(_) => {
                     self.expand(None, &mut fields)?;

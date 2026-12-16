@@ -1,5 +1,4 @@
-// Complete Tensorlane pipeline showcase (`docs/example/pipeline.tlane`).
-// Demonstrates every `.tlane` language & `tl.toml` feature in one structured repository.
+// Audio and training pipeline. See review.tlane for a separate graph and reports.tlane for SQL.
 
 // ============================================================================
 // 1. Imports (canonical grouping: local .tlane -> @dep .tlane -> local .py/.rs -> @alias -> pkg)
@@ -101,7 +100,7 @@ let rl_prompts = [
 fn audio_qc_stage(src, min_duration) {
   // Form 3: derived table with `from` inside `{ ... }` (Rust `1->N` VAD op -> `AudioClip`)
   let clips = {
-    from vad_segment(src.path, src.speaker, min_duration_s = min_duration)
+    from[key = "id"] vad_segment(src.path, src.speaker, min_duration_s = min_duration)
 
     // `store = "auto"` auto-routes large single-consumer 1->1 intermediates; `temp` forces ephemeral P2P
     pcm                    = decode_pcm(clips.audio)
@@ -220,6 +219,7 @@ let all_metrics = [...models.*.metrics, ...sft_metrics, ...rl.grpo_split[MetricR
 
 // Time-travel version reference (`@tag`) + cross-version SQL diff (incl. `_source`)
 let baseline_metrics = all_metrics@v1
+let previous_policy = rl.grpo_split[CheckpointRecord]@"experiments/baseline"
 
 let metric_delta = sql`
   SELECT
@@ -261,5 +261,12 @@ tune embedder, reward_scorer { profile = "gpu", batch_size = 64, concurrency = 2
 tune reward_scorer           { memory = 24GB, replicas = 2 }
 tune transcribe              { profile = "io", concurrency = 32, cost_per_1k_rows = 2.50 }
 tune decode_pcm              { store = "auto" }
+tune audio_clips.embedding   { disk_cache = "off", store = true }
 tune rl                      { keep_checkpoints = 5 }
+tune rl.grpo_split           { timeout = 2h }
+tune rl.rollouts.reward      { retries = 4 }
+tune models.*                { timeout = 1h }
+tune models.*.embedder       { batch_size = 32 }
+tune bge.*                   { disk_cache = "pin" }
 tune bge.embedder            { batch_size = 16 } // override imported `models/bge.tlane` locally
+tune bge.embeddings.vec      { concurrency = 4 }

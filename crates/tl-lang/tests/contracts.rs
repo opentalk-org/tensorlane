@@ -1,4 +1,7 @@
-use tl_lang::*;
+use tl_core::{Error, Map, Result};
+use tl_graph::{Field, Schema, TypeSpec};
+use tl_lang::{Frontend, SqlLogicalValidator, analyze, compile};
+use tl_source::InMemoryVfs;
 
 fn repo(src: &str) -> InMemoryVfs {
     let mut repo = InMemoryVfs::default();
@@ -84,7 +87,7 @@ fn validation_retains_the_original_error_category_and_context() {
         }
     }
     let v = repo("let a=[1] let b=sql`SELECT value FROM ${a}`");
-    let error = Frontend.compile(&v, &Reject).unwrap_err();
+    let error = Frontend::new(Reject).compile(&v).unwrap_err();
     assert!(matches!(error, Error::Schema(_)));
     assert!(error.to_string().contains("sets#a.tlane:b"));
 }
@@ -112,9 +115,9 @@ fn checked_sql_uses_the_logical_schema_and_preview_is_explicit() -> Result<()> {
         }
     }
     let v = repo("let a=[1] let b=sql`SELECT value + 1.5 AS x FROM ${a}`");
-    assert!(matches!(compile_with(&v, None), Err(Error::Schema(_))));
+    assert!(matches!(compile(&v), Err(Error::Schema(_))));
     assert!(analyze(&v)?.map.tables.contains_key("sets#a.tlane:b"));
-    let (_, map) = Frontend.compile(&v, &Logical)?;
+    let (_, map) = Frontend::new(Logical).compile(&v)?;
     assert_eq!(map.tables["sets#a.tlane:b"].schema[0].ty, TypeSpec::Float);
     Ok(())
 }

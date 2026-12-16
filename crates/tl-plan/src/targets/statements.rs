@@ -1,4 +1,4 @@
-use super::*;
+use super::{Result, error};
 
 pub(super) enum Statement<'a> {
     Keep { undo: bool, selectors: Vec<&'a str> },

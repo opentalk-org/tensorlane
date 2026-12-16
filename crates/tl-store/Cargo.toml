@@ -1,0 +1,19 @@
+[package]
+name = "tl-store"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+tl-plan.workspace = true
+tl-gc.workspace = true
+tl-core.workspace = true
+tl-graph.workspace = true
+tl-job.workspace = true
+tl-run.workspace = true
+tl-work.workspace = true
+tl-storage.workspace = true
+arrow-array.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

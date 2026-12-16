@@ -1,0 +1,303 @@
+{
+  "actors": {},
+  "nodes": {
+    "b192f813f7e3c7d52f7d5df72fcaac9cb14238e729f9d7037db82bd52aa5e48f": {
+      "actors": [],
+      "hints": {
+        "keep_checkpoints": "2"
+      },
+      "id": "b192f813f7e3c7d52f7d5df72fcaac9cb14238e729f9d7037db82bd52aa5e48f",
+      "inputs": {
+        "0": {
+          "column": null,
+          "node": "c6339902f6181d491388ddfe216c1ba8afc18086e7538bcaef4d2f181ac7bb29",
+          "port": null
+        },
+        "1": {
+          "column": 0,
+          "node": "c6339902f6181d491388ddfe216c1ba8afc18086e7538bcaef4d2f181ac7bb29",
+          "port": null
+        }
+      },
+      "kind": {
+        "Loop": {
+          "bindings": {
+            "exports": {
+              "0": {
+                "columns": [
+                  {
+                    "column": 0,
+                    "node": "2fdc16bc85a36de75292911084e9f2bb046415588955984a6e9f30557417a542",
+                    "port": null
+                  }
+                ],
+                "row": {
+                  "column": null,
+                  "node": "2fdc16bc85a36de75292911084e9f2bb046415588955984a6e9f30557417a542",
+                  "port": null
+                }
+              },
+              "1": {
+                "columns": [
+                  {
+                    "column": 0,
+                    "node": "b136f0ccdd79ee5a9d5c767e03c5b71eb1f37d8888e6ee8a41e80f9a98943646",
+                    "port": null
+                  }
+                ],
+                "row": {
+                  "column": null,
+                  "node": "b136f0ccdd79ee5a9d5c767e03c5b71eb1f37d8888e6ee8a41e80f9a98943646",
+                  "port": null
+                }
+              },
+              "2": {
+                "columns": [
+                  {
+                    "column": 0,
+                    "node": "33b5d021648d66468a39c12effd17926c21f1ed420ba9d9bc2559cb9aafa60eb",
+                    "port": null
+                  }
+                ],
+                "row": {
+                  "column": null,
+                  "node": "33b5d021648d66468a39c12effd17926c21f1ed420ba9d9bc2559cb9aafa60eb",
+                  "port": null
+                }
+              }
+            },
+            "feedback": [
+              {
+                "column": null,
+                "node": "2fdc16bc85a36de75292911084e9f2bb046415588955984a6e9f30557417a542",
+                "port": null
+              }
+            ],
+            "stop_inputs": {
+              "$1.0": {
+                "column": 0,
+                "node": "b136f0ccdd79ee5a9d5c767e03c5b71eb1f37d8888e6ee8a41e80f9a98943646",
+                "port": null
+              }
+            }
+          },
+          "body": {
+            "actors": {},
+            "nodes": {
+              "2fdc16bc85a36de75292911084e9f2bb046415588955984a6e9f30557417a542": {
+                "actors": [],
+                "hints": {},
+                "id": "2fdc16bc85a36de75292911084e9f2bb046415588955984a6e9f30557417a542",
+                "inputs": {
+                  "0": {
+                    "column": null,
+                    "node": "c6339902f6181d491388ddfe216c1ba8afc18086e7538bcaef4d2f181ac7bb29",
+                    "port": null
+                  },
+                  "0.0": {
+                    "column": 0,
+                    "node": "c6339902f6181d491388ddfe216c1ba8afc18086e7538bcaef4d2f181ac7bb29",
+                    "port": null
+                  },
+                  "1": {
+                    "column": null,
+                    "node": "33b5d021648d66468a39c12effd17926c21f1ed420ba9d9bc2559cb9aafa60eb",
+                    "port": null
+                  },
+                  "1.0": {
+                    "column": 0,
+                    "node": "33b5d021648d66468a39c12effd17926c21f1ed420ba9d9bc2559cb9aafa60eb",
+                    "port": null
+                  }
+                },
+                "kind": "Union",
+                "op_hash": "e090196716f5a0f86ecb0414f3f6301a9d16b43a6f8b02eab9eb7105864d691a",
+                "outputs": {
+                  "": [
+                    {
+                      "key": false,
+                      "name": "value",
+                      "ty": "Int"
+                    }
+                  ]
+                },
+                "persist": "Stored"
+              },
+              "33b5d021648d66468a39c12effd17926c21f1ed420ba9d9bc2559cb9aafa60eb": {
+                "actors": [],
+                "hints": {},
+                "id": "33b5d021648d66468a39c12effd17926c21f1ed420ba9d9bc2559cb9aafa60eb",
+                "inputs": {
+                  "pos:0": {
+                    "column": 0,
+                    "node": "b136f0ccdd79ee5a9d5c767e03c5b71eb1f37d8888e6ee8a41e80f9a98943646",
+                    "port": null
+                  }
+                },
+                "kind": {
+                  "Compute": {
+                    "call": {
+                      "args": {
+                        "pos:0": {
+                          "Slot": "pos:0"
+                        }
+                      },
+                      "constructor": {},
+                      "file": "ops.py",
+                      "key": null,
+                      "symbol": "twice"
+                    },
+                    "runtime": "Python",
+                    "shape": "Map1To1"
+                  }
+                },
+                "op_hash": "118c99e7b52d7f49c29f31a90e07b2643e9cee63f1cbd9e32fd1ee076ab575d4",
+                "outputs": {
+                  "": [
+                    {
+                      "key": false,
+                      "name": "value",
+                      "ty": "Int"
+                    }
+                  ]
+                },
+                "persist": "Stored"
+              },
+              "a8f960bd539e3e27105b49827dfc787264f951efbc664e13f1735a485b5122b6": {
+                "actors": [],
+                "hints": {},
+                "id": "a8f960bd539e3e27105b49827dfc787264f951efbc664e13f1735a485b5122b6",
+                "inputs": {
+                  "seed": {
+                    "column": null,
+                    "node": "c6339902f6181d491388ddfe216c1ba8afc18086e7538bcaef4d2f181ac7bb29",
+                    "port": null
+                  },
+                  "seed.0": {
+                    "column": 0,
+                    "node": "c6339902f6181d491388ddfe216c1ba8afc18086e7538bcaef4d2f181ac7bb29",
+                    "port": null
+                  }
+                },
+                "kind": {
+                  "Input": {
+                    "Feedback": 0
+                  }
+                },
+                "op_hash": "768d12f9bc15be631ca7add46f420f3705d0ea89d143359f7805ca25c5e99ba6",
+                "outputs": {
+                  "": [
+                    {
+                      "key": false,
+                      "name": "value",
+                      "ty": "Int"
+                    }
+                  ]
+                },
+                "persist": "Ephemeral"
+              },
+              "b136f0ccdd79ee5a9d5c767e03c5b71eb1f37d8888e6ee8a41e80f9a98943646": {
+                "actors": [],
+                "hints": {},
+                "id": "b136f0ccdd79ee5a9d5c767e03c5b71eb1f37d8888e6ee8a41e80f9a98943646",
+                "inputs": {
+                  "pos:0": {
+                    "column": 0,
+                    "node": "a8f960bd539e3e27105b49827dfc787264f951efbc664e13f1735a485b5122b6",
+                    "port": null
+                  }
+                },
+                "kind": {
+                  "Compute": {
+                    "call": {
+                      "args": {
+                        "pos:0": {
+                          "Stream": [
+                            {
+                              "Slot": "pos:0"
+                            },
+                            {}
+                          ]
+                        }
+                      },
+                      "constructor": {},
+                      "file": "ops.py",
+                      "key": null,
+                      "symbol": "total"
+                    },
+                    "runtime": "Python",
+                    "shape": "Reduce"
+                  }
+                },
+                "op_hash": "c87030b068d2fe5893476b996905fc52ef133851e9f216b3efb41744a7fb34e7",
+                "outputs": {
+                  "": [
+                    {
+                      "key": false,
+                      "name": "value",
+                      "ty": "Int"
+                    }
+                  ]
+                },
+                "persist": "Stored"
+              }
+            }
+          },
+          "max_iters": 3,
+          "stop_cond": "($1.0 >= 7)"
+        }
+      },
+      "op_hash": "d2ca4869be9c38900ea9e8e3aa99b787dcef4627a2adf4b84d82b9aab82e6e97",
+      "outputs": {
+        "0": [
+          {
+            "key": false,
+            "name": "value",
+            "ty": "Int"
+          }
+        ],
+        "1": [
+          {
+            "key": false,
+            "name": "value",
+            "ty": "Int"
+          }
+        ],
+        "2": [
+          {
+            "key": false,
+            "name": "value",
+            "ty": "Int"
+          }
+        ]
+      },
+      "persist": "Stored"
+    },
+    "c6339902f6181d491388ddfe216c1ba8afc18086e7538bcaef4d2f181ac7bb29": {
+      "actors": [],
+      "hints": {},
+      "id": "c6339902f6181d491388ddfe216c1ba8afc18086e7538bcaef4d2f181ac7bb29",
+      "inputs": {},
+      "kind": {
+        "Input": {
+          "Inline": [
+            [
+              "1"
+            ]
+          ]
+        }
+      },
+      "op_hash": "2f374a431486d3cc6dd96f7416b55fc0ccf72ec0abb2b7b19d4eb826e3c15001",
+      "outputs": {
+        "": [
+          {
+            "key": false,
+            "name": "value",
+            "ty": "Int"
+          }
+        ]
+      },
+      "persist": "Stored"
+    }
+  }
+}

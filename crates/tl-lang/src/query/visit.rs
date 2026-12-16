@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Analysis, BinaryOperator, ControlFlow, Error, Expr, Ident, ObjectNamePart, Query, Result, TypeSpec,
+    Value, VisitMut, VisitorMut, WindowType, invalid,
+};
 
 struct Rewrite<'a, 'b> {
     analysis: &'a mut Analysis<'b>,
@@ -90,7 +93,7 @@ impl Analysis<'_> {
     /// expressions. Standalone editor analysis only propagates source types
     /// and known result families. No SQL evaluation takes place here.
     pub(super) fn project_type(&mut self, e: &mut Expr) -> Result<TypeSpec> {
-        use TypeSpec::*;
+        use TypeSpec::{Bool, Float, Int, List, Nullable, Str};
         let input = self.rewrite(e)?;
         match e {
             Expr::Identifier(_) => (),

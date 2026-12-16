@@ -1,0 +1,22 @@
+[package]
+name = "tl-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tl-core.workspace = true
+tl-graph.workspace = true
+tl-run.workspace = true
+tl-source.workspace = true
+tl-lang.workspace = true
+tl-net.workspace = true
+tl-node.workspace = true
+tl-store.workspace = true
+tl-sql.workspace = true
+tl-coord.workspace = true
+tl-server.workspace = true
+
+[dev-dependencies]
+tl-job.workspace = true
+tl-plan.workspace = true
+serde_json.workspace = true

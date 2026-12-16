@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check the three Rust libraries. Use scripts/gate.sh for focused development checks.
+# Check the Rust workspace. Use scripts/gate.sh for focused development checks.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 logs="${TL_EVIDENCE:-$(mktemp -d)}"

@@ -1,4 +1,4 @@
-use super::*;
+use super::{Map, Param, Repo, Result, Runtime, Signature, TypeSpec, invalid, list, nullable};
 use quote::ToTokens;
 use syn::{FnArg, GenericArgument, Item, Pat, PathArguments, ReturnType, Type, UseTree, Visibility};
 
@@ -87,7 +87,7 @@ fn one(t: &Type) -> Result<&Type> {
 }
 
 fn ty(t: &Type, names: &Map<String, String>) -> Result<TypeSpec> {
-    use TypeSpec::*;
+    use TypeSpec::{Blob, Bool, Bytes, Float, Int, Named, Str, Tensor, Timestamp};
     let bad = || invalid(format!("unsupported or ungenerated Rust type {}", t.to_token_stream()));
     match t {
         Type::Reference(r) => ty(&r.elem, names),

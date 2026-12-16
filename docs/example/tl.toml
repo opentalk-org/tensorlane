@@ -26,3 +26,8 @@ profile   = "release"
 [run]
 eval  = { targets = ["pipeline.tlane:eval_report"] }
 quick = { targets = ["pipeline.tlane:enriched_prompts"], cache = "REFRESH pipeline.tlane:enriched_prompts WHERE length(text) < 200" }
+review = { branch = "review", targets = [
+  "review.tlane:inventory[WordCount]",
+  "review.tlane:selected.tokens",
+  "pipeline.tlane:bge.embeddings",
+] }

@@ -1,43 +1,12 @@
-use super::*;
-/// Check a project with simple SQL projections. Complex views require an
-/// injected logical validator via compile_with or CompilerHook.
-pub fn compile(vfs: &dyn Vfs) -> Result<(DesiredGraph, SourceMap)> {
-    compile_with(vfs, None)
-}
-
-pub struct Frontend;
-impl CompilerHook for Frontend {
-    fn compile(&self, vfs: &dyn Vfs, sql: &dyn SqlLogicalValidator) -> Result<(DesiredGraph, SourceMap)> {
-        compile_with(vfs, Some(sql))
-    }
-}
-pub fn compile_with(
-    vfs: &dyn Vfs,
-    sql: Option<&dyn SqlLogicalValidator>,
+use super::{
+    ActorId, Args, Binding, DesiredGraph, Expr, Field, Hash, Index, InputRef, Item, Map, NodeId, OpKind,
+    OpNode, PersistMode, PortRef, Result, Schema, Set, SourceMap, TypeSpec, codegen, config, invalid, key,
+    leaf, parse_in, query, split, value,
+};
+pub(crate) fn build(
+    vfs: &leaf::Sources<'_>,
+    sql: query::Validation<'_>,
 ) -> Result<(DesiredGraph, SourceMap)> {
-    build(&leaf::Sources::new(vfs)?, sql.into())
-}
-impl SourceCache {
-    pub fn compile(
-        &mut self,
-        vfs: &dyn Vfs,
-        sql: Option<&dyn SqlLogicalValidator>,
-    ) -> Result<(DesiredGraph, SourceMap)> {
-        self.with_sources(vfs, |sources| build(sources, sql.into()))
-    }
-}
-
-/// Editor analysis can inspect provisional types before SQL validation.
-pub struct Preview {
-    pub graph: DesiredGraph,
-    pub map: SourceMap,
-}
-pub fn analyze(vfs: &dyn Vfs) -> Result<Preview> {
-    let (graph, map) = build(&leaf::Sources::new(vfs)?, query::Validation::Preview)?;
-    Ok(Preview { graph, map })
-}
-
-fn build(vfs: &leaf::Sources<'_>, sql: query::Validation<'_>) -> Result<(DesiredGraph, SourceMap)> {
     let (modules, offsets) = parse_in(vfs)?;
     let cfg = config::read_in(vfs, &modules)?;
     for (p, s) in codegen::generate_in(vfs, &modules)? {

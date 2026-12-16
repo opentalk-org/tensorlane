@@ -2,7 +2,8 @@
 //! Machine overrides and store policies are deliberately absent from this schema.
 use crate::leaf::Sources;
 use serde::{Deserialize, Serialize};
-use tl_core::*;
+use tl_core::{Hash, Map, Result, digest, invalid, repo_path};
+use tl_source::Vfs;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -31,7 +32,14 @@ impl Default for Project {
 pub struct Dep {
     pub git: String,
     pub rev: String,
-    pub store: Option<toml::Value>,
+    pub store: Option<DependencyStore>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum DependencyStore {
+    Enabled(bool),
+    Named(String),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -96,14 +104,13 @@ fn github(s: &str) -> bool {
         .is_some_and(|(org, repo)| slug(org) && slug(repo))
 }
 
-fn store(s: &toml::Value) -> bool {
+fn store(s: &DependencyStore) -> bool {
     match s {
-        toml::Value::Boolean(_) => true,
-        toml::Value::String(s) => {
+        DependencyStore::Enabled(_) => true,
+        DependencyStore::Named(s) => {
             matches!(s.as_str(), "required" | "fallback")
                 || s.split_once(':').is_some_and(|(remote, project)| slug(remote) && slug(project))
         }
-        _ => false,
     }
 }
 

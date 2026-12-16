@@ -1,13 +1,20 @@
 //! Compile a pipeline view without opening a catalog. SQL names are useful for
 //! execution, but its identity uses a separate alpha-renamed syntax tree.
+use crate::SqlLogicalValidator;
 use sqlparser::{
-    ast::*,
+    ast::{
+        BinaryOperator, Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, NamedWindowDefinition,
+        NamedWindowExpr, ObjectName, ObjectNamePart, Query, Select, SelectItem,
+        SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Value,
+        Visit, VisitMut, Visitor, VisitorMut, WindowType,
+    },
     dialect::GenericDialect,
     parser::Parser,
     tokenizer::{Token, Tokenizer},
 };
 use std::ops::ControlFlow;
-use tl_core::{Map, Set, *};
+use tl_core::{Error, Map, Result, Set, digest, invalid};
+use tl_graph::{Field, OpKind, OpNode, PersistMode, PortRef, Schema, SqlSpec, TypeSpec, lineage};
 
 mod dependencies;
 pub(crate) use dependencies::dependencies;
@@ -159,11 +166,6 @@ pub enum Validation<'a> {
     Logical(&'a dyn SqlLogicalValidator),
     /// Infer provisional types for editor queries.
     Preview,
-}
-impl<'a> From<Option<&'a dyn SqlLogicalValidator>> for Validation<'a> {
-    fn from(value: Option<&'a dyn SqlLogicalValidator>) -> Self {
-        value.map_or(Self::Simple, Self::Logical)
-    }
 }
 pub fn lower(
     src: &str,

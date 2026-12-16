@@ -1,6 +1,6 @@
 //! Statement boundaries for the Workbench. Keep syntax inspection in the
 //! compiler, including Python UTF-8 byte ranges and Rust macro token trees.
-use super::*;
+use super::{Result, invalid};
 use quote::ToTokens;
 use rustpython_ast::{self as ast, Ranged};
 use rustpython_parser::Parse;

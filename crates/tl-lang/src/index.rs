@@ -1,7 +1,8 @@
-use super::*;
+use super::{Item, Map, Result, Schema, Set, TypeSpec, config, invalid, leaf, repo_path, syntax};
 
 pub type Modules = Map<String, Vec<Item>>;
-pub fn parse_repo(vfs: &dyn Vfs) -> Result<Modules> {
+#[cfg(test)]
+pub fn parse_repo(vfs: &dyn tl_source::Vfs) -> Result<Modules> {
     Ok(parse_in(&leaf::Sources::new(vfs)?)?.0)
 }
 
@@ -85,7 +86,7 @@ impl Index {
                     let dep = rest.split_once('/').ok_or_else(|| invalid("missing dependency path"))?.0;
                     let decl =
                         cfg.deps.get(dep).ok_or_else(|| invalid(format!("undeclared dependency {dep}")))?;
-                    if decl.store.as_ref().is_some_and(|s| s.as_bool() != Some(false)) {
+                    if !matches!(decl.store, None | Some(config::DependencyStore::Enabled(false))) {
                         idx.readonly.insert(format!("@{dep}/"));
                     }
                 } else if !path.starts_with("pkg:") {

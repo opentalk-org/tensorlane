@@ -1,5 +1,5 @@
-use super::*;
-use TypeSpec::*;
+use super::{Compiler, Expr, Field, Item, Result, Schema, TypeSpec, invalid, runtime, split};
+use TypeSpec::{Blob, Bool, Bytes, Float, Int, List, Nullable, Str, Timestamp};
 use serde_json::{Value, json};
 
 pub fn infer(x: &Value) -> Result<TypeSpec> {

@@ -57,6 +57,12 @@ type WordCount {
   total_words: int
 }
 
+type WordEvent = WordRow | WordCount
+
+type WordList {
+  words: list[WordRow]
+}
+
 type VocabTable {
   table: list[str]
 }

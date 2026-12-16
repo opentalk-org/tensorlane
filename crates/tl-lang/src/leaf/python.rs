@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Hash, Map, Repo, Result, Set, Signature, basename, digest, invalid, parent, pytypes, root,
+    validate_manifest,
+};
 use rustpython_ast::{self as ast, Expr, Fold, Stmt, Visitor, text_size::TextRange};
 use rustpython_parser::Parse;
 

@@ -1,4 +1,4 @@
-use super::*;
+use super::{Expr, Kind, Parser, Result, Set, lexer, parser};
 
 fn priority(op: &str) -> u8 {
     match op {
@@ -39,7 +39,7 @@ impl Parser<'_> {
     }
 
     fn atom(&mut self, allow_table: bool) -> Result<Expr> {
-        use Expr::*;
+        use Expr::{Binary, Call, List, Literal, Loop, Port, Record, Ref, Spread, Sql, Tuple, Version};
         let token = *self.tokens.get(self.pos).ok_or_else(|| self.err("expected expression"))?;
         if matches!(token.text, "-" | "!") {
             self.layout.unary.insert(self.at());

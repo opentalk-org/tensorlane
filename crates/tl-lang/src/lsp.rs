@@ -2,7 +2,9 @@
 //! (including unsaved buffers), the optional compiler map, and the protocol shell.
 use crate::syntax::{self, Expr, Item, Kind, Token};
 use serde_json::{Value, json};
-use tl_core::*;
+use tl_core::{Map, Result, Set, digest, invalid, repo_path, runtime};
+use tl_graph::{Schema, SourceMap, TypeSpec};
+use tl_source::Vfs;
 
 mod index;
 mod semantic;

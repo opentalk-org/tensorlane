@@ -1,4 +1,4 @@
-use super::*;
+use super::{Error, Result, invalid};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -90,7 +90,7 @@ pub(crate) fn canonical_number(text: &str) -> Option<String> {
 
 /// Tokens include comments and preserve source spelling. Offsets are UTF-8 bytes.
 pub fn lex(src: &str) -> Result<Vec<Token<'_>>> {
-    use Kind::*;
+    use Kind::{Comment, Ident, Number, Sql, String, Symbol};
     let mut tokens = Vec::new();
     let mut end = 0;
     while end < src.len() {

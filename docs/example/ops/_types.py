@@ -71,6 +71,11 @@ class WordCount:
 
 
 @dataclass
+class WordList:
+    words: list[WordRow]
+
+
+@dataclass
 class VocabTable:
     table: list[str]
 
@@ -134,6 +139,9 @@ class CheckpointRecord:
     weights: Path
     val_loss: float
     summary_vec: list[float]
+
+
+WordEvent = WordRow | WordCount
 
 
 TrainEvent = MetricRecord | CheckpointRecord

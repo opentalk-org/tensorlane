@@ -1,5 +1,8 @@
-use super::*;
-use Expr::*;
+use super::{
+    Binding, Compiler, DesiredGraph, Expr, InputRef, InputSpec, Item, LoopBindings, LoopExport, Map, OpKind,
+    PortRef, Result, Schema, Set, Site, SlotKey, digest, invalid, key, new_node, physical, port, split,
+};
+use Expr::{Binary, List, Ref, Spread, Table, Tuple};
 
 impl Compiler<'_> {
     fn scope(&mut self, file: &str, items: &[Item]) -> Result<String> {

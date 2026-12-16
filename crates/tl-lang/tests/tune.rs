@@ -1,5 +1,6 @@
-use tl_core::*;
+use tl_graph::{DesiredGraph, OpKind, OpNode, PersistMode, SourceMap};
 use tl_lang::compile;
+use tl_source::{InMemoryVfs, Vfs};
 
 const OPS: &str = r#"
 from typing import Iterator

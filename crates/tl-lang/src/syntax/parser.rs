@@ -1,7 +1,7 @@
-use super::*;
+use super::{Binding, Error, Expr, Field, Item, Kind, Layout, Parser, Result, Schema, TypeSpec, lex, lexer};
 
 pub(super) fn primitive(name: &str) -> Option<TypeSpec> {
-    use TypeSpec::*;
+    use TypeSpec::{Blob, Bool, Bytes, Float, Int, Str, Tensor, Timestamp};
     Some(match name {
         "int" => Int,
         "str" => Str,
@@ -277,7 +277,7 @@ impl<'s> Parser<'s> {
     }
 
     fn ty(&mut self, nested: bool) -> Result<TypeSpec> {
-        use TypeSpec::*;
+        use TypeSpec::{List, Named, Nullable, Tensor};
         let name = self.peek();
         let mut ty = if self.eat("list") {
             if nested {

@@ -1,0 +1,16 @@
+[package]
+name = "tl-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tl-core.workspace = true
+tl-graph.workspace = true
+tl-job.workspace = true
+tl-run.workspace = true
+tl-source.workspace = true
+tl-coord.workspace = true
+tl-repo.workspace = true
+tl-store.workspace = true
+tl-storage.workspace = true
+tl-net.workspace = true

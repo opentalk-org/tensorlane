@@ -1,4 +1,4 @@
-use super::*;
+use super::{Map, Param, Repo, Result, Runtime, Signature, TypeSpec, invalid, list, nullable};
 use rustpython_ast::{self as ast, Expr, Stmt};
 
 type Imports = Map<String, String>;
@@ -79,7 +79,7 @@ fn is_none(expr: &Expr) -> bool {
 }
 
 fn ty(expr: &Expr, names: &Imports) -> Result<TypeSpec> {
-    use TypeSpec::*;
+    use TypeSpec::{Blob, Bool, Bytes, Float, Int, Named, Str, Tensor, Timestamp};
     let bad = || invalid(format!("unsupported or ungenerated Python type {expr}"));
     match expr {
         Expr::Name(_) | Expr::Attribute(_) => Ok(match name(expr) {

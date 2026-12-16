@@ -1,5 +1,8 @@
-use super::*;
-use Expr::*;
+use super::{
+    Binding, Compiler, Expr, Field, InputRef, InputSpec, Item, Map, OpKind, OpNode, PortRef, Result, Schema,
+    Site, TypeSpec, digest, invalid, lineage, new_node, physical, port, query, runtime, split, value,
+};
+use Expr::{Call, List, Loop, Port, Ref, Spread, Sql, Table, Version};
 impl Compiler<'_> {
     pub fn source(&mut self, k: &str, e: &Expr, b: &Binding, key: Option<String>) -> Result<PortRef> {
         let (file, name) = split(k);

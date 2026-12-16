@@ -1,6 +1,10 @@
 //! Translate source selectors into anonymous ports before planning. The source
 //! map is only a lookup index and is never embedded in the resulting plan.
-use tl_core::*;
+use crate::CacheRule;
+use tl_core::{Error, Map, Result, Set, repo_path};
+use tl_graph::{
+    ComputeShape, DesiredGraph, InputRef, NodeId, OpKind, OpNode, PortRef, SourceMap, TargetPort,
+};
 
 mod cache;
 mod statements;
@@ -72,7 +76,7 @@ fn terminal(graph: &DesiredGraph, map: &SourceMap, module: &str) -> Result<Vec<T
         return Err(error(format!("no terminal tables in {module}")));
     }
     let mut consumed = Set::new();
-    for id in crate::closure(graph, &roots)? {
+    for id in crate::planning::closure(graph, &roots)? {
         for input in graph.nodes[&id].inputs.values() {
             consumed.insert((input.node.clone(), input.port.clone()));
             consumed.insert((input.node.clone(), None));

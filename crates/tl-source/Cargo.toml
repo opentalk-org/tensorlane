@@ -1,0 +1,7 @@
+[package]
+name = "tl-source"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tl-core.workspace = true

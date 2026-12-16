@@ -1,20 +1,16 @@
 # Tensorlane
 
-This checkout contains three Rust libraries.
+This Rust workspace builds 19 libraries. The compiler and planner work over supplied snapshots. The project assembly and coordinator connect them to typed interfaces for the remaining runtime components. There is no runnable `tl` binary yet.
 
-| Package | Responsibility | Workspace dependencies |
-| --- | --- | --- |
-| `tl-core` | Shared types, identities and interfaces | None |
-| `tl-lang` | Compile a repository snapshot into a typed graph and source map | `tl-core` |
-| `tl-plan` | Derive the required keys and build an execution plan from supplied facts | `tl-core` |
+Start with the [crate map and run trace](docs/contracts.md). The [assembly code](crates/tl-cli/src/lib.rs) wires a project and a node. The [coordinator](crates/tl-coord/src/lib.rs) owns the shared preparation path for plan and run.
 
-The workspace builds libraries only. The CLI, execution runtime and Rust worker SDK are absent. The Python, editor, UI and benchmark sources remain separate. Their integration tests require a compatible `tl` binary.
+The compiler imports only [core](crates/tl-core/src/lib.rs), [source](crates/tl-source/src/lib.rs) and [graph](crates/tl-graph/src/lib.rs) within the workspace. [Run identities](crates/tl-run/src/lib.rs), [logical work](crates/tl-work/src/lib.rs) and [jobs](crates/tl-job/src/lib.rs) live in separate libraries.
 
-## Compiling a repository
+## Compile a repository
 
-`tl_lang::compile` checks direct SQL projections and literals. Complex queries require a `SqlLogicalValidator` through `compile_with` or `Frontend`. For editor features, `tl_lang::analyze` returns a `Preview` with provisional SQL types. The SQL engine is outside this workspace.
+`tl_lang::compile(&snapshot)` returns a typed graph and source map. It supports direct SQL projections and literals. For complex expressions, bind a schema validator once with `tl_lang::Frontend::new(sql)` and call `frontend.compile(&snapshot)`. The SQL engine is still a provider contract. Use `tl_lang::analyze` for editor previews with provisional types.
 
-Each compilation reads one authoritative VFS listing and loads each required source once. For repeated checks in the same project, keep a `tl_lang::SourceCache` and call `cache.compile(&vfs, validator)`. It reuses Python and Rust syntax only for unchanged bytes at the same path. Every call resolves imports and checks the current configuration and locks.
+Each compilation reads one authoritative VFS listing and loads each required source once. A reused frontend caches parsed Python and Rust syntax for unchanged bytes at the same path. Every call resolves imports and checks the current configuration and locks.
 
 ## Build and verify
 
@@ -25,7 +21,7 @@ cargo build --workspace --locked
 bash scripts/verify.sh
 ```
 
-For a focused check, pass package names to `bash scripts/gate.sh tl-core tl-plan`.
+For focused checks, run `bash scripts/gate.sh tl-core tl-plan` or `cargo test -p tl-cli --test assembly`. The [shared examples](contracts/README.md) let each crate test its side of a handoff independently.
 
 ## Guides
 
@@ -33,4 +29,4 @@ For a focused check, pass package names to `bash scripts/gate.sh tl-core tl-plan
 - [Requirements](docs/requirements.md) and [project milestones](docs/project.md)
 - [Architecture](docs/architecture.md), [engineering lessons](docs/lessons.md) and [performance requirements](docs/performance.md)
 
-The design documents describe the full system. The [audit tables](docs/audit/) record historical evidence for the earlier workspace.
+The design documents describe the full system. The [audit tables](docs/audit/) record historical evidence for the earlier workspace. Python, editor, UI and benchmark sources remain separate. Their integration tests require a compatible `tl` binary.

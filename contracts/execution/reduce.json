@@ -1,0 +1,91 @@
+{
+  "git_sha": "1234567890abcdef1234567890abcdef12345678",
+  "lease": {
+    "eviction_epoch": 3,
+    "generation": 1,
+    "job": "reduce",
+    "run": "run-19",
+    "store": "demo",
+    "worker": "node-a"
+  },
+  "resources": {
+    "cpu_millis": 1000,
+    "disk_bytes": 0,
+    "gpus": 0,
+    "ram_bytes": 16777216
+  },
+  "task": {
+    "Execute": {
+      "inputs": {
+        "pos:0": {
+          "Stored": [
+            "ba95f97d0343a038ffc84df4579faf74fcefd7ae9598854a39ba882fb85ea807"
+          ]
+        }
+      },
+      "operation": {
+        "actors": [],
+        "hints": {},
+        "id": "cd0f847e457448b0c13b43d5b37359d18bf8fb65a859699960dbdbaeb20d808d",
+        "inputs": {
+          "pos:0": {
+            "column": 0,
+            "node": "ba747f24b7640b704aa681856cfb7aa91819a5055fb64581612dfd75485334a3",
+            "port": null
+          }
+        },
+        "kind": {
+          "Compute": {
+            "call": {
+              "args": {
+                "pos:0": {
+                  "Stream": [
+                    {
+                      "Slot": "pos:0"
+                    },
+                    {}
+                  ]
+                }
+              },
+              "constructor": {},
+              "file": "ops.py",
+              "key": null,
+              "symbol": "total"
+            },
+            "runtime": "Python",
+            "shape": "Reduce"
+          }
+        },
+        "op_hash": "c87030b068d2fe5893476b996905fc52ef133851e9f216b3efb41744a7fb34e7",
+        "outputs": {
+          "": [
+            {
+              "key": false,
+              "name": "value",
+              "ty": "Int"
+            }
+          ]
+        },
+        "persist": "Stored"
+      },
+      "stage": {
+        "canonical_op_hash": "c87030b068d2fe5893476b996905fc52ef133851e9f216b3efb41744a7fb34e7",
+        "checkpoints": {},
+        "lineage_hash": "cd0f847e457448b0c13b43d5b37359d18bf8fb65a859699960dbdbaeb20d808d",
+        "mask": "None",
+        "node_id": "cd0f847e457448b0c13b43d5b37359d18bf8fb65a859699960dbdbaeb20d808d",
+        "row_filter": "All",
+        "volume": {
+          "Exact": {
+            "chunks": 1,
+            "rows_upper_bound": 2
+          }
+        },
+        "work": "Bucketed"
+      },
+      "units": [
+        "Global"
+      ]
+    }
+  }
+}

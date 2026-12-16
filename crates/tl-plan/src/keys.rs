@@ -1,13 +1,18 @@
 //! Branch-local equivalences. The requested code remains on each executable
 //! compute node. Only the identity used to look up its data is canonicalized.
-use tl_core::*;
+use crate::{BaseSnapshot, CacheRule, KeepMap, PlanReport, PlanRequest};
+use tl_core::{Error, Hash, Map, Result};
+use tl_graph::{
+    ComputeShape, DesiredGraph, Field, InputRef, InputSpec, NodeId, OpKind, OpNode, SourceMap, TargetPort,
+    TypeSpec, lineage, same_outputs,
+};
 
 fn planning(reason: impl Into<String>) -> Error {
     Error::Planning(reason.into())
 }
 
 /// Follow a historical chain, bounding the walk even for a corrupt manifest.
-pub fn canonical(hash: &Hash, keep: &KeepMap) -> Result<Hash> {
+pub(super) fn canonical(hash: &Hash, keep: &KeepMap) -> Result<Hash> {
     let mut root = hash;
     let mut visited = 0;
     while let Some(next) = keep.get(root) {
@@ -54,7 +59,7 @@ fn flatten(keep: &KeepMap) -> Result<KeepMap> {
 
 /// Physical order is stable. A new display name projects the same ordinal;
 /// inserting or moving an existing column would change its meaning.
-pub fn can_widen(previous: &[Field], current: &[Field]) -> bool {
+pub(super) fn can_widen(previous: &[Field], current: &[Field]) -> bool {
     current.len() >= previous.len()
         && previous.iter().zip(current).all(|(old, new)| {
             old.key == new.key
@@ -75,7 +80,7 @@ fn find<'a>(graph: &'a DesiredGraph, id: &NodeId) -> Option<&'a OpNode> {
 
 fn binding(
     req: &PlanRequest,
-    base: &CommitManifest,
+    base: &BaseSnapshot<'_>,
     node: &NodeId,
     old: &NodeId,
     wildcard: bool,
@@ -110,11 +115,15 @@ fn binding(
     if previous_hash.is_empty() {
         return Err(planning("missing base operation identity"));
     }
-    Ok(Some((desired.op_hash.clone(), canonical(previous_hash, &base.keep_map)?)))
+    Ok(Some((desired.op_hash.clone(), canonical(previous_hash, base.keep_map)?)))
 }
 
-pub fn apply_keep(req: &PlanRequest, base: &CommitManifest, report: &mut PlanReport) -> Result<KeepMap> {
-    let mut keep = flatten(&base.keep_map)?;
+pub(super) fn apply_keep(
+    req: &PlanRequest,
+    base: &BaseSnapshot<'_>,
+    report: &mut PlanReport,
+) -> Result<KeepMap> {
+    let mut keep = flatten(base.keep_map)?;
     for rule in &req.cache {
         match rule {
             CacheRule::Keep { node, base: old, wildcard } => match binding(req, base, node, old, *wildcard) {
@@ -145,7 +154,7 @@ fn remap(input: &mut InputRef, ids: &IdMap) -> Result<()> {
     Ok(())
 }
 
-pub fn canonicalize(graph: &DesiredGraph, keep: &KeepMap) -> Result<(DesiredGraph, IdMap)> {
+pub(super) fn canonicalize(graph: &DesiredGraph, keep: &KeepMap) -> Result<(DesiredGraph, IdMap)> {
     let mut ids = IdMap::new();
     let output = rewrite(graph, &flatten(keep)?, &mut ids)?;
     Ok((output, ids))
@@ -158,7 +167,7 @@ fn rewrite(graph: &DesiredGraph, keep: &KeepMap, ids: &mut IdMap) -> Result<Desi
     }
     let targets =
         graph.nodes.keys().map(|id| TargetPort { node: id.clone(), port: None }).collect::<Vec<_>>();
-    for old in crate::order(graph, &targets, true)? {
+    for old in crate::planning::order(graph, &targets, true)? {
         let mut node = graph.nodes[&old].clone();
         for input in node.inputs.values_mut() {
             remap(input, ids)?;

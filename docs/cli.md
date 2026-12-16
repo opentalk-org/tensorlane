@@ -23,7 +23,7 @@ Complete command-line interface for the single static `tl` binary (**26 consolid
 | Command | Usage | Behavior |
 | --- | --- | --- |
 | `tl init` | `tl init [dir]` | Creates `tl.toml`, a starter `.tlane` file (`pipeline.tlane`), and `.gitignore` (`.tensorlane/`, `tl.local.toml`). |
-| `tl check` | `tl check [--codegen] [--update-lock]` | Full-repo compilation of all `.tlane` files (`N` graphs) + `.py`/`.rs` repo-boundary checks, SQL (`sqlparser` + injected `SqlLogicalValidator`), generated-type sync & strict typed op checks (zero `dict`/`Any`), same-file collisions, cycles, & domain checks (`<1s` offline). `--codegen` writes Python/Rust type files; `--update-lock` resolves Git pins, Cargo and uv manifests and PEP 723 scripts and refreshes `tl.lock`. |
+| `tl check` | `tl check [--codegen] [--update-lock]` | Full-repo compilation of all `.tlane` files (`N` graphs) + `.py`/`.rs` repo-boundary checks, SQL (`sqlparser` + project-bound `lang::SqlLogicalValidator`), generated-type sync & strict typed op checks (zero `dict`/`Any`), same-file collisions, cycles, & domain checks (`<1s` offline). `--codegen` writes Python/Rust type files; `--update-lock` resolves Git pins, Cargo and uv manifests and PEP 723 scripts and refreshes `tl.lock`. |
 | `tl fmt` | `tl fmt [--check] [<file>.tlane...]` | Formats all repo `.tlane` files (or specified paths) canonically (2-space indent, 110-col width, sorted imports). |
 | `tl lsp` | `tl lsp` | Runs pure-Rust Language Server Protocol over stdio (`textDocument/semanticTokens/full` & `delta` incl. `temp` & SQL tokens, `hover`, diagnostics, goto-def, inlay hints). |
 

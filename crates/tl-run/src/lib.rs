@@ -1,0 +1,61 @@
+//! Store, artifact and revision identities shared by run history and persistence.
+#![forbid(unsafe_code)]
+use serde::{Deserialize, Serialize};
+use tl_core::{Error, Hash, Result, invalid};
+
+pub type RunId = String;
+pub type CommitId = Hash;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StoreId(pub Hash);
+
+impl std::fmt::Display for StoreId {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ArtifactId(pub Hash);
+
+impl std::fmt::Display for ArtifactId {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A checked, immutable revision. It identifies source, never cached computation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct GitRevision(String);
+
+impl GitRevision {
+    pub fn parse(hex: &str) -> Result<Self> {
+        if hex.len() != 40 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) || hex.bytes().all(|c| c == b'0') {
+            return Err(invalid("expected a nonzero full Git SHA"));
+        }
+        Ok(Self(hex.to_ascii_lowercase()))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for GitRevision {
+    type Error = Error;
+    fn try_from(s: String) -> Result<Self> {
+        Self::parse(&s)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GitRun {
+    pub run_id: RunId,
+    pub git_sha: String,
+    pub base_git_sha: Option<String>,
+    pub dirty_worktree: bool,
+    pub run_message: String,
+    pub deps_overridden: bool,
+}

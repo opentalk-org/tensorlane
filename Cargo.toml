@@ -1,5 +1,25 @@
 [workspace]
-members = ["crates/tl-core", "crates/tl-lang", "crates/tl-plan"]
+members = [
+    "crates/tl-core",
+    "crates/tl-graph",
+    "crates/tl-source",
+    "crates/tl-run",
+    "crates/tl-work",
+    "crates/tl-job",
+    "crates/tl-lang",
+    "crates/tl-plan",
+    "crates/tl-repo",
+    "crates/tl-storage",
+    "crates/tl-net",
+    "crates/tl-gc",
+    "crates/tl-store",
+    "crates/tl-sql",
+    "crates/tl-exec",
+    "crates/tl-coord",
+    "crates/tl-node",
+    "crates/tl-server",
+    "crates/tl-cli",
+]
 resolver = "3"
 
 [workspace.package]
@@ -8,6 +28,24 @@ edition = "2024"
 
 [workspace.dependencies]
 tl-core = { path = "crates/tl-core" }
+tl-graph = { path = "crates/tl-graph" }
+tl-source = { path = "crates/tl-source" }
+tl-run = { path = "crates/tl-run" }
+tl-work = { path = "crates/tl-work" }
+tl-job = { path = "crates/tl-job" }
+tl-lang = { path = "crates/tl-lang" }
+tl-plan = { path = "crates/tl-plan" }
+tl-repo = { path = "crates/tl-repo" }
+tl-storage = { path = "crates/tl-storage" }
+tl-net = { path = "crates/tl-net" }
+tl-gc = { path = "crates/tl-gc" }
+tl-store = { path = "crates/tl-store" }
+tl-sql = { path = "crates/tl-sql" }
+tl-exec = { path = "crates/tl-exec" }
+tl-coord = { path = "crates/tl-coord" }
+tl-node = { path = "crates/tl-node" }
+tl-server = { path = "crates/tl-server" }
+arrow-array = "59"
 blake3 = "1.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

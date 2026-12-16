@@ -1,4 +1,6 @@
-use tl_lang::*;
+use tl_graph::PersistMode;
+use tl_lang::compile;
+use tl_source::InMemoryVfs;
 fn repo(src: &str) -> InMemoryVfs {
     let mut fs = InMemoryVfs::default();
     fs.add("a.tlane", format!("from \"o.py\" import plus, total, twice\n{src}"));
