@@ -1,4 +1,4 @@
-"""Failures stay failures: a row that raises is retried, recorded in fg.errors and left out
+"""Failures stay failures: a row that raises is retried, recorded in tl.errors and left out
 of the cache while the others commit; a fix recomputes only the rows it selects."""
 
 from pathlib import Path

@@ -46,7 +46,7 @@ def _fetch_hf(uri: str, files: list[str] | None) -> Path:
 
     repo_type, repo_id, revision, subpath = _parse_hf_uri(uri)
     token = os.environ.get("HF_TOKEN") or None
-    dest = Path(tempfile.mkdtemp(prefix="fg-asset-"))
+    dest = Path(tempfile.mkdtemp(prefix="tl-asset-"))
 
     if subpath and not files and "*" not in subpath:
         return Path(
@@ -81,7 +81,7 @@ def _fetch_http(uri: str) -> Path:
     if _is_hf_url(uri) and (token := os.environ.get("HF_TOKEN")):
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(uri, headers=headers)
-    dest_dir = Path(tempfile.mkdtemp(prefix="fg-asset-"))
+    dest_dir = Path(tempfile.mkdtemp(prefix="tl-asset-"))
     target = dest_dir / name
     with urllib.request.urlopen(req) as resp, target.open("wb") as out:
         while chunk := resp.read(1 << 20):

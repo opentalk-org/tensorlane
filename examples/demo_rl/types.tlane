@@ -1,6 +1,6 @@
 // Canonical schema types for the demo_rl speech SFT + online GRPO pipeline.
 // Generate Python dataclasses via:
-//   fg codegen types.tlane --out ./generated_types --package demo_rl_types --style dataclass
+//   tl codegen types.tlane --out ./generated_types --package demo_rl_types --style dataclass
 
 type SeedQuery {
   id:        str
