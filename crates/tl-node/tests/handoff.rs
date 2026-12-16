@@ -12,7 +12,8 @@ fn keep_alias_never_selects_the_old_worker_code() -> Result<()> {
     assert!(matches!(work.stage.work, WorkKind::Bucketed));
     assert_eq!(work.units, Set::from([UnitKey::Global]));
     work.operation.op_hash = "replacement".into();
-    let profile = WorkerProfile::from_compute(&assignment, "linux-x64".into())?;
+    let (profile, execution) = WorkerProfile::from_compute(&assignment, "linux-x64".into())?;
+    assert_eq!(execution.operation.op_hash, profile.op_hash);
     assert_eq!(profile.op_hash, "replacement");
     assert_eq!(profile.runtime, Runtime::Python);
     assert_eq!(profile.resources, assignment.resources);

@@ -1,7 +1,7 @@
 use std::{net::SocketAddr, path::PathBuf};
+use tl_catalog::Query;
 use tl_core::Hash;
 use tl_run::{RunId, StoreId};
-use tl_sql::Query;
 
 pub enum Target {
     File { path: String, names: Vec<String> },

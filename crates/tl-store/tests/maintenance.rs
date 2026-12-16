@@ -1,11 +1,10 @@
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use tl_coord::apply_gc;
+use tl_catalog::Scoped;
 use tl_core::{Result, Set, invalid};
-use tl_gc::GcPlan;
-use tl_run::{ArtifactId, GitRevision, LiveObjectGraph, RunRef};
-use tl_store::{Maintenance, Reclaimer};
+use tl_run::{ArtifactId, GcPlan, GitRevision, LiveObjectGraph, RunRef, StoreId};
+use tl_store::{Maintenance, Reclaimer, apply_gc};
 
 fn ready<T>(future: impl Future<Output = T>) -> T {
     let mut cx = Context::from_waker(Waker::noop());
@@ -15,8 +14,15 @@ fn ready<T>(future: impl Future<Output = T>) -> T {
 
 #[derive(Default, Clone)]
 struct Store {
+    id: StoreId,
     reject_write: bool,
     calls: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl Scoped for Store {
+    fn store(&self) -> &StoreId {
+        &self.id
+    }
 }
 
 impl Maintenance for Store {
@@ -24,7 +30,7 @@ impl Maintenance for Store {
     async fn inventory(&self) -> Result<LiveObjectGraph> {
         Ok(LiveObjectGraph { epoch: 5, ..Default::default() })
     }
-    async fn exclusive(&mut self, epoch: u64) -> Result<Self> {
+    async fn exclusive(&self, epoch: u64) -> Result<Self> {
         self.calls.lock().unwrap().push("exclusive");
         if self.inventory().await?.epoch != epoch {
             return Err(invalid("stale plan"));
@@ -62,8 +68,8 @@ fn plan() -> GcPlan {
 
 #[test]
 fn release_only_after_exclusive_tombstone_and_delete() -> Result<()> {
-    let mut store = Store::default();
-    let result = ready(apply_gc(&mut store, plan()))?;
+    let store = Store::default();
+    let result = ready(apply_gc(&store, plan()))?;
     assert_eq!(result.deleted_bytes, 12);
     assert_eq!(result.release_runs, plan().release_runs);
     assert_eq!(*store.calls.lock().unwrap(), ["exclusive", "tombstone", "delete"]);
@@ -72,19 +78,19 @@ fn release_only_after_exclusive_tombstone_and_delete() -> Result<()> {
 
 #[test]
 fn stale_epoch_or_failed_tombstone_prevents_deletion() {
-    let mut store = Store::default();
+    let store = Store::default();
     let stale = GcPlan { expected_epoch: 4, ..plan() };
-    assert!(ready(apply_gc(&mut store, stale)).is_err());
+    assert!(ready(apply_gc(&store, stale)).is_err());
     assert_eq!(*store.calls.lock().unwrap(), ["exclusive"]);
-    let mut store = Store { reject_write: true, ..Default::default() };
-    assert!(ready(apply_gc(&mut store, plan())).is_err());
+    let store = Store { reject_write: true, ..Default::default() };
+    assert!(ready(apply_gc(&store, plan())).is_err());
     assert_eq!(*store.calls.lock().unwrap(), ["exclusive", "tombstone"]);
 }
 
 #[test]
 fn release_without_artifacts_still_checks_the_epoch() -> Result<()> {
-    let mut store = Store::default();
-    let result = ready(apply_gc(&mut store, GcPlan { remove: Set::new(), bytes: 0, ..plan() }))?;
+    let store = Store::default();
+    let result = ready(apply_gc(&store, GcPlan { remove: Set::new(), bytes: 0, ..plan() }))?;
     assert_eq!(result.deleted_bytes, 0);
     assert_eq!(result.release_runs, plan().release_runs);
     assert_eq!(*store.calls.lock().unwrap(), ["exclusive"]);

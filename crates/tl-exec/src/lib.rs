@@ -3,11 +3,10 @@
 #![forbid(unsafe_code)]
 use arrow_array::RecordBatch;
 use futures_core::Stream;
-use tl_core::{Error, Hash, Map, Result, invalid};
-use tl_graph::{ActorId, CallSpec, OpKind, OpNode, PortId, Runtime, SlotKey, SqlSpec};
-use tl_job::{Execution, JobUpdate};
+use tl_core::{Error, Hash, Map, Result, Set, invalid};
+use tl_graph::{ActorId, CallSpec, OpKind, OpNode, PersistMode, PortId, Runtime, SlotKey, SqlSpec};
 use tl_run::ArtifactId;
-use tl_work::{BucketKey, CheckpointRef, Destination, UnitKey, UnitReceipt};
+use tl_work::{BucketKey, CheckpointRef, Destination, StageWork, TelemetrySnapshot, UnitKey, UnitReceipt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delta {
@@ -45,11 +44,20 @@ pub enum Action {
     Fail(Error),
 }
 
+/// Borrow just the executable part of a validated assignment. Input locations,
+/// worker identity and lease management stay with the host.
+#[derive(Clone, Copy)]
+pub struct Task<'a> {
+    pub operation: &'a OpNode,
+    pub stage: &'a StageWork,
+    pub units: &'a Set<UnitKey>,
+}
+
 /// A state machine consumes one fact at a time. Equal state and event give
 /// equal actions. Reject divergent replay prefixes, preserve row order and
 /// emit deadlines as durations. The driver supplies elapsed-time events.
 pub trait Machine: Sized {
-    fn start(execution: &Execution) -> Result<Self>;
+    fn start(task: Task<'_>) -> Result<Self>;
     fn step(&mut self, event: InputEvent) -> Result<Vec<Action>>;
 }
 
@@ -101,8 +109,23 @@ pub trait WorkerCall: Send {
     fn actor_log(&self) -> &Map<BucketKey, CheckpointRef>;
 }
 
+/// The host attaches lease and sequence information. Stream announcements
+/// and pending uploads belong to the stream provider.
 pub trait Progress: Send {
-    fn report(&mut self, update: JobUpdate) -> impl Future<Output = Result<()>> + Send;
+    fn committed(&mut self, receipt: UnitReceipt) -> impl Future<Output = Result<()>> + Send;
+    fn skipped(&mut self, artifact: ArtifactId) -> impl Future<Output = Result<()>> + Send;
+    fn persistence(&mut self, mode: PersistMode) -> impl Future<Output = Result<()>> + Send;
+    fn checkpoint(
+        &mut self,
+        bucket: BucketKey,
+        checkpoint: CheckpointRef,
+    ) -> impl Future<Output = Result<()>> + Send;
+}
+
+pub struct Report {
+    pub metrics: TelemetrySnapshot,
+    pub failed_rows: u64,
+    pub segments: Vec<ArtifactId>,
 }
 
 /// Reads name a unit of an assigned slot or a saved checkpoint bucket.
@@ -114,12 +137,12 @@ pub enum Read<'a> {
 }
 
 impl Read<'_> {
-    pub fn validate(self, execution: &Execution) -> Result<()> {
+    pub fn validate(self, task: Task<'_>) -> Result<()> {
         let assigned = match self {
             Self::Unit { slot, unit } => {
-                execution.inputs.contains_key(slot) && execution.units.contains(unit)
+                task.operation.inputs.contains_key(slot) && task.units.contains(unit)
             }
-            Self::Checkpoint(bucket) => execution.stage.checkpoints.contains_key(bucket),
+            Self::Checkpoint(bucket) => task.stage.checkpoints.contains_key(bucket),
         };
         if !assigned {
             return Err(invalid("read outside assigned inputs or checkpoints"));
@@ -146,11 +169,11 @@ pub trait Streams: Sync {
 pub trait Driver: Streams {
     fn execute<B>(
         &self,
-        execution: Execution,
+        task: Task<'_>,
         view: impl Fn(&SqlSpec, Vec<Self::Input>) -> B + Send + Sync,
         worker: &mut impl WorkerCall,
         progress: &mut impl Progress,
-    ) -> impl Future<Output = Result<()>> + Send
+    ) -> impl Future<Output = Result<Report>> + Send
     where
         B: Stream<Item = Result<RecordBatch>> + Send;
 }

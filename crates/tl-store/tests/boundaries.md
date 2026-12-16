@@ -9,5 +9,5 @@ use tl_plan::ExecutionPlan;
 ```
 
 ```compile_fail,E0432
-use tl_gc::GcPlan;
+use tl_gc::RetentionPolicy;
 ```

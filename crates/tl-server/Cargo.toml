@@ -9,6 +9,5 @@ tl-graph.workspace = true
 tl-job.workspace = true
 tl-run.workspace = true
 tl-source.workspace = true
-tl-coord.workspace = true
 tl-repo.workspace = true
 tl-storage.workspace = true

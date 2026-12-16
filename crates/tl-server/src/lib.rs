@@ -1,11 +1,11 @@
 //! Server authority and project lookup. The selected owner handles the original operation.
+#![doc = include_str!("../tests/boundaries.md")]
 #![forbid(unsafe_code)]
-use tl_coord::{Caller, Coordinator};
 use tl_core::{Map, Result};
 use tl_graph::{DesiredGraph, SourceMap};
 use tl_job::Lease;
 use tl_repo::{Dependency, Repository};
-use tl_run::{ArtifactId, GitRevision, GitRun, RunId, StoreId};
+use tl_run::{ArtifactId, Caller, GitRevision, GitRun, RunId, StoreId};
 use tl_source::Vfs;
 use tl_storage::Part;
 
@@ -23,19 +23,18 @@ pub enum Permission {
 /// Authentication material stays at this boundary. Do not log or persist raw tokens.
 pub struct Credential(pub String);
 
-pub type Authorized<'a, C, D> = (&'a Coordinator<C, D>, Caller);
+pub type Authorized<'a, Owner> = (&'a Owner, Caller);
 
 /// The result is a direct reference, not a second RPC endpoint. A failed
 /// lookup or authorization must never invoke any method on a coordinator.
 pub trait Registry {
-    type Catalog;
-    type Workers;
+    type Owner;
     fn authorize(
         &self,
         credential: &Credential,
         store: &StoreId,
         permission: Permission,
-    ) -> Result<Authorized<'_, Self::Catalog, Self::Workers>>;
+    ) -> Result<Authorized<'_, Self::Owner>>;
 }
 
 pub struct Provenance<'a> {

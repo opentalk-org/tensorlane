@@ -1,7 +1,7 @@
 //! Pure retention policy over logical inventory and active runs.
 #![forbid(unsafe_code)]
-use tl_core::{Map, Result, Set};
-use tl_run::{ArtifactId, LiveObjectGraph, RunId, RunRef};
+use tl_core::{Result, Set};
+use tl_run::{ArtifactId, GcPlan, LiveObjectGraph, Retention, RunId};
 
 pub const MIN_ORPHAN_GRACE_S: u64 = 3600;
 
@@ -13,34 +13,8 @@ pub struct ActiveRuns {
     pub skipped_units: Set<ArtifactId>,
 }
 
-#[derive(Clone, Debug)]
-pub enum Eviction {
-    Manual,
-    Ttl { seconds: u64 },
-    BreakEven { min_days: f64 },
-    Budget { max_bytes: u64, min_break_even_days: f64 },
-}
-
-#[derive(Clone, Debug)]
-pub struct Retention {
-    pub eviction: Eviction,
-    pub storage_usd_per_gb_day: f64,
-    pub orphan_grace_s: u64,
-    pub drop: Set<ArtifactId>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GcPlan {
-    pub expected_epoch: u64,
-    pub remove: Set<ArtifactId>,
-    pub release_runs: Map<RunId, RunRef>,
-    pub bytes: u64,
-}
-
-impl Retention {
-    pub fn effective_grace_s(&self) -> u64 {
-        self.orphan_grace_s.max(MIN_ORPHAN_GRACE_S)
-    }
+pub fn effective_grace_s(policy: &Retention) -> u64 {
+    policy.orphan_grace_s.max(MIN_ORPHAN_GRACE_S)
 }
 
 impl ActiveRuns {
@@ -60,9 +34,4 @@ pub trait RetentionPolicy {
         policy: &Retention,
         now_s: u64,
     ) -> Result<GcPlan>;
-}
-
-pub struct Reclaimed {
-    pub deleted_bytes: u64,
-    pub release_runs: Map<RunId, RunRef>,
 }

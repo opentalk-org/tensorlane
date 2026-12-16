@@ -1,10 +1,17 @@
 //! Typed command inputs, launcher boundaries and presentation. No executable is installed yet.
 #![forbid(unsafe_code)]
+mod catalog;
 mod commands;
+mod worker;
+
+pub use catalog::{collect, query};
 pub use commands::{
     AuthCommand, Command, Format, GcCommand, Invocation, NodeCommand, PinCommand, Role, SecretCommand,
     Selection, Target,
 };
+pub use worker::execute_compute;
+
+use tl_catalog::Catalog;
 use tl_coord::{Coordinator, Dispatch, RunState};
 use tl_core::{Map, Result};
 use tl_graph::{DesiredGraph, Schema, SourceMap};
@@ -14,7 +21,6 @@ use tl_run::StoreId;
 use tl_server::CompilerHook;
 use tl_source::Vfs;
 use tl_sql::Logical;
-use tl_store::Catalog;
 
 /// Local and hosted projects bind the same schema-only SQL capability.
 /// Only the assembly layer depends on both the compiler and SQL provider.

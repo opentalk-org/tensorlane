@@ -4,23 +4,21 @@
 use arrow_array::RecordBatch;
 use futures_core::Stream;
 use std::sync::Arc;
+use tl_catalog::{
+    Catalog, CommitManifest, Edit, Head, PinEntry, PlanningBase, Publication, Query, RefEdit, RefEntry,
+    Transfer,
+};
 use tl_core::{Hash, Map, Result, Set};
-use tl_gc::{GcPlan, Reclaimed, Retention};
 use tl_graph::{NodeId, TargetPort};
 use tl_job::{Capacity, Heartbeat, JobAssignment, JobEvent, Lease, WorkerId};
 use tl_plan::{ExecutionPlan, PlanReport, PlanRequest};
-use tl_run::{ArtifactId, CommitId, GitRun, RunId, StoreId};
-use tl_sql::Query;
-use tl_store::{
-    CommitManifest, Edit, Head, PinEntry, PlanningBase, Publication, RefEdit, RefEntry, Transfer,
-};
+use tl_run::{ArtifactId, Caller, CommitId, GcPlan, GitRun, Reclaimed, Retention, RunId, StoreId};
 use tl_work::{
     InputSnapshots, KeepMap, NodePlanState, ProbeResult, ProbeSpec, ResolvedGraph, TelemetrySnapshot,
     WorkVolume,
 };
 
 mod owner;
-pub use owner::apply_gc;
 
 /// Admission and cancellation must remain available while jobs run.
 /// The node sends heartbeats and progress independently.
@@ -58,7 +56,7 @@ pub trait RunJournal {
 
 /// The same owner is assembled in a local host and in each server project.
 /// C grants metadata reads. D enqueues jobs on a local node or a joined pool.
-pub struct Coordinator<C, D> {
+pub struct Coordinator<C: Catalog, D: Dispatch> {
     store: StoreId,
     catalog: C,
     workers: Arc<D>,
@@ -71,13 +69,6 @@ pub struct StartedRun<S, D> {
     workers: Arc<D>,
     pub base: PlanningBase,
     pub scheduler: S,
-}
-
-/// Constructed by the trusted host after authorization. Never decoded from
-/// the client's request. The selected owner must match the store.
-pub struct Caller {
-    pub principal: String,
-    pub store: StoreId,
 }
 
 pub struct PlanSummary {
@@ -142,7 +133,7 @@ pub trait Tables {
         caller: &Caller,
         head: Head,
         table: TargetPort,
-        change: Edit,
+        change: Edit<RecordBatch>,
     ) -> impl Future<Output = Result<CommitId>> + Send;
 }
 

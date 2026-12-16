@@ -1,14 +1,15 @@
 use crate::{
-    AcceptedEvent, ActiveJob, Caller, Coordinator, Decision, Dispatch, PlanSummary, RunRequest, RunScope,
+    AcceptedEvent, ActiveJob, Coordinator, Decision, Dispatch, GcResult, PlanSummary, RunRequest, RunScope,
     Scheduler, StartedRun,
 };
+use arrow_array::RecordBatch;
+use futures_core::Stream;
 use std::sync::Arc;
+use tl_catalog::{Catalog, CatalogView, Head, PlanningBase, Query};
 use tl_core::{Error, Result, invalid};
-use tl_gc::{GcPlan, Reclaimed};
 use tl_job::{Capacity, JobAssignment, JobEvent, JobId, JobTask, JobUpdate, Lease, WorkerId};
 use tl_plan::{ExecutionPlan, PlanRequest};
-use tl_run::{GitRevision, StoreId};
-use tl_store::{Catalog, Head, Maintenance, PlanningBase, Reclaimer};
+use tl_run::{Caller, GcPlan, GitRevision, LiveObjectGraph, Reclaimed, StoreId};
 
 impl<C: Catalog, D: Dispatch> Coordinator<C, D> {
     pub fn new(store: StoreId, catalog: C, workers: D) -> Self {
@@ -19,15 +20,63 @@ impl<C: Catalog, D: Dispatch> Coordinator<C, D> {
         &self.store
     }
 
+    fn check_store(&self, caller: &Caller, provider: &StoreId) -> Result<()> {
+        if caller.store != self.store || provider != &self.store {
+            return Err(Error::PermissionDenied("wrong store".into()));
+        }
+        Ok(())
+    }
+
+    /// The host binds a reader and the authorized catalog views. No SQL
+    /// session or stream contents are retained by the coordinator.
+    pub async fn query<B>(
+        &self,
+        caller: &Caller,
+        provider: &StoreId,
+        query: Query,
+        views: &[CatalogView<'_>],
+        run: impl AsyncFnOnce(Query, &[CatalogView<'_>]) -> Result<B>,
+    ) -> Result<B>
+    where
+        B: Stream<Item = Result<RecordBatch>> + Send,
+    {
+        self.check_store(caller, provider)?;
+        if views.iter().any(|view| view.store != &self.store) {
+            return Err(Error::PermissionDenied("query view outside authorized store".into()));
+        }
+        run(query, views).await
+    }
+
+    /// Only the host holds storage capabilities. The decision sees only
+    /// logical inventory. Dry runs stop before requesting exclusive access.
+    pub async fn collect(
+        &self,
+        caller: &Caller,
+        provider: &StoreId,
+        dry_run: bool,
+        inventory: impl AsyncFnOnce() -> Result<LiveObjectGraph>,
+        decide: impl FnOnce(&LiveObjectGraph) -> Result<GcPlan>,
+        apply: impl AsyncFnOnce(GcPlan) -> Result<Reclaimed>,
+    ) -> Result<GcResult> {
+        self.check_store(caller, provider)?;
+        let graph = inventory().await?;
+        let plan = decide(&graph)?;
+        if plan.expected_epoch != graph.epoch {
+            return Err(invalid("retention decision has a different inventory epoch"));
+        }
+        if dry_run {
+            return Ok(GcResult::Preview(plan));
+        }
+        apply(plan).await.map(GcResult::Applied)
+    }
+
     /// The only path from a compiled request to a plan, for both commands.
     async fn prepare(
         &self,
         caller: &Caller,
         request: &PlanRequest,
     ) -> Result<(ExecutionPlan, Head, PlanningBase)> {
-        if caller.store != self.store {
-            return Err(Error::PermissionDenied("wrong store".into()));
-        }
+        self.check_store(caller, self.catalog.store())?;
         let branch = request
             .branch
             .as_deref()
@@ -164,17 +213,4 @@ impl ActiveJob {
         };
         Ok(AcceptedEvent(event))
     }
-}
-
-/// Apply a retention decision under the store's exclusive epoch check.
-/// Dry runs return the plan directly. Only the repository releases Git refs.
-pub async fn apply_gc(store: &mut impl Maintenance, plan: GcPlan) -> Result<Reclaimed> {
-    let mut owner = store.exclusive(plan.expected_epoch).await?;
-    let deleted_bytes = if plan.remove.is_empty() {
-        0
-    } else {
-        let committed = owner.tombstone(plan.expected_epoch, &plan.remove).await?;
-        owner.delete(committed).await?
-    };
-    Ok(Reclaimed { deleted_bytes, release_runs: plan.release_runs })
 }

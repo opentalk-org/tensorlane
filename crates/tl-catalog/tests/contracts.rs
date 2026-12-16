@@ -1,6 +1,6 @@
+use tl_catalog::CommitManifest;
 use tl_graph::LineageId;
 use tl_run::ArtifactId;
-use tl_store::CommitManifest;
 use tl_work::UnitKey;
 #[test]
 fn manifests_round_trip_with_compound_keys() {

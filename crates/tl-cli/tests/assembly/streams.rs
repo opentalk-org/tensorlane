@@ -1,28 +1,24 @@
 //! Run both SQL handoffs with an identity SELECT and a lazy Arrow source.
+use super::{Calls, Joined, Metadata, Types, caller, project, ready};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use futures_core::{Stream, stream::BoxStream};
-use serde_json::{Value, from_str, from_value};
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
-use tl_core::Result;
+use tl_catalog::{CatalogView, Query};
+use tl_core::{Error, Result};
 use tl_graph::{InputRef, PortRef, SourceMap, SqlSpec};
-use tl_run::{ArtifactId, StoreId};
-use tl_sql::{CatalogView, Engine, Query, View};
-use tl_store::{ArtifactReader, CommitManifest};
+use tl_run::StoreId;
+use tl_sql::{Engine, View};
+use tl_store::ArtifactReader;
 use tl_work::{ResolvedGraph, Scan};
 
-struct Reader {
-    polls: Arc<AtomicUsize>,
-    artifact: ArtifactId,
-}
-
-struct Rows(Arc<AtomicUsize>);
+pub(super) struct Rows(Calls, bool);
 impl Stream for Rows {
     type Item = Result<RecordBatch>;
-    fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.0.fetch_add(1, Ordering::Relaxed) != 0 {
+    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.record("poll");
+        if std::mem::replace(&mut self.1, true) {
             return Poll::Ready(None);
         }
         let values: ArrayRef = Arc::new(Int64Array::from(vec![4, 7]));
@@ -30,17 +26,20 @@ impl Stream for Rows {
     }
 }
 
-impl ArtifactReader for Reader {
+impl ArtifactReader for Metadata {
     type Stream = Rows;
     fn scan(&self, scan: Scan<'_>) -> Rows {
-        assert_eq!(scan.artifacts, std::slice::from_ref(&self.artifact));
+        self.calls.record("scan");
+        let node = &self.manifest.targets[0].node;
+        let chunk = &self.manifest.nodes[node].tables[""].chunks[0];
+        assert_eq!(scan.artifacts, chunk.artifact.as_slice());
         assert_eq!(scan.projection, [0]);
         assert_eq!(scan.schema[0].name, "value");
-        Rows(Arc::clone(&self.polls))
+        Rows(self.calls.clone(), false)
     }
 }
 
-struct Identity;
+pub(super) struct Identity;
 
 impl Engine for Identity {
     type Output = BoxStream<'static, Result<RecordBatch>>;
@@ -83,34 +82,44 @@ impl View for Identity {
 
 #[test]
 fn bound_query_and_pipeline_view_only_read_on_demand() -> Result<()> {
-    let fixture: Value = from_str(include_str!("../../../contracts/planning/cached.json")).unwrap();
-    let base: CommitManifest = from_value(fixture["base"].clone()).unwrap();
+    let calls = Calls::default();
+    let user = caller();
+    let catalog = Metadata::new(&calls);
+    let mut reader = Metadata::new(&calls);
+    let base = Arc::clone(&catalog.manifest);
+    let (owner, _) = project(user.store.clone(), catalog, Joined(calls.clone()), Types(calls.clone()));
     let row = InputRef { node: base.targets[0].node.clone(), ..Default::default() };
-    let chunk = &base.nodes[&row.node].tables[""].chunks[0];
-    let reader = Reader { polls: Arc::default(), artifact: chunk.artifact.clone().unwrap() };
     let mut names = SourceMap::default();
     names.tables.insert("items".into(), PortRef { row, ..Default::default() });
-    let views = [CatalogView {
-        store: &StoreId("demo".into()),
+    let mut views = [CatalogView {
+        store: &StoreId("other".into()),
         commit: &base.id,
-        graph: &ResolvedGraph { nodes: base.nodes },
+        graph: &ResolvedGraph { nodes: base.nodes.clone() },
         names: &names,
     }];
     let request = Query { statement: "SELECT value FROM items".into(), parameters: Default::default() };
-    let mut query = pin!(Identity.query(request, &views, |scan| reader.scan(scan)));
+    let denied = ready(tl_cli::query(&owner, &user, request.clone(), &views, &Identity, &reader));
+    assert!(matches!(denied, Err(Error::PermissionDenied(_))));
+    calls.expect(&[]);
+    views[0].store = &user.store;
+    reader.id = StoreId("another".into());
+    let wrong = ready(tl_cli::query(&owner, &user, request.clone(), &views, &Identity, &reader));
+    assert!(matches!(wrong, Err(Error::PermissionDenied(_))));
+    calls.expect(&[]);
+    reader.id = user.store.clone();
+    let result = ready(tl_cli::query(&owner, &user, request, &views, &Identity, &reader))?;
     let mut cx = Context::from_waker(Waker::noop());
-    let Poll::Ready(result) = query.as_mut().poll(&mut cx) else { panic!("query suspended") };
     let spec = SqlSpec {
         query: "SELECT value FROM $in0".into(),
         incremental: false,
         mask: false,
         columns: vec![vec!["value".into()]],
     };
-    let mut stream = Identity.view(&spec, vec![result?]);
-    assert_eq!(reader.polls.load(Ordering::Relaxed), 0);
+    let mut stream = Identity.view(&spec, vec![result]);
+    calls.expect(&["scan"]);
     let Poll::Ready(Some(batch)) = stream.as_mut().poll_next(&mut cx) else { panic!("expected batch") };
     assert_eq!(batch?.num_rows(), 2);
     drop(stream);
-    assert_eq!(reader.polls.load(Ordering::Relaxed), 1);
+    calls.expect(&["poll"]);
     Ok(())
 }

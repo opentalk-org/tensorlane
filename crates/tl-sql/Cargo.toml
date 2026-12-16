@@ -4,9 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+tl-catalog.workspace = true
 tl-work.workspace = true
 arrow-array.workspace = true
 futures-core.workspace = true
 tl-core.workspace = true
 tl-graph.workspace = true
-tl-run.workspace = true

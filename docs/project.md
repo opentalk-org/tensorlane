@@ -2,7 +2,7 @@
 
 Canonical layout for a user pipeline repository, the 3-layer config split, GitHub-backed dependencies, Read × Write store invariants, and the Tensorlane Rust workspace + build order.
 
-**Current workspace.** All 19 Rust library boundaries are present. The compiler, planner and shared assembly can be exercised with supplied snapshots and providers. The milestones and deployment commands below describe the target system. See [crate contracts](contracts.md) for the current interfaces and the [README](../README.md) for build instructions.
+**Current workspace.** The workspace builds 20 Rust libraries. The compiler, planner and shared assembly can be exercised with supplied snapshots and providers. The milestones and deployment commands below describe the target system. See [crate contracts](contracts.md) for the current interfaces and the [README](../README.md) for build instructions.
 
 ---
 
@@ -131,19 +131,20 @@ tensorlane/
 │   ├── tl-core/                    # errors, hashing, ordered collections and path validation
 │   ├── tl-source/                  # immutable Vfs and in-memory snapshots
 │   ├── tl-graph/                   # DesiredGraph, SourceMap, schema, lineage and port IDs
-│   ├── tl-run/                     # identities, Git provenance and logical inventory
+│   ├── tl-run/                     # identities, Git provenance, inventory and retention data
 │   ├── tl-work/                    # resolved versions, probes, units, stages, scans and receipts
 │   ├── tl-job/                     # assignments, worker IDs, leases and events
+│   ├── tl-catalog/                 # manifests, references, queries and read-only planning interface
 │   ├── tl-lang/                    # Layer 1 (pure): lexer, parser, sqlparser, .py/.rs AST, codegen, typecheck, lsp
 │   ├── tl-plan/                    # target binding, historical resolution and two-step planning
 │   ├── tl-repo/                    # Layer 1 (I/O): 1:1 GitVfs::at_commit, shadow refs/tl/runs/*, @deps, [deps.override], Git keep-refs
 │   ├── tl-storage/                 # Layer 1 (I/O): Local/S3/R2/GCS/HTTP/InMemory, multipart, MintPartUrls, CAS
 │   ├── tl-net/                     # Layer 1 (I/O): wire frames, memfd, Unix, TCP+TLS, credit fc, relay
 │   ├── tl-gc/                      # pure retention policy over logical inventory
-│   ├── tl-store/                   # catalog, layout, manifests, publication, sync and exclusive reclamation
+│   ├── tl-store/                   # artifact I/O, layout, publication, sync and exclusive reclamation
 │   ├── tl-sql/                     # schema-only Logical contract, DataFusion engine, 13 sys tables
 │   ├── tl-exec/                    # Layer 2: shape state machines + uniform OpNode driver via WorkerCall
-│   ├── tl-coord/                   # admission, dispatch, scheduling, event journal and GC application
+│   ├── tl-coord/                   # admission, dispatch, event journal and GC orchestration
 │   ├── tl-node/                    # Layer 3: uv + cache/builds/ pools, cgroups/OOM, NVMe TinyLFU, FUSE
 │   ├── tl-server/                  # Layer 3: hosts one coord per store, Git, HTTP, registry, control/, tokens, UI
 │   └── tl-cli/                     # project and node assembly, command inputs and presentation
@@ -155,18 +156,18 @@ tensorlane/
 └── scripts/                        # crate, size, proof and evidence checks
 ```
 
-Rust integration tests live in each crate’s `tests/` directory. The [assembly tests](../crates/tl-cli/tests/assembly.rs) exercise local and hosted wiring. The built-binary tests below require the runtime milestones. Python tests live in `py/tests/` and browser tests in `ui/tests/`.
+Rust integration tests live in each crate’s `tests/` directory. The [assembly tests](../crates/tl-cli/tests/assembly/main.rs) exercise local and hosted wiring. The built-binary tests below require the runtime milestones. Python tests live in `py/tests/` and browser tests in `ui/tests/`.
 
 ### Vertical Implementation Order (8 Milestones)
 
-Build the value contracts with their first consumers. `tl-source` and `tl-graph` support the compiler, `tl-run` and `tl-work` support planning, and `tl-job` supplies assignments and worker events. The milestone order is independent of the [Cargo dependencies](contracts.md#crate-map). The milestones below cover the implementations that use them.
+Build the value contracts with their first consumers. `tl-source` and `tl-graph` support the compiler, `tl-run` and `tl-work` support planning, and `tl-job` supplies assignments and worker events. The store and coordinator share the read-only planning contract in `tl-catalog`. The milestone order is independent of the [Cargo dependencies](contracts.md#crate-map). The milestones below cover the implementations that use them.
 
 1. **`tl-core` → `tl-lang`:** `<1s` pure test loop over `InMemoryVfs`; full-repo parse across all `.tlane` + `.py`/`.rs` imports (`N` graphs, per-file `(path, var)` `SourceMap`), format, codegen/check, and lower `docs/example/` to `DesiredGraph`.
 2. **`tl-plan` → `tl-repo` → minimal `tl-cli`:** pure 2-step planner (`lineage_hash`/`snapshot_hash`, `plan_hash`, `WorkVolume::Dynamic`) + `GitVfs::at_commit` / `refs/tl/runs/*`; full-repo `tl check`/`fmt`/`lsp` (`semanticTokens`) + `editors/tree-sitter-tlane/` work on real repos.
 3. **`tl-storage` → `tl-store` → `tl-sql`:** physical firewall + Parquet/52B blobs + DataFusion (`tl sql` live and `Logical::validate_view` bound to `lang::SqlLogicalValidator`).
 4. **`tl-net` (local) → `tl-exec` (core) → `py/` + `rs-worker/` → `tl-node` (local) → `tl-coord` → `tl-cli`:** usable local Mode A (`Input`/`Sql`/`Union`/`1->1`/`Source`, `memfd`, detached host, `tl plan`/`run`/`retry`/`status`).
 5. **`tl-exec` + `tl-node` (streaming):** `1->N`, `N->1`/`N->M` checkpoints, `loop`, `actor`, `follow`, `cache/index/`, `store = "auto"`.
-6. **`tl-gc`:** pure `plan_gc` + single-owner `coord::apply_gc` through `store::Maintenance` (`gc/tombstones/` + orphan grace) + negative-proof TOCTOU/orphan tests.
+6. **`tl-gc`:** pure `plan_gc` + single-owner `Coordinator::collect` bound to `store::apply_gc` (`gc/tombstones/` + orphan grace) + negative-proof TOCTOU/orphan tests.
 7. **`tl-net` (P2P/TLS/CUDA) → `tl-server`:** remote Mode B (`tl server` Git bare repos + store registry, `control/`, presigned/scoped data plane, `tl fetch`/`push`/`pull`, P2P routing, single-flight Rust builds, `tl auth`/`node --join-token-file`).
 8. **`ui/`:** embedded millions-row Workbench.
 

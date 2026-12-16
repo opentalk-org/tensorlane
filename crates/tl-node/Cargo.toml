@@ -7,7 +7,6 @@ edition.workspace = true
 tl-core.workspace = true
 tl-graph.workspace = true
 tl-job.workspace = true
-tl-exec.workspace = true
 tl-net.workspace = true
 
 [dev-dependencies]

@@ -6,6 +6,7 @@ members = [
     "crates/tl-run",
     "crates/tl-work",
     "crates/tl-job",
+    "crates/tl-catalog",
     "crates/tl-lang",
     "crates/tl-plan",
     "crates/tl-repo",
@@ -33,6 +34,7 @@ tl-source = { path = "crates/tl-source" }
 tl-run = { path = "crates/tl-run" }
 tl-work = { path = "crates/tl-work" }
 tl-job = { path = "crates/tl-job" }
+tl-catalog = { path = "crates/tl-catalog" }
 tl-lang = { path = "crates/tl-lang" }
 tl-plan = { path = "crates/tl-plan" }
 tl-repo = { path = "crates/tl-repo" }

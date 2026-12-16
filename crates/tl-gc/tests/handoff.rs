@@ -1,6 +1,6 @@
 use tl_core::Set;
-use tl_gc::{ActiveRuns, Eviction, Retention};
-use tl_run::ArtifactId;
+use tl_gc::{ActiveRuns, effective_grace_s};
+use tl_run::{ArtifactId, Eviction, Retention};
 
 #[test]
 fn readers_pending_and_skipped_objects_are_protected_even_during_explicit_drop() {
@@ -17,9 +17,9 @@ fn readers_pending_and_skipped_objects_are_protected_even_during_explicit_drop()
         storage_usd_per_gb_day: 0.1,
         orphan_grace_s: 1,
     };
-    assert_eq!(policy.effective_grace_s(), 3600);
+    assert_eq!(effective_grace_s(&policy), 3600);
     policy.orphan_grace_s = 7200;
-    assert_eq!(policy.effective_grace_s(), 7200);
+    assert_eq!(effective_grace_s(&policy), 7200);
     let unprotected: Vec<_> = policy.drop.iter().filter(|id| !runs.protects(id)).collect();
     assert_eq!(unprotected, [&ids[3]]);
 }

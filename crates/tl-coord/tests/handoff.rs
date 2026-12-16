@@ -1,11 +1,11 @@
 use serde_json::{Value, from_str, from_value, json};
+use tl_catalog::{CommitManifest, Head};
 use tl_coord::{PlanSummary, RunScope};
 use tl_core::{Map, Result};
 use tl_graph::NodeId;
 use tl_job::{JobAssignment, JobEvent, JobUpdate};
 use tl_plan::{PlanRequest, derive_keys, finalize_plan};
 use tl_run::{ArtifactId, GitRevision, StoreId};
-use tl_store::{CommitManifest, Head};
 use tl_work::{Pricing, ProbeResult};
 
 fn run_scope() -> RunScope {

@@ -1,9 +1,9 @@
 //! Compute host interfaces used by both local and joined workers.
+#![doc = include_str!("../tests/boundaries.md")]
 #![forbid(unsafe_code)]
 use tl_core::{Hash, Result, invalid};
-use tl_exec::WorkerCall;
 use tl_graph::{OpKind, Runtime};
-use tl_job::{Capacity, Heartbeat, JobAssignment, JobEvent, JobTask, Lease, WorkerId};
+use tl_job::{Capacity, Execution, Heartbeat, JobAssignment, JobEvent, JobTask, Lease, WorkerId};
 use tl_net::PeerTicket;
 
 pub struct WorkerProfile {
@@ -15,7 +15,7 @@ pub struct WorkerProfile {
 
 impl WorkerProfile {
     /// Select workers by executable code, even when KEEP aliases its data identity.
-    pub fn from_compute(job: &JobAssignment, abi: String) -> Result<Self> {
+    pub fn from_compute(job: &JobAssignment, abi: String) -> Result<(Self, &Execution)> {
         let JobTask::Execute(work) = &job.task else {
             return Err(invalid("expected execution job"));
         };
@@ -23,14 +23,17 @@ impl WorkerProfile {
         let OpKind::Compute { runtime, .. } = work.operation.kind else {
             return Err(invalid("expected compute operation"));
         };
-        Ok(Self { runtime, op_hash: work.operation.op_hash.clone(), abi, resources: job.resources.clone() })
+        Ok((
+            Self { runtime, op_hash: work.operation.op_hash.clone(), abi, resources: job.resources.clone() },
+            work,
+        ))
     }
 }
 
 /// Account for reserved and live memory together. A drained worker receives
 /// no new calls. Return an isolated session scoped to the current lease.
 pub trait WorkerPool {
-    type Session: WorkerCall;
+    type Session: Send;
     fn acquire(
         &self,
         lease: &Lease,

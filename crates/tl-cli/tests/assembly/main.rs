@@ -1,25 +1,28 @@
 //! Exercise the real assembly, compiler, planner and coordinator. Only the
 //! unimplemented providers and scheduler are supplied by this test.
+mod maintenance;
+mod streams;
+mod worker;
 use serde_json::{Value, from_str, from_value};
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+use tl_catalog::{Catalog, CommitManifest, PlanningBase, Query};
 use tl_cli::project;
-use tl_coord::{Caller, Coordinator, Decision, Dispatch, Fact, Placement, RunRequest, RunScope, Scheduler};
+use tl_coord::{Coordinator, Decision, Dispatch, Fact, Placement, RunRequest, RunScope, Scheduler};
 use tl_core::{Error, Map, Result};
 use tl_graph::{Field, Schema, TargetPort, TypeSpec};
 use tl_job::{Capacity, Heartbeat, JobAssignment, JobTask, Lease, WorkerId};
 use tl_net::PeerTicket;
 use tl_node::{ComputeHost, WorkerEvents};
 use tl_plan::{ExecutionPlan, PlanRequest, resolve_targets};
-use tl_run::{GitRevision, GitRun, StoreId};
+use tl_run::{Caller, GitRevision, GitRun, StoreId};
 use tl_server::{Authorized, CompilerHook, Credential, Permission, Registry};
 use tl_source::InMemoryVfs;
-use tl_sql::{Logical, Query};
-use tl_store::{Catalog, CommitManifest, PlanningBase};
+use tl_sql::Logical;
 use tl_work::{InputSnapshots, ProbeResult, ProbeSpec};
 
-const CACHED: &str = include_str!("../../../contracts/planning/cached.json");
+const CACHED: &str = include_str!("../../../../contracts/planning/cached.json");
 
 fn ready<T>(future: impl Future<Output = T>) -> T {
     let mut cx = Context::from_waker(Waker::noop());
@@ -41,6 +44,7 @@ impl Calls {
 }
 
 struct Metadata {
+    id: StoreId,
     calls: Calls,
     manifest: Arc<CommitManifest>,
     destination: Option<String>,
@@ -50,7 +54,18 @@ impl Metadata {
     fn new(calls: &Calls) -> Self {
         let data: Value = from_str(CACHED).unwrap();
         let manifest: CommitManifest = from_value(data["base"].clone()).unwrap();
-        Self { calls: calls.clone(), destination: Some(manifest.id.clone()), manifest: Arc::new(manifest) }
+        Self {
+            id: caller().store,
+            calls: calls.clone(),
+            destination: Some(manifest.id.clone()),
+            manifest: Arc::new(manifest),
+        }
+    }
+}
+
+impl tl_catalog::Scoped for Metadata {
+    fn store(&self) -> &StoreId {
+        &self.id
     }
 }
 
@@ -152,14 +167,13 @@ impl Dispatch for Joined {
 
 struct Hosted(Coordinator<Metadata, Joined>);
 impl Registry for Hosted {
-    type Catalog = Metadata;
-    type Workers = Joined;
+    type Owner = Coordinator<Metadata, Joined>;
     fn authorize(
         &self,
         credential: &Credential,
         store: &StoreId,
         permission: Permission,
-    ) -> Result<Authorized<'_, Metadata, Joined>> {
+    ) -> Result<Authorized<'_, Self::Owner>> {
         if credential.0 != "valid" || store != self.0.store() || permission != Permission::Run {
             return Err(Error::PermissionDenied("denied".into()));
         }
@@ -189,8 +203,8 @@ fn caller() -> Caller {
 
 fn request(compiler: &mut impl CompilerHook) -> Result<PlanRequest> {
     let mut files = InMemoryVfs::default();
-    files.add("main.tlane", include_str!("../../../contracts/graph/simple.tlane"));
-    files.add("ops.py", include_str!("../../../contracts/graph/ops.py"));
+    files.add("main.tlane", include_str!("../../../../contracts/graph/simple.tlane"));
+    files.add("ops.py", include_str!("../../../../contracts/graph/ops.py"));
     let (graph, map) = compiler.compile(&files)?;
     let targets = resolve_targets(&graph, &map, &["main.tlane:result".into()])?;
     Ok(PlanRequest { branch: Some("main".into()), graph, targets, ..Default::default() })
@@ -279,16 +293,16 @@ fn compiler_can_request_schema_inference_without_store_access() -> Result<()> {
 fn node_binds_events_before_advertising_capacity() -> Result<()> {
     let calls = Calls::default();
     let node = ready(tl_cli::node(Local(calls.clone()), calls.clone()))?;
-    ready(node.assign(from_str(include_str!("../../../contracts/execution/expand.json")).unwrap()))?;
+    ready(node.assign(from_str(include_str!("../../../../contracts/execution/expand.json")).unwrap()))?;
     calls.expect(&["bind", "capabilities", "heartbeat", "local"]);
     Ok(())
 }
 
 fn dispatch_expand(owner: &Coordinator<Metadata, impl Dispatch>, user: &Caller) -> Result<()> {
-    let job: JobAssignment = from_str(include_str!("../../../contracts/execution/expand.json")).unwrap();
+    let job: JobAssignment = from_str(include_str!("../../../../contracts/execution/expand.json")).unwrap();
     let JobTask::Execute(work) = &job.task else { panic!() };
     let plan = PlanRequest {
-        graph: from_str(include_str!("../../../contracts/graph/branching.json")).unwrap(),
+        graph: from_str(include_str!("../../../../contracts/graph/branching.json")).unwrap(),
         targets: vec![TargetPort { node: work.operation.id.clone(), port: None }],
         branch: Some("main".into()),
         ..Default::default()

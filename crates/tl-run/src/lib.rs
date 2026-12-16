@@ -1,4 +1,4 @@
-//! Store, artifact and revision identities, run provenance and logical inventory.
+//! Store and caller identities, run provenance, logical inventory and retention data.
 #![forbid(unsafe_code)]
 use serde::{Deserialize, Serialize};
 use tl_core::{Error, Hash, Map, Result, Set, invalid};
@@ -60,6 +60,13 @@ pub struct GitRun {
     pub deps_overridden: bool,
 }
 
+/// Constructed by the trusted host after authorization. Never decoded from
+/// the client's request. The selected owner must match the store.
+pub struct Caller {
+    pub principal: String,
+    pub store: StoreId,
+}
+
 /// Metadata-only inventory shared by store and GC. An artifact can retain
 /// other artifacts even when it has no direct readers.
 #[derive(Clone, Debug, Default)]
@@ -85,4 +92,33 @@ pub struct LiveArtifact {
     pub created_at_s: u64,
     pub last_access_s: u64,
     pub rebuild_usd: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Eviction {
+    Manual,
+    Ttl { seconds: u64 },
+    BreakEven { min_days: f64 },
+    Budget { max_bytes: u64, min_break_even_days: f64 },
+}
+
+#[derive(Clone, Debug)]
+pub struct Retention {
+    pub eviction: Eviction,
+    pub storage_usd_per_gb_day: f64,
+    pub orphan_grace_s: u64,
+    pub drop: Set<ArtifactId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GcPlan {
+    pub expected_epoch: u64,
+    pub remove: Set<ArtifactId>,
+    pub release_runs: Map<RunId, RunRef>,
+    pub bytes: u64,
+}
+
+pub struct Reclaimed {
+    pub deleted_bytes: u64,
+    pub release_runs: Map<RunId, RunRef>,
 }

@@ -43,11 +43,11 @@ The CLI, SDK and Workbench use one store API. The local host embeds one `tl-coor
 
 Local and remote runs share the same handlers, scheduler, lease and completion rules, retries, cancellation and conditional publication. Local execution must exercise the node interface even when the node shares a process with its coordinator. Pass authorized capabilities and placement constraints as inputs. Keep deployment switches out of the scheduler and executor. See [deployment parity tests](project.md#deployment-parity-tests) and [request counts](performance.md).
 
-## 3. Workspace Crates (19 Rust Libraries + `py/`, `rs-worker/` & `ui/`)
+## 3. Workspace Crates (20 Rust Libraries + `py/`, `rs-worker/` & `ui/`)
 
 See [crate contracts](contracts.md) for the public inputs, outputs, I/O and a run traced through both deployments. The workspace currently builds libraries. Binary roles, providers and end-to-end tests in this design describe the target system.
 
-Each arrow lists all direct production workspace dependencies of its source. A crate imports each type from its owner. The first six libraries contain no runtime providers.
+Each arrow lists all direct production workspace dependencies of its source. A crate imports each type from its owner. The first seven libraries contain no runtime providers.
 
 ```text
 core       ->  (none)
@@ -56,6 +56,7 @@ graph      ->  core
 run        ->  core
 work       ->  core graph run
 job        ->  core graph run work
+catalog    ->  core graph run work
 
 lang       ->  core source graph
 plan       ->  core graph run work
@@ -64,25 +65,28 @@ storage    ->  core
 net        ->  core
 gc         ->  core run
 
-store      ->  core graph run work storage
-sql        ->  core graph run work
-exec       ->  core graph run work job
-coord      ->  core graph run work job plan gc store sql
-node       ->  core graph job net exec
-server     ->  core source graph run job repo storage coord
-cli        ->  core source graph run lang store sql coord node server
+store      ->  core graph run work catalog storage
+sql        ->  core graph work catalog
+exec       ->  core graph run work
+coord      ->  core graph run work job catalog plan
+node       ->  core graph job net
+server     ->  core source graph run job repo storage
+cli        ->  core source graph run job catalog lang gc store sql exec coord node server
 ```
 
 [Project assembly](../crates/tl-cli/src/lib.rs) binds a store ID, catalog and dispatch endpoint to one coordinator. It binds a schema validator to a reusable compiler. Both local and hosted projects use this wiring. Node startup binds events before advertising capacity. No command handler fetches manifests, computes work or chooses workers.
+
+The longest production dependency chain contains six libraries. A job travels from the coordinator to a node and then to a driver at runtime. The node and driver compile independently. Assembly binds the pool session to `WorkerCall` and borrows just the operation, stage and unit set from that same assignment.
 
 ### Shared values and source access
 
 - **`core`** — Errors, results, ordered collections, hashing and path validation. No domain records or I/O traits.
 - **`source`** — Repository-relative paths → snapshot bytes via `Vfs`. Includes `InMemoryVfs` for callers with source bytes.
 - **`graph`** — Schemas, ports, calls and anonymous lineage → `DesiredGraph` and an ephemeral `SourceMap`.
-- **`run`** — Run, store, commit and artifact identities, Git provenance and logical inventory for retention.
+- **`run`** — Store, caller, run and artifact identities, Git provenance, logical inventory and retention data.
 - **`work`** — Resolved versions, probes, pricing, unit keys, checkpoints, stages, scans, destinations and receipts. No worker identity or I/O.
 - **`job`** — Assigned execution, capacity, worker IDs, leases and events. Checks task inputs and receipt scope.
+- **`catalog`** — Manifest, refs, transfers, edits, query parameters and borrowed views. The planning interface exposes store identity, base and probe.
 
 ### Domain responsibilities
 
@@ -100,13 +104,13 @@ cli        ->  core source graph run lang store sql coord node server
 6. **`gc`**
    - Pure `RetentionPolicy::plan_gc` walks logical references and protects pins, active readers, pending uploads and skipped units. Apply break-even eviction, explicit drops and the minimum one-hour orphan grace. Identify orphaned `refs/tl/runs/*` for repository cleanup. A dry run ends here. No Arrow, DataFusion, SQLite, Git or physical storage access.
 7. **`store`**
-   - Owns: the commit manifest, refs, pins, catalog, GC inventory adapter, exclusive `Reclaimer`, independent TTL/LRU eviction for `cache/` and **physical storage firewall** — privately maps opaque `ArtifactId`/`UnitKey` handles to physical object-store layout (`store.json`, `refs/`, `commits/` with inline `blob_refs` + overflow JSON blob if >10,000 standalone blobs, `data/{chunks,edges,masks,runs}/`, `blobs/{packs,objects}/`, `gc/tombstones/`, `cache/{builds,index}/`, plus any future co-packing or inline small-output optimizations without touching `lang`/`plan`/`coord`). Also owns plain Parquet I/O (heterogeneous schema widening, non-monotonic `take` sorting, O(1) `1->N` parent-to-child chunk range index), 52-byte blob descriptors (`pack_id == 0` standalone sentinel) & packs, canonical tar directory blobs, external Parquet/JSONL zero-copy, editable root `append`/`upsert`/`delete`, deduped `fetch`/`push`/`pull`, and optional disposable SQLite read cache. Zero planning logic, zero DataFusion deps.
+   - Owns: persistence for manifests, refs and pins, the planning metadata provider, GC inventory adapter, exclusive `Reclaimer`, independent TTL/LRU eviction for `cache/` and **physical storage firewall** — privately maps opaque `ArtifactId`/`UnitKey` handles to physical object-store layout (`store.json`, `refs/`, `commits/` with inline `blob_refs` + overflow JSON blob if >10,000 standalone blobs, `data/{chunks,edges,masks,runs}/`, `blobs/{packs,objects}/`, `gc/tombstones/`, `cache/{builds,index}/`, plus any future co-packing or inline small-output optimizations without touching `lang`/`plan`/`coord`). Also owns plain Parquet I/O (heterogeneous schema widening, non-monotonic `take` sorting, O(1) `1->N` parent-to-child chunk range index), 52-byte blob descriptors (`pack_id == 0` standalone sentinel) & packs, canonical tar directory blobs, external Parquet/JSONL zero-copy, editable root `append`/`upsert`/`delete`, deduped `fetch`/`push`/`pull`, and optional disposable SQLite read cache. Zero planning logic, zero DataFusion deps.
 8. **`sql`**
    - Owns: shared pre-warmed DataFusion `SessionContext` registering `ResolvedGraph` + `SourceMap` tables, `Logical::validate_view` over input schemas without reading rows, `SELECT`/`EXPLAIN` execution, param binding, `FOR VERSION AS OF` rewrite, `SELECT *` system-column hiding, `json ->`/`->>` & `map_concat` & `IN (subquery)` extensions, Parquet zone-map pushdown, cross-ref `"main"."<file>.tlane:<var>" JOIN "exp"."<file>.tlane:<var>"`, virtual `_source` mapping (`LineageId` -> `<file>.tlane:<var>`/hex via `SourceMap`), read-time column alias projections, and all 13 read-only system tables (`jobs`, `refs`, `pins`, `ops`, `calls`, `errors`, `logs`, `tables`, `edges`, `nodes`, `workers`, `versions`, `projects`).
 9. **`exec`**
     - Owns: **pure** compute-shape state machines (dynamic batching, OOM split/retry backoff, `1->N` prefix reconciliation & invalid-tail rejection, `N->M` bucket checkpointing, `actor` queue bounds, `loop` iteration control, `follow` ±1 Z-set step, per-value cache hysteresis) cleanly separated from the **side-effecting** `OpNode` shell (`Input`, `Sql` via a bound view operation, `Union` via `ChunkAlias`, `Compute` / `Loop` via `WorkerCall` and scoped `Streams`, adaptive Arrow reads). Zero OS/net/Python/`rustc` deps.
 10. **`coord`**
-    - Owns: **Stage 3** orchestration, live state, job dispatch, accepted event journal and subscriptions for one store — loads manifests, runs pure 2-step `plan::derive_keys` → batched existence/eviction/failed-progress probe → `plan::finalize_plan`, serves `Plan` RPC from `ExecutionPlan.report`, and on `Run` checks optional `expected_plan_hash` (`PlanStale` on drift) then executes `ExecutionPlan.stages` directly (re-probing store/tombstones when streaming `WorkVolume::Dynamic` downstream chunks). Splits **pure** `select_node(stage, heartbeats)` ranking from side-effecting worker lease grants (with cross-user subscriber refcounting), single-flight matching-ABI Rust build leases, `pending_uploads`/`skipped_units`/`eviction_epoch` fencing, cluster-wide `store = "auto"` batch-#1 locking, handshake peer tickets, preflight, cancellation (`<2s`), atomic per-branch `refs/` updates + `refs/failed/<run_id>` on mid-run head drift, live `runs/` tailing, 60s stall detection, and exclusive `coord::apply_gc` after pure retention planning. Zero HTTP or UI deps.
+    - Owns: **Stage 3** orchestration, live state, job dispatch, accepted event journal and subscriptions for one store — loads manifests, runs pure 2-step `plan::derive_keys` → batched existence/eviction/failed-progress probe → `plan::finalize_plan`, serves `Plan` RPC from `ExecutionPlan.report`, and on `Run` checks optional `expected_plan_hash` (`PlanStale` on drift) then executes `ExecutionPlan.stages` directly (re-probing store/tombstones when streaming `WorkVolume::Dynamic` downstream chunks). Splits **pure** `select_node(stage, heartbeats)` ranking from side-effecting worker lease grants (with cross-user subscriber refcounting), single-flight matching-ABI Rust build leases, `pending_uploads`/`skipped_units`/`eviction_epoch` fencing, cluster-wide `store = "auto"` batch-#1 locking, handshake peer tickets, preflight, cancellation (`<2s`), atomic per-branch `refs/` updates + `refs/failed/<run_id>` on mid-run head drift, live `runs/` tailing, 60s stall detection, and GC preview and application decisions through `Coordinator::collect`. Zero HTTP or UI deps.
 11. **`node`**
     - Owns: compute host daemon, `WorkerEvents` for heartbeats and progress, isolated worker subprocess pools for **Python** (`uv`, LIFO warm reuse) and **Rust** (`cache/builds/<build_key>` + NVMe), live worker scale/drain, cgroup v1/v2 + process-tree OOM monitor, joint lease+worker RAM budgeting & 80% throttle, `memfd`/CUDA IPC, local NVMe TinyLFU + 256 KiB blob range `BlockCache`, bounded NVMe spooling for `temp` P2P streams, optional read-only FUSE (`mmap`), node-owned `TMPDIR` reaper, and ABI/hardware heartbeats. Plugs real Python/Rust workers into `exec` via `WorkerCall`.
 12. **`server`**
@@ -125,10 +129,11 @@ cli        ->  core source graph run lang store sql coord node server
 - **No horizontal god crates:** every domain owns its types, pure logic, and I/O shell.
 - `lang` imports only `core`, `source` and `graph` within the workspace. `plan` and `job` independently consume `graph`, `run` and `work` values. No runtime type is re-exported by `core`.
 - `store` and `plan` exchange logical probes and resolved snapshots from `work`. The store has no dependency on `plan`, `job` or `gc`. The scheduler checks worker events against a live assignment, the current store epoch and a per-lease sequence before recording them through `RunJournal`. The store returns a `UnitReceipt` for each committed destination.
-- `coord::apply_gc` checks the inventory epoch through `store::Maintenance::exclusive`. The exclusive `Reclaimer` commits `gc/tombstones/<epoch>.json` before deleting the recorded set. Only this adapter receives an `ObjectDeleter` from `storage`.
+- `Coordinator::collect` checks the plan against the inventory epoch. Only an applied decision reaches `store::apply_gc`, which rechecks the epoch through `Maintenance::exclusive`. The exclusive `Reclaimer` commits `gc/tombstones/<epoch>.json` before deleting the recorded set. Only this adapter receives an `ObjectDeleter` from `storage`.
 - `sql` reads through a lazy scan callback. `exec` receives reads by assigned slot and unit or saved checkpoint bucket, a bound SELECT over streams, `WorkerCall`, scoped persistence and progress. Neither imports the store. Execution cannot open a SQL catalog.
 - `coord` owns `Dispatch` and `node` owns `WorkerEvents`. The host binds them to local or joined workers. `net` carries frames and peer tickets without importing assignments.
-- The consumer owns each required operation. `server` defines `CompilerHook`, `lang` defines `SqlLogicalValidator`, and `exec` defines `WorkerCall`. Assembly binds them at startup. The server verifies source provenance before opening the commit with `repo::Repository::at_commit`.
+- The shared `catalog::Catalog` interface lets a store implement the two metadata reads without linking the coordinator. The coordinator uses the planner directly. It accepts a query operation and a retention decision function. Assembly checks that each acquired worker session implements `WorkerCall`.
+- Other required operations belong to their consumers. `server` defines `CompilerHook`, `lang` defines `SqlLogicalValidator`, and `exec` defines `WorkerCall`. Assembly binds them at startup. The server verifies source provenance before opening the commit with `repo::Repository::at_commit`.
 
 ### Standalone Testability Matrix
 Every crate builds and tests independently with `cargo test -p <crate>`. This matrix describes the target coverage for completed milestones. See the [current handoff tests](contracts.md#develop-independently) for available examples.
@@ -141,16 +146,17 @@ Every crate builds and tests independently with `cargo test -p <crate>`. This ma
 | `run` | Revision strings | Full SHA validation and normalization |
 | `work` | Serialized units and measurements | Unit distinctions and break-even calculations |
 | `job` | Assignment and event fixtures | Lease, revision, sequence, operation and receipt checks |
+| `catalog` | manifest fixtures | Round trips with compound keys and restricted imports |
 | `lang` | `InMemoryVfs` (0 I/O) | Stage 1: TOML/lockfiles, pipeline & `sqlparser`, `.py`/`.rs` ASTs, op hashes, types, cycles, LSP + `semanticTokens` |
 | `plan` | plain Rust structs (0 I/O, 0 async) | Stage 2: `resolve_commit`, 2-step `derive_keys`/`finalize_plan`, `lineage_hash`/`snapshot_hash`, `plan_hash`, `WorkVolume::Dynamic` |
 | `repo` | temp Git repo fixtures | 1:1 repo boundary (no `../`), `@deps`, `[deps.override]`, `GitVfs::at_commit`, shadow `refs/tl/runs/*`, Git push/keep-refs |
 | `storage` | `InMemory` + local temp dir (+ mock HTTP) | multipart, `MintPartUrls` / ETag CAS conflicts, retry & outage cap |
 | `net` | loopback sockets + in-proc fault carrier | framing, `memfd`, TLS, credit flow control, relay, keepalive |
 | `gc` | plain structs (`plan_gc`) | logical references, pins, `break_even_days`, orphan grace, active runs |
-| `store` | `InMemory` `ObjectStore` | `ArtifactId`->physical map, Parquet chunk/edge I/O, 52B (`pack_id == 0`) descriptors, `1->N` index, edits, `fetch`/`push`/`pull` |
+| `store` | `InMemory` `ObjectStore` | `ArtifactId`->physical map, Parquet chunk/edge I/O, 52B (`pack_id == 0`) descriptors, `1->N` index, edits, `fetch`/`push`/`pull`, GC tombstone before delete |
 | `sql` | resolved fixtures and lazy batch streams | DataFusion SQL, `Logical::validate_view`, params, JSON/map UDFs, cross-ref joins, 13 sys tables |
 | `exec` | pure SM unit tests + fake `WorkerCall` | `Sql`/`Union`/`1->1`/`1->N`/`N->M`/`actor`/`loop`/`follow`, OOM split, per-value cache |
-| `coord` | pure `select_node`, catalog, dispatch and maintenance fixtures | Stage 3: `ExecutionPlan` run, `PlanStale` CAS, single-flight build, `eviction_epoch` fencing, journal, cancel, GC tombstone before delete |
+| `coord` | pure `select_node`, catalog, dispatch and maintenance fixtures | Stage 3: `ExecutionPlan` run, `PlanStale` CAS, single-flight build, `eviction_epoch` fencing, journal, cancel, GC preview and epoch checks |
 | `node` | test event sink and isolated workers | `uv` & `cache/builds/` pools, cgroups/OOM, NVMe TinyLFU + `temp` spool, range cache, `TMPDIR` |
 | `server` | embedded `coord` and real joined nodes | authorized direct calls, zero internal codecs, registry, recovery, 3-step `push`, scoped transfers, HTTP/UI |
 | `cli` | built binary, real local host and server | 26 subcommands, `--json`, `wait` exit codes, detached host, `doctor`, one logical submission and live subscriptions |
