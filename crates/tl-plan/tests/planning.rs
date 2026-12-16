@@ -5,13 +5,11 @@ use tl_graph::{
     ActorSpec, ComputeShape, DesiredGraph, Field, InputRef, InputSpec, LineageId, NodeId, OpKind, OpNode,
     PersistMode, Runtime, TargetPort, TypeSpec,
 };
-use tl_plan::{
-    BaseSnapshot, CacheRule, ExecutionPlan, NodePlanState, PlanRequest, Pricing, ProbeResult, Reason,
-    ResolvedNode, RetrySpec, derive_keys, finalize_plan,
-};
+use tl_plan::{CacheRule, ExecutionPlan, PlanRequest, RetrySpec, derive_keys, finalize_plan};
 use tl_run::ArtifactId;
 use tl_work::{
-    ChunkVersion, MaskSpec, RefreshOverlay, RowFilter, SliceAction, UnitKey, WorkKind, WorkVolume,
+    BaseSnapshot, ChunkVersion, MaskSpec, NodePlanState, Pricing, ProbeResult, Reason, RefreshOverlay,
+    ResolvedNode, RowFilter, SliceAction, UnitKey, WorkKind, WorkVolume,
 };
 fn add(g: &mut DesiredGraph, label: &str, src: Option<NodeId>, shape: ComputeShape) -> NodeId {
     let mut inputs = Map::new();

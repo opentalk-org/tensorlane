@@ -1,22 +1,60 @@
 //! One set of typed store operations for the local host and the server.
+#![doc = include_str!("../tests/boundaries.md")]
 #![forbid(unsafe_code)]
+use arrow_array::RecordBatch;
+use futures_core::Stream;
 use std::sync::Arc;
-use tl_core::{Error, Hash, Map, Result, Set, invalid};
+use tl_core::{Hash, Map, Result, Set};
 use tl_gc::{GcPlan, Reclaimed, Retention};
 use tl_graph::{NodeId, TargetPort};
-use tl_job::{Capacity, Heartbeat, JobAssignment, JobEvent, JobId, JobTask, Lease, WorkerId};
-use tl_net::Dispatch;
-use tl_plan::{
-    ExecutionPlan, InputSnapshots, KeepMap, NodePlanState, PlanReport, PlanRequest, ProbeResult, ProbeSpec,
-    ResolvedGraph,
-};
-use tl_run::{ArtifactId, CommitId, GitRevision, GitRun, RunId, StoreId};
+use tl_job::{Capacity, Heartbeat, JobAssignment, JobEvent, Lease, WorkerId};
+use tl_plan::{ExecutionPlan, PlanReport, PlanRequest};
+use tl_run::{ArtifactId, CommitId, GitRun, RunId, StoreId};
 use tl_sql::Query;
 use tl_store::{
-    Batches, Catalog, CommitManifest, Edit, Head, PinEntry, PlanningBase, Publication, RefEdit, RefEntry,
-    Transfer,
+    CommitManifest, Edit, Head, PinEntry, PlanningBase, Publication, RefEdit, RefEntry, Transfer,
 };
-use tl_work::{TelemetrySnapshot, WorkVolume};
+use tl_work::{
+    InputSnapshots, KeepMap, NodePlanState, ProbeResult, ProbeSpec, ResolvedGraph, TelemetrySnapshot,
+    WorkVolume,
+};
+
+mod owner;
+pub use owner::apply_gc;
+
+/// Admission and cancellation must remain available while jobs run.
+/// The node sends heartbeats and progress independently.
+pub trait Dispatch: Send + Sync {
+    fn assign(&self, job: JobAssignment) -> impl Future<Output = Result<()>> + Send;
+    fn cancel(&self, lease: &Lease) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Scheduler-owned state for one lease generation. Retire it before
+/// requesting cancellation or issuing a replacement lease.
+pub struct ActiveJob {
+    assignment: JobAssignment,
+    next_sequence: Option<u64>,
+}
+
+/// Only events validated against the active assignment can be journaled.
+pub struct AcceptedEvent(JobEvent);
+
+impl AcceptedEvent {
+    pub fn event(&self) -> &JobEvent {
+        &self.0
+    }
+}
+
+/// The owner acknowledges durable progress after this call succeeds.
+///
+/// ```compile_fail,E0308
+/// fn bypass(journal: &impl tl_coord::RunJournal, raw: tl_job::JobEvent) {
+///     let _ = journal.record(&[raw]);
+/// }
+/// ```
+pub trait RunJournal {
+    fn record(&self, accepted: &[AcceptedEvent]) -> impl Future<Output = Result<()>> + Send;
+}
 
 /// The same owner is assembled in a local host and in each server project.
 /// C grants metadata reads. D enqueues jobs on a local node or a joined pool.
@@ -26,64 +64,6 @@ pub struct Coordinator<C, D> {
     workers: Arc<D>,
 }
 
-impl<C: Catalog, D: Dispatch> Coordinator<C, D> {
-    pub fn new(store: StoreId, catalog: C, workers: D) -> Self {
-        Self { store, catalog, workers: Arc::new(workers) }
-    }
-
-    pub fn store(&self) -> &StoreId {
-        &self.store
-    }
-
-    /// The only path from a compiled request to a plan, for both commands.
-    async fn prepare(
-        &self,
-        caller: &Caller,
-        request: &PlanRequest,
-    ) -> Result<(ExecutionPlan, Head, PlanningBase)> {
-        if caller.store != self.store {
-            return Err(Error::PermissionDenied("wrong store".into()));
-        }
-        let branch = request
-            .branch
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| invalid("resolve the project branch before planning"))?;
-        let retry = request.retry.as_ref().map(|r| &r.run_id);
-        let base = self.catalog.base(branch, request.from_ref.as_deref(), retry).await?;
-        let (keys, spec) = tl_plan::derive_keys(request, &base.snapshot())?;
-        let (probe, inputs) = self.catalog.probe(&base, &spec).await?;
-        let plan = tl_plan::finalize_plan(keys, &probe, &inputs, &base.pricing)?;
-        let head =
-            Head { branch: branch.into(), expected: base.destination.clone(), eviction_epoch: probe.epoch };
-        Ok((plan, head, base))
-    }
-
-    pub async fn plan(&self, caller: &Caller, request: &PlanRequest) -> Result<PlanSummary> {
-        let (plan, _, _) = self.prepare(caller, request).await?;
-        Ok(plan.into())
-    }
-
-    /// Start directly from the captured run. No client-side plan round trip.
-    /// No lease is issued if planning fails or the expected hash has drifted.
-    pub async fn start_run<S: Scheduler>(
-        &self,
-        caller: &Caller,
-        request: RunRequest,
-        created_at_s: u64,
-    ) -> Result<(StartedRun<S, D>, Vec<Decision>)> {
-        if request.source.run_id.is_empty() {
-            return Err(invalid("missing run identity"));
-        }
-        GitRevision::parse(&request.source.git_sha)?;
-        let (plan, head, base) = self.prepare(caller, &request.plan).await?;
-        let scope = RunScope { store: self.store.clone(), head, source: request.source, created_at_s };
-        let (scheduler, decisions) = S::start(plan, &scope)?;
-        let run = StartedRun { scope, base, scheduler, workers: Arc::clone(&self.workers) };
-        Ok((run, decisions))
-    }
-}
-
 /// Owner-side state. Keep the exact read snapshot for probes and publication.
 /// Only an admitted run has access to a worker endpoint.
 pub struct StartedRun<S, D> {
@@ -91,25 +71,6 @@ pub struct StartedRun<S, D> {
     workers: Arc<D>,
     pub base: PlanningBase,
     pub scheduler: S,
-}
-
-impl<S, D: Dispatch> StartedRun<S, D> {
-    pub fn scope(&self) -> &RunScope {
-        &self.scope
-    }
-
-    /// Complete on admission. Job completion arrives independently as a fact.
-    pub async fn dispatch(&self, job: JobAssignment) -> Result<()> {
-        let scope = &self.scope;
-        if job.lease.store != scope.store
-            || job.lease.run != scope.source.run_id
-            || job.lease.eviction_epoch != scope.head.eviction_epoch
-            || !job.git_sha.as_str().eq_ignore_ascii_case(&scope.source.git_sha)
-        {
-            return Err(Error::PermissionDenied("assignment outside admitted run".into()));
-        }
-        self.workers.assign(job).await
-    }
 }
 
 /// Constructed by the trusted host after authorization. Never decoded from
@@ -124,22 +85,6 @@ pub struct PlanSummary {
     pub report: PlanReport,
     pub states: Map<NodeId, NodePlanState>,
     pub volumes: Map<NodeId, WorkVolume>,
-}
-
-impl From<ExecutionPlan> for PlanSummary {
-    fn from(plan: ExecutionPlan) -> Self {
-        Self {
-            plan_hash: plan.plan_hash,
-            report: plan.report,
-            states: plan.resolved.nodes.into_iter().map(|(id, n)| (id, n.state)).collect(),
-            volumes: plan
-                .stages
-                .into_iter()
-                .filter(|s| !matches!(s.work, tl_work::WorkKind::Actor(_)))
-                .map(|s| (s.node_id, s.volume))
-                .collect(),
-        }
-    }
 }
 
 /// A single captured revision covers every lease in this run. Retry and
@@ -190,7 +135,7 @@ pub trait Runs {
 }
 
 pub trait Tables {
-    type Stream: Batches;
+    type Stream: Stream<Item = Result<RecordBatch>> + Send;
     fn sql(&self, caller: &Caller, query: Query) -> impl Future<Output = Result<Self::Stream>> + Send;
     fn edit(
         &self,
@@ -255,7 +200,6 @@ pub trait Transfers {
 /// ```compile_fail,E0599
 /// use tl_coord::StoreApi;
 /// use tl_job::JobEvent;
-/// use tl_net::WorkerEvents;
 /// fn submit(client: &impl StoreApi, event: JobEvent) {
 ///     client.report(event);
 /// }
@@ -281,27 +225,6 @@ pub struct RunScope {
     pub head: Head,
     pub source: GitRun,
     pub created_at_s: u64,
-}
-
-impl RunScope {
-    pub fn assign(
-        &self,
-        job: JobId,
-        worker: WorkerId,
-        generation: u64,
-        resources: Capacity,
-        task: JobTask,
-    ) -> Result<JobAssignment> {
-        let lease = Lease {
-            store: self.store.clone(),
-            run: self.source.run_id.clone(),
-            job,
-            worker,
-            generation,
-            eviction_epoch: self.head.eviction_epoch,
-        };
-        JobAssignment::for_run(&self.source, lease, resources, task)
-    }
 }
 
 /// The owner merges these selected results into its base manifest, carrying
@@ -337,10 +260,21 @@ pub trait Scheduler {
 
 pub enum Fact {
     Capacity(Heartbeat),
-    Worker(Box<JobEvent>),
+    /// The owner supplies the current store epoch independently of the worker.
+    Worker {
+        live_epoch: u64,
+        event: Box<JobEvent>,
+    },
     Expired(Lease),
-    Probed { request: u64, result: ProbeResult, inputs: InputSnapshots },
-    Recorded { lease: Lease, sequence: u64 },
+    Probed {
+        request: u64,
+        result: ProbeResult,
+        inputs: InputSnapshots,
+    },
+    Recorded {
+        lease: Lease,
+        sequence: u64,
+    },
     Published(Publication),
     Cancel,
 }
@@ -348,7 +282,7 @@ pub enum Fact {
 pub enum Decision {
     Dispatch(Box<JobAssignment>),
     Cancel(Lease),
-    Record(Vec<JobEvent>),
+    Record(Vec<AcceptedEvent>),
     Reprobe { request: u64, spec: ProbeSpec },
     Publish(Box<RunResults>),
 }

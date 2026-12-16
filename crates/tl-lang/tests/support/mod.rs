@@ -1,9 +1,10 @@
-use std::{fs, path::Path};
+use std::{fs, path::PathBuf};
 use tl_source::InMemoryVfs;
 
 /// Read every example source, including modules the main pipeline never imports.
 pub fn example() -> InMemoryVfs {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/example");
+    // Cargo sets the package working directory for both regular and isolated proof runs.
+    let root = PathBuf::from("../../docs/example");
     let mut repo = InMemoryVfs::default();
     let mut pending = vec![root.clone()];
     while let Some(dir) = pending.pop() {

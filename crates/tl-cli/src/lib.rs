@@ -5,12 +5,11 @@ pub use commands::{
     AuthCommand, Command, Format, GcCommand, Invocation, NodeCommand, PinCommand, Role, SecretCommand,
     Selection, Target,
 };
-use tl_coord::{Coordinator, RunState};
+use tl_coord::{Coordinator, Dispatch, RunState};
 use tl_core::{Map, Result};
 use tl_graph::{DesiredGraph, Schema, SourceMap};
 use tl_lang::{Frontend, SqlLogicalValidator};
-use tl_net::{Dispatch, WorkerEvents};
-use tl_node::ComputeHost;
+use tl_node::{ComputeHost, WorkerEvents};
 use tl_run::StoreId;
 use tl_server::CompilerHook;
 use tl_source::Vfs;
@@ -32,7 +31,10 @@ pub fn project<C: Catalog, D: Dispatch>(
 
 /// Bind the progress path before advertising either a local or a joined node.
 /// The returned host is itself a dispatch endpoint.
-pub async fn node<N: ComputeHost>(mut host: N, events: impl WorkerEvents + Clone + 'static) -> Result<N> {
+pub async fn node<N: ComputeHost + Dispatch>(
+    mut host: N,
+    events: impl WorkerEvents + Clone + 'static,
+) -> Result<N> {
     host.bind(events.clone())?;
     events.heartbeat(host.capabilities()).await?;
     Ok(host)

@@ -1,9 +1,12 @@
-use super::{CacheRule, NodePlanState, PlanReport, PlanRequest, Pricing, Reason, ResolvedNode, RetrySpec};
+use super::{CacheRule, PlanReport, PlanRequest, RetrySpec};
 use ComputeShape::{Expand1ToN, ManyToMany, Map1To1, Reduce, Source};
 use tl_core::Set;
 use tl_graph::{ActorId, Arg, ComputeShape, InputSpec, NodeId, OpKind, OpNode};
 use tl_run::ArtifactId;
-use tl_work::{ChunkVersion, MaskSpec, RowFilter, SliceAction, StageWork, UnitKey, WorkKind, WorkVolume};
+use tl_work::{
+    ChunkVersion, MaskSpec, NodePlanState, Pricing, Reason, ResolvedNode, RowFilter, SliceAction, StageWork,
+    UnitKey, WorkKind, WorkVolume,
+};
 
 pub fn required_actors(n: &OpNode) -> Set<ActorId> {
     let mut ids = n.actors.iter().cloned().collect::<Set<_>>();

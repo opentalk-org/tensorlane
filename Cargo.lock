@@ -818,6 +818,8 @@ dependencies = [
 name = "tl-cli"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "futures-core",
  "serde_json",
  "tl-coord",
  "tl-core",
@@ -832,18 +834,20 @@ dependencies = [
  "tl-source",
  "tl-sql",
  "tl-store",
+ "tl-work",
 ]
 
 [[package]]
 name = "tl-coord"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "futures-core",
  "serde_json",
  "tl-core",
  "tl-gc",
  "tl-graph",
  "tl-job",
- "tl-net",
  "tl-plan",
  "tl-run",
  "tl-sql",
@@ -865,13 +869,12 @@ name = "tl-exec"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "futures-core",
  "serde_json",
  "tl-core",
  "tl-graph",
  "tl-job",
  "tl-run",
- "tl-sql",
- "tl-store",
  "tl-work",
 ]
 
@@ -926,7 +929,6 @@ name = "tl-net"
 version = "0.1.0"
 dependencies = [
  "tl-core",
- "tl-job",
 ]
 
 [[package]]
@@ -980,12 +982,10 @@ dependencies = [
  "tl-core",
  "tl-graph",
  "tl-job",
- "tl-net",
  "tl-repo",
  "tl-run",
  "tl-source",
  "tl-storage",
- "tl-store",
 ]
 
 [[package]]
@@ -999,12 +999,12 @@ dependencies = [
 name = "tl-sql"
 version = "0.1.0"
 dependencies = [
- "serde_json",
+ "arrow-array",
+ "futures-core",
  "tl-core",
  "tl-graph",
- "tl-plan",
  "tl-run",
- "tl-store",
+ "tl-work",
 ]
 
 [[package]]
@@ -1019,13 +1019,11 @@ name = "tl-store"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "futures-core",
  "serde",
  "serde_json",
  "tl-core",
- "tl-gc",
  "tl-graph",
- "tl-job",
- "tl-plan",
  "tl-run",
  "tl-storage",
  "tl-work",

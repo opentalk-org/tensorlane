@@ -1,10 +1,12 @@
 //! SQL planning uses schemas alone. Data queries stream Arrow batches.
+#![doc = include_str!("../tests/boundaries.md")]
 #![forbid(unsafe_code)]
+use arrow_array::RecordBatch;
+use futures_core::Stream;
 use tl_core::{Map, Result};
-use tl_graph::{DesiredGraph, Schema, SourceMap, SqlSpec};
-use tl_plan::{BaseSnapshot, ResolvedGraph};
+use tl_graph::{Schema, SourceMap, SqlSpec};
 use tl_run::{CommitId, StoreId};
-use tl_store::{ArtifactReader, Batches};
+use tl_work::{ResolvedGraph, Scan};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scalar {
@@ -43,29 +45,29 @@ pub trait Logical {
     fn describe(&self, query: &Query, schemas: &Map<String, Schema>) -> Result<Schema>;
 }
 
+/// Execute a bound query with one read-only callback. Fetching batches
+/// is lazy. Dropping the stream stops demand for further input.
 pub trait Engine: Sync {
-    type Stream: Batches;
-    fn query(
+    type Output: Stream<Item = Result<RecordBatch>> + Send;
+
+    fn query<B>(
         &self,
         request: Query,
         views: &[CatalogView<'_>],
-        reader: &impl ArtifactReader,
-    ) -> impl Future<Output = Result<Self::Stream>> + Send;
-    /// Inputs follow the compiler's ordered $inN slots. No catalog lookup.
+        read: impl Fn(Scan<'_>) -> B + Send + Sync,
+    ) -> impl Future<Output = Result<Self::Output>> + Send
+    where
+        B: Stream<Item = Result<RecordBatch>> + Send + 'static;
+}
+
+/// The execution driver needs only an ordered pipeline SELECT. It cannot
+/// open an interactive query or access a catalog through this operation.
+pub trait View: Sync {
+    type Output: Stream<Item = Result<RecordBatch>> + Send;
+
     fn view(
         &self,
         spec: &SqlSpec,
-        inputs: Vec<impl Batches>,
-    ) -> impl Future<Output = Result<Self::Stream>> + Send;
-}
-
-/// Historical resolution applies the same KEEP map as the planner to the
-/// source map compiled from the selected commit before exposing its tables.
-pub fn resolve_historical(
-    base: &BaseSnapshot<'_>,
-    graph: &DesiredGraph,
-    names: &mut SourceMap,
-) -> Result<ResolvedGraph> {
-    tl_plan::rekey_source_map(graph, names, base.keep_map)?;
-    Ok(tl_plan::resolve_commit(base))
+        inputs: Vec<impl Stream<Item = Result<RecordBatch>> + Send + 'static>,
+    ) -> Self::Output;
 }

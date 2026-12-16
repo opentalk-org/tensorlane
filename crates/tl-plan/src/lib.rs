@@ -3,65 +3,18 @@
 #![forbid(unsafe_code)]
 mod keys;
 mod planning;
-mod resolved;
 mod targets;
 mod work;
 
 pub use crate::keys::rekey_source_map;
 pub use crate::planning::DerivedKeys;
 pub use crate::targets::{cache_rules, resolve_targets};
-pub use resolved::{
-    KeepMap, NodePlanState, Reason, ResolvedGraph, ResolvedNode, ResolvedTable, ResolvedUnits,
+use tl_core::{Hash, Result, Set};
+use tl_graph::{DesiredGraph, NodeId, SourceMap, TargetPort};
+use tl_run::RunId;
+use tl_work::{
+    BaseSnapshot, InputSnapshots, KeepMap, Pricing, ProbeResult, ProbeSpec, ResolvedGraph, StageWork,
 };
-use tl_core::{Hash, Map, Result, Set};
-use tl_graph::{DesiredGraph, NodeId, TargetPort};
-use tl_run::{ArtifactId, CommitId, RunId};
-use tl_work::{ChunkVersion, StageWork, TelemetrySnapshot};
-
-// The coordinator passes only logical metadata across the planner/store boundary.
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExternalSource {
-    pub format: String,
-    pub uri: String,
-}
-
-#[derive(Default, Debug)]
-pub struct ProbeSpec {
-    pub units: Set<ArtifactId>,
-    pub external: Map<NodeId, ExternalSource>,
-    pub versions: Map<NodeId, (TargetPort, String)>,
-    pub nodes: Set<NodeId>,
-}
-#[derive(Default, Debug)]
-pub struct ProbeResult {
-    pub epoch: u64,
-    pub evicted: Set<ArtifactId>,
-    pub recovered: Map<NodeId, ResolvedNode>,
-    pub hits: Map<NodeId, ResolvedNode>,
-    pub versions: Map<NodeId, (CommitId, ResolvedNode)>,
-}
-pub type InputSnapshots = Map<NodeId, Vec<ChunkVersion>>;
-
-/// Borrow the four manifest fields inspected by the planner. The run journal,
-/// Git provenance, blob inventory, metrics and storage policy stay with the owner.
-///
-/// ```compile_fail,E0609
-/// fn revision(base: tl_plan::BaseSnapshot<'_>) {
-///     let _ = base.git;
-/// }
-/// ```
-#[derive(Clone, Copy, Debug)]
-pub struct BaseSnapshot<'a> {
-    pub id: &'a CommitId,
-    /// Expected destination head. A new branch has no head, even with --from.
-    pub destination: Option<&'a CommitId>,
-    pub nodes: &'a Map<NodeId, ResolvedNode>,
-    pub ops: &'a Map<NodeId, Hash>,
-    pub keep_map: &'a KeepMap,
-    /// Optional read-only dependency snapshots, keyed by their local graph IDs.
-    pub imports: Option<&'a Map<NodeId, ResolvedNode>>,
-}
 
 #[derive(Clone, Debug)]
 pub enum CacheRule {
@@ -108,12 +61,6 @@ pub struct ExecutionPlan {
     pub graph: DesiredGraph,
     pub targets: Vec<TargetPort>,
 }
-#[derive(Default, Debug)]
-pub struct Pricing {
-    pub history: Map<Hash, TelemetrySnapshot>,
-    pub cross_region: Vec<String>,
-}
-
 /// Select the requested closure and describe one batch of metadata probes.
 /// Keep DerivedKeys with the coordinator. Only ProbeSpec goes to the store.
 pub fn derive_keys(request: &PlanRequest, base: &BaseSnapshot<'_>) -> Result<(DerivedKeys, ProbeSpec)> {
@@ -139,8 +86,16 @@ pub fn resolve_commit(m: &BaseSnapshot<'_>) -> ResolvedGraph {
     ResolvedGraph { nodes: m.nodes.clone() }
 }
 
-#[cfg(test)]
-mod tests;
+/// Historical resolution applies the same KEEP map as the planner to the
+/// source map compiled from the selected commit before exposing its tables.
+pub fn resolve_historical(
+    base: &BaseSnapshot<'_>,
+    graph: &DesiredGraph,
+    names: &mut SourceMap,
+) -> Result<ResolvedGraph> {
+    rekey_source_map(graph, names, base.keep_map)?;
+    Ok(resolve_commit(base))
+}
 
 #[cfg(test)]
-extern crate self as tl_plan;
+mod tests;

@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use tl_core::{Error, Hash, Map, Result, Set, invalid};
 use tl_graph::{ActorId, ActorSpec, OpNode, PersistMode, SlotKey, TargetPort, lineage};
 use tl_run::{ArtifactId, GitRevision, GitRun, RunId, StoreId};
-use tl_work::{BucketKey, CheckpointRef, StageWork, TelemetrySnapshot, UnitKey, WorkKind, WorkVolume};
+use tl_work::{
+    BucketKey, CheckpointRef, StageWork, TelemetrySnapshot, UnitKey, UnitReceipt, WorkKind, WorkVolume,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -136,16 +138,6 @@ pub struct Execution {
     pub stage: StageWork,
     pub inputs: Map<SlotKey, JobInput>,
     pub units: Set<UnitKey>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UnitReceipt {
-    pub output: TargetPort,
-    pub unit: UnitKey,
-    pub artifact: ArtifactId,
-    pub rows: u64,
-    pub blob_refs: Set<ArtifactId>,
 }
 
 /// The lease must still be active and its full identity must match. Sequence

@@ -1,34 +1,7 @@
-//! Pure retention decisions and exclusive application are distinct contracts.
+//! Pure retention policy over logical inventory and active runs.
 #![forbid(unsafe_code)]
 use tl_core::{Map, Result, Set};
-use tl_run::{ArtifactId, CommitId, GitRevision, RunId};
-
-/// Metadata-only inventory shared by store and GC. An artifact can retain
-/// other artifacts even when it has no direct readers.
-#[derive(Clone, Debug, Default)]
-pub struct LiveObjectGraph {
-    pub epoch: u64,
-    pub protected: Set<ArtifactId>,
-    pub objects: Map<ArtifactId, LiveArtifact>,
-    pub git_runs: Map<RunId, RunRef>,
-    pub live_commits: Set<CommitId>,
-}
-
-/// Match both the data commit and the Git keep-ref before releasing a run.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RunRef {
-    pub commit: CommitId,
-    pub git_sha: GitRevision,
-}
-
-#[derive(Clone, Debug)]
-pub struct LiveArtifact {
-    pub references: Set<ArtifactId>,
-    pub bytes: u64,
-    pub created_at_s: u64,
-    pub last_access_s: u64,
-    pub rebuild_usd: Option<f64>,
-}
+use tl_run::{ArtifactId, LiveObjectGraph, RunId, RunRef};
 
 pub const MIN_ORPHAN_GRACE_S: u64 = 3600;
 
@@ -92,23 +65,4 @@ pub trait RetentionPolicy {
 pub struct Reclaimed {
     pub deleted_bytes: u64,
     pub release_runs: Map<RunId, RunRef>,
-}
-
-/// Implemented by the store's exclusive maintenance adapter. It resolves
-/// logical artifacts to physical keys and preserves co-packed live artifacts.
-pub trait Reclaimer {
-    type Tombstone;
-    fn tombstone(
-        &mut self,
-        expected_epoch: u64,
-        artifacts: &Set<ArtifactId>,
-    ) -> impl Future<Output = Result<Self::Tombstone>> + Send;
-    /// The durable tombstone authorizes exactly its recorded set.
-    fn delete(&mut self, committed: Self::Tombstone) -> impl Future<Output = Result<u64>> + Send;
-}
-
-pub trait Collection {
-    /// Dry runs stop before this call. Recheck the epoch and write the durable
-    /// tombstone before deleting. Only the repository adapter releases Git refs.
-    fn apply_gc(owner: &mut impl Reclaimer, plan: GcPlan) -> impl Future<Output = Result<Reclaimed>> + Send;
 }

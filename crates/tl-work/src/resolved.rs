@@ -1,8 +1,8 @@
+use crate::{BucketKey, CheckpointRef, ChunkVersion, UnitKey};
 use serde::{Deserialize, Serialize};
 use tl_core::{Hash, Map, Set};
 use tl_graph::{NodeId, PortId, Schema};
 use tl_run::ArtifactId;
-use tl_work::{BucketKey, CheckpointRef, ChunkVersion, UnitKey};
 pub type ResolvedUnits = Map<(Option<PortId>, UnitKey), ArtifactId>;
 mod pairs {
     use super::{Deserialize, ResolvedUnits};

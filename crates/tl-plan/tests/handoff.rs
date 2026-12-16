@@ -1,15 +1,12 @@
+//! No compiler, repository or store is linked into these tests.
 mod support;
-use support::Base;
-// No compiler, repository or store is linked into these tests.
 use serde_json::{Value, from_str, from_value, json};
+use support::Base;
 use tl_core::{Error, Map, Result};
 use tl_graph::{DesiredGraph, OpKind, OpNode, TargetPort};
-use tl_plan::{
-    ExecutionPlan, InputSnapshots, PlanRequest, Pricing, ProbeResult, ProbeSpec, ResolvedNode, derive_keys,
-    finalize_plan,
-};
+use tl_plan::{ExecutionPlan, PlanRequest, derive_keys, finalize_plan};
 use tl_run::ArtifactId;
-use tl_work::{StageWork, UnitKey, WorkKind};
+use tl_work::{InputSnapshots, Pricing, ProbeResult, ProbeSpec, ResolvedNode, StageWork, UnitKey, WorkKind};
 
 fn plan(req: &PlanRequest, base: &Base, epoch: u64) -> Result<(ProbeSpec, ExecutionPlan)> {
     let (keys, spec) = derive_keys(req, &base.into())?;

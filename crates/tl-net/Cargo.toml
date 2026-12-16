@@ -5,4 +5,3 @@ edition.workspace = true
 
 [dependencies]
 tl-core.workspace = true
-tl-job.workspace = true

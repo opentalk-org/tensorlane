@@ -1,12 +1,13 @@
 //! Pure shape transitions and the narrow capabilities of the execution driver.
+#![doc = include_str!("../tests/boundaries.md")]
 #![forbid(unsafe_code)]
+use arrow_array::RecordBatch;
+use futures_core::Stream;
 use tl_core::{Error, Hash, Map, Result, invalid};
-use tl_graph::{ActorId, CallSpec, OpKind, OpNode, PortId, Runtime, SlotKey};
+use tl_graph::{ActorId, CallSpec, OpKind, OpNode, PortId, Runtime, SlotKey, SqlSpec};
 use tl_job::{Execution, JobUpdate};
 use tl_run::ArtifactId;
-use tl_sql::Engine;
-use tl_store::{ArtifactReader, ArtifactWriter, Batches, RecordBatch};
-use tl_work::{BucketKey, CheckpointRef, UnitKey};
+use tl_work::{BucketKey, CheckpointRef, Destination, UnitKey, UnitReceipt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delta {
@@ -104,23 +105,52 @@ pub trait Progress: Send {
     fn report(&mut self, update: JobUpdate) -> impl Future<Output = Result<()>> + Send;
 }
 
-/// A lease-scoped binding for temporary data. The node owns peer connections.
-pub trait Streams: Sync {
-    type Input: Batches;
-    fn input(&self, slot: &SlotKey) -> impl Future<Output = Result<Self::Input>> + Send;
-    fn emit(&self, item: Emission) -> impl Future<Output = Result<()>> + Send;
+/// Reads name a unit of an assigned slot or a saved checkpoint bucket.
+/// The host validates each request against the execution bound to this stream.
+#[derive(Clone, Copy, Debug)]
+pub enum Read<'a> {
+    Unit { slot: &'a SlotKey, unit: &'a UnitKey },
+    Checkpoint(&'a BucketKey),
 }
 
-/// The node owns OS resources, transport, batching capacity and the lease.
-/// The driver sees only one assignment and the capabilities needed to execute it.
+impl Read<'_> {
+    pub fn validate(self, execution: &Execution) -> Result<()> {
+        let assigned = match self {
+            Self::Unit { slot, unit } => {
+                execution.inputs.contains_key(slot) && execution.units.contains(unit)
+            }
+            Self::Checkpoint(bucket) => execution.stage.checkpoints.contains_key(bucket),
+        };
+        if !assigned {
+            return Err(invalid("read outside assigned inputs or checkpoints"));
+        }
+        Ok(())
+    }
+}
+
+/// The host binds stored artifacts and peer streams to the assignment.
+/// Drivers cannot open arbitrary artifacts or choose a store.
+pub trait Streams: Sync {
+    type Input: Stream<Item = Result<RecordBatch>> + Send + 'static;
+    fn input(&self, read: Read<'_>) -> impl Future<Output = Result<Self::Input>> + Send;
+    fn emit(&self, item: Emission) -> impl Future<Output = Result<()>> + Send;
+    fn persist(
+        &self,
+        destination: Destination,
+        batches: impl Stream<Item = Result<RecordBatch>> + Send,
+    ) -> impl Future<Output = Result<UnitReceipt>> + Send;
+}
+
+/// One assignment. The supplied view operation sees only ordered input
+/// streams and a compiled SELECT. Only the host holds the SQL engine.
 pub trait Driver: Streams {
-    fn execute(
+    fn execute<B>(
         &self,
         execution: Execution,
-        reader: &impl ArtifactReader,
-        writer: &impl ArtifactWriter,
-        sql: &impl Engine,
+        view: impl Fn(&SqlSpec, Vec<Self::Input>) -> B + Send + Sync,
         worker: &mut impl WorkerCall,
         progress: &mut impl Progress,
-    ) -> impl Future<Output = Result<()>> + Send;
+    ) -> impl Future<Output = Result<()>> + Send
+    where
+        B: Stream<Item = Result<RecordBatch>> + Send;
 }

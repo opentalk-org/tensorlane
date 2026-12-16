@@ -4,9 +4,9 @@ use tl_source::InMemoryVfs;
 
 #[test]
 fn compiler_matches_shared_graphs() -> Result<()> {
+    let path = std::path::Path::new("../../contracts/graph");
+    let text = |file: &str| std::fs::read_to_string(path.join(file)).unwrap();
     for case in ["simple", "branching", "feedback_loop"] {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts/graph");
-        let text = |file: &str| std::fs::read_to_string(path.join(file)).unwrap();
         let mut repo = InMemoryVfs::default();
         repo.add("ops.py", text("ops.py"));
         repo.add("main.tlane", text(&format!("{case}.tlane")));

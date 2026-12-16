@@ -1,11 +1,12 @@
 //! Branch-local equivalences. The requested code remains on each executable
 //! compute node. Only the identity used to look up its data is canonicalized.
-use crate::{BaseSnapshot, CacheRule, KeepMap, PlanReport, PlanRequest};
+use crate::{CacheRule, PlanReport, PlanRequest};
 use tl_core::{Error, Hash, Map, Result};
 use tl_graph::{
     ComputeShape, DesiredGraph, Field, InputRef, InputSpec, NodeId, OpKind, OpNode, SourceMap, TargetPort,
     TypeSpec, lineage, same_outputs,
 };
+use tl_work::{BaseSnapshot, KeepMap};
 
 fn planning(reason: impl Into<String>) -> Error {
     Error::Planning(reason.into())

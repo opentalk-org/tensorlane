@@ -1,13 +1,12 @@
 use super::support::Base;
 use crate::keys::{apply_keep, can_widen, canonical, canonicalize, rekey_source_map};
-use crate::{BaseSnapshot, CacheRule, ExecutionPlan, PlanReport, PlanRequest};
-use crate::{KeepMap, ResolvedNode, ResolvedTable};
+use crate::{CacheRule, ExecutionPlan, PlanReport, PlanRequest};
 use tl_core::{Error, Map, Set, digest};
 use tl_graph::{
     ComputeShape, DesiredGraph, Field, InputRef, InputSpec, LineageId, LoopBindings, LoopExport, NodeId,
     OpKind, OpNode, PersistMode, PortRef, Runtime, SourceMap, SqlSpec, TypeSpec,
 };
-use tl_work::MaskSpec;
+use tl_work::{BaseSnapshot, KeepMap, MaskSpec, ResolvedNode, ResolvedTable};
 
 fn op(shape: ComputeShape) -> OpKind {
     OpKind::Compute { shape, runtime: Runtime::Python, call: Box::default() }

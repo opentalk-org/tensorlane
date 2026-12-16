@@ -46,6 +46,7 @@ tl-coord = { path = "crates/tl-coord" }
 tl-node = { path = "crates/tl-node" }
 tl-server = { path = "crates/tl-server" }
 arrow-array = "59"
+futures-core = "0.3"
 blake3 = "1.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

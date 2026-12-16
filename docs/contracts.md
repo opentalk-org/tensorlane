@@ -7,15 +7,17 @@ The workspace builds 19 libraries. The compiler, planner, project assembly, coor
 ## What each phase can see
 
 ```text
-tl-lang   -> tl-core   tl-graph   tl-source
-tl-plan   -> tl-core   tl-graph   tl-run      tl-work
-tl-job    -> tl-core   tl-graph   tl-run      tl-work
-tl-net    -> tl-core   tl-job
+tl-lang                       -> core, graph, source
+tl-plan, tl-sql, tl-job       -> core, graph, run, work
+tl-store                      -> core, graph, run, work, storage
+tl-exec                       -> core, graph, run, work, job
+tl-gc                         -> core, run
+tl-net                        -> core
 ```
 
-These are direct Cargo imports. The compiler can read an immutable snapshot, construct schemas and build a graph. Its dependency tree ends there. The planner can describe a stage and price it. It has no repository view or worker API. An assignment adds the worker, lease and bound inputs after planning. Only the transport exposes delivery operations.
+These are direct Cargo imports. The compiler reads a snapshot and builds an anonymous graph. The planner, SQL engine and job validator independently consume logical values. Only an assignment adds worker identity and a lease to planned work. The store can write a unit and return a receipt without knowing which worker produced it.
 
-The [compiler](../crates/tl-lang/tests/boundaries.md) and [planner](../crates/tl-plan/tests/boundaries.md) each test imports that Rust must reject. Their tests use the same dependency boundaries as production. No feature or re-export in `tl-core` exposes the later phases.
+The [compiler](../crates/tl-lang/tests/boundaries.md), [planner](../crates/tl-plan/tests/boundaries.md), [store](../crates/tl-store/tests/boundaries.md), [SQL](../crates/tl-sql/tests/boundaries.md), [execution](../crates/tl-exec/tests/boundaries.md), [coordinator](../crates/tl-coord/tests/boundaries.md) and [transport](../crates/tl-net/tests/boundaries.md) tests include imports that Rust must reject. No feature or re-export in `tl-core` exposes the later phases.
 
 ## Assembly
 
@@ -53,7 +55,7 @@ SourcePolicy::compile_at                      -> verify, Repository::at_commit
 
 The two small private adapters in `tl-cli` connect the compiler's SQL requirement to the SQL provider, and the server's compiler requirement to the frontend. The compiler receives a snapshot and a schema operation. It has no catalog, batch reader or credentials. Editor `Preview` may contain provisional SQL types. Use checked compilation for a run.
 
-The [coordinator](../crates/tl-coord/src/lib.rs) implements the next part. A client can submit a run directly. It needs a prior plan only if it wants to supply that plan's hash as a precondition.
+The [coordinator](../crates/tl-coord/src/owner.rs) implements the next part. A client can submit a run directly. It needs a prior plan only if it wants to supply that plan's hash as a precondition.
 
 ```text
 plan(caller, request)                    start_run(caller, run, created_at_s)
@@ -86,10 +88,23 @@ Scheduler::transition(fact)  ->  Dispatch | Cancel | Record | Reprobe | Publish
 RunScope::assign             ->  JobAssignment (revision, lease, resources, task)
 StartedRun::dispatch         ->  Dispatch::assign   ->  node / exec / WorkerCall
 WorkerEvents::report         <-  JobEvent          <-  progress and receipts
-PublicationStore             <-  record, publish
+ActiveJob::accept            ->  AcceptedEvent     ->  RunJournal::record
+PublicationStore::publish    <-  Head + CommitManifest
 ```
 
 Dispatch requires an admitted run and checks its store, run ID, revision and epoch. It returns on admission. Completion arrives separately. Validate each event against its assignment, live lease, epoch and sequence. Jobs share the run's revision. Data streams travel between workers and storage separately from events. A fully cached plan has no stages. The owner still handles run publication, and a cached follow run keeps listening for changes.
+
+The scheduler registers one `ActiveJob` per new lease with `RunScope::track`. The owner supplies the current store epoch. `ActiveJob::accept` reserves each sequence once, starting at zero. Terminal events close the lease. Revoke the entry before sending a cancellation or replacing the lease. The host records accepted events in its run journal before acknowledging durable progress. Recovery must restore leases, sequences, pending uploads and skipped units before admitting work or collecting artifacts. A `JobEvent` carries a `UnitReceipt` when a unit commits. Only the receipt crosses the artifact boundary.
+
+### Reads, computation and retention
+
+| Consumer | Host supplies | What stays outside |
+| --- | --- | --- |
+| `sql::Engine::query` | Immutable catalog views and a lazy `Scan → Stream` callback | Store writes, refs and planning |
+| `exec::Driver::execute` | One assignment, reads scoped to slot and unit or checkpoint bucket, a SELECT over ordered inputs, worker calls and progress | Catalog queries, peer tickets and physical layout |
+| `gc::RetentionPolicy::plan_gc` | Logical inventory, active runs, policy and time | Object keys, Git and deletion |
+
+A dry run returns the retention plan. For an applied plan, `coord::apply_gc` asks the store for exclusive ownership at the planned epoch. For a nonempty removal set the store first commits a tombstone, then deletes only the committed set. The caller receives the actual deleted bytes and Git refs eligible for release by the repository.
 
 ## Crate map
 
@@ -100,24 +115,24 @@ The last column lists all direct production dependencies within this workspace. 
 | [core](../crates/tl-core/src/lib.rs) | Errors, results, ordered collections, hashing and path validation. No domain records or I/O traits. | none |
 | [source](../crates/tl-source/src/lib.rs) | Repository-relative paths → snapshot bytes via `Vfs`. Includes `InMemoryVfs` for callers with source bytes. | core |
 | [graph](../crates/tl-graph/src/lib.rs) | Schemas, ports, calls and anonymous lineage → `DesiredGraph` and an ephemeral `SourceMap`. | core |
-| [run](../crates/tl-run/src/lib.rs) | Run, store, commit and artifact identities, checked `GitRevision` and captured `GitRun` provenance. | core |
-| [work](../crates/tl-work/src/lib.rs) | Logical versions, masks, unit keys, checkpoints, work volumes, `StageWork` and telemetry. No worker selection. | core, graph, run |
-| [job](../crates/tl-job/src/lib.rs) | Assigned execution, capacity, heartbeat, job and worker IDs, leases, events and receipts. Pure validation. | core, graph, run, work |
+| [run](../crates/tl-run/src/lib.rs) | Run, store, commit and artifact identities, Git provenance and logical inventory for retention. | core |
+| [work](../crates/tl-work/src/lib.rs) | Resolved versions, probes, pricing, unit keys, checkpoints, stages, scans, destinations and receipts. No worker identity or I/O. | core, graph, run |
+| [job](../crates/tl-job/src/lib.rs) | Assigned execution, capacity, worker IDs, leases and events. Checks task inputs and receipt scope. | core, graph, run, work |
 | [lang](../crates/tl-lang/src/lib.rs) | Snapshot and schema validation → graph and ephemeral names, diagnostics, formatting, generated file contents or editor replies. Pure. | core, source, graph |
-| [plan](../crates/tl-plan/src/lib.rs) | Graph, targets, base metadata and supplied facts → probes, resolved state and work. Pure. | core, graph, run, work |
+| [plan](../crates/tl-plan/src/lib.rs) | Graph, targets, base metadata and supplied facts → probes, resolved state and work. Resolves historical aliases. Pure. | core, graph, run, work |
 | [repo](../crates/tl-repo/src/lib.rs) | Revision and dependency pins → repository snapshot. Owns Git capture, keep-refs and transfer. | core, source, run |
 | [storage](../crates/tl-storage/src/lib.rs) | Physical keys, ranges, bytes and conditions → reads, writes and multipart operations. An exclusive owner has a separate delete capability. | core |
-| [net](../crates/tl-net/src/lib.rs) | Assignment or cancellation → admission. Worker heartbeats and events return independently. Peer streams use credits. | core, job |
-| [gc](../crates/tl-gc/src/lib.rs) | Inventory, active runs, policy and supplied time → pure collection plan. Apply via an exclusive `Reclaimer`. | core, run |
-| [store](../crates/tl-store/src/lib.rs) | Logical artifact handles → metadata, Arrow batches and receipts. Owns physical layout, manifests, references, publication and sync. | core, graph, run, work, job, plan, storage, gc |
-| [sql](../crates/tl-sql/src/lib.rs) | Logical queries and schemas → schema. Bound queries with readers or streams → batches. | core, graph, run, plan, store |
-| [exec](../crates/tl-exec/src/lib.rs) | Pure machine steps → actions. The driver uses scoped artifact, SQL, stream, progress and worker operations. | core, graph, run, work, job, store, sql |
-| [coord](../crates/tl-coord/src/lib.rs) | Project requests → plan summary or run decisions. Owns scheduling, logical reads, subscriptions and publication decisions. | core, graph, run, work, job, plan, net, gc, store, sql |
-| [node](../crates/tl-node/src/lib.rs) | Assigned jobs → worker sessions, execution and events. Owns process pools, resources and peer connections. | core, graph, job, net, exec |
-| [server](../crates/tl-server/src/lib.rs) | Credentials and store → authorized owner. Verifies source, scopes uploads and manages recovery. | core, source, graph, run, job, repo, storage, net, store, coord |
-| [cli](../crates/tl-cli/src/lib.rs) | Typed inputs for 26 commands, project and node assembly, presentation and exit codes. | core, source, graph, run, lang, net, store, sql, coord, node, server |
+| [net](../crates/tl-net/src/lib.rs) | Peer tickets and credit limits → framed streams. The caller supplies the identity type. | core |
+| [gc](../crates/tl-gc/src/lib.rs) | Logical inventory, active runs, policy and supplied time → retention plan. Pure. | core, run |
+| [store](../crates/tl-store/src/lib.rs) | Probes, scans and destinations → metadata, Arrow batches and receipts. Owns layout, manifests, publication, sync and exclusive reclamation. | core, graph, run, work, storage |
+| [sql](../crates/tl-sql/src/lib.rs) | Schemas → validated query types. A bound query with a scan callback or a pipeline SELECT with input streams → Arrow batches. | core, graph, run, work |
+| [exec](../crates/tl-exec/src/lib.rs) | Pure machine steps → actions. The driver receives assigned slots, a view operation, worker calls, scoped outputs and progress. | core, graph, run, work, job |
+| [coord](../crates/tl-coord/src/lib.rs) | Requests → plan summary or run decisions. Owns dispatch, event acceptance, journaling, publication decisions and GC application. | core, graph, run, work, job, plan, gc, store, sql |
+| [node](../crates/tl-node/src/lib.rs) | Assigned jobs → worker sessions, execution and events. Owns process pools, resource limits, worker feedback and peer connections. | core, graph, job, net, exec |
+| [server](../crates/tl-server/src/lib.rs) | Credentials and store → authorized owner. Verifies source, scopes uploads and manages recovery. | core, source, graph, run, job, repo, storage, coord |
+| [cli](../crates/tl-cli/src/lib.rs) | Typed inputs for 26 commands, project and node assembly, presentation and exit codes. | core, source, graph, run, lang, store, sql, coord, node, server |
 
-The store consumes the planner's probe types and GC's inventory types. This keeps physical storage out of both decision makers. Journal records use `tl-job` values directly. This lets the store record progress without linking the transport. Only the store maps `UnitKey` and `ArtifactId` to physical layout.
+Only the store maps `UnitKey` and `ArtifactId` to physical layout. Store and planner exchange `tl-work` values. Store and retention policy exchange the `tl-run` inventory. The coordinator connects these operations.
 
 ## Planner entry points
 
@@ -129,6 +144,7 @@ The store consumes the planner's probe types and GC's inventory types. This keep
 | `finalize_plan` | Continuation, probe result, input snapshots and pricing → ordered execution plan |
 | `rekey_source_map` | Graph and historical KEEP map → updates the supplied source map |
 | `resolve_commit` | Borrowed base → resolved historical graph |
+| `resolve_historical` | Borrowed base, graph and mutable source map → historical graph with names rebound using the archived KEEP map |
 
 ## Develop independently
 
@@ -138,7 +154,8 @@ Use the [shared examples](../contracts/README.md) to compare both sides of a han
 cargo test --locked -p tl-lang --test handoff
 cargo test --locked -p tl-plan --test handoff
 cargo test --locked -p tl-job --test jobs
-cargo test --locked -p tl-cli --test assembly
+cargo test --locked -p tl-coord --test handoff --test maintenance
+cargo test --locked -p tl-cli --test assembly --test streams
 ```
 
-The [assembly tests](../crates/tl-cli/tests/assembly.rs) count logical calls and exercise both routes using the real compiler, planner and coordinator with test-only providers. Physical request counts and deployment parity require the [runtime tests](project.md#deployment-parity-tests).
+The [stream test](../crates/tl-cli/tests/streams.rs) passes a lazy Arrow source through both SQL interfaces. The [assembly tests](../crates/tl-cli/tests/assembly.rs) count logical calls and exercise both routes using the real compiler, planner and coordinator with test-only providers. Physical request counts and deployment parity require the [runtime tests](project.md#deployment-parity-tests).

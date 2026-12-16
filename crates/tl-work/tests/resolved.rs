@@ -1,4 +1,4 @@
-use tl_plan::ResolvedNode;
+use tl_work::ResolvedNode;
 #[test]
 fn duplicate_units_are_not_silently_overwritten() {
     let mut value = serde_json::to_value(ResolvedNode::default()).unwrap();

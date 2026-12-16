@@ -3,8 +3,8 @@
 use tl_core::{Hash, Result, invalid};
 use tl_exec::WorkerCall;
 use tl_graph::{OpKind, Runtime};
-use tl_job::{Capacity, Heartbeat, JobAssignment, JobTask, Lease};
-use tl_net::{Dispatch, PeerTicket, WorkerEvents};
+use tl_job::{Capacity, Heartbeat, JobAssignment, JobEvent, JobTask, Lease, WorkerId};
+use tl_net::PeerTicket;
 
 pub struct WorkerProfile {
     pub runtime: Runtime,
@@ -40,11 +40,16 @@ pub trait WorkerPool {
     fn drain(&self, profile: WorkerProfile) -> impl Future<Output = Result<()>> + Send;
 }
 
+pub trait WorkerEvents: Send + Sync {
+    fn heartbeat(&self, capabilities: Heartbeat) -> impl Future<Output = Result<()>> + Send;
+    fn report(&self, event: JobEvent) -> impl Future<Output = Result<()>> + Send;
+}
+
 /// Bind a worker event sink at session creation. Local and joined nodes
-/// accept the same assignments and cancellation messages through Dispatch.
-pub trait ComputeHost: Dispatch {
+/// use the same event interface. Dispatch is bound at project assembly.
+pub trait ComputeHost {
     /// Install the lifetime-owned progress sink before advertising capacity.
     fn bind(&mut self, events: impl WorkerEvents + 'static) -> Result<()>;
     fn capabilities(&self) -> Heartbeat;
-    fn connect_peer(&self, ticket: PeerTicket) -> impl Future<Output = Result<()>> + Send;
+    fn connect_peer(&self, ticket: PeerTicket<WorkerId>) -> impl Future<Output = Result<()>> + Send;
 }

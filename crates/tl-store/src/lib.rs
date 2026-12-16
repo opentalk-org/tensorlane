@@ -1,15 +1,17 @@
 //! Logical artifacts, snapshots, publication and sync. The physical mapping stays private.
+#![doc = include_str!("../tests/boundaries.md")]
 #![forbid(unsafe_code)]
-pub use arrow_array::RecordBatch;
+use arrow_array::RecordBatch;
+use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tl_core::{Hash, Map, Result, Set};
-use tl_gc::{LiveObjectGraph, Reclaimer};
-use tl_graph::{LineageId, NodeId, Schema, TargetPort};
-use tl_job::{JobEvent, UnitReceipt};
-use tl_plan::{BaseSnapshot, InputSnapshots, KeepMap, Pricing, ProbeResult, ProbeSpec, ResolvedNode};
-use tl_run::{ArtifactId, CommitId, GitRun, RunId, StoreId};
-use tl_work::{TelemetrySnapshot, UnitKey};
+use tl_graph::{LineageId, NodeId, TargetPort};
+use tl_run::{ArtifactId, CommitId, GitRun, LiveObjectGraph, RunId, StoreId};
+use tl_work::{
+    BaseSnapshot, Destination, InputSnapshots, KeepMap, Pricing, ProbeResult, ProbeSpec, ResolvedNode, Scan,
+    TelemetrySnapshot, UnitReceipt,
+};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CommitManifest {
@@ -95,32 +97,11 @@ pub trait Catalog: Sync {
     ) -> impl Future<Output = Result<(ProbeResult, InputSnapshots)>> + Send;
 }
 
-/// Backpressure is applied at next(). None is final, errors terminate the scan.
-pub trait Batches: Send {
-    fn next(&mut self) -> impl Future<Output = Result<Option<RecordBatch>>> + Send;
-}
-
-pub struct Scan<'a> {
-    pub artifacts: &'a [ArtifactId],
-    pub projection: &'a [usize],
-    pub schema: &'a Schema,
-    pub mask: Option<&'a ArtifactId>,
-}
-
+/// A scan is lazy. Polling the returned stream supplies backpressure.
+/// Return read errors on the stream, and end it after the first error.
 pub trait ArtifactReader: Sync {
-    type Stream: Batches;
-    fn scan(&self, request: Scan<'_>) -> impl Future<Output = Result<Self::Stream>> + Send;
-}
-
-pub struct Destination {
-    pub output: TargetPort,
-    pub unit: UnitKey,
-}
-
-impl Destination {
-    pub fn matches(&self, receipt: &UnitReceipt) -> bool {
-        self.output == receipt.output && self.unit == receipt.unit
-    }
+    type Stream: Stream<Item = Result<RecordBatch>> + Send + 'static;
+    fn scan(&self, request: Scan<'_>) -> Self::Stream;
 }
 
 /// Scoped to one authorized run, lease and eviction epoch by the node.
@@ -130,7 +111,7 @@ pub trait ArtifactWriter: Sync {
     fn persist(
         &self,
         destination: Destination,
-        batches: impl Batches,
+        batches: impl Stream<Item = Result<RecordBatch>> + Send,
     ) -> impl Future<Output = Result<UnitReceipt>> + Send;
 }
 
@@ -147,11 +128,10 @@ pub enum Publication {
     FailedRef { run: RunId, commit: CommitId, head_changed: bool },
 }
 
-/// Only the store owner can journal, advance refs or request maintenance.
+/// Only the store owner can advance refs.
 /// Publish the immutable manifest durably before conditionally advancing
 /// the branch. A failed or partial run and head drift preserve a failed ref.
 pub trait PublicationStore {
-    fn record(&self, accepted: &[JobEvent]) -> impl Future<Output = Result<()>> + Send;
     fn publish(
         &self,
         head: Head,
@@ -159,6 +139,20 @@ pub trait PublicationStore {
     ) -> impl Future<Output = Result<Publication>> + Send;
 }
 
+/// Implemented by the store's exclusive maintenance adapter. It resolves
+/// logical artifacts to physical keys and preserves co-packed live artifacts.
+pub trait Reclaimer {
+    type Tombstone;
+    fn tombstone(
+        &mut self,
+        expected_epoch: u64,
+        artifacts: &Set<ArtifactId>,
+    ) -> impl Future<Output = Result<Self::Tombstone>> + Send;
+    /// The durable tombstone authorizes exactly its recorded set.
+    fn delete(&mut self, committed: Self::Tombstone) -> impl Future<Output = Result<u64>> + Send;
+}
+
+/// Return an exclusive owner only while the inventory epoch still matches.
 pub trait Maintenance {
     type Owner: Reclaimer;
     fn inventory(&self) -> impl Future<Output = Result<LiveObjectGraph>> + Send;

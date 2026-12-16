@@ -16,21 +16,20 @@ allowed = {
     "tl-plan": {"tl-core", "tl-graph", "tl-run", "tl-work"},
     "tl-repo": {"tl-core", "tl-run", "tl-source"},
     "tl-storage": {"tl-core"},
-    "tl-net": {"tl-core", "tl-job"},
+    "tl-net": {"tl-core"},
     "tl-gc": {"tl-core", "tl-run"},
-    "tl-store": {"tl-core", "tl-graph", "tl-run", "tl-work", "tl-job",
-                 "tl-storage", "tl-plan", "tl-gc"},
-    "tl-sql": {"tl-core", "tl-graph", "tl-run", "tl-store", "tl-plan"},
-    "tl-exec": {"tl-core", "tl-graph", "tl-run", "tl-work", "tl-job", "tl-store", "tl-sql"},
+    "tl-store": {"tl-core", "tl-graph", "tl-run", "tl-work", "tl-storage"},
+    "tl-sql": {"tl-core", "tl-graph", "tl-run", "tl-work"},
+    "tl-exec": {"tl-core", "tl-graph", "tl-run", "tl-work", "tl-job"},
     "tl-coord": {"tl-core", "tl-graph", "tl-run", "tl-work", "tl-job",
-                 "tl-plan", "tl-store", "tl-sql", "tl-gc", "tl-net"},
+                 "tl-plan", "tl-store", "tl-sql", "tl-gc"},
     "tl-node": {"tl-core", "tl-graph", "tl-job", "tl-exec", "tl-net"},
     "tl-server": {"tl-core", "tl-graph", "tl-run", "tl-source", "tl-job",
-                  "tl-coord", "tl-repo", "tl-store", "tl-storage", "tl-net"},
+                  "tl-coord", "tl-repo", "tl-storage"},
     "tl-cli": {"tl-core", "tl-graph", "tl-run", "tl-source",
-               "tl-lang", "tl-net", "tl-node", "tl-store", "tl-sql", "tl-coord", "tl-server"},
+               "tl-lang", "tl-node", "tl-store", "tl-sql", "tl-coord", "tl-server"},
 }
-pure_crates = {"tl-core", "tl-graph", "tl-source", "tl-run", "tl-work", "tl-job", "tl-plan"}
+pure_crates = {"tl-core", "tl-graph", "tl-source", "tl-run", "tl-work", "tl-job", "tl-plan", "tl-gc"}
 data = subprocess.check_output(["cargo", "metadata", "--locked", "--format-version=1", "--no-deps"])
 packages = {p["name"]: p for p in json.loads(data)["packages"]}
 if packages.keys() != allowed.keys():

@@ -4,12 +4,10 @@ use tl_coord::{Caller, Coordinator};
 use tl_core::{Map, Result};
 use tl_graph::{DesiredGraph, SourceMap};
 use tl_job::Lease;
-use tl_net::Dispatch;
 use tl_repo::{Dependency, Repository};
 use tl_run::{ArtifactId, GitRevision, GitRun, RunId, StoreId};
 use tl_source::Vfs;
 use tl_storage::Part;
-use tl_store::Catalog;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Permission {
@@ -30,8 +28,8 @@ pub type Authorized<'a, C, D> = (&'a Coordinator<C, D>, Caller);
 /// The result is a direct reference, not a second RPC endpoint. A failed
 /// lookup or authorization must never invoke any method on a coordinator.
 pub trait Registry {
-    type Catalog: Catalog;
-    type Workers: Dispatch;
+    type Catalog;
+    type Workers;
     fn authorize(
         &self,
         credential: &Credential,

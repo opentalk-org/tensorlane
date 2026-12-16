@@ -1,7 +1,8 @@
 use super::{
-    ChunkVersion, DerivedKeys, Error, Hash, InputSpec, Map, NodeId, OpKind, OpNode, ProbeResult,
-    ResolvedGraph, ResolvedNode, Result, can_widen, digest, invalid, unavailable,
+    ChunkVersion, DerivedKeys, Error, Hash, InputSpec, Map, NodeId, OpKind, OpNode, Result, can_widen,
+    digest, invalid, unavailable,
 };
+use tl_work::{ProbeResult, ResolvedGraph, ResolvedNode};
 
 pub(crate) fn snapshot_hash(id: &NodeId, chunks: &[ChunkVersion]) -> Hash {
     let mut parts = vec![id.0.clone()];

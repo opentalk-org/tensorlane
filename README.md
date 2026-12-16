@@ -2,9 +2,9 @@
 
 This Rust workspace builds 19 libraries. The compiler and planner work over supplied snapshots. The project assembly and coordinator connect them to typed interfaces for the remaining runtime components. There is no runnable `tl` binary yet.
 
-Start with the [crate map and run trace](docs/contracts.md). The [assembly code](crates/tl-cli/src/lib.rs) wires a project and a node. The [coordinator](crates/tl-coord/src/lib.rs) owns the shared preparation path for plan and run.
+Start with the [crate map and run trace](docs/contracts.md). The [assembly code](crates/tl-cli/src/lib.rs) wires a project and a node. The [coordinator](crates/tl-coord/src/owner.rs) owns the shared preparation path for plan and run.
 
-The compiler imports only [core](crates/tl-core/src/lib.rs), [source](crates/tl-source/src/lib.rs) and [graph](crates/tl-graph/src/lib.rs) within the workspace. [Run identities](crates/tl-run/src/lib.rs), [logical work](crates/tl-work/src/lib.rs) and [jobs](crates/tl-job/src/lib.rs) live in separate libraries.
+The compiler imports only [core](crates/tl-core/src/lib.rs), [source](crates/tl-source/src/lib.rs) and [graph](crates/tl-graph/src/lib.rs) within the workspace. [Run identities](crates/tl-run/src/lib.rs), [logical work](crates/tl-work/src/lib.rs) and [jobs](crates/tl-job/src/lib.rs) live in separate libraries. The store consumes logical probes and receipts without importing the planner, scheduler messages or retention policy. SQL and execution each receive scoped operations and Arrow streams.
 
 ## Compile a repository
 

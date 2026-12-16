@@ -1,8 +1,19 @@
 //! Two-step, deterministic planning. No catalog, I/O, clock, or async runtime.
+use crate::{CacheRule, ExecutionPlan, PlanReport, PlanRequest};
+use crate::{
+    keys::{can_widen, canonical, canonicalize},
+    work::{changes_rows, estimate, refresh, required_actors, stage_for, supports_follow, unavailable},
+};
 use tl_core::{Error, Hash, Map, Result, Set, digest, invalid};
 use tl_graph::{DesiredGraph, InputSpec, NodeId, OpKind, OpNode, TargetPort};
 use tl_run::CommitId;
-use tl_work::{ChunkVersion, MaskSpec, SliceAction, StageWork, WorkKind};
+use tl_work::{
+    BaseSnapshot, ChunkVersion, ExternalSource, InputSnapshots, KeepMap, MaskSpec, NodePlanState, Pricing,
+    ProbeResult, ProbeSpec, Reason, ResolvedGraph, ResolvedNode, SliceAction, StageWork, WorkKind,
+};
+mod versions;
+pub(super) use versions::snapshot_hash;
+
 /// Traverse the selected ports iteratively. A generated chain can be much
 /// deeper than the caller's stack. Feedback edges live inside the loop node.
 pub(super) fn closure(graph: &DesiredGraph, targets: &[TargetPort]) -> Result<Vec<NodeId>> {
@@ -72,16 +83,6 @@ struct Prior {
     has_history: bool,
     nodes: Map<NodeId, ResolvedNode>,
 }
-use crate::{
-    BaseSnapshot, CacheRule, ExecutionPlan, ExternalSource, InputSnapshots, KeepMap, NodePlanState,
-    PlanReport, PlanRequest, Pricing, ProbeResult, ProbeSpec, Reason, ResolvedGraph, ResolvedNode,
-};
-use crate::{
-    keys::{can_widen, canonical, canonicalize},
-    work::{changes_rows, estimate, refresh, required_actors, stage_for, supports_follow, unavailable},
-};
-mod versions;
-pub(super) use versions::snapshot_hash;
 
 pub(super) fn prepare(
     request: &PlanRequest,

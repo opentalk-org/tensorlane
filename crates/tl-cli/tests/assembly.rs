@@ -5,18 +5,19 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use tl_cli::project;
-use tl_coord::{Caller, Coordinator, Decision, Fact, Placement, RunRequest, RunScope, Scheduler};
+use tl_coord::{Caller, Coordinator, Decision, Dispatch, Fact, Placement, RunRequest, RunScope, Scheduler};
 use tl_core::{Error, Map, Result};
 use tl_graph::{Field, Schema, TargetPort, TypeSpec};
 use tl_job::{Capacity, Heartbeat, JobAssignment, JobTask, Lease, WorkerId};
-use tl_net::{Dispatch, PeerTicket, WorkerEvents};
-use tl_node::ComputeHost;
-use tl_plan::{ExecutionPlan, InputSnapshots, PlanRequest, ProbeResult, ProbeSpec, resolve_targets};
+use tl_net::PeerTicket;
+use tl_node::{ComputeHost, WorkerEvents};
+use tl_plan::{ExecutionPlan, PlanRequest, resolve_targets};
 use tl_run::{GitRevision, GitRun, StoreId};
 use tl_server::{Authorized, CompilerHook, Credential, Permission, Registry};
 use tl_source::InMemoryVfs;
 use tl_sql::{Logical, Query};
 use tl_store::{Catalog, CommitManifest, PlanningBase};
+use tl_work::{InputSnapshots, ProbeResult, ProbeSpec};
 
 const CACHED: &str = include_str!("../../../contracts/planning/cached.json");
 
@@ -98,7 +99,8 @@ impl Dispatch for Local {
         Ok(())
     }
     async fn cancel(&self, _: &Lease) -> Result<()> {
-        panic!("no cancellation during admission")
+        self.0.record("cancel");
+        Ok(())
     }
 }
 impl WorkerEvents for Calls {
@@ -131,7 +133,7 @@ impl ComputeHost for Local {
             can_build_rust: false,
         }
     }
-    async fn connect_peer(&self, _: PeerTicket) -> Result<()> {
+    async fn connect_peer(&self, _: PeerTicket<WorkerId>) -> Result<()> {
         panic!("planning must not contact a peer")
     }
 }
@@ -143,7 +145,8 @@ impl Dispatch for Joined {
         Ok(())
     }
     async fn cancel(&self, _: &Lease) -> Result<()> {
-        panic!("no cancellation during admission")
+        self.0.record("cancel");
+        Ok(())
     }
 }
 
@@ -234,7 +237,7 @@ fn same_owner_path_for_local_and_hosted_projects() -> Result<()> {
     assert_eq!(local_hash, exercise(remote, &caller, &mut frontend, &calls)?);
     dispatch_expand(&local, &user)?;
     dispatch_expand(remote, &caller)?;
-    calls.expect(&["base", "probe", "local", "base", "probe", "joined"]);
+    calls.expect(&["base", "probe", "local", "cancel", "base", "probe", "joined", "cancel"]);
     Ok(())
 }
 
@@ -302,9 +305,13 @@ fn dispatch_expand(owner: &Coordinator<Metadata, impl Dispatch>, user: &Caller) 
             2 => bad.lease.eviction_epoch += 1,
             _ => bad.git_sha = GitRevision::parse(&"c".repeat(40))?,
         }
+        if change != 3 {
+            assert!(matches!(ready(run.cancel(&bad.lease)), Err(Error::PermissionDenied(_))));
+        }
         assert!(matches!(ready(run.dispatch(bad)), Err(Error::PermissionDenied(_))));
     }
-    ready(run.dispatch(job))
+    ready(run.dispatch(job.clone()))?;
+    ready(run.cancel(&job.lease))
 }
 
 #[test]

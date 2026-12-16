@@ -11,6 +11,4 @@ tl-run.workspace = true
 tl-source.workspace = true
 tl-coord.workspace = true
 tl-repo.workspace = true
-tl-store.workspace = true
 tl-storage.workspace = true
-tl-net.workspace = true

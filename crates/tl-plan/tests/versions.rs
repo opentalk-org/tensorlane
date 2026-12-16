@@ -5,11 +5,9 @@ use tl_graph::{
     ComputeShape, Field, InputRef, InputSpec, LineageId, NodeId, OpKind, OpNode, PersistMode, Runtime,
     SqlSpec, TargetPort, TypeSpec, lineage,
 };
-use tl_plan::{
-    BaseSnapshot, PlanRequest, Pricing, ProbeResult, ResolvedNode, ResolvedTable, derive_keys, finalize_plan,
-};
+use tl_plan::{PlanRequest, derive_keys, finalize_plan};
 use tl_run::ArtifactId;
-use tl_work::{ChunkVersion, UnitKey};
+use tl_work::{BaseSnapshot, ChunkVersion, Pricing, ProbeResult, ResolvedNode, ResolvedTable, UnitKey};
 
 fn node(kind: OpKind, op_hash: Hash) -> OpNode {
     OpNode {

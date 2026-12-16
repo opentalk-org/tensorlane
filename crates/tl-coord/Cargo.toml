@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+arrow-array.workspace = true
+futures-core.workspace = true
 tl-core.workspace = true
 tl-graph.workspace = true
 tl-job.workspace = true
@@ -13,7 +15,6 @@ tl-plan.workspace = true
 tl-store.workspace = true
 tl-sql.workspace = true
 tl-gc.workspace = true
-tl-net.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

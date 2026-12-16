@@ -1,7 +1,7 @@
-//! Store, artifact and revision identities shared by run history and persistence.
+//! Store, artifact and revision identities, run provenance and logical inventory.
 #![forbid(unsafe_code)]
 use serde::{Deserialize, Serialize};
-use tl_core::{Error, Hash, Result, invalid};
+use tl_core::{Error, Hash, Map, Result, Set, invalid};
 
 pub type RunId = String;
 pub type CommitId = Hash;
@@ -58,4 +58,31 @@ pub struct GitRun {
     pub dirty_worktree: bool,
     pub run_message: String,
     pub deps_overridden: bool,
+}
+
+/// Metadata-only inventory shared by store and GC. An artifact can retain
+/// other artifacts even when it has no direct readers.
+#[derive(Clone, Debug, Default)]
+pub struct LiveObjectGraph {
+    pub epoch: u64,
+    pub protected: Set<ArtifactId>,
+    pub objects: Map<ArtifactId, LiveArtifact>,
+    pub git_runs: Map<RunId, RunRef>,
+    pub live_commits: Set<CommitId>,
+}
+
+/// Match both the data commit and the Git keep-ref before releasing a run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunRef {
+    pub commit: CommitId,
+    pub git_sha: GitRevision,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveArtifact {
+    pub references: Set<ArtifactId>,
+    pub bytes: u64,
+    pub created_at_s: u64,
+    pub last_access_s: u64,
+    pub rebuild_usd: Option<f64>,
 }

@@ -1,7 +1,7 @@
 use tl_core::{Hash, Map};
 use tl_graph::NodeId;
-use tl_plan::{BaseSnapshot, KeepMap, ResolvedNode};
 use tl_run::CommitId;
+use tl_work::{BaseSnapshot, KeepMap, ResolvedNode};
 
 #[derive(Default, serde::Deserialize)]
 pub struct Base {
