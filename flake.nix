@@ -35,6 +35,7 @@
             inherit pkgs lib python;
             inherit (inputs) crane;
           };
+          editors = import ./nix/editors.nix { inherit pkgs lib; };
 
           tools = [
             built.rustDev
@@ -46,6 +47,8 @@
             pkgs.pkg-config
             pkgs.sqlite
             pkgs.nixfmt
+            pkgs.tree-sitter
+            pkgs.nodejs
           ]
           ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.clang
@@ -96,7 +99,7 @@
               '';
             };
             scripts.lint = {
-              description = "rustfmt, clippy, line budgets and ruff";
+              description = "rustfmt, clippy, line budgets, ruff and the tree-sitter grammar";
               runtimeInputs = tools;
               text = ''
                 cd "$DNVR_ROOT"
@@ -105,6 +108,7 @@
                 python3 tools/budget.py
                 uv run --project python ruff check .
                 uv run --project python ruff format --check .
+                editors/tree-sitter-tlane/check-corpus.sh
               '';
             };
             scripts.run-tests = {
@@ -163,10 +167,12 @@
             default = built.fg;
             inherit (built) fg fieldgraph;
             fieldgraph-wheel = built.wheel;
+            inherit (editors) tree-sitter-tlane tlane-nvim;
           };
 
           checks = built.checks // {
             inherit (built) fg fieldgraph;
+            tree-sitter-tlane = editors.check;
           };
 
           dnvr.shells.default = {

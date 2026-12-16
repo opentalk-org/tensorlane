@@ -17,3 +17,5 @@ my_store/
 .envrc
 .direnv/
 examples/*/store/
+editors/nvim/parser/
+editors/nvim/queries/
