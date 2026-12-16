@@ -30,16 +30,12 @@
         }:
         let
           python = pkgs.python313;
-          toolchain = (lib.importTOML ./rust-toolchain.toml).toolchain;
-          rust = pkgs.rust-bin.fromRustupToolchain (
-            toolchain
-            // {
-              components = toolchain.components ++ [
-                "rust-src"
-                "rust-analyzer"
-              ];
-            }
-          );
+          rust = pkgs.rust-bin.stable."1.99.1".default.override {
+            extensions = [
+              "rust-src"
+              "rust-analyzer"
+            ];
+          };
         in
         {
           _module.args.pkgs = import inputs.nixpkgs {
