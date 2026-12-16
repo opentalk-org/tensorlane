@@ -1,0 +1,14 @@
+// Compare two models on identical prompts. The pipeline imports both through models/*.tlane.
+import "types.tlane"
+import "models/bge.tlane" as base
+
+from "ops/train.py" import EmbedModel, eval_embeddings
+
+deterministic actor embedder = EmbedModel("compact", normalize = false)
+
+let embeddings = {
+  from base.eval_prompts
+  vec = embedder(embeddings.text)
+}
+
+let metrics = eval_embeddings(stream(embeddings.vec))

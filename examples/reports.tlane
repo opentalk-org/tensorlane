@@ -1,0 +1,65 @@
+// Read-only views over the review graph. These run as batch reports unless marked incremental.
+import "review.tlane" as review
+
+// SELECT * hides the system columns. Request them by name for provenance.
+let entries = sql`SELECT * FROM ${review.scores}`
+let audit_count = sql`SELECT COUNT(*) AS events FROM ${review.audit_log}`
+let provenance = sql`
+  SELECT _id, _pos, _job, _parent, _call, _cursor, _source, id
+  FROM ${review.scores}
+`
+
+let rated = sql`
+  SELECT p.*, s.score, s.note
+  FROM ${review.selected} p INNER JOIN ${entries} s USING (id)
+`
+let coverage = sql`
+  SELECT DISTINCT p.id, p.text,
+         p.id IN (SELECT id FROM ${entries}) AS rated
+  FROM (SELECT id, text FROM ${review.corpus}) p
+  WHERE EXISTS (SELECT 1 FROM ${review.selected} s WHERE s.id = p.id)
+`
+
+// The named window ranks prompts within each score, independently of other scores.
+let ranked = sql`
+  SELECT id, score, RANK() OVER w AS position_in_score
+  FROM ${rated}
+  WINDOW w AS (PARTITION BY score ORDER BY id)
+`
+
+// The remaining joins and global aggregates require batch execution.
+let changes = sql`
+  SELECT COALESCE(cur.id, old.id) AS id,
+         CASE WHEN old.id IS NULL THEN 'new'
+              WHEN cur.id IS NULL THEN 'removed'
+              ELSE 'retained' END AS status,
+         cur.score - old.score AS delta
+  FROM ${entries} cur FULL OUTER JOIN ${review.previous} old ON cur.id = old.id
+  ORDER BY delta DESC LIMIT 10 OFFSET 0
+`
+let missing = sql`
+  SELECT p.id, p.text
+  FROM ${entries} s RIGHT JOIN ${review.corpus} p ON s.id = p.id
+  WHERE s.id IS NULL
+`
+let distribution = sql`
+  WITH stats(n, middle, mean_score) AS (
+    SELECT COUNT(*), MEDIAN(score), AVG(score) FROM ${entries}
+  )
+  SELECT r.id, stats.n, stats.middle, r.score > stats.mean_score AS above_mean,
+         ROW_NUMBER() OVER (ORDER BY r.score DESC) AS overall_rank
+  FROM ${rated} r CROSS JOIN stats
+`
+
+// JSON annotations, map merging and interpolated literals.
+let annotations = [{ id: "e1", detail: "{\"label\":\"clean\",\"confidence\":0.95}" }]
+let labels = sql`
+  SELECT id, detail -> 'confidence' AS confidence, detail ->> 'label' AS label,
+         map_concat(map(['source'], ['manual']), map(['id'], [id])) AS attributes
+  FROM ${annotations}
+`
+let defaults = sql`
+  SELECT ${"reviewer's copy"} AS title, ${true} AS visible, ${none} AS note,
+         ${-0.25} AS adjustment, ${64KB} AS bytes_reserved, ${500ms} AS delay_s,
+         ${review.min_words} AS min_words, ${1} AS revision
+`

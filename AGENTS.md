@@ -16,7 +16,7 @@ A `.tlane` file declares tables and how each column is computed; Python function
 
 ## Layout
 
-- `examples/`: full pipelines with the Python they import: `basics/` (caching, shapes, failures, training), `demo_rl/` (speech data prep, SFT and GRPO), `open_yap/` (downloading and untarring a Hugging Face dataset).
+- `examples/`: the reference `.tlane` project the parser must handle: `tl.toml`, `pipeline.tlane`, `types.tlane`, `review.tlane`, `reports.tlane`, `models/`, `ops/` (Python and a Rust `dsp` crate) and `data/`. Older pipelines sit beside it: `basics/` (caching, shapes, failures, training), `demo_rl/` (speech data prep, SFT and GRPO), `open_yap/` (downloading and untarring a Hugging Face dataset).
 - `flake.nix`: `nix develop` gives Rust (from `rust-toolchain.toml`), Python 3.13, uv, ruff, ty, tree-sitter and Node.
 
 ## Rules

@@ -1,0 +1,3 @@
+{"id": "e1", "text": "Explain content-addressed caching"}
+{"id": "e2", "text": "Explain zero-copy Arrow IPC"}
+{"id": "e3", "text": "Explain break-even garbage collection"}
