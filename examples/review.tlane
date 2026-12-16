@@ -10,15 +10,13 @@ let prompts = read_prompts("data/prompts.jsonl")
 let corrections: PromptRow = []
 let corpus = [...prompts, ...corrections]
 
-let measured = {
-  from corpus
+let measured = corpus extend {
   (length_words, first_word) = word_stats(measured.text)
 }
 
 // SQL selects a subset. Its rows can still use a column from the unfiltered parent.
 let min_words = 2
-let selected = {
-  from sql`SELECT id, text FROM ${measured} WHERE length_words >= ${min_words}`
+let selected = sql`SELECT id, text FROM ${measured} WHERE length_words >= ${min_words}` extend {
   tokens: list[int] = tokenize(measured.text, vocab = ["Explain", "Arrow", "IPC"])
 }
 
@@ -34,20 +32,20 @@ let frequencies = count_total(stream(words.word, by = "word", count = 64, ranks 
 // A local constructor and a single return value, reused with keyword arguments.
 fn encode(rows, model) {
   op encoder = EmbedModel(model)
-  let encoded = {
-    from rows
+  let encoded = rows extend {
     vec = encoder(encoded.text)
   }
   return encoded
 }
 let vectors = encode(model = "review", rows = selected)
 
-// An editable table can mix input fields and typed computed columns.
+// An editable table's input fields, extended with a typed computed column.
 let annotations = {
   key id: str
   text: str
   features: tensor
   confusion: tensor[f32, 2, 2]
+} extend {
   tokens: list[int] = tokenize(annotations.text, vocab = ["yes", "no"])
 }
 

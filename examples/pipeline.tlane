@@ -80,8 +80,8 @@ let seed_docs = {
   body:   str
 }
 
-// Form 1c: editable root table bound to `type` with attached computed columns
-let live_orders = Order {
+// Form 1c: editable root table bound to `type`, extended with computed columns
+let live_orders = Order extend {
   fee_cents = compute_fees(live_orders.qty, live_orders.price_cents)
 }
 
@@ -98,10 +98,10 @@ let rl_prompts = [
 // ============================================================================
 
 fn audio_qc_stage(src, min_duration) {
-  // Form 3: derived table with `from` inside `{ ... }` (Rust `1->N` VAD op -> `AudioClip`)
+  // Form 3: derived table with `from` inside `{ ... }` (Rust `1->N` VAD op -> `AudioClip`), extended with columns
   let clips = {
     from[key = "id"] vad_segment(src.path, src.speaker, min_duration_s = min_duration)
-
+  } extend {
     // `store = "auto"` auto-routes large single-consumer 1->1 intermediates; `temp` forces ephemeral P2P
     pcm                    = decode_pcm(clips.audio)
     temp pcm_16k           = resample(clips.pcm, target_hz = 16000)
@@ -137,6 +137,7 @@ let crawled = {
 // 1->N with explicit child identity key (`from[key = none]`)
 let words = {
   from[key = none] split_words(seed_docs.body)
+} extend {
   loud = shout(words.word)
 }
 
@@ -144,8 +145,7 @@ let words = {
 let total_words = count_total(stream(words.word))
 
 // Acyclic cross-table column dependency (`docs.text -> vocab -> docs.tokens`)
-let docs = {
-  from seed_docs
+let docs = seed_docs extend {
   text   = clean_text(docs.body)
   tokens = tokenize(docs.text, vocab = vocab.table)
 }
@@ -187,14 +187,13 @@ let high_snr_clips = sql`
   FROM filtered
 `
 
-// SQL-backed table with attached Python column + cross-repo `@audio_prep` join
-let enriched_prompts = {
-  from sql`
-    SELECT p._id, p.id, p.text, b.vec AS bge_vec, c.snr_db AS prep_snr
-    FROM ${prompts} p
-    LEFT JOIN ${bge.embeddings} b ON p.id = b.id
-    LEFT JOIN ${prep.curated_clips} c ON p.id = c.id
-  `
+// SQL-backed table extended with a Python column + cross-repo `@audio_prep` join
+let enriched_prompts = sql`
+  SELECT p._id, p.id, p.text, b.vec AS bge_vec, c.snr_db AS prep_snr
+  FROM ${prompts} p
+  LEFT JOIN ${bge.embeddings} b ON p.id = b.id
+  LEFT JOIN ${prep.curated_clips} c ON p.id = c.id
+` extend {
   prefixed = clean_text(enriched_prompts.text, prefix = prompt_prefix)
 }
 
@@ -203,14 +202,12 @@ let enriched_prompts = {
 // ============================================================================
 
 let rl = loop(max_iters = 200) until rollout_stats.mean_reward >= 0.90 {
-  let rollouts = {
-    from generate_rollouts(stream(rl_prompts), ckpts = stream(ckpts), group_size = 4)
+  let rollouts = generate_rollouts(stream(rl_prompts), ckpts = stream(ckpts), group_size = 4) extend {
     reward = reward_scorer(rollouts.text, rollouts.response)
   }
   let rollout_stats = summarize_rewards(stream(rollouts.reward))
   let grpo_split    = grpo_step(stream(rollouts), ckpts = stream(ckpts), lr = lr)
-  let ckpts = {
-    from [...base_ckpts, ...grpo_split[CheckpointRecord]]
+  let ckpts = base_ckpts extend {
   }
 }
 

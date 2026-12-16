@@ -12,8 +12,7 @@ let eval_prompts: EvalPrompt = [
   { id: "e2", text: "Zero-copy shared memfd IPC", expected: "arrow" },
 ]
 
-let embeddings = {
-  from eval_prompts
+let embeddings = eval_prompts extend {
   vec = embedder(embeddings.text)
 }
 

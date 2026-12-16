@@ -6,8 +6,7 @@ from "ops/train.py" import EmbedModel, eval_embeddings
 
 deterministic actor embedder = EmbedModel("compact", normalize = false)
 
-let embeddings = {
-  from base.eval_prompts
+let embeddings = base.eval_prompts extend {
   vec = embedder(embeddings.text)
 }
 
