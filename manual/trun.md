@@ -287,19 +287,19 @@ Code: crates/fg/src/lane.rs (`cmd_run`, `parse_run_opts`, `store_or_default`), c
 
 Also in examples/demo_rl/dev.trun, `vram = env("GPU_VRAM", default = gpu_vram)` with `gpu_vram = 0GB` still makes `gpu_pool` a GPU pool.
 
-The editor's option completions come from fixed lists in crates/fg-lane/src/lsp_features.rs, which differ from what the lowerer reads:
+The editor's option completions come from fixed lists in crates/fg-lane/src/lsp_features.rs, matching what the lowerer reads:
 
-| Context | Completion list | Read by the lowerer |
-| --- | --- | --- |
-| `project(` | `store`, `fallback` | same |
-| `tune` | `batch`, `concurrency`, `timeout`, `retries`, `profile`, `cache` | same |
-| `Batch(` | `max_items`, `max_cost`, `cost`, `wait` | same |
-| `worker` | `ops`, `vram`, `ram`, `cpu`, `count`, `hosts` | same |
-| `storage` | `cache`, `disk`, `index`, `store`, `doc` | also `fallback` |
-| `run` | `description`, `keep`, `refresh`, `limit`, `follow`, `tag`, `scratch`, `replace` | not `scratch`, `replace` |
-| `stream(` | `order_by`, `window`, `batch`, `key` | only `by` |
+| Context | Completion list |
+| --- | --- |
+| `project(` | `store`, `fallback` |
+| `tune <target>(` | `batch`, `concurrency`, `timeout`, `retries`, `profile`, `cache` |
+| `Batch(` | `max_items`, `max_cost`, `cost`, `wait` |
+| `worker <name>(` | `ops`, `vram`, `ram`, `cpu`, `count`, `hosts` |
+| `storage <target>(` | `cache`, `disk`, `index`, `store`, `doc`, `fallback` |
+| `run <name>(` | `description`, `keep`, `refresh`, `limit`, `follow`, `tag` |
+| `stream(` | `by` |
 
-The completion context is the word right before `(`. For `tune`, `worker`, `run` and `storage` that word is the target or pool name (`tune embed(`), so those four lists are offered only for `tune(`-style text that does not parse. Call options `key`, `by` and `resume` have no completion list.
+For `tune`, `worker`, `run` and `storage`, the list is chosen by the clause keyword at the start of the line, when only the target (a name, a dotted path or a `[…]` list) sits between it and the `(`; a call nested inside the clause's arguments gets no clause options. The call options `key` and `resume` have no completion list.
 
 Code: crates/fg-lane/src/deploy_check.rs, crates/fg-lane/src/tvar.rs (`check_ext_items`), crates/fg-lane/src/lsp_features.rs
 

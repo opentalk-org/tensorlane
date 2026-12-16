@@ -6,6 +6,8 @@ What is broken, surprising, or different from the design on this build (branch `
 
 **Computed cells are reused only within one hosting process (observed).** Running the same target twice from the CLI executes every op again: `fg.logs` shows the op's prints in both jobs, and `fg.calls` has identical `call_key` and `op_key` values with `rows_cached = 0`. Recipes and cell-file records live only in the hosting process's memory; on reopen, the coordinator rebuilds source fragments but not computed ones, so both reuse gates fail. Two runs inside one long-lived Python process (`fg.project(...)` then `run_lane` twice) do reuse cells. `fg plan` compares op keys and recipes statically, so it reports "cached" either way. Results are correct; only the reuse is missing. Code: crates/fg-coordinator/src/frag_cache.rs (`hydrate_from_sources`), options.rs, control.rs.
 
+**A rerun from a new process feeds downstream ops nulls (observed).** In `dataset.tlane` (`tar $= asset(shards.uri)`, then `from untar(shards.tar)`), the second `fg run` doesn't call `asset` again but passes `None` for `shards.tar` to `untar`, which fails with `'NoneType' object has no attribute 'open'`. A scoped `fg sql dataset.tlane` still shows the stored `tar` values. `fg run --refresh asset` makes the run succeed but appends a second copy of every `untar` child row (128 rows, 64 distinct `_id`s). Until this is fixed, rerun such a pipeline only into a fresh store.
+
 **Rerunning a 1→N pipeline from a new process fails (observed).** The second `fg run` of a target with a generator op fails with `_id d1/0 written twice`, for the same reason as above: the new host doesn't know the children already exist. Code: crates/fg-coordinator/src/catalog_put.rs.
 
 **Background compaction advances `main` (observed).** Every finishing job sets a branch ref, and maintenance jobs such as `compact fg.calls` have no branch, so they default to `main`. `refs/heads/main` then points at a maintenance job instead of the last pipeline run. In one store the compaction job failed. Code: crates/fg-coordinator/src/fence.rs, system.rs.
@@ -71,16 +73,13 @@ Code: crates/fg-lane/src/tvar.rs, parse_expr.rs, codegen.rs.
 
 **The Run IDE needs internet access.** It loads Monaco from `cdn.jsdelivr.net`, and ELK from a hard-coded `/home/coder/projects/metrics-viewer` path or, failing that, the CDN. Code: tools/run_ide.py, tools/ide/.
 
-**Editor tooling has gaps:**
-- **No semantic highlighting in the Run IDE:** it sends `semanticTokens/full`, which the language server answers with "method not found".
-- **Option completion never appears** for `tune`, `worker`, `run` and `storage` with valid syntax: completion keys on the word before `(`, which is the target's name.
-- **The VS Code extension:**
-  - calls `fg preview`, which doesn't exist;
-  - its `fg check` problem matcher never matches;
-  - its README installs a `.vsix` version that isn't committed;
-  - the newest committed `.vsix` is older than the source.
+**The VS Code extension has gaps:**
+- it calls `fg preview`, which doesn't exist;
+- its `fg check` problem matcher never matches;
+- its README installs a `.vsix` version that isn't committed;
+- the newest committed `.vsix` is older than the source.
 
-Code: tools/ide/monaco.js, crates/fg-lane/src/lsp.rs, lsp_features.rs, editors/vscode-tlane/.
+Code: editors/vscode-tlane/.
 
 **Release builds may still link the shared dependency library (unverified).** `fg-coordinator` uses `fg_deps_dylib` outside the debug-only guard, so a release `fg` may depend on `libfg_deps_dylib.so` without a path to find it. This matters for the Nix packages, which have not been built end to end. Code: crates/fg-coordinator/src/chains.rs, rows.rs, values.rs, admin.rs, pipeline.rs.
 

@@ -247,7 +247,7 @@ exported 3 file(s) and 1 source(s) to ../bundle
 
 ### fg lsp
 
-`fg lsp [--no-strict]` is a hidden command: the `.tlane` language server over stdio, used by the VS Code extension. Besides standard LSP it answers `fg/plan`, `fg/status` and `fg/sql` requests against the store a file resolves to. See [tools.md](tools.md).
+`fg lsp [--no-strict]` is the `.tlane` language server over stdio, for any editor: the VS Code extension, the Neovim plugin in `editors/nvim`, or any other LSP client. `--no-strict` checks like `fg check --no-strict`. Besides standard LSP it answers `fg/plan`, `fg/status` and `fg/sql` requests against the store a file resolves to. See [tools.md](tools.md).
 
 Code: crates/fg/src/lane.rs, crates/fg/src/export.rs, crates/fg-embed/src/lane.rs, crates/fg-embed/src/py_deps.rs, crates/fg-lane/src/fmt.rs, crates/fg-lane/src/codegen.rs
 

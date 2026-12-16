@@ -12,6 +12,8 @@ This chapter is for contributors. It covers the repository layout, the toolchain
 | `benches/speed/` | Opt-in speed suite |
 | `tools/` | Run IDE server and front end (`run_ide*.py`, `ide/`), line-budget checker (`budget.py`), GPU node autoscaler (`autoscaler.py`); see [tools.md](tools.md) |
 | `editors/vscode-tlane/` | VS Code extension, with committed `.vsix` packages |
+| `editors/tree-sitter-tlane/` | Tree-sitter grammar and queries for `.tlane`/`.trun`/`.tvar`, with its corpus check ([tools.md](tools.md#tree-sitter-grammar)) |
+| `editors/nvim/` | Neovim package: filetype, `fg lsp`, Tree-sitter highlighting ([tools.md](tools.md#neovim)) |
 | `skills/fieldgraph/` | Agent skill |
 | `examples/` | Example pipelines (catalog below) |
 | `docs/` | Design documents and the API stub `docs/api/fieldgraph.pyi` |
@@ -99,7 +101,7 @@ The `cluster` shell adds `FG_CLUSTER=127.0.0.1:7700` and `FG_CA=$DNVR_ROOT/.dnvr
 | Command | What it does |
 |---|---|
 | `dnvr build` | `cargo build`, then `uv sync --project python` |
-| `dnvr lint` | `cargo fmt --check`, clippy with `-D warnings`, `python3 tools/budget.py`, `ruff check .`, `ruff format --check .` |
+| `dnvr lint` | `cargo fmt --check`, clippy with `-D warnings`, `python3 tools/budget.py`, `ruff check .`, `ruff format --check .`, `editors/tree-sitter-tlane/check-corpus.sh` |
 | `dnvr run-tests` | `cargo test`, `uv sync --project python`, `uv run --project python pytest -n 4 tests` |
 | `dnvr up [--runner tmux\|rex]` | Starts the shell's processes (tmux by default; rex inside a Rex session) |
 | `dnvr down` | Stops them |
@@ -328,9 +330,12 @@ Code: AGENTS.md
 | `packages.fg` (also `default`) | `cargo build --release --locked -p fg`, wrapped so `uv` is on `PATH` and workers use a bundled Python with `fieldgraph` unless `FG_PYTHON` or `VIRTUAL_ENV` is set |
 | `packages.fieldgraph-wheel` | `maturin build --offline --release --compatibility linux --auditwheel skip` for the shell's Python |
 | `packages.fieldgraph` | The wheel as a Python package (pyarrow, numpy, blake3, cloudpickle), with an import check |
+| `packages.tree-sitter-tlane` | The Tree-sitter parser library (`tree-sitter.buildGrammar`) |
+| `packages.tlane-nvim` | `editors/nvim` with the parser and queries in place |
 | `checks.fmt` | `cargoFmt` |
 | `checks.clippy` | `cargoClippy --workspace --all-targets -- -D warnings` |
 | `checks.fg`, `checks.fieldgraph` | The packages above |
+| `checks.tree-sitter-tlane` | `tree-sitter test` and `check-corpus.sh` on the grammar |
 | `formatter` | `nixfmt` (`nix fmt`) |
 
 ```sh
