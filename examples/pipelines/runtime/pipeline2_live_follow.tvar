@@ -1,7 +1,0 @@
-// Risk limit seeds for Pipeline 2: Live follow=true Streaming Clearing & Real-Time Risk Engine
-
-risk_limits = [
-  { id: "ACC_1", max_pos: 500 },
-  { id: "ACC_2", max_pos: 300 },
-  { id: "ACC_3", max_pos: 1000 },
-]

@@ -10,6 +10,12 @@ type Note {
   text: str
 }
 
-let notes $~= Note {
-  size $= size(notes.text)
-}
+let notes = Note {
+  size = size(notes.text)
+} = [
+  { id: "0", text: "" },
+  { id: "1", text: "word " },
+  { id: "2", text: "word word " },
+  { id: "3", text: "word word word " },
+  { id: "4", text: "word word word word " },
+]

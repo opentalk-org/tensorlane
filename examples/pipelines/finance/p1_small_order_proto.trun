@@ -1,7 +1,0 @@
-// Runtime & deployment manifest for p1_small_order_proto
-import ./p1_small_order_proto.tlane
-
-tune [normalize_order, risk_score](batch = Batch(max_items = 64))
-
-run cold_run(orders.norm, orders.risk, orders.diag, summary)
-run single_use_diag(orders.diag)

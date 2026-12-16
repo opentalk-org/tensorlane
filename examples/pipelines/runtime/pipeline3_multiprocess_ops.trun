@@ -1,8 +1,0 @@
-// Runtime manifest for Pipeline 3: Multi-Process Cold-Restart, Operational Lifecycle & CLI Inspection
-
-import ./pipeline3_multiprocess_ops.tlane
-
-tune [compute_risk, summarize_manifest, assign_tier](retries = 1)
-
-run initial_ingest(shipments, shipment_legs, high_risk_shipments, fleet_total)
-run second_batch(shipments.risk_score)

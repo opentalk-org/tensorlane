@@ -1,9 +1,0 @@
-// Runtime manifest for the shapes example.
-
-import ./shapes.tlane
-
-project("examples")
-
-storage words(doc = "Each document's words.")
-
-run all(words, long_words, total)

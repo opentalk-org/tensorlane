@@ -1,4 +1,0 @@
-*.vsix
-.DS_Store
-.git/**
-.vscode/**

@@ -1,7 +1,0 @@
-[sources]
-hn = "."
-
-[[codegen]]
-file = "pipeline.tlane"
-out = "hn_types.py"
-style = "typeddict"

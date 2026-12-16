@@ -16,13 +16,16 @@ from python("./ops_data.py") import (
 // Secret name enters op-key hashing; value is injected at runtime only.
 let hf_token = secret("HF_TOKEN")
 
-// Editable root tables bound to canonical `.tlane` record types
-// (`seed_queries` seeded via `dev.tvar`; `gold_eval` via `seed.py` / `fg append`).
-let seed_queries $= SeedQuery
-let gold_eval    $= GoldEval
+// Root tables bound to canonical `.tlane` record types; `gold_eval` has no rows yet.
+let seed_queries = SeedQuery {} = [
+  { id: "q_01", query: "distributed speech pipeline", language: "en", max_clips: 3 },
+  { id: "q_02", query: "online grpo reward learning", language: "en", max_clips: 3 },
+  { id: "q_03", query: "voice activity segmentation", language: "en", max_clips: 2 },
+]
+let gold_eval    = GoldEval
 
-// Stored + local worker NVMe disk_cache (`$~=`) for scraped raw audio.
-let raw_sources $~= {
+// Scraped raw audio.
+let raw_sources = {
   from scrape_audio(
     seed_queries.query,
     max_clips = seed_queries.max_clips,
@@ -30,38 +33,37 @@ let raw_sources $~= {
   )
 }
 
-// Reusable `fn` graph macro: VAD segmentation + all 4 persistence tiers (`$~=`, `$=`, `~=`, `=`).
-// = (no store), $~= (store + local NVMe cache), $= (store), ~= (cache only, no persistent table).
+// Reusable `fn` graph macro: VAD segmentation, QC columns and a summary.
 fn audio_qc_stage(src, min_duration) {
-  let clips $~= {
+  let clips = {
     from vad_segment(src.audio, src.speaker_id, min_duration_s = min_duration)
 
-    snr_db            $= compute_snr(clips.audio)
-    (transcript, cer) $= transcribe_teacher(clips.audio, clips.speaker_id)
+    snr_db            = compute_snr(clips.audio)
+    (transcript, cer) = transcribe_teacher(clips.audio, clips.speaker_id)
     clean_text         = normalize_text(clips.transcript)
-    embedding: list[float] $= embed_speaker(clips.audio)
-    aux_snr           ~= compute_snr(clips.audio)
+    embedding: list[float] = embed_speaker(clips.audio)
+    aux_snr           = compute_snr(clips.audio)
   }
-  let summary $= summarize_qc(stream(clips))
+  let summary = summarize_qc(stream(clips))
   return (clips, summary)
 }
 
 let (audio_clips, qc_summary) = audio_qc_stage(raw_sources, 0.4)
 
 // Stateful N->M stream partitioned by speaker with checkpointed state resume.
-let curated_clips $= speaker_quota_dedup(
+let curated_clips = speaker_quota_dedup(
   stream(audio_clips, by = "speaker_id", resume = "state"),
   max_per_speaker = 4,
 )
 
-// Stored (`$=`) SQL view for downstream SFT training.
-let high_snr_clips $= sql`
+// SQL view for downstream SFT training.
+let high_snr_clips = sql`
   SELECT _id, id, speaker_id, audio, clean_text, snr_db, cer, embedding
   FROM ${curated_clips}
   WHERE snr_db >= 12.0 AND cer <= 0.15
 `
 
-// Ephemeral (`=`) SQL view summarizing current gold_eval clips by domain.
+// SQL view summarizing current gold_eval clips by domain.
 let eval_delta = sql`
   SELECT domain AS _id, 'current' AS tag, domain, count(*) AS clips
   FROM ${gold_eval}

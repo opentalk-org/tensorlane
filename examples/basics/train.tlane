@@ -26,8 +26,19 @@ type State {
   weight: float
 }
 
-let examples $~= Example
+let examples = Example {} = [
+  { id: "0", y: 1.0 },
+  { id: "1", y: 1.0 },
+  { id: "2", y: 1.0 },
+  { id: "3", y: 1.0 },
+  { id: "4", y: 1.0 },
+  { id: "5", y: 1.0 },
+  { id: "6", y: 1.0 },
+  { id: "7", y: 1.0 },
+  { id: "8", y: 1.0 },
+  { id: "9", y: 1.0 },
+]
 
-let train_run $= train(stream(examples.y), resume = "start")
-let metrics $= train_run[Metric]
-let checkpoints $= train_run[Checkpoint]
+let train_run = train(stream(examples.y), resume = "start")
+let metrics = train_run[Metric]
+let checkpoints = train_run[Checkpoint]

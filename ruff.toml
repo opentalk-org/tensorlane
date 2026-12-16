@@ -1,2 +1,2 @@
-extend = "python/pyproject.toml"
-extend-exclude = ["docs", "examples/pipelines"]
+line-length = 110
+target-version = "py311"

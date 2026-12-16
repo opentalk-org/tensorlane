@@ -1,9 +1,0 @@
-// Runtime manifest for Pipeline 2: Multimodal Media Asset Pipeline
-
-import ./pipeline2_multimodal_blobs.tlane
-
-storage media(index = ["kind"])
-storage media_chunks(index = ["media_id"])
-
-run phase_a(media, media_chunks)
-run zip_check(zip_test)

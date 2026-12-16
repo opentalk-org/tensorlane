@@ -16,8 +16,8 @@ from python("./ops_train.py") import (
   eval_policy,
 )
 
-// Inline data table of RL prompts (automatically seeded before execution; overridable via `.tvar`).
-let rl_prompts $= [
+// Inline data table of RL prompts.
+let rl_prompts = [
   {
     id: "p_01",
     prompt: "Explain how Fieldgraph avoids recomputing unchanged audio segments.",
@@ -39,31 +39,31 @@ let rl_prompts $= [
 ]
 
 // SFT data pipeline: per-clip acoustic/token preprocessing + padded mini-batch collation.
-let sft_samples $= {
+let sft_samples = {
   from high_snr_clips
-  (frame_energies, token_ids, target_vec) $= preprocess_sft(
+  (frame_energies, token_ids, target_vec) = preprocess_sft(
     sft_samples.audio,
     sft_samples.clean_text,
     sft_samples.embedding,
   )
 }
 
-let sft_batches $= collate_sft(stream(sft_samples), batch_size = 4)
+let sft_batches = collate_sft(stream(sft_samples), batch_size = 4)
 
-// Stored typed multi-stream split: RunRecord | MetricRecord | CheckpointRecord.
-let sft_split  $= train_sft(stream(sft_batches), lr = 0.15, steps = 12)
-let sft_runs   $= sft_split[RunRecord]
-let base_ckpts $= sft_split[CheckpointRecord]
+// Typed multi-stream split: RunRecord | MetricRecord | CheckpointRecord.
+let sft_split  = train_sft(stream(sft_batches), lr = 0.15, steps = 12)
+let sft_runs   = sft_split[RunRecord]
+let base_ckpts = sft_split[CheckpointRecord]
 
 // First-class long-lived stateful RPC actor for deterministic rollout reward scoring.
 actor reward_actor = RewardScorer(length_weight = 0.35, keyword_weight = 0.65)
 
 // Feedback loop for online GRPO (only the true feedback cycle lives inside `loop`).
 let rl = loop {
-  let rollouts $~= {
+  let rollouts = {
     from generate_rollouts(stream(rl_prompts), ckpts = stream(ckpts), group_size = 4)
-    reward $= reward_actor(rollouts.prompt, rollouts.response, rollouts.expected_keywords)
-    (token_len, response_features) $= preprocess_rl(
+    reward = reward_actor(rollouts.prompt, rollouts.response, rollouts.expected_keywords)
+    (token_len, response_features) = preprocess_rl(
       rollouts.prompt_id,
       rollouts.prompt,
       rollouts.response,
@@ -71,14 +71,14 @@ let rl = loop {
     )
   }
 
-  let rl_batches $= collate_rl(stream(rollouts), batch_size = 4)
-  let grpo_split $= grpo_step(stream(rl_batches), ckpts = stream(ckpts), lr = 0.12)
-  let ckpts $= {
+  let rl_batches = collate_rl(stream(rollouts), batch_size = 4)
+  let grpo_split = grpo_step(stream(rl_batches), ckpts = stream(ckpts), lr = 0.12)
+  let ckpts = {
     from [...base_ckpts, ...grpo_split[CheckpointRecord]]
   }
 }
 
-let hard_prompts $= sql`
+let hard_prompts = sql`
   SELECT prompts.id AS _id, prompts.id, prompts.prompt, prompts.expected_keywords, prompts.difficulty, coalesce(avg(rollout.reward), 0.0) AS avg_reward
   FROM ${rl_prompts} prompts
   LEFT JOIN ${rollouts} rollout ON prompts.id = rollout.prompt_id
@@ -87,6 +87,6 @@ let hard_prompts $= sql`
 `
 
 // Unified metrics table combining both SFT and GRPO metrics.
-let metrics    $~= [...sft_split[MetricRecord], ...grpo_split[MetricRecord]]
-let final_ckpt $= latest_checkpoint(stream(ckpts))
-let report     $= eval_policy(stream(gold_eval), ckpts = stream(ckpts))
+let metrics    = [...sft_split[MetricRecord], ...grpo_split[MetricRecord]]
+let final_ckpt = latest_checkpoint(stream(ckpts))
+let report     = eval_policy(stream(gold_eval), ckpts = stream(ckpts))

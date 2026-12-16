@@ -11,9 +11,16 @@ type Number {
   x: int
 }
 
-let numbers $~= Number {
-  half $= half(numbers.x)
-}
+let numbers = Number {
+  half = half(numbers.x)
+} = [
+  { id: "0", x: 0 },
+  { id: "1", x: 1 },
+  { id: "2", x: 2 },
+  { id: "3", x: 3 },
+  { id: "4", x: 4 },
+  { id: "5", x: 5 },
+]
 
 let bad_numbers = sql`
   SELECT _id

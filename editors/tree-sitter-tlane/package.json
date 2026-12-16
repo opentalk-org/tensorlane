@@ -1,9 +1,0 @@
-{
-  "name": "tree-sitter-tlane",
-  "version": "0.1.0",
-  "private": true,
-  "description": "Fieldgraph pipeline files (.tlane, .trun, .tvar), for tree-sitter",
-  "type": "commonjs",
-  "main": "grammar.js",
-  "tree-sitter": [{ "scope": "source.tlane", "file-types": ["tlane", "trun", "tvar"], "injection-regex": "^(tlane|trun|tvar)$" }]
-}
