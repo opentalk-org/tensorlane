@@ -13,7 +13,7 @@ let eval_prompts: EvalPrompt = [
 ]
 
 let embeddings = eval_prompts extend {
-  vec = embedder(embeddings.text)
+  vec = embedder(eval_prompts.text)
 }
 
 let metrics = eval_embeddings(stream(embeddings.vec))

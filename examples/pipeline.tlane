@@ -67,21 +67,23 @@ op trainer  = TrainOp(lr = lr)
 actor reward_scorer = RewardScorer(length_weight = 0.35, keyword_weight = 0.65)
 
 // ============================================================================
-// 4. Table Form 1 & 2 — Editable Service Root Tables & Inline Literal Rows
+// 4. Table Form 1 & 2 — External Tables & Inline Literal Rows
 // ============================================================================
 
-// Form 1a: editable root table bound to `type` (`audio_tts:pipeline.tlane:gold_eval`)
-let gold_eval = GoldEval
+// Form 1a: external table whose rows come from outside the pipeline, typed by a `type` (`audio_tts:pipeline.tlane:gold_eval`)
+external gold_eval: GoldEval
 
-// Form 1b: editable root table with inline schema + primary `key` (`audio_tts:pipeline.tlane:seed_docs`)
-let seed_docs = {
+// Form 1b: external table with an inline schema + primary `key` (`audio_tts:pipeline.tlane:seed_docs`)
+external seed_docs: {
   key id: str
   title:  str
   body:   str
 }
 
-// Form 1c: editable root table bound to `type`, extended with computed columns
-let live_orders = Order extend {
+// Form 1c: external table, extended with computed columns by a separate `let`
+external live_orders: Order
+
+let priced_orders = live_orders extend {
   fee_cents = compute_fees(live_orders.qty, live_orders.price_cents)
 }
 
@@ -140,7 +142,7 @@ let total_words = count_total(stream(words.word))
 
 // Acyclic cross-table column dependency (`docs.text -> vocab -> docs.tokens`)
 let docs = seed_docs extend {
-  text   = clean_text(docs.body)
+  text   = clean_text(seed_docs.body)
   tokens = tokenize(docs.text, vocab = vocab.table)
 }
 
@@ -229,7 +231,7 @@ let eval_report = eval_policy(stream(gold_eval), ckpts = stream(rl.ckpts))
 // ============================================================================
 
 let account_positions = track_positions(
-  stream(live_orders, by = "account", resume = "state", follow = true),
+  stream(priced_orders, by = "account", resume = "state", follow = true),
 )
 
 let live_totals = sql`
@@ -238,7 +240,7 @@ let live_totals = sql`
     account,
     SUM(qty) AS total_qty,
     SUM(fee_cents) AS total_fees
-  FROM ${live_orders}
+  FROM ${priced_orders}
   GROUP BY account
 `
 

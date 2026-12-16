@@ -11,7 +11,7 @@ let corrections: PromptRow = []
 let corpus = [...prompts, ...corrections]
 
 let measured = corpus extend {
-  (length_words, first_word) = word_stats(measured.text)
+  (length_words, first_word) = word_stats(corpus.text)
 }
 
 // SQL selects a subset. Its rows can still use a column from the unfiltered parent.
@@ -31,25 +31,27 @@ let frequencies = count_total(stream(words.word, by = "word", count = 64, ranks 
 fn encode(rows, model) {
   op encoder = EmbedModel(model)
   let encoded = rows extend {
-    vec = encoder(encoded.text)
+    vec = encoder(rows.text)
   }
   return encoded
 }
 let vectors = encode(model = "review", rows = selected)
 
-// An editable table's input fields, extended with a typed computed column.
-let annotations = {
+// An external table with an inline schema, extended with a typed computed column.
+external annotations: {
   key id: str
   text: str
   features: tensor
   confusion: tensor[f32, 2, 2]
-} extend {
+}
+
+let annotated = annotations extend {
   tokens: list[int] = tokenize(annotations.text, vocab = ["yes", "no"])
 }
 
 // Union alignment widens numeric scores and supplies null for a missing optional field.
 let initial = [{ id: "e1", score: 1 }]
-let revised = { key id: str, score: float, note: str? }
+external revised: { key id: str, score: float, note: str? }
 let scores = [...initial, ...revised]
 let previous = scores@"review/v1"
 let audit_log = jsonl("data/audit.jsonl")

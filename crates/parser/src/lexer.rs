@@ -3,6 +3,7 @@ use crate::error::{Span, SyntaxError};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Keyword {
     Let,
+    External,
     Fn,
     Return,
     Import,
@@ -25,6 +26,7 @@ pub enum Keyword {
 
 const KEYWORDS: &[(&str, Keyword)] = &[
     ("let", Keyword::Let),
+    ("external", Keyword::External),
     ("fn", Keyword::Fn),
     ("return", Keyword::Return),
     ("import", Keyword::Import),
@@ -507,6 +509,10 @@ mod tests {
                 Keyword(super::Keyword::Extend),
                 Eof
             ]
+        );
+        assert_eq!(
+            kinds("external gold_eval")[..2],
+            [Keyword(super::Keyword::External), Ident("gold_eval".into())]
         );
         assert_eq!(
             kinds("key pkg stream")[..3],

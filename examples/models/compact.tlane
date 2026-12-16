@@ -7,7 +7,7 @@ from "ops/train.py" import EmbedModel, eval_embeddings
 deterministic actor embedder = EmbedModel("compact", normalize = false)
 
 let embeddings = base.eval_prompts extend {
-  vec = embedder(embeddings.text)
+  vec = embedder(base.eval_prompts.text)
 }
 
 let metrics = eval_embeddings(stream(embeddings.vec))
