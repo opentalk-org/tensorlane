@@ -251,6 +251,36 @@ let total = aggregate(docs.id)
 }
 
 #[test]
+fn option_completion_follows_the_clause_keyword_not_its_target() {
+    let mut srv = LspServer::default();
+    let uri = "file:///tmp/opts.trun";
+    let src = "tune embed()\ntune [a, b]()\nworker gpu()\nrun prep(cleaned, )\nstorage clips.mos()\n\
+               let s = stream(docs, )\nrun fix(x, refresh = pick(a, ))\n";
+    srv.handle_message(&open_msg(uri, src));
+    let labels_at = |srv: &mut LspServer, line: u32, character: u32| -> Vec<String> {
+        let resp = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 20, "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": line, "character": character } }
+        }));
+        let items = resp[0]["result"].as_array().unwrap();
+        items
+            .iter()
+            .filter(|i| i["detail"] == "option")
+            .map(|i| i["label"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(labels_at(&mut srv, 0, 11).contains(&"batch".to_owned()), "tune embed(");
+    assert!(labels_at(&mut srv, 1, 12).contains(&"concurrency".to_owned()), "tune [a, b](");
+    assert!(labels_at(&mut srv, 2, 11).contains(&"vram".to_owned()), "worker gpu(");
+    let run = labels_at(&mut srv, 3, 18);
+    assert!(run.contains(&"description".to_owned()) && !run.contains(&"scratch".to_owned()), "run: {run:?}");
+    let storage = labels_at(&mut srv, 4, 18);
+    assert!(storage.contains(&"disk".to_owned()) && storage.contains(&"fallback".to_owned()), "{storage:?}");
+    assert_eq!(labels_at(&mut srv, 5, 21), vec!["by".to_owned()], "stream(");
+    assert!(labels_at(&mut srv, 6, 29).is_empty(), "a call nested in a run clause gets no run options");
+}
+
+#[test]
 fn formatting_indents_and_trims_whitespace() {
     let mut srv = LspServer::default();
     let uri = "file:///tmp/fmt.tlane";

@@ -123,7 +123,7 @@ window.FG_MONACO = (() => {
     m.languages.registerDocumentSemanticTokensProvider("tlane", {
       getLegend: () => semLegend,
       async provideDocumentSemanticTokens(model) {
-        const res = await lsp("semanticTokens/full", model.getValue(), ctxRef?.uri);
+        const res = await lsp("textDocument/semanticTokens/full", model.getValue(), ctxRef?.uri);
         const data = res && Array.isArray(res.data) ? new Uint32Array(res.data) : new Uint32Array(0);
         return { data };
       },

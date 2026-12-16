@@ -99,7 +99,7 @@ pub(crate) fn commands(root: Command, located: impl Fn(Command) -> Command) -> C
             ),
             located(cmd("pin", "Pin a run snapshot so garbage collection retains it").arg(req("run_id"))),
             located(cmd("unpin", "Unpin a previously pinned run snapshot").arg(req("run_id"))),
-            cmd("lsp", "Start .tlane Language Server over stdio").hide(true).arg(ns()),
+            cmd("lsp", "Start .tlane Language Server over stdio").arg(ns()),
             cmd("codegen", "Generate a Python types file from .tlane type declarations").args([
                 Arg::new("file").required_unless_present("all"),
                 Arg::new("out").long("out").required_unless_present("all"),

@@ -255,7 +255,10 @@ pub(crate) fn completions(doc: &DocState, line: u32, ch: u32) -> Value {
     let prefix = &doc.text[..pos_to_offset(&doc.text, line, ch)];
     let mut items = Vec::new();
     let ci = |l: &str, k: u32, d: &str, ins: &str| json!({ "label": l, "kind": k, "detail": d, "insertText": ins });
-    if let Some((before_dot, _)) = prefix.rsplit('\n').next().unwrap_or(prefix).rsplit_once('.') {
+    let dotted = prefix.rsplit('\n').next().unwrap_or(prefix).rsplit_once('.');
+    if let Some((before_dot, _)) =
+        dotted.filter(|(_, after)| after.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    {
         let chain = &before_dot[before_dot
             .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
             .map_or(0, |p| p + 1)..];
@@ -296,15 +299,13 @@ fn enclosing_options(prefix: &str) -> Option<&'static [&'static str]> {
                 let s = prefix[..i].trim_end();
                 let name =
                     &s[s.rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_').map_or(0, |p| p + 1)..];
-                return Some(match name {
+                return Some(match clause_keyword(s).unwrap_or(name) {
                     "tune" => &["batch", "concurrency", "timeout", "retries", "profile", "cache"],
                     "worker" => &["ops", "vram", "ram", "cpu", "count", "hosts"],
                     "Batch" => &["max_items", "max_cost", "cost", "wait"],
-                    "run" => {
-                        &["description", "keep", "refresh", "limit", "follow", "tag", "scratch", "replace"]
-                    }
-                    "storage" => &["cache", "disk", "index", "store", "doc"],
-                    "stream" => &["order_by", "window", "batch", "key"],
+                    "run" => &["description", "keep", "refresh", "limit", "follow", "tag"],
+                    "storage" => &["cache", "disk", "index", "store", "doc", "fallback"],
+                    "stream" => &["by"],
                     "project" => &["store", "fallback"],
                     _ => return None,
                 });
@@ -313,6 +314,16 @@ fn enclosing_options(prefix: &str) -> Option<&'static [&'static str]> {
         }
     }
     None
+}
+
+/// `tune embed`, `storage clips.mos`, `tune [a, b]`, `worker gpu`, `run prep`: the clause keyword
+/// when `s`, the text before an argument list's `(`, is such a clause head and its target alone.
+fn clause_keyword(s: &str) -> Option<&str> {
+    let line = s[s.rfind('\n').map_or(0, |p| p + 1)..].trim_start();
+    let (kw, target) = line.split_once(char::is_whitespace)?;
+    let is_target =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '*' | '[' | ']' | ',' | ' ');
+    (matches!(kw, "tune" | "worker" | "run" | "storage") && target.chars().all(is_target)).then_some(kw)
 }
 
 /// Emit Quick Fix code actions for `untyped 'dict'` and missing `stream(...)` diagnostics.
