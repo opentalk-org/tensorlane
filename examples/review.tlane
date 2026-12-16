@@ -20,9 +20,7 @@ let selected = sql`SELECT id, text FROM ${measured} WHERE length_words >= ${min_
   tokens: list[int] = tokenize(measured.text, vocab = ["Explain", "Arrow", "IPC"])
 }
 
-temp let words = {
-  from[key = word] distinct_words(selected.text)
-}
+temp let words = distinct_words(selected.text)
 let inventory = index_words(stream(words))
 let vocabulary = inventory[WordRow]
 let totals = inventory[WordCount]

@@ -98,10 +98,8 @@ let rl_prompts = [
 // ============================================================================
 
 fn audio_qc_stage(src, min_duration) {
-  // Form 3: derived table with `from` inside `{ ... }` (Rust `1->N` VAD op -> `AudioClip`), extended with columns
-  let clips = {
-    from[key = "id"] vad_segment(src.path, src.speaker, min_duration_s = min_duration)
-  } extend {
+  // Form 3: derived table from a Rust `1->N` VAD op (-> `AudioClip`), extended with columns
+  let clips = vad_segment(src.path, src.speaker, min_duration_s = min_duration) extend {
     // `store = "auto"` auto-routes large single-consumer 1->1 intermediates; `temp` forces ephemeral P2P
     pcm                    = decode_pcm(clips.audio)
     temp pcm_16k           = resample(clips.pcm, target_hz = 16000)
@@ -126,18 +124,14 @@ fn audio_qc_stage(src, min_duration) {
 let (audio_clips, qc_summary) = audio_qc_stage(raw_audio, 0.4)
 
 // ============================================================================
-// 6. Compute Shapes: Source, 1->N (`from[key=...]`), N->1, N->M, Acyclic Cross-Table
+// 6. Compute Shapes: Source, 1->N, N->1, N->M, Acyclic Cross-Table
 // ============================================================================
 
 // Source op (0->N, no upstream table)
-let crawled = {
-  from crawl_docs(seed = "https://example.com/corpus", limit = 1_000)
-}
+let crawled = crawl_docs(seed = "https://example.com/corpus", limit = 1_000)
 
-// 1->N with explicit child identity key (`from[key = none]`)
-let words = {
-  from[key = none] split_words(seed_docs.body)
-} extend {
+// 1->N op, extended with a column
+let words = split_words(seed_docs.body) extend {
   loud = shout(words.word)
 }
 

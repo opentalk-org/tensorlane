@@ -8,8 +8,8 @@ A `.tlane` file declares tables and how each column is computed; Python function
 
 - Every binding uses `=`. The old storage tiers (`~=`, `$=`, `$~=`) and the `.trun`/`.tvar` files are gone from the language.
 - `type Name { field: type }` declares record types; `type A = B | C` unions.
-- Root tables come from a type (`let t = Type`), an inline schema (`{ key id: str }`), literal rows (`[ { … }, … ]`) or files (`jsonl("…")`); `{ from … }` derives rows from another table, a union `[...a, ...b]`, SQL or a 1→N op (`from[key = …] op(…)`).
-- `<table> extend { col = op(t.a) }` adds computed columns to any table: `Order extend { … }`, `seed_docs extend { … }`, `` sql`…` extend { … } ``, `{ from[key = "id"] op(…) } extend { … }`.
+- Root tables come from a type (`let t = Type`), an inline schema (`{ key id: str }`), literal rows (`[ { … }, … ]`) or files (`jsonl("…")`); derived tables come from another table, a union `[...a, ...b]`, SQL or an op call (`split_words(docs.body)`).
+- `<table> extend { col = op(t.a) }` adds computed columns to any table: `Order extend { … }`, `seed_docs extend { … }`, `` sql`…` extend { … } ``, `vad_segment(…) extend { … }`.
 - `` sql`… ${table} …` `` is a SQL view; `stream(t)` feeds a whole table to an N→1 or N→M op (with `resume` for checkpoints); `run[Metric]` splits an op's outputs by type.
 - `from "ops/x.py" import (…)` imports Python ops, `from "ops/dsp/src/lib.rs" import …` Rust ops, `from pkg "lib.ops" import …` packaged ones; `op x = Class(args)` declares a stateful op; `fn` macros, `loop`, `actor` and `tune` complete the language.
 - An op's Python signature decides its shape (1→1, batched `list[T] -> list[U]`, 1→N generator, stream); each op file declares its packages in a PEP 723 header.
