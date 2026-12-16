@@ -5,14 +5,8 @@ __pycache__/
 .ruff_cache/
 .pytest_cache/
 *.so
-/target-speed/
-
-my_store/
 
 .dnvr/
 /result*
 .envrc
 .direnv/
-examples/*/store/
-editors/nvim/parser/
-editors/nvim/queries/
