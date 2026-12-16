@@ -1,0 +1,22 @@
+// Modular embedding sub-pipeline imported as `models/bge.tlane` and `models/*.tlane`.
+
+import "types.tlane"
+
+from "ops/train.py" import EmbedModel, eval_embeddings
+
+let model_name: str = "bge-m3"
+op embedder = EmbedModel(model = model_name, normalize = true)
+
+let eval_prompts: EvalPrompt = [
+  { id: "e1", text: "Content-addressed dataflow", expected: "cache" },
+  { id: "e2", text: "Zero-copy shared memfd IPC", expected: "arrow" },
+]
+
+let embeddings = {
+  from eval_prompts
+  vec = embedder(embeddings.text)
+}
+
+let metrics = eval_embeddings(stream(embeddings.vec))
+
+tune embedder { profile = "gpu", batch_size = 64, retries = 3 }

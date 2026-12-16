@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#fcfbf8">
+  <title>Tensorlane · Workbench</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23087968' d='M1 6 13 1h18L19 6zM1 10h10v16L1 22zM14 10h6v21l-6-3zM23 9l8-4v7l-8 4z'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./grid.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-branch" viewBox="0 0 24 24"><circle cx="6" cy="18" r="3"/><circle cx="18" cy="6" r="3"/><path d="M6 3v12m12-6q0 9-9 9"/></symbol>
+    <symbol id="i-graph" viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="6" rx="1"/><rect x="2" y="16" width="7" height="6" rx="1"/><rect x="15" y="16" width="7" height="6" rx="1"/><path d="M5 16v-4h14v4m-7-8v4"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m7 6-5 6 5 6M17 6l5 6-5 6m-4-15-2 18"/></symbol>
+    <symbol id="i-inspect" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="3"/><path d="M14 4v16m3-12h2m-2 4h2"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 1 7m8-10v5l3 2"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24"><path d="M14 4h6v6m0 4v6h-6m-4 0H4v-6m0-4V4h6"/></symbol>
+    <symbol id="i-shrink" viewBox="0 0 24 24"><path d="M20 9h-5V4m0 16v-5h5M4 15h5v5M9 4v5H4"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-left" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="m10 6 6 6-6 6"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 3v6h-6M3 21v-6h6M4 9a9 9 0 0 1 17 0m-1 6a9 9 0 0 1-17 0"/></symbol>
+    <symbol id="i-workers" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><path d="M6 6.5h2m-2 11h2"/></symbol>
+    <symbol id="i-storage" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="9" ry="3.5"/><path d="M3 6v12a9 3.5 0 0 0 18 0V6M3 12a9 3.5 0 0 0 18 0"/></symbol>
+    <symbol id="i-compare" viewBox="0 0 24 24"><path d="M4 4v6q0 4 4 4h3m-3-3 3 3-3 3M20 20v-6q0-4-4-4h-3m3 3-3-3 3-3"/><circle cx="4" cy="4" r="2"/><circle cx="20" cy="20" r="2"/></symbol>
+    <symbol id="i-table" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="3"/><path d="M2 9h20M2 15h20M9 9v12"/></symbol>
+    <symbol id="i-keep" viewBox="0 0 24 24"><path d="m15 3 6 6-4 1-5 5-1 5-7-7 5-1 5-5zM8 16l-6 6"/></symbol>
+    <symbol id="i-slice" viewBox="0 0 24 24"><path d="M3 6h18M3 12h12M3 18h6"/></symbol>
+    <symbol id="i-run" viewBox="0 0 24 24"><path d="M6 4v16l14-8z" fill="currentColor"/></symbol>
+    <symbol id="i-sql" viewBox="0 0 24 24"><path d="m4 6 6 6-6 6m8 0h8"/></symbol>
+    <symbol id="i-filter" viewBox="0 0 24 24"><path d="M3 4h18l-7 9v6l-4 2v-8z"/></symbol>
+    <symbol id="i-error" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5m0 4h.1"/></symbol>
+    <symbol id="i-loop" viewBox="0 0 24 24"><path d="M3 12V9q0-4 4-4h13m-4-3 4 3-4 3m5 4v3q0 4-4 4H4m4-3-4 3 4 3"/></symbol>
+    <symbol id="i-union" viewBox="0 0 24 24"><path d="M4 4v5q0 3 4 3h8q4 0 4-3V4m-8 8v9m-3-3 3 3 3-3"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+  </svg>
+  <header id="bar">
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+        <path fill="#01493f" d="M1 6 13 1h18L19 6zM1 10h10v16L1 22z"/>
+        <path fill="#088572" d="M14 10h6v21l-6-3zM23 9l8-4v7l-8 4z"/>
+      </svg><b>Tensorlane</b>
+    </div>
+    <button id="open-history" aria-controls="rail" title="Commit history"><svg><use href="#i-history"/></svg></button>
+    <strong id="project">Workbench</strong>
+    <label class="picker branch"><svg><use href="#i-branch"/></svg><select id="branch" aria-label="Branch"></select><svg><use href="#i-down"/></svg></label>
+    <div class="flex"></div>
+    <button id="storage" title="Storage and garbage collection"><svg><use href="#i-storage"/></svg><span>Storage &amp; GC</span></button>
+    <button id="workers" title="Workers"><svg><use href="#i-workers"/></svg><span>Workers</span><em id="count"></em></button>
+    <button id="refresh" title="Refresh workspace"><svg><use href="#i-refresh"/></svg></button>
+    <button id="open-inspector" title="Inspector" aria-controls="inspector"><svg><use href="#i-inspect"/></svg></button>
+  </header>
+  <main>
+    <aside id="rail">
+      <div class="toolbar"><svg><use href="#i-history"/></svg><h2>History</h2><em id="commits"></em>
+        <div class="flex"></div><button id="close-history" title="Hide history"><svg><use href="#i-close"/></svg></button>
+      </div>
+      <nav id="timeline" aria-label="Commit history"></nav>
+      <div class="foot"><button id="compare" class="outlined"><svg><use href="#i-compare"/></svg>Compare versions</button></div>
+    </aside>
+    <section id="workspace">
+      <div class="toolbar">
+        <div id="switch" class="segment">
+          <button data-view="code"><svg><use href="#i-code"/></svg>Code</button>
+          <button data-view="graph" aria-pressed="true"><svg><use href="#i-graph"/></svg>Graph</button>
+        </div>
+        <div class="flex"></div>
+        <button id="mode" title="Return to branch head"></button>
+      </div>
+      <section id="graph" aria-label="Operation graph"></section>
+      <section id="code" aria-label="Source code" hidden></section>
+    </section>
+    <aside id="inspector">
+      <div class="toolbar"><svg><use href="#i-inspect"/></svg><h2>Inspector</h2>
+        <div class="flex"></div>
+        <button id="errors" title="Query errors"><svg><use href="#i-error"/></svg>Errors</button>
+        <button id="expand" title="Expand inspector"><svg><use href="#i-expand"/></svg></button>
+        <button id="close-inspector" title="Hide inspector"><svg><use href="#i-close"/></svg></button>
+      </div>
+      <div id="detail"></div>
+    </aside>
+  </main>
+  <footer>
+    <div id="sqlbar"><button id="sql-toggle" aria-controls="console" aria-expanded="false">
+      <svg><use href="#i-sql"/></svg>SQL console<svg><use href="#i-down"/></svg></button><div class="flex"></div>
+      <span id="job" role="status"></span>
+      <button id="maximize" title="Maximize console" hidden><svg><use href="#i-expand"/></svg></button>
+    </div>
+    <div id="console" hidden>
+      <div id="editor">
+        <textarea id="query" spellcheck="false" aria-label="SQL query" placeholder="Write a SQL query"></textarea>
+        <div class="row"><button id="insert">Query selected table</button><div class="flex"></div>
+          <button id="execute" class="primary"><svg><use href="#i-run"/></svg>Run query<kbd>Ctrl ↵</kbd></button></div>
+      </div>
+      <section id="results" aria-label="SQL results"></section>
+    </div>
+  </footer>
+  <dialog id="dialog"></dialog>
+  <div id="hover" role="tooltip" hidden></div>
+  <div id="notice" role="status" hidden></div>
+</body>
+</html>

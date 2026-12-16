@@ -1,0 +1,23 @@
+{
+  "name": "tensorlane",
+  "displayName": "Tensorlane",
+  "version": "0.1.0",
+  "private": true,
+  "engines": { "vscode": "^1.90.0" },
+  "main": "./extension.js",
+  "activationEvents": ["onLanguage:tlane"],
+  "contributes": {
+    "languages": [{ "id": "tlane", "aliases": ["Tensorlane"], "extensions": [".tlane"] }],
+    "semanticTokenTypes": [
+      { "id": "table", "superType": "variable", "description": "Pipeline table" },
+      { "id": "temp", "superType": "property", "description": "Ephemeral output" },
+      { "id": "op", "superType": "function", "description": "Worker operation" },
+      { "id": "actor", "superType": "class", "description": "Actor instance" },
+      { "id": "loop", "superType": "namespace", "description": "Loop output namespace" },
+      { "id": "tune", "superType": "property", "description": "Runtime tuning key" },
+      { "id": "sqlKeyword", "superType": "keyword", "description": "SQL keyword" },
+      { "id": "sqlColumn", "superType": "property", "description": "SQL column" }
+    ]
+  },
+  "dependencies": { "vscode-languageclient": "9.0.1" }
+}

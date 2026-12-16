@@ -1,0 +1,261 @@
+==================
+Table, inline fields and typed column
+==================
+
+type User { key id: str avatar: blob? }
+let rows = { key id: str text: str score: float = rate(rows.text) }
+
+---
+
+(source_file
+  (record_type
+    (identifier)
+    (field
+      (identifier)
+      (type
+        (primitive_type)))
+    (field
+      (identifier)
+      (type
+        (primitive_type))))
+  (let_binding
+    (pattern
+      (identifier))
+    (table
+      (field
+        (identifier)
+        (type
+          (primitive_type)))
+      (field
+        (identifier)
+        (type
+          (primitive_type)))
+      (column
+        (pattern
+          (identifier)
+          (type
+            (primitive_type)))
+        (call
+          (identifier)
+          (arguments
+            (member
+              (identifier)
+              (identifier))))))))
+
+==================
+Call and column destructuring ambiguity
+==================
+
+let x = { from a (foo,bar) = f(x.text) }
+let y = { from[key=none] split(x.foo) temp mb = trim(y.text) (a,b) = parse(y.mb) }
+
+---
+
+(source_file
+  (let_binding
+    (pattern
+      (identifier))
+    (table
+      (from_clause
+        (identifier))
+      (column
+        (pattern
+          (pattern
+            (identifier))
+          (pattern
+            (identifier)))
+        (call
+          (identifier)
+          (arguments
+            (member
+              (identifier)
+              (identifier)))))))
+  (let_binding
+    (pattern
+      (identifier))
+    (table
+      (from_clause
+        (option
+          (none))
+        (call
+          (identifier)
+          (arguments
+            (member
+              (identifier)
+              (identifier)))))
+      (column
+        (pattern
+          (identifier))
+        (call
+          (identifier)
+          (arguments
+            (member
+              (identifier)
+              (identifier)))))
+      (column
+        (pattern
+          (pattern
+            (identifier))
+          (pattern
+            (identifier)))
+        (call
+          (identifier)
+          (arguments
+            (member
+              (identifier)
+              (identifier))))))))
+
+==================
+Union, glob spread and version
+==================
+
+import "models/*.tlane" as m
+let all = { from [...m.*.out, ...run[Score]] }
+let old = all@"v1"
+
+---
+
+(source_file
+  (module_import
+    (string)
+    (identifier))
+  (let_binding
+    (pattern
+      (identifier))
+    (table
+      (from_clause
+        (list
+          (spread
+            (member
+              (member
+                (identifier))
+              (identifier)))
+          (spread
+            (port
+              (identifier)
+              (identifier)))))))
+  (let_binding
+    (pattern
+      (identifier))
+    (version
+      (identifier)
+      (string))))
+
+==================
+SQL interpolation, escaped splices and literals
+==================
+
+let q = sql`SELECT '\${skip}', '\`', id
+FROM ${mod.rows} WHERE score > ${min} AND x = ${5}`
+
+---
+
+(source_file
+  (let_binding
+    (pattern
+      (identifier))
+    (sql_template
+      (sql_text)
+      (interpolation
+        (identifier)
+        (identifier))
+      (sql_text)
+      (interpolation
+        (identifier))
+      (sql_text)
+      (interpolation
+        (integer)))))
+
+==================
+Nested loop with grouped stream and tune
+==================
+
+deterministic actor model = Agent(token = secret("TOKEN"))
+let stage = loop(max_iters=5) until stats.val > -1.5e-2 {
+  let stats = model(stream(events, by="channel", follow=true))
+}
+tune model, models.*.model { timeout=500ms, memory=32MB }
+
+---
+
+(source_file
+  (actor_binding
+    (identifier)
+    (call
+      (identifier)
+      (arguments
+        (option
+          (identifier)
+          (secret
+            (string))))))
+  (let_binding
+    (pattern
+      (identifier))
+    (loop
+      (option
+        (identifier)
+        (integer))
+      (binary
+        (member
+          (identifier)
+          (identifier))
+        (unary
+          (number)))
+      (let_binding
+        (pattern
+          (identifier))
+        (call
+          (identifier)
+          (arguments
+            (stream
+              (identifier)
+              (option
+                (identifier)
+                (string))
+              (option
+                (identifier)
+                (boolean))))))))
+  (tune
+    (target
+      (identifier))
+    (target
+      (identifier)
+      (identifier))
+    (option
+      (identifier)
+      (duration))
+    (option
+      (identifier)
+      (size))))
+
+==================
+Operator precedence and scalar lists
+==================
+
+let threshold = !ready || valid && 1 + 3 * scale <= 1_000
+let names = ["héllo", "🌳"]
+
+---
+
+(source_file
+  (let_binding
+    (pattern
+      (identifier))
+    (binary
+      (unary
+        (identifier))
+      (binary
+        (identifier)
+        (binary
+          (binary
+            (integer)
+            (binary
+              (integer)
+              (identifier)))
+          (integer)))))
+  (let_binding
+    (pattern
+      (identifier))
+    (list
+      (string)
+      (string))))

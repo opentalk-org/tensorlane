@@ -1,5 +1,5 @@
 /target/
-.store/
+.tensorlane/
 tl.local.toml
 .venv/
 __pycache__/

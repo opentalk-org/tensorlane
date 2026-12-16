@@ -1,16 +1,16 @@
-// Complete Tensorlane pipeline showcase (`docs/example.tlane`)
-// Demonstrates every `.tlane` language feature from `docs/language.md` and `docs/requirements.md`.
-/* Paired with `docs/example.toml` (`tl.toml`) for stores, runtimes, hardware placement, and GC. */
+// Complete Tensorlane pipeline showcase (`docs/example/pipeline.tlane`).
+// Demonstrates every `.tlane` language & `tl.toml` feature in one structured repository.
 
 // ============================================================================
-// 1. Imports (1:1 Git repo virtual paths — zero `./`, zero `../`, zero host paths)
+// 1. Imports (canonical grouping: local .tlane -> @dep .tlane -> local .py/.rs -> @alias -> pkg)
 // ============================================================================
 
-import "types.tlane"                          // local .tlane types brought into scope
+import "types.tlane"
 import "models/bge.tlane" as bge              // aliased .tlane module
 import "models/*.tlane" as models             // glob .tlane import (`models.*.metrics`)
+import "@audio_prep/pipeline.tlane" as prep   // cross-repo data + schema (`tl.toml` [deps] store = true)
 
-from "ops/train.py" import (                  // local Python ops & classes
+from "ops/train.py" import (                  // local Python ops (`ops/_types.py`, zero `dict`/`Any`)
   EmbedModel,
   TrainOp,
   RewardScorer,
@@ -27,6 +27,7 @@ from "ops/train.py" import (                  // local Python ops & classes
   speaker_quota_dedup,
   pack_batch,
   summarize_qc,
+  summarize_rewards,
   generate_rollouts,
   grpo_step,
   eval_policy,
@@ -34,7 +35,7 @@ from "ops/train.py" import (                  // local Python ops & classes
   track_positions,
 )
 
-from "ops/dsp/src/lib.rs" import (            // local Rust ops (packs full owning crate into tree_blob)
+from "ops/dsp/src/lib.rs" import (            // local Rust ops (full crate packed; uses generated `types.rs`)
   resample,
   vad_segment,
 )
@@ -43,69 +44,22 @@ from "@utils/nlp.py" import clean_text        // locked external Git dep alias (
 from pkg "my_audio_lib.ops" import extract_f0 // locked third-party package (`uv.lock` / `Cargo.lock`)
 
 // ============================================================================
-// 2. Types (`type` records, optional `key`, all primitive/compound types, unions)
+// 2. `let` Bindings: Constants, Secrets & External Files (NO external [vars])
 // ============================================================================
 
-type RawAudio {
-  key id:      str                            // primary key for `upsert`
-  speaker:     str
-  path:        blob                           // >64 KiB auto-offloaded to `blobs/`
-  meta:        json                           // UTF-8 JSON string (supports `->` / `->>` in SQL)
-  tags:        dict[str, str]
-  created_at:  timestamp
-  raw_header:  bytes?                         // nullable type (`T?`)
-}
-
-type GoldEval {
-  key id:      str
-  audio:       blob
-  reference:   str
-  domain:      str
-}
-
-type Order {
-  key id:      str
-  account:     str
-  qty:         int
-  price_cents: int
-}
-
-type MetricRecord {
-  step:        int
-  loss:        float
-  accuracy:    float?
-  passed:      bool
-}
-
-type CheckpointRecord {
-  step:        int
-  weights:     blob
-  val_loss:    float
-  summary_vec: tensor[f32, 1024]
-}
-
-// Sum/union type for multi-type yielding ops
-type TrainEvent = MetricRecord | CheckpointRecord
-
-// ============================================================================
-// 3. `let` Bindings: Variables, Secrets, Constants, External/Cross-Store Inputs
-// ============================================================================
-
-let lr: float     = 3e-4                      // default value (overridable via `tl.toml` [vars] / CLI --var)
+let lr: float     = 3e-4                      // constants live directly in `.tlane`
 let min_snr       = 12.0
-let model_name: str                           // required variable (bound in `tl.toml` [vars] or CLI --var)
+let model_name    = "bge-m3"
+let prompt_prefix = "Summarize: "
 let openai_key    = secret("OPENAI_API_KEY")  // encrypted secret; value never enters `op_hash`
-let prompt_prefix = "Summarize: "             // pure compile-time constant
 
-// External / cross-store read-only inputs (bound in `tl.toml` [inputs])
-let raw_audio = input(RawAudio)
-let prompts   = input {
-  key id: str
-  text:   str
-}
+// External JSONL & read-only Parquet data files (`jsonl` / `parquet` validated against `types.tlane`)
+let raw_audio: RawAudio       = jsonl("data/raw_audio.jsonl")
+let prompts: PromptRow        = jsonl("data/prompts.jsonl")
+let remote_libritts: RawAudio = parquet("s3://public-datasets/libritts/*.parquet")
 
 // ============================================================================
-// 4. Configured Ops (`op`) & Stateful RPC Actors (`actor`)
+// 3. Configured Ops (`op`) & Stateful RPC Actors (`actor`)
 // ============================================================================
 
 op embedder = EmbedModel(model = model_name, normalize = true)
@@ -114,13 +68,13 @@ op trainer  = TrainOp(lr = lr)
 actor reward_scorer = RewardScorer(length_weight = 0.35, keyword_weight = 0.65)
 
 // ============================================================================
-// 5. Table Form 1 & 2 — Editable Root Tables & Inline Literal Rows
+// 4. Table Form 1 & 2 — Editable Service Root Tables & Inline Literal Rows
 // ============================================================================
 
-// Form 1a: editable root table bound to a `type`
+// Form 1a: editable root table bound to `type` (`audio_tts:pipeline.tlane:gold_eval`)
 let gold_eval = GoldEval
 
-// Form 1b: editable root table with inline schema + primary `key`
+// Form 1b: editable root table with inline schema + primary `key` (`audio_tts:pipeline.tlane:seed_docs`)
 let seed_docs = {
   key id: str
   title:  str
@@ -132,34 +86,36 @@ let live_orders = Order {
   fee_cents = compute_fees(live_orders.qty, live_orders.price_cents)
 }
 
-// Form 2: inline literal rows (supports ints, floats, bools, none, lists, records)
+// Form 2: inline literal rows (record list + 1-column primitive scalar list)
+let stop_words = ["um", "uh", "er"]
+
 let rl_prompts = [
   { id: "p_01", text: "Explain content-addressed caching", difficulty: 0.45, tags: ["cache", "dag"] },
   { id: "p_02", text: "Explain zero-copy Arrow IPC",       difficulty: 0.65, tags: ["ipc", "memfd"] },
 ]
 
 // ============================================================================
-// 6. Reusable Pure Compile-Time Graph Macro (`fn`) + `temp` + Rust/Python Ops
+// 5. Reusable Pure Compile-Time Graph Macro (`fn`) + `temp` + Rust/Python Ops
 // ============================================================================
 
 fn audio_qc_stage(src, min_duration) {
-  // Form 3: derived table with `from` inside `{ ... }` (Rust `1->N` VAD op)
+  // Form 3: derived table with `from` inside `{ ... }` (Rust `1->N` VAD op -> `AudioClip`)
   let clips = {
     from vad_segment(src.path, src.speaker, min_duration_s = min_duration)
 
-    // `temp` = ephemeral intermediate (streamed P2P only, never uploaded, statically banned in SQL)
-    temp pcm               = decode_pcm(clips.audio)
+    // `store = "auto"` auto-routes large single-consumer 1->1 intermediates; `temp` forces ephemeral P2P
+    pcm                    = decode_pcm(clips.audio)
     temp pcm_16k           = resample(clips.pcm, target_hz = 16000)
 
-    // Plain `1->1` stored columns (Python, Rust, pkg, @alias, destructuring, typed col, whole-row + kwargs)
+    // Plain `1->1` stored columns (Python, Rust, pkg, @alias, destructuring, typed col, generated record arg)
     snr_db                 = compute_snr(clips.pcm_16k)
     f0_hz                  = extract_f0(clips.pcm_16k)
     (transcript, cer)      = transcribe(clips.pcm_16k, clips.speaker, api_key = openai_key)
     clean_text             = clean_text(clips.transcript)
     embedding: list[float] = embedder(clips.clean_text)
     qc_score               = score_clip(
-      clips,                                  // whole-row record input
-      cfg = { max_mem: 64MB, timeout: 30s, fallback: none },
+      clips,
+      cfg = { max_mem: 64MB, timeout_s: 30s, note: none },
     )
   }
 
@@ -168,11 +124,10 @@ fn audio_qc_stage(src, min_duration) {
   return (clips, summary)
 }
 
-// Macro expansion with tuple destructuring
 let (audio_clips, qc_summary) = audio_qc_stage(raw_audio, 0.4)
 
 // ============================================================================
-// 7. Compute Shapes: Source, 1->N (`from[key=...]`), N->1, N->M, Acyclic Cross-Table
+// 6. Compute Shapes: Source, 1->N (`from[key=...]`), N->1, N->M, Acyclic Cross-Table
 // ============================================================================
 
 // Source op (0->N, no upstream table)
@@ -198,7 +153,7 @@ let docs = {
 
 let vocab = build_vocab(stream(docs.text))
 
-// Stateful N->M grouped by key with checkpointed state resume
+// Stateful N->M grouped by key (`audio_tts:pipeline.tlane:curated_clips`)
 let curated_clips = speaker_quota_dedup(
   stream(audio_clips, by = "speaker", resume = "state"),
   max_per_speaker = 4,
@@ -206,7 +161,7 @@ let curated_clips = speaker_quota_dedup(
 
 // Fixed-count windowed N->M with explicit stateful `ranks`
 let sft_batches = pack_batch(
-  stream(curated_clips.embedding, count = 1024, ranks = 4),
+  stream(curated_clips.clean_text, count = 1024, ranks = 4),
 )
 
 // Multi-type yield routing (`op[RecordType]`): runs once, routes typed records to separate tables
@@ -215,22 +170,12 @@ let sft_metrics = sft_split[MetricRecord]
 let base_ckpts  = sft_split[CheckpointRecord]
 
 // ============================================================================
-// 8. Table Form 5 — SQL-Backed Tables (`sql` + attached Python/Rust columns)
+// 7. Table Form 5 — SQL-Backed Tables (`sql` + attached Python/Rust columns)
 // ============================================================================
 
-// Standalone SQL view (CTE, JSON `->`/`->>`, `map_concat`, `WINDOW`, `${expr}` interpolation)
 let high_snr_clips = sql`
   WITH filtered AS (
-    SELECT
-      _id,
-      _source,
-      speaker,
-      clean_text,
-      snr_db,
-      cer,
-      embedding,
-      meta ->> 'lang' AS lang,
-      map_concat(tags, map('stage', 'curated')) AS merged_tags
+    SELECT _id, speaker, clean_text, snr_db, cer
     FROM ${curated_clips}
     WHERE snr_db >= ${min_snr} AND cer <= 0.15
   )
@@ -239,46 +184,47 @@ let high_snr_clips = sql`
     speaker,
     clean_text,
     snr_db,
-    lang,
-    merged_tags,
     ROW_NUMBER() OVER (PARTITION BY speaker ORDER BY snr_db DESC) AS speaker_rank
   FROM filtered
 `
 
-// SQL-backed table with attached Python columns in the same `{ ... }` block
+// SQL-backed table with attached Python column + cross-repo `@audio_prep` join
 let enriched_prompts = {
   from sql`
-    SELECT p._id, p.id, p.text, b.vec AS bge_vec
+    SELECT p._id, p.id, p.text, b.vec AS bge_vec, c.snr_db AS prep_snr
     FROM ${prompts} p
     LEFT JOIN ${bge.embeddings} b ON p.id = b.id
+    LEFT JOIN ${prep.curated_clips} c ON p.id = c.id
   `
   prefixed = clean_text(enriched_prompts.text, prefix = prompt_prefix)
 }
 
 // ============================================================================
-// 9. Encapsulated Feedback Loop (`loop`) + Table Form 4 — Spread / Glob Unions
+// 8. Encapsulated Feedback Loop (`loop(max_iters = ...) [until ...]`) + Form 4 — Spread / Glob Unions
 // ============================================================================
 
-let rl = loop {
+let rl = loop(max_iters = 200) until rollout_stats.mean_reward >= 0.90 {
   let rollouts = {
     from generate_rollouts(stream(rl_prompts), ckpts = stream(ckpts), group_size = 4)
     reward = reward_scorer(rollouts.text, rollouts.response)
   }
-  let grpo_split = grpo_step(stream(rollouts), ckpts = stream(ckpts), lr = lr)
+  let rollout_stats = summarize_rewards(stream(rollouts.reward))
+  let grpo_split    = grpo_step(stream(rollouts), ckpts = stream(ckpts), lr = lr)
   let ckpts = {
     from [...base_ckpts, ...grpo_split[CheckpointRecord]]
   }
 }
 
-// Form 4: top-level spread + glob union retaining `_source` writer lineage
+// Form 4: spread + glob union retaining virtual _source lineage
 let all_metrics = [...models.*.metrics, ...sft_metrics, ...rl.grpo_split[MetricRecord]]
 
-// Time-travel version reference (`@tag`) + SQL `FOR VERSION AS OF` comparison
+// Time-travel version reference (`@tag`) + cross-version SQL diff (incl. `_source`)
 let baseline_metrics = all_metrics@v1
 
 let metric_delta = sql`
   SELECT
     cur._id,
+    cur._source,
     cur.step,
     cur.loss - prev.loss AS loss_delta
   FROM ${all_metrics} cur
@@ -288,7 +234,7 @@ let metric_delta = sql`
 let eval_report = eval_policy(stream(gold_eval), ckpts = stream(rl.ckpts))
 
 // ============================================================================
-// 10. Live Incremental Streaming (`follow = true` ±1 Z-set propagation)
+// 9. Live Incremental Streaming (`follow = true` ±1 Z-set propagation)
 // ============================================================================
 
 let account_positions = track_positions(
@@ -304,3 +250,16 @@ let live_totals = sql`
   FROM ${live_orders}
   GROUP BY account
 `
+
+// ============================================================================
+// 10. File-Scoped Execution Tuning (`tune` — stripped before computing `op_hash`)
+// ============================================================================
+
+tune * { retries = 3, timeout = 5m, disk_cache = "auto" }
+
+tune embedder, reward_scorer { profile = "gpu", batch_size = 64, concurrency = 2 }
+tune reward_scorer           { memory = 24GB, replicas = 2 }
+tune transcribe              { profile = "io", concurrency = 32, cost_per_1k_rows = 2.50 }
+tune decode_pcm              { store = "auto" }
+tune rl                      { keep_checkpoints = 5 }
+tune bge.embedder            { batch_size = 16 } // override imported `models/bge.tlane` locally

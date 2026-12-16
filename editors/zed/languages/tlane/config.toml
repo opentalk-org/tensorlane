@@ -1,0 +1,5 @@
+name = "Tensorlane"
+path_suffixes = ["tlane"]
+line_comments = ["// "]
+block_comment = ["/* ", " */"]
+tab_size = 2

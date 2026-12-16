@@ -1,0 +1,11 @@
+[package]
+name = "tl-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+blake3.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,0 +1,14 @@
+{
+  "name": "tensorlane-workbench",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "grammar": "python3 build_grammar.py",
+    "test": "node tests/browser.js"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "playwright-core": "1.58.2",
+    "web-tree-sitter": "0.25.10"
+  }
+}

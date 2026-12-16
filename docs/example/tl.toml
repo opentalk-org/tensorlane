@@ -1,0 +1,28 @@
+# Complete Tensorlane project manifest (`docs/example/tl.toml`)
+# Tracked in Git: portable config only (NO bucket URLs, NO `[vars]`, NO `[stores]`, NO `[inputs]`, NO `[gc]`).
+# All constants & hyperparameters live verbatim in `.tlane`; only `secret("NAME")` values inject at runtime.
+
+# 1. Project Identity (`1 Project = 1 Git/GitHub Repo`, NO `[project].name`) & Protected Git Refs
+[project]
+branch                 = "main"
+require_clean_git_refs = ["main", "v*"]  # reject dirty tree, `[deps.override]`, or dirty push provenance
+
+# 2. External Git Dependencies (no ../ or host paths; SHAs pinned in `tl.lock`)
+[deps]
+utils      = { git = "https://github.com/opentalk-org/utils", rev = "v1.4.0" }
+audio_prep = { git = "https://github.com/opentalk-org/audio_prep", rev = "v2.1.0", store = true }
+
+# 3. Worker Language Runtimes
+[python]
+requires = ">=3.12"
+lockfile = "uv.lock"
+
+[rust]
+toolchain = "1.86"
+lockfile  = "Cargo.lock"
+profile   = "release"
+
+# 4. Named Run Presets (`tl run eval` / `tl run quick` — full repo is parsed, presets pick explicit `<file>.tlane:<var>` targets)
+[run]
+eval  = { targets = ["pipeline.tlane:eval_report"] }
+quick = { targets = ["pipeline.tlane:enriched_prompts"], cache = "REFRESH pipeline.tlane:enriched_prompts WHERE length(text) < 200" }

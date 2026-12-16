@@ -1,0 +1,10 @@
+id = "tensorlane"
+name = "Tensorlane"
+description = "Tensorlane language support using tl lsp"
+version = "0.1.0"
+schema_version = 1
+authors = ["Tensorlane contributors"]
+
+[language_servers.tlane]
+name = "Tensorlane"
+languages = ["Tensorlane"]

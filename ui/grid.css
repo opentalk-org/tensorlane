@@ -1,0 +1,127 @@
+#inspector { width: clamp(350px, 30vw, 580px); border-left: 1px solid var(--line); background: white }
+#inspector .toolbar { gap: 5px }
+#inspector h2 { margin-left: 4px }
+#errors { color: var(--muted); font-size: 12px; gap: 5px }
+#detail, #data, #results, #editor { display: flex; flex-direction: column; min-height: 0; min-width: 0; flex: 1 }
+.table-info { display: flex; flex-direction: column; gap: 7px; padding: 17px 16px 6px }
+.table-info select { font: 600 13px/1.6 var(--mono); padding-block: 8px }
+.table-info .picker { background: var(--paper) }
+.table-info .picker svg:first-child { color: var(--teal) }
+#summary { font-size: 12px; color: var(--muted); padding-left: 2px }
+.tabs { display: flex; border-bottom: 1px solid var(--line); padding-inline: 16px; gap: 16px }
+.tabs button { padding: 7px 3px 9px; color: var(--muted); border-radius: 0; border: 0; border-bottom: 2px solid transparent }
+.tabs [aria-pressed=true] { border-color: var(--teal); color: var(--teal); font-weight: 600 }
+.filters { display: flex; gap: 8px; padding: 14px; align-items: center }
+.filters input { padding: 6px 8px; font-size: 12px; min-height: 32px }
+#where { flex: 1; min-width: 0; padding: 0 2px 0 10px; height: 32px; gap: 4px; color: var(--muted);
+  border: 1px solid var(--line); border-radius: 6px }
+#where:focus-within { outline: 2px solid #129578 }
+#where input { border: 0; outline: none; background: transparent; padding-left: 4px; color: var(--ink) }
+#jump { flex: none }
+#position { width: 119px }
+#rows { border-top: 1px solid var(--line) }
+#rows .empty { margin-top: 24px }
+#cancel { font-size: 11px; color: var(--teal) }
+#inspector .foot { min-height: 54px }
+#columns, #trace { padding: 0 15px 20px; overflow: auto }
+#columns .scroll { margin: 14px -15px 0 }
+#trace p, #columns p { font-size: 12px; color: var(--muted) }
+#trace section { border-left: 2px solid #9ed5c9; margin: 12px 0; padding-left: 12px }
+#trace code { overflow-wrap: anywhere }
+#trace button { white-space: normal; text-align: left; overflow-wrap: anywhere }
+.scroll { overflow: auto; flex: 1; min-height: 0; position: relative; overscroll-behavior: contain }
+table { width: 100%; border-spacing: 0; font: 12px/1.5 var(--mono); text-align: left; white-space: nowrap }
+th, td { padding: 8px 13px; border-bottom: 1px solid var(--soft); border-right: 1px solid var(--soft);
+  max-width: 280px; overflow: hidden; text-overflow: ellipsis }
+th { position: sticky; top: 0; z-index: 1; color: #43504c; font-weight: 600; background: #f3f5f2 }
+th:has(button), td:has(button) { padding: 0 }
+th button, td button { min-height: 34px; padding: 7px 12px; font-size: 12px }
+td button.link { padding-left: 12px }
+th button { width: 100%; justify-content: flex-start; font-family: var(--mono); font-weight: 600 }
+th button:hover { text-decoration: underline }
+th button:disabled { opacity: 1; text-decoration: none }
+tbody tr:nth-child(even) { background: #fcfcfa }
+#rows tbody tr { cursor: pointer }
+#rows td:nth-child(2) { max-width: 105px; color: var(--muted) }
+#rows td:first-child, #rows th:first-child { color: var(--muted); background: #f8faf7; position: sticky; left: 0 }
+#rows th:first-child { z-index: 2; background: #f3f5f2 }
+#rows tbody tr:hover td { background: var(--wash) }
+td.number { color: #275b65; text-align: right }
+.null { color: #858f8b; font-style: italic }
+.media { color: var(--teal) }
+#player video, #player audio, #player img, progress { display: block; width: 100%; max-height: 65vh; object-fit: contain }
+footer { background: white; border-top: 1px solid #d2dad6; z-index: 4 }
+#sqlbar { display: flex; align-items: center; padding: 0 15px; gap: 8px; height: 41px }
+#sql-toggle { font-weight: 600 }
+#sql-toggle svg:first-child { color: var(--teal) }
+#sql-toggle svg:last-child { transform: rotate(180deg); width: 13px; color: var(--muted) }
+#sql-toggle[aria-expanded=true] svg:last-child { transform: none }
+#job { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); text-transform: capitalize }
+#console { border-top: 1px solid var(--line); display: grid; grid-template-columns: minmax(340px, 36%) 1fr;
+  height: clamp(175px, 32vh, 550px) }
+#editor { padding: 12px; border-right: 1px solid var(--line); gap: 12px }
+#query { background: var(--paper); border: 1px solid var(--line); border-radius: 7px; resize: none; padding: 11px;
+  min-height: 0; flex: 1; font: 13px/1.55 var(--mono); color: var(--deep) }
+#insert { font-size: 12px; color: var(--muted) }
+kbd { font: 11px var(--mono); color: #b6e2d5 }
+.maximized footer { position: fixed; inset: 58px 0 0; display: flex; flex-direction: column }
+.maximized #console { flex: 1; min-height: 0 }
+dialog { width: min(94vw, 540px); max-height: 90dvh; border: 1px solid var(--line); padding: 0;
+  color: var(--ink); background: white; border-radius: 13px; box-shadow: var(--float) }
+dialog::backdrop { background: #14282040 }
+dialog .toolbar { position: sticky; top: 0; height: 50px; z-index: 2 }
+dialog .body { padding: 18px; overflow-wrap: anywhere }
+dialog section + section { border-top: 1px solid var(--line); padding-top: 16px; margin-top: 16px }
+dialog p { margin-bottom: 14px }
+dialog code { background: var(--tile); border-radius: 4px; padding: 2px 5px }
+dialog label { display: flex; flex-direction: column; gap: 5px; margin: 12px 0 }
+[role=alert] { color: #a53824 }
+dialog.popover { position: fixed; margin: 0; top: 52px; right: 14px; left: auto; width: min(96vw, 420px);
+  max-height: calc(100dvh - 65px) }
+dialog.popover::backdrop { background: #192a2112 }
+dl { display: grid; grid-template-columns: 35% 1fr; gap: 9px; margin: 5px 0 17px; font-size: 12px }
+dt { color: var(--muted); text-transform: capitalize }
+dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere }
+#diff-result { overflow: auto }
+#diff-result h3 { margin-top: 18px }
+#open-history, #open-inspector, .history-closed #rail, .inspector-closed #inspector { display: none }
+.history-closed #open-history, .inspector-closed #open-inspector { display: inline-flex }
+.wide #inspector { position: absolute; inset: 0; width: 100%; z-index: 3 }
+@media (max-width: 1100px) {
+  #open-history { display: inline-flex }
+  #rail { display: none; position: absolute; inset: 0 auto 0 0; width: min(86vw, 290px); z-index: 3; box-shadow: var(--float) }
+  .history-open #rail { display: flex }
+  .brand { border: 0; margin: 0; padding-right: 0 }
+  #bar { padding: 0 10px; gap: 5px }
+  .legend { display: none }
+}
+@media (max-width: 860px) {
+  #open-inspector { display: inline-flex }
+  #inspector { display: none; position: absolute; inset: 0 0 0 auto; width: min(100%, 440px);
+    z-index: 2; box-shadow: var(--float) }
+  .inspector-open #inspector { display: flex }
+  #storage span, #workers span { display: none }
+  #workers, #storage { padding: 4px }
+  #bar { height: 52px }
+  .maximized footer { top: 52px }
+  #console { grid-template-columns: 1fr; grid-template-rows: 45% 55%; height: 54dvh }
+  #editor { border: none; border-bottom: 1px solid var(--line); padding: 8px; gap: 6px }
+  .annotation { margin-left: 12px }
+}
+@media (max-width: 610px) {
+  .brand b, #project, #count, #job, #expand, .muted, .legend { display: none }
+  .branch { max-width: 34vw }
+  #notice { width: 94vw; font-size: 11px }
+  #bar { gap: 3px; padding-inline: 8px }
+  #workspace > .toolbar { padding-inline: 8px }
+  #mode { padding: 4px 2px; font-size: 11px }
+  #mode svg { display: none }
+  .segment button { padding: 4px 7px }
+  #sqlbar { padding-inline: 5px }
+  .filters { padding: 9px }
+  kbd { display: none }
+  dialog.popover { right: 2vw }
+  .toolbar { padding: 0 10px }
+  .annotation .actions { width: 100%; justify-content: space-between }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important } }

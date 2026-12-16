@@ -1,0 +1,9 @@
+[package]
+name = "tl-plan"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tl-core.workspace = true
+
+
