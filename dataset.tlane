@@ -1,0 +1,28 @@
+from python("./python/fieldgraph/assets.py") import (
+    asset,
+)
+from python("./custom.py") import (
+    untar,
+)
+
+type Shard {
+    id: str
+    uri: str
+}
+
+type Member {
+    id: str
+    size: int
+    file: path
+}
+
+let shards $= Shard {
+    tar $= asset(shards.uri)
+} = [
+    { id: "shard-00000", uri: "hf://datasets/TheAgenticDataCompany/open-yap-1k@b4b4a69af6ede56b387487bfc1404216e21a1748/shard-00000.tar" },
+    { id: "shard-00001", uri: "hf://datasets/TheAgenticDataCompany/open-yap-1k@b4b4a69af6ede56b387487bfc1404216e21a1748/shard-00001.tar" },
+]
+
+let files $= {
+    from untar(shards.tar)
+}
