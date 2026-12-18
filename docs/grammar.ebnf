@@ -1,0 +1,81 @@
+file         = { item } ;
+item         = import_stmt | type_decl | op_decl | actor_decl | fn_decl | external_decl | let_stmt | tune_stmt ;
+
+import_stmt  = "from" ( STRING | "pkg" STRING ) "import" import_list
+             | "import" STRING "as" IDENT
+             | "import" STRING ;                         (* non-glob `.tlane` module import *)
+import_list  = import_item { "," import_item }
+             | "(" import_item { "," import_item } [ "," ] ")" ;
+import_item  = IDENT [ "as" IDENT ] ;
+
+type_decl    = "type" IDENT "{" field_decl { field_decl } "}"
+             | "type" IDENT "=" IDENT "|" IDENT { "|" IDENT } ;
+field_decl   = [ "key" ] IDENT ":" type_expr [ "," ] ;
+
+op_decl      = "op" IDENT "=" expr ;
+actor_decl   = [ "deterministic" ] "actor" IDENT "=" expr ;
+fn_decl      = "fn" IDENT "(" [ IDENT { "," IDENT } [ "," ] ] ")" "{"
+                 { let_stmt | op_decl | actor_decl }
+                 "return" expr
+               "}" ;
+
+let_stmt     = [ "temp" ] "let" ( pattern | alternatives ) "=" expr ;
+alternatives = "(" typed_output "," typed_output { "," typed_output } [ "," ] ")" ;
+typed_output = IDENT ":" IDENT { "." IDENT } ;
+pattern      = IDENT [ ":" type_expr ]
+             | "(" IDENT "," IDENT { "," IDENT } [ "," ] ")" ;
+
+external_decl = "external" IDENT ":" ( IDENT { "." IDENT } | "{" field_decl { field_decl } "}" ) ;
+extension    = "extend" "{" col_def { col_def } "}" ;
+
+col_def      = [ "temp" ] pattern "=" expr ;
+
+expr         = binary_expr ;
+
+binary_expr  = unary_expr { bin_op unary_expr } ;
+bin_op       = "+" | "-" | "*" | "/" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" ;
+unary_expr   = ( "!" | "-" ) unary_expr | primary { extension } ;
+
+loop_expr    = "loop" ( "(" "max_iters" "=" positive_int [ "," ] ")" [ "until" binary_expr ] | "until" binary_expr ) "{" { let_stmt | op_decl | actor_decl } [ "return" expr ] "}" ;
+side_input   = ( "broadcast" | "latest" ) "(" IDENT { "." IDENT } [ "," ] ")" ;
+secret_expr  = "secret" "(" STRING [ "," ] ")" ;
+primary      = "(" expr ")" | list_lit | tuple_expr | record_lit | literal
+             | sql_lit | loop_expr | side_input | secret_expr | reference ;
+reference    = IDENT { "." ( IDENT | "*" ) } [ "(" [ arg_list ] ")" ]
+               { "@" ( IDENT | STRING ) } ;
+arg_list     = ( args [ scope ] [ "," options ] | options ) [ "," ] ;
+args         = expr { "," expr } { "," keyword_arg }
+             | keyword_arg { "," keyword_arg } ;
+keyword_arg  = ( IDENT | "key" ) "=" expr ;
+scope        = "group" ( "all" | "by" column { "," column } )
+             | "cogroup" ( "all" | "by" equality { "and" equality } ) ;
+column       = IDENT "." IDENT { "." IDENT } ;
+positive_int = INT ;                                    (* 1 through 4294967295 *)
+equality     = column "==" column { "==" column } ;
+options      = option { "," option } ;
+option       = "@" ( "key" "=" ( STRING | "[" STRING { "," STRING } [ "," ] "]" )
+                  | "order" "=" ( '"input"' | '"ready"' )
+                  | "batch" ( "=" | "<=" ) positive_int
+                  | "ranks" "=" positive_int ) ;
+(* Scope words are contextual. Each @option may occur once. Bare keyword arguments go to the function.
+   A qualified column after a comma continues a group by clause. @batch=N allows group by.
+   @batch<=N requires independent rows. @ranks requires no clause or batch.
+   These clauses describe logical calls and vectorization. Storage blocks, transport
+   frames and checkpoint intervals are independent runtime choices.
+   Constructors, macros and built-ins take plain arguments. See language.md. *)
+
+list_lit     = "[" [ list_elem { "," list_elem } [ "," ] ] "]" ;
+list_elem    = "..." expr | expr ;
+
+record_lit   = "{" [ IDENT ":" expr { "," IDENT ":" expr } [ "," ] ] "}" ;
+tuple_expr   = "(" expr "," [ expr { "," expr } [ "," ] ] ")" ;
+type_expr    = ( element | "list" "[" element [ "?" ] "]" ) [ "?" ] ;
+element      = IDENT | "tensor" [ "[" IDENT "," dimension { "," dimension } "]" ] ;
+dimension    = INT ;                                    (* positive u64 *)
+literal      = INT | FLOAT | DURATION | SIZE | BOOL | "none" | STRING ;
+BOOL         = "true" | "false" ;
+sql_lit      = "sql`" { SQL_TEXT | "${" ( literal | "-" ( INT | FLOAT | DURATION | SIZE ) | IDENT { "." IDENT } ) "}" } "`" ;
+
+tune_stmt    = "tune" ( "*" | tune_target { "," tune_target } ) "{" tune_field { tune_field } "}" ;
+tune_target  = IDENT { "." ( IDENT | "*" ) } ;
+tune_field   = IDENT "=" expr [ "," ] ;

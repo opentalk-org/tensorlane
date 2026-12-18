@@ -1,9 +1,9 @@
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use tl_catalog::Scoped;
 use tl_core::{Result, Set, invalid};
 use tl_run::{ArtifactId, GcPlan, GitRevision, LiveObjectGraph, RunRef, StoreId};
+use tl_store::Scoped;
 use tl_store::{Maintenance, Reclaimer, apply_gc};
 
 fn ready<T>(future: impl Future<Output = T>) -> T {

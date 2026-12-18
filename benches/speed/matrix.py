@@ -27,8 +27,8 @@ type Sum {
   id: str
   s: int
 }
-let inputs = Row
-let side = Small
+external inputs: Row
+external side: Small
 """
 OPS = '''from typing import Iterator
 from pathlib import Path
@@ -114,43 +114,44 @@ def head(f: Path) -> int:
         return len(h.read(1024))
 '''
 
-MAP = "{ from inputs y = one(inputs.x) }"
+MAP = "inputs extend { y = one(inputs.x) }"
 SHAPES = {
     "row": MAP,
     "expand": "kids(inputs.x)",
-    "reduce": "total(stream(inputs))",
-    "stream": "pairs(stream(inputs))",
-    "row_stream": "below(stream(inputs), stream(side))",
-    "expand_stream": "matches(stream(inputs), stream(side))",
+    "reduce": "total(inputs group all)",
+    "stream": "pairs(inputs group all)",
+    "row_stream": "below(inputs, side cogroup all)",
+    "expand_stream": "matches(inputs, side cogroup all)",
     "value": "const(N)",
     "source": "count_to(N)",
     "set_view": "sql`SELECT k AS _id, count(*) AS n FROM ${inputs} GROUP BY k`",
     "row_view": "sql`SELECT _id, x * 2 AS z FROM ${inputs}`",
     "live_join": """sql`SELECT t._id, t.x, s.x AS sx FROM ${inputs} t
         JOIN ${side} s ON s._id = t.k`""",
-    "by": 'running(stream(inputs, by = "k"))',
-    "ranks": "ranked(stream(inputs.x, ranks = 2))",
-    "batch": "halves(stream(inputs.x, count = 1024))",
-    "chain": "relay(stream(second))",
-    "actor": "{ from inputs y = acc(inputs.x) }",
+    "by": 'running(inputs group by inputs.k)',
+    "ranks": "ranked(inputs.x, @ranks=2)",
+    "batch": "halves(inputs.x, @batch=1024)",
+    "chain": "relay(second group all)",
+    "actor": "inputs extend { y = acc(inputs.x) }",
     "loop": """loop(max_iters = N) {
-    let policy = step(stream(state))
+    let policy = step(state group all)
     let samples = explore(policy.value)
     let state = [...seed, ...samples]
     return samples
 }""",
-    "blobs": "{ from files size = head(files.item) }",
-    "follow": MAP,
+    "blobs": "files extend { size = head(files.item) }",
 }
 EXTRA = {
-    "chain": "let first = relay(stream(inputs))\nlet second = relay(stream(first))",
+    "chain": "let first = relay(inputs group all)\nlet second = relay(first group all)",
     "actor": "actor acc = Acc()",
     "loop": "let seed = [0]",
-    "blobs": "let files = { from inputs item = file(inputs.x) }",
+    "blobs": "let files = inputs extend { item = file(inputs.x) }",
 }
 
 
 def pipeline(shape, n):
+    if shape == "follow":
+        raise ValueError("the historical follow workload requires continuous execution")
     body = EXTRA.get(shape, "") + "\nlet result = " + SHAPES[shape]
     body = re.sub(r"\bN\b", str(n // 2 if shape == "loop" else n), body)
     imports = [fn for fn in re.findall(r"^(?:def|class) (\w+)", OPS, re.M) if fn in body]
@@ -176,18 +177,6 @@ def setup(cli, shape, n, tmp):
         for i in range(n):
             (tmp / f"blob{i}").write_bytes(bytes([i % 256]) * 4096)
         cli("run", "pipeline.tlane:files", branch="main", timeout=60)
-    if shape == "follow":
-        target = "pipeline.tlane:result"
-        cli("run", target, branch="main")
-        job = cli("run", target, "--follow", "--detach", branch="main")
-        cli.live = job["run_id"]
-        shapes.wait(lambda: epoch(cli) >= 1, deadline=45)
-
-
-def epoch(cli):
-    job = cli("status", cli.live, branch="main")
-    assert job["status"] in {"queued", "running"} and not job.get("error"), job
-    return job["epochs"]
 
 
 def copied(trace, offset, shape):
@@ -204,18 +193,8 @@ def copied(trace, offset, shape):
 
 
 def action(cli, shape, n):
-    import shapes
-    target = "pipeline.tlane:result"
-    if shape != "follow":
-        result = cli("run", target, branch="main", timeout=45)
-        assert result["status"] == "succeeded" and result["total"] > 0
-        return
-    before = epoch(cli)
-    try:
-        append(cli, "inputs", shapes.rows(2*n)[n:])
-        shapes.wait(lambda: epoch(cli) > before, deadline=45)
-    finally:
-        cli("cancel", cli.live, branch="main")
+    result = cli("run", "pipeline.tlane:result", branch="main", timeout=45)
+    assert result["status"] == "succeeded" and result["total"] > 0
 
 
 def measure(shape, n, store, tmp, env=None, ready=lambda: None, *, trace=False):

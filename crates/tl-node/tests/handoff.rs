@@ -1,13 +1,12 @@
 use tl_core::{Result, Set};
-use tl_graph::Runtime;
-use tl_job::{JobAssignment, JobTask};
+use tl_graph::{ComputeShape, Runtime};
+use tl_job::JobTask;
 use tl_node::WorkerProfile;
 use tl_work::{UnitKey, WorkKind};
 
 #[test]
 fn keep_alias_never_selects_the_old_worker_code() -> Result<()> {
-    let mut assignment: JobAssignment =
-        serde_json::from_str(include_str!("../../../contracts/execution/reduce.json")).unwrap();
+    let mut assignment = assignment(ComputeShape::Reduce);
     let JobTask::Execute(work) = &mut assignment.task else { panic!() };
     assert!(matches!(work.stage.work, WorkKind::Bucketed));
     assert_eq!(work.units, Set::from([UnitKey::Global]));
@@ -22,3 +21,7 @@ fn keep_alias_never_selects_the_old_worker_code() -> Result<()> {
     assert!(WorkerProfile::from_compute(&assignment, "linux-x64".into()).is_err());
     Ok(())
 }
+
+#[path = "../../tl-job/tests/assignment/mod.rs"]
+mod assignment;
+use assignment::assignment;

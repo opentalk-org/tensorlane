@@ -3,10 +3,9 @@
 use crate::SqlLogicalValidator;
 use sqlparser::{
     ast::{
-        BinaryOperator, Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, NamedWindowDefinition,
-        NamedWindowExpr, ObjectName, ObjectNamePart, Query, Select, SelectItem,
-        SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Value,
-        Visit, VisitMut, Visitor, VisitorMut, WindowType,
+        Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, NamedWindowDefinition, NamedWindowExpr,
+        ObjectName, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+        Statement, TableAlias, TableFactor, TableWithJoins, Visit, VisitMut, Visitor, VisitorMut, WindowType,
     },
     dialect::GenericDialect,
     parser::Parser,
@@ -20,6 +19,7 @@ mod dependencies;
 pub(crate) use dependencies::dependencies;
 mod scope;
 mod visit;
+mod wildcard;
 
 struct Source<'a> {
     table: &'a PortRef,
@@ -32,9 +32,8 @@ struct Analysis<'a> {
     sources: Vec<Source<'a>>,
     global: bool,
     complex: bool,
-    projects_literal: bool,
     scopes: Vec<scope::Scope>,
-    ctes: Map<String, (String, Schema)>,
+    ctes: Map<String, (String, Vec<String>)>,
 }
 
 fn syntax(e: impl std::fmt::Display) -> Error {
@@ -116,12 +115,15 @@ pub fn references(src: &str) -> Result<Vec<String>> {
 fn parse<'a>(
     src: &str,
     tables: &'a Map<String, PortRef>,
-    constants: &Map<String, String>,
+    constants: &Map<usize, String>,
     analysis: &mut Analysis<'a>,
 ) -> Result<Box<Query>> {
     let dialect = GenericDialect;
+    let mut position = 0;
     let bound = interpolate(src, |bound, name| {
-        if let Some(value) = constants.get(&name) {
+        let index = position;
+        position += 1;
+        if let Some(value) = constants.get(&index) {
             use serde_json::Value as Json;
             let literal = serde_json::from_str::<Json>(value).map_err(syntax)?;
             match literal {
@@ -158,32 +160,27 @@ fn statement(bound: Vec<Token>) -> Result<Box<Query>> {
     Err(invalid("a SQL view requires a single SELECT"))
 }
 
-#[derive(Clone, Copy, Default)]
-pub enum Validation<'a> {
-    /// Resolve direct references and literals only.
-    #[default]
-    Simple,
-    Logical(&'a dyn SqlLogicalValidator),
-    /// Infer provisional types for editor queries.
-    Preview,
-}
 pub fn lower(
     src: &str,
     tables: &Map<String, PortRef>,
-    constants: &Map<String, String>,
-    validation: Validation<'_>,
+    constants: &Map<usize, String>,
+    validator: &dyn SqlLogicalValidator,
 ) -> Result<OpNode> {
     let mut analysis = Analysis::default();
     let mut ast = parse(src, tables, constants, &mut analysis)?;
-    let query = ast.to_string();
-    let mut schema = analysis.analyze(&mut ast)?;
+    let mut query = ast.to_string();
+    analysis.bind_query(&mut ast)?;
     let mut schemas = Map::new();
     let mut inputs = Map::new();
     let mut columns = Vec::new();
+    let mut system_inputs = Set::new();
     for (i, source) in analysis.sources.into_iter().enumerate() {
         let slot = format!("$in{i}");
         let mut fields = source.table.schema.clone();
-        fields.extend(source.system);
+        if !source.system.is_empty() {
+            system_inputs.insert(slot.clone());
+            fields.extend(source.system);
+        }
         schemas.insert(slot.clone(), fields);
         inputs.insert(slot.clone(), source.table.row.clone());
         for (c, name) in source.columns.iter().enumerate() {
@@ -196,26 +193,21 @@ pub fn lower(
         }
         columns.push(source.columns);
     }
-    match validation {
-        Validation::Logical(validator) => schema = validator.validate(&query, &schemas)?,
-        Validation::Simple if analysis.complex => {
-            return Err(Error::Schema("complex SQL requires a logical validator".into()));
-        }
-        _ => (),
+    if !system_inputs.is_empty() && query.contains('*') {
+        query = wildcard::hide(&query, &schemas)?;
     }
+    let schema = validator.validate(&query, &schemas)?;
     let mut names = Set::new();
     for field in &schema {
         if !names.insert(&field.name) {
             return Err(invalid(format!("duplicate SQL output column {}", field.name)));
         }
     }
-    let mask = !analysis.complex
-        && !analysis.projects_literal
-        && matches!(&*ast.body, SetExpr::Select(s) if s.selection.is_some());
+    let mask = !analysis.complex && matches!(&*ast.body, SetExpr::Select(s) if s.selection.is_some());
     let op_hash = digest("sql", [ast.to_string()]);
     Ok(OpNode {
         id: lineage(&op_hash, &inputs),
-        kind: OpKind::Sql(SqlSpec { query, columns, mask, incremental: !analysis.global }),
+        kind: OpKind::Sql(SqlSpec { query, columns, system_inputs, mask, incremental: !analysis.global }),
         inputs,
         outputs: Map::from([(String::new(), schema)]),
         actors: vec![],

@@ -31,3 +31,12 @@ fn adapter_diagnostics_publish_only_safe_context() {
     }
     assert_eq!(Error::PlanStale.context("input"), Error::PlanStale);
 }
+
+#[test]
+fn streamed_fields_preserve_the_framed_identity() {
+    let mut hash = tl_core::Digest::new("order");
+    for i in 0..10_000u64 {
+        hash.add(&i.to_le_bytes());
+    }
+    assert_eq!(hash.finish(), digest("order", (0..10_000u64).map(u64::to_le_bytes)));
+}

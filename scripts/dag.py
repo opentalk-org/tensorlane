@@ -4,9 +4,13 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 allowed = {
+    "tl": {"tl-server", "tl-cli"},
     "tl-core": set(),
+    "tl-api": {"tl-run", "tl-core"},
+    "tl-python": set(),
     "tl-graph": {"tl-core"},
     "tl-source": {"tl-core"},
     "tl-run": {"tl-core"},
@@ -14,24 +18,37 @@ allowed = {
     "tl-job": {"tl-core", "tl-graph", "tl-run", "tl-work"},
     "tl-catalog": {"tl-core", "tl-graph", "tl-run", "tl-work"},
     "tl-lang": {"tl-core", "tl-graph", "tl-source"},
-    "tl-plan": {"tl-core", "tl-graph", "tl-run", "tl-work"},
+    "tl-plan": {"tl-core", "tl-catalog", "tl-graph", "tl-run", "tl-work"},
     "tl-repo": {"tl-core", "tl-run", "tl-source"},
     "tl-storage": {"tl-core"},
     "tl-net": {"tl-core"},
     "tl-gc": {"tl-core", "tl-run"},
     "tl-store": {"tl-core", "tl-graph", "tl-run", "tl-work", "tl-catalog", "tl-storage"},
-    "tl-sql": {"tl-core", "tl-graph", "tl-work", "tl-catalog"},
+    "tl-sql": {"tl-core", "tl-graph", "tl-work", "tl-api", "tl-run"},
     "tl-exec": {"tl-core", "tl-graph", "tl-run", "tl-work"},
-    "tl-coord": {"tl-core", "tl-graph", "tl-run", "tl-work", "tl-job", "tl-catalog", "tl-plan"},
+    "tl-coord": {"tl-lang", "tl-repo", "tl-core", "tl-store", "tl-api", "tl-sql", "tl-graph", "tl-run", "tl-work", "tl-job", "tl-catalog", "tl-plan"},
     "tl-node": {"tl-core", "tl-graph", "tl-job", "tl-net"},
-    "tl-server": {"tl-core", "tl-graph", "tl-run", "tl-source", "tl-job", "tl-repo", "tl-storage"},
-    "tl-cli": {"tl-core", "tl-graph", "tl-run", "tl-source", "tl-job", "tl-catalog",
-               "tl-lang", "tl-node", "tl-store", "tl-sql", "tl-coord", "tl-server", "tl-exec", "tl-gc"},
+    "tl-server": {"tl-store", "tl-net", "tl-api", "tl-coord", "tl-core", "tl-graph", "tl-run", "tl-source", "tl-job", "tl-repo", "tl-storage"},
+    "tl-cli": {"tl-net", "tl-core", "tl-graph", "tl-run", "tl-source", "tl-job", "tl-api",
+               "tl-lang", "tl-node", "tl-store", "tl-sql", "tl-coord", "tl-server", "tl-exec", "tl-gc", "tl-repo"},
 }
-pure_crates = {"tl-core", "tl-graph", "tl-source", "tl-run", "tl-work", "tl-job",
+pure_crates = {"tl-api", "tl-core", "tl-graph", "tl-source", "tl-run", "tl-work", "tl-job",
                "tl-catalog", "tl-plan", "tl-gc"}
-data = subprocess.check_output(["cargo", "metadata", "--locked", "--format-version=1", "--no-deps"])
-packages = {p["name"]: p for p in json.loads(data)["packages"]}
+
+
+def metadata(manifest):
+    data = subprocess.check_output(["cargo", "metadata", "--locked", "--format-version=1",
+                                    "--no-deps", "--manifest-path", manifest])
+    return {p["name"]: p for p in json.loads(data)["packages"]}
+
+
+# The worker wheel ships independently and pins its own PyO3/Arrow versions.
+if sys.argv[1:] == ["tl-python"]:
+    allowed = {"tl-python": allowed["tl-python"]}
+    packages = {}
+else:
+    packages = metadata("Cargo.toml")
+packages.update(metadata("crates/tl-python/Cargo.toml"))
 if packages.keys() != allowed.keys():
     raise SystemExit(f"Unexpected package set, difference {packages.keys() ^ allowed.keys()}")
 
@@ -43,6 +60,8 @@ for crate, package in packages.items():
     internal = {d for d in direct if d.startswith("tl-")}
     if internal != allowed[crate]:
         raise SystemExit(f"{crate} has unexpected dependency changes {internal ^ allowed[crate]}")
+    if crate != "tl-python" and direct.intersection({"pyo3", "arrow-pyarrow"}):
+        raise SystemExit(f"{crate} imports the Python runtime")
     if crate in pure_crates:
         limit = {"serde", "blake3"} if crate == "tl-core" else allowed[crate] | {"serde"}
         if direct - limit:
@@ -58,4 +77,4 @@ for crate, package in packages.items():
                 raise SystemExit(f"{path} contains {word}")
         if re.search(r"\b(?:todo|unimplemented)!\s*\(", source):
             raise SystemExit(f"Unfinished production code in {path}")
-print(f"Verified crate boundaries for {len(packages)} workspace packages")
+print(f"Verified crate boundaries for {len(packages)} {'package' if len(packages) == 1 else 'packages'}")

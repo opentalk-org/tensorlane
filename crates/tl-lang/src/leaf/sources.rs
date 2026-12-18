@@ -1,7 +1,10 @@
 //! A single compilation owns the listing, source bytes and parsed modules.
 //! Import reachability and symbol hashes still belong to each inspection.
 use super::{Error, Map, Result, Vfs, invalid, python, repo_path};
-use std::cell::OnceCell;
+use std::{
+    cell::OnceCell,
+    sync::{Arc, Mutex},
+};
 
 type Parsed<T> = OnceCell<Box<Result<T>>>;
 
@@ -24,6 +27,7 @@ fn parsed<T>(cell: &Parsed<T>, load: impl FnOnce() -> Result<T>) -> Result<&T> {
 
 impl<'a> Sources<'a> {
     pub fn new(vfs: &'a dyn Vfs) -> Result<Self> {
+        vfs.ensure_current()?;
         let mut files = Map::new();
         for path in vfs.paths() {
             repo_path(&path)?;
@@ -32,6 +36,9 @@ impl<'a> Sources<'a> {
             }
         }
         Ok(Self { vfs, files })
+    }
+    pub fn ensure_current(&self) -> Result<()> {
+        self.vfs.ensure_current()
     }
     pub fn paths(&self) -> impl Iterator<Item = &String> {
         self.files.keys()
@@ -66,6 +73,56 @@ impl<'a> Sources<'a> {
 #[derive(Default)]
 pub struct SourceCache {
     previous: Map<String, File>,
+    pub shared: Option<PythonSyntax>,
+}
+
+/// Share only portable syntax across compiler tasks. Rust syntax contains
+/// thread-local spans and remains in its originating frontend.
+#[derive(Clone, Default)]
+pub struct PythonSyntax(Arc<Mutex<Map<String, PythonFile>>>);
+
+struct PythonFile {
+    bytes: OnceCell<Result<Vec<u8>>>,
+    python: Parsed<python::Module>,
+}
+
+impl PythonSyntax {
+    fn take(&self, files: &mut Map<String, File>) {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::mem::take(&mut *guard);
+        drop(guard);
+        for (path, old) in previous {
+            files.insert(path, File { bytes: old.bytes, python: old.python, ..Default::default() });
+        }
+    }
+
+    fn retain(&self, files: &mut Map<String, File>) {
+        // Cap retained source bytes per project. A concurrent compile can
+        // proceed with a cold cache without waiting for a parser or a read.
+        let mut budget = 1 << 20;
+        let mut next = Map::new();
+        files.retain(|path, file| {
+            if file.python.get().is_none() {
+                return true;
+            }
+            if let Some(Ok(bytes)) = file.bytes.get() {
+                let cost = bytes.len() + path.len() + size_of::<PythonFile>();
+                if cost <= budget {
+                    budget -= cost;
+                    next.insert(
+                        path.clone(),
+                        PythonFile {
+                            bytes: std::mem::take(&mut file.bytes),
+                            python: std::mem::take(&mut file.python),
+                        },
+                    );
+                }
+            }
+            false
+        });
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::swap(&mut *guard, &mut next);
+    }
 }
 
 impl SourceCache {
@@ -75,7 +132,11 @@ impl SourceCache {
         build: impl FnOnce(&Sources<'_>) -> Result<T>,
     ) -> Result<T> {
         let mut sources = Sources::new(vfs)?;
+        if let Some(shared) = &self.shared {
+            shared.take(&mut self.previous);
+        }
         for (path, old) in std::mem::take(&mut self.previous) {
+            vfs.ensure_current()?;
             let Some(current) = sources.files.get_mut(&path) else { continue };
             let bytes = current.bytes.get_or_init(|| vfs.read(&path));
             if bytes.is_ok() && old.bytes.get() == Some(bytes) {
@@ -84,7 +145,11 @@ impl SourceCache {
         }
         let result = build(&sources);
         sources.files.retain(|_, f| f.python.get().is_some() || f.rust.get().is_some());
+        if let Some(shared) = &self.shared {
+            shared.retain(&mut sources.files);
+        }
         self.previous = sources.files;
+        vfs.ensure_current()?;
         result
     }
 }

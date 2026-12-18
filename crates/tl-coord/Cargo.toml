@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+tl-repo.workspace = true
+tl-lang.workspace = true
+tokio = { version = "1", features = ["rt", "sync"] }
+tl-store.workspace = true
+tl-api.workspace = true
+tl-sql.workspace = true
 tl-catalog.workspace = true
 arrow-array.workspace = true
 futures-core.workspace = true
@@ -16,3 +22,7 @@ tl-plan.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+tl-storage.workspace=true
+tempfile="3"
+tokio={version="1",features=["rt","macros"]}
+futures="0.3"

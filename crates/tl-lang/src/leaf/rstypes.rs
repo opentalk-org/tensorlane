@@ -1,4 +1,6 @@
-use super::{Map, Param, Repo, Result, Runtime, Signature, TypeSpec, invalid, list, nullable};
+use super::{
+    Annotation, Map, Param, Passing, Repo, Result, Runtime, Signature, TypeSpec, invalid, list, nullable,
+};
 use quote::ToTokens;
 use syn::{FnArg, GenericArgument, Item, Pat, PathArguments, ReturnType, Type, UseTree, Visibility};
 
@@ -145,6 +147,29 @@ fn sequence(t: &Type) -> Option<&Type> {
     None
 }
 
+fn annotation(t: &Type, names: &Map<String, String>) -> Result<Annotation> {
+    if let Some(inner) = sequence(t) {
+        return Ok(Annotation::Iterator(Box::new(annotation(inner, names)?)));
+    }
+    if let Type::Tuple(tuple) = t {
+        return Ok(Annotation::Tuple(
+            tuple.elems.iter().map(|elt| annotation(elt, names)).collect::<Result<_>>()?,
+        ));
+    }
+    if let Type::Path(p) = t
+        && p.path.segments.last().is_some_and(|s| s.ident == "Vec")
+    {
+        let inner = one(t)?;
+        if !matches!(
+            inner.to_token_stream().to_string().as_str(),
+            "u8" | "f32" | "i8" | "i16" | "i32" | "u16" | "u32" | "u64"
+        ) {
+            return Ok(Annotation::List(Box::new(annotation(inner, names)?)));
+        }
+    }
+    Ok(Annotation::Cell(ty(t, names)?))
+}
+
 pub(super) fn signature(ast: &syn::File, symbol: &str) -> Result<Signature> {
     let mut names = Map::new();
     for item in &ast.items {
@@ -171,37 +196,21 @@ pub(super) fn signature(ast: &syn::File, symbol: &str) -> Result<Signature> {
         let Pat::Ident(i) = a.pat.as_ref() else {
             return Err(invalid("expected named Rust parameter"));
         };
-        let stream = sequence(&a.ty);
         params.push(Param {
             name: i.ident.to_string(),
-            ty: ty(stream.unwrap_or(&a.ty), &names)?,
-            stream: stream.is_some(),
+            ty: annotation(&a.ty, &names)?,
+            passing: Passing::Either,
             default: false,
         });
     }
     let ReturnType::Type(_, ret) = &sig.output else {
         return Err(invalid("missing Rust return type"));
     };
-    let streamed = sequence(ret);
-    let mut yields = streamed.is_some();
-    let mut returns = vec![];
-    match streamed.unwrap_or(ret) {
-        Type::Tuple(tuple) if !tuple.elems.is_empty() => {
-            for elt in &tuple.elems {
-                returns.push(ty(elt, &names)?);
-            }
-        }
-        t => {
-            let mut out = ty(t, &names)?;
-            if !yields
-                && let TypeSpec::List(elem) = &out
-                && matches!(**elem, TypeSpec::Named(_))
-            {
-                yields = true;
-                out = *elem.clone();
-            }
-            returns.push(out);
-        }
-    }
-    Ok(Signature { runtime: Runtime::Rust, hash: String::new(), params, constructor: None, returns, yields })
+    Ok(Signature {
+        runtime: Runtime::Rust,
+        hash: String::new(),
+        params,
+        constructor: None,
+        output: annotation(ret, &names)?,
+    })
 }

@@ -3,7 +3,9 @@ Table, inline fields and typed column
 ==================
 
 type User { key id: str avatar: blob? }
-let rows = { key id: str text: str score: float = rate(rows.text) }
+external users: User
+external items: { key id: str text: str }
+let rows = items extend { score: float = rate(rows.text) }
 
 ---
 
@@ -18,18 +20,25 @@ let rows = { key id: str text: str score: float = rate(rows.text) }
       (identifier)
       (type
         (primitive_type))))
+  (external
+    (identifier)
+    (record_name
+      (identifier)))
+  (external
+    (identifier)
+    (field
+      (identifier)
+      (type
+        (primitive_type)))
+    (field
+      (identifier)
+      (type
+        (primitive_type))))
   (let_binding
     (pattern
       (identifier))
-    (table
-      (field
-        (identifier)
-        (type
-          (primitive_type)))
-      (field
-        (identifier)
-        (type
-          (primitive_type)))
+    (extend
+      (identifier)
       (column
         (pattern
           (identifier)
@@ -46,8 +55,8 @@ let rows = { key id: str text: str score: float = rate(rows.text) }
 Call and column destructuring ambiguity
 ==================
 
-let x = { from a (foo,bar) = f(x.text) }
-let y = { from[key=none] split(x.foo) temp mb = trim(y.text) (a,b) = parse(y.mb) }
+let x = a extend { (foo,bar) = f(x.text) }
+let y = split(x.foo, @key="id") extend { temp mb = trim(y.text) (a,b) = parse(y.mb) }
 
 ---
 
@@ -55,9 +64,8 @@ let y = { from[key=none] split(x.foo) temp mb = trim(y.text) (a,b) = parse(y.mb)
   (let_binding
     (pattern
       (identifier))
-    (table
-      (from_clause
-        (identifier))
+    (extend
+      (identifier)
       (column
         (pattern
           (pattern
@@ -73,16 +81,15 @@ let y = { from[key=none] split(x.foo) temp mb = trim(y.text) (a,b) = parse(y.mb)
   (let_binding
     (pattern
       (identifier))
-    (table
-      (from_clause
-        (option
-          (none))
-        (call
-          (identifier)
-          (arguments
-            (member
-              (identifier)
-              (identifier)))))
+    (extend
+      (call
+        (identifier)
+        (arguments
+          (member
+            (identifier)
+            (identifier))
+          (invocation_option
+            (string))))
       (column
         (pattern
           (identifier))
@@ -110,7 +117,9 @@ Union, glob spread and version
 ==================
 
 import "models/*.tlane" as m
-let all = { from [...m.*.out, ...run[Score]] }
+let all = [...m.*.out, ...scores] extend { rank = score(all.value) }
+let metrics = scores extend { name = label(metrics.rank) }
+let counts = sql`SELECT n FROM events` extend { double = twice(counts.n) }
 let old = all@"v1"
 
 ---
@@ -122,16 +131,51 @@ let old = all@"v1"
   (let_binding
     (pattern
       (identifier))
-    (table
-      (from_clause
-        (list
-          (spread
+    (extend
+      (list
+        (spread
+          (member
             (member
-              (member
-                (identifier))
-              (identifier)))
-          (spread
-            (port
+              (identifier))
+            (identifier)))
+        (spread
+          (identifier)))
+      (column
+        (pattern
+          (identifier))
+        (call
+          (identifier)
+          (arguments
+            (member
+              (identifier)
+              (identifier)))))))
+  (let_binding
+    (pattern
+      (identifier))
+    (extend
+      (identifier)
+      (column
+        (pattern
+          (identifier))
+        (call
+          (identifier)
+          (arguments
+            (member
+              (identifier)
+              (identifier)))))))
+  (let_binding
+    (pattern
+      (identifier))
+    (extend
+      (sql_template
+        (sql_text))
+      (column
+        (pattern
+          (identifier))
+        (call
+          (identifier)
+          (arguments
+            (member
               (identifier)
               (identifier)))))))
   (let_binding
@@ -167,12 +211,12 @@ FROM ${mod.rows} WHERE score > ${min} AND x = ${5}`
         (integer)))))
 
 ==================
-Nested loop with grouped stream and tune
+Nested loop with grouping, side inputs and tune
 ==================
 
 deterministic actor model = Agent(token = secret("TOKEN"))
 let stage = loop(max_iters=5) until stats.val > -1.5e-2 {
-  let stats = model(stream(events, by="channel", follow=true))
+  let stats = model(events, broadcast(refs.codes), latest(model_versions) group by events.channel, events.day, @batch=8, @key=["id","n"])
 }
 tune model, models.*.model { timeout=500ms, memory=32MB }
 
@@ -207,14 +251,25 @@ tune model, models.*.model { timeout=500ms, memory=32MB }
         (call
           (identifier)
           (arguments
-            (stream
-              (identifier)
-              (option
+            (identifier)
+            (side_input
+              (member
                 (identifier)
-                (string))
-              (option
+                (identifier)))
+            (side_input
+              (identifier))
+            (scope
+              (group_column
                 (identifier)
-                (boolean))))))))
+                (identifier))
+              (group_column
+                (identifier)
+                (identifier)))
+            (invocation_option
+              (integer))
+            (invocation_option
+              (string)
+              (string)))))))
   (tune
     (target
       (identifier))

@@ -1,0 +1,21 @@
+{
+  "scopeName": "source.tlane",
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#string" },
+    { "begin": "`", "end": "`", "contentName": "meta.embedded.block.sql",
+      "patterns": [
+        { "begin": "\\$\\{", "end": "\\}", "contentName": "variable.other.tlane" },
+        { "include": "source.sql" }
+      ]
+    }
+  ],
+  "repository": {
+    "comment": { "patterns": [
+      { "name": "comment.line.double-slash.tlane", "match": "//.*$" },
+      { "name": "comment.block.tlane", "begin": "/\\*", "end": "\\*/" }
+    ] },
+    "string": { "name": "string.quoted.double.tlane", "begin": "\"", "end": "\"",
+      "patterns": [{ "name": "constant.character.escape.tlane", "match": "\\\\." }] }
+  }
+}

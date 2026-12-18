@@ -1,28 +1,31 @@
 //! Exercise the real assembly, compiler, planner and coordinator. Only the
 //! unimplemented providers and scheduler are supplied by this test.
 mod maintenance;
+#[path = "../../../tl-lang/tests/fixtures/numbers.rs"]
+mod pipeline;
 mod streams;
 mod worker;
-use serde_json::{Value, from_str, from_value};
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use tl_catalog::{Catalog, CommitManifest, PlanningBase, Query};
+use tl_api::Query;
+use tl_catalog::{InputSnapshots, ProbeResult, ProbeSpec};
 use tl_cli::project;
 use tl_coord::{Coordinator, Decision, Dispatch, Fact, Placement, RunRequest, RunScope, Scheduler};
 use tl_core::{Error, Map, Result};
-use tl_graph::{Field, Schema, TargetPort, TypeSpec};
+use tl_graph::{ComputeShape, Field, Schema, TypeSpec};
 use tl_job::{Capacity, Heartbeat, JobAssignment, JobTask, Lease, WorkerId};
 use tl_net::PeerTicket;
 use tl_node::{ComputeHost, WorkerEvents};
-use tl_plan::{ExecutionPlan, PlanRequest, resolve_targets};
+use tl_plan::{ExecutionPlan, PlanRequest};
 use tl_run::{Caller, GitRevision, GitRun, StoreId};
 use tl_server::{Authorized, CompilerHook, Credential, Permission, Registry};
 use tl_source::InMemoryVfs;
 use tl_sql::Logical;
-use tl_work::{InputSnapshots, ProbeResult, ProbeSpec};
+use tl_store::{Catalog, CommitManifest, PlanningBase};
 
-const CACHED: &str = include_str!("../../../../contracts/planning/cached.json");
+#[path = "../../../tl-catalog/tests/support/snapshot.rs"]
+mod snapshot;
 
 fn ready<T>(future: impl Future<Output = T>) -> T {
     let mut cx = Context::from_waker(Waker::noop());
@@ -43,6 +46,7 @@ impl Calls {
     }
 }
 
+#[derive(Clone)]
 struct Metadata {
     id: StoreId,
     calls: Calls,
@@ -52,8 +56,16 @@ struct Metadata {
 
 impl Metadata {
     fn new(calls: &Calls) -> Self {
-        let data: Value = from_str(CACHED).unwrap();
-        let manifest: CommitManifest = from_value(data["base"].clone()).unwrap();
+        let manifest = CommitManifest {
+            id: "base-1".into(),
+            branch: "main".into(),
+            nodes: snapshot::nodes(false),
+            targets: vec![tl_graph::TargetPort {
+                node: tl_graph::LineageId(snapshot::OUTPUT.into()),
+                port: None,
+            }],
+            ..Default::default()
+        };
         Self {
             id: caller().store,
             calls: calls.clone(),
@@ -63,23 +75,39 @@ impl Metadata {
     }
 }
 
-impl tl_catalog::Scoped for Metadata {
+impl tl_store::Scoped for Metadata {
     fn store(&self) -> &StoreId {
         &self.id
     }
 }
 
 impl Catalog for Metadata {
-    async fn base(&self, branch: &str, from: Option<&str>, retry: Option<&String>) -> Result<PlanningBase> {
+    async fn base(
+        &self,
+        principal: &tl_run::Caller,
+        branch: &str,
+        from: Option<&str>,
+        retry: Option<&String>,
+        selected: &tl_core::Set<tl_graph::NodeId>,
+    ) -> Result<PlanningBase> {
         self.calls.record("base");
+        assert_eq!(selected.len(), 2);
         assert_eq!((branch, retry), ("main", None));
         assert!(matches!(from, None | Some("seed")));
         Ok(PlanningBase {
             manifest: self.manifest.clone(),
+            authorization: principal.principal.clone(),
             destination: self.destination.clone(),
+            generation: 9,
+            owner_term: 2,
+            eviction_epoch: 3,
             imports: Map::new(),
             pricing: Default::default(),
         })
+    }
+
+    async fn load_selected(&self, _: &mut PlanningBase, _: &tl_core::Set<tl_graph::NodeId>) -> Result<()> {
+        panic!("no additional KEEP bindings in this fixture")
     }
 
     async fn probe(&self, base: &PlanningBase, spec: &ProbeSpec) -> Result<(ProbeResult, InputSnapshots)> {
@@ -87,10 +115,10 @@ impl Catalog for Metadata {
         assert!(Arc::ptr_eq(&self.manifest, &base.manifest));
         assert_eq!(spec.nodes.len(), 2);
         assert_eq!(
-            spec.units.len(),
+            spec.roots.len(),
             spec.nodes.iter().filter(|n| self.manifest.nodes.contains_key(*n)).count()
         );
-        Ok((ProbeResult { epoch: 3, ..Default::default() }, Map::new()))
+        Ok((catalog::sealed(spec, &base.manifest.nodes, 3), Map::new()))
     }
 }
 
@@ -202,12 +230,8 @@ fn caller() -> Caller {
 }
 
 fn request(compiler: &mut impl CompilerHook) -> Result<PlanRequest> {
-    let mut files = InMemoryVfs::default();
-    files.add("main.tlane", include_str!("../../../../contracts/graph/simple.tlane"));
-    files.add("ops.py", include_str!("../../../../contracts/graph/ops.py"));
-    let (graph, map) = compiler.compile(&files)?;
-    let targets = resolve_targets(&graph, &map, &["main.tlane:result".into()])?;
-    Ok(PlanRequest { branch: Some("main".into()), graph, targets, ..Default::default() })
+    let compiled = compiler.compile(&pipeline::sources())?;
+    PlanRequest::bind(compiled, &["main.tlane:result".into()], "main".into(), None, None)
 }
 
 fn exercise(
@@ -226,6 +250,8 @@ fn exercise(
     assert_eq!(started.scheduler.plan.plan_hash, summary.plan_hash);
     assert!(started.scheduler.plan.stages.is_empty());
     assert_eq!(started.scope().head.eviction_epoch, 3);
+    assert_eq!(started.scope().head.generation, 9);
+    assert_eq!(started.scope().head.owner_term, 2);
     assert_eq!(started.scope().head.expected.as_deref(), Some("base-1"));
     assert_eq!(started.scope().source.run_id, "new-run");
     calls.expect(&["base", "probe"]);
@@ -283,7 +309,7 @@ fn compiler_can_request_schema_inference_without_store_access() -> Result<()> {
         project(caller().store, Metadata::new(&calls), Local(calls.clone()), Types(calls.clone()));
     let mut files = InMemoryVfs::default();
     files.add("main.tlane", "let a=[1] let b=sql`SELECT value + 1.5 AS x FROM ${a}`");
-    let (_, names) = frontend.compile(&files)?;
+    let names = frontend.compile(&files)?.names;
     assert_eq!(names.tables["main.tlane:b"].schema[0].ty, TypeSpec::Float);
     calls.expect(&["validate"]);
     Ok(())
@@ -293,20 +319,16 @@ fn compiler_can_request_schema_inference_without_store_access() -> Result<()> {
 fn node_binds_events_before_advertising_capacity() -> Result<()> {
     let calls = Calls::default();
     let node = ready(tl_cli::node(Local(calls.clone()), calls.clone()))?;
-    ready(node.assign(from_str(include_str!("../../../../contracts/execution/expand.json")).unwrap()))?;
+    ready(node.assign(assignment(ComputeShape::Expand1ToN)))?;
     calls.expect(&["bind", "capabilities", "heartbeat", "local"]);
     Ok(())
 }
 
 fn dispatch_expand(owner: &Coordinator<Metadata, impl Dispatch>, user: &Caller) -> Result<()> {
-    let job: JobAssignment = from_str(include_str!("../../../../contracts/execution/expand.json")).unwrap();
+    let job = assignment(ComputeShape::Expand1ToN);
     let JobTask::Execute(work) = &job.task else { panic!() };
-    let plan = PlanRequest {
-        graph: from_str(include_str!("../../../../contracts/graph/branching.json")).unwrap(),
-        targets: vec![TargetPort { node: work.operation.id.clone(), port: None }],
-        branch: Some("main".into()),
-        ..Default::default()
-    };
+    let compiled = tl_lang::Frontend::new(tl_sql::validate_view).compile(&pipeline::sources())?;
+    let plan = PlanRequest::bind(compiled, &["main.tlane:expanded".into()], "main".into(), None, None)?;
     let source =
         GitRun { run_id: job.lease.run.clone(), git_sha: job.git_sha.as_str().into(), ..Default::default() };
     let (run, _) = ready(owner.start_run::<Observed>(user, RunRequest { source, plan }, 123))?;
@@ -329,7 +351,7 @@ fn dispatch_expand(owner: &Coordinator<Metadata, impl Dispatch>, user: &Caller) 
 }
 
 #[test]
-fn cached_follow_keeps_the_seed_and_fences_the_destination() -> Result<()> {
+fn cached_run_keeps_the_seed_and_fences_the_destination() -> Result<()> {
     let calls = Calls::default();
     let user = caller();
     let owner = |destination: Option<String>| {
@@ -338,7 +360,6 @@ fn cached_follow_keeps_the_seed_and_fences_the_destination() -> Result<()> {
     };
     let (new_branch, mut compiler) = owner(None);
     let mut plan = request(&mut compiler)?;
-    plan.follow = true;
     plan.from_ref = Some("seed".into());
     let source = GitRun { run_id: "run".into(), git_sha: "a".repeat(40), ..Default::default() };
     let hash = ready(new_branch.plan(&user, &plan))?.plan_hash;
@@ -348,10 +369,16 @@ fn cached_follow_keeps_the_seed_and_fences_the_destination() -> Result<()> {
     assert_eq!(run.base.manifest.id, "base-1");
     assert_eq!(run.scope().head.expected, None);
     assert!(run.scheduler.plan.stages.is_empty());
-    assert!(run.scheduler.plan.follow);
     let (advanced, _) = owner(Some("created".into()));
     let changed = RunRequest { source, plan };
     assert!(matches!(ready(advanced.start_run::<Observed>(&user, changed, 124)), Err(Error::PlanStale)));
     calls.expect(&["base", "probe", "base", "probe", "base", "probe"]);
     Ok(())
 }
+
+#[path = "../../../tl-catalog/tests/support/mod.rs"]
+mod catalog;
+
+#[path = "../../../tl-job/tests/assignment/mod.rs"]
+mod assignment;
+use assignment::{assignment, branch::numbers};

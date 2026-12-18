@@ -1,4 +1,5 @@
-//! Physical object capabilities. Providers own connections, retries and multipart I/O.
+//! Physical object reads, conditional writes, multipart uploads and deletion.
+//! Storage providers own connections, retries and object I/O.
 #![forbid(unsafe_code)]
 use std::ops::Range;
 use tl_core::Result;
@@ -50,7 +51,12 @@ impl Read<'_> {
 pub trait ObjectReader: Send + Sync {
     fn head(&self, key: &str) -> impl Future<Output = Result<ObjectMeta>> + Send;
     fn get(&self, request: Read<'_>) -> impl Future<Output = Result<Vec<u8>>> + Send;
-    fn list(&self, prefix: &str) -> impl Future<Output = Result<Vec<ObjectMeta>>> + Send;
+    fn list(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<ObjectMeta>>> + Send;
 }
 
 pub trait ObjectWriter: Send + Sync {
@@ -92,3 +98,6 @@ pub trait Multipart: Send + Sync {
     fn complete(self, parts: Vec<Part>) -> impl Future<Output = Result<ObjectMeta>> + Send;
     fn abort(self) -> impl Future<Output = Result<()>> + Send;
 }
+
+mod local;
+pub use local::{Local, LocalDelete, LocalUpload, Traffic};

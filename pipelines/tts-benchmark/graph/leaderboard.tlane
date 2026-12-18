@@ -1,0 +1,177 @@
+import "pipelines/tts-benchmark/graph/inputs.tlane" as inputs
+import "pipelines/tts-benchmark/graph/metrics.tlane" as metrics
+
+// Preserve the planned population and keep an absent result distinct from zero edits.
+let takes = sql`
+  SELECT
+    request.provider,
+    request.revision,
+    request.language,
+    request.mode,
+    request.state,
+    request.speaker,
+    request.variant_id,
+    request.prompt_id,
+    request.category,
+    request.seed,
+    request.text,
+    score.expected,
+    score.hypothesis,
+    score.substitutions + score.insertions + score.deletions AS edits,
+    score.words,
+    score.char_edits,
+    score.characters,
+    score.ipa_edits,
+    score.ipa_chars,
+    score.utmos,
+    score.nisqa,
+    score.noisiness,
+    score.discontinuity,
+    score.coloration,
+    score.loudness,
+    score.similarity,
+    score.ecapa_similarity,
+    score.voice_drift,
+    score.pitch_range,
+    score.words_min,
+    score.pause_s,
+    score.silence_fraction,
+    score.event_probability,
+    score.arousal,
+    score.dominance,
+    score.valence,
+    score.duration_s,
+    score.clipping,
+    score.rms_db,
+    score.truncated,
+    score.looping,
+    score.insertions,
+    score.deletions,
+    score.substitutions,
+    score.variant_id IS NULL AS missing,
+    CASE
+      WHEN score.variant_id IS NULL THEN 'missing'
+      WHEN score.speech_s < 0.15 THEN 'silent'
+      WHEN score.looping THEN 'loop'
+      WHEN score.truncated THEN 'truncated'
+      WHEN score.clipping > 0.01 THEN 'clipped'
+      WHEN score.insertions + score.deletions + score.substitutions > 0 AND request.category IN ('numbers',
+          'dates') THEN 'check_numeric_prompt'
+      WHEN score.insertions > 0 THEN 'extra_words'
+      WHEN score.words_min < 50 THEN 'check_duration'
+      WHEN score.voice_drift > 0.5 THEN 'check_voice'
+      ELSE NULL
+    END AS review
+  FROM ${inputs.requests} request
+  LEFT JOIN ${metrics.scores} score
+    ON request.variant_id = score.variant_id
+      AND request.prompt_id = score.prompt_id
+      AND request.seed = score.seed
+`
+let failures = sql`
+  SELECT
+    provider,
+    revision,
+    language,
+    mode,
+    speaker,
+    variant_id,
+    prompt_id,
+    seed,
+    category,
+    text,
+    expected,
+    hypothesis,
+    edits,
+    words,
+    review
+  FROM ${takes}
+  WHERE review IS NOT NULL
+  ORDER BY language, mode, provider, revision, variant_id, prompt_id, seed
+`
+let results = sql`
+  SELECT
+    provider,
+    revision,
+    language,
+    mode,
+    state,
+    COUNT(*) AS planned,
+    COUNT(words) AS scored,
+    SUM(CASE
+        WHEN missing THEN 1
+        ELSE 0
+      END) AS missing_count,
+    COUNT(review) AS review_count,
+    1.0 * COUNT(review) / COUNT(*) AS review_rate,
+    1.0 * SUM(edits) / NULLIF(SUM(words), 0) AS wer,
+    1.0 * SUM(char_edits) / NULLIF(SUM(characters), 0) AS cer,
+    1.0 * SUM(ipa_edits) / NULLIF(SUM(ipa_chars), 0) AS ipa_error,
+    AVG(utmos) AS utmos,
+    AVG(nisqa) AS nisqa,
+    AVG(similarity) AS similarity,
+    COUNT(similarity) AS similarity_count,
+    AVG(ecapa_similarity) AS ecapa_similarity,
+    AVG(words_min) AS words_min
+  FROM ${takes}
+  GROUP BY provider, revision, language, mode, state
+`
+let leaderboard = sql`
+  SELECT
+    provider,
+    revision,
+    language,
+    mode,
+    state,
+    planned,
+    scored,
+    missing_count,
+    review_count,
+    review_rate,
+    wer,
+    cer,
+    ipa_error,
+    utmos,
+    nisqa,
+    similarity,
+    similarity_count,
+    ecapa_similarity,
+    words_min,
+    RANK() OVER (PARTITION BY language, mode ORDER BY wer) AS wer_rank,
+    RANK() OVER (PARTITION BY language, mode ORDER BY utmos DESC) AS naturalness_rank
+  FROM ${results}
+  WHERE state = 'verified' AND missing_count = 0 AND wer IS NOT NULL
+  ORDER BY language, mode, wer_rank, provider, revision
+`
+let by_category = sql`
+  SELECT
+    provider,
+    revision,
+    state,
+    language,
+    mode,
+    category,
+    COUNT(*) AS planned,
+    COUNT(review) AS flagged,
+    1.0 * SUM(edits) / NULLIF(SUM(words), 0) AS wer,
+    AVG(utmos) AS utmos
+  FROM ${takes}
+  GROUP BY provider, revision, state, language, mode, category
+  ORDER BY language, mode, provider, revision, category
+`
+let by_voice = sql`
+  SELECT
+    provider,
+    revision,
+    state,
+    language,
+    mode,
+    speaker,
+    COUNT(*) AS planned,
+    COUNT(review) AS flagged,
+    1.0 * SUM(edits) / NULLIF(SUM(words), 0) AS wer,
+    AVG(similarity) AS similarity
+  FROM ${takes}
+  GROUP BY provider, revision, state, language, mode, speaker
+  ORDER BY language, mode, provider, revision, speaker
+`

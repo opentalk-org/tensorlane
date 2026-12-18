@@ -1,26 +1,28 @@
 """Warm per-snapshot leaf worker. The node owns scheduling and persistence."""
 
 import asyncio
+from collections.abc import AsyncIterator
 from functools import lru_cache
 import importlib
 import importlib.util
 import inspect
 import json
-from itertools import islice
 import os
 from pathlib import Path
 import socket
 import sys
 import tempfile
 
-import pyarrow as pa
+from tensorlane_native import FRAME_ROWS
 
 sys.dont_write_bytecode = True
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tensorlane._transport import receive, send, write_batch
-from tensorlane._values import Arguments, Output
+from tensorlane._invocation import Selection, collections
+from tensorlane._stream import Stream
+from tensorlane._transport import receive, send, sender
+from tensorlane._values import Arguments, output_plan
 
 
 @lru_cache(maxsize=256)
@@ -57,62 +59,99 @@ def module_for(file):
     return module
 
 
-async def chunks(iterable, size):
-    if hasattr(iterable, "__aiter__"):
-        chunk = []
-        async for value in iterable:
-            chunk.append(value)
-            if len(chunk) == size:
-                yield chunk
-                chunk = []
-        if chunk:
-            yield chunk
-    else:
-        items = iter(iterable)
-        while chunk := list(islice(items, size)):
-            yield chunk
-
-
 async def call(fn, index):
     value = fn(index)
     return await value if inspect.isawaitable(value) else value
 
 
-async def expand(invoke, count, size, concurrency, emit, empty):
-    # A synchronous generator can block before the next yield. Flush its last
-    # complete chunk before requesting more data when no parents overlap.
-    if concurrency == 1 or count == 1:
-        for parent in range(count):
-            meta = {b"tl.parent": str(parent).encode()}
-            produced = False
-            async for data in chunks(await call(invoke, parent), size):
-                emit(data, meta)
-                produced = True
-            if not produced:
-                empty({**meta, b"tl.done": b"1"})
-        return
+def parent_meta(parent):
+    return {b"tl.parent": str(parent).encode()}
 
-    # At most one queued child batch per parent. Draining in parent order
-    # makes child positions independent of async I/O completion order.
-    async def pump(index, queue):
-        async for part in chunks(await call(invoke, index), size):
-            await queue.put(part)
-        await queue.put(None)
 
-    for start in range(0, count, concurrency):
-        active = {}
-        async with asyncio.TaskGroup() as tasks:
-            for index in range(start, min(start + concurrency, count)):
-                queue = active[index] = asyncio.Queue(maxsize=1)
-                tasks.create_task(pump(index, queue))
-            for parent, queue in active.items():
-                meta = {b"tl.parent": str(parent).encode()}
-                produced = False
-                while (data := await queue.get()) is not None:
-                    emit(data, meta)
-                    produced = True
-                if not produced:
-                    empty({**meta, b"tl.done": b"1"})
+class Delivery:
+    def __init__(self, output, mode, write):
+        self.output, self.mode, self.write = output, mode, write
+        self.stream = Stream(self.emit) if mode == "Iterator" else None
+
+    def emit(self, writer):
+        for frame in writer.take():
+            self.write(frame)
+
+    def empty(self, metadata):
+        for frame in self.output.empty(metadata):
+            self.write(frame)
+
+    def materialized(self, writer, result):
+        if self.mode == "Independent":
+            if not isinstance(result, tuple) or len(result) != self.output.ports or not all(
+                isinstance(items, list) for items in result
+            ):
+                raise TypeError("expected a tuple of lists matching the declared ports")
+            for i, items in enumerate(result):
+                writer.load(items, self.emit, i)
+            return 1
+        if self.mode != "List" or not isinstance(result, list):
+            raise TypeError("expected a materialized list result")
+        writer.load(result, self.emit)
+        return len(result)
+
+    async def deliver(self, writer, result, first=None):
+        if self.stream:
+            return await self.stream.drain(result, writer, first)
+        if self.mode == "Single":
+            writer.push(result)
+            self.emit(writer)
+            return 1
+        return self.materialized(writer, result)
+
+    def aligned(self, values, start):
+        if self.output.alternatives:
+            for parent, value in enumerate(values, start):
+                writer = self.output.writer((), parent_meta(parent))
+                writer.push(value)
+                self.emit(writer)
+        else:
+            writer = self.output.writer((), {})
+            writer.load(values, self.emit)
+
+    async def expand(self, invoke, count, concurrency):
+        async def start(parent):
+            result = await call(invoke, parent)
+            writer = self.output.writer((), parent_meta(parent))
+            first = None
+            if self.stream and isinstance(result, AsyncIterator):
+                first = await self.stream.prefetch(result, writer)
+            return writer, result, first
+
+        for offset in range(0, count, concurrency):
+            parents = range(offset, min(offset + concurrency, count))
+            async with asyncio.TaskGroup() as tasks:
+                calls = [tasks.create_task(start(i)) for i in parents] if len(parents) > 1 else []
+                for i, parent in enumerate(parents):
+                    args = await calls[i] if calls else await start(parent)
+                    if not await self.deliver(*args):
+                        self.empty({**parent_meta(parent), b"tl.done": b"1"})
+
+    async def vectorize(self, invoke, batches):
+        for parents in batches:
+            result = await call(invoke, parents)
+            if self.stream:
+                writer = self.output.writer((), {}, (parents.start, parents.stop))
+                await self.stream.drain(result, writer)
+                for parent in writer.missing():
+                    self.empty({**parent_meta(parent), b"tl.done": b"1"})
+                continue
+            if not isinstance(result, list) or len(result) != len(parents):
+                raise ValueError("batch requires exactly one result per input")
+            if self.mode == "Single":
+                self.aligned(result, parents.start)
+                continue
+            if self.mode == "List" and not all(isinstance(children, list) for children in result):
+                raise TypeError("expected one child list per input")
+            for parent, children in zip(parents, result, strict=True):
+                meta = parent_meta(parent)
+                if not self.materialized(self.output.writer((), meta), children):
+                    self.empty({**meta, b"tl.done": b"1"})
 
 
 async def dispatch(sock, op, batch, shared, temp, instances):
@@ -121,6 +160,7 @@ async def dispatch(sock, op, batch, shared, temp, instances):
     module = module_for(spec["file"])
     target = getattr(module, spec["symbol"])
     binder = Arguments(module, batch, sock, temp)
+    binder.validate_inputs(spec)
     meta = batch.schema.metadata or {}
     resume = meta.get(b"tl.resume") == b"1"
     if inspect.isclass(target):
@@ -134,49 +174,72 @@ async def dispatch(sock, op, batch, shared, temp, instances):
                 instances[key] = binder.bind(target, spec["constructor"])(0)
             target = instances[key]
     invoke = binder.bind(target, spec["args"])
-    output = Output(module, op["outputs"], sock)
+    scope = spec["scope"]
+    keys = next(iter(scope.values())).get("keys", 0) if isinstance(scope, dict) else 0
+    output = output_plan(module, op["outputs"], sock, keys, spec["key"])
+    delivery = Delivery(output, spec["output"], sender(sock, shared))
     hints = op.get("hints", {})
-    size = min(max(int(hints.get("batch_size", 1024)), 1), 8192)
+    row_count = binder.length("row", "row")
+    vector_width = int(hints.get("batch", 1))
     concurrency = min(max(int(hints.get("concurrency", 1)), 1), 64)
-
-    def emit(values, metadata=None):
-        for result in output.encode(values):
-            if metadata:
-                result = result.replace_schema_metadata({**result.schema.metadata, **metadata})
-            write_batch(sock, result, shared)
-
-    def empty(metadata):
-        schema = next(iter(output.schemas.values()))
-        schema = schema.with_metadata({**schema.metadata, **metadata})
-        write_batch(sock, pa.RecordBatch.from_pylist([], schema=schema), shared)
-
     shape = compute["shape"]
-    if shape == "Map1To1":
-        if op.get("actors"):
-            concurrency = 1
-        for start in range(0, batch.num_rows, size):
-            end = min(start + size, batch.num_rows)
-            rows = []
-            for group in range(start, end, concurrency):
-                if concurrency == 1:
-                    rows.append(await call(invoke, group))
+    if shape in ("Map1To1", "Expand1ToN"):
+        binder.validate_samples(row_count)
+    if delivery.stream:
+        binder.before_pull = delivery.stream.flush
+    try:
+        if "batch" in hints:
+            if shape not in ("Map1To1", "Expand1ToN"):
+                raise ValueError("only row operations can use batch")
+            await delivery.vectorize(invoke, binder.batches(row_count, vector_width))
+        elif shape == "Map1To1":
+            if op.get("actors"):
+                concurrency = 1
+            sync = not (inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(target.__call__))
+            for start in range(0, row_count, FRAME_ROWS):
+                end = min(start + FRAME_ROWS, row_count)
+                if sync and not output.alternatives:
+                    writer = output.writer((), {})
+                    pending = invoke.map(writer, start, end, delivery.emit)
+                    if pending is None:
+                        delivery.emit(writer)
+                        continue
+                    i, value = pending
+                    if writer.push(await value):
+                        delivery.emit(writer)
+                    for index in range(i + 1, end):
+                        if writer.push(await call(invoke, index)):
+                            delivery.emit(writer)
+                    delivery.emit(writer)
+                    sync = False
                     continue
-                async with asyncio.TaskGroup() as tasks:
-                    calls = [tasks.create_task(call(invoke, i)) for i in range(group, min(group + concurrency, end))]
-                rows.extend(t.result() for t in calls)
-            emit(rows)
-    elif shape == "Reduce":
-        emit([await call(invoke, 0)])
-    elif shape == "Expand1ToN":
-        await expand(invoke, batch.num_rows, size, concurrency, emit, empty)
-    elif shape in ("Source", "ManyToMany"):
-        async for group in chunks(await call(invoke, 0), size):
-            emit(group)
-    else:
-        raise ValueError(f"unknown compute shape {shape}")
+                rows = []
+                for group in range(start, end, concurrency):
+                    if concurrency == 1:
+                        rows.append(await call(invoke, group))
+                        continue
+                    async with asyncio.TaskGroup() as tasks:
+                        calls = [tasks.create_task(call(invoke, i)) for i in range(group, min(group + concurrency, end))]
+                    rows.extend(t.result() for t in calls)
+                delivery.aligned(rows, start)
+        elif shape == "Expand1ToN":
+            await delivery.expand(invoke, row_count, concurrency)
+        elif shape in ("Reduce", "ManyToMany", "Once", "Source"):
+            scopes = collections(spec, binder) if shape in ("Reduce", "ManyToMany") else [({}, {}, ())]
+            completed = 0
+            for rows, metadata, group_key in scopes:
+                result = await call(invoke, Selection(completed, rows))
+                completed += 1
+                await delivery.deliver(output.writer(group_key, metadata), result)
+            binder.validate_samples(completed)
+        else:
+            raise ValueError(f"unknown compute shape {shape}")
+    finally:
+        if delivery.stream:
+            delivery.stream.close()
     if resume and hasattr(target, "state_dict") and hasattr(target, "load_state_dict"):
         state = json.dumps(target.state_dict(), separators=(",", ":"), allow_nan=False).encode()
-        empty({b"tl.state": state})
+        delivery.empty({b"tl.state": state})
 
 
 def diagnostic(exc):

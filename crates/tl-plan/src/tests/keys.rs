@@ -1,12 +1,13 @@
 use super::support::Base;
 use crate::keys::{apply_keep, can_widen, canonical, canonicalize, rekey_source_map};
 use crate::{CacheRule, ExecutionPlan, PlanReport, PlanRequest};
+use tl_catalog::{BaseSnapshot, KeepMap, ResolvedNode, ResolvedTable};
 use tl_core::{Error, Map, Set, digest};
 use tl_graph::{
     ComputeShape, DesiredGraph, Field, InputRef, InputSpec, LineageId, LoopBindings, LoopExport, NodeId,
     OpKind, OpNode, PersistMode, PortRef, Runtime, SourceMap, SqlSpec, TypeSpec,
 };
-use tl_work::{BaseSnapshot, KeepMap, MaskSpec, ResolvedNode, ResolvedTable};
+use tl_work::MaskSpec;
 
 fn op(shape: ComputeShape) -> OpKind {
     OpKind::Compute { shape, runtime: Runtime::Python, call: Box::default() }
@@ -88,7 +89,13 @@ fn only_compatible_changed_shapes_are_kept() {
         op(Reduce),
         OpKind::Input(InputSpec::Editable),
         OpKind::Union,
-        OpKind::Sql(SqlSpec { query: "SELECT 1".into(), incremental: false, mask: false, columns: vec![] }),
+        OpKind::Sql(SqlSpec {
+            system_inputs: Default::default(),
+            query: "SELECT 1".into(),
+            incremental: false,
+            mask: false,
+            columns: vec![],
+        }),
         OpKind::Loop {
             body: Box::default(),
             stop_cond: None,
@@ -245,8 +252,9 @@ fn reject_cycle_or_missing_input() {
 }
 
 fn plan(req: PlanRequest, base: &Base) -> ExecutionPlan {
-    let (keys, _) = crate::derive_keys(&req, &BaseSnapshot::from(base)).unwrap();
-    crate::finalize_plan(keys, &Default::default(), &Map::new(), &Default::default()).unwrap()
+    let (keys, spec) = crate::derive_keys(&req, &BaseSnapshot::from(base)).unwrap();
+    let facts = super::catalog::sealed(&spec, &base.nodes, 0);
+    crate::finalize_plan(keys, &facts, &Map::new(), &Default::default()).unwrap()
 }
 
 fn chain(code: &str) -> (PlanRequest, SourceMap, NodeId) {
@@ -309,4 +317,72 @@ fn keep_convergence_allows_widening_and_rejects_conflicting_outputs() {
     assert_eq!(canonicalize(&g, &keep).unwrap().0.nodes[&old].outputs[""][0].ty, TypeSpec::Float);
     g.nodes.get_mut(&id).unwrap().outputs.get_mut("").unwrap()[0].ty = TypeSpec::Str;
     assert!(matches!(canonicalize(&g, &keep), Err(Error::Schema(_))));
+}
+
+#[test]
+fn keep_after_keep_binds_the_persisted_id_and_fences_the_base() {
+    use tl_graph::Compilation;
+    let (old, names, original) = chain("v1");
+    let mut base = Base {
+        id: "first".into(),
+        nodes: plan(old.clone(), &Base::default()).resolved.nodes,
+        ..Default::default()
+    };
+    let mut archived = Compilation { graph: old.graph, names };
+    for version in ["v2", "v3"] {
+        let (current, names, _) = chain(version);
+        let source = Compilation { graph: current.graph, names };
+        let request = PlanRequest::bind(
+            source.clone(),
+            &["a.tlane:out".into()],
+            "main".into(),
+            Some("KEEP ops.py:first"),
+            Some((&archived, &BaseSnapshot::from(&base))),
+        )
+        .unwrap();
+        let retained = plan(request.clone(), &base);
+        assert!(retained.stages.is_empty());
+        assert_eq!(retained.keep_map[version], "v1");
+        assert_eq!(retained.graph.nodes[&original].op_hash, version);
+        base.id = version.into();
+        base.keep_map = retained.keep_map;
+        base.nodes = retained.resolved.nodes;
+        base.ops = retained.graph.nodes.into_iter().map(|(id, n)| (id, n.op_hash)).collect();
+        archived = source;
+        assert!(matches!(crate::derive_keys(&request, &(&base).into()), Err(Error::PlanStale)));
+    }
+}
+
+#[test]
+fn unselected_alias_cannot_substitute_the_code_for_a_selected_operation() {
+    let mut req = PlanRequest::default();
+    let old = req.graph.insert(node("v1", op(ComputeShape::Source), &[])).unwrap();
+    req.graph.insert(node("v2", op(ComputeShape::Source), &[])).unwrap();
+    let sibling = req.graph.insert(node("sibling", op(ComputeShape::Source), &[])).unwrap();
+    req.targets.push(reference(&old).target());
+    let base = Base { keep_map: KeepMap::from([("v2".into(), "v1".into())]), ..Default::default() };
+    let result = plan(req, &base);
+    assert_eq!(result.graph.nodes[&old].op_hash, "v1");
+    assert_eq!(result.active, Set::from([old, sibling.clone()]));
+    assert!(!result.graph.nodes.contains_key(&sibling));
+}
+
+#[test]
+fn refresh_binds_the_selected_executable_before_keep_collapses_two_sites() {
+    let mut req = PlanRequest::default();
+    let old = req.graph.insert(node("v1", op(ComputeShape::Source), &[])).unwrap();
+    let new = req.graph.insert(node("v2", op(ComputeShape::Source), &[])).unwrap();
+    req.targets = vec![reference(&old).target(), reference(&new).target()];
+    let base = Base { keep_map: KeepMap::from([("v2".into(), "v1".into())]), ..Default::default() };
+    let mut hashes = Set::new();
+    for (site, expected) in [(&new, "v2"), (&old, "v1")] {
+        req.cache = vec![CacheRule::Refresh(site.clone(), None)];
+        let result = plan(req.clone(), &base);
+        assert_eq!(result.graph.nodes[&old].op_hash, expected);
+        assert_eq!(result.stages[0].canonical_op_hash, "v1");
+        hashes.insert(result.plan_hash);
+    }
+    assert_eq!(hashes.len(), 2);
+    req.cache.push(CacheRule::Refresh(new, None));
+    assert!(matches!(crate::derive_keys(&req, &(&base).into()), Err(Error::Planning(_))));
 }

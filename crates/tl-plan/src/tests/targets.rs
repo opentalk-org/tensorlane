@@ -85,6 +85,33 @@ fn pipeline(version: &str) -> Pipeline {
 }
 
 #[test]
+fn compilation_binds_targets_and_cache_against_their_own_names() -> Result<()> {
+    use crate::PlanRequest;
+    use tl_graph::Compilation;
+
+    let compile = |version| {
+        let Pipeline { graph, map } = pipeline(version);
+        Compilation { graph, names: map }
+    };
+    let old = compile("before");
+    let new = compile("after");
+    let score = |c: &Compilation| c.names.tables["prep.tlane:clips"].columns["score"].target();
+    let target = score(&new);
+    let paths = ["train.tlane:alias.clips.score".into()];
+    let cache = "KEEP prep.tlane:clips.score";
+    let prior = super::support::Base::default();
+    let bound = PlanRequest::bind(new, &paths, "dev".into(), Some(cache), Some((&old, &(&prior).into())))?;
+    assert_eq!(bound.branch.as_deref(), Some("dev"));
+    assert_eq!(bound.targets, std::slice::from_ref(&target));
+    let [CacheRule::Keep { node, base, .. }] = bound.cache.as_slice() else { panic!() };
+    assert_eq!(node, &target.node);
+    assert_eq!(base, &score(&old).node);
+    assert_ne!(base, node);
+    assert!(PlanRequest::bind(compile("after"), &paths, "dev".into(), Some(""), None).is_err());
+    Ok(())
+}
+
+#[test]
 fn explicit_scope_projects_only_required_ports() {
     let p = pipeline("v1");
     assert!(resolve_targets(&p.graph, &p.map, &[]).is_err());
@@ -123,7 +150,13 @@ fn typed_multi_output_and_alias_projection() {
     p.named("train.tlane:events", &op);
     let metrics = InputRef { port: Some("Metric".into()), ..op.clone() };
     p.named("train.tlane:scores", &metrics);
-    let paths = vec!["train.tlane:events[Metric]".into(), "train.tlane:scores".into()];
+    p.named("train.tlane:metrics", &metrics);
+    assert!(p.targets("train.tlane:events[Metric]").is_err());
+    for statement in ["KEEP", "REFRESH"] {
+        let rule = format!("{statement} train.tlane:events[Metric]");
+        assert!(p.rules(&p, "train.tlane:metrics", &rule).is_err());
+    }
+    let paths = vec!["train.tlane:metrics".into(), "train.tlane:scores".into()];
     assert_eq!(resolve_targets(&p.graph, &p.map, &paths).unwrap(), [metrics.target()]);
     assert!(p.targets("train.tlane:scores[Checkpoint]").is_err());
     assert!(p.targets("train.tlane:events[Missing]").is_err());
@@ -189,9 +222,7 @@ fn cache_stays_in_closure_and_rejects_bad_selectors() {
         }
     }
     let all = run("UNREFRESH *").unwrap();
-    let ids = closure(&b.graph, &b.targets("train.tlane:summary").unwrap()).unwrap();
-    assert_eq!(all.len(), ids.len());
-    assert!(all.iter().all(|rule| matches!(rule,CacheRule::Unrefresh(id,None) if ids.contains(id))));
+    assert!(matches!(all.as_slice(), [CacheRule::UnrefreshAll]));
 }
 
 #[test]
@@ -244,4 +275,28 @@ fn keep_validates_historical_shape_before_rekeying() {
     assert!(
         matches!(&rules[0],CacheRule::Keep{node,base,wildcard:true} if node==&new.node&&base==&NodeId::default())
     );
+}
+
+#[test]
+fn keep_uses_key_positions_and_checks_side_delivery() {
+    use tl_graph::{Arg, Delivery};
+    let pipeline = |field: &str, delivery| {
+        let mut p = Pipeline::default();
+        let side = p.insert("src", OpKind::Input(InputSpec::Editable), &[]);
+        let mut kind = compute(ComputeShape::Source, "f");
+        let OpKind::Compute { call, .. } = &mut kind else { unreachable!() };
+        call.key = vec![field.into()];
+        call.args.insert(
+            "0".into(),
+            Arg::Input { value: tl_graph::Projection::Slot("0".into()), domain: "side:0".into(), delivery },
+        );
+        let result = p.insert(field, kind, &[&side]);
+        p.graph.nodes.get_mut(&result.node).unwrap().outputs.get_mut("").unwrap()[0].name = field.into();
+        p.named("t.tlane:out", &result);
+        p
+    };
+    let old = pipeline("id", Delivery::Broadcast);
+    let rules = |mode| pipeline("renamed", mode).rules(&old, "t.tlane:out", "KEEP t.tlane:out");
+    assert!(rules(Delivery::Broadcast).is_ok());
+    assert!(rules(Delivery::Latest).is_err());
 }

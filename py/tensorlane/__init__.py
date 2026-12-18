@@ -66,10 +66,10 @@ class Client:
     locked: bool = False
 
     def _command(self, *args):
-        return [self.binary, *_options(store=self.store, branch=self.branch, locked=self.locked), *args, "--json"]
+        return [self.binary, *_options(store=self.store, branch=self.branch, locked=self.locked), *args]
 
     def _run(self, *args, stdin=None):
-        proc = subprocess.run(self._command(*args), cwd=self.repo, text=True, stdin=stdin,
+        proc = subprocess.run(self._command(*args, "--json"), cwd=self.repo, text=True, stdin=stdin,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
         _check(proc.returncode, proc.stdout if proc.stdout.strip() else proc.stderr)
         return json.loads(proc.stdout) if proc.stdout.strip() else None
@@ -103,12 +103,10 @@ class Client:
     def plan(self, target=None, *targets, from_=None, cache=None):
         return self._run("plan", *self._targets(target, targets), *_options(from_=from_, cache=cache))
 
-    def run(self, target=None, *targets, message=None, from_=None, plan=None, cache=None,
-            follow=False, detach=False):
+    def run(self, target=None, *targets, message=None, from_=None, plan=None, cache=None, detach=False):
         msg = ["-m", message] if message is not None else []
         return self._run("run", *self._targets(target, targets), *msg,
-                         *_options(from_=from_, plan=plan, cache=cache,
-                                   follow=follow, detach=detach))
+                         *_options(from_=from_, plan=plan, cache=cache, detach=detach))
 
     def iter_sql(self, query, params=None):
         args = ["sql", query, "--format", "ndjson"]

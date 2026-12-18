@@ -11,4 +11,4 @@ tl-net.workspace = true
 
 [dev-dependencies]
 tl-work.workspace = true
-serde_json.workspace = true
+tl-run.workspace = true

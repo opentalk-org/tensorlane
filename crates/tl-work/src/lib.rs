@@ -1,14 +1,10 @@
-//! Logical data versions and work descriptions. Independent of worker placement.
+//! Logical units, stage descriptions and receipts.
+//! Data only. No storage or worker handles.
 #![forbid(unsafe_code)]
 use serde::{Deserialize, Serialize};
-use tl_core::{Hash, Map, Set};
-use tl_graph::{ActorId, LineageId, NodeId, Schema, TargetPort};
-use tl_run::{ArtifactId, CommitId};
-
-mod resolved;
-pub use resolved::{
-    KeepMap, NodePlanState, Reason, ResolvedGraph, ResolvedNode, ResolvedTable, ResolvedUnits,
-};
+use tl_core::{Hash, Map};
+use tl_graph::{ActorId, LineageId, NodeId, PortId, Schema, TargetPort};
+use tl_run::ArtifactId;
 
 pub type BucketKey = String;
 
@@ -40,23 +36,42 @@ pub struct RefreshOverlay {
 pub struct CheckpointRef {
     pub state: ArtifactId,
     pub input_digest: Hash,
+    pub executable: Hash,
+    pub sequence: u64,
+    pub attempt: u64,
+    /// Root of the ordered trace, samples, codec, iteration and RNG/actor state.
+    pub context: Hash,
+    pub consumed: Map<String, Cursor>,
+    pub emitted: Map<PortId, Cursor>,
+    pub routing: Option<Hash>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cursor {
     pub position: u64,
+    /// Input prefix or output prefix including its emission keys.
+    pub digest: Hash,
+    pub closed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum WorkKind {
     Chunked(Vec<ChunkVersion>),
+    /// Ordered driving roots. The owner resolves ranges under these roots
+    /// into concrete units before leasing work to a node.
+    Blocks(Vec<Hash>),
+    Selected,
     Dynamic,
     Source,
     Bucketed,
     Loop,
     Actor(ActorId),
-    LiveStream,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum WorkVolume {
-    Exact { chunks: u32, rows_upper_bound: u64 },
+    Exact { chunks: u64, rows_upper_bound: u64 },
     Dynamic { blocked_by: Vec<NodeId> },
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -64,6 +79,10 @@ pub enum MaskSpec {
     #[default]
     None,
     Hash(Hash),
+    /// Only the owner can expand a page selection into an assigned mask.
+    Pages(WorkIndex),
+    /// Concrete units for one bounded assignment.
+    Changes(Vec<ChangedUnit>),
     /// Apply in statement order. The last matching action wins for each row.
     PushdownSql(Vec<SliceAction>),
 }
@@ -115,68 +134,64 @@ impl TelemetrySnapshot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnitReceipt {
-    pub output: TargetPort,
+    pub node: NodeId,
     pub unit: UnitKey,
-    pub artifact: ArtifactId,
+    pub execution: Hash,
+    pub dependencies: Hash,
+    pub attempt: u64,
+    pub coverage: Coverage,
+    pub ports: Map<PortId, PortReceipt>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortReceipt {
     pub rows: u64,
-    pub blob_refs: Set<ArtifactId>,
+    pub artifact: ArtifactId,
+    /// Ordered child ranges, including successful empty parents.
+    pub offsets: Hash,
+    pub blobs: Option<Hash>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExternalSource {
-    pub format: String,
-    pub uri: String,
+/// Root of the parent completion bits, exceptions and per-port offsets.
+/// A verified prefix is never interchangeable with a sealed bundle.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Coverage {
+    pub root: Hash,
+    pub scopes: u64,
+    pub completed: u64,
+    pub order: Hash,
+    pub routes: Option<Hash>,
 }
 
-/// One metadata request for the entire selected closure.
-#[derive(Default, Debug)]
-pub struct ProbeSpec {
-    pub units: Set<ArtifactId>,
-    pub external: Map<NodeId, ExternalSource>,
-    pub versions: Map<NodeId, (TargetPort, String)>,
-    pub nodes: Set<NodeId>,
-}
-#[derive(Default, Debug)]
-pub struct ProbeResult {
-    pub epoch: u64,
-    pub evicted: Set<ArtifactId>,
-    pub recovered: Map<NodeId, ResolvedNode>,
-    pub hits: Map<NodeId, ResolvedNode>,
-    pub versions: Map<NodeId, (CommitId, ResolvedNode)>,
-}
-pub type InputSnapshots = Map<NodeId, Vec<ChunkVersion>>;
+mod proof;
 
-/// Borrow the four manifest fields inspected by the planner. The run journal,
-/// Git provenance, blob inventory, metrics and storage policy stay with the owner.
-///
-/// ```compile_fail,E0609
-/// fn revision(base: tl_work::BaseSnapshot<'_>) {
-///     let _ = base.git;
-/// }
-/// ```
-#[derive(Clone, Copy, Debug)]
-pub struct BaseSnapshot<'a> {
-    pub id: &'a CommitId,
-    /// Expected destination head. A new branch has no head, even with --from.
-    pub destination: Option<&'a CommitId>,
-    pub nodes: &'a Map<NodeId, ResolvedNode>,
-    pub ops: &'a Map<NodeId, Hash>,
-    pub keep_map: &'a KeepMap,
-    /// Optional read-only dependency snapshots, keyed by their local graph IDs.
-    pub imports: Option<&'a Map<NodeId, ResolvedNode>>,
+/// Logical unit and a reference to its selected positions. No per-row data.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangedUnit {
+    pub unit: UnitKey,
+    pub positions: Hash,
+    pub rows: u64,
 }
 
-#[derive(Default, Debug)]
-pub struct Pricing {
-    pub history: Map<Hash, TelemetrySnapshot>,
-    pub cross_region: Vec<String>,
+/// Immutable index of changed or unfinished work. The root binds the
+/// selected units, masks, verified prefixes and any saved checkpoints.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkIndex {
+    pub root: Hash,
+    pub units: u64,
+    pub rows: u64,
+    pub generation: u64,
 }
 
 pub struct Scan<'a> {
-    pub artifacts: &'a [ArtifactId],
+    pub root: &'a Hash,
+    /// Empty selects cardinality only. Preserve row counts in zero-column batches.
     pub projection: &'a [usize],
     pub schema: &'a Schema,
-    pub mask: Option<&'a ArtifactId>,
 }
 
 pub struct Destination {
@@ -184,8 +199,12 @@ pub struct Destination {
     pub unit: UnitKey,
 }
 
-impl Destination {
-    pub fn matches(&self, receipt: &UnitReceipt) -> bool {
-        self.output == receipt.output && self.unit == receipt.unit
-    }
+/// A single leaf of the retained unit index, never part of a planning snapshot.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnitPage {
+    #[serde(with = "pairs")]
+    pub ready: Map<(Option<PortId>, UnitKey), ArtifactId>,
 }
+mod pairs;
+type ResolvedUnits = Map<(Option<PortId>, UnitKey), ArtifactId>;

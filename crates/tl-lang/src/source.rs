@@ -1,10 +1,10 @@
 use super::{
-    Binding, Compiler, Expr, Field, InputRef, InputSpec, Item, Map, OpKind, OpNode, PortRef, Result, Schema,
-    Site, TypeSpec, digest, invalid, lineage, new_node, physical, port, query, runtime, split, value,
+    Binding, Compiler, Expr, Field, InputSpec, Item, Map, OpKind, OpNode, PortRef, Result, Schema, Site,
+    TypeSpec, digest, invalid, lineage, new_node, physical, query, runtime, split, value,
 };
-use Expr::{Call, List, Loop, Port, Ref, Spread, Sql, Table, Version};
+use Expr::{Call, Extend, List, Loop, Ref, Spread, Sql, Version};
 impl Compiler<'_> {
-    pub fn source(&mut self, k: &str, e: &Expr, b: &Binding, key: Option<String>) -> Result<PortRef> {
+    pub fn source(&mut self, k: &str, e: &Expr, b: &Binding) -> Result<PortRef> {
         let (file, name) = split(k);
         let schema = match &b.ty {
             Some(TypeSpec::Named(n)) => Some(self.idx.record(file, n)?),
@@ -12,23 +12,18 @@ impl Compiler<'_> {
             None => None,
         };
         let node = match e {
-            Table { fields, from, key, .. } => {
-                if let Some(src) = from {
-                    return self.source(k, src, b, key.clone());
-                }
-                self.idx.check_fields(file, fields, false)?;
-                self.editable(k, fields.clone())
-            }
             Ref(n) => {
                 let full = self.idx.resolve(file, n);
-                if let Some(Item::Record(_, s)) = self.idx.defs.get(&full) {
-                    self.editable(k, s.clone())
-                } else {
-                    return self.table(&full);
-                }
+                let t = self.table(&full)?;
+                self.alias(k, &full);
+                return Ok(t);
             }
             List(items) if matches!(items.first(), Some(Spread(_))) => self.union(file, items, b.temp)?,
-            List(items) => {
+            List(_) | Expr::Record(_) | Expr::Literal(_) | Expr::Binary(..) => {
+                let items = match e {
+                    List(items) => items.as_slice(),
+                    _ => std::slice::from_ref(e),
+                };
                 let (s, rows) = self.inline(file, items, schema)?;
                 let h = digest(
                     "rows",
@@ -40,7 +35,7 @@ impl Compiler<'_> {
                 new_node(OpKind::Input(InputSpec::Inline(rows)), h, s)
             }
             Call(n, args) if matches!(n.as_str(), "parquet" | "jsonl") => {
-                let [(_, arg)] = args.as_slice() else { return Err(invalid("expected one file argument")) };
+                let [(_, arg)] = args.plain()? else { return Err(invalid("expected one file argument")) };
                 let uri = self
                     .literal(file, arg)?
                     .as_str()
@@ -53,24 +48,35 @@ impl Compiler<'_> {
                     schema.unwrap_or_default(),
                 )
             }
-            Call(n, args) => self.call(k, n, args, None, key)?,
+            Call(n, args) => {
+                let node = self.call(k, n, args, None)?;
+                if node.routes_alternatives() {
+                    return Err(invalid("bind union outputs by record type with let (a: A, b: B)"));
+                }
+                if node.outputs.contains_key("0") {
+                    return Err(invalid("bind tuple outputs by position with let (a, b)"));
+                }
+                node
+            }
             Sql(sql) => {
                 let mut tables = Map::new();
                 let mut constants = Map::new();
                 let deps = query::dependencies(sql)?;
-                for n in deps.names.iter().cloned() {
-                    if tables.contains_key(&n) || constants.contains_key(&n) {
-                        continue;
-                    }
-                    if let Ok(v) = self.literal(file, &Ref(n.clone()))
+                for (i, n) in deps.names.iter().cloned().enumerate() {
+                    if !deps.relations.contains(&i)
+                        && let Ok(v) = self.literal(file, &Ref(n.clone()))
                         && !v.is_array()
                         && !v.is_object()
                     {
-                        constants.insert(n, v.to_string());
-                    } else {
+                        // Folding a scalar would otherwise bypass the SQL table check.
+                        if self.table(&self.idx.resolve(file, &n))?.ephemeral {
+                            return Err(invalid(format!("temp binding {n} in SQL")));
+                        }
+                        constants.insert(i, v.to_string());
+                    } else if let std::collections::btree_map::Entry::Vacant(slot) = tables.entry(n.clone()) {
                         let full = self.idx.resolve(file, &n);
                         let t = if let Some(Item::Let(b)) = self.idx.defs.get(&full).cloned()
-                            && let Table { cols, .. } = &b.value
+                            && let Extend { cols, .. } = &b.value
                         {
                             self.base(&full, &b)?;
                             for col in cols {
@@ -82,27 +88,22 @@ impl Compiler<'_> {
                         } else {
                             self.table(&full)?
                         };
-                        tables.insert(n, t);
+                        slot.insert(t);
                     }
                 }
-                query::lower(sql, &tables, &constants, self.sql)?
-            }
-            Port(src, p) => {
-                let t = self.source(k, src, b, None)?;
-                if let Ref(name) = src.as_ref()
-                    && let Some(alias) =
-                        self.map.tables.get(&format!("{}[{p}]", self.idx.resolve(file, name)))
+                let node = query::lower(sql, &tables, &constants, self.sql)?;
+                if matches!(&node.kind, OpKind::Sql(spec) if spec.mask)
+                    && tables.len() == 1
+                    && let Some(source) = tables.keys().next()
                 {
-                    return Ok(alias.clone());
+                    let parent = self.idx.resolve(file, source);
+                    self.masks.insert(k.into(), self.origin(&parent).into());
                 }
-                let out = self.graph.nodes[&t.row.node]
-                    .outputs
-                    .get(p)
-                    .ok_or_else(|| invalid(format!("unknown port {p}")))?;
-                return Ok(port(InputRef { port: Some(p.clone()), ..t.row }, out.clone()));
+                node
             }
             Version(src, reference) => {
-                let t = self.source(k, src, b, None)?;
+                let t = self.source(k, src, b)?;
+                self.origins.remove(k);
                 let source = t.row.target();
                 let h = source.version_hash(reference);
                 new_node(
@@ -116,7 +117,22 @@ impl Compiler<'_> {
             }
             _ => return Err(invalid(format!("expected table for {name}"))),
         };
+        let output = self.emit_source(k, node, b.temp)?;
+        if let Version(inner, _) = e
+            && let Ref(name) = inner.as_ref()
+        {
+            self.map
+                .historical
+                .entry(output.row.node.clone())
+                .or_default()
+                .insert(self.idx.resolve(file, name));
+        }
+        Ok(output)
+    }
+
+    fn emit_source(&mut self, k: &str, node: OpNode, temp: bool) -> Result<PortRef> {
         if !matches!(node.kind, OpKind::Compute { .. }) {
+            let (file, name) = split(k);
             self.sites.push(Site {
                 file: physical(file).into(),
                 op: String::new(),
@@ -125,11 +141,22 @@ impl Compiler<'_> {
                 actor: None,
             });
         }
-        self.emit(k, node, b.temp)
+        self.emit(k, node, temp)
     }
-    fn editable(&self, k: &str, schema: Schema) -> OpNode {
-        let (file, name) = split(k);
-        new_node(OpKind::Input(InputSpec::Editable), digest("root", [file, name]), schema)
+    pub fn external(&mut self, file: &str, name: &str, decl: &crate::syntax::ExternalSchema) -> Result<()> {
+        use crate::syntax::ExternalSchema;
+        let schema = match decl {
+            ExternalSchema::Named(ty) => self.idx.record(file, ty)?,
+            ExternalSchema::Inline(fields) => {
+                self.idx.check_fields(file, fields, false)?;
+                fields.clone()
+            }
+        };
+        let node = new_node(OpKind::Input(InputSpec::Editable), digest("root", [file, name]), schema);
+        let k = crate::key(file, name);
+        let table = self.emit_source(&k, node, false)?;
+        self.map.tables.insert(k, table);
+        Ok(())
     }
     fn union(&mut self, file: &str, items: &[Expr], temp: bool) -> Result<OpNode> {
         let mut inputs = Map::new();
@@ -153,21 +180,6 @@ impl Compiler<'_> {
                     }
                 }
                 Ref(n) => writers.push(self.table(&self.idx.resolve(file, n))?),
-                Port(src, p) => {
-                    let Ref(n) = src.as_ref() else { return Err(invalid("expected table port")) };
-                    let k = self.idx.resolve(file, n);
-                    let t = self.table(&k)?;
-                    let r = if let Some(extra) = self.map.tables.get(&format!("{k}[{p}]")) {
-                        extra.clone()
-                    } else {
-                        let s = self.graph.nodes[&t.row.node]
-                            .outputs
-                            .get(p)
-                            .ok_or_else(|| invalid(format!("unknown port {p}")))?;
-                        port(InputRef { port: Some(p.clone()), ..t.row }, s.clone())
-                    };
-                    writers.push(r);
-                }
                 _ => return Err(invalid("expected a spread table")),
             }
         }

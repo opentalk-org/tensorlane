@@ -68,7 +68,7 @@ def compare(directory, args):
     (source / "pipeline.tlane").write_text(
         'from "ops.py" import numbers, score\n'
         f'let inputs = numbers({args.rows})\n'
-        'let output = { from inputs\n'
+        'let output = inputs extend {\n'
         f'    result = score(inputs.value, {args.rounds})\n'
         '}\n'
     )

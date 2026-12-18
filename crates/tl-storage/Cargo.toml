@@ -5,3 +5,9 @@ edition.workspace = true
 
 [dependencies]
 tl-core.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["sync", "rt"] }
+uuid = { version = "1", features = ["v4"] }
+xattr = "1"
+[dev-dependencies]
+tokio = { version = "1", features = ["macros","rt-multi-thread"] }

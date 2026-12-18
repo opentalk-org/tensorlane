@@ -1,4 +1,4 @@
-use super::{Expr, Kind, Parser, Result, Set, lexer, parser};
+use super::{Expr, Kind, Parser, Result, Set, lexer};
 
 fn priority(op: &str) -> u8 {
     match op {
@@ -14,20 +14,23 @@ fn priority(op: &str) -> u8 {
 
 impl Parser<'_> {
     pub(super) fn expr(&mut self) -> Result<Expr> {
-        self.binary(1, true)
+        self.binary(1)
     }
 
-    fn binary(&mut self, min: u8, allow_table: bool) -> Result<Expr> {
+    fn binary(&mut self, min: u8) -> Result<Expr> {
         if self.depth >= 64 {
             return Err(self.err("expression nesting too deep"));
         }
         self.depth += 1;
-        let mut lhs = self.atom(allow_table)?;
+        let mut lhs = self.atom()?;
+        if self.peek() == "extend" {
+            lhs = self.extend(lhs)?;
+        }
         let mut chain = 0;
         while priority(self.peek()) >= min {
             let op = self.peek();
             self.pos += 1;
-            let rhs = self.binary(priority(op) + 1, allow_table)?;
+            let rhs = self.binary(priority(op) + 1)?;
             lhs = Expr::Binary(Box::new(lhs), op.into(), Box::new(rhs));
             chain += 1;
             if chain > 128 {
@@ -38,8 +41,8 @@ impl Parser<'_> {
         Ok(lhs)
     }
 
-    fn atom(&mut self, allow_table: bool) -> Result<Expr> {
-        use Expr::{Binary, Call, List, Literal, Loop, Port, Record, Ref, Spread, Sql, Tuple, Version};
+    fn atom(&mut self) -> Result<Expr> {
+        use Expr::{Binary, Call, List, Literal, Loop, Record, Ref, Spread, Sql, Tuple, Version};
         let token = *self.tokens.get(self.pos).ok_or_else(|| self.err("expected expression"))?;
         if matches!(token.text, "-" | "!") {
             self.layout.unary.insert(self.at());
@@ -50,7 +53,7 @@ impl Parser<'_> {
                 self.pos += 1;
                 return Ok(Literal(v));
             }
-            let rhs = self.binary(7, allow_table)?;
+            let rhs = self.binary(7)?;
             let (base, op) = if token.text == "!" { ("false", "==") } else { ("0", "-") };
             return Ok(Binary(Box::new(Literal(base.into())), op.into(), Box::new(rhs)));
         }
@@ -79,7 +82,10 @@ impl Parser<'_> {
             } else {
                 None
             };
-            let until = self.eat("until").then(|| self.binary(1, false).map(Box::new)).transpose()?;
+            let until = self.eat("until").then(|| self.binary(1).map(Box::new)).transpose()?;
+            if max.is_none() && until.is_none() {
+                return Err(self.err("loop requires until or a positive max_iters"));
+            }
             let (body, result) = self.body(&[])?;
             return Ok(Loop { max, until, body, result: result.map(Box::new) });
         }
@@ -112,15 +118,6 @@ impl Parser<'_> {
             return Ok(value);
         }
         if self.peek() == "{" {
-            let field_ty = self.look(3);
-            if matches!(self.look(1), "from" | "key")
-                || (self.look(2) == ":"
-                    && (parser::primitive(field_ty).is_some()
-                        || field_ty == "list"
-                        || self.type_names.contains(field_ty)))
-            {
-                return self.table(None);
-            }
             self.pos += 1;
             let mut fields = vec![];
             while self.peek() != "}" {
@@ -154,49 +151,23 @@ impl Parser<'_> {
         if self.eat("true") || self.eat("false") {
             return Ok(Literal(token.text.into()));
         }
-        let mut name = if matches!(token.text, "secret" | "stream") { self.ident()? } else { self.name()? };
+        let mut name = if matches!(token.text, "secret" | "broadcast" | "latest") {
+            self.ident()?
+        } else {
+            self.name()?
+        };
         name = self.dotted(name)?;
-        if allow_table && self.peek() == "{" {
-            return self.table(Some(Ref(name)));
-        }
-        let start = self.at();
         let mut value = if self.peek() == "(" && !self.pattern_ahead() {
-            self.pos += 1;
-            let mut args = vec![];
-            let mut named = Set::new();
-            while self.peek() != ")" {
-                let key = if self.look(1) == "=" {
-                    let k = self.ident()?;
-                    if !named.insert(k.clone()) {
-                        return Err(self.err(&format!("duplicate argument '{k}'")));
-                    }
-                    self.pos += 1;
-                    k
-                } else {
-                    if !named.is_empty() {
-                        return Err(self.err("positional argument after keyword"));
-                    }
-                    String::new()
-                };
-                args.push((key, self.expr()?));
-                if !self.eat(",") {
-                    break;
-                }
-            }
-            self.close(start, ")")?;
+            let args = self.arguments(&name)?;
             Call(name, args)
         } else {
-            if matches!(token.text, "secret" | "stream") {
+            if matches!(token.text, "secret" | "broadcast" | "latest") {
                 return Err(self.err("expected call"));
             }
             Ref(name)
         };
         for _ in 0..64 {
-            if self.eat("[") {
-                let port = self.name()?;
-                self.expect("]")?;
-                value = Port(Box::new(value), port);
-            } else if self.eat("@") {
+            if self.eat("@") {
                 let version = if self.peek().starts_with('"') {
                     let s = serde_json::from_str(self.peek()).map_err(|_| self.err("invalid version"))?;
                     self.pos += 1;
@@ -212,53 +183,41 @@ impl Parser<'_> {
         Ok(value)
     }
 
-    // A parenthesized destructuring assignment can follow a bare `from table`.
+    // A destructured column may start immediately after a bare reference.
     fn pattern_ahead(&self) -> bool {
         let trailing =
             self.tokens[self.pos + 1..].iter().take_while(|t| t.kind == Kind::Ident || t.text == ",").count()
                 + 1;
         self.look(trailing) == ")" && self.look(trailing + 1) == "="
     }
-    fn table(&mut self, mut from: Option<Expr>) -> Result<Expr> {
-        self.block()?;
-        let mut fields = vec![];
-        let mut key = None;
-        if from.is_none() {
-            if self.eat("from") {
-                if self.peek() == "[" && self.look(2) == "=" {
-                    self.pos += 1;
-                    self.expect("key")?;
-                    self.expect("=")?;
-                    key = Some(if self.peek().starts_with('"') {
-                        let s =
-                            serde_json::from_str(self.peek()).map_err(|_| self.err("invalid child key"))?;
-                        self.pos += 1;
-                        s
-                    } else {
-                        self.ident()?
-                    });
-                    self.eat(",");
-                    self.expect("]")?;
-                }
-                from = Some(self.expr()?);
-            } else {
-                fields = self.fields()?;
+
+    fn extend(&mut self, base: Expr) -> Result<Expr> {
+        let (source, mut cols) = match base {
+            Expr::Extend { source, cols } => (source, cols),
+            other => (Box::new(other), vec![]),
+        };
+        let mut names: Set<_> = cols.iter().flat_map(|col| col.names.iter().cloned()).collect();
+        while self.eat("extend") {
+            self.block()?;
+            if self.peek() == "}" {
+                return Err(self.err("extend requires at least one column"));
             }
-        }
-        let mut cols = vec![];
-        let mut names: Set<_> = fields.iter().map(|f| f.name.clone()).collect();
-        while self.peek() != "}" {
-            self.line();
-            let temp = self.eat("temp");
-            let col = self.binding(temp)?;
-            for name in &col.names {
-                if !names.insert(name.clone()) {
-                    return Err(self.err(&format!("duplicate column '{name}'")));
+            while self.peek() != "}" {
+                self.line();
+                let temp = self.eat("temp");
+                let col = self.binding(temp)?;
+                if !col.variants.is_empty() {
+                    return Err(self.err("extend columns must be positional"));
                 }
+                for name in &col.names {
+                    if !names.insert(name.clone()) {
+                        return Err(self.err(&format!("duplicate column '{name}'")));
+                    }
+                }
+                cols.push(col);
             }
-            cols.push(col);
+            self.expect("}")?;
         }
-        self.expect("}")?;
-        Ok(Expr::Table { fields, from: from.map(Box::new), key, cols })
+        Ok(Expr::Extend { source, cols })
     }
 }

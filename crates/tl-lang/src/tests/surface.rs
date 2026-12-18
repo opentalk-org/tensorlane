@@ -1,18 +1,16 @@
-//! Keep the positive parser surface represented in the published files. Exhaustive
+//! Keep the positive parser surface represented in a parser-only test. Exhaustive
 //! matches force a coverage decision when the compiler adds an AST variant.
 use crate::syntax::{Binding, Expr, Item, Kind, lex};
 use tl_core::{Result, Set};
 use tl_graph::{Schema, TypeSpec};
 use tl_source::Vfs;
 
-use super::support;
-
 #[derive(Default)]
 struct Coverage {
     forms: Set<&'static str>,
     operators: Set<String>,
     tune: Set<String>,
-    stream: Set<String>,
+    scope: Set<String>,
 }
 
 impl Coverage {
@@ -28,6 +26,11 @@ impl Coverage {
                 _ if alias.is_some() => "alias",
                 _ => "module",
             },
+            Item::External(_, crate::syntax::ExternalSchema::Named(_)) => "external-named",
+            Item::External(_, crate::syntax::ExternalSchema::Inline(fields)) => {
+                self.fields(fields);
+                "external-inline"
+            }
             Item::Record(_, fields) => {
                 self.fields(fields);
                 "record-type"
@@ -98,44 +101,59 @@ impl Coverage {
         if let Some(ty) = &binding.ty {
             self.ty(ty);
         }
+        if !binding.variants.is_empty() {
+            self.forms.insert("alternatives");
+        }
         self.expr(&binding.value);
     }
 
     fn expr(&mut self, e: &Expr) {
-        use Expr::{
-            Binary, Call, List, Literal, Loop, Port, Record, Ref, Spread, Sql, Table, Tuple, Version,
-        };
+        use Expr::{Binary, Call, Extend, List, Literal, Loop, Record, Ref, Spread, Sql, Tuple, Version};
         let form = match e {
             Ref(_) => "reference",
             Literal(_) => "literal",
             Sql(_) => "sql",
             Call(name, args) => {
-                for (key, value) in args {
-                    if name == "stream" && !key.is_empty() {
-                        self.stream.insert(key.clone());
-                    }
+                use crate::syntax::Clause::*;
+                for (_, value) in &args.args {
                     self.expr(value);
                 }
+                if !args.key.is_empty() {
+                    self.scope.insert("key".into());
+                }
+                if args.order.is_some() {
+                    self.scope.insert("order".into());
+                }
+                let words: &[&str] = match &args.scope {
+                    Rows if args.batch_limit.is_some() => &["batch<="],
+                    Rows => &[],
+                    GroupAll => &["group-all"],
+                    CogroupAll => &["cogroup-all"],
+                    GroupBy(_, Some(_)) => &["group-by", "batch="],
+                    GroupBy(_, None) => &["group-by"],
+                    CogroupBy(_) => &["cogroup-by"],
+                    Window(_) => &["batch="],
+                    Ranks(_) => &["ranks"],
+                };
+                self.scope.extend(words.iter().map(|w| w.to_string()));
                 match name.as_str() {
-                    "stream" => "stream",
+                    "broadcast" => "broadcast",
+                    "latest" => "latest",
                     "secret" => "secret",
                     "parquet" => "parquet",
                     "jsonl" => "jsonl",
                     _ => "call",
                 }
             }
-            Table { fields, from, cols, .. } => {
-                self.fields(fields);
-                if let Some(source) = from {
-                    self.expr(source);
-                }
+            Extend { source, cols } => {
+                self.expr(source);
                 for col in cols {
                     if col.temp {
                         self.forms.insert("temp-column");
                     }
                     self.binding(col);
                 }
-                "table"
+                "extend"
             }
             List(items) | Tuple(items) => {
                 for item in items {
@@ -152,10 +170,6 @@ impl Coverage {
                     self.expr(value);
                 }
                 "record-value"
-            }
-            Port(inner, _) => {
-                self.expr(inner);
-                "port"
             }
             Version(inner, _) => {
                 self.expr(inner);
@@ -182,8 +196,52 @@ impl Coverage {
 }
 
 #[test]
-fn showcase_parser_surface() -> Result<()> {
-    let repo = support::example();
+fn parser_surface() -> Result<()> {
+    let mut repo = tl_source::InMemoryVfs::default();
+    repo.add(
+        "syntax.tlane",
+        r#"
+        /* imports */
+        import "a.tlane"
+        import "b.tlane" as b
+        import "lib/*.tlane" as lib
+        import "@dep/a.tlane" as remote
+        from "@dep/a.py" import remote_fn
+        from "ops.py" import f
+        from "lib.rs" import g
+        from pkg "mod.ops" import h
+        type A { i: int s: str f: float flag: bool raw: bytes media: blob time: timestamp }
+        type B { x: tensor y: tensor[f32, 2] a: A rows: list[A] values: list[int] tag: str? }
+        type Event = A | B
+        external a: A
+        external t: { i: int }
+        op op1 = F()
+        actor worker = G()
+        deterministic actor replica = G()
+        fn pair(x) { return (x, x) }
+        // expressions
+        temp let tmp = a extend { temp v = f(a.i) }
+        let (left: A, right: B) = f(t group all)
+        let x = f(t group by t.i, @batch=2, @order="ready")
+        let y = f(t, a cogroup all)
+        let z = f(t, a cogroup by t.i == a.i)
+        let w = g(t, broadcast(a), latest(x), @batch<=4)
+        let q = g(x, @ranks=3)
+        let u = f(t, @key="i")
+        let items = [...a, ...t]
+        let row = [{i: 1}]
+        let v = t@main
+        let key_value = secret("K")
+        let data = parquet("file")
+        let more = jsonl("file")
+        let query = sql`SELECT 1`
+        let check = !true || (1 + 2 - 3 * 4 / 5 == 6 && 1 != 2 && 2 < 3 && 3 <= 4 && 4 > 3 && 5 >= 4)
+        let durations = [1ms, 1s, 1m, 1h, 1KB, 1MB, 1GB]
+        let out = loop(max_iters=2) { let r = f(a) return r }
+        tune * { profile="cpu", memory=1GB, batch=2, concurrency=2, retries=2, timeout=1s,
+                 disk_cache="off", store=true, cost_per_1k_rows=1, replicas=2, keep_checkpoints=1 }
+    "#,
+    );
     let mut seen = Coverage::default();
     let mut units = Set::new();
     for (path, items) in crate::index::parse_repo(&repo)? {
@@ -214,18 +272,18 @@ fn showcase_parser_surface() -> Result<()> {
     let expected = "module alias glob external-module python rust external-op package
         record-type union-type let temp-let op actor deterministic-actor fn tune
         int str float bool bytes blob timestamp tensor shaped-tensor named record-list list nullable
-        reference literal sql stream secret parquet jsonl call table temp-column list-value tuple
-        spread record-value port version binary loop block-comment line-comment negation";
+        reference literal sql broadcast latest secret parquet jsonl call external-inline external-named extend temp-column list-value tuple
+        spread record-value alternatives version binary loop block-comment line-comment negation";
     let missing: Vec<_> = expected.split_whitespace().filter(|f| !seen.forms.contains(f)).collect();
-    assert!(missing.is_empty(), "missing from docs/example: {missing:?}");
+    assert!(missing.is_empty(), "missing parser coverage: {missing:?}");
     let keys = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Set<_>>();
     assert_eq!(seen.operators, keys("|| && == != < <= > >= + - * /"));
     assert_eq!(units, keys("ms s m h KB MB GB"));
-    assert_eq!(seen.stream, keys("by count ranks resume follow"));
+    assert_eq!(seen.scope, keys("group-all group-by cogroup-all cogroup-by batch= batch<= ranks order key"));
     assert_eq!(
         seen.tune,
         keys(
-            "profile memory batch_size concurrency retries timeout disk_cache
+            "profile memory batch concurrency retries timeout disk_cache
                                store cost_per_1k_rows replicas keep_checkpoints"
         )
     );

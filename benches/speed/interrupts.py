@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from adapter import ROOT, TABLE
 from cluster import Cluster, OPS
 from fixture import project, TL
-from incremental import PIPE
+from incremental import ROW_PIPE
 from shape_cases import Job
 
 
@@ -41,7 +41,7 @@ def bind(request, stack, patch):
         patch.setenv("TL_AUTH_TOKEN",cli.env["TL_AUTH_TOKEN"])
         patch.setattr(cluster, "job", lambda id: current(cli,id), raising=False)
     else:
-        pipeline = PIPE.replace("plus","held").replace("  g: int\n","")
+        pipeline = ROW_PIPE.replace("plus","held").replace("  g: int\n","")
         cli = stack.enter_context(project(None,None,pipeline,OPS,output=tmp))
         client_project = SimpleNamespace(job=lambda id:current(cli,id))
         patch.setitem(vars(request.module.fg),"project",lambda *a, **k:client_project)

@@ -112,20 +112,18 @@ impl Check<'_> {
     }
 
     fn expr(&mut self, scope: &Set<String>, e: &Expr) -> Result<()> {
-        use Expr::{
-            Binary, Call, List, Literal, Loop, Port, Record, Ref, Spread, Sql, Table, Tuple, Version,
-        };
+        use Expr::{Binary, Call, Extend, List, Literal, Loop, Record, Ref, Spread, Sql, Tuple, Version};
         match e {
             Literal(_) => (),
             Ref(name) => self.reference(scope, name)?,
             Call(name, args) => {
                 if !scope.contains(name)
-                    && !matches!(name.as_str(), "secret" | "stream" | "parquet" | "jsonl")
+                    && !matches!(name.as_str(), "secret" | "broadcast" | "latest" | "parquet" | "jsonl")
                 {
                     let full = self.index.resolve(self.file, name);
                     match self.index.defs.get(&full) {
                         Some(Item::Fn(_, params, ..)) => {
-                            if params.len() != args.len() {
+                            if params.len() != args.plain()?.len() {
                                 return Err(invalid(format!("wrong argument count for {name}")));
                             }
                             self.calls.insert(full);
@@ -135,7 +133,20 @@ impl Check<'_> {
                         _ => return Err(invalid(format!("undefined operation {name}"))),
                     }
                 }
-                for (_, v) in args {
+                match &args.scope {
+                    crate::syntax::Clause::GroupBy(keys, _) => {
+                        for k in keys {
+                            self.reference(scope, k)?;
+                        }
+                    }
+                    crate::syntax::Clause::CogroupBy(components) => {
+                        for k in components.iter().flatten() {
+                            self.reference(scope, k)?;
+                        }
+                    }
+                    _ => (),
+                }
+                for (_, v) in &args.args {
                     self.expr(scope, v)?;
                 }
             }
@@ -149,10 +160,6 @@ impl Check<'_> {
                 self.expr(scope, right)?;
             }
             Spread(inner) | Version(inner, _) => self.expr(scope, inner)?,
-            Port(inner, name) => {
-                self.index.record(self.file, name)?;
-                self.expr(scope, inner)?;
-            }
             Record(fields) => {
                 for (_, v) in fields {
                     self.expr(scope, v)?;
@@ -163,12 +170,8 @@ impl Check<'_> {
                     self.expr(scope, v)?;
                 }
             }
-            Table { fields, from, cols, .. } => {
-                if let Some(src) = from {
-                    self.expr(scope, src)?;
-                } else {
-                    self.index.check_fields(self.file, fields, false)?;
-                }
+            Extend { source, cols } => {
+                self.expr(scope, source)?;
                 for col in cols {
                     self.binding(scope, col)?;
                 }

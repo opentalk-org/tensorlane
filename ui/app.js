@@ -1,45 +1,18 @@
 import { graph, highlight } from './graph.js'
 import { code, jump, bindCode } from './code.js'
 import { inspect, bindGrid } from './grid.js'
+import { actionBlocker } from './actions.js'
 
-export const $ = sel => document.querySelector(sel)
-export const esc = text => String(text ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;')
-  .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;')
-export const icon = name => `<svg aria-hidden="true"><use href="#i-${esc(name)}"/></svg>`
-export const fmt = n => n == null ? '—' : Number(n).toLocaleString()
-export const short = hash => String(hash || '').slice(0, 8)
-export const bytes = n => {
-  for (const unit of ['B', 'KiB', 'MiB', 'GiB', 'TiB']) {
-    if (n < 1024 || unit === 'TiB') return `${+n.toFixed(1)} ${unit}`
-    n /= 1024
-  }
-}
-export const empty = text => `<p class="empty">${esc(text)}</p>`
-export const option = (v, label = v) => `<option value="${esc(v)}">${esc(label)}</option>`
-export const S = { data: { tables: [], nodes: [] }, view: 'graph' }
-export const readonly = () => Boolean(S.data.head && S.data.commit !== S.data.head)
+import { $, S, esc, icon, fmt, short, bytes, empty, option, readonly } from './presentation.js'
+export * from './presentation.js'
+import { connection } from './session.js'
+
 const token = new URLSearchParams(location.hash.slice(1)).get('token')
 if (token) history.replaceState(null, '', location.pathname + location.search)
-let authorization = token, base = '/api/', clock, serial = 0
-
-export async function api(route, init = {}) {
-  const headers = new Headers(init.headers)
-  if (authorization) headers.set('Authorization', 'Bearer ' + authorization)
-  const r = await fetch(base + route, { ...init, headers, redirect: 'error' })
-  if (!r.ok) {
-    const raw = await r.text()
-    let message
-    try { message = JSON.parse(raw) } catch { message = raw }
-    throw Error(message?.error ?? (typeof message === 'string' ? message : JSON.stringify(message)))
-  }
-  return r
-}
-
-export async function post(route, body, signal) {
-  const payload = { branch: S.data.branch, commit: S.data.commit || undefined, ...body }
-  return (await api(route, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload), signal })).json()
-}
+let session = connection('/api/', token), clock, serial = 0
+export const api = (route, init) => session.api(route, init)
+export const post = (route, body, signal) =>
+  session.post(route, { branch: S.data.branch, commit: S.data.commit || undefined, ...body }, signal)
 
 export function notify(message) {
   const el = $('#notice')
@@ -119,23 +92,28 @@ function view(name) {
   else code()
 }
 
-async function reload(commit, branch = S.data.branch, passive = false) {
+async function reload(commit, branch = S.data.branch, passive = false, table) {
   const seq = ++serial
   if (passive && readonly()) commit = S.data.commit
   $('#refresh').classList.add('spin')
   try {
     const next = await post('state', { commit, branch })
     if (seq !== serial) return
+    if ((branch && next.branch !== branch) || (commit && next.commit !== commit))
+      throw Error('Workbench returned a different branch or commit')
+    if (table && !next.tables.some(t => t.name === table))
+      throw Error('No such table at the selected commit')
     const unchanged = passive && next.commit === S.data.commit &&
       next.nodes.every((n, i) => n.status === S.data.nodes[i]?.status)
     S.data = next
     jobs()
     if (!unchanged) {
       timeline()
-      const current = next.nodes.find(n => n.id === S.active) || next.nodes.find(n => n.tables?.length) || next.nodes[0]
+      const current = table ? next.nodes.find(n => n.tables?.includes(table))
+        : next.nodes.find(n => n.id === S.active) || next.nodes.find(n => n.tables?.length) || next.nodes[0]
       S.active = current?.id
       view(S.view)
-      choose(S.active, false, current?.tables?.includes(S.table) ? S.table : undefined)
+      choose(S.active, Boolean(table), table || (current?.tables?.includes(S.table) ? S.table : undefined), Boolean(table))
       if (!next.tables.some(t => t.name === S.table)) S.table = undefined
     }
     return true
@@ -200,7 +178,7 @@ function compare() {
 }
 
 function action(n, kind) {
-  if (readonly() || !n) return
+  if (actionBlocker(n, kind, readonly())) return
   const keep = kind === 'keep', target = n.tables[0]
   const { branch, commit } = S.data
   const d = modal(keep ? 'Keep cached output' : 'Refresh a slice', `<form id="run-form">
@@ -227,20 +205,30 @@ function action(n, kind) {
 
 async function start() {
   const mode = await (await fetch('/mode.json')).json()
-  if (!mode.hosted) return reload(undefined, mode.branch)
+  const selection = new URLSearchParams(location.search)
+  const initial = () => reload(selection.get('commit') || undefined,
+    selection.get('branch') || mode.branch, false, selection.get('table'))
+  if (!mode.hosted && (token || selection.get('connect') !== 'local')) return initial()
   const d = modal('Connect to Tensorlane', `<form id="login">
     <label>Project<input name="project" autocomplete="off" required></label>
     <label>Access token<input name="token" type="password" autocomplete="off" required></label>
     <p id="connection" role="alert"></p><button class="primary">Connect</button></form>`)
+  const project = $('#login [name=project]')
+  project.value = selection.get('project') || ''
+  if (!mode.hosted) {
+    project.disabled = true
+    project.parentElement.hidden = true
+    $('#login [name=token]').focus()
+  }
   $('#dismiss').hidden = true
   d.oncancel = e => e.preventDefault()
   d.onclick = null
   $('#login').onsubmit = async e => {
     e.preventDefault()
     const form = e.target
-    base = '/v1/' + encodeURIComponent(form.project.value.trim()) + '/ui/'
-    authorization = form.token.value.trim()
-    if (await reload(undefined, mode.branch)) {
+    const base = mode.hosted ? '/v1/' + encodeURIComponent(project.value.trim()) + '/ui/' : '/api/'
+    session = connection(base, form.token.value.trim())
+    if (await initial()) {
       d.oncancel = null
       form.reset()
       d.close()

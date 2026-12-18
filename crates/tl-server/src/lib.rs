@@ -1,8 +1,9 @@
-//! Server authority and project lookup. The selected owner handles the original operation.
+//! Authorize sessions, check provenance and select the owning project.
+//! Host interfaces scope repository reads, uploads and recovery. No worker execution.
 #![doc = include_str!("../tests/boundaries.md")]
 #![forbid(unsafe_code)]
 use tl_core::{Map, Result};
-use tl_graph::{DesiredGraph, SourceMap};
+use tl_graph::Compilation;
 use tl_job::Lease;
 use tl_repo::{Dependency, Repository};
 use tl_run::{ArtifactId, Caller, GitRevision, GitRun, RunId, StoreId};
@@ -61,7 +62,7 @@ impl Provenance<'_> {
 /// Installed once per project. Both hosted and historical compilation use
 /// the same caller-owned compiler. The server never chooses a SQL validator.
 pub trait CompilerHook {
-    fn compile(&mut self, snapshot: &dyn Vfs) -> Result<(DesiredGraph, SourceMap)>;
+    fn compile(&mut self, snapshot: &dyn Vfs) -> Result<Compilation>;
 }
 
 pub trait SourcePolicy {
@@ -74,7 +75,7 @@ pub trait SourcePolicy {
         repo: &impl Repository,
         dependencies: &Map<String, Dependency>,
         compiler: &mut dyn CompilerHook,
-    ) -> Result<(DesiredGraph, SourceMap)> {
+    ) -> Result<Compilation> {
         let revision = source.revision;
         self.verify(source)?;
         let snapshot = repo.at_commit(revision, dependencies)?;
@@ -114,3 +115,8 @@ pub trait Recovery {
     /// Restore the exclusive store owner and reconcile durable runs before admission.
     fn recover(&mut self, store: &StoreId) -> impl Future<Output = Result<Vec<RunId>>> + Send;
 }
+
+mod local;
+mod session;
+
+pub use local::serve_local;

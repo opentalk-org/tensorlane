@@ -76,26 +76,29 @@ impl Encoder<'_> {
     fn sql(&mut self, t: Token<'_>, index: &index::Index) {
         let mut start = t.start + 1;
         let end = t.end - 1;
-        for (off, _) in t.text.match_indices("${") {
-            if t.text[..off].bytes().rev().take_while(|c| *c == b'\\').count() % 2 != 0 {
-                continue;
-            }
-            let at = t.start + off;
-            if at < start {
-                continue;
-            }
-            let Some(len) = self.doc.src[at + 2..end].find('}') else {
-                break;
-            };
-            self.sql_part(start, at);
-            start = at + 2 + len + 1;
-            let name = &self.doc.src[at + 2..start - 1];
+        for range in splices(&t) {
+            self.sql_part(start, range.start - 2);
+            start = range.end + 1;
+            let name = &self.doc.src[range.clone()];
             let role = index.names.get(name.trim()).map_or("variable", |d| d.role);
-            self.emit(at + 2, start - 1, role, false);
+            self.emit(range.start, range.end, role, false);
         }
         self.sql_part(start, end);
     }
 }
+pub(super) fn splices<'a>(t: &'a Token<'_>) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    let mut next = 0;
+    t.text.match_indices("${").filter_map(move |(off, _)| {
+        if off < next || t.text[..off].bytes().rev().take_while(|c| *c == b'\\').count() % 2 != 0 {
+            return None;
+        }
+        let start = off + 2;
+        let end = start + t.text[start..].find('}')?;
+        next = end + 1;
+        Some(t.start + start..t.start + end)
+    })
+}
+
 fn keyword(k: Keyword) -> bool {
     use Keyword::{
         AND, AS, ASC, BETWEEN, BY, CASE, DESC, DISTINCT, ELSE, EXISTS, FALSE, IN, IS, LIKE, NOT, NULL, OR,
@@ -129,6 +132,9 @@ fn keyword(k: Keyword) -> bool {
         )
 }
 fn ident(index: &index::Index, t: Token<'_>, src: &str, prev: &str, next: &str) -> &'static str {
+    if index.keywords.contains(&t.start) {
+        return "keyword";
+    }
     if let Some(role) = index.declarations.get(&t.start) {
         return role;
     }
@@ -136,13 +142,14 @@ fn ident(index: &index::Index, t: Token<'_>, src: &str, prev: &str, next: &str) 
         return "tune";
     }
     match t.text {
-        "from" | "import" | "as" | "pkg" | "type" | "let" | "temp" | "op" | "actor" | "deterministic"
-        | "fn" | "return" | "loop" | "until" | "stream" | "sql" | "secret" | "key" | "tune" | "true"
-        | "false" | "none" => "keyword",
+        "key" if next == "=" => "property",
+        "from" | "import" | "as" | "pkg" | "type" | "let" | "external" | "extend" | "temp" | "op"
+        | "actor" | "deterministic" | "fn" | "return" | "loop" | "until" | "broadcast" | "latest" | "sql"
+        | "secret" | "key" | "tune" | "true" | "false" | "none" => "keyword",
         "str" | "int" | "float" | "bool" | "bytes" | "blob" | "tensor" | "timestamp" | "list" => "type",
         _ if prev == "temp" => "temp",
         _ if prev == "actor" => "actor",
-        _ if prev == "let" => "table",
+        _ if matches!(prev, "let" | "external") => "table",
         _ => {
             let qualified = name_at(src, t.start).map_or(t.text, |x| x.0);
             if let Some(d) = index.names.get(qualified).or_else(|| index.names.get(t.text)) {
@@ -159,7 +166,13 @@ fn ident(index: &index::Index, t: Token<'_>, src: &str, prev: &str, next: &str) 
 }
 
 pub(super) fn tokens(doc: &Text<'_>, index: &index::Index, previous: Option<&Value>) -> Result<Value> {
-    let list = syntax::lex(doc.src)?;
+    let list = match syntax::lex(doc.src) {
+        Ok(tokens) => tokens,
+        Err(e) => {
+            let at = crate::diagnostics::syntax_offset(doc.src, &e.to_string());
+            syntax::lex(&doc.src[..at])?
+        }
+    };
     let mut enc = Encoder { doc, previous: (0, 0), data: Vec::new() };
     let mut prev = "";
     for (i, t) in list.iter().copied().enumerate() {

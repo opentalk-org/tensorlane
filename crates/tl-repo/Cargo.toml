@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+toml.workspace = true
+tempfile = "3"
 tl-core.workspace = true
 tl-run.workspace = true
 tl-source.workspace = true

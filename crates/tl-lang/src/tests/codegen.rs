@@ -1,26 +1,23 @@
-use crate::{
-    codegen::generate,
-    leaf::{inspect, validate_sources},
-    syntax::parse,
-};
+use crate::leaf::Annotation;
+use crate::{codegen::generate, leaf::inspect, syntax::parse};
 use tl_core::Map;
-use tl_graph::TypeSpec;
 use tl_source::{InMemoryVfs, Vfs};
 
-use super::support;
-
 #[test]
-fn showcase_generated_files_match_exactly() {
-    let repo = support::example();
-    let generated = crate::generate(&repo).unwrap();
-    assert!(generated.contains_key("ops/_types.py"));
-    assert!(generated.contains_key("ops/dsp/src/types.rs"));
-    for (file, src) in generated {
-        assert_eq!(repo.text(&file).unwrap(), src, "{file}");
+fn stale_generated_types_block_compilation() {
+    let mut repo = InMemoryVfs::default();
+    repo.add("input.tlane", "type Row { id: int } external rows: Row");
+    let mut frontend = crate::Frontend::new(
+        |_: &str, _: &Map<String, tl_graph::Schema>| -> tl_core::Result<tl_graph::Schema> { unreachable!() },
+    );
+    for (file, source) in crate::generate(&repo).unwrap() {
+        repo.add(&file, source);
     }
-    validate_sources(&repo).unwrap();
-    inspect(&repo, "ops/dsp/src/lib.rs", "vad_segment").unwrap();
-    inspect(&repo, "ops/train.py", "TrainOp").unwrap();
+    frontend.compile(&repo).unwrap();
+    let path = "ops/_types.py";
+    repo.add(path, format!("{}\n", repo.text(path).unwrap()));
+    let err = frontend.compile(&repo).unwrap_err().to_string();
+    assert!(err.contains(path) && err.contains("codegen"), "{err}");
 }
 
 #[test]
@@ -33,7 +30,7 @@ fn crate_scope_and_dependencies() {
         type Other { label: str? }
         from "a/src/lib.rs" import total
         from "b/src/lib.rs" import label
-        from "@dep/c/src/lib.rs" import external
+        from "@dep/c/src/lib.rs" import foreign_op
     "#,
     )
     .unwrap();
@@ -94,12 +91,17 @@ from "src/lib.rs" import report
 "#,
     )
     .unwrap();
-    repo.add("src/lib.rs", "pub mod types; use types::Event; pub fn report()->Vec<Event>{vec![]}");
+    repo.add(
+        "src/lib.rs",
+        "pub mod types; use types::Event; pub fn report()->impl Iterator<Item=Event>{std::iter::empty()}",
+    );
     let files = generate(&repo, &Map::from([("app.tlane".into(), items)])).unwrap();
     for (name, src) in files {
         repo.add(&name, src);
     }
     let sig = inspect(&repo, "src/lib.rs", "report").unwrap();
-    assert!(sig.yields);
-    assert_eq!(sig.returns, [TypeSpec::Named("Vector".into()), TypeSpec::Named("Count".into())]);
+    assert_eq!(
+        sig.output,
+        Annotation::Iterator(Box::new(Annotation::Union(vec!["Count".into(), "Vector".into()])))
+    );
 }

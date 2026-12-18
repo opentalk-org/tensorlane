@@ -1,0 +1,252 @@
+#[path = "../../tl-plan/tests/support/audio.rs"]
+pub mod audio;
+#[path = "../../tl-plan/tests/support/edits.rs"]
+pub mod edits;
+#[path = "../../tl-plan/tests/support/mod.rs"]
+pub mod support;
+
+use arrow_array::{ArrayRef, RecordBatch, StringArray};
+use std::sync::Arc;
+use tl_core::{Map, Result};
+use tl_graph::{NodeId, TargetPort};
+use tl_plan::{ExecutionPlan, PlanRequest, StageCompletion, derive_keys, finalize_plan};
+use tl_run::Caller;
+use tl_storage::Local;
+use tl_store::{Catalog, Edit, Editable, Scoped, Store};
+
+fn data(cols: &[(&str, Vec<&str>)]) -> RecordBatch {
+    RecordBatch::try_from_iter(
+        cols.iter().map(|(k, vals)| (*k, Arc::new(StringArray::from(vals.clone())) as ArrayRef)),
+    )
+    .unwrap()
+}
+fn catalog() -> (tempfile::TempDir, Store<Local>) {
+    let root = tempfile::tempdir().unwrap();
+    let (local, _) = Local::open(root.path().join("objects"), 4, 128 << 20).unwrap();
+    let store = Store::create(root.path().join("catalog"), local).unwrap();
+    (root, store)
+}
+fn input(s: &Store<Local>, id: &NodeId) -> Result<tl_catalog::TableRoot> {
+    Ok(s.snapshot("main")?.nodes[id].tables[""].root.clone().unwrap())
+}
+async fn prepare(s: &Store<Local>, req: &PlanRequest) -> Result<ExecutionPlan> {
+    let who = Caller { store: s.store().clone(), principal: "owner".into() };
+    let reads = s.traffic().requests;
+    let base = s.base(&who, "main", None, None, &req.base_nodes()?).await?;
+    let (keys, spec) = derive_keys(req, &base.snapshot())?;
+    let (facts, inputs) = s.probe(&base, &spec).await?;
+    assert_eq!(s.traffic().requests, reads);
+    finalize_plan(keys, &facts, &inputs, &base.pricing)
+}
+async fn initialize(s: &Store<Local>, req: &PlanRequest, id: &NodeId) -> Result<()> {
+    let row = data(&[("value", vec!["a", "b", "c"]), ("label", vec!["x", "y", "x"])]);
+    let root = s.ingest(id, &req.graph.nodes[id].outputs[""], &row).await?;
+    s.put_source(&s.head("main")?, id, &root)?;
+    Ok(())
+}
+async fn replace(s: &Store<Local>, id: &NodeId, col: usize, value: &str) -> Result<()> {
+    s.edit(
+        s.head("main")?,
+        TargetPort { node: id.clone(), port: None },
+        Edit::Replace { block: 0, column: col, positions: vec![1], values: data(&[("one", vec![value])]) },
+    )
+    .await?;
+    Ok(())
+}
+async fn finish(
+    s: &Store<Local>,
+    p: &mut ExecutionPlan,
+    i: usize,
+    parent: &NodeId,
+    middle: &str,
+) -> Result<Vec<usize>> {
+    let id = &p.stages[i].node_id;
+    let node = &p.graph.nodes[id];
+    let parent = p.resolved.nodes[parent].tables[""].root.as_ref().unwrap();
+    let batch = data(&[("value", vec!["a", middle, "c"])]);
+    let root = s.aligned(parent, &node.outputs[""], &batch).await?;
+    let proof =
+        s.seal(node, &p.resolved.nodes[id].snapshot_hash, Map::from([(String::new(), root)]), parent.rows)?;
+    p.complete_stage(StageCompletion { stage: i, plan_hash: p.plan_hash.clone(), proof, changes: Map::new() })
+}
+
+#[tokio::test]
+async fn cold_aligned_chain_rebinds_predicted_dependencies() -> Result<()> {
+    let (_root, s) = catalog();
+    let (req, source, ids) = edits::chain();
+    initialize(&s, &req, &source).await?;
+    let mut p = prepare(&s, &req).await?;
+    assert_eq!(p.stages.len(), 3);
+    assert_eq!(p.report.cached, 1);
+    let predicted = p.resolved.nodes[&ids[1]].snapshot_hash.clone();
+    finish(&s, &mut p, 0, &source, "map").await?;
+    assert_ne!(p.resolved.nodes[&ids[1]].snapshot_hash, predicted);
+    finish(&s, &mut p, 1, &ids[0], "embed").await?;
+    finish(&s, &mut p, 2, &ids[1], "class").await?;
+    let before = input(&s, &source)?;
+    replace(&s, &source, 1, "other label").await?;
+    assert_eq!(input(&s, &source)?.domain, before.domain);
+    let next = prepare(&s, &req).await?;
+    assert_eq!(next.resolved.nodes[&ids[0]].snapshot_hash, p.resolved.nodes[&ids[0]].snapshot_hash);
+    Ok(())
+}
+
+use tl_run::GitRun;
+use tl_store::{CommitManifest, Publication, PublicationStore};
+async fn publish(s: &Store<Local>, p: ExecutionPlan, run: &str) -> Result<()> {
+    let head = s.head("main")?;
+    let git = GitRun {
+        run_id: run.into(),
+        git_sha: tl_core::digest("git-fixture", [run])[..40].into(),
+        ..Default::default()
+    };
+    s.begin_run(&head, &git, head.expected.clone())?;
+    let manifest = CommitManifest {
+        nodes: p.resolved.nodes,
+        targets: p.targets,
+        git,
+        parent: head.expected.clone(),
+        eviction_epoch: head.eviction_epoch,
+        branch: "main".into(),
+        status: "complete".into(),
+        ..Default::default()
+    };
+    let result = s.publish(head.clone(), manifest.clone()).await?;
+    assert!(matches!(result, Publication::Advanced(_)));
+    assert_eq!(s.publish(head, manifest).await?, result);
+    Ok(())
+}
+#[tokio::test]
+async fn warm_and_incremental_plans_from_real_certificates() -> Result<()> {
+    let (_root, s) = catalog();
+    let (req, source, ids) = edits::chain();
+    initialize(&s, &req, &source).await?;
+    let mut cold = prepare(&s, &req).await?;
+    finish(&s, &mut cold, 0, &source, "map").await?;
+    finish(&s, &mut cold, 1, &ids[0], "embed").await?;
+    finish(&s, &mut cold, 2, &ids[1], "class").await?;
+    publish(&s, cold, "cold").await?;
+    let start = s.traffic();
+    let warm = prepare(&s, &req).await?;
+    assert_eq!(warm.report.cached, 4);
+    assert!(warm.stages.is_empty());
+    publish(&s, warm, "warm").await?;
+    assert_eq!(s.traffic().requests, start.requests);
+    replace(&s, &source, 1, "other label").await?;
+    assert!(prepare(&s, &req).await?.stages.is_empty());
+    replace(&s, &source, 0, "edit").await?;
+    let mut plan = prepare(&s, &req).await?;
+    assert_eq!(plan.stages.len(), 3);
+    for (i, parent) in [&source, &ids[0], &ids[1]].into_iter().enumerate() {
+        let tl_work::MaskSpec::Pages(index) = &plan.stages[i].mask else { panic!("missing mask at {i}") };
+        assert_eq!(index.rows, 1);
+        assert_eq!(s.positions(index, 0, 0)?, [1]);
+        finish(&s, &mut plan, i, parent, &format!("new-{i}")).await?;
+    }
+    publish(&s, plan, "incremental").await?;
+    replace(&s, &source, 0, "other").await?;
+    let mut plan = prepare(&s, &req).await?;
+    assert!(finish(&s, &mut plan, 0, &source, "new-0").await?.is_empty());
+    assert_eq!(plan.report.cached, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_move_selects_two_buckets_even_with_one_changed_position() -> Result<()> {
+    use tl_graph::{
+        Arg, CallSpec, ComputeShape, Delivery, InputRef, InvocationScope, OpKind, Projection, Runtime,
+    };
+    let (_root, s) = catalog();
+    let (mut req, id, _) = audio::clips();
+    let mut call = CallSpec { scope: InvocationScope::Keyed { keys: 1 }, ..Default::default() };
+    call.args.insert(
+        "arg".into(),
+        Arg::Input {
+            domain: "group:0".into(),
+            value: Projection::Slot("arg".into()),
+            delivery: Delivery::List,
+        },
+    );
+    let mut op = audio::op(
+        "reduce",
+        OpKind::Compute { call: Box::new(call), shape: ComputeShape::Reduce, runtime: Runtime::Python },
+    );
+    let input = InputRef { node: id.clone(), ..Default::default() };
+    op.inputs.insert("arg".into(), input.at(0));
+    op.inputs.insert(CallSpec::group_slot("group:0", 0), input.at(1));
+    op.inputs.insert("group:0".into(), input);
+    let target = req.graph.insert(op)?;
+    req.targets = vec![TargetPort { node: target.clone(), port: None }];
+    initialize(&s, &req, &id).await?;
+    let mut plan = prepare(&s, &req).await?;
+    let node = &plan.graph.nodes[&target];
+    let result = s.ingest(&target, &node.outputs[""], &data(&[("value", vec!["ac", "b"])])).await?;
+    let proof =
+        s.seal(node, &plan.resolved.nodes[&target].snapshot_hash, Map::from([(String::new(), result)]), 2)?;
+    plan.complete_stage(StageCompletion {
+        stage: 0,
+        plan_hash: plan.plan_hash.clone(),
+        proof,
+        changes: Map::new(),
+    })?;
+    publish(&s, plan, "grouped").await?;
+    replace(&s, &id, 1, "x").await?;
+    let p = prepare(&s, &req).await?;
+    let tl_work::MaskSpec::Pages(index) = &p.stages[0].mask else { panic!("missing group selection") };
+    assert_eq!(index.units, 2);
+    let changes = s.changes(index, 0, 2)?;
+    assert_ne!(changes[0].unit, changes[1].unit);
+    assert!(changes.iter().all(|c| matches!(c.unit, tl_work::UnitKey::Bucket(_))));
+    Ok(())
+}
+#[tokio::test]
+async fn evict_identity_map_does_not_evict_editable_source() -> Result<()> {
+    let (_root, s) = catalog();
+    let (req, source, id) = audio::clips();
+    initialize(&s, &req, &source).await?;
+    let mut p = prepare(&s, &req).await?;
+    finish(&s, &mut p, 0, &source, "b").await?;
+    let key = p.resolved.nodes[&id].execution.clone().unwrap();
+    publish(&s, p, "identity").await?;
+    s.evict(&key, "", s.head("main")?.eviction_epoch)?;
+    let plan = prepare(&s, &req).await?;
+    assert_eq!(plan.stages.len(), 1);
+    assert_eq!(plan.stages[0].node_id, id);
+    Ok(())
+}
+#[path = "catalog/metrics.rs"]
+mod metrics;
+
+#[tokio::test]
+async fn stale_seal_cannot_be_published_after_an_edit() -> Result<()> {
+    let (_root, s) = catalog();
+    let (req, source, output) = audio::clips();
+    initialize(&s, &req, &source).await?;
+    let mut cold = prepare(&s, &req).await?;
+    finish(&s, &mut cold, 0, &source, "result").await?;
+    publish(&s, cold, "original").await?;
+    replace(&s, &source, 1, "unrelated").await?;
+    publish(&s, prepare(&s, &req).await?, "same-projection").await?;
+    replace(&s, &source, 0, "input changed").await?;
+    let head = s.head("main")?;
+    let git = GitRun { run_id: "stale".into(), git_sha: "1".repeat(40), ..Default::default() };
+    s.begin_run(&head, &git, head.expected.clone())?;
+    let mut manifest = CommitManifest {
+        nodes: s.snapshot("main")?.nodes,
+        targets: vec![TargetPort { node: output, port: None }],
+        git,
+        parent: head.expected.clone(),
+        eviction_epoch: head.eviction_epoch,
+        branch: "main".into(),
+        status: "complete".into(),
+        ..Default::default()
+    };
+    assert!(s.publish(head.clone(), manifest.clone()).await.is_err());
+    manifest.nodes.remove(&source);
+    assert!(s.publish(head.clone(), manifest).await.is_err());
+    assert_eq!(s.head("main")?, head);
+    Ok(())
+}
+
+#[path = "catalog/preview.rs"]
+mod preview;

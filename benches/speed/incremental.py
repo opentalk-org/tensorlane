@@ -9,18 +9,18 @@ from urllib.parse import urlsplit
 from adapter import Project
 from fixture import project
 
-PIPE = """from "ops.py" import plus
+ROW_PIPE = """from "ops.py" import plus
 type Row {
   key id: str
   x: int
   g: int
 }
-let inputs = Row
-let t = { from inputs y = plus(inputs.x) }
-tune plus { batch_size = 8192 }
+external inputs: Row
+let t = inputs extend { y = plus(inputs.x) }
 """
-OPS = """def plus(x: int) -> int:
-    return x + 1
+PIPE = ROW_PIPE + "tune plus { batch = 8192 }\n"
+OPS = """def plus(rows: list[int]) -> list[int]:
+    return [x + 1 for x in rows]
 """
 
 

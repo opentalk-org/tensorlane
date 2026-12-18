@@ -1,0 +1,17 @@
+[run.coverage]
+targets = ["pipelines/tts-benchmark/graph/inputs.tlane:coverage", "pipelines/tts-benchmark/graph/inputs.tlane:excluded"]
+
+[run.audio]
+targets = ["pipelines/tts-benchmark/graph/synthesis.tlane:clips"]
+
+[run.accuracy]
+targets = ["pipelines/tts-benchmark/graph/accuracy.tlane:wer"]
+
+[run.quality]
+targets = ["pipelines/tts-benchmark/graph/leaderboard.tlane:leaderboard", "pipelines/tts-benchmark/graph/leaderboard.tlane:failures"]
+
+[run.comparison]
+targets = ["pipelines/tts-benchmark/graph/report.tlane:comparison"]
+
+[run.listening]
+targets = ["pipelines/tts-benchmark/graph/listening.tlane:ratings"]

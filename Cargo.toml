@@ -1,6 +1,8 @@
 [workspace]
 members = [
+    "crates/tl",
     "crates/tl-core",
+    "crates/tl-api",
     "crates/tl-graph",
     "crates/tl-source",
     "crates/tl-run",
@@ -29,6 +31,7 @@ edition = "2024"
 
 [workspace.dependencies]
 tl-core = { path = "crates/tl-core" }
+tl-api = { path = "crates/tl-api" }
 tl-graph = { path = "crates/tl-graph" }
 tl-source = { path = "crates/tl-source" }
 tl-run = { path = "crates/tl-run" }

@@ -4,9 +4,21 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-tl-catalog.workspace = true
+tl-api.workspace = true
+tl-run.workspace = true
 tl-work.workspace = true
 arrow-array.workspace = true
-futures-core.workspace = true
 tl-core.workspace = true
 tl-graph.workspace = true
+datafusion = { version = "55", default-features = false, features = ["sql", "nested_expressions", "math_expressions", "datetime_expressions", "string_expressions", "regex_expressions", "unicode_expressions"] }
+datafusion-functions-json = "0.55"
+serde_json.workspace = true
+async-trait = "0.1"
+futures = "0.3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[[bench]]
+name = "execution"
+harness = false

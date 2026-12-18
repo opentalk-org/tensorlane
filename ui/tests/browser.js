@@ -185,9 +185,9 @@ def audio(n:int)->bytes:
     'from "ops.rs" import twice',
     'from "sounds.py" import audio',
     'let tones = [1]',
-    'let sounds = {from tones audio = audio(tones.value)}',
+    'let sounds = tones extend { audio = audio(tones.value)}',
     'let nums = ['+Array.from({length:128},(_,i)=>i+1).join(',')+']',
-    'let converted = { from nums inc = plus(nums.value) doubled = twice(converted.inc) }',
+    'let converted = nums extend { inc = plus(nums.value) doubled = twice(converted.inc) }',
     'let filtered = sql`SELECT value, doubled FROM ${converted} WHERE doubled > 4`',''
   ].join('\n'))
   tl('check','--codegen')

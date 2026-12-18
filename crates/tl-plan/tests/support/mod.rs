@@ -1,9 +1,9 @@
+use tl_catalog::{BaseSnapshot, KeepMap, ResolvedNode};
 use tl_core::{Hash, Map};
 use tl_graph::NodeId;
 use tl_run::CommitId;
-use tl_work::{BaseSnapshot, KeepMap, ResolvedNode};
 
-#[derive(Default, serde::Deserialize)]
+#[derive(Default)]
 pub struct Base {
     pub id: CommitId,
     pub nodes: Map<NodeId, ResolvedNode>,
@@ -15,7 +15,10 @@ impl<'a> From<&'a Base> for BaseSnapshot<'a> {
     fn from(m: &'a Base) -> Self {
         Self {
             id: &m.id,
+            authorization: "test",
             destination: (!m.id.is_empty()).then_some(&m.id),
+            generation: 0,
+            owner_term: 0,
             nodes: &m.nodes,
             ops: &m.ops,
             keep_map: &m.keep_map,

@@ -22,17 +22,17 @@ type Item {
   id: str
   n: int
 }
-let inputs = Row
-let right = Right
-let t = { from inputs y = one(inputs.x) }
-let added = { from inputs y = add(inputs.x, inputs.x) }
+external inputs: Row
+external right: Right
+let t = inputs extend { y = one(inputs.x) }
+let added = inputs extend { y = add(inputs.x, inputs.x) }
 let expanded = kids(inputs.x)
-let together = merged(stream(inputs), stream(right))
+let together = merged(inputs, right cogroup all)
 op countRows = Counting(0)
-let counted = countRows(stream(inputs, resume = "state"))
-let busy = { from inputs y = skew(inputs.x) }
-let orderedRows = ordered(stream(busy.y))
-let files = { from inputs file = archive(inputs.x) }
+let counted = countRows(inputs group all)
+let busy = inputs extend { y = skew(inputs.x) }
+let orderedRows = ordered(busy.y group all)
+let files = inputs extend { file = archive(inputs.x) }
 let items = members(files.file)
 """
 OPS = '''from typing import Iterator
@@ -180,16 +180,9 @@ class Shapes(Project):
         if name == "skew":
             output, options = "orderedRows", ["--detach"]
         if follow:
-            name, options = "base", ["--follow", "--detach"]
-            if self.case == "follow.views5":
-                options.extend(f"pipeline.tlane:v{i}" for i in range(5))
+            raise ValueError("the historical follow workload requires continuous execution")
         result = self.cli("run", "pipeline.tlane:" + output, *options, branch=name, timeout=60)
-        job = Job(self.cli, name, result)
-        if follow:
-            from _kit import wait_until
-            wait_until(lambda: job.refresh()["epochs"] >= 1, deadline=20)
-            assert job.status == "running", job.job
-        return job
+        return Job(self.cli, name, result)
 
     def sql(self, query):
         if "speed.overlay" in query:

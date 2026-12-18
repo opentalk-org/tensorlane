@@ -11,7 +11,7 @@ import pyarrow as pa
 
 from adapter import Project, TABLE
 from fixture import project
-from incremental import PIPE
+from incremental import ROW_PIPE
 from shape_cases import Job
 
 
@@ -41,7 +41,7 @@ def held(x: int) -> int:
 class Cluster(Project):
     def __init__(self, resources, tmp, kind, store=None):
         fn = {"lost":"tagged", "join":"held", "ctrlc":"held"}.get(kind, "double")
-        pipeline = PIPE.replace("plus",fn)
+        pipeline = ROW_PIPE.replace("plus",fn)
         if kind != "lost":
             pipeline = pipeline.replace("  g: int\n","")
         endpoint = os.environ["AWS_ENDPOINT"] if store else None
@@ -81,8 +81,9 @@ class Cluster(Project):
 
     def run_lane(self, lane, target=None, follow=False):
         branch = self.case if self.case != "lost" else target.removesuffix("_run")
-        flags = ["--follow"] if follow else []
-        result = self.cli("run", TABLE, "--detach", *flags, branch=branch)
+        if follow:
+            raise ValueError("the historical follow workload requires continuous execution")
+        result = self.cli("run", TABLE, "--detach", branch=branch)
         job = Job(self.cli, branch, result)
         return job
 

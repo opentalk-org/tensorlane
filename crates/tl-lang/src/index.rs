@@ -1,4 +1,4 @@
-use super::{Item, Map, Result, Schema, Set, TypeSpec, config, invalid, leaf, repo_path, syntax};
+use super::{Item, Map, Result, Schema, Set, TypeSpec, invalid, leaf, repo_path, syntax};
 
 pub type Modules = Map<String, Vec<Item>>;
 #[cfg(test)]
@@ -7,22 +7,43 @@ pub fn parse_repo(vfs: &dyn tl_source::Vfs) -> Result<Modules> {
 }
 
 pub(crate) fn parse_in(vfs: &leaf::Sources<'_>) -> Result<(Modules, Map<String, usize>)> {
+    parse_diagnostics(vfs, &mut crate::Diagnostics::default())
+}
+pub(crate) fn parse_diagnostics(
+    vfs: &leaf::Sources<'_>,
+    out: &mut crate::Diagnostics,
+) -> Result<(Modules, Map<String, usize>)> {
     let mut modules = Map::new();
     let mut offsets = Map::new();
     for path in vfs.paths().filter(|p| p.ends_with(".tlane")) {
-        let items = syntax::parse_indexed(vfs.text(path)?, |name, offset| {
+        vfs.ensure_current()?;
+        let text = vfs.text(path)?;
+        match syntax::parse_indexed(text, |name, offset| {
             offsets.insert(key(path, name), offset);
-        })
-        .map_err(|e| e.context(path))?;
-        modules.insert(path.clone(), items);
+        }) {
+            Ok(items) => {
+                modules.insert(path.clone(), items);
+            }
+            Err(err) => out.error(
+                path,
+                crate::diagnostics::syntax_offset(text, &err.to_string()),
+                "syntax",
+                err.context(path),
+            ),
+        }
     }
+    out.finish_phase()?;
     Ok((modules, offsets))
 }
 
 pub fn names(item: &Item) -> Vec<String> {
     match item {
         Item::Let(b) => b.names.clone(),
-        Item::Op(n, ..) | Item::Record(n, ..) | Item::Union(n, ..) | Item::Fn(n, ..) => vec![n.clone()],
+        Item::External(n, _)
+        | Item::Op(n, ..)
+        | Item::Record(n, ..)
+        | Item::Union(n, ..)
+        | Item::Fn(n, ..) => vec![n.clone()],
         Item::Import { alias: Some(a), .. } => vec![a.clone()],
         Item::Import { names, .. } => names.iter().map(|(_, n)| n.clone()).collect(),
         _ => vec![],
@@ -67,7 +88,12 @@ impl Index {
         }
         Ok(())
     }
-    pub fn new(vfs: &leaf::Sources<'_>, modules: &Modules, cfg: &config::Manifest) -> Result<Self> {
+    pub fn new(
+        vfs: &leaf::Sources<'_>,
+        modules: &Modules,
+        cfg: &crate::Manifest,
+        out: &mut crate::Diagnostics,
+    ) -> Result<Self> {
         let mut idx = Index::default();
         for (file, items) in modules {
             idx.declare(file, items)?;
@@ -86,7 +112,7 @@ impl Index {
                     let dep = rest.split_once('/').ok_or_else(|| invalid("missing dependency path"))?.0;
                     let decl =
                         cfg.deps.get(dep).ok_or_else(|| invalid(format!("undeclared dependency {dep}")))?;
-                    if !matches!(decl.store, None | Some(config::DependencyStore::Enabled(false))) {
+                    if !matches!(decl.store, None | Some(crate::DependencyStore::Enabled(false))) {
                         idx.readonly.insert(format!("@{dep}/"));
                     }
                 } else if !path.starts_with("pkg:") {
@@ -97,12 +123,28 @@ impl Index {
                 }
                 if !names.is_empty() {
                     for (orig, local) in names {
+                        vfs.ensure_current()?;
                         let k = (src.clone(), orig.clone());
                         if !signatures.contains_key(&k) {
-                            signatures.insert(
-                                k.clone(),
-                                leaf::inspect_in(vfs, &src, orig).map_err(|e| e.context(&key(&src, orig)))?,
-                            );
+                            match leaf::inspect_in(vfs, &src, orig) {
+                                Ok(sig) => {
+                                    signatures.insert(k.clone(), sig);
+                                }
+                                Err(e) => {
+                                    let (source, at) = if vfs.contains(&src) {
+                                        let text = vfs.text(&src)?;
+                                        let at = ["def ", "class ", "fn "]
+                                            .into_iter()
+                                            .find_map(|prefix| text.find(&format!("{prefix}{orig}")))
+                                            .unwrap_or(0);
+                                        (src.as_str(), at)
+                                    } else {
+                                        (file.as_str(), vfs.text(file)?.find(path).unwrap_or(0))
+                                    };
+                                    out.error(source, at, "operation", e.context(&key(&src, orig)));
+                                    continue;
+                                }
+                            }
                         }
                         idx.leaves
                             .insert(key(file, local), (src.clone(), orig.clone(), signatures[&k].clone()));
@@ -151,10 +193,16 @@ impl Index {
                     }
                 }
                 if !found {
-                    return Err(invalid(format!("missing module {src}")));
+                    out.error(
+                        file,
+                        vfs.text(file)?.find(path).unwrap_or(0),
+                        "import",
+                        invalid(format!("missing module {src}")),
+                    );
                 }
             }
         }
+        out.finish_phase()?;
         for (k, item) in &idx.defs {
             let (f, _) = split(k);
             match item {

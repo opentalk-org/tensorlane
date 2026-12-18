@@ -7,9 +7,9 @@ use tl_graph::{
 };
 
 mod cache;
-mod statements;
+pub(super) mod statements;
 
-pub use cache::cache_rules;
+pub(super) use cache::cache_rules;
 
 fn error(msg: impl Into<String>) -> Error {
     Error::Planning(msg.into())
@@ -28,32 +28,17 @@ fn projected(table: &PortRef) -> impl Iterator<Item = TargetPort> + '_ {
         .chain(table.columns.iter().filter(|(name, _)| !table.temp.contains(*name)).map(|(_, r)| r.target()))
 }
 
-fn named(graph: &DesiredGraph, map: &SourceMap, path: &str) -> Result<Vec<TargetPort>> {
+fn named(map: &SourceMap, path: &str) -> Result<Vec<TargetPort>> {
     let Some((module, item)) = path.split_once(':') else {
         return Err(error("expected file.tlane:table"));
     };
     file(module)?;
-    if item.is_empty() || item.contains([':', '*', '?']) {
+    if item.is_empty() || item.contains([':', '*', '?', '[', ']']) {
         return Err(error("expected an explicit table name"));
     }
-    if let Some(table) = map.tables.get(path) {
-        return Ok(projected(table).collect());
-    }
-    if let Some((prefix, column)) = path.rsplit_once('.')
-        && prefix.contains(':')
-        && let Some(input) = map.tables.get(prefix).and_then(|t| t.columns.get(column))
-    {
-        return Ok(vec![input.target()]);
-    }
-    if let Some((prefix, port)) = path.strip_suffix(']').and_then(|s| s.rsplit_once('['))
-        && !port.is_empty()
-        && let Some(t) = map.tables.get(prefix)
-        && t.row.port.is_none()
-        && graph.nodes.get(&t.row.node).is_some_and(|node| node.outputs.contains_key(port))
-    {
-        return Ok(vec![TargetPort { node: t.row.node.clone(), port: Some(port.into()) }]);
-    }
-    Err(error(format!("unknown table, port or column {path}")))
+    map.target(path)
+        .map(|refs| refs.map(InputRef::target).collect())
+        .ok_or_else(|| error(format!("unknown table or column {path}")))
 }
 
 // Determine sinks relative to a file, so an imported sub-pipeline can also
@@ -63,10 +48,11 @@ fn terminal(graph: &DesiredGraph, map: &SourceMap, module: &str) -> Result<Vec<T
     let prefix = format!("{module}:");
     let tables: Vec<_> = map
         .tables
-        .iter()
+        .range(prefix.clone()..)
+        .take_while(|(path, _)| path.starts_with(&prefix))
         .filter(|(path, t)| {
             !t.ephemeral
-                && path.strip_prefix(&prefix).is_some_and(|n| !n.contains(['.', '[']))
+                && path.strip_prefix(&prefix).is_some_and(|n| !n.contains('.'))
                 && map.definitions.get(*path).is_none_or(|(owner, _)| owner == module)
         })
         .map(|(_, t)| t)
@@ -91,12 +77,15 @@ fn terminal(graph: &DesiredGraph, map: &SourceMap, module: &str) -> Result<Vec<T
 
 /// Resolve explicit `file.tlane` and `file.tlane:var` selectors. Expand a table
 /// to the row domain and each non-temp projected column, deduplicating aliases.
-pub fn resolve_targets(graph: &DesiredGraph, map: &SourceMap, paths: &[String]) -> Result<Vec<TargetPort>> {
+pub(super) fn resolve_targets(
+    graph: &DesiredGraph,
+    map: &SourceMap,
+    paths: &[String],
+) -> Result<Vec<TargetPort>> {
     let mut out = Vec::new();
     let mut seen = Set::new();
     for path in paths {
-        let selections =
-            if path.contains(':') { named(graph, map, path)? } else { terminal(graph, map, path)? };
+        let selections = if path.contains(':') { named(map, path)? } else { terminal(graph, map, path)? };
         if selections.is_empty() {
             return Err(error(format!("no targets selected by {path}")));
         }

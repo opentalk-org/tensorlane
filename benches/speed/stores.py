@@ -12,7 +12,7 @@ from fixture import project, TL
 
 def build(path, tables, versions):
     count = int(tables)
-    declarations = [f"type T{i} {{ key id: str\n x: int }}\nlet t{i} = T{i}" for i in range(count)]
+    declarations = [f"type T{i} {{ key id: str\n x: int }}\nexternal t{i}: T{i}" for i in range(count)]
     with project(None,None,"\n".join(declarations)+"\n","",persistent=path) as cli:
         for i in range(count):
             for j in range(int(versions)//count):
@@ -41,8 +41,8 @@ type Record {{
     id: str
 {schema}
 }}
-let inputs = Record
-let t = {{ from inputs y = total({args}) }}
+external inputs: Record
+let t = inputs extend {{ y = total({args}) }}
 """
     return source, op
 

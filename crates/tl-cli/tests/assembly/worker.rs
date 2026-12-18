@@ -1,15 +1,15 @@
 //! Exercise the binding with a borrowed operation and an actual Arrow batch.
-use super::{Calls, ready, streams::Identity};
+use super::{Calls, assignment, ready, streams::Identity};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use futures_core::{Stream, stream::BoxStream};
 use std::sync::Arc;
 use tl_core::{Map, Result};
 use tl_exec::{Driver, Emission, Invocation, Output, Progress, Read, Report, Streams, Task, WorkerCall};
-use tl_graph::{PersistMode, SqlSpec};
+use tl_graph::{ComputeShape, PersistMode, Schema, SqlSpec};
 use tl_job::{Execution, JobAssignment, JobTask, Lease};
 use tl_node::{WorkerPool, WorkerProfile};
 use tl_run::ArtifactId;
-use tl_work::{BucketKey, CheckpointRef, Destination, TelemetrySnapshot, UnitReceipt};
+use tl_work::{BucketKey, CheckpointRef, Destination, PortReceipt, TelemetrySnapshot, UnitReceipt};
 
 struct Pool<'a>(&'a JobAssignment, Calls);
 struct Session {
@@ -40,7 +40,7 @@ impl WorkerCall for Session {
         self.calls.record("call");
         assert_eq!(input.call.file, "ops.py");
         let batch = input.batches.into_values().next().unwrap();
-        output.emit(Emission { port: None, batch }).await
+        output.emit(Emission { port: None, parent: None, batch }).await
     }
     fn cancelled(&self) -> bool {
         false
@@ -52,6 +52,7 @@ impl WorkerCall for Session {
 
 struct Echo<'a> {
     expected: &'a Execution,
+    attempt: u64,
     calls: Calls,
 }
 
@@ -69,7 +70,7 @@ impl Streams for Echo<'_> {
         &self,
         _: Destination,
         _: impl Stream<Item = Result<RecordBatch>> + Send,
-    ) -> Result<UnitReceipt> {
+    ) -> Result<PortReceipt> {
         panic!("no persistence requested")
     }
 }
@@ -85,7 +86,7 @@ impl Driver for Echo<'_> {
     async fn execute<B>(
         &self,
         task: Task<'_>,
-        _: impl Fn(&SqlSpec, Vec<Self::Input>) -> B + Send + Sync,
+        _: impl Fn(&SqlSpec, Vec<(Schema, Self::Input)>) -> Result<B> + Send + Sync,
         worker: &mut impl WorkerCall,
         progress: &mut impl Progress,
     ) -> Result<Report>
@@ -93,18 +94,25 @@ impl Driver for Echo<'_> {
         B: Stream<Item = Result<RecordBatch>> + Send,
     {
         self.calls.record("execute");
+        assert_eq!(task.execution, self.expected.execution);
+        assert_eq!(task.dependencies, self.expected.dependencies);
+        assert_eq!(task.attempt, self.attempt);
         assert!(std::ptr::eq(task.operation, &self.expected.operation));
         assert!(std::ptr::eq(task.stage, &self.expected.stage));
         assert!(std::ptr::eq(task.units, &self.expected.units));
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
         let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
-        let invocation = Invocation::bind(task.operation, None, [("pos:0".into(), batch)].into())?;
+        let invocation = Invocation::bind(
+            task.operation,
+            None,
+            task.operation.inputs.keys().map(|k| (k.clone(), batch.clone())).collect(),
+        )?;
         worker.call(invocation, &mut Sink(self)).await?;
         progress.persistence(task.operation.persist).await?;
         Ok(Report {
             metrics: TelemetrySnapshot { rows: 2, ..Default::default() },
             failed_rows: 0,
-            segments: vec![],
+            segments_root: None,
         })
     }
 }
@@ -127,8 +135,7 @@ impl Progress for Calls {
 
 #[test]
 fn validates_before_acquiring_a_worker_or_passing_borrowed_work() -> Result<()> {
-    let job: JobAssignment =
-        serde_json::from_str(include_str!("../../../../contracts/execution/expand.json")).unwrap();
+    let job = assignment(ComputeShape::Expand1ToN);
     let mut invalid = job.clone();
     let JobTask::Execute(bad) = &mut invalid.task else { panic!() };
     bad.inputs.clear();
@@ -141,7 +148,7 @@ fn validates_before_acquiring_a_worker_or_passing_borrowed_work() -> Result<()> 
     for assignment in [&job, &other] {
         let JobTask::Execute(work) = &assignment.task else { panic!() };
         let pool = Pool(assignment, calls.clone());
-        let driver = Echo { expected: work, calls: calls.clone() };
+        let driver = Echo { expected: work, attempt: assignment.lease.generation, calls: calls.clone() };
         let mut run = |assignment| {
             ready(tl_cli::execute_compute(
                 assignment,

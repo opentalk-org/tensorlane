@@ -1,0 +1,38 @@
+import "pipelines/tts-benchmark/graph/synthesis.tlane" as synthesis
+
+from "pipelines/tts-benchmark/models/common/sampling.py" import sample_seed
+from "pipelines/tts-benchmark/models/speech/analysis/emotion.py" import Emotion
+from "pipelines/tts-benchmark/models/speech/analysis/events.py" import AudioSet
+from "pipelines/tts-benchmark/models/speech/analysis/metrics.py" import pitch_stats, event_peak, speech_intervals, decode_phones
+from "pipelines/tts-benchmark/models/speech/analysis/mos.py" import UTMOS
+from "pipelines/tts-benchmark/models/speech/analysis/nisqa.py" import NISQA
+from "pipelines/tts-benchmark/models/speech/analysis/phonemes.py" import Phones
+from "pipelines/tts-benchmark/models/speech/analysis/signal.py" import JDC
+from "pipelines/tts-benchmark/models/speech/analysis/vad.py" import Silero
+
+op speech = Silero(device = "cpu")
+op pitch = JDC(device = "cpu")
+op events = AudioSet(device = "cpu")
+op ctc = Phones(device = "cpu")
+op affect = Emotion(device = "cpu")
+op quality = NISQA(device = "cpu")
+op naturalness = UTMOS(device = "cpu", repetitions = 2)
+// These results depend only on generated audio and the paired evaluation draw.
+let features = synthesis.takes extend {
+  (hop, activity) = speech(synthesis.clips.audio, @batch<=64)
+  (pitch_hop, f0, energy) = pitch(synthesis.clips.audio, @batch<=32)
+  (event_labels, peaks, event_windows) = events(synthesis.clips.audio, @batch<=32)
+  (posteriors, blank, vocab) = ctc(synthesis.clips.audio, @batch<=16)
+  (arousal, dominance, valence) = affect(synthesis.clips.audio, @batch<=16)
+  (nisqa, noisiness, discontinuity, coloration, loudness) = quality(synthesis.clips.audio, @batch<=32)
+  temp evaluation_seed = sample_seed(synthesis.takes.prompt_id, synthesis.takes.seed, "utmos")
+  utmos = naturalness(synthesis.clips.audio, features.evaluation_seed, @batch<=16)
+  observed_ipa = decode_phones(features.posteriors, features.blank, features.vocab)
+  (speech_s, silence_fraction, pause_s) = speech_intervals(
+    features.activity,
+    features.hop,
+    features.duration_s,
+  )
+  (pitch_hz, pitch_range) = pitch_stats(features.f0)
+  event_probability = event_peak(features.event_labels, features.peaks)
+}

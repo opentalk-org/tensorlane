@@ -4,6 +4,15 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+tl-coord.workspace = true
+tl-api.workspace = true
+tl-net.workspace = true
+tl-store.workspace = true
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+rustix = { version = "1", features = ["process", "fs"] }
+serde_json.workspace = true
+arrow-ipc = "59"
+futures = "0.3"
 tl-core.workspace = true
 tl-graph.workspace = true
 tl-job.workspace = true
@@ -11,3 +20,7 @@ tl-run.workspace = true
 tl-source.workspace = true
 tl-repo.workspace = true
 tl-storage.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }

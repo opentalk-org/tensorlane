@@ -1,31 +1,5 @@
-import { $, S, esc, icon, option, readonly, empty, short, notify } from './app.js'
+import { $, S, esc, icon, option, empty, notify, actions, status, label, badge } from './app.js'
 import { syntax } from './syntax.js'
-
-export function label(n) {
-  const name = n.runtime || n.kind
-  return name === 'Sql' ? 'SQL' : name
-}
-export function badge(n) {
-  const kind = label(n)
-  const glyph = { SQL: 'sql', Input: 'table', Union: 'union', Loop: 'loop' }[kind] || 'code'
-  return `<span class="glyph ${esc(kind)}" title="${esc(kind)}">${icon(glyph)}</span>`
-}
-export function status(n) {
-  return `<span class="state ${esc(n.status)}"><i class="dot ${esc(n.status)}"></i>${esc(n.status)}</span>`
-}
-
-export function actions(n) {
-  const block = readonly() || !n.tables?.length
-  const hint = readonly() ? 'Historical commit is read-only' : 'No materialized target'
-  const pin = !n.keep ? 'No matching cache selector' : block ? hint : 'Keep cached output'
-  return `<span class="actions">
-    <button class="hash" data-action="source" aria-label="Source and AST changes ${esc(n.op_hash)}">
-      ${esc(short(n.op_hash))}</button>
-    <button data-action="keep" title="${esc(pin)}" ${block || !n.keep ? 'disabled' : ''}>
-      ${icon('keep')}Keep</button>
-    <button data-action="slice" title="${block ? hint : 'Refresh first N rows'}" ${block ? 'disabled' : ''}>
-      ${icon('slice')}Slice N</button></span>`
-}
 
 function hover(button) {
   const id = button.closest('[data-node]')?.dataset.node

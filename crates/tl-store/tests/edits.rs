@@ -1,0 +1,140 @@
+mod common;
+use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+use common::{batch, schema, store};
+use futures::TryStreamExt;
+use std::sync::Arc;
+use tl_graph::{LineageId, TargetPort};
+use tl_store::{ArtifactReader, Edit, Editable};
+use tl_work::Scan;
+
+#[tokio::test]
+async fn one_cell_edit_reads_one_column_and_preserves_history() {
+    let (_root, s) = store();
+    let id = LineageId("source".into());
+    let rows = 20_000;
+    let original = s
+        .ingest(&id, &schema(), &batch((0..rows).collect(), (0..rows).map(|i| i * 2).collect()))
+        .await
+        .unwrap();
+    let first = s.put_source(&s.head("main").unwrap(), &id, &original).unwrap();
+    let head = s.head("main").unwrap();
+    let target = TargetPort { node: id.clone(), port: None };
+    let value = Arc::new(Int64Array::from(vec![77])) as ArrayRef;
+    let values = RecordBatch::try_from_iter([("v", value)]).unwrap();
+    let requests = s.traffic();
+    let updated = s
+        .edit(head.clone(), target.clone(), Edit::Replace { block: 4, column: 1, positions: vec![8], values })
+        .await
+        .unwrap();
+    let changed = s.traffic();
+    assert_eq!(changed.gets - requests.gets, 1);
+    assert_eq!(changed.puts - requests.puts, 1);
+    let get = |commit: &str| s.snapshot(commit).unwrap().nodes[&id].tables[""].root.clone().unwrap();
+    let edited = get(&updated);
+    assert_eq!(get(&first), original);
+    assert_eq!(edited.domain, original.domain);
+    assert_eq!(edited.columns[0], original.columns[0]);
+    assert_ne!(edited.columns[1], original.columns[1]);
+    assert!(s.edit(head, target.clone(), Edit::Append(batch(vec![rows], vec![0]))).await.is_err());
+    let append = s
+        .edit(s.head("main").unwrap(), target.clone(), Edit::Append(batch(vec![rows], vec![0])))
+        .await
+        .unwrap();
+    let appended = get(&append);
+    assert_eq!(appended.rows, rows as u64 + 1);
+    assert_eq!(s.row_ids(&edited.content, 4).unwrap(), s.row_ids(&appended.content, 4).unwrap());
+    let del = s
+        .edit(
+            s.head("main").unwrap(),
+            target.clone(),
+            Edit::DeleteKeys(batch(vec![1, 3], vec![0, 0]).project(&[0]).unwrap()),
+        )
+        .await
+        .unwrap();
+    let deleted = get(&del);
+    assert_eq!(deleted.rows, rows as u64 - 1);
+    assert_eq!(&s.row_ids(&deleted.content, 0).unwrap()[..3], &[0, 2, 4]);
+    let upsert =
+        s.edit(s.head("main").unwrap(), target, Edit::Upsert(batch(vec![4, 1], vec![44, 12]))).await.unwrap();
+    let after = get(&upsert);
+    assert_eq!(after.rows, rows as u64);
+    let first = s
+        .scan(Scan { root: &after.content, schema: &schema(), projection: &[1] })
+        .try_next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(2), 44);
+    assert_eq!(s.row_ids(&after.content, after.blocks - 1).unwrap(), [rows as u64 + 1]);
+}
+#[tokio::test]
+async fn empty_blocks_and_short_tails_preserve_alignment() {
+    let (_root, s) = store();
+    let id = LineageId("source".into());
+    let t = TargetPort { node: id.clone(), port: None };
+    let first = s.ingest(&id, &schema(), &batch(vec![1, 2], vec![3, 4])).await.unwrap();
+    s.put_source(&s.head("main").unwrap(), &id, &first).unwrap();
+    s.edit(s.head("main").unwrap(), t.clone(), Edit::Append(batch(vec![3], vec![5]))).await.unwrap();
+    s.edit(
+        s.head("main").unwrap(),
+        t,
+        Edit::DeleteKeys(batch(vec![1, 2], vec![3, 4]).project(&[0]).unwrap()),
+    )
+    .await
+    .unwrap();
+    let root = s.snapshot("main").unwrap().nodes[&id].tables[""].root.clone().unwrap();
+    s.compact(&root.content, 0).await.unwrap();
+    let output = s.aligned(&root, &schema(), &batch(vec![3], vec![123])).await.unwrap();
+    assert_eq!(output.domain, root.domain);
+    assert_eq!(s.row_ids(&output.content, 1).unwrap(), [2]);
+    let rows = s
+        .scan(Scan { root: &output.content, schema: &schema(), projection: &[0] })
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].num_rows(), 1);
+}
+
+#[tokio::test]
+async fn append_masks_start_at_new_blocks_and_stop_at_the_tail() -> tl_core::Result<()> {
+    use tl_catalog::ProbeSpec;
+    use tl_core::Set;
+    use tl_run::Caller;
+    use tl_store::{Catalog, Scoped};
+    let (_root, s) = store();
+    let mut fields = schema();
+    fields[0].key = false;
+    let id = LineageId("append".into());
+    let first = s.ingest(&id, &fields, &batch(vec![1], vec![2])).await?;
+    s.put_source(&s.head("main")?, &id, &first)?;
+    let target = TargetPort { node: id.clone(), port: None };
+    let len = 16 * 2048 + 5;
+    let more = batch((0..len).collect(), vec![7; len as usize]);
+    let head = s.head("main")?;
+    let before = s.stats();
+    let start = std::time::Instant::now();
+    s.edit(head, target, Edit::Append(more)).await?;
+    let after = s.stats();
+    eprintln!(
+        "append time={:?} queries={} tx={} pages={}/{}",
+        start.elapsed(),
+        after.queries - before.queries,
+        after.transactions - before.transactions,
+        after.pages_read - before.pages_read,
+        after.pages_written - before.pages_written
+    );
+    let who = Caller { store: s.store().clone(), principal: "owner".into() };
+    let nodes = Set::from([id.clone()]);
+    let base = s.base(&who, "main", None, None, &nodes).await?;
+    let spec = ProbeSpec { nodes, binding: "append".into(), ..Default::default() };
+    let facts = s.probe(&base, &spec).await?.0;
+    let mask = &facts.appends[&id].selection;
+    assert_eq!((mask.units, mask.rows), (17, len as u64));
+    let units = s.changes(mask, 0, 17)?;
+    assert_eq!(units[0].unit, tl_work::UnitKey::Chunk("0000000000000001".into()));
+    assert_eq!(s.positions(mask, 0, 0)?.len(), 2048);
+    assert_eq!(s.positions(mask, 16, 0)?, [0, 1, 2, 3, 4]);
+    assert_eq!(s.traffic().gets, 0);
+    Ok(())
+}

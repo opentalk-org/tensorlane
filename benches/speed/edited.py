@@ -12,19 +12,19 @@ from fixture import project
 from incremental import PIPE
 
 CHAIN = PIPE.split("let t =")[0].replace('import plus', 'import first, mid, last') + """
-let a = { from inputs y = first(inputs.x) }
-let b = { from a z = mid(a.y) }
-let t = { from b v = last(b.z) }
-tune first, mid, last { batch_size = 8192 }
+let a = inputs extend { y = first(inputs.x) }
+let b = a extend { z = mid(a.y) }
+let t = b extend { v = last(b.z) }
+tune first, mid, last { batch = 8192 }
 """
-OPS = """def first(x: int) -> int:
-    return x + 1
+OPS = """def first(rows: list[int]) -> list[int]:
+    return [x + 1 for x in rows]
 
-def mid(x: int) -> int:
-    return x * 2
+def mid(rows: list[int]) -> list[int]:
+    return [x * 2 for x in rows]
 
-def last(x: int) -> int:
-    return x - 3
+def last(rows: list[int]) -> list[int]:
+    return [x - 3 for x in rows]
 """
 EDIT = {"mid":"x * 2", "mid_same":"x + x", "mid_new":"x * 2 + 1"}
 

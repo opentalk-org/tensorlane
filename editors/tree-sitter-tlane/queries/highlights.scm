@@ -4,10 +4,14 @@
 [(number) (integer) (duration) (size)] @number
 [(boolean) (none)] @constant.builtin
 
-["from" "import" "as" "pkg" "type" "let" "temp" "key" "op" "actor"
- "deterministic" "fn" "return" "loop" "until" "tune" "sql"] @keyword
-["secret" "stream"] @function.builtin
+["from" "import" "as" "pkg" "type" "let" "external" "extend" "temp" "key" "op" "actor"
+ "deterministic" "fn" "return" "loop" "until" "tune" "sql"
+ "all" "by" "group" "cogroup" "and" "batch" "order" "ranks"] @keyword
+(group_column property: (identifier) @property)
+["secret" "broadcast" "latest"] @function.builtin
 ["=" "|" "..." "@" "?"] @operator
+(equality "==" @operator)
+(invocation_option "<=" @operator)
 (binary operator: _ @operator)
 (unary operator: _ @operator)
 ["," ":" "."] @punctuation.delimiter
@@ -19,15 +23,16 @@
 (union_type (identifier) @type)
 (type (identifier) @type)
 (primitive_type) @type.builtin
-(typed_table type: (identifier) @type)
+(record_name (identifier) @type)
+(external name: (identifier) @variable)
 (field name: (identifier) @property)
 (property key: (identifier) @property)
 (option key: (identifier) @property)
 (target (identifier) @variable)
 (pattern name: (identifier) @variable)
+(alternative name: (identifier) @variable)
 (column (pattern name: (identifier) @property))
 (member property: (identifier) @property)
-(port name: (identifier) @type)
 (function name: (identifier) @function)
 (op_binding name: (identifier) @function)
 (actor_binding name: (identifier) @function)

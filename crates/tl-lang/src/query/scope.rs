@@ -1,29 +1,28 @@
 use super::{
     Analysis, Expr, Field, GroupByExpr, Ident, JoinConstraint, JoinOperator, Map, NamedWindowDefinition,
-    NamedWindowExpr, ObjectName, ObjectNamePart, Query, Result, Schema, SelectItem,
-    SelectItemQualifiedWildcardKind, Set, SetExpr, Source, TableAlias, TableFactor, TableWithJoins, TypeSpec,
-    invalid,
+    NamedWindowExpr, ObjectName, ObjectNamePart, Query, Result, SelectItem, SelectItemQualifiedWildcardKind,
+    Set, SetExpr, Source, TableAlias, TableFactor, TableWithJoins, TypeSpec, invalid,
 };
 
 struct Table {
     alias: String,
-    fields: Schema,
+    fields: Vec<String>,
     source: Option<usize>,
 }
 #[derive(Default)]
 pub(super) struct Scope {
     relations: Vec<Table>,
-    aliases: Map<String, (usize, TypeSpec)>,
+    aliases: Map<String, usize>,
     using: Set<String>,
     windows: Set<String>,
 }
 
-fn rename_columns(alias: &mut TableAlias, fields: &mut Schema) -> Result<()> {
+fn rename_columns(alias: &mut TableAlias, fields: &mut [String]) -> Result<()> {
     if !alias.columns.is_empty() && alias.columns.len() != fields.len() {
         return Err(invalid(format!("wrong column count for SQL alias {}", alias.name)));
     }
     for (i, (a, f)) in alias.columns.iter_mut().zip(fields).enumerate() {
-        f.name = a.name.value.clone();
+        *f = a.name.value.clone();
         a.name = Ident::new(format!("c{i}"));
     }
     Ok(())
@@ -49,23 +48,24 @@ impl Analysis<'_> {
         let (table, alias, mut fields, source) = match r {
             TableFactor::Table { name, alias, args: None, version: None, .. } => {
                 let key = ident(name)?.to_owned();
-                if let Some((id, schema)) = self.ctes.get(&key) {
+                if let Some((id, fields)) = self.ctes.get(&key) {
                     *name = Ident::new(id).into();
-                    (key, alias, schema.clone(), None)
+                    (key, alias, fields.clone(), None)
                 } else {
                     let i = key
                         .strip_prefix("$in")
                         .and_then(|v| v.parse::<usize>().ok())
                         .filter(|&i| i < self.sources.len())
                         .ok_or_else(|| invalid(format!("undefined SQL table {key}")))?;
-                    (key, alias, self.sources[i].table.schema.clone(), Some(i))
+                    let names = self.sources[i].table.schema.iter().map(|f| f.name.clone()).collect();
+                    (key, alias, names, Some(i))
                 }
             }
             TableFactor::Derived { lateral: false, alias, subquery, .. } => {
                 self.complex = true;
-                (String::new(), alias, self.analyze(subquery)?, None)
+                (String::new(), alias, self.bind_query(subquery)?, None)
             }
-            _ => return Err(invalid("SQL views prohibit LATERAL, UNNEST and table functions")),
+            _ => return Err(invalid("use a 1-to-N generator instead of LATERAL, UNNEST or table functions")),
         };
         let alias = if let Some(alias) = alias {
             rename_columns(alias, &mut fields)?;
@@ -104,7 +104,7 @@ impl Analysis<'_> {
                         for key in keys {
                             let name = ident(key)?.to_owned();
                             let left = (0..n - 1)
-                                .find(|&i| scope.relations[i].fields.iter().any(|f| f.name == name))
+                                .find(|&i| scope.relations[i].fields.contains(&name))
                                 .ok_or_else(|| invalid(format!("unknown SQL join key {name}")))?;
                             let mut tag = String::new();
                             for i in [left, n - 1] {
@@ -112,7 +112,7 @@ impl Analysis<'_> {
                                 let k = t
                                     .fields
                                     .iter()
-                                    .position(|f| f.name == name)
+                                    .position(|f| f == &name)
                                     .ok_or_else(|| invalid(format!("unknown SQL join key {name}")))?;
                                 let canonical = self.mark(t, k)?;
                                 tag.push_str(&format!("r{i}_{canonical}"));
@@ -133,7 +133,7 @@ impl Analysis<'_> {
         self.sources[i].mark(field)
     }
 
-    pub(super) fn column(&mut self, qualifier: Option<&str>, name: &str) -> Result<(String, TypeSpec)> {
+    pub(super) fn column(&mut self, qualifier: Option<&str>, name: &str) -> Result<String> {
         for (depth, scope) in self.scopes.iter().rev().enumerate() {
             let mut found = None;
             let mut qualified = false;
@@ -142,18 +142,17 @@ impl Analysis<'_> {
                     continue;
                 }
                 qualified = qualifier.is_some();
-                let (col, ty) = if let Some(i) = t.fields.iter().position(|f| f.name == name) {
-                    let id = match t.source {
+                let col = if let Some(i) = t.fields.iter().position(|f| f == name) {
+                    match t.source {
                         Some(s) => self.sources[s].mark(i)?,
                         None => format!("c{i}"),
-                    };
-                    (id, t.fields[i].ty.clone())
+                    }
                 } else if let (Some(s), Some(ty)) = (t.source, metadata(name)) {
                     let system = &mut self.sources[s].system;
                     if !system.iter().any(|f| f.name == name) {
-                        system.push(Field::new(name, ty.clone()));
+                        system.push(Field::new(name, ty));
                     }
-                    (name.to_owned(), ty)
+                    name.to_owned()
                 } else {
                     continue;
                 };
@@ -163,7 +162,7 @@ impl Analysis<'_> {
                     }
                     return Err(invalid(format!("ambiguous SQL column {name}")));
                 }
-                found = Some((format!("d{depth}r{r}_{col}"), ty));
+                found = Some(format!("d{depth}r{r}_{col}"));
             }
             if let Some(match_) = found {
                 return Ok(match_);
@@ -172,15 +171,15 @@ impl Analysis<'_> {
                 break;
             }
             if qualifier.is_none()
-                && let Some((i, ty)) = scope.aliases.get(name)
+                && let Some(i) = scope.aliases.get(name)
             {
-                return Ok((format!("a{i}"), ty.clone()));
+                return Ok(format!("a{i}"));
             }
         }
         Err(invalid(format!("unknown SQL column {name}")))
     }
 
-    fn expand(&mut self, qualifier: Option<&str>, out: &mut Schema) -> Result<usize> {
+    fn expand(&mut self, qualifier: Option<&str>, out: &mut Vec<String>) -> Result<usize> {
         let scope = self.scopes.last().unwrap();
         let mut matched = None;
         for (r, t) in scope.relations.iter().enumerate() {
@@ -188,25 +187,22 @@ impl Analysis<'_> {
                 continue;
             }
             matched = Some(r);
-            for (i, f) in t.fields.iter().enumerate() {
-                if metadata(&f.name).is_some() {
+            for (i, name) in t.fields.iter().enumerate() {
+                if metadata(name).is_some() {
                     continue;
                 }
                 if let Some(s) = t.source {
                     self.sources[s].mark(i)?;
                 }
-                if qualifier.is_some()
-                    || !scope.using.contains(&f.name)
-                    || !out.iter().any(|x| x.name == f.name)
-                {
-                    out.push(f.clone());
+                if qualifier.is_some() || !scope.using.contains(name) || !out.contains(name) {
+                    out.push(name.clone());
                 }
             }
         }
         matched.ok_or_else(|| invalid("unknown SQL wildcard source"))
     }
 
-    fn project(&mut self, items: &mut [SelectItem]) -> Result<Schema> {
+    fn project(&mut self, items: &mut [SelectItem]) -> Result<Vec<String>> {
         let mut fields = Vec::new();
         let mut aliases = Map::new();
         for item in items {
@@ -235,9 +231,11 @@ impl Analysis<'_> {
                 }
                 _ => return Err(invalid("unsupported SQL projection")),
             };
-            let ty = self.project_type(expr)?;
-            aliases.insert(name.clone(), (fields.len(), ty.clone()));
-            fields.push(Field::new(name, ty));
+            self.rewrite(expr)?;
+            // Both qualified and bare columns are now canonical identifiers.
+            self.complex |= !matches!(expr, Expr::Identifier(_));
+            aliases.insert(name.clone(), fields.len());
+            fields.push(name);
         }
         self.scopes.last_mut().unwrap().aliases = aliases;
         Ok(fields)
@@ -247,16 +245,18 @@ impl Analysis<'_> {
         self.scopes.last().is_some_and(|s| s.windows.contains(name))
     }
 
-    pub(super) fn analyze(&mut self, q: &mut Query) -> Result<Schema> {
+    /// Resolve dependencies and return projected names for enclosing queries.
+    /// The SQL validator types the complete view once.
+    pub(super) fn bind_query(&mut self, q: &mut Query) -> Result<Vec<String>> {
         let inherited = self.ctes.clone();
         if let Some(with) = &mut q.with {
             self.complex = true;
             if with.recursive {
-                return Err(invalid("RECURSIVE CTEs are forbidden in pipeline views"));
+                return Err(invalid("use a feedback loop instead of a RECURSIVE CTE"));
             }
             let mut local = Set::new();
             for cte in &mut with.cte_tables {
-                let mut fields = self.analyze(&mut cte.query)?;
+                let mut fields = self.bind_query(&mut cte.query)?;
                 rename_columns(&mut cte.alias, &mut fields)?;
                 let id = format!("t{}", self.ctes.len());
                 let name = std::mem::replace(&mut cte.alias.name, Ident::new(&id)).value;
@@ -267,7 +267,9 @@ impl Analysis<'_> {
             }
         }
         let SetExpr::Select(select) = q.body.as_mut() else {
-            return Err(invalid("SQL views require SELECT without UNION or data modification"));
+            return Err(invalid(
+                "SQL views require read-only SELECT. Use table spreads for UNION or UNION ALL",
+            ));
         };
         if select.into.is_some()
             || !q.locks.is_empty()

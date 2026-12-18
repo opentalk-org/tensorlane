@@ -10,7 +10,7 @@ PIPE = """type Record {
     key id: str
     b: bytes
 }
-let inputs = Record
+external inputs: Record
 """
 TABLE = "pipeline.tlane:inputs"
 

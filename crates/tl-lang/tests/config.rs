@@ -2,7 +2,21 @@ use tl_core::digest;
 use tl_lang::{Lock, Pin, lock, parse_manifest as parse, read_manifest as read};
 use tl_source::{InMemoryVfs, Vfs};
 
-const EXAMPLE: &str = include_str!("../../../docs/example/tl.toml");
+const EXAMPLE: &str = r#"
+[deps]
+utils = { git = "https://github.com/opentalk-org/utils", rev = "v1.4.0" }
+audio_prep = { git = "https://github.com/opentalk-org/audio_prep", rev = "v2", store = true }
+[python]
+requires = ">=3.12"
+lockfile = "uv.lock"
+[rust]
+toolchain = "1.86"
+lockfile = "Cargo.lock"
+profile = "release"
+[run]
+eval = { targets = ["pipeline.tlane:eval_report"] }
+quick = { targets = ["pipeline.tlane:data"], cache = "REFRESH pipeline.tlane:data" }
+"#;
 fn fixture() -> InMemoryVfs {
     let mut repo = InMemoryVfs::default();
     repo.add("tl.toml", EXAMPLE);
@@ -46,6 +60,7 @@ fn config_defaults_and_example() {
 #[test]
 fn tracked_config_rejects_machine_settings_and_unscoped_targets() {
     for src in [
+        "[run]\nx={targets=['a.tlane:events[Metric]']}",
         "[vars]",
         "[gc]",
         "[op.encode]",

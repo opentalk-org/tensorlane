@@ -1,4 +1,5 @@
-//! Store and caller identities, run provenance, logical inventory and retention data.
+//! Store, caller and run identities, Git provenance, inventory and retention data.
+//! Values and validation only. No Git or store access.
 #![forbid(unsafe_code)]
 use serde::{Deserialize, Serialize};
 use tl_core::{Error, Hash, Map, Result, Set, invalid};
@@ -30,6 +31,13 @@ impl std::fmt::Display for ArtifactId {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct GitRevision(String);
+
+/// Immutable source supplied to a preview. Neither form creates a run ref.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Preview {
+    Commit(GitRevision),
+    Tree(GitRevision),
+}
 
 impl GitRevision {
     pub fn parse(hex: &str) -> Result<Self> {

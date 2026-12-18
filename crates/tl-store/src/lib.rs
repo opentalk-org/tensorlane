@@ -1,13 +1,18 @@
-//! Logical artifacts, snapshots, publication and sync. The physical mapping stays private.
+//! Read logical artifacts, persist outputs, publish manifests and reclaim storage.
+//! Provider interfaces own storage, synchronization and exclusive deletion.
 #![doc = include_str!("../tests/boundaries.md")]
 #![forbid(unsafe_code)]
 use arrow_array::RecordBatch;
 use futures_core::Stream;
-use tl_catalog::{CommitManifest, Edit, Head, PinEntry, Publication, RefEdit, RefEntry, Scoped, Transfer};
+mod catalog;
+pub use catalog::{
+    Catalog, CommitManifest, Edit, Head, PinEntry, PlanningBase, Publication, RefEdit, RefEntry, Scoped,
+    Transfer,
+};
 use tl_core::{Map, Result, Set};
 use tl_graph::TargetPort;
 use tl_run::{ArtifactId, CommitId, GcPlan, LiveObjectGraph, Reclaimed, StoreId};
-use tl_work::{Destination, Scan, UnitReceipt};
+use tl_work::{Destination, PortReceipt, Scan};
 
 /// A scan is lazy. Polling the returned stream supplies backpressure.
 /// Return read errors on the stream, and end it after the first error.
@@ -24,12 +29,12 @@ pub trait ArtifactWriter: Sync {
         &self,
         destination: Destination,
         batches: impl Stream<Item = Result<RecordBatch>> + Send,
-    ) -> impl Future<Output = Result<UnitReceipt>> + Send;
+    ) -> impl Future<Output = Result<PortReceipt>> + Send;
 }
 
 /// Only the store owner can advance refs.
-/// Publish the immutable manifest durably before conditionally advancing
-/// the branch. A failed or partial run and head drift preserve a failed ref.
+/// Commit the immutable roots, terminal outcome, protections and conditional
+/// branch update in one catalog transaction. A failed or partial run and head drift preserve a failed ref.
 pub trait PublicationStore {
     fn publish(
         &self,
@@ -100,3 +105,18 @@ pub async fn apply_gc(store: &impl Maintenance, plan: GcPlan) -> Result<Reclaime
     };
     Ok(Reclaimed { deleted_bytes, release_runs: plan.release_runs })
 }
+
+mod db;
+mod owner;
+pub use db::DatabaseStats;
+pub use owner::Store;
+mod blobs;
+mod pages;
+mod payload;
+mod selections;
+pub use blobs::Blob;
+mod availability;
+mod data;
+mod history;
+pub use data::DenseWriter;
+pub use history::ReadSnapshot;

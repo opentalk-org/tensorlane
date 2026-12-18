@@ -1,4 +1,4 @@
-use super::{Repo, Result, Signature, basename, invalid, parent, repo_path, root, rstypes};
+use super::{Repo, Result, Signature, basename, invalid, parent, paths::resolve, root, rstypes};
 use quote::ToTokens;
 use syn::{
     Expr, Lit, LitStr, Meta,
@@ -7,7 +7,10 @@ use syn::{
 };
 
 pub(super) fn inspect(repo: &mut Repo<'_>, file: &str, symbol: &str) -> Result<Signature> {
-    repo.dependencies(file, "rust", &["Cargo.lock"])?;
+    let lock = repo.root_lock(file, "rust", "Cargo.lock")?;
+    if repo.vfs.contains(&lock) {
+        repo.manifest(&lock)?;
+    }
     let ast = source(repo, file)?;
     let mut dir = parent(file);
     loop {
@@ -29,7 +32,7 @@ fn crate_files(repo: &mut Repo<'_>, dir: &str) -> Result<()> {
         return Ok(());
     }
     let cargo = repo.manifest(&manifest)?;
-    dependencies(repo, dir, cargo)?;
+    dependencies(repo, &manifest, cargo)?;
     let lock = format!("{dir}Cargo.lock");
     if repo.vfs.contains(&lock) {
         repo.manifest(&lock)?;
@@ -46,21 +49,28 @@ fn crate_files(repo: &mut Repo<'_>, dir: &str) -> Result<()> {
     Ok(())
 }
 
-fn dependencies(repo: &mut Repo<'_>, dir: &str, value: &toml::Value) -> Result<()> {
+fn dependencies(repo: &mut Repo<'_>, manifest: &str, value: &toml::Value) -> Result<()> {
+    if let Some(items) = value.as_array() {
+        for item in items {
+            dependencies(repo, manifest, item)?;
+        }
+    }
     if let Some(table) = value.as_table() {
         for (key, val) in table {
-            if key == "path"
+            if matches!(key.as_str(), "path" | "build")
                 && let Some(path) = val.as_str()
             {
-                let rel = path.trim_start_matches("./").trim_end_matches('/');
-                let child = format!("{dir}{rel}");
-                if child.ends_with(".rs") {
+                let mut child = resolve(manifest, path)?;
+                if key == "build" || child.ends_with(".rs") {
                     source(repo, &child)?;
                 } else {
-                    crate_files(repo, &format!("{child}/"))?;
+                    if !child.is_empty() && !child.ends_with('/') {
+                        child.push('/');
+                    }
+                    crate_files(repo, &child)?;
                 }
             } else {
-                dependencies(repo, dir, val)?;
+                dependencies(repo, manifest, val)?;
             }
         }
     }
@@ -80,8 +90,7 @@ pub(super) fn source<'v>(repo: &mut Repo<'v>, file: &str) -> Result<&'v syn::Fil
             return Err(invalid(format!("{file}: {error}")));
         }
         for (path, code) in scan.files {
-            let path = repo_path(path.trim_start_matches("./"))?;
-            let child = format!("{}{path}", parent(file));
+            let child = resolve(file, &path)?;
             if code {
                 source(repo, &child)?;
             } else {
@@ -89,7 +98,9 @@ pub(super) fn source<'v>(repo: &mut Repo<'v>, file: &str) -> Result<&'v syn::Fil
             }
         }
         for module in scan.modules {
-            let dir = if matches!(basename(file), "lib.rs" | "main.rs" | "mod.rs" | "build.rs") {
+            let dir = if matches!(basename(file), "lib.rs" | "main.rs" | "mod.rs" | "build.rs")
+                || cargo_target(repo, file)
+            {
                 parent(file).to_owned()
             } else {
                 format!("{}/", file.trim_end_matches(".rs"))
@@ -102,6 +113,14 @@ pub(super) fn source<'v>(repo: &mut Repo<'v>, file: &str) -> Result<&'v syn::Fil
         }
     }
     Ok(ast)
+}
+
+// Cargo treats each direct child of these directories as a separate crate.
+fn cargo_target(repo: &Repo<'_>, file: &str) -> bool {
+    let dir = parent(file);
+    ["tests/", "benches/", "examples/", "src/bin/"].iter().any(|suffix| {
+        dir.strip_suffix(suffix).is_some_and(|base| repo.vfs.contains(&format!("{base}Cargo.toml")))
+    })
 }
 
 #[derive(Default)]

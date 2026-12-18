@@ -1,9 +1,0 @@
-# Copy to `tl.local.toml` (gitignored) for local-only wiring on this machine.
-# Never allowed on protected Git refs (`main`, `v*`).
-
-# Override target store if different from `./.tensorlane`:
-# store = "cluster:audio_tts"
-
-# Simultaneous local editing of a Git dependency repo:
-# [deps.override]
-# audio_prep = { path = "../audio_prep", store = "../audio_prep/.tensorlane" }

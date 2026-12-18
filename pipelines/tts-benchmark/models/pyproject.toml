@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools==81.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "models"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[tool.setuptools]
+packages = [
+  "models",
+  "models.audio",
+  "models.common",
+  "models.speech",
+  "models.speech.analysis",
+  "models.speech.tts",
+  "models.speech.tts.acoustic",
+  "models.speech.tts.cloning",
+  "models.speech.tts.codec",
+  "models.speech.tts.external",
+  "models.speech.tts.flow",
+  "models.speech.tts.multimodal",
+]
+package-dir = {models = "."}
+
+[tool.deptry.package_module_name_map]
+piper-tts = "piper"

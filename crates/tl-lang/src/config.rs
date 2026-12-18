@@ -1,93 +1,8 @@
 //! Strict tracked project configuration and offline verification of dependency pins.
 //! Machine overrides and store policies are deliberately absent from this schema.
+use super::{DependencyStore, Lock, Manifest};
 use crate::leaf::Sources;
-use serde::{Deserialize, Serialize};
-use tl_core::{Hash, Map, Result, digest, invalid, repo_path};
-use tl_source::Vfs;
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Manifest {
-    pub project: Project,
-    pub deps: Map<String, Dep>,
-    pub run: Map<String, Preset>,
-    pub python: Option<Python>,
-    pub rust: Option<Rust>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Project {
-    pub branch: String,
-    pub require_clean_git_refs: Vec<String>,
-}
-impl Default for Project {
-    fn default() -> Self {
-        Self { branch: "main".into(), require_clean_git_refs: vec!["main".into(), "v*".into()] }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Dep {
-    pub git: String,
-    pub rev: String,
-    pub store: Option<DependencyStore>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum DependencyStore {
-    Enabled(bool),
-    Named(String),
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Preset {
-    pub targets: Vec<String>,
-    pub branch: Option<String>,
-    pub cache: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Python {
-    pub requires: Option<String>,
-    #[serde(default = "uv_lock")]
-    pub lockfile: String,
-}
-fn uv_lock() -> String {
-    "uv.lock".into()
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Rust {
-    pub toolchain: Option<String>,
-    pub profile: Option<String>,
-    #[serde(default = "cargo_lock")]
-    pub lockfile: String,
-}
-fn cargo_lock() -> String {
-    "Cargo.lock".into()
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Lock {
-    #[serde(skip_serializing_if = "Map::is_empty")]
-    pub packages: Map<String, Hash>,
-    pub deps: Map<String, Pin>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Pin {
-    pub git: String,
-    pub rev: String,
-    pub sha: String,
-}
+use tl_core::{Hash, Result, digest, invalid, repo_path};
 
 fn slug(s: &str) -> bool {
     !s.is_empty()
@@ -114,7 +29,7 @@ fn store(s: &DependencyStore) -> bool {
     }
 }
 
-fn reference(name: &str) -> bool {
+pub fn reference(name: &str) -> bool {
     repo_path(name).is_ok()
         && !name.starts_with('-')
         && !name.contains("..")
@@ -129,17 +44,10 @@ fn target(s: &str) -> bool {
     let Some((path, name)) = s.split_once(':') else { return false };
     path.ends_with(".tlane")
         && repo_path(path).is_ok()
-        && name.split('.').all(|part| {
-            let ident = |id: &str| {
-                !id.is_empty()
-                    && !id.as_bytes()[0].is_ascii_digit()
-                    && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            };
-            ident(part)
-                || part
-                    .strip_suffix(']')
-                    .and_then(|s| s.split_once('['))
-                    .is_some_and(|(n, p)| ident(n) && ident(p))
+        && name.split('.').all(|id| {
+            !id.is_empty()
+                && !id.as_bytes()[0].is_ascii_digit()
+                && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
         })
 }
 
@@ -151,7 +59,7 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(src: &str, file: &str) -> R
     })
 }
 
-pub fn parse(src: &str) -> Result<Manifest> {
+pub(super) fn parse(src: &str) -> Result<Manifest> {
     let cfg: Manifest = decode(src, "tl.toml")?;
     if !reference(&cfg.project.branch)
         || cfg.project.require_clean_git_refs.iter().any(|g| g.is_empty() || glob::Pattern::new(g).is_err())
@@ -186,10 +94,7 @@ pub fn parse(src: &str) -> Result<Manifest> {
     Ok(cfg)
 }
 
-pub fn lock(vfs: &dyn Vfs, cfg: &Manifest) -> Result<Lock> {
-    lock_in(&Sources::new(vfs)?, cfg)
-}
-fn lock_in(vfs: &Sources<'_>, cfg: &Manifest) -> Result<Lock> {
+pub(super) fn lock_in(vfs: &Sources<'_>, cfg: &Manifest) -> Result<Lock> {
     if cfg.deps.is_empty() && !vfs.contains("tl.lock") {
         return Ok(Lock::default());
     }
@@ -249,11 +154,6 @@ fn packages(vfs: &Sources<'_>, file: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn read(vfs: &dyn Vfs) -> Result<Manifest> {
-    let sources = Sources::new(vfs)?;
-    let modules = if sources.contains("tl.toml") { Map::new() } else { crate::index::parse_in(&sources)?.0 };
-    read_in(&sources, &modules)
-}
 pub(crate) fn read_in(vfs: &Sources<'_>, modules: &crate::index::Modules) -> Result<Manifest> {
     for path in vfs.paths() {
         if matches!(path.rsplit('.').next(), Some("tlane" | "py" | "pyi" | "rs" | "toml" | "lock"))
@@ -286,18 +186,90 @@ pub(crate) fn read_in(vfs: &Sources<'_>, modules: &crate::index::Modules) -> Res
     Ok(cfg)
 }
 
-/// Record manifest semantics, excluding comments and ordinary Python code.
-pub fn package_hash(vfs: &dyn Vfs, name: &str) -> Result<Hash> {
-    package_hash_in(&Sources::new(vfs)?, name)
-}
-fn package_hash_in(vfs: &Sources<'_>, name: &str) -> Result<Hash> {
+pub(super) fn package_hash_in(vfs: &Sources<'_>, name: &str) -> Result<Hash> {
     repo_path(name)?;
     let text = if name.ends_with(".py") {
-        crate::leaf::script(vfs.text(name)?)?
+        crate::leaf::script(name, vfs.text(name)?)?
     } else {
         let table = vfs.toml(name)?;
-        crate::leaf::validate_manifest(table)?;
+        crate::leaf::validate_manifest(name, table)?;
         table.to_string()
     };
     Ok(digest("package-manifest", [text]))
+}
+
+// Nested manifests share a parent lock only if the workspace includes them.
+// Walk ancestors instead of comparing every manifest against every other one.
+fn member(vfs: &Sources<'_>, parent: &str, name: &str, child: &str) -> Result<bool> {
+    let path = format!("{parent}{name}");
+    if !vfs.contains(&path) {
+        return Ok(false);
+    }
+    let table = vfs.toml(&path)?;
+    let owner = if name == "Cargo.toml" { Some(table) } else { table.get("tool").and_then(|t| t.get("uv")) };
+    let Some(ws) = owner.and_then(|t| t.get("workspace")) else { return Ok(false) };
+    let matches = |key| -> Result<bool> {
+        let Some(globs) = ws.get(key).and_then(toml::Value::as_array) else { return Ok(false) };
+        for g in globs {
+            let pattern = g.as_str().ok_or_else(|| invalid("invalid workspace pattern"))?;
+            let glob = glob::Pattern::new(pattern.trim_end_matches('/'))
+                .map_err(|_| invalid("invalid workspace pattern"))?;
+            if glob.matches_with(
+                child,
+                glob::MatchOptions { require_literal_separator: true, ..glob::MatchOptions::new() },
+            ) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    Ok(matches("members")? && !matches("exclude")?)
+}
+
+pub(super) fn workspace<'a>(vfs: &Sources<'_>, dir: &'a str, name: &str) -> Result<Option<&'a str>> {
+    let child = dir.trim_end_matches('/');
+    for (i, _) in dir.match_indices('/').rev() {
+        let end = dir[..i].rfind('/').map_or(0, |j| j + 1);
+        if end == 0 && dir.starts_with('@') {
+            break;
+        }
+        if member(vfs, &dir[..end], name, &child[end..])? {
+            return Ok(Some(&dir[..end]));
+        }
+    }
+    Ok(None)
+}
+
+fn output_for(vfs: &Sources<'_>, cfg: &Manifest, path: &str) -> Result<Option<String>> {
+    let (dir, name) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
+    if name.ends_with(".py") {
+        return Ok(Some(format!("{path}.lock")));
+    }
+    if workspace(vfs, dir, name)?.is_some() {
+        return Ok(None);
+    }
+    let output = match (dir, name) {
+        ("", "Cargo.toml") => cfg.rust.as_ref().map_or_else(|| "Cargo.lock".into(), |r| r.lockfile.clone()),
+        ("", _) => cfg.python.as_ref().map_or_else(|| "uv.lock".into(), |p| p.lockfile.clone()),
+        (_, "Cargo.toml") => format!("{dir}Cargo.lock"),
+        _ => format!("{dir}uv.lock"),
+    };
+    Ok(Some(output))
+}
+
+/// Ordinary Python edits never require a new lock, only changes to the PEP 723 header do.
+pub(super) fn packages_in(vfs: &Sources<'_>, cfg: &Manifest) -> Result<super::PackageInputs> {
+    let mut inputs = super::PackageInputs::default();
+    for file in vfs.paths().filter(|p| !p.starts_with('@')) {
+        let name = file.rsplit('/').next().unwrap();
+        if matches!(name, "pyproject.toml" | "Cargo.toml")
+            || (file.ends_with(".py") && vfs.text(file)?.lines().any(|s| s == "# /// script"))
+        {
+            inputs.hashes.insert(file.clone(), package_hash_in(vfs, file)?);
+            if let Some(output) = output_for(vfs, cfg, file)? {
+                inputs.outputs.insert(file.clone(), output);
+            }
+        }
+    }
+    Ok(inputs)
 }

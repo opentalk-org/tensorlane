@@ -1,4 +1,7 @@
-use super::{Binding, Error, Expr, Field, Item, Kind, Layout, Parser, Result, Schema, TypeSpec, lex, lexer};
+use super::{
+    Binding, Error, Expr, ExternalSchema, Field, Item, Kind, Layout, Parser, Result, Schema, TypeSpec, lex,
+    lexer,
+};
 
 pub(super) fn primitive(name: &str) -> Option<TypeSpec> {
     use TypeSpec::{Blob, Bool, Bytes, Float, Int, Str, Tensor, Timestamp};
@@ -26,6 +29,8 @@ fn reserved(name: &str) -> bool {
                 | "pkg"
                 | "type"
                 | "let"
+                | "external"
+                | "extend"
                 | "temp"
                 | "op"
                 | "actor"
@@ -35,6 +40,8 @@ fn reserved(name: &str) -> bool {
                 | "loop"
                 | "until"
                 | "stream"
+                | "broadcast"
+                | "latest"
                 | "sql"
                 | "secret"
                 | "key"
@@ -50,8 +57,7 @@ fn reserved(name: &str) -> bool {
 impl<'s> Parser<'s> {
     pub(super) fn new(src: &'s str) -> Result<Self> {
         let tokens: Vec<_> = lex(src)?.into_iter().filter(|t| t.kind != Kind::Comment).collect();
-        let type_names = tokens.windows(2).filter(|w| w[0].text == "type").map(|w| w[1].text).collect();
-        Ok(Self { src, tokens, pos: 0, depth: 0, layout: Layout::default(), type_names })
+        Ok(Self { src, tokens, pos: 0, depth: 0, layout: Layout::default() })
     }
     pub(super) fn look(&self, n: usize) -> &'s str {
         self.tokens.get(self.pos + n).map_or("", |t| t.text)
@@ -100,7 +106,7 @@ impl<'s> Parser<'s> {
         }
         self.ident()
     }
-    fn string(&mut self) -> Result<String> {
+    pub(super) fn string(&mut self) -> Result<String> {
         let value = serde_json::from_str(self.peek()).map_err(|_| self.err("expected quoted path"))?;
         self.pos += 1;
         Ok(value)
@@ -140,6 +146,20 @@ impl<'s> Parser<'s> {
         }
         if !top {
             return Err(self.err("expected let, op, actor or return in body"));
+        }
+        if self.eat("external") {
+            let name = self.name()?;
+            self.expect(":")?;
+            let schema = if self.peek() == "{" {
+                self.block()?;
+                let fields = self.fields()?;
+                self.expect("}")?;
+                ExternalSchema::Inline(fields)
+            } else {
+                let first = self.name()?;
+                ExternalSchema::Named(self.dotted(first)?)
+            };
+            return Ok(Item::External(name, schema));
         }
         if self.eat("import") {
             let path = self.string()?;
@@ -194,7 +214,7 @@ impl<'s> Parser<'s> {
         }
         if self.eat("fn") {
             let name = self.name()?;
-            let args = self.names()?;
+            let args = self.names(None)?;
             let (body, result) = self.body(&args)?;
             return Ok(Item::Fn(name, args, body, result.ok_or_else(|| self.err("missing fn return"))?));
         }
@@ -244,7 +264,7 @@ impl<'s> Parser<'s> {
         self.expect("}")?;
         Ok((items, result))
     }
-    fn names(&mut self) -> Result<Vec<String>> {
+    fn names(&mut self, mut variants: Option<&mut Vec<String>>) -> Result<Vec<String>> {
         let start = self.at();
         self.expect("(")?;
         let mut names = vec![];
@@ -252,6 +272,12 @@ impl<'s> Parser<'s> {
             let name = self.name()?;
             if names.contains(&name) {
                 return Err(self.err(&format!("duplicate name {name}")));
+            }
+            if let Some(types) = variants.as_mut()
+                && self.eat(":")
+            {
+                let first = self.name()?;
+                types.push(self.dotted(first)?);
             }
             names.push(name);
             if !self.eat(",") {
@@ -262,8 +288,12 @@ impl<'s> Parser<'s> {
         Ok(names)
     }
     pub(super) fn binding(&mut self, temp: bool) -> Result<Binding> {
+        let mut variants = vec![];
         let (names, ty) = if self.peek() == "(" {
-            let names = self.names()?;
+            let names = self.names(Some(&mut variants))?;
+            if !variants.is_empty() && variants.len() != names.len() {
+                return Err(self.err("type every union binding or leave every positional binding untyped"));
+            }
             if names.len() < 2 {
                 return Err(self.err("expected at least two bindings"));
             }
@@ -273,7 +303,7 @@ impl<'s> Parser<'s> {
         };
         self.expect("=")?;
         let value = self.expr()?;
-        Ok(Binding { names, ty, temp, value })
+        Ok(Binding { names, variants, ty, temp, value })
     }
 
     fn ty(&mut self, nested: bool) -> Result<TypeSpec> {
@@ -320,7 +350,6 @@ impl<'s> Parser<'s> {
         let mut fields = Schema::new();
         loop {
             self.line();
-            let start = self.pos;
             let key = self.eat("key");
             let name = self.name()?;
             if fields.iter().any(|f| f.name == name) {
@@ -328,12 +357,6 @@ impl<'s> Parser<'s> {
             }
             self.expect(":")?;
             let ty = self.ty(false)?;
-            // Typed computed columns and editable fields share the `id: T`
-            // prefix. The following '=' belongs to a column binding.
-            if !fields.is_empty() && !key && self.peek() == "=" {
-                self.pos = start;
-                break;
-            }
             fields.push(Field { name, key, ty });
             self.eat(",");
             if self.peek() != "key" && self.look(1) != ":" {

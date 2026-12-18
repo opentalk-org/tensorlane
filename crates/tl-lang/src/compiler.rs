@@ -1,34 +1,77 @@
 use super::{
-    ActorId, Args, Binding, DesiredGraph, Expr, Field, Hash, Index, InputRef, Item, Map, NodeId, OpKind,
-    OpNode, PersistMode, PortRef, Result, Schema, Set, SourceMap, TypeSpec, codegen, config, invalid, key,
-    leaf, parse_in, query, split, value,
+    ActorId, Binding, DesiredGraph, Expr, Field, Hash, Index, InputRef, Item, Map, NodeId, OpKind, OpNode,
+    PersistMode, PortRef, Result, Schema, Set, SourceMap, SqlLogicalValidator, TypeSpec, codegen, config,
+    invalid, key, leaf, split,
 };
 pub(crate) fn build(
     vfs: &leaf::Sources<'_>,
-    sql: query::Validation<'_>,
-) -> Result<(DesiredGraph, SourceMap)> {
-    let (modules, offsets) = parse_in(vfs)?;
+    sql: &dyn SqlLogicalValidator,
+    out: &mut crate::Diagnostics,
+    lint: bool,
+) -> Result<tl_graph::Compilation> {
+    let (modules, offsets) = crate::index::parse_diagnostics(vfs, out)?;
+    vfs.ensure_current()?;
     let cfg = config::read_in(vfs, &modules)?;
+    vfs.ensure_current()?;
     for (p, s) in codegen::generate_in(vfs, &modules)? {
         if vfs.text(&p).ok() != Some(s.as_str()) {
-            return Err(invalid(format!("stale {p}, run tl check --codegen")));
+            out.error(&p, 0, "stale-types", invalid(format!("stale {p}, run tl check --codegen")));
         }
     }
-    leaf::validate_in(vfs)?;
-    let idx = Index::new(vfs, &modules, &cfg)?;
+    out.finish_phase()?;
+    leaf::validate_in(vfs, out)?;
+    let idx = Index::new(vfs, &modules, &cfg, out)?;
     idx.check_functions()?;
-    let mut c = Compiler { idx, sql, ..Default::default() };
+    let mut c = Compiler {
+        idx,
+        sql,
+        graph: DesiredGraph::default(),
+        map: SourceMap::default(),
+        sites: Vec::new(),
+        rules: Vec::new(),
+        batch_limits: Map::new(),
+        exports: Map::new(),
+        active: Set::new(),
+        macros: Set::new(),
+        scopes: 0,
+        owners: Map::new(),
+        origins: Map::new(),
+        masks: Map::new(),
+    };
+    c.rules = c.tune_rules(&modules)?;
+    // Declare external roots before resolving forward and cross-file references.
     for (file, items) in &modules {
         for item in items {
-            match item {
-                Item::Let(b) => c.check_binding(file, b)?,
-                Item::Op(n, ..) => {
-                    c.operation(file, n)?;
-                }
-                _ => (),
+            if let Item::External(name, schema) = item
+                && let Err(e) = c.external(file, name, schema)
+            {
+                out.error(file, offsets.get(&key(file, name)).copied().unwrap_or(0), "schema", e);
             }
         }
     }
+    out.finish_phase()?;
+    for (file, items) in &modules {
+        for item in items {
+            vfs.ensure_current()?;
+            let (name, result) = match item {
+                Item::Let(b) => (&b.names[0], c.check_binding(file, b)),
+                Item::Op(n, ..) => (n, c.operation(file, n).map(|_| ())),
+                _ => continue,
+            };
+            if let Err(error) = result {
+                if !lint {
+                    return Err(error);
+                }
+                let site = key(file, name);
+                out.error(file, offsets.get(&site).copied().unwrap_or_default(), "binding", error);
+                // Failed recursion must not cause spurious cycles at later roots.
+                c.active.clear();
+                c.macros.clear();
+            }
+        }
+    }
+    out.finish_phase()?;
+    vfs.ensure_current()?;
     for (file, syms) in &c.idx.symbols {
         if !modules.contains_key(file) {
             continue;
@@ -44,21 +87,30 @@ pub(crate) fn build(
             }
         }
     }
-    c.tune(&modules)?;
+    c.tune()?;
     c.map.tables.retain(|p, _| modules.contains_key(split(p).0));
-    Ok((c.graph, c.map))
+    crate::diagnostics::presets(&cfg, &c.map, vfs, out)?;
+    if lint {
+        crate::lint::check(vfs, &modules, &c, &offsets, out)?;
+    }
+    Ok(tl_graph::Compilation { graph: c.graph, names: c.map })
 }
-#[derive(Default)]
 pub struct Compiler<'a> {
     pub idx: Index,
     pub graph: DesiredGraph,
     pub map: SourceMap,
     pub sites: Vec<Site>,
+    pub rules: Vec<crate::tune::Rule>,
+    pub batch_limits: Map<NodeId, u32>,
+    pub exports: Map<String, String>,
     pub active: Set<String>,
-    pub sql: query::Validation<'a>,
+    pub sql: &'a dyn SqlLogicalValidator,
     pub macros: Set<String>,
     pub scopes: usize,
     pub owners: Map<String, Set<NodeId>>,
+    // Alignment is a property of bindings. Independent sources may share a storage hash.
+    pub origins: Map<String, String>,
+    pub masks: Map<String, String>,
 }
 pub struct Site {
     pub file: String,
@@ -87,18 +139,17 @@ pub fn physical(file: &str) -> &str {
     file.split('\0').next().unwrap()
 }
 impl Compiler<'_> {
+    pub fn origin<'a>(&'a self, table: &'a str) -> &'a str {
+        self.origins.get(table).map(String::as_str).unwrap_or(table)
+    }
+
+    pub fn alias(&mut self, table: &str, parent: &str) {
+        self.origins.insert(table.into(), self.origin(parent).into());
+    }
+
     fn check_binding(&mut self, file: &str, b: &Binding) -> Result<()> {
-        if let Ok(v) = self.literal(file, &b.value)
-            && !v.is_array()
-            && !v.is_object()
-        {
-            if b.ty.as_ref().is_some_and(|t| !value::check(&v, t)) {
-                return Err(invalid(format!("type mismatch {}", key(file, &b.names[0]))));
-            }
-            return Ok(());
-        }
         if matches!(&b.value,Expr::Call(n,_) if n=="secret") {
-            self.arg(file, &b.value, &TypeSpec::Str, "secret", &mut Args::default())?;
+            self.constant(file, &b.value, &TypeSpec::Str)?;
             return Ok(());
         }
         for name in &b.names {
@@ -138,7 +189,7 @@ impl Compiler<'_> {
             return Err(invalid(format!("undefined table {k}")));
         };
         self.base(k, &b)?;
-        if let Expr::Table { cols, .. } = b.value {
+        if let Expr::Extend { cols, .. } = b.value {
             for col in cols {
                 self.column(k, &col.names[0])?;
             }
@@ -149,28 +200,45 @@ impl Compiler<'_> {
         if self.map.tables.contains_key(k) {
             return Ok(());
         }
+        if b.names.iter().any(|name| self.active.contains(&key(split(k).0, name))) {
+            return Err(invalid(format!("dependency cycle at {k}")));
+        }
         if self.active.len() > 128 || !self.active.insert(k.into()) {
             return Err(invalid(format!("dependency cycle at {k}")));
         }
         let (file, _) = split(k);
-        if let Expr::Call(n, args) = &b.value
-            && let Some(Item::Fn(..)) = self.idx.defs.get(&self.idx.resolve(file, n))
+        let source = b.value.source();
+        if let Expr::Call(n, _) = source
+            && let full = self.idx.resolve(file, n)
+            && let Some(Item::Fn(..)) = self.idx.defs.get(&full)
         {
-            self.expand(file, n, args, b)?;
+            if !b.variants.is_empty() {
+                return Err(invalid("typed alternatives require a record union result"));
+            }
+            self.expand(file, &full, b)?;
+        } else if let Expr::Call(op, args) = source
+            && b.names.len() > 1
+        {
+            self.bind_outputs(file, op, args, b)?;
         } else {
             if b.names.len() != 1 {
                 return Err(invalid("expected a tuple from fn"));
             }
-            let mut t = self.source(k, &b.value, b, None)?;
-            if let Expr::Table { cols, .. } = &b.value {
-                for col in cols {
-                    if col.names.iter().any(|n| t.columns.contains_key(n)) {
-                        return Err(invalid(format!("duplicate column in {k}")));
-                    }
-                }
-            }
+            let mut t = self.source(k, source, b)?;
             t.ephemeral |= b.temp;
             self.map.tables.insert(k.into(), t);
+        }
+        if let Expr::Extend { cols, .. } = &b.value {
+            let t = &self.map.tables[k];
+            if b.names.len() != 1 || (t.row.port.is_none() && self.graph.nodes[&t.row.node].outputs.len() > 1)
+            {
+                return Err(invalid("extend requires a single table. Bind each output before extending it"));
+            }
+            for name in cols.iter().flat_map(|c| &c.names) {
+                if t.columns.contains_key(name) {
+                    return Err(invalid(format!("duplicate column {k}.{name}")));
+                }
+            }
         }
         self.active.remove(k);
         Ok(())
@@ -183,7 +251,7 @@ impl Compiler<'_> {
             self.table(k)?;
         }
         if !self.map.tables[k].columns.contains_key(name) {
-            let Some(Item::Let(Binding { value: Expr::Table { cols, .. }, .. })) = item else {
+            let Some(Item::Let(Binding { value: Expr::Extend { cols, .. }, .. })) = item else {
                 return Err(invalid(format!("undefined column {k}.{name}")));
             };
             let col = cols
@@ -198,8 +266,9 @@ impl Compiler<'_> {
             let Expr::Call(op, args) = &col.value else {
                 return Err(invalid(format!("expected op call at {site}")));
             };
-            let node = self.call(&site, op, args, Some(domain), None)?;
-            if node.outputs.len() != col.names.len() {
+            let node = self.call(&site, op, args, Some((self.origin(k).into(), domain)))?;
+            if node.outputs.len() != col.names.len() || node.outputs.values().any(|schema| schema.len() != 1)
+            {
                 return Err(invalid(format!("wrong output count at {site}")));
             }
             let outputs = node.outputs.clone();

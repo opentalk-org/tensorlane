@@ -11,20 +11,21 @@ pub(super) fn inspect(repo: &mut Repo<'_>, file: &str, symbol: &str) -> Result<S
 }
 
 pub(super) struct Module {
-    suite: ast::Suite,
+    pub(super) suite: ast::Suite,
     metadata: Option<toml::Value>,
-    parts: Vec<Part>,
+    pub(super) parts: Vec<Part>,
     imports: Vec<Import>,
+    ban: Option<&'static str>,
 }
-struct Part {
+pub(super) struct Part {
     label: Option<String>,
     hash: Hash,
-    refs: Set<String>,
+    pub(super) refs: Set<String>,
 }
 
 pub(super) fn parse(src: &str, file: &str) -> Result<Module> {
     let suite = ast::Suite::parse(src, file).map_err(|e| invalid(format!("{file}: {e}")))?;
-    let metadata = script_metadata(src).map_err(|e| e.context(file))?;
+    let metadata = script_metadata(file, src).map_err(|e| e.context(file))?;
     let mut scan = Scan::default();
     let mut parts = Vec::with_capacity(suite.len());
     for stmt in &suite {
@@ -39,13 +40,29 @@ pub(super) fn parse(src: &str, file: &str) -> Result<Module> {
         scan.visit_stmt(stmt.clone());
         parts.push(Part { label, hash, refs: std::mem::take(&mut scan.refs) });
     }
-    if let Some(reason) = scan.ban {
-        return Err(invalid(format!("{file}: {reason}")));
+    for import in &scan.imports {
+        import.directory(file)?;
     }
-    Ok(Module { suite, metadata, parts, imports: scan.imports })
+    Ok(Module { suite, metadata, parts, imports: scan.imports, ban: scan.ban })
 }
 
 impl Module {
+    pub(super) fn check_script(&self, repo: &mut Repo<'_>, file: &str) -> Result<()> {
+        if let Some(script) = &self.metadata {
+            let script_lock = format!("{file}.lock");
+            if repo.vfs.contains(&script_lock) {
+                repo.python_lock(&script_lock, Some(script))?;
+            } else if script
+                .get("dependencies")
+                .and_then(toml::Value::as_array)
+                .is_some_and(|deps| !deps.is_empty())
+            {
+                return Err(invalid(format!("{file} script requires a lock, use tl check --update-lock")));
+            }
+        }
+        Ok(())
+    }
+
     fn fingerprint(&self, symbol: Option<&str>) -> Result<Hash> {
         let metadata = self.metadata.as_ref().map(ToString::to_string).unwrap_or_default();
         let mut code = vec![metadata.as_str()];
@@ -79,20 +96,19 @@ pub(super) fn module<'v>(repo: &mut Repo<'v>, file: &str, symbol: Option<&str>) 
     if !repo.seen.insert(file.into()) {
         return Ok(source);
     }
-    repo.dependencies(file, "python", &["uv.lock", "pyproject.toml"])?;
+    if let Some(reason) = source.ban {
+        return Err(invalid(format!("{file}: {reason}")));
+    }
     if matches!(basename(file), "_types.py" | "_types.pyi") {
         pytypes::records(repo, &source.suite)?;
     }
-    if let Some(script) = &source.metadata {
-        let script_lock = format!("{file}.lock");
-        if repo.vfs.contains(&script_lock) {
-            repo.python_lock(&script_lock)?;
-        } else if script
-            .get("dependencies")
-            .and_then(toml::Value::as_array)
-            .is_some_and(|deps| !deps.is_empty())
-        {
-            return Err(invalid(format!("{file} script requires a lock, use tl check --update-lock")));
+    // Imported helpers run in the entry point's interpreter. They cannot
+    // contribute packages from an unrelated project or script environment.
+    if symbol.is_some() {
+        if source.metadata.is_some() {
+            source.check_script(repo, file)?;
+        } else {
+            repo.python_project(file)?;
         }
     }
     repo.record(file, source.fingerprint(symbol).map_err(|e| e.context(file))?);
@@ -113,18 +129,18 @@ impl Fold<TextRange> for Strip {
     }
 }
 
-pub fn metadata(src: &str) -> Result<String> {
-    Ok(script_metadata(src)?.map(|s| s.to_string()).unwrap_or_default())
+pub fn metadata(file: &str, src: &str) -> Result<String> {
+    Ok(script_metadata(file, src)?.map(|s| s.to_string()).unwrap_or_default())
 }
 
-fn script_metadata(src: &str) -> Result<Option<toml::Value>> {
+fn script_metadata(file: &str, src: &str) -> Result<Option<toml::Value>> {
     let mut body = String::new();
     let mut inside = false;
     for line in src.lines() {
         if inside {
             if line == "# ///" {
                 let value: toml::Value = crate::config::decode(&body, "PEP 723")?;
-                validate_manifest(&value)?;
+                validate_manifest(file, &value)?;
                 return Ok(Some(value));
             }
             body.push_str(line.strip_prefix('#').ok_or_else(|| invalid("bad PEP 723 script block"))?);
@@ -200,6 +216,14 @@ impl Visitor for Scan {
     fn visit_withitem(&mut self, item: ast::WithItem) {
         self.visit_expr(item.context_expr);
     }
+    fn visit_comprehension(&mut self, clause: ast::Comprehension) {
+        // RustPython's default visitor skips the clauses after the result expression.
+        self.visit_expr(clause.iter);
+        self.visit_expr(clause.target);
+        for condition in clause.ifs {
+            self.visit_expr(condition);
+        }
+    }
 }
 
 struct Import {
@@ -209,17 +233,29 @@ struct Import {
 }
 
 impl Import {
-    fn load(&self, repo: &mut Repo<'_>, file: &str) -> Result<()> {
-        let top = self.module.split('.').next().unwrap_or_default();
-        if matches!(top, "importlib" | "runpy" | "imp") {
-            return Err(invalid("dynamic Python imports are forbidden"));
-        }
+    fn directory<'a>(&self, file: &'a str) -> Result<&'a str> {
         let mut dir = if self.level == 0 { root(file) } else { parent(file) };
         for _ in 1..self.level {
             if dir == root(file) {
                 return Err(invalid(format!("{file}: relative import escapes repository")));
             }
             dir = parent(dir.trim_end_matches('/'));
+        }
+        Ok(dir)
+    }
+
+    fn load(&self, repo: &mut Repo<'_>, file: &str) -> Result<()> {
+        let top = self.module.split('.').next().unwrap_or_default();
+        if matches!(top, "importlib" | "runpy" | "imp") {
+            return Err(invalid("dynamic Python imports are forbidden"));
+        }
+        let dir = self.directory(file)?;
+        // A relative import also executes the base package initializers.
+        for (i, _) in dir.match_indices('/').filter(|(i, _)| *i >= root(file).len()) {
+            let init = format!("{}/__init__.py", &dir[..i]);
+            if repo.vfs.contains(&init) {
+                module(repo, &init, None)?;
+            }
         }
         let parts = self.module.split('.').filter(|m| !m.is_empty()).collect::<Vec<_>>();
         let mut prefix = dir.to_owned();

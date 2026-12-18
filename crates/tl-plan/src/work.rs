@@ -1,14 +1,11 @@
-use super::{CacheRule, PlanReport, PlanRequest, RetrySpec};
-use ComputeShape::{Expand1ToN, ManyToMany, Map1To1, Reduce, Source};
-use tl_core::Set;
-use tl_graph::{ActorId, Arg, ComputeShape, InputSpec, NodeId, OpKind, OpNode};
-use tl_run::ArtifactId;
-use tl_work::{
-    ChunkVersion, MaskSpec, NodePlanState, Pricing, Reason, ResolvedNode, RowFilter, SliceAction, StageWork,
-    UnitKey, WorkKind, WorkVolume,
-};
+use super::{CacheRule, PlanReport, RetrySpec};
+use ComputeShape::Map1To1;
+use tl_catalog::{Pricing, ResolvedNode};
+use tl_core::{Map, Set};
+use tl_graph::{ActorId, ComputeShape, InputSpec, NodeId, OpKind, OpNode};
+use tl_work::{MaskSpec, RowFilter, SliceAction, StageWork, WorkKind, WorkVolume};
 
-pub fn required_actors(n: &OpNode) -> Set<ActorId> {
+pub(crate) fn required_actors(n: &OpNode) -> Set<ActorId> {
     let mut ids = n.actors.iter().cloned().collect::<Set<_>>();
     if let OpKind::Loop { body, .. } = &n.kind {
         for op in body.nodes.values() {
@@ -17,103 +14,83 @@ pub fn required_actors(n: &OpNode) -> Set<ActorId> {
     }
     ids
 }
-pub fn supports_follow(n: &OpNode) -> bool {
-    match &n.kind {
-        OpKind::Sql(s) => s.incremental,
-        OpKind::Loop { .. } => false,
-        OpKind::Compute { shape: Reduce, call, .. } => call
-            .args
-            .values()
-            .any(|a| matches!(a,Arg::Stream(_,opts) if opts.contains_key("by")||opts.contains_key("count"))),
-        _ => true,
-    }
-}
-pub fn changes_rows(n: &OpNode) -> bool {
-    !matches!(
-        n.kind,
-        OpKind::Input(InputSpec::Inline(_) | InputSpec::Editable) | OpKind::Compute { shape: Map1To1, .. }
-    )
+pub(crate) fn changes_rows(n: &OpNode) -> bool {
+    n.routes_alternatives()
+        || !matches!(
+            n.kind,
+            OpKind::Input(InputSpec::Inline(_) | InputSpec::Editable | InputSpec::External { .. })
+                | OpKind::Compute { shape: Map1To1, .. }
+        )
 }
 
-pub fn unavailable(prev: &ResolvedNode, missing: &Set<ArtifactId>) -> bool {
-    prev.ready.values().any(|a| missing.contains(a))
-        || prev.checkpoints.values().any(|cp| missing.contains(&cp.state))
-        || prev.tables.values().any(|t| {
-            !t.blob_refs.is_disjoint(missing)
-                || t.retained_chunks().any(|c| {
-                    c.artifact.as_ref().is_some_and(|a| missing.contains(a))
-                        || c.mask.as_ref().is_some_and(|m| missing.contains(m))
-                        || c.overlay
-                            .as_ref()
-                            .is_some_and(|o| missing.contains(&o.mask) || missing.contains(&o.delta))
-                })
-        })
+/// Retain only the ordered actions after the last whole-table rollback.
+#[derive(Default)]
+pub(crate) struct Slices {
+    pub(crate) clear: bool,
+    actions: Vec<SliceAction>,
 }
 
-pub fn refresh(cache: &[CacheRule], id: &NodeId, generator_overlay: bool) -> MaskSpec {
-    let mut actions = vec![];
-    for rule in cache {
-        match rule {
-            CacheRule::Refresh(n, expr) if n == id => {
-                actions.push(SliceAction::Refresh(expr.as_deref().unwrap_or("TRUE").into()));
-            }
-            CacheRule::Unrefresh(n, Some(expr)) if n == id => {
-                actions.push(SliceAction::Unrefresh(expr.clone()));
-            }
-            CacheRule::Unrefresh(n, None) if n == id => {
-                actions.clear();
-                // Flat overlays can be dropped directly in metadata. Generators
-                // also need the saved parent ranges restored by the stage.
-                if generator_overlay {
-                    actions.push(SliceAction::Unrefresh("TRUE".into()));
-                }
-            }
-            _ => (),
+impl Slices {
+    pub(crate) fn mask(mut self, restore_base: bool) -> MaskSpec {
+        if restore_base {
+            self.actions.insert(0, SliceAction::Unrefresh("TRUE".into()));
         }
+        if self.actions.is_empty() { MaskSpec::None } else { MaskSpec::PushdownSql(self.actions) }
     }
-    if actions.is_empty() { MaskSpec::None } else { MaskSpec::PushdownSql(actions) }
 }
 
-pub fn stage_for(
-    req: &PlanRequest,
+#[derive(Default)]
+pub(crate) struct Refreshes {
+    clear_all: bool,
+    nodes: Map<NodeId, Slices>,
+}
+
+impl Refreshes {
+    pub(crate) fn new(cache: &[CacheRule]) -> Self {
+        let mut index = Self::default();
+        for rule in cache {
+            match rule {
+                CacheRule::UnrefreshAll => {
+                    index.clear_all = true;
+                    index.nodes.clear();
+                }
+                CacheRule::Refresh(id, predicate) => {
+                    let sql = predicate.as_deref().unwrap_or("TRUE");
+                    index.nodes.entry(id.clone()).or_default().actions.push(SliceAction::Refresh(sql.into()));
+                }
+                CacheRule::Unrefresh(id, Some(sql)) => {
+                    index
+                        .nodes
+                        .entry(id.clone())
+                        .or_default()
+                        .actions
+                        .push(SliceAction::Unrefresh(sql.clone()));
+                }
+                CacheRule::Unrefresh(id, None) => {
+                    index.nodes.insert(id.clone(), Slices { clear: true, actions: vec![] });
+                }
+                _ => {}
+            }
+        }
+        index
+    }
+
+    pub(crate) fn take(&mut self, id: &NodeId) -> Slices {
+        let mut slices = self.nodes.remove(id).unwrap_or_default();
+        slices.clear |= self.clear_all;
+        slices
+    }
+}
+
+pub(crate) fn stage_for(
+    retry: Option<&RetrySpec>,
     node: &OpNode,
     state: &ResolvedNode,
     mask: MaskSpec,
-    mut chunks: Vec<ChunkVersion>,
-    waiting: Vec<NodeId>,
+    work: WorkKind,
+    volume: WorkVolume,
 ) -> StageWork {
-    let dynamic = !waiting.is_empty();
-    if !dynamic
-        && matches!(mask, MaskSpec::None)
-        && matches!(node.kind, OpKind::Compute { shape: Map1To1 | Expand1ToN, .. })
-        && matches!(&state.state,NodePlanState::Stale(rs)|NodePlanState::Partial(rs) if rs.iter().all(|r|matches!(r,Reason::NewInputChunks|Reason::PriorFailures)))
-    {
-        chunks.retain(|c| {
-            state.incomplete.contains(&c.hash)
-                || !state.ready.contains_key(&(None, UnitKey::Chunk(c.hash.clone())))
-        });
-    }
-    let volume = if dynamic {
-        WorkVolume::Dynamic { blocked_by: waiting }
-    } else {
-        WorkVolume::Exact {
-            chunks: chunks.len() as u32,
-            rows_upper_bound: chunks.iter().map(|c| c.rows).sum(),
-        }
-    };
-    let work = if req.follow {
-        WorkKind::LiveStream
-    } else if dynamic {
-        WorkKind::Dynamic
-    } else {
-        match &node.kind {
-            OpKind::Loop { .. } => WorkKind::Loop,
-            OpKind::Compute { shape: Source, .. } | OpKind::Input(_) => WorkKind::Source,
-            OpKind::Compute { shape: Reduce | ManyToMany, .. } => WorkKind::Bucketed,
-            _ => WorkKind::Chunked(chunks),
-        }
-    };
-    let row_filter = match &req.retry {
+    let row_filter = match retry {
         Some(RetrySpec { filter: Some(predicate), only_errors, .. }) => {
             RowFilter::RetrySql { predicate: predicate.clone(), only_errors: *only_errors }
         }
@@ -128,11 +105,14 @@ pub fn stage_for(
         volume,
         mask,
         row_filter,
-        checkpoints: state.checkpoints.clone(),
+        checkpoints: Map::new(),
     }
 }
-pub fn estimate(stage: &StageWork, node: &OpNode, pricing: &Pricing, report: &mut PlanReport) {
-    if matches!(node.kind, OpKind::Input(_) | OpKind::Union) {
+pub(crate) fn estimate(stage: &StageWork, node: &OpNode, pricing: &Pricing, report: &mut PlanReport) {
+    if matches!(
+        node.kind,
+        OpKind::Input(InputSpec::Editable | InputSpec::Inline(_) | InputSpec::Version { .. }) | OpKind::Union
+    ) {
         return;
     }
     let history = pricing.history.get(&node.op_hash).filter(|m| m.rows > 0);

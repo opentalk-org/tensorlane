@@ -1,25 +1,39 @@
-//! Two-step, deterministic planning. No catalog, I/O, clock, or async runtime.
-use crate::{CacheRule, ExecutionPlan, PlanReport, PlanRequest};
-use crate::{
-    keys::{can_widen, canonical, canonicalize},
-    work::{changes_rows, estimate, refresh, required_actors, stage_for, supports_follow, unavailable},
+//! Derive the selected graph and a single metadata probe. The continuation
+//! borrows the pinned base until finalization. It contains no catalog handle.
+use crate::{CacheRule, DerivedKeys, PlanReport, PlanRequest, keys, work};
+use tl_catalog::{BaseSnapshot, ExternalSource, KeepMap, ProbeSpec, ResolvedNode};
+use tl_core::{Error, Map, Result, Set, invalid};
+use tl_graph::{
+    ComputeShape, Delivery, DesiredGraph, InputSpec, NodeId, OpKind, OpNode, PersistMode, TargetPort,
 };
-use tl_core::{Error, Hash, Map, Result, Set, digest, invalid};
-use tl_graph::{DesiredGraph, InputSpec, NodeId, OpKind, OpNode, TargetPort};
-use tl_run::CommitId;
-use tl_work::{
-    BaseSnapshot, ChunkVersion, ExternalSource, InputSnapshots, KeepMap, MaskSpec, NodePlanState, Pricing,
-    ProbeResult, ProbeSpec, Reason, ResolvedGraph, ResolvedNode, SliceAction, StageWork, WorkKind,
-};
+
+mod decisions;
+mod domains;
+mod fingerprint;
+mod propagation;
+mod schedule;
+mod sparse;
+pub(super) use propagation::{Propagation, complete};
 mod versions;
+pub(super) use schedule::schedule;
+#[cfg(test)]
 pub(super) use versions::snapshot_hash;
 
 /// Traverse the selected ports iteratively. A generated chain can be much
 /// deeper than the caller's stack. Feedback edges live inside the loop node.
 pub(super) fn closure(graph: &DesiredGraph, targets: &[TargetPort]) -> Result<Vec<NodeId>> {
-    order(graph, targets, false)
+    visit(graph, targets, false, &Map::new())
 }
-pub(crate) fn order(graph: &DesiredGraph, targets: &[TargetPort], rewrite: bool) -> Result<Vec<NodeId>> {
+pub(crate) fn rekey_order(graph: &DesiredGraph, targets: &[TargetPort]) -> Result<Vec<NodeId>> {
+    visit(graph, targets, true, &Map::new())
+}
+
+fn visit(
+    graph: &DesiredGraph,
+    targets: &[TargetPort],
+    rewrite: bool,
+    imports: &Map<NodeId, &ResolvedNode>,
+) -> Result<Vec<NodeId>> {
     if targets.is_empty() {
         return Err(Error::Planning("an explicit target is required".into()));
     }
@@ -50,6 +64,9 @@ pub(crate) fn order(graph: &DesiredGraph, targets: &[TargetPort], rewrite: bool)
             }
             let n = graph.nodes.get(id).ok_or_else(|| invalid("missing input node"))?;
             pending.push((id, true));
+            if imports.contains_key(id) {
+                continue;
+            }
             pending.extend(
                 n.inputs
                     .values()
@@ -66,325 +83,222 @@ pub(crate) fn order(graph: &DesiredGraph, targets: &[TargetPort], rewrite: bool)
     }
     Ok(order)
 }
-#[derive(Debug)]
-pub struct DerivedKeys {
-    imports: Set<NodeId>,
-    req: PlanRequest,
-    base: Prior,
-    active: Set<NodeId>,
-    order: Vec<NodeId>,
-    keep: KeepMap,
-    report: PlanReport,
-}
-#[derive(Debug)]
-struct Prior {
-    id: CommitId,
-    destination: Option<CommitId>,
-    has_history: bool,
-    nodes: Map<NodeId, ResolvedNode>,
-}
-
-pub(super) fn prepare(
+pub(super) fn prepare<'a>(
     request: &PlanRequest,
-    base: &BaseSnapshot<'_>,
+    base: &BaseSnapshot<'a>,
     keep: KeepMap,
     report: PlanReport,
-) -> Result<(DerivedKeys, ProbeSpec)> {
-    let (graph, ids) = canonicalize(&request.graph, &keep)?;
-    let mut req = PlanRequest {
-        graph,
-        targets: request.targets.clone(),
-        cache: request.cache.clone(),
+) -> Result<(DerivedKeys<'a>, ProbeSpec)> {
+    let mut imports = Map::new();
+    for (id, prior) in base.imports.into_iter().flatten() {
+        if !request.graph.nodes.contains_key(id) {
+            return Err(invalid("unknown dependency node"));
+        }
+        imports.insert(id.clone(), prior);
+    }
+    let mut targets = request.targets.clone();
+    let mut order = visit(&request.graph, &targets, false, &imports)?;
+    // Without aliases the compiler's IDs are already canonical. A branch
+    // with KEEP must rekey siblings for publication, but only selected code
+    // and selected dependency snapshots may enter the executable graph.
+    let rewritten = if keep.is_empty() {
+        None
+    } else {
+        let selected: Set<_> = order.iter().cloned().collect();
+        imports.retain(|id, _| selected.contains(id));
+        Some(keys::selected(request, &keep, &selected)?)
+    };
+    let mut cache = request.cache.clone();
+    let (graph, active) = if let Some((graph, ids)) = &rewritten {
+        let active = request.graph.nodes.keys().map(|id| ids[id].clone()).collect();
+        let mut pinned = Map::new();
+        for (id, prior) in imports {
+            if pinned.insert(ids[&id].clone(), prior).is_some() {
+                return Err(invalid("conflicting read-only versions after KEEP"));
+            }
+        }
+        imports = pinned;
+        for target in &mut targets {
+            target.node.clone_from(&ids[&target.node]);
+        }
+        for rule in &mut cache {
+            if let CacheRule::Refresh(id, _) | CacheRule::Unrefresh(id, _) = rule {
+                *id = ids.get(id).ok_or_else(|| invalid("unknown refresh target"))?.clone();
+            }
+        }
+        order = visit(graph, &targets, false, &imports)?;
+        (graph, active)
+    } else {
+        (&request.graph, request.graph.nodes.keys().cloned().collect())
+    };
+    let mut probe = ProbeSpec {
+        nodes: order.iter().cloned().collect(),
+        targets: targets.clone(),
+        retry: request.retry.as_ref().map(|retry| retry.run_id.clone()),
+        ..Default::default()
+    };
+    imports.retain(|id, _| probe.nodes.contains(id));
+    // Probe and copy selected operations once in ID order. Keep dependency
+    // order separately for propagation and scheduling.
+    let nodes = if probe.nodes.len() == graph.nodes.len() {
+        graph.nodes.clone()
+    } else {
+        probe.nodes.iter().map(|id| (id.clone(), graph.nodes[id].clone())).collect()
+    };
+    let mut selected = DesiredGraph { nodes, actors: Map::new() };
+    for (id, node) in &mut selected.nodes {
+        if let Some(prior) = imports.get(id) {
+            versions::check_import(node, prior)?;
+            node.kind = OpKind::Input(InputSpec::Editable);
+            node.inputs.clear();
+            node.actors.clear();
+        }
+        let old = imports.get(id).copied().or_else(|| base.nodes.get(id));
+        if let Some(record) = probe_node(&mut probe, node, old)? {
+            probe.roots.insert(id.clone(), record.snapshot_hash.clone());
+        }
+        if let Some((source, columns)) = tl_catalog::Projection::grouping(node) {
+            probe.groupings.entry(source.clone()).or_default().insert(columns);
+        }
+        for input in node.inputs.values() {
+            if let Some(column) = input.column {
+                probe
+                    .columns
+                    .entry(input.node.clone())
+                    .or_default()
+                    .entry(input.port.clone().unwrap_or_default())
+                    .or_default()
+                    .insert(column);
+            }
+        }
+        for actor in work::required_actors(node) {
+            let spec = graph.actors.get(&actor).ok_or_else(|| invalid("missing actor"))?;
+            selected.actors.entry(actor).or_insert_with(|| spec.clone());
+        }
+    }
+
+    for rule in &cache {
+        if let CacheRule::Refresh(id, _) | CacheRule::Unrefresh(id, _) = rule {
+            if !probe.nodes.contains(id) {
+                return Err(invalid("refresh outside selected work"));
+            }
+            if imports.contains_key(id) || probe.versions.contains_key(id) {
+                return Err(invalid("cannot refresh a read-only input"));
+            }
+        }
+    }
+    // Apply physical requirements after selection and KEEP have merged aliases.
+    // Unselected consumers must not change the cost of the selected pipeline.
+    constrain_storage(&mut selected, &mut targets.iter().map(|t| &t.node));
+    let req = PlanRequest {
+        graph: selected,
+        targets,
+        cache,
         retry: request.retry.clone(),
         branch: request.branch.clone(),
         from_ref: request.from_ref.clone(),
-        follow: request.follow,
+        bound_commit: request.bound_commit.clone(),
         expected_plan_hash: request.expected_plan_hash.clone(),
     };
-    for t in &mut req.targets {
-        t.node = ids.get(&t.node).ok_or_else(|| invalid("unknown target"))?.clone();
-    }
-    for c in &mut req.cache {
-        if let CacheRule::Refresh(n, _) | CacheRule::Unrefresh(n, _) = c {
-            *n = ids.get(n).ok_or_else(|| invalid("unknown refresh target"))?.clone();
-        }
-    }
-    // Cut dependency edges before traversal. Only read an imported snapshot
-    // if the selected targets actually depend on it.
-    let mut dependencies = Map::new();
-    for (original, prior) in base.imports.into_iter().flatten() {
-        let id = ids.get(original).ok_or_else(|| invalid("unknown dependency node"))?;
-        let n = req.graph.nodes.get_mut(id).ok_or_else(|| invalid("missing dependency"))?;
-        n.kind = OpKind::Input(InputSpec::Editable);
-        n.inputs.clear();
-        n.actors.clear();
-        dependencies.insert(id, prior);
-    }
-    let order = closure(&req.graph, &req.targets)?;
-    let mut imports = Set::new();
-    let mut imported = Map::new();
-    for id in &order {
-        let Some(prior) = dependencies.remove(id) else { continue };
-        let n = &req.graph.nodes[id];
-        if req
-            .cache
-            .iter()
-            .any(|rule| matches!(rule, CacheRule::Refresh(k,_)|CacheRule::Unrefresh(k,_) if k==id))
-        {
-            return Err(invalid("cannot refresh a read-only dependency"));
-        }
-        let mut data = prior.clone();
-        let mut hashes = vec![id.0.clone()];
-        for (port, schema) in &n.outputs {
-            let table = data.tables.get(port).ok_or_else(|| invalid("incomplete dependency port"))?;
-            if !can_widen(&table.schema, schema) {
-                return Err(Error::Schema("incompatible dependency schema".into()));
-            }
-            hashes.extend([port.clone(), snapshot_hash(id, &table.chunks)]);
-        }
-        if !data.incomplete.is_empty() {
-            return Err(invalid("incomplete dependency output"));
-        }
-        data.snapshot_hash = digest("import", hashes);
-        imports.insert(id.clone());
-        imported.insert(id.clone(), data);
-    }
-    let active = req.graph.nodes.keys().cloned().collect();
-    let mut prior = Prior {
-        id: base.id.clone(),
-        destination: base.destination.cloned(),
-        has_history: !base.nodes.is_empty() || !imported.is_empty(),
-        nodes: Map::new(),
-    };
-    let mut probe = ProbeSpec { nodes: order.iter().cloned().collect(), ..Default::default() };
-    for id in &order {
-        let n = &req.graph.nodes[id];
-        if req.follow && !supports_follow(n) {
-            return Err(Error::Planning("non-incremental operation in follow".into()));
-        }
-        if let OpKind::Input(InputSpec::External { format, uri }) = &n.kind {
-            probe.external.insert(id.clone(), ExternalSource { format: format.clone(), uri: uri.clone() });
-        }
-        if let OpKind::Input(InputSpec::Version { source, reference }) = &n.kind {
-            probe.versions.insert(id.clone(), (source.clone(), reference.clone()));
-            continue;
-        }
-        if let Some(old) = imported.remove(id).or_else(|| base.nodes.get(id).cloned()) {
-            if matches!(n.kind, OpKind::Input(InputSpec::Editable | InputSpec::External { .. }))
-                && let Some(table) = old.tables.get("")
-                && let Some(schema) = n.outputs.get("")
-                && !schema.is_empty()
-                && !can_widen(&table.schema, schema)
-            {
-                return Err(Error::Schema("incompatible input schema".into()));
-            }
-            probe.units.extend(old.ready.values().cloned());
-            probe.units.extend(old.checkpoints.values().map(|cp| cp.state.clone()));
-            for table in old.tables.values() {
-                probe.units.extend(table.blob_refs.iter().cloned());
-                for chunk in table.retained_chunks() {
-                    probe.units.extend(chunk.mask.iter().cloned());
-                    probe.units.extend(chunk.artifact.iter().cloned());
-                    if let Some(o) = &chunk.overlay {
-                        probe.units.extend([o.delta.clone(), o.mask.clone()])
-                    }
-                }
-            }
-            prior.nodes.insert(id.clone(), old);
-        }
-    }
-    req.graph.nodes.retain(|id, _| probe.nodes.contains(id));
-    let actors: Set<_> = req.graph.nodes.values().flat_map(required_actors).collect();
-    req.graph.actors.retain(|id, _| actors.contains(id));
-    Ok((DerivedKeys { imports, req, base: prior, active, order, keep, report }, probe))
+    let binding = fingerprint::request(&req, base, &probe, &imports);
+    probe.binding.clone_from(&binding);
+    let keys = DerivedKeys { binding, imports, req, base: *base, active, order, keep, report };
+    Ok((keys, probe))
 }
 
-pub(super) fn schedule(
-    d: DerivedKeys,
-    probe: &ProbeResult,
-    inputs: &InputSnapshots,
-    pricing: &Pricing,
-) -> Result<ExecutionPlan> {
-    let DerivedKeys { imports, mut req, base, active, order, keep, mut report } = d;
-    let mut stages = vec![];
-    let mut actors = Set::new();
-    let mut resolved = ResolvedGraph::default();
-    let mut blocked = Set::new();
-    let mut dirty = Set::new();
-    let mut appended = Set::new();
-    let mut fingerprint = vec![
-        base.id.clone(),
-        probe.epoch.to_string(),
-        format!("{:?}", (&req.targets, &req.branch, &req.from_ref, &req.cache, &req.retry, req.follow)),
-    ];
-    // The usual branch head is already covered by the base ID. With --from
-    // or retry the destination can change independently of the read snapshot.
-    if base.destination.as_ref() != (!base.id.is_empty()).then_some(&base.id) {
-        fingerprint.push(format!("destination:{:?}", base.destination));
+/// Only a single, ordinary consumer may leave an intermediate eligible for
+/// a runtime cost decision. Several slots on the same call count once.
+fn constrain_storage(graph: &mut DesiredGraph, targets: &mut dyn Iterator<Item = &NodeId>) {
+    let mut candidates = Map::new();
+    for (id, node) in &mut graph.nodes {
+        if let OpKind::Loop { body, bindings, .. } = &mut node.kind {
+            constrain_storage(body, &mut bindings.inputs_mut().map(|r| &r.node));
+        }
+        if node.persist == PersistMode::Auto {
+            candidates.insert(id.clone(), None);
+        }
     }
-    report.warnings.extend(pricing.cross_region.clone());
-    report.est_usd = Some(0.0);
-    report.est_worker_s = Some(0.0);
-    for id in order {
-        let node = &req.graph.nodes[&id];
-        if let Some((commit, _)) = probe.versions.get(&id) {
-            fingerprint.push(commit.clone());
-        }
-        let refs = node.inputs.values().map(|r| &r.node).collect::<Set<_>>();
-        let mut chunks = vec![];
-        let snapshot = if imports.contains(&id) {
-            let source = &base.nodes[&id];
-            if unavailable(source, &probe.evicted) {
-                return Err(Error::VersionGone(id.0.clone()));
-            }
-            source.snapshot_hash.clone()
-        } else if matches!(node.kind, OpKind::Input(InputSpec::External { .. })) {
-            chunks =
-                inputs.get(&id).ok_or_else(|| Error::Planning("missing external snapshot".into()))?.clone();
-            snapshot_hash(&id, &chunks)
-        } else if matches!(node.kind, OpKind::Input(_)) {
-            chunks = inputs
-                .get(&id)
-                .cloned()
-                .or_else(|| base.nodes.get(&id)?.tables.get("").map(|t| t.chunks.clone()))
-                .unwrap_or_default();
-            if let OpKind::Input(InputSpec::Inline(rows)) = &node.kind {
-                chunks =
-                    vec![ChunkVersion { hash: id.0.clone(), rows: rows.len() as u64, ..Default::default() }];
-            }
-            snapshot_hash(&id, &chunks)
-        } else {
-            versions::dependencies(node, &resolved, &mut chunks)
-        };
-        let old = if imports.contains(&id) {
-            base.nodes.get(&id)
-        } else {
-            probe.recovered.get(&id).or_else(|| base.nodes.get(&id)).or_else(|| probe.hits.get(&id))
-        };
-        let mut state = old.cloned().unwrap_or_default();
-        let mut reasons = vec![];
-        if let Some(prev) = old
-            && let Some(table) = prev.tables.get("")
-            && !table.chunks.is_empty()
-            && chunks.len() > table.chunks.len()
-            && matches!(node.kind, OpKind::Input(_))
-            && snapshot_hash(&id, &table.chunks) == snapshot_hash(&id, &chunks[..table.chunks.len()])
-        {
-            appended.insert(id.clone());
-        }
-        let actor_ids = required_actors(node);
-        for a in &actor_ids {
-            let spec = req.graph.actors.get(a).ok_or_else(|| invalid("missing actor"))?;
-            if !spec.deterministic {
-                reasons.push(Reason::NonDeterministicActor);
-            }
-        }
-        let generator_overlay = state.tables.values().any(|t| !t.base_children.is_empty());
-        let mask = refresh(&req.cache, &id, generator_overlay);
-        if !matches!(mask, MaskSpec::None) {
-            reasons.push(Reason::RefreshSlice);
-        }
-        if refs.iter().any(|r| dirty.contains(*r) && !appended.contains(*r)) {
-            reasons.push(Reason::UpstreamChanged);
-        }
-        if let Some(prev) = old {
-            if prev.snapshot_hash != snapshot {
-                reasons.push(Reason::NewInputChunks);
-            }
-            if !prev.incomplete.is_empty() {
-                reasons.push(Reason::PriorFailures);
-            }
-            if unavailable(prev, &probe.evicted) {
-                if generator_overlay
-                    && matches!(&mask, MaskSpec::PushdownSql(actions)
-                    if actions.iter().any(|a|matches!(a,SliceAction::Unrefresh(_))))
-                {
-                    return Err(Error::VersionGone(id.0.clone()));
-                }
-                reasons.push(Reason::Evicted);
-            }
-        } else if base.has_history || !imports.is_empty() {
-            reasons.push(if matches!(node.kind, OpKind::Compute { .. }) {
-                Reason::OpCodeChanged
-            } else {
-                Reason::ArgsOrSqlChanged
-            });
-        }
-        state.lineage_hash = id.0.clone();
-        state.canonical_op_hash = canonical(&node.op_hash, &keep)?;
-        state.snapshot_hash = snapshot;
-        for (port, schema) in &node.outputs {
-            let table = state.tables.entry(port.clone()).or_default();
-            table.schema.clone_from(schema);
-            if (!imports.contains(&id)
-                && matches!(node.kind, OpKind::Input(_))
-                && (old.is_none() || !reasons.is_empty()))
-                || (old.is_none() && !changes_rows(node))
+    if candidates.is_empty() {
+        return;
+    }
+    for id in targets {
+        candidates.remove(id);
+    }
+    for (consumer, node) in graph.nodes.values().enumerate() {
+        for (slot, input) in &node.inputs {
+            let Some(first) = candidates.get_mut(&input.node) else { continue };
+            if matches!(node.kind, OpKind::Sql(_) | OpKind::Loop { .. })
+                || node.input_delivery(slot) == Some(Delivery::Latest)
+                || first.replace(consumer).is_some_and(|prior| prior != consumer)
             {
-                table.chunks.clone_from(&chunks);
-            }
-            if req.cache.iter().any(|r| matches!(r,CacheRule::Unrefresh(n,None) if n==&id)) {
-                for c in &mut table.chunks {
-                    if c.overlay.take().is_some() {
-                        dirty.insert(id.clone());
-                    }
-                }
+                candidates.remove(&input.node);
             }
         }
-        if old.is_some() && reasons.is_empty() {
-            state.state = NodePlanState::Cached;
-            report.cached += 1;
-        } else {
-            dirty.insert(id.clone());
-            let partial = !state.incomplete.is_empty();
-            state.state = if partial {
-                NodePlanState::Partial(reasons)
-            } else if reasons.is_empty() {
-                NodePlanState::New
-            } else {
-                NodePlanState::Stale(reasons)
-            };
-            let waiting = refs.into_iter().filter(|r| blocked.contains(*r)).cloned().collect::<Vec<_>>();
-            if !waiting.is_empty() || changes_rows(node) {
-                blocked.insert(id.clone());
-            }
-            let stage = stage_for(&req, node, &state, mask, chunks, waiting);
-            estimate(&stage, node, pricing, &mut report);
-            for a in actor_ids {
-                if actors.insert(a.clone()) {
-                    stages.push(StageWork { work: WorkKind::Actor(a), ..stage.clone() });
-                }
-            }
-            stages.push(stage);
+    }
+    for (id, node) in &mut graph.nodes {
+        if node.persist == PersistMode::Auto
+            && (candidates.get(id).is_none_or(Option::is_none)
+                || node.actors.iter().any(|a| graph.actors.get(a).is_none_or(|actor| !actor.deterministic))
+                || !matches!(node.kind, OpKind::Compute { shape: ComputeShape::Map1To1, .. }))
+        {
+            node.persist = PersistMode::Stored;
+            node.hints.remove("store");
         }
-        fingerprint.extend([
-            id.0.clone(),
-            node.op_hash.clone(),
-            state.snapshot_hash.clone(),
-            format!("{:?}", (&node.persist, &node.hints, &state.state, &node.outputs)),
-            format!(
-                "{:?}",
-                required_actors(node).iter().map(|a| &req.graph.actors[a].hints).collect::<Vec<_>>()
-            ),
-        ]);
-        resolved.nodes.insert(id, state);
     }
-    fingerprint.push(format!("{stages:?}"));
-    let plan_hash = digest("plan", fingerprint);
-    if req.expected_plan_hash.is_some_and(|h| h != plan_hash) {
-        return Err(Error::PlanStale);
+}
+
+fn files(node: &OpNode, visit: &mut impl FnMut(&OpNode, &str, &str) -> Result<()>) -> Result<()> {
+    match &node.kind {
+        OpKind::Input(InputSpec::External { format, uri }) => visit(node, format, uri)?,
+        OpKind::Loop { body, .. } => {
+            for inner in body.nodes.values() {
+                files(inner, visit)?;
+            }
+        }
+        _ => {}
     }
-    req.graph.actors.retain(|id, _| actors.contains(id));
-    Ok(ExecutionPlan {
-        follow: req.follow,
-        plan_hash,
-        resolved,
-        stages,
-        report,
-        keep_map: keep,
-        graph: req.graph,
-        targets: req.targets,
-        active,
-        cache: req.cache,
-    })
+    Ok(())
+}
+
+fn probe_node<'a>(
+    probe: &mut ProbeSpec,
+    node: &OpNode,
+    prior: Option<&'a ResolvedNode>,
+) -> Result<Option<&'a ResolvedNode>> {
+    match &node.kind {
+        OpKind::Input(InputSpec::Version { source, reference }) => {
+            probe.versions.insert(node.id.clone(), (source.clone(), reference.clone()));
+            return Ok(None);
+        }
+        OpKind::Input(InputSpec::Editable) if prior.is_none() => {
+            let schema = node.outputs.get("").ok_or_else(|| invalid("missing editable schema"))?;
+            probe.editable.insert(node.id.clone(), schema.clone());
+        }
+        OpKind::Input(InputSpec::External { .. }) | OpKind::Loop { .. } => {
+            files(node, &mut |file, format, uri| {
+                let schema = file.outputs.get("").ok_or_else(|| invalid("missing file schema"))?;
+                let source = ExternalSource {
+                    format: format.to_owned(),
+                    uri: uri.to_owned(),
+                    schema_hash: fingerprint::schema(schema),
+                };
+                if let Some(old) = probe.external.insert(file.id.clone(), source.clone())
+                    && old != source
+                {
+                    return Err(Error::Schema("incompatible nested file schemas".into()));
+                }
+                Ok(())
+            })?;
+        }
+        _ => {}
+    }
+    let Some(old) = prior else { return Ok(None) };
+    if matches!(node.kind, OpKind::Input(InputSpec::Editable | InputSpec::External { .. }))
+        && let (Some(table), Some(schema)) = (old.tables.get(""), node.outputs.get(""))
+        && !schema.is_empty()
+        && !keys::can_widen(&table.schema, schema)
+    {
+        return Err(Error::Schema("incompatible input schema".into()));
+    }
+    Ok(Some(old))
 }

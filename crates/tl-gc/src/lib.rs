@@ -1,4 +1,5 @@
-//! Pure retention policy over logical inventory and active runs.
+//! Decide which logical objects to retain using inventory, active runs and supplied time.
+//! Pure policy. The store performs deletion under exclusive access.
 #![forbid(unsafe_code)]
 use tl_core::{Result, Set};
 use tl_run::{ArtifactId, GcPlan, LiveObjectGraph, Retention, RunId};

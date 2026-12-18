@@ -1,12 +1,12 @@
 //! Branch-local equivalences. The requested code remains on each executable
 //! compute node. Only the identity used to look up its data is canonicalized.
 use crate::{CacheRule, PlanReport, PlanRequest};
-use tl_core::{Error, Hash, Map, Result};
+use tl_catalog::{BaseSnapshot, KeepMap};
+use tl_core::{Error, Hash, Map, Result, Set};
 use tl_graph::{
     ComputeShape, DesiredGraph, Field, InputRef, InputSpec, NodeId, OpKind, OpNode, SourceMap, TargetPort,
     TypeSpec, lineage, same_outputs,
 };
-use tl_work::{BaseSnapshot, KeepMap};
 
 fn planning(reason: impl Into<String>) -> Error {
     Error::Planning(reason.into())
@@ -98,11 +98,12 @@ fn binding(
             shape: ComputeShape::Map1To1
                 | ComputeShape::Expand1ToN
                 | ComputeShape::Source
+                | ComputeShape::Once
                 | ComputeShape::ManyToMany,
             ..
         }
     ) {
-        return Err(planning("KEEP requires a 1->1, 1->N, Source, or N->M compute op"));
+        return Err(planning("KEEP requires a Once, 1->1, 1->N, Source, or N->M compute op"));
     }
     if desired.outputs.len() != previous.tables.len()
         || !previous.tables.iter().all(|(port, table)| {
@@ -141,13 +142,30 @@ pub(super) fn apply_keep(
             CacheRule::Unkeep(hash) => {
                 keep.remove(hash);
             }
-            CacheRule::Refresh(..) | CacheRule::Unrefresh(..) => {}
+            CacheRule::Refresh(..) | CacheRule::Unrefresh(..) | CacheRule::UnrefreshAll => {}
         }
     }
     flatten(&keep)
 }
 
 type IdMap = Map<NodeId, NodeId>;
+
+/// Selectors use source IDs. Persisted versions use the archived canonical IDs,
+/// including any aliases on producers upstream of the selected operation.
+pub(super) fn bind_prior(rules: &mut [CacheRule], graph: &DesiredGraph, keep: &KeepMap) -> Result<()> {
+    if keep.is_empty() || !rules.iter().any(|r| matches!(r, CacheRule::Keep { .. })) {
+        return Ok(());
+    }
+    let (_, ids) = canonicalize(graph, keep)?;
+    for rule in rules {
+        if let CacheRule::Keep { base, .. } = rule
+            && let Some(id) = ids.get(base)
+        {
+            base.clone_from(id);
+        }
+    }
+    Ok(())
+}
 
 fn remap(input: &mut InputRef, ids: &IdMap) -> Result<()> {
     input.node =
@@ -157,25 +175,67 @@ fn remap(input: &mut InputRef, ids: &IdMap) -> Result<()> {
 
 pub(super) fn canonicalize(graph: &DesiredGraph, keep: &KeepMap) -> Result<(DesiredGraph, IdMap)> {
     let mut ids = IdMap::new();
-    let output = rewrite(graph, &flatten(keep)?, &mut ids)?;
+    let output = rewrite(graph, &flatten(keep)?, &mut ids, None)?;
     Ok((output, ids))
 }
 
-fn rewrite(graph: &DesiredGraph, keep: &KeepMap, ids: &mut IdMap) -> Result<DesiredGraph> {
+pub(super) fn selected(
+    request: &PlanRequest,
+    keep: &KeepMap,
+    selected: &Set<NodeId>,
+) -> Result<(DesiredGraph, IdMap)> {
+    let mut ids = IdMap::new();
+    let mut output = rewrite(&request.graph, keep, &mut ids, Some(selected))?;
+    // Two selected sites can converge under KEEP. Resolve an explicit refresh
+    // against its original site before its selector loses that distinction.
+    let mut executions = Map::new();
+    for rule in &request.cache {
+        let CacheRule::Refresh(site, _) = rule else { continue };
+        if !selected.contains(site) {
+            return Err(planning("refresh outside selected work"));
+        }
+        let current = &request.graph.nodes[site];
+        let id = &ids[site];
+        if !matches!(current.kind, OpKind::Compute { .. }) {
+            continue;
+        }
+        if executions.insert(id, &current.op_hash).is_some_and(|op| *op != current.op_hash) {
+            return Err(planning("conflicting refresh executables for the same KEEP identity"));
+        }
+        let node = output.nodes.get_mut(id).ok_or_else(|| planning("unknown refresh target"))?;
+        if node.op_hash != current.op_hash {
+            if !same_outputs(&node.outputs, &current.outputs) {
+                return Err(Error::Schema("incompatible refresh outputs after KEEP".into()));
+            }
+            node.op_hash.clone_from(&current.op_hash);
+            node.kind.clone_from(&current.kind);
+            node.hints.clone_from(&current.hints);
+            node.actors.clone_from(&current.actors);
+        }
+    }
+    Ok((output, ids))
+}
+
+fn rewrite(
+    graph: &DesiredGraph,
+    keep: &KeepMap,
+    ids: &mut IdMap,
+    selected: Option<&Set<NodeId>>,
+) -> Result<DesiredGraph> {
     let mut output = DesiredGraph { nodes: Map::new(), actors: graph.actors.clone() };
     if graph.nodes.is_empty() {
         return Ok(output);
     }
     let targets =
         graph.nodes.keys().map(|id| TargetPort { node: id.clone(), port: None }).collect::<Vec<_>>();
-    for old in crate::planning::order(graph, &targets, true)? {
+    for old in crate::planning::rekey_order(graph, &targets)? {
         let mut node = graph.nodes[&old].clone();
         for input in node.inputs.values_mut() {
             remap(input, ids)?;
         }
         match &mut node.kind {
             OpKind::Loop { body, stop_cond, max_iters, bindings } => {
-                **body = rewrite(body, keep, ids)?;
+                **body = rewrite(body, keep, ids, None)?;
                 for input in bindings.inputs_mut() {
                     remap(input, ids)?;
                 }
@@ -192,7 +252,12 @@ fn rewrite(graph: &DesiredGraph, keep: &KeepMap, ids: &mut IdMap) -> Result<Desi
         }
         let hash = keep.get(&node.op_hash).unwrap_or(&node.op_hash);
         node.id = lineage(hash, &node.inputs);
-        ids.insert(old, node.id.clone());
+        ids.insert(old.clone(), node.id.clone());
+        // Preserve sibling identities for publication without letting an unselected
+        // implementation replace the code chosen for a refreshed slice.
+        if selected.is_some_and(|active| !active.contains(&old)) {
+            continue;
+        }
         if let Some(existing) = output.nodes.get_mut(&node.id) {
             merge(existing, node, keep)?;
         } else {
@@ -221,7 +286,7 @@ fn merge(existing: &mut OpNode, mut node: OpNode, keep: &KeepMap) -> Result<()> 
     Ok(())
 }
 
-pub fn rekey_source_map(graph: &DesiredGraph, map: &mut SourceMap, keep: &KeepMap) -> Result<()> {
+pub(super) fn rekey_source_map(graph: &DesiredGraph, map: &mut SourceMap, keep: &KeepMap) -> Result<()> {
     let (_, ids) = canonicalize(graph, keep)?;
     let mut updated = map.clone();
     for table in updated.tables.values_mut() {
@@ -229,6 +294,10 @@ pub fn rekey_source_map(graph: &DesiredGraph, map: &mut SourceMap, keep: &KeepMa
         for column in table.columns.values_mut() {
             remap(column, &ids)?;
         }
+    }
+    for (id, names) in std::mem::take(&mut updated.historical) {
+        let mapped = ids.get(&id).ok_or_else(|| planning(format!("unknown historical binding {id}")))?;
+        updated.historical.entry(mapped.clone()).or_default().extend(names);
     }
     for nodes in updated.ops.values_mut() {
         *nodes = nodes

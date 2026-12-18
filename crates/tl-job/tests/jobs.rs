@@ -1,17 +1,18 @@
-use tl_graph::{LineageId, PersistMode};
+mod assignment;
+use assignment::assignment;
+use tl_graph::{ComputeShape, LineageId, PersistMode};
 use tl_job::{JobAssignment, JobEvent, JobInput, JobTask, JobUpdate, WorkerId};
 use tl_run::{ArtifactId, GitRun};
 use tl_work::UnitKey;
 
 fn job() -> JobAssignment {
-    serde_json::from_str(include_str!("../../../contracts/execution/expand.json")).unwrap()
+    assignment(ComputeShape::Expand1ToN)
 }
 
 #[test]
 fn committed_units_require_the_active_lease_and_exact_sequence() {
     let mut job = job();
-    let event: JobEvent =
-        serde_json::from_str(include_str!("../../../contracts/execution/committed.json")).unwrap();
+    let event: JobEvent = serde_json::from_str(receipt::EVENT).unwrap();
     assert!(job.accepts(&event, 3, 1));
     assert!(!event.matches(None, 3, 1));
     assert!(!job.accepts(&event, 3, 2));
@@ -51,10 +52,10 @@ fn reject_uncontracted_job_payloads_at_decode() {
 #[test]
 fn receipt_must_match_task_and_canonical_port() {
     let mut job = job();
-    let mut event: JobEvent =
-        serde_json::from_str(include_str!("../../../contracts/execution/committed.json")).unwrap();
+    let mut event: JobEvent = serde_json::from_str(receipt::EVENT).unwrap();
     let JobUpdate::Committed(receipt) = &mut event.update else { panic!() };
-    receipt.output.port = Some(String::new());
+    let prior = receipt.ports.remove("").unwrap();
+    receipt.ports.insert("unexpected".into(), prior);
     assert!(!job.accepts(&event, 3, 1));
     job.task = JobTask::Build { build_key: "build".into(), abi: "linux".into() };
     event.update = JobUpdate::Persistence(PersistMode::Stored);
@@ -72,4 +73,46 @@ fn reject_cross_run_lease_and_non_revision_git_identifiers() {
     let source =
         GitRun { run_id: "another-run".into(), git_sha: job.git_sha.as_str().into(), ..Default::default() };
     assert!(JobAssignment::for_run(&source, job.lease, job.resources, job.task).is_err());
+}
+
+#[test]
+fn logical_blocks_need_a_concrete_assignment_and_matching_masks() {
+    use tl_work::{ChangedUnit, MaskSpec, WorkKind};
+    let JobTask::Execute(mut work) = job().task else { panic!() };
+    let unit = work.units.first().unwrap().clone();
+    let changes = vec![ChangedUnit { unit, positions: "selected".into(), rows: 1 }];
+    work.stage.mask = MaskSpec::Changes(changes.clone());
+    work.validate().unwrap();
+    let mut wrong = work.clone();
+    wrong.stage.mask = MaskSpec::Changes(vec![ChangedUnit { unit: UnitKey::Global, ..changes[0].clone() }]);
+    assert!(wrong.validate().is_err());
+    work.stage.work = WorkKind::Blocks(vec!["summary".into()]);
+    assert!(work.validate().is_err());
+}
+
+#[path = "../../tl-work/tests/support/receipt.rs"]
+mod receipt;
+
+#[test]
+fn reordered_incomplete_and_foreign_receipts_are_rejected() {
+    let job = job();
+    let event: JobEvent = serde_json::from_str(receipt::EVENT).unwrap();
+    let JobUpdate::Committed(original) = &event.update else { panic!() };
+    let changes: [fn(&mut tl_work::UnitReceipt); 6] = [
+        |r| r.execution = "another-execution".into(),
+        |r| r.dependencies = "other".into(),
+        |r| r.attempt += 1,
+        |r| r.coverage.completed -= 1,
+        |r| r.coverage.order.clear(),
+        |r| {
+            r.coverage.scopes += 1;
+            r.coverage.completed += 1;
+        },
+    ];
+    for change in changes {
+        let mut r = original.clone();
+        change(&mut r);
+        let invalid = JobEvent { update: JobUpdate::Committed(r), ..event.clone() };
+        assert!(!job.accepts(&invalid, 3, 1));
+    }
 }

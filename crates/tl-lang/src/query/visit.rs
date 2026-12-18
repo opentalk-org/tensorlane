@@ -1,25 +1,19 @@
 use super::{
-    Analysis, BinaryOperator, ControlFlow, Error, Expr, Ident, ObjectNamePart, Query, Result, TypeSpec,
-    Value, VisitMut, VisitorMut, WindowType, invalid,
+    Analysis, ControlFlow, Error, Expr, Ident, ObjectNamePart, Query, Result, VisitMut, VisitorMut,
+    WindowType, invalid,
 };
 
 struct Rewrite<'a, 'b> {
     analysis: &'a mut Analysis<'b>,
     nested: usize,
-    first_type: Option<TypeSpec>,
 }
 impl VisitorMut for Rewrite<'_, '_> {
     type Break = Error;
     fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<Error> {
         if self.nested == 0 {
             self.analysis.complex = true;
-            match self.analysis.analyze(q) {
-                Ok(schema) => {
-                    if let Some(first) = schema.first() {
-                        self.first_type.get_or_insert(first.ty.clone());
-                    }
-                }
-                Err(e) => return ControlFlow::Break(e),
+            if let Err(e) = self.analysis.bind_query(q) {
+                return ControlFlow::Break(e);
             }
         }
         self.nested += 1;
@@ -42,7 +36,7 @@ impl VisitorMut for Rewrite<'_, '_> {
             Expr::Function(f) => {
                 let name = f.name.to_string().to_ascii_lowercase();
                 if name == "unnest" {
-                    return ControlFlow::Break(invalid("UNNEST is forbidden in SQL views"));
+                    return ControlFlow::Break(invalid("use a 1-to-N generator instead of UNNEST"));
                 }
                 self.analysis.complex = true;
                 self.analysis.global |= name == "median"
@@ -69,11 +63,10 @@ impl VisitorMut for Rewrite<'_, '_> {
             _ => None,
         };
         if let Some(column) = column {
-            let (new, ty) = match column {
+            let new = match column {
                 Ok(c) => c,
                 Err(e) => return ControlFlow::Break(e),
             };
-            self.first_type.get_or_insert(ty);
             *e = Expr::Identifier(Ident::new(new));
         }
         ControlFlow::Continue(())
@@ -81,57 +74,11 @@ impl VisitorMut for Rewrite<'_, '_> {
 }
 
 impl Analysis<'_> {
-    pub(super) fn rewrite(&mut self, e: &mut impl VisitMut) -> Result<Option<TypeSpec>> {
-        let mut visitor = Rewrite { analysis: self, nested: 0, first_type: None };
-        if let ControlFlow::Break(e) = e.visit(&mut visitor) {
-            return Err(e);
+    pub(super) fn rewrite(&mut self, e: &mut impl VisitMut) -> Result<()> {
+        let mut visitor = Rewrite { analysis: self, nested: 0 };
+        match e.visit(&mut visitor) {
+            ControlFlow::Continue(()) => Ok(()),
+            ControlFlow::Break(err) => Err(err),
         }
-        Ok(visitor.first_type)
-    }
-
-    /// The optional logical validator replaces this projection for complex
-    /// expressions. Standalone editor analysis only propagates source types
-    /// and known result families. No SQL evaluation takes place here.
-    pub(super) fn project_type(&mut self, e: &mut Expr) -> Result<TypeSpec> {
-        use TypeSpec::{Bool, Float, Int, List, Nullable, Str};
-        let input = self.rewrite(e)?;
-        match e {
-            Expr::Identifier(_) => (),
-            Expr::Value(_) => self.projects_literal = true,
-            _ => self.complex = true,
-        }
-        Ok(match e {
-            Expr::Value(value) => match &value.value {
-                Value::Number(n, _) if n.parse::<i64>().is_ok() => Int,
-                Value::Number(_, _) => Float,
-                Value::Boolean(_) => Bool,
-                Value::Null => Nullable(Box::new(Str)),
-                _ => Str,
-            },
-            Expr::Function(f) => match f.name.to_string().as_str() {
-                "count" | "row_number" | "rank" | "dense_rank" | "length" => Int,
-                "avg" | "median" | "stddev" => Float,
-                "array_agg" => List(Box::new(input.unwrap_or(Str))),
-                _ => input.unwrap_or(Str),
-            },
-            Expr::BinaryOp {
-                op:
-                    BinaryOperator::Eq
-                    | BinaryOperator::NotEq
-                    | BinaryOperator::Lt
-                    | BinaryOperator::LtEq
-                    | BinaryOperator::Gt
-                    | BinaryOperator::GtEq
-                    | BinaryOperator::Or
-                    | BinaryOperator::And,
-                ..
-            } => Bool,
-            Expr::InSubquery { .. }
-            | Expr::InList { .. }
-            | Expr::Exists { .. }
-            | Expr::IsNull(_)
-            | Expr::IsNotNull(_) => Bool,
-            _ => input.unwrap_or(Str),
-        })
     }
 }

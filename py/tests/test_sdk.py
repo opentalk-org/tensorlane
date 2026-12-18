@@ -25,6 +25,12 @@ def repo(tmp_path, monkeypatch):
     return path
 
 
+def test_run_rejects_removed_follow_option_before_launch(tmp_path):
+    client = tl.Client(tmp_path, table="flow.tlane:records")
+    with pytest.raises(TypeError, match="follow"):
+        client.run(follow=True)
+
+
 def test_sql_stream_with_positional_and_named_parameters(repo):
     client = tl.open(repo, store=".tensorlane", branch="main")
     assert client.sql("select $1 + 1 as n", [4]) == [{"n": 5}]
@@ -65,7 +71,7 @@ type Entry {
   key id: str
   text: str
 }
-let records = Entry
+external records: Entry
 let fixed = [1, 2]
 """)
     address = f"{repo}:flow.tlane:records"
@@ -86,8 +92,7 @@ def test_detached_source_map_cache_and_git_identity(repo):
     pipeline(repo, """
 from "leaf.py" import numbers, double
 let samples = numbers(3)
-let result = {
-  from samples
+let result = samples extend {
   score = double(samples.value)
 }
 """, """
@@ -119,8 +124,7 @@ def test_timeout_and_cancel_propagate_structured_wait_results(repo):
     pipeline(repo, """
 from "leaf.py" import delay
 let nums = [1, 2]
-let blocked = {
-  from nums
+let blocked = nums extend {
   delayed = delay(nums.value)
 }
 """, """
@@ -152,7 +156,7 @@ from "leaf.py" import Counter
 {prefix}actor counter = Counter(base=3)
 let data = [1,2,3]
 let totals = counter(data.value)
-tune totals {{ batch_size = 1 }}
+tune totals {{ concurrency = 1 }}
 """, """
 class Counter:
     def __init__(self, base: int):
@@ -186,7 +190,7 @@ type Entry {
   amount: int
 }
 deterministic actor total = Sum(base=0)
-let entries = Entry
+external entries: Entry
 let sums = total(entries.amount)
 """, """
 class Sum:
@@ -205,3 +209,18 @@ class Sum:
     sums.run()
     assert sums.sql('select value from "flow.tlane:sums" order by _pos') == [
         {"value": 4}, {"value": 13}]
+
+
+def test_plan_is_read_only_and_resolves_sdk_options(repo):
+    client = tl.open(f"{repo}:pipeline.tlane:samples", branch="experiment")
+    preview = client.plan()
+    assert preview["branch"] == "experiment"
+    assert preview["seed"] is None
+    assert preview["plan_hash"] == client.plan("pipeline.tlane", "samples")["plan_hash"]
+    refreshed = client.plan(cache="REFRESH pipeline.tlane:samples WHERE _pos = 1")
+    assert refreshed["plan_hash"] != preview["plan_hash"]
+    assert refreshed["nodes"][0]["reasons"] == ["RefreshSlice"]
+    with pytest.raises(tl.TensorlaneError, match="VersionGone"):
+        client.plan(from_="missing")
+    assert client.plan() == preview
+    assert not subprocess.check_output(["git", "for-each-ref"], cwd=repo)

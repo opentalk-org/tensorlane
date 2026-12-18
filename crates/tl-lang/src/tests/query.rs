@@ -1,7 +1,4 @@
-use crate::{
-    SqlLogicalValidator,
-    query::{Validation, lower},
-};
+use crate::{SqlLogicalValidator, query::lower};
 use tl_core::{Error, Map, Result};
 use tl_graph::{Field, InputRef, LineageId, OpKind, OpNode, PortRef, Schema, SqlSpec, TypeSpec};
 use tl_source::InMemoryVfs;
@@ -30,20 +27,26 @@ fn spec(n: &OpNode) -> &SqlSpec {
     let OpKind::Sql(spec) = &n.kind else { panic!("expected SQL") };
     spec
 }
-fn compile(query: &str) -> Result<OpNode> {
+// These tests inspect bound inputs and query identity only. Schema tests
+// below supply explicit results and check how the compiler uses them.
+fn bindings_only(_: &str, _: &Map<String, Schema>) -> Result<Schema> {
+    Ok(Vec::new())
+}
+
+fn bind(query: &str) -> Result<OpNode> {
     let tables = Map::from([("tab".to_owned(), port("t", "a b")), ("other".to_owned(), port("o", "a b"))]);
-    lower(query, &tables, &Map::new(), Validation::Preview)
+    lower(query, &tables, &Map::new(), &bindings_only)
 }
 
 #[test]
 fn names_and_layout_do_not_affect_keys() {
-    let original = compile("SELECT t.a AS n FROM ${tab} t WHERE t.a > 0").unwrap();
+    let original = bind("SELECT t.a AS n FROM ${tab} t WHERE t.a > 0").unwrap();
     let tables = Map::from([("new".to_owned(), port("t", "x y"))]);
     let renamed = lower(
         "select t2.x as newname -- foo\nfrom ${new} as t2 where t2.x>0",
         &tables,
         &Map::new(),
-        Validation::Simple,
+        &bindings_only,
     )
     .unwrap();
     assert_eq!(original.id, renamed.id);
@@ -52,24 +55,57 @@ fn names_and_layout_do_not_affect_keys() {
     assert_eq!(spec(&original).columns[0], ["a"]);
     assert!(spec(&original).mask);
     assert!(spec(&renamed).query.contains("\"$in0\" AS t2"));
-    assert_ne!(original.id, compile("SELECT t.a AS n FROM ${tab} t WHERE t.a>1").unwrap().id);
-    assert_ne!(original.id, compile("SELECT t.b AS n FROM ${tab} t WHERE t.b>0").unwrap().id);
+    assert_ne!(original.id, bind("SELECT t.a AS n FROM ${tab} t WHERE t.a>1").unwrap().id);
+    assert_ne!(original.id, bind("SELECT t.b AS n FROM ${tab} t WHERE t.b>0").unwrap().id);
 }
 
 #[test]
 fn nested_aliases_subqueries_and_wildcards() {
-    let joined = compile("SELECT t.* FROM ${tab} t JOIN ${other} o USING (a)").unwrap();
+    let joined = bind("SELECT t.* FROM ${tab} t JOIN ${other} o USING (a)").unwrap();
     assert_eq!(spec(&joined).columns[0], ["a", "b"]);
     assert_eq!(spec(&joined).columns[1], ["a"]);
     let query = "SELECT t.b FROM ${tab} t WHERE EXISTS (SELECT 1 FROM ${other} o WHERE o.a=t.a)";
-    let subquery = compile(query).unwrap();
+    let subquery = bind(query).unwrap();
     assert_eq!(spec(&subquery).columns[0], ["b", "a"]);
     assert_eq!(spec(&subquery).columns[1], ["a"]);
-    let derived = compile("SELECT a FROM (SELECT a FROM ${tab}) t ORDER BY a").unwrap();
-    assert_eq!(derived.outputs[""][0].ty, TypeSpec::Int);
-    let pipeline = compile("SELECT count(*) AS n FROM ${tab}").unwrap();
+    let derived = bind("SELECT a FROM (SELECT a FROM ${tab}) t ORDER BY a").unwrap();
+    assert_eq!(spec(&derived).columns[0], ["a"]);
+    let pipeline = bind("SELECT count(*) AS n FROM ${tab}").unwrap();
     assert!(spec(&pipeline).columns[0].is_empty());
     assert_eq!(pipeline.inputs.len(), 1);
+    let provenance = bind("SELECT t._source FROM ${tab} t JOIN ${other} o USING (a)").unwrap();
+    assert_eq!(spec(&provenance).system_inputs, ["$in0".into()].into());
+    let literal = bind("SELECT '_source' FROM ${tab}").unwrap();
+    assert!(spec(&literal).system_inputs.is_empty());
+}
+
+#[test]
+fn nested_queries_bind_names_and_validate_the_complete_view_once() {
+    let calls = std::cell::Cell::new(0);
+    let validator = |sql: &str, inputs: &Map<String, Schema>| {
+        calls.set(calls.get() + 1);
+        assert!(sql.contains("WITH c"));
+        assert!(sql.contains("ORDER BY result"));
+        assert_eq!(inputs["$in0"][0].ty, TypeSpec::Int);
+        Ok(vec![Field::new("result", TypeSpec::Float)])
+    };
+    let tables = Map::from([("tab".to_owned(), port("t", "a b"))]);
+    let query = "WITH c(price) AS (SELECT a + 1.5 FROM ${tab})
+        SELECT d.amount AS result FROM (SELECT price FROM c) d(amount) ORDER BY result";
+    let view = lower(query, &tables, &Map::new(), &validator).unwrap();
+    assert_eq!(calls.get(), 1);
+    assert_eq!(spec(&view).columns[0], ["a"]);
+    assert_eq!(view.outputs[""][0], Field::new("result", TypeSpec::Float));
+}
+
+#[test]
+fn mask_requires_a_column_projection() {
+    let direct = bind("SELECT t.a FROM ${tab} t WHERE a > 0").unwrap();
+    assert!(spec(&direct).mask);
+    for expr in ["1", "a + 1", "a > 1"] {
+        let view = bind(&format!("SELECT {expr} AS n FROM ${{tab}} WHERE a > 0")).unwrap();
+        assert!(!spec(&view).mask, "{expr}");
+    }
 }
 
 #[test]
@@ -78,8 +114,8 @@ fn constants_are_bound_literals() {
         lower(
             "SELECT ${v} AS s, '${missing}' AS literal -- ${skip}\n",
             &Map::new(),
-            &Map::from([("v".to_owned(), literal.to_owned())]),
-            Validation::Simple,
+            &Map::from([(0, literal.to_owned())]),
+            &bindings_only,
         )
         .unwrap()
     };
@@ -108,7 +144,7 @@ fn forbid_unsafe_or_unresolved_sql() {
         "SELECT * FROM read_parquet('foo')",
         "SELECT )",
     ] {
-        assert!(compile(s).is_err(), "{s}")
+        assert!(bind(s).is_err(), "{s}")
     }
 }
 
@@ -117,7 +153,7 @@ fn temp_columns_fail_everywhere() {
     let mut t = port("row", "a b");
     t.temp.insert("b".to_owned());
     let check = |s: &str, t: &PortRef| {
-        lower(s, &Map::from([("t".to_owned(), t.clone())]), &Map::new(), Validation::Simple)
+        lower(s, &Map::from([("t".to_owned(), t.clone())]), &Map::new(), &bindings_only)
     };
     for s in [
         "SELECT b FROM ${t}",
@@ -134,7 +170,7 @@ fn temp_columns_fail_everywhere() {
 }
 
 #[test]
-fn follow_is_classified_from_the_entire_ast() {
+fn incremental_sql_is_classified_from_the_entire_ast() {
     for q in [
         "SELECT median(a) AS n FROM ${tab}",
         "SELECT row_number() OVER () AS rn FROM ${tab}",
@@ -145,9 +181,9 @@ fn follow_is_classified_from_the_entire_ast() {
         "SELECT r.a FROM ${tab} l CROSS JOIN ${other} r",
         "WITH c AS (SELECT median(a) AS n FROM ${tab}) SELECT n FROM c",
     ] {
-        assert!(!spec(&compile(q).unwrap()).incremental, "{q}");
+        assert!(!spec(&bind(q).unwrap()).incremental, "{q}");
     }
-    let partitioned = compile("SELECT sum(a) OVER (PARTITION BY b) AS s FROM ${tab}").unwrap();
+    let partitioned = bind("SELECT sum(a) OVER (PARTITION BY b) AS s FROM ${tab}").unwrap();
     assert!(spec(&partitioned).incremental);
 }
 
@@ -165,7 +201,7 @@ fn logical_validation_is_authoritative() {
         }
     }
     let tables = Map::from([("tab".to_owned(), port("t", "a"))]);
-    let check = |s: &str| lower(s, &tables, &Map::new(), Validation::Logical(&Validator));
+    let check = |s: &str| lower(s, &tables, &Map::new(), &Validator);
     assert_eq!(check("SELECT a+3.0 AS x FROM ${tab}").unwrap().outputs[""][0].ty, TypeSpec::Float);
     assert!(matches!(check("SELECT bad(a) FROM ${tab}"), Err(Error::Schema(_))));
 }
@@ -203,7 +239,11 @@ fn compiler_distinguishes_inline_tables_from_constants_and_comments() {
         `
     "#,
     );
-    let (graph, src) = crate::compile(&repo).unwrap();
+    let mut frontend = crate::Frontend::new(|_: &str, inputs: &Map<String, Schema>| {
+        assert_eq!(inputs["$in0"][0].name, "name");
+        Ok(vec![Field::new("name", TypeSpec::Str), Field::new("literal", TypeSpec::Str)])
+    });
+    let tl_graph::Compilation { graph, names: src } = frontend.compile(&repo).unwrap();
     let node = &graph.nodes[&src.tables["reader.tlane:accepted"].row.node];
     assert_eq!(spec(node).columns[0], ["name", "score"]);
     assert_eq!(node.inputs["$in0"], src.tables["input.tlane:ratings"].row);
@@ -213,13 +253,13 @@ fn compiler_distinguishes_inline_tables_from_constants_and_comments() {
 
 #[test]
 fn interpolation_supports_scalar_literals_and_units() {
-    let literal=compile(r#"SELECT ${1} AS a, ${"don't"} AS b, ${none} AS c, ${true} AS d, ${-2.25} AS e, ${4KB} AS f, ${5m} AS g"#).unwrap();
+    let literal=bind(r#"SELECT ${1} AS a, ${"don't"} AS b, ${none} AS c, ${true} AS d, ${-2.25} AS e, ${4KB} AS f, ${5m} AS g"#).unwrap();
     let direct =
-        compile("SELECT 1 AS a, 'don''t' AS b, NULL AS c, TRUE AS d, -2.25 AS e, 4096 AS f, 300.0 AS g")
+        bind("SELECT 1 AS a, 'don''t' AS b, NULL AS c, TRUE AS d, -2.25 AS e, 4096 AS f, 300.0 AS g")
             .unwrap();
     assert_eq!(literal.id, direct.id, "{}", spec(&literal).query);
     assert!(literal.inputs.is_empty());
-    assert!(compile("SELECT ${2 + 3} AS n").is_err());
+    assert!(bind("SELECT ${2 + 3} AS n").is_err());
 }
 
 #[test]
@@ -240,20 +280,48 @@ def total(items:Iterator[int])->int: return sum(items)
                 r#"
 from "ops.py" import plus,total
 let a = [1,2]
-let b = {{ from a enriched=plus(a.value, scalar.value) score=plus(a.value, 1) }}
-let scalar=total(stream(view.value))
+let b = a extend {{ enriched=plus(a.value, scalar.value) score=plus(a.value, 1) }}
+let scalar=total(view.value group all)
 let view=sql`SELECT {projection} AS value FROM ${{b}} t`
 "#
             ),
         );
-        crate::compile(&repo)
+        let mut frontend = crate::Frontend::new(|query: &str, _: &Map<String, Schema>| {
+            assert!(query.contains(&format!("SELECT {projection} AS value")));
+            Ok(vec![Field::new("value", TypeSpec::Int)])
+        });
+        frontend.compile(&repo)
     };
     for column in ["value", "score", "t.score"] {
-        let (graph, src) = compile_view(column).unwrap();
+        let tl_graph::Compilation { graph, names: src } = compile_view(column).unwrap();
         let view = &graph.nodes[&src.tables["graph.tlane:view"].row.node];
         assert_eq!(spec(view).columns[0].len(), 1);
         assert_ne!(view.inputs["$in0.0"], src.tables["graph.tlane:b"].columns["enriched"]);
     }
     let cycle = compile_view("enriched").unwrap_err().to_string();
     assert!(cycle.contains("cycle"), "{cycle}");
+}
+
+#[test]
+fn views_reject_explain_and_temporary_scalar_substitutions() {
+    assert!(bind("EXPLAIN SELECT 1").is_err());
+    for bindings in ["temp let x=42", "temp let t=42 let x=t"] {
+        let mut repo = InMemoryVfs::default();
+        repo.add("input.tlane", format!("{bindings} let y=sql`SELECT ${{x}} AS value`"));
+        let err = crate::Frontend::new(bindings_only).compile(&repo).unwrap_err();
+        assert!(err.to_string().contains("temp binding x in SQL"), "{err}");
+    }
+}
+
+#[test]
+fn scalar_binding_can_supply_both_a_relation_and_a_literal() {
+    let mut repo = InMemoryVfs::default();
+    repo.add("input.tlane", "let x=42 let y=sql`SELECT value FROM ${x} WHERE value = ${x}`");
+    let tl_graph::Compilation { graph, names: src } =
+        crate::Frontend::new(|_: &str, schemas: &Map<String, Schema>| Ok(schemas["$in0"].clone()))
+            .compile(&repo)
+            .unwrap();
+    let node = &graph.nodes[&src.tables["input.tlane:y"].row.node];
+    assert!(spec(node).query.contains("value = 42"));
+    assert_eq!(node.inputs["$in0"], src.tables["input.tlane:x"].row);
 }

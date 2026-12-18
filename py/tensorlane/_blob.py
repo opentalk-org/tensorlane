@@ -8,7 +8,7 @@ import struct
 import tarfile
 from tempfile import NamedTemporaryFile, mkdtemp
 
-from ._transport import CONTROL, exact, frame, send
+from ._transport import CONTROL, exact, frame, send, send_raw
 
 READ_AHEAD = 256 << 10
 
@@ -67,10 +67,10 @@ class Blob(os.PathLike):
     def range(self, start, end):
         if self.size <= READ_AHEAD:
             if self.small is None:
-                self.sock.sendall(b"R" + self.descriptor + struct.pack(">QQ", 0, self.size))
+                send_raw(self.sock, b"R" + self.descriptor + struct.pack(">QQ", 0, self.size))
                 self.small = frame(self.sock, self.size)
             return self.small[start:end]
-        self.sock.sendall(b"R" + self.descriptor + struct.pack(">QQ", start, end))
+        send_raw(self.sock, b"R" + self.descriptor + struct.pack(">QQ", start, end))
         return frame(self.sock, end - start)
 
     def stat(self, *, follow_symlinks=True):
@@ -99,7 +99,7 @@ class Blob(os.PathLike):
 
     def __fspath__(self):
         if self.path is None and os.environ.get("TL_FUSE") == "1":
-            self.sock.sendall(b"M" + self.descriptor)
+            send_raw(self.sock, b"M" + self.descriptor)
             self.path = self._unpack(os.fsdecode(frame(self.sock, CONTROL)))
         if self.path is None:
             with NamedTemporaryFile(dir=self.temp, delete=False) as out, self.open("rb") as src:

@@ -1,6 +1,6 @@
 use super::{Result, error};
 
-pub(super) enum Statement<'a> {
+pub enum Statement<'a> {
     Keep { undo: bool, selectors: Vec<&'a str> },
     Refresh { undo: bool, target: &'a str, predicate: Option<&'a str> },
 }
@@ -44,7 +44,7 @@ fn parse(src: &str) -> Result<Statement<'_>> {
 /// Preserve SQL bytes verbatim. Only semicolons outside quoted strings,
 /// identifiers and comments delimit statements. SQL validation belongs to
 /// the logical validator and DataFusion, never the pure planner.
-pub(super) fn split(src: &str) -> Result<Vec<Statement<'_>>> {
+pub fn split(src: &str) -> Result<Vec<Statement<'_>>> {
     let mut out = vec![];
     let mut start = 0;
     let bytes = src.as_bytes();

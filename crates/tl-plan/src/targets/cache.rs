@@ -45,13 +45,6 @@ impl<'a> Scope<'a> {
                 }
             };
             add(name.clone(), &t.row);
-            if t.row.port.is_none()
-                && let Some(n) = nodes.get(&t.row.node)
-            {
-                for port in n.outputs.keys().filter(|p| !p.is_empty()) {
-                    add(format!("{name}[{port}]"), &t.row);
-                }
-            }
             for (col, r) in &t.columns {
                 add(format!("{name}.{col}"), r);
             }
@@ -128,6 +121,30 @@ fn matches_path(pattern: &str, path: &str) -> bool {
     rest.trim_matches('*').is_empty()
 }
 
+fn compatible_call(node: &OpNode, prior: &OpNode) -> bool {
+    let OpKind::Compute { shape, call, .. } = &node.kind else { return false };
+    let OpKind::Compute { shape: old_shape, call: old, .. } = &prior.kind else { return false };
+    if shape != old_shape
+        || call.scope != old.scope
+        || call.order != old.order
+        || call.output != old.output
+        || node.outputs.keys().ne(prior.outputs.keys())
+    {
+        return false;
+    }
+    let mut slots = node.inputs.keys().chain(prior.inputs.keys());
+    if !slots.all(|slot| node.input_delivery(slot) == prior.input_delivery(slot)) {
+        return false;
+    }
+    call.key.len() == old.key.len()
+        && call.key.iter().zip(&old.key).all(|(key, previous)| {
+            node.outputs.iter().all(|(port, schema)| {
+                let Some(index) = schema.iter().position(|f| f.name == *key) else { return false };
+                prior.outputs.get(port).and_then(|s| s.get(index)).is_some_and(|f| f.name == *previous)
+            })
+        })
+}
+
 fn keep(
     now: &Scope<'_>,
     old: Option<&Scope<'_>>,
@@ -161,7 +178,21 @@ fn keep(
     let mut hashes = Set::new();
     for id in wanted {
         let node = now.nodes[&id];
-        let paired = old.and_then(|base| now.previous(&id, base, &prior));
+        let paired = old.and_then(|base| {
+            // A renamed call site may still have a unique operation symbol
+            // and the same ordered inputs in the archived compilation.
+            if prior.is_empty() && !wildcard && !undo {
+                let candidates = now
+                    .symbols
+                    .get(&id)?
+                    .iter()
+                    .filter_map(|s| base.paths.get(s))
+                    .flat_map(|ids| ids.iter().cloned())
+                    .collect();
+                return now.previous(&id, base, &candidates);
+            }
+            now.previous(&id, base, &prior)
+        });
         if undo {
             hashes.insert(node.op_hash.clone());
             if let (Some(base), Some(other)) = (old, paired) {
@@ -174,6 +205,7 @@ fn keep(
                     OpKind::Compute {
                         shape: ComputeShape::Map1To1
                             | ComputeShape::Source
+                            | ComputeShape::Once
                             | ComputeShape::Expand1ToN
                             | ComputeShape::ManyToMany,
                         ..
@@ -182,14 +214,8 @@ fn keep(
             {
                 return Err(error(format!("KEEP requires a compatible compute op: {selector}")));
             }
-            let compatible = paired.as_ref().filter(|id| {
-                old.is_some_and(|base| {
-                    matches!(
-                        (&node.kind,&base.nodes[id].kind),
-                        (OpKind::Compute{shape:a,..}, OpKind::Compute{shape:b,..}) if a==b
-                    )
-                })
-            });
+            let compatible =
+                paired.as_ref().filter(|id| old.is_some_and(|base| compatible_call(node, base.nodes[id])));
             let base = match compatible {
                 Some(other) => other.clone(),
                 None if wildcard => NodeId::default(), // apply_keep reports the skipped operation
@@ -207,34 +233,31 @@ fn keep(
     Ok(())
 }
 
-pub fn cache_rules(
+pub(crate) fn cache_rules(
     src: &str,
     graph: &DesiredGraph,
     map: &SourceMap,
     base: Option<(&DesiredGraph, &SourceMap)>,
     targets: &[TargetPort],
 ) -> Result<Vec<CacheRule>> {
-    let ids = crate::planning::closure(graph, targets)?;
-    let now = Scope::new(graph, map, &ids);
-    let old = base.map(|(g, m)| Scope::new(g, m, g.nodes.keys()));
+    let statements = statements::split(src)?;
+    let ids: Set<_> = crate::planning::closure(graph, targets)?.into_iter().collect();
     let mut out = vec![];
-    for statement in statements::split(src)? {
+    let mut scopes = None;
+    for statement in statements {
         match statement {
             Statement::Keep { undo, selectors } => {
+                let (now, old) = scopes.get_or_insert_with(|| {
+                    (Scope::new(graph, map, &ids), base.map(|(g, m)| Scope::new(g, m, g.nodes.keys())))
+                });
                 for selector in selectors {
-                    keep(&now, old.as_ref(), selector, undo, &mut out)?;
+                    keep(now, old.as_ref(), selector, undo, &mut out)?;
                 }
             }
+            Statement::Refresh { target: "*", .. } => out.push(CacheRule::UnrefreshAll),
             Statement::Refresh { undo, target, predicate } => {
-                let matches = if target == "*" {
-                    ids.iter().cloned().collect::<Set<_>>()
-                } else {
-                    named(graph, map, target)?
-                        .into_iter()
-                        .map(|t| t.node)
-                        .filter(|n| now.nodes.contains_key(n))
-                        .collect()
-                };
+                let matches: Set<_> =
+                    named(map, target)?.into_iter().map(|t| t.node).filter(|n| ids.contains(n)).collect();
                 if matches.is_empty() {
                     return Err(error(format!("{target} is outside the selected targets")));
                 }

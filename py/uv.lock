@@ -128,20 +128,37 @@ source = { editable = "." }
 [package.optional-dependencies]
 worker = [
     { name = "pyarrow" },
+    { name = "tl-python" },
 ]
 
 [package.dev-dependencies]
 dev = [
     { name = "pyarrow" },
     { name = "pytest" },
+    { name = "tl-python" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "pyarrow", marker = "extra == 'worker'", specifier = ">=18" }]
+requires-dist = [
+    { name = "pyarrow", marker = "extra == 'worker'", specifier = ">=18" },
+    { name = "tl-python", marker = "extra == 'worker'", directory = "../crates/tl-python" },
+]
 provides-extras = ["worker"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "pyarrow", specifier = ">=18" },
     { name = "pytest", specifier = ">=8" },
+    { name = "tl-python", directory = "../crates/tl-python" },
 ]
+
+[[package]]
+name = "tl-python"
+version = "0.1.0"
+source = { directory = "../crates/tl-python" }
+dependencies = [
+    { name = "pyarrow" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "pyarrow", specifier = ">=18" }]

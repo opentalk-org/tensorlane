@@ -1,0 +1,52 @@
+import "pipelines/tts-benchmark/graph/render.tlane" as render
+
+from "pipelines/tts-benchmark/benchmark/audio.py" import describe
+from "pipelines/tts-benchmark/models/speech/tts/inflect.py" import InflectSynthesis
+from "pipelines/tts-benchmark/models/speech/tts/kokoro.py" import KokoroSynthesis
+from "pipelines/tts-benchmark/models/speech/tts/moss_tts_nano.py" import MossTTSNanoSynthesis
+from "pipelines/tts-benchmark/models/speech/tts/moss_tts_nano_voices.py" import MossTTSNanoVoicesSynthesis
+from "pipelines/tts-benchmark/models/speech/tts/piper.py" import PiperSynthesis
+from "pipelines/tts-benchmark/models/speech/tts/sanotts_amy.py" import SanoTTSAmySynthesis
+from "pipelines/tts-benchmark/models/speech/tts/sanotts_heart_nano.py" import SanoTTSHeartNanoSynthesis
+from "pipelines/tts-benchmark/models/speech/tts/supertonic.py" import SupertonicSynthesis
+
+// Keep the large waveform out of scoring and listening tables.
+type Take {
+  variant_id: str
+  prompt_id: str
+  seed: int
+  duration_s: float
+  sample_rate: int
+  clipping: float
+  rms_db: float
+}
+
+op inflect = InflectSynthesis()
+op kokoro = KokoroSynthesis()
+op moss_tts_nano = MossTTSNanoSynthesis()
+op moss_tts_nano_voices = MossTTSNanoVoicesSynthesis()
+op piper = PiperSynthesis()
+op sanotts_amy = SanoTTSAmySynthesis()
+op sanotts_heart_nano = SanoTTSHeartNanoSynthesis()
+op supertonic = SupertonicSynthesis()
+let inflect_micro_clips = render.builtin("inflect_micro", inflect)
+let inflect_nano_clips = render.builtin("inflect_nano", inflect)
+let kokoro_clips = render.builtin("kokoro", kokoro)
+let moss_tts_nano_clips = render.clone("moss_tts_nano", moss_tts_nano)
+let moss_tts_nano_voices_clips = render.builtin("moss_tts_nano_voices", moss_tts_nano_voices)
+let piper_clips = render.builtin("piper", piper)
+let sanotts_amy_clips = render.fixed_voice("sanotts_amy", sanotts_amy)
+let sanotts_heart_nano_clips = render.builtin("sanotts_heart_nano", sanotts_heart_nano)
+let supertonic_clips = render.builtin("supertonic", supertonic)
+let clips = [
+  ...inflect_micro_clips,
+  ...inflect_nano_clips,
+  ...kokoro_clips,
+  ...moss_tts_nano_clips,
+  ...moss_tts_nano_voices_clips,
+  ...piper_clips,
+  ...sanotts_amy_clips,
+  ...sanotts_heart_nano_clips,
+  ...supertonic_clips,
+]
+let takes = describe(clips.variant_id, clips.prompt_id, clips.seed, clips.audio)

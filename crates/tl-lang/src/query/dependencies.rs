@@ -9,6 +9,7 @@ use super::{
 #[derive(Default)]
 pub(crate) struct Dependencies {
     pub names: Vec<String>,
+    pub relations: Set<usize>,
     unqualified: Set<String>,
     qualified: Map<String, Set<String>>,
     aliases: Map<String, Set<String>>,
@@ -26,11 +27,13 @@ impl Dependencies {
     }
 
     fn relation(&mut self, r: &TableFactor) {
-        if let TableFactor::Table { name, alias: Some(alias), .. } = r
+        if let TableFactor::Table { name, alias, .. } = r
             && let Some(id) = name.0.first().and_then(ObjectNamePart::as_ident)
             && let Some(i) = id.value.strip_prefix("$arg").and_then(|s| s.parse::<usize>().ok())
             && let Some(source) = self.names.get(i)
         {
+            self.relations.insert(i);
+            let Some(alias) = alias else { return };
             if !alias.columns.is_empty() {
                 self.unqualified.insert("*".into());
             }

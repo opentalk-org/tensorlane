@@ -1,0 +1,9 @@
+[package]
+name = "tl-api"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tl-run.workspace = true
+serde.workspace = true
+tl-core.workspace = true

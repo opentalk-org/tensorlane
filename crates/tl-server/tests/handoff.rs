@@ -39,7 +39,7 @@ fn protected_publication_checks_both_local_and_promoted_sources() {
 fn only_compile_the_verified_commit() -> tl_core::Result<()> {
     use std::cell::RefCell;
     use tl_core::{Error, Map, Result};
-    use tl_graph::{DesiredGraph, SourceMap};
+    use tl_graph::Compilation;
     use tl_repo::{Dependency, Repository};
     use tl_server::{CompilerHook, SourcePolicy};
     use tl_source::{InMemoryVfs, Vfs};
@@ -67,10 +67,10 @@ fn only_compile_the_verified_commit() -> tl_core::Result<()> {
     }
 
     impl CompilerHook for Project<'_> {
-        fn compile(&mut self, snapshot: &dyn Vfs) -> Result<(DesiredGraph, SourceMap)> {
+        fn compile(&mut self, snapshot: &dyn Vfs) -> Result<Compilation> {
             self.0.borrow_mut().push("compile");
             assert_eq!(snapshot.text("revision")?, "a".repeat(40));
-            Ok((DesiredGraph::default(), SourceMap::default()))
+            Ok(Compilation { graph: Default::default(), names: Default::default() })
         }
     }
 

@@ -5,16 +5,18 @@ import json
 import os
 import socket
 import struct
-from contextlib import closing
+from threading import Lock
 
 import pyarrow as pa
 
-FRAME = 256 << 20
+from tensorlane_native import FRAME
+
 CONTROL = 16 << 20
 # Some standalone Python builds omit these Linux UAPI constants.
-ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
 GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
 SEALS = 0x01 | 0x02 | 0x04 | 0x08  # SEAL, SHRINK, GROW, WRITE
+# One connection per worker. A partial iterator flush can overlap a blob RPC.
+_write = Lock()
 
 
 def exact(sock, size):
@@ -35,15 +37,26 @@ def frame(sock, limit=FRAME):
     return exact(sock, size)
 
 
+def send_raw(sock, header, data=None):
+    with _write:
+        sock.sendall(header)
+        if data is not None:
+            sock.sendall(data)
+
+
 def send(sock, tag, data, limit=FRAME):
     if len(data) > limit:
         raise ValueError("outgoing frame too large")
-    sock.sendall(tag + struct.pack(">I", len(data)))
-    sock.sendall(data)
+    send_raw(sock, tag + struct.pack(">I", len(data)), data)
 
 
 def receive(sock):
     op = json.loads(frame(sock, CONTROL))
+    batch, shared = receive_batch(sock)
+    return op, batch, shared
+
+
+def receive_batch(sock):
     tag, fds, flags, _ = socket.recv_fds(sock, 1, 1, getattr(socket, "MSG_CMSG_CLOEXEC", 0))
     try:
         if flags & socket.MSG_CTRUNC:
@@ -61,32 +74,19 @@ def receive(sock):
             batch = reader.read_next_batch()
             if next(reader, None) is not None:
                 raise ValueError("expected a single batch")
-        return op, batch, tag == b"F"
+        return batch, tag == b"F"
     finally:
         for fd in fds:
             os.close(fd)
 
 
-def write_batch(sock, batch, shared):
-    if batch.nbytes > FRAME:
-        raise ValueError("worker batch too large")
-    if shared and hasattr(os, "memfd_create"):
-        try:
-            fd = os.memfd_create("tl-arrow", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
-        except OSError:
-            pass
-        else:
-            with os.fdopen(fd, "wb") as file:
-                with pa.ipc.new_stream(file, batch.schema) as writer:
-                    writer.write_batch(batch)
-                file.flush()
-                if file.tell() > FRAME:
-                    raise ValueError("worker batch too large")
-                fcntl.fcntl(fd, ADD_SEALS, SEALS)
-                if socket.send_fds(sock, [b"F"], [fd]) != 1:
+def sender(sock, shared):
+    def transfer(payload):
+        if isinstance(payload, int):
+            with _write:
+                if socket.send_fds(sock, [b"F"], [payload]) != 1:
                     raise OSError("failed to transfer worker descriptor")
-            return
-    with closing(pa.BufferOutputStream()) as sink:
-        with pa.ipc.new_stream(sink, batch.schema) as writer:
-            writer.write_batch(batch)
-        send(sock, b"B", sink.getvalue())
+        else:
+            send(sock, b"B", payload)
+
+    return lambda batch: batch.transfer(shared, transfer)

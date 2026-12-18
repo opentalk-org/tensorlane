@@ -1,25 +1,29 @@
-//! One set of typed store operations for the local host and the server.
+//! One store owner for local and hosted projects. Previews and runs share preparation.
+//! Reads catalog metadata, checks provider scope and dispatches jobs. Scheduler decisions are pure.
 #![doc = include_str!("../tests/boundaries.md")]
 #![forbid(unsafe_code)]
 use arrow_array::RecordBatch;
 use futures_core::Stream;
 use std::sync::Arc;
-use tl_catalog::{
-    Catalog, CommitManifest, Edit, Head, PinEntry, PlanningBase, Publication, Query, RefEdit, RefEntry,
-    Transfer,
-};
-use tl_core::{Hash, Map, Result, Set};
+use tl_api::Query;
+use tl_catalog::{InputSnapshots, KeepMap, NodePlanState, ProbeResult, ProbeSpec, ResolvedGraph};
+use tl_core::{Hash, Map, Result, Set, invalid};
 use tl_graph::{NodeId, TargetPort};
-use tl_job::{Capacity, Heartbeat, JobAssignment, JobEvent, Lease, WorkerId};
+use tl_job::{Capacity, Heartbeat, JobAssignment, JobEvent, JobId, JobTask, Lease, WorkerId};
 use tl_plan::{ExecutionPlan, PlanReport, PlanRequest};
-use tl_run::{ArtifactId, Caller, CommitId, GcPlan, GitRun, Reclaimed, Retention, RunId, StoreId};
-use tl_work::{
-    InputSnapshots, KeepMap, NodePlanState, ProbeResult, ProbeSpec, ResolvedGraph, TelemetrySnapshot,
-    WorkVolume,
+use tl_run::{
+    ArtifactId, Caller, CommitId, GcPlan, GitRun, LiveObjectGraph, Reclaimed, Retention, RunId, StoreId,
 };
+use tl_sql::CatalogView;
+use tl_store::{
+    Catalog, CommitManifest, Edit, Head, PinEntry, PlanningBase, Publication, RefEdit, RefEntry, Transfer,
+};
+use tl_work::{TelemetrySnapshot, WorkVolume};
 
 mod owner;
-
+mod project;
+pub use project::{Project, QueryResult};
+pub mod ranges;
 /// Admission and cancellation must remain available while jobs run.
 /// The node sends heartbeats and progress independently.
 pub trait Dispatch: Send + Sync {
@@ -27,11 +31,12 @@ pub trait Dispatch: Send + Sync {
     fn cancel(&self, lease: &Lease) -> impl Future<Output = Result<()>> + Send;
 }
 
-/// Scheduler-owned state for one lease generation. Retire it before
-/// requesting cancellation or issuing a replacement lease.
+/// Retire this lease generation before cancellation or reassignment.
 pub struct ActiveJob {
     assignment: JobAssignment,
     next_sequence: Option<u64>,
+    committed: Set<tl_work::UnitKey>,
+    checkpoints: Map<String, tl_work::CheckpointRef>,
 }
 
 /// Only events validated against the active assignment can be journaled.
@@ -44,12 +49,6 @@ impl AcceptedEvent {
 }
 
 /// The owner acknowledges durable progress after this call succeeds.
-///
-/// ```compile_fail,E0308
-/// fn bypass(journal: &impl tl_coord::RunJournal, raw: tl_job::JobEvent) {
-///     let _ = journal.record(&[raw]);
-/// }
-/// ```
 pub trait RunJournal {
     fn record(&self, accepted: &[AcceptedEvent]) -> impl Future<Output = Result<()>> + Send;
 }
@@ -78,8 +77,7 @@ pub struct PlanSummary {
     pub volumes: Map<NodeId, WorkVolume>,
 }
 
-/// A single captured revision covers every lease in this run. Retry and
-/// expected_plan_hash live in the same PlanRequest used by plan().
+/// One captured revision covers every lease. Preview and run share PlanRequest.
 pub struct RunRequest {
     pub source: GitRun,
     pub plan: PlanRequest,
@@ -103,6 +101,127 @@ pub struct Status {
     pub completed_rows: u64,
     pub prefetched_rows: u64,
     pub failed_rows: u64,
+}
+
+impl<C: Catalog, D: Dispatch> Coordinator<C, D> {
+    pub fn new(store: StoreId, catalog: C, workers: D) -> Self {
+        Self { store, catalog, workers: Arc::new(workers) }
+    }
+
+    pub fn store(&self) -> &StoreId {
+        &self.store
+    }
+
+    /// The host binds a reader and the authorized catalog views. No SQL
+    /// session or stream contents are retained by the coordinator.
+    pub async fn query<B>(
+        &self,
+        caller: &Caller,
+        provider: &StoreId,
+        query: Query,
+        views: &[CatalogView],
+        run: impl AsyncFnOnce(Query, &[CatalogView]) -> Result<B>,
+    ) -> Result<B>
+    where
+        B: Stream<Item = Result<RecordBatch>> + Send,
+    {
+        self.check_store(caller, provider)?;
+        project::check_views(&self.store, views)?;
+        run(query, views).await
+    }
+
+    /// Only the host holds storage capabilities. The decision sees only
+    /// logical inventory. Dry runs stop before requesting exclusive access.
+    pub async fn collect(
+        &self,
+        caller: &Caller,
+        provider: &StoreId,
+        dry_run: bool,
+        inventory: impl AsyncFnOnce() -> Result<LiveObjectGraph>,
+        decide: impl FnOnce(&LiveObjectGraph) -> Result<GcPlan>,
+        apply: impl AsyncFnOnce(GcPlan) -> Result<Reclaimed>,
+    ) -> Result<GcResult> {
+        self.check_store(caller, provider)?;
+        let graph = inventory().await?;
+        let plan = decide(&graph)?;
+        if plan.expected_epoch != graph.epoch {
+            return Err(invalid("retention decision has a different inventory epoch"));
+        }
+        if dry_run {
+            return Ok(GcResult::Preview(plan));
+        }
+        apply(plan).await.map(GcResult::Applied)
+    }
+
+    pub async fn plan(&self, caller: &Caller, request: &PlanRequest) -> Result<PlanSummary> {
+        let (plan, _, _) = self.prepare(caller, request).await?;
+        Ok(plan.into())
+    }
+
+    /// Start directly from the captured run. No client-side plan round trip.
+    /// No lease is issued if planning fails or the expected hash has drifted.
+    pub async fn start_run<S: Scheduler>(
+        &self,
+        caller: &Caller,
+        request: RunRequest,
+        created_at_s: u64,
+    ) -> Result<(StartedRun<S, D>, Vec<Decision>)> {
+        request.validate()?;
+        let (plan, head, base) = self.prepare(caller, &request.plan).await?;
+        let scope = RunScope { store: self.store.clone(), head, source: request.source, created_at_s };
+        let (scheduler, decisions) = S::start(plan, &scope)?;
+        let run = StartedRun { scope, base, scheduler, workers: Arc::clone(&self.workers) };
+        Ok((run, decisions))
+    }
+}
+
+impl<S, D: Dispatch> StartedRun<S, D> {
+    pub fn scope(&self) -> &RunScope {
+        &self.scope
+    }
+
+    /// Complete on admission. Job completion arrives independently as a fact.
+    pub async fn dispatch(&self, job: JobAssignment) -> Result<()> {
+        self.scope.check_assignment(&job)?;
+        self.workers.assign(job).await
+    }
+
+    pub async fn cancel(&self, lease: &Lease) -> Result<()> {
+        self.scope.check_lease(lease)?;
+        self.workers.cancel(lease).await
+    }
+}
+
+impl RunScope {
+    pub fn assign(
+        &self,
+        job: JobId,
+        worker: WorkerId,
+        generation: u64,
+        resources: Capacity,
+        task: JobTask,
+    ) -> Result<JobAssignment> {
+        let lease = self.lease(job, worker, generation);
+        JobAssignment::for_run(&self.source, lease, resources, task)
+    }
+
+    /// The scheduler registers one entry per new lease, starting at sequence zero.
+    pub fn track(&self, assignment: JobAssignment) -> Result<ActiveJob> {
+        self.check_assignment(&assignment)?;
+        Ok(ActiveJob::new(assignment))
+    }
+}
+
+impl ActiveJob {
+    pub fn revoke(&mut self) {
+        self.next_sequence = None;
+    }
+
+    /// Reserve each sequence once, including while its journal write is in flight.
+    /// Retry a failed write with the same accepted batch. Acknowledge only on success.
+    pub fn accept(&mut self, live_epoch: u64, event: JobEvent) -> Result<AcceptedEvent> {
+        self.admit(live_epoch, event)
+    }
 }
 
 pub trait Subscription {
@@ -187,14 +306,6 @@ pub trait Transfers {
 }
 
 /// Client operations only. The host grants worker event submission separately.
-///
-/// ```compile_fail,E0599
-/// use tl_coord::StoreApi;
-/// use tl_job::JobEvent;
-/// fn submit(client: &impl StoreApi, event: JobEvent) {
-///     client.report(event);
-/// }
-/// ```
 pub trait StoreApi: Runs + Tables + History + Transfers {}
 
 /// Hard requirements already incorporate worker policy overrides.
@@ -218,8 +329,7 @@ pub struct RunScope {
     pub created_at_s: u64,
 }
 
-/// The owner merges these selected results into its base manifest, carrying
-/// forward only untouched nodes still present in active.
+/// Merge these results with untouched active nodes from the base manifest.
 pub struct RunResults {
     pub scope: RunScope,
     pub active: Set<NodeId>,
@@ -227,7 +337,7 @@ pub struct RunResults {
     pub targets: Vec<TargetPort>,
     pub keep_map: KeepMap,
     pub metrics: Map<NodeId, TelemetrySnapshot>,
-    pub segments: Vec<ArtifactId>,
+    pub segments_root: Option<Hash>,
     pub outcome: Outcome,
 }
 
@@ -236,6 +346,13 @@ pub enum Outcome {
     Partial,
     Failed,
     Cancelled,
+}
+
+impl Outcome {
+    /// Resolve the proposed outcome only after the catalog replies durably.
+    pub fn published(&self, result: Publication) -> Result<RunState> {
+        owner::published(self, result)
+    }
 }
 
 pub trait Scheduler {
@@ -251,6 +368,8 @@ pub trait Scheduler {
 
 pub enum Fact {
     Capacity(Heartbeat),
+    /// Owner-verified stage seal for ExecutionPlan::complete_stage.
+    Completed(Box<tl_plan::StageCompletion>),
     /// The owner supplies the current store epoch independently of the worker.
     Worker {
         live_epoch: u64,

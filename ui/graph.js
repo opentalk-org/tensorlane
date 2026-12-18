@@ -1,5 +1,4 @@
-import { $, S, esc, icon, fmt, empty } from './app.js'
-import { actions, status, label, badge } from './code.js'
+import { $, S, esc, icon, fmt, empty, actions, status, label, badge } from './presentation.js'
 
 const width = 270
 let watching, layout, x = 0, y = 0, zoom = 1, renderKey
@@ -47,11 +46,16 @@ function arrange(nodes) {
   return { byId, width: span, height: bottom - 74 }
 }
 
+function outlet(input) {
+  const parent = layout.byId.get(input.id)
+  const port = parent.ports.indexOf(input.column)
+  return parent.x + (port === -1 || parent.ports.length === 1 ? width / 2 : width * (.3 + (port % 2) * .4))
+}
+
 function edge(box, input, i) {
   const parent = layout.byId.get(input.id)
   const column = input.column || ''
-  const port = parent.ports.indexOf(column)
-  const a = parent.x + (port === -1 || parent.ports.length === 1 ? width / 2 : width * (.3 + (port % 2) * .4))
+  const a = outlet(input)
   const b = parent.y + parent.height
   const c = box.x + width * (i + 1) / (box.inputs.length + 1)
   const d = box.y
@@ -72,12 +76,13 @@ function edge(box, input, i) {
 function card({ n, x, y, ports, height }) {
   const symbol = n.tables[0]?.split(':').pop()
   const name = (n.kind === 'Compute' ? n.name : symbol) || n.name || label(n)
+  const detail = S.embedded && symbol && symbol !== name ? label(n) + ' → ' + symbol : label(n)
   const portList = ports.map(p => `<span data-column="${esc(p)}" title="${esc(p)}">${esc(p)}</span>`).join('')
   return `<article class="card" data-node="${esc(n.id)}"
       style="left:${x}px;top:${y}px;width:${width}px;height:${height}px">
     <div class="head">${badge(n)}
       <div class="flex"><button class="name" title="${esc(name)}">${esc(name)}</button>
-        <small>${esc(label(n))}${n.rows != null ? ' · ' + fmt(n.rows) + ' rows' : ''}</small>
+        <small>${esc(detail)}${n.rows != null ? ' · ' + fmt(n.rows) + ' rows' : ''}</small>
       </div>${status(n)}</div>
     <div class="ports">${portList || '<small>No output columns</small>'}</div>
     ${actions(n)}</article>`
@@ -176,6 +181,8 @@ export function graph() {
     renderKey = nodes
     layout = arrange(nodes)
     const boxes = [...layout.byId.values()]
+    // Keep wires in visual port order even when arguments were bound in a different order.
+    for (const box of boxes) box.inputs.sort((a, b) => outlet(a) - outlet(b))
     const edges = boxes.flatMap(b => b.inputs.map((i, j) => edge(b, i, j))).join('')
     canvas.innerHTML = `<div id="scene"><svg id="links" width="${layout.width}" height="${layout.height}">
         ${edges}</svg>${boxes.map(card).join('')}</div>

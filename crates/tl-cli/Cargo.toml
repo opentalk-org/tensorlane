@@ -3,26 +3,42 @@ name = "tl-cli"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["assembly"]
+assembly = ["dep:tl-job", "dep:tl-exec", "dep:tl-gc", "dep:tl-graph", "dep:tl-node", "dep:tl-store", "dep:tl-coord", "dep:tl-server"]
+
 [dependencies]
-tl-job.workspace = true
-tl-exec.workspace = true
-tl-catalog.workspace = true
-tl-gc.workspace = true
+tl-net.workspace = true
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+rustix = { version = "1", features = ["process", "fs"] }
+arrow-array.workspace = true
+arrow-ipc = "59"
+arrow-buffer = "59"
+arrow-json = "59"
+arrow-csv = "59"
+arrow-cast = { version = "59", features = ["prettyprint"] }
+url = "2"
+tl-repo.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tl-job = {workspace = true, optional = true}
+tl-exec = {workspace = true, optional = true}
+tl-api.workspace = true
+tl-gc = {workspace = true, optional = true}
 tl-core.workspace = true
-tl-graph.workspace = true
+tl-graph = {workspace = true, optional = true}
 tl-run.workspace = true
 tl-source.workspace = true
 tl-lang.workspace = true
-tl-node.workspace = true
-tl-store.workspace = true
+tl-node = {workspace = true, optional = true}
+tl-store = {workspace = true, optional = true}
 tl-sql.workspace = true
-tl-coord.workspace = true
-tl-server.workspace = true
+tl-coord = {workspace = true, optional = true}
+tl-server = {workspace = true, optional = true}
 
 [dev-dependencies]
+tl-catalog.workspace = true
 tl-work.workspace = true
-arrow-array.workspace = true
 futures-core.workspace = true
-tl-net.workspace = true
 tl-plan.workspace = true
-serde_json.workspace = true

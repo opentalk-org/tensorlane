@@ -1,2 +1,0 @@
-{"id": "a1", "speaker": "alice", "path": "data/sample_a1.wav", "lang": "en", "created_at": "2026-01-01T00:00:00Z", "raw_header": null}
-{"id": "a2", "speaker": "bob", "path": "data/sample_a2.wav", "lang": "en", "created_at": "2026-01-01T00:05:00Z", "raw_header": null}

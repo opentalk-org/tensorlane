@@ -22,7 +22,9 @@ pub fn format(src: &str) -> Result<String> {
     let mut groups = vec![];
     let mut start = 0;
     while !p.peek().is_empty() {
-        let rank = rank(&p.item(true)?);
+        let item = p.item(true)?;
+        let rank = rank(&item);
+        let path = if let Item::Import { path, .. } = item { path } else { String::new() };
         let mut end = tokens.partition_point(|t| t.end <= p.tokens[p.pos - 1].end);
         while let Some(t) = tokens.get(end) {
             if t.kind != Kind::Comment || src[tokens[end - 1].end..t.start].contains('\n') {
@@ -30,25 +32,30 @@ pub fn format(src: &str) -> Result<String> {
             }
             end += 1;
         }
-        groups.push((rank, &tokens[start..end]));
+        groups.push((rank, path, &tokens[start..end]));
         start = end;
     }
-    groups.sort_by_key(|(rank, _)| *rank);
+    groups.sort_by(|(a, x, _), (b, y, _)| (a, x).cmp(&(b, y)));
     let mut output = String::new();
     let mut prev = None;
-    for (rank, group) in groups {
+    for (rank, _, group) in groups {
         if prev.is_some_and(|last| last != rank) {
             output.push('\n');
         }
-        output.push_str(&p.layout.render(src, group));
+        output.push_str(&p.layout.render(src, group)?);
         prev = Some(rank);
     }
-    output.push_str(&p.layout.render(src, &tokens[start..]));
+    output.push_str(&p.layout.render(src, &tokens[start..])?);
     Ok(output)
 }
 
 fn space(left: &Token<'_>, right: &Token<'_>, layout: &Layout) -> bool {
-    if layout.unary.contains(&left.start)
+    if right.text == "@" && left.text == "," {
+        return true;
+    }
+    if layout.option_operators.contains(&left.start)
+        || layout.option_operators.contains(&right.start)
+        || layout.unary.contains(&left.start)
         || matches!(left.text, "(" | "[" | "." | "..." | "@")
         || matches!(right.text, "." | "," | ":" | "?" | ")" | "]" | "@")
         || (left.text == "sql" && right.kind == Kind::Sql)
@@ -87,7 +94,7 @@ struct Group {
 }
 
 impl Layout {
-    fn render(&self, src: &str, tokens: &[Token<'_>]) -> String {
+    fn render(&self, src: &str, tokens: &[Token<'_>]) -> Result<String> {
         let mut out = String::new();
         let mut groups: Vec<Group> = vec![];
         let mut depth = 0;
@@ -123,8 +130,18 @@ impl Layout {
                 out.push(' ');
                 col += 1;
             }
-            out.push_str(t.text);
-            col += t.text.chars().count();
+            if t.kind == Kind::Sql {
+                let rendered = super::sql::format(t.text, depth, col)?;
+                col = if let Some((_, last)) = rendered.rsplit_once('\n') {
+                    last.chars().count()
+                } else {
+                    col + rendered.chars().count()
+                };
+                out.push_str(&rendered);
+            } else {
+                out.push_str(t.text);
+                col += t.text.chars().count();
+            }
             if t.kind == Kind::Comment {
                 newline = newline || split_comment;
                 continue;
@@ -161,6 +178,6 @@ impl Layout {
         if !out.is_empty() {
             out.push('\n');
         }
-        out
+        Ok(out)
     }
 }

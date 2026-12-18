@@ -1,4 +1,4 @@
-"""Build the grammar in a clean tree and run Tree-sitter against real projects."""
+"""Build the grammar in a clean tree and run Tree-sitter against the corpus and inline syntax samples."""
 
 import argparse
 import json
@@ -29,14 +29,11 @@ def verify(tmp, neovim):
 
     run("tree-sitter", "generate", "--abi", "14")
     cli("test")
-    example = here.parents[1] / "docs/example"
-    files = sorted(example.rglob("*.tlane"))
-    assert files, f"Missing fixtures in {example}"
-    cli("parse", "--quiet", "--time", "--stat", *files)
-    output = cli("highlight", "--html", "--css-classes", *files, capture_output=True)
-    for capture in ("<span class='module'>bge</span>", "<span class='function'>EmbedModel</span>"):
-        assert capture in output.stdout, capture
     sample = tmp / "sample.tlane"
+    sample.write_text('import "lib.tlane" as lib\nfrom "ops.py" import Score\nop score = Score()\n')
+    output = cli("highlight", "--html", "--css-classes", sample, capture_output=True)
+    for capture in ("<span class='module'>lib</span>", "<span class='function'>Score</span>"):
+        assert capture in output.stdout, capture
     sample.write_text('let x=sql`SELECT id FROM ${src.table} WHERE x > ${floor} ORDER BY id`\n')
     cli("parse", "--quiet", sample, "--edits", "4 1 y")
     output = cli("query", "queries/injections.scm", sample, capture_output=True)

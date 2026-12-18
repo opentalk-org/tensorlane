@@ -1,17 +1,45 @@
-//! SQL planning uses schemas alone. Data queries stream Arrow batches.
+//! Validate SQL from schemas or evaluate a query over supplied streams.
+//! Logical validation is pure. Query providers read through a scan callback or ordered inputs.
 #![doc = include_str!("../tests/boundaries.md")]
 #![forbid(unsafe_code)]
 use arrow_array::RecordBatch;
-use futures_core::Stream;
-use tl_catalog::{CatalogView, Query};
+use futures::Stream;
+use tl_api::Query;
 use tl_core::{Map, Result};
 use tl_graph::{Schema, SqlSpec};
+use tl_run::{CommitId, StoreId};
 use tl_work::Scan;
+
+/// The owner binds only authorized immutable sources for this query.
+pub struct CatalogView {
+    pub store: StoreId,
+    pub commit: CommitId,
+    /// An explicitly bound SQL qualifier, or None for unqualified names.
+    pub alias: Option<String>,
+    pub tables: Map<String, (tl_core::Hash, InputSchema)>,
+}
+
+/// Logical names and types come from the binding. Supply the physical Arrow
+/// schema for inline blobs or tensors whose dtype or width is unspecified.
+/// The default blob representation is a durable 52-byte descriptor.
+pub struct InputSchema {
+    pub fields: Schema,
+    pub physical: Option<datafusion::arrow::datatypes::SchemaRef>,
+}
+
+impl From<Schema> for InputSchema {
+    fn from(fields: Schema) -> Self {
+        Self { fields, physical: None }
+    }
+}
 
 pub trait Logical {
     /// Resolve a normalized pipeline SELECT from schemas alone, without a catalog.
-    fn validate_view(&self, query: &str, inputs: &Map<String, Schema>) -> Result<Schema>;
+    fn validate_view(&self, query: &str, inputs: &Map<String, Schema>) -> Result<Schema> {
+        validate_view(query, inputs)
+    }
     /// Pure, read-only SELECT/EXPLAIN validation with literal binding.
+    /// Use quoted SQL identifiers for qualified keys, e.g. `"main"."file.tlane:var"`.
     fn describe(&self, query: &Query, schemas: &Map<String, Schema>) -> Result<Schema>;
 }
 
@@ -23,8 +51,8 @@ pub trait Engine: Sync {
     fn query<B>(
         &self,
         request: Query,
-        views: &[CatalogView<'_>],
-        read: impl Fn(Scan<'_>) -> B + Send + Sync,
+        views: &[CatalogView],
+        read: impl Fn(Scan<'_>) -> B + Send + Sync + 'static,
     ) -> impl Future<Output = Result<Self::Output>> + Send
     where
         B: Stream<Item = Result<RecordBatch>> + Send + 'static;
@@ -38,6 +66,22 @@ pub trait View: Sync {
     fn view(
         &self,
         spec: &SqlSpec,
-        inputs: Vec<impl Stream<Item = Result<RecordBatch>> + Send + 'static>,
-    ) -> Self::Output;
+        inputs: Vec<(impl Into<InputSchema>, impl Stream<Item = Result<RecordBatch>> + Send + 'static)>,
+    ) -> Result<Self::Output>;
+}
+
+mod bind;
+mod engine;
+mod input;
+mod replay;
+mod schema;
+mod types;
+
+pub use bind::predicate_inputs;
+pub use engine::{Batches, DataFusion};
+
+/// Infer a pipeline SELECT after the language frontend has bound its tables
+/// and literals. This entry point has no catalog or scan capability.
+pub fn validate_view(query: &str, inputs: &Map<String, Schema>) -> Result<Schema> {
+    schema::validate(query, inputs)
 }

@@ -11,9 +11,9 @@ type Row {
     key id: str
     x: int
 }
-let inputs = Row
-let t = { from inputs y = f(inputs.x) }
-let chain = { from t z = g(t.y) }
+external inputs: Row
+let t = inputs extend { y = f(inputs.x) }
+let chain = t extend { z = g(t.y) }
 """
 ROOT = "pipeline.tlane:inputs"
 TABLE = "pipeline.tlane:t"

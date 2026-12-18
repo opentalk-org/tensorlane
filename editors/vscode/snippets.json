@@ -1,0 +1,9 @@
+{
+  "Import operation": { "prefix": "from", "body": "from \"${1:ops.py}\" import ${2:operation}" },
+  "Declare input": { "prefix": "external", "body": "external ${1:rows}: { key id: str, ${2:value}: ${3:float} }" },
+  "Extend": { "prefix": "extend", "body": ["let ${1:result} = ${2:rows} extend {", "  ${3:score} = ${4:score}(${2}.${5:value})", "}"] },
+  "Group": { "prefix": "group", "body": "let ${1:out} = ${2:reduce}(${3:rows} group by ${3}.${4:id})" },
+  "Cogroup": { "prefix": "cogroup", "body": "let ${1:out} = ${2:reconcile}(${3:a}, ${4:b} cogroup by ${3}.${5:id} == ${4}.${6:uid})" },
+  "Query": { "prefix": "sql", "body": "let ${1:view} = sql`SELECT ${2:*} FROM \\${${3:source}\\}`" },
+  "Tune": { "prefix": "tune", "body": "tune ${1:operation} { concurrency = ${2:4} }" }
+}

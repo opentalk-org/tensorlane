@@ -1,11 +1,13 @@
-//! Pure scheduler and worker messages. No sockets, process handles or storage access.
+//! Worker assignments, capacity, leases and ordered progress events.
+//! Validates supplied values without contacting workers or storage.
 #![forbid(unsafe_code)]
 use serde::{Deserialize, Serialize};
 use tl_core::{Error, Hash, Map, Result, Set, invalid};
 use tl_graph::{ActorId, ActorSpec, OpNode, PersistMode, SlotKey, TargetPort, lineage};
 use tl_run::{ArtifactId, GitRevision, GitRun, RunId, StoreId};
 use tl_work::{
-    BucketKey, CheckpointRef, StageWork, TelemetrySnapshot, UnitKey, UnitReceipt, WorkKind, WorkVolume,
+    BucketKey, CheckpointRef, MaskSpec, StageWork, TelemetrySnapshot, UnitKey, UnitReceipt, WorkKind,
+    WorkVolume,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -71,7 +73,7 @@ pub struct JobAssignment {
 impl JobAssignment {
     /// The coordinator uses its captured revision, never a SHA chosen per job.
     pub fn for_run(source: &GitRun, lease: Lease, resources: Capacity, task: JobTask) -> Result<Self> {
-        if source.run_id.is_empty() || source.run_id != lease.run {
+        if source.run_id.is_empty() || source.run_id != lease.run || lease.authorization.is_empty() {
             return Err(invalid("lease does not belong to a captured run"));
         }
         if let JobTask::Execute(work) = &task {
@@ -87,16 +89,25 @@ impl JobAssignment {
         }
         match (&self.task, &event.update) {
             (JobTask::Execute(work), JobUpdate::Committed(receipt)) => {
-                work.has_output(&receipt.output) && work.units.contains(&receipt.unit)
+                work.accepts_receipt(receipt, self.lease.generation)
             }
             (JobTask::Build { build_key, .. }, JobUpdate::Built { build_key: actual, .. }) => {
                 build_key == actual
             }
             (JobTask::Execute(work), JobUpdate::Streaming { output, .. }) => work.has_output(output),
-            (
-                JobTask::Execute(_),
-                JobUpdate::Persistence(_) | JobUpdate::Skipped(_) | JobUpdate::Checkpoint { .. },
-            ) => true,
+            (JobTask::Execute(work), JobUpdate::Checkpoint { bucket, checkpoint }) => {
+                work.units.iter().any(|unit| unit.key() == bucket)
+                    && checkpoint.matches(&work.operation, self.lease.generation)
+            }
+            (JobTask::Execute(work), JobUpdate::Persistence(mode)) => {
+                // A worker cannot waive a durable requirement. The owner must
+                // authorize any drop before dispatch. Unresolved auto defaults to stored.
+                match work.operation.persist {
+                    PersistMode::Stored | PersistMode::Auto => *mode == PersistMode::Stored,
+                    PersistMode::Ephemeral => *mode == PersistMode::Ephemeral,
+                }
+            }
+            (JobTask::Execute(_), JobUpdate::Skipped(_)) => true,
             (
                 _,
                 JobUpdate::PendingUpload(_)
@@ -114,6 +125,8 @@ impl JobAssignment {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lease {
+    pub owner_term: u64,
+    pub authorization: Hash,
     pub store: StoreId,
     pub run: RunId,
     pub job: JobId,
@@ -135,6 +148,10 @@ pub enum JobInput {
 #[serde(deny_unknown_fields)]
 pub struct Execution {
     pub operation: OpNode,
+    /// Shared by every assigned range and output of this execution.
+    pub execution: Hash,
+    /// Immutable projected input versions for this execution.
+    pub dependencies: Hash,
     pub stage: StageWork,
     pub inputs: Map<SlotKey, JobInput>,
     pub units: Set<UnitKey>,
@@ -160,7 +177,7 @@ pub enum JobUpdate {
     Checkpoint { bucket: BucketKey, checkpoint: CheckpointRef },
     Built { build_key: Hash, binary: ArtifactId },
     Streaming { output: TargetPort, stream: Hash },
-    Finished { metrics: TelemetrySnapshot, failed_rows: u64, segments: Vec<ArtifactId> },
+    Finished { metrics: TelemetrySnapshot, failed_rows: u64, segments_root: Option<Hash> },
     Failed(Error),
     LeaseLost,
 }
@@ -174,6 +191,26 @@ impl JobEvent {
 }
 
 impl Execution {
+    fn accepts_receipt(&self, receipt: &UnitReceipt, attempt: u64) -> bool {
+        if self.execution != receipt.execution
+            || self.dependencies != receipt.dependencies
+            || !self.units.contains(&receipt.unit)
+            || !receipt.matches(&self.operation, attempt)
+        {
+            return false;
+        }
+        let count = match (&self.stage.mask, &self.stage.work, &receipt.unit) {
+            (MaskSpec::Changes(units), _, key) => units.iter().find(|u| &u.unit == key).map(|u| u.rows),
+            (_, WorkKind::Chunked(chunks), UnitKey::Chunk(key)) => {
+                chunks.iter().find(|c| &c.hash == key).map(|c| c.rows)
+            }
+            _ => None,
+        };
+        let tl_graph::OpKind::Compute { call, .. } = &self.operation.kind else { return true };
+        let scopes = receipt.coverage.scopes;
+        call.scope != tl_graph::InvocationScope::Row || count == Some(scopes)
+    }
+
     pub fn has_output(&self, target: &TargetPort) -> bool {
         target.node == self.stage.node_id
             && target.port.as_deref() != Some("")
@@ -191,17 +228,54 @@ impl Execution {
         {
             return Err(invalid("stage and operation identities disagree"));
         }
+        if self.execution.is_empty() || self.dependencies.is_empty() || self.units.is_empty() {
+            return Err(invalid("missing execution, dependency root or assigned units"));
+        }
+        if self.units.iter().any(|unit| !unit.matches(op)) {
+            return Err(invalid("assigned unit does not match invocation scope"));
+        }
         if self.inputs.keys().ne(op.inputs.keys()) {
             return Err(invalid("job input slots differ from the operation"));
         }
-        if matches!(stage.work, WorkKind::Actor(_) | WorkKind::Dynamic)
+        if matches!(stage.work, WorkKind::Actor(_) | WorkKind::Dynamic | WorkKind::Blocks(_))
             || matches!(stage.volume, WorkVolume::Dynamic { .. })
+            || matches!(stage.mask, MaskSpec::Pages(_))
+            || matches!(stage.work, WorkKind::Selected) && !matches!(stage.mask, MaskSpec::Changes(_))
         {
-            return Err(invalid("execution requires a ready non-actor stage"));
+            return Err(invalid("execution requires a ready stage with assigned units"));
+        }
+        for (bucket, cp) in &stage.checkpoints {
+            if !self.units.iter().any(|unit| unit.key() == bucket) || !cp.matches(op, cp.attempt) {
+                return Err(invalid("invalid assigned checkpoint"));
+            }
+        }
+        if let MaskSpec::Changes(changes) = &stage.mask {
+            let WorkVolume::Exact { chunks, rows_upper_bound } = stage.volume else {
+                return Err(invalid("unresolved selection volume"));
+            };
+            let rows = changes
+                .iter()
+                .try_fold(0_u64, |sum, c| sum.checked_add(c.rows))
+                .ok_or_else(|| invalid("selected row count overflow"))?;
+            if rows > rows_upper_bound
+                || changes.len() as u64 > chunks
+                || matches!(stage.work, WorkKind::Selected)
+                    && (rows != rows_upper_bound || changes.len() as u64 != chunks)
+            {
+                return Err(invalid("sparse selection disagrees with stage volume"));
+            }
+            let selected: Set<_> = changes.iter().map(|c| &c.unit).collect();
+            if selected.is_empty()
+                || selected.len() != changes.len()
+                || changes.iter().any(|c| c.positions.is_empty())
+                || selected.into_iter().ne(self.units.iter())
+            {
+                return Err(invalid("sparse selection differs from assigned units"));
+            }
         }
         if let WorkKind::Chunked(chunks) = &stage.work {
             let expected: Set<_> = chunks.iter().map(|c| UnitKey::Chunk(c.hash.clone())).collect();
-            if expected != self.units {
+            if expected != self.units || chunks.len() != expected.len() {
                 return Err(invalid("job units differ from assigned chunks"));
             }
         }

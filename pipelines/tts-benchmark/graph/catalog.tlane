@@ -1,0 +1,16 @@
+type Provider {
+  key provider: str
+  state: str
+  detail: str
+  enabled: bool
+  uses_seed: bool
+  builtin_voice: bool
+  cloning: bool
+  english: bool
+  polish: bool
+  needs_text: bool
+  needs_voice: bool
+  accepts_voice: bool
+}
+
+let providers: Provider = jsonl("pipelines/tts-benchmark/data/providers.jsonl")

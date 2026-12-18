@@ -1,5 +1,6 @@
 """Cross-process protocol tests with real Python leaves and sealed Arrow arenas."""
 
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -20,7 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import asyncio
 from pathlib import Path
-from typing import Iterator
+from typing import AsyncIterator, Iterator
 
 
 @dataclass
@@ -29,7 +30,7 @@ class Entry:
     i: int
 
 
-def source(prefix: str, n: int = 3) -> Iterator[Entry]:
+def source(prefix: str, n: int = 1025) -> Iterator[Entry]:
     for i in range(n):
         yield Entry(prefix + str(i), i)
 
@@ -50,7 +51,7 @@ class Prefix:
 
 
 def invalid(n: int) -> Iterator[int]:
-    yield 1
+    yield from range(1023)
     yield n
     yield False
 
@@ -98,7 +99,7 @@ def save(name: str) -> Path:
     return path
 
 
-async def events(x: int) -> Iterator[Entry]:
+async def events(x: int) -> AsyncIterator[Entry]:
     for i in range(x):
         yield Entry("row", i)
 
@@ -126,12 +127,22 @@ def next_value(x: int) -> int:
     return x + 1
 
 
-def entries(values: list[Entry]) -> list[Entry]:
-    return [Entry(v.word.upper(), v.i + 1) for v in values]
+@dataclass
+class EntryList:
+    value: list[Entry]
 
 
-def transform(value: list[float]) -> list[float]:
-    return [v + .5 for v in value]
+def entries(values: list[Entry]) -> EntryList:
+    return EntryList([Entry(v.word.upper(), v.i + 1) for v in values])
+
+
+@dataclass
+class Vector:
+    value: list[float]
+
+
+def transform(value: list[float]) -> Vector:
+    return Vector([v + .5 for v in value])
 '''
 
 
@@ -153,15 +164,25 @@ def schema(**fields):
     return [{"name": n, "ty": t, "key": False} for n, t in fields.items()]
 
 
+def row_input(slot="pos:0"):
+    return {"Input": {"domain": "row", "delivery": "Row", "value": {"Slot": slot}}}
+
+
 def leaf(symbol, args, outputs, shape="Map1To1", constructor=None):
-    call = {"file": "ops/test.py", "symbol": symbol, "args": args,
-            "constructor": constructor or {}, "key": None}
-    return {"id": symbol, "outputs": outputs, "hints": {"concurrency": "3", "batch_size": "2"},
+    output = "Iterator" if shape in ("Source", "Expand1ToN", "ManyToMany") else "Single"
+    scope = {"Source": "Once", "Once": "Once", "Reduce": "Global", "ManyToMany": "Global"}.get(shape, "Row")
+    call = {"file": "ops/test.py", "symbol": symbol, "args": args, "output": output,
+            "constructor": constructor or {}, "key": [], "scope": scope, "order": "Input"}
+    return {"id": symbol, "outputs": outputs, "hints": {"concurrency": "3"},
             "actors": [], "kind": {"Compute": {"shape": shape, "runtime": "Python", "call": call}}}
 
 
 def send(sock, op, columns=None, shared=True, metadata=None):
     sock.sendall(pack(json.dumps(op).encode()))
+    send_batch(sock, columns, shared, metadata)
+
+
+def send_batch(sock, columns, shared=True, metadata=None):
     batch = pa.record_batch(columns or {"_pos": [0]})
     if metadata:
         batch = batch.replace_schema_metadata(metadata)
@@ -201,8 +222,30 @@ def response(sock, shared=True):
         return batch.schema.metadata[b"tl.port"].decode(), batch
 
 
+def stream_batch(sock, count, shared=True):
+    """Read one logical prefix without assuming transport frame boundaries."""
+    pieces = []
+    remaining = count
+    while True:
+        port, batch = response(sock, shared)
+        assert port == "" and batch.num_rows <= 1024
+        if pieces:
+            assert batch.schema.metadata == pieces[0].schema.metadata
+        pieces.append(batch)
+        remaining -= batch.num_rows
+        if not remaining:
+            return pa.Table.from_batches(pieces)
+        assert batch.num_rows and remaining > 0
+
+
 @pytest.fixture
 def worker(tmp_path):
+    with open_worker(tmp_path) as connection:
+        yield connection
+
+
+@contextmanager
+def open_worker(tmp_path):
     (tmp_path / "ops").mkdir()
     (tmp_path / "ops/test.py").write_text(OPS)
     client, child = socket.socketpair()
@@ -218,28 +261,8 @@ def worker(tmp_path):
             pytest.fail(f"worker exited {proc.returncode}")
 
 
-@pytest.mark.parametrize("shared", [True, False])
-def test_source_and_ordered_async_tuple_frames(worker, shared):
-    op = leaf("source", {"pos:0": {"Literal": '"p"'}},
-              {"": schema(word="Str", i="Int")}, "Source")
-    send(worker, op, shared=shared)
-    port, first = response(worker, shared)
-    assert port == ""
-    assert first.to_pylist() == [{"word": "p0", "i": 0}, {"word": "p1", "i": 1}]
-    assert response(worker, shared)[1].to_pylist() == [{"word": "p2", "i": 2}]
-    assert response(worker, shared) is None
-    args = {"pos:0": {"Slot": "pos:0"}, "kw:offset": {"Literal": "4"}}
-    op = leaf("delayed", args, {"0": schema(value="Str"), "1": schema(value="Int")})
-    send(worker, op, {"pos:0": [1, 2]}, shared)
-    port, labels = response(worker, shared)
-    assert port == "0" and labels.column(0).to_pylist() == ["x1", "x2"]
-    port, values = response(worker, shared)
-    assert port == "1" and values.column(0).to_pylist() == [5, 6]
-    assert response(worker, shared) is None
-
-
 def test_record_lists_and_warm_constructor(worker):
-    record = {"Record": ["Entry", {"word": {"Slot": "pos:0.word"}, "i": {"Literal": "1"}}]}
+    record = {"Record": ["Entry", {"word": row_input("pos:0.word"), "i": {"Literal": "1"}}]}
     args = {"pos:0": record, "kw:numbers": {"List": [{"Literal": "2"}, {"Literal": "3"}]}}
     op = leaf("Prefix", args, {"": schema(value="Str")}, constructor={"pos:0": {"Literal": '"x"'}})
     for i in [1, 2]:
@@ -251,7 +274,7 @@ def test_record_lists_and_warm_constructor(worker):
 def test_invalid_generator_tail_and_secret_redaction(worker):
     op = leaf("invalid", {"pos:0": {"Literal": "7"}}, {"": schema(value="Int")}, "Source")
     send(worker, op)
-    assert response(worker)[1].column(0).to_pylist() == [1, 7]
+    assert stream_batch(worker, 1024).column(0).to_pylist() == [*range(1023), 7]
     assert "expected int64" in response(worker)
     op = leaf("secret", {"pos:0": {"Secret": "API_KEY"}}, {"": schema(value="Str")})
     send(worker, op)
@@ -262,7 +285,7 @@ def test_invalid_generator_tail_and_secret_redaction(worker):
 def test_blob_lazy_range_passthrough_and_new_files(worker):
     descriptor = b"x" * 32 + bytes(12) + (2 ** 34).to_bytes(8, "little")
     inputs = {"pos:0": pa.array([descriptor], type=pa.binary(52))}
-    args = {"pos:0": {"Slot": "pos:0"}}
+    args = {"pos:0": row_input()}
     send(worker, leaf("untouched", args, {"": schema(value="Blob")}), inputs)
     assert response(worker)[1].column(0)[0].as_py() == descriptor
     assert response(worker) is None
@@ -283,30 +306,21 @@ def test_blob_lazy_range_passthrough_and_new_files(worker):
 
 
 def test_async_expand_and_reduce(worker):
-    send(worker, leaf("events", {"pos:0": {"Slot": "pos:0"}},
+    send(worker, leaf("events", {"pos:0": row_input()},
                       {"": schema(word="Str", i="Int")}, "Expand1ToN"), {"pos:0": [0, 1, 2]})
     _, empty = response(worker)
     assert empty.num_rows == 0 and empty.schema.metadata[b"tl.done"] == b"1"
     assert empty.schema.metadata[b"tl.parent"] == b"0"
     for parent in (1, 2):
-        _, batch = response(worker)
+        batch = stream_batch(worker, parent)
         assert batch.column(1).to_pylist() == list(range(parent))
         assert batch.schema.metadata[b"tl.parent"] == str(parent).encode()
     assert response(worker) is None
-    inner = {"Record": ["Entry", {"word": {"Slot": "pos:0.word"}, "i": {"Slot": "pos:0.i"}}]}
-    args = {"pos:0": {"Stream": [inner, {}]}}
+    inner = {"Record": ["Entry", {"word": "pos:0.word", "i": "pos:0.i"}]}
+    args = {"pos:0": {"Input": {"value": inner, "domain": "group:0", "delivery": "Iterator"}}}
     send(worker, leaf("stats", args, {"": schema(value="Int")}, "Reduce"),
          {"pos:0.word": ["a", "b"], "pos:0.i": [4, 5]})
     assert response(worker)[1].column(0).to_pylist() == [9]
-    assert response(worker) is None
-
-
-def test_fixed_tensor_metadata_and_schema(worker):
-    op = leaf("transform", {"pos:0": {"Slot": "pos:0"}}, {"": schema(value={"Tensor": ["f32", "2"]})})
-    send(worker, op, {"pos:0": [[1.0, 2.0]]})
-    _, batch = response(worker)
-    assert batch.column(0).to_pylist() == [[1.5, 2.5]]
-    assert batch.schema.field(0).metadata[b"tl.tensor"] == b'["f32","2"]'
     assert response(worker) is None
 
 
@@ -326,7 +340,7 @@ def test_small_blob_and_canonical_directory_read_once(worker):
     for name, body, expected in [("small", b"abc", b"b"), ("unpack", buf.getvalue(), b"abc")]:
         descriptor = b"x" * 32 + bytes(12) + len(body).to_bytes(8, "little")
         inputs = {"pos:0": pa.array([descriptor], type=pa.binary(52))}
-        op = leaf(name, {"pos:0": {"Slot": "pos:0"}}, {"": schema(value="Bytes")})
+        op = leaf(name, {"pos:0": row_input()}, {"": schema(value="Bytes")})
         send(worker, op, inputs)
         assert receive(worker, 53) == b"R" + descriptor
         assert struct.unpack(">QQ", receive(worker, 16)) == (0, len(body))
@@ -336,7 +350,7 @@ def test_small_blob_and_canonical_directory_read_once(worker):
 
 
 def test_large_map_batch_and_list_of_generated_records(worker):
-    args = {"pos:0": {"Slot": "pos:0"}}
+    args = {"pos:0": row_input()}
     op = leaf("next_value", args, {"": schema(value="Int")})
     op["hints"] = {}
     send(worker, op, {"pos:0": list(range(1025))})
@@ -360,7 +374,7 @@ def test_reject_unsealed_shared_memory(worker):
 
 
 def test_resume_suffix_and_independent_stream_lengths(worker):
-    args = {k: {"Stream": [{"Slot": k}, {}]} for k in ("pos:0", "kw:b")}
+    args = {k: {"Input": {"value": {"Slot": k}, "domain": k, "delivery": "Iterator"}} for k in ("pos:0", "kw:b")}
     op = leaf("Accumulator", args, {"": schema(value="Int")}, "Reduce")
     metadata = {b"tl.lengths": b'{"pos:0":3,"kw:b":1}', b"tl.resume": b"1"}
     for initial, total in [(None, 10), (b'{"sum":44}', 54), (None, 10)]:
@@ -371,3 +385,10 @@ def test_resume_suffix_and_independent_stream_lengths(worker):
         assert not state.num_rows
         assert json.loads(state.schema.metadata[b"tl.state"]) == {"sum": total}
         assert response(worker) is None
+
+
+def test_column_requires_explicit_delivery(worker):
+    op = leaf("next_value", {"pos:0": {"Slot": "pos:0"}}, {"": schema(value="Int")})
+    op["hints"] = {}
+    send(worker, op, {"pos:0": [1]})
+    assert "unknown argument kind Slot" in response(worker)

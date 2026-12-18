@@ -23,7 +23,7 @@ type Result {
     s: int
 }
 let e = kids(t.id, t.y, t.g)
-let st = running(stream(e, by = "g"))
+let st = running(e group by e.g)
 let w = sql`SELECT _id, p, s * 2 AS z FROM ${st}`
 let j = sql`SELECT w._id, w.z, t.x FROM ${w} w JOIN ${t} t ON t._id = w.p`
 """

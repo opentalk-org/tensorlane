@@ -1,77 +1,21 @@
-use crate::{
-    AcceptedEvent, ActiveJob, Coordinator, Decision, Dispatch, GcResult, PlanSummary, RunRequest, RunScope,
-    Scheduler, StartedRun,
-};
-use arrow_array::RecordBatch;
-use futures_core::Stream;
-use std::sync::Arc;
-use tl_catalog::{Catalog, CatalogView, Head, PlanningBase, Query};
+//! Store authorization, shared preparation and lease validation.
+use super::{AcceptedEvent, ActiveJob, Coordinator, Dispatch, PlanSummary, RunRequest, RunScope};
 use tl_core::{Error, Result, invalid};
-use tl_job::{Capacity, JobAssignment, JobEvent, JobId, JobTask, JobUpdate, Lease, WorkerId};
+use tl_job::{JobAssignment, JobEvent, JobId, JobUpdate, Lease, WorkerId};
 use tl_plan::{ExecutionPlan, PlanRequest};
-use tl_run::{Caller, GcPlan, GitRevision, LiveObjectGraph, Reclaimed, StoreId};
+use tl_run::{Caller, GitRevision, StoreId};
+use tl_store::{Catalog, Head, PlanningBase};
 
 impl<C: Catalog, D: Dispatch> Coordinator<C, D> {
-    pub fn new(store: StoreId, catalog: C, workers: D) -> Self {
-        Self { store, catalog, workers: Arc::new(workers) }
-    }
-
-    pub fn store(&self) -> &StoreId {
-        &self.store
-    }
-
-    fn check_store(&self, caller: &Caller, provider: &StoreId) -> Result<()> {
+    pub(super) fn check_store(&self, caller: &Caller, provider: &StoreId) -> Result<()> {
         if caller.store != self.store || provider != &self.store {
             return Err(Error::PermissionDenied("wrong store".into()));
         }
         Ok(())
     }
 
-    /// The host binds a reader and the authorized catalog views. No SQL
-    /// session or stream contents are retained by the coordinator.
-    pub async fn query<B>(
-        &self,
-        caller: &Caller,
-        provider: &StoreId,
-        query: Query,
-        views: &[CatalogView<'_>],
-        run: impl AsyncFnOnce(Query, &[CatalogView<'_>]) -> Result<B>,
-    ) -> Result<B>
-    where
-        B: Stream<Item = Result<RecordBatch>> + Send,
-    {
-        self.check_store(caller, provider)?;
-        if views.iter().any(|view| view.store != &self.store) {
-            return Err(Error::PermissionDenied("query view outside authorized store".into()));
-        }
-        run(query, views).await
-    }
-
-    /// Only the host holds storage capabilities. The decision sees only
-    /// logical inventory. Dry runs stop before requesting exclusive access.
-    pub async fn collect(
-        &self,
-        caller: &Caller,
-        provider: &StoreId,
-        dry_run: bool,
-        inventory: impl AsyncFnOnce() -> Result<LiveObjectGraph>,
-        decide: impl FnOnce(&LiveObjectGraph) -> Result<GcPlan>,
-        apply: impl AsyncFnOnce(GcPlan) -> Result<Reclaimed>,
-    ) -> Result<GcResult> {
-        self.check_store(caller, provider)?;
-        let graph = inventory().await?;
-        let plan = decide(&graph)?;
-        if plan.expected_epoch != graph.epoch {
-            return Err(invalid("retention decision has a different inventory epoch"));
-        }
-        if dry_run {
-            return Ok(GcResult::Preview(plan));
-        }
-        apply(plan).await.map(GcResult::Applied)
-    }
-
     /// The only path from a compiled request to a plan, for both commands.
-    async fn prepare(
+    pub(super) async fn prepare(
         &self,
         caller: &Caller,
         request: &PlanRequest,
@@ -83,60 +27,75 @@ impl<C: Catalog, D: Dispatch> Coordinator<C, D> {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| invalid("resolve the project branch before planning"))?;
         let retry = request.retry.as_ref().map(|r| &r.run_id);
-        let base = self.catalog.base(branch, request.from_ref.as_deref(), retry).await?;
-        let (keys, spec) = tl_plan::derive_keys(request, &base.snapshot())?;
-        let (probe, inputs) = self.catalog.probe(&base, &spec).await?;
-        let plan = tl_plan::finalize_plan(keys, &probe, &inputs, &base.pricing)?;
-        let head =
-            Head { branch: branch.into(), expected: base.destination.clone(), eviction_epoch: probe.epoch };
-        Ok((plan, head, base))
-    }
-
-    pub async fn plan(&self, caller: &Caller, request: &PlanRequest) -> Result<PlanSummary> {
-        let (plan, _, _) = self.prepare(caller, request).await?;
-        Ok(plan.into())
-    }
-
-    /// Start directly from the captured run. No client-side plan round trip.
-    /// No lease is issued if planning fails or the expected hash has drifted.
-    pub async fn start_run<S: Scheduler>(
-        &self,
-        caller: &Caller,
-        request: RunRequest,
-        created_at_s: u64,
-    ) -> Result<(StartedRun<S, D>, Vec<Decision>)> {
-        if request.source.run_id.is_empty() {
-            return Err(invalid("missing run identity"));
+        if retry.is_some_and(|id| id.is_empty() || request.from_ref.is_some()) {
+            return Err(invalid("retry requires a run ID and uses its original seed"));
         }
-        GitRevision::parse(&request.source.git_sha)?;
-        let (plan, head, base) = self.prepare(caller, &request.plan).await?;
-        let scope = RunScope { store: self.store.clone(), head, source: request.source, created_at_s };
-        let (scheduler, decisions) = S::start(plan, &scope)?;
-        let run = StartedRun { scope, base, scheduler, workers: Arc::clone(&self.workers) };
-        Ok((run, decisions))
+        if request.from_ref.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return Err(invalid("empty seed reference"));
+        }
+        let base = self
+            .catalog
+            .base(caller, branch, request.from_ref.as_deref(), retry, &request.base_nodes()?)
+            .await?;
+        finish(&self.catalog, request, base, None).await
     }
 }
 
-impl<S, D: Dispatch> StartedRun<S, D> {
-    pub fn scope(&self) -> &RunScope {
-        &self.scope
+/// A bound request and the snapshot used to bind it stay together through
+/// the only metadata probe. Neither preparation nor preview requires dispatch.
+pub(super) async fn finish(
+    catalog: &impl Catalog,
+    request: &PlanRequest,
+    mut base: PlanningBase,
+    mut bindings: Option<crate::project::inputs::Bindings<'_>>,
+) -> Result<(ExecutionPlan, Head, PlanningBase)> {
+    let branch = request.branch.as_ref().ok_or_else(|| invalid("missing branch"))?;
+    if request.retry.is_none() {
+        validate_seed(&base, request.from_ref.is_some())?;
     }
+    let additional = request.additional_nodes(&base.snapshot())?;
+    if !additional.is_empty() {
+        catalog.load_selected(&mut base, &additional).await?;
+    }
+    let (keys, mut spec) = tl_plan::derive_keys(request, &base.snapshot())?;
+    if let Some(context) = bindings.as_mut() {
+        keys.resolve_names(&request.graph, context.names)?;
+        context.pin(catalog, &base, request, &mut spec).await?;
+    }
+    let (mut probe, inputs) = catalog.probe(&base, &spec).await?;
+    if probe.epoch != base.eviction_epoch {
+        return Err(Error::PlanStale);
+    }
+    if let Some(context) = bindings {
+        context.verify(&spec, &mut probe)?;
+    }
+    let plan = tl_plan::finalize_plan(keys, &probe, &inputs, &base.pricing)?;
+    let head = Head {
+        authorization: base.authorization.clone(),
+        branch: branch.clone(),
+        expected: base.destination.clone(),
+        generation: base.generation,
+        owner_term: base.owner_term,
+        eviction_epoch: probe.epoch,
+    };
+    Ok((plan, head, base))
+}
 
-    /// Complete on admission. Job completion arrives independently as a fact.
-    pub async fn dispatch(&self, job: JobAssignment) -> Result<()> {
-        self.scope.check_assignment(&job)?;
-        self.workers.assign(job).await
-    }
-
-    pub async fn cancel(&self, lease: &Lease) -> Result<()> {
-        self.scope.check_lease(lease)?;
-        self.workers.cancel(lease).await
-    }
+fn validate_seed(base: &PlanningBase, explicit: bool) -> Result<()> {
+    let seed = &base.manifest;
+    let valid = if explicit {
+        !seed.id.is_empty()
+    } else if let Some(head) = &base.destination {
+        !head.is_empty() && *head == seed.id
+    } else {
+        seed.id.is_empty() && seed.nodes.is_empty() && seed.ops.is_empty() && seed.keep_map.is_empty()
+    };
+    if valid { Ok(()) } else { Err(Error::PlanStale) }
 }
 
 impl From<ExecutionPlan> for PlanSummary {
     fn from(plan: ExecutionPlan) -> Self {
-        Self {
+        PlanSummary {
             plan_hash: plan.plan_hash,
             report: plan.report,
             states: plan.resolved.nodes.into_iter().map(|(id, n)| (id, n.state)).collect(),
@@ -150,28 +109,37 @@ impl From<ExecutionPlan> for PlanSummary {
     }
 }
 
+impl RunRequest {
+    pub(super) fn validate(&self) -> Result<()> {
+        if self.source.run_id.is_empty() {
+            return Err(invalid("missing run identity"));
+        }
+        if self.plan.retry.as_ref().is_some_and(|r| r.run_id == self.source.run_id) {
+            return Err(invalid("a linked retry requires a fresh run ID"));
+        }
+        GitRevision::parse(&self.source.git_sha)?;
+        Ok(())
+    }
+}
+
 impl RunScope {
-    pub fn assign(
-        &self,
-        job: JobId,
-        worker: WorkerId,
-        generation: u64,
-        resources: Capacity,
-        task: JobTask,
-    ) -> Result<JobAssignment> {
-        let lease = Lease {
+    pub(super) fn lease(&self, job: JobId, worker: WorkerId, generation: u64) -> Lease {
+        Lease {
             store: self.store.clone(),
             run: self.source.run_id.clone(),
             job,
             worker,
             generation,
+            owner_term: self.head.owner_term,
+            authorization: self.head.authorization.clone(),
             eviction_epoch: self.head.eviction_epoch,
-        };
-        JobAssignment::for_run(&self.source, lease, resources, task)
+        }
     }
 
-    fn check_lease(&self, lease: &Lease) -> Result<()> {
+    pub(super) fn check_lease(&self, lease: &Lease) -> Result<()> {
         if lease.store != self.store
+            || lease.owner_term != self.head.owner_term
+            || lease.authorization != self.head.authorization
             || lease.run != self.source.run_id
             || lease.eviction_epoch != self.head.eviction_epoch
         {
@@ -180,37 +148,104 @@ impl RunScope {
         Ok(())
     }
 
-    fn check_assignment(&self, job: &JobAssignment) -> Result<()> {
+    pub(super) fn check_assignment(&self, job: &JobAssignment) -> Result<()> {
         self.check_lease(&job.lease)?;
+        if let tl_job::JobTask::Execute(work) = &job.task {
+            work.validate()?;
+        }
         if !job.git_sha.as_str().eq_ignore_ascii_case(&self.source.git_sha) {
             return Err(Error::PermissionDenied("wrong source revision".into()));
         }
         Ok(())
     }
-
-    /// The scheduler registers one entry per new lease, starting at sequence zero.
-    pub fn track(&self, assignment: JobAssignment) -> Result<ActiveJob> {
-        self.check_assignment(&assignment)?;
-        Ok(ActiveJob { assignment, next_sequence: Some(0) })
-    }
 }
 
 impl ActiveJob {
-    pub fn revoke(&mut self) {
-        self.next_sequence = None;
+    pub(super) fn new(assignment: JobAssignment) -> Self {
+        let checkpoints = match &assignment.task {
+            tl_job::JobTask::Execute(work) => work.stage.checkpoints.clone(),
+            _ => Default::default(),
+        };
+        Self { assignment, next_sequence: Some(0), committed: Default::default(), checkpoints }
     }
 
-    /// Reserve each sequence once, including while its journal write is in flight.
-    /// Retry a failed write with the same accepted batch. Acknowledge only on success.
-    pub fn accept(&mut self, live_epoch: u64, event: JobEvent) -> Result<AcceptedEvent> {
+    pub(super) fn admit(&mut self, live_epoch: u64, event: JobEvent) -> Result<AcceptedEvent> {
         let next = self.next_sequence.ok_or_else(|| invalid("inactive lease"))?;
         if !self.assignment.accepts(&event, live_epoch, next) {
             return Err(invalid("unexpected job event"));
+        }
+        match &event.update {
+            JobUpdate::Committed(bundle) => {
+                if !self.committed.insert(bundle.unit.clone()) {
+                    return Err(invalid("unit already committed on this lease"));
+                }
+            }
+            JobUpdate::Finished { failed_rows: 0, .. } => {
+                if let tl_job::JobTask::Execute(work) = &self.assignment.task
+                    && work.operation.persist != tl_graph::PersistMode::Ephemeral
+                    && self.committed.len() != work.units.len()
+                {
+                    return Err(invalid("stored job finished without receipts for all assigned units"));
+                }
+            }
+            JobUpdate::Checkpoint { bucket, checkpoint } => {
+                if self.committed.iter().any(|unit| unit.key() == bucket)
+                    || self.checkpoints.get(bucket).is_some_and(|prior| !checkpoint.advances(prior))
+                {
+                    return Err(invalid("checkpoint does not extend accepted progress"));
+                }
+                self.checkpoints.insert(bucket.clone(), checkpoint.clone());
+            }
+            _ => {}
         }
         self.next_sequence = match event.update {
             JobUpdate::Finished { .. } | JobUpdate::Failed(_) | JobUpdate::LeaseLost => None,
             _ => next.checked_add(1),
         };
         Ok(AcceptedEvent(event))
+    }
+}
+
+pub(super) fn published(outcome: &super::Outcome, result: tl_store::Publication) -> Result<super::RunState> {
+    use super::{Outcome, RunState};
+    use tl_store::Publication::{Advanced, FailedRef};
+    match (outcome, result) {
+        (Outcome::Complete, Advanced(commit)) if !commit.is_empty() => Ok(RunState::Succeeded(commit)),
+        (_, Advanced(_)) => Err(invalid("invalid branch advance for run outcome")),
+        (Outcome::Cancelled, FailedRef { .. }) => Ok(RunState::Cancelled),
+        (Outcome::Partial, FailedRef { commit, head_changed: false, .. }) if !commit.is_empty() => {
+            Ok(RunState::Partial(commit))
+        }
+        (_, FailedRef { .. }) => Ok(RunState::Failed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tl_store::CommitManifest;
+
+    #[test]
+    fn default_seed_comes_from_the_fenced_destination() {
+        let mut base = PlanningBase {
+            manifest: Default::default(),
+            authorization: "user".into(),
+            destination: None,
+            generation: 1,
+            owner_term: 1,
+            eviction_epoch: 0,
+            imports: Default::default(),
+            pricing: Default::default(),
+        };
+        assert!(validate_seed(&base, false).is_ok());
+        assert!(validate_seed(&base, true).is_err());
+        base.manifest = CommitManifest { id: "original".into(), ..Default::default() }.into();
+        assert!(validate_seed(&base, false).is_err());
+        assert!(validate_seed(&base, true).is_ok());
+        base.destination = Some("original".into());
+        assert!(validate_seed(&base, false).is_ok());
+        base.destination = Some("advanced".into());
+        assert!(validate_seed(&base, false).is_err());
+        assert!(validate_seed(&base, true).is_ok());
     }
 }

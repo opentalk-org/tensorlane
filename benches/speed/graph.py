@@ -12,7 +12,7 @@ from fixture import project
 from incremental import PIPE
 
 BASE = PIPE.split("let t =")[0].replace("import plus", "import step") + """
-let warm = { from inputs y = step(inputs.x, -1) }
+let warm = inputs extend { y = step(inputs.x, -1) }
 """
 OPS = """def step(x: int, index: int) -> int:
     if index == 0:
@@ -39,7 +39,7 @@ class Graph(Project):
         lines = []
         for index, parent in nodes:
             arg = "inputs.x" if parent == "x" else f"{parent}.y"
-            lines.append(f"let c{index} = {{ from inputs y = step({arg}, {index}) }}")
+            lines.append(f"let c{index} = inputs extend {{ y = step({arg}, {index}) }}")
         (self.cli.repo / "pipeline.tlane").write_text(BASE + "\n".join(lines)+"\n")
         self.targets = [f"pipeline.tlane:c{i}" for i in range(len(nodes))]
 

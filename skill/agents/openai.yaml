@@ -1,0 +1,4 @@
+interface:
+  display_name: "Fieldgraph Pipelines"
+  short_description: "Write, reuse and reproduce Tensorlane pipelines"
+  default_prompt: "Use $fieldgraph to build or review this .tlane pipeline, check its cache behavior and verify reproducibility."

@@ -1,0 +1,54 @@
+import "pipelines/tts-benchmark/graph/leaderboard.tlane" as quality
+import "pipelines/tts-benchmark/graph/performance.tlane" as timing
+
+// Preserve quality ranks when timing is absent. Each hardware profile stays separate.
+let comparison = sql`
+  SELECT
+    result.provider,
+    result.revision,
+    result.language,
+    result.mode,
+    result.state,
+    result.planned,
+    result.scored,
+    result.missing_count,
+    result.review_count,
+    result.review_rate,
+    result.wer,
+    result.cer,
+    result.ipa_error,
+    result.utmos,
+    result.nisqa,
+    result.similarity,
+    result.similarity_count,
+    result.ecapa_similarity,
+    result.words_min,
+    result.wer_rank,
+    result.naturalness_rank,
+    measurement.hardware,
+    measurement.precision,
+    measurement.batch_size,
+    measurement.batches,
+    measurement.startup_s,
+    measurement.peak_vram,
+    measurement.rtf,
+    measurement.speedup,
+    measurement.dispatch_p50_s,
+    measurement.dispatch_p95_s,
+    CASE
+      WHEN measurement.batch_size = 1 THEN measurement.dispatch_p50_s
+      ELSE NULL
+    END AS latency_p50_s,
+    CASE
+      WHEN measurement.batch_size = 1 THEN measurement.dispatch_p95_s
+      ELSE NULL
+    END AS latency_p95_s
+  FROM ${quality.leaderboard} result
+  LEFT JOIN ${timing.performance} measurement
+    ON result.provider = measurement.provider
+      AND result.revision = measurement.revision
+      AND result.language = measurement.language
+      AND result.mode = measurement.mode
+  ORDER BY result.language, result.mode, result.wer_rank, result.provider, result.revision,
+    measurement.hardware, measurement.precision, measurement.batch_size
+`

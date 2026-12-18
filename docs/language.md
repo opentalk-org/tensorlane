@@ -1,441 +1,395 @@
-# Tensorlane Language Specification (`.tlane`)
+# Tensorlane language
 
-Complete syntax, type system, static rules, and Stage-1 `DesiredGraph` lowering for `.tlane` pipeline files (`tl-lang`).
+Use `.tlane` files to describe tables and their dependencies. Python and Rust supply leaf operations. See the [grammar](grammar.ebnf) for syntax and [invocations](#pick-the-scope) for grouping and delivery.
 
-## 1. Design Principles
-- **Pure declarative dataflow topology:** `.tlane` files describe *what should exist* (Stage 1 `DesiredGraph`) — no imperative control flow (`if`, `for`, `while`, closures, mutation, or side effects).
-- **Uniform `let` bindings:** every table and constant uses `let` (zero `pub` keyword). Variable names stay ephemeral inside `tl-lang`'s `SourceMap` (renaming any `let` on compute/SQL/union/inline/file tables causes zero cache breaks); external services, `tl pin`, `@dep` imports, and CLI target any table uniformly by **repo + `.tlane` path + variable name** (`<file>.tlane:<var>` or `<repo>:<file>.tlane:<var>`).
-- **One definition per table:** every table is declared once in one `{ ... }` block (`from` inside `{ ... }`). Columns cannot be appended from outside its block.
-- **Explicit qualification everywhere:** column references are always `table.col` (or `alias.table.col` for imported `.tlane` modules).
-- **Two write-time persistence forms:** stored by default (`=`) and ephemeral (`temp`, never uploaded, statically banned in SQL).
-- **SQL is the only relational DSL:** filtering, joins, grouping, windows, and projections use `` sql`...${table}...` ``; no custom query DSL exists.
-- **1 Project = 1 Git repository (full-repo parsing):** every `.tlane` file, every `.py` file, and every Rust op crate — including all transitive `.tlane`, local `.py`, and Rust (`#[path]`, `include!`, `Cargo.toml` `path`) imports — MUST live inside the Git repo root (or locked `@dep` Git commits in `tl.lock`; zero `../` or host filesystem paths). On every command (`tl check`, `tl lsp`, `tl ui`, `tl sql`, `tl plan`, `tl run`, `tl pin`, `tl diff`), `tl-lang` compiles **all non-gitignored `.tlane` files across the entire repository** together, producing `1` or `N` independent or connected pipeline graphs in `DesiredGraph`. Repo-wide settings live in `tl.toml`/`tl.local.toml`/store config, while per-op/actor/loop/edge runtime hints live file-scoped in `.tlane` via `tune` (and never enter `op_hash`).
+See [how invocations map to storage](storage.md#invocation-scopes), [output bindings](#choose-the-output) or [batching](#batch-independent-rows). For workload ideas see [50 proposed pipelines](reference-pipelines.md).
 
----
+## Compilation
 
-## 2. Lexical Structure
+[`Frontend::compile`](../crates/tl-lang/src/lib.rs) checks the supplied repository snapshot and returns a [`Compilation`](api.md#tl-graph) with a `DesiredGraph` in `graph` and a `SourceMap` in `names`. It checks every visible `.tlane` file, so an error in an independent graph still matters. Selection for a plan happens later. The compiler reads imports through `Vfs` and parses Python and Rust source without launching either runtime.
 
-- **Comments:** `// line comment` and `/* block comment */`. Comments never affect `op_hash`.
-- **Identifiers:** `[a-zA-Z_][a-zA-Z0-9_]*`. Leading `_` is reserved for system columns (`_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`, `_source`).
-- **Reserved type & keyword names:** primitive type names (`str`, `int`, `float`, `bool`, `bytes`, `blob`, `tensor`, `timestamp`, `list`) and keywords (`from`, `import`, `as`, `pkg`, `type`, `let`, `temp`, `op`, `actor`, `deterministic`, `fn`, `return`, `loop`, `until`, `stream`, `sql`, `secret`, `key`, `tune`, `true`, `false`, `none`) cannot be shadowed as variable or type identifiers.
-- **Literals & operators:**
-  - `int`: `42`, `1_000_000` (unsigned tokens; negative numbers use unary `-`)
-  - `float`: `3.14`, `3e-4`, `1.5e-2` (unsigned tokens; negative floats use unary `-`)
-  - `bool`: `true`, `false`
-  - `none`: null/absent value
-  - `duration` / `size`: `500ms`, `30s`, `5m`, `2h` (`float` seconds); `64KB`, `32MB`, `2GB` (`int` bytes)
-  - `str`: `"utf-8 string"`
-  - `sql` template: `` sql`SELECT ... FROM ${table} WHERE x >= ${min_len}` `` (multi-line; `${expr}` interpolates a table ref or scalar binding/literal; `` \` `` and `\${` escape backticks / literal `${`)
-  - `list`: `[a, b, c]`
-  - `record` literal: `{ id: "p_01", text: "Hello", difficulty: 0.45 }`
-  - Binary precedence (lowest → highest): `||` < `&&` < `== !=` < `< <= > >=` < `+ -` < `* /` < unary `! -` (all binary operators left-associative).
+Use `Frontend::check` for the same validation plus [optional warnings](cli.md#repository-tools). It collects independent diagnostics within each phase and withholds the compilation if any error prevents a complete graph. Planning uses `compile` and skips the warning passes.
 
----
+Bind a schema-only SQL validator such as [`tl_sql::validate_view`](../crates/tl-sql/src/schema.rs) when constructing the frontend. The compiler parses each SQL view and resolves its inputs, aliases and projected columns. The validator determines the output schema of the complete query. Editor hints and graph outputs use that same schema. See [current coverage](requirements.md#language-and-projects) for provider and editor limitations.
 
-## 3. Types (`type`) & Schema Inference
+## Expressions and names
 
-### Primitive & Compound Types
-| Type | Meaning |
-| --- | --- |
-| `str`, `int`, `float`, `bool`, `bytes` | Standard scalar primitives (`int` = i64, `float` = f64) |
-| `blob` | `pathlib.Path`-compatible binary/directory handle (`>64 KiB` auto-offloaded to `blobs/`, 52-byte descriptor) |
-| `tensor` | Dense numeric tensor (`tensor` or fixed `tensor[f32, 1024]`) |
-| `timestamp` | UTC microsecond timestamp |
-| `list[T]` | Shallow 1-level list (`T` must be a primitive or flat `type` containing no nested `list` — **no `list[list[...]]`**) |
-| `T?` | Nullable `T` (at most 1 level — **no `T??`**) |
-| `TypeName` | Flat record (`type Name { ... }`) or output-only sum union (`type Event = A \| B`) |
+- Names use ASCII letters, digits and underscores. A digit cannot start a name. Leading underscores belong to system columns. Qualify columns as `table.field` or `alias.table.field`.
+- Declare each name once per file. Imported definitions and local names must resolve unambiguously. Primitive types and [reserved words](../crates/tl-lang/src/syntax/parser.rs) cannot be shadowed. `group`, `cogroup`, `all`, `by` and `and` are contextual.
+- Use `=` for definitions and keyword arguments. Use `==` for comparisons, including every link of an invocation `cogroup by` chain. SQL templates retain SQL operators.
+- Strings use double quotes and JSON escapes. Numbers include `1_000`, `-3` and `3e-4`. Durations such as `500ms` or `2h` become seconds. Sizes such as `64KB` or `2GB` become bytes. The other scalar literals are `true`, `false` and `none`.
+- Precedence increases from `||` through `&&`, `== !=`, `< <= > >=`, `+ -`, `* /` to unary `! -`. Parentheses group expressions. Comments use `//` or `/* ... */`.
+- Pipeline code is declarative. Use SQL for row predicates, `fn` for reusable subgraphs and `loop` for explicit feedback.
 
-### Strict Op & Record Typing Restrictions (Zero `dict`, Zero `Any`, Shallow Only)
-To keep Parquet schemas columnar, SQL queryable, and generated Python/Rust structs exact:
-- **Zero `dict`, `dict[...]`, `Any`, or `total=False`:** completely banned in `.tlane` types, Python signatures, and Rust structs.
-- **Flat records only:** `type Name { ... }` fields may only contain primitives, `blob`, `tensor`, `timestamp`, shallow `list[Primitive]` (or `list[FlatRecord]` whose fields contain no lists), or `T?` (no deep recursive trees or nested `list[list[...]]`).
-- **Explicit typed op signatures everywhere:** every op argument and return value in Python/Rust must have a concrete primitive or generated `@dataclass` / `#[derive(Record)]` annotation (no untyped `*args` / `**kwargs` wildcards; tuples like `(a, b)` are only for multi-column returns; passing a whole table row e.g. `clips` matches structurally if all required fields exist on that table).
-- **Unions are output-only:** `type Event = A | B` is strictly for multi-type yielding ops routed via `s[EventType]` (`sft_split[MetricRecord]`), never as `1->1` op input columns.
-
-### `type` Declarations (Single Source of Truth -> Generated Python & Rust Types)
-All structured record schemas and sum/union types are declared in `.tlane` via `type`:
-- `tl check --codegen` generates matching typed Python dataclasses (e.g. `ops/_types.py`) and Rust `#[derive(Record)]` structs (e.g. `ops/dsp/src/types.rs` scoped to types used by that Rust crate or imported modules).
-- `tl check` enforces that generated files are up to date and every imported Python/Rust op uses exact matching typed signatures — **no bare `dict`, no `dict[...]`, no `Any`, no `total=False`, and no macro-generated or unresolved Rust type aliases**.
+## Types and generated records
 
 ```tlane
-type SeedQuery {
-  key id:    str            // optional primary key for upsert
-  query:     str
-  max_clips: int
+type Order {
+  key id: str
+  user_id: str
+  amount: float
+  note: str?
 }
-
-type MetricRecord {
-  step:     int
-  loss:     float
-  accuracy: float?
-}
-
-type CheckpointRecord {
-  step:     int
-  weights:  blob
-  val_loss: float
-}
-
-// Union type for multi-type yielding ops
-type TrainEvent = MetricRecord | CheckpointRecord
 ```
 
----
+| Declaration | Meaning |
+| --- | --- |
+| `int`, `float`, `bool`, `str`, `bytes` | Signed 64-bit integer, 64-bit float, boolean, string or binary value |
+| `timestamp`, `blob` | UTC microsecond timestamp or file/directory handle |
+| `tensor`, `tensor[f32, 2, 2]` | Dense tensor with optional element type and positive dimensions |
+| `T?` | One nullable layer |
+| `list[T]` | A stored list of primitive values or flat records |
+| `type Event = Metric \| Checkpoint` | Record union with a port for each variant |
 
-## 4. Imports
+A record can have one primary key. Use concrete annotations. Nested stored lists, recursive records, arbitrary mappings, `Any` and untyped variadic arguments are rejected. A collection of list-valued cells has a separate [delivery wrapper](#delivery-and-shared-inputs). To store a vector in one result, put it in a record field.
 
-Every external symbol used in a `.tlane` file must be imported explicitly (no implicit global flattening):
+The compiler checks generated type names across files. `tl_lang::generate` returns relative paths and file contents for Python dataclasses and Rust records. The caller owns writes. Checked compilation detects drift. See [code generation](cli.md#repository-tools).
+
+## Imports
 
 ```tlane
-// Local Python ops/types (virtual path anchored at Git repo root)
-from "ops/embed.py" import (
-  EmbedModel,
-  words as split_words,
-  shout,
-)
-
-// Local Rust ops/types (virtual path anchored at Git repo root; built via GitVfs into cache/builds/)
-from "ops/dsp/src/lib.rs" import (
-  resample,
-  vad_segment,
-)
-
-// Locked external Git dependency alias (declared in tl.toml [deps], pinned in lockfile)
-from "@utils/nlp.py" import clean_text
-
-// Locked third-party package (pinned in uv.lock / Cargo.lock)
-from pkg "my_audio_lib.ops" import extract_f0
-
-// Sub-pipeline .tlane modules & cross-repo dataset imports (direct, aliased, glob, or locked `@dep`)
 import "types.tlane"
 import "models/bge.tlane" as bge
 import "models/*.tlane" as models
-import "@audio_prep/pipeline.tlane" as prep     // consumes upstream tables zero-copy when dep `store` enabled
+import "@audio_prep/pipeline.tlane" as prep
+from "ops/review.py" import reconcile
+from "ops/dsp/src/lib.rs" import inventory as index_words
+from pkg "my_audio_lib.ops" import extract_f0
 ```
 
-Rules:
-- Repo-relative imports must stay inside the Git root: paths starting with `/` or escaping root via `..` or symlinks (or targeting gitignored `.py`/`.rs` files) are static errors (`from ..pkg import x` inside Python is allowed only when staying inside the repo root).
-- `import "types.tlane"` exposes top-level definitions of that file directly; `import "models/*.tlane" as models` (glob imports require `as alias`) namespaces them (`models.*.metrics`); `import "@dep/..." as alias` imports schemas and read-only upstream tables (addressed by repo + `.tlane` path + variable name when `store` is enabled on `[deps.<dep>]`). Direct imports do not re-export transitively across files.
+An unaliased module import exposes that file's own definitions. A glob needs an alias. A qualified reference such as `bge.embeddings` selects a binding in the imported module. Imports do not transitively re-export names.
 
----
+Paths must stay inside the visible repository or the pinned dependency tree. An `@dep` name selects a [declared Git dependency](cli.md#dependencies). A Python package import requires a pinned package and staged source or signature files. Rust operations are analyzed with their local crate and dependencies.
 
-## 5. `let` Bindings: Constants, Secrets, External Files & Ops
-
-Everything is bound with `let` directly in `.tlane` (no `[vars]` in `tl.toml`, no `--var` overrides; only `secret("NAME")` values inject at runtime):
+## Values, operators and actors
 
 ```tlane
-// Pure constants & encrypted secrets (secret values come from `tl secret` and never enter `op_hash`)
-let lr: float     = 3e-4
-let model_name    = "bge-m3"
-let prompt_prefix = "Summarize: "
-let hf_token      = secret("HF_TOKEN")
-
-// Raw external files (optional generated `type` check)
-let raw_audio: RawAudio = parquet("data/sample_audio.parquet")
-let prompts: PromptRow  = jsonl("data/prompts.jsonl")
-
-// Configured op (constructor args bound separately from per-row args; operational `tune` hints never enter `op_hash`)
-op embedder = EmbedModel(model = model_name, normalize = true)
-op trainer  = TrainOp(lr = lr)
-
-// First-class long-lived stateful RPC actor (uncached unless marked `deterministic actor`)
-actor reward_actor = RewardScorer(length_weight = 0.35, keyword_weight = 0.65)
-deterministic actor tokenizer_actor = FastTokenizer(vocab = "bge-m3")
+let lr: float = 3e-4
+let token = secret("HF_TOKEN")
+let prompts: PromptRow = jsonl("data/prompts.jsonl")
+let audio: RawAudio = parquet("data/audio.parquet")
+op trainer = TrainOp(lr = lr)
+actor reward_scorer = RewardScorer(length_weight = 0.35, keyword_weight = 0.65)
 ```
 
----
+These fragments assume the relevant imports. The compiler records a secret name and a declared file schema. The runtime supplies the secret and reads the file. Constructor arguments configure an operation once and remain separate from call arguments.
 
-## 6. Table Definitions (All 5 Uniform Forms via `let` / `temp let`)
+An `op` describes a computation. An `actor` represents shared state across calls, including calls outside loops. Actor outputs normally bypass reuse. `deterministic actor` makes a reproducibility promise. Runtime admission, state replay and shutdown remain [execution requirements](runtime.md#actors-and-loops).
 
-All tables use `let` (anonymous `H(op, inputs)` in engine/storage). Default `=` is **stored**; `temp` marks **ephemeral** (streamed only, never uploaded, statically banned in SQL). External services and `tl pin` address any table strictly by **repo + `.tlane` path + variable name** (`<repo>:<file>.tlane:<var>`).
-
-### Form 1 — Editable Root Input Tables (Supports `append`, `upsert`, `delete`)
-Empty manual input tables fed by external services (`tl.open("<repo>:<file>.tlane:<var>").append(...)`) distinguish queues by canonical `root_id = H(repo_rel_path, var_name)` without exposing `let` names inside compute caches:
+## Tables and computed columns
 
 ```tlane
-let seed_queries = SeedQuery
-
-let hf_sources = {
-  key id:  str
-  dataset: str
-  split:   str
-}
-
-let orders = Order {
-  fee_cents = compute_fees(orders.qty, orders.price_cents)
+external orders: Order
+external payments: { uid: str, amount: float }
+external corrections: { key id: str, amount: float }
+let limits = [10, 20]
+let rates = [{ region: "eu", rate: 1.2 }]
+let priced = orders extend {
+  fee = calculate(orders.amount)
+  total = add(priced.amount, priced.fee)
 }
 ```
 
-### Form 2 — Inline Literal Rows (Record Lists & 1-Column Scalar Lists)
-```tlane
-let rl_prompts = [
-  { id: "p_01", prompt: "Explain caching", difficulty: 0.45 },
-  { id: "p_02", prompt: "Explain Arrow",   difficulty: 0.65 },
-]
+`external` declares editable rows using a named or inline schema. Their identity depends on the file and binding name. Write edits to that root. `let` binds a table. A scalar literal creates one row with a `value` column. A record literal creates one row with its named fields. A list supplies one row per element. See [multi-output bindings](#choose-the-output). An empty table requires a type annotation.
 
-// Primitive/scalar lists act as a 1-column (`value`) inline table when read in `from` / `stream` / `sql`
-let stop_words = ["um", "uh", "er"]
-```
+`extend { ... }` is a postfix operator on a table expression. It preserves rows and inherited fields and adds fresh computed columns. The base can be a reference, inline rows, a call, SQL, a spread, a historical table, a macro result or a loop result. For a multi-output call, bind each table first and extend the table you need. A singleton table can be extended like any other table.
 
-### Form 3 — Derived / Compute Table (`from` inside `{ ... }`, `1->1`, `temp`, `1->N`, `Source`, `N->1`/`N->M`, Multi-Type Split)
-```tlane
-// Derived table with `from` inside `{ ... }`, ephemeral `temp` column, destructuring, typed col, kwargs
-let clips = {
-  from vad_segment(raw_audio.path, raw_audio.speaker, min_duration_s = 0.4)
+Inside the block, qualify derived fields through the new binding. Acyclic forward references are valid. Each column must produce one value per input row. A tuple such as `(length, first) = word_stats(measured.text)` binds several results. Put an expansion or reduction in its own binding. `temp let` and `temp` columns mark ephemeral data. Use it in ordinary calls or `broadcast`. SQL and `latest` require durable inputs.
 
-  temp pcm               = decode_pcm(clips.audio)         // streamed only, never uploaded, banned in SQL
-  snr_db                 = compute_snr(clips.pcm)
-  (transcript, cer)      = transcribe(clips.pcm, clips.speaker, token = hf_token)
-  clean_txt              = clean_text(clips.transcript)
-  embedding: list[float] = embedder(clips.clean_txt)
-}
+Spread references such as `[...initial, ...revised]` concatenate compatible schemas. Numeric widening and missing nullable fields are allowed. A glob such as `[...models.*.metrics]` selects imported writers. Every occurrence survives, even when the same table appears twice.
 
-// 1->N with explicit child-key option (`from[key = ...]`)
-let words = {
-  from[key = none] split_words(docs.text)
-  loud = shout(words.word)
-}
+### Persistence and reuse
 
-// Source op (0->N, no upstream table)
-let crawled = {
-  from crawl_docs(seed = "https://example.com")
-}
+In the [target runtime](runtime.md#cache-and-cost), ordinary results are stored by default. `temp` lets the next operation consume a result directly without a durable payload. A stored result can also reach the next operation while its writer is uploading. `store = "auto"` allows the runtime to drop eligible intermediates that can be replayed safely. `disk_cache` controls local worker residency. [Pins](cli.md#history-and-transfers) protect durable history.
 
-// N->1 and N->M streaming consumers via `stream(target, by=, count=, resume=, ranks=)`
-let total = letters(stream(words.word))
+Dependencies follow the values each call observes. In `calculate(orders.amount)` a change to an unrelated note leaves the fee reusable if row membership and order remain valid. Moving an order between users can change both users' grouped totals. [One audio pipeline](storage.md#one-audio-pipeline) shows the same rules across multiple functions.
 
-let curated_clips = speaker_quota_dedup(
-  stream(clips, by = "speaker", resume = "state"),
-  max_per_speaker = 4,
-)
-
-let batches = pack_batch(stream(clips.embedding, count = 1024, ranks = 4)) // 1-column primitive yield exposes `value` (usable directly in `stream(batches)`)
-
-// Multi-type yield routing (`op[RecordType]`): runs once, routes typed records to separate tables
-let sft_split  = train_sft(stream(batches), lr = lr, steps = 12)
-let sft_metrics = sft_split[MetricRecord]
-let base_ckpts  = sft_split[CheckpointRecord]
-```
-
-For an unkeyed stream, `ranks = n` assigns successive rows to ranks in round-robin order. With `by`, all rows of a key stay on the same rank. The `count` window applies within each group. Rank assignment is deterministic and affects the operation hash. The number of concurrent workers depends on available capacity.
-
-Acyclic cross-table column dependencies are allowed (`docs.text -> vocab -> docs.tokens`):
-```tlane
-let docs = {
-  from raw_docs
-  tokens = tokenize(docs.text, vocab = vocab.table)
-}
-
-let vocab = build_vocab(stream(docs.text))
-```
-
-### Form 4 — Spread / Glob Union (`[...a, ...b]` or `from [...a, ...b]`)
-Zero-copy union sharing one unified schema and retaining `_source` writer lineage:
+### SQL and historical references
 
 ```tlane
-let all_metrics = [...models.*.metrics, ...sft_metrics]
-
-let ckpts = {
-  from [...base_ckpts, ...grpo_split[CheckpointRecord]]
-}
-```
-
-### Form 5 — SQL-Backed Table (`` sql`...` `` or `from sql\`...\`` inside `{ ... }`)
-Full read-only DataFusion `SELECT` (CTEs, joins, `GROUP BY`, `WINDOW`, `ORDER BY`, `LIMIT`, `json ->`/`->>`, `map_concat`). Attach Python/Rust columns directly inside `{ ... }`:
-
-```tlane
-let high_snr_clips = sql`
-  SELECT _id, id, speaker, audio, transcript, snr_db, embedding
-  FROM ${curated_clips}
-  WHERE snr_db >= 12.0 AND cer <= 0.15
+let previous = orders@"review/v1"
+let changed = sql`
+  SELECT newer.id, newer.amount
+  FROM ${orders} newer JOIN ${previous} older ON newer.id = older.id
+  WHERE newer.amount <> older.amount
 `
-
-let code_docs = {
-  from sql`
-    SELECT _id, doc_id, body, clean
-    FROM ${corpus}
-    WHERE domain = 'code' AND word_count >= ${min_words}
-  `
-  ast = analyze_python_ast(code_docs.body)
-}
 ```
 
-Time-travel version references inside expressions or SQL:
-```tlane
-let prev_metrics = metrics@v1                  // ref/tag snapshot
-let previous_left = series.left@v1             // only the selected loop output
-```
+Use a table binding, scalar binding or literal in a substitution. Bind a version with `@ref` or `@"ref/path"` before referring to it in SQL. Quoted SQL text and comments are preserved. Each pipeline view requires a single read-only `SELECT`, optionally with CTEs. Use `tl sql` for interactive `SELECT` or `EXPLAIN`. The [SQL requirements](requirements.md#sql) distinguish query features from restrictions on pipeline views.
 
----
+## Invocations
 
-## 7. Reusable Graph Macros (`fn`), Feedback Loops (`loop`) & Live Streams (`follow`)
-
-### Pure Compile-Time Graph Macros (`fn`)
-Expanded statically during Stage 1 lowering into normal `OpNode`s (zero runtime overhead, no recursion):
+Choose **which rows belong to one logical call** in the pipeline. Choose **how each argument arrives** and **how many rows come back** in the function signature. Use `tune` to override a batch size or set worker capacity.
 
 ```tlane
-fn audio_qc_stage(src, min_duration) {
-  let clips = {
-    from vad_segment(src.audio, src.speaker, min_duration_s = min_duration)
-    temp pcm = decode_pcm(clips.audio)
-    snr_db   = compute_snr(clips.pcm)
-  }
-  let summary = summarize_qc(stream(clips))
-  return (clips, summary)
-}
-
-let (audio_clips, qc_summary) = audio_qc_stage(raw_audio, 0.4)
+let balances = reconcile(
+  orders.amount,
+  payments.amount cogroup by orders.user_id == payments.uid,
+)
 ```
 
-### Encapsulated Feedback Loops (`loop`)
-Encapsulates the feedback cycle inside one `OpKind::Loop { body, stop_cond, max_iters, bindings }` node so the outer `DesiredGraph` stays a strict DAG (`max_iters` belongs in `.tlane` `loop(max_iters = N)`, while `keep_checkpoints` lives in `tune rl { keep_checkpoints = N }`):
+```python
+from collections.abc import Iterator
+
+def reconcile(orders: list[float], payments: Iterator[float]) -> float:
+    return sum(orders) - sum(payments)
+```
+
+Tensorlane calls `reconcile` once per user appearing in either table. The user IDs come from each source table, even though Python receives only amounts. Orders arrive as a list and payments as an iterator. The output has columns `user_id` and `value`.
+
+| User | Orders | Payments | Balance |
+| --- | --- | --- | ---: |
+| A | `[4.0, 5.0]` | `iter([3.0])` | 6.0 |
+| B | `[9.0]` | `iter([])` | 9.0 |
+| C | `[]` | `iter([5.0])` | −5.0 |
+
+The [Python worker test](../py/tests/test_invocations.py) uses these rows.
+
+## Pick the scope
+
+A clause applies to **all driving arguments** in the call. A driver is a participating table or column. Its row domain identifies which rows correspond and in what order. Columns of the same table stay aligned. A map preserving row IDs also stays aligned with its source. Even two identical inline declarations have independent domains. An alias shares its source domain.
+
+Here `T` means a row or one projected cell. `C[T]` stands for either `list[T]` or `Iterator[T]` for a finite collection. Choose independently for each input. `C` is shorthand in this guide.
+
+| Call | Python inputs | One logical invocation covers |
+| --- | --- | --- |
+| `f()` | none | once |
+| `f(t)` | `T` | one row |
+| `f(t.x, t.y)` | `X, Y` | aligned cells of one row |
+| `f(t.x group all)` | `C[X]` | the whole column, including an empty column |
+| `f(a, b cogroup all)` | `C[A], C[B]` | both complete inputs with independent lengths |
+| `f(t.x, t.y group by t.user)` | `C[X], C[Y]` | one user, with both projections in the same order |
+| `f(t group by t.user, t.day)` | `C[T]` | one user and day |
+| `f(a.x, b.y cogroup by a.id == b.uid)` | `C[X], C[Y]` | one key present on either side |
+| `f(a, b.y cogroup by a.id == b.uid)` | `C[A], C[Y]` | a record collection and a projected collection for one key |
+| `f(a, b, c cogroup by a.id == b.uid == c.customer)` | `C[A], C[B], C[CRow]` | one key present in any input |
+| `f(t, @batch=5)` | `C[T]` | five consecutive rows, with a possible short tail |
+| `f(t group by t.user, @batch=5)` | `C[T]` | a window of five within one user |
+| `f(t, @batch<=10)` | `list[T]` | one row, with up to ten rows per worker call |
+| `f(t, @ranks=8)` | `C[T]` | one of eight independent partitions |
+| `f(a, broadcast(b))` | `A, list[B]` | one row of `a` with a shared finite lookup |
+| `f(a.x, latest(b.y))` | `X, Y` | one row of `a` with a sampled value |
+| `f(a, broadcast(b.y) group by a.k)` | `C[A], list[Y]` | one key of `a` with a shared lookup |
+| `f(a, latest(b) group by a.k)` | `C[A], B` | one key of `a` with one sampled row |
+
+Put ordinary positional and named arguments first. Write at most one clause, either `group all`, `group by`, `cogroup all` or `cogroup by`, directly after the last argument. Put invocation options after a comma. The compiler consumes `@batch`, `@ranks`, `@key` and `@order`. Each can appear at most once. Without `@`, the same names pass through to the function.
 
 ```tlane
-let rl = loop(max_iters = 200) until rollout_stats.mean_reward >= 0.90 {
-  let rollouts = {
-    from generate_rollouts(stream(rl_prompts), ckpts = stream(ckpts), group_size = 4)
-    reward = reward_actor(rollouts.prompt, rollouts.response)
-  }
-  let rollout_stats = summarize_rewards(stream(rollouts))
-  let rl_batches    = collate_rl(stream(rollouts), batch_size = 4)
-  let grpo_split    = grpo_step(stream(rl_batches), ckpts = stream(ckpts), lr = 0.12)
-  let ckpts = {
-    from [...base_ckpts, ...grpo_split[CheckpointRecord]]
-  }
-}
+let sessions = sessionize(events.time, scale = 2 group by events.user, events.day, @key="session_id")
 ```
-- `(max_iters = ...)` and `until <expr>` are both optional.
-- If `return` is omitted, every top-level `let` binding inside the `loop` body is exposed cleanly under the loop namespace (e.g. `rl.grpo_split[MetricRecord]`, `rl.ckpts`).
 
-### Live Incremental Streaming (`follow`)
-Marks a `stream` / execution run for incremental `±1` Z-set delta propagation (`stream(live_orders, by = "account", follow = true)` or `tl run --follow`). Statically refuses non-incremental operators (`RIGHT`/`FULL`/`CROSS JOIN`, unpartitioned `WINDOW`, `ORDER BY` + `LIMIT`/`OFFSET`, `MEDIAN`, global `N->1`, and `loop`).
+Only the time values and `scale` reach the function. Pass a grouping column explicitly if Python needs its values. Respect positional-only (`/`) and keyword-only (`*`) markers in the Python signature. Constructors take constants. Scope words are contextual, so a binding called `batch` remains valid.
 
-### File-Scoped Runtime Tuning (`tune`) & Import Overrides
-Operational hints (`profile`, `memory`, `batch_size`, `concurrency`, `retries`, `timeout`, `disk_cache`, `store`, `cost_per_1k_rows`, `replicas`, `keep_checkpoints`) live flat in `.tlane` using `tune` (zero Python decorators, zero `[op.*]` globals in `tl.toml`, zero extra indentation, and stripped from `op_hash`):
+### Grouping and cogrouping
+
+Use `group` with exactly one driving domain. Use `cogroup` with at least two independent domains. Both global forms invoke once on empty inputs. Every driving argument in either form requires a collection, including a table with a unique grouping key. Keyed scopes with no keys produce no calls. For a group of N rows, `weighted(t.amount, t.weight group by t.user)` receives two aligned collections of length N. The planner counts N input rows.
+
+Use `cogroup by` for a **full outer cogroup** across independent domains. Each chain of `==` comparisons defines one key component. Each `and` introduces another. A single `=` is invalid anywhere in the chain.
 
 ```tlane
-tune * { retries = 3, timeout = 5m, disk_cache = "auto" }          // file-wide default for ops/actors in this file
-
-tune embedder, reward_scorer { profile = "gpu", batch_size = 64, concurrency = 2 }
-tune reward_scorer           { memory = 24GB, replicas = 2 }
-tune transcribe              { profile = "io", concurrency = 32, cost_per_1k_rows = 2.50 }
-tune decode_pcm              { store = "auto" }                   // or `audio_clips.pcm` for one specific edge
-tune rl                      { keep_checkpoints = 5 }
-
-// Override imported modules/globs cleanly without touching the imported file:
-tune bge.embedder            { batch_size = 16 }
-tune models.*.embedder       { retries = 5 }
+let daily = reconcile_three(
+  a.x, b.y, c.z cogroup by a.id == b.uid == c.customer and a.day == b.date == c.day,
+)
 ```
-- **Precedence (most specific wins, merged per key):** **Built-in default < imported module `tune` (`alias.*` < `alias.op` < `alias.tbl.col`) < current file `tune *` < `tune op_or_loop` < `tune tbl.col` / `tune loop.tbl.col` < caller `tune alias.*` < caller `tune alias.op` < caller `tune alias.tbl.col`** (later `tune` at identical specificity wins).
-- **Scoping & validation:** `tune` is top-level only (never inside `fn` or `loop`; destructured `fn` outputs and `loop` fields are targeted by top-level dotted names e.g. `tune audio_clips.pcm` or `tune rl.grpo_split`). `tune *` affects only declarations/calls inside its own `.tlane` file. Conflicting sibling diamond overrides on a shared imported node (and across multiple top-level graphs in one repo) fail `tl check` unless resolved by an outer caller `tune`. Unknown keys, non-constant expressions, invalid ranges (`retries < 1`), mismatched target kinds (`keep_checkpoints` on non-`loop`, `replicas` on non-`actor`, `store = "auto"` on `Sql`/`N->1`), unresolved targets, and `tune` on read-only `@dep` `store = true` tables are static errors.
 
----
+Every chain must name one column from every participating domain. Names can differ. The compiler requires matching, non-nullable key types. Each domain has one order. Each argument has its own cursor, including two projections of the same domain. If two orders and three payments share a key, there is one invocation with input lengths two and three. When a group is absent on one side, the corresponding collection is empty.
 
-## 8. Static Validation Rules (`tl-lang`)
+Every keyed output table starts with the grouping columns, in component order. Each name comes from the leftmost column of its chain. Duplicate names or collisions with returned fields are errors. Rename a column in SQL or change the returned record.
 
-`tl-lang` validates every rule below over `&dyn Vfs` without executing Python or `rustc`:
-1. **No undefined symbols & explicit acyclic refs:** constants & values live in `.tlane`, only `secret("NAME")` comes from `tl secret`; `let tbl: RowType = [...]` annotates row schema cleanly; acyclic cross-table column refs (`docs.text -> vocab`) and `loop until cond` post-refs are allowed.
-2. **No path escapes & repo-only `.tlane`/`.py`/`.rs` sources:** every `.tlane` file, every `.py` op/helper file, every Rust op crate, and all of their transitive local imports must resolve to **non-gitignored** files inside the Git repository root (or a pinned `@dep` Git repo commit in `tl.lock`) — reject `/`, `..` root escapes, symlinks escaping root, gitignored `.py`/`.rs` imports, external host `.py`/`.tlane` imports (`sys.path`, `importlib`, `pyproject.toml`/`uv.lock` `file://` or `path = "../..."`), Rust crate escapes (`#[path]`, `include!`, `include_str!`, `include_bytes!`, `Cargo.toml` `path = "../..."`), and non-Git URL entries in `tl.toml` `[deps]` (local `path` belongs only in gitignored `tl.local.toml` `[deps.override]`).
-3. **One definition per table:** parsing covers all `.tlane` files in the repo at once (yielding `1` or `N` connected or independent graphs); reject duplicate `let`/symbol names within a `.tlane` file and external column appends (zero repo-wide global variable namespace or cross-file variable collisions).
-4. **Strict generated-type enforcement & shallow ops:** generated Python/Rust files must match `.tlane` `type` declarations (`tl check --codegen`), and every Python/Rust op must use concrete typed parameters/returns (**zero `dict`, zero `dict[...]`, zero `Any`, zero `total=False`, zero nested `list[list[...]]`, zero `T??`, zero recursive/wildcard types, and zero union inputs on `1->1` ops**).
-5. **SQL syntax & hygiene (`sqlparser`):** reject DDL/DML (`INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`), `UNION`/`UNION ALL`, `UNNEST`/`LATERAL`, and `RECURSIVE` CTEs inside `.tlane` views; complex SQL expression return types are verified through `lang::SqlLogicalValidator`, bound once to the schema-only `sql::Logical::validate_view` by project assembly.
-6. **Ephemeral (`temp`) isolation:** any reference to a `temp` binding or column inside `` sql`...` `` is a static error.
-7. **Acyclicity:** any column- or table-level cycle outside an explicit `loop` block (or recursive `fn` macro) is a static error.
-8. **Single row-domain for multi-input `1->1` ops:** every column argument to a `1->1` op must match (or share a strict mask-ancestor of) the target table's row-domain, or be a singleton scalar / 1-row `N->1` broadcast column (e.g. `vocab.table`).
-9. **Union schema compatibility:** all branches in `[...a, ...b]` must unify cleanly (compatible widening or nullable alignment).
-10. **Live stream compatibility:** `follow = true` rejects all non-incremental operators statically.
-11. **Static `tune` validation:** enforce valid keys, constant valid ranges, matching target kinds, resolved targets, and conflict-free import overrides.
+SQL templates keep SQL equality (`=`). Use SQL for row joins, predicates, inequalities, filtering and arithmetic.
 
----
+### Windows and ranks
 
-## 9. Lowering to Stage 1 `DesiredGraph`
+`@batch=N` and `@ranks=N` take positive integer literals and require one driving domain. Multiple aligned projections are fine. Windows are disjoint and restart at each key. The end of input closes the last short window. Use `@batch=N` alone or with `group by`. Use `@ranks` without a grouping clause or window.
 
-Each loop export binds a row source, even if its schema is empty. Loop identity also includes the projected columns, feedback and every input used by `until`, including `temp` columns. KEEP remaps all these references before recomputing the loop identity. Display names and `tune` settings stay outside the hash.
+With `@ranks=N`, zero-based position `i` in the input belongs to rank `i % N`. Each rank runs independently, including empty ranks. The target runtime assigns windows and ranks in live input order before applying delivery order within the scope. Frame boundaries and replica counts cannot move a row between scopes. The assignment version (`RoundRobinV1`) and rank count both affect cache identity. There is no implicit merge or communication between ranks. Physical replicas and worker batch size remain separate tuning choices.
 
-Historical references retain the selected node and output port through lookup. The result exposes that table as its default output. Two declarations sharing a node must agree on port IDs, field order, types and key flags. They may use different local field names.
+### Delivery and shared inputs
 
-| `.tlane` Construct | Lowered `OpKind` | `inputs: BTreeMap<SlotKey, InputRef>` | `outputs: BTreeMap<PortId, Schema>` |
+- Pass `t` to a generated record parameter to project its required fields. Pass `t.x` to receive a single column. A lone `value` column also supports the short form `f(t)` for a scalar parameter.
+- `list[T]` materializes a collection and `Iterator[T]` consumes it incrementally. For `t.vector` storing `list[float]`, `f(t.vector)` can take one `list[float]` per row. `f(t.vector group all)` can take `list[list[float]]` or `Iterator[list[float]]`.
+- `broadcast(t)` shares a finite read-only list pinned for the run or iteration. `latest(t)` samples a committed row at the start of the invocation and keeps that version for the duration of the call. Both accept columns. An empty broadcast delivers an empty list.
+- `latest` rejects a `temp` table or any projected `temp` field. The planner retains required `store = "auto"` results. In the target runtime, `latest` waits while the input is open and no eligible row has committed. It fails on closed empty input. Choose the most recent committed version and its last eligible occurrence in logical order. Pin both before lookup or physical batching and reuse that sample on retry.
+- Constants are shared. A scalar parameter can automatically share a table guaranteed to have exactly one row. Examples include `let x = 42`, `[42]`, a record literal and a single result from a no-driver or global call. An external table, a keyed reduction and SQL `LIMIT 1` give no such guarantee. A collection parameter or an explicit key selects a participating domain, even for a singleton. Shared inputs add dependencies without adding driving rows or grouping dimensions.
+
+## Choose the output
+
+Interpret the outer logical annotation once, after removing any physical batch envelope. Each bound name is a table. A multi-output call runs once and routes results to ports.
+
+| Return annotation | Binding | Rows per call |
+| --- | --- | --- |
+| `T` | `let a = f(t)` | 1 |
+| `list[T]` or `Iterator[T]` | `let a = f(t)` | 0 or more |
+| `tuple[A, B]` | `let (a, b) = f(t)` | 1 on each port |
+| `tuple[list[A], list[B]]` | `let (a, b) = f(t)` | independently sized lists |
+| `list[tuple[A, B]]` or `Iterator[tuple[A, B]]` | `let (a, b) = f(t)` | aligned pairs |
+| `A \| B` | `let (a: A, b: B) = f(t)` | one on exactly one port |
+| `list[A \| B]` or `Iterator[A \| B]` | `let (a: A, b: B) = f(t)` | each record goes to its own port |
+
+After unpacking the outer sequence, a nested list is a cell. `Iterator[list[T]]` emits one list cell at a time. `tuple[list[T], U]` emits one aligned pair. `list[tuple[list[T], list[U]]]` emits aligned pairs of list cells. Only a top-level tuple of lists gives independent port lengths.
+
+Tuple bindings use position. Union bindings name each generated record exactly once, in any order. A named union such as `type Event = A | B` works like its inline expansion. On input, pass aligned values as an explicit pair `f((t.x, t.y))` for a tuple parameter. A union parameter accepts one compatible record type.
+
+The following counts apply to a single output table.
+
+| Input | `-> U` | `-> list[U]` | `-> Iterator[U]` |
 | --- | --- | --- | --- |
-| `let t = Type` / `{ fields }` / `[rows]` / `parquet(...)` / `jsonl(...)` | `OpKind::Input` | `{}` | `{ default: table_schema }` |
-| `sql\`...\`` / `from sql\`...\`` | `OpKind::Sql` | Alpha-renamed `$in0`, `$in1`, ... (referenced cols only) | `{ default: sql_schema }` |
-| `[...a, ...b]` / `from [...a, ...b]` | `OpKind::Union` | Ordered positional `0`, `1`, ... (zero `let` names; `_source` = writer `lineage_hash`) | `{ default: unified_schema }` |
-| `col = f(...)` / `(c1, c2) = f(...)` | `OpKind::Compute { Map1To1, Python\|Rust }` | `pos:0`, `kw:k`, nested `kw:cfg.x` | Single port or positional `PortId(0)`, `PortId(1)` (read-projected) |
-| `from gen(...)` / `f(stream(...))` / `s[RecordType]` | `OpKind::Compute { Expand1ToN\|Source\|Reduce, Python\|Rust }` | Slot-tagged args + `by`/`count`/`ranks`/`resume` | Single port or `{ RecordType: Schema }` |
-| `let x = loop { ... }` | `OpKind::Loop { body, stop_cond, max_iters, bindings }` | Captured external refs | Exported loop tables/ports |
-| `[ "deterministic" ] actor a = Cls(...)` | `DesiredGraph.actors[a]` (`ActorSpec`) | Constructor args (uncached unless `deterministic`) | — |
-| `fn m(...) { ... }` | Statically inlined before lowering | — | — |
+| No driver | 0→1 | 0→N | 0→N |
+| Row or aligned cells | 1→1 | 1→N | 1→N |
+| `list[T]` or `Iterator[T]` | N→1 | N→M | N→M |
+| Two independent collections | N+M→1 | N+M→K | N+M→K |
+| Window | ≤N→1 | ≤N→M | ≤N→M |
+| Rank | N→1 | N→M | N→M |
 
----
+**A bare list expands into rows.** An empty list produces zero rows. Returning a list and iterating over its elements have the same logical multiplicity and identities given the same order. Their delivery modes remain distinct in the operation hash. Lists become available on return. Iterators can deliver values earlier. A function annotated `Iterator[U]` may yield or return an iterator. A generator's final return value emits nothing.
 
-## 10. Compact EBNF Grammar
-
-```ebnf
-file         = { item } ;
-item         = import_stmt | type_decl | op_decl | actor_decl | fn_decl | let_stmt | tune_stmt ;
-
-import_stmt  = "from" ( STRING | "pkg" STRING ) "import" import_list
-             | "import" STRING "as" IDENT
-             | "import" STRING ;                         (* non-glob `.tlane` module import *)
-import_list  = import_item { "," import_item }
-             | "(" import_item { "," import_item } [ "," ] ")" ;
-import_item  = IDENT [ "as" IDENT ] ;
-
-type_decl    = "type" IDENT "{" field_decl { field_decl } "}"
-             | "type" IDENT "=" IDENT "|" IDENT { "|" IDENT } ;
-field_decl   = [ "key" ] IDENT ":" type_expr [ "," ] ;
-
-op_decl      = "op" IDENT "=" expr ;
-actor_decl   = [ "deterministic" ] "actor" IDENT "=" expr ;
-fn_decl      = "fn" IDENT "(" [ IDENT { "," IDENT } [ "," ] ] ")" "{"
-                 { let_stmt | op_decl | actor_decl }
-                 "return" expr
-               "}" ;
-
-let_stmt     = [ "temp" ] "let" pattern "=" expr ;
-pattern      = IDENT [ ":" type_expr ]
-             | "(" pattern "," pattern { "," pattern } [ "," ] ")" ;
-
-table_block  = IDENT "{" col_def { col_def } "}"
-             | "{" ( from_clause | field_decl { field_decl } ) { col_def } "}" ;
-from_clause  = "from" [ from_opts ] expr ;             (* disambiguated from list `[` by `(IDENT|"key") "="` *)
-from_opts    = "[" opt_arg { "," opt_arg } [ "," ] "]" ;
-opt_arg      = ( IDENT | "key" ) "=" expr ;
-col_def      = [ "temp" ] pattern "=" expr ;
-
-expr         = sql_lit | loop_expr | stream_expr | secret_expr | table_block
-             | binary_expr ;
-binary_expr  = unary_expr { bin_op unary_expr } ;
-bin_op       = "+" | "-" | "*" | "/" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" ;
-unary_expr   = [ "!" | "-" ] call_or_index ;
-
-loop_expr    = "loop" [ "(" opt_arg { "," opt_arg } [ "," ] ")" ] [ "until" binary_expr ] "{" { let_stmt | op_decl | actor_decl } [ "return" expr ] "}" ;
-stream_expr  = "stream" "(" expr [ "," arg_list ] ")" ;
-secret_expr  = "secret" "(" STRING ")" ;
-call_or_index = primary { "(" [ arg_list ] ")" | "[" expr "]" | "." ( IDENT | "*" ) | "@" ( IDENT | STRING ) } ;
-primary      = "(" expr ")" | list_lit | tuple_expr | record_lit | IDENT | literal ;
-arg_list     = arg { "," arg } [ "," ] ;
-arg          = [ ( IDENT | "key" ) "=" ] expr ;
-
-list_lit     = "[" [ list_elem { "," list_elem } [ "," ] ] "]" ;
-list_elem    = "..." expr | expr ;
-(* table_block vs record_lit: disambiguated via lookahead on `IDENT "{"`, `"{ from"`, `"{ key"`, or `"{ IDENT : known_type"` (excluding bare `record_lit` `{ k: v }`) *)
-record_lit   = "{" [ IDENT ":" expr { "," IDENT ":" expr } [ "," ] ] "}" ;
-tuple_expr   = "(" expr "," [ expr { "," expr } [ "," ] ] ")" ;
-type_expr    = IDENT [ "[" type_arg { "," type_arg } "]" ] [ "?" ] ;
-type_arg     = type_expr | INT ;
-literal      = INT | FLOAT | DURATION | SIZE | BOOL | "none" | STRING ;
-BOOL         = "true" | "false" ;
-sql_lit      = "sql`" { SQL_TEXT | "${" ( literal | IDENT { "." IDENT } ) "}" } "`" ;
-
-tune_stmt    = "tune" ( "*" | tune_target { "," tune_target } ) "{" tune_field { tune_field } "}" ;
-tune_target  = IDENT { "." ( IDENT | "*" ) } ;
-tune_field   = IDENT "=" expr [ "," ] ;
+```tlane
+type Embedding { vector: list[float] }
 ```
 
----
+```python
+from collections.abc import Iterator
+from ops._types import Embedding
 
-## 11. Canonical Formatting (`tl fmt`)
-- 2-space indentation; 110-char line width; trailing commas on multi-line lists, args, and records.
-- Imports grouped at top of file (local `.tlane` → `@dep` `.tlane` → local `.py`/`.rs` → `@alias` `.py`/`.rs` → `pkg`), followed by `type` declarations, `let`/`op`/`actor`/`fn` bindings in dependency/authoring order, and flat `tune` rules (`tune *` first).
-- `from` clause is always the first entry inside a table `{ ... }` block.
-- Inline `` sql`...` `` bodies preserve relative indentation without altering SQL text (SQL identity uses canonical AST, not raw whitespace).
+def tokens(text: str) -> list[str]:
+    return text.split()
+
+def stream_tokens(text: str) -> Iterator[str]:
+    return iter(text.split())
+
+def embed(text: str) -> Embedding:
+    return Embedding(vector=[float(len(text)), float(len(text.split()))])
+```
+
+For `"a b"` both token operations produce two rows with a `value` column. The embedding operation produces one record whose vector field contains two numbers. Record fields never expand the record. Use a table binding for multi-field records. An attached column needs one field per target. Rust uses the analogous outer `Vec<T>` or iterator contract, retaining existing specialized byte and tensor types.
+
+An invocation finishes after every port has a final count, including zero. A valid iterator prefix can be a recovery point. It cannot certify a complete result. A refresh selected through one emitted child recomputes that parent and all of its ports. See [output completion](storage.md#output-completion).
+
+### Result identities
+
+| Scope | Single result | Emitted rows |
+| --- | --- | --- |
+| Once or global | singleton row | emission index |
+| Row | input `_id` | parent ID and emission index |
+| Group or cogroup | group key tuple | group key tuple and emission index |
+| Window | optional group key and window index | window identity and emission index |
+| Rank | rank index | rank index and emission index |
+
+```tlane
+let words = split(docs.text, @key="position")
+let sessions = sessionize(events group by events.user, @key="session_id")
+let edges = build_edges(a, b cogroup by a.id == b.owner, @key=["src", "dst"])
+```
+
+`@key` replaces only the emission index for a list or iterator. Two documents can both emit position 0. Emitting position 0 twice within one document on the same port is an error. Uniqueness is per logical scope and port across every frame and accepted attempt. Choose stable fields when insertions or reordering should preserve identity. The compiler checks all key fields on every port. Group and emission keys use non-nullable `int`, `float`, `str`, `bool` or `timestamp` fields.
+
+## Batch independent rows
+
+Choose the operator by asking whether changing the size can change the answer.
+
+| Call on 12 rows | Without tuning | With `tune f { batch = 16 }` |
+| --- | --- | --- |
+| `f(t, @batch=5)` | Three logical calls on 5, 5 and 2 rows | Equivalent to `@batch=16`. One logical call on 12 rows |
+| `f(t, @batch<=10)` | Twelve logical calls, up to 10 rows per worker call | Equivalent to `@batch<=16`. Still twelve logical calls |
+
+The override replaces the size even when it is larger. [Fixed windows](#windows-and-ranks) use the effective size in their cache identity. Vector width leaves per-row results, identities and cache keys unchanged. When identical row calls share a node, the smallest inline limit applies until a `batch` rule overrides it.
+
+For example, the worker can tokenize several documents at once using the following vectorized signature.
+
+```tlane
+let words = tokens(docs.text, @batch<=10)
+tune tokens {
+  batch = 16
+  concurrency = 4
+  replicas = 8
+}
+```
+
+| Logical signature | Vectorized worker signature | Required association |
+| --- | --- | --- |
+| `T -> U` | `list[T] -> list[U]` | exactly B results in input order |
+| `T -> list[U]` | `list[T] -> list[list[U]]` | exactly B child lists, including empty lists |
+| `T -> Iterator[U]` | `list[T] -> Iterator[tuple[int,U]]` | zero-based batch-local parent index per child |
+
+```python
+def tokens(texts: list[str]) -> list[list[str]]:
+    return [text.split() for text in texts]
+```
+
+For `["a b", "", "c"]` the correct batched expansion is `[["a","b"], [], ["c"]]`. A flat `["a","b","c"]` would describe three single results.
+
+All driving row inputs must agree on batch delivery. Specify `@batch<=N` or supply `batch` through `tune` alone for a vectorized worker. The worker uses its list interface even at B=1. Scalar signatures, grouped calls, windows and ranks cannot use `@batch<=N`. Both sizes must be positive integers.
+
+## Ordering and feedback
+
+```tlane
+let transcripts = transcribe(audios)
+let responses = serve(transcripts group all, @order="ready")
+```
+
+`@order="input"` preserves input order by default. `@order="ready"` permits delivery as producers publish results. Aligned projections share the same permutation and can advance independently. Independent domains have no common clock. A list waits for its scope to close. An iterator can consume finite input before EOF. With an iterator parameter, `serve` can process the first transcript while `transcribe` is still producing later transcripts. See [live streams](runtime.md#live-streams).
+
+Runs use finite snapshots. Submit another run to include subsequent edits. Recorded input order and sampled versions are needed to reproduce a ready-order computation.
+
+Feedback uses the previous iteration's snapshot. See [loop semantics](#graph-macros-feedback-and-tuning).
+
+## What runs today
+
+The [verification guide](requirements.md#verification) covers the compiler, planner and finite Python worker. The worker can [pull finite global iterator pages](../py/tests/test_delivery.py), including independent cogroup cursors. It accepts a recorded permutation for an in-memory collection and sampled side versions supplied by the caller. It can overlap asynchronous row calls. Collection invocations and vector batches are processed serially within one dispatch.
+
+The [native Python worker](runtime.md#native-python-worker) [captures each iterator result](../py/tests/test_streaming.py) before advancing the generator. It sends the first result immediately, then batches later results and flushes before requesting more input. A background writer checks for pending rows every 10 ms while the generator runs. Frame boundaries can change between runs. A frame by itself does not signal completion.
+
+The [current adapter](../py/tensorlane/_invocation.py) applies a supplied ready-order permutation before slicing windows and ranks. The [target contract](storage.md#invocation-scopes) fixes membership first. The [worker key codec](../crates/tl-python/src/keys.rs) is local to the process. The [durable key rules](storage.md#values-and-functions), including rejection of non-finite float keys, are target behavior.
+
+The full runtime still needs to coordinate state and rank positions across dispatches, deliver ready rows as they complete, record consumed versions and recover incremental edges. See [execution requirements](runtime.md#workers-and-delivery).
+
+## Graph macros, feedback and tuning
+
+A `fn` expands into ordinary graph bindings at compile time. It can return a table or tuple. Recursion is invalid. A `loop` encapsulates iterative state in one outer node. Seed each feedback path. An iteration reads the previous iteration's snapshot. `max_iters` limits iterations and `until` tests a stop condition. An explicit `return` selects exports. With no return, the loop exposes its top-level bindings by name.
+
+A loop requires `until` or a positive `max_iters`. The compiler checks the predicate type and rejects statically known empty or multiple results. After each completed iteration, `until` must yield exactly one non-null boolean. [`InputEvent::iteration`](../crates/tl-exec/tests/loop_stop.rs) validates that result and stops on true or at the bound. The [loop driver](../crates/tl-exec/src/feedback.rs) checks the complete result stream and returns only a sealed final snapshot. See [runtime integration](runtime.md#actors-and-loops) for what the host must supply.
+
+```tlane
+let start = [8]
+let ramp = loop(max_iters = 8) until peak.value >= 64 {
+  let history = [...start, ...next_size]
+  let peak = largest(history group all)
+  let next_size = scale(peak.value, factor = 2)
+  return history
+}
+tune ramp { keep_checkpoints = 5 }
+```
+
+`keep_checkpoints` controls how many loop checkpoints to retain for recovery. It does not set the iteration count. Top-level `tune` rules can address all local calls, individual operations, actors, loops, specific columns or imported aliases.
+
+| Key | Accepted values and effect |
+| --- | --- |
+| `batch` | Positive size. Replaces logical window size or physical vector width. |
+| `replicas`, `concurrency` | Positive counts. Replicas add compute capacity. Concurrency overlaps calls within one worker. |
+| `retries`, `timeout` | Positive total attempts including the first, positive seconds or duration per attempt. |
+| `profile`, `memory` | Nonempty worker profile, positive byte count or size. Explicit pool assignments take priority. |
+| `cost_per_1k_rows` | Nonnegative cost for planning. |
+| `store` | `true` for storage or `"auto"` for eligible [row maps](runtime.md#cache-and-cost). |
+| `disk_cache` | `"auto"`, `"pin"` or `"off"` for local worker storage. |
+| `keep_checkpoints` | Positive number of intermediate loop checkpoints. |
+
+Resolve hints per key from defaults through imported rules, file-wide `*`, operation and column rules, then caller overrides from broadest to most specific. Later rules of equal specificity win within one file. Sibling conflicts require a common caller override. Reject unresolved targets, invalid ranges, incompatible hints and overrides on read-only dependency outputs. A [`batch` override](#batch-independent-rows) replaces the size of either batch mode.
+
+## Diagnostics and tooling
+
+Use [the grammar](grammar.ebnf) for syntactic acceptance. Name resolution, typing, schema reconciliation, input alignment, grouping and cycle checks happen after parsing. The [invocation guide](#pick-the-scope) describes the signature checks and runtime validations separately.
+
+`tl_lang::format` returns source text with two-space indentation and wraps long lists and calls. [`tl lsp`](cli.md#repository-tools) uses `Frontend::editor_request` for project diagnostics, semantic tokens, navigation, hints and formatting over the open buffers and repository snapshot. The lower-level `editor_request` function accepts caller-supplied names.
+
+## Lowering to Stage 1 DesiredGraph
+
+| Source | Graph representation |
+| --- | --- |
+| Editable root, inline rows, file read or historical reference | `Input` with a source-specific identity |
+| SQL view | `Sql` with normalized references and projected dependencies |
+| Spread | `Union` with ordered writer slots `i` and projected field slots `i.j` |
+| Operation or computed column | `Compute` with a [typed call](architecture.md#operation-calls), row or grouping slots and projected inputs |
+| Loop | `Loop` with body, feedback bindings, stop condition and exports |
+| Actor | `ActorSpec` indexed by `ActorId` |
+
+The [graph types](../crates/tl-graph/src/lib.rs) define the exact fields. A derived binding's display name stays in `SourceMap`. Semantic inputs, their slots and the operation determine lineage. Historical KEEP rules must rebind the map, including loop exports. See the [read and planning paths](architecture.md#planning-and-reads).

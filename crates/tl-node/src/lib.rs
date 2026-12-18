@@ -1,4 +1,5 @@
-//! Compute host interfaces used by both local and joined workers.
+//! Validate assignments and bind compute hosts, worker pools and event reporting.
+//! Pool, host and event interfaces grant session, peer and progress access.
 #![doc = include_str!("../tests/boundaries.md")]
 #![forbid(unsafe_code)]
 use tl_core::{Hash, Result, invalid};

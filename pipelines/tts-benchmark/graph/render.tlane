@@ -1,0 +1,54 @@
+import "pipelines/tts-benchmark/graph/inputs.tlane" as inputs
+
+from "pipelines/tts-benchmark/models/common/sampling.py" import sample_seed
+
+// Pair random streams by prompt and trial before attaching any model or reference blobs.
+let trials = inputs.requests extend {
+  draw = sample_seed(inputs.requests.prompt_id, inputs.requests.seed, "synthesis")
+}
+// Only conditioning inputs reach synthesis. Speaker labels, targets and corrections stay downstream.
+fn requests_for(name) {
+  let selected = sql`
+    SELECT
+      trial.variant_id,
+      trial.prompt_id,
+      trial.seed,
+      trial.text,
+      trial.language,
+      trial.draw,
+      voice.weights,
+      voice.voice_id,
+      voice.reference_audio
+    FROM ${trials} trial
+    JOIN ${inputs.variants} voice
+      ON trial.variant_id = voice.variant_id
+    WHERE trial.provider = ${name}
+  `
+  return selected
+}
+fn project(result) {
+  let clips = sql`SELECT variant_id, prompt_id, seed, audio FROM ${result}`
+  return clips
+}
+// Separate signatures keep unrelated fields out of model call identities.
+fn fixed_voice(provider, model) {
+  let rows = requests_for(provider)
+  let result = rows extend {
+    audio = model(rows.weights, rows.text, rows.language, @batch<=32)
+  }
+  return project(result)
+}
+fn builtin(provider, model) {
+  let rows = requests_for(provider)
+  let result = rows extend {
+    audio = model(rows.weights, rows.text, rows.language, rows.voice_id, rows.draw, @batch<=32)
+  }
+  return project(result)
+}
+fn clone(provider, model) {
+  let rows = requests_for(provider)
+  let result = rows extend {
+    audio = model(rows.weights, rows.text, rows.language, rows.reference_audio, rows.draw, @batch<=32)
+  }
+  return project(result)
+}
