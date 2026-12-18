@@ -1,6 +1,6 @@
 # Crate ownership
 
-**This is the target design.** The [generated API and dependency graph](../api.md#crate-dependencies) lists the current public signatures, source locations and reverse imports of the workspace libraries and standalone bindings. See [process boundaries](../architecture.md#process-boundaries) for deployment and [storage](../storage.md) for the transactional model.
+Use the [generated API and dependency graph](../api.md#crate-dependencies) for current signatures and imports. The [local assembly](../architecture.md#assembly) shows which handlers the executable uses. Each section below explains what the crate owns, what it may access and which work remains.
 
 | If you are changing… | Start here | Keep out |
 | --- | --- | --- |
@@ -15,7 +15,7 @@
 
 ## Target imports
 
-Each row lists **all direct production dependencies inside the workspace**. Import names omit `tl-`. An empty row permits no workspace dependency. Click a package for its input, output and I/O contract. The [current map](../api.md#crate-dependencies) remains the reference for the existing manifests.
+The table defines the intended direct production imports after migration. Names omit `tl-`. An empty row permits no workspace dependency. The [current map](../api.md#crate-dependencies) comes from Cargo. [Boundary checks](../../scripts/dag.py) enforce today's edges, including optional imports.
 
 | Package | Direct workspace imports |
 | --- | --- |
@@ -43,16 +43,15 @@ Each row lists **all direct production dependencies inside the workspace**. Impo
 | [tl-cli](#tl-cli) | `core`, `api`, `run`, `source`, `repo`, `lang`, `sql`, `net` |
 | [tl](#tl) | `cli`, `server`, `node` |
 
-The proposal adds `tl-api` and extends the local `tl` launcher to start services. It retains `tl-catalog` for immutable facts so executing a stage requires no dependency on planning probes. The client drops from 15 imports to eight. Assembly moves to the processes that own each operation.
+There are 21 workspace libraries, one [launcher](#tl) and a separately built [Python extension](#tl-python). In a build of `cargo build -p tl` the [launcher manifest](../../crates/tl/Cargo.toml) disables the [CLI assembly feature](../../crates/tl-cli/Cargo.toml). The client itself has the eight imports listed above. The feature adds `graph`, `job`, `exec`, `gc`, `node`, `store`, `coord` and `server` to `tl-cli` for library assembly.
 
-| Measure | Current manifests | Target including launcher |
+| Internal imports across all 23 manifests | Direct edges | Longest path in packages |
 | --- | ---: | ---: |
-| Libraries, including the Python extension | 21 | 22 |
-| Executables | 1 | 1 |
-| Direct workspace imports | 76 | 93 |
-| Longest dependency path, packages counted | 7 | 8 |
+| Current, including optional dependencies | 91 | 9 |
+| Current, excluding optional dependencies | 83 | 8 |
+| Target | 93 | 8 |
 
-One longest target path is `tl → server → coord → plan → catalog → work → graph → core`. These are build dependencies. Each store submission makes one call from the client to the host. The server calls the coordinator directly. Measure [provider requests and serial waits](../requirements.md#measurements-by-boundary) separately.
+The current non-optional path `tl → server → coord → plan → catalog → work → graph → core` also occurs in the target. Optional assembly adds `cli` between `tl` and `server`. A build edge does not imply a network hop. Each store submission makes one client request and the server calls the coordinator directly. Measure [provider requests and serial waits](../requirements.md#measurements-by-boundary) separately.
 
 **How to read a boundary.** An import permits naming public types. A live handle supplies authority. For example, `node` imports `store` for an assigned reader and writer. Only the project owner holds a publication handle. Keep public signatures in `lib.rs`, name imported types explicitly and keep implementations private. Preserve the distinction between an available trait and a working provider in the [evidence checklist](../requirements.md).
 
@@ -76,7 +75,7 @@ One longest target path is `tl → server → coord → plan → catalog → wor
 
 ### tl-repo
 
-[Current API](../api.md#tl-repo). Resolve a working tree or exact revision and dependency pins to a `Vfs`. Capture one distinct `GitRun` per run, retain its revision, transfer Git objects and release a checked keep-ref. This crate owns Git, working-tree and remote I/O. Support protected Git revisions at [backup watermarks](../storage.md#recovery-and-migration) and verify them before release. Give a node only the assigned revision and pins. Source policy belongs to the project.
+[Current API](../api.md#tl-repo). [Initialize](../cli.md#initialize-a-project) a Git checkout and atomically write missing project files. Freeze a proposed source with [`GitRepository::proposal`](../../crates/tl-repo/src/preview.rs) and reopen it with `at_preview`. Resolve a working tree or exact revision and dependency pins to a `Vfs`. Capture one distinct `GitRun` per run, retain its revision, transfer Git objects and release a checked keep-ref. This crate owns Git, working-tree and remote I/O. Support protected Git revisions at [backup watermarks](../storage.md#recovery-and-migration) and verify them before release. Give a node only the assigned revision and pins. Source policy belongs to the project.
 
 The [Git integration checklist](../requirements.md#git-integration) tracks the remaining work for the CLI, project service, nodes and store owner.
 
@@ -84,7 +83,7 @@ The [Git integration checklist](../requirements.md#git-integration) tracks the r
 
 ### tl-run
 
-[Current API](../api.md#tl-run). Keep `RunId`, `CommitId`, `StoreId`, `ArtifactId`, `GitRevision`, `GitRun` and `RunRef`. These identify a run, its source and its data. Validate values without opening Git or storage. A run record is provenance. It cannot authorize the caller or decide retention.
+[Current API](../api.md#tl-run). Keep `RunId`, `CommitId`, `StoreId`, `ArtifactId`, `GitRevision`, `Preview`, `GitRun` and `RunRef`. These identify a run, its source and its data. Validate values without opening Git or storage. A run record is provenance. It cannot authorize the caller or decide retention.
 
 ### tl-work
 
@@ -92,9 +91,9 @@ The [Git integration checklist](../requirements.md#git-integration) tracks the r
 
 ### tl-catalog
 
-[Current API](../api.md#tl-catalog). Keep this crate as **read-only metadata values** shared across decision and provider code. A resolved table refers to `work` chunks. A resolved node records versions, available units and reasons. A borrowed `BaseSnapshot` exposes only planning fields. `ProbeSpec` and its answers describe one metadata exchange over projected roots, completion summaries, availability generations and sparse exceptions. Replace the fully resident `LiveObjectGraph` with inventory snapshot IDs and bounded pages of logical references. No provider traits, SQL sessions, retention algorithm or full manifest.
+[Current API](../api.md#tl-catalog). Pure metadata values include `TableRoot`, `Completion`, `BaseSnapshot`, `ResolvedNode`, `ProbeSpec`, `ProbeResult`, `InputSnapshots`, changes, observations, origins and pricing. [`Projection`](../../crates/tl-catalog/src/projection.rs) describes the slots, grouping keys and fingerprints shared by proof writers and the planner. The planner decides which facts permit reuse. Provider traits and commit manifests live in `tl-store`. No I/O.
 
-The direction `catalog → work` matters. A planner consumes both. A worker can name its units and receipts without importing the catalog. The trade-off is that both `gc` and `plan` can name inventory and probe records. Their functions receive only the facts they need.
+The dependency `catalog → work` lets a worker use stage and receipt types without importing planning probes. The target GC design adds bounded inventory records here. Current GC still consumes `tl_run::LiveObjectGraph`.
 
 ### tl-plan
 
@@ -102,28 +101,31 @@ The direction `catalog → work` matters. A planner consumes both. A worker can 
 
 | Entry point | Receives | Returns |
 | --- | --- | --- |
+| `parse_cache` | Ordered cache text | Borrowed statements for owner validation and planner binding |
 | `PlanRequest::bind` | Compilation, selectors, branch, optional cache text and optional archived compilation with its base | Request with anonymous targets and ordered cache rules |
+| `PlanRequest::base_nodes` and `additional_nodes` | Bound selection and, for the latter, a pinned base | Initial and extra canonical node IDs to load |
 | `derive_keys` | Request and pinned base | Opaque continuation borrowing the base and one `ProbeSpec` |
 | `finalize_plan` | Continuation, probe answers, input snapshots and pricing | `ExecutionPlan` with resolved versions, selected graph, ordered stages, report and admission hash |
+| `ExecutionPlan::complete_stage` | Verified `StageCompletion` | Newly runnable stage indices after propagation |
 | `resolve_historical` | Archived base, recompiled graph and mutable source map | Borrowed node index and names rebound in place |
 
-The owner performs catalog I/O between the two planning calls. The planner has no source, store or job dependency. `ExecutionPlan.active` identifies the full graph for publication. Its executable graph contains only selected work. The probe types currently live in `tl-work` pending the [catalog split](#tl-catalog). [Version checks](../../crates/tl-plan/src/planning/versions.rs) bind projections and replay facts. [Reuse decisions](../../crates/tl-plan/src/planning/decisions.rs) propagate logical versions forward and trace demand backward from selected ports. [Scheduling](../../crates/tl-plan/src/planning/schedule.rs) emits required work and retained execution references. The [admission hash](../../crates/tl-plan/src/planning/fingerprint.rs) includes the destination generation and owner term.
+The owner performs catalog I/O between the two planning calls. The planner has no source, store or job dependency. `ExecutionPlan.active` identifies the full graph for publication. Its executable graph contains only selected work. Probe records live in [`tl-catalog`](#tl-catalog). [Version checks](../../crates/tl-plan/src/planning/versions.rs) bind projections and replay facts. [Reuse decisions](../../crates/tl-plan/src/planning/decisions.rs) propagate logical versions forward and trace demand backward from selected ports. [Scheduling](../../crates/tl-plan/src/planning/schedule.rs) emits required work and retained execution references. The [admission hash](../../crates/tl-plan/src/planning/fingerprint.rs) includes the destination generation and owner term.
 
 ### tl-job
 
-[Current API](../api.md#tl-job). Own capacities, heartbeats, leases, assignments, worker events and the two interfaces `Dispatch` and `WorkerEvents`. Validate the assigned revision, units, sequence and receipt scope. Today a compute assignment carries one operation and its work. Support a validated group of compatible operations with per-operation grants and receipts. Distinguish unresolved prerequisites from an admitted channel with unknown final length. A separate [read-only query assignment](../runtime.md#sql-execution) uses typed query parameters and scoped scan grants. Node and host adapters perform transport. No scheduler, full plan or provider in this crate.
+[Current API](../api.md#tl-job). Own capacities, heartbeats, leases, assignments and ordered worker events. `Dispatch` is in `tl-coord` and `WorkerEvents` is in `tl-node` pending [migration](#where-the-existing-types-go). Validate the assigned revision, units, sequence and receipt scope. Today a compute assignment carries one operation and its work. Support a validated group of compatible operations with per-operation grants and receipts. Distinguish unresolved prerequisites from an admitted channel with unknown final length. A separate [read-only query assignment](../runtime.md#sql-execution) uses typed query parameters and scoped scan grants. Node and host adapters perform transport. No scheduler, full plan or provider in this crate.
 
 ## Data access and execution
 
 ### tl-storage
 
-[Current API](../api.md#tl-storage). Providers operate on physical keys, ranges, versions and upload parts. They return bytes, metadata and conditional write results. Separate read, write, multipart and exclusive delete capabilities. Stream immutable uploads and verify versions and ranges. Keep Lance, Arrow and Parquet layout, graph semantics, refs and eviction decisions outside providers.
+[Current API](../api.md#tl-storage). Providers operate on physical keys, ranges, versions and upload parts. They return bytes, metadata and conditional write results. Separate read, write, multipart and exclusive delete capabilities. Stream immutable uploads and verify versions and ranges. Keep Lance, Arrow and Parquet layout, graph semantics, refs and eviction decisions outside providers. [`Local::open`](../../crates/tl-storage/src/local/mod.rs) returns the filesystem provider and a separate delete capability. Local tests cover generation checks, bounded transfers and multipart uploads. Remote object providers remain open.
 
 ### tl-store
 
-[Current API](../api.md#tl-store). Own the catalog **provider**, immutable manifests, refs, pins, transfers, edits, artifact layout and maintenance. Answer a probe against one captured base, stream a requested scan and return a `PortReceipt` for each persisted destination. Validate complete units and referenced pages before publication. Only the owner can publish conditionally or reclaim under a fence. Keep job events, planning algorithms and retention policy outside the store.
+[Current API](../api.md#tl-store). Own the catalog provider, immutable metadata, edits, proofs, refs and publication. `Store<Local>` supplies a `PlanningBase`, extends that immutable selection with `Catalog::load_selected` and answers one `Catalog::probe`. It returns protected snapshots and lazy Arrow scans for SQL. `DenseWriter` persists an assigned destination and returns a port receipt. Only the owner may publish or reclaim under a fence. Keep scheduling, job events and retention policy outside the store.
 
-Implement the [transactional catalog](../storage.md#layout) in this crate. Pair SQLite WAL with disk or R2 for local durability. Use synchronously replicated PostgreSQL for durable hosting. Persist shared metadata pages, terms, ref generations, inventory, accepted progress, grants and protections. Commit headers and destination moves atomically. Support verified export, restoration, legacy import and migration from SQLite to PostgreSQL without rewriting R2 objects. Map immutable logical artifacts to Lance extents, Arrow maps, state, telemetry and generation-checked blob ranges. Preserve `CommitManifest` as a logical view over immutable roots. Supply [bounded pages](../storage.md#bounded-metadata) to history, scans, transfers and GC. Store durable traversal progress and generation-specific deletion records.
+See the [SQLite adapter and schema](../storage.md#local-implementation) for live capabilities. Hosted providers, [migration](../storage.md#recovery-and-migration), transfers, complete routing proofs and [paged maintenance](../runtime.md#reclamation) still require integration.
 
 ### tl-gc
 
@@ -131,11 +133,11 @@ Implement the [transactional catalog](../storage.md#layout) in this crate. Pair 
 
 ### tl-sql
 
-[Current API](../api.md#tl-sql). Schema validation maps a normalized SELECT and input schemas to an output schema with no I/O. Pipeline evaluation takes `SqlSpec` and ordered Arrow streams. Interactive queries take `api::Query`, owned bindings for authorized versions and a lazy `work::Scan` callback. Return a bounded Arrow stream. Verify [whole-plan eligibility](../runtime.md#sql-execution) for incremental evaluation and propagate predicate, selection and overlay visibility together. No catalog provider, checkout, writer or mutable ref lookup.
+[Current API](../api.md#tl-sql). [DataFusion](../../crates/tl-sql/src/engine.rs) implements the query engine and ordered pipeline views. Schema validation maps a normalized SELECT and input schemas to an output schema with no I/O. Pipeline evaluation takes `SqlSpec` and ordered Arrow streams. Interactive queries take `api::Query`, owned bindings for authorized versions and a lazy `work::Scan` callback. Return a bounded Arrow stream. Verify [whole-plan eligibility](../runtime.md#sql-execution) for incremental evaluation and propagate predicate, selection and overlay visibility together. No catalog provider, checkout, writer or mutable ref lookup.
 
 ### tl-exec
 
-[Current API](../api.md#tl-exec). `Machine::step(InputEvent) → actions` is pure. A driver interprets actions for a borrowed `Task` using assigned streams, an ordered SQL view, worker calls and progress reporting. It returns a `Report`. No job identity, lease, selection of physical locations or store handle. Request a worker session only for steps that invoke user code. Drive independent slot continuations, detach, release and EOF. Validate parent coverage, route identity, sampled versions and [checkpoint continuity](../runtime.md#checkpoints-and-replay) across retries.
+[Current API](../api.md#tl-exec). `Machine::step(InputEvent) → actions` is pure. The driver contract interprets actions for a borrowed `Task` using assigned streams, an ordered SQL view, worker calls and progress reporting. It returns a `Report`. No job identity, lease, selection of physical locations or store handle. The production driver remains open. Request a worker session only for steps that invoke user code. Drive independent slot continuations, detach, release and EOF. Validate parent coverage, route identity, sampled versions and [checkpoint continuity](../runtime.md#checkpoints-and-replay) across retries.
 
 ### tl-python
 
@@ -151,44 +153,41 @@ Consume bound Arrow slots and output schemas. Own native row calls, lazy project
 
 ### tl-api
 
-**Proposed library.** Define the typed request and response values shared by clients and handlers. Keep selections, query parameters, plan summaries, status and subscription events here. Use public IDs from `run`. Exclude credentials, trusted callers, Git capture records, jobs, physical paths, provider handles and full plans. Arrow streams remain streams. No transport, dispatcher or I/O.
+[Current API](../api.md#tl-api). `Request` selects a store and an `Operation`. `Plan` carries a source identity, override identities, a `Selection`, branch settings and lock policy. `Query` carries SQL and scalar parameters. `Reply` frames session state and completion. [Plan summaries and Arrow data](../architecture.md#assembly) travel on the original stream. No trusted caller, callbacks, job assignments, physical paths, full plan or I/O.
 
-For example, `Project::plan` takes a trusted caller and the public selection, revision and preconditions. It projects the internal plan into public estimates, reasons, volumes and hash once. The server returns that same summary. No client can submit a `PlanRequest` or an `ExecutionPlan`.
-
-| Target call inside the host | What leaves the owner | What the owner retains |
+| Host operation | Leaves the owner | Stays in the owner |
 | --- | --- | --- |
-| `project.plan(&caller, selection)` | Public plan summary | The owner discards the preview plan after summarizing it. |
-| `project.run(&caller, submission)` | Run ID and subscription | Verified revision, expected head, plan, leases and journal |
-| `project.sql(&caller, query)` | Result schema and lazy Arrow stream | Authorized immutable bindings and read protections until stream close |
-| `project.gc(&caller, request)` | Preview or cleanup result | Active protections, inventory cursor and authority to apply a fenced deletion |
-
-These are independent calls. A run requires no preview. Reject undeclared fields and opaque option maps. Stream events and Arrow data through the original session.
+| `Project::plan(&caller, plan)` | `tl_api::PlanSummary` | The owner discards the executable preview after rendering names, bounds and reasons. |
+| `Project::sql(&caller, branch, query)` | Arrow batches | `QueryResult` holds the snapshot and admission permit until release. |
+| `Project::health(&caller)` | Current `Health` and optional updates | Watch channel and project admission state |
+| Future `Project::run` | Run ID and subscription | Verified revision, expected head, plan, leases and journal |
+| Future `Project::gc` | Preview or cleanup result | Active protections, inventory cursor and authority to apply fenced deletion |
 
 ### tl-coord
 
-[Current API](../api.md#tl-coord). One `Project` per store owns authorization of resolved resources, source checks, compilation, preparation, query binding, placement, accepted events, publication and GC admission. It holds scoped providers and calls them directly. A preview returns a summary. A run returns a subscription. SQL returns a protected stream. The scheduler and `select_node` take facts and return decisions without I/O.
+[Current API](../api.md#tl-coord). [`Project`](../../crates/tl-coord/src/project.rs) authorizes scope and owns compilation, preview, query binding and health for one store. It calls providers directly. [`owner::finish`](../../crates/tl-coord/src/owner.rs) also serves `Coordinator`, the library interface for already bound requests. [`ranges::WorkCursor`](../../crates/tl-coord/src/ranges.rs) checks bounded pages against an admitted stage. These components do not yet drive a worker pool.
 
-Capture one immutable base for binding and probing. Hold the fenced owner term. Apply [cost policy](../runtime.md#cache-and-cost) within hard constraints, reserve stream capacity and distinguish speculative work from publishable receipts. Keep the continuation and executable plan inside the owner. Enqueue independent assignments without waiting for completion. Journal accepted events, then notify subscribers and release ready work. A blocked provider must leave status, cancellation and unrelated work responsive. See [admission and completion](../runtime.md#admission-and-completion).
+**Execution target.** Keep `Scheduler::transition` and `select_node` pure. Capture one immutable base for binding and probing. Hold the fenced owner term. Apply [cost policy](../runtime.md#cache-and-cost) within hard constraints, reserve stream capacity and distinguish speculative work from publishable receipts. Keep the continuation and executable plan inside the owner. Enqueue independent assignments without waiting for completion. Journal accepted events, then notify subscribers and release ready work. A blocked provider must leave status, cancellation and unrelated work responsive. See [admission and completion](../runtime.md#admission-and-completion).
 
 ### tl-node
 
-[Current API](../api.md#tl-node). Bind feedback before the first heartbeat. Admit assignments for the correct lease and revision. Stage the scoped snapshot, own worker pools and IPC, supply `exec` with data streams and worker sessions, then report sequenced progress and completion. Validate grants for direct storage and peer I/O. Budget memory across workers, queues, shared buffers, GPU staging, spool and uploads. Co-locate compatible calls and overlap fan-out with durable writes. No scheduler, branch publication, deletion or unrestricted repository handle.
+[Current API](../api.md#tl-node). Today `WorkerProfile::from_compute` validates a supplied assignment and derives a profile. Pool, host and event interfaces still need live providers. Bind feedback before the first heartbeat. Admit assignments for the correct lease and revision. Stage the scoped snapshot, own worker pools and IPC, supply `exec` with data streams and worker sessions, then report sequenced progress and completion. Validate grants for direct storage and peer I/O. Budget memory across workers, queues, shared buffers, GPU staging, spool and uploads. Co-locate compatible calls and overlap fan-out with durable writes. No scheduler, branch publication, deletion or unrestricted repository handle.
 
 ### tl-server
 
-[Current API](../api.md#tl-server). Host both the detached local session and the team session. Authenticate, authorize, select the project, call its method with the trusted caller and decoded arguments, then return its result. Own the registry, recovery startup, upload grants and joined node connections. Fence a previous owner and reconcile the [protected recovery point](../storage.md#recovery-and-migration) with surviving nodes before admission or GC. No duplicate command enum, internal RPC, compiler hook or implicit fallback worker.
+[Current API](../api.md#tl-server). [`serve_local`](../../crates/tl-server/src/local.rs) owns startup, recovery, socket lifetime and local authentication. The [session](../../crates/tl-server/src/session.rs) selects the project and calls its method with a trusted caller. Team sessions must reuse this dispatch. Hosted recovery, upload grants and joined node connections need integration. Fence the previous owner and reconcile the [protected recovery point](../storage.md#recovery-and-migration) before admission or GC.
 
 ### tl-cli
 
-[Current API](../api.md#tl-cli). Parse arguments, resolve local settings and credentials, run offline source tools, submit public operations and render responses. CLI flags, terminal formatting and timeout exit codes stay local. The client can write generated files or acquire a repository snapshot. Store operations go through the selected session. No owner, worker pool, maintenance handle or planner.
+[Current API](../api.md#tl-cli). Parse settings, run repository tools, construct public operations and render responses. `Session` owns client framing, cancellation and stream lifetimes over `tl-net`. The production client has no owner, pool, maintenance handle or planner. [Feature-gated assembly](../../crates/tl-cli/src/lib.rs) still connects library fixtures.
 
 ### tl
 
-The [launcher](../../crates/tl/src/main.rs) runs the local repository tools with the `tl-cli` assembly feature disabled. The proposed service launcher will select the client, detached local host, team server or joined node role. Pass an embedded node endpoint to the local host at startup. The team host binds joined endpoints. The launcher owns process startup and shutdown. Its handlers live in the libraries above. See [the deployment paths](../architecture.md#process-boundaries).
+The [launcher](../../crates/tl/src/main.rs) parses command-line flags and dispatches to `tl-cli` or the private detached `tl-server` role. Its direct dependencies are `cli` and `server`. Embedded compute, team server and joined node roles are [deployment targets](../architecture.md#process-boundaries).
 
 ## Where the existing types go
 
-Move declarations and callers together. Keep each shared type defined once. The [generated index](../api.md) describes the source side of each move.
+These are remaining moves. The [index](../api.md) already reflects the catalog split, public operation types, protected SQL views and local project handlers. Move declarations and callers together.
 
 | Today | Target | What crosses the boundary |
 | --- | --- | --- |
@@ -196,14 +195,10 @@ Move declarations and callers together. Keep each shared type defined once. The 
 | `run::{LiveObjectGraph, LiveArtifact}` | `catalog` | Paged inventory facts supplied by the store, including the snapshot and observed epoch. |
 | `run::{Eviction, Retention, GcPlan}` | `gc` | Pure policy and bounded candidate batches replace a single removal set. |
 | `run::Reclaimed` | `store` | Actual cleanup result. The owner retains the proposed Git releases until cleanup and a liveness recheck succeed. |
-| `work` snapshot and probe records | `catalog` | `BaseSnapshot`, `KeepMap`, `Resolved*`, `NodePlanState`, `Reason`, `ProbeSpec`, `ProbeResult`, `TableRoot`, `Completion`, `Changes`, `Observations`, `Origin`, `ExternalSource`, `InputSnapshots` and `Pricing`. |
-| `catalog` provider and durable records | `store` | `Scoped`, `Catalog`, `PlanningBase`, `CommitManifest`, refs, pins, `Head`, publication, transfers and edits. The provider lends a narrow base to the planner. |
-| `catalog::CatalogView` | `sql` | The owner binds allowed names, versions, schemas and scans and holds the read protection for the stream lifetime. |
-| `catalog::{Query, Parameters, Scalar}` and `cli::{Target, Selection}` | `api` | Typed user input. Paths are repository-relative. Cache text stays ordered. |
-| `coord::{RunState, Status, PlanSummary}` | `api` | Public outcomes and estimates. Replace internal `PlanReport`, graph, state and work types with the public fields the client needs. |
+| `coord::{RunState, Status}` | `api` | Public outcomes and progress. Keep the existing `tl_api::PlanSummary` separate from the internal `tl_coord::PlanSummary` used with prebound requests. |
 | `coord::Dispatch` and `node::WorkerEvents` | `job` | Assign and cancel in one direction, heartbeat and report in the other. The owner accepts events before journaling. |
-| `cli::project` and `server::SourcePolicy::compile_at` | `coord::Project` | Inject policy at startup, verify provenance and open the snapshot before compiling. Remove `CompilerHook` when its last caller moves. |
-| `cli::query`, `cli::collect` and `coord::StoreApi` family | `coord::Project` | One method per operation. The server invokes the method directly for both deployments. |
+| `cli::project` and `server::SourcePolicy::compile_at` | `coord::Project` | Hosted admission must verify provenance and use the same verified source path as local preview. Retire the separate assembly hook when its consumers move. |
+| `cli::query`, `cli::collect` and `coord::StoreApi` family | `coord::Project` | SQL already has a project handler. Move remaining consumers, runs and maintenance to this boundary. |
 | `cli::node` and `cli::execute_compute` | `node` | Bind the event sink, validate the assignment, acquire a session and supply the execution driver. |
 
 ## Migration and proof
@@ -213,9 +208,9 @@ Follow the [eight milestones](../requirements.md#milestones) in order. Change th
 | Milestone | Change and evidence |
 | --- | --- |
 | 1 | Preserve [compiler exclusions](../../crates/tl-lang/tests/boundaries.md) and check a snapshot without Git or a store. |
-| 2 | Exercise the offline launcher and schema validator. Keep [planning](../../crates/tl-plan/tests/boundaries.md) independent of source, jobs and providers. Leave planning facts in `work` while `catalog` still exposes provider traits. |
-| 3 | Introduce public values with the first session. Move providers and [manifest tests](../../crates/tl-catalog/tests/contracts.rs) to store, then move planning facts and their consumers to the now pure catalog. Move [query tests](../../crates/tl-cli/tests/assembly/streams.rs) to coord. Test a protected lazy read through the local host using SQLite, immutable Lance payloads and generation-checked ranges. |
-| 4 | Move [worker tests](../../crates/tl-cli/tests/assembly/worker.rs) to node and [deployment assembly](../../crates/tl-cli/tests/assembly/main.rs) to server and launcher. Verify the [Python baseline](../requirements.md#python-parity), a cold lease, a zero-object-request hit, an isolated edit, stale hash rejection and progress during slow I/O. |
+| 2 | Exercise the offline launcher and schema validator. Keep [planning](../../crates/tl-plan/tests/boundaries.md) independent of source, jobs and providers. |
+| 3 | Verify [manifest records](../../crates/tl-store/tests/contracts.rs), [project queries](../../crates/tl-coord/tests/sql_reads.rs) and [protected local reads](../../crates/tl/tests/host.rs) over SQLite, Lance and generation-checked ranges. |
+| 4 | Verify [init](../../crates/tl/tests/init.rs) and [preview](../../crates/tl/tests/host/plan.rs) before compute. Move [worker tests](../../crates/tl-cli/tests/assembly/worker.rs) to node and [deployment assembly](../../crates/tl-cli/tests/assembly/main.rs) to server and launcher. Verify the [Python baseline](../requirements.md#python-parity), a cold lease, a zero-object-request hit, an isolated edit, stale hash rejection and progress during slow I/O. |
 | 5 | Verify streaming backpressure, prefix recovery, checkpoint replay and actor lifecycle with real workers. |
 | 6 | Move [maintenance tests](../../crates/tl-cli/tests/assembly/maintenance.rs) to coord. Check [scale and memory limits](../requirements.md#scale-verification), cross-partition protections, interrupted sweeps, dry runs, epoch drift, tombstone ordering and reupload. |
 | 7 | Require [deployment parity](../requirements.md#deployment-parity-tests), denial before owner entry, zero internal codec calls, request counts, fenced PostgreSQL failover, clean-host restore and cancellation across processes. |

@@ -1,10 +1,23 @@
 # Tensorlane reference pipelines
 
-This proposed suite covers 50 workloads for testing language expressiveness and runtime correctness.
+The suite lists 50 target workloads. The repository currently ships one project under [`pipelines/`](../pipelines/). The rest of the list describes coverage goals. [Acceptance scenarios](#test-scenarios) apply as execution capabilities land.
+
+## Available workload
+
+The [TTS benchmark](../pipelines/tts-benchmark/README.md) compares English and Polish speech across shared prompts. Its [six presets](../tl.toml) select `coverage`, `audio`, `accuracy`, `quality`, `comparison` and `listening`. Run these commands from the Tensorlane repository root.
+
+```sh
+cargo build --locked -p tl
+target/debug/tl --locked check
+target/debug/tl --json --locked plan comparison
+cargo test --locked -p tl --test tts_benchmark
+```
+
+The [lineage tests](../pipelines/tts-benchmark/tests/lineage.rs) exercise compilation and dependency changes. A [preview](cli.md#local-preview) resolves Git-visible fixtures and reports proposed work. It does not load models, synthesize audio or measure inference speed. The benchmark guide lists the separate Python and checkpoint prerequisites.
 
 ## 1. Speech and audio
 
-1. TTS benchmark
+1. [TTS benchmark](../pipelines/tts-benchmark/README.md)
 2. TTS training
 3. ASR training
 4. Speaker diarization

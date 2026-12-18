@@ -1,11 +1,12 @@
 # Tensorlane requirements and verification
 
-Each checkbox is an acceptance criterion for the [Tensorlane constraints](../AGENTS.md), [target architecture](architecture.md) and [storage design](storage.md). The tables show existing component evidence and the remaining work. Linked tests describe source coverage. Assembly tests supply providers in process. See the [26 command paths](cli.md#commands) for command coverage.
+Each checkbox is an acceptance criterion for the [Tensorlane constraints](../AGENTS.md), [architecture](architecture.md) and [storage design](storage.md). An unchecked box can have partial coverage. The tables separate component evidence from outstanding work. The [command guide](cli.md#commands) lists the six available commands and the remaining twenty targets.
 
 [Language and projects](#language-and-projects) · [Repository boundary](#repository-boundary) · [Compute shapes](#compute-shapes) · [SQL](#sql) · [Identity and planning](#identity-and-planning) · [Commits and branches](#commits-and-branches) · [Storage and reclamation](#storage-and-reclamation) · [Execution and security](#execution-and-security) · [Observability and Workbench](#observability-and-workbench) · [Architecture and testing](#architecture-and-testing) · [Performance](#performance) · [50B rows](#scale-verification) · [Milestones](#milestones) · [Verification](#verification)
 
 ## Language and projects
 
+- [x] [Initialize a project](cli.md#initialize-a-project) safely in an empty directory or existing checkout. Preserve user files, Git history and the index. Repeated and interrupted initialization leave a selectable `pipeline.tlane:samples`. See the [binary tests](../crates/tl/tests/init.rs).
 - [ ] Accept the declarative [grammar](grammar.ebnf). Reserve `@key`, `@order`, `@batch` and `@ranks` for invocation options. Forward unprefixed keyword arguments to the function. Reject imperative control flow and side effects between nodes.
 - [ ] Enforce [shallow storage types](language.md#types-and-generated-records). Separate delivery wrappers from stored cells. Reject recursive types, nested stored lists, arbitrary mappings, `Any` and ambiguous union inputs.
 - [ ] Use `external` for named or inline editable roots, `let` or `temp let` for results and postfix `extend` on any [table expression](language.md#tables-and-computed-columns). Expand graph macros statically. Keep derived names in the source map and out of artifact identities.
@@ -27,11 +28,11 @@ Each checkbox is an acceptance criterion for the [Tensorlane constraints](../AGE
 
 | Component evidence | Remaining work |
 | --- | --- |
-| [Syntax](../crates/tl-lang/src/tests/syntax.rs) and [compiler](../crates/tl-lang/tests/compiler.rs) cover named and inline roots, postfix extensions, collisions, contextual clauses, required `==` and the separation between `@` options and function arguments. | The compiler produces an editable input description. Writes require a store. |
-| [Compiler](../crates/tl-lang/tests/compiler.rs) and [queries](../crates/tl-lang/src/tests/query.rs) cover row alignment, qualification, projection and acyclic column references. | Execution over a persisted mask needs a provider. |
+| [Syntax](../crates/tl-lang/src/tests/syntax.rs) and [compiler](../crates/tl-lang/tests/compiler.rs) cover named and inline roots, postfix extensions, collisions, contextual clauses, required `==` and the separation between `@` options and function arguments. | [Local edits](../crates/tl-store/tests/edits.rs) are available through the store library. CLI editing remains open. |
+| [Compiler](../crates/tl-lang/tests/compiler.rs) and [queries](../crates/tl-lang/src/tests/query.rs) cover row alignment, qualification, projection and acyclic column references. | Exercise persisted masks through the execution driver. |
 | [Signatures](../crates/tl-lang/tests/invocations.rs), [latest inputs](../crates/tl-lang/tests/latest.rs), [SQL checks](../crates/tl-lang/src/tests/query.rs) and [guide examples](../crates/tl/tests/check.rs) cover configured calls, actors, ports, unions, temporary fields, SQL isolation and the orders cogroup. | Actor sessions and ephemeral transport remain runtime work. |
-| [Configuration](../crates/tl-lang/tests/config.rs) and [source reuse](../crates/tl-lang/src/tests/sources.rs) check supplied manifests, locks and invalidation. | [Local lock updates](../crates/tl/tests/locks.rs) cover Git, uv, PEP 723 and Cargo. Machine settings resolution and the provider registry remain open. |
-| [Tuning](../crates/tl-lang/tests/tune.rs), [target selection](../crates/tl-plan/src/tests/targets.rs) and [auto storage tests](../crates/tl-plan/tests/roots.rs) cover overrides, conflicts, target kinds, bound outputs and required retention. | The owner still needs cost estimation and durable stage decisions. Endpoint selection and SDK addressing need the service launcher. |
+| [Configuration](../crates/tl-lang/tests/config.rs), [source reuse](../crates/tl-lang/src/tests/sources.rs), [lock updates](../crates/tl/tests/locks.rs) and [preview](../crates/tl/tests/host/plan.rs) cover manifests, pins, overrides and local selection. | Verify hosted settings, credentials and registry policy. |
+| [Tuning](../crates/tl-lang/tests/tune.rs), [target selection](../crates/tl-plan/src/tests/targets.rs) and [auto storage tests](../crates/tl-plan/tests/roots.rs) cover overrides, conflicts, target kinds, bound outputs and required retention. | The owner still needs cost estimation and durable stage decisions. Hosted endpoints and the complete SDK remain open. |
 
 ## Repository boundary
 
@@ -47,13 +48,14 @@ Each checkbox is an acceptance criterion for the [Tensorlane constraints](../AGE
 
 | Component evidence | Remaining work |
 | --- | --- |
-| [Source checks](../crates/tl-lang/src/tests/sources.rs), [leaf analysis](../crates/tl-lang/src/tests/leaf.rs) and [checkout tests](../crates/tl-repo/tests/checkout.rs) cover path containment, import reachability, frozen overrides and missing Git objects. | Connect [snapshot readers](../crates/tl-repo/src/snapshot.rs) to planning, hosted compilation and worker assignments. |
+| [Source checks](../crates/tl-lang/src/tests/sources.rs), [leaf analysis](../crates/tl-lang/src/tests/leaf.rs) and [checkout tests](../crates/tl-repo/tests/checkout.rs) cover path containment, import reachability, frozen overrides and missing Git objects. | Extend [local snapshot planning](../crates/tl/tests/host/plan.rs) to hosted compilation and worker assignments. |
 | [Generated files](../crates/tl-lang/src/tests/codegen.rs) and [checked compilation](../crates/tl-lang/tests/contracts.rs) cover schema drift, validation and lowering. | [CLI tests](../crates/tl/tests/check.rs) exercise DataFusion schema validation without execution. Cross-check results against the runtime once available. |
 | [Run identity](../crates/tl-run/tests/identity.rs) and [source verification](../crates/tl-server/tests/handoff.rs) check revision consistency and verification order. [History tests](../crates/tl-repo/tests/history.rs) cover capture, replay, backup protection and checked release. [Transfer tests](../crates/tl-repo/tests/transfers.rs) use local bare Git remotes. | Verify the [Git integration](#git-integration) through the project service, catalog owner and recovery path. |
 
 ### Git integration
 
-- [ ] **Planning.** Connect `tl plan` to `GitVfs::preview`. Transfer missing objects through the project Git endpoint and verify dependency pins on the host. Reopen clean commits with `Repository::at_commit` and dirty or unborn trees with `GitRepository::at_tree`. Compare local and hosted plans after editing the checkout. A preview creates no run commit, run ref or lease.
+- [x] **Local planning.** [Preview](../crates/tl/tests/host/plan.rs) a clean commit or frozen dirty or unborn Git tree. Reopen the proposed revision at the owner and verify dependency pins. Create no run commit, run ref or lease.
+- [ ] **Hosted planning.** Transfer missing objects through the project Git endpoint. Verify the proposed revision and pins on the host. Compare local and hosted plans after editing the checkout.
 - [ ] **Hosted runs.** Authorize Git access per project in `tl-server`. Wait for `GitTransfer::push_run` to acknowledge the immutable run ref before submission. Verify the ref, SHA, locks and [destination policy](cli.md#destination-checks) before compilation. Test cross-project denial, conflicting refs and replay after a lost reply.
 - [ ] **Source delivery.** Give each node only its assigned revision and pins. Verify workers, retries, history and the UI read the archived source with the client checkout inaccessible. Keep local overrides out of hosted runs. Exercise the Linux `/proc` file descriptor paths used by [snapshot capture](../crates/tl-repo/src/snapshot.rs) and [atomic writes](../crates/tl-repo/src/output.rs) in the deployment environment.
 - [ ] **Retention.** Have the store owner persist pending Git releases and [recheck liveness](runtime.md#reclamation) under its fence before calling `RunHistory::release` with the expected SHA. Test new pins, active runs, retained history, backup watermarks and restart during cleanup.
@@ -81,7 +83,7 @@ Each checkbox is an acceptance criterion for the [Tensorlane constraints](../AGE
 | [Call matrix](../crates/tl-lang/tests/invocations.rs), [output binding and singleton inference](../crates/tl-lang/tests/outputs.rs), [planner](../crates/tl-plan/tests/planning.rs) and worker cases below test cardinality, grouping, ranks, side inputs, keys and domain counts. | Cross-dispatch state, replay and prefix recovery need the execution driver. |
 | [Historical outputs](../crates/tl-plan/tests/history.rs) cover exported ports and identity. The [loop driver tests](../crates/tl-exec/tests/loop_stop.rs) cover stop cardinality, retries and final snapshot selection. | Scheduling, production loop body execution, durable checkpoints and actor state transitions are outstanding. |
 | [Freshly compiled worker cases](../py/tests/worker_graphs.py) and [delivery tests](../py/tests/test_delivery.py) check finite dispatch, independent page requests and replay of supplied orders. [Rust leaves](../crates/tl-lang/src/tests/leaf.rs) are analyzed statically. | Producer scheduling, durable order recording, Rust execution and recovery remain open. |
-| [Planning](../crates/tl-plan/tests/planning.rs) exercises target closure and progress metadata. [Job validation](../crates/tl-job/tests/jobs.rs) checks receipts. The example uses project-defined training records. | Real partial publication, retry and training execution remain open. |
+| [Planning](../crates/tl-plan/tests/planning.rs) exercises target closure and progress metadata. [Job validation](../crates/tl-job/tests/jobs.rs) checks receipts. [TTS lineage](../pipelines/tts-benchmark/tests/lineage.rs) exercises a real project graph. | Real partial publication, retry and training execution remain open. |
 
 ## SQL
 
@@ -110,9 +112,9 @@ Each checkbox is an acceptance criterion for the [Tensorlane constraints](../AGE
 
 | Component evidence | Remaining work |
 | --- | --- |
-| [Query tests](../crates/tl-lang/src/tests/query.rs) cover read-only pipeline syntax, name resolution, literal substitution and normalization. | A production [SQL provider](../crates/tl-sql/src/lib.rs) must execute queries, bind client parameters and enforce catalog visibility. |
-| [Classification](../crates/tl-lang/src/tests/query.rs) inspects the full AST. | No execution evidence for result rows, pruning, masking, incremental changes or memory bounds. |
-| The compiler rejects unsupported pipeline views. [Lazy scans](../crates/tl-cli/tests/assembly/streams.rs) use a bound reader only on demand. | DataFusion execution, streamed client responses and the 13 system tables remain open. |
+| [Compiler](../crates/tl-lang/src/tests/query.rs) and [DataFusion](../crates/tl-sql/tests/sql_execution.rs) tests cover pipeline validation, binding, projection, aliases, parameter handling and cancellation. | Verify incremental masks, pruning and memory bounds at scale. |
+| [Query reads](../crates/tl-coord/tests/sql_reads.rs) cover joins, windows and empty sources. [Store reads](../crates/tl-coord/tests/sql_store.rs) project one historical column. | Expose historical aliases and scoped remote views in the service. |
+| [Host tests](../crates/tl/tests/host.rs) exercise protected published tables, streamed results and backpressure. | Implement the 13 system tables and scheduled pipeline SQL. |
 
 ## Identity and planning
 
@@ -134,11 +136,11 @@ Each checkbox is an acceptance criterion for the [Tensorlane constraints](../AGE
 
 | Component evidence | Remaining work |
 | --- | --- |
-| [Lineage](../crates/tl-graph/tests/contracts.rs), [leaf](../crates/tl-lang/src/tests/leaf.rs), [key](../crates/tl-plan/src/tests/keys.rs) and [version tests](../crates/tl-plan/tests/versions.rs) cover slot identity, reached code, canonical aliases and changed writers. | Physical cache reuse still needs real workers and storage. |
+| [Lineage](../crates/tl-graph/tests/contracts.rs), [leaf](../crates/tl-lang/src/tests/leaf.rs), [key](../crates/tl-plan/src/tests/keys.rs) and [version tests](../crates/tl-plan/tests/versions.rs) cover slot identity, reached code, canonical aliases and changed writers. | Measure reuse across worker placements. |
 | [Cache programs](../crates/tl-plan/src/tests/targets.rs) and [plans](../crates/tl-plan/tests/planning.rs) exercise ordered KEEP and refresh rules, historical compatibility, invalid selectors, overlays and partial hits. | Per-value indexes, durable overlay writes and cost thresholds remain open. |
 | [Planner cases](../crates/tl-plan/tests/planning.rs) preserve incomplete work and intersect retry filters. [Invalidation tests](../crates/tl-plan/tests/invalidation.rs) cover append propagation, stale selections, read-only snapshots, fan-in, recovery and eviction. [Retry tests](../crates/tl-plan/tests/scale.rs) check changed inputs. [Wait tests](../crates/tl-cli/tests/handoff.rs) map publication conflicts to failure. | Workers must reconcile emitted prefixes, retry failed rows and publish the correct ref. |
-| [Root tests](../crates/tl-plan/tests/roots.rs) cover projected edits, retained descendants, empty ports, stale responses, replay facts and logical counts above 32 bits. | A real provider must verify grants, seal output coverage and measure page reads, bytes and allocations through publication. |
-| [Planning fixtures](../crates/tl-plan/tests/handoff.rs), [history](../crates/tl-plan/tests/history.rs) and [admission](../crates/tl-cli/tests/assembly/main.rs) cover base selection, hash guards, dynamic work and cached plans. | Store request budgets and external version checks need a real backend. |
+| [Root tests](../crates/tl-plan/tests/roots.rs) cover empty ports and stale responses. [Real certificates](../crates/tl-coord/tests/catalog.rs) exercise edits, group moves and eviction. [Propagation](../crates/tl-plan/tests/propagation.rs) and [assignment tests](../crates/tl-coord/tests/propagation.rs) cover refinement. | Verify partial output coverage and live worker receipts through publication. |
+| [History](../crates/tl-plan/tests/history.rs) and [local preview](../crates/tl-coord/tests/catalog/preview.rs) cover seed selection and cache hits. The warm fixture uses two read transactions, one logical probe and zero object requests. | Measure complete runs and remote version checks separately. |
 | [Work tests](../crates/tl-work/tests/contracts.rs) cover the break-even calculation. [Tuning](../crates/tl-lang/tests/tune.rs) checks hint validity. | No deployed NVMe policy, automatic placement or economic eviction engine. |
 
 ## Commits and branches
@@ -152,8 +154,8 @@ Each checkbox is an acceptance criterion for the [Tensorlane constraints](../AGE
 
 | Component evidence | Remaining work |
 | --- | --- |
-| [Manifest round trip](../crates/tl-catalog/tests/contracts.rs), [default seed checks](../crates/tl-coord/src/owner.rs) and [owner tests](../crates/tl-cli/tests/assembly/main.rs) exercise identity, seed and destination fencing. | Immutable writes, head updates, failed refs, tags, pins and reset need persistence. |
-| [Root declarations](../crates/tl-lang/tests/compiler.rs) and [historical alias binding](../crates/tl-plan/tests/history.rs) supply inputs to edits and diff. | Real edits, deletion bitmaps and comparisons across versions are missing. |
+| [Manifest round trip](../crates/tl-store/tests/contracts.rs), [publication](../crates/tl-store/tests/publication.rs) and [ref operations](../crates/tl-store/src/history/refs.rs) cover local persistence and destination fencing. | Exercise branch policy, reset, pins and tags through public commands. |
+| [Sparse edits](../crates/tl-store/tests/edits.rs) preserve history and row identity. [Historical binding](../crates/tl-plan/tests/history.rs) resolves archived names. | Complete cross-version diff and end-to-end editing. |
 
 ## Storage and reclamation
 
@@ -173,9 +175,9 @@ Each checkbox is an acceptance criterion for the [Tensorlane constraints](../AGE
 
 | Component evidence | Remaining work |
 | --- | --- |
-| [Storage receipts](../crates/tl-storage/tests/handoff.rs) check length and version. [Store handoff](../crates/tl-store/tests/handoff.rs) checks output scope. | No durable catalog, Lance layout, upload service, atomic publication, verified restore or measured request budget. |
-| [Python worker cases](../py/tests/test_worker.py) exercise value conversions. [Planner tests](../crates/tl-plan/tests/planning.rs) check supplied external versions. | Provider range reads, FUSE, blob packing, zero-copy transfers and real external scans are unverified. |
-| [Protections](../crates/tl-gc/tests/handoff.rs), [preview](../crates/tl-cli/tests/assembly/maintenance.rs) and [reclamation](../crates/tl-store/tests/maintenance.rs) cover active units, epoch drift and tombstone ordering. | The complete inventory, retention algorithm, pin mutations and provider deletion still need implementation. |
+| [Filesystem operations](../crates/tl-storage/tests/local.rs), [owner fencing](../crates/tl-store/tests/owner.rs), [publication](../crates/tl-store/tests/publication.rs) and [restart](../crates/tl-store/tests/local_recovery.rs) exercise the local provider and SQLite. | Verify direct remote uploads, replication, backup restore and R2 request budgets. |
+| [Lance and blobs](../crates/tl-store/tests/payload.rs), [position pages](../crates/tl-store/tests/positions.rs) and [worker cases](../py/tests/test_worker.py) cover projection, packing, restart and conversion. | Verify FUSE, external scans and end-to-end zero-copy delivery. |
+| [Protections](../crates/tl-gc/tests/handoff.rs), [preview](../crates/tl-cli/tests/assembly/maintenance.rs) and [reclamation](../crates/tl-store/tests/maintenance.rs) cover active units, epoch drift and tombstone ordering. | Connect paged inventory, retention and deletion under the owner through the GC command. |
 
 ## Execution and security
 
@@ -184,7 +186,7 @@ Each checkbox is an acceptance criterion for the [Tensorlane constraints](../AGE
 - [ ] Fetch metadata only. Read scoped remote ranges lazily. Require [dependency snapshots](cli.md#dependencies) when selected. Keep local writes on disk. Offline reads need local data and export rights. Test table shares without Git access, partial pack grants, revoked continuation and origin loss during transfer.
 - [ ] Enforce [self-containment](cli.md#destination-checks). Keep origins read-only, fail evicted inputs with `VersionGone`, rewrite origins and blob references on push and give a sliced pull its own commit.
 - [ ] Host Git alongside the store. Transfer only the immutable run ref on remote submission and retain it while any live commit or pin requires the revision. Reject dirty provenance and overrides on [protected destinations](cli.md#destination-checks), default `main` and `v*`. Deleting a Git branch preserves data. Deleting a data branch preserves Git history.
-- [ ] Use the same binary for the [local host](cli.md#local-host). Verify locking before socket replacement, crash recovery and 60 idle seconds before shutdown.
+- [x] Use the same binary for the [local host](cli.md#local-host). Verify locking before socket replacement, crash recovery and 60 idle seconds before shutdown.
 - [ ] Require [tl server](cli.md#server-and-node) for remote operation. Cover bare Git, multi-bucket S3/R2/GCS registry, region and egress, workers, ACLs, scoped credentials, KEK-encrypted control recovery, Web UI and optional SQL offload.
 - [ ] Coordinator schedules leases from live node heartbeats (`region`, `labels`, ABI tuple, free CPU/GPU/RAM/disk, warm ops, NVMe warm chunks, `peer_addr`): explicit `[worker.*]` assignments always override `profile` hints, implicit profile workers size from remaining capacity after explicit placements, idle workers retain job affinity only on nodes where that job places them, nodes rank by data locality -> warm worker locality -> headroom, and an optional external autoscaler watches pending queue demand.
 - [ ] Exercise [peer transfers](runtime.md#transport) for temporary data, concurrently stored data and actor RPCs. Verify reconnect, relay, spool eviction and replay after producer failure with zero temporary PUTs. Gate committed-input consumers and prevent provisional descendants from publishing on late errors. Test isolation of co-located secrets, shared buffers, signed media and peer handles. Reject host-specific paths before remote source transfer and prevent submitted configuration from weakening protected refs.
@@ -201,12 +203,12 @@ Each checkbox is an acceptance criterion for the [Tensorlane constraints](../AGE
 
 | Component evidence | Remaining work |
 | --- | --- |
-| [Worker binding](../crates/tl-cli/tests/assembly/worker.rs) and [owner assembly](../crates/tl-cli/tests/assembly/main.rs) cover session acquisition and local and hosted configurations. | Real host processes, isolation, Git, Rust builds and both transports. |
-| [Imported snapshots](../crates/tl-plan/tests/planning.rs), [provenance](../crates/tl-server/tests/handoff.rs) and [storage validation](../crates/tl-storage/tests/handoff.rs) check supplied versions, origin and receipts. | Live transfer, credentials, protected publication, detached host and Git service. |
+| [Local host](../crates/tl-server/src/local/tests.rs) and [process tests](../crates/tl/tests/host.rs) cover locking, idle shutdown, reconnect and crash recovery. [Worker binding](../crates/tl-cli/tests/assembly/worker.rs) uses supplied components. | Complete worker isolation, Rust builds and hosted sessions. |
+| [Imported snapshots](../crates/tl-plan/tests/planning.rs), [provenance](../crates/tl-server/tests/handoff.rs) and [storage validation](../crates/tl-storage/tests/handoff.rs) check supplied versions, origin and receipts. | Live transfer, credentials, protected publication, hosted Git service. |
 | [Assignments](../crates/tl-job/tests/jobs.rs) and [event handling](../crates/tl-coord/tests/handoff.rs) check lease scope and sequence. | Production placement and node sessions. |
 | [Channels](../crates/tl-net/tests/channels.rs), [shared memory](../crates/tl-net/tests/memfd.rs), [TLS and relay](../crates/tl-net/tests/network.rs) and [connection pools](../crates/tl-net/tests/pool.rs) cover release, cancellation, authentication, reuse, parallel dials and aggregate limits. | Node integration, live grant revocation, adaptive sizing, deployed relay and recovery under loss. |
 | [Scoped reads](../crates/tl-exec/tests/handoff.rs), [coordinator tests](../crates/tl-coord/tests/handoff.rs) and [lease coverage checks](../crates/tl-coord/tests/ranges.rs) cover allowed inputs, terminal events, missing receipts and revoked leases. | Resource enforcement, bounded queues, OOM recovery, shared work and timed cancellation. |
-| [Core tests](../crates/tl-core/tests/contracts.rs) check redacted diagnostics. [Server tests](../crates/tl-server/tests/handoff.rs) verify source gating. | Health checks, security services, recovery, join, scaling, encrypted secrets and end-to-end error hygiene. |
+| [Core tests](../crates/tl-core/tests/contracts.rs) check redacted diagnostics. [Server tests](../crates/tl-server/tests/handoff.rs) verify source gating. | Deployed health checks, security services, recovery, join, scaling, encrypted secrets and end-to-end error hygiene. |
 
 ## Observability and Workbench
 
@@ -220,8 +222,8 @@ Each checkbox is an acceptance criterion for the [Tensorlane constraints](../AGE
 
 | Component evidence | Remaining work |
 | --- | --- |
-| The [CLI guide](cli.md#commands) covers typed requests, wait exits and available component tests. | Service command dispatch, real status streams and runtime diagnostics. |
-| [LSP tests](../crates/tl-lang/tests/lsp.rs), [stdio and cancellation tests](../crates/tl/tests/lsp.rs), [Tree-sitter checks](../editors/tree-sitter-tlane/verify.py) and [Workbench grammar](../ui/tests/grammar.js) cover tokens, editing, SQL injection ranges and example parsing. | Browser sessions, live actions, large data and latency. |
+| The [launcher](../crates/tl/src/main.rs) exposes `init`, `check`, `fmt`, `lsp`, `plan` and `sql`. See [command coverage](cli.md#commands). | Complete the remaining commands, live status and diagnostics. |
+| [Editor requests](../crates/tl-lang/tests/editor.rs), [protocol tests](../editors/tests/protocol.py), [LSP tests](../crates/tl-lang/tests/lsp.rs), [stdio and cancellation tests](../crates/tl/tests/lsp.rs), [Tree-sitter checks](../editors/tree-sitter-tlane/verify.py) and [Workbench grammar](../ui/tests/grammar.js) cover tokens, editing, SQL injection ranges and example parsing. | Browser sessions, live actions, large data and latency. |
 
 ## Architecture and testing
 
@@ -244,13 +246,13 @@ Each checkbox is an acceptance criterion for the [Tensorlane constraints](../AGE
 | --- | --- |
 | [Compiler tests](../crates/tl-lang/tests/compiler.rs) check direct lowering. | Real storage format interoperability and complete SDK operations. |
 | [Compiler regressions](../crates/tl-lang/src/tests/codegen.rs) check stale generated types. | A production scheduler, runtime fault injection and [speed workloads](#performance) are still required. |
-| [Dependency checks](../scripts/dag.py), [boundary tests](architecture.md#current-interfaces) and [scoped assembly](architecture.md#assembly) exercise current imports and capability restrictions. | The [target package graph](crates/README.md#target-imports), concrete session providers and scheduler remain outstanding. |
+| [Dependency checks](../scripts/dag.py), [boundary tests](architecture.md#current-interfaces) and [scoped assembly](architecture.md#assembly) exercise current imports and capability restrictions. | The [target package graph](crates/README.md#target-imports), hosted sessions and scheduler remain outstanding. |
 | [Size check](../scripts/size.py) measures product and core lines and file limits. | Recheck after each change. |
-| [Owner assembly](../crates/tl-cli/tests/assembly/main.rs) uses one admission path with supplied local and hosted providers. | Run both deployments with separate processes. Measure real requests and verify no internal forwarding. |
+| [Local sessions](../crates/tl/tests/host.rs) exercise the owner in a separate process. [Assembly tests](../crates/tl-cli/tests/assembly/main.rs) supply local and hosted providers. | Replay the same cases against a deployed server and measure forwarding and request costs. |
 
 ## Performance
 
-This is the design and acceptance contract for both store modes. The measurements below come from the earlier runtime. This checkout cannot produce new end-to-end timings until the service launcher, execution driver and providers exist.
+The budgets apply to both store modes. [Local measurements](#verification) cover planner and store operations. The delayed HTTP figures below come from the earlier runtime. End-to-end execution timings require the compute driver.
 
 For example, suppose A and B are ready, C needs A and D needs B. With spare capacity, dispatch A and B together. If B finishes first, start D as soon as its input is valid. A slow upload for A can delay C. It must leave B and D free to proceed.
 
@@ -303,7 +305,7 @@ These five local cases are a diagnostic sample from the `restored` run against a
 | `sql.small` | 5 | 5.01 | 2 GET | 1.5 |
 | `run.cold` | 50 | 33.85 | 3 GET, 3 PUT | 3.5 |
 
-**Historical gap.** The fastest delayed cached run took 4,055.65 ms with 18 GET, 5 HEAD, 5 LIST and 6 PUT requests. The proposed [catalog transaction](storage.md#publication) removes the two dependent object writes for a fresh manifest and branch pointer. The zero-request and 0.5 RTT limits still need measurement. Include Git, synchronization and durable acknowledgement in the measured interval.
+**Historical gap.** The fastest delayed cached run took 4,055.65 ms with 18 GET, 5 HEAD, 5 LIST and 6 PUT requests. Local [publication](storage.md#local-writes-and-reads) records the manifest and branch pointer in one SQLite transaction. The zero-request and 0.5 RTT limits still need measurement. Include Git, synchronization and durable acknowledgement in the measured interval.
 
 ### Python parity
 
@@ -352,7 +354,10 @@ Verify each milestone before starting the next. Build the value contracts with t
 1. **`tl-core` → `tl-lang`.** Keep the pure `InMemoryVfs` test loop below one second. Cover repository parsing, formatting, generated types, invocation checks and graph lowering.
 2. **Planning and source.** Connect `tl-plan`, `tl-repo` and schema-only SQL validation to `tl-cli` and `tl`. Verify pure two-step planning, lineage, snapshots, `plan_hash`, `WorkVolume::Dynamic`, `Repository::at_commit` and `refs/tl/runs/*`. Exercise full-repository check, formatting, LSP semantic tokens and `editors/tree-sitter-tlane/` on real repositories.
 3. **Local data path.** Connect `tl-storage`, `tl-store` and `tl-sql` through the detached host and `tl-net` session. Deliver SQLite, immutable catalog pages, Lance, 52-byte blob handles, generation-checked ranges and DataFusion. Verify a protected local `tl sql` read.
-4. **Local execution.** Connect `tl-net`, `tl-exec`, `tl-python`, `py/`, `rs-worker/`, `tl-node`, `tl-coord` and `tl-cli`. Exercise Input, SQL, Union, 1→1, Source, `memfd` and `tl plan`, `run`, `retry` and `status`. First prove a two-function path with one read and one write, an unchanged run with zero object requests and a one-cell edit with one affected parent. Measure local [Python parity](#python-parity).
+4. **Local execution.** Connect `tl-net`, `tl-exec`, `tl-python`, `py/`, a Rust worker, `tl-node`, `tl-coord` and `tl-cli`. Exercise Input, SQL, Union, 1→1, Source, `memfd` and `tl plan`, `run`, `retry` and `status`. First prove a two-function path with one read and one write, an unchanged run with zero object requests and a one-cell edit with one affected parent. Measure local [Python parity](#python-parity).
+
+   **Current progress.** 4.1 reviewed execution contracts. 4.2 delivered [initialization](cli.md#initialize-a-project). 4.3 delivered [local preview](cli.md#local-preview). Scheduling, worker dispatch and the run, retry and status commands remain open.
+
 5. **Streaming and reuse.** Verify incremental 1→N, N→1 and N→M calls, all ports, scoped coverage, group indexes, SQL deltas, overlays, checkpoints, loops, actors, optional value indexes and `store = "auto"`. Run local [streaming parity](#streaming-parity).
 6. **Reclamation.** Connect pure `tl-gc` planning to single-owner `Project::gc` and `store::apply_gc`. Test catalog tombstones, generation fencing, backup protection, reader races, orphan grace and recovery.
 7. **Hosted deployment.** Test `tl-net` and `tl-server` with SQLite and R2 first. Cover P2P, TLS, CUDA IPC, registry, encrypted control state, scoped transfers, `tl fetch`, `push` and `pull`, single-flight Rust builds, `tl auth` and `tl node --join-token-file`. Then migrate to replicated PostgreSQL and Git. Verify failover, backup restore, migration and both performance suites including real R2, direct peers and relay.
@@ -379,18 +384,23 @@ Apply the [performance and rollback rules](#verification-and-rollback) to each i
 
 ## Verification
 
-The [standalone worker](#python-worker) and UI grammar have independent checks.
+Run the SDK, editor, Workbench and benchmark checks separately from the workspace gate.
 
-Run `cargo build --workspace --locked` and `bash scripts/verify.sh` from the repository root. The script checks formatting, size limits, crate boundaries, Clippy, workspace and per-crate tests, and agreement between their logs. For focused development, run `bash scripts/gate.sh tl-core tl-lang` with the affected packages.
+Run `cargo build --workspace --locked` and `bash scripts/verify.sh` from the repository root. The script runs the [worker gate](#python-worker) excluding `test_sdk.py`, then checks formatting, size limits, crate boundaries, Clippy, workspace and per-crate tests, and agreement between their logs. For focused development, run `bash scripts/gate.sh tl-core tl-lang` with the affected packages.
 
 Run focused checks for the compiler, planner, job receipts and Workbench from the repository root.
 
 ```sh
-cargo test --locked -p tl --test check --test lsp
+cargo test --locked -p tl --test check --test lsp --test init --test host --test tts_benchmark
 cargo test --locked -p tl-lang --lib --test latest --test check --test invocations --test tune
 cargo test --locked -p tl-plan --lib --test roots --test scale
 cargo test --locked -p tl-work --test proofs
-cargo test --locked -p tl-coord --lib --test ranges
+cargo test --locked -p tl-coord --lib --test ranges --test catalog --test sql_reads --test sql_store --test propagation
+cargo test --locked -p tl-sql --test sql_execution
+cargo test --locked -p tl-store --test edits --test publication --test payload --test local_recovery
+npm test --prefix editors/tree-sitter-tlane
+python3 editors/tests/protocol.py target/debug/tl
+npm test --prefix editors/vscode
 node ui/tests/grammar.js
 node ui/tests/actions.js
 ```
@@ -406,7 +416,9 @@ cargo test --locked -p tl-lang --lib -- formatter_orders_groups_and_wraps stale_
 cargo test --locked -p tl-job --test jobs
 ```
 
-Run `cargo bench --locked -p tl-plan --bench planning` for the [in-memory planner benchmark](../crates/tl-plan/benches/planning.rs). It times both planning calls over 500 operations, including single-target, warm, materialized and rollback cases. Compare one and 100 stored receipts per operation after an unrelated eviction. Graph construction, binding, catalog I/O and worker execution are outside the timer. The end-to-end speed and request budgets require separate measurements.
+Run `cargo bench --locked -p tl-plan --bench planning` for the [in-memory planner benchmark](../crates/tl-plan/benches/planning.rs). It models 500 operations at 50M, 10B and 50B logical rows using synthetic metadata. Separate cases propagate one changed row through three maps and stop propagation on equal output. Graph construction, catalog I/O and worker execution are outside the timer.
+
+Run `TL_SCALE=1 cargo test --locked -p tl-coord --test catalog metrics::persisted_operations -- --nocapture` for the [persisted fixture](../crates/tl-coord/tests/catalog/metrics.rs). It stores 100,000 rows and measures 101 trials each of cached preparation, preparation with registration and publication, and one-cell replacement. Defaults are 500 rows and three trials. Record p50, p95, peak process RSS, queries, transactions, pages, requests and bytes. Git identities are synthetic. SQLite and local Lance payloads are real. Full [scale verification](#scale-verification) remains open.
 
 ### Peer transport benchmark
 
@@ -439,9 +451,9 @@ For selected worker and SDK tests use the installed environment.
 
 ```sh
 py/.venv/bin/python -m pytest -q py/tests/test_invocations.py py/tests/test_worker.py py/tests/test_routing.py py/tests/test_delivery.py py/tests/test_streaming.py
-py/.venv/bin/python -m pytest -q py/tests/test_sdk.py::test_run_rejects_removed_follow_option_before_launch
+TL_BIN="$PWD/target/debug/tl" py/.venv/bin/python -m pytest -q py/tests/test_sdk.py
 ```
 
-[Invocation tests](../py/tests/test_invocations.py) and [routing tests](../py/tests/test_routing.py) exercise a Python subprocess over Arrow batches, including one-sided cogroups, empty ranks, aligned batches, invalid parent indices, scoped duplicate keys and sample selection. [Worker tests](../py/tests/test_worker.py) exercise the underlying worker. The SDK test checks rejection before launch. The other SDK tests require a real `tl` binary.
+[Invocation tests](../py/tests/test_invocations.py) and [routing tests](../py/tests/test_routing.py) exercise a Python subprocess over Arrow batches, including one-sided cogroups, empty ranks, aligned batches, invalid parent indices, scoped duplicate keys and sample selection. [Worker tests](../py/tests/test_worker.py) exercise the underlying worker. The [SDK suite](../py/tests/test_sdk.py) covers local planning, SQL and argument validation. Five cases pass. Two require the missing `edit` command and four require `run`.
 
 For the previous runtime, use `git show 2dc755d1:docs/requirements.md` with the matching `docs/audit/{cli,language,data,runtime}.md` files at that revision. The speed suite uses a [different revision](#reference-limits-and-measured-gaps).

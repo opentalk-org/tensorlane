@@ -2,13 +2,15 @@
 
 Use `.tlane` files to describe tables and their dependencies. Python and Rust supply leaf operations. See the [grammar](grammar.ebnf) for syntax and [invocations](#pick-the-scope) for grouping and delivery.
 
-See [how invocations map to storage](storage.md#invocation-scopes), [output bindings](#choose-the-output) or [batching](#batch-independent-rows). For workload ideas see [50 proposed pipelines](reference-pipelines.md).
+Try the [starter project](cli.md#walkthrough) or [preview the TTS benchmark](reference-pipelines.md#available-workload). For the underlying contracts see [invocation storage](storage.md#invocation-scopes), [output bindings](#choose-the-output) and [batching](#batch-independent-rows).
 
 ## Compilation
 
 [`Frontend::compile`](../crates/tl-lang/src/lib.rs) checks the supplied repository snapshot and returns a [`Compilation`](api.md#tl-graph) with a `DesiredGraph` in `graph` and a `SourceMap` in `names`. It checks every visible `.tlane` file, so an error in an independent graph still matters. Selection for a plan happens later. The compiler reads imports through `Vfs` and parses Python and Rust source without launching either runtime.
 
 Use `Frontend::check` for the same validation plus [optional warnings](cli.md#repository-tools). It collects independent diagnostics within each phase and withholds the compilation if any error prevents a complete graph. Planning uses `compile` and skips the warning passes.
+
+A reused frontend keeps parsed Python and Rust syntax for the same path and bytes. [`Frontend::with_python_syntax`](../crates/tl-lang/src/lib.rs) lets the project share Python syntax across short-lived compilation tasks. The [cache](../crates/tl-lang/src/leaf/sources.rs) budgets 1 MiB for retained Python source, paths and entry sizes. Rust spans stay with their frontend. Each compilation rechecks dependencies and pins.
 
 Bind a schema-only SQL validator such as [`tl_sql::validate_view`](../crates/tl-sql/src/schema.rs) when constructing the frontend. The compiler parses each SQL view and resolves its inputs, aliases and projected columns. The validator determines the output schema of the complete query. Editor hints and graph outputs use that same schema. See [current coverage](requirements.md#language-and-projects) for provider and editor limitations.
 
@@ -17,7 +19,7 @@ Bind a schema-only SQL validator such as [`tl_sql::validate_view`](../crates/tl-
 - Names use ASCII letters, digits and underscores. A digit cannot start a name. Leading underscores belong to system columns. Qualify columns as `table.field` or `alias.table.field`.
 - Declare each name once per file. Imported definitions and local names must resolve unambiguously. Primitive types and [reserved words](../crates/tl-lang/src/syntax/parser.rs) cannot be shadowed. `group`, `cogroup`, `all`, `by` and `and` are contextual.
 - Use `=` for definitions and keyword arguments. Use `==` for comparisons, including every link of an invocation `cogroup by` chain. SQL templates retain SQL operators.
-- Strings use double quotes and JSON escapes. Numbers include `1_000`, `-3` and `3e-4`. Durations such as `500ms` or `2h` become seconds. Sizes such as `64KB` or `2GB` become bytes. The other scalar literals are `true`, `false` and `none`.
+- Strings use double quotes and JSON escapes. Numbers include `1_000`, `-3` and `3e-4`. Durations such as `500ms` or `2h` become seconds. Sizes take an integer and `KB`, `MB` or `GB`. Each step multiplies by 1,024, so `64KB` means 65,536 bytes. The other scalar literals are `true`, `false` and `none`.
 - Precedence increases from `||` through `&&`, `== !=`, `< <= > >=`, `+ -`, `* /` to unary `! -`. Parentheses group expressions. Comments use `//` or `/* ... */`.
 - Pipeline code is declarative. Use SQL for row predicates, `fn` for reusable subgraphs and `loop` for explicit feedback.
 
@@ -72,7 +74,7 @@ op trainer = TrainOp(lr = lr)
 actor reward_scorer = RewardScorer(length_weight = 0.35, keyword_weight = 0.65)
 ```
 
-These fragments assume the relevant imports. The compiler records a secret name and a declared file schema. The runtime supplies the secret and reads the file. Constructor arguments configure an operation once and remain separate from call arguments.
+These fragments assume the relevant imports. The compiler records a secret name and a declared file schema. [Local preview](cli.md#local-preview) verifies selected file inputs against the frozen Git tree. Supplying secret values and reading rows belong to execution. Constructor arguments configure an operation once and remain separate from call arguments.
 
 An `op` describes a computation. An `actor` represents shared state across calls, including calls outside loops. Actor outputs normally bypass reuse. `deterministic actor` makes a reproducibility promise. Runtime admission, state replay and shutdown remain [execution requirements](runtime.md#actors-and-loops).
 
@@ -90,11 +92,11 @@ let priced = orders extend {
 }
 ```
 
-`external` declares editable rows using a named or inline schema. Their identity depends on the file and binding name. Write edits to that root. `let` binds a table. A scalar literal creates one row with a `value` column. A record literal creates one row with its named fields. A list supplies one row per element. See [multi-output bindings](#choose-the-output). An empty table requires a type annotation.
+`external` declares editable rows using a named or inline schema. Their identity depends on the file and binding name. The [store](storage.md#local-writes-and-reads) accepts edits to that root. The current CLI and SDK cannot submit edits. `let` binds a table. A scalar literal creates one row with a `value` column. A record literal creates one row with its named fields. A list supplies one row per element. See [multi-output bindings](#choose-the-output). An empty table requires a type annotation.
 
 `extend { ... }` is a postfix operator on a table expression. It preserves rows and inherited fields and adds fresh computed columns. The base can be a reference, inline rows, a call, SQL, a spread, a historical table, a macro result or a loop result. For a multi-output call, bind each table first and extend the table you need. A singleton table can be extended like any other table.
 
-Inside the block, qualify derived fields through the new binding. Acyclic forward references are valid. Each column must produce one value per input row. A tuple such as `(length, first) = word_stats(measured.text)` binds several results. Put an expansion or reduction in its own binding. `temp let` and `temp` columns mark ephemeral data. Use it in ordinary calls or `broadcast`. SQL and `latest` require durable inputs.
+Inside the block, qualify derived fields through the new binding. Acyclic forward references are valid. Each column must produce one value per input row. A tuple such as `(length, first) = word_stats(measured.text)` binds several results. An expansion or reduction can supply the base of `extend`. Inside the block each target needs one aligned result per base row. `temp let` and `temp` columns mark ephemeral data. Use it in ordinary calls or `broadcast`. SQL and `latest` require durable inputs.
 
 Spread references such as `[...initial, ...revised]` concatenate compatible schemas. Numeric widening and missing nullable fields are allowed. A glob such as `[...models.*.metrics]` selects imported writers. Every occurrence survives, even when the same table appears twice.
 
@@ -115,7 +117,7 @@ let changed = sql`
 `
 ```
 
-Use a table binding, scalar binding or literal in a substitution. Bind a version with `@ref` or `@"ref/path"` before referring to it in SQL. Quoted SQL text and comments are preserved. Each pipeline view requires a single read-only `SELECT`, optionally with CTEs. Use `tl sql` for interactive `SELECT` or `EXPLAIN`. The [SQL requirements](requirements.md#sql) distinguish query features from restrictions on pipeline views.
+Use a table binding, scalar binding or literal in a substitution. Bind a version with `@ref` or `@"ref/path"` before referring to it in SQL. Quoted SQL text and comments are preserved. Each pipeline view requires a single read-only `SELECT`, optionally with CTEs. Use [`tl sql`](cli.md#local-sql) for interactive `SELECT` or `EXPLAIN` on one published branch. A historical reference in source is resolved during [planning](runtime.md#preparation). The [SQL requirements](requirements.md#sql) distinguish query features from restrictions on pipeline views.
 
 ## Invocations
 
@@ -335,11 +337,11 @@ Feedback uses the previous iteration's snapshot. See [loop semantics](#graph-mac
 
 ## What runs today
 
-The [verification guide](requirements.md#verification) covers the compiler, planner and finite Python worker. The worker can [pull finite global iterator pages](../py/tests/test_delivery.py), including independent cogroup cursors. It accepts a recorded permutation for an in-memory collection and sampled side versions supplied by the caller. It can overlap asynchronous row calls. Collection invocations and vector batches are processed serially within one dispatch.
+The [local CLI](cli.md#commands) checks and formats source, previews a selected graph and reads published data. The invocation examples specify the contract for execution. A successful preview does not invoke Python or Rust. The [verification guide](requirements.md#verification) covers the compiler, planner and finite Python worker. The worker can [pull finite global iterator pages](../py/tests/test_delivery.py), including independent cogroup cursors. It accepts a recorded permutation for an in-memory collection and sampled side versions supplied by the caller. It can overlap asynchronous row calls. Collection invocations and vector batches are processed serially within one dispatch.
 
 The [native Python worker](runtime.md#native-python-worker) [captures each iterator result](../py/tests/test_streaming.py) before advancing the generator. It sends the first result immediately, then batches later results and flushes before requesting more input. A background writer checks for pending rows every 10 ms while the generator runs. Frame boundaries can change between runs. A frame by itself does not signal completion.
 
-The [current adapter](../py/tensorlane/_invocation.py) applies a supplied ready-order permutation before slicing windows and ranks. The [target contract](storage.md#invocation-scopes) fixes membership first. The [worker key codec](../crates/tl-python/src/keys.rs) is local to the process. The [durable key rules](storage.md#values-and-functions), including rejection of non-finite float keys, are target behavior.
+The [current adapter](../py/tensorlane/_invocation.py) applies a supplied ready-order permutation before slicing windows and ranks. The [target contract](storage.md#invocation-scopes) fixes membership first. The [worker key codec](../crates/tl-python/src/keys.rs) is local to the process. The [store key encoder](../crates/tl-store/src/data/codec.rs) rejects non-finite float keys and normalizes signed zero. Consistent enforcement across worker, replay and storage remains a [runtime requirement](storage.md#values-and-functions).
 
 The full runtime still needs to coordinate state and rank positions across dispatches, deliver ready rows as they complete, record consumed versions and recover incremental edges. See [execution requirements](runtime.md#workers-and-delivery).
 
@@ -379,7 +381,9 @@ Resolve hints per key from defaults through imported rules, file-wide `*`, opera
 
 Use [the grammar](grammar.ebnf) for syntactic acceptance. Name resolution, typing, schema reconciliation, input alignment, grouping and cycle checks happen after parsing. The [invocation guide](#pick-the-scope) describes the signature checks and runtime validations separately.
 
-`tl_lang::format` returns source text with two-space indentation and wraps long lists and calls. [`tl lsp`](cli.md#repository-tools) uses `Frontend::editor_request` for project diagnostics, semantic tokens, navigation, hints and formatting over the open buffers and repository snapshot. The lower-level `editor_request` function accepts caller-supplied names.
+`tl_lang::format` returns source with two-space indentation and wraps long lists and calls. [`tl lsp`](cli.md#repository-tools) uses [`Editor::request`](../crates/tl-lang/src/lsp.rs) with a frontend, a repository snapshot and open buffers. It provides diagnostics, semantic tokens and deltas, hover, navigation, references, completion, signatures, symbols, inlay hints, quick fixes, checked table rename and formatting. `Frontend::editor_request` is a single-request convenience method. The lower-level `editor_request` accepts caller-supplied names.
+
+The [editor protocol](../editors/README.md#custom-editors) also provides `tensorlane/graph` and `tensorlane/target`. A graph is a compiler projection. A stored target distinguishes its row domain from the producer of a computed column. Local editing remains available for incomplete statements. Verified live status and actions require a connected Workbench.
 
 ## Lowering to Stage 1 DesiredGraph
 
@@ -392,4 +396,4 @@ Use [the grammar](grammar.ebnf) for syntactic acceptance. Name resolution, typin
 | Loop | `Loop` with body, feedback bindings, stop condition and exports |
 | Actor | `ActorSpec` indexed by `ActorId` |
 
-The [graph types](../crates/tl-graph/src/lib.rs) define the exact fields. A derived binding's display name stays in `SourceMap`. Semantic inputs, their slots and the operation determine lineage. Historical KEEP rules must rebind the map, including loop exports. See the [read and planning paths](architecture.md#planning-and-reads).
+The [graph types](../crates/tl-graph/src/lib.rs) define the exact fields. A derived binding's display name stays in `SourceMap`. Semantic inputs, their slots and the operation determine lineage. `SourceMap::historical` retains local binding names for resolving historical inputs against their own revision. KEEP rebinding includes loop exports. See the [read and planning paths](architecture.md#planning-and-reads).

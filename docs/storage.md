@@ -1,8 +1,38 @@
 # Storage and data flow
 
-**Target design.** A store has one transactional catalog, a Git repository and immutable payloads. The catalog decides which results are complete and which commit each branch names. Git preserves executable source. Workers read, exchange and write the data directly. The [current interfaces](api.md#operation-paths) and [native Python worker](runtime.md#native-python-worker) cover parts of this path. The durable providers and end-to-end scheduler remain [implementation work](requirements.md#milestones).
+The [local host](cli.md#local-host) opens a real SQLite catalog and local immutable objects. Git supplies source revisions. The [local implementation](#local-implementation) supports planning, protected reads and library-level edits and publication. The remaining sections define the target system, including worker delivery, distributed durability and recovery. The [verification checklist](requirements.md#storage-and-reclamation) tracks the gaps.
 
-[Constraints](#design-constraints) · [Data flow](#one-audio-pipeline) · [Streaming](#live-data-flow) · [Layout](#layout) · [50B rows](#bounded-metadata) · [Value edges](#values-and-functions) · [Reuse](#cache-checks) · [Scopes](#invocation-scopes) · [Outputs](#output-completion) · [Publication](#publication) · [Recovery](#recovery-and-migration)
+[Local implementation](#local-implementation) · [Constraints](#design-constraints) · [Data flow](#one-audio-pipeline) · [Streaming](#live-data-flow) · [Layout](#layout) · [50B rows](#bounded-metadata) · [Value edges](#values-and-functions) · [Reuse](#cache-checks) · [Scopes](#invocation-scopes) · [Outputs](#output-completion) · [Publication](#publication) · [Recovery](#recovery-and-migration)
+
+## Local implementation
+
+The host keeps `catalog/catalog.sqlite`, its WAL and `objects/` under the selected store. Git stays in the checkout. The [filesystem provider](../crates/tl-storage/src/local/mod.rs) exposes generation-checked ranges, conditional writes, multipart uploads and separate delete authority. [Host startup](../crates/tl-server/src/local.rs) sets four concurrent operations and a 64 MiB transfer budget. `Store::traffic` measures object requests and bytes. `Store::stats` measures catalog transactions, statements, encoded bytes and metadata pages.
+
+### Catalog adapter
+
+[`Database::transaction`](../crates/tl-store/src/db/mod.rs) passes a scoped `Transaction` to a synchronous closure. The adapter exposes lookup, save, ordered prefix pages, removal and reverse-link attachment against a closed set of relations. Shared store code owns record encoding, the conflict checks, recovery and publication rules. A failed closure rolls back. Register an upload, release the transaction, write the object, then verify and attach the location in another transaction.
+
+[SQLite schema version 1](../crates/tl-store/src/db/sqlite.rs) uses one database per store and one locked connection. Reads use deferred transactions. Writes use `BEGIN IMMEDIATE`. WAL runs with `synchronous=FULL`. Each relation uses `(id TEXT PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID`. Prefix scans return up to 128 keys. The following relations hold catalog records.
+
+| Relations | Contents |
+| --- | --- |
+| `authority`, `branches`, `commits`, `revisions`, `pins` | Store UUID, owner term, authorization and eviction generations, active run index, mutable heads, immutable headers, revision ownership and pins |
+| `pages`, `tables`, `completions`, `groupings` | Shared metadata, table roots, completion certificates and demanded group key columns |
+| `locations`, `packs`, `links` | Verified object ranges, pack membership and reverse references |
+| `runs`, `leases`, `uploads` | Run state, recovery progress, writer generations, port receipts and pending uploads |
+| `unavailable`, `evicted`, `retired` | Missing dependencies, invalidated ports and generations awaiting cleanup |
+
+A future PostgreSQL adapter must preserve consistent snapshots, serialization of conflicting writers, immutable inserts, ordered paging and rollback. Reuse the [adapter conformance tests](../crates/tl-store/src/db/mod.rs) and add replicated fencing and failover tests. [Hosted migration](#recovery-and-migration) remains a deployment requirement.
+
+### Local writes and reads
+
+1. **Write columns.** [Ingest](../crates/tl-store/src/data/packs.rs) divides a batch into logical blocks of up to 2,048 rows. It groups up to 64 blocks or 64 MiB of estimated input, arranging columns together for projected reads. [Self-described Lance encodings](../crates/tl-store/src/data/codec.rs) occupy independent ranges in immutable `tables` objects. [Blobs](../crates/tl-store/src/blobs.rs) use inline bytes, `blobs/packs` or `blobs/standalone`. The object keys are private to the provider.
+2. **Update metadata.** [Content-addressed radix pages](../crates/tl-store/src/pages.rs) have a 64 KiB encoded limit and checksum verification. Edits copy affected paths. Appends start new blocks even after a short tail. [Replacement](../crates/tl-store/src/data/edits.rs) reads the changed block's requested column and any demanded grouping columns. It records changed positions and affected old and new keys when supported. Key deletion rewrites the affected blocks and preserves surviving row IDs. Repacking swaps physical locations while retaining logical versions.
+3. **Prove completion.** [`Store::seal`](../crates/tl-store/src/history/proofs.rs) checks dense output roots and registers eligible single-domain grouping projections. A [probe](../crates/tl-store/src/history/probe.rs) reads selected proofs, source roots and change indexes without writing index demand. Missing exact comparisons force conservative planning. Independent partial ports, routed alternatives and resumable prefixes still need the [full completion protocol](#output-completion).
+4. **Publish.** [`begin_run`, `checkpoint` and `publish`](../crates/tl-store/src/history/publication.rs) are library operations. Publication checks provenance, fences, progress and proofs. A successful transaction records the commit, advances the expected destination and records the outcome. A conflicting head can produce a failed ref. Replay of the same publication returns its recorded outcome. [Tests](../crates/tl-store/tests/publication.rs) exercise stale writers, interrupted uploads and restart. The CLI has no compute driver to produce these results.
+5. **Read.** [`ReadSnapshot`](../crates/tl-store/src/history/reads.rs) protects a fixed head while Git and schema binding run. The guard stays with the query result through delivery. [Projected scans](../crates/tl-store/src/data/reader.rs) fetch requested ranges lazily. Physical cleanup requires exclusive access. An owner restart advances the term and reconciles interrupted runs, uploads and deferred deletes before the host accepts sessions.
+
+The [planning measurements](requirements.md#verification) distinguish synthetic row counts from persisted fixtures. Explicit full snapshots and ref listings can still materialize entire results. Queries bind the archived source's table names before projection. Complete GC, remote stores, large spills and [50B-row end-to-end capacity](requirements.md#scale-verification) remain unverified.
 
 ## Design constraints
 
@@ -97,6 +127,8 @@ Pre-authorize a compatible chain and return aggregated receipts. Share one trans
 
 ## Layout
 
+This table and the layout below specify the deployment contract. See [local writes and reads](#local-writes-and-reads) for the concrete object layout currently in use.
+
 | Deployment | Authoritative catalog | Source and payloads | Acknowledged durability |
 | --- | --- | --- | --- |
 | Local | SQLite WAL with `synchronous=FULL` on durable disk | Retained Git revisions and local immutable files | Restart on the same durable disk |
@@ -140,7 +172,7 @@ The catalog contains small, immutable, shared pages and transaction records. It 
 
 ### Bounded metadata
 
-**Each table must support 50 billion rows.** At fixed graph, concurrency and memory budgets, the owner must operate with a catalog larger than RAM. The [scale checks](requirements.md#scale-verification) apply to SQLite and PostgreSQL. This is a design requirement awaiting measurements.
+**Each table must support 50 billion rows.** At fixed graph, concurrency and memory budgets, the owner must operate with a catalog larger than RAM. The [scale checks](requirements.md#scale-verification) apply to SQLite and PostgreSQL. Synthetic metadata tests cover these logical counts. Full persisted capacity remains unverified.
 
 | Quantity | Example at 50B rows | Where it belongs |
 | --- | ---: | --- |

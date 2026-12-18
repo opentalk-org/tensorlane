@@ -46,17 +46,21 @@ class Api:
     dependencies: set[str]
     types: dict[str, int] = field(default_factory=dict)
     reexports: dict[str, int] = field(default_factory=dict)
-    functions: dict[str, tuple[int, str, bool]] = field(default_factory=dict)
+    functions: dict[str, tuple[Path, int, str, bool]] = field(default_factory=dict)
+    aliases: dict[str, str] = field(default_factory=dict)
 
-    def link(self, label: str, line: int) -> str:
-        return f"[`{label}`](../{self.path}#L{line})"
+    def link(self, label: str, line: int, path: Path | None = None) -> str:
+        return f"[`{label}`](../{path or self.path}#L{line})"
 
-    def function(self, node: Node, owner="", trait=False):
-        symbol = f"{owner}::{name(node)}" if owner else name(node)
+    def function(self, node: Node, path: Path, owner="", trait=False):
+        label = self.aliases.get(name(node), name(node)) if not owner else name(node)
+        symbol = f"{owner}::{label}" if owner else label
         declaration = signature(node).replace(f"fn {name(node)}", f"fn {symbol}", 1)
-        self.functions[symbol] = node.start_point.row + 1, declaration, trait
+        if symbol in self.functions:
+            raise ValueError(f"Ambiguous declaration of {symbol} in {path}")
+        self.functions[symbol] = path, node.start_point.row + 1, declaration, trait
 
-    def methods(self, node: Node):
+    def methods(self, node: Node, path: Path):
         trait = node.type == "trait_item"
         if trait:
             owner = name(node)
@@ -64,11 +68,11 @@ class Api:
             if node.child_by_field_name("trait"):
                 return  # The interface already lists these methods.
             owner = text(node.child_by_field_name("type")).split("<")[0]
-            if owner not in self.types:
-                return
+        if owner not in self.types and owner not in self.reexports:
+            return
         for child in node.child_by_field_name("body").named_children:
             if child.type in ("function_item", "function_signature_item") and (trait or public(child)):
-                self.function(child, owner, trait)
+                self.function(child, path, owner, trait)
 
     def scan(self, items: list[Node]):
         """Index public names at the crate root, including aliases and exported functions.
@@ -89,13 +93,22 @@ class Api:
                 for item in group.named_children if group else [argument]:
                     if item.type not in {"identifier", "scoped_identifier", "use_as_clause"}:
                         raise ValueError(f"Unindexed re-export at {self.path}:{line}")
-                    label = item.child_by_field_name("alias") or item.child_by_field_name("name") or item
-                    self.reexports[text(label)] = line
+                    original = item.child_by_field_name("path") if item.type == "use_as_clause" else item
+                    local = text(original).split("::")[-1]
+                    alias = item.child_by_field_name("alias")
+                    if alias:
+                        self.aliases[local] = text(alias)
+                    self.reexports[text(alias) if alias else local] = line
+        self.declarations(items, self.path)
+
+    def declarations(self, items: list[Node], path: Path):
         for node in items:
             if node.type == "impl_item" or (public(node) and node.type == "trait_item"):
-                self.methods(node)
+                self.methods(node, path)
             if node.type == "function_item" and public(node):
-                self.function(node)
+                label = self.aliases.get(name(node), name(node))
+                if path == self.path or label in self.reexports:
+                    self.function(node, path)
 
 
 def read_crate(manifest: Path) -> tuple[str, Api]:
@@ -110,24 +123,47 @@ def read_crate(manifest: Path) -> tuple[str, Api]:
             for key, d in cargo.get("dependencies", {}).items()}
     api = Api(path.relative_to(ROOT), summary, {d for d in deps if d.startswith("tl-")})
     api.scan(root.named_children)
+    # Public types can have inherent methods in several private modules.
+    for module in sorted(path.parent.rglob("*.rs")):
+        if module == path or "tests" in module.parts:
+            continue
+        source = module.read_bytes()
+        items = PARSER.parse(source).root_node.named_children
+        # A syntax error in a private function can swallow all later declarations.
+        # Resume at the next top-level item, preserving source line numbers.
+        for item in items:
+            if item.type == "ERROR":
+                offset = source.index(b"\n", item.end_byte)
+                prefix = b"\n" * source.count(b"\n", 0, offset)
+                tail = PARSER.parse(prefix + source[offset:]).root_node
+                items = [n for n in items if n.end_byte <= offset] + tail.named_children
+                break
+        api.declarations(items, module.relative_to(ROOT))
     return cargo["package"]["name"], api
 
 
 # Paths describe boundaries. Signatures and link destinations always come from Rust.
 # Each hop identifies the owner even when several crates have a method with the same name.
 PATHS = [
-    ("Host startup", "cli.project lang.Frontend::new coord.Coordinator::new",
-     "One owner and a checked compiler hook per project."),
-    ("Authorize", "server.Registry::authorize", "Borrow the owner and the trusted Caller."),
-    ("Compile", "server.SourcePolicy::compile_at server.SourcePolicy::verify repo.Repository::at_commit server.CompilerHook::compile lang.Frontend::compile",
-     "Verify provenance before opening a snapshot. Compilation pairs the graph with local names."),
-    ("SQL typing", "lang.SqlLogicalValidator::validate sql.Logical::validate_view",
+    ("Initialize", "cli.repository_tool repo.init", "Write missing starter files and effective ignore rules."),
+    ("Local host", "server.serve_local storage.Local::open store.Store::open coord.Project::new",
+     "For a new catalog use Store::create. Recover before accepting connections."),
+    ("Authorize", "server.Registry::authorize", "Borrow the selected project and bind a trusted Caller."),
+    ("Preview", "cli.local_plan repo.GitRepository::proposal cli.Session::plan coord.Project::plan",
+     "One session request. Return api::PlanSummary after preparation."),
+    ("Compile", "repo.GitRepository::at_preview lang.project_manifest repo.GitRepository::mount_preview lang.Frontend::compile",
+     "Check pins and compile the immutable source with the schema validator."),
+    ("SQL typing", "lang.SqlLogicalValidator::validate sql.validate_view",
      "Only normalized SQL and input schemas reach the validator."),
-    ("Select", "plan.PlanRequest::bind",
-     "Resolve targets and optional cache directives before dropping display names."),
-    ("Prepare", None,
-     "Both paths use [owner preparation](../crates/tl-coord/src/owner.rs). The owner keeps DerivedKeys and sends one ProbeSpec."),
-    ("Preview", "coord.Coordinator::plan", "Return PlanSummary. No scheduling."),
+    ("Select", "plan.PlanRequest::bind plan.PlanRequest::base_nodes store.Catalog::base",
+     "Historical comparisons read the seed header before binding, then load selected nodes."),
+    ("Prepare", "plan.PlanRequest::additional_nodes store.Catalog::load_selected plan.derive_keys store.Catalog::probe plan.finalize_plan",
+     "[Owner preparation](../crates/tl-coord/src/owner.rs) loads additional nodes only when necessary and issues one probe."),
+    ("SQL", "cli.local_sql cli.Session::sql coord.Project::sql store.Store::read_branch sql.Engine::query store.ArtifactReader::scan",
+     "Keep the snapshot protected while streaming Arrow results."),
+    ("Historical names", "plan.resolve_historical", "Rebind names through the stored KEEP map."),
+    ("Health", "cli.Session::watch coord.Project::health", "Library subscription to the current project state."),
+    ("Assembly preview", "cli.project coord.Coordinator::plan", "Library fixtures supply a bound request and providers."),
     ("Run", "coord.Coordinator::start_run coord.Scheduler::start",
      "Start from a captured GitRun. A stale plan hash fails before admission."),
     ("Node startup", "cli.node node.ComputeHost::bind node.WorkerEvents::heartbeat",
@@ -142,10 +178,6 @@ PATHS = [
      "Only validated events can enter the journal."),
     ("Publication contract", "coord.Scheduler::transition store.PublicationStore::publish",
      "A publish decision carries run results. The owner must build the manifest and fence the write."),
-    ("Historical read", "plan.resolve_historical",
-     "Use the archived KEEP map to resolve names against the selected commit."),
-    ("SQL", "cli.query coord.Coordinator::query sql.Engine::query store.ArtifactReader::scan",
-     "Check store identities first. The reader supplies batches on demand."),
     ("GC preview", "cli.collect coord.Coordinator::collect store.Maintenance::inventory gc.RetentionPolicy::plan_gc",
      "Preview ends with a logical plan."),
     ("GC apply", "store.apply_gc store.Maintenance::exclusive store.Reclaimer::tombstone store.Reclaimer::delete",
@@ -153,36 +185,11 @@ PATHS = [
 ]
 
 
-def preparation(catalog: Api) -> list[str]:
-    """The owner chooses the order of catalog operations and pure planning steps."""
-    file = ROOT / "crates/tl-coord/src/owner.rs"
-    root = PARSER.parse(file.read_bytes()).root_node
-
-    def descend(node, kind):
-        if node.type == kind:
-            yield node
-        for child in node.named_children:
-            yield from descend(child, kind)
-
-    body, = (n for n in descend(root, "function_item") if name(n) == "prepare")
-    calls = []
-    for node in descend(body, "call_expression"):
-        call = text(node.child_by_field_name("function"))
-        if call.startswith("self.catalog."):
-            suffix = "::" + call.removeprefix("self.catalog.")
-            symbol, = (key for key, (_, _, trait) in catalog.functions.items()
-                       if trait and key.endswith(suffix))
-            calls.append(f"catalog.{symbol}")
-        elif call.startswith("tl_plan::"):
-            calls.append("plan." + call.removeprefix("tl_plan::"))
-    return calls
-
-
 def hop(crates: dict[str, Api], step: str) -> str:
     crate, symbol = step.split(".", 1)
     api = crates["tl-" + crate]
-    line, _, _ = api.functions[symbol]
-    return api.link(step, line)
+    path, line, _, _ = api.functions[symbol]
+    return api.link(step, line, path)
 
 
 def links(crates):
@@ -192,33 +199,21 @@ def links(crates):
 def render(crates: dict[str, Api]) -> str:
     out = [
         "# Tensorlane library API", "",
-        "Regenerate with `uv run scripts/api.py`. [Source](../scripts/api.py) reads crate manifests and Rust syntax trees. "
-        "Links open declarations, including type fields and trait bounds. Short names omit the common `tl-` prefix.", "",
-        "These are current interfaces. The [storage design](storage.md) specifies the target providers, "
-        "[publication transaction](storage.md#publication) and [recovery](storage.md#recovery-and-migration).", "",
+        "Regenerate with `uv run scripts/api.py`. The [generator](../scripts/api.py) reads manifests and Rust syntax trees. "
+        "It indexes library root declarations, re-exports and their methods. Links open the source. "
+        "Short names omit `tl-`. See also the [launcher](../crates/tl/src/main.rs) and "
+        "the public [work cursor](../crates/tl-coord/src/ranges.rs).", "",
         "## Operation paths", "",
-        "```text",
-        "verified Vfs ──→ lang ──→ Compilation { graph, names }",
-        "                                      │",
-        "selectors + cache directives ───→ plan.PlanRequest::bind",
-        "                                      │",
-        "                         coord owns preparation",
-        "                     ┌────────────────┴───────────────┐",
-        "                preview                            run",
-        "              PlanSummary                Scheduler::start → decisions",
-        "                                                │ dispatch",
-        "                                     node → session → exec.Driver",
-        "```", "",
-        "Read each row left to right. The paths name the participating interfaces. [Assembly](architecture.md#assembly) shows which calls are wired today. "
-        "A preview and a run each invoke preparation independently.", "",
+        "The [local host](architecture.md#assembly) serves preview, SQL and health. "
+        "The rows from **Assembly preview** onward describe library contracts exercised with supplied components. "
+        "The [command guide](cli.md#commands) lists which operations the binary exposes.", "",
         "| Operation | Calls and data flow | Ownership |", "| --- | --- | --- |",
     ]
     for title, steps, note in PATHS:
-        sequence = preparation(crates["tl-catalog"]) if steps is None else steps.split()
-        path = " → ".join(hop(crates, step) for step in sequence)
+        path = " → ".join(hop(crates, step) for step in steps.split())
         out.append(f"| {title} | {path} | {note} |")
     out.extend(["", "## Crate dependencies", "",
-                "Each arrow points from a library to a direct workspace dependency. Development dependencies are excluded. "
+                "Each arrow points from a library to a direct workspace dependency. The map includes optional imports and excludes development dependencies. The [launcher](../crates/tl/Cargo.toml) disables the [CLI assembly feature](../crates/tl-cli/Cargo.toml). "
                 "The [Python worker](runtime.md#native-python-worker) loads `tl-python` at runtime, so it appears as a standalone node.", "",
                 "```mermaid", "flowchart LR"])
     for crate, api in crates.items():
@@ -239,9 +234,9 @@ def render(crates: dict[str, Api]) -> str:
             out.append("\n**Re-exports** " + " · ".join(api.link(k, v) for k, v in api.reexports.items()))
         if api.functions:
             out.append("")
-        for line, declaration, trait in api.functions.values():
+        for path, line, declaration, trait in api.functions.values():
             label = " *trait*" if trait else ""
-            out.append(f"- {api.link(declaration, line)}{label}")
+            out.append(f"- {api.link(declaration, line, path)}{label}")
     return "\n".join(out) + "\n"
 
 

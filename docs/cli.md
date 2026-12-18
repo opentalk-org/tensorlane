@@ -1,6 +1,8 @@
 # Tensorlane CLI and project configuration
 
-The [command enum](../crates/tl-cli/src/lib.rs) models 26 commands. Build the [local launcher](../crates/tl/src/main.rs) with `cargo build --locked -p tl`. It supports [check, fmt and lsp](#repository-tools). The remaining commands and service flags describe the target interface. See [verification prerequisites](requirements.md#verification) for the available component checks.
+Build the [launcher](../crates/tl/src/main.rs) with `cargo build --locked -p tl` and put `target/debug` on `PATH`. **Six commands work locally** in this checkout. `init`, `check`, `fmt` and `lsp` work on source files. `plan` and `sql` use the [local host](#local-host). Start with the [walkthrough](#walkthrough).
+
+The [command model](../crates/tl-cli/src/lib.rs) covers 26 commands. The other 20 are targets, including `run`, `retry`, `status`, `server`, `node` and `ui`. A type or a component test alone does not make a command available. Use `tl --help` to check an installed binary.
 
 [Flags](#global-flags) · [Commands](#commands) · [Walkthrough](#walkthrough) · [Configuration](#configuration) · [Run lifecycle](#planning-and-runs) · [Storage](#history-and-transfers) · [Deployment](#services)
 
@@ -8,29 +10,33 @@ The [command enum](../crates/tl-cli/src/lib.rs) models 26 commands. Build the [l
 
 | Flag / Env Var | Meaning | Precedence |
 | --- | --- | --- |
-| `--store <path\|remote:proj>` / `TL_STORE` | Target store (`./.tensorlane` default) | CLI > env > `tl.local.toml` > `~/.config/tl/config.toml` > `./.tensorlane` |
-| `--branch <name>` / `TL_BRANCH` | Data branch | Explicit selection, preset, then configured default (`main` if unset). See [configuration precedence](#configuration). |
-| `--json` | Machine-readable JSON output (all read commands) | CLI flag |
-| `--locked` | Fail if lockfiles or pinned `@deps` need updates | CLI flag |
+| `--store <path>` / `TL_STORE` | Local directory for `plan` and `sql` | Flag > environment > `tl.local.toml` > `~/.config/tl/config.toml` > `.tensorlane` |
+| `--branch <name>` / `TL_BRANCH` | Data branch | Flag > environment > plan preset > local > project > user > `main` |
+| `--json` | JSON for `init`, `check`, `fmt`, `plan` and `sql`. SQL returns an array. LSP uses its own protocol. | CLI flag |
+| `--locked` | Check dependency pins and refuse local overrides during `check` and `plan` | CLI flag |
 
-A local path chooses the detached host. A remote project selects an authenticated server. Use the same [request path](architecture.md#process-boundaries) for both. A bucket URL is never a store selector. The [transactional catalog](storage.md#layout) owns versions and access to immutable payloads. Losing an index only makes reads slower. Losing the catalog requires [recovery](storage.md#recovery-and-migration).
-A target is a file, a file with selected bindings, or a `[run]` preset. Resolve `--cache` as one ordered [cache program](runtime.md#cache-programs). A run can be submitted without a preview.
-`--detach` releases the listener after admission. `wait` and `status -w` observe an existing run. Watch refreshes every two seconds using subscribed events.
+Relative store paths from flags and the environment start in the working directory. Configured paths and the default start at the Git root. For SQL outside Git the working directory takes its place. Use a new or recognized owner-controlled store directory. The local client rejects hosted selectors such as `cluster:audio` and bucket URLs.
+
+The [deployment contract](architecture.md#process-boundaries) adds authenticated `--store remote:project` sessions. For future runs `--detach` releases the listener after admission. `wait` and `status -w` observe an existing run. Watch refreshes every two seconds using subscribed events.
 
 ## Commands
 
+Availability follows the [launcher](../crates/tl/src/main.rs). Each table separates the operation's contract from remaining integration work.
+
 ### Repository and language
 
-| Usage and target owner | Behavior and component tests | Missing integration |
+| Usage and target owner | Behavior and component tests | Availability and remaining work |
 | --- | --- | --- |
-| `tl init [dir]`<br>`repo::init` | Create project files and a `samples` table in `pipeline.tlane`. Preserve existing files. | Repository creation, starter files and ignore rules |
-| `tl check [--codegen] [--locked \| --update-lock] [--deny-warnings] [--allow <code>]`<br>`cli → repo, lang, sql` | Check the repository offline. Explicit options write generated types or refresh dependency locks.<br>[Python and Rust file generation](../crates/tl-lang/src/tests/codegen.rs), [invocation checks](../crates/tl-lang/tests/invocations.rs) | Hosted snapshots and remote lock verification |
-| `tl fmt [--check] [<file>.tlane...]`<br>`cli → repo, lang` | Format the selected files or the whole repository. Check mode reports drift without writes.<br>[Ordering and wrapping](../crates/tl-lang/src/tests/syntax.rs) | [Local integration tests](../crates/tl/tests/check.rs) |
-| `tl lsp`<br>`cli → lang` | Serve diagnostics, semantic tokens and deltas, hover, definitions, hints and formatting over stdio.<br>[UTF-16, semantic tokens, deltas and navigation](../crates/tl-lang/tests/lsp.rs), [cancellation and version changes](../crates/tl/tests/lsp.rs) | — |
+| [`tl init [dir]`](#initialize-a-project)<br>`repo::init` | Create missing project files, a starter pipeline and ignore rules. Print the checkout root.<br>[Binary tests](../crates/tl/tests/init.rs) | Available locally |
+| `tl check [--codegen] [--locked \| --update-lock] [--deny-warnings] [--allow <code>]`<br>`cli → repo, lang, sql` | Check the repository offline. Explicit options write generated types or refresh dependency locks.<br>[Python and Rust file generation](../crates/tl-lang/src/tests/codegen.rs), [invocation checks](../crates/tl-lang/tests/invocations.rs) | Available locally. Hosted verification remains open |
+| `tl fmt [--check] [<file>.tlane...]`<br>`cli → repo, lang` | Format the selected files or the whole repository. Check mode reports drift without writes.<br>[Ordering and wrapping](../crates/tl-lang/src/tests/syntax.rs) <br>[Local integration tests](../crates/tl/tests/check.rs) | Available locally |
+| `tl lsp`<br>`cli → lang` | Serve diagnostics, semantic tokens and deltas, hover, definitions, hints and formatting over stdio.<br>[UTF-16, semantic tokens, deltas and navigation](../crates/tl-lang/tests/lsp.rs), [cancellation and version changes](../crates/tl/tests/lsp.rs) | Available locally |
 
 ### Versioning and store sync
 
-| Usage and target owner | Behavior and component tests | Missing integration |
+All commands in this section require future integration. The store already has [local ref operations](../crates/tl-store/src/history/refs.rs).
+
+| Usage and target owner | Behavior and component tests | Availability and remaining work |
 | --- | --- | --- |
 | `tl fetch <remote:proj> [branch]`<br>`Project::fetch` | Track remote metadata and Git refs. Fetch data on demand. | Authorized upstream metadata and local tracking |
 | `tl pull <remote:proj> [branch] [--slice "<SQL>"]`<br>`Project::pull` | Materialize reachable data or a SQL slice for offline reads.<br>[Range receipt validation](../crates/tl-storage/tests/handoff.rs) | Pull planning, sliced materialization and offline source |
@@ -44,20 +50,22 @@ A target is a file, a file with selected bindings, or a `[run]` preset. Resolve 
 
 ### Planning, execution and queries
 
-| Usage and target owner | Behavior and component tests | Missing integration |
+| Usage and target owner | Behavior and component tests | Availability and remaining work |
 | --- | --- | --- |
-| `tl plan (<file>.tlane[:target] \| <file>.tlane <targets...> \| <preset>) [--from <ref>] [--cache "<stmts>"]`<br>`Project::plan` | Preview selected work, reasons, volumes and cost estimates. Return the plan hash.<br>[Plan states and volumes](../crates/tl-coord/tests/handoff.rs), [closure and hash](../crates/tl-plan/tests/handoff.rs) | Verified preview, one base for binding and probes, summary output |
+| [`tl plan (<file>.tlane[:target] \| <file>.tlane <targets...> \| <preset>) [--from <ref>] [--cache "<stmts>"]`](#local-preview)<br>`Project::plan` | Return a preview with states, stages, estimates and a hash.<br>[Binary tests](../crates/tl/tests/host/plan.rs), [persisted results](../crates/tl-coord/tests/catalog/preview.rs) | Available locally. Fetched refs, remote inputs and hosted previews remain open. |
 | `tl run (<file>.tlane[:target] \| <file>.tlane <targets...> \| <preset>) [-m <msg>] [--from <ref>] [--plan <hash>] [--cache "<stmts>"] [--detach]`<br>`Project::run` | Capture a unique run revision. Reject a stale expected hash before dispatch. Publish against the expected destination head.<br>[Admission, cached execution and destination fencing](../crates/tl-cli/tests/assembly/main.rs) | Real capture, scheduling, compute, progress and publication |
 | `tl retry [run_id] [--only-errors] [--workers <N>] [--filter "<SQL>"]`<br>`Project::retry` | Recover failed or partial work, optionally narrowing the affected rows.<br>[Partial plan fixture](../crates/tl-plan/tests/handoff.rs) | Failed-ref selection, prefix replay, filters and worker limit |
 | `tl cancel <run_id>`<br>`Project::cancel` | Cancel this subscription to shared work and stop work that has no remaining owners.<br>[Revoked event rejection](../crates/tl-coord/tests/handoff.rs) | Shared-work ownership, worker stop and upload abort |
 | `tl wait [run_id] [--timeout <dur>]`<br>`Project::observe → cli::wait_exit` | Waits for the terminal event or timeout. Exits with `0` for success, `1` for failure (including publication conflict) or cancellation, `2` for timeout and `3` for partial success.<br>[Deadline and terminal exit codes](../crates/tl-cli/tests/handoff.rs) | Same-run subscription, deadline and reconnect |
 | `tl status [run_id] [-w\|--watch] [--errors] [--group-by <col>] [--workers]`<br>`Project::observe` | Show progress, worker state, error groups and stalls. | Live detail, grouping, rates and watch updates |
-| `tl sql "<SELECT\|EXPLAIN>" [--params <json>] [--format table\|csv\|ndjson]`<br>`Project::sql` | Stream a read-only query over [quoted tables and versions](requirements.md#sql). Supply parameters as a JSON list or object.<br>[Lazy bound scans](../crates/tl-cli/tests/assembly/streams.rs) | Query binding, DataFusion, system views and streamed responses |
+| [`tl sql "<SELECT\|EXPLAIN>" [--params <json>] [--format table\|csv\|ndjson]`](#local-sql)<br>`Project::sql` | Stream a read-only DataFusion query.<br>[Local host](../crates/tl/tests/host.rs), [projected scans](../crates/tl-coord/tests/sql_reads.rs) | Available locally. Multi-version binding, system tables and offload remain open. |
 | `tl ui [--host <ip>] [--port <N>]`<br>`server → Project` | Serve the Workbench for the selected project. | Asset serving and authorized browser operations |
 
 ### Administration and services
 
-| Usage and target owner | Behavior and component tests | Missing integration |
+These are target commands. The private local host serves reads without an explicit `tl server` command.
+
+| Usage and target owner | Behavior and component tests | Availability and remaining work |
 | --- | --- | --- |
 | `tl doctor`<br>`cli + Project::health` | Check environment, connectivity, credentials and storage health. | Health probes and findings |
 | `tl secret set <NAME> \| ls \| rm <NAME>`<br>`cli + server secret authority` | Read secret values from stdin. Listing returns names only. | Encrypted provider, stdin and runtime injection |
@@ -67,17 +75,21 @@ A target is a file, a file with selected bindings, or a `[run]` preset. Resolve 
 
 ## Walkthrough
 
-These examples require the runtime milestones. The local example uses the starter table. The hosted example assumes a configured team project and a matching checkout.
+Use an empty location **outside any existing checkout** to create a new project. Within a checkout, `init` uses its Git root.
 
 ```sh
-git init my_project && cd my_project
-tl init
+tl init my_project
+cd my_project
 tl check --codegen
 tl fmt --check
 tl plan pipeline.tlane:samples
-tl run pipeline.tlane:samples -m "Initial run"
-tl sql 'SELECT * FROM "pipeline.tlane:samples"'
+tl --json --locked plan pipeline.tlane samples --cache 'REFRESH pipeline.tlane:samples WHERE _pos = 1'
+tl sql 'SELECT $1 + 1 AS answer' --params '[41]' --format ndjson
 ```
+
+The first preview shows a new source stage with at most three input rows. The second binds a refresh predicate. The SQL query returns `{"answer":42}` without needing a published table. **Planning never materializes `samples`.** Querying it by name requires a branch containing a stored result.
+
+The following hosted example is a **future workflow**. It assumes a configured team project and a matching checkout.
 
 ```sh
 tl auth --name cluster login https://pipe.team.internal:7750
@@ -91,7 +103,7 @@ tl pin pipeline.tlane:all_metrics --store cluster:audio_tts
 tl gc --store cluster:audio_tts --dry-run
 ```
 
-To guard a run against drift, pass the full hash from the matching preview as `--plan <hash>`. Supply the same branch, selection, seed and cache program. Use a specific run ID for `wait` when several runs share a branch.
+To guard a future run against drift, pass the full hash from the matching preview as `--plan <hash>`. Supply the same branch, selection, seed and cache program. Use a specific run ID for `wait` when several runs share a branch.
 
 ## Configuration
 
@@ -103,27 +115,32 @@ A project has one Git root. Keep `.tlane` modules, generated `ops/_types.py` and
 | Machine | `~/.config/tl/config.toml` for defaults and logins, `tl.local.toml` for store and dependency overrides. Keep tokens and local secrets out of Git. |
 | Store and server | Catalog settings own the store UUID, format, durability, provider, region, GC and pricing. Edit policy via `tl gc --config`. The server registry owns bucket credentials, provider metadata and `[worker.*]` pools. |
 
-Apply the first applicable setting from flags, environment (`TL_STORE`, `TL_BRANCH`, `TL_SERVER`, `TL_AUTH_TOKEN`), local overrides, project, user config and built-ins. An explicit branch takes precedence over a preset, which precedes the configured default. Coordinate with [protected references](#destination-checks).
+For current `plan` and `sql` precedence see [global flags](#global-flags). Machine defaults use top-level `store` and `branch`. Tracked branch settings use `[project]`. Presets live in `[run.<name>]`. Hosted sessions will also resolve `TL_SERVER` and `TL_AUTH_TOKEN` and enforce [protected references](#destination-checks).
 
 ## Dependencies
 
-- **Consuming another repo (`@dep`):**
+Local checks and previews resolve source pins offline. A local preview rejects a selected dependency that requires a missing upstream store snapshot. The registry, store grants and cross-store lookups below are hosted requirements.
+
+- **Consuming another repository.** Declare a dependency in `tl.toml`.
   ```toml
   # rl_train/tl.toml
   [deps]
   audio_prep = { git = "https://github.com/opentalk-org/audio_prep", rev = "v2.1.0", store = true }
   ```
   - `import "@audio_prep/pipeline.tlane" as prep` imports the locked source. With `store = true` or `store = "required"` the requested upstream snapshot must exist. Missing or evicted data is an error. Downstream results belong to the selected destination store.
-  - **How `store = true` resolves:** `tl server` looks up `audio_prep`'s registered store in its project registry, matches the latest succeeded clean commit on its default branch whose `base_git_sha == tl.lock.sha`, records the exact origin store, commit, ports and schemas in the plan and commit, and grants scoped reads directly to workers or clients. Recheck access and retention before using cached results that depend on remote payloads. Historical reads retain the archived origin. Local development uses the configured `tl auth` server or an override store’s `host.sock`.
-- **Editing 2 repos simultaneously (`tl.local.toml`):**
+  - For a hosted dependency store, resolve the latest successful clean commit on the registered default branch with `base_git_sha == tl.lock.sha`. Record the origin store, commit, ports and schemas in the plan and commit. Grant scoped reads, recheck access and retention before cache reuse and preserve the archived origin for history. Local development will use an authenticated server or the override store’s `host.sock`.
+- **Editing two checkouts.** In `tl.local.toml`, bind the alias to a Git checkout root. The project reopens each proposed revision under the configured root. `--locked` rejects overrides.
+
   ```toml
-  # Local development only. Resolve each override inside its own repository root.
   [deps.override]
-  audio_prep = { path = "../audio_prep", store = "../audio_prep/.tensorlane" }
+  audio_prep = { path = "../audio_prep" }
   ```
-  Use the local host session for an override store. A durable destination cannot depend on a local-only artifact.
+
+  A future override store can add `store = "../audio_prep/.tensorlane"`. A durable destination cannot depend on a local-only artifact.
 
 ## Destination checks
+
+This matrix specifies the target deployment policy. Local preview currently supports [Git-visible inputs](#local-preview).
 
 | Reading via `fetch` / `@dep` / file ↓ \ Writing `--store` → | Local (`./.tensorlane`) | Remote (`tl server`) |
 | --- | --- | --- |
@@ -172,15 +189,52 @@ Errors fail the check. Warnings fail only under `--deny-warnings`. Repeat `--all
 
 **Format.** `tl fmt` selects all visible `.tlane` files or the supplied paths. It sorts imports, indents by two spaces and wraps at 110 columns where safe. Wide SQL projections use one expression per line. Quoted values and comments retain their contents. Only changed files are replaced. `--check` reports drift and exits unsuccessfully without writes.
 
-**Editor.** `tl lsp` serves JSON-RPC over stdio. Full unsaved buffers overlay the checkout until closed. It tracks UTF-16 positions and document versions, ignores stale edits and shares compiler diagnostics with `tl check`. The server reads control messages while a compiler thread works through a bounded queue. `$/cancelRequest` cancels a queued or active request with `RequestCancelled` (−32800). A newer edit or a closed buffer invalidates affected replies with `ContentModified` (−32801). Each request receives one reply. The compiler checks for cancellation between files and bindings. An individual Git operation, parse or SQL analysis can finish after the cancellation reply.
+**Editor.** `tl lsp` serves JSON-RPC over stdio. Full unsaved buffers overlay the checkout until closed. It tracks UTF-16 positions and document versions, ignores stale edits and shares compiler diagnostics with `tl check`. The server reads control messages while a compiler thread works through a bounded queue. `$/cancelRequest` cancels a queued or active request with `RequestCancelled` (−32800). A newer edit or a closed buffer invalidates affected replies with `ContentModified` (−32801). Each request receives one reply. See [editor setup and protocol](../editors/README.md) for VS Code, Neovim, Zed and the graph and target extensions. The compiler checks for cancellation between files and bindings. An individual Git operation, parse or SQL analysis can finish after the cancellation reply.
 
-**Planned init.** Find the existing checkout or initialize Git for an empty directory. Add `tl.toml`, a selectable `pipeline.tlane:samples` and local ignore entries without overwriting user files, rules or history. Print the project location. Create no run or data ref.
+### Initialize a project
 
-Keep exact source in protected Git. Resolve local paths through a private binding and use verified content identities in runtime records. Exclude host paths and credentials from manifests, previews, logs and jobs. The [current compiler](../crates/tl-lang/src/source.rs) hashes and retains the literal external URI. Check all Git material scheduled for remote transfer, including dirty inputs and pushes. Reject nonportable host paths before transfer. Use portable logical inputs for remote projects.
+`tl init` uses the current directory. `tl init my_project` selects a directory and creates it if needed. [Initialization](../crates/tl-repo/src/init.rs) finds the containing Git checkout or initializes Git in an empty destination. It rejects a nonempty directory outside Git, the filesystem root, `..`, symlinks in the destination, reserved `.git` or `.tensorlane` components and unsafe starter paths.
+
+| At the checkout root | Behavior |
+| --- | --- |
+| `tl.toml` | Create with `[project]` and `branch = "main"` when missing. |
+| `pipeline.tlane` | Create with `let samples = [1, 2, 3]` when missing. Select it with `pipeline.tlane:samples`. |
+| `.gitignore` | Preserve existing rules and append effective entries for `.tensorlane/`, `tl.local.toml`, `.venv/`, `/target/` and `__pycache__/` as needed. |
+
+Rerun after interruption. Writes are atomic per file. Existing configuration and pipeline contents remain intact, so an existing pipeline may have different targets. Initialization refuses ignored starter files and tracked deletions. It preserves Git history and the index, and creates no store, commit or data ref. `tl --json init` returns `{"project":"<absolute checkout root>"}`. Use `tl check` for source validation.
+
+### Local preview
+
+Run `tl plan pipeline.tlane` for the file's terminal targets, `tl plan pipeline.tlane:samples` for one binding or `tl plan pipeline.tlane a b.score` for several tables or columns. File arguments are relative to the current directory inside the checkout. Use repository-relative paths in presets and cache selectors. For example, add this preset to `tl.toml` and run `tl plan quick`.
+
+```toml
+[run.quick]
+targets = ["pipeline.tlane:samples"]
+branch = "experiment"
+cache = "REFRESH pipeline.tlane:samples WHERE _pos = 1"
+```
+
+An explicit `--cache` replaces the preset program. Separate ordered [cache statements](runtime.md#cache-programs) with semicolons inside one argument. Preview checks selectors, types and predicate inputs. Filtering rows and writing overlays belong to execution.
+
+The client freezes a clean commit or a proposed tree for a dirty or unborn checkout. Git can write unreferenced objects. The host can create or recover the store. A preview creates no run, commit, ref or lease and leaves the index and checkout unchanged apart from store setup. The owner checks the entire snapshot before selecting work.
+
+- `--from` accepts a local successful branch or commit. Missing seeds, failed refs, unavailable origins and fetched selectors fail. See [seed resolution](#planning-and-runs).
+- A new `external` table starts empty. For `jsonl` or `parquet` the selected path must resolve to a file in the frozen Git tree. Its blob ID contributes to the input version. Planning reads no file rows or Parquet footers. Remote URLs and paths outside the snapshot have no verified local version.
+- `--json` returns [`PlanSummary`](../crates/tl-api/src/lib.rs) with `branch`, `seed`, `destination`, `generation`, `targets` and `plan_hash`. `nodes` gives names, additional output labels, states, reasons, pending observations, pruning and persistence. `cached` counts hits. `stages` lists work with an `Exact` chunk count and input row upper bound or `Dynamic` blockers. An empty blocker list can mean an unknown source size. `warnings`, `est_worker_s` and `est_usd` complete the report. An unavailable estimate is null.
+
+### Local SQL
+
+`tl sql` runs read-only `SELECT` and `EXPLAIN`. Supply JSON scalar parameters as a list for `$1` or `?` and an object for `:name` or `$name`. The client streams Arrow results as tables, CSV or NDJSON. `--json` selects an array. Check the exit code even after receiving rows.
+
+```sh
+tl --json sql 'SELECT :n + 1 AS answer' --params '{"n":41}'
+```
+
+On an empty branch, literal queries work. For a populated branch, use `tl sql 'SELECT * FROM "pipeline.tlane:samples"' --branch main`. The [owner](../crates/tl-coord/src/project.rs) binds the archived Git revision and KEEP map. It exposes complete, stored tables whose columns match a single published port. Temporary fields, partially materialized extensions and unverified origins remain unavailable. A dirty working tree cannot replace the archived source. The [SQL checklist](requirements.md#sql) also covers future time travel, remote views and system tables.
 
 ## Planning and runs
 
-Use [one preparation path](runtime.md#preparation) for local and hosted stores. Authorize the effective project, operation and branch. No client-supplied plan may reach dispatch. Bind the selected seed, current destination and ref generation separately. Check the generation even after a reset back to the same commit or deletion and recreation of the branch.
+The [local preview](#local-preview) implements the read side of [preparation](runtime.md#preparation). Execution, retries, observations and remote operations below describe the target contract. Authorize the effective project, operation and branch. No client-supplied plan may reach dispatch. Bind the selected seed, current destination and ref generation separately. Check the generation even after a reset back to the same commit or deletion and recreation of the branch.
 
 `--branch` selects the destination for data publication. `--from` selects the starting data snapshot for binding, cache checks and refresh predicates. It leaves the Git checkout and destination unchanged. Resolve both under one catalog read fence and pin the selected commits.
 
@@ -192,7 +246,7 @@ Use [one preparation path](runtime.md#preparation) for local and hosted stores. 
 
 For fetched data use `--from remote:project/branch`. Accept `remote:branch` only if it identifies one fetched project unambiguously. Reject missing or ambiguous refs. A stale preview fails with `PlanStale` before dispatch. A destination conflict at publication leaves the head unchanged, preserves progress under the failed ref and reports `failed` with a conflict reason.
 
-- **plan** requires Read. Preview a clean commit or, for dirty/unborn trees, a proposed immutable Git tree ID. [Snapshot readers](../crates/tl-repo/src/snapshot.rs) open commits with `Repository::at_commit` and proposed trees with `GitRepository::at_tree`. [Hosted planning](requirements.md#git-integration) still needs to synchronize missing Git objects via the project Git endpoint and verify pins on the host. No archive, run ref or lease. Bind display names to Cached, New, Partial or Stale, plus reasons, bounds, blockers, egress warnings and time/cost estimates. Explain [reuse and retention decisions](runtime.md#cache-and-cost). Report unresolved order or side versions as pending. A planning probe uses catalog metadata with no internal payload requests. External version and permission checks can require separate I/O. Verify parity for dirty edits, renamed KEEP targets, filtered refreshes and different seed and destination branches.
+- **Hosted plan** requires Read. Transfer missing Git objects through the project endpoint, verify provenance and pins and reopen the same proposed tree or commit. Reject nonportable host paths before transfer. The [compiler](../crates/tl-lang/src/source.rs) retains literal external URIs. Keep paths and credentials private and record verified content identities. Preserve [local preview](#local-preview) semantics and report egress and [retention decisions](runtime.md#cache-and-cost). Use zero internal payload requests for planning. Count external permission and version checks separately.
 - **run** requires Run. `RunHistory::capture` writes a unique append-only `refs/tl/runs/<run_id>` with `Tensorlane-Run: <run_id>` even for a clean cache hit. Parent is HEAD or absent on an unborn branch. Use a temporary filtered index for dirty trees, at most 10 MiB total untracked data, preserving HEAD, index and worktree. Record base SHA, dirty flag, message and dependency overrides. Replay of the same capture returns the same SHA. Git commits alone launch nothing. Even a full hit creates a fresh data commit over reused roots. Wait for [durable publication](storage.md#publication) before reporting success. On a lost reply look up the same operation ID.
 - For a hosted run, `GitTransfer::push_run` acknowledges the immutable ref before submission. Never move a shared Git branch. Verify ref, SHA, locks and provenance before compiling that revision. Check working directory, secrets, worker environments and node health before leasing. Missing secrets must fail in under one second. Register [admission and publication](runtime.md#admission-and-completion). Detach prints the ID and drops only the listener. Otherwise stream to terminal outcome. Check real Python, Rust, SQL, spreads, loops, actors, temporary data, stale hashes, conflicting heads and disconnected clients.
 - **retry** requires Run. Resolve a missing ID once to the branch's latest failed or partial run. Open its failed ref with source, locks, selection and committed progress. Intersect error selection and SQL filter. Verify expansion prefixes. Reuse the original seed, input versions, observed order and sampled `latest` values. Revalidate recovered chunks against these pins and fail with `VersionGone` if a required version is unavailable. Merge compatible destination edits and reject conflicts. Keep the failed snapshot separate. Use a new `tl run` for changed inputs. A retry cannot override the seed. A positive worker cap affects scheduling only. `RetrySpec` still lacks this limit and `Runs` needs a retry method. Create a linked run with a fresh ID and Git revision over the archived tree and locks. Transport replay retains ID and SHA. A filtered retry with unresolved failures cannot promote the branch. Test interruption, changed checkout, divergent prefixes, duplicates, limits and failure without head advance.
@@ -201,13 +255,13 @@ For fetched data use `--from remote:project/branch`. Accept `remote:branch` only
 
 ## History and transfers
 
-Use [one historical binding](runtime.md#historical-reads) per distinct version. Construct `Head`, `PinEntry`, storage grants and `RefEdit` inside the owner after authorization. Data branches, tags, pins, failed refs and remote tracking entries live in the catalog. At [50B rows](requirements.md#scale-verification), stream history, diffs, previews and transfer decisions through bounded pages tied to the authorized snapshot. Recheck access on continuation. Preserve protections across pages and release them on closure or expiry. Git holds source refs separately. Test each operation against head drift and permission failures.
+The following table covers target behavior beyond [local SQL](#local-sql). Use [one historical binding](runtime.md#historical-reads) per distinct version. Construct `Head`, `PinEntry`, storage grants and `RefEdit` inside the owner after authorization. Data branches, tags, pins, failed refs and remote tracking entries live in the catalog. At [50B rows](requirements.md#scale-verification), stream history, diffs, previews and transfer decisions through bounded pages tied to the authorized snapshot. Recheck access on continuation. Preserve protections across pages and release them on closure or expiry. Git holds source refs separately. Test each operation against head drift and permission failures.
 
 A table share permits scoped reads. Git, history, sibling columns, logs and offline export need separate rights. The full transfer cases below assume those rights. Otherwise fetch a scoped view or reject the operation. Bind each continuation and cache hit to current permissions, immutable origins and generations. If a provider cannot restrict a pack to authorized bytes, project or repack on a trusted host. Protect every origin through completion. Lasting dependencies need origin retention or a verified copy. Revocation blocks future access. An authorized offline export can survive revocation.
 
 | Command | Owner behavior and acceptance |
 | --- | --- |
-| `sql` | Read-only branch, text and literal parameters. Resolve [quoted names](requirements.md#sql) before scans. Render table, CSV, NDJSON or JSON in the client. `Tables::sql` still needs the branch. Test different KEEP maps, historical and fetched slices, system views, offload, early disconnect and zero scans on denial. |
+| `sql` | Extend the [local binding](runtime.md#historical-reads) to multiple KEEP maps, historical and fetched slices, system views and offload. Verify early disconnect and zero scans on denial. |
 | `branch` | `History::refs → References::refs` lists authorized `RefEntry` heads only. Write permission and expected head/epoch gate `edit_ref(Delete)` on unprotected branches. Preserve other refs, shared objects and Git. Deleting a Git branch also preserves data. |
 | `reset` | Require an available earlier ancestor. Check head, ancestry and availability again under the same fence as `edit_ref(Reset)`. Reject forward or unrelated moves and eviction. Leave abandoned commits for GC and Git files untouched. |
 | `log` | Freeze the head once. Traverse parents to the requested bound or root in bounded indexed batches. Return commit ID, SHA, message, targets, status, keeps and statistics after eviction too. No payload reads. |
@@ -222,15 +276,19 @@ Push proceeds through `PlanPush`, [direct transfer](runtime.md#uploads) and `Com
 
 ### SDK
 
-The [Python SDK](../py/tensorlane/__init__.py) wraps the CLI subprocess for `open`, plan, run, SQL, status, wait and cancel. `iter_sql` streams NDJSON. `sql` materializes it. The private edit command spools [edits](runtime.md#chunks-and-edits) with a 1 MiB memory threshold before passing stdin. The SDK currently exports a single exception type. Test bounded iteration, typed errors, concurrent updates and unauthorized edits.
+The [Python SDK](../py/tensorlane/__init__.py) wraps CLI subprocesses. With this binary, use `open`, `plan`, `iter_sql` for streaming NDJSON and `sql` for a materialized result. The SDK exports one exception type. Run, status, wait, cancel and [edits](runtime.md#chunks-and-edits) need additional executable commands. The edit wrapper spools stdin with a 1 MiB memory threshold. See [SDK verification](requirements.md#python-worker).
 
 ## Services
 
 ### Local host
 
-Connect to `host.sock` or launch the same binary in its private detached role. Acquire `host.lock` before unlinking or binding the socket. Losing openers connect to the winner. The proposed `open_local` opens the durable SQLite WAL catalog, retained Git and immutable files under the selected store. Keep the catalog and its journal when clearing disposable caches. Local recovery assumes the same durable disk. Embed the server session, owner and node. Bind feedback before heartbeat. A crash fails running local jobs. Reconcile interrupted runs, grants and eviction before reopening admission. Exit after 60 idle seconds without clients or active work. Jobs, uploads and publication survive client disconnect. Test competing first openers, detach, crash and recovery.
+The client connects to `host.sock` or starts the same executable in a private detached role. [Local startup](../crates/tl-server/src/local.rs) acquires `host.lock` before replacing a stale socket. Competing openers connect to the winner. The host opens the [local store](storage.md#local-implementation), recovers interrupted work and pending uploads and drains retired generations before admitting clients. It verifies the Unix peer UID and serves plan, SQL and health through [one session](architecture.md#assembly). It exits after 60 idle seconds without clients or active queries.
+
+Local compute still needs an embedded node. Bind feedback before heartbeat. Admitted jobs, uploads and publication must survive client disconnect. A host crash fails interrupted local jobs. Test detach and recovery with real execution.
 
 ### Server and node
+
+The remainder of this guide specifies future service and deployment behavior.
 
 `tl server` opens the private control directory, bare Git repositories, TLS identity, encrypted state, org policy, worker pools and multi-bucket S3/R2/GCS registry. A durable team store uses synchronously replicated PostgreSQL near the owner and replicated Git. Use the proposed `open_provider` to bind capabilities, initialize provider and region metadata, acquire a fenced owner term and run `Recovery::recover` before admitting work or GC. Restore journal positions, lease generations, pending transfers, skipped units and eviction state. Reattach surviving nodes or record interrupted jobs under failed refs. Serve Git, client operations, UI, grants, node sessions and relay. Stop admission on shutdown. Test overlapping project names, cross-project denial and crashes during upload with and without a surviving node. Prevent duplicate publication.
 
@@ -302,12 +360,12 @@ For network deployment, configure `tls_cert`, `tls_key`, `ca`, and a reachable H
 
 ### Full installation
 
+These installation requirements apply to the future worker and UI deployment. For the current binary use the [walkthrough](#walkthrough).
+
 Use the pinned Rust toolchain, Git, Python 3.13, uv, Node.js and npm on Linux. Rust operator compilation uses the worker SDK from the Cargo build directory. Keep `target/debug/deps` with `target/debug/tl`. A separate installation can supply `TL_RS_WORKER_RLIB` pointing to the matching worker library with its dependencies. Cargo-based operators also need the matching `rs-worker` source tree at the path recorded at build time.
 
 Build with `cargo build --locked -p tl` and put `target/debug` on `PATH`. After the local run, start `tl ui --port 0`.
 
 Open the printed URL in a browser. The Workbench uses the active data branch. Select a commit in History to view that run's source and results. Return to the branch head before starting a Keep or Slice action. Keep needs a compatible compute call and a matching cache selector. SQL, loops and reductions are ineligible. The default local bind address is `127.0.0.1:7749`. A non-loopback listener requires `TL_TLS_CERT` and `TL_TLS_KEY`. Treat the URL printed by such a listener as a secret. The hosted Workbench uses the server URL, a project name and a server credential.
-
-Running `tl check --update-lock` invokes the relevant package resolvers in a temporary copy of the Git-visible project. Commit the generated locks, including any `*.py.lock` files for PEP 723 scripts. Ordinary checks and plans inspect the pinned manifests offline. User defaults for `store` and `branch` can go in `~/.config/tl/config.toml`.
 
 For workers with access to Linux FUSE, set `TL_FUSE=1` before starting the local host or joining a worker. When a mount is available, Python path conversion and Rust `Blob::mounted_path()` expose a private read-only file named by content hash. Other hosts use the Python path wrapper and Rust range reads. The worker cache uses 256 KiB blocks. Set `disk_cache = "off"` or `disk_cache = "pin"` in an operation's `tune` statement to bypass caching or protect admitted data from normal LRU eviction.

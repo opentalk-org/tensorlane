@@ -1,3 +1,9 @@
+(* Source grammar for .tlane files. The Rust parser lives in crates/tl-lang/src/syntax/.
+   Skip ASCII whitespace, // line comments and non-nesting /* ... */ comments between tokens.
+   IDENT uses ASCII letters, underscores and digits, with no leading digit.
+   User declarations also exclude reserved words and leading underscores.
+   STRING is a double-quoted JSON string. SQL_TEXT belongs to the SQL template lexer. *)
+
 file         = { item } ;
 item         = import_stmt | type_decl | op_decl | actor_decl | fn_decl | external_decl | let_stmt | tune_stmt ;
 
@@ -32,8 +38,12 @@ col_def      = [ "temp" ] pattern "=" expr ;
 
 expr         = binary_expr ;
 
-binary_expr  = unary_expr { bin_op unary_expr } ;
-bin_op       = "+" | "-" | "*" | "/" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" ;
+binary_expr  = conjunction { "||" conjunction } ;
+conjunction  = equality_expr { "&&" equality_expr } ;
+equality_expr = comparison { ( "==" | "!=" ) comparison } ;
+comparison   = sum { ( "<" | "<=" | ">" | ">=" ) sum } ;
+sum          = product { ( "+" | "-" ) product } ;
+product      = unary_expr { ( "*" | "/" ) unary_expr } ;
 unary_expr   = ( "!" | "-" ) unary_expr | primary { extension } ;
 
 loop_expr    = "loop" ( "(" "max_iters" "=" positive_int [ "," ] ")" [ "until" binary_expr ] | "until" binary_expr ) "{" { let_stmt | op_decl | actor_decl } [ "return" expr ] "}" ;
@@ -46,7 +56,7 @@ reference    = IDENT { "." ( IDENT | "*" ) } [ "(" [ arg_list ] ")" ]
 arg_list     = ( args [ scope ] [ "," options ] | options ) [ "," ] ;
 args         = expr { "," expr } { "," keyword_arg }
              | keyword_arg { "," keyword_arg } ;
-keyword_arg  = ( IDENT | "key" ) "=" expr ;
+keyword_arg  = IDENT "=" expr ;                   (* includes key, order, batch and ranks *)
 scope        = "group" ( "all" | "by" column { "," column } )
              | "cogroup" ( "all" | "by" equality { "and" equality } ) ;
 column       = IDENT "." IDENT { "." IDENT } ;
@@ -57,12 +67,13 @@ option       = "@" ( "key" "=" ( STRING | "[" STRING { "," STRING } [ "," ] "]" 
                   | "order" "=" ( '"input"' | '"ready"' )
                   | "batch" ( "=" | "<=" ) positive_int
                   | "ranks" "=" positive_int ) ;
-(* Scope words are contextual. Each @option may occur once. Bare keyword arguments go to the function.
-   A qualified column after a comma continues a group by clause. @batch=N allows group by.
-   @batch<=N requires independent rows. @ranks requires no clause or batch.
-   These clauses describe logical calls and vectorization. Storage blocks, transport
-   frames and checkpoint intervals are independent runtime choices.
-   Constructors, macros and built-ins take plain arguments. See language.md. *)
+(* A clause covers all driving arguments. Scope words are contextual.
+   After group by, a comma followed by a qualified column continues the key.
+   A comma followed by @ starts the option list. Each option may occur once.
+   @key takes nonempty, distinct field names. @order is input or ready.
+   @batch=N allows row scope or group by. @batch<=N needs independent rows.
+   @ranks requires no grouping or batch. Constructors, macros and built-ins
+   take plain arguments. A historical @ref suffix belongs to its reference. *)
 
 list_lit     = "[" [ list_elem { "," list_elem } [ "," ] ] "]" ;
 list_elem    = "..." expr | expr ;
@@ -74,6 +85,12 @@ element      = IDENT | "tensor" [ "[" IDENT "," dimension { "," dimension } "]" 
 dimension    = INT ;                                    (* positive u64 *)
 literal      = INT | FLOAT | DURATION | SIZE | BOOL | "none" | STRING ;
 BOOL         = "true" | "false" ;
+INT          = digit { [ "_" ] digit } ;
+FLOAT        = INT "." INT [ exponent ] | INT exponent ;
+exponent     = ( "e" | "E" ) [ "+" | "-" ] INT ;
+digit        = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
+DURATION     = ( INT | FLOAT ) ( "ms" | "s" | "m" | "h" ) ;
+SIZE         = INT ( "KB" | "MB" | "GB" ) ;
 sql_lit      = "sql`" { SQL_TEXT | "${" ( literal | "-" ( INT | FLOAT | DURATION | SIZE ) | IDENT { "." IDENT } ) "}" } "`" ;
 
 tune_stmt    = "tune" ( "*" | tune_target { "," tune_target } ) "{" tune_field { tune_field } "}" ;

@@ -1,66 +1,68 @@
 # Tensorlane architecture
 
-Start with [the language](language.md) for what a pipeline means, [storage](storage.md) for data flow and recovery, [the runtime](runtime.md) for execution guarantees, [the CLI](cli.md) for deployment and [the checklist](requirements.md) for evidence. The [generated API index](api.md) covers current imports and signatures. The [crate guide](crates/README.md) defines target ownership, allowed imports and migration steps.
+Start with [the local walkthrough](cli.md#walkthrough), [language](language.md), [storage](storage.md) or [runtime contracts](runtime.md). The [API index](api.md) lists current Rust declarations and imports. The [crate guide](crates/README.md) explains ownership and planned changes. The [checklist](requirements.md) tracks acceptance evidence.
+
+The built launcher initializes a checkout, runs offline tools, previews work and queries local snapshots. The [local assembly](#assembly) connects real Git, SQLite, Lance and DataFusion. Execution, reclamation policy, hosted deployment and Workbench integration are [later milestones](requirements.md#milestones).
 
 ## Planning and reads
 
 ```text
-Repository snapshot + schema validator
-                 |
-          Frontend::compile
-                 |
-       Compilation { graph, names }
-                 |
-        +--------+-------------------------------------+
-        |                                              |
-  Plan a selected computation                   Read an existing commit
-  PlanRequest::bind                             load the recorded base
-        |                                              |
-  derive_keys(request, base)                    resolve_historical
-        |                                              |
-  retain DerivedKeys                            borrowed nodes + rebound names
-  send one ProbeSpec to the store                      |
-        |                                       SQL, history, diff, pins, UI
-  finalize_plan(keys, facts, inputs, pricing)
-        |
-  ExecutionPlan retained by the owner
-        |
-        +-- preview -> PlanSummary
-        |
-        +-- run -> scheduled assignments -> committed receipts -> publication
+                  tl-coord::Project
+                  /               \
+         plan(Plan)              sql(branch, Query)
+             |                          |
+     open proposed Git tree      protect branch head
+             |                          |
+             +---- tl-lang::Frontend ---+
+                  Compilation
+                { graph, names }
+             |                          |
+  bind targets and cache rules   rebind archived names
+  read selected seed metadata    resolve stored ports
+             |                          |
+  tl-plan::derive_keys           tl-sql::DataFusion
+             |                          |
+  tl-store::Catalog::probe       lazy projected scans
+             |                          |
+  tl-plan::finalize_plan         protected Arrow stream
+             |                          |
+       ExecutionPlan                QueryResult
+             |
+   tl-api::PlanSummary
 ```
+
+For comparisons with history, read the immutable seed header before binding. Both paths use the same schema validator. Literal SQL on an empty branch needs no archived source. The [runtime guide](runtime.md#preparation) gives the precise read order.
 
 **Source semantics.** The compiler needs an immutable source snapshot and a schema-only SQL validator. Its graph carries anonymous lineage and typed dependencies. Names belong to a separate source map. The compiler cannot acquire a store, an assignment or artifact handles. [Language lowering](language.md#lowering-to-stage-1-desiredgraph) explains how expressions become nodes.
 
-**Logical work.** The planner never fetches a table. Its continuation borrows the pinned base and holds the selected graph. Only the metadata probe leaves the owner. The owner supplies the answers, including immutable input versions. Execution requires a matching expected hash if the caller supplied one. The base used for binding and the destination head used for publication must stay consistent through admission. See [planning and runs](runtime.md#preparation).
+**Logical work.** The planner never fetches a table. Its continuation borrows the pinned base and holds the selected graph. The owner reads the selected base metadata, issues one logical probe and supplies the results, including immutable input versions. Execution requires a matching expected hash if the caller supplied one. The base used for binding and the destination head used for publication must stay consistent through admission. See [planning and runs](runtime.md#preparation).
 
-**Execution.** Only selected work enters scheduling. Dynamic stages learn their volume from verified upstream progress. An admitted [open stream](runtime.md#live-streams) can carry values before its final length is known. The owner dispatches independent ready work without waiting for unrelated I/O. A cache hit can leave no stages and still requires the run's distinct revision and durable publication.
+**Execution target.** Only selected work enters scheduling. Dynamic stages learn their volume from verified upstream progress. An admitted [open stream](runtime.md#live-streams) can carry values before its final length is known. The owner dispatches independent ready work without waiting for unrelated I/O. A cache hit can leave no stages and still requires the run's distinct revision and durable publication.
 
-**Historical reads.** Recompile the recorded source. `resolve_historical` applies the archived KEEP map to the names and returns the resolved metadata in one call. Reads need neither a new work plan nor worker leases. See [one historical binding](runtime.md#historical-reads).
+**Historical reads.** Recompile the recorded source. `resolve_historical` applies the archived KEEP map to the names and returns the node index supplied with the pinned base. The owner resolves the required metadata separately. A [historical read](runtime.md#historical-reads) needs neither a new work plan nor worker leases.
 
 ## Process boundaries
 
-The target launcher chooses a role. Both store modes invoke `coord::Project` in the host process. The host supplies a trusted caller after authentication and authorization.
-
 ```text
-tl, SDK or Workbench
-    |
-    +-- offline source tools ----> repo + lang + schema validation
-    |
-    +-- local Unix socket -------> detached host
-    |                                server session -> Project -> in-process node
-    |                                                     |            |
-    |                                                     +--- disk ---+
-    |
-    +-- remote TLS --------------> team server
-                                     server session -> Project -> joined node
-                                                          |            |
-                                                          +-- storage -+
+tl launcher
+   +-- init, check, fmt, lsp --> tl-cli --> repository and language tools
+   |
+   +-- plan, sql --> tl-cli::Session --> tl-net (Unix socket)
+                                             |
+                                      detached tl process
+                                             |
+                                  tl-server session and registry
+                                             | direct Rust call
+                                      tl-coord::Project
+                                             |
+                                 Git, catalog and query services
 ```
+
+The local host serves reads today. A future remote client connects over TLS to the same session entry point. Local execution will add an embedded node. A team server will dispatch to joined nodes. Both deployments must call the same project handlers.
 
 The client resolves paths, credentials and presentation. A host authenticates the connection and selects [one owner](../crates/tl-server/src/lib.rs) for the store. `Registry::authorize` returns `(&Self::Owner, Caller)`. The project rechecks resolved resource permissions, store identities and provenance. The host calls that same owner directly for each request and subscription. No internal RPC, second command enum or codec pass is allowed.
 
-The coordinator owns admission, placement, subscriber counts, the accepted event journal and conditional publication. Only it can publish or authorize exclusive reclamation. It tracks logical handles and progress with zero per-row state. Nodes own pools, isolation, IPC and hardware. Workers exchange bulk data directly with storage or peers. Queries use the [read path](runtime.md#historical-reads) and require scheduling only for remote compute.
+**Execution target.** The coordinator owns admission, placement, subscriber counts, the accepted event journal and conditional publication. Only it can publish or authorize exclusive reclamation. It tracks logical handles and progress with zero per-row state. Nodes own pools, isolation, IPC and hardware. Workers exchange bulk data directly with storage or peers. Queries use the [read path](runtime.md#historical-reads) and require scheduling only for remote compute.
 
 ## Storage boundaries
 
@@ -99,9 +101,9 @@ Each persisted port produces a `PortReceipt` with artifact ID, row count, offset
 
 ## Current interfaces
 
-The current [catalog API](api.md#tl-catalog) carries in-memory manifests, head generation, owner term and eviction epoch. The [planner](../crates/tl-plan/src/planning/decisions.rs) can use projected roots and completion certificates. Each [ResolvedTable](../crates/tl-work/src/lib.rs) holds an optional root and a schema. A separate `UnitPage` maps port and unit pairs to artifacts. [GC](../crates/tl-store/src/lib.rs) still receives a whole [inventory](../crates/tl-run/src/lib.rs) and produces a removal set. Bound the remaining manifest and inventory operations before verifying the 50B target. [Receipt checks](../crates/tl-work/tests/proofs.rs) enforce structural coverage. The provider must authenticate referenced pages and enforce [all-port completion](storage.md#output-completion) across crashes and resumed uploads.
+[`tl-catalog`](api.md#tl-catalog) defines immutable versions, projected dependencies, completion and probe records. [`tl-store`](api.md#tl-store) owns `PlanningBase`, `CommitManifest`, `Head` and the provider traits. [`tl-work`](api.md#tl-work) carries stages, masks, bounded work indexes, scans and receipts. The planner consumes logical facts. It has no connection to the database or object store.
 
-Logical counts use 64 bits. [Historical resolution](../crates/tl-plan/src/lib.rs) borrows the pinned node index. A certified full hit skips the artifact walk after unrelated eviction. [Recovery records](../crates/tl-plan/src/planning/decisions.rs) and [immutable imports](../crates/tl-plan/src/planning/versions.rs) require scoped validation of the relevant roots. The planner preserves a selected refresh executable across KEEP. Independent overrides of sites sharing one canonical ID still require [occurrence and port information](runtime.md#cache-programs).
+The [local implementation](storage.md#local-implementation) persists shared pages and answers selected probes. Ordinary previews can avoid a full manifest read. [GC](../crates/tl-gc/src/lib.rs) still takes an entire inventory. Full snapshots, output routing, non-dense completion and recovery need further [scale and correctness evidence](requirements.md#scale-verification). The planner preserves a selected refresh executable across KEEP. Independent overrides of sites sharing one canonical ID still require [occurrence and port information](runtime.md#cache-programs).
 
 The [catalog](../crates/tl-catalog/tests/boundaries.md), [server](../crates/tl-server/tests/boundaries.md), [node](../crates/tl-node/tests/boundaries.md), [compiler](../crates/tl-lang/tests/boundaries.md), [planner](../crates/tl-plan/tests/boundaries.md), [store](../crates/tl-store/tests/boundaries.md), [SQL](../crates/tl-sql/tests/boundaries.md), [execution](../crates/tl-exec/tests/boundaries.md), [coordinator](../crates/tl-coord/tests/boundaries.md) and [transport](../crates/tl-net/tests/boundaries.md) tests include imports that Rust must reject. No feature or re-export in `tl-core` exposes the later phases.
 
@@ -129,53 +131,25 @@ The [adapter](../py/tensorlane/_values.py) reads input metadata. `tl.lengths` gi
 
 ## Assembly
 
-This section describes the current library wiring. The [ownership changes](crates/README.md#where-the-existing-types-go) move project initialization into the coordinator and worker sessions into the node.
+The [launcher](../crates/tl/src/main.rs) links `tl-cli` with its `assembly` feature off and `tl-server` for the private host role. [Repository tools](../crates/tl-cli/src/tools.rs) run in the client. A [session](../crates/tl-cli/src/session.rs) connects to a private socket or launches the same executable with its working directory bound to the checkout. The store directory is separate. [Startup](../crates/tl-server/src/local.rs) opens `Store<Local>`, performs recovery and creates one `Project`.
 
-[tl-cli](../crates/tl-cli/src/lib.rs) supplies two startup functions. The assembly tests exercise both deployment configurations through these functions.
+The [server session](../crates/tl-server/src/session.rs) checks the protocol version and calls `Registry::authorize` for each request. The local registry grants Read to a matching UID and store. The server calls `Project::plan`, `Project::sql` or `Project::health` with the trusted caller. Git and SQLite work runs off the session loop. Planning and SQL share eight admission permits. Health subscribers receive coalesced snapshots without catalog polling.
 
-```text
-project(store, catalog, workers, sql)
-    |-- Coordinator::new(store, catalog, workers)    -> store owner
-    '-- Frontend::new(validate_view)                 -> compiler hook
+[Protocol version 2](../crates/tl-api/src/lib.rs) has four ordered streams per connection, each with a four-frame and 1 MiB credit window. Stream zero is reserved for short control operations. Each other stream carries one operation at a time. SQL uses Arrow IPC fragments tagged 0. Plans use JSON fragments tagged 1 with a 16 MiB summary limit. `Done` confirms a complete response. `Failed` or a lost connection invalidates a partial response. Cancellation is scoped to the stream.
 
-node(host, events)
-    |-- host.bind(events)
-    |-- events.heartbeat(host.capabilities())
-    '-- return host                                  -> dispatch endpoint
-```
-
-A local host keeps the owner and can pass its node directly as `Dispatch`. A server keeps one owner per store and passes a joined worker pool as `Dispatch`. A joined node binds its event channel before advertising capacity. The coordinator has no deployment switch.
-
-The server contract requires authorization at the process boundary. [Registry::authorize](../crates/tl-server/src/lib.rs) returns `(&Self::Owner, Caller)`. The host selects the concrete owner type once when it implements the registry. The handler calls that owner directly. There is no internal RPC, forwarding format or second decoding step. A store check in the coordinator catches an incorrectly routed caller. The host remains responsible for authorization.
-
-The [assembly functions](api.md#tl-cli) connect the worker, query and retention interfaces inside the host. They pass Rust values directly. A request cannot supply a callback or pick a storage implementation.
-
-See the [operation paths](api.md#operation-paths) for the call sequence and the [assembly tests](../crates/tl-cli/tests/assembly/main.rs) for local and hosted projects.
-
-The [catalog contract](../crates/tl-catalog/src/lib.rs) defines `Catalog::base` and `Catalog::probe` so a provider can implement them directly. The coordinator chooses when to call them. SQL sees a scan operation. The retention function sees logical inventory, active runs, policy and time.
+The optional [assembly tests](../crates/tl-cli/tests/assembly/main.rs) supply a `Coordinator`, compiler hook, dispatch endpoint and worker interfaces. Those fixtures exercise future admission and execution boundaries separately from the [binary tests](../crates/tl/tests/host.rs).
 
 ## Source handoff
 
-Current interfaces, shown in the order a caller would use them. The [target preparation path](runtime.md#preparation) moves verification and cache binding into the owner.
+[`GitRepository::proposal`](../crates/tl-repo/src/preview.rs) freezes the source and any local dependency overrides. Only `Preview::Commit` or `Preview::Tree` identities cross the session. The project reopens each identity under its configured checkout, validates pins, mounts dependencies and compiles with `Frontend::new(tl_sql::validate_view)`. The [source map](api.md#tl-graph) supplies display labels and historical binding names. The executable graph remains anonymous.
 
-```text
-RunHistory::capture                           -> GitRun (one run, one git_sha)
-SourcePolicy::compile_at                      -> verify, Repository::at_commit
-    CompilerHook::compile(&snapshot)          -> Frontend::compile
-        SqlLogicalValidator::validate         -> Logical::validate_view
-        normalized SELECT + input schemas     <- output schema
-    Compilation { graph, names }
-        PlanRequest::bind                     -> anonymous ports + ordered rules
-    PlanRequest + GitRun                      -> RunRequest
-```
+`Frontend::check` adds warning passes. [Editor requests](language.md#diagnostics-and-tooling) use snapshots with unsaved buffers. SQL validation sees normalized queries and input schemas. It needs no store access.
 
-`tl-cli::project` binds a closure calling `sql.validate_view` and wraps the frontend in `ProjectCompiler` to implement the server's `CompilerHook`. `Frontend::compile` and `Frontend::check` share validation. Only the diagnostic path runs optional warning passes. After parsing and name resolution, every SQL view goes through the validator, including projections and literals. The validator sees a normalized SELECT and schemas. It needs no catalog, batch reader or credentials.
-
-The stdio host calls `Frontend::editor_request` on a snapshot including open buffers. For the lower-level `editor_request`, pass `Some(&compiled.names)` for the same snapshot. When edits prevent compilation, pass `None` for syntax diagnostics and other syntax-based features. The editor never infers SQL result types independently.
+A future run requires `RunHistory::capture` and a distinct `GitRun` even for a full cache hit. Hosted admission also requires Git transfer and [source policy checks](requirements.md#git-integration). A preview identity cannot substitute for run provenance.
 
 ## Planner entry points
 
-[`tl-plan`](api.md#tl-plan) owns binding, pure planning and historical resolution. [`tl-coord`](api.md#tl-coord) owns admission. Its [preparation method](../crates/tl-coord/src/owner.rs) reads the base and sends one batch of questions to the catalog. A preview returns a summary. Run admission passes the plan to the scheduler. The [runtime guide](runtime.md#preparation) covers the remaining work to bind cache rules against the same immutable base.
+[`tl-plan`](api.md#tl-plan) owns binding, pure planning, historical resolution and incremental propagation. The [project preview](../crates/tl-coord/src/project/preview.rs) and the library's `Coordinator::prepare` converge at [`owner::finish`](../crates/tl-coord/src/owner.rs). It extends the selected base if needed, issues one probe and returns an `ExecutionPlan` with its fenced head and base. The project [renders public names and estimates](../crates/tl-coord/src/project/summary.rs) and discards the plan. The separate admission interface passes the plan to a supplied scheduler. See [preparation](runtime.md#preparation).
 
 ### Reads, computation and retention
 
